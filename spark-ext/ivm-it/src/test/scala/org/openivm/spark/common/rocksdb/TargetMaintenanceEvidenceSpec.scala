@@ -289,7 +289,7 @@ class TargetMaintenanceEvidenceSpec extends IvmParitySpecBase("target-maintenanc
       val other    = spark.newSession()
       val target   = s"delta.`${before.location}`"
       var raced    = -1L
-      val failure = intercept[IllegalArgumentException] {
+      val failure = intercept[IllegalStateException] {
         CommandConcurrencyInjection.withBeforeRefreshFinalize {
           val written = mvDataVersion(mv)
           written should be > end

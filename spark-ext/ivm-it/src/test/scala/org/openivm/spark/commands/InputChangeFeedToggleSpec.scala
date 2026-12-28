@@ -216,7 +216,8 @@ class InputChangeFeedToggleSpec extends IvmParitySpecBase("input-change-feed-tog
     view.change(1)
     val before = view.progress()
     val error  = messages(intercept[Exception](view.refresh()))
-    error should include("skipChangeCommits=true")
+    // Re-cutting the skipping input would read the gap's commits, whose table contract the feed change altered.
+    error should include("delta.enableChangeDataFeed")
     error should include("DROP MATERIALIZED VIEW")
     view.progress() shouldBe before
   }

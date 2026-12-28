@@ -83,6 +83,69 @@ class OpenIvmRocksDBRegistrySpec extends AnyFunSpec with BeforeAndAfterEach with
     snapshot.has("column_families") shouldBe false
   }
 
+  /** Captures the store at `path`, under the state root `root`, as a publication does: where, and how. */
+  private def captureClosed(
+      spark: SparkSession,
+      root: java.nio.file.Path,
+      path: String
+  ): (java.nio.file.Path, String) = {
+    val destination = newDir("closed-capture").getCanonicalFile.toPath.resolve("rocksdb")
+    var outcome     = ""
+    OpenIvmStateBarrier.withCaptureRootForTesting(root) {
+      OpenIvmStateBarrier.withRootForTesting(root) {
+        outcome = OpenIvmStateBarrier
+          .captureDatabases(spark, Vector(path -> destination), reuse = false, copyClosed = true)
+          .head
+          .outcome
+      }
+    }
+    destination -> outcome
+  }
+
+  /** The files a publication carries from a captured store, with their digests. */
+  private def published(capture: java.nio.file.Path): Map[String, String] = {
+    val files = Files.walk(capture)
+    try
+      files
+        .iterator()
+        .asScala
+        .filter(file => Files.isRegularFile(file))
+        .filterNot(file => OpenIvmStateSync.isTransientRocksDbFile(file.getFileName.toString))
+        .map { file =>
+          capture.relativize(file).iterator().asScala.mkString("/") -> OpenIvmSnapshotArchive.sha256(file.toFile)
+        }
+        .toMap
+    finally files.close()
+  }
+
+  /** Each file of the store at `path`, with its size and modification time. */
+  private def storeFiles(path: String): Map[String, (Long, Long)] =
+    new File(path)
+      .listFiles()
+      .filter(_.isFile)
+      .map(file => file.getName -> (file.length() -> file.lastModified()))
+      .toMap
+
+  /** Commits `key` to the store at `path`, under the state root `root`. Once a publication there is `verified`, the
+    * commit carries its native head.
+    */
+  private def putRow(
+      spark: SparkSession,
+      root: java.nio.file.Path,
+      path: String,
+      key: String,
+      verified: Boolean = true
+  ): Unit =
+    OpenIvmStateBarrier.withRootForTesting(root) {
+      if (verified) OpenIvmStateBarrier.verifiedPublication(null, Some("published"))
+      OpenIvmRocksDBRegistry.withTransient(spark, path, Seq("meta")) { db =>
+        db.withBatch(batch => OpenIvmRocksDBBatchOps.put(db, batch, "meta", RocksDBCodec.utf8(key), Array[Byte](1)))
+      }
+    }
+
+  private def hasRow(spark: SparkSession, path: String, key: String): Boolean =
+    OpenIvmRocksDBRegistry.withTransient(spark, path, Seq("meta"))(_.get("meta", RocksDBCodec.utf8(key)).isDefined)
+
   override def afterEach(): Unit = {
     OpenIvmRocksDBRegistry.clearAfterSlotSelectionHookForTesting()
     OpenIvmRocksDBRegistry.closeAll()
@@ -552,6 +615,71 @@ class OpenIvmRocksDBRegistrySpec extends AnyFunSpec with BeforeAndAfterEach with
       }
     }
 
+    it("publishes a closed store's last capture again, without opening the store, while it is unchanged") {
+      val spark = newSpark("registry-closed-capture-replay")
+      val root  = newDir("closed-capture-replay").getCanonicalFile.toPath
+      val path  = root.resolve("rocksdb").toString
+      putRow(spark, root, path, "key")
+      val (opened, first) = captureClosed(spark, root, path)
+      val files           = storeFiles(path)
+      val (copied, again) = captureClosed(spark, root, path)
+      Seq(first, again) shouldBe Seq("fresh", "closed")
+      // An open would have written a new MANIFEST and write-ahead log into the store.
+      storeFiles(path) shouldBe files
+      published(copied) shouldBe published(opened)
+      hasRow(spark, copied.toString, "key") shouldBe true
+    }
+
+    it("replays an empty closed retained family as V3 without claiming an open sequence") {
+      val spark = newSpark("registry-closed-empty-retained")
+      val root  = newDir("closed-empty-retained").getCanonicalFile.toPath
+      val path  = root.resolve("rocksdb").toString
+      val db    = new OpenIvmRocksDB(path, OpenIvmRocksDBConf.default, Seq(OpenIvmRocksDB.RetainedBlocks))
+      try db.get(OpenIvmRocksDB.RetainedBlocks, Array[Byte](1)) shouldBe None
+      finally db.close()
+      captureClosed(spark, root, path)._2 shouldBe "fresh"
+      val destination = newDir("empty-replay").toPath.resolve("rocksdb")
+      OpenIvmStateBarrier.withCaptureRootForTesting(root) {
+        OpenIvmStateBarrier.withRootForTesting(root) {
+          val replay = OpenIvmStateBarrier
+            .captureDatabases(spark, Vector(path -> destination), reuse = false, copyClosed = true)
+            .head
+          replay.outcome shouldBe "closed"
+          replay.requiresV3 shouldBe true
+          replay.sequence shouldBe None
+        }
+      }
+    }
+
+    it("opens a closed store again to capture it once it changed since its last capture") {
+      val spark = newSpark("registry-closed-capture-changed")
+      val root  = newDir("closed-capture-changed").getCanonicalFile.toPath
+      val path  = root.resolve("rocksdb").toString
+      putRow(spark, root, path, "first")
+      captureClosed(spark, root, path)._2 shouldBe "fresh"
+      captureClosed(spark, root, path)._2 shouldBe "closed"
+      putRow(spark, root, path, "second")
+      val (capture, outcome) = captureClosed(spark, root, path)
+      outcome shouldBe "fresh"
+      hasRow(spark, capture.toString, "second") shouldBe true
+    }
+
+    it("publishes a closed store's capture again only once its newest commit has its native head") {
+      val spark = newSpark("registry-closed-capture-head")
+      val root  = newDir("closed-capture-head").getCanonicalFile.toPath
+      val path  = root.resolve("rocksdb").toString
+      // Before any publication is verified, a commit has no head and a capture cannot seal it.
+      putRow(spark, root, path, "key", verified = false)
+      captureClosed(spark, root, path)._2 shouldBe "fresh"
+      captureClosed(spark, root, path)._2 shouldBe "fresh"
+      // Once one is, the next capture seals the commit, and the one after publishes that capture again.
+      OpenIvmStateBarrier.withRootForTesting(root)(OpenIvmStateBarrier.verifiedPublication(null, Some("published")))
+      val (sealing, opened) = captureClosed(spark, root, path)
+      val (copied, again)   = captureClosed(spark, root, path)
+      Seq(opened, again) shouldBe Seq("fresh", "closed")
+      published(copied) shouldBe published(sealing)
+    }
+
     it("snapshot API bounds registry and direct inspection waits at the checkpoint root") {
       val spark   = newSpark("registry-snapshot-checkpoint-timeout")
       val root    = newDir("snapshot-checkpoint-timeout").getCanonicalFile.toPath
@@ -652,6 +780,26 @@ class OpenIvmRocksDBRegistrySpec extends AnyFunSpec with BeforeAndAfterEach with
       OpenIvmRocksDBRegistry.closeAll()
 
       an[IllegalStateException] should be thrownBy db.currentVersion
+    }
+
+    it("retires old manifests and compacts table files of a store opened for one operation at a time") {
+      val spark  = newSpark("registry-transient-maintenance")
+      val dbDir  = newDir("transient-maintenance-db")
+      val writes = 2 * OpenIvmRocksDBConf.default.compactionThresholdSstCount
+      (1 to writes).foreach { index =>
+        OpenIvmRocksDBRegistry.withTransient(spark, dbDir.getAbsolutePath, Seq("meta")) { db =>
+          db.withBatch(batch =>
+            OpenIvmRocksDBBatchOps.put(db, batch, "meta", RocksDBCodec.utf8(s"k$index"), Array[Byte](1))
+          )
+        }
+      }
+      val manifests = new File(dbDir, "openivm-manifests").list().filter(_.startsWith("MANIFEST-"))
+      manifests.length should be <= OpenIvmRocksDBConf.default.minVersionsToRetain + 1
+      // Each write leaves a table file in each of its two families; compaction runs once they pass the threshold.
+      dbDir.list().count(_.endsWith(".sst")) should be <= OpenIvmRocksDBConf.default.compactionThresholdSstCount + 2
+      OpenIvmRocksDBRegistry.withTransient(spark, dbDir.getAbsolutePath, Seq("meta")) { db =>
+        (1 to writes).forall(index => db.get("meta", RocksDBCodec.utf8(s"k$index")).isDefined) shouldBe true
+      }
     }
 
     it("waits for same-path reopen while allowing other paths to open") {
@@ -1409,6 +1557,74 @@ class OpenIvmRocksDBRegistrySpec extends AnyFunSpec with BeforeAndAfterEach with
       MvCatalog.lookup(f.spark, first.name) shouldBe Some(first)
     }
 
+    def writerRefusal(failure: Throwable): StateSyncWriterException =
+      Iterator
+        .iterate(failure)(_.getCause)
+        .takeWhile(_ != null)
+        .collectFirst { case refused: StateSyncWriterException => refused }
+        .getOrElse(fail("expected a state-sync writer refusal", failure))
+
+    for (taken <- Seq(false, true)) {
+      val when = if (taken) "after it took the lease" else "before it takes the lease"
+      it(s"refuses to write from an adopted first upload once another generation is committed $when") {
+        val f     = new Lineage
+        val first = sourceSharingMeta(1, "adopted")
+        MvCatalog.upsert(f.spark, first)
+        OpenIvmStateSync.setBeforeSnapshotCommitHookForTesting(() => throw new java.io.IOException("first upload"))
+        intercept[java.io.IOException](OpenIvmStateSync.backupNow(f.spark)).getMessage shouldBe "first upload"
+        // A cold application adopts the recorded upload.
+        f.park(f.local)
+        MvCatalog.lookup(f.spark, first.name) shouldBe Some(first)
+        if (taken) {
+          OpenIvmStateSync.requireWriter(f.spark)
+          OpenIvmStateSync.writerToken(f.spark) should not be empty
+        }
+        // Then another writer's generation, named below that upload, is committed.
+        val control = f.remote.toPath.resolve(".openivm-state-sync")
+        val adopted = Option(control.resolve("commits").toFile.listFiles()).toSeq.flatten
+          .map(_.getName)
+          .collectFirst {
+            case name if name.startsWith(".") && name.endsWith(".pending") =>
+              name.stripPrefix(".").stripSuffix(".pending")
+          }
+          .getOrElse(fail("no recorded upload"))
+        val below    = f"${adopted.takeWhile(_ != '-').toLong - 1L}%019d-${UUID.randomUUID()}"
+        val snapshot = Files.createDirectories(control.resolve("snapshots").resolve(below))
+        Files.copy(control.resolve(s"snapshots/$adopted/snapshot.zip"), snapshot.resolve("snapshot.zip"))
+        val record = new String(Files.readAllBytes(control.resolve(s"commits/.$adopted.pending")), "UTF-8")
+        Files.write(control.resolve(s"commits/$below.commit"), RocksDBCodec.utf8(record.replace(adopted, below)))
+        val refused = writerRefusal(intercept[Throwable] {
+          MvCatalog.upsert(f.spark, sourceSharingMeta(2, "next"))
+          OpenIvmStateSync.backupNow(f.spark)
+        })
+        refused.errorClass shouldBe StateSyncWriterException.StaleState
+        refused.getMessage should include(below)
+        f.published.map(_.getName) shouldBe Some(below)
+      }
+    }
+    it("commits a generation only under the writer lease tenure that named it") {
+      val f = new Lineage
+      MvCatalog.upsert(f.spark, sourceSharingMeta(1, "named"))
+      OpenIvmStateSync.backupNow(f.spark)
+      val before = f.published
+      // Another application took the lease over and released it, and this one took it again, before the commit.
+      OpenIvmStateSync.setBeforeSnapshotCommitHookForTesting { () =>
+        val lease = OpenIvmStateSync.writerLeaseForTesting(f.spark).getOrElse(fail("no writer lease"))
+        lease.release()
+        lease.acquire(None)
+      }
+      val refused =
+        try writerRefusal(intercept[Throwable](OpenIvmStateSync.backupNow(f.spark)))
+        finally OpenIvmStateSync.setBeforeSnapshotCommitHookForTesting(null)
+      refused.errorClass shouldBe StateSyncWriterException.LeaseLost
+      f.published shouldBe before
+      Option(f.remote.toPath.resolve(".openivm-state-sync/commits").toFile.listFiles()).toSeq.flatten
+        .map(_.getName)
+        .filter(_.endsWith(".pending")) shouldBe empty
+      OpenIvmStateSync.backupNow(f.spark)
+      f.published should not be before
+    }
+
     it("honours an explicit synchronous command backup and propagates upload failure") {
       val spark = newSpark(
         "state-sync-command-override",
@@ -2148,6 +2364,31 @@ class OpenIvmRocksDBRegistrySpec extends AnyFunSpec with BeforeAndAfterEach with
       }.getMessage should include("invalid snapshot commit")
     }
 
+    Seq[(String, FirstPublication => File)](
+      "a published generation" -> { f =>
+        OpenIvmStateSync.backupNow(f.spark)
+        new File(f.control, s"commits/${f.commits.last}")
+      },
+      "an uploaded first generation" -> { f =>
+        f.publishInterruptedBeforeCommit()
+        f.pendingRecord
+      }
+    ).foreach { case (kind, publish) =>
+      it(s"refuses $kind in a newer state format by name and changes nothing") {
+        val f = new FirstPublication("state-sync-newer-format")
+        f.put("value")
+        val record = publish(f)
+        val text   = new String(Files.readAllBytes(record.toPath), StandardCharsets.UTF_8)
+        f.overwrite(record, ("OPENIVM_STATE_SNAPSHOT_V4" + text.dropWhile(_ != '\n')).getBytes(StandardCharsets.UTF_8))
+        f.freshDriver()
+        val remote = f.remoteDigests
+        val error  = intercept[StateSyncWriterException](f.value)
+        error.errorClass shouldBe StateSyncWriterException.UnsupportedFormat
+        error.getMessage should include("state format V4")
+        f.localStateFiles shouldBe empty
+        f.remoteDigests shouldBe remote
+      }
+    }
     it("does not cover mutations requested after a synchronous pass starts") {
       val spark = newSpark(
         "state-sync-barrier-arrival",
@@ -2344,7 +2585,8 @@ class OpenIvmRocksDBRegistrySpec extends AnyFunSpec with BeforeAndAfterEach with
       second("reused_bytes") shouldBe Some(payload.length.toLong)
       second("uploaded_objects") shouldBe Some(1L)
       second("uploaded_bytes").get should be < payload.length.toLong
-      second("object_read_back_bytes").get should be >= payload.length.toLong
+      // The first publication's generation names the unchanged object, so it is reused without a read-back.
+      second("object_read_back_bytes").get should be < payload.length.toLong
     }
 
     it("ignores unpublished generations and restores the newest committed snapshot") {

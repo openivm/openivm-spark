@@ -6,9 +6,9 @@ import org.openivm.spark.common.{FeatureGate, MvCatalog, MvMetadata}
 import org.openivm.spark.parity.base.{CdfMode, InterceptMode, IvmParityMode, IvmParitySpecBase}
 
 /** A commit of metadata alone on a view's own Delta table changes none of its rows. ALTER TABLE ... ADD CONSTRAINT and
-  * DROP CONSTRAINT, and a protocol upgrade that only adds support for later writes, are proven maintenance: the view
-  * stays incremental. A metadata change the proof cannot accept, such as support for a new reader feature, is refused
-  * with a typed error that names how to recover, and that recovery works.
+  * DROP CONSTRAINT, turning deletion vectors off or back on, and a protocol upgrade that only adds support for later
+  * writes, are proven maintenance: the view stays incremental. A metadata change the proof cannot accept, such as
+  * support for a new reader feature, is refused with a typed error that names how to recover, and that recovery works.
   */
 abstract class MetadataOnlyTargetCommitScenarios extends IvmParitySpecBase("metadata-only-target-commit") {
   self: IvmParityMode =>
@@ -19,6 +19,9 @@ abstract class MetadataOnlyTargetCommitScenarios extends IvmParitySpecBase("meta
 
   private def body(src: String): String = s"SELECT k, SUM(v) AS s, COUNT(*) AS n FROM $src GROUP BY k"
 
+  // A filtered projection stores its rows in the table its name resolves to, not behind a view.
+  private def projection(src: String): String = s"SELECT k, v FROM $src WHERE v > 0"
+
   private def meta(mv: String): MvMetadata = MvCatalog.lookupStored(spark, TableIdentifier(mv)).get
 
   private def target(mv: String): String = s"delta.`${meta(mv).location}`"
@@ -26,12 +29,12 @@ abstract class MetadataOnlyTargetCommitScenarios extends IvmParitySpecBase("meta
   private def guarded(mv: String): String =
     sql(s"REFRESH MATERIALIZED VIEW $mv EXPECT QUERY HASH '$hash' IF EXISTS").head().getAs[String]("outcome")
 
-  private def create(mv: String): String = {
+  private def create(mv: String, query: String => String = body): String = {
     val src = s"${mv}_src"
     sql(s"CREATE TABLE $src (k STRING, v INT) USING DELTA")
     sql(s"INSERT INTO $src VALUES ('a', 1), ('a', 2), ('b', 3)")
     sql(
-      s"CREATE MATERIALIZED VIEW $mv TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}'='$hash') AS ${body(src)}"
+      s"CREATE MATERIALIZED VIEW $mv TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}'='$hash') AS ${query(src)}"
     )
     src
   }
@@ -39,7 +42,9 @@ abstract class MetadataOnlyTargetCommitScenarios extends IvmParitySpecBase("meta
   // Each statement on the view's own table, then a source write the next refresh applies incrementally. A refresh with
   // nothing to apply proves and publishes a `published` change first; a refresh with the write to apply proves the
   // others before applying it.
-  private def staysIncremental(mv: String, src: String)(changes: (String, Boolean)*): Unit =
+  private def staysIncremental(mv: String, src: String, query: String => String = body)(
+      changes: (String, Boolean)*
+  ): Unit =
     changes.zipWithIndex.foreach { case ((statement, published), index) =>
       withClue(s"$statement: ") {
         val before = meta(mv).lastVersion
@@ -53,7 +58,7 @@ abstract class MetadataOnlyTargetCommitScenarios extends IvmParitySpecBase("meta
         sql(s"INSERT INTO $src VALUES ('c', ${index + 4}), ('a', ${index + 7})")
         guarded(mv) shouldBe "incremental_executed"
         meta(mv).lastVersion should be > end
-        assertMvCorrect(mv, body(src))
+        assertMvCorrect(mv, query(src))
       }
     }
 
@@ -73,6 +78,27 @@ abstract class MetadataOnlyTargetCommitScenarios extends IvmParitySpecBase("meta
       "ALTER TABLE {table} SET TBLPROPERTIES ('delta.feature.allowColumnDefaults'='supported')" -> false
     )
   }
+
+  Seq[(String, String => String)](
+    "an aggregate stored behind its view" -> body,
+    "a filtered projection"               -> projection
+  ).zipWithIndex
+    .foreach { case ((shape, query), i) =>
+      it(s"keeps $shape incremental across turning deletion vectors off and back on on its own table") {
+        val mv         = s"motc_vectors_$i"
+        val src        = create(mv, query)
+        val properties = DeltaLog.forTable(spark, meta(mv).location).update().metadata.configuration
+        properties.get("delta.enableDeletionVectors") shouldBe Some("true")
+        staysIncremental(mv, src, query)(
+          "ALTER TABLE {table} SET TBLPROPERTIES ('delta.enableDeletionVectors'='false')" -> true,
+          "ALTER TABLE {table} SET TBLPROPERTIES ('delta.enableDeletionVectors'='true')"  -> false
+        )
+        sql(s"ALTER TABLE ${target(mv)} SET TBLPROPERTIES ('delta.enableDeletionVectors'='false')")
+        sql(s"INSERT INTO $src VALUES ('d', 5)")
+        sql(s"REFRESH MATERIALIZED VIEW $mv")
+        assertMvCorrect(mv, query(src))
+      }
+    }
 
   it("refuses support for a new reader feature on its own table, with a recovery that works") {
     val mv  = "motc_reader"

@@ -4,7 +4,7 @@ import org.apache.spark.internal.Logging
 import org.apache.spark.sql.{DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.analysis.UnresolvedAttribute
 import org.apache.spark.sql.catalyst.expressions._
-import org.apache.spark.sql.catalyst.optimizer.ColumnPruning
+import org.apache.spark.sql.catalyst.optimizer.{ColumnPruning, InlineCTE}
 import org.apache.spark.sql.catalyst.plans.{ExistenceJoin, Inner, LeftAnti, LeftOuter, LeftSemi}
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.functions.{col, first, lit, struct, sum}
@@ -14,6 +14,7 @@ import org.apache.spark.sql.types.{BinaryType, BooleanType, DateType, StringType
 import org.openivm.spark.common.{
   CdfChangePropagation,
   MvCatalog,
+  MvMetadata,
   MvProjectionSource,
   RefreshTypeCode,
   SparkRefreshRewriter,
@@ -234,6 +235,21 @@ private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with
     Some(replace(Seq(shared), _ => fused) -> "left_join_bounded_lookup_keys")
   }
 
+  /** Whether an intercept refresh's [[derive]] traces a staged change to any input of `analyzed` to the preserved rows
+    * it moves. Only the plan decides it, so CREATE can check it before any change is staged.
+    */
+  def traces(spark: SparkSession, analyzed: LogicalPlan): Boolean = {
+    val plan = scala.util.Try(InlineCTE(alwaysInline = true)(analyzed)).getOrElse(analyzed)
+    def inputs(node: LogicalPlan): Seq[Option[String]] = WindowRefreshSources.identifier(node) match {
+      case Some(id)                      => Seq(Some(id.copy(catalog = None).quotedString))
+      case None if node.children.isEmpty => Seq(None)
+      case None                          => node.children.flatMap(inputs)
+    }
+    val read = inputs(plan)
+    read.nonEmpty && read.forall(_.isDefined) &&
+    derive(spark, plan, read.flatten.distinct, read.flatten.toSet, None, isCdf = false, traceOnly = true).nonEmpty
+  }
+
   def derive(
       spark: SparkSession,
       analyzed: => LogicalPlan,
@@ -247,7 +263,9 @@ private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with
       prepareChangeViews: () => Unit = () => (),
       appendOnlySources: Set[String] = Set.empty,
       directFact: Option[BoundedLeftJoinFact] = None,
-      lookupCut: Option[CdfCreateSnapshots.Captured] = None
+      lookupCut: Option[CdfCreateSnapshots.Captured] = None,
+      traceOnly: Boolean = false,
+      lockedView: String => Option[MvMetadata] = _ => None
   ): Option[Repair] = try {
     val parser   = spark.sessionState.sqlParser
     val resolver = spark.sessionState.conf.resolver
@@ -430,6 +448,9 @@ private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with
       .collectFirst { case node if sourceOf(node).isDefined && node.outputSet.contains(baseKey) => sourceOf(node).get }
       .getOrElse(return None)
     val lookupKey = keySource != observed.head
+    // The plan alone decides whether a change can be traced to the rows it moves.
+    if (traceOnly)
+      return Some(Repair(baseKey.name, targetKey.name, spark.emptyDataFrame, false, None, false, None, 0, None))
 
     def deltaRows(source: String): DataFrame =
       directFact
@@ -463,6 +484,7 @@ private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with
                 if active(source) && lookupRetractions(source) &&
                   (uses.size > 1 || MvCatalog
                     .lookup(spark, parser.parseTableIdentifier(source))
+                    .orElse(lockedView(source))
                     .exists(_.refreshType == RefreshTypeCode.FullRefresh)) =>
               source
           }

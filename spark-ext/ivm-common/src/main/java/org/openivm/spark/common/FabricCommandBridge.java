@@ -23,7 +23,7 @@ public final class FabricCommandBridge {
         private final String schemaJson;
         private final List<Row> rows;
 
-        private Result(String schemaJson, List<Row> rows) {
+        Result(String schemaJson, List<Row> rows) {
             this.schemaJson = schemaJson;
             this.rows = rows;
         }

@@ -55,7 +55,7 @@ class RangeAggregateStateSpec extends IvmParitySpecBase("signed-interval-groups"
     assert(prepare(Some(first.get.stamp), Map.empty)._1.isEmpty)
     val (second, ver2) = prepare(Some(first.get.stamp), original)
     check(second.get)
-    second.get.committed()
+    RangeAggregateState.reclaim(spark, second.get.committed())
     assert(prepare(Some(first.get.stamp), original)._1.isEmpty)
     sql("DELETE FROM segments")
     val (empty, ver3) = prepare(Some(second.get.stamp), ver2)

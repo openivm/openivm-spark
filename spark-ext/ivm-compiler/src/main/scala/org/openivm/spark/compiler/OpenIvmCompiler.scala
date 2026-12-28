@@ -204,9 +204,8 @@ class OpenIvmCompiler private (
     * Each call spawns a fresh `duckdb :memory:` subprocess, so calls from
     * concurrent threads proceed in parallel without contention.
     *
-    * @throws OpenIvmCompileException on a DuckDB or OpenIVM compilation error.
+    * @throws OpenIvmCompileException on a compilation error, including a referenced column whose type DuckDB cannot hold.
     * @throws OpenIvmCompilerTransientException when the CLI helper fails.
-    * @throws NotImplementedError     if a source schema column has an unsupported Spark type.
     * @throws IllegalStateException   if called after [[close]].
     */
   def compile(req: CompileRequest): CompiledRefresh = compile(req, None)
@@ -269,12 +268,21 @@ class OpenIvmCompiler private (
     OpenIvmMetrics.CompilerInflight.incrementAndGet()
     val compileStarted = System.nanoTime()
 
-    // Compute CREATE TABLE DDLs *before* any try-catch so that a
-    // NotImplementedError from an unsupported type propagates directly to the
-    // caller without being caught or wrapped by the CLI error handler below.
+    // A column whose type DuckDB cannot hold, such as a VARIANT or a TIMESTAMP_NTZ, registers under a name no
+    // definition can spell, with a placeholder type (#568). A definition that doesn't read it compiles as it would
+    // without the column. One that reads it by name fails to bind, and one that reads it through `*` carries the name
+    // into its program, which [[OpenIvmCompiler.requireUnregistrableUnread]] refuses, so neither compiles.
     // A source named with a word DuckDB reads as a keyword, such as `do`, registers quoted.
+    val unregistrable = OpenIvmCompiler.unregistrableColumns(req)
     val tableDdls: Seq[(String, String)] = req.sources.toSeq.map { case (name, schema) =>
-      val cols = schema.fields.map(f => s"${quoteDuckdbIdent(f.name)} ${sparkToDuckdbType(f.dataType)}").mkString(", ")
+      val cols = schema.fields
+        .map { f =>
+          unregistrable.find(c => c.source == name && c.column == f.name) match {
+            case Some(column) => s"${quoteDuckdbIdent(column.marker)} BLOB"
+            case None         => s"${quoteDuckdbIdent(f.name)} ${sparkToDuckdbType(f.dataType)}"
+          }
+        }
+        .mkString(", ")
       name -> s"CREATE TABLE ${OpenIvmCompiler.duckdbName(name)} ($cols)"
     }
     val planningViewAlias = req.planningViewAlias
@@ -366,25 +374,28 @@ class OpenIvmCompiler private (
       val decodedSql = SparkFunctionShimSql.decodeNativeSparkLiterals(partial.sql)
       val resultSql  = restore(OpenIvmCompiler.normalizeNativeViewObjects(decodedSql, nativeViewName, planningViewName))
       if (partial.refreshTypeName != "FULL_REFRESH") markers.foreach(_.requireAllSeen())
-      partial.copy(
+      val compiled = partial.copy(
         sql = resultSql,
         nativeSql = Some(partial.sql),
         initialLoadSql = initLoad,
         planningViewAlias = planningViewAlias
       )
+      OpenIvmCompiler.requireUnregistrableUnread(req.viewName, unregistrable, compiled)
+      compiled
     } catch {
       case e: OpenIvmCliCleanupException =>
         retainControl = true
         throw e
       case e: OpenIvmCompileException =>
         persistFailureBundleIfConfigured(req, normalizedViewSql, lastStdout, lastStderr)
-        throw e
+        throw OpenIvmCompiler.namingUnregistrable(req.viewName, unregistrable, e)
       case e: IllegalStateException => throw e
       case e: Exception =>
         persistFailureBundleIfConfigured(req, normalizedViewSql, lastStdout, lastStderr)
-        throw new OpenIvmCompileException(
-          s"DuckDB CLI error during compile of '${req.viewName}': ${e.getMessage}",
-          e
+        throw OpenIvmCompiler.namingUnregistrable(
+          req.viewName,
+          unregistrable,
+          new OpenIvmCompileException(s"DuckDB CLI error during compile of '${req.viewName}': ${e.getMessage}", e)
         )
     } finally {
       OpenIvmMetrics.updateTimer("compiler.compile", System.nanoTime() - compileStarted)
@@ -1407,6 +1418,79 @@ object OpenIvmCompiler {
       throw new NotImplementedError(
         s"Unsupported Spark DataType for DuckDB DDL registration: ${other.typeName}"
       )
+  }
+
+  /** Whether the compiler can register a source column of type `t` with its type. */
+  private[spark] def registrable(t: DataType): Boolean =
+    try {
+      sparkToDuckdbType(t)
+      true
+    } catch { case _: NotImplementedError => false }
+
+  /** A source column whose type DuckDB cannot hold, registered for compile under `marker`. */
+  private[compiler] final case class UnregistrableColumn(
+      source: String,
+      column: String,
+      typeName: String,
+      marker: String
+  )
+
+  /** The columns of `req`'s sources the compiler cannot register with their type, each with a name for it to
+    * register instead that neither `req`'s definition nor any other column holds.
+    */
+  private[compiler] def unregistrableColumns(req: CompileRequest): Seq[UnregistrableColumn] = {
+    val columns = req.sources.toSeq.sortBy(_._1).flatMap { case (source, schema) =>
+      schema.fields.toSeq.filterNot(f => registrable(f.dataType)).map(source -> _)
+    }
+    if (columns.isEmpty) Nil
+    else {
+      val names = req.sources.valuesIterator.flatMap(_.fieldNames).toSet
+      val prefix = Iterator
+        .continually(s"__openivm_unregistrable_${UUID.randomUUID().toString.replace("-", "")}_")
+        .find(p => !req.viewSql.contains(p) && !names.exists(_.contains(p)))
+        .get
+      columns.zipWithIndex.map { case ((source, field), i) =>
+        UnregistrableColumn(source, field.name, field.dataType.typeName, s"$prefix${i}__")
+      }
+    }
+  }
+
+  private def readsUnregistrable(viewName: String, columns: Seq[UnregistrableColumn]): String =
+    s"View '$viewName' reads ${columns.map(c => s"${c.source}.${c.column} (${c.typeName})").mkString(", ")}, " +
+      "whose type the OpenIVM compiler cannot register, so it compiles only to a full recompute"
+
+  /** Refuses a program that carries a column [[unregistrableColumns]] registered under a name, as one that reads it
+    * through `*` does, so that name never reaches a published schema or a Spark plan.
+    */
+  private[compiler] def requireUnregistrableUnread(
+      viewName: String,
+      columns: Seq[UnregistrableColumn],
+      compiled: CompiledRefresh
+  ): Unit = {
+    val programs = Seq(compiled.sql, compiled.initialLoadSql) ++ compiled.nativeSql
+    val read     = columns.filter(c => programs.exists(_.contains(c.marker)))
+    if (read.nonEmpty) throw new OpenIvmCompileException(readsUnregistrable(viewName, read), null)
+  }
+
+  /** `failure`, naming the columns [[unregistrableColumns]] registered under a name that its message quotes, by that
+    * name or by their own, as DuckDB's binder does for a column a definition reads, and spelling each column as the
+    * definition does.
+    */
+  private[compiler] def namingUnregistrable(
+      viewName: String,
+      columns: Seq[UnregistrableColumn],
+      failure: OpenIvmCompileException
+  ): OpenIvmCompileException = {
+    val text    = Option(failure.getMessage).getOrElse("")
+    val message = text.toLowerCase(Locale.ROOT)
+    val named = columns.filter(c =>
+      message.contains(c.marker) || message.contains("\"" + c.column.toLowerCase(Locale.ROOT) + "\"")
+    )
+    if (named.isEmpty) failure
+    else {
+      val shown = columns.foldLeft(text)((t, c) => t.replace(c.marker, s"${c.source}.${c.column}"))
+      new OpenIvmCompileException(s"${readsUnregistrable(viewName, named)}: $shown", failure)
+    }
   }
 
   private val MaintenanceObjectPrefixes = Set(

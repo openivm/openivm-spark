@@ -6,6 +6,7 @@ import org.rocksdb.{
   ColumnFamilyDescriptor,
   ColumnFamilyHandle,
   ColumnFamilyOptions,
+  CompactRangeOptions,
   DBOptions,
   FlushOptions,
   Options,
@@ -166,12 +167,13 @@ object OpenIvmRocksDB {
   }
 
   /** Upgrade only the private copy, before the restore becomes visible to readers. */
-  private[rocksdb] def sealRestoredStore(root: Path, store: String, generation: Option[String]): Unit = {
+  /** Seals a restored store's newest commit with its lineage. Returns whether it had to write the store. */
+  private[rocksdb] def sealRestoredStore(root: Path, store: String, generation: Option[String]): Boolean = {
     val path      = root.resolve(store)
     val manifests = path.resolve("openivm-manifests")
     if (!Files.isRegularFile(path.resolve("CURRENT"))) throw new IOException(Incomplete)
-    if (Files.notExists(manifests)) return
-    versionsIn(manifests).lastOption.foreach { version =>
+    if (Files.notExists(manifests)) return false
+    versionsIn(manifests).lastOption.exists { version =>
       val txn = manifestTxn(manifests, version)
       def sealedCommit(db: RocksDB, internal: ColumnFamilyHandle): Boolean =
         !hasRows(db, internal, skipHead = true) && Option(db.get(internal, NativeHead)).exists { bytes =>
@@ -198,6 +200,7 @@ object OpenIvmRocksDB {
           }
         finally restored.close()
       }
+      !sealedAlready
     }
   }
 
@@ -732,6 +735,7 @@ final class OpenIvmRocksDB(
         catch { case e: IOException => t.addSuppressed(e) }
         throw t
     }
+    OpenIvmStateBarrier.recordWrite(normalizedDbPath)
   }
 
   private def syncManifestDirectories(): Unit = {
@@ -804,6 +808,8 @@ final class OpenIvmRocksDB(
       failed = false
     } finally {
       writeOptions.close()
+      // A failed write may still have applied, so it counts as one.
+      OpenIvmStateBarrier.recordWrite(normalizedDbPath)
       OpenIvmMetrics.RocksDbCommitBatchLastBytes.set(stats.logicalBytes)
       OpenIvmMetrics.RocksDbCommitBatchActiveBytes.set(0L)
       OpenIvmMetrics.recordRocksDbWrite(
@@ -1311,7 +1317,11 @@ final class OpenIvmRocksDB(
     Files.createDirectories(dbDir)
     Files.createDirectories(manifestsDir)
 
-    val allColumnFamilies = (listExistingColumnFamilies() ++ declaredColumnFamilies).distinct
+    val existingColumnFamilies = listExistingColumnFamilies()
+    // Creating the store or one of its column families changes what a publication must carry.
+    val creates = !Files.exists(dbDir.resolve("CURRENT")) ||
+      declaredColumnFamilies.exists(name => !existingColumnFamilies.contains(name))
+    val allColumnFamilies = (existingColumnFamilies ++ declaredColumnFamilies).distinct
     val descriptors = allColumnFamilies.map { name =>
       new ColumnFamilyDescriptor(RocksDBCodec.utf8(name), new ColumnFamilyOptions())
     }
@@ -1328,6 +1338,7 @@ final class OpenIvmRocksDB(
     var openedDb: RocksDB = null
     try {
       openedDb = openNative(options, descriptors, handles)
+      if (creates) OpenIvmStateBarrier.recordWrite(normalizedDbPath)
       dbHandle = openedDb
       columnFamilyHandles = allColumnFamilies.zip(handles.asScala).toMap
       dirtySinceFlush = false
@@ -1575,6 +1586,38 @@ final class OpenIvmRocksDB(
       } finally batch.close()
     }
 
+  /** Drops every row of `columnFamily` below `endKey` with one range tombstone, then compacts the family so the rows
+    * leave its files. Like [[appendUnsynced]] this skips the logical-transaction undo log and the manifest version, so
+    * it is only for diagnostic rows that age out, for which either outcome of a crash is fine. Returns whether any
+    * row was below `endKey`.
+    */
+  private[common] def expireUnsynced(columnFamily: String, endKey: Array[Byte]): Boolean =
+    withNativeHandle("expire_unsynced") {
+      val handle = cf(columnFamily)
+      val first  = dbHandle.newIterator(handle)
+      val expired =
+        try {
+          first.seekToFirst()
+          first.isValid && java.util.Arrays.compareUnsigned(first.key(), endKey) < 0
+        } finally first.close()
+      if (expired) {
+        val batch = new WriteBatch()
+        val stats = new BatchStats
+        try {
+          stats.touch(columnFamily)
+          stats.add(endKey.length.toLong)
+          batch.deleteRange(handle, Array.emptyByteArray, endKey)
+          writePhysicalBatch(batch, stats, syncWalWrite = false)
+        } finally batch.close()
+        // The expired rows sit mostly in the bottommost level, which a default manual compaction skips.
+        val options = new CompactRangeOptions()
+          .setBottommostLevelCompaction(CompactRangeOptions.BottommostLevelCompaction.kForceOptimized)
+        try dbHandle.compactRange(handle, null, null, options)
+        finally options.close()
+      }
+      expired
+    }
+
   /** Keep this database's native handle open for one short, logical catalog
     * operation. Nested reads, scans, and batches reuse the handle and the
     * cross-process lock instead of reopening RocksDB for every key.
@@ -1629,6 +1672,19 @@ final class OpenIvmRocksDB(
         if (!conf.walEnabled) flushDirtyColumnFamilies(dbHandle)
       }
 
+  /** Whether recovery left no transaction behind and [[sealLegacyCommit]] has nothing to seal here under any
+    * publication lineage: the internal family holds no row but the native head, which a store with commits has. A
+    * capture of the same files would then recover and seal nothing (#583). False when that cannot be read.
+    */
+  private[rocksdb] def headSettled: Boolean =
+    try
+      withNativeHandle("head_settled") {
+        val internal = cf(InternalTxnColumnFamilyName)
+        !hasRows(dbHandle, internal, skipHead = true) &&
+        (versionValue <= 0L || dbHandle.get(internal, NativeHead) != null)
+      }
+    catch { case _: RocksDBException => false }
+
   /** Return the family names under the same native lock as the checkpoint, including on a cold open. */
   private[rocksdb] def checkpointTo(destination: java.nio.file.Path): Set[String] = withNativeHandle("checkpoint") {
     sealLegacyCommit(OpenIvmStateBarrier.publicationLineage(normalizedDbPath))
@@ -1649,6 +1705,17 @@ final class OpenIvmRocksDB(
     finally manifests.close()
     columnFamilyHandles.keySet
   }
+
+  /** The sequence number of the newest write. Every write advances it; flushes and compactions do not. */
+  private[rocksdb] def latestSequenceNumber: Long =
+    withNativeHandle("latest_sequence")(dbHandle.getLatestSequenceNumber)
+
+  /** The column families open in this store. */
+  private[rocksdb] def familyNames: Set[String] = columnFamilyHandles.keySet
+
+  /** Compacts one column family's whole key range. */
+  private[rocksdb] def compactFamily(name: String): Unit =
+    withNativeHandle("compact_family")(dbHandle.compactRange(cf(name)))
 
   private[rocksdb] def withCheckpointIdentity[A](body: OpenIvmCheckpointReuse.Identity => A): Option[A] =
     withWriteLock {
@@ -1763,6 +1830,20 @@ final class OpenIvmRocksDB(
     value
   }
 
+  /** Whether any key lies in `[from, until)`, read without its value. A family the store lacks holds none. */
+  private[common] def anyKeyInRange(columnFamily: String, from: Array[Byte], until: Array[Byte]): Boolean =
+    withNativeHandle("key_probe") {
+      columnFamilyHandles.get(columnFamily).exists { family =>
+        val iterator = dbHandle.newIterator(family)
+        try {
+          iterator.seek(from)
+          val found = iterator.isValid && java.util.Arrays.compareUnsigned(iterator.key(), until) < 0
+          iterator.status()
+          found
+        } finally iterator.close()
+      }
+    }
+
   /** Fetch several keys from one column family under one native-handle scope.
     * The result preserves input order and represents missing keys as `None`.
     */
@@ -1876,6 +1957,9 @@ final class OpenIvmRocksDB(
     withWriteLock {
       if (closed) return
       require(minVersionsToRetain >= 0, s"minVersionsToRetain must be >= 0, found $minVersionsToRetain")
+      // Retiring the manifest of a superseded version, like compaction, changes no row and not the version a reader
+      // or a restore uses, so it changes no durable generation: a publication from before it restores the same store,
+      // with that version still retained, and the next publication captures the store without it.
       def body(): Unit = {
         val threshold = readCurrentVersion() - minVersionsToRetain
         manifestVersions.filter(_ < threshold).foreach { version =>
@@ -1891,6 +1975,38 @@ final class OpenIvmRocksDB(
     compactCalls.incrementAndGet()
     ()
   }
+
+  /** Compacts every column family once the live table files number more than `minFiles` and average under
+    * `smallBytes`. That is what a store opened and closed for each small write leaves: RocksDB's own compaction only
+    * moves such files, unmerged, to the bottommost level, which a default manual compaction then skips. A store of
+    * large files is left to RocksDB. Returns whether it compacted.
+    */
+  private[rocksdb] def compactSmallTables(minFiles: Int, smallBytes: Long): Boolean =
+    withNativeHandle("compact_small_tables") {
+      val files = dbHandle.getLiveFilesMetaData.asScala
+      val small = files.size > minFiles && files.iterator.map(_.size).sum < smallBytes * files.size
+      if (small) {
+        val options = new CompactRangeOptions()
+          .setBottommostLevelCompaction(CompactRangeOptions.BottommostLevelCompaction.kForceOptimized)
+        try columnFamilyHandles.values.foreach(handle => dbHandle.compactRange(handle, null, null, options))
+        finally options.close()
+        compactCalls.incrementAndGet()
+      }
+      small
+    }
+
+  /** Drops the SST files that hold only keys of `[from, until)` ranges a delete already covers, and compacts what is
+    * left of those ranges, so their bytes leave the store before its next capture: deletes alone never start the
+    * compaction that would drop them, and keys elsewhere are not rewritten.
+    */
+  private[common] def reclaimRanges(columnFamily: String, ranges: Seq[(Array[Byte], Array[Byte])]): Unit =
+    if (ranges.nonEmpty) withNativeHandle("reclaim_ranges") {
+      val family = cf(columnFamily)
+      dbHandle.deleteFilesInRanges(family, ranges.flatMap { case (from, until) => Seq(from, until) }.asJava, false)
+      ranges.foreach { case (from, until) => dbHandle.compactRange(family, from, until) }
+      compactCalls.incrementAndGet()
+      ()
+    }
 
   def close(): Unit = withWriteLock {
     if (closed) return

@@ -151,7 +151,7 @@ class OpenIvmStateSyncCheckpointCanarySpec extends AnyFunSpec with BeforeAndAfte
         RefreshProfileRow(
           refreshId = refreshId,
           viewName = "canary.profile_only",
-          profileTimestamp = Timestamp.valueOf("2025-01-01 00:00:00"),
+          profileTimestamp = new Timestamp(System.currentTimeMillis()),
           stepOrder = 0,
           stepName = "profile_only_fixture",
           durationMs = 7L,
@@ -429,7 +429,7 @@ class OpenIvmStateSyncCheckpointCanarySpec extends AnyFunSpec with BeforeAndAfte
       )
     }
 
-    it("defers a profile-only mutation after capture until its exact follow-up archive commits") {
+    it("defers a mutation after capture until its exact follow-up archive commits") {
       implicit val executionContext: scala.concurrent.ExecutionContext = scala.concurrent.ExecutionContext.global
       val fixtureRoot                                                  = newDir("late-profile")
       val remote                                                       = new File(fixtureRoot, "remote")
@@ -462,6 +462,11 @@ class OpenIvmStateSyncCheckpointCanarySpec extends AnyFunSpec with BeforeAndAfte
       baseline.archiveSha256 should not be empty
 
       recordProfile(spark, s"profile-before-capture-${UUID.randomUUID()}")
+      OpenIvmStateBarrier.withMutation(spark) {
+        val before = new File(ivmRoot, "triggers/late-profile/before/marker")
+        before.getParentFile.mkdirs()
+        Files.write(before.toPath, Array[Byte](1))
+      }
       val captureStarted       = new CountDownLatch(1)
       val releaseFirstPack     = new CountDownLatch(1)
       val secondCaptureStarted = new CountDownLatch(1)
@@ -493,7 +498,14 @@ class OpenIvmStateSyncCheckpointCanarySpec extends AnyFunSpec with BeforeAndAfte
       val capturedGeneration = OpenIvmStateBarrier.currentMutationGeneration(spark)
 
       val lateProfileId = s"profile-late-${UUID.randomUUID()}"
+      // A profile row alone needs no publication; it rides along with the late durable change.
       recordProfile(spark, lateProfileId)
+      OpenIvmStateBarrier.currentMutationGeneration(spark) shouldBe capturedGeneration
+      OpenIvmStateBarrier.withMutation(spark) {
+        val late = new File(ivmRoot, "triggers/late-profile/late/marker")
+        late.getParentFile.mkdirs()
+        Files.write(late.toPath, Array[Byte](3))
+      }
       val lateRequestedGeneration = OpenIvmStateBarrier.currentMutationGeneration(spark)
       lateRequestedGeneration should be > capturedGeneration
       val lateRequest = request("late-profile-during-capture")
@@ -928,16 +940,21 @@ class OpenIvmStateSyncCheckpointCanarySpec extends AnyFunSpec with BeforeAndAfte
         }
         ()
       }
+      def change(name: String): Unit = OpenIvmStateBarrier.withMutation(spark) {
+        val marker = OpenIvmStatePaths.openIvmRoot(spark).resolve(s"triggers/traced/$name")
+        Files.createDirectories(marker.getParent)
+        Files.write(marker, name.getBytes(StandardCharsets.UTF_8))
+      }
       try {
-        recordProfile(spark, "first")
+        change("first")
         val initial = OpenIvmStateSync.synchronousRequestCountForTesting(spark)
         request("initial")
         firstCopy.await(30, TimeUnit.SECONDS) shouldBe true
-        recordProfile(spark, "second")
+        change("second")
         val second = OpenIvmStateBarrier.currentMutationGeneration(spark)
         request("second")
         awaitSynchronousRequestCount(spark, initial + 2)
-        recordProfile(spark, "third")
+        change("third")
         val third = OpenIvmStateBarrier.currentMutationGeneration(spark)
         third should be > second
         request("third")
@@ -1073,6 +1090,27 @@ class OpenIvmStateSyncCheckpointCanarySpec extends AnyFunSpec with BeforeAndAfte
       }
       rejected.get() shouldBe 0
       OpenIvmStateBarrier.telemetrySinkDisjoint(state.resolve("queue").toUri.toString, conf, state) shouldBe false
+    }
+
+    it("accepts a disjoint telemetry sink whatever filesystem class serves its scheme") {
+      val state = Files.createDirectories(newDir("sink-filesystem-class").toPath.resolve("state")).toRealPath()
+      val conf  = new org.apache.hadoop.conf.Configuration()
+      // As the Hive catalog serves `file:` with a wrapper, and a runtime may serve `abfss:` with its own class.
+      conf.set("fs.file.impl", classOf[org.apache.hadoop.fs.FilterFileSystem].getName)
+      conf.set("fs.abfss.impl", classOf[org.apache.hadoop.fs.FilterFileSystem].getName)
+      val onelake = "abfss://workspace@onelake.dfs.fabric.microsoft.com/lakehouse.Lakehouse/Files/_openivm-telemetry"
+      OpenIvmStateBarrier.telemetrySinkDisjoint(state.resolveSibling("telemetry").toUri.toString, conf, state) shouldBe
+        true
+      OpenIvmStateBarrier.telemetrySinkDisjoint(state.resolve("receipts").toUri.toString, conf, state) shouldBe false
+      OpenIvmStateBarrier.telemetrySinkDisjoint(onelake, conf, state) shouldBe true
+      // Not when its path is the root's own, as a filesystem that writes it to local disk would.
+      OpenIvmStateBarrier.telemetrySinkDisjoint(
+        s"abfss://workspace@onelake.dfs.fabric.microsoft.com${state.resolve("receipts").toUri.getPath}",
+        conf,
+        state
+      ) shouldBe false
+      conf.set("fs.abfss.impl", classOf[org.apache.hadoop.fs.LocalFileSystem].getName)
+      OpenIvmStateBarrier.telemetrySinkDisjoint(onelake, conf, state) shouldBe false
     }
 
     it("accounts for independent queue writes without a span, profile, or synchronous sink") {

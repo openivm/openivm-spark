@@ -89,7 +89,7 @@ final class CdfChangePropagation extends ChangePropagation {
     val logs = DeltaTableVersion.catalogLogs(spark, sources.filterNot(resolved.contains))
     val pending = sources.distinct.flatMap { src =>
       val currentOpt = resolved.get(src).map(_.version).orElse {
-        DeltaTableVersion.currentSnapshotOption(spark, src, logs.get(src)).map { snapshot =>
+        DeltaTableVersion.currentSnapshotOption(spark, src, logs.get(src), statement = true).map { snapshot =>
           // Even a quiet input can supply the current side of another source's signed join term.
           onRead(src, snapshot)
           snapshot.version
@@ -167,7 +167,8 @@ final class CdfChangePropagation extends ChangePropagation {
       batches: Seq[ChangeBatch],
       resolved: Option[DataFrame] = None,
       cdfEnd: Option[Snapshot] = None,
-      exactRows: Option[DataFrame] = None
+      exactRows: Option[DataFrame] = None,
+      net: DataFrame => DataFrame = rows => rows
   ): (String, Option[CdfChangePropagation.RegisteredDeltaView]) = {
     import CdfChangePropagation.RegisteredDeltaView
 
@@ -185,14 +186,15 @@ final class CdfChangePropagation extends ChangePropagation {
             spark,
             sourceTable,
             Map("readChangeFeed" -> "true", "startingVersion" -> from.toString, "endingVersion" -> to.toString),
-            resolved.getOrElse(spark.table(sourceTable)),
+            resolved.getOrElse(StatementSnapshots.table(spark, sourceTable)),
             cdfEnd
           )
         )
 
         val userCols         = sourceSchema.fieldNames.map(n => s"`${n.replace("`", "``")}`").mkString(", ")
         val transformedAlias = s"_openivm_cdf_raw_$short"
-        raw.createOrReplaceTempView(transformedAlias)
+        // `net` may drop change rows that change no column the reading view reads (#544).
+        net(raw).createOrReplaceTempView(transformedAlias)
         val sql = s"""CREATE OR REPLACE TEMP VIEW `$viewName` AS
                      |SELECT $userCols,
                      |       CAST(`_commit_timestamp` AS TIMESTAMP) AS ${CdfChangePropagation.TimestampColumn},

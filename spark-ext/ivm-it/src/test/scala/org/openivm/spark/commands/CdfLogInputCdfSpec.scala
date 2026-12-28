@@ -146,6 +146,44 @@ class CdfLogInputCdfSpec extends IvmParitySpecBase("cdf-log-input") with CdfMode
     spark.catalog.tableExists("cli_tag_dim") shouldBe false
   }
 
+  // Spark's set operations reject VARIANT as they do MAP, so a commit that rewrites the seed's files can't be read as
+  // the difference of its rows: appends stay incremental, and an UPDATE refuses as for a MAP column, rows kept.
+  private def refusesRewrittenVariant(seed: String, view: String, from: String): Unit = {
+    assume(!org.apache.spark.SPARK_VERSION.startsWith("3."), "Spark 3.5 has no VARIANT type")
+    spark.sql(
+      s"CREATE TABLE $seed (id INT, label STRING, doc VARIANT) USING DELTA " +
+        "TBLPROPERTIES ('delta.enableChangeDataFeed'='false', 'delta.enableDeletionVectors'='false')"
+    )
+    spark.sql(s"""INSERT INTO $seed VALUES (1, 'a', parse_json('{"k":1}'))""")
+    sql(s"CREATE MATERIALIZED VIEW $view REFRESH POLICY INCREMENTAL STRICT AS SELECT id, label FROM $from")
+    spark.sql(s"""INSERT INTO $seed VALUES (2, 'b', parse_json('{"k":2}'))""")
+    refreshMv(view)
+    assertMvCorrect(view, s"SELECT id, label FROM $seed")
+    val rows    = spark.table(view).collect().map(_.toString).toSeq.sorted
+    val version = mvDataVersion(view)
+    spark.sql(s"UPDATE $seed SET label = 'z' WHERE id = 1")
+    val refused = intercept[Exception](refreshMv(view))
+    Iterator
+      .iterate[Throwable](refused)(_.getCause)
+      .takeWhile(_ != null)
+      .map(e => String.valueOf(e.getMessage))
+      .mkString(" ") should include("containing maps or variants")
+    spark.table(view).collect().map(_.toString).toSeq.sorted shouldBe rows
+    mvDataVersion(view) shouldBe version
+  }
+
+  it("refuses an UPDATE of a VARIANT seed it reads from its log, as for a MAP column") {
+    refusesRewrittenVariant("cli_vseed", "cli_vseed_mv", "cli_vseed")
+  }
+
+  it("refuses an UPDATE of a VARIANT seed a log-mode subscription reads, as for a MAP column") {
+    refusesRewrittenVariant(
+      "cli_vsub",
+      "cli_vsub_mv",
+      "cli_vsub WITH ('changeFeedMode'='log','skipChangeCommits'='false')"
+    )
+  }
+
   // A roster-shaped Delta table with its change data feed on and two rows.
   private def fedRoster(table: String): Unit = {
     spark.sql(

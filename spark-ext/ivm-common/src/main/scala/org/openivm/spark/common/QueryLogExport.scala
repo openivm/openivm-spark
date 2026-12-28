@@ -4,6 +4,7 @@ import com.fasterxml.jackson.core.{JsonFactory, JsonGenerator}
 import org.apache.spark.SparkConf
 import org.apache.spark.scheduler.{SparkListener, SparkListenerApplicationEnd}
 import org.apache.spark.sql.SparkSession
+import org.apache.spark.sql.openivm.OpenIvmListenerQueue
 
 import java.io.ByteArrayOutputStream
 import java.nio.charset.StandardCharsets.UTF_8
@@ -102,12 +103,15 @@ object QueryLogExport {
       appId,
       _ => {
         val created = new Application(limits(spark.sparkContext.getConf))
-        spark.sparkContext.addSparkListener(new SparkListener {
-          override def onApplicationEnd(event: SparkListenerApplicationEnd): Unit = {
-            applications.remove(appId, created)
-            ()
+        OpenIvmListenerQueue.add(
+          spark.sparkContext,
+          new SparkListener {
+            override def onApplicationEnd(event: SparkListenerApplicationEnd): Unit = {
+              applications.remove(appId, created)
+              ()
+            }
           }
-        })
+        )
         created
       }
     )

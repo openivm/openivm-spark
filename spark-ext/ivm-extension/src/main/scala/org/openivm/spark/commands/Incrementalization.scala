@@ -14,7 +14,19 @@ import org.apache.spark.sql.catalyst.expressions.{
   WindowExpression
 }
 import org.apache.spark.sql.catalyst.expressions.aggregate.AggregateExpression
-import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, Join, LogicalPlan, Sample, Sort, Union, Window}
+import org.apache.spark.sql.catalyst.plans.logical.{
+  Aggregate,
+  Distinct,
+  Filter,
+  Join,
+  LeafNode,
+  LogicalPlan,
+  Sample,
+  SetOperation,
+  Sort,
+  Union,
+  Window
+}
 import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, LogicalRelation}
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.types.{DataType, DateType, LongType, StringType, StructType, TimestampType}
@@ -27,6 +39,7 @@ import org.openivm.spark.common.{
   RefreshTypeCode,
   SparkRefreshRewriter
 }
+import org.openivm.spark.compiler.OpenIvmCompiler
 
 import scala.util.Try
 
@@ -38,6 +51,10 @@ private[spark] object Incrementalization {
   val SampleCode     = "NONDETERMINISTIC_SAMPLE"
   val OperatorCode   = "OPERATOR_NOT_INCREMENTALIZABLE"
   val InputCode      = "INPUT_NOT_IN_DELTA"
+
+  // What a clock reason says the clock does; [[boundedClock]] keeps a reason up to and including it.
+  private val ClockMoves = " changes the view's rows as time passes"
+  private val ClockReads = " reads the clock"
 
   private val olderEngine = new ThreadLocal[java.lang.Boolean] {
     override def initialValue(): java.lang.Boolean = java.lang.Boolean.FALSE
@@ -109,7 +126,7 @@ private[spark] object Incrementalization {
     if (MvDeterminism.isTimeDependent(e))
       Finding(
         ExpressionCode,
-        s"$described reads the clock, and the engine cannot bind it to one instant for this view, so maintained " +
+        s"$described$ClockReads, and the engine cannot bind it to one instant for this view, so maintained " +
           "rows drift from a recompute. Compare against a timestamp stored in a source column instead.",
         clock = true
       )
@@ -140,8 +157,10 @@ private[spark] object Incrementalization {
     val aggregates = unmaintained(analyzed)
     val formats    = if (reason == "compile_failed") perRowFormats(analyzed) else Nil
     val shared     = if (reason == "compile_failed") sharedTableNames(sources) else Nil
+    val types      = if (reason == "compile_failed") unregistrableColumns(analyzed) else Nil
     if (reason == MvDryCompile.NoSignedInputPlanReason) Seq(noInputPlan(analyzed, sources))
     else if (shared.nonEmpty) shared
+    else if (types.nonEmpty) types
     else if (formats.nonEmpty) formats
     else if (clocks.nonEmpty && RecomputeReasons(reason)) clocks
     else if (aggregates.nonEmpty && RecomputeReasons(reason))
@@ -187,6 +206,49 @@ private[spark] object Incrementalization {
               "REFRESH POLICY AUTO or FULL."
           )
       }
+
+  /** Source columns the definition reads whose type the incremental compiler can't register, such as a VARIANT or a
+    * TIMESTAMP_NTZ (#568). The compiler registers the columns a definition doesn't read without their type, so only
+    * the read ones are named.
+    */
+  private def unregistrableColumns(analyzed: LogicalPlan): Seq[Finding] = {
+    val read = analyzed.output.map(_.exprId).toSet ++ analyzed
+      .collectWithSubqueries {
+        case union: Union                         => union.children.flatMap(_.output)
+        case distinct: Distinct                   => distinct.child.output
+        case operation: SetOperation              => operation.left.output ++ operation.right.output
+        case node if !node.isInstanceOf[LeafNode] => node.expressions.flatMap(_.references)
+      }
+      .flatten
+      .map(_.exprId)
+    val columns = analyzed
+      .collectWithSubqueries { case leaf: LeafNode =>
+        // A relation's own columns carry no qualifier, so name them by its table.
+        val table = leaf match {
+          case relation: LogicalRelation      => relation.catalogTable.map(_.identifier.table)
+          case relation: DataSourceV2Relation => relation.identifier.map(_.name())
+          case relation: HiveTableRelation    => Some(relation.tableMeta.identifier.table)
+          case _                              => None
+        }
+        leaf.output.map(column => (table.orElse(column.qualifier.lastOption), column))
+      }
+      .flatten
+      .collect {
+        case (table, column) if read(column.exprId) && !OpenIvmCompiler.registrable(column.dataType) =>
+          s"${table.fold("")(_ + ".")}${column.name} (${column.dataType.typeName})"
+      }
+      .distinct
+    if (columns.isEmpty) Nil
+    else
+      Seq(
+        Finding(
+          OperatorCode,
+          s"The query reads ${columns.mkString(", ")}, whose type the incremental compiler can't register, so every " +
+            "refresh would recompute the whole view. Leave the column out of the query, or use REFRESH POLICY AUTO " +
+            "or FULL."
+        )
+      )
+  }
 
   /** Tracks maintaining the LEFT JOIN NULL tests the row-level program gets wrong. */
   private[spark] val LeftJoinIssue = "https://github.com/openivm/openivm-spark/issues/383"
@@ -431,12 +493,13 @@ private[spark] object Incrementalization {
           Finding(
             OperatorCode,
             s"The query keeps the rows that the distinct values of $column from $tables don't match, as NOT EXISTS, " +
-              "LEFT ANTI JOIN or a LEFT JOIN tested for NULL do. In intercept mode a refresh misses the rows a " +
-              s"change to the lookup moves when the lookup computes the column it is compared on ($ComputedLookupIssue)" +
-              ", so INCREMENTAL STRICT would refuse every refresh after the lookup changes " +
-              s"(${MvCommandHelper.ComputedLookupReason}). Compute $column as a column of a materialized view that " +
-              "this one reads and compare that column, or use REFRESH POLICY AUTO, which recomputes the view after " +
-              "the lookup changes, or FULL."
+              "LEFT ANTI JOIN or a LEFT JOIN tested for NULL do. In intercept mode a refresh finds the rows a change " +
+              "to a lookup that computes the column it is compared on moves only when the query LEFT JOINs one table " +
+              "or view to lookups on the right, each reading one table or view row by row, by equalities only, the " +
+              s"first comparing a column the query outputs as it is ($ComputedLookupIssue), so INCREMENTAL STRICT " +
+              s"would refuse every refresh after the lookup changes (${MvCommandHelper.ComputedLookupReason}). Write " +
+              s"it that way, compute $column as a column of a materialized view that this one reads and compare " +
+              "that column, or use REFRESH POLICY AUTO, which recomputes the view after the lookup changes, or FULL."
           )
         }
       }
@@ -521,11 +584,12 @@ private[spark] object Incrementalization {
       program: => Seq[String],
       sources: Seq[String],
       schemas: Map[String, StructType],
-      prefix: Seq[String]
+      prefix: Seq[String],
+      groupedPlan: => Boolean
   ): Seq[Finding] =
     if (
       !scopedWindowRefresh(policy, refreshType, propagation, ordinaryCut) ||
-      !WindowPartitionKeys.partitioned(analyzed) || !scopedProgram(spark, view, program)
+      !WindowPartitionKeys.partitioned(analyzed) || !scopedProgram(view, program)
     ) Nil
     else {
       // A joined or unioned window can also be repaired from a keyed change feed, which picks its own owners.
@@ -533,6 +597,8 @@ private[spark] object Incrementalization {
       Try(
         WindowPartitionKeys.untraced(spark, analyzed, refreshType, sources, schemas, prefix, fixedOwners)
       ).toOption.flatten.toSeq
+        // The flag alone does not bypass this trace: REFRESH needs an actual grouped program (#460).
+        .filterNot(_ => FeatureGate.groupedWindowStateEnabled(spark) && groupedPlan)
         .map { case (inputs, reason) =>
           val change =
             if (inputs.size == 1) s"a change to ${inputs.head}" else s"changes to ${inputs.mkString(", ")} together"
@@ -606,9 +672,51 @@ private[spark] object Incrementalization {
       .nonEmpty
   }
 
+  /** The error of a STRICT refresh, of type `refreshType`, that refuses the changes to `inputs`, such as a change an
+    * earlier release's CREATE accepted although the refresh can't trace it. `refusal` is the planner's own error, with
+    * `reason`. The refresh writes nothing (#460).
+    */
+  def refusedRefresh(
+      view: String,
+      refreshType: Int,
+      inputs: Seq[String],
+      reason: String,
+      refusal: Throwable
+  ): AnalysisException = {
+    val repaired = refreshType match {
+      case RefreshTypeCode.GroupRecompute   => "groups"
+      case RefreshTypeCode.SimpleProjection => "rows"
+      case _                                => "window partitions"
+    }
+    val changes = inputs match {
+      case Seq()      => "this refresh"
+      case Seq(input) => s"the change to $input"
+      case _          => s"the changes to ${inputs.mkString(", ")}"
+    }
+    new AnalysisException(
+      "_LEGACY_ERROR_TEMP_2273",
+      Map(
+        "message" ->
+          (s"MATERIALIZED_VIEW_NOT_INCREMENTALIZABLE: $view cannot refresh under INCREMENTAL STRICT: $OperatorCode" +
+            lines(
+              Seq(
+                Finding(
+                  OperatorCode,
+                  s"INCREMENTAL STRICT refreshes this view by the $repaired a change reaches, and refused $changes: " +
+                    s"$reason. This refresh wrote nothing, and the view keeps its last refreshed rows. Rewrite that " +
+                    s"part of the query, or run ALTER MATERIALIZED VIEW $view SET REFRESH POLICY AUTO, which " +
+                    "recomputes what it can't trace."
+                )
+              )
+            ))
+      ),
+      Some(refusal)
+    )
+  }
+
   // The refresh traces a STRICT window's changed partitions when its program would delete the whole window or diff the
   // whole result, and keeps no running window state of its own, unless grouped window state maintains the view.
-  private def scopedProgram(spark: SparkSession, view: TableIdentifier, program: Seq[String]): Boolean = {
+  private def scopedProgram(view: TableIdentifier, program: Seq[String]): Boolean = {
     // CREATE's dry rewrite materializes the old snapshot that a refresh reads as a view pinned to the target's version.
     val materialized = """(?is)^\s*CREATE\s+TABLE\s+(`?openivm_old_[A-Za-z0-9_]+`?)\s+USING\s+DELTA\s+AS\s+(.*)$""".r
     val statements = program.map(SparkRefreshRewriter.stripExecutionMarker).map {
@@ -617,7 +725,7 @@ private[spark] object Incrementalization {
     }
     val running = """(?is)\s*CREATE\s+OR\s+REPLACE\s+TEMPORARY\s+VIEW\s+`?openivm_run_.*""".r.pattern
     val targets = Seq(view, MvCommandHelper.dataTableId(view)).map(MvCommandHelper.sqlIdent)
-    !FeatureGate.groupedWindowStateEnabled(spark) && !statements.exists(running.matcher(_).matches()) &&
+    !statements.exists(running.matcher(_).matches()) &&
     targets.exists { target =>
       statements.exists(_.trim.stripSuffix(";").trim.equalsIgnoreCase(s"DELETE FROM $target")) ||
       WindowResultDiffProgram.affectedSnapshot(statements, view.table, target).nonEmpty
@@ -667,11 +775,28 @@ private[spark] object Incrementalization {
   private def placedClock(name: String, place: String): Finding =
     Finding(
       ExpressionCode,
-      s"$name() in $place changes the view's rows as time passes, so every refresh recomputes the whole view. " +
+      s"$name() in $place$ClockMoves, so every refresh recomputes the whole view. " +
         "Compute it in the query that reads the view instead. A clock in WHERE, such as a lookback like " +
         "t >= date_sub(current_date(), 7), is allowed.",
       clock = true
     )
+
+  /** A clock reason for a view that CLOCK_WINDOW_RECOMPUTE would maintain but for the size of the input its reason
+    * `code` names: what the clock does, and that it can stay where it is, instead of where to move it.
+    */
+  def boundedClock(finding: Finding, code: String): Finding =
+    if (!finding.clock || finding.code != ExpressionCode) finding
+    else
+      Seq(ClockMoves, ClockReads)
+        .map(effect => effect -> finding.message.indexOf(effect))
+        .collectFirst { case (effect, at) if at >= 0 => finding.message.take(at) + effect }
+        .fold(finding) { subject =>
+          finding.copy(message =
+            s"$subject. ${RefreshTypeCode.ClockWindowRecomputeName} handles that by recomputing the view at each " +
+              s"refresh's instant; it refuses this view only for the size of the input that $code names, so the " +
+              "clock can stay where it is."
+          )
+        }
 
   /** Why no plan maintains a query over inputs read with change-feed options (`WITH ('changeFeedMode' = ...)`). */
   def noInputPlan(analyzed: LogicalPlan, sources: Seq[String]): Finding = {

@@ -1,7 +1,7 @@
 package org.openivm.spark.common
 
 import org.apache.spark.sql.SparkSession
-import org.openivm.spark.common.rocksdb.OpenIvmRocksDBRegistry
+import org.openivm.spark.common.rocksdb.{OpenIvmRocksDB, OpenIvmRocksDBRegistry, RocksDBCodec}
 import org.scalatest.BeforeAndAfterAll
 import org.scalatest.funspec.AnyFunSpec
 import org.scalatest.matchers.should.Matchers
@@ -29,6 +29,8 @@ class RefreshProfileCatalogSpec extends AnyFunSpec with BeforeAndAfterAll with M
       .config("spark.sql.catalog.spark_catalog", "org.apache.spark.sql.delta.catalog.DeltaCatalog")
       .config("spark.sql.warehouse.dir", warehouseDir)
       .config("spark.ui.enabled", "false")
+      // The fixture rows carry fixed past timestamps.
+      .config(FeatureGate.ProfileRetentionKey, "0")
       .getOrCreate()
   }
 
@@ -246,6 +248,160 @@ class RefreshProfileCatalogSpec extends AnyFunSpec with BeforeAndAfterAll with M
       val out = RefreshProfileCatalog.scanAll(spark)
       out.map(_.stepOrder) shouldBe Seq(0, 1000, Int.MaxValue)
       out.zip(rows).foreach { case (actual, expected) => assertRowRoundTrips(actual, expected) }
+    }
+  }
+
+  describe("RefreshProfileCatalog retention") {
+    val day = 86400000L
+
+    def evidence(refreshId: String, view: String, epochMs: Long): RefreshProfileRow =
+      row(refreshId, view, epochMs, 9, RefreshProfileCatalog.EvidenceStep, 0L, s"""{"view":"$view"}""")
+
+    def withRetention[A](value: String)(body: => A): A = {
+      spark.conf.set(FeatureGate.ProfileRetentionKey, value)
+      RefreshProfileCatalog.resetExpiryForTesting()
+      try body
+      finally spark.conf.set(FeatureGate.ProfileRetentionKey, "0")
+    }
+
+    // Writes `rows` as an engine before views' latest evidence did: into the profile family only.
+    def writeLegacy(rows: Seq[RefreshProfileRow]): OpenIvmRocksDB = {
+      val db = OpenIvmRocksDBRegistry.getOrOpen(
+        spark,
+        RefreshProfileCatalog.dbPath(spark),
+        RefreshProfileCatalog.ColumnFamilies
+      )
+      db.appendUnsynced(
+        RefreshProfileCatalog.CfName,
+        rows.map { r =>
+          RocksDBCodec.compositeKey(
+            Seq(
+              RocksDBCodec.encodeLongBE(r.profileTimestamp.getTime * 1000L),
+              RocksDBCodec.utf8(r.refreshId),
+              RocksDBCodec.encodeLongBE(r.stepOrder.toLong)
+            )
+          ) -> RocksDBCodec.compositeKey(
+            Seq(
+              RocksDBCodec.utf8(r.viewName),
+              RocksDBCodec.utf8(r.stepName),
+              RocksDBCodec.encodeLongBE(r.durationMs),
+              RocksDBCodec.utf8(r.detail)
+            )
+          )
+        }
+      )
+      db
+    }
+
+    it("drops rows older than the retention on a later write, but keeps each view's latest evidence") {
+      RefreshProfileCatalog.ensureTables(spark)
+      RefreshProfileCatalog.removeAll(spark)
+      val now        = System.currentTimeMillis()
+      val idleLatest = evidence("idle_latest", "default.idle", now - 2 * day)
+      val busy       = evidence("busy_new", "default.busy", now - 3600000L)
+      val busyStep   = row("busy_new", "default.busy", now - 3600000L, 0, "compile", 5L, "")
+      RefreshProfileCatalog.record(
+        spark,
+        Seq(
+          evidence("idle_old", "default.idle", now - 3 * day),
+          idleLatest,
+          evidence("busy_old", "default.busy", now - 3 * day),
+          row("busy_old", "default.busy", now - 3 * day, 0, "compile", 5L, "")
+        )
+      )
+      RefreshProfileCatalog.record(spark, Seq(busy, busyStep))
+
+      val tail = row("busy_tail", "default.busy", now, 0, "compile", 1L, "")
+      withRetention("1d")(RefreshProfileCatalog.record(spark, Seq(tail)))
+
+      val out = RefreshProfileCatalog.scanAll(spark)
+      out.map(r => r.refreshId -> r.stepName) shouldBe Seq(
+        "idle_latest" -> RefreshProfileCatalog.EvidenceStep,
+        "busy_new"    -> "compile",
+        "busy_new"    -> RefreshProfileCatalog.EvidenceStep,
+        "busy_tail"   -> "compile"
+      )
+      out.zip(Seq(idleLatest, busyStep, busy, tail)).foreach { case (actual, expected) =>
+        assertRowRoundTrips(actual, expected)
+      }
+      RefreshProfileCatalog.evidence(spark, "default.idle").map(_.refreshId) shouldBe Seq("idle_latest")
+      RefreshProfileCatalog.evidence(spark, "default.busy").map(_.refreshId) shouldBe Seq("busy_new")
+      RefreshProfileCatalog.latestEvidence(spark, "default.busy").map(_.refreshId) shouldBe Some("busy_new")
+    }
+
+    it("keeps the evidence the latest write recorded as a view's latest, even from a clock that ran behind") {
+      RefreshProfileCatalog.ensureTables(spark)
+      RefreshProfileCatalog.removeAll(spark)
+      val now = System.currentTimeMillis()
+      RefreshProfileCatalog.record(spark, Seq(evidence("ahead", "default.skew", now)))
+      RefreshProfileCatalog.record(spark, Seq(evidence("behind", "default.skew", now - 3600000L)))
+
+      RefreshProfileCatalog.latestEvidence(spark, "default.skew").map(_.refreshId) shouldBe Some("behind")
+      RefreshProfileCatalog.evidence(spark, "default.skew").map(_.refreshId) shouldBe Seq("behind", "ahead")
+    }
+
+    it("keeps the newest evidence of each view in a store written before it, durably, before dropping rows") {
+      RefreshProfileCatalog.ensureTables(spark)
+      RefreshProfileCatalog.removeAll(spark)
+      val now     = System.currentTimeMillis()
+      val written = evidence("legacy_new", "default.legacy", now - 2 * day)
+      val db      = writeLegacy(Seq(evidence("legacy_old", "default.legacy", now - 3 * day), written))
+      RefreshProfileCatalog.latestEvidence(spark, "default.legacy") shouldBe None
+
+      val syncs = new java.util.concurrent.atomic.AtomicInteger(0)
+      try {
+        db.setBeforeSyncWalHookForTesting(() => syncs.incrementAndGet())
+        withRetention("1d")(
+          RefreshProfileCatalog.record(spark, Seq(row("later", "default.other", now, 0, "x", 1L, "")))
+        )
+      } finally db.setBeforeSyncWalHookForTesting(() => ())
+      syncs.get() should be > 0
+
+      OpenIvmRocksDBRegistry.close(RefreshProfileCatalog.dbPath(spark))
+      assertRowRoundTrips(
+        RefreshProfileCatalog.latestEvidence(spark, "default.legacy").getOrElse(fail("no latest evidence")),
+        written
+      )
+      RefreshProfileCatalog.scanAll(spark).map(_.refreshId) shouldBe Seq("legacy_new", "later")
+    }
+
+    it("forgets a dropped view's latest evidence and leaves its profile rows to the retention") {
+      RefreshProfileCatalog.ensureTables(spark)
+      RefreshProfileCatalog.removeAll(spark)
+      val now      = System.currentTimeMillis()
+      val recorded = evidence("gone_1", "default.gone", now - 2 * day)
+      RefreshProfileCatalog.record(spark, Seq(recorded))
+      RefreshProfileCatalog.latestEvidence(spark, "default.gone").map(_.refreshId) shouldBe Some("gone_1")
+
+      RefreshProfileCatalog.forgetView(spark, "default.gone")
+
+      RefreshProfileCatalog.latestEvidence(spark, "default.gone") shouldBe None
+      RefreshProfileCatalog.evidence(spark, "default.gone").map(_.refreshId) shouldBe Seq("gone_1")
+
+      // The first write that drops rows indexes the store's earlier evidence, which must not bring the view back.
+      withRetention("1d")(RefreshProfileCatalog.record(spark, Seq(evidence("fresh_1", "default.fresh", now))))
+      RefreshProfileCatalog.evidence(spark, "default.gone") shouldBe empty
+      RefreshProfileCatalog.scanAll(spark).map(_.refreshId) shouldBe Seq("fresh_1")
+    }
+
+    it("forgets a view dropped first in a store written before it, and keeps the newest evidence of the others") {
+      RefreshProfileCatalog.ensureTables(spark)
+      RefreshProfileCatalog.removeAll(spark)
+      val now  = System.currentTimeMillis()
+      val kept = evidence("kept_1", "default.kept", now - 2 * day)
+      writeLegacy(Seq(evidence("dropped_1", "default.dropped", now - 2 * day), kept))
+
+      RefreshProfileCatalog.forgetView(spark, "default.dropped")
+      withRetention("1d")(
+        RefreshProfileCatalog.record(spark, Seq(row("later", "default.other", now, 0, "x", 1L, "")))
+      )
+
+      RefreshProfileCatalog.evidence(spark, "default.dropped") shouldBe empty
+      assertRowRoundTrips(
+        RefreshProfileCatalog.latestEvidence(spark, "default.kept").getOrElse(fail("no latest evidence")),
+        kept
+      )
+      RefreshProfileCatalog.scanAll(spark).map(_.refreshId) shouldBe Seq("kept_1", "later")
     }
   }
 

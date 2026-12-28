@@ -14,7 +14,8 @@ import org.openivm.spark.streaming.StreamingDependencyWitness
   * storage with it and keeps the public view (#438). Under state sync, DROP MATERIALIZED VIEW proves the view from
   * OpenIVM's own row and its missing storage, as for a view whose relations went too (#433), and releases those
   * relations with the registration and the views that read it. A relation it cannot prove its own stays, and the DROP
-  * refuses.
+  * refuses. Until that DROP, a refresh or ALTER of the view, and the refresh of a view that reads it, refuse before they
+  * change anything and name that DROP and CREATE (#479).
   */
 abstract class LostStorageKeptViewScenarios extends IvmParitySpecBase("lost-storage-kept-view") {
   self: IvmParityMode =>
@@ -49,6 +50,11 @@ abstract class LostStorageKeptViewScenarios extends IvmParitySpecBase("lost-stor
   private def delete(location: String): Unit = {
     val path = new Path(location)
     path.getFileSystem(spark.sessionState.newHadoopConf()).delete(path, true) shouldBe true
+  }
+
+  private def present(location: String): Boolean = {
+    val path = new Path(location)
+    path.getFileSystem(spark.sessionState.newHadoopConf()).exists(path)
   }
 
   private def retired(meta: MvMetadata): Boolean = StreamingDependencyWitness.retiredUnderRegistration(spark, meta)
@@ -178,5 +184,75 @@ abstract class LostStorageKeptViewScenarios extends IvmParitySpecBase("lost-stor
     spark.table("default.lsp_e_sum").count() shouldBe spark.table("default.lsp_e_src").count()
     spark.table("default.lsp_f_sum__ivm_data").collect() shouldBe Array(Row("z", 1L))
     registered("default.lsp_f_sum") shouldBe true
+  }
+
+  it("refuses to refresh or alter a view whose storage was deleted, naming the DROP and CREATE that recover it") {
+    build("lsp_g")
+    val original = lose("lsp_g_sum", backing = false)
+    sql("INSERT INTO lsp_g_src VALUES (6, 'e', 50)")
+    Seq(
+      "REFRESH MATERIALIZED VIEW lsp_g_sum",
+      s"REFRESH MATERIALIZED VIEW lsp_g_sum EXPECT QUERY HASH '$Hash' IF EXISTS",
+      "ALTER MATERIALIZED VIEW lsp_g_sum SET REFRESH POLICY FULL"
+    ).foreach { statement =>
+      withClue(statement) {
+        val refused = intercept[IllegalStateException](sql(statement).collect()).getMessage
+        refused should include(s"no Delta table is at ${original.location}: its storage was deleted")
+        refused should include("Nothing was modified. Run DROP MATERIALIZED VIEW `")
+        refused should endWith("lsp_g_sum` and CREATE it again")
+      }
+    }
+    rows("lsp_g_sum") shouldBe Seq(original)
+    Seq("lsp_g_sum", "lsp_g_sum__ivm_data").foreach(name => withClue(name)(registered(name) shouldBe true))
+    present(original.location) shouldBe false
+    sql("DROP MATERIALIZED VIEW lsp_g_sum").collect()
+    create("lsp_g")
+    exact("lsp_g")
+  }
+
+  it("names the DROP that also drops its readers, for the view and for the refresh of a view that reads it") {
+    build("default.lsp_h", "default.lsp_h_big")
+    val original = lose("default.lsp_h_sum", backing = true)
+    val remedy =
+      "Run DROP MATERIALIZED VIEW `default`.`lsp_h_sum`, which also drops the views and streaming tables that read " +
+        "it, and CREATE them again"
+    val own = intercept[IllegalStateException](refreshMv("default.lsp_h_sum")).getMessage
+    own should include(s"no Delta table is at ${original.location}")
+    own should endWith(remedy)
+    val reader = intercept[IllegalStateException](refreshMv("default.lsp_h_big")).getMessage
+    reader should include("cannot read upstream materialized view `default`.`lsp_h_sum`")
+    reader should endWith(remedy)
+    rows("default.lsp_h_sum") shouldBe Seq(original)
+    dropped(sql("DROP MATERIALIZED VIEW default.lsp_h_sum").collect()) shouldBe Seq("materialized" -> "lsp_h_big")
+    create("default.lsp_h", "default.lsp_h_big")
+    exact("default.lsp_h", "default.lsp_h_big")
+  }
+
+  it("names removing the files left without a Delta table first, since DROP refuses while they remain") {
+    build("lsp_i")
+    val original = row("lsp_i_sum")
+    delete(s"${original.location}/_delta_log")
+    val refused = intercept[IllegalStateException](refreshMv("lsp_i_sum")).getMessage
+    refused should include("files that OpenIVM did not record deleting remain there. Nothing was modified.")
+    refused should endWith(
+      s"Remove ${original.location}, then run DROP MATERIALIZED VIEW `lsp_i_sum` and CREATE it again"
+    )
+    intercept[Exception](sql("DROP MATERIALIZED VIEW lsp_i_sum").collect())
+    rows("lsp_i_sum") shouldBe Seq(original)
+    delete(original.location)
+    sql("DROP MATERIALIZED VIEW lsp_i_sum").collect()
+    create("lsp_i")
+    exact("lsp_i")
+  }
+
+  it("keeps refusing a view whose location holds another Delta table as that other table") {
+    build("lsp_j")
+    val original = lose("lsp_j_sum", backing = false)
+    spark.range(3).write.format("delta").save(original.location)
+    val refused = intercept[IllegalStateException](refreshMv("lsp_j_sum")).getMessage
+    refused should not include "no Delta table is at"
+    refused should include("Delta table ID")
+    rows("lsp_j_sum") shouldBe Seq(original)
+    spark.read.format("delta").load(original.location).count() shouldBe 3L
   }
 }
