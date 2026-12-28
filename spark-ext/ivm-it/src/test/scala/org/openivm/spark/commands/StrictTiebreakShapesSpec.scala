@@ -101,18 +101,35 @@ class StrictTiebreakShapesSpec extends IvmParitySpecBase("strict-tiebreak-shapes
   }
 
   it(
-    "names an aggregate without an incremental plan and keeps a struct(*) after a unique key from changing a verdict"
+    "repairs exact percentile and median groups, but refuses order-dependent approximate percentiles"
   ) {
     sql("CREATE TABLE sts_pct_src (k INT, v BIGINT) USING DELTA")
     def explain(query: String): (Boolean, String) = {
       val row = sql(s"EXPLAIN CREATE MATERIALIZED VIEW sts_pct_mv REFRESH POLICY INCREMENTAL STRICT AS $query").head()
       (row.getString(0).contains("\"eligible\":true"), row.getAs[String]("plan"))
     }
-    val grouped          = "SELECT k, PERCENTILE(v, 0.5) p50 FROM sts_pct_src GROUP BY k"
-    val (eligible, plan) = explain(grouped)
-    eligible shouldBe false
-    plan should include("- OPERATOR_NOT_INCREMENTALIZABLE: percentile(...) in this query has no incremental plan")
-    plan should not include "signed_delta_recompute_verified"
+    val grouped = "SELECT k, PERCENTILE(v, 0.5) p50 FROM sts_pct_src GROUP BY k"
+    explain(grouped)._1 shouldBe true
+    explain(grouped.replace("PERCENTILE(", "PERCENTILE_APPROX("))._1 shouldBe false
+    val exact = grouped.replace(" p50", " p50, MEDIAN(v) med")
+    sql("INSERT INTO sts_pct_src VALUES (NULL, 2), (NULL, 2), (NULL, 8), (NULL, 10), (1, NULL), (2, 42), (3, 7)")
+    create("sts_pct_base", "SELECT k, v FROM sts_pct_src")
+    create("sts_pct_mv", exact.replace("sts_pct_src", "sts_pct_base"))
+    val initial = mvDataVersion("sts_pct_mv")
+    MvCatalog.lookup(spark, TableIdentifier("sts_pct_mv")).get.refreshType shouldBe RefreshTypeCode.GroupRecompute
+    Seq("UPDATE sts_pct_src SET k = 1 WHERE v = 8", "DELETE FROM sts_pct_src WHERE k = 2").foreach { mutation =>
+      sql(mutation)
+      refresh("sts_pct_base")
+      refresh("sts_pct_mv").getAs[String]("outcome") shouldBe "incremental_executed"
+      assertMvCorrect("sts_pct_mv", exact)
+    }
+    spark.read
+      .format("delta")
+      .option("readChangeFeed", "true")
+      .option("startingVersion", initial + 1)
+      .load(mvDataLocation("sts_pct_mv"))
+      .where("k = 3")
+      .count() shouldBe 0L
     val ranked = s"SELECT ROW_NUMBER() OVER (ORDER BY a.k) rn, a.* FROM ($grouped) a"
     explain(ranked)._1 shouldBe true
     explain(ranked.replace("ORDER BY a.k", "ORDER BY a.k, STRUCT(*)"))._1 shouldBe true
