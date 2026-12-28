@@ -54,8 +54,35 @@ object FeatureGate {
   val StateSyncUriKey: String        = "spark.openivm.stateSync.uri"
   val GuardedStateSyncUriKey: String = "spark.openivm.stateSync.guarded.uri"
 
-  /** Use V3 from the first publication. Roots that outgrow V2 or already use V3 always use V3. */
+  /** Use V3 from the first publication. Roots that outgrow V2 always use V3. A root that already uses V3 keeps it,
+    * unless an application starts with this set to `false`: it then publishes V2 again while the root holds no
+    * V3-only state (see [[StateSyncIncrementalOneWayKey]]) and fits V2, so a build without V3 can read it.
+    */
   val StateSyncIncrementalEnabledKey: String = "spark.openivm.stateSync.incremental.enabled"
+
+  /** The operator's commitment to V3 (default `false`). Once a V3 generation is committed, new retained-input
+    * segments use the `retained_blocks` column family, which only V3 publishes and only a build with V3 reads. Until
+    * then they keep the layout every build reads, so the root can go back to V2. An application that starts with
+    * [[StateSyncIncrementalEnabledKey]] set to `false` keeps that layout even when this is set.
+    */
+  val StateSyncIncrementalOneWayKey: String = "spark.openivm.stateSync.incremental.oneWay.enabled"
+
+  /** Reuse what the V3 generation a root descends from holds (default `true`): carry stores unchanged since, keep
+    * table files that are the same files on disk, and keep that generation's objects without a status call or a
+    * read-back. Store reuse needs single-process RocksDB. With `false`, every store is captured and every object is
+    * checked.
+    */
+  val StateSyncConfirmedReuseEnabledKey: String = "spark.openivm.stateSync.confirmedReuse.enabled"
+
+  /** Delete the V3 objects that no retained generation references. Each publication writes new objects into a
+    * namespace of its own and reuses only objects of the generation it descends from, so a delete that lands late, as
+    * from a writer that stalled after it confirmed its lease, never removes an object that a later generation
+    * references. Unset, deletion follows the writer lease: on while it fences the root's writers, off without one
+    * ([[StateSyncWriterLeaseEnabledKey]] `false`), since nothing then fences a delete. `true` deletes without a lease
+    * too, which is safe only while one application at a time writes the root. With `false`, objects stay, and only
+    * stale staged uploads, which no generation references, are deleted.
+    */
+  val StateSyncObjectDeletionEnabledKey: String = "spark.openivm.stateSync.incremental.objectDeletion.enabled"
 
   /** Opt in to mutation-covered coalescing for synchronous state snapshots. */
   val StateSyncCheckpointEnabledKey: String = "spark.openivm.stateSync.checkpoint.enabled"
@@ -686,6 +713,20 @@ object FeatureGate {
 
   def stateSyncIncrementalEnabled(spark: SparkSession): Boolean =
     SparkSessionAccess.contextConfBoolean(spark, StateSyncIncrementalEnabledKey, default = false)
+
+  /** Whether the application started with [[StateSyncIncrementalEnabledKey]] set to `false`, not merely unset. */
+  def stateSyncIncrementalDisabled(spark: SparkSession): Boolean =
+    SparkSessionAccess.contextConfOption(spark, StateSyncIncrementalEnabledKey).exists(_.trim.equalsIgnoreCase("false"))
+
+  def stateSyncIncrementalOneWay(spark: SparkSession): Boolean =
+    SparkSessionAccess.contextConfBoolean(spark, StateSyncIncrementalOneWayKey, default = false)
+
+  def stateSyncConfirmedReuseEnabled(spark: SparkSession): Boolean =
+    sessionConf(spark, StateSyncConfirmedReuseEnabledKey).forall(_.toBoolean)
+
+  /** [[StateSyncObjectDeletionEnabledKey]] as set at startup; None when unset. */
+  def stateSyncObjectDeletionSetting(spark: SparkSession): Option[Boolean] =
+    SparkSessionAccess.contextConfOption(spark, StateSyncObjectDeletionEnabledKey).map(_.toBoolean)
 
   def stateSyncCheckpointEnabled(spark: SparkSession): Boolean =
     SparkSessionAccess.contextConfBoolean(spark, StateSyncCheckpointEnabledKey, default = false)
