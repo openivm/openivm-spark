@@ -8,7 +8,9 @@ class ClockFlagCdfSpec extends IvmParitySpecBase("clock-flag") with CdfMode {
   override protected def extraSparkConf: Map[String, String] = Map("spark.sql.session.timeZone" -> "UTC")
 
   it("reranks only by flags evaluated at the recorded instant even within one day") {
-    sql("CREATE TABLE cf_events(k STRING, id INT, seen TIMESTAMP) USING DELTA TBLPROPERTIES ('delta.enableDeletionVectors'='true')")
+    sql(
+      "CREATE TABLE cf_events(k STRING, id INT, seen TIMESTAMP) USING DELTA TBLPROPERTIES ('delta.enableDeletionVectors'='true')"
+    )
     sql("INSERT INTO cf_events VALUES ('a',1,NULL),('a',2,TIMESTAMP'2026-02-01 09:15:00'),('b',3,NULL)")
     val query = """WITH flags AS (
                   | SELECT k,id,seen,coalesce(seen < now() - interval 1 hour, true) AS stale FROM cf_events)
@@ -17,9 +19,10 @@ class ClockFlagCdfSpec extends IvmParitySpecBase("clock-flag") with CdfMode {
     EvaluationClock.withFixedClock(Instant.parse("2026-02-01T10:00:00Z")) {
       sql(s"CREATE MATERIALIZED VIEW $view REFRESH POLICY INCREMENTAL STRICT AS $query")
     }
-    val at = Instant.parse("2026-02-01T10:30:00Z")
+    val at   = Instant.parse("2026-02-01T10:30:00Z")
     val meta = MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(view)).get
-    ClockedCdf.prepare(spark, meta.querySql, sql(meta.querySql).queryExecution.analyzed, meta.sourceTables, at)
+    ClockedCdf
+      .prepare(spark, meta.querySql, sql(meta.querySql).queryExecution.analyzed, meta.sourceTables, at)
       .map(_.plan.reason) shouldBe Some("calendar_flag_repair")
     EvaluationClock.withFixedClock(at)(refreshMv(view))
     assertMvCorrect(view, query.replace("now()", "TIMESTAMP'2026-02-01 10:30:00'"))

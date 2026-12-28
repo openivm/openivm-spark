@@ -2295,6 +2295,11 @@ exactly, and a zero key is matched as the range from `-0.0` to `0.0`: Spark
 puts both zeros in one partition, but a Parquet dictionary filter on an
 equality treats them as different values and would skip rows holding `-0.0`.
 
+A projected boolean flag based on `current_timestamp()` or `now()` can use
+`calendar_flag_repair` when its inputs are stored and its partition keys are
+stable. Each refresh checks for flag changes, including within one day, at
+the recorded instant. Timestamp-based integer ages do not use this fallback.
+
 ## Clock windows (`CLOCK_WINDOW_RECOMPUTE`)
 
 A view that reads `current_timestamp()`, `now()` or `current_date()` anywhere

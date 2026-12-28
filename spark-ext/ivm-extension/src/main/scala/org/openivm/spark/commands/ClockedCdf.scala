@@ -3,7 +3,7 @@ package org.openivm.spark.commands
 import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.{DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.analysis.EliminateSubqueryAliases
-import org.apache.spark.sql.catalyst.expressions.{CurrentDate, CurrentTimestamp, Literal}
+import org.apache.spark.sql.catalyst.expressions.{CurrentDate, CurrentTimestamp, Literal, Now}
 import org.apache.spark.sql.catalyst.optimizer.{InlineCTE, PushDownPredicates}
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.catalyst.util.DateTimeUtils
@@ -644,8 +644,8 @@ private[commands] object ClockedCdf {
     */
   def timed(analyzed: LogicalPlan): Boolean =
     analyzed.exists(_.expressions.exists(_.exists {
-      case _: CurrentTimestamp | _: CurrentDate => true
-      case _                                    => false
+      case _: CurrentTimestamp | _: CurrentDate | _: Now => true
+      case _                                             => false
     }))
 
   def admit(
@@ -774,6 +774,7 @@ private[commands] object ClockedCdf {
           .orElse(ScalarCountProduct.plan(spark, query, sources, now))
           // Range groups open their own physical CDF instead of using the subscription's accepted input.
           .orElse(if (sourceLocal) None else ranges(spark, query, sources, now))
+          .orElse(if (timed) CalendarKeyed.timestampFlag(spark, query, sources, now) else None)
           .filter(valid)
     }
     def valid(p: Plan): Boolean =
