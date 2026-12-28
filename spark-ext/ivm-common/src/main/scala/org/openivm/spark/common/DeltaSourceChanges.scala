@@ -424,7 +424,8 @@ object DeltaSourceChanges {
     val skipBaseline =
       if (skip && end > start && start >= 0L && !changesMetadata && !needCoverage) Some(Try(log.getSnapshotAt(start)))
       else None
-    val missingSkipBaseline = skipBaseline.exists(_.failed.toOption.exists(CdfChangeAvailability.isChangeDataUnavailable))
+    val missingSkipBaseline =
+      skipBaseline.exists(_.failed.toOption.exists(CdfChangeAvailability.isChangeDataUnavailable))
     // An append with no intervening metadata change has exactly the end snapshot's schema and protocol.
     // The predecessor JSON may already have expired while the entire unconsumed interval is still present.
     val anchor =

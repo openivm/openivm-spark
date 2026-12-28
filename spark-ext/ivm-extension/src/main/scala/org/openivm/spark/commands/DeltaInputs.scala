@@ -91,6 +91,10 @@ private[commands] object DeltaInputs extends Logging {
     initCause(cause)
   }
 
+  private def skipRecoveryAdvice(view: String, source: String): String =
+    s"AUTO snapshot recovery cannot rebuild input '$source' while skipChangeCommits=true. " +
+      s"Rebuild the view from current snapshots with the same-definition CREATE OR REPLACE MATERIALIZED VIEW $view under its current input policy."
+
   // Name the removed history, not Delta's streaming advice about checkpoint locations and failOnDataLoss.
   private def cleanedHistory(log: DeltaLog, read: Long, cause: Throwable): Throwable =
     Try(log.getChanges(0L, failOnDataLoss = false).map(_._1).take(1).toList).toOption.flatMap(_.headOption) match {
@@ -104,11 +108,13 @@ private[commands] object DeltaInputs extends Logging {
       mode: String,
       start: Long,
       end: Long,
-      cause: Throwable
+      cause: Throwable,
+      skip: Boolean
   ) extends RuntimeException(cause) {
     private val detail = Option(cause.getMessage).getOrElse(cause.toString)
     private val remedy =
-      if (cause.isInstanceOf[ChangeFeedGap])
+      if (skip) ""
+      else if (cause.isInstanceOf[ChangeFeedGap])
         s"Where AUTO cannot rebuild it, DROP MATERIALIZED VIEW $view and CREATE it again."
       else if (CdfChangeAvailability.isRetentionRefusal(detail))
         "Raise the input's delta.deletedFileRetentionDuration above the interval between refreshes and retry."
@@ -116,12 +122,16 @@ private[commands] object DeltaInputs extends Logging {
         "Raise the input's delta.logRetentionDuration above the interval between refreshes so that log cleanup " +
           "keeps the history a refresh reads."
       else "Restore the required Delta history and retry."
-    def failure(recovery: String): FileNotFoundException = new MissingDeltaInputHistoryException(
-      s"Delta input history is unavailable for materialized view '$view', input '$source', mode '$mode', " +
-        s"range ($start,$end]: ${detail.stripSuffix(".")}. $recovery " +
-        s"No source cursor or target rows were advanced. $remedy",
-      cause
-    )
+    def failure(recovery: String): FileNotFoundException = {
+      val advice =
+        if (skip) skipRecoveryAdvice(view, source)
+        else s"$recovery $remedy"
+      new MissingDeltaInputHistoryException(
+        s"Delta input history is unavailable for materialized view '$view', input '$source', mode '$mode', " +
+          s"range ($start,$end]: ${detail.stripSuffix(".")}. $advice No source cursor or target rows were advanced.",
+        cause
+      )
+    }
   }
 
   /** How one input of a view is read. `read` holds the input columns the view's query reads, when known. */
@@ -1491,14 +1501,19 @@ private[commands] object DeltaInputs extends Logging {
           entry.path("change_feed_mode").asText(),
           batch.startVersionExclusive,
           batch.endVersionInclusive,
-          cause
+          cause,
+          entry.path("skip_change_commits").asBoolean()
         ).failure(recovery)
       case None =>
+        val skip   = entry.path("skip_change_commits").asBoolean()
+        val advice =
+          if (skip) skipRecoveryAdvice(view, source)
+          else s"$recovery Restore the required Delta history and retry."
         new MissingDeltaInputHistoryException(
           s"Delta input baseline snapshot is unavailable for materialized view '$view', input '$source', " +
             s"mode '${entry.path("change_feed_mode").asText()}', version ${entry.path("version").asLong()}: " +
-            s"${Option(cause.getMessage).getOrElse(cause.toString)}. $recovery " +
-            "No source cursor or target rows were advanced. Restore the required Delta history and retry.",
+            s"${Option(cause.getMessage).getOrElse(cause.toString)}. $advice " +
+            "No source cursor or target rows were advanced.",
           cause
         )
     }
@@ -1687,7 +1702,8 @@ private[commands] object DeltaInputs extends Logging {
                       policy.mode,
                       batch.startVersionExclusive,
                       batch.endVersionInclusive,
-                      missing
+                      missing,
+                      policy.skip
                     )
                   case None =>
                     throw new IllegalStateException(
@@ -1726,7 +1742,8 @@ private[commands] object DeltaInputs extends Logging {
                   policy.mode,
                   b.startVersionExclusive,
                   b.endVersionInclusive,
-                  new ChangeFeedGap(change.version)
+                  new ChangeFeedGap(change.version),
+                  policy.skip
                 )
               // Log cleanup removes commit files the subscription has not read; Delta's change reader then reports a
               // data loss instead of a missing file (#313).
@@ -1737,7 +1754,8 @@ private[commands] object DeltaInputs extends Logging {
                   policy.mode,
                   b.startVersionExclusive,
                   b.endVersionInclusive,
-                  cleanedHistory(logs(b.baseTable), b.startVersionExclusive, missing)
+                  cleanedHistory(logs(b.baseTable), b.startVersionExclusive, missing),
+                  policy.skip
                 )
             }
           b.baseTable -> change
@@ -1796,7 +1814,15 @@ private[commands] object DeltaInputs extends Logging {
               (needPrior && !p.rule.policy.skip && change.pastRetention(exactBefore.getOrElse(name, p.source.version))))
           } catch {
             case NonFatal(failure) if CdfChangeAvailability.isChangeDataUnavailable(failure) =>
-              throw MissingHistory(view, name, p.rule.policy.mode, p.source.version, captured.versions(name), failure)
+              throw MissingHistory(
+                view,
+                name,
+                p.rule.policy.mode,
+                p.source.version,
+                captured.versions(name),
+                failure,
+                p.rule.policy.skip
+              )
           }
         }.keySet
       } catch {
@@ -1842,7 +1868,8 @@ private[commands] object DeltaInputs extends Logging {
               p.rule.policy.mode,
               interval.startVersionExclusive,
               interval.endVersionInclusive,
-              failure
+              failure,
+              p.rule.policy.skip
             ).failure("History disappeared during refresh; retry under AUTO to recover from the current snapshots.")
         }
     }
@@ -2002,7 +2029,15 @@ private[commands] object DeltaInputs extends Logging {
           catch {
             // A skipped commit's removed files must outlive the refresh that reads them, as appended files must.
             case NonFatal(failure) if CdfChangeAvailability.isChangeDataUnavailable(failure) =>
-              throw MissingHistory(view, s.name, p.rule.policy.mode, versions(s.name), s.version, failure).failure(
+              throw MissingHistory(
+                view,
+                s.name,
+                p.rule.policy.mode,
+                versions(s.name),
+                s.version,
+                failure,
+                p.rule.policy.skip
+              ).failure(
                 "The view reads the rows its input's skipped commits removed while its clock window can still select " +
                   "them."
               )
