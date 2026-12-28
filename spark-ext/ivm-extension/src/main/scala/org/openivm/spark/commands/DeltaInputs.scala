@@ -94,8 +94,14 @@ private[commands] object DeltaInputs extends Logging {
     initCause(cause)
   }
 
-  private def skipRecoveryAdvice(source: String): String =
-    s"Input '$source' uses skipChangeCommits=true, so AUTO snapshot recovery cannot rebuild its accepted rows safely."
+  private def skipRecoveryAdvice(view: String, source: String, autoMayProve: Boolean): String =
+    if (autoMayProve)
+      s"Input '$source' uses skipChangeCommits=true. Try ALTER MATERIALIZED VIEW $view SET REFRESH POLICY AUTO; " +
+        s"snapshot recovery proceeds only when its current rows and compensation prove the accepted input. If AUTO " +
+        s"refuses, DROP MATERIALIZED VIEW $view and CREATE it again."
+    else
+      s"Input '$source' uses skipChangeCommits=true and its baseline log history was cleaned. DROP MATERIALIZED " +
+        s"VIEW $view and CREATE it again, or use RESUME INPUTS FROM CURRENT SNAPSHOT, to rebaseline explicitly."
 
   private def skippedHistoryFailure(
       view: String,
@@ -139,7 +145,10 @@ private[commands] object DeltaInputs extends Logging {
           "keeps the history a refresh reads."
       else "Restore the required Delta history and retry."
     def failure(recovery: String): Exception = {
-      val advice = if (skip) skipRecoveryAdvice(source) else s"$recovery $remedy"
+      val advice =
+        if (skip && cause.isInstanceOf[CleanedInputHistory]) skipRecoveryAdvice(view, source, autoMayProve = false)
+        else if (skip) s"$recovery ${skipRecoveryAdvice(view, source, autoMayProve = true)}"
+        else s"$recovery $remedy"
       val missing = new MissingDeltaInputHistoryException(
         s"Delta input history is unavailable for materialized view '$view', input '$source', mode '$mode', " +
           s"range ($start,$end]: ${detail.stripSuffix(".")}. $advice " +
@@ -2205,7 +2214,7 @@ private[commands] object DeltaInputs extends Logging {
       case None =>
         val skip = entry.path("skip_change_commits").asBoolean(false)
         val advice =
-          if (skip) skipRecoveryAdvice(source)
+          if (skip) skipRecoveryAdvice(view, source, autoMayProve = false)
           else s"$recovery Restore the required Delta history and retry."
         val missing = new MissingDeltaInputHistoryException(
           s"Delta input baseline snapshot is unavailable for materialized view '$view', input '$source', " +
