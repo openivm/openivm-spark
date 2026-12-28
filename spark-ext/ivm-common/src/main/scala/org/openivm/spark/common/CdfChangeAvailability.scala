@@ -57,6 +57,51 @@ object CdfChangeAvailability {
     "Available versions:"
   )
 
+  /** Whether the complete source interval consists only of row-preserving OPTIMIZE commits.
+    *
+    * Used only to omit the ordinary change-file availability probe for a no-op refresh. It requires
+    * a readable, contiguous log range, an unchanged table identity, CDF enabled at the baseline,
+    * and commits containing only OPTIMIZE metadata plus dataChange=false files without deletion
+    * vectors. Delta's dataChange flag is the trust boundary: a writer that mislabels a row-changing
+    * rewrite cannot be distinguished without reading the data.
+    */
+  private[spark] def safeMaintenanceNoopRange(
+      deltaLog: DeltaLog,
+      startVersionExclusive: Long,
+      endVersionInclusive: Long
+  ): Boolean = {
+    if (startVersionExclusive < 0L || endVersionInclusive <= startVersionExclusive) return false
+
+    val first            = startVersionExclusive + 1L
+    val expectedVersions = endVersionInclusive - startVersionExclusive
+    val before           = StatementSnapshots.at(deltaLog, startVersionExclusive)
+    val after            = StatementSnapshots.at(deltaLog, endVersionInclusive)
+    if (before.metadata.id != after.metadata.id || !changeDataFeedEnabled(before.metadata)) return false
+
+    val commits = deltaLog
+      .getChanges(first, failOnDataLoss = true)
+      .takeWhile(_._1 <= endVersionInclusive)
+      .toVector
+    commits.size.toLong == expectedVersions && commits.zipWithIndex.forall { case ((version, actions), offset) =>
+      version == first + offset.toLong && maintenanceNoopCommit(actions)
+    }
+  }
+
+  private def maintenanceNoopCommit(actions: Seq[Action]): Boolean = {
+    val operations = actions.collect { case info: CommitInfo => info.operation }
+    operations match {
+      case Seq(operation)
+          if Option(operation).exists(op => DeltaCommitClassifier.isOptimize(op.toUpperCase(java.util.Locale.ROOT))) =>
+        actions.forall {
+          case _: CommitInfo    => true
+          case file: AddFile    => !file.dataChange && file.deletionVector == null
+          case file: RemoveFile => !file.dataChange && file.deletionVector == null
+          case _                => false
+        } && DeltaCommitClassifier.classifyCommit(actions) == BatchVerdict.Noop
+      case _ => false
+    }
+  }
+
   private lazy val probePool: ExecutorService =
     Executors.newFixedThreadPool(
       ProbeParallelism,

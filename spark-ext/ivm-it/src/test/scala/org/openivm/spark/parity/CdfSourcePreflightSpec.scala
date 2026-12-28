@@ -110,6 +110,75 @@ class CdfSourcePreflightSpec extends IvmParitySpecBase("cdf-source-preflight") w
     assertMvCorrect("cpsp_maintenance_mv", "SELECT k FROM cpsp_maintenance")
   }
 
+  it("runs availability preflight when a missing data commit is followed by maintenance") {
+    sql("CREATE TABLE cpsp_gap (k INT) USING DELTA")
+    sql("INSERT INTO cpsp_gap VALUES (1)")
+    sql("CREATE MATERIALIZED VIEW cpsp_gap_mv AS SELECT k FROM cpsp_gap")
+    val sourceStart = DeltaCommitClassifier.latestVersion(spark, "cpsp_gap")
+    sql("INSERT INTO cpsp_gap VALUES (2)")
+    val missingVersion = DeltaCommitClassifier.latestVersion(spark, "cpsp_gap")
+    sql("OPTIMIZE cpsp_gap").collect()
+    val sourceEnd = DeltaCommitClassifier.latestVersion(spark, "cpsp_gap")
+    sourceEnd should be > missingVersion
+
+    val log           = DeltaTableVersion.deltaLogOption(spark, "cpsp_gap").get
+    val missingCommit = new Path(log.logPath, f"$missingVersion%020d.json")
+    missingCommit.getFileSystem(log.newDeltaHadoopConf()).delete(missingCommit, false) shouldBe true
+    DeltaCommitClassifier.classify(spark, "cpsp_gap", sourceStart) shouldBe BatchVerdict.Noop
+
+    RefreshProfileCatalog.removeAll(spark)
+    refreshMv("cpsp_gap_mv")
+
+    val profile = RefreshProfileCatalog.scanAll(spark)
+    profile
+      .filter(row => row.stepName == "metadata_pre_sql" && row.detail.contains("cdf_change_availability"))
+      .size shouldBe 1
+    profile.map(_.detail).mkString("\n") should include("outcome=cdf_rebaseline_full_refresh")
+    assertMvCorrect("cpsp_gap_mv", "SELECT k FROM cpsp_gap")
+  }
+
+  it("keeps availability preflight for schema metadata commits") {
+    sql("CREATE TABLE cpsp_schema (k INT) USING DELTA")
+    sql("INSERT INTO cpsp_schema VALUES (1)")
+    sql("CREATE MATERIALIZED VIEW cpsp_schema_mv AS SELECT k FROM cpsp_schema")
+    val sourceStart = DeltaCommitClassifier.latestVersion(spark, "cpsp_schema")
+    sql("ALTER TABLE cpsp_schema ADD COLUMNS (extra INT)")
+    val sourceEnd = DeltaCommitClassifier.latestVersion(spark, "cpsp_schema")
+    DeltaCommitClassifier.classify(spark, "cpsp_schema", sourceStart) shouldBe BatchVerdict.Noop
+    sourceEnd should be > sourceStart
+
+    RefreshProfileCatalog.removeAll(spark)
+    refreshMv("cpsp_schema_mv")
+
+    val profile = RefreshProfileCatalog.scanAll(spark)
+    profile
+      .filter(row => row.stepName == "metadata_pre_sql" && row.detail.contains("cdf_change_availability"))
+      .size shouldBe 1
+    assertMvCorrect("cpsp_schema_mv", "SELECT k FROM cpsp_schema")
+  }
+
+  it("keeps availability preflight across CDF disable and re-enable commits") {
+    sql("CREATE TABLE cpsp_cdf_toggle (k INT) USING DELTA")
+    sql("INSERT INTO cpsp_cdf_toggle VALUES (1)")
+    sql("CREATE MATERIALIZED VIEW cpsp_cdf_toggle_mv AS SELECT k FROM cpsp_cdf_toggle")
+    val sourceStart = DeltaCommitClassifier.latestVersion(spark, "cpsp_cdf_toggle")
+    sql("ALTER TABLE cpsp_cdf_toggle SET TBLPROPERTIES ('delta.enableChangeDataFeed' = 'false')")
+    sql("ALTER TABLE cpsp_cdf_toggle SET TBLPROPERTIES ('delta.enableChangeDataFeed' = 'true')")
+    val sourceEnd = DeltaCommitClassifier.latestVersion(spark, "cpsp_cdf_toggle")
+    DeltaCommitClassifier.classify(spark, "cpsp_cdf_toggle", sourceStart) shouldBe BatchVerdict.Noop
+    sourceEnd should be > sourceStart
+
+    RefreshProfileCatalog.removeAll(spark)
+    refreshMv("cpsp_cdf_toggle_mv")
+
+    val profile = RefreshProfileCatalog.scanAll(spark)
+    profile
+      .filter(row => row.stepName == "metadata_pre_sql" && row.detail.contains("cdf_change_availability"))
+      .size shouldBe 1
+    profile.map(_.detail).mkString("\n") should include("outcome=cdf_rebaseline_full_refresh")
+    assertMvCorrect("cpsp_cdf_toggle_mv", "SELECT k FROM cpsp_cdf_toggle")
+  }
+
   it("keeps multi-source refresh incremental and bag-equivalent after the availability preflight") {
     sql("CREATE TABLE cpsp_join_a (k INT, v INT) USING DELTA")
     sql("CREATE TABLE cpsp_join_b (k INT, v INT) USING DELTA")

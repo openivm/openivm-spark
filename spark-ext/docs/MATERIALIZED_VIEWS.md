@@ -1820,6 +1820,13 @@ configuration, default `false`) to allow it when the only cause is one of:
 | `source_identity_changed` | The source was dropped and recreated or replaced. |
 | `source_replaced` | The source was overwritten. |
 
+A no-op refresh can omit the change-file availability probe only when every version in its
+range is still present and the range consists exclusively of row-preserving `OPTIMIZE`
+commits, with change data feed enabled at the baseline and no table-identity, metadata,
+protocol or deletion-vector changes. This proof trusts Delta's `dataChange=false` marker: a
+writer that incorrectly marks a row-changing rewrite that way cannot be detected without
+reading the data. All other ranges keep the normal availability preflight.
+
 The repair reads every source at one pinned version, records those versions as
 the view's watermarks and keeps the `INCREMENTAL STRICT` policy. Its refresh
 receipt has outcome `correctness_repair_executed` and reason

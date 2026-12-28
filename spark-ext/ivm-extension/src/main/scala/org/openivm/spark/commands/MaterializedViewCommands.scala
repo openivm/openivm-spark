@@ -10891,22 +10891,34 @@ case class RefreshMaterializedViewCommand(
           case Some(end) => DeltaCommitClassifier.classify(end, startVersion)
           case None      => DeltaCommitClassifier.classify(spark, source, startVersion)
         }
-      val earlyCdfVerdicts: Map[String, BatchVerdict] =
+      val skipListedInputs = DeltaInputs.recordedPolicies(meta).values.exists(_.skip)
+      val cdfNoopSources: Set[String] =
         if (
           cdfChangeBatches.isEmpty || !readsCdf || stateLag.nonEmpty || forcedFull || initializingPolicy ||
           recomputesInputs || snapshotPinsByQualified.nonEmpty || executionSnapshotPinsByQualified.nonEmpty ||
           layoutBatches.nonEmpty || wrapperResets.nonEmpty || connectedReplacements.nonEmpty || replacedSources.nonEmpty ||
+          skipListedInputs || cdfChangeBatches.exists(batch => readsPrior(batch.baseTable)) ||
           !cdfChangeBatches.forall(_.hasBaseline)
-        ) Map.empty
+        ) Set.empty
         else
           cdfChangeBatches
             .groupBy(_.baseTable)
             .flatMap { case (source, batches) =>
-              val startVersion = batches.map(_.startVersionExclusive).min
-              Try(classifyCommits(source, startVersion)).toOption.map(source -> _)
+              val startVersion   = batches.map(_.startVersionExclusive).min
+              val endVersion     = batches.map(_.endVersionInclusive).max
+              val classifiedNoop = Try(classifyCommits(source, startVersion)).toOption.contains(BatchVerdict.Noop)
+              val log = collectedCut
+                .get(source)
+                .map(_.deltaLog)
+                .orElse(resolvedCdf.get(source).map(_.log))
+                .orElse(DeltaTableVersion.deltaLogOption(spark, source))
+              val provenMaintenance = log.exists { deltaLog =>
+                Try(CdfChangeAvailability.safeMaintenanceNoopRange(deltaLog, startVersion, endVersion)).toOption
+                  .contains(true)
+              }
+              if (classifiedNoop && provenMaintenance) Some(source) else None
             }
-            .toMap
-      val cdfNoopSources       = earlyCdfVerdicts.collect { case (source, BatchVerdict.Noop) => source }.toSet
+            .toSet
       val cdfNeedsAvailability = ordinaryCdf.filterNot(batch => cdfNoopSources.contains(batch.baseTable))
       val checkedCdf =
         if (cdfNeedsAvailability.isEmpty || !readsCdf || stateLag.nonEmpty)
@@ -11140,7 +11152,7 @@ case class RefreshMaterializedViewCommand(
               else if (layoutBatches.contains(source)) BatchVerdict.Mutating
               else if (diffedReplacements.contains(source))
                 if (diffedReplacements(source)) BatchVerdict.Mutating else BatchVerdict.Noop
-              else if (earlyCdfVerdicts.contains(source)) earlyCdfVerdicts(source)
+              else if (cdfNoopSources.contains(source)) BatchVerdict.Noop
               else
                 try
                   profile.timeObservedStep("cdf_commit_classify", s"source=$source") {
