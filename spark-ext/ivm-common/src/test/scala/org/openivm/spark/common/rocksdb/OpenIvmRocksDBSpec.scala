@@ -86,7 +86,7 @@ class OpenIvmRocksDBSpec extends AnyFunSpec with Matchers {
     }
 
   it("reseals a restored dependency store after a rollback wrote legacy commits past its head") {
-    val root  = newDbDir("rollback")
+    val root  = newDbDir("rollback").getAbsoluteFile
     val store = "streaming/dependencies/rocksdb"
     val path  = root.toPath.resolve(store)
     val key   = RocksDBCodec.utf8("dependency")
