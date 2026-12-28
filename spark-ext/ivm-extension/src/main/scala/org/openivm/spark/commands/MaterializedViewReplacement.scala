@@ -291,7 +291,7 @@ private[spark] object MaterializedViewReplacement extends Logging {
                       ResumeMaterializedViewInputsCommand.resuming(
                         spark,
                         refresh,
-                        allowRebaseline = DeltaInputs.canImplicitlyRebaseline(live)
+                        allowRebaseline = DeltaInputs.canImplicitlyRebaseline(spark, live)
                       )
                       val sources = refresh.rebaselined.toSeq.sorted.map { case (source, why) => s"$source=$why" }
                       logWarning(

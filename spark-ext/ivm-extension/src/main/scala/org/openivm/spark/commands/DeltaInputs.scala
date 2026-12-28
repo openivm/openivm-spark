@@ -1953,10 +1953,35 @@ private[commands] object DeltaInputs extends Logging {
       if (reasons.hasNext) Some(reasons.next()) else None
     }.toOption.flatten
 
-  def canImplicitlyRebaseline(meta: MvMetadata): Boolean = {
+  /** Implicit re-cuts need retained accepted rows or a current, fully readable append-only tail. */
+  def canImplicitlyRebaseline(spark: SparkSession, meta: MvMetadata): Boolean = {
     val entries = readCut(meta.properties(Property)).path("sources").elements().asScala.toVector
     val skipped = entries.filter(_.path("skip_change_commits").asBoolean(false))
-    skipped.isEmpty || skipped.forall(_.path("history_id").asText().nonEmpty)
+    skipped.isEmpty || skipped.forall { entry =>
+      if (entry.path("history_id").asText().nonEmpty) true
+      else {
+        val start      = entry.path("version").asLong(-1L)
+        val baseline   = entry.path("baseline_version").asLong(-2L)
+        val targetOnly = entry.path("resumed").path("accepted_rows").asText() == "target_state"
+        val hadSkips   = entry.path("skipped_commits").asLong(0L) > 0L
+        if (start < 0L || start != baseline || targetOnly || hadSkips) false
+        else
+          Try {
+            val log = DeltaLog.forTable(spark, new Path(entry.path("path").asText()))
+            DeltaSourceChanges
+              .plan(
+                log,
+                entry.path("table_id").asText(),
+                start,
+                log.update().version,
+                entry.path("change_feed_mode").asText(),
+                skip = true,
+                managed = entry.path("managed").asBoolean(false)
+              )
+              .provablyAppendOnly
+          }.getOrElse(false)
+      }
+    }
   }
 
   /** Whether a skipping input can be read from its snapshot and a compensation for the commits it skipped. */

@@ -98,7 +98,7 @@ class IdleSourceCheckpointSpec extends IvmParitySpecBase("idle-source-checkpoint
     new Fixture(source, lookup, view, body, sourceLogDir, logDir)
   }
 
-  private def createUnprovableSkippedHistory(input: Fixture): Unit = {
+  private def createReadableSkippedHistory(input: Fixture): Unit = {
     sql(
       s"MERGE INTO ${input.source} AS target USING (SELECT 1 AS id, 11 AS v) AS updates " +
         "ON target.id = updates.id WHEN MATCHED THEN UPDATE SET v = updates.v"
@@ -203,7 +203,7 @@ class IdleSourceCheckpointSpec extends IvmParitySpecBase("idle-source-checkpoint
     watermarks(input.view).values.toSet shouldBe Set(end)
   }
 
-  it("refuses to rebaseline when skip-listed history is unprovable") {
+  it("refuses implicit refresh but explicitly resumes readable skipped history") {
     val sourceDatabase = "iscp_skiplisted_failure_db"
     val input = fixture(
       "skiplisted_failure",
@@ -215,7 +215,7 @@ class IdleSourceCheckpointSpec extends IvmParitySpecBase("idle-source-checkpoint
     val beforeCursor = watermarks(input.view)
     val beforeTarget = mvDataVersion(input.view)
 
-    createUnprovableSkippedHistory(input)
+    createReadableSkippedHistory(input)
     DeltaTableVersion.requireLatest(spark, input.source) shouldBe baselineVersion + 3L
     new File(input.sourceLogDir, f"$baselineVersion%020d.json").exists() shouldBe false
     val sourceLog = DeltaTableVersion.requireSnapshot(spark, input.source).deltaLog
@@ -228,18 +228,12 @@ class IdleSourceCheckpointSpec extends IvmParitySpecBase("idle-source-checkpoint
     watermarks(input.view) shouldBe beforeCursor
     mvDataVersion(input.view) shouldBe beforeTarget
 
-    val refusal = messages(
-      intercept[Exception](sql(s"ALTER MATERIALIZED VIEW ${input.view} RESUME INPUTS FROM CURRENT SNAPSHOT"))
-    )
-    refusal should include("OPENIVM_INPUT_REBASELINE_REQUIRED")
-    refusal should include(input.source)
-    refusal should include("No source cursor or target rows were advanced")
+    sql(s"ALTER MATERIALIZED VIEW ${input.view} RESUME INPUTS FROM CURRENT SNAPSHOT").collect()
     assertMvCorrect(input.view, beforeRows)
-    watermarks(input.view) shouldBe beforeCursor
-    mvDataVersion(input.view) shouldBe beforeTarget
+    watermarks(input.view).values.toSet shouldBe Set(baselineVersion + 3L)
   }
 
-  it("names unavailable skipped history when AUTO resumes inputs") {
+  it("lets AUTO explicitly resume readable skipped history") {
     val input = fixture(
       "auto_skiplisted_failure",
       seedSourceToBaseline = true,
@@ -247,22 +241,13 @@ class IdleSourceCheckpointSpec extends IvmParitySpecBase("idle-source-checkpoint
       sourceDatabase = "iscp_auto_skiplisted_db"
     )
     sql(s"ALTER MATERIALIZED VIEW ${input.view} SET REFRESH POLICY AUTO")
-    val beforeRows   = "SELECT * FROM VALUES (1,10,100),(1,10,100),(2,20,200) AS t(id,v,label)"
-    val beforeCursor = watermarks(input.view)
-    val beforeTarget = mvDataVersion(input.view)
+    val beforeRows = "SELECT * FROM VALUES (1,10,100),(1,10,100),(2,20,200) AS t(id,v,label)"
 
-    createUnprovableSkippedHistory(input)
+    createReadableSkippedHistory(input)
     DeltaTableVersion.requireLatest(spark, input.source) shouldBe baselineVersion + 3L
-    val refusal = messages(
-      intercept[Exception](sql(s"ALTER MATERIALIZED VIEW ${input.view} RESUME INPUTS FROM CURRENT SNAPSHOT"))
-    )
-    refusal should include("OPENIVM_INPUT_REBASELINE_REQUIRED")
-    refusal should include(input.source)
-    refusal should include("Delta version")
-    refusal should include("Restore the missing Delta history and retry")
+    sql(s"ALTER MATERIALIZED VIEW ${input.view} RESUME INPUTS FROM CURRENT SNAPSHOT").collect()
     assertMvCorrect(input.view, beforeRows)
-    watermarks(input.view) shouldBe beforeCursor
-    mvDataVersion(input.view) shouldBe beforeTarget
+    watermarks(input.view).values.toSet shouldBe Set(baselineVersion + 3L)
   }
 
   it("refreshes incrementally after maintenance-only OPTIMIZE checkpoints v10") {
