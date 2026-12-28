@@ -13847,6 +13847,7 @@ case class RefreshMaterializedViewCommand(
               compositeLookup && layoutBatches.isEmpty && batchInsertOnly,
               profile,
               joinedOwner,
+              keys => boundedKeyPredicate(keys, keys.schema.fields, ""),
               aged = agedFeeds
             ) { (keys, rows, singleWriter) =>
               // A tuple of independent IN lists is a Cartesian superset, not the exact

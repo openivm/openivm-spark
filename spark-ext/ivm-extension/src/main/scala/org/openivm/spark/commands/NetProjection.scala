@@ -127,6 +127,19 @@ private[commands] object NetProjection {
     else signed(spark, plan, Seq(source), _ => read, CdfNetChangeGrouping.supports)
   } catch { case NonFatal(_) => None }
 
+  def images(net: DataFrame): DataFrame = {
+    val weight = col(SignColumn)
+    val data   = net.schema.fieldNames.toSeq.filterNot(_ == SignColumn).map(n => col(quote(n)))
+    expand(
+      net.select(
+        data ++ Seq(
+          when(weight > 0L, lit("insert")).otherwise(lit("delete")).as("_change_type"),
+          org.apache.spark.sql.functions.abs(weight).as(SignColumn)
+        ): _*
+      )
+    )
+  }
+
   // Spark's EXCEPT ALL generator. Avoid materializing an array of row indices.
   private def expand(rows: DataFrame): DataFrame = {
     val input     = rows.queryExecution.analyzed

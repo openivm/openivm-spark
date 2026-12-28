@@ -778,6 +778,15 @@ refreshes under `INCREMENTAL STRICT` only in these forms:
   lead the order and keep rank 1 through a key that is a literal in each
   branch, or that the data branch's filters fold to one later value, as
   `CASE WHEN id = -1 THEN 0 ELSE 1 END` does under `WHERE id > 0`.
+- a projected `RANK()` or `DENSE_RANK()` over the repaired partitions.
+  The suffix starts at a complete peer group. Its starting rank counts
+  preceding rows for `RANK` and distinct preceding sort keys for `DENSE_RANK`.
+  The target change feed publishes only the net copies inserted or deleted; unchanged peers emit no images.
+- a projected `LAG(value)` or `LEAD(value)` over the repaired partitions,
+  when the ordering is proven unique, `value` is retained in the view, and
+  the offset is one with a NULL default and `RESPECT NULLS`. The refresh
+  includes the adjacent owner whose neighbor may have changed; it does not
+  rewrite owners whose results are unchanged.
 - `MIN`, `MAX`, `COUNT` or `SUM` of a column, or `AVG` of a `DECIMAL`
   column, over all rows beside one ranking, output as is, when the result
   isn't `FLOAT` or `DOUBLE`.
