@@ -226,7 +226,8 @@ private[commands] object ClockedCdf {
       uniformClock: Option[String] = None,
       textWindow: Option[ExactTextCdf.ClockedWindow] = None,
       // Once `write` ran, the rows it rewrote outside the region it could not prove, removed and appended (#597).
-      repaired: () => Option[(Long, Long)] = () => None
+      repaired: () => Option[(Long, Long)] = () => None,
+      keepsHistory: Boolean = false
   ) extends Result
   final case class RangeUpdate(pinned: CdfCreateSnapshots.Captured, prepared: RangeAggregateState.Prepared)
       extends Result
@@ -333,7 +334,9 @@ private[commands] object ClockedCdf {
       now: Instant,
       signature: String,
       proofQuery: Option[LogicalPlan],
-      pushedIntoUnions: Boolean = false
+      pushedIntoUnions: Boolean = false,
+      // The view's query as written, before a plan froze its clock or folded its subqueries.
+      definition: Option[LogicalPlan] = None
   ) {
     def usesRanges: Boolean = plan.isInstanceOf[RangeGroups]
     def proveGroups: Boolean = plan.readsPriorInputs && !usesRanges &&
@@ -392,7 +395,11 @@ private[commands] object ClockedCdf {
       if (proven && input.batches.isEmpty && plan.unchanged(input.previous)) Some(Unchanged)
       else if (plan.drivingTable.exists(emptyDriver) && emptyTarget)
         Some(Update("clocked_empty_driver", () => ()))
-      else plan.changes(input.copy(rowsProven = proven))
+      else if (!proven) plan.changes(input.copy(rowsProven = false))
+      else {
+        val checked = input.copy(rowsProven = true)
+        definition.flatMap(AppendState.changes(plan, _, checked)).orElse(plan.changes(checked))
+      }
     }
 
     def refresh(
@@ -528,12 +535,16 @@ private[commands] object ClockedCdf {
           head.version
         )
       }
-      val textWindow = pinned.sources.exists(plan.textWindow) || proveGroups
+      // An idle plan neither uses nor certifies the stored groups. Clock-window recompute can still repair an
+      // unproven region on an otherwise quiet cut, so let it retain its proof.
+      val checkGroups = proveGroups &&
+        (batches.nonEmpty || !plan.unchanged(last) || plan.isInstanceOf[ClockWindow.Recompute])
+      val textWindow = pinned.sources.exists(plan.textWindow) || checkGroups
       if (textWindow && proofQuery.isEmpty) {
         val prior = pinned.before(batches).withCollectedHistory(spark, agedNames)
-        val cut   = new ExactTextCdf.ClockedWindow(meta, prior, meta.properties(Property))
+        val cut   = new ExactTextCdf.ClockedWindow(spark, meta, prior, meta.properties(Property))
         if (
-          !cut.known && (proveGroups || prior.properties
+          !cut.known && (checkGroups || prior.properties
             .get(CdfCreateSnapshots.Property) != meta.properties.get(CdfCreateSnapshots.Property))
         ) {
           // The head keeps the recorded rows (proven above); log cleanup may have removed their version (#315).
@@ -545,7 +556,7 @@ private[commands] object ClockedCdf {
               prior,
               head,
               head.version,
-              storedProof = proveGroups
+              storedProof = checkGroups
             )
           }
           cut.remember(meta.lastVersion)
@@ -630,7 +641,7 @@ private[commands] object ClockedCdf {
         head
       ).map {
         case u: Update if textWindow =>
-          u.copy(textWindow = Some(new ExactTextCdf.ClockedWindow(meta, pinned, state(Property))))
+          u.copy(textWindow = Some(new ExactTextCdf.ClockedWindow(spark, meta, pinned, state(Property))))
         case other => other
       }
     }
@@ -909,7 +920,7 @@ private[commands] object ClockedCdf {
       // A plan that reads its inputs only at the captured cut rewrites whatever rows the view holds: it proves none.
       val prove = p.readsPriorInputs && signed.lenient && registered.nonEmpty && !conf.ignoreCorruptFiles &&
         !conf.ignoreMissingFiles
-      Program(p, now, signed.signature, if (prove) Some(analyzed) else None, pushed)
+      Program(p, now, signed.signature, if (prove) Some(analyzed) else None, pushed, Some(analyzed))
     }
   }
 }

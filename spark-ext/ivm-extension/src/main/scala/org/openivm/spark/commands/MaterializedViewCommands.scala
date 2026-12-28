@@ -4763,20 +4763,13 @@ case class CreateMaterializedViewCommand(
 ) extends LeafRunnableCommand {
 
   override def run(spark: SparkSession): Seq[Row] =
-    LakehouseRoots.command(spark)(StatementSnapshots.scanningLatest(LogInputs.scoped(statement(spark))))
+    EvaluationClock.scoped(spark) {
+      LakehouseRoots.command(spark)(StatementSnapshots.scanningLatest(LogInputs.scoped(statement(spark))))
+    }
 
   private def statement(spark: SparkSession): Seq[Row] = {
     LakehouseRoots.bind(spark, name, "Materialized view")
     OpenIvmStateSync.checkWriter(spark)
-    // A view whose state an earlier driver kept is refused before anything changes; CREATE OR REPLACE releases it (#486).
-    if (!orReplace && replacing.isEmpty)
-      LostViewState.leftover(spark, name).filter(_.refreshed).foreach { left =>
-        throw LostViewState.refusal(
-          spark,
-          left,
-          if (ifNotExists) "CREATE MATERIALIZED VIEW IF NOT EXISTS" else "CREATE MATERIALIZED VIEW"
-        )
-      }
     // A statement may name a view the way a managed lakehouse reports it; act on the name its row was published with.
     val published = MvCatalog.publishedName(spark, name)
     if (published != name) return copy(name = published).run(spark)
@@ -5253,6 +5246,15 @@ case class CreateMaterializedViewCommand(
           Map("relationName" -> sqlIdent(name))
         )
       case None =>
+        // A pending CREATE can have reverse edges but no row. Only the locked lookup distinguishes it from a live view.
+        if (replacing.isEmpty)
+          LostViewState.unregistered(spark, name).filter(_.refreshed).foreach { left =>
+            throw LostViewState.refusal(
+              spark,
+              left,
+              if (ifNotExists) "CREATE MATERIALIZED VIEW IF NOT EXISTS" else "CREATE MATERIALIZED VIEW"
+            )
+          }
         // An async DROP may have removed the row only locally. Publish it before the name gets a new generation.
         if (CommandConcurrencyInjection.nameReuseFenced)
           Seq(MvCatalog.qualifiedName(spark, name), TableIdentifier(name.table))
@@ -6423,6 +6425,7 @@ case class CreateMaterializedViewCommand(
       MvMetadata.RefreshPolicyKey,
       DistinctPresence.Property,
       ClockedCdf.Property,
+      EvaluationClock.LastBound,
       RangeAggregateState.Property,
       MvColumnContract.VerifiedUniqueKey
     ) -- WindowPartitionKeys.SettingsKeys
@@ -7237,7 +7240,7 @@ case class CreateMaterializedViewCommand(
             val builtMeta = meta.copy(
               lastVersion = version,
               properties = committed ++ Map(MvMetadata.TargetDeltaTableIdKey -> writtenDataTableId.get) ++
-                clockWindowRows ++
+                clockWindowRows ++ EvaluationClock.recorded(createClock) ++
                 (if (reusedDeltaPath) None
                  else Some(MaterializedViewReplacement.RestatementSettingsKey -> FullSourceSnapshot.settings(spark))) ++
                 Some(RecomputeDiff.LoadMsProperty -> dataWriteMs.toString).filterNot(_ => reusedDeltaPath) ++
@@ -7290,6 +7293,24 @@ case class CreateMaterializedViewCommand(
                   logWarning(s"[openivm] ${metaName(name)} is registered but its edges keep the load proof: $error")
               }
             publishedMeta
+          }
+        }
+        // A fresh single-commit CTAS already evaluated this exact cut. Recovered, reused or lenient loads
+        // must not seed a proof for the first grouped refresh.
+        if (
+          cdfInitialView.nonEmpty && groupedInitial.isEmpty && published.lastVersion == 0L && !reusedDeltaPath && recovering.isEmpty &&
+          !spark.sessionState.conf.ignoreMissingFiles && !spark.sessionState.conf.ignoreCorruptFiles &&
+          clocked.exists(_.proveGroups)
+        ) {
+          for (captured <- cdfCreateSnapshots; clock <- published.properties.get(ClockedCdf.Property)) {
+            new ExactTextCdf.ClockedWindow(
+              spark,
+              published,
+              captured,
+              clock,
+              published.properties.get(DeltaSourcePolicy.Property)
+            )
+              .remember(published.lastVersion)
           }
         }
         replaceJournal.foreach { journal =>
@@ -7714,7 +7735,9 @@ case class RefreshMaterializedViewCommand(
 
   // The refresh's shuffle files are deleted when it ends instead of when the driver next collects
   // their dependencies; see RefreshShuffleScope.
-  override def run(spark: SparkSession): Seq[Row] = LakehouseRoots.command(spark) {
+  override def run(spark: SparkSession): Seq[Row] = EvaluationClock.scoped(spark)(refreshStatement(spark))
+
+  private def refreshStatement(spark: SparkSession): Seq[Row] = LakehouseRoots.command(spark) {
     // After a CREATE IF NOT EXISTS that restated the view while refreshes of it were stopped, this refresh publishes,
     // or restores and replays, them where it can, and resumes the view's inputs only where it refuses (#518).
     val resumable =
@@ -7783,7 +7806,9 @@ case class RefreshMaterializedViewCommand(
     val foundMeta =
       try MvCatalog.lookupForRelation(spark, name)
       catch { case failure: IllegalStateException => throw RestoredGeneration.releasable(spark, name, failure) }
+    foundMeta.foreach(EvaluationClock.requireForward)
     val initialMeta = MaterializedViewReplacement.recoverInterrupted(spark, name, foundMeta)
+    initialMeta.foreach(EvaluationClock.requireForward)
     initialMeta match {
       case Some(meta) if metaName(meta.name) != metaName(name) =>
         // A row a notebook published by a bare name has no database to carry the statement's catalog.
@@ -8811,6 +8836,7 @@ case class RefreshMaterializedViewCommand(
             Map("relationName" -> sqlIdent(name))
           )
         }
+      EvaluationClock.requireForward(loadedMeta)
       val propagation    = ChangePropagationFactory.forSession(spark)
       val recoverableCdf = propagation.mode == ChangeFeedMode.Cdf
       val acknowledgedCursors =
@@ -11371,7 +11397,8 @@ case class RefreshMaterializedViewCommand(
             )(_.contains(key))
         }
         val invalidateSettings = staleSettings.exists(refreshProperties.contains)
-        val cleanupMeta        = meta.copy(properties = refreshProperties -- staleSettings)
+        val cleanupMeta =
+          meta.copy(properties = refreshProperties -- staleSettings ++ EvaluationClock.recorded(evaluationClock))
         // The authoritative pinned-identity gate has already run at the boundary
         // immediately after the final source-consuming MV data mutation (before
         // any cascade/staging write), so by here identity is proven. Consume the

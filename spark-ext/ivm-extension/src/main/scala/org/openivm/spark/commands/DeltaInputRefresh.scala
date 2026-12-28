@@ -984,7 +984,8 @@ private[commands] object DeltaInputRefresh {
       resume: Boolean,
       lossy: Boolean
   ): Result = {
-    val view                     = metaName(meta.name)
+    val view = metaName(meta.name)
+    if (resume || lossy) DeltaInputs.requireHistory(view, meta.properties(Property))
     val (sources, schemas, _, _) = MvCommandHelper.collectSourceSchemas(query)
     require(sources == meta.sourceTables, "Delta input lineage changed")
     val inventory  = MvCatalog.list(spark)
@@ -1056,7 +1057,7 @@ private[commands] object DeltaInputRefresh {
     val legacyExact   = DeltaInputs.unmarkedExact(meta.properties(Property), winner)
     val windowSources = pinned.sources.filter(program.plan.textWindow).map(_.name).toSet
     def windowCut(inputs: CdfCreateSnapshots.Captured, clock: String, encoded: String) =
-      new ExactTextCdf.ClockedWindow(meta, inputs, clock, Some(encoded))
+      new ExactTextCdf.ClockedWindow(spark, meta, inputs, clock, Some(encoded))
     lazy val priorWindow =
       windowCut(pinned.atVersions(positions), meta.properties(ClockedCdf.Property), meta.properties(Property))
     val proveWindow = !replaced && program.proofQuery.isEmpty &&
@@ -1284,6 +1285,7 @@ private[commands] object DeltaInputRefresh {
     val rebuild =
       if (!unproven) None
       else {
+        DeltaInputs.requireHistory(view, meta.properties(Property))
         lazy val detail = changedRows
           .map(_.getMessage)
           .orElse(unreadableCut)
@@ -1291,25 +1293,24 @@ private[commands] object DeltaInputRefresh {
             s"${unprovenCommit(target, meta.lastVersion, snapshot)} is not proven to keep the rows of " +
               s"version ${meta.lastVersion}"
           )
+        lazy val rebuildRefusal =
+          if (skipping && query.exists(_.isInstanceOf[org.apache.spark.sql.catalyst.plans.logical.Aggregate]))
+            Some("a grouped view over skipChangeCommits=true inputs cannot be rebuilt from current snapshots")
+          else
+            DeltaInputs.rebuildRefusal(
+              spark,
+              meta,
+              snapshot,
+              query,
+              pinned,
+              program,
+              winner,
+              checkWinner,
+              legacyExact,
+              superseded
+            )
         if (meta.refreshPolicy != RefreshPolicy.Auto && !resume) {
-          val refusal =
-            if (skipping)
-              Some(
-                "an input uses skipChangeCommits=true, so its accepted rows cannot be reproduced from current snapshots"
-              )
-            else
-              DeltaInputs.rebuildRefusal(
-                spark,
-                meta,
-                snapshot,
-                query,
-                pinned,
-                program,
-                winner,
-                checkWinner,
-                legacyExact,
-                superseded
-              )
+          val refusal = rebuildRefusal
           // The re-baseline keeps the rows its skipping inputs accepted and the view's policy, whether or not AUTO could
           // rebuild it.
           if (ownStopped) throw stoppedRefresh(view, meta, base, s"$StateLag ($detail)", refusal)
@@ -1317,8 +1318,9 @@ private[commands] object DeltaInputRefresh {
             case Some(reason) =>
               s"AUTO cannot rebuild it because $reason; DROP MATERIALIZED VIEW $view and CREATE it again"
             case None =>
+              val compensation = if (skipping) ", compensating for skipped commits" else ""
               s"ALTER MATERIALIZED VIEW $view SET REFRESH POLICY AUTO lets the next refresh rebuild it once from its " +
-                s"inputs' current snapshots, and ALTER MATERIALIZED VIEW $view SET REFRESH POLICY " +
+                s"inputs' current snapshots$compensation, and ALTER MATERIALIZED VIEW $view SET REFRESH POLICY " +
                 s"${meta.refreshPolicy.sql} after that refresh restores its policy; DROP MATERIALIZED VIEW $view and " +
                 s"CREATE it again also keeps ${meta.refreshPolicy.sql}"
           }
@@ -1329,11 +1331,12 @@ private[commands] object DeltaInputRefresh {
           )
         }
         if (meta.refreshPolicy == RefreshPolicy.Auto && !resume && skipping)
-          throw new UnprovenTarget(
-            StateLag,
-            s"AUTO cannot rebuild $view after $StateLag ($detail) because an input uses skipChangeCommits=true, " +
-              "so its accepted rows cannot be reproduced from current snapshots. " +
-              "No source cursor or target rows were advanced."
+          rebuildRefusal.foreach(reason =>
+            throw new UnprovenTarget(
+              StateLag,
+              s"AUTO cannot rebuild $view after $StateLag ($detail) because $reason. " +
+                "No source cursor or target rows were advanced."
+            )
           )
         requireStrictReads()
         val intervals = pinned.sources.flatMap { s =>
@@ -1556,6 +1559,13 @@ private[commands] object DeltaInputRefresh {
             }
         }
       }
+    instruction match {
+      case update: ClockedCdf.Update if update.keepsHistory =>
+        if (spark.conf.get(FeatureGate.HistoryInViewKey, "false").toBoolean)
+          cut = cut.copy(encoded = DeltaInputs.markHistory(cut.encoded))
+      case ClockedCdf.Unchanged if cut.active.isEmpty =>
+      case _                                          => DeltaInputs.requireHistory(view, cut.encoded)
+    }
     if (deferredRepair.nonEmpty) CdfWatermarkCatalog.putAll(spark, view, deferredRepair)
     cut.pinned.verify(spark)
     scope.verifyRoots(spark)
