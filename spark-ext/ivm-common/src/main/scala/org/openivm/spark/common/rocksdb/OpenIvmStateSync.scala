@@ -1058,7 +1058,7 @@ object OpenIvmStateSync {
   private[openivm] def guardedSqlEnabled(spark: SparkSession): Boolean = guardedUri(spark).isDefined
 
   private def checkGuardedSettings(spark: SparkSession): Unit = {
-    if (SparkSessionAccess.contextConfBoolean(spark, FeatureGate.StateSyncIncrementalEnabledKey, default = false))
+    if (FeatureGate.stateSyncIncrementalEnabled(spark))
       throw new java.io.IOException(
         "guarded SQL state sync requires V2 archives and does not support incremental snapshots"
       )

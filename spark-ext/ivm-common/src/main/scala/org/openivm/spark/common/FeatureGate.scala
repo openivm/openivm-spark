@@ -54,9 +54,9 @@ object FeatureGate {
   val StateSyncUriKey: String        = "spark.openivm.stateSync.uri"
   val GuardedStateSyncUriKey: String = "spark.openivm.stateSync.guarded.uri"
 
-  /** Use V3 from the first publication (default `true`). Roots that outgrow V2 always use V3. A root that already
-    * uses V3 keeps it unless an application starts with this set to `false`: it then publishes V2 again while the root
-    * holds no V3-only state (see [[StateSyncIncrementalOneWayKey]]) and fits V2, so a build without V3 can read it.
+  /** Use V3 from the first publication. Roots that outgrow V2 always use V3. A root that already uses V3 keeps it,
+    * unless an application starts with this set to `false`: it then publishes V2 again while the root holds no
+    * V3-only state (see [[StateSyncIncrementalOneWayKey]]) and fits V2, so a build without V3 can read it.
     */
   val StateSyncIncrementalEnabledKey: String = "spark.openivm.stateSync.incremental.enabled"
 
@@ -809,7 +809,7 @@ object FeatureGate {
       .orElse(LakehouseRoots.stateSyncUri(spark))
 
   def stateSyncIncrementalEnabled(spark: SparkSession): Boolean =
-    SparkSessionAccess.contextConfBoolean(spark, StateSyncIncrementalEnabledKey, default = true)
+    SparkSessionAccess.contextConfBoolean(spark, StateSyncIncrementalEnabledKey, default = false)
 
   /** Whether the application started with [[StateSyncIncrementalEnabledKey]] set to `false`, not merely unset. */
   def stateSyncIncrementalDisabled(spark: SparkSession): Boolean =
