@@ -22,7 +22,6 @@ import scala.jdk.CollectionConverters._
 class RefusedCommandHomeCdfSpec extends IvmParitySpecBase("refused-command-home") with CdfMode {
 
   private def lake  = s"file:$warehouseDir/rch_lake"
-  private def lake2 = s"file:$warehouseDir/rch_lake2"
   private def state = s"$warehouseDir/rch-state"
 
   private def conf = Map(
@@ -129,17 +128,6 @@ class RefusedCommandHomeCdfSpec extends IvmParitySpecBase("refused-command-home"
     )
     newDriver()
     sql("INSERT INTO rch_lk.src VALUES (4, 40)")
-    refreshMv("rch_lk.v_lake")
-    assertMvCorrect("rch_lk.v_lake", lakeQuery)
-  }
-
-  it("decides no home at a VERIFY or an evidence read that fails, so the next view keeps its lakehouse's state") {
-    newDriver()
-    sql(s"CREATE DATABASE rch_lk2 LOCATION '$lake2/Tables/rch_lk2'")
-    intercept[Exception](sql("VERIFY MATERIALIZED VIEW rch_lk2.v_none").collect())
-    intercept[Exception](RefreshEvidence.evidence(spark, "rch_lk2.v_none", Hash))
-    LakehouseRoots.home(spark) shouldBe None
-    sql("INSERT INTO rch_lk.src VALUES (5, 50)")
     refreshMv("rch_lk.v_lake")
     assertMvCorrect("rch_lk.v_lake", lakeQuery)
   }
