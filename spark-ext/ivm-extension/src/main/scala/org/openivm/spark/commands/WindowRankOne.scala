@@ -59,11 +59,27 @@ private[commands] object WindowRankOne {
   /** The rank-one shape of the analyzed query `plan`, with `plan` rewritten to keep every tied first row: DENSE_RANK in
     * place of its ROW_NUMBER. Any valid result of `plan` is a subset of the rewrite's rows.
     */
-  def withTies(plan: LogicalPlan): Option[(Shape, LogicalPlan)] =
+  def withTies(plan: LogicalPlan, hiddenOrder: Boolean = false): Option[(Shape, LogicalPlan)] =
     try {
       val inlined = InlineCTE(alwaysInline = true)(plan)
-      recognize(inlined).map { case (window, shape) => shape -> keepTies(inlined, window) }
+      recognize(inlined, hiddenOrder).map { case (window, shape) => shape -> keepTies(inlined, window) }
     } catch { case NonFatal(_) => None }
+
+  /** The partition keys of a rank-one query over the rows of one relation that its output doesn't hold unchanged. */
+  def hiddenKeys(plan: LogicalPlan): Seq[Attribute] =
+    try {
+      val inlined = InlineCTE(alwaysInline = true)(plan)
+      rankedInput(inlined)
+        .filter { case (_, window, _) =>
+          rowLocalSource(window.child).exists(!_.exists {
+            case _: View | _: SubqueryAlias | _: Project | _: Filter | _: LeafNode => false
+            case _                                                                 => true
+          })
+        }
+        .fold(Seq.empty[Attribute]) { case (prefix, window, keys) =>
+          keys.filter(exposed(inlined, prefix, window, _).isEmpty)
+        }
+    } catch { case NonFatal(_) => Nil }
 
   /** The order of a ranked lookup can change without changing its exposed
     * payload. A closed key has the same cardinality on both sides when the
@@ -142,28 +158,13 @@ private[commands] object WindowRankOne {
   private def recognize(plan: LogicalPlan, hiddenOrder: Boolean): Option[(Window, Shape)] = {
     val (prefix, window, partitionKeys) = rankedInput(plan).getOrElse(return None)
 
-    // Spark places a select-list rename such as `k AS k` below the window, which then
-    // partitions and orders on the source attribute while the query exposes the alias.
-    val inputAliases = window.child match {
-      case project: Project =>
-        project.projectList.collect { case alias @ Alias(ref: Attribute, _) => alias.exprId -> ref }.toMap
-      case _ => Map.empty[ExprId, Attribute]
-    }
-    def exposed(attribute: Attribute): Option[String] = {
-      val matches = plan.output.filter { output =>
-        atWindow(output, prefix).exists { atRank =>
-          atRank.exprId == attribute.exprId || inputAliases.get(atRank.exprId).exists(_.exprId == attribute.exprId)
-        }
-      }
-      if (matches.size == 1) Some(matches.head.name) else None
-    }
-    val outputKeys = partitionKeys.map(key => exposed(key).getOrElse(return None))
+    val outputKeys = partitionKeys.map(key => exposed(plan, prefix, window, key).getOrElse(return None))
     if (outputKeys.map(_.toLowerCase(Locale.ROOT)).distinct.size != outputKeys.size) return None
     val orders = window.orderSpec
       .map { sort =>
         sort.child match {
           case attribute: Attribute =>
-            exposed(attribute).map(column =>
+            exposed(plan, prefix, window, attribute).map(column =>
               Order(column, sort.direction == Ascending, sort.nullOrdering == NullsFirst)
             )
           case _ => None
@@ -181,6 +182,28 @@ private[commands] object WindowRankOne {
     )
     if (orders.isEmpty || (hidden && !hiddenOrder)) None
     else Some(window -> Shape(outputKeys, orders, stableInput, hidden))
+  }
+
+  /** The one output column of `plan` that holds `attribute`, a column `window` reads, unchanged. */
+  private def exposed(
+      plan: LogicalPlan,
+      prefix: List[LogicalPlan],
+      window: Window,
+      attribute: Attribute
+  ): Option[String] = {
+    // Spark places a select-list rename such as `k AS k` below the window, which then
+    // partitions and orders on the source attribute while the query exposes the alias.
+    val inputAliases = window.child match {
+      case project: Project =>
+        project.projectList.collect { case alias @ Alias(ref: Attribute, _) => alias.exprId -> ref }.toMap
+      case _ => Map.empty[ExprId, Attribute]
+    }
+    val matches = plan.output.filter { output =>
+      atWindow(output, prefix).exists { atRank =>
+        atRank.exprId == attribute.exprId || inputAliases.get(atRank.exprId).exists(_.exprId == attribute.exprId)
+      }
+    }
+    if (matches.size == 1) Some(matches.head.name) else None
   }
 
   def oneRankAttribute(condition: Expression): Option[Attribute] =
@@ -312,6 +335,20 @@ private[commands] object WindowRankOne {
     }
   }
 
+  private def tiedRank(shape: Shape): String =
+    s"DENSE_RANK() OVER (PARTITION BY ${shape.keys.map(quote).mkString(", ")} " +
+      s"ORDER BY ${shape.orderBy.map(_.sql).mkString(", ")})"
+
+  private def tiedRankName(columns: Seq[String]): String =
+    Iterator.iterate("__openivm_tied_rank")(_ + "_").find(name => !columns.exists(_.equalsIgnoreCase(name))).get
+
+  /** The distinct first rows of each partition of `candidates`. More than one is a tie that `shape` can't decide. */
+  def best(candidates: DataFrame, shape: Shape): DataFrame = {
+    import org.apache.spark.sql.functions.{col, expr}
+    val rank = tiedRankName(candidates.columns.toSeq)
+    candidates.withColumn(rank, expr(tiedRank(shape))).where(col(rank) === 1).drop(rank).distinct()
+  }
+
   def bestCandidatesSql(
       shape: Shape,
       columns: Seq[String],
@@ -320,16 +357,9 @@ private[commands] object WindowRankOne {
       storedColumn: String
   ): String = {
     val projection = columns.map(quote).mkString(", ")
-    val rankName = quote(
-      Iterator
-        .iterate("__openivm_tied_rank")(_ + "_")
-        .find(name => !columns.exists(_.equalsIgnoreCase(name)))
-        .get
-    )
+    val rankName   = quote(tiedRankName(columns))
     s"""|SELECT $projection, MAX($storedColumn) AS $storedColumn FROM (
-        |  SELECT $projection, $storedColumn, DENSE_RANK() OVER (
-        |    PARTITION BY ${shape.keys.map(quote).mkString(", ")} ORDER BY ${shape.orderBy.map(_.sql).mkString(", ")}
-        |  ) AS $rankName
+        |  SELECT $projection, $storedColumn, ${tiedRank(shape)} AS $rankName
         |  FROM (
         |    SELECT $projection, true AS $storedColumn FROM ${quote(stored)}
         |    UNION ALL SELECT $projection, false AS $storedColumn FROM ${quote(changes)}
