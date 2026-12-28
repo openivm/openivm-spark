@@ -1185,7 +1185,7 @@ private[commands] object DeltaInputRefresh {
     // before it, and supersedes a staged write, including one its write's evidence recorded.
     val unproven = if (resume) {
       superseded = staged.map(_._1)
-      true
+      if (skipping) staged.nonEmpty || unprovenRows else true
     } else
       staged match {
         // Nothing proves the rows a staged write started from once log cleanup removed that history (#327). A rebuild
@@ -1444,7 +1444,8 @@ private[commands] object DeltaInputRefresh {
         checkWinner,
         legacyExact,
         exactText = exact.nonEmpty,
-        staging = Some(staging)
+        staging = Some(staging),
+        resume = resume
       )
     })
     // A complete snapshot rebuild replaces the old baseline; other cuts still prove it.

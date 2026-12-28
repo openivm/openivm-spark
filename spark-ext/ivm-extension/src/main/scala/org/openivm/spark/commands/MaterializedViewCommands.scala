@@ -7664,10 +7664,25 @@ object ResumeMaterializedViewInputsCommand {
   /** Runs `refresh` as REFRESH does and, where that refresh refuses for a reason [[rebaselines]] names, once more as
     * this statement's rebuild.
     */
-  private[commands] def resuming(spark: SparkSession, refresh: RefreshMaterializedViewCommand): Seq[Row] =
+  private[commands] def resuming(
+      spark: SparkSession,
+      refresh: RefreshMaterializedViewCommand,
+      allowRebaseline: Boolean = true
+  ): Seq[Row] =
     try refresh.copy(resumeInputs = false).run(spark)
     catch {
-      case NonFatal(refused) if rebaselines(refused) => refresh.copy(resumeInputs = true).run(spark)
+      case NonFatal(refused) if rebaselines(refused) && allowRebaseline =>
+        refresh.copy(resumeInputs = true).run(spark)
+      case NonFatal(refused) if rebaselines(refused) =>
+        val view = MvCommandHelper.metaName(refresh.name)
+        val refusal = new org.openivm.spark.common.OpenIvmInputRebaselineRequiredException(
+          view,
+          s"Materialized view $view cannot reconcile its Delta inputs implicitly because their history is unavailable " +
+            s"or unproven. Use ${org.openivm.spark.common.OpenIvmInputRebaselineRequiredException.remedy(view)}. " +
+            "No source cursor or target rows were advanced."
+        )
+        refusal.initCause(refused)
+        throw refusal
     }
 
   /** Whether `failure` is a refusal this statement's rebuild resolves: one that names it, that history a refresh
