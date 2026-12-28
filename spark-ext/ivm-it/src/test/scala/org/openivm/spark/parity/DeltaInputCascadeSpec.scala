@@ -6,6 +6,14 @@ import org.openivm.spark.common.{MvCatalog, RetainedDeltaRows, StagingCatalog}
 import org.openivm.spark.parity.base.{InterceptMode, IvmParitySpecBase}
 
 class DeltaInputCascadeSpec extends IvmParitySpecBase("delta-input-cascade") with InterceptMode {
+  private def stagedRows(child: String) = {
+    val meta = MvCatalog.lookup(spark, TableIdentifier(child)).get
+    StagingCatalog
+      .collectFor(spark, child, meta.sourceTables, meta.sourceWatermarks)
+      .map(s => spark.read.format("delta").load(s.stagingPath))
+      .reduce(_.unionByName(_))
+  }
+
   it("keeps both signs of an intercept cascade compatible with pending text stages") {
     val src    = "dic_stage_bytes"
     val parent = "dic_stage_log"
@@ -21,18 +29,41 @@ class DeltaInputCascadeSpec extends IvmParitySpecBase("delta-input-cascade") wit
     sql(s"UPDATE $src SET s='A' WHERE id=8")
     refreshMv(parent)
 
-    val meta = MvCatalog.lookup(spark, TableIdentifier(child)).get
-    val staged = StagingCatalog
-      .collectFor(spark, child, meta.sourceTables, meta.sourceWatermarks)
-      .map(s => spark.read.format("delta").load(s.stagingPath))
-      .reduce(_.unionByName(_))
-      .selectExpr("id", "hex(s)", "openivm_multiplicity")
+    val staged = stagedRows(child).selectExpr("id", "hex(s)", "openivm_multiplicity")
     val expected = sql("""SELECT * FROM VALUES (7,'EFBFBD',1),(8,'EFBFBD',1),
                         |(7,'EFBFBD',-1),(8,'EFBFBD',-1),(8,'41',1)""".stripMargin)
     staged.exceptAll(expected).count() shouldBe 0L
     expected.exceptAll(staged).count() shouldBe 0L
     refreshMv(child)
     assertMvCorrect(child, query)
+  }
+
+  it("keeps malformed clocked window keys distinct in both signs staged for an intercept child") {
+    val src    = "dic_window_src"
+    val parent = "dic_window_ranks"
+    val child  = "dic_window_counts"
+    val strict = "REFRESH POLICY INCREMENTAL STRICT"
+    val bad    = "CAST(X'80FF' AS STRING)"
+    sql(s"CREATE TABLE $src (k STRING,n INT) USING DELTA TBLPROPERTIES ('delta.enableChangeDataFeed'='true')")
+    sql(s"INSERT INTO $src VALUES ($bad,1),($bad,2),(CAST(X'EFBFBDEFBFBD' AS STRING),3)")
+    sql("CREATE TABLE dic_window_tags (id INT,tag STRING) USING DELTA")
+    sql("INSERT INTO dic_window_tags VALUES (1,'one'),(2,'two'),(3,'three')")
+    val body = s"""WITH events AS (SELECT *,row_number() OVER (PARTITION BY k ORDER BY n) AS pos
+                  |FROM $src WITH ('changeFeedMode'='cdf')),
+                  |names AS (SELECT *,row_number() OVER (PARTITION BY id ORDER BY tag) AS rn FROM dic_window_tags)
+                  |SELECT d.k,d.pos,o.tag,current_timestamp() AS checked FROM events d
+                  |LEFT JOIN (SELECT id,tag FROM names WHERE rn=1) o ON d.n=o.id""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW $parent $strict AS $body")
+    val query = s"SELECT k,count(*) n FROM $parent GROUP BY k"
+    sql(s"CREATE MATERIALIZED VIEW $child $strict AS $query")
+    sql(s"DELETE FROM $src WHERE n=1")
+    refreshMv(parent)
+    val staged = stagedRows(child).where("hex(k)='80FF'").selectExpr("pos", "tag", "openivm_multiplicity")
+    val signs  = sql("SELECT * FROM VALUES (1,'one',-1),(2,'two',-1),(1,'two',1)")
+    staged.exceptAll(signs).count() shouldBe 0L
+    signs.exceptAll(staged).count() shouldBe 0L
+    refreshMv(child)
+    assertMvCorrect(child, s"SELECT k,count(*) n FROM $src GROUP BY k")
   }
 
   it("propagates a sign-only log rewrite through a strict string projection and its child") {

@@ -174,6 +174,30 @@ abstract class RefreshPolicyScenarios extends IvmParitySpecBase("refresh-policy"
     assertMvCorrect(view, body)
   }
 
+  itCdf("publishes the target version on pairwise policy changes before the next guarded refresh") {
+    val policies =
+      Seq(RefreshPolicy.Auto, RefreshPolicy.Incremental, RefreshPolicy.IncrementalStrict, RefreshPolicy.Full)
+    val source = "rp_cdf_pairwise_src"
+    val query  = s"SELECT k, SUM(v) AS total FROM $source GROUP BY k"
+    sql(s"CREATE TABLE $source (k INT, v INT) USING DELTA")
+    sql(s"INSERT INTO $source VALUES (1, 1)")
+    for ((pair, index) <- policies.combinations(2).zipWithIndex) {
+      val view = s"rp_cdf_pairwise_$index"
+      create(view, query, pair.head.sql)
+      val target = metadata(view).properties(MvMetadata.TargetDeltaTableIdKey)
+      for (next <- pair.reverse) {
+        changePolicy(view, next.sql)
+        checkPolicy(view, next)
+        val published = metadata(view)
+        published.properties(MvMetadata.TargetDeltaTableIdKey) shouldBe target
+        published.lastVersion shouldBe mvDataVersion(view)
+        sql(s"INSERT INTO $source VALUES (1, 2)")
+        refresh(view, if (next == RefreshPolicy.Full) "full_refresh_executed" else "incremental_executed")
+        assertMvCorrect(view, query)
+      }
+    }
+  }
+
   it("rebuilds aggregate state in both directions and leaves repeated or failed policy changes retryable") {
     val source = s"rp_${modeLabel}_switch_src"
     val view   = s"rp_${modeLabel}_switch"

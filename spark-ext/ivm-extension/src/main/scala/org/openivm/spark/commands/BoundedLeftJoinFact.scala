@@ -10,6 +10,8 @@ import org.openivm.spark.common.{
   CdfWatermarkCatalog,
   ChangeWatermark,
   DeltaTableVersion,
+  InlineDeletionVectors,
+  LogInputs,
   MvMetadata
 }
 
@@ -52,7 +54,8 @@ private[commands] object BoundedLeftJoinFact {
       batch: Option[CdfChangeBatch],
       verdict: Option[BatchVerdict],
       bindSnapshotFiles: Boolean,
-      resolved: Option[DataFrame] = None
+      resolved: Option[DataFrame] = None,
+      exactRows: Option[DataFrame] = None
   ): BoundedLeftJoinFact = {
     val log = resolved
       .fold(DeltaTableVersion.registeredDeltaLogOption(spark, source)) { df =>
@@ -76,18 +79,26 @@ private[commands] object BoundedLeftJoinFact {
       )
     )
     require(CdfCreateSnapshots.trackedAtCreate(meta.properties, source, path, id, start))
-    CdfCreateSnapshots.verifyChanges(log, id, start, end)
+    // An edit of a fact column the view does not read, or of a comment, changes no row it reads (#297).
+    val read = scala.util.Try(SourceReadColumns.ofView(spark, meta)).toOption.flatMap(_.get(source))
+    CdfCreateSnapshots.verifyChanges(log, id, start, end, allowMaintenance = true, read = read)
     def reader = spark.read.format("delta").option("ignoreMissingFiles", "false").option("ignoreCorruptFiles", "false")
     val rows   = reader.option("versionAsOf", end).load(path)
     CdfCreateSnapshots.verifyRead(rows, source, path, id, end)
     // All images identify affected keys. Only a proven insert-only feed
-    // can supply the unmodified append arm of the hybrid repair.
+    // can supply the unmodified append arm of the hybrid repair. A log input is read from its Delta log (LogInputs).
     val changes = batch.map { _ =>
-      reader
-        .option("readChangeFeed", "true")
-        .option("startingVersion", start + 1L)
-        .option("endingVersion", end)
-        .load(path)
+      exactRows.getOrElse(
+        if (LogInputs.isLogInput(log)) LogInputs.changes(spark, log, start, end)
+        else
+          InlineDeletionVectors.read(spark, log, start, end)((first, last) =>
+            reader
+              .option("readChangeFeed", "true")
+              .option("startingVersion", first)
+              .option("endingVersion", last)
+              .load(path)
+          )
+      )
     }
     // Both the reverse lookup and the replacement scan the same end version.
     // Keep the normal Delta reader when the transaction log cannot prove the file set.

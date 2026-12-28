@@ -1,6 +1,7 @@
 package org.openivm.spark.parity
 
 import org.apache.spark.sql.execution.datasources.LogicalRelation
+import org.openivm.spark.commands.Incrementalization
 import org.openivm.spark.common.{FeatureGate, RefreshProfileCatalog}
 import org.openivm.spark.optimizer.SharedMaxByAggregateRule
 import org.openivm.spark.parity.base.{CdfMode, InterceptMode, IvmParitySpecBase}
@@ -111,7 +112,7 @@ class SharedMaxByAggregateSpec extends IvmParitySpecBase("shared-max-by-aggregat
     val hash = "0123456789abcdef0123456789abcdef"
     sql(s"""CREATE MATERIALIZED VIEW current_max_by
       |TBLPROPERTIES ('dbt.fabricspark.materialized_view.query_hash'='$hash')
-      |REFRESH POLICY INCREMENTAL STRICT AS $query""".stripMargin)
+      |REFRESH POLICY INCREMENTAL AS $query""".stripMargin)
     sql("INSERT INTO max_by_events VALUES ('a', 5, 64, 32), ('b', 1, 16, NULL)")
     val result = sql(s"REFRESH MATERIALIZED VIEW current_max_by EXPECT QUERY HASH '$hash' IF EXISTS").head()
     result.getAs[String]("outcome") shouldBe "incremental_executed"
@@ -138,9 +139,9 @@ class SharedMaxByAggregateCdfSpec extends IvmParitySpecBase("shared-max-by-cdf")
           | ('c',3,6,2),('d',2,9,0),(NULL,2,1,1),(NULL,3,2,2)""".stripMargin)
     val query =
       """WITH src AS (SELECT lower(k) AS id, t, v, tag FROM max_by_initial),
-        | base AS (SELECT id, max_by(named_struct('t',t,'v',v),t) AS w FROM src GROUP BY id),
-        | a AS (SELECT id, max_by(named_struct('t',t,'v',v),t) AS w FROM src WHERE tag=1 GROUP BY id),
-        | b AS (SELECT id, max_by(named_struct('t',t,'v',v),t) AS w FROM src WHERE tag=2 GROUP BY id)
+        | base AS (SELECT id, max_by(named_struct('t',t,'v',v),struct(t,v)) AS w FROM src GROUP BY id),
+        | a AS (SELECT id, max_by(named_struct('t',t,'v',v),struct(t,v)) AS w FROM src WHERE tag=1 GROUP BY id),
+        | b AS (SELECT id, max_by(named_struct('t',t,'v',v),struct(t,v)) AS w FROM src WHERE tag=2 GROUP BY id)
         | SELECT m.id, m.w.t AS mt, m.w.v AS mv, a.w.t AS atime, a.w.v AS av, b.w.t AS btime, b.w.v AS bv
         | FROM base m LEFT JOIN a ON m.id=a.id LEFT JOIN b ON m.id=b.id""".stripMargin
     sql(s"CREATE MATERIALIZED VIEW combined_max_by REFRESH POLICY INCREMENTAL STRICT AS $query")
@@ -164,7 +165,10 @@ class SharedMaxByAggregateCdfSpec extends IvmParitySpecBase("shared-max-by-cdf")
         |)
         |SELECT m.id, m.w.t AS mt, m.w.v AS mv, o.w.t AS ot, o.w.v AS ov
         |FROM mandatory m LEFT JOIN optional o ON m.id=o.id""".stripMargin
-    sql(s"CREATE MATERIALIZED VIEW bounded_winners REFRESH POLICY INCREMENTAL STRICT AS $query")
+    // Covers a tied STRICT view created before the determinism check.
+    Incrementalization.asOlderEngine {
+      sql(s"CREATE MATERIALIZED VIEW bounded_winners REFRESH POLICY INCREMENTAL STRICT AS $query")
+    }
     def count(name: String): Int =
       RefreshProfileCatalog.scanAll(spark).count(r => r.viewName.endsWith("bounded_winners") && r.stepName == name)
     val log = org.openivm.spark.common.DeltaTableVersion.deltaLogOption(spark, mvDataLocation("bounded_winners")).get
@@ -216,9 +220,9 @@ class SharedMaxByAggregateCdfSpec extends IvmParitySpecBase("shared-max-by-cdf")
     sql("INSERT INTO offers VALUES (1,9,20),(1,5,3),(2,6,8),(NULL,4,32)")
     val query =
       """WITH mandatory AS (
-        | SELECT id, max_by(named_struct('t',t,'v',v),struct(t)) AS w FROM offers GROUP BY id
+        | SELECT id, max_by(named_struct('t',t,'v',v),struct(t,v)) AS w FROM offers GROUP BY id
         |), optional AS (
-        | SELECT id, max_by(named_struct('t',t,'v',v),struct(t)) AS w FROM offers WHERE v < 10 GROUP BY id
+        | SELECT id, max_by(named_struct('t',t,'v',v),struct(t,v)) AS w FROM offers WHERE v < 10 GROUP BY id
         |)
         |SELECT m.id, m.w.t AS mt, m.w.v AS mv, o.w.t AS ot, o.w.v AS ov
         |FROM mandatory m LEFT JOIN optional o ON m.id=o.id""".stripMargin
@@ -251,9 +255,9 @@ class SharedMaxByAggregateCdfSpec extends IvmParitySpecBase("shared-max-by-cdf")
     sql("INSERT INTO max_by_feed VALUES (1,9,2,70),(3,4,1,50)")
     val query =
       """WITH mandatory AS (
-        | SELECT id, max_by(named_struct('t',t,'v',v),t) AS w FROM max_by_feed WHERE kind=1 GROUP BY id
+        | SELECT id, max_by(named_struct('t',t,'v',v),struct(t,v)) AS w FROM max_by_feed WHERE kind=1 GROUP BY id
         |), optional AS (
-        | SELECT id, max_by(named_struct('t',t,'v',v),t) AS w FROM max_by_feed WHERE kind=2 GROUP BY id
+        | SELECT id, max_by(named_struct('t',t,'v',v),struct(t,v)) AS w FROM max_by_feed WHERE kind=2 GROUP BY id
         |)
         |SELECT m.id, m.w.t AS mt, m.w.v AS mv, o.w.t AS ot, o.w.v AS ov
         |FROM mandatory m LEFT JOIN optional o ON m.id=o.id""".stripMargin

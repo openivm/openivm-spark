@@ -107,7 +107,10 @@ class StagingGarbageCollectionSpec extends AnyFunSpec with BeforeAndAfterAll wit
         val due = OpenIvmGarbageCollector.prepareForRefresh(spark).get
         due.tombstoned shouldBe empty
         due.referenced should contain(live.getAbsolutePath)
-        OpenIvmGarbageCollector.prepareForRefresh(spark) shouldBe Some(due)
+        val next = OpenIvmGarbageCollector.prepareForRefresh(spark).get
+        next.tombstoned shouldBe due.tombstoned
+        next.referenced shouldBe due.referenced
+        next.scanStartedMs should be >= due.scanStartedMs
         OpenIvmGarbageCollector.collect(spark, Some(due))
         eventually(timeout(Span(30, Seconds)), interval(Span(20, Millis))) {
           orphan.exists() shouldBe false

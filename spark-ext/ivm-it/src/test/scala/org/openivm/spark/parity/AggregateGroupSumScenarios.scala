@@ -162,4 +162,27 @@ abstract class AggregateGroupSumScenarios extends IvmParitySpecBase("aggregate-g
     }
   }
 
+  describe("(12) GROUP BY k, SUM(d) and AVG(d) over DOUBLE") {
+    it("keeps every changed group equal to the definition") {
+      sql("CREATE TABLE IF NOT EXISTS aggrpsum_ag_dbl_12(id INT, k STRING, d DOUBLE) USING DELTA")
+      sql("""INSERT INTO aggrpsum_ag_dbl_12 VALUES (1, 'a', 1e16), (2, 'a', 1.0), (3, 'a', -1e16),
+            |(4, 'b', 1e16), (5, 'b', 1.0), (6, 'b', 1.0), (7, 'c', 0.1), (8, 'c', 0.2), (9, 'c', 0.3)""".stripMargin)
+      val body  = "SELECT k, SUM(d) AS s, AVG(d) AS a, COUNT(*) AS n FROM aggrpsum_ag_dbl_12 GROUP BY k"
+      val views = Seq("aggrpsum_mv_ag_dbl_12" -> "", "aggrpsum_mv_ag_dbl_12s" -> "REFRESH POLICY INCREMENTAL STRICT")
+      views.foreach { case (view, policy) => sql(s"CREATE MATERIALIZED VIEW $view $policy AS $body") }
+      def step(dml: String): Unit = {
+        sql(dml)
+        views.foreach { case (view, _) =>
+          refreshMv(view)
+          withClue(dml) { assertMvCorrect(view, body) }
+        }
+      }
+      step("DELETE FROM aggrpsum_ag_dbl_12 WHERE id IN (2, 8)")
+      step("UPDATE aggrpsum_ag_dbl_12 SET d = 0.0 WHERE id = 4")
+      // The larger file is read first, so the definition adds 1.0 before the large pair.
+      step("INSERT INTO aggrpsum_ag_dbl_12 VALUES (10, 'd', 1.0), (11, 'e', 2.0), (12, 'e', 3.0), (13, 'e', 4.0)")
+      step("INSERT INTO aggrpsum_ag_dbl_12 VALUES (14, 'd', 1e16), (15, 'd', -1e16)")
+    }
+  }
+
 }

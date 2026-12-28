@@ -35,6 +35,8 @@ import org.openivm.spark.parity.base.IvmParitySpecBase
 abstract class SimpleProjectionBagDeleteScenarios extends IvmParitySpecBase("simple-projection-bag-delete") {
   self: org.openivm.spark.parity.base.IvmParityMode =>
 
+  override protected def compiledProgramOnly: Boolean = true
+
   override protected def extraSparkConf: Map[String, String] =
     Map(
       FeatureGate.QueryLogEnabledKey                          -> "true",
@@ -326,6 +328,28 @@ abstract class SimpleProjectionBagDeleteScenarios extends IvmParitySpecBase("sim
         .find(_.contains("__openivm_apply_delete"))
         .getOrElse(fail("missing fallback atomic bag apply"))
       apply should not include " IN ("
+    }
+  }
+
+  describe("(8) SIMPLE_PROJECTION copies of -0.0 and 0.0") {
+    it("keeps the sign of zero of every moved and retained copy") {
+      sql("CREATE TABLE IF NOT EXISTS spbd_src8(id INT, x DOUBLE, label STRING) USING DELTA")
+      sql("""INSERT INTO spbd_src8 VALUES (1, CAST('-0.0' AS DOUBLE), 'a'), (2, CAST('-0.0' AS DOUBLE), 'a'),
+            |(3, 0.0, 'a'), (4, CAST('-0.0' AS DOUBLE), 'b'), (5, CAST('-0.0' AS DOUBLE), 'b')""".stripMargin)
+      sql("CREATE MATERIALIZED VIEW spbd_mv8 REFRESH POLICY INCREMENTAL STRICT AS SELECT x, label FROM spbd_src8")
+      // Spark compares -0.0 and 0.0 as equal, so compare the text that shows the sign.
+      def assertExact(): Unit = {
+        val mv       = spark.sql("SELECT CAST(x AS STRING) AS x, label FROM spbd_mv8")
+        val expected = spark.sql("SELECT CAST(x AS STRING) AS x, label FROM spbd_src8")
+        mv.exceptAll(expected).count() shouldBe 0L
+        expected.exceptAll(mv).count() shouldBe 0L
+      }
+      sql("UPDATE spbd_src8 SET label = 'c' WHERE id IN (4, 5)")
+      refreshMv("spbd_mv8")
+      assertExact()
+      sql("DELETE FROM spbd_src8 WHERE id = 3")
+      refreshMv("spbd_mv8")
+      assertExact()
     }
   }
 }

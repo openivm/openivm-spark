@@ -68,7 +68,7 @@ private[spark] object SharedMaxByAggregateRule extends Logging {
     val spark = rows.sparkSession
     val plan  = rows.queryExecution.analyzed
     if (
-      !spark.sparkContext.getConf.getBoolean(KeyedRecomputeEnabledKey, false) ||
+      !spark.sparkContext.getConf.getBoolean(KeyedRecomputeEnabledKey, true) ||
       !plan.exists(_.expressions.exists(_.exists(_.isInstanceOf[MaxBy]))) || !stableQuery(plan)
     ) rows
     else

@@ -24,6 +24,24 @@ class DirectCdfDistinctSpec extends IvmParitySpecBase("direct-cdf-distinct") wit
        |  SELECT DISTINCT k, x, COALESCE(k, 'unknown') AS value_label FROM all_keys
        |) SELECT * FROM combined""".stripMargin
 
+  it("counts exact DISTINCT text tuples from the collected CDF interval") {
+    val src   = "dcd_text_src"
+    val mv    = "dcd_text_mv"
+    val query = s"SELECT DISTINCT k AS label,g FROM $src WHERE id>0"
+    sql(s"CREATE TABLE $src (k STRING,g INT,id INT) USING DELTA")
+    sql(s"INSERT INTO $src VALUES (CAST(X'80' AS STRING),1,1),(CAST(X'EFBFBD' AS STRING),1,2),(NULL,1,3)")
+    sql(s"CREATE MATERIALIZED VIEW $mv REFRESH POLICY INCREMENTAL STRICT AS $query")
+    sql(s"DELETE FROM $src WHERE id=1")
+    CommandConcurrencyInjection.withAfterRefreshCollect {
+      sql(s"INSERT INTO $src VALUES (CAST(X'80' AS STRING),1,4)").collect()
+    }(refreshMv(mv))
+    assertMvCorrect(mv, s"$query AND id<4")
+    refreshMv(mv)
+    assertMvCorrect(mv, query)
+    val steps = RefreshProfileCatalog.scanAll(spark).filter(_.viewName.endsWith(mv)).map(_.stepName)
+    steps should contain("counted_distinct_projection")
+  }
+
   it("counts signed projection rows and appends only new UNION members") {
     val policy = "REFRESH POLICY INCREMENTAL STRICT"
     sql("CREATE TABLE events (id INT, k STRING, x INT) USING DELTA")

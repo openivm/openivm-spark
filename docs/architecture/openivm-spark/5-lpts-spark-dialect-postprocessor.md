@@ -76,6 +76,7 @@ Current call order:
 1. `rewriteCountStar`
 1. `rewriteErrorFn`
 1. `rewriteDoubleQuotedIdentifiers`
+1. `rewriteEqualityAnySubqueries`
 
 Order matters. `rewriteNowTimestamp` must run before generic postfix casts so
 `now()::timestamp` becomes `current_timestamp()`, not `CAST(now() AS TIMESTAMP)`
@@ -240,6 +241,24 @@ so earlier passes can still match DuckDB-shaped syntax.
   quote is the backtick. This matters for reserved words and generated aliases.
 - Safety: single-quoted string literals are protected first; only
   identifier-shaped double-quoted tokens are rewritten.
+
+### 15. `rewriteEqualityAnySubqueries`
+
+- Source: `LptsSparkDialect.scala:259-333`.
+- Input: `s.k = ANY((SELECT a FROM t) UNION (SELECT b FROM u))` and
+  `` `row`(s.k, s.r) = ANY(SELECT a, b FROM t) ``.
+- Output: `s.k IN((SELECT a FROM t) UNION (SELECT b FROM u))` and
+  `(s.k, s.r) IN(SELECT a, b FROM t)`.
+- Why: DuckDB writes `x IN (<query>)` as `x = ANY(<query>)` in the text of the
+  definition that a GROUP_RECOMPUTE view recomputes its affected groups from,
+  as it does for a view that joins above its aggregate. It writes each operand
+  of a set operation in parentheses and a row of columns as `row(...)`. Spark
+  reads `ANY(...)` as its `any` aggregate, so it would fail at the set operation.
+- Safety: only an argument that is a query changes: one that starts with
+  `SELECT` or `WITH`, or a parenthesized query that a set operation, `ORDER BY`,
+  `LIMIT` or `OFFSET` may follow. Parentheses that only enclose the whole query
+  are dropped, because Spark reads `IN ((SELECT ...))` as a comparison with a
+  scalar subquery. `any(flag)` and other comparisons stay as written.
 
 ## Qualified sources: the two-sided rewrite
 

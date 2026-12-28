@@ -4,7 +4,7 @@ import org.apache.spark.sql.{Row, SparkSession}
 import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference}
 import org.apache.spark.sql.execution.command.LeafRunnableCommand
 import org.apache.spark.sql.types._
-import org.openivm.spark.common.{RefreshProfileCatalog, RefreshProfileRow}
+import org.openivm.spark.common.{LakehouseRoots, RefreshProfileCatalog, RefreshProfileRow}
 
 // The output is a constructor argument because TreeNode.makeCopy skips no-arg
 // constructors: once the session caches any plan, CacheManager canonicalizes
@@ -13,7 +13,8 @@ case class ShowRefreshProfileCommand(
     override val output: Seq[Attribute] = ShowRefreshProfileCommand.schema
 ) extends LeafRunnableCommand {
 
-  override def run(spark: SparkSession): Seq[Row] =
+  override def run(spark: SparkSession): Seq[Row] = {
+    LakehouseRoots.requireRestoredState(spark, "SHOW OPENIVM REFRESH PROFILE")
     RefreshProfileCatalog.scanAll(spark).map { row: RefreshProfileRow =>
       Row(
         row.refreshId,
@@ -25,6 +26,7 @@ case class ShowRefreshProfileCommand(
         Option(row.detail).getOrElse("")
       )
     }
+  }
 }
 
 object ShowRefreshProfileCommand {

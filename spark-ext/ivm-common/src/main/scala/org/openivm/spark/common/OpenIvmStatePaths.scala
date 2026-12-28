@@ -35,6 +35,9 @@ private[common] object OpenIvmStatePaths {
   def streamingDependencyDbPath(spark: SparkSession): String =
     openIvmRoot(spark).resolve("streaming").resolve("dependencies").resolve("rocksdb").toString
 
+  def createPublicationDbPath(spark: SparkSession): String =
+    openIvmRoot(spark).resolve("create_publications").resolve("rocksdb").toString
+
   def perMvDbPath(spark: SparkSession, serializedName: String): String =
     mvsRoot(spark).resolve(RocksDBCodec.safePathSegment(serializedName)).resolve("rocksdb").toString
 

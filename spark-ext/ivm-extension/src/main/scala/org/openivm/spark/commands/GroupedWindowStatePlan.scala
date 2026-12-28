@@ -4,6 +4,7 @@ import java.io.{ByteArrayInputStream, ByteArrayOutputStream, DataInputStream, Da
 import java.util.UUID
 import org.apache.spark.internal.Logging
 import org.apache.spark.sql.{AnalysisException, DataFrame, SparkSession}
+import org.apache.spark.sql.delta.DeltaLog
 import org.apache.spark.sql.functions.{col, lit, raise_error, when}
 import org.apache.spark.sql.types.{DataType, DecimalType, DoubleType, IntegerType, LongType, StructType}
 import org.apache.spark.storage.StorageLevel
@@ -204,19 +205,23 @@ private[commands] object GroupedWindowStatePlan extends Logging {
         val cached = unsupported(s"$RefreshSite.cache_read") {
           GroupedDistinctState.checkpoint(spark, view).map(decode)
         }.flatten
+        // The groups depend only on the source columns the view reads, not on comments (#297).
+        lazy val read =
+          scala.util.Try(SourceReadColumns.ofView(spark, meta)).getOrElse(Map.empty[String, Set[String]])
+        def unchanged(s: Source): Boolean = schemas.get(s.name).exists { now =>
+          now == s.schema || read.get(s.name).exists(r => MvCatalog.sameReadStructure(s.schema, now, Some(r)))
+        }
         logDebug(
           s"Grouped-window cache view=$view checkpoint=${cached.nonEmpty} target=${cached.exists(_.target == before)} " +
             s"version=${before.version}/${meta.lastVersion} sources=${cached
                 .exists(_.sources.map(_.name) == names.sorted.toVector)} " +
-            s"schemas=${cached.exists(_.sources.forall(s => schemas.get(s.name).contains(s.schema)))}"
+            s"schemas=${cached.exists(_.sources.forall(unchanged))}"
         )
         if (cached.isEmpty) return reject(RefreshSite, "no_checkpoint")
         val result = cached
           .filter(c =>
             c.target == before && before.version == meta.lastVersion &&
-              c.sources.map(_.name) == names.sorted.toVector && c.sources.forall(s =>
-                schemas.get(s.name).contains(s.schema)
-              )
+              c.sources.map(_.name) == names.sorted.toVector && c.sources.forall(unchanged)
           )
           .orElse(reject(RefreshSite, "cache_mismatch"))
           .flatMap { c =>
@@ -230,7 +235,22 @@ private[commands] object GroupedWindowStatePlan extends Logging {
                 s.name -> changed.get(s.name).map(_.head.endVersionInclusive).getOrElse(s.version)
               }.toMap
               val pins = capture(spark, names, schemas, versions)
-              if (pins.zip(c.sources).exists { case (a, b) => a.path != b.path || a.id != b.id })
+              // A read column dropped and added again under its name keeps its structure but not its values.
+              def identity(s: Source) = SourceColumns.readOnly(
+                SourceColumns.withIdentityOnly(
+                  DeltaLog
+                    .forTable(spark, new org.apache.hadoop.fs.Path(s.path))
+                    .getSnapshotAt(s.version)
+                    .metadata
+                    .schema
+                ),
+                read.get(s.name)
+              )
+              if (
+                pins.zip(c.sources).exists { case (a, b) =>
+                  a.path != b.path || a.id != b.id || identity(a) != identity(b)
+                }
+              )
                 reject(RefreshSite, "source_changed")
               else {
                 val current = frames(spark, pins); val cache = state(current)

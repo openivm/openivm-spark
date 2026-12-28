@@ -5,6 +5,8 @@ import org.openivm.spark.optimizer.PrefixRangeMin
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 class PrefixRangeMinCdfSpec extends IvmParitySpecBase("prefix-range-min") with CdfMode {
+  override protected def compiledProgramOnly: Boolean = true
+
   override protected def extraSparkConf: Map[String, String] = Map(
     FeatureGate.WindowSnapshotCacheEnabledKey -> "true",
     FeatureGate.ProfileRefreshKey             -> "true"
@@ -22,7 +24,7 @@ class PrefixRangeMinCdfSpec extends IvmParitySpecBase("prefix-range-min") with C
       ('c', 1, 0, TRUE, NULL, NULL), (NULL, 1, 0, TRUE, NULL, NULL), (NULL, 2, 0, FALSE, NULL, 8)""")
     val query        = """
       WITH ranked AS (
-        SELECT *, ROW_NUMBER() OVER (PARTITION BY k ORDER BY id) AS seq FROM observations
+        SELECT *, ROW_NUMBER() OVER (PARTITION BY k ORDER BY id, struct(*)) AS seq FROM observations
       ), episodes AS (
         SELECT k, episode, MAX(seq) AS threshold FROM ranked WHERE stopped GROUP BY k,episode
       ), recovery AS (

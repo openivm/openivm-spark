@@ -33,7 +33,7 @@ class CompileBridgeHashPrefixCdfSpec extends IvmParitySpecBase("compile-bridge-h
       "identity",
       """WITH candidates AS (
         | SELECT o.id, o.name, o.n, r.pattern,
-        |        ROW_NUMBER() OVER (PARTITION BY o.id ORDER BY r.id DESC) AS match_rank
+        |        ROW_NUMBER() OVER (PARTITION BY o.id ORDER BY r.id DESC, o.name, o.n, r.pattern) AS match_rank
         | FROM @src o LEFT JOIN @ref r ON o.name = r.pattern
         |), identified AS (
         | SELECT id, COALESCE(pattern, name) AS dataset_uri, n FROM candidates WHERE match_rank = 1

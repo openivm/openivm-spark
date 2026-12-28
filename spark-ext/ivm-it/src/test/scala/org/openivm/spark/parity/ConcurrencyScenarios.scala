@@ -28,7 +28,7 @@ import scala.concurrent.{Await, ExecutionContext, Future, TimeoutException}
   *
   * == Spark-side mapping ==
   *
-  *   - One SparkSession is shared across threads (`local[4]` for this spec
+  *   - One SparkSession is shared across threads (`local[4,4]` for this spec
   *     so concurrent CREATE / REFRESH / DROP requests can all make progress).
   *     Spark SparkSession is documented as
   *     thread-safe.
@@ -61,7 +61,12 @@ import scala.concurrent.{Await, ExecutionContext, Future, TimeoutException}
 abstract class ConcurrencyScenarios extends IvmParitySpecBase("concurrency") {
   self: org.openivm.spark.parity.base.IvmParityMode =>
 
-  override protected def sparkMaster: String = "local[4]"
+  /** Retries a failed task as a cluster does (`spark.task.maxFailures` defaults to 4), where `local[4]` runs each
+    * task once. Delta uncaches a replaced snapshot's state while another thread's job may still read it, and
+    * Spark's BlockInfoManager can then fail that task with "Block rdd_N_P does not exist" instead of recomputing
+    * the block. The retry recomputes it.
+    */
+  override protected def sparkMaster: String = "local[4,4]"
 
   /** Run a body that may legitimately encounter an OCC conflict / refresh
     * collision.  Captures the error but does not fail the future — the test

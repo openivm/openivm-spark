@@ -6,12 +6,9 @@ import org.openivm.spark.parity.base.IvmParitySpecBase
   *
   * In openivm the DuckLake SEMI/ANTI shape with `WHERE col IN (subq)`
   * classifies as `SEMI_ANTI_RECOMPUTE` (type 9) because the parser registers
-  * an aux-meta row at CREATE time.  On openivm-spark, per
-  * `SemiAntiSpec.scala` documentation, the compile-only bridge does not yet
-  * persist that aux-meta and the view is demoted to `FULL_REFRESH` (rt3).
-  * The MV is still correct because every refresh re-executes the live view
-  * body over the current source snapshot — exactly the Delta-equivalent
-  * invariant called out in PLAN.md §9.
+  * an aux-meta row at CREATE time.  On openivm-spark, CREATE writes the IN as
+  * a join to the subquery's distinct keys instead, which refreshes
+  * incrementally (see `SemiAntiSpec.scala`).
   *
   * This spec mirrors the single section of `ducklake_semi_anti.test`:
   *   - 2-table SEMI shape with `WHERE c_id IN (subq)`

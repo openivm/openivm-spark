@@ -115,10 +115,13 @@ private[common] object RocksDbCdfWatermarkBackend extends CdfWatermarkBackend {
         // catch is then narrowed to that benign concurrent-deletion window only.
         if (OpenIvmStatePaths.isExistingDb(path)) {
           try {
-            val db = openMvDb(spark, serializedName)
-            if (db.get(Cf, key).nonEmpty) {
-              db.withBatch(batch => OpenIvmRocksDBBatchOps.delete(db, batch, Cf, key))
-            }
+            // Read without taking the dependent's store, and write it only when it still holds the row.
+            val holdsRow =
+              OpenIvmRocksDBRegistry.read(spark, path, Set(Cf), cacheKey = None)(_.get(Cf, key).nonEmpty).contains(true)
+            if (holdsRow)
+              OpenIvmRocksDBRegistry.withTransient(spark, path, OpenIvmStatePaths.PerMvColumnFamilies) { db =>
+                if (db.get(Cf, key).nonEmpty) db.withBatch(batch => OpenIvmRocksDBBatchOps.delete(db, batch, Cf, key))
+              }
           } catch {
             case NonFatal(e) =>
               // The catch is benign ONLY when the DB genuinely disappeared under

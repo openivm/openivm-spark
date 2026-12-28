@@ -2,7 +2,7 @@ package org.openivm.spark.common
 
 import org.apache.spark.sql.{AnalysisException, DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.plans.logical.View
-import org.apache.spark.sql.delta.DeltaLog
+import org.apache.spark.sql.delta.Snapshot
 import org.apache.spark.sql.types.StructType
 import org.slf4j.LoggerFactory
 
@@ -40,7 +40,7 @@ final class CdfChangePropagation extends ChangePropagation {
       if (enabled) None else Some(src)
     }
     if (missing.nonEmpty) {
-      val missingList = missing.mkString(", ")
+      val missingList = missing.map(PathInputs.display).mkString(", ")
       val msg =
         s"openivm-spark: changeFeed.mode = 'cdf' requires every source Delta " +
           s"table to have 'delta.enableChangeDataFeed' = 'true', but the following " +
@@ -73,8 +73,9 @@ final class CdfChangePropagation extends ChangePropagation {
       sources: Seq[String],
       persisted: Map[String, ChangeWatermark],
       resolved: Map[String, CdfChangePropagation.ResolvedSource],
-      onRead: (String, DeltaLog) => Unit = (_, _) => (),
-      requireCommittedCut: Boolean = false
+      onRead: (String, Snapshot) => Unit = (_, _) => (),
+      requireCommittedCut: Boolean = false,
+      replayFromCommittedCut: Boolean = false
   ): (Seq[ChangeBatch], Map[String, Long]) = {
     val live  = CdfWatermarkCatalog.getAll(spark, viewName, sources)
     val saved = persisted.collect { case (source, ChangeWatermark.DeltaVersion(v)) => source -> v }
@@ -88,12 +89,17 @@ final class CdfChangePropagation extends ChangePropagation {
     val logs = DeltaTableVersion.catalogLogs(spark, sources.filterNot(resolved.contains))
     val pending = sources.distinct.flatMap { src =>
       val currentOpt = resolved.get(src).map(_.version).orElse {
-        DeltaTableVersion.currentOption(spark, src, logs.get(src)).map { case (log, version) =>
-          onRead(src, log)
-          version
+        DeltaTableVersion.currentSnapshotOption(spark, src, logs.get(src)).map { snapshot =>
+          // Even a quiet input can supply the current side of another source's signed join term.
+          onRead(src, snapshot)
+          snapshot.version
         }
       }
-      val from = (live.get(src).toSeq ++ saved.get(src)).reduceOption(_ max _).getOrElse(CdfChangeBatch.NoBaseline)
+      // Older mixed-pin refreshes advanced only the secondary on a skip. Recheck
+      // the actual interval from the catalog instead of certifying that cursor.
+      val from =
+        if (replayFromCommittedCut) saved.getOrElse(src, CdfChangeBatch.NoBaseline)
+        else (live.get(src).toSeq ++ saved.get(src)).reduceOption(_ max _).getOrElse(CdfChangeBatch.NoBaseline)
       if (requireCommittedCut && currentOpt.forall(_ < from))
         throw new IllegalStateException("INCREMENTAL STRICT cannot verify the committed CDF watermark")
       currentOpt.flatMap { cur =>
@@ -149,7 +155,8 @@ final class CdfChangePropagation extends ChangePropagation {
       spark: SparkSession,
       sourceTable: String,
       sourceSchema: StructType,
-      batches: Seq[ChangeBatch]
+      batches: Seq[ChangeBatch],
+      readColumns: Option[Set[String]]
   ): String =
     registerSourceDeltaWithCoverage(spark, sourceTable, sourceSchema, batches)._1
 
@@ -158,7 +165,9 @@ final class CdfChangePropagation extends ChangePropagation {
       sourceTable: String,
       sourceSchema: StructType,
       batches: Seq[ChangeBatch],
-      resolved: Option[DataFrame] = None
+      resolved: Option[DataFrame] = None,
+      cdfEnd: Option[Snapshot] = None,
+      exactRows: Option[DataFrame] = None
   ): (String, Option[CdfChangePropagation.RegisteredDeltaView]) = {
     import CdfChangePropagation.RegisteredDeltaView
 
@@ -171,11 +180,14 @@ final class CdfChangePropagation extends ChangePropagation {
       case Some(b) =>
         val from = b.startVersionExclusive + 1L
         val to   = b.endVersionInclusive
-        val raw = MvProjectionSource.read(
-          spark,
-          sourceTable,
-          Map("readChangeFeed" -> "true", "startingVersion" -> from.toString, "endingVersion" -> to.toString),
-          resolved.getOrElse(spark.table(sourceTable))
+        val raw = exactRows.getOrElse(
+          MvProjectionSource.read(
+            spark,
+            sourceTable,
+            Map("readChangeFeed" -> "true", "startingVersion" -> from.toString, "endingVersion" -> to.toString),
+            resolved.getOrElse(spark.table(sourceTable)),
+            cdfEnd
+          )
         )
 
         val userCols         = sourceSchema.fieldNames.map(n => s"`${n.replace("`", "``")}`").mkString(", ")
@@ -240,19 +252,31 @@ object CdfChangePropagation {
    * the table cannot be resolved (caller handles that as a "missing source"
    * upstream).
    */
-  def tableHasCdf(spark: SparkSession, name: String): Boolean = {
-    val plan =
-      try spark.table(name).queryExecution.analyzed
-      catch { case _: AnalysisException => return false }
-    // Only the persisted row-local MV projection contract allows CDF through a
-    // VIEW. Other views may filter/join rows and cannot expose the backing feed.
-    if (plan.exists(_.isInstanceOf[View]) && MvProjectionSource.projection(plan).isEmpty)
-      return false
-    DeltaTableVersion.deltaLogFromPlan(plan).exists(logHasCdf)
-  }
+  def tableHasCdf(spark: SparkSession, name: String): Boolean =
+    DeltaTableVersion.catalogTable(spark, name).filter(_.provider.exists(_.equalsIgnoreCase("delta"))) match {
+      // A Delta table of the session catalog needs no analysis, which would list its log once more.
+      case Some(table) =>
+        scala.util
+          .Try(org.apache.spark.sql.delta.DeltaLog.forTable(spark, table))
+          .toOption
+          .exists(log => log.tableExists && logHasCdf(log))
+      case None =>
+        val plan =
+          try spark.table(name).queryExecution.analyzed
+          catch { case _: AnalysisException => return false }
+        // Only the persisted row-local MV projection contract allows CDF through a
+        // VIEW. Other views may filter/join rows and cannot expose the backing feed.
+        if (plan.exists(_.isInstanceOf[View]) && MvProjectionSource.projection(plan).isEmpty) false
+        else DeltaTableVersion.deltaLogFromPlan(plan).exists(logHasCdf)
+    }
 
   private[spark] def logHasCdf(log: org.apache.spark.sql.delta.DeltaLog): Boolean =
-    log.update().metadata.configuration.get("delta.enableChangeDataFeed").exists(_.trim.equalsIgnoreCase("true"))
+    StatementSnapshots
+      .latest(log)
+      .metadata
+      .configuration
+      .get("delta.enableChangeDataFeed")
+      .exists(_.trim.equalsIgnoreCase("true"))
 
   /** Current Delta `version` of `name`, or `None` if the table cannot be loaded as Delta. */
   def tableLatestVersion(spark: SparkSession, name: String): Option[Long] =

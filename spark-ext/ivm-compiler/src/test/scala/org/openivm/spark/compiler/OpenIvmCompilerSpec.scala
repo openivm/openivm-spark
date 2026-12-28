@@ -10,7 +10,14 @@ import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.util.DateTimeUtils
 import org.apache.spark.sql.{Row, SparkSession}
 import org.apache.spark.sql.types._
-import org.openivm.spark.common.{DeltaShape, ForeignKeyRelation, SparkRefreshRewriter, UniqueKey, WorkloadFacts}
+import org.openivm.spark.common.{
+  DeltaShape,
+  ForeignKeyRelation,
+  PathInputs,
+  SparkRefreshRewriter,
+  UniqueKey,
+  WorkloadFacts
+}
 import org.openivm.spark.telemetry.metrics.OpenIvmMetrics
 import org.scalatest.BeforeAndAfterAll
 import org.scalatest.flatspec.AnyFlatSpec
@@ -860,6 +867,58 @@ class OpenIvmCompilerSpec extends AnyFlatSpec with Matchers with BeforeAndAfterA
     result.sql should include(s"openivm_delta_${result.maintenanceViewName(req.viewName)}")
   }
 
+  it should "plan a view whose name the native compiler's file name can't hold under an alias of fixed length" in {
+    val name = "sales_by_region_" * 13
+    val req = CompileRequest(
+      viewName = name,
+      viewSql = "SELECT * FROM deployed.sales",
+      sources = Map("sales" -> salesSchema),
+      sourceQualifiedNames = Map("sales" -> "deployed.sales")
+    )
+    req.planningViewAlias.get should fullyMatch regex "__openivm_planning_mv_[0-9a-f]{16}"
+    req.copy(viewName = "v" * 95).planningViewAlias shouldBe None
+    val result = sharedCompiler.compile(req)
+    result.refreshTypeName shouldBe "SIMPLE_PROJECTION"
+    // The initial load comes from the native compiler's file, which a name of this length overflowed.
+    result.initialLoadSql should include("deployed.sales")
+    result.restoreMaintenanceViewName(result.sql, name) should include(s"openivm_delta_$name")
+  }
+
+  it should "plan a view named with a word DuckDB reserves under an alias" in {
+    Seq("select", "order", "ALL", "pivot").foreach { name =>
+      val req = CompileRequest(
+        viewName = name,
+        viewSql = "SELECT * FROM deployed.sales",
+        sources = Map("sales" -> salesSchema),
+        sourceQualifiedNames = Map("sales" -> "deployed.sales")
+      )
+      req.planningViewAlias shouldBe Some("__openivm_planning_mv_0")
+      val result = sharedCompiler.compile(req)
+      result.refreshTypeName shouldBe "SIMPLE_PROJECTION"
+      result.restoreMaintenanceViewName(result.sql, name) should include(s"openivm_delta_$name")
+    }
+    CompileRequest(
+      "orders",
+      "SELECT * FROM deployed.sales",
+      Map("sales" -> salesSchema)
+    ).planningViewAlias shouldBe None
+  }
+
+  it should "register a source named with a word DuckDB reserves and read it back by its Spark name" in {
+    Seq("do", "qualify", "pivot").foreach { name =>
+      val req = CompileRequest(
+        viewName = s"mv_reserved_source_$name",
+        viewSql = s"SELECT deployed.$name.region, amount FROM deployed.$name WHERE amount > 0",
+        sources = Map(name -> salesSchema),
+        sourceQualifiedNames = Map(name -> s"deployed.$name")
+      )
+      val result = sharedCompiler.compile(req)
+      result.refreshTypeName shouldBe "SIMPLE_PROJECTION"
+      result.sql should include(s"openivm_delta_$name")
+      result.initialLoadSql should include(s"deployed.$name")
+    }
+  }
+
   it should "compile a view that joins two sources via qualified <db>.<table> names" in {
     val depts = StructType.fromDDL("dept_id INT, dept_name STRING")
     val emps  = StructType.fromDDL("emp_id INT, dept_id INT, name STRING")
@@ -1374,7 +1433,7 @@ class OpenIvmCompilerSpec extends AnyFlatSpec with Matchers with BeforeAndAfterA
     viewDelta should not include "openivm_delta_products"
   }
 
-  it should "terminate a stalled DuckDB CLI within the compilation deadline" in {
+  it should "terminate a stalled DuckDB CLI within the per-attempt deadline" in {
     withFakeCli(
       """cat > "$fixture_dir/input.sql"
         |printf '%s\n' '{"refresh_type":2,"refresh_type_name":"SIMPLE_PROJECTION","sql":"SELECT 1;"}'
@@ -1385,10 +1444,10 @@ class OpenIvmCompilerSpec extends AnyFlatSpec with Matchers with BeforeAndAfterA
     ) { (compiler, dir, context) =>
       implicit val ec: ExecutionContext = context
       val baseline                      = OpenIvmMetrics.CompilerInflight.get()
-      val ex = the[OpenIvmCompileException] thrownBy awaitCli(135.seconds) {
-        compiler.compile(cliTestRequest)
+      val ex = the[OpenIvmCompilerTransientException] thrownBy awaitCli(135.seconds) {
+        compiler.compileOnce(cliTestRequest, new CompilerTrace(None))
       }
-      ex.getMessage shouldBe "DuckDB CLI timed out after 120 seconds"
+      ex.getMessage should include("DuckDB CLI timed out after 120 seconds")
       OpenIvmMetrics.CompilerInflight.get() shouldBe baseline
       assertCliStopped(dir)
       val input = new String(Files.readAllBytes(dir.resolve("input.sql")), "UTF-8")
@@ -1430,9 +1489,9 @@ class OpenIvmCompilerSpec extends AnyFlatSpec with Matchers with BeforeAndAfterA
       val outcome =
         try
           Right(awaitCli(15.seconds) {
-            compiler.compile(cliTestRequest)
+            compiler.compileOnce(cliTestRequest, new CompilerTrace(None))
           })
-        catch { case e: OpenIvmCompileException => Left(e) }
+        catch { case e: OpenIvmCompilerTransientException => Left(e) }
       val writer = recordedCliProcesses(dir.resolve("pids")).lift(1).get
       Files.write(dir.resolve("write-after-return"), Array.emptyByteArray)
       withClue(s"Recorded fake DuckDB CLI writer PID ${writer.pid} did not exit after its pipes closed. ") {
@@ -1447,7 +1506,7 @@ class OpenIvmCompilerSpec extends AnyFlatSpec with Matchers with BeforeAndAfterA
           result.refreshType shouldBe 2
           result.sql shouldBe "SELECT 1;"
         case Left(failure) =>
-          failure.getMessage shouldBe "DuckDB CLI output streams remained open after process exit"
+          failure.getMessage should include("DuckDB CLI output streams remained open after process exit")
       }
     }
   }
@@ -1568,15 +1627,13 @@ class OpenIvmCompilerSpec extends AnyFlatSpec with Matchers with BeforeAndAfterA
         Some(CompileTraceContext("refresh-2", None, "db.mv", enabled = true)),
         line => { events.add(line); () }
       )
-      val ex = the[OpenIvmCompileException] thrownBy awaitCli(15.seconds) {
+      val ex = the[OpenIvmCompilerTransientException] thrownBy awaitCli(15.seconds) {
         compiler.compileWithTrace(cliTestRequest, tracer)
       }
       ex.getMessage should include("DuckDB CLI I/O helper failed")
       val rows =
         events.iterator().asScala.map(line => new com.fasterxml.jackson.databind.ObjectMapper().readTree(line)).toVector
-      rows.exists(r =>
-        r.path("phase").asText() == "native_launch" && r.path("status").asText() == "failed"
-      ) shouldBe true
+      rows.count(r => r.path("phase").asText() == "native_launch" && r.path("status").asText() == "failed") shouldBe 3
       rows.exists(r =>
         r.path("phase").asText() == "compile_total" && r.path("status").asText() == "failed"
       ) shouldBe true
@@ -1587,12 +1644,50 @@ class OpenIvmCompilerSpec extends AnyFlatSpec with Matchers with BeforeAndAfterA
     withFakeCli("") { (compiler, dir, context) =>
       implicit val ec: ExecutionContext = context
       dir.resolve("duckdb").toFile.setExecutable(false) shouldBe true
-      val ex = the[OpenIvmCompileException] thrownBy awaitCli(15.seconds) {
+      val ex = the[OpenIvmCompilerTransientException] thrownBy awaitCli(15.seconds) {
         compiler.compile(cliTestRequest)
       }
       ex.getMessage should include("DuckDB CLI I/O helper failed")
       ex.getMessage should include("Cannot run program")
       ex.getMessage should include(compiler.cliPath)
+    }
+  }
+
+  it should "retry a failed helper launch with a fresh workspace after cleanup" in {
+    withFakeCli(
+      """cat > /dev/null
+        |printf '%s\n' '{"refresh_type":2,"refresh_type_name":"SIMPLE_PROJECTION","sql":"SELECT 1;"}'
+        |""".stripMargin
+    ) { (compiler, dir, _) =>
+      val cli = dir.resolve("duckdb").toFile
+      cli.setExecutable(false) shouldBe true
+      val mapper   = new com.fasterxml.jackson.databind.ObjectMapper()
+      var attempts = 0
+      val trace = new CompilerTrace(
+        Some(CompileTraceContext("create-retry", None, "mv", enabled = true)),
+        line => {
+          if (mapper.readTree(line).path("phase").asText() == "control_cleanup") {
+            attempts += 1
+            if (attempts == 1) cli.setExecutable(true)
+          }
+        }
+      )
+      val result = compiler.compileWithTrace(cliTestRequest, trace)
+      attempts shouldBe 2
+      result.refreshTypeName shouldBe "SIMPLE_PROJECTION"
+    }
+  }
+
+  it should "not retry a SQL diagnostic that quotes a helper error" in {
+    withFakeCli("echo 'Binder Error: DuckDB CLI timed out after 120 seconds' >&2; exit 1") { (compiler, _, _) =>
+      val events = new ConcurrentLinkedQueue[String]()
+      val trace = new CompilerTrace(
+        Some(CompileTraceContext("create-invalid", None, "mv", enabled = true)),
+        line => { events.add(line); () }
+      )
+      the[OpenIvmCompileException] thrownBy compiler.compileWithTrace(cliTestRequest, trace)
+      val mapper = new com.fasterxml.jackson.databind.ObjectMapper()
+      events.iterator().asScala.count(line => mapper.readTree(line).path("phase").asText() == "helper_start") shouldBe 1
     }
   }
 
@@ -2070,6 +2165,108 @@ class OpenIvmCompilerSpec extends AnyFlatSpec with Matchers with BeforeAndAfterA
     ) shouldBe "SELECT * FROM sales s JOIN audit a ON s.id = a.id"
   }
 
+  it should "reduce a column qualifier that names one input to the input's registered name" in {
+    val sql =
+      "SELECT d.facts.sid, COUNT(*) AS n, SUM(d.facts.v * 2) AS s, d.facts.m['k'] FROM d.facts JOIN e.dims " +
+        "ON d.facts.sid = e.dims.sid WHERE spark_catalog.d.facts.v > 1 GROUP BY d.facts.sid ORDER BY e.dims.label"
+    sharedCompiler.stripDbQualifiers(
+      sql,
+      Map("facts" -> "d.facts", "dims" -> "e.dims"),
+      Set("facts", "dims"),
+      Map("facts" -> Seq("sid", "v", "m"), "dims" -> Seq("sid", "label"))
+    ) shouldBe
+      "SELECT facts.sid, COUNT(*) AS n, SUM(facts.v * 2) AS s, facts.m['k'] FROM facts JOIN dims " +
+      "ON facts.sid = dims.sid WHERE facts.v > 1 GROUP BY facts.sid ORDER BY dims.label"
+  }
+
+  it should "reduce every column qualifier Spark binds to one input, as written in FROM or by its tracked name" in {
+    sharedCompiler.stripDbQualifiers(
+      "SELECT d.facts.*, \"Lh\".dbo.src.k FROM spark_catalog.d.facts JOIN lh.dbo.src ON d.facts.k = lh.dbo.src.k",
+      Map("facts" -> "d.facts", "src" -> "encoded.src"),
+      Set("facts", "src"),
+      Map("facts" -> Seq("k"), "src" -> Seq("k"))
+    ) shouldBe "SELECT facts.*, src.k FROM facts JOIN src ON facts.k = src.k"
+    sharedCompiler.stripDbQualifiers(
+      "SELECT d.facts.k FROM facts",
+      Map("facts" -> "d.facts"),
+      Set("facts"),
+      Map("facts" -> Seq("k"))
+    ) shouldBe "SELECT facts.k FROM facts"
+  }
+
+  it should "keep a column qualifier that doesn't name exactly one unaliased input" in {
+    // Two inputs share the table name `facts` across databases, so neither column can be told apart under `facts`.
+    sharedCompiler.stripDbQualifiers(
+      "SELECT a.facts.id, b.facts.v FROM a.facts JOIN b.facts ON a.facts.id = b.facts.id",
+      Map("facts" -> "b.facts"),
+      Set("facts"),
+      Map("facts" -> Seq("id", "v"))
+    ) shouldBe "SELECT a.facts.id, b.facts.v FROM facts JOIN facts ON a.facts.id = b.facts.id"
+    // A struct field under an alias, an input known only by its alias, a string, a comment and a call keep their text.
+    sharedCompiler.stripDbQualifiers(
+      "SELECT x.s.f, d.facts.v, 'd.facts.v', d.fn(1) /* d.facts.v */ FROM d.facts f JOIN other x ON f.id = x.id",
+      Map("facts" -> "d.facts"),
+      Set("facts", "other"),
+      Map("facts" -> Seq("id", "v"), "other" -> Seq("id", "s"))
+    ) shouldBe "SELECT x.s.f, d.facts.v, 'd.facts.v', d.fn(1) /* d.facts.v */ FROM facts f JOIN other x ON f.id = x.id"
+  }
+
+  // `d` is also a struct column of `p.src`: where `p.src AS facts` is the only input, `d.facts.v` is that struct's
+  // field, not the alias's own column `v`.
+  private def stripScoped(sql: String): String =
+    sharedCompiler.stripDbQualifiers(
+      sql,
+      Map("src" -> "p.src", "facts" -> "d.facts"),
+      Set("src", "facts"),
+      Map("src" -> Seq("d", "v"), "facts" -> Seq("v"))
+    )
+
+  it should "reduce a column qualifier only to an input of its own query block" in {
+    stripScoped("SELECT d.facts.v AS wanted FROM p.src AS facts UNION ALL SELECT v AS wanted FROM d.facts") shouldBe
+      "SELECT d.facts.v AS wanted FROM src AS facts UNION ALL SELECT v AS wanted FROM facts"
+    Seq("UNION", "UNION ALL", "INTERSECT", "EXCEPT", "MINUS").foreach { operation =>
+      stripScoped(s"SELECT d.facts.v FROM p.src AS facts $operation SELECT d.facts.v FROM d.facts") shouldBe
+        s"SELECT d.facts.v FROM src AS facts $operation SELECT facts.v FROM facts"
+    }
+    stripScoped("SELECT d.facts.v FROM p.src AS facts WHERE facts.v IN (SELECT d.facts.v FROM d.facts)") shouldBe
+      "SELECT d.facts.v FROM src AS facts WHERE facts.v IN (SELECT facts.v FROM facts)"
+    stripScoped("SELECT d.facts.v, (SELECT MAX(d.facts.v) FROM d.facts) AS m FROM p.src AS facts") shouldBe
+      "SELECT d.facts.v, (SELECT MAX(facts.v) FROM facts) AS m FROM src AS facts"
+    stripScoped("SELECT d.facts.v FROM p.src AS facts JOIN (SELECT v FROM d.facts) AS x ON facts.v = x.v") shouldBe
+      "SELECT d.facts.v FROM src AS facts JOIN (SELECT v FROM facts) AS x ON facts.v = x.v"
+    // Spark resolves a subquery's column in the subquery first, so an outer input's qualifier keeps its text there too.
+    stripScoped("SELECT v FROM d.facts WHERE EXISTS (SELECT 1 FROM p.src AS s WHERE s.v = d.facts.v)") shouldBe
+      "SELECT v FROM facts WHERE EXISTS (SELECT 1 FROM src AS s WHERE s.v = d.facts.v)"
+  }
+
+  it should "keep a column qualifier that Spark binds through a CTE or a struct column" in {
+    stripScoped(
+      "WITH f AS (SELECT d.facts.v FROM d.facts) SELECT d.facts.v FROM p.src AS facts UNION ALL SELECT v FROM f"
+    ) shouldBe "WITH f AS (SELECT facts.v FROM facts) SELECT d.facts.v FROM src AS facts UNION ALL SELECT v FROM f"
+    // A one-part relation that a CTE names reads the CTE, whose column `d` is what `d.facts.v` names.
+    stripScoped("WITH facts AS (SELECT d, v FROM p.src) SELECT d.facts.v FROM facts") shouldBe
+      "WITH facts AS (SELECT d, v FROM src) SELECT d.facts.v FROM facts"
+    // `d.facts` has no column w, so Spark reads `d.facts.w` through the struct column `d` instead.
+    stripScoped("SELECT d.facts.w, d.facts.v FROM d.facts JOIN p.src AS x ON x.v = d.facts.v") shouldBe
+      "SELECT d.facts.w, facts.v FROM facts JOIN src AS x ON x.v = facts.v"
+  }
+
+  it should "write a relation that a CTE of its table's name would shadow by a name no CTE takes" in {
+    stripScoped("WITH facts AS (SELECT v FROM p.src) SELECT v FROM d.facts") shouldBe
+      "WITH facts AS (SELECT v FROM src) SELECT v FROM memory.main.facts"
+    stripScoped("WITH Facts AS (SELECT v FROM p.src) SELECT d.facts.v FROM d.facts") shouldBe
+      "WITH Facts AS (SELECT v FROM src) SELECT facts.v FROM memory.main.facts"
+    // Any CTE of the name counts, wherever the definition declares it.
+    stripScoped("SELECT v FROM d.facts WHERE v IN (WITH facts AS (SELECT v FROM p.src) SELECT v FROM facts)") shouldBe
+      "SELECT v FROM memory.main.facts WHERE v IN (WITH facts AS (SELECT v FROM src) SELECT v FROM facts)"
+    // dbt's import CTE reads the table in its own body in both engines, and Spark reads the qualified name as the table.
+    stripScoped("WITH facts AS (SELECT * FROM d.facts) SELECT v FROM facts") shouldBe
+      "WITH facts AS (SELECT * FROM memory.main.facts) SELECT v FROM facts"
+    // A one-part relation reads a CTE of its name whatever the case, so `d.facts.v` names the CTE's column `d`.
+    stripScoped("WITH Facts AS (SELECT d, v FROM p.src) SELECT d.facts.v FROM facts") shouldBe
+      "WITH Facts AS (SELECT d, v FROM src) SELECT d.facts.v FROM facts"
+  }
+
   // ── Test 12: stripSparkBacktickIdentifiers (dbt backtick-quoted sources) ──
 
   "stripSparkBacktickIdentifiers" should "unquote a simple backtick-quoted db qualifier" in {
@@ -2088,6 +2285,18 @@ class OpenIvmCompilerSpec extends AnyFlatSpec with Matchers with BeforeAndAfterA
     val sql = "SELECT `weird col` FROM t"
     sharedCompiler.stripSparkBacktickIdentifiers(sql) shouldBe
       "SELECT \"weird col\" FROM t"
+  }
+
+  it should "keep a back-quoted word DuckDB reserves quoted" in {
+    val sql = "SELECT `Order`, `group`, `Left`, `Order_Id` FROM `db`.`src` GROUP BY `Order`"
+    sharedCompiler.stripSparkBacktickIdentifiers(sql) shouldBe
+      "SELECT \"Order\", \"group\", \"Left\", Order_Id FROM db.src GROUP BY \"Order\""
+  }
+
+  it should "keep a back-quoted CTE name or column alias DuckDB reads as a keyword there quoted" in {
+    val sql = "WITH `recursive` AS (SELECT k `year`, v `filter`, `month`, `k` FROM t) SELECT * FROM `recursive`"
+    sharedCompiler.stripSparkBacktickIdentifiers(sql) shouldBe
+      "WITH \"recursive\" AS (SELECT k \"year\", v \"filter\", \"month\", k FROM t) SELECT * FROM \"recursive\""
   }
 
   it should "honor `` as an escaped backtick inside an identifier" in {
@@ -2170,6 +2379,30 @@ class OpenIvmCompilerSpec extends AnyFlatSpec with Matchers with BeforeAndAfterA
       sharedCompiler.stripSparkBacktickIdentifiers(sql),
       Map("src" -> """`cat.with.dot`.`10_lake"qa`.src""")
     ) shouldBe "SELECT * FROM src"
+  }
+
+  it should "reduce every spelling of a Delta path to the one path input it can denote" in {
+    def input(location: String): String = PathInputs.short(new org.apache.hadoop.fs.Path(location))
+    val local                           = input("file:/data/x.y/accounts")
+    val remote                          = input("abfss://ws@onelake.dfs.fabric.microsoft.com/lh/Tables/accounts")
+    val sql =
+      "SELECT a.id FROM DELTA.`/data/x.y/accounts` a JOIN delta.`file:/data/x.y/accounts/` b ON a.id = b.id " +
+        "JOIN delta.`abfss://ws@onelake.dfs.fabric.microsoft.com/lh/Tables/accounts` c ON a.id = c.id " +
+        "JOIN delta.`Tables/accounts` d ON a.id = d.id JOIN delta.`/elsewhere` e ON a.id = e.id"
+    sharedCompiler.stripDbQualifiers(
+      sharedCompiler.stripSparkBacktickIdentifiers(sql),
+      Map(local -> s"openivm_path.$local", remote -> s"openivm_path.$remote"),
+      Set(local, remote)
+    ) shouldBe
+      s"SELECT a.id FROM $local a JOIN $local b ON a.id = b.id JOIN $remote c ON a.id = c.id " +
+      s"""JOIN $remote d ON a.id = d.id JOIN delta."/elsewhere" e ON a.id = e.id"""
+
+    val mirror = input("hdfs://nn/data/x.y/accounts")
+    sharedCompiler.stripDbQualifiers(
+      sharedCompiler.stripSparkBacktickIdentifiers("SELECT id FROM DELTA.`/data/x.y/accounts`"),
+      Map(local -> s"openivm_path.$local", mirror -> s"openivm_path.$mirror"),
+      Set(local, mirror)
+    ) shouldBe """SELECT id FROM DELTA."/data/x.y/accounts""""
   }
 
   // ── Test 13: compile-failure diagnostics ──────────────────────────────────

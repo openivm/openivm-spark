@@ -24,7 +24,7 @@ private[streaming] final class StreamingDeltaRewrite(
 ) extends BaseRelation
     with TableScan {
   override def buildScan(): RDD[Row] =
-    StreamingRawDelta.inserts(plan.read(sqlContext.sparkSession)).rdd
+    StreamingRawDelta.conform(StreamingRawDelta.inserts(plan.read(sqlContext.sparkSession)), schema).rdd
 }
 
 /** An exact lookup reads the latest snapshot. A skipping lookup is an independent, retained bag. */

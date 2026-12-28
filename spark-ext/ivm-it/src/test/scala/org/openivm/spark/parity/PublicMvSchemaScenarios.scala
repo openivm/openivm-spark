@@ -1,6 +1,8 @@
 package org.openivm.spark.parity
 
+import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.catalog.CatalogTableType
+import org.openivm.spark.commands.CommandConcurrencyInjection
 import org.openivm.spark.common.{
   DeltaTableVersion,
   MvCatalog,
@@ -135,6 +137,99 @@ abstract class PublicMvSchemaScenarios extends IvmParitySpecBase("public-mv-sche
       assertMappedState("ps_literal_mv", query, Seq("openivm_kept"))
     }
 
+    it("maps output names the compiled program would respell, written as aliases or read as source columns") {
+      sql("CREATE TABLE ps_spelled (k STRING, v INT, _src INT) USING DELTA")
+      sql("INSERT INTO ps_spelled VALUES ('a', 1, 10), ('a', 2, 20), ('b', 3, 30)")
+      val views = Seq(
+        ("ps_spelled_mv", "SELECT k, v, 1 AS _rn, v + 1 AS v__next, k AS k_, _src FROM ps_spelled"),
+        (
+          "ps_ranked_mv",
+          "SELECT k, v, ROW_NUMBER() OVER (PARTITION BY k ORDER BY v, STRUCT(*)) AS _rn FROM ps_spelled"
+        ),
+        ("ps_grouped_mv", "SELECT k, SUM(v) AS _sum, COUNT(*) AS cnt_ FROM ps_spelled GROUP BY k")
+      )
+      val publics = Map(
+        "ps_spelled_mv" -> Seq("_rn", "v__next", "k_", "_src"),
+        "ps_ranked_mv"  -> Seq("_rn"),
+        "ps_grouped_mv" -> Seq("_sum", "cnt_")
+      )
+      views.foreach { case (name, query) =>
+        sql(s"CREATE MATERIALIZED VIEW default.$name REFRESH POLICY INCREMENTAL STRICT AS $query")
+        assertMappedState(name, query, publics(name))
+      }
+      Seq(
+        Seq("INSERT INTO ps_spelled VALUES ('c', 4, 40)", "UPDATE ps_spelled SET _src = 31 WHERE k = 'b'"),
+        Seq("DELETE FROM ps_spelled WHERE v = 1", "INSERT INTO ps_spelled VALUES ('a', 5, 10)")
+      ).foreach { changes =>
+        changes.foreach(sql)
+        views.foreach { case (name, query) =>
+          refreshMv(name)
+          assertMappedState(name, query, publics(name))
+        }
+      }
+    }
+
+    it("maps respelled names a star covers, over a subquery or a ranked CTE") {
+      sql("CREATE TABLE ps_star (k STRING, v INT, t INT) USING DELTA")
+      sql("INSERT INTO ps_star VALUES ('a', 1, 1), ('a', 2, 2), ('b', 3, 1)")
+      val queries = Seq(
+        "ps_star_rows_mv" -> "SELECT * FROM (SELECT k, v, 1 AS _rn FROM ps_star) s",
+        "ps_star_latest_mv" ->
+          """WITH ranked AS (
+            |  SELECT k, v, t, ROW_NUMBER() OVER (PARTITION BY k ORDER BY t DESC, STRUCT(*)) AS _rn FROM ps_star
+            |)
+            |SELECT * FROM ranked WHERE _rn = 1""".stripMargin
+      )
+      queries.foreach { case (name, query) =>
+        sql(s"CREATE MATERIALIZED VIEW default.$name REFRESH POLICY INCREMENTAL STRICT AS $query")
+        assertMappedState(name, query, Seq("_rn"))
+      }
+      sql("INSERT INTO ps_star VALUES ('a', 3, 3), ('c', 4, 1)")
+      sql("UPDATE ps_star SET t = 0 WHERE k = 'b'")
+      sql("DELETE FROM ps_star WHERE v = 2")
+      queries.foreach { case (name, query) =>
+        refreshMv(name)
+        assertMappedState(name, query, Seq("_rn"))
+      }
+    }
+
+    it("refuses by name a respelled output that two stars cover, before writing the view") {
+      sql("CREATE TABLE ps_two_a (k STRING, _x INT) USING DELTA")
+      sql("CREATE TABLE ps_two_b (kb STRING, y INT) USING DELTA")
+      sql("INSERT INTO ps_two_a VALUES ('a', 1)")
+      sql("INSERT INTO ps_two_b VALUES ('a', 2)")
+      val create = "CREATE MATERIALIZED VIEW default.ps_two_mv REFRESH POLICY INCREMENTAL STRICT AS " +
+        "SELECT a.*, b.* FROM ps_two_a a JOIN ps_two_b b ON a.k = b.kb"
+      Seq(s"EXPLAIN $create", create).foreach { statement =>
+        val failure = intercept[AnalysisException](sql(statement))
+        failure.getMessage should include("MATERIALIZED_VIEW_OUTPUT_NAME_UNSUPPORTED")
+        failure.getMessage should include("can't store its output column `_x`")
+      }
+      spark.catalog.tableExists("default.ps_two_mv") shouldBe false
+    }
+
+    it("refuses at EXPLAIN and CREATE an output named as a column of a change data feed") {
+      sql("CREATE TABLE ps_feed (k STRING, g STRING, v INT) USING DELTA")
+      sql("INSERT INTO ps_feed VALUES ('a', 'x', 1), ('b', 'y', 2)")
+      Seq(
+        ("ps_feed_rows_mv", "_change_type", "SELECT k, v, 1 AS _change_type FROM ps_feed"),
+        ("ps_feed_grouped_mv", "_COMMIT_VERSION", "SELECT k, COUNT(*) AS _COMMIT_VERSION FROM ps_feed GROUP BY k"),
+        (
+          "ps_feed_ranked_mv",
+          "_commit_timestamp",
+          "SELECT k, g, v, ROW_NUMBER() OVER (PARTITION BY k ORDER BY v, g) AS _commit_timestamp FROM ps_feed"
+        )
+      ).foreach { case (name, column, query) =>
+        val create = s"CREATE MATERIALIZED VIEW default.$name AS $query"
+        Seq(s"EXPLAIN $create", create).foreach { statement =>
+          val failure = intercept[AnalysisException](sql(statement))
+          failure.getMessage should include("MATERIALIZED_VIEW_RESERVED_COLUMN_NAME")
+          failure.getMessage should include(s"`$column`")
+        }
+        spark.catalog.tableExists(s"default.$name") shouldBe false
+      }
+    }
+
     it("hides DISTINCT occurrence state while preserving duplicate and NULL transitions") {
       sql("CREATE TABLE ps_tags (id INT, bucket STRING, tag STRING) USING DELTA")
       sql("INSERT INTO ps_tags VALUES (1, 'a', 'x'), (2, 'a', 'x'), (3, 'a', NULL), (4, 'b', 'y')")
@@ -188,7 +283,17 @@ abstract class PublicMvSchemaScenarios extends IvmParitySpecBase("public-mv-sche
       val downstream =
         """SELECT a.bucket, a.total, l.label FROM ps_snapshot_upstream a
           |JOIN ps_snapshot_labels l ON a.bucket = l.bucket""".stripMargin
-      sql(s"CREATE MATERIALIZED VIEW default.ps_snapshot_upstream AS $upstream")
+      val createUpstream = s"CREATE MATERIALIZED VIEW default.ps_snapshot_upstream AS $upstream"
+      if (changeFeedMode == org.openivm.spark.common.ChangeFeedMode.Intercept) {
+        // A backing table without a feed must already be at its published version.
+        val path = s"$warehouseDir/Tables/default/ps_snapshot_upstream__ivm_data"
+        CommandConcurrencyInjection.withAfterCreateDataWrite {
+          sql(s"ALTER TABLE delta.`$path` SET TBLPROPERTIES ('delta.enableChangeDataFeed' = 'false')").collect()
+        }(sql(createUpstream).collect())
+        sql(s"SHOW TBLPROPERTIES delta.`${metadata("ps_snapshot_upstream").location}` ('delta.enableChangeDataFeed')")
+          .head()
+          .getString(1) shouldBe "false"
+      } else sql(createUpstream)
       sql(s"CREATE MATERIALIZED VIEW default.ps_snapshot_downstream AS $downstream")
       assertBackingState("ps_snapshot_upstream", upstream)
       assertPublicResult("ps_snapshot_downstream", downstream)
@@ -216,11 +321,6 @@ abstract class PublicMvSchemaScenarios extends IvmParitySpecBase("public-mv-sche
       assertBackingState("ps_snapshot_upstream", upstream)
       assertPublicResult("ps_snapshot_downstream", downstream)
 
-      if (changeFeedMode == org.openivm.spark.common.ChangeFeedMode.Intercept)
-        sql(
-          "ALTER TABLE default.ps_snapshot_upstream__ivm_data " +
-            "SET TBLPROPERTIES ('delta.enableChangeDataFeed' = 'false')"
-        )
       sql("DELETE FROM ps_snapshot_amounts WHERE id = 1")
       sql("DELETE FROM ps_snapshot_labels WHERE label = 'first'")
       refreshMv("ps_snapshot_upstream")

@@ -11,6 +11,11 @@ object OpenIvmMaintenanceCoordinator {
 
   private val registrations = mutable.HashMap.empty[OpenIvmRocksDB, OpenIvmRocksDBConf]
 
+  // The live SST count of each store right after its last maintenance compaction. A store keeps about one SST per
+  // target file size, so a large one stays above any fixed count after compacting. Compacting it again only once its
+  // count doubles keeps the total work linear in what it holds instead of recompacting it on every pass.
+  private val compacted = mutable.HashMap.empty[OpenIvmRocksDB, Int]
+
   @volatile private var running                               = false
   private var daemonThread: Thread                            = _
   @volatile private var beforeSleepHookForTesting: () => Unit = () => ()
@@ -37,6 +42,7 @@ object OpenIvmMaintenanceCoordinator {
   def unregister(db: OpenIvmRocksDB): Unit = {
     this.synchronized {
       registrations.remove(db)
+      compacted.remove(db)
     }
   }
 
@@ -44,6 +50,7 @@ object OpenIvmMaintenanceCoordinator {
     val threadToJoin = this.synchronized {
       running = false
       registrations.clear()
+      compacted.clear()
       val current = daemonThread
       daemonThread = null
       current
@@ -126,9 +133,12 @@ object OpenIvmMaintenanceCoordinator {
                 val holdStarted = System.nanoTime()
                 if (!db.isClosed) {
                   db.cleanup(conf.minVersionsToRetain)
-                  if (db.sstFileCount > conf.compactionThresholdSstCount) {
+                  val last = this.synchronized(compacted.getOrElse(db, 0))
+                  if (db.sstFileCount > math.max(conf.compactionThresholdSstCount, 2 * last)) {
                     OpenIvmMetrics.increment("rocksdb.maintenance.compaction.count")
                     db.compactRange()
+                    val files = db.sstFileCount
+                    this.synchronized(if (registrations.contains(db)) compacted.update(db, files))
                   }
                 }
                 OpenIvmMetrics.updateTimer("rocksdb.maintenance.lock_hold", System.nanoTime() - holdStarted)

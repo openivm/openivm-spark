@@ -82,5 +82,20 @@ class WindowBoundedRankCdfSpec extends IvmParitySpecBase("window-bounded-rank") 
       }
       assertMvCorrect("wbr_mv_scores", viewSql)
     }
+
+    it("keeps the top row of every partition when a partition key is computed") {
+      sql("CREATE TABLE wbrc_scores(id INT, region STRING, score INT) USING DELTA")
+      sql("INSERT INTO wbrc_scores VALUES (1,'east',100), (2,'east',90), (3,'west',50), (4,'west',40)")
+      val viewSql =
+        "SELECT id, region, score, rn FROM (" +
+          "SELECT id, region, score, " +
+          "ROW_NUMBER() OVER (PARTITION BY region, id % 2 ORDER BY score DESC) AS rn " +
+          "FROM wbrc_scores" +
+          ") ranked WHERE rn <= 1"
+      sql(s"CREATE MATERIALIZED VIEW wbrc_mv_scores AS $viewSql")
+      sql("INSERT INTO wbrc_scores VALUES (6,'east',110)")
+      refreshMv("wbrc_mv_scores")
+      assertMvCorrect("wbrc_mv_scores", viewSql)
+    }
   }
 }

@@ -1,0 +1,245 @@
+package org.openivm.spark.commands
+
+import com.fasterxml.jackson.databind.{JsonNode, ObjectMapper}
+import org.apache.spark.sql.Row
+import org.apache.spark.sql.catalyst.TableIdentifier
+import org.apache.spark.sql.delta.DeltaLog
+import org.openivm.spark.common.{DeltaSourceChanges, FeatureGate}
+import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
+
+import java.io.File
+import java.net.URI
+import java.nio.charset.StandardCharsets
+import java.nio.file.{Files, StandardOpenOption}
+import java.util.UUID
+import scala.jdk.CollectionConverters._
+
+/** A relation-local Delta input that CREATE OR REPLACE TABLE replaces in place is read as the exact difference between
+  * the rows its view last read and the rows it reads now, so the view stays incremental under AUTO and INCREMENTAL
+  * STRICT: a replacement with the same rows changes nothing, and a skipping input never skips one. Without the earlier
+  * rows the refresh rebuilds the view, and a replacement that retypes a column the view reads still stops it.
+  */
+class DeltaInputReplacementDiffCdfSpec extends IvmParitySpecBase("delta-input-replacement-diff") with CdfMode {
+  override protected def extraSparkConf: Map[String, String] = Map(
+    FeatureGate.ProfileRefreshKey                           -> "true",
+    FeatureGate.StateSyncAsyncEnabledKey                    -> "false",
+    "spark.databricks.delta.retentionDurationCheck.enabled" -> "false"
+  )
+
+  private val hash    = "5c1e0a9f3b7d4e2a8c6f1b0d9e3a7c52"
+  private val exact   = "WITH ('changeFeedMode'='log', 'skipChangeCommits'='false')"
+  private val skip    = "WITH ('changeFeedMode'='log', 'skipChangeCommits'='true')"
+  private val feed    = "TBLPROPERTIES ('delta.enableChangeDataFeed'='true')"
+  private val Rebuild = "correctness_repair_executed" -> "whole_source_overwrite"
+  private val json    = new ObjectMapper()
+
+  private def create(view: String, query: String, policy: String = "INCREMENTAL STRICT"): Unit =
+    sql(
+      s"CREATE MATERIALIZED VIEW $view TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}'='$hash') " +
+        s"REFRESH POLICY $policy AS $query"
+    ).collect()
+
+  private def refresh(view: String): Row =
+    sql(s"REFRESH MATERIALIZED VIEW $view EXPECT QUERY HASH '$hash' IF EXISTS").head()
+
+  private def outcome(row: Row): (String, String) = row.getString(5) -> row.getString(6)
+
+  /** The evidence a guarded refresh recorded for the one input of `view`. */
+  private def input(view: String, row: Row): JsonNode =
+    json.readTree(RefreshEvidence.evidence(spark, view, row.getString(4))).get("sources").get(0)
+
+  /** The rows the refresh `row` deleted and inserted for `view`'s replaced input. */
+  private def difference(view: String, row: Row): (Long, Long) = {
+    val node = input(view, row)
+    node.get("change_capture").asText() shouldBe "snapshot_diff"
+    node.get("change_capture_reason").asText() shouldBe "input_replaced"
+    val diff = node.get("snapshot_diff")
+    diff.get("deleted_rows").asLong() -> diff.get("inserted_rows").asLong()
+  }
+
+  private def source(table: String, rows: String): Unit = {
+    spark.sql(s"CREATE TABLE $table (k INT, v INT) USING DELTA $feed")
+    spark.sql(s"INSERT INTO $table VALUES $rows")
+    ()
+  }
+
+  private def replace(table: String, rows: String): Unit = {
+    spark.sql(s"CREATE OR REPLACE TABLE $table USING DELTA $feed AS SELECT * FROM VALUES $rows AS t(k, v)")
+    ()
+  }
+
+  private def location(table: String): String =
+    spark.sessionState.catalog.getTableMetadata(TableIdentifier(table)).location.toString
+
+  private def log(table: String): DeltaLog = DeltaLog.forTable(spark, location(table))
+
+  private def tableId(table: String): String = log(table).update().metadata.id
+
+  /** CREATE OR REPLACE TABLE AS SELECT as Fabric's Delta commits it: every file removed and the new rows added, with
+    * no metadata, so the table keeps its ID.
+    */
+  private def replaceKeepingId(table: String, rows: String): Unit = {
+    val stage = s"${table}_stage"
+    spark.sql(s"CREATE TABLE $stage USING DELTA AS SELECT * FROM VALUES $rows AS t(k, v)")
+    val (from, to) = (new File(new URI(location(stage))), new File(new URI(location(table))))
+    val now        = System.currentTimeMillis()
+    val removes    = log(table).update().allFiles.collect().toSeq.map(_.removeWithTimestamp(now).json)
+    val adds = log(stage).update().allFiles.collect().toSeq.map { add =>
+      val name = s"copy-${UUID.randomUUID()}.parquet"
+      Files.copy(new File(from, add.path).toPath, new File(to, name).toPath)
+      add.copy(path = name, dataChange = true).json
+    }
+    val info    = """{"commitInfo":{"operation":"CREATE OR REPLACE TABLE AS SELECT","operationParameters":{}}}"""
+    val version = log(table).update().version + 1L
+    Files.write(
+      new File(to, f"_delta_log/$version%020d.json").toPath,
+      ((info +: removes) ++ adds).mkString("", "\n", "\n").getBytes(StandardCharsets.UTF_8),
+      StandardOpenOption.CREATE_NEW
+    )
+    log(table).update().version shouldBe version
+    ()
+  }
+
+  it("maintains an exact input from each replacement's difference, and writes nothing for the same rows") {
+    val (src, mv, child) = ("rdf_exact", "rdf_exact_mv", "rdf_exact_child")
+    source(src, "(1, 10), (2, 20), (2, 21), (3, 30)")
+    val query = "SELECT k, SUM(v) AS total, COUNT(*) AS n FROM %s GROUP BY k"
+    create(mv, query.format(s"$src $exact"))
+    create(child, s"SELECT n, COUNT(*) AS keys FROM $mv GROUP BY n")
+    Seq(
+      ("a partial change", "(1, 10), (2, 20), (2, 22), (4, 40)", (2L, 2L)),
+      ("the same rows", "(1, 10), (2, 20), (2, 22), (4, 40)", (0L, 0L)),
+      ("every row changed", "(5, 50), (6, 60)", (4L, 2L))
+    ).foreach { case (label, rows, changes) =>
+      withClue(label) {
+        val (before, version) = (tableId(src), mvDataVersion(mv))
+        replace(src, rows)
+        tableId(src) should not be before
+        val row = refresh(mv)
+        difference(mv, row) shouldBe changes
+        if (changes == ((0L, 0L))) {
+          outcome(row) shouldBe ("noop_fast_exit" -> "input_replaced")
+          mvDataVersion(mv) shouldBe version
+        } else outcome(row)._1 shouldBe "incremental_executed"
+        assertMvCorrect(mv, query.format(src))
+        Seq("correctness_repair_executed", "full_refresh_executed") should not contain refresh(child).getString(5)
+        assertMvCorrect(child, s"SELECT n, COUNT(*) AS keys FROM (${query.format(src)}) GROUP BY n")
+      }
+    }
+  }
+
+  it("diffs an input that skips by its listed database from the rows it retained, never skipping the replacement") {
+    spark.sql("CREATE DATABASE IF NOT EXISTS rdf_feeds")
+    val (src, mv) = ("rdf_feeds.rdf_skip", "rdf_skip_mv")
+    source(src, "(1, 10), (2, 20), (3, 30)")
+    spark.conf.set(FeatureGate.DeltaInputsSkipChangeCommitsDatabasesKey, "rdf_feeds")
+    try create(mv, s"SELECT k, v FROM $src")
+    finally spark.conf.unset(FeatureGate.DeltaInputsSkipChangeCommitsDatabasesKey)
+    spark.sql(s"DELETE FROM $src WHERE k = 1")
+    outcome(refresh(mv)) shouldBe ("noop_fast_exit" -> "skip_change_commits")
+    replace(src, "(2, 20), (4, 40)")
+    spark.sql(s"DELETE FROM $src WHERE k = 4")
+    spark.sql(s"INSERT INTO $src VALUES (5, 50)")
+    val row = refresh(mv)
+    outcome(row)._1 shouldBe "incremental_executed"
+    difference(mv, row) shouldBe (2L -> 2L)
+    input(mv, row).get("snapshot_diff").get("prior").asText() shouldBe "retained"
+    assertMvCorrect(mv, "SELECT * FROM VALUES (2, 20), (4, 40), (5, 50) AS t(k, v)")
+  }
+
+  it("diffs a cdf input replaced with its change data feed under AUTO, then reads its feed again") {
+    val (src, mv) = ("rdf_feed", "rdf_feed_mv")
+    source(src, "(1, 10), (2, 20)")
+    val query = "SELECT k, SUM(v) AS total FROM %s GROUP BY k"
+    create(mv, query.format(s"$src WITH ('changeFeedMode'='cdf', 'skipChangeCommits'='false')"), "AUTO")
+    replace(src, "(1, 10), (2, 25), (3, 30)")
+    val row = refresh(mv)
+    outcome(row)._1 shouldBe "incremental_executed"
+    difference(mv, row) shouldBe (1L -> 2L)
+    assertMvCorrect(mv, query.format(src))
+    spark.sql(s"INSERT INTO $src VALUES (4, 40)")
+    outcome(refresh(mv))._1 shouldBe "incremental_executed"
+    assertMvCorrect(mv, query.format(src))
+  }
+
+  it("diffs a replacement that keeps the table ID, as Fabric's Delta commits it") {
+    val (src, mv) = ("rdf_same_id", "rdf_same_id_mv")
+    source(src, "(1, 10), (2, 20)")
+    val query = "SELECT k, SUM(v) AS total FROM %s GROUP BY k"
+    create(mv, query.format(s"$src $exact"))
+    val id = tableId(src)
+    replaceKeepingId(src, "(2, 20), (3, 30)")
+    tableId(src) shouldBe id
+    val row = refresh(mv)
+    outcome(row)._1 shouldBe "incremental_executed"
+    difference(mv, row) shouldBe (1L -> 1L)
+    val diff = input(mv, row).get("snapshot_diff")
+    diff.get("from_table_id").asText() shouldBe diff.get("to_table_id").asText()
+    assertMvCorrect(mv, query.format(src))
+  }
+
+  it("rebuilds the view from an exact input whose replaced rows were vacuumed") {
+    val (src, mv) = ("rdf_vacuumed", "rdf_vacuumed_mv")
+    source(src, "(1, 10), (2, 20)")
+    val query = "SELECT k, SUM(v) AS total FROM %s GROUP BY k"
+    create(mv, query.format(s"$src $exact"))
+    replace(src, "(2, 20), (3, 30)")
+    spark.sql(s"VACUUM $src RETAIN 0 HOURS").collect()
+    val row = refresh(mv)
+    outcome(row) shouldBe Rebuild
+    input(mv, row).has("change_capture") shouldBe false
+    assertMvCorrect(mv, query.format(src))
+  }
+
+  it("diffs a skipping input whose replaced rows were vacuumed from the rows it retained") {
+    val (src, mv) = ("rdf_vacuumed_skip", "rdf_vacuumed_skip_mv")
+    source(src, "(1, 10), (2, 20)")
+    create(mv, s"SELECT k, v FROM $src $skip")
+    replace(src, "(2, 20), (3, 30)")
+    spark.sql(s"VACUUM $src RETAIN 0 HOURS").collect()
+    val row = refresh(mv)
+    outcome(row)._1 shouldBe "incremental_executed"
+    difference(mv, row) shouldBe (1L -> 1L)
+    assertMvCorrect(mv, s"SELECT k, v FROM $src")
+  }
+
+  it("refuses a replacement that retypes a column the view reads and leaves the view as it was") {
+    val (src, mv) = ("rdf_retyped", "rdf_retyped_mv")
+    source(src, "(1, 10), (2, 20)")
+    create(mv, s"SELECT k, v FROM $src $exact")
+    val version = mvDataVersion(mv)
+    spark.sql(
+      s"CREATE OR REPLACE TABLE $src USING DELTA $feed AS SELECT k, CAST(v AS BIGINT) AS v FROM VALUES (1, 10) AS t(k, v)"
+    )
+    val error = intercept[Exception](refresh(mv))
+    Iterator
+      .iterate[Throwable](error)(_.getCause)
+      .takeWhile(_ != null)
+      .collectFirst { case refused: DeltaSourceChanges.IncompatibleReplacement => refused } should not be empty
+    mvDataVersion(mv) shouldBe version
+    assertMvCorrect(mv, "SELECT * FROM VALUES (1, 10), (2, 20) AS t(k, v)")
+  }
+
+  it("reports in EXPLAIN CREATE how a refresh reads each input's replacement") {
+    source("rdf_explain_a", "(1, 10)")
+    source("rdf_explain_b", "(1, 10)")
+    spark.sql(s"CREATE TABLE rdf_explain_m (k INT, tags MAP<STRING, INT>) USING DELTA $feed")
+    def replaces(body: String): Seq[String] =
+      json
+        .readTree(sql(s"EXPLAIN CREATE MATERIALIZED VIEW rdf_explain_mv AS $body").head().getString(0))
+        .get("delta_inputs")
+        .get("inputs")
+        .elements()
+        .asScala
+        .map(_.path("on_replace").asText())
+        .toSeq
+    replaces(
+      s"SELECT a.k, a.v, b.v AS w FROM rdf_explain_a $exact AS a JOIN rdf_explain_b $skip AS b ON a.k = b.k"
+    ) shouldBe Seq("snapshot_diff", "snapshot_diff")
+    replaces(s"SELECT k, tags FROM rdf_explain_m $exact") shouldBe Seq("rebuild")
+    replaces("SELECT k, v FROM rdf_explain_a") shouldBe Seq("rebaseline")
+    spark.conf.set(FeatureGate.ReplacementDiffEnabledKey, "false")
+    try replaces(s"SELECT k, v FROM rdf_explain_a $exact") shouldBe Seq("rebuild")
+    finally spark.conf.unset(FeatureGate.ReplacementDiffEnabledKey)
+  }
+}

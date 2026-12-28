@@ -3,6 +3,7 @@ package org.openivm.spark.parity
 import org.openivm.spark.parity.base.IvmParitySpecBase
 
 import org.apache.spark.sql.catalyst.TableIdentifier
+import org.openivm.spark.commands.SourceReadColumns
 import org.openivm.spark.common.MvCatalog
 
 import java.io.File
@@ -85,12 +86,16 @@ abstract class MetadataSchemaScenarios extends IvmParitySpecBase("metadata-schem
       fp1 shouldBe fp2
     }
 
-    it("recorded fingerprint matches a fresh recomputation of the source schemas") {
+    it("recorded fingerprint matches a fresh recomputation of the columns the view reads") {
       sql("CREATE TABLE IF NOT EXISTS t8_sch8(a INT, b STRING) USING DELTA")
       sql("CREATE MATERIALIZED VIEW mv8_sch8 AS SELECT a FROM t8_sch8")
       val meta = lookup("mv8_sch8").get
+      val read = SourceReadColumns.recorded(meta).map(_.read)
+      read shouldBe Some(Map(meta.sourceTables.head -> Set("a")))
       val fresh = MvCatalog.schemaFingerprint(
-        meta.sourceTables.map(t => t -> spark.table(t).schema).toMap
+        meta.sourceTables.map(t => t -> spark.table(t).schema).toMap,
+        Map.empty,
+        read.get
       )
       meta.sourceSchemaFingerprint shouldBe fresh
     }

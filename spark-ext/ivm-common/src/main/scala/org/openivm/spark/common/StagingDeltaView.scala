@@ -130,14 +130,28 @@ object StagingDeltaView {
   def buildSourceDeltaViewSql(
       sourceTable: String,
       sourceSchema: StructType,
-      deltas: Seq[StagingDelta]
+      deltas: Seq[StagingDelta],
+      absent: String => Set[String] = _ => Set.empty
   ): String = {
     val short    = sourceTable.split("\\.").last
     val viewName = s"`openivm_delta_$short`"
     val cols     = sourceSchema.fieldNames.map(n => s"`${n.replace("`", "``")}`").mkString(", ")
+    // A staged delta lacks the columns in `absent(path)`; they read as NULL of the current type.
+    def columns(path: String): String = {
+      val missing = absent(path)
+      if (missing.isEmpty) cols
+      else
+        sourceSchema.fields
+          .map { field =>
+            val name = s"`${field.name.replace("`", "``")}`"
+            if (missing.contains(field.name)) s"CAST(NULL AS ${field.dataType.sql}) AS $name" else name
+          }
+          .mkString(", ")
+    }
 
     val parts: Seq[String] = deltas.flatMap { d =>
       val escapedPath = d.stagingPath.replace("`", "``")
+      val selected    = columns(d.stagingPath)
       d.opType match {
         // ── MV-over-MV: preserve the upstream's existing multiplicity column ──
         //
@@ -165,21 +179,21 @@ object StagingDeltaView {
             .map(CachedViewDeltaRef.sqlRef)
             .getOrElse(s"delta.`$escapedPath`")
           Some(
-            s"""SELECT $cols, openivm_multiplicity, CAST('$ts' AS TIMESTAMP) AS openivm_timestamp
+            s"""SELECT $selected, openivm_multiplicity, CAST('$ts' AS TIMESTAMP) AS openivm_timestamp
                |FROM $sourceRef WHERE openivm_multiplicity <> 0 OR openivm_multiplicity IS NULL""".stripMargin
           )
 
         case StagingDelta.OpTypes.Insert | StagingDelta.OpTypes.Overwrite | StagingDelta.OpTypes.UpdateAfter =>
           val ts = d.txnTs.toString
           Some(
-            s"""SELECT $cols, CAST('$ts' AS TIMESTAMP) AS openivm_timestamp, CAST(1 AS INT) AS openivm_multiplicity
+            s"""SELECT $selected, CAST('$ts' AS TIMESTAMP) AS openivm_timestamp, CAST(1 AS INT) AS openivm_multiplicity
                |FROM delta.`$escapedPath`""".stripMargin
           )
 
         case StagingDelta.OpTypes.Delete | StagingDelta.OpTypes.UpdateBefore =>
           val ts = d.txnTs.toString
           Some(
-            s"""SELECT $cols, CAST('$ts' AS TIMESTAMP) AS openivm_timestamp, CAST(-1 AS INT) AS openivm_multiplicity
+            s"""SELECT $selected, CAST('$ts' AS TIMESTAMP) AS openivm_timestamp, CAST(-1 AS INT) AS openivm_multiplicity
                |FROM delta.`$escapedPath`""".stripMargin
           )
 

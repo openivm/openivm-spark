@@ -1,8 +1,10 @@
 package org.openivm.spark.parity
 
 import org.apache.spark.sql.Row
+import org.openivm.spark.commands.CommandConcurrencyInjection
 import org.openivm.spark.common.{
   BatchVerdict,
+  CdfChangePropagation,
   CdfWatermarkCatalog,
   ChangeWatermark,
   DeltaCommitClassifier,
@@ -23,9 +25,9 @@ class WindowReplacementCdfSpec extends IvmParitySpecBase("window-replacement-cdf
     FeatureGate.GroupedWindowStateEnabledKey      -> "false"
   )
 
-  private def refreshType(view: String): Int = {
+  private def metadata(view: String) = {
     val id = spark.sessionState.sqlParser.parseTableIdentifier(view)
-    MvCatalog.lookup(spark, id).getOrElse(fail(s"Missing MV metadata for $view")).refreshType
+    MvCatalog.lookup(spark, id).getOrElse(fail(s"Missing MV metadata for $view"))
   }
 
   private def queryLog(view: String) = {
@@ -44,8 +46,8 @@ class WindowReplacementCdfSpec extends IvmParitySpecBase("window-replacement-cdf
     sql("INSERT INTO wrcdf_sales VALUES (1, 'east', 10), (2, 'east', 20), (3, 'west', 15)")
     sql(s"CREATE MATERIALIZED VIEW $upstream AS $rankQuery")
     sql(s"CREATE MATERIALIZED VIEW $downstream AS $consumerQuery")
-    refreshType(upstream) shouldBe RefreshTypeCode.WindowPartition
-    refreshType(downstream) shouldBe RefreshTypeCode.SimpleProjection
+    metadata(upstream).refreshType shouldBe RefreshTypeCode.WindowPartition
+    metadata(downstream).refreshType shouldBe RefreshTypeCode.SimpleProjection
     val upstreamBefore   = mvDataVersion(upstream)
     val downstreamBefore = mvDataVersion(downstream)
 
@@ -70,7 +72,7 @@ class WindowReplacementCdfSpec extends IvmParitySpecBase("window-replacement-cdf
     Seq("predicate", "replaceWhere", "partitionPredicate").flatMap(parameters.get).foreach { predicate =>
       Set("", "[]", "true") should contain(predicate)
     }
-    commit.getAs[String]("userMetadata") shouldBe DeltaCommitClassifier.WindowCdfCommit
+    DeltaCommitClassifier.marker(commit.getAs[String]("userMetadata")) shouldBe DeltaCommitClassifier.WindowCdfCommit
     verdict shouldBe BatchVerdict.Mutating
     val changes = sql(
       s"SELECT _change_type, region, total, region_rank FROM table_changes_by_path('$path', $version, $version)"
@@ -86,7 +88,7 @@ class WindowReplacementCdfSpec extends IvmParitySpecBase("window-replacement-cdf
     refreshMv(downstream)
     queryLog(downstream).exists(_.category == "full_refresh_stmt") shouldBe false
     mvDataVersion(downstream) shouldBe downstreamBefore + 1L
-    refreshType(downstream) shouldBe RefreshTypeCode.SimpleProjection
+    metadata(downstream).refreshType shouldBe RefreshTypeCode.SimpleProjection
     assertMvCorrect(upstream, rankQuery)
     assertMvCorrect(downstream, rankQuery)
 
@@ -106,6 +108,15 @@ class WindowReplacementCdfSpec extends IvmParitySpecBase("window-replacement-cdf
     val parentBeforeOverwrite = mvDataVersion(upstream)
     sql(s"INSERT OVERWRITE TABLE delta.`$path` SELECT 'external', 11L, 1")
     DeltaCommitClassifier.classify(spark, path, parentBeforeOverwrite) shouldBe BatchVerdict.Replace
+    val replacement = mvDataVersion(upstream)
+    replacement shouldBe parentBeforeOverwrite + 1L
+    intercept[IllegalStateException](refreshMv(downstream)).getMessage should include("does not acknowledge")
+    mvDataVersion(downstream) shouldBe beforeReplacement
+
+    // Publish only the parent's replacement. The reader must still classify it from its old watermark.
+    metadata(upstream).lastVersion shouldBe parentBeforeOverwrite
+    acknowledgeTarget(upstream)
+    metadata(upstream).lastVersion shouldBe replacement
     RefreshSqlLogCatalog.removeAll(spark)
     refreshMv(downstream)
     val downstreamLog = queryLog(downstream)
@@ -119,7 +130,7 @@ class WindowReplacementCdfSpec extends IvmParitySpecBase("window-replacement-cdf
     }
     reasons shouldBe Seq("reason_code=replacement_or_unavailable_classifier;state_lag=false;cdf_rebaseline=false")
     mvDataVersion(downstream) shouldBe beforeReplacement + 1L
-    refreshType(downstream) shouldBe RefreshTypeCode.SimpleProjection
+    metadata(downstream).refreshType shouldBe RefreshTypeCode.SimpleProjection
 
     assertMvCorrect(downstream, "SELECT 'external' AS region, 11L AS total, 1 AS region_rank")
   }
@@ -195,10 +206,14 @@ class WindowReplacementCdfSpec extends IvmParitySpecBase("window-replacement-cdf
       CdfWatermarkCatalog.putAll(spark, upstream, watermarksBefore)
       RefreshSqlLogCatalog.removeAll(spark)
       refreshMv(upstream)
-      val recovered = queryLog(upstream)
-      recovered.exists(_.category == "full_refresh_stmt") shouldBe true
-      val reasons = RefreshProfileCatalog.scanAll(spark).filter(_.stepName == "full_refresh_decision")
-      reasons.exists(_.detail.contains("reason_code=state_lag")) shouldBe true
+      queryLog(upstream).exists(_.category == "full_refresh_stmt") shouldBe false
+      // The refresh the stale state lost marked its one write final, so the next refresh publishes that write rather
+      // than restoring the recorded version: a reader of it never sees older rows (#389).
+      val restores = sql(s"DESCRIBE HISTORY delta.`${mvDataLocation(upstream)}`")
+        .collect()
+        .filter(_.getAs[String]("operation") == "RESTORE")
+      restores shouldBe empty
+      MvCatalog.lookup(spark, id).get.lastVersion shouldBe mvDataVersion(upstream)
       assertMvCorrect(upstream, query)
       refreshMv(downstream)
       assertMvCorrect(downstream, query)
@@ -213,11 +228,15 @@ class WindowReplacementCdfSpec extends IvmParitySpecBase("window-replacement-cdf
       val query  = s"SELECT id, DENSE_RANK() OVER (ORDER BY id) AS r FROM $source"
       sql(s"CREATE TABLE $source(id INT) USING DELTA")
       sql(s"INSERT INTO $source VALUES (1), (2)")
-      sql(s"CREATE MATERIALIZED VIEW $view AS $query")
       if (consumer) {
-        sql(s"CREATE MATERIALIZED VIEW wrcdf_nocdf_consumer AS SELECT id, r FROM $view")
-        sql(s"ALTER TABLE $view SET TBLPROPERTIES ('delta.enableChangeDataFeed'='false')")
-      }
+        // A legacy target without a feed must already be at its published version.
+        val path = s"$warehouseDir/_ivm/views/default/$view"
+        CommandConcurrencyInjection.withAfterCreateDataWrite {
+          sql(s"ALTER TABLE delta.`$path` SET TBLPROPERTIES ('delta.enableChangeDataFeed'='false')").collect()
+        }(sql(s"CREATE MATERIALIZED VIEW default.$view AS $query").collect())
+        CdfChangePropagation.tableHasCdf(spark, view) shouldBe false
+        sql(s"CREATE MATERIALIZED VIEW wrcdf_nocdf_consumer REFRESH POLICY FULL AS SELECT id, r FROM $view")
+      } else sql(s"CREATE MATERIALIZED VIEW $view AS $query")
       sql(s"INSERT INTO $source VALUES (3)")
       RefreshSqlLogCatalog.removeAll(spark)
       refreshMv(view)
@@ -226,6 +245,10 @@ class WindowReplacementCdfSpec extends IvmParitySpecBase("window-replacement-cdf
         row.stmtKind == "replace_where_overwrite" && row.sqlText.contains("REPLACE WHERE true")
       ) shouldBe true
       assertMvCorrect(view, query)
+      if (consumer) {
+        refreshMv("wrcdf_nocdf_consumer")
+        assertMvCorrect("wrcdf_nocdf_consumer", query)
+      }
     }
   }
 }

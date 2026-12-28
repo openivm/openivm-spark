@@ -4,8 +4,11 @@ import org.openivm.spark.common.{FeatureGate, RefreshProfileCatalog}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 class UnionRepairKeysCdfSpec extends IvmParitySpecBase("union-repair-keys") with CdfMode {
+  override protected def compiledProgramOnly: Boolean = true
+
   override protected def extraSparkConf: Map[String, String] = Map(
     FeatureGate.ProfileRefreshKey                               -> "true",
+    AppendOnlyProjection.EnabledKey                             -> "true",
     "spark.openivm.refresh.groupProjectionAffectedKeys.enabled" -> "true"
   )
   private def changesSince(view: String, version: Long) =
@@ -134,7 +137,8 @@ class UnionRepairKeysCdfSpec extends IvmParitySpecBase("union-repair-keys") with
     sql("INSERT INTO catalog_history VALUES ('m',1,'a'), ('m',2,'a'), ('x',1,NULL)")
     sql(s"CREATE MATERIALIZED VIEW catalog_feed $policy AS SELECT * FROM catalog_history")
     val q = """WITH g AS (SELECT id, MIN(meter) AS meter, SUM(units) AS units FROM meter_deliveries GROUP BY id),
-      | ranked AS (SELECT meter,label,ROW_NUMBER() OVER (PARTITION BY meter ORDER BY ts DESC) AS rn FROM catalog_feed),
+      | ranked AS (SELECT meter,label,ROW_NUMBER() OVER (PARTITION BY meter ORDER BY ts DESC,label) AS rn
+      |   FROM catalog_feed),
       | lookup AS (SELECT meter,label FROM ranked WHERE rn=1)
       | SELECT CAST(g.id AS STRING) AS id,g.units,lookup.label FROM g LEFT JOIN lookup ON g.meter=lookup.meter""".stripMargin
     sql(s"CREATE MATERIALIZED VIEW charges $policy AS $q")
@@ -272,12 +276,12 @@ class UnionRepairKeysCdfSpec extends IvmParitySpecBase("union-repair-keys") with
     sql(s"CREATE MATERIALIZED VIEW recent_feed $policy AS SELECT k,ts,v FROM recent_events")
     sql(s"CREATE MATERIALIZED VIEW archive_feed $policy AS SELECT k,ts,v FROM archive_events")
     val q = """WITH branch AS (
-       | SELECT *,ROW_NUMBER() OVER (PARTITION BY k ORDER BY ts DESC) AS seq FROM recent_feed
+       | SELECT *,ROW_NUMBER() OVER (PARTITION BY k ORDER BY ts DESC,v) AS seq FROM recent_feed
        |), candidates AS (
        | SELECT k,ts,v,1 AS priority FROM branch WHERE seq=1
        | UNION ALL SELECT k,ts,v,2 AS priority FROM archive_feed
        |), ranked AS (
-       | SELECT *,ROW_NUMBER() OVER (PARTITION BY k ORDER BY priority,ts DESC) AS rn FROM candidates
+       | SELECT *,ROW_NUMBER() OVER (PARTITION BY k ORDER BY priority,ts DESC,v) AS rn FROM candidates
        |) SELECT k,ts,v FROM ranked WHERE rn=1""".stripMargin
     sql(s"CREATE MATERIALIZED VIEW event_winners $policy AS $q")
     def check(step: String): Unit = {
@@ -340,7 +344,7 @@ class UnionRepairKeysCdfSpec extends IvmParitySpecBase("union-repair-keys") with
     val q = """WITH ranked AS (
        | SELECT owner,ts,ROW_NUMBER() OVER (PARTITION BY owner ORDER BY ts DESC) rn FROM device_feed
        |), latest AS (
-       | SELECT MAX_BY(STRUCT(owner,v),STRUCT(ts,v)) winner FROM delivery_feed GROUP BY LOWER(id)
+       | SELECT MAX_BY(STRUCT(owner,v),STRUCT(ts,v,owner)) winner FROM delivery_feed GROUP BY LOWER(id)
        |), totals AS (
        | SELECT winner.owner owner,SUM(winner.v) total FROM latest GROUP BY winner.owner
        |) SELECT d.owner, d.ts, t.total FROM ranked d LEFT JOIN totals t ON d.owner=t.owner WHERE d.rn=1""".stripMargin
@@ -405,7 +409,7 @@ class UnionRepairKeysCdfSpec extends IvmParitySpecBase("union-repair-keys") with
     sql(s"CREATE MATERIALIZED VIEW history_feed $policy AS SELECT k,fk,ts FROM snapshots")
     sql(s"CREATE MATERIALIZED VIEW lookup_feed $policy AS SELECT * FROM lookup_rows")
     val q = """WITH ranked AS (
-      | SELECT k,fk,ts,ROW_NUMBER() OVER (PARTITION BY k ORDER BY ts DESC) AS rn FROM history_feed
+      | SELECT k,fk,ts,ROW_NUMBER() OVER (PARTITION BY k ORDER BY ts DESC,fk) AS rn FROM history_feed
       |)
       |SELECT a.k,a.fk,a.ts,b.tag FROM (SELECT * FROM ranked WHERE rn=1) a
       |LEFT JOIN lookup_feed b ON a.fk=b.id""".stripMargin
@@ -438,9 +442,9 @@ class UnionRepairKeysCdfSpec extends IvmParitySpecBase("union-repair-keys") with
     sql("INSERT INTO ratings VALUES ('a',1,5),('b',2,1)")
     sql(s"CREATE MATERIALIZED VIEW ratings_feed $policy AS SELECT k,ts,v FROM ratings")
     val q = """WITH first_rank AS (
-       | SELECT *,ROW_NUMBER() OVER (PARTITION BY k ORDER BY ts) AS rn FROM ratings_feed
+       | SELECT *,ROW_NUMBER() OVER (PARTITION BY k ORDER BY ts,v) AS rn FROM ratings_feed
        |), last_rank AS (
-       | SELECT *,ROW_NUMBER() OVER (PARTITION BY k ORDER BY ts DESC) AS rn FROM ratings_feed
+       | SELECT *,ROW_NUMBER() OVER (PARTITION BY k ORDER BY ts DESC,v) AS rn FROM ratings_feed
        |) SELECT a.k, a.v AS first_v, b.v AS last_v FROM first_rank a LEFT JOIN last_rank b
        | ON a.k=b.k AND b.rn=1 WHERE a.rn=1""".stripMargin
     sql(s"CREATE MATERIALIZED VIEW range_ratings $policy AS $q")
@@ -461,9 +465,10 @@ class UnionRepairKeysCdfSpec extends IvmParitySpecBase("union-repair-keys") with
     sql(s"CREATE MATERIALIZED VIEW edit_feed $policy AS SELECT s,k,ts FROM edits")
     sql(s"CREATE MATERIALIZED VIEW commit_feed $policy AS SELECT s,k,ts,tag FROM commits")
     val q = """WITH c AS (
-       | SELECT * FROM (SELECT *,ROW_NUMBER() OVER (PARTITION BY s,k ORDER BY ts DESC) AS r1 FROM commit_feed) a WHERE r1=1
+       | SELECT * FROM (SELECT *,ROW_NUMBER() OVER (PARTITION BY s,k ORDER BY ts DESC,tag) AS r1
+       |   FROM commit_feed) a WHERE r1=1
        |), ranked AS (
-       | SELECT e.*,c.tag,ROW_NUMBER() OVER (PARTITION BY e.k ORDER BY e.ts DESC) AS r2
+       | SELECT e.*,c.tag,ROW_NUMBER() OVER (PARTITION BY e.k ORDER BY e.ts DESC,e.s,c.tag) AS r2
        | FROM edit_feed e LEFT JOIN c ON e.s=c.s AND e.k=c.k
        |)
        |SELECT s,k,ts,tag FROM ranked WHERE r2=1""".stripMargin
@@ -488,6 +493,70 @@ class UnionRepairKeysCdfSpec extends IvmParitySpecBase("union-repair-keys") with
     RefreshProfileCatalog
       .scanAll(spark)
       .count(r => r.viewName.endsWith("latest_edit") && r.stepName == "joined_window_keys") shouldBe 3
+  }
+
+  it("uses common fact keys to bound a joined summary but writes just the changed window partitions") {
+    val policy = "REFRESH POLICY INCREMENTAL STRICT"
+    sql("CREATE TABLE periods_src(p INT,k INT,d INT,category STRING) USING DELTA")
+    sql("CREATE TABLE events_src(p INT,k INT,day_id INT) USING DELTA")
+    sql("INSERT INTO periods_src VALUES (1,1,1,'A'),(1,1,2,'A'),(1,1,2,'B'),(1,2,2,'B'),(2,1,2,'A')")
+    sql("INSERT INTO events_src VALUES (1,1,1),(2,1,1)")
+    sql(s"CREATE MATERIALIZED VIEW periods_feed $policy AS SELECT * FROM periods_src")
+    sql(s"CREATE MATERIALIZED VIEW events_feed $policy AS SELECT * FROM events_src")
+    val query = """WITH facts AS (
+      | SELECT w.p,w.k,w.d,w.category,COUNT(e.day_id) n
+      | FROM periods_feed w LEFT JOIN events_feed e
+      | ON w.p=e.p AND w.k=e.k AND e.day_id<=w.d
+      | GROUP BY w.p,w.k,w.d,w.category
+      |)
+      |SELECT w.p,w.k,w.d,w.category,t.n,MAX(t.n) OVER (PARTITION BY w.p,w.k,w.d) peak
+      |FROM periods_feed w LEFT JOIN facts t
+      |ON w.p=t.p AND w.k=t.k AND w.d=t.d AND w.category=t.category""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW daily_peaks $policy AS $query")
+    def check(): Unit = {
+      val start = mvDataVersion("daily_peaks")
+      Seq("periods_feed", "events_feed", "daily_peaks").foreach(refreshMv)
+      assertMvCorrect("daily_peaks", query)
+      changesSince("daily_peaks", start).filter("d=1 OR p=2").count() shouldBe 0L
+    }
+    sql("INSERT INTO events_src VALUES (1,1,2),(1,1,2)")
+    check()
+    sql("UPDATE events_src SET k=2 WHERE day_id=2")
+    check()
+    RefreshProfileCatalog
+      .scanAll(spark)
+      .exists(r => r.viewName.endsWith("daily_peaks") && r.stepName == "window_shared_group_keys") shouldBe true
+  }
+
+  it("bounds a rank and its grouped companion by their shared parent without dropping join keys") {
+    val policy = "REFRESH POLICY INCREMENTAL STRICT"
+    sql("CREATE TABLE task_src(k INT, part INT, attempt INT) USING DELTA")
+    sql("CREATE TABLE labels_src(k INT, label STRING) USING DELTA")
+    sql("INSERT INTO task_src VALUES (1,1,1),(1,1,2),(1,2,1),(1,NULL,4),(2,1,1),(3,2,3)")
+    sql("INSERT INTO labels_src VALUES (1,'one'),(2,'two')")
+    sql(s"CREATE MATERIALIZED VIEW task_feed $policy AS SELECT * FROM task_src")
+    sql(s"CREATE MATERIALIZED VIEW labels_feed $policy AS SELECT * FROM labels_src")
+    val query = """WITH items AS (
+       | SELECT a.k, a.part, a.attempt, l.label FROM task_feed a LEFT JOIN labels_feed l ON a.k=l.k
+       |), winners AS (
+       | SELECT *,ROW_NUMBER() OVER (PARTITION BY k,part ORDER BY attempt DESC,label) AS rn FROM items
+       |), counts AS (
+       | SELECT k,part,COUNT(*) AS n FROM items GROUP BY k,part
+       |)
+       |SELECT w.k,w.part,w.attempt,w.label,g.n FROM winners w
+       |JOIN counts g ON w.k=g.k AND w.part=g.part WHERE w.rn=1""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW task_summary $policy AS $query")
+    def check(): Unit = {
+      val start = mvDataVersion("task_summary")
+      Seq("task_feed", "labels_feed", "task_summary").foreach(refreshMv)
+      assertMvCorrect("task_summary", query)
+      changesSince("task_summary", start).filter("k=3").count() shouldBe 0L
+    }
+    sql("DELETE FROM labels_src WHERE k=1")
+    check()
+    sql("UPDATE task_src SET k=2 WHERE k=1 AND attempt=2")
+    sql("INSERT INTO labels_src VALUES (1,'new')")
+    check()
   }
 
   it("repairs aggregate windows by product or mapping key and falls back when both sources change") {
@@ -631,7 +700,7 @@ class UnionRepairKeysCdfSpec extends IvmParitySpecBase("union-repair-keys") with
     val q = """SELECT winner.* FROM (
       | SELECT MAX_BY(STRUCT(*), ts) AS winner FROM state_feed GROUP BY k
       |) AS latest""".stripMargin
-    sql(s"CREATE MATERIALIZED VIEW last_known $policy AS $q")
+    sql(s"CREATE MATERIALIZED VIEW last_known REFRESH POLICY INCREMENTAL AS $q")
     sql(s"CREATE MATERIALIZED VIEW consumers $policy AS SELECT k,ts,v FROM last_known")
     def check(): Unit = {
       Seq("state_feed", "last_known", "consumers").foreach(refreshMv(_))
@@ -657,7 +726,7 @@ class UnionRepairKeysCdfSpec extends IvmParitySpecBase("union-repair-keys") with
     sql(s"CREATE MATERIALIZED VIEW scores_feed $policy AS SELECT * FROM scores_src")
     val latest =
       """WITH winners AS (
-        |  SELECT k, MAX_BY(STRUCT(v,ts), STRUCT(ts)) AS winner FROM scores_feed GROUP BY k
+        |  SELECT k, MAX_BY(STRUCT(v,ts), STRUCT(ts,v)) AS winner FROM scores_feed GROUP BY k
         |) SELECT k AS id, winner.v AS value, winner.ts AS observed FROM winners""".stripMargin
     val summary =
       """WITH grouped AS (
@@ -813,7 +882,7 @@ class UnionRepairKeysCdfSpec extends IvmParitySpecBase("union-repair-keys") with
     sql("INSERT INTO readings VALUES ('a',1,10),('a',3,20),('b',1,5),(NULL,1,7)")
     sql("INSERT INTO ends VALUES ('a',4,0),('a',4,0),('c',4,1),(NULL,4,0)")
     sql(s"CREATE MATERIALIZED VIEW daily_feed $policy AS SELECT k,ts,v FROM readings")
-    val q = """SELECT k,ts,LAG(v) OVER (PARTITION BY k ORDER BY ts) AS previous_v FROM daily_feed
+    val q = """SELECT k,ts,LAG(v) OVER (PARTITION BY k ORDER BY ts,v) AS previous_v FROM daily_feed
       |UNION ALL
       |SELECT e.k,e.ts,e.v FROM ends e JOIN (SELECT DISTINCT k FROM daily_feed) d ON e.k=d.k""".stripMargin
     sql(s"CREATE MATERIALIZED VIEW all_events $policy AS $q")

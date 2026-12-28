@@ -21,12 +21,18 @@ import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, LogicalPlan}
 import org.apache.spark.sql.types.{ByteType, IntegerType, LongType, ShortType, StringType}
 
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
+import org.openivm.spark.common.RefreshTypeCode
 
 private[spark] object DistinctCountPredicates {
   val EnabledKey = "spark.openivm.refresh.distinctCountPredicates.enabled"
 
-  def enabled(spark: SparkSession): Boolean =
-    spark.sparkContext.getConf.getBoolean(EnabledKey, false)
+  private def enabled(spark: SparkSession, default: Boolean = false): Boolean =
+    spark.sparkContext.getConf.getBoolean(EnabledKey, default)
+
+  // Group repair stores the final values, so the build needs no per-value
+  // multiplicities for counts observed solely through a zero/one test.
+  def initial(spark: SparkSession, plan: LogicalPlan, refreshType: Int): LogicalPlan =
+    if (enabled(spark, default = refreshType == RefreshTypeCode.GroupRecompute)) rewrite(plan) else plan
 
   def apply(spark: SparkSession, frame: DataFrame): DataFrame = {
     if (!enabled(spark)) return frame

@@ -73,14 +73,23 @@ object RefreshSqlLogCatalog {
   def dbPath(spark: SparkSession): String =
     warehouseRoot(spark).resolve("_openivm").resolve("refresh_sql_log").resolve("rocksdb").toString
 
-  private def openDb(spark: SparkSession): OpenIvmRocksDB =
-    OpenIvmRocksDBRegistry.getOrOpen(spark, dbPath(spark), ColumnFamilies)
+  // Applications that share a state root all write here. Each write opens the store for itself alone and each read
+  // takes a read-only snapshot, so no application keeps the store, or its lock, from another.
+  private def withStore[A](spark: SparkSession)(body: OpenIvmRocksDB => A): A =
+    OpenIvmRocksDBRegistry.withTransient(spark, dbPath(spark), ColumnFamilies)(body)
 
-  /** Idempotent — opens the DB and registers the column family if absent. */
-  def ensureTables(spark: SparkSession): Unit = {
-    openDb(spark)
-    ()
-  }
+  private def committedRows(
+      spark: SparkSession,
+      columnFamily: String,
+      prefix: Array[Byte]
+  ): Vector[(Array[Byte], Array[Byte])] =
+    OpenIvmRocksDBRegistry
+      .read(spark, dbPath(spark), Set(columnFamily), cacheKey = None)(_.scan(columnFamily, prefix))
+      .getOrElse(Vector.empty)
+
+  /** Idempotent — creates the DB and its column families if absent, without keeping it open. */
+  def ensureTables(spark: SparkSession): Unit =
+    if (!new File(dbPath(spark), "CURRENT").isFile) withStore(spark)(_ => ())
 
   private def tsToMicros(ts: Timestamp): Long =
     ts.getTime * 1000L + ((ts.getNanos.toLong % 1000000L) / 1000L)
@@ -154,38 +163,39 @@ object RefreshSqlLogCatalog {
       exportTicket: Option[QueryLogExport.FlushTicket]
   ): Unit = {
     if (rows.isEmpty) return
-    val db = openDb(spark)
-    db.withBatch { batch =>
-      rows.zipWithIndex.foreach { case (row, index) =>
-        val key = encodeKey(
-          row.refreshId,
-          tsToMicros(row.profileTimestamp),
-          row.stmtOrder,
-          row.attemptIdx,
-          row.category
-        )
-        val value = encodeValue(row)
-        OpenIvmRocksDBBatchOps.put(db, batch, CfName, key, value)
-        exportTicket.foreach { ticket =>
-          val invocation = ticket.invocation
-          val exportKey = RocksDBCodec.compositeKey(
-            Seq(
-              RocksDBCodec.utf8(invocation.applicationId),
-              RocksDBCodec.utf8(invocation.requestId),
-              RocksDBCodec.encodeLongBE(invocation.ordinal.toLong),
-              RocksDBCodec.encodeLongBE(ticket.firstRecord.toLong + index)
+    withStore(spark) { db =>
+      db.withBatch { batch =>
+        rows.zipWithIndex.foreach { case (row, index) =>
+          val key = encodeKey(
+            row.refreshId,
+            tsToMicros(row.profileTimestamp),
+            row.stmtOrder,
+            row.attemptIdx,
+            row.category
+          )
+          val value = encodeValue(row)
+          OpenIvmRocksDBBatchOps.put(db, batch, CfName, key, value)
+          exportTicket.foreach { ticket =>
+            val invocation = ticket.invocation
+            val exportKey = RocksDBCodec.compositeKey(
+              Seq(
+                RocksDBCodec.utf8(invocation.applicationId),
+                RocksDBCodec.utf8(invocation.requestId),
+                RocksDBCodec.encodeLongBE(invocation.ordinal.toLong),
+                RocksDBCodec.encodeLongBE(ticket.firstRecord.toLong + index)
+              )
             )
-          )
-          // Self-contained rows, rather than pointers to legacy timestamp keys:
-          // e.g. EXPLAIN and its SQL can share a millisecond/order/attempt.
-          // The export ordinal preserves both without changing the SHOW schema.
-          OpenIvmRocksDBBatchOps.put(
-            db,
-            batch,
-            ExportCfName,
-            exportKey,
-            RocksDBCodec.compositeKey(Seq(key, value))
-          )
+            // Self-contained rows, rather than pointers to legacy timestamp keys:
+            // e.g. EXPLAIN and its SQL can share a millisecond/order/attempt.
+            // The export ordinal preserves both without changing the SHOW schema.
+            OpenIvmRocksDBBatchOps.put(
+              db,
+              batch,
+              ExportCfName,
+              exportKey,
+              RocksDBCodec.compositeKey(Seq(key, value))
+            )
+          }
         }
       }
     }
@@ -223,42 +233,35 @@ object RefreshSqlLogCatalog {
       maxRows: Int,
       maxBytes: Long
   ): Vector[ExportRow] = {
-    val it    = openDb(spark).prefixScan(ExportCfName, exportPrefix(applicationId, requestId))
     val out   = scala.collection.mutable.ArrayBuffer.empty[ExportRow]
     var bytes = 0L
-    try {
-      while (it.hasNext) {
-        if (out.size >= maxRows) throw QueryLogExport.SnapshotLimit
-        val (key, value) = it.next()
-        val keyParts     = RocksDBCodec.splitComposite(key, maxParts = 4)
-        val valueParts   = RocksDBCodec.splitComposite(value, maxParts = 2)
-        require(keyParts.length == 4 && valueParts.length == 2, "Malformed query-log export index row")
-        val row = decodeRow(valueParts(0), valueParts(1))
-        bytes += QueryLogExport.rowBytes(row)
-        if (bytes > maxBytes) throw QueryLogExport.SnapshotLimit
-        out += ExportRow(
-          RocksDBCodec.decodeLongBE(keyParts(2)).toInt,
-          RocksDBCodec.decodeLongBE(keyParts(3)).toInt,
-          row
-        )
-      }
-      out.toVector
-    } finally {
-      it match {
-        case closeable: AutoCloseable => closeable.close()
-        case _                        => ()
-      }
+    // Capture already bounds each request's rows, so its committed rows are read whole.
+    committedRows(spark, ExportCfName, exportPrefix(applicationId, requestId)).foreach { case (key, value) =>
+      if (out.size >= maxRows) throw QueryLogExport.SnapshotLimit
+      val keyParts   = RocksDBCodec.splitComposite(key, maxParts = 4)
+      val valueParts = RocksDBCodec.splitComposite(value, maxParts = 2)
+      require(keyParts.length == 4 && valueParts.length == 2, "Malformed query-log export index row")
+      val row = decodeRow(valueParts(0), valueParts(1))
+      bytes += QueryLogExport.rowBytes(row)
+      if (bytes > maxBytes) throw QueryLogExport.SnapshotLimit
+      out += ExportRow(
+        RocksDBCodec.decodeLongBE(keyParts(2)).toInt,
+        RocksDBCodec.decodeLongBE(keyParts(3)).toInt,
+        row
+      )
     }
+    out.toVector
   }
 
   private[common] def removeExport(spark: SparkSession, applicationId: String, requestId: String): Unit = {
-    val db     = openDb(spark)
     val prefix = exportPrefix(applicationId, requestId)
     // The exact component prefix ends in 00 00; incrementing its final byte
     // gives the exclusive upper bound without touching neighboring requests.
     val end = prefix.clone()
     end(end.length - 1) = 1.toByte
-    db.withBatch { batch => OpenIvmRocksDBBatchOps.deleteRange(db, batch, ExportCfName, prefix, end) }
+    withStore(spark) { db =>
+      db.withBatch { batch => OpenIvmRocksDBBatchOps.deleteRange(db, batch, ExportCfName, prefix, end) }
+    }
     ()
   }
 
@@ -267,24 +270,12 @@ object RefreshSqlLogCatalog {
     * exporter can write `.sql` files in execution order.
     */
   def scanAll(spark: SparkSession): Seq[RefreshSqlLogRow] = {
-    val db  = openDb(spark)
-    val it  = db.prefixScan(CfName, Array.emptyByteArray)
     val out = scala.collection.mutable.LinkedHashMap.empty[(Long, String, Int, Int, String), RefreshSqlLogRow]
-    try {
-      while (it.hasNext) {
-        val (key, value) = it.next()
-        val row          = decodeRow(key, value)
-        // A replay of a legacy key may coexist with its category-qualified replacement.
-        // The legacy key sorts first, so the replacement wins without duplicating SHOW rows.
-        out.update((tsToMicros(row.profileTimestamp), row.refreshId, row.stmtOrder, row.attemptIdx, row.category), row)
-      }
-    } finally {
-      it match {
-        case c: AutoCloseable =>
-          try c.close()
-          catch { case _: Throwable => () }
-        case _ => ()
-      }
+    committedRows(spark, CfName, Array.emptyByteArray).foreach { case (key, value) =>
+      val row = decodeRow(key, value)
+      // A replay of a legacy key may coexist with its category-qualified replacement.
+      // The legacy key sorts first, so the replacement wins without duplicating SHOW rows.
+      out.update((tsToMicros(row.profileTimestamp), row.refreshId, row.stmtOrder, row.attemptIdx, row.category), row)
     }
     // Composite-key ordering already gives us (ts, refresh, stmt, attempt) order.
     // Sort defensively to make the contract explicit; cheap (≤ thousands of rows).
@@ -295,16 +286,17 @@ object RefreshSqlLogCatalog {
 
   /** Test helper — purge every row in the column family. */
   def removeAll(spark: SparkSession): Unit = {
-    val db = openDb(spark)
-    db.withBatch { batch =>
-      ColumnFamilies.foreach { columnFamily =>
-        OpenIvmRocksDBBatchOps.deleteRange(
-          db,
-          batch,
-          columnFamily,
-          Array.emptyByteArray,
-          Array.fill(128)(0xff.toByte)
-        )
+    withStore(spark) { db =>
+      db.withBatch { batch =>
+        ColumnFamilies.foreach { columnFamily =>
+          OpenIvmRocksDBBatchOps.deleteRange(
+            db,
+            batch,
+            columnFamily,
+            Array.emptyByteArray,
+            Array.fill(128)(0xff.toByte)
+          )
+        }
       }
     }
     ()

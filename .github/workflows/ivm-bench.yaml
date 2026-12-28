@@ -3,7 +3,6 @@ name: ivm-bench
 run-name: >-
   ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == 'openivm/openivm-spark' &&
   github.event.pull_request.base.ref == 'main' && !github.event.pull_request.draft && github.event.action != 'closed' &&
-  (github.event.action != 'edited' || github.event.changes.base.ref.from != '') &&
   format('ivm-bench: measuring {0}', github.event.pull_request.title) ||
   github.event_name == 'pull_request' && 'ivm-bench: PR event, not measured' || github.workflow }}
 
@@ -11,22 +10,21 @@ run-name: >-
 # Only the measure job uses the benchmark runner pool; credentials reach only the stage that needs them.
 
 on:
-  # No base-branch filter: a retarget away from main must still reach the PR's group to cancel its measurement.
+  # Not `edited`: a title or body edit would start a newer, all-skipped suite for the same head, and Work IQ resumes
+  # only the latest suite per workflow. A measurement stops itself within two minutes of a retarget away from main.
   pull_request:
-    types: [opened, reopened, synchronize, ready_for_review, converted_to_draft, edited, closed]
+    types: [opened, reopened, synchronize, ready_for_review, converted_to_draft, closed]
   schedule:
     - cron: '43 2 * * *'
   workflow_dispatch: # Retention only, on main.
 
 concurrency:
-  # A title or body edit gets its own group, so it neither runs nor cancels an active measurement.
-  # A rerun gets its own group too and cancels nothing: only a fresh PR event may supersede a measurement.
+  # A rerun gets its own group and cancels nothing: only a fresh PR event may supersede a measurement.
   # Every measurement, reruns included, re-checks the live PR every two minutes and stops once it is no longer current.
-  # Closing, draft conversion, a retarget or a new head joins the PR's group and cancels it.
+  # Closing, draft conversion or a new head joins the PR's group and cancels it.
   group: >-
     ${{ github.run_attempt != '1' && format('ivm-bench-rerun-{0}', github.run_id) ||
-    format('ivm-bench-{0}', github.event.action == 'edited' && !github.event.changes.base.ref.from && github.run_id ||
-    github.event.pull_request.number || github.ref) }}
+    format('ivm-bench-{0}', github.event.pull_request.number || github.ref) }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' && github.run_attempt == '1' }}
 
 permissions: {}
@@ -41,12 +39,11 @@ jobs:
     if: >-
       github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == 'openivm/openivm-spark' &&
       github.repository == 'openivm/openivm-spark' && github.event.pull_request.base.ref == 'main' &&
-      !github.event.pull_request.draft && github.event.action != 'closed' &&
-      (github.event.action != 'edited' || github.event.changes.base.ref.from != '')
+      !github.event.pull_request.draft && github.event.action != 'closed'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     container: &devcontainer
-      image: ghcr.io/openivm/openivm-spark-devcontainer:f972572d846746a320f8e3deb2a3449a0f1c0f85684e60da0c30ec6a6dd68171
+      image: ghcr.io/openivm/openivm-spark-devcontainer:a86b45cb05abfb872c178f428e5350b9c18940e74b4f67d7e8314d72d2446895
       options: --user root
     permissions: &read-state
       actions: read
@@ -77,7 +74,7 @@ jobs:
     runs-on: [self-hosted, openivm-spark-azure]
     timeout-minutes: 720
     container:
-      image: ghcr.io/openivm/openivm-spark-devcontainer:f972572d846746a320f8e3deb2a3449a0f1c0f85684e60da0c30ec6a6dd68171
+      image: ghcr.io/openivm/openivm-spark-devcontainer:a86b45cb05abfb872c178f428e5350b9c18940e74b4f67d7e8314d72d2446895
     permissions: *read-state
     env:
       IVM_BENCH_MAIN_SHA: ${{ needs.resolve.outputs.main }}
@@ -113,7 +110,10 @@ jobs:
           retention-days: 7
       - name: Release this attempt's containers, volumes and mutable state
         # The comparison output exists only once this attempt was admitted; a busy attempt owns nothing to release.
+        # A cancelled measure step's controller keeps running in the job container: cleanup stops this attempt's own
+        # harness, then waits for that controller to release the engine.
         if: always() && steps.measure.outputs.comparison != ''
+        timeout-minutes: 40
         run: npx --no-install nx run ivm-bench:cleanup
 
   report:
@@ -244,7 +244,6 @@ jobs:
     name: >-
       ${{ github.event_name == 'pull_request' && github.event.pull_request.base.ref == 'main' &&
       github.event.action != 'closed' &&
-      (github.event.action != 'edited' || github.event.changes.base.ref.from != '') &&
       needs.resolve.outputs.eligible != 'false' && needs.measure.outputs.eligible != 'false' &&
       needs.snapshot.outputs.eligible != 'false' && needs.images.outputs.eligible != 'false' &&
       'ivm-bench report delivery' || 'ivm-bench report delivery (not measured)' }}
@@ -254,7 +253,6 @@ jobs:
       always() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == 'openivm/openivm-spark' &&
       github.repository == 'openivm/openivm-spark' && github.event.pull_request.base.ref == 'main' &&
       !github.event.pull_request.draft && github.event.action != 'closed' &&
-      (github.event.action != 'edited' || github.event.changes.base.ref.from != '') &&
       needs.resolve.outputs.eligible != 'false' && needs.measure.outputs.eligible != 'false' &&
       needs.snapshot.outputs.eligible != 'false' && needs.images.outputs.eligible != 'false'
     needs: [resolve, measure, report, snapshot, render, images]

@@ -14,6 +14,7 @@ import org.apache.spark.sql.catalyst.expressions.{
   Exists,
   ExprId,
   Expression,
+  InSubquery,
   Literal,
   NamedExpression,
   Not,
@@ -93,13 +94,14 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
       changed: Set[String],
       unlocked: => Seq[BoundedLeftJoinFact],
       readChanges: String => DataFrame,
-      onGroupedLookup: () => Unit
+      onGroupedLookup: () => Unit,
+      bind: LogicalPlan => LogicalPlan
   ): Either[String, (DataFrame, DataFrame)] = try {
     // Every occurrence of a changed input must determine the output key.
     // A fixed lookup can supply payload without coarsening that key.
     if (SparkTimeTravelSql.hasSnapshotPin(querySql)) return Left("snapshot_pin")
     val sourceOf = WindowRefreshSources.resolve(spark, sources).getOrElse(return Left("ambiguous_source_names"))
-    val root     = InlineCTE(alwaysInline = true)(spark.sql(querySql).queryExecution.analyzed)
+    val root     = InlineCTE(alwaysInline = true)(bind(spark.sql(querySql).queryExecution.analyzed))
     analyzePlan(root, sourceOf, changed.toSeq, projectionGroup = true).flatMap { plan =>
       if (plan.arms.map(_.source).toSet != changed) Left("ambiguous_source_key")
       else {
@@ -131,16 +133,22 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
     }
   } catch { case NonFatal(e) => Left(s"analysis_failed:${e.getClass.getSimpleName}") }
 
-  def decorrelateLookup(query: LogicalPlan): LogicalPlan = {
-    val hasNotExists = query.exists {
-      case filter: Filter =>
-        filter.condition.exists {
-          case Not(_: Exists) => true
-          case _              => false
-        }
+  def decorrelateLookup(query: LogicalPlan): LogicalPlan = decorrelateLookup(query, membership = false)
+
+  def decorrelateLookup(query: LogicalPlan, membership: Boolean): LogicalPlan = {
+    // An IN subquery a filter reads is the equality semi join it rewrites to. NOT IN, or IN in a projection, rewrites to
+    // a null-aware join, which a refresh that traces membership refuses.
+    val hasLookup = query.exists {
+      case n @ (_: Project | _: Filter) =>
+        n.expressions.exists(_.exists {
+          case Not(_: Exists) if n.isInstanceOf[Filter] => true
+          case _: Exists if membership                  => true
+          case _: InSubquery if membership              => true
+          case _                                        => false
+        })
       case _ => false
     }
-    if (hasNotExists) RewritePredicateSubquery(PullupCorrelatedPredicates(query)) else query
+    if (hasLookup) RewritePredicateSubquery(PullupCorrelatedPredicates(query)) else query
   }
 
   def antiJoinEquality(join: Join): Option[(Expression, Expression)] =
@@ -162,9 +170,10 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
       querySql: String,
       sources: Seq[String],
       keyName: String,
-      compactCdfSource: Option[String] = None
+      compactCdfSource: Option[String] = None,
+      bind: LogicalPlan => LogicalPlan = identity
   ): Option[DataFrame] = try {
-    val query   = InlineCTE(alwaysInline = true)(spark.sql(querySql).queryExecution.analyzed)
+    val query   = InlineCTE(alwaysInline = true)(bind(spark.sql(querySql).queryExecution.analyzed))
     val resolve = spark.sessionState.analyzer.resolver
     val keys    = query.output.filter(a => resolve(a.name, keyName))
     if (
@@ -319,10 +328,11 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
       sources: Seq[String],
       changedSources: Set[String],
       keys: Seq[String],
-      lockedLookups: Set[String] = Set.empty
+      lockedLookups: Set[String] = Set.empty,
+      bind: LogicalPlan => LogicalPlan = identity
   ): Option[DataFrame] = try {
     val sourceOf = WindowRefreshSources.resolve(spark, sources).getOrElse(return None)
-    val root     = InlineCTE(alwaysInline = true)(spark.sql(querySql).queryExecution.analyzed)
+    val root     = InlineCTE(alwaysInline = true)(bind(spark.sql(querySql).queryExecution.analyzed))
     val resolver = spark.sessionState.conf.resolver
     if (
       keys.isEmpty || MvDeterminism.varyingExpressions(root).nonEmpty ||
@@ -805,11 +815,16 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
     s"SELECT ${hint}openivm_r.* FROM $relation openivm_r LEFT SEMI JOIN ${quote(keysView)} openivm_k ON $on"
   }
 
-  /** Whether every column can be compared by its exact value; keys must not need raw-bit grouping. */
+  /** Only the compiler's left-join owner can select a floating equality class. */
   def comparable(schema: StructType, keys: Seq[String]): Boolean = {
     val resolver = (a: String, b: String) => a.equalsIgnoreCase(b)
     schema.fields.forall(f => CdfNetChangeGrouping.supports(f.dataType)) &&
-    keys.forall(k => schema.fields.exists(f => resolver(f.name, k) && CdfNetChangeGrouping.lossless(f.dataType)))
+    keys.forall(k =>
+      schema.fields.exists(f =>
+        resolver(f.name, k) && (CdfNetChangeGrouping.lossless(f.dataType) ||
+          (keys.size == 1 && LeftJoinAffectedKeys.floatingOwner(f.name, f.dataType)))
+      )
+    )
   }
 
   /** Keys whose recomputed rows differ, as a multiset with exact floating-point bits, from the stored rows. */
@@ -820,8 +835,11 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
     val cols   = fields.map(f => col(quote(f.name)))
     val signed =
       recomputed.select(cols :+ lit(1L).as(sign): _*).unionByName(stored.select(cols :+ lit(-1L).as(sign): _*))
-    val keyCols   = keys.map(k => col(quote(k)))
-    val valueCols = fields.filterNot(f => keys.exists(_.equalsIgnoreCase(f.name))).map(CdfNetChangeGrouping.key)
+    val keyCols = keys.map(k => col(quote(k)))
+    // Keep the raw bits as well as the SQL key until equal row copies have cancelled.
+    val valueCols = fields
+      .filterNot(f => CdfNetChangeGrouping.lossless(f.dataType) && keys.exists(_.equalsIgnoreCase(f.name)))
+      .map(CdfNetChangeGrouping.key)
     signed
       .groupBy(keyCols ++ valueCols: _*)
       .agg(sum(col(sign)).as(net))
@@ -933,16 +951,7 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
         affected,
         keys.columns.toSeq
       ) + retained
-      // With deletion vectors Delta re-tests the null-safe ON condition
-      // on null-padded outer rows. An unmatched all-NULL delete marker
-      // can then appear matched and fail its insert-clause check.
-      val overrides =
-        if (keys.schema.forall(_.nullable))
-          Map("spark.databricks.delta.merge.deletionVectors.persistent" -> "false")
-        else Map.empty[String, String]
-      MvCommandHelper.withSessionConf(spark, overrides) {
-        spark.sql(merge).collect()
-      }
+      spark.sql(merge).collect()
     } finally {
       spark.catalog.dropTempView(current)
       spark.catalog.dropTempView(affected)
@@ -967,6 +976,8 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
     val keyCols   = keys.indices.map(i => quote(s"openivm_replace_key_$i"))
     val keyTypes  = keys.map(k => keySchema(k).dataType.sql)
     val deleteCol = quote("openivm_replace_delete")
+    // An absent all-NULL marker would match Delta's NULL-padded row but not qualify for insertion.
+    def allNull(alias: String) = keys.map(k => s"$alias.${quote(k)} IS NULL").mkString(" AND ")
     s"""|MERGE INTO $targetRef AS v
         |USING (
         |  SELECT ${columns.map(c => s"openivm_new.$c").mkString(", ")},
@@ -979,7 +990,8 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
          .mkString(", ")},
         |         ${keys.zip(keyCols).map { case (k, c) => s"${quote(k)} AS $c" }.mkString(", ")},
         |         true AS $deleteCol
-        |  FROM ${quote(changedView)}
+        |  FROM ${quote(changedView)} openivm_changed
+        |  WHERE NOT (${allNull("openivm_changed")}) OR EXISTS (SELECT 1 FROM $targetRef AS v WHERE ${allNull("v")})
         |) AS d
         |ON d.$deleteCol AND ${keys.zip(keyCols).map { case (k, c) => s"v.${quote(k)} <=> d.$c" }.mkString(" AND ")}
         |WHEN MATCHED THEN DELETE
@@ -992,6 +1004,14 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
     val rows = keysDf.limit(maxRows + 1).collect()
     if (rows.length > maxRows) return None
     val types = keys.map(k => keysDf.schema(k).dataType)
+    // A text key collected through a Java string has lost any bytes that aren't valid UTF-8, and Delta's statistics
+    // can misplace a non-ASCII one when the predicate picks files: such keys keep the caller's join (#562).
+    val nonAscii = rows.exists { row =>
+      keys.indices.exists { i =>
+        types(i) == org.apache.spark.sql.types.StringType && !row.isNullAt(i) && row.getString(i).exists(_ >= 0x80)
+      }
+    }
+    if (nonAscii) return None
     val terms = rows.toSeq
       .map { row =>
         keys.indices

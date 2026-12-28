@@ -146,7 +146,7 @@ private[commands] object CalendarKeyed extends PredicateHelper {
   }
 
   def groupProjectionEnabled(spark: SparkSession): Boolean =
-    spark.sparkContext.getConf.getBoolean("spark.openivm.refresh.groupProjectionAffectedKeys.enabled", false)
+    spark.sparkContext.getConf.getBoolean("spark.openivm.refresh.groupProjectionAffectedKeys.enabled", true)
 
   // Lookups after a grouped fact may multiply rows. Trace every lookup back
   // to the preserved group, then replace the entire group including duplicates.
@@ -489,8 +489,13 @@ private[commands] object CalendarKeyed extends PredicateHelper {
     require(projected.forall(c => !keys.columns.exists(_.equalsIgnoreCase(c._1))))
     // The label may affect scores and ranking, never partition identity.
     flag.foreach(f => require(keys.columns.forall(f.stable)))
-    Keyed(frozen, timeZone, today, boundaries, projected, grid, flag, ordinal, extrema)
+    Keyed(frozen, timeZone, today, boundaries, projected, grid, flag, ordinal, extrema, keys.columns.toSeq)
   }.toOption
+
+  def projectsClock(plan: Plan): Boolean = plan match {
+    case p: Keyed => p.projected.nonEmpty
+    case _        => false
+  }
 
   def dateLookups(plan: Plan): Boolean = plan match {
     case p: Keyed => p.dateLookups
@@ -506,7 +511,8 @@ private[commands] object CalendarKeyed extends PredicateHelper {
       grid: Option[CalendarDomain],
       flag: Option[DayFlag],
       ordinal: Option[OrdinalSuffix],
-      extrema: Option[ClockComparison.Proof]
+      extrema: Option[ClockComparison.Proof],
+      ownerKeys: Seq[String]
   ) extends Plan {
     override val byteExactOrder: Boolean = ordinal.exists(_.order.exists(k => frozen.schema(k).dataType == StringType))
     private val numberedHistory          = orderedRows(frozen) || historyJoin(frozen)
@@ -540,9 +546,11 @@ private[commands] object CalendarKeyed extends PredicateHelper {
         extrema.isEmpty && projected.isEmpty && !flag.exists(_.perRefresh) &&
         ((boundaries.isEmpty && flag.isEmpty) || day(previous) == today)
 
+    override def byteExactOwnerProbes: Boolean      = ranked && projected.nonEmpty
     override def beforeImagePlans: Seq[LogicalPlan] = grid.toSeq.map(_.bounds)
 
     def changes(input: Inputs): Option[Update] = {
+      if (input.reconcileOwners) return Some(input.reconcile(this, ownerKeys, projected))
       val spark     = input.spark
       val sources   = input.meta.sourceTables
       val sourceOf  = WindowRefreshSources.resolve(spark, sources).get

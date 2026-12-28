@@ -271,7 +271,8 @@ class CompactCdfWriteSpec extends IvmParitySpecBase("compact-cdf-write") with Cd
     sql("INSERT INTO recent VALUES (1,1,'west'), (1,2,'east'), (NULL,2,'west')")
     sql("INSERT INTO terminal VALUES (1,2,'west'),(2,1,'north'),(NULL,2,'east')")
     def ranked(table: String): String =
-      s"(SELECT * FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY k ORDER BY t DESC) rn FROM $table) WHERE rn=1)"
+      s"(SELECT * FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY k ORDER BY t DESC, region) rn FROM $table) " +
+        "WHERE rn=1)"
     val pair = s"""SELECT COALESCE(a.k,b.k) k, COALESCE(a.region,b.region) region, a.t ta, b.t tb
       |FROM ${ranked("recent")} a FULL OUTER JOIN ${ranked("terminal")} b ON a.k=b.k""".stripMargin
     def planned(q: String): Option[Int] = {

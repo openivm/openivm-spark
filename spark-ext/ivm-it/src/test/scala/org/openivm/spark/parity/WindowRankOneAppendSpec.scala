@@ -35,7 +35,7 @@ class WindowRankOneAppendSpec extends IvmParitySpecBase("window-rank-one-append"
         |  FROM keyed
         |)
         |SELECT observation_id, part, seq, off, notification, payload FROM ranked WHERE rn = 1""".stripMargin
-    sql(s"CREATE MATERIALIZED VIEW wapp_mv REFRESH POLICY INCREMENTAL STRICT AS $query")
+    sql(s"CREATE MATERIALIZED VIEW wapp_mv REFRESH POLICY INCREMENTAL AS $query")
     sql("""INSERT INTO wapp_events VALUES
           |('a', NULL, 5, 1, 'a-loser', 'loses on null part'), ('b', '1', 2, 1, 'b-new', 'winner'),
           |('b', '1', 2, 1, 'b-new', 'winner'), (NULL, '1', 1, 1, 'null-new', 'wins on seq')""".stripMargin)

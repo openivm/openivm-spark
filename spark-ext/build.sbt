@@ -92,24 +92,22 @@ lazy val ivmExtension = (project in file("ivm-extension"))
     )
   )
   .settings(
-    // Bake the DuckDB CLI + OpenIVM extension into the assembly JAR.
+    // Bake the DuckDB CLI, the OpenIVM extension and the C++ runtime they load
+    // (libstdc++ and libgcc_s) into the assembly JAR. Without the runtime, hosts with an
+    // older or no libstdc++ (Fabric runtimes) cannot start the compiler.
     Compile / resourceGenerators += Def.task {
       sys.env.get("OPENIVM_NATIVE_DIR").filter(_.nonEmpty) match {
         case None => Seq.empty[File]
         case Some(dir) =>
           val outDir = (Compile / resourceManaged).value / "openivm-native"
           IO.createDirectory(outDir)
-          val libraries        = Seq("libstdc++.so.6", "libgcc_s.so.1")
-          val bundledLibraries = libraries.filter(name => (file(dir) / name).exists())
-          if (bundledLibraries.nonEmpty && bundledLibraries.size != libraries.size)
-            sys.error("OPENIVM_NATIVE_DIR must provide both libstdc++.so.6 and libgcc_s.so.1")
-          (Seq("duckdb", "openivm.duckdb_extension") ++ bundledLibraries).flatMap { name =>
+          Seq("duckdb", "openivm.duckdb_extension", "libstdc++.so.6", "libgcc_s.so.1").map { name =>
             val src = file(dir) / name
             if (!src.exists())
-              sys.error(s"OPENIVM_NATIVE_DIR set but missing native binary: $src")
+              sys.error(s"OPENIVM_NATIVE_DIR set but missing native file: $src; rebuild the devcontainer image")
             val dst = outDir / name
             IO.copyFile(src, dst, preserveLastModified = true)
-            Seq(dst)
+            dst
           }
       }
     }.taskValue

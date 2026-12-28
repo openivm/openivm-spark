@@ -4,39 +4,20 @@ import org.openivm.spark.parity.base.IvmParitySpecBase
 
 /** 1:1 ScalaTest port of openivm's `test/sql/semi_anti_join.test`.
   *
-  * This spec lives alongside `SemiAntiSpec.scala` which exercises a
-  * curated, parallel set of 11 SEMI/ANTI shapes against the same FULL_REFRESH
-  * fallback path.  Where `SemiAntiSpec` is hand-crafted from first principles,
-  * this spec is a structural mirror of the openivm-side `.test` file: every
-  * `CREATE MATERIALIZED VIEW`, every batched DML run, and every `EXCEPT ALL`
-  * cross-check in the openivm source has a corresponding `describe(...) {
-  * it(...) { ... } }` block here, using the exact data the openivm test uses.
+  * This spec lives alongside `SemiAntiSpec.scala`, a curated, parallel set of
+  * 11 SEMI/ANTI shapes.  Where `SemiAntiSpec` is hand-crafted from first
+  * principles, this spec is a structural mirror of the openivm-side `.test`
+  * file: every `CREATE MATERIALIZED VIEW`, every batched DML run, and every
+  * `EXCEPT ALL` cross-check in the openivm source has a corresponding
+  * `describe(...) { it(...) { ... } }` block here, using the exact data the
+  * openivm test uses.
   *
-  * == Why FULL_REFRESH everywhere on the current pin? ==
-  *
-  * openivm's aux-state SEMI/ANTI path (`SEMI_ANTI_RECOMPUTE = 9` in the
-  * `RefreshType` enum) is implemented for the DuckDB runtime in
-  * `openivm/src/upsert/refresh_compiler_aux.cpp::CompileSemiAntiRecompute`.
-  * It requires three pieces that openivm-spark does not (yet) emit on the
-  * current `OPENIVM_COMMIT` pin:
-  *
-  *   1. `RefreshMetadata::SemiAntiAuxMeta` populated at CREATE time and
-  *      persisted to the Spark MV catalog (the bridge runs openivm in
-  *      `compile_only=true`; aux-meta is not threaded through).
-  *   2. A per-MV `<view>_aux(left_cols…, _match_count, _left_count)` Delta
-  *      table boot-strapped from the initial snapshot.
-  *   3. DuckDB-specific physical SQL in the refresh program
-  *      (`generate_series`, `rowid`, `MERGE INTO _aux USING <delta>`) rewritten
-  *      for Delta MERGE / `LATERAL VIEW explode(sequence(...))`.
-  *
-  * Because none of the above is wired through `SparkRefreshRewriter` yet,
-  * `CreateMaterializedViewCommand` demotes every SEMI/ANTI/EXISTS/NOT IN view
-  * to `RefreshTypeCode.FullRefresh` (3) — the refresh handler then
-  * `INSERT OVERWRITE`s the MV from the original user SQL, which is always
-  * correct by construction.  See `SemiAntiSpec.scala`'s scaladoc for the full
-  * write-up.  This spec deliberately does **not** assert specific
-  * `RefreshType` codes; it only asserts that the MV
-  * is bag-equivalent to the re-evaluated view body after each refresh.
+  * CREATE writes each semi- or anti-join it can maintain as a join to the
+  * distinct keys of its subquery (see `SemiAntiStrictScenarios`), and keeps the
+  * others as written, such as the non-equality semi-join of (1), which refresh
+  * in full.  This spec deliberately does **not** assert specific `RefreshType`
+  * codes; it only asserts that the MV is bag-equivalent to the re-evaluated
+  * view body after each refresh.
   *
   * == DuckDB → Spark dialect translation ==
   *
@@ -59,9 +40,8 @@ import org.openivm.spark.parity.base.IvmParitySpecBase
   *   The openivm source has two probe queries that inspect
   *   `openivm_views.semi_anti_aux_meta_json` to assert which views were
   *   classified as aux-state SEMI/ANTI.  Those rows live inside the embedded
-  *   DuckDB metadata DB on the openivm side and are not exposed to Spark; the
-  *   Spark-side classification is FULL_REFRESH for all 11 views anyway, so
-  *   the assertions are vacuous on this pin and are omitted.
+  *   DuckDB metadata DB on the openivm side and are not exposed to Spark, so
+  *   the assertions are omitted.
   */
 abstract class SemiAntiJoinScenarios extends IvmParitySpecBase("semi-anti-join") {
   self: org.openivm.spark.parity.base.IvmParityMode =>
@@ -115,8 +95,7 @@ abstract class SemiAntiJoinScenarios extends IvmParitySpecBase("semi-anti-join")
   // ── (2) ANTI JOIN under GROUP BY ─────────────────────────────────────────
   // Mirrors openivm lines 102-159.  Aggregate over the ANTI-join survival
   // set with batched DML (right INSERT, right DELETE, left UPDATE, left
-  // INSERTs).  ANTI JOIN under GROUP BY currently uses FULL_REFRESH rather
-  // than aux-state SEMI/ANTI in openivm too.
+  // INSERTs).
 
   describe("(2) ANTI JOIN under GROUP BY — batched DML including UPDATE") {
     it("aggregate over ANTI-join survival set tracks INSERTs/DELETEs/UPDATEs") {
@@ -296,8 +275,8 @@ abstract class SemiAntiJoinScenarios extends IvmParitySpecBase("semi-anti-join")
   // Mirrors openivm lines 472-615.  Aggregates and UNION ALL are outside the
   // simple aux-state shape; openivm itself takes the fallback path for both
   // views.  The skipped openivm-internal probe (`SELECT … FROM openivm_views
-  // WHERE … semi_anti_aux_meta_json IS NOT NULL` → expects 0) is not relevant
-  // here because the Spark side already takes the FULL_REFRESH path.
+  // WHERE … semi_anti_aux_meta_json IS NOT NULL` → expects 0) reads openivm's
+  // own metadata, which Spark doesn't keep.
 
   describe("(7) EXISTS combined with GROUP BY and UNION ALL — non-aux-state fallback paths") {
     it("aggregate over NOT EXISTS and UNION ALL of EXISTS+NOT EXISTS stay correct") {

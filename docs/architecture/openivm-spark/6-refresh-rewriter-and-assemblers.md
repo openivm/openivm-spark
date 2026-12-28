@@ -436,6 +436,12 @@ AND v.c2 IS NOT DISTINCT FROM d.c2
 WHEN MATCHED THEN DELETE
 ```
 
+The rewriter nets the change rows in a temporary view first, at the types the
+view's table stores for its `DECIMAL` and floating-point columns. A change row
+then matches the stored copy it replaces however the Spark line widens a
+`DECIMAL` comparison, also in a view whose table stores a type from before its
+products and quotients took Spark's types (#353).
+
 **Input template: window partition delete**
 
 ```sql
@@ -465,6 +471,133 @@ Delta Lake rejects several forms of `DELETE` with subqueries. The delete
 assembler preserves semantics by converting those deletes into `MERGE ... WHEN MATCHED THEN DELETE` statements.
 For OR-joined window partition predicates, it emits one merge per top-level
 `IN (SELECT ...)` clause.
+
+A projection refresh never publishes such a delete on its own. Refresh runs a
+delete-only merge and the insert into the same table that follows it as one
+`MERGE` over the pre-apply table, so readers see the view before or after the
+refresh, never between (#331). The bag program uses
+`SparkRefreshRewriter.fuseSimpleProjectionApply`. Every other pair, including
+the outer-join key replacement, uses `SparkRefreshRewriter.fuseKeyedReplacement`.
+Delete markers carry the keys the delete's `ON` clause reads, and insert rows
+never match. A pair whose insert reads the live target keeps both statements;
+one that reads it only at a pinned version still fuses, as the snapshot program
+of a `FULL OUTER JOIN` of a view with a table does.
+Each stored row matches one marker at most: with the change data feed on, Delta
+accepts several matches for an unconditional delete and drops duplicate deletes
+by row indexes that an inserted row can share with a copied one. The markers are
+distinct, so an `ON` clause that equates each key with a column matches a row
+once. Any other clause, such as a `FULL OUTER JOIN`'s two keys, takes its
+markers from the stored rows the delete removes, read at the table's version
+before the refresh. The delete clause is conditional, so Delta refuses, before
+writing, a `MERGE` that still matches a row twice, and that refresh runs its
+delete and its insert as two statements.
+
+An `AGGREGATE_GROUP` or `AGGREGATE_HAVING` refresh that recomputes its affected
+groups publishes one `MERGE` as well (#331). The recompute program's delete and
+upsert become `SparkRefreshRewriter.atomicGroupApply`, which updates kept groups
+in place once Spark proves the recomputed rows unique on the group keys. The
+snapshot program a consumed aggregate compiles to, a delete-only merge and an
+insert from `openivm_new_<view>`, uses `fuseKeyedReplacement`. Refresh chooses
+these refresh types; neither helper reads them.
+
+A `SIMPLE_AGGREGATE` refresh publishes its one row in one `MERGE` too (#338).
+`SparkRefreshRewriter.fuseWholeReplacement` turns the `MIN`/`MAX` recompute, an
+unconditional delete and an insert from the sources, into a `MERGE` that matches
+no row, deleting every stored row and inserting the recomputed ones.
+`SparkRefreshRewriter.fuseUpdates` folds the `AVG` program's consecutive
+`UPDATE`s, running sums and then the average derived from them, into the same
+replacement: its source applies each `SET` list to the rows the previous one
+left. Refresh keeps the separate updates unless every `SET` list reads the
+table only through its columns and every level keeps the table's column types,
+because an `UPDATE` casts the value the next one reads. A level casts each
+`DECIMAL` value it sets to its column's type the same way, failing on overflow
+with `DecimalSumOverflow.Marker`, so a widened sum keeps one `MERGE`. The floating-point
+repair a `FLOAT` or `DOUBLE` sum runs between those updates (`FloatingRepair`:
+a view of the recomputed row, a `MERGE ... ON true` and a `DROP VIEW`) becomes a
+level too, which takes the recomputed values when the repair returns a row. Its
+scope reads the view delta instead of the target, which refresh proves. An
+`UPDATE` after the repair no longer derives the columns the repair recomputed.
+
+`SparkRefreshRewriter.nativeStatistics` rewrites the repair's recompute, and the
+initial load, so a standard deviation or variance is Spark's `stddev_samp`,
+`stddev_pop`, `var_samp` or `var_pop` of the argument whose count, sum and sum of
+squares OpenIVM's textbook formula reads, added to the same aggregate. That
+formula differs from Spark's result in the last digits for some inputs (#341).
+
+`ExactDecimalAverage` does the same for `AVG` over a `DECIMAL` value (#343).
+OpenIVM derives the average from its hidden `openivm_sum_<column>` and
+`openivm_count_<column>` in `DOUBLE`, as
+`CASE WHEN count > 0 THEN CAST(sum AS DOUBLE) / CAST(count AS DOUBLE) ... END` or
+`CAST(sum AS DOUBLE) / NULLIF(count, 0)`. `CREATE`, and a policy change that
+recompiles the view, replace each such derivation of an output column that is
+exactly `AVG(<decimal>)` in the initial load with
+`openivm_decimal_average(sum, count, 'DECIMAL(p,s)')`. The extension injects
+that function: it evaluates Spark's own `Average` from a sum and a count, so the
+backing table stores the average in Spark's result type. Refresh recognises
+those columns from the backing table's schema (`storedColumns`: a column in
+`AVG`'s result type beside a `DECIMAL` sum and a `BIGINT` count). Below a result
+scale of 38 the result type alone decides the evaluation, whatever precision and
+scale the sum keeps. Every argument scale from 34 to 38 averages to
+`DECIMAL(38,38)`, so there the argument's scale is the sum's, which `SUM` keeps.
+Refresh rewrites every program statement the same way, including the stages that
+restore the average as `DOUBLE` for the view delta. A derivation belongs to the
+column it writes; inside a larger value, to the hidden sum and count it reads.
+A statement that would still derive a stored `DECIMAL` average in `DOUBLE`
+fails before it runs. A view whose table stores the average as `DOUBLE` keeps
+OpenIVM's derivation.
+
+A grouped floating-point sum's program runs the same repair, keyed on the group
+columns, between its upsert `MERGE` and the delete of emptied groups.
+`EmptyGroupDelete.fold` replaces all three with one keyed `MERGE`: the distinct
+keys of the view delta the upsert grouped, left-joined to the recomputed groups,
+update or insert each recomputed group and delete each group the recompute lacks.
+Refresh runs it only once Spark proves the recomputed groups unique on keys that
+compare exactly and free of reads of the target.
+
+`DecimalSumOverflow.guard` rewrites every program that maintains a `DECIMAL` sum
+before these folds read it, so each fold carries the guard. A sum is a `DECIMAL`
+column the program adds up as `sum(openivm_multiplicity * column)`, paired with
+the column that counts its non-NULL inputs (`openivm_count_*` beside
+`openivm_sum_*`, or the `openivm_nonnull_sum_count_*` its `SET` reads). The batch
+aggregate fails when a signed value or the aggregate overflows, or a row holds a
+NULL sum beside a non-zero count. Each `UPDATE` or `MERGE` assignment that adds to
+the sum fails when the stored sum is such a NULL, when the addition overflows, or
+when the result does not fit the column; an inserted sum fails when it does not
+fit. A repair's assignment, which sets the sum without adding to it, stays as
+written. The failure carries `DecimalSumOverflow.Marker`, and it arrives before
+the program writes the view: refresh then recomputes the view from its query
+(`decimal_sum_overflow`), or refuses under `INCREMENTAL STRICT` with
+`DecimalSumOverflowException`.
+
+The guard also keeps a sum with more than 6 fractional digits exact (#345).
+Spark rounds a `DECIMAL` result that would need more than 38 digits to as few as
+6 fractional digits, so `openivm_multiplicity * column` and the stored sum plus
+the batch's lost the sum's last digits at every refresh. The batch aggregate
+subtracts a value whose multiplicity is -1 from 0 instead of multiplying it, as
+Spark 4 negates a `DECIMAL` through a Scala `BigDecimal` that rounds it to 34
+digits, and multiplies a multiplicity of at most k digits with the value cast to
+`DECIMAL(37 - k, scale)`. Each addition of a batch to such a sum, the stored
+value plus the change, in any assignment and in any column a `MERGE` source
+derives from the stored and changed sums, such as a product or quotient of
+aggregates (#353), adds its operands cast to `DECIMAL(37, scale)`, cast back to a narrower column's
+type, or, for a column of 38 digits where an operand does not fit, keeps the
+other operand when one is 0 and otherwise adds the way Spark does when the
+operands' last digits sum to a multiple of 10. At scale 38 Spark adds even the
+last digits in `DECIMAL(38,37)`, so two non-zero operands fail there. Each zero
+the sum meets, in an operand `COALESCE(x, 0)` or a comparison, has the sum's
+scale: Spark 4 widens a `DECIMAL` beside an `INT` 0 to keep the `INT`'s 10
+integer digits, which rounds a sum of more than 28 fractional digits.
+Each form returns the same type:
+where a `COALESCE` or `CASE` would need more than 38 digits, Spark 4 rounds the
+fraction of every branch. That covers the fold's `COALESCE`, the scalar update's
+subquery and the `CAST(... AS DOUBLE)` a `DECIMAL` `AVG` divides. Where no form
+is exact, the addition fails with the marker, as for an overflow. A `DECIMAL`
+column beside the `openivm_sum_*` it divides is an `AVG` derived from that sum,
+and the guard leaves it as written. So does arithmetic between values, such as
+a definition's `SUM(a) + SUM(b)`: Spark rounds each of its steps (#375). Such
+arithmetic reads each sum at the sum's own type, as the query reads `SUM`: a
+batch sum is `DECIMAL(38, s)`, and a narrower sum beside it would round where
+the query does not.
 
 ### 9.5 InsertAssembler
 

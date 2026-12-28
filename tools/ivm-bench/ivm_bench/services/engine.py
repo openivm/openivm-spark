@@ -2,10 +2,11 @@
 
 import time
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 
 from ivm_bench.adapters.docker import Docker
 from ivm_bench.adapters.github import GitHubApi
+from ivm_bench.cli import log
 from ivm_bench.domain.comparison import SOURCE_REPO, is_sha
 from ivm_bench.domain.errors import BUSY, IvmBenchError
 
@@ -16,6 +17,10 @@ HARNESS = f"{WORKLOAD}=harness"
 PREVIEW = f"{WORKLOAD}=preview"
 # The paired harness labels every engine container and network it starts with its run ID.
 RUN_LABEL = "org.ivm-bench.run-id"
+# How often a caller that may wait for the lease tries it again.
+LEASE_POLL_S = 10.0
+
+
 CI_ATTEMPT = "org.openivm.ivm-bench.actions-attempt"
 CONTROLLER = "org.openivm.ivm-bench.controller"
 MEASURE_JOB = "Measure main and PR on Spark 4.1"
@@ -70,13 +75,24 @@ def require_finished(api: GitHubApi, run: str, attempt: int) -> int:
 
 
 @contextmanager
-def exclusive(docker: Docker, *, labels: tuple[str, ...] = (),
+def exclusive(docker: Docker, wait_s: float = 0.0, *, labels: tuple[str, ...] = (),
               on_contention: Callable[[str], None] | None = None) -> Iterator[None]:
     """Hold the engine's only ivm-bench lease; a busy caller touches nothing.
 
-    Previews start only under the lease, so holding it proves any preview left behind belongs to a dead holder.
+    A caller may wait up to `wait_s` for a busy lease to be released. Previews start only under the lease, so holding
+    it proves any preview left behind belongs to a dead holder.
     """
-    with docker.lease(ENGINE_LEASE, labels=labels, on_contention=on_contention):
+    deadline = time.monotonic() + wait_s
+    with ExitStack() as held:
+        while True:
+            try:
+                held.enter_context(docker.lease(ENGINE_LEASE, labels=labels, on_contention=on_contention))
+                break
+            except IvmBenchError as error:
+                if error.exit_code != BUSY or time.monotonic() >= deadline:
+                    raise
+                log(f"waiting for the ivm-bench command that holds {ENGINE_LEASE} to release it")
+                time.sleep(LEASE_POLL_S)
         docker.discard("container", *docker.labelled("container", PREVIEW))
         yield
 

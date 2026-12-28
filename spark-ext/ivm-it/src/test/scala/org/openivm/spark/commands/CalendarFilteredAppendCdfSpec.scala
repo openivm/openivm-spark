@@ -1,14 +1,25 @@
 package org.openivm.spark.commands
 
-import org.openivm.spark.common.{CdfChangeBatch, ChangeWatermark, MvCatalog, RefreshTypeCode}
+import org.openivm.spark.common.{CdfChangeBatch, ChangeWatermark, FeatureGate, MvCatalog, RefreshTypeCode}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
-import java.time.{LocalDate, ZoneId}
+import java.time.{Instant, LocalDate, ZoneId, ZoneOffset}
 
 class CalendarFilteredAppendCdfSpec extends IvmParitySpecBase("calendar-filtered-append") with CdfMode {
+  // CURRENT_DATE() must not roll over mid-suite: use the non-JVM fixed offset whose local time is nearest noon.
+  private lazy val sessionZone: String = {
+    val now = Instant.now()
+    val jvm = ZoneId.systemDefault().getRules.getOffset(now)
+    (-12 to 14)
+      .map(ZoneOffset.ofHours)
+      .filterNot(_ == jvm)
+      .minBy(offset => math.abs(now.atOffset(offset).toLocalTime.toSecondOfDay - 12 * 3600))
+      .getId
+  }
+
   override protected def extraSparkConf: Map[String, String] = Map(
     "spark.openivm.profile.refresh" -> "true",
-    "spark.sql.session.timeZone"    -> "Pacific/Kiritimati",
+    "spark.sql.session.timeZone"    -> sessionZone,
     AppendOnlyProjection.EnabledKey -> "true"
   )
 
@@ -234,7 +245,52 @@ class CalendarFilteredAppendCdfSpec extends IvmParitySpecBase("calendar-filtered
     sql(s"UPDATE $source SET d = date_add(current_date(), 1) WHERE id = 1")
     checkClock()
     val invalid = s"SELECT id FROM $source WHERE CAST(d AS TIMESTAMP) <= current_timestamp()"
-    intercept[Exception](sql(s"CREATE MATERIALIZED VIEW unknown_clock REFRESH POLICY INCREMENTAL STRICT AS $invalid"))
+    // No lower-bound clock window bounds the input, so only a lookup within the size limit could serve it.
+    spark.conf.set(FeatureGate.ClockWindowMaxLookupBytesKey, "1")
+    try {
+      val refused =
+        intercept[Exception](
+          sql(s"CREATE MATERIALIZED VIEW unknown_clock REFRESH POLICY INCREMENTAL STRICT AS $invalid")
+        )
+      refused.getMessage should include(ClockWindow.UnboundedInput)
+    } finally spark.conf.unset(FeatureGate.ClockWindowMaxLookupBytesKey)
     spark.catalog.tableExists("unknown_clock") shouldBe false
+  }
+
+  it("switches from AUTO to a clock without the load its full refresh compiled") {
+    // AUTO compiles these as signed full refreshes, whose stored load names the compile bridge's stand-ins (#447).
+    val source = "calendar_auto_events"
+    sql(s"CREATE TABLE $source (id INT, d DATE, day STRING, code STRING) USING DELTA")
+    def insert(rows: String): Unit =
+      sql(s"INSERT INTO $source SELECT id, d, date_format(d, 'yyyyMMdd'), code FROM VALUES $rows AS v(id, d, code)")
+    insert(
+      "(1, date_sub(current_date(), 3), 'a'), (2, date_sub(current_date(), 2), 'b'), " +
+        "(3, date_add(current_date(), 1), 'c')"
+    )
+    val dated = s"SELECT id, code FROM $source WHERE d <= current_date()"
+    val days  = s"SELECT id, code FROM $source WHERE day >= date_format(date_sub(current_date(), 2), 'yyyyMMdd')"
+    val views = Seq(
+      ("calendar_auto_strict", dated, "INCREMENTAL STRICT"),
+      ("calendar_auto_incremental", dated, "INCREMENTAL"),
+      ("calendar_auto_days", days, "INCREMENTAL STRICT")
+    )
+    views.foreach { case (view, query, policy) =>
+      sql(s"CREATE MATERIALIZED VIEW $view REFRESH POLICY AUTO AS $query")
+      val id = spark.sessionState.sqlParser.parseTableIdentifier(view)
+      MvCatalog.lookup(spark, id).get.refreshType shouldBe RefreshTypeCode.FullRefresh
+      sql(s"ALTER MATERIALIZED VIEW $view SET REFRESH POLICY $policy")
+      val meta = MvCatalog.lookup(spark, id).get
+      meta.properties should contain key ClockedCdf.Property
+      meta.refreshType should not be RefreshTypeCode.FullRefresh
+      assertMvCorrect(view, query)
+    }
+    insert("(4, current_date(), 'd'), (5, date_sub(current_date(), 1), 'e')")
+    sql(s"""UPDATE $source SET code = 'f', d = date_sub(current_date(), 5),
+           | day = date_format(date_sub(current_date(), 5), 'yyyyMMdd') WHERE id = 3""".stripMargin)
+    sql(s"DELETE FROM $source WHERE id = 2")
+    views.foreach { case (view, query, _) =>
+      refreshMv(view)
+      assertMvCorrect(view, query)
+    }
   }
 }

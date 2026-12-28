@@ -110,6 +110,17 @@ abstract class RefreshPolicyLayoutScenarios extends IvmParitySpecBase("refresh-p
     }
   }
 
+  it("preserves GROUP_RECOMPUTE HAVING when switching from FULL to incremental") {
+    val source = s"rpl_${modeLabel}_distinct_src"
+    val view   = s"rpl_${modeLabel}_distinct"
+    val body   = s"SELECT k, COUNT(DISTINCT v) AS n FROM $source GROUP BY k HAVING COUNT(DISTINCT v) > 1"
+    sql(s"CREATE TABLE $source (k INT, v INT) USING DELTA")
+    sql(s"INSERT INTO $source VALUES (1, 10), (1, 20), (2, 10), (2, NULL)")
+    create(view, body, "FULL")
+    switch(view, RefreshPolicy.Incremental, body)
+    checkLayout(view, RefreshTypeCode.GroupRecompute, s"SELECT DISTINCT k FROM $source")
+  }
+
   it("switches a Top-K LIMIT view between FULL and INCREMENTAL in place") {
     val source = s"rpl_${modeLabel}_topk_src"
     val view   = s"rpl_${modeLabel}_topk"

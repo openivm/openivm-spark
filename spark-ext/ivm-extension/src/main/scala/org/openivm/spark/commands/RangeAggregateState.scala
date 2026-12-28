@@ -26,8 +26,27 @@ import org.apache.spark.sql.catalyst.plans.logical.{
 }
 import org.apache.spark.sql.functions.{array, col, explode, lit, raise_error, struct, sum, when}
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
-import org.apache.spark.sql.types.{ByteType, DataType, DecimalType, IntegerType, LongType, ShortType, StringType}
-import org.openivm.spark.common.{CdfChangeBatch, MvCatalog, MvMetadata, MvProjectionSource}
+import org.apache.spark.sql.types.{
+  ByteType,
+  DataType,
+  DecimalType,
+  IntegerType,
+  LongType,
+  ShortType,
+  StringType,
+  StructType
+}
+import org.openivm.spark.common.{
+  CdfChangeBatch,
+  DeltaTableVersion,
+  InlineDeletionVectors,
+  LakehouseRoots,
+  LogInputs,
+  MvCatalog,
+  MvMetadata,
+  MvProjectionSource,
+  SourceColumns
+}
 import org.openivm.spark.commands.CdfCreateSnapshots.{Captured, Source}
 
 /** Keep the additive inputs to a range sweep. The final window, grid, lookups
@@ -74,14 +93,29 @@ private[commands] object RangeAggregateState extends org.apache.spark.internal.L
         .where(when(invalid, raise_error(lit("Invalid range group state")).cast("boolean")).otherwise(count > 0L))
         .select((keys.map(col) ++ metrics.map(m => col(m).cast(LongType).as(m))): _*)
     }
-    def changes(spark: SparkSession, batch: CdfChangeBatch): DataFrame = {
+    def changes(spark: SparkSession, batch: CdfChangeBatch, read: Option[Set[String]]): DataFrame = {
       val log = DeltaLog.forTable(spark, new Path(source.dataPath))
-      CdfCreateSnapshots.verifyChanges(log, source.tableId, batch.startVersionExclusive, batch.endVersionInclusive)
-      val raw = strictReader(spark)
-        .option("readChangeFeed", "true")
-        .option("startingVersion", batch.startVersionExclusive + 1)
-        .option("endingVersion", batch.endVersionInclusive)
-        .load(source.dataPath)
+      CdfCreateSnapshots.verifyChanges(
+        log,
+        source.tableId,
+        batch.startVersionExclusive,
+        batch.endVersionInclusive,
+        allowMaintenance = true,
+        read = read
+      )
+      // A log input is read from its Delta log (LogInputs).
+      val raw =
+        if (LogInputs.isLogInput(log))
+          LogInputs.changes(spark, log, batch.startVersionExclusive, batch.endVersionInclusive)
+        else
+          InlineDeletionVectors.read(spark, log, batch.startVersionExclusive, batch.endVersionInclusive)(
+            (first, last) =>
+              strictReader(spark)
+                .option("readChangeFeed", "true")
+                .option("startingVersion", first)
+                .option("endingVersion", last)
+                .load(source.dataPath)
+          )
       MvProjectionSource.project(
         raw,
         source.schema,
@@ -223,7 +257,7 @@ private[commands] object RangeAggregateState extends org.apache.spark.internal.L
 
   private def root(spark: SparkSession, location: String, id: String): org.apache.hadoop.fs.Path = {
     require(java.util.UUID.fromString(id).toString == id)
-    val warehouse = spark.conf.get("spark.sql.warehouse.dir").stripSuffix("/")
+    val warehouse = LakehouseRoots.workRoot(spark).stripSuffix("/")
     new org.apache.hadoop.fs.Path(s"$warehouse/_ivm/range_aggregates/${hash(location)}/$id")
   }
 
@@ -304,9 +338,13 @@ private[commands] object RangeAggregateState extends org.apache.spark.internal.L
       snapshots: Captured,
       stamp: String
   ): Unit = {
-    // With no input changes, prepare only reads the previous generation.
+    // With no input changes, prepare only reads the previous generation. It re-signs a generation stamped
+    // before #297, so compare the generation itself.
+    def generation(value: String) = decode(value).map(g => (g.id, g.tableId))
     require(
-      prepare(spark, location, query, snapshots, Some(stamp), Nil).exists(_.stamp == stamp),
+      prepare(spark, location, query, snapshots, Some(stamp), Nil).exists(p =>
+        generation(p.stamp) == generation(stamp)
+      ),
       "Cannot recover a range aggregate with unverified group state"
     )
   }
@@ -320,9 +358,10 @@ private[commands] object RangeAggregateState extends org.apache.spark.internal.L
       query: LogicalPlan,
       snapshots: Captured,
       previous: Option[String],
-      batches: Seq[CdfChangeBatch]
+      batches: Seq[CdfChangeBatch],
+      aged: AgedCdf.Feeds = Map.empty
   ): Option[Prepared] =
-    try prepare(spark, location, query, snapshots, previous, batches)
+    try prepare(spark, location, query, snapshots, previous, batches, aged = aged)
     catch {
       case NonFatal(e) =>
         logDebug("Cannot prove a live additive range state, retaining the existing writer", e)
@@ -338,7 +377,8 @@ private[commands] object RangeAggregateState extends org.apache.spark.internal.L
       snapshots: Captured,
       previous: Option[String],
       batches: Seq[CdfChangeBatch],
-      verifiedRead: Option[CdfChangeBatch => DataFrame] = None
+      verifiedRead: Option[CdfChangeBatch => DataFrame] = None,
+      aged: AgedCdf.Feeds = Map.empty
   ): Option[Prepared] = {
     val conf = spark.sessionState.conf
     if (conf.ignoreMissingFiles || conf.ignoreCorruptFiles) return None
@@ -357,24 +397,72 @@ private[commands] object RangeAggregateState extends org.apache.spark.internal.L
       conf.sessionLocalTimeZone,
       spark.conf.get("spark.sql.storeAssignmentPolicy")
     ).map(hash).mkString
-    def digest(before: Boolean): String = {
+    // A group depends only on the columns the query reads, by name and physical identity, and not on comments (#297).
+    // A read column dropped and added again under its name keeps its structure but not its values.
+    lazy val read = SourceReadColumns.of(query)
+    def identity(s: Source, read: Map[String, Set[String]]): String =
+      SourceColumns
+        .readOnly(
+          SourceColumns.withIdentityOnly(
+            DeltaLog.forTable(spark, new Path(s.dataPath)).getSnapshotAt(s.version).metadata.schema
+          ),
+          read.get(s.name)
+        )
+        .json
+    def keyNames(input: Input, keys: Vector[Key]): String =
+      keys.map(k => s"${input.source.schema(k.position).name}${if (k.plusOne) "+1" else ""}").mkString("[", ",", "]")
+    def sign(versions: Seq[String], groups: Seq[String]): String = hash(settings + versions.mkString + groups.mkString)
+    def signed(read: Map[String, Set[String]], before: Boolean): String = {
       val versions = snapshots.sources.sortBy(_.name).map { s =>
         val version = if (before) bySource.get(s.name).map(_.startVersionExclusive).getOrElse(s.version) else s.version
         Seq(
           s.name,
           s.dataPath,
           s.tableId,
-          s.schema.json,
+          SourceColumns.withoutComments(SourceColumns.readOnly(s.schema, read.get(s.name))).json,
+          identity(s, read),
           version.toString,
           MvProjectionSource.outputNames(spark, s.name).toString
         ).map(hash).mkString
       }
       val groups = plan.inputs.map { in =>
-        Seq(in.source.name, in.positive.toString, in.negative.toString).map(hash).mkString
+        Seq(in.source.name, keyNames(in, in.positive), keyNames(in, in.negative)).map(hash).mkString
       }
-      hash(settings + versions.mkString + groups.mkString)
+      sign(versions, groups)
     }
-    val old   = previous.map(v => decode(v).filter(_.signature == digest(true)).getOrElse(return None))
+    def digest(before: Boolean): String = signed(read, before)
+    // An engine before #319 signed every column a `SELECT *` in a CTE or a subquery brings in.
+    def referenced: String = signed(SourceReadColumns.referenced(query), before = true)
+    // The signature a generation stamped before #297: every column, with comments, and key positions, as the
+    // sources were when it was stamped.
+    def legacy: Option[String] = scala.util.Try {
+      def at(s: Source): StructType = bySource.get(s.name).fold(s.schema) { b =>
+        DeltaTableVersion.schemaAt(spark, DeltaLog.forTable(spark, new Path(s.dataPath)), b.startVersionExclusive)
+      }
+      val versions = snapshots.sources.sortBy(_.name).map { s =>
+        val version = bySource.get(s.name).map(_.startVersionExclusive).getOrElse(s.version)
+        Seq(
+          s.name,
+          s.dataPath,
+          s.tableId,
+          at(s).json,
+          version.toString,
+          MvProjectionSource.outputNames(spark, s.name).toString
+        ).map(hash).mkString
+      }
+      val groups = plan.inputs.map { in =>
+        val stamped = at(in.source)
+        def positions(keys: Vector[Key]) =
+          keys.map(k => k.copy(position = stamped.fieldIndex(in.source.schema(k.position).name)))
+        Seq(in.source.name, positions(in.positive).toString, positions(in.negative).toString).map(hash).mkString
+      }
+      sign(versions, groups)
+    }.toOption
+    val old = previous.map(v =>
+      decode(v)
+        .filter(g => g.signature == digest(true) || g.signature == referenced || legacy.contains(g.signature))
+        .getOrElse(return None)
+    )
     val prior = old.map(_.read(spark, location))
     def extract(data: DataFrame, i: Int): DataFrame =
       data.where(col(s"g$i").isNotNull).select(s"g$i.*")
@@ -400,7 +488,9 @@ private[commands] object RangeAggregateState extends org.apache.spark.internal.L
         case Some(df) =>
           val previousRows = extract(df, position)
           bySource.get(s.name).fold(previousRows) { batch =>
-            val changes = verifiedRead.fold(input.changes(spark, batch))(read => read(batch))
+            val changes = verifiedRead.fold(
+              aged.get(batch).fold(input.changes(spark, batch, read.get(s.name)))(_.rows(byteExact = false))
+            )(verified => verified(batch))
             input.update(changes, Some(previousRows))
           }
       }

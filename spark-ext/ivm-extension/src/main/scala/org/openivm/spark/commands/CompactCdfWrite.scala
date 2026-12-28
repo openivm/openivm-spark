@@ -10,6 +10,7 @@ import org.apache.spark.sql.catalyst.expressions.{
   EqualNullSafe,
   EqualTo,
   Expression,
+  Length,
   PredicateHelper,
   RowNumber,
   WindowExpression,
@@ -27,9 +28,17 @@ import org.apache.spark.sql.delta.commands.WriteIntoDelta
 import org.apache.spark.sql.delta.commands.cdc.CDCReader
 import org.apache.spark.sql.functions.{array, explode, expr, lit, when}
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
-import org.apache.spark.sql.delta.files.{TahoeBatchFileIndex, TahoeLogFileIndex}
+import org.apache.spark.sql.delta.files.{
+  CdcAddFileIndex,
+  TahoeBatchFileIndex,
+  TahoeChangeFileIndex,
+  TahoeLogFileIndex,
+  TahoeRemoveFileIndex
+}
+import org.apache.spark.sql.execution.LogicalRDD
 import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, LogicalRelation}
 import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.types.LongType
 
 import org.openivm.spark.common.{ChangeFeedStatistics, DeltaCommitClassifier, DeltaTableVersion, MvMetadata}
 
@@ -43,24 +52,30 @@ import scala.util.control.NonFatal
   */
 private[commands] object CompactCdfWrite extends PredicateHelper {
   private def feedBytes(leaf: LogicalPlan): Option[Long] = leaf match {
-    case r: LogicalRelation if r.relation.isInstanceOf[ChangeFeedStatistics.SizedChangeFeed] =>
-      Some(r.relation.sizeInBytes).filter(_ > 0L)
-    case _ => None
+    case r: LogicalRelation => ChangeFeedStatistics.estimatedBytes(r.relation).filter(_ > 0L)
+    case _                  => None
   }
 
   // Regroup only exact, order-independent functions. A group can neither
   // multiply its inputs nor introduce a global row for an empty input.
   private def exactGroup(a: Aggregate, countFlags: Boolean = false): Boolean =
-    a.groupingExpressions.nonEmpty && orderIndependent(a, countFlags)
+    a.groupingExpressions.nonEmpty && orderIndependent(a, countFlags, integralSums = false)
 
-  def orderIndependent(a: Aggregate, countFlags: Boolean = false): Boolean =
+  def orderIndependent(a: Aggregate): Boolean = orderIndependent(a, countFlags = false, integralSums = true)
+
+  private def orderIndependent(a: Aggregate, countFlags: Boolean, integralSums: Boolean): Boolean =
     bounded(a) &&
       a.groupingExpressions.forall(e => CdfNetChangeGrouping.lossless(e.dataType)) &&
       !a.aggregateExpressions.exists(_.exists {
         case e: AggregateExpression =>
           e.aggregateFunction match {
             case _: Count | _: Min | _: Max => !CdfNetChangeGrouping.lossless(e.dataType)
-            case s: Sum if countFlags       =>
+            // Integral addition wraps associatively. With checked addition,
+            // mixed signs can overflow in only one order; TRY_SUM can even return NULL.
+            case s: Sum if integralSums =>
+              val oneSign = s.child.foldable || s.child.isInstanceOf[Length]
+              s.dataType != LongType || s != Sum(s.child) || (SQLConf.get.ansiEnabled && !oneSign)
+            case s: Sum if countFlags =>
               // A 0/1 count is exact in any reduction order. Keep general
               // sums on Spark's original plan, including floating-point sums.
               def flag(v: Expression): Boolean = v match {
@@ -94,6 +109,23 @@ private[commands] object CompactCdfWrite extends PredicateHelper {
     )
   }
 
+  // The byte-exact reader exposes the physical CDF scans instead of a DeltaCDFRelation.
+  // A remove index counts an unknown file size as zero, which is not a bound.
+  private def physicalFeedBytes(leaf: LogicalPlan): Option[Long] = leaf match {
+    case r: LogicalRelation if !r.isStreaming =>
+      r.relation match {
+        case files: HadoopFsRelation =>
+          files.location match {
+            case _: CdcAddFileIndex | _: TahoeChangeFileIndex => Some(files.sizeInBytes)
+            case index: TahoeRemoveFileIndex if index.filesByVersion.forall(_.actions.forall(_.size.exists(_ >= 0L))) =>
+              Some(files.sizeInBytes)
+            case _ => None
+          }
+        case _ => None
+      }
+    case _ => None
+  }
+
   private def planBytes(input: LogicalPlan, keyProbe: Boolean, membership: Boolean, budget: Long): Option[Long] = {
     if (
       input.exists {
@@ -104,14 +136,18 @@ private[commands] object CompactCdfWrite extends PredicateHelper {
           membershipKey(j).isEmpty
         case j: Join if keyProbe && j.joinType == LeftSemi =>
           j.expressions.exists(e => !e.deterministic || SubqueryExpression.hasSubquery(e))
+        // CDCReader unions an empty schema anchor with its file scans.
+        case r: LogicalRDD => r.isStreaming || r.rdd.getNumPartitions != 0
         case n @ (_: Project | _: Filter | _: SubqueryAlias | _: Union | _: LogicalRelation) => !bounded(n)
         case _                                                                               => true
       }
     ) return None
-    val leaves = input.collectLeaves()
-    if (!membership && !leaves.exists(feedBytes(_).isDefined)) return None
+    def measuredFeed(leaf: LogicalPlan): Option[Long] =
+      feedBytes(leaf).orElse(physicalFeedBytes(leaf))
+    val leaves = input.collectLeaves().filterNot(_.isInstanceOf[LogicalRDD])
+    if (!membership && !leaves.exists(measuredFeed(_).isDefined)) return None
     val bytes = leaves.foldLeft(BigInt(0)) { (sum, leaf) =>
-      sum + feedBytes(leaf).orElse(sourceBytes(leaf)).filter(_ >= 0L).getOrElse(return None)
+      sum + measuredFeed(leaf).orElse(sourceBytes(leaf)).filter(_ >= 0L).getOrElse(return None)
     }
     if (bytes > budget) None
     else Some(bytes.toLong)
@@ -302,6 +338,16 @@ private[commands] object CompactCdfWrite extends PredicateHelper {
       smallTarget(rows, meta, 0L, eligible = true)
     }
 
+  /** The caller must prove absence of all replaced keys at the verified target version. */
+  def appendSlice(rows: DataFrame, meta: MvMetadata): Unit =
+    RefreshProfile.timeActiveStep("slice_append") {
+      rows.write
+        .format("delta")
+        .mode("append")
+        .option("userMetadata", DeltaCommitClassifier.tagged(rows.sparkSession, DeltaCommitClassifier.WindowCdfCommit))
+        .save(meta.location)
+    }
+
   private def writeSlice(
       rows: DataFrame,
       meta: MvMetadata,
@@ -311,13 +357,7 @@ private[commands] object CompactCdfWrite extends PredicateHelper {
   )(previous: => Option[DataFrame]): Boolean =
     RefreshProfile.timeActiveStep("slice_target_probe") { inspectSlice(rows, meta, filter, previous) }.exists {
       case (_, true) =>
-        RefreshProfile.timeActiveStep("slice_append") {
-          rows.write
-            .format("delta")
-            .mode("append")
-            .option("userMetadata", DeltaCommitClassifier.WindowCdfCommit)
-            .save(meta.location)
-        }
+        appendSlice(rows, meta)
         true
       case (prior, false) =>
         writers.nonEmpty && replaceFromFileList(rows, meta, writers, Some(prior -> filter)).exists { files =>
@@ -373,7 +413,10 @@ private[commands] object CompactCdfWrite extends PredicateHelper {
           DeltaLog.assertRemovable(head)
           txn.readWholeTable()
           txn.trackFilesRead(old)
-          val opts      = new DeltaOptions(Map("userMetadata" -> DeltaCommitClassifier.WindowCdfCommit), conf)
+          val opts = new DeltaOptions(
+            Map("userMetadata" -> DeltaCommitClassifier.tagged(spark, DeltaCommitClassifier.WindowCdfCommit)),
+            conf
+          )
           val predicate = slice.fold("true")(_._2)
           val operation = DeltaOperations.Write(SaveMode.Overwrite, Some(Nil), Some(predicate), opts.userMetadata)
           val removed   = old.map(_.remove)
@@ -417,7 +460,7 @@ private[commands] object CompactCdfWrite extends PredicateHelper {
       .format("delta")
       .mode("overwrite")
       .option("replaceWhere", filter)
-      .option("userMetadata", DeltaCommitClassifier.WindowCdfCommit)
+      .option("userMetadata", DeltaCommitClassifier.tagged(rows.sparkSession, DeltaCommitClassifier.WindowCdfCommit))
       .save(path)
 
   // Keep the entire grouping tree local only when the byte budget covers

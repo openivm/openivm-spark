@@ -9,7 +9,7 @@ abstract class SparkExpressionAntiJoinIntegrationScenarios extends IvmParitySpec
   self: IvmParityMode =>
 
   describe("Spark expression bridge anti-join") {
-    ignore("incrementally maintains correlated anti-join expressions") { /* TODO: native emits no real delta without the bridge too. */
+    it("incrementally maintains correlated anti-join expressions") {
       sql("CREATE TABLE expr_anti_source (id INT, txt STRING) USING DELTA")
       sql("CREATE TABLE expr_anti_blocked (txt STRING) USING DELTA")
       sql("INSERT INTO expr_anti_source VALUES (1, 'A'), (2, 'B'), (3, NULL)")
@@ -26,13 +26,13 @@ abstract class SparkExpressionAntiJoinIntegrationScenarios extends IvmParitySpec
       assertMvCorrect("expr_anti_mv", query)
     }
 
-    it("classifies a correlated anti-join with no real delta as an intentional full refresh") {
+    it("classifies a non-equality anti-join with no real delta as an intentional full refresh") {
       sql("CREATE TABLE expr_anti_full_source (id INT, txt STRING) USING DELTA")
       sql("CREATE TABLE expr_anti_full_blocked (txt STRING) USING DELTA")
       sql("INSERT INTO expr_anti_full_source VALUES (1, 'A'), (2, 'B'), (3, NULL)")
       sql("INSERT INTO expr_anti_full_blocked VALUES ('a')")
       val query = """SELECT t.id, t.txt FROM expr_anti_full_source t
-        |WHERE NOT EXISTS (SELECT 1 FROM expr_anti_full_blocked u WHERE u.txt = lower(t.txt))""".stripMargin
+        |WHERE NOT EXISTS (SELECT 1 FROM expr_anti_full_blocked u WHERE lower(t.txt) LIKE concat(u.txt, '%'))""".stripMargin
       val logger        = "org.openivm.spark.commands.CreateMaterializedViewCommand"
       val previousLevel = LogManager.getLogger(logger).getLevel
       Configurator.setLevel(logger, Level.FATAL)
@@ -59,7 +59,7 @@ abstract class SparkExpressionAntiJoinIntegrationScenarios extends IvmParitySpec
 }
 
 class SparkExpressionAntiJoinCdfIntegrationSpec extends SparkExpressionAntiJoinIntegrationScenarios with CdfMode {
-  it("preserves upstream and downstream identities through correlated anti-join changes") {
+  it("preserves upstream and downstream identities through non-equality anti-join changes") {
     spark.conf.set("spark.openivm.refresh.windowRunningIncremental.enabled", "true")
     spark.conf.set("spark.openivm.refresh.groupedWindowState.enabled", "true")
     spark.conf.set("spark.openivm.compile.classificationCache.enabled", "true")
@@ -75,9 +75,9 @@ class SparkExpressionAntiJoinCdfIntegrationSpec extends SparkExpressionAntiJoinI
     sql("CREATE MATERIALIZED VIEW expr_chain_u1 AS SELECT id, txt FROM expr_chain_left")
     sql("CREATE MATERIALIZED VIEW expr_chain_u2 AS SELECT txt FROM expr_chain_right")
     val query = """SELECT t.id, t.txt FROM expr_chain_u1 t
-      |WHERE NOT EXISTS (SELECT 1 FROM expr_chain_u2 u WHERE u.txt = lower(t.txt))""".stripMargin
+      |WHERE NOT EXISTS (SELECT 1 FROM expr_chain_u2 u WHERE lower(t.txt) LIKE concat(u.txt, '%'))""".stripMargin
     val expected = """SELECT t.id, t.txt FROM expr_chain_left t
-      |WHERE NOT EXISTS (SELECT 1 FROM expr_chain_right u WHERE u.txt = lower(t.txt))""".stripMargin
+      |WHERE NOT EXISTS (SELECT 1 FROM expr_chain_right u WHERE lower(t.txt) LIKE concat(u.txt, '%'))""".stripMargin
     val logger        = "org.openivm.spark.commands.CreateMaterializedViewCommand"
     val previousLevel = LogManager.getLogger(logger).getLevel
     Configurator.setLevel(logger, Level.FATAL)

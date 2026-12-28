@@ -2,11 +2,14 @@ package org.openivm.spark.common
 
 import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.{AnalysisException, SparkSession}
+import org.apache.spark.sql.catalyst.TableIdentifier
+import org.apache.spark.sql.catalyst.catalog.{CatalogTable, CatalogTableType}
 import org.apache.spark.sql.catalyst.parser.CatalystSqlParser
 import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, View}
 import org.apache.spark.sql.delta.{DeltaLog, Snapshot}
 import org.apache.spark.sql.delta.files.TahoeFileIndex
 import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, LogicalRelation}
+import org.apache.spark.sql.types.StructType
 import org.openivm.spark.telemetry.metrics.OpenIvmMetrics
 
 import scala.util.control.NonFatal
@@ -41,12 +44,11 @@ object DeltaTableVersion {
    * target has no Delta transaction log.
    */
   def latest(spark: SparkSession, tableNameOrPath: String): Long =
-    current(spark, tableNameOrPath)._2.version
+    current(spark, tableNameOrPath).version
 
-  private def current(spark: SparkSession, name: String, known: Option[DeltaLog] = None): (DeltaLog, Snapshot) =
+  private def current(spark: SparkSession, name: String, known: Option[DeltaLog] = None): Snapshot =
     OpenIvmMetrics.time(LookupMetric) {
-      val log = known.getOrElse(deltaLogFor(spark, name))
-      log -> log.update()
+      known.getOrElse(deltaLogFor(spark, name)).update()
     }
 
   /**
@@ -54,16 +56,16 @@ object DeltaTableVersion {
    * Delta table (unknown identifier, no transaction log, unreadable path).
    */
   def latestOption(spark: SparkSession, tableNameOrPath: String): Option[Long] =
-    currentOption(spark, tableNameOrPath).map(_._2)
+    currentSnapshotOption(spark, tableNameOrPath).map(_.version)
 
-  private[common] def currentOption(
+  private[common] def currentSnapshotOption(
       spark: SparkSession,
       name: String,
       known: Option[DeltaLog] = None
-  ): Option[(DeltaLog, Long)] =
+  ): Option[Snapshot] =
     try {
-      val (log, snapshot) = current(spark, name, known)
-      if (snapshot.version < 0L) None else Some(log -> snapshot.version)
+      val snapshot = current(spark, name, known)
+      if (snapshot.version < 0L) None else Some(snapshot)
     } catch {
       case NonFatal(_) => None
     }
@@ -77,7 +79,7 @@ object DeltaTableVersion {
     requireSnapshot(spark, tableNameOrPath).version
 
   private[spark] def requireSnapshot(spark: SparkSession, tableNameOrPath: String): Snapshot = {
-    val snapshot = current(spark, tableNameOrPath)._2
+    val snapshot = current(spark, tableNameOrPath)
     if (snapshot.version < 0L)
       throw new IllegalStateException(
         s"$tableNameOrPath has no committed Delta version; expected a committed Delta table"
@@ -86,26 +88,44 @@ object DeltaTableVersion {
   }
 
   private[common] def deltaLogFor(spark: SparkSession, tableNameOrPath: String): DeltaLog =
-    if (looksLikePath(tableNameOrPath)) DeltaLog.forTable(spark, new Path(tableNameOrPath))
-    else
-      sessionCatalogDeltaLog(spark, tableNameOrPath)
-        .orElse(analyzerDeltaLog(spark, tableNameOrPath))
-        .getOrElse(DeltaLog.forTable(spark, CatalystSqlParser.parseTableIdentifier(tableNameOrPath)))
+    PathInputs.pathOf(tableNameOrPath) match {
+      case Some(path)                             => DeltaLog.forTable(spark, path)
+      case None if looksLikePath(tableNameOrPath) => DeltaLog.forTable(spark, new Path(tableNameOrPath))
+      case None =>
+        sessionCatalogDeltaLog(spark, tableNameOrPath)
+          .orElse(analyzerDeltaLog(spark, tableNameOrPath))
+          .getOrElse(DeltaLog.forTable(spark, CatalystSqlParser.parseTableIdentifier(tableNameOrPath)))
+    }
 
   /** The committed `DeltaLog` `tableNameOrPath` names, or `None` when it is not
     * a readable committed Delta table. Same resolution as [[deltaLogFor]] with
     * the terminal throw replaced by `None`.
     */
   def deltaLogOption(spark: SparkSession, tableNameOrPath: String): Option[DeltaLog] = {
-    val log =
-      if (looksLikePath(tableNameOrPath))
+    val log = PathInputs.pathOf(tableNameOrPath) match {
+      case Some(path) =>
+        try Some(DeltaLog.forTable(spark, path))
+        catch { case NonFatal(_) => None }
+      case None if looksLikePath(tableNameOrPath) =>
         try Some(DeltaLog.forTable(spark, new Path(tableNameOrPath)))
         catch { case NonFatal(_) => None }
-      else sessionCatalogDeltaLog(spark, tableNameOrPath).orElse(analyzerDeltaLog(spark, tableNameOrPath))
+      case None => sessionCatalogDeltaLog(spark, tableNameOrPath).orElse(analyzerDeltaLog(spark, tableNameOrPath))
+    }
     log.filter { candidate =>
       try candidate.tableExists
       catch { case NonFatal(_) => false }
     }
+  }
+
+  /** The snapshot `log` last loaded, listing the log only when it has loaded none.
+    *
+    * Resolving a Delta relation lists its log once. A caller that has just resolved one reads its table ID or
+    * version here instead of calling `update()` again: on object storage each listing is a remote round trip.
+    * Another thread can only have advanced the snapshot since, never moved it back.
+    */
+  private[spark] def loadedSnapshot(log: DeltaLog): Snapshot = {
+    val loaded = log.unsafeVolatileSnapshot
+    if (loaded.version < 0L) log.update() else loaded
   }
 
   /** Column mapping recorded in the committed Delta log, including inherited defaults. */
@@ -133,11 +153,41 @@ object DeltaTableVersion {
     if (plan.exists(_.isInstanceOf[View])) None
     else deltaLogFromPlan(plan).filter(_.tableExists)
 
+  /** The schema a catalog read of `log` at `version` binds, read from the Delta log. A Delta 3.2 DataFrameReader
+    * time-travel read of a table name keeps the live schema.
+    */
+  def schemaAt(spark: SparkSession, log: DeltaLog, version: Long): StructType =
+    DeltaHistoryCompat.readSchema(spark, log.getSnapshotAt(version))
+
   private def sessionCatalogDeltaLog(spark: SparkSession, tableRef: String): Option[DeltaLog] =
     try {
       val log = DeltaLog.forTable(spark, CatalystSqlParser.parseTableIdentifier(tableRef))
       if (log.tableExists) Some(log) else None
     } catch { case NonFatal(_) => None }
+
+  /** The session catalog's table `name` resolves to, when it is a table and not a view, read without loading its log
+    * as an analysis of `name` would. `None` for a temporary view, a view, a path, a table of another catalog, or a name
+    * the session catalog cannot find.
+    */
+  private[spark] def catalogTable(spark: SparkSession, name: String): Option[CatalogTable] =
+    try {
+      val parts   = spark.sessionState.sqlParser.parseMultipartIdentifier(name)
+      val catalog = spark.sessionState.catalog
+      val current = spark.catalog.currentCatalog() == SessionCatalogName
+      val table = parts match {
+        case Seq(owner, database, table) if owner.equalsIgnoreCase(SessionCatalogName) =>
+          Some(TableIdentifier(table, Some(database)))
+        case Seq(database, table) if current => Some(TableIdentifier(table, Some(database)))
+        case Seq(table) if current           => Some(TableIdentifier(table))
+        case _                               => None
+      }
+      table
+        .filterNot(_ => catalog.isTempView(parts))
+        .map(catalog.getTableMetadata)
+        .filter(_.tableType != CatalogTableType.VIEW)
+    } catch { case NonFatal(_) => None }
+
+  private val SessionCatalogName = "spark_catalog"
 
   /** The `DeltaLog` `tableRef` names, resolved through Spark's own analyzer.
     *
@@ -177,7 +227,9 @@ object DeltaTableVersion {
     val tables = names.distinct.flatMap { name =>
       try {
         val id = CatalystSqlParser.parseTableIdentifier(name)
-        if (!looksLikePath(name) && id.database.nonEmpty && id.catalog.isEmpty) Some(id -> name) else None
+        if (!looksLikePath(name) && !PathInputs.isName(name) && id.database.nonEmpty && id.catalog.isEmpty)
+          Some(id -> name)
+        else None
       } catch { case NonFatal(_) => None }
     }.toMap
     val batches = tables.keys.toSeq.groupBy(_.database).values

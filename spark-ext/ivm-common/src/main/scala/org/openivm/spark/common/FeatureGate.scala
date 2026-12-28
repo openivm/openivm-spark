@@ -3,6 +3,7 @@ package org.openivm.spark.common
 import org.apache.spark.SparkConf
 import org.apache.spark.network.util.JavaUtils
 import org.apache.spark.sql.SparkSession
+import org.apache.spark.sql.openivm.SparkSessionAccess
 
 /**
  * Master feature gate for the openivm-spark extension.
@@ -31,10 +32,10 @@ object FeatureGate {
     *
     * Managed cloud Spark (e.g. Microsoft Fabric) sets `spark.sql.warehouse.dir`
     * to a remote object-store URI (`abfss://…`), which RocksDB cannot use —
-    * `RocksDBCodec.requireLocalPath` rejects any non-`file:` scheme. Set this to
-    * a real local path (e.g. `/tmp/openivm-state`); pair it with
-    * [[StateSyncUriKey]] to mirror that local state into OneLake for durability
-    * across the ephemeral Fabric Spark session.
+    * `RocksDBCodec.requireLocalPath` rejects any non-`file:` scheme. Unset there,
+    * it defaults to `/tmp/openivm-state` (see [[LakehouseRoots.localStatePath]]);
+    * pair it with [[StateSyncUriKey]] to mirror that local state into OneLake for
+    * durability across the ephemeral Fabric Spark session.
     */
   val StatePathKey: String = "spark.openivm.statePath"
 
@@ -45,11 +46,16 @@ object FeatureGate {
     * local disk, but the default Hadoop FS IS OneLake (``abfss://…``). When set,
     * openivm restores the local RocksDB tree from this URI on first open and
     * publishes snapshots after MV CREATE, REFRESH and DROP commands,
-    * so IVM state survives Fabric session recycling. Unset (default) → no sync,
-    * local-only behavior unchanged.
+    * so IVM state survives Fabric session recycling. Unset, an application whose
+    * first view or streaming table is in a lakehouse mirrors to that lakehouse's
+    * `Files/_openivm-state-sync` (see [[LakehouseRoots]]); otherwise there is no
+    * sync and the local-only behavior is unchanged.
     */
   val StateSyncUriKey: String        = "spark.openivm.stateSync.uri"
   val GuardedStateSyncUriKey: String = "spark.openivm.stateSync.guarded.uri"
+
+  /** Use V3 from the first publication. Roots that outgrow V2 or already use V3 always use V3. */
+  val StateSyncIncrementalEnabledKey: String = "spark.openivm.stateSync.incremental.enabled"
 
   /** Opt in to mutation-covered coalescing for synchronous state snapshots. */
   val StateSyncCheckpointEnabledKey: String = "spark.openivm.stateSync.checkpoint.enabled"
@@ -60,11 +66,49 @@ object FeatureGate {
   val StateSyncAsyncEnabledKey: String           = "spark.openivm.stateSync.async.enabled"
   val StateSyncCheckpointReuseEnabledKey: String = "spark.openivm.stateSync.checkpointReuse.enabled"
 
+  /** Consecutive failed asynchronous backup passes before the retry loop parks. Parked requests
+    * stay pending: the next asynchronous request or the session-end drain publishes them.
+    */
+  val StateSyncAsyncRetryMaxAttemptsKey: String  = "spark.openivm.stateSync.async.retry.maxAttempts"
+  val StateSyncAsyncRetryMaxAttemptsDefault: Int = 8
+
+  /** Delay before the first retry of a failed asynchronous pass; it doubles up to the maximum. */
+  val StateSyncAsyncRetryBackoffKey: String        = "spark.openivm.stateSync.async.retry.backoff"
+  val StateSyncAsyncRetryBackoffDefault: String    = "1s"
+  val StateSyncAsyncRetryMaxBackoffKey: String     = "spark.openivm.stateSync.async.retry.maxBackoff"
+  val StateSyncAsyncRetryMaxBackoffDefault: String = "30s"
+
+  /** How long application end and JVM shutdown wait for pending asynchronous publications,
+    * retrying failed passes, before RocksDB closes.
+    */
+  val StateSyncDrainTimeoutKey: String     = "spark.openivm.stateSync.drainTimeout"
+  val StateSyncDrainTimeoutDefault: String = "120s"
+
   /** Number of newest published state-sync snapshot generations kept under [[StateSyncUriKey]];
     * older generations are deleted after each publish. Restore only reads the newest one. Minimum 2.
     */
   val StateSyncRetainGenerationsKey: String  = "spark.openivm.stateSync.retainGenerations"
   val StateSyncRetainGenerationsDefault: Int = 10
+
+  /** Whether an application must hold the writer lease of its [[StateSyncUriKey]] root before it changes or
+    * publishes OpenIVM state (default `true`), so two applications never overwrite each other's views. Turn it off
+    * only where nothing can take the lease atomically and one application at most ever writes the root.
+    */
+  val StateSyncWriterLeaseEnabledKey: String = "spark.openivm.stateSync.writerLease.enabled"
+
+  /** How long a writer lease stays valid without renewal (default `120s`, at least `1s`, read at startup). The
+    * holder renews it every quarter of this; another application takes over a lost driver's lease a quarter after
+    * it expires.
+    */
+  val StateSyncWriterLeaseTtlKey: String     = "spark.openivm.stateSync.writerLease.ttl"
+  val StateSyncWriterLeaseTtlDefault: String = "120s"
+
+  /** How long a command waits for the writer lease of another application that stopped renewing it, as a lost
+    * driver's does, before it is refused (default one and a half times this application's TTL; `0` refuses at once).
+    * Such a lease expires a TTL and a quarter after its last renewal, and the command then takes it over. A holder that
+    * renews its lease while the command waits is running, and the command is refused then. Read per session.
+    */
+  val StateSyncWriterLeaseWaitKey: String = "spark.openivm.stateSync.writerLease.wait"
 
   /** Whether OpenIVM deletes staging, view-delta and trigger locations that no durable state
     * references any more (default `true`).
@@ -85,11 +129,12 @@ object FeatureGate {
   val TelemetryOneLakeRetentionKey: String     = "spark.openivm.telemetry.oneLakeDir.retention"
   val TelemetryOneLakeRetentionDefault: String = "7d"
 
-  /** Required Hadoop filesystem root for archived native streaming checkpoints.
+  /** Hadoop filesystem root for archived native streaming checkpoints.
     *
     * Managed Spark environments should point this at durable file storage outside
     * the managed table namespace, for example a OneLake
-    * ``Files/_openivm-archive`` directory.
+    * ``Files/_openivm-archive`` directory. Unset, an application with a home
+    * lakehouse (see [[LakehouseRoots]]) uses that lakehouse's ``Files/_openivm-archive``.
     */
   val StreamingCheckpointArchiveUriKey: String =
     "spark.openivm.streaming.checkpointArchive.uri"
@@ -116,8 +161,10 @@ object FeatureGate {
     * exists for managed Fabric Spark, whose driver log4j is only reachable
     * through a browser-authenticated Spark UI: the benchmark harness cannot
     * scrape the driver log there, so without this mirror the classification
-    * spans never reach dbt-server. Unset preserves the historical log-only
-    * behavior; when set, a failed write is fatal (never a silent gap).
+    * spans never reach dbt-server. Unset, an application with a home lakehouse
+    * (see [[LakehouseRoots]]) mirrors to its ``Files/_openivm-telemetry``; otherwise
+    * the historical log-only behavior is preserved. When a directory applies, a
+    * failed write is fatal (never a silent gap).
     */
   val OneLakeTelemetryDirKey: String = "spark.openivm.telemetry.oneLakeDir"
 
@@ -241,6 +288,21 @@ object FeatureGate {
   val CreateCatalogPublicationDefaultMaxConcurrent: Int = 32
   val CreateCatalogPublicationMaximum: Int              = 32
 
+  /** Session refresh policy of a `CREATE [OR REPLACE] MATERIALIZED VIEW` without a `REFRESH POLICY` clause:
+    * `AUTO` (when unset), `FULL`, `INCREMENTAL` or `INCREMENTAL STRICT`. An explicit clause wins, and CREATE records the
+    * resolved policy on the view, so changing the setting never changes an existing view.
+    */
+  val CreateDefaultRefreshPolicyKey: String = "spark.openivm.create.defaultRefreshPolicy"
+
+  /** Session default for the raw Delta inputs a `CREATE MATERIALIZED VIEW` does not annotate: a comma-separated list
+    * of databases, such as `lakehouse.schema` or `schema`, whose inputs skip change commits. Each entry resolves
+    * through the session catalog and matches an input by location, after views are expanded. An entry that names the
+    * view's own database fails CREATE. An input's `openivm.skipChangeCommits` table property overrides the list, and
+    * every other input stays exact. CREATE records each input's choice, so changing the setting never changes an
+    * existing view. Read per statement, so `SET` can change it. Unset by default.
+    */
+  val DeltaInputsSkipChangeCommitsDatabasesKey: String = "spark.openivm.deltaInputs.skipChangeCommits.databases"
+
   /** Capture a Spark `EXPLAIN FORMATTED` physical plan per executed refresh
     * statement, recorded alongside the SQL in the query log. Default OFF so it
     * never adds planning/formatting overhead to a benchmark run — enable it
@@ -264,8 +326,10 @@ object FeatureGate {
     *    at CREATE time with a clear error). Backing Delta tables of MVs are auto-created with the same
     *    table property so MV-over-MV cascade continues to work end-to-end.
     *
-    * Mutually exclusive at session scope.  Default `intercept` preserves
-    * backwards-compatibility for every existing user / test.
+    * Mutually exclusive at session scope. Unset, the mode is `cdf` when the
+    * application's default filesystem is on OneLake, where writers outside the
+    * session bypass interception, and `intercept` everywhere else, which keeps
+    * every existing intercept deployment unchanged.
     */
   val ChangeFeedModeKey: String = "spark.openivm.changeFeed.mode"
 
@@ -408,7 +472,7 @@ object FeatureGate {
 
   /** Cache a WINDOW_PARTITION snapshot when both target writes read the
     * result-diff key set or a single-pass `REPLACE WHERE` program reads the
-    * new rows twice. Default OFF.
+    * new rows twice. Default ON.
     */
   val WindowSnapshotCacheEnabledKey: String = "spark.openivm.refresh.windowSnapshotCache.enabled"
 
@@ -445,19 +509,51 @@ object FeatureGate {
 
   /** Fast-exit a CDF refresh when every source-table Delta commit since the
     * last consumed version is metadata-only / dataChange=false NOOP. Default
-    * OFF: the legacy empty-batch guard remains unchanged, and this opt-in skips
-    * the heavier per-MV refresh phases only when [[DeltaCommitClassifier]]
-    * proves that the advanced Delta versions contain no row changes.
+    * ON: the heavier per-MV refresh phases are skipped only when
+    * [[DeltaCommitClassifier]] proves that the advanced Delta versions contain
+    * no row changes. Flip OFF to keep only the legacy empty-batch guard.
     */
   val NoopFastExitEnabledKey: String = "spark.openivm.refresh.noopFastExit.enabled"
 
   /** Let an INCREMENTAL STRICT refresh recompute its view from one captured snapshot of every source when
     * the change rows of a source cannot be applied: its consumed version is missing, Delta no longer holds
-    * the range, a commit replaced its rows, or it is now a different physical Delta table. The view keeps
+    * the range, a commit replaced its rows, a column the view reads changed physical identity (dropped and
+    * added again), or it is now a different physical Delta table. The view keeps
     * its STRICT policy and the refresh reports `correctness_repair_executed`. Default OFF: such a refresh
     * fails. Every other reason for a recompute still fails a STRICT refresh.
     */
   val StrictRepairEnabledKey: String = "spark.openivm.refresh.strictRepair.enabled"
+
+  /** Let CREATE freeze a skipping Delta input's lower clock bound, such as
+    * `ymd >= date_format(date_sub(current_date(), 7), 'yyyyMMdd')`, so its retained-row capture reads only rows a
+    * later evaluation can select. Default ON. Off, a new view retains its whole input as before. Views keep what
+    * they recorded at CREATE either way.
+    */
+  val RetainedClockFloorEnabledKey: String = "spark.openivm.deltaInputs.retainedClockFloor.enabled"
+
+  /** Let a refresh read a Delta input that `CREATE OR REPLACE TABLE` or `REPLACE TABLE` replaced in place as the exact
+    * difference between the rows its view last read and the rows it reads now, and maintain the view incrementally.
+    * Default ON. Off, such a replacement resets the input and the refresh rebuilds the view, as before.
+    */
+  val ReplacementDiffEnabledKey: String = "spark.openivm.deltaInputs.replacementDiff.enabled"
+
+  /** Let one look at a Delta table version settle Delta's deletion-vector check for every scan of that version in a
+    * query, instead of a listing of the table's files per scan
+    * ([[org.openivm.spark.optimizer.DeletionVectorScans]]). Default ON. Off, Delta's planner lists the files again
+    * for each scan, as before.
+    */
+  val DeletionVectorScansEnabledKey: String = "spark.openivm.optimizer.deletionVectorScans.enabled"
+
+  /** Let OpenIVM's own plans compare text with a column on its bytes wherever a Parquet pushdown or Delta's file
+    * statistics could narrow the scan inexactly ([[org.openivm.spark.optimizer.TextScanGuard]], #562). Default ON.
+    * Off, those comparisons are pushed into the scan as before.
+    */
+  val TextScanGuardEnabledKey: String = "spark.openivm.optimizer.textScanGuard.enabled"
+
+  /** Set only on the session clones OpenIVM runs its own work on, so the text scan guard never rewrites a user's
+    * query.
+    */
+  val TextScanGuardScopeKey: String = "spark.openivm.internal.textScanGuard"
 
   /** Let CREATE MATERIALIZED VIEW accept an incrementally maintained query that contains a random or
     * time-dependent expression (`rand()`, `uuid()`, `current_date()`, …). Default OFF: incremental
@@ -466,6 +562,48 @@ object FeatureGate {
     * always accepted. Read from the session conf, so one CREATE can opt in with `SET`.
     */
   val AllowNonDeterministicKey: String = "spark.openivm.create.allowNonDeterministic"
+
+  /** Let `EXPLAIN CREATE MATERIALIZED VIEW` and `SHOW REFRESH SQL FOR CREATE MATERIALIZED VIEW` register an empty
+    * stand-in for the view they compile, so a later dry run can read a view that was only explained, as a dbt DAG
+    * checked in dependency order does. A stand-in is an empty Delta table at a scratch path of the driver, outside
+    * every database, and only a dry run resolves the view's name to it, while the catalog has nothing by that name.
+    * A dry run never creates or drops anything in the catalog either way. Default OFF. Read from the session conf.
+    */
+  val ExplainStandInsKey: String = "spark.openivm.explain.standIns"
+
+  /** Whether CREATE may maintain a view that reads the clock as CLOCK_WINDOW_RECOMPUTE when no exact clocked strategy
+    * accepts it. When false, such a view gets the verdict it had without that strategy; views already created with it
+    * keep refreshing. Read from the session conf. Default true.
+    */
+  val ClockWindowEnabledKey: String = "spark.openivm.clockWindow.enabled"
+
+  /** Largest input, in bytes of its current Delta snapshot, that a CLOCK_WINDOW_RECOMPUTE view reads whole at each
+    * refresh because no lower-bound clock window bounds it (a lookup such as a small dimension). CREATE refuses a
+    * larger one. A refresh always runs and records an input that has since outgrown it in its refresh evidence.
+    * Accepts byte strings such as `16m`. Default 16 MiB. A view's TBLPROPERTIES
+    * ('openivm.clockWindow.maxLookupBytes' = ...) set its own limit instead.
+    */
+  val ClockWindowMaxLookupBytesKey: String = "spark.openivm.clockWindow.maxLookupBytes"
+
+  val ClockWindowMaxLookupBytesDefault: Long = 16L * 1024L * 1024L
+
+  /** Largest probe, in bytes of its current Delta snapshot, that a CLOCK_WINDOW_RECOMPUTE view reads at each refresh.
+    * A probe is an input no clock window bounds whose rows reach the result only by matching keys: equi-joined to a
+    * side whose every read is bounded, or filtered to constant keys. Its scan reads the columns the view uses. CREATE
+    * refuses a larger one; a refresh stops with CLOCK_WINDOW_PROBE_TOO_LARGE before it scans one that has since
+    * outgrown it, and the view keeps its rows. Accepts byte strings such as `8g`. Default 8 GiB. A view's TBLPROPERTIES
+    * ('openivm.clockWindow.maxProbeBytes' = ...) set its own limit. A larger lookup limit admits a probe too.
+    */
+  val ClockWindowMaxProbeBytesKey: String = "spark.openivm.clockWindow.maxProbeBytes"
+
+  val ClockWindowMaxProbeBytesDefault: Long = 8L * 1024L * 1024L * 1024L
+
+  /** Whether a CLOCK_WINDOW_RECOMPUTE view in CDF or Delta-input mode keeps an input it reads whole only to summarize
+    * it, such as a global MAX or the latest row per key, as state next to the view, maintained from the input's changes,
+    * instead of reading the input whole at each refresh. Such an input is not a lookup, so no lookup limit applies to it.
+    * Read from the session conf. Default true.
+    */
+  val ClockWindowMaintainedReadsEnabledKey: String = "spark.openivm.clockWindow.maintainedReads.enabled"
 
   /** Compile-time cost model observability. Default OFF: when opted in, REFRESH
     * records the deterministic WorkloadFacts-derived cost hint in MV metadata.
@@ -478,6 +616,13 @@ object FeatureGate {
     * materialized source delta is empty.
     */
   val RuntimeEmptyDeltaSkipEnabledKey: String = "spark.openivm.refresh.runtimeEmptyDeltaSkip.enabled"
+
+  /** Consume, without writing the view, a refresh whose inputs only deleted rows and appended them again, as an
+    * in-place reload of a seed does, when their change rows cancel exactly, row for row (#459). The view's rows can't
+    * change, so it commits nothing and its cursors still advance. Default ON; an input that UPDATE
+    * or MERGE changed is probed only under [[RuntimeEmptyDeltaSkipEnabledKey]].
+    */
+  val NetZeroReloadSkipEnabledKey: String = "spark.openivm.refresh.netZeroReloadSkip.enabled"
 
   /** Optional process-wide admission for driver-heavy CREATE/REFRESH work.
     * Default OFF: normal dbt concurrency should scale like vanilla Spark CTAS.
@@ -499,22 +644,38 @@ object FeatureGate {
   def statePath(conf: SparkConf): Option[String] =
     conf.getOption(StatePathKey).map(_.trim).filter(_.nonEmpty)
 
+  /** The [[StatePathKey]] setting, else a local directory when the warehouse is not on the local filesystem (see
+    * [[LakehouseRoots.localStatePath]]).
+    */
   def statePath(spark: SparkSession): Option[String] =
-    statePath(spark.sparkContext.getConf)
+    SparkSessionAccess
+      .contextConfOption(spark, StatePathKey)
+      .map(_.trim)
+      .filter(_.nonEmpty)
+      .orElse(LakehouseRoots.localStatePath(spark))
 
-  /** Base directory for all openivm state paths: the [[StatePathKey]] override
-    * when set, otherwise `spark.sql.warehouse.dir`. */
+  /** Base directory for all openivm state paths: [[statePath]] when it has one, otherwise `spark.sql.warehouse.dir`. */
   def stateWarehouse(spark: SparkSession): String =
     statePath(spark).getOrElse(spark.conf.get("spark.sql.warehouse.dir"))
 
   def stateSyncUri(conf: SparkConf): Option[String] =
     conf.getOption(StateSyncUriKey).map(_.trim).filter(_.nonEmpty)
 
+  /** The [[StateSyncUriKey]] setting, else the state-sync folder of the application's home lakehouse (see
+    * [[LakehouseRoots.home]]).
+    */
   def stateSyncUri(spark: SparkSession): Option[String] =
-    stateSyncUri(spark.sparkContext.getConf)
+    SparkSessionAccess
+      .contextConfOption(spark, StateSyncUriKey)
+      .map(_.trim)
+      .filter(_.nonEmpty)
+      .orElse(LakehouseRoots.stateSyncUri(spark))
+
+  def stateSyncIncrementalEnabled(spark: SparkSession): Boolean =
+    SparkSessionAccess.contextConfBoolean(spark, StateSyncIncrementalEnabledKey, default = false)
 
   def stateSyncCheckpointEnabled(spark: SparkSession): Boolean =
-    boolConf(spark.sparkContext.getConf, StateSyncCheckpointEnabledKey, default = false)
+    SparkSessionAccess.contextConfBoolean(spark, StateSyncCheckpointEnabledKey, default = false)
 
   def stateSyncAsyncEnabled(spark: SparkSession): Boolean =
     spark.conf
@@ -522,11 +683,51 @@ object FeatureGate {
       .map(_.toBoolean)
       .getOrElse(boolConf(spark.sparkContext.getConf, StateSyncAsyncEnabledKey, default = true))
 
+  def stateSyncAsyncRetryMaxAttempts(spark: SparkSession): Int =
+    math.max(
+      1,
+      sessionConf(spark, StateSyncAsyncRetryMaxAttemptsKey).fold(StateSyncAsyncRetryMaxAttemptsDefault)(_.toInt)
+    )
+
+  def stateSyncAsyncRetryBackoffMs(spark: SparkSession): Long =
+    JavaUtils.timeStringAsMs(
+      sessionConf(spark, StateSyncAsyncRetryBackoffKey).getOrElse(StateSyncAsyncRetryBackoffDefault)
+    )
+
+  def stateSyncAsyncRetryMaxBackoffMs(spark: SparkSession): Long =
+    JavaUtils.timeStringAsMs(
+      sessionConf(spark, StateSyncAsyncRetryMaxBackoffKey).getOrElse(StateSyncAsyncRetryMaxBackoffDefault)
+    )
+
+  def stateSyncDrainTimeoutMs(spark: SparkSession): Long =
+    JavaUtils.timeStringAsMs(spark.sparkContext.getConf.get(StateSyncDrainTimeoutKey, StateSyncDrainTimeoutDefault))
+
+  private def sessionConf(spark: SparkSession, key: String): Option[String] =
+    spark.conf.getOption(key).orElse(spark.sparkContext.getConf.getOption(key)).map(_.trim).filter(_.nonEmpty)
+
   def stateSyncCheckpointReuseEnabled(spark: SparkSession): Boolean =
     boolConf(spark.sparkContext.getConf, StateSyncCheckpointReuseEnabledKey, default = false)
 
   def stateSyncRetainGenerations(spark: SparkSession): Int =
     math.max(2, spark.sparkContext.getConf.getInt(StateSyncRetainGenerationsKey, StateSyncRetainGenerationsDefault))
+
+  def stateSyncWriterLeaseEnabled(spark: SparkSession): Boolean =
+    SparkSessionAccess.contextConfBoolean(spark, StateSyncWriterLeaseEnabledKey, default = true)
+
+  def stateSyncWriterLeaseTtlMs(spark: SparkSession): Long =
+    math.max(
+      1000L,
+      JavaUtils.timeStringAsMs(
+        SparkSessionAccess
+          .contextConfOption(spark, StateSyncWriterLeaseTtlKey)
+          .getOrElse(StateSyncWriterLeaseTtlDefault)
+      )
+    )
+
+  def stateSyncWriterLeaseWaitMs(spark: SparkSession): Long =
+    sessionConf(spark, StateSyncWriterLeaseWaitKey)
+      .map(value => math.max(0L, JavaUtils.timeStringAsMs(value)))
+      .getOrElse(stateSyncWriterLeaseTtlMs(spark) * 3L / 2L)
 
   def gcEnabled(spark: SparkSession): Boolean =
     boolConf(spark.sparkContext.getConf, GcEnabledKey, default = true)
@@ -549,11 +750,13 @@ object FeatureGate {
       .filter(_.nonEmpty)
       .map(_.stripSuffix("/"))
 
+  /** The [[StreamingCheckpointArchiveUriKey]] setting, else the archive folder of the application's home lakehouse. */
   def streamingCheckpointArchiveUri(spark: SparkSession): Option[String] =
     spark.conf
       .getOption(StreamingCheckpointArchiveUriKey)
       .map(_.trim)
       .filter(_.nonEmpty)
+      .orElse(LakehouseRoots.checkpointArchive(spark))
       .map(_.stripSuffix("/"))
 
   def telemetryUri(spark: SparkSession): Option[String] =
@@ -563,12 +766,14 @@ object FeatureGate {
       .map(_.trim)
       .filter(_.nonEmpty)
 
+  /** The [[OneLakeTelemetryDirKey]] setting, else the telemetry folder of the application's home lakehouse. */
   def oneLakeTelemetryDir(spark: SparkSession): Option[String] =
     spark.conf
       .getOption(OneLakeTelemetryDirKey)
       .orElse(spark.sparkContext.getConf.getOption(OneLakeTelemetryDirKey))
       .map(_.trim)
       .filter(_.nonEmpty)
+      .orElse(LakehouseRoots.telemetryDir(spark))
 
   def catalogBackend(spark: SparkSession): String = {
     val backend = spark.conf.getOption(CatalogBackendKey).getOrElse("rocksdb").trim.toLowerCase(java.util.Locale.ROOT)
@@ -586,7 +791,7 @@ object FeatureGate {
       .getOption(CatalogPathKey)
       .map(_.trim)
       .filter(_.nonEmpty)
-      .getOrElse(spark.conf.get("spark.sql.warehouse.dir").stripSuffix("/") + "/_openivm_catalog")
+      .getOrElse(LakehouseRoots.workRoot(spark).stripSuffix("/") + "/_openivm_catalog")
 
   private def boolConf(conf: SparkConf, key: String, default: Boolean): Boolean =
     conf.getBoolean(key, default)
@@ -644,6 +849,30 @@ object FeatureGate {
 
   def createCatalogPublicationMaxConcurrent(spark: SparkSession): Int =
     createCatalogPublicationMaxConcurrent(spark.sparkContext.getConf)
+
+  /** The refresh policy that [[CreateDefaultRefreshPolicyKey]] gives a CREATE without a `REFRESH POLICY` clause. */
+  def createDefaultRefreshPolicy(spark: SparkSession): RefreshPolicy =
+    spark.conf.getOption(CreateDefaultRefreshPolicyKey).map(_.trim).filter(_.nonEmpty) match {
+      case None => RefreshPolicy.Auto
+      case Some(value) =>
+        try RefreshPolicy.fromSql(value.split("\\s+").mkString(" "))
+        catch {
+          case _: IllegalArgumentException =>
+            throw new IllegalArgumentException(
+              s"$CreateDefaultRefreshPolicyKey must be AUTO, FULL, INCREMENTAL or INCREMENTAL STRICT, found '$value'"
+            )
+        }
+    }
+
+  /** The entries of [[DeltaInputsSkipChangeCommitsDatabasesKey]], in order and without blanks or repeats. */
+  def deltaInputsSkipChangeCommitsDatabases(spark: SparkSession): Seq[String] =
+    spark.conf
+      .getOption(DeltaInputsSkipChangeCommitsDatabasesKey)
+      .toSeq
+      .flatMap(_.split(','))
+      .map(_.trim)
+      .filter(_.nonEmpty)
+      .distinct
 
   def explainCaptureEnabled(spark: SparkSession): Boolean =
     boolConf(spark.sparkContext.getConf, ExplainCaptureKey, default = false)
@@ -726,7 +955,7 @@ object FeatureGate {
     windowSinglePassReplaceEnabled(spark.sparkContext.getConf)
 
   def guardResolutionReuseEnabled(spark: SparkSession): Boolean =
-    spark.conf.get(GuardResolutionReuseEnabledKey, "false").toBoolean
+    spark.conf.get(GuardResolutionReuseEnabledKey, "true").toBoolean
 
   def windowCascadeMergeEnabled(conf: SparkConf): Boolean =
     boolConf(conf, WindowCascadeMergeEnabledKey, default = true)
@@ -738,10 +967,10 @@ object FeatureGate {
     spark.conf
       .getOption(WindowTopOneAppendEnabledKey)
       .map(_.toBoolean)
-      .getOrElse(boolConf(spark.sparkContext.getConf, WindowTopOneAppendEnabledKey, default = false))
+      .getOrElse(boolConf(spark.sparkContext.getConf, WindowTopOneAppendEnabledKey, default = true))
 
   def windowSnapshotCacheEnabled(conf: SparkConf): Boolean =
-    boolConf(conf, WindowSnapshotCacheEnabledKey, default = false)
+    boolConf(conf, WindowSnapshotCacheEnabledKey, default = true)
 
   def windowSnapshotCacheEnabled(spark: SparkSession): Boolean =
     windowSnapshotCacheEnabled(spark.sparkContext.getConf)
@@ -765,7 +994,7 @@ object FeatureGate {
       .getOrElse(boolConf(spark.sparkContext.getConf, ProjectionCandidateLimitEnabledKey, default = false))
 
   def noopFastExitEnabled(conf: SparkConf): Boolean =
-    boolConf(conf, NoopFastExitEnabledKey, default = false)
+    boolConf(conf, NoopFastExitEnabledKey, default = true)
 
   def noopFastExitEnabled(spark: SparkSession): Boolean =
     noopFastExitEnabled(spark.sparkContext.getConf)
@@ -776,11 +1005,69 @@ object FeatureGate {
       .orElse(spark.sparkContext.getConf.getOption(StrictRepairEnabledKey))
       .exists(_.trim.equalsIgnoreCase("true"))
 
+  def retainedClockFloorEnabled(spark: SparkSession): Boolean =
+    spark.conf
+      .getOption(RetainedClockFloorEnabledKey)
+      .orElse(spark.sparkContext.getConf.getOption(RetainedClockFloorEnabledKey))
+      .forall(!_.trim.equalsIgnoreCase("false"))
+
+  def deletionVectorScansEnabled(spark: SparkSession): Boolean =
+    spark.conf
+      .getOption(DeletionVectorScansEnabledKey)
+      .orElse(spark.sparkContext.getConf.getOption(DeletionVectorScansEnabledKey))
+      .forall(!_.trim.equalsIgnoreCase("false"))
+
+  def textScanGuardEnabled(spark: SparkSession): Boolean =
+    spark.conf
+      .getOption(TextScanGuardEnabledKey)
+      .orElse(spark.sparkContext.getConf.getOption(TextScanGuardEnabledKey))
+      .forall(!_.trim.equalsIgnoreCase("false"))
+
+  def replacementDiffEnabled(spark: SparkSession): Boolean =
+    spark.conf
+      .getOption(ReplacementDiffEnabledKey)
+      .orElse(spark.sparkContext.getConf.getOption(ReplacementDiffEnabledKey))
+      .forall(!_.trim.equalsIgnoreCase("false"))
+
   def allowNonDeterministic(spark: SparkSession): Boolean =
     spark.conf
       .getOption(AllowNonDeterministicKey)
       .orElse(spark.sparkContext.getConf.getOption(AllowNonDeterministicKey))
       .exists(_.trim.equalsIgnoreCase("true"))
+
+  def explainStandIns(spark: SparkSession): Boolean =
+    spark.conf
+      .getOption(ExplainStandInsKey)
+      .orElse(spark.sparkContext.getConf.getOption(ExplainStandInsKey))
+      .exists(_.trim.equalsIgnoreCase("true"))
+
+  def clockWindowEnabled(spark: SparkSession): Boolean =
+    spark.conf
+      .getOption(ClockWindowEnabledKey)
+      .orElse(spark.sparkContext.getConf.getOption(ClockWindowEnabledKey))
+      .forall(!_.trim.equalsIgnoreCase("false"))
+
+  def clockWindowMaxLookupBytes(spark: SparkSession): Long =
+    spark.conf
+      .getOption(ClockWindowMaxLookupBytesKey)
+      .orElse(spark.sparkContext.getConf.getOption(ClockWindowMaxLookupBytesKey))
+      .flatMap(value => scala.util.Try(org.apache.spark.network.util.JavaUtils.byteStringAsBytes(value.trim)).toOption)
+      .filter(_ >= 0L)
+      .getOrElse(ClockWindowMaxLookupBytesDefault)
+
+  def clockWindowMaintainedReadsEnabled(spark: SparkSession): Boolean =
+    spark.conf
+      .getOption(ClockWindowMaintainedReadsEnabledKey)
+      .orElse(spark.sparkContext.getConf.getOption(ClockWindowMaintainedReadsEnabledKey))
+      .forall(!_.trim.equalsIgnoreCase("false"))
+
+  def clockWindowMaxProbeBytes(spark: SparkSession): Long =
+    spark.conf
+      .getOption(ClockWindowMaxProbeBytesKey)
+      .orElse(spark.sparkContext.getConf.getOption(ClockWindowMaxProbeBytesKey))
+      .flatMap(value => scala.util.Try(org.apache.spark.network.util.JavaUtils.byteStringAsBytes(value.trim)).toOption)
+      .filter(_ >= 0L)
+      .getOrElse(ClockWindowMaxProbeBytesDefault)
 
   def costModelEnabled(conf: SparkConf): Boolean =
     boolConf(conf, CostModelEnabledKey, default = false)
@@ -793,6 +1080,12 @@ object FeatureGate {
 
   def runtimeEmptyDeltaSkipEnabled(spark: SparkSession): Boolean =
     runtimeEmptyDeltaSkipEnabled(spark.sparkContext.getConf)
+
+  def netZeroReloadSkipEnabled(spark: SparkSession): Boolean =
+    spark.conf
+      .getOption(NetZeroReloadSkipEnabledKey)
+      .orElse(spark.sparkContext.getConf.getOption(NetZeroReloadSkipEnabledKey))
+      .forall(!_.trim.equalsIgnoreCase("false"))
 
   def driverAdmissionEnabled(conf: SparkConf): Boolean =
     boolConf(conf, DriverAdmissionEnabledKey, default = false)

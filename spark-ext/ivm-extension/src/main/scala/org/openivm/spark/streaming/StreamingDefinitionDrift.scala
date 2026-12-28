@@ -1,6 +1,7 @@
 package org.openivm.spark.streaming
 
 import com.fasterxml.jackson.databind.{JsonNode, ObjectMapper}
+import com.fasterxml.jackson.databind.node.ObjectNode
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.analysis.UnresolvedRelation
@@ -12,6 +13,7 @@ import org.openivm.spark.commands.CreateStreamingTableCommand
 
 import scala.collection.mutable.ArrayBuffer
 import scala.jdk.CollectionConverters._
+import scala.util.Try
 
 /** Recognizes definition drift that cannot change what a streaming table writes, so reconciliation
   * resumes the owned checkpoint instead of rebuilding the target and replaying every source snapshot.
@@ -28,13 +30,17 @@ private[streaming] object StreamingDefinitionDrift {
     */
   val IgnoreAnalyzedPlanDriftKey: String = "spark.openivm.streaming.definition.ignoreAnalyzedPlanDrift"
 
-  private val Mapper         = new ObjectMapper()
-  private val OutputMarker   = "output=["
-  private val PrunedOutput   = "output=<relation-output>"
-  private val SchemaField    = "schema"
-  private val OptionsField   = "options"
-  private val AnalyzedField  = "analyzedPlan"
-  private val SourcesField   = "sources"
+  private val Mapper        = new ObjectMapper()
+  private val OutputMarker  = "output=["
+  private val PrunedOutput  = "output=<relation-output>"
+  private val SchemaField   = "schema"
+  private val OptionsField  = "options"
+  private val AnalyzedField = "analyzedPlan"
+  private val SourcesField  = "sources"
+  private val OutputField   = "outputSchema"
+  private val MarksField    = "watermarks"
+  // Semantic fields a read signature covers on the columns a stream reads, without comments.
+  private val ReadCovered    = Set(AnalyzedField, OutputField, MarksField)
   private val QuotedContexts = Set('"', '`')
 
   /** Whether analyzer encoding drift of an unchanged declaration resumes the owned checkpoint.
@@ -134,36 +140,106 @@ private[streaming] object StreamingDefinitionDrift {
   /** Whether a stored definition and a requested one describe the same stream although their
     * fingerprints differ.
     *
-    * Every semantic field except the analyzed plan and source schemas must be equal. Each stored
-    * source column must still exist unchanged, which admits only added columns. The analyzed plans
-    * must match once relation output lists are ignored, so an added column cannot reach the query;
-    * `ignoreAnalyzedPlan` skips that comparison. View-expanded declarations are never resumable here,
-    * because a redefined view leaves the declaration unchanged.
+    * When both definitions carry matching read signatures (#297), the plan, output schema, watermarks and source
+    * schemas agree on the source columns the query reads, without column comments, and a source Delta reads natively
+    * keeps every column it had. The signature digests the expanded plan, so with every other semantic field equal the
+    * stream resumes, even when its declaration expands a view or binds a raw Delta source. A stream with a retained
+    * lookup does not: that state is bound to its exact admission scope, which drift changes.
     *
-    * @param storedSemanticJson semantic JSON persisted in the owned target's manifest
-    * @param requested          freshly analyzed definition for the submitted declaration
-    * @param expandsViews       whether the submitted declaration expanded a view
-    * @param ignoreAnalyzedPlan whether analyzer encoding drift of an unchanged declaration is accepted
+    * Otherwise the original rules apply, and a source Delta reads natively must still keep every column it had when
+    * both definitions carry read signatures. Every semantic field except the analyzed plan and source schemas must be
+    * equal. Each stored source column must still exist unchanged, which admits only added columns. The analyzed plans
+    * must match once relation output lists are ignored, so an added column cannot reach the query;
+    * `ignoreAnalyzedPlan` skips that comparison. Expanded declarations are never resumable by these rules, because a
+    * redefined view leaves the declaration unchanged.
+    *
+    * @param storedSemanticJson  semantic JSON persisted in the owned target's manifest
+    * @param requested           freshly analyzed definition for the submitted declaration
+    * @param expandsViews        whether resolving the submitted declaration expanded a view or bound a raw Delta source
+    * @param ignoreAnalyzedPlan  whether analyzer encoding drift of an unchanged declaration is accepted
+    * @param storedReadSignature read signature persisted in the owned target's manifest
     */
   def resumable(
       storedSemanticJson: String,
       requested: StreamingTableDefinition,
       expandsViews: Boolean,
-      ignoreAnalyzedPlan: Boolean
-  ): Boolean =
-    !expandsViews && {
-      val stored = Mapper.readTree(StreamingTableDefinition.normalizeSemanticJson(storedSemanticJson))
-      val next   = Mapper.readTree(StreamingTableDefinition.normalizeSemanticJson(requested.semanticJson))
+      ignoreAnalyzedPlan: Boolean,
+      storedReadSignature: Option[String] = None
+  ): Boolean = {
+    val stored = Mapper.readTree(StreamingTableDefinition.normalizeSemanticJson(storedSemanticJson))
+    val next   = Mapper.readTree(StreamingTableDefinition.normalizeSemanticJson(requested.semanticJson))
+    val signatures = for {
+      before <- storedReadSignature.flatMap(readSignature)
+      after  <- requested.readSignature.flatMap(readSignature)
+    } yield (before, after)
+    // Delta restarts a stream it reads natively only while that source keeps every column it had.
+    val keepsNatives = signatures.forall { case (before, after) => keepsNativeColumns(before, after) }
+    // A retained lookup is keyed by the exact admission scope, which drift changes.
+    val reads = requested.lookupVersions.isEmpty && keepsNatives &&
+      signatures.exists { case (before, after) => before.digest == after.digest } &&
       fieldNames(stored, next).forall {
-        case SourcesField => sourcesResumable(stored.get(SourcesField), next.get(SourcesField), requested)
-        case AnalyzedField =>
-          ignoreAnalyzedPlan || {
-            val before = textField(stored, AnalyzedField).flatMap(withoutRelationOutputs)
-            before.nonEmpty && before == textField(next, AnalyzedField).flatMap(withoutRelationOutputs)
-          }
-        case field => stored.get(field) == next.get(field)
+        case SourcesField =>
+          sourcesResumable(stored.get(SourcesField), next.get(SourcesField), requested, (_, _) => true)
+        case field if ReadCovered(field) => true
+        case field                       => stored.get(field) == next.get(field)
       }
+    reads || keepsNatives && !expandsViews && fieldNames(stored, next).forall {
+      case SourcesField =>
+        sourcesResumable(stored.get(SourcesField), next.get(SourcesField), requested, addedColumnsOnly)
+      case AnalyzedField =>
+        ignoreAnalyzedPlan || {
+          val before = textField(stored, AnalyzedField).flatMap(withoutRelationOutputs)
+          before.nonEmpty && before == textField(next, AnalyzedField).flatMap(withoutRelationOutputs)
+        }
+      case field => stored.get(field) == next.get(field)
     }
+  }
+
+  /** What drift resumable by its read signature leaves unchanged in `definition` (#297): that signature and every
+    * semantic field it does not cover, without source schemas. None without a read signature.
+    */
+  def readIdentity(definition: StreamingTableDefinition): Option[String] =
+    for {
+      signature <- definition.readSignature.flatMap(readSignature)
+      semantic <- Some(Mapper.readTree(StreamingTableDefinition.normalizeSemanticJson(definition.semanticJson)))
+        .collect { case node: ObjectNode => node }
+    } yield {
+      ReadCovered.foreach(field => semantic.remove(field))
+      semantic.path(SourcesField).elements().asScala.foreach {
+        case source: ObjectNode => source.remove(SchemaField)
+        case _                  => ()
+      }
+      StreamingTableDefinition.sha256(s"${Mapper.writeValueAsString(semantic)}\n${signature.digest}")
+    }
+
+  /** Whether a manifest lacks the read signature this extension version records. */
+  def recordsReads(stored: Option[String], requested: StreamingTableDefinition): Boolean =
+    requested.readSignature.flatMap(readSignature).nonEmpty && stored.flatMap(readSignature).isEmpty
+
+  private final case class ReadSignature(digest: String, columns: Map[String, Map[String, String]])
+
+  private def readSignature(json: String): Option[ReadSignature] =
+    Try {
+      val root = Mapper.readTree(json)
+      require(root.path("v").asInt() == 1 && root.path("digest").isTextual)
+      val natives = root.path("columns")
+      val columns = natives.fieldNames().asScala.toSeq.map { occurrence =>
+        val node = natives.get(occurrence)
+        occurrence -> node.fieldNames().asScala.toSeq.map(name => name -> node.get(name).asText()).toMap
+      }
+      ReadSignature(root.get("digest").asText(), columns.toMap)
+    }.toOption
+
+  private def keepsNativeColumns(before: ReadSignature, after: ReadSignature): Boolean =
+    before.columns.forall { case (occurrence, columns) =>
+      after.columns.get(occurrence).exists(now => columns.forall { case (name, id) => now.get(name).contains(id) })
+    }
+
+  private def addedColumnsOnly(before: JsonNode, after: JsonNode): Boolean =
+    (for {
+      previous <- textField(before, SchemaField).flatMap(topLevelElements)
+      current  <- textField(after, SchemaField).flatMap(topLevelElements)
+    } yield previous.toSet.subsetOf(current.toSet)).getOrElse(false)
 
   /** Split a bracketed signature list into its top-level elements, honouring JSON strings, backtick
     * identifiers and nested `[]`, `()` and `<>`.
@@ -220,18 +296,15 @@ private[streaming] object StreamingDefinitionDrift {
   private def sourcesResumable(
       stored: JsonNode,
       requested: JsonNode,
-      definition: StreamingTableDefinition
+      definition: StreamingTableDefinition,
+      schemas: (JsonNode, JsonNode) => Boolean
   ): Boolean =
     stored != null && requested != null && stored.isArray && requested.isArray &&
       stored.size() == requested.size() &&
       stored.elements().asScala.zip(requested.elements().asScala).zipWithIndex.forall { case ((before, after), index) =>
         val operational = definition.sources.lift(index).map(_.operationalOptions.keySet).getOrElse(Set.empty)
         fieldNames(before, after).forall {
-          case SchemaField =>
-            (for {
-              previous <- textField(before, SchemaField).flatMap(topLevelElements)
-              current  <- textField(after, SchemaField).flatMap(topLevelElements)
-            } yield previous.toSet.subsetOf(current.toSet)).getOrElse(false)
+          case SchemaField => schemas(before, after)
           case OptionsField =>
             semanticOptions(before.get(OptionsField), operational) ==
               semanticOptions(after.get(OptionsField), operational)

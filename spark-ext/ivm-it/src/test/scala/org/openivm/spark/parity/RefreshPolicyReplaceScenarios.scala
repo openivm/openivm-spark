@@ -4,7 +4,12 @@ import java.util.concurrent.{CountDownLatch, TimeUnit}
 
 import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.delta.DeltaLog
-import org.openivm.spark.commands.{CommandConcurrencyInjection, MaterializedViewReplacement, SimulatedReplaceCrash}
+import org.openivm.spark.commands.{
+  CommandConcurrencyInjection,
+  MaterializedViewReplacement,
+  RefreshMutex,
+  SimulatedReplaceCrash
+}
 import org.openivm.spark.common.{FeatureGate, MvCatalog, MvMetadata, RefreshPolicy, RefreshTypeCode}
 import org.openivm.spark.parity.base.{IvmParityMode, IvmParitySpecBase}
 
@@ -51,6 +56,26 @@ abstract class RefreshPolicyReplaceScenarios extends IvmParitySpecBase("refresh-
       .map(_.getPath.getName)
       .filter(file => file.startsWith(id(name).table + "__") && file.contains("__ivm_r") && file != live.getName)
       .toSeq
+  }
+
+  private def start(result: Promise[Unit])(body: => Unit): Thread = {
+    val thread = new Thread(() => { result.complete(Try(body)); () })
+    thread.setDaemon(true)
+    thread.start()
+    thread
+  }
+
+  /** Whether `thread` waits for a command lock. */
+  private def parked(thread: Thread): Boolean =
+    thread.getState == Thread.State.WAITING &&
+      thread.getStackTrace
+        .find(_.getClassName.startsWith("org.openivm"))
+        .exists(_.getClassName.contains("RefreshMutex"))
+
+  private def awaitParked(thread: Thread): Unit = {
+    val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(120)
+    while (!parked(thread) && System.nanoTime() < deadline) Thread.sleep(50)
+    parked(thread) shouldBe true
   }
 
   it("creates an absent view exactly like CREATE") {
@@ -242,16 +267,6 @@ abstract class RefreshPolicyReplaceScenarios extends IvmParitySpecBase("refresh-
     val retired             = metadata(up).location
     val (paused, resume)    = (new CountDownLatch(1), new CountDownLatch(1))
     val (replaced, created) = (Promise[Unit](), Promise[Unit]())
-    def start(result: Promise[Unit])(body: => Unit): Thread = {
-      val thread = new Thread(() => { result.complete(Try(body)); () })
-      thread.start()
-      thread
-    }
-    def parked(thread: Thread): Boolean =
-      thread.getState == Thread.State.WAITING &&
-        thread.getStackTrace
-          .find(_.getClassName.startsWith("org.openivm"))
-          .exists(_.getClassName.contains("RefreshMutex"))
     start(replaced) {
       CommandConcurrencyInjection.withBeforeReplacePublication {
         paused.countDown()
@@ -271,6 +286,108 @@ abstract class RefreshPolicyReplaceScenarios extends IvmParitySpecBase("refresh-
     exists(retired) shouldBe false
     MvCatalog.lookup(spark, id(late)) shouldBe None
     assertMvCorrect(up, s"$upBody AND k > 1")
+  }
+
+  it("makes a CREATE over a view whose redefinition is in flight bind the generation that redefinition leaves") {
+    val source = s"rpr_${modeLabel}_inflight_src"
+    val first  = s"SELECT k, v FROM $source WHERE v > 0"
+    val second = s"SELECT k, v FROM $source WHERE v > 5"
+    table(source, "(1, 4, 'a'), (1, 7, 'b'), (2, 3, 'a'), (2, 9, 'c')")
+    for ((outcome, step) <- Seq("rollback", "publish").zipWithIndex) {
+      val up                  = s"rpr_${modeLabel}_inflight_$outcome"
+      val down                = s"${up}_child"
+      val published           = if (outcome == "publish") second else first
+      val expected            = s"SELECT k, SUM(v) AS total FROM ($published) u GROUP BY k"
+      val (paused, resume)    = (new CountDownLatch(1), new CountDownLatch(1))
+      val (replaced, created) = (Promise[Unit](), Promise[Unit]())
+      sql(s"CREATE MATERIALIZED VIEW $up REFRESH POLICY INCREMENTAL AS $first").collect()
+      val before = metadata(up)
+      start(replaced) {
+        CommandConcurrencyInjection.withBeforeReplacePublication {
+          paused.countDown()
+          resume.await(120, TimeUnit.SECONDS)
+          if (outcome == "rollback") throw new IllegalStateException("replace fails before publication")
+        }(replace(up, "REFRESH POLICY INCREMENTAL", second))
+      }
+      try {
+        paused.await(120, TimeUnit.SECONDS) shouldBe true
+        val reader  = spark.newSession()
+        val visible = MvCatalog.lookup(reader, id(up)).get
+        visible.copy(properties = visible.properties - journal) shouldBe before
+        assertMvCorrect(up, first)
+        reader.sql(s"CREATE TABLE ${up}_copy USING DELTA AS SELECT k, v FROM $up").collect()
+        assertMvCorrect(s"${up}_copy", first)
+        // Plain reads are safe, but a dependent definition must wait for a stable identity.
+        val stream = intercept[Exception](
+          spark.sql(s"CREATE STREAMING TABLE ${up}_stream AS SELECT k, v FROM STREAM $up").collect()
+        )
+        causes(stream).map(_.getMessage).mkString("\n") should include("has not published")
+        val creator = start(created) {
+          spark.sql(s"CREATE MATERIALIZED VIEW $down AS SELECT k, SUM(v) AS total FROM $up GROUP BY k").collect()
+        }
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(120)
+        while (!created.isCompleted && !parked(creator) && System.nanoTime() < deadline) Thread.sleep(50)
+        created.isCompleted shouldBe false
+      } finally resume.countDown()
+      Try(Await.result(replaced.future, 300.seconds)).isSuccess shouldBe (outcome == "publish")
+      Await.result(created.future, 300.seconds)
+      assertMvCorrect(s"${up}_copy", first)
+      if (outcome == "rollback") metadata(up) shouldBe before
+      metadata(down).properties("_ivm_direct_mv_dependency_map") should include(up)
+      assertMvCorrect(down, expected)
+      sql(s"INSERT INTO $source VALUES (3, ${6 + step}, 'd')")
+      refreshMv(up)
+      refreshMv(down)
+      assertMvCorrect(up, published)
+      assertMvCorrect(down, expected)
+    }
+  }
+
+  it("keeps an unchanged redefinition from waiting for a parent while it holds the view") {
+    val source = s"default.rpr_${modeLabel}_order_src"
+    val deps   = "_ivm_direct_mv_dependency_map"
+    table(source, "(1, 4, 'a'), (2, 9, 'b')")
+    for (shape <- Seq("unreadable", "stale")) {
+      // Qualified names sort the parent's lock key before the view's, as dbt renders them.
+      val (up, view) = (s"default.rpr_${modeLabel}_order_${shape}_a", s"default.rpr_${modeLabel}_order_${shape}_b")
+      val body       = s"SELECT k, SUM(v) AS total FROM $up GROUP BY k"
+      sql(s"CREATE MATERIALIZED VIEW $up AS SELECT k, v FROM $source").collect()
+      sql(s"CREATE MATERIALIZED VIEW $view AS $body").collect()
+      sql(s"INSERT INTO $source VALUES (3, 5, 'c')")
+      val stored = metadata(view)
+      val map    = stored.properties(deps)
+      // The redefinition resolves the view's parents from a missing or empty map, then waits for the view.
+      MvCatalog.upsert(
+        spark,
+        stored.copy(properties =
+          if (shape == "unreadable") stored.properties - deps
+          else stored.properties.updated(deps, map.replaceFirst("\"deps\":\\[.*\\]", "\"deps\":[]"))
+        )
+      )
+      val (held, release)                   = (new CountDownLatch(1), new CountDownLatch(1))
+      val (holder, replaced, child, parent) = (Promise[Unit](), Promise[Unit](), Promise[Unit](), Promise[Unit]())
+      start(holder)(RefreshMutex.withLock(view) { held.countDown(); release.await(120, TimeUnit.SECONDS); () })
+      held.await(120, TimeUnit.SECONDS) shouldBe true
+      awaitParked(start(replaced)(replace(view, "", body)))
+      MvCatalog.upsert(spark, stored)
+      // REFRESH of the view holds the parent while it waits for the view; REFRESH of the parent queues behind it.
+      awaitParked(start(child)(refreshMv(view)))
+      awaitParked(start(parent)(refreshMv(up)))
+      release.countDown()
+      Seq(holder, child, parent).foreach(done => Await.result(done.future, 120.seconds))
+      val outcome = Try(Await.result(replaced.future, 120.seconds))
+      if (shape == "unreadable")
+        causes(outcome.failed.get).map(_.getMessage).mkString("\n") should include(
+          "no authoritative direct managed-MV dependency map"
+        )
+      else outcome.get
+      metadata(view).properties(deps) shouldBe map
+      sql(s"INSERT INTO $source VALUES (4, 6, 'd')")
+      refreshMv(up)
+      refreshMv(view)
+      assertMvCorrect(up, s"SELECT k, v FROM $source")
+      assertMvCorrect(view, body)
+    }
   }
 
   it("leaves a failed in-place policy change retryable") {
@@ -329,6 +446,42 @@ abstract class RefreshPolicyReplaceScenarios extends IvmParitySpecBase("refresh-
     }
   }
 
+  it("refuses reads in the registration gap and recovers the generation on the committed side of the swap") {
+    val source  = s"rpr_${modeLabel}_gap_src"
+    val direct  = s"SELECT k, v FROM $source WHERE v > 0"
+    val wrapped = s"SELECT k, SUM(v) AS total FROM $source GROUP BY k HAVING SUM(v) > 5"
+    table(source, "(1, 4, 'a'), (1, 7, 'b'), (2, 3, 'a')")
+    for (published <- Seq(false, true); targetWrapped <- Seq(false, true)) {
+      val view            = s"rpr_${modeLabel}_Gap_${published}_$targetWrapped"
+      val (first, second) = if (targetWrapped) (direct, wrapped) else (wrapped, direct)
+      sql(s"CREATE MATERIALIZED VIEW $view REFRESH POLICY INCREMENTAL AS $first").collect()
+      val before = metadata(view)
+      val failure = intercept[Exception] {
+        CommandConcurrencyInjection.withReplaceSwapPoint { committed =>
+          if (published == committed) throw new SimulatedReplaceCrash
+        }(replace(view, "TBLPROPERTIES ('team' = 'new') REFRESH POLICY INCREMENTAL", second))
+      }
+      causes(failure).exists(_.isInstanceOf[SimulatedReplaceCrash]) shouldBe true
+      val reader = spark.newSession()
+      intercept[org.apache.spark.sql.AnalysisException](reader.sql(s"SELECT * FROM $view").collect())
+      reader.catalog.tableExists(s"${view}__ivm_data") shouldBe false
+      val pending = MvCatalog.lookupStored(reader, before.name).get
+      pending.properties.keySet should contain(journal)
+      (pending.location != before.location) shouldBe published
+      refreshMv(view)
+      metadata(view).location shouldBe pending.location
+      metadata(view).properties.keySet should not contain journal
+      exists(before.location) shouldBe !published
+      orphans(view) shouldBe empty
+      if (published) spark.sql(s"SHOW TBLPROPERTIES $view ('team')").head().getString(1) shouldBe "new"
+      val expected = if (published) second else first
+      assertMvCorrect(view, expected)
+      sql(s"INSERT INTO $source VALUES (2, 8, 'c')")
+      refreshMv(view)
+      assertMvCorrect(view, expected)
+    }
+  }
+
   it("recovers a crash in the middle of the swap on the next command, then converges on retry") {
     val source = s"rpr_${modeLabel}_crash_src"
     val view   = s"rpr_${modeLabel}_crash"
@@ -344,6 +497,19 @@ abstract class RefreshPolicyReplaceScenarios extends IvmParitySpecBase("refresh-
     }
     causes(failure).exists(_.isInstanceOf[SimulatedReplaceCrash]) shouldBe true
     MvCatalog.list(spark).find(_.name.table == view).exists(_.properties.contains(journal)) shouldBe true
+    metadata(view).location shouldBe before.location
+    assertMvCorrect(view, old)
+    val reader = spark.newSession()
+    reader.sql(s"CREATE TABLE ${view}_copy USING DELTA AS SELECT * FROM $view").collect()
+    intercept[org.apache.spark.sql.AnalysisException](reader.sql(s"SELECT k, n FROM $view").collect())
+    // Neither common columns nor a column unique to the staged schema may bind a child.
+    val child = s"${view}_child"
+    for (cols <- Seq("k", "k, n")) {
+      val refused = intercept[Exception](sql(s"CREATE MATERIALIZED VIEW $child AS SELECT $cols FROM $view").collect())
+      causes(refused).map(_.getMessage).mkString("\n") should include("has not published")
+      MvCatalog.lookup(spark, id(child)) shouldBe None
+    }
+    assertMvCorrect(s"${view}_copy", old)
     sql(s"INSERT INTO $source VALUES (2, 8, 'c')")
     refreshMv(view)
     metadata(view).location shouldBe before.location

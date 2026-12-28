@@ -1,10 +1,13 @@
 package org.openivm.spark.parity
 
+import org.apache.spark.sql.delta.DeltaLog
 import org.openivm.spark.common.{FeatureGate, RefreshProfileCatalog}
 import org.openivm.spark.parity.base.{CdfMode, InterceptMode, IvmParitySpecBase}
 
 abstract class CountedDistinctWritesScenarios extends IvmParitySpecBase("counted-distinct-writes") {
   self: org.openivm.spark.parity.base.IvmParityMode =>
+
+  override protected def compiledProgramOnly: Boolean = true
   override protected def extraSparkConf: Map[String, String] = Map(
     "spark.openivm.refresh.countedDistinctWrites.enabled" -> "true",
     "spark.openivm.refresh.appendOnlyProjection.enabled"  -> "true",
@@ -48,12 +51,54 @@ abstract class CountedDistinctWritesScenarios extends IvmParitySpecBase("counted
     distinct.count(_.getAs[String]("sql_text").contains("openivm_already_present")) shouldBe foldedRefreshes
     distinct.count(_.getAs[String]("sql_text").contains("WHEN NOT MATCHED BY SOURCE")) shouldBe foldedRefreshes
   }
+
+  it("keeps a stored all-NULL row the batch leaves alone and drops one that comes and goes, with deletion vectors") {
+    sql("CREATE TABLE null_profiles (id INT, site STRING, pool INT) USING DELTA")
+    sql(
+      "INSERT INTO null_profiles VALUES (1, 'a', 1), (2, NULL, NULL), (3, 'b', 2), " +
+        "(8, 'untouched', 8), (9, 'old', 9)"
+    )
+    val query  = "SELECT DISTINCT site, pool FROM null_profiles"
+    val policy = "REFRESH POLICY INCREMENTAL STRICT"
+    sql(s"CREATE MATERIALIZED VIEW null_projected $policy AS SELECT site, pool FROM null_profiles WHERE id > 0")
+    val vectors  = "spark.databricks.delta.properties.defaults.enableDeletionVectors"
+    val previous = spark.conf.getOption(vectors)
+    spark.conf.set(vectors, "true")
+    try sql(s"CREATE MATERIALIZED VIEW null_distinct $policy AS SELECT DISTINCT site, pool FROM null_projected")
+    finally previous.fold(spark.conf.unset(vectors))(spark.conf.set(vectors, _))
+    sql(s"CREATE MATERIALIZED VIEW null_counts $policy AS SELECT site, COUNT(*) AS n FROM null_distinct GROUP BY site")
+    Seq(
+      Seq("INSERT INTO null_profiles VALUES (4, 'a', 1), (5, 'c', 3)", "DELETE FROM null_profiles WHERE id = 9"),
+      Seq("DELETE FROM null_profiles WHERE id IN (2, 3)"),
+      Seq("INSERT INTO null_profiles VALUES (6, NULL, NULL), (7, 'a', 1)", "DELETE FROM null_profiles WHERE id = 6")
+    ).foreach { batch =>
+      batch.foreach(sql)
+      refreshMv("null_projected")
+      refreshMv("null_distinct")
+      refreshMv("null_counts")
+      assertMvCorrect("null_distinct", query)
+      assertMvCorrect("null_counts", s"SELECT site, COUNT(*) AS n FROM ($query) q GROUP BY site")
+    }
+    sql("SHOW OPENIVM QUERY LOG").collect().count { row =>
+      row.getAs[String]("view_name").endsWith("null_distinct") && row.getAs[String]("category") == "rewritten_stmt" &&
+      row.getAs[String]("sql_text").contains("openivm_source_row")
+    } should be > 0
+    DeltaLog
+      .forTable(spark, mvDataLocation("null_distinct"))
+      .update()
+      .allFiles
+      .where("deletionVector IS NOT NULL")
+      .count() should
+      be > 0L
+  }
 }
 class CountedDistinctWritesSpec    extends CountedDistinctWritesScenarios with InterceptMode
 class CountedDistinctWritesCdfSpec extends CountedDistinctWritesScenarios with CdfMode
 
 abstract class CountedDistinctProjectionScenarios extends IvmParitySpecBase("counted-distinct-projection") {
   self: org.openivm.spark.parity.base.IvmParityMode =>
+
+  override protected def compiledProgramOnly: Boolean = true
   override protected def extraSparkConf: Map[String, String] = Map(
     FeatureGate.ProfileRefreshKey                             -> "true",
     FeatureGate.RuntimeEmptyDeltaSkipEnabledKey               -> "true",
@@ -136,6 +181,36 @@ class CountedDistinctProjectionSpec extends CountedDistinctProjectionScenarios w
     sql("DELETE FROM profiles_a WHERE id IN (1, 3)")
     sql("DELETE FROM profiles_b WHERE id IN (1, 3)")
     refreshAndCheck()
+  }
+
+  it("drops a counted all-NULL row that comes and goes in one batch, with deletion vectors") {
+    sql("CREATE TABLE null_union_a (id INT, site STRING, pool INT) USING DELTA")
+    sql("CREATE TABLE null_union_b (id INT, site STRING, pool INT) USING DELTA")
+    sql("INSERT INTO null_union_a VALUES (1, 'a', NULL), (2, 'b', 1)")
+    sql("INSERT INTO null_union_b VALUES (1, 'a', NULL)")
+    val query = """WITH profiles AS (
+                  |  SELECT site, pool FROM null_union_a UNION ALL SELECT site, pool FROM null_union_b
+                  |) SELECT DISTINCT upper(site) AS site, pool FROM profiles""".stripMargin
+    val view     = "null_union_profiles"
+    val hash     = "0123456789abcdef0123456789abcdef"
+    val props    = s"TBLPROPERTIES ('dbt.fabricspark.materialized_view.query_hash'='$hash')"
+    val vectors  = "spark.databricks.delta.properties.defaults.enableDeletionVectors"
+    val previous = spark.conf.getOption(vectors)
+    spark.conf.set(vectors, "true")
+    try sql(s"CREATE MATERIALIZED VIEW $view $props REFRESH POLICY INCREMENTAL STRICT AS $query")
+    finally previous.fold(spark.conf.unset(vectors))(spark.conf.set(vectors, _))
+    sql(s"CREATE MATERIALIZED VIEW null_union_child REFRESH POLICY INCREMENTAL STRICT AS SELECT * FROM $view")
+    sql("INSERT INTO null_union_a VALUES (3, NULL, NULL), (4, 'b', 1)")
+    sql("DELETE FROM null_union_a WHERE id = 3")
+    val receipt = sql(s"REFRESH MATERIALIZED VIEW $view EXPECT QUERY HASH '$hash' IF EXISTS").head()
+    receipt.getAs[String]("outcome") shouldBe "incremental_executed"
+    val steps = RefreshProfileCatalog.scanAll(spark).filter(_.refreshId == receipt.getAs[String]("refresh_id"))
+    steps.exists(_.stepName == "counted_distinct_projection") shouldBe true
+    refreshMv("null_union_child")
+    assertMvCorrect(view, query)
+    assertMvCorrect("null_union_child", query)
+    DeltaLog.forTable(spark, mvDataLocation(view)).update().allFiles.where("deletionVector IS NOT NULL").count() should
+      be > 0L
   }
 }
 

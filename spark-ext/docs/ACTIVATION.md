@@ -13,6 +13,18 @@ spark-shell \
 The feature gate (`spark.openivm.enabled`) defaults to false, so the jar is
 opt-in even when on the classpath.
 
+## Native compiler
+
+The assembly jar carries the native compiler and the C++ runtime it loads, so
+activation needs no library-path setting. See
+[runtime support](RUNTIME_SUPPORT.md#native-compiler) for host requirements.
+
+`spark.openivm.compiler.cliLibraryPath` is optional. When set, its directories,
+separated by `:`, are searched before the shipped runtime, for the DuckDB CLI
+subprocess only. `OPENIVM_CLI_LD_LIBRARY_PATH` is the environment fallback.
+Earlier jars needed it on Fabric; existing values still work and can be
+removed.
+
 ## JVM module-opens block (JDK 17)
 
 The extension and its tests require Spark's standard JDK-17 `--add-opens` /

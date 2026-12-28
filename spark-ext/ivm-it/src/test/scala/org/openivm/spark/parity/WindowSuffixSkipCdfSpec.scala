@@ -103,5 +103,27 @@ class WindowSuffixSkipCdfSpec extends IvmParitySpecBase("window-suffix-skip") wi
       }
       assertMvCorrect("wss_mv_fallback", viewSql)
     }
+
+    it("keeps the suffix skip for an ascending first key with a descending tie-breaker over a filtered source") {
+      sql("CREATE TABLE wss_sales_ctrl(id INT, region STRING, amount INT) USING DELTA")
+      sql("INSERT INTO wss_sales_ctrl VALUES (1,'east',10), (2,'east',20), (3,'west',5), (4,'west',0)")
+      val viewSql =
+        "SELECT id, region, amount, " +
+          "ROW_NUMBER() OVER (PARTITION BY region ORDER BY id, amount DESC) AS rn " +
+          "FROM wss_sales_ctrl WHERE amount > 0"
+      sql(s"CREATE MATERIALIZED VIEW wss_mv_ctrl AS $viewSql")
+      mvRefreshType("wss_mv_ctrl") shouldBe RefreshTypeCode.WindowPartition
+
+      sql("INSERT INTO wss_sales_ctrl VALUES (5,'east',30), (6,'west',25)")
+      val perfLines = withLogCapture { appender =>
+        refreshMv("wss_mv_ctrl")
+        appender.messages.filter(m => m.startsWith("[openivm-perf] ") && m.contains("view='`wss_mv_ctrl`'"))
+      }
+
+      withClue("captured [openivm-perf] lines:\n" + perfLines.mkString("\n") + "\n") {
+        perfLines.exists(_.contains("outcome='window_suffix_skip'")) shouldBe true
+      }
+      assertMvCorrect("wss_mv_ctrl", viewSql)
+    }
   }
 }

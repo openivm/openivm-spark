@@ -2,8 +2,9 @@ package org.openivm.spark.common
 
 import com.fasterxml.jackson.databind.ObjectMapper
 import org.apache.hadoop.fs.Path
-import org.apache.spark.sql.{DataFrame, Row, SparkSession}
-import org.apache.spark.sql.delta.{DeltaLog, Snapshot}
+import org.apache.spark.sql.{Column, DataFrame, Row, SparkSession}
+import org.apache.spark.sql.catalyst.expressions.Cast
+import org.apache.spark.sql.delta.{DeltaColumnMapping, DeltaLog, NoMapping, Snapshot}
 import org.apache.spark.sql.delta.actions.{
   Action,
   AddCDCFile,
@@ -15,8 +16,8 @@ import org.apache.spark.sql.delta.actions.{
   RemoveFile,
   SetTransaction
 }
-import org.apache.spark.sql.delta.commands.cdc.CDCReader
 import org.apache.spark.sql.functions.{col, lit, raise_error, when}
+import org.apache.spark.sql.types.{StructField, StructType}
 
 import java.net.URI
 import java.sql.Timestamp
@@ -25,13 +26,112 @@ import scala.collection.mutable
 
 /** A relation-local replay of an immutable (start, end] Delta interval. No watermark or session state is modified. */
 object DeltaSourceChanges {
+
+  /** A reset of an input at `version`: `replacement` when a whole-table replacement, such as CREATE OR REPLACE TABLE,
+    * made it, rather than an overwrite or TRUNCATE.
+    */
   final case class Overwrite(
       version: Long,
       operation: String,
       previousFiles: Long,
       removedFiles: Long,
-      addedFiles: Long
+      addedFiles: Long,
+      replacement: Boolean = false
   )
+
+  /** A commit changed how an input's rows are read. Subscriptions stop before writing or advancing a cursor. */
+  final class ReadContractChange private[spark] (
+      val path: String,
+      val version: Long,
+      val changes: Seq[String],
+      val subscription: Option[(String, String)] = None
+  ) extends IllegalArgumentException(contractMessage(path, version, changes, subscription)) {
+    private[spark] def named(view: String, input: String): ReadContractChange =
+      new ReadContractChange(path, version, changes, Some(view -> input))
+  }
+
+  /** A whole-table replacement, such as REPLACE TABLE, dropped or retyped a column that an input's reader reads, so
+    * its reset cannot be read as the input. Subscriptions stop before writing or advancing a cursor.
+    */
+  final class IncompatibleReplacement private[spark] (
+      val path: String,
+      val version: Long,
+      val operation: String,
+      val changes: Seq[String],
+      val subscription: Option[(String, String)] = None
+  ) extends IllegalArgumentException(replacementMessage(path, version, operation, changes, subscription)) {
+    private[spark] def named(view: String, input: String): IncompatibleReplacement =
+      new IncompatibleReplacement(path, version, operation, changes, Some(view -> input))
+  }
+
+  /** The log at an input's path no longer holds the version its reader last read under the table ID it read: the
+    * table was dropped and created again, and no commit connects the two tables.
+    */
+  final class RecreatedTable private[spark] (
+      val path: String,
+      val version: Long,
+      val recorded: String,
+      val found: String,
+      val subscription: Option[(String, String)] = None
+  ) extends IllegalArgumentException(recreatedMessage(path, version, recorded, found, subscription)) {
+    private[spark] def named(view: String, input: String): RecreatedTable =
+      new RecreatedTable(path, version, recorded, found, Some(view -> input))
+  }
+
+  private def stopping(path: String, subscription: Option[(String, String)]): (String, String, String) =
+    subscription match {
+      case Some((view, input)) =>
+        (
+          s"Delta input $input ($path)",
+          s"materialized view $view stopped before writing or moving a cursor",
+          s"DROP MATERIALIZED VIEW $view and CREATE it again"
+        )
+      case None =>
+        (
+          s"Delta table $path",
+          "its subscriptions stop before reading past it",
+          "Recreate the materialized view or streaming table that reads it"
+        )
+    }
+
+  private def contractMessage(
+      path: String,
+      version: Long,
+      changes: Seq[String],
+      subscription: Option[(String, String)]
+  ): String = {
+    val (subject, stop, remedy) = stopping(path, subscription)
+    s"Delta metadata changed at version $version of $subject: ${changes.mkString("; ")}. This can change the rows " +
+      s"read, so $stop. Retention, checkpoint, statistics, auto-optimize, file-size and V-Order properties do not " +
+      s"stop a subscription. $remedy to adopt the new table contract."
+  }
+
+  private def replacementMessage(
+      path: String,
+      version: Long,
+      operation: String,
+      changes: Seq[String],
+      subscription: Option[(String, String)]
+  ): String = {
+    val (subject, stop, remedy) = stopping(path, subscription)
+    val by                      = if (operation.isEmpty) "" else s" by $operation"
+    s"$subject was replaced at version $version$by, and the new table changed columns its reader reads: " +
+      s"${changes.mkString("; ")}. A replacement resets an input only while each column its reader reads keeps its " +
+      s"name and type, so $stop. $remedy to read the new table."
+  }
+
+  private def recreatedMessage(
+      path: String,
+      version: Long,
+      recorded: String,
+      found: String,
+      subscription: Option[(String, String)]
+  ): String = {
+    val (subject, stop, remedy) = stopping(path, subscription)
+    s"$subject was dropped and created again: version $version of its Delta log belongs to table ID $found, not " +
+      s"$recorded, which it last read, and no commit connects the two tables. Its history since then cannot be " +
+      s"read, so $stop. $remedy to read the new table."
+  }
 
   private val ChangeType      = "_change_type"
   private val TimestampColumn = "_commit_timestamp"
@@ -57,18 +157,83 @@ object DeltaSourceChanges {
       cdf: Boolean,
       changes: Vector[Change],
       private[spark] val beforeImageVersion: Long,
-      private[spark] val retiresOriginalFiles: Boolean,
+      firstRetirement: Option[Long],
       val accepted: Vector[(Long, Long)],
       val skipped: Vector[(Long, Long)],
       val maintenance: Vector[(Long, Long)],
-      val overwrites: Vector[Overwrite]
+      val overwrites: Vector[Overwrite],
+      readColumns: Option[Set[String]],
+      baseMetadata: Metadata,
+      metadataChanges: Vector[(Long, Metadata)],
+      val skippedCommits: Long = 0L,
+      val firstSkipped: Option[(Long, String)] = None,
+      skippedChanges: Vector[Change] = Vector.empty
   ) {
     val insertOnly: Boolean = overwrites.isEmpty && changes.nonEmpty && changes.forall(_.insertOnly)
+    // Only whole-table resets: no change after the last one needs its change rows read.
+    private[spark] def resetsOnly: Boolean           = overwrites.nonEmpty && changes.isEmpty
+    private[spark] def retiresOriginalFiles: Boolean = firstRetirement.nonEmpty
+    private[spark] def compactedBeforeImage: Boolean = firstRetirement.exists(_ <= beforeImageVersion)
+
+    /** For each change commit after the last overwrite that a skipping reader skipped, the rows of the files it removed
+      * and of those it added, each with its deletion vector. Such a reader keeps the removed rows and never sees the
+      * added ones, so these are what its accepted rows and the end snapshot differ by.
+      */
+    private[spark] def skippedFiles(spark: SparkSession): Vector[(DataFrame, DataFrame)] = {
+      val conf = spark.sessionState.conf
+      require(
+        skippedChanges.isEmpty || (!conf.ignoreMissingFiles && !conf.ignoreCorruptFiles),
+        "Delta replay requires strict file reads"
+      )
+      def scan(files: Vector[AddFile]): DataFrame =
+        log.createDataFrame(snapshot, files.toList, isStreaming = false).select(dataColumns(snapshot): _*)
+      skippedChanges.map(change => scan(change.removed) -> scan(change.added))
+    }
 
     /** The caller supplies the last overwrite snapshot. Replay only the accepted commits following that snapshot. */
     def read(spark: SparkSession): DataFrame = read(spark, byteExact = false)
 
-    private[spark] def read(spark: SparkSession, byteExact: Boolean): DataFrame = {
+    /** The change rows Delta's change-feed reader gives each accepted commit: all rows of a file it removed or added
+      * whole, and for a file it removed and added back under another deletion vector, the rows only the new vector
+      * hides as deletes and those only the old one hides as inserts. Unlike [[read]], rows of one file never cancel rows
+      * of another. Only files whose paths `admit` keeps are read, as a stream's `excludeRegex` admits them.
+      */
+    private[spark] def changeFeed(spark: SparkSession, admit: String => Boolean = _ => true): DataFrame = {
+      require(overwrites.isEmpty, "A whole-table overwrite has no change rows of its files")
+      checkIdentity(log, snapshot.metadata.id, end)
+      val conf = spark.sessionState.conf
+      require(
+        changes.isEmpty || (!conf.ignoreMissingFiles && !conf.ignoreCorruptFiles),
+        "Delta replay requires strict file reads"
+      )
+      val admitted = changes
+        .map(change =>
+          change
+            .copy(added = change.added.filter(f => admit(f.path)), removed = change.removed.filter(f => admit(f.path)))
+        )
+        .filter(change => change.added.nonEmpty || change.removed.nonEmpty)
+      if (admitted.isEmpty)
+        stamp(
+          spark.createDataFrame(spark.sparkContext.emptyRDD[Row], snapshot.schema),
+          "insert",
+          new Timestamp(0L),
+          end
+        )
+      else admitted.map(readEachFile(log, snapshot, _)).reduce(_.unionByName(_))
+    }
+
+    private[spark] def pastRetention(version: Long): Boolean = CollectedChangeFeed.pastRetention(snapshot, version)
+
+    // Only the accepted images after the final overwrite can need a change file.
+    private[spark] lazy val agedFeed: Boolean =
+      changes.headOption.exists(c => pastRetention(c.version))
+
+    private[spark] def verifyFeedFiles(): Unit = {
+      val checks = new FileChecks(log, cdf)
+      changes.foreach(checks.verify)
+    }
+
+    private[spark] def read(spark: SparkSession, byteExact: Boolean, collected: Boolean = false): DataFrame = {
       val live = checkIdentity(log, snapshot.metadata.id, end)
       val conf = spark.sessionState.conf
       require(
@@ -79,31 +244,53 @@ object DeltaSourceChanges {
         val empty = spark.createDataFrame(spark.sparkContext.emptyRDD[Row], snapshot.schema)
         stamp(empty, "insert", new Timestamp(0L), end)
       } else if (cdf) {
-        require(
-          compatible(snapshot.metadata, live.metadata) && live.protocol == snapshot.protocol,
-          "Delta CDF metadata changed"
-        )
-        val rows = ranges(changes.map(_.version))
+        val drift = readContractChanges(snapshot.metadata, live.metadata, readColumns) ++
+          protocolChanges(snapshot.protocol, live.protocol)
+        if (drift.nonEmpty) throw new ReadContractChange(log.dataPath.toString, live.version, drift)
+        // A commit whose deletion vectors outgrow what Delta's reader passes inline is replayed from its files.
+        val limit      = InlineDeletionVectors.limit(spark)
+        val comparable = InlineDeletionVectors.comparable(snapshot.schema)
+        val (replayed, fed) = changes.partition { change =>
+          val removed = change.removed.map(file => file.path -> file.deletionVector)
+          change.cdc.isEmpty && InlineDeletionVectors.atRisk(removed, change.added, limit) &&
+          (comparable || InlineDeletionVectors.overflows(log, removed, change.added, limit))
+        }
+        val replays = replayed.map { change =>
+          InlineDeletionVectors.stamped(spark, log, change.version, readFiles(log, snapshot, change))
+        }
+        val rows = (ranges(fed.map(_.version))
           .map { case (first, last) =>
-            // Retained appends and intercept stages must match earlier DeltaCDFRelation images.
+            // Under column mapping Delta reads a range with the schema it ends at, which an unread column added,
+            // renamed or dropped later in the interval no longer matches (#320). Read such a range with that schema.
+            val own     = schemaAt(last)
+            lazy val at = if (sameColumns(own)) snapshot else log.getSnapshotAt(last)
+            // Ordinary subscriptions, retained appends and intercept stages must match earlier DeltaCDFRelation images.
             val frame =
-              if (byteExact) CDCReader.changesToBatchDF(log, first, last, spark, readSchemaSnapshot = Some(snapshot))
-              else
-                spark.read
-                  .format("delta")
-                  .option("readChangeFeed", "true")
-                  .option("startingVersion", first.toString)
-                  .option("endingVersion", last.toString)
-                  .option("ignoreMissingFiles", "false")
-                  .option("ignoreCorruptFiles", "false")
-                  .load(log.dataPath.toString)
+              try {
+                if (byteExact)
+                  CollectedChangeFeed.changes(spark, at, first, last, at.schema.fieldNames.toSeq ++ FeedColumns)
+                else if (collected)
+                  CollectedChangeFeed.read(spark, log.dataPath.toString, first, log.getSnapshotAt(last))
+                else
+                  spark.read
+                    .format("delta")
+                    .option("readChangeFeed", "true")
+                    .option("startingVersion", first.toString)
+                    .option("endingVersion", last.toString)
+                    .option("ignoreMissingFiles", "false")
+                    .option("ignoreCorruptFiles", "false")
+                    .load(log.dataPath.toString)
+              } catch {
+                case unreadable: CollectedChangeFeed.IncompatibleSchema =>
+                  throw new ReadContractChange(log.dataPath.toString, last, Seq(unreadable.getMessage))
+              }
             val valid = col(ChangeType).isin("insert", "delete", "update_preimage", "update_postimage") &&
               col(Version).between(first, last) && col(TimestampColumn).isNotNull
             frame
               .filter(when(valid, lit(true)).otherwise(raise_error(lit(s"Invalid Delta CDF row in [$first,$last]"))))
-              .select((dataColumns(snapshot) ++ FeedColumns.map(col)): _*)
-          }
-          .reduce(_.union(_))
+              .select((projected(frame, own, first, last) ++ FeedColumns.map(col)): _*)
+          } ++ replays)
+          .reduce(_.unionByName(_))
         // Without explicit CDC files, CDF can report copied target rows on both sides of an insert-only MERGE.
         val rewrites = changes.filter(c => c.insertOnly && c.removed.nonEmpty && c.cdc.isEmpty).map(_.version)
         if (rewrites.isEmpty) rows
@@ -118,7 +305,70 @@ object DeltaSourceChanges {
         }
       } else changes.map(readFiles(log, snapshot, _)).reduce(_.union(_))
     }
+
+    // The schema the accepted commits up to `version` wrote with.
+    private def schemaAt(version: Long): StructType =
+      metadataChanges.takeWhile(_._1 <= version).lastOption.fold(baseMetadata)(_._2).schema
+
+    // A comment changes no column a change feed reads.
+    private def sameColumns(schema: StructType): Boolean =
+      SourceColumns.withoutComments(schema) == SourceColumns.withoutComments(snapshot.schema)
+
+    /** The end snapshot's data columns from `frame`, a change feed of [first, last] read with schema `own` (#320).
+      * Column mapping identifies a column renamed after `last`. A column added after it reads as NULL, as Delta reads
+      * it in every row written before it existed, and so does an unread one whose type changed beyond an up-cast.
+      */
+    private def projected(frame: DataFrame, own: StructType, first: Long, last: Long): Seq[Column] =
+      if (sameColumns(own)) dataColumns(snapshot)
+      else {
+        val available = frame.columns.toSet
+        val mapped    = snapshot.metadata.columnMappingMode != NoMapping
+        def identity(field: StructField): Option[(Long, String)] =
+          if (DeltaColumnMapping.hasColumnId(field) && DeltaColumnMapping.hasPhysicalName(field))
+            Some(DeltaColumnMapping.getColumnId(field).toLong -> DeltaColumnMapping.getPhysicalName(field))
+          else None
+        def unreadable(detail: String): Nothing =
+          throw new ReadContractChange(log.dataPath.toString, last, Seq(s"change data of [$first,$last] $detail"))
+        snapshot.schema.fields.toSeq.map { field =>
+          val counterpart =
+            if (!mapped) own.fields.find(_.name == field.name)
+            else
+              identity(field).flatMap(id => own.fields.find(identity(_).contains(id))).orElse {
+                if (identity(field).isEmpty) unreadable(s"cannot map column `${field.name}` by column-mapping identity")
+                None
+              }
+          def isRead = readColumns.forall(_.contains(field.name))
+          counterpart match {
+            case None => lit(null).cast(field.dataType).as(field.name)
+            case Some(source) if !available(source.name) =>
+              unreadable(s"lacks column `${source.name}` of its schema")
+            case Some(source) if source.dataType == field.dataType => dataColumn(source.name).as(field.name)
+            case Some(source) if Cast.canUpCast(source.dataType, field.dataType) =>
+              dataColumn(source.name).cast(field.dataType).as(field.name)
+            case Some(_) if !isRead => lit(null).cast(field.dataType).as(field.name)
+            case Some(source) =>
+              unreadable(
+                s"types column `${source.name}` ${source.dataType.simpleString}, not ${field.dataType.simpleString}"
+              )
+          }
+        }
+      }
   }
+
+  /** Plans the interval for a reader of the columns in `readColumns`, or of every column when it is `None`. A
+    * metadata change of another column, or of a comment, leaves that reader's rows unchanged.
+    */
+  /** The change rows Delta's change-feed reader gives `version` of the table `tableId` at `log`, read from the commit's
+    * files whose paths `admit` keeps (see [[Plan.changeFeed]]).
+    */
+  private[spark] def commitChangeFeed(
+      spark: SparkSession,
+      log: DeltaLog,
+      tableId: String,
+      version: Long,
+      admit: String => Boolean = _ => true
+  ): DataFrame =
+    plan(log, tableId, version - 1L, version, "log", skip = false, managed = false).changeFeed(spark, admit)
 
   def plan(
       log: DeltaLog,
@@ -127,7 +377,8 @@ object DeltaSourceChanges {
       end: Long,
       mode: String,
       skip: Boolean,
-      managed: Boolean
+      managed: Boolean,
+      readColumns: Option[Set[String]] = None
   ): Plan = {
     require(
       start >= -1L && end >= 0L && end >= start && end - start >= 0 && end - start <= Int.MaxValue,
@@ -138,7 +389,12 @@ object DeltaSourceChanges {
       case "cdf" => true
       case _     => throw new IllegalArgumentException(s"Unknown Delta replay mode '$mode'")
     }
-    val live = checkIdentity(log, tableId, end)
+    // The table ID can change in the interval, at a whole-table replacement. It is checked against the end below.
+    val live = StatementSnapshots.latest(log)
+    require(
+      tableId.nonEmpty && live.version >= end,
+      s"Delta table $tableId at ${log.dataPath} no longer contains version $end"
+    )
     val commits = log
       .getChanges(start + 1L, failOnDataLoss = true)
       .take((end - start).toInt)
@@ -156,12 +412,18 @@ object DeltaSourceChanges {
       case f: AddFile    => changesMetadata || f.deletionVector != null
       case _             => false
     }
-    val needCoverage = !managed && actions.exists { case info: CommitInfo => isOverwrite(info); case _ => false }
+    // A replacement gives the table new rows, and often new metadata and a new table ID: a reset at its version.
+    val replacements = if (managed) Set.empty[Long] else replaced(tableId, commits)
+    val needCoverage = !managed && (replacements.nonEmpty || actions.exists {
+      case info: CommitInfo => isOverwrite(info)
+      case _                => false
+    })
     // An append with no intervening metadata change has exactly the end snapshot's schema and protocol.
     // The predecessor JSON may already have expired while the entire unconsumed interval is still present.
     val anchor = if (changesMetadata || needsOldFiles || needCoverage) math.max(start, 0L) else end
     val base   = if (anchor == live.version) live else log.getSnapshotAt(anchor)
-    require(base.version == anchor && base.metadata.id == tableId, s"Delta table identity changed at $anchor")
+    require(base.version == anchor, s"Delta table $tableId at ${log.dataPath} no longer contains version $anchor")
+    if (base.metadata.id != tableId) throw new RecreatedTable(log.dataPath.toString, anchor, tableId, base.metadata.id)
     require(
       !base.schema.fieldNames.exists(n => FeedColumns.contains(n.toLowerCase(Locale.ROOT))),
       "Source schema conflicts with Delta change columns"
@@ -173,18 +435,36 @@ object DeltaSourceChanges {
       s"Delta change data feed is disabled at ${base.version}"
     )
 
-    commits.foreach { case (version, entries) => validateActions(base, version, entries) }
+    var previous   = base.metadata
+    var protocol   = base.protocol
+    var equivalent = start
+    commits.foreach { case (version, entries) =>
+      validateActions(log, protocol, previous, version, entries, readColumns, replacements(version), cdf)
+      // A later compaction must never move the before image past a real change.
+      if (equivalent == version - 1L && preservesSnapshot(previous, entries)) equivalent = version
+      entries.collectFirst { case m: Metadata => m }.foreach(m => previous = m)
+      entries.collectFirst { case p: Protocol => p }.foreach(p => protocol = p)
+    }
+    require(
+      live.metadata.id == previous.id,
+      s"Delta table ${previous.id} at ${log.dataPath} was replaced after version $end"
+    )
+    require(
+      !previous.schema.fieldNames.exists(n => FeedColumns.contains(n.toLowerCase(Locale.ROOT))),
+      "Source schema conflicts with Delta change columns"
+    )
 
     // Keep the old AddFile (including its exact DV and partition values), not the often sparse tombstone.
     // A pure append needs no snapshot file-listing job. For corrections only touched metadata comes to the driver.
     val active = mutable.HashMap.empty[String, AddFile]
-    if (changesMetadata) {
+    val readSnapshot = if (changesMetadata) {
       val target = if (end == live.version) live else log.getSnapshotAt(end)
       require(
-        target.version == end && compatible(base.metadata, target.metadata) && target.protocol == base.protocol,
+        target.version == end && compatible(previous, target.metadata, readColumns) && target.protocol == protocol,
         s"Incompatible Delta snapshot at $end"
       )
-    }
+      target
+    } else base
     if (start >= 0 && needsOldFiles) {
       val paths = actions.collect { case f: RemoveFile => f.path; case f: AddFile => f.path }.distinct
       base.allFiles.filter(col("path").isin(paths: _*)).collect().foreach { file =>
@@ -193,18 +473,28 @@ object DeltaSourceChanges {
     }
     // Only files present at the recorded cut can be required by a prior scan.
     // An intermediate compaction may itself have been compacted and vacuumed.
-    val retired = !skip && actions.exists {
-      case f: RemoveFile => !f.dataChange && active.contains(f.path)
-      case _             => false
-    }
-    var equivalent  = start
-    var fileCount   = if (needCoverage && start >= 0) base.numOfFiles else 0L
-    val accepted    = Vector.newBuilder[Long]
-    val skipped     = Vector.newBuilder[Long]
-    val maintenance = Vector.newBuilder[Long]
-    val overwrites  = Vector.newBuilder[Overwrite]
-    val changes     = Vector.newBuilder[Change]
-    val checks      = new FileChecks(log)
+    val retired =
+      if (skip) None
+      else
+        commits.collectFirst {
+          case (version, entries) if entries.exists {
+                case f: RemoveFile => !f.dataChange && active.contains(f.path)
+                case _             => false
+              } =>
+            version
+        }
+    var fileCount      = if (needCoverage && start >= 0) base.numOfFiles else 0L
+    val accepted       = Vector.newBuilder[Long]
+    val skipped        = Vector.newBuilder[Long]
+    var firstSkipped   = Option.empty[(Long, String)]
+    val maintenance    = Vector.newBuilder[Long]
+    val overwrites     = Vector.newBuilder[Overwrite]
+    val changes        = Vector.newBuilder[Change]
+    val skippedChanges = Vector.newBuilder[Change]
+    val checks         = new FileChecks(log, cdf)
+    val deferChecks    = skip && needCoverage
+    var resetFiles     = Vector.empty[AddFile]
+    var current        = base.metadata
 
     commits.foreach { case (version, entries) =>
       val before     = fileCount
@@ -225,56 +515,83 @@ object DeltaSourceChanges {
       val info   = entries.collectFirst { case i: CommitInfo => i }
       val noRows = added.isEmpty && removed.isEmpty
       require(!noRows || cdc.isEmpty, s"Delta CDC without a data change at $version")
-      // A commit with no feed rows is not necessarily safe to cross when reading the before image.
-      if (noRows && equivalent == version - 1L && preservesSnapshot(base.metadata, entries)) equivalent = version
-      if (noRows && (files.nonEmpty || tombstones.nonEmpty || !info.exists(isOverwrite))) maintenance += version
+      def reset(operation: String, previousFiles: Long, replacement: Boolean = false): Unit = {
+        overwrites += Overwrite(version, operation, previousFiles, removed.size.toLong, added.size.toLong, replacement)
+        changes.clear()
+        skippedChanges.clear()
+        if (deferChecks) resetFiles = added else added.foreach(checks.data)
+      }
+      if (replacements(version)) reset(info.fold("")(operationName), before, replacement = true)
+      // A rewrite that changes no rows is maintenance under any operation name, as Fabric's V-Order rewrites are.
+      else if (noRows && (files.nonEmpty || tombstones.nonEmpty || !info.exists(isOverwrite))) maintenance += version
       else {
         val commit    = info.getOrElse(throw new IllegalStateException(s"Missing Delta commit info at $version"))
-        val operation = commit.operation.trim.toUpperCase(Locale.ROOT)
-        val reset = !managed && version > 0L && isOverwrite(commit) &&
+        val operation = operationName(commit)
+        val overwrite = !managed && version > 0L && isOverwrite(commit) &&
           files.size == added.size && tombstones.size == removed.size &&
-          wholeSource(base, commit, before, removed, added)
-        if (reset) {
-          overwrites += Overwrite(version, operation, before, removed.size.toLong, added.size.toLong)
-          changes.clear()
-          added.foreach(checks.data)
-        } else if (noRows) maintenance += version
-        else {
-          val append = version == 0L || insertOnly(commit, operation, added, removed, cdc)
-          if (skip && !managed && !append) skipped += version
-          else {
-            val timestamp = commit.inCommitTimestamp
-              .map(t => new Timestamp(t))
-              .orElse(Option(commit.timestamp))
-              .getOrElse(new Timestamp(log.getSnapshotAt(version).timestamp))
-            if (cdf && cdc.nonEmpty) cdc.foreach(checks.change)
-            else {
-              added.foreach(checks.data)
-              removed.foreach(checks.data)
-            }
-            accepted += version
-            changes += Change(version, timestamp, added, removed, cdc, append)
+          wholeSource(current, commit, skip, before, removed, added)
+        if (overwrite) reset(operation, before)
+        else if (noRows) maintenance += version
+        else
+          (if (version == 0L) Some(true) else classify(commit, operation, added, removed, cdc)) match {
+            case None if managed => throw new IllegalStateException(s"Cannot classify Delta operation '$operation'")
+            // An exact input reads any commit as its files' rows. A skipping one cannot tell whether a commit it
+            // cannot classify appends, so it restarts at the snapshot that commit leaves, as at a reset.
+            case None if skip =>
+              reset(operation, if (needCoverage) before else log.getSnapshotAt(version - 1L).numOfFiles)
+            case kind =>
+              val append = kind.contains(true)
+              if (skip && !managed && !append) {
+                skipped += version
+                if (firstSkipped.isEmpty) firstSkipped = Some(version -> operation)
+                val timestamp =
+                  commit.inCommitTimestamp.map(t => new Timestamp(t)).orElse(Option(commit.timestamp))
+                skippedChanges += Change(version, timestamp.getOrElse(new Timestamp(0L)), added, removed, cdc, false)
+              } else {
+                val timestamp = commit.inCommitTimestamp
+                  .map(t => new Timestamp(t))
+                  .orElse(Option(commit.timestamp))
+                  .getOrElse(new Timestamp(log.getSnapshotAt(version).timestamp))
+                val change = Change(version, timestamp, added, removed, cdc, append)
+                if (!deferChecks) checks.verify(change)
+                accepted += version
+                changes += change
+              }
           }
-        }
       }
+      entries.collectFirst { case m: Metadata => m }.foreach(m => current = m)
     }
+    // A skipping input replays only the last proven replacement and its accepted tail.
+    // Keep the full interval above for coverage, classification and evidence.
+    val replay = changes.result()
+    if (deferChecks) {
+      resetFiles.foreach(checks.data)
+      replay.foreach(checks.verify)
+    }
+    val skippedVersions = skipped.result()
     new Plan(
       log,
-      base,
+      readSnapshot,
       end,
       cdf,
-      changes.result(),
+      replay,
       equivalent,
       retired,
       ranges(accepted.result()),
-      ranges(skipped.result()),
+      ranges(skippedVersions),
       ranges(maintenance.result()),
-      overwrites.result()
+      overwrites.result(),
+      readColumns,
+      base.metadata,
+      commits.flatMap { case (version, entries) => entries.collectFirst { case m: Metadata => version -> m } },
+      skippedVersions.size.toLong,
+      firstSkipped,
+      skippedChanges.result()
     )
   }
 
   private def checkIdentity(log: DeltaLog, tableId: String, end: Long): Snapshot = {
-    val live = log.update()
+    val live = StatementSnapshots.latest(log)
     require(
       tableId.nonEmpty && live.metadata.id == tableId && live.version >= end,
       s"Delta table $tableId at ${log.dataPath} no longer contains version $end"
@@ -282,52 +599,319 @@ object DeltaSourceChanges {
     live
   }
 
-  // A writer may repeat its protocol and update ordinary table properties in the same transaction
-  // as an append. Compare every intervening schema, including nested physical names and column IDs.
-  private def compatible(left: Metadata, right: Metadata): Boolean = {
-    def deltaProperties(m: Metadata) = m.configuration.filter { case (key, _) =>
-      key.toLowerCase(Locale.ROOT).startsWith("delta.")
-    }
-    left.id == right.id && left.format == right.format && left.schema == right.schema &&
-    left.partitionColumns == right.partitionColumns && deltaProperties(left) == deltaProperties(right)
+  // A writer may repeat its protocol and update read-neutral or non-Delta table properties in the same
+  // transaction as an append. Compare every intervening schema, including nested physical names and column IDs,
+  // but not column comments. A reader of known columns compares only those columns, so it ignores
+  // the column-mapping counter another column's ADD COLUMNS raises.
+  private def compatible(left: Metadata, right: Metadata, readColumns: Option[Set[String]] = None): Boolean =
+    readContractChanges(left, right, readColumns).isEmpty
+
+  private val MaxColumnId = "delta.columnmapping.maxcolumnid"
+
+  // dbt's persist_docs: ALTER TABLE ... CHANGE COLUMN ... COMMENT changes nothing else.
+  private def commentsOnly(base: Metadata, next: Metadata): Boolean =
+    next.copy(schemaString = base.schemaString) == base &&
+      SourceColumns.withoutComments(next.schema) == SourceColumns.withoutComments(base.schema)
+
+  // ALTER TABLE ... ADD, RENAME or DROP COLUMN of a column outside `read`, which changes no value of those columns.
+  private def unreadColumnsOnly(base: Metadata, next: Metadata, read: Set[String]): Boolean = {
+    def rest(m: Metadata) = m.copy(
+      schemaString = "",
+      configuration = m.configuration.filter { case (key, _) => key.toLowerCase(Locale.ROOT) != MaxColumnId }
+    )
+    rest(next) == rest(base) && compatible(base, next, Some(read))
   }
 
-  /** A clock may use newer files for the same row bag, never a new table or a changed reader contract. */
-  private[spark] def preservesSnapshot(base: Metadata, actions: Seq[Action]): Boolean = {
+  private[spark] val AdaptiveFileSize = "delta.targetFileSize.adaptive"
+
+  // Each only governs how long history is kept, how checkpoints and statistics are written, or how new
+  // files are sized and laid out. None changes the rows of any version or how their files are decoded.
+  private[spark] val ReadNeutralProperties: Set[String] = Set(
+    "delta.logRetentionDuration",
+    "delta.deletedFileRetentionDuration",
+    "delta.checkpointRetentionDuration",
+    "delta.setTransactionRetentionDuration",
+    "delta.enableExpiredLogCleanup",
+    "delta.checkpointInterval",
+    "delta.checkpoint.writeStatsAsJson",
+    "delta.checkpoint.writeStatsAsStruct",
+    "delta.dataSkippingNumIndexedCols",
+    "delta.dataSkippingStatsColumns",
+    "delta.dataSkippingStringPrefixLength",
+    "delta.autoOptimize",
+    "delta.autoOptimize.autoCompact",
+    "delta.autoOptimize.optimizeWrite",
+    "delta.targetFileSize",
+    "delta.tuneFileSizesForRewrites",
+    AdaptiveFileSize,
+    "delta.parquet.vorder.enabled"
+  ).map(_.toLowerCase(Locale.ROOT))
+
+  private def readNeutral(key: String): Boolean = ReadNeutralProperties(key.toLowerCase(Locale.ROOT))
+
+  /** Every difference that can change the rows read, in a stable order. Empty when only read-neutral or
+    * non-Delta properties, or column comments, differ. A reader of only the `readColumns` columns compares just
+    * those columns and ignores the column-mapping counter.
+    */
+  private[spark] def readContractChanges(
+      before: Metadata,
+      after: Metadata,
+      readColumns: Option[Set[String]] = None
+  ): Vector[String] = {
+    def contract(m: Metadata) = m.configuration.filter { case (key, _) =>
+      val lower = key.toLowerCase(Locale.ROOT)
+      lower.startsWith("delta.") && !readNeutral(key) && !(readColumns.nonEmpty && lower == MaxColumnId)
+    }
+    def columns(m: Metadata)       = SourceColumns.readOnly(SourceColumns.withoutComments(m.schema), readColumns)
+    def quoted(names: Seq[String]) = names.map(name => s"`$name`").mkString(", ")
+    val identity =
+      if (before.id == after.id && before.format == after.format) Vector.empty
+      else Vector("table identity or format")
+    val (was, now) = (columns(before), columns(after))
+    val schema =
+      if (was == now) Vector.empty
+      else {
+        val old  = was.fields.map(f => f.name -> f).toMap
+        val next = now.fields.map(f => f.name -> f).toMap
+        val parts = Vector(
+          "added"   -> now.fieldNames.toSeq.filterNot(old.contains),
+          "dropped" -> was.fieldNames.toSeq.filterNot(next.contains),
+          "changed" -> now.fieldNames.toSeq.filter(name => old.get(name).exists(_ != next(name)))
+        ).collect { case (kind, names) if names.nonEmpty => s"$kind ${quoted(names)}" }
+        Vector("schema: " + (if (parts.isEmpty) "column order" else parts.mkString(", ")))
+      }
+    val partitions =
+      if (before.partitionColumns == after.partitionColumns) Vector.empty
+      else
+        Vector(
+          s"partition columns: [${before.partitionColumns.mkString(", ")}] -> [${after.partitionColumns.mkString(", ")}]"
+        )
+    val (old, next) = (contract(before), contract(after))
+    val properties = (old.keySet ++ next.keySet).toVector.sorted.collect {
+      case key if old.get(key) != next.get(key) =>
+        s"$key: ${old.getOrElse(key, "unset")} -> ${next.getOrElse(key, "unset")}"
+    }
+    identity ++ schema ++ partitions ++ properties
+  }
+
+  private def protocolChanges(before: Protocol, after: Protocol): Vector[String] = {
+    def show(p: Protocol) =
+      (Seq(p.minReaderVersion.toString, p.minWriterVersion.toString) ++
+        p.writerFeatures.toSeq.map(_.toVector.sorted.mkString("[", ",", "]"))).mkString("(", ",", ")")
+    if (before == after) Vector.empty else Vector(s"protocol: ${show(before)} -> ${show(after)}")
+  }
+
+  /** Every difference in one commit's `actions`, against the `protocol` and metadata `previous` in effect before it,
+    * that can change the rows a reader of the `readColumns` columns reads. Empty when the commit repeats them up to
+    * read-neutral or non-Delta properties and column comments, as a `RESTORE` to a version with the same contract does.
+    */
+  private[spark] def contractChanges(
+      protocol: Protocol,
+      previous: Metadata,
+      actions: Seq[Action],
+      readColumns: Option[Set[String]]
+  ): Seq[String] =
+    actions.flatMap {
+      case m: Metadata => readContractChanges(previous, m, readColumns)
+      case p: Protocol => protocolChanges(protocol, p)
+      case _           => Vector.empty[String]
+    }
+
+  private val ChangeDataFeedProperty = "delta.enableChangeDataFeed"
+
+  /** Whether the commit `actions` only turns the change data feed on or off, with any writer protocol upgrade Delta
+    * makes for it. A log reader reads each commit's added and removed files, never change data, so such a commit
+    * changes no row it reads.
+    */
+  private def feedToggleOnly(
+      protocol: Protocol,
+      previous: Metadata,
+      actions: Seq[Action],
+      readColumns: Option[Set[String]]
+  ): Boolean = {
+    def feed(m: Metadata) =
+      m.configuration.collectFirst { case (k, v) if k.equalsIgnoreCase(ChangeDataFeedProperty) => v }
+    def withoutFeed(m: Metadata) =
+      m.copy(configuration = m.configuration.filterNot { case (k, _) => k.equalsIgnoreCase(ChangeDataFeedProperty) })
+    actions.collectFirst { case m: Metadata => m }.exists { next =>
+      feed(next) != feed(previous) && readContractChanges(withoutFeed(previous), withoutFeed(next), readColumns).isEmpty
+    } && actions.forall {
+      case p: Protocol => p.minReaderVersion == protocol.minReaderVersion && p.readerFeatures == protocol.readerFeatures
+      case _           => true
+    }
+  }
+
+  // A reader of the change data feed needs it in every commit, so only a log reader reads across a feed toggle.
+  private def contractChangesFor(
+      cdf: Boolean,
+      protocol: Protocol,
+      previous: Metadata,
+      actions: Seq[Action],
+      readColumns: Option[Set[String]]
+  ): Seq[String] =
+    if (!cdf && feedToggleOnly(protocol, previous, actions, readColumns)) Nil
+    else contractChanges(protocol, previous, actions, readColumns)
+
+  /** Throws [[ReadContractChange]] at the first commit in (start, end] that can change the rows read by a reader of
+    * the `readColumns` columns, or of every column when it is `None`. A whole-table replacement resets those rows
+    * instead, and throws [[IncompatibleReplacement]] only when it changed a column the reader reads. A log reader
+    * (`cdf` false) reads across a commit that only turns the change data feed on or off.
+    */
+  private[spark] def requireReadContract(
+      log: DeltaLog,
+      start: Long,
+      end: Long,
+      readColumns: Option[Set[String]] = None,
+      cdf: Boolean = true
+  ): Unit = {
+    val base     = log.getSnapshotAt(start)
+    var previous = base.metadata
+    var protocol = base.protocol
+    log.getChanges(start + 1L, failOnDataLoss = true).takeWhile(_._1 <= end).foreach { case (version, actions) =>
+      if (replaces(previous.id, version, actions)) requireFits(log, previous, version, actions, readColumns)
+      else {
+        val changes = contractChangesFor(cdf, protocol, previous, actions, readColumns)
+        if (changes.nonEmpty) throw new ReadContractChange(log.dataPath.toString, version, changes)
+      }
+      actions.collectFirst { case m: Metadata => m }.foreach(m => previous = m)
+      actions.collectFirst { case p: Protocol => p }.foreach(p => protocol = p)
+    }
+  }
+
+  // OPTIMIZE can record or repeat its write size alongside the rewritten files. Compare the full
+  // metadata with the immediately preceding commit, not just the interval endpoints.
+  private[spark] def neutralMetadata(before: Metadata, after: Metadata): Boolean = {
+    def contract(m: Metadata) = m.copy(configuration = m.configuration.filterNot { case (key, _) => readNeutral(key) })
+    contract(before) == contract(after)
+  }
+
+  /** Whether one commit after metadata `base` keeps the same row bag: a `dataChange=false` OPTIMIZE whose metadata
+    * differs only in read-neutral properties, VACUUM START or END, a refresh's seal, or (with `allowProperties`) a
+    * property-only SET or UNSET TBLPROPERTIES that keeps the read contract and the openivm bindings. A clock may use
+    * newer files for the same row bag, never a new table or a changed reader contract. A reader of only the `read`
+    * columns also keeps its bag when another column is added, renamed or dropped.
+    */
+  private[spark] def preservesSnapshot(
+      base: Metadata,
+      actions: Seq[Action],
+      allowProperties: Boolean = true,
+      read: Option[Set[String]] = None
+  ): Boolean = {
     def bindings(m: Metadata) = m.configuration.filter { case (key, _) =>
       key.startsWith("_ivm_") || key.startsWith("openivm.streaming.")
     }
+    val seal = DeltaCommitClassifier.isRefreshSeal(actions)
     actions.collect { case info: CommitInfo => info.operation } match {
       case Seq("OPTIMIZE") =>
-        actions.forall {
+        actions.count(_.isInstanceOf[Metadata]) <= 1 && actions.forall {
           case _: CommitInfo => true
           case f: AddFile    => !f.dataChange
           case f: RemoveFile => !f.dataChange
+          case m: Metadata   => neutralMetadata(base, m)
           case _             => false
         }
       case Seq("VACUUM START" | "VACUUM END") => actions.size == 1
+      case _ if seal                          => true
       case Seq("SET TBLPROPERTIES" | "UNSET TBLPROPERTIES") =>
-        actions.size == 2 && actions.exists {
+        allowProperties && actions.size == 2 && actions.exists {
           case m: Metadata => compatible(base, m) && bindings(base) == bindings(m)
+          case _           => false
+        }
+      case Seq(_) =>
+        allowProperties && actions.size == 2 && actions.exists {
+          case m: Metadata => commentsOnly(base, m) || read.exists(unreadColumnsOnly(base, m, _))
           case _           => false
         }
       case _ => false
     }
   }
 
-  private def validateActions(base: Snapshot, version: Long, actions: Seq[Action]): Unit = {
+  private def validateActions(
+      log: DeltaLog,
+      protocol: Protocol,
+      previous: Metadata,
+      version: Long,
+      actions: Seq[Action],
+      readColumns: Option[Set[String]],
+      replacement: Boolean,
+      cdf: Boolean
+  ): Unit = {
     require(
       actions.nonEmpty && actions.count(_.isInstanceOf[CommitInfo]) <= 1 &&
         actions.count(_.isInstanceOf[Metadata]) <= 1 && actions.count(_.isInstanceOf[Protocol]) <= 1,
       s"Ambiguous Delta commit $version"
     )
+    if (actions.exists { case i: CommitInfo => i.operation == "OPTIMIZE"; case _ => false }) {
+      require(preservesSnapshot(previous, actions), s"Unverified Delta OPTIMIZE at $version")
+      return
+    }
+    if (replacement) requireFits(log, previous, version, actions, readColumns)
+    else {
+      val changes = contractChangesFor(cdf, protocol, previous, actions, readColumns)
+      if (changes.nonEmpty) throw new ReadContractChange(log.dataPath.toString, version, changes)
+    }
     actions.foreach {
-      case m: Metadata => require(compatible(base.metadata, m), s"Delta metadata changed at $version")
-      case p: Protocol => require(p == base.protocol, s"Delta protocol changed at $version")
-      case _: AddFile | _: RemoveFile | _: AddCDCFile | _: SetTransaction | _: CommitInfo => ()
+      case _: Metadata | _: Protocol | _: AddFile | _: RemoveFile | _: AddCDCFile | _: SetTransaction | _: CommitInfo =>
+        ()
       case _ => throw new IllegalStateException(s"Unsupported Delta log action at $version")
     }
   }
+
+  private def operationName(info: CommitInfo): String = Option(info.operation).fold("")(_.trim.toUpperCase(Locale.ROOT))
+
+  // CREATE OR REPLACE TABLE and REPLACE TABLE, with or without AS SELECT, as Spark and other writers spell them.
+  private def replacesTable(info: CommitInfo): Boolean =
+    operationName(info).replaceAll("[\\s_]", "").matches("(CREATEOR)?REPLACETABLE(ASSELECT)?")
+
+  /** Whether the commit at `version` replaces the whole table whose ID was `id`, by its operation or by metadata that
+    * gives the table another ID, as REPLACE TABLE does. Its rows are then the snapshot it leaves.
+    */
+  private def replaces(id: String, version: Long, actions: Seq[Action]): Boolean =
+    version > 0L && actions.exists {
+      case m: Metadata      => m.id != id
+      case info: CommitInfo => replacesTable(info)
+      case _                => false
+    }
+
+  private def replaced(tableId: String, commits: Seq[(Long, Seq[Action])]): Set[Long] =
+    commits
+      .foldLeft((tableId, Set.empty[Long])) { case ((id, found), (version, actions)) =>
+        val next = actions.collectFirst { case m: Metadata => m.id }.getOrElse(id)
+        (next, if (replaces(id, version, actions)) found + version else found)
+      }
+      ._2
+
+  // A replacement is read as the snapshot it leaves, so only the columns a reader reads must keep their names, types
+  // and nullability. Its table ID, partitioning, protocol, properties and every other column may change.
+  private def requireFits(
+      log: DeltaLog,
+      previous: Metadata,
+      version: Long,
+      actions: Seq[Action],
+      readColumns: Option[Set[String]]
+  ): Unit =
+    actions.collectFirst { case m: Metadata => m }.foreach { next =>
+      def columns(m: Metadata) =
+        SourceColumns.readOnly(SourceColumns.withoutComments(m.schema), readColumns).fields.toVector
+      def shape(field: StructField) = field.dataType.sql + (if (field.nullable) "" else " NOT NULL")
+      val (was, now)                = (columns(previous), columns(next))
+      val kept                      = now.map(field => field.name -> field).toMap
+      val changed = was.flatMap { field =>
+        kept.get(field.name) match {
+          case None => Some(s"dropped `${field.name}`")
+          case Some(replacing) if shape(replacing) != shape(field) =>
+            Some(s"`${field.name}` changed from ${shape(field)} to ${shape(replacing)}")
+          case _ => None
+        }
+      }
+      // A reader of every column also reads one the replacement added.
+      val added   = if (readColumns.nonEmpty) Vector.empty else now.filterNot(f => was.exists(_.name == f.name))
+      val changes = changed ++ added.map(field => s"added `${field.name}`")
+      if (changes.nonEmpty) {
+        val operation = actions.collectFirst { case info: CommitInfo => Option(info.operation).fold("")(_.trim) }
+        throw new IncompatibleReplacement(log.dataPath.toString, version, operation.getOrElse(""), changes)
+      }
+    }
 
   private def parameters(info: CommitInfo): Map[String, String] = {
     val parameters = Option(info.operationParameters).getOrElse(Map.empty[String, String])
@@ -344,9 +928,11 @@ object DeltaSourceChanges {
     values
   }
 
-  private def isOverwrite(info: CommitInfo): Boolean =
-    info.operation.equalsIgnoreCase("TRUNCATE") ||
-      (info.operation.equalsIgnoreCase("WRITE") && parameters(info).get("mode").contains("overwrite"))
+  private def isOverwrite(info: CommitInfo): Boolean = operationName(info) match {
+    case "TRUNCATE" => true
+    case "WRITE"    => parameters(info).get("mode").contains("overwrite")
+    case _          => false
+  }
 
   private[spark] def isLayoutOverwrite(actions: Seq[Action]): Boolean =
     actions.collect { case info: CommitInfo => info } match {
@@ -370,8 +956,9 @@ object DeltaSourceChanges {
   }
 
   private def wholeSource(
-      base: Snapshot,
+      metadata: Metadata,
       info: CommitInfo,
+      skip: Boolean,
       previous: Long,
       removed: Vector[AddFile],
       added: Vector[AddFile]
@@ -380,44 +967,50 @@ object DeltaSourceChanges {
     val oldPaths = removed.iterator.map(_.path).toSet
     if (scopedOverwrite(params) || added.exists(f => f.deletionVector != null || oldPaths.contains(f.path))) false
     else if (removed.size.toLong != previous) {
-      require(base.metadata.partitionColumns.nonEmpty, "Incomplete unscoped Delta overwrite")
+      require(metadata.partitionColumns.nonEmpty, "Incomplete unscoped Delta overwrite")
       false
-    } else {
-      // Delta 3 does not tag dynamic writes. Removing a partition absent from the output rules them out;
-      // replacing every old partition in place does not, even if every old file disappeared.
+    } else if (!skip || metadata.partitionColumns.isEmpty || info.operation.equalsIgnoreCase("TRUNCATE")) true
+    else {
+      // Full file coverage proves the same snapshot for exact replay, not the writer's intent.
+      // A skipping input must distinguish a reset from a dynamic write touching every partition.
+      // Delta 4.2.0 tags dynamic WRITE operations in both WriteIntoDelta and CreateDeltaTableCommand.
+      val tagsDynamic = info.operation == "WRITE" && params.contains("partitionby") &&
+        info.engineInfo.exists(_.matches("""Apache-Spark/\d+\.\d+\.\d+ Delta-Lake/4\.2\.0"""))
       val output = added.iterator.map(_.partitionValues).toSet
       require(
-        base.metadata.partitionColumns.isEmpty || info.operation.equalsIgnoreCase("TRUNCATE") ||
-          params.get("isdynamicpartitionoverwrite").contains("false") ||
-          params.get("partitionoverwritemode").contains("static") || removed.exists(f =>
-            !output.contains(f.partitionValues)
-          ),
+        params.get("isdynamicpartitionoverwrite").contains("false") ||
+          params.get("partitionoverwritemode").contains("static") || tagsDynamic ||
+          removed.exists(f => !output.contains(f.partitionValues)),
         "Ambiguous partitioned Delta overwrite"
       )
       true
     }
   }
 
-  private def insertOnly(
+  // Whether a commit only appends rows, or None for an operation that does not say.
+  private def classify(
       info: CommitInfo,
       operation: String,
       added: Vector[AddFile],
       removed: Vector[AddFile],
       cdc: Vector[AddCDCFile]
-  ): Boolean = {
+  ): Option[Boolean] = {
     val plainAdds = added.nonEmpty && removed.isEmpty && cdc.isEmpty
     operation match {
       case "MERGE" =>
-        plainAdds || DeltaCommitClassifier.classifyCommit(Seq(info)) == BatchVerdict.InsertOnly || insertClausesOnly(
-          info
+        Some(
+          plainAdds || DeltaCommitClassifier.classifyCommit(Seq(info)) == BatchVerdict.InsertOnly ||
+            insertClausesOnly(info)
         )
-      case "SET TBLPROPERTIES" if plainAdds                                           => true
-      case "DELETE" | "UPDATE" | "RESTORE" | "TRUNCATE"                               => false
-      case "WRITE" if isOverwrite(info)                                               => false
-      case "WRITE" if plainAdds && parameters(info).get("mode").forall(_ == "append") => true
-      case "STREAMING UPDATE" => plainAdds && parameters(info).get("outputmode").contains("append")
-      case _ if info.isBlindAppend.contains(true) && plainAdds => true
-      case _ => throw new IllegalStateException(s"Cannot classify Delta operation '$operation'")
+      case "SET TBLPROPERTIES" if plainAdds => Some(true)
+      // Spark's UPDATE always removes the files it rewrites. A writer that names a load an update only adds rows.
+      case "UPDATE" if plainAdds                                                      => Some(true)
+      case "DELETE" | "UPDATE" | "RESTORE" | "TRUNCATE"                               => Some(false)
+      case "WRITE" if isOverwrite(info)                                               => Some(false)
+      case "WRITE" if plainAdds && parameters(info).get("mode").forall(_ == "append") => Some(true)
+      case "STREAMING UPDATE" => Some(plainAdds && parameters(info).get("outputmode").contains("append"))
+      case _ if info.isBlindAppend.contains(true) && plainAdds => Some(true)
+      case _                                                   => None
     }
   }
 
@@ -451,8 +1044,40 @@ object DeltaSourceChanges {
     }
   }
 
-  private def dataColumns(snapshot: Snapshot) =
-    snapshot.schema.fieldNames.toVector.map(name => col(s"`${name.replace("`", "``")}`"))
+  private def dataColumns(snapshot: Snapshot) = snapshot.schema.fieldNames.toVector.map(dataColumn)
+
+  private val FileColumn = "__openivm_change_file"
+
+  // Delta's change-feed reader compares each file only with itself, so equal rows of two files never cancel.
+  private def readEachFile(log: DeltaLog, snapshot: Snapshot, change: Change): DataFrame = {
+    def scan(files: Seq[AddFile]): DataFrame =
+      log.createDataFrame(snapshot, files.toList, isStreaming = false).select(dataColumns(snapshot): _*)
+    def signed(rows: DataFrame, kind: String): DataFrame = stamp(rows, kind, change.timestamp, change.version)
+    val again                  = change.removed.map(_.path).toSet.intersect(change.added.map(_.path).toSet)
+    val (before, removedWhole) = change.removed.partition(file => again(file.path))
+    val (after, addedWhole)    = change.added.partition(file => again(file.path))
+    val parts                  = Vector.newBuilder[DataFrame]
+    if (removedWhole.nonEmpty) parts += signed(scan(removedWhole), "delete")
+    if (addedWhole.nonEmpty) parts += signed(scan(addedWhole), "insert")
+    if (again.nonEmpty) {
+      require(
+        SourceVersionDelta.supportsBagDiff(snapshot.schema),
+        "Cannot compare rewritten Delta files containing maps"
+      )
+      // Each file's path goes in a column whose name no data column takes, in any case.
+      val taken = snapshot.schema.fieldNames.map(_.toLowerCase(Locale.ROOT)).toSet
+      val tag   = Iterator.iterate(FileColumn)(_ + "_").find(name => !taken(name)).get
+      def tagged(files: Vector[AddFile]): DataFrame =
+        files.map(file => scan(Seq(file)).withColumn(tag, lit(file.path))).reduce(_.unionByName(_))
+      val old = tagged(before)
+      val now = tagged(after)
+      parts += signed(FloatingPointBits.exceptAll(old, now).drop(tag), "delete")
+      parts += signed(FloatingPointBits.exceptAll(now, old).drop(tag), "insert")
+    }
+    parts.result().reduce(_.unionByName(_))
+  }
+
+  private def dataColumn(name: String): Column = col(s"`${name.replace("`", "``")}`")
 
   private def stamp(rows: DataFrame, kind: String, timestamp: Timestamp, version: Long): DataFrame =
     rows.withColumn(ChangeType, lit(kind)).withColumn(TimestampColumn, lit(timestamp)).withColumn(Version, lit(version))
@@ -466,15 +1091,20 @@ object DeltaSourceChanges {
     }
 
   private[spark] def verifyFiles(log: DeltaLog, files: Seq[AddFile]): Unit = {
-    val checks = new FileChecks(log)
+    val checks = new FileChecks(log, cdf = false)
     files.foreach(checks.data)
   }
 
-  private final class FileChecks(log: DeltaLog) {
+  private final class FileChecks(log: DeltaLog, cdf: Boolean) {
     private val conf = log.newDeltaHadoopConf()
     private val seen = mutable.Set.empty[Path]
 
-    def change(file: AddCDCFile): Unit = check(absolute(file.path), Some(file.size))
+    def verify(change: Change): Unit =
+      if (cdf && change.cdc.nonEmpty) change.cdc.foreach(f => check(absolute(f.path), Some(f.size)))
+      else {
+        change.added.foreach(data)
+        change.removed.foreach(data)
+      }
 
     def data(file: AddFile): Unit = {
       check(absolute(file.path), Some(file.size))

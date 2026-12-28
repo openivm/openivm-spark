@@ -83,6 +83,22 @@ abstract class SemiJoinPruneFkTermComposeScenarios extends IvmParitySpecBase("se
       logSql should not include "FULL_REFRESH"
       assertFkTermPruneAndSemiJoinCompose()
     }
+
+    it("keeps SQL-looking literal text intact when an unchanged join arm is pruned") {
+      sql("CREATE TABLE sfk_lit_fact(id INT, dim_id INT) USING DELTA")
+      sql("CREATE TABLE sfk_lit_dim(dim_id INT, name STRING) USING DELTA")
+      sql("INSERT INTO sfk_lit_fact VALUES (1, 10)")
+      sql("INSERT INTO sfk_lit_dim VALUES (10, 'a')")
+      val note = "(SELECT 1 FROM openivm_delta_sfk_lit_dim UNION ALL SELECT 2 FROM openivm_delta_sfk_lit_fact)"
+      val body = s"SELECT f.id, d.name, '$note' AS note FROM sfk_lit_fact f JOIN sfk_lit_dim d ON f.dim_id = d.dim_id"
+      sql(s"CREATE MATERIALIZED VIEW sfk_lit_mv AS $body")
+      sql("INSERT INTO sfk_lit_fact VALUES (2, 10)")
+      System.setProperty("openivm.refresh.emptyDeltaSkip", "true")
+      try refreshMv("sfk_lit_mv")
+      finally System.clearProperty("openivm.refresh.emptyDeltaSkip")
+      spark.table("sfk_lit_mv").select("note").distinct().collect().map(_.getString(0)).toSeq shouldBe Seq(note)
+      assertMvCorrect("sfk_lit_mv", body)
+    }
   }
 
   private def assertFkTermPruneAndSemiJoinCompose(): Unit = {

@@ -101,6 +101,12 @@ class StreamingDefinitionDriftSpec extends AnyFunSpec with StreamingTableTestFix
       val source = "strt_drift_read_column_source"
       val target = "strt_drift_read_column_target"
       createSource(source)
+      spark
+        .sql(
+          s"ALTER TABLE `$source` SET TBLPROPERTIES " +
+            "('delta.columnMapping.mode'='name', 'delta.minReaderVersion'='2', 'delta.minWriterVersion'='5')"
+        )
+        .collect()
       val sql   = s"CREATE STREAMING TABLE $target AS SELECT id, value, part FROM STREAM $source"
       val first = StreamingTableManager.create(spark, command(sql).spec)
       try {
@@ -108,7 +114,9 @@ class StreamingDefinitionDriftSpec extends AnyFunSpec with StreamingTableTestFix
         process(first)
         StreamingTableManager.stop(spark, Seq(target)).status shouldBe "stopped"
 
-        spark.sql(s"ALTER TABLE `$source` ALTER COLUMN value COMMENT 'changed'").collect()
+        // A comment alone no longer changes the definition (#297); a dropped and re-added column does.
+        spark.sql(s"ALTER TABLE `$source` DROP COLUMN value").collect()
+        spark.sql(s"ALTER TABLE `$source` ADD COLUMNS (value STRING)").collect()
 
         an[org.apache.spark.sql.AnalysisException] should be thrownBy {
           StreamingTableManager.create(spark, command(sql).spec)

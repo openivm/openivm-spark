@@ -36,16 +36,25 @@ private[compiler] object SparkFunctionShimSql {
   private val OneArgToDateLiteral      = "'%Y-%m-%d'"
   private val OneArgToTimestampLiteral = "'%Y-%m-%d %H:%M:%S'"
 
-  /** DuckDB binds LEAD/LAG offsets to BIGINT. Restore int-range literal offsets
-    * before Spark resolves their window frames, otherwise a later offset type
-    * coercion makes the automatically assigned frame inconsistent.
+  // Window functions whose Spark signature takes an INT literal, by name: the accepted argument counts and the
+  // position of that literal.
+  private val IntLiteralWindowArguments = Seq(
+    "lead"      -> (Set(2, 3), 1),
+    "lag"       -> (Set(2, 3), 1),
+    "ntile"     -> (Set(1), 0),
+    "nth_value" -> (Set(2), 1)
+  )
+
+  /** DuckDB binds the LEAD/LAG and NTH_VALUE offsets and the NTILE bucket count to BIGINT. Spark requires INT
+    * literals there: NTILE rejects a BIGINT bucket count, and a later offset type coercion makes an offset window's
+    * automatically assigned frame inconsistent. Restore int-range literals before Spark resolves the windows.
     */
   def restoreWindowOffsetLiterals(sql: String): String = {
     val offsetCast =
       """(?is)CAST\s*\(\s*([+-]?\d{1,10})\s+AS\s+(?:TINYINT|SMALLINT|INT|INTEGER|BIGINT|HUGEINT)\s*\)""".r
     val replacements = scala.collection.mutable.ArrayBuffer.empty[(Int, Int, String)]
     val _ = rewriteOutsideProtected(sql, protectBackticks = true) { i =>
-      val possibleName = sql.charAt(i) == 'l' || sql.charAt(i) == 'L'
+      val possibleName = "lLnN".indexOf(sql.charAt(i).toInt) >= 0
       val qualified =
         if (!possibleName) true
         else {
@@ -54,14 +63,14 @@ private[compiler] object SparkFunctionShimSql {
           before >= 0 && sql.charAt(before) == '.'
         }
       if (!qualified) {
-        Seq("lead", "lag").foreach { name =>
+        IntLiteralWindowArguments.foreach { case (name, (arities, position)) =>
           parseFunctionCallAt(sql, i, name)
             .filter(call => hasOverClause(sql, call.closeParen + 1))
             .filter(call => !sql.substring(call.openParen, call.closeParen).contains('`'))
             .flatMap(call => splitTopLevelArgs(sql, call))
-            .filter(args => args.size == 2 || args.size == 3)
+            .filter(args => arities.contains(args.size))
             .foreach { args =>
-              val (start, end) = args(1)
+              val (start, end) = args(position)
               val original     = sql.substring(start, end)
               val trimmed      = original.trim
               trimmed match {
@@ -707,7 +716,13 @@ private[compiler] object SparkFunctionShimSql {
               case "suffix" if call.topLevelCommaCount == 1    => Some((if (quoted) end + 1 else end) -> "endswith")
               case "list_sort" if call.topLevelCommaCount == 0 => Some((if (quoted) end + 1 else end) -> "sort_array")
               case "list" if call.topLevelCommaCount == 0      => Some((if (quoted) end + 1 else end) -> "collect_list")
-              case "row"                                       =>
+              case "row"
+                  if LptsSparkDialect
+                    .membershipAt(sql, skipTriviaForward(sql, call.closeParen + 1, sql.length))
+                    .isDefined =>
+                // The row of a membership, which LptsSparkDialect writes as Spark's `(a, b)`.
+                None
+              case "row" =>
                 // Native tuples have positional fields. Spark's struct(...) would
                 // instead infer names from column references and make CASE types disagree.
                 splitTopLevelArgs(sql, call).map { ranges =>
@@ -751,6 +766,29 @@ private[compiler] object SparkFunctionShimSql {
     value.matches(s"$ident(?:\\s*\\.\\s*$ident)*") &&
     !nonColumnKeywords.contains(value.toUpperCase(Locale.ROOT))
   }
+
+  // A ranking struct only orders rows, so its fields need no names of their own: number them. This packs fields that
+  // aren't plain columns, such as `struct(t, a + b)`.
+  private def rankingStructPack(sql: String): Option[String] =
+    if (sql.isEmpty) None
+    else
+      parseFunctionCallAt(sql, 0, "struct").filter(_.closeParen == sql.length - 1).flatMap { call =>
+        splitTopLevelArgs(sql, call).flatMap { ranges =>
+          val values = ranges
+            .map { case (start, end) =>
+              findTopLevelKeywordRespectingCase(sql, start, end, "AS")
+                .fold(sql.substring(start, end))(sql.substring(start, _))
+            }
+            .map(_.trim)
+          if (values.isEmpty || values.exists(v => v.isEmpty || v == "*" || v.endsWith(".*"))) None
+          else
+            Some(
+              values.zipWithIndex
+                .map { case (v, i) => s"__openivm_rank_${i + 1} := $v" }
+                .mkString("struct_pack(", ", ", ")")
+            )
+        }
+      }
 
   private def namedStructPack(sql: String): Option[String] = {
     if (sql.isEmpty) return None
@@ -871,6 +909,17 @@ private[compiler] object SparkFunctionShimSql {
 
   private[compiler] def rewriteStructMaxBy(sql: String): String = rewriteStructMaxByCalls(rewriteStructMarkerSeeds(sql))
 
+  /** DuckDB has no `collect_set`. Its values are the distinct values `collect_list` collects, in no defined order. */
+  private[compiler] def rewriteCollectSet(sql: String): String =
+    rewriteOutsideProtectedWithPrevious(sql, protectBackticks = true) { (i, previous) =>
+      parseFunctionCallAt(sql, i, "collect_set")
+        .filter(call => previous != '.' && call.topLevelCommaCount == 0)
+        .map { call =>
+          val argument = rewriteCollectSet(sql.substring(call.openParen + 1, call.closeParen))
+          (call.closeParen + 1) -> s"array_distinct(collect_list($argument))"
+        }
+    }
+
   private[compiler] def rewriteStructAggregateInputs(sql: String): String =
     mapStructAggregateInputs(sql, "named_struct")(rewriteNamedStructs)
 
@@ -914,32 +963,40 @@ private[compiler] object SparkFunctionShimSql {
 
   private def rewriteStructMaxByCalls(sql: String): String =
     rewriteOutsideProtectedWithPrevious(sql, protectBackticks = true) { (i, previous) =>
-      parseFunctionCallAt(sql, i, "max_by").filter(_ => previous != '.').flatMap { call =>
-        splitTopLevelArgs(sql, call).filter(_.size == 2).flatMap { ranges =>
-          val args = ranges.map { case (start, end) => sql.substring(start, end).trim }
-          val structs = args.map { arg =>
-            namedStructPack(arg).orElse {
-              if (arg.nonEmpty && parseFunctionCallAt(arg, 0, "named_struct").exists(_.closeParen == arg.length - 1)) {
-                val converted = rewriteNamedStructs(arg)
-                if (parseFunctionCallAt(converted, 0, "struct_pack").exists(_.closeParen == converted.length - 1))
-                  Some(converted)
-                else None
-              } else None
+      parseFunctionCallAt(sql, i, "max_by")
+        .map(_ -> "arg_max")
+        .orElse(parseFunctionCallAt(sql, i, "min_by").map(_ -> "arg_min"))
+        .filter(_ => previous != '.')
+        .flatMap { case (call, extremum) =>
+          splitTopLevelArgs(sql, call).filter(_.size == 2).flatMap { ranges =>
+            val args = ranges.map { case (start, end) => sql.substring(start, end).trim }
+            val structs = args.zipWithIndex.map { case (arg, index) =>
+              namedStructPack(arg)
+                .orElse {
+                  if (
+                    arg.nonEmpty && parseFunctionCallAt(arg, 0, "named_struct").exists(_.closeParen == arg.length - 1)
+                  ) {
+                    val converted = rewriteNamedStructs(arg)
+                    if (parseFunctionCallAt(converted, 0, "struct_pack").exists(_.closeParen == converted.length - 1))
+                      Some(converted)
+                    else None
+                  } else None
+                }
+                .orElse(if (index == 1) rankingStructPack(arg) else None)
             }
-          }
-          val unsupportedStruct = args.zip(structs).exists { case (arg, converted) =>
-            converted.isEmpty && arg.nonEmpty && parseFunctionCallAt(arg, 0, "struct").isDefined
-          }
-          if (structs.exists(_.isDefined) && !unsupportedStruct)
-            Some(
-              (
-                call.closeParen + 1,
-                s"arg_max(${args.zip(structs).map { case (arg, converted) => converted.getOrElse(arg) }.mkString(", ")})"
+            val unsupportedStruct = args.zip(structs).exists { case (arg, converted) =>
+              converted.isEmpty && arg.nonEmpty && parseFunctionCallAt(arg, 0, "struct").isDefined
+            }
+            if (structs.exists(_.isDefined) && !unsupportedStruct)
+              Some(
+                (
+                  call.closeParen + 1,
+                  s"$extremum(${args.zip(structs).map { case (arg, converted) => converted.getOrElse(arg) }.mkString(", ")})"
+                )
               )
-            )
-          else None
+            else None
+          }
         }
-      }
     }
 
   private[compiler] def restoreArgExtrema(sql: String): String =
@@ -1859,6 +1916,15 @@ private[compiler] object SparkFunctionShimSql {
     if (!hasRightIdentifierBoundary(sql, nameEnd)) return None
     parseFunctionCall(sql, nameEnd)
   }
+
+  /** The open and close parentheses of the group that starts at `start` after any whitespace and comments. */
+  private[compiler] def parenthesizedRange(sql: String, start: Int): Option[(Int, Int)] =
+    parseFunctionCall(sql, start).map(call => (call.openParen, call.closeParen))
+
+  private[compiler] def hasSingleArgument(sql: String, nameEndExclusive: Int): Boolean =
+    parseFunctionCall(sql, nameEndExclusive).exists { call =>
+      call.topLevelCommaCount == 0 && !isTriviaOnly(sql, call.openParen + 1, call.closeParen)
+    }
 
   private def parseFunctionCall(sql: String, nameEndExclusive: Int): Option[FunctionCall] = {
     val openParen = skipTriviaForward(sql, nameEndExclusive, sql.length)

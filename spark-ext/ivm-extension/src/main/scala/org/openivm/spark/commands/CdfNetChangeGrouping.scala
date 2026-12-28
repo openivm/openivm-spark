@@ -4,10 +4,12 @@ import org.apache.spark.sql.{Column, DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.optimizer.InlineCTE
 import org.apache.spark.sql.catalyst.expressions.AttributeSet
 import org.apache.spark.sql.catalyst.plans.logical.{
+  Aggregate,
   Distinct,
   Filter,
   Join,
   LogicalPlan,
+  OneRowRelation,
   Project,
   Sort,
   SubqueryAlias,
@@ -77,14 +79,16 @@ private[spark] object CdfNetChangeGrouping {
           case p: Project =>
             val refs = p.projectList.filter(c => required.contains(c.toAttribute)).flatMap(_.references)
             read(p.child, AttributeSet(refs))
-          case f: Filter => read(f.child, required ++ f.condition.references)
+          case f: Filter    => read(f.child, required ++ f.condition.references)
+          case a: Aggregate => read(a.child, a.references)
           case j: Join =>
             val refs = required ++ j.condition.map(_.references).getOrElse(AttributeSet.empty)
             read(j.left, refs.intersect(j.left.outputSet)) ++ read(j.right, refs.intersect(j.right.outputSet))
-          case a: SubqueryAlias => read(a.child, required)
-          case d: Distinct      => read(d.child, d.child.outputSet)
-          case w: Window        => read(w.child, (required ++ w.references).intersect(w.child.outputSet))
-          case s: Sort          => read(s.child, required ++ s.references)
+          case _: OneRowRelation => Seq.empty
+          case a: SubqueryAlias  => read(a.child, required)
+          case d: Distinct       => read(d.child, d.child.outputSet)
+          case w: Window         => read(w.child, (required ++ w.references).intersect(w.child.outputSet))
+          case s: Sort           => read(s.child, required ++ s.references)
           case u: Union if !u.byName && !u.allowMissingCol =>
             u.children.flatMap(child =>
               read(

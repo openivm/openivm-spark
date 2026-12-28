@@ -318,32 +318,22 @@ The current implementation has two related mechanisms:
 val WatermarkKeyPrefix: String = "_ivm_watermark:"
 ```
 
-Citation: `spark-ext/ivm-common/src/main/scala/org/openivm/spark/common/MvCatalog.scala:78-82`.
-The decoder reads those properties back into a `Map[String, Timestamp]`:
+Before CTAS, intercept CREATE captures the staging cut for each tracked source:
 
 ```scala
-def sourceWatermarks: Map[String, Timestamp] =
-  properties.iterator
-    .filter(_._1.startsWith(MvMetadata.WatermarkKeyPrefix))
-    .flatMap { case (k, v) =>
-      val src = k.stripPrefix(MvMetadata.WatermarkKeyPrefix)
-      scala.util.Try(Timestamp.valueOf(v)).toOption.map(ts => src -> ts)
-    }
-    .toMap
+MvMetadata.changeWatermarkProperties(propagation.currentWatermarks(spark, tracked)) ++ pinnedWatermarks
 ```
 
-Citation: `MvCatalog.scala:45-58`.
-At CREATE time the command captures current source watermarks before CTAS:
+`ChangeWatermark.TxnTs` encodes the initial cut as `t:<millis>`. When publishing the catalog
+entry, the engine binds the cut to the committed Delta target as `t:<millis>@<targetId>`.
+CREATE and replacement reject user-supplied watermark and recovery keys. Previously stored
+bare `t:` values or values bound to a different target cannot skip or retire stages.
+Collection never reads a legacy local-time cut in the driver's zone: it proves the instant from
+the staged stamps or refuses the REFRESH (see 7.5), and retrying CREATE cannot promote such a cut
+to pruning evidence. FULL views never
+prune with their cuts. A FULL CREATE retry drops the `t:` cuts of the load it adopts. That load
+records no FULL source snapshot, so the next refresh recomputes.
 
-```scala
-val watermarks     = StagingCatalog.currentWatermarks(spark, qualNames)
-val watermarkProps = MvMetadata.watermarkProperties(watermarks)
-val allProps =
-  properties ++ baseProps ++ countProp ++ havingProp ++ cascadeDeltaProps ++
-    compiledProps ++ watermarkProps
-```
-
-Citation: `MaterializedViewCommands.scala:665-673`.
 `currentWatermarks` scans each source staging DB and records the maximum staging timestamp already present:
 
 ```scala
@@ -363,63 +353,21 @@ properties.toSeq.sortBy(_._1).foreach { case (key, value) =>
 }
 ```
 
-Citation: `MvCatalog.scala:284-294`.
-At refresh time the command reads them:
+`InterceptChangePropagation.collectChanges` passes the decoded timestamps to
+`StagingCatalog.collectFor`, which also checks this reader's path receipts. After a write,
+`MvCatalog.finalizeIntercept` records `last_version` and the receipts in one per-MV RocksDB batch.
+A runtime-empty refresh records receipts without advancing the target version.
 
-```scala
-val sourceWatermarks = meta.sourceWatermarks
-```
+Both paths use `StagingCatalog.pruneAfterRefresh`. A late child with a tagged cut at or after
+the stage need not consume it. Before deleting, the prune re-reads each reader's metadata, so a
+child that changed policy or definition during the listing must still cover the stage. If the
+RocksDB reverse index names a child missing from the published catalog, the stage remains
+while that child's committed initial load is available for its CREATE retry.
 
-Citation: `MaterializedViewCommands.scala:793-795`.
-Then both the cheap pending-delta probe and the full collect use them:
-
-```scala
-!StagingCatalog.hasPendingDeltas(spark, viewNameStr, meta.sourceTables, sourceWatermarks)
-...
-StagingCatalog.collectFor(spark, viewNameStr, meta.sourceTables, sourceWatermarks)
-```
-
-Citation: `MaterializedViewCommands.scala:796-812`.
-Refresh completion is tracked by consumed markers.
-`postRefreshCleanup` marks every input staging path consumed:
-
-```scala
-val consumedPaths = stagingDeltas.map(_.stagingPath)
-StagingCatalog.markConsumed(spark, viewNameStr, consumedPaths)
-```
-
-Citation: `MaterializedViewCommands.scala:1273-1274`.
-`markConsumed` writes those paths into the downstream MV's per-MV RocksDB `consumed` column family:
-
-```scala
-OpenIvmRocksDBBatchOps.put(mvDb, batch, ConsumedCf, RocksDBCodec.utf8(path), Array.emptyByteArray)
-```
-
-Citation: `StagingCatalog.scala:270-279`.
-The MV's last Delta version is advanced separately in the per-MV `meta` column family under `last_version`:
-
-```scala
-OpenIvmRocksDBBatchOps.put(
-  perMvDb,
-  batch,
-  MetaCf,
-  LastVersionMetaKey,
-  RocksDBCodec.utf8(newVersion.toString)
-)
-```
-
-Citation: `MvCatalog.scala:485-503`.
-`postRefreshCleanup` calls that advance before marking consumed:
-
-```scala
-val newVersion = DeltaTableVersion.requireLatest(spark, meta.location)
-MvCatalog.advance(spark, name, newVersion)
-```
-
-Citation: `MaterializedViewCommands.scala:1269-1272`.
 So the precise current state model is:
 
-- staging rows carry monotonic-ish wall-clock `txnTs` keys;
+- staging rows carry `txnTs` stamps that never go back for their source (the wall clock, raised
+  above the persisted `ledger`/`stamp` floor);
 - create-time low watermarks skip stale pre-existing staging;
 - per-MV consumed markers skip already-applied paths;
 - `last_version` records the MV table version;
@@ -518,44 +466,52 @@ Citation: `MaterializedViewCommands.scala:829-854`.
 Included today:
 
 - source table names;
-- source table column names and types through `StructType.toDDL`;
+- the names, types, nullability and order of the source columns the view's query reads, through `StructType.toDDL`, without comments or defaults;
 - upstream MV identity hashes;
 - upstream MV body SQL through `mvIdentity(meta).querySql`;
 - upstream MV physical location through `mvIdentity(meta).location`;
 - upstream MV serialized name through `mvIdentity(meta).name`.
   Not directly included today:
+- source columns the view does not read, which change none of its rows;
+- column comments and defaults, which change no row;
 - local MV SQL as a direct component of its own fingerprint;
 - local refresh type as a direct component;
 - emitter version as a direct component;
 - a meta key literally named `fingerprint`.
   The stored field is named `source_schema_fingerprint`.
+  CREATE records the columns each source contributes, read from the analyzed query, in the `_ivm_source_read_columns_v1` property, with the source's columns at that time.
 
 ### 9.8.2 Mismatch behavior
 
 Current code does **not** force a one-time `FULL_REFRESH` and bump the fingerprint in place.
 Current code fails loud with `INCOMPATIBLE_VIEW_SCHEMA_CHANGE`.
+A query that now reads more columns of a source than it recorded, such as `SELECT *` after a column was added, fails the same way instead of changing the view's schema.
+A fingerprint recorded before it covered only the read columns hashed every column, with or without comments.
+It still matches when the source as it is now, without comments, or as its Delta log shows it at the view's CREATE snapshot, watermark or creation time reproduces it, and the read columns have the structure they have now.
+The completed refresh then records the read-column fingerprint and the read columns.
 The schema-evolution spec documents this policy:
 
-> every MV records a `sourceSchemaFingerprint` ... ANY drift — adding a column,
-> dropping a column, changing a type — raises an `AnalysisException` with the
-> `INCOMPATIBLE_VIEW_SCHEMA_CHANGE` error class.
-> Citation: `spark-ext/ivm-it/src/test/scala/org/openivm/spark/parity/SchemaEvolutionSpec.scala:23-39`.
+> every MV records a `sourceSchemaFingerprint` (SHA-256 over the DDL of the
+> source columns its query reads) at CREATE time ... A change to a column the
+> MV reads raises an `AnalysisException` with the
+> `INCOMPATIBLE_VIEW_SCHEMA_CHANGE` error class; adding, dropping or changing a
+> column it does not read does not.
+> Citation: `spark-ext/ivm-it/src/test/scala/org/openivm/spark/parity/SchemaEvolutionScenarios.scala:8-34`.
 > The recovery path is drop and recreate.
 > The spec says:
 > The user-facing recovery path is DROP + CREATE: drop the MV, alter the base
 > table, recreate the MV.
-> Citation: `SchemaEvolutionSpec.scala:31-38`.
-> The ADD COLUMN test demonstrates the flow:
+> The type-change test demonstrates the flow:
 
 1. create source table;
 1. create MV;
 1. store original fingerprint;
-1. `ALTER TABLE ... ADD COLUMNS`;
+1. drop and re-add a column the MV reads with another type;
 1. insert a row so refresh attempts work;
-1. refresh raises a schema/fingerprint error;
+1. refresh raises `INCOMPATIBLE_VIEW_SCHEMA_CHANGE`;
 1. drop and recreate the MV;
 1. the new fingerprint differs from the original.
-   Citation: `SchemaEvolutionSpec.scala:141-180`.
+   Citation: `SchemaEvolutionScenarios.scala:132-166`.
 
 ### 9.8.3 Mid-cascade replay
 

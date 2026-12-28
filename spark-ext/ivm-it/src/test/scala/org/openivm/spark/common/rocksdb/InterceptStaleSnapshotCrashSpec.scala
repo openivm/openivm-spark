@@ -45,6 +45,7 @@ private[rocksdb] object InterceptStaleSnapshotCrashProbe {
       .config(FeatureGate.StatePathKey, root.resolve("state").toString)
       .config(FeatureGate.StateSyncUriKey, root.resolve("remote").toUri.toString)
       .config(FeatureGate.StateSyncAsyncEnabledKey, "false")
+      .config(FeatureGate.StateSyncWriterLeaseTtlKey, StateSyncWriterLeaseSpec.CrashTtl)
       .config(FeatureGate.CatalogBackendKey, backend)
       .config(FeatureGate.CatalogPathKey, root.resolve("delta-catalog").toUri.toString)
       .config(FeatureGate.GcEnabledKey, "false")
@@ -153,6 +154,8 @@ class InterceptStaleSnapshotCrashSpec extends AnyFunSpec with Matchers {
     run("crash", 73)
     val local = root.resolve("state").resolve("_openivm")
     deleteTree(local)
+    // The halted driver's writer lease must expire before a fresh driver may write its state-sync root.
+    StateSyncWriterLeaseSpec.awaitExpiry(root.resolve("remote"))
     run("recover", 0)
     if (mergeChanges)
       Option(System.getProperty("openivm.test.log.dir")).foreach { directory =>

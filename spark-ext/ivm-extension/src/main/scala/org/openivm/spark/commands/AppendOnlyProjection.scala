@@ -98,12 +98,15 @@ private[commands] object AppendOnlyProjection {
 
   /** Rebind the input of an exposed DISTINCT to signed rows. A single final
     * aggregation can count the projected tuples across all UNION ALL arms.
+    * `cut` binds the input to the snapshots `countedSnapshot` reads, so a refresh
+    * that reads its inputs at its collected cut compares the same scans.
     */
   def signedDistinctProjection(
       spark: SparkSession,
       query: String,
       sources: Seq[String],
-      countedSnapshot: Option[String]
+      countedSnapshot: Option[String],
+      cut: LogicalPlan => LogicalPlan = identity
   ): Option[DataFrame] = try {
     val input = InlineCTE(alwaysInline = true)(spark.sql(query).queryExecution.analyzed) match {
       case Distinct(child) => child
@@ -115,7 +118,7 @@ private[commands] object AppendOnlyProjection {
         // counts the same projected input bag. Do not infer this from column names.
         val keys = input.output.map(a => col(quoteIdent(a.name)))
         val counted = StreamingDatasetAccess
-          .ofRows(spark, input)
+          .ofRows(spark, cut(input))
           .groupBy(keys: _*)
           .agg(count(lit(1)).as(DistinctPresence.CountColumn))
         def stripAliases(plan: LogicalPlan): LogicalPlan = {
@@ -235,20 +238,22 @@ private[commands] object AppendOnlyProjection {
 
   /** DISTINCT over row-local UNION ALL can read only append rows. Reuse the
     * compiler's physical projection so the hidden group keys stay consistent.
+    * `aliases` names the collected snapshot that the projection reads a source through.
     */
   def distinctUnion(
       spark: SparkSession,
       query: String,
       physicalQuery: String,
       sources: Seq[String],
-      target: DataFrame
+      target: DataFrame,
+      aliases: Map[String, String] = Map.empty
   ): Option[DataFrame] = try {
     val parser   = spark.sessionState.sqlParser
     val analyzed = InlineCTE(alwaysInline = true)(spark.sql(query).queryExecution.analyzed)
     val visible  = analyzed.output.map(_.name)
     val fields   = target.schema.fields.toSeq
-    val appends = sources.map { source =>
-      parser.parseMultipartIdentifier(source) -> StagingDeltaView.deltaViewName(source)
+    val appends = sources.flatMap { source =>
+      (source +: aliases.get(source).toSeq).map(parser.parseMultipartIdentifier(_) -> source)
     }.toMap
 
     val supported = distinctUnionInput(analyzed).isDefined
@@ -260,7 +265,7 @@ private[commands] object AppendOnlyProjection {
       fields.exists(f => !visible.contains(f.name) && !f.name.matches("openivm_group_key_[0-9]+"))
     ) return None
 
-    val reboundSources = scala.collection.mutable.Set.empty[Seq[String]]
+    val reboundSources = scala.collection.mutable.Set.empty[String]
     def rebindTables(plan: LogicalPlan, scope: Set[String]): LogicalPlan = plan match {
       case withCtes: UnresolvedWith =>
         var ctes = scope
@@ -277,10 +282,10 @@ private[commands] object AppendOnlyProjection {
         rebound.copy(child = rebindTables(withCtes.child, ctes))
       case relation: UnresolvedRelation if appends.contains(relation.multipartIdentifier) =>
         val identifier = relation.multipartIdentifier
-        reboundSources += identifier
+        reboundSources += appends(identifier)
         SubqueryAlias(
           AliasIdentifier(identifier.last, identifier.dropRight(1)),
-          relation.copy(multipartIdentifier = Seq(appends(identifier)))
+          relation.copy(multipartIdentifier = Seq(StagingDeltaView.deltaViewName(appends(identifier))))
         )
       case relation: UnresolvedRelation =>
         require(
@@ -294,7 +299,7 @@ private[commands] object AppendOnlyProjection {
     }
 
     val bound = rebindTables(parser.parsePlan(physicalQuery), Set.empty)
-    if (reboundSources.toSet != appends.keySet) return None
+    if (reboundSources.toSet != sources.toSet) return None
     val rows = StreamingDatasetAccess.ofRows(spark, bound)
     if (rows.schema.fields.map(f => f.name -> f.dataType).toSeq != fields.map(f => f.name -> f.dataType)) return None
     val matches = visible
@@ -426,9 +431,16 @@ private[commands] object AppendOnlyProjection {
     case NonFatal(_) => None
   }
 
-  final case class DateSnapshot(day: Int, zone: String, settings: String) {
+  /** `settings` is the settings digest a refresh records. `earlier` holds the digests another refresh may have
+    * recorded for the same settings (see [[FullSourceSnapshot.settingsCandidates]]).
+    */
+  final case class DateSnapshot(day: Int, zone: String, settings: String, earlier: Seq[String] = Nil) {
     def atVersion(version: Long, sourceVersion: Long, sourceId: String): String =
       s"$version:$sourceVersion:$sourceId:$day:$settings"
+
+    /** Every way a refresh may have recorded [[atVersion]], the current one first. */
+    def recordedAt(version: Long, sourceVersion: Long, sourceId: String): Seq[String] =
+      (settings +: earlier).distinct.map(digest => copy(settings = digest).atVersion(version, sourceVersion, sourceId))
     def stillToday: Boolean = LocalDate.now(ZoneId.of(zone, ZoneId.SHORT_IDS)).toEpochDay == day
   }
 
@@ -436,10 +448,16 @@ private[commands] object AppendOnlyProjection {
 
   def dateSnapshot(spark: SparkSession, query: LogicalPlan): DateSnapshot = {
     val zone = spark.sessionState.conf.sessionLocalTimeZone
+    val settings = FullSourceSnapshot.settingsCandidates(
+      spark,
+      ignoreBinaryOutputStyle = !FullSourceSnapshot.usesBinary(query),
+      plans = Seq(query)
+    )
     DateSnapshot(
       LocalDate.now(ZoneId.of(zone, ZoneId.SHORT_IDS)).toEpochDay.toInt,
       zone,
-      FullSourceSnapshot.settings(spark, ignoreBinaryOutputStyle = !FullSourceSnapshot.usesBinary(query))
+      settings.head,
+      settings.tail
     )
   }
 
@@ -482,31 +500,61 @@ private[commands] object AppendOnlyProjection {
     }.map(StreamingDatasetAccess.ofRows(spark, _))
   }
 
-  /** Reuse already resolved relations for explicitly qualified sources in the same refresh. */
+  /** Only generated current-snapshot SQL may bind single-part aliases. In that
+    * case every input must be a CTE or a collected relation from this refresh.
+    */
   def analyzeWithResolvedSources(
       spark: SparkSession,
       sql: String,
-      sources: Map[String, DataFrame]
+      sources: Map[String, DataFrame],
+      snapshotAliases: Map[String, String] = Map.empty
   ): Option[LogicalPlan] = try {
-    val parser = spark.sessionState.sqlParser
-    val plans = sources.iterator.map { case (name, relation) =>
+    val parser    = spark.sessionState.sqlParser
+    val collected = snapshotAliases.nonEmpty
+    val inputs =
+      if (collected) snapshotAliases.iterator.map { case (source, alias) => alias -> sources(source) }
+      else sources.iterator
+    val plans = inputs.map { case (name, relation) =>
       parser.parseMultipartIdentifier(name) -> relation.queryExecution.analyzed
     }.toMap
-    var rebound = false
-    def bind(plan: LogicalPlan): LogicalPlan = plan match {
+    val rebound = scala.collection.mutable.Set.empty[Seq[String]]
+    def bind(plan: LogicalPlan, scope: Set[String]): LogicalPlan = plan match {
       case withCtes: UnresolvedWith =>
-        SparkParserCompat.rebindCtes(withCtes, bind).copy(child = bind(withCtes.child))
-      case relation: UnresolvedRelation
-          if relation.multipartIdentifier.size > 1 && relation.options.isEmpty && !relation.isStreaming =>
+        var ctes = scope
+        val definitions = SparkParserCompat.rebindCtes(
+          withCtes,
+          {
+            case alias: SubqueryAlias =>
+              val body = bind(alias, ctes)
+              ctes += alias.identifier.name
+              body
+            case _ => throw new IllegalArgumentException("Expected a named CTE")
+          }
+        )
+        definitions.copy(child = bind(withCtes.child, ctes))
+      case relation: UnresolvedRelation if relation.options.isEmpty && !relation.isStreaming =>
         val name = relation.multipartIdentifier
-        plans.get(name).fold[LogicalPlan](relation) { source =>
-          rebound = true
-          SubqueryAlias(AliasIdentifier(name.last, name.dropRight(1)), source)
-        }
-      case other => other.mapChildren(bind)
+        if (name.size == 1 && (!collected || scope.exists(spark.sessionState.conf.resolver(_, name.head)))) relation
+        else
+          plans.get(name) match {
+            case Some(source) =>
+              rebound += name
+              SubqueryAlias(AliasIdentifier(name.last, name.dropRight(1)), source)
+            case None =>
+              require(!collected, "Uncollected window input")
+              relation
+          }
+      case other =>
+        require(
+          !collected || (!other.isInstanceOf[UnresolvedRelation] &&
+            !other.expressions.exists(SubqueryExpression.hasSubquery)),
+          "Unsupported collected window input"
+        )
+        other.mapChildren(bind(_, scope))
     }
-    val plan = bind(parser.parsePlan(sql))
-    if (rebound) Some(StreamingDatasetAccess.ofRows(spark, plan).queryExecution.analyzed) else None
+    val plan = bind(parser.parsePlan(sql), Set.empty)
+    if (rebound.isEmpty || (collected && rebound.size != snapshotAliases.size)) None
+    else Some(StreamingDatasetAccess.ofRows(spark, plan).queryExecution.analyzed)
   } catch {
     case NonFatal(_) => None
   }

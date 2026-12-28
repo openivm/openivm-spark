@@ -7,7 +7,7 @@ import org.openivm.spark.common.{FeatureGate, OpenIvmStatePaths}
 import org.openivm.spark.telemetry.{BoundedTelemetryQueue, BoundedTelemetryRuntime}
 import org.openivm.spark.telemetry.metrics.OpenIvmMetrics
 
-import java.nio.file.{Files, LinkOption, Path => NioPath, Paths}
+import java.nio.file.{Files, NoSuchFileException, Path => NioPath, Paths}
 import java.util.concurrent.{
   Callable,
   ConcurrentHashMap,
@@ -22,9 +22,11 @@ import scala.util.control.NonFatal
 
 private[openivm] object OpenIvmStateBarrier {
   private val telemetryLog = org.slf4j.LoggerFactory.getLogger(getClass)
-  private final class RootState {
+  private final case class Lineage(published: Option[String], captured: Option[String] = None)
+  private final class RootState(val path: NioPath) {
     val lock: ReentrantReadWriteLock    = new ReentrantReadWriteLock(true)
     val mutationGeneration: AtomicLong  = new AtomicLong(0L)
+    @volatile var lineage               = Option.empty[Lineage]
     @volatile var trackingEnabled       = false
     @volatile var untrackedSinkObserved = false
     private val mutationMonitor         = new Object
@@ -45,7 +47,60 @@ private[openivm] object OpenIvmStateBarrier {
     }
 
     def recordMutation(): Unit = mutationMonitor.synchronized { mutationGeneration.incrementAndGet() }
+
+    private val replacementMonitor = new Object
+    private val replacementOwners  = scala.collection.mutable.Map.empty[Thread, Int]
+    private var awaitingPublishers = 0
+
+    def openReplacement(owner: Thread): Unit = replacementMonitor.synchronized {
+      replacementOwners(owner) = replacementOwners.getOrElse(owner, 0) + 1
+    }
+
+    def closeReplacement(owner: Thread): Unit = replacementMonitor.synchronized {
+      replacementOwners.get(owner).foreach { open =>
+        if (open <= 1) replacementOwners -= owner else replacementOwners(owner) = open - 1
+      }
+      replacementMonitor.notifyAll()
+    }
+
+    def replacementOpen: Boolean = replacementMonitor.synchronized(replacementOwners.nonEmpty)
+
+    def ownsReplacement(thread: Thread): Boolean = replacementMonitor.synchronized(replacementOwners.contains(thread))
+
+    def awaitReplacements(): Unit = replacementMonitor.synchronized {
+      awaitingPublishers += 1
+      try while (replacementOwners.nonEmpty) replacementMonitor.wait(1000L)
+      finally awaitingPublishers -= 1
+    }
+
+    def publisherAwaitingReplacement: Boolean = replacementMonitor.synchronized(awaitingPublishers > 0)
   }
+
+  /** An uncommitted CREATE OR REPLACE swap. Between its journal and the commit that clears it, the catalog
+    * names the old generation while the new one is the one being committed. A publication captured in that
+    * window lets a fresh driver roll back a swap that later commits and retires the old data, so no
+    * publication captures the root while any window is open. Close is idempotent.
+    */
+  final class ReplacementWindow private[OpenIvmStateBarrier] (release: () => Unit) {
+    private val open = new AtomicBoolean(true)
+
+    def close(): Unit = if (open.compareAndSet(true, false)) release()
+  }
+
+  /** Opens a replacement window. Open it before the swap journal is written and close it only after the
+    * swap commits or is rolled back. A capture already running finishes first: the journal write is a
+    * barrier mutation that waits for it.
+    */
+  private[openivm] def openReplacement(spark: SparkSession): ReplacementWindow =
+    if (OpenIvmStateSync.guardedSqlEnabled(spark) || stateSyncConfigured(spark)) {
+      val state = forRoot(root(spark))
+      val owner = Thread.currentThread()
+      state.openReplacement(owner)
+      new ReplacementWindow(() => state.closeReplacement(owner))
+    } else new ReplacementWindow(() => ())
+
+  private[openivm] def publicationAwaitingReplacementForTesting(spark: SparkSession): Boolean =
+    forRoot(root(spark)).publisherAwaitingReplacement
 
   /** An owned refresh admission. Admission waits out captures that are already
     * queued (as a barrier read would) but then holds nothing. The ticket takes
@@ -105,7 +160,7 @@ private[openivm] object OpenIvmStateBarrier {
   }
 
   private def forRoot(path: NioPath): RootState =
-    roots.computeIfAbsent(path, _ => new RootState)
+    roots.computeIfAbsent(path, p => new RootState(p))
 
   private def forDbPath(dbPath: String): RootState = {
     var path             = Paths.get(dbPath).toAbsolutePath.normalize()
@@ -116,6 +171,24 @@ private[openivm] object OpenIvmStateBarrier {
     }
     state
   }
+
+  private[rocksdb] def verifiedPublication(spark: SparkSession, generation: Option[String]): Unit =
+    forRoot(root(spark)).lineage = Some(Lineage(generation))
+
+  // A write after capture descends from that cut even while upload is in flight.
+  // Only a generation independently found committed can ever match either anchor.
+  private[rocksdb] def capturedPublication(spark: SparkSession, generation: String): Unit = {
+    val state = forRoot(root(spark))
+    state.lineage = state.lineage.map(_.copy(captured = Some(generation)))
+  }
+
+  private[rocksdb] def publicationLineage(dbPath: String): Option[Seq[String]] =
+    Option(forDbPath(dbPath)).flatMap { state =>
+      state.lineage.map { lineage =>
+        val store = state.path.relativize(Paths.get(dbPath)).toString.replace(java.io.File.separatorChar, '/')
+        store +: (lineage.published.toList ++ lineage.captured)
+      }
+    }
 
   private def ticketFor(state: RootState): AdmissionTicket = {
     val ticket = admissionTicket.get()
@@ -194,10 +267,14 @@ private[openivm] object OpenIvmStateBarrier {
     }
   }
 
-  def withMutation[A](spark: SparkSession)(body: => A): A =
+  /** Runs a state mutation under the root barrier. A synchronized root's writer lease is taken first, so a second
+    * application fails before it changes anything; `writer = false` is only for reads that need the barrier.
+    */
+  def withMutation[A](spark: SparkSession, writer: Boolean = true)(body: => A): A =
     if (OpenIvmStateSync.guardedSqlEnabled(spark) || stateSyncConfigured(spark)) {
       OpenIvmStateSync.maybeRestore(spark)
       val state = forRoot(root(spark))
+      if (writer) OpenIvmStateSync.requireWriter(spark, state.path)
       state.trackingEnabled = state.trackingEnabled || trackingEnabled(spark)
       withRootMutation(state)(body)
     } else body
@@ -287,12 +364,14 @@ private[openivm] object OpenIvmStateBarrier {
     else if (spark.conf.get(OwnedAdmissionKey, "true").toBoolean) {
       OpenIvmStateSync.maybeRestore(spark)
       val state = forRoot(root(spark))
+      OpenIvmStateSync.requireWriter(spark, state.path)
       state.trackingEnabled = state.trackingEnabled || trackingEnabled(spark)
       withAdmission(state, if (measured) Some(report) else None)(body)
     } else if (!measured) withMutation(spark)(body)
     else {
       OpenIvmStateSync.maybeRestore(spark)
       val state = forRoot(root(spark))
+      OpenIvmStateSync.requireWriter(spark, state.path)
       state.trackingEnabled = state.trackingEnabled || trackingEnabled(spark)
       val lock             = state.lock.readLock()
       val requestedEpochMs = System.currentTimeMillis()
@@ -518,11 +597,14 @@ private[openivm] object OpenIvmStateBarrier {
             else {
               val lexical = Paths.get(uri).toAbsolutePath.normalize()
               // Resolve existing ancestor symlinks even when the output directory does not yet exist.
+              // Probe each path once: a sink directory that a queue worker creates or removes between
+              // separate existence probes must not read as unresolvable and permanently disable reuse.
               def resolve(path: NioPath): NioPath =
-                if (Files.exists(path, LinkOption.NOFOLLOW_LINKS) || Files.isSymbolicLink(path)) path.toRealPath()
-                else if (Files.notExists(path, LinkOption.NOFOLLOW_LINKS) && path.getParent != null)
-                  resolve(path.getParent).resolve(path.getFileName)
-                else throw new java.io.IOException("cannot resolve telemetry sink path")
+                try path.toRealPath()
+                catch {
+                  case _: NoSuchFileException if !Files.isSymbolicLink(path) && path.getParent != null =>
+                    resolve(path.getParent).resolve(path.getFileName)
+                }
               disjoint(stateRoot, lexical) && disjoint(stateRoot, resolve(lexical))
             }
           case "abfs" =>
@@ -590,13 +672,25 @@ private[openivm] object OpenIvmStateBarrier {
   private[rocksdb] def requestMutationGenerationForTesting(path: NioPath): Long =
     forRoot(path.toFile.getCanonicalFile.toPath).requestMutationGeneration()
 
-  private[rocksdb] def withCapture[A](spark: SparkSession)(body: => A): A = {
+  /** Captures the root exclusively. A `publication` capture also waits until no replacement window is open,
+    * so a published snapshot never carries an uncommitted swap journal.
+    */
+  private[rocksdb] def withCapture[A](spark: SparkSession, publication: Boolean = false)(body: => A): A = {
     val state = forRoot(root(spark))
     state.trackingEnabled = state.trackingEnabled || trackingEnabled(spark)
     if (state.lock.getReadHoldCount > 0 && !state.lock.isWriteLockedByCurrentThread)
       throw new IllegalStateException("OpenIVM state capture cannot run inside a state mutation")
-    val lock = state.lock.writeLock()
+    if (publication && state.ownsReplacement(Thread.currentThread()))
+      throw new IllegalStateException("OpenIVM state publication cannot run inside its own uncommitted replacement")
+    val lock      = state.lock.writeLock()
+    val reentrant = lock.isHeldByCurrentThread
     lock.lockInterruptibly()
+    // Windows open without the barrier, so only the outermost capture can wait one out without holding it.
+    while (publication && !reentrant && state.replacementOpen) {
+      lock.unlock()
+      state.awaitReplacements()
+      lock.lockInterruptibly()
+    }
     try body
     finally lock.unlock()
   }

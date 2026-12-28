@@ -6,7 +6,13 @@ import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.analysis.{UnresolvedAlias, UnresolvedAttribute, UnresolvedRelation, UnresolvedStar}
 import org.apache.spark.sql.catalyst.catalog.CatalogTable
 import org.apache.spark.sql.catalyst.expressions.{Attribute, ExprId, Expression, Literal, SubqueryExpression}
-import org.apache.spark.sql.catalyst.plans.logical.{CTERelationDef, CTERelationRef, EventTimeWatermark, LogicalPlan}
+import org.apache.spark.sql.catalyst.plans.logical.{
+  CTERelationDef,
+  CTERelationRef,
+  EventTimeWatermark,
+  LogicalPlan,
+  UnresolvedWith
+}
 import org.apache.spark.sql.catalyst.streaming.StreamingRelationV2
 import org.apache.spark.sql.catalyst.trees.Origin
 import org.apache.spark.sql.connector.catalog.{Identifier, Table}
@@ -21,7 +27,7 @@ import org.apache.spark.sql.delta.DeltaLog
 import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.connector.read.streaming.SparkDataStream
 import org.apache.spark.sql.streaming.{OutputMode, Trigger}
-import org.apache.spark.sql.types.{DataType, Metadata, StructType}
+import org.apache.spark.sql.types.{DataType, Metadata, StructField, StructType}
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
 
 import java.nio.charset.StandardCharsets
@@ -29,8 +35,13 @@ import java.security.MessageDigest
 import java.util.IdentityHashMap
 import java.util.Locale
 import java.util.regex.Pattern
+import org.openivm.spark.common.{MvCatalog, SourceColumns}
+import org.openivm.spark.parser.SparkParserCompat
+
+import scala.collection.mutable
 import scala.collection.mutable.ArrayBuffer
 import scala.jdk.CollectionConverters._
+import scala.util.Try
 
 private[streaming] sealed trait CompatibleStreamingPlan {
   def output: Seq[Attribute]
@@ -212,7 +223,10 @@ final case class StreamingTableDefinition(
     sourceIdentities: Seq[String],
     legacyFingerprints: Set[String] = Set.empty,
     lookupVersions: Map[String, Long] = Map.empty,
-    inputScopeDigest: Option[String] = None
+    inputScopeDigest: Option[String] = None,
+    readSignature: Option[String] = None,
+    sourceReads: Map[Int, Set[String]] = Map.empty,
+    inputReadScopeDigest: Option[String] = None
 ) {
 
   def hasSameSemantics(other: StreamingTableDefinition): Boolean = fingerprint == other.fingerprint
@@ -357,8 +371,8 @@ object StreamingTableDefinition {
   ): StreamingTableDefinition = {
     // Expanded views have multiple physical occurrences per declaration. Their options
     // are already bound to each analyzed leaf, not zipped with the next STREAM marker.
-    val sources  = collectSources(spark, sourceDeclaration.getOrElse(spec.query), analyzed)
-    val semantic = Mapper.createObjectNode()
+    val (sources, outputs) = collectSources(spark, sourceDeclaration.getOrElse(spec.query), analyzed)
+    val semantic           = Mapper.createObjectNode()
     semantic.put("formatVersion", FormatVersion)
     semantic.put("targetIdentity", targetIdentity)
     semantic.put(
@@ -459,6 +473,7 @@ object StreamingTableDefinition {
       else Map.empty[String, Long]
     val semanticJson    = Mapper.writeValueAsString(semantic)
     val operationalJson = Mapper.writeValueAsString(operational)
+    val used            = StreamingReadColumns.used(analyzed)
     StreamingTableDefinition(
       formatVersion = FormatVersion,
       fingerprint = sha256(semanticJson),
@@ -469,9 +484,73 @@ object StreamingTableDefinition {
       sources = sources,
       sourcePaths = sources.flatMap(_.deltaPath).distinct,
       sourceIdentities = sources.map(_.identity).distinct,
-      lookupVersions = lookupVersions
+      lookupVersions = lookupVersions,
+      readSignature = readSignature(spark, analyzed, used, sources, outputs),
+      sourceReads = sources
+        .zip(outputs)
+        .collect {
+          case (source, output) if source.isStreaming =>
+            source.occurrence -> output.filter(attribute => used(attribute.exprId)).map(_.name).toSet
+        }
+        .toMap
     )
   }
+
+  /** What a stream depends on of its sources (#297): its plan, output and the source columns it reads, without columns
+    * it does not read or column comments. Persisted beside the fingerprint, it shows a drifted definition still
+    * computes the same rows. Delta itself refuses to resume a stream it reads natively across a renamed or dropped
+    * column, so for such a source the identity of every column is recorded as well.
+    */
+  private def readSignature(
+      spark: SparkSession,
+      analyzed: LogicalPlan,
+      ids: Set[ExprId],
+      sources: Seq[StreamingSourceDefinition],
+      outputs: Seq[Seq[Attribute]]
+  ): Option[String] = {
+    StreamingDefinitionDrift
+      .withoutRelationOutputs(structuralPlan(StreamingReadColumns.normalized(analyzed, ids)))
+      .map { plan =>
+        val schemas = mutable.HashMap.empty[String, Option[StructType]]
+        def table(path: String): Option[StructType] =
+          schemas.getOrElseUpdate(path, Try(DeltaLog.forTable(spark, new Path(path)).update().schema).toOption)
+        val signed = Mapper.createObjectNode()
+        signed.put("v", 1)
+        signed.put("plan", sha256(plan))
+        signed.put("output", schemaSignature(SourceColumns.withoutComments(analyzed.schema)))
+        val nodes   = signed.putArray("sources")
+        val natives = Mapper.createObjectNode()
+        sources.zip(outputs).foreach { case (source, output) =>
+          val columns = if (source.isStreaming) output.filter(attribute => ids(attribute.exprId)) else output
+          val fields  = StructType(columns.map(a => StructField(a.name, a.dataType, a.nullable, a.metadata)))
+          val node    = nodes.addObject()
+          node.put("occurrence", source.occurrence)
+          node.put("columns", schemaSignature(SourceColumns.withoutComments(fields)))
+          val identity = node.putObject("identity")
+          val current  = source.deltaPath.flatMap(table)
+          current.foreach(schema =>
+            columns.foreach(a => schema.fields.find(_.name == a.name).foreach(f => identity.put(a.name, physical(f))))
+          )
+          if (
+            source.isStreaming && source.provider == "delta" && !source.semanticOptions.contains(StreamingRawDelta.Mode)
+          )
+            current.foreach { schema =>
+              val all = natives.putObject(source.occurrence.toString)
+              schema.fields.foreach(f => all.put(f.name, physical(f)))
+            }
+        }
+        val stored = Mapper.createObjectNode()
+        stored.put("v", 1)
+        stored.put("digest", sha256(Mapper.writeValueAsString(signed)))
+        stored.set[JsonNode]("columns", natives)
+        Mapper.writeValueAsString(stored)
+      }
+  }
+
+  private def physical(field: StructField): String =
+    if (field.metadata.contains("delta.columnMapping.physicalName"))
+      field.metadata.getString("delta.columnMapping.physicalName")
+    else ""
 
   private[streaming] def lookups(plan: LogicalPlan): Seq[StreamingDeltaLookup] =
     allPlans(plan).collect {
@@ -488,6 +567,60 @@ object StreamingTableDefinition {
 
   private[streaming] def semanticallyEquivalent(left: String, right: String): Boolean =
     normalizeSemanticJson(left) == normalizeSemanticJson(right)
+
+  private val DeclaredRelation =
+    (Pattern.quote(s"plan:${classOf[UnresolvedRelation].getName}(name=[") + "([^\\]]*)\\],").r
+
+  /** The relations a structural declaration plan names, spelled as declared, in plan order. */
+  private def declaredRelations(plan: String): Seq[Seq[String]] =
+    DeclaredRelation.findAllMatchIn(plan).map(_.group(1).split(",", -1).toSeq).toVector
+
+  /** `query` with each relation spelled the way the declaration recorded in `semanticJson` spelled it, where both
+    * spellings resolve to the same catalog entry: a bare name, one qualified by its schema or catalog, or one under the
+    * internal database a managed lakehouse (Fabric) reports for a schema. The CREATE resolved its bare names in one
+    * namespace, which is returned when the recorded declaration has bare names. None when the spellings agree, a name
+    * cannot be read back unambiguously, or a relation would resolve to another entry.
+    */
+  private[streaming] def declaredAsRecorded(
+      spark: SparkSession,
+      query: LogicalPlan,
+      semanticJson: String
+  ): Option[(LogicalPlan, Option[String])] = {
+    val recorded =
+      Try(declaredRelations(Mapper.readTree(semanticJson).path("declarationPlan").asText(""))).getOrElse(Seq.empty)
+    val typed = declaredRelations(structuralPlan(query))
+    val pairs = recorded.zip(typed)
+    val spellings = pairs
+      .filter { case (was, now) => was != now }
+      .groupBy(_._2)
+      .map { case (now, both) => now -> both.map(_._1).distinct }
+    val ambiguous = typed.exists(_.exists(_.exists(",[]".contains(_))))
+    if (ambiguous || recorded.size != typed.size || spellings.isEmpty || spellings.values.exists(_.size > 1)) None
+    else {
+      def entry(name: Seq[String]): Option[Seq[String]] = MvCatalog.catalogEntry(spark, quotedMultipart(name))
+      val entries                                       = typed.map(entry)
+      // Each bare name of a table narrows the namespace its CREATE ran in; a CTE's name resolves to no table.
+      val bare = pairs.zip(entries).collect { case ((Seq(_), now), Some(found)) =>
+        (now.dropRight(1).lastOption.toSeq ++ found.dropRight(1).lastOption).distinct
+      }
+      val namespaces = if (bare.isEmpty) Seq(None) else bare.reduce(_ intersect _).map(Option(_))
+      namespaces
+        .find { namespace =>
+          pairs.zip(entries).forall { case ((was, now), found) =>
+            val resolved = entry(if (was.size > 1) was else namespace.toSeq ++ was)
+            found.fold(resolved.isEmpty && was == now)(resolved.contains)
+          }
+        }
+        .map(namespace => respell(query, spellings.map { case (now, was) => now -> was.head }) -> namespace)
+    }
+  }
+
+  private def respell(plan: LogicalPlan, spellings: Map[Seq[String], Seq[String]]): LogicalPlan =
+    plan.transformUpWithSubqueries {
+      case relation: UnresolvedRelation if spellings.contains(relation.multipartIdentifier.map(normalizeIdentifier)) =>
+        relation.copy(multipartIdentifier = spellings(relation.multipartIdentifier.map(normalizeIdentifier)))
+      case cte: UnresolvedWith => SparkParserCompat.rebindCtes(cte, respell(_, spellings))
+    }
 
   private[streaming] def inputOrder(semanticJson: String): Option[String] = {
     val semantic = Mapper.readTree(normalizeSemanticJson(semanticJson))
@@ -675,7 +808,7 @@ object StreamingTableDefinition {
       spark: SparkSession,
       declaration: LogicalPlan,
       analyzed: LogicalPlan
-  ): Seq[StreamingSourceDefinition] = {
+  ): (Seq[StreamingSourceDefinition], Seq[Seq[Attribute]]) = {
     val declared = allPlans(declaration).collect {
       case relation: UnresolvedRelation if relation.isStreaming =>
         DeclaredSource(
@@ -686,7 +819,7 @@ object StreamingTableDefinition {
           )
         )
     }
-    val resolved = allPlans(analyzed).flatMap { plan =>
+    val located = allPlans(analyzed).flatMap { plan =>
       StreamingPlanCompatibility
         .extract(plan)
         .map {
@@ -758,7 +891,9 @@ object StreamingTableDefinition {
             case _ => None
           }
         }
+        .map(_ -> plan.output)
     }
+    val resolved          = located.map(_._1)
     val resolvedStreaming = resolved.filter(_.isStreaming)
     if (analyzed.isStreaming && resolvedStreaming.isEmpty)
       StreamingTableErrors.invalid(
@@ -772,7 +907,7 @@ object StreamingTableDefinition {
       )
 
     var declaredIndex = 0
-    resolved.zipWithIndex.map { case (seed, occurrence) =>
+    val definitions = resolved.zipWithIndex.map { case (seed, occurrence) =>
       val declaredOptions =
         if (seed.isStreaming && declaredIndex < declared.size) {
           val options = declared(declaredIndex).options
@@ -801,6 +936,7 @@ object StreamingTableDefinition {
         deltaTableId = seed.deltaTableId
       )
     }
+    definitions -> located.map(_._2)
   }
 
   private def sourceFromTable(

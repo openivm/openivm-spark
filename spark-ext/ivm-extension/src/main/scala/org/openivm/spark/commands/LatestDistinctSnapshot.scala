@@ -1,7 +1,7 @@
 package org.openivm.spark.commands
 
-import org.apache.spark.sql.{DataFrame, Row, SparkSession}
-import org.apache.spark.sql.catalyst.expressions.{Alias, And, Attribute, EqualTo}
+import org.apache.spark.sql.{Column, DataFrame, Row, SparkSession}
+import org.apache.spark.sql.catalyst.expressions.{Alias, And, Attribute, EqualTo, Expression, Literal, NamedExpression}
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, Complete, Max}
 import org.apache.spark.sql.catalyst.optimizer.InlineCTE
 import org.apache.spark.sql.catalyst.plans.Inner
@@ -14,15 +14,17 @@ import org.apache.spark.sql.catalyst.plans.logical.{
   Project,
   SubqueryAlias
 }
-import org.apache.spark.sql.functions.{col, lit, max, min}
-import org.apache.spark.sql.types.DecimalType
+import org.apache.spark.sql.functions.{col, lit, max, min, udf}
+import org.apache.spark.sql.types.{BinaryType, DataType, DecimalType, StringType}
 import org.openivm.spark.common.RefreshTypeCode
 
+import java.nio.charset.StandardCharsets
 import java.time.Instant
+import java.util.Arrays
 import scala.util.Try
 
-/** DISTINCT projection of all rows tied at the maximum sequence within the
-  * maximum partition. Both maxima must be over the same unfiltered relation.
+/** Projection of all rows tied at the maximum sequence within the maximum partition: a bag, or a set under DISTINCT
+  * or a GROUP BY of every column, filtered or not. Both maxima must be over the same unfiltered relation.
   */
 private[commands] object LatestDistinctSnapshot {
   import ClockedCdf.{Inputs, Plan, Update}
@@ -42,16 +44,33 @@ private[commands] object LatestDistinctSnapshot {
       }
       .collect { case Max(key: Attribute) if CdfNetChangeGrouping.lossless(key.dataType) => key }
 
+  // A GROUP BY of exactly the output columns, with no aggregate, is DISTINCT over them.
+  private def groupsEveryColumn(groups: Seq[Expression], fields: Seq[NamedExpression]): Boolean = {
+    val outputs = fields.map {
+      case Alias(child, _) => child
+      case other           => other
+    }
+    outputs.forall(e => !e.exists(_.isInstanceOf[AggregateExpression]) && groups.exists(_.semanticEquals(e))) &&
+    groups.forall(g => outputs.exists(_.semanticEquals(g)))
+  }
+
   def plan(spark: SparkSession, query: LogicalPlan, sources: Seq[String]): Option[Plan] = {
-    if (sources.size != 1 || !query.exists(_.isInstanceOf[Distinct]) || !query.exists(_.isInstanceOf[Aggregate]))
-      return None
+    if (sources.size != 1 || !query.exists(_.isInstanceOf[Aggregate])) return None
     Try {
       val source   = sources.head
       val sourceOf = WindowRefreshSources.resolve(spark, sources).get
       val root     = InlineCTE(alwaysInline = true)(query)
-      val (columns, predicate, outer) = root match {
-        case Distinct(Project(fields, Filter(condition, join: Join))) => (fields, condition, join)
-        case _ => throw new IllegalArgumentException("expected a DISTINCT snapshot projection")
+      val (fields, body, set) = root match {
+        case Distinct(Project(fields, body)) => (fields, body, true)
+        case a: Aggregate if groupsEveryColumn(a.groupingExpressions, a.aggregateExpressions) =>
+          (a.aggregateExpressions, a.child, true)
+        case Project(fields, body) => (fields, body, false)
+        case _                     => throw new IllegalArgumentException("expected a latest-snapshot projection")
+      }
+      val (columns, predicate, outer) = body match {
+        case Filter(condition, join: Join) => (fields, condition, join)
+        case join: Join                    => (fields, Literal.TrueLiteral, join)
+        case _                             => throw new IllegalArgumentException("expected a latest-snapshot join")
       }
       val grouped = base(outer.right).asInstanceOf[Aggregate]
       val inner   = grouped.child.asInstanceOf[Join]
@@ -78,23 +97,61 @@ private[commands] object LatestDistinctSnapshot {
       require(root.output.forall(a => CdfNetChangeGrouping.lossless(a.dataType)))
       val names = root.output.map(_.name.toLowerCase(java.util.Locale.ROOT))
       require(names.distinct == names && !names.exists(_.startsWith("openivm_")))
-      Snapshot(root, source, Project(columns, Filter(predicate, outer.left)), outer.left, major.name, minor.name)
+      Snapshot(root, source, Project(columns, Filter(predicate, outer.left)), outer.left, major.name, minor.name, set)
     }.toOption
+  }
+
+  // A numeric maximum can still select a predicate or projected key such as hex(note).
+  def textSource(plan: Plan): Option[String] = plan match {
+    case s: Snapshot =>
+      val used = s.projection.references ++ s.projection.child.references
+      val text = s.raw.output.exists { a =>
+        (a.name == s.partition || a.name == s.sequence || used.contains(a)) &&
+        WindowPartitionKeys.containsText(a.dataType)
+      }
+      if (text) Some(s.source) else None
+    case _ => None
+  }
+
+  // Consumers decode this view's change feed, whatever reader produced its rows.
+  def textOutput(plan: Plan): Boolean = plan match {
+    case s: Snapshot => s.frozen.output.exists(_.dataType == StringType)
+    case _           => false
+  }
+
+  // Ordinary consumers receive DeltaCDFRelation text. Check both signs: a child created
+  // after an invalid value was written may still need its exact bytes on DELETE.
+  def requireReadableCascade(previous: DataFrame, next: DataFrame): Unit = {
+    val roundTrips = udf((bytes: Array[Byte]) =>
+      bytes == null || Arrays.equals(bytes, new String(bytes, StandardCharsets.UTF_8).getBytes(StandardCharsets.UTF_8))
+    )
+    val invalid = previous.schema.fields.iterator
+      .collect {
+        case f if f.dataType == StringType => !roundTrips(col(quote(f.name)).cast(BinaryType))
+      }
+      .reduce(_ || _)
+    require(
+      previous.unionByName(next).where(invalid).isEmpty,
+      "An ordinary child cannot consume malformed latest-distinct CDF text"
+    )
   }
 
   private final case class Snapshot(
       frozen: LogicalPlan,
       source: String,
-      projection: LogicalPlan,
+      projection: Project,
       raw: LogicalPlan,
       partition: String,
-      sequence: String
+      sequence: String,
+      set: Boolean
   ) extends Plan {
     val reason                                         = "latest_distinct_snapshot_cdf"
     val refreshType                                    = RefreshTypeCode.GroupRecompute
     val refreshTypeName                                = "GROUP_RECOMPUTE"
     override def unchanged(previous: Instant): Boolean = true
     override def beforeImagePlans: Seq[LogicalPlan]    = Seq(raw)
+    // DeltaCDFRelation decodes change rows through JVM strings, so every batch is read byte-exactly.
+    override val byteExactOrder: Boolean = true
 
     def changes(input: Inputs): Option[Update] = {
       require(input.batches.size == 1)
@@ -102,15 +159,40 @@ private[commands] object LatestDistinctSnapshot {
       val current = input.pinned.initialRows(input.spark, raw)
       val part    = col(quote(partition))
       val seq     = col(quote(sequence))
-      def winner(rows: DataFrame): Option[Row] =
-        rows.where(part.isNotNull).select(part, seq).orderBy(part.desc, seq.desc).take(1).headOption
+      // A JVM String cannot hold invalid UTF-8, nor can a string filter pushed down to Parquet.
+      // Strings cross the driver as bytes, and bind as strings only when they survive that round trip.
+      def typeOf(name: String): DataType = raw.output.find(_.name == name).get.dataType
+      val (partType, seqType)            = (typeOf(partition), typeOf(sequence))
+      def exact(value: Column, dataType: DataType): Column =
+        if (dataType == StringType) value.cast(BinaryType) else value
+      def compare(column: Column, dataType: DataType, value: Any)(op: (Column, Column) => Column): Column =
+        (dataType, value) match {
+          case (StringType, bytes: Array[Byte]) =>
+            val text = new String(bytes, StandardCharsets.UTF_8)
+            if (Arrays.equals(text.getBytes(StandardCharsets.UTF_8), bytes)) op(column, lit(text))
+            else op(column.cast(BinaryType), lit(bytes))
+          case (StringType, _) =>
+            throw new IllegalStateException(s"Latest-distinct key $column did not reach the driver as bytes")
+          case (_, other) => op(column, lit(other))
+        }
+      def winner(rows: DataFrame, prior: Boolean = false): Option[Row] = {
+        val selected = rows
+          .where(part.isNotNull)
+          .orderBy(part.desc, seq.desc)
+          .select(exact(part, partType), exact(seq, seqType))
+        if (prior && input.agedPrior.nonEmpty) input.priorRows(selected.limit(1)).collect().headOption
+        else selected.take(1).headOption
+      }
       def visible(rows: DataFrame, key: Option[Row]): DataFrame = {
         val atKey = key match {
           // The original equality join never matches NULL, even if MAX(sequence) was NULL.
-          case Some(row) if !row.isNullAt(1) => rows.filter(part === lit(row(0)) && seq === lit(row(1)))
-          case _                             => rows.limit(0)
+          case Some(row) if !row.isNullAt(1) =>
+            rows.filter(compare(part, partType, row(0))(_ === _) && compare(seq, seqType, row(1))(_ === _))
+          case _ => rows.limit(0)
         }
-        AppendOnlyProjection.projectCdfAppends(input.spark, projection, source, atKey).get.distinct()
+        // A bag keeps every row of the winning pull; restricting both sides to the same rows keeps it exact.
+        val projected = AppendOnlyProjection.projectCdfAppends(input.spark, projection, source, atKey).get
+        if (set) projected.distinct() else projected
       }
       def applyDelta(old: DataFrame, next: DataFrame): Unit = {
         def signed(rows: DataFrame, sign: Int): DataFrame =
@@ -123,36 +205,47 @@ private[commands] object LatestDistinctSnapshot {
           input.meta.lastVersion
         )((_, _) => None)
       }
+      // A partition above all CDF images cannot have changed. Otherwise bound both
+      // probes at the oldest changed partition, including invalid rows. Only a moved
+      // winner or a change at the current winner can publish rows.
+      lazy val decision: Option[(Column, Option[Row], Option[Row])] = {
+        val range = feed.agg(exact(min(part), partType), exact(max(part), partType)).head()
+        if (range.isNullAt(0) || !current.where(compare(part, partType, range(1))(_ > _)).isEmpty) None
+        else {
+          val touched = compare(part, partType, range(0))(_ >= _)
+          val old     = winner(input.before.initialRows(input.spark, raw).where(touched), prior = true)
+          val next    = winner(current.where(touched))
+          if (old == next && old.isEmpty) None else Some((touched, old, next))
+        }
+      }
+      lazy val stored =
+        input.spark.read.format("delta").option("versionAsOf", input.meta.lastVersion).load(input.meta.location)
+      // Refuse before the caller guards or writes the target, whatever reader produced the rows.
+      if (input.checkOutput && decision.nonEmpty) requireReadableCascade(stored, visible(current, winner(current)))
       Some(
-        Update(
+        input.prepared(
           "latest_distinct_snapshot",
           () => {
-            val range = feed.agg(min(part), max(part)).head()
-            // A partition above all CDF images cannot have changed. Otherwise bound
-            // both probes at the oldest changed partition, including invalid rows.
-            if (!range.isNullAt(0) && current.where(part > lit(range(1))).isEmpty) {
-              val touched = part >= lit(range(0))
-              val old     = winner(input.before.initialRows(input.spark, raw).where(touched))
-              val next    = winner(current.where(touched))
-              lazy val stored =
-                input.spark.read.format("delta").option("versionAsOf", input.meta.lastVersion).load(input.meta.location)
-              if (old != next) {
-                // When the last winning row disappears, look up its predecessor.
-                val now = next.orElse(winner(current.where(!touched)))
-                applyDelta(stored, visible(current, now))
-              } else if (old.nonEmpty) {
-                val changed = visible(feed, next)
-                // Both sides use the same SELECT. Give the change keys fresh expression IDs.
-                val keys = changed.select(changed.columns.toSeq.map(name => col(quote(name)).as(name)): _*).persist()
-                try {
-                  if (!keys.isEmpty)
-                    applyDelta(
-                      UnionRepairKeys.restrict(stored, keys),
-                      UnionRepairKeys.restrict(visible(current, next), keys)
-                    )
-                } finally keys.unpersist()
+            val selected = decision
+            () =>
+              selected.foreach { case (touched, old, next) =>
+                if (old != next) {
+                  // When the last winning row disappears, look up its predecessor.
+                  val now = next.orElse(winner(current.where(!touched)))
+                  applyDelta(stored, visible(current, now))
+                } else {
+                  val changed = visible(feed, next)
+                  // Both sides use the same SELECT. Give the change keys fresh expression IDs.
+                  val keys = changed.select(changed.columns.toSeq.map(name => col(quote(name)).as(name)): _*).persist()
+                  try {
+                    if (!keys.isEmpty)
+                      applyDelta(
+                        UnionRepairKeys.restrict(stored, keys),
+                        UnionRepairKeys.restrict(visible(current, next), keys)
+                      )
+                  } finally keys.unpersist()
+                }
               }
-            }
           }
         )
       )

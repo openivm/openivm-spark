@@ -11,15 +11,33 @@
 package org.apache.spark.sql.openivm
 
 import org.apache.spark.sql.SparkSession
+import org.openivm.spark.common.FeatureGate
 
 import scala.util.control.NonFatal
 
 object SparkSessionAccess {
 
+  /** One key of the live SparkContext configuration. `SparkContext.getConf`
+    * copies every entry on each call; per-shard state paths read a few keys.
+    */
+  def contextConfOption(spark: SparkSession, key: String): Option[String] =
+    spark.sparkContext.conf.getOption(key)
+
+  def contextConfBoolean(spark: SparkSession, key: String, default: Boolean): Boolean =
+    spark.sparkContext.conf.getBoolean(key, default)
+
+  private val lineages = java.util.Collections.synchronizedMap(new java.util.WeakHashMap[SparkSession, AnyRef]())
+
+  /** A token that a session shares with the clones [[cloneSession]] makes of it, which copy its settings and so see
+    * the same catalogs. A cache that holds for a session's settings can be kept per lineage.
+    */
+  def lineage(spark: SparkSession): AnyRef = lineages.computeIfAbsent(spark, (_: SparkSession) => new Object)
+
   /** Returns a cloned SparkSession that shares this one's SparkContext and
     * table cache while copying its SQLConf, registered temp views, UDFs,
     * and session-state catalog. Already inherited namespace state is not
     * reapplied through public catalog setters, which can reject native names.
+    * The clone joins this session's [[lineage]].
     */
   def cloneSession(spark: SparkSession): SparkSession = {
     val currentCatalog  = spark.catalog.currentCatalog()
@@ -29,6 +47,7 @@ object SparkSessionAccess {
       cloned.catalog.setCurrentCatalog(currentCatalog)
     if (cloned.catalog.currentDatabase != currentDatabase)
       cloned.catalog.setCurrentDatabase(currentDatabase)
+    lineages.put(cloned, lineage(spark))
     cloned
   }
 
@@ -56,6 +75,8 @@ object SparkSessionAccess {
     */
   def withIsolatedSession[A](spark: SparkSession)(body: SparkSession => A): A = {
     val cloned = cloneSession(spark)
+    // Only OpenIVM's own work runs on the clone, so only its plans get the text scan guard (#562).
+    cloned.conf.set(FeatureGate.TextScanGuardScopeKey, "true")
     try
       withActiveSession(cloned) {
         body(cloned)

@@ -21,6 +21,8 @@ import scala.collection.mutable.ArrayBuffer
 abstract class PerfTelemetryScenarios extends IvmParitySpecBase("perf-telemetry") {
   self: org.openivm.spark.parity.base.IvmParityMode =>
 
+  override protected def compiledProgramOnly: Boolean = true
+
   private final class BufferingAppender(name: String)
       extends AbstractAppender(
         name,

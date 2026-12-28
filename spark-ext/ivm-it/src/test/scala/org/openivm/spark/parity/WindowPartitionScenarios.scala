@@ -87,9 +87,9 @@ abstract class WindowPartitionScenarios extends IvmParitySpecBase("window-partit
     val query = """SELECT id, grp, d,
       |  MIN(CASE WHEN id > 1 THEN d END) OVER (
       |    PARTITION BY grp ORDER BY d, id ROWS BETWEEN 1 FOLLOWING AND UNBOUNDED FOLLOWING) AS next_d,
-      |  SUM(id) OVER (PARTITION BY grp ORDER BY d ROWS BETWEEN 6 PRECEDING AND CURRENT ROW) AS sum_7,
-      |  SUM(id) OVER (PARTITION BY grp ORDER BY d ROWS BETWEEN 27 PRECEDING AND CURRENT ROW) AS sum_28,
-      |  SUM(id) OVER (PARTITION BY grp ORDER BY d ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS running_sum
+      |  SUM(id) OVER (PARTITION BY grp ORDER BY d, id ROWS BETWEEN 6 PRECEDING AND CURRENT ROW) AS sum_7,
+      |  SUM(id) OVER (PARTITION BY grp ORDER BY d, id ROWS BETWEEN 27 PRECEDING AND CURRENT ROW) AS sum_28,
+      |  SUM(id) OVER (PARTITION BY grp ORDER BY d, id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS running_sum
       |FROM rows_frame_src""".stripMargin
     sql(s"CREATE MATERIALIZED VIEW rows_frame_mv REFRESH POLICY INCREMENTAL STRICT AS $query")
     mvRefreshType("rows_frame_mv") shouldBe RefreshTypeCode.WindowPartition

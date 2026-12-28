@@ -100,13 +100,16 @@ class GarbageCollectionTelemetrySpec extends AnyFunSpec with BeforeAndAfterAll w
       try {
         spark.sparkContext.setLocalProperty(OpenIvmExecutionSpan.TraceOperationIdProperty, null)
         OpenIvmGarbageCollector.setTelemetryOfferForTesting(line => { events += line; () })
-        val expectedPlan = OpenIvmGarbageCollector.prepare(spark)
+        val expectedPlan = OpenIvmGarbageCollector.prepare(spark).get
         events should have size 1
         val event = mapper.readTree(events.head)
         event.get("context_status").asText() shouldBe "missing"
         event.get("operation_id").isNull shouldBe true
         event.get("clock_domain_id").asText() shouldBe MonotonicClockDomain.id
-        OpenIvmGarbageCollector.prepare(spark) shouldBe expectedPlan
+        val next = OpenIvmGarbageCollector.prepare(spark).get
+        next.tombstoned shouldBe expectedPlan.tombstoned
+        next.referenced shouldBe expectedPlan.referenced
+        next.scanStartedMs should be >= expectedPlan.scanStartedMs
       } finally {
         spark.sparkContext.setLocalProperty(OpenIvmExecutionSpan.TraceOperationIdProperty, originalOpId)
         OpenIvmGarbageCollector.resetTelemetryOfferForTesting()

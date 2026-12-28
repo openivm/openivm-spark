@@ -13,6 +13,8 @@ import org.openivm.spark.common.{FeatureGate, MvCatalog, RefreshTypeCode}
 abstract class ChainedGroupRecomputeCascadeScenarios extends IvmParitySpecBase("chained-group-recompute-cascade") {
   self: org.openivm.spark.parity.base.IvmParityMode =>
 
+  override protected def compiledProgramOnly: Boolean = true
+
   override protected def extraSparkConf: Map[String, String] =
     super.extraSparkConf ++ Map(
       "spark.openivm.queryLog.enabled"     -> "true",

@@ -1,6 +1,7 @@
 package org.openivm.spark.parity
 
 import org.apache.spark.sql.Row
+import org.apache.spark.sql.delta.DeltaLog
 import org.apache.spark.sql.types._
 import org.openivm.spark.common.{
   ChangeFeedMode,
@@ -18,6 +19,8 @@ abstract class WindowCascadeReuseScenarios(compileCacheEnabled: Boolean)
       if (compileCacheEnabled) "window-cascade-reuse-compile-cache" else "window-cascade-reuse"
     ) {
   self: org.openivm.spark.parity.base.IvmParityMode =>
+
+  override protected def compiledProgramOnly: Boolean = true
 
   override protected def extraSparkConf: Map[String, String] =
     Map(
@@ -256,6 +259,35 @@ abstract class WindowCascadeReuseScenarios(compileCacheEnabled: Boolean)
       assertAtomicCdfTargetWrite("wcl_mv")
     }
 
+    itCdf("sends the atomic MERGE a NULL partition marker only when a stored partition is NULL") {
+      sql("CREATE TABLE wcn_events(id BIGINT, seq INT, payload BIGINT) USING DELTA")
+      sql("INSERT INTO wcn_events SELECT id, 1, id FROM range(10001)")
+      val query =
+        "SELECT id, seq, payload, LAG(payload) OVER (PARTITION BY id ORDER BY seq) AS previous_payload FROM wcn_events"
+      val vectors  = "spark.databricks.delta.properties.defaults.enableDeletionVectors"
+      val previous = spark.conf.getOption(vectors)
+      spark.conf.set(vectors, "true")
+      try sql(s"CREATE MATERIALIZED VIEW wcn_mv AS $query")
+      finally previous.fold(spark.conf.unset(vectors))(spark.conf.set(vectors, _))
+      // The first NULL partition arrives in the same batch as a change to every stored partition.
+      Seq(
+        Seq("UPDATE wcn_events SET payload = payload + 1", "INSERT INTO wcn_events VALUES (NULL, 1, -1)"),
+        Seq("UPDATE wcn_events SET payload = payload + 1")
+      ).foreach { batch =>
+        batch.foreach(sql)
+        RefreshSqlLogCatalog.removeAll(spark)
+        refreshMv("wcn_mv")
+        assertMvCorrect("wcn_mv", query)
+        assertAtomicCdfTargetWrite("wcn_mv")
+      }
+      DeltaLog
+        .forTable(spark, mvDataLocation("wcn_mv"))
+        .update()
+        .allFiles
+        .where("deletionVector IS NOT NULL")
+        .count() should be > 0L
+    }
+
     it("refreshes existing and new partitions and preserves the downstream feed") {
       sql(
         "CREATE TABLE wcr_trade(" +
@@ -441,15 +473,16 @@ abstract class WindowCascadeReuseScenarios(compileCacheEnabled: Boolean)
       sql("INSERT INTO wca_events SELECT id, seq, payload FROM wca_events")
       val viewSql =
         "SELECT id, seq, payload, MIN(payload) OVER (PARTITION BY id) AS lo FROM wca_events"
-      sql(s"CREATE MATERIALIZED VIEW wca_mv AS $viewSql")
+      sql(s"CREATE MATERIALIZED VIEW wca_mv TBLPROPERTIES ('delta.constraints.wca_positive'='payload > 0') AS $viewSql")
       val downstreamSql = "SELECT id, COUNT(*) AS copies FROM wca_mv GROUP BY id"
       sql(s"CREATE MATERIALIZED VIEW wca_downstream AS $downstreamSql")
-      val path = mvDataLocation("wca_mv").replace("`", "``")
-      sql(s"ALTER TABLE delta.`$path` ADD CONSTRAINT wca_positive CHECK (payload > 0)")
       sql("CREATE TABLE wca_before USING DELTA AS SELECT * FROM wca_mv")
       val beforeVersion = mvDataVersion("wca_mv")
       sql("UPDATE wca_events SET payload = -1")
-      intercept[Exception] { refreshMv("wca_mv") }
+      val rejected = intercept[Exception] { refreshMv("wca_mv") }
+      Iterator.iterate[Throwable](rejected)(_.getCause).takeWhile(_ != null).exists { cause =>
+        Option(cause.getMessage).exists(_.contains("wca_positive"))
+      } shouldBe true
       mvDataVersion("wca_mv") shouldBe beforeVersion
       assertBagEqual("SELECT * FROM wca_mv", "SELECT * FROM wca_before")
       sql("UPDATE wca_events SET payload = id + 2")

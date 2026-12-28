@@ -190,4 +190,21 @@ abstract class SimpleAggregateSumScenarios extends IvmParitySpecBase("simple-agg
       )
     }
   }
+
+  describe("(7) SUM and AVG over DOUBLE") {
+    it("stays equal to the definition after removing a value next to large ones") {
+      sql("CREATE TABLE IF NOT EXISTS sa_sales_7(id INT, d DOUBLE) USING DELTA")
+      sql("INSERT INTO sa_sales_7 VALUES (1, 1e16), (2, 1.0), (3, -1e16), (4, 0.1), (5, 0.2)")
+      val body  = "SELECT SUM(d) AS s, AVG(d) AS a, COUNT(*) AS n FROM sa_sales_7"
+      val views = Seq("mv_sa_7" -> "", "mv_sa_7s" -> "REFRESH POLICY INCREMENTAL STRICT")
+      views.foreach { case (view, policy) => sql(s"CREATE MATERIALIZED VIEW $view $policy AS $body") }
+      for (dml <- Seq("DELETE FROM sa_sales_7 WHERE id = 2", "UPDATE sa_sales_7 SET d = 0.3 WHERE id = 5")) {
+        sql(dml)
+        views.foreach { case (view, _) =>
+          refreshMv(view)
+          withClue(dml) { assertMvCorrect(view, body) }
+        }
+      }
+    }
+  }
 }

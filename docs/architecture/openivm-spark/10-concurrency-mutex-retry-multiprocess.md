@@ -242,8 +242,7 @@ collect staging
   -> execute SQL
   -> cleanup count-monoid zero rows
   -> record cascade view-delta if needed
-  -> MvCatalog.advance
-  -> StagingCatalog.markConsumed
+  -> commit the catalog advance and staging receipts (one RocksDB intercept batch)
   -> prune fully consumed staging
 ```
 
@@ -424,8 +423,51 @@ Then `withExternalLock` releases `openivm-jvm.lock`.
 This is required when multiple JVMs share one warehouse.
 The `dbt-spark-livy` `threads=8` deployment is the common motivating example.
 Without this mode, two Livy session drivers can try to open the same catalog RocksDB directory.
-One of them may fail with a native RocksDB resource-unavailable error.
+The one that finds the store open in the other fails with `OpenIvmStateLockedException` (section 10.8.1).
 With this mode, those catalog operations queue on the POSIX file lock instead.
+
+### 10.8.1 Reading other views' state without its lock
+
+Opening a store read-write takes RocksDB's `LOCK`, and in single-process mode the registry keeps it open for
+the life of the application. A command opens its own view's store read-write (through `MvCatalog.lookup`)
+before it writes any data. That first open is the only thing that keeps two applications from changing one
+view at once, so a lookup by name stays read-write, also for an upstream view in a chain.
+
+Every scan of other views and sources goes through `OpenIvmRocksDBRegistry.read` instead: listing every view
+(which CREATE does in CDF mode to decide whether each input is a view's table), a source's dependents, readers'
+cuts and consumed markers, staging references and the publication ledger. A statement that only reads another
+view's definition, as STRICT's check of an upstream view's keys does, reads it the same way through
+`MvCatalog.lookupPublished`.
+
+- A store this JVM keeps open is read through that handle, consistent with its own commits.
+- Any other store is read from a RocksDB read-only instance. It takes no lock, writes no file and is closed
+  before the read returns, so it never blocks the owner or pins a handle.
+- A transaction records which column families it changes, beside its undo rows. A read-only reader retries a
+  snapshot in which a transaction without a published manifest changed a family it reads. Bulk view state
+  in `default` never delays a metadata reader. A transaction whose owner stopped is recovered first, as any
+  open would.
+- A reader also retries when the owner deletes a file it is opening, as a compaction, a log rollover, a reopen
+  or a DROP does. While the RocksDB MANIFEST that `CURRENT` names is being replaced, RocksJava lists no column
+  family instead of failing, and the reader retries that listing too.
+- Results are cached by the store's RocksDB `IDENTITY` and newest manifest version.
+
+Writes outside a command's own view are made only when needed and never keep a store open. Pruning another
+source's staging and deleting tombstoned locations happen only in a JVM that holds that source's store. The
+CREATE publication ledger is opened for each write and closed again. So are the refresh profile and the refresh SQL
+log, which every application on a shared root writes: their writes are best-effort, so one that cannot open the store
+in time logs a warning instead of failing the command, and SHOW, query-log export and VERIFY read them from read-only
+snapshots.
+
+A read-write open of a store another process holds waits up to two seconds, then fails with
+`OpenIvmStateLockedException`. Its message starts with `[OPENIVM_STATE_LOCKED]`, it names the view (or the
+shared store, such as a source's staged changes) and `retryable` is true. Multi-process lock timeouts fail
+the same way. A reader that waits longer than `spark.openivm.rocksdb.lockTimeout` for a commit fails with
+`[OPENIVM_STATE_BUSY]`.
+
+In single-process mode, two applications that share a state root can therefore create, refresh and drop
+different views over different sources at the same time. Refreshing a view the other application holds, or
+writing a source table both applications track, still fails with `[OPENIVM_STATE_LOCKED]`; use
+multi-process mode for that.
 
 ______________________________________________________________________
 
@@ -550,31 +592,75 @@ ______________________________________________________________________
 The success path is not one atomic transaction.
 It spans Delta commits and RocksDB writes.
 A process crash can leave those systems out of sync.
-The most important source ordering is in `postRefreshCleanup`:
+In intercept mode with the RocksDB catalog, `postRefreshCleanup` orders the work as follows:
 
-```scala
-val newVersion = DeltaTableVersion.requireLatest(spark, meta.location)
-MvCatalog.advance(spark, name, newVersion)
+1. Execute refresh SQL against the MV Delta table and remove zero-count rows where needed.
+1. Record a cascade view-delta if needed.
+1. Read the committed target version.
+1. Commit the target version and input staging receipts in one MV shard batch (`MvCatalog.finalizeIntercept`).
+1. List dependents and prune staging rows covered by their receipts or tagged initial instants.
 
-val consumedPaths = stagingDeltas.map(_.stagingPath)
-StagingCatalog.markConsumed(spark, viewNameStr, consumedPaths)
+Every incremental intercept CREATE, fresh or replacement, records a load ID in Delta and prepares
+RocksDB reverse edges before CTAS. Each edge holds a proof of the load, query, sources and saved
+cuts, plus the load ID, its sources, its location and whether a retry may adopt it. A
+replacement's unique path is never adopted. A preparation replaces the reader's own older edge.
+CREATE holds each intercept source lock until publication, so no newer stage appears on the same
+driver while it runs.
 
-val allMvs = MvCatalog.list(spark)
-...
-StagingCatalog.pruneFullyConsumed(spark, viewsByTable)
-```
+From before it writes the edges until publication or rollback, CREATE also holds an exclusive
+lock keyed by its load ID in `_openivm-create-loads.lock` beside the state root. The operating
+system drops it with the driver, so drivers that share the state root see which loads are still
+running, without a timeout. Publication then reduces the edges to plain entries: the bound cut
+takes over, and a later DROP leaves no proof to adopt.
 
-The actual current order is therefore:
+A FULL view promoted to incremental is no reader until its new registration commits. Before it
+captures its baseline it holds a lock under a fresh load ID and writes a non-adoptable load
+edge to each source. It reduces the edges to plain entries and releases the lock once the
+promotion commits or rolls back. A lost promotion's journal rolls the view back to FULL.
 
-1. execute refresh SQL against the MV Delta table,
-1. optionally delete zero-count rows for count-monoid paths,
-1. optionally record an upstream MV view-delta for cascades,
-1. read the latest Delta table version,
-1. write `MvCatalog.advance`,
-1. write `StagingCatalog.markConsumed`,
-1. list MVs, and
-1. prune fully consumed staging.
-   This order has known crash windows.
+No other reverse-index write overwrites another command's edge. Each reads a source's entry and
+writes it in one RocksDB session of that source. A dependency lookup or a preparation that
+backfills a legacy source adds only missing entries. A rollback or DROP deletes an entry only
+while it still holds the value that command wrote or read, so a CREATE of the same name that
+prepares in the meantime keeps its edge.
+
+Commands of one view name on different drivers do not interleave their reverse-index writes. A
+CREATE, replacement, promotion or DROP holds the view's lifecycle lock, a second kind of region in
+the same lock file keyed by the lowercased table name. It takes the lock before its first
+reverse-index write and keeps it until that cleanup ends: publication or rollback, the
+promotion's commit or rollback, or the DROP's last delete. A command of the same name on another
+driver waits five seconds and then fails before it writes anything. So a replacement's old-source
+cleanup never deletes a newer load's edge, a second preparation never replaces a running load's
+edge, and a DROP never deletes the plain entry a later CREATE wrote. A `CREATE OR REPLACE`,
+`REFRESH` or `DROP` that recovers an interrupted replacement from its journal holds the lock while
+it restores or finishes the swap, so it fails instead of recovering a swap that is still running on
+another driver. Commands of one driver share the lock, since they are already serialized by name
+there. Prunes, DML interception and other refreshes never take it, and views of other names are
+unaffected. Same-named views of different databases share the lock.
+
+After selecting deletion candidates, write and runtime-empty refreshes and unconsumed-parent
+cleanup re-read each source's edges and its readers' current metadata. Every registered
+incremental reader must still cover a candidate with its cut or a receipt, whatever the catalog
+listing saw. Any other edge keeps every stage of the source while its load is running, or while
+the view is unregistered and a retry could adopt the load: a committed Delta table at its
+location carries its load ID and each of its sources still carries the same edge. Otherwise the
+edge is retired before its stages are pruned, in the RocksDB session that compares it, so no later
+retry adopts the load. The retired edge is deleted, or reduced to a plain entry while a
+registration still reads the source. The prune takes the load's lock without waiting before it
+reads the registration and holds it until the edge is retired. It keeps every stage if the lock
+is taken or the edge changed in the meantime. This covers reclaimed, rolled-back, restored,
+superseded, FULL and replacement loads, and fragments a DROP leaves behind.
+
+A retry checks every original edge **before** preparation, and again once it holds the load's
+lock, so it refuses an edge a prune retired in between. If a restore predates those edges,
+or an older load lacks this proof, CREATE refuses to adopt the rows. Recreating an edge cannot
+recover a stage already pruned. The Delta catalog has no such proof and uses only receipts for
+pruning.
+
+Rollback removes only this attempt's edges after the load path is gone and only for sources
+not used by a surviving registration. Replacement builds at fresh paths. Uncertain cleanup can
+still delay reclamation. Only drivers sharing one state root see each other's running loads.
+The target Delta commit and the RocksDB batch are still separate.
 
 ### Window A: crash after execute, before `MvCatalog.advance`
 
@@ -595,16 +681,17 @@ Possible approaches include:
 - a two-phase protocol that can detect an already-applied MV Delta commit.
   Those mitigations are not implemented here.
 
-### Window B: crash after `MvCatalog.advance`, before `markConsumed`
+### Window B: interruption at the catalog commit
 
-The MV Delta table has changed.
-`lastVersion` has advanced.
-The staging paths are still not marked consumed.
-`StagingCatalog.collectFor` filters primarily by source watermarks and per-MV consumed keys.
-It does not treat MV `lastVersion` as proof that a staging path was consumed.
-Therefore the next refresh can still re-collect those paths.
-For count-monoid paths, this is also a duplicate-application window.
-This is arguably the sharpest current window because the metadata looks advanced but consumed-state is missing.
+The RocksDB intercept path writes `last_version` and the per-path `consumed` keys in one logical
+commit, including when the refresh replaces metadata. A restart from that committed local root
+cannot observe the advance without its receipts. Another reader can still consume the same stage.
+The Delta catalog uses a separate protocol; the RocksDB guarantee does not span stores. Its advance
+commits a fresh completion token with `last_version`, and the per-MV state records that token as a
+witness only after the receipts. A same-session retry or a fresh driver that finds the witness
+disagreeing with the catalog recomputes the view instead of replaying the stage. Without state sync
+or guarded SQL nothing restores a lost witness: a view without one recomputes once, and a Delta
+subscription, whose source cut commits with the advance, keeps the catalog's cut.
 
 ### Window C: crash after `markConsumed`, before prune
 
@@ -614,7 +701,8 @@ The staging paths are marked consumed for this MV.
 A later refresh of this MV should skip those staging paths.
 The unpruned base-table staging rows may remain on disk.
 That is a space leak or delayed cleanup, not a same-MV double-apply.
-A later prune can remove them once all dependent MVs have consumed them.
+A later prune can remove them when every reader has a receipt or a proven CREATE cut for the stage.
+Legacy local timestamps cannot establish that cut, even when collection proves their instant.
 
 ### Window D: crash during cascade view-delta recording
 
@@ -631,12 +719,8 @@ Downstream correctness then depends on its own refresh semantics.
 
 Some older designs describe the order as `markConsumed` followed by `putMeta(watermark)`.
 That is not the current refresh ordering in this source.
-Current `postRefreshCleanup` calls `MvCatalog.advance` before `StagingCatalog.markConsumed`.
-The per-source `_ivm_watermark:<src>` properties are create-time low-water marks.
-They are not advanced after every refresh in the shown code path.
-So the exact window "markConsumed succeeds but putMeta(watermark) fails" is not present as written.
-The closest current inverse window is Window B: metadata advance succeeds but consumed marking fails.
-The correctness consequence is still a possible replay of already-applied staging rows.
+The intercept `_ivm_watermark:<src>` properties describe the initial low-water marks, not
+per-refresh receipts. RocksDB finalization commits the version and receipts together (Window B).
 
 ______________________________________________________________________
 

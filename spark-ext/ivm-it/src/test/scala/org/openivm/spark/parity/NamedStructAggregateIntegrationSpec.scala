@@ -25,10 +25,10 @@ abstract class NamedStructAggregateScenarios extends IvmParitySpecBase("named-st
       |('a', 2, 'old', TIMESTAMP '2024-01-03', 21), ('b', 3, 'kept', TIMESTAMP '2024-01-03', 30)""".stripMargin)
     val queries = Seq(
       "nsagg_expanded_mv" -> """SELECT last_known.* FROM (
-        |  SELECT MAX_BY(STRUCT(*), ts) AS last_known FROM nsagg_row_src GROUP BY grp
+        |  SELECT MAX_BY(STRUCT(*), STRUCT(ts, *)) AS last_known FROM nsagg_row_src GROUP BY grp
         |) AS latest""".stripMargin,
       "nsagg_cte_columns_mv" -> """WITH latest(picked) AS (
-        |  SELECT MAX_BY(STRUCT(*), ts) FROM nsagg_row_src GROUP BY grp
+        |  SELECT MAX_BY(STRUCT(*), STRUCT(ts, *)) FROM nsagg_row_src GROUP BY grp
         |) SELECT picked.* FROM latest""".stripMargin,
       "nsagg_max_mv" -> """SELECT grp, MAX(NAMED_STRUCT('start', ts, 'value', Odd_Name)) AS last,
         |COUNT(DISTINCT NAMED_STRUCT('id', id, 'value', Odd_Name)) AS unique_rows

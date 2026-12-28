@@ -2,6 +2,7 @@ package org.openivm.spark.common
 
 import org.apache.spark.sql.{AnalysisException, DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, SubqueryAlias, View}
+import org.apache.spark.sql.delta.Snapshot
 import org.apache.spark.sql.functions.col
 import org.apache.spark.sql.types.StructType
 
@@ -21,8 +22,11 @@ object MvProjectionSource {
   }
 
   def projectionView(spark: SparkSession, source: String): Option[View] =
-    try projection(spark.table(source).queryExecution.analyzed)
-    catch { case _: AnalysisException => None }
+    // A path or a catalog table is no view; analyzing it would list its log only to find that out.
+    if (PathInputs.pathOf(source).isDefined || DeltaTableVersion.catalogTable(spark, source).isDefined) None
+    else
+      try projection(spark.table(source).queryExecution.analyzed)
+      catch { case _: AnalysisException => None }
 
   def isProjection(spark: SparkSession, source: String): Boolean = projectionView(spark, source).nonEmpty
 
@@ -68,13 +72,55 @@ object MvProjectionSource {
       spark: SparkSession,
       source: String,
       options: Map[String, String],
-      resolved: DataFrame
+      resolved: DataFrame,
+      cdfEnd: Option[Snapshot] = None
   ): DataFrame = {
-    val frame = readProjection(spark, resolved, options)
-      .getOrElse(spark.read.format("delta").options(options).table(source))
-    if (options.get("readChangeFeed").exists(_.equalsIgnoreCase("true"))) ChangeFeedStatistics.sized(spark, frame)
+    val feed = options.get("readChangeFeed").exists(_.equalsIgnoreCase("true"))
+    // A source without a change data feed is read from its Delta log (LogInputs).
+    val logInput = if (feed) LogInputs.logOf(spark, source) else None
+    // The table the statement already resolved names the log, so the check neither analyzes nor lists it again.
+    def table: DataFrame =
+      (if (feed) DeltaTableVersion.deltaLogFromPlan(resolved.queryExecution.analyzed) else None)
+        .fold(spark.read.format("delta").options(options).table(source)) { log =>
+          InlineDeletionVectors.read(spark, log, options, StatementSnapshots.latest(log).version)(read =>
+            spark.read.format("delta").options(read).table(source)
+          )
+        }
+    val frame = logInput.fold(
+      cdfEnd.fold(readProjection(spark, resolved, options).getOrElse(table))(
+        readCollected(spark, source, options, resolved, _)
+      )
+    )(log => LogInputs.changes(spark, log, options, cdfEnd.map(_.version)))
+    if (feed && logInput.isEmpty) ChangeFeedStatistics.sized(spark, frame)
     else frame
   }
+
+  // The data source may plan a bounded CDF read through another relation or a newer schema.
+  private def readCollected(
+      spark: SparkSession,
+      source: String,
+      options: Map[String, String],
+      resolved: DataFrame,
+      end: Snapshot
+  ): DataFrame = {
+    require(
+      options.get("readChangeFeed").exists(_.equalsIgnoreCase("true")) &&
+        options.get("endingVersion").contains(end.version.toString),
+      s"Source '$source' did not bind the collected CDF range ending at version ${end.version}: " +
+        s"read options end at ${options.getOrElse("endingVersion", "the latest version")}"
+    )
+    val feed = CollectedChangeFeed.read(spark, source, options("startingVersion").toLong, end)
+    projection(resolved.queryExecution.analyzed).fold(feed) { view =>
+      require(
+        DeltaTableVersion.deltaLogFromPlan(view.child).exists(_.dataPath == end.deltaLog.dataPath),
+        s"Source '$source' did not bind the collected CDF range: its public projection no longer reads " +
+          s"${end.deltaLog.dataPath}"
+      )
+      project(feed, resolved.schema, ChangeFeedColumns, PublicOutputNames.of(view.desc.properties))
+    }
+  }
+
+  private val ChangeFeedColumns = Seq("_change_type", "_commit_version", "_commit_timestamp")
 
   def readProjection(spark: SparkSession, logical: DataFrame, options: Map[String, String]): Option[DataFrame] = {
     val plan = logical.queryExecution.analyzed
@@ -84,13 +130,31 @@ object MvProjectionSource {
           s"Public MV projection '${view.desc.identifier}' has no committed Delta backing"
         )
       }
-      val raw = spark.read.format("delta").options(options).load(log.dataPath.toString)
+      val raw =
+        if (!options.get("readChangeFeed").exists(_.equalsIgnoreCase("true")))
+          spark.read.format("delta").options(options).load(log.dataPath.toString)
+        else
+          InlineDeletionVectors.read(spark, log, options, StatementSnapshots.latest(log).version)(read =>
+            spark.read.format("delta").options(read).load(log.dataPath.toString)
+          )
       val metadata =
-        if (options.get("readChangeFeed").exists(_.equalsIgnoreCase("true")))
-          Seq("_change_type", "_commit_version", "_commit_timestamp")
+        if (options.get("readChangeFeed").exists(_.equalsIgnoreCase("true"))) ChangeFeedColumns
         else Nil
       project(raw, logical.schema, metadata, PublicOutputNames.of(view.desc.properties))
     }
+  }
+
+  /** `source`'s rows over `raw`, rows of its backing Delta table that the caller read. */
+  private[spark] def projectRows(spark: SparkSession, source: String, raw: DataFrame): DataFrame = {
+    val logical = spark.table(source)
+    val plan    = logical.queryExecution.analyzed
+    val view    = projection(plan)
+    val backing = DeltaTableVersion.deltaLogFromPlan(view.fold(plan)(_.child)).map(_.dataPath)
+    require(
+      backing.nonEmpty && backing == DeltaTableVersion.deltaLogFromPlan(raw.queryExecution.analyzed).map(_.dataPath),
+      s"Source '$source' no longer reads the Delta table its rows came from"
+    )
+    view.fold(raw)(v => project(raw, logical.schema, Nil, PublicOutputNames.of(v.desc.properties)))
   }
 
   private def quote(name: String): String = s"`${name.replace("`", "``")}`"

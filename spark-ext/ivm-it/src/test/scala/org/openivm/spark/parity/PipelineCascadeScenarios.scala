@@ -21,6 +21,8 @@ import scala.collection.mutable.ArrayBuffer
 abstract class PipelineCascadeScenarios extends IvmParitySpecBase("pipeline-cascade") {
   self: org.openivm.spark.parity.base.IvmParityMode =>
 
+  override protected def compiledProgramOnly: Boolean = true
+
   override protected def extraSparkConf: Map[String, String] =
     Map(
       "spark.openivm.fuseScratch.enabled"              -> "true",

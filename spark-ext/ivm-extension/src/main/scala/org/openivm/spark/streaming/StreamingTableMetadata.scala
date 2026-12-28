@@ -12,8 +12,15 @@ import org.apache.spark.sql.delta.skipping.clustering.{ClusteredTableUtils, Clus
 import org.apache.spark.sql.delta.skipping.clustering.temp.ClusterBySpec
 import org.apache.spark.sql.delta.stats.SkippingEligibleDataType
 import org.apache.spark.sql.connector.expressions.Expressions
-import org.apache.spark.sql.types.{DataType, StructType}
-import org.openivm.spark.common.{DeltaTableVersion, FeatureGate, StreamingDependencyCatalog, StreamingDependencySource}
+import org.apache.spark.sql.types.{DataType, StructField, StructType}
+import org.openivm.spark.common.{
+  DeltaTableVersion,
+  FeatureGate,
+  LakehouseRoots,
+  MvCatalog,
+  StreamingDependencyCatalog,
+  StreamingDependencySource
+}
 
 import java.nio.charset.StandardCharsets
 import java.util.Locale
@@ -83,7 +90,9 @@ final case class StreamingTableManifest(
     operationalHash: String,
     sourcePaths: Seq[String],
     lookupVersions: Map[String, Long] = Map.empty,
-    inputScopeDigest: Option[String] = None
+    inputScopeDigest: Option[String] = None,
+    readSignature: Option[String] = None,
+    inputReadScopeDigest: Option[String] = None
 )
 
 final case class StreamingTableResetIntent(
@@ -97,8 +106,46 @@ final case class StreamingTableResetIntent(
     descendants: Seq[StreamingTableCascadeTarget] = Seq.empty,
     completedDescendantIdentities: Seq[String] = Seq.empty,
     upstreamDropped: Boolean = false,
-    oldTableId: String = ""
-)
+    oldTableId: String = "",
+    replacementPath: Option[String] = None,
+    replacementTableId: Option[String] = None
+) {
+  def destination: String = replacementPath.getOrElse(targetPath)
+
+  def original(target: StreamingTableTarget): Boolean =
+    !upstreamDropped && target.identity == targetIdentity && target.dataPath == targetPath &&
+      target.deltaTableId == oldDeltaTableId && target.tableId.nonEmpty &&
+      (oldTableId.isEmpty || oldTableId == target.tableId)
+
+  // A reset predating ID reservations must choose the same ID on every retry, even
+  // across a torn journal write. Do not change the immutable binding of either copy.
+  private[streaming] lazy val reservedReplacementId: String = replacementTableId.getOrElse {
+    UUID.nameUUIDFromBytes(StreamingTableMetadata.resetBinding(this).getBytes(StandardCharsets.UTF_8)).toString
+  }
+
+  // Both v1 journals and base-layer journals that record only the old table ID reserve nothing.
+  private[streaming] def legacySamePath: Boolean =
+    replacementTableId.isEmpty && replacementPath.isEmpty && operationId.trim.nonEmpty &&
+      oldDeltaTableId.trim.nonEmpty && replacementDefinitionHash.matches("[0-9a-f]{64}") &&
+      rebuildDecision.exists(_.requestedFingerprint == replacementDefinitionHash)
+
+  // The old catalog-absent retry could create a random-ID replacement without advancing the journal.
+  // This only identifies a candidate; both legacy recovery paths must prove the archived predecessor.
+  private[streaming] def newGeneration(target: StreamingTableTarget): Boolean =
+    target.identity == targetIdentity && target.dataPath == destination &&
+      target.deltaTableId.trim.nonEmpty && target.deltaTableId != oldDeltaTableId && target.tableId.trim.nonEmpty &&
+      target.tableId != oldTableId &&
+      (upstreamDropped || (legacySamePath && completedDescendantIdentities == descendants.map(_.identity) &&
+        target.tableId != reservedReplacementId))
+
+  def replacement(target: StreamingTableTarget): Boolean =
+    newGeneration(target) && target.tableId == reservedReplacementId
+
+  // A pre-upgrade retry created its replacement under a random ID and staged it like a first CREATE.
+  private[streaming] def baseCreated(target: StreamingTableTarget): Boolean =
+    replacementTableId.isEmpty && newGeneration(target) && target.tableId != reservedReplacementId
+
+}
 
 final case class StreamingArchiveContext(
     action: String,
@@ -185,6 +232,46 @@ object StreamingTableMetadata {
       .mkString("/")
   }
 
+  /** The name a command addresses the streaming table `name` by: `name` itself, or the name its target's ownership
+    * marker was written with when both resolve to the same catalog entry. A managed lakehouse (Fabric) reports every
+    * entry under an internal database, so a statement may spell the table's database that way, or qualify a bare
+    * name with that current database, while CREATE recorded the name it was given.
+    */
+  def publishedName(spark: SparkSession, name: Seq[String]): Seq[String] =
+    try {
+      val typed = qualifiedNameParts(spark, name)
+      val sql   = quoteMultipart(typed)
+      DeltaTableVersion
+        .analyzedDeltaLogOption(spark, sql)
+        .flatMap(_.update().metadata.configuration.get(TargetIdentityMarkerKey))
+        .filter(_ != canonicalIdentity(spark, typed))
+        .flatMap(identityParts)
+        .filter { marked =>
+          val entry = MvCatalog.catalogEntry(spark, sql)
+          entry.nonEmpty && MvCatalog.catalogEntry(spark, quoteMultipart(marked)) == entry
+        }
+        .getOrElse(name)
+    } catch { case NonFatal(_) => name }
+
+  /** The name parts of a [[canonicalIdentity]]: each part is its length, a colon and the part, separated by `/`. */
+  private def identityParts(identity: String): Option[Seq[String]] = {
+    @scala.annotation.tailrec
+    def parts(at: Int, found: Vector[String]): Option[Seq[String]] = {
+      val colon = identity.indexOf(':', at)
+      val size  = Some(identity.substring(at, math.max(at, colon))).filter(n => n.nonEmpty && n.forall(_.isDigit))
+      size.map(_.toInt).filter(n => colon > at && colon + 1 + n <= identity.length) match {
+        case None => None
+        case Some(n) =>
+          val end  = colon + 1 + n
+          val next = found :+ identity.substring(colon + 1, end)
+          if (end == identity.length) Some(next)
+          else if (identity.charAt(end) == '/') parts(end + 1, next)
+          else None
+      }
+    }
+    if (identity.isEmpty) None else parts(0, Vector.empty)
+  }
+
   def qualifiedNameParts(spark: SparkSession, name: Seq[String]): Seq[String] = {
     if (name.isEmpty || name.exists(part => Option(part).forall(_.trim.isEmpty)))
       StreamingTableErrors.invalid("Streaming-table names must contain at least one non-empty identifier")
@@ -255,12 +342,20 @@ object StreamingTableMetadata {
           Some(qualified(1)),
           Some(qualified.head)
         )
-        Some(normalizePath(spark, new Path(spark.sessionState.catalog.defaultTablePath(identifier))))
+        val path =
+          try new Path(spark.sessionState.catalog.defaultTablePath(identifier))
+          catch {
+            // A managed lakehouse refuses a schema's own name in that lookup, while SQL reports its location (#430).
+            case refused: Throwable if NonFatal(refused) && !LakehouseRoots.missingDatabase(refused) =>
+              val table =
+                if (spark.sessionState.conf.caseSensitiveAnalysis) qualified.last
+                else qualified.last.toLowerCase(Locale.ROOT)
+              new Path(new Path(LakehouseRoots.databaseLocation(spark, qualified(1)).get), table)
+          }
+        Some(normalizePath(spark, path))
       } else
-        spark.conf
-          .getOption("spark.openivm.managedTablesRoot")
-          .map(_.trim)
-          .filter(_.nonEmpty)
+        LakehouseRoots
+          .managedTablesRoot(spark, qualified.dropRight(1).lastOption)
           .map(root => normalizePath(spark, new Path(new Path(root), qualified.takeRight(2).mkString("/"))))
     }
 
@@ -398,7 +493,7 @@ object StreamingTableMetadata {
     reference.map(part => s"`${part.replace("`", "``")}`").mkString(".")
 
   def catalogTableExists(spark: SparkSession, name: Seq[String]): Boolean =
-    spark.catalog.tableExists(quoteMultipart(name))
+    MvCatalog.relationExists(spark, quoteMultipart(name))
 
   def resolveDeltaTarget(
       spark: SparkSession,
@@ -583,8 +678,7 @@ object StreamingTableMetadata {
     }
   }
 
-  /** Archives the checkpoint of uncommitted creation residue, then deletes the residue and any orphaned
-    * reset journal beside it.
+  /** Archives the checkpoint of uncommitted creation residue, then deletes the residue.
     *
     * @param spark
     *   The active session.
@@ -603,6 +697,10 @@ object StreamingTableMetadata {
       sourcePaths: Seq[String],
       context: StreamingArchiveContext
   ): Option[String] = {
+    if (pendingResetIntent(spark, residue).nonEmpty)
+      StreamingTableErrors.invalid(
+        s"Cannot discard a pending rebuild as an interrupted CREATE of ${residue.sqlIdentifier}"
+      )
     assertSafeForDeletion(spark, residue, sourcePaths)
     val archived = archiveCheckpoint(spark, residue, context)
     val path     = new Path(residue.dataPath)
@@ -612,21 +710,16 @@ object StreamingTableMetadata {
     if (fs.exists(path))
       StreamingTableErrors.invalid(s"Interrupted-creation residue '${residue.dataPath}' still exists after deletion")
     DeltaLog.invalidateCache(spark, path)
-    val journal   = resetIntentPath(spark, residue.identity, residue.dataPath)
-    val index     = resetIndexPath(spark, residue.identity)
-    val journalFs = journal.getFileSystem(spark.sessionState.newHadoopConf())
-    if (
-      journalFs.exists(journal) &&
-      !index.getFileSystem(spark.sessionState.newHadoopConf()).exists(index) &&
-      parseResetIntent(readText(journalFs, journal), journal.toString).targetIdentity == residue.identity &&
-      !journalFs.delete(journal, false)
-    )
-      StreamingTableErrors.invalid(s"Failed to delete orphaned reset journal '$journal'")
     archived
   }
 
-  private def pendingDefinition(target: StreamingTableTarget): Path =
-    new Path(target.dataPath, "_openivm-pending-definition-v1.json")
+  // A reserved replacement must never supply first-CREATE evidence if its reset journal becomes
+  // unavailable. Only a pre-upgrade retry staged its random-ID replacement there.
+  private def pendingDefinition(target: StreamingTableTarget, reset: Option[StreamingTableResetIntent]): Path =
+    reset.filterNot(_.baseCreated(target)) match {
+      case None         => new Path(target.dataPath, "_openivm-pending-definition-v1.json")
+      case Some(intent) => new Path(target.dataPath, s"_openivm-pending-rebuild-${resetBinding(intent)}.json")
+    }
 
   // A copied unbound table can have the same properties and version zero, but a different Delta ID.
   // Only the creator stages this definition. Publishing it as the manifest consumes the proof.
@@ -636,7 +729,7 @@ object StreamingTableMetadata {
       definition: StreamingTableDefinition
   ): Unit = {
     if (!StreamingDependencyWitness.configured(spark)) return
-    requirePendingDefinition(spark, target, definition)
+    requirePendingDefinition(spark, target, definition, None)
     if (
       StreamingDependencyCatalog.lookup(spark, target.identity).nonEmpty ||
       StreamingDependencyCatalog.directChildren(spark, target.identity).nonEmpty
@@ -647,19 +740,78 @@ object StreamingTableMetadata {
       )
   }
 
-  private[streaming] def verifiedPendingManifest(
+  private def verifiedPendingManifest(
       spark: SparkSession,
       target: StreamingTableTarget,
       definition: StreamingTableDefinition,
       pending: Path
   ): StreamingTableManifest = {
+    val fs = pending.getFileSystem(spark.sessionState.newHadoopConf())
+    def refuse(): Nothing = StreamingTableErrors.invalid(
+      s"Cannot finish rebuild of ${target.sqlIdentifier}: missing or mismatched pending definition"
+    )
+    if (!fs.exists(pending) || !fs.getFileStatus(pending).isFile) refuse()
+    val raw      = readText(fs, pending)
+    val staged   = parseManifest(raw, target.sqlIdentifier)
+    val versions = staged.lookupVersions
+    val expected = manifestFor(target, definition).copy(lookupVersions = versions)
+    // A definition staged before read signatures (#297) lacks what they derive from it.
+    val comparable = expected.copy(
+      readSignature = expected.readSignature.filter(_ => staged.readSignature.nonEmpty),
+      inputReadScopeDigest = expected.inputReadScopeDigest.filter(_ => staged.inputReadScopeDigest.nonEmpty)
+    )
+    if (
+      versions.keySet != definition.lookupVersions.keySet ||
+      versions.exists { case (key, version) => version > definition.lookupVersions(key) } ||
+      raw != manifestJson(comparable)
+    ) refuse()
+    expected
+  }
+
+  private[streaming] def verifyStagedReplacement(
+      spark: SparkSession,
+      target: StreamingTableTarget,
+      definition: StreamingTableDefinition,
+      intent: StreamingTableResetIntent
+  ): StreamingTableDefinition = {
+    val synced = StreamingDependencyWitness.configured(spark)
+    if (intent.baseCreated(target)) {
+      // The v1 journal fingerprints the request, not the registered Delta table.
+      validateExistingTargetAgainstManifest(spark, target, manifestFor(target, definition))
+      val pending = pendingDefinition(target, Some(intent))
+      if (
+        !synced && (pending.getFileSystem(spark.sessionState.newHadoopConf()).exists(pending) ||
+          StreamingDependencyWitness.witnessed(spark, target.dataPath))
+      )
+        StreamingTableErrors.invalid(
+          s"Cannot finish legacy rebuild of ${target.sqlIdentifier} with synchronization disabled; restore the original settings"
+        )
+    }
+    if (synced) {
+      // Lookup versions are observations, not part of the declaration. Pin the original
+      // cut once so binding, publication and the first batch all validate the same bytes.
+      val staged = verifiedPendingManifest(spark, target, definition, pendingDefinition(target, Some(intent)))
+      val pinned = definition.copy(lookupVersions = staged.lookupVersions)
+      requirePendingDefinition(spark, target, pinned, Some(intent))
+      pinned
+    } else definition
+  }
+
+  private def requirePendingDefinition(
+      spark: SparkSession,
+      target: StreamingTableTarget,
+      definition: StreamingTableDefinition,
+      reset: Option[StreamingTableResetIntent]
+  ): Boolean = {
+    val operation = if (reset.isDefined) "rebuild" else "first CREATE"
     def refuse(reason: String): Nothing =
       StreamingTableErrors.invalid(
-        s"Cannot finish first CREATE of ${target.sqlIdentifier}: $reason. " +
+        s"Cannot finish $operation of ${target.sqlIdentifier}: $reason. " +
           "Retry the original declaration or restore matching ownership metadata before manual recovery."
       )
 
-    val fs = pending.getFileSystem(spark.sessionState.newHadoopConf())
+    val pending = pendingDefinition(target, reset)
+    val fs      = pending.getFileSystem(spark.sessionState.newHadoopConf())
     if (!fs.exists(pending) || !fs.getFileStatus(pending).isFile)
       refuse("missing pending definition")
     val stagedJson         = readText(fs, pending)
@@ -680,8 +832,21 @@ object StreamingTableMetadata {
     stagedDefinitionObject.remove("lookupVersionsHash")
     expectedDefinitionObject.remove("lookupVersions")
     expectedDefinitionObject.remove("lookupVersionsHash")
+    Seq("readSignature", "inputReadScopeDigest").filterNot(stagedDefinitionObject.has).foreach { field =>
+      expectedDefinitionObject.remove(field)
+    }
     if (stagedNode != expectedNode) refuse("mismatched pending definition")
+    val bound = pristineGeneration(spark, target, refuse)
+    StreamingDependencyWitness.verifyFirstCreation(spark, target, bound)
+    bound
+  }
 
+  /** Verifies a generation is exactly as its creator left it and returns whether it is bound. */
+  private[streaming] def pristineGeneration(
+      spark: SparkSession,
+      target: StreamingTableTarget,
+      refuse: String => Nothing
+  ): Boolean = {
     val log = DeltaTableVersion
       .registeredDeltaLogOption(spark, target.sqlIdentifier)
       .getOrElse(refuse("unverified Delta registration"))
@@ -692,6 +857,8 @@ object StreamingTableMetadata {
     val bound = properties.get(DeltaIdMarkerKey).contains(target.deltaTableId) &&
       properties.get(TargetPathMarkerKey).contains(target.dataPath)
     val checkpoint = new Path(target.checkpointLocation)
+    val fs         = checkpoint.getFileSystem(spark.sessionState.newHadoopConf())
+    // A failed rename can leave just the empty manifest directory.
     val priorCheckpoint = fs.exists(checkpoint) && fs.listStatus(checkpoint).exists { entry =>
       !entry.isDirectory || entry.getPath.getName != OpenIvmDirectory || fs.listStatus(entry.getPath).nonEmpty
     }
@@ -700,22 +867,7 @@ object StreamingTableMetadata {
       !((unbound && snapshot.version == 0L) || (bound && snapshot.version == 1L)) ||
       priorCheckpoint
     ) refuse("generation changed or has prior history")
-    StreamingDependencyWitness.verifyFirstCreation(spark, target, bound)
-    staged
-  }
-
-  private def requirePendingDefinition(
-      spark: SparkSession,
-      target: StreamingTableTarget,
-      definition: StreamingTableDefinition
-  ): Boolean = {
-    verifiedPendingManifest(spark, target, definition, pendingDefinition(target))
-    val properties = DeltaTableVersion
-      .registeredDeltaLogOption(spark, target.sqlIdentifier)
-      .map(_.update().metadata.configuration)
-      .getOrElse(Map.empty[String, String])
-    properties.get(DeltaIdMarkerKey).contains(target.deltaTableId) &&
-    properties.get(TargetPathMarkerKey).contains(target.dataPath)
+    bound
   }
 
   /** Creates and binds an owned streaming target, or finishes binding an interrupted creation.
@@ -730,13 +882,16 @@ object StreamingTableMetadata {
     *   The declaration to bind to this physical generation.
     * @param interrupted
     *   A target returned by [[interruptedCreation]] to finish instead of creating a new one.
+    * @param reset
+    *   The journal reserving this replacement's identity and destination; absent for first CREATE.
     */
   def createOwnedTarget(
       spark: SparkSession,
       spec: StreamingTableSpec,
       schema: StructType,
       definition: StreamingTableDefinition,
-      interrupted: Option[StreamingTableTarget] = None
+      interrupted: Option[StreamingTableTarget] = None,
+      reset: Option[StreamingTableResetIntent] = None
   ): StreamingTableTarget = {
     validateProvider(spec)
     validateUserProperties(spec.tableProperties)
@@ -747,7 +902,8 @@ object StreamingTableMetadata {
       spec.tableProperties,
       spark
     )
-    val synced = StreamingDependencyWitness.configured(spark)
+    val synced             = StreamingDependencyWitness.configured(spark)
+    val replacementTableId = reset.filterNot(r => interrupted.exists(r.baseCreated)).map(_.reservedReplacementId)
     val tableId = interrupted match {
       case Some(existing) =>
         spec.location.foreach { location =>
@@ -768,7 +924,7 @@ object StreamingTableMetadata {
           validateRequestedLocation(spark, location, spec.name)
           assertLocationAbsent(spark, location)
         }
-        val createdTableId = UUID.randomUUID().toString
+        val createdTableId = replacementTableId.getOrElse(UUID.randomUUID().toString)
         val properties = spec.tableProperties ++ Map(
           OwnerMarkerKey          -> OwnerMarkerValue,
           TableIdMarkerKey        -> createdTableId,
@@ -781,8 +937,8 @@ object StreamingTableMetadata {
             created.tableId != createdTableId ||
             !plannedTargetPath(spark, spec.name, spec.location).contains(created.dataPath)
           )
-            StreamingTableErrors.invalid(s"Target ${created.sqlIdentifier} changed during first CREATE")
-          val pending = pendingDefinition(created)
+            StreamingTableErrors.invalid(s"Target ${created.sqlIdentifier} changed during creation")
+          val pending = pendingDefinition(created, reset)
           writeNewAtomically(
             pending.getFileSystem(spark.sessionState.newHadoopConf()),
             pending,
@@ -794,9 +950,22 @@ object StreamingTableMetadata {
     }
 
     val initiallyCreated = awaitReadableTarget(spark, spec.name, requireTableIdMarker = false)
-    if (initiallyCreated.tableId != tableId || interrupted.exists(_ != initiallyCreated))
-      StreamingTableErrors.invalid(s"Target ${initiallyCreated.sqlIdentifier} changed during first CREATE")
-    val bound = synced && requirePendingDefinition(spark, initiallyCreated, definition)
+    if (
+      initiallyCreated.tableId != tableId || replacementTableId.exists(_ != tableId) ||
+      interrupted.exists(_ != initiallyCreated) || (reset.nonEmpty &&
+        !plannedTargetPath(spark, spec.name, spec.location).contains(initiallyCreated.dataPath))
+    )
+      StreamingTableErrors.invalid(s"Target ${initiallyCreated.sqlIdentifier} changed before ownership binding")
+    val bound =
+      if (synced) requirePendingDefinition(spark, initiallyCreated, definition, reset)
+      else
+        // Rebinding a v1 replacement would advance Delta past its only provable bound version.
+        reset.exists(_.baseCreated(initiallyCreated)) && pristineGeneration(
+          spark,
+          initiallyCreated,
+          reason =>
+            StreamingTableErrors.invalid(s"Cannot bind legacy rebuild of ${initiallyCreated.sqlIdentifier}: $reason")
+        )
     if (!bound) {
       StreamingDependencyWitness.initialize(spark, initiallyCreated.dataPath, initiallyCreated.deltaTableId)
       val setIdentitySql =
@@ -852,10 +1021,24 @@ object StreamingTableMetadata {
       )
     val semantic       = Mapper.readTree(manifest.semanticJson)
     val expectedSchema = requiredText(semantic, "targetSchema", target.sqlIdentifier)
-    if (StreamingTableDefinition.targetSchemaSignature(snapshot.metadata.schema) != expectedSchema)
+    if (StreamingTableDefinition.targetSchemaSignature(snapshot.metadata.schema) != expectedSchema) {
+      // Columns of the target that the stored signature does not list, or lists with another type.
+      def listed(entry: String): Boolean = Seq("[", ",").exists(p => expectedSchema.contains(p + entry))
+      val fields                         = snapshot.metadata.schema.fields.toSeq
+      def named(f: StructField): Boolean = listed(Mapper.writeValueAsString(f.name) + ":")
+      def same(f: StructField): Boolean =
+        Seq(",", "]").exists(s => listed(s"${Mapper.writeValueAsString(f.name)}:${f.dataType.catalogString}$s"))
+      def quoted(names: Seq[String]) = names.map(name => s"`$name`").mkString(", ")
+      val changes = Seq(
+        "added"   -> fields.filterNot(named).map(_.name),
+        "changed" -> fields.filter(f => named(f) && !same(f)).map(_.name)
+      ).collect { case (kind, names) if names.nonEmpty => s"$kind ${quoted(names)}" }
       StreamingTableErrors.invalid(
-        s"Target ${target.sqlIdentifier} schema drifted from its stored streaming-table definition"
+        s"Target ${target.sqlIdentifier} schema drifted from its stored streaming-table definition" +
+          (if (changes.isEmpty) "" else changes.mkString(" (", "; ", ")")) +
+          s". DROP STREAMING TABLE ${target.sqlIdentifier} and CREATE it again to rebuild it from its sources"
       )
+    }
     val partitionNode = requiredNode(semantic, "partitionColumns", target.sqlIdentifier)
     if (!partitionNode.isArray)
       StreamingTableErrors.invalid(s"Stored partition definition for ${target.sqlIdentifier} is corrupt")
@@ -1022,26 +1205,30 @@ object StreamingTableMetadata {
       operationalHash = definition.operationalHash,
       sourcePaths = definition.sourcePaths,
       lookupVersions = definition.lookupVersions,
-      inputScopeDigest = definition.inputScopeDigest
+      inputScopeDigest = definition.inputScopeDigest,
+      readSignature = definition.readSignature,
+      inputReadScopeDigest = definition.inputReadScopeDigest
     )
 
   def writeManifest(
       spark: SparkSession,
       target: StreamingTableTarget,
-      definition: StreamingTableDefinition
+      definition: StreamingTableDefinition,
+      reset: Option[StreamingTableResetIntent] = None
   ): StreamingTableManifest = {
     val manifest = manifestFor(target, definition)
     val path     = definitionPath(target)
     val fs       = path.getFileSystem(spark.sessionState.newHadoopConf())
     if (StreamingDependencyWitness.configured(spark)) {
-      val pending = pendingDefinition(target)
-      if (!requirePendingDefinition(spark, target, definition))
-        StreamingTableErrors.invalid(s"Cannot publish an unbound first CREATE for ${target.sqlIdentifier}")
+      val pending   = pendingDefinition(target, reset)
+      val operation = if (reset.isDefined) "rebuild" else "first CREATE"
+      if (!requirePendingDefinition(spark, target, definition, reset))
+        StreamingTableErrors.invalid(s"Cannot publish an unbound $operation for ${target.sqlIdentifier}")
       if (
         (!fs.exists(path.getParent) && !fs.mkdirs(path.getParent)) ||
         fs.exists(path) || !fs.rename(pending, path) || !fs.exists(path)
       )
-        StreamingTableErrors.invalid(s"Cannot publish first CREATE for ${target.sqlIdentifier}; check its checkpoint")
+        StreamingTableErrors.invalid(s"Cannot publish $operation for ${target.sqlIdentifier}; check its checkpoint")
     } else writeNewAtomically(fs, path, manifestJson(manifest).getBytes(StandardCharsets.UTF_8))
     if (StreamingDependencyWitness.configured(spark)) readManifest(spark, target) else manifest
   }
@@ -1089,15 +1276,17 @@ object StreamingTableMetadata {
     new Path(parent, s"_openivm-streaming-reset-$digest.json")
   }
 
-  def resetIndexPath(spark: SparkSession, targetIdentity: String): Path = {
-    val warehouse = new Path(normalizePath(spark, spark.conf.get("spark.sql.warehouse.dir")))
+  private[streaming] def resetIndexDirectory(spark: SparkSession): Path = {
+    val warehouse = new Path(normalizePath(spark, LakehouseRoots.workRoot(spark)))
     val fs        = warehouse.getFileSystem(spark.sessionState.newHadoopConf())
     val root      = fs.makeQualified(warehouse)
     if (root.getParent == null || root.getParent == root || root.toUri.getPath == "/")
       StreamingTableErrors.invalid("Cannot locate a safe warehouse root for streaming reset recovery")
-    val digest = StreamingTableDefinition.sha256(targetIdentity).take(32)
-    new Path(new Path(root, ResetIndexDirectory), s"$digest.json")
+    new Path(root, ResetIndexDirectory)
   }
+
+  def resetIndexPath(spark: SparkSession, targetIdentity: String): Path =
+    new Path(resetIndexDirectory(spark), s"${StreamingTableDefinition.sha256(targetIdentity).take(32)}.json")
 
   def writeOrVerifyResetIntent(
       spark: SparkSession,
@@ -1106,7 +1295,8 @@ object StreamingTableMetadata {
       sourcePaths: Seq[String],
       rebuildDecision: StreamingRebuildDecision,
       descendants: Seq[StreamingTableCascadeTarget] = Seq.empty,
-      operationId: String = UUID.randomUUID().toString
+      operationId: String = UUID.randomUUID().toString,
+      replacementPath: Option[String] = None
   ): StreamingTableResetIntent = {
     val proposed = StreamingTableResetIntent(
       targetIdentity = target.identity,
@@ -1117,158 +1307,123 @@ object StreamingTableMetadata {
       operationId = operationId,
       rebuildDecision = Some(rebuildDecision),
       descendants = descendants,
-      oldTableId = target.tableId
+      oldTableId = target.tableId,
+      replacementPath = replacementPath.filter(_ != target.dataPath),
+      replacementTableId = Some(UUID.randomUUID().toString)
     )
-    val path = resetIntentPath(spark, target)
-    val fs   = path.getFileSystem(spark.sessionState.newHadoopConf())
-    val intent = if (fs.exists(path)) {
-      val existing = parseResetIntent(readText(fs, path), target.sqlIdentifier)
-      if (!sameResetRequest(existing, proposed))
-        StreamingTableErrors.invalid(
-          s"Reset journal $path belongs to a different target or replacement definition; recovery is required"
-        )
-      existing
-    } else {
-      writeNewAtomically(fs, path, resetIntentJson(proposed).getBytes(StandardCharsets.UTF_8))
-      proposed
+    val pending = pendingResetIntent(spark, target)
+    pending.foreach { existing =>
+      if (
+        existing.operationId != operationId || !existing.original(
+          target
+        ) || existing.destination != proposed.destination ||
+        existing.replacementDefinitionHash != replacementDefinitionHash || existing.sourcePaths != proposed.sourcePaths ||
+        existing.descendants != descendants || existing.rebuildDecision.exists(_ != rebuildDecision)
+      )
+        StreamingTableErrors.invalid("Reset journal belongs to a different target or replacement definition")
     }
-    val index   = resetIndexPath(spark, target.identity)
-    val indexFs = index.getFileSystem(spark.sessionState.newHadoopConf())
-    if (indexFs.exists(index)) {
-      val indexed = parseResetIntent(readText(indexFs, index), target.sqlIdentifier)
-      if (indexed != intent)
-        StreamingTableErrors.invalid(
-          s"Reset recovery index $index belongs to a different target or replacement definition"
-        )
-    } else {
-      writeNewAtomically(indexFs, index, resetIntentJson(intent).getBytes(StandardCharsets.UTF_8))
-    }
+    val intent = pending.getOrElse(proposed)
+    persistResetCopies(spark, intent, creating = pending.isEmpty)
     intent
   }
-
-  private def sameResetRequest(
-      existing: StreamingTableResetIntent,
-      proposed: StreamingTableResetIntent
-  ): Boolean =
-    existing.targetIdentity == proposed.targetIdentity &&
-      existing.targetPath == proposed.targetPath &&
-      existing.oldDeltaTableId == proposed.oldDeltaTableId &&
-      existing.oldTableId == proposed.oldTableId &&
-      existing.replacementDefinitionHash == proposed.replacementDefinitionHash &&
-      existing.sourcePaths == proposed.sourcePaths &&
-      existing.descendants == proposed.descendants &&
-      (existing.rebuildDecision.isEmpty || existing.rebuildDecision == proposed.rebuildDecision)
 
   def updateResetIntent(
       spark: SparkSession,
       previous: StreamingTableResetIntent,
       updated: StreamingTableResetIntent
   ): Unit = {
-    if (
-      previous.targetIdentity != updated.targetIdentity ||
-      previous.targetPath != updated.targetPath ||
-      previous.oldDeltaTableId != updated.oldDeltaTableId ||
-      previous.replacementDefinitionHash != updated.replacementDefinitionHash ||
-      previous.sourcePaths != updated.sourcePaths ||
-      previous.operationId != updated.operationId ||
-      previous.rebuildDecision != updated.rebuildDecision ||
-      previous.descendants != updated.descendants
-    )
-      StreamingTableErrors.invalid("Refusing to rewrite immutable reset-journal fields")
-    val bytes = resetIntentJson(updated).getBytes(StandardCharsets.UTF_8)
-    Seq(
-      resetIntentPath(spark, previous.targetIdentity, previous.targetPath),
-      resetIndexPath(spark, previous.targetIdentity)
-    ).foreach { path =>
-      val fs = path.getFileSystem(spark.sessionState.newHadoopConf())
-      if (!fs.exists(path))
-        StreamingTableErrors.invalid(s"Cannot advance missing reset journal $path")
-      val persisted = parseResetIntent(readText(fs, path), path.toString)
-      if (persisted == updated) ()
-      else if (persisted != previous && !isResetProgressPredecessor(persisted, updated))
-        StreamingTableErrors.invalid(s"Reset journal $path changed during recovery")
-      else writeReplacingAtomically(spark, path, bytes)
-    }
+    if (!isResetProgressPredecessor(previous, updated))
+      StreamingTableErrors.invalid("Refusing to change the identity or rewind progress of a reset journal")
+    persistResetCopies(spark, updated, creating = false)
   }
 
-  def clearResetIntent(spark: SparkSession, intent: StreamingTableResetIntent): Unit = {
-    val path = resetIntentPath(spark, intent.targetIdentity, intent.targetPath)
-    val fs   = path.getFileSystem(spark.sessionState.newHadoopConf())
-    if (fs.exists(path)) {
-      val persisted = parseResetIntent(readText(fs, path), path.toString)
-      if (persisted != intent)
-        StreamingTableErrors.invalid(s"Refusing to clear a reset journal owned by another recovery")
-    }
-    if (fs.exists(path) && !fs.delete(path, false))
-      StreamingTableErrors.invalid(s"Failed to delete completed reset journal $path")
-    if (fs.exists(path))
-      StreamingTableErrors.invalid(s"Reset journal $path still exists after deletion")
-    val index   = resetIndexPath(spark, intent.targetIdentity)
-    val indexFs = index.getFileSystem(spark.sessionState.newHadoopConf())
-    if (indexFs.exists(index)) {
-      val persisted = parseResetIntent(readText(indexFs, index), index.toString)
-      if (persisted != intent)
-        StreamingTableErrors.invalid(s"Refusing to clear a reset index owned by another recovery")
-    }
-    if (indexFs.exists(index) && !indexFs.delete(index, false))
-      StreamingTableErrors.invalid(s"Failed to delete completed reset recovery index $index")
-    if (indexFs.exists(index))
-      StreamingTableErrors.invalid(s"Reset recovery index $index still exists after deletion")
+  private def readResetCopy(spark: SparkSession, path: Path): Option[StreamingTableResetIntent] = {
+    val fs = path.getFileSystem(spark.sessionState.newHadoopConf())
+    if (!fs.exists(path)) None else Some(parseResetIntent(readText(fs, path), path.toString))
   }
 
   def pendingResetIntent(
       spark: SparkSession,
       target: StreamingTableTarget
-  ): Option[StreamingTableResetIntent] = {
-    val path = resetIntentPath(spark, target)
-    val fs   = path.getFileSystem(spark.sessionState.newHadoopConf())
-    if (!fs.exists(path)) None
-    else {
-      val sibling = parseResetIntent(readText(fs, path), target.sqlIdentifier)
-      Some(reconcileResetCopies(spark, sibling))
-    }
-  }
+  ): Option[StreamingTableResetIntent] =
+    pendingResetIntent(spark, target.identity, Some(target.dataPath))
 
+  // Discovery also runs before admission. Never repair, discard or infer completion from a missing copy here.
   def pendingResetIntent(
       spark: SparkSession,
-      targetIdentity: String
+      targetIdentity: String,
+      knownPath: Option[String] = None
   ): Option[StreamingTableResetIntent] = {
     val index   = resetIndexPath(spark, targetIdentity)
-    val indexFs = index.getFileSystem(spark.sessionState.newHadoopConf())
-    if (!indexFs.exists(index)) None
-    else {
-      val intent = parseResetIntent(readText(indexFs, index), index.toString)
-      if (intent.targetIdentity != targetIdentity)
-        StreamingTableErrors.invalid(s"Reset recovery index $index has a mismatched target identity")
-      val sibling   = resetIntentPath(spark, intent.targetIdentity, intent.targetPath)
-      val siblingFs = sibling.getFileSystem(spark.sessionState.newHadoopConf())
-      if (!siblingFs.exists(sibling))
-        StreamingTableErrors.invalid(s"Reset recovery index $index points at a missing sibling journal $sibling")
-      val siblingIntent = parseResetIntent(readText(siblingFs, sibling), sibling.toString)
-      Some(reconcileResetCopies(spark, mergeResetProgress(intent, siblingIntent)))
+    val indexed = readResetCopy(spark, index)
+    def validate(intent: StreamingTableResetIntent): Unit =
+      if (
+        intent.targetIdentity != targetIdentity ||
+        normalizePath(spark, intent.targetPath) != intent.targetPath ||
+        normalizePath(spark, intent.destination) != intent.destination
+      )
+        StreamingTableErrors.invalid(s"Reset journal for '$targetIdentity' has a mismatched identity or path")
+    indexed.foreach(validate)
+    // During relocation the submitted LOCATION names the destination, not the surviving old sibling.
+    val recorded =
+      if (indexed.isEmpty)
+        StreamingDependencyCatalog.lookup(spark, targetIdentity).map(_.dataPath)
+      else None
+    val siblings = (knownPath.toSeq ++ indexed.map(_.targetPath) ++ recorded).distinct.flatMap { location =>
+      val sibling = resetIntentPath(spark, targetIdentity, location)
+      readResetCopy(spark, sibling).map { intent =>
+        validate(intent)
+        if (intent.targetPath != location)
+          StreamingTableErrors.invalid(s"Reset journal $sibling has a mismatched target path")
+        intent
+      }
+    }
+    (siblings ++ indexed).reduceOption(mergeResetProgress)
+  }
+
+  private def resetCopies(
+      spark: SparkSession,
+      intent: StreamingTableResetIntent
+  ): Seq[(Path, Option[StreamingTableResetIntent])] =
+    Seq(resetIntentPath(spark, intent.targetIdentity, intent.targetPath), resetIndexPath(spark, intent.targetIdentity))
+      .map { path =>
+        val copy = readResetCopy(spark, path)
+        if (copy.exists(previous => !isResetProgressPredecessor(previous, intent)))
+          StreamingTableErrors.invalid(s"Reset journal $path changed during recovery")
+        path -> copy
+      }
+
+  // Both copies are checked before either is changed. Repair a torn publication only under the lifecycle lock.
+  private def persistResetCopies(spark: SparkSession, intent: StreamingTableResetIntent, creating: Boolean): Unit = {
+    val copies = resetCopies(spark, intent)
+    if (copies.forall(_._2.isEmpty) != creating)
+      StreamingTableErrors.invalid(s"Reset journal for '${intent.targetIdentity}' changed during publication")
+    val bytes = resetIntentJson(intent).getBytes(StandardCharsets.UTF_8)
+    copies.foreach {
+      case (path, None) => writeNewAtomically(path.getFileSystem(spark.sessionState.newHadoopConf()), path, bytes)
+      case (path, Some(previous)) if previous != intent => writeReplacingAtomically(spark, path, bytes)
+      case _                                            => ()
     }
   }
 
-  private def reconcileResetCopies(
-      spark: SparkSession,
-      candidate: StreamingTableResetIntent
-  ): StreamingTableResetIntent = {
-    val paths = Seq(
-      resetIntentPath(spark, candidate.targetIdentity, candidate.targetPath),
-      resetIndexPath(spark, candidate.targetIdentity)
+  private[streaming] def repairResetIntent(spark: SparkSession, intent: StreamingTableResetIntent): Unit =
+    persistResetCopies(spark, intent, creating = false)
+
+  private[streaming] def resetBinding(intent: StreamingTableResetIntent): String =
+    StreamingTableDefinition.sha256(
+      resetIntentJson(intent.copy(completedDescendantIdentities = Seq.empty, upstreamDropped = false))
     )
-    val existing = paths.map { path =>
-      val fs = path.getFileSystem(spark.sessionState.newHadoopConf())
-      if (!fs.exists(path))
-        StreamingTableErrors.invalid(s"Reset recovery is missing journal copy $path")
-      parseResetIntent(readText(fs, path), path.toString)
+
+  def clearResetIntent(spark: SparkSession, intent: StreamingTableResetIntent): Unit = {
+    val copies = resetCopies(spark, intent)
+    // Leave the identity index until last, including for a relocation whose sibling is at the old path.
+    copies.foreach {
+      case (path, Some(previous)) =>
+        val fs = path.getFileSystem(spark.sessionState.newHadoopConf())
+        if (!readResetCopy(spark, path).contains(previous) || !fs.delete(path, false) || fs.exists(path))
+          StreamingTableErrors.invalid(s"Failed to clear the exact reset journal $path")
+      case (_, None) => ()
     }
-    val merged = existing.foldLeft(candidate)(mergeResetProgress)
-    val bytes  = resetIntentJson(merged).getBytes(StandardCharsets.UTF_8)
-    paths.zip(existing).foreach { case (path, intent) =>
-      if (intent != merged) writeReplacingAtomically(spark, path, bytes)
-    }
-    merged
   }
 
   private def mergeResetProgress(
@@ -1286,58 +1441,139 @@ object StreamingTableMetadata {
       left: StreamingTableResetIntent,
       right: StreamingTableResetIntent
   ): Boolean =
-    left.targetIdentity == right.targetIdentity &&
-      left.targetPath == right.targetPath &&
-      left.oldDeltaTableId == right.oldDeltaTableId &&
-      left.replacementDefinitionHash == right.replacementDefinitionHash &&
-      left.sourcePaths == right.sourcePaths &&
-      left.operationId == right.operationId &&
-      left.rebuildDecision == right.rebuildDecision &&
-      left.descendants == right.descendants
+    left.copy(
+      completedDescendantIdentities = right.completedDescendantIdentities,
+      upstreamDropped = right.upstreamDropped
+    ) == right
 
   private def isResetProgressPredecessor(
       previous: StreamingTableResetIntent,
       updated: StreamingTableResetIntent
   ): Boolean =
     sameResetIdentity(previous, updated) &&
-      previous.completedDescendantIdentities.toSet.subsetOf(updated.completedDescendantIdentities.toSet) &&
+      updated.completedDescendantIdentities.startsWith(previous.completedDescendantIdentities) &&
       (!previous.upstreamDropped || updated.upstreamDropped)
+
+  private[streaming] def validateRebuildDestination(
+      spark: SparkSession,
+      oldPath: String,
+      destination: String,
+      mustBeAbsent: Boolean
+  ): Unit = {
+    checkArchiveRoot(spark, Seq(oldPath, destination), required = true)
+    if (oldPath != destination && pathsOverlap(spark, oldPath, destination))
+      StreamingTableErrors.invalid(s"Rebuild destination '$destination' overlaps the old generation '$oldPath'")
+    if (mustBeAbsent) assertLocationAbsent(spark, destination)
+  }
+
+  // A catalog-free path is reusable by other owners. A missing manifest, a log directory, or a
+  // pristine CREATE with only provisional markers is not permission to archive or delete anything.
+  private[streaming] def requireOwnedResidue(spark: SparkSession, target: StreamingTableTarget): Boolean = {
+    val path = new Path(target.dataPath)
+    val fs   = path.getFileSystem(spark.sessionState.newHadoopConf())
+    def refuse(): Nothing = StreamingTableErrors.invalid(
+      s"Cannot prove the journaled generation of '${target.identity}' at '$path'; refusing to delete or reuse it"
+    )
+    if (!fs.exists(path)) false
+    else {
+      val status = fs.getFileLinkStatus(path)
+      if (status.isSymlink || !status.isDirectory) refuse()
+      val nonEmpty = fs.listStatus(path).nonEmpty
+      if (nonEmpty) {
+        val logDir = new Path(path, "_delta_log")
+        if (
+          target.tableId.trim.isEmpty || target.deltaTableId.trim.isEmpty || !fs.exists(logDir) ||
+          !fs.getFileLinkStatus(logDir).isDirectory
+        ) refuse()
+        DeltaLog.invalidateCache(spark, path)
+        val log  = DeltaLog.forTable(spark, path)
+        val head = log.update()
+        if (
+          head.version < 0L || head.metadata.id != target.deltaTableId ||
+          targetFromLog(spark, target.name, log, requireTableIdMarker = true) != target
+        ) refuse()
+        if (fs.exists(new Path(target.checkpointLocation))) verifyOwned(spark, target, readManifest(spark, target))
+      }
+      nonEmpty
+    }
+  }
+
+  // An unfinished journal entry can outlive its catalog binding, but never owns a reused LOCATION.
+  private def deleteRebuildResidue(spark: SparkSession, target: StreamingTableTarget): Unit = {
+    val path = new Path(target.dataPath)
+    val fs   = path.getFileSystem(spark.sessionState.newHadoopConf())
+    StreamingDropRecovery.requireNoPendingDrop(spark, target.identity)
+    if (catalogTableExists(spark, target.name))
+      StreamingTableErrors.invalid(s"Catalog binding reappeared for ${target.sqlIdentifier}; refusing deletion")
+    val recursive = requireOwnedResidue(spark, target)
+    if (fs.exists(path) && (!fs.delete(path, recursive) || fs.exists(path)))
+      StreamingTableErrors.invalid(s"Failed to finish reset deletion for owned target '$path'")
+    DeltaLog.invalidateCache(spark, path)
+  }
+
+  private[streaming] def originalResetTarget(
+      spark: SparkSession,
+      name: Seq[String],
+      intent: StreamingTableResetIntent
+  ): StreamingTableTarget = {
+    val qualified = qualifiedNameParts(spark, name)
+    val identity  = canonicalIdentity(spark, qualified)
+    if (intent.targetIdentity != identity) StreamingTableErrors.invalid("Reset journal identity changed")
+    val oldId =
+      if (intent.oldTableId.nonEmpty) intent.oldTableId
+      else {
+        // A restored dependency snapshot can predate a v1 ordinary DROP. Its row cannot
+        // substitute for the archived predecessor when recovering the old location.
+        StreamingDependencyCatalog
+          .lookup(spark, identity)
+          .filter(r =>
+            !intent.legacySamePath && !intent.upstreamDropped && r.name == qualified && r.dataPath == intent.targetPath &&
+              r.deltaTableId == intent.oldDeltaTableId && r.tableId.trim.nonEmpty &&
+              intent.rebuildDecision.exists(_.previousFingerprint == r.definitionHash) &&
+              StreamingDependencyCatalog.isCurrent(spark, r)
+          )
+          .map(_.tableId)
+          .getOrElse(StreamingDropRecovery.legacyOriginalId(spark, qualified, intent))
+      }
+    StreamingTableTarget(
+      qualified,
+      identity,
+      quoteMultipart(qualified),
+      intent.targetPath,
+      intent.oldDeltaTableId,
+      oldId
+    )
+  }
 
   def deleteResetOwnedPath(
       spark: SparkSession,
+      target: StreamingTableTarget,
       intent: StreamingTableResetIntent,
       sourcePaths: Seq[String],
       operationId: Option[String] = None
   ): Option[String] = {
-    val target = StreamingTableTarget(
-      name = Seq.empty,
-      identity = intent.targetIdentity,
-      sqlIdentifier = "<reset-recovery>",
-      dataPath = intent.targetPath,
-      deltaTableId = intent.oldDeltaTableId,
-      tableId = ""
+    if (
+      intent.upstreamDropped || catalogTableExists(spark, target.name) ||
+      target != originalResetTarget(spark, target.name, intent) || !pendingResetIntent(spark, target).contains(intent)
     )
+      StreamingTableErrors.invalid(s"Target ${target.sqlIdentifier} or its reset journal changed during recovery")
     assertSafeForDeletion(spark, target, sourcePaths)
+    requireOwnedResidue(spark, target)
     val archived = archiveCheckpoint(
       spark,
       target,
       archiveContext(intent, "reset-recovery", causedBy = None)
         .copy(operationId = operationId.getOrElse(intent.operationId))
     )
-    val path = new Path(intent.targetPath)
-    val fs   = path.getFileSystem(spark.sessionState.newHadoopConf())
-    if (fs.exists(path) && !fs.delete(path, true))
-      StreamingTableErrors.invalid(s"Failed to finish reset deletion for owned target '${intent.targetPath}'")
-    if (fs.exists(path))
-      StreamingTableErrors.invalid(s"Owned reset target '${intent.targetPath}' still exists after deletion")
+    deleteRebuildResidue(spark, target)
     archived
   }
 
-  def deleteCascadeOwnedPath(
+  private[streaming] def verifyResetChild(
       spark: SparkSession,
-      target: StreamingTableCascadeTarget,
-      context: StreamingArchiveContext
-  ): Option[String] = {
+      target: StreamingTableCascadeTarget
+  ): (StreamingTableTarget, Boolean) = {
+    StreamingDropRecovery.requireNoPendingDrop(spark, target.identity)
     val owned = StreamingTableTarget(
       name = target.name,
       identity = target.identity,
@@ -1347,13 +1583,39 @@ object StreamingTableMetadata {
       tableId = target.tableId
     )
     assertSafeForDeletion(spark, owned, target.sourcePaths)
+    val registered = catalogTableExists(spark, target.name)
+    if (registered) {
+      if (registeredTarget(spark, target.name) != owned)
+        StreamingTableErrors.invalid(s"Downstream target ${owned.sqlIdentifier} changed during cascade cleanup")
+    } else verifyUnlinkedData(spark, owned)
+    owned -> registered
+  }
+
+  private[streaming] def verifyUnlinkedData(spark: SparkSession, target: StreamingTableTarget): Boolean = {
+    val path = new Path(target.dataPath)
+    val fs   = path.getFileSystem(spark.sessionState.newHadoopConf())
+    if (!fs.exists(path)) return false
+    DeltaLog.invalidateCache(spark, path)
+    if (
+      fs.getFileLinkStatus(path).isSymlink || !fs.exists(new Path(path, "_delta_log")) ||
+      targetFromLog(spark, target.name, DeltaLog.forTable(spark, path), requireTableIdMarker = true) != target
+    )
+      StreamingTableErrors.invalid(
+        s"Residual streaming target ${target.sqlIdentifier} changed generation; refusing deletion"
+      )
+    true
+  }
+
+  def deleteCascadeOwnedPath(
+      spark: SparkSession,
+      target: StreamingTableCascadeTarget,
+      context: StreamingArchiveContext
+  ): Option[String] = {
+    val (owned, registered) = verifyResetChild(spark, target)
+    if (registered)
+      StreamingTableErrors.invalid(s"Target ${owned.sqlIdentifier} reappeared during reset cleanup")
     val archived = archiveCheckpoint(spark, owned, context)
-    val path     = new Path(target.dataPath)
-    val fs       = path.getFileSystem(spark.sessionState.newHadoopConf())
-    if (fs.exists(path) && !fs.delete(path, true))
-      StreamingTableErrors.invalid(s"Failed to finish cascade deletion for owned target '${target.dataPath}'")
-    if (fs.exists(path))
-      StreamingTableErrors.invalid(s"Owned cascade target '${target.dataPath}' still exists after deletion")
+    deleteRebuildResidue(spark, owned)
     archived
   }
 
@@ -1367,12 +1629,112 @@ object StreamingTableMetadata {
     val root = fs.makeQualified(path)
     if (isUnsafeTargetRoot(spark, root))
       StreamingTableErrors.invalid(s"Refusing to delete unsafe target root '${target.dataPath}'")
+    checkArchiveRoot(spark, Seq(target.dataPath), required = true)
     sourcePaths.foreach { source =>
       if (pathsOverlap(spark, source, target.dataPath))
         StreamingTableErrors.invalid(
           s"Refusing to delete target '${target.dataPath}' because it overlaps source '$source'"
         )
     }
+  }
+
+  // Unlike checkpoints, MV generation proofs need no move. Keep them outside both the data
+  // being dropped and the state tree that a restore replaces.
+  private def materializedDropDirectory(spark: SparkSession): String =
+    new Path(LakehouseRoots.workRoot(spark), "_openivm-materialized-drops-v1").toString
+
+  private[streaming] def materializedArchiveRoot(spark: SparkSession): String =
+    normalizePath(spark, FeatureGate.streamingCheckpointArchiveUri(spark).getOrElse(materializedDropDirectory(spark)))
+
+  private[streaming] def materializedProofCleanup(spark: SparkSession, staged: Seq[String]): Option[() => Unit] = {
+    if (staged.isEmpty || FeatureGate.streamingCheckpointArchiveUri(spark).nonEmpty) return None
+    val root = normalizePath(spark, materializedDropDirectory(spark))
+    val fs   = new Path(root).getFileSystem(spark.sessionState.newHadoopConf())
+    // Bind the receipt before unlinking. Publication can finish after the same names have been reused.
+    val proofs = staged.distinct.map { dir =>
+      val file = new Path(dir, ArchiveEventFile)
+      if (!pathIsWithin(root, normalizePath(spark, file)) || !fs.getFileLinkStatus(file).isFile)
+        StreamingTableErrors.invalid(s"Invalid materialized DROP proof at '$file'")
+      file -> StreamingTableDefinition.sha256(readText(fs, file))
+    }
+    Some(() =>
+      proofs.foreach { case (file, digest) =>
+        if (fs.exists(file)) {
+          if (!fs.getFileLinkStatus(file).isFile || StreamingTableDefinition.sha256(readText(fs, file)) != digest)
+            StreamingTableErrors.invalid(s"Materialized DROP proof changed at '$file'")
+          if (!fs.delete(file, false) && fs.exists(file))
+            StreamingTableErrors.invalid(s"Failed to remove materialized DROP proof '$file'")
+        }
+        val dir = file.getParent
+        if (fs.exists(dir) && fs.listStatus(dir).isEmpty && !fs.delete(dir, false) && fs.exists(dir))
+          StreamingTableErrors.invalid(s"Failed to remove empty materialized DROP proof directory '$dir'")
+      }
+    )
+  }
+
+  private[streaming] def checkArchiveRoot(spark: SparkSession, paths: Seq[String], required: Boolean): Unit = {
+    val archive = FeatureGate.streamingCheckpointArchiveUri(spark)
+    if (required && archive.isEmpty)
+      StreamingTableErrors.invalid(s"${FeatureGate.StreamingCheckpointArchiveUriKey} is not configured")
+    paths.foreach { data =>
+      archive.foreach { root =>
+        if (pathsOverlap(spark, data, root))
+          StreamingTableErrors.invalid(
+            s"${FeatureGate.StreamingCheckpointArchiveUriKey} '$root' overlaps managed target '$data'"
+          )
+      }
+      if (pathsOverlap(spark, data, materializedDropDirectory(spark)))
+        StreamingTableErrors.invalid(s"Managed target '$data' overlaps the materialized DROP proof directory")
+      if (pathsOverlap(spark, data, new Path(LakehouseRoots.workRoot(spark), ResetIndexDirectory).toString))
+        StreamingTableErrors.invalid(s"Managed target '$data' overlaps the streaming reset index")
+      if (pathsOverlap(spark, data, StreamingDropRecovery.directory(spark).toString))
+        StreamingTableErrors.invalid(s"Managed target '$data' overlaps the streaming DROP receipt directory")
+    }
+  }
+
+  private[streaming] def checkArchiveDestination(
+      spark: SparkSession,
+      destination: String,
+      deletionPaths: Seq[String]
+  ): Unit = {
+    val protectedPaths = deletionPaths ++ Seq(
+      new Path(FeatureGate.stateWarehouse(spark), OpenIvmDirectory).toString,
+      StreamingDropRecovery.directory(spark).toString,
+      new Path(LakehouseRoots.workRoot(spark), ResetIndexDirectory).toString
+    )
+    val label = FeatureGate
+      .streamingCheckpointArchiveUri(spark)
+      .fold("Materialized DROP proof")(_ => FeatureGate.StreamingCheckpointArchiveUriKey)
+    protectedPaths.foreach { path =>
+      if (pathsOverlap(spark, destination, path))
+        StreamingTableErrors.invalid(
+          s"$label archive destination '$destination' overlaps managed or recovery path '$path'"
+        )
+    }
+    val dir = new Path(destination)
+    val fs  = dir.getFileSystem(spark.sessionState.newHadoopConf())
+    if (fs.exists(dir) && !fs.getFileStatus(dir).isDirectory)
+      StreamingTableErrors.invalid(s"$label archive destination '$destination' is not a directory")
+  }
+
+  private[streaming] def unlink(spark: SparkSession, target: StreamingTableTarget): Unit = {
+    if (registeredTarget(spark, target.name) != target)
+      StreamingTableErrors.invalid(s"Target ${target.sqlIdentifier} changed before catalog removal")
+    spark.sql(s"DROP TABLE ${target.sqlIdentifier}").collect()
+    if (catalogTableExists(spark, target.name))
+      StreamingTableErrors.invalid(
+        s"Catalog still reports ${target.sqlIdentifier} after DROP TABLE; refusing filesystem deletion"
+      )
+  }
+
+  private[streaming] def registeredTarget(spark: SparkSession, name: Seq[String]): StreamingTableTarget = {
+    val ident = quoteMultipart(qualifiedNameParts(spark, name))
+    val log = DeltaTableVersion
+      .registeredDeltaLogOption(spark, ident)
+      .getOrElse(
+        StreamingTableErrors.invalid(s"Target $ident is not a registered Delta table; refusing deletion")
+      )
+    targetFromLog(spark, name, log, requireTableIdMarker = true)
   }
 
   def dropOwnedCatalogAndData(
@@ -1382,27 +1744,22 @@ object StreamingTableMetadata {
       archiveContext: StreamingArchiveContext
   ): Option[String] = {
     assertSafeForDeletion(spark, target, sourcePaths)
+    if (registeredTarget(spark, target.name) != target)
+      StreamingTableErrors.invalid(s"Target ${target.sqlIdentifier} changed before rebuild archival")
     StreamingDependencyWitness.beforeStreamingDeletion(spark, target)
-    val archived = archiveCheckpoint(spark, target, archiveContext)
-    spark.sql(s"DROP TABLE ${target.sqlIdentifier}").collect()
-    if (catalogTableExists(spark, target.name))
-      StreamingTableErrors.invalid(
-        s"Catalog still reports ${target.sqlIdentifier} after DROP TABLE; refusing filesystem deletion"
-      )
-    val path = new Path(target.dataPath)
-    val fs   = path.getFileSystem(spark.sessionState.newHadoopConf())
-    if (fs.exists(path) && !fs.delete(path, true))
-      StreamingTableErrors.invalid(s"Failed to delete owned streaming-table target '${target.dataPath}'")
-    if (fs.exists(path))
-      StreamingTableErrors.invalid(s"Target '${target.dataPath}' still exists after deletion")
+    val archived = StreamingDropRecovery.archiveForRebuild(spark, target, archiveContext)
+    unlink(spark, target)
+    deleteRebuildResidue(spark, target)
     archived
   }
 
   def archiveCheckpoint(
       spark: SparkSession,
       target: StreamingTableTarget,
-      context: StreamingArchiveContext
+      context: StreamingArchiveContext,
+      dropReceipt: Option[String] = None
   ): Option[String] = {
+    checkArchiveRoot(spark, Seq(target.dataPath), required = true)
     val checkpoint = new Path(target.checkpointLocation)
     val archiveRoot = FeatureGate
       .streamingCheckpointArchiveUri(spark)
@@ -1416,6 +1773,7 @@ object StreamingTableMetadata {
     if (!fs.exists(checkpoint)) None
     else {
       val tableArchive = archivePath(spark, target, archiveRoot)
+      checkArchiveDestination(spark, tableArchive.toString, Seq(target.dataPath))
       if (!fs.exists(tableArchive) && !fs.mkdirs(tableArchive))
         StreamingTableErrors.invalid(
           s"Failed to create checkpoint archive directory '$tableArchive' for ${target.sqlIdentifier}"
@@ -1436,13 +1794,24 @@ object StreamingTableMetadata {
         context = context,
         archivedAt = archivedAt
       )
+      dropReceipt.foreach(event.put("dropReceipt", _))
       val eventPath = new Path(checkpoint, ArchiveEventFile)
-      if (!fs.exists(eventPath))
-        writeNewAtomically(
-          fs,
-          eventPath,
-          Mapper.writerWithDefaultPrettyPrinter().writeValueAsBytes(event)
-        )
+      val bytes     = Mapper.writerWithDefaultPrettyPrinter().writeValueAsBytes(event)
+      // A failed rename can leave an event in the live checkpoint. Its timestamp must name
+      // the destination actually used, not the failed attempt's proposed destination.
+      if (!fs.exists(eventPath)) writeNewAtomically(fs, eventPath, bytes)
+      else
+        dropReceipt.foreach { binding =>
+          StreamingDropRecovery.verifyLiveEvent(
+            spark,
+            target,
+            binding,
+            context.action,
+            context.rootTarget,
+            context.causedBy
+          )
+          writeReplacingAtomically(spark, eventPath, bytes)
+        }
       if (!fs.rename(checkpoint, archivedCheckpoint))
         StreamingTableErrors.invalid(
           s"Failed to archive checkpoint '${target.checkpointLocation}' to '$archivedCheckpoint'"
@@ -1458,18 +1827,21 @@ object StreamingTableMetadata {
   def archiveMaterializedTarget(
       spark: SparkSession,
       target: StreamingTableCascadeTarget,
-      context: StreamingArchiveContext
+      context: StreamingArchiveContext,
+      dropParent: Option[StreamingTableCascadeTarget] = None,
+      dropParents: Seq[StreamingTableCascadeTarget] = Seq.empty,
+      rootDrop: Boolean = false,
+      descendants: Seq[StreamingTableCascadeTarget] = Seq.empty
   ): String = {
-    val archiveRoot = FeatureGate
-      .streamingCheckpointArchiveUri(spark)
-      .getOrElse(
-        StreamingTableErrors.invalid(
-          s"Cannot archive the materialized view '${target.name.mkString(".")}': " +
-            s"${FeatureGate.StreamingCheckpointArchiveUriKey} is not configured"
-        )
-      )
-    val tableArchive = archivePath(spark, target.name, target.identity, archiveRoot)
-    val fs           = tableArchive.getFileSystem(spark.sessionState.newHadoopConf())
+    checkArchiveRoot(spark, Seq(target.dataPath), required = false)
+    val parents = (dropParent.toSeq ++ dropParents).groupBy(_.identity).values.map(_.head).toSeq.sortBy(_.identity)
+    val previous =
+      if (rootDrop) StreamingDropRecovery.materializedRootArchive(spark, target)
+      else StreamingDropRecovery.materializedArchive(spark, target, parents)
+    previous.foreach(path => return path.toString)
+    val tableArchive = archivePath(spark, target.name, target.identity, materializedArchiveRoot(spark))
+    checkArchiveDestination(spark, tableArchive.toString, Seq(target.dataPath))
+    val fs = tableArchive.getFileSystem(spark.sessionState.newHadoopConf())
     if (!fs.exists(tableArchive) && !fs.mkdirs(tableArchive))
       StreamingTableErrors.invalid(
         s"Failed to create materialized-view archive directory '$tableArchive'"
@@ -1484,6 +1856,10 @@ object StreamingTableMetadata {
       StreamingTableErrors.invalid(
         s"Failed to create materialized-view archive '$archivedTarget'"
       )
+    val primaryParent = if (rootDrop) None else dropParent.orElse(parents.headOption)
+    val eventContext =
+      if (rootDrop) context.copy(causedBy = None)
+      else primaryParent.fold(context)(parent => context.copy(causedBy = Some(parent.identity)))
     val event = archiveEvent(
       format = "openivm-materialized-view-archive",
       targetKind = "materialized",
@@ -1491,9 +1867,29 @@ object StreamingTableMetadata {
       dataPath = target.dataPath,
       deltaTableId = target.deltaTableId,
       tableId = target.tableId,
-      context = context,
+      context = eventContext,
       archivedAt = archivedAt
     )
+    primaryParent.foreach(p => event.put("parentGeneration", StreamingDropRecovery.generation(p)))
+    if (rootDrop && FeatureGate.streamingCheckpointArchiveUri(spark).isEmpty) {
+      // A retry may see a smaller graph. Record only enough to find this operation's
+      // stale proofs, never to add a target to the live DROP plan.
+      val members = event.putArray("dependentProofs")
+      descendants.foreach { t =>
+        val entry = members.addObject()
+        val name  = entry.putArray("name")
+        qualifiedNameParts(spark, t.name).foreach(part => name.add(part))
+        entry.set[JsonNode]("target", archiveTarget(t.kind, t.identity, t.dataPath, t.deltaTableId, t.tableId))
+      }
+    }
+    if (parents.nonEmpty) {
+      val entries = event.putArray("parentGenerations")
+      parents.foreach { parent =>
+        val entry = entries.addObject()
+        entry.put("identity", parent.identity)
+        entry.put("generation", StreamingDropRecovery.generation(parent))
+      }
+    }
     val eventPath = new Path(archivedTarget, ArchiveEventFile)
     try {
       writeNewAtomically(
@@ -1539,6 +1935,27 @@ object StreamingTableMetadata {
     }
   }
 
+  private[streaming] def matchesRebuildEvent(
+      event: JsonNode,
+      target: StreamingTableTarget,
+      context: StreamingArchiveContext
+  ): Boolean = {
+    val id   = event.path("eventId")
+    val time = event.path("archivedAtUtcEpochMillis")
+    id.isTextual && id.asText().trim.nonEmpty && time.isIntegralNumber && time.canConvertToLong &&
+    time.asLong() > 0L && event == archiveEvent(
+      "openivm-streaming-checkpoint-archive",
+      "streaming",
+      target.identity,
+      target.dataPath,
+      target.deltaTableId,
+      target.tableId,
+      context,
+      time.asLong(),
+      id.asText()
+    )
+  }
+
   private def archiveEvent(
       format: String,
       targetKind: String,
@@ -1547,32 +1964,44 @@ object StreamingTableMetadata {
       deltaTableId: String,
       tableId: String,
       context: StreamingArchiveContext,
-      archivedAt: Long
+      archivedAt: Long,
+      eventId: String = UUID.randomUUID().toString
   ): ObjectNode = {
     val event = Mapper.createObjectNode()
     event.put("format", format)
     event.put("formatVersion", 1)
-    event.put("eventId", UUID.randomUUID().toString)
+    event.put("eventId", eventId)
     event.put("action", context.action)
     event.put("operationId", context.operationId)
     event.put("rootTarget", context.rootTarget)
     context.causedBy.foreach(event.put("causedBy", _))
     event.put("archivedAtUtcEpochMillis", archivedAt)
-    val targetNode = event.putObject("target")
+    event.set[JsonNode]("target", archiveTarget(targetKind, identity, dataPath, deltaTableId, tableId))
+    context.rebuildDecision.foreach(decision => writeRebuildDecision(event.putObject("decision"), decision))
+    event
+  }
+
+  private[streaming] def archiveTarget(
+      targetKind: String,
+      identity: String,
+      dataPath: String,
+      deltaTableId: String,
+      tableId: String
+  ): ObjectNode = {
+    val targetNode = Mapper.createObjectNode()
     targetNode.put("kind", targetKind)
     targetNode.put("identity", identity)
     targetNode.put("path", dataPath)
     targetNode.put("deltaTableId", deltaTableId)
     targetNode.put("tableId", tableId)
-    context.rebuildDecision.foreach(decision => writeRebuildDecision(event.putObject("decision"), decision))
-    event
+    targetNode
   }
 
   private def archivePathSegment(value: String): String = {
     val sanitized = value.map { char =>
       if (char.isLetterOrDigit || char == '.' || char == '-' || char == '_') char else '_'
     }
-    if (sanitized.nonEmpty && sanitized == value) sanitized
+    if (sanitized.nonEmpty && sanitized == value && value != "." && value != "..") sanitized
     else s"${sanitized.take(80)}-${StreamingTableDefinition.sha256(value).take(12)}"
   }
 
@@ -1589,7 +2018,7 @@ object StreamingTableMetadata {
       rebuildDecision = intent.rebuildDecision
     )
 
-  private def targetFromLog(
+  private[streaming] def targetFromLog(
       spark: SparkSession,
       name: Seq[String],
       log: DeltaLog,
@@ -1613,6 +2042,7 @@ object StreamingTableMetadata {
       )
     val tableId = configuration
       .get(TableIdMarkerKey)
+      .filter(_.trim.nonEmpty)
       .getOrElse(
         if (requireTableIdMarker)
           StreamingTableErrors.invalid(
@@ -1684,8 +2114,14 @@ object StreamingTableMetadata {
         Option(secondUri.getAuthority).map(_.toLowerCase(Locale.ROOT))
     def contains(parent: String, child: String): Boolean =
       child == parent || child.startsWith(parent.stripSuffix("/") + "/")
-    sameFs &&
-    (contains(firstUri.getPath, secondUri.getPath) || contains(secondUri.getPath, firstUri.getPath))
+    sameFs && (
+      contains(firstUri.getPath, secondUri.getPath) || contains(secondUri.getPath, firstUri.getPath) ||
+        (firstUri.getScheme.equalsIgnoreCase("file") && {
+          val a = java.nio.file.Paths.get(firstUri).toFile.getCanonicalFile.toPath
+          val b = java.nio.file.Paths.get(secondUri).toFile.getCanonicalFile.toPath
+          a.startsWith(b) || b.startsWith(a)
+        })
+    )
   }
 
   private def pathIsWithin(parent: String, child: String): Boolean = {
@@ -1735,6 +2171,8 @@ object StreamingTableMetadata {
     val paths = definition.putArray("sourcePaths")
     manifest.sourcePaths.sorted.foreach(path => paths.add(path))
     manifest.inputScopeDigest.foreach(digest => definition.put("inputScopeDigest", digest))
+    manifest.inputReadScopeDigest.foreach(digest => definition.put("inputReadScopeDigest", digest))
+    manifest.readSignature.foreach(signature => definition.set[JsonNode]("readSignature", Mapper.readTree(signature)))
     if (manifest.lookupVersions.nonEmpty) {
       val versions = definition.putObject("lookupVersions")
       manifest.lookupVersions.toSeq.sortBy(_._1).foreach { case (key, version) => versions.put(key, version) }
@@ -1743,7 +2181,7 @@ object StreamingTableMetadata {
     Mapper.writeValueAsString(root)
   }
 
-  private def parseManifest(json: String, targetName: String): StreamingTableManifest =
+  private[streaming] def parseManifest(json: String, targetName: String): StreamingTableManifest =
     try {
       val root = Mapper.readTree(json)
       if (!Option(root.get("format")).exists(_.asText() == "openivm-streaming-table"))
@@ -1799,11 +2237,12 @@ object StreamingTableMetadata {
             .toMap
         }
         .getOrElse(Map.empty[String, Long])
-      val inputScopeDigest = Option(definition.get("inputScopeDigest")).map { value =>
+      def scopeDigest(field: String): Option[String] = Option(definition.get(field)).map { value =>
         if (!value.isTextual || !value.asText().matches("[0-9a-f]{64}"))
           StreamingTableErrors.invalid(s"Invalid input scope digest for $targetName")
         value.asText()
       }
+      val inputScopeDigest = scopeDigest("inputScopeDigest")
       StreamingTableManifest(
         formatVersion,
         target,
@@ -1814,7 +2253,9 @@ object StreamingTableMetadata {
         operationalHash,
         sourcePaths,
         lookupVersions,
-        inputScopeDigest
+        inputScopeDigest,
+        Option(definition.get("readSignature")).filter(_.isObject).map(_.toString),
+        scopeDigest("inputReadScopeDigest")
       )
     } catch {
       case error: org.apache.spark.sql.AnalysisException => throw error
@@ -1889,6 +2330,8 @@ object StreamingTableMetadata {
     val completed = root.putArray("completedDescendantIdentities")
     intent.completedDescendantIdentities.foreach(completed.add)
     root.put("upstreamDropped", intent.upstreamDropped)
+    intent.replacementPath.foreach(root.put("replacementPath", _))
+    intent.replacementTableId.foreach(root.put("replacementTableId", _))
     Mapper.writeValueAsString(root)
   }
 
@@ -1967,11 +2410,28 @@ object StreamingTableMetadata {
         .collectFirst { case (identity, entries) if entries.size > 1 => identity }
         .foreach(identity => StreamingTableErrors.invalid(s"Reset journal contains duplicate descendant '$identity'"))
       val descendantIdentities = descendants.map(_.identity).toSet
-      if (!completed.toSet.subsetOf(descendantIdentities))
+      if (
+        completed != descendants.take(completed.size).map(_.identity) ||
+        descendantIdentities.contains(requiredText(root, "targetIdentity", targetName))
+      )
         StreamingTableErrors.invalid(
           s"Reset journal completed descendants do not belong to the planned closure for $targetName"
         )
-      val upstreamDropped = Option(root.get("upstreamDropped")).exists(_.asBoolean(false))
+      def optionalText(field: String): Option[String] =
+        Option(root.get(field)).map(_ => requiredText(root, field, targetName))
+      val oldId = optionalText("oldTableId")
+      val newId = optionalText("replacementTableId")
+      // A base-layer journal records only the old table ID; it reserves no replacement.
+      if (
+        (newId.isDefined && oldId.isEmpty) || (newId.isEmpty && root.has("replacementPath")) ||
+        oldId.exists(id => id.trim.isEmpty || newId.contains(id)) ||
+        newId.exists(_.trim.isEmpty)
+      )
+        StreamingTableErrors.invalid(s"Reset journal has invalid generation identities for $targetName")
+      val upstreamDropped = Option(root.get("upstreamDropped")).exists { node =>
+        if (!node.isBoolean) StreamingTableErrors.invalid(s"Invalid reset progress for $targetName")
+        node.asBoolean()
+      }
       if (upstreamDropped && completed.toSet != descendantIdentities)
         StreamingTableErrors.invalid(
           s"Reset journal marks the upstream dropped before every descendant completed for $targetName"
@@ -1980,7 +2440,7 @@ object StreamingTableMetadata {
         targetIdentity = requiredText(root, "targetIdentity", targetName),
         targetPath = requiredText(root, "targetPath", targetName),
         oldDeltaTableId = requiredText(root, "oldDeltaTableId", targetName),
-        oldTableId = Option(root.get("oldTableId")).filter(_.isTextual).map(_.asText()).getOrElse(""),
+        oldTableId = oldId.getOrElse(""),
         replacementDefinitionHash = requiredText(root, "replacementDefinitionHash", targetName),
         sourcePaths = sourcePaths
           .elements()
@@ -1993,11 +2453,13 @@ object StreamingTableMetadata {
           }
           .distinct
           .sorted,
-        operationId = Option(root.get("operationId")).filter(_.isTextual).map(_.asText()).getOrElse(""),
+        operationId = optionalText("operationId").getOrElse(""),
         rebuildDecision = Option(root.get("rebuildDecision")).map(parseRebuildDecision(_, targetName)),
         descendants = descendants,
         completedDescendantIdentities = completed.distinct,
-        upstreamDropped = upstreamDropped
+        upstreamDropped = upstreamDropped,
+        replacementPath = optionalText("replacementPath"),
+        replacementTableId = newId
       )
     } catch {
       case error: org.apache.spark.sql.AnalysisException => throw error

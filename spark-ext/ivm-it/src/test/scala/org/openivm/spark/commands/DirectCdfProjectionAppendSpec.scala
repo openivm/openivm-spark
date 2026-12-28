@@ -1,13 +1,20 @@
 package org.openivm.spark.commands
 
+import java.io.File
+
+import org.apache.hadoop.fs.Path
+import org.openivm.spark.common.RefreshProfileCatalog
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
+
+import scala.util.Try
 
 class DirectCdfProjectionAppendSpec extends IvmParitySpecBase("direct-cdf-projection-append") with CdfMode {
   override protected def extraSparkConf: Map[String, String] = Map(
     "spark.openivm.profile.refresh"         -> "true",
     AppendOnlyProjection.EnabledKey         -> "true",
     AppendOnlyProjection.CdfUnionEnabledKey -> "true",
-    LeftJoinAffectedKeys.EnabledKey         -> "true"
+    LeftJoinAffectedKeys.EnabledKey         -> "true",
+    SourceRebinding.logStore
   )
   it("appends bounded inserts to a public backing projection without compiling or duplicating consumed rows") {
     val source = "projection_src"
@@ -65,6 +72,29 @@ class DirectCdfProjectionAppendSpec extends IvmParitySpecBase("direct-cdf-projec
       row.getAs[String]("view_name").endsWith(target) &&
       row.getAs[String]("step_name") == "direct_cdf_projection_append"
     } shouldBe 1
+  }
+
+  it("appends at the collected cut despite a synthetic write to the lookup backing table") {
+    val policy = "REFRESH POLICY INCREMENTAL STRICT"
+    sql("CREATE TABLE lookup_cut_facts (id INT, k INT) USING DELTA")
+    sql("CREATE TABLE lookup_cut_source (k INT, label STRING) USING DELTA")
+    sql("INSERT INTO lookup_cut_facts VALUES (1, 1)")
+    sql("INSERT INTO lookup_cut_source VALUES (1, 'a')")
+    sql(s"CREATE MATERIALIZED VIEW lookup_cut_dim $policy AS SELECT * FROM lookup_cut_source")
+    val query = "SELECT f.id, d.label FROM lookup_cut_facts f JOIN lookup_cut_dim d ON f.k = d.k"
+    val mv    = "lookup_cut_mv"
+    sql(s"CREATE MATERIALIZED VIEW $mv $policy AS $query")
+    val path          = mvDataLocation("lookup_cut_dim")
+    val lookupVersion = mvDataVersion("lookup_cut_dim")
+    sql("INSERT INTO lookup_cut_facts VALUES (2, 2)")
+    CommandConcurrencyInjection.withAfterRefreshCollect {
+      sql(s"INSERT INTO delta.`$path` VALUES (2, 'b')").collect()
+    }(refreshMv(mv))
+    mvDataVersion("lookup_cut_dim") should be > lookupVersion
+    RefreshProfileCatalog.scanAll(spark).filter(_.viewName.endsWith(mv)).map(_.stepName) should contain(
+      "direct_cdf_projection_append"
+    )
+    assertMvCorrect(mv, "SELECT 1 AS id, 'a' AS label")
   }
 
   it("appends changed UNION ALL arms once and retains lookup and retraction repairs") {
@@ -128,4 +158,57 @@ class DirectCdfProjectionAppendSpec extends IvmParitySpecBase("direct-cdf-projec
     checkedSteps should not contain "cdf_commit_classify"
   }
 
+  private def rebound(prefix: String): (String, String, String) = {
+    val Seq(home, alt) = Seq("home", "alt").map { side =>
+      val path = new File(warehouseDir, s"${prefix}_$side").getAbsolutePath
+      sql(s"CREATE TABLE delta.`$path` (id BIGINT, g STRING) USING DELTA")
+      sql(s"INSERT INTO delta.`$path` VALUES (0, 'seed')")
+      path
+    }
+    spark.sql(s"CREATE TABLE ${prefix}_src USING DELTA LOCATION '$home'")
+    (home, alt, s"${prefix}_src")
+  }
+
+  private def refusesRepointedAppend(mv: String, query: String, source: String, home: String, alt: String)(
+      step: String
+  ): Unit = {
+    sql(s"INSERT INTO delta.`$home` VALUES (1, 'home')")
+    sql(s"INSERT INTO delta.`$alt` VALUES (1, 'alt')")
+    val version = mvDataVersion(mv)
+    val attempt = Try(
+      CommandConcurrencyInjection.withAfterRefreshCollect(
+        SourceRebinding.onNextListing(home)(SourceRebinding.repoint(spark, source, new Path(alt).toUri))
+      )(refreshMv(mv))
+    )
+    val attempted = mvDataVersion(mv)
+    sql(s"SELECT g FROM $mv").collect().map(_.getString(0)) should not contain "alt"
+    SourceRebinding.disarm() shouldBe true
+    SourceRebinding.repoint(spark, source, new Path(home).toUri)
+    refreshMv(mv)
+    assertMvCorrect(mv, query)
+    attempt.failed.map(_.getMessage).getOrElse("") should include("changed physical identity after collection")
+    attempted shouldBe version
+    val steps = sql("SHOW OPENIVM REFRESH PROFILE")
+      .collect()
+      .filter(_.getAs[String]("view_name").endsWith(mv))
+      .map(_.getAs[String]("step_name"))
+    steps should contain(step)
+    steps should not contain "generate_refresh_sql.compile"
+  }
+
+  it("refuses a direct append whose source name moves to another table after the identity check") {
+    val (home, alt, source) = rebound("direct_bind")
+    val query               = s"SELECT id, g FROM $source"
+    sql(s"CREATE MATERIALIZED VIEW direct_bind_mv REFRESH POLICY INCREMENTAL STRICT AS $query")
+    refusesRepointedAppend("direct_bind_mv", query, source, home, alt)("direct_cdf_projection_append")
+  }
+
+  it("refuses a UNION append whose changed source moves to another table after the identity check") {
+    val (home, alt, source) = rebound("union_bind")
+    sql("CREATE TABLE union_bind_quiet (id BIGINT, g STRING) USING DELTA")
+    sql("INSERT INTO union_bind_quiet VALUES (2, 'quiet')")
+    val query = s"SELECT id, g FROM $source UNION ALL SELECT id, g FROM union_bind_quiet"
+    sql(s"CREATE MATERIALIZED VIEW union_bind_mv REFRESH POLICY INCREMENTAL STRICT AS $query")
+    refusesRepointedAppend("union_bind_mv", query, source, home, alt)("direct_cdf_union_append")
+  }
 }

@@ -75,7 +75,7 @@ abstract class SparkExpressionCompositionScenarios extends IvmParitySpecBase("ex
       sql(s"CREATE TABLE $source (id INT, group_id INT, predicate BOOLEAN) USING DELTA")
       sql(s"INSERT INTO $source VALUES (1, 1, TRUE), (2, 1, NULL), (3, 1, FALSE), (4, 2, NULL)")
       val grouped = s"SELECT group_id, COUNT_IF(predicate) AS n FROM $source GROUP BY group_id"
-      val windowed = s"""SELECT id, group_id, COUNT_IF(predicate) OVER (PARTITION BY group_id ORDER BY id
+      val windowed = s"""SELECT id, group_id, COUNT_IF(predicate) OVER (PARTITION BY group_id ORDER BY id, predicate
         | ROWS BETWEEN 1 PRECEDING AND 1 PRECEDING) AS n FROM $source""".stripMargin
       val views = Seq(
         ("expr_comp_count_if_grouped", grouped, RefreshTypeCode.AggregateGroup),

@@ -4,7 +4,7 @@ import org.scalatest.funspec.AnyFunSpec
 import org.scalatest.matchers.should.Matchers
 
 import java.io.File
-import java.nio.file.Paths
+import java.nio.file.{Files, Paths}
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.{CountDownLatch, TimeUnit}
@@ -84,6 +84,43 @@ class OpenIvmRocksDBSpec extends AnyFunSpec with Matchers {
     catch {
       case _: Throwable => ()
     }
+
+  it("reseals a restored dependency store after a rollback wrote legacy commits past its head") {
+    val root   = newDbDir("rollback").getAbsoluteFile
+    val store  = "streaming/dependencies/rocksdb"
+    val path   = root.toPath.resolve(store)
+    val key    = RocksDBCodec.utf8("dependency")
+    def open() = new OpenIvmRocksDB(path.toString, OpenIvmRocksDBConf.default, Seq("meta"))
+    // A standalone writer leaves the state-sync head untouched. Give its commits the released transaction format.
+    def legacy(version: Int): Unit = {
+      val db = open()
+      try db.withBatch(batch => db.put(batch, "meta", key, RocksDBCodec.utf8(version.toString)))
+      finally db.close()
+      val file = path.resolve(s"openivm-manifests/MANIFEST-$version")
+      val json = Files.readString(file).replaceFirst(""""txnId":"[^"]+"""", s""""txnId":"1-$version"""")
+      Files.writeString(file, json)
+    }
+    try {
+      legacy(1)
+      OpenIvmRocksDB.sealRestoredStore(root.toPath, store, Some("upgrade"))
+      (2 to 10).foreach(legacy)
+      val middle = path.resolve("openivm-manifests/MANIFEST-5")
+      val saved  = Files.readString(middle)
+      Files.delete(middle)
+      intercept[java.io.IOException](OpenIvmRocksDB.sealRestoredStore(root.toPath, store, Some("gap")))
+      Files.writeString(middle, saved.replace("1-5", UUID.randomUUID().toString))
+      intercept[java.io.IOException](OpenIvmRocksDB.sealRestoredStore(root.toPath, store, Some("mixed")))
+      Files.writeString(middle, saved)
+      OpenIvmRocksDB.sealRestoredStore(root.toPath, store, Some("rollback"))
+      OpenIvmRocksDB.sealRestoredStore(root.toPath, store, Some("rollback"))
+      val restored = open()
+      try {
+        restored.get("meta", key).map(RocksDBCodec.fromUtf8) shouldBe Some("10")
+        val head = restored.get(OpenIvmRocksDB.InternalTxnColumnFamilyName, RocksDBCodec.utf8("state-sync-head")).get
+        RocksDBCodec.splitComposite(head).map(RocksDBCodec.fromUtf8) shouldBe Seq("10", "1-10", store, "rollback")
+      } finally restored.close()
+    } finally deleteRecursively(root)
+  }
 
   private def runCrashWriter(dir: File, walEnabled: Boolean): Unit = {
     val javaHome  = Paths.get(System.getProperty("java.home"), "bin", "java").toString
@@ -257,6 +294,36 @@ class OpenIvmRocksDBSpec extends AnyFunSpec with Matchers {
         closeQuietly(db)
         deleteRecursively(dir)
       }
+    }
+
+    it("keeps an open store with one commit to the disk its files fill") {
+      val dir = newDbDir("near-empty-disk")
+      val db  = new OpenIvmRocksDB(dir.getAbsolutePath, OpenIvmRocksDBConf.default, Seq("meta"))
+
+      try {
+        db.withBatch(batch => db.put(batch, "meta", RocksDBCodec.utf8("k"), RocksDBCodec.utf8("v")))
+        // `du` counts the blocks a reservation holds, which the files' sizes leave out.
+        val du  = new ProcessBuilder("du", "-sk", dir.getAbsolutePath).redirectErrorStream(true).start()
+        val kib = scala.io.Source.fromInputStream(du.getInputStream).mkString
+        du.waitFor(30, TimeUnit.SECONDS) shouldBe true
+        kib.takeWhile(_.isDigit).toLong should be < 4096L
+      } finally {
+        closeQuietly(db)
+        deleteRecursively(dir)
+      }
+    }
+
+    it("keeps a bounded number of earlier info logs as a store reopens") {
+      val dir = newDbDir("info-logs")
+
+      try {
+        (1 to OpenIvmRocksDB.InfoLogFiles.toInt + 5).foreach { round =>
+          val db = new OpenIvmRocksDB(dir.getAbsolutePath, OpenIvmRocksDBConf.default, Seq("meta"))
+          try db.withBatch(batch => db.put(batch, "meta", RocksDBCodec.utf8("k"), RocksDBCodec.utf8(round.toString)))
+          finally db.close()
+        }
+        dir.list().count(_.startsWith("LOG.old.")) should be <= OpenIvmRocksDB.InfoLogFiles.toInt
+      } finally deleteRecursively(dir)
     }
 
     it("flushes only the column families touched by the batch") {
@@ -467,6 +534,33 @@ class OpenIvmRocksDBSpec extends AnyFunSpec with Matchers {
       } finally {
         closeQuietly(db)
         deleteRecursively(dir)
+      }
+    }
+
+    it("creates an optional family only in a write batch and discovers it on reopen") {
+      Seq(false, true).foreach { multiProcess =>
+        val dir    = newDbDir("optional-family")
+        val conf   = OpenIvmRocksDBConf.default.copy(multiProcess = multiProcess)
+        def open() = new OpenIvmRocksDB(dir.getAbsolutePath, conf, Seq.empty)
+        val key    = Array[Byte](1)
+        val db     = open()
+        try {
+          db.reader.get("blocks", key) shouldBe None
+          intercept[IllegalArgumentException](db.ensureColumnFamilyInBatch("blocks"))
+          db.hasColumnFamily("blocks") shouldBe false
+          db.withBatch { batch =>
+            db.ensureColumnFamilyInBatch("blocks")
+            db.put(batch, "blocks", key, key)
+          }
+          db.withBatch(_ => db.ensureColumnFamilyInBatch("blocks"))
+          db.close()
+          val reopened = open()
+          try reopened.get("blocks", key).get.toList shouldBe key.toList
+          finally reopened.close()
+        } finally {
+          closeQuietly(db)
+          deleteRecursively(dir)
+        }
       }
     }
 

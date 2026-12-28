@@ -2,7 +2,14 @@ package org.openivm.spark.commands
 
 import com.codahale.metrics.Counter
 import org.apache.spark.sql.DataFrame
-import org.openivm.spark.common.{FeatureGate, GroupedDistinctState, MvCatalog, MvMetadata}
+import org.openivm.spark.common.{
+  CdfChangeBatch,
+  DeltaTableVersion,
+  FeatureGate,
+  GroupedDistinctState,
+  MvCatalog,
+  MvMetadata
+}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 import org.openivm.spark.telemetry.metrics.OpenIvmMetrics
 
@@ -115,5 +122,54 @@ class GroupedWindowDecisionCdfSpec extends IvmParitySpecBase("grouped-window-dec
       "cache_size.ok"      -> 1L
     )
     created shouldBe Map("plan.entered" -> 1L, "plan.ok" -> 1L, "initial.entered" -> 1L, "initial.ok" -> 1L)
+  }
+
+  it("keeps selecting the grouped state across source edits that no group reads") {
+    val mapped = "'delta.columnMapping.mode'='name', 'delta.minReaderVersion'='2', 'delta.minWriterVersion'='5'"
+    val edits = Seq(
+      "CHANGE COLUMN v COMMENT 'documented by persist_docs'",
+      "ADD COLUMNS (extra INT)",
+      "RENAME COLUMN note TO note_renamed",
+      "DROP COLUMN note"
+    )
+    for ((edit, i) <- edits.zipWithIndex; policy <- Seq("AUTO", "INCREMENTAL STRICT")) {
+      val src   = s"gwd_drift_src_${i}_${policy.length}"
+      val name  = s"gwd_drift_${i}_${policy.length}"
+      val query = this.query.replace("gwd_input", src)
+      sql(s"CREATE TABLE $src (k BIGINT, v BIGINT, note STRING) USING DELTA TBLPROPERTIES ($mapped)")
+      sql(s"INSERT INTO $src VALUES (1,7,'x'),(1,7,'y'),(2,8,'z')")
+      sql(s"CREATE MATERIALIZED VIEW $name REFRESH POLICY $policy AS $query")
+      sql(s"INSERT INTO $src (k, v) VALUES (2, 9)")
+      refreshMv(name)
+      sql(s"ALTER TABLE $src $edit")
+      sql(s"INSERT INTO $src (k, v) VALUES (3, 10)")
+      withClue(s"$policy $edit") {
+        val decisions = changes(refreshPrefix) { refreshMv(name) }
+        withClue(decisions) { decisions.get("selected") shouldBe Some(1L) }
+        assertMvCorrect(name, query)
+      }
+    }
+  }
+
+  it("rejects the grouped state when a read column is dropped and added again") {
+    val mapped = "'delta.columnMapping.mode'='name', 'delta.minReaderVersion'='2', 'delta.minWriterVersion'='5'"
+    val src    = "gwd_readd_src"
+    val name   = "gwd_readd"
+    // The read column is last, so the re-added column restores the exact catalog schema.
+    sql(s"CREATE TABLE $src (k BIGINT, note STRING, v BIGINT) USING DELTA TBLPROPERTIES ($mapped)")
+    sql(s"INSERT INTO $src VALUES (1,'x',7),(1,'y',7),(2,'z',8)")
+    sql(s"CREATE MATERIALIZED VIEW $name AS ${query.replace("gwd_input", src)}")
+    val m      = MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(name)).get
+    val source = m.sourceTables.head
+    val start  = m.changeWatermarks(source).encode.stripPrefix("v:").toLong
+    sql(s"ALTER TABLE $src DROP COLUMN v")
+    sql(s"ALTER TABLE $src ADD COLUMNS (v BIGINT)")
+    sql(s"INSERT INTO $src VALUES (3,'w',10)")
+    val end  = DeltaTableVersion.deltaLogOption(spark, source).get.update().version
+    val plan = GroupedWindowStatePlan.load(spark, name, m, Map(source -> spark.table(source).schema)).get
+    val decisions = changes(refreshPrefix) {
+      plan.refresh(m, Seq(CdfChangeBatch(source, start, end)), Map(source -> spark.table(source))) shouldBe None
+    }
+    decisions.get("rejected.source_changed") shouldBe Some(1L)
   }
 }

@@ -16,24 +16,34 @@ before a pass receive its outcome. Later requests require a follow-up pass;
 covered failures propagate and a later explicit request can retry. Fair pass
 admission prevents asynchronous work overtaking waiting synchronous requests.
 
-New generations pack the complete state tree into one immutable `snapshot.zip`
-under `.openivm-state-sync/snapshots/<generation>/`. A local capture barrier
-drains in-flight state mutations and checkpoints each RocksDB shard, including
-its OpenIVM transaction manifests, as one coherent generation. Compression
-and upload run after the barrier is released, so later mutations can proceed.
-Each generation uses one data-object upload regardless of file count.
-No synchronous request succeeds before upload/close, validation and atomic
-commit publication.
+A local capture barrier drains in-flight state mutations and checkpoints
+each RocksDB shard, including its OpenIVM transaction manifests, as one
+coherent generation. Packing and upload run after the barrier is released,
+so later mutations can proceed. A generation under
+`.openivm-state-sync/snapshots/<generation>/` contains a `writer` marker
+with the writer lease's token and one of two payloads.
+
+- V2 packs the complete state tree into one immutable `snapshot.zip`.
+- V3 publishes a complete `manifest.v3` over immutable files and directory
+  pages shared between generations. See [incremental snapshots](#incremental-snapshots-v3).
+
+No synchronous request succeeds before uploads close, validation succeeds
+and the writer publishes the commit. The format does not change when a
+command waits for publication.
 
 [Streaming table](STREAMING_TABLES.md) dependency reads restore state before
 checking for a local catalog. With `spark.openivm.stateSync.async.enabled=false`
 or guarded SQL persistence, the target and reverse edges must be published
 before the native writer starts or resumes. If publication fails, retry the
-same declaration. DROP publishes the completed cascade; `DROP STREAMING TABLE
-IF EXISTS` retries a failed publication in the same driver. Asynchronous mode
-still queues backups and can lag behind committed streaming batches.
+same declaration. DROP synchronously publishes the graph before removing a
+streaming target, even in asynchronous mode, then publishes the completed
+cascade under the configured policy. `DROP STREAMING TABLE IF EXISTS` retries
+a failed publication in the same driver. After restore, retry the original
+DROP with the same warehouse and checkpoint archive. OpenIVM reconciles
+already removed children only when their archived generations match the
+restored edges. Asynchronous backups can still lag committed streaming batches.
 
-Packing samples full 64 KiB blocks as it reads them. When a sample saves less
+V2 packing samples full 64 KiB blocks as it reads them. When a sample saves less
 than 2%, the writer uses level-zero DEFLATE for that block. This keeps ZIP CRC
 and SHA256 verification intact without a second read. Archives can be slightly
 larger, so captures near the size limit retain default compression throughout.
@@ -41,6 +51,8 @@ larger, so captures near the size limit retain default compression throughout.
 The capture barrier coordinates threads within one driver JVM. Existing
 per-database multi-process locking remains in force, but the barrier does not
 provide an atomic cross-process cut or order publishers in different processes.
+Across applications, the [writer lease](#one-writer-application-per-state-sync-root)
+admits one publisher per root.
 
 The closed `OPENIVM_STATE_SNAPSHOT_V2` completion record contains generation,
 archive length and SHA256; same-filesystem rename publishes it under
@@ -49,11 +61,247 @@ safe ZIP entries/CRC in an isolated local staging directory before atomically
 publishing local state. Corrupt committed snapshots fail closed, without falling
 back to older or empty state. Incomplete generations are ignored.
 
-V1 committed tree snapshots and legacy flat snapshots remain readable. Older
-readers cannot read V2: downgrades must not silently reuse V2 state. Old
-generations are pruned according to the configured retention. Archives are bounded to
-100,000 entries and 64 GiB compressed/expanded bytes; links and unsafe paths are
-rejected.
+On first use of `spark.openivm.stateSync.uri`, an empty local root restores
+the latest committed snapshot. Without the setting, the first command that names
+a view or streaming table in a lakehouse binds the application to that
+lakehouse's `Files/_openivm-state-sync`; see
+[Lakehouse defaults](LAKEHOUSE_DEFAULTS.md). A nonempty root must cover every committed
+RocksDB store, including source dependencies. OpenIVM verifies the entire V2 or V3 snapshot
+once per application and state root, extracting only the manifests and
+`CURRENT` files for this check. It opens the required local column families
+read-only. For each versioned store, the transaction ID and version in
+RocksDB must match its OpenIVM manifest. New or newer local stores must
+also identify the published generation they descend from. This protects
+unpublished additions and commits after manifest pruning without accepting
+a dropped shard or a higher version from another branch.
+
+A restore or check that fails, for example on a transient storage error,
+fails the OpenIVM commands waiting for it before they open local state. The
+next OpenIVM command in the same application retries it. A successful restore
+is not repeated.
+
+An empty-root restore records missing native commit evidence for versioned
+pre-witness stores, including source dependencies, in a private staging
+directory. Packed, V1 and legacy flat snapshots become visible in one rename
+only after this step succeeds. A read-only session can therefore restart
+without a backup. The remote snapshot, transaction IDs and versions do not
+change. When sync is enabled after local writes, the first synchronized
+backup records this evidence for unchanged stores. A matching manifest alone
+still cannot admit an unverified retained store against a published snapshot.
+
+If a store still has transaction records awaiting cleanup, startup runs
+normal recovery on a temporary copy, not the live files. A store with no
+first commit is safe only if recovery leaves no catalog rows. Every
+registered MV must also be present in the reverse index for each of its
+sources. An extra index entry written before an interrupted registration
+does not make the view visible.
+
+If the first upload was interrupted and there is no published or legacy
+snapshot, an intact local catalog can retry. An empty local root restores the
+newest generation whose archive was fully uploaded and recorded in a
+`.pending` completion record, verifying its length and SHA256 like a commit; a
+`.pending` record beside a committed generation is never a restore source. A
+partial upload has no record: it is ignored with a warning and the root starts
+empty. An uploaded generation whose record or archive cannot be read or
+verified fails closed without changing the remote root, naming the files to
+repair or delete.
+If the check fails, including when an older local store lacks native proof
+against a publication, preserve the local state for investigation. To restore
+the published cut, restart with a separate empty local root. No files are
+merged into or rolled back over the existing tree.
+
+V1 committed tree snapshots and legacy flat snapshots remain readable.
+A reader that does not understand the latest commit version refuses the
+namespace. Upgrade every application that might access the root before it
+starts writing a newer format.
+
+### Incremental snapshots (V3)
+
+Set `spark.openivm.stateSync.incremental.enabled=true` at Spark startup to
+use V3 on the first ordinary backup. With the default `false`, a small root
+stays on V2 until the captured tree exceeds 100,000 files or 64 GiB expanded,
+or its ZIP exceeds 64 GiB encoded. Either overflow selects V3 for **the same
+capture**. Once a V3 generation is committed, restarts keep publishing V3.
+Turning off the flag cannot downgrade a namespace. A local store with V3
+retained blocks also requires V3 if moved to another destination.
+
+The `OPENIVM_STATE_SNAPSHOT_V3` completion record proves the length and
+SHA-256 of an 88-byte root manifest. It contains aggregate file and byte
+counts and the reference to a compressed directory page. Stable hash prefixes
+group files by store and then by path within a large store. A leaf holds up
+to 256 files and expands to at most 256 KiB. Files of up to 8 KiB are inline.
+Larger files use blocks of up to 8 MiB and, if needed, a tree of block
+references. The encoder samples the block and uses DEFLATE only when the
+result is smaller. A reference shorter than the expected block length
+indicates compressed data. Decoding must produce that exact length. Every
+reference carries the encoded length and SHA-256. A new
+inventory omits deleted files. It can restore independently of all earlier
+inventories.
+
+If the final commit rename returns a failure after the storage service
+published the record, the writer checks the exact record at its destination.
+The bytes must match exactly. With writer fencing enabled, the application
+must also pass the usual post-commit lease check.
+
+Publication hashes the captured contents and verifies new objects before
+installing them under `.openivm-state-sync/objects-v3/`. If rename does not
+preserve a strong ETag, it also verifies the installed bytes. A bounded cache
+can skip read-back when a strong storage ETag matches the previous confirmed
+publication for that destination. An absent, weak, changed or evicted version
+requires verification of the bytes. A filename or timestamp cannot establish
+identity. A cold restore checks available local space, verifies all objects
+and totals, and installs the staged tree only after verification. A warm
+check currently also reads all objects. Provision the driver for the full
+live state, capture files, recovery work and normal RocksDB compaction.
+
+A V3 publication overlaps at most 16 object transfers per pass (up to 128 MiB
+of encoded payload in flight, plus the block being encoded). Restore reads up
+to eight non-inline files concurrently, in block order within each file. The
+manifest is written only after every upload or reuse check succeeds. Restore
+drains all readers before installing or discarding its private staging tree.
+
+After the first V3 commit, new retained-input segments use the
+`retained_blocks` column family. Markers and segment seals remain in the
+default family. A seal ending in `retained_blocks:2` selects ordered keys.
+Within the segment, a fixed-width big-endian ordinal puts block `i` at
+`2 × i` and its checksum at `2 × i + 1`. Successive flushes of one large
+append can then occupy disjoint key ranges. Older decimal keys in either
+family remain readable without rewriting the segment. The seal digest
+covers the layout marker. An unknown marker stops recovery.
+
+New segment IDs use [UUIDv7](https://www.rfc-editor.org/rfc/rfc9562.html#section-5.7)
+to keep adjacent appends close together. Existing UUIDv4 IDs remain valid.
+Clock changes can affect compaction locality. Recovery uses the complete
+segment IDs, source versions, parent links and digests independently of
+clock order.
+
+Publication takes a RocksDB checkpoint and never requests compaction.
+RocksDB schedules automatic compaction per column family. Separately, the
+OpenIVM maintenance loop checks registered databases every 60 seconds by
+default (`spark.openivm.rocksdb.maintenanceInterval`). It calls
+`compactRange()` when a store's SST count exceeds **both** the configured
+threshold (32 by default, `spark.openivm.rocksdb.compactionThresholdSstCount`)
+and twice the count after the last maintenance compaction for that registration.
+These settings govern the maintenance sweep only. A compaction can replace
+multiple immutable files and cause a burst of writes on the next publication.
+The maintenance threshold counts files across families. The current
+no-argument `compactRange()` targets the default family. A range deletion
+in `retained_blocks` can therefore leave dead bytes until RocksDB reclaims
+them during automatic compaction.
+
+**Retention.** Generation pruning removes old commits and their snapshot
+directories. It leaves shared V3 objects in place, including objects from
+failed attempts. Storage can grow beyond the configured generation count.
+Do not apply a time-based deletion policy to this directory. A block can
+still be referenced by a current root or a writer or reader in progress.
+
+**Observability.** The publication span reports `snapshot_version`,
+`captured_files`, `captured_bytes`, `v2_max_files` and `v2_max_bytes`.
+For V3, `archive_bytes` and the receipt SHA-256 describe the root manifest.
+`uploaded_bytes` includes new objects and the root. `uploaded_objects`,
+`reused_objects`, `reused_bytes`, `object_read_back_bytes` and
+`object_io_nanos` describe object traffic during packing. Object I/O time
+is summed across transfers and can exceed elapsed time. The separate upload
+phase transfers the root. Lease traffic and the commit marker are excluded.
+
+### Recovering a root that outgrew V2
+
+A V2-only application can reject a publication **after** committing its Delta
+target. The ordinary writer now warns at 80% of either V2 inventory limit,
+including the three largest captured store groups. The exact inventory is
+known after capture. A command does not need to predict its next ZIP size
+to avoid the V2 limits. Storage, lease and other publication failures are
+still possible after a target write.
+
+1. Pause competing writers. Preserve the intact local state, the last remote
+   generation and the Delta history. Do not remove individual SSTs, transaction
+   manifests, source cursors or commit records.
+2. Upgrade the applications and start the writer with the same state root
+   and remote URI. Set `spark.openivm.stateSync.incremental.enabled=true` and
+   `spark.openivm.stateSync.async.enabled=false` for the first recovery pass.
+3. Allow normal startup verification and the failed command's recovery
+   protocol to reconcile the target. Retry the original operation as described
+   in [materialized views](MATERIALIZED_VIEWS.md). Check for a successful V3
+   publication before restarting downstream work.
+4. If the driver was lost or local evidence fails verification, preserve it for
+   investigation. Use a separate empty local root to restore the last published
+   generation and recover using the retained input and target history. An
+   unpublished local change may need replay. Resolve any missing history
+   before continuing.
+
+If a strict refresh reports `state_lag` after a restore, keep the target
+and its history intact until the refresh can prove the intervening writes.
+For inputs with `skipChangeCommits`, the view can still contain rows that
+were deleted upstream. Rebuilding from current source snapshots can lose
+those rows. Switching to V3 alone cannot supply missing refresh evidence.
+
+### Local growth probe
+
+From `spark-ext`, run the following command to exercise the two encoders
+on the same real RocksDB checkpoints.
+
+```sh
+sbt 'ivmCommon/Test/runMain org.openivm.spark.common.rocksdb.StateSyncGrowthProbe 4096'
+```
+
+The optional argument is the largest history in KiB per owner, a power of
+two from 64 through 65536. The probe doubles history each round, appends one
+latest receipt, corrects 28 reporting dates, captures with no application
+write, and forces a compaction on the two active stores. A third store grows
+only at backfill. These are storage patterns derived from IVM-DS
+[`int_engagement_receipt_latest`](https://github.com/openivm/ivm-bench/blob/87b843b0ef14858c59ead07a9b97d95c56bac803/src/workloads/extended-tpcds/models/int_engagement_receipt_latest.sql)
+and [`int_hist_active_candidates_28d`](https://github.com/openivm/ivm-bench/blob/87b843b0ef14858c59ead07a9b97d95c56bac803/src/workloads/extended-tpcds/models/int_hist_active_candidates_28d.sql).
+The probe uses seeded synthetic bytes. It runs neither SQL nor a cloud
+benchmark. Each row reports the V2 ZIP, new V3 bytes including the root,
+object reads during publication and timings in microseconds. V2 packing
+writes a local ZIP. V3 packing includes local object I/O and verification.
+Neither timing includes a remote commit. Every cut checks the restored file
+inventory byte for byte.
+
+At the largest no-change step the probe deletes a referenced object during
+restore. It must reject the incomplete snapshot. The probe uses the intact
+checkpoint to republish just that object and reproduce the original manifest.
+`REPAIRED_ONE` means the subsequent cold restore also passed. Timings and
+byte counts exclude the injection and repair. The probe cleans up its
+temporary local directory on exit.
+
+For a grouped retained append, run the companion regression from `spark-ext`.
+
+```sh
+sbt 'ivmIt/testOnly *RetainedSegmentFlushSpec'
+```
+
+It commits a V3 root, then sends 12 single-row partitions through
+`RetainedDeltaRows.append` in three groups. A small test-only pull budget
+and synchronous flushes make the file boundaries repeatable. It checks
+that the three live SST ranges in `retained_blocks` do not overlap and
+that a cold restore returns all 13 rows including the parent. Production
+keeps its 32 MiB pull budget and normal WAL policy.
+
+### Asynchronous publication
+
+With `spark.openivm.stateSync.async.enabled=true` (the default), CREATE, REFRESH
+and DROP enqueue a coalesced background pass. A failed pass keeps its requests
+and retries after `spark.openivm.stateSync.async.retry.backoff` (default `1s`),
+doubling up to `spark.openivm.stateSync.async.retry.maxBackoff` (`30s`). After
+`spark.openivm.stateSync.async.retry.maxAttempts` (`8`) consecutive failures it
+logs an error and parks; the requests stay pending until the next asynchronous
+request or the end of the session. A successful pass publishes the then-current
+state, so it covers every earlier request, and only then runs their cleanup.
+
+Application end (`SparkContext.stop()`) and JVM shutdown wait for pending and
+in-flight passes, retrying failures, before RocksDB closes. The wait is bounded
+by `spark.openivm.stateSync.drainTimeout` (default `120s`, read at startup), so
+`spark.stop()` can take that long while storage is unavailable. On Spark 4.x, a
+lower `spark.scheduler.listenerbus.exitTimeout` lets `spark.stop()` return
+earlier (Spark 3.5 has no such setting); the JVM shutdown hook still waits.
+That hook runs before Spark's own shutdown
+hook and before Hadoop closes its cached file systems. If the wait expires, an
+error reports the unpublished requests and the remote copy stays at the last
+published generation. A fresh driver restores that generation. A refresh whose
+target commits were not published is then recovered as after a lost driver
+(see [materialized views](MATERIALIZED_VIEWS.md)); a lost CREATE or DROP leaves
+the last published catalog.
 
 ### Guarded SQL checkpoints (opt-in)
 
@@ -65,20 +313,24 @@ namespace and an initially empty local state root. Do not configure
 `spark.openivm.stateSync.uri`; explicitly set
 `spark.openivm.stateSync.async.enabled=false` and `spark.openivm.gc.enabled=false`.
 The route refuses legacy fallback or the legacy collector's unguarded deletes.
+This separate transport requires a sealed V2 ZIP, retains its size limits
+and refuses the incremental startup option and V3-only retained state.
 
 First OpenIVM access restores only the latest verified published archive.
+A failed restore is retried by the next OpenIVM access in the application.
 CREATE, REFRESH and DROP return their existing SQL responses after a covering
 publication has been confirmed. Failed publications do not return
 success. This does not change archive retention or enable pruning. The
 per-generation terminal decision is not a namespace writer fence: independent
-drivers must not write the same namespace concurrently. The qualification-only
-`publish`, `restore`, and `retire` methods remain separate.
+drivers must not write the same namespace concurrently, and the
+[writer lease](#one-writer-application-per-state-sync-root) does not cover it.
+The qualification-only `publish`, `restore`, and `retire` methods remain separate.
 
 ### Synchronous checkpoint canary
 
 The opt-in synchronous checkpoint canary is disabled by default:
-`spark.openivm.stateSync.checkpoint.enabled=true`. It reuses only a committed V2
-archive whose captured mutation generation covers the new request. Eligibility
+`spark.openivm.stateSync.checkpoint.enabled=true`. It reuses only a committed
+snapshot whose captured mutation generation covers the new request. Eligibility
 requires an explicit local `spark.openivm.statePath` disjoint from the Spark
 warehouse, single-process RocksDB, no telemetry file sinks, and a destination URI
 not observed with a second local state root in this driver. Any unresolved/shared
@@ -86,11 +338,12 @@ configuration takes a fresh synchronous capture on every request; it never reuse
 an in-flight pass or cached archive. Telemetry alone does not disable eligible
 reuse, but overlapping or unresolvable telemetry sinks invalidate its coverage
 proof for the live state root. Opt-in receipts bind acknowledgements to the
-committed generation, captured/requested mutation generations, archive SHA256 and
-byte count. Async backups retain their existing behavior and invalidate synchronous
-reuse proof. The URI must still have a single writer
-across JVMs: another process using the same destination cannot be detected by the
-in-process root check. This opt-in changes neither the V2 archive nor restore format.
+committed generation, captured/requested mutation generations, payload SHA-256 and
+byte count (ZIP for V2, root manifest for V3). Async backups retain their existing behavior and invalidate synchronous
+reuse proof. The URI must still have a single writer across JVMs: the in-process
+root check cannot see another process, but the
+[writer lease](#one-writer-application-per-state-sync-root) refuses it.
+Snapshot format selection is independent of request coalescing.
 
 ### Parallel shard capture
 
@@ -105,6 +358,98 @@ The metrics plugin exposes `openivm.state_sync.capture.serial` and
 `openivm.state_sync.capture.worker_pool` counts, worker-pool width, and
 `openivm.state_sync.capture.databases` timing for the database-capture portion.
 
+## One writer application per state-sync root
+
+A state-sync root holds one application's whole OpenIVM state, and each
+publication replaces it. Two applications writing the same root would roll back
+each other's views, so only one application at a time may write a root. Give
+each writer application that runs at the same time as another its own
+`spark.openivm.stateSync.uri`, or keep their views in different lakehouses.
+
+OpenIVM enforces this with a writer lease on the root. A CREATE, REFRESH, ALTER
+or DROP of a materialized view, or a CREATE, STOP or DROP of a streaming table,
+first checks the root, after restoring it: while another application holds the
+lease, or after one published a generation this application did not restore,
+the command fails without changing anything. The application takes the lease
+before its first change of OpenIVM state, such as that command's, a DML
+statement that OpenIVM stages for a view, or the collector's, and before its
+first publication. A command that changes nothing takes no lease. Restoring and
+reading never take it, so any number of applications can read a root while one
+writes it.
+
+The holder renews its lease in the background every quarter of
+`spark.openivm.stateSync.writerLease.ttl` (default `120s`, read at startup), so
+long commands keep it. It releases the lease when the application ends, after
+its last publication. If its driver is lost, another application can take the
+lease over a quarter TTL after it expires: up to 150 seconds after the crash
+with the default TTL.
+
+On large roots, measure gaps between successful renewals during capture,
+upload and driver garbage collection. A long publication can span multiple
+renewals. Immediately before commit the writer needs more than a quarter
+TTL remaining and attempts to extend the lease if necessary. With the
+default TTL, a gap of 90 seconds after a renewal reaches that margin.
+If driver pauses or storage delays routinely approach it, increase
+`spark.openivm.stateSync.writerLease.ttl` at startup and account for the
+longer takeover delay. Keep the fencing checks enabled.
+
+A command that finds another application's lease watches it before refusing.
+A holder that renews the lease meanwhile is still running, so the command is
+refused at that renewal, within a quarter TTL; once an application has seen a
+holder renew, its later commands are refused at once. A holder that stops
+renewing has lost its driver, so the command waits for its lease to expire or
+be released, then takes it over. An application rerun right after a crash
+therefore proceeds on its first command. The command waits at most
+`spark.openivm.stateSync.writerLease.wait` (default one and a half times the
+TTL, so `180s`; read per session), and `0` refuses at once. The threads of one
+application share its lease: while several of them wait, the first to change
+OpenIVM state takes the lease over for all of them. A background publication
+does not wait.
+
+Every publication checks the lease just before and just after its commit. The
+lease is a log of small records under `.openivm-state-sync/writer/`, and each
+takeover starts a new tenure whose number is the fencing token. A publication
+records its token beside its archive. A commit that lands after a takeover, for
+example a rename held up in storage retries, is ignored by the new writer and
+sorts below everything the new writer publishes. Restore ignores the folder.
+A refresh also stamps the token on its last write to a view's table, so the
+next refresh publishes that write after a stop only under the same lease or a
+later one (see [Materialized views](MATERIALIZED_VIEWS.md)).
+
+The lease lives in the root's folder, not in the text of its URI. Applications
+that name one folder differently, such as a lakehouse's GUID form and its name
+form or either OneLake host, share one lease. So do applications that set no
+`spark.openivm.stateSync.uri` and keep their views in one lakehouse, in any of
+its schemas: each derives that lakehouse's one state-sync folder.
+
+Each record is created only if its name is still free. OneLake and ADLS Gen2
+(`abfss://`) and HDFS provide that atomically, and so does a local path for
+tests and local development, though a local path only separates applications on
+the same machine. On any other filesystem OpenIVM refuses to write unless
+`spark.openivm.stateSync.writerLease.enabled=false` declares that only one
+application ever writes the root. Drivers' clocks must agree to within a quarter
+of the TTL, as NTP keeps them.
+
+The lease does not cover [guarded SQL checkpoints](#guarded-sql-checkpoints-opt-in),
+whose namespace must already have one externally exclusive writer.
+
+### When a write is refused
+
+Each refusal is a `StateSyncWriterException`, an `IOException` with an
+`errorClass`, a `sqlState`, a `retryable` flag and the `root`. A conflict also
+names the `holder`.
+
+| Error class | SQLSTATE | What happened | What to do |
+| --- | --- | --- | --- |
+| `OPENIVM_STATE_SYNC_WRITER_CONFLICT` | `55P03` | Another application holds the root's lease and is still running, or its lease outlasted `spark.openivm.stateSync.writerLease.wait`. The message names its application ID and name, host, process and local state, when its lease expires, and whether it is running or how long the command waited. Nothing was changed. | Retry after it ends. If its driver is gone, the next command waits for its lease to expire and takes it over; raise the wait if the lease outlasts it. To run both at once, give one its own `spark.openivm.stateSync.uri`. |
+| `OPENIVM_STATE_SYNC_STALE_STATE` | `40001` | Another application published a newer generation after this one restored the root. Writing would roll it back, so OpenIVM refused. | Restart the application so that it restores the newest generation, then rerun the command. |
+| `OPENIVM_STATE_SYNC_STALE_LOCAL_STATE` | `55000` | Restore found this application's local state older than the root's newest generation, as when another application published while this driver kept its `spark.openivm.statePath`, or incomplete. It refused to use it, and nothing was changed. | Delete the local state directory the message names, or set `spark.openivm.statePath` to an empty directory, then restart the application. |
+| `OPENIVM_STATE_SYNC_WRITER_LEASE_LOST` | `40001` | This application lost the lease, for example after a pause longer than the TTL, and another application took it over. Its publication was refused. | Restart the application and rerun the command. A refresh that was not published is recovered as after a lost driver. |
+| `OPENIVM_STATE_SYNC_WRITER_LEASE_UNSUPPORTED` | `0A000` | The root's filesystem cannot create a file only if it is absent. | Use `abfss://`, `hdfs://` or a local path, or disable the lease if only one application ever writes the root. |
+
+With asynchronous publication, a refused background publication is logged and
+stays unpublished. The application's next command reports the refusal.
+
 ## CDF source snapshots and watermarks
 
 In CDF mode, CREATE reads its initial rows from the captured Delta source
@@ -113,6 +458,114 @@ Concurrent source commits are left for a subsequent refresh; explicit snapshot
 pins remain part of the stored query.
 An interrupted legacy CDF CREATE without recorded snapshot identities is
 refused rather than reusing data with an unproved baseline.
+
+### When a restored registration points to a different generation
+
+REFRESH refuses a changed Delta ID or a public registration that points
+to a different generation, even when the old Delta log is intact. For an
+external leaf in the Spark session catalog with RocksDB state sync, use
+`DROP MATERIALIZED VIEW` (also `IF EXISTS`) to release the stale row, then
+CREATE again; REFRESH names that DROP when the evidence below proves it.
+DROP requires the old retirement receipt and a new registration
+seal for same-path reuse, or a seal that identifies both sides of an
+interrupted swap. A surviving local swap journal takes precedence. The seal
+of a public view binds the Delta version its CREATE loaded. A refresh before
+the publication was lost only adds row changes to that Delta table, so DROP
+also accepts the seal of one of its first 32 versions when every later commit
+only changed rows, under unchanged view and backing descriptors.
+
+DROP records the retained paths and Delta IDs as inert `mv-orphan-v1`
+entries in the warehouse reset index. It leaves the deployed data in
+place. Until CREATE runs, REFRESH refuses the deployed view and names that
+CREATE. CREATE publishes the stale row's removal before reusing the name
+and computes the result at a fresh location. For a direct table it switches
+the external registration after loading. For a public view it first
+rechecks the exact view and backing table, detaches only those registrations,
+and creates both again. The backing proof remains independently checkable
+if the driver stops between the two catalog operations.
+
+This procedure does not adopt rows, infer an intercept load boundary, or
+delete orphan data. It does not authorize automatic orphan collection.
+If registration evidence is missing, readers exist, or managed parents
+are involved, restore the matching catalog instead.
+
+### When a lost re-CREATE holds the name of a restored row
+
+A DROP followed by a CREATE of the same name under another definition, as dbt
+runs when a model's SQL changes, can lose both publications, for example when
+the driver stops before an asynchronous publication. The next application then
+restores the dropped view's row while the name holds the new view, which no row
+registers. A new view at the old location follows the previous section. When
+it keeps its rows elsewhere, for example a GROUP BY that no longer needs a
+backing table or one that now needs it, REFRESH and CREATE refuse it and name
+the DROP that recovers it. In the Spark session catalog with RocksDB and
+`spark.openivm.stateSync.uri`, `DROP MATERIALIZED VIEW [IF EXISTS]` removes it
+with its data when its CREATE proved it: the registration seal of a direct
+table, or the receipt of a CDF public view described below. No catalog row,
+other relation or dependency marker may use that location. The same DROP then
+releases the restored row whose retirement receipt shows that its DROP
+completed, so the next publication names neither, and CREATE starts again. A
+direct table whose first CREATE publication was lost is removed the same way.
+
+### When CREATE publication fails
+
+A CDF CREATE loads its rows and records their proof, then registers the
+table, creates the public view of a backing table, and only then publishes
+the catalog. When the next application finds these objects without a catalog
+entry, the outcome depends on where the CREATE stopped:
+
+| Stopped after | Next application |
+| --- | --- |
+| Loading, before the proof | CREATE fails with "Missing the original CREATE proof". Drop any table registered at that location, remove the location and run CREATE again. |
+| The proof, before the public view | The original CREATE reuses the stored rows. |
+| The public view, before its receipt | `DROP MATERIALIZED VIEW` cannot prove ownership. Remove the view with `DROP VIEW`, then run the original CREATE again. |
+| The receipt, before publication | Direct table: run the original CREATE again, or remove it with `DROP MATERIALIZED VIEW [IF EXISTS] <name>`. Public view: `DROP MATERIALIZED VIEW [IF EXISTS] <name>` removes it, then CREATE starts again; `DROP VIEW` and the original CREATE also recover it. |
+
+The first load records a 64-byte digest in `_openivm-direct-create-v1`, or
+`_openivm-backed-create-v1` for a backing table, under its Delta location
+when input views have replayable definitions. It binds the qualified target,
+Delta ID and version, SQL, input definitions and schemas, SQL settings,
+policy, layout, properties and sync destination. The data is marked
+`_ivm_create_proof_v1`, so a load that lost its proof is refused instead of
+being taken for an older path-only load. Only the same declaration reuses the
+rows: another definition, or another client query hash (including its
+absence), is refused, and a retry cannot create the proof. Older sealed paths
+without the marker or a named relation keep their source-snapshot checks.
+
+A proof shows which declaration loaded the rows, not that no view published
+them. Publication records the target's Delta table ID under
+`_openivm/create_publications` in the same state change as the catalog entry,
+so a synchronized generation has both or neither. CREATE refuses a Delta table
+that its restored catalog generation published, for any declaration, including
+the same SQL and schema, and leaves the rows unchanged: they may hold later
+refreshes that their CREATE watermarks do not describe. If no other relation
+uses that location, remove it and run CREATE again. With
+`spark.openivm.catalog.backend=delta`, which commits the entry at once,
+`_openivm-create-published-v1` beside the data records the publication. A
+driver that stops between the record and the entry leaves rows that CREATE
+refuses in the same way. A catalog generation restored from before the CREATE,
+or a view published before this record existed, cannot be distinguished from
+an interrupted first CREATE.
+
+Public-view recovery applies to new CDF wrappers over external tables under
+the default warehouse layout, in the Spark session catalog with RocksDB and
+`spark.openivm.stateSync.uri`. It excludes grouped-window state, clocked CDF
+and source subscriptions. A view with managed parents cannot use automatic
+wrapper deletion: the missing catalog row also held the incoming edge
+bindings. Remove only the public view with `DROP VIEW`, then retry the
+exact CREATE to reattach the original generation. Elsewhere, including under
+`spark.openivm.managedTablesRoot`, `DROP MATERIALIZED VIEW [IF EXISTS]`
+refuses an unregistered public view that CREATE marked; remove it with
+`DROP VIEW` and run the original CREATE again. A load and every reuse of its
+rows bind both relations to one generation. `_openivm-wrapper-v1` verifies
+the public SQL and properties, backing registration, physical Delta ID and
+the version CREATE loaded, and sync destination. A refresh before the
+publication was lost only adds row changes, so DROP accepts the receipt of one
+of the first 32 versions of the same Delta table when every later commit only
+changed rows. DROP refuses altered or unproved marked wrappers, including a
+metadata or protocol change since CREATE, and never cascades from an
+unregistered view. These checks assume trusted storage, not authentication
+against writers with access to both catalog and files.
 
 ## Native checkpoint byte reuse
 

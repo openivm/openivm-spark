@@ -3,6 +3,7 @@ set -euo pipefail
 unset OPENIVM_CLI_PATH OPENIVM_EXTENSION_PATH OPENIVM_SPARK_TARGET TARGET \
     OPENIVM_JAVA_HOME_SPARK_35 OPENIVM_JAVA_HOME_SPARK_41 \
     OPENIVM_TEST_LOG_ROOT OPENIVM_TEST_FORKS
+unset OPENIVM_TEST_SHARD_INDEX OPENIVM_TEST_SHARD_COUNT OPENIVM_TEST_SHARD_FILE
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DEV_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
@@ -118,6 +119,15 @@ ivmExtension/testPackagedAssemblyGuard
 test
 EOF
 cmp "$WORK_DIR/expected.args" "$CAPTURE.args"
+for shard_pair in '0 4' '1 0' '5 4' 'no 4' '1 no'; do
+    read -r shard_index shard_count <<<"$shard_pair"
+    if OPENIVM_TEST_SHARD_INDEX="$shard_index" OPENIVM_TEST_SHARD_COUNT="$shard_count" \
+        "$RUNNER" --target spark-3.5 verify >"$WORK_DIR/shard-invalid.stdout" 2>"$WORK_DIR/shard-invalid.stderr"; then
+        echo "Invalid shard configuration was accepted: $shard_pair" >&2
+        exit 1
+    fi
+    grep -Eq "invalid OPENIVM_TEST_SHARD_|test shard index exceeds count" "$WORK_DIR/shard-invalid.stderr"
+done
 grep -Fqx "target=spark-3.5" "$CAPTURE.env"
 grep -Fqx "java_home=$WORK_DIR/jdk" "$CAPTURE.env"
 grep -Fqx "native_dir=$WORK_DIR/native" "$CAPTURE.env"

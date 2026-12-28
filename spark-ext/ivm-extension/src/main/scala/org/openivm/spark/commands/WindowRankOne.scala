@@ -50,6 +50,15 @@ private[commands] object WindowRankOne {
     try recognize(InlineCTE(alwaysInline = true)(spark.sql(query).queryExecution.analyzed)).map(_._2)
     catch { case NonFatal(_) => None }
 
+  /** The rank-one shape of the analyzed query `plan`, with `plan` rewritten to keep every tied first row: DENSE_RANK in
+    * place of its ROW_NUMBER. Any valid result of `plan` is a subset of the rewrite's rows.
+    */
+  def withTies(plan: LogicalPlan): Option[(Shape, LogicalPlan)] =
+    try {
+      val inlined = InlineCTE(alwaysInline = true)(plan)
+      recognize(inlined).map { case (window, shape) => shape -> keepTies(inlined, window) }
+    } catch { case NonFatal(_) => None }
+
   /** The order of a ranked lookup can change without changing its exposed
     * payload. A closed key has the same cardinality on both sides when the
     * signs cancel. If every current row and every change image for that key

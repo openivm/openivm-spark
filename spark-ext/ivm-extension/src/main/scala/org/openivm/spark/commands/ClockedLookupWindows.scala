@@ -111,13 +111,17 @@ private[commands] object ClockedLookupWindows extends PredicateHelper {
   }.toOption
 
   private final case class Lookup(frozen: LogicalPlan, clock: (String, Long), key: String, path: Trace) extends Plan {
-    val reason          = "clocked_lookup_windows"
-    val refreshType     = RefreshTypeCode.WindowPartition
-    val refreshTypeName = "WINDOW_PARTITION"
+    val reason                                 = "clocked_lookup_windows"
+    val refreshType                            = RefreshTypeCode.WindowPartition
+    val refreshTypeName                        = "WINDOW_PARTITION"
+    override def byteExactOwnerProbes: Boolean = true
     override def beforeImagePlans: Seq[LogicalPlan] =
       path.sides.collect { case side if side.direct.isEmpty => side.at(frozen).right }
 
-    def changes(input: Inputs): Option[Update] = Some(
+    def changes(input: Inputs): Option[Update] =
+      Some(if (input.reconcileOwners) input.reconcile(this, Seq(key), Some(clock)) else fromImages(input))
+
+    private def fromImages(input: Inputs): Update =
       input.prepared(
         reason,
         () => {
@@ -161,6 +165,5 @@ private[commands] object ClockedLookupWindows extends PredicateHelper {
           () => input.replaceKeys(keys, _ => rows, Some(clock))(UnionRepairKeys.restrict(rows, keys))
         }
       )
-    )
   }
 }

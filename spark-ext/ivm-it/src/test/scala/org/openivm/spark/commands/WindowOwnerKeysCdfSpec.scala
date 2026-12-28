@@ -99,14 +99,16 @@ class WindowOwnerKeysCdfSpec extends IvmParitySpecBase("window-owner-keys") with
     cut(view) shouldBe before
   }
 
-  private def rankedLabels(bids: String, labels: String, key: String = "ref"): String =
+  private def rankedLabels(bids: String, labels: String, key: String = "ref", total: Boolean = false): String = {
+    val (bidTie, labelTie) = if (total) (",ref", ",label") else ("", "")
     s"""WITH bids AS (
-       | SELECT *,ROW_NUMBER() OVER(PARTITION BY owner ORDER BY score DESC) rn FROM $bids
+       | SELECT *,ROW_NUMBER() OVER(PARTITION BY owner ORDER BY score DESC$bidTie) rn FROM $bids
        |), labels AS (
-       | SELECT *,ROW_NUMBER() OVER(PARTITION BY ref ORDER BY rev DESC) rn FROM $labels
+       | SELECT *,ROW_NUMBER() OVER(PARTITION BY ref ORDER BY rev DESC$labelTie) rn FROM $labels
        |)
        |SELECT b.owner,l.label FROM (SELECT owner,$key AS id FROM bids WHERE rn=1) b
        |LEFT JOIN (SELECT * FROM labels WHERE rn=1) l ON b.id=l.ref""".stripMargin
+  }
 
   it("traces either tied candidate to its partition on lookup-only changes") {
     sql("CREATE TABLE tied_bids(owner STRING, ref INT, score INT) USING DELTA")
@@ -115,7 +117,7 @@ class WindowOwnerKeysCdfSpec extends IvmParitySpecBase("window-owner-keys") with
     sql("INSERT INTO tied_labels VALUES (1,'same',1),(2,'same',1),(3,'stable',1)")
     val query = rankedLabels("tied_bids", "tied_labels")
     val view  = "tied_owners"
-    sql(s"CREATE MATERIALIZED VIEW $view $policy AS $query")
+    Incrementalization.asOlderEngine(sql(s"CREATE MATERIALIZED VIEW $view $policy AS $query"))
     val version = mvDataVersion(view)
     // Either winner produces the same bag, but both lookup ids must reach east.
     Seq(1, 2).foreach { id =>
@@ -146,7 +148,7 @@ class WindowOwnerKeysCdfSpec extends IvmParitySpecBase("window-owner-keys") with
                 |), labels AS (SELECT ref,$operator(label,rev) label FROM $labels GROUP BY ref)
                 |SELECT LOWER(b.owner) owner,l.label FROM (SELECT * FROM bids WHERE rn=1) b
                 |LEFT JOIN labels l ON b.ref=l.ref""".stripMargin
-      sql(s"CREATE MATERIALIZED VIEW $view $policy AS $query")
+      Incrementalization.asOlderEngine(sql(s"CREATE MATERIALIZED VIEW $view $policy AS $query"))
       sql(s"INSERT INTO $bids VALUES ('west',1,9)")
       rejectWithoutProgress(view, operator)
       val best = if (operator == "MIN_BY") 0 else 2
@@ -161,8 +163,8 @@ class WindowOwnerKeysCdfSpec extends IvmParitySpecBase("window-owner-keys") with
     sql("CREATE TABLE bit_labels(ref INT, v DOUBLE, rev INT) USING DELTA")
     sql("INSERT INTO bit_labels VALUES (1,CAST('-0.0' AS DOUBLE),1),(1,CAST('0.0' AS DOUBLE),1),(3,NULL,1)")
     val query = """WITH bids AS (
-      | SELECT *,ROW_NUMBER() OVER(PARTITION BY LOWER(owner) ORDER BY score DESC) rn FROM bit_bids
-      |), labels AS (SELECT ref,MAX_BY(STRUCT(v),rev) AS entry FROM bit_labels GROUP BY ref)
+      | SELECT *,ROW_NUMBER() OVER(PARTITION BY LOWER(owner) ORDER BY score DESC,struct(*)) rn FROM bit_bids
+      |), labels AS (SELECT ref,MAX_BY(STRUCT(v),STRUCT(rev,v)) AS entry FROM bit_labels GROUP BY ref)
       |SELECT LOWER(b.owner) owner,CAST(l.entry.v AS STRING) label FROM (SELECT * FROM bids WHERE rn=1) b
       |LEFT JOIN labels l ON b.ref=l.ref""".stripMargin
     val view = "bit_winner"
@@ -179,7 +181,7 @@ class WindowOwnerKeysCdfSpec extends IvmParitySpecBase("window-owner-keys") with
     sql("CREATE TABLE reduction_values(ref INT, v BIGINT) USING DELTA")
     sql("INSERT INTO reduction_values VALUES (1,10000000000000000L),(1,-10000000000000000L),(1,1),(1,NULL),(3,9)")
     def totals(values: String, columns: String) = s"""WITH bids AS (
-      | SELECT *,ROW_NUMBER() OVER(PARTITION BY LOWER(owner) ORDER BY score DESC) rn FROM reduction_bids
+      | SELECT *,ROW_NUMBER() OVER(PARTITION BY LOWER(owner) ORDER BY score DESC,struct(*)) rn FROM reduction_bids
       |), totals AS (SELECT ref,$values FROM reduction_values GROUP BY ref)
       |SELECT LOWER(b.owner) owner,$columns FROM (SELECT * FROM bids WHERE rn=1) b
       |LEFT JOIN totals t ON b.ref=t.ref""".stripMargin
@@ -189,7 +191,7 @@ class WindowOwnerKeysCdfSpec extends IvmParitySpecBase("window-owner-keys") with
     val owned = """WITH facts AS (
       | SELECT ref,SUM(CAST(ABS(v) AS DOUBLE)) AS units FROM reduction_values GROUP BY ref
       |), ranked AS (
-      | SELECT *,ROW_NUMBER() OVER(PARTITION BY ref ORDER BY score DESC) rn FROM reduction_bids
+      | SELECT *,ROW_NUMBER() OVER(PARTITION BY ref ORDER BY score DESC,owner) rn FROM reduction_bids
       |)
       |SELECT f.ref,f.units,b.owner FROM facts f LEFT JOIN ranked b ON f.ref=b.ref AND b.rn=1""".stripMargin
     sql(s"CREATE MATERIALIZED VIEW reduction_sum $policy AS $sum")
@@ -212,7 +214,7 @@ class WindowOwnerKeysCdfSpec extends IvmParitySpecBase("window-owner-keys") with
       sql("INSERT INTO cast_bids VALUES ('east','1',7),('east','bad',3),('clean','3',8)")
       sql("CREATE TABLE cast_labels(ref INT, label STRING, rev INT) USING DELTA")
       sql("INSERT INTO cast_labels VALUES (1,'A',1),(3,'stable',1)")
-      val query = rankedLabels("cast_bids", "cast_labels", "CAST(ref AS INT)")
+      val query = rankedLabels("cast_bids", "cast_labels", "CAST(ref AS INT)", total = true)
       val view  = "cast_winners"
       sql(s"CREATE MATERIALIZED VIEW $view $policy AS $query")
       sql("UPDATE cast_labels SET label='new' WHERE ref=1")
@@ -228,9 +230,9 @@ class WindowOwnerKeysCdfSpec extends IvmParitySpecBase("window-owner-keys") with
       sql("CREATE TABLE cast_history(g INT, ref STRING, label STRING, rev INT) USING DELTA")
       sql("INSERT INTO cast_history VALUES (1,'1','A',2),(1,'bad','ignored',1),(3,'3','stable',1)")
       val query = """WITH bids AS (
-        | SELECT *,ROW_NUMBER() OVER(PARTITION BY owner ORDER BY score DESC) rn FROM cast_fact
+        | SELECT *,ROW_NUMBER() OVER(PARTITION BY owner ORDER BY score DESC,ref) rn FROM cast_fact
         |), labels AS (
-        | SELECT *,ROW_NUMBER() OVER(PARTITION BY g ORDER BY rev DESC) rn FROM cast_history
+        | SELECT *,ROW_NUMBER() OVER(PARTITION BY g ORDER BY rev DESC,struct(*)) rn FROM cast_history
         |)
         |SELECT b.owner,b.score,l.label FROM (SELECT * FROM bids WHERE rn=1) b
         |LEFT JOIN (SELECT CAST(ref AS INT) AS id,label FROM labels WHERE rn=1) l ON b.ref=l.id""".stripMargin
@@ -262,9 +264,11 @@ class WindowOwnerKeysCdfSpec extends IvmParitySpecBase("window-owner-keys") with
       |), parents AS (SELECT item,MIN(owner) parent FROM ranked WHERE rn=1 GROUP BY item)
       |SELECT a.owner,a.rev,b.item FROM accounts a LEFT JOIN parents b ON a.owner=b.parent WHERE a.rn=1""".stripMargin
     val view    = "tied_totals"
-    val ordered = lookup("ts DESC,seq DESC,owner")
-    sql(s"CREATE MATERIALIZED VIEW $view $policy AS $query")
-    sql(s"CREATE MATERIALIZED VIEW tied_parents $policy AS ${lookup("ts DESC,seq DESC")}")
+    val ordered = lookup("ts DESC,seq DESC,owner,amount")
+    Incrementalization.asOlderEngine {
+      sql(s"CREATE MATERIALIZED VIEW $view $policy AS $query")
+      sql(s"CREATE MATERIALIZED VIEW tied_parents $policy AS ${lookup("ts DESC,seq DESC")}")
+    }
     sql(s"CREATE MATERIALIZED VIEW ordered_parents $policy AS $ordered")
     sql("UPDATE tied_accounts SET rev=2 WHERE owner='a'")
     rejectWithoutProgress(view, "MAX_BY")
@@ -284,12 +288,12 @@ class WindowOwnerKeysCdfSpec extends IvmParitySpecBase("window-owner-keys") with
         |('u','b','create',1),('z','clean','create',1),('w',NULL,'create',1)""".stripMargin)
     sql(s"CREATE MATERIALIZED VIEW action_feed $policy AS SELECT * FROM action_events")
     val q = """WITH ranked AS (
-      | SELECT op,LOWER(TRIM(account)) owner,kind,t,ROW_NUMBER() OVER (PARTITION BY op ORDER BY t DESC) r
+      | SELECT op,LOWER(TRIM(account)) owner,kind,t,ROW_NUMBER() OVER (PARTITION BY op ORDER BY t DESC,struct(*)) r
       | FROM action_feed
       |), starts AS (SELECT * FROM ranked WHERE kind='create' AND r=1),
       | endings AS (SELECT * FROM ranked WHERE kind='end' AND r=1),
       | pairs AS (
-      | SELECT a.op AS start_id,b.op AS end_id,b.t,ROW_NUMBER() OVER (PARTITION BY b.op ORDER BY a.t DESC) p
+      | SELECT a.op AS start_id,b.op AS end_id,b.t,ROW_NUMBER() OVER (PARTITION BY b.op ORDER BY a.t DESC,a.op,b.t) p
       | FROM endings b JOIN starts a ON a.owner=b.owner AND a.t<b.t
       |), terminal AS (
       | SELECT start_id,t,ROW_NUMBER() OVER (PARTITION BY start_id ORDER BY t DESC) f FROM pairs WHERE p=1

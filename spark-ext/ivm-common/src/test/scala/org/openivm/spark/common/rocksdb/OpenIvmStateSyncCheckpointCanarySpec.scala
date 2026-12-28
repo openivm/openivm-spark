@@ -760,6 +760,48 @@ class OpenIvmStateSyncCheckpointCanarySpec extends AnyFunSpec with BeforeAndAfte
       }
     }
 
+    it("binds reused V3 request coverage to the committed manifest and invalidates it on mutation") {
+      val remote = newDir("incremental-coverage-remote")
+      val spark = newSpark(
+        "incremental-coverage",
+        remote,
+        Seq(
+          FeatureGate.StatePathKey                   -> newDir("incremental-coverage-local").getAbsolutePath,
+          FeatureGate.StateSyncIncrementalEnabledKey -> "true"
+        )
+      )
+      val marker = OpenIvmStatePaths.openIvmRoot(spark).resolve("marker")
+      def mutate(value: Byte): Unit = OpenIvmStateBarrier.withMutation(spark) {
+        Files.createDirectories(marker.getParent)
+        Files.write(marker, Array(value))
+        ()
+      }
+      def publish(id: String): Unit = {
+        setRequestId(spark, id)
+        OpenIvmStateSync.backupNow(spark)
+      }
+      mutate(1)
+      publish("initial")
+      publish("covered")
+      val generation = committedGenerations(spark, remote.toURI.toString).last
+      val manifest   = new File(remote, ".openivm-state-sync/snapshots/" + generation + "/manifest.v3")
+      val hash       = OpenIvmSnapshotArchive.sha256(manifest)
+      receipts.get(0).published shouldBe true
+      receipts.get(1).reused shouldBe true
+      receipts.get(1).publicationGeneration shouldBe Some(generation)
+      receipts.get(1).archiveBytes shouldBe Some(manifest.length())
+      receipts.get(1).archiveSha256 shouldBe Some(hash)
+      mutate(2)
+      OpenIvmStateSync.setBeforeSnapshotCommitHookForTesting(() => throw new java.io.IOException("interrupted"))
+      try intercept[java.io.IOException](publish("failed"))
+      finally OpenIvmStateSync.setBeforeSnapshotCommitHookForTesting(null)
+      receipts.get(2).acknowledged shouldBe false
+      publish("retried")
+      receipts.get(3).published shouldBe true
+      receipts.get(3).archiveSha256 should not be Some(hash)
+      committedGenerations(spark, remote.toURI.toString).size shouldBe 2
+    }
+
     it("reuses committed coverage with a disjoint sink, and reports capture and commit failures honestly") {
       val fixtureRoot  = newDir("telemetry-coverage")
       val remote       = new File(fixtureRoot, "remote")
@@ -929,6 +971,39 @@ class OpenIvmStateSyncCheckpointCanarySpec extends AnyFunSpec with BeforeAndAfte
       }
     }
 
+    it("keeps a disjoint sink disjoint while its directory is created and removed concurrently") {
+      val fixtureRoot = newDir("telemetry-sink-race")
+      val state       = new File(fixtureRoot, "state")
+      val sink        = new File(fixtureRoot, "sink")
+      state.mkdirs()
+      val root    = state.toPath.toRealPath()
+      val uri     = sink.getAbsoluteFile.toURI.toString
+      val conf    = new org.apache.hadoop.conf.Configuration()
+      val stop    = new AtomicBoolean(false)
+      val toggles = new AtomicInteger()
+      val toggler = new Thread(new Runnable {
+        override def run(): Unit =
+          while (!stop.get()) if (sink.mkdir() || sink.delete()) toggles.incrementAndGet()
+      })
+      toggler.start()
+      val rejected =
+        try {
+          val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(60)
+          var checks   = 0
+          var misses   = 0
+          while ((checks < 20000 || toggles.get() < 2000) && System.nanoTime() < deadline) {
+            if (!OpenIvmStateBarrier.telemetrySinkDisjoint(uri, conf, root)) misses += 1
+            checks += 1
+          }
+          misses
+        } finally {
+          stop.set(true)
+          toggler.join()
+        }
+      toggles.get() should be >= 2000
+      rejected shouldBe 0
+    }
+
     it("captures afresh for telemetry inside state and rejects ambiguous or aliased sinks") {
       val fixtureRoot = newDir("telemetry-overlap")
       val remote      = new File(fixtureRoot, "remote")
@@ -973,6 +1048,31 @@ class OpenIvmStateSyncCheckpointCanarySpec extends AnyFunSpec with BeforeAndAfte
       val zip     = new java.util.zip.ZipFile(archive)
       try zip.entries().asScala.exists(_.getName.endsWith(".jsonl")) shouldBe true
       finally zip.close()
+    }
+
+    it("keeps a disjoint queue sink tracked while its directory is being created") {
+      val fixture = newDir("sink-create-race").toPath
+      val state   = Files.createDirectories(fixture.resolve("state")).toRealPath()
+      val sink    = fixture.resolve("sink")
+      val conf    = new org.apache.hadoop.conf.Configuration()
+      val stop    = new AtomicBoolean(false)
+      val flipper = Future {
+        while (!stop.get()) {
+          Files.createDirectories(sink)
+          Files.deleteIfExists(sink)
+        }
+      }(scala.concurrent.ExecutionContext.global)
+      val rejected = new AtomicInteger()
+      try {
+        val deadline = System.nanoTime() + 2.seconds.toNanos
+        while (System.nanoTime() < deadline)
+          if (!OpenIvmStateBarrier.telemetrySinkDisjoint(sink.toUri.toString, conf, state)) rejected.incrementAndGet()
+      } finally {
+        stop.set(true)
+        Await.ready(flipper, 30.seconds)
+      }
+      rejected.get() shouldBe 0
+      OpenIvmStateBarrier.telemetrySinkDisjoint(state.resolve("queue").toUri.toString, conf, state) shouldBe false
     }
 
     it("accounts for independent queue writes without a span, profile, or synchronous sink") {
@@ -1166,14 +1266,6 @@ class OpenIvmStateSyncCheckpointCanarySpec extends AnyFunSpec with BeforeAndAfte
       noChange.archiveBytes shouldBe first.archiveBytes
       stopSpark(a1)
 
-      val sentinelDbPath = new File(stateB, "_openivm/sentinel/rocksdb").getAbsolutePath
-      val sentinelDb     = new OpenIvmRocksDB(sentinelDbPath, OpenIvmRocksDBConf.default, Seq("meta"))
-      sentinelDb.load()
-      sentinelDb.withBatch { batch =>
-        sentinelDb.put(batch, "meta", RocksDBCodec.utf8("state-b"), RocksDBCodec.utf8("local"))
-      }
-      sentinelDb.close()
-
       val b = newSpark(
         "checkpoint-root-b",
         remote,
@@ -1182,21 +1274,9 @@ class OpenIvmStateSyncCheckpointCanarySpec extends AnyFunSpec with BeforeAndAfte
           FeatureGate.StateSyncUriKey -> remote.getAbsolutePath
         )
       )
-      RefreshProfileCatalog.ensureTables(b)
-      RefreshProfileCatalog.record(
-        b,
-        Seq(
-          RefreshProfileRow(
-            "root-b-only",
-            "canary.profile_only",
-            Timestamp.valueOf("2025-01-01 00:00:00"),
-            0,
-            "profile_only_fixture",
-            7L,
-            "operation_id=root-b-only"
-          )
-        )
-      )
+      RefreshProfileCatalog.scanAll(b).map(_.refreshId) shouldBe Seq("root-a-before")
+      RefreshProfileCatalog.removeAll(b)
+      recordProfile(b, "root-b-only")
       RefreshProfileCatalog.scanAll(b).map(_.refreshId) shouldBe Seq("root-b-only")
       setRequestId(b, "root-b-only")
       OpenIvmStateSync.backupNow(b)
@@ -1205,11 +1285,18 @@ class OpenIvmStateSyncCheckpointCanarySpec extends AnyFunSpec with BeforeAndAfte
       second.reused shouldBe false
       stopSpark(b)
 
+      val stale = newSpark("checkpoint-stale-root-a", remote, Seq(FeatureGate.StatePathKey -> stateA.getAbsolutePath))
+      intercept[java.io.IOException](OpenIvmStateSync.maybeRestore(stale)).getMessage should include(
+        "incomplete local state"
+      )
+      stopSpark(stale)
+      deleteRecursively(new File(stateA, "_openivm"))
       val a2 = newSpark(
         "checkpoint-root-a-after-sharing",
         remote,
         Seq(FeatureGate.StatePathKey -> stateA.getAbsolutePath)
       )
+      RefreshProfileCatalog.scanAll(a2).map(_.refreshId) shouldBe Seq("root-b-only")
       recordProfile(a2, "root-a-after-sharing")
       setRequestId(a2, "root-a-after-sharing")
       OpenIvmStateSync.backupNow(a2)

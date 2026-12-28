@@ -75,13 +75,15 @@ trait ChangePropagation {
    * Default impl runs `spark.sql(buildSourceDeltaViewSql(...))`; CDF impl
    * overrides this to bypass SQL parsing of the `table_changes()` TVF.
    * Returns the SQL string that was effectively executed (for diagnostic
-   * logging).
+   * logging). `readColumns` are the source columns the refreshing view reads,
+   * when known.
    */
   def registerSourceDeltaView(
       spark: SparkSession,
       sourceTable: String,
       sourceSchema: StructType,
-      batches: Seq[ChangeBatch]
+      batches: Seq[ChangeBatch],
+      readColumns: Option[Set[String]] = None
   ): String = {
     if (batches.isEmpty) {
       registerEmptyDeltaView(spark, sourceTable, sourceSchema)

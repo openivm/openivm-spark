@@ -152,14 +152,22 @@ class MaintenanceCursorProofSpec extends IvmParitySpecBase("maintenance-cursor-p
         if (outcome == "cdf_net_zero_skip") sql(s"DELETE FROM ${mv}_items WHERE id=2")
       }
       var fired = false
-      val result = CommandConcurrencyInjection.withBeforeRefreshFinalize {
+      def run() = CommandConcurrencyInjection.withBeforeRefreshFinalize {
         sql(s"DROP TABLE ${mv}_events")
         sql(s"CREATE TABLE ${mv}_events (id INT) USING DELTA")
         sql(s"INSERT INTO ${mv}_events VALUES (3)")
         fired = true
       }(guarded(mv))
+      // A skip publishes the collected cut, so a replaced input refuses it before any write.
+      if (outcome == "incremental_executed") run() shouldBe outcome
+      else {
+        val before = state(mv)
+        intercept[IllegalArgumentException](run()).getMessage should include(
+          s"CDF input '$input' changed physical identity after collection"
+        )
+        state(mv) shouldBe before
+      }
       fired shouldBe true
-      result shouldBe outcome
       CdfWatermarkCatalog.get(spark, mv, input) shouldBe Some(0L)
     }
   }

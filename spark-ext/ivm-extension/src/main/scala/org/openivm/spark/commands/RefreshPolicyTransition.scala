@@ -1,8 +1,12 @@
 package org.openivm.spark.commands
 
+import java.util.UUID
+
+import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.{AnalysisException, DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
+import org.apache.spark.sql.delta.{DeltaLog, Snapshot}
 import org.apache.spark.sql.types.StructType
 import org.openivm.spark.common._
 import org.openivm.spark.compiler.{
@@ -12,6 +16,9 @@ import org.openivm.spark.compiler.{
   SparkExpressionPrepass,
   SparkTimeTravelSql
 }
+
+import scala.util.Try
+import scala.util.control.NonFatal
 
 private[commands] object RefreshPolicyTransition {
   import MvCommandHelper._
@@ -36,7 +43,7 @@ private[commands] object RefreshPolicyTransition {
   private def wrapperCrossed(upstream: MvMetadata, b: CdfChangeBatch): Boolean =
     upstream.properties.get(WrapperVersionKey).exists(v => crosses(b, v.toLong))
 
-  private def isWrapped(upstream: MvMetadata): Boolean =
+  def isWrapped(upstream: MvMetadata): Boolean =
     upstream.usesBackingDataTable && wrapper(upstream) != ((None, None))
 
   private def feeds(spark: SparkSession, b: CdfChangeBatch, upstream: MvMetadata): Boolean =
@@ -107,18 +114,71 @@ private[commands] object RefreshPolicyTransition {
     removed.withColumn("openivm_multiplicity", lit(-1)).unionByName(added.withColumn("openivm_multiplicity", lit(1)))
   }
 
+  private def deltaLog(spark: SparkSession, layout: LayoutBatch): DeltaLog = layout.wrapped match {
+    case Some(upstream) => DeltaTableVersion.requireSnapshot(spark, upstream.location).deltaLog
+    case None =>
+      val source = layout.batch.baseTable
+      DeltaTableVersion
+        .deltaLogFromPlan(spark.table(source).queryExecution.analyzed)
+        .getOrElse(throw new IllegalStateException(s"Source '$source' has no committed Delta backing"))
+  }
+
+  /** Why the rows at either end of `layout`'s range can no longer be read, or `None` when they can: log cleanup no
+    * longer rebuilds that version, or VACUUM removed a file it holds. Age alone is no loss, since
+    * [[registerLayoutDelta]] reads each version's snapshot without Delta's time-travel retention check (#347).
+    */
+  def unavailableReason(spark: SparkSession, layout: LayoutBatch): Option[String] = {
+    val b      = layout.batch
+    val log    = deltaLog(spark, layout)
+    val latest = log.update().version
+    val (code, route) = layout.wrapped match {
+      case None    => ("policy_layout_unavailable", "across that view's refresh-policy change")
+      case Some(_) => ("public_view_history_unavailable", "through that view's HAVING or LIMIT filter")
+    }
+    Seq(b.startVersionExclusive, b.endVersionInclusive).distinct.iterator
+      .flatMap { version =>
+        val gap =
+          try {
+            log.getSnapshotAt(version)
+            val (missing, retired) = RefreshStartHeads.missingRetired(log, version, latest)
+            missing.headOption.map(file =>
+              s"VACUUM removed ${missing.size} of the $retired files later commits retired, e.g. $file"
+            )
+          } catch {
+            case NonFatal(error) if CdfChangeAvailability.isChangeDataUnavailable(error) =>
+              val detail = Option(error.getMessage).getOrElse("").split('\n').headOption.getOrElse("")
+              Some(s"the Delta log no longer rebuilds it: ${error.getClass.getSimpleName}: $detail")
+          }
+        gap.map(why => s"$code (${b.baseTable} at version $version, which this view reads $route: $why)")
+      }
+      .toSeq
+      .headOption
+  }
+
+  /** Whether the start of `layout`'s range is older than `delta.deletedFileRetentionDuration`. Delta 4.2 refuses time
+    * travel to such a version, and VACUUM may remove its files during the refresh.
+    */
+  def aged(spark: SparkSession, layout: LayoutBatch): Boolean = {
+    val log = deltaLog(spark, layout)
+    try CollectedChangeFeed.pastRetention(log.update(), layout.batch.startVersionExclusive)
+    catch { case NonFatal(error) if CdfChangeAvailability.isChangeDataUnavailable(error) => true }
+  }
+
+  /** `detach` materializes the delta before the refresh writes, for a range whose start [[aged]]. */
   def registerLayoutDelta(
       spark: SparkSession,
       layout: LayoutBatch,
-      schema: StructType
+      schema: StructType,
+      detach: DataFrame => DataFrame
   ): CdfChangePropagation.RegisteredDeltaView = {
-    val b = layout.batch
-    def snapshot(version: Long) = layout.wrapped match {
-      case Some(upstream) => publicSnapshot(spark, upstream, schema, PublicOutputNames.of(upstream.properties), version)
-      case None           => MvProjectionSource.read(spark, b.baseTable, Map("versionAsOf" -> version.toString))
+    val b   = layout.batch
+    val log = deltaLog(spark, layout)
+    def snapshot(version: Long) = {
+      val rows = RefreshStartHeads.read(spark, log.getSnapshotAt(version))
+      layout.wrapped.fold(MvProjectionSource.projectRows(spark, b.baseTable, rows))(publicRows(spark, _, schema, rows))
     }
     val name = StagingDeltaView.deltaViewName(b.baseTable)
-    signedRows(snapshot(b.startVersionExclusive), snapshot(b.endVersionInclusive))
+    detach(signedRows(snapshot(b.startVersionExclusive), snapshot(b.endVersionInclusive)))
       .withColumn("openivm_timestamp", org.apache.spark.sql.functions.current_timestamp())
       .createOrReplaceTempView(name)
     CdfChangePropagation.RegisteredDeltaView(b, name, schema)
@@ -177,22 +237,196 @@ private[commands] object RefreshPolicyTransition {
     )
   }
 
+  /** `bind` rewrites the generated read, for example to a snapshot the refresh recorded. */
   def publicSnapshot(
       spark: SparkSession,
       meta: MvMetadata,
       schema: StructType,
       names: PublicOutputNames,
-      version: Long
+      version: Long,
+      bind: String => String = identity
+  ): DataFrame =
+    publicView(spark, meta, schema, names, s"delta.`${meta.location.replace("`", "``")}` VERSION AS OF $version", bind)
+
+  /** `meta`'s public view over `rows`, the rows of its backing table at one version. */
+  private def publicRows(spark: SparkSession, meta: MvMetadata, schema: StructType, rows: DataFrame): DataFrame = {
+    val view = s"openivm_layout_rows_${UUID.randomUUID().toString.replace("-", "")}"
+    rows.createOrReplaceTempView(view)
+    // The returned plan is analyzed, so it no longer looks the view up by name.
+    try publicView(spark, meta, schema, PublicOutputNames.of(meta.properties), s"`$view`", identity)
+    finally spark.catalog.dropTempView(view)
+  }
+
+  private def publicView(
+      spark: SparkSession,
+      meta: MvMetadata,
+      schema: StructType,
+      names: PublicOutputNames,
+      relation: String,
+      bind: String => String
   ): DataFrame = {
-    val path   = meta.location.replace("`", "``")
     val filter = meta.properties.get("_ivm_having_pred").map(p => s" WHERE ($p)").getOrElse("")
     val suffix = meta.backingViewSuffix.getOrElse("")
-    val raw    = spark.sql(s"SELECT * FROM delta.`$path` VERSION AS OF $version$filter $suffix")
+    val raw    = spark.sql(bind(s"SELECT * FROM $relation$filter $suffix"))
     MvProjectionSource.project(raw, schema, names = names)
   }
 
   /** Journaled backing version that the public view was pinned to while its filter or limit changes. */
   val ViewPinVersionKey = "_ivm_policy_view_pin_version"
+
+  /** Whether a RESTORE of the view's own table at `location` to `version` returns every file that version holds: log
+    * cleanup removes the version and VACUUM the files it re-adds (#337).
+    */
+  def restorable(spark: SparkSession, location: String, version: Long): Boolean =
+    scala.util
+      .Try {
+        val log = DeltaLog.forTable(spark, new Path(location))
+        RefreshCommitEvidence.restorable(spark, log.getSnapshotAt(version), log.update())
+      }
+      .getOrElse(false)
+
+  /** The version a stopped switch pinned the public view to, once no RESTORE returns to it. The switch can never
+    * finish, and only DROP and CREATE, or CREATE OR REPLACE, rebuild the view (#344).
+    */
+  def wedgedPin(spark: SparkSession, meta: MvMetadata): Option[Long] =
+    meta.properties
+      .get(ViewPinVersionKey)
+      .flatMap(raw => scala.util.Try(raw.toLong).toOption)
+      .filterNot(restorable(spark, meta.location, _))
+
+  /** What rebuilds a view whose interrupted switch can never finish: DROP, which also drops the views and streaming
+    * tables that read it, and CREATE.
+    */
+  def wedgedRecovery(spark: SparkSession, view: String, meta: MvMetadata): String =
+    dropAndCreate(view, readers(spark, meta))
+
+  /** What rebuilds a view that no refresh can rebuild in place: CREATE OR REPLACE, where a replacement accepts the
+    * view, otherwise DROP, which also drops the views and streaming tables that read it, and CREATE, naming why the
+    * replacement refuses it (#451).
+    */
+  def redefinitionRecovery(spark: SparkSession, view: String, meta: MvMetadata): String = {
+    val read = readers(spark, meta)
+    scala.util.Try(MaterializedViewReplacement.refusal(spark, meta.name, meta)) match {
+      case scala.util.Success(None) =>
+        s"Restate it with CREATE OR REPLACE MATERIALIZED VIEW, or ${dropAndCreate(view, read)}"
+      case scala.util.Success(Some(reason)) => s"CREATE OR REPLACE refuses it, as $reason: ${dropAndCreate(view, read)}"
+      case _                                => dropAndCreate(view, read)
+    }
+  }
+
+  /** What rebuilds a view whose stopped switch can never finish, as its refused reads and refreshes name it (#379):
+    * CREATE OR REPLACE, which dbt's --full-refresh runs, where a replacement would accept the view once it releases the
+    * stale journal, otherwise [[wedgedRecovery]].
+    */
+  def pinnedRecovery(spark: SparkSession, view: String, meta: MvMetadata): String = {
+    val read = readers(spark, meta)
+    if (read) s"Other views or streaming tables read it, so CREATE OR REPLACE refuses it: ${dropAndCreate(view, read)}"
+    else if (
+      scala.util
+        .Try(MaterializedViewReplacement.refusal(spark, meta.name, withoutStaleJournal(spark, meta)).isEmpty)
+        .getOrElse(false)
+    )
+      s"Run CREATE OR REPLACE MATERIALIZED VIEW $view with its definition, as dbt run --full-refresh does, or " +
+        dropAndCreate(view, read)
+    else dropAndCreate(view, read)
+  }
+
+  private def readers(spark: SparkSession, meta: MvMetadata): Boolean =
+    scala.util.Try(MaterializedViewReplacement.readBy(spark, meta)).getOrElse(true)
+
+  private def dropAndCreate(view: String, read: Boolean): String =
+    if (read)
+      s"DROP MATERIALIZED VIEW $view, which also drops the views and streaming tables that read it, and CREATE " +
+        "them again"
+    else s"DROP MATERIALIZED VIEW $view and CREATE it again"
+
+  private val JournalKeys =
+    Seq(MvMetadata.SourceVersionAdvancePreMvVersionKey, MvMetadata.SourceVersionAdvanceCascadePathKey)
+
+  /** `meta` without the journal of an interrupted apply whose journaled version no RESTORE returns to, as
+    * [[releaseJournal]] leaves it.
+    */
+  def withoutStaleJournal(spark: SparkSession, meta: MvMetadata): MvMetadata = {
+    val journaled = meta.properties.get(JournalKeys.head).flatMap(raw => scala.util.Try(raw.toLong).toOption)
+    if (journaled.forall(restorable(spark, meta.location, _))) meta
+    else meta.copy(properties = meta.properties -- JournalKeys)
+  }
+
+  /** Clears the journal of an interrupted apply whose journaled version no RESTORE returns to, as recovery does, so
+    * that DROP and CREATE OR REPLACE do not wait on it. A pin stays, as the marker that the public view cannot return
+    * to its committed layout. Returns the registration as it is now.
+    */
+  def releaseJournal(spark: SparkSession, meta: MvMetadata): MvMetadata = {
+    val released = withoutStaleJournal(spark, meta)
+    if (released eq meta) return meta
+    meta.properties.get(JournalKeys(1)).foreach { path =>
+      StagingCatalog.removeStagingPathEverywhere(spark, path)
+      val staged = new Path(path)
+      val fs     = staged.getFileSystem(spark.sessionState.newHadoopConf())
+      if (fs.exists(staged)) fs.delete(staged, /* recursive = */ true)
+    }
+    MvCatalog.upsert(spark, released)
+    released
+  }
+
+  /** A switch journals, and for a HAVING or Top-K view pins its public view to, the latest version of the view's own
+    * table, and reads that version again after it rewrites the table. Once that version's log is older than the
+    * table's log retention, cleanup at the checkpoint of the rewrite's commit removes it and wedges the view (#344).
+    * Such a table first gets a commit that changes nothing, re-setting OpenIVM's own marker, and a checkpoint at that
+    * commit, so the version the switch pins stays readable until the retention passes again. That checkpoint can let
+    * cleanup remove the version the view records, so when the rows at the head were proven to be the recorded rows
+    * before it, the view records the new commit instead. Returns the registration as it is now.
+    */
+  def anchor(spark: SparkSession, meta: MvMetadata): MvMetadata = {
+    val log    = DeltaLog.forTable(spark, new Path(meta.location))
+    val head   = log.update()
+    val marker = head.metadata.configuration.get(CreateRecoveryWatermarksMarker)
+    if (head.version < 0L || marker.isEmpty || !RefreshStartHeads.expiring(head)) return meta
+    val view = metaName(meta.name)
+    // None: no completed-refresh witness to keep. Some(None): a stale witness, which a refresh must handle as a lag.
+    val witness =
+      if (!interceptWitnessEnabled(spark)) None
+      else
+        meta.properties.get(StagingCatalog.CompletedRefreshTokenKey).map { token =>
+          StagingCatalog
+            .completedRefreshWitness(spark, view)
+            .filter(w => w.token == token && w.dataVersion == meta.lastVersion)
+        }
+    val recorded = witness.forall(_.nonEmpty) && (head.version == meta.lastVersion ||
+      scala.util.Try(DeltaInputRefresh.provesMaintenance(log, meta.lastVersion, head)).getOrElse(false))
+    CommandLocalState.withDmlBypass {
+      spark
+        .sql(
+          s"ALTER TABLE delta.`${meta.location.replace("`", "``")}` SET TBLPROPERTIES " +
+            s"('$CreateRecoveryWatermarksMarker' = '${marker.get.replace("'", "\\'")}')"
+        )
+        .collect()
+    }
+    val anchored = log.update()
+    def checkpointed: Boolean = {
+      val fs = log.logPath.getFileSystem(spark.sessionState.newHadoopConf())
+      Option(fs.globStatus(new Path(log.logPath, f"${anchored.version}%020d.checkpoint*"))).exists(_.nonEmpty)
+    }
+    if (!checkpointed) log.checkpoint(anchored)
+    if (!checkpointed)
+      throw new AnalysisException(
+        "_LEGACY_ERROR_TEMP_2273",
+        Map(
+          "message" ->
+            (s"Materialized view ${sqlIdent(meta.name)} cannot change its refresh policy: the log of its Delta table " +
+              s"is older than its log retention and checkpointing version ${anchored.version} failed, so log cleanup " +
+              "could remove the version the change pins. Nothing was rewritten; retry the change")
+        )
+      )
+    if (!recorded) return meta
+    // Recorded before the witness, so a stop in between leaves a stale witness, which a refresh handles as a lag.
+    val acknowledged = meta.copy(lastVersion = anchored.version)
+    MvCatalog.upsert(spark, acknowledged)
+    witness.flatten.foreach(w =>
+      StagingCatalog.recordCompletedRefresh(spark, view, w.token, anchored.version, w.tableId)
+    )
+    acknowledged
+  }
 
   /** The read-time HAVING filter and Top-K suffix that the public view applies over the backing table. */
   def wrapper(meta: MvMetadata): (Option[String], Option[String]) =
@@ -225,6 +459,28 @@ private[commands] object RefreshPolicyTransition {
       having.fold("")(p => s" WHERE ($p)") + suffix.fold("")(s => s" $s")
   }
 
+  /** A quiet HAVING/Top-K source supplies no change rows, but its name must still be the wrapper
+    * `upstream` renders over the whole live backing table collected at `end`. Neither a substituted
+    * body nor a projection marker stands in for that definition.
+    */
+  def verifyQuietWrapper(
+      spark: SparkSession,
+      name: String,
+      rows: DataFrame,
+      end: Snapshot,
+      upstream: MvMetadata
+  ): Unit = {
+    val identity = (normalizeDeltaPath(end.deltaLog.dataPath), end.metadata.id)
+    val bound = isWrapped(upstream) &&
+      upstream.properties.get(MvMetadata.TargetDeltaTableIdKey).contains(end.metadata.id) &&
+      mvBackingIdentity(spark, upstream).contains(identity) &&
+      scala.util
+        .Try(spark.sql(viewSql(spark, upstream.name, upstream, rows.schema, None)))
+        .toOption
+        .exists(expected => CdfCreateSnapshots.sameWrapper(rows, expected, end))
+    require(bound, s"CDF source '$name' must be the registered HAVING/Top-K view over its whole Delta backing table")
+  }
+
   /** Freezes the public view in `meta`'s shape over the backing table at `version`, so readers keep the
     * committed result while the backing table and the view's filter or limit change. */
   def pinView(spark: SparkSession, name: TableIdentifier, meta: MvMetadata, schema: StructType, version: Long): Unit = {
@@ -240,6 +496,79 @@ private[commands] object RefreshPolicyTransition {
       spark.sql(s"ALTER VIEW ${sqlIdent(name)} SET TBLPROPERTIES ('${MvProjectionSource.CatalogProperty}' = 'true')")
   }
 
+  /** The error class of a refresh or ALTER that a Delta subscription refuses. */
+  val SubscriptionErrorClass = "MATERIALIZED_VIEW_SUBSCRIPTION_CHANGE_REFUSED"
+
+  /** The reason and error with which the Delta subscription `meta`, a view that reads relation-local Delta inputs,
+    * refuses this refresh or ALTER, if it does. It isn't repaired from the witness of a refresh its recorded state
+    * doesn't describe, pins no source versions to advance, and has no FULL form. A switch among AUTO, INCREMENTAL and
+    * INCREMENTAL STRICT writes nothing: every refresh proves its inputs and its own table under each of them, and only
+    * AUTO rebuilds the view when that proof fails. So a switch to INCREMENTAL or INCREMENTAL STRICT needs its own
+    * table to hold the rows its last refresh recorded, and a switch to AUTO, the remedy the others name, needs nothing.
+    *
+    * @param view        the view, as its errors name it
+    * @param policy      the policy an ALTER sets
+    * @param advance     whether the ALTER advances source versions
+    * @param unpublished whether the view's recorded state differs from the witness of its last completed refresh
+    */
+  def subscriptionRefusal(
+      spark: SparkSession,
+      view: String,
+      meta: MvMetadata,
+      policy: Option[RefreshPolicy],
+      advance: Boolean,
+      unpublished: Boolean
+  ): Option[(String, AnalysisException)] = {
+    def refusal(reason: String, message: String) =
+      Some(
+        reason -> new AnalysisException(
+          "_LEGACY_ERROR_TEMP_2273",
+          Map("message" -> s"$SubscriptionErrorClass: $message The view keeps its policy, rows and cursors.")
+        )
+      )
+    val rebuild = s"ALTER MATERIALIZED VIEW $view SET REFRESH POLICY AUTO lets its next refresh rebuild it from its " +
+      "inputs' current snapshots when its own table or an input's history can't be proven"
+    if (unpublished)
+      refusal(
+        "unpublished_refresh",
+        s"$view reads relation-local Delta inputs, and its recorded state differs from the witness of its last " +
+          "completed refresh, as an interrupted refresh leaves them. Such a view isn't repaired from that witness. " +
+          s"DROP MATERIALIZED VIEW $view and CREATE it again."
+      )
+    else if (advance)
+      refusal(
+        "source_version_advance",
+        s"Cannot advance the source versions of $view: it reads relation-local Delta inputs, which pin no VERSION AS " +
+          s"OF snapshot, and its cursors on them advance only through REFRESH MATERIALIZED VIEW $view."
+      )
+    else
+      policy.filter(_ != meta.refreshPolicy).flatMap {
+        case RefreshPolicy.Full =>
+          refusal(
+            "policy_full",
+            s"Cannot set REFRESH POLICY FULL on $view: it reads relation-local Delta inputs, and FULL recomputes a view " +
+              s"from its inputs' snapshots without reading their changes. Keep its policy; $rebuild. Or DROP " +
+              s"MATERIALIZED VIEW $view and CREATE it again with REFRESH POLICY FULL and no WITH options."
+          )
+        case RefreshPolicy.Auto => None
+        case maintained =>
+          val head = DeltaTableVersion.requireSnapshot(spark, meta.location)
+          MvStateLag.detect(spark, meta, head).flatMap { lag =>
+            val auto =
+              if (meta.refreshPolicy == RefreshPolicy.Auto) ""
+              else s"ALTER MATERIALIZED VIEW $view SET REFRESH POLICY AUTO, then "
+            refusal(
+              lag.reason,
+              s"Cannot set REFRESH POLICY ${maintained.sql} on $view: its own Delta table is at version " +
+                s"${lag.liveVersion}, whose rows aren't proven to be those of version ${meta.lastVersion}, which its " +
+                s"last refresh recorded (${lag.reason}), and ${maintained.sql} never rebuilds a view that reads " +
+                s"relation-local Delta inputs. Run ${auto}REFRESH MATERIALIZED VIEW $view, which rebuilds it under " +
+                s"AUTO, and set ${maintained.sql} again. Or DROP MATERIALIZED VIEW $view and CREATE it again."
+            )
+          }
+      }
+  }
+
   private def reject(meta: MvMetadata, policy: RefreshPolicy, detail: String): Nothing =
     throw new AnalysisException(
       "_LEGACY_ERROR_TEMP_2273",
@@ -248,6 +577,38 @@ private[commands] object RefreshPolicyTransition {
           s"Cannot set REFRESH POLICY ${policy.sql} on ${sqlIdent(meta.name)}: $detail"
       )
     )
+
+  /** Whether switching `meta`'s view to `policy` rebuilds its rows from its definition rather than only recording the
+    * policy. A switch to or from FULL does, and so does one to INCREMENTAL or INCREMENTAL STRICT that first binds a
+    * FULL_REFRESH view to a clock ([[prepare]]). This also counts such a switch that [[prepare]] then refuses, before
+    * any write.
+    */
+  def rebuilds(meta: MvMetadata, policy: RefreshPolicy): Boolean =
+    policy != meta.refreshPolicy && (policy == RefreshPolicy.Full || meta.refreshPolicy == RefreshPolicy.Full ||
+      meta.refreshType == RefreshTypeCode.FullRefresh && !meta.properties.contains(ClockedCdf.Property) &&
+      (policy == RefreshPolicy.Incremental || policy == RefreshPolicy.IncrementalStrict))
+
+  /** Puts back the policy `live` held once a same-definition CREATE OR REPLACE that switched its view to AUTO to
+    * recompute it fails before the statement's policy applies (#453). It writes the view's registration once and
+    * directly, undoing only that switch: an ALTER would check again the ownership and pins the switch checked, wait on
+    * the recovery a failed refresh leaves, and revalidate a policy the view already held, and any of those can refuse
+    * it. A restore that fails is kept on `failure`, the error the statement raises.
+    */
+  def restorePolicy(spark: SparkSession, name: TableIdentifier, live: MvMetadata, failure: Throwable): Unit =
+    if (live.refreshPolicy != RefreshPolicy.Auto)
+      try
+        MvCatalog.lookupForRelation(spark, name).filter(_.refreshPolicy == RefreshPolicy.Auto).foreach { switched =>
+          val restored =
+            if (live.refreshPolicy == RefreshPolicy.Full) prepare(spark, switched, RefreshPolicy.Full)
+            else
+              switched.copy(properties = switched.properties ++ MvMetadata.refreshPolicyProperties(live.refreshPolicy))
+          MvCatalog.upsert(spark, restored)
+        }
+      catch {
+        case restore: Throwable if NonFatal(restore) || restore.isInstanceOf[InterruptedException] =>
+          if (restore.isInstanceOf[InterruptedException]) Thread.currentThread().interrupt()
+          failure.addSuppressed(restore)
+      }
 
   def prepare(spark: SparkSession, meta: MvMetadata, policy: RefreshPolicy): MvMetadata = {
     val requested        = MvMetadata.refreshPolicyProperties(policy)
@@ -261,15 +622,107 @@ private[commands] object RefreshPolicyTransition {
       else None
     val clocked =
       if (meta.refreshType == RefreshTypeCode.FullRefresh && needsIncremental)
-        ClockedCdf.admit(spark, policy, meta.querySql, plan, meta.sourceTables)
+        ClockedCdf.admit(spark, policy, meta.querySql, plan, meta.sourceTables, meta.properties)
       else None
+    if (policy == RefreshPolicy.IncrementalStrict) {
+      // A registered view keeps the clock binding CREATE gave it, so only an unbound clock counts.
+      val bound = clocked.nonEmpty || meta.properties.contains(ClockedCdf.Property) ||
+        meta.properties.contains(DeltaSourcePolicy.Property)
+      val varying = MvDeterminism
+        .varyingExpressions(clocked.fold(plan)(_.plan.frozen))
+        .filterNot(e => bound && MvDeterminism.isTimeDependent(e))
+      val memo = new UniqueKeys.Memo
+      // REFRESH of a backed view runs its restored initial load, not the definition, so its window must be taken out
+      // of both. One that keeps hidden ordinal keys takes it out of the restored load alone, which carries them.
+      val restored = meta.properties
+        .get(SparkExpressionPrepass.RestoredInitialLoadProperty)
+        .filter(_ => meta.usesBackingDataTable)
+        .flatMap(sql => scala.util.Try(spark.sql(sql).queryExecution.analyzed).toOption)
+      val carried = restored.nonEmpty && HiddenOrdinalKeys.decode(meta.properties).nonEmpty
+      // Which DISTINCT lookups a refresh counts, and which window changes it traces, are properties of the program it
+      // runs, which ALTER compiles only for a view that needs one of those checks.
+      lazy val dry = scala.util
+        .Try(MvDryCompile.dryCompile(spark, meta.name, meta.querySql, policy = policy, properties = meta.properties))
+        .toOption
+      lazy val distinctProof =
+        if (DeduplicatedLookups.unmaintained(plan, meta.refreshType).isEmpty)
+          None
+        else dry.map(result => NestedDistinctMembership.proof(result.compiled.sql))
+      // So is whether it rewrites the change of an aggregate below another, for a view that aggregates another
+      // aggregate's groups.
+      lazy val groupProof =
+        if (!NestedGroups.nested(plan)) None
+        else dry.map(result => NestedGroupChanges.proof(result.compiled.sql))
+      val findings = Incrementalization.determinism(spark, plan, varying, memo) ++
+        ((if (carried) Nil else Seq(plan)) ++ restored.toSeq).flatMap { refreshed =>
+          Incrementalization.windowOverWindow(
+            refreshed,
+            policy,
+            meta.refreshType,
+            ChangePropagationFactory.forSession(spark),
+            ordinaryCut = !bound,
+            prefix = WindowPartitionKeys.recordedPrefix(meta.properties)
+          ) ++ Incrementalization.untracedLookup(
+            refreshed,
+            policy,
+            meta.refreshType,
+            ChangePropagationFactory.forSession(spark)
+          ) ++ Incrementalization.deduplicatedLookup(
+            spark,
+            refreshed,
+            policy,
+            meta.refreshType,
+            ChangePropagationFactory.forSession(spark),
+            distinctProof
+          ) ++ Incrementalization.nestedGroups(refreshed, policy, meta.refreshType, groupProof)
+        }.distinct
+      if (findings.nonEmpty) reject(meta, policy, findings.head.code + Incrementalization.lines(findings))
+      // As CREATE and EXPLAIN do, trace a change to each input to the window partitions the refresh repairs, in the plan
+      // it runs, and refuse with the refresh's reason a change it couldn't trace (#458).
+      val (sources, schemas, _, _) = collectSourceSchemas(plan)
+      val untraced = Incrementalization.untracedWindow(
+        spark,
+        restored.getOrElse(plan),
+        policy,
+        meta.refreshType,
+        ChangePropagationFactory.forSession(spark),
+        ordinaryCut = !bound,
+        meta.name,
+        dry.fold(Seq.empty[String])(_.rewrittenStatements),
+        sources,
+        schemas,
+        meta.properties.get(OrdinalSuffix.UniquePrefixKey).fold(Seq.empty[String])(OrdinalSuffix.decodePrefix)
+      )
+      if (untraced.nonEmpty) reject(meta, policy, untraced.head.code + Incrementalization.lines(untraced))
+      // So do they a grouped join whose STRICT refresh can't key the groups it recomputes (#498).
+      val untracedGroups = Incrementalization.untracedGroup(
+        spark,
+        plan,
+        restored.getOrElse(plan),
+        policy,
+        meta.refreshType,
+        ChangePropagationFactory.forSession(spark),
+        ordinaryCut = !bound,
+        having =
+          meta.usesBackingDataTable && !MvProjectionSource.isProjection(spark, MvCommandHelper.sqlIdent(meta.name)),
+        meta.name,
+        dry.fold(Seq.empty[String])(_.rewrittenStatements),
+        sources,
+        schemas
+      )
+      if (untracedGroups.nonEmpty)
+        reject(meta, policy, untracedGroups.head.code + Incrementalization.lines(untracedGroups))
+    }
     if (policy == RefreshPolicy.Full) {
       val obsolete = Set(
         MvMetadata.CompiledInitialLoadSqlKey,
         SparkExpressionPrepass.RestoredInitialLoadProperty,
+        HiddenOrdinalKeys.Property,
         MvMetadata.LastCostModelHintKey,
         CdfCreateSnapshots.Property,
         ClockedCdf.Property,
+        ClockedCdf.UnionPushdownProperty,
+        ClockWindow.Property,
         "_ivm_grouped_window_input_v1",
         "_ivm_group_keys",
         "_ivm_count_col",
@@ -289,13 +742,23 @@ private[commands] object RefreshPolicyTransition {
       )
     } else if (clocked.nonEmpty) {
       val program = clocked.get
-      ChangePropagationFactory.forSession(spark).validateSources(spark, meta.sourceTables)
+      ChangePropagationFactory
+        .forSession(spark)
+        .validateSources(spark, meta.sourceTables.filterNot(LogInputs.recorded(meta.properties).contains))
       val c = program.classification
+      // A full refresh never ran the load its compile stored, which can still name the compile bridge's stand-ins for
+      // Spark-only expressions (#447). A clocked program, as CREATE gives one, has no compiled load; a restored load
+      // stays only to carry hidden ordinal keys.
+      val compiledLoad = meta.properties.keySet.filter { key =>
+        key == MvMetadata.CompiledInitialLoadSqlKey || key.startsWith("_ivm_compile_cache") ||
+        key == SparkExpressionPrepass.RestoredInitialLoadProperty &&
+        !meta.properties.contains(HiddenOrdinalKeys.Property)
+      }
       meta.copy(
         refreshType = c.refreshType,
         refreshTypeName = c.refreshTypeName,
-        properties = meta.properties ++ requested ++ program.state ++
-          MvMetadata.cascadeViewDeltaProperties(c.emitsCascadeViewDelta) ++
+        properties = meta.properties -- compiledLoad -- Seq(ClockedCdf.UnionPushdownProperty, ClockWindow.Property) ++
+          requested ++ program.state ++ MvMetadata.cascadeViewDeltaProperties(c.emitsCascadeViewDelta) ++
           MvMetadata.refreshClassificationProperties(c.compileRefreshTypeName, c.reason)
       )
     } else if (sourceFreeClassification.nonEmpty) {
@@ -328,7 +791,13 @@ private[commands] object RefreshPolicyTransition {
     } else {
       val (sources, schemas, compileSchemas, shortToQual) = collectSourceSchemas(plan)
       require(sources.toSet == meta.sourceTables.toSet, "Source bindings changed since CREATE")
-      ChangePropagationFactory.forSession(spark).validateSources(spark, sources)
+      requireDistinctCdfSourceNames(spark, sources)
+      // A view switched to an incremental policy reads its sources without a change data feed from their logs.
+      val propagation = ChangePropagationFactory.forSession(spark)
+      val logInputs =
+        (LogInputs.recorded(meta.properties) ++
+          (if (propagation.mode == ChangeFeedMode.Cdf) LogInputs.eligible(spark, sources) else Nil)).distinct
+      propagation.validateSources(spark, sources.filterNot(logInputs.contains))
       val binding = requirePinBinding(
         spark,
         SparkTimeTravelSql.PinIdentityOperation.Refresh,
@@ -371,7 +840,18 @@ private[commands] object RefreshPolicyTransition {
             overrideClass = Some(authoritativeFullRefreshClassification("COMPILE_FAILED", "compile_failed"))
             CompiledRefresh(RefreshTypeCode.FullRefresh, RefreshTypeCode.FullRefreshName, "", "")
         }
-      lazy val sparkInitialLoadSql = restoreSparkInitialLoad(compiled, bridge, request)
+      // A table an earlier build created keeps each column a ranking function feeds at the type it stores.
+      lazy val sparkInitialLoadSql =
+        restoreSparkInitialLoad(
+          compiled,
+          bridge,
+          request,
+          ExactDecimalAverage.definitionColumns(plan),
+          RankingCasts.storedAsDefined(
+            RankingCasts.definitionColumns(plan),
+            Try(DeltaLog.forTable(spark, new Path(meta.location)).update().metadata.schema).getOrElse(new StructType())
+          )
+        )
       val topK =
         validateTopKViewSpec(
           spark,
@@ -379,8 +859,8 @@ private[commands] object RefreshPolicyTransition {
           sparkInitialLoadSql,
           plan.output.map(_.name)
         )
-      val having =
-        if (compiled.refreshType == RefreshTypeCode.AggregateHaving) extractHavingPredicateSql(plan) else None
+      val publicationHaving = publicationHavingPredicate(spark, compiled.refreshType, bridge, plan, sparkInitialLoadSql)
+      val having            = publicationHaving.toOption.flatten
       val classification = classifyEffectiveRefreshType(
         compiled,
         meta.name.table,
@@ -397,33 +877,63 @@ private[commands] object RefreshPolicyTransition {
         ),
         computeUpstreamSnapshotTriggerDetail(computeUpstreamMvByQual(spark, sources)),
         having,
-        computeAggregateHavingDataColumns(spark, compiled, meta.querySql),
-        overrideClass
+        computeAggregateHavingDataColumns(spark, compiled, meta.querySql, sparkInitialLoadSql),
+        overrideClass,
+        publicationHaving.swap.toOption,
+        unmaintained(plan)
       )
       if (needsIncremental && classification.refreshType == RefreshTypeCode.FullRefresh)
-        reject(meta, policy, classification.reason)
+        reject(meta, policy, classificationReason(classification, publicationHaving.swap.toOption))
       val incremental = classification.refreshType != RefreshTypeCode.FullRefresh
-      if (incremental && MvDeterminism.varyingExpressions(plan).nonEmpty && !FeatureGate.allowNonDeterministic(spark))
+      // Spark cannot run every program the compiler emits. One it cannot run is handled as at CREATE.
+      val verdict =
+        if (!incremental) classification
+        else
+          MvDryCompile
+            .validatedProgram(
+              spark,
+              meta.name,
+              classification,
+              refuse = if (needsIncremental) Some((detail: String) => reject(meta, policy, detail)) else None,
+              program = candidate =>
+                MvDryCompile.dryRewrite(
+                  spark,
+                  meta.name,
+                  meta.location,
+                  compiled,
+                  candidate,
+                  topK,
+                  meta.querySql,
+                  schemas,
+                  binding.friendlyByShort,
+                  binding.resolvedPins,
+                  bridge,
+                  pathBindUserFullQuery(meta.name, meta.querySql, binding, sources, binding.resolvedPins)
+                )
+            )
+            ._1
+      val maintained = verdict.refreshType != RefreshTypeCode.FullRefresh
+      if (maintained && MvDeterminism.varyingExpressions(plan).nonEmpty && !FeatureGate.allowNonDeterministic(spark))
         reject(meta, policy, "definition contains random or time-dependent expressions")
-      val havingPred = having.filter(_ => classification.refreshType == RefreshTypeCode.AggregateHaving)
-      val suffix     = topK.suffixSql.filter(_ => incremental)
+      val havingPred = having.filter(_ => maintained)
+      val suffix     = topK.suffixSql.filter(_ => maintained)
       if ((suffix.nonEmpty || havingPred.nonEmpty) && !meta.usesBackingDataTable)
         reject(meta, policy, "this incremental strategy requires a public view over a backing table")
-      val initial = if (incremental && compiled.initialLoadSql.nonEmpty) {
+      val initial = if (maintained && compiled.initialLoadSql.nonEmpty) {
         Map(
           MvMetadata.CompiledInitialLoadSqlKey               -> compiled.initialLoadSql,
           SparkExpressionPrepass.RestoredInitialLoadProperty -> sparkInitialLoadSql
         )
       } else Map.empty[String, String]
       val properties = meta.properties ++ requested ++ initial ++
-        MvMetadata.cascadeViewDeltaProperties(classification.emitsCascadeViewDelta) ++
-        MvMetadata.refreshClassificationProperties(classification.compileRefreshTypeName, classification.reason) ++
+        MvMetadata.cascadeViewDeltaProperties(verdict.emitsCascadeViewDelta) ++
+        MvMetadata.refreshClassificationProperties(verdict.compileRefreshTypeName, verdict.reason) ++
         Map("_ivm_group_keys" -> extractGroupKeys(plan).mkString(",")) ++
         extractCountStarAlias(plan).map("_ivm_count_col" -> _) ++ havingPred.map("_ivm_having_pred" -> _) ++
-        suffix.map(MvMetadata.BackingViewSuffixKey -> _)
+        suffix.map(MvMetadata.BackingViewSuffixKey -> _) ++ LogInputs.record(spark, logInputs)
       meta.copy(
-        refreshType = classification.refreshType,
-        refreshTypeName = classification.refreshTypeName,
+        refreshType = verdict.refreshType,
+        refreshTypeName = verdict.refreshTypeName,
         properties = properties
       )
     }

@@ -1,6 +1,6 @@
 package org.openivm.spark.commands
 
-import org.openivm.spark.common.{BatchVerdict, CdfChangeBatch, MvCatalog}
+import org.openivm.spark.common.{BatchVerdict, CdfChangeBatch, DeltaTableVersion, MvCatalog}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 class BoundedLeftJoinFactSpec extends IvmParitySpecBase("bounded-fact") with CdfMode {
@@ -115,5 +115,72 @@ class BoundedLeftJoinFactSpec extends IvmParitySpecBase("bounded-fact") with Cdf
     val markers = sql("SHOW OPENIVM REFRESH PROFILE")
       .where("view_name LIKE '%decorated' AND step_name = 'left_join_projected_fact_key'")
     markers.count() shouldBe 2L
+  }
+
+  it("pins the direct fact across fact columns the view does not read and comments") {
+    val mapped = "'delta.columnMapping.mode'='name', 'delta.minReaderVersion'='2', 'delta.minWriterVersion'='5'"
+    sql(s"CREATE TABLE bfd_sales (id INT, item STRING, note STRING) USING DELTA TBLPROPERTIES ($mapped)")
+    sql("INSERT INTO bfd_sales VALUES (1,'a','x'),(1,'b','y'),(2,'missing','z'),(NULL,NULL,NULL)")
+    sql("CREATE TABLE bfd_s1 USING DELTA AS SELECT * FROM VALUES ('a','x'),('a','x'),('b','y') AS t(item,label)")
+    sql("CREATE TABLE bfd_s2 USING DELTA AS SELECT 'x' AS label,'x1' AS description")
+    for ((mv, src) <- Seq("bfd_lookup_one" -> "bfd_s1", "bfd_lookup_two" -> "bfd_s2"))
+      sql(s"CREATE MATERIALIZED VIEW $mv REFRESH POLICY INCREMENTAL STRICT AS SELECT * FROM $src")
+    val joined = """
+      SELECT f.id,f.item,l.label,p.description FROM default.bfd_sales f
+        LEFT JOIN default.bfd_lookup_one l ON f.item=l.item
+        LEFT JOIN default.bfd_lookup_two p ON l.label=p.label
+    """
+    sql(s"CREATE MATERIALIZED VIEW bfd_joined REFRESH POLICY INCREMENTAL STRICT AS $joined")
+    def pinned = sql("SHOW OPENIVM REFRESH PROFILE")
+      .where("view_name LIKE '%bfd_joined' AND step_name = 'left_join_pinned_fact'")
+      .count()
+    Seq(
+      "ALTER TABLE bfd_sales CHANGE COLUMN item COMMENT 'documented by persist_docs'",
+      "ALTER TABLE bfd_sales ADD COLUMNS (extra INT)",
+      "ALTER TABLE bfd_sales RENAME COLUMN note TO note_renamed",
+      "ALTER TABLE bfd_sales DROP COLUMN note_renamed"
+    ).zipWithIndex.foreach { case (edit, round) =>
+      val before = pinned
+      sql(edit)
+      sql(s"UPDATE bfd_sales SET id = id + 10 WHERE item = '${if (round % 2 == 0) "a" else "b"}'")
+      sql(s"INSERT INTO bfd_s2 VALUES ('y','y$round')")
+      Seq("bfd_lookup_one", "bfd_lookup_two", "bfd_joined").foreach(refreshMv)
+      withClue(edit) {
+        assertMvCorrect("bfd_joined", joined)
+        pinned shouldBe before + 1
+      }
+    }
+  }
+
+  it("refuses to pin a direct fact across a read column dropped and added again") {
+    val mapped = "'delta.columnMapping.mode'='name', 'delta.minReaderVersion'='2', 'delta.minWriterVersion'='5'"
+    sql(s"CREATE TABLE bfx_sales (id INT, item STRING) USING DELTA TBLPROPERTIES ($mapped)")
+    sql("INSERT INTO bfx_sales VALUES (1,'a'),(2,'b')")
+    sql("CREATE TABLE bfx_s1 USING DELTA AS SELECT * FROM VALUES ('a','x') AS t(item,label)")
+    sql("CREATE MATERIALIZED VIEW bfx_lookup REFRESH POLICY INCREMENTAL STRICT AS SELECT * FROM bfx_s1")
+    sql(
+      "CREATE MATERIALIZED VIEW bfx_joined REFRESH POLICY INCREMENTAL STRICT AS " +
+        "SELECT f.id,f.item,l.label FROM default.bfx_sales f LEFT JOIN default.bfx_lookup l ON f.item=l.item"
+    )
+    val meta     = MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier("bfx_joined")).get
+    val source   = "default.bfx_sales"
+    val identity = MvCommandHelper.deltaPhysicalIdentity(spark, source).get
+    val start    = meta.changeWatermarks(source).encode.stripPrefix("v:").toLong
+    sql("ALTER TABLE bfx_sales DROP COLUMN item")
+    sql("ALTER TABLE bfx_sales ADD COLUMNS (item STRING)")
+    sql("INSERT INTO bfx_sales VALUES (3,'a')")
+    val end = DeltaTableVersion.deltaLogOption(spark, source).get.update().version
+    intercept[IllegalArgumentException] {
+      BoundedLeftJoinFact.capture(
+        spark,
+        meta,
+        MvCommandHelper.metaName(meta.name),
+        source,
+        identity,
+        Some(CdfChangeBatch(source, start, end)),
+        Some(BatchVerdict.InsertOnly),
+        bindSnapshotFiles = false
+      )
+    }
   }
 }

@@ -1,6 +1,7 @@
 package org.openivm.spark.compiler
 
 import org.apache.spark.sql.SparkSession
+import org.apache.spark.sql.catalyst.expressions.InSubquery
 import org.apache.spark.sql.catalyst.parser.CatalystSqlParser
 import org.scalatest.funspec.AnyFunSpec
 import org.scalatest.matchers.should.Matchers
@@ -52,6 +53,48 @@ class LptsSparkDialectSpec extends AnyFunSpec with Matchers {
     CatalystSqlParser.parsePlan(translated)
     val notMembership = "SELECT id >= ANY(SELECT k FROM matches), id = any(flag) FROM source"
     LptsSparkDialect.translate(notMembership) shouldBe notMembership
+  }
+
+  it("restores native equality ANY over set operations and rows as Spark membership predicates") {
+    def membership(sql: String): String = {
+      val translated = LptsSparkDialect.translate(sql)
+      val plan       = CatalystSqlParser.parsePlan(translated)
+      plan.flatMap(_.expressions).exists(_.find(_.isInstanceOf[InSubquery]).isDefined) shouldBe true
+      translated
+    }
+    membership(
+      "SELECT r FROM s WHERE (s.k = ANY((SELECT a FROM t) UNION (SELECT b FROM u)UNION (SELECT c FROM v)))"
+    ) should include("(s.k IN((SELECT a FROM t) UNION (SELECT b FROM u)UNION (SELECT c FROM v)))")
+    membership("SELECT r FROM s WHERE (NOT (s.k = ANY((SELECT a FROM t) UNION ALL (SELECT b FROM u))))") should
+      include("NOT (s.k IN((SELECT a FROM t) UNION ALL (SELECT b FROM u)))")
+    membership("SELECT r FROM s WHERE (s.k = ANY((SELECT a FROM t) UNION (SELECT b FROM u) ORDER BY 1 LIMIT 3))") should
+      include("s.k IN((SELECT a FROM t) UNION (SELECT b FROM u) ORDER BY 1 LIMIT 3)")
+    membership(
+      "SELECT r FROM s WHERE (s.k = ANY((SELECT a FROM t) EXCEPT ((SELECT b FROM u) UNION ALL (SELECT c FROM v))))"
+    ) should include("s.k IN((SELECT a FROM t) EXCEPT ((SELECT b FROM u) UNION ALL (SELECT c FROM v)))")
+    membership(
+      "SELECT r FROM s WHERE (s.k = ANY((SELECT a FROM t WHERE (t.a = ANY((SELECT b FROM u) UNION (SELECT c FROM v)))) " +
+        "UNION (SELECT d FROM w)))"
+    ) should include("(t.a IN((SELECT b FROM u) UNION (SELECT c FROM v)))")
+    membership(
+      "SELECT r FROM s WHERE (`row`(s.k, s.r) = ANY((SELECT a, 'x' FROM t) UNION (SELECT b, 'y' FROM u)))"
+    ) should include("((s.k, s.r) IN((SELECT a, 'x' FROM t) UNION (SELECT b, 'y' FROM u)))")
+    membership("SELECT r FROM s WHERE (row(s.k, s.r) = ANY(SELECT a, b FROM t))") should
+      include("((s.k, s.r) IN(SELECT a, b FROM t))")
+    LptsSparkDialect.translate("SELECT row(s.k, s.r) = row(1, 2) FROM s") should include("named_struct('col1', s.k")
+    membership("SELECT r FROM s WHERE (s.k = ANY(((SELECT a FROM t))))") should include("(s.k IN(SELECT a FROM t))")
+    membership(
+      "SELECT sum(CASE WHEN ((s.k = ANY((SELECT a FROM t) UNION (SELECT b FROM u)))) THEN (1) ELSE 0 END) FROM s"
+    ) should include("WHEN ((s.k IN((SELECT a FROM t) UNION (SELECT b FROM u))))")
+    val unchanged = Seq(
+      "SELECT id = any((flag)), id = ANY((SELECT a FROM t) + 1), `row`, `row`(1) FROM s",
+      "SELECT r FROM s WHERE EXISTS((SELECT 1 FROM t) UNION ALL (SELECT 1 FROM u)) " +
+        "AND s.k >= ((SELECT min(a) FROM t) INTERSECT (SELECT min(b) FROM u))"
+    )
+    unchanged.foreach { sql =>
+      LptsSparkDialect.translate(sql) shouldBe sql
+      CatalystSqlParser.parsePlan(sql)
+    }
   }
 
   it("keeps qualified calls and processes unqualified calls after long SQL whitespace") {
@@ -282,6 +325,25 @@ class LptsSparkDialectSpec extends AnyFunSpec with Matchers {
   }
 
   describe("DuckDB system builtin qualification") {
+    it("restores qualified unary minus in initial-load and ranked refresh SQL") {
+      val sql = """SELECT "system".main."-"(grp), `system`.`main`.`-`(coalesce("a-b", 0) + 1),
+        |sum("system".main."-"(grp)) OVER () FROM t WHERE "system".main."-"(grp) < 0""".stripMargin
+      val translated = LptsSparkDialect.translate(sql)
+      translated shouldBe """SELECT negative(grp), negative(coalesce(`a-b`, 0) + 1),
+        |sum(negative(grp)) OVER () FROM t WHERE negative(grp) < 0""".stripMargin
+      LptsSparkDialect.translate(translated) shouldBe translated
+      CatalystSqlParser.parsePlan(translated)
+    }
+
+    it("keeps minus identifiers, other callees, binary arithmetic and protected text intact") {
+      val sql = """SELECT `-`, `-`(x), `a-b`, system.main.`-`, system.main.`a-b`(x),
+        |other./* catalog */`system`.`main`.`-`(x), `system`.`main`.`-`(x, y), system.main.`-`(),
+        |0 - x, x * -1, -1, -(x), '"system".main."-"(x)' FROM t
+        |-- `system`.`main`.`-`(x)
+        |/* "system".main."-"(x) */""".stripMargin
+      LptsSparkDialect.translate(sql) shouldBe sql
+    }
+
     it("unqualifies native Spark-dialect builtins while preserving other quoted identifiers") {
       val query = """SELECT `system`.`main`.`max`(x) OVER (), `system`.`main`.`count_star`(),
         |`system`.main.`__openivm_spark_expression`('id', NULL, x),
@@ -365,6 +427,23 @@ class LptsSparkDialectSpec extends AnyFunSpec with Matchers {
       restored should include("'lead(a, CAST(2 AS BIGINT)) OVER (ORDER BY a)'")
       LptsSparkDialect.translate(restored) shouldBe restored
     }
+
+    it("restores only int-range literal NTILE bucket counts and NTH_VALUE offsets of unqualified windows") {
+      val sql = """SELECT ntile(CAST(2 AS BIGINT)) OVER (PARTITION BY g ORDER BY a),
+        |nth_value(a, CAST(3 AS BIGINT)) OVER (ORDER BY a),
+        |ntile(CAST(2147483648 AS BIGINT)) OVER (ORDER BY a),
+        |ntile(CAST(n AS BIGINT)) OVER (ORDER BY a),
+        |other.ntile(CAST(2 AS BIGINT)) OVER (ORDER BY a),
+        |'ntile(CAST(2 AS BIGINT)) OVER (ORDER BY a)' FROM t""".stripMargin
+      val restored = LptsSparkDialect.translate(sql)
+      restored should include("ntile(2) OVER (PARTITION BY g ORDER BY a)")
+      restored should include("nth_value(a, 3) OVER")
+      restored should include("ntile(CAST(2147483648 AS BIGINT)) OVER")
+      restored should include("ntile(CAST(n AS BIGINT)) OVER")
+      restored should include("other.ntile(CAST(2 AS BIGINT)) OVER")
+      restored should include("'ntile(CAST(2 AS BIGINT)) OVER (ORDER BY a)'")
+      LptsSparkDialect.translate(restored) shouldBe restored
+    }
   }
 
   it("restores int-range literals in ROWS frames without rewriting other BIGINT expressions") {
@@ -428,6 +507,9 @@ class LptsSparkDialectSpec extends AnyFunSpec with Matchers {
       val restored = LptsSparkDialect.translate(native)
       restored should include("max_by(named_struct(CAST(X'6964' AS STRING), t.id,")
       restored should include("named_struct(CAST(X'7473' AS STRING), t.ts)")
+      val least = SparkFunctionShimSql.rewriteStructMaxBy(sql.replace("max_by", "min_by"))
+      least shouldBe native.replace("arg_max", "arg_min")
+      LptsSparkDialect.translate(least) should include("min_by(named_struct(CAST(X'6964' AS STRING), t.id,")
     }
 
     it("round-trips nested named structs with scalar and structured ordering keys") {

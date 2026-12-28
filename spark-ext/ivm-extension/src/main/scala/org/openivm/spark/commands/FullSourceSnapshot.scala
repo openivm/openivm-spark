@@ -49,7 +49,20 @@ private[commands] object FullSourceSnapshot {
   private val json                 = new ObjectMapper()
 
   final case class Source(name: String, path: String, tableId: String, version: Long)
-  final case class Snapshot(settings: String, sources: Seq[Source])
+
+  /** `settings` is the settings digest a refresh records. `earlier` holds the digests another refresh may have
+    * recorded for the same settings (see [[settingsCandidates]]), and no encoding includes them.
+    */
+  final case class Snapshot(settings: String, sources: Seq[Source], earlier: Seq[String] = Nil) {
+
+    /** Whether `recorded` names these sources under these settings. */
+    def reproduces(recorded: Snapshot): Boolean =
+      recorded.sources == sources && (settings +: earlier).contains(recorded.settings)
+
+    /** Every way a refresh may have encoded this snapshot at `mvVersion`, the current one first. */
+    def encodings(mvVersion: Long): Seq[String] =
+      (settings +: earlier).distinct.map(digest => encode(mvVersion, Snapshot(digest, sources)))
+  }
 
   // Execution tuning, which OpenIVM overrides inside a refresh, cannot change a query's rows.
   private val tuningPrefixes =
@@ -64,14 +77,39 @@ private[commands] object FullSourceSnapshot {
 
   /** Digest of every SQL setting, defaulted or set, that a recompute's rows can depend on (the
     * session time zone, ANSI mode, parser and datetime policies, ...), so changing any of them
-    * forces a recompute.
+    * forces a recompute. With the query's `plans`, the options of catalogs it does not read are left
+    * out (see [[SqlSettingsDigestInput.unusedCatalogOptions]]).
     */
   def settings(
       spark: SparkSession,
       ignoreBinaryOutputStyle: Boolean = false,
-      ignorePartitionSizing: Boolean = false
+      ignorePartitionSizing: Boolean = false,
+      plans: Seq[LogicalPlan] = Nil
   ): String =
-    settingsDigest(spark.version, SqlSettingsDigestInput(spark), ignoreBinaryOutputStyle, ignorePartitionSizing)
+    settingsDigest(
+      spark.version,
+      SqlSettingsDigestInput(spark, ignoredBy(spark, plans)),
+      ignoreBinaryOutputStyle,
+      ignorePartitionSizing
+    )
+
+  /** [[settings]], then each digest the same settings have in a JVM that has, or has not, registered a lazily
+    * declared default (see [[SqlSettingsDigestInput.registrations]]), which another refresh may have recorded.
+    */
+  def settingsCandidates(
+      spark: SparkSession,
+      ignoreBinaryOutputStyle: Boolean = false,
+      ignorePartitionSizing: Boolean = false,
+      plans: Seq[LogicalPlan] = Nil
+  ): List[String] = {
+    val input = SqlSettingsDigestInput(spark, ignoredBy(spark, plans))
+    (input :: SqlSettingsDigestInput.registrations(spark, input))
+      .map(settingsDigest(spark.version, _, ignoreBinaryOutputStyle, ignorePartitionSizing))
+      .distinct
+  }
+
+  private def ignoredBy(spark: SparkSession, plans: Seq[LogicalPlan]): Set[String] =
+    if (plans.isEmpty) Set.empty else SqlSettingsDigestInput.unusedCatalogOptions(spark, plans)
 
   def settingsDigest(
       version: String,
@@ -87,6 +125,54 @@ private[commands] object FullSourceSnapshot {
       .sortBy(_._1)
     val encoded = json.writeValueAsBytes(sql.map { case (key, value) => Array(key, value) }.toArray)
     version + ":" + MessageDigest.getInstance("SHA-256").digest(encoded).map(b => f"${b & 255}%02x").mkString
+  }
+
+  // Older SQLConf digests contain the original spelling of SET, including mixed-case false.
+  private val readFlags = {
+    val common = Vector("false", "true", "FALSE", "TRUE", "False", "True")
+    val variants = Vector("false", "true").flatMap { word =>
+      word.foldLeft(Vector("")) { (prefixes, c) => prefixes.flatMap(p => Vector(p + c, p + c.toUpper)) }
+    }
+    (common ++ variants).distinct
+  }
+
+  // The clock sees expanded views; the subscription scope sees the original query. Both digests
+  // must describe the same SQL settings. Never install candidate values on a session or a reader.
+  def clockSettings(
+      spark: SparkSession,
+      clockPlan: LogicalPlan,
+      scopePlan: LogicalPlan
+  ): Iterator[(String, String, Boolean)] = {
+    val conf                        = spark.sessionState.conf
+    val raw                         = SqlSettingsDigestInput(spark, ignoredBy(spark, Seq(clockPlan, scopePlan)))
+    val corrupt                     = "spark.sql.files.ignoreCorruptFiles"
+    val missing                     = "spark.sql.files.ignoreMissingFiles"
+    val lenient                     = conf.ignoreCorruptFiles || conf.ignoreMissingFiles
+    def reads(c: String, m: String) = raw.updated(corrupt, c).updated(missing, m)
+
+    val live = reads(conf.ignoreCorruptFiles.toString, conf.ignoreMissingFiles.toString)
+    val prior =
+      if (lenient) Iterator.empty
+      else
+        for {
+          c <- readFlags.iterator
+          m <- readFlags.iterator
+          input = reads(c, m)
+          if input != live && input != raw
+        } yield input -> (c.toBoolean || m.toBoolean)
+    val ignoreClockStyle = !usesBinary(clockPlan)
+    val ignoreScopeStyle = if (clockPlan eq scopePlan) ignoreClockStyle else !usesBinary(scopePlan)
+    val current          = (Iterator.single(live) ++ Iterator.single(raw).filterNot(_ == live)).map(_ -> lenient)
+    (current ++ prior)
+      .flatMap { case (input, wasLenient) =>
+        SqlSettingsDigestInput.registrations(spark, input).iterator.map(_ -> wasLenient)
+      }
+      .map { case (input, wasLenient) =>
+        def digest(ignoreStyle: Boolean) =
+          settingsDigest(spark.version, input, ignoreStyle, ignorePartitionSizing = false)
+        val clock = digest(ignoreClockStyle)
+        (clock, if (ignoreScopeStyle == ignoreClockStyle) clock else digest(ignoreScopeStyle), wasLenient)
+      }
   }
 
   // The Spark SQL CLI lazily sets this display knob, but CSV/XML expressions can use it to produce rows.
@@ -217,7 +303,8 @@ private[commands] object FullSourceSnapshot {
             require(indexes.forall(_.metadata.id == snapshot.metadata.id), s"$path changed Delta identity")
             Source(tracked.getOrElse(path, path), path, snapshot.metadata.id, versions.head)
           }
-          Some(Snapshot(settings(spark), sources))
+          val digests = settingsCandidates(spark, plans = Seq(plan))
+          Some(Snapshot(digests.head, sources, digests.tail))
         }
       }
     } catch { case NonFatal(_) => None }
@@ -238,29 +325,47 @@ private[commands] object FullSourceSnapshot {
     json.writeValueAsString(root)
   }
 
+  def decode(encoded: String): (Long, Snapshot) = {
+    val root    = json.readTree(encoded)
+    val sources = root.get("sources")
+    require(root.get("v").asInt() == 2 && sources.isArray, "invalid FULL source snapshot")
+    val recorded = Snapshot(
+      root.get("settings").asText(),
+      (0 until sources.size()).map(i => sources.get(i)).map { node =>
+        Source(
+          node.get("name").asText(),
+          node.get("path").asText(),
+          node.get("table_id").asText(),
+          node.get("version").asLong()
+        )
+      }
+    )
+    root.get("mv_version").asLong() -> recorded
+  }
+
   /** True only when the view still holds the rows of its last recompute and `query` would read
     * exactly the Delta tables, identities and versions that recompute read, under the same settings.
     */
   def unchanged(spark: SparkSession, meta: MvMetadata, query: => String): Boolean =
     try {
       meta.properties.get(Key).exists { encoded =>
-        val root    = json.readTree(encoded)
-        val sources = root.get("sources")
-        require(root.get("v").asInt() == 2 && sources.isArray, "invalid FULL source snapshot")
-        val recorded = Snapshot(
-          root.get("settings").asText(),
-          (0 until sources.size()).map(i => sources.get(i)).map { node =>
-            Source(
-              node.get("name").asText(),
-              node.get("path").asText(),
-              node.get("table_id").asText(),
-              node.get("version").asLong()
-            )
-          }
-        )
-        val mvVersion = root.get("mv_version").asLong()
+        val (mvVersion, recorded) = decode(encoded)
         mvVersion == meta.lastVersion && DeltaTableVersion.requireLatest(spark, meta.location) == mvVersion &&
-        capture(spark, meta.sourceTables, spark.sql(query).queryExecution.analyzed).contains(recorded)
+        capture(spark, meta.sourceTables, spark.sql(query).queryExecution.analyzed).exists(_.reproduces(recorded))
       }
+    } catch { case NonFatal(_) => false }
+
+  /** True only when the Delta table at `location` holds exactly the rows `query` gives under the session's settings:
+    * the same column names in the same order, the same types up to nullability, and the same rows as a multiset.
+    * False when `query` fails, as it does when a setting such as ANSI mode makes it raise, or when its rows cannot be
+    * compared, as rows with a map cannot.
+    */
+  def holdsRows(spark: SparkSession, location: String, query: String): Boolean =
+    try {
+      val held = spark.read.format("delta").load(location)
+      val rows = spark.sql(query)
+      held.schema.fieldNames.toSeq == rows.schema.fieldNames.toSeq &&
+      DataType.equalsIgnoreNullability(held.schema, rows.schema) &&
+      held.exceptAll(rows).isEmpty && rows.exceptAll(held).isEmpty
     } catch { case NonFatal(_) => false }
 }

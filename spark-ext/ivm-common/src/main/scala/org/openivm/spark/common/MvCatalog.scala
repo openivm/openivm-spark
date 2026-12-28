@@ -1,9 +1,14 @@
 package org.openivm.spark.common
 
-import org.apache.spark.sql.{Row, SparkSession}
+import org.apache.spark.sql.{AnalysisException, Row, SparkSession}
 import org.apache.spark.sql.catalyst.TableIdentifier
+import org.apache.spark.sql.catalyst.analysis.UnresolvedRelation
+import org.apache.spark.sql.catalyst.catalog.CatalogTableType
 import org.apache.spark.sql.catalyst.parser.CatalystSqlParser
+import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, SubqueryAlias, View}
 import org.apache.spark.sql.delta.DeltaLog
+import org.apache.spark.sql.execution.datasources.LogicalRelation
+import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.types._
 import org.apache.spark.unsafe.types.UTF8String
 import org.openivm.spark.common.rocksdb.{
@@ -21,7 +26,8 @@ import java.nio.file.attribute.BasicFileAttributes
 import java.nio.file.{FileVisitResult, Files, Path, Paths, SimpleFileVisitor}
 import java.security.MessageDigest
 import java.sql.Timestamp
-import scala.util.Try
+import scala.util.{Success, Try}
+import scala.util.control.NonFatal
 
 /**
  * Metadata record for a single materialized view tracked by openivm-spark.
@@ -32,7 +38,8 @@ import scala.util.Try
  * @param refreshTypeName         human-readable form of the refresh type
  * @param lastVersion             Delta version of the MV table at last successful refresh
  * @param sourceTables            list of base tables the MV depends on
- * @param sourceSchemaFingerprint SHA-256 hex of the sorted (table → StructType.toDDL) encoding
+ * @param sourceSchemaFingerprint SHA-256 hex of the sorted (table → StructType.toDDL) encoding of the source columns
+ *                                the view reads, without column comments or defaults
  * @param location                HDFS / object-store path of the MV Delta table
  * @param createdAt               creation timestamp
  * @param properties              free-form key/value properties
@@ -68,26 +75,29 @@ final case class MvMetadata(
     * created downstream MV would double-apply upstream view-deltas it has
     * already absorbed via its initial CTAS).
     *
-    * Only `TxnTs`-encoded values (the intercept-mode default) round-trip to
-    * `Timestamp`.  CDF-mode `DeltaVersion` values are silently skipped here
-    * because nothing inside the intercept path consumes them.  Use
-    * [[changeWatermarks]] for the mode-agnostic form.
+    * Only exact `t:` cuts appear here. A legacy local-time cut names no instant until
+    * `StagingCatalog.collectForView` proves one from the staging records, so it is skipped
+    * like the CDF-mode `DeltaVersion` values nothing inside the intercept path consumes.
+    * Use [[changeWatermarks]] for the mode-agnostic form.
     */
   def sourceWatermarks: Map[String, Timestamp] =
-    properties.iterator
-      .filter(_._1.startsWith(MvMetadata.WatermarkKeyPrefix))
-      .flatMap { case (k, v) =>
-        val src = k.stripPrefix(MvMetadata.WatermarkKeyPrefix)
-        scala.util.Try(Timestamp.valueOf(v)).toOption.map(ts => src -> ts)
-      }
-      .toMap
+    changeWatermarks.collect { case (source, ChangeWatermark.TxnTs(timestamp)) => source -> timestamp }
+
+  // Previous versions allowed arbitrary t: text in TBLPROPERTIES. Only the publishing engine knows the new Delta id.
+  private def transactionTime(raw: String): Option[ChangeWatermark.TransactionTime] =
+    if (!raw.startsWith("t:")) ChangeWatermark.decodeTxnTs(raw)
+    else
+      properties
+        .get(MvMetadata.TargetDeltaTableIdKey)
+        .filter(id => id.nonEmpty && raw.endsWith("@" + id))
+        .flatMap(id => ChangeWatermark.decodeTxnTs(raw.stripSuffix("@" + id)))
 
   /** Decode `_ivm_watermark:<src>=<value>` properties into a mode-agnostic
     * per-source watermark map.  Each value is dispatched to
     * [[ChangeWatermark.decodeDeltaVersion]] first (recognises the `v:` prefix
     * emitted by `CdfChangePropagation`) and then falls back to
-    * [[ChangeWatermark.decodeTxnTs]] (the historical `Timestamp.toString`
-    * shape emitted by the intercept path).  Values that decode to neither are
+    * [[ChangeWatermark.decodeTxnTs]] (explicit epoch-millisecond values and
+    * the historical `Timestamp.toString` shape). Values that decode to neither are
     * dropped — that is the safe default because the consumer
     * (`ChangePropagation`) handles a missing watermark by treating the source
     * as fully unconsumed.
@@ -99,7 +109,7 @@ final case class MvMetadata(
         val src = k.stripPrefix(MvMetadata.WatermarkKeyPrefix)
         ChangeWatermark
           .decodeDeltaVersion(v)
-          .orElse(ChangeWatermark.decodeTxnTs(v))
+          .orElse(transactionTime(v))
           .map(src -> _)
       }
       .toMap
@@ -195,10 +205,7 @@ object MvMetadata {
 
   def refreshPolicyProperties(policy: RefreshPolicy): Map[String, String] = Map(RefreshPolicyKey -> policy.sql)
 
-  /** Property-key prefix for per-source low-water-mark timestamps. The
-    * full key is `<WatermarkKeyPrefix><qualified-source-name>`, value is
-    * the timestamp's `Timestamp.toString` form (`yyyy-MM-dd HH:mm:ss[.fff]`).
-    */
+  /** Per-source Delta version, target-bound intercept cut, or legacy local time. */
   val WatermarkKeyPrefix: String = "_ivm_watermark:"
 
   /** Property key recording whether this concrete MV emits a persisted
@@ -277,24 +284,28 @@ object MvMetadata {
   val SourceVersionAdvancePreMvVersionKey: String = "_ivm_source_version_advance_pre_mv_version"
   val SourceVersionAdvanceCascadePathKey: String  = "_ivm_source_version_advance_cascade_path"
 
-  private val CompileCachePrefix: String                = "_ivm_compile_cache"
+  private[spark] val CompileCachePrefix: String         = "_ivm_compile_cache"
   private val CompileCacheGenerationKey: String         = "_ivm_compile_cache_generation"
   private val CompileCacheSqlSuffix: String             = "sql"
   private val CompileCacheInitialLoadSuffix: String     = "initial_load_sql"
   private val CompileCacheRefreshTypeSuffix: String     = "refresh_type"
   private val CompileCacheRefreshTypeNameSuffix: String = "refresh_type_name"
 
-  /** Build the property-map entries for the given source-watermarks. */
-  def watermarkProperties(watermarks: Map[String, Timestamp]): Map[String, String] =
-    watermarks.map { case (src, ts) => s"$WatermarkKeyPrefix$src" -> ts.toString }
-
-  /** Build the property-map entries from a mode-agnostic
-    * [[ChangeWatermark]] map.  Encodes the watermark per
-    * [[ChangeWatermark.encode]] so the active [[ChangePropagation]] can
-    * decode it back without inspecting any other persisted property.
-    */
+  /** Encode the captured cut for the initial load, before Delta assigns its target id. */
   def changeWatermarkProperties(watermarks: Map[String, ChangeWatermark]): Map[String, String] =
     watermarks.map { case (src, wm) => s"$WatermarkKeyPrefix$src" -> wm.encode }
+
+  /** Bind only the cuts captured by this operation, never the existing user property map. */
+  private[spark] def committedWatermarks(
+      captured: Map[String, String],
+      targetId: String
+  ): Map[String, String] = {
+    val bound = captured.collect {
+      case (key, value) if key.startsWith(WatermarkKeyPrefix) && value.startsWith("t:") => key -> s"$value@$targetId"
+    }
+    if (bound.isEmpty) captured
+    else captured ++ bound + (TargetDeltaTableIdKey -> targetId)
+  }
 
   /** Build the property entry capturing this MV instance's cascade-delta capability. */
   def cascadeViewDeltaProperties(enabled: Boolean): Map[String, String] =
@@ -438,8 +449,99 @@ object MvMetadata {
       } +
         (CompileCacheGenerationKey -> generation)
 
+  /** The compile cache filed under fingerprint `to` instead of `from`. An entry already filed under `to` wins. */
+  private[spark] def withCompileCacheFingerprint(
+      properties: Map[String, String],
+      from: String,
+      to: String
+  ): Map[String, String] =
+    if (from == to) properties
+    else {
+      val prefix = s"$CompileCachePrefix:$from:"
+      val moved = properties.collect {
+        case (key, value) if key.startsWith(prefix) => s"$CompileCachePrefix:$to:${key.stripPrefix(prefix)}" -> value
+      }
+      properties.filterNot(_._1.startsWith(prefix)) ++ moved.filterNot { case (key, _) => properties.contains(key) }
+    }
+
   private def compileCacheKey(sourceSchemaFingerprint: String, tier: String, suffix: String): String =
     s"$CompileCachePrefix:$sourceSchemaFingerprint:$tier:$suffix"
+}
+
+/** Reverse-edge value of an intercept CREATE that protects its initial load before reading its sources. */
+private[spark] object InterceptLoadEdge {
+  val RecoveryMarkerKey: String = "_ivm_create_watermarks_v1"
+  val LoadKey: String           = "_ivm_create_intercept_load_v1"
+  private val Version           = "intercept-load:v2"
+
+  /** @param adoptable whether a CREATE retry may adopt the load; never for a replacement's unique path */
+  final case class Load(proof: String, loadId: String, sources: Seq[String], adoptable: Boolean, location: String)
+
+  def encode(proof: String, loadId: String, location: String, sources: Seq[String], adoptable: Boolean): String = {
+    val names = sources.distinct.sorted.map(source =>
+      java.util.Base64.getUrlEncoder.withoutPadding.encodeToString(RocksDBCodec.utf8(source))
+    )
+    Seq(Version, if (adoptable) "create" else "replace", proof, loadId, names.mkString(","), location).mkString("\n")
+  }
+
+  def decode(value: String): Option[Load] =
+    value.split("\n", 6) match {
+      case Array(Version, kind @ ("create" | "replace"), proof, loadId, names, location)
+          if proof.nonEmpty && loadId.nonEmpty && location.nonEmpty =>
+        Try(
+          names
+            .split(',')
+            .filter(_.nonEmpty)
+            .map(name => RocksDBCodec.fromUtf8(java.util.Base64.getUrlDecoder.decode(name)))
+        ).toOption.map(sources => Load(proof, loadId, sources.toSeq, kind == "create", location))
+      case _ => None
+    }
+
+  /** Whether a committed Delta table at the load's location carries its id. Unreadable state counts as committed. */
+  def committed(spark: SparkSession, load: Load): Boolean =
+    try {
+      val path = new org.apache.hadoop.fs.Path(load.location)
+      val fs   = path.getFileSystem(spark.sessionState.newHadoopConf())
+      fs.exists(new org.apache.hadoop.fs.Path(path, "_delta_log")) && {
+        val configuration = DeltaLog.forTable(spark, path).update().metadata.configuration
+        configuration.get(RecoveryMarkerKey).exists(_.equalsIgnoreCase("true")) &&
+        configuration.get(LoadKey).contains(load.loadId)
+      }
+    } catch { case scala.util.control.NonFatal(_) => true }
+}
+
+/** Test hook run while a prune holds a load edge's lease, just before it retires the edge. */
+private[spark] object LoadEdgeRetirementInjection {
+  @volatile private var hook: String => Unit = null
+
+  def withBeforeRetire[A](run: String => Unit)(body: => A): A = synchronized {
+    val previous = hook
+    hook = run
+    try body
+    finally hook = previous
+  }
+
+  private[common] def beforeRetire(reader: String): Unit = {
+    val run = hook
+    if (run != null) run(reader)
+  }
+}
+
+/** Test hook run before a reverse-index write decides what to write to a source shard. */
+private[spark] object ReverseIndexWriteInjection {
+  @volatile private var hook: () => Unit = null
+
+  def withBeforeWrite[A](run: () => Unit)(body: => A): A = synchronized {
+    val previous = hook
+    hook = run
+    try body
+    finally hook = previous
+  }
+
+  private[common] def beforeWrite(): Unit = {
+    val run = hook
+    if (run != null) run()
+  }
 }
 
 /** RocksDB-backed catalog for materialized-view metadata. */
@@ -492,7 +594,7 @@ private[common] object RocksDbMvCatalogBackend extends MvCatalogBackend {
     }
   }
 
-  private def serializeName(id: TableIdentifier): String =
+  private[common] def serializeName(id: TableIdentifier): String =
     id.database.fold(id.identifier)(db => s"$db.${id.identifier}")
 
   private def deserializeName(s: String): TableIdentifier =
@@ -542,50 +644,82 @@ private[common] object RocksDbMvCatalogBackend extends MvCatalogBackend {
 
   private def dependentMvKey(serializedName: String): Array[Byte] = RocksDBCodec.utf8(serializedName)
 
+  // Startup runs before the registry can open stores. Read only the keys that define the reverse index.
+  def registration(read: OpenIvmRocksDB.ReadKey): Option[(String, Seq[String])] =
+    (read(MetaCf, NameMetaKey), read(MetaCf, SourceTablesMetaKey)) match {
+      case (Some(name), Some(sources)) => Some(RocksDBCodec.fromUtf8(name) -> decodeSourceTables(sources))
+      case (None, None)                => None
+      case _ => throw new java.io.IOException("openivm state-sync: incomplete local state for an MV registration")
+    }
+
+  def hasDependent(read: OpenIvmRocksDB.ReadKey, name: String): Boolean =
+    read(DependentMvsCf, dependentMvKey(name)).nonEmpty
+
   private def readProperties(db: OpenIvmRocksDB): Map[String, String] =
     collectPrefix(db, PropertiesCf, EmptyBytes).map { case (key, value) =>
       RocksDBCodec.fromUtf8(key) -> RocksDBCodec.fromUtf8(value)
     }.toMap
 
   private def readMetadata(db: OpenIvmRocksDB): Option[MvMetadata] =
-    db.withSession {
-      val keys = Seq(
-        NameMetaKey,
-        QuerySqlMetaKey,
-        RefreshTypeMetaKey,
-        RefreshTypeNameMetaKey,
-        LastVersionMetaKey,
-        SourceTablesMetaKey,
-        SourceSchemaFingerprintMetaKey,
-        LocationMetaKey,
-        CreatedAtMetaKey
-      )
-      val values                           = db.multiGet(MetaCf, keys)
-      def utf8(index: Int): Option[String] = values(index).map(RocksDBCodec.fromUtf8)
+    db.withSession(readMetadataFrom(db.reader))
 
-      for {
-        serializedName          <- utf8(0)
-        querySql                <- utf8(1)
-        refreshType             <- utf8(2).flatMap(value => Try(value.toInt).toOption)
-        refreshTypeName         <- utf8(3)
-        lastVersion             <- utf8(4).flatMap(value => Try(value.toLong).toOption)
-        sourceTablesEncoded     <- values(5)
-        sourceSchemaFingerprint <- utf8(6)
-        location                <- utf8(7)
-        createdAtMillis         <- utf8(8).flatMap(value => Try(value.toLong).toOption)
-      } yield MvMetadata(
-        name = deserializeName(serializedName),
-        querySql = querySql,
-        refreshType = refreshType,
-        refreshTypeName = refreshTypeName,
-        lastVersion = lastVersion,
-        sourceTables = decodeSourceTables(sourceTablesEncoded),
-        sourceSchemaFingerprint = sourceSchemaFingerprint,
-        location = location,
-        createdAt = new Timestamp(createdAtMillis),
-        properties = readProperties(db)
-      ).restoreInputCatalog
-    }
+  private val MetadataFamilies = Set(MetaCf, PropertiesCf)
+
+  private def readMetadataFrom(reader: OpenIvmRocksDB.StateReader): Option[MvMetadata] = {
+    val keys = Seq(
+      NameMetaKey,
+      QuerySqlMetaKey,
+      RefreshTypeMetaKey,
+      RefreshTypeNameMetaKey,
+      LastVersionMetaKey,
+      SourceTablesMetaKey,
+      SourceSchemaFingerprintMetaKey,
+      LocationMetaKey,
+      CreatedAtMetaKey
+    )
+    val values                           = reader.multiGet(MetaCf, keys)
+    def utf8(index: Int): Option[String] = values(index).map(RocksDBCodec.fromUtf8)
+
+    for {
+      serializedName          <- utf8(0)
+      querySql                <- utf8(1)
+      refreshType             <- utf8(2).flatMap(value => Try(value.toInt).toOption)
+      refreshTypeName         <- utf8(3)
+      lastVersion             <- utf8(4).flatMap(value => Try(value.toLong).toOption)
+      sourceTablesEncoded     <- values(5)
+      sourceSchemaFingerprint <- utf8(6)
+      location                <- utf8(7)
+      createdAtMillis         <- utf8(8).flatMap(value => Try(value.toLong).toOption)
+    } yield MvMetadata(
+      name = deserializeName(serializedName),
+      querySql = querySql,
+      refreshType = refreshType,
+      refreshTypeName = refreshTypeName,
+      lastVersion = lastVersion,
+      sourceTables = decodeSourceTables(sourceTablesEncoded),
+      sourceSchemaFingerprint = sourceSchemaFingerprint,
+      location = location,
+      createdAt = new Timestamp(createdAtMillis),
+      properties = reader
+        .scan(PropertiesCf, EmptyBytes)
+        .map { case (key, value) =>
+          RocksDBCodec.fromUtf8(key) -> RocksDBCodec.fromUtf8(value)
+        }
+        .toMap
+    ).restoreInputCatalog
+  }
+
+  /** The metadata last committed to the view store at `path`, read without taking or keeping the store, so reading
+    * another view never blocks or pins it. A command reads and writes its own view through [[readMetadataAtPath]].
+    */
+  private def readPublishedMetadataAtPath(
+      spark: SparkSession,
+      path: String,
+      patienceMs: Option[Long] = None
+  ): Option[MvMetadata] =
+    OpenIvmRocksDBRegistry
+      .read(spark, path, MetadataFamilies, Some("mv-metadata"), patienceMs)(readMetadataFrom)
+      .flatten
 
   private def readMetadataAtPath(spark: SparkSession, path: String): Option[MvMetadata] = {
     def read(attemptsRemaining: Int): Option[MvMetadata] =
@@ -599,24 +733,37 @@ private[common] object RocksDbMvCatalogBackend extends MvCatalogBackend {
     read(attemptsRemaining = 3)
   }
 
+  /** Includes reverse edges prepared by CREATE before its metadata is visible to viewsForSource. */
+  private[common] def indexedDependents(spark: SparkSession, sourceTable: String): Seq[String] =
+    OpenIvmRocksDBRegistry
+      .read(
+        spark,
+        OpenIvmStatePaths.sourceDependencyDbPath(spark, sourceTable),
+        Set(DependentMvsCf),
+        Some("dependent-mvs")
+      )(_.scan(DependentMvsCf, EmptyBytes).map { case (key, _) => RocksDBCodec.fromUtf8(key) })
+      .getOrElse(Nil)
+
+  /** Exact intercept cuts that the published readers indexed under `sourceTable` hold on it. Reads only. */
+  private[common] def exactCuts(spark: SparkSession, sourceTable: String): Seq[Long] =
+    indexedDependents(spark, sourceTable).flatMap { reader =>
+      readPublishedMetadataAtPath(spark, perMvDbPath(spark, reader)).toSeq.flatMap(
+        _.changeWatermarks.get(sourceTable).collect { case ChangeWatermark.TxnTs(cut) => cut.getTime }
+      )
+    }
+
   private def dependentViewNames(spark: SparkSession, sourceTable: String): Seq[String] = {
     val path = OpenIvmStatePaths.sourceDependencyDbPath(spark, sourceTable)
     if (OpenIvmStatePaths.isExistingDb(path)) {
-      collectPrefix(openSourceDependencyDb(spark, sourceTable), DependentMvsCf, EmptyBytes).map { case (key, _) =>
-        RocksDBCodec.fromUtf8(key)
-      }.sorted
+      indexedDependents(spark, sourceTable).sorted
     } else {
       val names = list(spark)
         .filter(_.sourceTables.contains(sourceTable))
         .map(meta => serializeName(meta.name))
         .distinct
         .sorted
-      if (names.nonEmpty) {
-        val db = openSourceDependencyDb(spark, sourceTable)
-        db.withBatch { batch =>
-          names.foreach(name => OpenIvmRocksDBBatchOps.put(db, batch, DependentMvsCf, dependentMvKey(name), EmptyBytes))
-        }
-      }
+      // Another command can create the shard and write its load edge after the check above.
+      if (names.nonEmpty) putDependents(openSourceDependencyDb(spark, sourceTable), names)
       names
     }
   }
@@ -694,26 +841,170 @@ private[common] object RocksDbMvCatalogBackend extends MvCatalogBackend {
     * here first adopts every dependent the legacy scan in [[dependentViewNames]]
     * would discover, so creating it early never hides an unindexed view.
     */
-  override def publishDependencies(spark: SparkSession, name: TableIdentifier, sources: Seq[String]): Unit = {
+  override def publishDependencies(
+      spark: SparkSession,
+      name: TableIdentifier,
+      sources: Seq[String],
+      proof: String
+  ): Unit = {
     val serializedName = serializeName(name)
     sources.distinct.sorted.foreach { sourceTable =>
       val legacy =
         if (OpenIvmStatePaths.isExistingDb(OpenIvmStatePaths.sourceDependencyDbPath(spark, sourceTable))) Seq.empty
         else list(spark).filter(_.sourceTables.contains(sourceTable)).map(meta => serializeName(meta.name))
-      putDependents(openSourceDependencyDb(spark, sourceTable), legacy :+ serializedName)
+      putDependents(openSourceDependencyDb(spark, sourceTable), legacy :+ serializedName, Some(serializedName -> proof))
     }
   }
 
-  /** Each write is a synced RocksDB commit, so entries already present are not rewritten. */
-  private def putDependents(db: OpenIvmRocksDB, serializedNames: Seq[String]): Unit = {
-    val missing = serializedNames.distinct.filter(name => db.get(DependentMvsCf, dependentMvKey(name)).isEmpty)
-    if (missing.nonEmpty)
-      db.withBatch { batch =>
-        missing.foreach(name => OpenIvmRocksDBBatchOps.put(db, batch, DependentMvsCf, dependentMvKey(name), EmptyBytes))
+  private def dependency(spark: SparkSession, source: String, reader: String): Option[String] =
+    if (!OpenIvmStatePaths.isExistingDb(OpenIvmStatePaths.sourceDependencyDbPath(spark, source))) None
+    else getUtf8(openSourceDependencyDb(spark, source), DependentMvsCf, dependentMvKey(reader))
+
+  def protectsLoad(spark: SparkSession, name: TableIdentifier, sources: Seq[String], proof: String): Boolean =
+    proof.nonEmpty && sources.forall(source => dependency(spark, source, serializeName(name)).contains(proof))
+
+  def discardPreparation(spark: SparkSession, name: TableIdentifier, sources: Seq[String], proof: String): Unit = {
+    val reader = serializeName(name)
+    val live   = lookup(spark, name).toSeq.flatMap(_.sourceTables).toSet
+    sources.distinct.filterNot(live).foreach { source =>
+      if (OpenIvmStatePaths.isExistingDb(OpenIvmStatePaths.sourceDependencyDbPath(spark, source))) {
+        val db = openSourceDependencyDb(spark, source)
+        ReverseIndexWriteInjection.beforeWrite()
+        retire(db, reader, proof, keep = false)
       }
+    }
   }
 
-  def upsert(spark: SparkSession, meta: MvMetadata): Unit = {
+  /** Adds a plain entry for each of `serializedNames` without one, and the preparing view's own
+    * edge. Each write is a synced RocksDB commit, so entries already present are not rewritten. The
+    * check and the write share one session, so another command's load edge written in the meantime
+    * survives. A preparation always replaces its own edge: an older proof protects no load this
+    * CREATE adopts.
+    */
+  private def putDependents(
+      db: OpenIvmRocksDB,
+      serializedNames: Seq[String],
+      preparation: Option[(String, String)] = None
+  ): Unit = {
+    ReverseIndexWriteInjection.beforeWrite()
+    db.withSession {
+      val missing = serializedNames.distinct.filter(name =>
+        !preparation.exists(_._1 == name) && db.get(DependentMvsCf, dependentMvKey(name)).isEmpty
+      )
+      val own = preparation.filterNot { case (name, proof) =>
+        getUtf8(db, DependentMvsCf, dependentMvKey(name)).contains(proof)
+      }
+      if (missing.nonEmpty || own.nonEmpty)
+        db.withBatch { batch =>
+          missing.foreach(name =>
+            OpenIvmRocksDBBatchOps.put(db, batch, DependentMvsCf, dependentMvKey(name), EmptyBytes)
+          )
+          own.foreach { case (name, proof) =>
+            OpenIvmRocksDBBatchOps.put(db, batch, DependentMvsCf, dependentMvKey(name), RocksDBCodec.utf8(proof))
+          }
+        }
+    }
+  }
+
+  /** Readers of `source` that must still consume its stages, read from per-view metadata after a
+    * prune scan, with their bound intercept cuts. `None` while a running CREATE or promotion holds an
+    * edge's load, while an unregistered view's complete committed load could still be adopted, when a
+    * reader cannot be read, or when a load edge changed while it was examined. Any other load edge is
+    * retired before it is ignored. The prune holds the load's lease from reading the registration
+    * until the edge is gone, so no retry can check the edge and no CREATE can register over it.
+    */
+  private[common] def currentReaders(
+      spark: SparkSession,
+      source: String
+  ): Option[Map[String, Option[ChangeWatermark.TxnTs]]] =
+    if (!OpenIvmStatePaths.isExistingDb(OpenIvmStatePaths.sourceDependencyDbPath(spark, source))) Some(Map.empty)
+    else {
+      val db = openSourceDependencyDb(spark, source)
+      collectPrefix(db, DependentMvsCf, EmptyBytes).foldLeft(
+        Option(Map.empty[String, Option[ChangeWatermark.TxnTs]])
+      ) { case (readers, (key, value)) =>
+        val reader = RocksDBCodec.fromUtf8(key)
+        val edge   = RocksDBCodec.fromUtf8(value)
+        readers.flatMap { found =>
+          def classify(load: Option[InterceptLoadEdge.Load]) =
+            Try(
+              readPublishedMetadataAtPath(
+                spark,
+                perMvDbPath(spark, reader),
+                Some(OpenIvmRocksDBRegistry.HousekeepingPatienceMs)
+              )
+            ).toOption
+              .flatMap { registration =>
+                registration.filter(meta =>
+                  meta.sourceTables.contains(source) && meta.refreshPolicy != RefreshPolicy.Full &&
+                    !meta.properties.contains(DeltaSourcePolicy.Property)
+                ) match {
+                  case Some(meta) =>
+                    Some(
+                      found + (reader -> meta.changeWatermarks.get(source).collect { case cut: ChangeWatermark.TxnTs =>
+                        cut
+                      })
+                    )
+                  case None =>
+                    load match {
+                      case Some(lost)
+                          if registration.isEmpty && lost.adoptable && recoverable(spark, reader, lost, edge) =>
+                        None
+                      case Some(_) =>
+                        LoadEdgeRetirementInjection.beforeRetire(reader)
+                        if (retire(db, reader, edge, keep = registration.exists(_.sourceTables.contains(source))))
+                          Some(found)
+                        else None
+                      case None => Some(found)
+                    }
+                }
+              }
+          InterceptLoadEdge.decode(edge) match {
+            // A command registers before it releases its load, so a held lease means a running load.
+            case Some(load) =>
+              CreateLoadLease.tryHold(spark, load.loadId).flatMap { hold =>
+                try classify(Some(load))
+                finally hold.release()
+              }
+            case None => classify(None)
+          }
+        }
+      }
+    }
+
+  /** Whether a retry could adopt `load`: every source still carries `edge` and its Delta table committed. */
+  private def recoverable(spark: SparkSession, reader: String, load: InterceptLoadEdge.Load, edge: String): Boolean =
+    load.sources.forall(source => Try(dependency(spark, source, reader)).toOption.forall(_.contains(edge))) &&
+      InterceptLoadEdge.committed(spark, load)
+
+  /** After registration the view's bound cut replaces its load proof, so a later DROP leaves nothing to adopt. */
+  def expirePreparation(spark: SparkSession, name: TableIdentifier, sources: Seq[String], proof: String): Unit = {
+    val reader = serializeName(name)
+    sources.distinct.sorted.foreach { source =>
+      if (OpenIvmStatePaths.isExistingDb(OpenIvmStatePaths.sourceDependencyDbPath(spark, source)))
+        retire(openSourceDependencyDb(spark, source), reader, proof, keep = true)
+    }
+  }
+
+  /** Reduce `reader`'s edge to a plain entry, or delete it, only while it still holds `edge`, and
+    * report whether it did. The comparison and the write share one session, so another driver's
+    * newer preparation survives.
+    */
+  private def retire(db: OpenIvmRocksDB, reader: String, edge: String, keep: Boolean): Boolean =
+    db.withSession {
+      val unchanged = getUtf8(db, DependentMvsCf, dependentMvKey(reader)).contains(edge)
+      if (unchanged)
+        db.withBatch { batch =>
+          if (keep) OpenIvmRocksDBBatchOps.put(db, batch, DependentMvsCf, dependentMvKey(reader), EmptyBytes)
+          else OpenIvmRocksDBBatchOps.delete(db, batch, DependentMvsCf, dependentMvKey(reader))
+        }
+      unchanged
+    }
+
+  def upsert(spark: SparkSession, meta: MvMetadata): Unit =
+    upsertWithConsumed(spark, meta, Nil)
+
+  def upsertWithConsumed(spark: SparkSession, meta: MvMetadata, paths: Seq[String]): Unit = {
     val serializedName = serializeName(meta.name)
     val perMvDb        = openPerMvDb(spark, serializedName)
     val oldSources = perMvDb.withSession {
@@ -732,6 +1023,7 @@ private[common] object RocksDbMvCatalogBackend extends MvCatalogBackend {
       perMvDb.withBatch { batch =>
         writeMetadata(perMvDb, batch, meta)
         rewriteProperties(perMvDb, batch, meta.properties)
+        StagingCatalog.markConsumedInBatch(perMvDb, batch, paths)
         if (meta.properties.contains(DeltaSourcePolicy.Property)) {
           val versions = meta.changeWatermarks.collect { case (name, ChangeWatermark.DeltaVersion(v)) => name -> v }
           RocksDbCdfWatermarkBackend.putAllInBatch(perMvDb, batch, versions)
@@ -740,7 +1032,9 @@ private[common] object RocksDbMvCatalogBackend extends MvCatalogBackend {
       }
     }
 
-    (oldSources -- newSources).toSeq.sorted.foreach { sourceTable =>
+    val removed = (oldSources -- newSources).toSeq.sorted
+    if (removed.nonEmpty) ReverseIndexWriteInjection.beforeWrite()
+    removed.foreach { sourceTable =>
       val path = OpenIvmStatePaths.sourceDependencyDbPath(spark, sourceTable)
       if (OpenIvmStatePaths.isExistingDb(path)) {
         val db = openSourceDependencyDb(spark, sourceTable)
@@ -774,16 +1068,24 @@ private[common] object RocksDbMvCatalogBackend extends MvCatalogBackend {
       })
   }
 
+  override def lookupPublished(spark: SparkSession, name: TableIdentifier): Option[MvMetadata] = {
+    OpenIvmStateSync.maybeRestore(spark)
+    readPublishedMetadataAtPath(spark, perMvDbPath(spark, serializeName(name)))
+  }
+
   def list(spark: SparkSession): Seq[MvMetadata] = {
     OpenIvmStateSync.maybeRestore(spark)
-    OpenIvmStatePaths.existingMvDbPaths(spark).flatMap(readMetadataAtPath(spark, _)).sortBy(m => serializeName(m.name))
+    OpenIvmStatePaths
+      .existingMvDbPaths(spark)
+      .flatMap(readPublishedMetadataAtPath(spark, _))
+      .sortBy(m => serializeName(m.name))
   }
 
   def viewsForSource(spark: SparkSession, table: String): Seq[MvMetadata] = {
     OpenIvmStateSync.maybeRestore(spark)
     dependentViewNames(spark, table)
       .flatMap { serializedName =>
-        readMetadataAtPath(spark, perMvDbPath(spark, serializedName))
+        readPublishedMetadataAtPath(spark, perMvDbPath(spark, serializedName))
       }
       .filter(_.sourceTables.contains(table))
   }
@@ -811,6 +1113,23 @@ private[common] object RocksDbMvCatalogBackend extends MvCatalogBackend {
       }
   }
 
+  def advanceWithConsumed(
+      spark: SparkSession,
+      name: TableIdentifier,
+      newVersion: Long,
+      paths: Seq[String]
+  ): Unit = {
+    val key = serializeName(name)
+    val db = openExistingPerMvDbAt(spark, perMvDbPath(spark, key)).getOrElse {
+      throw new IllegalStateException(s"Missing catalog shard for $key")
+    }
+    db.withBatch { batch =>
+      require(getUtf8(db, MetaCf, NameMetaKey).contains(key), s"Catalog identity mismatch for $key")
+      stageAdvance(db, batch, newVersion, Map.empty)
+      StagingCatalog.markConsumedInBatch(db, batch, paths)
+    }
+  }
+
   def advanceWithCdfWatermarks(
       spark: SparkSession,
       name: TableIdentifier,
@@ -819,7 +1138,7 @@ private[common] object RocksDbMvCatalogBackend extends MvCatalogBackend {
   ): Unit = {
     val serializedName = serializeName(name)
     openExistingPerMvDbAt(spark, perMvDbPath(spark, serializedName)).foreach { perMvDb =>
-      perMvDb.withBatch(batch => stageCdfAdvance(perMvDb, batch, newVersion, watermarks))
+      perMvDb.withBatch(batch => stageAdvance(perMvDb, batch, newVersion, watermarks))
     }
   }
 
@@ -840,14 +1159,14 @@ private[common] object RocksDbMvCatalogBackend extends MvCatalogBackend {
     else
       openExistingPerMvDbAt(spark, path).exists { perMvDb =>
         perMvDb.withBatch { batch =>
-          stageCdfAdvance(perMvDb, batch, newVersion, watermarks)
+          stageAdvance(perMvDb, batch, newVersion, watermarks)
           RocksDbCdfWatermarkBackend.putAllInBatch(perMvDb, batch, consumed)
         }
         true
       }
   }
 
-  private def stageCdfAdvance(
+  private def stageAdvance(
       perMvDb: OpenIvmRocksDB,
       batch: org.rocksdb.WriteBatch,
       newVersion: Long,
@@ -884,10 +1203,33 @@ private[common] object RocksDbMvCatalogBackend extends MvCatalogBackend {
       }
   }
 
+  def replaceSchemaFingerprint(
+      spark: SparkSession,
+      name: TableIdentifier,
+      from: String,
+      to: String,
+      properties: Map[String, String]
+  ): Unit =
+    openExistingPerMvDbAt(spark, perMvDbPath(spark, serializeName(name))).foreach { perMvDb =>
+      perMvDb.withBatch { batch =>
+        if (getUtf8(perMvDb, MetaCf, SourceSchemaFingerprintMetaKey).contains(from)) {
+          OpenIvmRocksDBBatchOps.put(perMvDb, batch, MetaCf, SourceSchemaFingerprintMetaKey, RocksDBCodec.utf8(to))
+          rewriteProperties(
+            perMvDb,
+            batch,
+            MvMetadata.withCompileCacheFingerprint(readProperties(perMvDb), from, to) ++ properties
+          )
+        }
+      }
+    }
+
   def remove(spark: SparkSession, name: TableIdentifier): Unit = {
     val serializedName = serializeName(name)
     val candidatePath  = perMvDbPath(spark, serializedName)
     val sourceTables   = readMetadataAtPath(spark, candidatePath).map(_.sourceTables.toSet).getOrElse(Set.empty[String])
+    // A CREATE of the same name can prepare once the registration is gone, so delete only the entries read here.
+    val entries =
+      sourceTables.toSeq.sorted.flatMap(source => dependency(spark, source, serializedName).map(source -> _))
 
     // Close and delete as one atomic lifecycle step. Separating Registry.close
     // from deleteRecursively left a window where a concurrent getOrOpen (e.g.
@@ -898,14 +1240,9 @@ private[common] object RocksDbMvCatalogBackend extends MvCatalogBackend {
     // closed" failure.
     OpenIvmRocksDBRegistry.closeAndDelete(candidatePath)(canonical => deleteRecursively(Paths.get(canonical)))
 
-    sourceTables.toSeq.sorted.foreach { sourceTable =>
-      val path = OpenIvmStatePaths.sourceDependencyDbPath(spark, sourceTable)
-      if (OpenIvmStatePaths.isExistingDb(path)) {
-        val db = openSourceDependencyDb(spark, sourceTable)
-        db.withBatch { batch =>
-          OpenIvmRocksDBBatchOps.delete(db, batch, DependentMvsCf, dependentMvKey(serializedName))
-        }
-      }
+    ReverseIndexWriteInjection.beforeWrite()
+    entries.foreach { case (source, entry) =>
+      retire(openSourceDependencyDb(spark, source), serializedName, entry, keep = false)
     }
   }
 
@@ -920,22 +1257,90 @@ private[common] object RocksDbMvCatalogBackend extends MvCatalogBackend {
    * different fingerprint — `RefreshMaterializedViewCommand.run`'s
    * `INCOMPATIBLE_VIEW_SCHEMA_CHANGE` guard then catches the mismatch.
    *
-   * Changes whenever any column name or type changes, or any tracked
-   * upstream MV's identity changes.
+   * Changes whenever the name, type, nullability or position of a column a
+   * view reads changes, or any tracked upstream MV's identity changes. A source
+   * in `readColumns` contributes only the columns named there; any other
+   * contributes all of its columns. Column comments and defaults are left out:
+   * no row depends on them, and dbt's persist_docs rewrites the comments after
+   * every build.
    */
   def schemaFingerprint(
       sources: Map[String, StructType],
-      mvIdentityBySource: Map[String, String] = Map.empty
-  ): String = {
-    val schemaLines = sources.toSeq
+      mvIdentityBySource: Map[String, String] = Map.empty,
+      readColumns: Map[String, Set[String]] = Map.empty
+  ): String = fingerprint(
+    sources.map { case (name, schema) =>
+      name -> schemaStructure(SourceColumns.readOnly(schema, readColumns.get(name)))
+    },
+    mvIdentityBySource
+  )
+
+  /** The DDL [[schemaFingerprint]] hashes for one source: names, types and nullability. */
+  def schemaStructure(schema: StructType): String = withoutFieldMetadata(schema).toDDL
+
+  /**
+   * Whether `stored` is the [[schemaFingerprint]] of `sources`, or one recorded before it covered only the columns
+   * a view reads. Such a fingerprint hashed every column of each source, with or without comments and defaults, as
+   * the source was when it was recorded: as it is now, without comments, or as one of its `earlier` schemas, read
+   * only when the others do not match. A fingerprint recorded over the wider `recordedRead` columns of each source
+   * (#319) also counts. A schema counts only when the columns in `readColumns` have the structure they have now.
+   */
+  def schemaFingerprintMatches(
+      stored: String,
+      sources: Map[String, StructType],
+      mvIdentityBySource: Map[String, String] = Map.empty,
+      readColumns: Map[String, Set[String]] = Map.empty,
+      earlier: => Map[String, Seq[StructType]] = Map.empty,
+      recordedRead: Map[String, Set[String]] = Map.empty
+  ): Boolean = {
+    def recordedWith(schemas: Map[String, Seq[StructType]]): Boolean = {
+      val choices = sources.toSeq.map { case (name, schema) =>
+        def read(candidate: StructType) = schemaStructure(SourceColumns.readOnly(candidate, readColumns.get(name)))
+        val structure                   = read(schema)
+        val candidates = schema +: SourceColumns.withoutComments(schema) +: schemas.getOrElse(name, Nil)
+        name -> candidates
+          .filter(candidate => read(candidate) == structure)
+          .flatMap(candidate =>
+            Seq(candidate.toDDL, schemaStructure(candidate)) ++
+              recordedRead.get(name).map(columns => schemaStructure(SourceColumns.readOnly(candidate, Some(columns))))
+          )
+          .distinct
+      }
+      choices.map(_._2.size.toLong).product <= MaxLegacyFingerprints &&
+      choices
+        .foldLeft(Iterator(Map.empty[String, String])) { case (combinations, (name, ddls)) =>
+          combinations.flatMap(chosen => ddls.iterator.map(ddl => chosen + (name -> ddl)))
+        }
+        .exists(ddlBySource => fingerprint(ddlBySource, mvIdentityBySource) == stored)
+    }
+    stored == schemaFingerprint(sources, mvIdentityBySource, readColumns) || recordedWith(Map.empty) ||
+    recordedWith(earlier)
+  }
+
+  private final val MaxLegacyFingerprints = 65536L
+
+  private def fingerprint(ddlBySource: Map[String, String], mvIdentityBySource: Map[String, String]): String = {
+    val schemaLines = ddlBySource.toSeq
       .sortBy(_._1)
-      .map { case (name, schema) => s"$name=${schema.toDDL}" }
+      .map { case (name, ddl) => s"$name=$ddl" }
     val mvIdLines = mvIdentityBySource.toSeq
       .sortBy(_._1)
       .map { case (name, ident) => s"$name#mv-identity=$ident" }
     val content = (schemaLines ++ mvIdLines).mkString("\n")
     val digest  = MessageDigest.getInstance("SHA-256").digest(content.getBytes("UTF-8"))
     digest.map("%02x".format(_)).mkString
+  }
+
+  private def withoutFieldMetadata(schema: StructType): StructType = metadataFree(schema).asInstanceOf[StructType]
+
+  private def metadataFree(dataType: DataType): DataType = dataType match {
+    case struct: StructType =>
+      StructType(
+        struct.fields.map(field => field.copy(dataType = metadataFree(field.dataType), metadata = Metadata.empty))
+      )
+    case array: ArrayType => array.copy(elementType = metadataFree(array.elementType))
+    case map: MapType     => map.copy(keyType = metadataFree(map.keyType), valueType = metadataFree(map.valueType))
+    case other            => other
   }
 
   /**
@@ -974,28 +1379,251 @@ object MvCatalog {
     if (name.database.isDefined) name
     else TableIdentifier(name.table, Some(spark.catalog.currentDatabase), name.catalog)
 
+  /** The catalog entry `sqlName` resolves to now, as the catalog reports it: its catalog, namespace and table. A
+    * managed lakehouse (Fabric) reports every entry under an internal database, an encoding of workspace, lakehouse
+    * and schema. A view records its sources under that database and a statement may name a view by it, while the
+    * catalog row of a materialized view keeps the schema it was published in, such as `dbo`. All of them resolve to
+    * the same entry. A persistent view that no longer analyzes, as one pinned to a Delta version log cleanup removed
+    * (#344), is the entry the session catalog reports for it. None when `sqlName` resolves to no entry.
+    */
+  private[spark] def catalogEntry(spark: SparkSession, sqlName: String): Option[Seq[String]] = {
+    def parts(id: TableIdentifier): Seq[String] = {
+      val qualified = qualifiedName(spark, id)
+      qualified.catalog.toSeq ++ qualified.database.toSeq :+ qualified.table
+    }
+    def entry(plan: LogicalPlan): Option[Seq[String]] = plan match {
+      case alias: SubqueryAlias           => entry(alias.child)
+      case view: View if !view.isTempView => Some(parts(view.desc.identifier))
+      case relation: LogicalRelation      => relation.catalogTable.map(table => parts(table.identifier))
+      case relation: DataSourceV2Relation =>
+        for (catalog <- relation.catalog; id <- relation.identifier)
+          yield (catalog.name +: id.namespace.toSeq) :+ id.name
+      case _ => None
+    }
+    def unresolvedView: Option[Seq[String]] = {
+      val catalog = spark.sessionState.catalog
+      def session = spark.catalog.currentCatalog() == "spark_catalog"
+      Try(spark.sessionState.sqlParser.parseMultipartIdentifier(sqlName)).toOption
+        .collect {
+          case Seq(name, database, table) if name.equalsIgnoreCase("spark_catalog") =>
+            TableIdentifier(table, Some(database))
+          case Seq(database, table) if session && !spark.sessionState.catalogManager.isCatalogRegistered(database) =>
+            TableIdentifier(table, Some(database))
+          case Seq(table) if session && catalog.getTempView(table).isEmpty => TableIdentifier(table)
+        }
+        .flatMap(id => Try(SessionCatalogLookup.tableMetadata(spark, id)).toOption.flatten)
+        .filter(_.tableType == CatalogTableType.VIEW)
+        .map(view => parts(view.identifier))
+    }
+    val caseSensitive = spark.sessionState.conf.caseSensitiveAnalysis
+    (try entry(spark.table(sqlName).queryExecution.analyzed)
+    catch { case NonFatal(_) => unresolvedView })
+      .map(_.map(part => if (caseSensitive) part else part.toLowerCase(java.util.Locale.ROOT)))
+  }
+
+  /** The name a command addresses `name` by: `name` itself when a row is stored under it, else the name of the one
+    * row published under another name for the [[catalogEntry]] `name` resolves to, or, when no relation is left at
+    * either name, in the [[catalogDatabase]] `name` names. A statement may spell a view's database the way a managed
+    * lakehouse reports it, or qualify a bare name with that current database.
+    */
+  private[spark] def publishedName(spark: SparkSession, name: TableIdentifier): TableIdentifier =
+    // Before the first commit of a Delta catalog no row is stored under any name, and reading one creates the catalog,
+    // which a CREATE that refuses its sources must leave uninitialized.
+    Try(mayInitializeDeltaCatalog(spark) || lookup(spark, name).nonEmpty) match {
+      case Success(false) =>
+        val qualified = qualifiedName(spark, name)
+        val resolver  = spark.sessionState.conf.resolver
+        val others = Try(list(spark)).getOrElse(Nil).filter { meta =>
+          meta.name.database.nonEmpty && resolver(meta.name.table, qualified.table) &&
+          !meta.name.database.zip(qualified.database).exists { case (a, b) => resolver(a, b) }
+        }
+        lazy val entry = catalogEntry(spark, tableSql(qualified))
+        val matching =
+          if (others.isEmpty) Nil
+          else if (entry.nonEmpty) others.filter(meta => catalogEntry(spark, tableSql(meta.name)) == entry)
+          else
+            // A view whose relations were dropped outside OpenIVM, as a wedged one's can be (#344), keeps its row.
+            catalogDatabase(spark, qualified).toSeq.flatMap { database =>
+              others.filter { meta =>
+                catalogDatabase(spark, qualifiedName(spark, meta.name)).exists(resolver(_, database)) &&
+                catalogEntry(spark, tableSql(meta.name)).isEmpty
+              }
+            }
+        matching match {
+          case Seq(only) => only.name
+          case _         => name
+        }
+      case _ => name
+    }
+
+  /** The session-catalog database `name` names, as the catalog reports it. A managed lakehouse reports a schema's
+    * internal database for the schema's own name too. None for another catalog or a database that does not exist.
+    */
+  private def catalogDatabase(spark: SparkSession, name: TableIdentifier): Option[String] =
+    if (!name.catalog.fold(spark.catalog.currentCatalog() == "spark_catalog")(_.equalsIgnoreCase("spark_catalog"))) None
+    else name.database.flatMap(db => Try(SessionCatalogLookup.databaseName(spark, db)).toOption.flatten)
+
   private def tableSql(name: TableIdentifier): String =
     (name.catalog.toSeq ++ name.database.toSeq :+ name.table)
       .map(part => s"`${part.replace("`", "``")}`")
       .mkString(".")
 
-  private[spark] def legacyMatches(spark: SparkSession, name: TableIdentifier, meta: MvMetadata): Option[Boolean] = {
-    val target  = tableSql(name)
-    val backing = tableSql(TableIdentifier(s"${name.table}__ivm_data", name.database, name.catalog))
-    val log =
-      if (spark.catalog.tableExists(target)) DeltaTableVersion.analyzedDeltaLogOption(spark, target)
-      else if (meta.usesBackingDataTable && spark.catalog.tableExists(backing))
-        DeltaTableVersion.registeredDeltaLogOption(spark, backing)
-      else return None
+  private[spark] def sameBackingPath(spark: SparkSession, meta: MvMetadata, deltaLog: DeltaLog): Boolean = {
     val hconf = spark.sessionState.newHadoopConf()
     def qualified(path: org.apache.hadoop.fs.Path): java.net.URI =
       path.getFileSystem(hconf).makeQualified(path).toUri.normalize()
+    qualified(deltaLog.dataPath) == qualified(new org.apache.hadoop.fs.Path(meta.location))
+  }
+
+  /** True when no data remains at the view's location while the session catalog still registers `relation` there,
+    * as a DROP leaves it when it stops after deleting the owned storage and before removing the registration.
+    */
+  private[spark] def registeredOverDeletedStorage(
+      spark: SparkSession,
+      relation: TableIdentifier,
+      meta: MvMetadata
+  ): Boolean = {
+    val location = new org.apache.hadoop.fs.Path(meta.location)
+    !location.getFileSystem(spark.sessionState.newHadoopConf()).exists(location) &&
+    registeredAt(spark, relation, location)
+  }
+
+  /** True when no data remains at the location of the view `meta` registers as `name`, while the relation at `name` is
+    * still its own: its table registered there, or its public view over its backing table, which is registered there or
+    * gone. DDL outside OpenIVM can delete the storage and keep both, and a lakehouse's DROP TABLE of the managed backing
+    * table takes the storage with it and keeps the public view (#438).
+    */
+  private[spark] def keptOverDeletedStorage(spark: SparkSession, name: TableIdentifier, meta: MvMetadata): Boolean =
+    if (!meta.usesBackingDataTable) registeredOverDeletedStorage(spark, name, meta)
+    else {
+      val backing  = TableIdentifier(s"${name.table}__ivm_data", name.database, name.catalog)
+      val location = new org.apache.hadoop.fs.Path(meta.location)
+      def gone: Boolean = !location.getFileSystem(spark.sessionState.newHadoopConf()).exists(location) &&
+        !relationExists(spark, tableSql(backing))
+      (registeredOverDeletedStorage(spark, backing, meta) || gone) && wraps(spark, name, backing)
+    }
+
+  /** Whether `name` registers a view that reads nothing but `backing`, in the view's own database, as the public view
+    * OpenIVM's CREATE writes over its backing table does. Its text is parsed, not analyzed: `backing` can be gone.
+    */
+  private def wraps(spark: SparkSession, name: TableIdentifier, backing: TableIdentifier): Boolean =
+    name.catalog.forall(_.equalsIgnoreCase("spark_catalog")) && Try {
+      val resolver = spark.sessionState.conf.resolver
+      SessionCatalogLookup.tableMetadata(spark, TableIdentifier(name.table, name.database)).exists { view =>
+        def database(qualifier: Seq[String]): Option[String] = {
+          // A name without a database resolves in the namespace the view's CREATE recorded.
+          val namespace = qualifier match {
+            case Seq()   => view.viewCatalogAndNamespace
+            case Seq(db) => Seq("spark_catalog", db)
+            case parts   => parts
+          }
+          namespace match {
+            case Seq(catalog, db) => catalogDatabase(spark, TableIdentifier(backing.table, Some(db), Some(catalog)))
+            case _                => None
+          }
+        }
+        view.tableType == CatalogTableType.VIEW && view.viewText.exists { text =>
+          val reads =
+            spark.sessionState.sqlParser.parsePlan(text).collectWithSubqueries { case relation: UnresolvedRelation =>
+              relation.multipartIdentifier
+            }
+          reads.nonEmpty && reads.forall { parts =>
+            resolver(parts.last, backing.table) &&
+            database(parts.init).exists(db => view.identifier.database.exists(resolver(_, db)))
+          }
+        }
+      }
+    }.getOrElse(false)
+
+  /** [[registeredOverDeletedStorage]], also when the delete stopped partway and left files without a Delta table. */
+  private[spark] def registeredWithoutDeltaTable(
+      spark: SparkSession,
+      relation: TableIdentifier,
+      meta: MvMetadata
+  ): Boolean = {
+    val location = new org.apache.hadoop.fs.Path(meta.location)
+    holdsNoDeltaTable(spark, location) && registeredAt(spark, relation, location)
+  }
+
+  /** True when no Delta table is at `location`: it is absent, or it has no `_delta_log` directory or no committed
+    * version in it. A `_delta_log` that cannot be read fails instead.
+    */
+  private[spark] def holdsNoDeltaTable(spark: SparkSession, location: org.apache.hadoop.fs.Path): Boolean = {
+    val fs = location.getFileSystem(spark.sessionState.newHadoopConf())
+    !fs.exists(location) || !fs.exists(new org.apache.hadoop.fs.Path(location, "_delta_log")) ||
+    DeltaLog.forTable(spark, location).update().version < 0L
+  }
+
+  private def registeredAt(
+      spark: SparkSession,
+      relation: TableIdentifier,
+      location: org.apache.hadoop.fs.Path
+  ): Boolean = {
+    val hconf = spark.sessionState.newHadoopConf()
+    def qualified(path: org.apache.hadoop.fs.Path): java.net.URI =
+      path.getFileSystem(hconf).makeQualified(path).toUri.normalize()
+    relation.catalog.forall(_.equalsIgnoreCase("spark_catalog")) &&
+    Try {
+      SessionCatalogLookup
+        .tableMetadata(spark, TableIdentifier(relation.table, relation.database))
+        .exists(registered => qualified(new org.apache.hadoop.fs.Path(registered.location)) == qualified(location))
+    }.getOrElse(false)
+  }
+
+  /** `spark.catalog.tableExists`, except that a relation the session catalog still registers exists even when
+    * analyzing it fails. Spark 4.1 answers by analyzing the relation, and Delta refuses a registration whose storage
+    * is gone, as a DROP that stopped after deleting it leaves one; Spark 3.5 reports the registration. A name in the
+    * session catalog is read through [[SessionCatalogLookup]]: Spark 3.5 looks a one- or two-part name up there
+    * directly, which a managed lakehouse refuses for a schema's own name (#430).
+    */
+  private[spark] def relationExists(spark: SparkSession, sqlName: String): Boolean =
+    Try(spark.sessionState.sqlParser.parseMultipartIdentifier(sqlName)).toOption
+      .flatMap(SessionCatalogLookup.sessionIdentifier(spark, _)) match {
+      case Some(id) => spark.sessionState.catalog.isTempView(id) || SessionCatalogLookup.tableExists(spark, id)
+      case None =>
+        try spark.catalog.tableExists(sqlName)
+        catch { case _: AnalysisException if sessionRegistered(spark, sqlName) => true }
+    }
+
+  private def sessionRegistered(spark: SparkSession, sqlName: String): Boolean =
+    Try {
+      spark.sessionState.sqlParser.parseMultipartIdentifier(sqlName) match {
+        case Seq(catalog, database, table) if catalog.equalsIgnoreCase("spark_catalog") =>
+          spark.sessionState.catalog.tableExists(TableIdentifier(table, Some(database)))
+        case Seq(database, table) => spark.sessionState.catalog.tableExists(TableIdentifier(table, Some(database)))
+        case Seq(table)           => spark.sessionState.catalog.tableExists(TableIdentifier(table))
+        case _                    => false
+      }
+    }.getOrElse(false)
+
+  private[spark] def legacyMatches(spark: SparkSession, name: TableIdentifier, meta: MvMetadata): Option[Boolean] = {
+    val target       = tableSql(name)
+    val backingId    = TableIdentifier(s"${name.table}__ivm_data", name.database, name.catalog)
+    val backing      = tableSql(backingId)
+    val publicExists = relationExists(spark, target)
+    if (!publicExists && !(meta.usesBackingDataTable && relationExists(spark, backing))) return None
+    // A stopped DROP's registration has nothing to analyze, but it still names this view's location.
+    val relation = if (meta.usesBackingDataTable) backingId else name
+    if (registeredOverDeletedStorage(spark, relation, meta)) return Some(true)
+    val log =
+      try
+        if (publicExists) DeltaTableVersion.analyzedDeltaLogOption(spark, target)
+        else DeltaTableVersion.registeredDeltaLogOption(spark, backing)
+      catch {
+        // So does one whose DROP stopped partway through deleting the storage and left no Delta table there.
+        case _: AnalysisException if registeredWithoutDeltaTable(spark, relation, meta) => return Some(true)
+        // And a public view whose backing table went with the storage (#438).
+        case _: AnalysisException if publicExists && keptOverDeletedStorage(spark, name, meta) => return Some(true)
+        // A public view that reads a backing version log cleanup removed resolves nothing; its backing table does.
+        case _: AnalysisException if publicExists && meta.usesBackingDataTable =>
+          DeltaTableVersion.registeredDeltaLogOption(spark, backing)
+      }
     Some(
       log.exists { deltaLog =>
-        val matches = qualified(deltaLog.dataPath) == qualified(new org.apache.hadoop.fs.Path(meta.location))
-        if (
-          matches && !meta.properties.get(MvMetadata.TargetDeltaTableIdKey).forall(_ == deltaLog.update().metadata.id)
-        )
+        val matches = sameBackingPath(spark, meta, deltaLog)
+        // Resolving the relation above just loaded the log's latest snapshot.
+        def tableId = DeltaTableVersion.loadedSnapshot(deltaLog).metadata.id
+        if (matches && !meta.properties.get(MvMetadata.TargetDeltaTableIdKey).forall(_ == tableId))
           throw new IllegalStateException(s"Materialized view $target has a mismatched Delta table ID")
         matches
       }
@@ -1056,9 +1684,13 @@ object MvCatalog {
     ).restoreInputCatalog
   }
 
+  private[spark] def mayInitializeDeltaCatalog(spark: SparkSession): Boolean =
+    FeatureGate.deltaCatalogEnabled(spark) && committedCatalog(spark).isEmpty
+
   /** The shared Delta catalog at its latest committed version. Every call lists the Delta log, so a commit by any
-    * driver is visible to the next read; only the row scan is shared between reads of the same (table id, version).
-    * `None` sends the caller down the backend path, which also creates a missing catalog table.
+    * driver is visible to the next read; only a strict row scan is shared by reads of the same (table id, version).
+    * Each scan reads that version's files, never rows another query cached. `None` sends the caller down the backend
+    * path, which also creates a missing catalog table.
     */
   private def committedCatalog(spark: SparkSession): Option[CatalogVersion] =
     if (!FeatureGate.deltaCatalogEnabled(spark)) None
@@ -1077,9 +1709,12 @@ object MvCatalog {
             catalogLoads.computeIfAbsent(path, _ => new Object).synchronized {
               latest().map { current =>
                 cached(current).getOrElse {
-                  val rows  = spark.read.format("delta").load(path).collect()
-                  val entry = new CatalogVersion(current._1, current._2, rows)
-                  if (latest().contains(current)) catalogVersions.put(path, entry)
+                  // A lenient scan can silently omit a view. Never let a later strict reader reuse it.
+                  val conf   = spark.sessionState.conf
+                  val strict = !conf.ignoreMissingFiles && !conf.ignoreCorruptFiles
+                  val rows   = DeltaMvCatalogBackend.committedRows(spark).collect()
+                  val entry  = new CatalogVersion(current._1, current._2, rows)
+                  if (strict && latest().contains(current)) catalogVersions.put(path, entry)
                   entry
                 }
               }
@@ -1113,7 +1748,7 @@ object MvCatalog {
     else backend(spark).prepareCreate(spark, name)
   }
 
-  /** A CREATE's metadata-shard preparation, running beside its initial data write. */
+  /** A CREATE's metadata-shard preparation and reverse-edge publication. */
   final class PreparedCreate private[MvCatalog] (task: java.util.concurrent.Future[Long]) {
 
     /** Waits for the preparation and returns how long it ran, in milliseconds.
@@ -1146,18 +1781,77 @@ object MvCatalog {
     thread
   }
 
+  private[spark] def protectsLoad(
+      spark: SparkSession,
+      name: TableIdentifier,
+      sources: Seq[String],
+      proof: String
+  ): Boolean =
+    !FeatureGate.deltaCatalogEnabled(spark) &&
+      RocksDbMvCatalogBackend.protectsLoad(spark, name, sources, proof)
+
+  private[spark] def discardPreparation(
+      spark: SparkSession,
+      name: TableIdentifier,
+      sources: Seq[String],
+      proof: String
+  ): Unit =
+    if (!FeatureGate.deltaCatalogEnabled(spark))
+      OpenIvmStateBarrier.withMutation(spark) {
+        RocksDbMvCatalogBackend.discardPreparation(spark, name, sources, proof)
+      }
+
+  /** After publication, the registration's bound cut replaces the load proof `proof` in its edges. */
+  private[spark] def expirePreparation(
+      spark: SparkSession,
+      name: TableIdentifier,
+      sources: Seq[String],
+      proof: String
+  ): Unit =
+    if (!FeatureGate.deltaCatalogEnabled(spark))
+      OpenIvmStateBarrier.withMutation(spark) {
+        RocksDbMvCatalogBackend.expirePreparation(spark, name, sources, proof)
+      }
+
+  /** Hold `name`'s lifecycle against a CREATE, replacement, promotion or DROP of that name on another
+    * driver that shares the state root, see [[CreateLoadLease.acquireView]]. The Delta catalog keeps no
+    * reverse index.
+    */
+  private[spark] def holdLifecycle(spark: SparkSession, name: TableIdentifier): Option[CreateLoadLease.Lease] =
+    if (FeatureGate.deltaCatalogEnabled(spark)) None else Some(CreateLoadLease.acquireView(spark, name.table))
+
+  private[spark] def withLifecycle[A](spark: SparkSession, name: TableIdentifier)(body: => A): A = {
+    val lease = holdLifecycle(spark, name)
+    try body
+    finally lease.foreach(_.release())
+  }
+
+  /** Publish load edge `edge` for the registered view `name` on `sources`, as a CREATE's preparation does. */
+  private[spark] def protectLoad(spark: SparkSession, name: TableIdentifier, sources: Seq[String], edge: String): Unit =
+    if (!FeatureGate.deltaCatalogEnabled(spark))
+      OpenIvmStateBarrier.withMutation(spark) {
+        RocksDbMvCatalogBackend.publishDependencies(spark, name, sources, edge)
+      }
+
   /** Starts [[prepareCreate]] plus early publication of the reverse-dependency
-    * entries on a background thread. Creating a RocksDB shard costs a dozen
-    * fsyncs, which stall for seconds behind the disk writeback of a large CTAS;
-    * started before the CTAS, that latency overlaps the data write instead of
-    * adding to it. Callers must [[PreparedCreate.await]] before publication or
+    * entries. Intercept readers need their edges before CTAS so pruning protects
+    * a running or interrupted initial load. Other loads can overlap the shard fsyncs with
+    * CTAS. Callers must [[PreparedCreate.await]] before publication or
     * cleanup, and must not hold the state barrier while waiting.
     */
-  def prepareCreateAsync(spark: SparkSession, name: TableIdentifier, sources: Seq[String]): PreparedCreate = {
+  def prepareCreateAsync(spark: SparkSession, name: TableIdentifier, sources: Seq[String]): PreparedCreate =
+    prepareCreateAsync(spark, name, sources, "")
+
+  private[spark] def prepareCreateAsync(
+      spark: SparkSession,
+      name: TableIdentifier,
+      sources: Seq[String],
+      proof: String
+  ): PreparedCreate = {
     def prepare(): Long = {
       val started = System.nanoTime()
       prepareCreate(spark, name)
-      OpenIvmStateBarrier.withMutation(spark) { backend(spark).publishDependencies(spark, name, sources) }
+      OpenIvmStateBarrier.withMutation(spark) { backend(spark).publishDependencies(spark, name, sources, proof) }
       (System.nanoTime() - started) / 1000000L
     }
     // The Delta catalog prepares under a consumption lock the CREATE may hold.
@@ -1197,6 +1891,54 @@ object MvCatalog {
   private[spark] def lookupStored(spark: SparkSession, name: TableIdentifier): Option[MvMetadata] =
     storedReader(spark)(name)
 
+  /** Another view's metadata, read without taking or keeping its state store (see [[MvCatalogBackend]]). */
+  private[spark] def lookupPublished(spark: SparkSession, name: TableIdentifier): Option[MvMetadata] = {
+    val selected = backend(spark)
+    resolveLookup(spark, name, selected.lookupPublished(spark, _), allowUnresolvedLegacy = false)
+  }
+
+  /** [[lookupPublished]] by the name a reader's plan gives a view (see [[lookupRelation]]). Nothing here takes or keeps
+    * a view's state.
+    */
+  private[spark] def lookupPublishedRelation(
+      spark: SparkSession,
+      name: TableIdentifier,
+      published: => Seq[MvMetadata]
+  ): Option[MvMetadata] =
+    lookupRelation(spark, name, lookupPublished(spark, _), published)
+
+  /** [[lookup]] by the name a reader's plan or recorded lineage gives a view (see [[lookupRelation]]). */
+  private[spark] def lookupRelation(spark: SparkSession, name: TableIdentifier): Option[MvMetadata] =
+    lookupRelation(spark, name, lookup(spark, _), listReadOnly(spark))
+
+  /** `read` by the name a reader's plan, or the lineage recorded from one, gives a view. A managed lakehouse reports a
+    * view's relation under its internal database while the view's row keeps the schema it was published in (see
+    * [[catalogEntry]]), so on a miss this reads the one view of that name published under another database whose
+    * relation is the same entry. `published` lists the published rows.
+    */
+  private[spark] def lookupRelation(
+      spark: SparkSession,
+      name: TableIdentifier,
+      read: TableIdentifier => Option[MvMetadata],
+      published: => Seq[MvMetadata]
+  ): Option[MvMetadata] =
+    read(name).orElse {
+      val qualified = qualifiedName(spark, name)
+      val resolver  = spark.sessionState.conf.resolver
+      val others = published.filter { meta =>
+        meta.name.database.nonEmpty && resolver(meta.name.table, qualified.table) &&
+        !meta.name.database.zip(qualified.database).exists { case (a, b) => resolver(a, b) }
+      }
+      if (others.isEmpty) None
+      else
+        catalogEntry(spark, tableSql(qualified)).flatMap { entry =>
+          others.filter(meta => catalogEntry(spark, tableSql(meta.name)).contains(entry)) match {
+            case Seq(only) => read(only.name)
+            case _         => None
+          }
+        }
+    }
+
   def lookupReadOnly(spark: SparkSession, name: TableIdentifier): Option[MvMetadata] = {
     val selected = backend(spark)
     resolveLookup(spark, name, selected.lookupReadOnly(spark, _), allowUnresolvedLegacy = false)
@@ -1205,11 +1947,33 @@ object MvCatalog {
   def list(spark: SparkSession): Seq[MvMetadata] =
     committedCatalog(spark).fold(backend(spark).list(spark))(_.views)
 
+  /** [[list]] that creates nothing, so a statement can read it before it refuses without initializing the catalog. */
+  def listReadOnly(spark: SparkSession): Seq[MvMetadata] =
+    committedCatalog(spark).fold(backend(spark).listReadOnly(spark))(_.views)
+
   def viewsForSource(spark: SparkSession, table: String): Seq[MvMetadata] =
-    OpenIvmStateBarrier.withMutation(spark) { backend(spark).viewsForSource(spark, table) }
+    OpenIvmStateBarrier.withMutation(spark, writer = false) { backend(spark).viewsForSource(spark, table) }
 
   def advance(spark: SparkSession, name: TableIdentifier, newVersion: Long): Unit =
     backend(spark).advance(spark, lookup(spark, name).map(_.name).getOrElse(name), newVersion)
+
+  /** The persisted identity owns both the target version and the intercept receipts, even on a policy change. */
+  private[spark] def finalizeIntercept(
+      spark: SparkSession,
+      storedName: TableIdentifier,
+      newVersion: Long,
+      replacement: Option[MvMetadata],
+      batches: Seq[ChangeBatch]
+  ): Unit = OpenIvmStateBarrier.withMutation(spark) {
+    require(backend(spark) == RocksDbMvCatalogBackend, "Intercept receipt batching requires the RocksDB catalog")
+    val paths = InterceptChangePropagation.consumedPaths(batches)
+    replacement match {
+      case Some(updated) =>
+        require(updated.name == storedName, "Cannot move intercept receipts to another materialized view")
+        RocksDbMvCatalogBackend.upsertWithConsumed(spark, updated.copy(lastVersion = newVersion), paths)
+      case None => RocksDbMvCatalogBackend.advanceWithConsumed(spark, storedName, newVersion, paths)
+    }
+  }
 
   private[spark] def advanceWithInterceptWitness(
       spark: SparkSession,
@@ -1293,8 +2057,47 @@ object MvCatalog {
 
   def schemaFingerprint(
       sources: Map[String, StructType],
-      mvIdentityBySource: Map[String, String] = Map.empty
-  ): String = RocksDbMvCatalogBackend.schemaFingerprint(sources, mvIdentityBySource)
+      mvIdentityBySource: Map[String, String] = Map.empty,
+      readColumns: Map[String, Set[String]] = Map.empty
+  ): String = RocksDbMvCatalogBackend.schemaFingerprint(sources, mvIdentityBySource, readColumns)
+
+  def schemaFingerprintMatches(
+      stored: String,
+      sources: Map[String, StructType],
+      mvIdentityBySource: Map[String, String] = Map.empty,
+      readColumns: Map[String, Set[String]] = Map.empty,
+      earlier: => Map[String, Seq[StructType]] = Map.empty,
+      recordedRead: Map[String, Set[String]] = Map.empty
+  ): Boolean =
+    RocksDbMvCatalogBackend.schemaFingerprintMatches(
+      stored,
+      sources,
+      mvIdentityBySource,
+      readColumns,
+      earlier,
+      recordedRead
+    )
+
+  /** Whether two schemas of a source fingerprint alike: they differ at most in comments and defaults. */
+  def sameSchemaStructure(left: StructType, right: StructType): Boolean =
+    RocksDbMvCatalogBackend.schemaStructure(left) == RocksDbMvCatalogBackend.schemaStructure(right)
+
+  /** [[sameSchemaStructure]] of only the columns named in `read`, or of all of them when it is unknown. */
+  def sameReadStructure(left: StructType, right: StructType, read: Option[Set[String]]): Boolean =
+    sameSchemaStructure(SourceColumns.readOnly(left, read), SourceColumns.readOnly(right, read))
+
+  /** Records `to` as `name`'s fingerprint, with `properties`, if it still is `from`. The compile cache moves with it. */
+  private[spark] def replaceSchemaFingerprint(
+      spark: SparkSession,
+      name: TableIdentifier,
+      from: String,
+      to: String,
+      properties: Map[String, String] = Map.empty
+  ): Unit =
+    if (from != to || properties.nonEmpty)
+      OpenIvmStateBarrier.withMutation(spark)(
+        backend(spark).replaceSchemaFingerprint(spark, name, from, to, properties)
+      )
 
   def mvIdentity(meta: MvMetadata): String = RocksDbMvCatalogBackend.mvIdentity(meta)
 }

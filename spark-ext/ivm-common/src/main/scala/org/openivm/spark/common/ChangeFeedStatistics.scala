@@ -4,6 +4,7 @@ import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.{DataFrame, Row, SQLContext, SparkSession}
 import org.apache.spark.sql.catalyst.expressions.{Attribute, Expression}
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
+import org.apache.spark.sql.delta.Snapshot
 import org.apache.spark.sql.delta.commands.cdc.CDCReader
 import org.apache.spark.sql.execution.datasources.LogicalRelation
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
@@ -58,8 +59,15 @@ private[spark] object ChangeFeedStatistics {
 
   /** Whether `relation` is a Delta change-feed scan, with or without a size estimate. */
   def isChangeFeed(relation: BaseRelation): Boolean = relation match {
-    case _: SizedChangeFeed | _: CDCReader.DeltaCDFRelation => true
-    case _                                                  => false
+    case _: SizedChangeFeed | _: CDCReader.DeltaCDFRelation | _: CollectedChangeFeed => true
+    case _                                                                           => false
+  }
+
+  /** The size estimate a change-feed scan carries, or `None` when it has none. */
+  def estimatedBytes(relation: BaseRelation): Option[Long] = relation match {
+    case _: SizedChangeFeed        => Some(relation.sizeInBytes)
+    case feed: CollectedChangeFeed => feed.estimatedBytes
+    case _                         => None
   }
 
   /** Bytes the scan reads, from the commit summaries refresh planning already loaded for its range. */
@@ -67,16 +75,24 @@ private[spark] object ChangeFeedStatistics {
     for {
       start <- relation.startingVersion
       end   <- relation.endingVersion
-      if end >= start
-      snapshot = relation.snapshotWithSchemaMode.snapshot
-      commits  = DeltaCommitSummaries.range(snapshot.deltaLog, snapshot.metadata.id, start, end)
-      size <- commits.foldLeft(Option(0L)) { case (total, (_, commit)) =>
-        for (t <- total; c <- commit.changeFeedBytes) yield t + c
-      }
-    } yield {
-      val factor = relation.sqlContext.sparkSession.sessionState.conf.fileCompressionFactor
-      math.max(1L, (size * factor).toLong)
-    }
+      size <- estimate(
+        relation.snapshotWithSchemaMode.snapshot,
+        start,
+        end,
+        relation.sqlContext.sparkSession.sessionState.conf.fileCompressionFactor
+      )
+    } yield size
+
+  /** Bytes a change-feed scan of `snapshot`'s table reads from version `start` through `end`. */
+  private[common] def estimate(snapshot: Snapshot, start: Long, end: Long, factor: Double): Option[Long] =
+    if (end < start) None
+    else
+      DeltaCommitSummaries
+        .range(snapshot.deltaLog, snapshot.metadata.id, start, end)
+        .foldLeft(Option(0L)) { case (total, (_, commit)) =>
+          for (t <- total; c <- commit.changeFeedBytes) yield t + c
+        }
+        .map(size => math.max(1L, (size * factor).toLong))
 
   private def sizedRelation(relation: CDCReader.DeltaCDFRelation, size: Long): Option[BaseRelation] =
     (relation: BaseRelation) match {

@@ -181,6 +181,40 @@ class OpenIvmMaintenanceCoordinatorSpec extends AnyFunSpec with BeforeAndAfterEa
       }
     }
 
+    it("compacts a store again only after its SST count doubles") {
+      val dir = newDbDir("compact-again")
+      val conf = OpenIvmRocksDBConf.default.copy(
+        minVersionsToRetain = 64,
+        maintenanceIntervalMs = 50L,
+        compactionThresholdSstCount = 0,
+        walEnabled = false
+      )
+      val db = new OpenIvmRocksDB(dir.getAbsolutePath, conf, Seq("meta"))
+
+      try {
+        db.load()
+        populateUntilSst(db)
+        OpenIvmMaintenanceCoordinator.register(db, conf)
+        awaitCondition()(db.compactCallCount == 1L)
+
+        // A compacted store keeps its files, so later passes leave it alone until it grows.
+        Thread.sleep(500L)
+        db.compactCallCount shouldBe 1L
+
+        var commit = 0
+        while (db.compactCallCount < 2L && commit < 256) {
+          commit += 1
+          db.withBatch(batch => db.put(batch, "meta", RocksDBCodec.utf8(s"more$commit"), RocksDBCodec.utf8("v")))
+          Thread.sleep(10L)
+        }
+        db.compactCallCount should be >= 2L
+      } finally {
+        OpenIvmMaintenanceCoordinator.unregister(db)
+        closeQuietly(db)
+        deleteRecursively(dir)
+      }
+    }
+
     it("stops cleanly and idempotently") {
       val dir = newDbDir("shutdown")
       val db  = new OpenIvmRocksDB(dir.getAbsolutePath, OpenIvmRocksDBConf.default, Seq("meta"))

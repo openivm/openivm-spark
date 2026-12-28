@@ -4,79 +4,11 @@ import org.openivm.spark.parity.base.IvmParitySpecBase
 
 import org.openivm.spark.common.{MvCatalog, RefreshTypeCode}
 
-/** Comprehensive coverage of SEMI/ANTI shapes (without aggregation).
-  *
-  * == Empirical classification on the current openivm/openivm-spark pin ==
-  *
-  *   View shape                              │ Classifier path
-  *   ────────────────────────────────────── │ ──────────────────────────────
-  *   WHERE EXISTS / NOT EXISTS              │ FULL_REFRESH (3)
-  *   WHERE IN / NOT IN                      │ FULL_REFRESH (3)
-  *   `LEFT SEMI JOIN` / `LEFT ANTI JOIN`    │ FULL_REFRESH (3)
-  *   `SEMI JOIN`     / `ANTI JOIN`          │ FULL_REFRESH (3)
-  *
-  * All shapes empirically land in `RefreshTypeCode.FullRefresh` (3) — this was
-  * verified via a probe spec during implementation.  See "Why
-  * FULL_REFRESH and not SEMI_ANTI_RECOMPUTE (9)?" below.
-  *
-  * == Why FULL_REFRESH and not SEMI_ANTI_RECOMPUTE (9)? ==
-  *
-  * openivm's SEMI_ANTI_RECOMPUTE path is documented in
-  * `openivm/src/upsert/refresh_compiler_aux.cpp:88-216` (`CompileSemiAntiRecompute`).
-  * In the openivm CLI it relies on:
-  *
-  *   - **Aux-state metadata registered at CREATE time**.  The
-  *     `RefreshMetadata::SemiAntiAuxMeta` row (left_table, right_table,
-  *     predicate, output_cols, aux_table, …) is populated by openivm's parser
-  *     extension while planning the SEMI/ANTI view.  Without it,
-  *     `refresh_sql.cpp:429` falls through to GROUP_RECOMPUTE.
-  *
-  *   - **A per-MV aux Delta table** `<view>_aux(left_cols…, _match_count,
-  *     _left_count)` created and persisted by the openivm CREATE handler.
-  *
-  *   - **DuckDB-specific physical SQL** in the emitted refresh program:
-  *     `generate_series(1, _left_count)` for bag-semantics fan-out, `rowid`
-  *     pseudo-columns for retraction targeting via `ROW_NUMBER() OVER
-  *     (PARTITION BY …)`, and DuckDB-style `MERGE INTO _aux USING …`
-  *     statements.
-  *
-  * On the openivm-spark side, the CREATE-time aux-meta is **not** persisted
-  * (the openivm session is `compile_only=true` and ephemeral) and the Spark
-  * side has no `<view>_aux` table.  The `CreateMaterializedViewCommand` checks
-  * `SparkRefreshRewriter.hasRealDelta(compiled.sql, name.table)`: when the
-  * compiler hasn't emitted a real `INSERT INTO openivm_delta_<view>` block —
-  * which is the case for every SEMI/ANTI shape on the current pin — the MV is
-  * demoted to FULL_REFRESH so every refresh re-executes the view body via
-  * `INSERT OVERWRITE TABLE mv SELECT * FROM (<viewSql>)`.
-  *
-  * Implementing the rt9 incremental path properly would require:
-  *
-  *   1. Modifying openivm's parser to ship a Spark-targetable variant of
-  *      `SemiAntiAuxMeta` and store it in `MvMetadata.properties` here.
-  *   2. Creating a per-MV Delta-backed `<v>_aux` table at CREATE time and
-  *      bootstrapping it with the initial match-count snapshot.
-  *   3. Rewriting the openivm-emitted refresh SQL in
-  *      `SparkRefreshRewriter`: translating `generate_series(1, n)` to
-  *      `LATERAL VIEW explode(sequence(1, cast(n as int)))`, eliminating
-  *      DuckDB `rowid`, and adapting the
-  *      `MERGE INTO _aux USING (left delta) … MERGE INTO _aux USING (right
-  *      delta) …` chain for Delta Lake MERGE semantics.
-  *   4. Wiring an `AuxStateAssembler` branch through `SparkMergeAssembler`.
-  *
-  * That is a multi-day, multi-PR effort and is intentionally out of scope.
-  * This spec exercises the rt3 fallback path that is already correct
-  * by construction (INSERT OVERWRITE always reflects the live source) and
-  * thereby pins the user-visible behaviour for all 11 shapes the task
-  * specifies.  Each test sets up base tables, creates the MV, performs DML
-  * (potentially mixed across LEFT + RIGHT relations), refreshes, and asserts
-  * bidirectional `EXCEPT ALL` equivalence between the MV and a re-evaluated
-  * `sql(viewBody)`.
-  *
-  * The `LEFT SEMI JOIN` / `LEFT ANTI JOIN` shapes additionally exercise the
-  * `OpenIvmCompiler.normalizeSparkSqlForDuckdb` translation: Spark accepts both
-  * `LEFT SEMI`/`LEFT ANTI` and bare `SEMI`/`ANTI`,
-  * but DuckDB only accepts the bare forms, so the CREATE-time bridge strips
-  * the `LEFT` prefix before forwarding the SQL to openivm.
+/** Semi- and anti-joins without aggregation: `EXISTS`, `NOT EXISTS`, `IN`, `NOT IN`, `LEFT SEMI JOIN` and
+  * `LEFT ANTI JOIN`. CREATE writes each one as a join of the table it filters to the distinct keys of its subquery,
+  * which the compiler maintains as `SIMPLE_PROJECTION`, or as `GROUP_RECOMPUTE` for a `NOT IN` over columns that can
+  * be NULL, so a refresh applies only the changes on either side. Each test changes one or both sides, refreshes, and
+  * compares the view with its query by bidirectional `EXCEPT ALL`.
   */
 abstract class SemiAntiScenarios extends IvmParitySpecBase("semi-anti") {
   self: org.openivm.spark.parity.base.IvmParityMode =>
@@ -88,12 +20,8 @@ abstract class SemiAntiScenarios extends IvmParitySpecBase("semi-anti") {
   }
 
   // ── Test 1: WHERE EXISTS subquery ────────────────────────────────────────
-  // Classifier path: openivm-spark demotes to FULL_REFRESH (rt3) because the
-  // compiled refresh SQL has no real openivm_delta_<view> INSERT — the openivm
-  // SEMI_ANTI_RECOMPUTE classifier needs aux_meta which is not registered for
-  // EXISTS-shaped views under compile_only=true.
 
-  describe("(1) WHERE EXISTS subquery → FULL_REFRESH fallback") {
+  describe("(1) WHERE EXISTS subquery") {
     it("refreshes correctly after INSERTs on both sides") {
       sql("CREATE TABLE IF NOT EXISTS sa_gods_1(uid INT, name STRING) USING DELTA")
       sql("CREATE TABLE IF NOT EXISTS sa_pay_1(from_uid INT, amt INT) USING DELTA")
@@ -105,7 +33,7 @@ abstract class SemiAntiScenarios extends IvmParitySpecBase("semi-anti") {
           "(SELECT 1 FROM sa_pay_1 p WHERE p.from_uid = g.uid)"
       sql(s"CREATE MATERIALIZED VIEW mv_sa_1 AS $viewBody")
 
-      mvRefreshType("mv_sa_1") shouldBe RefreshTypeCode.FullRefresh
+      mvRefreshType("mv_sa_1") shouldBe RefreshTypeCode.SimpleProjection
       assertMvCorrect("mv_sa_1", viewBody)
 
       sql("INSERT INTO sa_gods_1 VALUES (4, 'Athena')")
@@ -116,9 +44,8 @@ abstract class SemiAntiScenarios extends IvmParitySpecBase("semi-anti") {
   }
 
   // ── Test 2: WHERE NOT EXISTS subquery ────────────────────────────────────
-  // Classifier path: same as Test 1 — FULL_REFRESH fallback.
 
-  describe("(2) WHERE NOT EXISTS subquery → FULL_REFRESH fallback") {
+  describe("(2) WHERE NOT EXISTS subquery") {
     it("refreshes correctly after INSERTs on both sides") {
       sql("CREATE TABLE IF NOT EXISTS sa_gods_2(uid INT, name STRING) USING DELTA")
       sql("CREATE TABLE IF NOT EXISTS sa_pay_2(from_uid INT, amt INT) USING DELTA")
@@ -130,7 +57,7 @@ abstract class SemiAntiScenarios extends IvmParitySpecBase("semi-anti") {
           "(SELECT 1 FROM sa_pay_2 p WHERE p.from_uid = g.uid)"
       sql(s"CREATE MATERIALIZED VIEW mv_sa_2 AS $viewBody")
 
-      mvRefreshType("mv_sa_2") shouldBe RefreshTypeCode.FullRefresh
+      mvRefreshType("mv_sa_2") shouldBe RefreshTypeCode.SimpleProjection
       assertMvCorrect("mv_sa_2", viewBody)
 
       // Add a new god (no payment) and a payment for an existing god — both
@@ -143,9 +70,9 @@ abstract class SemiAntiScenarios extends IvmParitySpecBase("semi-anti") {
   }
 
   // ── Test 3: WHERE IN subquery ────────────────────────────────────────────
-  // openivm/Spark flatten IN (subquery) to SEMI JOIN — same FULL_REFRESH path.
+  // IN (subquery) is a semi-join on the IN value.
 
-  describe("(3) WHERE IN subquery → FULL_REFRESH fallback") {
+  describe("(3) WHERE IN subquery") {
     it("refreshes correctly after INSERTs on both sides") {
       sql("CREATE TABLE IF NOT EXISTS sa_gods_3(uid INT, name STRING) USING DELTA")
       sql("CREATE TABLE IF NOT EXISTS sa_pay_3(from_uid INT, amt INT) USING DELTA")
@@ -156,7 +83,7 @@ abstract class SemiAntiScenarios extends IvmParitySpecBase("semi-anti") {
         "SELECT * FROM sa_gods_3 WHERE uid IN (SELECT from_uid FROM sa_pay_3)"
       sql(s"CREATE MATERIALIZED VIEW mv_sa_3 AS $viewBody")
 
-      mvRefreshType("mv_sa_3") shouldBe RefreshTypeCode.FullRefresh
+      mvRefreshType("mv_sa_3") shouldBe RefreshTypeCode.SimpleProjection
       assertMvCorrect("mv_sa_3", viewBody)
 
       sql("INSERT INTO sa_gods_3 VALUES (4, 'Athena')")
@@ -168,11 +95,10 @@ abstract class SemiAntiScenarios extends IvmParitySpecBase("semi-anti") {
 
   // ── Test 4: WHERE NOT IN subquery (NULL-safe RIGHT) ──────────────────────
   // Standard SQL semantics: NOT IN (subq) returns no rows whenever the
-  // subquery emits any NULL.  To keep the result well-defined and exercise
-  // the FULL_REFRESH path on a non-empty MV, we filter NULLs out of the
-  // RIGHT side here; Test 11 covers the NULL-poisons-NOT-IN gotcha.
+  // subquery emits any NULL.  To keep the MV non-empty, we filter NULLs out
+  // of the RIGHT side here; Test 11 covers the NULL-poisons-NOT-IN gotcha.
 
-  describe("(4) WHERE NOT IN subquery (NULL-filtered right) → FULL_REFRESH fallback") {
+  describe("(4) WHERE NOT IN subquery (NULL-filtered right)") {
     it("refreshes correctly after INSERTs on both sides") {
       sql("CREATE TABLE IF NOT EXISTS sa_gods_4(uid INT, name STRING) USING DELTA")
       sql("CREATE TABLE IF NOT EXISTS sa_pay_4(from_uid INT, amt INT) USING DELTA")
@@ -184,7 +110,7 @@ abstract class SemiAntiScenarios extends IvmParitySpecBase("semi-anti") {
           "(SELECT from_uid FROM sa_pay_4 WHERE from_uid IS NOT NULL)"
       sql(s"CREATE MATERIALIZED VIEW mv_sa_4 AS $viewBody")
 
-      mvRefreshType("mv_sa_4") shouldBe RefreshTypeCode.FullRefresh
+      mvRefreshType("mv_sa_4") shouldBe RefreshTypeCode.GroupRecompute
       assertMvCorrect("mv_sa_4", viewBody)
 
       sql("INSERT INTO sa_gods_4 VALUES (4, 'Athena')")
@@ -198,11 +124,9 @@ abstract class SemiAntiScenarios extends IvmParitySpecBase("semi-anti") {
   // Verifies the Spark↔DuckDB syntax bridge: `LEFT SEMI JOIN` is the documented
   // Spark spelling but DuckDB only accepts bare `SEMI JOIN`.
   // `OpenIvmCompiler.normalizeSparkSqlForDuckdb` strips the `LEFT` prefix
-  // before sending the view body to DuckDB.  Spark stores the *original* SQL
-  // in `MvMetadata.querySql`, so the FULL_REFRESH `INSERT OVERWRITE` runs the
-  // unmodified user query.
+  // before sending the view body to DuckDB.
 
-  describe("(5) LEFT SEMI JOIN syntax → FULL_REFRESH fallback") {
+  describe("(5) LEFT SEMI JOIN syntax") {
     it("refreshes correctly after INSERTs on both sides") {
       sql("CREATE TABLE IF NOT EXISTS sa_gods_5(uid INT, name STRING) USING DELTA")
       sql("CREATE TABLE IF NOT EXISTS sa_pay_5(from_uid INT, amt INT) USING DELTA")
@@ -213,7 +137,7 @@ abstract class SemiAntiScenarios extends IvmParitySpecBase("semi-anti") {
         "SELECT g.* FROM sa_gods_5 g LEFT SEMI JOIN sa_pay_5 p ON g.uid = p.from_uid"
       sql(s"CREATE MATERIALIZED VIEW mv_sa_5 AS $viewBody")
 
-      mvRefreshType("mv_sa_5") shouldBe RefreshTypeCode.FullRefresh
+      mvRefreshType("mv_sa_5") shouldBe RefreshTypeCode.SimpleProjection
       assertMvCorrect("mv_sa_5", viewBody)
 
       sql("INSERT INTO sa_gods_5 VALUES (4, 'Athena')")
@@ -224,10 +148,9 @@ abstract class SemiAntiScenarios extends IvmParitySpecBase("semi-anti") {
   }
 
   // ── Test 6: LEFT ANTI JOIN syntax ────────────────────────────────────────
-  // Same syntax-bridge path as Test 5 (verified through the normalizer);
-  // FULL_REFRESH at refresh time.
+  // Same syntax-bridge path as Test 5 (verified through the normalizer).
 
-  describe("(6) LEFT ANTI JOIN syntax → FULL_REFRESH fallback") {
+  describe("(6) LEFT ANTI JOIN syntax") {
     it("refreshes correctly after INSERTs on both sides") {
       sql("CREATE TABLE IF NOT EXISTS sa_gods_6(uid INT, name STRING) USING DELTA")
       sql("CREATE TABLE IF NOT EXISTS sa_pay_6(from_uid INT, amt INT) USING DELTA")
@@ -238,7 +161,7 @@ abstract class SemiAntiScenarios extends IvmParitySpecBase("semi-anti") {
         "SELECT g.* FROM sa_gods_6 g LEFT ANTI JOIN sa_pay_6 p ON g.uid = p.from_uid"
       sql(s"CREATE MATERIALIZED VIEW mv_sa_6 AS $viewBody")
 
-      mvRefreshType("mv_sa_6") shouldBe RefreshTypeCode.FullRefresh
+      mvRefreshType("mv_sa_6") shouldBe RefreshTypeCode.SimpleProjection
       assertMvCorrect("mv_sa_6", viewBody)
 
       sql("INSERT INTO sa_gods_6 VALUES (4, 'Athena')")
@@ -249,9 +172,7 @@ abstract class SemiAntiScenarios extends IvmParitySpecBase("semi-anti") {
   }
 
   // ── Test 7: RIGHT-side INSERT flips a left tuple invisible → visible ─────
-  // Specifically exercises the "right-side INSERT" leg of the rt9 design.
-  // Under FULL_REFRESH this is a single INSERT OVERWRITE; the test asserts
-  // the user-visible semantics regardless of the underlying mechanism.
+  // A right-side INSERT alone must make a left tuple visible.
 
   describe("(7) RIGHT-side INSERT flips a left tuple invisible → visible") {
     it("MV reflects the new visibility after refresh") {
@@ -265,7 +186,7 @@ abstract class SemiAntiScenarios extends IvmParitySpecBase("semi-anti") {
           "(SELECT 1 FROM sa_pay_7 p WHERE p.from_uid = g.uid)"
       sql(s"CREATE MATERIALIZED VIEW mv_sa_7 AS $viewBody")
 
-      mvRefreshType("mv_sa_7") shouldBe RefreshTypeCode.FullRefresh
+      mvRefreshType("mv_sa_7") shouldBe RefreshTypeCode.SimpleProjection
 
       // Pre-state: only uid=1 should be visible.
       assertMvCorrect("mv_sa_7", viewBody)
@@ -293,7 +214,7 @@ abstract class SemiAntiScenarios extends IvmParitySpecBase("semi-anti") {
         "SELECT g.* FROM sa_gods_8 g LEFT SEMI JOIN sa_pay_8 p ON g.uid = p.from_uid"
       sql(s"CREATE MATERIALIZED VIEW mv_sa_8 AS $viewBody")
 
-      mvRefreshType("mv_sa_8") shouldBe RefreshTypeCode.FullRefresh
+      mvRefreshType("mv_sa_8") shouldBe RefreshTypeCode.SimpleProjection
       assertMvCorrect("mv_sa_8", viewBody)
       spark.table("mv_sa_8").count() shouldBe 2L
 
@@ -321,7 +242,7 @@ abstract class SemiAntiScenarios extends IvmParitySpecBase("semi-anti") {
       val viewBody =
         "SELECT g.* FROM sa_gods_9 g LEFT SEMI JOIN sa_pay_9 p ON g.uid = p.from_uid"
       sql(s"CREATE MATERIALIZED VIEW mv_sa_9 AS $viewBody")
-      mvRefreshType("mv_sa_9") shouldBe RefreshTypeCode.FullRefresh
+      mvRefreshType("mv_sa_9") shouldBe RefreshTypeCode.SimpleProjection
       assertMvCorrect("mv_sa_9", viewBody)
       spark.table("mv_sa_9").count() shouldBe 2L
 
@@ -357,7 +278,7 @@ abstract class SemiAntiScenarios extends IvmParitySpecBase("semi-anti") {
       val viewBody =
         "SELECT g.* FROM sa_gods_10 g LEFT SEMI JOIN sa_pay_10 p ON g.uid = p.from_uid"
       sql(s"CREATE MATERIALIZED VIEW mv_sa_10 AS $viewBody")
-      mvRefreshType("mv_sa_10") shouldBe RefreshTypeCode.FullRefresh
+      mvRefreshType("mv_sa_10") shouldBe RefreshTypeCode.SimpleProjection
       assertMvCorrect("mv_sa_10", viewBody)
 
       // Batch of mixed DML across LEFT and RIGHT, all consumed by ONE refresh.
@@ -387,7 +308,7 @@ abstract class SemiAntiScenarios extends IvmParitySpecBase("semi-anti") {
       val viewBody =
         "SELECT * FROM sa_gods_11 WHERE uid NOT IN (SELECT from_uid FROM sa_pay_11)"
       sql(s"CREATE MATERIALIZED VIEW mv_sa_11 AS $viewBody")
-      mvRefreshType("mv_sa_11") shouldBe RefreshTypeCode.FullRefresh
+      mvRefreshType("mv_sa_11") shouldBe RefreshTypeCode.GroupRecompute
       assertMvCorrect("mv_sa_11", viewBody)
       spark.table("mv_sa_11").count() shouldBe 2L
 

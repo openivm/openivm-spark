@@ -132,7 +132,7 @@ class StateRestoreConsistencySpec extends AnyFunSpec with BeforeAndAfterAll with
       assertMvsMatch(source, projection, aggregate)
     }
 
-    it("does not re-apply changes an MV committed after the last published generation") {
+    it("publishes, without re-applying, the refresh an MV committed after the last published generation") {
       val (source, projection, aggregate) = createFixture("replay")
       spark.sql(s"INSERT INTO $source VALUES (3, 'c'), (4, 'a')")
       val generation = publishGeneration()
@@ -140,10 +140,17 @@ class StateRestoreConsistencySpec extends AnyFunSpec with BeforeAndAfterAll with
       spark.sql(s"REFRESH MATERIALIZED VIEW $aggregate")
       crashAndRestore(generation)
       assertMvsMatch(source, projection, aggregate)
-      val decisions = RefreshProfileCatalog
-        .scanAll(spark)
-        .filter(row => row.viewName.endsWith(projection) && row.stepName == "full_refresh_decision")
-      decisions.exists(_.detail.contains("reason_code=state_lag")) shouldBe true
+      Seq(projection, aggregate).foreach { view =>
+        val decisions = RefreshProfileCatalog
+          .scanAll(spark)
+          .filter(row => row.viewName.endsWith(view) && row.stepName == "full_refresh_decision")
+        decisions.exists(_.detail.contains("reason_code=state_lag")) shouldBe false
+        // The refresh marked its final commit, so recovery publishes it instead of restoring it (#389).
+        val meta    = MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(view)).get
+        val history = spark.sql(s"DESCRIBE HISTORY delta.`${meta.location}`").collect()
+        history.map(_.getAs[String]("operation")) should not contain "RESTORE"
+        meta.lastVersion shouldBe history.map(_.getAs[Long]("version")).max
+      }
     }
 
     it("cascades a lagging upstream refresh to downstream views from their recorded version") {

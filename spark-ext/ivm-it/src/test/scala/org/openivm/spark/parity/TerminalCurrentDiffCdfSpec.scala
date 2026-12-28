@@ -3,6 +3,8 @@ package org.openivm.spark.parity
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 class TerminalCurrentDiffCdfSpec extends IvmParitySpecBase("terminal-current-diff") with CdfMode {
+  override protected def compiledProgramOnly: Boolean = true
+
   override protected def extraSparkConf: Map[String, String] = Map(
     "spark.openivm.profile.refresh"                          -> "true",
     "spark.openivm.refresh.terminalCurrentDiffMerge.enabled" -> "true"

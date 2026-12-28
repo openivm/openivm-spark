@@ -4,7 +4,7 @@
 
 ## What runs
 
-For a same-repository, non-draft PR into `main`, the `ivm-bench` workflow runs beside the Spark 3.5/4.1 `gci` checks. Marking a PR ready or retargeting it to `main` starts it; converting it back to draft, retargeting it away from `main` or closing it cancels it; title and body edits leave it alone, and a re-run never cancels another run. Every measurement, first attempt or re-run, re-checks the live PR about every two minutes and stops once the PR is closed, drafted, retargeted or superseded by a newer head or run. It resolves `main` once, uses the PR **head** SHA (never the merge commit), and uses the ivm-bench and openivm-site commits pinned in [`tools/ivm-bench/pins.json`](../../tools/ivm-bench/pins.json). The measurement holds one `openivm-spark-azure` runner:
+For a same-repository, non-draft PR into `main`, the `ivm-bench` workflow runs beside the Spark 3.5/4.1 `gci` checks. Marking a PR ready starts it, and a PR retargeted to `main` starts at its next push, reopen or ready; converting it back to draft or closing it cancels it; title and body edits start no run, and a re-run never cancels another run. Every measurement, first attempt or re-run, re-checks the live PR about every two minutes and stops once the PR is closed, drafted, retargeted or superseded by a newer head or run. It resolves `main` once, uses the PR **head** SHA (never the merge commit), and uses the ivm-bench and openivm-site commits pinned in [`tools/ivm-bench/pins.json`](../../tools/ivm-bench/pins.json). The measurement holds one `openivm-spark-azure` runner:
 
 1. Build both Spark 4.1 OpenIVM assemblies and native bundles, each with its own Spark/OpenIVM/LPTS pins, before anything is timed.
 2. Generate standard TPC-DI data (SF100 in CI) and run vanilla Spark as a warm-up. No DuckDB workload runs.
@@ -32,7 +32,7 @@ Every stage is one command of the Python CLI in [`tools/ivm-bench`](../../tools/
 
 | Command | Stage |
 |---|---|
-| `test` | Run offline admission, history, receipt and storage checks |
+| `test` | Run offline history, receipt and storage checks |
 | `resolve` | Resolve `main` once and verify every pinned revision |
 | `measure` / `cleanup` | Paired measurement on one machine; release its containers and state |
 | `report` | Validate the Parquet; write `report.json` and, locally, a comment preview |
@@ -49,13 +49,7 @@ npx --no-install nx run ivm-bench:run
 npx --no-install nx run ivm-bench:run -- --scale-factor 100 --main <sha>
 ```
 
-Results stay on disk under `target/ivm-bench/runs/<comparison>/` (Parquet, `report/comment.md`, `exports/diff.png`). A local run never publishes or comments; GitHub reads go through your `gh` login. The same `CommentRenderer` generates local previews and the posted Markdown. `comparison.json` records the ivm-bench, website and browser-image pins, so `report` and `render` reuse them for a saved run even after `pins.json` moves on; a measurement the current CLI refuses, such as one with another dbt thread count or batch set, can still be reported from its recorded `tooling_sha`. Add commands by registering a `Command` in a module under `ivm_bench/commands`.
-
-`measure`, `cleanup` and `render` share one lease per Docker engine. A live or unverified owner means busy (exit 75). Local measurements reclaim only their own leftovers once the workspace lock is free. The next lease holder removes abandoned site previews.
-
-The measurement job's `always()` cleanup step can race the cancelled command. It waits for its own labelled lease holder to exit, then takes the lease before stopping its harness and removing its run-labelled containers and networks. It cannot evict a live holder or clean a different attempt.
-
-If cancellation interrupts cleanup, the next CI `measure` checks the workspace's `.paired-owner` against the harness name, checkout and Docker run labels. GitHub must confirm the exact measurement job on this runner and its workflow attempt have finished. The CLI can wait for the attempt to finish after the job exits (nine 10-second waits); elapsed time is never proof. A surviving lease also needs matching ownership labels and an absent controller container. A lease without that evidence is never forcibly reclaimed. The CLI checks for survivors before admitting a new measurement.
+Results stay on disk under `target/ivm-bench/runs/<comparison>/` (Parquet, `report/comment.md`, `exports/diff.png`). A local run never publishes or comments; GitHub reads go through your `gh` login. The same `CommentRenderer` generates local previews and the posted Markdown. `comparison.json` records the ivm-bench, website and browser-image pins, so `report` and `render` reuse them for a saved run even after `pins.json` moves on; a measurement the current CLI refuses, such as one with another dbt thread count or batch set, can still be reported from its recorded `tooling_sha`. `measure`, `cleanup` and `render` share one lease per Docker engine: while another holds it, or a paired measurement is still running there, the command exits with code 75 and touches nothing. `measure` reclaims what this workspace's own dead run left behind once its workspace lock is free, but refuses a live harness or another run's containers. CI cleanup refuses a different job, attempt or recorded workspace owner. CI can remove a surviving lease holder by immutable container ID only if its labels match the workspace marker, its controller is gone, and GitHub confirms that the matching measurement job on this runner and its run attempt have finished. A holder that died normally releases the lease, and the next holder removes the site previews it left. Add commands by registering a `Command` in a module under `ivm_bench/commands`.
 
 ## Artifacts and trust boundary
 
@@ -75,7 +69,7 @@ Scheduled and manual runs on `main` perform 30-day retention only, by last-modif
 
 ## Required-check rollout (repository administrator)
 
-Do not require a check that exists only on a feature branch. Once this workflow is on `main` and has reported successfully on a same-repository PR, edit the ruleset **main: require PR and strict passing CI** (**Settings → Rules → Rulesets**). Under **Require status checks to pass**, add **ivm-bench report delivery**, source **GitHub Actions** (integration ID `15368`). Keep **Nx verify (spark-3.5)**, **Nx verify (spark-4.1)** and **Identical test inventory**. Never require an intermediate job or a timing threshold. Draft and fork PRs report this check as skipped, like the `gci` checks on drafts, so activation strands no PR: a draft cannot merge and is measured once marked ready, but a fork is never measured, so its skipped check is not a report. Retention runs and title or body edits report a differently named job and never supply it. An attempt that finds its PR no longer current (closed, drafted, retargeted or superseded) stops, and its skipped delivery is named **ivm-bench report delivery (not measured)**, so it never supplies the check; the current head's own run does.
+Do not require a check that exists only on a feature branch. Once this workflow is on `main` and has reported successfully on a same-repository PR, edit the ruleset **main: require PR and strict passing CI** (**Settings → Rules → Rulesets**). Under **Require status checks to pass**, add **ivm-bench report delivery**, source **GitHub Actions** (integration ID `15368`). Keep **Nx verify (spark-3.5)**, **Nx verify (spark-4.1)** and **Identical test inventory**. Never require an intermediate job or a timing threshold. Draft and fork PRs report this check as skipped, like the `gci` checks on drafts, so activation strands no PR: a draft cannot merge and is measured once marked ready, but a fork is never measured, so its skipped check is not a report. Retention runs report a differently named job and never supply it, and title or body edits start no run. An attempt that finds its PR no longer current (closed, drafted, retargeted or superseded) stops, and its skipped delivery is named **ivm-bench report delivery (not measured)**, so it never supplies the check; the current head's own run does.
 
 With strict enforcement, each merge makes other open PRs stale and every update reruns a multi-hour benchmark. Accept that cost or adopt a merge queue, which also needs a `merge_group` trigger.
 

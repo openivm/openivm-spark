@@ -62,7 +62,7 @@ private[commands] object StatementClockProjection {
         original: DataFrame,
         batches: Seq[CdfChangeBatch] = Nil
     ): Option[DataFrame] = Try {
-      if (batches.isEmpty) require(meta.properties.get(Property).contains(atVersion(meta.lastVersion)))
+      if (batches.isEmpty) require(meta.properties.get(Property).exists(snapshot.encodings(meta.lastVersion).contains))
       else require(day.nonEmpty)
       val head = DeltaTableVersion.deltaLogOption(spark, meta.location).get.update()
       require(
@@ -72,7 +72,7 @@ private[commands] object StatementClockProjection {
       )
       val old                      = previousRows(spark, meta)
       def layout(frame: DataFrame) = frame.schema.fields.toSeq.map(f => f.name -> f.dataType)
-      require(layout(old) == layout(original))
+      require(ClockedCdf.sameColumns(layout(old), layout(original)))
       require(old.columns.count(_.equalsIgnoreCase(column)) == 1)
       val stable = if (batches.isEmpty) old else ForwardedClock(spark, meta, this, batches, old)
       require(day.forall(_.stillToday))
@@ -149,13 +149,18 @@ private[commands] object StatementClockProjection {
         else None
       if column.dataType == TimestampType && eligible(plan, date)
       sources = inputs.sources if sources.nonEmpty && sources.forall(_.tracked)
-      settings = date.fold(
-        FullSourceSnapshot.settings(spark, ignoreBinaryOutputStyle = !FullSourceSnapshot.usesBinary(plan))
-      )(d => d.settings + ":" + d.day)
-      versions = sources.sortBy(_.name).map(s => FullSourceSnapshot.Source(s.name, s.dataPath, s.tableId, s.version))
+      settings = date.fold[Seq[String]](
+        FullSourceSnapshot.settingsCandidates(
+          spark,
+          ignoreBinaryOutputStyle = !FullSourceSnapshot.usesBinary(plan),
+          plans = Seq(plan)
+        )
+      )(d => (d.settings +: d.earlier).map(_ + ":" + d.day))
+      signature = ":" + RewriteLineage.sha256Utf8(querySql) + ":" + column.name
+      versions  = sources.sortBy(_.name).map(s => FullSourceSnapshot.Source(s.name, s.dataPath, s.tableId, s.version))
     } yield Proof(
       column.name,
-      FullSourceSnapshot.Snapshot(settings + ":" + RewriteLineage.sha256Utf8(querySql) + ":" + column.name, versions),
+      FullSourceSnapshot.Snapshot(settings.head + signature, versions, settings.tail.map(_ + signature)),
       date
     )
   }.toOption.flatten

@@ -36,7 +36,7 @@ private[commands] object LockedDeltaScan {
           index    <- Option(relation.location).collect { case t: TahoeLogFileIndex => t }
           if index.partitionFilters.isEmpty &&
             lock.fold(index.versionToUse.contains(version))(log =>
-              (index.deltaLog eq log) && index.versionToUse.isEmpty
+              (index.deltaLog eq log) && index.versionToUse.isEmpty && !lacksChecksum(log, version)
             )
           snap = index.getSnapshot
           if snap.version == version && index.metadata.id == snap.metadata.id
@@ -52,6 +52,13 @@ private[commands] object LockedDeltaScan {
     }
     if (updated eq plan) rows else StreamingDatasetAccess.ofRows(spark, updated)
   } catch { case NonFatal(_) => rows }
+
+  // Declining leaves the stock scan in place, so only a loaded snapshot at the
+  // locked version without a checksum may skip the log refresh that cannot bind.
+  private def lacksChecksum(log: DeltaLog, version: Long): Boolean = {
+    val loaded = log.unsafeVolatileSnapshot
+    loaded.version == version && loaded.checksumOpt.isEmpty
+  }
 
   // A checksum may omit its file list. Replay only small, contiguous logs
   // starting at version zero, and cross-check the result against the CRC.

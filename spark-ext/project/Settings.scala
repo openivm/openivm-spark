@@ -128,6 +128,11 @@ object Settings {
   )
 
   val commonSettings: Seq[Def.Setting[_]] = Seq(
+    Test / testOptions ++= sys.env.get("OPENIVM_TEST_SHARD_FILE").toSeq.map { path =>
+      val selected = IO.readLines(file(path))
+      require(selected.nonEmpty && selected.distinct.size == selected.size, s"Invalid test shard: $path")
+      Tests.Filter(selected.toSet.contains)
+    },
     scalacOptions ++= {
       val common = Seq("-deprecation", "-feature", "-unchecked", "-Xfatal-warnings")
       if (scalaBinaryVersion.value == "2.13")
@@ -167,6 +172,9 @@ object Settings {
       "-Dspark.databricks.delta.optimizeWrite.enabled=false",
       "-Dspark.databricks.delta.autoCompact.enabled=false",
       "-Dspark.openivm.delta.autoCompact=false",
+      // A refresh that writes its table after a commit it marked final fails, so every spec checks the marks a
+      // stopped refresh is recovered by.
+      "-Dspark.openivm.test.strictFinalMarks=true",
       // Plan-string truncation noise — `SparkStringUtils` warns on every truncation.
       // Tests do not care about plan toString output; raise the limit so the warn
       // never fires (belt + suspenders with the log4j2 silencer in

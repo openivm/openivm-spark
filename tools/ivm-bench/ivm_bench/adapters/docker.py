@@ -148,10 +148,10 @@ class Docker:
                 if not re.fullmatch(r"[0-9a-f]{64} [a-z]+ [0-9a-f]{32}", held):
                     raise IvmBenchError(f"Cannot verify the holder of {name} on this Docker engine", BUSY)
                 ident, status, _ = held.split(" ")
-                if on_contention is not None:
-                    on_contention(ident)
-                elif status in ("exited", "dead", "removing"):
+                if status in ("exited", "dead", "removing"):
                     self.discard("container", ident)
+                elif on_contention is not None:
+                    on_contention(ident)
                 else:
                     raise IvmBenchError(f"Another ivm-bench command holds {name} on this Docker engine", BUSY)
         raise IvmBenchError(f"Could not take the {name} lease on this Docker engine", BUSY)
@@ -177,8 +177,8 @@ class Docker:
         self.discard("container", *self.labelled("container", f"{LEASE_ID}={lease_id}"))
 
     def labelled(self, kind: str, label: str) -> list[str]:
-        scope = ["--all"] if kind == "container" else []
-        listing = self.run(kind, "ls", *scope, "--quiet", "--no-trunc", "--filter", f"label={label}")
+        listing = self.run(kind, "ls", "--all", "--quiet", "--filter", f"label={label}") if kind == "container" \
+            else self.run(kind, "ls", "--quiet", "--filter", f"label={label}")
         return listing.split()
 
     def root_remove(self, path: Path) -> None:

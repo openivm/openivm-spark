@@ -1,8 +1,11 @@
 package org.openivm.spark.common
 
 import org.apache.spark.sql.catalyst.TableIdentifier
+import org.apache.spark.sql.catalyst.analysis.{caseInsensitiveResolution, caseSensitiveResolution, Resolver}
+import org.apache.spark.sql.catalyst.expressions.Literal
 import org.apache.spark.sql.catalyst.parser.CatalystSqlParser
 import org.apache.spark.sql.execution.SparkSqlParser
+import org.apache.spark.sql.types.{DataType, Decimal, DecimalType, DoubleType, LongType, StructField, StructType}
 import org.scalatest.funspec.AnyFunSpec
 import org.scalatest.matchers.should.Matchers
 
@@ -428,6 +431,69 @@ class SparkRefreshRewriterSpec extends AnyFunSpec with Matchers {
     }
   }
 
+  describe("union-term pruning leaves quoted text and comments intact") {
+    val union = "(SELECT 1 FROM openivm_delta_dim_product UNION ALL SELECT 2 FROM openivm_delta_fact_sales)"
+
+    def program(projection: String): String =
+      s"""WITH join_delta AS (
+         |  SELECT f.sale_id, $projection, f.openivm_multiplicity
+         |  FROM memory.main.openivm_delta_fact_sales f
+         |  JOIN memory.main.dim_product p ON f.product_id = p.product_id
+         |  UNION ALL
+         |  SELECT f.sale_id, $projection, p.openivm_multiplicity
+         |  FROM memory.main.fact_sales f
+         |  JOIN memory.main.openivm_delta_dim_product p ON f.product_id = p.product_id
+         |)
+         |INSERT INTO openivm_delta_mv_r SELECT * FROM join_delta""".stripMargin
+
+    Seq(
+      "a single-quoted literal"    -> s"'$union' AS note",
+      "a doubled single quote"     -> s"'it''s $union' AS note",
+      "a backtick identifier"      -> s"p.name AS `a``$union`",
+      "a double-quoted identifier" -> ("p.name AS \"a\"\"" + union + "\""),
+      "a block comment"            -> s"/* $union */ p.name",
+      "a line comment"             -> s"-- $union\n  p.name"
+    ).foreach { case (shape, projection) =>
+      it(s"prunes the unchanged arm without rewriting $shape") {
+        System.setProperty("openivm.refresh.emptyDeltaSkip", "true")
+        val out =
+          try
+            SparkRefreshRewriter.pruneUnchangedDeltaUnionTerms(
+              program(projection),
+              Map("default.fact_sales" -> DeltaShape.InsertOnly, "default.dim_product" -> DeltaShape.Unchanged)
+            )
+          finally System.clearProperty("openivm.refresh.emptyDeltaSkip")
+        out should include(projection)
+        out should not include "JOIN memory.main.openivm_delta_dim_product"
+        out.replace(projection, "") should not include "UNION ALL"
+      }
+    }
+
+    it("drops the FK-redundant arm without rewriting a literal holding one") {
+      val note = "'(SELECT 1 FROM openivm_delta_fact_sales f JOIN openivm_delta_dim_product p " +
+        "ON f.product_id = p.product_id UNION ALL SELECT 2)' AS note"
+      val sql =
+        s"""WITH join_delta AS (
+           |  SELECT f.sale_id, $note, f.openivm_multiplicity
+           |  FROM memory.main.openivm_delta_fact_sales f
+           |  JOIN memory.main.dim_product p ON f.product_id = p.product_id
+           |  UNION ALL
+           |  SELECT f.sale_id, $note, -1 * f.openivm_multiplicity * p.openivm_multiplicity
+           |  FROM memory.main.openivm_delta_fact_sales f
+           |  JOIN memory.main.openivm_delta_dim_product p ON f.product_id = p.product_id
+           |)
+           |INSERT INTO openivm_delta_mv_r SELECT * FROM join_delta""".stripMargin
+      val out = SparkRefreshRewriter.pruneFkRedundantDeltaUnionTerms(
+        sql,
+        Map("default.fact_sales" -> DeltaShape.InsertOnly, "default.dim_product" -> DeltaShape.InsertOnly),
+        enabled = true,
+        Seq(ForeignKeyRelation("default.fact_sales", Seq("product_id"), "default.dim_product", Seq("product_id")))
+      )
+      out should include(note)
+      out should not include "-1 * f.openivm_multiplicity"
+    }
+  }
+
   describe("semi-join full_source pre-prune") {
     val joinDeltaInput =
       """UPDATE openivm_views SET refresh_in_progress = true WHERE view_name = 'mv_r';
@@ -499,6 +565,31 @@ class SparkRefreshRewriterSpec extends AnyFunSpec with Matchers {
 
       disabled should not include "__openivm_full_source_pre"
       unchanged should not include "__openivm_full_source_pre"
+    }
+
+    it("derives semi-join keys from the join, not from equality text inside a literal") {
+      val stmt = SparkRefreshRewriter
+        .rewrite(
+          compiledSql = joinDeltaInput.replace(
+            "SELECT fs.sk_security_id, fs.amount, d.openivm_multiplicity",
+            "SELECT fs.sk_security_id, fs.amount, 'fs.amount = d.amount' AS note, d.openivm_multiplicity"
+          ),
+          mvName = mvName,
+          mvLocation = mvLocation,
+          viewLogicalName = viewLogicalName,
+          sourceTempViews = Map.empty,
+          viewDeltaPath = viewDeltaPath,
+          deltaShape = Map("default.dim_security" -> DeltaShape.InsertOnly),
+          semiJoinPruneEnabled = true
+        )
+        .statements
+        .head
+
+      stmt should include(
+        "__openivm_full_source_pre.sk_security_id IN (SELECT sk_security_id FROM `openivm_delta_dim_security`)"
+      )
+      stmt should not include "__openivm_full_source_pre.amount IN"
+      stmt should include("'fs.amount = d.amount' AS note")
     }
   }
 
@@ -1024,10 +1115,9 @@ class SparkRefreshRewriterSpec extends AnyFunSpec with Matchers {
         Seq("partition-scoped-delete", "partition-scoped-delete", "partition-scoped-insert")
       snapshot.outputs.forall(_.classification == RewriteLineage.Unknown) shouldBe true
       snapshot.outputs.forall(output => !output.timingCreditAllowed) shouldBe true
-      snapshot.outputs.head.additionalRewriteRules.last shouldBe RewriteLineage.RewriteRule(
-        "caller-post-process",
-        "unidentified",
-        RewriteLineage.Unknown
+      snapshot.outputs.head.additionalRewriteRules.takeRight(2) shouldBe Seq(
+        RewriteLineage.RewriteRule("caller-post-process", "unidentified", RewriteLineage.Unknown),
+        RewriteLineage.RewriteRule("translate-star-exclusions", "1", RewriteLineage.Unknown)
       )
       RewriteLineage.sha256Utf8("abc") shouldBe "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
 
@@ -1298,6 +1388,29 @@ class SparkRefreshRewriterSpec extends AnyFunSpec with Matchers {
       rewritten.statements.exists(_.contains("rowid")) shouldBe false
     }
 
+    it("nets and matches change rows at the type each DECIMAL or floating-point column stores") {
+      def netView(storedType: DataType, floating: Set[String]): String =
+        SparkRefreshRewriter
+          .rewrite(
+            compiledSql = currentSimpleProjectionInput,
+            mvName = mvName,
+            mvLocation = mvLocation,
+            viewLogicalName = viewLogicalName,
+            sourceTempViews = Map("users" -> "openivm_delta_users"),
+            viewDeltaPath = viewDeltaPath,
+            mvVersionBeforeRefresh = Some(42L),
+            floatingColumns = floating,
+            storedTypes = Map("age" -> storedType)
+          )
+          .statements(1)
+      val decimal = netView(DecimalType(38, 6), Set.empty)
+      decimal should include("SELECT `name`, CAST(`age` AS DECIMAL(38,6)) AS `age`,")
+      decimal should include("GROUP BY `name`, CAST(`age` AS DECIMAL(38,6))")
+      val double = netView(DoubleType, Set("age"))
+      double should include("SELECT `name`, MAX(CAST(`age` AS DOUBLE)) AS `age`,")
+      double should include("GROUP BY `name`, CAST(CAST(`age` AS DOUBLE) AS STRING)")
+    }
+
     it("fuses the bag program while retaining the pinned count and target pruning") {
       val rewritten = SparkRefreshRewriter.rewrite(
         compiledSql = currentSimpleProjectionInput,
@@ -1314,12 +1427,32 @@ class SparkRefreshRewriterSpec extends AnyFunSpec with Matchers {
           rewritten.statements(3),
           mvName,
           Seq("name", "age"),
-          Some("v.`age` IN (30, 31)")
+          Some("v.`age` IN (30, 31)"),
+          caseInsensitiveResolution
         )
         .getOrElse(fail("generated bag program was not recognized"))
       fused should include(s"VERSION AS OF 42")
       fused should include("ON (v.`age` IN (30, 31)) AND n2.__openivm_net < 0")
       fused should include("WHEN NOT MATCHED AND NOT d.__openivm_apply_delete")
+    }
+
+    it("matches the bag program's columns to the target with Spark's resolver") {
+      val rewritten = SparkRefreshRewriter.rewrite(
+        compiledSql = currentSimpleProjectionInput,
+        mvName = mvName,
+        mvLocation = mvLocation,
+        viewLogicalName = viewLogicalName,
+        sourceTempViews = Map("users" -> "openivm_delta_users"),
+        viewDeltaPath = viewDeltaPath,
+        mvVersionBeforeRefresh = Some(42L)
+      )
+      def fuse(columns: Seq[String], resolver: Resolver) =
+        SparkRefreshRewriter
+          .fuseSimpleProjectionApply(rewritten.statements(2), rewritten.statements(3), mvName, columns, None, resolver)
+      val fused = fuse(Seq("NAME", "Age"), caseInsensitiveResolution).getOrElse(fail("case decided the match"))
+      fused should include("INSERT (`name`, `age`) VALUES (d.`name`, d.`age`)")
+      fuse(Seq("NAME", "Age"), caseSensitiveResolution) shouldBe None
+      fuse(Seq("age", "name"), caseInsensitiveResolution) shouldBe None
     }
 
     it("rejects an unmarked or changed apply program instead of guessing its semantics") {
@@ -1335,11 +1468,485 @@ class SparkRefreshRewriterSpec extends AnyFunSpec with Matchers {
       val delete = rewritten.statements(2)
       val insert = rewritten.statements(3)
       def fuse(d: String, i: String) =
-        SparkRefreshRewriter.fuseSimpleProjectionApply(d, i, mvName, Seq("name", "age"), None)
+        SparkRefreshRewriter.fuseSimpleProjectionApply(
+          d,
+          i,
+          mvName,
+          Seq("name", "age"),
+          None,
+          caseInsensitiveResolution
+        )
       fuse(SparkRefreshRewriter.stripExecutionMarker(delete), insert) shouldBe None
       fuse(delete.replace("WHEN MATCHED THEN DELETE", "WHEN MATCHED THEN UPDATE SET age = 0"), insert) shouldBe None
       fuse(delete, insert.replace("ON n2.__openivm_net < 0 AND ", "ON true AND ")) shouldBe None
       fuse(delete, "INSERT INTO `other` SELECT name, age FROM users") shouldBe None
+    }
+  }
+
+  describe("keyed replacement fusion") {
+    val path    = "file:/w/_ivm/views/mv_lj__ivm_data"
+    val targets = Seq("`mv_lj__ivm_data`", s"delta.`$path`")
+    val columns = Seq("id", "tag", "openivm_left_key")
+    val affected =
+      "WITH openivm_affected AS (\n  SELECT DISTINCT openivm_left_key FROM `global_temp`.`openivm_scratch_1`\n)"
+    val delete =
+      s"MERGE INTO `mv_lj__ivm_data` AS v\nUSING (\n$affected\nSELECT * FROM openivm_affected\n) AS d\n" +
+        "ON d.openivm_left_key  <=>  v.openivm_left_key\nWHEN MATCHED THEN DELETE"
+    val insert =
+      s"MERGE INTO delta.`$path` AS v\nUSING (\n$affected\n" +
+        "SELECT openivm_lj.`id`, openivm_lj.`tag`, openivm_lj.`openivm_left_key` FROM (\n" +
+        "SELECT s.id, l.tag\n  || '!' AS tag, s.owner AS openivm_left_key\n" +
+        "FROM `openivm_source_snapshot_src` s LEFT JOIN `openivm_source_snapshot_lkp` l ON s.owner = l.id) openivm_lj\n" +
+        "WHERE EXISTS (SELECT 1 FROM openivm_affected _d WHERE _d.openivm_left_key <=> openivm_lj.openivm_left_key)\n" +
+        ") AS d\nON false\nWHEN NOT MATCHED THEN INSERT (`id`, `tag`, `openivm_left_key`) " +
+        "VALUES (d.`id`, d.`tag`, d.`openivm_left_key`)"
+    def fuse(d: String, i: String, t: Seq[String] = targets, c: Seq[String] = columns) =
+      SparkRefreshRewriter.fuseKeyedReplacement(d, i, t, c, caseInsensitiveResolution)
+
+    it("publishes an outer-join key replacement as one MERGE whose insert rows never match") {
+      val fused = fuse(delete, insert).getOrElse(fail("the outer-join replacement was not fused"))
+      fused.sql should startWith("MERGE INTO `mv_lj__ivm_data` AS v\nUSING (\nSELECT __openivm_insert_rows.`id`")
+      fused.sql should include("ON d.__openivm_apply_delete AND (d.__openivm_delete_key_0  <=>  v.openivm_left_key)")
+      fused.sql should include("SELECT DISTINCT NULL, NULL, NULL, __openivm_delete_rows.openivm_left_key, true")
+      fused.sql should include("WHEN MATCHED AND d.__openivm_apply_delete THEN DELETE")
+      fused.sql should include("WHEN NOT MATCHED AND NOT d.__openivm_apply_delete THEN")
+      fused.sql should include("VALUES (d.`id`, d.`tag`, d.`openivm_left_key`)")
+      fused.sql should include("l.tag\n  || '!' AS tag")
+      fused.sql should include(
+        ") __openivm_delete_rows\n" +
+          "WHERE NOT COALESCE((__openivm_delete_rows.openivm_left_key  <=>  NULL), FALSE) OR " +
+          "EXISTS (SELECT 1 FROM `mv_lj__ivm_data` v WHERE NULL  <=>  v.openivm_left_key)\n) AS d"
+      )
+      fused.nullMarkers shouldBe None
+      new SparkSqlParser().parsePlan(fused.sql)
+      new SparkSqlParser().parsePlan(fused.source)
+    }
+
+    it("fuses full outer keys, positional and listed INSERTs, and relation sources") {
+      val outer = delete.replace(
+        "ON d.openivm_left_key  <=>  v.openivm_left_key",
+        "ON d._k <=> v.openivm_left_key OR d._k <=> v.openivm_right_key"
+      )
+      val fullOuter = fuse(outer, insert).get
+      fullOuter.sql should include(
+        "ON d.__openivm_apply_delete AND " +
+          "(d.__openivm_delete_key_0 <=> v.openivm_left_key OR d.__openivm_delete_key_0 <=> v.openivm_right_key)"
+      )
+      fullOuter.nullMarkers.get should endWith("WHERE d._k <=> NULL OR d._k <=> NULL LIMIT 1")
+      new SparkSqlParser().parsePlan(fullOuter.nullMarkers.get)
+      val groupPath = "file:/w/_ivm/views/mv_g__ivm_data"
+      val group = fuse(
+        "MERGE INTO `mv_g__ivm_data` AS v\nUSING openivm_affected_mv_g AS d\nON d.g  <=>  v.g\nWHEN MATCHED THEN DELETE",
+        s"INSERT INTO delta.`$groupPath`\nSELECT * FROM (SELECT g, count(DISTINCT o) AS n FROM src GROUP BY g) t\n" +
+          "WHERE EXISTS (SELECT 1 FROM openivm_affected_mv_g AS a WHERE a.g <=> t.g)",
+        Seq("`mv_g__ivm_data`", s"delta.`$groupPath`"),
+        Seq("g", "n")
+      ).get
+      group.sql should include(") __openivm_insert_rows(__openivm_insert_0, __openivm_insert_1)")
+      group.sql should include("FROM (SELECT * FROM openivm_affected_mv_g) __openivm_delete_rows")
+      group.sql should include("INSERT (`g`, `n`) VALUES (d.__openivm_insert_0, d.__openivm_insert_1)")
+      val listed = fuse(
+        delete,
+        "INSERT INTO `mv_lj__ivm_data` (`id`, `openivm_left_key`) SELECT `id`, `openivm_left_key` " +
+          "FROM delta.`/vd` WHERE openivm_multiplicity > 0"
+      ).get
+      listed.sql should include("INSERT (`id`, `openivm_left_key`) VALUES (d.__openivm_insert_0, d.__openivm_insert_1)")
+      val relation = fuse(
+        delete,
+        s"MERGE INTO delta.`$path` AS v USING `probe_rows` AS d ON false " +
+          "WHEN NOT MATCHED THEN INSERT (`id`) VALUES (d.`id`)"
+      ).get
+      relation.sql should include("FROM (SELECT * FROM `probe_rows`) __openivm_insert_rows")
+      Seq(group, listed, relation).foreach(f => new SparkSqlParser().parsePlan(f.sql))
+    }
+
+    it("takes the markers from the deleted rows' keys when one row could match two of them") {
+      val outer = delete.replace(
+        "ON d.openivm_left_key  <=>  v.openivm_left_key",
+        "ON d._k <=> v.openivm_left_key OR d._k <=> v.`openivm_right_key`"
+      )
+      val pinned = s"delta.`$path` VERSION AS OF 7"
+      def rows(d: String) =
+        SparkRefreshRewriter.fuseKeyedReplacement(d, insert, targets, columns, caseInsensitiveResolution, Some(pinned))
+      val fused = rows(outer).get
+      fused.sql should include(
+        "SELECT DISTINCT NULL, NULL, NULL, v.openivm_left_key, v.`openivm_right_key`, true\n" +
+          s"FROM (SELECT openivm_left_key, `openivm_right_key` FROM $pinned) v LEFT SEMI JOIN (\n"
+      )
+      fused.sql should include(") d ON d._k <=> v.openivm_left_key OR d._k <=> v.`openivm_right_key`\n) AS d\n")
+      fused.sql should include(
+        "ON d.__openivm_apply_delete AND (v.openivm_left_key <=> d.__openivm_delete_key_0 AND " +
+          "v.`openivm_right_key` <=> d.__openivm_delete_key_1)"
+      )
+      fused.nullMarkers shouldBe None
+      Seq(fused.sql, fused.source).foreach(new SparkSqlParser().parsePlan(_))
+      rows(delete).map(_.sql) shouldBe fuse(delete, insert).map(_.sql)
+    }
+
+    it("refuses a pair whose single MERGE could differ from the two statements") {
+      fuse(delete.replace("WHEN MATCHED THEN DELETE", "WHEN MATCHED THEN UPDATE SET *"), insert) shouldBe None
+      fuse(delete, insert.replace(s"delta.`$path`", "`other`")) shouldBe None
+      fuse(delete, insert.replace("ON false", "ON d.id = v.id")) shouldBe None
+      fuse(delete, insert.replace("VALUES (d.`id`", "VALUES (CAST(d.`id` AS INT)")) shouldBe None
+      val lookup = "FROM `openivm_source_snapshot_src` s LEFT JOIN `openivm_source_snapshot_lkp` l"
+      fuse(
+        delete,
+        insert.replace(lookup, "FROM `openivm_source_snapshot_src` s LEFT JOIN `mv_lj__ivm_data` l")
+      ) shouldBe
+        None
+      fuse(
+        delete,
+        insert.replace(lookup, s"FROM `openivm_source_snapshot_src` s LEFT JOIN delta.`$path` VERSION AS OF 3 l")
+      ) should not be None
+      fuse(
+        delete,
+        s"MERGE INTO delta.`$path` AS v USING rows AS d ON false " +
+          "WHEN NOT MATCHED THEN INSERT (`id`) VALUES (d.`__OPENIVM_DELETE_KEY_0`)"
+      ) shouldBe None
+    }
+  }
+
+  describe("whole replacement fusion") {
+    val path    = "file:/w/_ivm/views/mv_s__ivm_data"
+    val targets = Seq("`mv_s__ivm_data`", s"delta.`$path`")
+    val delete  = "DELETE FROM `mv_s__ivm_data`"
+    val insert =
+      "INSERT INTO `mv_s__ivm_data` WITH t0_scan (v) AS ( SELECT `v` FROM `default`.`src` ), " +
+        "t1_aggregate (count_star, max_v) AS ( SELECT count(*), max(v) FROM t0_scan ) " +
+        "SELECT count_star AS `n`, max_v AS `hi` FROM t1_aggregate"
+    def fuse(d: String, i: String) = SparkRefreshRewriter.fuseWholeReplacement(d, i, targets, Seq("n", "hi"))
+
+    it("replaces a scalar recompute's row in one MERGE that matches no stored row") {
+      val fused = fuse(delete, insert).getOrElse(fail("the scalar recompute was not fused"))
+      fused.source shouldBe
+        "SELECT * FROM (WITH t0_scan (v) AS ( SELECT `v` FROM `default`.`src` ), t1_aggregate (count_star, max_v) AS " +
+        "( SELECT count(*), max(v) FROM t0_scan ) SELECT count_star AS `n`, max_v AS `hi` FROM t1_aggregate) " +
+        "__openivm_insert_rows(__openivm_insert_0, __openivm_insert_1)"
+      fused.sql shouldBe Seq(
+        "MERGE INTO `mv_s__ivm_data` AS __openivm_target",
+        s"USING (${fused.source}) AS __openivm_rows",
+        "ON false",
+        "WHEN NOT MATCHED THEN INSERT (`n`, `hi`)",
+        "  VALUES (__openivm_rows.__openivm_insert_0, __openivm_rows.__openivm_insert_1)",
+        "WHEN NOT MATCHED BY SOURCE THEN DELETE"
+      ).mkString("\n")
+      val listed = fuse(s"DELETE FROM delta.`$path`;", "INSERT INTO `mv_s__ivm_data` (`hi`) SELECT max(v) FROM src").get
+      listed.sql should include("INSERT (`hi`)\n  VALUES (__openivm_rows.__openivm_insert_0)")
+      Seq(fused, listed).foreach { f =>
+        new SparkSqlParser().parsePlan(f.sql)
+        new SparkSqlParser().parsePlan(f.source)
+      }
+    }
+
+    it("refuses a pair whose single MERGE could differ from the two statements") {
+      fuse("DELETE FROM `mv_s__ivm_data` WHERE n > 0", insert) shouldBe None
+      fuse("DELETE FROM `other`", insert) shouldBe None
+      fuse(delete, insert.replace("INSERT INTO `mv_s__ivm_data`", "INSERT INTO `other`")) shouldBe None
+      fuse(delete, insert.replace("FROM `default`.`src`", "FROM `mv_s__ivm_data`")) shouldBe None
+      fuse(delete, insert.replace("FROM `default`.`src`", s"FROM delta.`$path`")) shouldBe None
+      fuse(delete, insert.replace("FROM `default`.`src`", s"FROM delta.`$path` VERSION AS OF 3")) should not be None
+      fuse(delete, "INSERT INTO `mv_s__ivm_data` VALUES (1, 2)") shouldBe None
+    }
+
+    val sums =
+      "UPDATE `mv_s__ivm_data` SET n = COALESCE(n, 0) + COALESCE((SELECT SUM(openivm_multiplicity * n) " +
+        "FROM delta.`/vd`), 0), openivm_sum_a = COALESCE(openivm_sum_a, 0) + COALESCE((SELECT " +
+        "SUM(openivm_multiplicity * openivm_sum_a) FROM delta.`/vd`), 0)"
+    val average = "UPDATE `mv_s__ivm_data` SET a = CASE WHEN (n) > (CAST(0 AS BIGINT)) THEN " +
+      "(CAST(openivm_sum_a AS DOUBLE) / CAST(n AS DOUBLE)) ELSE CAST(NULL AS DOUBLE) END"
+    val types: Seq[(String, DataType)] = Seq("a" -> DoubleType, "n" -> LongType, "openivm_sum_a" -> DoubleType)
+    def fuseRun(program: Seq[String], columns: Seq[(String, DataType)] = types) =
+      SparkRefreshRewriter.fuseUpdates(new SparkSqlParser(), program, targets, columns, caseInsensitiveResolution)
+    def fold(updates: String*) = fuseRun(updates)
+
+    it("replaces the rows of consecutive UPDATEs with their SET lists applied in order") {
+      val fused = fold(sums, average).getOrElse(fail("the scalar UPDATEs were not fused"))
+      fused.levels.head shouldBe
+        "SELECT `a`, (COALESCE(n, 0) + COALESCE((SELECT SUM(openivm_multiplicity * n) FROM delta.`/vd`), 0)) AS `n`, " +
+        "(COALESCE(openivm_sum_a, 0) + COALESCE((SELECT SUM(openivm_multiplicity * openivm_sum_a) FROM " +
+        "delta.`/vd`), 0)) AS `openivm_sum_a` FROM `mv_s__ivm_data`"
+      fused.levels(1) shouldBe
+        "SELECT (CASE WHEN (n) > (CAST(0 AS BIGINT)) THEN (CAST(openivm_sum_a AS DOUBLE) / CAST(n AS DOUBLE)) " +
+        s"ELSE CAST(NULL AS DOUBLE) END) AS `a`, `n`, `openivm_sum_a` FROM (${fused.levels.head}) __openivm_update_1"
+      fused.sql should startWith(s"MERGE INTO `mv_s__ivm_data` AS __openivm_target\nUSING (${fused.levels(1)})")
+      fused.sql should endWith(
+        "INSERT (`a`, `n`, `openivm_sum_a`)\n  VALUES (__openivm_rows.`a`, __openivm_rows.`n`, " +
+          "__openivm_rows.`openivm_sum_a`)\nWHEN NOT MATCHED BY SOURCE THEN DELETE"
+      )
+      new SparkSqlParser().parsePlan(fused.sql)
+    }
+
+    it("refuses UPDATEs whose single MERGE could differ from the separate statements") {
+      fold(sums) shouldBe None
+      fold(sums, average + " WHERE n > 0") shouldBe None
+      fold(sums, average.replace("`mv_s__ivm_data`", "`other`")) shouldBe None
+      fold(sums, average.replace("SET a =", "SET t.a =")) shouldBe None
+      fold(sums, average.replace("SET a =", "SET missing =")) shouldBe None
+      fold(sums, average.replace("THEN (CAST", "THEN (SELECT MAX(a) FROM `mv_s__ivm_data`) + (CAST")) shouldBe None
+      fold(sums + ", n = 0", average) shouldBe None
+    }
+
+    val view = "openivm_repair_rows_0123456789abcdef"
+    val repair = Seq(
+      s"CREATE OR REPLACE TEMP VIEW $view AS WITH openivm_repair_scope AS (SELECT 1 FROM `mv_s__ivm_data` " +
+        "openivm_bad WHERE true AND EXISTS (SELECT 1 FROM delta.`/vd` openivm_changed WHERE true)) SELECT " +
+        "openivm_fresh.* FROM (WITH t0_scan (v) AS ( SELECT `v` FROM `default`.`src` WHERE (EXISTS (SELECT 1 " +
+        "FROM openivm_repair_scope)) ), t1_aggregate (count_v, sum_v) AS ( SELECT count(v), sum(v) FROM t0_scan ) " +
+        "SELECT count_v AS `n`, sum_v AS openivm_sum_a FROM t1_aggregate) openivm_fresh WHERE EXISTS (SELECT 1 " +
+        "FROM openivm_repair_scope openivm_bad WHERE true AND true)",
+      s"MERGE INTO `mv_s__ivm_data` openivm_target USING $view openivm_repaired ON true WHEN MATCHED THEN UPDATE " +
+        "SET `n` = openivm_repaired.`n`, openivm_sum_a = openivm_repaired.`openivm_sum_a`",
+      s"DROP VIEW IF EXISTS $view"
+    )
+    val cascade = "INSERT INTO delta.`/vd` SELECT * FROM `mv_s__ivm_data`"
+
+    it("applies a floating-point repair between the UPDATEs and casts each DECIMAL value its write stores") {
+      val fused =
+        fuseRun(Seq(sums) ++ repair ++ Seq(average, cascade), types.updated(2, "openivm_sum_a" -> DecimalType(20, 2)))
+          .getOrElse(fail("the scalar writes were not fused"))
+      fused.statements shouldBe 5
+      fused.repairs shouldBe Seq(
+        repair.head
+          .stripPrefix(s"CREATE OR REPLACE TEMP VIEW $view AS ")
+          .replace(
+            "SELECT 1 FROM `mv_s__ivm_data` openivm_bad WHERE true AND EXISTS (SELECT 1 FROM delta.`/vd` " +
+              "openivm_changed WHERE true)",
+            "SELECT DISTINCT 1 FROM `delta`.`/vd` openivm_changed"
+          )
+      )
+      val guard = "CASE WHEN `openivm_sum_a` IS NULL THEN CAST(NULL AS DECIMAL(20,2)) ELSE COALESCE(CAST(" +
+        "`openivm_sum_a` AS DECIMAL(20,2)), raise_error('OPENIVM_DECIMAL_SUM_OVERFLOW: a refreshed DECIMAL value " +
+        "overflows its column')) END AS `openivm_sum_a`"
+      fused.levels.head should (startWith(s"SELECT `a`, `n`, $guard FROM (SELECT `a`, (") and endWith(
+        "FROM `mv_s__ivm_data`) __openivm_cast_0"
+      ))
+      fused.levels(1) shouldBe
+        s"SELECT `a`, `n`, $guard FROM (SELECT __openivm_prior.`a`, CASE WHEN __openivm_repair.__openivm_repaired " +
+        "THEN __openivm_repair.`n` ELSE __openivm_prior.`n` END AS `n`, CASE WHEN __openivm_repair.__openivm_repaired " +
+        "THEN __openivm_repair.`openivm_sum_a` ELSE __openivm_prior.`openivm_sum_a` END AS `openivm_sum_a` FROM " +
+        s"(${fused.levels.head}) __openivm_prior LEFT JOIN (SELECT __openivm_fresh.*, TRUE AS __openivm_repaired " +
+        s"FROM (${fused.repairs.head}) __openivm_fresh) __openivm_repair ON true) __openivm_cast_1"
+      fused.levels(2) should endWith(s"FROM (${fused.levels(1)}) __openivm_update_2")
+      new SparkSqlParser().parsePlan(fused.sql)
+    }
+
+    it("stops at a repair it cannot apply as a level") {
+      def without(statement: Int, from: String, to: String) =
+        fuseRun(Seq(sums) ++ repair.updated(statement, repair(statement).replace(from, to)) :+ average)
+      without(1, "ON true", "ON openivm_target.`n` <=> openivm_repaired.`n`") shouldBe None
+      without(1, "WHEN MATCHED THEN", "WHEN MATCHED AND openivm_repaired.`n` > 0 THEN") shouldBe None
+      without(0, "FROM t0_scan )", "FROM t0_scan JOIN openivm_repair_scope ON true )") shouldBe None
+      without(0, "`mv_s__ivm_data` openivm_bad", "`other` openivm_bad") shouldBe None
+      without(2, view, "openivm_repair_rows_ffffffffffffffff") shouldBe None
+    }
+
+    it("keeps the values a repair recomputed rather than deriving them again") {
+      val recomputed = repair.updated(1, repair(1) + ", `a` = openivm_repaired.`a`")
+      val fused = fuseRun(
+        Seq(sums) ++ recomputed.updated(
+          0,
+          recomputed.head.replace("SELECT count_v", "SELECT 1.0 AS `a`, count_v")
+        ) ++ Seq(average, cascade)
+      )
+        .getOrElse(fail("the scalar writes were not fused"))
+      (fused.statements, fused.levels.size, fused.projections.size) shouldBe ((5, 2, 1))
+      fused.sql should not include "CAST(openivm_sum_a AS DOUBLE) / CAST(n AS DOUBLE)"
+    }
+  }
+
+  describe("native statistics") {
+    val aggregate =
+      "WITH t0_scan (t0_g, vi, d) AS ( SELECT `g`, `vi`, `d` FROM `default`.`src` ), t1_aggregate (t2_g, count, " +
+        "sum, sum_2, count_d, sum_4, sum_d, count_star) AS ( SELECT t0_g, count(CAST(vi AS DOUBLE)), " +
+        "sum((CAST(vi AS DOUBLE) * CAST(vi AS DOUBLE))), sum(CAST(vi AS DOUBLE)), count(d), sum((d * d)), sum(d), " +
+        "count(*) FROM t0_scan GROUP BY t0_g ) SELECT t2_g AS `g`, "
+    def formula(count: String, squares: String, sum: String, sample: Boolean, root: Boolean): String = {
+      val variance = s"greatest((($squares - (($sum * $sum) / CAST($count AS DOUBLE))) / CAST(" +
+        (if (sample) s"($count - 1)" else count) + " AS DOUBLE)), CAST(0.0 AS DOUBLE))"
+      s"CASE WHEN ($count) > (CAST(${if (sample) 1 else 0} AS BIGINT)) THEN " +
+        (if (root) s"sqrt($variance)" else variance) + " ELSE CAST(NULL AS DOUBLE) END"
+    }
+    val query = aggregate + Seq(
+      formula("count", "sum", "sum_2", sample = false, root = true) + " AS `sp`",
+      formula("count", "sum", "sum_2", sample = true, root = false) + " AS `vs`",
+      formula("count_d", "sum_4", "sum_d", sample = false, root = false) + " AS `vp`",
+      formula("count_d", "sum_4", "sum_d", sample = true, root = true) + " AS `ss`",
+      "sum_2 AS openivm_sum_sp FROM t1_aggregate"
+    ).mkString(", ")
+
+    it("computes each standard deviation and variance of a recomputed group with Spark's aggregate") {
+      val native = SparkRefreshRewriter.nativeStatistics(query)
+      native shouldBe query
+        .replace(
+          "count_d, sum_4, sum_d, count_star)",
+          "count_d, sum_4, sum_d, count_star, openivm_native_0, openivm_native_1, openivm_native_2, openivm_native_3)"
+        )
+        .replace(
+          "count(*) FROM t0_scan",
+          "count(*), stddev_pop(CAST(vi AS DOUBLE)), var_samp(CAST(vi AS DOUBLE)), var_pop(d), stddev_samp(d) " +
+            "FROM t0_scan"
+        )
+        .replace(formula("count", "sum", "sum_2", sample = false, root = true), "openivm_native_0")
+        .replace(formula("count", "sum", "sum_2", sample = true, root = false), "openivm_native_1")
+        .replace(formula("count_d", "sum_4", "sum_d", sample = false, root = false), "openivm_native_2")
+        .replace(formula("count_d", "sum_4", "sum_d", sample = true, root = true), "openivm_native_3")
+      SparkRefreshRewriter.nativeStatistics(native) shouldBe native
+    }
+
+    it("computes a standard deviation the initial load derives from inline aggregates with Spark's aggregate") {
+      val (n, squares, sum) =
+        ("count(CAST(v AS DOUBLE))", "sum((CAST(v AS DOUBLE) * CAST(v AS DOUBLE)))", "sum(CAST(v AS DOUBLE))")
+      def inline(sample: Boolean, root: Boolean): String = {
+        val variance = s"greatest((($squares - (($sum * $sum) / CAST($n AS DOUBLE))) / CAST(" +
+          (if (sample) s"($n - CAST(1 AS BIGINT))" else n) + " AS DOUBLE)), CAST(0.0 AS DOUBLE))"
+        s"CASE WHEN ($n) > (${if (sample) 1 else 0}) THEN " + (if (root) s"sqrt($variance)" else variance) +
+          " ELSE CAST(NULL AS DOUBLE) END"
+      }
+      val load = s"SELECT g, COUNT(*) AS n, ${inline(sample = true, root = true)} AS sd, " +
+        s"${inline(sample = false, root = false)} AS vp, $sum AS openivm_sum_sd FROM default.src GROUP BY g"
+      SparkRefreshRewriter.nativeStatistics(load) shouldBe
+        s"SELECT g, COUNT(*) AS n, stddev_samp(CAST(v AS DOUBLE)) AS sd, var_pop(CAST(v AS DOUBLE)) AS vp, " +
+        s"$sum AS openivm_sum_sd FROM default.src GROUP BY g"
+    }
+
+    it("keeps a formula that does not read one argument's count, sum of squares and sum in one aggregate") {
+      Seq(
+        query.replace("sum(CAST(vi AS DOUBLE)), count(d)", "sum(CAST(v AS DOUBLE)), count(d)"),
+        query.replace("count(d), sum((d * d))", "count(*), sum((d * d))"),
+        query.replace("AS ( SELECT t0_g", "AS ( SELECT DISTINCT t0_g"),
+        "UPDATE `mv__ivm_data` SET sd = " + formula("n", "sq", "s", sample = true, root = true)
+      ).foreach(sql => SparkRefreshRewriter.nativeStatistics(sql) shouldBe sql)
+    }
+  }
+
+  describe("exact DECIMAL average") {
+    val parser  = new SparkSqlParser()
+    val columns = Map("a18" -> DecimalType(18, 2), "a38" -> DecimalType(38, 2))
+
+    it("derives each stored DECIMAL average with Spark's AVG in every refresh statement") {
+      val sum      = "COALESCE(v.openivm_sum_a18 + d.openivm_sum_a18, v.openivm_sum_a18, d.openivm_sum_a18)"
+      val count    = "COALESCE(v.openivm_count_a18 + d.openivm_count_a18, v.openivm_count_a18, d.openivm_count_a18)"
+      val integral = "ai = CAST(v.openivm_sum_ai AS DOUBLE) / NULLIF(v.openivm_count_ai, 0)"
+      val merge = "MERGE INTO `mv__ivm_data` v USING refresh_cte d ON v.g <=> d.g WHEN MATCHED THEN UPDATE SET " +
+        s"a18 = CAST($sum AS DOUBLE) / NULLIF($count, 0), $integral WHEN NOT MATCHED THEN INSERT (g, a18) " +
+        "VALUES (d.g, CAST(d.openivm_sum_a18 AS DOUBLE) / NULLIF(d.openivm_count_a18, 0))"
+      val delta = "CREATE OR REPLACE TABLE delta.`/vd` USING DELTA AS WITH t4 (g, count_d18, sum_d18) AS (SELECT g, " +
+        "count(d18), sum(d18) FROM src GROUP BY g), t5 (g, a18, openivm_sum_a18, openivm_count_a18) AS (SELECT g, " +
+        "CASE WHEN (count_d18) > (0) THEN (CAST(sum_d18 AS DOUBLE) / CAST(count_d18 AS DOUBLE)) ELSE " +
+        "CAST(NULL AS DOUBLE) END, sum_d18, count_d18 FROM t4) SELECT g AS g, a18 AS a18 FROM t5"
+      val scalar = "UPDATE `mv__ivm_data` SET a38 = CASE WHEN (`openivm_count_a38`) > (CAST(0 AS BIGINT)) THEN " +
+        "(CAST(`openivm_sum_a38` AS DOUBLE) / CAST(`openivm_count_a38` AS DOUBLE)) ELSE CAST(NULL AS DOUBLE) END"
+      val stage = "INSERT INTO delta.`/vd` (a38, n, openivm_multiplicity) SELECT a38, n, -1 FROM (SELECT " +
+        "CAST(`a38` AS DOUBLE) AS `a38`, n FROM (SELECT CAST(`a38` AS STRING) AS `a38`, n FROM old) e) d"
+      val rewritten = Seq(merge, delta, scalar, stage).map(ExactDecimalAverage.rewrite(parser, _, columns))
+      rewritten shouldBe Seq(
+        "MERGE INTO `mv__ivm_data` v USING refresh_cte d ON v.g <=> d.g WHEN MATCHED THEN UPDATE SET " +
+          s"a18 = openivm_decimal_average($sum, $count, 'DECIMAL(18,2)'), $integral WHEN NOT MATCHED THEN " +
+          "INSERT (g, a18) VALUES (d.g, openivm_decimal_average(d.openivm_sum_a18, d.openivm_count_a18, " +
+          "'DECIMAL(18,2)'))",
+        delta.replace(
+          "CASE WHEN (count_d18) > (0) THEN (CAST(sum_d18 AS DOUBLE) / CAST(count_d18 AS DOUBLE)) ELSE " +
+            "CAST(NULL AS DOUBLE) END",
+          "openivm_decimal_average(sum_d18, count_d18, 'DECIMAL(18,2)')"
+        ),
+        "UPDATE `mv__ivm_data` SET a38 = openivm_decimal_average(`openivm_sum_a38`, `openivm_count_a38`, " +
+          "'DECIMAL(38,2)')",
+        stage.replace("CAST(`a38` AS DOUBLE)", "CAST(`a38` AS DECIMAL(38,6))")
+      )
+      rewritten.foreach { sql =>
+        parser.parsePlan(sql)
+        ExactDecimalAverage.rewrite(parser, sql, columns) shouldBe sql
+      }
+    }
+
+    it("derives a further AVG of one argument exactly where the view stores it so, and refuses what it cannot") {
+      def mean(sum: String, count: String) =
+        s"CASE WHEN ($count) > (0) THEN (CAST($sum AS DOUBLE) / CAST($count AS DOUBLE)) ELSE CAST(NULL AS DOUBLE) END"
+      def exact(sum: String, count: String) = s"openivm_decimal_average($sum, $count, 'DECIMAL(18,2)')"
+      val load = s"SELECT g, ${mean("sum(d18)", "count(d18)")} AS a18, ${mean("sum(d18)", "count(d18)")} AS b18, " +
+        "sum(d18) AS openivm_sum_a18, count(d18) AS openivm_count_a18 FROM src GROUP BY g"
+      ExactDecimalAverage.rewriteInitialLoad(
+        CatalystSqlParser,
+        load,
+        Map("a18" -> DecimalType(18, 2), "b18" -> DecimalType(18, 2))
+      ) shouldBe load.replace(mean("sum(d18)", "count(d18)"), exact("sum(d18)", "count(d18)"))
+      val stored = StructType(
+        Seq(
+          StructField("a18", DecimalType(22, 6)),
+          StructField("b18", DecimalType(22, 6)),
+          StructField("c18", DoubleType),
+          StructField("openivm_sum_a18", DecimalType(28, 2)),
+          StructField("openivm_count_a18", LongType)
+        )
+      )
+      val shared = ExactDecimalAverage.storedSharedColumns(stored)
+      shared shouldBe Map("b18" -> DecimalType(18, 2))
+      // A common table expression computes each derivation once and renames it into its column.
+      val renamed = "CREATE OR REPLACE TABLE delta.`/vd` USING DELTA AS WITH t1 (g, n_x, s_x) AS (SELECT g, " +
+        s"count(d18), sum(d18) FROM src GROUP BY g), t2 (g, t2_a, t2_b, s_x, n_x) AS (SELECT g, ${mean("s_x", "n_x")}, " +
+        s"${mean("s_x", "n_x")}, s_x, n_x FROM t1) SELECT g, t2_a AS a18, t2_b AS b18, s_x AS openivm_sum_a18, n_x AS " +
+        "openivm_count_a18 FROM t2"
+      val update = s"UPDATE `mv__ivm_data` SET b18 = ${mean("openivm_sum_a18", "openivm_count_a18")}"
+      val stage = "INSERT INTO delta.`/vd` (b18, openivm_multiplicity) SELECT b18, 1 FROM (SELECT CAST(`b18` AS " +
+        "DOUBLE) AS `b18` FROM `mv__ivm_data`) d"
+      ExactDecimalAverage.rewrite(parser, renamed, columns, shared) shouldBe
+        renamed.replace(mean("s_x", "n_x"), exact("s_x", "n_x"))
+      ExactDecimalAverage.rewrite(parser, update, columns, shared) shouldBe
+        s"UPDATE `mv__ivm_data` SET b18 = ${exact("openivm_sum_a18", "openivm_count_a18")}"
+      ExactDecimalAverage.rewrite(parser, stage, columns, shared) shouldBe
+        stage.replace("CAST(`b18` AS DOUBLE)", "CAST(`b18` AS DECIMAL(22,6))")
+      // A view created before stores the further AVG as DOUBLE, and keeps its DOUBLE derivation.
+      ExactDecimalAverage.rewrite(parser, update, columns) shouldBe update
+      val unknown = "UPDATE `mv__ivm_data` SET a18 = CAST(openivm_sum_a18 AS DOUBLE) / openivm_count_a18"
+      the[IllegalStateException] thrownBy ExactDecimalAverage.rewrite(parser, unknown, columns) should have message
+        "Cannot maintain the exact DECIMAL average of a18: a refresh statement derives it in DOUBLE"
+    }
+
+    it("evaluates Spark's AVG of a stored DECIMAL sum and count") {
+      val stored = StructType(
+        Seq(
+          StructField("a18", DecimalType(22, 6)),
+          StructField("openivm_sum_a18", DecimalType(28, 2)),
+          StructField("openivm_count_a18", LongType),
+          StructField("a38", DecimalType(38, 6)),
+          StructField("openivm_sum_a38", DecimalType(38, 2)),
+          StructField("openivm_count_a38", LongType),
+          StructField("legacy", DoubleType),
+          StructField("openivm_sum_legacy", DecimalType(28, 2)),
+          StructField("openivm_count_legacy", LongType),
+          StructField("aw", DecimalType(22, 6)),
+          StructField("openivm_sum_aw", DecimalType(38, 6)),
+          StructField("openivm_count_aw", LongType)
+        )
+      )
+      ExactDecimalAverage.storedColumns(stored) shouldBe columns + ("aw" -> DecimalType(18, 2))
+      def average(sum: String, count: Long, argument: DecimalType): Any =
+        ExactDecimalAverage.build(Seq(Literal(BigDecimal(sum)), Literal(count), Literal(argument.sql))).eval()
+      // Three values of 1e14 + 0.01, 0.01 and 0.02: the DOUBLE derivation gives 100000000000000.020000.
+      average("300000000000000.04", 3L, DecimalType(18, 2)).toString shouldBe "100000000000000.013333"
+      average("300000000000000.040000", 3L, DecimalType(18, 2)).toString shouldBe "100000000000000.013333"
+      average("30000000000000000000000000000.04", 3L, DecimalType(38, 2)).toString shouldBe
+        "10000000000000000000000000000.013333"
+      average("0.00", 0L, DecimalType(18, 2)) shouldBe (null: Any)
+    }
+
+    it("reads a saturated DECIMAL(38,38) average's argument scale from its stored sum") {
+      // Spark's AVG of a DECIMAL with any scale from 34 to 38 is DECIMAL(38,38), and its SUM keeps the scale.
+      val scales = 34 to 38
+      val stored = StructType(scales.flatMap { scale =>
+        Seq(
+          StructField(s"a$scale", DecimalType(38, 38)),
+          StructField(s"openivm_sum_a$scale", DecimalType(38, scale)),
+          StructField(s"openivm_count_a$scale", LongType)
+        )
+      })
+      val arguments = ExactDecimalAverage.storedColumns(stored)
+      arguments shouldBe scales.map(scale => s"a$scale" -> DecimalType(38, scale)).toMap
+      // One value of 1e-35 averages to itself; read at scale 34, its sum would round to 0.
+      val average = ExactDecimalAverage
+        .build(Seq(Literal(BigDecimal("1E-35")), Literal(1L), Literal(arguments("a35").sql)))
+        .eval()
+      average.asInstanceOf[Decimal].toJavaBigDecimal.toPlainString shouldBe "0.00000000000000000000000000000000001000"
     }
   }
 
@@ -1673,6 +2280,11 @@ class SparkRefreshRewriterSpec extends AnyFunSpec with Matchers {
         .getOrElse(fail("expected the native stage replacement to fuse"))
       apply.sql should include(s"FROM `$stage` r")
       apply.sql should include("WHEN MATCHED AND d.__openivm_aggregate_present IS NULL THEN DELETE")
+      apply.sql should include(
+        "WHERE n.__openivm_aggregate_present IS NOT NULL OR NOT (a.region IS NULL) OR " +
+          "EXISTS (SELECT 1 FROM `mydb`.`mv_r` v WHERE v.region IS NULL)\n) d ON"
+      )
+      new SparkSqlParser().parsePlan(apply.sql)
     }
 
     it("keeps the GROUP_RECOMPUTE re-insert that reads a native refresh stage") {
@@ -1815,6 +2427,19 @@ class SparkRefreshRewriterSpec extends AnyFunSpec with Matchers {
 
       hinted should include("SELECT /*+ BROADCAST(d) */ f.id")
       hinted should not include "BROADCAST(l)"
+    }
+
+    it("names a quoted alias, which is how a collected snapshot keeps its source name") {
+      val sql =
+        """SELECT f.id, dim_customer.name
+          |FROM `db`.`fact_sales` AS f
+          |JOIN `openivm_source_snapshot_dim_customer` AS `dim_customer` ON f.customer_id = dim_customer.id""".stripMargin
+      SparkRefreshRewriter.injectSelectiveBroadcastHints(
+        sql,
+        Seq(
+          SparkRefreshRewriter.SelectiveBroadcastTable("`openivm_source_snapshot_dim_customer`", "db.dim_customer", 1L)
+        )
+      ) should include("SELECT /*+ BROADCAST(`dim_customer`) */ f.id")
     }
 
     it("leaves non-join statements unchanged even when a table is small") {
@@ -2321,6 +2946,76 @@ class SparkRefreshRewriterSpec extends AnyFunSpec with Matchers {
       )
     }
 
+    it("preserves the correlated fallback qualifier when binding a collected window snapshot") {
+      val body =
+        """CREATE OR REPLACE TEMP TABLE openivm_new_wradm_mv AS
+          |SELECT k FROM `memory`.`main`.`prices`
+          |WHERE EXISTS (SELECT 1 FROM openivm_run_fallback_wradm_mv AS f WHERE f.k <=> prices.k)
+          |UNION ALL SELECT p.k FROM memory.main.prices AS p WHERE EXISTS
+          |(SELECT 1 FROM openivm_run_fallback_wradm_mv AS f WHERE f.k <=> p.k)""".stripMargin
+      val statement = SparkRefreshRewriter
+        .rewrite(
+          compiledSql = body,
+          mvName = p52MvName,
+          mvLocation = mvLocation,
+          viewLogicalName = p52ViewLogicalName,
+          sourceTempViews = Map.empty,
+          viewDeltaPath = viewDeltaPath,
+          sourceCurrentRelations = Map("default.prices" -> "`prices_at_cut`")
+        )
+        .statements
+        .head
+      statement should include("FROM `prices_at_cut` AS `prices`")
+      statement should include("FROM `prices_at_cut` AS p")
+    }
+
+    it("keeps an unaliased source's own name as the qualifier of its collected snapshot") {
+      val body =
+        """CREATE OR REPLACE TEMP TABLE openivm_new_wradm_mv AS
+          |SELECT g.k, prices.label FROM (SELECT ticks.k, count_star() AS n FROM memory.main.ticks
+          |WHERE (ticks.k = ANY(SELECT k FROM memory.main.allowed)) GROUP BY ticks.k) AS g
+          |LEFT JOIN memory.main.prices ON ((g.n = prices.t)) LEFT JOIN memory.main.prices p2 ON g.k = p2.t""".stripMargin
+      val statement = SparkRefreshRewriter
+        .rewrite(
+          compiledSql = body,
+          mvName = p52MvName,
+          mvLocation = mvLocation,
+          viewLogicalName = p52ViewLogicalName,
+          sourceTempViews = Map.empty,
+          viewDeltaPath = viewDeltaPath,
+          sourceQualifiedNames = Map("allowed" -> "openivm_source_snapshot_allowed"),
+          sourceCurrentRelations = Map("default.prices" -> "`prices_at_cut`")
+        )
+        .statements
+        .head
+      statement should include("SELECT k FROM `openivm_source_snapshot_allowed` AS `allowed`)")
+      statement should include("LEFT JOIN `prices_at_cut` AS `prices` ON ((g.n = prices.t))")
+      statement should include("LEFT JOIN `prices_at_cut` p2 ON")
+    }
+
+    it("keeps an unaliased pinned source's own name as the qualifier of its verified path") {
+      val body =
+        """CREATE OR REPLACE TEMP TABLE openivm_new_wradm_mv AS
+          |SELECT g.k, prices.label FROM (SELECT ticks.k, count_star() AS n FROM memory.main.ticks
+          |GROUP BY ticks.k) AS g
+          |LEFT JOIN memory.main.prices ON ((g.n = prices.t)) LEFT JOIN memory.main.prices p2 ON g.k = p2.t""".stripMargin
+      val statement = SparkRefreshRewriter
+        .rewrite(
+          compiledSql = body,
+          mvName = p52MvName,
+          mvLocation = mvLocation,
+          viewLogicalName = p52ViewLogicalName,
+          sourceTempViews = Map.empty,
+          viewDeltaPath = viewDeltaPath,
+          sourceSnapshotPins = Map("prices" -> "VERSION AS OF 3"),
+          sourceSnapshotPinnedPaths = Map("prices" -> "/w/prices")
+        )
+        .statements
+        .head
+      statement should include("LEFT JOIN delta.`/w/prices` VERSION AS OF 3 AS `prices` ON ((g.n = prices.t))")
+      statement should include("LEFT JOIN delta.`/w/prices` VERSION AS OF 3 p2 ON")
+    }
+
     it("CTAS-creates the view-delta on the fallback cascade and APPENDS the fast cascade") {
       // Cascade-source running window (force_view_delta_cascade=true): openivm
       // emits TWO `INSERT INTO openivm_delta_<view>` — the fallback signed
@@ -2766,6 +3461,27 @@ class SparkRefreshRewriterSpec extends AnyFunSpec with Matchers {
       rewritten should not include "SELECT * FROM t1_projection UNION ALL SELECT * FROM t6_projection"
     }
 
+    it("reads the collected current side without freezing the signed old-state arm") {
+      val program = SparkRefreshRewriter
+        .rewrite(
+          compiledSql = canonical,
+          mvName = TableIdentifier("v"),
+          mvLocation = mvLocation,
+          viewLogicalName = "v",
+          sourceTempViews = Map.empty,
+          viewDeltaPath = viewDeltaPath,
+          sourceQualifiedNames = Map("accounts" -> "sales.accounts"),
+          sourceCurrentRelations = Map("sales.ACCOUNTS" -> "`accounts_current`"),
+          sourceSnapshotVersions = Map("sales.accounts" -> 17L),
+          sourceSnapshotRelations = Map("sales.accounts" -> "`accounts_before`")
+        )
+        .statements
+        .head
+      program should include("SELECT `id`, `value` FROM `accounts_current`")
+      program should include("SELECT `id`, `value`, CAST(1 AS INT) FROM `accounts_before`")
+      program should not include "`sales`.`accounts`"
+    }
+
     it("collapses old-state reconstruction after native delta identity normalization") {
       for (deltaReference <- Seq("openivm_delta_accounts", "`openivm_delta_accounts`")) {
         val normalized = canonical.replace("`memory`.`main`.`openivm_delta_accounts`", deltaReference)
@@ -2834,7 +3550,7 @@ class SparkRefreshRewriterSpec extends AnyFunSpec with Matchers {
           |  INNER JOIN t2_snapshot ON CAST(t1_account_id AS BIGINT) = t2_account_id
           |)
           |INSERT INTO openivm_delta_v SELECT * FROM t3_join""".stripMargin
-      val request = SparkRefreshRewriter.RegularNtermKeyRequest("orders", "t1_account_id", Some("BIGINT"))
+      val request = SparkRefreshRewriter.RegularNtermKeyRequest("orders", "account_id", Some("BIGINT"))
 
       val wrapped = sql.replace(
         "CAST(t1_account_id AS BIGINT) = t2_account_id",
@@ -2847,9 +3563,65 @@ class SparkRefreshRewriterSpec extends AnyFunSpec with Matchers {
         rewritten should include("FROM t1_projection")
         rewritten should include("FROM `accounts` VERSION AS OF 17")
       }
+      val pinnedView = sql.replace("`accounts` VERSION AS OF 17", "`openivm_source_snapshot_accounts`")
+      SparkRefreshRewriter.regularNtermKeyRequests(pinnedView) shouldBe Seq(request)
+      SparkRefreshRewriter
+        .pruneRegularNtermWithLiteralKeys(pinnedView, Map(request -> Seq("10", "20"))) should include(
+        "WHERE t2_account_id IN (10, 20)"
+      )
+      // Only a direct projection may carry a literal key across a CTE.
+      val computed = pinnedView
+        .replace("SELECT t0_account_id, t0_mul", "SELECT t0_account_id + 1, t0_mul")
+        .replace("t1_account_id", "t1_scalar_0")
+      SparkRefreshRewriter.regularNtermKeyRequests(computed) shouldBe empty
+      val nested = pinnedView.replace("SELECT `account_id`,", "SELECT payload.account_id,")
+      SparkRefreshRewriter.regularNtermKeyRequests(nested) shouldBe empty
+      SparkRefreshRewriter.regularNtermKeyRequests(pinnedView.replace("t1_account_id", "t1_other")) shouldBe Seq(
+        request
+      )
+
       val disjunction = wrapped.replace("AND", "OR")
       SparkRefreshRewriter.regularNtermKeyRequests(disjunction) shouldBe empty
       SparkRefreshRewriter.pruneRegularNtermWithLiteralKeys(disjunction, Map(request -> Seq("10"))) shouldBe disjunction
+    }
+
+    it("bounds a join of stored relations by the keys of the change feed it is joined to") {
+      val sql =
+        """WITH
+          |t0_delta (t0_trade_id, t0_mul) AS (
+          |  SELECT `trade_id`, `openivm_multiplicity` FROM `openivm_delta_trades`
+          |),
+          |t1_holdings (t1_trade_id, t1_previous_trade_id, t1_mul) AS (
+          |  SELECT `trade_id`, `previous_trade_id`, CAST(1 AS INT) FROM `holdings` VERSION AS OF 4
+          |),
+          |t2_trades (t2_trade_id, t2_label, t2_mul) AS (
+          |  SELECT `trade_id`, `label`, CAST(1 AS INT) FROM `trades` VERSION AS OF 7
+          |),
+          |t3_join (t1_previous_trade_id, t2_label, t3_mul) AS (
+          |  SELECT t1_holdings.t1_previous_trade_id, t2_trades.t2_label, t1_mul * t2_mul
+          |  FROM t1_holdings INNER JOIN t2_trades ON ((CAST(t1_trade_id AS BIGINT)) = (t2_trade_id))
+          |),
+          |t4_join (t2_label, t4_mul) AS (
+          |  SELECT t3_join.t2_label, t0_mul * t3_mul
+          |  FROM t0_delta INNER JOIN t3_join ON ((t0_trade_id) = (CAST(t1_previous_trade_id AS BIGINT)))
+          |)
+          |SELECT * FROM t4_join""".stripMargin
+      val request = SparkRefreshRewriter.RegularNtermKeyRequest("trades", "trade_id", None)
+
+      SparkRefreshRewriter.regularNtermKeyRequests(sql) shouldBe Seq(request)
+      val rewritten = SparkRefreshRewriter.pruneRegularNtermWithLiteralKeys(sql, Map(request -> Seq("10", "20")))
+      val bound     = " WHERE CAST(t1_previous_trade_id AS BIGINT) IN (10, 20)"
+      // The predicate lands in the outer join's CTE; the join of stored relations is left as written.
+      rewritten shouldBe sql.replace(
+        "ON ((t0_trade_id) = (CAST(t1_previous_trade_id AS BIGINT)))\n",
+        "ON ((t0_trade_id) = (CAST(t1_previous_trade_id AS BIGINT)))\n" + bound
+      )
+
+      // Two change feeds joined to each other bound nothing that is stored.
+      val feeds = sql
+        .replace("`holdings` VERSION AS OF 4", "`openivm_delta_holdings`")
+        .replace("`trades` VERSION AS OF 7", "`openivm_delta_trades`")
+      SparkRefreshRewriter.regularNtermKeyRequests(feeds) shouldBe empty
     }
 
     it("leaves the N-term SQL unchanged when no bounded key set is available") {
@@ -3537,6 +4309,12 @@ class SparkRefreshRewriterSpec extends AnyFunSpec with Matchers {
       SparkRefreshRewriter.equalityPredicates("a.b = `c`.`d`") shouldBe Seq(("a", "b", "c", "`d`"))
     }
 
+    it("matches only SQL code and keeps a quoted identifier whole") {
+      SparkRefreshRewriter.equalityPredicates(
+        "SELECT 'a.b = c.d', `x e.f = g.h`, /* i.j = k.l */ 1 FROM t JOIN u ON t.`m n` = `u`.k -- o.p = q.r"
+      ) shouldBe Seq(("t", "`m n`", "u", "k"))
+    }
+
     it("does NOT hang on a long identifier before a dotted equality (ReDoS guard)") {
       val huge          = "a" * 500000 + " x.y = z.w"
       val deadlineNanos = System.nanoTime() + 5000000000L
@@ -3574,6 +4352,64 @@ class SparkRefreshRewriterSpec extends AnyFunSpec with Matchers {
       assert(System.nanoTime() < deadlineNanos, "rewriteInsertToCtas took too long — regex regression")
       out should include("CREATE OR REPLACE TABLE delta.`target/openivm-view-delta` USING DELTA AS")
       out should include("SELECT c AS c, m AS m FROM scan_0")
+    }
+  }
+
+  describe("DuckDB star exclusions") {
+    def rewrite(select: String): String =
+      SparkRefreshRewriter
+        .rewrite(
+          compiledSql = s"CREATE OR REPLACE TEMP TABLE openivm_affected_mv_r AS\n$select;",
+          mvName = mvName,
+          mvLocation = mvLocation,
+          viewLogicalName = viewLogicalName,
+          sourceTempViews = Map.empty,
+          viewDeltaPath = viewDeltaPath,
+          sourceSchemas = Map("orders" -> Seq("id", "amount"))
+        )
+        .statements
+        .head
+
+    it("expands a FULL OUTER source rebuild's qualified exclusion and unwraps its lateral view") {
+      val weights = "LATERAL VIEW explode(CASE WHEN CAST(abs(openivm_scope_source.openivm_multiplicity) AS BIGINT) " +
+        "> 0 THEN sequence(CAST(1 AS BIGINT), CAST(abs(openivm_scope_source.openivm_multiplicity) AS BIGINT)) " +
+        "ELSE array() END) openivm_scope_weights AS `range`"
+      val rewritten = rewrite(
+        "SELECT id FROM ((SELECT openivm_scope_source.* FROM memory.main.orders AS openivm_scope_source) UNION ALL " +
+          "(SELECT openivm_scope_source.* EXCEPT (openivm_timestamp, openivm_multiplicity) FROM " +
+          s"(openivm_delta_orders AS openivm_scope_source $weights) " +
+          "WHERE ((openivm_scope_source.openivm_multiplicity < 0)))) old_rows"
+      )
+      rewritten.replaceAll("\\s+", " ") should include(
+        "SELECT openivm_scope_source.`id`, openivm_scope_source.`amount` FROM openivm_delta_orders AS " +
+          "openivm_scope_source LATERAL VIEW explode("
+      )
+      rewritten should not include "EXCEPT ("
+      new SparkSqlParser().parsePlan(rewritten)
+    }
+
+    it("expands exclusions over subqueries and CTEs from their output names") {
+      val rewritten = rewrite(
+        "WITH c (a, b, openivm_multiplicity) AS (SELECT id, amount, 1 FROM memory.main.orders) " +
+          "SELECT * EXCEPT (amount) FROM (SELECT q.* EXCEPT (openivm_timestamp, openivm_multiplicity) " +
+          "FROM openivm_delta_orders q) AS z UNION ALL " +
+          "SELECT s.* EXCEPT (b, openivm_multiplicity) FROM (SELECT c.* FROM c) AS s"
+      )
+      rewritten should include("SELECT `id` FROM (SELECT q.`id`, q.`amount` FROM openivm_delta_orders q) AS z")
+      rewritten should include("SELECT s.`a` FROM (SELECT c.* FROM c) AS s")
+      new SparkSqlParser().parsePlan(rewritten)
+    }
+
+    it("leaves exclusions it cannot prove, and the EXCEPT set operator, as written") {
+      Seq(
+        "SELECT u.* EXCEPT (x) FROM unknown_rows u",
+        "SELECT q.* EXCEPT (openivm_timestamp) FROM openivm_delta_orders q",
+        "SELECT q.* EXCEPT (missing) FROM memory.main.orders q",
+        "SELECT * EXCEPT (id) FROM memory.main.orders a JOIN memory.main.orders b ON a.id = b.id",
+        "SELECT id FROM memory.main.orders EXCEPT (SELECT id FROM memory.main.orders)"
+      ).foreach { select =>
+        rewrite(select) should include(select.split("EXCEPT", 2).last.replace("memory.main.orders", "`orders`"))
+      }
     }
   }
 }

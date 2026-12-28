@@ -17,6 +17,7 @@ import org.openivm.spark.common.{
   DeltaShape,
   MemoryMainRefs,
   MvMetadata,
+  PathInputs,
   PinnedSourcePathMissingException,
   WorkloadFacts
 }
@@ -86,15 +87,27 @@ final case class CompileRequest(
     facts: WorkloadFacts = WorkloadFacts()
 ) {
   // Source and target deltas share a prefix, so keep the target distinct
-  // until Spark's refresh rewriter has bound each delta to its own path.
+  // until Spark's refresh rewriter has bound each delta to its own path. The
+  // native compiler also names a file after a hex encoding of the view's
+  // catalog, schema and name, which a file name of 255 bytes can't hold for a
+  // name over 95 bytes, so such a view plans under an alias of fixed length.
+  // The bridge writes the view's name bare, so a name DuckDB reads as a
+  // keyword plans under an alias too.
   def planningViewAlias: Option[String] = {
+    val lower = viewName.toLowerCase(Locale.ROOT)
     val names = sources.keySet.map(_.toLowerCase(Locale.ROOT))
-    if (!names(viewName.toLowerCase(Locale.ROOT))) None
+    val long  = viewName.getBytes("UTF-8").length > OpenIvmCompiler.NativeViewNameBytes
+    if (!names(lower) && !long && !OpenIvmCompiler.DuckdbUnquotableKeywords(lower)) None
     else {
       val definition                                       = viewSql.toLowerCase(Locale.ROOT)
       def fieldNames(struct: StructType): Iterator[String] = struct.fields.iterator.map(_.name.toLowerCase(Locale.ROOT))
       val fields                                           = sources.valuesIterator.flatMap(fieldNames).toVector
-      Iterator.from(0).map(i => s"__openivm_planning_mv_$i").find { alias =>
+      val candidates =
+        if (long) {
+          val base = s"__openivm_planning_mv_${OpenIvmCompiler.nameDigest(viewName)}"
+          Iterator.single(base) ++ Iterator.from(1).map(i => s"${base}_$i")
+        } else Iterator.from(0).map(i => s"__openivm_planning_mv_$i")
+      candidates.find { alias =>
         !names(alias) && !definition.contains(alias) && !fields.exists(_.contains(alias))
       }
     }
@@ -105,6 +118,13 @@ final case class CompileRequest(
   * The DuckDB error text is preserved verbatim in `getMessage`.
   */
 final class OpenIvmCompileException(message: String, cause: Throwable) extends RuntimeException(message, cause)
+
+/** A helper failure says nothing about the SQL's incremental eligibility. */
+final class OpenIvmCompilerTransientException private[compiler] (detail: String, cause: Throwable = null)
+    extends IllegalStateException(s"[OPENIVM_COMPILER_TRANSIENT] $detail", cause) {
+  def condition: String  = "OPENIVM_COMPILER_TRANSIENT"
+  def retryable: Boolean = true
+}
 
 private[compiler] final class OpenIvmCliCleanupException(message: String, cause: Throwable)
     extends IllegalStateException(message, cause)
@@ -184,7 +204,8 @@ class OpenIvmCompiler private (
     * Each call spawns a fresh `duckdb :memory:` subprocess, so calls from
     * concurrent threads proceed in parallel without contention.
     *
-    * @throws OpenIvmCompileException on any DuckDB CLI or OpenIVM error.
+    * @throws OpenIvmCompileException on a DuckDB or OpenIVM compilation error.
+    * @throws OpenIvmCompilerTransientException when the CLI helper fails.
     * @throws NotImplementedError     if a source schema column has an unsupported Spark type.
     * @throws IllegalStateException   if called after [[close]].
     */
@@ -193,10 +214,24 @@ class OpenIvmCompiler private (
   def compile(req: CompileRequest, trace: Option[CompileTraceContext]): CompiledRefresh =
     compileWithTrace(req, new CompilerTrace(trace))
 
-  private[compiler] def compileWithTrace(req: CompileRequest, trace: CompilerTrace): CompiledRefresh =
-    trace.time("compile_total", 0) { compileImpl(req, trace) }
+  private[compiler] def compileWithTrace(req: CompileRequest, trace: CompilerTrace): CompiledRefresh = {
+    // Each retry starts with new control files and output paths after the previous helper has been reaped.
+    def attempt(number: Int): CompiledRefresh =
+      try compileOnce(req, trace)
+      catch {
+        case _: OpenIvmCompilerTransientException if number < 3 && !Thread.currentThread().isInterrupted =>
+          try Thread.sleep(250L * number)
+          catch {
+            case interrupted: InterruptedException =>
+              Thread.currentThread().interrupt()
+              throw interrupted
+          }
+          attempt(number + 1)
+      }
+    trace.time("compile_total", 0) { attempt(1) }
+  }
 
-  private def compileImpl(req: CompileRequest, trace: CompilerTrace): CompiledRefresh = {
+  private[compiler] def compileOnce(req: CompileRequest, trace: CompilerTrace): CompiledRefresh = {
     if (closed) throw new IllegalStateException("OpenIvmCompiler has been closed")
 
     // Spark/Delta snapshot pins (`… VERSION AS OF <v>`) are a storage concern
@@ -237,9 +272,10 @@ class OpenIvmCompiler private (
     // Compute CREATE TABLE DDLs *before* any try-catch so that a
     // NotImplementedError from an unsupported type propagates directly to the
     // caller without being caught or wrapped by the CLI error handler below.
+    // A source named with a word DuckDB reads as a keyword, such as `do`, registers quoted.
     val tableDdls: Seq[(String, String)] = req.sources.toSeq.map { case (name, schema) =>
       val cols = schema.fields.map(f => s"${quoteDuckdbIdent(f.name)} ${sparkToDuckdbType(f.dataType)}").mkString(", ")
-      name -> s"CREATE TABLE $name ($cols)"
+      name -> s"CREATE TABLE ${OpenIvmCompiler.duckdbName(name)} ($cols)"
     }
     val planningViewAlias = req.planningViewAlias
     val planningViewName  = planningViewAlias.getOrElse(req.viewName)
@@ -249,7 +285,8 @@ class OpenIvmCompiler private (
         stripDbQualifiers(
           stripSparkBacktickIdentifiers(depinnedViewSql),
           req.sourceQualifiedNames,
-          req.sources.keySet
+          req.sources.keySet,
+          req.sources.map { case (name, schema) => name -> schema.fieldNames.toSeq }
         )
       )
 
@@ -402,7 +439,7 @@ class OpenIvmCompiler private (
     }
     sb ++= s"SET openivm_files_path='${escapeSql(tmpDir.toAbsolutePath.toString)}';\n"
     sb ++= s"DROP VIEW IF EXISTS $planningViewName;\n"
-    for ((tableName, _) <- tableDdls) sb ++= s"DROP TABLE IF EXISTS $tableName;\n"
+    for ((tableName, _) <- tableDdls) sb ++= s"DROP TABLE IF EXISTS ${OpenIvmCompiler.duckdbName(tableName)};\n"
     for ((_, ddl)       <- tableDdls) sb ++= s"$ddl;\n"
     // ── Spark-only function shims ──
     //
@@ -455,19 +492,37 @@ class OpenIvmCompiler private (
     *
     * Match complete, case-insensitive identifier chains in relation positions,
     * preferring the exact qualified name over a registered short-name match.
+    * A relation that a CTE of its table's name would shadow, as `d.facts`
+    * beside `WITH facts AS (...)`, is written `memory.main.facts` instead:
+    * DuckDB, like Spark, reads a bare name as a CTE of that name first, while
+    * Spark reads the qualified relation as the table, and no CTE takes that
+    * name.
+    * A column whose leading parts qualify it with an input of its own query
+    * block, as `d.facts.sid` or `spark_catalog.d.facts.sid`, keeps only the
+    * input's registered name, `facts.sid`, when FROM spells that input without
+    * an alias and the source has the column. Any other qualifier stays as
+    * written, for the native compiler to bind as Spark does or to fail on: an
+    * input of another set-operation arm, a subquery or a CTE body never binds
+    * it, a struct column of that name may, and one that two inputs sharing a
+    * table name could claim fails the compile rather than bind the wrong input.
     * The `memory.main.<short>` references that openivm emits in the compiled
     * output are unaffected — they go through the inverse rewrite in
     * `parseInitialLoadSql` and `SparkRefreshRewriter`.
+    * A registered name that DuckDB reads as a keyword is written quoted, as the
+    * bridge registers it, so `d.do` and `d.do.k` become `"do"` and `"do".k`.
     *
     * @param sql              caller-supplied view SELECT body
     * @param shortToQualified `req.sourceQualifiedNames` (short → qualified)
+    * @param registeredColumns each registered source's columns; without them
+    *                         no column qualifier is reduced
     * @return                 SQL with tracked qualified relations replaced by
     *                         their registered short names.
     */
   private[compiler] def stripDbQualifiers(
       sql: String,
       shortToQualified: Map[String, String],
-      registeredShortNames: Set[String] = Set.empty
+      registeredShortNames: Set[String] = Set.empty,
+      registeredColumns: Map[String, Seq[String]] = Map.empty
   ): String = {
     val exact = shortToQualified.iterator
       .map { case (short, qualified) => SparkTimeTravelSql.identifierSegments(qualified) -> short }
@@ -475,6 +530,17 @@ class OpenIvmCompiler private (
       .toMap
     val byShort = registeredShortNames.iterator.map(short => short.toLowerCase(Locale.ROOT) -> short).toMap
     if (exact.isEmpty && byShort.isEmpty) return sql
+    // A Delta table read by path is registered under its PathInputs name, which the relation spells as its path.
+    val located = registeredShortNames.toVector.flatMap(short => PathInputs.shortLocation(short).map(short -> _))
+    def byPath(text: String): Option[String] =
+      SparkTimeTravelSql.caseSensitiveSegments(text) match {
+        case Seq(format, written) if located.nonEmpty && format.equalsIgnoreCase("delta") =>
+          located.collect { case (short, location) if PathInputs.sameLocation(written, location) => short } match {
+            case Seq(short) => Some(short)
+            case _          => None
+          }
+        case _ => None
+      }
 
     val segment = """(?:"(?:[^"]|"")+"|[A-Za-z0-9_]+)"""
     val chain   = s"$segment(?:\\s*\\.\\s*$segment)+"
@@ -499,59 +565,185 @@ class OpenIvmCompiler private (
       "EXCEPT",
       "MINUS"
     )
+    // Words that can follow an input in FROM, other than its alias.
+    val followers = endFrom ++ Set(
+      "JOIN",
+      "INNER",
+      "LEFT",
+      "RIGHT",
+      "FULL",
+      "CROSS",
+      "NATURAL",
+      "SEMI",
+      "ANTI",
+      "OUTER",
+      "ON",
+      "USING",
+      "LATERAL",
+      "TABLESAMPLE",
+      "PIVOT",
+      "UNPIVOT",
+      "WITH",
+      "FOR",
+      "VERSION",
+      "TIMESTAMP"
+    )
+    val setOperations = Set("UNION", "INTERSECT", "EXCEPT", "MINUS")
+    // A parenthesis opens a scope. One whose own SELECT or FROM starts a query is a query block, and each set operation
+    // in it starts the next block. Any other parenthesis, as a call's, belongs to the block around it.
     final class Scope(var expectRelation: Boolean) {
       var inFrom: Boolean = expectRelation
       var seenSelect      = false
       var previous        = ""
+      var query           = false
+      var arm             = 0
+      var inWith          = false
     }
     def isComment(text: String): Boolean = text.startsWith("--") || text.startsWith("/*")
+    def peek(): String = {
+      while (tokens.hasNext && isComment(tokens.head.matched)) tokens.next()
+      if (tokens.hasNext) tokens.head.matched else ""
+    }
 
-    val out    = new StringBuilder(sql.length)
-    var scopes = List(new Scope(false))
-    var copied = 0
+    // Each input as a relation position spells it, with the name the native compiler registers it under, whether an
+    // alias follows it and the scopes around it, and each column chain, with whether it qualifies a star and the scopes
+    // around it. Each scope comes with its set-operation arm at that point.
+    final case class Input(spelling: Seq[String], short: Option[String], aliased: Boolean, at: List[(Scope, Int)])
+    val inputs    = scala.collection.mutable.ArrayBuffer.empty[Input]
+    val columns   = scala.collection.mutable.ArrayBuffer.empty[(Int, Int, Boolean, List[(Scope, Int)])]
+    val edits     = scala.collection.mutable.ArrayBuffer.empty[(Int, Int, String)]
+    val relations = scala.collection.mutable.ArrayBuffer.empty[(Int, Int, String)]
+    val ctes      = scala.collection.mutable.Set.empty[String]
+    var scopes    = List(new Scope(false))
+    def position(): List[(Scope, Int)] = scopes.map(open => open -> open.arm)
     while (tokens.hasNext) {
       val token = tokens.next()
       val text  = token.matched
       val scope = scopes.head
       if (!isComment(text)) {
         val upper = text.toUpperCase(Locale.ROOT)
+        // A CTE's name, which a one-part relation then reads instead of a source of that name.
+        if (
+          scope.inWith && text.matches(segment) && Set("WITH", "RECURSIVE", ",")(scope.previous) &&
+          Set("AS", "(")(peek().toUpperCase(Locale.ROOT))
+        ) ctes += SparkTimeTravelSql.identifierSegments(text).head
         upper match {
           case "(" =>
             scopes = new Scope(scope.expectRelation) :: scopes
             scope.expectRelation = false
           case ")" if scopes.tail.nonEmpty =>
             scopes = scopes.tail
+          case "WITH" if scope.previous.isEmpty =>
+            scope.inWith = true
+            scope.expectRelation = false
           case "SELECT" =>
             scope.seenSelect = true
             scope.inFrom = false
             scope.expectRelation = false
+            scope.query = true
+            scope.inWith = false
           case "FROM"
               if !scope.inFrom && scope.previous != "DISTINCT" && (scope.seenSelect || scope.previous.isEmpty) =>
             scope.inFrom = true
             scope.expectRelation = true
+            scope.query = true
+            scope.inWith = false
           case "JOIN" | "," if scope.inFrom =>
             scope.expectRelation = true
           case keyword if endFrom.contains(keyword) =>
             scope.inFrom = false
             scope.expectRelation = false
+            if (setOperations(keyword)) scope.arm += 1
           case "LATERAL" if scope.expectRelation =>
           case _ if scope.expectRelation =>
             scope.expectRelation = false
-            if (!text.startsWith("'") && text.contains('.')) {
+            if ((text.matches(chain) || text.matches(segment)) && peek() != "(") {
               val parts = SparkTimeTravelSql.identifierSegments(text)
-              while (tokens.hasNext && isComment(tokens.head.matched)) tokens.next()
-              if (parts.size > 1 && (!tokens.hasNext || tokens.head.matched != "(")) {
-                exact.get(parts).orElse(byShort.get(parts.last)).foreach { short =>
-                  out ++= sql.substring(copied, token.start)
-                  out ++= short
-                  copied = token.end
-                }
-              }
+              val short =
+                if (parts.size > 1) exact.get(parts).orElse(byShort.get(parts.last)).orElse(byPath(text))
+                else byShort.get(parts.head)
+              if (parts.size > 1) short.foreach(name => relations += ((token.start, token.end, name)))
+              val alias = peek()
+              inputs += Input(
+                parts,
+                short,
+                alias.equalsIgnoreCase("AS") || alias.matches(segment) && !followers(alias.toUpperCase(Locale.ROOT)),
+                position()
+              )
             }
+          case _ if text.matches(chain) && peek() != "(" =>
+            val dot = sql.indexWhere(!_.isWhitespace, token.end)
+            val star = dot >= 0 && sql.charAt(dot) == '.' && {
+              val at = sql.indexWhere(!_.isWhitespace, dot + 1)
+              at >= 0 && sql.charAt(at) == '*'
+            }
+            columns += ((token.start, token.end, star, position()))
           case _ =>
         }
         scope.previous = upper
       }
+    }
+
+    // Spark binds a column qualifier to an input it spells in FROM, to the last two parts of a three-part spelling,
+    // and, with the session catalog before it, to a two-part one. An input spelled with one part is its tracked name,
+    // unless it reads a CTE of that name.
+    def binds(qualifier: Seq[String], spelling: Seq[String]): Boolean =
+      qualifier == spelling || qualifier.size == 2 && spelling.size == 3 && qualifier == spelling.takeRight(2) ||
+        qualifier.size == 3 && spelling.size == 2 && qualifier.head == "spark_catalog" && qualifier.tail == spelling
+    def tracked(short: String): Option[Seq[String]] =
+      shortToQualified.collectFirst {
+        case (name, full) if name.equalsIgnoreCase(short) => SparkTimeTravelSql.identifierSegments(full)
+      }
+    // Spark, like DuckDB, matches a CTE's name regardless of case.
+    def cte(name: String): Boolean = ctes.exists(_.equalsIgnoreCase(name))
+    def registration(input: Input): Option[String] =
+      if (input.spelling.size == 1 && cte(input.spelling.head)) None else input.short
+    def nameOf(input: Input): Seq[String] =
+      if (input.spelling.size > 1) input.spelling else registration(input).flatMap(tracked).getOrElse(input.spelling)
+    // The innermost query block around a position, with its set-operation arm.
+    def block(at: List[(Scope, Int)]): Option[(Scope, Int)] = at.find(_._1.query)
+    val columnsOf = registeredColumns.map { case (short, names) =>
+      short.toLowerCase(Locale.ROOT) -> names.map(_.toLowerCase(Locale.ROOT)).toSet
+    }
+    // Spark resolves a column in its own query block, where a table's column binds before a struct field. Of that
+    // block's inputs, the longest qualifier that names one decides. It keeps its text unless the inputs it names are
+    // registered under one name that every input of that name answers to, FROM spells one of them without an alias,
+    // and the source has the column. An input of another set-operation arm, a subquery or a CTE body never binds it.
+    columns.foreach { case (start, end, star, at) =>
+      val parts   = segment.r.findAllMatchIn(sql.substring(start, end)).toVector
+      val names   = parts.map(part => SparkTimeTravelSql.identifierSegments(part.matched).head)
+      val lengths = if (star) Seq(names.size) else names.size - 1 to 2 by -1
+      val own     = block(at)
+      val visible = inputs.filter(input => own.nonEmpty && block(input.at) == own)
+      lengths.iterator
+        .filter(_ >= 2)
+        .map(length => length -> visible.filter(input => binds(names.take(length), nameOf(input))))
+        .find(_._2.nonEmpty)
+        .foreach { case (length, bound) =>
+          val qualifier = names.take(length)
+          bound.map(input => registration(input).map(_.toLowerCase(Locale.ROOT))).distinct.toList match {
+            case List(Some(short))
+                if bound.exists(!_.aliased) && (star || columnsOf.get(short).exists(_.contains(names(length)))) &&
+                  inputs.forall(input =>
+                    !registration(input).exists(_.equalsIgnoreCase(short)) || binds(qualifier, nameOf(input))
+                  ) =>
+              val name = OpenIvmCompiler.duckdbName(bound.flatMap(registration).head)
+              edits += ((start, start + parts(length - 1).end, name))
+            case _ =>
+          }
+        }
+    }
+    // A bare name would read a CTE of that name, which the qualified relation doesn't in Spark (#521).
+    relations.foreach { case (start, end, name) =>
+      val bare = OpenIvmCompiler.duckdbName(name)
+      edits += ((start, end, if (cte(name)) s"memory.main.$bare" else bare))
+    }
+    val out    = new StringBuilder(sql.length)
+    var copied = 0
+    edits.sortBy(_._1).foreach { case (start, end, name) =>
+      out ++= sql.substring(copied, start)
+      out ++= name
+      copied = end
     }
     out ++= sql.substring(copied)
     out.toString
@@ -569,8 +761,10 @@ class OpenIvmCompiler private (
     * reduce the relation to the short table registered in DuckDB.
     *
     * A simple bare identifier (`[A-Za-z_][A-Za-z0-9_]*`) is emitted unquoted so
-    * `db.table` needs no quotes; anything else is emitted double-quoted (with internal
-    * double-quotes escaped). Backticks inside single-quoted string literals are
+    * `db.table` needs no quotes, unless DuckDB reads it as a keyword where a definition
+    * can name something, as `order`, `group` or a column alias `year`
+    * ([[OpenIvmCompiler.keepsQuotes]]); anything else
+    * is emitted double-quoted (with internal double-quotes escaped). Backticks inside single-quoted string literals are
     * left untouched. `` `` `` (a doubled backtick) is the Spark escape for a
     * literal backtick within an identifier.
     */
@@ -633,9 +827,7 @@ class OpenIvmCompiler private (
               i += 1
             }
           }
-          val id = ident.toString
-          if (id.matches("[A-Za-z_][A-Za-z0-9_]*")) out ++= id
-          else { out += '"'; out ++= id.replace("\"", "\"\""); out += '"' }
+          out ++= OpenIvmCompiler.duckdbName(ident.toString)
         case other =>
           out += other
           i += 1
@@ -685,7 +877,9 @@ class OpenIvmCompiler private (
     val countIfRewritten  = SparkFunctionShimSql.rewriteCountIf(distinctRewritten)
     val renamedFns =
       SparkFunctionShimSql.rewriteStructAggregateInputs(
-        SparkFunctionShimSql.rewriteStructMaxBy(OpenIvmCompiler.renameSparkFunctionShimCalls(countIfRewritten))
+        SparkFunctionShimSql.rewriteStructMaxBy(
+          OpenIvmCompiler.renameSparkFunctionShimCalls(SparkFunctionShimSql.rewriteCollectSet(countIfRewritten))
+        )
       )
     leftAnti.replaceAllIn(
       leftSemi.replaceAllIn(renamedFns, "SEMI JOIN"),
@@ -774,14 +968,19 @@ class OpenIvmCompiler private (
       pb.command().add("trace-v1")
       pb.redirectOutput(ProcessBuilder.Redirect.PIPE)
     }
-    val process          = trace.time("helper_start", attempt) { pb.start() }
+    val process = trace.time("helper_start", attempt) {
+      try pb.start()
+      catch {
+        case e: IOException => throw new OpenIvmCompilerTransientException("DuckDB CLI helper failed to start", e)
+      }
+    }
     var interrupted      = false
     var workerReportRead = false
     try {
       lifecycle.acknowledgeHelper(process.toHandle())
       trace.time("helper_wait", attempt) {
         if (!process.waitFor(OpenIvmCliWorker.PROCESS_TIMEOUT_SECONDS, TimeUnit.SECONDS))
-          throw new OpenIvmCompileException("DuckDB CLI timed out after 120 seconds", null)
+          throw new OpenIvmCompilerTransientException("DuckDB CLI timed out after 120 seconds")
       }
       if (trace.enabled) {
         workerReportRead = true
@@ -791,15 +990,16 @@ class OpenIvmCompiler private (
       process.exitValue() match {
         case 0 =>
         case OpenIvmCliWorker.PROCESS_TIMEOUT =>
-          throw new OpenIvmCompileException("DuckDB CLI timed out after 120 seconds", null)
+          throw new OpenIvmCompilerTransientException("DuckDB CLI timed out after 120 seconds")
         case OpenIvmCliWorker.OUTPUT_TIMEOUT =>
-          throw new OpenIvmCompileException("DuckDB CLI output streams remained open after process exit", null)
+          throw new OpenIvmCompilerTransientException("DuckDB CLI output streams remained open after process exit")
         case status =>
           val detail = if (Files.exists(errorPath)) s": ${readCliOutput(errorPath)}" else ""
-          throw new OpenIvmCompileException(s"DuckDB CLI I/O helper failed (exit $status)$detail", null)
+          throw new OpenIvmCompilerTransientException(s"DuckDB CLI I/O helper failed (exit $status)$detail")
       }
       trace.time("driver_output_read", attempt) { (readCliOutput(stdoutPath), readCliOutput(stderrPath)) }
     } catch {
+      case e: IOException => throw new OpenIvmCompilerTransientException("DuckDB CLI helper I/O failed", e)
       case e: InterruptedException =>
         interrupted = true
         throw e
@@ -1079,7 +1279,7 @@ class OpenIvmCompiler private (
   ): Unit =
     failureBundleDir.foreach { rootDir =>
       try {
-        val safeName  = req.viewName.replaceAll("[^A-Za-z0-9_.-]", "_")
+        val safeName  = OpenIvmCompiler.fileName(req.viewName.replaceAll("[^A-Za-z0-9_.-]", "_"), req.viewName)
         val bundleDir = Paths.get(rootDir, s"$safeName-${System.nanoTime()}")
         Files.createDirectories(bundleDir)
         val stage = OpenIvmCompiler.classifyCompileFailureStage(stdout)
@@ -1108,6 +1308,20 @@ class OpenIvmCompiler private (
 
 object OpenIvmCompiler {
 
+  /** The longest view name, in UTF-8 bytes, whose native file name fits 255 bytes: the native compiler writes
+    * `openivm_compiled_queries___openivm_mv_<hex catalog>_<hex schema>_<hex name>_.sql`, 65 bytes plus two per byte of
+    * the name.
+    */
+  private[compiler] val NativeViewNameBytes = 95
+
+  /** A fixed-length digest of a view's name: the first 8 bytes of its SHA-256, in hex. */
+  private[compiler] def nameDigest(name: String): String =
+    MessageDigest.getInstance("SHA-256").digest(name.getBytes("UTF-8")).take(8).map(b => f"${b & 0xff}%02x").mkString
+
+  /** `safe`, a file-name spelling of `name`, kept to 80 bytes: a longer one as its first 63 bytes and the digest. */
+  private[compiler] def fileName(safe: String, name: String): String =
+    if (safe.getBytes("UTF-8").length <= 80) safe else s"${safe.take(63)}_${nameDigest(name)}"
+
   /** Quotes an identifier for DuckDB DDL using double quotes, escaping any
     * embedded double quote by doubling it.  Source columns may be named with
     * DuckDB reserved words (e.g. `collation`), which fail to parse unquoted in
@@ -1115,6 +1329,46 @@ object OpenIvmCompiler {
     */
   private[compiler] def quoteDuckdbIdent(name: String): String =
     "\"" + name.replace("\"", "\"\"") + "\""
+
+  /** Keywords DuckDB's parser never takes as a bare column name: the `reserved` and `type_function` keywords of the
+    * pinned DuckDB, as `SELECT keyword_name FROM duckdb_keywords() WHERE keyword_category IN ('reserved',
+    * 'type_function')` lists them. A Spark identifier back-quoted as one of them stays quoted in the compile text.
+    */
+  private[compiler] val DuckdbUnquotableKeywords: Set[String] = Seq(
+    "all analyse analyze and anti any array as asc asof asymmetric at authorization binary both by case cast check",
+    "collate collation column columns concurrently constraint create cross default deferrable desc describe distinct",
+    "do else end except false fetch for foreign freeze from full generated glob group having ilike in initially",
+    "inner intersect into is isnull join lambda lateral leading left like limit map natural not notnull null offset",
+    "on only or order outer overlaps pivot pivot_longer pivot_wider placing positional primary qualify references",
+    "returning right select semi show similar some struct summarize symmetric table tablesample then to trailing true",
+    "try_cast tuple union unique unpack unpivot using variadic verbose when where window with"
+  ).flatMap(_.split(' ')).toSet
+
+  /** `recursive`, which DuckDB reads as `WITH RECURSIVE` where it names a CTE. */
+  private[compiler] val DuckdbCteKeywords: Set[String] = Set("recursive")
+
+  /** Keywords the pinned DuckDB reads as part of the expression before them where they name a column without AS, as
+    * an interval unit (`SELECT n year`) or a clause (`filter`, `over`, `within`). Anywhere else they are names.
+    */
+  private[compiler] val DuckdbLabelKeywords: Set[String] = Seq(
+    "centuries century day days decade decades escape exclude export_state filter hour hours ignore microsecond",
+    "microseconds millennia millennium millisecond milliseconds minute minutes month months over precision quarter",
+    "quarters rename replace respect second seconds varying week weeks within without year years"
+  ).flatMap(_.split(' ')).toSet
+
+  /** Whether a Spark identifier stays quoted in the compile text: DuckDB reads it as a keyword in one of the places a
+    * definition can name something.
+    */
+  private[compiler] def keepsQuotes(name: String): Boolean = {
+    val word = name.toLowerCase(Locale.ROOT)
+    DuckdbUnquotableKeywords(word) || DuckdbCteKeywords(word) || DuckdbLabelKeywords(word)
+  }
+
+  /** `name` as the compile text spells it: bare when it is a simple identifier DuckDB reads as a name, else
+    * double-quoted.
+    */
+  private[compiler] def duckdbName(name: String): String =
+    if (name.matches("[A-Za-z_][A-Za-z0-9_]*") && !keepsQuotes(name)) name else quoteDuckdbIdent(name)
 
   /** Maps a Spark [[DataType]] to its DuckDB SQL type string.
     *
@@ -1370,7 +1624,8 @@ object OpenIvmCompiler {
     * initial-load CTAS must actually read:
     *
     *   - a snapshot-PINNED source becomes a VERIFIED physical Delta read
-    *     ``delta.`<escaped path>` <clause>``, where the path is the resolved
+    *     ``delta.`<escaped path>` <clause>``, aliased by its short name when the
+    *     CTAS gives it no alias (#421), where the path is the resolved
     *     binding's `DeltaLog.dataPath` supplied via
     *     [[CompileRequest.sourceSnapshotPinnedPaths]] and the clause is the
     *     exact `VERSION AS OF` / `TIMESTAMP AS OF` the user wrote — so the CTAS
@@ -1407,14 +1662,14 @@ object OpenIvmCompiler {
     // identifier or rewrites its prefix first, so the longer name's own read is
     // never re-attached and its CTAS silently loads live rows. See
     // `MemoryMainRefs`, which the refresh rewriter shares.
-    MemoryMainRefs.rewrite(extractedSql) { short =>
+    MemoryMainRefs.rewriteAt(extractedSql) { (short, end) =>
       val key = short.toLowerCase(Locale.ROOT)
       pinBySource.get(key) match {
         case Some(clause) =>
           pathByShort.get(key) match {
             case Some(path) =>
               val escaped = path.replace("`", "``")
-              s"delta.`$escaped` $clause"
+              MemoryMainRefs.keepSourceName(extractedSql, end, short, s"delta.`$escaped` $clause")
             case None =>
               throw new PinnedSourcePathMissingException(
                 s"initial-load emission for view '${req.viewName}' has no verified Delta path for " +
@@ -1429,7 +1684,8 @@ object OpenIvmCompiler {
 
   /** Native fallback CTAS bodies can retain bare source names instead of
     * memory.main references. Bind only parsed relation nodes, never aliases,
-    * expressions, literals or CTE references.
+    * expressions, literals or CTE references. A pinned source read at its
+    * verified path keeps its name as its alias when it has none (#421).
     */
   private[spark] def reattachBareInitialLoadSources(sql: String, req: CompileRequest): String = {
     val qualified = req.sourceQualifiedNames.map { case (short, full) => short.toLowerCase(Locale.ROOT) -> full }
@@ -1482,7 +1738,11 @@ object OpenIvmCompiler {
           ) {
             throw new IllegalStateException(s"initial-load source '$name' has an unexpected source span: $original")
           }
-          edits += ((start, stop, bound))
+          edits += ((
+            start,
+            stop,
+            if (pins.contains(key)) MemoryMainRefs.keepSourceName(sql, stop, name, bound) else bound
+          ))
         }
       case other =>
         other.children.foreach(visit(_, visibleCtes))

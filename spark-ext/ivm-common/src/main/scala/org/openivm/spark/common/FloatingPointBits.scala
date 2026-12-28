@@ -1,8 +1,8 @@
 package org.openivm.spark.common
 
 import org.apache.spark.sql.{Column, DataFrame}
-import org.apache.spark.sql.functions.{col, struct, transform, udf, when}
-import org.apache.spark.sql.types.{ArrayType, DataType, DoubleType, FloatType, StructType}
+import org.apache.spark.sql.functions.{col, map_entries, sort_array, struct, transform, udf, when}
+import org.apache.spark.sql.types.{ArrayType, DataType, DoubleType, FloatType, MapType, StructType}
 
 /** Spark groups the signs of zero and all NaN payloads together. Keep raw bits until a
   * downstream projection can observe the original value, including inside arrays and structs.
@@ -41,11 +41,63 @@ private[spark] object FloatingPointBits {
     }
   }
 
+  /** Rows that a set operation compares exactly as the originals. Spark rejects maps at any depth,
+    * so each map becomes its entries ordered by encoded key: NULL and empty maps stay distinct.
+    */
+  def comparable(rows: DataFrame): DataFrame =
+    rows.select(rows.schema.fields.toIndexedSeq.map { field =>
+      val value = col(s"`${field.name.replace("`", "``")}`")
+      if (needsKey(field.dataType)) key(value, field.dataType).as(field.name) else value
+    }: _*)
+
+  /** `value`, of `dataType`, as [[comparable]] compares it. */
+  def comparable(value: Column, dataType: DataType): Column =
+    if (needsKey(dataType)) key(value, dataType) else value
+
+  private def needsKey(dataType: DataType): Boolean = dataType match {
+    case DoubleType | FloatType | _: MapType => true
+    case ArrayType(element, _)               => needsKey(element)
+    case schema: StructType                  => schema.fields.exists(f => needsKey(f.dataType))
+    case _                                   => false
+  }
+
+  private def key(value: Column, original: DataType): Column = original match {
+    case DoubleType => doubleBits(value)
+    case FloatType  => floatBits(value)
+    case MapType(k, v, _) =>
+      sort_array(
+        transform(
+          map_entries(value),
+          entry => struct(key(entry.getField("key"), k).as("key"), key(entry.getField("value"), v).as("value"))
+        )
+      )
+    case ArrayType(element, _) if needsKey(element) => transform(value, item => key(item, element))
+    case schema: StructType if needsKey(schema) =>
+      val children = schema.fields.toIndexedSeq.zip(fields(value, schema)).map { case (f, field) =>
+        key(field, f.dataType).as(f.name)
+      }
+      when(value.isNotNull, struct(children: _*))
+    case _ => value
+  }
+
   private def containsFloat(dataType: DataType): Boolean = dataType match {
     case DoubleType | FloatType => true
     case ArrayType(element, _)  => containsFloat(element)
     case schema: StructType     => schema.fields.exists(f => containsFloat(f.dataType))
     case _                      => false
+  }
+
+  /** Each field of `value`, a struct of `schema`. A struct whose field names repeat, as STRUCT(*) over a join does,
+    * is read by position: a field name would be ambiguous (#482).
+    */
+  private def fields(value: Column, schema: StructType): IndexedSeq[Column] = {
+    val names = schema.fieldNames.map(_.toLowerCase(java.util.Locale.ROOT))
+    if (names.distinct.length == names.length) schema.fieldNames.toIndexedSeq.map(value.getField)
+    else {
+      val positional = StructType(schema.fields.zipWithIndex.map { case (field, i) => field.copy(name = s"_$i") })
+      val renamed    = value.cast(positional)
+      schema.fields.indices.map(i => renamed.getField(s"_$i"))
+    }
   }
 
   private def convert(value: Column, original: DataType, encode: Boolean): Column = original match {
@@ -54,8 +106,8 @@ private[spark] object FloatingPointBits {
     case ArrayType(element, _) if containsFloat(element) =>
       transform(value, item => convert(item, element, encode))
     case schema: StructType if containsFloat(schema) =>
-      val children = schema.fields.toIndexedSeq.map { field =>
-        convert(value.getField(field.name), field.dataType, encode).as(field.name, field.metadata)
+      val children = schema.fields.toIndexedSeq.zip(fields(value, schema)).map { case (field, child) =>
+        convert(child, field.dataType, encode).as(field.name, field.metadata)
       }
       // A null struct is not a present struct with all-null fields.
       when(value.isNotNull, struct(children: _*))

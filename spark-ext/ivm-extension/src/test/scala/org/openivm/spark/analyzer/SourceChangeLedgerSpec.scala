@@ -1,6 +1,8 @@
 package org.openivm.spark.analyzer
 
+import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.{DataFrame, SparkSession}
+import org.apache.spark.sql.delta.DeltaLog
 import org.openivm.spark.common.{MvCatalog, StagingCatalog, StagingDelta}
 import org.scalatest.BeforeAndAfterAll
 import org.scalatest.funspec.AnyFunSpec
@@ -112,32 +114,40 @@ class SourceChangeLedgerSpec extends AnyFunSpec with BeforeAndAfterAll with Matc
       assertDependentsMatch("ledger_mixed")
     }
 
-    it("publishes an exact committed MERGE interval only for the original table identity") {
+    it("publishes an exact committed MERGE interval only for the original table identity and location") {
       fixture("ledger_merge_interval")
       val table  = "default.ledger_merge_interval"
-      val before = SourceChangeLedger.reconcileLocked(spark, table).get
-      uninterceptedWrite(s"""
+      val before = SourceChangeLedger.reconcilePinned(spark, table).get
+      val (_, merge) = DeltaWriteTransactions.observe(uninterceptedWrite(s"""
         MERGE INTO $table t USING (SELECT 1 AS id) s ON t.id = s.id
         WHEN MATCHED THEN UPDATE SET t.name = NULL
         WHEN NOT MATCHED BY SOURCE AND t.id = 2 THEN DELETE
-      """)
+      """))
       uninterceptedWrite(s"INSERT INTO $table VALUES (4, 'concurrent')")
       StagedDmlNode.withBaseTableMutationLock(table) {
-        intercept[IllegalStateException] {
-          SourceChangeLedger.publishWrite(
-            spark,
-            table,
-            Some(before.copy(tableId = "different-table")),
-            Seq.empty,
-            captureCommittedChanges = true
-          )
+        val elsewhere = DeltaLog.forTable(spark, new Path(Files.createTempDirectory("ledger-elsewhere").toUri))
+        Seq(before.copy(entry = before.entry.copy(tableId = "different-table")), before.copy(log = elsewhere))
+          .foreach { start =>
+            intercept[IllegalStateException] {
+              SourceChangeLedger.publishWrite(
+                spark,
+                table,
+                Some(start),
+                Seq.empty,
+                merge,
+                captureCommittedChanges = true
+              )
+            }
+          }
+        intercept[SourceChangeLedger.SourceMoved] {
+          SourceChangeLedger.snapshot(spark, table, elsewhere, before.entry.version)
         }
-        StagingCatalog.ledger(spark, table) shouldBe Some(before)
+        StagingCatalog.ledger(spark, table) shouldBe Some(before.entry)
         StagingCatalog.collectFor(spark, "__probe__", Seq(table)) shouldBe empty
         val deltas =
-          SourceChangeLedger.publishWrite(spark, table, Some(before), Seq.empty, captureCommittedChanges = true)
+          SourceChangeLedger.publishWrite(spark, table, Some(before), Seq.empty, merge, captureCommittedChanges = true)
         deltas.map(_.opType).toSet shouldBe Set(StagingDelta.OpTypes.Delete, StagingDelta.OpTypes.Insert)
-        StagingCatalog.ledger(spark, table) shouldBe Some(before.copy(version = before.version + 2L))
+        StagingCatalog.ledger(spark, table) shouldBe Some(before.entry.copy(version = before.entry.version + 2L))
       }
       assertDependentsMatch("ledger_merge_interval")
     }
@@ -152,10 +162,44 @@ class SourceChangeLedgerSpec extends AnyFunSpec with BeforeAndAfterAll with Matc
       assertDependentsMatch("ledger_optimize")
     }
 
-    it("replaces dependents when the schema changes outside OpenIVM") {
+    it("records only the rows that change with a schema outside OpenIVM") {
       fixture("ledger_schema")
       spark.sql("ALTER TABLE ledger_schema ADD COLUMNS (extra INT)")
+      // A schema change alone changes no row; each dependent's fingerprint decides whether it reads the column.
+      captured("ledger_schema") shouldBe empty
+      assertDependentsMatch("ledger_schema")
+      spark.sql("ALTER TABLE ledger_schema ADD COLUMNS (more INT)")
+      uninterceptedWrite("INSERT INTO ledger_schema VALUES (4, 'c', 1, 2)")
+      captured("ledger_schema").map(_.opType) shouldBe Seq(StagingDelta.OpTypes.Insert)
+      assertDependentsMatch("ledger_schema")
+      spark.sql("ALTER TABLE ledger_schema ADD COLUMNS (last INT)")
+      uninterceptedWrite("UPDATE ledger_schema SET name = 'z' WHERE id = 3")
       captured("ledger_schema").map(_.opType) shouldBe Seq(StagingDelta.OpTypes.Overwrite)
+      assertDependentsMatch("ledger_schema")
+    }
+
+    it("recomputes dependents once a column they read is dropped and added again") {
+      spark.sql(
+        "CREATE TABLE ledger_readd (id INT, name STRING, note STRING) USING delta TBLPROPERTIES (" +
+          "'delta.columnMapping.mode' = 'name', 'delta.minReaderVersion' = '2', 'delta.minWriterVersion' = '5')"
+      )
+      spark.sql("INSERT INTO ledger_readd VALUES (1, 'a', 'x'), (2, 'b', 'y'), (3, 'a', 'z')")
+      spark.sql("CREATE MATERIALIZED VIEW ledger_readd_proj AS SELECT id, name FROM ledger_readd")
+      spark.sql(
+        "CREATE MATERIALIZED VIEW ledger_readd_agg AS SELECT name, count(*) AS n FROM ledger_readd GROUP BY name"
+      )
+      spark.sql("ALTER TABLE ledger_readd DROP COLUMN note")
+      spark.sql("ALTER TABLE ledger_readd ADD COLUMNS (note STRING)")
+      captured("ledger_readd") shouldBe empty
+      assertDependentsMatch("ledger_readd")
+      // Existing rows read NULL from a re-added column, whether or not rows are appended in the same interval.
+      Seq(None, Some("INSERT INTO ledger_readd VALUES (4, 'w', 'c')")).foreach { append =>
+        spark.sql("ALTER TABLE ledger_readd DROP COLUMN name")
+        spark.sql("ALTER TABLE ledger_readd ADD COLUMNS (name STRING)")
+        append.foreach(uninterceptedWrite)
+        captured("ledger_readd").map(_.opType) shouldBe Seq(StagingDelta.OpTypes.Overwrite)
+        assertDependentsMatch("ledger_readd")
+      }
     }
 
     it("recomputes existing dependents once when a table has no recorded position") {

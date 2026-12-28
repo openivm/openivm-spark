@@ -1,13 +1,24 @@
 package org.openivm.spark.common
 
+import org.apache.hadoop.conf.Configuration
+import org.apache.hadoop.fs.{LocalFileSystem, Path}
 import org.apache.spark.sql.{Row, SparkSession}
+import org.apache.spark.sql.delta.DeltaLog
 import org.apache.spark.sql.types.{LongType, MetadataBuilder, StructField, StructType}
 import org.scalatest.BeforeAndAfterAll
 import org.scalatest.funspec.AnyFunSpec
 import org.scalatest.matchers.should.Matchers
 
 import java.io.File
+import java.net.URI
 import java.util.UUID
+
+private[common] final class FactsViewFileSystem extends LocalFileSystem {
+  override def initialize(uri: URI, conf: Configuration): Unit = {
+    super.initialize(uri, conf)
+    setWorkingDirectory(new Path(conf.get("fs.facts.cwd")))
+  }
+}
 
 class WorkloadFactsRegistrySpec extends AnyFunSpec with BeforeAndAfterAll with Matchers {
   private var spark: SparkSession = _
@@ -90,6 +101,29 @@ class WorkloadFactsRegistrySpec extends AnyFunSpec with BeforeAndAfterAll with M
       facts.uniqueKeys should contain(UniqueKey(childTable, Seq("id")))
       facts.uniqueKeys should contain(UniqueKey(parentTable, Seq("id")))
       facts.deltaConstraints.map(c => c.table -> c.name) should contain(childTable -> "positive_child_id")
+    }
+
+    it("keeps a view's declared key without importing constraints from a same-named relative Delta path") {
+      val session = spark.newSession()
+      val view    = s"default.wf_view_$suffix"
+      val cwd     = new File(warehouseDir, "view-cwd")
+      val path    = new File(cwd, view).toURI
+      session.conf.set("fs.file.impl.disable.cache", "true")
+      session.conf.set("fs.file.impl", classOf[FactsViewFileSystem].getName)
+      session.conf.set("fs.facts.cwd", cwd.toURI.toString)
+      try {
+        session.sql(s"""CREATE TABLE delta.`$path` (id INT, other INT) USING DELTA
+                       |TBLPROPERTIES ('spark.openivm.unique_key.extra'='other',
+                       |               'spark.openivm.fk.other'='unrelated.id')""".stripMargin)
+        session.sql(s"CREATE VIEW $view TBLPROPERTIES ('spark.openivm.pk'='id') AS SELECT 1 id, 2 other")
+        DeltaLog.forTable(session, new Path(view)).dataPath shouldBe new Path(path)
+
+        WorkloadFactsRegistry.forRefresh().discover(session, Seq(view)) shouldBe
+          WorkloadConstraintFacts(uniqueKeys = Seq(UniqueKey(view, Seq("id"))))
+      } finally {
+        try session.sql(s"DROP VIEW IF EXISTS $view")
+        finally deleteDir(cwd)
+      }
     }
 
     it("recognizes Delta generated-column schema metadata when present") {

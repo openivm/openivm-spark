@@ -90,14 +90,14 @@ class DeltaPriorReadSpec extends IvmParitySpecBase("delta-prior-read") with CdfM
 
   private def first(driver: String, lookup: String): String = s"""WITH cutoff AS (SELECT current_timestamp() ts),
     |events AS (SELECT e.* FROM $driver e CROSS JOIN cutoff WHERE e.occurred <= cutoff.ts),
-    |states AS (SELECT *,lead(n) OVER (PARTITION BY resource ORDER BY n) AS following FROM events)
+    |states AS (SELECT *,lead(n) OVER (PARTITION BY resource ORDER BY n, struct(*)) AS following FROM events)
     |SELECT coalesce(resource,'-') k, n, following, o.tag FROM states s
-    |LEFT JOIN (SELECT id,first(tag) tag FROM $lookup GROUP BY id) o ON s.owner=o.id""".stripMargin
+    |LEFT JOIN (SELECT id,max(tag) tag FROM $lookup GROUP BY id) o ON s.owner=o.id""".stripMargin
 
   private def ranked(driver: String, lookup: String, extra: String = ""): String = {
     val code = if (extra.isEmpty) "" else ",c.code"
-    s"""WITH ranked AS (SELECT *,row_number() OVER (PARTITION BY resource ORDER BY n) AS pos FROM $driver),
-       |names AS (SELECT *,row_number() OVER (PARTITION BY length(tag) ORDER BY id) AS rn FROM $lookup)
+    s"""WITH ranked AS (SELECT *,row_number() OVER (PARTITION BY resource ORDER BY n, struct(*)) AS pos FROM $driver),
+       |names AS (SELECT *,row_number() OVER (PARTITION BY length(tag) ORDER BY id, struct(*)) AS rn FROM $lookup)
        |SELECT d.resource,d.pos,o.tag$code,current_timestamp() AS checked FROM ranked d
        |LEFT JOIN (SELECT id,tag FROM names WHERE rn=1) o ON d.owner=o.id $extra""".stripMargin
   }
@@ -156,9 +156,11 @@ class DeltaPriorReadSpec extends IvmParitySpecBase("delta-prior-read") with CdfM
       create("prv_mv", first(driver, "prv_side"), "prv_side", "cdf", "clocked_window_partition")
       compact("prv_side")
       table.update().allFiles.collect().map(_.path) should not contain file.path
+      sql("DELETE FROM prv_side WHERE pos=6")
+      val live = table.update().allFiles.collect().find(_.deletionVector != null).get
       sql("INSERT INTO prv_driver VALUES ('r',3,TIMESTAMP '2024-01-03','y')")
-      requiresFile("prv_mv", vector)
-      refreshMv("prv_mv")
+      requiresFile("prv_mv", live.deletionVector.absolutePath(table.dataPath).toString)
+      without(vector)(refreshMv("prv_mv"))
       check("prv_mv")
     }
   }
@@ -187,7 +189,7 @@ class DeltaPriorReadSpec extends IvmParitySpecBase("delta-prior-read") with CdfM
     |bounds AS ($bounds), days AS (SELECT explode(sequence(first_day,7)) AS d FROM bounds),
     |totals AS (SELECT k,d,sum(v) amount FROM entries GROUP BY k,d)
     |SELECT t.k,c.d,sum(coalesce(a.amount,0)) OVER (
-    |PARTITION BY t.k ORDER BY c.d ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS n,
+    |PARTITION BY t.k ORDER BY c.d, a.amount ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS n,
     |current_timestamp() AS refreshed FROM tags t CROSS JOIN days c
     |LEFT JOIN totals a ON t.k=a.k AND c.d=a.d""".stripMargin
 
@@ -204,6 +206,21 @@ class DeltaPriorReadSpec extends IvmParitySpecBase("delta-prior-read") with CdfM
     sql("INSERT INTO prb_blue VALUES (6,1,'z')")
     without(old)(refreshMv("prb_mv"))
     check("prb_mv")
+  }
+
+  it("uses complete grid coverage even when one side has no new version") {
+    sql("CREATE TABLE prg_both(d INT,v INT,tag STRING) USING DELTA")
+    sql("CREATE TABLE prg_blue(d INT,v INT,tag STRING) USING DELTA")
+    sql("INSERT INTO prg_both VALUES (4,1,'red')")
+    sql("INSERT INTO prg_both VALUES (4,1,'blue')")
+    sql("INSERT INTO prg_blue VALUES (5,1,'blue')")
+    val q = grid("prg_both", "prg_blue", "SELECT cast(sum(v) AS INT) AS first_day FROM entries")
+      .replace("'red' k,d,v,tag", "tag k,d,v,tag")
+    create("prg_mv", q, "prg_both", "log", "calendar_grid_repair")
+    val old = compact("prg_both")
+    sql("INSERT INTO prg_both VALUES (6,1,'red'),(6,1,'blue')")
+    without(old)(refreshMv("prg_mv"))
+    check("prg_mv")
   }
 
   private def dates(table: String, code: String = "", lookup: String = ""): String =
@@ -247,10 +264,8 @@ class DeltaPriorReadSpec extends IvmParitySpecBase("delta-prior-read") with CdfM
     }
     txn.commit(prev.map(_.removeWithTimestamp(dataChange = false)) ++ next, DeltaOperations.Optimize(Nil))
     sql(s"DELETE FROM $src WHERE tag='A'")
-    if (spark.version.startsWith("4.")) {
-      requiresFile(mv, prev.head.path)
-      refreshMv(mv)
-    } else without(prev.head.path)(refreshMv(mv))
+    if (spark.version.startsWith("4.")) requiresFile(mv, table.update().allFiles.collect().head.path)
+    without(prev.head.path)(refreshMv(mv))
     check(mv)
   }
 

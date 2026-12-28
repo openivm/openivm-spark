@@ -6,6 +6,8 @@ import org.openivm.spark.common.rocksdb.{
   OpenIvmRocksDBBatchOps,
   OpenIvmRocksDBRegistry,
   OpenIvmStateBarrier,
+  OpenIvmStateLockedException,
+  OpenIvmStateSync,
   RocksDBCodec
 }
 
@@ -21,15 +23,19 @@ import scala.collection.mutable
  * @param opType      operation type. See [[StagingDelta.OpTypes]] for the
  *                    formal set + multiplicity-handling contract.
  * @param stagingPath path of the Delta table holding the staged rows
- * @param txnTs       wall-clock timestamp of the originating DML transaction
+ * @param txnTs       publication stamp: the originating transaction's wall clock, raised above every
+ *                    stamp the base table assigned before (see [[StagingCatalog.record]])
  * @param consumedBy  MV names that have already applied this delta (idempotency guard)
+ * @param producerRefreshId refresh of an upstream materialized view that staged this delta; absent
+ *                    for source DML and for stages recorded before producers were stored
  */
 final case class StagingDelta(
     baseTable: String,
     opType: String,
     stagingPath: String,
     txnTs: Timestamp,
-    consumedBy: Seq[String]
+    consumedBy: Seq[String],
+    producerRefreshId: Option[String] = None
 )
 
 /** Formal set of supported `opType` values + their multiplicity-handling
@@ -94,21 +100,45 @@ object StagingCatalog {
   private val LedgerCf                 = "ledger"
   private val GcCf                     = "gc"
   private val LedgerKey                = RocksDBCodec.utf8("source")
+  private val StampFloorKey            = RocksDBCodec.utf8("stamp")
   private val CompletedRefreshKey      = RocksDBCodec.utf8("_ivm_completed_refresh_witness")
   val CompletedRefreshTokenKey: String = "_ivm_completed_refresh_token"
 
+  /** Catalog property recording the witness a view's CREATE published, as `<data version>:<token>`. */
+  val CreatedRefreshKey: String = "_ivm_created_refresh"
+
   final case class CompletedRefreshWitness(token: String, dataVersion: Long, tableId: String)
 
+  def createdRefresh(token: String, dataVersion: Long): String = s"$dataVersion:$token"
+
+  /** The witness `meta`'s CREATE published, while its catalog row is still that publication.
+    *
+    * Every refresh replaces the row's token, so a row that still carries its CREATE's token and data
+    * version proves no refresh of this generation committed. Any stored witness with another token then
+    * predates the CREATE: a dropped generation's, or none if the CREATE stopped before writing it.
+    */
+  def createdWitness(meta: MvMetadata): Option[CompletedRefreshWitness] =
+    for {
+      token   <- meta.properties.get(CompletedRefreshTokenKey)
+      tableId <- meta.properties.get(MvMetadata.TargetDeltaTableIdKey) if tableId.nonEmpty
+      if meta.properties.get(CreatedRefreshKey).contains(createdRefresh(token, meta.lastVersion))
+    } yield CompletedRefreshWitness(token, meta.lastVersion, tableId)
+
   def completedRefreshWitness(spark: SparkSession, viewName: String): Option[CompletedRefreshWitness] =
-    openTrackedMvDb(spark, viewName).flatMap(_.get(MetaCf, CompletedRefreshKey)).map { value =>
-      val parts = RocksDBCodec.splitComposite(value, 3)
-      require(parts.length == 3, s"Invalid completed refresh witness for $viewName")
-      val token = RocksDBCodec.fromUtf8(parts.head)
-      require(token.nonEmpty, s"Empty completed refresh witness for $viewName")
-      val tableId = RocksDBCodec.fromUtf8(parts(2))
-      require(tableId.nonEmpty, s"Empty completed refresh table identity for $viewName")
-      CompletedRefreshWitness(token, RocksDBCodec.decodeLongBE(parts(1)), tableId)
-    }
+    OpenIvmRocksDBRegistry
+      .read(spark, OpenIvmStatePaths.perMvDbPath(spark, viewName), Set(MetaCf), Some("completed-refresh-witness"))(
+        _.get(MetaCf, CompletedRefreshKey)
+      )
+      .flatten
+      .map { value =>
+        val parts = RocksDBCodec.splitComposite(value, 3)
+        require(parts.length == 3, s"Invalid completed refresh witness for $viewName")
+        val token = RocksDBCodec.fromUtf8(parts.head)
+        require(token.nonEmpty, s"Empty completed refresh witness for $viewName")
+        val tableId = RocksDBCodec.fromUtf8(parts(2))
+        require(tableId.nonEmpty, s"Empty completed refresh table identity for $viewName")
+        CompletedRefreshWitness(token, RocksDBCodec.decodeLongBE(parts(1)), tableId)
+      }
 
   def recordCompletedRefresh(
       spark: SparkSession,
@@ -130,6 +160,60 @@ object StagingCatalog {
     db.withBatch(batch => OpenIvmRocksDBBatchOps.put(db, batch, MetaCf, CompletedRefreshKey, value))
   }
 
+  /** Delete a dropped view's witness, so no later generation of the name reads it. */
+  def retireCompletedRefresh(spark: SparkSession, viewName: String): Unit =
+    openTrackedMvDb(spark, viewName).foreach { db =>
+      if (db.get(MetaCf, CompletedRefreshKey).nonEmpty)
+        db.withBatch(batch => OpenIvmRocksDBBatchOps.delete(db, batch, MetaCf, CompletedRefreshKey))
+    }
+
+  /** The staging locations `viewName` has consumed, sorted, or `None` when the view has no state. */
+  def consumedStagingPaths(spark: SparkSession, viewName: String): Option[Seq[String]] =
+    readConsumed(spark, OpenIvmStatePaths.perMvDbPath(spark, viewName)).map(_.toVector.sorted)
+
+  /** The staging locations the view with state at `dbPath` consumed, read without taking or keeping its store, or
+    * `None` when it has no state.
+    */
+  private def readConsumed(
+      spark: SparkSession,
+      dbPath: String,
+      patienceMs: Option[Long] = None
+  ): Option[Set[String]] =
+    OpenIvmRocksDBRegistry.read(spark, dbPath, Set(ConsumedCf), Some("consumed"), patienceMs)(
+      _.scan(ConsumedCf, Array.emptyByteArray).map { case (key, _) => RocksDBCodec.fromUtf8(key) }.toSet
+    )
+
+  /** [[readConsumed]] for pruning, which keeps every record of a reader whose commit it cannot read in time. */
+  private def consumedOrNothing(spark: SparkSession, viewName: String): Set[String] =
+    try
+      readConsumed(
+        spark,
+        OpenIvmStatePaths.perMvDbPath(spark, viewName),
+        Some(OpenIvmRocksDBRegistry.HousekeepingPatienceMs)
+      ).getOrElse(Set.empty)
+    catch { case _: OpenIvmStateLockedException => Set.empty }
+
+  /** Every staging location any view consumed. */
+  private def consumedByAnyView(spark: SparkSession): Set[String] =
+    OpenIvmStatePaths.existingMvDbPaths(spark).flatMap(readConsumed(spark, _)).flatten.toSet
+
+  /** Staging records of the base-table store at `dbPath`, read without taking or keeping it. */
+  private def stagingRecords(spark: SparkSession, dbPath: String): Vector[(Array[Byte], Array[Byte])] =
+    OpenIvmRocksDBRegistry
+      .read(spark, dbPath, Set(StagingCf), Some("staging-records"))(_.scan(StagingCf, Array.emptyByteArray))
+      .getOrElse(Vector.empty)
+
+  private def stagingLocations(spark: SparkSession, dbPath: String): Set[String] =
+    stagingRecords(spark, dbPath).map { case (key, _) => decodeStagingKey(key)._2 }.toSet
+
+  /** Tombstoned staging locations of the base-table store at `dbPath`, read without taking or keeping it. */
+  private def tombstones(spark: SparkSession, dbPath: String): Set[String] =
+    OpenIvmRocksDBRegistry
+      .read(spark, dbPath, Set(GcCf), Some("gc-tombstones"))(
+        _.scan(GcCf, Array.emptyByteArray).map { case (key, _) => RocksDBCodec.fromUtf8(key) }.toSet
+      )
+      .getOrElse(Set.empty)
+
   private def baseTableDbPath(spark: SparkSession, baseTable: String): String =
     OpenIvmStatePaths.baseTableDbPath(spark, baseTable)
 
@@ -137,6 +221,8 @@ object StagingCatalog {
     OpenIvmRocksDBRegistry.getOrOpen(spark, baseTableDbPath(spark, baseTable), BaseDbColumnFamilies)
 
   private def openTrackedMvDb(spark: SparkSession, viewName: String): Option[OpenIvmRocksDB] = {
+    // A fresh driver's synced state is absent until restored, so restore before testing that the store exists.
+    OpenIvmStateSync.maybeRestore(spark)
     val path = OpenIvmStatePaths.perMvDbPath(spark, viewName)
     if (OpenIvmStatePaths.isExistingDb(path)) {
       Some(OpenIvmRocksDBRegistry.getOrOpen(spark, path, MvDbColumnFamilies))
@@ -175,12 +261,7 @@ object StagingCatalog {
     }
 
   private def stagingPathStillTracked(spark: SparkSession, stagingPath: String): Boolean =
-    OpenIvmStatePaths.existingBaseTableDbPaths(spark).exists { dbPath =>
-      val baseDb = OpenIvmRocksDBRegistry.getOrOpen(spark, dbPath, BaseDbColumnFamilies)
-      baseDb.prefixScan(StagingCf, Array.emptyByteArray).exists { case (key, _) =>
-        decodeStagingKey(key)._2 == stagingPath
-      }
-    }
+    OpenIvmStatePaths.existingBaseTableDbPaths(spark).exists(stagingLocations(spark, _).contains(stagingPath))
 
   def ensureTables(spark: SparkSession): Unit = {
     Files.createDirectories(OpenIvmStatePaths.tablesRoot(spark))
@@ -194,15 +275,99 @@ object StagingCatalog {
       Seq(RocksDBCodec.encodeLongBE(delta.txnTs.getTime), RocksDBCodec.utf8(delta.stagingPath))
     )
 
+  // The producer follows the op type, which readers of the op type alone keep reading.
   private def stagingValue(delta: StagingDelta): Array[Byte] =
-    RocksDBCodec.compositeKey(Seq(RocksDBCodec.utf8(delta.opType)))
+    RocksDBCodec.compositeKey(RocksDBCodec.utf8(delta.opType) +: delta.producerRefreshId.toSeq.map(RocksDBCodec.utf8))
 
-  def record(spark: SparkSession, delta: StagingDelta): Unit = {
-    val baseDb = openBaseTableDb(spark, delta.baseTable)
-    baseDb.withBatch { batch =>
-      OpenIvmRocksDBBatchOps.put(baseDb, batch, StagingCf, stagingKey(delta), stagingValue(delta))
+  private def decodeProducer(value: Array[Byte]): Option[String] =
+    RocksDBCodec.splitComposite(value, 2).lift(1).map(RocksDBCodec.fromUtf8).filter(_.nonEmpty)
+
+  private val stampLocks = new java.util.concurrent.ConcurrentHashMap[String, AnyRef]()
+
+  // Writers reach a table's database by name, pruning also by path; both take one lock.
+  private def stampLock(dbPath: String): AnyRef =
+    stampLocks.computeIfAbsent(Paths.get(dbPath).toAbsolutePath.normalize.toString, _ => new Object)
+
+  /** Highest stamp the table has assigned. A database written before the floor was persisted
+    * starts from its newest record and from the exact cuts of its RocksDB-catalog readers, which
+    * may outlive the records that defined them. The Delta catalog never prunes a record by a cut.
+    * Hold the table's stamp lock.
+    */
+  private def stampFloor(spark: SparkSession, baseTable: Option[String], baseDb: OpenIvmRocksDB): Long =
+    baseDb.get(LedgerCf, StampFloorKey).map(RocksDBCodec.decodeLongBE).getOrElse {
+      val newest = baseDb.prefixScan(StagingCf, Array.emptyByteArray).foldLeft(Long.MinValue) { case (max, (key, _)) =>
+        math.max(max, decodeStagingKey(key)._1)
+      }
+      val cuts = baseTable match {
+        case Some(table) if !FeatureGate.deltaCatalogEnabled(spark) => RocksDbMvCatalogBackend.exactCuts(spark, table)
+        case _                                                      => Nil
+      }
+      (newest +: cuts).max
+    }
+
+  /** Delete the staging `keys` of one table and persist its floor in the same write, so the next
+    * stamp still passes every deleted one.
+    */
+  private def deleteStamped(
+      spark: SparkSession,
+      dbPath: String,
+      baseTable: Option[String],
+      baseDb: OpenIvmRocksDB,
+      keys: Seq[Array[Byte]]
+  )(also: org.rocksdb.WriteBatch => Unit): Unit =
+    stampLock(dbPath).synchronized {
+      val floor = stampFloor(spark, baseTable, baseDb)
+      baseDb.withBatch { batch =>
+        OpenIvmRocksDBBatchOps.put(baseDb, batch, LedgerCf, StampFloorKey, RocksDBCodec.encodeLongBE(floor))
+        keys.foreach(key => OpenIvmRocksDBBatchOps.delete(baseDb, batch, StagingCf, key))
+        also(batch)
+      }
+    }
+
+  // The shard directory spells the table name unless the name was too long for it.
+  private def baseTableOf(dbPath: String): Option[String] =
+    Option(Paths.get(dbPath).getParent).map(_.getFileName.toString).flatMap { segment =>
+      scala.util
+        .Try(RocksDBCodec.fromUtf8(java.util.Base64.getUrlDecoder.decode(segment)))
+        .toOption
+        .filter(RocksDBCodec.safePathSegment(_) == segment)
+    }
+
+  /** Write `deltas` for `baseTable`, stamped above every stamp it assigned before, in order.
+    *
+    * A CREATE cut is the newest stamp of a source and every later REFRESH skips records at or
+    * below it, so a stamp must never go back: a wall clock that stepped back would otherwise
+    * hide the change from every view created after the newer record. Each record keeps its wall
+    * clock unless that has not passed the floor, and the floor is persisted in the same write.
+    *
+    * @param also further writes committed with the records
+    * @return the records as stored
+    */
+  private def writeStamped(spark: SparkSession, baseTable: String, deltas: Seq[StagingDelta])(
+      also: (OpenIvmRocksDB, org.rocksdb.WriteBatch) => Unit
+  ): Seq[StagingDelta] = {
+    val baseDb = openBaseTableDb(spark, baseTable)
+    stampLock(baseTableDbPath(spark, baseTable)).synchronized {
+      var floor = if (deltas.isEmpty) 0L else stampFloor(spark, Some(baseTable), baseDb)
+      val stamped = deltas.map { delta =>
+        floor = math.max(delta.txnTs.getTime, Math.addExact(floor, 1L))
+        delta.copy(txnTs = new Timestamp(floor))
+      }
+      baseDb.withBatch { batch =>
+        stamped.foreach { delta =>
+          OpenIvmRocksDBBatchOps.put(baseDb, batch, StagingCf, stagingKey(delta), stagingValue(delta))
+        }
+        if (stamped.nonEmpty)
+          OpenIvmRocksDBBatchOps.put(baseDb, batch, LedgerCf, StampFloorKey, RocksDBCodec.encodeLongBE(floor))
+        also(baseDb, batch)
+      }
+      stamped
     }
   }
+
+  /** Record one staging delta; see [[writeStamped]] for the stamp it is stored with. */
+  def record(spark: SparkSession, delta: StagingDelta): StagingDelta =
+    writeStamped(spark, delta.baseTable, Seq(delta))((_, _) => ()).head
 
   /** Ledger position of `baseTable`, if one was ever published. */
   def ledger(spark: SparkSession, baseTable: String): Option[SourceLedgerEntry] = {
@@ -228,59 +393,128 @@ object StagingCatalog {
     * @param baseTable qualified name of the changed base table
     * @param deltas    records for every change after the previous ledger position
     * @param ledger    committed position the records bring the table to
+    * @return the records as stored, with their stamps
     */
-  def publish(spark: SparkSession, baseTable: String, deltas: Seq[StagingDelta], ledger: SourceLedgerEntry): Unit = {
-    val baseDb = openBaseTableDb(spark, baseTable)
+  def publish(
+      spark: SparkSession,
+      baseTable: String,
+      deltas: Seq[StagingDelta],
+      ledger: SourceLedgerEntry
+  ): Seq[StagingDelta] = {
     val value =
       RocksDBCodec.compositeKey(Seq(RocksDBCodec.utf8(ledger.tableId), RocksDBCodec.encodeLongBE(ledger.version)))
-    baseDb.withBatch { batch =>
-      deltas.foreach { delta =>
-        OpenIvmRocksDBBatchOps.put(baseDb, batch, StagingCf, stagingKey(delta), stagingValue(delta))
-      }
+    writeStamped(spark, baseTable, deltas) { (baseDb, batch) =>
       OpenIvmRocksDBBatchOps.put(baseDb, batch, LedgerCf, LedgerKey, value)
     }
   }
 
+  /** Unconsumed records of `sources` stamped after each source's exact cut, ordered by stamp. */
   def collectFor(
       spark: SparkSession,
       viewName: String,
       sources: Seq[String],
       watermarks: Map[String, Timestamp] = Map.empty
+  ): Seq[StagingDelta] =
+    collect(spark, viewName, sources, watermarks.map { case (source, cut) => source -> ChangeWatermark.TxnTs(cut) })
+
+  /** [[collectFor]] with the cuts persisted for `viewName`, including legacy local-time cuts, which
+    * are proved against the records or refused; see [[legacyCut]].
+    */
+  def collectForView(
+      spark: SparkSession,
+      viewName: String,
+      sources: Seq[String],
+      cuts: Map[String, ChangeWatermark]
+  ): Seq[StagingDelta] =
+    collect(
+      spark,
+      viewName,
+      sources,
+      cuts.collect { case (source, cut: ChangeWatermark.TransactionTime) =>
+        source -> cut
+      }
+    )
+
+  private def collect(
+      spark: SparkSession,
+      viewName: String,
+      sources: Seq[String],
+      cuts: Map[String, ChangeWatermark.TransactionTime]
   ): Seq[StagingDelta] = {
     if (sources.isEmpty) return Seq.empty
 
-    val maybeMvDb = openTrackedMvDb(spark, viewName)
+    // The view's own refresh already holds its store; a recovery that inspects another view only reads it.
+    val consumed = readConsumed(spark, OpenIvmStatePaths.perMvDbPath(spark, viewName))
     val deltas = sources.distinct.iterator.flatMap { source =>
       val dbPath = baseTableDbPath(spark, source)
       if (!Files.exists(Paths.get(dbPath))) {
         Iterator.empty
       } else {
         val baseDb = openBaseTableDb(spark, source)
-        baseDb.prefixScan(StagingCf, Array.emptyByteArray).flatMap { case (key, value) =>
-          val (txnTsMillis, stagingPath) = decodeStagingKey(key)
-          val watermarkPassed            = watermarks.get(source).forall(wm => txnTsMillis > wm.getTime)
-          val alreadyConsumed            = maybeMvDb.exists(_.get(ConsumedCf, RocksDBCodec.utf8(stagingPath)).isDefined)
-          if (watermarkPassed && !alreadyConsumed) {
-            Iterator.single(
-              StagingDelta(
-                baseTable = source,
-                opType = decodeOpType(value),
-                stagingPath = stagingPath,
-                txnTs = new Timestamp(txnTsMillis),
-                // The RocksDB layout tracks consumption per MV, not per staging row. Verified
-                // callers only consult `collectFor` for presence/path/op/timestamp, so the
-                // informational `consumedBy` field stays empty on read-back.
-                consumedBy = Seq.empty
-              )
-            )
-          } else {
-            Iterator.empty
+        val records = baseDb
+          .prefixScan(StagingCf, Array.emptyByteArray)
+          .map { case (key, value) =>
+            val (txnTsMillis, stagingPath) = decodeStagingKey(key)
+            val alreadyConsumed            = consumed.exists(_.contains(stagingPath))
+            (txnTsMillis, stagingPath, alreadyConsumed, decodeOpType(value), decodeProducer(value))
           }
+          .toVector
+        val cut = cuts.get(source).map {
+          case ChangeWatermark.TxnTs(exact) => exact.getTime
+          case legacy: ChangeWatermark.LegacyTxnTs =>
+            legacyCut(viewName, source, legacy, records.map(r => r._1 -> r._3))
+        }
+        records.iterator.collect {
+          case (txnTsMillis, stagingPath, false, opType, producer) if cut.forall(txnTsMillis > _) =>
+            StagingDelta(
+              baseTable = source,
+              opType = opType,
+              stagingPath = stagingPath,
+              txnTs = new Timestamp(txnTsMillis),
+              // The RocksDB layout tracks consumption per MV, not per staging row. Verified
+              // callers only consult `collectFor` for presence/path/op/timestamp, so the
+              // informational `consumedBy` field stays empty on read-back.
+              consumedBy = Seq.empty,
+              producerRefreshId = producer
+            )
         }
       }
     }.toVector
 
     deltas.sortBy(_.txnTs.getTime)
+  }
+
+  /** The instant a legacy cut stands for, given `records` as (stamp, consumed by the reader).
+    *
+    * The text spells a stamp in the writer's unrecorded zone, so the instant lies within a day of
+    * the text read as UTC, and the reader selects its unconsumed records after that instant. If no
+    * unconsumed record lies within that day, every reading selects the same records. Otherwise the
+    * stamp must be the one record a region zone renders as the text, a record the reader has not
+    * consumed, with nothing consumed at or below it: the stamp the cut was taken from, which
+    * pruning keeps while the reader has not consumed it. Anything else would guess the zone. A
+    * recompute never asks: it collects every record it has not consumed.
+    */
+  private def legacyCut(
+      viewName: String,
+      source: String,
+      legacy: ChangeWatermark.LegacyTxnTs,
+      records: Seq[(Long, Boolean)]
+  ): Long = {
+    val (earliest, latest) = legacy.window
+    val within             = records.filter { case (stamp, _) => stamp >= earliest && stamp <= latest }
+    if (within.forall { case (_, consumed) => consumed }) latest
+    else
+      within.filter { case (stamp, _) => legacy.couldDenote(stamp) } match {
+        case Seq((cut, false)) if !records.exists { case (stamp, consumed) => consumed && stamp <= cut } => cut
+        case _ =>
+          throw new IllegalStateException(
+            s"Cannot read the CREATE cut '${legacy.encode}' of materialized view $viewName on $source: an " +
+              "earlier release wrote it as a local time without a time zone, and the staged changes do not " +
+              s"prove which instant it denotes. Rebuild it with ALTER MATERIALIZED VIEW $viewName SET REFRESH " +
+              "POLICY FULL followed by SET REFRESH POLICY with its policy, or DROP and CREATE it, to reload it " +
+              "with an exact cut"
+          )
+      }
   }
 
   def currentWatermarks(spark: SparkSession, sources: Seq[String]): Map[String, Timestamp] = {
@@ -303,15 +537,20 @@ object StagingCatalog {
     }.toMap
   }
 
+  private[common] def markConsumedInBatch(
+      mvDb: OpenIvmRocksDB,
+      batch: org.rocksdb.WriteBatch,
+      paths: Seq[String]
+  ): Unit =
+    paths.distinct.foreach { path =>
+      OpenIvmRocksDBBatchOps.put(mvDb, batch, ConsumedCf, RocksDBCodec.utf8(path), Array.emptyByteArray)
+    }
+
   def markConsumed(spark: SparkSession, viewName: String, paths: Seq[String]): Unit = {
     if (paths.isEmpty) return
 
     def writeConsumed(mvDb: OpenIvmRocksDB): Unit =
-      mvDb.withBatch { batch =>
-        paths.distinct.foreach { path =>
-          OpenIvmRocksDBBatchOps.put(mvDb, batch, ConsumedCf, RocksDBCodec.utf8(path), Array.emptyByteArray)
-        }
-      }
+      mvDb.withBatch(batch => markConsumedInBatch(mvDb, batch, paths))
 
     if (FeatureGate.deltaCatalogEnabled(spark))
       consumptionLifecycleLock(spark, viewName).synchronized {
@@ -339,36 +578,90 @@ object StagingCatalog {
         mvDb.withBatch(batch => keys.foreach(key => OpenIvmRocksDBBatchOps.delete(mvDb, batch, ConsumedCf, key)))
     }
 
-  def pruneFullyConsumed(spark: SparkSession, viewsByTable: Map[String, Seq[String]]): Unit = {
-    if (viewsByTable.isEmpty) return
-    OpenIvmStateBarrier.withMutation(spark) {
-      pruneFullyConsumedUnderBarrier(spark, viewsByTable)
-    }
+  private[spark] def pruneAfterRefresh(
+      spark: SparkSession,
+      viewName: String,
+      views: Seq[MvMetadata],
+      pruneOwnDelta: Boolean
+  ): Unit = OpenIvmStateBarrier.withMutation(spark) {
+    import RocksDbMvCatalogBackend.{currentReaders, serializeName}
+
+    val rocks = !FeatureGate.deltaCatalogEnabled(spark)
+    val readers =
+      views.filterNot(m => m.refreshPolicy == RefreshPolicy.Full || m.properties.contains(DeltaSourcePolicy.Property))
+    val byTable = readers
+      .flatMap(m => m.sourceTables.map(t => t -> serializeName(m.name)))
+      .groupBy(_._1)
+      .map { case (t, pairs) => t -> pairs.map(_._2) }
+    // Only RocksDB publishes reverse edges before registration. The Delta catalog still requires receipts.
+    val baselines =
+      if (!rocks) Map.empty[(String, String), ChangeWatermark.TxnTs]
+      else
+        readers.iterator.flatMap { view =>
+          view.changeWatermarks.iterator.collect { case (source, cut: ChangeWatermark.TxnTs) =>
+            (serializeName(view.name), source) -> cut
+          }
+        }.toMap
+    val consumedSets = mutable.HashMap.empty[String, Set[String]]
+    def consumed(reader: String, stagingPath: String): Boolean =
+      consumedSets.getOrElseUpdate(reader, consumedOrNothing(spark, reader)).contains(stagingPath)
+    // The listing is not atomic: a reader can be created, redefined or switch policy during it. A
+    // reader registering after the scan captures a cut covering every stage the scan found.
+    def confirm(source: String, candidates: List[Candidate]): List[Candidate] =
+      if (!rocks || candidates.isEmpty) candidates
+      else
+        currentReaders(spark, source).fold(List.empty[Candidate]) { fresh =>
+          candidates.filter { case (_, stagingPath, txnTsMillis) =>
+            fresh.forall { case (reader, cut) =>
+              cut.exists(_.timestamp.getTime >= txnTsMillis) || consumed(reader, stagingPath)
+            }
+          }
+        }
+    pruneFullyConsumedUnderBarrier(spark, byTable, baselines, confirm)
+    val sources = byTable.collect { case (source, names) if names.contains(viewName) => source }.toSeq
+    forgetConsumedUnderBarrier(spark, viewName, sources)
+    if (pruneOwnDelta && !byTable.contains(viewName))
+      pruneUnconsumed(spark, viewName, confirm)
   }
 
-  private def pruneFullyConsumedUnderBarrier(spark: SparkSession, viewsByTable: Map[String, Seq[String]]): Unit = {
-    val mvDbCache = mutable.HashMap.empty[String, Option[OpenIvmRocksDB]]
+  private type Candidate = (Array[Byte], String, Long)
 
-    def trackedMvDb(viewName: String): Option[OpenIvmRocksDB] =
-      mvDbCache.getOrElseUpdate(viewName, openTrackedMvDb(spark, viewName))
+  def pruneFullyConsumed(spark: SparkSession, viewsByTable: Map[String, Seq[String]]): Unit =
+    if (viewsByTable.nonEmpty) OpenIvmStateBarrier.withMutation(spark) {
+      pruneFullyConsumedUnderBarrier(spark, viewsByTable, Map.empty, (_, candidates) => candidates)
+    }
+
+  private def pruneFullyConsumedUnderBarrier(
+      spark: SparkSession,
+      viewsByTable: Map[String, Seq[String]],
+      baselines: Map[(String, String), ChangeWatermark.TxnTs],
+      confirm: (String, List[Candidate]) => List[Candidate]
+  ): Unit = {
+    val consumedSets = mutable.HashMap.empty[String, Set[String]]
+
+    def consumedBy(viewName: String, stagingPath: String): Boolean =
+      consumedSets.getOrElseUpdate(viewName, consumedOrNothing(spark, viewName)).contains(stagingPath)
 
     viewsByTable.foreach { case (baseTable, rawMvs) =>
       val mvs    = rawMvs.distinct
       val dbPath = baseTableDbPath(spark, baseTable)
-      if (mvs.nonEmpty && Files.exists(Paths.get(dbPath))) {
+      // Pruning is housekeeping: a source store this JVM does not hold is left to the application that holds it.
+      if (mvs.nonEmpty && Files.exists(Paths.get(dbPath)) && OpenIvmRocksDBRegistry.holds(spark, dbPath)) {
         val baseDb = openBaseTableDb(spark, baseTable)
         val toDelete = baseDb
           .prefixScan(StagingCf, Array.emptyByteArray)
           .flatMap { case (key, _) =>
-            val (_, stagingPath) = decodeStagingKey(key)
+            val (txnTsMillis, stagingPath) = decodeStagingKey(key)
             val consumedByAll = mvs.forall { mvName =>
-              trackedMvDb(mvName).exists(_.get(ConsumedCf, RocksDBCodec.utf8(stagingPath)).isDefined)
+              // collectFor never returns a stage already included in this consumer's initial load.
+              baselines.get(mvName -> baseTable).exists(_.timestamp.getTime >= txnTsMillis) ||
+              consumedBy(mvName, stagingPath)
             }
-            if (consumedByAll) Iterator.single(key.clone() -> stagingPath) else Iterator.empty
+            if (consumedByAll) Iterator.single((key.clone(), stagingPath, txnTsMillis)) else Iterator.empty
           }
           .toList
 
-        deleteRecords(spark, baseDb, toDelete)
+        deleteRecords(spark, baseTable, baseDb, confirm(baseTable, toDelete).map { case (key, path, _) => key -> path })
       }
     }
   }
@@ -380,29 +673,49 @@ object StagingCatalog {
     * @param spark     active session
     * @param baseTable staging key without dependents
     */
-  def pruneUnconsumed(spark: SparkSession, baseTable: String): Unit = {
+  def pruneUnconsumed(spark: SparkSession, baseTable: String): Unit =
+    pruneUnconsumed(spark, baseTable, (_, candidates) => candidates)
+
+  private def pruneUnconsumed(
+      spark: SparkSession,
+      baseTable: String,
+      confirm: (String, List[Candidate]) => List[Candidate]
+  ): Unit = {
     val dbPath = baseTableDbPath(spark, baseTable)
     if (OpenIvmStatePaths.isExistingDb(dbPath)) {
       val baseDb = openBaseTableDb(spark, baseTable)
-      deleteRecords(
-        spark,
-        baseDb,
-        baseDb
-          .prefixScan(StagingCf, Array.emptyByteArray)
-          .map { case (key, _) => key.clone() -> decodeStagingKey(key)._2 }
-          .toList
-      )
+      val toDelete = baseDb
+        .prefixScan(StagingCf, Array.emptyByteArray)
+        .map { case (key, _) =>
+          val (txnTsMillis, stagingPath) = decodeStagingKey(key)
+          (key.clone(), stagingPath, txnTsMillis)
+        }
+        .toList
+      deleteRecords(spark, baseTable, baseDb, confirm(baseTable, toDelete).map { case (key, path, _) => key -> path })
     }
   }
 
   /** Delete `records` and tombstone their locations in one write. Locations stay on disk until a
     * published state no longer references them; see [[pendingGarbage]].
     */
-  private def deleteRecords(spark: SparkSession, baseDb: OpenIvmRocksDB, records: List[(Array[Byte], String)]): Unit =
+  private def deleteRecords(
+      spark: SparkSession,
+      baseTable: String,
+      baseDb: OpenIvmRocksDB,
+      records: List[(Array[Byte], String)]
+  ): Unit =
+    deleteRecordsAt(spark, baseTableDbPath(spark, baseTable), Some(baseTable), baseDb, records)
+
+  private def deleteRecordsAt(
+      spark: SparkSession,
+      dbPath: String,
+      baseTable: Option[String],
+      baseDb: OpenIvmRocksDB,
+      records: List[(Array[Byte], String)]
+  ): Unit =
     if (records.nonEmpty) {
-      baseDb.withBatch { batch =>
-        records.foreach { case (key, stagingPath) =>
-          OpenIvmRocksDBBatchOps.delete(baseDb, batch, StagingCf, key)
+      deleteStamped(spark, dbPath, baseTable, baseDb, records.map(_._1)) { batch =>
+        records.foreach { case (_, stagingPath) =>
           if (StagingDeltaView.CachedViewDeltaRef.decode(stagingPath).isEmpty)
             OpenIvmRocksDBBatchOps.put(baseDb, batch, GcCf, RocksDBCodec.utf8(stagingPath), Array.emptyByteArray)
         }
@@ -423,28 +736,18 @@ object StagingCatalog {
   final case class GarbageCollectionPaths(tombstoned: Set[String], referenced: Set[String])
 
   /** Reuse one shard inventory for both scans; skip live staging reads only if there are no
-    * tombstones and the caller does not need references for a sweep.
+    * tombstones and the caller does not need references for a sweep. References come from every
+    * store. Tombstones come only from stores this JVM holds: an application deletes a location only
+    * while no other application can still hold a view delta built from it.
     */
   private[common] def garbageCollectionPaths(
       spark: SparkSession,
       sweepDue: => Boolean
   ): Option[GarbageCollectionPaths] = {
-    val baseDbs = OpenIvmStatePaths
-      .existingBaseTableDbPaths(spark)
-      .map(dbPath => OpenIvmRocksDBRegistry.getOrOpen(spark, dbPath, BaseDbColumnFamilies))
-    val tombstones = Set.newBuilder[String]
-    baseDbs.foreach(_.foreachPrefix(GcCf, Array.emptyByteArray) { (key, _) =>
-      tombstones += RocksDBCodec.fromUtf8(key)
-    })
-    val tombstoned = tombstones.result()
+    val dbPaths    = OpenIvmStatePaths.existingBaseTableDbPaths(spark)
+    val tombstoned = dbPaths.filter(OpenIvmRocksDBRegistry.holds(spark, _)).flatMap(tombstones(spark, _)).toSet
     if (tombstoned.isEmpty && !sweepDue) None
-    else {
-      val referenced = Set.newBuilder[String]
-      baseDbs.foreach(_.foreachPrefix(StagingCf, Array.emptyByteArray) { (key, _) =>
-        referenced += decodeStagingKey(key)._2
-      })
-      Some(GarbageCollectionPaths(tombstoned, referenced.result()))
-    }
+    else Some(GarbageCollectionPaths(tombstoned, dbPaths.flatMap(stagingLocations(spark, _)).toSet))
   }
 
   /** Staging locations whose records were pruned and that await deletion. A location may only be
@@ -452,34 +755,21 @@ object StagingCatalog {
     * after the next published snapshot; otherwise immediately, since local RocksDB is durable.
     */
   def pendingGarbage(spark: SparkSession): Set[String] =
-    OpenIvmStatePaths
-      .existingBaseTableDbPaths(spark)
-      .iterator
-      .flatMap { dbPath =>
-        val baseDb = OpenIvmRocksDBRegistry.getOrOpen(spark, dbPath, BaseDbColumnFamilies)
-        baseDb.prefixScan(GcCf, Array.emptyByteArray).map { case (key, _) => RocksDBCodec.fromUtf8(key) }.toVector
-      }
-      .toSet
+    OpenIvmStatePaths.existingBaseTableDbPaths(spark).iterator.flatMap(tombstones(spark, _)).toSet
 
   /** Staging locations referenced by any published staging record. */
   def referencedStagingPaths(spark: SparkSession): Set[String] =
-    OpenIvmStatePaths
-      .existingBaseTableDbPaths(spark)
-      .iterator
-      .flatMap { dbPath =>
-        val baseDb = OpenIvmRocksDBRegistry.getOrOpen(spark, dbPath, BaseDbColumnFamilies)
-        baseDb.prefixScan(StagingCf, Array.emptyByteArray).map { case (key, _) => decodeStagingKey(key)._2 }.toVector
-      }
-      .toSet
+    OpenIvmStatePaths.existingBaseTableDbPaths(spark).iterator.flatMap(stagingLocations(spark, _)).toSet
 
-  /** Drop the tombstones of deleted staging locations.
+  /** Drop the tombstones of deleted staging locations from the stores this JVM holds, the only
+    * ones [[garbageCollectionPaths]] collects.
     *
     * @param spark active session
     * @param paths staging locations no record references any more and that no longer exist
     */
   def forgetGarbage(spark: SparkSession, paths: Set[String]): Unit = {
     if (paths.isEmpty) return
-    OpenIvmStatePaths.existingBaseTableDbPaths(spark).foreach { dbPath =>
+    OpenIvmStatePaths.existingBaseTableDbPaths(spark).filter(OpenIvmRocksDBRegistry.holds(spark, _)).foreach { dbPath =>
       val baseDb = OpenIvmRocksDBRegistry.getOrOpen(spark, dbPath, BaseDbColumnFamilies)
       val victims = baseDb
         .prefixScan(GcCf, Array.emptyByteArray)
@@ -532,25 +822,26 @@ object StagingCatalog {
     }
 
   private def removeStagingPathEverywhereUnderBarrier(spark: SparkSession, stagingPath: String): Unit = {
-    OpenIvmStatePaths.existingBaseTableDbPaths(spark).foreach { dbPath =>
-      val baseDb = OpenIvmRocksDBRegistry.getOrOpen(spark, dbPath, BaseDbColumnFamilies)
-      val victims = baseDb
-        .prefixScan(StagingCf, Array.emptyByteArray)
-        .flatMap { case (key, _) =>
-          if (decodeStagingKey(key)._2 == stagingPath) Iterator.single(key.clone()) else Iterator.empty
-        }
-        .toList
-      if (victims.nonEmpty)
-        baseDb.withBatch { batch =>
-          victims.foreach(key => OpenIvmRocksDBBatchOps.delete(baseDb, batch, StagingCf, key))
+    OpenIvmStatePaths.existingBaseTableDbPaths(spark).filter(stagingLocations(spark, _).contains(stagingPath)).foreach {
+      dbPath =>
+        OpenIvmRocksDBRegistry.withTransient(spark, dbPath, BaseDbColumnFamilies) { baseDb =>
+          val victims = baseDb
+            .prefixScan(StagingCf, Array.emptyByteArray)
+            .flatMap { case (key, _) =>
+              if (decodeStagingKey(key)._2 == stagingPath) Iterator.single(key.clone()) else Iterator.empty
+            }
+            .toList
+          if (victims.nonEmpty) deleteStamped(spark, dbPath, baseTableOf(dbPath), baseDb, victims)(_ => ())
         }
     }
 
     val consumedKey = RocksDBCodec.utf8(stagingPath)
-    OpenIvmStatePaths.existingMvDbPaths(spark).foreach { dbPath =>
-      val mvDb = OpenIvmRocksDBRegistry.getOrOpen(spark, dbPath, MvDbColumnFamilies)
-      if (mvDb.get(ConsumedCf, consumedKey).nonEmpty)
-        mvDb.withBatch(batch => OpenIvmRocksDBBatchOps.delete(mvDb, batch, ConsumedCf, consumedKey))
+    OpenIvmStatePaths.existingMvDbPaths(spark).filter(readConsumed(spark, _).exists(_.contains(stagingPath))).foreach {
+      dbPath =>
+        OpenIvmRocksDBRegistry.withTransient(spark, dbPath, MvDbColumnFamilies) { mvDb =>
+          if (mvDb.get(ConsumedCf, consumedKey).nonEmpty)
+            mvDb.withBatch(batch => OpenIvmRocksDBBatchOps.delete(mvDb, batch, ConsumedCf, consumedKey))
+        }
     }
 
     StagingDeltaView.CachedViewDeltaRef.decode(stagingPath).foreach { globalView =>
@@ -561,6 +852,83 @@ object StagingCatalog {
       StagingDeltaView.CachedViewDeltaRef.forgetInputs(globalView)
     }
   }
+
+  private def producedRecords(spark: SparkSession, producers: Set[String]): Seq[(String, Array[Byte], String)] =
+    OpenIvmStatePaths.existingBaseTableDbPaths(spark).flatMap { dbPath =>
+      stagingRecords(spark, dbPath).collect {
+        case (key, value) if decodeProducer(value).exists(producers.contains) =>
+          (dbPath, key.clone(), decodeStagingKey(key)._2)
+      }
+    }
+
+  /** Staging locations that a refresh in `producers` recorded and some view already consumed. */
+  def consumedProducedBy(spark: SparkSession, producers: Set[String]): Seq[String] =
+    if (producers.isEmpty) Seq.empty
+    else {
+      val produced = producedRecords(spark, producers).map(_._3).distinct
+      if (produced.isEmpty) Seq.empty
+      else {
+        val consumed = consumedByAnyView(spark)
+        produced.filter(consumed.contains)
+      }
+    }
+
+  /** Records among `deltas` whose staged Delta table no longer exists, so no view can apply them.
+    *
+    * @param spark  active session
+    * @param deltas pending records of one view
+    * @return the records without staged data
+    */
+  def missingStages(spark: SparkSession, deltas: Seq[StagingDelta]): Seq[StagingDelta] =
+    if (deltas.isEmpty) Seq.empty
+    else {
+      val conf = spark.sessionState.newHadoopConf()
+      val gone = deltas
+        .map(_.stagingPath)
+        .distinct
+        .filter { stagingPath =>
+          StagingDeltaView.CachedViewDeltaRef.decode(stagingPath).isEmpty && {
+            val log = new org.apache.hadoop.fs.Path(stagingPath, "_delta_log")
+            !log.getFileSystem(conf).exists(log)
+          }
+        }
+        .toSet
+      deltas.filter(delta => gone.contains(delta.stagingPath))
+    }
+
+  /** Withdraw every record a refresh in `producers` staged and tombstone its location, so no view
+    * consumes the changes of a refresh whose target was restored. Refuses without changes when a
+    * view already consumed one of them.
+    *
+    * @param spark     active session
+    * @param producers refresh ids of stopped refreshes
+    * @return the withdrawn staging locations
+    */
+  def withdrawProducedBy(spark: SparkSession, producers: Set[String]): Seq[String] =
+    if (producers.isEmpty) Seq.empty
+    else
+      OpenIvmStateBarrier.withMutation(spark) {
+        val records = producedRecords(spark, producers)
+        val paths   = records.map(_._3).distinct
+        val consumed =
+          if (paths.isEmpty) Seq.empty
+          else {
+            val consumedByViews = consumedByAnyView(spark)
+            paths.filter(consumedByViews.contains)
+          }
+        if (consumed.nonEmpty)
+          throw new IllegalStateException(s"Staged changes were already consumed: ${consumed.mkString(", ")}")
+        records.groupBy(_._1).foreach { case (dbPath, rows) =>
+          deleteRecordsAt(
+            spark,
+            dbPath,
+            baseTableOf(dbPath),
+            OpenIvmRocksDBRegistry.getOrOpen(spark, dbPath, BaseDbColumnFamilies),
+            rows.map { case (_, key, path) => key -> path }.toList
+          )
+        }
+        paths
+      }
 
   def removeForBaseTable(spark: SparkSession, baseTable: String): Unit = {
     val dbPath = baseTableDbPath(spark, baseTable)

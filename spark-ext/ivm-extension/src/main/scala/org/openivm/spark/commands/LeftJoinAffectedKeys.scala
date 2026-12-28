@@ -3,18 +3,22 @@ package org.openivm.spark.commands
 import org.apache.spark.internal.Logging
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.TableIdentifier
-import org.apache.spark.sql.catalyst.analysis.UnresolvedAttribute
+import org.apache.spark.sql.catalyst.analysis.{EliminateSubqueryAliases, UnresolvedAttribute}
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.optimizer.InlineCTE
 import org.apache.spark.sql.catalyst.plans.{FullOuter, LeftOuter, RightOuter}
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.execution.datasources.LogicalRelation
+import org.apache.spark.sql.types.{DataType, DoubleType, FloatType}
 import org.openivm.spark.common.{MvProjectionSource, SparkRefreshRewriter, StagingDeltaView}
 
 import scala.util.control.NonFatal
 
 private[commands] object LeftJoinAffectedKeys extends PredicateHelper with Logging {
   val EnabledKey = "spark.openivm.refresh.leftJoinAffectedKeys.enabled"
+
+  def floatingOwner(name: String, dataType: DataType): Boolean =
+    name == "openivm_left_key" && (dataType == FloatType || dataType == DoubleType)
 
   /** A positive probe can omit the withdrawn NULL row. Resolve each optional input
     * and the fewest preserved equality terms among its roles: a single-key role
@@ -55,6 +59,62 @@ private[commands] object LeftJoinAffectedKeys extends PredicateHelper with Loggi
       case _                               => false
     }
 
+  /** Whether a filter tests a deduplicated or grouped lookup that an outer join compares on more than one column, or
+    * on one column whose value the lookup's rows don't keep unique. The compiled program applies that filter before it
+    * finds the keys a change to the lookup affects, so it misses the rows the change moves (#392, #436).
+    */
+  def groupedLookupTest(analyzed: LogicalPlan): Boolean = groupedLookups(analyzed).nonEmpty
+
+  /** An outer join whose grouped lookup a filter tests ([[groupedLookupTest]]): the keys of the preserved side the
+    * lookup is compared with, whether the lookup is the left side of a RIGHT JOIN, and the join.
+    */
+  final case class GroupedLookup(keys: Seq[Expression], mirrored: Boolean, join: Join)
+
+  def groupedLookups(analyzed: LogicalPlan): Seq[GroupedLookup] =
+    InlineCTE(alwaysInline = true)(analyzed).collect { case Filter(condition, child) =>
+      child.collect {
+        case join @ Join(preserved, lookup, LeftOuter, _, _) =>
+          grouped(join, preserved, lookup, condition).map(GroupedLookup(_, mirrored = false, join))
+        case join @ Join(lookup, preserved, RightOuter, _, _) =>
+          grouped(join, preserved, lookup, condition).map(GroupedLookup(_, mirrored = true, join))
+      }.flatten
+    }.flatten
+
+  private def grouped(
+      join: Join,
+      preserved: LogicalPlan,
+      lookup: LogicalPlan,
+      test: Expression
+  ): Option[Seq[Expression]] =
+    if (
+      !lookup.exists(node => node.isInstanceOf[Aggregate] || node.isInstanceOf[Distinct]) ||
+      !test.references.exists(lookup.outputSet.contains)
+    ) None
+    else {
+      val keys = UnionRepairKeys.equalities(join, lookup, _ => true).filter { case (key, _, _) =>
+        key.references.nonEmpty && key.references.subsetOf(preserved.outputSet)
+      }
+      if (keys.size > 1 || (keys.size == 1 && !uniqueOn(lookup, keys.head._2))) Some(keys.map(_._1)) else None
+    }
+
+  // Whether the lookup keeps one row per value of the column the join compares, beside constants. Otherwise one of a
+  // value's rows can go while another keeps the value, or a condition on another column chooses among them.
+  private def uniqueOn(lookup: LogicalPlan, compared: Expression): Boolean = {
+    val constants = AttributeSet(lookup.collect { case Project(list, _) =>
+      list.collect { case a: Alias if a.child.foldable => a.toAttribute }
+    }.flatten)
+    scala.util
+      .Try(EliminateSubqueryAliases(lookup).distinctKeys)
+      .toOption
+      .exists(_.exists { key =>
+        key.exists(_.semanticEquals(compared)) && key.forall {
+          case k if k.semanticEquals(compared) => true
+          case a: Attribute                    => constants.contains(a)
+          case _                               => false
+        }
+      })
+  }
+
   /** A left-deep chain of lookups independent of one another can change only
     * when the preserved row changes or a signed lookup row joins it.
     */
@@ -76,7 +136,7 @@ private[commands] object LeftJoinAffectedKeys extends PredicateHelper with Loggi
       }
     def sourceOf(node: LogicalPlan): Option[String] = node match {
       case view: View if MvProjectionSource.isProjection(view) => known(view.desc.identifier)
-      case relation: LogicalRelation => relation.catalogTable.flatMap(t => known(t.identifier))
+      case relation: LogicalRelation => WindowRefreshSources.identifier(relation).flatMap(known)
       case _                         => None
     }
     def safe(node: LogicalPlan): Boolean = node.expressions.forall { expression =>

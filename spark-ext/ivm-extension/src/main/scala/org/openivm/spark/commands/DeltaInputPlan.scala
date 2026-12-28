@@ -9,14 +9,24 @@ import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
-import org.apache.spark.sql.delta.DeltaLog
+import org.apache.spark.sql.delta.{DeltaLog, Snapshot}
+import org.apache.spark.sql.delta.files.TahoeFileIndex
+import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, LogicalRelation}
 import org.apache.spark.sql.openivm.SparkSessionAccess
 import org.apache.spark.sql.types.StructType
 import org.openivm.spark.common._
 import org.openivm.spark.common.rocksdb.OpenIvmStateSync
+import org.openivm.spark.compiler.SparkTimeTravelSql
 import org.openivm.spark.streaming.StreamingTableManager
 
 import scala.collection.mutable
+import scala.jdk.CollectionConverters._
+import scala.util.Try
+
+/** A statement under `spark.openivm.retention.requireScope` that reads a Delta input without an approved scope, or reads
+  * one in a way no scope describes.
+  */
+final class DeltaInputScopeRequiredException(message: String) extends IllegalArgumentException(message)
 
 /** Read-only inspection and statement admission for clients that cannot change the submitted SQL.
   * Only fingerprints and physical cuts, never rows or predicates, survive the inspection call.
@@ -26,6 +36,55 @@ object DeltaInputPlan {
 
   val RequireScope = "spark.openivm.retention.requireScope"
   private val json = new ObjectMapper()
+
+  /** Per input, the physical identity a view's scope keeps hashing once whole-table replacements gave the input
+    * another table ID, physical schema, protocol or partitioning: the one it had when the view subscribed. A refresh
+    * records it when it proves the first replacement; each refresh proves the replacements in its own interval.
+    */
+  private[commands] val ReplacedProperty = "_ivm_delta_input_replaced_v1"
+
+  // The facets of an input's physical table that a scope hashes.
+  private final case class Identity(tableId: String, read: String, whole: String, protocol: String, partitions: String)
+
+  private object Identity {
+    def of(snapshot: Snapshot, read: Option[Set[String]]): Identity =
+      Identity(
+        snapshot.metadata.id,
+        sha256Utf8(SourceColumns.withoutComments(SourceColumns.readOnly(snapshot.metadata.schema, read)).json),
+        sha256Utf8(snapshot.metadata.schema.json),
+        sha256Utf8(snapshot.protocol.json),
+        sha256Utf8(json.writeValueAsString(snapshot.metadata.partitionColumns.toArray))
+      )
+
+    def decode(encoded: String): Map[String, Identity] = {
+      val root = json.readTree(encoded)
+      root
+        .fieldNames()
+        .asScala
+        .map { name =>
+          val node              = root.get(name)
+          def text(key: String) = node.get(key).asText()
+          name -> Identity(text("table_id"), text("read"), text("whole"), text("protocol"), text("partitions"))
+        }
+        .toMap
+    }
+
+    def encode(identities: Map[String, Identity]): Map[String, String] =
+      if (identities.isEmpty) Map.empty
+      else {
+        val node = json.createObjectNode()
+        identities.toSeq.sortBy(_._1).foreach { case (name, identity) =>
+          node
+            .putObject(name)
+            .put("table_id", identity.tableId)
+            .put("read", identity.read)
+            .put("whole", identity.whole)
+            .put("protocol", identity.protocol)
+            .put("partitions", identity.partitions)
+        }
+        Map(ReplacedProperty -> json.writeValueAsString(node))
+      }
+  }
 
   private[spark] final case class Source(
       name: String,
@@ -37,7 +96,8 @@ object DeltaInputPlan {
       managed: Boolean,
       schema: StructType,
       retained: Option[RetainedProjection],
-      operationalSkip: Boolean = false
+      operationalSkip: Boolean = false,
+      read: Option[Set[String]] = None
   ) {
     val pin: Pin = Pin(path, tableId, version, policy, managed)
   }
@@ -62,8 +122,10 @@ object DeltaInputPlan {
       private[DeltaInputPlan] val report: ObjectNode,
       private[DeltaInputPlan] val pins: Vector[Pin],
       private[DeltaInputPlan] val targetId: Option[String],
+      private[DeltaInputPlan] val reads: Option[(Boolean, Boolean)],
       val digest: String,
-      binding: OpenIvmStateSync.PublicationBinding
+      binding: OpenIvmStateSync.PublicationBinding,
+      private[commands] val replaced: Map[String, String] = Map.empty
   ) {
     def verifyRoots(spark: SparkSession): Unit =
       require(OpenIvmStateSync.publicationBinding(spark) == binding, "Delta input state ownership changed")
@@ -76,6 +138,9 @@ object DeltaInputPlan {
     if (spark.sessionState.conf.caseSensitiveAnalysis) key else key.toLowerCase(Locale.ROOT)
   }
 
+  // A view's scope, and a streaming table's read scope, hash only the input columns they read, without comments; a view
+  // scope recorded before that, and a streaming table's admission scope, hash the whole schemas (`whole`). An input in
+  // `identities` keeps the physical identity recorded there.
   private def scope(
       spark: SparkSession,
       kind: String,
@@ -84,7 +149,10 @@ object DeltaInputPlan {
       checkpoint: Option[String],
       targetId: Option[String],
       definition: String,
-      inputs: Seq[Source]
+      inputs: Seq[Source],
+      reads: Option[(Boolean, Boolean)] = None,
+      whole: Boolean = true,
+      identities: Map[String, Identity] = Map.empty
   ): Scope = {
     val binding = OpenIvmStateSync.publicationBinding(spark)
     val node    = json.createObjectNode()
@@ -104,19 +172,22 @@ object DeltaInputPlan {
     val sources = node.putArray("sources")
     val entries = inputs.toVector.sortBy(s => (s.name, s.role, s.path)).map { input =>
       val entry    = sources.addObject()
-      val snapshot = DeltaLog.forTable(spark, new Path(input.path)).update()
+      val snapshot = StatementSnapshots.latest(DeltaLog.forTable(spark, new Path(input.path)))
       require(
         snapshot.metadata.id == input.tableId && input.version >= 0 && snapshot.version >= input.version,
         s"Delta input ${input.name} changed physical identity"
       )
+      def hashed(schema: StructType) =
+        if (whole) schema else SourceColumns.withoutComments(SourceColumns.readOnly(schema, input.read))
+      val identity = identities.getOrElse(input.name, Identity.of(snapshot, input.read))
       entry.put("name", input.name)
       entry.put("role", input.role)
       entry.put("path", input.path)
-      entry.put("table_id", input.tableId)
-      entry.put("schema_sha256", sha256Utf8(input.schema.json))
-      entry.put("physical_schema_sha256", sha256Utf8(snapshot.metadata.schema.json))
-      entry.put("protocol_sha256", sha256Utf8(snapshot.protocol.json))
-      entry.put("partitions_sha256", sha256Utf8(json.writeValueAsString(snapshot.metadata.partitionColumns.toArray)))
+      entry.put("table_id", identity.tableId)
+      entry.put("schema_sha256", sha256Utf8(hashed(input.schema).json))
+      entry.put("physical_schema_sha256", if (whole) identity.whole else identity.read)
+      entry.put("protocol_sha256", identity.protocol)
+      entry.put("partitions_sha256", identity.partitions)
       entry.put("change_feed_mode", input.policy.mode)
       // Native skip is pinned for this dispatch, but not part of the checkpoint's semantic identity.
       entry.put("skip_change_commits", input.policy.skip && !input.operationalSkip)
@@ -127,15 +198,18 @@ object DeltaInputPlan {
       entry.put("state_path", input.retained.map(_ => state).orNull)
       val columns = entry.putArray("retained_columns")
       input.retained.foreach(_.columns.foreach(columns.add(_)))
-      entry -> input.pin
+      entry -> input
     }
     val digest = sha256Utf8(json.writeValueAsString(node))
     node.put("scope_sha256", digest)
-    entries.foreach { case (entry, pin) =>
-      entry.put("skip_change_commits", pin.policy.skip)
-      entry.put("version", pin.version)
+    // A floor freezes when its input is captured, so it stays out of the digest that identifies the view.
+    entries.foreach { case (entry, input) =>
+      entry.put("table_id", input.pin.tableId)
+      entry.put("skip_change_commits", input.pin.policy.skip)
+      entry.put("version", input.pin.version)
+      DeltaInputs.floorReport(input.retained).foreach(entry.set[ObjectNode]("retained_floor", _))
     }
-    new Scope(node, entries.map(_._2), targetId, digest, binding)
+    new Scope(node, entries.map(_._2.pin), targetId, reads, digest, binding, Identity.encode(identities))
   }
 
   private[spark] def streaming(
@@ -144,7 +218,8 @@ object DeltaInputPlan {
       checkpoint: String,
       definition: String,
       inputs: Seq[Source],
-      targetId: Option[String]
+      targetId: Option[String],
+      whole: Boolean = true
   ): Scope = scope(
     spark,
     "streaming_table",
@@ -153,7 +228,8 @@ object DeltaInputPlan {
     Some(checkpoint),
     targetId,
     definition,
-    inputs
+    inputs,
+    whole = whole
   )
 
   private[commands] def batch(
@@ -162,47 +238,205 @@ object DeltaInputPlan {
       sql: String,
       query: LogicalPlan,
       cut: CdfCreateSnapshots.Captured,
-      rules: Map[String, DeltaInputs.Rule]
+      rules: Map[String, DeltaInputs.Rule],
+      registered: Option[Map[String, String]] = None
   ): Scope = {
     val views = RefreshEvidence
       .viewDefinitions(query)
       .getOrElse(throw new IllegalArgumentException("Delta inputs require replayable view definitions"))
+    // A registered view's scope covers the input columns it recorded it reads (#319).
+    val recordedRead =
+      registered.flatMap(SourceReadColumns.recorded(_, cut.sources.map(_.name))).map(_.read).getOrElse(Map.empty)
     val inputs = cut.sources.map { s =>
       require(s.tracked, "Untracked Delta input")
       val rule = rules(s.name)
-      Source(s.name, s.dataPath, s.tableId, s.version, "mv", rule.policy, rule.managed, s.schema, rule.projection)
+      Source(
+        s.name,
+        s.dataPath,
+        s.tableId,
+        s.version,
+        "mv",
+        rule.policy,
+        rule.managed,
+        s.schema,
+        rule.projection,
+        read = recordedRead.get(s.name).orElse(rule.read)
+      )
     }
-    val settings = FullSourceSnapshot.settings(spark, ignoreBinaryOutputStyle = !FullSourceSnapshot.usesBinary(query))
-    val targetId = MvCatalog.lookupReadOnly(spark, name).flatMap(_.properties.get(MvMetadata.TargetDeltaTableIdKey))
-    scope(
+    val clockPlan = if (registered.isEmpty) query else DeltaInputs.expanded(query)
+    val settings  = ClockedCdf.settings(spark, sql, clockPlan, query, registered)
+    registered.foreach(settings.previous)
+    val targetId = MvCatalog
+      .lookupReadOnly(spark, name)
+      .flatMap(_.properties.get(MvMetadata.TargetDeltaTableIdKey))
+      .orElse(registered.flatMap(_.get(MvMetadata.TargetDeltaTableIdKey)))
+    val kept = registered.flatMap(_.get(ReplacedProperty)).fold(Map.empty[String, Identity])(Identity.decode)
+    def scoped(whole: Boolean, identities: Map[String, Identity] = kept): Scope = scope(
       spark,
       "mv",
       mvKey(spark, name),
       MvCommandHelper.metaName(name),
       None,
       targetId,
-      s"${sha256Utf8(sql)}:$views:$settings",
-      inputs
+      s"${sha256Utf8(sql)}:$views:${settings.scope}",
+      inputs,
+      Some(fileReads(spark)),
+      whole,
+      identities
     )
+    val current = scoped(whole = false)
+    // The digest is the view's identity, so one recorded over whole input schemas stays valid while they do.
+    registered
+      .flatMap(properties => Try(DeltaInputs.definition(properties)).toOption.map(properties -> _))
+      .filter(_._2 != current.digest)
+      .flatMap { case (properties, recorded) =>
+        Some(scoped(whole = true)).filter(_.digest == recorded).orElse {
+          // So does one recorded before a whole-table replacement gave an input another physical identity.
+          val replaced = kept ++ subscribed(spark, properties, inputs).filter { case (input, _) =>
+            !kept.contains(input)
+          }
+          if (replaced.size == kept.size) None
+          else Seq(false, true).iterator.map(scoped(_, replaced)).find(_.digest == recorded)
+        }
+      }
+      .getOrElse(current)
   }
 
-  private def inspect(spark: SparkSession, command: LogicalPlan): Option[Scope] = command match {
-    case c: CreateMaterializedViewCommand if c.sourceOptions.nonEmpty =>
-      val sql   = PublicOutputNames.plan(spark, c.originalQueryText).fold(c.originalQueryText)(_.physicalSql)
-      val query = spark.sql(sql).queryExecution.analyzed
-      val (sources, schemas, _, _) = MvCommandHelper.collectSourceSchemas(query)
-      val rules                    = DeltaInputs.resolve(spark, query, c.sourceOptions, sources)
-      val cut                      = CdfCreateSnapshots.capture(spark, sources, schemas, Nil, query)
-      Some(batch(spark, c.name, sql, query, cut, rules))
-    case c: RefreshMaterializedViewCommand =>
-      MvCatalog.lookupReadOnly(spark, c.name).filter(_.properties.contains(DeltaSourcePolicy.Property)).map { meta =>
-        val query                    = spark.sql(meta.querySql).queryExecution.analyzed
-        val (sources, schemas, _, _) = MvCommandHelper.collectSourceSchemas(query)
-        val cut                      = CdfCreateSnapshots.capture(spark, sources, schemas, Nil, query)
-        DeltaInputs.currentScope(spark, meta, query, cut)
+  // Each input's physical identity at the version the view last recorded for it, where that differs from its current
+  // one. Only the input's history can prove what changed it since.
+  private def subscribed(
+      spark: SparkSession,
+      properties: Map[String, String],
+      inputs: Seq[Source]
+  ): Map[String, Identity] = {
+    val recorded = properties
+      .get(DeltaSourcePolicy.Property)
+      .flatMap(encoded => Try(json.readTree(encoded).get("sources").elements().asScala.toVector).toOption)
+      .getOrElse(Vector.empty)
+      .map(node => node.path("name").asText() -> node)
+      .toMap
+    inputs.flatMap { input =>
+      recorded.get(input.name).flatMap { node =>
+        Try {
+          val log  = DeltaLog.forTable(spark, new Path(input.path))
+          val last = log.getSnapshotAt(node.path("version").asLong())
+          require(last.metadata.id == node.path("table_id").asText())
+          (Identity.of(last, input.read), Identity.of(log.update(), input.read))
+        }.toOption.collect { case (identity, now) if identity != now => input.name -> identity }
       }
-    case c: CreateStreamingTableCommand => StreamingTableManager.inputPlan(spark, c.spec)
-    case _                              => None
+    }.toMap
+  }
+
+  // A registration can accept a saved lenient pair from a strict session, so the scope digest
+  // cannot reveal a switch after approval. Bind each live flag; lenient reads can skip a file.
+  private def fileReads(spark: SparkSession): (Boolean, Boolean) = {
+    val conf = spark.sessionState.conf
+    (conf.ignoreMissingFiles, conf.ignoreCorruptFiles)
+  }
+
+  // A retry can precede catalog publication. Inspect only a committed CREATE stamp, never
+  // reclaim a pending target or infer a different subscription from the current session.
+  // Either layout's path can hold another view's target, so a stamp is this CREATE's
+  // evidence only when its recorded subscription was signed for this view.
+  private def createScope(spark: SparkSession, name: TableIdentifier)(
+      scoped: Option[Map[String, String]] => Scope
+  ): Scope = {
+    import MvCommandHelper._
+    MvCatalog.lookupReadOnly(spark, name) match {
+      case Some(meta) => scoped(Some(meta.properties).filter(_.contains(DeltaSourcePolicy.Property)))
+      case None =>
+        val recovered = Seq(name, dataTableId(name)).flatMap { id =>
+          deltaIdentityAt(spark, mvLocation(spark, id)).collect {
+            case (Some(table), props)
+                if props.get(CreateRecoveryWatermarksMarker).contains("true") &&
+                  props.contains(DeltaSourcePolicy.Property) =>
+              props.updated(MvMetadata.TargetDeltaTableIdKey, table)
+          }
+        }
+        val owned = recovered.flatMap { props =>
+          Try(scoped(Some(props))).toOption.filter(s => Try(DeltaInputs.definition(props)).toOption.contains(s.digest))
+        }
+        require(owned.size <= 1, "Ambiguous Delta input CREATE recovery")
+        owned.headOption.getOrElse(scoped(None))
+    }
+  }
+
+  private[commands] def inspect(spark: SparkSession, command: LogicalPlan): Option[Scope] = command match {
+    case c: CreateMaterializedViewCommand =>
+      LakehouseRoots.bind(spark, c.name, "Materialized view")
+      val options =
+        if (c.sourceOptions.isEmpty) {
+          if (c.inputDefaults) DeltaInputs.implicitDeclarations(spark, c) else Nil
+        } else if (
+          DeltaInputs.pinsKeepUsualPath(spark, c.originalQueryText, c.refreshPolicy, c.sourceOptions, c.properties)
+        ) Nil
+        else c.sourceOptions
+      if (options.isEmpty) {
+        if (!required(spark)) None
+        else
+          plain(
+            spark,
+            c.name,
+            c.originalQueryText,
+            spark.sql(c.originalQueryText).queryExecution.analyzed,
+            c.refreshPolicy,
+            MvCatalog.lookupReadOnly(spark, c.name).map(_.properties)
+          )
+      } else {
+        val declared = options
+        val sql      = PublicOutputNames.plan(spark, c.originalQueryText).fold(c.originalQueryText)(_.physicalSql)
+        val query    = spark.sql(sql).queryExecution.analyzed
+        val (sources, schemas, _, _) = MvCommandHelper.collectSourceSchemas(query)
+        val recorded =
+          DeltaInputs.kept(spark, c).fold(Map.empty[String, DeltaSourcePolicy])(DeltaInputs.recordedPolicies)
+        val rules = DeltaInputs.resolve(spark, query, declared, sources, Some(c.name), recorded)
+        val cut   = CdfCreateSnapshots.capture(spark, sources, schemas, Nil, query)
+        Some(createScope(spark, c.name)(batch(spark, c.name, sql, query, cut, rules, _)))
+      }
+    case c: RefreshMaterializedViewCommand =>
+      LakehouseRoots.bind(spark, c.name, "Materialized view")
+      // The refresh claims its approval under the name it publishes the view with, which keeps the catalog the
+      // statement names, while the catalog row of a view without input options keeps only its db.table (#475).
+      val published = MvCatalog.publishedName(spark, c.name)
+      MvCatalog.lookupReadOnly(spark, published).flatMap { meta =>
+        lazy val query = spark.sql(meta.querySql).queryExecution.analyzed
+        if (meta.properties.contains(DeltaSourcePolicy.Property)) {
+          val (sources, schemas, _, _) = MvCommandHelper.collectSourceSchemas(query)
+          val cut                      = CdfCreateSnapshots.capture(spark, sources, schemas, Nil, query)
+          Some(DeltaInputs.currentScope(spark, meta, query, cut))
+        } else if (required(spark))
+          plain(
+            spark,
+            meta.name,
+            meta.querySql,
+            query,
+            c.policyChange.getOrElse(meta.refreshPolicy),
+            Some(meta.properties),
+            Some(published)
+          )
+        else None
+      }
+    // A policy switch, a source advance or a REFRESH ... FULL is the refresh it runs, approved for its own SQL.
+    case c: AlterMaterializedViewSetRefreshPolicyCommand =>
+      inspect(
+        spark,
+        RefreshMaterializedViewCommand(c.name, policyChange = Some(c.refreshPolicy), statementHash = c.statementHash)
+      )
+    case c: RefreshMaterializedViewFullCommand =>
+      inspect(spark, RefreshMaterializedViewCommand(c.name, statementHash = c.statementHash, full = true))
+    case c: AdvanceMaterializedViewSourceVersionsCommand =>
+      inspect(
+        spark,
+        RefreshMaterializedViewCommand(
+          c.name,
+          Some(SourceVersionAdvanceRequest(c.versionsBySource)),
+          statementHash = c.statementHash
+        )
+      )
+    case c: CreateStreamingTableCommand =>
+      LakehouseRoots.bind(spark, c.spec.name, "Streaming table")
+      StreamingTableManager.inputPlan(spark, c.spec)
+    case _ => None
   }
 
   private final case class Permit(
@@ -211,6 +445,7 @@ object DeltaInputPlan {
       sql: String,
       digest: String,
       pins: Vector[Pin],
+      reads: Option[(Boolean, Boolean)],
       created: Long
   )
   private final case class Publication(version: Long, cut: String, outcome: String, reason: Option[String])
@@ -259,7 +494,10 @@ object DeltaInputPlan {
         sessions.synchronized {
           val proposed = session(spark).proposals
           require(proposed.size < 1024, "Too many unclaimed Delta input proposals")
-          proposed.update(approval, Permit(target, plan.targetId, statement, plan.digest, plan.pins, System.nanoTime()))
+          proposed.update(
+            approval,
+            Permit(target, plan.targetId, statement, plan.digest, plan.pins, plan.reads, System.nanoTime())
+          )
         }
         plan.report.put("statement_sha256", statement).put("approval_sha256", approval)
     }
@@ -291,6 +529,7 @@ object DeltaInputPlan {
   private[commands] def withApproval[A](spark: SparkSession, sqlHash: String, target: => String)(
       body: Option[String] => A
   ): A = {
+    if (validated.get.contains(target)) return body(None)
     val ticket = sessions.synchronized {
       Option(sessions.get(spark)).flatMap { _ =>
         val state    = session(spark)
@@ -322,20 +561,148 @@ object DeltaInputPlan {
       }
   }
 
+  // The target whose dispatch the running statement validated, for the statements it runs on that target itself. Not
+  // inheritable: a thread started meanwhile, a pooled one included, must not keep acting under that validation.
+  private val validated = new ThreadLocal[Option[String]] {
+    override def initialValue(): Option[String] = None
+  }
+
+  /** Runs `body`, statements an approved statement runs on its own `target`, under the approval that statement
+    * validated: an unchanged CREATE OR REPLACE switches the view's policy and may recover its refresh, and an IF NOT
+    * EXISTS that declares a unique key may recover it.
+    */
+  private[commands] def within[A](target: String)(body: => A): A = {
+    val outer = validated.get
+    validated.set(Some(target))
+    try body
+    finally validated.set(outer)
+  }
+
+  // A blank value leaves the setting unset. Any other value but true or false is refused by every statement it governs.
+  private def flag(value: String): Boolean = value.trim.toLowerCase(Locale.ROOT) match {
+    case "" | "false" => false
+    case "true"       => true
+    case _            => throw new IllegalArgumentException(s"$RequireScope must be true or false, not '$value'")
+  }
+
   private[spark] def required(spark: SparkSession): Boolean =
-    spark.sparkContext.getConf.getBoolean(RequireScope, false) || spark.conf.getOption(RequireScope).exists(_.toBoolean)
+    spark.sparkContext.getConf.getOption(RequireScope).exists(flag) || spark.conf.getOption(RequireScope).exists(flag)
 
   private[commands] def requireApproval(spark: SparkSession, expected: Option[String]): Unit =
-    if (required(spark))
-      require(expected.nonEmpty, "Missing Delta input scope approval")
+    if (expected.isEmpty && required(spark))
+      throw new DeltaInputScopeRequiredException(
+        s"Missing Delta input scope approval: with $RequireScope=true, a statement that reads a Delta input runs " +
+          "only under an approval of the scope DeltaInputPlan.explain reports for its exact SQL."
+      )
 
-  private[spark] def bindTarget(handle: Option[String], target: String): Unit = sessions.synchronized {
-    handle.foreach { id =>
-      val ticket = running(id)
-      require(ticket.targetId.forall(_ == target), "Delta input target was substituted")
-      ticket.targetId = Some(target)
+  // Every scan of a Delta table in `query`, its subqueries included.
+  private def deltaScans(query: LogicalPlan): Seq[TahoeFileIndex] =
+    query
+      .collectWithSubqueries {
+        case scan: LogicalRelation if scan.relation.isInstanceOf[HadoopFsRelation] =>
+          scan.relation.asInstanceOf[HadoopFsRelation].location
+      }
+      .collect { case index: TahoeFileIndex => index }
+
+  /** Under [[RequireScope]], the scope of a view named `name`, defined by `sql` and analyzed as `query`, whose inputs
+    * take no relation-local options: every Delta input it reads, as the session reads it, with no change commits
+    * skipped (#429). None when it reads no Delta input. A view whose reads no scope describes is refused, naming each
+    * input, why and what to do: one kept by write interception or by REFRESH POLICY FULL, one read at a pinned
+    * version, through a view whose definition cannot be replayed, or by a path no table name resolves to. Its target
+    * is the one `claimed` names, the name a statement claims its approval under, else `name`; its owner is `name`.
+    */
+  private[commands] def plain(
+      spark: SparkSession,
+      name: TableIdentifier,
+      sql: String,
+      query: LogicalPlan,
+      policy: RefreshPolicy,
+      registered: Option[Map[String, String]],
+      claimed: Option[TableIdentifier] = None
+  ): Option[Scope] = {
+    val scans = deltaScans(query)
+    if (scans.isEmpty) return None
+    val (sources, schemas, _, _) = MvCommandHelper.collectSourceSchemas(query)
+    val named                    = sources.filter(DeltaTableVersion.deltaLogOption(spark, _).isDefined)
+    def refuse(inputs: Seq[String], why: String, remedy: String): Nothing =
+      throw new DeltaInputScopeRequiredException(
+        s"Delta input scope unavailable: with $RequireScope=true every Delta input a view reads needs an approved " +
+          s"scope, but ${MvCommandHelper.sqlIdent(name)} reads ${inputs.distinct.mkString(", ")} $why. $remedy, or " +
+          s"unset $RequireScope."
+      )
+    lazy val described = if (named.nonEmpty) named else scans.map(_.deltaLog.dataPath.toString)
+    if (policy == RefreshPolicy.Full)
+      refuse(
+        described,
+        "under REFRESH POLICY FULL, which recomputes from snapshots no scope describes",
+        "Use an incremental policy"
+      )
+    if (ChangePropagationFactory.forSession(spark).requiresDmlInterception)
+      refuse(
+        described,
+        "through write interception, whose staged changes no scope describes",
+        s"Set ${FeatureGate.ChangeFeedModeKey}=cdf"
+      )
+    if (SparkTimeTravelSql.hasSnapshotPin(sql)) refuse(described, "at a pinned version", "Read its current version")
+    val views = RefreshEvidence
+      .viewDefinitions(query)
+      .getOrElse(refuse(described, "through a view whose definition cannot be replayed", "Read its tables directly"))
+    val cut       = CdfCreateSnapshots.capture(spark, named, schemas, Nil, query)
+    val untracked = cut.sources.filterNot(_.tracked)
+    if (untracked.nonEmpty)
+      refuse(untracked.map(_.dataPath), "by a path no table name resolves to", "Read it by its table name or path")
+    lazy val maintained = DeltaSourcePolicy.managedTargets(spark)
+    val columns         = Try(SourceReadColumns.of(query)).getOrElse(Map.empty[String, Set[String]])
+    val inputs = cut.sources.map { s =>
+      val snapshot = StatementSnapshots.latest(DeltaLog.forTable(spark, new Path(s.dataPath)))
+      Source(
+        s.name,
+        s.dataPath,
+        s.tableId,
+        s.version,
+        "mv",
+        DeltaSourcePolicy("cdf", skip = false),
+        DeltaSourcePolicy.isManaged(snapshot.metadata, s.tableId, maintained),
+        s.schema,
+        None,
+        read = columns.get(s.name)
+      )
     }
+    val settings = ClockedCdf.settings(spark, sql, query, query, None)
+    val targetId = MvCatalog
+      .lookupReadOnly(spark, name)
+      .flatMap(_.properties.get(MvMetadata.TargetDeltaTableIdKey))
+      .orElse(registered.flatMap(_.get(MvMetadata.TargetDeltaTableIdKey)))
+    Some(
+      scope(
+        spark,
+        "mv",
+        mvKey(spark, claimed.getOrElse(name)),
+        MvCommandHelper.metaName(name),
+        None,
+        targetId,
+        s"${sha256Utf8(sql)}:$views:${settings.scope}",
+        inputs,
+        Some(fileReads(spark)),
+        whole = false
+      )
+    )
   }
+
+  /** Binds the running dispatch to the table its statement wrote: the table it was approved for, or the one that
+    * replaces `replaced`, the generation it was approved for (#429).
+    */
+  private[spark] def bindTarget(handle: Option[String], target: String, replaced: Option[String] = None): Unit =
+    sessions.synchronized {
+      handle.foreach { id =>
+        val ticket = running(id)
+        require(
+          ticket.targetId.forall(approved => approved == target || replaced.contains(approved)),
+          "Delta input target was substituted"
+        )
+        ticket.targetId = Some(target)
+      }
+    }
 
   private[commands] def remember(
       handle: Option[String],
@@ -366,6 +733,7 @@ object DeltaInputPlan {
     }
 
   private[spark] def validate(spark: SparkSession, expected: Option[String], actual: Option[Scope]): Unit = {
+    if (actual.exists(scope => validated.get.contains(scope.report.get("target").asText()))) return
     if (actual.nonEmpty) requireApproval(spark, expected)
     expected.foreach { handle =>
       val ticket = sessions
@@ -374,6 +742,7 @@ object DeltaInputPlan {
       val permit = ticket.permit
       val plan   = actual.getOrElse(throw new IllegalStateException("Approved Delta input disappeared"))
       require(ticket.targetId == plan.targetId, "Delta input target changed since approval")
+      require(permit.reads == plan.reads, "Delta input file-read settings changed since approval")
       require(permit.digest == plan.digest && permit.pins.size == plan.pins.size, "Delta input scope changed")
       permit.pins.zip(plan.pins).foreach { case (from, to) =>
         require(from.copy(version = to.version) == to && from.version <= to.version, "Delta input was substituted")

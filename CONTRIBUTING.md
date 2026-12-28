@@ -78,9 +78,9 @@ well.
 ## Pull request validation
 
 For pull requests targeting `main`, GCI runs both Spark checks and the test inventory
-comparison when a non-draft PR is opened, reopened, updated with new commits,
-marked ready for review, or retargeted to `main`. Editing only the title or body
-does not allocate runners, cancel a validation, or replace its required checks.
+comparison when a non-draft PR is opened, reopened, updated with new commits or
+marked ready for review. A PR retargeted to `main` runs at its next such event, and
+editing only the title or body starts no run at all.
 Drafts may show skipped checks, but they allocate no self-hosted GCI runners.
 Converting a PR back to draft requests cancellation of its in-progress automatic run.
 
@@ -93,3 +93,29 @@ gh workflow run gci.yaml --repo openivm/openivm-spark --ref my-feature-branch
 
 This tests the selected branch head, not the PR merge ref. Later draft pushes still
 skip GCI.
+
+GCI runs four duration-balanced suite shards per Spark runtime (eight runner jobs).
+The required checks remain `Nx verify (spark-3.5)`, `Nx verify (spark-4.1)` and
+`Identical test inventory`. Each verify aggregate requires successful shards and
+checks their JUnit-reported suite union against the full discovered inventory:
+every suite must appear exactly once, with matching runtime and checkout revision.
+The cross-runtime inventory comparison is unchanged. The window net-zero probe
+runs once per runtime, on shard 1; the separate ivm-bench workflow is unchanged.
+
+The shard planner uses the checked-in historical test-case duration sums in
+`spark-ext/dev/test-durations.json`, longest first, assigning each suite to the
+lightest shard. Shared test names use conservative upper bounds rather than
+guessing which interleaved suite emitted a timing. New suites use the historical
+median and are never omitted. These are scheduling estimates, not wall-time promises. GCI uploads JUnit reports
+from each shard so future rebalancing can use complete suite timings.
+
+To reproduce one shard inside the pinned devcontainer:
+
+```bash
+OPENIVM_TEST_SHARD_INDEX=1 OPENIVM_TEST_SHARD_COUNT=4 \
+  npx --no-install nx run spark-ext:verify --configuration=spark-3.5
+```
+
+Without these variables, `verify` and `verify-all` still run the complete suite.
+Run `npx --no-install nx run spark-ext:tooling-test` for shard planner and
+fail-closed inventory gate regression tests.

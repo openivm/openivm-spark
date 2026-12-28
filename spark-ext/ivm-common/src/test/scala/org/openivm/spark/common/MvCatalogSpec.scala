@@ -13,7 +13,7 @@ import org.scalatest.matchers.should.Matchers
 import java.io.File
 import java.nio.file.{Files, Paths}
 import java.sql.Timestamp
-import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger}
 import java.util.concurrent.CyclicBarrier
 import java.util.UUID
 import java.util.Base64
@@ -229,6 +229,85 @@ class MvCatalogSpec extends AnyFunSpec with BeforeAndAfterAll with BeforeAndAfte
   // ---------------------------------------------------------------------------
   // Test 1: ensureTables is idempotent
   // ---------------------------------------------------------------------------
+  describe("reverse-index writes") {
+    def dropShard(source: String): Unit = {
+      val path = OpenIvmStatePaths.sourceDependencyDbPath(spark, source)
+      OpenIvmRocksDBRegistry.closeAndDelete(path)(p => deleteDir(new File(p)))
+    }
+
+    def serialized(meta: MvMetadata): String = s"${meta.name.database.get}.${meta.name.table}"
+
+    // Another command holds a load of `name` and publishes its edge while `pausedWrite` is paused.
+    def assertEdgeSurvives(name: TableIdentifier, source: String)(
+        publish: String => Unit
+    )(pausedWrite: => Unit): Unit = {
+      val loadId = UUID.randomUUID().toString
+      val edge =
+        InterceptLoadEdge.encode(UUID.randomUUID().toString, loadId, s"$warehouseDir/load_$loadId", Seq(source), false)
+      val lease = CreateLoadLease.acquire(spark, loadId)
+      try {
+        val fired = new AtomicBoolean(false)
+        ReverseIndexWriteInjection
+          .withBeforeWrite(() => if (fired.compareAndSet(false, true)) publish(edge))(pausedWrite)
+        fired.get shouldBe true
+        MvCatalog.protectsLoad(spark, name, Seq(source), edge) shouldBe true
+        RocksDbMvCatalogBackend.currentReaders(spark, source) shouldBe None
+      } finally lease.release()
+    }
+
+    it("keeps a load edge written while a dependency lookup backfills a legacy source") {
+      val source   = "backfill_lookup_orders"
+      val reader   = sampleMeta("backfill_lookup_reader", Seq(source))
+      val promoted = sampleMeta("backfill_lookup_promoted", Seq(source))
+      Seq(reader, promoted).foreach(MvCatalog.upsert(spark, _))
+      dropShard(source)
+      assertEdgeSurvives(promoted.name, source)(MvCatalog.protectLoad(spark, promoted.name, Seq(source), _)) {
+        MvCatalog.viewsForSource(spark, source).map(_.name) should contain theSameElementsAs Seq(
+          reader.name,
+          promoted.name
+        )
+      }
+    }
+
+    it("keeps a load edge written while a preparation backfills a legacy source") {
+      val source  = "backfill_prepare_orders"
+      val legacy  = sampleMeta("backfill_prepare_legacy", Seq(source))
+      val pending = sampleMeta("backfill_prepare_pending", Seq(source))
+      MvCatalog.upsert(spark, legacy)
+      dropShard(source)
+      assertEdgeSurvives(legacy.name, source)(MvCatalog.protectLoad(spark, legacy.name, Seq(source), _)) {
+        MvCatalog.prepareCreateAsync(spark, pending.name, pending.sourceTables, "pending").await()
+      }
+      MvCatalog.protectsLoad(spark, pending.name, Seq(source), "pending") shouldBe true
+    }
+
+    it("keeps a newer load edge of the same name while a rollback removes its own edge") {
+      val source     = "rollback_orders"
+      val failed     = sampleMeta("rollback_failed", Seq(source))
+      val rolledBack = sampleMeta("rollback_plain", Seq(source))
+      MvCatalog.prepareCreateAsync(spark, failed.name, failed.sourceTables, "failed").await()
+      assertEdgeSurvives(failed.name, source)(
+        MvCatalog.prepareCreateAsync(spark, failed.name, failed.sourceTables, _).await()
+      )(MvCatalog.discardPreparation(spark, failed.name, failed.sourceTables, "failed"))
+      MvCatalog.prepareCreateAsync(spark, rolledBack.name, rolledBack.sourceTables, "plain").await()
+      MvCatalog.discardPreparation(spark, rolledBack.name, rolledBack.sourceTables, "plain")
+      RocksDbMvCatalogBackend.indexedDependents(spark, source) should not contain serialized(rolledBack)
+    }
+
+    it("keeps a newer load edge of the same name while a DROP removes its own entries") {
+      val source  = "drop_orders"
+      val dropped = sampleMeta("drop_registered", Seq(source))
+      val plain   = sampleMeta("drop_plain", Seq(source))
+      Seq(dropped, plain).foreach(MvCatalog.upsert(spark, _))
+      assertEdgeSurvives(dropped.name, source)(
+        MvCatalog.prepareCreateAsync(spark, dropped.name, dropped.sourceTables, _).await()
+      )(MvCatalog.remove(spark, dropped.name))
+      MvCatalog.lookup(spark, dropped.name) shouldBe None
+      MvCatalog.remove(spark, plain.name)
+      RocksDbMvCatalogBackend.indexedDependents(spark, source) should not contain serialized(plain)
+    }
+  }
+
   describe("MvCatalog.ensureTables") {
     it("is idempotent — calling twice does not throw") {
       // ensureTables already called in beforeAll; calling again must not throw

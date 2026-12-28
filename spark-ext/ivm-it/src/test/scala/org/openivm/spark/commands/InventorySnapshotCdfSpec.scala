@@ -4,13 +4,15 @@ import com.fasterxml.jackson.databind.ObjectMapper
 import org.apache.hadoop.fs.{FileStatus, FSDataInputStream, LocalFileSystem, Path}
 import org.apache.spark.sql.catalyst.util.DateTimeUtils
 import org.apache.spark.sql.delta.{DeltaLog, DeltaOperations}
-import org.apache.spark.sql.delta.actions.AddFile
+import org.apache.spark.sql.delta.actions.{AddCDCFile, AddFile}
 import org.openivm.spark.common.{
   CdfWatermarkCatalog,
+  ChangeWatermark,
   DeltaSourcePolicy,
   DeltaTableVersion,
   FeatureGate,
   MvCatalog,
+  MvMetadata,
   RefreshProfileCatalog,
   RefreshTypeCode,
   RetainedDeltaRows
@@ -58,7 +60,7 @@ class InventorySnapshotCdfSpec extends IvmParitySpecBase("inventory-snapshot") w
     |  SELECT explode(sequence(lo,to_date(hi),interval 1 day)) AS day FROM bounds
     |),
     |states AS (
-    |  SELECT *, lead(occurred) OVER (PARTITION BY resource ORDER BY occurred, n) AS following FROM events
+    |  SELECT *, lead(occurred) OVER (PARTITION BY resource ORDER BY occurred, n, struct(*)) AS following FROM events
     |),
     |periods AS (
     |  SELECT s.*, to_date(occurred) AS first_day,
@@ -81,6 +83,90 @@ class InventorySnapshotCdfSpec extends IvmParitySpecBase("inventory-snapshot") w
     sql(s"INSERT INTO ${prefix}owners VALUES ('two','stable')")
     sql(s"CREATE MATERIALIZED VIEW ${prefix}days REFRESH POLICY INCREMENTAL STRICT AS $body")
     body
+  }
+
+  private def refreshWithLateCommit(prefix: String, late: String): Unit = {
+    val body = inventory(prefix)
+    val mv   = s"${prefix}days"
+    def cut = {
+      val meta = MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(mv)).get
+      meta.sourceTables.map(source => source.split('.').last -> meta.changeWatermarks(source)).toMap
+    }
+    def latest = Seq(s"${prefix}events", s"${prefix}owners").map { table =>
+      table -> ChangeWatermark.DeltaVersion(DeltaTableVersion.requireLatest(spark, table))
+    }.toMap
+    sql(s"INSERT INTO ${prefix}events VALUES ('b',2,TIMESTAMP '2024-02-02',false,'two')")
+    val collected = latest
+    var fired     = false
+    CommandConcurrencyInjection.withAfterRefreshCollect {
+      if (!fired) {
+        fired = true
+        sql(late)
+      }
+    }(refreshMv(mv))
+    fired shouldBe true
+    cut shouldBe collected
+    assertMvCorrect(
+      mv,
+      collected.foldLeft(body) { case (query, (table, version)) =>
+        query.replace(s"$table ", s"$table VERSION AS OF ${version.version} ")
+      }
+    )
+    refreshMv(mv)
+    cut shouldBe latest
+    assertMvCorrect(mv, body)
+  }
+
+  it("leaves a driving-input commit after change collection to the next refresh") {
+    refreshWithLateCommit("invlated_", "INSERT INTO invlated_events VALUES ('c',3,TIMESTAMP '2024-02-03',false,'one')")
+  }
+
+  it("leaves a quiet lookup commit after change collection to the next refresh") {
+    refreshWithLateCommit("invlatel_", "INSERT INTO invlatel_owners VALUES ('one','late')")
+  }
+
+  it("classifies only the collected interval before a late driving overwrite") {
+    val body   = inventory("invlatew_")
+    val mv     = "invlatew_days"
+    val id     = spark.sessionState.sqlParser.parseTableIdentifier(mv)
+    val source = "default.invlatew_events"
+    sql("INSERT INTO invlatew_events VALUES ('b',2,TIMESTAMP '2024-02-02',false,'two')")
+    val end = DeltaTableVersion.requireLatest(spark, "invlatew_events")
+    CommandConcurrencyInjection.withAfterRefreshCollect {
+      sql("INSERT OVERWRITE TABLE invlatew_events VALUES ('c',3,TIMESTAMP '2024-02-03',false,'one')")
+    }(refreshMv(mv))
+    DeltaTableVersion.requireLatest(spark, "invlatew_events") shouldBe end + 1L
+    val accepted = MvCatalog.lookup(spark, id).get
+    accepted.changeWatermarks(source) shouldBe ChangeWatermark.DeltaVersion(end)
+    CdfWatermarkCatalog.get(spark, mv, source) shouldBe Some(end)
+    assertMvCorrect(mv, body.replace("invlatew_events ", s"invlatew_events VERSION AS OF $end "))
+
+    intercept[IllegalStateException](refreshMv(mv)).getMessage should include("INCREMENTAL STRICT")
+    MvCatalog.lookup(spark, id).get shouldBe accepted
+    CdfWatermarkCatalog.get(spark, mv, source) shouldBe Some(end)
+    mvDataVersion(mv) shouldBe accepted.lastVersion
+  }
+
+  it("refuses a change-feed gap that lands after change collection") {
+    inventory("invlates_")
+    val mv       = "invlates_days"
+    val previous = MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(mv)).get
+    sql("INSERT INTO invlates_events VALUES ('b',2,TIMESTAMP '2024-02-02',false,'two')")
+    var fired = false
+    val error = intercept[Exception] {
+      CommandConcurrencyInjection.withAfterRefreshCollect {
+        if (!fired) {
+          fired = true
+          sql("ALTER TABLE invlates_owners SET TBLPROPERTIES ('delta.enableChangeDataFeed'='false')")
+          sql("ALTER TABLE invlates_owners SET TBLPROPERTIES ('delta.enableChangeDataFeed'='true')")
+        }
+      }(refreshMv(mv))
+    }
+    fired shouldBe true
+    error.getMessage should include("Unverified Delta metadata or protocol change")
+    val rejected = MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(mv)).get
+    rejected.changeWatermarks shouldBe previous.changeWatermarks
+    mvDataVersion(mv) shouldBe previous.lastVersion
   }
 
   it("keeps the clock and the next event incremental across property and target maintenance") {
@@ -180,7 +266,8 @@ class InventorySnapshotCdfSpec extends IvmParitySpecBase("inventory-snapshot") w
       values: String,
       deleted: String,
       body: String,
-      split: Boolean = false
+      split: Boolean = false,
+      refreshPolicy: String = "INCREMENTAL STRICT"
   ): Unit = {
     val drivers = s"${mv}_events"
     val owners  = s"${mv}_owners"
@@ -190,7 +277,7 @@ class InventorySnapshotCdfSpec extends IvmParitySpecBase("inventory-snapshot") w
     sql(s"INSERT INTO $owners VALUES $values")
     val text   = body.replace("drivers", drivers).replace("owners", owners)
     val policy = text.replace(owners, s"$owners WITH ('changeFeedMode'='$mode','skipChangeCommits'='false')")
-    sql(s"CREATE MATERIALIZED VIEW $mv REFRESH POLICY INCREMENTAL STRICT AS $policy")
+    sql(s"CREATE MATERIALIZED VIEW $mv REFRESH POLICY $refreshPolicy AS $policy")
     val table   = spark.sessionState.sqlParser.parseTableIdentifier(mv)
     def meta    = MvCatalog.lookup(spark, table).get
     val name    = MvCommandHelper.metaName(meta.name)
@@ -217,7 +304,7 @@ class InventorySnapshotCdfSpec extends IvmParitySpecBase("inventory-snapshot") w
     added.size shouldBe 1
     txn.commit(old.map(_.removeWithTimestamp(dataChange = false)) ++ added, DeltaOperations.Optimize(Nil))
     if (split) {
-      refreshMv(mv)
+      withoutFile(old.head.path)(refreshMv(mv))
       check(2)
       val cut    = new ObjectMapper().readTree(meta.properties(DeltaSourcePolicy.Property))
       val source = cut.get("sources").elements().asScala.find(_.get("name").asText().endsWith(owners)).get
@@ -226,13 +313,16 @@ class InventorySnapshotCdfSpec extends IvmParitySpecBase("inventory-snapshot") w
     }
     sql(s"DELETE FROM $owners WHERE tag='$deleted'")
     if (!split) {
-      val before = progress
-      withoutFile(old.head.path) {
-        intercept[FileNotFoundException](refreshMv(mv)).getMessage should include(old.head.path)
+      // The signed deletion still needs its CDC file or compacted log preimage.
+      val cdc      = log.getChanges(3L, failOnDataLoss = true).next()._2.collectFirst { case f: AddCDCFile => f.path }
+      val required = cdc.filter(_ => mode == "cdf").getOrElse(added.head.path)
+      val before   = progress
+      withoutFile(required) {
+        intercept[FileNotFoundException](refreshMv(mv)).getMessage should include(new Path(required).getName)
       }
       progress shouldBe before
     }
-    refreshMv(mv)
+    withoutFile(old.head.path)(refreshMv(mv))
     check(3)
   }
 
@@ -241,11 +331,11 @@ class InventorySnapshotCdfSpec extends IvmParitySpecBase("inventory-snapshot") w
       |LEFT JOIN (SELECT id, first(tag) tag FROM owners GROUP BY id) o ON s.owner=o.id""".stripMargin
 
   it("keeps the recorded FIRST lookup across a reordered compaction and log deletion") {
-    reorder("invfirst", "log", "('x','A',2),('x','B',1)", "A", firstLookup)
+    reorder("invfirst", "log", "('x','A',2),('x','B',1)", "A", firstLookup, refreshPolicy = "INCREMENTAL")
   }
 
   it("compares the reordered FIRST lookup before advancing a maintenance-only cut") {
-    reorder("invsplit", "cdf", "('x','A',2),('x','B',1)", "A", firstLookup, split = true)
+    reorder("invsplit", "cdf", "('x','A',2),('x','B',1)", "A", firstLookup, split = true, refreshPolicy = "INCREMENTAL")
   }
 
   it("keeps a shared scalar sum across a reordered compaction and CDF deletion") {
@@ -254,7 +344,7 @@ class InventorySnapshotCdfSpec extends IvmParitySpecBase("inventory-snapshot") w
       "cdf",
       "('x','1e16',3),('x','-1e16',1),('x','1',2)",
       "1",
-      orderedEvents +
+      orderedEvents.replace("ORDER BY n)", "ORDER BY n, struct(*))") +
         """, amounts AS (SELECT * FROM owners)
         |SELECT coalesce(resource,'-') k, n, following, o.tag, b.total FROM states s
         |LEFT JOIN amounts o ON s.resource=o.id
@@ -271,7 +361,8 @@ class InventorySnapshotCdfSpec extends IvmParitySpecBase("inventory-snapshot") w
       """WITH ranked AS (SELECT *, row_number() OVER (PARTITION BY resource ORDER BY n) AS pos FROM drivers),
         |names AS (SELECT *, row_number() OVER (PARTITION BY length(tag) ORDER BY id) AS rn FROM owners)
         |SELECT d.resource, d.pos, o.tag, current_timestamp() AS checked FROM ranked d
-        |LEFT JOIN (SELECT id,tag FROM names WHERE rn=1) o ON d.owner=o.id""".stripMargin
+        |LEFT JOIN (SELECT id,tag FROM names WHERE rn=1) o ON d.owner=o.id""".stripMargin,
+      refreshPolicy = "INCREMENTAL"
     )
   }
 
@@ -375,17 +466,21 @@ class InventorySnapshotCdfSpec extends IvmParitySpecBase("inventory-snapshot") w
            | ('later',6,TIMESTAMP '$future 12:00:00',false,'gamma')""".stripMargin)
     sql("INSERT INTO inventory_owners VALUES ('alpha','a'),('gamma','unchanged')")
     val policy = "REFRESH POLICY INCREMENTAL STRICT"
-    for (
-      unsupported <- Seq(
-        query.replace("sha2(lower(trim(x.id)),256)", "sha2(x.id,256)"),
-        query.replace("LEFT JOIN inventory_owners", "FULL JOIN inventory_owners"),
-        query.replace("AS k, days.day", "AS k, current_timestamp() AS rendered, days.day")
-      )
-    ) {
-      sql(unsupported).schema.nonEmpty shouldBe true
-      intercept[Exception](sql(s"CREATE MATERIALIZED VIEW unsupported_inventory $policy AS $unsupported"))
-      spark.catalog.tableExists("unsupported_inventory") shouldBe false
-    }
+    // The inventory repair refuses these shapes, and with clock windows off STRICT refuses them as before.
+    spark.conf.set(FeatureGate.ClockWindowEnabledKey, "false")
+    try
+      for (
+        unsupported <- Seq(
+          query.replace("sha2(lower(trim(x.id)),256)", "sha2(x.id,256)"),
+          query.replace("LEFT JOIN inventory_owners", "FULL JOIN inventory_owners"),
+          query.replace("AS k, days.day", "AS k, current_timestamp() AS rendered, days.day")
+        )
+      ) {
+        sql(unsupported).schema.nonEmpty shouldBe true
+        intercept[Exception](sql(s"CREATE MATERIALIZED VIEW unsupported_inventory $policy AS $unsupported"))
+        spark.catalog.tableExists("unsupported_inventory") shouldBe false
+      }
+    finally spark.conf.unset(FeatureGate.ClockWindowEnabledKey)
     sql(s"CREATE MATERIALIZED VIEW inventory_days $policy AS $query")
     val table    = spark.sessionState.sqlParser.parseTableIdentifier("inventory_days")
     def metadata = MvCatalog.lookup(spark, table).get
@@ -420,40 +515,38 @@ class InventorySnapshotCdfSpec extends IvmParitySpecBase("inventory-snapshot") w
 
     // Drive the same typed update across explicit instants without sleeping or
     // changing the session clock. No source commits occur during this sequence.
-    var meta     = metadata
-    val analyzed = sql(meta.querySql).queryExecution.analyzed
-    val schemas  = meta.sourceTables.map(t => t -> spark.table(t).schema).toMap
-    def move(to: Instant, local: Boolean = false): Unit = {
-      val program = ClockedCdf.prepare(spark, meta.querySql, analyzed, meta.sourceTables, to).get
+    val schemas = metadata.sourceTables.map(t => t -> spark.table(t).schema).toMap
+    def move(meta: MvMetadata, to: Instant, local: Boolean = false): MvMetadata = {
+      val name     = MvCommandHelper.metaName(meta.name)
+      val analyzed = sql(meta.querySql).queryExecution.analyzed
+      val program  = ClockedCdf.prepare(spark, meta.querySql, analyzed, meta.sourceTables, to).get
       val update = program
         .refresh(spark, meta, schemas, Nil, Map.empty, insertOnly = false)
         .collect { case u: ClockedCdf.Update => u }
         .get
       update.step shouldBe (if (local) "clocked_window_local_calendar" else "clocked_window_partition")
       CommandLocalState.withDmlBypass(update.write())
-      val reference = query.replace("current_timestamp()", s"timestamp_seconds(${to.getEpochSecond})")
-      assertMvCorrect("inventory_days", reference)
-      meta = meta.copy(lastVersion = mvDataVersion("inventory_days"), properties = meta.properties ++ program.state)
+      val reference = meta.querySql.replace("current_timestamp()", s"timestamp_seconds(${to.getEpochSecond})")
+      assertMvCorrect(name, reference)
+      meta.copy(lastVersion = mvDataVersion(name), properties = meta.properties ++ program.state)
     }
-    move(future.atTime(11, 0).toInstant(ZoneOffset.UTC))
-    move(future.atTime(12, 0).toInstant(ZoneOffset.UTC), local = true)
-    move(future.plusDays(1).atStartOfDay().toInstant(ZoneOffset.UTC))
-    move(future.atTime(11, 59).toInstant(ZoneOffset.UTC))
+    val morning  = move(metadata, future.atTime(11, 0).toInstant(ZoneOffset.UTC))
+    val noon     = move(morning, future.atTime(12, 0).toInstant(ZoneOffset.UTC), local = true)
+    val midnight = move(noon, future.plusDays(1).atStartOfDay().toInstant(ZoneOffset.UTC))
+    move(midnight, future.atTime(11, 59).toInstant(ZoneOffset.UTC))
 
     // Neither a sparse calendar nor one starting after the first event
     // permits removal of the calendar join, even within the same day.
     for (
-      other <- Seq(
-        query.replace("lo,to_date(hi),interval 1 day", "lo,to_date(hi),interval 2 days"),
-        query.replace("min(to_date(occurred))", "min(date_add(to_date(occurred),1))")
+      (name, other) <- Seq(
+        "inventory_sparse_days"  -> query.replace("lo,to_date(hi),interval 1 day", "lo,to_date(hi),interval 2 days"),
+        "inventory_shifted_days" -> query.replace("min(to_date(occurred))", "min(date_add(to_date(occurred),1))")
       )
     ) {
-      val now      = future.atTime(12, 1).toInstant(ZoneOffset.UTC)
-      val program  = ClockedCdf.prepare(spark, other, sql(other).queryExecution.analyzed, meta.sourceTables, now).get
-      val previous = program.copy(now = now.minusSeconds(60))
-      val retained = meta.copy(querySql = other, properties = meta.properties ++ previous.state)
-      val update   = program.refresh(spark, retained, schemas, Nil, Map.empty, insertOnly = false)
-      update.collect { case u: ClockedCdf.Update => u.step } shouldBe Some("clocked_window_partition")
+      sql(s"CREATE MATERIALIZED VIEW $name $policy AS $other")
+      val baseline = MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(name)).get
+      val atNoon   = move(baseline, future.atTime(12, 0).toInstant(ZoneOffset.UTC))
+      move(atNoon, future.atTime(12, 1).toInstant(ZoneOffset.UTC))
     }
   }
 }

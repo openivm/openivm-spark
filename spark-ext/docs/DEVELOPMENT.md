@@ -186,5 +186,8 @@ covers the devcontainer definition, npm lockfile, SBT build definitions, native
 pins, and target pins. `DUCKDB_REF` and `DUCKDB_COMMIT` in `pins.env`
 select the same DuckDB release for the official CLI and native
 extension. The compiler dynamically loads the extension through the CLI; the
-project does not use DuckDB JDBC. `NATIVE_BUILD_JOBS` bounds native build
-parallelism (default 16); lower it on shared builders.
+project does not use DuckDB JDBC. The image also ships the `libstdc++.so.6`
+and `libgcc_s.so.1` the CLI loads, and assembly builds fail unless
+`OPENIVM_NATIVE_DIR` provides both beside `duckdb` and `openivm.duckdb_extension`.
+`NATIVE_BUILD_JOBS` bounds native build parallelism (default 16); lower it on
+shared builders.

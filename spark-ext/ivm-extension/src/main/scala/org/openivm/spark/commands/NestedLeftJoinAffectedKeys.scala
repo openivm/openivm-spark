@@ -257,7 +257,7 @@ private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with
     def sourceOf(node: LogicalPlan): Option[String] = Option(pinned.get(node)).orElse {
       val id = node match {
         case v: View if MvProjectionSource.isProjection(v) => Some(v.desc.identifier)
-        case r: LogicalRelation                            => r.catalogTable.map(_.identifier)
+        case r: LogicalRelation                            => WindowRefreshSources.identifier(r)
         case _                                             => None
       }
       id.flatMap(i =>
@@ -350,7 +350,7 @@ private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with
       !lineage.forall { key =>
         val compiledBase = parser.parseTableIdentifier(key.relation)
         (resolver(base.table, compiledBase.table) && base.database == compiledBase.database) ||
-        (lookupCut.nonEmpty && compiledBase.database.isEmpty &&
+        ((isCdf || lookupCut.nonEmpty) && compiledBase.database.isEmpty &&
           resolver(compiledBase.table, s"openivm_source_snapshot_${base.table}"))
       }
     ) return None
@@ -360,7 +360,7 @@ private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with
     // key after cancelling identical before/after rows. A lookup's key can
     // have few values and make a sparse change rewrite unrelated base rows.
     val compactBase = !typedReplacement && lineage.isEmpty && isCdf &&
-      MvCatalog.lookup(spark, base).exists(_.refreshType == RefreshTypeCode.FullRefresh)
+      MvCatalog.lookupRelation(spark, base).exists(_.refreshType == RefreshTypeCode.FullRefresh)
     def firstLookup(node: LogicalPlan): Option[Join] = node match {
       case join: Join            => firstLookup(join.left).orElse(Some(join))
       case other if unary(other) => firstLookup(other.children.head)
