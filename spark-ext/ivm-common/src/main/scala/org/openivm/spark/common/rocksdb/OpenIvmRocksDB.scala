@@ -139,6 +139,32 @@ object OpenIvmRocksDB {
       parts.drop(3)
     }
 
+  /** An older writer preserves the native head but cannot advance it. Only a private restore may bridge
+    * that gap, and only when every intervening manifest survives and names a legacy transaction.
+    */
+  private def requireLegacySuffix(
+      db: RocksDB,
+      manifests: Path,
+      store: String,
+      version: Long,
+      head: Array[Byte]
+  ): Unit = {
+    val parts = RocksDBCodec.splitComposite(head).map(RocksDBCodec.fromUtf8)
+    val prior = parts.headOption
+      .flatMap(v => scala.util.Try(v.toLong).toOption)
+      .filter(v => v > 0 && v < version)
+      .getOrElse(throw new IOException(Incomplete))
+    if (parts.lift(2) != Some(store) || parts(1).trim.isEmpty || parts.head != prior.toString)
+      throw new IOException(Incomplete)
+    val retained = versionsIn(manifests)
+    if (retained.head <= prior && manifestTxn(manifests, prior) != parts(1)) throw new IOException(Incomplete)
+    val suffix = retained.filter(_ > prior)
+    if (suffix.size.toLong != version - prior) throw new IOException(Incomplete)
+    suffix.zipWithIndex.foreach { case (v, index) =>
+      if (v != prior + index + 1 || !legacyCommit(db, manifestTxn(manifests, v))) throw new IOException(Incomplete)
+    }
+  }
+
   /** Upgrade only the private copy, before the restore becomes visible to readers. */
   private[rocksdb] def sealRestoredStore(root: Path, store: String, generation: Option[String]): Unit = {
     val path      = root.resolve(store)
@@ -162,24 +188,8 @@ object OpenIvmRocksDB {
           restored.withSession {
             val internal = restored.cf(InternalTxnColumnFamilyName)
             if (!sealedCommit(restored.dbHandle, internal)) {
-              // An older writer preserves the native head but cannot advance it. Only a private restore may
-              // bridge that gap, and only across an uninterrupted retained suffix of legacy transactions.
               Option(restored.dbHandle.get(internal, NativeHead)).foreach { bytes =>
-                val parts = RocksDBCodec.splitComposite(bytes).map(RocksDBCodec.fromUtf8)
-                val prior = parts.headOption
-                  .flatMap(v => scala.util.Try(v.toLong).toOption)
-                  .filter(v => v > 0 && v < version)
-                  .getOrElse(throw new IOException(Incomplete))
-                val suffix = versionsIn(manifests).filter(_ > prior)
-                if (
-                  parts.lift(2) != Some(store) || parts(1).isEmpty || parts.head != prior.toString ||
-                  suffix.size.toLong != version - prior ||
-                  !suffix.zipWithIndex.forall { case (v, i) =>
-                    v == prior + i + 1 && legacyCommit(restored.dbHandle, manifestTxn(manifests, v))
-                  } ||
-                  (Files
-                    .exists(manifests.resolve(s"$ManifestPrefix$prior")) && manifestTxn(manifests, prior) != parts(1))
-                ) throw new IOException(Incomplete)
+                requireLegacySuffix(restored.dbHandle, manifests, store, version, bytes)
               }
               restored.sealLegacyCommit(Some(store +: generation.toList), restoredHead = true)
             }
