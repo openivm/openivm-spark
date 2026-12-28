@@ -44,13 +44,16 @@ class FabricStatusBridgeSpec extends AnyFunSpec with StreamingTableTestFixture {
       val schema            = spark.sql("SHOW OPENIVM INSIGHTS FOR REQUEST 'fpoll' AFTER 0 LIMIT 1").schema
       val first             = page(0L)
       spark.sql("OPENIVM INSIGHTS END REQUEST 'fpoll' STATUS SUCCEEDED").collect()
-      val cursor    = first.get(0).getLong(schema.fieldIndex("next_sequence"))
-      val second    = page(cursor)
-      val sequences = Seq(first, second).map(_.get(1).getLong(schema.fieldIndex("sequence")))
-      sequences shouldBe Seq(1L, 2L)
-      val end = second.get(0).getLong(schema.fieldIndex("next_sequence"))
+      val complete = spark.sql("SHOW OPENIVM INSIGHTS FOR REQUEST 'fpoll' AFTER 0 LIMIT 100").collect().tail
+      complete.length should be > 1
+      val pages = complete.tail.scanLeft(first) { (previous, _) =>
+        page(previous.get(0).getLong(schema.fieldIndex("next_sequence")))
+      }
+      val sequence = schema.fieldIndex("sequence")
+      pages.map(_.get(1).getLong(sequence)).toSeq shouldBe complete.map(_.getLong(sequence)).toSeq
+      val end = pages.last.get(0).getLong(schema.fieldIndex("next_sequence"))
       page(end).size() shouldBe 1
-      for (after <- Seq(0L, cursor, end))
+      for (after <- Seq(0L, first.get(0).getLong(schema.fieldIndex("next_sequence")), end))
         checkPoll(s"SHOW OPENIVM INSIGHTS FOR REQUEST 'fpoll' AFTER $after LIMIT 1") {
           FabricStatusBridge.showOpenIvmInsights(spark, "fpoll", after, 1)
         }

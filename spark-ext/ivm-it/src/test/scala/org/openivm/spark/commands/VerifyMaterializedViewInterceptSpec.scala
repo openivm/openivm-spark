@@ -1,5 +1,6 @@
 package org.openivm.spark.commands
 
+import com.fasterxml.jackson.databind.node.ObjectNode
 import org.openivm.spark.parity.base.InterceptMode
 
 class VerifyMaterializedViewInterceptSpec extends VerifyMaterializedViewSpecBase("verify-mv-int") with InterceptMode {
@@ -16,6 +17,11 @@ class VerifyMaterializedViewInterceptSpec extends VerifyMaterializedViewSpecBase
     val refreshed = verify("vmi_agg")
     outcome(refreshed) shouldBe (("PASS", null))
     versions(refreshed) shouldBe Map("default.vmi_src" -> 2L)
+
+    val stale = rerecord(refreshed.getAs[String]("refresh_id"), "stale") { evidence =>
+      evidence.get("sources").get(0).asInstanceOf[ObjectNode].put("version", 1L)
+    }
+    outcome(verify("vmi_agg", Some(stale))) shouldBe (("FAIL", "ROWS_DIFFER"))
 
     sql("ALTER MATERIALIZED VIEW vmi_agg SET REFRESH POLICY FULL").collect()
     sql("INSERT INTO vmi_src VALUES (3, 30)")
