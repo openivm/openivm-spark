@@ -185,10 +185,13 @@ named error. They read only the newest generation, so older V3 generations
 behind a newer V2 one do not stop them.
 
 The `OPENIVM_STATE_SNAPSHOT_V3` completion record proves the length and
-SHA-256 of an 88-byte root manifest. It contains aggregate file and byte
-counts and the reference to a compressed directory page. Stable hash prefixes
-group files by store and then by path within a large store. A leaf holds up
-to 256 files and expands to at most 256 KiB. Files of up to 8 KiB are inline.
+SHA-256 of the root manifest. A root in a generation-scoped object namespace
+is 112 bytes; a legacy root in the shared pre-namespace object area is 88
+bytes. The additional 24 bytes store the generation timestamp and UUID. The
+manifest contains aggregate file and byte counts and the reference to a
+compressed directory page. Stable hash prefixes group files by store and then
+by path within a large store. A leaf holds up to 256 files and expands to at
+most 256 KiB. Files of up to 8 KiB are inline.
 Larger files use blocks of up to 8 MiB and, if needed, a tree of block
 references. The encoder samples the block and uses DEFLATE only when the
 result is smaller. A reference shorter than the expected block length
