@@ -68,8 +68,8 @@ private[commands] object CalendarAggregate {
     def changes(input: Inputs): Option[Update] = keys.signedChanges(input).map { signed =>
       val affected = signed.drop(DistinctPresence.SignColumn).distinct()
       val current  = input.pinned.bind(input.spark, frozen.child, (_, _) => ())
-      def rows = {
-        val right = affected.queryExecution.analyzed
+      def rows(keys: org.apache.spark.sql.DataFrame) = {
+        val right = keys.queryExecution.analyzed
         // A projected key may also be a bare attribute of the current input.
         val changed = Project(right.output.map(a => Alias(a, a.name)()), right)
         val matches = frozen.groupingExpressions

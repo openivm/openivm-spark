@@ -3204,8 +3204,24 @@ file that reads as an insert, and the view refreshes. A view
 whose query reads the clock still refreshes. The check
 costs one aggregate of the change rows. Set
 `spark.openivm.refresh.netZeroReloadSkip.enabled=false` to turn it off.
-Inputs that `UPDATE` or `MERGE` changed are checked only with
+The whole-source probe for inputs that `UPDATE` or `MERGE` changed runs only with
 `spark.openivm.refresh.runtimeEmptyDeltaSkip.enabled=true`.
+
+Independently, refreshes cancel balanced change images on the columns each
+consumer reads, including filter and ordering columns, when the query is
+value-determined and those columns can be compared exactly. This also applies
+to signed intercept-mode cascades. An upstream timestamp restamp therefore
+does not rewrite a downstream view that never reads that timestamp. If all
+registered inputs become empty after this cancellation, refresh verifies and
+consumes the input cut without a target write, even with the optional
+whole-source probe disabled. This default skip does not apply to clocked
+queries, recovery or source-rebaselining work. Mixed batches keep their real changes and signed
+multiplicities; floating-point bit patterns and malformed-text safeguards
+remain in force.
+
+The bounded terminal-projection fold also consolidates signed changes before
+publishing its replacement. A balanced restamp therefore consumes its input cut
+without replacing a terminal view's files, including with compact writes enabled.
 
 ## Opt-in running-window refresh
 
@@ -3446,6 +3462,13 @@ use estimated or measured bytes to limit the number of writers. The target is
 `spark.databricks.delta.autoCompact.maxFileSize`. This does not require Spark
 to change the partitioning of cached plans. Already computed rows can be
 coalesced; larger inputs that still need computation are redistributed.
+
+Calendar key replacements plan their key producer before registering the SQL
+cache. Each repair consumer reads that same staged key set, so an explicit
+`spark.sql.optimizer.canChangeCachedPlanOutputPartitioning=false` does not force
+the producer to materialize every configured shuffle partition. The setting is
+not overridden, unrelated caller caches keep their partitioning, and the staged
+keys are unpersisted after the replacement.
 
 For keyed replacements and MERGEs that would otherwise write one file per
 shuffle partition, the refresh can enable Delta optimized write for the

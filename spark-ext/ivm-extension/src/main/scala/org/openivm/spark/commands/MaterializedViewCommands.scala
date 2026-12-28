@@ -14156,8 +14156,13 @@ case class RefreshMaterializedViewCommand(
             CompactCdfWrite.priorState(signed.get, meta, provenTerminal) match {
               case Some(old) =>
                 profile.timeStep("terminal_projection_fold") {
-                  val next = NetProjection.replacement(old, signed.get, recordSmallGroup)
-                  CompactCdfWrite.publishTerminal(next, meta, profile)
+                  val changes = NetProjection.consolidateChanges(signed.get, recordSmallGroup)
+                  WindowRankOne.withStagedChanges(changes) { net =>
+                    if (!net.isEmpty) {
+                      val next = NetProjection.replacement(old, net, recordSmallGroup)
+                      CompactCdfWrite.publishTerminal(next, meta, profile)
+                    }
+                  }
                 }
               case None =>
                 projectionOutput = projectionTarget
@@ -14699,13 +14704,35 @@ case class RefreshMaterializedViewCommand(
                           if (partitionedWindow || strictGroup || projectedLayoutAllowed)
                             coverage.foreach(view => registeredCdfDeltaViews(view.batch) = view)
                         case _ =>
-                          propagation.registerSourceDeltaView(
+                          val sql = propagation.registerSourceDeltaView(
                             spark,
                             qualTable,
                             schema,
                             tableBatches,
                             sourceRead.get(qualTable)
                           )
+                          val signedImages = tableBatches.nonEmpty && tableBatches.forall {
+                            case batch: StagingChangeBatch =>
+                              batch.deltas.forall { delta =>
+                                import StagingDelta.OpTypes._
+                                Set(Insert, Delete, UpdateBefore, UpdateAfter, MvViewDelta)(delta.opType)
+                              }
+                            case _ => false
+                          }
+                          if (signedImages && !batchInsertOnly)
+                            imageColumns.get(qualTable).foreach { columns =>
+                              val deltaView = StagingDeltaView.deltaViewName(qualTable)
+                              val rows      = spark.table(quoteCol(deltaView))
+                              val netted    = NetProjection.withoutCancelledSignedImages(rows, columns)
+                              if (!(netted eq rows)) {
+                                nettedImages += qualTable
+                                stagedImages += netted
+                                netted.persist(org.apache.spark.storage.StorageLevel.MEMORY_AND_DISK)
+                                netted.createOrReplaceTempView(deltaView)
+                                profile.appendStep("change_images_netted", s"source=$qualTable", 0L)
+                              }
+                            }
+                          sql
                       }
                   }
                   registrationSucceeded = true
@@ -14777,7 +14804,11 @@ case class RefreshMaterializedViewCommand(
             }
           }
 
-          if (FeatureGate.runtimeEmptyDeltaSkipEnabled(spark)) {
+          val cancelledInputSkip = nettedImages.nonEmpty && !initializingPolicy && !forcedFull && !clocked &&
+            stateLag.isEmpty && layoutBatches.isEmpty && wrapperResets.isEmpty && preparedSourceAdvance.isEmpty &&
+            cdfRebaselineReasons.isEmpty && executionSnapshotPinsByQualified.isEmpty &&
+            MvDeterminism.varyingExpressions(originalAnalyzed).isEmpty
+          if (FeatureGate.runtimeEmptyDeltaSkipEnabled(spark) || cancelledInputSkip) {
             val projectedUnionUnchanged =
               if (
                 spark.sparkContext.getConf.getBoolean(AppendOnlyProjection.UnionNetZeroEnabledKey, false) &&
@@ -14800,11 +14831,12 @@ case class RefreshMaterializedViewCommand(
               }
               else None
             def anyDeltaRows: Boolean = {
-              val useStageStats = propagation.requiresDmlInterception && preparedSourceAdvance.isEmpty &&
-                layoutBatches.isEmpty && spark.sparkContext.getConf.getBoolean(
-                  "spark.openivm.refresh.stagedRowPresence.enabled",
-                  false
-                )
+              val useStageStats =
+                nettedImages.isEmpty && propagation.requiresDmlInterception && preparedSourceAdvance.isEmpty &&
+                  layoutBatches.isEmpty && spark.sparkContext.getConf.getBoolean(
+                    "spark.openivm.refresh.stagedRowPresence.enabled",
+                    false
+                  )
               val unresolved = Vector.newBuilder[String]
               val knownPresent = useStageStats && meta.sourceTables.exists { qualTable =>
                 StagingDeltaView.sourceHasRowsFromStats(spark, byTable.getOrElse(qualTable, Seq.empty)) match {

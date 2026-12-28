@@ -84,12 +84,14 @@ private[commands] object CalendarRanking extends PredicateHelper {
       // of its key. Keep both images until after extracting the key set.
       val affected = changes.flatten.reduce(_ union _).drop(DistinctPresence.SignColumn).distinct()
       val current  = input.pinned.bind(input.spark, frozen, (_, _) => (), pinSmallInputs = true)
-      WindowActiveKeys.scopedPlan(current, affected.queryExecution.analyzed, names).map { scoped =>
+      def scoped(keys: org.apache.spark.sql.DataFrame) =
+        WindowActiveKeys.scopedPlan(current, keys.queryExecution.analyzed, names)
+      scoped(affected).map { _ =>
         Update(
           reason,
           () =>
-            input.replaceKeys(affected, _ => StreamingDatasetAccess.ofRows(input.spark, current)) {
-              StreamingDatasetAccess.ofRows(input.spark, scoped)
+            input.replaceKeys(affected, _ => StreamingDatasetAccess.ofRows(input.spark, current)) { staged =>
+              StreamingDatasetAccess.ofRows(input.spark, scoped(staged).get)
             }
         )
       }

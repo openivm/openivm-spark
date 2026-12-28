@@ -526,9 +526,9 @@ private[commands] object CalendarHistory extends PredicateHelper {
         )
       }
       () =>
-        input.replaceKeys(affected, literals, keepDistinct = true, alternatives = dates +: entities.toSeq) {
+        input.replaceKeys(affected, literals, keepDistinct = true, alternatives = dates +: entities.toSeq) { staged =>
           selected { (key, day, p) =>
-            val rel    = affected.select(spec.name, spec.date).queryExecution.analyzed
+            val rel    = staged.select(spec.name, spec.date).queryExecution.analyzed
             val fields = rel.output.map(a => Alias(a, a.name)())
             val cond   = And(EqualNullSafe(key, fields.head.toAttribute), EqualNullSafe(day, fields.last.toAttribute))
             Join(p, Project(fields, rel), LeftSemi, Some(cond), JoinHint.NONE)
