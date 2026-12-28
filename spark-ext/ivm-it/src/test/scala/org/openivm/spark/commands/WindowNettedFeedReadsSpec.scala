@@ -131,5 +131,28 @@ package org.openivm.spark.commands {
         read should be <= 2L * Feed
       }
     }
+
+    it("does not stage the images for a repair of the changed keys, which nets the feeds itself") {
+      sql("CREATE TABLE wnfr_f (id BIGINT, k BIGINT, ts TIMESTAMP, note STRING) USING DELTA")
+      sql("CREATE TABLE wnfr_d (k BIGINT, name STRING, note STRING) USING DELTA")
+      sql("INSERT INTO wnfr_f SELECT id, id % 50, timestamp_seconds(1700000000 + id), 'a' FROM range(1000)")
+      sql("INSERT INTO wnfr_d SELECT id, concat('n', id), 'a' FROM range(50)")
+      val ranked =
+        "SELECT id, k, name, rn FROM (SELECT f.id, f.k, d.name, ROW_NUMBER() OVER (PARTITION BY f.k " +
+          "ORDER BY f.ts DESC, f.id, d.name) AS rn FROM wnfr_f f LEFT JOIN wnfr_d d ON f.k = d.k) WHERE rn = 1"
+      sql(s"CREATE MATERIALIZED VIEW wnfr_k REFRESH POLICY INCREMENTAL STRICT AS $ranked")
+      // One change each that the view reads, and one that it doesn't.
+      sql("UPDATE wnfr_f SET ts = timestamp_seconds(1800000000) WHERE id = 7")
+      sql("UPDATE wnfr_f SET note = 'b' WHERE id = 8")
+      sql("UPDATE wnfr_d SET name = 'moved' WHERE k = 9")
+      sql("UPDATE wnfr_d SET note = 'b' WHERE k = 10")
+      RefreshProfileCatalog.removeAll(spark)
+      refreshMv("wnfr_k")
+      assertMvCorrect("wnfr_k", ranked)
+      val taken = steps("wnfr_k")
+      taken should contain("change_images_netted")
+      taken should contain("window_partition_keys")
+      taken should not contain "change_images_staged"
+    }
   }
 }

@@ -175,7 +175,8 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
       finally sc.clearJobGroup()
       org.apache.spark.OpenIvmCostCountBus.drain(sc)
       join.metrics("fallback").value shouldBe fallbacks
-      sc.statusTracker.getJobIdsForGroup(group).length should be <= 2
+      // The rejected side is followed by one read of the other side, which exceeds the budget too.
+      sc.statusTracker.getJobIdsForGroup(group).length should be <= 2 + fallbacks.toInt
     }
   }
 
@@ -195,6 +196,42 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
       query.collect().map(_.getString(0)).sorted.toList shouldBe List("1", "2")
       join.metrics("fallback").value shouldBe 0L
       join.metrics("dataSize").value should (be > 0L and be <= budget)
+    }
+  }
+
+  it("ships only the matching rows of a lookup over the budget that a few rows probe") {
+    import org.apache.spark.sql.execution.joins.BudgetedHashJoinExec
+    import org.openivm.spark.optimizer.BroadcastBoundedSides
+    val s = spark.newSession()
+    s.conf.set("spark.sql.adaptive.enabled", "false")
+    s.conf.set("spark.sql.autoBroadcastJoinThreshold", "-1")
+    s.range(8192)
+      .selectExpr("IF(id % 64 = 0, NULL, CAST(id % 4096 AS STRING)) AS k", "id AS v", "repeat('a', 256) AS payload")
+      .coalesce(1)
+      .write
+      .format("parquet")
+      .saveAsTable("sw_large_lookup")
+    // Two matches, a lookup without any, a NULL key and a duplicate.
+    s.sql("SELECT * FROM VALUES ('1', 1L), ('1', 2L), ('none', 3L), (CAST(NULL AS STRING), 4L), ('7', 5L) t(k, n)")
+      .write
+      .format("parquet")
+      .saveAsTable("sw_few_rows")
+    val lookup = s.table("sw_large_lookup")
+    val few    = s.table("sw_few_rows")
+    val on     = few("k") === lookup("k") && lookup("v") > few("n")
+    Seq("inner", "left_outer", "left_semi", "left_anti").foreach { how =>
+      def query = few.join(lookup, on, how)
+      s.conf.set(BroadcastBoundedSides.BudgetKey, "1048576")
+      val q    = query
+      val join = q.queryExecution.executedPlan.collectFirst { case j: BudgetedHashJoinExec => j }.get
+      withClue(how) {
+        val actual = q.collect().map(_.toString).sorted.toList
+        // An inner join may build the smaller side, which fits as it is.
+        join.metrics("fallback").value shouldBe 0L
+        join.metrics("dataSize").value should (be > 0L and be <= 2 * 1048576L)
+        s.conf.set(BroadcastBoundedSides.BudgetKey, "-1")
+        actual shouldBe query.collect().map(_.toString).sorted.toList
+      }
     }
   }
 

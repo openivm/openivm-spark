@@ -6,14 +6,16 @@ import org.apache.spark.internal.config.MAX_RESULT_SIZE
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{Attribute, BindReferences, Expression, UnsafeProjection, UnsafeRow}
-import org.apache.spark.sql.catalyst.optimizer.{BuildLeft, BuildSide}
-import org.apache.spark.sql.catalyst.plans.JoinType
+import org.apache.spark.sql.catalyst.optimizer.{BuildLeft, BuildRight, BuildSide}
+import org.apache.spark.sql.catalyst.plans.{JoinType, LeftSemi}
 import org.apache.spark.sql.execution.{BinaryExecNode, LeafExecNode, RDDScanExec, SparkPlan}
 import org.apache.spark.sql.execution.exchange.EnsureRequirements
 import org.apache.spark.sql.execution.metric.{SQLMetric, SQLMetrics}
 import org.openivm.spark.optimizer.BroadcastBoundedSides
 
-/** Statistics only nominate a build side. Ship the measured Spark hash table or execute a shuffle join. */
+/** Statistics only nominate a build side. Ship the measured Spark hash table, or that of the rows a few probe rows
+  * match, or execute a shuffle join.
+  */
 case class BudgetedHashJoinExec(
     leftKeys: Seq[Expression],
     rightKeys: Seq[Expression],
@@ -45,28 +47,71 @@ case class BudgetedHashJoinExec(
 
   private def executeJoin(): RDD[InternalRow] = {
     val budget = BroadcastBoundedSides.budget(session.sessionState.conf, domainBudget).min((8L << 30) - 1)
-    val plan   = if (buildSide == BuildLeft) left else right
-    val keys   = if (buildSide == BuildLeft) leftKeys else rightKeys
+    val (build, buildKeys, probe, probeKeys) =
+      if (buildSide == BuildLeft) (left, leftKeys, right, rightKeys) else (right, rightKeys, left, leftKeys)
+    def joined(join: SparkPlan => SparkPlan => SparkPlan, buildInput: SparkPlan, probeInput: SparkPlan) =
+      if (buildSide == BuildLeft) join(buildInput)(probeInput) else join(probeInput)(buildInput)
     // Keep nested joins and their shuffle dependencies if the parent falls back.
-    lazy val buildRows = plan.execute()
-    def fallback(): RDD[InternalRow] = {
-      longMetric("fallback") += 1L
-      val reused =
-        RDDScanExec(plan.output, buildRows, "measured build side", plan.outputPartitioning, plan.outputOrdering)
-      val join = if (buildSide == BuildLeft) shuffled.copy(left = reused) else shuffled.copy(right = reused)
-      EnsureRequirements().apply(join).execute()
-    }
-    if (budget <= 0L) return fallback()
+    lazy val buildRows = scan(build, build.execute(), "measured build side")
+    lazy val probeRows = scan(probe, probe.execute(), "measured probe side")
+    def broadcast(table: Broadcast[HashedRelation], probeInput: SparkPlan): RDD[InternalRow] =
+      joined(
+        l => r => BroadcastHashJoinExec(leftKeys, rightKeys, joinType, buildSide, condition, l, r),
+        BudgetedBroadcastInput(build.output, table),
+        probeInput
+      ).execute()
 
-    // A compressed scan can expand far beyond its estimate in a single partition. Bound each task's reply before it
-    // crosses the executor/driver boundary. One job reads every partition: a job for each costs more than the join
-    // when the rows are spread over hundreds of nearly empty ones. The replies together stay within half the result
-    // size the driver accepts.
+    if (budget > 0L) {
+      collect(buildRows, budget).flatMap(ship(_, buildKeys, build.output, budget)) match {
+        case Some(table) => return broadcast(table, probe)
+        case None        =>
+          // Every join type here keeps only the build rows that match. Of a large lookup probed by a few changed rows
+          // these can fit, and finding them doesn't shuffle the lookup.
+          for {
+            few  <- collect(probeRows, budget)
+            keys <- ship(few, probeKeys, probe.output, budget)
+            found <- collect(
+              BroadcastHashJoinExec(
+                buildKeys,
+                probeKeys,
+                LeftSemi,
+                BuildRight,
+                None,
+                buildRows,
+                BudgetedBroadcastInput(probe.output, keys)
+              ),
+              budget
+            )
+            table <- ship(found, buildKeys, build.output, budget)
+          } {
+            val local = sparkContext.parallelize(few.rows.toIndexedSeq, 1)
+            return broadcast(table, RDDScanExec(probe.output, local, "measured probe rows"))
+          }
+      }
+    }
+    longMetric("fallback") += 1L
+    EnsureRequirements()
+      .apply(joined(l => r => shuffled.copy(left = l, right = r), buildRows, if (budget > 0L) probeRows else probe))
+      .execute()
+  }
+
+  private def scan(plan: SparkPlan, rows: RDD[InternalRow], name: String) =
+    RDDScanExec(plan.output, rows, name, plan.outputPartitioning, plan.outputOrdering)
+
+  /** The rows of `plan`, or None if they exceed `budget`.
+    *
+    * A compressed scan can expand far beyond its estimate in a single partition. Bound each task's reply before it
+    * crosses the executor/driver boundary. One job reads every partition: a job for each costs more than the join when
+    * the rows are spread over hundreds of nearly empty ones. The replies together stay within half the result size the
+    * driver accepts.
+    */
+  private def collect(plan: SparkPlan, budget: Long): Option[Measured] = {
     val attrs     = plan.output
     val maxResult = sparkContext.conf.get(MAX_RESULT_SIZE)
     val replies   = if (maxResult > 0L) (maxResult / 2 / budget).max(1L) else Long.MaxValue
     val tasks     = replies.min(sparkContext.defaultParallelism.max(1).toLong).toInt
-    val batches = buildRows
+    val batches = plan
+      .execute()
       .coalesce(tasks)
       .mapPartitions { it =>
         val project = UnsafeProjection.create(attrs, attrs)
@@ -81,33 +126,44 @@ case class BudgetedHashJoinExec(
       }
       .collect()
     val bytes = batches.map(_._1).sum
-    if (bytes > budget) return fallback()
-    val rows = Array.newBuilder[InternalRow]
-    batches.foreach { case (_, batch) => rows ++= batch }
+    if (bytes > budget) None
+    else {
+      val rows = Array.newBuilder[InternalRow]
+      batches.foreach { case (_, batch) => rows ++= batch }
+      Some(Measured(rows.result(), bytes))
+    }
+  }
+
+  /** The broadcast hash table of `input`, or None if the built table exceeds `budget`. */
+  private def ship(
+      input: Measured,
+      keys: Seq[Expression],
+      attrs: Seq[Attribute],
+      budget: Long
+  ): Option[Broadcast[HashedRelation]] = {
     val bound = BindReferences.bindReferences(HashJoin.rewriteKeyExpr(keys), attrs)
-    val table = HashedRelationBroadcastMode(bound).transform(rows.result())
+    val table = HashedRelationBroadcastMode(bound).transform(input.rows)
     // A table on text or composite keys reports whole memory pages, up to 64 MiB for a single row. The unused rest of
     // its last page isn't shipped, so it doesn't count.
     val size = table match {
-      case paged: UnsafeHashedRelation => bytes.max(paged.estimatedSize - SparkEnv.get.memoryManager.pageSizeBytes)
-      case other                       => other.estimatedSize
+      case paged: UnsafeHashedRelation =>
+        input.bytes.max(paged.estimatedSize - SparkEnv.get.memoryManager.pageSizeBytes)
+      case other => other.estimatedSize
     }
     if (size > budget) {
       table.close()
-      fallback()
+      None
     } else {
-      val sent = sparkContext.broadcastInternal(table, serializedOnly = true)
       longMetric("dataSize") += size
-      val held = BudgetedBroadcastInput(attrs, sent)
-      val l    = if (buildSide == BuildLeft) held else left
-      val r    = if (buildSide == BuildLeft) right else held
-      BroadcastHashJoinExec(leftKeys, rightKeys, joinType, buildSide, condition, l, r).execute()
+      Some(sparkContext.broadcastInternal(table, serializedOnly = true))
     }
   }
 
   override protected def withNewChildrenInternal(l: SparkPlan, r: SparkPlan): BudgetedHashJoinExec =
     copy(left = l, right = r)
 }
+
+private final case class Measured(rows: Array[InternalRow], bytes: Long)
 
 private case class BudgetedBroadcastInput(output: Seq[Attribute], relation: Broadcast[HashedRelation])
     extends LeafExecNode {
