@@ -10,6 +10,7 @@ import org.openivm.spark.common.{
   CdfChangeAvailability,
   CdfWatermarkCatalog,
   DeltaTableVersion,
+  FeatureGate,
   MvCatalog
 }
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
@@ -18,7 +19,8 @@ class IdleSourceCheckpointSpec extends IvmParitySpecBase("idle-source-checkpoint
   override protected def extraSparkConf: Map[String, String] = Map(
     "spark.databricks.delta.properties.defaults.enableChangeDataFeed" -> "true",
     "spark.databricks.delta.schema.autoMerge.enabled"                 -> "true",
-    "spark.sql.session.timeZone"                                      -> "UTC"
+    "spark.sql.session.timeZone"                                      -> "UTC",
+    FeatureGate.StateSyncAsyncEnabledKey                               -> "false"
   )
 
   private val baselineVersion = 9L
