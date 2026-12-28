@@ -152,6 +152,33 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
     }
   }
 
+  it("reads a build side of many partitions in one job, whether or not it fits the budget") {
+    import org.apache.spark.sql.execution.joins.BudgetedHashJoinExec
+    import org.openivm.spark.optimizer.BroadcastBoundedSides
+    val session = spark.newSession()
+    session.conf.set("spark.sql.adaptive.enabled", "false")
+    session.conf.set("spark.sql.autoBroadcastJoinThreshold", "-1")
+    session.conf.set("spark.sql.defaultSizeInBytes", "1024")
+    val source = session.range(0, 100, 1, 2).selectExpr("id AS k")
+    val rows   = session.range(0, 50, 1, 200).selectExpr("id AS k")
+    val keys   = session.createDataFrame(rows.rdd, rows.schema)
+    val sc     = session.sparkContext
+    // Every reply fits the smaller budget. Only their sum exceeds it.
+    Seq(10485760L -> 0L, 512L -> 1L).foreach { case (limit, fallbacks) =>
+      session.conf.set(BroadcastBoundedSides.BudgetKey, "10485760")
+      val query = source.join(keys, Seq("k"), "left_semi")
+      val join  = query.queryExecution.executedPlan.collectFirst { case j: BudgetedHashJoinExec => j }.get
+      session.conf.set(BroadcastBoundedSides.BudgetKey, limit.toString)
+      val group = s"budgeted-build-$limit"
+      sc.setJobGroup(group, group)
+      try query.collect().map(_.getLong(0)).sorted.toList shouldBe (0L until 50L).toList
+      finally sc.clearJobGroup()
+      org.apache.spark.OpenIvmCostCountBus.drain(sc)
+      join.metrics("fallback").value shouldBe fallbacks
+      sc.statusTracker.getJobIdsForGroup(group).length should be <= 2
+    }
+  }
+
   it("shuffles compressed and underreported build sides without replaying a nested join") {
     import org.apache.spark.sql.execution.joins.BudgetedHashJoinExec
     import org.openivm.spark.optimizer.BroadcastBoundedSides
