@@ -281,10 +281,12 @@ class NestedWindowRefreshCdfSpec extends IvmParitySpecBase("nested-window-refres
         "(2, TIMESTAMP'2026-12-21 00:00:00', 'c', 3)"
     )
     val l      = latest("nwr_no_src")
-    val ranked = l + "SELECT NTILE(2) OVER (ORDER BY l.k) AS r, l.* FROM l"
+    val tiled  = l + "SELECT NTILE(2) OVER (ORDER BY l.k) AS r, l.* FROM l"
     val hidden = l + "SELECT ROW_NUMBER() OVER (ORDER BY l.v, struct(*)) AS r, l.k FROM l"
     Seq(
-      "nwr_no_rank" -> ranked -> "over all rows sits in a view with a partitioned window",
+      "nwr_no_tile"   -> tiled -> "ntile() over all rows sits in a view with a partitioned window",
+      "nwr_no_offset" -> (l + "SELECT l.*, LAG(l.v, 2) OVER (ORDER BY l.k) prev FROM l") ->
+        "lag() over all rows sits in a view with a partitioned window",
       "nwr_no_avg" -> ("SELECT k, v, AVG(n) OVER () AS mean, " +
         "ROW_NUMBER() OVER (PARTITION BY k ORDER BY t DESC, struct(*)) AS rn FROM nwr_no_src") ->
         "AVG of a DECIMAL column"
@@ -294,14 +296,14 @@ class NestedWindowRefreshCdfSpec extends IvmParitySpecBase("nested-window-refres
       error.getMessage should include(reason)
       spark.catalog.tableExists(view) shouldBe false
     }
-    val plan = sql(s"EXPLAIN CREATE MATERIALIZED VIEW nwr_no_rank REFRESH POLICY INCREMENTAL STRICT AS $ranked")
+    val plan = sql(s"EXPLAIN CREATE MATERIALIZED VIEW nwr_no_tile REFRESH POLICY INCREMENTAL STRICT AS $tiled")
       .head()
       .getAs[String]("plan")
-    plan should include("over all rows sits in a view")
-    create("nwr_no_auto", ranked, policy = "AUTO")
+    plan should include("- OPERATOR_NOT_INCREMENTALIZABLE: ntile() over all rows sits in a view")
+    create("nwr_no_auto", tiled, policy = "AUTO")
     intercept[AnalysisException](
       sql("ALTER MATERIALIZED VIEW nwr_no_auto SET REFRESH POLICY INCREMENTAL STRICT")
-    ).getMessage should include("over all rows sits in a view")
+    ).getMessage should include("OPERATOR_NOT_INCREMENTALIZABLE: ntile() over all rows")
     // A ROW_NUMBER ordered by columns the view doesn't output keeps them as hidden sort keys (#374).
     maintains(
       Seq("nwr_no_hidden" -> hidden),
@@ -316,7 +318,10 @@ class NestedWindowRefreshCdfSpec extends IvmParitySpecBase("nested-window-refres
 
   it("repairs global ranks with peers and offsets beside partitioned windows") {
     sql("CREATE TABLE nwr_peer_src (k INT, t INT, v STRING) USING DELTA")
-    sql("INSERT INTO nwr_peer_src VALUES (NULL,1,'n'), (1,1,'a'), (2,1,'b'), (2,2,'c'), (4,1,NULL), (5,1,'z')")
+    sql(
+      "INSERT INTO nwr_peer_src VALUES (NULL,1,'n'), (1,1,'a'), (2,1,'b'), (2,2,'c'), " +
+        "(4,1,NULL), (5,1,'z'), (9,1,'q'), (10,1,'r')"
+    )
     val base =
       "WITH p AS (SELECT k, t, v, ROW_NUMBER() OVER (PARTITION BY k ORDER BY t, struct(*)) rn FROM nwr_peer_src) "
     val grouped = base + ", g AS (SELECT k, MAX(v) v, MAX(rn) n FROM p GROUP BY k) "
@@ -334,5 +339,14 @@ class NestedWindowRefreshCdfSpec extends IvmParitySpecBase("nested-window-refres
         "UPDATE nwr_peer_src SET k = 6 WHERE k IS NULL"
       )
     )
+    Seq("nwr_peer_lag", "nwr_peer_lead").foreach { view =>
+      spark.read
+        .format("delta")
+        .option("readChangeFeed", "true")
+        .option("startingVersion", mvDataVersion(view))
+        .load(mvDataLocation(view))
+        .where("k = 10")
+        .count() shouldBe 0L
+    }
   }
 }
