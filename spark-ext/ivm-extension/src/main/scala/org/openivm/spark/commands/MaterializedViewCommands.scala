@@ -1587,11 +1587,14 @@ private[commands] object MvStateLag {
     val readVersion      = checkedVersion(spark, name, meta, head, allowMissingId = true).getOrElse(meta.lastVersion)
     private var verified = head
 
+    private def proven(after: Snapshot, expected: Option[DeltaInputRefresh.TxnMarker]): Boolean =
+      DeltaInputRefresh.compatibleTarget(verified, after) &&
+        DeltaInputRefresh.provesTargetInterval(head.deltaLog, verified.version, after.version, expected, Some(verified))
+
     private def prove(expected: Option[DeltaInputRefresh.TxnMarker]): Snapshot = {
       val after = head.deltaLog.update()
-      val proven = DeltaInputRefresh.compatibleTarget(verified, after) &&
-        DeltaInputRefresh.provesTargetInterval(head.deltaLog, verified.version, after.version, expected, Some(verified))
-      if (!proven) throw DeltaInputRefresh.unprovenOutput(spark, name.toString, meta, verified, after, expected)
+      if (!proven(after, expected))
+        throw DeltaInputRefresh.unprovenOutput(spark, name.toString, meta, verified, after, expected)
       after
     }
 
@@ -1601,7 +1604,7 @@ private[commands] object MvStateLag {
       val marker = DeltaInputRefresh
         .nextMarker("projection", verified)
         .getOrElse(DeltaInputRefresh.TxnMarker(s"openivm.projection.${UUID.randomUUID()}", 0L))
-      DeltaWriteTransactions.fenced(verified) {
+      DeltaWriteTransactions.fenced(verified, after => proven(after, None) || proven(after, Some(marker))) {
         DeltaInputRefresh.withTransaction(spark, marker)(body)
       }
       verified = prove(Some(marker))

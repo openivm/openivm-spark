@@ -41,9 +41,21 @@ private[spark] object DeltaWriteTransactions {
   def asAnotherWriter[A](body: => A): A =
     TransactionExecutionObserver.withObserver(NoOpTransactionExecutionObserver)(body)
 
-  def fenced[A](expected: Snapshot)(body: => A): A = {
+  def fenced[A](expected: Snapshot, canAdvance: Snapshot => Boolean = _ => false)(body: => A): A = {
     val previous = TransactionExecutionObserver.getObserver
-    val observer = new Recorder(previous, txn => DeltaTargetFence(txn, expected, previous))
+    val observer = new Recorder(
+      previous,
+      txn => {
+        val snapshot = txn.snapshot
+        val anchor =
+          if (
+            txn.deltaLog.dataPath == expected.deltaLog.dataPath &&
+            snapshot.metadata.id == expected.metadata.id && snapshot.version > expected.version && canAdvance(snapshot)
+          ) snapshot
+          else expected
+        DeltaTargetFence(txn, anchor, previous)
+      }
+    )
     TransactionExecutionObserver.withObserver(observer)(body)
   }
 
