@@ -1365,7 +1365,7 @@ final class OpenIvmRocksDB(
     val options = new DBOptions()
       .setCreateIfMissing(true)
       .setCreateMissingColumnFamilies(true)
-      .setAtomicFlush(true)
+      .setAtomicFlush(!conf.walEnabled)
       .setAllowFAllocate(false)
       .setKeepLogFileNum(InfoLogFiles)
       .setWriteBufferManager(memory.writeBuffers)

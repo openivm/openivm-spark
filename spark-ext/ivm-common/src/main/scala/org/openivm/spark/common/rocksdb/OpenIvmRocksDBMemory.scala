@@ -40,11 +40,11 @@ private[common] final class OpenIvmRocksDBMemory(
   require(writeStallTimeoutMs > 0L, "The RocksDB write-stall timeout must be positive")
 
   // One native flush worker cannot drain hundreds of stores sharing the write-buffer budget promptly.
-  Env.getDefault.incBackgroundThreadsIfNeeded(4, Priority.HIGH)
+  Env.getDefault.incBackgroundThreadsIfNeeded(16, Priority.HIGH)
 
   // Pinned reservations must share the whole budget rather than strand capacity in individual cache shards.
   val cache: LRUCache                  = new LRUCache(capacity, 0, false, OpenIvmRocksDBMemory.HighPriorityRatio)
-  val writeBuffers: WriteBufferManager = new WriteBufferManager(capacity / 2L, cache, true)
+  val writeBuffers: WriteBufferManager = new WriteBufferManager(capacity / 2L, cache, false)
   private val filter                   = new BloomFilter(OpenIvmRocksDBMemory.BloomBitsPerKey)
   private val table = new BlockBasedTableConfig()
     .setBlockCache(cache)
