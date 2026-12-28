@@ -37,9 +37,6 @@ class DeltaInputExactPinCdfSpec extends IvmParitySpecBase("delta-input-exact-pin
   private def explained(view: String, query: String): JsonNode =
     mapper.readTree(sql(s"EXPLAIN CREATE MATERIALIZED VIEW $view AS $query").head().getString(0))
 
-  private def verdict(node: JsonNode): Seq[String] =
-    Seq("eligible", "refresh_type_name", "reason").map(key => String.valueOf(node.get(key)))
-
   private def messages(error: Throwable): String =
     Iterator.iterate(error)(_.getCause).takeWhile(_ != null).map(e => String.valueOf(e.getMessage)).mkString(" | ")
 
@@ -54,13 +51,19 @@ class DeltaInputExactPinCdfSpec extends IvmParitySpecBase("delta-input-exact-pin
     val (pinned, plain) = (latest("xpin_src.xpin_t", Pin), latest("xpin_src.xpin_t"))
     withConf(Listed -> "xpin_src", FeatureGate.CreateDefaultRefreshPolicyKey -> "INCREMENTAL STRICT") {
       val preview = explained("xpin_pinned_preview", pinned)
-      verdict(preview) shouldBe verdict(explained("xpin_plain_preview", plain))
+      messages(intercept[Exception](explained("xpin_plain_preview", plain))) should include(
+        "OPENIVM_SKIP_PLAN_REQUIRED"
+      )
       val inputs = preview.get("delta_inputs")
       inputs.get("relation_local").asBoolean() shouldBe false
       inputs.get("inputs").elements().asScala.map(_.get("options").asText()).toSet shouldBe Set("session")
       sql(s"CREATE MATERIALIZED VIEW xpin_pinned_mv AS $pinned")
-      sql(s"CREATE MATERIALIZED VIEW xpin_plain_mv AS $plain")
+      val rejected = messages(intercept[Exception](sql(s"CREATE MATERIALIZED VIEW xpin_refused_mv AS $plain")))
+      rejected should include("xpin_src.xpin_t")
+      rejected should include("no signed Delta input plan")
+      MvCatalog.lookupReadOnly(spark, TableIdentifier("xpin_refused_mv")) shouldBe None
     }
+    sql(s"CREATE MATERIALIZED VIEW xpin_plain_mv REFRESH POLICY INCREMENTAL STRICT AS $plain")
     meta("xpin_pinned_mv").properties should not contain key(DeltaSourcePolicy.Property)
     meta("xpin_pinned_mv").refreshTypeName shouldBe meta("xpin_plain_mv").refreshTypeName
     Seq(
@@ -77,23 +80,19 @@ class DeltaInputExactPinCdfSpec extends IvmParitySpecBase("delta-input-exact-pin
     }
   }
 
-  it("reads every input exactly, a listed one too, when exact pins keep the usual path") {
+  it("does not let an exact pin on one input discard another input's skip policy") {
     table("xpin_mix.xpin_facts", "k STRING, ts INT", Cdf)("('a', 1), ('b', 2)")
     table("xpin_mix.xpin_names", "k STRING, label STRING", Cdf)("('a', 'x'), ('b', 'y')")
     def query(options: String) =
       s"""WITH ranked AS (SELECT k, ts, MAX(ts) OVER () AS latest FROM xpin_mix.xpin_facts $options)
          |SELECT r.k, r.ts, n.label FROM ranked r JOIN xpin_mix.xpin_names n ON r.k = n.k
          |WHERE r.ts = r.latest""".stripMargin
-    withConf(Listed -> "xpin_mix")(sql(s"CREATE MATERIALIZED VIEW xpin_mix_mv AS ${query(Pin)}"))
-    meta("xpin_mix_mv").properties should not contain key(DeltaSourcePolicy.Property)
-    // Relation-local, the listed names would skip this UPDATE and DELETE; the usual path reads both.
-    spark.sql("UPDATE xpin_mix.xpin_names SET label = 'z' WHERE k = 'b'")
-    refreshMv("xpin_mix_mv")
-    assertMvCorrect("xpin_mix_mv", query(""))
-    spark.sql("DELETE FROM xpin_mix.xpin_names WHERE k = 'b'")
-    refreshMv("xpin_mix_mv")
-    assertMvCorrect("xpin_mix_mv", query(""))
-    spark.table("xpin_mix_mv").count() shouldBe 0L
+    withConf(Listed -> "xpin_mix") {
+      val refused = messages(intercept[Exception](sql(s"CREATE MATERIALIZED VIEW xpin_mix_mv AS ${query(Pin)}")))
+      refused should include("OPENIVM_SKIP_PLAN_REQUIRED")
+      refused should include("xpin_mix.xpin_names")
+      MvCatalog.lookupReadOnly(spark, TableIdentifier("xpin_mix_mv")) shouldBe None
+    }
   }
 
   it("keeps an exact pin that relation-local inputs serve relation-local") {

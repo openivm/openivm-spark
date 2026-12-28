@@ -1309,7 +1309,7 @@ alone, without `changeFeedMode`. The view then reads the input's change data
 feed when it is enabled, and its log otherwise. When every option a definition
 writes is such a pin and relation-local inputs cannot serve the definition,
 CREATE keeps the usual path, as for a definition without options, provided the
-usual path reads each pinned input exactly: in CDF mode through its change data
+usual path reads each pinned input exactly and no other input must skip changes: in CDF mode through its change data
 feed, and otherwise, read by name, through the writes it intercepts. The usual
 path skips no change commits, so every input of such a view is read exactly, and
 EXPLAIN CREATE reports each one as `session`. Any other written option refuses a
@@ -1321,10 +1321,11 @@ setting or a table property later never changes an existing view: `CREATE ...
 IF NOT EXISTS` and `CREATE OR REPLACE` with the same definition keep the
 options that the view recorded. `CREATE OR REPLACE` with another definition
 takes the current defaults, as a new view does; when they declare options it
-refuses like written options do, so DROP and CREATE the view. A time-travel
-scan, an input that is not a Delta table, a temporary view built from a
-DataFrame, or a definition that relation-local inputs cannot serve keeps the
-usual path.
+refuses like written options do, so DROP and CREATE the view. If a source must skip changes but its definition cannot be maintained over accepted
+inputs, CREATE refuses with `OPENIVM_SKIP_PLAN_REQUIRED`, naming the affected
+inputs. It never substitutes the physical change feed. A registered skipping
+view whose signed plan can no longer be constructed also refuses; this does
+not retrofit skip policies onto registrations created by older versions.
 
 In CDF mode the usual path reads an unmanaged Delta input without a change
 feed from its Delta log as well, exactly and including deletion vectors, under
