@@ -3,8 +3,10 @@ package org.openivm.spark.commands
 import java.io.File
 import java.nio.file.Files
 import org.apache.hadoop.fs.Path
+import org.apache.spark.sql.DataFrame
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.delta.DeltaLog
+import org.apache.spark.sql.functions.{col, explode, greatest, lit, sequence, sum}
 import org.apache.spark.sql.delta.actions.{AddCDCFile, AddFile, RemoveFile}
 import org.openivm.spark.common.{CdfWatermarkCatalog, DeltaTableVersion, FeatureGate, MvCatalog}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
@@ -128,9 +130,25 @@ abstract class Idle635(kind: String, scenario: String)
     create(view)
     val refreshProbe = view + "_r"; val cineProbe = view + "_c"
     if (schemaCut) { create(refreshProbe); create(cineProbe) }
-    def freeze(expected: String, name: String): Unit = {
-      val df = spark.sql(expected)
+    def freeze(df: DataFrame, name: String): Unit =
       spark.createDataFrame(spark.sparkContext.parallelize(df.collect().toSeq), df.schema).createOrReplaceTempView(name)
+    def freeze(expected: String, name: String): Unit = freeze(spark.sql(expected), name)
+    def mergedCopy(seed: String, current: String): DataFrame = {
+      val accepted = spark
+        .sql(s"SELECT k,v FROM $seed")
+        .withColumn("_accepted", lit(1L))
+        .withColumn("_current", lit(0L))
+      val snapshot = spark
+        .sql(s"SELECT k,v FROM $current")
+        .withColumn("_accepted", lit(0L))
+        .withColumn("_current", lit(1L))
+      accepted
+        .unionByName(snapshot)
+        .groupBy("k", "v")
+        .agg(sum(col("_accepted")).as("_accepted"), sum(col("_current")).as("_current"))
+        .withColumn("_copies", greatest(col("_accepted"), col("_current")))
+        .withColumn("_copy", explode(sequence(lit(1L), col("_copies"))))
+        .select("k", "v")
     }
     val leftSeed  = prefix + "_left_seed"
     val rightSeed = prefix + "_right_seed"
@@ -208,14 +226,18 @@ abstract class Idle635(kind: String, scenario: String)
       val issues                                  = scala.collection.mutable.ArrayBuffer.empty[String]
       def check(ok: Boolean, label: String): Unit = if (!ok) { issues += label; () }
       def expected(seed: String, t: String): String = {
-        val old     = s"SELECT k,v FROM $seed"
-        val current = s"SELECT k,v FROM $t"
-        if (logLoss) old
-        else if (gapAppend) s"$old UNION ALL SELECT k,v FROM $t WHERE k=909"
+        val old = s"SELECT k,v FROM $seed"
+        if (gapAppend) s"$old UNION ALL SELECT k,v FROM $t WHERE k=909"
         else old
       }
       val expectLeft = prefix + "_expect_l"; val expectRight = prefix + "_expect_r"
-      freeze(expected(leftSeed, lhs), expectLeft); freeze(expected(rightSeed, b), expectRight)
+      if (logLoss) {
+        freeze(mergedCopy(leftSeed, lhs), expectLeft)
+        freeze(mergedCopy(rightSeed, b), expectRight)
+      } else {
+        freeze(expected(leftSeed, lhs), expectLeft)
+        freeze(expected(rightSeed, b), expectRight)
+      }
       val accepted = query(expectLeft, expectRight)
       for (
         (stage, probe, statement) <- List(
@@ -267,7 +289,7 @@ abstract class Idle635(kind: String, scenario: String)
           val versions = resumed.path("unread_skipped_versions")
           val unread   = (0 until versions.size()).map(i => versions.get(i).asLong())
           check(
-            resumed.path("accepted_rows").asText() == "target_state" && unread.contains(10L) && unread.contains(
+            resumed.path("accepted_rows").asText() == "merged_copy" && unread.contains(10L) && unread.contains(
               11L
             ) && resumed.path("unread_skipped_commits").asLong() == unread.size.toLong,
             "incorrect merged_copy history receipt"
@@ -279,37 +301,25 @@ abstract class Idle635(kind: String, scenario: String)
           )
       }
       sql(s"INSERT INTO $lhs VALUES (40,1,27,NULL)").collect()
+      val lNext = prefix + "_next_l"; val rNext = prefix + "_next_r"
       if (logLoss) {
-        val resumedMarks   = marks
-        val resumedCut     = cut
-        val resumedVersion = mvDataVersion(view)
-        val failure        = Try(refreshMv(view))
-        val typed = failure.failed.toOption.exists { error =>
-          Iterator
-            .iterate(error)(_.getCause)
-            .takeWhile(_ != null)
-            .exists(_.isInstanceOf[org.openivm.spark.common.OpenIvmInputRebaselineRequiredException])
-        }
-        check(typed, "follow-up join append did not refuse its unproven accepted input")
-        check(
-          marks == resumedMarks && cut == resumedCut && mvDataVersion(view) == resumedVersion && bag(
-            "UNREAD_FOLLOWUP",
-            prior
-          ),
-          "unproven follow-up changed the target or cursor"
-        )
+        freeze(mergedCopy(leftSeed, lhs), lNext)
+        freeze(mergedCopy(rightSeed, b), rNext)
       } else {
-        val lNext = prefix + "_next_l"; val rNext = prefix + "_next_r"
         freeze(s"SELECT * FROM $expectLeft UNION ALL SELECT k,v FROM $lhs WHERE uid=40", lNext)
         freeze(s"SELECT * FROM $expectRight", rNext)
-        refresh("after_rebuild", query(lNext, rNext))
-        check(
-          bag("NEXT_ACCEPTED", query(lNext, rNext)) && marks.size == 2 && marks.get(lhs).contains(13L) && marks
-            .get(b)
-            .contains(12L),
-          "follow-up cut incorrect"
-        )
       }
+      val nextQuery      = query(lNext, rNext)
+      val resumedVersion = mvDataVersion(view)
+      val followUp       = Try(refresh("after_rebuild", nextQuery))
+      check(followUp.isSuccess, followUp.failed.toOption.map(_.toString).getOrElse("follow-up refresh failed"))
+      check(
+        bag("NEXT_ACCEPTED", nextQuery) && marks.size == 2 && marks.get(lhs).contains(13L) && marks
+          .get(b)
+          .contains(12L) &&
+          mvDataVersion(view) > resumedVersion,
+        "follow-up cut incorrect"
+      )
       assert(issues.isEmpty, issues.mkString("; "))
     } else if (skip) {
       val result = Try(refresh("post", prior))

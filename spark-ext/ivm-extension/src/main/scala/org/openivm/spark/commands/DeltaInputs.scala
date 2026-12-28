@@ -2081,7 +2081,11 @@ private[commands] object DeltaInputs extends Logging {
     val mergeSnapshot = unknownGap || unread.nonEmpty
     if (old.snapshot) {
       val intact = old.compensation.forall(SkippedCompensation.readable(spark, _, view))
-      if (unknownGap) carried(old, "target_state")
+      if (unknownGap)
+        mergedCopy(
+          s"input $name has an unreadable Delta version range (${old.source.version},${source.version}]",
+          useRetained = intact
+        )
       else if (!intact || mergeSnapshot) {
         val reason =
           if (!intact) s"the compensation of input $name was modified"
@@ -2107,7 +2111,8 @@ private[commands] object DeltaInputs extends Logging {
           .map(plan => projection.select(acceptedInserts(plan.read(spark, byteExact = true))))
           .foldLeft(projection.select(base))(_.unionByName(_))
       }
-      if (unknownGap) carried(old, "target_state")
+      if (unknownGap)
+        mergedCopy(s"input $name has an unreadable Delta version range (${old.source.version},${source.version}]")
       else if (mergeSnapshot)
         mergedCopy(s"input $name has an unreadable gap since version ${old.source.version}")
       else
