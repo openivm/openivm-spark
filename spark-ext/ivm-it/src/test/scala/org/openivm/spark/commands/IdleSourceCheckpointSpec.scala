@@ -167,7 +167,7 @@ class IdleSourceCheckpointSpec extends IvmParitySpecBase("idle-source-checkpoint
     watermarks(input.view).values.toSet shouldBe Set(end)
   }
 
-  it("recommends and permits same-definition recovery when skip-listed history is unprovable") {
+  it("recommends and permits input rebaseline when skip-listed history is unprovable") {
     val sourceDatabase = "iscp_skiplisted_failure_db"
     val input = fixture(
       "skiplisted_failure",
@@ -185,33 +185,27 @@ class IdleSourceCheckpointSpec extends IvmParitySpecBase("idle-source-checkpoint
     intercept[Exception](sourceLog.getSnapshotAt(baselineVersion))
     val failure = messages(intercept[Exception](refreshMv(input.view)))
     failure should include("skipChangeCommits=true")
-    failure should include(s"DROP MATERIALIZED VIEW ${input.view} and CREATE it again")
+    failure should include(s"ALTER MATERIALIZED VIEW ${input.view} RESUME INPUTS FROM CURRENT SNAPSHOT")
     failure should not include ("SET REFRESH POLICY AUTO")
     assertMvCorrect(input.view, beforeRows)
     watermarks(input.view) shouldBe beforeCursor
     mvDataVersion(input.view) shouldBe beforeTarget
 
-    sql(s"DROP MATERIALIZED VIEW ${input.view}")
-    val key = FeatureGate.DeltaInputsSkipChangeCommitsDatabasesKey
-    spark.conf.set(key, sourceDatabase)
-    try {
-      sql(
-        s"CREATE MATERIALIZED VIEW ${input.view} " +
-          s"TBLPROPERTIES ('dbt.fabricspark.materialized_view.query_hash'='$queryHash') " +
-          s"REFRESH POLICY INCREMENTAL STRICT AS ${input.body}"
-      )
-    } finally spark.conf.unset(key)
-    assertMvCorrect(input.view, input.body)
+    sql(s"ALTER MATERIALIZED VIEW ${input.view} RESUME INPUTS FROM CURRENT SNAPSHOT").collect()
+    assertMvCorrect(input.view, beforeRows)
     val expectedVersions = Set(
       DeltaTableVersion.requireLatest(spark, input.source),
       DeltaTableVersion.requireLatest(spark, input.lookup)
     )
     watermarks(input.view).values.toSet shouldBe expectedVersions
-    DeltaInputs
-      .recordedPolicies(MvCatalog.lookup(spark, TableIdentifier(input.view)).get)
-      .values
-      .map(_.skip)
-      .toSet shouldBe Set(true)
+    mvDataVersion(input.view) shouldBe beforeTarget
+
+    sql(s"INSERT INTO ${input.source} (id,v,unused) VALUES (3,30,NULL)")
+    sql(s"INSERT INTO ${input.lookup} (id,label) VALUES (3,300)")
+    refreshOutcome(input.view) shouldBe "incremental_executed"
+    assertMvCorrect(input.view, input.body)
+    refreshMv(input.view)
+    assertMvCorrect(input.view, input.body)
   }
 
   it("refreshes incrementally after maintenance-only OPTIMIZE checkpoints v10") {

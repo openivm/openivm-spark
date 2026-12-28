@@ -380,4 +380,61 @@ class TypedLeftJoinCdfSpec extends IvmParitySpecBase("typed-left-join-cdf") with
       steps should not contain "generate_refresh_sql.compile"
     }
   }
+
+  it("replaces a fact that moves to a NULL key the view does not hold") {
+    val policy = "REFRESH POLICY INCREMENTAL STRICT"
+    sql("CREATE TABLE moved_orders_src(id BIGINT, v INT) USING DELTA")
+    sql("CREATE TABLE moved_rates_src(id BIGINT, part STRING, price INT) USING DELTA")
+    sql("INSERT INTO moved_orders_src VALUES (1,1),(2,3)")
+    sql("INSERT INTO moved_rates_src VALUES (1,'a',9),(1,'b',7)")
+    sql(s"CREATE MATERIALIZED VIEW moved_orders $policy AS SELECT * FROM moved_orders_src")
+    sql(s"CREATE MATERIALIZED VIEW moved_rates $policy AS SELECT * FROM moved_rates_src")
+    val query = """SELECT o.id, o.v, r.price, s.price AS alternate FROM moved_orders o
+                  |LEFT JOIN moved_rates r ON r.id = o.id AND r.part = 'a'
+                  |LEFT JOIN moved_rates s ON o.id = s.id AND s.part = 'b'""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW moved_priced $policy AS $query")
+    sql("UPDATE moved_orders_src SET id = NULL WHERE v = 3")
+    sql("UPDATE moved_rates_src SET id = 2 WHERE price = 9")
+    Seq("moved_orders", "moved_rates", "moved_priced").foreach(refreshMv)
+    assertMvCorrect("moved_priced", query)
+    val steps = RefreshProfileCatalog.scanAll(spark).filter(_.viewName.endsWith("moved_priced")).map(_.stepName)
+    steps should contain("left_join_typed_keyed_replace")
+  }
+
+  it("emits only the changed fact rows when no lookup changes") {
+    sql("CREATE TABLE preserved_fact (row_id BIGINT, sub_id STRING, status STRING) USING DELTA")
+    spark.sql("INSERT INTO preserved_fact SELECT id, CONCAT('s', id % 100), 'open' FROM range(2000)")
+    sql("CREATE TABLE preserved_dim_src (sub_id STRING, tier STRING) USING DELTA")
+    spark.sql("INSERT INTO preserved_dim_src SELECT CONCAT('s', id), CONCAT('t', id % 3) FROM range(99)")
+    sql("CREATE MATERIALIZED VIEW preserved_dim REFRESH POLICY INCREMENTAL STRICT AS SELECT * FROM preserved_dim_src")
+    // The typed repair reads the locked lookup view. The affected-key repair reads the lookup table.
+    val views = Seq("preserved_typed" -> "preserved_dim", "preserved_keys" -> "preserved_dim_src").map {
+      case (view, dim) =>
+        view -> s"SELECT f.row_id, f.status, COALESCE(d.tier, 'none') AS tier FROM preserved_fact f LEFT JOIN $dim d ON f.sub_id = d.sub_id"
+    }
+    views.foreach { case (view, query) =>
+      sql(s"CREATE MATERIALIZED VIEW $view REFRESH POLICY INCREMENTAL STRICT AS $query")
+    }
+    val before = views.map { case (view, _) => view -> mvDataVersion(view) }.toMap
+    // Each key has 20 fact rows. Key s99 has no lookup row.
+    spark.sql("UPDATE preserved_fact SET status = 'closed' WHERE row_id IN (1, 2, 99)")
+    views.foreach { case (view, query) =>
+      refreshMv(view)
+      assertMvCorrect(view, query)
+      val kinds = spark.read
+        .format("delta")
+        .option("readChangeFeed", "true")
+        .option("startingVersion", before(view) + 1)
+        .load(mvDataLocation(view))
+        .groupBy("_change_type")
+        .count()
+        .collect()
+        .map(r => r.getString(0) -> r.getLong(1))
+        .toMap
+      withClue(s"$view's change feed for 3 changed fact rows: $kinds: ") {
+        kinds.getOrElse("delete", 0L) should be <= 9L
+        kinds.getOrElse("insert", 0L) should be <= 9L
+      }
+    }
+  }
 }

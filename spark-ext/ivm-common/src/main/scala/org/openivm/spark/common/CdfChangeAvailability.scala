@@ -118,8 +118,10 @@ object CdfChangeAvailability {
     check(spark, batches, proveAppend = false, columns = columns).reasons
 
   /** @param columns lower-case names of the columns of a source the caller reads, or `None` for all of them
-    * @param prior   whether the caller reads a source's rows at the start of its range; log inputs need that snapshot,
-    *                while a CDF input can use the fully checked change range
+    * @param prior   whether the caller reads a source's rows at the start of its range; log and diffed inputs need
+    *                that snapshot, while a CDF input can use the fully checked change range
+    * @param diffed  whether the caller reads a source's range as the difference of its rows at both ends, not its
+    *                change feed, so only the files of the range must still exist (#503)
     */
   private[spark] def check(
       spark: SparkSession,
@@ -127,7 +129,8 @@ object CdfChangeAvailability {
       proveAppend: Boolean,
       resolved: Map[String, DeltaLog] = Map.empty,
       columns: String => Option[Set[String]] = _ => None,
-      prior: String => Boolean = _ => false
+      prior: String => Boolean = _ => false,
+      diffed: String => Boolean = _ => false
   ): Checked = {
     val reasons = Map.newBuilder[String, String]
     val appends = Map.newBuilder[String, ProvenAppend]
@@ -145,7 +148,8 @@ object CdfChangeAvailability {
               proveAppend = proveAppend && sourceBatches.size == 1,
               resolved = resolved.get(source),
               columns = () => columns(source),
-              prior = prior(source)
+              prior = prior(source),
+              diffed = diffed(source)
             )
             () => check().left.map(_.reason)
           }
@@ -167,7 +171,8 @@ object CdfChangeAvailability {
       proveAppend: Boolean,
       resolved: Option[DeltaLog] = None,
       columns: () => Option[Set[String]] = () => None,
-      prior: Boolean = false
+      prior: Boolean = false,
+      diffed: Boolean = false
   ): () => Either[Gap, Option[ProvenAppend]] = {
     def unreadable[A](body: => A): Either[Gap, A] =
       try Right(body)
@@ -185,7 +190,8 @@ object CdfChangeAvailability {
           overlap,
           proveAppend,
           columns,
-          prior
+          prior,
+          diffed
         )
       )
       () => check.flatMap(finish => unreadable(finish()).flatMap(identity))
@@ -231,12 +237,13 @@ object CdfChangeAvailability {
       overlap: Boolean,
       proveAppend: Boolean,
       columns: () => Option[Set[String]],
-      prior: Boolean
+      prior: Boolean,
+      diffed: Boolean
   ): () => Either[Gap, Option[ProvenAppend]] = {
     val first    = startVersionExclusive + 1L
     val snapshot = StatementSnapshots.latest(deltaLog)
     val logRead  = LogInputs.isLogInput(deltaLog)
-    if (prior && logRead && startVersionExclusive >= 0L)
+    if (prior && (logRead || diffed) && startVersionExclusive >= 0L)
       try StatementSnapshots.at(deltaLog, startVersionExclusive)
       catch {
         case NonFatal(failure) if isChangeDataUnavailable(failure) =>
@@ -245,7 +252,7 @@ object CdfChangeAvailability {
               Gap(
                 UnavailableCode,
                 s"the Delta log no longer rebuilds version $startVersionExclusive, whose rows the view reads " +
-                  s"before it applies the change feed: ${describe(failure)}"
+                  s"as its prior input before processing the range: ${describe(failure)}"
               )
             )
       }
@@ -271,9 +278,10 @@ object CdfChangeAvailability {
     }
     val startMetadata =
       if (metadataChanges.isEmpty) snapshot.metadata else StatementSnapshots.at(deltaLog, first).metadata
-    // A log input is read from its data files and deletion vectors, never from a change data feed (LogInputs).
+    // Log inputs read data files and deletion vectors, not a change feed. Diffed ranges also need no feed or stable
+    // column identities.
     val disabledAt =
-      if (logRead) None
+      if (logRead || diffed) None
       else if (!changeDataFeedEnabled(startMetadata)) Some(first)
       else
         metadataChanges.collectFirst {
@@ -282,7 +290,8 @@ object CdfChangeAvailability {
     // Only the columns the caller reads matter, at every schema the range passes through. A range without a schema
     // change keeps every identity.
     lazy val remapped: Seq[String] = metadataChanges.filter(_._1 <= endVersionInclusive) match {
-      case Seq() => Nil
+      case Seq()       => Nil
+      case _ if diffed => Nil
       case changes if startVersionExclusive >= 0L =>
         val before =
           if (changes.head._1 > first) startMetadata

@@ -3,7 +3,16 @@ package org.openivm.spark.common.rocksdb
 import org.apache.hadoop.fs.{FSDataInputStream, FSDataOutputStream, FSInputStream, FileStatus, Path, RawLocalFileSystem}
 import org.apache.hadoop.fs.permission.FsPermission
 import org.apache.hadoop.util.Progressable
-import org.openivm.spark.common.{FeatureGate, OpenIvmStatePaths}
+import org.apache.spark.sql.catalyst.TableIdentifier
+import org.openivm.spark.common.{
+  FeatureGate,
+  MvCatalog,
+  MvMetadata,
+  OpenIvmStatePaths,
+  RefreshProfileCatalog,
+  StagingCatalog,
+  StagingDelta
+}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 import org.openivm.spark.perf.StateGuardPerfTag
 
@@ -11,6 +20,7 @@ import java.io.{File, FilterOutputStream, OutputStream}
 import java.net.URI
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
+import java.sql.Timestamp
 import java.util.UUID
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicLong
@@ -179,6 +189,38 @@ class StateSyncPublicationCostHarness extends IvmParitySpecBase("ss-cost") with 
       finally files.close()
     }
 
+  /** A consumed staging location that a view's metadata still names, so every GC plan has to read the catalog. */
+  private def referencedTombstone(): Unit = {
+    val warehouse = spark.sessionState.conf.warehousePath
+    val root      = if (warehouse.startsWith("file:")) new File(new URI(warehouse)) else new File(warehouse)
+    val location  = new File(root, "_ivm/staging/default_ssc_gc/INSERT/kept")
+    location.mkdirs()
+    MvCatalog.upsert(
+      spark,
+      MvMetadata(
+        TableIdentifier("ssc_gc_mv", Some("default")),
+        "SELECT 1",
+        0,
+        "SIMPLE_PROJECTION",
+        0L,
+        Seq("default.ssc_gc"),
+        "",
+        root.getPath,
+        new Timestamp(0L),
+        Map("kept" -> location.getAbsolutePath)
+      )
+    )
+    StagingCatalog.record(
+      spark,
+      StagingDelta("default.ssc_gc", "INSERT", location.getAbsolutePath, new Timestamp(1000L), Seq.empty)
+    )
+    StagingCatalog.markConsumed(spark, "default.ssc_gc_mv", Seq(location.getAbsolutePath))
+    StagingCatalog.pruneFullyConsumed(spark, Map("default.ssc_gc" -> Seq("default.ssc_gc_mv")))
+  }
+
+  private def stepMs(step: String): Long =
+    RefreshProfileCatalog.scanAll(spark).iterator.filter(_.stepName == step).map(_.durationMs).sum
+
   private def count(dir: File): Long =
     if (!dir.exists()) 0L
     else {
@@ -223,6 +265,7 @@ class StateSyncPublicationCostHarness extends IvmParitySpecBase("ss-cost") with 
       }
     }
     ballast()
+    if (env("SSCOST_TOMBSTONE", "0") == "1") referencedTombstone()
     sql(s"REFRESH MATERIALIZED VIEW ${view(1, 0)}")
 
     val pool                          = Executors.newFixedThreadPool(width)
@@ -232,6 +275,8 @@ class StateSyncPublicationCostHarness extends IvmParitySpecBase("ss-cost") with 
     val hashed = new java.util.concurrent.atomic.AtomicLong()
     OpenIvmStateSync.setBeforeLocalFileCopyHookForTesting(file => { hashed.addAndGet(file.length()); () })
     def measured(kind: String, number: Int, refreshes: Int)(body: => Unit): Unit = {
+      val gc0       = stepMs("gc_prepare")
+      val backup0   = stepMs("state_backup")
       val hashed0   = hashed.get()
       val bytes0    = PublicationCostFileSystem.written.get()
       val read0     = PublicationCostFileSystem.read.get()
@@ -255,6 +300,7 @@ class StateSyncPublicationCostHarness extends IvmParitySpecBase("ss-cost") with 
         s""""deleted_bytes":${PublicationCostFileSystem.deleted.get() - deleted0},""" +
         s""""remote_deletes":${PublicationCostFileSystem.deletes.get() - deletes0},""" +
         s""""publications":${PublicationCostFileSystem.commits.get() - commits0},"remote_bytes":${size(remote)},""" +
+        s""""gc_prepare_ms":${stepMs("gc_prepare") - gc0},"state_backup_ms":${stepMs("state_backup") - backup0},""" +
         s""""object_bytes":${size(objects)},"objects":${count(objects)}}"""
     }
     def cycle(kind: String, number: Int): Unit = measured(kind, number, depth * width) {

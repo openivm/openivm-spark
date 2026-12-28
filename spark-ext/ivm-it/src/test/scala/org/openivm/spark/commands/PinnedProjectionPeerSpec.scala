@@ -376,6 +376,27 @@ class PinnedProjectionPeerSpec extends IvmParitySpecBase("pinned-projection-peer
         refusesAfterLagAndMaintenance(mv, "u", cut, pub)
       } finally sql("DROP VIEW IF EXISTS facts")
     }
+
+    it(s"keeps a STRICT view at CREATE IF NOT EXISTS when a $decoy of the same name justifies a lossy cast") {
+      val mv       = s"mpp_cine_$decoy"
+      val (_, pub) = createAcrossDatabases(mv)
+      val restate =
+        s"CREATE MATERIALIZED VIEW IF NOT EXISTS $mv TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}'=" +
+          s"'$hash') REFRESH POLICY INCREMENTAL STRICT AS SELECT id FROM $pub.u"
+      sql(restate)
+      def committed = (mvDataVersion(mv), spark.table(mv).schema, spark.table(mv).collect().toSet)
+      val before    = committed
+      decoy match {
+        case "table" => sql(s"CREATE TABLE $pub.facts (id FLOAT) USING DELTA")
+        case _       => sql(s"CREATE TEMPORARY VIEW facts AS SELECT CAST(1 AS FLOAT) AS id")
+      }
+      try {
+        sql(s"ALTER VIEW $pub.u AS SELECT CAST(id AS FLOAT) AS id FROM $pub.u__ivm_data")
+        // dbt restates the view on every run; a rebuild would read the lossy cast instead of the view's source.
+        sql(restate)
+        committed shouldBe before
+      } finally sql("DROP VIEW IF EXISTS facts")
+    }
   }
 
   it("accepts a generated public peer whose nested nullability Delta does not keep") {

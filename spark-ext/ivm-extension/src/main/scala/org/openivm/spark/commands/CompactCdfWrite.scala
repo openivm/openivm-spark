@@ -91,16 +91,17 @@ private[commands] object CompactCdfWrite extends PredicateHelper {
         case _ => false
       })
 
-  // Count every occurrence in a UNION ALL, including repeated feeds.
+  // Count every occurrence in a UNION ALL, including repeated feeds. Only `anyMaster` sizing runs off a local master.
   private def compactBytes(
       rows: DataFrame,
       keyProbe: Boolean,
       membership: Boolean = false,
-      budget: Option[Long] = None
+      budget: Option[Long] = None,
+      anyMaster: Boolean = false
   ): Option[Long] = {
     val spark = rows.sparkSession
     val conf  = spark.sessionState.conf
-    if (!spark.sparkContext.isLocal || conf.numShufflePartitions <= 1 || rows.isStreaming) return None
+    if ((!anyMaster && !spark.sparkContext.isLocal) || conf.numShufflePartitions <= 1 || rows.isStreaming) return None
     planBytes(
       rows.queryExecution.analyzed,
       keyProbe,
@@ -138,8 +139,9 @@ private[commands] object CompactCdfWrite extends PredicateHelper {
           j.expressions.exists(e => !e.deterministic || SubqueryExpression.hasSubquery(e))
         // CDCReader unions an empty schema anchor with its file scans.
         case r: LogicalRDD => r.isStreaming || r.rdd.getNumPartitions != 0
-        case n @ (_: Project | _: Filter | _: SubqueryAlias | _: Union | _: LogicalRelation) => !bounded(n)
-        case _                                                                               => true
+        // A window keeps its input's rows, as the netting of change images does (#544).
+        case n @ (_: Project | _: Filter | _: Window | _: SubqueryAlias | _: Union | _: LogicalRelation) => !bounded(n)
+        case _                                                                                           => true
       }
     ) return None
     def measuredFeed(leaf: LogicalPlan): Option[Long] =
@@ -154,9 +156,9 @@ private[commands] object CompactCdfWrite extends PredicateHelper {
   }
 
   // Put COALESCE below the grouping. After the aggregate it would leave the
-  // original shuffle in place.
+  // original shuffle in place. This sizes the write on any master.
   def forGrouping(rows: DataFrame, observe: Long => Unit): DataFrame = try {
-    compactBytes(rows, keyProbe = false)
+    compactBytes(rows, keyProbe = false, anyMaster = true)
       .map { bytes =>
         val hinted = rows.coalesce(1)
         observe(bytes)
@@ -641,7 +643,10 @@ private[commands] object CompactCdfWrite extends PredicateHelper {
     }
   }
 
-  def apply(rows: DataFrame, compact: Option[(String, Long) => Unit] = None)(observe: Int => Unit): DataFrame = try {
+  // Only a refresh (`anyMaster`) sizes this way off a local master; a CREATE keeps the local-only sizing.
+  def apply(rows: DataFrame, compact: Option[(String, Long) => Unit] = None, anyMaster: Boolean = false)(
+      observe: Int => Unit
+  ): DataFrame = try {
     val spark = rows.sparkSession
     val conf  = spark.sessionState.conf
     val cost  = conf.filesOpenCostInBytes
@@ -676,7 +681,7 @@ private[commands] object CompactCdfWrite extends PredicateHelper {
         .getOrElse(rows)
     }
     if (
-      !spark.sparkContext.isLocal || conf.numShufflePartitions <= 1 || cost <= 0 ||
+      (!anyMaster && !spark.sparkContext.isLocal) || conf.numShufflePartitions <= 1 || cost <= 0 ||
       !plan.exists {
         case a: Aggregate => a.groupingExpressions.nonEmpty
         case w: Window    => w.partitionSpec.nonEmpty
@@ -723,7 +728,7 @@ private[commands] object CompactCdfWrite extends PredicateHelper {
   def forTaggedUnion(rows: DataFrame, meta: MvMetadata)(observe: Int => Unit): DataFrame = try {
     val spark = rows.sparkSession
     val conf  = spark.sessionState.conf
-    if (!spark.sparkContext.isLocal || rows.isStreaming || conf.numShufflePartitions <= 1) return rows
+    if (rows.isStreaming || conf.numShufflePartitions <= 1) return rows
     val scans = rows.queryExecution.analyzed.collectLeaves().map(leaf => scanSize(leaf).getOrElse(return rows))
     val files = scans.map(_._2).sum
     if (
@@ -745,7 +750,7 @@ private[commands] object CompactCdfWrite extends PredicateHelper {
   ): DataFrame = try {
     val spark = rows.sparkSession
     val conf  = spark.sessionState.conf
-    if (!spark.sparkContext.isLocal || rows.isStreaming || partitions <= 1) return rows
+    if (rows.isStreaming || partitions <= 1) return rows
     val writers = IntervalGridJoin.writerBudget(spark, partitions)
     if (writers <= 1 || writers >= partitions) return rows
     val target = DeltaTableVersion.deltaLogOption(spark, meta.location).getOrElse(return rows).update()

@@ -30,6 +30,22 @@ streaming source can carry its own case-insensitive `WITH (...)` reader options;
 duplicate keys and simultaneous `startingVersion` / `startingTimestamp` are
 rejected before Spark receives the native options.
 
+For Delta sources, `startingVersion='latestInclusive'` includes the current final
+commit; native `latest` starts **after** it. `earliest` selects the first retained
+JSON commit, whereas `earliestAvailable` selects the earliest version whose
+snapshot Delta can reconstruct (which may be later after log cleanup).
+OpenIVM records each symbolic start as a numeric version in the new checkpoint.
+Resumes keep their offsets. Rebuilds resolve the strategy again. Changing the
+strategy or switching to a numeric version changes the semantic definition.
+
+For a new or rebuilt `availableNow` table with no explicit
+`spark.databricks.delta.snapshotPartitions`, OpenIVM sizes the initial Delta
+snapshot in the microbatch session: one partition per 5,000 files in the
+largest source, rounded up, with a minimum of one and a maximum of 50.
+This avoids scheduling many single-task iterator jobs for small snapshots.
+It does not change the caller's session, source offsets, or trigger limits.
+Resuming a checkpoint and `processingTime` queries retain their existing settings.
+
 ## Raw Delta input policies
 
 ```sql
@@ -80,6 +96,18 @@ After an interrupted lookup reset, the checkpoint determines which chain
 to keep, even when restoring a backup taken before the checkpoint changed.
 Vacuuming already retained files cannot bring back a skipped update. Retain
 the RocksDB state, the checkpoint and any not-yet-consumed Delta history.
+
+The checkpoint pins that scope wherever the driver keeps its OpenIVM state, so
+a driver with another `spark.openivm.statePath` or state-sync destination
+resumes the stream from the state it restored. A stream an earlier build
+created pinned where its driver kept that state: the first driver to resume it
+from there records the scope's location-free digest in the checkpoint, after
+which any driver resumes it. Until then, another driver refuses its CREATE with
+`STREAMING_TABLE_SUBSCRIPTION_CHANGE_REFUSED` and changes nothing. Without
+`spark.openivm.stateSync.uri`, the retained rows live only on the driver that
+kept them, so another driver refuses with `STREAMING_TABLE_STATE_LOST`: set the
+URI and resume the stream from the driver that kept them, or drop and create
+the stream again, which replays its sources.
 
 [Read-neutral table properties](MATERIALIZED_VIEWS.md#relation-local-delta-inputs),
 such as `delta.deletedFileRetentionDuration`, `delta.autoOptimize.optimizeWrite`,
@@ -314,7 +342,11 @@ order under one shared deadline, rather than acquiring new descendant guards
 after potentially slow manifest reconciliation. The cascade is revalidated
 under those guards before any writer is stopped; if it changed during admission,
 CREATE fails without authorizing cleanup and must be resubmitted.
-One admission deadline covers every guard in the command. A separate stop
+One admission deadline covers every guard in the command. A stream takes the
+guard of each managed upstream it reads shared, so streams that read the same
+upstream admit each other while each waits for its own state-sync publication;
+the upstream's own CREATE, rebuild or DROP still takes it exclusively.
+A separate stop
 deadline begins with the first native cancellation and covers every writer in a
 cascade:
 
@@ -397,6 +429,19 @@ Its `_openivm-archive-event.json` records the lifecycle action, operation ID,
 root target, old target identity, and—when a semantic change caused a rebuild—a
 redacted field-level definition diff. OpenIVM fails closed before deleting a
 checkpoint when the archive setting is absent or the move cannot complete.
+
+Once the move is verified, OpenIVM deletes Spark's checkpoint data from the
+archive: its offsets, commits, state store and metadata. It keeps only its own
+records, which later operations read: the archive event, the `_openivm`
+definition and a DROP's retirement proof. No operation starts or resumes a
+writer from an archived checkpoint, so a rebuild of a stateful stream no longer
+keeps a full copy of its state store. Each pass records the entries it deleted,
+with their file counts and bytes, in the archive's
+`_openivm-archive-pruned-v1.json`. Archives that an earlier build kept whole are
+pruned at the table's next DROP or rebuild. The live checkpoint is never
+touched, and a pass that fails leaves what remains for the next one.
+An interrupted DROP retries pruning after verifying its existing archive,
+before retiring the DROP receipt; it does not need another checkpoint move.
 Before stopping writers, it checks the normalized archive root against the
 root table and every streaming and materialized target in the cascade. Keep
 the archive and managed data directories disjoint and on the same filesystem
@@ -547,6 +592,11 @@ than resetting the checkpoint.
 
 A first `CREATE`, or its pending first batch before any sink commit, needs no
 proof because the target has no writer transaction or data files yet.
+If the first offset write failed before publication, rerun the same `CREATE`.
+For an owned checkpoint with a query ID, no state or commits, and no target
+transactions or data files, OpenIVM removes unpublished `offsets/.0.<uuid>.tmp`
+files, empty or partially written, only when they are the sole entries in `offsets`. A published `offsets/0`
+instead follows Spark's normal replay path.
 
 A retained epoch from an older query is not enough if the target also records
 another streaming writer. OpenIVM refuses conflicting writer IDs and missing
@@ -614,8 +664,9 @@ The checkpoint is bound to the persisted semantic definition. A changed query,
 source identity, source semantic option, watermark, output mode, partitioning,
 or target property fails without stopping or mutating the existing table by
 default. Explicit `OPTIONS ('onQueryChange' = 'rebuild')` opts into destructive
-replacement of the extension-owned target. The previous checkpoint remains in
-the archive for diagnosis and audit.
+replacement of the extension-owned target. The previous checkpoint's OpenIVM
+records remain in the archive for diagnosis and audit; its Spark data is
+deleted once the move is verified.
 
 Operational source options are not part of the semantic definition: the rate
 limits `maxFilesPerTrigger` / `maxBytesPerTrigger` and, **without an explicit
@@ -892,7 +943,8 @@ list of children cannot prove there are no other dependents.
    metastore. If [startup verification](STATE_SYNCHRONIZATION.md) rejects
    an old local RocksDB store without native transaction proof, preserve it.
    Only if the latest committed snapshot covers the audited deployment,
-   restart with a separate empty `spark.openivm.statePath` to restore it.
+   move the old local root aside and restart with the same
+   `spark.openivm.statePath` to restore it.
    Do not overwrite the old root or bypass startup verification.
    Set `spark.openivm.stateSync.uri`
    to the intended destination and `spark.openivm.stateSync.async.enabled=false`
@@ -1058,6 +1110,20 @@ policy. Restarts reuse the managed target checkpoint; no view-specific checkpoin
 or offset rewrite is introduced.
 
 ## Targeted streaming status polling
+
+For frequent Py4J reads, call the driver directly instead of issuing SQL:
+
+```python
+status = spark._jvm.org.openivm.spark.common.FabricStatusBridge
+result = status.showStreamingTables(spark._jsparkSession, "catalog.schema", "table_name")
+```
+
+`getSchemaJson()` and `getRows()` return the same schema and rows as targeted
+SHOW, without SQL execution events. Pass a SQL namespace (including backticks
+where needed) or `None` for the current namespace. The table must be a simple
+literal (`[A-Za-z0-9_]+`); use SQL for other names or patterns. Allow at least
+one second between SQL polls. Direct reads still validate ownership and read
+metadata; avoid a busy loop.
 
 `SHOW STREAMING TABLES [IN namespace] [LIKE 'pattern']` returns the existing nine status fields.
 LIKE uses Spark SHOW patterns (case-insensitive, `*` wildcard and `|` alternatives) on the unqualified table name, not the backtick-qualified `table_name` result. For a result identity `` `catalog`.`schema`.`table_name` ``, use `IN catalog.schema LIKE 'table_name'`; retain the fully qualified identity when validating the returned row.

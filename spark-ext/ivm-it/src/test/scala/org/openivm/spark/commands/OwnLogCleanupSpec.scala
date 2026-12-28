@@ -5,7 +5,7 @@ import java.net.URI
 
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.delta.DeltaLog
-import org.openivm.spark.common.{CdfWatermarkCatalog, DeltaTableVersion, FeatureGate, MvCatalog}
+import org.openivm.spark.common.{CdfWatermarkCatalog, DeltaTableVersion, FeatureGate, MvCatalog, RefreshPolicy}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 /** A view goes longer than its table's `delta.logRetentionDuration` (30 days) without a refresh while maintenance
@@ -167,6 +167,45 @@ class OwnLogCleanupSpec extends OwnLogCleanupScenarios("own-log-cleanup") {
     refreshed(views)
   }
 
+  it("acknowledges quiet CHECK changes and target maintenance without another write") {
+    val src   = source("olc_check")
+    val mv    = "olc_check_agg"
+    val query = aggregate(src)
+    create(mv, query)
+    Seq("ADD CONSTRAINT positive CHECK (v > 0)", "DROP CONSTRAINT positive").zipWithIndex.foreach { case (ddl, index) =>
+      sql(s"ALTER TABLE $src $ddl")
+      refresh(mv)._1 shouldBe "noop_fast_exit"
+      sql(s"ALTER TABLE delta.`${meta(mv).location}` SET TBLPROPERTIES ('delta.checkpointInterval'='${5 + index}')")
+      val head = mvDataVersion(mv)
+      head should be > meta(mv).lastVersion
+      refresh(mv)._1 shouldBe "no_pending_deltas"
+      meta(mv).lastVersion shouldBe head
+      mvDataVersion(mv) shouldBe head
+      assertMvCorrect(mv, query)
+    }
+  }
+
+  it("acknowledges target maintenance on a quiet STRICT refresh without writing another version") {
+    val src   = source("olc_quiet")
+    val mv    = "olc_quiet_agg"
+    val query = aggregate(src)
+    create(mv, query, strict = true)
+    Seq("noop_fast_exit", "cdf_net_zero_skip").foreach { outcome =>
+      if (outcome == "noop_fast_exit") sql(s"ALTER TABLE $src SET TBLPROPERTIES ('delta.checkpointInterval'='8')")
+      else {
+        sql(s"INSERT INTO $src VALUES (9,'c',90)")
+        sql(s"DELETE FROM $src WHERE id = 9")
+      }
+      sql(s"ALTER TABLE delta.`${meta(mv).location}` SET TBLPROPERTIES ('delta.checkpointInterval'='8')")
+      val head = mvDataVersion(mv)
+      head should be > meta(mv).lastVersion
+      refresh(mv)._1 shouldBe outcome
+      meta(mv).lastVersion shouldBe head
+      mvDataVersion(mv) shouldBe head
+      assertMvCorrect(mv, query)
+    }
+  }
+
   it("keeps a chained parent and child incremental after log cleanup on both of their tables") {
     val src    = source("olc_chain")
     val parent = "olc_chain_p"
@@ -286,11 +325,11 @@ class OwnLogCleanupRecoverySpec extends OwnLogCleanupScenarios("own-log-cleanup-
     val before  = progress(strict)
     val refused = intercept[Exception](refresh(strict)).getMessage
     refused should (include("INCREMENTAL STRICT refuses a full refresh") and include("cdf_rebaseline") and
-      include(s"version $consumed") and include(s"$strict` SET REFRESH POLICY INCREMENTAL"))
+      include(s"version $consumed") and include(s"REFRESH MATERIALIZED VIEW `$strict` FULL"))
     progress(strict) shouldBe before
-    sql(s"ALTER MATERIALIZED VIEW $strict SET REFRESH POLICY INCREMENTAL")
-    refresh(strict) shouldBe ("full_refresh_executed" -> "cdf_rebaseline")
-    sql(s"ALTER MATERIALIZED VIEW $strict SET REFRESH POLICY INCREMENTAL STRICT")
+    // The remedy the refusal names rebuilds the view in place and keeps its policy.
+    sql(s"REFRESH MATERIALIZED VIEW $strict FULL").collect()
+    meta(strict).refreshPolicy shouldBe RefreshPolicy.IncrementalStrict
     assertMvCorrect(strict, oracle)
     sql(s"UPDATE $src SET v = v + 1 WHERE id = 2")
     refreshed(Seq(parent -> aggregate(src), auto -> oracle, strict -> oracle))

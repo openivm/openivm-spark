@@ -3,15 +3,16 @@ package org.openivm.spark.commands
 import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.{DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.analysis.EliminateSubqueryAliases
-import org.apache.spark.sql.catalyst.expressions.{CurrentDate, CurrentTimestamp, Literal}
+import org.apache.spark.sql.catalyst.expressions.{CurrentDate, CurrentTimestamp, Literal, Now}
 import org.apache.spark.sql.catalyst.optimizer.{InlineCTE, PushDownPredicates}
-import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
+import org.apache.spark.sql.catalyst.plans.logical.{LocalRelation, LogicalPlan}
 import org.apache.spark.sql.catalyst.util.DateTimeUtils
 import org.apache.spark.sql.delta.{DeltaLog, Snapshot}
 import org.apache.spark.sql.delta.files.TahoeFileIndex
 import org.apache.spark.sql.execution.FileSourceScanExec
 import org.apache.spark.sql.execution.columnar.InMemoryRelation
 import org.apache.spark.sql.functions.{col, expr}
+import org.apache.spark.sql.openivm.StreamingDatasetAccess
 import org.apache.spark.sql.types.{DataType, StructType, TimestampType}
 import org.openivm.spark.common._
 import org.openivm.spark.compiler.{CompiledRefresh, SparkTimeTravelSql}
@@ -26,6 +27,11 @@ import scala.util.Try
   */
 private[commands] object ClockedCdf {
   val Property = "_ivm_clocked_cdf_v1"
+
+  /** Why a refresh did not run a clocked program: a whole-table replacement rewrote an input in a range the refresh
+    * could not read as the difference of its rows (#574).
+    */
+  val InputReplacedReason = "clocked_input_replaced"
 
   private[commands] final case class MissingPriorInputFile(source: String, cause: Throwable, raced: Boolean = false)
       extends RuntimeException(cause)
@@ -89,7 +95,13 @@ private[commands] object ClockedCdf {
       reconcileOwners: Boolean = false,
       agedPrior: Option[AgedCdf] = None,
       // How the refresh replays each input whose whole read a clock-window view keeps as state, by name.
-      policies: Map[String, MaintainedReads.Policy] = Map.empty
+      policies: Map[String, MaintainedReads.Policy] = Map.empty,
+      // Whether the cut holds each input's accepted rows as the view's last refresh read them plus the changes in
+      // `batches`, so a clock-window refresh may rewrite only the region those changes and the clock reach.
+      regional: Boolean = true,
+      // Whether the view's table holds rows its CREATE loaded or a refresh of this build wrote, so that each stored
+      // row outside such a region is already the definition's (#597).
+      rowsProven: Boolean = false
   ) {
     lazy val before: CdfCreateSnapshots.Captured = pinned.before(batches)
 
@@ -212,7 +224,9 @@ private[commands] object ClockedCdf {
       step: String,
       write: () => Unit,
       uniformClock: Option[String] = None,
-      textWindow: Option[ExactTextCdf.ClockedWindow] = None
+      textWindow: Option[ExactTextCdf.ClockedWindow] = None,
+      // Once `write` ran, the rows it rewrote outside the region it could not prove, removed and appended (#597).
+      repaired: () => Option[(Long, Long)] = () => None
   ) extends Result
   final case class RangeUpdate(pinned: CdfCreateSnapshots.Captured, prepared: RangeAggregateState.Prepared)
       extends Result
@@ -267,12 +281,17 @@ private[commands] object ClockedCdf {
     def columns(frame: DataFrame) = frame.schema.fields.map(f => f.name -> f.dataType).toSeq
     require(sameColumns(columns(actual), columns(expected)), "Cannot verify a changed clocked baseline schema")
     val (left, right) = (FloatingPointBits.comparable(actual), FloatingPointBits.comparable(expected))
-    val difference    = left.exceptAll(right).union(right.exceptAll(left)).select().limit(1)
+    nonEmpty(left.exceptAll(right).union(right.exceptAll(left)))
+  }
+
+  /** Whether `difference`, rows a proof derives from tables, has any. Cached rows prove nothing about the tables. */
+  def nonEmpty(difference: DataFrame): Boolean = {
+    val any = difference.select().limit(1)
     require(
-      difference.queryExecution.withCachedData.collectWithSubqueries { case _: InMemoryRelation => true }.isEmpty,
+      any.queryExecution.withCachedData.collectWithSubqueries { case _: InMemoryRelation => true }.isEmpty,
       "Cannot prove a clocked baseline from cached rows"
     )
-    difference.collect().nonEmpty
+    any.collect().nonEmpty
   }
 
   // A settings match proves which options were used, not whether every file was actually read.
@@ -282,7 +301,8 @@ private[commands] object ClockedCdf {
       previous: Instant,
       cut: CdfCreateSnapshots.Captured,
       head: Snapshot,
-      version: Long
+      version: Long,
+      storedProof: Boolean = false
   ): Unit = {
     val conf = spark.sessionState.conf
     require(!conf.ignoreMissingFiles && !conf.ignoreCorruptFiles, "Baseline verification requires strict file reads")
@@ -292,7 +312,14 @@ private[commands] object ClockedCdf {
     val log = head.deltaLog
     val target =
       CdfCreateSnapshots.Source("target", log.dataPath.toString, head.metadata.id, version, head.schema, false)
-    requireComplete(CdfCreateSnapshots.readSnapshot(spark, target), cut.initialRows(spark, bound))
+    val held = CdfCreateSnapshots.readSnapshot(spark, target)
+    if (storedProof) {
+      val changed = FloatingSums.derivation(bound) match {
+        case Some(d) => FloatingSums.differs(held, cut.initialRows(spark, d.plan), d)
+        case None    => differs(held, cut.initialRows(spark, bound))
+      }
+      if (changed) throw new ExactTextCdf.StoredRowsChanged(version)
+    } else requireComplete(held, cut.initialRows(spark, bound))
     cut.verify(spark)
     val after = log.update()
     require(
@@ -309,6 +336,8 @@ private[commands] object ClockedCdf {
       pushedIntoUnions: Boolean = false
   ) {
     def usesRanges: Boolean = plan.isInstanceOf[RangeGroups]
+    def proveGroups: Boolean = plan.readsPriorInputs && !usesRanges &&
+      plan.frozen.exists(_.isInstanceOf[org.apache.spark.sql.catalyst.plans.logical.Aggregate])
 
     def classification: MvCommandHelper.EffectiveClassification =
       MvCommandHelper.EffectiveClassification(
@@ -348,10 +377,22 @@ private[commands] object ClockedCdf {
             .isEmpty)
       def emptyDriver(name: String): Boolean = input.pinned.emptySources(name) ||
         (input.originalTables.nonEmpty && input.pinned.emptyExactInput(input.spark, name))
-      if (input.batches.isEmpty && plan.unchanged(input.previous)) Some(Unchanged)
+      val proven = plan match {
+        case _: ClockWindow.Recompute =>
+          val recorded =
+            if (FeatureGate.clockWindowRegionProofEnabled(input.spark))
+              ExactTextCdf.clockWindowProven(input.spark, input.meta, head)
+            else None
+          recorded.foreach { version =>
+            input.profile.appendStep("stored_rows_proof", s"proof=clock_window;outcome=reused;version=$version", 0L)
+          }
+          recorded.nonEmpty
+        case _ => true
+      }
+      if (proven && input.batches.isEmpty && plan.unchanged(input.previous)) Some(Unchanged)
       else if (plan.drivingTable.exists(emptyDriver) && emptyTarget)
         Some(Update("clocked_empty_driver", () => ()))
-      else plan.changes(input)
+      else plan.changes(input.copy(rowsProven = proven))
     }
 
     def refresh(
@@ -396,7 +437,7 @@ private[commands] object ClockedCdf {
           s"Clocked CDF source '$name' does not match the recorded Delta identity at version $start"
         )
       }
-      val before = batches.map { batch =>
+      val verified = batches.map { batch =>
         val name = batch.baseTable
         val s    = inputs(name)
         require(
@@ -406,7 +447,7 @@ private[commands] object ClockedCdf {
         )
         if (appends.nonEmpty) {
           require(appends(name) == CdfChangeAvailability.ProvenAppend(s.dataPath, s.tableId))
-          batch
+          (batch, false, false)
         } else {
           val log = collected
             .get(name)
@@ -414,6 +455,10 @@ private[commands] object ClockedCdf {
             .orElse(locked.get(name).map(_.log))
             .orElse(DeltaTableVersion.deltaLogOption(spark, name))
             .getOrElse(throw new IllegalStateException(s"Clocked CDF source '$name' has no readable Delta log"))
+          val feed      = !LogInputs.isLogInput(log)
+          var keepsRows = !aged.contains(batch)
+          // A staged feed can hold any change.
+          var retracts = aged.contains(batch)
           // The signed feed carries every row a RESTORE changes, such as one that takes an upstream view's failed
           // refresh back out. Only a commit that changes how rows are read refuses (#441).
           val start = CdfCreateSnapshots.verifyChanges(
@@ -424,11 +469,29 @@ private[commands] object ClockedCdf {
             allowMaintenance = true,
             read = read.get(name),
             keepContract = true,
-            startUnread = !plan.readsPriorInputs
+            startUnread = !plan.readsPriorInputs,
+            observe = (previous, actions) => {
+              keepsRows &&= DeltaSourceChanges.addsNoChangeRows(previous, actions, feed)
+              retracts ||= DeltaSourceChanges.mayRetract(actions)
+            }
           )
-          batch.copy(startVersionExclusive = start)
+          (batch.copy(startVersionExclusive = start), keepsRows, retracts)
         }
       }
+      val before = verified.map(_._1)
+      // An input whose pending commits only rewrite files, record maintenance or change properties that do not
+      // govern how rows are read, as OPTIMIZE, VACUUM and ALTER TABLE ... SET TBLPROPERTIES do, has no change rows.
+      // Its reader returns them as a scan the optimizer cannot prove empty, so every join the feed reaches would
+      // read its other inputs first (#507).
+      val keptRows = verified.collect { case (batch, true, _) => batch.baseTable }.toSet
+      if (keptRows.nonEmpty) profile.appendStep("clocked_rows_kept", s"inputs=${keptRows.size}", 0L)
+      // An update of only columns the plan does not read leaves images that cancel, yet each would name a key to
+      // repair (#544). Only a range that can take a row out holds such images.
+      val cancelling =
+        if (CdfNetChangeGrouping.valueDetermined(plan.frozen))
+          verified.collect { case (batch, false, true) => batch.baseTable }.toSet
+        else Set.empty[String]
+      if (cancelling.nonEmpty) profile.appendStep("change_images_netted", s"inputs=${cancelling.size}", 0L)
       // Rebind only the before-image files. The signed feed and the published
       // watermark still describe the entire interval collected by the caller.
       val agedNames = aged.keysIterator.map(_.baseTable).toSet
@@ -465,16 +528,26 @@ private[commands] object ClockedCdf {
           head.version
         )
       }
-      val textWindow = pinned.sources.exists(plan.textWindow)
+      val textWindow = pinned.sources.exists(plan.textWindow) || proveGroups
       if (textWindow && proofQuery.isEmpty) {
         val prior = pinned.before(batches).withCollectedHistory(spark, agedNames)
         val cut   = new ExactTextCdf.ClockedWindow(meta, prior, meta.properties(Property))
         if (
-          !cut.known && prior.properties
-            .get(CdfCreateSnapshots.Property) != meta.properties.get(CdfCreateSnapshots.Property)
+          !cut.known && (proveGroups || prior.properties
+            .get(CdfCreateSnapshots.Property) != meta.properties.get(CdfCreateSnapshots.Property))
         ) {
           // The head keeps the recorded rows (proven above); log cleanup may have removed their version (#315).
-          verifyBaseline(spark, spark.sql(meta.querySql).queryExecution.analyzed, last, prior, head, head.version)
+          profile.timeStep("stored_rows_proof") {
+            verifyBaseline(
+              spark,
+              spark.sql(meta.querySql).queryExecution.analyzed,
+              last,
+              prior,
+              head,
+              head.version,
+              storedProof = proveGroups
+            )
+          }
           cut.remember(meta.lastVersion)
         }
       }
@@ -488,16 +561,40 @@ private[commands] object ClockedCdf {
           batch => {
             val source = inputs(batch.baseTable)
             val exact  = plan.byteExactOrder || plan.textWindow(source)
-            readChanges(
-              spark,
-              source,
-              projected(source),
-              batch,
-              locked,
-              exact,
-              collected = collected.get(batch.baseTable),
-              staged = aged.get(batch)
-            )
+            def read(byteExact: Boolean): DataFrame =
+              readChanges(
+                spark,
+                source,
+                projected(source),
+                batch,
+                locked,
+                byteExact,
+                collected = collected.get(batch.baseTable),
+                staged = aged.get(batch)
+              )
+            val rows = read(exact)
+            // Delta's change feed decodes text that isn't valid UTF-8 into U+FFFD, which would key, bound or hash
+            // other rows, so such a batch is read again byte for byte (#562).
+            val logInput = aged.get(batch).isEmpty && collected.get(batch.baseTable).isEmpty &&
+              LogInputs.logOf(spark, source.dataPath).isDefined
+            val feed = if (exact || !ExactChanges.rereads(spark, logInput, rows)) rows else read(byteExact = true)
+            // The same columns as an empty relation let the optimizer drop each join the feed reaches.
+            if (keptRows(batch.baseTable))
+              StreamingDatasetAccess.ofRows(
+                spark,
+                LocalRelation(feed.queryExecution.analyzed.output.map(_.newInstance()))
+              )
+            else if (cancelling(batch.baseTable)) {
+              val netted = NetProjection.withoutCancelledImages(feed, projected(source).fieldNames.toSeq)
+              // Images that all cancel change no row. Beside other changed inputs, read them as a kept input's empty
+              // relation, so a plan keys its repair on the inputs that changed.
+              if (batches.count(b => !unread.contains(b.baseTable)) > 1 && netted.isEmpty)
+                StreamingDatasetAccess.ofRows(
+                  spark,
+                  LocalRelation(feed.queryExecution.analyzed.output.map(_.newInstance()))
+                )
+              else netted
+            } else feed
           },
           appends.nonEmpty || insertOnly,
           slice => writeSlice(current, slice),
@@ -644,8 +741,8 @@ private[commands] object ClockedCdf {
     */
   def timed(analyzed: LogicalPlan): Boolean =
     analyzed.exists(_.expressions.exists(_.exists {
-      case _: CurrentTimestamp | _: CurrentDate => true
-      case _                                    => false
+      case _: CurrentTimestamp | _: CurrentDate | _: Now => true
+      case _                                             => false
     }))
 
   def admit(
@@ -774,6 +871,7 @@ private[commands] object ClockedCdf {
           .orElse(ScalarCountProduct.plan(spark, query, sources, now))
           // Range groups open their own physical CDF instead of using the subscription's accepted input.
           .orElse(if (sourceLocal) None else ranges(spark, query, sources, now))
+          .orElse(if (timed) CalendarKeyed.timestampFlag(spark, query, sources, now) else None)
           .filter(valid)
     }
     def valid(p: Plan): Boolean =

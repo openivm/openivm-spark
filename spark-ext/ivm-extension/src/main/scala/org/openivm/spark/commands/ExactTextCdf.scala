@@ -1,8 +1,10 @@
 package org.openivm.spark.commands
 
-import org.apache.spark.sql.{AnalysisException, SparkSession}
+import org.apache.spark.sql.{AnalysisException, DataFrame, SparkSession}
+import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, Expression}
 import org.apache.spark.sql.catalyst.expressions.aggregate.{Max, Min}
+import org.apache.spark.sql.catalyst.optimizer.InlineCTE
 import org.apache.spark.sql.catalyst.plans.{Inner, LeftOuter}
 import org.apache.spark.sql.catalyst.plans.logical.{
   Aggregate,
@@ -16,6 +18,7 @@ import org.apache.spark.sql.catalyst.plans.logical.{
   Window
 }
 import org.apache.spark.sql.functions.{col, count, lit}
+import org.apache.spark.sql.delta.Snapshot
 import org.apache.spark.sql.types.StringType
 import org.openivm.spark.common._
 import org.openivm.spark.compiler.{SparkExpressionPrepass, SparkTimeTravelSql}
@@ -48,31 +51,40 @@ private[commands] object ExactTextCdf {
       case _      => false
     }
     def source(plan: LogicalPlan): Boolean = plan match {
-      case a: SubqueryAlias                                             => source(a.child)
-      case f: Filter                                                    => source(f.child)
-      case Join(left, right, Inner | LeftOuter, Some(_), _) if multiple => source(left) && source(right)
+      case a: SubqueryAlias                                                  => source(a.child)
+      case p: Project if p.projectList.forall(AppendOnlyProjection.rowLocal) => source(p.child)
+      case f: Filter                                                         => source(f.child)
+      case Join(left, right, Inner | LeftOuter, Some(_), _) if multiple      => source(left) && source(right)
       case other => WindowRefreshSources.identifier(other).nonEmpty
+    }
+    def filtersText(plan: LogicalPlan): Boolean = plan.exists {
+      case f: Filter           => f.condition.references.exists(text)
+      case j: Join if multiple => j.condition.exists(_.references.exists(text))
+      case _                   => false
     }
     def projection(plan: LogicalPlan): Boolean = plan match {
       case p: Project =>
-        source(p.child) && (p.projectList.exists(e => text(e) || readsText(e)) || p.child.exists {
-          case f: Filter           => f.condition.references.exists(text)
-          case j: Join if multiple => j.condition.exists(_.references.exists(text))
-          case _                   => false
-        })
+        source(p.child) && (p.projectList.exists(e => text(e) || readsText(e)) || filtersText(p.child))
       case u: Union if multiple && !u.byName && !u.allowMissingCol => u.children.forall(projection)
       case _                                                       => false
     }
+    lazy val expanded = InlineCTE(alwaysInline = true)(query)
+    def grouped(plan: LogicalPlan): Boolean = plan match {
+      case p: Project       => grouped(p.child)
+      case a: SubqueryAlias => grouped(a.child)
+      case a: Aggregate =>
+        source(a.child) && a.groupingExpressions.nonEmpty &&
+        (a.groupingExpressions.exists(e => text(e) || readsText(e)) || a.aggregateExpressions.exists(extrema) ||
+          filtersText(a.child))
+      case _ => false
+    }
     val candidate = meta.refreshType match {
-      case RefreshTypeCode.SimpleProjection           => projection(query)
+      case RefreshTypeCode.SimpleProjection           => projection(expanded)
       case RefreshTypeCode.GroupRecompute if multiple => false
       case RefreshTypeCode.AggregateGroup | RefreshTypeCode.GroupRecompute =>
-        query match {
+        expanded match {
           case Distinct(p: Project) if !multiple => projection(p)
-          case a: Aggregate =>
-            source(a.child) && a.groupingExpressions.nonEmpty &&
-            (a.groupingExpressions.exists(e => text(e) || readsText(e)) || a.aggregateExpressions.exists(extrema))
-          case _ => false
+          case other                             => grouped(other)
         }
       case _ => false
     }
@@ -129,19 +141,27 @@ private[commands] object ExactTextCdf {
 
   /** Whether the rows `meta` stores are not the rows its definition gives at the input versions its last refresh
     * recorded (#363). This is the proof the view's next refresh makes first, made without collecting a change or
-    * writing anything, so that a same-SQL CREATE OR REPLACE, as dbt's --full-refresh issues, rebuilds such a view.
-    * A passing proof is remembered for that refresh. True where VACUUM removed the files the proof reads, which only a
-    * rebuild recovers (#413). False wherever the refresh would not make the proof or it cannot be made here: the next
-    * refresh decides those views itself.
+    * writing anything, so that a same-SQL CREATE OR REPLACE rebuilds such a view. A passing proof is remembered for
+    * that refresh. True where VACUUM removed the files the proof reads, which only a rebuild recovers (#413). False
+    * wherever the refresh would not make the proof or it cannot be made here: the next refresh decides those views
+    * itself.
     */
   def storedRowsChanged(spark: SparkSession, meta: MvMetadata): Boolean =
     ChangePropagationFactory.forSession(spark).mode == ChangeFeedMode.Cdf && meta.lastVersion >= 0L &&
       meta.refreshPolicy != RefreshPolicy.Full && meta.timeTravelPins.isEmpty &&
-      !meta.properties.contains(ClockedCdf.Property) && !meta.properties.contains(DeltaSourcePolicy.Property) &&
+      !meta.properties.contains(DeltaSourcePolicy.Property) &&
       !SparkTimeTravelSql.hasSnapshotPin(meta.querySql) &&
       (try {
-        val query = spark.sql(meta.querySql).queryExecution.analyzed
-        (applies(meta, query) || window(meta, query) || ExactDecimalSums.unproven(meta, query)) && {
+        val query   = spark.sql(meta.querySql).queryExecution.analyzed
+        val clocked = meta.properties.contains(ClockedCdf.Property)
+        val program =
+          if (clocked)
+            ClockedCdf
+              .prepare(spark, meta.querySql, query, meta.sourceTables, registered = Some(meta))
+              .filter(_.proveGroups)
+          else None
+        (if (clocked) program.nonEmpty
+         else applies(meta, query) || window(meta, query) || ExactDecimalSums.unproven(meta, query)) && {
           val schemas  = MvCommandHelper.collectSourceSchemas(query)._2
           val captured = CdfCreateSnapshots.capture(spark, meta.sourceTables, schemas, Nil, query)
           // The cursor a refresh starts from: the later of the recorded watermark and its receipt.
@@ -150,8 +170,27 @@ private[commands] object ExactTextCdf {
             val saved = meta.changeWatermarks.get(source).collect { case ChangeWatermark.DeltaVersion(v) => v }
             source -> (receipts.get(source).toSeq ++ saved).max
           }.toMap
-          val head = DeltaTableVersion.requireSnapshot(spark, meta.location)
-          new Cut(meta, captured).verify(spark, query, MvStateLag.readVersion(meta, head), versions)
+          val head    = DeltaTableVersion.requireSnapshot(spark, meta.location)
+          val version = MvStateLag.readVersion(meta, head)
+          program match {
+            case Some(p) =>
+              val prior = captured.atVersions(versions)
+              require(
+                prior.sources.forall(s =>
+                  CdfCreateSnapshots.trackedAtCreate(meta.properties, s.name, s.dataPath, s.tableId, s.version)
+                )
+              )
+              ClockedCdf.verifyBaseline(
+                spark,
+                query,
+                p.previous(meta.properties),
+                prior,
+                head,
+                version,
+                storedProof = true
+              )
+            case None => new Cut(meta, captured).verify(spark, query, version, versions)
+          }
           false
         }
       } catch {
@@ -168,6 +207,69 @@ private[commands] object ExactTextCdf {
 
   /** Forgets every proof this JVM made, as a new driver starts with none. */
   private[spark] def forgetProofsForTesting(): Unit = verified.clear()
+
+  /** The property in which a refresh records, for the first refresh of a later driver, that the rows of a version of
+    * the view's table are the rows its definition gives at the input versions it consumed, as
+    * `<table id>@<version>:<digest>` (see [[Cut.evidence]]). The digest covers the view's table, definition and input
+    * cut, and the build and session settings that derived the rows. A record proves nothing to a refresh that differs
+    * in any of them, or whose version of the table a later commit changed rows of (#481).
+    */
+  val ProvenProperty = "_ivm_stored_rows_proven_v1"
+
+  private val Proven = """([^@]+)@(\d{1,18}):([0-9a-f]{64})""".r
+
+  /** Records `proven`, a [[Cut.evidence]], on `name`'s view once its refresh has published the state it describes. A
+    * record that is lost costs the next driver's first refresh the proof that reads the view and its definition's
+    * rows, never a reuse that no proof covers.
+    */
+  def rememberProven(spark: SparkSession, name: TableIdentifier, proven: (String, String)): Unit =
+    MvCatalog.lookupStored(spark, name).foreach { meta =>
+      if (!meta.properties.get(proven._1).contains(proven._2))
+        MvCatalog.updateProperties(spark, meta.name, meta.properties + proven)
+    }
+
+  /** The property in which CREATE and each refresh of a clock-window view record that a version of its table holds the
+    * rows its definition gives at the instant its clocked state records, as `<table id>@<version>:<digest>` (#597). The
+    * digest covers the view's table and definition, that state, whose instant only the write that recorded it has, and
+    * the build. While its table still holds that version's rows, a refresh of the same build may rewrite only the
+    * region its clock's move and its inputs' changes reach; any other refresh compares the whole view.
+    */
+  val ClockWindowRowsProperty = "_ivm_clock_window_rows_proven_v1"
+
+  private def clockWindowDigest(spark: SparkSession, meta: MvMetadata, id: String, clock: String): Option[String] =
+    MaintenanceBuild.fingerprint(spark).map { build =>
+      MaintenanceBuild.sha256(Seq("clock-window-rows-v1", build, meta.location, id, meta.querySql, clock))
+    }
+
+  /** The record, for [[ClockWindowRowsProperty]], of a write that left `version` of `meta`'s table `id` with the rows
+    * its definition gives at `clock`, the clocked state it records. `None` when this build cannot be identified.
+    */
+  def clockWindowRows(
+      spark: SparkSession,
+      meta: MvMetadata,
+      id: String,
+      version: Long,
+      clock: String
+  ): Option[(String, String)] =
+    clockWindowDigest(spark, meta, id, clock).map(d => ClockWindowRowsProperty -> s"$id@$version:$d")
+
+  /** The version `meta` records for its clock-window rows, when this build recorded it at the clocked state `meta`
+    * holds and `head` of its table still holds that version's rows: no commit since changed rows, but a RESTORE back to
+    * rows proven equal, and the schema is the same.
+    */
+  def clockWindowProven(spark: SparkSession, meta: MvMetadata, head: Snapshot): Option[Long] =
+    (meta.properties.get(ClockWindowRowsProperty), meta.properties.get(ClockedCdf.Property)) match {
+      case (Some(Proven(id, version, digested)), Some(clock))
+          if id == head.metadata.id && meta.properties.get(MvMetadata.TargetDeltaTableIdKey).contains(id) &&
+            version.toLong <= head.version && clockWindowDigest(spark, meta, id, clock).contains(digested) =>
+        Some(version.toLong).filter { recorded =>
+          Try {
+            DeltaCommitClassifier.unchangedSuffixStart(head.deltaLog, recorded, head.version).isDefined &&
+            DeltaCommitClassifier.stateAt(head.deltaLog, recorded, head).exists(_.schema == head.schema)
+          }.getOrElse(false)
+        }
+      case _ => None
+    }
 
   // The same physical input versions can represent different retained bags or different clock ticks.
   final class ClockedWindow(
@@ -200,10 +302,54 @@ private[commands] object ExactTextCdf {
       MvMetadata.TargetDeltaTableIdKey,
       throw new IllegalStateException("Unverifiable CDF text target identity")
     )
+    // A source read before a replacement gave it its table ID is known by the ID it had there (#503).
     private def key(targetVersion: Long, cut: CdfCreateSnapshots.Captured): Key =
-      Key(meta.location, targetId, targetVersion, cut.sources, meta.querySql)
+      Key(
+        meta.location,
+        targetId,
+        targetVersion,
+        cut.sources.map(s =>
+          ReplacedTableIds.earlier(s.dataPath, s.tableId, s.version).fold(s)(id => s.copy(tableId = id))
+        ),
+        meta.querySql
+      )
 
     def remember(targetVersion: Long): Unit = record(key(targetVersion, captured))
+
+    // The settings Spark evaluates the definition under, as other recorded state signs them. Read once, so that the
+    // proof a refresh makes and the record it leaves agree.
+    private var settings = Option.empty[String]
+    private def signed(spark: SparkSession): String = settings.getOrElse {
+      val conf = spark.sessionState.conf
+      val read = Seq(
+        conf.ansiEnabled.toString,
+        conf.caseSensitiveAnalysis.toString,
+        conf.sessionLocalTimeZone,
+        spark.conf.get("spark.sql.storeAssignmentPolicy"),
+        spark.conf.getOption("spark.sql.session.collation.default").getOrElse("")
+      ).mkString(",")
+      settings = Some(read)
+      read
+    }
+
+    // Everything the rows of a version of the view's table at `cut` depend on, other than that version.
+    private def digest(spark: SparkSession, cut: CdfCreateSnapshots.Captured): Option[String] =
+      MaintenanceBuild.fingerprint(spark).map { build =>
+        val sources = cut.sources.sortBy(_.name).flatMap { s =>
+          Seq(s.name, s.dataPath, s.tableId, s.version.toString, s.schema.json, s.tracked.toString)
+        }
+        MaintenanceBuild.sha256(
+          Seq("stored-rows-v1", build, signed(spark), meta.location, targetId, meta.querySql) ++
+            Seq(meta.refreshType.toString) ++ sources
+        )
+      }
+
+    /** The record, for [[ProvenProperty]], of a refresh that published `targetVersion` of the view's table with the
+      * rows its definition gives at this cut, as [[remember]] notes for this driver. `None` when this build cannot be
+      * identified, which leaves the next driver to prove the rows.
+      */
+    def evidence(spark: SparkSession, targetVersion: Long): Option[(String, String)] =
+      digest(spark, captured).map(d => ProvenProperty -> s"$targetId@$targetVersion:$d")
 
     def source(batch: CdfChangeBatch): CdfCreateSnapshots.Source = {
       require(
@@ -214,14 +360,17 @@ private[commands] object ExactTextCdf {
       inputs(batch.baseTable)
     }
 
-    /** @param targetVersion a version of the target with the rows of its recorded version, such as the proven head */
+    /** As [[verify]], from the starts of `batches` and the collected ends of the inputs that have none.
+      *
+      * @param targetVersion a version of the target with the rows of its recorded version, such as the proven head
+      */
     def verifyBatches(
         spark: SparkSession,
         query: LogicalPlan,
         view: String,
         batches: Seq[CdfChangeBatch],
         targetVersion: Long = meta.lastVersion
-    ): Unit = {
+    ): String = {
       val changed = batches.map(b => source(b).name -> b.startVersionExclusive).toMap
       require(changed.size == batches.size, "Duplicate CDF text input range")
       // A quiet input has no batch. Its collected end must still equal its effective starting cursor.
@@ -243,7 +392,14 @@ private[commands] object ExactTextCdf {
       verify(spark, query, targetVersion, quiet ++ changed)
     }
 
-    def verify(spark: SparkSession, query: LogicalPlan, targetVersion: Long, versions: Map[String, Long]): Unit = {
+    /** Proves that `targetVersion` of the view's table holds the rows its definition gives at `versions` of its inputs
+      * (#363), and returns how, as the refresh profile's `stored_rows_proof` step reports it: the cut is the one CREATE
+      * loaded; this driver, or a refresh of this build, already proved that version or an earlier one whose rows it
+      * still holds; or the stored rows were compared with the definition's. Raises [[StoredRowsChanged]] before any
+      * write when they differ.
+      */
+    def verify(spark: SparkSession, query: LogicalPlan, targetVersion: Long, versions: Map[String, Long]): String = {
+      signed(spark)
       require(
         versions.keySet == inputs.keySet && versions.forall { case (name, v) =>
           v >= 0L && v <= inputs(name).version
@@ -252,7 +408,8 @@ private[commands] object ExactTextCdf {
       )
       val history = versions.collect { case (name, v) if v < inputs(name).version => name }.toSet
       val prior   = captured.atVersions(versions).withCollectedHistory(spark, history)
-      if (meta.properties.get(CdfCreateSnapshots.Property) == prior.properties.get(CdfCreateSnapshots.Property)) return
+      if (meta.properties.get(CdfCreateSnapshots.Property) == prior.properties.get(CdfCreateSnapshots.Property))
+        return "outcome=skipped;reason=create_cut"
       require(
         prior.sources.forall(s =>
           CdfCreateSnapshots.trackedAtCreate(meta.properties, s.name, s.dataPath, s.tableId, s.version)
@@ -260,15 +417,34 @@ private[commands] object ExactTextCdf {
         "Unverifiable CDF text source identity"
       )
       val proof = key(targetVersion, prior)
-      if (verified.contains(proof)) return
-      if (provenEarlier(spark, proof)) {
-        record(proof)
-        return
+      if (verified.contains(proof)) return s"outcome=reused;from=session;version=$targetVersion"
+      provenEarlier(spark, proof) match {
+        case Some(version) =>
+          record(proof)
+          return s"outcome=reused;from=session;version=$version"
+        case None => ()
+      }
+      recorded(spark, proof, prior) match {
+        case Some(version) =>
+          record(proof)
+          return s"outcome=reused;from=recorded;version=$version"
+        case None => ()
       }
       val rows = StatementClockProjection.previousRows(spark, meta.copy(lastVersion = targetVersion))
+      // Spark adds the values of a FLOAT or DOUBLE SUM or AVG in no fixed order, so CREATE, a refresh that sums a
+      // changed group again and this derivation can each store other last digits (#563). Such a value of a group of n
+      // values whose magnitudes sum to S need only lie within 2 * g(n - 1) * S of the derived one, what two orders of
+      // adding them can differ by (see FloatingSums); groups, their number of rows and every other value compare
+      // exactly. So this proof cannot tell a missing or extra row, or a changed value, from rounding when its effect on
+      // the group's sum is within that bound, unless it also changes a group or a stored count.
+      def derived(plan: LogicalPlan): (DataFrame, Option[FloatingSums.Derivation]) =
+        FloatingSums.derivation(plan) match {
+          case Some(floating) => prior.initialRows(spark, floating.plan) -> Some(floating)
+          case None           => prior.initialRows(spark, plan)          -> None
+        }
       // A legacy retraction can shift a count between two still-present keys. Presence-only
       // views recheck membership against the source and do not consume the backing count.
-      val (expected, stored) = query match {
+      val (expected, stored, floating) = InlineCTE(alwaysInline = true)(query) match {
         case Distinct(input: Project)
             if inputs.size == 1 && meta.refreshType == RefreshTypeCode.AggregateGroup &&
               !meta.properties.get(DistinctPresence.Property).contains("true") =>
@@ -276,51 +452,90 @@ private[commands] object ExactTextCdf {
           val counts = keys
             .groupBy(keys.columns.toSeq.map(k => col(DistinctPresence.quote(k))): _*)
             .agg(count(lit(1)).as(DistinctPresence.CountColumn))
-          counts -> MvProjectionSource.project(
+          val held = MvProjectionSource.project(
             rows,
             query.schema,
             Seq(DistinctPresence.CountColumn),
             PublicOutputNames.of(meta.properties)
           )
+          (counts, held, None)
         case a: Aggregate if inputs.size == 1 && meta.usesBackingDataTable && !a.groupingExpressions.exists(text) =>
           // Public rows can hide a derived group key or its count. Replay CREATE's physical projection.
           val sql = meta.properties.getOrElse(
             SparkExpressionPrepass.RestoredInitialLoadProperty,
             throw new IllegalArgumentException("Unverifiable historical CDF text cut: missing grouping state")
           )
-          prior.initialRows(spark, spark.sql(sql).queryExecution.analyzed) -> rows
+          val (physical, floating) = derived(spark.sql(sql).queryExecution.analyzed)
+          (physical, rows, floating)
         case _ =>
-          prior.initialRows(spark, query) -> MvProjectionSource.project(
-            rows,
-            query.schema,
-            names = PublicOutputNames.of(meta.properties)
-          )
+          val (definition, floating) = derived(query)
+          val names                  = PublicOutputNames.of(meta.properties)
+          val held                   = MvProjectionSource.project(rows, query.schema, names = names)
+          // Cancellation can hide a lost input inside the rounding bound. Replay the recorded count
+          // expressions by group, without guessing which argument a hidden count belongs to.
+          floating.filter(_ => meta.usesBackingDataTable).foreach { proof =>
+            val counts = rows.columns.toSeq.filter { name =>
+              name.startsWith("openivm_nonnull_sum_count_") || name.startsWith("openivm_count_")
+            }
+            if (counts.nonEmpty) {
+              val sql = meta.properties.getOrElse(
+                SparkExpressionPrepass.RestoredInitialLoadProperty,
+                throw new IllegalArgumentException("Unverifiable historical CDF text cut: missing count state")
+              )
+              val physical = prior.initialRows(spark, spark.sql(sql).queryExecution.analyzed)
+              val columns = (proof.keys.map(k => names.physical(k.name)) ++ counts).distinct
+                .map(n => col(DistinctPresence.quote(n)))
+              if (ClockedCdf.differs(rows.select(columns: _*), physical.select(columns: _*)))
+                throw new StoredRowsChanged(targetVersion)
+            }
+          }
+          (definition, held, floating)
       }
-      if (ClockedCdf.differs(stored, expected)) throw new StoredRowsChanged(targetVersion)
+      val changed = floating.fold(ClockedCdf.differs(stored, expected))(FloatingSums.differs(stored, expected, _))
+      if (changed) throw new StoredRowsChanged(targetVersion)
       record(proof)
+      s"outcome=proved;version=$targetVersion"
     }
 
-    // Whether this JVM proved the same cut at an earlier version of the target that `proof`'s version still holds the
-    // rows of: no commit since changed rows except a RESTORE back to rows proven equal, and the schema is the same.
-    // OPTIMIZE leaves such a version, and so does a refresh that a repeated unique key refused, whose RESTORE the next
-    // refresh starts from (#455). Proving it again would read the view and its definition's rows again.
-    private def provenEarlier(spark: SparkSession, proof: Key): Boolean = {
+    // The earlier version of the target at which this JVM proved the same cut, when `proof`'s version still holds its
+    // rows. Proving it again would read the view and its definition's rows again.
+    private def provenEarlier(spark: SparkSession, proof: Key): Option[Long] = {
       val earlier = mutable.ArrayBuffer.empty[Long]
       val known   = verified.iterator()
       while (known.hasNext) {
         val other = known.next()
         if (other.version < proof.version && other.copy(version = proof.version) == proof) earlier += other.version
       }
-      earlier.nonEmpty && Try {
-        val head = DeltaTableVersion.requireSnapshot(spark, meta.location)
-        val log  = head.deltaLog
-        head.metadata.id == proof.id && DeltaCommitClassifier.stateAt(log, proof.version, head).exists { target =>
-          earlier.exists { version =>
-            DeltaCommitClassifier.unchangedSuffixStart(log, version, proof.version).isDefined &&
-            DeltaCommitClassifier.stateAt(log, version, head).exists(_.schema == target.schema)
-          }
-        }
-      }.getOrElse(false)
+      holding(spark, proof, earlier.toSeq)
     }
+
+    // The version of the target that a refresh of this build recorded with the rows its definition gives at `cut`
+    // (#481), when `proof`'s version still holds those rows. A new driver has no proof of its own to reuse.
+    private def recorded(spark: SparkSession, proof: Key, cut: CdfCreateSnapshots.Captured): Option[Long] =
+      meta.properties.get(ProvenProperty).flatMap {
+        case Proven(id, version, digested)
+            if id == proof.id && version.toLong <= proof.version && digest(spark, cut).contains(digested) =>
+          holding(spark, proof, Seq(version.toLong))
+        case _ => None
+      }
+
+    // The first of `versions` whose rows `proof`'s version of the target still holds: no commit since changed rows
+    // except a RESTORE back to rows proven equal, and the schema is the same. OPTIMIZE and VACUUM leave such a version,
+    // and so does a refresh that a repeated unique key refused, whose RESTORE the next refresh starts from (#455).
+    private def holding(spark: SparkSession, proof: Key, versions: Seq[Long]): Option[Long] =
+      if (versions.isEmpty) None
+      else
+        Try {
+          val head = DeltaTableVersion.requireSnapshot(spark, meta.location)
+          val log  = head.deltaLog
+          if (head.metadata.id != proof.id) None
+          else
+            DeltaCommitClassifier.stateAt(log, proof.version, head).flatMap { target =>
+              versions.find { version =>
+                DeltaCommitClassifier.unchangedSuffixStart(log, version, proof.version).isDefined &&
+                DeltaCommitClassifier.stateAt(log, version, head).exists(_.schema == target.schema)
+              }
+            }
+        }.getOrElse(None)
   }
 }

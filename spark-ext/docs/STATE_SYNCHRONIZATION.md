@@ -43,10 +43,17 @@ DROP with the same warehouse and checkpoint archive. OpenIVM reconciles
 already removed children only when their archived generations match the
 restored edges. Asynchronous backups can still lag committed streaming batches.
 
-V2 packing samples full 64 KiB blocks as it reads them. When a sample saves less
-than 2%, the writer uses level-zero DEFLATE for that block. This keeps ZIP CRC
-and SHA256 verification intact without a second read. Archives can be slightly
-larger, so captures near the size limit retain default compression throughout.
+Packing stores RocksDB table and blob files (`.sst`, `.blob`) with level-zero
+DEFLATE: RocksDB has already compressed their blocks, and compressing them
+again costs far more time than uploading the few bytes it saves. For other
+files, packing samples full 64 KiB blocks as it reads them. When a sample saves
+less than 2%, the writer uses level-zero DEFLATE for that block. Every entry
+remains a DEFLATE entry, so earlier readers
+restore these archives unchanged. This keeps ZIP CRC and SHA256 verification
+intact without a second read. Archives can be slightly larger, so captures near
+the size limit retain default compression throughout.
+Packing feeds zlib through direct buffers, so it never pins a Java array in a
+JNI critical region, during which every garbage collection would have to wait.
 
 The capture barrier coordinates threads within one driver JVM. Existing
 per-database multi-process locking remains in force, but the barrier does not
@@ -107,8 +114,17 @@ verified fails closed without changing the remote root, naming the files to
 repair or delete.
 If the check fails, including when an older local store lacks native proof
 against a publication, preserve the local state for investigation. To restore
-the published cut, restart with a separate empty local root. No files are
-merged into or rolled back over the existing tree.
+the published cut, move the local root aside and restart with the same
+`spark.openivm.statePath`. No files are merged into or rolled back over the
+existing tree.
+
+A view's Delta input subscription records where the driver keeps its local
+state relative to that root, so a driver with another `spark.openivm.statePath`
+restores and maintains it too. A view subscribed by an earlier build recorded the
+driver's absolute state paths: its first refresh by a driver with the original
+`spark.openivm.statePath` records that directory on the view, after which a
+driver with any `spark.openivm.statePath` maintains it. Streaming tables with raw
+Delta inputs still need the `spark.openivm.statePath` they were created with.
 
 V1 committed tree snapshots and legacy flat snapshots remain readable.
 A reader that does not understand the latest commit version refuses the
@@ -182,11 +198,12 @@ that generation holds, and no other existing object:
 
 - A store unchanged since that generation is neither checkpointed nor read,
   and its files keep their entries. An open store is unchanged while its
-  `IDENTITY`, RocksDB sequence number, column families and transaction
-  manifests (their names, sizes and file identities) are. A store replaced by
-  a copy of itself has other files. A flush or compaction alone changes none
-  of them and keeps
-  the same rows, so the earlier capture still restores them. A closed store is
+  `IDENTITY` (both its contents and its file key, modification time and size),
+  RocksDB sequence number, column families and transaction manifests (their
+  names, sizes and file identities) are. Without a file key, the store is
+  recaptured. A copy has a different `IDENTITY` file even when neither store
+  has transaction manifests. A flush or compaction alone keeps the same rows,
+  so the earlier capture still restores them. A closed store is
   unchanged while its files are. This requires single-process RocksDB and V3
   selected before the capture.
 - A table file of a changed store, inline or not, keeps its entry without
@@ -444,6 +461,22 @@ the default that keeps the way back to V2, segments keep the legacy layout,
 whose key ranges can overlap, so a backfill there still pays that compaction
 cost.
 
+### Stores opened per operation
+
+A store that OpenIVM opens for one operation at a time, such as the query log or
+the CREATE publication ledger, never stays open for the maintenance pass that
+retires old commit manifests (`spark.openivm.rocksdb.minVersionsToRetain`) and
+compacts, so it does that work itself after each use: it retires its old
+manifests and, once more than `spark.openivm.rocksdb.compactionThresholdSstCount`
+small table files pile up, compacts them. Each write would otherwise leave
+another manifest and more table files in the state root, and in every
+generation, for good. The query log also drops statements older than
+`spark.openivm.queryLog.retention` (default `7d`). The refresh profile drops
+rows older than `spark.openivm.profile.retention` (default `7d`) the same way,
+except the `refresh_evidence` row of each view's latest command, which it keeps
+until the view is dropped so that `VERIFY MATERIALIZED VIEW` can check its
+current version.
+
 ### Asynchronous publication
 
 With `spark.openivm.stateSync.async.enabled=true` (the default), CREATE, REFRESH
@@ -454,6 +487,10 @@ doubling up to `spark.openivm.stateSync.async.retry.maxBackoff` (`30s`). After
 logs an error and parks; the requests stay pending until the next asynchronous
 request or the end of the session. A successful pass publishes the then-current
 state, so it covers every earlier request, and only then runs their cleanup.
+A refresh that rewrites a view's table schema, such as a rebuild with new
+column types, publishes its restore journal synchronously before that write, in
+this mode too, so a lost driver never leaves the write without it (see
+[materialized views](MATERIALIZED_VIEWS.md), #494).
 
 Application end (`SparkContext.stop()`) and JVM shutdown wait for pending and
 in-flight passes, retrying failures, before RocksDB closes. The wait is bounded
@@ -462,7 +499,13 @@ by `spark.openivm.stateSync.drainTimeout` (default `120s`, read at startup), so
 lower `spark.scheduler.listenerbus.exitTimeout` lets `spark.stop()` return
 earlier (Spark 3.5 has no such setting); the JVM shutdown hook still waits.
 That hook runs before Spark's own shutdown
-hook and before Hadoop closes its cached file systems. If the wait expires, an
+hook and before Hadoop closes its cached file systems. OpenIVM hears of the
+application's end on a listener-bus queue of its own, `openivm`, so another
+library's listener that slows Spark's shared queue cannot keep this wait, or
+the release of the writer lease after it, from running: not while the end of
+the application waits behind that queue's backlog, nor once the full queue
+drops it (#595).
+If the wait expires, an
 error reports the unpublished requests and the remote copy stays at the last
 published generation. A fresh driver restores that generation. A refresh whose
 target commits were not published is then recovered as after a lost driver
@@ -492,22 +535,87 @@ drivers must not write the same namespace concurrently, and the
 [writer lease](#one-writer-application-per-state-sync-root) does not cover it.
 The qualification-only `publish`, `restore`, and `retire` methods remain separate.
 
-### Synchronous checkpoint canary
+### Covered acknowledgment
 
-The opt-in synchronous checkpoint canary is disabled by default:
-`spark.openivm.stateSync.checkpoint.enabled=true`. It reuses only a committed
-snapshot whose captured mutation generation covers the new request. Eligibility
-requires an explicit local `spark.openivm.statePath` disjoint from the Spark
-warehouse, single-process RocksDB, no telemetry file sinks, and a destination URI
-not observed with a second local state root in this driver. Any unresolved/shared
-configuration takes a fresh synchronous capture on every request; it never reuses
-an in-flight pass or cached archive. Telemetry alone does not disable eligible
-reuse, but overlapping or unresolvable telemetry sinks invalidate its coverage
-proof for the live state root. Opt-in receipts bind acknowledgements to the
-committed generation, captured/requested mutation generations, payload SHA-256 and
-byte count (ZIP for V2, root manifest for V3). Async backups retain their existing behavior and invalidate synchronous
-reuse proof. The URI must still have a single writer across JVMs: the in-process
-root check cannot see another process, but the
+A synchronous request is acknowledged by the newest generation this application
+committed when that generation already covers it, without a new capture or
+upload: no state change that recovery reads happened since its capture. A no-op
+REFRESH therefore returns at once instead of waiting for a publication. A
+request whose change a running publication already captured waits only for that
+publication, and any other request for the next one. Disable this with
+`spark.openivm.stateSync.checkpoint.enabled=false`, which publishes a fresh
+generation for every synchronous request batch.
+
+The driver counts state changes as they happen: a write to a RocksDB store, the
+creation or deletion of a store, and any other change made under the state
+barrier. Writes that change nothing, such as an empty batch, are not counted.
+A view over Delta inputs records its evaluation clock in its catalog row on
+every REFRESH, so even its no-op REFRESH publishes a generation.
+A maintenance pass that compacts a store or retires its old commit manifests is
+not counted: neither changes a row or the version a reader or a restore uses, so
+a publication from before it restores the same state, and the next publication
+captures the store as maintenance left it. A `CREATE MATERIALIZED VIEW IF NOT
+EXISTS` that finds its view unchanged therefore leaves a REFRESH after it that
+writes nothing covered, even once maintenance retires the old manifests of the
+stores it opened.
+Writes to the refresh-profile and query-log stores, which only report on past
+commands, are counted separately: a later publication captures them, but no
+request waits for one. A request acknowledged while such rows are unpublished
+does not wait for them, so a lost driver can lose the profile and query-log rows
+of the commands since the last publication. That includes the
+`refresh_evidence` of a command that changed no other state, such as a REFRESH
+that reports `no_pending_deltas`, which `VERIFY MATERIALIZED VIEW ... AT REFRESH`
+reads. The evidence of a command that changed state is published with that
+change. An asynchronous pass also captures the evidence its command wrote. With
+synchronous publication, once the root goes
+`spark.openivm.stateSync.evidenceTailDelay` (default `5s`; a negative value
+turns this off) without a running command, a publication captures the evidence
+still unpublished, with the query log's pending rows, so a driver stopped
+without its application's end loses at most the last few seconds of it (#595).
+That publication waits while a command holds or waits for the root, uses the
+application's writer lease but never takes one, so it publishes nothing once
+the lease is released, lost or taken over, and never runs alongside the
+application end's publication.
+V3 counts only the evidence captured by a trusted generation. If collection
+finds a missing object and the full repair fails, that evidence stays pending
+for the next command or the application-end drain. Evidence written after
+capture also stays pending, even when the publication succeeds.
+
+Whenever state sync has a destination, `spark.openivm.stateSync.uri`
+or the home lakehouse's `Files/_openivm-state-sync`, the application's end
+publishes once more if refresh evidence is still unpublished, with the query
+log's pending rows. A query log row alone does not. The root's last
+publication, or else the driver's restore of its archive, estimates how long
+that takes. The publication is skipped with a warning when there is no
+estimate, or when the estimate exceeds what remains of
+`spark.openivm.stateSync.drainTimeout`; raise it for a large state root. Each
+such publication is a generation, so it counts toward
+`spark.openivm.stateSync.retainGenerations`.
+
+The same count spares a REFRESH the garbage-collection plan that reads every
+view's metadata: while no durable change has finished since a plan that left
+nothing to delete, such as one whose consumed staging other views still
+reference, a REFRESH plans nothing. A due orphan sweep still plans, and a
+session without covered acknowledgment, several processes or the Delta catalog
+plans every REFRESH, as before.
+
+Eligibility requires an explicit or default local `spark.openivm.statePath`
+disjoint from the Spark warehouse (a warehouse on OneLake or another remote
+filesystem is disjoint), single-process RocksDB, telemetry file sinks outside
+the state root, and a destination URI not observed with a second local state
+root in this driver. A telemetry sink is outside the state root when its
+`file:` path lies outside it, whichever filesystem serves `file:`, or when its
+URI names an authority on a filesystem that is not the local one, such as
+OneLake's `abfss:`, whichever class implements it. This holds whether the
+OneLake telemetry directory is configured or derived from the home lakehouse.
+Any unresolved/shared configuration takes a fresh
+synchronous capture on every request; it never reuses an in-flight pass or
+cached archive. Overlapping or unresolvable telemetry sinks invalidate the
+coverage proof for the live state root. Receipts bind acknowledgements to the
+committed generation, captured/requested mutation generations, archive SHA256
+and byte count. Async backups retain their existing behavior and invalidate
+synchronous reuse proof. The URI must still have a single writer across JVMs:
+the in-process root check cannot see another process, but the
 [writer lease](#one-writer-application-per-state-sync-root) refuses it.
 Snapshot format selection is independent of request coalescing.
 
@@ -616,7 +724,7 @@ names the `holder`.
 | --- | --- | --- | --- |
 | `OPENIVM_STATE_SYNC_WRITER_CONFLICT` | `55P03` | Another application holds the root's lease and is still running, or its lease outlasted `spark.openivm.stateSync.writerLease.wait`. The message names its application ID and name, host, process and local state, when its lease expires, and whether it is running or how long the command waited. Nothing was changed. | Retry after it ends. If its driver is gone, the next command waits for its lease to expire and takes it over; raise the wait if the lease outlasts it. To run both at once, give one its own `spark.openivm.stateSync.uri`. |
 | `OPENIVM_STATE_SYNC_STALE_STATE` | `40001` | Another application published a newer generation after this one restored the root. Writing would roll it back, so OpenIVM refused. | Restart the application so that it restores the newest generation, then rerun the command. |
-| `OPENIVM_STATE_SYNC_STALE_LOCAL_STATE` | `55000` | Restore found this application's local state older than the root's newest generation, as when another application published while this driver kept its `spark.openivm.statePath`, or incomplete. It refused to use it, and nothing was changed. | Delete the local state directory the message names, or set `spark.openivm.statePath` to an empty directory, then restart the application. |
+| `OPENIVM_STATE_SYNC_STALE_LOCAL_STATE` | `55000` | Restore found this application's local state older than the root's newest generation, as when another application published while this driver kept its `spark.openivm.statePath`, or incomplete. It refused to use it, and nothing was changed. | Delete the local state directory the message names, or move it aside, then restart the application with the same `spark.openivm.statePath`. |
 | `OPENIVM_STATE_SYNC_WRITER_LEASE_LOST` | `40001` | This application lost the lease, for example after a pause longer than the TTL, and another application took it over. Its publication was refused. | Restart the application and rerun the command. A refresh that was not published is recovered as after a lost driver. |
 | `OPENIVM_STATE_SYNC_WRITER_LEASE_UNSUPPORTED` | `0A000` | The root's filesystem cannot create a file only if it is absent. | Use `abfss://`, `hdfs://` or a local path, or disable the lease if only one application ever writes the root. |
 | `OPENIVM_STATE_SYNC_UNSUPPORTED_FORMAT` | `0A000` | The root's newest generation, or the first upload restore would adopt, is in a newer state format than this build reads. Nothing was restored or changed. | Run a build that reads that format. A root never returns to an older format. |
@@ -682,6 +790,11 @@ completed, so the next publication names neither, and CREATE starts again. A
 direct table whose first CREATE publication was lost is removed the same way.
 
 ### When CREATE publication fails
+
+Even without state sync, CDF CREATE records a definition proof beside a backing
+table. A retry without a client query hash must match that proof. A legacy
+load without either proof or hash cannot establish its definition: CREATE
+refuses it with `OPENIVM_CREATE_NOT_ADOPTED` and leaves the data untouched.
 
 A CDF CREATE loads its rows and records their proof, then registers the
 table, creates the public view of a backing table, and only then publishes
@@ -751,8 +864,29 @@ restorable generation. Guarded SQL checkpoints take a fresh store capture.
 The cache
 retains at most 128 MiB of file bytes across 256 stores, with at most 16 MiB
 and 1,024 files per store. Successful
-generation logs report `fresh`, `reuse`, or `fallback` per hashed store path;
+generation logs report `fresh`, `reuse`, `fallback` or `closed` per hashed store path;
 failed publication logs are reported separately.
+
+## Closed-store capture
+
+A publication captures every store in the state root, including stores no
+statement has open. Capturing a closed store opens it, which writes a new
+MANIFEST, write-ahead log and OPTIONS file into it, recovers its logical
+transactions and seals its newest commit, then checkpoints and closes it.
+
+Once such a capture left nothing to seal, a capture of the same files would
+recover and seal nothing either, and so capture the same state. So while the
+store's files stay exactly as that capture left them (the same paths, sizes,
+modification times and file keys, checked before and after), the next capture
+publishes that checkpoint again instead of opening the store: its table files,
+linked again from the store, and the bytes of its other files, kept in memory.
+The kept bytes are bounded at 128 MiB across 65,536 stores and 4 MiB per store.
+
+A store whose files changed, whose newest commit still awaits its native head,
+or that this application has not captured yet is opened and checkpointed, and
+so is every store in multi-process mode and for guarded SQL. Set
+`spark.openivm.stateSync.closedStoreCopy.enabled` to `false` to open every
+closed store at every capture.
 
 See [guarded refresh](GUARDED_REFRESH.md) for synchronous acknowledgement
 requirements and [bounded telemetry](BOUNDED_TELEMETRY_QUEUE.md#checkpoint-safety-and-sink-topology)

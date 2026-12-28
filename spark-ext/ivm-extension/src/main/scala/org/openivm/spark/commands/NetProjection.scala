@@ -4,9 +4,11 @@ import org.apache.spark.sql.{DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.expressions.{Cast, ReplicateRows}
 import org.apache.spark.sql.catalyst.optimizer.InlineCTE
 import org.apache.spark.sql.catalyst.plans.logical.{Generate, LogicalPlan}
-import org.apache.spark.sql.functions.{col, coalesce, count, first, lit, max, min, raise_error, sum, when}
+import org.apache.spark.sql.catalyst.plans.logical.statsEstimation.EstimationUtils
+import org.apache.spark.sql.expressions.Window
+import org.apache.spark.sql.functions.{col, coalesce, count, first, instr, lit, max, min, raise_error, sum, when}
 import org.apache.spark.sql.openivm.{SparkSessionAccess, StreamingDatasetAccess}
-import org.apache.spark.sql.types.{DataType, LongType}
+import org.apache.spark.sql.types.{DataType, LongType, StringType}
 import org.openivm.spark.common.DeltaCommitClassifier
 
 import scala.util.control.NonFatal
@@ -64,6 +66,35 @@ private[commands] object NetProjection {
     val net = rows.groupBy(keys: _*).agg(weight.as(SignColumn), representatives: _*).filter(col(SignColumn) =!= 0)
     if (floats.isEmpty) net
     else net.select((fields.map(f => col(quote(f.name))) :+ col(SignColumn)): _*)
+  }
+
+  private val Replacement = 0xfffd.toChar.toString
+
+  /** `rows` without the change rows of each value of `columns` whose inserted and deleted images balance. A reader of
+    * only those columns sees no change to such a value, yet each of its rows would still name a key to repair (#544).
+    * Every other row stays as it is, with its change type. Floating-point values compare by their bits. A reader that
+    * rebuilt a string from malformed UTF-8 wrote U+FFFD over bytes the images need not share, so a value holding
+    * U+FFFD always stays. Without a change type, or with a column it cannot compare exactly, `rows` stays whole.
+    */
+  def withoutCancelledImages(rows: DataFrame, columns: Seq[String]): DataFrame = {
+    val names  = columns.map(_.toLowerCase(java.util.Locale.ROOT)).distinct
+    val fields = names.flatMap(n => rows.schema.fields.find(_.name.toLowerCase(java.util.Locale.ROOT) == n))
+    if (
+      names.isEmpty || fields.size != names.size || !rows.columns.contains("_change_type") ||
+      !fields.forall(f => CdfNetChangeGrouping.supports(f.dataType))
+    ) rows
+    else {
+      val net = Iterator
+        .from(0)
+        .map(i => s"openivm_image_net_$i")
+        .find(n => !rows.columns.exists(_.equalsIgnoreCase(n)))
+        .get
+      val rebuilt = fields.collect {
+        case f if f.dataType == StringType => coalesce(instr(col(quote(f.name)), Replacement) > 0, lit(false))
+      }
+      val balance = sum(changeWeight).over(Window.partitionBy(fields.map(CdfNetChangeGrouping.key): _*))
+      rows.withColumn(net, balance).where(rebuilt.foldLeft(col(net) =!= 0)(_ || _)).drop(net)
+    }
   }
 
   def signedChanges(
@@ -141,9 +172,12 @@ private[commands] object NetProjection {
       def commit(dml: => Unit): Unit = output.fold(dml)(_.write(dml))
       val positive                   = net.filter(weight > 0)
       val inserts = if (stats.getDecimal(1).longValueExact() > 1) expand(positive) else positive.drop(SignColumn)
-      if (stats.getDecimal(0).longValueExact() >= 0)
-        commit { inserts.write.format("delta").mode("append").save(path) }
-      else {
+      // The cached net keeps every shuffle partition when AQE may not change a cached plan's partitioning, so its
+      // appends are sized by the rows it counted (WriteSizing).
+      if (stats.getDecimal(0).longValueExact() >= 0) {
+        val bytes = BigInt(stats.getLong(2)) * EstimationUtils.getSizePerRow(inserts.queryExecution.analyzed.output)
+        commit { WriteSizing.sized(inserts, bytes, computed = true).write.format("delta").mode("append").save(path) }
+      } else {
         lazy val old = spark.read.format("delta").option("versionAsOf", version).load(path)
         def affected(keys: DataFrame): DataFrame = {
           val matches =
@@ -157,7 +191,9 @@ private[commands] object NetProjection {
             // collisions. This avoids regrouping the old target plus the net.
             val next = projectedSnapshot.fold(replacement(old.where(filter), net))(_.where(filter))
             commit {
-              next.write
+              WriteSizing
+                .sized(next, next.queryExecution.optimizedPlan.stats.sizeInBytes, computed = false)
+                .write
                 .format("delta")
                 .mode("overwrite")
                 .option("replaceWhere", filter)

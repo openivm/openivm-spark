@@ -938,8 +938,20 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
     val affected = s"openivm_keys_$suffix"
     val current  = s"openivm_rows_$suffix"
     try {
-      keys.createOrReplaceTempView(affected)
-      rows.createOrReplaceTempView(current)
+      // A MERGE into a view small enough to broadcast writes its source's partitions; into a larger one it is sized
+      // after its join (WriteSizing.mergeConf). A source without an estimate, such as a staged one, replaces part of
+      // the view, so the view's size bounds it.
+      val estimate = rows.queryExecution.optimizedPlan.stats.sizeInBytes
+      val known    = estimate < BigInt(spark.sessionState.conf.defaultSizeInBytes)
+      // Keys the caller cached keep every shuffle partition while AQE may not change a cached plan's partitioning,
+      // and the MERGE reads them with its source.
+      val (changed, keyBytes) = WriteSizing.cachedSized(keys)
+      val sizing = WriteSizing.mergeConf(spark.table(target), (if (known) estimate else BigInt(0)) + keyBytes)
+      val source =
+        if (sizing.contains(WriteSizing.OptimizedWrite) || !known) rows
+        else WriteSizing.sized(rows, estimate, computed = false)
+      changed.createOrReplaceTempView(affected)
+      source.createOrReplaceTempView(current)
       val retained = clock.fold("") { case (column, micros) =>
         s"\nWHEN NOT MATCHED BY SOURCE THEN UPDATE SET ${quote(column)} = timestamp_micros($micros)"
       }
@@ -951,14 +963,7 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
         affected,
         keys.columns.toSeq
       ) + retained
-      // With deletion vectors Delta re-tests the null-safe ON condition
-      // on null-padded outer rows. An unmatched all-NULL delete marker
-      // can then appear matched and fail its insert-clause check.
-      val overrides =
-        if (keys.schema.forall(_.nullable))
-          Map("spark.databricks.delta.merge.deletionVectors.persistent" -> "false")
-        else Map.empty[String, String]
-      MvCommandHelper.withSessionConf(spark, overrides) {
+      MvCommandHelper.withSessionConf(spark, sizing) {
         spark.sql(merge).collect()
       }
     } finally {
@@ -968,7 +973,10 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
   }
 
   /** One MERGE that deletes every stored row of the changed keys and inserts their recomputed rows.
-    * The keys travel in separate, source-typed columns so the NULL-safe match is unchanged.
+    * The keys travel in separate, source-typed columns so the NULL-safe match is unchanged. A row to insert
+    * carries its own key there, or NULL where it does not fit the key's type, though only a delete marker can match,
+    * so the MERGE shuffles the inserts by key rather than sending every one to the task of a NULL key.
+    * `targetFilter`, over the target's columns as `v`, holds for every row a marker matches and lets Delta skip files.
     */
   def keyedReplaceMerge(
       targetRef: String,
@@ -976,7 +984,8 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
       keySchema: StructType,
       replacementSql: String,
       changedView: String,
-      keys: Seq[String]
+      keys: Seq[String],
+      targetFilter: Option[String] = None
   ): String = {
     val names =
       targetSchema.fieldNames.toSeq ++ keys.indices.map(i => s"openivm_replace_key_$i") :+ "openivm_replace_delete"
@@ -985,10 +994,17 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
     val keyCols   = keys.indices.map(i => quote(s"openivm_replace_key_$i"))
     val keyTypes  = keys.map(k => keySchema(k).dataType.sql)
     val deleteCol = quote("openivm_replace_delete")
+    val narrowed  = targetFilter.fold("")(f => s" AND ($f)")
+    // An absent all-NULL marker would match Delta's NULL-padded row but not qualify for insertion.
+    def allNull(alias: String) = keys.map(k => s"$alias.${quote(k)} IS NULL").mkString(" AND ")
     s"""|MERGE INTO $targetRef AS v
         |USING (
         |  SELECT ${columns.map(c => s"openivm_new.$c").mkString(", ")},
-        |         ${keyTypes.zip(keyCols).map { case (t, c) => s"CAST(NULL AS $t) AS $c" }.mkString(", ")},
+        |         ${keys
+         .zip(keyTypes)
+         .zip(keyCols)
+         .map { case ((k, t), c) => s"TRY_CAST(openivm_new.${quote(k)} AS $t) AS $c" }
+         .mkString(", ")},
         |         false AS $deleteCol
         |  FROM ($replacementSql) openivm_new
         |  UNION ALL
@@ -997,9 +1013,13 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
          .mkString(", ")},
         |         ${keys.zip(keyCols).map { case (k, c) => s"${quote(k)} AS $c" }.mkString(", ")},
         |         true AS $deleteCol
-        |  FROM ${quote(changedView)}
+        |  FROM ${quote(changedView)} openivm_changed
+        |  WHERE NOT (${allNull("openivm_changed")}) OR EXISTS (SELECT 1 FROM $targetRef AS v WHERE ${allNull("v")})
         |) AS d
-        |ON d.$deleteCol AND ${keys.zip(keyCols).map { case (k, c) => s"v.${quote(k)} <=> d.$c" }.mkString(" AND ")}
+        |ON d.$deleteCol AND ${keys
+         .zip(keyCols)
+         .map { case (k, c) => s"v.${quote(k)} <=> d.$c" }
+         .mkString(" AND ")}$narrowed
         |WHEN MATCHED THEN DELETE
         |WHEN NOT MATCHED AND NOT d.$deleteCol THEN
         |  INSERT (${columns.mkString(", ")}) VALUES (${columns.map(c => s"d.$c").mkString(", ")})""".stripMargin
@@ -1010,6 +1030,14 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
     val rows = keysDf.limit(maxRows + 1).collect()
     if (rows.length > maxRows) return None
     val types = keys.map(k => keysDf.schema(k).dataType)
+    // A text key collected through a Java string has lost any bytes that aren't valid UTF-8, and Delta's statistics
+    // can misplace a non-ASCII one when the predicate picks files: such keys keep the caller's join (#562).
+    val nonAscii = rows.exists { row =>
+      keys.indices.exists { i =>
+        types(i) == org.apache.spark.sql.types.StringType && !row.isNullAt(i) && row.getString(i).exists(_ >= 0x80)
+      }
+    }
+    if (nonAscii) return None
     val terms = rows.toSeq
       .map { row =>
         keys.indices

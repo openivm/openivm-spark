@@ -18,7 +18,9 @@ import org.apache.spark.sql.execution.ui.{
   SparkListenerSQLExecutionStart
 }
 import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.openivm.OpenIvmListenerQueue
 import org.openivm.spark.common.DeltaTableVersion
+import org.openivm.spark.executor.DistributedRowNumberExec
 
 import java.util.UUID
 import java.util.concurrent.{CountDownLatch, TimeUnit}
@@ -139,7 +141,7 @@ private[commands] object CreateLoadShape {
 
     private[CreateLoadShape] def start(): Unit = {
       previous = Option(context.getLocalProperty(OwnerProperty))
-      context.addSparkListener(this)
+      OpenIvmListenerQueue.add(context, this)
       context.setLocalProperty(OwnerProperty, token)
     }
 
@@ -234,7 +236,7 @@ private[commands] object CreateLoadShape {
           joins.update(name, joins.getOrElse(name, 0) + 1)
           joinRows = math.max(joinRows, metric(node, "number of output rows"))
         }
-        if (name.startsWith("Window")) windows += 1
+        if (name.startsWith("Window") || name == DistributedRowNumberExec.NodeName) windows += 1
         if (name == "AQEShuffleRead") {
           if (node.simpleString.contains("coalesced")) coalesced += 1L
           if (node.simpleString.contains("skewed")) skewed += 1L

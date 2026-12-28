@@ -12,7 +12,7 @@ class SourceHistoryLossSessionCdfSpec extends SourceHistoryLossScenarios("source
     incremental("shls", views)
   }
 
-  it("rebuilds each view on a same-SQL CREATE OR REPLACE in a new session, as dbt's --full-refresh asks") {
+  it("rebuilds each view on a same-SQL CREATE OR REPLACE in a new session") {
     val views = stranded("shlr")
     ExactTextCdf.forgetProofsForTesting()
     views.foreach { case (view, query, policy) =>
