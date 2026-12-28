@@ -431,15 +431,19 @@ redacted field-level definition diff. OpenIVM fails closed before deleting a
 checkpoint when the archive setting is absent or the move cannot complete.
 
 Once the move is verified, OpenIVM deletes Spark's checkpoint data from the
-archive: its offsets, commits, state store and metadata. It keeps only its own
+archive: its offsets, commits, state store and metadata. It keeps its own
 records, which later operations read: the archive event, the `_openivm`
 definition and a DROP's retirement proof. No operation starts or resumes a
 writer from an archived checkpoint, so a rebuild of a stateful stream no longer
 keeps a full copy of its state store. Each pass records the entries it deleted,
 with their file counts and bytes, in the archive's
 `_openivm-archive-pruned-v1.json`. Archives that an earlier build kept whole are
-pruned at the table's next DROP or rebuild. The live checkpoint is never
-touched, and a pass that fails leaves what remains for the next one.
+eligible at the table's next DROP or rebuild only when their readable definition
+agrees with the archive event's complete target binding. An unreadable or
+disagreeing definition logs a warning and leaves that archive's payload and
+pruning receipt untouched, without preventing other verified archives from
+being reclaimed. Unknown entries and the live checkpoint are left alone.
+A pass that fails leaves what remains for the next one.
 An interrupted DROP retries pruning after verifying its existing archive,
 before retiring the DROP receipt; it does not need another checkpoint move.
 Before stopping writers, it checks the normalized archive root against the
