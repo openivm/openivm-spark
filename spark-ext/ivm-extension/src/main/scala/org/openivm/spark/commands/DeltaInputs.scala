@@ -1959,10 +1959,9 @@ private[commands] object DeltaInputs extends Logging {
     val skipped = entries.filter(_.path("skip_change_commits").asBoolean(false))
     skipped.isEmpty || skipped.forall { entry =>
       val start      = entry.path("version").asLong(-1L)
-      val baseline   = entry.path("baseline_version").asLong(-2L)
       val targetOnly = entry.path("resumed").path("accepted_rows").asText() == "target_state"
       val hadSkips   = entry.path("skipped_commits").asLong(0L) > 0L
-      if (start < 0L || start != baseline || targetOnly || hadSkips) false
+      if (start < 0L || targetOnly || hadSkips) false
       else
         Try {
           val log = DeltaLog.forTable(spark, new Path(entry.path("path").asText()))

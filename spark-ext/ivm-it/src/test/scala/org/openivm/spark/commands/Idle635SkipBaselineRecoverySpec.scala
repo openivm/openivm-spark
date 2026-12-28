@@ -145,7 +145,7 @@ abstract class Idle635(kind: String, scenario: String)
     refresh("idle", body)
     val old     = marks
     val version = mvDataVersion(view)
-    val end     = if (dv || scenario == "one") 10 else 12
+    val end     = if (dvMaintenance || scenario == "one") 10 else 12
     if (schemaCut) {
       changed(lhs, 10); changed(b, 10)
       if (gapAppend) {
