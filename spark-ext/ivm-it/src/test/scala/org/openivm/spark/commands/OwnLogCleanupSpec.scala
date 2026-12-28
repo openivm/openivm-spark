@@ -167,6 +167,45 @@ class OwnLogCleanupSpec extends OwnLogCleanupScenarios("own-log-cleanup") {
     refreshed(views)
   }
 
+  it("acknowledges quiet CHECK changes and target maintenance without another write") {
+    val src   = source("olc_check")
+    val mv    = "olc_check_agg"
+    val query = aggregate(src)
+    create(mv, query)
+    Seq("ADD CONSTRAINT positive CHECK (v > 0)", "DROP CONSTRAINT positive").zipWithIndex.foreach { case (ddl, index) =>
+      sql(s"ALTER TABLE $src $ddl")
+      refresh(mv)._1 shouldBe "noop_fast_exit"
+      sql(s"ALTER TABLE delta.`${meta(mv).location}` SET TBLPROPERTIES ('delta.checkpointInterval'='${5 + index}')")
+      val head = mvDataVersion(mv)
+      head should be > meta(mv).lastVersion
+      refresh(mv)._1 shouldBe "no_pending_deltas"
+      meta(mv).lastVersion shouldBe head
+      mvDataVersion(mv) shouldBe head
+      assertMvCorrect(mv, query)
+    }
+  }
+
+  it("acknowledges target maintenance on a quiet STRICT refresh without writing another version") {
+    val src   = source("olc_quiet")
+    val mv    = "olc_quiet_agg"
+    val query = aggregate(src)
+    create(mv, query, strict = true)
+    Seq("noop_fast_exit", "cdf_net_zero_skip").foreach { outcome =>
+      if (outcome == "noop_fast_exit") sql(s"ALTER TABLE $src SET TBLPROPERTIES ('delta.checkpointInterval'='8')")
+      else {
+        sql(s"INSERT INTO $src VALUES (9,'c',90)")
+        sql(s"DELETE FROM $src WHERE id = 9")
+      }
+      sql(s"ALTER TABLE delta.`${meta(mv).location}` SET TBLPROPERTIES ('delta.checkpointInterval'='8')")
+      val head = mvDataVersion(mv)
+      head should be > meta(mv).lastVersion
+      refresh(mv)._1 shouldBe outcome
+      meta(mv).lastVersion shouldBe head
+      mvDataVersion(mv) shouldBe head
+      assertMvCorrect(mv, query)
+    }
+  }
+
   it("keeps a chained parent and child incremental after log cleanup on both of their tables") {
     val src    = source("olc_chain")
     val parent = "olc_chain_p"

@@ -145,20 +145,8 @@ private[commands] object DeltaInputRefresh {
       case _ => false
     }
 
-  // Support for column defaults and CHECK constraints binds only later writes and changes no existing row. Never infer
-  // safety from an unchanged reader version alone (e.g. row tracking also affects writes).
-  private val WriteOnlyFeatures = Set("allowColumnDefaults", "checkConstraints")
-
-  private def compatibleProtocol(before: Protocol, after: Protocol): Boolean = {
-    def supported(protocol: Protocol): Set[String] = protocol.implicitlyAndExplicitlySupportedFeatures.map(_.name)
-    val added                                      = supported(after) -- supported(before)
-    before.minReaderVersion == after.minReaderVersion && before.readerFeatures == after.readerFeatures &&
-    before.minWriterVersion <= after.minWriterVersion && supported(before).subsetOf(supported(after)) &&
-    added.subsetOf(WriteOnlyFeatures)
-  }
-
   def compatibleTarget(before: Snapshot, after: Snapshot): Boolean =
-    sameTarget(before.metadata, after.metadata) && compatibleProtocol(before.protocol, after.protocol)
+    sameTarget(before.metadata, after.metadata) && DeltaSourceChanges.writeOnlyUpgrade(before.protocol, after.protocol)
 
   def provesMaintenance(log: DeltaLog, start: Long, head: Snapshot): Boolean = {
     if (start < 0L || start > head.version) return false
@@ -231,7 +219,7 @@ private[commands] object DeltaInputRefresh {
         .flatten
         .exists { state =>
           holds(state.metadata.schema) && state.metadata.columnMappingMode == head.metadata.columnMappingMode &&
-          compatibleProtocol(state.protocol, head.protocol) &&
+          DeltaSourceChanges.writeOnlyUpgrade(state.protocol, head.protocol) &&
           scala.util.Try(RefreshCommitEvidence.restorable(spark, state, head)).getOrElse(false)
         }
     if (read)
@@ -413,7 +401,7 @@ private[commands] object DeltaInputRefresh {
         val compatible = baseline.exists { base =>
           actions.size == 1 + metadata.size + upgrades.size && actions.size > 1 &&
           metadata.size <= 1 && metadata.forall(m => sameTarget(base.metadata, m)) &&
-          upgrades.size <= 1 && upgrades.forall(p => protocol.exists(compatibleProtocol(_, p)))
+          upgrades.size <= 1 && upgrades.forall(p => protocol.exists(DeltaSourceChanges.writeOnlyUpgrade(_, p)))
         }
         protocol = upgrades.headOption.orElse(protocol)
         compatible
@@ -849,6 +837,33 @@ private[commands] object DeltaInputRefresh {
             None
         }
       } else None
+    // A subscription's committed logical rows include retained deletes. Replaying the
+    // physical source versions instead would report those accepted rows as corruption.
+    val proveGroups = program.proveGroups && !exactText && program.proofQuery.isEmpty
+    if (
+      proveGroups && !replaced && !recovering && !unprovenTarget && !priorWindow.known &&
+      (pinned.versions != positions || EvaluationClock.dependsOn(query))
+    ) {
+      require(committed.versions == positions, "Delta input cursor differs from the committed cut")
+      try {
+        profile.timeStep("stored_rows_proof") {
+          ClockedCdf.verifyBaseline(
+            spark,
+            DeltaInputs.expanded(query),
+            previous,
+            committed,
+            snapshot,
+            stored,
+            storedProof = true
+          )
+        }
+        priorWindow.remember(meta.lastVersion)
+      } catch {
+        case changed: ExactTextCdf.StoredRowsChanged => changedRows = Some(changed)
+        case NonFatal(missing) if CdfChangeAvailability.isChangeDataUnavailable(missing) =>
+          unreadableCut = Some(CdfChangeAvailability.unreadableCut(missing))
+      }
+    }
     val unprovenRows = unprovenTarget || changedRows.nonEmpty || unreadableCut.nonEmpty
     val exactOutput  = exact.nonEmpty || windowSources.nonEmpty || unprovenRows && exactText
     lazy val checkChild = LatestDistinctSnapshot.textOutput(program.plan) &&
@@ -1130,7 +1145,9 @@ private[commands] object DeltaInputRefresh {
           originalTables = cut.originalTables,
           reconcileOwners = cut.reconcileOwners,
           agedPrior = Option(staging).filter(_.sources.nonEmpty),
-          policies = cut.policies
+          policies = cut.policies,
+          // A recovered or replaced cut reads its inputs anew, so only a whole recompute proves its rows.
+          regional = cut.recoveryReason.isEmpty && cut.replaced.isEmpty
         )
         try
           program
@@ -1229,13 +1246,21 @@ private[commands] object DeltaInputRefresh {
         val (outcome, reason) =
           if (cut.recoveryReason.contains(StateLag)) Full -> Some(StateLag)
           else if (cut.overwrite) Repair -> Some(cut.recoveryReason.getOrElse(Reset))
+          else if (update.repaired().nonEmpty) Repair -> Some(ClockWindow.RepairedReason)
           else if (after.version == base && cut.active.nonEmpty && program.plan.unchanged(previous))
             "cdf_net_zero_skip"       -> None
           else "incremental_executed" -> Some(update.step)
-        result(meta, cut.pinned, after.version, cut.encoded, clock, outcome, reason, scope)
+        val nextMeta =
+          if (program.plan.isInstanceOf[ClockWindow.Recompute] && FeatureGate.clockWindowRegionProofEnabled(spark))
+            meta.copy(properties =
+              meta.properties ++ ExactTextCdf.clockWindowRows(spark, meta, tableId, after.version, clock)
+            )
+          else meta
+        result(nextMeta, cut.pinned, after.version, cut.encoded, clock, outcome, reason, scope)
     }
     exact.foreach(_.remember(completed.meta.lastVersion))
-    if (windowSources.nonEmpty)
+    // A quiet subscription need not read the target, but cannot certify it for the next active cut.
+    if (if (proveGroups) priorWindow.known else windowSources.nonEmpty)
       windowCut(cut.pinned, clock, cut.encoded).remember(completed.meta.lastVersion)
     completed.copy(exactText = exactOutput)
   }

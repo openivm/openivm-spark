@@ -414,10 +414,11 @@ object SparkRefreshRewriter {
     )
   }
 
-  /** One MERGE for a delete-only MERGE and the insert after it, the USING source it reads, and a query that
-    * returns a row when a delete marker satisfies the ON clause against a target row of NULLs.
+  /** One MERGE for a delete-only MERGE and the insert after it, the USING source it reads, and, when a delete marker
+    * could satisfy the ON clause against a target row of NULLs while matching no stored row, a query that returns a row
+    * when the delete's source holds such a marker.
     */
-  private[spark] final case class KeyedReplacement(sql: String, source: String, nullMarkers: String)
+  private[spark] final case class KeyedReplacement(sql: String, source: String, nullMarkers: Option[String])
 
   private final case class MergeParts(
       target: String,
@@ -619,20 +620,35 @@ object SparkRefreshRewriter {
     if (sourceNames.exists(c => generated.exists(resolver(c, _)))) return None
     val (markers, on, nullMarkers) = fromRows match {
       case Some(table) =>
+        // Each marker holds a stored row's columns, so it matches that row.
         val rows =
           s"(SELECT ${stored.mkString(", ")} FROM $table) $v LEFT SEMI JOIN ${delete.source} $d ON ${delete.condition}"
         (
           s"SELECT DISTINCT ${(selected.map(_ => "NULL") ++ stored.map(c => s"$v.$c")).mkString(", ")}, true\nFROM $rows",
           stored.indices.map(i => s"$v.${stored(i)} <=> $d.${key(i)}").mkString(" AND "),
-          s"SELECT 1 FROM $rows WHERE ${stored.map(c => s"$v.$c IS NULL").mkString(" AND ")} LIMIT 1"
+          None
         )
       case None =>
-        (
+        val sourced =
           s"SELECT DISTINCT ${(selected.map(_ => "NULL") ++ keys.map(k => s"$deleteRows.$k")).mkString(", ")}, true\n" +
-            s"FROM ${delete.source} $deleteRows",
-          condition,
-          s"SELECT 1 FROM ${delete.source} $d WHERE $nullTarget LIMIT 1"
+            s"FROM ${delete.source} $deleteRows"
+        def sourceColumns(text: String, column: String => String) = references.replaceAllIn(
+          text,
+          m => java.util.regex.Matcher.quoteReplacement(Option(m.group(1)).fold(m.matched)(column))
         )
+        if (keyed) {
+          // Each conjunct equates a marker column with a stored one, so a marker that holds against a row of NULLs
+          // reads only NULLs and matches exactly the stored rows whose compared columns are NULL. It is sent only
+          // when one exists: an unmatched marker deletes nothing.
+          val nullRow    = sourceColumns(nullTarget, c => s"$deleteRows.$c")
+          val nullStored = sourceColumns(delete.condition, _ => "NULL")
+          (
+            s"$sourced\nWHERE NOT COALESCE(($nullRow), FALSE) OR " +
+              s"EXISTS (SELECT 1 FROM ${delete.target} $v WHERE $nullStored)",
+            condition,
+            None
+          )
+        } else (sourced, condition, Some(s"SELECT 1 FROM ${delete.source} $d WHERE $nullTarget LIMIT 1"))
     }
     // Program text is joined, never margin-stripped: a body line may begin with `||`.
     val source = Seq(
@@ -1378,7 +1394,12 @@ object SparkRefreshRewriter {
                   |  CASE WHEN openivm_counted_copy = 0 THEN d.$mult ELSE -1 END AS $mult
                   |FROM openivm_counted d LEFT JOIN openivm_existing m ON d.$mult > 0 AND $membership
                   |LATERAL VIEW EXPLODE(IF(m.openivm_already_present, array(0, 1), array(0))) copies AS openivm_counted_copy""".stripMargin
-    val apply = s"""$mergePrefix
+    // A zero delta changes no count; stale zeros are still removed by NOT MATCHED BY SOURCE. Exclude these
+    // deltas and mark real source rows so neither side can match a NULL-padded row when Delta re-tests ON.
+    val apply = s"""WITH refresh_cte AS (
+                   |SELECT $keyList, SUM($mult * $count) AS $count, TRUE AS openivm_source_row
+                   |FROM $stage GROUP BY $keyList HAVING COALESCE(SUM($mult * $count), 0) != 0)
+                   |MERGE INTO $target v USING refresh_cte d ON d.openivm_source_row AND $matchKeys
                    |WHEN MATCHED AND COALESCE($newCount, 0) = 0 THEN DELETE
                    |$update
                    |WHEN NOT MATCHED AND COALESCE(d.$count, 0) != 0 THEN $valueList
@@ -1449,10 +1470,16 @@ object SparkRefreshRewriter {
     if (columns.exists(_.equalsIgnoreCase(marker))) return None
     val sourceColumns = columns.map(c => if (keys.contains(c)) s"a.$c" else s"n.$c").mkString(", ")
     val scopeJoin     = keys.map(k => s"a.$k <=> n.$k").mkString(" AND ")
+    // A group the recompute lacks is deleted by a row with no marker. When its keys are all NULL and the target holds
+    // no such group, it matches nothing, yet holds against the NULL-padded row Delta re-tests, and then reaches no
+    // clause. It is sent only when the target holds a group whose keys are all NULL.
+    val nullGroup = keys.map(k => s"a.$k IS NULL").mkString(" AND ")
+    val stored    = keys.map(k => s"v.$k IS NULL").mkString(" AND ")
     val sql = s"""MERGE INTO $target v USING (
                  |  SELECT $sourceColumns, n.$marker
                  |  FROM ($affected) a
                  |  LEFT JOIN (SELECT r.*, TRUE AS $marker FROM `$name` r) n ON $scopeJoin
+                 |  WHERE n.$marker IS NOT NULL OR NOT ($nullGroup) OR EXISTS (SELECT 1 FROM $target v WHERE $stored)
                  |) d ON $upsertMatch
                  |WHEN MATCHED AND d.$marker IS NULL THEN DELETE
                  |WHEN MATCHED THEN UPDATE SET $updates

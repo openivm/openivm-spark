@@ -20,7 +20,16 @@ object StateSyncGrowthProbe {
     val fs       = FileSystem.getLocal(new Configuration()).getRawFileSystem
     val control  = new RemotePath(work.resolve("control").toUri)
     val receipts = new Receipts
-    val names    = Vector("latest", "rolling", "neighbor")
+    var previous = Option.empty[Writer]
+    def newWriter(base: Option[Writer], trusted: Boolean): Writer = new Writer(
+      fs,
+      control,
+      Some(f"${System.currentTimeMillis()}%019d-${java.util.UUID.randomUUID()}"),
+      receipts,
+      base.fold(Iterable.empty[Ref])(_.references),
+      trusted
+    )
+    val names = Vector("latest", "rolling", "neighbor")
     val stores =
       names.map(name => new OpenIvmRocksDB(work.resolve(name).toString, OpenIvmRocksDBConf.default, Seq("control")))
     val random = new java.util.Random(510L)
@@ -62,10 +71,11 @@ object StateSyncGrowthProbe {
           OpenIvmSnapshotArchive.pack(cut.toFile, files, zip, _ => ())
           val zipUs     = (System.nanoTime() - startZip) / 1000
           val startTree = System.nanoTime()
-          val writer    = new Writer(fs, control, receipts)
-          val proof     = OpenIvmIncrementalSnapshot.pack(cut.toFile, files, manifest, writer, _ => ())
+          val writer    = newWriter(previous, trusted = true)
+          var proof     = OpenIvmIncrementalSnapshot.pack(cut.toFile, files, manifest, writer, _ => ())
           val treeUs    = (System.nanoTime() - startTree) / 1000
           writer.committed()
+          previous = Some(writer)
           def extract(from: FileSystem, into: Path): Unit =
             OpenIvmIncrementalSnapshot.extract(
               from,
@@ -76,7 +86,7 @@ object StateSyncGrowthProbe {
               full = true
             )(_ => true)
 
-          // Break a real dependency on the last idle cut, then republish the exact same checkpoint.
+          // Break a real dependency on the last idle cut, then publish the same checkpoint again.
           val inject = history == maxKiB && label == "no_change"
           if (inject) {
             val fault = new FilterFileSystem(fs) {
@@ -92,10 +102,12 @@ object StateSyncGrowthProbe {
               case _: FileNotFoundException => ()
             }
             Files.delete(manifest.toPath)
-            val retry = new Writer(fs, control, receipts)
-            require(OpenIvmIncrementalSnapshot.pack(cut.toFile, files, manifest, retry, _ => ()) == proof)
-            require(retry.uploadedObjects == 1, "expected to repair exactly the missing object")
+            // The retry checks what it keeps, and uploads the missing block, and what references it, afresh.
+            val retry = newWriter(previous, trusted = false)
+            proof = OpenIvmIncrementalSnapshot.pack(cut.toFile, files, manifest, retry, _ => ())
+            require(retry.uploadedObjects >= 1, "expected to repair the missing object")
             retry.committed()
+            previous = Some(retry)
           }
 
           val started = System.nanoTime()
@@ -117,7 +129,7 @@ object StateSyncGrowthProbe {
               zipUs,
               treeUs,
               restoreUs,
-              if (inject) "REPAIRED_ONE" else "OK"
+              if (inject) "REPAIRED" else "OK"
             ).mkString(",")
           )
           Files.delete(zip.toPath)

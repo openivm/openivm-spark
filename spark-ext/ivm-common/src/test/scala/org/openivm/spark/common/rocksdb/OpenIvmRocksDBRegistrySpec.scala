@@ -1409,6 +1409,74 @@ class OpenIvmRocksDBRegistrySpec extends AnyFunSpec with BeforeAndAfterEach with
       MvCatalog.lookup(f.spark, first.name) shouldBe Some(first)
     }
 
+    def writerRefusal(failure: Throwable): StateSyncWriterException =
+      Iterator
+        .iterate(failure)(_.getCause)
+        .takeWhile(_ != null)
+        .collectFirst { case refused: StateSyncWriterException => refused }
+        .getOrElse(fail("expected a state-sync writer refusal", failure))
+
+    for (taken <- Seq(false, true)) {
+      val when = if (taken) "after it took the lease" else "before it takes the lease"
+      it(s"refuses to write from an adopted first upload once another generation is committed $when") {
+        val f     = new Lineage
+        val first = sourceSharingMeta(1, "adopted")
+        MvCatalog.upsert(f.spark, first)
+        OpenIvmStateSync.setBeforeSnapshotCommitHookForTesting(() => throw new java.io.IOException("first upload"))
+        intercept[java.io.IOException](OpenIvmStateSync.backupNow(f.spark)).getMessage shouldBe "first upload"
+        // A cold application adopts the recorded upload.
+        f.park(f.local)
+        MvCatalog.lookup(f.spark, first.name) shouldBe Some(first)
+        if (taken) {
+          OpenIvmStateSync.requireWriter(f.spark)
+          OpenIvmStateSync.writerToken(f.spark) should not be empty
+        }
+        // Then another writer's generation, named below that upload, is committed.
+        val control = f.remote.toPath.resolve(".openivm-state-sync")
+        val adopted = Option(control.resolve("commits").toFile.listFiles()).toSeq.flatten
+          .map(_.getName)
+          .collectFirst {
+            case name if name.startsWith(".") && name.endsWith(".pending") =>
+              name.stripPrefix(".").stripSuffix(".pending")
+          }
+          .getOrElse(fail("no recorded upload"))
+        val below    = f"${adopted.takeWhile(_ != '-').toLong - 1L}%019d-${UUID.randomUUID()}"
+        val snapshot = Files.createDirectories(control.resolve("snapshots").resolve(below))
+        Files.copy(control.resolve(s"snapshots/$adopted/snapshot.zip"), snapshot.resolve("snapshot.zip"))
+        val record = new String(Files.readAllBytes(control.resolve(s"commits/.$adopted.pending")), "UTF-8")
+        Files.write(control.resolve(s"commits/$below.commit"), RocksDBCodec.utf8(record.replace(adopted, below)))
+        val refused = writerRefusal(intercept[Throwable] {
+          MvCatalog.upsert(f.spark, sourceSharingMeta(2, "next"))
+          OpenIvmStateSync.backupNow(f.spark)
+        })
+        refused.errorClass shouldBe StateSyncWriterException.StaleState
+        refused.getMessage should include(below)
+        f.published.map(_.getName) shouldBe Some(below)
+      }
+    }
+    it("commits a generation only under the writer lease tenure that named it") {
+      val f = new Lineage
+      MvCatalog.upsert(f.spark, sourceSharingMeta(1, "named"))
+      OpenIvmStateSync.backupNow(f.spark)
+      val before = f.published
+      // Another application took the lease over and released it, and this one took it again, before the commit.
+      OpenIvmStateSync.setBeforeSnapshotCommitHookForTesting { () =>
+        val lease = OpenIvmStateSync.writerLeaseForTesting(f.spark).getOrElse(fail("no writer lease"))
+        lease.release()
+        lease.acquire(None)
+      }
+      val refused =
+        try writerRefusal(intercept[Throwable](OpenIvmStateSync.backupNow(f.spark)))
+        finally OpenIvmStateSync.setBeforeSnapshotCommitHookForTesting(null)
+      refused.errorClass shouldBe StateSyncWriterException.LeaseLost
+      f.published shouldBe before
+      Option(f.remote.toPath.resolve(".openivm-state-sync/commits").toFile.listFiles()).toSeq.flatten
+        .map(_.getName)
+        .filter(_.endsWith(".pending")) shouldBe empty
+      OpenIvmStateSync.backupNow(f.spark)
+      f.published should not be before
+    }
+
     it("honours an explicit synchronous command backup and propagates upload failure") {
       val spark = newSpark(
         "state-sync-command-override",
@@ -2148,6 +2216,31 @@ class OpenIvmRocksDBRegistrySpec extends AnyFunSpec with BeforeAndAfterEach with
       }.getMessage should include("invalid snapshot commit")
     }
 
+    Seq[(String, FirstPublication => File)](
+      "a published generation" -> { f =>
+        OpenIvmStateSync.backupNow(f.spark)
+        new File(f.control, s"commits/${f.commits.last}")
+      },
+      "an uploaded first generation" -> { f =>
+        f.publishInterruptedBeforeCommit()
+        f.pendingRecord
+      }
+    ).foreach { case (kind, publish) =>
+      it(s"refuses $kind in a newer state format by name and changes nothing") {
+        val f = new FirstPublication("state-sync-newer-format")
+        f.put("value")
+        val record = publish(f)
+        val text   = new String(Files.readAllBytes(record.toPath), StandardCharsets.UTF_8)
+        f.overwrite(record, ("OPENIVM_STATE_SNAPSHOT_V4" + text.dropWhile(_ != '\n')).getBytes(StandardCharsets.UTF_8))
+        f.freshDriver()
+        val remote = f.remoteDigests
+        val error  = intercept[StateSyncWriterException](f.value)
+        error.errorClass shouldBe StateSyncWriterException.UnsupportedFormat
+        error.getMessage should include("state format V4")
+        f.localStateFiles shouldBe empty
+        f.remoteDigests shouldBe remote
+      }
+    }
     it("does not cover mutations requested after a synchronous pass starts") {
       val spark = newSpark(
         "state-sync-barrier-arrival",
@@ -2344,7 +2437,8 @@ class OpenIvmRocksDBRegistrySpec extends AnyFunSpec with BeforeAndAfterEach with
       second("reused_bytes") shouldBe Some(payload.length.toLong)
       second("uploaded_objects") shouldBe Some(1L)
       second("uploaded_bytes").get should be < payload.length.toLong
-      second("object_read_back_bytes").get should be >= payload.length.toLong
+      // The first publication's generation names the unchanged object, so it is reused without a read-back.
+      second("object_read_back_bytes").get should be < payload.length.toLong
     }
 
     it("ignores unpublished generations and restores the newest committed snapshot") {

@@ -13,6 +13,7 @@ import org.apache.spark.sql.{DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, Sample, View}
 import org.apache.spark.sql.catalyst.util.DateTimeUtils
+import org.apache.spark.sql.delta.Snapshot
 import org.openivm.spark.common.{
   CdfWatermarkCatalog,
   ChangeFeedMode,
@@ -155,13 +156,14 @@ object RefreshEvidence extends Logging {
       clock: EvaluationClock,
       liveRead: Boolean,
       query: Option[LogicalPlan],
-      reason: Option[String] = None
+      reason: Option[String] = None,
+      stagedCut: Map[String, Snapshot] = Map.empty
   ): Unit = safely(profile) {
     meta.foreach { m =>
       val (basis, sources) = capture match {
         case Some(snapshot)   => SnapshotBound     -> exact(snapshot)
         case None if liveRead => LiveRead          -> unbound(spark, m)
-        case None             => ConsumedWatermark -> consumed(spark, profile.viewName, m)
+        case None             => ConsumedWatermark -> consumed(spark, profile.viewName, m, stagedCut)
       }
       write(spark, profile, "refresh", outcome, refreshType, m, basis, sources, clock, query, reason)
     }
@@ -173,13 +175,14 @@ object RefreshEvidence extends Logging {
       refreshType: String,
       meta: => Option[MvMetadata],
       clock: EvaluationClock,
-      query: LogicalPlan
+      query: LogicalPlan,
+      capture: Option[CdfCreateSnapshots.Captured] = None
   ): Unit = safely(profile) {
     meta.foreach { m =>
       val recorded = createSnapshot(m)
       val (basis, sources) =
         if (m.properties.contains(CdfCreateSnapshots.Property)) SnapshotBound -> recorded
-        else LiveRead                                                         -> unbound(spark, m)
+        else capture.fold(LiveRead -> unbound(spark, m))(snapshot => SnapshotBound -> exact(snapshot))
       write(spark, profile, "create", "create_executed", refreshType, m, basis, sources, clock, Some(query), None)
     }
   }
@@ -428,25 +431,42 @@ object RefreshEvidence extends Logging {
       Source(name, path, tableId, None, tracked = true, "unbound")
     }
 
-  private def consumed(spark: SparkSession, viewKey: String, meta: MvMetadata): Seq[Source] = {
+  /** The version each source's consumed changes reach. Under CDF it is the change feed version the view consumed. An
+    * intercept refresh names the version each source's ledger recorded while the refresh collected its staged changes
+    * under the source's lock, `stagedCut`, all of which it consumed (#358).
+    */
+  private def consumed(
+      spark: SparkSession,
+      viewKey: String,
+      meta: MvMetadata,
+      stagedCut: Map[String, Snapshot]
+  ): Seq[Source] = {
     val sources = meta.sourceTables.distinct
-    val live =
-      if (ChangePropagationFactory.forSession(spark).mode == ChangeFeedMode.Cdf)
-        CdfWatermarkCatalog.getAll(spark, viewKey, sources)
-      else Map.empty[String, Long]
-    val persisted = meta.changeWatermarks.collect { case (source, ChangeWatermark.DeltaVersion(v)) => source -> v }
-    val recorded =
-      createSnapshot(meta).filter(_.tracked).map(s => s.name.toLowerCase(java.util.Locale.ROOT) -> s).toMap
-    val tracked = sources.map { name =>
-      val version = (live.get(name) ++ persisted.get(name)).reduceOption(_ max _)
-      recorded.get(name.toLowerCase(java.util.Locale.ROOT)).filter(_ => version.isDefined) match {
-        case Some(source) => source.copy(name = name, version = version, binding = "consumed")
-        case None =>
-          val (path, tableId) = identity(spark, name)
-          Source(name, path, tableId, None, tracked = true, "unbound")
-      }
+    def unboundSource(name: String): Source = {
+      val (path, tableId) = identity(spark, name)
+      Source(name, path, tableId, None, tracked = true, "unbound")
     }
-    tracked ++ createSnapshot(meta).filterNot(_.tracked).map(_.copy(version = None, binding = "unbound"))
+    if (ChangePropagationFactory.forSession(spark).mode != ChangeFeedMode.Cdf)
+      sources.map { name =>
+        stagedCut.get(name).fold(unboundSource(name)) { end =>
+          val path = Some(end.deltaLog.dataPath.toString)
+          Source(name, path, Some(end.metadata.id), Some(end.version), tracked = true, "consumed")
+        }
+      }
+    else {
+      val live      = CdfWatermarkCatalog.getAll(spark, viewKey, sources)
+      val persisted = meta.changeWatermarks.collect { case (source, ChangeWatermark.DeltaVersion(v)) => source -> v }
+      val recorded =
+        createSnapshot(meta).filter(_.tracked).map(s => s.name.toLowerCase(java.util.Locale.ROOT) -> s).toMap
+      val tracked = sources.map { name =>
+        val version = (live.get(name) ++ persisted.get(name)).reduceOption(_ max _)
+        recorded.get(name.toLowerCase(java.util.Locale.ROOT)).filter(_ => version.isDefined) match {
+          case Some(source) => source.copy(name = name, version = version, binding = "consumed")
+          case None         => unboundSource(name)
+        }
+      }
+      tracked ++ createSnapshot(meta).filterNot(_.tracked).map(_.copy(version = None, binding = "unbound"))
+    }
   }
 
   private def write(

@@ -1,5 +1,6 @@
 package org.openivm.spark.commands
 
+import java.nio.file.Paths
 import java.util.{Locale, UUID, WeakHashMap}
 import java.util.concurrent.TimeUnit
 
@@ -42,6 +43,12 @@ object DeltaInputPlan {
     * records it when it proves the first replacement; each refresh proves the replacements in its own interval.
     */
   private[commands] val ReplacedProperty = "_ivm_delta_input_replaced_v1"
+
+  /** The driver's local state root under which an earlier build hashed a view's scope: its digest held that root's
+    * absolute paths, so only that root reproduces it. A refresh records the root it proved, after which a driver with
+    * any `spark.openivm.statePath` keeps the view (#484).
+    */
+  private[commands] val LocalRootProperty = "_ivm_delta_input_local_root_v1"
 
   // The facets of an input's physical table that a scope hashes.
   private final case class Identity(tableId: String, read: String, whole: String, protocol: String, partitions: String)
@@ -141,7 +148,9 @@ object DeltaInputPlan {
 
   // A view's scope, and a streaming table's read scope, hash only the input columns they read, without comments; a view
   // scope recorded before that, and a streaming table's admission scope, hash the whole schemas (`whole`). An input in
-  // `identities` keeps the physical identity recorded there.
+  // `identities` keeps the physical identity recorded there. A view's scope hashes where the driver keeps its local
+  // state relative to the state root, so a driver with another `spark.openivm.statePath` keeps the view (#484); one an
+  // earlier build recorded, and a streaming table's legacy proof (#511), hash paths under the absolute root `rooted`.
   private def scope(
       spark: SparkSession,
       kind: String,
@@ -154,24 +163,30 @@ object DeltaInputPlan {
       reads: Option[(Boolean, Boolean)] = None,
       whole: Boolean = true,
       identities: Map[String, Identity] = Map.empty,
+      rooted: Option[String] = None,
       recorded: Option[String] = None,
       portable: Option[String] = None
   ): Scope = {
     val binding = OpenIvmStateSync.publicationBinding(spark)
-    val node    = json.createObjectNode()
+    val state   = RetainedDeltaRows.statePath(spark, owner)
+    val placed = rooted match {
+      case None                                    => relative(binding.localRoot, state)
+      case Some(root) if root == binding.localRoot => state
+      case Some(root) => Paths.get(root).resolve(relative(binding.localRoot, state)).toString
+    }
+    val node = json.createObjectNode()
     node.put("v", 1)
     node.put("requires_scope", true)
     node.put("kind", kind)
     node.put("target", target)
     node.put("owner", owner)
     node.put("definition_sha256", sha256Utf8(definition))
-    node.put("state_root", binding.localRoot)
+    node.put("state_root", rooted.orNull)
     node.put("state_sync_uri", binding.destination.filter(_ => !binding.guarded).orNull)
     node.put("guarded_state_sync_uri", binding.destination.filter(_ => binding.guarded).orNull)
     node.put("checkpoint_root", checkpoint.orNull)
     node.put("catalog_backend", FeatureGate.catalogBackend(spark))
-    val state = RetainedDeltaRows.statePath(spark, owner)
-    if (kind == "mv") node.put("catalog_state_path", state) else node.putNull("catalog_state_path")
+    if (kind == "mv") node.put("catalog_state_path", placed) else node.putNull("catalog_state_path")
     val sources = node.putArray("sources")
     val entries = inputs.toVector.sortBy(s => (s.name, s.role, s.path)).map { input =>
       val entry    = sources.addObject()
@@ -198,7 +213,7 @@ object DeltaInputPlan {
       val filter = input.retained.flatMap(_.filterSql)
       entry.put("static_filter_sql", filter.orNull)
       entry.put("static_filter_sha256", filter.map(sha256Utf8).orNull)
-      entry.put("state_path", input.retained.map(_ => state).orNull)
+      entry.put("state_path", input.retained.map(_ => placed).orNull)
       val columns = entry.putArray("retained_columns")
       input.retained.foreach(_.columns.foreach(columns.add(_)))
       entry -> input
@@ -227,14 +242,34 @@ object DeltaInputPlan {
     // A legacy digest still keys the retained segments. Keep it only after proving the same subscription.
     val digest = recorded.filter(old => portable.fold(old == legacy)(_ == unbound)).getOrElse(unbound)
     node.put("scope_sha256", digest)
+    // The report names this driver's state paths, which a view's digest holds only relative to its state root.
+    node.put("state_root", binding.localRoot)
+    if (kind == "mv") node.put("catalog_state_path", state)
     // A floor freezes when its input is captured, so it stays out of the digest that identifies the view.
     entries.foreach { case (entry, input) =>
       entry.put("table_id", input.pin.tableId)
       entry.put("skip_change_commits", input.pin.policy.skip)
       entry.put("version", input.pin.version)
+      entry.put("state_path", input.retained.map(_ => state).orNull)
       DeltaInputs.floorReport(input.retained).foreach(entry.set[ObjectNode]("retained_floor", _))
     }
-    new Scope(node, entries.map(_._2.pin), targetId, reads, digest, binding, Identity.encode(identities), unbound)
+    val root = rooted.filter(_ => kind == "mv").map(LocalRootProperty -> _)
+    new Scope(
+      node,
+      entries.map(_._2.pin),
+      targetId,
+      reads,
+      digest,
+      binding,
+      Identity.encode(identities) ++ root,
+      unbound
+    )
+  }
+
+  // `path` relative to the state root `root`, or `path` itself outside it.
+  private def relative(root: String, path: String): String = {
+    val (base, full) = (Paths.get(root), Paths.get(path))
+    if (full.startsWith(base) && full != base) base.relativize(full).toString else path
   }
 
   @volatile private[spark] var earlierBuildForTesting: Boolean = false
@@ -259,6 +294,8 @@ object DeltaInputPlan {
     definition,
     inputs,
     whole = whole,
+    // Reproduce the earlier absolute-path digest before deriving a stream's portable proof.
+    rooted = Some(OpenIvmStateSync.publicationBinding(spark).localRoot),
     recorded = recorded,
     portable = portable
   )
@@ -302,7 +339,7 @@ object DeltaInputPlan {
       .flatMap(_.properties.get(MvMetadata.TargetDeltaTableIdKey))
       .orElse(registered.flatMap(_.get(MvMetadata.TargetDeltaTableIdKey)))
     val kept = registered.flatMap(_.get(ReplacedProperty)).fold(Map.empty[String, Identity])(Identity.decode)
-    def scoped(whole: Boolean, identities: Map[String, Identity] = kept): Scope = scope(
+    def scoped(whole: Boolean, identities: Map[String, Identity] = kept, rooted: Option[String] = None): Scope = scope(
       spark,
       "mv",
       mvKey(spark, name),
@@ -313,22 +350,28 @@ object DeltaInputPlan {
       inputs,
       Some(fileReads(spark)),
       whole,
-      identities
+      identities,
+      rooted
     )
     val current = scoped(whole = false)
-    // The digest is the view's identity, so one recorded over whole input schemas stays valid while they do.
+    // The digest is the view's identity, so one recorded over whole input schemas stays valid while they do, and so
+    // does one an earlier build recorded with this driver's state paths, or with those under the root it recorded.
     registered
       .flatMap(properties => Try(DeltaInputs.definition(properties)).toOption.map(properties -> _))
       .filter(_._2 != current.digest)
       .flatMap { case (properties, recorded) =>
-        Some(scoped(whole = true)).filter(_.digest == recorded).orElse {
-          // So does one recorded before a whole-table replacement gave an input another physical identity.
-          val replaced = kept ++ subscribed(spark, properties, inputs).filter { case (input, _) =>
-            !kept.contains(input)
-          }
-          if (replaced.size == kept.size) None
-          else Seq(false, true).iterator.map(scoped(_, replaced)).find(_.digest == recorded)
+        val local = OpenIvmStateSync.publicationBinding(spark).localRoot
+        val roots = Seq(None, Some(local)) ++ properties.get(LocalRootProperty).filter(_ != local).map(Some(_))
+        // So does one recorded before a whole-table replacement gave an input another physical identity.
+        lazy val replaced = kept ++ subscribed(spark, properties, inputs).filter { case (input, _) =>
+          !kept.contains(input)
         }
+        roots.iterator
+          .flatMap { rooted =>
+            Iterator(false, true).filter(rooted.nonEmpty || _).map(scoped(_, kept, rooted)) ++
+              Iterator(false, true).filter(_ => replaced.size != kept.size).map(scoped(_, replaced, rooted))
+          }
+          .find(_.digest == recorded)
       }
       .getOrElse(current)
   }
@@ -511,9 +554,10 @@ object DeltaInputPlan {
 
   /** Return a pre-write description. Calling this method alone never authorizes execution. */
   def explain(spark: SparkSession, sql: String): String = {
-    // Catalyst captures cast and arithmetic modes from the thread's SQLConf during parsing.
+    // Catalyst captures cast and arithmetic modes from the thread's SQLConf during parsing. An inspection writes
+    // nothing, so it decides no application's home (#487).
     val inspected = SparkSessionAccess.withActiveSession(spark) {
-      inspect(spark, spark.sessionState.sqlParser.parsePlan(sql))
+      LakehouseRoots.command(spark, dryRun = true)(inspect(spark, spark.sessionState.sqlParser.parsePlan(sql)))
     }
     val result = inspected match {
       case None => json.createObjectNode().put("v", 1).put("requires_scope", false)

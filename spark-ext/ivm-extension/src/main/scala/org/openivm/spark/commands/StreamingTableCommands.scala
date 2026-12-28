@@ -19,7 +19,7 @@ case class CreateStreamingTableCommand(spec: StreamingTableSpec, statementHash: 
 
   override val output: Seq[Attribute] = StreamingTableCommands.lifecycleOutput
 
-  override def run(spark: SparkSession): Seq[Row] = {
+  override def run(spark: SparkSession): Seq[Row] = LakehouseRoots.command(spark) {
     LakehouseRoots.bind(spark, spec.name, "Streaming table")
     OpenIvmStateSync.checkWriter(spark)
     // A statement may name a table the way a managed lakehouse reports it; act on the name CREATE recorded.
@@ -37,7 +37,7 @@ case class StopStreamingTableCommand(name: Seq[String]) extends LeafRunnableComm
 
   override val output: Seq[Attribute] = StreamingTableCommands.lifecycleOutput
 
-  override def run(spark: SparkSession): Seq[Row] = {
+  override def run(spark: SparkSession): Seq[Row] = LakehouseRoots.command(spark) {
     LakehouseRoots.bind(spark, name, "Streaming table")
     OpenIvmStateSync.checkWriter(spark)
     val published = StreamingTableMetadata.publishedName(spark, name)
@@ -50,7 +50,7 @@ case class DropStreamingTableCommand(name: Seq[String], ifExists: Boolean) exten
 
   override val output: Seq[Attribute] = StreamingTableCommands.lifecycleOutput
 
-  override def run(spark: SparkSession): Seq[Row] = {
+  override def run(spark: SparkSession): Seq[Row] = LakehouseRoots.command(spark) {
     LakehouseRoots.bind(spark, name, "Streaming table")
     OpenIvmStateSync.checkWriter(spark)
     val published = StreamingTableMetadata.publishedName(spark, name)

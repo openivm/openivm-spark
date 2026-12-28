@@ -368,8 +368,16 @@ private[spark] object RetainedDeltaRows {
     val schema = rows.schema
     val db     = open(rows.sparkSession, view)
     // Keep recovery markers and seals in their original location. Only a committed V3 snapshot
-    // fences older applications before they can open a root containing the new segment layout.
-    val layout = if (OpenIvmStateSync.incrementalSnapshotCommitted(rows.sparkSession)) OrderedBlocks else Legacy
+    // fences older applications before they can open a root containing the new segment layout, and
+    // only the operator's one-way commitment gives up the root's way back to V2. A request to go back
+    // wins over that commitment, so no append creates the state that would keep the root on V3.
+    val layout =
+      if (
+        FeatureGate.stateSyncIncrementalOneWay(rows.sparkSession) &&
+        !FeatureGate.stateSyncIncrementalDisabled(rows.sparkSession) &&
+        OpenIvmStateSync.incrementalSnapshotCommitted(rows.sparkSession)
+      ) OrderedBlocks
+      else Legacy
     val blocks = rows.queryExecution.toRdd.mapPartitions(encode(_, schema)).persist(StorageLevel.DISK_ONLY)
     val id     = segmentId()
     val marker = stage ++ RocksDBCodec.utf8(id)
