@@ -13,12 +13,12 @@ class WrappedStoredRowsCdfSpec extends IvmParitySpecBase("wrapped-stored-rows") 
       val src  = s"wsr_${shape}_src"
       val view = s"wsr_${shape}_mv"
       val dim  = s"wsr_${shape}_dim"
+      val subscription = "WITH ('changeFeedMode'='cdf', 'skipChangeCommits'='false')"
       sql(s"CREATE TABLE $src (region STRING, day INT, v DOUBLE) USING DELTA")
       sql(s"INSERT INTO $src VALUES ('a',1,1D),('a',1,2D),('a',1,3D)")
       val query = shape match {
         case "lookup" | "subscription" =>
-          val options =
-            if (shape == "subscription") "WITH ('changeFeedMode'='cdf', 'skipChangeCommits'='false')" else ""
+          val options = if (shape == "subscription") subscription else ""
           sql(s"CREATE TABLE $dim (region STRING, label STRING) USING DELTA")
           sql(s"INSERT INTO $dim VALUES ('a','A'),('b','B')")
           s"""WITH facts AS (SELECT region, SUM(v) AS total, COUNT(*) AS n FROM $src $options GROUP BY region)
@@ -45,7 +45,7 @@ class WrappedStoredRowsCdfSpec extends IvmParitySpecBase("wrapped-stored-rows") 
       }
       advance()
       refreshMv(view)
-      assertMvCorrect(view, query)
+      assertMvCorrect(view, query.replace(subscription, ""))
       historical("6.000000000000001D")
       refreshMv(view)
       historical("1006D")

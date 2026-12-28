@@ -211,6 +211,14 @@ group counts still have to match exactly. When positive and negative inputs
 nearly cancel, a small change to the total alone can fall inside the bound
 even if it is large relative to the result.
 
+This comparison also follows grouped values through CTEs, aliases, windows
+and left-side lookup joins when the grouping keys and the aggregate values
+remain visible. Window ranks and computed expressions are still compared
+exactly. A clocked repair that reads prior groups checks them at the previous
+evaluation instant; a subscription checks its accepted input, not the raw
+Delta snapshot. If the stored groups differ, `INCREMENTAL STRICT` refuses
+before advancing the view.
+
 A view stores each numeric column that `ROW_NUMBER`, `RANK`, `DENSE_RANK` or
 `NTILE` feeds at the type Spark gives the definition's expression, although
 OpenIVM's compiler types those functions `BIGINT`: a cast of one to `BIGINT` as
