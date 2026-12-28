@@ -7061,7 +7061,7 @@ case class CreateMaterializedViewCommand(
             val committed = meta.properties ++ MvMetadata.committedWatermarks(watermarkProps, writtenDataTableId.get)
             // The rows CREATE loaded are its definition's at the instant its clocked plan records (#597).
             val clockWindowRows = clocked
-              .filter(p => sourceRules.isEmpty && !reusedDeltaPath && p.plan.isInstanceOf[ClockWindow.Recompute])
+              .filter(p => !reusedDeltaPath && recovering.isEmpty && p.plan.isInstanceOf[ClockWindow.Recompute])
               .filter(_ => FeatureGate.clockWindowRegionProofEnabled(spark))
               .flatMap(_.state.get(ClockedCdf.Property))
               .flatMap(ExactTextCdf.clockWindowRows(spark, meta, writtenDataTableId.get, version, _))

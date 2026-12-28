@@ -12,7 +12,13 @@ import java.time.format.DateTimeFormatter
   * outside such a refresh, or on another build, it compares every stored row with its definition at the refresh's
   * instant, rewrites those that differ and reports them, so a wrong stored row outside the region is no longer kept.
   */
-class ClockWindowRegionProofCdfSpec extends IvmParitySpecBase("clock-window-region-proof") with CdfMode {
+class ClockWindowRegionProofCdfSpec extends ClockWindowRegionProofCases("cwrp", "")
+
+class ClockWindowRegionProofSubscriptionSpec
+    extends ClockWindowRegionProofCases("cwrps", "WITH ('changeFeedMode' = 'log', 'skipChangeCommits' = 'true')")
+
+abstract class ClockWindowRegionProofCases(prefix: String, sourceOptions: String)
+    extends IvmParitySpecBase(s"clock-window-region-proof-$prefix") with CdfMode {
   override protected def extraSparkConf: Map[String, String] = Map(
     FeatureGate.ProfileRefreshKey        -> "true",
     FeatureGate.StateSyncAsyncEnabledKey -> "false",
@@ -30,7 +36,7 @@ class ClockWindowRegionProofCdfSpec extends IvmParitySpecBase("clock-window-regi
   private def ts(at: Instant): String   = s"TIMESTAMP '${clock.format(at)}'"
 
   private def frozen(query: String, at: Instant): String =
-    query.replaceAll("(?i)current_timestamp\\(\\)", ts(at))
+    query.replace(s" $sourceOptions WHERE", " WHERE").replaceAll("(?i)current_timestamp\\(\\)", ts(at))
 
   private def meta(view: String) =
     MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(view)).get
@@ -42,6 +48,7 @@ class ClockWindowRegionProofCdfSpec extends IvmParitySpecBase("clock-window-regi
           s"REFRESH POLICY INCREMENTAL STRICT AS $query"
       ).collect()
     }
+    meta(view).properties.contains(DeltaSourcePolicy.Property) shouldBe sourceOptions.nonEmpty
     meta(view).refreshTypeName shouldBe RefreshTypeCode.ClockWindowRecomputeName
     assertMvCorrect(view, frozen(query, T0))
   }
@@ -102,11 +109,11 @@ class ClockWindowRegionProofCdfSpec extends IvmParitySpecBase("clock-window-regi
            |  ('a', ${ts(hours(-46))}, 'vm'), ('b', ${ts(hours(-20))}, 'vm'), ('c', ${ts(hours(-10))}, 'disk'),
            |  ('d', ${ts(hours(-1))}, 'nic'), ('f', ${ts(hours(0.5))}, 'vm'), ('e', ${ts(hours(2))}, 'vm')
            |""".stripMargin)
-    s"SELECT id, event_time, kind FROM $src WHERE $window"
+    s"SELECT id, event_time, kind FROM $src $sourceOptions WHERE $window"
   }
 
   it("rewrites a wrong stored row the next refresh's region does not reach, and reports it") {
-    val (src, view) = ("cwrp_fix_ev", "cwrp_fix")
+    val (src, view) = (s"${prefix}_fix_ev", s"${prefix}_fix")
     val query       = seed(src)
     created(view, query)
     reused(refreshed(view, query, hours(1)))
@@ -122,7 +129,7 @@ class ClockWindowRegionProofCdfSpec extends IvmParitySpecBase("clock-window-regi
   }
 
   it("rewrites only regions while it holds the rows CREATE loaded and its own refreshes wrote, on a new driver too") {
-    val (src, view) = ("cwrp_own_ev", "cwrp_own")
+    val (src, view) = (s"${prefix}_own_ev", s"${prefix}_own")
     val query       = seed(src)
     created(view, query)
     reused(refreshed(view, query, hours(1)))
@@ -133,7 +140,7 @@ class ClockWindowRegionProofCdfSpec extends IvmParitySpecBase("clock-window-regi
   }
 
   it("compares every row once on a new build, then rewrites only regions again, unless switched off") {
-    val (src, view) = ("cwrp_build_ev", "cwrp_build")
+    val (src, view) = (s"${prefix}_build_ev", s"${prefix}_build")
     val query       = seed(src)
     created(view, query)
     reused(refreshed(view, query, hours(1)))
@@ -145,12 +152,11 @@ class ClockWindowRegionProofCdfSpec extends IvmParitySpecBase("clock-window-regi
       whole(steps) shouldBe unproven
       steps("stored_rows_proof") shouldBe "proof=clock_window;outcome=proved"
       reused(refreshed(view, query, hours(5)))
-      // Switched off, a refresh of yet another build trusts the rows outside its region, as before.
+      // Without proof, never leave the complement untouched.
       spark.conf.set(MaintenanceBuild.TestBuildKey, "cwrp-third")
       spark.conf.set(FeatureGate.ClockWindowRegionProofEnabledKey, "false")
-      val trusted = refreshed(view, query, hours(6))
-      regional(trusted)
-      trusted.keySet should not contain "stored_rows_proof"
+      store(view, "id = 'b'", "kind" -> "'gpu'")
+      whole(refreshed(view, query, hours(6))) shouldBe unproven
     } finally {
       spark.conf.unset(FeatureGate.ClockWindowRegionProofEnabledKey)
       spark.conf.unset(MaintenanceBuild.TestBuildKey)

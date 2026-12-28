@@ -95,7 +95,7 @@ private[commands] object ClockedCdf {
       regional: Boolean = true,
       // Whether the view's table holds rows its CREATE loaded or a refresh of this build wrote, so that each stored
       // row outside such a region is already the definition's (#597).
-      rowsProven: Boolean = true
+      rowsProven: Boolean = false
   ) {
     lazy val before: CdfCreateSnapshots.Captured = pinned.before(batches)
 
@@ -371,10 +371,21 @@ private[commands] object ClockedCdf {
             .isEmpty)
       def emptyDriver(name: String): Boolean = input.pinned.emptySources(name) ||
         (input.originalTables.nonEmpty && input.pinned.emptyExactInput(input.spark, name))
-      if (input.batches.isEmpty && plan.unchanged(input.previous)) Some(Unchanged)
+      val proven = plan match {
+        case _: ClockWindow.Recompute =>
+          val recorded = if (FeatureGate.clockWindowRegionProofEnabled(input.spark))
+            ExactTextCdf.clockWindowProven(input.spark, input.meta, head)
+          else None
+          recorded.foreach { version =>
+            input.profile.appendStep("stored_rows_proof", s"proof=clock_window;outcome=reused;version=$version", 0L)
+          }
+          recorded.nonEmpty
+        case _ => true
+      }
+      if (proven && input.batches.isEmpty && plan.unchanged(input.previous)) Some(Unchanged)
       else if (plan.drivingTable.exists(emptyDriver) && emptyTarget)
         Some(Update("clocked_empty_driver", () => ()))
-      else plan.changes(input)
+      else plan.changes(input.copy(rowsProven = proven))
     }
 
     def refresh(
@@ -511,17 +522,6 @@ private[commands] object ClockedCdf {
           cut.remember(meta.lastVersion)
         }
       }
-      // A clock-window refresh that rewrites a region leaves every other stored row as it was, so it may only while
-      // the table holds rows its CREATE loaded or a refresh of this build wrote (#597).
-      val rowsProven = plan match {
-        case _: ClockWindow.Recompute if FeatureGate.clockWindowRegionProofEnabled(spark) =>
-          val proven = ExactTextCdf.clockWindowProven(spark, meta, head)
-          proven.foreach { version =>
-            profile.appendStep("stored_rows_proof", s"proof=clock_window;outcome=reused;version=$version", 0L)
-          }
-          proven.nonEmpty
-        case _ => true
-      }
       changes(
         Inputs(
           spark,
@@ -579,8 +579,7 @@ private[commands] object ClockedCdf {
                 }
                 .toMap
             case _ => Map.empty[String, MaintainedReads.Policy]
-          },
-          rowsProven = rowsProven
+          }
         ),
         head
       ).map {

@@ -2532,7 +2532,7 @@ the recompute and rewrites those that differ. The `stored_rows_proof` step repor
 `proof=clock_window` with `outcome=reused`, `proved`, or `repaired` and the rows it removed and
 appended outside the region. A refresh that repaired rows reports
 `outcome=correctness_repair_executed` with `reason=stored_rows_repaired`. Set
-`spark.openivm.clockWindow.regionProof.enabled=false` to trust the rows outside a region, as before.
+`spark.openivm.clockWindow.regionProof.enabled=false` to compare the whole view rather than trusting rows outside a region. This also applies to Delta subscriptions.
 
 A `skipChangeCommits` input keeps no copy of its rows. `CREATE` and each refresh
 read its snapshot at the captured version through the view's windows, so both

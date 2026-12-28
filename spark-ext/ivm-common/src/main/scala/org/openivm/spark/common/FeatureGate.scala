@@ -614,7 +614,7 @@ object FeatureGate {
 
   /** Whether such a refresh rewrites a region only while the view's table holds rows its CREATE loaded or a refresh of
     * this build wrote, and otherwise compares every stored row with the recompute and rewrites those that differ
-    * (#597). Off, a region refresh trusts the stored rows outside its region, as before. Default true.
+    * (#597). Off, refreshes compare the whole view instead. Default true.
     */
   val ClockWindowRegionProofEnabledKey: String = "spark.openivm.clockWindow.regionProof.enabled"
 

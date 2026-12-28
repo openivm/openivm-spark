@@ -1257,7 +1257,7 @@ private[commands] object ClockDelta extends PredicateHelper {
     * [[RecomputeDiff.write]] removes and appends for them (#597).
     */
   def counts(spark: SparkSession, changed: DataFrame, region: Region): (Long, Long) = {
-    val pieces = region.stored ++ region.recomputed ++ region.relooked.map(_.piece)
+    val pieces = region.stored ++ region.recomputed
     RecomputeDiff.counts(restrict(spark, changed, region.output, pieces, byName = true))
   }
 
@@ -1274,6 +1274,7 @@ private[commands] object ClockDelta extends PredicateHelper {
   ): Boolean = {
     val output = region.output
     val head   = DeltaTableVersion.requireLatest(spark, meta.location)
+    require(head == meta.lastVersion, "Clock-window target changed after its rows were proven")
     val prior  = StatementClockProjection.previousRows(spark, meta.copy(lastVersion = head))
     val named  = prior.schema.fieldNames.map(_.toLowerCase(java.util.Locale.ROOT)).toSet
     if (
