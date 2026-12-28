@@ -22,6 +22,7 @@ class IdleSourceCheckpointSpec extends IvmParitySpecBase("idle-source-checkpoint
   )
 
   private val baselineVersion = 9L
+  private val queryHash       = "0123456789abcdef0123456789abcdef"
 
   private final class Fixture(
       val source: String,
@@ -30,6 +31,9 @@ class IdleSourceCheckpointSpec extends IvmParitySpecBase("idle-source-checkpoint
       val body: String,
       val logDir: File
   )
+
+  private def refreshOutcome(view: String): String =
+    sql(s"REFRESH MATERIALIZED VIEW $view EXPECT QUERY HASH '$queryHash' IF EXISTS").head().getAs[String]("outcome")
 
   private def watermarks(view: String): Map[String, Long] = {
     val meta = MvCatalog.lookup(spark, TableIdentifier(view)).get
@@ -47,7 +51,10 @@ class IdleSourceCheckpointSpec extends IvmParitySpecBase("idle-source-checkpoint
     sql(s"INSERT INTO $lookup VALUES (1,100)")
     sql(s"INSERT INTO $lookup VALUES (2,200)")
     for (seed <- 3L to baselineVersion) sql(s"ALTER TABLE $lookup SET TBLPROPERTIES ('probe.seed'='$seed')")
-    sql(s"CREATE MATERIALIZED VIEW $view REFRESH POLICY INCREMENTAL STRICT AS $body")
+    sql(
+      s"CREATE MATERIALIZED VIEW $view TBLPROPERTIES ('dbt.fabricspark.materialized_view.query_hash'='$queryHash') " +
+        s"REFRESH POLICY INCREMENTAL STRICT AS $body"
+    )
 
     val previous = DeltaTableVersion.requireSnapshot(spark, lookup)
     previous.version shouldBe baselineVersion
@@ -91,7 +98,7 @@ class IdleSourceCheckpointSpec extends IvmParitySpecBase("idle-source-checkpoint
     assertExpiredBaseline(input)
     assertUpdateFeed(log, end)
 
-    sql(s"REFRESH MATERIALIZED VIEW ${input.view}").head().getAs[String]("outcome") shouldBe "incremental_executed"
+    refreshOutcome(input.view) shouldBe "incremental_executed"
     assertMvCorrect(input.view, input.body)
     watermarks(input.view).values should contain(end)
     refreshMv(input.view)
@@ -107,7 +114,7 @@ class IdleSourceCheckpointSpec extends IvmParitySpecBase("idle-source-checkpoint
     assertExpiredBaseline(input)
     log.getChanges(end, failOnDataLoss = true).next()._1 shouldBe end
 
-    sql(s"REFRESH MATERIALIZED VIEW ${input.view}").head().getAs[String]("outcome") shouldBe "incremental_executed"
+    refreshOutcome(input.view) shouldBe "incremental_executed"
     assertMvCorrect(input.view, input.body)
     watermarks(input.view).values should contain(end)
   }
