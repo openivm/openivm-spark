@@ -486,7 +486,13 @@ checkpoint does not retain rows in input state. Only a skipping MV input or
 static lookup has a non-null per-input RocksDB `state_path`. The local
 `state_root` is the canonical `_openivm` tree; the active sync destination is
 `state_sync_uri` or `guarded_state_sync_uri` when configured. Checkpoint archive
-storage is not the live stream `checkpoint_root`.
+storage is not the live stream `checkpoint_root`. A `scope_sha256` holds a
+view's or stream's state paths only relative to `state_root`, and not its sync
+destination, so it keeps one digest on a driver with another
+`spark.openivm.statePath` or destination. A digest an earlier build recorded
+held those paths and the destination. It stays the identity: the first driver
+that reproduces it records its location-free equivalent beside it, on the view
+or in the stream's checkpoint, after which any driver keeps it.
 
 For a three-part MV, the approved target retains its explicit catalog.
 The `db.table` owner still addresses the same state shard and can be used

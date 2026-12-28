@@ -6,7 +6,7 @@ import com.fasterxml.jackson.databind.{JsonNode, ObjectMapper}
 import com.fasterxml.jackson.databind.node.ObjectNode
 import org.apache.hadoop.fs.Path
 import org.apache.spark.internal.Logging
-import org.apache.spark.sql.{DataFrame, SparkSession}
+import org.apache.spark.sql.{AnalysisException, DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.analysis.NoSuchTableException
 import org.apache.spark.sql.catalyst.expressions.{Expression, SubqueryExpression}
@@ -1562,13 +1562,35 @@ private[commands] object DeltaInputs extends Logging {
     val rules = rulesFor(query, state.get("sources").elements().asScala.toVector, recordedReads(meta, query))
     val scope = DeltaInputPlan.batch(spark, meta.name, meta.querySql, query, cut, rules, Some(meta.properties))
     if (state.path("definition").asText() != scope.digest) requireReadContracts(spark, state, cut, rules)
-    require(
-      state.path("definition").asText() == scope.digest &&
-        meta.properties.get(MvMetadata.DefinitionIdentityKey).contains(scope.digest),
-      "Delta input query, schema, view, state ownership or subscription changed; " +
-        "DROP and recreate the materialized view to subscribe to its inputs again"
-    )
+    if (
+      state.path("definition").asText() != scope.digest ||
+      !meta.properties.get(MvMetadata.DefinitionIdentityKey).contains(scope.digest)
+    ) throw subscriptionChanged(spark, meta)
     scope
+  }
+
+  /** The refusal of a view whose recorded Delta input subscription no longer matches it, once no check named the
+    * change: its definition, a view it reads, an input's table, schema or change feed, or the SQL settings it records.
+    * An earlier build also bound a subscription to where the driver that subscribed it kept its state, until a refresh
+    * recorded its location-free digest on the view (#484, #511).
+    */
+  def subscriptionChanged(spark: SparkSession, meta: MvMetadata): AnalysisException = {
+    val view = MvCommandHelper.sqlIdent(meta.name)
+    val earlier =
+      if (meta.properties.contains(DeltaInputPlan.PortableProperty)) ""
+      else
+        " If an OpenIVM build before this one subscribed the view, its subscription also names where that driver " +
+          s"kept its state, its ${FeatureGate.StatePathKey} and state-sync destination: when only those changed, " +
+          "refresh the view once from a driver with them instead, after which a driver with any of them keeps it."
+    new AnalysisException(
+      "_LEGACY_ERROR_TEMP_2273",
+      Map(
+        "message" -> (s"${RefreshPolicyTransition.SubscriptionErrorClass}: The Delta input subscription of " +
+          s"materialized view $view no longer matches it: its definition, a view it reads, an input's table, schema " +
+          "or change data feed, or the SQL settings it records changed. Nothing was changed. " +
+          s"${RefreshPolicyTransition.wedgedRecovery(spark, view, meta)} to subscribe to its inputs again.$earlier")
+      )
+    )
   }
 
   // The digest covers each input's physical schema, so a column mapping change also lands here.

@@ -525,6 +525,8 @@ private[spark] object RetainedDeltaRows {
     else
       open(spark, view).get(Family, key(head.id, -1L)).map(bytes => RocksDBCodec.fromUtf8(bytes).split("\n", 2).head)
 
+  def holds(spark: SparkSession, view: String, head: Head): Boolean = recordedIdentity(spark, view, head).isDefined
+
   private def verifiedParent(db: OpenIvmRocksDB, head: Head, identity: String)(
       visit: (String, Array[Byte], Array[Byte]) => Unit
   ): Option[Head] = {

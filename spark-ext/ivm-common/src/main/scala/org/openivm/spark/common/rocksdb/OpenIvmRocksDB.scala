@@ -107,6 +107,10 @@ object OpenIvmRocksDB {
   private def legacyCommit(db: RocksDB, txn: String): Boolean =
     txn.matches("[0-9]+--?[0-9]+") && db.getLatestSequenceNumber > 0L
 
+  // Under state sync this build names each transaction with a random UUID.
+  private def modernCommit(db: RocksDB, txn: String): Boolean =
+    scala.util.Try(java.util.UUID.fromString(txn)).toOption.exists(_.toString == txn) && db.getLatestSequenceNumber > 0L
+
   private def manifestTxn(directory: Path, version: Long): String = {
     val file = directory.resolve(s"$ManifestPrefix$version")
     if (!Files.isRegularFile(file) || Files.size(file) > ManifestMaxBytes) throw new IOException(Incomplete)
@@ -141,7 +145,13 @@ object OpenIvmRocksDB {
     }
 
   /** Upgrade only the private copy, before the restore becomes visible to readers. */
-  private[rocksdb] def sealRestoredStore(root: Path, store: String, generation: Option[String]): Unit = {
+  /** Seals a restored store's newest commit with its lineage. */
+  private[rocksdb] def sealRestoredStore(
+      root: Path,
+      store: String,
+      generation: Option[String],
+      pending: Boolean = false
+  ): Unit = {
     val path      = root.resolve(store)
     val manifests = path.resolve("openivm-manifests")
     if (!Files.isRegularFile(path.resolve("CURRENT"))) throw new IOException(Incomplete)
@@ -160,7 +170,10 @@ object OpenIvmRocksDB {
         val restored = new OpenIvmRocksDB(path.toString, OpenIvmRocksDBConf.default, Seq.empty)
         try
           restored.withSession {
-            restored.sealLegacyCommit(Some(store +: generation.toList))
+            restored.sealLegacyCommit(
+              Some(store +: generation.toList),
+              published = generation.isDefined && !pending
+            )
             if (!sealedCommit(restored.dbHandle, restored.cf(InternalTxnColumnFamilyName)))
               throw new IOException(Incomplete)
           }
@@ -1628,11 +1641,22 @@ final class OpenIvmRocksDB(
       }
   }
 
-  private def sealLegacyCommit(lineage: => Option[Seq[String]]): Unit =
+  /** Seals the newest commit of a store without a native head, once no transaction is in flight. A release before
+    * native heads leaves such stores: it writes no head, and its recovery deletes this build's from every store it
+    * opens, as a transaction it does not know. Its own commits are sealed wherever the store was restored from. A
+    * store it only opened, on a root this build sealed and that release ran again, as in a rollback, still ends in a
+    * commit of this build. That one is sealed only when `published`: a published generation captures each store's
+    * data and commits together, and this build captures no store without its head.
+    */
+  private def sealLegacyCommit(
+      lineage: => Option[Seq[String]],
+      published: Boolean = false
+  ): Unit =
     if (versionValue > 0L && !hasRows(dbHandle, cf(InternalTxnColumnFamilyName)))
       lineage.foreach { proof =>
         val txn = manifestTxn(manifestsDir, versionValue)
-        if (!legacyCommit(dbHandle, txn)) throw new IOException(Incomplete)
+        if (!legacyCommit(dbHandle, txn) && !(published && modernCommit(dbHandle, txn)))
+          throw new IOException(Incomplete)
         cleanupTxn(txn, proof = Some(encodeHead(versionValue, txn, proof)))
         if (!conf.walEnabled) flushDirtyColumnFamilies(dbHandle)
       }

@@ -96,6 +96,18 @@ change. When sync is enabled after local writes, the first synchronized
 backup records this evidence for unchanged stores. A matching manifest alone
 still cannot admit an unverified retained store against a published snapshot.
 
+A release before native heads deletes the native head of every store it
+opens, since its recovery takes the head for a transaction it does not know.
+That happens when a root this build sealed runs that release again, as in a
+rollback. The next empty-root restore of a published generation seals each
+such store at its newest commit once no transaction is in flight, whether that
+commit is the release's, as for a store it wrote, or still this build's, in a
+store the release only opened. A published generation captures each store's
+data and commits together, and this build captures no store without its head,
+so only such a release can have deleted it. A store this build still cannot
+prove is refused with `OPENIVM_STATE_SYNC_UNPROVEN_STORE`, and nothing is
+restored.
+
 If a store still has transaction records awaiting cleanup, startup runs
 normal recovery on a temporary copy, not the live files. A store with no
 first commit is safe only if recovery leaves no catalog rows. Every
@@ -116,6 +128,14 @@ If the check fails, including when an older local store lacks native proof
 against a publication, preserve the local state for investigation. To restore
 the published cut, restart with a separate empty local root. No files are
 merged into or rolled back over the existing tree.
+
+A view's or stream's Delta input subscription records where the driver keeps
+its local state only relative to that root, and not its state-sync destination,
+so a driver with another `spark.openivm.statePath` or destination restores and
+maintains it too. One subscribed by an earlier build recorded the driver's
+absolute state paths and destination: its first refresh, or a stream's first
+resume, by a driver with the original `spark.openivm.statePath` and destination
+records its location-free equivalent, after which any driver maintains it.
 
 V1 committed tree snapshots and legacy flat snapshots remain readable.
 A reader that does not understand the latest commit version refuses the
@@ -544,6 +564,7 @@ names the `holder`.
 | `OPENIVM_STATE_SYNC_WRITER_CONFLICT` | `55P03` | Another application holds the root's lease and is still running, or its lease outlasted `spark.openivm.stateSync.writerLease.wait`. The message names its application ID and name, host, process and local state, when its lease expires, and whether it is running or how long the command waited. Nothing was changed. | Retry after it ends. If its driver is gone, the next command waits for its lease to expire and takes it over; raise the wait if the lease outlasts it. To run both at once, give one its own `spark.openivm.stateSync.uri`. |
 | `OPENIVM_STATE_SYNC_STALE_STATE` | `40001` | Another application published a newer generation after this one restored the root. Writing would roll it back, so OpenIVM refused. | Restart the application so that it restores the newest generation, then rerun the command. |
 | `OPENIVM_STATE_SYNC_STALE_LOCAL_STATE` | `55000` | Restore found this application's local state older than the root's newest generation, as when another application published while this driver kept its `spark.openivm.statePath`, or incomplete. It refused to use it, and nothing was changed. | Delete the local state directory the message names, or set `spark.openivm.statePath` to an empty directory, then restart the application. |
+| `OPENIVM_STATE_SYNC_UNPROVEN_STORE` | `55000` | Restore found a store in the root's newest generation whose commits this build cannot prove, as when a writer that is neither this build nor a release before native heads committed to it, or it is damaged. Nothing was restored or changed. | Restore the root from a copy this build published, or set `spark.openivm.stateSync.uri` to an empty directory in the same lakehouse and DROP and CREATE the views and streaming tables again. |
 | `OPENIVM_STATE_SYNC_WRITER_LEASE_LOST` | `40001` | This application lost the lease, for example after a pause longer than the TTL, and another application took it over. Its publication was refused. | Restart the application and rerun the command. A refresh that was not published is recovered as after a lost driver. |
 | `OPENIVM_STATE_SYNC_WRITER_LEASE_UNSUPPORTED` | `0A000` | The root's filesystem cannot create a file only if it is absent. | Use `abfss://`, `hdfs://` or a local path, or disable the lease if only one application ever writes the root. |
 

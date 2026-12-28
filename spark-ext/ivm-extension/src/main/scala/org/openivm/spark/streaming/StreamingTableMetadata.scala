@@ -92,7 +92,9 @@ final case class StreamingTableManifest(
     lookupVersions: Map[String, Long] = Map.empty,
     inputScopeDigest: Option[String] = None,
     readSignature: Option[String] = None,
-    inputReadScopeDigest: Option[String] = None
+    inputReadScopeDigest: Option[String] = None,
+    inputScopePortableDigest: Option[String] = None,
+    inputReadScopePortableDigest: Option[String] = None
 )
 
 final case class StreamingTableResetIntent(
@@ -755,10 +757,14 @@ object StreamingTableMetadata {
     val staged   = parseManifest(raw, target.sqlIdentifier)
     val versions = staged.lookupVersions
     val expected = manifestFor(target, definition).copy(lookupVersions = versions)
-    // A definition staged before read signatures (#297) lacks what they derive from it.
+    // A definition staged before read signatures (#297), or before location-free scopes (#511), lacks what they derive.
     val comparable = expected.copy(
       readSignature = expected.readSignature.filter(_ => staged.readSignature.nonEmpty),
-      inputReadScopeDigest = expected.inputReadScopeDigest.filter(_ => staged.inputReadScopeDigest.nonEmpty)
+      inputReadScopeDigest = expected.inputReadScopeDigest.filter(_ => staged.inputReadScopeDigest.nonEmpty),
+      inputScopePortableDigest =
+        expected.inputScopePortableDigest.filter(_ => staged.inputScopePortableDigest.nonEmpty),
+      inputReadScopePortableDigest =
+        expected.inputReadScopePortableDigest.filter(_ => staged.inputReadScopePortableDigest.nonEmpty)
     )
     if (
       versions.keySet != definition.lookupVersions.keySet ||
@@ -832,9 +838,9 @@ object StreamingTableMetadata {
     stagedDefinitionObject.remove("lookupVersionsHash")
     expectedDefinitionObject.remove("lookupVersions")
     expectedDefinitionObject.remove("lookupVersionsHash")
-    Seq("readSignature", "inputReadScopeDigest").filterNot(stagedDefinitionObject.has).foreach { field =>
-      expectedDefinitionObject.remove(field)
-    }
+    Seq("readSignature", "inputReadScopeDigest", "inputScopePortableDigest", "inputReadScopePortableDigest")
+      .filterNot(stagedDefinitionObject.has)
+      .foreach(field => expectedDefinitionObject.remove(field))
     if (stagedNode != expectedNode) refuse("mismatched pending definition")
     val bound = pristineGeneration(spark, target, refuse)
     StreamingDependencyWitness.verifyFirstCreation(spark, target, bound)
@@ -1207,7 +1213,9 @@ object StreamingTableMetadata {
       lookupVersions = definition.lookupVersions,
       inputScopeDigest = definition.inputScopeDigest,
       readSignature = definition.readSignature,
-      inputReadScopeDigest = definition.inputReadScopeDigest
+      inputReadScopeDigest = definition.inputReadScopeDigest,
+      inputScopePortableDigest = definition.inputScopePortableDigest,
+      inputReadScopePortableDigest = definition.inputReadScopePortableDigest
     )
 
   def writeManifest(
@@ -1820,7 +1828,75 @@ object StreamingTableMetadata {
         StreamingTableErrors.invalid(
           s"Checkpoint archive move from '${target.checkpointLocation}' to '$archivedCheckpoint' was incomplete"
         )
+      pruneArchives(spark, target, archivedCheckpoint)
       Some(archivedCheckpoint.toString)
+    }
+  }
+
+  /** What OpenIVM deleted from an archived checkpoint, one entry per pass (see [[pruneArchives]]). */
+  val ArchivePrunedFile: String = "_openivm-archive-pruned-v1.json"
+
+  private lazy val log = org.slf4j.LoggerFactory.getLogger(getClass)
+
+  // An archive keeps OpenIVM's own records, and their checksums, which later operations read.
+  private def archiveRecord(name: String): Boolean = name.startsWith("_openivm") || name.startsWith("._openivm")
+
+  /** Deletes Spark's checkpoint data, its offsets, commits, state store and metadata, from each archived checkpoint of
+    * the table `archived` was archived for, keeping the OpenIVM records later operations read there: the archive
+    * event, the `_openivm` definition and a DROP's retirement proof (#513). A moved checkpoint is evidence for
+    * cleanup, never one a writer starts or resumes from, so nothing reads that data again, while a rebuild of a stateful
+    * stream would otherwise keep a full copy of its state store for good. Each pass records what it deleted, by entry,
+    * in the archive's [[ArchivePrunedFile]]; archives an earlier build kept whole are pruned with the next one. The live
+    * checkpoint is never touched, and a failure leaves what remains for the table's next archive.
+    */
+  private[streaming] def pruneArchives(spark: SparkSession, target: StreamingTableTarget, archived: Path): Unit = {
+    val fs   = archived.getFileSystem(spark.sessionState.newHadoopConf())
+    val live = fs.makeQualified(new Path(target.checkpointLocation))
+    try
+      fs.listStatus(archived.getParent)
+        .iterator
+        .filter(s => s.isDirectory && s.getPath.getName.matches(s"$CheckpointDirectory-[0-9]+"))
+        .map(_.getPath)
+        .filter(dir => fs.makeQualified(dir) != live && fs.exists(new Path(dir, ArchiveEventFile)))
+        .foreach(pruneArchive(spark, fs, _))
+    catch {
+      case NonFatal(error) =>
+        log.warn(s"openivm streaming: could not prune archived checkpoints under ${archived.getParent}: $error")
+    }
+  }
+
+  private def pruneArchive(spark: SparkSession, fs: FileSystem, dir: Path): Unit = {
+    val data = fs.listStatus(dir).filterNot(status => archiveRecord(status.getPath.getName)).sortBy(_.getPath.getName)
+    if (data.nonEmpty) {
+      val pass = Mapper.createObjectNode()
+      pass.put("prunedAt", System.currentTimeMillis())
+      val removed = pass.putArray("removed")
+      var files   = 0L
+      var bytes   = 0L
+      data.foreach { status =>
+        val summary = fs.getContentSummary(status.getPath)
+        if (!fs.delete(status.getPath, true) && fs.exists(status.getPath))
+          throw new java.io.IOException(s"Could not delete '${status.getPath}' from an archived checkpoint")
+        removed
+          .addObject()
+          .put("name", status.getPath.getName)
+          .put("files", summary.getFileCount)
+          .put("bytes", summary.getLength)
+        files += summary.getFileCount
+        bytes += summary.getLength
+      }
+      pass.put("files", files).put("bytes", bytes)
+      val record = new Path(dir, ArchivePrunedFile)
+      val root =
+        if (fs.exists(record)) Mapper.readTree(readText(fs, record)).asInstanceOf[ObjectNode]
+        else Mapper.createObjectNode().put("format", "openivm-streaming-checkpoint-archive-pruned").put("version", 1)
+      Option(root.get("passes"))
+        .collect { case a: com.fasterxml.jackson.databind.node.ArrayNode => a }
+        .getOrElse(root.putArray("passes"))
+        .add(pass)
+      val text = Mapper.writerWithDefaultPrettyPrinter().writeValueAsBytes(root)
+      if (fs.exists(record)) writeReplacingAtomically(spark, record, text) else writeNewAtomically(fs, record, text)
+      log.info(s"openivm streaming: pruned archived checkpoint $dir files=$files bytes=$bytes")
     }
   }
 
@@ -2172,6 +2248,8 @@ object StreamingTableMetadata {
     manifest.sourcePaths.sorted.foreach(path => paths.add(path))
     manifest.inputScopeDigest.foreach(digest => definition.put("inputScopeDigest", digest))
     manifest.inputReadScopeDigest.foreach(digest => definition.put("inputReadScopeDigest", digest))
+    manifest.inputScopePortableDigest.foreach(digest => definition.put("inputScopePortableDigest", digest))
+    manifest.inputReadScopePortableDigest.foreach(digest => definition.put("inputReadScopePortableDigest", digest))
     manifest.readSignature.foreach(signature => definition.set[JsonNode]("readSignature", Mapper.readTree(signature)))
     if (manifest.lookupVersions.nonEmpty) {
       val versions = definition.putObject("lookupVersions")
@@ -2255,7 +2333,9 @@ object StreamingTableMetadata {
         lookupVersions,
         inputScopeDigest,
         Option(definition.get("readSignature")).filter(_.isObject).map(_.toString),
-        scopeDigest("inputReadScopeDigest")
+        scopeDigest("inputReadScopeDigest"),
+        scopeDigest("inputScopePortableDigest"),
+        scopeDigest("inputReadScopePortableDigest")
       )
     } catch {
       case error: org.apache.spark.sql.AnalysisException => throw error

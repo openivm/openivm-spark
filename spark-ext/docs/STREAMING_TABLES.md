@@ -81,6 +81,18 @@ to keep, even when restoring a backup taken before the checkpoint changed.
 Vacuuming already retained files cannot bring back a skipped update. Retain
 the RocksDB state, the checkpoint and any not-yet-consumed Delta history.
 
+The checkpoint pins that scope wherever the driver keeps its OpenIVM state, so
+a driver with another `spark.openivm.statePath` or state-sync destination
+resumes the stream from the state it restored. A stream an earlier build
+created pinned where its driver kept that state: the first driver to resume it
+from there records the scope's location-free digest in the checkpoint, after
+which any driver resumes it. Until then, another driver refuses its CREATE with
+`STREAMING_TABLE_SUBSCRIPTION_CHANGE_REFUSED` and changes nothing. Without
+`spark.openivm.stateSync.uri`, the retained rows live only on the driver that
+kept them, so another driver refuses with `STREAMING_TABLE_STATE_LOST`: set the
+URI and resume the stream from the driver that kept them, or drop and create
+the stream again, which replays its sources.
+
 [Read-neutral table properties](MATERIALIZED_VIEWS.md#relation-local-delta-inputs),
 such as `delta.deletedFileRetentionDuration`, `delta.autoOptimize.optimizeWrite`,
 `delta.targetFileSize` and Fabric's `delta.targetFileSize.adaptive`, do not stop
@@ -397,6 +409,17 @@ Its `_openivm-archive-event.json` records the lifecycle action, operation ID,
 root target, old target identity, and—when a semantic change caused a rebuild—a
 redacted field-level definition diff. OpenIVM fails closed before deleting a
 checkpoint when the archive setting is absent or the move cannot complete.
+
+Once the move is verified, OpenIVM deletes Spark's checkpoint data from the
+archive: its offsets, commits, state store and metadata. It keeps only its own
+records, which later operations read: the archive event, the `_openivm`
+definition and a DROP's retirement proof. No operation starts or resumes a
+writer from an archived checkpoint, so a rebuild of a stateful stream no longer
+keeps a full copy of its state store. Each pass records the entries it deleted,
+with their file counts and bytes, in the archive's
+`_openivm-archive-pruned-v1.json`. Archives that an earlier build kept whole are
+pruned at the table's next DROP or rebuild. The live checkpoint is never
+touched, and a pass that fails leaves what remains for the next one.
 Before stopping writers, it checks the normalized archive root against the
 root table and every streaming and materialized target in the cascade. Keep
 the archive and managed data directories disjoint and on the same filesystem
@@ -502,9 +525,10 @@ time and added files. After Delta log cleanup removes it, the target's
 retained transaction must still carry the recorded time, and the target must
 still hold every recorded file with its recorded size.
 
-Every resume must prove the range of the epoch it reconciles, and nothing
-certifies an unproven pairing. Resume refuses, and leaves the checkpoint and
-target unchanged, when:
+Every resume must prove the range of the epoch it reconciles. Only the
+operator's attestation, described below, certifies an epoch that predates
+these proofs. Resume refuses, and leaves the checkpoint and target unchanged,
+when:
 
 - the epoch's commit predates these proofs and the checkpoint has no receipt;
 - Delta log cleanup removed the commit before the checkpoint held its receipt;
@@ -522,12 +546,53 @@ stream applies the same check around each batch it writes. If resume or a
 running stream reports `cannot prove target continuity`, recover as described in
 [Restoring a streaming table's target](#restoring-a-streaming-tables-target).
 
-On upgrade, even a matching pair cannot resume if the latest sink epoch
-predates range proofs and has no receipt. There is no opt-in to adopt it.
-If the sources still contain **all** required input and the target is still
-owned and intact, you can rebuild under a new retention policy without an
-explicit `DROP`. For example, if `t` previously inherited a short session
-default, make the new retention explicit in its declaration:
+On upgrade, even a matching pair cannot resume on its own if the latest sink
+epoch predates range proofs and has no receipt: nothing in the pair proves
+that the target and checkpoint come from one recovery point. If they do, as
+when a stream has only ever run in place and you are upgrading from a release
+before range proofs, attest it by setting
+`spark.openivm.streaming.resume.adoptLegacyCheckpoints=true` for the first
+run after the upgrade. The refusal names this setting. Resume then adopts the
+epoch once, only if every other check passes:
+
+- the target's writer transaction is that epoch, and the checkpoint has
+  committed that batch, or planned it and has yet to commit it after the
+  sink wrote it;
+- Spark planned that batch no later than the Delta commit that wrote it, and
+  planned any later batch no earlier;
+- every state store in the checkpoint holds the version the next batch loads;
+- the writer commit, if Delta still retains it, carries no OpenIVM tag;
+- every commit after the writer commit is row-neutral. Once Delta log
+  cleanup has removed the writer commit, every retained commit must be.
+
+Adoption records an adopted receipt under
+`_openivm-checkpoint/openivm-sink/<epoch>` with the writer transaction's time,
+the range and the target version it checked, and logs a WARN. Later resumes
+prove the epoch from that receipt and need no setting, and the next batch is
+proved normally. The setting changes nothing for an epoch that is already
+proved, so you can remove it once every stream has run, or keep it. If Delta
+log cleanup later removes the history after an adopted receipt's version
+before the stream writes again, resume refuses and names the setting. Set it
+again to adopt the epoch from the retained history.
+
+The same setting adopts a streaming table that has no dependency witness
+(`_openivm-streaming-children-v1` in its directory), because a release before
+witnesses created it or state synchronization was off at the time. A child
+registering with such a source refuses with `missing generation witness` and
+names the setting. Under it, the table adopts its own generation when it
+registers again, and so does a child's source that has not run yet. Its
+witness then starts empty, and each child records itself as it registers
+again. Run every stream once with the setting, sources before their readers,
+before you drop or rebuild a source: until then, its witness does not list the
+readers that have not run.
+
+Attestation is a promise the checks cannot replace. A pair whose checkpoint
+is older than its target, with the same epoch, can pass every check. Never set
+the setting after restoring a target or checkpoint separately. Without
+attestation, if the sources still contain **all** required input and the
+target is still owned and intact, you can rebuild under a new retention
+policy without an explicit `DROP`. For example, if `t` previously inherited a
+short session default, make the new retention explicit in its declaration:
 
 ```sql
 CREATE STREAMING TABLE t
@@ -571,7 +636,7 @@ Spark discards the replay or Delta skips the duplicate epoch. This exception
 does not reconstruct the missing start or write an idle receipt. An unwritten
 batch, missing end position or stateful replay still requires the original proof.
 Neither receipt replaces the range proof or target continuity check above: an
-epoch whose commit has no range proof is still refused.
+epoch whose commit has no range proof is still refused unless it is adopted.
 
 A source edit that cannot change what the stream writes does not change the
 definition. OpenIVM records a read signature beside the definition: a digest of
@@ -614,8 +679,9 @@ The checkpoint is bound to the persisted semantic definition. A changed query,
 source identity, source semantic option, watermark, output mode, partitioning,
 or target property fails without stopping or mutating the existing table by
 default. Explicit `OPTIONS ('onQueryChange' = 'rebuild')` opts into destructive
-replacement of the extension-owned target. The previous checkpoint remains in
-the archive for diagnosis and audit.
+replacement of the extension-owned target. The previous checkpoint's OpenIVM
+records remain in the archive for diagnosis and audit; its Spark data is
+deleted once the move is verified.
 
 Operational source options are not part of the semantic definition: the rate
 limits `maxFilesPerTrigger` / `maxBytesPerTrigger` and, **without an explicit
