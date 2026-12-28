@@ -49,6 +49,11 @@ private[commands] object LostViewState {
     */
   def leftover(spark: SparkSession, name: TableIdentifier): Option[Leftover] =
     if (StreamingDependencyWitness.configured(spark) || MvCatalog.lookupReadOnly(spark, name).nonEmpty) None
+    else unregistered(spark, name)
+
+  /** The caller established that the view has no registration. */
+  def unregistered(spark: SparkSession, name: TableIdentifier): Option[Leftover] =
+    if (StreamingDependencyWitness.configured(spark)) None
     else
       Try(find(spark, name)).toOption.flatten.flatMap { case (found, readers) =>
         val registered = MvCatalog.listReadOnly(spark)
