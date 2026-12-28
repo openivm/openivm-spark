@@ -760,6 +760,17 @@ private[commands] object DeltaInputs extends Logging {
         Option(cause.getMessage).exists(_.contains("[TABLE_OR_VIEW_NOT_FOUND]"))
       }
 
+  /** Resolves the options CREATE gives the inputs that the written options leave unannotated, before OR REPLACE
+    * releases what an earlier driver left of the view.
+    */
+  def requireListedInputs(spark: SparkSession, create: CreateMaterializedViewCommand): Unit =
+    if (create.sourceOptions.nonEmpty && FeatureGate.deltaInputsSkipChangeCommitsDatabases(spark).nonEmpty) {
+      val text  = create.originalQueryText
+      val query = StatementSnapshots.analyzed(spark, PublicOutputNames.plan(spark, text).fold(text)(_.physicalSql))
+      resolve(spark, query, create.sourceOptions, occurrences(query).map(_._1).distinct, Some(create.name))
+      ()
+    }
+
   def expanded(analyzed: LogicalPlan): LogicalPlan =
     analyzed.transformDownWithSubqueries {
       case v: View if !MvProjectionSource.isProjection(v) => v.child
