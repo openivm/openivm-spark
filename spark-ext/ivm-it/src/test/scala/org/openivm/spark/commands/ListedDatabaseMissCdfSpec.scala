@@ -3,7 +3,7 @@ package org.openivm.spark.commands
 import com.fasterxml.jackson.databind.ObjectMapper
 import org.apache.spark.SparkContext
 import org.apache.spark.sql.catalyst.TableIdentifier
-import org.openivm.spark.common.{DeltaSourcePolicy, FeatureGate, LakehouseRoots, MvCatalog}
+import org.openivm.spark.common.{DeltaSourcePolicy, DeltaTableVersion, FeatureGate, LakehouseRoots, MvCatalog}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 import scala.jdk.CollectionConverters._
@@ -128,6 +128,38 @@ class ListedDatabaseMissCdfSpec extends IvmParitySpecBase("listed-database-miss"
     }
     FabricLakehouseCatalog.missed(spark, "lmc_blink") should be > 0L
     skips("lmc_bmarts.lmc_bview") shouldBe Seq(true)
+  }
+
+  it("refuses to replace a leftover before release when an unannotated input's listed database is missing") {
+    lakehouseTable("lmc_rfeed", "lmc_revents")
+    lakehouseTable("lmc_rother", "lmc_rlookup")
+    FabricLakehouseCatalog.schema(spark, "lmc_rmarts", Some(s"$house/Tables"))
+    val view = "lmc_rmarts.lmc_rview"
+    val base = "SELECT id, v FROM lmc_rfeed.lmc_revents"
+    val name = TableIdentifier("lmc_rview", Some("lmc_rmarts"))
+    onOneLake(sql(s"CREATE MATERIALIZED VIEW $view AS $base"))
+    sql("INSERT INTO lmc_rfeed.lmc_revents VALUES (3, 30)")
+    onOneLake(refreshMv(view))
+    val location = mvDataLocation(view)
+    val before   = DeltaTableVersion.requireSnapshot(spark, location)
+    MvCatalog.remove(spark, name)
+    onOneLake(LostViewState.leftover(spark, name)).map(left => (left.tableId, left.refreshed)) shouldBe
+      Some((before.metadata.id, true))
+    spark.conf.set(Listed, "lmc_rfeed")
+    FabricLakehouseCatalog.miss(spark, "lmc_rfeed", Long.MaxValue)
+    try {
+      val replacement = s"$base UNION ALL SELECT id, v FROM lmc_rother.lmc_rlookup " +
+        "WITH ('changeFeedMode'='cdf','skipChangeCommits'='false')"
+      onOneLake {
+        intercept[ListedDatabaseUnresolvedException](sql(s"CREATE OR REPLACE MATERIALIZED VIEW $view AS $replacement"))
+      }
+    } finally {
+      FabricLakehouseCatalog.miss(spark, "lmc_rfeed", 0)
+      spark.conf.unset(Listed)
+    }
+    val after = DeltaTableVersion.requireSnapshot(spark, location)
+    (after.metadata.id, after.version) shouldBe ((before.metadata.id, before.version))
+    assertMvCorrect(view, base)
   }
 
   it("keeps the usual path, unrefused, for a definition relation-local inputs cannot serve") {
