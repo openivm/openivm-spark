@@ -6,7 +6,7 @@ import java.util.Locale
 import org.apache.spark.sql.{DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, InSubquery, NamedExpression, Not}
 import org.apache.spark.sql.catalyst.plans.logical.{Filter, LogicalPlan, Project}
-import org.apache.spark.sql.functions.col
+import org.apache.spark.sql.functions.{col, lit}
 import org.openivm.spark.common.RefreshTypeCode
 
 private[commands] object NullableTupleAnti {
@@ -113,14 +113,36 @@ private[commands] object NullableTupleAnti {
                 col(quote(k)).as(name)
               }: _*)
               val targetKeys = affected.select(owners.map { case (k, name) => col(quote(k)).as(name) }: _*)
-              val prior =
-                UnionRepairKeys.restrict(StatementClockProjection.previousRows(input.spark, input.meta), targetKeys)
+              val stored     = StatementClockProjection.previousRows(input.spark, input.meta)
+              val prior      = UnionRepairKeys.restrict(stored, targetKeys)
               WindowRankOne.withStagedChanges(fresh) { rows =>
-                val changed = WindowActiveKeys.changedKeys(rows, prior, owners.map(_._2)).persist()
+                val sign = DistinctPresence.SignColumn
+                val net = NetProjection
+                  .consolidated(
+                    rows.withColumn(sign, lit(1L)).unionByName(prior.withColumn(sign, lit(-1L)))
+                  )
+                  .persist()
                 try {
-                  if (!changed.isEmpty)
-                    WindowActiveKeys.replaceKeys(input.target, changed, UnionRepairKeys.restrict(rows, changed))
-                } finally changed.unpersist()
+                  if (!net.isEmpty) {
+                    val names   = owners.map(_._2)
+                    val changed = net.select(names.map(n => col(quote(n))): _*).distinct()
+                    val predicate = input.keyPredicate(changed).getOrElse {
+                      // Keep driver metadata bounded even for wide or non-literal owner keys.
+                      val bucket = s"pmod(xxhash64(${names.map(quote).mkString(",")}), 256)"
+                      val values = changed.selectExpr(bucket).distinct().collect().map(_.getLong(0))
+                      s"$bucket IN (${values.mkString(",")})"
+                    }
+                    val kept = UnionRepairKeys.restrict(stored.where(predicate), changed, exclude = true)
+                    val next = kept.unionByName(UnionRepairKeys.restrict(rows, changed))
+                    CompactCdfWrite.publishWindowImages(
+                      next,
+                      NetProjection.images(net),
+                      input.meta,
+                      input.meta.lastVersion,
+                      predicate
+                    )
+                  }
+                } finally net.unpersist()
               }
             }
           }

@@ -570,6 +570,23 @@ class AntiJoinStrictCdfSpec extends AntiJoinStrictScenarios with CdfMode {
         assertMvCorrect(view, query)
       }
     }
+    val before = mvDataVersion(view)
+    sql("UPDATE sas_wild_r SET j=4 WHERE w=2")
+    incremental should contain(refresh(view))
+    assertMvCorrect(view, query)
+    val changes = spark.read
+      .format("delta")
+      .option("readChangeFeed", "true")
+      .option("startingVersion", before + 1L)
+      .option("endingVersion", mvDataVersion(view))
+      .load(mvDataLocation(view))
+      .selectExpr("owner", "p", "_change_type")
+    val expected = spark.sql(
+      """SELECT * FROM VALUES ('a','same-owner-other','delete'),(CAST(NULL AS STRING),'null-left','insert')
+        |AS cd(owner,p,_change_type)""".stripMargin
+    )
+    changes.exceptAll(expected).count() shouldBe 0L
+    expected.exceptAll(changes).count() shouldBe 0L
   }
 
   it("repairs nullable NOT IN tuples by coordinate without losing duplicate left rows") {

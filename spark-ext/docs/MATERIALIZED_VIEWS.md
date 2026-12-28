@@ -2406,6 +2406,8 @@ pair has the same supported exact type, and the view outputs at least one
 compared column. A right tuple blocks a left tuple unless some coordinate is
 known to differ. A right-side change revisits the left keys compatible with
 either change image; deleting the last blocker restores all left copies.
+The target change feed contains only the projected copies gained or lost.
+Unchanged rows sharing a projected key do not produce change images.
 Other nullable tuple shapes remain refused ([#423](https://github.com/openivm/openivm-spark/issues/423)).
 
 A `DISTINCT` that the query reads below its output, such as
