@@ -47,6 +47,14 @@ that segment's ending schema, projects the required columns and combines
 the changes in version order. This does not relax the view's schema check,
 the source-history checks or the guards on relation-local subscriptions.
 
+An unchanged `CREATE MATERIALIZED VIEW IF NOT EXISTS` can skip source
+discovery and refresh locks when the same registration is still attached,
+its statement, key, policy, recorded SQL settings and resolved input and
+output contracts match, and no replacement or publication retry is pending.
+Older registrations without recorded settings take the full path. Delta input
+subscriptions and scope approvals still take the full validation path.
+REFRESH remains responsible for input changes.
+
 ## Per-view refresh policy
 
 A refresh policy applies to one materialized view, not to its sources or its
@@ -198,6 +206,18 @@ otherwise, as rows it cannot prove. After `SET REFRESH POLICY AUTO` and that
 rebuild, `SET REFRESH POLICY` restores its earlier policy (see
 [Policy switches of a subscription](#policy-switches-of-a-subscription)), and
 `DROP` and `CREATE` keeps its policy.
+
+For a grouped view that outputs every grouping key, the proof allows for
+Spark adding the same values in different orders in a direct `DOUBLE`-valued
+`SUM` or `AVG` (without `DISTINCT` or `FILTER`). For `n` non-null inputs
+with sum of magnitudes `S`, two sums can differ by up to `2 * g(n - 1) * S`,
+where `g(k) = k * u / (1 - k * u)` and `u = 2^-53`. For averages the bound
+is divided by `n` and includes rounding of both divisions. A change inside
+that bound is indistinguishable from rounding unless another output, such
+as `COUNT`, changes. Keys, row multiplicities, other outputs and hidden
+group counts still have to match exactly. When positive and negative inputs
+nearly cancel, a small change to the total alone can fall inside the bound
+even if it is large relative to the result.
 
 A view stores each numeric column that `ROW_NUMBER`, `RANK`, `DENSE_RANK` or
 `NTILE` feeds at the type Spark gives the definition's expression, although
@@ -460,12 +480,14 @@ commit since the view's cursor. A `RESTORE` of an input, or a change to its
 [read-neutral](#relation-local-delta-inputs) properties, is applied like any
 other commit, as the `INNER JOIN` and `FULL OUTER JOIN` refreshes apply it, when
 it keeps the input's identity, the schema of the columns the view reads, its
-partitioning, its protocol and its other `delta.*` properties. Any other
-metadata or protocol change, such as a `RESTORE` that turns deletion vectors
-back on, is refused before a cursor or row changes, with `INCREMENTAL STRICT
-refuses a full refresh of <view>: unverified_input_history (...)` and
-`incremental_strict_rejected`. `ALTER MATERIALIZED VIEW ... SET REFRESH POLICY
-AUTO` lets the next refresh apply it; set `INCREMENTAL STRICT` again afterwards.
+partitioning, how its protocol reads rows and its other `delta.*` properties
+apart from `CHECK` constraints. Any other
+metadata or protocol change, such as a `RESTORE` that undoes a `delta.*`
+property no classifier knows, is refused before a cursor or row changes, with
+`INCREMENTAL STRICT refuses a full refresh of <view>: unverified_input_history
+(...)` and `incremental_strict_rejected`. `ALTER MATERIALIZED VIEW ... SET
+REFRESH POLICY AUTO` lets the next refresh apply it; set `INCREMENTAL STRICT`
+again afterwards.
 
 A filter that tests a `DISTINCT` lookup a `LEFT JOIN` compares on more than one
 column, as in `LEFT JOIN (SELECT DISTINCT k, k2 FROM codes) c ON f.k = c.k AND
@@ -647,7 +669,9 @@ where they can differ between tied rows. Aggregates over the whole partition
 or a `RANGE` frame, and the `RANK` family, give rows with the same partition
 and order values the same value, so `MAX(t) OVER (PARTITION BY id)` beside
 `ROW_NUMBER() OVER (PARTITION BY id ORDER BY t DESC, struct(*))` needs nothing
-more. A `ROW_NUMBER`, `LAG` or `LEAD` with another `OVER` clause can number or
+more. This also holds when Spark projects `struct(*)` below a sibling
+window and a field appears in the output only through an expression such
+as `COALESCE(f.x, c.x)` over a left join. A `ROW_NUMBER`, `LAG` or `LEAD` with another `OVER` clause can number or
 offset identical rows either way: compute it in a subquery, then append it to
 the outer window's `ORDER BY`.
 
@@ -1327,14 +1351,18 @@ checkpoint and statistics settings (`delta.checkpointInterval`,
 `delta.checkpoint.writeStatsAsJson`, `delta.checkpoint.writeStatsAsStruct`,
 `delta.dataSkippingNumIndexedCols`, `delta.dataSkippingStatsColumns`,
 `delta.dataSkippingStringPrefixLength`), `delta.autoOptimize`,
-`delta.autoOptimize.autoCompact`, `delta.autoOptimize.optimizeWrite`, and the
+`delta.autoOptimize.autoCompact`, `delta.autoOptimize.optimizeWrite`, the
 file-size and layout settings `delta.targetFileSize`,
 `delta.tuneFileSizesForRewrites`, Fabric's `delta.targetFileSize.adaptive` and
-`delta.parquet.vorder.enabled`. A subscription stays incremental across them,
-whether they change alone or in a `dataChange=false` `OPTIMIZE`. Any other
-`delta.*` change, such as column mapping, and any change to
-a column the view reads, to partitioning or to the protocol stops the refresh
-before it writes. A whole-table replacement may change all but the columns the
+`delta.parquet.vorder.enabled`, and `delta.enableDeletionVectors`, which
+decides only whether later deletes and updates write deletion vectors. A
+subscription stays incremental across them, whether they change alone or in a
+`dataChange=false` `OPTIMIZE`. So does a `CHECK` constraint, which binds only
+the rows later writes add, with the protocol upgrade that adds support for it or
+for column defaults. Any other `delta.*` change, such as column mapping, and any
+change to a column the view reads, to partitioning or to the rest of the
+protocol stops the refresh before it writes. A whole-table replacement may
+change all but the columns the
 view reads (see above). Column comments, and columns the view does not read,
 are not part of this contract. The error names the view, the input, the version and
 each change, and leaves the view and its cursors as they were. To read the new
@@ -1884,6 +1912,11 @@ exists, and `CREATE ... IF NOT EXISTS` succeeds. DROP deletes the witness, and
 a witness from an earlier generation of the name is never accepted. A
 relation-local `cdf` or `log` subscription cannot be recomputed this way and
 keeps failing its refresh; drop and recreate it.
+
+After the initial load, `CREATE` reads the committed Delta table ID before
+publishing the view. For connection or socket timeouts and service-busy
+responses such as HTTP 503, it retries only that read, not the load, after
+0.5, 1 and 1.5 seconds. A missing or unreadable ID still prevents publication.
 
 A managed lakehouse such as Fabric registers every table folder that holds a
 `_delta_log`. A CREATE cancelled before its initial load's first Delta commit
@@ -2672,8 +2705,49 @@ doesn't, as Delta's reader encodes them. Only a commit with an encoding over
 commit: one within the default's margin, or one whose changed rows fill a few
 containers, which the estimate can overstate several times over.
 
+A `RESTORE` can re-add a file under a vector that marks other rows than the one
+it removes. Delta's reader then passes both differences inline: the rows only
+the new vector marks and those only the old one marks. So for a restore, or for
+any commit that re-adds a file under a vector no larger than its old one, the
+check counts each difference as up to every row of its own vector, rather than
+as the difference of the two counts.
+
 Delta 3.2 passes such vectors without that limit, so on it no read replays a
 commit and `spark.openivm.cdf.inlineDeletionVectorBytes` has no effect.
+
+## Exact text comparisons in refresh scans
+
+Spark pushes a comparison's text literal into a Parquet scan through a Java
+string, which replaces bytes that aren't valid UTF-8 with U+FFFD. Delta records
+a file's lowest and highest text values the same way, so its data skipping can
+drop a file that holds rows a valid non-ASCII value matches (#562).
+
+In the plans OpenIVM runs itself (refreshes, maintenance and compiled
+programs), a comparison, `IN` list or prefix test of a text column is evaluated
+on the column's bytes instead, which neither Parquet nor Delta pushes into the
+scan, when:
+
+- its text isn't valid UTF-8; or
+- its text isn't ASCII and the scanned Delta version's statistics for the
+  column hold U+FFFD, which a table version is checked for once per column.
+
+Text that OpenIVM collects from rows to build such a comparison, such as the
+slices of a ranked read, is taken as its bytes, and a folded text constant that
+isn't valid UTF-8 keeps its cast. The opt-in active-keys rewrite leaves a
+non-ASCII key to its join. Delta's change feed decodes text the same way, so a
+change batch that a clocked view or a ranked read takes keys from is read again
+byte for byte when its decoded text holds U+FFFD; a batch without it is used as
+read.
+
+ASCII text and clean statistics keep their pruning. The rewrite runs only on
+the session clones OpenIVM uses for its own work: queries that users and dbt
+run in the same session are never changed.
+
+A WINDOW_PARTITION refresh that would replace partitions with `REPLACE WHERE`
+keeps its compiled program instead when the view's statistics could misplace
+one of its text keys, because Delta picks the files `REPLACE WHERE` replaces
+by those statistics. Set `spark.openivm.optimizer.textScanGuard.enabled=false`
+to push those comparisons into the scan as before.
 
 ## CDF window net-change detection
 
@@ -2805,6 +2879,37 @@ removes those relations from the catalog with the registration. It never
 removes a relation at the view's names that is not its own, such as another
 view or a backing table at another location: with state sync the DROP refuses
 and changes nothing, and without it the DROP keeps that relation.
+A view whose own Delta table was replaced outside OpenIVM, as `CREATE OR
+REPLACE TABLE` on its location does, holds a table that no `CREATE` wrote.
+`REFRESH`, a guarded `REFRESH` and `ALTER ... SET REFRESH POLICY` refuse it with
+`MATERIALIZED_VIEW_TARGET_UNPROVEN` and change nothing. For a view stored
+behind a backing table, the refusal names `DROP MATERIALIZED VIEW` and
+`CREATE`. While its public view still reads that backing table at the view's
+location, the DROP removes the table that replaced it with the view, whether
+the view was created with a database or without one, and `CREATE` rebuilds it.
+A view that is its own table keeps that table on DROP, because it may now be
+another model's, as a dbt `table` materialization leaves it: drop the table and
+remove its data before you `CREATE` the view again.
+
+An application that sets no `spark.openivm.stateSync.uri` keeps the state of a
+view outside every lakehouse only on its driver. A new driver finds such a
+view's relations and Delta table in the catalog, and none of its state. When
+OpenIVM created the view and refreshed it, `CREATE` (with or without
+`IF NOT EXISTS`), `REFRESH` in every form, `ALTER MATERIALIZED VIEW` and
+`VERIFY MATERIALIZED VIEW` refuse with `[OPENIVM_VIEW_STATE_LOST]` before they
+change anything, and `SHOW OPENIVM REFRESH ELIGIBILITY` declines with
+`state_lost`. The refusal names the remedy: `DROP MATERIALIZED VIEW` removes
+what OpenIVM left of the view, its relations and its Delta table's directory,
+also with `IF EXISTS`, and `CREATE` then creates it again from its inputs.
+`CREATE OR REPLACE MATERIALIZED VIEW` does both. Where views registered in this
+application read it, the refusal names them, and the DROP refuses until they
+are dropped first. Only relations OpenIVM provably created count: a Delta table
+with a CREATE's markers at the location a CREATE of that name stores it, behind
+a public view that reads exactly that table when the view has one, at a
+location no registration claims. A view that no refresh has committed to is
+what a first CREATE that stopped before it registered the view leaves; `CREATE
+... IF NOT EXISTS` adopts it as before. Set `spark.openivm.stateSync.uri` when
+applications start to keep the state of their views across drivers.
 
 A cascade of materialized views needs no streaming checkpoint archive.
 If it includes a streaming table, configure

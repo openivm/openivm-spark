@@ -719,11 +719,13 @@ private[commands] final class UniqueKeys(
           case alias: Alias if alias.child.deterministic => agreement(alias.child, fixed.pinned).map(alias.exprId -> _)
           case _                                         => None
         }.toMap)
-      case filter: Filter => determined(filter.child, start.map(_.exprId).toSet)
+      // A filter or a window passes its input's values on, so a column below it that `known` names stays known there,
+      // such as an input of the `struct(*)` that the windows of one SELECT share in their projection (#508).
+      case filter: Filter => determined(filter.child, known)
       case window: Window =>
         // A window column is fixed once the values its function is keyed by are (see TieOrder.keyedBy): it holds the
         // value its partition or its peers share.
-        val fixed                             = determined(window.child, start.map(_.exprId).toSet)
+        val fixed                             = determined(window.child, known)
         def all(es: Seq[Expression]): Boolean = es.forall(fixedBy(_, fixed))
         val partition                         = all(window.partitionSpec)
         val ordered                           = partition && all(window.orderSpec.map(_.child))
@@ -734,9 +736,8 @@ private[commands] final class UniqueKeys(
         })
       case join: Join => joined(join, start.map(_.exprId).toSet)
       // A key marker only states a key of its input, so it fixes what its input fixes.
-      case marker: Aggregate if marker.getTagValue(UniqueKeys.Marker).isDefined =>
-        determined(marker.child, start.map(_.exprId).toSet)
-      case _ => Fixed(Map.empty)
+      case marker: Aggregate if marker.getTagValue(UniqueKeys.Marker).isDefined => determined(marker.child, known)
+      case _                                                                    => Fixed(Map.empty)
     }
     val fixed = Fixed.of(start) ++ below
     // Rows that agree on a key of `plan` are one row, which holds the same value of every column.
