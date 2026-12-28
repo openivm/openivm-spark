@@ -457,6 +457,12 @@ object FeatureGate {
     */
   val WindowSinglePassReplaceEnabledKey: String = "spark.openivm.refresh.windowSinglePassReplace.enabled"
 
+  /** Replace only the changed partition tuples when the compiled program scopes a window by one key set per PARTITION
+    * BY column and every window of the view is partitioned by all of those columns. Default ON; flip OFF to replace
+    * every partition that shares any one column value with a change.
+    */
+  val WindowTupleSliceEnabledKey: String = "spark.openivm.refresh.windowTupleSlice.enabled"
+
   val GuardResolutionReuseEnabledKey: String = "spark.openivm.refresh.guardResolutionReuse.enabled"
 
   /** Reuse a materialized affected-partition key set plus the persisted signed
@@ -953,6 +959,12 @@ object FeatureGate {
 
   def windowSinglePassReplaceEnabled(spark: SparkSession): Boolean =
     windowSinglePassReplaceEnabled(spark.sparkContext.getConf)
+
+  def windowTupleSliceEnabled(spark: SparkSession): Boolean =
+    spark.conf
+      .getOption(WindowTupleSliceEnabledKey)
+      .map(_.toBoolean)
+      .getOrElse(boolConf(spark.sparkContext.getConf, WindowTupleSliceEnabledKey, default = true))
 
   def guardResolutionReuseEnabled(spark: SparkSession): Boolean =
     spark.conf.get(GuardResolutionReuseEnabledKey, "true").toBoolean

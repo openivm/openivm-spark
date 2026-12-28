@@ -16178,6 +16178,10 @@ case class RefreshMaterializedViewCommand(
                     allowFullSnapshot = !propagation.requiresDmlInterception
                   )
                 else None
+              windowSinglePassPlan.foreach {
+                case write: WindowSinglePassWrite => write.tempView.foreach(sourceSnapshotTempViews += _)
+                case _                            => ()
+              }
               lazy val refinedWindowAffectedSql: Option[String] =
                 windowCascadeMergeShape.filter(_ => preparedSourceAdvance.isEmpty).flatMap { shape =>
                   profile.timeStep("generate_refresh_sql.affected_join_prune") {
@@ -16897,6 +16901,25 @@ case class RefreshMaterializedViewCommand(
                 if (propagation.requiresDmlInterception) executeSqlAt(s"CACHE TABLE ${quoteCol(input.deltaName)}", idx)
               }
 
+              // A composite window's per-column deletes and the insert after them replace every partition sharing one value
+              // with a change. One replacement of the changed tuples' partitions stands in for them when the view proves it.
+              def writeTupleSlice(idx: Int, deletes: Seq[String], detail: String): Boolean =
+                deletes.size > 1 && FeatureGate.windowTupleSliceEnabled(spark) && {
+                  val plan = windowTupleSlice(spark, meta, mergeTargetId, deletes).map {
+                    case WindowTuplesUnchanged => None
+                    case WindowTupleKeys(keys, lists) =>
+                      Some(windowTupleMerge(spark, meta, mergeTargetId, keys, lists, viewDeltaPath))
+                  }
+                  plan.foreach {
+                    case None => profile.appendStep("window_tuple_slice", s"$detail;rows=none", 0L)
+                    case Some(write) =>
+                      write.tempView.foreach(sourceSnapshotTempViews += _)
+                      profile.appendStep("window_tuple_slice", s"$detail;by=${write.tuples.getOrElse("")}", 0L)
+                      withPlanTimeBroadcastDisabled(executeCdfWindowWrite(write.directSql, idx))
+                  }
+                  plan.isDefined
+                }
+
               def publishCdfWinners(input: WindowAppendCandidates, target: String, idx: Int)(onTie: => Unit): Unit = {
                 val flag    = quoteCol(input.storedFlag)
                 val changed = quoteCol(input.changedName)
@@ -17346,7 +17369,12 @@ case class RefreshMaterializedViewCommand(
                       // so the insert must not read the view's live table; Delta refuses it, before writing, when a
                       // stored row matches two delete markers. The statements then run apart, as before.
                       val dataPath = deltaDataPath(spark.sessionState.newHadoopConf(), meta.location)
-                      val fused = deferredCdfAppendDeletes.toSeq match {
+                      val sliced = writeTupleSlice(
+                        idx,
+                        deferredCdfAppendDeletes.sortBy(_._1).map(_._2).toSeq,
+                        "write=append_fallback"
+                      )
+                      val fused = !sliced && (deferredCdfAppendDeletes.toSeq match {
                         case Seq((_, delete)) if Try(spark.sessionState.sqlParser.parsePlan(sql)).toOption.exists {
                               case write: InsertIntoStatement =>
                                 !readsLiveDeltaPath(spark.sessionState.executePlan(write.query).analyzed, dataPath)
@@ -17367,13 +17395,13 @@ case class RefreshMaterializedViewCommand(
                             }
                           }
                         case _ => false
-                      }
+                      })
                       profile.appendStep(
                         "window_cdf_append_fallback",
-                        s"reason=$reason;commits=${if (fused) 1 else 2}",
+                        s"reason=$reason;commits=${if (sliced || fused) 1 else 2}",
                         0L
                       )
-                      if (!fused) {
+                      if (!sliced && !fused) {
                         deferredCdfAppendDeletes.sortBy(_._1).foreach { case (deleteIdx, deleteSql) =>
                           withPlanTimeBroadcastDisabled {
                             executeSqlAt(deleteSql, deleteIdx, sourceIndex = Some(deleteIdx))
@@ -17672,6 +17700,7 @@ case class RefreshMaterializedViewCommand(
                       case WindowSinglePassNoAffectedPartitions =>
                         logSkippedStmt(idx, "window_replace_empty_skipped")
                       case plan: WindowSinglePassWrite if useCascadeFirstWindowPlan =>
+                        plan.tuples.foreach(by => profile.appendStep("window_tuple_slice", s"write=cascade;by=$by", 0L))
                         deferredWindowTargetSql = Some(idx -> plan.cascadeSql)
                         logInfo(
                           s"[openivm-mv] refresh view='${sqlIdent(name)}' " +
@@ -17681,6 +17710,7 @@ case class RefreshMaterializedViewCommand(
                       case _: WindowSinglePassWrite if tryWindowSlice(idx)      => ()
                       case plan: WindowSinglePassWrite =>
                         RefreshPerf.emit(refreshId, viewLabel, "fast_path", "outcome='window_single_pass_replace'")
+                        plan.tuples.foreach(by => profile.appendStep("window_tuple_slice", s"write=direct;by=$by", 0L))
                         logInfo(
                           s"[openivm-mv] refresh view='${sqlIdent(name)}' " +
                             "outcome='window_single_pass_replace'"
@@ -18881,9 +18911,21 @@ case class RefreshMaterializedViewCommand(
       appendPartitions: Option[Int]
   )
 
-  private final class WindowSinglePassWrite(val directSql: String, cascade: => String) extends WindowSinglePassPlan {
+  private final class WindowSinglePassWrite(
+      val directSql: String,
+      cascade: => String,
+      val tuples: Option[String] = None,
+      val tempView: Option[String] = None
+  ) extends WindowSinglePassPlan {
     lazy val cascadeSql: String = cascade
   }
+
+  /** A composite window's changed partition tuples, in `keys`, with each column's key list where it fits, for Delta
+    * to skip files by; or no changed tuple.
+    */
+  private sealed trait WindowTupleSlice
+  private case object WindowTuplesUnchanged                                            extends WindowTupleSlice
+  private case class WindowTupleKeys(keys: DataFrame, lists: Seq[WindowReplaceKeySet]) extends WindowTupleSlice
 
   /** `singleKey` is false when the ON clause has more than the parsed comparison, so the
     * delete scopes by a composite key that the single-column rewrites cannot reproduce.
@@ -19133,10 +19175,186 @@ case class RefreshMaterializedViewCommand(
     val deleteSqls = rewrittenStatements.take(insertIdx).filter(isWindowPartitionDeleteSql(_, targetId))
     if (deleteSqls.isEmpty) return None
 
+    // The native program scopes a window partitioned by several columns by one delete a column, and
+    // their union covers every row sharing any one value with a change. The changed tuples alone are
+    // the partitions it changes, so replace those whenever the view proves it.
+    if (deleteSqls.size > 1 && FeatureGate.windowTupleSliceEnabled(spark))
+      windowTupleSlice(spark, meta, targetId, deleteSqls) match {
+        case Some(WindowTuplesUnchanged) => return Some(WindowSinglePassNoAffectedPartitions)
+        case Some(WindowTupleKeys(keys, lists)) =>
+          return Some(windowTupleMerge(spark, meta, targetId, keys, lists, viewDeltaPath))
+        case None => ()
+      }
+
     val keySets = deleteSqls.flatMap(collectWindowReplaceKeySet(spark, _))
     if (keySets.size != deleteSqls.size || keySets.isEmpty) return None
     buildWindowSinglePassPlanFromKeySets(spark, meta, targetId, keySets, viewDeltaPath)
   }
+
+  /** The partition tuples a change reaches, when `deleteSqls`, one delete a column, scope a view whose only window is
+    * partitioned by all their columns: the view reads one relation through projections, filters and that window, each
+    * delete's column holds one of the window's partition expressions, and each delete reads that expression from the
+    * same changed rows. Each changed row's tuple is then its partition's, and those partitions are all it changes.
+    */
+  private def windowTupleSlice(
+      spark: SparkSession,
+      meta: MvMetadata,
+      targetId: TableIdentifier,
+      deleteSqls: Seq[String]
+  ): Option[WindowTupleSlice] = Try {
+    import org.apache.spark.sql.catalyst.analysis.UnresolvedAlias
+    if (spark.sessionState.conf.caseSensitiveAnalysis) return None
+    val partitions = windowPartitionColumns(spark, meta).getOrElse(return None)
+    val deletes    = deleteSqls.map(parseWindowDeleteMerge(_).filter(_.singleKey).getOrElse(return None))
+    val columns    = deletes.map(d => stripSqlIdent(d.targetCol))
+    val lower      = columns.map(_.toLowerCase(java.util.Locale.ROOT))
+    if (lower.distinct.size != lower.size || !lower.forall(partitions.contains)) return None
+    val parts = deletes.map { d =>
+      val raw = rawWindowAffectedKeySql(d.subquery).getOrElse(return None)
+      spark.sessionState.sqlParser.parsePlan(raw) match {
+        case Project(Seq(item), from) =>
+          val key = item match {
+            case a: Alias           => a.child
+            case u: UnresolvedAlias => u.child
+            case other              => other
+          }
+          key -> from
+        case _ => return None
+      }
+    }
+    if (parts.map(_._2).distinct.size != 1) return None
+    val projected =
+      Project(parts.zip(columns).map { case ((key, _), column) => Alias(key, column)() }, parts.head._2)
+    // The changed rows' tuples, read once each for the checks below without a shuffle.
+    val rows   = org.apache.spark.sql.openivm.StreamingDatasetAccess.ofRows(spark, projected)
+    val tuples = org.apache.spark.sql.openivm.StreamingDatasetAccess.ofRows(spark, Distinct(projected))
+    val keys = rows.queryExecution.analyzed match {
+      case Project(list, _) => list.map { case Alias(child, _) => child; case other => other }
+      case _                => return None
+    }
+    // Each changed row's key is then the value its partition holds in that column.
+    if (keys.zip(lower).exists { case (key, column) => windowKeyByName(key) != partitions(column) }) return None
+    // The markers match stored keys of their own type. Floating-point zeros and non-binary collations stay per column.
+    val stored   = spark.table(MvCommandHelper.sqlIdent(targetId)).schema
+    val resolver = spark.sessionState.conf.resolver
+    val typed = tuples.schema.fields.forall { field =>
+      stored.fields.filter(f => resolver(f.name, field.name)) match {
+        case Array(column) =>
+          column.dataType == field.dataType && (field.dataType match {
+            case ByteType | ShortType | IntegerType | LongType | BooleanType | DateType | TimestampType |
+                TimestampNTZType | _: DecimalType =>
+              true
+            case s: StringType => s == StringType
+            case _             => false
+          })
+        case _ => false
+      }
+    }
+    if (!typed) return None
+    if (rows.head(1).isEmpty) return Some(WindowTuplesUnchanged)
+    // With deletion vectors Delta re-tests a MERGE's ON clause on NULL-padded rows, where a marker whose keys are all
+    // NULL holds and then reaches no clause. Such a change keeps the per-column scope.
+    if (rows.where(rows.columns.map(c => s"${quoteCol(c)} IS NULL").mkString(" AND ")).head(1).nonEmpty)
+      return None
+    val lists = deleteSqls.flatMap(collectWindowReplaceKeySet(spark, _)).filter(_.predicate.isDefined)
+    Some(
+      WindowTupleKeys(
+        tuples,
+        if (lists.flatMap(_.predicate).map(_.length).sum > WindowReplaceMaxPredicateBytes / 2) Nil else lists
+      )
+    )
+  }.toOption.flatten
+
+  /** One MERGE that deletes the stored rows of the changed `keys`' partitions and inserts their new rows, which the
+    * changed tuples select from every partition the native program recomputed. Each column's key list, on both sides,
+    * lets Delta skip the target's files and Spark the input rows of other partitions.
+    */
+  private def windowTupleMerge(
+      spark: SparkSession,
+      meta: MvMetadata,
+      targetId: TableIdentifier,
+      keys: DataFrame,
+      lists: Seq[WindowReplaceKeySet],
+      viewDeltaPath: String
+  ): WindowSinglePassWrite = {
+    val view   = s"openivm_tuples_${UUID.randomUUID().toString.replace("-", "")}"
+    val schema = spark.table(MvCommandHelper.sqlIdent(targetId)).schema
+    val target = s"delta.`${meta.location.replace("`", "``")}`"
+    val same = keys.columns.toSeq
+      .map(c => s"openivm_rows.${quoteCol(c)} <=> openivm_tuple.${quoteCol(c)}")
+      .mkString(" AND ")
+    val within = (lists.flatMap(_.predicate) :+
+      s"EXISTS (SELECT 1 FROM ${quoteCol(view)} openivm_tuple WHERE $same)").map(p => s"($p)").mkString(" AND ")
+    val stored = lists.flatMap(set => set.copy(targetCol = s"v.${set.targetCol}").predicate).map(p => s"($p)")
+    def merge(rows: String): String =
+      WindowActiveKeys.keyedReplaceMerge(
+        target,
+        schema,
+        keys.schema,
+        s"SELECT * FROM ($rows) openivm_rows WHERE $within",
+        view,
+        keys.columns.toSeq,
+        Some(stored.mkString(" AND ")).filter(_.nonEmpty)
+      )
+    keys.createOrReplaceTempView(view)
+    val columns = schema.fieldNames.toSeq.map(quoteCol).mkString(", ")
+    new WindowSinglePassWrite(
+      merge(s"SELECT * FROM `openivm_new_${name.table.replace("`", "``")}`"),
+      merge(
+        s"SELECT $columns FROM delta.`${viewDeltaPath.replace("`", "``")}` WHERE `openivm_multiplicity` > 0"
+      ),
+      tuples = Some("merge"),
+      tempView = Some(view)
+    )
+  }
+
+  /** `e` with each column read by its lower-case name, so expressions over relations with the same columns compare. */
+  private def windowKeyByName(e: Expression): Expression = e.transform { case a: Attribute =>
+    UnresolvedAttribute(Seq(a.name.toLowerCase(java.util.Locale.ROOT)))
+  }
+
+  /** Each output column, in lower case, of `meta`'s query that holds one partition expression of its only window, to
+    * that expression over the relation the query reads (see [[windowKeyByName]]), when the query reads one relation
+    * through projections, filters and that window alone. Each output row then belongs to one partition of the window,
+    * which only that partition's input rows decide.
+    */
+  private def windowPartitionColumns(spark: SparkSession, meta: MvMetadata): Option[Map[String, Expression]] = Try {
+    import org.apache.spark.sql.catalyst.plans.logical.{LeafNode, ResolvedHint, UnaryNode, Window}
+    val sql =
+      if (meta.usesBackingDataTable)
+        meta.properties.getOrElse(SparkExpressionPrepass.RestoredInitialLoadProperty, return None)
+      else meta.querySql
+    val root    = InlineCTE(alwaysInline = true)(spark.sql(sql).queryExecution.analyzed)
+    val windows = root.collect { case w: Window => w }
+    val unshaped = root.exists {
+      case _: Project | _: Filter | _: Window | _: SubqueryAlias | _: View | _: ResolvedHint | _: LeafNode => false
+      case _                                                                                               => true
+    }
+    if (
+      windows.size != 1 || unshaped ||
+      root.exists(_.expressions.exists(e => !e.deterministic || SubqueryExpression.hasSubquery(e)))
+    ) return None
+    // `e`, over `node`'s output, over the relation's columns. Every node down to the relation has one child.
+    @scala.annotation.tailrec
+    def source(e: Expression, node: LogicalPlan): Option[Expression] = node match {
+      case _: LeafNode => Some(e)
+      case p: Project =>
+        val defined = p.projectList.map {
+          case a: Alias => a.exprId     -> a.child
+          case other    => other.exprId -> (other: Expression)
+        }.toMap
+        source(e.transformUp { case a: Attribute if defined.contains(a.exprId) => defined(a.exprId) }, p.child)
+      case u: UnaryNode => source(e, u.child)
+      case _            => None
+    }
+    val window     = windows.head
+    val partitions = window.partitionSpec.map(source(_, window.child).getOrElse(return None))
+    Some(root.output.flatMap { output =>
+      source(output, root).flatMap(e => partitions.find(_.semanticEquals(e))).map { partition =>
+        output.name.toLowerCase(java.util.Locale.ROOT) -> windowKeyByName(partition)
+      }
+    }.toMap)
+  }.toOption.flatten
 
   private def buildWindowSinglePassPlanFromMaterializedKeys(
       spark: SparkSession,
