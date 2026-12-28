@@ -71,36 +71,74 @@ class FabricUpstreamLineageCdfSpec extends IvmParitySpecBase("fabric-upstream-li
     DeltaLog.clearCache()
   }
 
-  Seq("dbo" -> "ful", "default" -> "fud").foreach { case (db, prefix) =>
-    it(s"recomputes in place a reader whose view's table no longer rebuilds the version it last read, in `$db`") {
-      if (db == "dbo") lakehouse
-      val p = s"$db.$prefix"
-      sql(s"CREATE TABLE ${p}_src (id INT, g INT, v INT) USING DELTA")
-      sql(s"INSERT INTO ${p}_src VALUES (1, 1, 10), (2, 2, 20), (3, 1, 30), (4, 3, 5)")
-      val sums = s"${p}_sums"
-      // Every commit to its table writes a checkpoint, so log cleanup can follow any commit.
-      spark.conf.set("spark.databricks.delta.properties.defaults.checkpointInterval", "1")
-      try create(sums, s"SELECT g, SUM(v) AS s FROM ${p}_src GROUP BY g")
-      finally spark.conf.unset("spark.databricks.delta.properties.defaults.checkpointInterval")
-      withClue(s"$sums keeps its rows in a backing table: ")(meta(sums).usesBackingDataTable shouldBe true)
-      val reader = s"${p}_read"
-      val query  = s"SELECT g, s FROM $sums WHERE s > 8"
-      create(reader, query, strict = true)
-      sql(s"INSERT INTO ${p}_src VALUES (5, 2, 1)")
-      refresh(sums) shouldBe "incremental_executed"
+  private def cursors(view: String): Map[String, Long] = {
+    val metadata = meta(view)
+    CdfWatermarkCatalog.getAll(spark, MvCommandHelper.metaName(metadata.name), metadata.sourceTables)
+  }
+
+  private def exerciseLineage(db: String, prefix: String, missingCdf: Boolean): Unit = {
+    if (db == "dbo") lakehouse
+    val p = s"$db.$prefix"
+    sql(s"CREATE TABLE ${p}_src (id INT, g INT, v INT) USING DELTA")
+    sql(s"INSERT INTO ${p}_src VALUES (1, 1, 10), (2, 2, 20), (3, 1, 30), (4, 3, 5)")
+    val sums = s"${p}_sums"
+    // Every commit to its table writes a checkpoint, so log cleanup can follow any commit.
+    spark.conf.set("spark.databricks.delta.properties.defaults.checkpointInterval", "1")
+    try create(sums, s"SELECT g, SUM(v) AS s FROM ${p}_src GROUP BY g")
+    finally spark.conf.unset("spark.databricks.delta.properties.defaults.checkpointInterval")
+    withClue(s"$sums keeps its rows in a backing table: ")(meta(sums).usesBackingDataTable shouldBe true)
+    val reader = s"${p}_read"
+    val query  = s"SELECT g, s FROM $sums WHERE s > 8"
+    create(reader, query, strict = true)
+    sql(s"INSERT INTO ${p}_src VALUES (5, 2, 1)")
+    refresh(sums) shouldBe "incremental_executed"
+    refresh(reader) shouldBe "incremental_executed"
+    val read             = version(sums)
+    val oldRows          = spark.table(reader).collect().toVector
+    val oldCursors       = cursors(reader)
+    val oldTargetVersion = version(reader)
+    sql(s"UPDATE ${p}_src SET v = v + 10 WHERE id = 4")
+    refresh(sums) shouldBe "incremental_executed"
+    val end = version(sums)
+    end shouldBe read + 1L
+    // A month later, VACUUM commits to the view's table, and log cleanup at its checkpoint removes the commits
+    // through the one the reader last read.
+    age(sums, read)
+    sql(s"VACUUM delta.`${meta(sums).location}` RETAIN 168 HOURS")
+    commits(sums).head shouldBe read + 1L
+
+    val log = DeltaLog.forTable(spark, new Path(meta(sums).location)).update()
+    val cdfPath = log
+      .getChanges(end, failOnDataLoss = true)
+      .next()
+      ._2
+      .collectFirst { case file: AddCDCFile => file.path }
+      .get
+    val cdfFile = new File(new Path(log.dataPath, cdfPath).toUri)
+    cdfFile.exists() shouldBe true
+    val cdfRows = spark.read
+      .format("delta")
+      .option("readChangeFeed", "true")
+      .option("startingVersion", end)
+      .option("endingVersion", end)
+      .load(meta(sums).location)
+      .select("g", "s", "_change_type")
+      .collect()
+      .map(row => (row.getInt(0), row.getLong(1), row.getString(2)))
+      .toSet
+    cdfRows should contain((3, 5L, "update_preimage"))
+    cdfRows should contain((3, 15L, "update_postimage"))
+
+    if (missingCdf) {
+      cdfFile.delete() shouldBe true
+      val failure = intercept[Exception](refresh(reader))
+      failure.getMessage should include("INCREMENTAL STRICT refuses a full refresh")
+      failure.getMessage should include("cdf_change_data_unavailable")
+      version(reader) shouldBe oldTargetVersion
+      cursors(reader) shouldBe oldCursors
+      spark.table(reader).collect().toVector shouldBe oldRows
+    } else {
       refresh(reader) shouldBe "incremental_executed"
-      val read = version(sums)
-      sql(s"UPDATE ${p}_src SET v = v + 10 WHERE id = 4")
-      refresh(sums) shouldBe "incremental_executed"
-      // A month later, VACUUM commits to the view's table, and log cleanup at its checkpoint removes the commits
-      // through the one the reader last read.
-      age(sums, read)
-      sql(s"VACUUM delta.`${meta(sums).location}` RETAIN 168 HOURS")
-      commits(sums).head shouldBe read + 1
-      val before = version(reader)
-      intercept[Exception](refresh(reader)).getMessage should include("INCREMENTAL STRICT refuses a full refresh")
-      version(reader) shouldBe before
-      create(reader, query, strict = true, orReplace = true)
       assertMvCorrect(reader, query)
       sql(s"INSERT INTO ${p}_src VALUES (6, 4, 40)")
       refresh(sums) shouldBe "incremental_executed"
@@ -108,4 +146,15 @@ class FabricUpstreamLineageCdfSpec extends IvmParitySpecBase("fabric-upstream-li
       assertMvCorrect(reader, query)
     }
   }
+
+  Seq("dbo" -> "ful", "default" -> "fud").foreach { case (db, prefix) =>
+    it(s"continues a strict reader from complete upstream CDF after log cleanup in `$db`") {
+      exerciseLineage(db, s"${prefix}_covered", missingCdf = false)
+    }
+
+    it(s"refuses a strict reader when upstream CDF is missing after log cleanup in `$db`") {
+      exerciseLineage(db, s"${prefix}_missing", missingCdf = true)
+    }
+  }
+
 }

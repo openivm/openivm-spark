@@ -1289,7 +1289,7 @@ private[commands] object DeltaInputRefresh {
               s"version ${meta.lastVersion}"
           )
         lazy val rebuildRefusal =
-          if (skipping && query.exists(_.isInstanceOf[org.apache.spark.sql.catalyst.plans.logical.Aggregate]))
+          if (DeltaInputs.hasGroupedSkipChangeInput(meta, query))
             Some("a grouped view over skipChangeCommits=true inputs cannot be rebuilt from current snapshots")
           else
             DeltaInputs.rebuildRefusal(
