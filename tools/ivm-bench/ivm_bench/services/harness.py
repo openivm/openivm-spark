@@ -17,14 +17,15 @@ from types import FrameType
 from typing import Any
 
 from ivm_bench.adapters.docker import Docker
+from ivm_bench.adapters.github import GitHubApi
 from ivm_bench.adapters.git import SAFE, Git
 from ivm_bench.cli import log
 from ivm_bench.context import RunLayout
-from ivm_bench.domain.comparison import BATCHES, DBT_THREADS, SOURCE_REPO, Comparison, parse_comparison_id
+from ivm_bench.domain.comparison import BATCHES, DBT_THREADS, RUN_ID, SOURCE_REPO, Comparison, parse_comparison_id
 from ivm_bench.domain.documents import file_sha256, json_object, read_bounded, read_json_object
 from ivm_bench.domain.errors import BUSY, Ineligible, IvmBenchError, require
 from ivm_bench.services.engine import HARNESS as HARNESS_WORKLOAD
-from ivm_bench.services.engine import RUN_LABEL, require_idle
+from ivm_bench.services.engine import CI_ATTEMPT, CONTROLLER, RUN_LABEL, require_finished, require_idle
 
 HARNESS = "src/.scripts/paired-benchmark.sh"
 STAGES = {"build", "inputs", "warmup", "main", "pr", "verify", "convert"}
@@ -39,6 +40,19 @@ LIVENESS_S = 120.0
 STOP_GRACE_S = 60.0
 # How long a harness stopped from outside may take to release its own run before it is killed.
 RELEASE_S = 300.0
+
+
+@dataclass(frozen=True)
+class PairedOwner:
+    """The pinned harness binds its random Docker UUID to one comparison in mount/.paired-owner."""
+
+    run: str
+    attempt: int
+    docker_id: str
+
+    @property
+    def comparison(self) -> str:
+        return f"{self.run}.{self.attempt}"
 
 
 @dataclass(frozen=True)
@@ -72,6 +86,44 @@ class PairedHarness:
     def owner(self) -> str:
         """This checkout's identity on the engine host: its work directory's host path."""
         return str(self.docker.host_path(self.work))
+
+    def _marker(self) -> PairedOwner | None:
+        marker = self.bench / "mount" / ".paired-owner"
+        try:
+            if any(path.is_symlink() for path in (self.work, self.bench, marker.parent, marker)):
+                raise IvmBenchError("Linked paired ownership marker", BUSY)
+            if not marker.exists():
+                return None
+            data = read_json_object(marker, 64 << 10)
+        except (IvmBenchError, OSError, ValueError) as error:
+            raise IvmBenchError("Cannot verify the paired workspace owner", BUSY) from error
+        run, attempt, ident = data.get("run"), data.get("attempt"), data.get("ivm_bench_run_id")
+        if not (isinstance(run, str) and RUN_ID.fullmatch(run) and type(attempt) is int and 1 <= attempt <= 1000
+                and isinstance(ident, str) and re.fullmatch(r"[0-9a-f]{32}", ident)):
+            raise IvmBenchError("Invalid paired workspace owner", BUSY)
+        return PairedOwner(run, attempt, ident)
+
+    def require_owner(self, comparison: str) -> None:
+        owner = self._marker()
+        if owner and owner.comparison != comparison:
+            raise IvmBenchError("Another attempt owns the paired workspace", BUSY)
+
+    def lease_labels(self, comparison: str) -> tuple[str, ...]:
+        return (f"{OWNER}={self.owner}", f"{CI_ATTEMPT}={comparison}",
+                f"{CONTROLLER}={self.docker.container['id']}")
+
+    def release_orphan(self, api: GitHubApi, ident: str) -> None:
+        owner = self._marker()
+        controller = self.docker.label(ident, CONTROLLER)
+        if (not owner or self.docker.label(ident, OWNER) != self.owner
+                or self.docker.label(ident, CI_ATTEMPT) != owner.comparison
+                or not controller or not re.fullmatch(r"[0-9a-f]{64}", controller)
+                or self.docker.exists("container", controller)):
+            raise IvmBenchError("Cannot prove the previous engine lease was abandoned", BUSY)
+        require_finished(api, owner.run, owner.attempt)
+        if self._marker() != owner or self.docker.exists("container", controller):
+            raise IvmBenchError("Previous lease ownership changed during verification", BUSY)
+        self.docker.stop_and_remove(ident)
 
     def _dead_run(self) -> str:
         """This workspace's last paired run once nothing holds its lock, or "" when it recorded none."""
