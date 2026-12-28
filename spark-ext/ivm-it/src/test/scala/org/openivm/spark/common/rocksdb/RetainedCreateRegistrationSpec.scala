@@ -84,7 +84,7 @@ private[rocksdb] object RetainedCreateRegistrationProbe {
         require(actual.exceptAll(expected).count() == 0 && expected.exceptAll(actual).count() == 0, name)
       }
       val failures = Seq("io", "runtime", "internal", "map")
-      val field = "dbo.capreg_field"
+      val field    = "dbo.capreg_field"
       def commits = {
         val files = Files.list(root.resolve("remote/.openivm-state-sync/commits"))
         try files.iterator().asScala.map(_.getFileName.toString).filter(_.endsWith(".commit")).toSet
@@ -143,10 +143,13 @@ private[rocksdb] object RetainedCreateRegistrationProbe {
           require(Files.isRegularFile(store(target).resolve("CURRENT")), target)
           if (phase == "restore") {
             require(!spark.catalog.tableExists(field) && !spark.catalog.tableExists(field + "__ivm_data"))
-            val db = OpenIvmRocksDBRegistry.getOrOpen(spark, store(field).toString, OpenIvmStatePaths.PerMvColumnFamilies)
+            val db =
+              OpenIvmRocksDBRegistry.getOrOpen(spark, store(field).toString, OpenIvmStatePaths.PerMvColumnFamilies)
             db.withSession {
               val families = OpenIvmStatePaths.PerMvColumnFamilies.toSet ++ Set("default", "__openivm_txn")
-              require(db.familyNames == families && families.forall(cf => db.reader.scan(cf, Array.emptyByteArray).isEmpty))
+              require(
+                db.familyNames == families && families.forall(cf => db.reader.scan(cf, Array.emptyByteArray).isEmpty)
+              )
             }
             require(Option(store(field).resolve("openivm-manifests").toFile.list()).forall(_.isEmpty))
           }

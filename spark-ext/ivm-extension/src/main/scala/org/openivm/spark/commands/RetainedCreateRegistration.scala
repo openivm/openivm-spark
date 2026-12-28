@@ -52,8 +52,10 @@ private[commands] object RetainedCreateRegistration {
 
   /** No catalog row means there is no stored identity to disambiguate a dotted name or a non-session catalog. */
   def drop(spark: SparkSession, name: TableIdentifier): Option[() => Unit] =
-    if (name.catalog.exists(!_.equalsIgnoreCase("spark_catalog")) || name.nameParts.exists(_.contains(".")) ||
-        !Files.isRegularFile(path(spark, name).resolve("CURRENT"), LinkOption.NOFOLLOW_LINKS)) None
+    if (
+      name.catalog.exists(!_.equalsIgnoreCase("spark_catalog")) || name.nameParts.exists(_.contains(".")) ||
+      !Files.isRegularFile(path(spark, name).resolve("CURRENT"), LinkOption.NOFOLLOW_LINKS)
+    ) None
     else
       MvCatalog.withLifecycle(spark, name) {
         OpenIvmStateBarrier.withMutation(spark) {
@@ -67,7 +69,7 @@ private[commands] object RetainedCreateRegistration {
           else {
             require(unambiguous && noTarget(spark, name), s"Cannot prove ${name.unquotedString} has no target")
             val (recordRemoval, publish) = OpenIvmStateSync.prepareDropBackup(spark)
-            val removed = MvCatalog.discardRetainedCreate(spark, name)
+            val removed                  = MvCatalog.discardRetainedCreate(spark, name)
             require(removed, s"Cannot prove ${name.unquotedString} contains only unpublished retained input")
             recordRemoval()
             Some(publish)
