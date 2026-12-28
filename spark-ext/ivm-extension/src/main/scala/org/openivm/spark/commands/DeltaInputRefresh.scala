@@ -1289,8 +1289,11 @@ private[commands] object DeltaInputRefresh {
             s"${unprovenCommit(target, meta.lastVersion, snapshot)} is not proven to keep the rows of " +
               s"version ${meta.lastVersion}"
           )
-        lazy val rebuildRefusal =
-          if (DeltaInputs.hasGroupedSkipChangeInput(meta, query))
+        lazy val rebuildRefusal = {
+          val changedSources = pinned.sources.iterator.collect {
+            case source if positions.get(source.name).exists(_ < source.version) => source.name
+          }.toSet
+          if (DeltaInputs.hasGroupedSkipChangeInput(meta, query, changedSources))
             Some("a grouped view over skipChangeCommits=true inputs cannot be rebuilt from current snapshots")
           else
             DeltaInputs.rebuildRefusal(
@@ -1305,6 +1308,7 @@ private[commands] object DeltaInputRefresh {
               legacyExact,
               superseded
             )
+        }
         if (meta.refreshPolicy != RefreshPolicy.Auto && !resume) {
           val refusal = rebuildRefusal
           // The re-baseline keeps the rows its skipping inputs accepted and the view's policy, whether or not AUTO could
