@@ -56,6 +56,7 @@ object StateSyncWriterException {
   val StaleLocalState: String   = "OPENIVM_STATE_SYNC_STALE_LOCAL_STATE"
   val Unsupported: String       = "OPENIVM_STATE_SYNC_WRITER_LEASE_UNSUPPORTED"
   val UnsupportedFormat: String = "OPENIVM_STATE_SYNC_UNSUPPORTED_FORMAT"
+  val UnprovenStore: String     = "OPENIVM_STATE_SYNC_UNPROVEN_STORE"
 
   private val Restart = "Restart the application to restore the newest published state, then rerun the command."
 
@@ -167,6 +168,30 @@ object StateSyncWriterException {
         s"state was last synchronized, or this state is incomplete (${cause.getMessage}). Nothing was changed. " +
         s"Delete $local, or move it aside, then restart the application with the same spark.openivm.statePath to " +
         "restore the newest published state."
+    )
+    refused.initCause(cause)
+    refused
+  }
+
+  /** Restore found a store in the root's newest generation whose commits this build cannot prove. */
+  private[rocksdb] def unprovenStore(
+      root: String,
+      store: String,
+      generation: Option[String],
+      cause: IOException
+  ): StateSyncWriterException = {
+    val refused = new StateSyncWriterException(
+      UnprovenStore,
+      "55000",
+      retryable = false,
+      root,
+      None,
+      s"The newest state published to the OpenIVM state-sync root $root" +
+        generation.fold("")(name => s" (generation $name)") + s" holds the store $store, whose commits this build " +
+        s"cannot prove (${cause.getMessage}). Another writer committed to it without recording that commit for this " +
+        "build, or it is damaged. Nothing was restored or changed. Restore the root from a copy this build " +
+        "published, or set spark.openivm.stateSync.uri to an empty directory in the same lakehouse and DROP and " +
+        "CREATE its views and streaming tables again."
     )
     refused.initCause(cause)
     refused

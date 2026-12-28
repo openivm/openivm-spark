@@ -477,22 +477,29 @@ class WindowActiveKeysSpec extends AnyFunSpec with Matchers {
 
   it("sends an all-NULL key marker through deletion vectors only when a stored row's keys are all NULL") {
     withSpark { spark =>
-      spark.sql(
-        "CREATE TABLE nk_view (k INT, s STRING, v INT) USING DELTA TBLPROPERTIES ('delta.enableDeletionVectors' = true)"
-      )
-      spark.sql("INSERT INTO nk_view VALUES (1, 'a', 10), (2, 'b', 20), (NULL, 'p', 30)")
-      spark.sql("CREATE TEMP VIEW nk_keys AS SELECT * FROM VALUES (1, 'a'), (NULL, 'p'), (NULL, NULL) AS t(k, s)")
-      spark.sql("CREATE TEMP VIEW nk_rows AS SELECT * FROM VALUES (1, 'a', 11), (1, 'a', 11) AS t(k, s, v)")
-      def replace(): Unit = WindowActiveKeys.replaceKeys("nk_view", spark.table("nk_keys"), spark.table("nk_rows"))
-      val expected = multiset(
-        spark.sql("SELECT * FROM VALUES (1, 'a', 11), (1, 'a', 11), (2, 'b', 20) AS t(k, s, v)")
-      )
-      replace()
-      multiset(spark.table("nk_view")) shouldBe expected
-      deletionVectorFiles(spark, "nk_view") should be > 0L
-      spark.sql("INSERT INTO nk_view VALUES (NULL, NULL, 40)")
-      replace()
-      multiset(spark.table("nk_view")) shouldBe expected
+      Seq(None, Some("v.k = 1 OR v.k IS NULL")).zipWithIndex.foreach { case (among, index) =>
+        val target = s"nk_view_$index"
+        spark.sql(
+          s"CREATE TABLE $target (k INT, s STRING, v INT) USING DELTA TBLPROPERTIES ('delta.enableDeletionVectors' = true)"
+        )
+        spark.sql(s"INSERT INTO $target VALUES (1, 'a', 10), (2, 'b', 20), (NULL, 'p', 30)")
+        val keys = spark.sql("SELECT * FROM VALUES (1, 'a'), (NULL, 'p'), (NULL, NULL) AS t(k, s)")
+        def replace(values: String, expected: String): Unit = {
+          val rows = spark.sql(s"SELECT * FROM VALUES $values AS t(k, s, v)")
+          WindowActiveKeys.replaceKeys(target, keys, rows, among = among)
+          val actual = spark.table(target)
+          val wanted = spark.sql(s"SELECT * FROM VALUES $expected AS t(k, s, v)")
+          actual.exceptAll(wanted).count() shouldBe 0L
+          wanted.exceptAll(actual).count() shouldBe 0L
+        }
+        replace(
+          "(1, 'a', 11), (NULL, NULL, 40), (NULL, NULL, 40)",
+          "(2, 'b', 20), (1, 'a', 11), (NULL, NULL, 40), (NULL, NULL, 40)"
+        )
+        deletionVectorFiles(spark, target) should be > 0L
+        replace("(1, 'a', 12), (NULL, NULL, 41)", "(2, 'b', 20), (1, 'a', 12), (NULL, NULL, 41)")
+        replace("(1, 'a', 13)", "(2, 'b', 20), (1, 'a', 13)")
+      }
     }
   }
 

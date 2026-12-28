@@ -754,6 +754,92 @@ class OpenIvmRocksDBRegistrySpec extends AnyFunSpec with BeforeAndAfterEach with
       error.getMessage should include("Registered column families")
     }
 
+    it("prunes without waiting for a thread that uses the store") {
+      val spark = newSpark("registry-prune-busy")
+      val path  = newDir("prune-busy-db").getCanonicalPath
+      OpenIvmRocksDBRegistry.withTransient(spark, path, Seq("meta"))(_ => ())
+
+      val entered = new CountDownLatch(1)
+      val release = new CountDownLatch(1)
+      val user = Future(OpenIvmRocksDBRegistry.withTransient(spark, path, Seq("meta")) { _ =>
+        entered.countDown()
+        awaitLatch(release, "the store was not released")
+      })
+      try {
+        awaitLatch(entered, "the store was not opened")
+        // A prune that waits holds the registry's map bin, and with it other stores, until the user is done.
+        Await.result(Future(OpenIvmRocksDBRegistry.pruneSlotIfEmpty(path)), 10.seconds)
+      } finally release.countDown()
+      Await.result(user, RegistryRaceTimeout)
+      OpenIvmRocksDBRegistry.handleSnapshotForTesting shouldBe NoLiveOrReachableRocksDbHandles
+    }
+
+    it("hands a transient store to the threads that already wait for it and closes it after the last") {
+      val spark = newSpark("registry-handover")
+      val path  = newDir("handover-db").getCanonicalPath
+      OpenIvmRocksDBRegistry.withTransient(spark, path, Seq("meta"))(_ => ())
+
+      def put(db: OpenIvmRocksDB, key: String): Unit =
+        db.withBatch(OpenIvmRocksDBBatchOps.put(db, _, "meta", RocksDBCodec.utf8(key), RocksDBCodec.utf8(key)))
+      val used   = java.util.Collections.synchronizedList(new java.util.ArrayList[OpenIvmRocksDB]())
+      val failed = new AtomicInteger(0)
+      val waiters = (0 until 6).map { i =>
+        new Thread(() =>
+          try
+            OpenIvmRocksDBRegistry.withTransient(spark, path, Seq("meta")) { db =>
+              used.add(db)
+              put(db, s"key$i")
+              if (i == 3) throw new IllegalArgumentException("the body failed")
+            }
+          catch { case _: IllegalArgumentException => failed.incrementAndGet(); () }
+        )
+      }
+      var first: OpenIvmRocksDB = null
+      OpenIvmRocksDBRegistry.withTransient(spark, path, Seq("meta")) { db =>
+        first = db
+        waiters.foreach(_.start())
+        waitUntil()(waiters.forall(_.getState == Thread.State.WAITING))
+      }
+      waiters.foreach(_.join(RegistryRaceTimeout.toMillis))
+      failed.get() shouldBe 1
+      used.size() shouldBe 6
+      used.get(0) should be theSameInstanceAs first
+      // Only the failed body closes the store before the queue is empty.
+      used.asScala.map(System.identityHashCode).distinct.size should be <= 2
+      used.asScala.foreach(db => db.isClosed shouldBe true)
+      OpenIvmRocksDBRegistry.handleSnapshotForTesting shouldBe NoLiveOrReachableRocksDbHandles
+      OpenIvmRocksDBRegistry.withTransient(spark, path, Seq("meta")) { db =>
+        (0 until 6).foreach(i => db.get("meta", RocksDBCodec.utf8(s"key$i")).isDefined shouldBe true)
+      }
+    }
+
+    it("keeps every write while transient users, kept handles and closes compete for one store") {
+      val spark = newSpark("registry-handover-race")
+      val path  = newDir("handover-race-db").getCanonicalPath
+      OpenIvmRocksDBRegistry.withTransient(spark, path, Seq("meta"))(_ => ())
+      withPool(8) { pool =>
+        val work = (0 until 8).map { t =>
+          Future {
+            (0 until 15).foreach { i =>
+              if (t == 0) OpenIvmRocksDBRegistry.getOrOpen(spark, path, Seq("meta"))
+              else if (t == 1) OpenIvmRocksDBRegistry.close(path)
+              else
+                OpenIvmRocksDBRegistry.withTransient(spark, path, Seq("meta")) { db =>
+                  val key = RocksDBCodec.utf8(s"$t-$i")
+                  db.withBatch(OpenIvmRocksDBBatchOps.put(db, _, "meta", key, key))
+                }
+            }
+          }(pool)
+        }
+        work.foreach(Await.result(_, 2.minutes))
+      }
+      OpenIvmRocksDBRegistry.close(path)
+      OpenIvmRocksDBRegistry.handleSnapshotForTesting.liveHandleCount shouldBe 0
+      OpenIvmRocksDBRegistry.withTransient(spark, path, Seq("meta")) { db =>
+        for (t <- 2 until 8; i <- 0 until 15) db.get("meta", RocksDBCodec.utf8(s"$t-$i")).isDefined shouldBe true
+      }
+    }
+
     it("closes only the databases associated with the given Spark application id") {
       val spark = newSpark("registry-app-id")
       val appId = spark.sparkContext.applicationId
@@ -1307,7 +1393,9 @@ class OpenIvmRocksDBRegistrySpec extends AnyFunSpec with BeforeAndAfterEach with
       val marker  = remote.resolve("openivm-manifests/MANIFEST-1")
       val invalid = RocksDBCodec.utf8(s"""{"version":1,"txnId":"${UUID.randomUUID()}"}""")
       Files.write(marker, invalid)
-      intercept[java.io.IOException](MvCatalog.list(f.spark)).getMessage should include("incomplete local state")
+      val refused = intercept[StateSyncWriterException](MvCatalog.list(f.spark))
+      refused.errorClass shouldBe StateSyncWriterException.UnprovenStore
+      refused.getMessage should include("incomplete local state")
       f.local.exists() shouldBe false
       f.state.list().exists(_.startsWith(".openivm-state-restore-")) shouldBe false
       Files.readAllBytes(marker) shouldBe invalid

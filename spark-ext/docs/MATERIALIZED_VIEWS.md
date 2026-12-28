@@ -856,6 +856,12 @@ The engine proves these keys:
   chain of views, including one that `EXPLAIN` only registered;
 - a unique key that a view declares and the engine verifies (see below).
 
+CREATE records the keys it proves, and the views that read the view take
+them from that record for as long as the view, and each view the keys were
+proved from, is the one that was created then. The keys of a view created
+before this record are proved from its definition again by each statement,
+through at most four views.
+
 It claims no key it can't prove. For example, `DATE_FORMAT(d, 'yyyyMMdd')` of
 a unique `d` isn't a key, because the session's datetime parser policy can
 format two dates alike. Declare such a key instead.
@@ -2827,7 +2833,11 @@ When a CDF refresh depends on prior groups, a new driver replays the recorded
 cut before applying changes. This includes STRING groups behind CTEs and
 clocked grouped repairs at the previous evaluation instant. A Delta subscription
 uses its accepted rows, not just the physical snapshot. A mismatch refuses
-`INCREMENTAL STRICT` before changing rows or cursors.
+`INCREMENTAL STRICT` before changing rows or cursors. After a fresh, single-commit
+CTAS using strict file reads, the creating driver can reuse its pinned cut on
+the first grouped refresh. The proof is specific to the build, target version,
+input identities and versions, query, clock and subscription state. Reused or
+recovered loads do not establish it.
 
 For a direct DOUBLE-valued `SUM` or `AVG`, the proof bounds summation roundoff
 by the group's non-null count and sum of absolute inputs. It follows aliases
@@ -3393,6 +3403,11 @@ shuffle partition, the refresh can enable Delta optimized write for the
 statement. The session's explicit bin size is preserved. This does not set a
 table property or change the caller's session.
 
+The CREATE initial load and a clock-window refresh that overwrites the whole
+view bin output by bytes with multiple shuffle partitions, unless the table sets
+`delta.autoOptimize.optimizeWrite` itself. This changes the file layout, not
+the rows downstream views replay.
+
 ## Window partitions keyed by several columns
 
 The compiled program scopes a window partitioned by several columns, such as a
@@ -3602,6 +3617,15 @@ location no registration claims. A view that no refresh has committed to is
 what a first CREATE that stopped before it registered the view leaves; `CREATE
 ... IF NOT EXISTS` adopts it as before. Set `spark.openivm.stateSync.uri` when
 applications start to keep the state of their views across drivers.
+
+If OpenIVM created and refreshed a view but the current application cannot find
+its state, CREATE can refuse with `OPENIVM_VIEW_STATE_LOST`. Restore the state
+from the original `spark.openivm.stateSync.uri` or rebuild the view. With state
+sync configured, DROP and CREATE OR REPLACE remove lost relations only when the
+CREATE proof at the current state-sync location still identifies them. Otherwise
+both statements refuse before changing them. If the source skips change commits,
+a rebuild uses its current snapshot and can discard rows the view kept after
+those commits.
 
 A cascade of materialized views needs no streaming checkpoint archive.
 If it includes a streaming table, configure

@@ -262,7 +262,12 @@ class VOrderAutoCompactTargetSpec extends VOrderViewSpec("vorder-auto-compact") 
     (1 to 3).foreach { round =>
       withClue(s"round $round") {
         val up = lastVersion("vac_up")
-        sql(s"INSERT INTO vac_src SELECT CAST(id % 16 AS INT), id FROM range(${64 * round}, ${64 * round + 64}, 1, 4)")
+        // New groups, so the refresh adds a file beside the view's and auto-compaction has two to rewrite: a write of
+        // changed groups rewrites the one file it touches as one file, sized by its bytes.
+        sql(
+          s"INSERT INTO vac_src SELECT CAST(16 * $round + id % 16 AS INT), id " +
+            s"FROM range(${64 * round}, ${64 * round + 64}, 1, 4)"
+        )
         guarded("vac_up") shouldBe "incremental_executed"
         autoRewrites("vac_up", up) should be > 0
         guarded("vac_down") shouldBe "incremental_executed"

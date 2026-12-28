@@ -44,11 +44,12 @@ object DeltaInputPlan {
     */
   private[commands] val ReplacedProperty = "_ivm_delta_input_replaced_v1"
 
-  /** The driver's local state root under which an earlier build hashed a view's scope: its digest held that root's
-    * absolute paths, so only that root reproduces it. A refresh records the root it proved, after which a driver with
-    * any `spark.openivm.statePath` keeps the view (#484).
+  /** Beside a digest an earlier build bound to where its driver kept state, the digest the same subscription has
+    * wherever state lives. A refresh records it once a driver reproduced the earlier digest, after which a driver with
+    * any `spark.openivm.statePath` or state-sync destination keeps the view (#484, #511).
     */
-  private[commands] val LocalRootProperty = "_ivm_delta_input_local_root_v1"
+  private[spark] val PortableProperty = "_ivm_delta_input_portable_v1"
+  private val LocalRootProperty       = "_ivm_delta_input_local_root_v1"
 
   // The facets of an input's physical table that a scope hashes.
   private final case class Identity(tableId: String, read: String, whole: String, protocol: String, partitions: String)
@@ -132,8 +133,9 @@ object DeltaInputPlan {
       private[DeltaInputPlan] val reads: Option[(Boolean, Boolean)],
       val digest: String,
       binding: OpenIvmStateSync.PublicationBinding,
-      private[commands] val replaced: Map[String, String],
-      val portable: String
+      private[commands] val replaced: Map[String, String] = Map.empty,
+      // The digest this subscription has wherever state lives, which `digest` is unless an earlier build bound it.
+      val portable: String = ""
   ) {
     def verifyRoots(spark: SparkSession): Unit =
       require(OpenIvmStateSync.publicationBinding(spark) == binding, "Delta input state ownership changed")
@@ -148,9 +150,11 @@ object DeltaInputPlan {
 
   // A view's scope, and a streaming table's read scope, hash only the input columns they read, without comments; a view
   // scope recorded before that, and a streaming table's admission scope, hash the whole schemas (`whole`). An input in
-  // `identities` keeps the physical identity recorded there. A view's scope hashes where the driver keeps its local
-  // state relative to the state root, so a driver with another `spark.openivm.statePath` keeps the view (#484); one an
-  // earlier build recorded, and a streaming table's legacy proof (#511), hash paths under the absolute root `rooted`.
+  // `identities` keeps the physical identity recorded there. A scope hashes where the driver keeps its local state only
+  // relative to the state root, and not its state-sync destination, so a driver keeps a view or a stream wherever its
+  // state lives (#484, #511). A digest an earlier build recorded (`recorded`) hashed this driver's absolute state paths
+  // and its destination: the scope keeps it while this driver reproduces it, or while its location-free digest is the
+  // one recorded beside it (`portable`).
   private def scope(
       spark: SparkSession,
       kind: String,
@@ -163,30 +167,25 @@ object DeltaInputPlan {
       reads: Option[(Boolean, Boolean)] = None,
       whole: Boolean = true,
       identities: Map[String, Identity] = Map.empty,
-      rooted: Option[String] = None,
       recorded: Option[String] = None,
-      portable: Option[String] = None
+      portable: Option[String] = None,
+      recordedRoot: Option[String] = None
   ): Scope = {
     val binding = OpenIvmStateSync.publicationBinding(spark)
     val state   = RetainedDeltaRows.statePath(spark, owner)
-    val placed = rooted match {
-      case None                                    => relative(binding.localRoot, state)
-      case Some(root) if root == binding.localRoot => state
-      case Some(root) => Paths.get(root).resolve(relative(binding.localRoot, state)).toString
-    }
-    val node = json.createObjectNode()
+    val node    = json.createObjectNode()
     node.put("v", 1)
     node.put("requires_scope", true)
     node.put("kind", kind)
     node.put("target", target)
     node.put("owner", owner)
     node.put("definition_sha256", sha256Utf8(definition))
-    node.put("state_root", rooted.orNull)
-    node.put("state_sync_uri", binding.destination.filter(_ => !binding.guarded).orNull)
-    node.put("guarded_state_sync_uri", binding.destination.filter(_ => binding.guarded).orNull)
+    node.putNull("state_root")
+    node.putNull("state_sync_uri")
+    node.putNull("guarded_state_sync_uri")
     node.put("checkpoint_root", checkpoint.orNull)
     node.put("catalog_backend", FeatureGate.catalogBackend(spark))
-    if (kind == "mv") node.put("catalog_state_path", placed) else node.putNull("catalog_state_path")
+    node.putNull("catalog_state_path")
     val sources = node.putArray("sources")
     val entries = inputs.toVector.sortBy(s => (s.name, s.role, s.path)).map { input =>
       val entry    = sources.addObject()
@@ -213,37 +212,43 @@ object DeltaInputPlan {
       val filter = input.retained.flatMap(_.filterSql)
       entry.put("static_filter_sql", filter.orNull)
       entry.put("static_filter_sha256", filter.map(sha256Utf8).orNull)
-      entry.put("state_path", input.retained.map(_ => placed).orNull)
+      entry.putNull("state_path")
       val columns = entry.putArray("retained_columns")
       input.retained.foreach(_.columns.foreach(columns.add(_)))
       entry -> input
     }
-    def hash(): String = sha256Utf8(json.writeValueAsString(node))
-    val legacy         = hash()
-    val unbound =
-      if (kind != "streaming_table" || earlierBuildForTesting) legacy
-      else {
-        val root = java.nio.file.Paths.get(binding.localRoot)
-        val path = java.nio.file.Paths.get(state)
-        require(path.startsWith(root), "Streaming lookup state is outside the approved state root")
-        node.putNull("state_root")
-        node.putNull("state_sync_uri")
-        node.putNull("guarded_state_sync_uri")
-        entries.foreach { case (entry, input) =>
-          entry.put("state_path", input.retained.map(_ => root.relativize(path).toString).orNull)
-        }
-        val result = hash()
-        node.put("state_root", binding.localRoot)
-        node.put("state_sync_uri", binding.destination.filter(_ => !binding.guarded).orNull)
-        node.put("guarded_state_sync_uri", binding.destination.filter(_ => binding.guarded).orNull)
-        entries.foreach { case (entry, input) => entry.put("state_path", input.retained.map(_ => state).orNull) }
-        result
+    // The digest with this driver's state placed as a build hashed it: not at all, with only its destination (#484's
+    // views), or with its absolute state root, paths and destination (every earlier scope).
+    def placed(root: Option[String], destination: Boolean): String = {
+      val path = root match {
+        case None                                      => relative(binding.localRoot, state)
+        case Some(value) if value == binding.localRoot => state
+        case Some(value) => Paths.get(value).resolve(relative(binding.localRoot, state)).toString
       }
-    // A legacy digest still keys the retained segments. Keep it only after proving the same subscription.
-    val digest = recorded.filter(old => portable.fold(old == legacy)(_ == unbound)).getOrElse(unbound)
+      node.put("state_root", root.orNull)
+      node.put("state_sync_uri", binding.destination.filter(_ => destination && !binding.guarded).orNull)
+      node.put("guarded_state_sync_uri", binding.destination.filter(_ => destination && binding.guarded).orNull)
+      if (kind == "mv") node.put("catalog_state_path", path)
+      entries.foreach { case (entry, input) => entry.put("state_path", input.retained.map(_ => path).orNull) }
+      sha256Utf8(json.writeValueAsString(node))
+    }
+    val free = placed(None, destination = false)
+    val digest =
+      if (earlierBuildForTesting) placed(Some(binding.localRoot), destination = true)
+      else
+        recorded
+          .filter { earlier =>
+            earlier != free && (portable.contains(free) ||
+              (Iterator(None, Some(binding.localRoot)) ++ recordedRoot.iterator.map(Some(_)))
+                .exists(root => placed(root, destination = true) == earlier))
+          }
+          .getOrElse(free)
+    val unbound = if (earlierBuildForTesting) digest else free
     node.put("scope_sha256", digest)
-    // The report names this driver's state paths, which a view's digest holds only relative to its state root.
+    // The report names this driver's state paths and destination, which a digest does not hold.
     node.put("state_root", binding.localRoot)
+    node.put("state_sync_uri", binding.destination.filter(_ => !binding.guarded).orNull)
+    node.put("guarded_state_sync_uri", binding.destination.filter(_ => binding.guarded).orNull)
     if (kind == "mv") node.put("catalog_state_path", state)
     // A floor freezes when its input is captured, so it stays out of the digest that identifies the view.
     entries.foreach { case (entry, input) =>
@@ -253,7 +258,7 @@ object DeltaInputPlan {
       entry.put("state_path", input.retained.map(_ => state).orNull)
       DeltaInputs.floorReport(input.retained).foreach(entry.set[ObjectNode]("retained_floor", _))
     }
-    val root = rooted.filter(_ => kind == "mv").map(LocalRootProperty -> _)
+    val alias = if (kind == "mv" && digest != unbound) Map(PortableProperty -> unbound) else Map.empty[String, String]
     new Scope(
       node,
       entries.map(_._2.pin),
@@ -261,10 +266,13 @@ object DeltaInputPlan {
       reads,
       digest,
       binding,
-      Identity.encode(identities) ++ root,
+      Identity.encode(identities) ++ alias,
       unbound
     )
   }
+
+  // Tests stand in for an earlier build with this: every scope then hashes this driver's state paths and destination.
+  @volatile private[spark] var earlierBuildForTesting: Boolean = false
 
   // `path` relative to the state root `root`, or `path` itself outside it.
   private def relative(root: String, path: String): String = {
@@ -272,8 +280,9 @@ object DeltaInputPlan {
     if (full.startsWith(base) && full != base) base.relativize(full).toString else path
   }
 
-  @volatile private[spark] var earlierBuildForTesting: Boolean = false
-
+  /** A streaming table's scope. A stream's checkpoint manifest and retained lookups are keyed on its digest, so one an
+    * earlier build recorded (`recorded`, with `portable` recorded beside it) stays its digest (#511).
+    */
   private[spark] def streaming(
       spark: SparkSession,
       target: String,
@@ -294,8 +303,6 @@ object DeltaInputPlan {
     definition,
     inputs,
     whole = whole,
-    // Reproduce the earlier absolute-path digest before deriving a stream's portable proof.
-    rooted = Some(OpenIvmStateSync.publicationBinding(spark).localRoot),
     recorded = recorded,
     portable = portable
   )
@@ -338,8 +345,9 @@ object DeltaInputPlan {
       .lookupReadOnly(spark, name)
       .flatMap(_.properties.get(MvMetadata.TargetDeltaTableIdKey))
       .orElse(registered.flatMap(_.get(MvMetadata.TargetDeltaTableIdKey)))
-    val kept = registered.flatMap(_.get(ReplacedProperty)).fold(Map.empty[String, Identity])(Identity.decode)
-    def scoped(whole: Boolean, identities: Map[String, Identity] = kept, rooted: Option[String] = None): Scope = scope(
+    val kept     = registered.flatMap(_.get(ReplacedProperty)).fold(Map.empty[String, Identity])(Identity.decode)
+    val recorded = registered.flatMap(properties => Try(DeltaInputs.definition(properties)).toOption)
+    def scoped(whole: Boolean, identities: Map[String, Identity] = kept): Scope = scope(
       spark,
       "mv",
       mvKey(spark, name),
@@ -351,29 +359,23 @@ object DeltaInputPlan {
       Some(fileReads(spark)),
       whole,
       identities,
-      rooted
+      recorded,
+      registered.flatMap(_.get(PortableProperty)),
+      registered.flatMap(_.get(LocalRootProperty))
     )
     val current = scoped(whole = false)
     // The digest is the view's identity, so one recorded over whole input schemas stays valid while they do, and so
-    // does one an earlier build recorded with this driver's state paths, or with those under the root it recorded.
-    registered
-      .flatMap(properties => Try(DeltaInputs.definition(properties)).toOption.map(properties -> _))
-      .filter(_._2 != current.digest)
-      .flatMap { case (properties, recorded) =>
-        val local = OpenIvmStateSync.publicationBinding(spark).localRoot
-        val roots = Seq(None, Some(local)) ++ properties.get(LocalRootProperty).filter(_ != local).map(Some(_))
-        // So does one recorded before a whole-table replacement gave an input another physical identity.
-        lazy val replaced = kept ++ subscribed(spark, properties, inputs).filter { case (input, _) =>
-          !kept.contains(input)
-        }
-        roots.iterator
-          .flatMap { rooted =>
-            Iterator(false, true).filter(rooted.nonEmpty || _).map(scoped(_, kept, rooted)) ++
-              Iterator(false, true).filter(_ => replaced.size != kept.size).map(scoped(_, replaced, rooted))
-          }
-          .find(_.digest == recorded)
+    // does one recorded before a whole-table replacement gave an input another physical identity.
+    if (recorded.forall(_ == current.digest)) current
+    else {
+      lazy val replaced = kept ++ subscribed(spark, registered.get, inputs).filter { case (input, _) =>
+        !kept.contains(input)
       }
-      .getOrElse(current)
+      (Iterator(true).map(scoped(_)) ++
+        Iterator(false, true).filter(_ => replaced.size != kept.size).map(scoped(_, replaced)))
+        .find(scope => recorded.contains(scope.digest))
+        .getOrElse(current)
+    }
   }
 
   // Each input's physical identity at the version the view last recorded for it, where that differs from its current

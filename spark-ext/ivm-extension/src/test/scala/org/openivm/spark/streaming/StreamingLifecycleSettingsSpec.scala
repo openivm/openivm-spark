@@ -32,8 +32,10 @@ class StreamingLifecycleSettingsSpec extends AnyFunSpec with Matchers {
         None
       }
 
-      requested.toSeq shouldBe keys :+ FeatureGate.StreamingRepairExpiredCommittedBatchReplayKey
+      requested.toSeq shouldBe keys :+ FeatureGate.StreamingRepairExpiredCommittedBatchReplayKey :+
+        FeatureGate.StreamingAdoptLegacyCheckpointsKey
       settings.repairExpiredCommittedBatchReplay shouldBe true
+      settings.adoptLegacyCheckpoints shouldBe false
       settings.lifecycleAdmissionTimeout shouldBe 60.seconds
       settings.stopTimeout shouldBe 60.seconds
       settings.firstProgressTimeout shouldBe 5.minutes
@@ -132,17 +134,21 @@ class StreamingLifecycleSettingsSpec extends AnyFunSpec with Matchers {
       ).foreach(assertInvalid)
     }
 
-    it("validates the replay repair opt-out as a strict, dynamic boolean") {
-      val key = FeatureGate.StreamingRepairExpiredCommittedBatchReplayKey
-      Seq("true" -> true, " FALSE " -> false).foreach { case (value, expected) =>
-        StreamingLifecycleSettings.parse(Map(key -> value).get).repairExpiredCommittedBatchReplay shouldBe expected
-      }
-      Seq("", "yes", "1", null).foreach { value =>
-        val error = intercept[AnalysisException] {
-          StreamingLifecycleSettings.parse(Map(key -> value).get)
+    it("validates the replay repair opt-out and the legacy adoption opt-in as strict, dynamic booleans") {
+      Seq[(String, StreamingLifecycleSettings => Boolean)](
+        FeatureGate.StreamingRepairExpiredCommittedBatchReplayKey -> (_.repairExpiredCommittedBatchReplay),
+        FeatureGate.StreamingAdoptLegacyCheckpointsKey            -> (_.adoptLegacyCheckpoints)
+      ).foreach { case (key, setting) =>
+        Seq("true" -> true, " FALSE " -> false).foreach { case (value, expected) =>
+          setting(StreamingLifecycleSettings.parse(Map(key -> value).get)) shouldBe expected
         }
-        error.getMessage should include(key)
-        error.getMessage should include("true or false")
+        Seq("", "yes", "1", null).foreach { value =>
+          val error = intercept[AnalysisException] {
+            StreamingLifecycleSettings.parse(Map(key -> value).get)
+          }
+          error.getMessage should include(key)
+          error.getMessage should include("true or false")
+        }
       }
     }
 

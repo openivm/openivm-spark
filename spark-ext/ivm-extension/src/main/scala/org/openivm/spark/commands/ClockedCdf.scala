@@ -87,6 +87,8 @@ private[commands] object ClockedCdf {
       insertOnly: Boolean,
       writeSlice: SliceWriter,
       keyPredicate: DataFrame => Option[String] = _ => None,
+      // A predicate over the MERGE target `v` that holds for every row with one of the keys. It may hold for others.
+      keyPruning: DataFrame => Option[String] = _ => None,
       profile: RefreshProfile = RefreshProfile.NoOp,
       // An incremental consumer may read this target's change feed. The plan checks the
       // previous and proposed result before the caller starts any target write.
@@ -412,6 +414,7 @@ private[commands] object ClockedCdf {
         writeSlice: (MvMetadata, KeySlice) => Boolean = (_, _) => false,
         locked: Map[String, CdfChangePropagation.ResolvedSource] = Map.empty,
         keyPredicate: DataFrame => Option[String] = _ => None,
+        keyPruning: DataFrame => Option[String] = _ => None,
         collected: Map[String, Snapshot] = Map.empty,
         checkOutput: => Boolean = false,
         aged: AgedCdf.Feeds = Map.empty,
@@ -535,12 +538,16 @@ private[commands] object ClockedCdf {
           head.version
         )
       }
-      val textWindow = pinned.sources.exists(plan.textWindow) || proveGroups
+      // An idle plan neither uses nor certifies the stored groups. Clock-window recompute can still repair an
+      // unproven region on an otherwise quiet cut, so let it retain its proof.
+      val checkGroups = proveGroups &&
+        (batches.nonEmpty || !plan.unchanged(last) || plan.isInstanceOf[ClockWindow.Recompute])
+      val textWindow = pinned.sources.exists(plan.textWindow) || checkGroups
       if (textWindow && proofQuery.isEmpty) {
         val prior = pinned.before(batches).withCollectedHistory(spark, agedNames)
-        val cut   = new ExactTextCdf.ClockedWindow(meta, prior, meta.properties(Property))
+        val cut   = new ExactTextCdf.ClockedWindow(spark, meta, prior, meta.properties(Property))
         if (
-          !cut.known && (proveGroups || prior.properties
+          !cut.known && (checkGroups || prior.properties
             .get(CdfCreateSnapshots.Property) != meta.properties.get(CdfCreateSnapshots.Property))
         ) {
           // The head keeps the recorded rows (proven above); log cleanup may have removed their version (#315).
@@ -552,7 +559,7 @@ private[commands] object ClockedCdf {
               prior,
               head,
               head.version,
-              storedProof = proveGroups
+              storedProof = checkGroups
             )
           }
           cut.remember(meta.lastVersion)
@@ -606,6 +613,7 @@ private[commands] object ClockedCdf {
           appends.nonEmpty || insertOnly,
           slice => writeSlice(current, slice),
           keyPredicate,
+          keyPruning,
           profile = profile,
           checkOutput = checkOutput,
           agedPrior = staging.filter(_ => aged.nonEmpty && plan.beforeImagePlans.nonEmpty),
@@ -637,7 +645,7 @@ private[commands] object ClockedCdf {
         head
       ).map {
         case u: Update if textWindow =>
-          u.copy(textWindow = Some(new ExactTextCdf.ClockedWindow(meta, pinned, state(Property))))
+          u.copy(textWindow = Some(new ExactTextCdf.ClockedWindow(spark, meta, pinned, state(Property))))
         case other => other
       }
     }

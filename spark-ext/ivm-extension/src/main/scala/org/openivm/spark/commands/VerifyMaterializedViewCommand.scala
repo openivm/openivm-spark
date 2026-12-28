@@ -127,8 +127,7 @@ private[commands] object VerifyMaterializedView {
     val meta = MvCatalog
       .lookupReadOnly(spark, MvCatalog.publishedName(spark, name))
       .getOrElse {
-        // A view whose state an earlier driver kept has no evidence here to verify (#486).
-        LostViewState.leftover(spark, name).filter(_.refreshed).foreach { left =>
+        LostViewState.unmaintainable(spark, name).foreach { left =>
           throw LostViewState.refusal(spark, left, "VERIFY MATERIALIZED VIEW")
         }
         throw new AnalysisException("TABLE_OR_VIEW_NOT_FOUND", Map("relationName" -> target))

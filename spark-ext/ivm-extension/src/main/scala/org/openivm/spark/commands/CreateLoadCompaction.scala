@@ -21,6 +21,8 @@ import scala.util.control.NonFatal
   * The load therefore commits with the hook off, and the files it wrote are
   * then held in Delta's own counter as already considered. Later commits
   * compact under the table's unchanged policy once enough small files exist.
+  * The load fills at most half of that count: a load that reached it alone
+  * would only move the rewrite of the whole table into the first refresh.
   */
 private[commands] object CreateLoadCompaction {
 
@@ -67,8 +69,9 @@ private[commands] object CreateLoadCompaction {
           // Delta records a commit's small files even with the hook off, unless
           // `autoCompact.recordPartitionStats.enabled` is false. Counting them again
           // would leave the table that many files ahead of what it holds.
-          val missing = small - stats.maxNumFilesInTable(id)
-          if (missing > 0L) stats.merge(id, mutable.LinkedHashMap[Int, Long](unpartitioned.## -> missing))
+          val counted = small.min(conf.getConf(DeltaSQLConf.DELTA_AUTO_COMPACT_MIN_NUM_FILES).toLong / 2L)
+          val missing = counted - stats.maxNumFilesInTable(id)
+          if (missing != 0L) stats.merge(id, mutable.LinkedHashMap[Int, Long](unpartitioned.## -> missing))
           stats.markPartitionsAsCompacted(id, Set(unpartitioned))
           Some(small)
         }

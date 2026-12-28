@@ -1,6 +1,7 @@
 package org.openivm.spark.common
 
 import org.apache.spark.sql.{DataFrame, SparkSession}
+import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.analysis.{AnalysisContext, CTESubstitution, TimeTravelSpec, UnresolvedRelation}
 import org.apache.spark.sql.catalyst.expressions.SubqueryExpression
 import org.apache.spark.sql.catalyst.plans.logical.{Command, InsertIntoStatement, LogicalPlan, View}
@@ -39,6 +40,9 @@ object StatementSnapshots {
     val versions  = mutable.Map.empty[(String, Long), Snapshot]
     val relations = mutable.ArrayBuffer.empty[(SparkSession, Relations)]
     val values    = mutable.Map.empty[Any, Any]
+    // Per session, the analyses [[StatementRelations]] keeps. It checks each against the catalog before every use, so
+    // they outlast a lock.
+    val registrations = mutable.Map.empty[SparkSession, mutable.Map[TableIdentifier, LogicalPlan]]
   }
 
   private val scope = new ThreadLocal[Scope]
@@ -77,6 +81,10 @@ object StatementSnapshots {
     current.plans.clear()
     current.relations.clear()
   }
+
+  /** The analyses of relations the running statement keeps for `spark`, or None outside a statement. */
+  private[common] def relations(spark: SparkSession): Option[mutable.Map[TableIdentifier, LogicalPlan]] =
+    Option(scope.get).map(_.registrations.getOrElseUpdate(spark, mutable.Map.empty))
 
   /** `log`'s latest snapshot, as the running statement sees it. */
   def latest(log: DeltaLog): Snapshot = {

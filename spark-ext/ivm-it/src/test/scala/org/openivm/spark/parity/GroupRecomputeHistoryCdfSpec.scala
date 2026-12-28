@@ -9,7 +9,8 @@ import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
   * 200 s per view against 4 to 8 s for the stepwise program, so it stays opt-in.
   */
 class GroupRecomputeHistoryCdfSpec extends IvmParitySpecBase("group-recompute-history") with CdfMode {
-  override protected def extraSparkConf: Map[String, String] = Map("spark.openivm.profile.refresh" -> "true")
+  override protected def extraSparkConf: Map[String, String] =
+    Map("spark.openivm.profile.refresh" -> "true", "spark.openivm.delta.enableDeletionVectors" -> "true")
 
   private val keys = "day, household, channel, role"
 
@@ -60,6 +61,29 @@ class GroupRecomputeHistoryCdfSpec extends IvmParitySpecBase("group-recompute-hi
     }
     profile.count(_.getAs[String]("step_name") == "terminal_current_diff_merge") shouldBe 0
     profile.count(_.getAs[String]("step_name") == "group_recompute_diff") shouldBe 2
+    // Each refresh reports its parts: planning the recomputation, computing the changed rows, the write.
+    def steps(name: String): Int = profile.count(_.getAs[String]("step_name") == name)
+    steps("recompute_diff_plan") shouldBe 2
+    steps("recompute_diff_changed_rows_stage") shouldBe 2
+    steps("recompute_diff_merge") + steps("recompute_diff_append") shouldBe 2
+    steps("recompute_diff_merge") should be >= 1
+    // The query has no MAX_BY; the keyed-winner probe reports that as it did when it optimized the query first.
+    profile
+      .filter(_.getAs[String]("step_name") == "max_by_keyed_eligibility")
+      .map(_.getAs[String]("detail"))
+      .distinct shouldBe Array("winner_shape")
+    // A target this small is rewritten in place of a deletion-vector pass, and still in one commit per refresh.
+    val log      = org.apache.spark.sql.delta.DeltaLog.forTable(spark, mvDataLocation("history_counts"))
+    val snapshot = log.update()
+    org.apache.spark.sql.delta.commands.DeletionVectorUtils.deletionVectorsWritable(snapshot) shouldBe true
+    val commits = log.getChanges(1L, failOnDataLoss = true).map(_._2).toSeq
+    commits should have size 2
+    commits.flatten.collect { case c: org.apache.spark.sql.delta.actions.CommitInfo => c.operation } should contain(
+      "MERGE"
+    )
+    commits.flatten.collect {
+      case f: org.apache.spark.sql.delta.actions.AddFile if f.deletionVector != null => f
+    } shouldBe empty
     profile
       .filter(_.getAs[String]("step_name") == "execute_refresh_sql_stmt")
       .count(_.getAs[String]("detail").contains("stmt_kind=view_delta_ctas")) shouldBe 0
