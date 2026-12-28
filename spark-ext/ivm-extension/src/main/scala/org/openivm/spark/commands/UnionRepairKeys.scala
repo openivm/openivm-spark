@@ -745,9 +745,14 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
   }
 
   def restrict(current: DataFrame, keys: DataFrame, exclude: Boolean = false): DataFrame = {
-    val plan       = current.queryExecution.analyzed
-    val changePlan = keys.queryExecution.analyzed
-    val resolve    = current.sparkSession.sessionState.conf.resolver
+    val plan = current.queryExecution.analyzed
+    val raw  = keys.queryExecution.analyzed
+    // A key grouped from current can still have its output ID. Give it a distinct
+    // right-side attribute before building the null-safe equality.
+    val changePlan =
+      if (raw.output.exists(plan.outputSet.contains)) Project(raw.output.map(a => Alias(a, a.name)()), raw)
+      else raw
+    val resolve = current.sparkSession.sessionState.conf.resolver
     val conditions = changePlan.output.map { key =>
       val output = plan.output.find(a => resolve(a.name, key.name)).get
       EqualNullSafe(output, key): Expression
