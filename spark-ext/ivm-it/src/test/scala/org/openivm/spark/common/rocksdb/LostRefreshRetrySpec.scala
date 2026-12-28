@@ -139,9 +139,12 @@ class LostRefreshRetrySpec extends IvmParitySpecBase("lost-refresh-retry") with 
     f.skippedDelete(1, "b1")
     at(600)(unpublished(view)) shouldBe true
     val retried = generations()
+    published should have size 1
+    retried should contain allElementsOf published
     coldStart()
     withClue(s"compensation generations published $published, after the retry $retried: ") {
       at(86400)(f.run(view))
+      generations().intersect(retried) shouldBe empty
       assertMvCorrect(view, f.body(f.ledgers, "TIMESTAMP'2027-01-11 02:00:00'"))
     }
   }

@@ -148,8 +148,9 @@ object OpenIvmRocksDB {
     versionsIn(manifests).lastOption.foreach { version =>
       val txn = manifestTxn(manifests, version)
       def sealedCommit(db: RocksDB, internal: ColumnFamilyHandle): Boolean =
-        !hasRows(db, internal, skipHead = true) &&
-          headLineage(Option(db.get(internal, NativeHead)), version, txn, store).isDefined
+        !hasRows(db, internal, skipHead = true) && Option(db.get(internal, NativeHead)).exists { bytes =>
+          RocksDBCodec.splitComposite(bytes).take(3).map(RocksDBCodec.fromUtf8) == Seq(version.toString, txn, store)
+        }
 
       val sealedAlready = readOnly(path, None) { (db, families) =>
         sealedCommit(db, families.getOrElse(InternalTxnColumnFamilyName, throw new IOException(Incomplete)))
@@ -159,7 +160,29 @@ object OpenIvmRocksDB {
         val restored = new OpenIvmRocksDB(path.toString, OpenIvmRocksDBConf.default, Seq.empty)
         try
           restored.withSession {
-            restored.sealLegacyCommit(Some(store +: generation.toList))
+            val internal = restored.cf(InternalTxnColumnFamilyName)
+            if (!sealedCommit(restored.dbHandle, internal)) {
+              // An older writer preserves the native head but cannot advance it. Only a private restore may
+              // bridge that gap, and only across an uninterrupted retained suffix of legacy transactions.
+              Option(restored.dbHandle.get(internal, NativeHead)).foreach { bytes =>
+                val parts = RocksDBCodec.splitComposite(bytes).map(RocksDBCodec.fromUtf8)
+                val prior = parts.headOption
+                  .flatMap(v => scala.util.Try(v.toLong).toOption)
+                  .filter(v => v > 0 && v < version)
+                  .getOrElse(throw new IOException(Incomplete))
+                val suffix = versionsIn(manifests).filter(_ > prior)
+                if (
+                  parts.lift(2) != Some(store) || parts(1).isEmpty || parts.head != prior.toString ||
+                  suffix.size.toLong != version - prior ||
+                  !suffix.zipWithIndex.forall { case (v, i) =>
+                    v == prior + i + 1 && legacyCommit(restored.dbHandle, manifestTxn(manifests, v))
+                  } ||
+                  (Files
+                    .exists(manifests.resolve(s"$ManifestPrefix$prior")) && manifestTxn(manifests, prior) != parts(1))
+                ) throw new IOException(Incomplete)
+              }
+              restored.sealLegacyCommit(Some(store +: generation.toList), restoredHead = true)
+            }
             if (!sealedCommit(restored.dbHandle, restored.cf(InternalTxnColumnFamilyName)))
               throw new IOException(Incomplete)
           }
@@ -1587,8 +1610,8 @@ final class OpenIvmRocksDB(
       }
   }
 
-  private def sealLegacyCommit(lineage: => Option[Seq[String]]): Unit =
-    if (versionValue > 0L && !hasRows(dbHandle, cf(InternalTxnColumnFamilyName)))
+  private def sealLegacyCommit(lineage: => Option[Seq[String]], restoredHead: Boolean = false): Unit =
+    if (versionValue > 0L && !hasRows(dbHandle, cf(InternalTxnColumnFamilyName), skipHead = restoredHead))
       lineage.foreach { proof =>
         val txn = manifestTxn(manifestsDir, versionValue)
         if (!legacyCommit(dbHandle, txn)) throw new IOException(Incomplete)

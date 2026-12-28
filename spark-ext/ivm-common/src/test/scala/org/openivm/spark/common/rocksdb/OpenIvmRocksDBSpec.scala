@@ -4,7 +4,7 @@ import org.scalatest.funspec.AnyFunSpec
 import org.scalatest.matchers.should.Matchers
 
 import java.io.File
-import java.nio.file.Paths
+import java.nio.file.{Files, Paths}
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.{CountDownLatch, TimeUnit}
@@ -86,10 +86,10 @@ class OpenIvmRocksDBSpec extends AnyFunSpec with Matchers {
     }
 
   it("reseals a restored dependency store after a rollback wrote legacy commits past its head") {
-    val root  = newDbDir("rollback").getAbsoluteFile
-    val store = "streaming/dependencies/rocksdb"
-    val path  = root.toPath.resolve(store)
-    val key   = RocksDBCodec.utf8("dependency")
+    val root   = newDbDir("rollback").getAbsoluteFile
+    val store  = "streaming/dependencies/rocksdb"
+    val path   = root.toPath.resolve(store)
+    val key    = RocksDBCodec.utf8("dependency")
     def open() = new OpenIvmRocksDB(path.toString, OpenIvmRocksDBConf.default, Seq("meta"))
     // A standalone writer leaves the state-sync head untouched. Give its commits the released transaction format.
     def legacy(version: Int): Unit = {
@@ -97,13 +97,20 @@ class OpenIvmRocksDBSpec extends AnyFunSpec with Matchers {
       try db.withBatch(batch => db.put(batch, "meta", key, RocksDBCodec.utf8(version.toString)))
       finally db.close()
       val file = path.resolve(s"openivm-manifests/MANIFEST-$version")
-      val json = java.nio.file.Files.readString(file).replaceFirst(""""txnId":"[^"]+"""", s""""txnId":"1-$version"""")
-      java.nio.file.Files.writeString(file, json)
+      val json = Files.readString(file).replaceFirst(""""txnId":"[^"]+"""", s""""txnId":"1-$version"""")
+      Files.writeString(file, json)
     }
     try {
       legacy(1)
       OpenIvmRocksDB.sealRestoredStore(root.toPath, store, Some("upgrade"))
       (2 to 10).foreach(legacy)
+      val middle = path.resolve("openivm-manifests/MANIFEST-5")
+      val saved  = Files.readString(middle)
+      Files.delete(middle)
+      intercept[java.io.IOException](OpenIvmRocksDB.sealRestoredStore(root.toPath, store, Some("gap")))
+      Files.writeString(middle, saved.replace("1-5", UUID.randomUUID().toString))
+      intercept[java.io.IOException](OpenIvmRocksDB.sealRestoredStore(root.toPath, store, Some("mixed")))
+      Files.writeString(middle, saved)
       OpenIvmRocksDB.sealRestoredStore(root.toPath, store, Some("rollback"))
       OpenIvmRocksDB.sealRestoredStore(root.toPath, store, Some("rollback"))
       val restored = open()
