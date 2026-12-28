@@ -15,6 +15,7 @@ import scala.jdk.CollectionConverters._
 object OpenIvmHandlePublicationProbe extends Matchers {
   def main(args: Array[String]): Unit = {
     val parallel   = args(1).toBoolean
+    val limit      = args(2).toInt
     val root       = new File(args(0)).getCanonicalFile.toPath
     val storesRoot = root.resolve("stores")
     Files.createDirectories(storesRoot)
@@ -26,7 +27,7 @@ object OpenIvmHandlePublicationProbe extends Matchers {
       .config("spark.driver.host", "localhost")
       .config("spark.driver.bindAddress", "127.0.0.1")
       .config("spark.sql.warehouse.dir", root.resolve("warehouse").toString)
-      .config(OpenIvmRocksDBConf.NativeStoreLimitKey, "2")
+      .config(OpenIvmRocksDBConf.NativeStoreLimitKey, limit.toString)
       .config("spark.openivm.rocksdb.multiProcess", "false")
       .config(OpenIvmStateBarrier.ParallelCaptureKey, parallel.toString)
       .config("spark.openivm.stateSync.checkpoint.enabled", "false")
@@ -34,7 +35,7 @@ object OpenIvmHandlePublicationProbe extends Matchers {
     val paths    = Vector.tabulate(8)(i => storesRoot.resolve(s"store-$i").toString)
     val reopened = new AtomicInteger()
     try {
-      require(OpenIvmRocksDBMemory.shared.maxOpenStores == 2, "publication fixture requires a two-handle budget")
+      require(OpenIvmRocksDBMemory.shared.maxOpenStores == limit, "publication fixture requires its own handle budget")
       OpenIvmStateBarrier.withRootForTesting(storesRoot) {
         OpenIvmStateBarrier.register(spark)
         paths.zipWithIndex.foreach { case (path, index) =>
@@ -48,7 +49,11 @@ object OpenIvmHandlePublicationProbe extends Matchers {
         OpenIvmStateBarrier.withCaptureRootForTesting(storesRoot) {
           OpenIvmStateBarrier.captureDatabases(spark, jobs, reuse = false).size shouldBe paths.size
         }
-        reopened.get() should be > 0
+        paths.foreach { path =>
+          OpenIvmRocksDBRegistry.getOrOpen(spark, path, Seq("meta")).get("meta", RocksDBCodec.utf8("key"))
+        }
+        if (limit < paths.size) reopened.get() should be > 0
+        else reopened.get() shouldBe 0
         jobs.zipWithIndex.foreach { case ((_, checkpoint), index) =>
           val restored = new OpenIvmRocksDB(checkpoint.toString, OpenIvmRocksDBConf.default, Seq("meta"))
           try {
@@ -69,30 +74,31 @@ object OpenIvmHandlePublicationProbe extends Matchers {
         SparkSession.clearDefaultSession()
       }
     }
+  }
+}
 
-    class OpenIvmHandlePublicationSpec extends AnyFunSpec with Matchers {
-      Seq(false, true).foreach { parallel =>
-        it(s"publishes exact checkpoints after idle eviction with parallel capture $parallel") {
-          val root = new File(s"target/test-handle-publication-${UUID.randomUUID()}").getCanonicalFile.toPath
-          Files.createDirectories(root)
-          val jvm = java.lang.management.ManagementFactory.getRuntimeMXBean.getInputArguments.asScala
-            .filter(arg => arg.startsWith("--add-opens=") || arg.startsWith("--add-exports="))
-          val command = Seq(Paths.get(System.getProperty("java.home"), "bin", "java").toString) ++ jvm ++ Seq(
-            "-Xmx1g",
-            "-cp",
-            System.getProperty("java.class.path"),
-            "org.openivm.spark.common.rocksdb.OpenIvmHandlePublicationProbe",
-            root.toString,
-            parallel.toString
-          )
-          val log     = root.resolve("publication.log").toFile
-          val process = new ProcessBuilder(command: _*).redirectErrorStream(true).redirectOutput(log).start()
-          try {
-            process.waitFor(120, TimeUnit.SECONDS) shouldBe true
-            withClue(s"Publication child failed; see $log: ") { process.exitValue() shouldBe 0 }
-          } finally if (process.isAlive) process.destroyForcibly()
-        }
-      }
+class OpenIvmHandlePublicationSpec extends AnyFunSpec with Matchers {
+  Seq(false -> 2, true -> 2, true -> 16).foreach { case (parallel, limit) =>
+    it(s"publishes exact checkpoints with $limit native handles and parallel capture $parallel") {
+      val root = new File(s"target/test-handle-publication-${UUID.randomUUID()}").getCanonicalFile.toPath
+      Files.createDirectories(root)
+      val jvm = java.lang.management.ManagementFactory.getRuntimeMXBean.getInputArguments.asScala
+        .filter(arg => arg.startsWith("--add-opens=") || arg.startsWith("--add-exports="))
+      val command = Seq(Paths.get(System.getProperty("java.home"), "bin", "java").toString) ++ jvm ++ Seq(
+        "-Xmx1g",
+        "-cp",
+        System.getProperty("java.class.path"),
+        "org.openivm.spark.common.rocksdb.OpenIvmHandlePublicationProbe",
+        root.toString,
+        parallel.toString,
+        limit.toString
+      )
+      val log     = root.resolve("publication.log").toFile
+      val process = new ProcessBuilder(command: _*).redirectErrorStream(true).redirectOutput(log).start()
+      try {
+        process.waitFor(120, TimeUnit.SECONDS) shouldBe true
+        withClue(s"Publication child failed; see $log: ") { process.exitValue() shouldBe 0 }
+      } finally if (process.isAlive) process.destroyForcibly()
     }
   }
 }

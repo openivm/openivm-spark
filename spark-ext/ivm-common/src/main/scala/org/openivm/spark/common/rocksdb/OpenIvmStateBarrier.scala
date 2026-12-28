@@ -721,7 +721,7 @@ private[openivm] object OpenIvmStateBarrier {
                     captureError = error
                     throw error
                 } finally {
-                  try memory.releaseCheckpointHandle(job._1)
+                  try memory.releaseCheckpointHandle(job._1, count)
                   catch {
                     case cleanupError: Throwable =>
                       if (captureError == null) throw cleanupError

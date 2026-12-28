@@ -91,8 +91,11 @@ private[common] final class OpenIvmRocksDBMemory(val capacity: Long, nativeStore
       canEvict = evictOne()
   }
 
-  private[rocksdb] def releaseCheckpointHandle(path: String): Unit = {
-    val stores = synchronized { nativeStores.iterator.filter(_.path == path).toVector }
+  private[rocksdb] def releaseCheckpointHandle(path: String, headroom: Int): Unit = {
+    val stores = synchronized {
+      if (nativeStores.size > maxOpenStores - headroom) nativeStores.iterator.filter(_.path == path).toVector
+      else Vector.empty
+    }
     stores.foreach(_.tryEvictIdleNativeHandle())
   }
 
