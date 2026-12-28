@@ -6,7 +6,14 @@ import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.delta.DeltaLog
 import org.apache.spark.sql.delta.actions.AddCDCFile
-import org.openivm.spark.common.{CdfChangeAvailability, CdfWatermarkCatalog, DeltaTableVersion, FeatureGate, MvCatalog}
+import org.openivm.spark.common.{
+  CdfChangeAvailability,
+  CdfWatermarkCatalog,
+  DeltaTableVersion,
+  FeatureGate,
+  MvCatalog,
+  OpenIvmInputRebaselineRequiredException
+}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 class IdleSourceCheckpointSpec extends IvmParitySpecBase("idle-source-checkpoint") with CdfMode {
