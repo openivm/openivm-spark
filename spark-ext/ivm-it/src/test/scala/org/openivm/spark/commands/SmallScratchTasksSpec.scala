@@ -102,6 +102,9 @@ class SmallScratchTasksSpec extends IvmParitySpecBase("small-scratch-tasks") wit
     sql(s"CREATE MATERIALIZED VIEW eligible_status AS ${status("raw_status", "eligible")}")
     sql(s"CREATE MATERIALIZED VIEW daily AS ${units("eligible_status")}")
 
+    // Exercise the compiled scratch MERGE rather than the timing-dependent recompute-and-diff alternative.
+    IvmParitySpecBase.keepCompiledProgram(spark, "eligible_status")
+
     val changes = Seq[(String, () => Unit)](
       "inserts and updates" -> (() => {
         load(2000, 2020)
