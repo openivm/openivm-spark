@@ -594,8 +594,6 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
   private def broadcastMeasured(keys: LogicalPlan): JoinHint = keys match {
     case leaf: LogicalRDD if leaf.getTagValue(MeasuredDomain).isDefined =>
       JoinHint(None, Some(HintInfo(strategy = Some(BROADCAST))))
-    case leaf: LocalRelation if leaf.getTagValue(MeasuredDomain).isDefined =>
-      JoinHint(None, Some(HintInfo(strategy = Some(BROADCAST))))
     case Project(fields, child) =>
       val attrs = fields.collect {
         case a: Attribute           => a
@@ -995,17 +993,9 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
                 Iterator.single(n -> total)
               }
               .fold(0L -> 0L)((a, b) => (a._1 + b._1) -> (if (a._2 > budget - b._2) budget else a._2 + b._2))
-        val result = StreamingDatasetAccess.fromInternalRows(spark, data, frame.schema)
-        val relation =
-          if (forKeys && size <= 256L && bytes < math.min(small, 65536L)) {
-            // Only a complete measurement permits collecting the persisted domain.
-            val keys  = if (size == 0L) Seq.empty[InternalRow] else data.collect().toSeq
-            val local = LocalRelation(result.queryExecution.analyzed.output, keys)
-            local.setTagValue(MeasuredDomain, ())
-            StreamingDatasetAccess.ofRows(spark, local)
-          } else if (forKeys) measuredKeys(result, size, bytes, budget)
-          else result
         profile.appendStep(s"${name}_stage", s"rows=$size", (System.nanoTime() - start) / 1000000L)
+        val result   = StreamingDatasetAccess.fromInternalRows(spark, data, frame.schema)
+        val relation = if (forKeys) measuredKeys(result, size, bytes, budget) else result
         Staged(relation, size, forWrite && local && bytes < small, Some(bytes).filter(_ => forWrite || measure))
       }
     }

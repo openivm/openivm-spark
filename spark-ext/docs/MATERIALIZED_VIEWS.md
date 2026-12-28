@@ -3073,6 +3073,10 @@ queries, recovery or source-rebaselining work. Mixed batches keep their real cha
 multiplicities; floating-point bit patterns and malformed-text safeguards
 remain in force.
 
+The bounded terminal-projection fold also consolidates signed changes before
+publishing its replacement. A balanced restamp therefore consumes its input cut
+without replacing a terminal view's files, including with compact writes enabled.
+
 ## Opt-in running-window refresh
 
 Set `spark.openivm.refresh.windowRunningIncremental.enabled=true` before starting
@@ -3303,6 +3307,13 @@ use estimated or measured bytes to limit the number of writers. The target is
 `spark.databricks.delta.autoCompact.maxFileSize`. This does not require Spark
 to change the partitioning of cached plans. Already computed rows can be
 coalesced; larger inputs that still need computation are redistributed.
+
+Calendar key replacements plan their key producer before registering the SQL
+cache. Each repair consumer reads that same staged key set, so an explicit
+`spark.sql.optimizer.canChangeCachedPlanOutputPartitioning=false` does not force
+the producer to materialize every configured shuffle partition. The setting is
+not overridden, unrelated caller caches keep their partitioning, and the staged
+keys are unpersisted after the replacement.
 
 For keyed replacements and MERGEs that would otherwise write one file per
 shuffle partition, the refresh can enable Delta optimized write for the

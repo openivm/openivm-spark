@@ -3,7 +3,7 @@ package org.openivm.spark.commands
 import org.apache.spark.OpenIvmCostCountBus
 import org.apache.spark.sql.catalyst.plans.LeftSemi
 import org.apache.spark.sql.execution.joins.{BaseJoinExec, BroadcastHashJoinExec}
-import org.apache.spark.sql.execution.{LogicalRDD, QueryExecution, SparkPlan}
+import org.apache.spark.sql.execution.{QueryExecution, SparkPlan}
 import org.apache.spark.sql.util.QueryExecutionListener
 import org.openivm.spark.common.FeatureGate
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
@@ -37,19 +37,10 @@ class WindowDomainBroadcastCdfSpec extends IvmParitySpecBase("window-domain-broa
 
   /** Refreshes `name` incrementally and returns the physical plans of the rows it read for the affected partitions. */
   private def refresh(name: String): Seq[SparkPlan] = {
-    val plans   = mutable.Buffer.empty[SparkPlan]
-    val domains = mutable.Buffer.empty[LogicalRDD]
+    val plans = mutable.Buffer.empty[SparkPlan]
     val listener = new QueryExecutionListener {
       override def onSuccess(funcName: String, qe: QueryExecution, durationNs: Long): Unit =
-        if (funcName == "window_selected_rows") {
-          plans.synchronized(plans += qe.executedPlan)
-          domains.synchronized {
-            domains ++= qe.analyzed.collect {
-              case r: LogicalRDD if Option(r.rdd.name).exists(_.endsWith("_domain")) => r
-            }
-          }
-          ()
-        }
+        if (funcName == "window_selected_rows") plans.synchronized(plans += qe.executedPlan)
       override def onFailure(funcName: String, qe: QueryExecution, error: Exception): Unit = ()
     }
     spark.listenerManager.register(listener)
@@ -60,7 +51,6 @@ class WindowDomainBroadcastCdfSpec extends IvmParitySpecBase("window-domain-broa
         row.getAs[String]("outcome")
       } finally spark.listenerManager.unregister(listener)
     outcome shouldBe "incremental_executed"
-    domains.synchronized(domains.toList) shouldBe empty
     plans.synchronized(plans.toList)
   }
 
