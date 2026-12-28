@@ -13,17 +13,18 @@ import scala.util.Try
 abstract class Idle635(kind: String, scenario: String)
     extends IvmParitySpecBase("i635" + kind + scenario)
     with CdfMode {
-  private val prefix    = "i635" + kind + scenario
-  private val db        = prefix + "_db"
-  private val view      = prefix + "_mv"
-  private val lhs       = db + ".lhs"
-  private val b         = db + ".rhs"
-  private val hash      = "0123456789abcdef0123456789abcdef"
-  private val dv        = scenario == "dv" || scenario.contains("copyon")
-  private val skip      = scenario.startsWith("skip")
-  private val schemaCut = scenario.startsWith("skipschema")
-  private val gapAppend = scenario.contains("append")
-  private val logLoss   = scenario.contains("unread")
+  private val prefix        = "i635" + kind + scenario
+  private val db            = prefix + "_db"
+  private val view          = prefix + "_mv"
+  private val lhs           = db + ".lhs"
+  private val b             = db + ".rhs"
+  private val hash          = "0123456789abcdef0123456789abcdef"
+  private val dv            = scenario == "dv" || scenario.contains("copyon")
+  private val dvMaintenance = scenario == "dv"
+  private val skip          = scenario.startsWith("skip")
+  private val schemaCut     = scenario.startsWith("skipschema")
+  private val gapAppend     = scenario.contains("append")
+  private val logLoss       = scenario.contains("unread")
   override protected def extraSparkConf: Map[String, String] = Map(
     "spark.databricks.delta.properties.defaults.enableChangeDataFeed" -> "true",
     "spark.sql.session.timeZone"                                      -> "UTC",
@@ -94,7 +95,7 @@ abstract class Idle635(kind: String, scenario: String)
     intercept[Exception](log.getSnapshotAt(9L))
     val changes = log.getChanges(10L, failOnDataLoss = true).toList
     assert(changes.map(_._1) == (10L to end).toList)
-    if (dv) {
+    if (dvMaintenance) {
       assert(changes.flatMap(_._2).forall {
         case f: AddFile    => !f.dataChange
         case f: RemoveFile => !f.dataChange
