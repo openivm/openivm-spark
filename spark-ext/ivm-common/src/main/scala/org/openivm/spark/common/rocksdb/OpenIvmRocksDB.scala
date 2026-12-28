@@ -1336,9 +1336,8 @@ final class OpenIvmRocksDB(
     val handles = new java.util.ArrayList[ColumnFamilyHandle]()
     // RocksDB reserves 1.1 times the 64 MiB write buffer for each WAL and 4 MiB for each MANIFEST it writes, and an
     // open store keeps both, about 74 MiB for a few KiB of state. Writing without the reservation changes no byte and
-    // no sync. Each open also starts a new info log, of which RocksDB keeps 1,000 by default. The write buffers count
-    // An open WAL also retains up to 1 MiB in a file buffer outside the shared write-buffer manager. The write buffers count
-    // against the block cache every store shares.
+    // no sync. Each open also starts a new info log, of which RocksDB keeps 1,000 by default.
+    // A WAL's separate 1 MiB file buffer is outside the shared write-buffer manager, so cap it independently.
     val options = new DBOptions()
       .setCreateIfMissing(true)
       .setCreateMissingColumnFamilies(true)
