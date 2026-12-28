@@ -6,8 +6,9 @@ import org.scalatest.funspec.AnyFunSpec
 import org.scalatest.matchers.should.Matchers
 import org.scalatest.time.{Seconds, Span}
 
-import java.io.File
+import java.io.{File, IOException}
 import java.util.UUID
+import java.util.concurrent.{Callable, Executors, TimeUnit}
 import scala.jdk.CollectionConverters._
 import scala.util.Random
 
@@ -125,6 +126,49 @@ class OpenIvmRocksDBMemorySpec extends AnyFunSpec with Matchers with Eventually 
     }
   }
 
+  it("reclaims aggregate memtable charges across idle stores and dynamically created families") {
+    withMemory(OpenIvmRocksDBMemory.DefaultCapacity) { memory =>
+      val stores = Array.tabulate(854)(i =>
+        new OpenIvmRocksDB(newDir(s"pressure-$i"), OpenIvmRocksDBConf.default, Seq("meta"), memory = memory)
+      )
+      val pool = Executors.newFixedThreadPool(32)
+      try {
+        stores
+          .map(db =>
+            pool.submit(new Callable[Unit] {
+              override def call(): Unit = { db.load(); () }
+            })
+          )
+          .foreach(_.get(2, TimeUnit.MINUTES))
+        val writes = stores.zipWithIndex.map { case (db, i) =>
+          pool.submit(new Callable[Unit] {
+            override def call(): Unit = {
+              val rows = (0 until 16).map(k => key(k) -> value(16 << 10, i * 16 + k))
+              db.withBatch { batch =>
+                db.ensureColumnFamilyInBatch("dynamic")
+                rows.foreach { case (k, bytes) =>
+                  db.put(batch, "meta", k, bytes)
+                  db.put(batch, "dynamic", k, bytes)
+                }
+              }
+              Seq("meta", "dynamic").foreach { family =>
+                rows.foreach { case (k, bytes) =>
+                  db.get(family, k).exists(java.util.Arrays.equals(_, bytes)) shouldBe true
+                }
+              }
+            }
+          })
+        }
+        writes.foreach(_.get(2, TimeUnit.MINUTES))
+        memory.cache.getUsage should be <= memory.capacity
+      } finally {
+        pool.shutdownNow()
+        pool.awaitTermination(2, TimeUnit.MINUTES)
+        stores.foreach(_.close())
+      }
+    }
+  }
+
   it("opens state that RocksDB's defaults wrote, and RocksDB's defaults open what it writes") {
     val path    = newDir("compat")
     val written = (0 until 100).map(i => key(i) -> value(100, i))
@@ -149,6 +193,38 @@ class OpenIvmRocksDBMemorySpec extends AnyFunSpec with Matchers with Eventually 
       val files = db.getPropertiesOfAllTables(handles("meta")).asScala.values.toSeq
       files.map(file => Option(file.getFilterPolicyName).exists(_.nonEmpty)).sorted shouldBe Seq(false, true)
       files.map(_.getFormatVersion).distinct should have size 1
+    }
+
+    it("rolls back an interrupted logical transaction after memory pressure flushes its physical writes") {
+      withMemory(4L << 20) { memory =>
+        val path = newDir("pressure-rollback")
+        val db = new OpenIvmRocksDB(
+          path,
+          OpenIvmRocksDBConf.default.copy(maxWriteBatchBytes = 64L << 10),
+          Families,
+          memory = memory
+        )
+        db.load()
+        val original = Seq(key(0) -> value(1024, 0))
+        var flushes  = 0
+        try {
+          put(db, original)
+          db.setBeforeFlushHookForTesting(_ => flushes += 1)
+          intercept[IOException] {
+            db.withBatch { batch =>
+              (0 until 64).foreach(i => db.put(batch, "meta", key(i), value(64 << 10, i + 1)))
+              throw new IOException("interrupted before the logical manifest")
+            }
+          }.getMessage shouldBe "interrupted before the logical manifest"
+          flushes should be > 0
+          db.manifestVersions shouldBe Seq(1L)
+        } finally db.close()
+        val reopened = open(path, memory)
+        try {
+          assertRows(reopened, original)
+          reopened.prefixScan("meta", Array.emptyByteArray).size shouldBe 1
+        } finally reopened.close()
+      }
     }
   }
 }

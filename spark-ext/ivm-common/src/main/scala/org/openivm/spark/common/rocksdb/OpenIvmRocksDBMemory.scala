@@ -11,8 +11,10 @@ import org.slf4j.LoggerFactory
   * filter blocks of its open files outside any cache, and writes into its own 64 MiB write buffers, so a driver that
   * keeps hundreds of stores open has no bound on RocksDB's native memory. Every store instead reads through one LRU
   * block cache of `capacity` bytes, which also holds the index and filter blocks, and charges its write buffers to that
-  * cache through one write buffer manager of half the capacity. Past it, the store being written flushes them. The
-  * cache admits a block past its capacity rather than fail a read.
+  * cache through one write buffer manager targeting half the capacity. When pinned cache charges exceed that target,
+  * a physical write flushes all dirty families of its store, including small idle transaction families native pressure
+  * flushes can leave behind. Concurrent writes can transiently exceed the target; the cache admits a block past its
+  * capacity rather than fail a read. This is not a bound on total process RSS or allocations outside the cache.
   *
   * Whole-key bloom filters let a point read skip each file that cannot hold its key, as the reads of a retained chain's
   * stamps and checksums do across files that each span the key space (#522). Prefix scans still visit every file: their
@@ -36,6 +38,9 @@ private[common] final class OpenIvmRocksDBMemory(val capacity: Long) extends Aut
 
   /** Options for one column family. A store copies them when it opens, so the caller closes them once it is open. */
   def familyOptions(): ColumnFamilyOptions = new ColumnFamilyOptions().setTableFormatConfig(table)
+
+  // Native pressure-triggered flushes can leave small, idle families charged across many stores.
+  def shouldFlush: Boolean = cache.getPinnedUsage > capacity / 2L
 
   /** Frees the cache, the manager and the filter. Only once no store this memory opened is still open. */
   override def close(): Unit = {

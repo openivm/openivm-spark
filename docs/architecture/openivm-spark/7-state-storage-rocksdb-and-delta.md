@@ -255,6 +255,14 @@ read skips each file that cannot hold its key; a retained chain's blocks are rea
 filling the cache.  RocksDB ignores a file's filter block when it opens a store without
 these options, so state written before or after the change opens either way.
 
+When pinned cache charges exceed the write-buffer target, each physical write
+flushes all dirty column families of its own store. This includes small idle
+transaction families that native pressure-triggered flushes can leave charged
+across hundreds of stores. It neither acquires other stores' locks nor changes
+the commit manifest's durability ordering. The capacity is not a hard RSS limit:
+concurrent writes may transiently exceed it, and native allocations outside the
+cache still depend on open stores and families.
+
 ______________________________________________________________________
 
 ## 7.5 `MvMetadata` and well-known properties

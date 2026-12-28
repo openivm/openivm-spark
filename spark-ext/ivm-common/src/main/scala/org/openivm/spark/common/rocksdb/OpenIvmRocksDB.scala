@@ -770,6 +770,7 @@ final class OpenIvmRocksDB(
       localDb.write(writeOptions, batch)
       dirtySinceFlush = true
       dirtyColumnFamilies = dirtyColumnFamilies ++ stats.activeColumnFamilies
+      if (memory.shouldFlush) flushDirtyColumnFamilies(localDb)
       failed = false
     } finally {
       writeOptions.close()
