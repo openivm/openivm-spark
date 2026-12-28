@@ -189,11 +189,12 @@ that generation holds, and no other existing object:
 
 - A store unchanged since that generation is neither checkpointed nor read,
   and its files keep their entries. An open store is unchanged while its
-  `IDENTITY`, RocksDB sequence number, column families and transaction
-  manifests (their names, sizes and file identities) are. A store replaced by
-  a copy of itself has other files. A flush or compaction alone changes none
-  of them and keeps
-  the same rows, so the earlier capture still restores them. A closed store is
+  `IDENTITY` (both its contents and its file key, modification time and size),
+  RocksDB sequence number, column families and transaction manifests (their
+  names, sizes and file identities) are. Without a file key, the store is
+  recaptured. A copy has a different `IDENTITY` file even when neither store
+  has transaction manifests. A flush or compaction alone keeps the same rows,
+  so the earlier capture still restores them. A closed store is
   unchanged while its files are. This requires single-process RocksDB and V3
   selected before the capture.
 - A table file of a changed store, inline or not, keeps its entry without

@@ -1280,9 +1280,10 @@ object OpenIvmStateSync {
       families: Set[String]
   ): Option[String] =
     for {
-      identity <- storeIdentity(db)
-      listing  <- directorySignature(manifests, _.startsWith("MANIFEST-"), withTimes = true)
-    } yield s"$identity:$sequence:${families.toSeq.sorted.mkString(",")}:$listing"
+      identity    <- storeIdentity(db)
+      incarnation <- fileSignature(db.resolve("IDENTITY"))
+      listing     <- directorySignature(manifests, _.startsWith("MANIFEST-"), withTimes = true)
+    } yield s"$identity:$incarnation:$sequence:${families.toSeq.sorted.mkString(",")}:$listing"
 
   /** Whether the store at `db` is unchanged since the capture that recorded `state`. A write advances an open
     * store's sequence number, a column family added or dropped changes its families, and opening or writing a closed
@@ -1298,8 +1299,8 @@ object OpenIvmStateSync {
       case None => state.closed.exists(expected => closedStoreState(db).contains(expected))
     }
 
-  /** The state of the store at `db` just after its capture, read while the capture barrier still holds: the live
-    * transaction manifests are the ones captured, and their file identities show a store later replaced by a copy.
+  /** The state just after capture, read while the capture barrier still holds. The IDENTITY file signature also
+    * distinguishes a copied store when neither incarnation has transaction manifests.
     */
   private def capturedState(db: java.nio.file.Path, outcome: OpenIvmCheckpointReuse.Capture): StoreState =
     StoreState(
