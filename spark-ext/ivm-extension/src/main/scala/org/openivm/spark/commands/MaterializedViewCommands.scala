@@ -10867,18 +10867,38 @@ case class RefreshMaterializedViewCommand(
         (!recomputesInputs && (clocked || meta.queryHasJoin || meta.refreshType == RefreshTypeCode.WindowPartition ||
           meta.refreshType == RefreshTypeCode.GroupRecompute)) ||
           upstreamBySource.get(source).exists(_.usesBackingDataTable)
+      val classifierFailedSources = scala.collection.mutable.Set.empty[String]
+      def classifyCommits(source: String, startVersion: Long): BatchVerdict =
+        collectedCut.get(source).orElse(resolvedCdf.get(source).map(_.log.update())) match {
+          case Some(end) => DeltaCommitClassifier.classify(end, startVersion)
+          case None      => DeltaCommitClassifier.classify(spark, source, startVersion)
+        }
+      val earlyCdfVerdicts: Map[String, BatchVerdict] =
+        if (
+          cdfChangeBatches.isEmpty || !readsCdf || stateLag.nonEmpty || forcedFull || initializingPolicy ||
+          recomputesInputs || snapshotPinsByQualified.nonEmpty || executionSnapshotPinsByQualified.nonEmpty ||
+          layoutBatches.nonEmpty || wrapperResets.nonEmpty || connectedReplacements.nonEmpty || replacedSources.nonEmpty ||
+          !cdfChangeBatches.forall(_.hasBaseline)
+        ) Map.empty
+        else
+          cdfChangeBatches.groupBy(_.baseTable).flatMap { case (source, batches) =>
+            val startVersion = batches.map(_.startVersionExclusive).min
+            Try(classifyCommits(source, startVersion)).toOption.map(source -> _)
+          }.toMap
+      val cdfNoopSources = earlyCdfVerdicts.collect { case (source, BatchVerdict.Noop) => source }.toSet
+      val cdfNeedsAvailability = ordinaryCdf.filterNot(batch => cdfNoopSources.contains(batch.baseTable))
       val checkedCdf =
-        if (cdfChangeBatches.isEmpty || !readsCdf || stateLag.nonEmpty)
+        if (cdfNeedsAvailability.isEmpty || !readsCdf || stateLag.nonEmpty)
           CdfChangeAvailability.Checked(Map.empty, Map.empty)
         else
           profile.timeStep(
             "metadata_pre_sql",
-            s"phase=cdf_change_availability;source_count=${cdfChangeBatches.map(_.baseTable).distinct.size}"
+            s"phase=cdf_change_availability;source_count=${cdfNeedsAvailability.map(_.baseTable).distinct.size}"
           ) {
             RefreshPerf.timePhase(refreshId, viewLabel, "cdf_change_availability") {
               CdfChangeAvailability.check(
                 spark,
-                ordinaryCdf,
+                cdfNeedsAvailability,
                 proveAppend = tryCheckedUnionAppend,
                 resolved = if (collectInputs) inputCut.map { case (s, end) => s -> end.deltaLog }
                 else resolvedCdf.map { case (s, r) => s -> r.log } ++ appendLogs,
@@ -11088,12 +11108,6 @@ case class RefreshMaterializedViewCommand(
           } ++ changed
         } else sourceWatermarks
 
-      val classifierFailedSources = scala.collection.mutable.Set.empty[String]
-      def classifyCommits(source: String, startVersion: Long): BatchVerdict =
-        collectedCut.get(source).orElse(resolvedCdf.get(source).map(_.log.update())) match {
-          case Some(end) => DeltaCommitClassifier.classify(end, startVersion)
-          case None      => DeltaCommitClassifier.classify(spark, source, startVersion)
-        }
       lazy val cdfBatchVerdicts: Map[String, BatchVerdict] =
         cdfChangeBatches
           .groupBy(_.baseTable)
@@ -11105,6 +11119,7 @@ case class RefreshMaterializedViewCommand(
               else if (layoutBatches.contains(source)) BatchVerdict.Mutating
               else if (diffedReplacements.contains(source))
                 if (diffedReplacements(source)) BatchVerdict.Mutating else BatchVerdict.Noop
+              else if (earlyCdfVerdicts.contains(source)) earlyCdfVerdicts(source)
               else
                 try
                   profile.timeObservedStep("cdf_commit_classify", s"source=$source") {
