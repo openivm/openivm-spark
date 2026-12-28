@@ -189,10 +189,20 @@ class ProjectionDriftCineCdfSpec extends IvmParitySpecBase("projection-drift-cin
           // Exactly once: the first restatement rebuilds a drifted view, and later ones leave its table alone.
           if (round == 0 && drifted) backingVersion(view) should be > before else backingVersion(view) shouldBe before
           rebuilds(view) should have size (if (drifted) 1 else 0)
-          if (round > 0 || !drifted) refresh(view)._1 shouldBe "incremental_executed" else refresh(view)
+          // The UPDATE changes only seq and e, neither of which contributes to AVG(v) or COUNT(*).
+          val untouched = view == "pdc_avg" && round == 1
+          if (untouched) {
+            refresh(view)._1 shouldBe "runtime_empty_delta_skip"
+            backingVersion(view) shouldBe before
+          } else if (round > 0 || !drifted) refresh(view)._1 shouldBe "incremental_executed"
+          else refresh(view)
           assertMvCorrect(view, query)
+          val readerBefore = backingVersion(reader)
           cine(reader, readerQuery)
-          refresh(reader)._1 shouldBe "incremental_executed"
+          if (untouched) {
+            refresh(reader)._1 shouldBe "no_pending_deltas"
+            backingVersion(reader) shouldBe readerBefore
+          } else refresh(reader)._1 shouldBe "incremental_executed"
           assertMvCorrect(reader, readerQuery)
         }
       }
