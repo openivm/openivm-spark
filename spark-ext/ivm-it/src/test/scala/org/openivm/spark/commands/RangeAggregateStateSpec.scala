@@ -106,9 +106,9 @@ class RangeAggregateStateSpec extends IvmParitySpecBase("signed-interval-groups"
     sql("CREATE TABLE diff_entries (k STRING) USING DELTA")
     sql("INSERT INTO diff_segments VALUES ('a',1,3),('b',1,3),('c',2,5)")
     sql("INSERT INTO diff_entries VALUES ('a'),('b'),('c')")
-    val ranges = query.replace("segments", "diff_segments").replace("entries", "diff_entries")
-    val input = s"SELECT pos, active FROM ($ranges) r WHERE pos <= DAYOFMONTH(CURRENT_TIMESTAMP())"
-    val view  = "diff_ranges"
+    val ranges       = query.replace("segments", "diff_segments").replace("entries", "diff_entries")
+    val input        = s"SELECT pos, active FROM ($ranges) r WHERE pos <= DAYOFMONTH(CURRENT_TIMESTAMP())"
+    val view         = "diff_ranges"
     def at(day: Int) = java.time.Instant.parse(f"2026-03-$day%02dT10:00:00Z")
     def check(day: Int): Unit =
       assertMvCorrect(view, input.replace("CURRENT_TIMESTAMP()", s"TIMESTAMP '${at(day).toString}'"))

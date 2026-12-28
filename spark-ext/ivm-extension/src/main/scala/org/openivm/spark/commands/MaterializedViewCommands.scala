@@ -13132,15 +13132,34 @@ case class RefreshMaterializedViewCommand(
             state.updated(RangeAggregateState.Property, update.stamp)
           ) {
             pinned.verify(spark)
-            update.rows.write
-              .format("delta")
-              .mode("overwrite")
-              .option("replaceWhere", "true")
-              .option(
-                "userMetadata",
-                DeltaCommitClassifier.tagged(update.rows.sparkSession, DeltaCommitClassifier.WindowCdfCommit)
+            val target = spark.read.format("delta").load(meta.location).schema
+            if (
+              RecomputeDiff.supports(target) &&
+              ClockedCdf.sameColumns(
+                target.fields.toSeq.map(f => f.name -> f.dataType),
+                update.rows.schema.fields.toSeq.map(f => f.name -> f.dataType)
               )
-              .save(meta.location)
+            ) {
+              withSessionConf(
+                spark,
+                Map(
+                  DeltaCommitClassifier.CommitUserMetadataKey ->
+                    DeltaCommitClassifier.tagged(spark, DeltaCommitClassifier.WindowCdfCommit)
+                )
+              ) {
+                writeRecomputeDiff(update.rows, target)
+              }
+            } else {
+              update.rows.write
+                .format("delta")
+                .mode("overwrite")
+                .option("replaceWhere", "true")
+                .option(
+                  "userMetadata",
+                  DeltaCommitClassifier.tagged(update.rows.sparkSession, DeltaCommitClassifier.WindowCdfCommit)
+                )
+                .save(meta.location)
+            }
           }
           staleRanges ++= update.committed()
           result
