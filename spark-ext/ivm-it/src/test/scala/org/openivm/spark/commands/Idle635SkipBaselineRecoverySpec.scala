@@ -19,7 +19,7 @@ abstract class Idle635(kind: String, scenario: String)
   private val lhs       = db + ".lhs"
   private val b         = db + ".rhs"
   private val hash      = "0123456789abcdef0123456789abcdef"
-  private val dv        = scenario == "dv"
+  private val dv        = scenario == "dv" || scenario.contains("copyon")
   private val skip      = scenario.startsWith("skip")
   private val schemaCut = scenario.startsWith("skipschema")
   private val gapAppend = scenario.contains("append")
@@ -29,7 +29,8 @@ abstract class Idle635(kind: String, scenario: String)
     "spark.sql.session.timeZone"                                      -> "UTC",
     "spark.openivm.catalogPreservesColumnCase"                        -> "true",
     "spark.openivm.rocksdb.multiProcess"                              -> "false",
-    FeatureGate.StateSyncAsyncEnabledKey                              -> "false"
+    FeatureGate.StateSyncAsyncEnabledKey                              -> "false",
+    FeatureGate.RetainedCopyEnabledKey                                -> scenario.contains("copyon").toString
   )
   private def snap(name: String) = DeltaTableVersion.requireSnapshot(spark, name)
   private def query(left: String, right: String): String = kind match {
@@ -380,3 +381,6 @@ class Idle635InnerSchemaAppendAutoSpec extends Idle635("inner", "skipschemaappen
 class Idle635InnerSchemaUnreadSpec extends Idle635("inner", "skipschemaunread")
 
 class Idle635InnerSchemaUnreadAutoSpec extends Idle635("inner", "skipschemaunreadauto")
+
+class Idle635GroupSchemaCopyOnSpec           extends Idle635("group", "skipschemacopyon")
+class Idle635GroupSchemaAppendCopyOnAutoSpec extends Idle635("group", "skipschemaappendcopyonauto")

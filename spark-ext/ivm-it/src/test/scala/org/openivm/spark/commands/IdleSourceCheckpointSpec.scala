@@ -230,7 +230,9 @@ class IdleSourceCheckpointSpec extends IvmParitySpecBase("idle-source-checkpoint
 
     sql(s"ALTER MATERIALIZED VIEW ${input.view} RESUME INPUTS FROM CURRENT SNAPSHOT").collect()
     assertMvCorrect(input.view, beforeRows)
-    watermarks(input.view).values.toSet shouldBe Set(baselineVersion + 3L)
+    val afterResume = watermarks(input.view)
+    afterResume(input.source) shouldBe baselineVersion + 3L
+    afterResume(input.lookup) shouldBe baselineVersion
   }
 
   it("lets AUTO explicitly resume readable skipped history") {
@@ -247,7 +249,9 @@ class IdleSourceCheckpointSpec extends IvmParitySpecBase("idle-source-checkpoint
     DeltaTableVersion.requireLatest(spark, input.source) shouldBe baselineVersion + 3L
     sql(s"ALTER MATERIALIZED VIEW ${input.view} RESUME INPUTS FROM CURRENT SNAPSHOT").collect()
     assertMvCorrect(input.view, beforeRows)
-    watermarks(input.view).values.toSet shouldBe Set(baselineVersion + 3L)
+    val afterResume = watermarks(input.view)
+    afterResume(input.source) shouldBe baselineVersion + 3L
+    afterResume(input.lookup) shouldBe baselineVersion
   }
 
   it("refreshes incrementally after maintenance-only OPTIMIZE checkpoints v10") {

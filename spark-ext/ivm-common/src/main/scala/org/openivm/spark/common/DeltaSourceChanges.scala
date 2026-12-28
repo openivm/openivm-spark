@@ -179,7 +179,8 @@ object DeltaSourceChanges {
     private[spark] def retiresOriginalFiles: Boolean = firstRetirement.nonEmpty
     private[spark] def compactedBeforeImage: Boolean = firstRetirement.exists(_ <= beforeImageVersion)
     private[spark] def provablyAppendOnly: Boolean =
-      overwrites.isEmpty && metadataChanges.isEmpty && skipped.isEmpty && changes.forall(_.insertOnly)
+      overwrites.isEmpty && metadataChanges.isEmpty && changes.forall(_.insertOnly) &&
+        skippedChanges.forall(_.insertOnly)
 
     /** For each change commit after the last overwrite that a skipping reader skipped, the rows of the files it removed
       * and of those it added, each with its deletion vector. Such a reader keeps the removed rows and never sees the
