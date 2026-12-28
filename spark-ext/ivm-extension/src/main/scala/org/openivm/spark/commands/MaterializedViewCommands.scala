@@ -14106,8 +14106,13 @@ case class RefreshMaterializedViewCommand(
             CompactCdfWrite.priorState(signed.get, meta, provenTerminal) match {
               case Some(old) =>
                 profile.timeStep("terminal_projection_fold") {
-                  val next = NetProjection.replacement(old, signed.get, recordSmallGroup)
-                  CompactCdfWrite.publishTerminal(next, meta, profile)
+                  val changes = NetProjection.consolidateChanges(signed.get, recordSmallGroup)
+                  WindowRankOne.withStagedChanges(changes) { net =>
+                    if (!net.isEmpty) {
+                      val next = NetProjection.replacement(old, net, recordSmallGroup)
+                      CompactCdfWrite.publishTerminal(next, meta, profile)
+                    }
+                  }
                 }
               case None =>
                 projectionOutput = projectionTarget

@@ -37,7 +37,7 @@ class WindowDomainBroadcastCdfSpec extends IvmParitySpecBase("window-domain-broa
 
   /** Refreshes `name` incrementally and returns the physical plans of the rows it read for the affected partitions. */
   private def refresh(name: String): Seq[SparkPlan] = {
-    val plans = mutable.Buffer.empty[SparkPlan]
+    val plans   = mutable.Buffer.empty[SparkPlan]
     val domains = mutable.Buffer.empty[LogicalRDD]
     val listener = new QueryExecutionListener {
       override def onSuccess(funcName: String, qe: QueryExecution, durationNs: Long): Unit =

@@ -72,5 +72,5 @@ class CascadedUnreadChangesInterceptSpec
 
 class CascadedUnreadTerminalCdfSpec extends CascadedUnreadChangesSpec("cascade-unread-terminal") with CdfMode {
   override protected def extraSparkConf: Map[String, String] =
-    super.extraSparkConf + ("spark.sql.shuffle.partitions" -> "500")
+    super.extraSparkConf + ("spark.sql.shuffle.partitions" -> "16")
 }

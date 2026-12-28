@@ -21,10 +21,10 @@ class TinyDomainCdfSpec extends IvmParitySpecBase("tiny-domain") with CdfMode {
 
   Seq(0, 24000).foreach { width =>
     it(s"keeps only completely measured tiny domains local (key width: $width)") {
-      val prefix = s"wtd_left_$width"
-      val keyType = if (width == 0) "BIGINT" else "STRING"
-      val keyCount = if (width == 0) 100 else 10
-      val rowCount = if (width == 0) 5000 else 30
+      val prefix             = s"wtd_left_$width"
+      val keyType            = if (width == 0) "BIGINT" else "STRING"
+      val keyCount           = if (width == 0) 100 else 10
+      val rowCount           = if (width == 0) 5000 else 30
       def key(value: String) = if (width == 0) value else s"repeat(CAST($value AS STRING), $width)"
       sql(s"CREATE TABLE $prefix (id BIGINT, k $keyType) USING DELTA")
       sql(s"CREATE TABLE ${prefix}_d (k $keyType, value BIGINT) USING DELTA")
@@ -36,7 +36,9 @@ class TinyDomainCdfSpec extends IvmParitySpecBase("tiny-domain") with CdfMode {
       val distributedDomains = new AtomicInteger(0)
       val selectedPlans      = new AtomicInteger(0)
       (1 to 3).foreach { round =>
-        sql(s"UPDATE ${prefix}_d SET value = value + 100 WHERE k IN (${Seq(1, 2, 3).map(n => key(n.toString)).mkString(",")})")
+        sql(
+          s"UPDATE ${prefix}_d SET value = value + 100 WHERE k IN (${Seq(1, 2, 3).map(n => key(n.toString)).mkString(",")})"
+        )
         val jobs  = new AtomicInteger(0)
         val tasks = new AtomicInteger(0)
         val listener = new SparkListener with QueryExecutionListener {
@@ -77,8 +79,8 @@ class TinyDomainCdfSpec extends IvmParitySpecBase("tiny-domain") with CdfMode {
         assertMvCorrect(view, query)
       }
       selectedPlans.get() should be > 0
-    if (width == 0) distributedDomains.get() shouldBe 0
-    else distributedDomains.get() should be > 0
-  }
+      if (width == 0) distributedDomains.get() shouldBe 0
+      else distributedDomains.get() should be > 0
+    }
   }
 }
