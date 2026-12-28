@@ -43,6 +43,16 @@ private[commands] object WriteSizing {
     else rows.repartition(n)
   }
 
+  def append(rows: DataFrame, path: String): Unit = {
+    val spark  = rows.sparkSession
+    val output = sized(rows, rows.queryExecution.optimizedPlan.stats.sizeInBytes, computed = false)
+    // Retained CDF scans can have no usable estimate. Bin the actual output instead of inheriting every scan task.
+    val overrides = if (output eq rows) sliceConf(spark) else Map.empty[String, String]
+    MvCommandHelper.withSessionConf(spark, overrides) {
+      output.write.format("delta").mode("append").save(path)
+    }
+  }
+
   /** `rows` and its bytes: a cached result counted and regrouped onto its [[writers]], or any other `rows` as it is,
     * with none. Counting builds the cache that reading it would build anyway, on all of its partitions, so the
     * regrouping takes no parallelism from it.

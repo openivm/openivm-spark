@@ -11710,7 +11710,7 @@ case class RefreshMaterializedViewCommand(
             snapshot <- dateSourceSnapshot
           } yield (date, batch.endVersionInclusive, snapshot.metadata.id)
           return applyBoundedCdf(Seq(batch), "calendar_filter_append") {
-            dateAppends.get.write.format("delta").mode("append").save(meta.location)
+            WriteSizing.append(dateAppends.get, meta.location)
           }
         }
         profile.appendStep(
@@ -12451,7 +12451,7 @@ case class RefreshMaterializedViewCommand(
           val (plan, rows) = result.get
           calendarSet = Some(plan)
           return applyBoundedCdf(cdfChangeBatches, "calendar_set_append") {
-            rows.write.format("delta").mode("append").save(meta.location)
+            WriteSizing.append(rows, meta.location)
           }
         }
       }
@@ -12575,13 +12575,7 @@ case class RefreshMaterializedViewCommand(
       if (directCdfAppend.isDefined) {
         val (batch, rows) = directCdfAppend.get
         return applyBoundedCdf(Seq(batch), "direct_cdf_projection_append", projectionAppend = true) {
-          // A projection of the appends keeps a partition per file they read.
-          WriteSizing
-            .sized(rows, rows.queryExecution.optimizedPlan.stats.sizeInBytes, computed = false)
-            .write
-            .format("delta")
-            .mode("append")
-            .save(meta.location)
+          WriteSizing.append(rows, meta.location)
         }
       }
 
@@ -12727,7 +12721,7 @@ case class RefreshMaterializedViewCommand(
           )
         }
         return applyBoundedCdf(cdfChangeBatches, "direct_cdf_union_append", projectionAppend = true) {
-          unionCdfAppend.get.write.format("delta").mode("append").save(meta.location)
+          WriteSizing.append(unionCdfAppend.get, meta.location)
         }
       }
       // An unsupported UNION shape keeps the normal replacement and compiler decisions.
@@ -17052,7 +17046,7 @@ case class RefreshMaterializedViewCommand(
                     true
                   case SharedMaxByAggregateRule.Append =>
                     profile.timeStep("max_by_append") {
-                      programWrite(checked.rows.write.format("delta").mode("append").save(meta.location))
+                      programWrite(WriteSizing.append(checked.rows, meta.location))
                     }
                     true
                   case SharedMaxByAggregateRule.Replace(writers, _) =>
