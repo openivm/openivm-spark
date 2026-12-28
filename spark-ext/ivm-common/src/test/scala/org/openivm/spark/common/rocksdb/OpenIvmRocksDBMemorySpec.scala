@@ -155,6 +155,7 @@ class OpenIvmRocksDBMemorySpec extends AnyFunSpec with Matchers with Eventually 
                 }
               }
               Seq("meta", "dynamic").foreach { family =>
+                db.propertyForTesting(family, "rocksdb.block-cache-capacity") shouldBe memory.capacity
                 rows.foreach { case (k, bytes) =>
                   db.get(family, k).exists(java.util.Arrays.equals(_, bytes)) shouldBe true
                 }
@@ -173,6 +174,23 @@ class OpenIvmRocksDBMemorySpec extends AnyFunSpec with Matchers with Eventually 
         stores.foreach(_.close())
       }
     }
+  }
+
+  it("charges read-only WAL replay to the same process-wide budget") {
+    val memory = OpenIvmRocksDBMemory.shared
+    val path   = newDir("readonly")
+    val db     = open(path, memory)
+    val rows   = (0 until 8).map(i => key(i) -> value(256 << 10, i))
+    try {
+      put(db, rows)
+      val before = memory.cache.getPinnedUsage
+      OpenIvmRocksDB.readCommitted(path, Set("meta")) { reader =>
+        rows.foreach { case (k, v) => reader.get("meta", k).map(_.toSeq) shouldBe Some(v.toSeq) }
+        memory.cache.getPinnedUsage should be > before
+        ()
+      } shouldBe OpenIvmRocksDB.CommittedRead.Read(())
+      memory.cache.getPinnedUsage should be <= before
+    } finally db.close()
   }
 
   it("opens state that RocksDB's defaults wrote, and RocksDB's defaults open what it writes") {

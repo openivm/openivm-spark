@@ -23,7 +23,7 @@ object OpenIvmRocksDBConf {
   val MaxWriteBatchBytesKey          = "spark.openivm.rocksdb.writeBatch.maxBytes"
 
   /** Bytes of the one block cache that every store of the process reads through, with a write-buffer target
-    * of half its capacity (default 128m). Read once, from the Spark configuration of the application that opens
+    * of half its capacity (default 256m). Read once, from the Spark configuration of the application that opens
     * the first store: see [[OpenIvmRocksDBMemory]].
     */
   val BlockCacheSizeKey = "spark.openivm.rocksdb.blockCache.size"

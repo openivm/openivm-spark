@@ -65,7 +65,7 @@ ______________________________________________________________________
 
 All OpenIVM stores in a JVM share one block cache and write-buffer manager.
 Set `spark.openivm.rocksdb.blockCache.size` in the application's Spark
-configuration before its first store opens (default `128m`). Write buffers
+configuration before its first store opens (default `256m`). Write buffers
 target half that capacity and are charged to the same cache as data, index,
 and Bloom-filter blocks. Read-only opens and dynamically created column
 families use that cache too. Retained payload reads do not populate it.

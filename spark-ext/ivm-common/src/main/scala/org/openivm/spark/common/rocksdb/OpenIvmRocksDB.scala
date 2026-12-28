@@ -267,7 +267,7 @@ object OpenIvmRocksDB {
   private def readOnly[A](path: Path, checkpoint: Option[Path])(
       inspect: (RocksDB, Map[String, ColumnFamilyHandle]) => A
   ): A = {
-    val options       = new Options()
+    val options = new Options()
     val dbOptions = new DBOptions()
       .setMaxOpenFiles(SnapshotMaxOpenFiles)
       .setWriteBufferManager(OpenIvmRocksDBMemory.shared.writeBuffers)
@@ -470,8 +470,8 @@ object OpenIvmRocksDB {
     val dir             = Paths.get(path)
     def absent: Boolean = !Files.isRegularFile(dir.resolve("CURRENT"))
     if (absent) return CommittedRead.Absent
-    val committed     = committedTransactions(dir.resolve("openivm-manifests"))
-    val listOptions   = new Options()
+    val committed   = committedTransactions(dir.resolve("openivm-manifests"))
+    val listOptions = new Options()
     val options = new DBOptions()
       .setMaxOpenFiles(SnapshotMaxOpenFiles)
       .setWriteBufferManager(OpenIvmRocksDBMemory.shared.writeBuffers)

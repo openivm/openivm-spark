@@ -2,7 +2,15 @@ package org.openivm.spark.common.rocksdb
 
 import org.apache.spark.SparkEnv
 import org.apache.spark.network.util.JavaUtils
-import org.rocksdb.{BlockBasedTableConfig, BloomFilter, ColumnFamilyOptions, Env, LRUCache, Priority, WriteBufferManager}
+import org.rocksdb.{
+  BlockBasedTableConfig,
+  BloomFilter,
+  ColumnFamilyOptions,
+  Env,
+  LRUCache,
+  Priority,
+  WriteBufferManager
+}
 import org.slf4j.LoggerFactory
 
 /** The native memory that the OpenIVM RocksDB stores of a process share (#530).
@@ -57,7 +65,7 @@ private[common] final class OpenIvmRocksDBMemory(
 }
 
 private[common] object OpenIvmRocksDBMemory {
-  val DefaultCapacity: Long     = 128L << 20
+  val DefaultCapacity: Long     = 256L << 20
   private val HighPriorityRatio = 0.1
   private val BloomBitsPerKey   = 10.0
   private val log               = LoggerFactory.getLogger(classOf[OpenIvmRocksDBMemory])
