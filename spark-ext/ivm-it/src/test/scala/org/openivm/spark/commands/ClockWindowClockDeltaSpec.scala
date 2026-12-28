@@ -128,6 +128,24 @@ class ClockWindowClockDeltaSpec extends IvmParitySpecBase("clock-window-clock-de
     refreshed("cwcd_counts_v", query, hours(73)).keySet should not contain "clock_window_signed_aggregate"
   }
 
+  it("applies changed source images at the previous clock before sliding the new source") {
+    sql("CREATE TABLE cwcd_images (id INT, event_time TIMESTAMP, value INT) USING DELTA")
+    sql(s"""INSERT INTO cwcd_images VALUES (1, ${ts(hours(-46))}, 10), (2, ${ts(hours(-5))}, 3),
+           |(3, ${ts(hours(5))}, NULL), (4, ${ts(hours(-44))}, -8), (5, NULL, 100)""".stripMargin)
+    val query = s"SELECT COUNT(*) AS n, COUNT(value) AS nn, SUM(value) AS total FROM cwcd_images WHERE $window"
+    created("cwcd_images_mv", query)
+    sql(s"""INSERT INTO cwcd_images VALUES (6, ${ts(hours(-47))}, 6), (7, ${ts(hours(1))}, 7),
+           |(7, ${ts(hours(1))}, 7), (8, ${ts(hours(-4))}, NULL)""".stripMargin)
+    def signed(at: Instant): Unit =
+      refreshed("cwcd_images_mv", query, at)("clock_window_signed_aggregate") shouldBe "changed_source"
+    signed(hours(3))
+    sql(s"""UPDATE cwcd_images SET event_time = CASE WHEN id = 2 THEN ${ts(hours(6))}
+           |ELSE ${ts(hours(-45))} END, value = -5 WHERE id IN (2, 7)""".stripMargin)
+    signed(hours(7))
+    sql("DELETE FROM cwcd_images WHERE id IN (2, 3, 8)")
+    signed(hours(10))
+  }
+
   it("slides clock bands through a stable join without losing duplicate matches") {
     sql("CREATE TABLE cwcd_jf (id INT, event_time TIMESTAMP, amount INT) USING DELTA")
     sql("CREATE TABLE cwcd_jm (id INT, weight INT) USING DELTA")
