@@ -143,6 +143,7 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
       val join  = query.queryExecution.executedPlan.collectFirst { case j: BudgetedHashJoinExec => j }.get
       session.conf.set(BroadcastBoundedSides.BudgetKey, limit.toString)
       query.collect().length shouldBe 101
+      join.metrics("numOutputRows").value shouldBe 101L
       join.metrics("fallback").value shouldBe (if (limit == 10485760L) 0L else 1L)
       join.metrics("dataSize").value should be <= limit
       if (limit == 10485760L) join.metrics("dataSize").value should be > 0L

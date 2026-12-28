@@ -25,11 +25,20 @@ case class BudgetedHashJoinExec(
   private def shuffled                = SortMergeJoinExec(leftKeys, rightKeys, joinType, condition, left, right)
   override def output: Seq[Attribute] = shuffled.output
   override lazy val metrics: Map[String, SQLMetric] = Map(
+    "numOutputRows" -> SQLMetrics.createMetric(sparkContext, "number of output rows"),
     "dataSize" -> SQLMetrics.createSizeMetric(sparkContext, "built relation bytes broadcast"),
     "fallback" -> SQLMetrics.createMetric(sparkContext, "shuffle fallbacks")
   )
 
   override protected def doExecute(): RDD[InternalRow] = {
+    val outputRows = longMetric("numOutputRows")
+    executeJoin().mapPartitions(_.map { row =>
+      outputRows += 1L
+      row
+    }, preservesPartitioning = true)
+  }
+
+  private def executeJoin(): RDD[InternalRow] = {
     val budget = BroadcastBoundedSides.budget(session.sessionState.conf, domainBudget).min((8L << 30) - 1)
     val plan   = if (buildSide == BuildLeft) left else right
     val keys   = if (buildSide == BuildLeft) leftKeys else rightKeys
