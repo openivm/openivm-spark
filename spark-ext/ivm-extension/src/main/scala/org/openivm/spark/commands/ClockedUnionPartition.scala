@@ -98,7 +98,7 @@ private[commands] object ClockedUnionPartition {
       Some(
         ClockedCdf.Update(
           reason,
-          () => input.replaceKeys(affected, _ => current)(UnionRepairKeys.restrict(current, affected))
+          () => input.replaceKeys(affected, _ => current)(staged => UnionRepairKeys.restrict(current, staged))
         )
       )
     }
