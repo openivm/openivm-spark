@@ -1072,6 +1072,20 @@ or offset rewrite is introduced.
 
 ## Targeted streaming status polling
 
+For frequent Py4J reads, call the driver directly instead of issuing SQL:
+
+```python
+status = spark._jvm.org.openivm.spark.common.FabricStatusBridge
+result = status.showStreamingTables(spark._jsparkSession, "catalog.schema", "table_name")
+```
+
+`getSchemaJson()` and `getRows()` return the same schema and rows as targeted
+SHOW, without SQL execution events. Pass a SQL namespace (including backticks
+where needed) or `None` for the current namespace. The table must be a simple
+literal (`[A-Za-z0-9_]+`); use SQL for other names or patterns. Allow at least
+one second between SQL polls. Direct reads still validate ownership and read
+metadata; avoid a busy loop.
+
 `SHOW STREAMING TABLES [IN namespace] [LIKE 'pattern']` returns the existing nine status fields.
 LIKE uses Spark SHOW patterns (case-insensitive, `*` wildcard and `|` alternatives) on the unqualified table name, not the backtick-qualified `table_name` result. For a result identity `` `catalog`.`schema`.`table_name` ``, use `IN catalog.schema LIKE 'table_name'`; retain the fully qualified identity when validating the returned row.
 Simple literal LIKE names (`[A-Za-z0-9_]+`) resolve the one qualified target
