@@ -72,10 +72,10 @@ class IncrementalStateSyncCostSpec extends IncrementalStateSyncFixtures {
       objects.uploadedObjects shouldBe 0L
       write(spark, "a", rows("a", 2).take(20))
       OpenIvmStateSync.backupNow(spark)
-      // Only objects this publication wrote cost status calls: the pending and the installed upload. A namespace of
-      // its own needs no lookup first.
+      // A new namespace needs no lookup; verify each newly uploaded object once after it is installed.
       objects.uploadedObjects should be > 0L
-      objects.objectStatusCalls shouldBe 2L * objects.uploadedObjects
+      objects.objectStatusCalls shouldBe objects.uploadedObjects
+      objects.readBackBytes shouldBe objects.uploadedBytes
       val restored = restoreInto(spark)
       read(spark, restored, "a") shouldBe rows("a", 1) ++ rows("a", 2).take(20)
       read(spark, restored, "b") shouldBe rows("b", 1)
