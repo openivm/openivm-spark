@@ -167,6 +167,43 @@ class OwnLogCleanupSpec extends OwnLogCleanupScenarios("own-log-cleanup") {
     refreshed(views)
   }
 
+  it("acknowledges target maintenance on refreshes that write nothing, so quiet STRICT views outlive log cleanup") {
+    val src = source("olc_quiet")
+    sql("CREATE TABLE olc_quiet_dim (g STRING, label STRING) USING DELTA")
+    sql("INSERT INTO olc_quiet_dim VALUES ('a','A'),('b','B')")
+    val views = Seq(
+      "olc_quiet_agg" -> aggregate(src),
+      "olc_quiet_lj"  -> s"SELECT s.id, s.v, d.label FROM $src s LEFT JOIN olc_quiet_dim d ON s.g = d.g"
+    )
+    views.foreach { case (mv, query) => create(mv, query, strict = true) }
+    // Each cycle, maintenance commits to the views' tables, and the input gets maintenance or a row that is inserted
+    // and deleted again, so no refresh writes.
+    Seq("noop_fast_exit", "cdf_net_zero_skip", "noop_fast_exit").foreach { outcome =>
+      if (outcome == "noop_fast_exit") spark.sql(s"VACUUM $src RETAIN 168 HOURS").collect()
+      else {
+        sql(s"INSERT INTO $src VALUES (9,'c',90)")
+        sql(s"DELETE FROM $src WHERE id = 9")
+      }
+      views.foreach { case (mv, query) =>
+        vacuum(mv)
+        refresh(mv)._1 shouldBe outcome
+        assertMvCorrect(mv, query)
+      }
+    }
+    // A month later, log cleanup removes every commit through the last cycle's.
+    views.foreach { case (mv, _) =>
+      val head = mvDataVersion(mv)
+      age(mv, head)
+      vacuum(mv)
+      commits(mv).head shouldBe head + 1
+    }
+    newProcess()
+    refreshed(views, "no_pending_deltas")
+    sql(s"INSERT INTO $src VALUES (5,'a',50)")
+    sql(s"UPDATE $src SET v = v + 1 WHERE id = 2")
+    refreshed(views)
+  }
+
   it("keeps a chained parent and child incremental after log cleanup on both of their tables") {
     val src    = source("olc_chain")
     val parent = "olc_chain_p"

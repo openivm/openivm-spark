@@ -1,6 +1,7 @@
 package org.openivm.spark.commands
 
 import com.fasterxml.jackson.databind.ObjectMapper
+import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.parser.ParseException
 import org.openivm.spark.common.{FeatureGate, MvCatalog}
@@ -124,7 +125,7 @@ class DeltaInputSubscriptionSpec extends IvmParitySpecBase("delta-input-subscrip
     assertMvCorrect(mv, "SELECT * FROM VALUES (1),(2),(3),(1),(2),(3) AS t(k)")
     sql(s"CREATE OR REPLACE VIEW $alias AS SELECT id AS k, d FROM $raw WHERE deleted")
     val version = mvDataVersion(mv)
-    intercept[IllegalArgumentException](guarded(mv))
+    intercept[AnalysisException](guarded(mv)).getMessage should include("MATERIALIZED_VIEW_SUBSCRIPTION_CHANGE_REFUSED")
     mvDataVersion(mv) shouldBe version
   }
 
