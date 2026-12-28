@@ -3504,6 +3504,12 @@ retry. With no pending deletion, dropping a missing view with `IF EXISTS`
 neither opens the state-sync destination nor creates a snapshot. It does
 remove an initial load that an interrupted CREATE of that name left before
 certification, as described in [Streaming tables](STREAMING_TABLES.md).
+If an older CREATE failed while capturing a retained input, the next CREATE
+can report `Incomplete MV registration` even though no table exists.
+`DROP MATERIALIZED VIEW name` (with or without `IF EXISTS`) removes the
+unpublished input store and publishes its removal. It refuses a partial
+catalog record, an existing target, or state it cannot identify as an
+unpublished capture. Do not delete the state directory by hand.
 DROP deletes the storage it owns before the catalog entry. If that location
 remains, DROP fails and keeps the registration, so the same DROP can be retried.
 If DROP stops after the storage is gone, the retried DROP first removes the

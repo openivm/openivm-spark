@@ -1669,6 +1669,21 @@ final class OpenIvmRocksDB(
     finally manifests.close()
   }
 
+  /** Inspect user keys, not payloads: a retained input block can be tens of MiB. */
+  private[common] def onlyUserKeys(allowedFamilies: Set[String])(accept: (String, Array[Byte]) => Boolean): Boolean =
+    withNativeHandle("inspect_keys") {
+      val families = columnFamilyHandles.keySet - InternalTxnColumnFamilyName
+      families.subsetOf(allowedFamilies) && families.forall { family =>
+        val it = dbHandle.newIterator(cf(family))
+        try {
+          it.seekToFirst()
+          while (it.isValid && accept(family, it.key())) it.next()
+          it.status()
+          !it.isValid
+        } finally it.close()
+      }
+    }
+
   private[rocksdb] def withCheckpointIdentity[A](body: OpenIvmCheckpointReuse.Identity => A): Option[A] =
     withWriteLock {
       if (closed || conf.multiProcess || dbHandle == null) None

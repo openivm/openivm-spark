@@ -5134,9 +5134,12 @@ case class CreateMaterializedViewCommand(
                 // Held from before the first reverse-index write until publication or rollback cleans up.
                 MvCatalog.withLifecycle(isolated, create.name) {
                   val retry = new ManagedCreateRetry
-                  def attempt(): String = create.runCreate(
+                  def attempt(): String = {
+                    val retained = new RetainedCreateRegistration(isolated, create.name)
+                    retained.guard(create.runCreate(
                     isolated,
                     retry,
+                    retained,
                     profile,
                     sqlLog,
                     createUpstreamReadKeys.toSet,
@@ -5155,7 +5158,8 @@ case class CreateMaterializedViewCommand(
                       publication.metadataPublicationAttempted = attempted
                     },
                     meta => existing = Some(meta)
-                  )
+                    ))
+                  }
                   val outcome = retry.once(attempt())
                   // A view created before gets its extended statistics turned off once, when this CREATE restates it.
                   MvCatalog
@@ -5387,6 +5391,7 @@ case class CreateMaterializedViewCommand(
   private def runCreate(
       spark: SparkSession,
       retry: ManagedCreateRetry,
+      retained: RetainedCreateRegistration,
       profile: RefreshProfile,
       sqlLog: RefreshSqlLog,
       expectedUpstreamMvLockKeys: Set[String],
@@ -6515,7 +6520,8 @@ case class CreateMaterializedViewCommand(
                   scope,
                   clocked.map(_.now),
                   snapshotInputs = clocked.exists(_.plan.isInstanceOf[ClockWindow.Recompute]),
-                  decoded = clocked.flatMap(program => LatestDistinctSnapshot.textSource(program.plan))
+                  decoded = clocked.flatMap(program => LatestDistinctSnapshot.textSource(program.plan)),
+                  beforeCapture = () => retained.beforeCapture()
                 )
               }
             MvMetadata.changeWatermarkProperties(
@@ -6934,6 +6940,7 @@ case class CreateMaterializedViewCommand(
       if (protectBeforeLoad) Some(CreateLoadLease.acquire(spark, watermarkProps(InterceptLoadKey))) else None
     try {
       // The check above ran before the lease. A prune retires a load edge only while it holds the lease.
+      retained.beforeTableWrite()
       if (
         protectBeforeLoad && recoveredLoad.exists(recovered =>
           !MvCatalog.protectsLoad(
@@ -23195,6 +23202,9 @@ case class DropMaterializedViewCommand(
               LostViewState.requireUnread(spark, lost.get, "DROP MATERIALIZED VIEW")
               MvCatalog.withLifecycle(spark, name)(LostViewState.release(spark, lost.get))
               outcome = "drop_lost_state_released"
+              OpenIvmStateSync.retryDropBackup(spark)
+            case None if preflight.isEmpty && lost.isEmpty && RetainedCreateRegistration.drop(spark, name) =>
+              outcome = "drop_unpublished_retained_input"
               OpenIvmStateSync.retryDropBackup(spark)
             case None if ifExists =>
               outcome = "drop_missing_ignored"
