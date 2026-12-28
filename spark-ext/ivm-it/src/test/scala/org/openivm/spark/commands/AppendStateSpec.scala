@@ -215,6 +215,37 @@ class AppendStateSpec extends IvmParitySpecBase("append-state") with CdfMode {
     } finally spark.conf.unset(FeatureGate.HistoryInViewKey)
   }
 
+  it("refuses a reset of just one feed while the other feed's winners hold skipped history") {
+    val view = "apst_pair_mv"
+    def cut  = MvCatalog.lookup(spark, TableIdentifier(view)).get.properties(DeltaSourcePolicy.Property)
+    spark.conf.set(FeatureGate.HistoryInViewKey, "true")
+    try {
+      sql("CREATE TABLE apst_left (id BIGINT, arm STRING, part STRING, seq BIGINT, attr STRING) USING DELTA")
+      sql("CREATE TABLE apst_right (id BIGINT, arm STRING, part STRING, seq BIGINT) USING DELTA")
+      observe("apst_left", 0L, 3L, "'0'", "'v'")
+      deliver("apst_right", 3L, 6L, "'0'")
+      create(view, observations("apst_left", "apst_right", options))
+      deliver("apst_right", 6L, 8L, "'1'")
+      appendState(refresh(view)) shouldBe "ranked"
+      sql("DELETE FROM apst_right WHERE id = 6").collect()
+      refresh(view)
+      val before  = cut
+      val version = mvDataVersion(view)
+      sql("INSERT OVERWRITE apst_left VALUES (9, 'new', '2', 9, 'v')").collect()
+      val failure = intercept[Exception](refresh(view))
+      Iterator
+        .iterate[Throwable](failure)(_.getCause)
+        .takeWhile(_ != null)
+        .exists(_.isInstanceOf[DeltaInputs.HistoryInView]) shouldBe true
+      cut shouldBe before
+      mvDataVersion(view) shouldBe version
+      assertMvCorrect(view, observations("apst_left VERSION AS OF 1", "apst_right VERSION AS OF 2", ""))
+      sql("INSERT OVERWRITE apst_right VALUES (10, 'new', '2', 10)").collect()
+      refresh(view)
+      assertMvCorrect(view, observations("apst_left", "apst_right", ""))
+    } finally spark.conf.unset(FeatureGate.HistoryInViewKey)
+  }
+
   it("adds appended counts, sums and extremes to its stored groups, and skips change commits") {
     val columns = "(k STRING, v INT, ts TIMESTAMP, flag BOOLEAN)"
     sql(s"CREATE TABLE apst_ev $columns USING DELTA")

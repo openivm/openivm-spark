@@ -2829,6 +2829,18 @@ remain visible. It does not relax comparisons of ranks, computed expressions,
 row multiplicity, or other columns. Changes inside the bound cannot be
 distinguished from rounding by the sum alone.
 
+## Pinning a run's evaluation clock
+
+Set `spark.openivm.evaluationClock.instant` to one ISO-8601 instant (for
+example, the run's UTC start time) in each session before CREATE, EXPLAIN
+CREATE or REFRESH. Clear it after the run. Only clocks OpenIVM binds use
+this instant, at microsecond precision; ordinary Spark SQL is unaffected.
+`evaluation_clock.pinned` in refresh evidence identifies a matching pin.
+The command rejects future pins and pins at least
+`spark.openivm.evaluationClock.maxAgeSeconds` old (default 3600 seconds).
+REFRESH rejects a pin earlier than the view's recorded clock. Without a
+pin, statements use the normal evaluation clock.
+
 ## Clock windows (`CLOCK_WINDOW_RECOMPUTE`)
 
 A view that reads `current_timestamp()`, `now()` or `current_date()` anywhere

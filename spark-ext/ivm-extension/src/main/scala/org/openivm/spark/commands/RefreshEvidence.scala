@@ -550,6 +550,7 @@ object RefreshEvidence extends Logging {
         val value = node.putObject("evaluation_clock")
         value.put("micros", micros)
         value.put("instant", DateTimeUtils.microsToInstant(micros).toString)
+        EvaluationClock.pinned.foreach(at => value.put("pinned", DateTimeUtils.instantToMicros(at) == micros))
       case None => node.putNull("evaluation_clock")
     }
     node.put("clock_binding", binding)
