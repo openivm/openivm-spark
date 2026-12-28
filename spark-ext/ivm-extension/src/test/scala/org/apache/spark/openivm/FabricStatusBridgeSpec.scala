@@ -40,8 +40,17 @@ class FabricStatusBridgeSpec extends AnyFunSpec with StreamingTableTestFixture {
   it("returns SHOW status and paged events without SQL execution events") {
     spark.sql("OPENIVM INSIGHTS BEGIN REQUEST 'fpoll' RUN 'run' NODE 'model.poll'").collect()
     try {
+      def page(after: Long) = FabricStatusBridge.showOpenIvmInsights(spark, "fpoll", after, 1).getRows
+      val schema            = spark.sql("SHOW OPENIVM INSIGHTS FOR REQUEST 'fpoll' AFTER 0 LIMIT 1").schema
+      val first             = page(0L)
       spark.sql("OPENIVM INSIGHTS END REQUEST 'fpoll' STATUS SUCCEEDED").collect()
-      for (after <- Seq(0L, 1L, 100L))
+      val cursor    = first.get(0).getLong(schema.fieldIndex("next_sequence"))
+      val second    = page(cursor)
+      val sequences = Seq(first, second).map(_.get(1).getLong(schema.fieldIndex("sequence")))
+      sequences shouldBe Seq(1L, 2L)
+      val end = second.get(0).getLong(schema.fieldIndex("next_sequence"))
+      page(end).size() shouldBe 1
+      for (after <- Seq(0L, cursor, end))
         checkPoll(s"SHOW OPENIVM INSIGHTS FOR REQUEST 'fpoll' AFTER $after LIMIT 1") {
           FabricStatusBridge.showOpenIvmInsights(spark, "fpoll", after, 1)
         }
@@ -64,6 +73,7 @@ class FabricStatusBridgeSpec extends AnyFunSpec with StreamingTableTestFixture {
     checkPoll("SHOW STREAMING TABLES LIKE 'fpoll_missing'") {
       FabricStatusBridge.showStreamingTables(spark, null, "fpoll_missing")
     }
-    intercept[IllegalArgumentException](FabricStatusBridge.showStreamingTables(spark, null, "fpoll_*"))
+    for (pattern <- Seq("fpoll_*", "fpoll.target", "`fpoll_target`", "one|two"))
+      intercept[IllegalArgumentException](FabricStatusBridge.showStreamingTables(spark, null, pattern))
   }
 }
