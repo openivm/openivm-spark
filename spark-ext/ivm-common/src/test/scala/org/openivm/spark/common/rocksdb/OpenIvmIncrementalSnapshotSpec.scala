@@ -2,6 +2,7 @@ package org.openivm.spark.common.rocksdb
 
 import java.io.{ByteArrayInputStream, ByteArrayOutputStream, DataInputStream, DataOutputStream, File, IOException}
 import java.nio.file.{Files, Path}
+import java.util.UUID
 import java.util.zip.DeflaterOutputStream
 
 import org.apache.hadoop.conf.Configuration
@@ -16,11 +17,17 @@ class OpenIvmIncrementalSnapshotSpec extends AnyFunSpec with Matchers {
 
   private val fs = FileSystem.getLocal(new Configuration()).getRawFileSystem
 
+  /** A new publication's namespace. */
+  private def namespace(): Option[String] = Some(f"${System.currentTimeMillis()}%019d-${UUID.randomUUID()}")
+
   private class Fixture(val dir: Path) {
     val source: File        = Files.createDirectory(dir.resolve("source")).toFile
     val control: RemotePath = new RemotePath(dir.toUri)
     val receipts            = new Receipts
     val files               = scala.collection.mutable.ArrayBuffer.empty[File]
+    private var base        = Option.empty[Writer]
+
+    def writer(): Writer = new Writer(fs, control, namespace(), receipts)
 
     def write(name: String, data: Array[Byte]): File = {
       val file = new File(source, name)
@@ -30,13 +37,16 @@ class OpenIvmIncrementalSnapshotSpec extends AnyFunSpec with Matchers {
       file
     }
 
-    def publish(name: String, input: Seq[File] = files.toVector): Writer = {
+    /** Publishes into space, reusing the objects of the previous publication as a confirmed generation's. */
+    def publish(name: String, input: Seq[File] = files.toVector, space: Option[String] = namespace()): Writer = {
       val manifest = Files.createDirectory(dir.resolve(name)).resolve(ManifestName).toFile
-      val writer   = new Writer(fs, control, receipts)
-      val digest   = pack(source, input, manifest, writer, _ => ())
+      val writer =
+        new Writer(fs, control, space, receipts, base.fold(Iterable.empty[Ref])(_.references), trusted = true)
+      val digest = pack(source, input, manifest, writer, _ => ())
       digest shouldBe OpenIvmSnapshotArchive.sha256(manifest)
-      manifest.length() shouldBe RootBytes
+      Seq(RootBytes.toLong, LegacyRootBytes.toLong) should contain(manifest.length())
       writer.committed()
+      base = Some(writer)
       writer
     }
 
@@ -60,7 +70,7 @@ class OpenIvmIncrementalSnapshotSpec extends AnyFunSpec with Matchers {
       val out    = new DataOutputStream(new DeflaterOutputStream(buffer))
       try write(out)
       finally out.close()
-      val ref      = new Writer(fs, control, receipts).put(buffer.toByteArray)
+      val ref      = writer().put(buffer.toByteArray)
       val manifest = dir.resolve(name).resolve(ManifestName)
       val old      = Files.readAllBytes(manifest)
       val root     = new DataOutputStream(Files.newOutputStream(manifest))
@@ -121,6 +131,24 @@ class OpenIvmIncrementalSnapshotSpec extends AnyFunSpec with Matchers {
     }
   }
 
+  it("counts distinct encoded objects across carried and repacked copies of a multi-block file") {
+    fixture { f =>
+      val bytes     = Array.fill[Byte](BlockBytes + 1024 * 1024)(1)
+      val a         = f.write("a", bytes)
+      val b         = f.write("b", bytes)
+      val initial   = f.writer()
+      val inventory = packInventory(f.source, Seq(a, b), f.dir.resolve("initial").toFile, initial, _ => ())._2
+      initial.committed()
+      Seq(Seq.empty[File], Seq(a), Seq(b)).zipWithIndex.foreach { case (files, i) =>
+        val writer = new Writer(fs, f.control, namespace(), f.receipts, inventory.objects, trusted = true)
+        packInventory(f.source, files, f.dir.resolve(s"repeat-$i").toFile, writer, _ => (), inventory.files)
+        writer.uploadedObjects shouldBe 0L
+        writer.reusedObjects shouldBe initial.uploadedObjects
+        writer.reusedBytes shouldBe initial.uploadedBytes
+      }
+    }
+  }
+
   it("round trips a multi-block file, changes just its tail and reuses an identical capture") {
     fixture { f =>
       val bytes = new Array[Byte](BlockBytes + 100)
@@ -160,7 +188,7 @@ class OpenIvmIncrementalSnapshotSpec extends AnyFunSpec with Matchers {
       val stream = new DeflaterOutputStream(buffer)
       try stream.write(bytes ++ Array[Byte](7))
       finally stream.close()
-      val oversized = new Writer(fs, f.control, f.receipts).put(buffer.toByteArray)
+      val oversized = f.writer().put(buffer.toByteArray)
       f.publish("bad")
       f.replaceLeaf("bad") { out =>
         out.writeByte(0)
@@ -187,7 +215,7 @@ class OpenIvmIncrementalSnapshotSpec extends AnyFunSpec with Matchers {
 
       def publish(name: String, data: Array[Byte]): Unit = {
         f.publish(name)
-        val ref = new Writer(fs, f.control, f.receipts).put(data)
+        val ref = f.writer().put(data)
         f.replaceLeaf(name) { out =>
           out.writeByte(0)
           out.writeInt(1)
@@ -230,10 +258,12 @@ class OpenIvmIncrementalSnapshotSpec extends AnyFunSpec with Matchers {
             override def getEtag: String = etag
           }
       }
-      val one      = Array[Byte](1, 2, 3)
-      val two      = Array[Byte](4, 5, 6)
+      val one = Array[Byte](1, 2, 3)
+      val two = Array[Byte](4, 5, 6)
+      // Each publication descends from a generation that holds `one`, and checks it before it keeps it.
+      val kept     = new Writer(tagged, f.control, namespace(), new Receipts).put(one)
       val receipts = new Receipts(capacity = 1)
-      def writer   = new Writer(tagged, f.control, receipts)
+      def writer   = new Writer(tagged, f.control, namespace(), receipts, Seq(kept))
       val failed   = writer
       failed.put(one)
       val first = writer
@@ -258,8 +288,41 @@ class OpenIvmIncrementalSnapshotSpec extends AnyFunSpec with Matchers {
       weak.put(one)
       weak.committed()
       val last = writer
-      last.put(one)
+      last.put(one) shouldBe kept
       last.readBackBytes shouldBe 3L
+      last.uploadedObjects shouldBe 0L
+    }
+  }
+
+  it("round trips references to both namespaces, and restores an inventory that mixes them") {
+    val digest = "ab" * 32
+    val space  = namespace()
+    Seq(Ref(100, digest) -> LegacyRefBytes, Ref(100, digest, space) -> RefBytes).foreach { case (ref, size) =>
+      val data = new ByteArrayOutputStream()
+      ref.write(new DataOutputStream(data))
+      data.size() shouldBe size
+      readRef(new DataInputStream(new ByteArrayInputStream(data.toByteArray))) shouldBe ref
+    }
+    Ref(100, digest).name shouldBe "ab/" + digest
+    Ref(100, digest, space).name shouldBe space.get + "/" + digest
+    fixture { f =>
+      val bytes = new Array[Byte](BlockBytes + 100)
+      new java.util.Random(7L).nextBytes(bytes)
+      val large = f.write("mvs/a/rocksdb/000001.sst", bytes)
+      f.write("mvs/a/rocksdb/CURRENT", "MANIFEST-00001\n".getBytes("UTF-8"))
+      // As builds before namespaces published it.
+      f.publish("shared", space = None).references.map(_.namespace) shouldBe Set(None)
+      val added = new Array[Byte](20000)
+      new java.util.Random(8L).nextBytes(added)
+      f.write("mvs/a/rocksdb/000002.sst", added)
+      // The next publication keeps the shared objects of the unchanged file, and writes the rest into its namespace.
+      val next = f.publish("next")
+      next.uploadedBytes should be < 64L * 1024L
+      next.references.map(_.namespace.isDefined) shouldBe Set(false, true)
+      val restored = f.restore("next")
+      OpenIvmSnapshotArchive.sha256(new File(restored, "mvs/a/rocksdb/000001.sst")) shouldBe OpenIvmSnapshotArchive
+        .sha256(large)
+      Files.readAllBytes(new File(restored, "mvs/a/rocksdb/000002.sst").toPath) shouldBe added
     }
   }
 
@@ -283,7 +346,7 @@ class OpenIvmIncrementalSnapshotSpec extends AnyFunSpec with Matchers {
           }
         }
         intercept[IOException](
-          new Writer(replaced, f.control, f.receipts).put(Array[Byte](1, 2, 3))
+          new Writer(replaced, f.control, namespace(), f.receipts).put(Array[Byte](1, 2, 3))
         ).getMessage should include("checksum")
       }
     }
@@ -340,7 +403,7 @@ class OpenIvmIncrementalSnapshotSpec extends AnyFunSpec with Matchers {
       f.write("one", Array.fill[Byte](10000)(1))
       f.write("two", Array.fill[Byte](10000)(2))
       val manifest = f.dir.resolve("failed").toFile
-      val writer   = new Writer(remote, f.control, f.receipts)
+      val writer   = new Writer(remote, f.control, namespace(), f.receipts)
       intercept[IOException](pack(f.source, f.files.toVector, manifest, writer, _ => ())) shouldBe failure
       active.get() shouldBe 0
       manifest.exists() shouldBe false
@@ -414,10 +477,25 @@ class OpenIvmIncrementalSnapshotSpec extends AnyFunSpec with Matchers {
       f.replaceLeaf("bomb")(_.write(new Array[Byte](256 * 1024 + 1)))
       intercept[IOException](f.restore("bomb")).getMessage should include("page encoding")
     }
-    Seq(Ref(0, "0" * 64), Ref(BlockBytes + 1, "0" * 64), Ref(100, "../" + "0" * 61)).foreach { ref =>
+    Seq(
+      Ref(0, "0" * 64),
+      Ref(BlockBytes + 1, "0" * 64),
+      Ref(100, "../" + "0" * 61),
+      Ref(0, "0" * 64, namespace()),
+      Ref(100, "../" + "0" * 61, namespace())
+    ).foreach { ref =>
       val data = new ByteArrayOutputStream()
       ref.write(new DataOutputStream(data))
       intercept[IOException](readRef(new DataInputStream(new ByteArrayInputStream(data.toByteArray))))
+    }
+    // A namespace whose time stamp is negative, and one cut short.
+    val negative = new ByteArrayOutputStream()
+    val out      = new DataOutputStream(negative)
+    out.writeInt(100 | Int.MinValue)
+    out.writeBytes("0" * 64)
+    Seq(-1L, 0L, 0L).foreach(out.writeLong)
+    Seq(negative.toByteArray, negative.toByteArray.dropRight(1)).foreach { bytes =>
+      intercept[IOException](readRef(new DataInputStream(new ByteArrayInputStream(bytes))))
     }
   }
 
@@ -425,7 +503,7 @@ class OpenIvmIncrementalSnapshotSpec extends AnyFunSpec with Matchers {
     fixture { f =>
       val file     = f.write("file", Array[Byte](1, 2, 3))
       val manifest = new File(f.dir.toFile, "manifest")
-      val writer   = new Writer(fs, f.control, f.receipts)
+      val writer   = f.writer()
       intercept[IOException](pack(f.source, Seq(file), manifest, writer, p => Files.write(p.toPath, Array[Byte](1))))
       manifest.exists() shouldBe false
       Thread.currentThread().interrupt()
