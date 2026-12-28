@@ -581,7 +581,7 @@ private[commands] object ClockDelta extends PredicateHelper {
     }.toEither.left.map(failure => s"the plan could not be analyzed (${failure.getClass.getSimpleName})")
 
   /** `value` at `micros` in `zone`, as Catalyst holds it. */
-  private def valueAt(spark: SparkSession, value: Expression, zone: String, micros: Long): Option[Any] = {
+  private[commands] def valueAt(spark: SparkSession, value: Expression, zone: String, micros: Long): Option[Any] = {
     val bound = EvaluationClock.bind(value, zone, micros).transformUp { case r: RuntimeReplaceable => r.replacement }
     if (bound.references.nonEmpty || MaintainedReads.clocked(bound)) None
     else
