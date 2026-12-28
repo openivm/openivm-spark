@@ -244,6 +244,34 @@ the exact cuts of its RocksDB-catalog readers.
 A per-source watermark can reject old rows.  A per-MV `consumed` marker can
 reject already-applied rows.  The remaining rows are sorted by transaction time.
 
+### Native memory
+
+Every store a process opens reads through one RocksDB block cache, `OpenIvmRocksDBMemory`
+(#530). It holds the data, index and filter blocks of every column family of every store,
+and the stores' write buffers count against it through one write buffer manager of half
+its size. `spark.openivm.rocksdb.blockCache.size` sizes it (default `128m`), read once
+when the process opens its first store.  Files carry whole-key bloom filters, so a point
+read skips each file that cannot hold its key; a retained chain's blocks are read without
+filling the cache.  RocksDB ignores a file's filter block when it opens a store without
+these options, so state written before or after the change opens either way.
+
+Column families use 16 KiB allocation arenas so small idle transaction families
+do not reserve megabytes each. One cache shard avoids stranded per-shard capacity
+when write-buffer reservations are pinned. Native background flushes reclaim
+write buffers; application writes no longer force synchronous pressure flushes.
+The write-buffer manager enables backpressure, but writes use `no_slowdown` so
+an exhausted budget cannot trap a thread indefinitely inside JNI. Only the
+pre-write `Incomplete / Write stall` refusal is retried, interruptibly, for up
+to 60 seconds per physical batch. Exhaustion then raises an explicit write-admission
+error; other native failures propagate immediately. This also handles budgets too
+small for the fixed overhead of idle open stores, which no flush can reclaim.
+
+This policy neither acquires other stores' locks nor changes the commit manifest's
+durability ordering. The capacity is a target, not a hard RSS limit: concurrent
+writes may transiently exceed it, and native allocations outside the cache still
+depend on open stores and families. Lower memory budgets trade buffer space for
+background I/O and admission latency.
+
 ______________________________________________________________________
 
 ## 7.5 `MvMetadata` and well-known properties
