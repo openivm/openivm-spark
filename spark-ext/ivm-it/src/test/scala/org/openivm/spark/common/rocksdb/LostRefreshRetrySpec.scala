@@ -164,13 +164,17 @@ class LostRefreshRetrySpec extends IvmParitySpecBase("lost-refresh-retry") with 
     sql(s"ALTER MATERIALIZED VIEW $view SET REFRESH POLICY AUTO").collect()
     sql(s"INSERT INTO $src VALUES (2)")
     unpublished(view) shouldBe true
-    val before = mvDataVersion(view)
+    val before  = mvDataVersion(view)
+    val written = MvCatalog.lookup(spark, TableIdentifier(view)).get
+    before shouldBe written.lastVersion
     coldStart()
     intercept[org.apache.spark.sql.AnalysisException] {
       sql(s"ALTER MATERIALIZED VIEW $view SET REFRESH POLICY INCREMENTAL STRICT").collect()
     }.getMessage should include("MATERIALIZED_VIEW_SUBSCRIPTION_CHANGE_REFUSED")
     mvDataVersion(view) shouldBe before
-    refreshMv(view)
+    val restored = MvCatalog.lookup(spark, TableIdentifier(view)).get
+    restored.lastVersion should be < before
+    restored.refreshPolicy shouldBe written.refreshPolicy
     assertMvCorrect(view, body)
   }
 }
