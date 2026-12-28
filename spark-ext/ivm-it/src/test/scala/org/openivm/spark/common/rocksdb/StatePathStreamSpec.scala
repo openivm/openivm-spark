@@ -59,7 +59,7 @@ class StatePathStreamSpec extends IvmParitySpecBase("state-path-stream") with Cd
     sql(s"CREATE TABLE ${prefix}_src (id INT) USING DELTA")
     sql(s"CREATE TABLE ${prefix}_labels (id INT, label STRING) USING DELTA")
     sql(s"INSERT INTO ${prefix}_labels VALUES (1, 'a'), (2, 'b')")
-    sql(s"INSERT INTO ${prefix}_src VALUES (1), (2)")
+    sql(s"INSERT INTO ${prefix}_src VALUES (1), (1), (2)")
   }
 
   // An event, and the label it joins, that arrive between runs.
@@ -74,8 +74,14 @@ class StatePathStreamSpec extends IvmParitySpecBase("state-path-stream") with Cd
       StreamingTableMetadata.resolveDeltaTarget(spark, Seq(s"${prefix}_st"), requireTableIdMarker = true)
     )
 
-  private def rows(prefix: String): Set[(Int, String)] =
-    spark.table(s"${prefix}_st").collect().map(r => r.getInt(0) -> r.getString(1)).toSet
+  private def assertRows(prefix: String, rows: Seq[(Int, String)]): Unit = {
+    val session = spark
+    import session.implicits._
+    val expected = rows.toDF("id", "label")
+    val actual   = spark.table(s"${prefix}_st").select("id", "label")
+    actual.exceptAll(expected).count() shouldBe 0L
+    expected.exceptAll(actual).count() shouldBe 0L
+  }
 
   it("resumes a stream and its retained lookup in an application whose local state root is another directory") {
     sources("spst_a")
@@ -84,7 +90,7 @@ class StatePathStreamSpec extends IvmParitySpecBase("state-path-stream") with Cd
     arrive("spst_a", 3)
     nextRun(Some("_openivm_a"))
     issue("spst_a")
-    rows("spst_a") shouldBe Set(1 -> "a", 2 -> "b", 3 -> "l3")
+    assertRows("spst_a", Seq(1 -> "a", 1 -> "a", 2 -> "b", 3 -> "l3"))
     manifest("spst_a").inputScopeDigest shouldBe scope
   }
 
@@ -102,7 +108,7 @@ class StatePathStreamSpec extends IvmParitySpecBase("state-path-stream") with Cd
     refused should include("STREAMING_TABLE_SUBSCRIPTION_CHANGE_REFUSED")
     refused should include(FeatureGate.StatePathKey)
     manifest("spst_b") shouldBe created
-    rows("spst_b") shouldBe Set(1 -> "a", 2 -> "b")
+    assertRows("spst_b", Seq(1 -> "a", 1 -> "a", 2 -> "b"))
     // Where it was created, the CREATE proves that scope, resumes the stream and records the scope's equivalent.
     nextRun(None)
     issue("spst_b")
@@ -111,7 +117,7 @@ class StatePathStreamSpec extends IvmParitySpecBase("state-path-stream") with Cd
     arrive("spst_b", 4)
     nextRun(Some("_openivm_b2"))
     issue("spst_b")
-    rows("spst_b") shouldBe Set(1 -> "a", 2 -> "b", 3 -> "l3", 4 -> "l4")
+    assertRows("spst_b", Seq(1 -> "a", 1 -> "a", 2 -> "b", 3 -> "l3", 4 -> "l4"))
     manifest("spst_b").inputScopeDigest shouldBe created.inputScopeDigest
   }
 
@@ -124,6 +130,6 @@ class StatePathStreamSpec extends IvmParitySpecBase("state-path-stream") with Cd
     nextRun(Some("_openivm_c"), synced = false)
     intercept[AnalysisException](issue("spst_c")).getMessage should include("STREAMING_TABLE_STATE_LOST")
     manifest("spst_c") shouldBe created
-    rows("spst_c") shouldBe Set(1 -> "a", 2 -> "b")
+    assertRows("spst_c", Seq(1 -> "a", 1 -> "a", 2 -> "b"))
   }
 }
