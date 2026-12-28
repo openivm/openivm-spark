@@ -1561,6 +1561,9 @@ private[commands] object MvStateLag {
 
 private[commands] object MvCommandHelper {
 
+  val SnapshotPartitionsKey     = "spark.databricks.delta.snapshotPartitions"
+  val RefreshSnapshotPartitions = "8"
+
   def compactAppendSchema(schema: StructType): Boolean =
     schema.length <= 64 && schema.fields.forall { field =>
       field.dataType match {
@@ -8341,6 +8344,11 @@ case class RefreshMaterializedViewCommand(
     // above), so this override applies only to this refresh and does not
     // leak to sibling refreshes or to user queries.
     spark.conf.set("spark.sql.adaptive.autoBroadcastJoinThreshold", "-1")
+
+    // A refresh loads the state of each Delta table it reads or commits to, and Delta runs every job on that state
+    // over 50 partitions, however few files the table has. A setting of the user's own stays.
+    if (spark.conf.getOption(MvCommandHelper.SnapshotPartitionsKey).isEmpty)
+      spark.conf.set(MvCommandHelper.SnapshotPartitionsKey, MvCommandHelper.RefreshSnapshotPartitions)
 
     // Tag this refresh's Delta commits, so a later refresh can tell its own unacknowledged target commits from any
     // other writer's. Once the recorded state is loaded, every tag also carries that state's binding.
