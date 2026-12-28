@@ -152,7 +152,12 @@ private[spark] object Incrementalization {
   /** The reason a definition compiles only to a full recompute. A clock outside WHERE, and an input read with
     * change-feed options that no keyed shape maintains, are named with their fix; other reasons are reported as is.
     */
-  def fullRecompute(reason: String, analyzed: LogicalPlan, sources: Seq[String]): Seq[Finding] = {
+  def fullRecompute(
+      reason: String,
+      analyzed: LogicalPlan,
+      sources: Seq[String],
+      allowMultipleAntiJoins: Boolean = false
+  ): Seq[Finding] = {
     val clocks     = clockPlaces(analyzed).map { case (name, place) => placedClock(name, place) }
     val aggregates = unmaintained(analyzed)
     val formats    = if (reason == "compile_failed") perRowFormats(analyzed) else Nil
@@ -177,7 +182,8 @@ private[spark] object Incrementalization {
       val specific =
         if (reason == MvCommandHelper.OuterJoinNullTestReason)
           SemiJoins.nullTestedOuterColumn(analyzed).map(outerJoinNullTest).toSeq
-        else if (RecomputeReasons(reason) || reason == "compile_failed") SemiJoins.findings(analyzed)
+        else if (RecomputeReasons(reason) || reason == "compile_failed")
+          SemiJoins.findings(analyzed, allowMultipleAntiJoins)
         else Nil
       if (specific.nonEmpty) clocks ++ specific
       else
@@ -409,9 +415,8 @@ private[spark] object Incrementalization {
           "Beside one ranking, it keeps only MIN, MAX, COUNT or SUM of a column, or AVG of a DECIMAL column, over " +
             "all rows and output as is, when the result isn't FLOAT or DOUBLE. Split the view in two: "
         else
-          "Over all rows, it keeps only a ROW_NUMBER() the view outputs as is, ordered by columns of type STRING, " +
-            "INT, BIGINT, DATE or TIMESTAMP that it also outputs, and, beside one ranking, MIN, MAX, COUNT, SUM or " +
-            "AVG output as is. Split the view in two: "
+          "A scoped repair can maintain a projected ROW_NUMBER, RANK or DENSE_RANK, or a one-row LAG or LEAD " +
+            "of a retained column in a proven unique order. This window has no such repair. Split the view in two: "
       Seq(
         Finding(
           OperatorCode,

@@ -1,6 +1,7 @@
 package org.openivm.spark.commands
 
 import org.apache.spark.sql.{DataFrame, SparkSession}
+import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{
   Alias,
   Ascending,
@@ -15,6 +16,7 @@ import org.apache.spark.sql.catalyst.expressions.{
   NamedExpression,
   RowNumber,
   SubqueryExpression,
+  UnsafeRow,
   WindowExpression
 }
 import org.apache.spark.sql.catalyst.optimizer.InlineCTE
@@ -33,7 +35,11 @@ private[commands] object WindowRankOne {
     def sql: String =
       s"${quote(column)} ${if (ascending) "ASC" else "DESC"} NULLS ${if (nullsFirst) "FIRST" else "LAST"}"
   }
-  final case class Shape(keys: Seq[String], orderBy: Seq[Order], stableInput: Boolean)
+
+  /** `hiddenOrder`: the window orders by more columns after `orderBy`, which the view does not output. `orderBy` then
+    * ranks two rows only where it tells them apart.
+    */
+  final case class Shape(keys: Seq[String], orderBy: Seq[Order], stableInput: Boolean, hiddenOrder: Boolean = false)
 
   private val sessionExpressions = Set(
     "current_date",
@@ -47,9 +53,12 @@ private[commands] object WindowRankOne {
     "current_catalog"
   )
 
-  def recognize(spark: SparkSession, query: String): Option[Shape] =
+  def recognize(spark: SparkSession, query: String, hiddenOrder: Boolean = false): Option[Shape] =
     try
-      recognize(InlineCTE(alwaysInline = true)(StatementSnapshots.frame(spark, query).queryExecution.analyzed))
+      recognize(
+        InlineCTE(alwaysInline = true)(StatementSnapshots.frame(spark, query).queryExecution.analyzed),
+        hiddenOrder
+      )
         .map(_._2)
     catch { case NonFatal(_) => None }
 
@@ -134,7 +143,9 @@ private[commands] object WindowRankOne {
     Some((prefix, window, partitionKeys))
   }
 
-  private def recognize(plan: LogicalPlan): Option[(Window, Shape)] = {
+  private def recognize(plan: LogicalPlan): Option[(Window, Shape)] = recognize(plan, hiddenOrder = false)
+
+  private def recognize(plan: LogicalPlan, hiddenOrder: Boolean): Option[(Window, Shape)] = {
     val (prefix, window, partitionKeys) = rankedInput(plan).getOrElse(return None)
 
     // Spark places a select-list rename such as `k AS k` below the window, which then
@@ -154,13 +165,19 @@ private[commands] object WindowRankOne {
     }
     val outputKeys = partitionKeys.map(key => exposed(key).getOrElse(return None))
     if (outputKeys.map(_.toLowerCase(Locale.ROOT)).distinct.size != outputKeys.size) return None
-    val orders = window.orderSpec.flatMap { sort =>
-      sort.child match {
-        case attribute: Attribute =>
-          exposed(attribute).map(column => Order(column, sort.direction == Ascending, sort.nullOrdering == NullsFirst))
-        case _ => None
+    val orders = window.orderSpec
+      .map { sort =>
+        sort.child match {
+          case attribute: Attribute =>
+            exposed(attribute).map(column =>
+              Order(column, sort.direction == Ascending, sort.nullOrdering == NullsFirst)
+            )
+          case _ => None
+        }
       }
-    }
+      .takeWhile(_.isDefined)
+      .flatten
+    val hidden = orders.size != window.orderSpec.size
     val stableInput = !plan.exists(
       _.expressions.exists(expr =>
         !expr.deterministic || expr.exists(child =>
@@ -168,8 +185,8 @@ private[commands] object WindowRankOne {
         )
       )
     )
-    if (orders.isEmpty || orders.size != window.orderSpec.size) None
-    else Some(window -> Shape(outputKeys, orders, stableInput))
+    if (orders.isEmpty || (hidden && !hiddenOrder)) None
+    else Some(window -> Shape(outputKeys, orders, stableInput, hidden))
   }
 
   def oneRankAttribute(condition: Expression): Option[Attribute] =
@@ -238,7 +255,9 @@ private[commands] object WindowRankOne {
     try {
       val plan = InlineCTE(alwaysInline = true)(StatementSnapshots.frame(spark, query).queryExecution.analyzed)
       if (!expected.stableInput) return Left("unstable_input")
-      val window = recognize(plan).collect { case (node, `expected`) => node }.getOrElse(return Left("shape_changed"))
+      val window = recognize(plan, expected.hiddenOrder)
+        .collect { case (node, `expected`) => node }
+        .getOrElse(return Left("shape_changed"))
       val leaves = plan.collectLeaves().size
       if (leaves != 1) return Left(s"leaves=$leaves")
       val source =
@@ -338,6 +357,11 @@ private[commands] object WindowRankOne {
     finally staged.unpersist()
   }
 
+  def rowBytes(row: InternalRow): Long = row match {
+    case r: UnsafeRow => r.getSizeInBytes.toLong
+    case _            => 0L
+  }
+
   // Keep the full null-safe comparison below. A false positive can only
   // admit an extra stored row to the join, never an extra winner.
   def filterStored(stored: DataFrame, incoming: DataFrame, shape: Shape): DataFrame = {
@@ -365,6 +389,8 @@ private[commands] object WindowRankOne {
   // The change input already contains only the top rows of each incoming partition, including ties.
   // Compare each against its single stored winner. A new key can append (0), a better row needs
   // an upsert (1), and an equal sort tuple with different payload needs the original program (2).
+  // Under a hidden order the incoming row is the best by the whole order, so it wins or loses wherever the
+  // stored columns of the order differ, and an equal row leaves the stored one in place.
   def changedWinnersSql(shape: Shape, columns: Seq[String], target: String, delta: String, flag: String): String = {
     def equal(c: String) = s"d.${quote(c)} <=> v.${quote(c)}"
     val same             = columns.map(equal).mkString(" AND ")
@@ -387,9 +413,18 @@ private[commands] object WindowRankOne {
         |) changes WHERE $flag >= 0""".stripMargin
   }
 
-  def appendMergeSql(target: String, cols: Seq[String], shape: Shape, incoming: String): String = {
+  /** `stored`: a predicate over `v` that holds for every stored row of an incoming key. Delta applies it to the
+    * target before its joins, which otherwise shuffle every stored row.
+    */
+  def appendMergeSql(
+      target: String,
+      cols: Seq[String],
+      shape: Shape,
+      incoming: String,
+      stored: Option[String] = None
+  ): String = {
     val columns = cols.map(quote)
-    val on      = shape.keys.map(quote).map(key => s"v.$key <=> d.$key").mkString(" AND ")
+    val on      = (shape.keys.map(quote).map(key => s"v.$key <=> d.$key") ++ stored.map(p => s"($p)")).mkString(" AND ")
     s"""|MERGE INTO $target AS v
         |USING ${quote(incoming)} AS d ON $on
         |${upsertActions(columns, "")}""".stripMargin

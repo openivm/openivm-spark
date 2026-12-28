@@ -485,8 +485,11 @@ private[streaming] object StreamingDropRecovery extends Logging {
       context: StreamingArchiveContext
   ): Option[String] =
     verifyRebuildArchive(spark, target, context.rootTarget) match {
-      case Some(drop) => Some(finishRebuildArchive(spark, drop, drop.rebuildArchive.get).toString)
-      case None       => archiveCheckpoint(spark, target, context)
+      case Some(drop) =>
+        val archived = finishRebuildArchive(spark, drop, drop.rebuildArchive.get)
+        pruneArchives(spark, target, archived)
+        Some(archived.toString)
+      case None => archiveCheckpoint(spark, target, context)
     }
 
   private def finishRebuildArchive(spark: SparkSession, drop: Drop, prior: RebuildArchive): Path = {

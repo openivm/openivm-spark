@@ -127,6 +127,19 @@ private[commands] object NetProjection {
     else signed(spark, plan, Seq(source), _ => read, CdfNetChangeGrouping.supports)
   } catch { case NonFatal(_) => None }
 
+  def images(net: DataFrame): DataFrame = {
+    val weight = col(SignColumn)
+    val data   = net.schema.fieldNames.toSeq.filterNot(_ == SignColumn).map(n => col(quote(n)))
+    expand(
+      net.select(
+        data ++ Seq(
+          when(weight > 0L, lit("insert")).otherwise(lit("delete")).as("_change_type"),
+          org.apache.spark.sql.functions.abs(weight).as(SignColumn)
+        ): _*
+      )
+    )
+  }
+
   // Spark's EXCEPT ALL generator. Avoid materializing an array of row indices.
   private def expand(rows: DataFrame): DataFrame = {
     val input     = rows.queryExecution.analyzed
@@ -152,7 +165,7 @@ private[commands] object NetProjection {
   // Spark 4.1 caches without AQE final-stage coalescing unless the persisting session allows it.
   // Persist the same analyzed plan through a clone that allows it; the shared cache entry still
   // serves `rows`, and the caller's session (including an explicit setting) is left untouched.
-  private def cacheWithAdaptivePartitioning(rows: DataFrame): DataFrame = {
+  private[commands] def cacheWithAdaptivePartitioning(rows: DataFrame): DataFrame = {
     val spark = rows.sparkSession
     val conf  = spark.sessionState.conf
     if (conf.contains(CachedPlanPartitioningKey) || conf.getConfString(CachedPlanPartitioningKey) == "true")

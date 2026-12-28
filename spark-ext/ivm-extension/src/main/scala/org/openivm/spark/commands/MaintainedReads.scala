@@ -110,10 +110,17 @@ private[commands] object MaintainedReads extends Logging {
     def matches(plan: LogicalPlan): Boolean = (plan, node) match {
       case (a: Aggregate, _: Aggregate) => a.output.map(_.exprId) == output
       case (w: Window, _: Window)       => w.output.map(_.exprId) == output
-      case _                            => false
+      case (f: Filter, original: Filter) =>
+        f.output.map(_.exprId) == output && f.condition.semanticEquals(original.condition)
+      case _ => false
     }
 
-    def shape: String = if (ranked.isDefined) "ranked" else if (slice.isDefined) "sliced" else "aggregate"
+    def joinedRank: Boolean = node.isInstanceOf[Filter] && slice.nonEmpty
+    def shape: String =
+      if (joinedRank) "joined_rank"
+      else if (ranked.isDefined) "ranked"
+      else if (slice.isDefined) "sliced"
+      else "aggregate"
 
     def inputs: Seq[String] = slice.fold(Seq(input))(_.reads.map(_.input).distinct)
 
@@ -329,6 +336,7 @@ private[commands] object MaintainedReads extends Logging {
     * `whole` and `keyed` that those summaries cover. A summary may also cover a read that keys restrict.
     */
   def detect(
+      spark: SparkSession,
       plan: LogicalPlan,
       sourceOf: LogicalPlan => Option[String],
       whole: Seq[(String, LogicalPlan)],
@@ -352,6 +360,10 @@ private[commands] object MaintainedReads extends Logging {
             RankedReads
               .detect(f, sourceOf, candidates)
               .map(r => Summary(r.input, r.window, r.leaf, r.keys.map(render), ranked = Some(r)))
+              .orElse(SlicedReads.joinedRank(spark, f, sourceOf, candidates).map { slice =>
+                val first = slice.reads.head
+                Summary(first.input, f, first.leaf, Seq(render(slice.column)), Some(slice))
+              })
           case _ => None
         }
         def below(): Unit = {
@@ -739,9 +751,10 @@ private[commands] object MaintainedReads extends Logging {
     sha(
       Seq(
         summary.shape match {
-          case "ranked" => "openivm-maintained-read-ranked-v2"
-          case "sliced" => "openivm-maintained-read-sliced-v2"
-          case _        => "openivm-maintained-read-v2"
+          case "ranked"      => "openivm-maintained-read-ranked-v2"
+          case "sliced"      => "openivm-maintained-read-sliced-v2"
+          case "joined_rank" => "openivm-maintained-read-joined-rank-v1"
+          case _             => "openivm-maintained-read-v2"
         },
         meta.properties.getOrElse(MvMetadata.TargetDeltaTableIdKey, ""),
         meta.querySql,
@@ -1215,9 +1228,9 @@ private[commands] object MaintainedReads extends Logging {
     val root     = rootOf(spark, input.meta.location)
     val fs       = root.getFileSystem(spark.sessionState.newHadoopConf())
     val recorded = mutable.ArrayBuffer.empty[Outcome]
-    // A summary the refresh cannot keep reads its inputs whole, and the evidence says why.
     def unavailable(summary: Summary, reason: String, version: Long): None.type = {
       recorded += Outcome(summary.input, "unavailable", Some(reason), version, None)
+      require(!summary.joinedRank, s"Cannot maintain joined rank for ${summary.inputs.mkString(", ")}: $reason")
       None
     }
     // Spark gives each further copy of an inlined CTE new IDs, so each copy is a summary of its own. Copies keep one
@@ -1253,7 +1266,7 @@ private[commands] object MaintainedReads extends Logging {
           case (Some(slice), _) =>
             SlicedReads
               .prepare(input, bound, summary, slice, inputs, micros, dir, fs, recorded)
-              .map { case (_, f) => aggregate(f) }
+              .map(f => (_: Summary) => f)
           case (_, Some(ranked)) =>
             RankedReads
               .prepare(input, bound, summary, ranked, inputs.head._1, inputs.head._2, dir, fs, recorded)
@@ -1268,6 +1281,7 @@ private[commands] object MaintainedReads extends Logging {
         }
       } catch {
         case NonFatal(e) =>
+          if (summary.joinedRank) throw e
           logWarning(s"[openivm-mv] ${input.meta.name} reads ${summary.inputs.mkString(", ")} whole this refresh: $e")
           unavailable(summary, e.getClass.getSimpleName, version).toVector
       }

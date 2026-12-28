@@ -131,6 +131,104 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
     WindowPartitionKeys.measuredKeys(keys, 5L, 0L, 0L) should be theSameInstanceAs keys
   }
 
+  it("ships the built hash table only if it fits the execution-time budget") {
+    import org.apache.spark.sql.execution.joins.BudgetedHashJoinExec
+    import org.openivm.spark.optimizer.BroadcastBoundedSides
+    val session = spark.newSession()
+    session.conf.set("spark.sql.adaptive.enabled", "false")
+    session.conf.set("spark.sql.autoBroadcastJoinThreshold", "-1")
+    val source = session.range(100).selectExpr("id AS k")
+    val keys   = session.createDataFrame(Seq(Tuple1(1L), Tuple1(1L), Tuple1(2L))).toDF("k")
+    Seq(10485760L, 128L, 1L).foreach { limit =>
+      session.conf.set(BroadcastBoundedSides.BudgetKey, "10485760")
+      val query = source.join(keys, Seq("k"), "left_outer")
+      val join  = query.queryExecution.executedPlan.collectFirst { case j: BudgetedHashJoinExec => j }.get
+      session.conf.set(BroadcastBoundedSides.BudgetKey, limit.toString)
+      query.collect().length shouldBe 101
+      join.metrics("numOutputRows").value shouldBe 101L
+      join.metrics("fallback").value shouldBe (if (limit == 10485760L) 0L else 1L)
+      join.metrics("dataSize").value should be <= limit
+      if (limit == 10485760L) join.metrics("dataSize").value should be > 0L
+    }
+  }
+
+  it("reads a build side of many partitions in one job, whether or not it fits the budget") {
+    import org.apache.spark.sql.execution.joins.BudgetedHashJoinExec
+    import org.openivm.spark.optimizer.BroadcastBoundedSides
+    val session = spark.newSession()
+    session.conf.set("spark.sql.adaptive.enabled", "false")
+    session.conf.set("spark.sql.autoBroadcastJoinThreshold", "-1")
+    session.conf.set("spark.sql.defaultSizeInBytes", "1024")
+    val source = session.range(0, 100, 1, 2).selectExpr("id AS k")
+    val rows   = session.range(0, 50, 1, 200).selectExpr("id AS k")
+    val keys   = session.createDataFrame(rows.rdd, rows.schema)
+    val sc     = session.sparkContext
+    // Every reply fits the smaller budget. Only their sum exceeds it.
+    Seq(10485760L -> 0L, 512L -> 1L).foreach { case (limit, fallbacks) =>
+      session.conf.set(BroadcastBoundedSides.BudgetKey, "10485760")
+      val query = source.join(keys, Seq("k"), "left_semi")
+      val join  = query.queryExecution.executedPlan.collectFirst { case j: BudgetedHashJoinExec => j }.get
+      session.conf.set(BroadcastBoundedSides.BudgetKey, limit.toString)
+      val group = s"budgeted-build-$limit"
+      sc.setJobGroup(group, group)
+      try query.collect().map(_.getLong(0)).sorted.toList shouldBe (0L until 50L).toList
+      finally sc.clearJobGroup()
+      org.apache.spark.OpenIvmCostCountBus.drain(sc)
+      join.metrics("fallback").value shouldBe fallbacks
+      sc.statusTracker.getJobIdsForGroup(group).length should be <= 2
+    }
+  }
+
+  it("broadcasts a few text or composite keys whatever the memory page size") {
+    import org.apache.spark.sql.execution.joins.BudgetedHashJoinExec
+    import org.openivm.spark.optimizer.BroadcastBoundedSides
+    val session = spark.newSession()
+    session.conf.set("spark.sql.adaptive.enabled", "false")
+    session.conf.set("spark.sql.autoBroadcastJoinThreshold", "-1")
+    val budget = org.apache.spark.SparkEnv.get.memoryManager.pageSizeBytes.min(10485760L)
+    session.conf.set(BroadcastBoundedSides.BudgetKey, budget.toString)
+    val source = session.range(100).selectExpr("CAST(id AS STRING) AS k", "id AS n")
+    val keys   = session.createDataFrame(Seq(("1", 1L), ("2", 2L))).toDF("k", "n")
+    Seq(Seq("k"), Seq("k", "n")).foreach { on =>
+      val query = source.join(keys.select(on.map(keys(_)): _*), on, "left_semi")
+      val join  = query.queryExecution.executedPlan.collectFirst { case j: BudgetedHashJoinExec => j }.get
+      query.collect().map(_.getString(0)).sorted.toList shouldBe List("1", "2")
+      join.metrics("fallback").value shouldBe 0L
+      join.metrics("dataSize").value should (be > 0L and be <= budget)
+    }
+  }
+
+  it("shuffles compressed and underreported build sides without replaying a nested join") {
+    import org.apache.spark.sql.execution.joins.BudgetedHashJoinExec
+    import org.openivm.spark.optimizer.BroadcastBoundedSides
+
+    val s = spark.newSession()
+    s.conf.set("spark.sql.adaptive.enabled", "false")
+    s.conf.set("spark.sql.autoBroadcastJoinThreshold", "-1")
+    s.conf.set("spark.sql.defaultSizeInBytes", "1024")
+    val wide = s.range(8192).selectExpr("id % 1024 AS k", "repeat('a', 1024) AS payload")
+    wide.coalesce(1).write.format("parquet").saveAsTable("sw_compressed_lookup")
+    val compressed = s.table("sw_compressed_lookup")
+    val unknown    = s.createDataFrame(wide.rdd, wide.schema)
+    val nested     = unknown.join(unknown.select("k"), Seq("k"), "left_semi")
+    val source     = s.range(2048).selectExpr("id AS k")
+    Seq(compressed -> 1, nested -> 2).foreach { case (lookup, count) =>
+      s.conf.set(BroadcastBoundedSides.BudgetKey, "65536")
+      val query = source.join(lookup, Seq("k"), "left_outer")
+      val joins = query.queryExecution.executedPlan.collect { case j: BudgetedHashJoinExec => j }
+      joins.size shouldBe count
+      val actual = s.createDataFrame(s.sparkContext.parallelize(query.collect().toIndexedSeq), query.schema)
+      joins.foreach { j =>
+        j.metrics("fallback").value shouldBe 1L
+        j.metrics("dataSize").value shouldBe 0L
+      }
+      s.conf.set(BroadcastBoundedSides.BudgetKey, "-1")
+      val expected = source.join(lookup, Seq("k"), "left_outer")
+      actual.exceptAll(expected).count() shouldBe 0L
+      expected.exceptAll(actual).count() shouldBe 0L
+    }
+  }
+
   it("finds historical owners through grouped period keys and a nullable customer lookup") {
     sql(
       "CREATE TABLE sw_seen (sku INT, host INT, sub STRING, yr INT, plan STRING, day_id INT, person STRING) USING DELTA"

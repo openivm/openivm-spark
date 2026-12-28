@@ -61,6 +61,10 @@ class FabricDefaultSchemaNamesCdfSpec extends IvmParitySpecBase("fabric-default-
     val files = new Path(s"$tables/dbo/$data")
     path(sql(s"DESCRIBE DETAIL dbo.`$data`").head().getAs[String]("location")) shouldBe path(files.toString)
     assertMvCorrect(s"dbo.$output", query)
+    if (create == "dbo" && refresh == "bare") notebook {
+      sql(s"CREATE MATERIALIZED VIEW IF NOT EXISTS $output AS ${select(input)}").collect()
+      assertMvCorrect(output, select(input))
+    }
     sql(s"INSERT INTO dbo.$input VALUES ('north', 7), ('west', 1)")
     run(refresh)(sql(s"REFRESH MATERIALIZED VIEW ${named(refresh, output)}").collect())
     assertMvCorrect(s"dbo.$output", query)

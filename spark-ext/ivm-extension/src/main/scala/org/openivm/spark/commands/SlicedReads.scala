@@ -4,7 +4,18 @@ import org.apache.hadoop.fs.{FileSystem, Path}
 import org.apache.spark.internal.Logging
 import org.apache.spark.sql.{DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.expressions.{Left => _, Right => _, _}
-import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, LogicalPlan, Project, SubqueryAlias, Union, View}
+import org.apache.spark.sql.catalyst.plans.Inner
+import org.apache.spark.sql.catalyst.plans.logical.{
+  Aggregate,
+  Filter,
+  Join,
+  LogicalPlan,
+  Project,
+  SubqueryAlias,
+  Union,
+  View,
+  Window
+}
 import org.apache.spark.sql.delta.DeltaLog
 import org.apache.spark.sql.delta.actions.CommitInfo
 import org.apache.spark.sql.functions.col
@@ -86,7 +97,8 @@ private[commands] object SlicedReads extends Logging {
   private def trace(
       plan: LogicalPlan,
       s: ExprId,
-      sourceOf: LogicalPlan => Option[String]
+      sourceOf: LogicalPlan => Option[String],
+      joined: Boolean = false
   ): Option[(Seq[Read], Seq[Expression])] =
     sourceOf(plan) match {
       case Some(input) => plan.output.find(_.exprId == s).map(column => (Seq(Read(input, plan, column.name)), Nil))
@@ -98,19 +110,41 @@ private[commands] object SlicedReads extends Logging {
                 case column: Attribute if column.exprId == s                  => column.exprId
                 case alias @ Alias(column: Attribute, _) if alias.exprId == s => column.exprId
               }
-              .flatMap(trace(p.child, _, sourceOf))
+              .flatMap(trace(p.child, _, sourceOf, joined))
           case f: Filter =>
             val terms = conjuncts(f.condition).map(clockTerms(_, s))
             if (terms.exists(_.isEmpty)) None
-            else trace(f.child, s, sourceOf).map { case (reads, bounds) => (reads, terms.flatMap(_.get) ++ bounds) }
+            else
+              trace(f.child, s, sourceOf, joined).map { case (reads, bounds) =>
+                (reads, terms.flatMap(_.get) ++ bounds)
+              }
+          case j @ Join(l, r, Inner, Some(EqualTo(a: Attribute, b: Attribute)), _) if joined =>
+            val pair =
+              if (l.outputSet.contains(a) && r.outputSet.contains(b)) Some(a -> b)
+              else if (l.outputSet.contains(b) && r.outputSet.contains(a)) Some(b -> a)
+              else None
+            pair.flatMap { case (left, right) =>
+              if (
+                (left.exprId != s && right.exprId != s) || left.dataType != right.dataType || !j.output.exists(
+                  _.exprId == s
+                )
+              ) None
+              else
+                for {
+                  lhs <- trace(l, left.exprId, sourceOf)
+                  rhs <- trace(r, right.exprId, sourceOf)
+                  if lhs._1.size == 1 && rhs._1.size == 1 && lhs._1.head.input != rhs._1.head.input
+                } yield (lhs._1 ++ rhs._1, lhs._2 ++ rhs._2)
+            }
+          case _: Union if joined => None
           case u: Union if !u.byName && !u.allowMissingCol =>
             val i = u.output.indexWhere(_.exprId == s)
             val branches =
               if (i < 0) Nil else u.children.map(branch => trace(branch, branch.output(i).exprId, sourceOf))
             if (branches.isEmpty || branches.exists(_.isEmpty)) None
             else Some(branches.flatMap(_.get._1) -> branches.flatMap(_.get._2))
-          case alias: SubqueryAlias => trace(alias.child, s, sourceOf)
-          case view: View           => trace(view.child, s, sourceOf)
+          case alias: SubqueryAlias => trace(alias.child, s, sourceOf, joined)
+          case view: View           => trace(view.child, s, sourceOf, joined)
           case _                    => None
         }
     }
@@ -133,6 +167,54 @@ private[commands] object SlicedReads extends Logging {
           trace(a.child, column.exprId, sourceOf).map { case (reads, bounds) => Slice(column, reads, bounds) }
         )
         .find(_.reads.exists(read => candidates.contains(read.leaf)))
+
+  // Inlining a CTE may copy both the owner and the rank under fresh output IDs.
+  private def copiedWindow(plan: LogicalPlan): Option[(Window, Map[ExprId, ExprId])] = plan match {
+    case w: Window        => Some(w -> w.output.map(a => a.exprId -> a.exprId).toMap)
+    case s: SubqueryAlias => copiedWindow(s.child)
+    case p: Project =>
+      val direct = UniqueKeys.passThrough(p)
+      if (!p.output.forall(a => direct.contains(a.exprId))) None
+      else
+        copiedWindow(p.child).map { case (w, ids) =>
+          w -> direct.flatMap { case (out, in) => ids.get(in).map(out -> _) }
+        }
+    case _ => None
+  }
+
+  /** The join key is also a window partition key on both reads. A change to either side can only
+    * displace winners for its old and new keys, even when many rows match on either side.
+    */
+  def joinedRank(
+      spark: SparkSession,
+      f: Filter,
+      sourceOf: LogicalPlan => Option[String],
+      candidates: java.util.Set[LogicalPlan]
+  ): Option[Slice] = for {
+    copied <- copiedWindow(f.child) if MaintainedReads.plain(f.condition)
+    (w, ids) = copied
+    rank <- w.windowExpressions match {
+      case Seq(a @ Alias(WindowExpression(_: RowNumber, _), _)) => Some(a.toAttribute)
+      case _                                                    => None
+    }
+    if f.output.exists(a => ids.get(a.exprId).contains(rank.exprId) && RankedReads.keepsFirst(f.condition, a)) &&
+      w.orderSpec.forall(MaintainedReads.plain) &&
+      w.partitionSpec.forall(MaintainedReads.plain) && w.child.exists(_.isInstanceOf[Join])
+    slice <- w.partitionSpec
+      .collect { case a: Attribute if sliceable(a.dataType) => a }
+      .iterator
+      .flatMap(a =>
+        for {
+          owner  <- f.output.find(out => ids.get(out.exprId).contains(a.exprId))
+          traced <- trace(w.child, a.exprId, sourceOf, joined = true)
+          (reads, bounds) = traced
+          if reads.size == 2 && bounds.isEmpty && reads.forall(r => candidates.contains(r.leaf))
+        } yield Slice(owner, reads, Nil)
+      )
+      .toSeq
+      .headOption
+    if TieOrder.findings(spark, w).isEmpty
+  } yield slice
 
   private def json(cut: Cut): String = {
     val node     = mapper.createObjectNode().put("micros", cut.micros)
@@ -263,25 +345,39 @@ private[commands] object SlicedReads extends Logging {
       dir: Path,
       fs: FileSystem,
       recorded: mutable.ArrayBuffer[MaintainedReads.Outcome]
-  ): Option[(MaintainedReads.Summary, Aggregate => LogicalPlan)] = {
+  ): Option[LogicalPlan => LogicalPlan] = {
     val spark = input.spark
-    MaintainedReads.locate(bound, summary).map { pinned =>
+    bound.collectWithSubqueries { case p if summary.matches(p) => p }.headOption.map { pinned =>
       val versions = inputs.map { case (source, _) => source.name -> source.version }.toMap
-      val column = pinned.groupingExpressions
-        .collectFirst { case grouped: Attribute if grouped.exprId == slice.column.exprId => grouped }
+      val columns = pinned match {
+        case a: Aggregate => a.groupingExpressions
+        case _            => pinned.output
+      }
+      val column = columns
+        .collectFirst { case a: Attribute if a.exprId == slice.column.exprId => a }
         .getOrElse(throw new IllegalStateException(s"${slice.column.name} no longer groups ${summary.input}"))
-      val outputs = pinned.aggregateExpressions.zipWithIndex.map {
+      val values = pinned match {
+        case a: Aggregate => a.aggregateExpressions
+        case _            => pinned.output
+      }
+      val outputs = values.zipWithIndex.map {
         case (Alias(child, _), i) => Alias(child, s"o$i")()
         case (other, i)           => Alias(other, s"o$i")()
       }
       def slices(where: Option[Expression]): DataFrame =
         MaintainedReads.rowsOf(
           spark,
-          Aggregate(
-            pinned.groupingExpressions,
-            outputs :+ Alias(column, SliceColumn)(),
-            where.fold(pinned.child)(Filter(_, pinned.child))
-          )
+          pinned match {
+            case a: Aggregate =>
+              Aggregate(
+                a.groupingExpressions,
+                outputs :+ Alias(column, SliceColumn)(),
+                where.fold(a.child)(Filter(_, a.child))
+              )
+            case f: Filter =>
+              Project(outputs :+ Alias(column, SliceColumn)(), where.fold[LogicalPlan](f)(Filter(_, f)))
+            case _ => throw new IllegalStateException("Unknown sliced operator")
+          }
         )
       def outcome(kind: String, reason: Option[String], from: Option[Cut], details: Seq[(String, Long)] = Nil): Unit =
         recorded += MaintainedReads.Outcome(
@@ -291,7 +387,7 @@ private[commands] object SlicedReads extends Logging {
           versions(summary.input),
           from.flatMap(_.versions.get(summary.input)),
           details,
-          Some("sliced")
+          Some(summary.shape)
         )
       // The generation this refresh reads, which no cleanup may remove.
       var current = Option.empty[Path]
@@ -363,13 +459,13 @@ private[commands] object SlicedReads extends Logging {
         current
           .flatMap(path => MaintainedReads.read(spark, MaintainedReads.Generation(micros, path)))
           .getOrElse(throw new IllegalStateException(s"Cannot read the slices of ${summary.input} again"))
-      (summary, (a: Aggregate) => splice(a, if (summary.matches(a)) state else again()))
+      (p: LogicalPlan) => splice(p, if (summary.matches(p)) state else again())
     }
   }
 
-  private def splice(a: Aggregate, state: DataFrame): LogicalPlan = {
+  private def splice(a: LogicalPlan, state: DataFrame): LogicalPlan = {
     val relation = state.queryExecution.analyzed
-    val projected = a.aggregateExpressions.zipWithIndex.map { case (out, i) =>
+    val projected = a.output.zipWithIndex.map { case (out, i) =>
       val read = relation.output
         .find(_.name == s"o$i")
         .getOrElse(throw new IllegalStateException(s"State lacks column o$i"))

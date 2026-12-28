@@ -971,13 +971,13 @@ private[commands] object ClockWindow extends PredicateHelper {
       else {
         val wholeReads = proof.whole.toSeq
         val keyedReads = proof.probes.map(_._1).zip(proof.probed).toSeq
-        val unsplit    = MaintainedReads.detect(visited, sourceOf, wholeReads, keyedReads)
+        val unsplit    = MaintainedReads.detect(spark, visited, sourceOf, wholeReads, keyedReads)
         val candidates = MaintainedReads.identities((wholeReads ++ keyedReads).map(_._2))
         val distinct   = MaintainedReads.splitDistinct(visited, sourceOf, candidates, unsplit.summarized)
         val union      = MaintainedReads.splitUnionCounts(distinct, sourceOf, candidates)
         val split      = JoinedAggregateReads.split(union, sourceOf, candidates)
         val detected =
-          if (split eq visited) unsplit else MaintainedReads.detect(split, sourceOf, wholeReads, keyedReads)
+          if (split eq visited) unsplit else MaintainedReads.detect(spark, split, sourceOf, wholeReads, keyedReads)
         if (unsplit.inputs.subsetOf(detected.inputs) && detected.inputs != unsplit.inputs) split -> detected
         else visited                                                                             -> unsplit
       }
@@ -1260,13 +1260,25 @@ private[commands] object ClockWindow extends PredicateHelper {
       moved: Option[String] = None,
       region: Option[ClockDelta.Region] = None
   ): Option[(Long, Long)] = {
-    val head = DeltaTableVersion.requireLatest(spark, meta.location)
-    moved.filter(_ => head == meta.lastVersion) match {
+    val head = DeltaTableVersion.requireSnapshot(spark, meta.location)
+    def replace(): Unit = {
+      val writer = rows.sparkSession
+      MvCommandHelper.withSessionConf(writer, WriteSizing.loadConf(writer, head.metadata.configuration)) {
+        rows.write
+          .format("delta")
+          .mode("overwrite")
+          .option("replaceWhere", "true")
+          .option("partitionOverwriteMode", "static")
+          .option("userMetadata", DeltaCommitClassifier.tagged(spark, DeltaCommitClassifier.FullRecomputeCdfCommit))
+          .save(meta.location)
+      }
+    }
+    moved.filter(_ => head.version == meta.lastVersion) match {
       case Some(column) =>
-        profile.timeStep("clock_window_overwrite", s"moved_column=$column")(replace(spark, meta, rows))
+        profile.timeStep("clock_window_overwrite", s"moved_column=$column")(replace())
         None
       case None =>
-        val prior = StatementClockProjection.previousRows(spark, meta.copy(lastVersion = head))
+        val prior = StatementClockProjection.previousRows(spark, meta.copy(lastVersion = head.version))
         if (RecomputeDiff.supports(prior.schema)) {
           val changed = RecomputeDiff.changes(rows, prior, prior.schema).persist()
           try {
@@ -1283,20 +1295,11 @@ private[commands] object ClockWindow extends PredicateHelper {
             inside.map { case (removedInside, appendedInside) => (removed - removedInside, appended - appendedInside) }
           } finally changed.unpersist()
         } else {
-          profile.timeStep("clock_window_overwrite", "unsupported_columns")(replace(spark, meta, rows))
+          profile.timeStep("clock_window_overwrite", "unsupported_columns")(replace())
           None
         }
     }
   }
-
-  private def replace(spark: SparkSession, meta: MvMetadata, rows: DataFrame): Unit =
-    rows.write
-      .format("delta")
-      .mode("overwrite")
-      .option("replaceWhere", "true")
-      .option("partitionOverwriteMode", "static")
-      .option("userMetadata", DeltaCommitClassifier.tagged(spark, DeltaCommitClassifier.FullRecomputeCdfCommit))
-      .save(meta.location)
 
   /** The analysis an intercept-mode CREATE records, with the session time zone its clock binds in. Base64 keeps the
     * bounds' SQL literals out of the quoted table property.

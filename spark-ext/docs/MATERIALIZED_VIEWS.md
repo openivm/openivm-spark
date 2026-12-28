@@ -778,6 +778,15 @@ refreshes under `INCREMENTAL STRICT` only in these forms:
   lead the order and keep rank 1 through a key that is a literal in each
   branch, or that the data branch's filters fold to one later value, as
   `CASE WHEN id = -1 THEN 0 ELSE 1 END` does under `WHERE id > 0`.
+- a projected `RANK()` or `DENSE_RANK()` over the repaired partitions.
+  The suffix starts at a complete peer group. Its starting rank counts
+  preceding rows for `RANK` and distinct preceding sort keys for `DENSE_RANK`.
+  The target change feed publishes only the net copies inserted or deleted; unchanged peers emit no images.
+- a projected `LAG(value)` or `LEAD(value)` over the repaired partitions,
+  when the ordering is proven unique, `value` is retained in the view, and
+  the offset is one with a NULL default and `RESPECT NULLS`. The refresh
+  includes the adjacent owner whose neighbor may have changed; it does not
+  rewrite owners whose results are unchanged.
 - `MIN`, `MAX`, `COUNT` or `SUM` of a column, or `AVG` of a `DECIMAL`
   column, over all rows beside one ranking, output as is, when the result
   isn't `FLOAT` or `DOUBLE`.
@@ -855,6 +864,12 @@ The engine proves these keys:
 - the same keys of an upstream materialized view's definition, through any
   chain of views, including one that `EXPLAIN` only registered;
 - a unique key that a view declares and the engine verifies (see below).
+
+CREATE records the keys it proves, and the views that read the view take
+them from that record for as long as the view, and each view the keys were
+proved from, is the one that was created then. The keys of a view created
+before this record are proved from its definition again by each statement,
+through at most four views.
 
 It claims no key it can't prove. For example, `DATE_FORMAT(d, 'yyyyMMdd')` of
 a unique `d` isn't a key, because the session's datetime parser policy can
@@ -1138,6 +1153,15 @@ rows, including inserts in the same commit. Appended business events (even
 ones called deletes) and proven insert-only MERGEs still count. Maintenance
 with `dataChange=false` contributes no signed rows.
 
+For a projection such as `SELECT id, event_date ... WHERE event_date >=
+date_sub(current_date(), 90)` over one skipping input, a forward day change can
+expire rows from the committed view instead of reading the source history to
+find them. The `calendar_projection_expiry` step filters accepted appends at
+the new date and subtracts every expired copy. It requires the unchanged DATE
+column in the output and a lower bound that did not decrease. A backward clock
+or an unproven predicate keeps its existing boundary read. Preparing the
+accepted input for a skipped change commit can still require file reads.
+
 For exact inputs, including managed lookups, refresh can read the before
 image from newer files only when the Delta log proves every intervening
 commit preserved the snapshot and the comparison is independent of scan
@@ -1244,8 +1268,7 @@ and schema, and the input could lie there when the listed name spells them;
 elsewhere, when the input's database or the folder that holds its table carries
 the listed name. If the database is still missing, the statement fails with
 `ListedDatabaseUnresolvedException` before it records anything, rather than read
-the input exactly; a definition that relation-local inputs cannot serve keeps
-the usual path, which the list does not change, and is not refused. Run it
+the input exactly. An unsupported definition cannot bypass that check. Run it
 again, or remove the database from the list in an
 environment that lacks it. Such a statement likewise reads its definition again
 when the catalog misses one of its inputs, and fails if the input is still
@@ -1273,7 +1296,7 @@ alone, without `changeFeedMode`. The view then reads the input's change data
 feed when it is enabled, and its log otherwise. When every option a definition
 writes is such a pin and relation-local inputs cannot serve the definition,
 CREATE keeps the usual path, as for a definition without options, provided the
-usual path reads each pinned input exactly: in CDF mode through its change data
+usual path reads each pinned input exactly and no other input must skip changes: in CDF mode through its change data
 feed, and otherwise, read by name, through the writes it intercepts. The usual
 path skips no change commits, so every input of such a view is read exactly, and
 EXPLAIN CREATE reports each one as `session`. Any other written option refuses a
@@ -1285,10 +1308,11 @@ setting or a table property later never changes an existing view: `CREATE ...
 IF NOT EXISTS` and `CREATE OR REPLACE` with the same definition keep the
 options that the view recorded. `CREATE OR REPLACE` with another definition
 takes the current defaults, as a new view does; when they declare options it
-refuses like written options do, so DROP and CREATE the view. A time-travel
-scan, an input that is not a Delta table, a temporary view built from a
-DataFrame, or a definition that relation-local inputs cannot serve keeps the
-usual path.
+refuses like written options do, so DROP and CREATE the view. If a source must skip changes but its definition cannot be maintained over accepted
+inputs, CREATE refuses with `OPENIVM_SKIP_PLAN_REQUIRED`, naming the affected
+inputs. It never substitutes the physical change feed. A registered skipping
+view whose signed plan can no longer be constructed also refuses; this does
+not retrofit skip policies onto registrations created by older versions.
 
 In CDF mode the usual path reads an unmanaged Delta input without a change
 feed from its Delta log as well, exactly and including deletion vectors, under
@@ -1413,7 +1437,7 @@ only the version it read, and each refresh reads the input's snapshot at its
 cut, corrected by the net of the change commits the input skipped since its
 last reset: the rows those commits removed, which the view still sees, and the
 rows they wrote, which it never sees. That net, the input's `compensation`, is
-an immutable Delta table under the work root (`_ivm/skipped_changes`), outside
+stored in immutable Delta generations under the work root (`_ivm/skipped_changes`), outside
 the synchronized state root, named by the view's recorded cut; there is none
 until a skipped commit changes rows. A refresh reads the files of each commit
 in its interval, so refresh each view within its inputs'
@@ -1429,6 +1453,13 @@ past this change fails closed rather than dropping appends. Its cut entry
 records the `compensation` it reads with its rows and bytes, and the cut's
 `skipped_compensation`, which refresh evidence repeats, counts the view's
 generations on disk and their bytes.
+
+When skipped UPDATEs add negative rows, the engine nets only generations that
+could contain equal rows. A generation can prove disjointness with the minimum
+and maximum of its first projected integral column if no row is NULL there.
+Absent or incompatible ranges fall back to exact multiset comparison. Older
+engines that allow only positive rows in layered compensation refuse a mixed-sign
+cut rather than replaying it incorrectly.
 
 Compensation generation caps bound the generation count, not the number of
 rows or bytes retained. Without an applicable clock predicate, compensation
@@ -1890,6 +1921,13 @@ configuration, default `false`) to allow it when the only cause is one of:
 | `source_column_identity_changed` | A column the view reads was dropped and added again, or otherwise changed physical identity. |
 | `source_identity_changed` | The source was dropped and recreated or replaced. |
 | `source_replaced` | The source was overwritten. |
+
+A no-op refresh can omit the change-file availability probe only when every version in its
+range is still present and the range consists exclusively of row-preserving `OPTIMIZE`
+commits, with change data feed enabled at the baseline and no table-identity, metadata,
+protocol or deletion-vector changes. This proof trusts Delta's `dataChange=false` marker: a
+writer that incorrectly marks a row-changing rewrite that way cannot be detected without
+reading the data. All other ranges keep the normal availability preflight.
 
 The repair reads every source at one pinned version, records those versions as
 the view's watermarks and keeps the `INCREMENTAL STRICT` policy. Its refresh
@@ -2370,7 +2408,7 @@ a left join that keeps the rows without a match for an anti-join. The table keep
 its alias and columns, so `*` and `struct(*)` read the same columns, and
 duplicate subquery rows never repeat a row. An anti-join may compare several
 columns, and so may a `NOT IN` whose compared columns are kept from being NULL
-on both sides, for example with `IS NOT NULL`. `NOT IN` keeps SQL's NULL rules: a
+on both sides, for example with `IS NOT NULL`. For a single compared column, a
 NULL in the subquery removes every row, and a NULL value is removed while the
 subquery returns any row. When the query as written would be recomputed in full,
 CREATE keeps this form as the view's query if it is incrementally maintainable. A
@@ -2385,12 +2423,21 @@ anti-join that correlates through anything else, sits under `OR`, `NOT` or
 outer join pads with NULLs, correlates a subquery that aggregates, deduplicates
 or limits rows, compares subquery values as a type that can make two of them
 equal or through an implicit cast, or is a `NOT IN` that compares values that
-can be NULL with a correlated subquery, or several columns that can be NULL
-([#423](https://github.com/openivm/openivm-spark/issues/423)), or matches NULLs
+can be NULL with a correlated subquery, or matches NULLs
 with `<=>` between two nullable columns. It also refuses a query that keeps rows
 through more than one anti-join or `NOT IN` that the compiler can't maintain
 together, as in a query without `DISTINCT` or `GROUP BY` above them; split it
 into a view per anti-join.
+
+In CDF mode, STRICT also maintains a nullable tuple `NOT IN` between two
+distinct sources when the projection and comparisons use plain columns, each
+pair has the same supported exact type, and the view outputs at least one
+compared column. A right tuple blocks a left tuple unless some coordinate is
+known to differ. A right-side change revisits the left keys compatible with
+either change image; deleting the last blocker restores all left copies.
+The target change feed contains only the projected copies gained or lost.
+Unchanged rows sharing a projected key do not produce change images.
+Other nullable tuple shapes remain refused ([#423](https://github.com/openivm/openivm-spark/issues/423)).
 
 A `DISTINCT` that the query reads below its output, such as
 `JOIN (SELECT DISTINCT k FROM t)` or the distinct keys a semi-join is written as,
@@ -2992,7 +3039,16 @@ every input is bounded:
     removed a row recomputes the slices it touched from the input, or, with no
     slice, rebuilds the state for the reason `rows_deleted`.
 
-  Either kind rebuilds for the reason `too_many_slices` when changes touch more
+  A `joined_rank` read keeps the winning **joined row** rather than choosing
+  a winner from each input separately. It admits a clock-free inner join of
+  two distinct inputs on one equality key, with that key exposed in the result
+  and in the `ROW_NUMBER()` partition. The filter must select row number 1,
+  and the ordering must decide the winner. Order terms may then depend on
+  both inputs, for example `ORDER BY ABS(f.x - d.y), STRUCT(*)`. A clock tick
+  reuses the winners; changes on either side recompute the affected keys.
+  A restored generation is checked against **both** pinned input versions.
+
+  These reads rebuild for the reason `too_many_slices` when changes touch more
   than 10,000 slices. The state at an input version is a function of
   that version and of the view's definition and own table, so a refresh that
   stops after writing it leaves nothing to repair, and a view created again
@@ -3475,6 +3531,11 @@ shuffle partition, the refresh can enable Delta optimized write for the
 statement. The session's explicit bin size is preserved. This does not set a
 table property or change the caller's session.
 
+The CREATE initial load and a clock-window refresh that overwrites the whole
+view bin output by bytes with multiple shuffle partitions, unless the table sets
+`delta.autoOptimize.optimizeWrite` itself. This changes the file layout, not
+the rows downstream views replay.
+
 ## Window partitions keyed by several columns
 
 The compiled program scopes a window partitioned by several columns, such as a
@@ -3684,6 +3745,15 @@ location no registration claims. A view that no refresh has committed to is
 what a first CREATE that stopped before it registered the view leaves; `CREATE
 ... IF NOT EXISTS` adopts it as before. Set `spark.openivm.stateSync.uri` when
 applications start to keep the state of their views across drivers.
+
+If OpenIVM created and refreshed a view but the current application cannot find
+its state, CREATE can refuse with `OPENIVM_VIEW_STATE_LOST`. Restore the state
+from the original `spark.openivm.stateSync.uri` or rebuild the view. With state
+sync configured, DROP and CREATE OR REPLACE remove lost relations only when the
+CREATE proof at the current state-sync location still identifies them. Otherwise
+both statements refuse before changing them. If the source skips change commits,
+a rebuild uses its current snapshot and can discard rows the view kept after
+those commits.
 
 A cascade of materialized views needs no streaming checkpoint archive.
 If it includes a streaming table, configure

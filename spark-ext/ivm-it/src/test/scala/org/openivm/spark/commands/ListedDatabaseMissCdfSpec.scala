@@ -3,8 +3,9 @@ package org.openivm.spark.commands
 import com.fasterxml.jackson.databind.ObjectMapper
 import org.apache.spark.SparkContext
 import org.apache.spark.sql.catalyst.TableIdentifier
-import org.openivm.spark.common.{DeltaSourcePolicy, DeltaTableVersion, FeatureGate, LakehouseRoots, MvCatalog}
+import org.openivm.spark.common.{DeltaTableVersion, FeatureGate, LakehouseRoots, MvCatalog}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
+import org.openivm.spark.streaming.StreamingDependencyWitness
 
 import scala.jdk.CollectionConverters._
 
@@ -78,6 +79,41 @@ class ListedDatabaseMissCdfSpec extends ListedDatabaseMissBase("listed-database-
     unresolved("lmc_marts.lmc_view") shouldBe Nil
   }
 
+  it("refuses to replace a synced leftover before removal when an unannotated input's listed database is missing") {
+    lakehouseTable("lmc_srfeed", "lmc_srevents")
+    lakehouseTable("lmc_srother", "lmc_srlookup")
+    FabricLakehouseCatalog.schema(spark, "lmc_srmarts", Some(s"$house/Tables"))
+    val view = "lmc_srmarts.lmc_srview"
+    val base = "SELECT id, v FROM lmc_srfeed.lmc_srevents"
+    val name = TableIdentifier("lmc_srview", Some("lmc_srmarts"))
+    onOneLake(sql(s"CREATE MATERIALIZED VIEW $view AS $base"))
+    sql("INSERT INTO lmc_srfeed.lmc_srevents VALUES (3, 30)")
+    onOneLake(refreshMv(view))
+    val location = mvDataLocation(view)
+    val before   = DeltaTableVersion.requireSnapshot(spark, location)
+    MvCatalog.remove(spark, name)
+    onOneLake {
+      StreamingDependencyWitness.configured(spark) shouldBe true
+      LostViewState.leftover(spark, name).map(left => (left.tableId, left.refreshed)) shouldBe
+        Some((before.metadata.id, true))
+    }
+    spark.conf.set(Listed, "lmc_srfeed")
+    FabricLakehouseCatalog.miss(spark, "lmc_srfeed", Long.MaxValue)
+    try {
+      val replacement = s"$base UNION ALL SELECT id, v FROM lmc_srother.lmc_srlookup " +
+        "WITH ('changeFeedMode'='cdf','skipChangeCommits'='false')"
+      onOneLake {
+        intercept[ListedDatabaseUnresolvedException](sql(s"CREATE OR REPLACE MATERIALIZED VIEW $view AS $replacement"))
+      }
+    } finally {
+      FabricLakehouseCatalog.miss(spark, "lmc_srfeed", 0)
+      spark.conf.unset(Listed)
+    }
+    val after = DeltaTableVersion.requireSnapshot(spark, location)
+    (after.metadata.id, after.version) shouldBe ((before.metadata.id, before.version))
+    assertMvCorrect(view, base)
+  }
+
   it("looks a listed database up again after one miss at the first CREATE, and records skip") {
     lakehouseTable("lmc_once", "lmc_oevents")
     FabricLakehouseCatalog.schema(spark, "lmc_omarts", Some(s"$house/Tables"))
@@ -134,12 +170,11 @@ class ListedDatabaseMissCdfSpec extends ListedDatabaseMissBase("listed-database-
     skips("lmc_bmarts.lmc_bview") shouldBe Seq(true)
   }
 
-  it("keeps the usual path, unrefused, for a definition relation-local inputs cannot serve") {
+  it("refuses an unsupported definition both before and after resolving its listed database") {
     FabricLakehouseCatalog.schema(spark, "lmc_wide", Some(s"$house/Tables"))
     FabricLakehouseCatalog.schema(spark, "lmc_wmarts", Some(s"$house/Tables"))
     sql("CREATE TABLE lmc_wide.lmc_wevents (k STRING, ts INT, p INT) USING DELTA")
     sql("INSERT INTO lmc_wide.lmc_wevents VALUES ('a', 1, 1), ('b', 2, 1), ('c', 3, 2), ('d', 3, 2)")
-    // A window over all rows, which relation-local inputs cannot serve: the usual path reads every input exactly.
     val query =
       """WITH ranked AS (SELECT k, ts, MAX(ts) OVER () AS latest FROM lmc_wide.lmc_wevents
         |  WHERE p = (SELECT MAX(p) FROM lmc_wide.lmc_wevents))
@@ -147,13 +182,14 @@ class ListedDatabaseMissCdfSpec extends ListedDatabaseMissBase("listed-database-
     spark.conf.set(Listed, "lmc_wide")
     try {
       FabricLakehouseCatalog.miss(spark, "lmc_wide", Long.MaxValue)
-      try onOneLake(sql(s"CREATE MATERIALIZED VIEW lmc_wmarts.lmc_wview AS $query"))
+      val create = s"CREATE MATERIALIZED VIEW lmc_wmarts.lmc_wview AS $query"
+      try onOneLake(intercept[ListedDatabaseUnresolvedException](sql(create)))
       finally FabricLakehouseCatalog.miss(spark, "lmc_wide", 0)
+      val refused = onOneLake(intercept[DeltaInputs.SkipPlanRequired](sql(create)))
+      refused.getMessage should include("lmc_wevents")
     } finally spark.conf.unset(Listed)
-    MvCatalog.lookup(spark, TableIdentifier("lmc_wview", Some("lmc_wmarts"))).get.properties should not contain key(
-      DeltaSourcePolicy.Property
-    )
-    assertMvCorrect("lmc_wmarts.lmc_wview", query)
+    spark.catalog.tableExists("lmc_wmarts.lmc_wview") shouldBe false
+    MvCatalog.lookupReadOnly(spark, TableIdentifier("lmc_wview", Some("lmc_wmarts"))) shouldBe None
   }
 }
 

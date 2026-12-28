@@ -37,11 +37,12 @@ import org.openivm.spark.common.{
   RefreshPolicy,
   RefreshTypeCode,
   SessionCatalogLookup,
-  SourceColumnIdentity
+  SourceColumnIdentity,
+  StatementSnapshots
 }
 import org.openivm.spark.common.rocksdb.OpenIvmStateBarrier
 import org.openivm.spark.compiler.SparkTimeTravelSql
-import org.openivm.spark.streaming.StreamingTableManager
+import org.openivm.spark.streaming.{StreamingDependencyWitness, StreamingTableManager}
 
 /** Thrown by a test hook to simulate a driver crash in the middle of a
   * CREATE OR REPLACE swap: the in-process rollback is skipped and the next
@@ -114,12 +115,16 @@ private[spark] object MaterializedViewReplacement extends Logging {
     MvCatalog.ensureTables(spark)
     recoverInterrupted(spark, cmd.name, MvCatalog.lookupForRelation(spark, cmd.name)) match {
       case None =>
-        // What an earlier driver left of a view whose state it kept is released, and the view created again (#486).
         LostViewState.leftover(spark, cmd.name).foreach { left =>
           DeltaInputs.requireListedInputs(spark, cmd)
-          LostViewState.requireUnread(spark, left, "CREATE OR REPLACE MATERIALIZED VIEW")
-          RefreshMutex.withLocks(Nil, mvLockKeys(spark, cmd.name, None)) {
-            MvCatalog.withLifecycle(spark, cmd.name)(LostViewState.release(spark, left))
+          if (StreamingDependencyWitness.configured(spark)) {
+            if (left.refreshed)
+              LostViewState.removeProven(spark, cmd.name, left, "CREATE OR REPLACE MATERIALIZED VIEW")
+          } else {
+            LostViewState.requireUnread(spark, left, "CREATE OR REPLACE MATERIALIZED VIEW")
+            RefreshMutex.withLocks(Nil, mvLockKeys(spark, cmd.name, None)) {
+              MvCatalog.withLifecycle(spark, cmd.name)(LostViewState.release(spark, left))
+            }
           }
         }
         cmd.copy(orReplace = false).run(spark)
@@ -952,13 +957,16 @@ private[spark] object MaterializedViewReplacement extends Logging {
       RecomputeDiff
         .withoutInterimCosts(meta.properties, userProps.keySet)
         .filterNot(_._1.startsWith("_ivm")) -- declared
+    lazy val target = {
+      val log = DeltaLog.forTable(spark, new Path(meta.location))
+      if (declaring) StatementSnapshots.latest(log) else log.update()
+    }
     names.properties == meta.properties.filter(_._1 == PublicOutputNames.CatalogProperty) &&
     sameQueryText(querySql, meta.querySql) &&
     cmd.provider.forall(_.equalsIgnoreCase("delta")) &&
     cmd.clusterColumns.map(names.physical) == meta.clusterColumns &&
-    cmd.partitionColumns.map(names.physical) ==
-      DeltaLog.forTable(spark, new Path(meta.location)).update().metadata.partitionColumns &&
-      userProps == storedUserProps
+    userProps == storedUserProps &&
+    cmd.partitionColumns.map(names.physical) == target.metadata.partitionColumns
   }
 
   /** Whether `cmd` restates `meta`'s definition. With `declaring`, the unique key it declares may differ: that path

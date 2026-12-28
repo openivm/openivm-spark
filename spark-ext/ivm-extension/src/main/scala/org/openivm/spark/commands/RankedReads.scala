@@ -80,7 +80,7 @@ private[commands] object RankedReads extends Logging {
   }
 
   // Whether `condition` keeps only the rows `rank` puts first, and reads the rank nowhere else.
-  private def keepsFirst(condition: Expression, rank: Attribute): Boolean = {
+  private[commands] def keepsFirst(condition: Expression, rank: Attribute): Boolean = {
     def one(e: Expression): Boolean = e match {
       case Literal(v: Int, _) => v == 1
       case _                  => false
