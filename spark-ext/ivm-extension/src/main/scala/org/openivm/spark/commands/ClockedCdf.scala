@@ -500,12 +500,16 @@ private[commands] object ClockedCdf {
           head.version
         )
       }
-      val textWindow = pinned.sources.exists(plan.textWindow) || proveGroups
+      // An idle plan neither uses nor certifies the stored groups. Clock-window recompute can still repair an
+      // unproven region on an otherwise quiet cut, so let it retain its proof.
+      val checkGroups = proveGroups &&
+        (batches.nonEmpty || !plan.unchanged(last) || plan.isInstanceOf[ClockWindow.Recompute])
+      val textWindow = pinned.sources.exists(plan.textWindow) || checkGroups
       if (textWindow && proofQuery.isEmpty) {
         val prior = pinned.before(batches).withCollectedHistory(spark, agedNames)
         val cut   = new ExactTextCdf.ClockedWindow(meta, prior, meta.properties(Property))
         if (
-          !cut.known && (proveGroups || prior.properties
+          !cut.known && (checkGroups || prior.properties
             .get(CdfCreateSnapshots.Property) != meta.properties.get(CdfCreateSnapshots.Property))
         ) {
           // The head keeps the recorded rows (proven above); log cleanup may have removed their version (#315).
@@ -517,7 +521,7 @@ private[commands] object ClockedCdf {
               prior,
               head,
               head.version,
-              storedProof = proveGroups
+              storedProof = checkGroups
             )
           }
           cut.remember(meta.lastVersion)
