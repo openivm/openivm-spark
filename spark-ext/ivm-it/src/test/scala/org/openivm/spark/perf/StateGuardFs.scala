@@ -196,7 +196,7 @@ class StateGuardLocalFileSystem extends LocalFileSystem(new StateGuardRawLocalFi
 
 /** AbstractFileSystem binding so Delta's FileContext-based log commits pass through the injecting filesystem. */
 class StateGuardLocalAbstractFs(uri: URI, conf: Configuration)
-    extends DelegateToFileSystem(uri, new StateGuardRawLocalFileSystem, conf, "file", false) {
+    extends DelegateToFileSystem(uri, new StateGuardLocalFileSystem, conf, "file", false) {
   override def getUriDefaultPort(): Int = -1
 
   override def getServerDefaults(): FsServerDefaults = LocalConfigKeys.getServerDefaults()
