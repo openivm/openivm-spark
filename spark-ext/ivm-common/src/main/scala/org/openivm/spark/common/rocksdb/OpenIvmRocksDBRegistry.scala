@@ -113,30 +113,34 @@ object OpenIvmRocksDBRegistry {
         if (entry != null) {
           if (reuse) OpenIvmCheckpointReuse.checkpoint(entry.db, destination)
           else {
-            entry.db.checkpointTo(destination)
-            OpenIvmCheckpointReuse.Capture("fresh")
+            val families = entry.db.checkpointTo(destination)
+            OpenIvmCheckpointReuse.Capture("fresh", families.contains(OpenIvmRocksDB.RetainedBlocks))
           }
         } else {
           val conf  = OpenIvmRocksDBConf.fromSpark(spark)
           val store = java.nio.file.Paths.get(canonicalPath)
           // Another process can change a store without this JVM seeing it. In this one, the slot lock held here admits
           // no other open of the store.
-          val copying = copyClosed && !conf.multiProcess
-          if (copying && OpenIvmClosedStoreCapture.replay(store, destination)) {
-            OpenIvmMetrics.increment("rocksdb.registry.checkpoint.closed_copy")
-            OpenIvmCheckpointReuse.Capture("closed")
-          } else {
-            OpenIvmMetrics.increment("rocksdb.registry.checkpoint.closed_open")
-            val db = new OpenIvmRocksDB(canonicalPath, conf, Seq.empty)
-            // Only a capture that left nothing for a later one to seal can stand in for it.
-            val settled =
-              try {
-                db.checkpointTo(destination)
-                copying && db.headSettled
-              } finally db.close()
-            if (settled) OpenIvmClosedStoreCapture.remember(store, destination)
-            else if (copying) OpenIvmClosedStoreCapture.forget(store)
-            OpenIvmCheckpointReuse.Capture(if (reuse) "fallback" else "fresh")
+          val copying  = copyClosed && !conf.multiProcess
+          val replayed = if (copying) OpenIvmClosedStoreCapture.replay(store, destination) else None
+          replayed match {
+            case Some(capture) =>
+              OpenIvmMetrics.increment("rocksdb.registry.checkpoint.closed_copy")
+              capture.copy(outcome = "closed")
+            case None =>
+              OpenIvmMetrics.increment("rocksdb.registry.checkpoint.closed_open")
+              val db = new OpenIvmRocksDB(canonicalPath, conf, Seq.empty)
+              val (capture, settled) =
+                try {
+                  val families = db.checkpointTo(destination)
+                  OpenIvmCheckpointReuse.Capture(
+                    if (reuse) "fallback" else "fresh",
+                    families.contains(OpenIvmRocksDB.RetainedBlocks)
+                  ) -> (copying && db.headSettled)
+                } finally db.close()
+              if (settled) OpenIvmClosedStoreCapture.remember(store, destination, capture)
+              else if (copying) OpenIvmClosedStoreCapture.forget(store)
+              capture
           }
         }
       } finally lock.unlock()

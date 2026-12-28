@@ -24,6 +24,7 @@ import scala.util.control.NonFatal
 private[rocksdb] object OpenIvmClosedStoreCapture {
   private final case class Kept(name: String, bytes: Array[Byte], digest: Vector[Byte])
   private final case class Entry(
+      capture: OpenIvmCheckpointReuse.Capture,
       signature: String,
       directories: Vector[String],
       tables: Vector[(String, Long)],
@@ -43,11 +44,11 @@ private[rocksdb] object OpenIvmClosedStoreCapture {
   /** Remembers what `checkpoint`, just taken of the store at `store` and followed by its close, publishes, to publish
     * it again while the store's files stay as they are now. Anything unexpected leaves nothing remembered.
     */
-  def remember(store: Path, checkpoint: Path): Unit = {
+  def remember(store: Path, checkpoint: Path, capture: OpenIvmCheckpointReuse.Capture): Unit = {
     forget(store)
     try {
       val before = signature(store)
-      val entry  = before.flatMap(describe(store, checkpoint, _))
+      val entry  = before.flatMap(describe(store, checkpoint, _, capture))
       if (entry.isDefined && signature(store) == before) put(store.toString, entry.get)
     } catch {
       case NonFatal(error) if !interruption(error) =>
@@ -56,14 +57,14 @@ private[rocksdb] object OpenIvmClosedStoreCapture {
   }
 
   /** Rebuilds at `destination`, which must not exist yet, the capture remembered for the store at `store`, if the
-    * store's files are exactly as they were then, before and after the rebuild. Returns false, leaving no
+    * store's files are exactly as they were then, before and after the rebuild. Returns None, leaving no
     * `destination`, when they are not or the rebuild fails.
     */
-  def replay(store: Path, destination: Path): Boolean = {
+  def replay(store: Path, destination: Path): Option[OpenIvmCheckpointReuse.Capture] = {
     val key = store.toString
     synchronized(cache.get(key)) match {
-      case None                                                            => false
-      case Some(_) if Files.exists(destination, LinkOption.NOFOLLOW_LINKS) => false
+      case None                                                            => None
+      case Some(_) if Files.exists(destination, LinkOption.NOFOLLOW_LINKS) => None
       case Some(entry) =>
         val built = signature(store).contains(entry.signature) && rebuild(store, entry, destination)
         synchronized {
@@ -72,7 +73,7 @@ private[rocksdb] object OpenIvmClosedStoreCapture {
             if (built) cache.put(key, entry) else retainedBytes -= entry.bytes
           }
         }
-        built
+        if (built) Some(entry.capture) else None
     }
   }
 
@@ -137,7 +138,12 @@ private[rocksdb] object OpenIvmClosedStoreCapture {
   /** What the checkpoint at `checkpoint` publishes, once the pack drops its transient files: its directories, its
     * table files, each still the store's own, and the bytes of its other files. None when it is anything else.
     */
-  private def describe(store: Path, checkpoint: Path, storeSignature: String): Option[Entry] = {
+  private def describe(
+      store: Path,
+      checkpoint: Path,
+      storeSignature: String,
+      capture: OpenIvmCheckpointReuse.Capture
+  ): Option[Entry] = {
     val directories = Vector.newBuilder[String]
     val tables      = Vector.newBuilder[(String, Long)]
     val files       = Vector.newBuilder[Kept]
@@ -174,7 +180,16 @@ private[rocksdb] object OpenIvmClosedStoreCapture {
       }
     } finally walk.close()
     if (usable)
-      Some(Entry(storeSignature, directories.result(), tables.result(), files.result(), bytes + count * TableBytes))
+      Some(
+        Entry(
+          capture,
+          storeSignature,
+          directories.result(),
+          tables.result(),
+          files.result(),
+          bytes + count * TableBytes
+        )
+      )
     else None
   }
 

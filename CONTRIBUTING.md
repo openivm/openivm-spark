@@ -78,9 +78,9 @@ well.
 ## Pull request validation
 
 For pull requests targeting `main`, GCI runs both Spark checks and the test inventory
-comparison when a non-draft PR is opened, reopened, updated with new commits,
-marked ready for review, or retargeted to `main`. Editing only the title or body
-does not allocate runners, cancel a validation, or replace its required checks.
+comparison when a non-draft PR is opened, reopened, updated with new commits or
+marked ready for review. A PR retargeted to `main` runs at its next such event, and
+editing only the title or body starts no run at all.
 Drafts may show skipped checks, but they allocate no self-hosted GCI runners.
 Converting a PR back to draft requests cancellation of its in-progress automatic run.
 

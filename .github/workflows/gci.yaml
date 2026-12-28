@@ -3,12 +3,13 @@ name: gci
 on:
   pull_request:
     branches: [main]
-    types: [opened, reopened, synchronize, ready_for_review, converted_to_draft, edited]
+    # Not `edited`: a title or body edit would start a newer, all-skipped suite for the same head, and Work IQ resumes
+    # only the latest suite per workflow. A PR retargeted onto main runs at its next push, reopen or ready_for_review.
+    types: [opened, reopened, synchronize, ready_for_review, converted_to_draft]
   workflow_dispatch:
 
 concurrency:
-  # A metadata-only edit must not cancel a validation on the same PR ref.
-  group: gci-${{ github.event.action == 'edited' && !github.event.changes.base.ref.from && github.run_id || github.ref }}
+  group: gci-${{ github.ref }}
   cancel-in-progress: true
 
 permissions:
@@ -18,10 +19,7 @@ permissions:
 jobs:
   verify:
     name: Nx verify (${{ matrix.target }})
-    if: >-
-      github.event_name == 'workflow_dispatch' ||
-      (!github.event.pull_request.draft &&
-      (github.event.action != 'edited' || github.event.changes.base.ref.from != ''))
+    if: github.event_name == 'workflow_dispatch' || !github.event.pull_request.draft
     runs-on: [self-hosted, openivm-spark-azure]
     timeout-minutes: 350
     container:
@@ -73,10 +71,7 @@ jobs:
           retention-days: 14
 
   compare-test-inventory:
-    # A skipped metadata edit must not replace the required inventory check.
-    name: >-
-      ${{ github.event.action == 'edited' && !github.event.changes.base.ref.from &&
-      'Inventory (metadata edit)' || 'Identical test inventory' }}
+    name: Identical test inventory
     needs: verify
     runs-on: [self-hosted, openivm-spark-azure]
     container:

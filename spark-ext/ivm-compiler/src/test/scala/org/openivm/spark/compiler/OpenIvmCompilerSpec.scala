@@ -1460,7 +1460,7 @@ class OpenIvmCompilerSpec extends AnyFlatSpec with Matchers with BeforeAndAfterA
     viewDelta should not include "openivm_delta_products"
   }
 
-  it should "terminate a stalled DuckDB CLI within the compilation deadline" in {
+  it should "terminate a stalled DuckDB CLI within the per-attempt deadline" in {
     withFakeCli(
       """cat > "$fixture_dir/input.sql"
         |printf '%s\n' '{"refresh_type":2,"refresh_type_name":"SIMPLE_PROJECTION","sql":"SELECT 1;"}'
@@ -1471,10 +1471,10 @@ class OpenIvmCompilerSpec extends AnyFlatSpec with Matchers with BeforeAndAfterA
     ) { (compiler, dir, context) =>
       implicit val ec: ExecutionContext = context
       val baseline                      = OpenIvmMetrics.CompilerInflight.get()
-      val ex = the[OpenIvmCompileException] thrownBy awaitCli(135.seconds) {
-        compiler.compile(cliTestRequest)
+      val ex = the[OpenIvmCompilerTransientException] thrownBy awaitCli(135.seconds) {
+        compiler.compileOnce(cliTestRequest, new CompilerTrace(None))
       }
-      ex.getMessage shouldBe "DuckDB CLI timed out after 120 seconds"
+      ex.getMessage should include("DuckDB CLI timed out after 120 seconds")
       OpenIvmMetrics.CompilerInflight.get() shouldBe baseline
       assertCliStopped(dir)
       val input = new String(Files.readAllBytes(dir.resolve("input.sql")), "UTF-8")
@@ -1516,9 +1516,9 @@ class OpenIvmCompilerSpec extends AnyFlatSpec with Matchers with BeforeAndAfterA
       val outcome =
         try
           Right(awaitCli(15.seconds) {
-            compiler.compile(cliTestRequest)
+            compiler.compileOnce(cliTestRequest, new CompilerTrace(None))
           })
-        catch { case e: OpenIvmCompileException => Left(e) }
+        catch { case e: OpenIvmCompilerTransientException => Left(e) }
       val writer = recordedCliProcesses(dir.resolve("pids")).lift(1).get
       Files.write(dir.resolve("write-after-return"), Array.emptyByteArray)
       withClue(s"Recorded fake DuckDB CLI writer PID ${writer.pid} did not exit after its pipes closed. ") {
@@ -1533,7 +1533,7 @@ class OpenIvmCompilerSpec extends AnyFlatSpec with Matchers with BeforeAndAfterA
           result.refreshType shouldBe 2
           result.sql shouldBe "SELECT 1;"
         case Left(failure) =>
-          failure.getMessage shouldBe "DuckDB CLI output streams remained open after process exit"
+          failure.getMessage should include("DuckDB CLI output streams remained open after process exit")
       }
     }
   }
@@ -1654,15 +1654,13 @@ class OpenIvmCompilerSpec extends AnyFlatSpec with Matchers with BeforeAndAfterA
         Some(CompileTraceContext("refresh-2", None, "db.mv", enabled = true)),
         line => { events.add(line); () }
       )
-      val ex = the[OpenIvmCompileException] thrownBy awaitCli(15.seconds) {
+      val ex = the[OpenIvmCompilerTransientException] thrownBy awaitCli(15.seconds) {
         compiler.compileWithTrace(cliTestRequest, tracer)
       }
       ex.getMessage should include("DuckDB CLI I/O helper failed")
       val rows =
         events.iterator().asScala.map(line => new com.fasterxml.jackson.databind.ObjectMapper().readTree(line)).toVector
-      rows.exists(r =>
-        r.path("phase").asText() == "native_launch" && r.path("status").asText() == "failed"
-      ) shouldBe true
+      rows.count(r => r.path("phase").asText() == "native_launch" && r.path("status").asText() == "failed") shouldBe 3
       rows.exists(r =>
         r.path("phase").asText() == "compile_total" && r.path("status").asText() == "failed"
       ) shouldBe true
@@ -1673,12 +1671,50 @@ class OpenIvmCompilerSpec extends AnyFlatSpec with Matchers with BeforeAndAfterA
     withFakeCli("") { (compiler, dir, context) =>
       implicit val ec: ExecutionContext = context
       dir.resolve("duckdb").toFile.setExecutable(false) shouldBe true
-      val ex = the[OpenIvmCompileException] thrownBy awaitCli(15.seconds) {
+      val ex = the[OpenIvmCompilerTransientException] thrownBy awaitCli(15.seconds) {
         compiler.compile(cliTestRequest)
       }
       ex.getMessage should include("DuckDB CLI I/O helper failed")
       ex.getMessage should include("Cannot run program")
       ex.getMessage should include(compiler.cliPath)
+    }
+  }
+
+  it should "retry a failed helper launch with a fresh workspace after cleanup" in {
+    withFakeCli(
+      """cat > /dev/null
+        |printf '%s\n' '{"refresh_type":2,"refresh_type_name":"SIMPLE_PROJECTION","sql":"SELECT 1;"}'
+        |""".stripMargin
+    ) { (compiler, dir, _) =>
+      val cli = dir.resolve("duckdb").toFile
+      cli.setExecutable(false) shouldBe true
+      val mapper   = new com.fasterxml.jackson.databind.ObjectMapper()
+      var attempts = 0
+      val trace = new CompilerTrace(
+        Some(CompileTraceContext("create-retry", None, "mv", enabled = true)),
+        line => {
+          if (mapper.readTree(line).path("phase").asText() == "control_cleanup") {
+            attempts += 1
+            if (attempts == 1) cli.setExecutable(true)
+          }
+        }
+      )
+      val result = compiler.compileWithTrace(cliTestRequest, trace)
+      attempts shouldBe 2
+      result.refreshTypeName shouldBe "SIMPLE_PROJECTION"
+    }
+  }
+
+  it should "not retry a SQL diagnostic that quotes a helper error" in {
+    withFakeCli("echo 'Binder Error: DuckDB CLI timed out after 120 seconds' >&2; exit 1") { (compiler, _, _) =>
+      val events = new ConcurrentLinkedQueue[String]()
+      val trace = new CompilerTrace(
+        Some(CompileTraceContext("create-invalid", None, "mv", enabled = true)),
+        line => { events.add(line); () }
+      )
+      the[OpenIvmCompileException] thrownBy compiler.compileWithTrace(cliTestRequest, trace)
+      val mapper = new com.fasterxml.jackson.databind.ObjectMapper()
+      events.iterator().asScala.count(line => mapper.readTree(line).path("phase").asText() == "helper_start") shouldBe 1
     }
   }
 

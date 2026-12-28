@@ -119,6 +119,13 @@ final case class CompileRequest(
   */
 final class OpenIvmCompileException(message: String, cause: Throwable) extends RuntimeException(message, cause)
 
+/** A helper failure says nothing about the SQL's incremental eligibility. */
+final class OpenIvmCompilerTransientException private[compiler] (detail: String, cause: Throwable = null)
+    extends IllegalStateException(s"[OPENIVM_COMPILER_TRANSIENT] $detail", cause) {
+  def condition: String  = "OPENIVM_COMPILER_TRANSIENT"
+  def retryable: Boolean = true
+}
+
 private[compiler] final class OpenIvmCliCleanupException(message: String, cause: Throwable)
     extends IllegalStateException(message, cause)
 
@@ -197,8 +204,8 @@ class OpenIvmCompiler private (
     * Each call spawns a fresh `duckdb :memory:` subprocess, so calls from
     * concurrent threads proceed in parallel without contention.
     *
-    * @throws OpenIvmCompileException on any DuckDB CLI or OpenIVM error, and when the definition reads a source column
-    *                                 whose type DuckDB cannot hold, naming it.
+    * @throws OpenIvmCompileException on a compilation error, including a referenced column whose type DuckDB cannot hold.
+    * @throws OpenIvmCompilerTransientException when the CLI helper fails.
     * @throws IllegalStateException   if called after [[close]].
     */
   def compile(req: CompileRequest): CompiledRefresh = compile(req, None)
@@ -206,10 +213,24 @@ class OpenIvmCompiler private (
   def compile(req: CompileRequest, trace: Option[CompileTraceContext]): CompiledRefresh =
     compileWithTrace(req, new CompilerTrace(trace))
 
-  private[compiler] def compileWithTrace(req: CompileRequest, trace: CompilerTrace): CompiledRefresh =
-    trace.time("compile_total", 0) { compileImpl(req, trace) }
+  private[compiler] def compileWithTrace(req: CompileRequest, trace: CompilerTrace): CompiledRefresh = {
+    // Each retry starts with new control files and output paths after the previous helper has been reaped.
+    def attempt(number: Int): CompiledRefresh =
+      try compileOnce(req, trace)
+      catch {
+        case _: OpenIvmCompilerTransientException if number < 3 && !Thread.currentThread().isInterrupted =>
+          try Thread.sleep(250L * number)
+          catch {
+            case interrupted: InterruptedException =>
+              Thread.currentThread().interrupt()
+              throw interrupted
+          }
+          attempt(number + 1)
+      }
+    trace.time("compile_total", 0) { attempt(1) }
+  }
 
-  private def compileImpl(req: CompileRequest, trace: CompilerTrace): CompiledRefresh = {
+  private[compiler] def compileOnce(req: CompileRequest, trace: CompilerTrace): CompiledRefresh = {
     if (closed) throw new IllegalStateException("OpenIvmCompiler has been closed")
 
     // Spark/Delta snapshot pins (`… VERSION AS OF <v>`) are a storage concern
@@ -958,14 +979,19 @@ class OpenIvmCompiler private (
       pb.command().add("trace-v1")
       pb.redirectOutput(ProcessBuilder.Redirect.PIPE)
     }
-    val process          = trace.time("helper_start", attempt) { pb.start() }
+    val process = trace.time("helper_start", attempt) {
+      try pb.start()
+      catch {
+        case e: IOException => throw new OpenIvmCompilerTransientException("DuckDB CLI helper failed to start", e)
+      }
+    }
     var interrupted      = false
     var workerReportRead = false
     try {
       lifecycle.acknowledgeHelper(process.toHandle())
       trace.time("helper_wait", attempt) {
         if (!process.waitFor(OpenIvmCliWorker.PROCESS_TIMEOUT_SECONDS, TimeUnit.SECONDS))
-          throw new OpenIvmCompileException("DuckDB CLI timed out after 120 seconds", null)
+          throw new OpenIvmCompilerTransientException("DuckDB CLI timed out after 120 seconds")
       }
       if (trace.enabled) {
         workerReportRead = true
@@ -975,15 +1001,16 @@ class OpenIvmCompiler private (
       process.exitValue() match {
         case 0 =>
         case OpenIvmCliWorker.PROCESS_TIMEOUT =>
-          throw new OpenIvmCompileException("DuckDB CLI timed out after 120 seconds", null)
+          throw new OpenIvmCompilerTransientException("DuckDB CLI timed out after 120 seconds")
         case OpenIvmCliWorker.OUTPUT_TIMEOUT =>
-          throw new OpenIvmCompileException("DuckDB CLI output streams remained open after process exit", null)
+          throw new OpenIvmCompilerTransientException("DuckDB CLI output streams remained open after process exit")
         case status =>
           val detail = if (Files.exists(errorPath)) s": ${readCliOutput(errorPath)}" else ""
-          throw new OpenIvmCompileException(s"DuckDB CLI I/O helper failed (exit $status)$detail", null)
+          throw new OpenIvmCompilerTransientException(s"DuckDB CLI I/O helper failed (exit $status)$detail")
       }
       trace.time("driver_output_read", attempt) { (readCliOutput(stdoutPath), readCliOutput(stderrPath)) }
     } catch {
+      case e: IOException => throw new OpenIvmCompilerTransientException("DuckDB CLI helper I/O failed", e)
       case e: InterruptedException =>
         interrupted = true
         throw e
