@@ -835,6 +835,20 @@ private[common] object RocksDbMvCatalogBackend extends MvCatalogBackend {
     ()
   }
 
+  /** Called under the name's lifecycle lease. Never interpret a partial catalog row, refresh journal or
+    * unknown family as an unpublished CREATE. Its retained blocks belong to segments staged by that CREATE.
+    */
+  def discardRetainedCreate(spark: SparkSession, name: TableIdentifier): Boolean = {
+    val path = RetainedDeltaRows.statePath(spark, serializeName(name))
+    openExistingPerMvDbAt(spark, path).exists { db =>
+      if (!RetainedDeltaRows.onlyStagedInput(db)) false
+      else {
+        OpenIvmRocksDBRegistry.closeAndDelete(path)(canonical => deleteRecursively(Paths.get(canonical)))
+        true
+      }
+    }
+  }
+
   /** Publishes the reverse-index entries [[upsert]] would write, ahead of the
     * view's metadata. viewsForSource validates entries against per-MV metadata,
     * so an entry whose CREATE later fails stays invisible. A source shard created
@@ -1933,6 +1947,9 @@ object MvCatalog {
     try body
     finally lease.foreach(_.release())
   }
+
+  private[spark] def discardRetainedCreate(spark: SparkSession, name: TableIdentifier): Boolean =
+    RocksDbMvCatalogBackend.discardRetainedCreate(spark, name)
 
   /** Publish load edge `edge` for the registered view `name` on `sources`, as a CREATE's preparation does. */
   private[spark] def protectLoad(spark: SparkSession, name: TableIdentifier, sources: Seq[String], edge: String): Unit =

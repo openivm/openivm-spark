@@ -5082,27 +5082,33 @@ case class CreateMaterializedViewCommand(
                   if (replacing.isEmpty) MvCatalog.verifyingLegacyRegistrationsOnce(body) else body
                 MvCatalog.withLifecycle(isolated, create.name) {
                   val retry = new ManagedCreateRetry
-                  def attempt(): String = create.runCreate(
-                    isolated,
-                    retry,
-                    profile,
-                    sqlLog,
-                    createUpstreamReadKeys.toSet,
-                    createSourceKeys.toSet,
-                    managedParents,
-                    replacedDataPath,
-                    archived,
-                    approval,
-                    classification => createInsightClassification = Some(classification),
-                    attempted => {
-                      // A failure after metadata publication starts must leave a binding its retry can verify.
-                      if (attempted && publication.binding.isEmpty)
-                        publication.binding = Some(
-                          publication.previousFailure.flatten.getOrElse(OpenIvmStateSync.publicationBinding(spark))
-                        )
-                      publication.metadataPublicationAttempted = attempted
-                    }
-                  )
+                  def attempt(): String = {
+                    val retained = new RetainedCreateRegistration(isolated, create.name)
+                    retained.guard(
+                      create.runCreate(
+                        isolated,
+                        retry,
+                        retained,
+                        profile,
+                        sqlLog,
+                        createUpstreamReadKeys.toSet,
+                        createSourceKeys.toSet,
+                        managedParents,
+                        replacedDataPath,
+                        archived,
+                        approval,
+                        classification => createInsightClassification = Some(classification),
+                        attempted => {
+                          // A failure after metadata publication starts must leave a binding its retry can verify.
+                          if (attempted && publication.binding.isEmpty)
+                            publication.binding = Some(
+                              publication.previousFailure.flatten.getOrElse(OpenIvmStateSync.publicationBinding(spark))
+                            )
+                          publication.metadataPublicationAttempted = attempted
+                        }
+                      )
+                    )
+                  }
                   val outcome = retry.once(underLocks(attempt()))
                   // A view created before gets its extended statistics turned off once, when this CREATE restates it.
                   MvCatalog
@@ -5207,6 +5213,7 @@ case class CreateMaterializedViewCommand(
   private def runCreate(
       spark: SparkSession,
       retry: ManagedCreateRetry,
+      retained: RetainedCreateRegistration,
       profile: RefreshProfile,
       sqlLog: RefreshSqlLog,
       expectedUpstreamMvLockKeys: Set[String],
@@ -6408,7 +6415,8 @@ case class CreateMaterializedViewCommand(
                   scope,
                   clocked.map(_.now),
                   snapshotInputs = clocked.exists(_.plan.isInstanceOf[ClockWindow.Recompute]),
-                  decoded = clocked.flatMap(program => LatestDistinctSnapshot.textSource(program.plan))
+                  decoded = clocked.flatMap(program => LatestDistinctSnapshot.textSource(program.plan)),
+                  beforeCapture = () => retained.beforeCapture()
                 )
               }
             MvMetadata.changeWatermarkProperties(
@@ -6787,6 +6795,7 @@ case class CreateMaterializedViewCommand(
       if (protectBeforeLoad) Some(CreateLoadLease.acquire(spark, watermarkProps(InterceptLoadKey))) else None
     try {
       // The check above ran before the lease. A prune retires a load edge only while it holds the lease.
+      retained.beforeTableWrite()
       if (
         protectBeforeLoad && recoveredLoad.exists(recovered =>
           !MvCatalog.protectsLoad(
@@ -23149,6 +23158,8 @@ case class DropMaterializedViewCommand(
         }
         else {
           lazy val lost = LostViewState.leftover(spark, name)
+          lazy val retainedRemoval =
+            if (preflight.isEmpty && lost.isEmpty) RetainedCreateRegistration.drop(spark, name) else None
           lookupRoot() match {
             case None if preflight.isEmpty && (removedUnpublished || MvCatalog.withLifecycle(spark, name) {
                   LostViewState.dropWrapper(spark, name, lost, "DROP MATERIALIZED VIEW")
@@ -23162,6 +23173,9 @@ case class DropMaterializedViewCommand(
               MvCatalog.withLifecycle(spark, name)(LostViewState.release(spark, lost.get))
               outcome = "drop_lost_state_released"
               OpenIvmStateSync.retryDropBackup(spark)
+            case None if retainedRemoval.nonEmpty =>
+              outcome = "drop_unpublished_retained_input"
+              retainedRemoval.get
             case None if ifExists =>
               outcome = "drop_missing_ignored"
               reclaimInterruptedCreates(spark, name)
