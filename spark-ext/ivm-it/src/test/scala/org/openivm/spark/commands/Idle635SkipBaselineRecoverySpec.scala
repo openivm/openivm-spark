@@ -216,11 +216,15 @@ abstract class Idle635(kind: String, scenario: String)
       MvCatalog.lookup(spark, TableIdentifier(name)).get.properties(org.openivm.spark.common.DeltaSourcePolicy.Property)
     def cut    = cutFor(view)
     val oldCut = cut
-    def bag(label: String, expected: String, name: String = view): Boolean = {
+    def bagDiff(expected: String, name: String = view): (Vector[String], Vector[String]) = {
       val want    = spark.sql(expected)
       val got     = spark.table(name).select(want.columns.head, want.columns.tail.toIndexedSeq: _*)
-      val missing = want.exceptAll(got).toJSON.collect().sorted
-      val extra   = got.exceptAll(want).toJSON.collect().sorted
+      val missing = want.exceptAll(got).toJSON.collect().sorted.toVector
+      val extra   = got.exceptAll(want).toJSON.collect().sorted.toVector
+      (missing, extra)
+    }
+    def bag(label: String, expected: String, name: String = view): Boolean = {
+      val (missing, extra) = bagDiff(expected, name)
       missing.isEmpty && extra.isEmpty
     }
     if (schemaCut) {
@@ -291,7 +295,12 @@ abstract class Idle635(kind: String, scenario: String)
           "RESUME without an accepted input copy changed rows or cursors"
         )
       } else {
-        check(bag("RESUME_ACCEPTED", accepted), "explicit resume differs from accepted-input oracle")
+        val (missingResume, extraResume) = bagDiff(accepted)
+        check(
+          missingResume.isEmpty && extraResume.isEmpty,
+          s"explicit resume differs from accepted-input oracle: missing=${missingResume.mkString(",")} " +
+            s"extra=${extraResume.mkString(",")}"
+        )
         assert(result.isSuccess, result.failed.toOption.map(_.toString).getOrElse(""))
         check(marks.size == 2 && marks.values.forall(_ == 12L), "RESUME did not move both marks to v12")
         val sources = new com.fasterxml.jackson.databind.ObjectMapper().readTree(cut).path("sources")
@@ -332,11 +341,12 @@ abstract class Idle635(kind: String, scenario: String)
         val resumedVersion = mvDataVersion(view)
         val followUp       = Try(refresh("after_rebuild", nextQuery))
         check(followUp.isSuccess, followUp.failed.toOption.map(_.toString).getOrElse("follow-up refresh failed"))
+        val (missingNext, extraNext) = bagDiff(nextQuery)
         check(
-          bag("NEXT_ACCEPTED", nextQuery) && marks.size == 2 && marks.get(lhs).contains(13L) && marks
+          missingNext.isEmpty && extraNext.isEmpty && marks.size == 2 && marks.get(lhs).contains(13L) && marks
             .get(b)
             .contains(12L) && mvDataVersion(view) > resumedVersion,
-          "follow-up cut incorrect"
+          s"follow-up cut incorrect: missing=${missingNext.mkString(",")} extra=${extraNext.mkString(",")}"
         )
       }
       assert(issues.isEmpty, issues.mkString("; "))
