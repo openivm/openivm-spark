@@ -45,7 +45,8 @@ private[spark] object SqlSettingsDigestInput {
     require(state.analyzer != null)
     val conf    = state.conf
     val defined = conf.getAllDefinedConfs.map(entry => entry._1 -> entry._2).toMap
-    defined ++ conf.getAllConfs
+    // OpenIVM marks the session clones it runs its own work on for the text scan guard; that is no setting of a view.
+    (defined ++ conf.getAllConfs) - FeatureGate.TextScanGuardScopeKey
   }
 
   /** How [[apply]] sees the projection-candidate limit right now: absent from the digest input, or its

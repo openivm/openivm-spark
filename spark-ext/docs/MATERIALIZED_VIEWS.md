@@ -2618,6 +2618,40 @@ containers, which the estimate can overstate several times over.
 Delta 3.2 passes such vectors without that limit, so on it no read replays a
 commit and `spark.openivm.cdf.inlineDeletionVectorBytes` has no effect.
 
+## Exact text comparisons in refresh scans
+
+Spark pushes a comparison's text literal into a Parquet scan through a Java
+string, which replaces bytes that aren't valid UTF-8 with U+FFFD. Delta records
+a file's lowest and highest text values the same way, so its data skipping can
+drop a file that holds rows a valid non-ASCII value matches (#562).
+
+In the plans OpenIVM runs itself (refreshes, maintenance and compiled
+programs), a comparison, `IN` list or prefix test of a text column is evaluated
+on the column's bytes instead, which neither Parquet nor Delta pushes into the
+scan, when:
+
+- its text isn't valid UTF-8; or
+- its text isn't ASCII and the scanned Delta version's statistics for the
+  column hold U+FFFD, which a table version is checked for once per column.
+
+Text that OpenIVM collects from rows to build such a comparison, such as the
+slices of a ranked read, is taken as its bytes, and a folded text constant that
+isn't valid UTF-8 keeps its cast. The opt-in active-keys rewrite leaves a
+non-ASCII key to its join. Delta's change feed decodes text the same way, so a
+change batch that a clocked view or a ranked read takes keys from is read again
+byte for byte when its decoded text holds U+FFFD; a batch without it is used as
+read.
+
+ASCII text and clean statistics keep their pruning. The rewrite runs only on
+the session clones OpenIVM uses for its own work: queries that users and dbt
+run in the same session are never changed.
+
+A WINDOW_PARTITION refresh that would replace partitions with `REPLACE WHERE`
+keeps its compiled program instead when the view's statistics could misplace
+one of its text keys, because Delta picks the files `REPLACE WHERE` replaces
+by those statistics. Set `spark.openivm.optimizer.textScanGuard.enabled=false`
+to push those comparisons into the scan as before.
+
 ## CDF window net-change detection
 
 For a downstream-fed window MV that has selected bounded single-pass

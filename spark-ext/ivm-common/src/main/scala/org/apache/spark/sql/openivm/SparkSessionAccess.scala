@@ -11,6 +11,7 @@
 package org.apache.spark.sql.openivm
 
 import org.apache.spark.sql.SparkSession
+import org.openivm.spark.common.FeatureGate
 
 import scala.util.control.NonFatal
 
@@ -74,6 +75,8 @@ object SparkSessionAccess {
     */
   def withIsolatedSession[A](spark: SparkSession)(body: SparkSession => A): A = {
     val cloned = cloneSession(spark)
+    // Only OpenIVM's own work runs on the clone, so only its plans get the text scan guard (#562).
+    cloned.conf.set(FeatureGate.TextScanGuardScopeKey, "true")
     try
       withActiveSession(cloned) {
         body(cloned)

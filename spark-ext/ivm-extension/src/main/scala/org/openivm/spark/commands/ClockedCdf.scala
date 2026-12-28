@@ -493,16 +493,23 @@ private[commands] object ClockedCdf {
           batch => {
             val source = inputs(batch.baseTable)
             val exact  = plan.byteExactOrder || plan.textWindow(source)
-            readChanges(
-              spark,
-              source,
-              projected(source),
-              batch,
-              locked,
-              exact,
-              collected = collected.get(batch.baseTable),
-              staged = aged.get(batch)
-            )
+            def read(byteExact: Boolean): DataFrame =
+              readChanges(
+                spark,
+                source,
+                projected(source),
+                batch,
+                locked,
+                byteExact,
+                collected = collected.get(batch.baseTable),
+                staged = aged.get(batch)
+              )
+            val rows = read(exact)
+            // Delta's change feed decodes text that isn't valid UTF-8 into U+FFFD, which would key, bound or hash
+            // other rows, so such a batch is read again byte for byte (#562).
+            val logInput = aged.get(batch).isEmpty && collected.get(batch.baseTable).isEmpty &&
+              LogInputs.logOf(spark, source.dataPath).isDefined
+            if (exact || !ExactChanges.rereads(spark, logInput, rows)) rows else read(byteExact = true)
           },
           appends.nonEmpty || insertOnly,
           slice => writeSlice(current, slice),

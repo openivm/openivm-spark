@@ -2690,12 +2690,14 @@ private[spark] object SparkExpressionPrepass {
     * string. A timestamp stays a cast: Spark reads it in the session's time zone.
     */
   private def castValueSql(value: Any, dataType: DataType): Option[String] = (value, dataType) match {
-    case (text: UTF8String, StringType) => Some("'" + text.toString.replace("\\", "\\\\").replace("'", "''") + "'")
-    case (flag: Boolean, BooleanType)   => Some(if (flag) "TRUE" else "FALSE")
-    case (number: Byte, ByteType)       => Some(s"CAST($number AS TINYINT)")
-    case (number: Short, ShortType)     => Some(s"CAST($number AS SMALLINT)")
-    case (number: Int, IntegerType)     => Some(s"CAST($number AS INTEGER)")
-    case (number: Long, LongType)       => Some(s"CAST($number AS BIGINT)")
+    // Text that isn't valid UTF-8 would reach both compilers as U+FFFD, so such a constant keeps its cast (#562).
+    case (text: UTF8String, StringType) if validUtf8(text) =>
+      Some("'" + text.toString.replace("\\", "\\\\").replace("'", "''") + "'")
+    case (flag: Boolean, BooleanType) => Some(if (flag) "TRUE" else "FALSE")
+    case (number: Byte, ByteType)     => Some(s"CAST($number AS TINYINT)")
+    case (number: Short, ShortType)   => Some(s"CAST($number AS SMALLINT)")
+    case (number: Int, IntegerType)   => Some(s"CAST($number AS INTEGER)")
+    case (number: Long, LongType)     => Some(s"CAST($number AS BIGINT)")
     case (number: Float, FloatType) if !number.isNaN && !number.isInfinite =>
       Some(s"CAST('$number' AS FLOAT)")
     case (number: Double, DoubleType) if !number.isNaN && !number.isInfinite =>
@@ -2708,6 +2710,12 @@ private[spark] object SparkExpressionPrepass {
       }
     case _ => None
   }
+
+  private def validUtf8(text: UTF8String): Boolean =
+    try {
+      java.nio.charset.StandardCharsets.UTF_8.newDecoder().decode(java.nio.ByteBuffer.wrap(text.getBytes))
+      true
+    } catch { case _: java.nio.charset.CharacterCodingException => false }
 
   /** The written argument of each aggregate AVG, without DISTINCT, whose argument Spark resolves to an integral type.
     * A DISTINCT average keeps its values as written, since two integers can cast to one DOUBLE. Spark resolves an
