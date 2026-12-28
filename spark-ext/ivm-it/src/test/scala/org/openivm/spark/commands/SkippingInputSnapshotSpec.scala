@@ -97,6 +97,27 @@ class SkippingInputSnapshotSpec extends IvmParitySpecBase("skipping-input-snapsh
 
   private def at(hour: Int): String = f"TIMESTAMP '2026-02-01 ${hour / 24 + 10}%02d:${hour % 24}%02d:00'"
 
+  it("writes only newly skipped rows for disjoint updates as accepted history grows") {
+    val feed = new Feed("sis_curve", "id BIGINT, v STRING")
+    feed.append((1 to 4).map(i => s"($i, 'original')"))
+    val view  = "sis_curve_mv"
+    val query = s"SELECT id, v FROM ${feed.input}"
+    create(view, query)
+    var previous = Set.empty[String]
+    val written = (1 to 4).map { i =>
+      feed.skip(s"UPDATE $$input SET v = 'ignored' WHERE id = $i")
+      feed.append(Seq(s"(${10 + i}, 'accepted')"))
+      refresh(view)
+      checked(view, query, Map(feed.input -> feed.ledger))
+      val saved = entries(view).head.get("compensation")
+      val layers = Option(saved.get("generations")).fold(Vector(saved))(_.elements().asScala.toVector)
+      val fresh = layers.filterNot(g => previous(g.get("path").asText()))
+      previous = layers.map(_.get("path").asText()).toSet
+      fresh.map(_.get("rows").asLong()).sum
+    }
+    written shouldBe Seq(2L, 2L, 2L, 2L)
+  }
+
   it("keeps no input copy for a projection and a latest-per-key view over a skipping input") {
     val feed = new Feed("sis_obs", "id BIGINT, k STRING, ts TIMESTAMP, v STRING")
     feed.append((1 to 12).map(i => s"($i, 'k${i % 4}', ${at(i)}, 'v$i')"))
