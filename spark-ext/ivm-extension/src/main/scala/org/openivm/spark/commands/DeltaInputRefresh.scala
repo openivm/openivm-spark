@@ -1311,8 +1311,9 @@ private[commands] object DeltaInputRefresh {
             case Some(reason) =>
               s"AUTO cannot rebuild it because $reason; DROP MATERIALIZED VIEW $view and CREATE it again"
             case None =>
+              val compensation = if (skipping) ", compensating for skipped commits" else ""
               s"ALTER MATERIALIZED VIEW $view SET REFRESH POLICY AUTO lets the next refresh rebuild it once from its " +
-                s"inputs' current snapshots, and ALTER MATERIALIZED VIEW $view SET REFRESH POLICY " +
+                s"inputs' current snapshots$compensation, and ALTER MATERIALIZED VIEW $view SET REFRESH POLICY " +
                 s"${meta.refreshPolicy.sql} after that refresh restores its policy; DROP MATERIALIZED VIEW $view and " +
                 s"CREATE it again also keeps ${meta.refreshPolicy.sql}"
           }
