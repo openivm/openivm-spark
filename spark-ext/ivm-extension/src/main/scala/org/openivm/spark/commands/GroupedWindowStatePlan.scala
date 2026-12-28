@@ -1,6 +1,7 @@
 package org.openivm.spark.commands
 
 import java.io.{ByteArrayInputStream, ByteArrayOutputStream, DataInputStream, DataOutputStream}
+import java.nio.charset.StandardCharsets
 import java.util.UUID
 import org.apache.spark.internal.Logging
 import org.apache.spark.sql.{AnalysisException, DataFrame, SparkSession}
@@ -13,6 +14,7 @@ import org.openivm.spark.common.rocksdb.OpenIvmRocksDB.PrefixReadLimitExceeded
 import org.openivm.spark.compiler.{CompileRequest, OpenIvmCompileException, OpenIvmCompiler}
 import org.openivm.spark.parser.GroupedWindowStagePlan
 import org.openivm.spark.telemetry.metrics.OpenIvmMetrics
+import scala.util.control.NonFatal
 
 /** Optional grouped state before ranking. The command still owns target writes,
   * admission, pinned-operation guards, cascade and source-watermark publication.
@@ -120,34 +122,48 @@ private[commands] object GroupedWindowStatePlan extends Logging {
       result.as(f.name)
     }: _*)
   }
+  // Format 2 writes each string as its UTF-8 length and bytes. Format 1 wrote each with `writeUTF`, which holds at
+  // most 65,535 bytes, so a documented source schema could not be encoded (#535). Format 1 still decodes, and an engine
+  // that knows only format 1 rejects format 2 as an unknown checkpoint, a cache miss.
+  private val Format = 2
   private def encode(c: Checkpoint): Array[Byte] = {
     val bytes = new ByteArrayOutputStream(); val out = new DataOutputStream(bytes)
-    out.writeInt(1); out.writeUTF(c.target.path); out.writeUTF(c.target.id); out.writeLong(c.target.version)
-    out.writeUTF(c.target.schema.json); out.writeInt(c.sources.size)
+    def text(s: String): Unit = {
+      val encoded = s.getBytes(StandardCharsets.UTF_8); out.writeInt(encoded.length); out.write(encoded)
+    }
+    out.writeInt(Format); text(c.target.path); text(c.target.id); out.writeLong(c.target.version)
+    text(c.target.schema.json); out.writeInt(c.sources.size)
     c.sources.foreach { s =>
-      out.writeUTF(s.name); out.writeUTF(s.path); out.writeUTF(s.id); out.writeLong(s.version);
-      out.writeUTF(s.schema.json)
+      text(s.name); text(s.path); text(s.id); out.writeLong(s.version); text(s.schema.json)
     }
     out.close(); bytes.toByteArray
   }
-  private def decode(bytes: Array[Byte]): Checkpoint = {
-    val in = new DataInputStream(new ByteArrayInputStream(bytes));
-    require(in.readInt() == 1, "unknown grouped-window checkpoint")
-    val target =
-      Target(in.readUTF(), in.readUTF(), in.readLong(), DataType.fromJson(in.readUTF()).asInstanceOf[StructType])
-    val n = in.readInt(); require(n > 0 && n <= 64, "invalid grouped-window source vector")
-    val sources = Vector.fill(n) {
-      Source(
-        in.readUTF(),
-        in.readUTF(),
-        in.readUTF(),
-        in.readLong(),
-        DataType.fromJson(in.readUTF()).asInstanceOf[StructType]
-      )
+  // A checkpoint that cannot be read, such as a truncated one, is rejected as an invalid argument, a cache miss.
+  private def decode(bytes: Array[Byte]): Checkpoint =
+    try {
+      val in     = new DataInputStream(new ByteArrayInputStream(bytes))
+      val format = in.readInt(); require(format == 1 || format == Format, "unknown grouped-window checkpoint")
+      // Each length is bounded by the bytes left, so a corrupt one never allocates past the checkpoint.
+      def text(): String =
+        if (format == 1) in.readUTF()
+        else {
+          val length = in.readInt()
+          require(length >= 0 && length <= in.available(), "invalid grouped-window checkpoint string")
+          val encoded = new Array[Byte](length); in.readFully(encoded); new String(encoded, StandardCharsets.UTF_8)
+        }
+      def schema(): StructType = DataType.fromJson(text()) match {
+        case struct: StructType => struct
+        case _                  => throw new IllegalArgumentException("invalid grouped-window checkpoint schema")
+      }
+      val target  = Target(text(), text(), in.readLong(), schema())
+      val n       = in.readInt(); require(n > 0 && n <= 64, "invalid grouped-window source vector")
+      val sources = Vector.fill(n)(Source(text(), text(), text(), in.readLong(), schema()))
+      require(in.available() == 0 && sources.map(_.name).distinct.size == n, "invalid grouped-window checkpoint")
+      Checkpoint(sources, target)
+    } catch {
+      case e: IllegalArgumentException => throw e
+      case NonFatal(e)                 => throw new IllegalArgumentException("unreadable grouped-window checkpoint", e)
     }
-    require(in.available() == 0 && sources.map(_.name).distinct.size == n, "invalid grouped-window checkpoint")
-    Checkpoint(sources, target)
-  }
 
   final class Plan private[GroupedWindowStatePlan] (
       spark: SparkSession,

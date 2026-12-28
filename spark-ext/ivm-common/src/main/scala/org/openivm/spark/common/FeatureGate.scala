@@ -544,6 +544,17 @@ object FeatureGate {
     */
   val DeletionVectorScansEnabledKey: String = "spark.openivm.optimizer.deletionVectorScans.enabled"
 
+  /** Let OpenIVM's own plans compare text with a column on its bytes wherever a Parquet pushdown or Delta's file
+    * statistics could narrow the scan inexactly ([[org.openivm.spark.optimizer.TextScanGuard]], #562). Default ON.
+    * Off, those comparisons are pushed into the scan as before.
+    */
+  val TextScanGuardEnabledKey: String = "spark.openivm.optimizer.textScanGuard.enabled"
+
+  /** Set only on the session clones OpenIVM runs its own work on, so the text scan guard never rewrites a user's
+    * query.
+    */
+  val TextScanGuardScopeKey: String = "spark.openivm.internal.textScanGuard"
+
   /** Let CREATE MATERIALIZED VIEW accept an incrementally maintained query that contains a random or
     * time-dependent expression (`rand()`, `uuid()`, `current_date()`, …). Default OFF: incremental
     * maintenance evaluates such an expression only for changed rows, so the view diverges from a
@@ -1004,6 +1015,12 @@ object FeatureGate {
     spark.conf
       .getOption(DeletionVectorScansEnabledKey)
       .orElse(spark.sparkContext.getConf.getOption(DeletionVectorScansEnabledKey))
+      .forall(!_.trim.equalsIgnoreCase("false"))
+
+  def textScanGuardEnabled(spark: SparkSession): Boolean =
+    spark.conf
+      .getOption(TextScanGuardEnabledKey)
+      .orElse(spark.sparkContext.getConf.getOption(TextScanGuardEnabledKey))
       .forall(!_.trim.equalsIgnoreCase("false"))
 
   def replacementDiffEnabled(spark: SparkSession): Boolean =

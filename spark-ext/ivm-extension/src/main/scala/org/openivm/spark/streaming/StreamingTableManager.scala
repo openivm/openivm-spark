@@ -569,7 +569,18 @@ object StreamingTableManager {
             completingReset = ready.nonEmpty
           )
           val status =
-            startNative(spark, frame, spec, runtime, target, manifest, "initializing", insight.operationId, inputs)
+            startNative(
+              spark,
+              frame,
+              spec,
+              runtime,
+              target,
+              manifest,
+              "initializing",
+              insight.operationId,
+              inputs,
+              fresh = true
+            )
           insight.observe(status)
           StreamingInsightEvents.action(
             spark,
@@ -1655,7 +1666,8 @@ object StreamingTableManager {
           replacementManifest,
           "rebuilding",
           insight.operationId,
-          inputs
+          inputs,
+          fresh = true
         )
       insight.observe(status)
       StreamingInsightEvents.action(
@@ -2999,7 +3011,8 @@ object StreamingTableManager {
       status: String,
       operationId: String,
       inputs: Option[StreamingInputScope],
-      committedEnd: Option[String] = None
+      committedEnd: Option[String] = None,
+      fresh: Boolean = false
   ): StreamingTableStatus = {
     val key       = StreamingTableRegistry.targetKey(target)
     val queryName = target.queryName(runtime.displayName)
@@ -3012,9 +3025,11 @@ object StreamingTableManager {
       if (spec.partitionColumns.nonEmpty) StreamWinnerOutput.forSink(frame, runtime, manifest.sourcePaths) else frame
     val resumed    = StreamingCommittedReplayRepair.resumeFrame(output, runtime, target.checkpointLocation)
     val resettable = inputs.flatMap(_ => StreamingDeltaReset.enable(resumed, runtime, target))
-    val writer = StreamingReadColumns
-      .annotate(StreamingChangeFeed.route(resettable.getOrElse(resumed)))
-      .writeStream
+    val routed     = StreamingReadColumns.annotate(StreamingChangeFeed.route(resettable.getOrElse(resumed)))
+    val sized =
+      if (fresh && runtime.trigger == "availablenow") StreamingSnapshotSizing.initial(routed, manifest.sourcePaths)
+      else routed
+    val writer = sized.writeStream
       .format(classOf[StreamingDeltaResetSink].getName)
       .outputMode(runtime.outputMode)
       .options(

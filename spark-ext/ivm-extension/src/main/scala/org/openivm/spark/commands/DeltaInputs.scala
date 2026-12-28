@@ -6,7 +6,7 @@ import com.fasterxml.jackson.databind.{JsonNode, ObjectMapper}
 import com.fasterxml.jackson.databind.node.ObjectNode
 import org.apache.hadoop.fs.Path
 import org.apache.spark.internal.Logging
-import org.apache.spark.sql.{DataFrame, SparkSession}
+import org.apache.spark.sql.{AnalysisException, DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.expressions.{Expression, SubqueryExpression}
 import org.apache.spark.sql.catalyst.plans.logical._
@@ -792,8 +792,7 @@ private[commands] object DeltaInputs extends Logging {
         location: String,
         change: Option[DeltaSourceChanges.Plan],
         window: Option[Expression],
-        micros: Long,
-        start: Long
+        micros: Long
     ): Point = {
       val reset = change.flatMap(_.overwrites.lastOption).map(_.version)
       // A reset restarts the accepted rows at its snapshot, so the earlier difference no longer applies.
@@ -825,10 +824,7 @@ private[commands] object DeltaInputs extends Logging {
         if (count == 0L) None
         else if (files.isEmpty && prior.exists(_.rows == count)) prior
         else {
-          // Name the generation by what decides its rows, so a retried refresh replaces its failed attempt's.
-          val seed = s"$view\n${restarted.identity}\n${prior.fold("")(_.key)}\n$start\n${source.version}\n$micros"
-          val id   = java.util.UUID.nameUUIDFromBytes(seed.getBytes(java.nio.charset.StandardCharsets.UTF_8))
-          Some(SkippedCompensation.write(spark, location, id, rows))
+          Some(SkippedCompensation.write(spark, location, rows))
         }
       restarted.copy(compensation = next, pruned = window.map(_ => math.max(micros, pruned.getOrElse(micros))))
     }
@@ -1137,6 +1133,13 @@ private[commands] object DeltaInputs extends Logging {
     state
   }
 
+  def compensationCleanup(spark: SparkSession, meta: MvMetadata): Option[() => Unit] = {
+    val entries = readCut(meta.properties(Property)).get("sources").elements().asScala.toVector
+    if (entries.exists(_.path("accepted_source").asText() == "snapshot"))
+      SkippedCompensation.prepareCleanup(spark, meta.location, entries.flatMap(SkippedCompensation.recorded).toSet)
+    else None
+  }
+
   def exactCdf(meta: MvMetadata): Boolean = {
     val inputs = readCut(meta.properties(Property)).get("sources")
     inputs.size() == 1 && inputs.get(0).path("change_feed_mode").asText() == "cdf" &&
@@ -1159,13 +1162,36 @@ private[commands] object DeltaInputs extends Logging {
     val rules = rulesFor(query, state.get("sources").elements().asScala.toVector, recordedReads(meta, query))
     val scope = DeltaInputPlan.batch(spark, meta.name, meta.querySql, query, cut, rules, Some(meta.properties))
     if (state.path("definition").asText() != scope.digest) requireReadContracts(spark, state, cut, rules)
-    require(
-      state.path("definition").asText() == scope.digest &&
-        meta.properties.get(MvMetadata.DefinitionIdentityKey).contains(scope.digest),
-      "Delta input query, schema, view, state ownership or subscription changed; " +
-        "DROP and recreate the materialized view to subscribe to its inputs again"
-    )
+    if (
+      state.path("definition").asText() != scope.digest ||
+      !meta.properties.get(MvMetadata.DefinitionIdentityKey).contains(scope.digest)
+    ) throw subscriptionChanged(spark, meta)
     scope
+  }
+
+  /** The refusal of a view whose recorded Delta input subscription no longer matches it, once no check named the
+    * change: its definition, a view it reads, an input's table, schema or change feed, its state-sync location or the
+    * SQL settings it records. An earlier build also bound a subscription to the local state root of the driver that
+    * subscribed it, until a refresh recorded that root on the view (#484).
+    */
+  def subscriptionChanged(spark: SparkSession, meta: MvMetadata): AnalysisException = {
+    val view = MvCommandHelper.sqlIdent(meta.name)
+    val root =
+      if (meta.properties.contains(DeltaInputPlan.LocalRootProperty)) ""
+      else
+        s" An earlier OpenIVM build also bound a view's subscription to the ${FeatureGate.StatePathKey} of the " +
+          "driver that subscribed it: when that path is the only change, refresh the view once from a driver with " +
+          "that path instead, after which a driver with any path keeps it."
+    new AnalysisException(
+      "_LEGACY_ERROR_TEMP_2273",
+      Map(
+        "message" -> (s"${RefreshPolicyTransition.SubscriptionErrorClass}: The Delta input subscription of " +
+          s"materialized view $view no longer matches it: its definition, a view it reads, an input's table, schema " +
+          "or change data feed, its state-sync location or the SQL settings it records changed. Nothing was " +
+          s"changed. ${RefreshPolicyTransition.wedgedRecovery(spark, view, meta)} to subscribe to its inputs " +
+          s"again.$root")
+      )
+    )
   }
 
   // The digest covers each input's physical schema, so a column mapping change also lands here.
@@ -1977,8 +2003,6 @@ private[commands] object DeltaInputs extends Logging {
       check(proposed)
     }
     RetainedDeltaRows.reclaim(spark, view, points.flatMap(_.head.map(_.id)).toSet)
-    if (points.exists(_.snapshot))
-      SkippedCompensation.reclaim(spark, meta.location, points.flatMap(_.compensation).toSet)
     lazy val windows = program.plan match {
       case recompute: ClockWindow.Recompute => recompute.admission.windows
       case _                                => Map.empty[String, Expression]
@@ -1996,8 +2020,7 @@ private[commands] object DeltaInputs extends Logging {
               meta.location,
               change,
               windows.get(s.name),
-              clock - RetainedFloor.MarginMicros,
-              versions(s.name)
+              clock - RetainedFloor.MarginMicros
             )
           catch {
             // A skipped commit's removed files must outlive the refresh that reads them, as appended files must.
