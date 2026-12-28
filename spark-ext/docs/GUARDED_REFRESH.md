@@ -369,9 +369,9 @@ The single row contains `status`, `query_hash`, `target`, `target_table_id`,
 `AUTO` for older registrations), or null when no registration exists. This is
 not the strategy that a future refresh is guaranteed to execute. `eligible` has a verified physical ID and null reason;
 `lifecycle_required` has a null ID and one of `registration_missing`,
-`legacy_identity_missing`, `query_hash_policy`, `public_relation_missing`,
+`state_lost`, `legacy_identity_missing`, `query_hash_policy`, `public_relation_missing`,
 `async_unsupported`, or `projection_changed`, for a view whose rows follow a
-projection an earlier build recorded and that every refresh refuses (#451).
+projection an earlier build recorded and that every refresh refuses (#451). `state_lost` means OpenIVM created and refreshed the view, but this application cannot find its state.
 `projection_changed` comes before `async_unsupported`: it holds in every
 session, while asynchronous state synchronization only keeps this session's
 guard from running.

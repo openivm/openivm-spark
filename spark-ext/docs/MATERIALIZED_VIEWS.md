@@ -3198,6 +3198,15 @@ removes a relation at the view's names that is not its own, such as another
 view or a backing table at another location: with state sync the DROP refuses
 and changes nothing, and without it the DROP keeps that relation.
 
+If OpenIVM created and refreshed a view but the current application cannot find
+its state, CREATE can refuse with `OPENIVM_VIEW_STATE_LOST`. Restore the state
+from the original `spark.openivm.stateSync.uri` or rebuild the view. With state
+sync configured, DROP and CREATE OR REPLACE remove lost relations only when the
+CREATE proof at the current state-sync location still identifies them. Otherwise
+both statements refuse before changing them. If the source skips change commits,
+a rebuild uses its current snapshot and can discard rows the view kept after
+those commits.
+
 A cascade of materialized views needs no streaming checkpoint archive.
 If it includes a streaming table, configure
 [`spark.openivm.streaming.checkpointArchive.uri`](STREAMING_TABLES.md) first.

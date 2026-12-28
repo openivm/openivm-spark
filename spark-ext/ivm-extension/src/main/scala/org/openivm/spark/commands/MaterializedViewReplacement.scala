@@ -41,7 +41,7 @@ import org.openivm.spark.common.{
 }
 import org.openivm.spark.common.rocksdb.OpenIvmStateBarrier
 import org.openivm.spark.compiler.SparkTimeTravelSql
-import org.openivm.spark.streaming.StreamingTableManager
+import org.openivm.spark.streaming.{StreamingDependencyWitness, StreamingTableManager}
 
 /** Thrown by a test hook to simulate a driver crash in the middle of a
   * CREATE OR REPLACE swap: the in-process rollback is skipped and the next
@@ -112,7 +112,19 @@ private[spark] object MaterializedViewReplacement extends Logging {
   def run(spark: SparkSession, cmd: CreateMaterializedViewCommand): Seq[Row] = {
     MvCatalog.ensureTables(spark)
     recoverInterrupted(spark, cmd.name, MvCatalog.lookupForRelation(spark, cmd.name)) match {
-      case None       => cmd.copy(orReplace = false).run(spark)
+      case None =>
+        LostViewState.leftover(spark, cmd.name).foreach { left =>
+          if (StreamingDependencyWitness.configured(spark)) {
+            if (left.refreshed)
+              LostViewState.removeProven(spark, cmd.name, left, "CREATE OR REPLACE MATERIALIZED VIEW")
+          } else {
+            LostViewState.requireUnread(spark, left, "CREATE OR REPLACE MATERIALIZED VIEW")
+            RefreshMutex.withLocks(Nil, mvLockKeys(spark, cmd.name, None)) {
+              MvCatalog.withLifecycle(spark, cmd.name)(LostViewState.release(spark, left))
+            }
+          }
+        }
+        cmd.copy(orReplace = false).run(spark)
       case Some(meta) =>
         // An unchanged definition refreshes under these locks, and that refresh takes this view's keys and its
         // upstream keys again. Requesting one it does not hold while it holds the view inverts the global lock order,
