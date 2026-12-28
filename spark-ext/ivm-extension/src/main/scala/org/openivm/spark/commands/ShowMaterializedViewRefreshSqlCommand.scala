@@ -30,22 +30,23 @@ case class ShowMaterializedViewRefreshSqlCommand(
     AttributeReference("refresh_sql", StringType, nullable = false)()
   )
 
-  override def run(spark: SparkSession): Seq[Row] = DryRunMvRegistry.dryRun {
-    org.openivm.spark.common.LakehouseRoots.bind(spark, name, "Materialized view")
-    val result = MvDryCompile.dryCompile(spark, name, queryText, clusterColumns)
+  override def run(spark: SparkSession): Seq[Row] =
+    org.openivm.spark.common.LakehouseRoots.command(spark, dryRun = true)(DryRunMvRegistry.dryRun {
+      org.openivm.spark.common.LakehouseRoots.bind(spark, name, "Materialized view")
+      val result = MvDryCompile.dryCompile(spark, name, queryText, clusterColumns)
 
-    // Register the empty schema-only stand-in so downstream dry compiles resolve.
-    DryRunMvRegistry.register(spark, name, result.outputSchema)
+      // Register the empty schema-only stand-in so downstream dry compiles resolve.
+      DryRunMvRegistry.register(spark, name, result.outputSchema)
 
-    val statements = result.rewrittenStatements.map(_.trim).filter(_.nonEmpty)
-    val refreshSql =
-      if (result.classification.refreshType == org.openivm.spark.common.RefreshTypeCode.Static)
-        "-- no refresh statements: the view has no changing inputs"
-      else if (statements.isEmpty)
-        "-- no refresh statements: openivm emitted an empty delta program"
-      else
-        statements.mkString(";\n") + ";"
+      val statements = result.rewrittenStatements.map(_.trim).filter(_.nonEmpty)
+      val refreshSql =
+        if (result.classification.refreshType == org.openivm.spark.common.RefreshTypeCode.Static)
+          "-- no refresh statements: the view has no changing inputs"
+        else if (statements.isEmpty)
+          "-- no refresh statements: openivm emitted an empty delta program"
+        else
+          statements.mkString(";\n") + ";"
 
-    Seq(Row(refreshSql))
-  }
+      Seq(Row(refreshSql))
+    })
 }

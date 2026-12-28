@@ -4,6 +4,7 @@ import org.apache.hadoop.fs.FileSystem
 import org.apache.hadoop.util.ShutdownHookManager
 import org.apache.spark.scheduler.{SparkListener, SparkListenerApplicationEnd}
 import org.apache.spark.sql.SparkSession
+import org.apache.spark.sql.openivm.OpenIvmListenerQueue
 import org.openivm.spark.common.FeatureGate
 import org.openivm.spark.telemetry.metrics.OpenIvmMetrics
 import org.rocksdb.RocksDBException
@@ -19,6 +20,22 @@ import scala.util.control.NonFatal
 
 object OpenIvmRocksDBRegistry {
   private val log = LoggerFactory.getLogger(getClass)
+
+  // Table files averaging under this are the flushes of stores opened for one small write at a time.
+  private val SmallTableBytes = 4L * 1024L * 1024L
+
+  /** A store opened for one operation at a time never stays open for [[OpenIvmMaintenanceCoordinator]], so it does
+    * that pass's work itself after each use: it retires old commit manifests and compacts its small table files once
+    * they pile up. Otherwise every write would leave one more manifest and more table files in the state root.
+    */
+  private def maintainTransient(db: OpenIvmRocksDB, conf: OpenIvmRocksDBConf): Unit =
+    try {
+      db.cleanup(conf.minVersionsToRetain)
+      db.compactSmallTables(conf.compactionThresholdSstCount, SmallTableBytes)
+      ()
+    } catch {
+      case NonFatal(error) => log.warn(s"openivm-rocksdb maintenance failed for ${db.path}", error)
+    }
 
   /** Invariant snapshot used by deterministic tests to assert the registry has
     * quiesced: no live native handles, no map-reachable entries, no slots.
@@ -101,7 +118,8 @@ object OpenIvmRocksDBRegistry {
     def checkpoint(
         spark: SparkSession,
         destination: java.nio.file.Path,
-        reuse: Boolean
+        reuse: Boolean,
+        copyClosed: Boolean
     ): OpenIvmCheckpointReuse.Capture = {
       lock.lock()
       try {
@@ -119,18 +137,33 @@ object OpenIvmRocksDBRegistry {
           else capture
         } else {
           closeHandover()
-          val db = new OpenIvmRocksDB(canonicalPath, OpenIvmRocksDBConf.fromSpark(spark), Seq.empty)
-          val (families, sequence) =
-            try {
-              val captured = db.checkpointTo(destination)
-              captured -> (if (sequenced) Some(db.latestSequenceNumber) else None)
-            } finally db.close()
-          OpenIvmCheckpointReuse.Capture(
-            if (reuse) "fallback" else "fresh",
-            families.contains(OpenIvmRocksDB.RetainedBlocks),
-            sequence = sequence,
-            families = families
-          )
+          val conf  = OpenIvmRocksDBConf.fromSpark(spark)
+          val store = java.nio.file.Paths.get(canonicalPath)
+          // Another process can change a store without this JVM seeing it. In this one, the slot lock held here admits
+          // no other open of the store.
+          val copying  = copyClosed && !conf.multiProcess
+          val replayed = if (copying) OpenIvmClosedStoreCapture.replay(store, destination) else None
+          replayed match {
+            case Some(capture) =>
+              OpenIvmMetrics.increment("rocksdb.registry.checkpoint.closed_copy")
+              capture.copy(outcome = "closed", sequence = None)
+            case None =>
+              OpenIvmMetrics.increment("rocksdb.registry.checkpoint.closed_open")
+              val db = new OpenIvmRocksDB(canonicalPath, conf, Seq.empty)
+              val (capture, settled) =
+                try {
+                  val families = db.checkpointTo(destination)
+                  OpenIvmCheckpointReuse.Capture(
+                    if (reuse) "fallback" else "fresh",
+                    families.contains(OpenIvmRocksDB.RetainedBlocks),
+                    sequence = if (sequenced) Some(db.latestSequenceNumber) else None,
+                    families = families
+                  ) -> (copying && db.headSettled)
+                } finally db.close()
+              if (settled) OpenIvmClosedStoreCapture.remember(store, destination, capture)
+              else if (copying) OpenIvmClosedStoreCapture.forget(store)
+              capture
+          }
         }
       } finally lock.unlock()
     }
@@ -256,7 +289,9 @@ object OpenIvmRocksDBRegistry {
           var failure: Throwable = null
           try {
             if (received == null) db.load()
-            body(db)
+            val result = body(db)
+            maintainTransient(db, conf)
+            result
           } catch {
             case error: Throwable =>
               failure = error
@@ -634,7 +669,7 @@ object OpenIvmRocksDBRegistry {
     * per-slot; other paths are never blocked.
     */
   def closeAndDelete(dbPath: String)(delete: String => Unit): Unit =
-    OpenIvmStateBarrier.withDbMutation(dbPath) {
+    OpenIvmStateBarrier.withDbMutation(dbPath, durable = true) {
       closeAndDeleteUnderBarrier(dbPath)(delete)
     }
 
@@ -645,7 +680,10 @@ object OpenIvmRocksDBRegistry {
       val slot = slotFor(canonicalPath)
       afterSlotSelectionHookForTesting(canonicalPath)
       try {
-        completed = slot.closeAndRun(() => delete(canonicalPath))
+        completed = slot.closeAndRun { () =>
+          OpenIvmClosedStoreCapture.forget(java.nio.file.Paths.get(canonicalPath))
+          delete(canonicalPath)
+        }
       } finally {
         evictIfRetired(canonicalPath, slot)
       }
@@ -671,6 +709,7 @@ object OpenIvmRocksDBRegistry {
         pruneSlotIfEmpty(mapEntry.getKey)
       }
     }
+    OpenIvmClosedStoreCapture.clear()
     OpenIvmMaintenanceCoordinator.shutdownIfIdle()
   }
 
@@ -678,7 +717,8 @@ object OpenIvmRocksDBRegistry {
       spark: SparkSession,
       dbPath: String,
       destination: java.nio.file.Path,
-      reuse: Boolean
+      reuse: Boolean,
+      copyClosed: Boolean = false
   ): OpenIvmCheckpointReuse.Capture = {
     val canonicalPath                           = canonicalLocalPath(dbPath)
     var completed                               = false
@@ -686,7 +726,7 @@ object OpenIvmRocksDBRegistry {
     while (!completed) {
       val slot = slotFor(canonicalPath)
       try {
-        outcome = slot.checkpoint(spark, destination, reuse)
+        outcome = slot.checkpoint(spark, destination, reuse, copyClosed)
         completed = true
       } catch {
         case SlotRetiredSignal => evictIfRetired(canonicalPath, slot)
@@ -794,15 +834,19 @@ object OpenIvmRocksDBRegistry {
   private def registerSparkListenerIfNeeded(spark: SparkSession, appId: String): Unit =
     if (listenerAppIds.add(appId)) {
       val drainMs = FeatureGate.stateSyncDrainTimeoutMs(spark)
-      // SparkContext.stop() waits for the listener bus, so it returns only after this drain.
-      spark.sparkContext.addSparkListener(new SparkListener {
-        override def onApplicationEnd(applicationEnd: SparkListenerApplicationEnd): Unit =
-          try {
-            try OpenIvmStateSync.drainAtSessionEnd(Some(appId), drainMs)
-            finally OpenIvmStateSync.releaseWriterLeases(Some(appId))
-            ()
-          } finally OpenIvmRocksDBRegistry.closeAllForSparkContext(appId)
-      })
+      // SparkContext.stop() waits for the listener bus, so it returns only after this drain. OpenIVM's own queue delivers
+      // the end of the application at once, while a slow shared queue holds it behind a backlog or drops it when full.
+      OpenIvmListenerQueue.add(
+        spark.sparkContext,
+        new SparkListener {
+          override def onApplicationEnd(applicationEnd: SparkListenerApplicationEnd): Unit =
+            try {
+              try OpenIvmStateSync.drainAtSessionEnd(Some(appId), drainMs)
+              finally OpenIvmStateSync.releaseWriterLeases(Some(appId))
+              ()
+            } finally OpenIvmRocksDBRegistry.closeAllForSparkContext(appId)
+        }
+      )
     }
 
   private def assertSubset(canonicalPath: String, entry: Entry, requestedColumnFamilies: Set[String]): Unit = {

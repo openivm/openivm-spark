@@ -233,12 +233,12 @@ package org.openivm.spark.streaming {
         val deadline = LifecycleDeadline.start(5.seconds)
         try {
           intercept[IllegalStateException] {
-            deadline.withLock(lock, key) {
-              deadline.withLock(lock, key)(throw failure)
+            deadline.withWriteLock(lock, key) {
+              deadline.withWriteLock(lock, key)(throw failure)
             }
           } shouldBe failure
-          lock.isLocked shouldBe false
-          deadline.withLock(lock, key)(true) shouldBe true
+          lock.isWriteLocked shouldBe false
+          deadline.withWriteLock(lock, key)(true) shouldBe true
         } finally registry.close()
       }
     }

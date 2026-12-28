@@ -8,12 +8,12 @@ import org.openivm.spark.common.FeatureGate
 
 import scala.util.{Failure, Success, Try}
 
-/** dbt's --full-refresh, a same-definition CREATE OR REPLACE of each model in DAG order, is how an INCREMENTAL STRICT
-  * view recovers once its source lost change history it had not read (#413, #419). It rebuilt such a view through a
-  * redefinition, which refuses a view another view reads, one in a lakehouse schema that manages table locations, and
-  * one that keeps grouped-window state, so only DROP and CREATE, which drops every reader, recovered it. The view is
-  * now recomputed in place, keeping its Delta table and the views that read it. A reader's next refresh applies that
-  * recompute exactly or refuses without writing, and its own CREATE OR REPLACE recomputes it in place too.
+/** A same-definition CREATE OR REPLACE of each view in dependency order recovers INCREMENTAL STRICT views once their
+  * source lost change history they had not read (#413, #419). It rebuilt such a view through a redefinition, which
+  * refuses a view another view reads, one in a lakehouse schema that manages table locations, and one that keeps
+  * grouped-window state, so only DROP and CREATE, which drops every reader, recovered it. The view is now recomputed
+  * in place, keeping its Delta table and the views that read it. A reader's next refresh applies that recompute
+  * exactly or refuses without writing, and its own CREATE OR REPLACE recomputes it in place too.
   */
 class StrandedReplaceInPlaceCdfSpec extends SourceHistoryLossScenarios("stranded-replace-in-place") {
 
@@ -64,9 +64,9 @@ class StrandedReplaceInPlaceCdfSpec extends SourceHistoryLossScenarios("stranded
     views
   }
 
-  /** In a new session each view the source feeds refuses typed, and dbt's --full-refresh, in DAG order, recomputes it
-    * in place. The reader then refreshes exactly or refuses without writing, and its own CREATE OR REPLACE recomputes
-    * it in place.
+  /** In a new session each view the source feeds refuses typed, and a same-definition CREATE OR REPLACE, in dependency
+    * order, recomputes it in place. The reader then refreshes exactly or refuses without writing, and its own CREATE OR
+    * REPLACE recomputes it in place.
     */
   private def recovered(views: Seq[(String, String, String)]): Unit = {
     ExactTextCdf.forgetProofsForTesting()
@@ -87,7 +87,7 @@ class StrandedReplaceInPlaceCdfSpec extends SourceHistoryLossScenarios("stranded
     }
   }
 
-  it("recomputes in place stranded views that another view reads, as dbt's --full-refresh asks") {
+  it("recomputes in place, with CREATE OR REPLACE, stranded views that another view reads") {
     sql("CREATE DATABASE srp_db")
     val views = stranded("srp_db", "srd")
     recovered(views)

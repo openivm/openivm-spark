@@ -14,6 +14,7 @@ import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
   * INCREMENTAL STRICT and refreshes incrementally to its query. Over the unproven shape, the same fact keeps the fields
   * of its STRUCT(*) tiebreak as hidden sort keys and refreshes the same way (#374), unless a join below its ordinal has
   * no equality to trace it by. A key proof reads through upstream views of any depth, and stays fast over wide unions.
+  * A GROUP BY of a DOUBLE and its text is unique only on both, since grouping ties 0.0 with -0.0 (#561).
   */
 class StrictKeyProofsCdfSpec extends IvmParitySpecBase("strict-key-proofs") with CdfMode {
   override protected def extraSparkConf: Map[String, String] = Map(FeatureGate.StateSyncAsyncEnabledKey -> "false")
@@ -224,6 +225,43 @@ class StrictKeyProofsCdfSpec extends IvmParitySpecBase("strict-key-proofs") with
         "INSERT INTO skp_v_fact VALUES (4, 'a', 9), (2, 'a', 7)",
         "UPDATE skp_v_fact SET d = 'b' WHERE k = 3",
         "DELETE FROM skp_v_fact WHERE k = 1"
+      )
+    )
+  }
+
+  it("keeps a DOUBLE's text in the key of a GROUP BY of both, at CREATE, EXPLAIN and ALTER (#561)") {
+    sql("CREATE TABLE skp_f_src (g STRING, d DOUBLE, n INT) USING DELTA")
+    sql(
+      "INSERT INTO skp_f_src VALUES ('a', CAST('-0.0' AS DOUBLE), 1), ('a', CAST('0.0' AS DOUBLE), 2), " +
+        "('a', 1.5, 3), ('b', CAST('0.0' AS DOUBLE), 4)"
+    )
+    // Grouping puts 0.0 and -0.0 together on d but apart on its text, so two rows hold d = 0.0.
+    val texts = "(SELECT d, CAST(d AS STRING) AS s FROM skp_f_src GROUP BY d, CAST(d AS STRING))"
+    spark.sql(s"SELECT * FROM $texts WHERE d = 0").count() shouldBe 2
+    val tied    = s"SELECT ROW_NUMBER() OVER (ORDER BY d) AS rn, d, s FROM $texts"
+    val finding = "NONDETERMINISTIC_WINDOW_ORDER"
+    val created = intercept[AnalysisException](create("skp_f_tied", tied)).getMessage
+    created should include(s"`skp_f_tied` cannot use INCREMENTAL STRICT: $finding")
+    created should include("ORDER BY d, s.")
+    spark.catalog.tableExists("skp_f_tied") shouldBe false
+    val explained =
+      sql(s"EXPLAIN CREATE MATERIALIZED VIEW skp_f_tied REFRESH POLICY INCREMENTAL STRICT AS $tied").head()
+    new ObjectMapper().readTree(explained.getAs[String]("explain")).get("eligible").asBoolean() shouldBe false
+    explained.getAs[String]("plan") should include(s"- $finding: ")
+    create("skp_f_full", tied, policy = "FULL")
+    intercept[AnalysisException](
+      sql("ALTER MATERIALIZED VIEW skp_f_full SET REFRESH POLICY INCREMENTAL STRICT")
+    ).getMessage should include(s"Cannot set REFRESH POLICY INCREMENTAL STRICT on `skp_f_full`: $finding")
+    // The order the finding names is total, and the view stays incremental and exact.
+    val grouped = "SELECT g, d, CAST(d AS STRING) AS s, SUM(n) AS n FROM skp_f_src GROUP BY g, d, CAST(d AS STRING)"
+    maintains(
+      Seq(
+        "skp_f_ranked" -> s"SELECT g, d, s, n, ROW_NUMBER() OVER (PARTITION BY g ORDER BY d, s) AS rn FROM ($grouped)"
+      ),
+      Seq(
+        "INSERT INTO skp_f_src VALUES ('b', CAST('-0.0' AS DOUBLE), 5), ('a', 2.5, 6)",
+        "UPDATE skp_f_src SET d = CAST('-0.0' AS DOUBLE) WHERE n = 3",
+        "DELETE FROM skp_f_src WHERE n = 2"
       )
     )
   }

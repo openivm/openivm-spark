@@ -278,7 +278,8 @@ class AutoCompactTargetCdfSpec extends IvmParitySpecBase("auto-compact-target") 
     assertMvCorrect(mv, "SELECT CAST(id AS INT) id, IF(id<16,1,2) AS v FROM range(48)")
     spark.newSession().sql(s"INSERT INTO $table VALUES (99,3)").collect()
     proved() shouldBe false
-    intercept[IllegalArgumentException](target.publication()).getMessage should include("Unproven projection output")
+    val refused = intercept[DeltaInputRefresh.UnprovenTarget](target.publication())
+    refused.getMessage should include("Unproven projection output")
     MvCatalog.lookupStored(spark, id) shouldBe Some(meta)
   }
 }

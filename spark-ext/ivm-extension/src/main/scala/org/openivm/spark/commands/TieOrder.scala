@@ -4,13 +4,19 @@ import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.analysis.{CTESubstitution, UnresolvedRelation}
 import org.apache.spark.sql.catalyst.expressions.{
+  Abs,
   Alias,
   And,
   Attribute,
   AttributeReference,
   AttributeSet,
+  BinaryArithmetic,
+  BinaryComparison,
   CaseWhen,
   Cast,
+  Ceil,
+  Coalesce,
+  CreateArray,
   CreateNamedStruct,
   Descending,
   EqualNullSafe,
@@ -19,19 +25,40 @@ import org.apache.spark.sql.catalyst.expressions.{
   ExprId,
   Expression,
   ExpressionSet,
+  Floor,
+  GetArrayItem,
+  GetArrayStructFields,
+  GetStructField,
+  Greatest,
+  HigherOrderFunction,
   If,
+  In,
   IntegerLiteral,
+  IsNaN,
+  IsNotNull,
+  IsNull,
+  LambdaFunction,
+  Least,
   LessThan,
   LessThanOrEqual,
   Literal,
+  NaNvl,
   NamedExpression,
+  NamedLambdaVariable,
   PosExplode,
   RangeFrame,
+  Rint,
+  RoundBase,
   RowFrame,
   RowNumber,
+  RuntimeReplaceable,
   Sequence,
+  Signum,
   SortOrder,
   SpecifiedWindowFrame,
+  SubqueryExpression,
+  UnaryMinus,
+  UnaryPositive,
   UnboundedFollowing,
   UnboundedPreceding,
   WindowExpression,
@@ -69,15 +96,20 @@ import org.apache.spark.sql.execution.datasources.LogicalRelation
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.types.{
   ArrayType,
+  BinaryType,
   BooleanType,
   ByteType,
   CalendarIntervalType,
   DataType,
   DateType,
   DayTimeIntervalType,
+  DecimalType,
+  DoubleType,
+  FloatType,
   IntegerType,
   LongType,
   MapType,
+  NullType,
   ShortType,
   StringType,
   StructType,
@@ -128,18 +160,15 @@ private[commands] object TieOrder {
     keys.registerCtes(inlined)
     // Beside a partitioned window, a STRICT refresh renumbers rows over all rows only by plain columns.
     val plainOnly = WindowPartitionKeys.partitioned(inlined)
-    inlined
-      .collectWithSubqueries {
-        case window: Window if first(window)          => windowFinding(window, keys, plainOnly).toSeq
-        case aggregate: Aggregate if first(aggregate) => aggregateFindings(aggregate, keys)
-        case limit: GlobalLimit if first(limit) =>
-          limitFinding(s"LIMIT ${limit.limitExpr.sql}", limit.child, keys).toSeq
-        case offset: Offset if first(offset) =>
-          limitFinding(s"OFFSET ${offset.offsetExpr.sql}", offset.child, keys).toSeq
-        case tail: Tail if first(tail) => limitFinding(s"tail(${tail.limitExpr.sql})", tail.child, keys).toSeq
-      }
-      .flatten
-      .distinct
+    (inlined.collectWithSubqueries {
+      case window: Window if first(window)          => windowFinding(window, keys, plainOnly).toSeq
+      case aggregate: Aggregate if first(aggregate) => aggregateFindings(aggregate, keys)
+      case limit: GlobalLimit if first(limit) =>
+        limitFinding(s"LIMIT ${limit.limitExpr.sql}", limit.child, keys).toSeq
+      case offset: Offset if first(offset) =>
+        limitFinding(s"OFFSET ${offset.offsetExpr.sql}", offset.child, keys).toSeq
+      case tail: Tail if first(tail) => limitFinding(s"tail(${tail.limitExpr.sql})", tail.child, keys).toSeq
+    }.flatten ++ ChosenValues.findings(inlined, keys)).distinct
   }
 
   /** The unique keys of `plan`'s output, by column name. */
@@ -190,7 +219,7 @@ private[commands] object TieOrder {
 
   private def name(e: Expression): String = e.getClass.getSimpleName
 
-  private def tieSensitive(window: WindowExpression): Boolean = window.windowFunction match {
+  private[commands] def tieSensitive(window: WindowExpression): Boolean = window.windowFunction match {
     case f if TieFreeFunctions(name(f)) => false
     case aggregate: AggregateExpression =>
       OrderDependentAggregates(name(aggregate.aggregateFunction)) || partialRows(window)
@@ -211,22 +240,10 @@ private[commands] object TieOrder {
     val ordering = window.partitionSpec ++ window.orderSpec.map(_.child)
     val star     = UniqueKeys.starInScope(window.child) && !(plainOnly && window.partitionSpec.isEmpty)
     keys.gap(window.child, ordering, star).map { gap =>
-      val calls = functions.map(f => text(f.windowFunction)).distinct.mkString(", ")
-      val spec = Seq(
-        if (window.partitionSpec.isEmpty) None
-        else Some("PARTITION BY " + window.partitionSpec.map(text(_)).mkString(", ")),
-        if (window.orderSpec.isEmpty) None else Some("ORDER BY " + window.orderSpec.map(text.order).mkString(", ")),
-        functions
-          .filter(_.windowFunction.isInstanceOf[AggregateExpression])
-          .map(_.windowSpec.frameSpecification)
-          .collectFirst { case frame @ SpecifiedWindowFrame(RowFrame, _, _) =>
-            frame.sql
-          }
-      ).flatten.mkString(" ")
       val tie =
         if (ordering.isEmpty) "can read a partition's rows in any order"
         else s"orders rows that tie on (${ordering.map(text(_)).mkString(", ")}) either way"
-      val problem  = s"$calls OVER ($spec) $tie, so the same input can produce different rows."
+      val problem  = s"${described(window, functions, text)} $tie, so the same input can produce different rows."
       val siblings = UniqueKeys.windowColumns(window.child)
       // Spark names a window call written inside an expression `_weN`, which no query can name: show the call.
       val internal = UniqueKeys.windowCalls(window.child).map { case (name, call) => name -> text(call) }
@@ -260,6 +277,23 @@ private[commands] object TieOrder {
       }
       Finding(WindowCode, s"$problem $fix")
     }
+  }
+
+  /** Window `functions` as the query wrote them, with the window they share: `row_number() OVER (ORDER BY t)`. */
+  private[commands] def described(window: Window, functions: Seq[WindowExpression], text: Text): String = {
+    val calls = functions.map(f => text(f.windowFunction)).distinct.mkString(", ")
+    val spec = Seq(
+      if (window.partitionSpec.isEmpty) None
+      else Some("PARTITION BY " + window.partitionSpec.map(text(_)).mkString(", ")),
+      if (window.orderSpec.isEmpty) None else Some("ORDER BY " + window.orderSpec.map(text.order).mkString(", ")),
+      functions
+        .filter(_.windowFunction.isInstanceOf[AggregateExpression])
+        .map(_.windowSpec.frameSpecification)
+        .collectFirst { case frame @ SpecifiedWindowFrame(RowFrame, _, _) =>
+          frame.sql
+        }
+    ).flatten.mkString(" ")
+    s"$calls OVER ($spec)"
   }
 
   private def orderDependent(e: Expression): Seq[AggregateExpression] = e match {
@@ -333,13 +367,13 @@ private[commands] object TieOrder {
       // rows by that branch alone.
       val ranks = ranking.map(guarded)
       // A ranking that holds the value itself, as max_by(a + b, struct(t, a + b)) does, ties only rows with that value.
-      def ranked(e: Expression): Boolean = ranks.exists(r => fields(r).exists(_.semanticEquals(e))) || (e match {
+      def ranked(e: Expression): Boolean = ranks.exists(r => fields(r).exists(UniqueKeys.sameValue(_, e))) || (e match {
         case struct: CreateNamedStruct => struct.valExprs.forall(ranked)
         case _                         => false
       })
-      val reads = Some(value.references)
+      val tied = aggregate.groupingExpressions ++ ranks
       (if (ranked(value)) None
-       else keys.gap(aggregate.child, aggregate.groupingExpressions ++ ranks, star = true, reads)).map { gap =>
+       else keys.gap(aggregate.child, tied, star = true, Seq(value))).map { gap =>
         val fn      = call.aggregateFunction.prettyName
         val written = brief(text(call), s"$fn(...) AS ${UniqueKeys.ident(column)}")
         val message = (call.aggregateFunction, ranking) match {
@@ -381,7 +415,7 @@ private[commands] object TieOrder {
   }
 
   /** `sql`, or `short` when `sql` is too long to read in a one-line reason. */
-  private def brief(sql: String, short: String): String = if (sql.length <= 80) sql else short
+  private[commands] def brief(sql: String, short: String): String = if (sql.length <= 80) sql else short
 
   private def limitFinding(operator: String, child: LogicalPlan, keys: UniqueKeys): Option[Finding] =
     UniqueKeys.sortBelow(child) match {
@@ -411,7 +445,7 @@ private[commands] object TieOrder {
     }
 
   /** Renders expressions as the query spelled them: columns by name and extracted window inputs by their source. */
-  private final class Text(input: LogicalPlan) {
+  private[commands] final class Text(input: LogicalPlan) {
     private val aliases = UniqueKeys.aliases(input)
 
     def apply(e: Expression): String = {
@@ -497,31 +531,23 @@ private[commands] final class UniqueKeys(
     }.distinct
 
   /** What `ordering` leaves tied in `input`'s rows, or None when it orders them totally. `star` says
-    * whether `struct(*)` names `input`'s columns where the ordering is written. `reads` limits the
-    * columns whose ties matter to those a result reads, such as an aggregate's value.
+    * whether `struct(*)` names `input`'s columns where the ordering is written. A result that reads the tied rows only
+    * through `values`, such as an aggregate's value, depends on how they tie only where those values can differ.
     */
   def gap(
       input: LogicalPlan,
       ordering: Seq[Expression],
       star: Boolean,
-      reads: Option[AttributeSet] = None
+      values: Seq[Expression] = Nil
   ): Option[OrderGap] = {
-    val plain   = Try(marked(input)).getOrElse(input)
-    val derived = aliases(input)
-    def expand(e: Expression): Seq[Expression] = e match {
-      case a: Attribute if derived.contains(a.exprId) => a +: expand(derived(a.exprId))
-      case struct: CreateNamedStruct                  => struct.valExprs.flatMap(expand)
-      case other                                      => Seq(other)
-    }
-    val expanded = ordering.flatMap(expand)
-    val covered  = ExpressionSet(expanded)
-    val ids      = expanded.collect { case a: Attribute => a.exprId }.toSet
-    val known    = Try(determined(plain, ids)).getOrElse(ids)
-    def satisfied(a: Attribute): Boolean =
-      known(a.exprId) ||
-        derived.get(a.exprId).exists(e => e.deterministic && e.references.forall(r => known(r.exprId)))
-    val open = input.output.filter(a => reads.forall(_.contains(a))).filterNot(satisfied)
-    if (open.isEmpty) return None
+    val Ties(plain, derived, expanded, fixed, tied) = ties(input, ordering)
+    val covered                                     = ExpressionSet(expanded)
+    val known                                       = fixed.equal
+    def held(e: Expression): Boolean                = e.deterministic && agreement(e, tied).isDefined
+    def satisfied(a: Attribute): Boolean            = known(a.exprId) || derived.get(a.exprId).exists(held)
+    val open                                        = if (values.nonEmpty) Nil else input.output.filterNot(satisfied)
+    val unheld                                      = values.filter(v => v.deterministic && !held(v))
+    if (open.isEmpty && unheld.isEmpty) return None
     def uncovered(key: ExpressionSet): Option[Seq[Attribute]] = {
       val left = key.toSeq.filterNot {
         case e if covered.contains(e) => true
@@ -532,22 +558,75 @@ private[commands] final class UniqueKeys(
     }
     val keyTerms = Try(plain.distinctKeys).getOrElse(Set.empty[ExpressionSet]).toSeq.flatMap(uncovered)
     if (keyTerms.exists(_.isEmpty)) return None
-    val missing = distinctIds(open.flatMap { a =>
-      derived.get(a.exprId).fold(Seq(a))(_.references.toSeq.filterNot(r => known(r.exprId)))
-    })
+    // A value that tells apart values its inputs only compare equal on, as CAST(d AS STRING) does for 0.0 and -0.0, is
+    // ordered only by ordering on it (#561).
+    def separate(a: Attribute): Boolean = derived.get(a.exprId).exists(e => !keepsEquality(e))
+    def needs(a: Attribute): Seq[Attribute] =
+      if (known(a.exprId)) Nil
+      else if (separate(a)) Seq(a)
+      else derived.get(a.exprId).fold(Seq(a))(_.references.toSeq.filterNot(r => known(r.exprId)))
+    val apart   = unheld.filterNot(keepsEquality)
+    val missing = distinctIds((open ++ unheld.filter(keepsEquality).flatMap(_.references.toSeq)).flatMap(needs))
+    // A value Spark can't sort, such as a map, is ordered by its parts that tell its inputs apart.
+    val sorts = apart.flatMap { v =>
+      if (orderable(v.dataType)) Seq(v)
+      else
+        separators(v).filter(s => orderable(s.dataType)) match {
+          case Nil   => Seq(v)
+          case parts => parts
+        }
+    }
     val unorderable = missing.filterNot(a => orderable(a.dataType))
     // `struct(*)` takes every column of the FROM clause, so Spark sorts by it only when all of them sort, and it
     // closes the gap only when the tied columns are FROM columns rather than, say, another window's result.
     val from = fromColumns(input)
-    val starValid = star && distinctNames(from) && from.forall(a => orderable(a.dataType)) &&
+    val starValid = star && apart.isEmpty && distinctNames(from) && from.forall(a => orderable(a.dataType)) &&
       missing.forall(m => from.exists(_.exprId == m.exprId))
     val names = new Names(input.output ++ missing)
+    // A value ordered only by itself is named as the query computes it: its SELECT can't name its alias.
+    val scope                      = new Names(from ++ input.output)
+    def term(a: Attribute): String = if (separate(a)) scope.sql(derived(a.exprId)) else names(a)
     val candidates =
       keyTerms.map(key => key.map(names(_)) -> key) ++
         (if (unorderable.isEmpty && starValid) Seq(Seq("struct(*)") -> Nil) else Nil) ++
-        (if (unorderable.isEmpty) Seq(missing.map(names(_)) -> missing) else Nil)
+        (if (unorderable.isEmpty) Seq((missing.map(term) ++ sorts.map(scope.sql)) -> missing) else Nil)
     val chosen = candidates.filter(_._1.nonEmpty).sortBy(_._1.mkString(", ").length).headOption
     Some(OrderGap(chosen.map(_._1), unorderable, chosen.fold(Seq.empty[Attribute])(_._2)))
+  }
+
+  /** How the rows of `input` that tie on `ordering` agree on each of its columns: on the same value (true), or on values
+    * that only compare equal (false). A column they can hold different values of is left out. Also returns the values
+    * the ordering sorts by, each value `input` computes read as what it computes too.
+    */
+  def tiedValues(input: LogicalPlan, ordering: Seq[Expression]): (Map[ExprId, Boolean], Seq[Expression]) = {
+    val Ties(_, derived, expanded, fixed, tied) = ties(input, ordering)
+    val values = input.output.flatMap { a =>
+      fixed.columns
+        .get(a.exprId)
+        .orElse(derived.get(a.exprId).filter(_.deterministic).flatMap(agreement(_, tied)))
+        .map(a.exprId -> _)
+    }
+    (values.toMap, expanded)
+  }
+
+  // What `ordering` sorts `input`'s rows by, each computed value also read as what it computes, what those values fix
+  // in a row, and how the rows that tie on them agree on a value: on each value the ordering sorts by, and on what those
+  // values fix.
+  private def ties(input: LogicalPlan, ordering: Seq[Expression]): Ties = {
+    val plain   = Try(marked(input)).getOrElse(input)
+    val derived = aliases(input)
+    def expand(e: Expression): Seq[Expression] = e match {
+      case a: Attribute if derived.contains(a.exprId) => a +: expand(derived(a.exprId))
+      case struct: CreateNamedStruct                  => struct.valExprs.flatMap(expand)
+      case other                                      => Seq(other)
+    }
+    val expanded = ordering.flatMap(expand)
+    val ids      = expanded.collect { case a: Attribute => a.exprId }.toSet
+    val fixed    = Try(determined(plain, ids)).getOrElse(Fixed.of(input.output.filter(a => ids(a.exprId))))
+    val tied = fixed.pinned.orElse[Expression, Boolean] {
+      case e if expanded.exists(sameValue(_, e)) => exact(e.dataType)
+    }
+    Ties(plain, derived, expanded, fixed, tied)
   }
 
   /** The materialized views `columns` are joined from in `input`, each by its published name with the columns it's
@@ -622,47 +701,57 @@ private[commands] final class UniqueKeys(
   def keysOf(plan: LogicalPlan): Set[ExpressionSet] = Try(marked(plan).distinctKeys).getOrElse(Set.empty)
 
   /** The columns of `plan` whose value in a row `known` fixes: known columns, deterministic functions of fixed
-    * columns, and every column of a subtree once one of its unique keys is fixed. Equal join columns fix each
-    * other only across an inner join, where neither side is null-extended.
+    * columns that keep the equality those columns are fixed up to (see [[UniqueKeys.agreement]]), and every column of
+    * a subtree once one of its unique keys is fixed. Each is marked by whether the rows hold the same value of it, as
+    * they do of an exact column or of the one row a fixed key identifies, or only values that compare equal. Equal join
+    * columns fix each other only across an inner join, where neither side is null-extended.
     */
-  private def determined(plan: LogicalPlan, known: Set[ExprId]): Set[ExprId] = {
-    val output = plan.output.map(_.exprId).toSet
-    val start  = known.intersect(output)
-    val below: Set[ExprId] = plan match {
+  private def determined(plan: LogicalPlan, known: Set[ExprId]): Fixed = {
+    val start = plan.output.filter(a => known(a.exprId))
+    val below: Fixed = plan match {
       case project: Project =>
         // `known` can name the projection's own input, such as the columns of an extracted `struct(*)` sort key.
         val through = passThrough(project)
         val input   = project.child.output.map(_.exprId).toSet
-        val fixed   = determined(project.child, start.flatMap(through.get) ++ known.intersect(input))
-        project.projectList.collect {
-          case a: Attribute if fixed(a.exprId) => a.exprId
-          case alias: Alias if alias.child.deterministic && alias.child.references.forall(r => fixed(r.exprId)) =>
-            alias.exprId
-        }.toSet
+        val fixed = determined(project.child, start.map(_.exprId).flatMap(through.get).toSet ++ known.intersect(input))
+        Fixed(project.projectList.flatMap {
+          case a: Attribute                              => fixed.columns.get(a.exprId).map(a.exprId -> _)
+          case alias: Alias if alias.child.deterministic => agreement(alias.child, fixed.pinned).map(alias.exprId -> _)
+          case _                                         => None
+        }.toMap)
       // A filter or a window passes its input's values on, so a column below it that `known` names stays known there,
       // such as an input of the `struct(*)` that the windows of one SELECT share in their projection (#508).
       case filter: Filter => determined(filter.child, known)
       case window: Window =>
-        // A window column is fixed once the values its function is keyed by are (see TieOrder.keyedBy).
+        // A window column is fixed once the values its function is keyed by are (see TieOrder.keyedBy): it holds the
+        // value its partition or its peers share.
         val fixed                             = determined(window.child, known)
-        def all(es: Seq[Expression]): Boolean = es.forall(_.references.forall(r => fixed(r.exprId)))
+        def all(es: Seq[Expression]): Boolean = es.forall(fixedBy(_, fixed))
         val partition                         = all(window.partitionSpec)
         val ordered                           = partition && all(window.orderSpec.map(_.child))
-        fixed ++ window.windowExpressions.collect {
+        fixed ++ Fixed.same(window.windowExpressions.collect {
           case alias @ Alias(w: WindowExpression, _)
               if TieOrder.keyedBy(w).exists(needsOrder => if (needsOrder) ordered else partition) =>
-            alias.exprId
-        }
-      case join: Join => joined(join, start)
+            alias.toAttribute
+        })
+      case join: Join => joined(join, start.map(_.exprId).toSet)
       // A key marker only states a key of its input, so it fixes what its input fixes.
       case marker: Aggregate if marker.getTagValue(UniqueKeys.Marker).isDefined => determined(marker.child, known)
-      case _                                                                    => Set.empty
+      case _                                                                    => Fixed(Map.empty)
     }
-    val fixed = start ++ below
-    if (plan.distinctKeys.exists(_.forall(_.references.forall(r => fixed(r.exprId))))) output else fixed
+    val fixed = Fixed.of(start) ++ below
+    // Rows that agree on a key of `plan` are one row, which holds the same value of every column.
+    if (oneRow(plan, fixed)) Fixed.same(plan.output) else fixed
   }
 
-  private def joined(join: Join, known: Set[ExprId]): Set[ExprId] = {
+  // Whether `e`'s value in a row is fixed once the columns `fixed` are.
+  private def fixedBy(e: Expression, fixed: Fixed): Boolean = e.deterministic && agreement(e, fixed.pinned).isDefined
+
+  // Whether the rows of `plan` that agree on the columns `fixed` are one row: they agree on one of its keys.
+  private def oneRow(plan: LogicalPlan, fixed: Fixed): Boolean =
+    Try(plan.distinctKeys).getOrElse(Set.empty[ExpressionSet]).exists(_.forall(fixedBy(_, fixed)))
+
+  private def joined(join: Join, known: Set[ExprId]): Fixed = {
     val leftIds  = join.left.outputSet
     val rightIds = join.right.outputSet
     // Each attribute equality the join requires, left column first, and whether it rejects NULLs.
@@ -683,18 +772,18 @@ private[commands] final class UniqueKeys(
     // joined row whose known columns there are NULL while their other columns differ. That side's columns fix each
     // other only through a known column no joined row holds NULL in: a column of an equality that rejects NULLs. A full
     // join also keeps the rows of each side that match nothing, whose join columns can be NULL.
-    def extended(side: LogicalPlan, nonNull: Set[ExprId]): Set[ExprId] =
+    def extended(side: LogicalPlan, nonNull: Set[ExprId]): Fixed =
       if (known.exists(nonNull)) determined(side, known)
-      else known.intersect(side.outputSet.map(_.exprId).toSet)
+      else Fixed.of(side.output.filter(a => known(a.exprId)))
     join.joinType match {
       case _: InnerLike =>
         var left    = determined(join.left, known)
         var right   = determined(join.right, known)
         var changed = true
         while (changed) {
-          val nextRight = determined(join.right, right ++ pairs.collect { case (l, r) if left(l) => r })
-          val nextLeft  = determined(join.left, left ++ pairs.collect { case (l, r) if nextRight(r) => l })
-          changed = nextRight != right || nextLeft != left
+          val nextRight = determined(join.right, right.equal ++ pairs.collect { case (l, r) if left.equal(l) => r })
+          val nextLeft  = determined(join.left, left.equal ++ pairs.collect { case (l, r) if nextRight.equal(r) => l })
+          changed = nextRight.equal != right.equal || nextLeft.equal != left.equal
           right = nextRight
           left = nextLeft
         }
@@ -704,7 +793,7 @@ private[commands] final class UniqueKeys(
       case RightOuter =>
         extended(join.left, equalities.collect { case (l, _, true) => l }.toSet) ++ determined(join.right, known)
       case LeftSemi | LeftAnti => determined(join.left, known)
-      case _                   => known.intersect((leftIds ++ rightIds).map(_.exprId).toSet)
+      case _                   => Fixed.of((join.left.output ++ join.right.output).filter(a => known(a.exprId)))
     }
   }
 
@@ -806,10 +895,10 @@ private[commands] final class UniqueKeys(
       val (leftColumns, rightColumns) = joinColumns(join)
       def unique(side: LogicalPlan, columns: Set[ExprId]): Boolean =
         single(side) || (columns.nonEmpty && {
-          val fixed = Try(determined(side, columns)).getOrElse(columns)
+          val fixed = Try(determined(side, columns)).getOrElse(Fixed.of(side.output.filter(a => columns(a.exprId))))
           Try(side.distinctKeys)
             .getOrElse(Set.empty[ExpressionSet])
-            .exists(key => key.nonEmpty && key.forall(_.references.forall(r => fixed(r.exprId))))
+            .exists(key => key.nonEmpty && key.forall(fixedBy(_, fixed)))
         })
       val left = join.joinType match {
         case LeftOuter | _: InnerLike => unique(join.right, rightColumns)
@@ -851,8 +940,9 @@ private[commands] final class UniqueKeys(
   }
 
   /** A smaller key of a GROUP BY's or DISTINCT's rows than all of its `grouping` expressions: expressions the others
-    * fix in `input`, as a join to a side unique on its key fixes that side's columns, are left out. `output` names
-    * each grouping expression's column.
+    * fix in `input`, as a join to a side unique on its key fixes that side's columns, are left out. One that tells
+    * apart values the others group together stays, as CAST(d AS STRING) does beside a DOUBLE `d` (#561). `output`
+    * names each grouping expression's column.
     */
   private def reduced(
       input: LogicalPlan,
@@ -866,13 +956,8 @@ private[commands] final class UniqueKeys(
     // An expression is only known by its value, so its inputs fix nothing else.
     def fixes(subset: Seq[Expression]): Boolean = {
       val known = subset.collect { case a: Attribute => a.exprId }.toSet
-      val fixed = Try(determined(input, known)).getOrElse(known)
-      distinct.forall { e =>
-        subset.exists(_.semanticEquals(e)) || (e match {
-          case a: Attribute => fixed(a.exprId)
-          case other        => other.references.forall(r => fixed(r.exprId))
-        })
-      }
+      val fixed = Try(determined(input, known)).getOrElse(Fixed.of(input.output.filter(a => known(a.exprId))))
+      distinct.forall(e => subset.exists(_.semanticEquals(e)) || fixedBy(e, fixed))
     }
     // Leave out the expressions the rows don't output first, then the later ones.
     val order = distinct.indices.sortBy(i => (output(distinct(i)).isDefined, -i))
@@ -1322,6 +1407,212 @@ private[commands] object UniqueKeys {
     case _                                                           => false
   }
 
+  /** Types whose values compare equal only when they are the same value. Grouping, joins and sorting compare FLOAT and
+    * DOUBLE values as equal when they differ only in the sign of zero or a NaN's payload, and a collation other than
+    * the default compares different strings as equal.
+    */
+  def exact(dataType: DataType): Boolean = dataType match {
+    case BooleanType | ByteType | ShortType | IntegerType | LongType | BinaryType | NullType => true
+    case DateType | TimestampType | TimestampNTZType                                         => true
+    case _: DecimalType | _: YearMonthIntervalType | _: DayTimeIntervalType                  => true
+    case ArrayType(element, _)                                                               => exact(element)
+    case MapType(key, value, _) => exact(key) && exact(value)
+    case struct: StructType     => struct.fields.forall(field => exact(field.dataType))
+    case other                  => other == StringType
+  }
+
+  /** Whether `e` gives rows whose columns compare equal results that compare equal. Any expression does over columns
+    * of an exact type. Over FLOAT, DOUBLE or collated values, only arithmetic, rounding, numeric casts, most math
+    * functions, comparisons, picking one input and building or reading structs and arrays do: `CAST(d AS STRING)` tells
+    * 0.0 from -0.0, which grouping, joins and sorting put together (#561).
+    */
+  def keepsEquality(e: Expression): Boolean =
+    agreement(e, { case a: Attribute => exact(a.dataType) }).isDefined
+
+  /** How the rows that agree on the values `pinned` names agree on `e`: on the same value (true), on values that only
+    * compare equal (false), or not at all (None). `pinned` says, for each value it names, whether they hold the same
+    * one.
+    */
+  def agreement(e: Expression, pinned: PartialFunction[Expression, Boolean]): Option[Boolean] =
+    if (pinned.isDefinedAt(e)) Some(pinned(e))
+    else
+      e match {
+        case _: Attribute                 => None
+        case replaced: RuntimeReplaceable => Try(replaced.replacement).toOption.flatMap(agreement(_, pinned))
+        // Spark 4 computes NULLIF's argument once, and reads it through references to that definition.
+        case shared if SparkExpressionCompat.commonBinding(shared).isDefined =>
+          val (body, definition) = SparkExpressionCompat.commonBinding(shared).get
+          agreement(
+            body,
+            pinned.orElse[Expression, Boolean] {
+              case ref if definition(ref).flatMap(agreement(_, pinned)).isDefined =>
+                definition(ref).flatMap(agreement(_, pinned)).get
+            }
+          )
+        // A lambda's variables take the values of the function's inputs. An element-wise function over an array reads
+        // one element at a time, and its position, so it keeps whatever equality the array's elements keep. Any other,
+        // such as AGGREGATE or TRANSFORM_KEYS, is fixed only when its inputs and its lambdas' results are the same
+        // values: an accumulator or a map key can change what later steps see.
+        case function: HigherOrderFunction =>
+          val inputs  = function.arguments.map(agreement(_, pinned))
+          val lambdas = function.functions.collect { case lambda: LambdaFunction => lambda }
+          if (inputs.contains(None) || lambdas.size != function.functions.size) None
+          else if (ElementWise(function.getClass.getSimpleName) && lambdas.size == 1 && inputs.size == 1) {
+            val lambda = lambdas.head
+            val bound = pinned.orElse[Expression, Boolean] {
+              case v: NamedLambdaVariable if lambda.arguments.headOption.exists(_.exprId == v.exprId) => inputs.head.get
+              case v: NamedLambdaVariable if lambda.arguments.exists(_.exprId == v.exprId)            => true
+            }
+            agreement(lambda.function, bound).map { body =>
+              (inputs.head.contains(true) && body) || exact(function.dataType)
+            }
+          } else if (!inputs.forall(_.contains(true))) None
+          else {
+            val own = lambdas.flatMap(_.arguments.map(_.exprId)).toSet
+            val bound = pinned.orElse[Expression, Boolean] {
+              case v: NamedLambdaVariable if own(v.exprId) => true
+            }
+            if (lambdas.forall(lambda => agreement(lambda.function, bound).contains(true))) Some(true) else None
+          }
+        // Only a value every row shares: a constant, or an uncorrelated subquery's result.
+        case leaf if leaf.children.isEmpty =>
+          if (leaf.foldable || leaf.isInstanceOf[SubqueryExpression]) Some(true) else None
+        case node =>
+          val inputs = node.children.map(agreement(_, pinned))
+          if (inputs.contains(None)) None
+          else if (inputs.forall(_.contains(true))) Some(true)
+          else if (equalOnEqual(node)) Some(exact(node.dataType))
+          else None
+      }
+
+  /** The innermost parts of `e` that tell apart values its inputs only compare equal on. */
+  def separators(e: Expression): Seq[Expression] =
+    if (keepsEquality(e)) Nil
+    else
+      e.children.flatMap(separators) match {
+        case Nil   => Seq(e)
+        case parts => parts
+      }
+
+  /** Whether `b` takes the value `a` does in every row: the same expression, input for input, with constants of the
+    * same representation. Spark's own equality takes -0.0 for 0.0, and its canonical form reorders the inputs of LEAST
+    * and GREATEST, which return the first of those that compare equal, and regroups floating-point sums.
+    */
+  def sameValue(a: Expression, b: Expression): Boolean =
+    sameTree(SparkExpressionCompat.inlineCommon(a), SparkExpressionCompat.inlineCommon(b))
+
+  private def sameTree(a: Expression, b: Expression): Boolean = (a, b) match {
+    case (x: Attribute, y: Attribute) => x.exprId == y.exprId
+    case (x: Literal, y: Literal) =>
+      x.dataType == y.dataType && ((x.value, y.value) match {
+        case (null, null) => true
+        case (p: Double, q: Double) =>
+          java.lang.Double.doubleToRawLongBits(p) == java.lang.Double.doubleToRawLongBits(q)
+        case (p: Float, q: Float) => java.lang.Float.floatToRawIntBits(p) == java.lang.Float.floatToRawIntBits(q)
+        // A string's bytes, whatever collation compares it.
+        case (p: UTF8String, q: UTF8String) => p == q
+        case _                              => exact(x.dataType) && x == y
+      })
+    case _ =>
+      a.getClass == b.getClass && a.productArity == b.productArity &&
+      a.productIterator.zip(b.productIterator).forall { case (x, y) => sameArgument(x, y) }
+  }
+
+  // An expression's argument, such as a CASE WHEN's branches, compared as `sameValue` compares its children.
+  private def sameArgument(x: Any, y: Any): Boolean = (x, y) match {
+    case (p: Expression, q: Expression) => sameTree(p, q)
+    case ((p1, p2), (q1, q2))           => sameArgument(p1, q1) && sameArgument(p2, q2)
+    case (p: Option[_], q: Option[_])   => sameArgument(p.toList, q.toList)
+    case (p: Seq[_], q: Seq[_])         => p.size == q.size && p.zip(q).forall { case (l, r) => sameArgument(l, r) }
+    case _                              => x == y
+  }
+
+  // Higher-order functions that apply their lambda to each element of one array on its own.
+  private val ElementWise = Set("ArrayTransform", "ArrayFilter", "ArrayExists", "ArrayForAll")
+
+  // Math functions that give 0.0 and -0.0, and any two NaNs, equal results: COT and CSC divide by the zero, and POWER
+  // does too for a negative exponent. A logarithm of either zero is NULL, and ATAN2 adds 0.0 to its inputs.
+  private val EqualOnEqualMath = Set(
+    "Acos",
+    "Acosh",
+    "Asin",
+    "Asinh",
+    "Atan",
+    "Atan2",
+    "Atanh",
+    "Cbrt",
+    "Cos",
+    "Cosh",
+    "Exp",
+    "Expm1",
+    "Hypot",
+    "Log",
+    "Log10",
+    "Log1p",
+    "Log2",
+    "Logarithm",
+    "Sec",
+    "Sin",
+    "Sinh",
+    "Sqrt",
+    "Tan",
+    "Tanh",
+    "ToDegrees",
+    "ToRadians"
+  )
+
+  // Array functions that give arrays whose elements compare equal results that compare equal: sorting the elements,
+  // the greatest or least element, and the size. ARRAY_DISTINCT isn't one: it can keep 0.0 and -0.0 apart.
+  private val EqualOnEqualArrays = Set("ArrayMax", "ArrayMin", "Size", "SortArray")
+
+  // Arithmetic tells 0.0 from -0.0 only in the sign of a zero result, and gives NULL or fails for either zero divisor.
+  private def equalOnEqual(e: Expression): Boolean = e match {
+    case _: BinaryArithmetic | _: UnaryMinus | _: UnaryPositive | _: Abs             => true
+    case _: RoundBase | _: Floor | _: Ceil | _: Rint | _: Signum                     => true
+    case _: BinaryComparison | _: In | _: IsNull | _: IsNotNull | _: IsNaN           => true
+    case _: If | _: CaseWhen | _: Coalesce | _: NaNvl | _: Greatest | _: Least       => true
+    case _: CreateNamedStruct | _: CreateArray | _: GetStructField | _: GetArrayItem => true
+    case _: GetArrayStructFields | _: Alias                                          => true
+    case math if EqualOnEqualMath(math.getClass.getSimpleName)                       => true
+    case array if EqualOnEqualArrays(array.getClass.getSimpleName)                   => true
+    case cast: Cast =>
+      (cast.child.dataType == FloatType || cast.child.dataType == DoubleType) && (cast.dataType match {
+        case BooleanType | ByteType | ShortType | IntegerType | LongType | FloatType | DoubleType => true
+        case TimestampType | _: DecimalType                                                       => true
+        case _                                                                                    => false
+      })
+    case _ => false
+  }
+
+  /** Fixed columns by id, each marked by whether the rows that agree on what fixes it hold the same value of it, rather
+    * than values that only compare equal.
+    */
+  private final case class Fixed(columns: Map[ExprId, Boolean]) {
+    def equal: Set[ExprId] = columns.keySet
+    def pinned: PartialFunction[Expression, Boolean] = {
+      case a: Attribute if columns.contains(a.exprId) => columns(a.exprId)
+    }
+    def ++(other: Fixed): Fixed =
+      Fixed(other.columns.foldLeft(columns) { case (all, (id, same)) =>
+        all.updated(id, same || all.getOrElse(id, false))
+      })
+  }
+
+  private object Fixed {
+    // Columns known by value: one of an exact type holds the only value that compares equal to it.
+    def of(columns: Seq[Attribute]): Fixed   = Fixed(columns.map(a => a.exprId -> exact(a.dataType)).toMap)
+    def same(columns: Seq[Attribute]): Fixed = Fixed(columns.map(_.exprId -> true).toMap)
+  }
+
+  // An ordering of an input's rows, as `ties` reads it.
+  private final case class Ties(
+      plain: LogicalPlan,
+      derived: Map[ExprId, Expression],
+      expanded: Seq[Expression],
+      fixed: Fixed,
+      tied: PartialFunction[Expression, Boolean]
+  )
+
   // A value that stays valid after the row it was read from is reused.
   private def copied(value: Any): Any = value match {
     case text: UTF8String => text.copy()
@@ -1556,9 +1847,16 @@ private[commands] object UniqueKeys {
     private val counts = columns.groupBy(_.name.toLowerCase(java.util.Locale.ROOT)).map { case (k, v) =>
       k -> v.map(_.exprId).distinct.size
     }
+    private def shared(a: Attribute): Boolean =
+      counts.getOrElse(a.name.toLowerCase(java.util.Locale.ROOT), 1) > 1 && a.qualifier.nonEmpty
     def apply(a: Attribute): String =
-      if (counts.getOrElse(a.name.toLowerCase(java.util.Locale.ROOT), 1) > 1 && a.qualifier.nonEmpty)
-        s"${ident(a.qualifier.last)}.${ident(a.name)}"
+      if (shared(a)) s"${ident(a.qualifier.last)}.${ident(a.name)}"
       else ident(a.name)
+
+    /** `e` as SQL, with its columns named this way. */
+    def sql(e: Expression): String =
+      e.transformUp { case a: AttributeReference =>
+        a.withQualifier(if (shared(a)) a.qualifier.takeRight(1) else Seq.empty)
+      }.sql
   }
 }

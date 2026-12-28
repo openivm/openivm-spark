@@ -10,8 +10,18 @@ import org.apache.spark.sql.catalyst.expressions.aggregate.{
   Count,
   Sum
 }
-import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, LogicalPlan}
-import org.apache.spark.sql.functions.{col, count, first, lit, udf}
+import org.apache.spark.sql.catalyst.optimizer.InlineCTE
+import org.apache.spark.sql.catalyst.plans.{Inner, LeftOuter}
+import org.apache.spark.sql.catalyst.plans.logical.{
+  Aggregate,
+  Filter,
+  Join,
+  LogicalPlan,
+  Project,
+  SubqueryAlias,
+  Window
+}
+import org.apache.spark.sql.functions.{udf, when}
 import org.apache.spark.sql.types.{DoubleType, StructField}
 import org.openivm.spark.common.FloatingPointBits
 
@@ -29,10 +39,10 @@ private[commands] object FloatingSums {
   /** An output whose value depends on the order its group's values were added in, and the outputs that hold their
     * number and the sum of their magnitudes.
     */
-  final case class Bounded(column: String, average: Boolean, count: String, magnitude: String)
+  final case class Bounded(column: Attribute, average: Boolean, count: String, magnitude: String)
 
   /** A derivation of an aggregate with one row per group that also outputs what bounds each such value. */
-  final case class Derivation(plan: LogicalPlan, keys: Seq[String], bounded: Seq[Bounded])
+  final case class Derivation(plan: LogicalPlan, keys: Seq[Attribute], bounded: Seq[Bounded])
 
   /** The argument of a `SUM` or of an `AVG`, and which of the two it is. */
   private object Added {
@@ -47,24 +57,73 @@ private[commands] object FloatingSums {
     * of each such aggregate's values and the sum of their magnitudes appended to its outputs. `None` for any other
     * query, whose rows a proof compares exactly.
     */
-  def derivation(query: LogicalPlan): Option[Derivation] = query match {
+  def derivation(query: LogicalPlan): Option[Derivation] = {
+    val inlined = InlineCTE(alwaysInline = true)(query)
+    val names   = inlined.collect { case n => n.output.map(_.name.toLowerCase(Locale.ROOT)) }.flatten
+    val prefix  = Iterator.iterate("_ivm_floating_")("_" + _).find(p => !names.exists(_.startsWith(p))).get
+
+    // Carry the evidence beside the original attributes, never through a computed expression.
+    // A left lookup can repeat a group, but cannot change the sum or its bound.
+    def through(node: LogicalPlan, child: LogicalPlan): Option[Derivation] =
+      visit(child).flatMap { d =>
+        val extra = d.plan.output.filter(_.name.startsWith(prefix))
+        val next = node match {
+          case p: Project => p.copy(projectList = p.projectList ++ extra, child = d.plan)
+          case j: Join    => j.copy(left = d.plan)
+          case other      => other.withNewChildren(Seq(d.plan))
+        }
+        val passthrough = node match {
+          case p: Project =>
+            p.projectList.collect {
+              case a: Attribute                   => a.exprId     -> a
+              case a @ Alias(input: Attribute, _) => input.exprId -> a.toAttribute
+            }
+          case other => other.output.map(a => a.exprId -> a)
+        }
+        val output = passthrough.toMap
+        if (!d.keys.forall(a => output.contains(a.exprId)) || !d.bounded.forall(b => output.contains(b.column.exprId)))
+          None
+        else {
+          def renamed(a: Attribute) = output(a.exprId)
+          Some(Derivation(next, d.keys.map(renamed), d.bounded.map(b => b.copy(column = renamed(b.column)))))
+        }
+      }
+    def visit(plan: LogicalPlan): Option[Derivation] = plan match {
+      case a: Aggregate                               => grouped(a, prefix)
+      case p: Project                                 => through(p, p.child)
+      case w: Window                                  => through(w, w.child)
+      case s: SubqueryAlias                           => through(s, s.child)
+      case f: Filter                                  => through(f, f.child)
+      case j @ Join(left, _, Inner | LeftOuter, _, _) => through(j, left)
+      case _                                          => None
+    }
+    val output = inlined.output.map(_.name.toLowerCase(Locale.ROOT))
+    if (output.distinct.size != output.size) None
+    else
+      visit(inlined).map { d =>
+        val evidence = d.bounded.flatMap(b => Seq(b.count, b.magnitude))
+        val extra    = evidence.map(name => d.plan.output.find(_.name == name).get)
+        d.copy(plan = Project(inlined.output ++ extra, d.plan))
+      }
+  }
+
+  private def grouped(query: LogicalPlan, prefix: String): Option[Derivation] = query match {
     case a: Aggregate if a.groupingExpressions.nonEmpty =>
       val outputs = a.aggregateExpressions
       val keys = a.groupingExpressions.map(group =>
         outputs.collectFirst {
-          case attribute: Attribute if attribute.semanticEquals(group) => attribute.name
-          case alias @ Alias(child, _) if child.semanticEquals(group)  => alias.name
+          case attribute: Attribute if attribute.semanticEquals(group) => attribute
+          case alias @ Alias(child, _) if child.semanticEquals(group)  => alias.toAttribute
         }
       )
       val sums = outputs.collect {
-        case Alias(sum @ AggregateExpression(Added(average, value), Complete, false, None, _), name)
+        case alias @ Alias(sum @ AggregateExpression(Added(average, value), Complete, false, None, _), _)
             if sum.dataType == DoubleType =>
-          (name, average, value)
+          (alias.toAttribute, average, value)
       }
       val names = outputs.map(_.name.toLowerCase(Locale.ROOT))
       if (sums.isEmpty || keys.exists(_.isEmpty) || names.distinct.size != names.size) None
       else {
-        val prefix = Iterator.iterate("_ivm_floating_")("_" + _).find(p => !names.exists(_.startsWith(p))).get
         val bounded = sums.zipWithIndex.map { case ((name, average, _), i) =>
           Bounded(name, average, s"${prefix}count_$i", s"${prefix}magnitude_$i")
         }
@@ -134,41 +193,46 @@ private[commands] object FloatingSums {
       ClockedCdf.sameColumns(columns(stored.schema.fields.toSeq), columns(public)),
       "Cannot verify a changed clocked baseline schema"
     )
-    val bounded = derivation.bounded.zipWithIndex
-    val exact   = public.filterNot(f => derivation.bounded.exists(_.column == f.name)).zipWithIndex
-    val keys    = derivation.keys.map(key => exact.indexWhere(_._1.name == key))
-    require(keys.forall(_ >= 0), "Cannot verify a group without its keys")
-    val values               = exact.map(_._2).filterNot(keys.contains)
+    // A lookup may duplicate a group. Match the evidence by the complete grouping key,
+    // then compare the original bags, including duplicate rows and every unbounded output.
     def quoted(name: String) = s"`${name.replace("`", "``")}`"
-    def exactColumns(rows: DataFrame, side: String) = exact.map { case (field, i) =>
-      FloatingPointBits.comparable(rows.col(quoted(field.name)), field.dataType).as(s"$side$i")
-    }
-    val expected = derived.select(
-      exactColumns(derived, "e") ++ bounded.flatMap { case (b, j) =>
-        Seq(
-          derived.col(quoted(b.column)).as(s"ev$j"),
-          derived.col(quoted(b.count)).as(s"en$j"),
-          derived.col(quoted(b.magnitude)).as(s"ea$j")
-        )
-      } :+ lit(true).as("e"): _*
-    )
-    // A group the stored rows repeat differs even where each copy matches.
-    val held = stored
-      .select(exactColumns(stored, "s") ++ bounded.map { case (b, j) => stored.col(quoted(b.column)).as(s"sv$j") }: _*)
-      .groupBy(keys.map(i => col(s"s$i")): _*)
-      .agg(
-        count(lit(1)).as("s"),
-        values.map(i => first(col(s"s$i")).as(s"s$i")) ++ bounded.map { case (_, j) =>
-          first(col(s"sv$j")).as(s"sv$j")
-        }: _*
+    val sums                 = derivation.bounded
+    val keys                 = derivation.keys
+    def key(rows: DataFrame, a: Attribute) =
+      FloatingPointBits.comparable(rows.col(quoted(a.name)), a.dataType)
+    val evidence = derived
+      .select(
+        keys.zipWithIndex.map { case (a, i) => key(derived, a).as(s"k$i") } ++
+          sums.zipWithIndex.flatMap { case (b, i) =>
+            Seq(
+              derived.col(quoted(b.column.name)).as(s"v$i"),
+              derived.col(quoted(b.count)).as(s"n$i"),
+              derived.col(quoted(b.magnitude)).as(s"m$i")
+            )
+          }: _*
       )
-    val pairs = expected.join(held, keys.map(i => col(s"e$i") <=> col(s"s$i")).reduce(_ && _), "full_outer")
-    val mismatch = Seq(col("e").isNull, col("s").isNull, col("s") =!= 1L) ++
-      values.map(i => !(col(s"e$i") <=> col(s"s$i"))) ++
-      bounded.map { case (b, j) =>
-        val close = if (b.average) averageWithin else sumWithin
-        !close(col(s"sv$j"), col(s"ev$j"), col(s"en$j"), col(s"ea$j"))
+      .distinct()
+      .alias("e")
+    val held = stored.alias("s")
+    val pairs = held.join(
+      evidence,
+      keys.zipWithIndex
+        .map { case (a, i) =>
+          key(held, a) <=> evidence.col(s"k$i")
+        }
+        .reduce(_ && _),
+      "left_outer"
+    )
+    val normalized = pairs.select(public.map { field =>
+      val value = held.col(quoted(field.name))
+      val i     = sums.indexWhere(_.column.name == field.name)
+      if (i < 0) value
+      else {
+        val close = if (sums(i).average) averageWithin else sumWithin
+        val total = evidence.col(s"v$i")
+        when(close(value, total, evidence.col(s"n$i"), evidence.col(s"m$i")), total).otherwise(value).as(field.name)
       }
-    ClockedCdf.nonEmpty(pairs.filter(mismatch.reduce(_ || _)))
+    }: _*)
+    ClockedCdf.differs(normalized, derived.select(public.map(f => derived.col(quoted(f.name))): _*))
   }
 }

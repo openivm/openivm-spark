@@ -248,6 +248,17 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         Project(j.output, Join(right, left, LeftOuter, condition, JoinHint(hint.rightHint, hint.leftHint)))
       }
 
+  /** Whether the view `meta` defines as `plan` puts out the same rows, up to values that compare equal, whatever order
+    * its operators read tied rows in and whichever of equal FLOAT or DOUBLE values they keep: STRICT CREATE's check of
+    * ties finds nothing, judged with the unique key the view declares (#570). A view that can't be judged doesn't.
+    */
+  private def viewKeepsEqual(spark: SparkSession, meta: MvMetadata, plan: LogicalPlan): Boolean = {
+    val output   = plan.output.map(a => a.name -> a.dataType)
+    val names    = scala.util.Try(PublicOutputNames.of(meta.properties)).getOrElse(PublicOutputNames.Empty)
+    val declared = scala.util.Try(MvColumnContract.uniqueKey(spark, meta.properties, output, names)).getOrElse(Nil)
+    scala.util.Try(TieOrder.findings(spark, plan, new UniqueKeys.Memo(declared)).isEmpty).getOrElse(false)
+  }
+
   def recordedPrefix(properties: Map[String, String]): OrdinalSuffix.Prefix =
     OrdinalSuffix.Recorded(
       properties.get(OrdinalSuffix.UniquePrefixKey).fold(Seq.empty[String])(OrdinalSuffix.decodePrefix)
@@ -398,19 +409,37 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
   def projectedDistinctUnion(query: LogicalPlan): Boolean =
     AppendOnlyProjection.distinctUnionInput(InlineCTE(alwaysInline = true)(query)).exists(_.isInstanceOf[Project])
 
+  /** Whether a whole-source overwrite of `source` is in this refresh's change range. A replacement is read for the
+    * columns the view reads: one that retypes only other columns is still an overwrite (#477). A range that can't be
+    * proven isn't one.
+    */
   def overwritten(spark: SparkSession, meta: MvMetadata, batches: Seq[CdfChangeBatch], source: String): Boolean =
     batches.filter(_.baseTable == source) match {
       case Seq(batch) if batch.hasBaseline =>
         DeltaTableVersion.deltaLogOption(spark, source).exists { log =>
-          val path  = log.dataPath.toString
-          val id    = log.update().metadata.id
-          val start = batch.startVersionExclusive
+          val path      = log.dataPath.toString
+          val id        = log.update().metadata.id
+          val start     = batch.startVersionExclusive
+          lazy val read = scala.util.Try(SourceReadColumns.ofView(spark, meta)).toOption.flatMap(_.get(source))
           CdfCreateSnapshots.trackedAtCreate(meta.properties, source, path, id, start) &&
           !DeltaSourcePolicy.isManaged(spark, path, id) &&
-          DeltaSourceChanges
-            .plan(log, id, start, batch.endVersionInclusive, "cdf", skip = false, managed = false)
-            .overwrites
-            .nonEmpty
+          scala.util
+            .Try(
+              DeltaSourceChanges
+                .plan(
+                  log,
+                  id,
+                  start,
+                  batch.endVersionInclusive,
+                  "cdf",
+                  skip = false,
+                  managed = false,
+                  readColumns = read
+                )
+                .overwrites
+                .nonEmpty
+            )
+            .getOrElse(false)
         }
       case _ => false
     }
@@ -456,8 +485,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
   ) {
     unsafeKey(terms, keys.output, supported).foreach { reason =>
       throw new Unproven(
-        s"Unsafe window key: $reason. Every later change refuses the same way, so REFRESH ... FULL doesn't last: " +
-          "change the definition, or use REFRESH POLICY AUTO, which recomputes what it can't trace"
+        s"Unsafe window key: $reason. Every later change refuses the same way, so REFRESH ... FULL doesn't last"
       )
     }
 
@@ -526,6 +554,20 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         !e.exists(FullSourceSnapshot.changesWithoutCommit) && !e.exists(MvDeterminism.isTimeDependent)
     )
 
+  // Why a node under a window isn't read row by row. An uncorrelated scalar subquery reads its rows whole, and the trace
+  // follows it only written as a join to its one row, the spelling a latest-date filter is traced through (#410, #460).
+  private def unstable(node: LogicalPlan): String =
+    if (
+      node.expressions.exists(_.exists {
+        case s: ScalarSubquery => s.outerAttrs.isEmpty
+        case _                 => false
+      })
+    )
+      "Unstable window input: a scalar subquery, such as dt = (SELECT MAX(dt) FROM s), reads its whole table, so " +
+        "the trace can't follow a change to it row by row. Join its one row instead, such as JOIN (SELECT MAX(dt) " +
+        "AS max_dt FROM s) m ON dt = m.max_dt, which the refresh traces"
+    else "Unstable window input"
+
   // A fresh LogicalRDD normally loses the statistics of its producer. Give only
   // a fully measured relation back to Catalyst, where BroadcastBoundedSides reads it.
   private[commands] def measuredKeys(frame: DataFrame, count: Long, bytes: Long, limit: Long): DataFrame =
@@ -583,12 +625,16 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       strictLookup: Boolean = false,
       profile: RefreshProfile = RefreshProfile.NoOp,
       joinedOwner: Set[String] = Set.empty,
-      dry: Boolean = false
+      dry: Boolean = false,
+      equalPayloads: () => Boolean = () => false
   ) {
     val kind: String          = WindowPartitionKeys.kind(refreshType)
     private val groupedInput  = refreshType == RefreshTypeCode.GroupRecompute && cut.hasLogicalInputs
     private val sources       = new java.util.IdentityHashMap[LogicalPlan, String]()
     private val reducedGroups = new java.util.IdentityHashMap[LogicalPlan, Aggregate]()
+    // Whether STRICT CREATE's check finds the view's rows the same whatever order its operators read tied rows in and
+    // whichever of equal values they keep, asked only of a shared lookup whose tied payloads differ in their bits.
+    private lazy val keepsEqual = equalPayloads()
     // A REPARTITION, COALESCE or REBALANCE hint only redistributes the rows below it, so the refresh traces and reads
     // the plan without it. An inner join on no condition, as a restored program can spell a cross join, is one. An
     // inner join on no equality between its sides, such as a range, is a filter over their cross join.
@@ -1093,7 +1139,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         first: AttributeSet = AttributeSet.empty,
         observed: Option[AttributeSet] = None
     ): Unit = if (!sources.containsKey(node) && !fixed(node)) {
-      prove(stableInput(node), "Unstable window input")
+      if (!stableInput(node)) throw new Unproven(unstable(node))
       node match {
         case _: Project | _: SubqueryAlias | _: Filter | _: Distinct | _: Sort => ()
         case u: Union if !u.byName && !u.allowMissingCol                       => ()
@@ -1651,10 +1697,12 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     // both cuts. Every row left after removing the signed tuples existed at
     // both cuts too, so none of them can sort before it. Keep all ties.
     private def survivingWinners(w: Window, value: Expression, keys: LogicalPlan): Option[LogicalPlan] = {
-      val parts  = w.partitionSpec
-      val fields = (parts ++ w.orderSpec.map(_.child)) :+ value
+      val parts = w.partitionSpec
+      // A struct(...) sort key, such as an appended struct(*), orders rows as its fields do (#362).
+      val ordering = StructSortKeys.fields(w)
+      val fields   = (parts ++ ordering.map(_.child)) :+ value
       if (
-        w.orderSpec.isEmpty || !w.orderSpec
+        ordering.isEmpty || !ordering
           .forall(o => safeProbe(o.child) && CdfNetChangeGrouping.lossless(o.child.dataType))
       ) return None
       val number = w.windowExpressions match {
@@ -1672,7 +1720,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
           Join(current, images, LeftAnti, Some(same), JoinHint.NONE)
         }
         val by     = current.output.take(parts.size)
-        val orders = w.orderSpec.zip(current.output.drop(parts.size)).map { case (o, a) => o.copy(child = a) }
+        val orders = ordering.zip(current.output.drop(parts.size)).map { case (o, a) => o.copy(child = a) }
         val rank = Alias(
           number.copy(
             windowFunction = DenseRank(orders.map(_.child)),
@@ -2834,23 +2882,33 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       if (!dry && !selected.maxRows.contains(0L)) {
         val data           = rows(project(predicate.fold(selected)(Filter(_, selected)), peers ++ payload))
         val (keys, fields) = data.schema.fields.toSeq.splitAt(peers.size)
+        val comparable     = fields.forall(f => comparablePayload(f.dataType))
+        def ambiguous(measure: Column): Boolean = {
+          val variants = data.groupBy(keys.map(f => col(f.name)): _*).agg(measure.as("variants"))
+          val tied = best match {
+            case Some(pick) =>
+              val order = col(keys.last.name)
+              variants
+                .where(order.isNotNull)
+                .groupBy(keys.init.map(f => col(f.name)): _*)
+                .agg(pick(struct(order, col("variants"))).as("best"))
+                .where("best.variants > 1")
+            case None => variants.where("variants > 1")
+          }
+          !tied.isEmpty
+        }
         val measure =
           if (singleContributor) count(col(fields.head.name))
           // Without a lossless payload comparison only a single peer is provably safe.
-          else if (!fields.forall(f => comparablePayload(f.dataType))) count(lit(1))
+          else if (!comparable) count(lit(1))
           else countDistinct(struct(fields.map(f => FloatingPointBits.groupingKey(col(f.name), f.dataType)): _*))
-        val variants = data.groupBy(keys.map(f => col(f.name)): _*).agg(measure.as("variants"))
-        val ambiguous = best match {
-          case Some(pick) =>
-            val order = col(keys.last.name)
-            variants
-              .where(order.isNotNull)
-              .groupBy(keys.init.map(f => col(f.name)): _*)
-              .agg(pick(struct(order, col("variants"))).as("best"))
-              .where("best.variants > 1")
-          case None => variants.where("variants > 1")
-        }
-        prove(ambiguous.isEmpty, s"Ambiguous shared $operator lookup")
+        // Payloads that differ only in their bits, as 0.0 and -0.0 or two NaNs do, agree where the view's rows can't
+        // tell them apart (#589). Spark counts values that compare equal once.
+        prove(
+          !ambiguous(measure) || !singleContributor && comparable && keepsEqual &&
+            !ambiguous(countDistinct(struct(fields.map(f => col(f.name)): _*))),
+          s"Ambiguous shared $operator lookup"
+        )
       }
       selected
     }
@@ -3996,7 +4054,15 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     val prior = cut.withInputs(cut.sources.flatMap { source =>
       feeds.get(source.name).map(changes => source.name -> (() => previous(source, changes)))
     }.toMap)
-    val planner = new Planner(spark, query, cut, prior, feeds, RefreshTypeCode.SimpleProjection)
+    val planner = new Planner(
+      spark,
+      query,
+      cut,
+      prior,
+      feeds,
+      RefreshTypeCode.SimpleProjection,
+      equalPayloads = () => viewKeepsEqual(spark, meta, query)
+    )
     try {
       val Slice(keys, current, _, _) = planner.lookupRows(target)
       // A temp view is lazy. Evaluate the full payload before the callback can guard or delete old rows.
@@ -4189,7 +4255,16 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
             "Incomplete grouped input coverage"
           )
           val planner =
-            new Planner(input.spark, frozen, input.pinned, input.before, feeds, refreshType, profile = input.profile)
+            new Planner(
+              input.spark,
+              frozen,
+              input.pinned,
+              input.before,
+              feeds,
+              refreshType,
+              profile = input.profile,
+              equalPayloads = () => viewKeepsEqual(input.spark, input.meta, frozen)
+            )
           publish(planner, input.meta, input.target, None, input.profile, Some(owner)) { (keys, rows, _, _, located) =>
             if (!located(rows)) WindowActiveKeys.replaceKeys(input.target, keys, rows)
           }
@@ -4275,8 +4350,9 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     val capture = CdfCreateSnapshots.capture(spark, meta.sourceTables, schemas, Nil, query, locked)
     prove(capture.sources.forall(_.tracked) && batches.keySet == feeds.keySet, "Incomplete window input coverage")
     // A change to a column the query does not read, or a comment, keeps every value it reads (#297).
-    lazy val read = SourceReadColumns.of(analyzed)
-    val offsets   = CdfWatermarkCatalog.getAll(spark, view, meta.sourceTables)
+    lazy val read  = SourceReadColumns.of(analyzed)
+    val offsets    = CdfWatermarkCatalog.getAll(spark, view, meta.sourceTables)
+    val retracting = mutable.Set.empty[String]
     val starts = capture.sources.map { s =>
       val saved = meta.changeWatermarks.get(s.name).collect { case ChangeWatermark.DeltaVersion(v) => v }
       val start = saved.getOrElse(throw new Unproven("Missing window input watermark"))
@@ -4307,7 +4383,8 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
             allowMaintenance = true,
             layout = layout,
             read = read.get(s.name),
-            keepContract = true
+            keepContract = true,
+            observe = (_, actions) => if (DeltaSourceChanges.mayRetract(actions)) retracting += s.name
           )
         catch { case history: CdfCreateSnapshots.UnverifiedHistory => throw new UnverifiedInput(s.name, history) }
       s.name -> (prior, end)
@@ -4327,6 +4404,13 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       else None
     val union          = meta.refreshType == RefreshTypeCode.GroupRecompute && query.exists(_.isInstanceOf[Union])
     lazy val projected = ClockedCdf.projectedSchemas(spark, query, meta.sourceTables)
+    // An update of only columns the query does not read leaves images that cancel, yet each would name a key to repair
+    // (#544). The caller nets the feeds it passes; the images read here are netted here.
+    lazy val valueDetermined = CdfNetChangeGrouping.valueDetermined(query)
+    def netted(source: CdfCreateSnapshots.Source, changes: DataFrame): DataFrame =
+      if (retracting(source.name) && valueDetermined)
+        NetProjection.withoutCancelledImages(changes, projected(source).fieldNames.toSeq)
+      else changes
     // A string can determine a partition or a reverse lookup even if the
     // stored owner is numeric. Keep its bytes intact in both change images.
     // Record which feeds are the unmerged Delta change feed read here.
@@ -4345,7 +4429,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
           // A registered layout diff already contains only endpoint images.
           if (layouts.contains(source.name)) (feeds(source.name), None)
           else if (multiple) (netUnionImages(changes, source.schema), None)
-          else if (containsText(source.schema)) (changes, Some(() => changes))
+          else if (containsText(source.schema)) (netted(source, changes), Some(() => changes))
           else if (signedLookup) (feeds(source.name), Some(() => changes))
           else (feeds(source.name), None)
         source.name -> rows
@@ -4362,7 +4446,8 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       strictLookup = strictLookup,
       profile = profile,
       joinedOwner =
-        if (ordinal.isEmpty && meta.refreshType == RefreshTypeCode.WindowPartition) joinedOwner else Set.empty
+        if (ordinal.isEmpty && meta.refreshType == RefreshTypeCode.WindowPartition) joinedOwner else Set.empty,
+      equalPayloads = () => viewKeepsEqual(spark, meta, analyzed)
     )
     publish(planner, meta, target, ordinal, profile, lookupInserts = lookupInserts)(replace)
   }

@@ -4,12 +4,12 @@ import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.delta.DeltaLog
 import org.openivm.spark.common.{CdfWatermarkCatalog, MvCatalog, MvMetadata, RefreshPolicy}
 
-/** A same-definition CREATE OR REPLACE, as dbt's --full-refresh issues, recomputes in place a view whose every refresh
-  * could only recompute it, which INCREMENTAL STRICT refuses: one that records no watermark for its source
-  * (cdf_watermark_missing), or whose source was overwritten since it last read it (source_replaced). It restated the
-  * policy and kept such a view, so only DROP and CREATE recovered it under INCREMENTAL STRICT (#419). When that
-  * recompute fails, as a cast under ANSI mode or a CHECK on the view's own table can make it, the statement raises its
-  * error and the view keeps the policy it held, where the switch to AUTO used to stay (#453).
+/** A same-definition CREATE OR REPLACE recomputes in place a view whose every refresh could only recompute it, which
+  * INCREMENTAL STRICT refuses: one that records no watermark for its source (cdf_watermark_missing), or whose source
+  * was overwritten since it last read it (source_replaced). It restated the policy and kept such a view, so only DROP
+  * and CREATE recovered it under INCREMENTAL STRICT (#419). When that recompute fails, as a cast under ANSI mode or a
+  * CHECK on the view's own table can make it, the statement raises its error and the view keeps the policy it held,
+  * where the switch to AUTO used to stay (#453).
   */
 class SameDefinitionRebuildCdfSpec extends SourceHistoryLossScenarios("same-definition-rebuild") {
 

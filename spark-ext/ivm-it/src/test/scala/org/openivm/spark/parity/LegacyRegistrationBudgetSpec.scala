@@ -138,12 +138,15 @@ class LegacyRegistrationBudgetSpec extends IvmParitySpecBase("legacy-registratio
         again shouldBe Some(true)
         againRead shouldBe empty
 
-        // The relation is not the table of a row that names other storage, or that records another Delta table.
+        // A different path is not this registration. Replaced storage still owns the name, but is verified anew.
         val (moved, movedRead) = verified(meta.copy(location = other.location))
         moved shouldBe Some(false)
         movedRead should not be empty
         val replaced = meta.copy(properties = meta.properties + (MvMetadata.TargetDeltaTableIdKey -> "another-table"))
-        intercept[IllegalStateException](verified(replaced)).getMessage should include("mismatched Delta table ID")
+        val (held, checked) = verified(replaced)
+        held shouldBe Some(true)
+        checked should not be empty
+        verified(replaced)._2 shouldBe empty
         // Nor does the row belong to a database that has no relation of its name.
         verified(meta, TableIdentifier("lrb_customer", Some("lrb_other")))._1 shouldBe None
 

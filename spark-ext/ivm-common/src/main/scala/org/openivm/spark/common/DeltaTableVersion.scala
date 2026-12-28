@@ -46,9 +46,15 @@ object DeltaTableVersion {
   def latest(spark: SparkSession, tableNameOrPath: String): Long =
     current(spark, tableNameOrPath).version
 
-  private def current(spark: SparkSession, name: String, known: Option[DeltaLog] = None): Snapshot =
+  private def current(
+      spark: SparkSession,
+      name: String,
+      known: Option[DeltaLog] = None,
+      statement: Boolean = false
+  ): Snapshot =
     OpenIvmMetrics.time(LookupMetric) {
-      known.getOrElse(deltaLogFor(spark, name)).update()
+      val log = known.getOrElse(deltaLogFor(spark, name))
+      if (statement) StatementSnapshots.latest(log) else log.update()
     }
 
   /**
@@ -58,13 +64,17 @@ object DeltaTableVersion {
   def latestOption(spark: SparkSession, tableNameOrPath: String): Option[Long] =
     currentSnapshotOption(spark, tableNameOrPath).map(_.version)
 
+  /** The latest snapshot, or `None` as for [[latestOption]]. With `statement`, the running statement's look at it
+    * (see [[StatementSnapshots.latest]]).
+    */
   private[common] def currentSnapshotOption(
       spark: SparkSession,
       name: String,
-      known: Option[DeltaLog] = None
+      known: Option[DeltaLog] = None,
+      statement: Boolean = false
   ): Option[Snapshot] =
     try {
-      val snapshot = current(spark, name, known)
+      val snapshot = current(spark, name, known, statement)
       if (snapshot.version < 0L) None else Some(snapshot)
     } catch {
       case NonFatal(_) => None

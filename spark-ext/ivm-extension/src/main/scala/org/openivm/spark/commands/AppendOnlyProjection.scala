@@ -39,7 +39,8 @@ import org.openivm.spark.common.{
   StagingChangeBatch,
   StagingDelta,
   StagingDeltaView,
-  StatementRelations
+  StatementRelations,
+  StatementSnapshots
 }
 import org.openivm.spark.compiler.SparkTimeTravelSql
 import org.openivm.spark.parser.SparkParserCompat
@@ -117,7 +118,7 @@ private[commands] object AppendOnlyProjection {
       countedSnapshot: Option[String],
       cut: LogicalPlan => LogicalPlan = identity
   ): Option[DataFrame] = try {
-    val input = InlineCTE(alwaysInline = true)(spark.sql(query).queryExecution.analyzed) match {
+    val input = InlineCTE(alwaysInline = true)(StatementSnapshots.frame(spark, query).queryExecution.analyzed) match {
       case Distinct(child) => child
       case _               => return None
     }
@@ -258,7 +259,7 @@ private[commands] object AppendOnlyProjection {
       aliases: Map[String, String] = Map.empty
   ): Option[DataFrame] = try {
     val parser   = spark.sessionState.sqlParser
-    val analyzed = InlineCTE(alwaysInline = true)(spark.sql(query).queryExecution.analyzed)
+    val analyzed = InlineCTE(alwaysInline = true)(StatementSnapshots.frame(spark, query).queryExecution.analyzed)
     val visible  = analyzed.output.map(_.name)
     val fields   = target.schema.fields.toSeq
     val appends = sources.flatMap { source =>
@@ -325,7 +326,7 @@ private[commands] object AppendOnlyProjection {
   def projectedUnionIsUnchanged(spark: SparkSession, query: String, sources: Seq[String]): Option[Boolean] = {
     val signed =
       try {
-        val analyzed = InlineCTE(alwaysInline = true)(spark.sql(query).queryExecution.analyzed)
+        val analyzed = InlineCTE(alwaysInline = true)(StatementSnapshots.frame(spark, query).queryExecution.analyzed)
         @scala.annotation.tailrec
         def stripWrapper(plan: LogicalPlan): LogicalPlan = plan match {
           case p: Project if p.projectList.forall(rowLocal) => stripWrapper(p.child)
@@ -425,7 +426,7 @@ private[commands] object AppendOnlyProjection {
       replacementRows: => DataFrame
   ): Option[DataFrame] = try {
     val delta    = replacementRows
-    val analyzed = InlineCTE(alwaysInline = true)(spark.sql(query).queryExecution.analyzed)
+    val analyzed = InlineCTE(alwaysInline = true)(StatementSnapshots.frame(spark, query).queryExecution.analyzed)
     val body = analyzed match {
       case Distinct(child) if distinct => child
       case _ if distinct               => return None

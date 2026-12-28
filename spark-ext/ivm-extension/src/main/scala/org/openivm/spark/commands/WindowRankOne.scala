@@ -23,6 +23,7 @@ import org.apache.spark.sql.catalyst.optimizer.InlineCTE
 import org.apache.spark.sql.catalyst.plans.logical.{Filter, LeafNode, LogicalPlan, Project, SubqueryAlias, View, Window}
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
 import org.apache.spark.sql.types._
+import org.openivm.spark.common.StatementSnapshots
 
 import java.util.Locale
 
@@ -53,7 +54,12 @@ private[commands] object WindowRankOne {
   )
 
   def recognize(spark: SparkSession, query: String, hiddenOrder: Boolean = false): Option[Shape] =
-    try recognize(InlineCTE(alwaysInline = true)(spark.sql(query).queryExecution.analyzed), hiddenOrder).map(_._2)
+    try
+      recognize(
+        InlineCTE(alwaysInline = true)(StatementSnapshots.frame(spark, query).queryExecution.analyzed),
+        hiddenOrder
+      )
+        .map(_._2)
     catch { case NonFatal(_) => None }
 
   /** The rank-one shape of the analyzed query `plan`, with `plan` rewritten to keep every tied first row: DENSE_RANK in
@@ -207,7 +213,7 @@ private[commands] object WindowRankOne {
     * the source batches contain only insertions. */
   def deltaWinners(spark: SparkSession, query: String, expected: Shape): Option[DataFrame] =
     try {
-      val plan = InlineCTE(alwaysInline = true)(spark.sql(query).queryExecution.analyzed)
+      val plan = InlineCTE(alwaysInline = true)(StatementSnapshots.frame(spark, query).queryExecution.analyzed)
       if (!expected.stableInput) return None
       recognize(plan).collect { case (window, `expected`) =>
         StreamingDatasetAccess.ofRows(spark, keepTies(plan, window))
@@ -222,7 +228,7 @@ private[commands] object WindowRankOne {
       sources: Seq[String]
   ): Option[DataFrame] =
     try {
-      val plan = InlineCTE(alwaysInline = true)(spark.sql(query).queryExecution.analyzed)
+      val plan = InlineCTE(alwaysInline = true)(StatementSnapshots.frame(spark, query).queryExecution.analyzed)
       if (!expected.stableInput) return None
       val window = recognize(plan).collect { case (node, `expected`) => node }.getOrElse(return None)
       AppendOnlyProjection.stagedInput(spark, window.child, sources, appendOnly = true).map { input =>
@@ -247,7 +253,7 @@ private[commands] object WindowRankOne {
       appended: DataFrame
   ): Either[String, DataFrame] =
     try {
-      val plan = InlineCTE(alwaysInline = true)(spark.sql(query).queryExecution.analyzed)
+      val plan = InlineCTE(alwaysInline = true)(StatementSnapshots.frame(spark, query).queryExecution.analyzed)
       if (!expected.stableInput) return Left("unstable_input")
       val window = recognize(plan, expected.hiddenOrder)
         .collect { case (node, `expected`) => node }

@@ -228,15 +228,20 @@ class RankedGroupDeltaCdfSpec extends IvmParitySpecBase("ranked-group-delta") wi
       recomputed("stream")
       written.get()
     }
+    // The first refresh proves the stored baseline. Measure the next batch against that proven cut.
+    change("INSERT INTO stream_base VALUES (TIMESTAMP'2024-04-01','warm','p0',true,1)")
+    val priorDeltas = steps("stream_view", "ordinal_group_delta")
+    val priorProofs = steps("stream_view", "stored_rows_proof")
     val shuffled = change(
       "INSERT INTO stream_base VALUES (TIMESTAMP'2024-03-31 01:00:00','o1','p3',true,5), (TIMESTAMP'2024-02-01 00:00:00','new','p9',true,5)",
       "DELETE FROM stream_base WHERE who = 'o2' AND at >= TIMESTAMP'2024-02-01 00:00:00'"
     )
     withClue(s"shuffled $shuffled of $owners rows: ")(shuffled should be < owners / 100L)
-    steps("stream_view", "ordinal_group_delta") shouldBe 1
+    steps("stream_view", "stored_rows_proof") shouldBe priorProofs
+    steps("stream_view", "ordinal_group_delta") shouldBe priorDeltas + 1
     // A changed lookup row moves many winners at once.
     change("UPDATE stream_plans SET plan = 7 WHERE name = 'p2'")
-    steps("stream_view", "ordinal_group_delta") shouldBe 2
+    steps("stream_view", "ordinal_group_delta") shouldBe priorDeltas + 2
   }
 
   it("keeps a malformed winner key distinct from the replacement character for text and numeric group keys") {

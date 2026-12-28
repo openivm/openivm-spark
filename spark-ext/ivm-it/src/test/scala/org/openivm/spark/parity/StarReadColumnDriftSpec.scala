@@ -10,8 +10,8 @@ import java.security.MessageDigest
 
 /** dbt's import CTEs read a source through `SELECT *` in a CTE or a subquery and keep a few of its columns (#319).
   * Such a view reads only the columns it keeps, so adding, renaming or dropping another one must leave it incremental
-  * and exact. A column that reaches its output or a whole-row operator, or a change to a column it keeps, must still
-  * refuse.
+  * and exact. A column that reaches its output or a whole-row operator must still refuse, and so must a change to a
+  * column it keeps under INCREMENTAL STRICT; AUTO rebuilds the view from that column's new type.
   */
 abstract class StarReadColumnDriftScenarios extends IvmParitySpecBase("star-read-column-drift") {
   self: IvmParityMode =>
@@ -175,7 +175,7 @@ abstract class StarReadColumnDriftScenarios extends IvmParitySpecBase("star-read
     }
   }
 
-  it("refuses import-CTE views, as recorded now or by an older engine, once a column they keep changes type") {
+  it("rebuilds AUTO import-CTE views and refuses STRICT ones once a column they keep changes type") {
     val src     = source("starcol_type")
     val current = imports("starcol_type", src).take(2)
     val older   = imports("starcol_type_old", src).take(2)
@@ -184,8 +184,15 @@ abstract class StarReadColumnDriftScenarios extends IvmParitySpecBase("star-read
     sql(s"INSERT INTO $src VALUES (4, 'b', 40, 'n4')")
     incremental(current ++ older)
     rebuild(src, s"SELECT id, g, CAST(v AS BIGINT) AS v, note FROM $src")
+    // Recorded now or by an older engine, an AUTO view adopts the new type in one rebuild.
     (current ++ older).foreach { view =>
-      withClue(s"${view.name}: ")(failure(view) should include("INCOMPATIBLE_VIEW_SCHEMA_CHANGE"))
+      withClue(s"${view.name}: ") {
+        if (view.strict) failure(view) should include("INCOMPATIBLE_VIEW_SCHEMA_CHANGE")
+        else {
+          refresh(view) shouldBe "full_refresh_executed"
+          assertMvCorrect(view.name, view.body)
+        }
+      }
     }
   }
 

@@ -54,7 +54,7 @@ class OpenIvmSnapshotArchiveSpec extends AnyFunSpec with Matchers {
         val noise = new Array[Byte](2 * 1024 * 1024)
         new java.util.Random(17L).nextBytes(noise)
         val contents = noise ++ new Array[Byte](noise.length) ++ noise
-        val file     = new File(root, "000001.sst")
+        val file     = new File(root, "000001.log")
         Files.write(file.toPath, contents)
         val reference = new File(root, "default.zip")
         writeZip(reference, file.getName, contents)
@@ -68,6 +68,38 @@ class OpenIvmSnapshotArchiveSpec extends AnyFunSpec with Matchers {
       }
     }
 
+    it("stores table files without compressing them, and every entry stays readable as DEFLATE") {
+      withDirectory { root =>
+        val contents = new Array[Byte](1024 * 1024)
+        val table    = new File(root, "db/rocksdb/000007.sst")
+        val manifest = new File(root, "db/rocksdb/MANIFEST-000005")
+        Seq(table, manifest).foreach { file =>
+          file.getParentFile.mkdirs()
+          Files.write(file.toPath, contents)
+        }
+        val archive = new File(root, "snapshot.zip")
+        OpenIvmSnapshotArchive.pack(root, Seq(table, manifest), archive, _ => ())
+        val zip = new java.util.zip.ZipFile(archive)
+        try {
+          val stored = zip.getEntry("db/rocksdb/000007.sst")
+          val packed = zip.getEntry("db/rocksdb/MANIFEST-000005")
+          Seq(stored, packed).map(_.getMethod) shouldBe Seq(ZipEntry.DEFLATED, ZipEntry.DEFLATED)
+          stored.getCompressedSize should be >= contents.length.toLong
+          packed.getCompressedSize should be < contents.length.toLong / 100
+        } finally zip.close()
+        val input = new java.util.zip.ZipInputStream(new java.io.FileInputStream(archive))
+        try {
+          var entry = input.getNextEntry
+          var names = Vector.empty[String]
+          while (entry != null) {
+            java.util.Arrays.equals(input.readAllBytes(), contents) shouldBe true
+            names :+= entry.getName
+            entry = input.getNextEntry
+          }
+          names shouldBe Vector("db/rocksdb/000007.sst", "db/rocksdb/MANIFEST-000005")
+        } finally input.close()
+      }
+    }
     it("hashes the complete empty archive including its final directory") {
       withDirectory { root =>
         val archive  = new File(root, "empty.zip")
