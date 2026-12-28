@@ -3844,6 +3844,7 @@ object OpenIvmStateSync {
     }
 
   private[openivm] def resetForTesting(): Unit = {
+    OpenIvmSnapshotArchive.setV2LimitsForTesting(None, None)
     backupStates.values().asScala.foreach(_.stop())
     releaseWriterLeases(None)
     destinationLineage.clear()

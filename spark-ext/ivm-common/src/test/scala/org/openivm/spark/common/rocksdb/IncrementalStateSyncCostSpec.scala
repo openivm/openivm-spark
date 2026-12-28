@@ -23,6 +23,24 @@ class IncrementalStateSyncCostSpec extends IncrementalStateSyncFixtures {
       read(spark, restoreInto(spark), "a") shouldBe rows("a", 1)
     }
 
+    it("resets V2 test limits before a sibling SparkSession publishes") {
+      val remote = newDir("reset")
+      val spark  = newSpark(remote, FeatureGate.StateSyncIncrementalEnabledKey -> "false")
+      OpenIvmSnapshotArchive.setV2LimitsForTesting(Some(1L), Some(2))
+      OpenIvmStateSync.resetForTesting()
+
+      val sibling = spark.newSession()
+      OpenIvmSnapshotArchive.v2MaxBytes shouldBe OpenIvmSnapshotArchive.MaxBytes
+      OpenIvmSnapshotArchive.v2MaxEntries shouldBe OpenIvmSnapshotArchive.MaxEntries
+      write(sibling, "a", rows("a", 1))
+      OpenIvmStateSync.backupNow(sibling)
+
+      val commit = new File(new File(control(remote), "commits"), s"${commits(remote).last}.commit")
+      new String(java.nio.file.Files.readAllBytes(commit.toPath), "UTF-8")
+        .startsWith("OPENIVM_STATE_SNAPSHOT_V2\n") shouldBe true
+      read(sibling, restoreInto(sibling), "a") shouldBe rows("a", 1)
+    }
+
     it("publishes an unchanged root without a status call, a read-back or an upload") {
       val remote = newDir("remote")
       val spark  = newSpark(remote)

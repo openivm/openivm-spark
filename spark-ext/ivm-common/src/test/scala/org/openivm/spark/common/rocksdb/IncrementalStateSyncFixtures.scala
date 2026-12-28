@@ -20,7 +20,6 @@ trait IncrementalStateSyncFixtures extends AnyFunSpec with BeforeAndAfterEach wi
 
   override def beforeEach(): Unit = {
     OpenIvmStateSync.resetForTesting()
-    OpenIvmSnapshotArchive.setV2LimitsForTesting(None, None)
     super.beforeEach()
   }
 
@@ -33,7 +32,6 @@ trait IncrementalStateSyncFixtures extends AnyFunSpec with BeforeAndAfterEach wi
     SparkSession.clearActiveSession()
     SparkSession.clearDefaultSession()
     OpenIvmStateSync.resetForTesting()
-    OpenIvmSnapshotArchive.setV2LimitsForTesting(None, None)
     sparks.clear()
     dirs.reverse.foreach(deleteRecursively)
     dirs.clear()
