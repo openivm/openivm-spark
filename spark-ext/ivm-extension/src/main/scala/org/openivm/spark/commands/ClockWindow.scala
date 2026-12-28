@@ -1138,7 +1138,11 @@ private[commands] object ClockWindow extends PredicateHelper {
       signed match {
         case Some(rows) =>
           write(spark, input.meta, rows, input.profile)
-          input.profile.appendStep("clock_window_signed_aggregate", "unchanged_source", 0L)
+          input.profile.appendStep(
+            "clock_window_signed_aggregate",
+            if (input.batches.isEmpty) "unchanged_source" else "changed_source",
+            0L
+          )
         case None => compare
       }
     }

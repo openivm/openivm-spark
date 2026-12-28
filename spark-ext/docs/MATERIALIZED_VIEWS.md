@@ -3009,8 +3009,9 @@ instead subtract the counts of rows that left the clock window and add the count
 entered. The window must directly compare date or timestamp columns with clock bounds. The
 `clock_window_signed_aggregate` profile step identifies this path. It also handles `SUM` of a
 `TINYINT`, `SMALLINT`, or `INT` column when the same result includes its `COUNT(column)` and
-the counts bound every possible partial sum within `BIGINT`. A changed input, a skipping
-policy, or missing proof of the prior target leaves the ordinary clock-window path in charge.
+the counts bound every possible partial sum within `BIGINT`. For a single source with a verified change feed,
+refresh applies its before/after images at the previous clock, then slides the updated source. A change to a joined
+input, a skipping policy, or missing proof of the prior target leaves the ordinary clock-window path in charge.
 
 A region leaves every other stored row as it was, so a wrong one, left by a defect or a write
 OpenIVM did not make, would stay. `CREATE` and each refresh, a whole recompute included, record, in
