@@ -133,7 +133,7 @@ private[commands] object WriteSizing {
   def sliceConf(spark: SparkSession): Map[String, String] =
     if (spark.sessionState.conf.numShufflePartitions <= 1) Map.empty else optimizedWrite(spark)
 
-  def clockOverwriteConf(spark: SparkSession, properties: Map[String, String]): Map[String, String] =
+  def loadConf(spark: SparkSession, properties: Map[String, String]): Map[String, String] =
     if (properties.keys.exists(_.equalsIgnoreCase("delta.autoOptimize.optimizeWrite"))) Map.empty
     else sliceConf(spark)
 

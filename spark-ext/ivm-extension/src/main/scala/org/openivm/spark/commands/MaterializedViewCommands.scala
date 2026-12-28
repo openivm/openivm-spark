@@ -6943,7 +6943,10 @@ case class CreateMaterializedViewCommand(
                         sqlLog.recordExecutedStatement(ddl)
                         writtenDataTableId = deltaIdentityAt(spark, dataLocation).flatMap(_._1)
                       }
-                      val load = spark.sql(loadSql)
+                      // The CREATE's own session: the load's write settings reach no other statement.
+                      val load = MvCommandHelper.withSessionConf(spark, WriteSizing.loadConf(spark, dataTableProps)) {
+                        spark.sql(loadSql)
+                      }
                       sqlLog.recordExecutedStatement(loadSql)
                       sealLoad.foreach { ddl =>
                         spark.sql(ddl)

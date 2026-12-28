@@ -3386,8 +3386,8 @@ shuffle partition, the refresh can enable Delta optimized write for the
 statement. The session's explicit bin size is preserved. This does not set a
 table property or change the caller's session.
 
-When a clock-window refresh overwrites the whole view, it also bins the output
-by bytes with multiple shuffle partitions, unless the target table sets
+The CREATE initial load and a clock-window refresh that overwrites the whole
+view bin output by bytes with multiple shuffle partitions, unless the table sets
 `delta.autoOptimize.optimizeWrite` itself. This changes the file layout, not
 the rows downstream views replay.
 

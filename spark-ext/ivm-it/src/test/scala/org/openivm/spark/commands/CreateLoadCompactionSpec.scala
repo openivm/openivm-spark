@@ -130,13 +130,42 @@ class CreateLoadCompactionSpec extends IvmParitySpecBase("create-load-compaction
       Trigger                                         -> "2"
     )
     MvCommandHelper.withSessionConf(spark, settings) {
-      sql(s"CREATE MATERIALIZED VIEW clock_view REFRESH POLICY INCREMENTAL STRICT AS $query")
+      // The table keeps Delta's own write layout, so the load still has several files.
+      sql(
+        "CREATE MATERIALIZED VIEW clock_view TBLPROPERTIES ('delta.autoOptimize.optimizeWrite' = 'false') " +
+          s"REFRESH POLICY INCREMENTAL STRICT AS $query"
+      )
       val data = s"delta.`${mvDataLocation("clock_view")}`"
       operations(data) should contain("OPTIMIZE")
       val start = mvDataVersion("clock_view")
       refreshMv("clock_view")
       mvDataVersion("clock_view") shouldBe start + 1
       val id = spark.sessionState.sqlParser.parseTableIdentifier("clock_view")
+      MvCatalog.lookup(spark, id).get.properties should contain key ForwardedClock.Property
+    }
+  }
+
+  it("keeps a projected clock's first tick to one version when its load is written by its bytes") {
+    sql("CREATE TABLE sized_clock_inputs USING DELTA AS SELECT id, id % 40 AS k FROM range(0, 100, 1, 4)")
+    val query = """SELECT k, id, current_timestamp() AS placed
+                  |FROM (SELECT *, row_number() OVER (PARTITION BY k ORDER BY id) AS rn FROM sized_clock_inputs) t
+                  |WHERE rn = 1""".stripMargin
+    val settings = Map(
+      "spark.sql.shuffle.partitions"                  -> "4",
+      "spark.sql.files.openCostInBytes"               -> "1",
+      "spark.sql.files.minPartitionNum"               -> "4",
+      "spark.sql.adaptive.coalescePartitions.enabled" -> "false",
+      Trigger                                         -> "2"
+    )
+    MvCommandHelper.withSessionConf(spark, settings) {
+      sql(s"CREATE MATERIALIZED VIEW sized_clock_view REFRESH POLICY INCREMENTAL STRICT AS $query")
+      val data = s"delta.`${mvDataLocation("sized_clock_view")}`"
+      operations(data) should not contain "OPTIMIZE"
+      files(data) shouldBe 1L
+      val start = mvDataVersion("sized_clock_view")
+      refreshMv("sized_clock_view")
+      mvDataVersion("sized_clock_view") shouldBe start + 1
+      val id = spark.sessionState.sqlParser.parseTableIdentifier("sized_clock_view")
       MvCatalog.lookup(spark, id).get.properties should contain key ForwardedClock.Property
     }
   }

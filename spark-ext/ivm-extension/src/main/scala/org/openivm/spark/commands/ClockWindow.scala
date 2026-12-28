@@ -1232,7 +1232,7 @@ private[commands] object ClockWindow extends PredicateHelper {
     val head = DeltaTableVersion.requireSnapshot(spark, meta.location)
     def replace(): Unit = {
       val writer = rows.sparkSession
-      MvCommandHelper.withSessionConf(writer, WriteSizing.clockOverwriteConf(writer, head.metadata.configuration)) {
+      MvCommandHelper.withSessionConf(writer, WriteSizing.loadConf(writer, head.metadata.configuration)) {
         rows.write
           .format("delta")
           .mode("overwrite")
