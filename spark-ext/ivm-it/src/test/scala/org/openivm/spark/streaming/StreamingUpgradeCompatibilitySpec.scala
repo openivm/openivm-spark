@@ -13,9 +13,9 @@ import scala.jdk.CollectionConverters._
 
 /** Streaming tables that an earlier OpenIVM assembly created, with every OpenIVM location named in another lakehouse,
   * resume in this build once those settings are dropped for the derived ones, and again after one more run of that
-  * assembly on a state-sync root both share, as after a rollback. The earlier assembly predates range proofs, so the
-  * operator adopts each stream's last epoch once per upgrade. Opt-in: set `OPENIVM_UPGRADE_ASSEMBLY` to the earlier
-  * assembly built for this Spark line.
+  * assembly on a state-sync root both share, as after a rollback. An earlier assembly may predate range proofs,
+  * requiring one explicit adoption per stream. Opt-in: set `OPENIVM_UPGRADE_ASSEMBLY` to the earlier assembly built
+  * for this Spark line.
   */
 class StreamingUpgradeCompatibilitySpec extends AnyFunSpec with StreamingSqlTestSupport {
   private val earlier = sys.env.get("OPENIVM_UPGRADE_ASSEMBLY").map(new File(_)).filter(_.isFile)
@@ -92,6 +92,34 @@ class StreamingUpgradeCompatibilitySpec extends AnyFunSpec with StreamingSqlTest
 
   private def tableId(root: Path, name: String): String =
     DeltaLog.forTable(spark, tablePath(root, name)).update().metadata.id
+
+  private def checkResumeWithoutAdoption(
+      root: Path,
+      name: String,
+      phase: String,
+      classpath: Seq[String],
+      settings: Map[String, String],
+      statement: String
+  ): Unit = {
+    val log      = DeltaLog.forTable(spark, tablePath(root, name))
+    val snapshot = log.update()
+    val latest = snapshot.setTransactions.iterator
+      .map(_.appId)
+      .flatMap(StreamingSinkProof.latestOwned(log, _, snapshot.version))
+      .toVector
+      .sortBy(_.version)
+      .lastOption
+      .getOrElse(fail(s"$name has no retained writer commit"))
+    val (exit, output) = launch(root, phase, classpath, settings)(statement)
+    withClue(s"$phase: ") {
+      output should not include "incomplete local state"
+      if (latest.tag.nonEmpty) exit shouldBe 0
+      else {
+        exit should not be 0
+        output should include("set spark.openivm.streaming.resume.adoptLegacyCheckpoints=true")
+      }
+    }
+  }
 
   /** Delta log cleanup that removes the writer commit, keeping the writer transaction and every version a reader of
     * the table has yet to read.
@@ -333,11 +361,7 @@ class StreamingUpgradeCompatibilitySpec extends AnyFunSpec with StreamingSqlTest
         refresh("rb_earlier_view")
       )
 
-      // Restore seals what that release left, so a stream refuses only its unproven epoch and names the setting.
-      val (exit, output) = launch(root, "rb-refused", classpath, derived("driver-5"))(parent)
-      exit should not be 0
-      output should include(s"set $adopt=true")
-      output should not include "incomplete local state"
+      checkResumeWithoutAdoption(root, "rb_parent", "rb-check-resume", classpath, derived("driver-5"), parent)
       run(root, "rb-upgraded-again", classpath, derived("driver-6") + (adopt -> "true"))(
         Seq(insert(5), parent, child) ++ views.map(refresh): _*
       )
