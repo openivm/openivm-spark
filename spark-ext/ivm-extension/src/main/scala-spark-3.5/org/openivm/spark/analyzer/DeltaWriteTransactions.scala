@@ -42,9 +42,10 @@ private[spark] object DeltaWriteTransactions {
     TransactionExecutionObserver.withObserver(NoOpTransactionExecutionObserver)(body)
 
   def fenced[A](expected: Snapshot)(body: => A): A = {
+    val previous = TransactionExecutionObserver.threadObserver.get()
     val observer = new Recorder(
-      TransactionExecutionObserver.threadObserver.get(),
-      txn => DeltaTargetFence(txn, expected)
+      previous,
+      txn => DeltaTargetFence(txn, expected, previous)
     )
     TransactionExecutionObserver.withObserver(observer)(body)
   }

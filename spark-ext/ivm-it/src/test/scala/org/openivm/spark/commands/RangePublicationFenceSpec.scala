@@ -8,12 +8,16 @@ import scala.util.Try
 import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.delta.{DeltaLog, OptimisticTransaction, TransactionExecutionObserver}
+import org.openivm.spark.analyzer.DeltaWriteTransactions
 import org.openivm.spark.common.{CdfWatermarkCatalog, MvCatalog}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 class RangePublicationFenceSpec extends IvmParitySpecBase("range-publication-fence") with CdfMode {
   override protected def extraSparkConf: Map[String, String] =
-    Map("spark.sql.files.maxRecordsPerFile" -> "1")
+    Map(
+      "spark.sql.files.maxRecordsPerFile"                     -> "1",
+      "spark.openivm.deltaInputs.skipChangeCommits.databases" -> "rpf_skip"
+    )
 
   private val pool = Executors.newSingleThreadExecutor()
 
@@ -23,10 +27,11 @@ class RangePublicationFenceSpec extends IvmParitySpecBase("range-publication-fen
 
   private def at(day: Int): Instant = Instant.parse(f"2026-03-$day%02dT10:00:00Z")
 
-  private def runCase(prefix: String, dense: Boolean, maintenance: Boolean): Unit = {
+  private def runCase(prefix: String, dense: Boolean, maintenance: Boolean, subscription: Boolean = false): Unit = {
     val segments = s"${prefix}_segments"
-    val entries  = s"${prefix}_entries"
+    val entries  = if (subscription) s"rpf_skip.${prefix}_entries" else s"${prefix}_entries"
     val view     = s"${prefix}_view"
+    if (subscription) sql("CREATE DATABASE IF NOT EXISTS rpf_skip")
     sql(s"CREATE TABLE $segments (k STRING, a INT, b INT) USING DELTA")
     sql(s"CREATE TABLE $entries (k STRING) USING DELTA")
     sql(s"INSERT INTO $segments VALUES ('a',1,3),('b',1,3),('c',2,5)")
@@ -100,14 +105,20 @@ class RangePublicationFenceSpec extends IvmParitySpecBase("range-publication-fen
     val actual   = spark.read.format("delta").load(initial.location)
     assert(actual.exceptAll(expected).count() == 0L && expected.exceptAll(actual).count() == 0L)
     assert(meta.lastVersion == initial.lastVersion && meta.changeWatermarks == initial.changeWatermarks)
-    assert(meta.properties(RangeAggregateState.Property) == initial.properties(RangeAggregateState.Property))
+    assert(meta.properties.get(RangeAggregateState.Property) == initial.properties.get(RangeAggregateState.Property))
     assert(CdfWatermarkCatalog.getAll(spark, view, initial.sourceTables) == cursors)
     if (maintenance) {
       val actions = spark.read.json(log.logPath.toString + f"/${after.version}%020d.json")
       assert(actions.where("remove IS NOT NULL").count() > 0L)
       assert(actions.where("add.dataChange = true OR remove.dataChange = true").count() == 0L)
-    } else sql(s"ALTER MATERIALIZED VIEW $view SET REFRESH POLICY AUTO")
-    EvaluationClock.withFixedClock(at(4)) { refreshMv(view) }
+    }
+    EvaluationClock.withFixedClock(at(4)) {
+      if (!maintenance) {
+        if (subscription) sql(s"ALTER MATERIALIZED VIEW $view RESUME INPUTS FROM CURRENT SNAPSHOT")
+        else sql(s"ALTER MATERIALIZED VIEW $view SET REFRESH POLICY AUTO")
+      }
+      refreshMv(view)
+    }
     assertMvCorrect(view, body.replace("CURRENT_TIMESTAMP()", s"TIMESTAMP '${at(4)}'"))
     assert(meta.lastVersion == log.update().version)
   }
@@ -123,5 +134,49 @@ class RangePublicationFenceSpec extends IvmParitySpecBase("range-publication-fen
   }
   it("fences a range overwrite against OPTIMIZE and recovers") {
     runCase("rpf_om", dense = true, maintenance = true)
+  }
+  it("fences a mixed-input subscription append against a competing blind append") {
+    runCase("rpf_ssa", dense = false, maintenance = false, subscription = true)
+  }
+  it("fences a mixed-input subscription overwrite against a competing blind append") {
+    runCase("rpf_soa", dense = true, maintenance = false, subscription = true)
+  }
+  it("fences a mixed-input subscription append against OPTIMIZE and recovers") {
+    runCase("rpf_ssm", dense = false, maintenance = true, subscription = true)
+  }
+  it("fences a mixed-input subscription overwrite against OPTIMIZE and recovers") {
+    runCase("rpf_som", dense = true, maintenance = true, subscription = true)
+  }
+  it("allows a fenced write to auto-compact its own committed target") {
+    sql("CREATE TABLE rpf_ac (id BIGINT) USING DELTA")
+    sql("INSERT INTO rpf_ac VALUES (1), (2), (3)")
+    val location = spark.sessionState.catalog
+      .getTableMetadata(spark.sessionState.sqlParser.parseTableIdentifier("rpf_ac"))
+      .location
+      .toString
+    val log    = DeltaLog.forTable(spark, new Path(location))
+    val before = log.update()
+    MvCommandHelper.withSessionConf(
+      spark,
+      Map(
+        "spark.databricks.delta.autoCompact.enabled"     -> "true",
+        "spark.databricks.delta.autoCompact.minNumFiles" -> "1",
+        "spark.databricks.delta.autoCompact.maxFileSize" -> "1048576",
+        "spark.sql.files.maxRecordsPerFile"              -> "0"
+      )
+    ) {
+      DeltaWriteTransactions.fenced(before) {
+        spark.sql("SELECT CAST(4 AS BIGINT) AS id").write.format("delta").mode("append").save(location)
+      }
+    }
+    val after = log.update()
+    assert(after.version == before.version + 2L, "the fenced write suppressed its auto-compaction")
+    assert(after.metadata == before.metadata && after.protocol == before.protocol)
+    val actions = spark.read.json(log.logPath.toString + f"/${after.version}%020d.json")
+    assert(actions.where("remove IS NOT NULL").count() > 0L)
+    assert(actions.where("add.dataChange = true OR remove.dataChange = true").count() == 0L)
+    val expected = spark.sql("SELECT CAST(id AS BIGINT) AS id FROM VALUES (1), (2), (3), (4) AS t(id)")
+    val actual   = spark.read.format("delta").load(location)
+    assert(actual.exceptAll(expected).count() == 0L && expected.exceptAll(actual).count() == 0L)
   }
 }

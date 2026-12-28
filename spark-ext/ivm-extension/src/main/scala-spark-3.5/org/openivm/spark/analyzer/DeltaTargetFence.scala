@@ -1,10 +1,21 @@
 package org.openivm.spark.analyzer
 
-import org.apache.spark.sql.delta.{DeltaOperations, IsolationLevel, OptimisticTransaction, Serializable, Snapshot}
+import org.apache.spark.sql.delta.{
+  DeltaOperations,
+  IsolationLevel,
+  OptimisticTransaction,
+  Serializable,
+  Snapshot,
+  TransactionExecutionObserver
+}
 import org.apache.spark.sql.delta.actions.Action
 
 private[spark] object DeltaTargetFence {
-  def apply(txn: OptimisticTransaction, expected: Snapshot): OptimisticTransaction =
+  def apply(
+      txn: OptimisticTransaction,
+      expected: Snapshot,
+      previous: TransactionExecutionObserver
+  ): OptimisticTransaction =
     if (txn.deltaLog.dataPath != expected.deltaLog.dataPath) txn
     else {
       if (txn.snapshot.version != expected.version || txn.snapshot.metadata.id != expected.metadata.id)
@@ -18,6 +29,15 @@ private[spark] object DeltaTargetFence {
             preparedActions: Seq[Action],
             op: DeltaOperations.Operation
         ): IsolationLevel = Serializable
+
+        override protected def runPostCommitHooks(
+            version: Long,
+            postCommitSnapshot: Snapshot,
+            committedActions: Seq[Action]
+        ): Unit =
+          TransactionExecutionObserver.withObserver(previous) {
+            super.runPostCommitHooks(version, postCommitSnapshot, committedActions)
+          }
       }
       fenced.readWholeTable()
       fenced
