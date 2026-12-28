@@ -13655,7 +13655,7 @@ case class RefreshMaterializedViewCommand(
         if (netted eq rows) rows
         else {
           stagedImages += netted
-          netted.persist(org.apache.spark.storage.StorageLevel.MEMORY_AND_DISK)
+          NetProjection.cacheWithAdaptivePartitioning(netted)
         }
       }
 
