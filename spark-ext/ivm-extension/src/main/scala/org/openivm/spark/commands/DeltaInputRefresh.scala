@@ -19,7 +19,7 @@ import org.apache.spark.sql.delta.actions.{
   SetTransaction
 }
 import org.apache.spark.sql.types.{DataType, StructType}
-import org.openivm.spark.analyzer.SourceChangeLedger
+import org.openivm.spark.analyzer.{DeltaWriteTransactions, SourceChangeLedger}
 import org.openivm.spark.common._
 
 import scala.jdk.CollectionConverters._
@@ -1606,7 +1606,7 @@ private[commands] object DeltaInputRefresh {
             // none, and the next refresh publishes the write from it (see `committedIntent`).
             RefreshCommitEvidence.withIntent(spark, intent) {
               withTransaction(spark, txn) {
-                update.write()
+                DeltaWriteTransactions.fenced(ready)(update.write())
               }
             }
           }

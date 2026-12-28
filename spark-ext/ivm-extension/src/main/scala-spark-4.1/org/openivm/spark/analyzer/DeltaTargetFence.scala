@@ -1,0 +1,42 @@
+package org.openivm.spark.analyzer
+
+import org.apache.spark.sql.delta.{
+  CommittedTransaction,
+  DeltaOperations,
+  IsolationLevel,
+  OptimisticTransaction,
+  Serializable,
+  Snapshot,
+  TransactionExecutionObserver
+}
+import org.apache.spark.sql.delta.actions.Action
+
+private[spark] object DeltaTargetFence {
+  def apply(
+      txn: OptimisticTransaction,
+      expected: Snapshot,
+      previous: TransactionExecutionObserver
+  ): OptimisticTransaction =
+    if (txn.deltaLog.dataPath != expected.deltaLog.dataPath) txn
+    else {
+      if (txn.snapshot.version != expected.version || txn.snapshot.metadata.id != expected.metadata.id)
+        throw new IllegalStateException(
+          s"MV target changed before its write transaction: expected ${expected.metadata.id}@${expected.version}, " +
+            s"found ${txn.snapshot.metadata.id}@${txn.snapshot.version}"
+        )
+      val fenced = new OptimisticTransaction(txn.deltaLog, txn.catalogTable, txn.snapshot) {
+        // WriteSerializable ignores blind appends. This changes only this transaction, not table metadata.
+        override protected def getIsolationLevelToUse(
+            preparedActions: Seq[Action],
+            op: DeltaOperations.Operation
+        ): IsolationLevel = Serializable
+
+        override protected def runPostCommitHooks(committedTransaction: CommittedTransaction): Unit =
+          TransactionExecutionObserver.withObserver(previous) {
+            super.runPostCommitHooks(committedTransaction)
+          }
+      }
+      fenced.readWholeTable()
+      fenced
+    }
+}

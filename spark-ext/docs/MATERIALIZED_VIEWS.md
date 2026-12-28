@@ -3114,6 +3114,24 @@ A moved uniform clock column, or an output type the exact diff cannot group,
 keeps the existing whole-result writer. Physically stored ages and moving-spine
 prefix totals still require their existing recomputation.
 
+Range publication, including its whole-result writer, skip-listed Delta input
+subscriptions, and writes using the projection target proof register a
+whole-target read in the actual Delta write transaction. That transaction uses
+Serializable conflict detection without
+changing the table's persisted isolation setting. A competing append or file
+removal (including an OPTIMIZE rewrite with `dataChange=false`) prevents the
+stale write from committing. Range retries keep the same verified target cut;
+they do not silently accept a newer target. Refusal leaves the competing write
+intact and does not advance the view catalog or input cursors. A later refresh
+rechecks the normal target-recovery policy. Successful writes restore the previous
+transaction observer while running post-commit hooks, so their own automatic
+compaction is not mistaken for a concurrent precommit writer.
+Between projection statements, maintenance can advance the verified snapshot
+only after the interval proof succeeds. During a statement, a newer snapshot
+requires proof of that statement's own marked write plus any maintenance, on the
+same table identity. The first statement keeps the original target cut; unproven
+intervening data writes prevent the next target write from starting.
+
 A projection over `UNION ALL` branches of one upstream view replaces the rows of
 the keys its input's changes reach. When the changes remove every file the input
 held, each in a commit whose change feed lists all of their rows, as after such an

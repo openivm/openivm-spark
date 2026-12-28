@@ -140,6 +140,31 @@ class RowTrackingNativeProjectionSpec extends RowTrackingProjectionCdfSpec(false
     assertMvCorrect("rtp_split_mv", "SELECT * FROM VALUES (1,'a'),(2,'c') AS expected(id,tag)")
   }
 
+  it("refuses a foreign write between split projection statements after compaction") {
+    sql("CREATE TABLE rtp_split_foreign (id INT, tag STRING) USING DELTA")
+    sql("INSERT INTO rtp_split_foreign VALUES (1,'a'),(2,'b')")
+    sql(
+      "CREATE MATERIALIZED VIEW rtp_split_foreign_mv TBLPROPERTIES ('delta.enableRowTracking'='true') REFRESH POLICY INCREMENTAL STRICT AS SELECT id,tag FROM rtp_split_foreign"
+    )
+    val id     = spark.sessionState.sqlParser.parseTableIdentifier("rtp_split_foreign_mv")
+    val meta   = MvCatalog.lookup(spark, id).get
+    val target = new MvStateLag.ProjectionTarget(spark, id, meta)
+    val table  = s"delta.`${meta.location}`"
+    target.write {
+      sql(s"MERGE INTO $table t USING (SELECT 2 AS id) s ON t.id=s.id WHEN MATCHED THEN DELETE").collect(); ()
+    }
+    compact("rtp_split_foreign_mv")
+    spark.newSession().sql(s"INSERT INTO $table VALUES (9,'foreign')").collect()
+    val before = mvDataVersion("rtp_split_foreign_mv")
+    intercept[IllegalStateException] {
+      target.write {
+        sql(s"INSERT INTO $table VALUES (2,'c')").collect(); ()
+      }
+    }
+    mvDataVersion("rtp_split_foreign_mv") shouldBe before
+    assertMvCorrect("rtp_split_foreign_mv", "SELECT * FROM VALUES (1,'a'),(9,'foreign') AS expected(id,tag)")
+  }
+
   it("publishes a new match from a row-tracked joined projection") {
     sql("CREATE TABLE rtp_fact (id INT, k INT) USING DELTA")
     sql("CREATE TABLE rtp_dim (k INT, tag STRING) USING DELTA")
