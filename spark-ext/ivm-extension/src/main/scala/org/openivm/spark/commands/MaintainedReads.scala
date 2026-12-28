@@ -324,6 +324,45 @@ private[commands] object MaintainedReads extends Logging {
       Detection(distinct.values.toVector, identities(keptReads.map(_._2)), keptReads.map(_._1).toSet, covered)
     }
 
+  /** A scalar COUNT of one column of a positional UNION ALL is the sum of the branches' counts, including when
+    * every branch is empty. Each branch keeps its own ordinary single-source generation at its own pinned version;
+    * only their one-row results are combined. Never apply this to a distinct union or count.
+    */
+  def splitUnionCounts(
+      plan: LogicalPlan,
+      sourceOf: LogicalPlan => Option[String],
+      candidates: java.util.Set[LogicalPlan]
+  ): LogicalPlan = {
+    def union(p: LogicalPlan): Option[Union] = p match {
+      case s: SubqueryAlias                            => union(s.child)
+      case u: Union if !u.byName && !u.allowMissingCol => Some(u)
+      case _                                           => None
+    }
+    plan.transformDownWithSubqueries {
+      case a: Aggregate if a.groupingExpressions.isEmpty =>
+        (a.aggregateExpressions, union(a.child)) match {
+          case (Seq(alias @ Alias(ae: AggregateExpression, _)), Some(u)) if supported(ae) =>
+            ae.aggregateFunction match {
+              case Count(Seq(column: Attribute)) =>
+                val index = u.output.indexWhere(_.exprId == column.exprId)
+                val reads = u.children.flatMap(chain(_, sourceOf, candidates))
+                if (index < 0 || reads.map(_._1).distinct.size != u.children.size) a
+                else {
+                  val partials = u.children.map { branch =>
+                    val count = Count(Seq(branch.output(index))).toAggregateExpression()
+                    Aggregate(Nil, Seq(Alias(count, "partial_count")()), branch)
+                  }
+                  val counts = u.withNewChildren(partials)
+                  val total  = Coalesce(Seq(Sum(counts.output.head).toAggregateExpression(), Literal(0L)))
+                  Aggregate(Nil, Seq(alias.withNewChildren(Seq(total)).asInstanceOf[Alias]), counts)
+                }
+              case _ => a
+            }
+          case _ => a
+        }
+    }
+  }
+
   /** Marks an Expand that [[splitDistinct]] built, which a summary reads through as it reads through a projection. */
   private val Split = TreeNodeTag[Unit]("openivm.maintainedRead.distinctSplit")
 
