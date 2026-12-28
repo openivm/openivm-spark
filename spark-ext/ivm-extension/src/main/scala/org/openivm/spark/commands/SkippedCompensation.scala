@@ -160,8 +160,8 @@ private[commands] object SkippedCompensation {
     new OpenIvmInputRebaselineRequiredException(
       view,
       s"The skipped-change compensation of materialized view $view at ${generation.path} $detail, so the view " +
-        s"cannot tell which rows its skipping input accepted. ${OpenIvmInputRebaselineRequiredException.remedy(view)} " +
-        "re-cuts its inputs at their current snapshots. No source cursor or target rows were advanced."
+        s"cannot tell which rows its skipping input accepted. Restore the missing history or " +
+        s"${OpenIvmInputRebaselineRequiredException.remedy(view)}. No source cursor or target rows were advanced."
     )
 
   // A commit after the generation's own that only rewrites its files, as OPTIMIZE does, keeps its rows.

@@ -1,6 +1,8 @@
 package org.apache.spark.sql.execution.joins
 
+import org.apache.spark.SparkEnv
 import org.apache.spark.broadcast.Broadcast
+import org.apache.spark.internal.config.MAX_RESULT_SIZE
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{Attribute, BindReferences, Expression, UnsafeProjection, UnsafeRow}
@@ -26,16 +28,19 @@ case class BudgetedHashJoinExec(
   override def output: Seq[Attribute] = shuffled.output
   override lazy val metrics: Map[String, SQLMetric] = Map(
     "numOutputRows" -> SQLMetrics.createMetric(sparkContext, "number of output rows"),
-    "dataSize" -> SQLMetrics.createSizeMetric(sparkContext, "built relation bytes broadcast"),
-    "fallback" -> SQLMetrics.createMetric(sparkContext, "shuffle fallbacks")
+    "dataSize"      -> SQLMetrics.createSizeMetric(sparkContext, "built relation bytes broadcast"),
+    "fallback"      -> SQLMetrics.createMetric(sparkContext, "shuffle fallbacks")
   )
 
   override protected def doExecute(): RDD[InternalRow] = {
     val outputRows = longMetric("numOutputRows")
-    executeJoin().mapPartitions(_.map { row =>
-      outputRows += 1L
-      row
-    }, preservesPartitioning = true)
+    executeJoin().mapPartitions(
+      _.map { row =>
+        outputRows += 1L
+        row
+      },
+      preservesPartitioning = true
+    )
   }
 
   private def executeJoin(): RDD[InternalRow] = {
@@ -53,31 +58,40 @@ case class BudgetedHashJoinExec(
     }
     if (budget <= 0L) return fallback()
 
-    // A compressed scan can expand far beyond its estimate in a single partition. Bound each partition's reply
-    // before it crosses the executor/driver boundary, and stop reading partitions as soon as the budget is spent.
-    val attrs = plan.output
-    val batches = buildRows.mapPartitions { it =>
-      val project = UnsafeProjection.create(attrs, attrs)
-      val rows    = Array.newBuilder[UnsafeRow]
-      var bytes   = 0L
-      while (it.hasNext && bytes <= budget) {
-        val row = project(it.next())
-        bytes += math.max(16L, row.getSizeInBytes.toLong)
-        if (bytes <= budget) rows += row.copy()
+    // A compressed scan can expand far beyond its estimate in a single partition. Bound each task's reply before it
+    // crosses the executor/driver boundary. One job reads every partition: a job for each costs more than the join
+    // when the rows are spread over hundreds of nearly empty ones. The replies together stay within half the result
+    // size the driver accepts.
+    val attrs     = plan.output
+    val maxResult = sparkContext.conf.get(MAX_RESULT_SIZE)
+    val replies   = if (maxResult > 0L) (maxResult / 2 / budget).max(1L) else Long.MaxValue
+    val tasks     = replies.min(sparkContext.defaultParallelism.max(1).toLong).toInt
+    val batches = buildRows
+      .coalesce(tasks)
+      .mapPartitions { it =>
+        val project = UnsafeProjection.create(attrs, attrs)
+        val rows    = Array.newBuilder[UnsafeRow]
+        var bytes   = 0L
+        while (it.hasNext && bytes <= budget) {
+          val row = project(it.next())
+          bytes += math.max(16L, row.getSizeInBytes.toLong)
+          if (bytes <= budget) rows += row.copy()
+        }
+        Iterator.single((bytes, if (bytes <= budget) rows.result() else Array.empty[UnsafeRow]))
       }
-      Iterator.single((bytes, if (bytes <= budget) rows.result() else Array.empty[UnsafeRow]))
-    }.toLocalIterator
-    var bytes = 0L
-    val rows  = Array.newBuilder[InternalRow]
-    while (batches.hasNext) {
-      val (n, batch) = batches.next()
-      if (n > budget - bytes) return fallback()
-      bytes += n
-      rows ++= batch
-    }
+      .collect()
+    val bytes = batches.map(_._1).sum
+    if (bytes > budget) return fallback()
+    val rows = Array.newBuilder[InternalRow]
+    batches.foreach { case (_, batch) => rows ++= batch }
     val bound = BindReferences.bindReferences(HashJoin.rewriteKeyExpr(keys), attrs)
     val table = HashedRelationBroadcastMode(bound).transform(rows.result())
-    val size  = table.estimatedSize
+    // A table on text or composite keys reports whole memory pages, up to 64 MiB for a single row. The unused rest of
+    // its last page isn't shipped, so it doesn't count.
+    val size = table match {
+      case paged: UnsafeHashedRelation => bytes.max(paged.estimatedSize - SparkEnv.get.memoryManager.pageSizeBytes)
+      case other                       => other.estimatedSize
+    }
     if (size > budget) {
       table.close()
       fallback()

@@ -3089,6 +3089,14 @@ private[commands] object MvCommandHelper {
     case _                        => None
   }
 
+  private val AffectedKeysCache = "(?is)\\s*CACHE\\s+TABLE\\s+`?(openivm_(?:affected|new)_[^`]+)`?\\s*".r
+
+  /** The view of a window's changed keys, or of the rows recomputed for them, that `sql` caches. */
+  def affectedKeysCache(sql: String): Option[String] = sql match {
+    case AffectedKeysCache(view) => Some(view.trim)
+    case _                       => None
+  }
+
   def createCatalogRegistrationSql(dataIdent: TableIdentifier, location: String): String =
     s"CREATE TABLE IF NOT EXISTS ${sqlIdent(dataIdent)} USING DELTA " +
       s"LOCATION '${location.replace("'", "\\'")}'"
@@ -7749,16 +7757,15 @@ case class AlterMaterializedViewSetRefreshPolicyCommand(
 /** ALTER MATERIALIZED VIEW ... RESUME INPUTS FROM CURRENT SNAPSHOT refreshes the view to its Delta inputs' current
   * snapshots under any refresh policy, which it keeps (#518). It refreshes as REFRESH does where that refresh can. Where
   * that refresh refuses because history it reads or its view's own table history is gone or unproven, it rebuilds the
-  * view once from those snapshots instead, and each input that skips change commits keeps the rows it accepted: its
-  * snapshot, compensated for the commits it skipped whose files remain. Unlike the resumption a CREATE IF NOT EXISTS
-  * runs, it also goes past what no re-cut keeps exactly, as [[DeltaInputs]] reports in the re-cut entry.
+  * view once from those snapshots instead, preserving each skip-listed input's accepted rows only when they can be
+  * proven exactly. It refuses before writing if the missing history prevents that proof.
   */
 case class ResumeMaterializedViewInputsCommand(name: TableIdentifier, statementHash: String = "")
     extends LeafRunnableCommand {
   override def run(spark: SparkSession): Seq[Row] =
     ResumeMaterializedViewInputsCommand.resuming(
       spark,
-      RefreshMaterializedViewCommand(name, statementHash = statementHash, lossyResume = true)
+      RefreshMaterializedViewCommand(name, statementHash = statementHash, explicitResume = true)
     )
 }
 
@@ -7778,10 +7785,11 @@ object ResumeMaterializedViewInputsCommand {
     */
   private[commands] def rebaselines(failure: Throwable): Boolean =
     Iterator.iterate(failure)(_.getCause).takeWhile(_ != null).take(32).exists {
-      case _: OpenIvmInputRebaselineRequiredException       => true
-      case _: DeltaInputs.MissingDeltaInputHistoryException => true
-      case unproven: DeltaInputRefresh.UnprovenTarget       => unproven.reason == DeltaInputRefresh.StateLag
-      case _                                                => false
+      case missing if CdfChangeAvailability.isChangeDataUnavailable(missing) => true
+      case _: OpenIvmInputRebaselineRequiredException                        => true
+      case _: DeltaInputs.MissingDeltaInputHistoryException                  => true
+      case unproven: DeltaInputRefresh.UnprovenTarget => unproven.reason == DeltaInputRefresh.StateLag
+      case _                                          => false
     }
 }
 
@@ -7800,8 +7808,8 @@ case class RefreshMaterializedViewCommand(
     rebaselined: Map[String, String] = Map.empty,
     // RESUME INPUTS FROM CURRENT SNAPSHOT: rebuild the view from its Delta inputs' current snapshots under any policy.
     resumeInputs: Boolean = false,
-    // Whether that rebuild may go past what no re-cut keeps exactly, as only the ALTER statement does.
-    lossyResume: Boolean = false
+    // ALTER tries an ordinary refresh before its rebuild. Both attempts require retained input history.
+    explicitResume: Boolean = false
 ) extends LeafRunnableCommand {
 
   require(expectedTableId.isEmpty || expectedQueryHash.isDefined, "A table ID pin requires an expected query hash")
@@ -7840,7 +7848,7 @@ case class RefreshMaterializedViewCommand(
     // After a CREATE IF NOT EXISTS that restated the view while refreshes of it were stopped, this refresh publishes,
     // or restores and replays, them where it can, and resumes the view's inputs only where it refuses (#518).
     val resumable =
-      if (resumeInputs || lossyResume || full || reconciled.nonEmpty || policyChange.nonEmpty) None
+      if (resumeInputs || explicitResume || full || reconciled.nonEmpty || policyChange.nonEmpty) None
       else if (sourceVersionAdvance.nonEmpty) None
       else DeltaInputRefresh.resumable(spark, name)
     try StatementSnapshots(LogInputs.scoped(statement(spark)))
@@ -9699,6 +9707,8 @@ case class RefreshMaterializedViewCommand(
             "SNAPSHOT has no input to re-cut. No source cursor or target rows were advanced."
         )
       if (meta.properties.contains(DeltaSourcePolicy.Property)) {
+        if (explicitResume || resumeInputs)
+          DeltaInputs.requireHistory(sqlIdent(name), meta.properties(DeltaSourcePolicy.Property))
         require(
           !forcedFull && clocked && !initializingPolicy && refreshResolvedPins.isEmpty,
           "Delta subscription has no incremental baseline"
@@ -9718,8 +9728,7 @@ case class RefreshMaterializedViewCommand(
               recordFingerprint,
               staging,
               subscriptionDrift,
-              resumeInputs,
-              lossyResume
+              resumeInputs
             )
           catch {
             case refused: DeltaInputRefresh.UnprovenTarget =>
@@ -13647,7 +13656,7 @@ case class RefreshMaterializedViewCommand(
         if (netted eq rows) rows
         else {
           stagedImages += netted
-          netted.persist(org.apache.spark.storage.StorageLevel.MEMORY_AND_DISK)
+          NetProjection.cacheWithAdaptivePartitioning(netted)
         }
       }
 
@@ -15801,6 +15810,12 @@ case class RefreshMaterializedViewCommand(
                             if (SparkRefreshRewriter.isMergeStatement(sql) && writesTarget(sql))
                               smallTargetWriteConf(spark, meta.location, "merge")
                             else Map.empty[String, String]
+                          // The changed keys and their rows are few. Cached with one block per shuffle
+                          // partition, every later read of them would run a task per block. The statement
+                          // fills the entry registered here.
+                          MvCommandHelper
+                            .affectedKeysCache(sql)
+                            .foreach(view => NetProjection.cacheWithAdaptivePartitioning(spark.table(quoteCol(view))))
                           def execute() =
                             withSessionConf(spark, targetMerge) {
                               ClusteredReplaceAll
@@ -20427,7 +20442,7 @@ case class RefreshMaterializedViewCommand(
                   s"SELECT DISTINCT $keyExpression AS openivm_nterm_key FROM $deltaView " +
                     s"WHERE $quotedColumn IS NOT NULL LIMIT ${RegularNtermMaxLiteralKeys + 1}"
                 )
-                keys.persist()
+                NetProjection.cacheWithAdaptivePartitioning(keys)
                 try
                   // A floating-point IN list would be pushed into the scan, where Parquet
                   // dictionaries separate -0.0 from 0.0. Leave those joins unpruned.
@@ -21066,7 +21081,7 @@ case class RefreshMaterializedViewCommand(
          |) __openivm_window_replace_keys
          |LIMIT ${WindowReplaceMaxLiteralKeys + 1}""".stripMargin
     val df = spark.sql(probeSql)
-    df.persist()
+    NetProjection.cacheWithAdaptivePartitioning(df)
     try collectWindowReplaceKeySet(df, parsed.targetCol)
     finally df.unpersist()
   }
