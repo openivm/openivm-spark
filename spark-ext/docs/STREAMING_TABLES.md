@@ -424,6 +424,8 @@ with their file counts and bytes, in the archive's
 `_openivm-archive-pruned-v1.json`. Archives that an earlier build kept whole are
 pruned at the table's next DROP or rebuild. The live checkpoint is never
 touched, and a pass that fails leaves what remains for the next one.
+An interrupted DROP retries pruning after verifying its existing archive,
+before retiring the DROP receipt; it does not need another checkpoint move.
 Before stopping writers, it checks the normalized archive root against the
 root table and every streaming and materialized target in the cascade. Keep
 the archive and managed data directories disjoint and on the same filesystem

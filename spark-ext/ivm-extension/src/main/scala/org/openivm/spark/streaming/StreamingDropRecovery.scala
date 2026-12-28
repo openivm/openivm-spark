@@ -997,6 +997,7 @@ private[streaming] object StreamingDropRecovery {
           path
         }
         verifyArchive(spark, drop, location)
+        pruneArchives(spark, target, location)
         location
     }
     val handoff = if (drop.reset.nonEmpty || drop.rebuildArchive.nonEmpty || drop.legacyReset.nonEmpty) {
