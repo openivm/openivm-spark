@@ -158,7 +158,7 @@ private[commands] object ClockedCdf {
               if (WindowPartitionKeys.comparableResult(fresh.schema, keys))
                 owners(WindowActiveKeys.changedKeys(fresh, prior, keys))
               else owners(fresh).unionByName(owners(prior)).distinct()
-            replaceKeys(changed, _ => fresh, clock)(UnionRepairKeys.restrict(fresh, changed))
+            replaceKeys(changed, _ => fresh, clock)(keys => UnionRepairKeys.restrict(fresh, keys))
           }
       )
     }
@@ -171,14 +171,17 @@ private[commands] object ClockedCdf {
         clock: Option[(String, Long)] = None,
         keepDistinct: Boolean = false,
         alternatives: Seq[DataFrame] = Nil
-    )(joined: => DataFrame): Unit = {
+    )(joined: DataFrame => DataFrame): Unit = {
       lazy val exact = keys
       val slices     = if (alternatives.nonEmpty) alternatives else Seq(exact)
       if (!writeSlice(KeySlice(slices, selected, clock, keepDistinct))) {
-        exact.persist()
+        // Plan before persisting: CacheManager disables AQE (3.5) or its final-stage coalescing (4.1)
+        // when cached output partitioning is fixed. Even opting in leaves the final stage fixed on 3.5.
+        // This refresh-owned cache stores the already planned RDD and never changes the caller's cache policy.
+        val staged = StreamingDatasetAccess.fromInternalRows(spark, exact.queryExecution.toRdd, exact.schema).persist()
         try {
-          if (clock.nonEmpty || !exact.isEmpty) WindowActiveKeys.replaceKeys(target, exact, joined, clock)
-        } finally exact.unpersist()
+          if (clock.nonEmpty || !staged.isEmpty) WindowActiveKeys.replaceKeys(target, staged, joined(staged), clock)
+        } finally staged.unpersist()
       }
     }
 

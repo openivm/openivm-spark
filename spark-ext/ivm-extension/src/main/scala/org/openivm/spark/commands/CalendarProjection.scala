@@ -127,7 +127,7 @@ private[commands] object CalendarProjection {
             val key          = slice.get
             val affected     = signed.select(signed.col(DistinctPresence.quote(key)).as(key)).distinct()
             lazy val current = input.pinned.initialRows(input.spark, frozen)
-            input.replaceKeys(affected, _ => current)(UnionRepairKeys.restrict(current, affected))
+            input.replaceKeys(affected, _ => current)(keys => UnionRepairKeys.restrict(current, keys))
           }
         )
       else
