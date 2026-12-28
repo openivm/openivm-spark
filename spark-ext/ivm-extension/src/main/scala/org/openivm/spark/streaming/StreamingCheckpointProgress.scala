@@ -175,13 +175,13 @@ private[streaming] object StreamingCheckpointProgress {
     if (latest.isEmpty) {
       if (committed.nonEmpty || !pristine || manager.exists(idleSources(root)))
         refuse("missing checkpoint offsets for an existing stream")
-      // Spark ignores failed atomic writes in getLatest, but 4.1 rejects even an empty temp on first start.
+      // The rename publishes the offset. Even a partially written temp is unpublished, but 4.1 rejects it on restart.
       if (resume.nonEmpty && writer.nonEmpty && manager.exists(offsetPath)) {
         val files                      = manager.list(offsetPath)
         val state                      = new Path(root, "state")
         def empty(path: Path): Boolean = !manager.exists(path) || manager.list(path).isEmpty
         val abandoned = files.nonEmpty && files.forall { file =>
-          file.isFile && file.getLen == 0L && FirstOffsetTemp.pattern.matcher(file.getPath.getName).matches()
+          file.isFile && FirstOffsetTemp.pattern.matcher(file.getPath.getName).matches()
         }
         if (abandoned && empty(commitPath) && empty(state)) {
           val fs = offsetPath.getFileSystem(conf)
