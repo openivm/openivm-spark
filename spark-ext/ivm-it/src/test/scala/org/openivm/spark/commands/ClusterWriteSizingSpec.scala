@@ -97,25 +97,33 @@ class ClusterWriteSizingSpec extends IvmParitySpecBase("cluster-write-sizing") w
     } finally spark.conf.unset(FeatureGate.DeltaInputsSkipChangeCommitsDatabasesKey)
   }
 
-  it("bounds the changed winners of a ranked slice without shuffle coalescing") {
-    val table = "cws_ranked_src"
-    val view  = "cws_ranked"
-    val key   = "spark.sql.adaptive.coalescePartitions.enabled"
-    val prior = spark.conf.get(key)
-    spark.conf.set(key, "false")
-    try {
-      sql(s"CREATE TABLE $table (k STRING, ts BIGINT, status STRING, v BIGINT) USING DELTA")
-      sql(
-        s"INSERT INTO $table SELECT concat('r', CAST(id % 400 AS STRING)), id, " +
-          "CASE WHEN id % 5 = 0 THEN 'void' WHEN id % 2 = 0 THEN 'ok' ELSE 'retry' END, id % 13 FROM range(0, 4000)"
-      ).collect()
-      val query = s"SELECT k, ts, status, v FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY k ORDER BY ts DESC, " +
-        s"CASE WHEN status = 'ok' THEN 0 ELSE 1 END, v, struct(*)) AS rn FROM $table WHERE status <> 'void') WHERE rn = 1"
-      sql(s"CREATE MATERIALIZED VIEW $view REFRESH POLICY INCREMENTAL STRICT AS $query").collect()
-      assertMvCorrect(view, query)
-      sql(s"INSERT INTO $table SELECT concat('r', CAST(id AS STRING)), 100000 + id, 'ok', id % 7 FROM range(0, 240)")
-        .collect()
-      refreshFiles(view, query) should (be >= 1 and be <= 2)
-    } finally spark.conf.set(key, prior)
+  Seq(false, true).foreach { mutablePartitioning =>
+    it(s"bounds ranked winners without shuffle coalescing (mutable cached partitioning: $mutablePartitioning)") {
+      val table  = s"cws_ranked_src_$mutablePartitioning"
+      val view   = s"cws_ranked_$mutablePartitioning"
+      val cached = "spark.sql.optimizer.canChangeCachedPlanOutputPartitioning"
+      val saved  = spark.conf.get(cached)
+      spark.conf.set(cached, mutablePartitioning.toString)
+      val key   = "spark.sql.adaptive.coalescePartitions.enabled"
+      val prior = spark.conf.get(key)
+      spark.conf.set(key, "false")
+      try {
+        sql(s"CREATE TABLE $table (k STRING, ts BIGINT, status STRING, v BIGINT) USING DELTA")
+        sql(
+          s"INSERT INTO $table SELECT concat('r', CAST(id % 400 AS STRING)), id, " +
+            "CASE WHEN id % 5 = 0 THEN 'void' WHEN id % 2 = 0 THEN 'ok' ELSE 'retry' END, id % 13 FROM range(0, 4000)"
+        ).collect()
+        val query = s"SELECT k, ts, status, v FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY k ORDER BY ts DESC, " +
+          s"CASE WHEN status = 'ok' THEN 0 ELSE 1 END, v, struct(*)) AS rn FROM $table WHERE status <> 'void') WHERE rn = 1"
+        sql(s"CREATE MATERIALIZED VIEW $view REFRESH POLICY INCREMENTAL STRICT AS $query").collect()
+        assertMvCorrect(view, query)
+        sql(s"INSERT INTO $table SELECT concat('r', CAST(id AS STRING)), 100000 + id, 'ok', id % 7 FROM range(0, 240)")
+          .collect()
+        refreshFiles(view, query) should (be >= 1 and be <= 2)
+      } finally {
+        spark.conf.set(key, prior)
+        spark.conf.set(cached, saved)
+      }
+    }
   }
 }
