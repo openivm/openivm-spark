@@ -1143,7 +1143,8 @@ private[commands] object DeltaInputRefresh {
       } else None
     // A subscription's committed logical rows include retained deletes. Replaying the
     // physical source versions instead would report those accepted rows as corruption.
-    val proveGroups = program.proveGroups && !exactText && program.proofQuery.isEmpty
+    // Current source snapshots do not represent rows a skip-listed subscription accepted.
+    val proveGroups = program.proveGroups && !exactText && program.proofQuery.isEmpty && !skipping
     if (
       proveGroups && !replaced && !recovering && !unprovenTarget && !priorWindow.known &&
       (pinned.versions != positions || EvaluationClock.dependsOn(query))
@@ -1294,18 +1295,23 @@ private[commands] object DeltaInputRefresh {
           )
         if (meta.refreshPolicy != RefreshPolicy.Auto && !resume) {
           val refusal =
-            DeltaInputs.rebuildRefusal(
-              spark,
-              meta,
-              snapshot,
-              query,
-              pinned,
-              program,
-              winner,
-              checkWinner,
-              legacyExact,
-              superseded
-            )
+            if (skipping)
+              Some(
+                "an input uses skipChangeCommits=true, so its accepted rows cannot be reproduced from current snapshots"
+              )
+            else
+              DeltaInputs.rebuildRefusal(
+                spark,
+                meta,
+                snapshot,
+                query,
+                pinned,
+                program,
+                winner,
+                checkWinner,
+                legacyExact,
+                superseded
+              )
           // The re-baseline keeps the rows its skipping inputs accepted and the view's policy, whether or not AUTO could
           // rebuild it.
           if (ownStopped) throw stoppedRefresh(view, meta, base, s"$StateLag ($detail)", refusal)
@@ -1324,6 +1330,13 @@ private[commands] object DeltaInputRefresh {
               "No source cursor or target rows were advanced."
           )
         }
+        if (meta.refreshPolicy == RefreshPolicy.Auto && !resume && skipping)
+          throw new UnprovenTarget(
+            StateLag,
+            s"AUTO cannot rebuild $view after $StateLag ($detail) because an input uses skipChangeCommits=true, " +
+              "so its accepted rows cannot be reproduced from current snapshots. " +
+              "No source cursor or target rows were advanced."
+          )
         requireStrictReads()
         val intervals = pinned.sources.flatMap { s =>
           val start = positions(s.name)
