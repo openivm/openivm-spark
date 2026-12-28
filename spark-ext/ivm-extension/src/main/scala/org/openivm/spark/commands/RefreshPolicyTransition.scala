@@ -654,6 +654,14 @@ private[commands] object RefreshPolicyTransition {
         if (!NestedGroups.nested(plan)) None
         else dry.map(result => NestedGroupChanges.proof(result.compiled.sql))
       val findings = Incrementalization.determinism(spark, plan, varying, memo) ++
+        Incrementalization.deduplicatedLookup(
+          spark,
+          plan,
+          policy,
+          meta.refreshType,
+          ChangePropagationFactory.forSession(spark),
+          distinctProof
+        ) ++
         ((if (carried) Nil else Seq(plan)) ++ restored.toSeq).flatMap { refreshed =>
           Incrementalization.windowOverWindow(
             refreshed,
@@ -667,13 +675,6 @@ private[commands] object RefreshPolicyTransition {
             policy,
             meta.refreshType,
             ChangePropagationFactory.forSession(spark)
-          ) ++ Incrementalization.deduplicatedLookup(
-            spark,
-            refreshed,
-            policy,
-            meta.refreshType,
-            ChangePropagationFactory.forSession(spark),
-            distinctProof
           ) ++ Incrementalization.nestedGroups(refreshed, policy, meta.refreshType, groupProof)
         }.distinct
       if (findings.nonEmpty) reject(meta, policy, findings.head.code + Incrementalization.lines(findings))

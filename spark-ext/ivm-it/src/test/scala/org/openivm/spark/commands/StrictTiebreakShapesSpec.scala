@@ -140,4 +140,58 @@ class StrictTiebreakShapesSpec extends IvmParitySpecBase("strict-tiebreak-shapes
     TieOrder.findings(spark, analyzed) shouldBe empty
     (System.nanoTime() - started) / 1e9 should be < 10.0
   }
+
+  it("refuses showing which of two zeros MAX or a rank-one window kept, at CREATE, EXPLAIN and ALTER (#570)") {
+    sql("CREATE TABLE sts_zero_src (k INT, t INT, w DOUBLE) USING DELTA")
+    sql("INSERT INTO sts_zero_src VALUES (1, 1, CAST('-0.0' AS DOUBLE)), (1, 1, CAST('0.0' AS DOUBLE)), (2, 1, 1.5)")
+    // Read in either order, MAX keeps the zero it reads first, which only its text shows. Adding 0.0, or a GROUP BY of
+    // the value that aggregates, puts out one zero.
+    val zeros = Seq("(1, 1, CAST('-0.0' AS DOUBLE))", "(1, 1, CAST('0.0' AS DOUBLE))")
+    def texts(select: String): Set[String] =
+      Seq(zeros, zeros.reverse).map { rows =>
+        spark.sql(select.replace("sts_zero_src", s"VALUES ${rows.mkString(", ")} AS v(k, t, w)")).head().getString(0)
+      }.toSet
+    texts("SELECT CAST(MAX(w) AS STRING) FROM sts_zero_src") shouldBe Set("-0.0", "0.0")
+    texts("SELECT CAST(MAX(w) + 0.0 AS STRING) FROM sts_zero_src") shouldBe Set("0.0")
+    texts("SELECT CAST(m AS STRING), COUNT(*) FROM (SELECT MAX(w) AS m FROM sts_zero_src) GROUP BY m") shouldBe
+      Set("0.0")
+    val maxed = "SELECT k, CAST(MAX(w) AS STRING) AS s FROM sts_zero_src GROUP BY k"
+    val latest = "SELECT k, CAST(w AS STRING) AS s FROM (SELECT k, t, w, " +
+      "ROW_NUMBER() OVER (PARTITION BY k ORDER BY t DESC, struct(*)) AS rn FROM sts_zero_src) WHERE rn = 1"
+    Seq(
+      ("sts_zero_max", maxed, "NONDETERMINISTIC_AGGREGATE_ORDER"),
+      ("sts_zero_latest", latest, "NONDETERMINISTIC_WINDOW_ORDER")
+    ).foreach { case (view, query, code) =>
+      val created = intercept[AnalysisException](create(view, query)).getMessage
+      created should include(s"`$view` cannot use INCREMENTAL STRICT: $code")
+      created should include("Add 0.0 to the value first, which turns -0.0 into 0.0")
+      exists(view) shouldBe false
+      val explained = sql(s"EXPLAIN CREATE MATERIALIZED VIEW $view REFRESH POLICY INCREMENTAL STRICT AS $query").head()
+      explained.getString(0) should include("\"eligible\":false")
+      explained.getAs[String]("plan") should include(s"- $code: ")
+      sql(s"CREATE MATERIALIZED VIEW $view REFRESH POLICY FULL AS $query")
+      intercept[AnalysisException](
+        sql(s"ALTER MATERIALIZED VIEW $view SET REFRESH POLICY INCREMENTAL STRICT")
+      ).getMessage should include(s"Cannot set REFRESH POLICY INCREMENTAL STRICT on `$view`: $code")
+    }
+    // The fixes the findings name are accepted, and stay incremental and exact as either zero comes and goes.
+    val fixed = Seq(
+      "sts_zero_max_sum"      -> maxed.replace("MAX(w)", "MAX(w) + 0.0"),
+      "sts_zero_latest_sum"   -> latest.replace("CAST(w AS STRING)", "CAST(w + 0.0 AS STRING)"),
+      "sts_zero_latest_order" -> latest.replace("struct(*))", "struct(*), CAST(w AS STRING))")
+    )
+    fixed.foreach { case (view, query) => create(view, query) }
+    Seq(
+      "INSERT INTO sts_zero_src VALUES (2, 2, CAST('0.0' AS DOUBLE)), (2, 2, CAST('-0.0' AS DOUBLE)), " +
+        "(3, 1, CAST('-0.0' AS DOUBLE))",
+      "UPDATE sts_zero_src SET w = CAST('0.0' AS DOUBLE) WHERE k = 3",
+      "DELETE FROM sts_zero_src WHERE k = 2 AND t = 2 AND CAST(w AS STRING) = '0.0'"
+    ).foreach { change =>
+      sql(change)
+      fixed.foreach { case (view, query) =>
+        withClue(s"$view after $change")(refresh(view).getAs[String]("outcome") shouldBe "incremental_executed")
+        assertMvCorrect(view, query)
+      }
+    }
+  }
 }

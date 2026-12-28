@@ -2,9 +2,18 @@ package org.openivm.spark.commands
 
 import org.apache.spark.OpenIvmCostCountBus
 import org.apache.spark.scheduler.{SparkListener, SparkListenerEvent, SparkListenerStageCompleted}
+import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.execution.SparkPlanInfo
 import org.apache.spark.sql.execution.ui.{SparkListenerSQLAdaptiveExecutionUpdate, SparkListenerSQLExecutionStart}
-import org.openivm.spark.common.{CdfWatermarkCatalog, DeltaTableVersion, FeatureGate, MvCatalog, RefreshProfileCatalog}
+import org.openivm.spark.common.{
+  CdfWatermarkCatalog,
+  DeltaTableVersion,
+  FeatureGate,
+  MvCatalog,
+  MvMetadata,
+  RefreshPolicy,
+  RefreshProfileCatalog
+}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 import scala.collection.mutable
@@ -321,12 +330,23 @@ class StrictGroupedCdfSpec extends IvmParitySpecBase("strict-grouped") with CdfM
 
   it("refuses an unanchored lookup rather than rediscovering groups by a whole-result diff") {
     seed("sg_unbound", "sg_unbound")
+    val view = "sg_unanchored"
     val body = query("sg_unbound").replace("f.code=c.k", "f.code>c.k")
     // CREATE builds the trace each refresh after a change would, and refuses the view with its reason (#498).
-    val refused = intercept[org.apache.spark.sql.AnalysisException](
-      sql(s"CREATE MATERIALIZED VIEW sg_unanchored $strict AS $body")
-    )
+    val refused = intercept[AnalysisException](sql(s"CREATE MATERIALIZED VIEW $view $strict AS $body"))
     refused.getMessage should include("equality anchor")
+    // A STRICT view of it that an earlier release created refuses its refresh, typed, and writes nothing (#460).
+    sql(s"CREATE MATERIALIZED VIEW $view $props REFRESH POLICY AUTO AS $body")
+    val meta = metadata(view)
+    MvCatalog.upsert(
+      spark,
+      meta.copy(properties = meta.properties ++ MvMetadata.refreshPolicyProperties(RefreshPolicy.IncrementalStrict))
+    )
+    val before = state(view)
+    sql("INSERT INTO sg_unbound_codes VALUES ('k0a')")
+    intercept[AnalysisException](guarded(view)).getMessage should
+      (include("MATERIALIZED_VIEW_NOT_INCREMENTALIZABLE") and include("equality anchor"))
+    state(view) shouldBe before
   }
 
   it("allows opt-in repair for a verified overwrite but not for a change feed gap") {

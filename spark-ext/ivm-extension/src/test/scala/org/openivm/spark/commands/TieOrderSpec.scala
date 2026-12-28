@@ -320,4 +320,192 @@ class TieOrderSpec extends AnyFunSpec with Matchers with BeforeAndAfterAll {
           "AS rn FROM (SELECT v COLLATE UTF8_LCASE AS c FROM tie_src)"
       ) shouldBe Nil
   }
+  it("refuses telling apart the DOUBLE values that MAX, a window or a LIMIT kept among equal ones (#570)") {
+    val window    = Seq(TieOrder.WindowCode)
+    val aggregate = Seq(TieOrder.AggregateCode)
+    // A rank-one window ordered by struct(*) keeps either of two rows that differ only in a zero's sign.
+    val latest = (order: String, select: String) =>
+      s"SELECT k, $select AS s FROM (SELECT k, t, w, ROW_NUMBER() OVER (PARTITION BY k ORDER BY $order) AS rn " +
+        "FROM tie_src) WHERE rn = 1"
+    val max = "(SELECT k, MAX(w) AS m FROM tie_src GROUP BY k)"
+    val covered = "SELECT k, w FROM (SELECT k, w, ROW_NUMBER() OVER (PARTITION BY k ORDER BY t, struct(*), " +
+      "CAST(w AS STRING)) AS rn FROM tie_src) WHERE rn = 1"
+    // Two NTH_VALUE calls over one ordering of plain columns, which puts them in one window.
+    val frames = (first: String, second: String) =>
+      "SELECT k, CAST(a * b AS STRING) AS s FROM (SELECT k, " +
+        s"NTH_VALUE(w, 1) OVER (PARTITION BY k ORDER BY t, v, w, s2 ROWS BETWEEN $first) AS a, " +
+        s"NTH_VALUE(w, 1) OVER (PARTITION BY k ORDER BY t, v, w, s2 ROWS BETWEEN $second) AS b " +
+        "FROM (SELECT k, t, v, w, CAST(w * w AS STRING) AS s2 FROM tie_src) p) q"
+    // The same, with RANGE frames that start a computed distance before the current row.
+    val ranges = (first: String, second: String) =>
+      "SELECT k, CAST(a * b AS STRING) AS s FROM (SELECT k, NTH_VALUE(w, 1) OVER (PARTITION BY k, w, s2 " +
+        s"ORDER BY td RANGE BETWEEN ($first) PRECEDING AND CURRENT ROW) AS a, NTH_VALUE(w, 1) OVER " +
+        s"(PARTITION BY k, w, s2 ORDER BY td RANGE BETWEEN ($second) PRECEDING AND CURRENT ROW) AS b " +
+        "FROM (SELECT k, w, CAST(t AS DOUBLE) AS td, CAST(w * w AS STRING) AS s2 FROM tie_src) p) q"
+    Seq(
+      latest("t DESC, struct(*)", "CAST(w AS STRING)")                            -> window,
+      latest("t DESC, struct(*), CAST(w AS STRING)", "CAST(w AS STRING)")         -> Nil,
+      latest("t DESC, struct(*)", "CAST(w AS DECIMAL(20, 4))")                    -> Nil,
+      latest("t DESC, struct(*)", "CAST(w * t AS STRING)")                        -> window,
+      latest("t DESC, struct(*), CAST(w * t AS STRING)", "CAST(w * t AS STRING)") -> Nil,
+      // A projection between can rename the ordered values.
+      "SELECT CAST(a * b AS STRING) AS s FROM (SELECT w AS a, t AS b FROM (SELECT k, t, w, ROW_NUMBER() OVER " +
+        "(PARTITION BY k ORDER BY t DESC, struct(*), CAST(w * t AS STRING)) AS rn FROM tie_src) WHERE rn = 1)" -> Nil,
+      // ROW_NUMBER numbers such rows either way, which only matters where the numbers are read.
+      "SELECT k, CAST(w AS STRING) AS s, rn FROM (SELECT k, w, " +
+        "ROW_NUMBER() OVER (PARTITION BY k ORDER BY t, struct(*)) AS rn FROM tie_src)" -> window,
+      "SELECT k, CAST(w AS STRING) AS s FROM (SELECT k, w, " +
+        "ROW_NUMBER() OVER (PARTITION BY k ORDER BY t, struct(*)) AS rn FROM tie_src)" -> Nil,
+      // A LIMIT keeps either at its cutoff, also by a sort key the query projects away.
+      "SELECT CAST(w AS STRING) AS s FROM (SELECT * FROM tie_src ORDER BY k, t, v, w LIMIT 1)" -> Seq(
+        TieOrder.LimitCode
+      ),
+      "SELECT CAST(w AS STRING) AS s FROM (SELECT * FROM tie_src ORDER BY k, t, v, w, CAST(w AS STRING) LIMIT 1)" -> Nil,
+      s"SELECT k FROM $max ORDER BY CAST(m AS STRING), k DESC LIMIT 1" -> aggregate,
+      // MAX keeps whichever of 0.0 and -0.0 it reads first, in a GROUP BY, a window or a scalar subquery.
+      "SELECT k, CAST(MAX(w) AS STRING) AS s FROM tie_src GROUP BY k"                                  -> aggregate,
+      s"SELECT k, CAST(m AS STRING) AS s FROM $max"                                                    -> aggregate,
+      s"SELECT k FROM $max WHERE CAST(m AS STRING) = '0.0'"                                            -> aggregate,
+      s"SELECT a.k FROM $max a JOIN tie_src b ON CAST(a.m AS STRING) = b.v"                            -> aggregate,
+      "SELECT k, CONCAT(k, ':', MIN(w)) AS s FROM tie_src GROUP BY k"                                  -> aggregate,
+      "SELECT k, CAST((SELECT MAX(w) FROM tie_src) AS STRING) AS s FROM tie_src"                       -> aggregate,
+      "SELECT COUNT(*) AS n, CAST((SELECT MAX(w) FROM tie_src) AS STRING) AS s FROM tie_src"           -> aggregate,
+      "SELECT k, SIZE(ARRAY_DISTINCT(ARRAY(MAX(w), 0D))) AS n FROM tie_src GROUP BY k"                 -> aggregate,
+      "SELECT k, CAST(MAX(w) OVER (PARTITION BY k) AS STRING) AS s FROM tie_src"                       -> window,
+      "SELECT k, CAST(LAG(w) OVER (PARTITION BY k ORDER BY t, struct(*)) AS STRING) AS s FROM tie_src" -> window,
+      "SELECT k, CAST(LAG(w) OVER (PARTITION BY k ORDER BY t, struct(*), CAST(w AS STRING)) AS STRING) AS s " +
+        "FROM tie_src" -> Nil,
+      // Spark can drop a DISTINCT or a GROUP BY without aggregates over an input already distinct, keeping its zeros.
+      s"SELECT CAST(m AS STRING) AS s FROM (SELECT DISTINCT k, m FROM $max)"      -> aggregate,
+      s"SELECT CAST(m AS STRING) AS s FROM (SELECT k, m FROM $max GROUP BY k, m)" -> aggregate,
+      // A UNION ALL branch's ordering fixes nothing in another branch, but fixes what every branch sorts by.
+      "SELECT CAST(w AS STRING) AS s FROM (SELECT k, w FROM (SELECT k, w, ROW_NUMBER() OVER (PARTITION BY k " +
+        "ORDER BY t, struct(*), CAST(w AS STRING)) AS rn FROM tie_src) WHERE rn = 1 " +
+        "UNION ALL SELECT k, MAX(w) AS w FROM tie_src GROUP BY k)"        -> aggregate,
+      s"SELECT CAST(w AS STRING) AS s FROM ($covered UNION ALL $covered)" -> Nil,
+      // A DISTINCT keeps rows by all of its columns, so the numbers it reads matter even where no one reads them after.
+      "SELECT s FROM (SELECT DISTINCT CAST(w AS STRING) AS s, rn FROM (SELECT w, " +
+        "ROW_NUMBER() OVER (PARTITION BY k ORDER BY struct(*)) AS rn FROM tie_src) q) d" -> window,
+      // A column nothing reads can't change the view's rows, nor can an aggregate nothing reads keep a GROUP BY.
+      s"SELECT k FROM (SELECT k, CAST(MAX(w) AS STRING) AS unused FROM tie_src GROUP BY k)"           -> Nil,
+      s"SELECT CAST(m AS STRING) AS s FROM (SELECT k, m, COUNT(*) AS unused FROM $max GROUP BY k, m)" -> aggregate,
+      // LAG reads another row than the one whose t multiplies it, so the ordering fixes only expressions of w.
+      "SELECT k, CAST(LAG(w) OVER (PARTITION BY k ORDER BY t, struct(*), CAST(w * t AS STRING)) * t AS STRING) " +
+        "AS s FROM tie_src" -> window,
+      // A LIMIT keeps the choice through a projection that renames the column.
+      "SELECT CAST(x AS STRING) AS s FROM (SELECT w AS x FROM (SELECT * FROM tie_src ORDER BY k, t, v, w) q LIMIT 1) r" ->
+        Seq(TieOrder.LimitCode),
+      // A projection between the sort and the LIMIT computes from the rows the cutoff keeps.
+      "SELECT CAST(w AS STRING) AS s FROM (SELECT * FROM tie_src ORDER BY k, t, v, w) q LIMIT 1" -> Seq(
+        TieOrder.LimitCode
+      ),
+      // A UNION ALL's column is each branch's: one branch's normalization says nothing of another's zeros.
+      "SELECT CAST(MAX(w) AS STRING) AS s FROM (SELECT w + 0D AS w FROM tie_src WHERE k = 0 UNION ALL " +
+        "SELECT w FROM tie_src WHERE k <> 0) u" -> aggregate,
+      // A value computed from columns two operators kept keeps both choices: one's ordering fixes nothing the other
+      // kept, whether a branch's MAX or the row LAG reads its default from.
+      "SELECT CAST(p AS STRING) AS s FROM (SELECT w * m AS p FROM (SELECT w, m FROM (SELECT w, m, ROW_NUMBER() OVER " +
+        "(PARTITION BY k ORDER BY t, struct(*), CAST(w * m AS STRING)) AS rn FROM (SELECT k, t, w, 1D AS m FROM " +
+        "tie_src)) WHERE rn = 1 UNION ALL SELECT 1D AS w, MAX(w) AS m FROM tie_src GROUP BY k) u) q" -> aggregate,
+      "SELECT k, CAST(LAG(w, 1, m) OVER (PARTITION BY k ORDER BY t, struct(*), CAST(w AS STRING)) AS STRING) AS s " +
+        s"FROM (SELECT b.k, b.t, b.w, a.m FROM $max a JOIN tie_src b ON a.k = b.k) j" -> aggregate,
+      // LAG's default is a value of whichever tied row the window puts first, which only its own ordering can fix.
+      "SELECT k, CAST(LAG(w, 1, d) OVER (PARTITION BY k ORDER BY t, struct(*), CAST(w AS STRING)) AS STRING) AS s " +
+        "FROM (SELECT k, t, w, CAST(v AS DOUBLE) AS d FROM tie_src)" -> window,
+      s"SELECT k, CAST(LAG(w, 1, w) OVER (PARTITION BY k ORDER BY struct(*), CAST(w AS STRING)) AS STRING) AS s " +
+        s"FROM ($covered) c" -> Nil,
+      "SELECT k, CAST(LAG(1D, 1, d) OVER (PARTITION BY k ORDER BY struct(*)) AS STRING) AS s " +
+        "FROM (SELECT k, w + 0D AS d FROM tie_src) q" -> Nil,
+      // Two calls read their rows through their own frames, so one ordering fixes each value, not their product, unless
+      // the calls are the same.
+      frames("UNBOUNDED PRECEDING AND CURRENT ROW", "CURRENT ROW AND CURRENT ROW")         -> window,
+      frames("UNBOUNDED PRECEDING AND CURRENT ROW", "UNBOUNDED PRECEDING AND CURRENT ROW") -> Nil,
+      // Spark's canonical form regroups floating-point sums, and its equality can take -0.0 for 0.0, but these frames
+      // start 1 and 0 before the current row.
+      ranges("(1E20D + -1E20D) + 1D", "1E20D + (-1E20D + 1D)") -> window,
+      ranges(
+        "CASE WHEN CAST(0D AS STRING) = '0.0' THEN 1D ELSE 0D END",
+        "CASE WHEN CAST(-0D AS STRING) = '0.0' THEN 1D ELSE 0D END"
+      ) -> window,
+      // A SUM starts from 0.0, so none of its zeros is -0.0, but an AVG can round to -0.0.
+      "SELECT CAST(MAX(s) AS STRING) AS m FROM (SELECT k, SUM(w) AS s FROM tie_src GROUP BY k) q" -> Nil,
+      "SELECT CAST(MAX(a) AS STRING) AS m FROM (SELECT k, AVG(w) AS a FROM tie_src GROUP BY k) q" -> aggregate,
+      // A filter between the sort and the LIMIT picks the rows the cutoff keeps one of, before it does.
+      "SELECT w FROM (SELECT * FROM tie_src ORDER BY k, t, v, w) q WHERE CAST(w AS STRING) = '0.0' LIMIT 1" -> Nil,
+      // A branch's renames read as the union's columns, so its ordering still fixes what it sorted by.
+      "SELECT CAST(x AS STRING) AS s FROM (SELECT w AS x FROM (SELECT k, w, ROW_NUMBER() OVER (PARTITION BY k " +
+        "ORDER BY t, struct(*), CAST(w AS STRING)) AS rn FROM tie_src) WHERE rn = 1 UNION ALL SELECT w FROM tie_src)" ->
+        Nil,
+      "SELECT CAST(w * b AS STRING) AS s FROM (SELECT w, t AS b FROM (SELECT k, t, w, ROW_NUMBER() OVER " +
+        "(PARTITION BY k ORDER BY t, struct(*), CAST(w * t AS STRING)) AS rn FROM tie_src) WHERE rn = 1 " +
+        "UNION ALL SELECT w, t FROM tie_src)" -> Nil,
+      // EXISTS reads whether a row comes back, which only its filters decide.
+      "SELECT k FROM tie_src WHERE EXISTS (SELECT CAST(MAX(w) AS STRING) FROM tie_src GROUP BY k)" -> Nil,
+      "SELECT k FROM tie_src WHERE EXISTS (SELECT 1 FROM (SELECT k, MAX(w) AS m FROM tie_src GROUP BY k) " +
+        "WHERE CAST(m AS STRING) = '-0.0')" -> aggregate,
+      // A constant's zeros all have its one sign, and a subquery nothing reads can't change the view's rows.
+      "SELECT CAST(MAX(CAST('-0.0' AS DOUBLE)) AS STRING) AS s FROM tie_src"                            -> Nil,
+      "SELECT k FROM (SELECT k, (SELECT CAST(MAX(w) AS STRING) FROM tie_src) AS unused FROM tie_src) q" -> Nil,
+      // Expressions that give equal values equal results keep the choice; a GROUP BY that aggregates drops it.
+      s"SELECT k, m, m + 1 AS p, ROUND(m, 1) AS r, CAST(m AS DECIMAL(20, 4)) AS d, m = 0 AS z FROM $max" -> Nil,
+      s"SELECT m, CAST(m AS STRING) AS s, COUNT(*) AS n FROM $max GROUP BY m"                            -> Nil,
+      s"SELECT k, SUM(m) AS s, CAST(AVG(m) AS STRING) AS a, sort_array(collect_list(m)) AS c FROM $max GROUP BY k" -> Nil,
+      // COLLECT_SET keeps structs by their bytes, so how many depends on the zeros; scalars compare as Spark compares.
+      "SELECT SIZE(COLLECT_SET(p)) AS n FROM (SELECT k, MAX(STRUCT(w)) AS p FROM tie_src GROUP BY k) q" -> aggregate,
+      s"SELECT SIZE(COLLECT_SET(m)) AS n, COUNT(DISTINCT m) AS d FROM $max"                             -> Nil,
+      // A LATERAL subquery's columns keep its choices, and it reads those of the rows it joins.
+      "SELECT CAST(b.m AS STRING) AS s FROM tie_src a LEFT JOIN LATERAL " +
+        "(SELECT MAX(c.w) AS m FROM tie_src c WHERE c.k = a.k) b ON TRUE" -> aggregate,
+      s"SELECT a.k FROM $max a JOIN LATERAL (SELECT v FROM tie_src s WHERE s.v = CAST(a.m AS STRING)) b ON TRUE" ->
+        aggregate,
+      // Only what reaches the subquery counts: a filter before the join keeps no zero, and an order can fix the text.
+      s"SELECT a.k FROM (SELECT * FROM $max WHERE m < 0D) a JOIN LATERAL " +
+        "(SELECT v FROM tie_src s WHERE s.v = CAST(a.m AS STRING)) b ON TRUE" -> Nil,
+      s"SELECT a.k FROM ($covered) a JOIN LATERAL (SELECT v FROM tie_src s WHERE s.v = CAST(a.w AS STRING)) b ON TRUE" ->
+        Nil,
+      // A filter that keeps no zero leaves no choice between zeros, before a LIMIT or after a rank-one window.
+      "SELECT CAST(w AS STRING) AS s FROM (SELECT * FROM tie_src ORDER BY k, t, v, w) q WHERE w BETWEEN 1 AND 10 " +
+        "LIMIT 1" -> Nil,
+      "SELECT k, CAST(w AS STRING) AS s FROM (SELECT k, t, w, ROW_NUMBER() OVER (PARTITION BY k ORDER BY t DESC, " +
+        "struct(*)) AS rn FROM tie_src) WHERE rn = 1 AND w <> 0"                                               -> Nil,
+      "SELECT k, CAST(MAX(t) AS STRING) AS s, CAST(percentile(t, 0.5) AS STRING) AS p FROM tie_src GROUP BY k" -> Nil,
+      // Adding 0.0, or any constant but -0.0, gives both zeros the same sum, before or after MAX keeps one.
+      latest("t DESC, struct(*)", "CAST(w + 0.0 AS STRING)")                -> Nil,
+      "SELECT k, CAST(MAX(w) + 0.0 AS STRING) AS s FROM tie_src GROUP BY k" -> Nil,
+      "SELECT k, CAST(MAX(w + 0D) AS STRING) AS s FROM tie_src GROUP BY k"  -> Nil,
+      // An exact number cast to DOUBLE is never -0.0, but a quotient of two is: 0 / -5 is -0.0.
+      "SELECT k, CAST(MAX(CAST(t AS DOUBLE)) AS STRING) AS s FROM tie_src GROUP BY k"                -> Nil,
+      "SELECT k, CAST(MAX(k / t) AS STRING) AS s FROM tie_src GROUP BY k"                            -> aggregate,
+      "SELECT k, CAST(MAX(w0) AS STRING) AS s FROM (SELECT k, w + 0D AS w0 FROM tie_src) GROUP BY k" -> Nil,
+      "SELECT CAST(MAX(IF(k = 1, CAST('-0.0' AS DOUBLE), 0D)) AS STRING) AS s FROM tie_src"          -> aggregate,
+      s"SELECT k, CAST(0.0 + m AS STRING) AS s, CAST(m + 1.5 AS STRING) AS p FROM $max"              -> Nil,
+      s"SELECT k, CAST(m * 2 AS STRING) AS s FROM $max"                                              -> aggregate
+    ).foreach { case (query, expected) => withClue(query)(codes(query) shouldBe expected) }
+    // A CTE kept as a reference carries its choices to the query that reads it.
+    TieOrder.withInlineLimit(1) {
+      codes(s"WITH a AS $max SELECT k, CAST(m AS STRING) AS s FROM a") shouldBe aggregate
+    }
+    val ranked = findings(latest("t DESC, struct(*)", "CAST(w * t AS STRING)")).head.message
+    ranked should include("CAST((w * CAST(t AS DOUBLE)) AS STRING) tells them apart, so the same input can produce")
+    ranked should include(
+      "Add 0.0 to the value first, which turns -0.0 into 0.0: CAST(((w + 0.0) * CAST(t AS DOUBLE)) AS"
+    )
+    ranked should include("Or append CAST((w * CAST(t AS DOUBLE)) AS STRING) to its ORDER BY: ORDER BY t DESC, ")
+    // Sorting can't fix an expression that also reads the row LAG computes its value for.
+    findings(
+      "SELECT k, CAST(LAG(w) OVER (PARTITION BY k ORDER BY t, struct(*), CAST(w * t AS STRING)) * t AS STRING) " +
+        "AS s FROM tie_src"
+    ).head.message should not include "to its ORDER BY"
+    Seq(
+      "SELECT k, CAST(MAX(w) AS STRING) AS s FROM tie_src GROUP BY k"            -> "CAST((max(w) + 0.0) AS STRING).",
+      s"SELECT k, CAST(m AS STRING) AS s FROM $max"                              -> "CAST((m + 0.0) AS STRING).",
+      "SELECT k, CAST(MAX(w) OVER (PARTITION BY k) AS STRING) AS s FROM tie_src" -> "OVER (PARTITION BY k ",
+      // A correlated subquery names the outer column with its relation.
+      s"SELECT a.k FROM $max a JOIN LATERAL (SELECT v FROM tie_src s WHERE s.v = CAST(a.m AS STRING)) b ON TRUE" ->
+        "CAST((a.m + 0.0) AS STRING)"
+    ).foreach { case (query, normalized) =>
+      findings(query).head.message should include(s"Add 0.0 to the value first, which turns -0.0 into 0.0: ")
+      findings(query).head.message should include(normalized)
+    }
+  }
 }
