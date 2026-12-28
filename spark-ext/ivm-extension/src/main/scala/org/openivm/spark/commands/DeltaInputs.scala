@@ -1624,6 +1624,95 @@ private[commands] object DeltaInputs extends Logging {
         )
   }
 
+  /** A lost publication can leave a floor raise in the target's transaction but only the preceding chain in the
+    * restored state. Recreate the missing root from that chain, never from the current source snapshot. Its ID is
+    * local storage; the version, identity and digest of all its blocks must still match the recorded cut.
+    */
+  def recoverRaisedCopies(
+      spark: SparkSession,
+      meta: MvMetadata,
+      query: LogicalPlan,
+      pinned: Captured,
+      encoded: String,
+      winner: Option[String],
+      clock: Long
+  ): String = {
+    val view    = MvCommandHelper.metaName(meta.name)
+    val state   = readCut(encoded)
+    val entries = state.get("sources").elements().asScala.toVector
+    val missing = entries.filter { n =>
+      n.has("retained_floor_raised") && n.has("history_id") &&
+      RetainedDeltaRows
+        .recordedIdentity(
+          spark,
+          view,
+          RetainedDeltaRows.Head(
+            n.get("history_id").asText(),
+            n.get("history_version").asLong(),
+            n.get("history_sha256").asText()
+          )
+        )
+        .isEmpty
+    }
+    if (missing.isEmpty) return encoded
+    val read = recordedReads(meta, query)
+    def points(nodes: Vector[JsonNode], original: String): Map[String, Point] = {
+      val versions = nodes.map(n => n.get("name").asText() -> n.get("version").asLong()).toMap
+      val cut      = pinned.atVersions(versions).withTableIds(recordedIds(nodes))
+      vector(spark, view, query, cut, nodes, winner, unmarkedExact(original, winner), read).map(p => p.name -> p).toMap
+    }
+    val before = meta.properties(Property)
+    val prior  = points(readCut(before).get("sources").elements().asScala.toVector, before)
+    val next   = points(entries, encoded)
+    next.values.foreach { p =>
+      if (p.snapshot) p.requireCovered(view, clock)
+      else p.raisedFloor.foreach(RetainedFloor.requireCovers(view, p.name, _, clock))
+    }
+    missing.foreach { node =>
+      val p      = next(node.get("name").asText())
+      val old    = prior(p.name)
+      val expect = p.head.get
+      val higher = p.rule.projection.flatMap(_.floor).filter(_.raised).get
+      require(
+        old.head.nonEmpty && old.baseline == p.baseline && old.source.tableId == p.source.tableId &&
+          old.source.dataPath == p.source.dataPath && old.source.version == node.get("start_version").asLong() &&
+          old.source.version <= p.source.version,
+        "Missing predecessor of the raised input copy"
+      )
+      val appended =
+        if (old.source.version == p.source.version) None
+        else {
+          val log = DeltaLog.forTable(spark, new Path(p.source.dataPath))
+          val plan = DeltaSourceChanges.plan(
+            log,
+            p.source.tableId,
+            old.source.version,
+            p.source.version,
+            p.rule.policy.mode,
+            skip = true,
+            managed = p.rule.managed,
+            readColumns = p.rule.read
+          )
+          require(plan.overwrites.isEmpty, "Cannot reconstruct a raised copy across a reset")
+          plan.accepted.lastOption.map { interval =>
+            require(interval._2 == expect.version, "Accepted interval differs from the raised copy")
+            acceptedInserts(plan.read(spark, byteExact = p.rawWinner, collected = plan.agedFeed))
+          }
+        }
+      val rebuilt = old
+        .copy(source = p.source)
+        .raise(spark, view, higher, appended, expect.version)
+        .fold(_ => throw new IllegalStateException("Cannot reproduce the recorded floor raise"), identity)
+      val actual = rebuilt.head.get
+      if (rebuilt.identity != p.identity || actual.digest != expect.digest) {
+        RetainedDeltaRows.discard(spark, view, actual.id)
+        throw new IllegalStateException("Reconstructed input copy differs from the recorded cut")
+      }
+      node.asInstanceOf[ObjectNode].put("history_id", actual.id)
+    }
+    cutJson.writeValueAsString(state)
+  }
+
   private def acceptedInserts(feed: DataFrame): DataFrame = {
     val positive = org.apache.spark.sql.functions
       .when(NetProjection.changeWeight === 1, lit(true))
