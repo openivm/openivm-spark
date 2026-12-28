@@ -24,12 +24,14 @@ class OpenIvmHandlePublicationSpec extends AnyFunSpec with Matchers {
         .config("spark.driver.bindAddress", "127.0.0.1")
         .config("spark.sql.warehouse.dir", root.resolve("warehouse").toString)
         .config(OpenIvmRocksDBConf.NativeStoreLimitKey, "2")
+        .config("spark.openivm.rocksdb.multiProcess", "false")
         .config(OpenIvmStateBarrier.ParallelCaptureKey, parallel.toString)
         .config("spark.openivm.stateSync.checkpoint.enabled", "false")
         .getOrCreate()
       val paths    = Vector.tabulate(8)(i => storesRoot.resolve(s"store-$i").toString)
       val reopened = new AtomicInteger()
       try {
+        require(OpenIvmRocksDBMemory.shared.maxOpenStores == 2, "publication fixture requires a two-handle budget")
         OpenIvmStateBarrier.withRootForTesting(storesRoot) {
           OpenIvmStateBarrier.register(spark)
           paths.zipWithIndex.foreach { case (path, index) =>
