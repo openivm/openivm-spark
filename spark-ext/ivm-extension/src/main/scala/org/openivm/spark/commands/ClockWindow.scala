@@ -974,7 +974,8 @@ private[commands] object ClockWindow extends PredicateHelper {
         val unsplit    = MaintainedReads.detect(visited, sourceOf, wholeReads, keyedReads)
         val candidates = MaintainedReads.identities((wholeReads ++ keyedReads).map(_._2))
         val distinct   = MaintainedReads.splitDistinct(visited, sourceOf, candidates, unsplit.summarized)
-        val split      = MaintainedReads.splitUnionCounts(distinct, sourceOf, candidates)
+        val union      = MaintainedReads.splitUnionCounts(distinct, sourceOf, candidates)
+        val split      = JoinedAggregateReads.split(union, sourceOf, candidates)
         val detected =
           if (split eq visited) unsplit else MaintainedReads.detect(split, sourceOf, wholeReads, keyedReads)
         if (unsplit.inputs.subsetOf(detected.inputs) && detected.inputs != unsplit.inputs) split -> detected
@@ -1147,7 +1148,8 @@ private[commands] object ClockWindow extends PredicateHelper {
       signed match {
         case Some((rows, step)) =>
           write(spark, input.meta, rows, input.profile)
-          input.profile.appendStep(step, "unchanged_source", 0L)
+          val change = if (input.batches.isEmpty) "unchanged_source" else "changed_source"
+          input.profile.appendStep(step, change, 0L)
         case None => compare
       }
     }

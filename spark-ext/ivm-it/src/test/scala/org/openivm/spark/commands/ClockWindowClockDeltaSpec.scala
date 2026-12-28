@@ -106,26 +106,75 @@ class ClockWindowClockDeltaSpec extends IvmParitySpecBase("clock-window-clock-de
       override def onTaskEnd(event: SparkListenerTaskEnd): Unit =
         Option(event.taskMetrics).foreach(m => read.addAndGet(m.inputMetrics.recordsRead))
     }
-    OpenIvmCostCountBus.drain(sc)
-    sc.addSparkListener(listener)
-    try {
-      EvaluationClock.withFixedClock(hours(3)) {
-        sql(s"REFRESH MATERIALIZED VIEW cwcd_counts_v EXPECT QUERY HASH '$hash' IF EXISTS").collect()
-      }
+    def measured(at: Instant): (Long, Set[String]) = {
       OpenIvmCostCountBus.drain(sc)
-    } finally sc.removeSparkListener(listener)
-    assertMvCorrect("cwcd_counts_v", frozen(query, hours(3)))
+      read.set(0L)
+      sc.addSparkListener(listener)
+      val id =
+        try {
+          val refreshId = EvaluationClock.withFixedClock(at) {
+            sql(s"REFRESH MATERIALIZED VIEW cwcd_counts_v EXPECT QUERY HASH '$hash' IF EXISTS").head().getString(4)
+          }
+          OpenIvmCostCountBus.drain(sc)
+          refreshId
+        } finally sc.removeSparkListener(listener)
+      assertMvCorrect("cwcd_counts_v", frozen(query, at))
+      read.get() -> RefreshProfileCatalog.scanAll(spark).filter(_.refreshId == id).map(_.stepName).toSet
+    }
+    val (sparseReads, sparse) = measured(hours(3))
+    sparseReads should be < interior.toLong
+    sparse should contain("clock_window_signed_aggregate")
+    refreshed("cwcd_counts_v", query, hours(20))
+    val (denseReads, dense) = measured(hours(40))
     org.apache.logging.log4j.LogManager
       .getLogger(getClass)
-      .info(s"Sliding scalar aggregate: ${read.get()} records read")
-    read.get() should be < interior.toLong
-    refreshed("cwcd_counts_v", query, hours(40)).keySet should contain("clock_window_signed_aggregate")
+      .info(s"Sliding scalar aggregate: sparse=$sparseReads dense=$denseReads")
+    denseReads should be < interior.toLong
+    dense should contain("clock_window_dense_departure")
     refreshed("cwcd_counts_v", query, hours(72)).keySet should contain("clock_window_signed_aggregate")
     spark.conf.set(FeatureGate.ClockWindowRegionProofEnabledKey, "false")
     try refreshed("cwcd_counts_v", query, hours(72.5)).keySet should not contain "clock_window_signed_aggregate"
     finally spark.conf.unset(FeatureGate.ClockWindowRegionProofEnabledKey)
     sql(s"INSERT INTO cwcd_counts VALUES (${ts(hours(72))}, -3)")
     refreshed("cwcd_counts_v", query, hours(73)).keySet should not contain "clock_window_signed_aggregate"
+  }
+
+  it("applies changed source images at the previous clock before sliding the new source") {
+    sql("CREATE TABLE cwcd_images (id INT, event_time TIMESTAMP, value INT) USING DELTA")
+    sql(s"""INSERT INTO cwcd_images VALUES (1, ${ts(hours(-46))}, 10), (2, ${ts(hours(-5))}, 3),
+           |(3, ${ts(hours(5))}, NULL), (4, ${ts(hours(-44))}, -8), (5, NULL, 100)""".stripMargin)
+    val query = s"SELECT COUNT(*) AS n, COUNT(value) AS nn, SUM(value) AS total FROM cwcd_images WHERE $window"
+    created("cwcd_images_mv", query)
+    sql(s"""INSERT INTO cwcd_images VALUES (6, ${ts(hours(-47))}, 6), (7, ${ts(hours(1))}, 7),
+           |(7, ${ts(hours(1))}, 7), (8, ${ts(hours(-4))}, NULL)""".stripMargin)
+    def signed(at: Instant): Unit =
+      refreshed("cwcd_images_mv", query, at)("clock_window_signed_aggregate") shouldBe "changed_source"
+    signed(hours(3))
+    sql(s"""UPDATE cwcd_images SET event_time = CASE WHEN id = 2 THEN ${ts(hours(6))}
+           |ELSE ${ts(hours(-45))} END, value = -5 WHERE id IN (2, 7)""".stripMargin)
+    signed(hours(7))
+    sql("DELETE FROM cwcd_images WHERE id IN (2, 3, 8)")
+    signed(hours(10))
+  }
+
+  it("slides clock bands through a stable join without losing duplicate matches") {
+    sql("CREATE TABLE cwcd_jf (id INT, event_time TIMESTAMP, amount INT) USING DELTA")
+    sql("CREATE TABLE cwcd_jm (id INT, weight INT) USING DELTA")
+    sql(s"""INSERT INTO cwcd_jf VALUES (1, ${ts(hours(-47))}, 5), (1, ${ts(hours(-1))}, NULL),
+           |(2, ${ts(hours(1))}, 7), (2, ${ts(hours(1))}, 7), (3, ${ts(hours(1))}, 10)""".stripMargin)
+    sql("INSERT INTO cwcd_jm VALUES (1, 1), (1, 1), (2, 4), (2, 4)")
+    val query =
+      s"""SELECT COUNT(*) AS n, COUNT(amount) AS measured, SUM(amount) AS total, SUM(weight) AS w,
+         | COUNT(weight) AS weighted FROM cwcd_jf AS f JOIN cwcd_jm AS m ON f.id = m.id WHERE $window""".stripMargin
+    created("cwcd_jv", query)
+    refreshed("cwcd_jv", query, hours(2)).keySet should contain("clock_window_signed_aggregate")
+    sql("INSERT INTO cwcd_jm VALUES (3, 11), (2, 9)")
+    refreshed("cwcd_jv", query, hours(3))("clock_window_signed_aggregate") shouldBe "changed_source"
+    sql(s"UPDATE cwcd_jf SET event_time = ${ts(hours(5))}, amount = NULL WHERE id = 2")
+    refreshed("cwcd_jv", query, hours(6))("clock_window_signed_aggregate") shouldBe "changed_source"
+    sql("DELETE FROM cwcd_jm WHERE id = 3")
+    sql("DELETE FROM cwcd_jf WHERE id = 1")
+    refreshed("cwcd_jv", query, hours(7)).keySet should not contain "clock_window_signed_aggregate"
   }
 
   it("drops the rows a rising floor passes and adds those a rising ceiling reaches, from those regions alone") {

@@ -767,7 +767,10 @@ private[commands] object ClockDelta extends PredicateHelper {
   /** The changes of `batch`'s input as its view accepts them, or None when it accepted none. An input whose cut records
     * how it replays reads them as the cut does, so a skipping input yields only the rows its accepted commits appended.
     */
-  private def changeRows(input: ClockedCdf.Inputs, batch: CdfChangeBatch): Either[String, Option[DataFrame]] = {
+  private[commands] def changeRows(
+      input: ClockedCdf.Inputs,
+      batch: CdfChangeBatch
+  ): Either[String, Option[DataFrame]] = {
     val spark = input.spark
     val name  = batch.baseTable
     input.policies.get(name) match {

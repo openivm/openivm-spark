@@ -2936,7 +2936,20 @@ every input is bounded:
   positional `UNION ALL` branches that each read a different input can use one
   count per branch. Each refresh pins each input independently and adds the
   counts; duplicate non-null values count once per occurrence. This split
-  does not apply to `COUNT(DISTINCT column)` or `UNION DISTINCT`. The state of a
+  does not apply to `COUNT(DISTINCT column)` or `UNION DISTINCT`.
+  A grouped inner equijoin of two distinct direct inputs on matching INT or
+  BIGINT columns can also use independent state. Each side groups by its join
+  key and its own grouping columns (boolean, INT, BIGINT, binary-collated
+  STRING, DATE or TIMESTAMP). The view can project those columns, including
+  aliases, together with `COUNT(*)`, `COUNT(column)` and timestamp `MIN` or
+  `MAX` from either side. For each matching pair of summaries, a column's
+  non-null count is multiplied by the opposite side's row count; its extremum
+  is unchanged by that repetition. A final grouping adds those BIGINT counts
+  and combines the extrema. NULL join keys never match, but NULL grouping
+  columns still form groups. All-null timestamps produce NULL extrema. Outer joins, extra join predicates, distinct counts and
+  expressions mixing both inputs are not admitted by this split. Losing a
+  saved extremum can rebuild just its input's summary.
+  The state of a
   `DISTINCT` read counts the input rows of each of its rows, so a row leaves
   only with the last input row behind it. An
   input is maintained when every read of it whole is such a read; its other
@@ -3105,22 +3118,31 @@ The refresh recomputes the whole view instead when:
 - its table does not hold rows its `CREATE` loaded or a refresh of this build wrote, as on the first
   refresh after an upgrade or after a commit changed its rows outside OpenIVM's refreshes (#597).
 
+On a clock-only tick, a dense departing partition can cost more to subtract than the current window costs to read.
+For a single input with partition filters, refresh compares the selected files.
+If the departing files exceed 16 KiB and the entire new window has fewer file bytes, refresh uses
+the current-window recompute (`clock_window_dense_departure`). These estimates choose work, not results.
+
 With `spark.openivm.profile.refresh=true` the refresh records `clock_window_region` with the
 values that moved and the ranges it compared, `clock_window_region_generator` with the key range it
 fed a generator of slices, or `clock_window_region_skipped` with the reason.
 Set `spark.openivm.clockWindow.clockDelta.enabled=false` to recompute the whole view at every
 refresh.
 
-For a scalar `COUNT(*)` or `COUNT(column)` over a single unchanged Delta input, a refresh can
+For a scalar `COUNT(*)` or `COUNT(column)` over an unchanged Delta input or an inner equijoin of two unchanged Delta inputs, a refresh can
 instead subtract the counts of rows that left the clock window and add the counts of rows that
 entered. The window must directly compare date or timestamp columns with clock bounds. The
 `clock_window_signed_aggregate` profile step identifies this path. It also handles `SUM` of a
 `TINYINT`, `SMALLINT`, or `INT` column when the same result includes its `COUNT(column)` and
-the counts bound every possible partial sum within `BIGINT`. A changed input, a skipping
-policy, or missing proof of the prior target leaves the ordinary clock-window path in charge.
+the counts bound every possible partial sum within `BIGINT`. When exactly one source has a verified change feed,
+refresh applies its before/after images at the previous clock, then slides the updated input. For an inner equijoin, both the images and the new bands join against the unchanged
+side at its pinned version. Changes to both sides of the join, a skipping policy, or missing proof of the prior target leaves the ordinary clock-window path in charge.
 
-A grouped clock slide (`clock_window_signed_groups`) uses the same signed edges for one stable
-input when the view projects all its simple grouping keys and `COUNT(*)`. That count determines
+A grouped clock slide (`clock_window_signed_groups`) uses the same signed edges for a direct input or a stable
+inner equijoin when the view projects all its simple grouping keys and `COUNT(*)`. Duplicate
+join matches contribute separately. With a verified change batch for a single direct input, the
+refresh applies pre- and post-images at the old clock before sliding the updated groups. A change
+to either input of a join leaves it to the ordinary clock-window path. `COUNT(*)` determines
 whether a group still exists; a non-empty group can have `COUNT(value) = 0` and `SUM(value) IS NULL`.
 Spark groups the stored and edge aggregates together, including NULL keys; the driver does not
 collect the groups. The same source, target-proof and integral-sum restrictions apply.
