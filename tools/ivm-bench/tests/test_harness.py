@@ -7,8 +7,11 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
 
+from ivm_bench.commands import measurement
+from ivm_bench.domain.comparison import SOURCE_REPO
 from ivm_bench.domain.errors import BUSY, IvmBenchError
 from ivm_bench.services import engine
 from ivm_bench.services.harness import OWNER, PairedHarness
@@ -137,6 +140,54 @@ class CleanupTests(HarnessTestCase):
         self.assertEqual((docker.signals, len(docker.containers)), ([], 1))
 
 
+class BoundLeaseTests(HarnessTestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.marker = self.work / "bench" / "mount" / ".paired-owner"
+        self.marker.parent.mkdir(parents=True)
+        self.marker.write_text(json.dumps(dict(run="42", attempt=1, ivm_bench_run_id="1" * 32)))
+        self.docker = MagicMock()
+        self.docker.host_path.side_effect = lambda p: p
+        self.labels = {OWNER: str(self.work), engine.CI_ATTEMPT: "42.1", engine.CONTROLLER: "a" * 64}
+        self.docker.label.side_effect = lambda ident, key: self.labels.get(key)
+        self.docker.exists.return_value = False
+        self.harness = PairedHarness(self.docker, self.work)
+        self.api = MagicMock()
+        self.api.env = dict(RUNNER_NAME="runner", GITHUB_TOKEN="x", GITHUB_RUN_ID="43", GITHUB_RUN_ATTEMPT="1")
+        self.job = dict(id=17, run_id=42, run_attempt=1, name=engine.MEASURE_JOB, runner_name="runner",
+                        head_sha="b" * 40, status="completed", conclusion="cancelled")
+        self.api.get_all.return_value = [self.job]
+        self.api.get.return_value = dict(id=42, run_attempt=1, path=".github/workflows/ivm-bench.yaml",
+                                         event="pull_request", repository=dict(full_name=SOURCE_REPO),
+                                         head_repository=dict(full_name=SOURCE_REPO), head_sha="b" * 40,
+                                         status="completed", conclusion="cancelled")
+
+    def test_reclaims_bound_orphan_by_id_only_after_terminal_measurement(self):
+        self.harness.release_orphan(self.api, "c" * 64)
+        self.docker.stop_and_remove.assert_called_once_with("c" * 64)
+
+    def test_live_controller_foreign_attempt_and_wrong_runner_refuse_recovery(self):
+        for live, attempt, runner in [(True, "42.1", "runner"), (False, "42.2", "runner"), (False, "42.1", "other")]:
+            self.docker.exists.return_value = live
+            self.labels[engine.CI_ATTEMPT] = attempt
+            self.job["runner_name"] = runner
+            with self.assertRaises(IvmBenchError) as refused:
+                self.harness.release_orphan(self.api, "c" * 64)
+            self.assertEqual(refused.exception.exit_code, BUSY)
+            self.docker.stop_and_remove.assert_not_called()
+
+    def test_foreign_request_and_superseded_workspace_stop_before_cleanup(self):
+        workspace = SimpleNamespace(env={"GITHUB_JOB": "measure"}, work_dir=self.work,
+                                    actions=SimpleNamespace(run_id="42", attempt=2))
+        with patch.object(measurement, "Docker", return_value=self.docker):
+            for comparison in ("42.1", "42.2"):
+                with self.assertRaises(IvmBenchError) as refused:
+                    measurement.Cleanup().execute(SimpleNamespace(comparison=comparison), workspace)
+                self.assertEqual(refused.exception.exit_code, BUSY)
+        self.docker.label.assert_not_called()
+        self.docker.lease.assert_not_called()
+
+
 class LeasedEngine:
     """An engine whose lease a cancelled controller still holds for the next `busy` attempts to take it."""
 
@@ -144,7 +195,7 @@ class LeasedEngine:
         self.busy = busy
 
     @contextmanager
-    def lease(self, name: str) -> Iterator[None]:
+    def lease(self, name: str, **_: object) -> Iterator[None]:
         if self.busy:
             self.busy -= 1
             raise IvmBenchError(f"Another ivm-bench command holds {name} on this Docker engine", BUSY)
