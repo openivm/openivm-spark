@@ -981,7 +981,7 @@ private[commands] object DeltaInputRefresh {
       schemaDrift: SourceFingerprint.Verdict => Throwable,
       resume: Boolean
   ): Result = {
-    val view = metaName(meta.name)
+    val view                     = metaName(meta.name)
     val (sources, schemas, _, _) = MvCommandHelper.collectSourceSchemas(query)
     require(sources == meta.sourceTables, "Delta input lineage changed")
     val inventory  = MvCatalog.list(spark)
