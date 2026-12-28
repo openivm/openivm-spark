@@ -260,22 +260,34 @@ class SkipListedStoppedRefreshSpec extends StrictRefreshLagSpecBase("skip-listed
     meta(view).lastVersion shouldBe mvDataVersion(view)
   }
 
-  it("keeps refusing a foreign write after a skip-listed view's lost publication") {
-    val view                  = "slrf_latest"
-    val (create, _, recorded) = lostChain("slrf", view)
+  it("refuses a foreign write after lost publication and names a working rebuild for the skip-listed view") {
+    val view                       = "slrf_latest"
+    val (create, oracle, recorded) = lostChain("slrf", view)
     foreignWrite(meta(view).location, "")
     val live = mvDataVersion(view)
 
     coldStart()
+    val auto   = s"ALTER MATERIALIZED VIEW $view SET REFRESH POLICY AUTO"
+    val strict = s"ALTER MATERIALIZED VIEW $view SET REFRESH POLICY INCREMENTAL STRICT"
     assertUnchangedAfter(view, recorded, live) {
-      // dbt's run: either of its statements may refuse.
       val refused = intercept[IllegalStateException] {
         sql(create).collect()
         refreshMv(view)
       }
       refused should not be an[OpenIvmInputRebaselineRequiredException]
-      refused.getMessage should include("state_lag")
+      val message = refused.getMessage.replace("`", "")
+      message should include("state_lag")
+      message should include(auto)
+      message should include("compensating for skipped commits")
+      message should include(strict)
+      message should not include "SET REFRESH POLICY FULL"
     }
+    sql(auto).collect()
+    refreshMv(view)
+    sql(strict).collect()
+    assertMvCorrect(view, oracle)
+    meta(view).refreshPolicy shouldBe RefreshPolicy.IncrementalStrict
+    meta(view).lastVersion shouldBe mvDataVersion(view)
   }
 
   it("restores and replays a stopped refresh that an earlier release wrote without its intent") {
