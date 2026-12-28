@@ -199,6 +199,18 @@ rebuild, `SET REFRESH POLICY` restores its earlier policy (see
 [Policy switches of a subscription](#policy-switches-of-a-subscription)), and
 `DROP` and `CREATE` keeps its policy.
 
+For a grouped view that outputs every grouping key, the proof allows for
+Spark adding the same values in different orders in a direct `DOUBLE`-valued
+`SUM` or `AVG` (without `DISTINCT` or `FILTER`). For `n` non-null inputs
+with sum of magnitudes `S`, two sums can differ by up to `2 * g(n - 1) * S`,
+where `g(k) = k * u / (1 - k * u)` and `u = 2^-53`. For averages the bound
+is divided by `n` and includes rounding of both divisions. A change inside
+that bound is indistinguishable from rounding unless another output, such
+as `COUNT`, changes. Keys, row multiplicities, other outputs and hidden
+group counts still have to match exactly. When positive and negative inputs
+nearly cancel, a small change to the total alone can fall inside the bound
+even if it is large relative to the result.
+
 A view stores each numeric column that `ROW_NUMBER`, `RANK`, `DENSE_RANK` or
 `NTILE` feeds at the type Spark gives the definition's expression, although
 OpenIVM's compiler types those functions `BIGINT`: a cast of one to `BIGINT` as
@@ -642,7 +654,9 @@ where they can differ between tied rows. Aggregates over the whole partition
 or a `RANGE` frame, and the `RANK` family, give rows with the same partition
 and order values the same value, so `MAX(t) OVER (PARTITION BY id)` beside
 `ROW_NUMBER() OVER (PARTITION BY id ORDER BY t DESC, struct(*))` needs nothing
-more. A `ROW_NUMBER`, `LAG` or `LEAD` with another `OVER` clause can number or
+more. This also holds when Spark projects `struct(*)` below a sibling
+window and a field appears in the output only through an expression such
+as `COALESCE(f.x, c.x)` over a left join. A `ROW_NUMBER`, `LAG` or `LEAD` with another `OVER` clause can number or
 offset identical rows either way: compute it in a subquery, then append it to
 the outer window's `ORDER BY`.
 
@@ -1830,6 +1844,11 @@ a witness from an earlier generation of the name is never accepted. A
 relation-local `cdf` or `log` subscription cannot be recomputed this way and
 keeps failing its refresh; drop and recreate it.
 
+After the initial load, `CREATE` reads the committed Delta table ID before
+publishing the view. For connection or socket timeouts and service-busy
+responses such as HTTP 503, it retries only that read, not the load, after
+0.5, 1 and 1.5 seconds. A missing or unreadable ID still prevents publication.
+
 A managed lakehouse such as Fabric registers every table folder that holds a
 `_delta_log`. A CREATE cancelled before its initial load's first Delta commit
 therefore leaves the view's backing table registered over a log without a commit
@@ -2598,6 +2617,40 @@ containers, which the estimate can overstate several times over.
 
 Delta 3.2 passes such vectors without that limit, so on it no read replays a
 commit and `spark.openivm.cdf.inlineDeletionVectorBytes` has no effect.
+
+## Exact text comparisons in refresh scans
+
+Spark pushes a comparison's text literal into a Parquet scan through a Java
+string, which replaces bytes that aren't valid UTF-8 with U+FFFD. Delta records
+a file's lowest and highest text values the same way, so its data skipping can
+drop a file that holds rows a valid non-ASCII value matches (#562).
+
+In the plans OpenIVM runs itself (refreshes, maintenance and compiled
+programs), a comparison, `IN` list or prefix test of a text column is evaluated
+on the column's bytes instead, which neither Parquet nor Delta pushes into the
+scan, when:
+
+- its text isn't valid UTF-8; or
+- its text isn't ASCII and the scanned Delta version's statistics for the
+  column hold U+FFFD, which a table version is checked for once per column.
+
+Text that OpenIVM collects from rows to build such a comparison, such as the
+slices of a ranked read, is taken as its bytes, and a folded text constant that
+isn't valid UTF-8 keeps its cast. The opt-in active-keys rewrite leaves a
+non-ASCII key to its join. Delta's change feed decodes text the same way, so a
+change batch that a clocked view or a ranked read takes keys from is read again
+byte for byte when its decoded text holds U+FFFD; a batch without it is used as
+read.
+
+ASCII text and clean statistics keep their pruning. The rewrite runs only on
+the session clones OpenIVM uses for its own work: queries that users and dbt
+run in the same session are never changed.
+
+A WINDOW_PARTITION refresh that would replace partitions with `REPLACE WHERE`
+keeps its compiled program instead when the view's statistics could misplace
+one of its text keys, because Delta picks the files `REPLACE WHERE` replaces
+by those statistics. Set `spark.openivm.optimizer.textScanGuard.enabled=false`
+to push those comparisons into the scan as before.
 
 ## CDF window net-change detection
 

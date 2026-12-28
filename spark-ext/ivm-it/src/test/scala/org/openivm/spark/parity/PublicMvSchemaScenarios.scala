@@ -2,7 +2,6 @@ package org.openivm.spark.parity
 
 import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.catalog.CatalogTableType
-import org.openivm.spark.commands.CommandConcurrencyInjection
 import org.openivm.spark.common.{
   DeltaTableVersion,
   MvCatalog,
@@ -284,16 +283,17 @@ abstract class PublicMvSchemaScenarios extends IvmParitySpecBase("public-mv-sche
         """SELECT a.bucket, a.total, l.label FROM ps_snapshot_upstream a
           |JOIN ps_snapshot_labels l ON a.bucket = l.bucket""".stripMargin
       val createUpstream = s"CREATE MATERIALIZED VIEW default.ps_snapshot_upstream AS $upstream"
+      sql(createUpstream).collect()
       if (changeFeedMode == org.openivm.spark.common.ChangeFeedMode.Intercept) {
-        // A backing table without a feed must already be at its published version.
-        val path = s"$warehouseDir/Tables/default/ps_snapshot_upstream__ivm_data"
-        CommandConcurrencyInjection.withAfterCreateDataWrite {
-          sql(s"ALTER TABLE delta.`$path` SET TBLPROPERTIES ('delta.enableChangeDataFeed' = 'false')").collect()
-        }(sql(createUpstream).collect())
+        // Model a legacy published target, not an external mutation of CREATE's attested commit.
+        val legacy = metadata("ps_snapshot_upstream")
+        sql(s"ALTER TABLE delta.`${legacy.location}` SET TBLPROPERTIES ('delta.enableChangeDataFeed' = 'false')")
+          .collect()
+        MvCatalog.advance(spark, legacy.name, DeltaTableVersion.requireLatest(spark, legacy.location))
         sql(s"SHOW TBLPROPERTIES delta.`${metadata("ps_snapshot_upstream").location}` ('delta.enableChangeDataFeed')")
           .head()
           .getString(1) shouldBe "false"
-      } else sql(createUpstream)
+      }
       sql(s"CREATE MATERIALIZED VIEW default.ps_snapshot_downstream AS $downstream")
       assertBackingState("ps_snapshot_upstream", upstream)
       assertPublicResult("ps_snapshot_downstream", downstream)
