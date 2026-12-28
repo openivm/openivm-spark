@@ -1280,8 +1280,7 @@ and schema, and the input could lie there when the listed name spells them;
 elsewhere, when the input's database or the folder that holds its table carries
 the listed name. If the database is still missing, the statement fails with
 `ListedDatabaseUnresolvedException` before it records anything, rather than read
-the input exactly; a definition that relation-local inputs cannot serve keeps
-the usual path, which the list does not change, and is not refused. Run it
+the input exactly. An unsupported definition cannot bypass that check. Run it
 again, or remove the database from the list in an
 environment that lacks it. Such a statement likewise reads its definition again
 when the catalog misses one of its inputs, and fails if the input is still

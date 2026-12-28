@@ -714,8 +714,7 @@ private[commands] object DeltaInputs extends Logging {
       val listed          = Some(new Listing(spark, view, defines = existing.isEmpty))
       val leaves          = occurrences(query).groupBy(_._1).toSeq.sortBy(_._1)
       lazy val maintained = DeltaSourcePolicy.managedTargets(spark)
-      // A listed database still missing refuses the statement only for a definition the signed input program serves:
-      // one it cannot serve keeps the usual path, which the list does not change.
+      // Preserve the catalog refusal rather than reporting a missing signed plan for an unresolved source.
       val refusals = scala.collection.mutable.ArrayBuffer.empty[ListedDatabaseUnresolvedException]
       val inputs = leaves.flatMap { case (name, uses) =>
         for {
