@@ -326,10 +326,11 @@ class NestedWindowRefreshCdfSpec extends IvmParitySpecBase("nested-window-refres
       "WITH p AS (SELECT k, t, v, ROW_NUMBER() OVER (PARTITION BY k ORDER BY t, struct(*)) rn FROM nwr_peer_src) "
     val grouped = base + ", g AS (SELECT k, MAX(v) v, MAX(rn) n FROM p GROUP BY k) "
     val views = Seq(
-      "nwr_peer_rank"  -> (base + "SELECT k,t,v,rn,RANK() OVER (ORDER BY k) r FROM p"),
-      "nwr_peer_dense" -> (base + "SELECT k,t,v,rn,DENSE_RANK() OVER (ORDER BY k) r FROM p"),
-      "nwr_peer_lag"   -> (grouped + "SELECT k,v,n,LAG(v) OVER (ORDER BY k) prior_v FROM g"),
-      "nwr_peer_lead"  -> (grouped + "SELECT k,v,n,LEAD(v) OVER (ORDER BY k) next_v FROM g")
+      "nwr_peer_rank"   -> (base + "SELECT k,t,v,rn,RANK() OVER (ORDER BY k) r FROM p"),
+      "nwr_peer_dense"  -> (base + "SELECT k,t,v,rn,DENSE_RANK() OVER (ORDER BY k) r FROM p"),
+      "nwr_peer_copies" -> (base + "SELECT k,t,RANK() OVER (ORDER BY k) r FROM p WHERE rn <= 4"),
+      "nwr_peer_lag"    -> (grouped + "SELECT k,v,n,LAG(v) OVER (ORDER BY k) prior_v FROM g"),
+      "nwr_peer_lead"   -> (grouped + "SELECT k,v,n,LEAD(v) OVER (ORDER BY k) next_v FROM g")
     )
     maintains(
       views,
@@ -342,19 +343,20 @@ class NestedWindowRefreshCdfSpec extends IvmParitySpecBase("nested-window-refres
       )
     )
     views.foreach { case (view, _) =>
-        val version = mvDataVersion(view)
-        val path    = mvDataLocation(view)
-        def rows(at: Long) = spark.read.format("delta").option("versionAsOf", at).load(path)
-        val after   = rows(version)
-        val before  = rows(version - 1L)
-        val changes = spark.read.format("delta").option("readChangeFeed", "true").option("startingVersion", version).load(path)
-        Seq("delete" -> before.exceptAll(after), "insert" -> after.exceptAll(before)).foreach { case (kind, expected) =>
-          val actual = changes.where(s"_change_type = '$kind'").selectExpr(after.columns: _*)
-          withClue(s"$view $kind images: ") {
-            actual.exceptAll(expected).count() shouldBe 0L
-            expected.exceptAll(actual).count() shouldBe 0L
-          }
+      val version        = mvDataVersion(view)
+      val path           = mvDataLocation(view)
+      def rows(at: Long) = spark.read.format("delta").option("versionAsOf", at).load(path)
+      val after          = rows(version)
+      val before         = rows(version - 1L)
+      val changes =
+        spark.read.format("delta").option("readChangeFeed", "true").option("startingVersion", version).load(path)
+      Seq("delete" -> before.exceptAll(after), "insert" -> after.exceptAll(before)).foreach { case (kind, expected) =>
+        val actual = changes.where(s"_change_type = '$kind'").selectExpr(after.columns.toIndexedSeq: _*)
+        withClue(s"$view $kind images: ") {
+          actual.exceptAll(expected).count() shouldBe 0L
+          expected.exceptAll(actual).count() shouldBe 0L
         }
+      }
     }
     Seq("nwr_peer_lag", "nwr_peer_lead").foreach { view =>
       spark.read

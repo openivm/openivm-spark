@@ -4186,6 +4186,38 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       }
       // A fixed UNION member may share the leading key, but never the positive rank.
       val fields = ordinal.filter(_.hasConstant).fold(writeFields)(o => Seq(o.rank))
+      if (ordinal.exists(_.function != OrdinalSuffix.Number)) {
+        val sign = DistinctPresence.SignColumn
+        val net = planner.stage(
+          NetProjection.consolidated(
+            current.rows
+              .withColumn(sign, org.apache.spark.sql.functions.lit(1L))
+              .unionByName(prior.withColumn(sign, org.apache.spark.sql.functions.lit(-1L)))
+          ),
+          "window_changed_images"
+        )
+        verifyTarget()
+        if (net.size != 0L) {
+          val predicate = prior.queryExecution.analyzed match {
+            case Filter(condition, _) =>
+              condition.transform { case a: AttributeReference => a.withQualifier(Nil) }.sql
+            case _ => throw new Unproven("Missing window repair boundary")
+          }
+          CompactCdfWrite.publishWindowImages(
+            sized(current.rows, current.bytes),
+            NetProjection.images(net.rows),
+            meta,
+            head.version,
+            predicate
+          )
+        }
+        profile.appendStep(
+          "window_execution_scope",
+          s"scope=affected_partitions;changed_tuples=${net.size};selected_rows=${fresh.size}",
+          0L
+        )
+        return
+      }
       // Inserts into the nullable side may displace a NULL-extended row.
       // Only append after ruling out *every* prior row of the complete keys.
       // Reuse a non-empty probe for the ordinary multiset comparison.
