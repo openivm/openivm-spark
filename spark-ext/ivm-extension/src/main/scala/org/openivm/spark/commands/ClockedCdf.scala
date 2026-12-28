@@ -535,7 +535,7 @@ private[commands] object ClockedCdf {
       val textWindow = pinned.sources.exists(plan.textWindow) || checkGroups
       if (textWindow && proofQuery.isEmpty) {
         val prior = pinned.before(batches).withCollectedHistory(spark, agedNames)
-        val cut   = new ExactTextCdf.ClockedWindow(meta, prior, meta.properties(Property))
+        val cut   = new ExactTextCdf.ClockedWindow(spark, meta, prior, meta.properties(Property))
         if (
           !cut.known && (checkGroups || prior.properties
             .get(CdfCreateSnapshots.Property) != meta.properties.get(CdfCreateSnapshots.Property))
@@ -634,7 +634,7 @@ private[commands] object ClockedCdf {
         head
       ).map {
         case u: Update if textWindow =>
-          u.copy(textWindow = Some(new ExactTextCdf.ClockedWindow(meta, pinned, state(Property))))
+          u.copy(textWindow = Some(new ExactTextCdf.ClockedWindow(spark, meta, pinned, state(Property))))
         case other => other
       }
     }

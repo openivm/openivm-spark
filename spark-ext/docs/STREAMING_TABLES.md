@@ -439,9 +439,10 @@ keeps a full copy of its state store. Each pass records the entries it deleted,
 with their file counts and bytes, in the archive's
 `_openivm-archive-pruned-v1.json`. Archives that an earlier build kept whole are
 eligible at the table's next DROP or rebuild only when their readable definition
-agrees with the archive event's complete target binding. An unreadable or
-disagreeing definition logs a warning and leaves that archive's payload and
-pruning receipt untouched, without preventing other verified archives from
+agrees with the archive event's complete target binding. Both records must
+contain exactly one complete JSON value, with no trailing non-whitespace data.
+An unreadable record or disagreeing definition logs a warning and leaves that
+archive's payload and pruning receipt untouched, without preventing other verified archives from
 being reclaimed. Unknown entries and the live checkpoint are left alone.
 A pass that fails leaves what remains for the next one.
 An interrupted DROP retries pruning after verifying its existing archive,

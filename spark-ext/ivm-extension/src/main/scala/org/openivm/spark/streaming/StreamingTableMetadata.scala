@@ -1,6 +1,6 @@
 package org.openivm.spark.streaming
 
-import com.fasterxml.jackson.databind.{JsonNode, ObjectMapper}
+import com.fasterxml.jackson.databind.{DeserializationFeature, JsonNode, ObjectMapper}
 import com.fasterxml.jackson.databind.node.ObjectNode
 import org.apache.hadoop.fs.{FileSystem, Path}
 import org.apache.spark.sql.SparkSession
@@ -1843,6 +1843,12 @@ object StreamingTableMetadata {
 
   private val CheckpointData = Set("state", "offsets", "commits", "metadata", "sources", "openivm-sink")
 
+  private def readArchiveText(fs: FileSystem, path: Path): String = {
+    val text = readText(fs, path)
+    Mapper.reader().withFeatures(DeserializationFeature.FAIL_ON_TRAILING_TOKENS).readTree(text)
+    text
+  }
+
   /** Deletes Spark's checkpoint data, its offsets, commits, state store and metadata, from each archived checkpoint of
     * the table `archived` was archived for, keeping the OpenIVM records later operations read there: the archive
     * event, the `_openivm` definition and a DROP's retirement proof (#513). A moved checkpoint is evidence for
@@ -1866,7 +1872,7 @@ object StreamingTableMetadata {
               fs.makeQualified(dir) != live && !fs.getFileLinkStatus(dir).isSymlink &&
               fs.exists(file) && fs.getFileLinkStatus(file).isFile
             ) {
-              val event = Mapper.readTree(readText(fs, file))
+              val event = Mapper.readTree(readArchiveText(fs, file))
               if (
                 event.path("format").asText() == "openivm-streaming-checkpoint-archive" &&
                 event.path("formatVersion").asInt() == 1 &&
@@ -1878,7 +1884,7 @@ object StreamingTableMetadata {
                 if (!fs.exists(definition) || !fs.getFileLinkStatus(definition).isFile)
                   log.warn(s"openivm streaming: cannot prove archived checkpoint $dir without a regular definition")
                 else {
-                  val owner = parseManifest(readText(fs, definition), target.sqlIdentifier).target
+                  val owner = parseManifest(readArchiveText(fs, definition), target.sqlIdentifier).target
                   if (
                     owner.identity == target.identity &&
                     event.path("target") == archiveTarget(
