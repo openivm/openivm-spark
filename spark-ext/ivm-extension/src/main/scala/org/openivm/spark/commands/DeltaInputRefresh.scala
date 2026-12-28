@@ -984,7 +984,8 @@ private[commands] object DeltaInputRefresh {
       resume: Boolean,
       lossy: Boolean
   ): Result = {
-    val view                     = metaName(meta.name)
+    val view = metaName(meta.name)
+    if (resume || lossy) DeltaInputs.requireHistory(view, meta.properties(Property))
     val (sources, schemas, _, _) = MvCommandHelper.collectSourceSchemas(query)
     require(sources == meta.sourceTables, "Delta input lineage changed")
     val inventory  = MvCatalog.list(spark)
@@ -1283,6 +1284,7 @@ private[commands] object DeltaInputRefresh {
     val rebuild =
       if (!unproven) None
       else {
+        DeltaInputs.requireHistory(view, meta.properties(Property))
         lazy val detail = changedRows
           .map(_.getMessage)
           .orElse(unreadableCut)
@@ -1543,6 +1545,13 @@ private[commands] object DeltaInputRefresh {
             }
         }
       }
+    instruction match {
+      case update: ClockedCdf.Update if update.keepsHistory =>
+        if (spark.conf.get(FeatureGate.HistoryInViewKey, "false").toBoolean)
+          cut = cut.copy(encoded = DeltaInputs.markHistory(cut.encoded))
+      case ClockedCdf.Unchanged if cut.active.isEmpty =>
+      case _                                          => DeltaInputs.requireHistory(view, cut.encoded)
+    }
     if (deferredRepair.nonEmpty) CdfWatermarkCatalog.putAll(spark, view, deferredRepair)
     cut.pinned.verify(spark)
     scope.verifyRoots(spark)

@@ -1,6 +1,8 @@
 package org.openivm.spark.commands
 
 import java.time.{Instant, LocalDateTime, ZoneId}
+import java.time.temporal.ChronoUnit
+import scala.util.Try
 
 import org.apache.spark.sql.{DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.expressions.{
@@ -16,6 +18,7 @@ import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.catalyst.util.DateTimeUtils
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
 import org.apache.spark.sql.types.{DateType, StringType, TimestampNTZType, TimestampType}
+import org.openivm.spark.common.MvMetadata
 
 /** The statement clock one OpenIVM write evaluated.
   *
@@ -32,6 +35,55 @@ private[spark] object EvaluationClock {
   val UnboundClock = EvaluationClock(dependent = true, micros = None, binding = Unbound)
 
   @volatile private var fixedClock: Option[Instant] = None
+  val InstantKey                                    = "spark.openivm.evaluationClock.instant"
+  val MaxAgeKey                                     = "spark.openivm.evaluationClock.maxAgeSeconds"
+  val LastBound                                     = "_ivm_last_bound_clock_micros"
+  private val statementPin                          = new ThreadLocal[Instant]
+
+  def pinned: Option[Instant] = Option(statementPin.get())
+
+  def scoped[A](spark: SparkSession)(body: => A): A = {
+    val previous = pinned
+    val pin = spark.conf.getOption(InstantKey).map { value =>
+      val at = Try(Instant.parse(value))
+        .getOrElse(
+          throw new IllegalArgumentException(s"$InstantKey requires an ISO-8601 instant, got '$value'")
+        )
+        .truncatedTo(ChronoUnit.MICROS)
+      val maxAge = Try(spark.conf.get(MaxAgeKey, "3600").toLong).toOption
+        .filter(_ > 0L)
+        .getOrElse(
+          throw new IllegalArgumentException(s"$MaxAgeKey must be a positive number of seconds")
+        )
+      val wall = Instant.now()
+      require(!at.isAfter(wall), s"$InstantKey=$at is later than $wall")
+      require(
+        java.time.Duration.between(at, wall).getSeconds < maxAge,
+        s"$InstantKey=$at is stale ($MaxAgeKey=$maxAge)"
+      )
+      Try(DateTimeUtils.instantToMicros(at))
+        .map(DateTimeUtils.microsToInstant)
+        .getOrElse(
+          throw new IllegalArgumentException(s"$InstantKey=$at is outside the supported timestamp range")
+        )
+    }
+    pin.fold(statementPin.remove())(statementPin.set)
+    try body
+    finally previous.fold(statementPin.remove())(statementPin.set)
+  }
+
+  def recorded(clock: EvaluationClock): Map[String, String] =
+    if (clock.dependent) clock.micros.map(v => LastBound -> v.toString).toMap else Map.empty
+
+  def requireForward(meta: MvMetadata): Unit = pinned.foreach { at =>
+    val bound = meta.properties.get(LastBound).map(v => DateTimeUtils.microsToInstant(v.toLong))
+    (ClockedCdf.recordedInstant(meta).toSeq ++ bound).foreach { previous =>
+      require(
+        !at.isBefore(previous),
+        s"$InstantKey=$at precedes the recorded instant $previous of ${MvCommandHelper.metaName(meta.name)}"
+      )
+    }
+  }
 
   /** Runs `body` with the clock of every CREATE and REFRESH fixed at `instant`. For tests. */
   def withFixedClock[A](instant: Instant)(body: => A): A = synchronized {
@@ -42,7 +94,7 @@ private[spark] object EvaluationClock {
   }
 
   /** The instant a CREATE or REFRESH evaluates its clock at. */
-  def instant(): Instant = fixedClock.getOrElse(Instant.now())
+  def instant(): Instant = pinned.orElse(fixedClock).getOrElse(Instant.now())
 
   def now(): Long = DateTimeUtils.instantToMicros(instant())
 
