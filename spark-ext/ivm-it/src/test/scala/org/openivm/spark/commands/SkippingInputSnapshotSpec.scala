@@ -109,9 +109,9 @@ class SkippingInputSnapshotSpec extends IvmParitySpecBase("skipping-input-snapsh
       feed.append(Seq(s"(${10 + i}, 'accepted')"))
       refresh(view)
       checked(view, query, Map(feed.input -> feed.ledger))
-      val saved = entries(view).head.get("compensation")
+      val saved  = entries(view).head.get("compensation")
       val layers = Option(saved.get("generations")).fold(Vector(saved))(_.elements().asScala.toVector)
-      val fresh = layers.filterNot(g => previous(g.get("path").asText()))
+      val fresh  = layers.filterNot(g => previous(g.get("path").asText()))
       previous = layers.map(_.get("path").asText()).toSet
       fresh.map(_.get("rows").asLong()).sum
     }

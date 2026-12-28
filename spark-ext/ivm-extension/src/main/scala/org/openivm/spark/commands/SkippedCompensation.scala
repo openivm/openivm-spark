@@ -7,7 +7,7 @@ import org.apache.spark.sql.{Column, DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.expressions.{Attribute, Expression}
 import org.apache.spark.sql.catalyst.plans.logical.Filter
 import org.apache.spark.sql.delta.{DeltaLog, Snapshot}
-import org.apache.spark.sql.functions.{broadcast, col, lit, xxhash64}
+import org.apache.spark.sql.functions.{broadcast, col, count, lit, max, min, when, xxhash64}
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
 import org.apache.spark.sql.types.{
   ArrayType,
@@ -51,6 +51,10 @@ import scala.util.control.NonFatal
 private[commands] object SkippedCompensation {
   val Sign = "_openivm_sign"
 
+  final case class Span(column: String, low: Long, high: Long) {
+    require(low <= high, "Invalid skipped-change range")
+  }
+
   /** A written generation: the Delta table at `path`, which holds `rows` signed rows at version 0, `minus` of them
     * negative, in `bytes` of files when the cut that names it recorded them.
     */
@@ -59,7 +63,8 @@ private[commands] object SkippedCompensation {
       tableId: String,
       rows: Long,
       bytes: Option[Long] = None,
-      minus: Option[Long] = None
+      minus: Option[Long] = None,
+      span: Option[Span] = None
   ) {
     def key: String = s"$path:$tableId:$rows"
 
@@ -67,16 +72,17 @@ private[commands] object SkippedCompensation {
       saved.put("path", path).put("table_id", tableId).put("rows", rows)
       bytes.foreach(saved.put("bytes", _))
       minus.foreach(saved.put("minus", _))
+      span.foreach(r => saved.putObject("range").put("column", r.column).put("low", r.low).put("high", r.high))
     }
   }
 
   /** The compensation a cut names: generations whose signed rows sum to it, oldest first. A refresh whose skipped
     * commits change it adds only their rows, as a new generation, instead of rewriting the others (#510). More than one
-    * generation holds no minus row, so their plus rows apply without netting them against each other.
+    * generation can hold signed rows only when disjoint ranges prove no rows can cancel across generations.
     */
   final case class Layers(generations: Vector[Generation]) {
     require(generations.nonEmpty, "A skipped-change compensation names at least one generation")
-    require(generations.size == 1 || minusFree, "Layered skipped-change compensation holds a minus row")
+    require(generations.size == 1 || minusFree || ordered(generations).isDefined, "Overlapping signed compensation")
 
     def key: String = generations.map(_.key).mkString("+")
 
@@ -126,7 +132,16 @@ private[commands] object SkippedCompensation {
       saved.get("table_id").asText(),
       saved.get("rows").asLong(),
       Some(saved.path("bytes")).filter(_.isIntegralNumber).map(_.asLong()),
-      Some(saved.path("minus")).filter(_.isIntegralNumber).map(_.asLong())
+      Some(saved.path("minus")).filter(_.isIntegralNumber).map(_.asLong()),
+      Option(saved.get("range")).map { r =>
+        require(
+          r.path("column").isTextual && Seq("low", "high").forall(k =>
+            r.path(k).isIntegralNumber && r.path(k).canConvertToLong
+          ),
+          "Invalid skipped-change range"
+        )
+        Span(r.get("column").asText(), r.get("low").asLong(), r.get("high").asLong())
+      }
     )
   }
 
@@ -239,20 +254,16 @@ private[commands] object SkippedCompensation {
 
   /** `rows`, an input's projected snapshot, as its reader's accepted rows under `layers`. */
   def applyTo(spark: SparkSession, rows: DataFrame, layers: Layers, view: String = ""): DataFrame = {
-    val columns = rows.columns.toSeq
-    val (plus, unmatched) =
-      if (layers.generations.size > 1) sides(spark, layers.generations, columns, view)._1 -> None
-      else {
-        val only   = layers.generations.head
-        val signed = read(spark, only, view)
-        side(signed, 1, columns) -> Some(side(signed, -1, columns)).filterNot(_ => only.minus.contains(0L))
-      }
+    val columns          = rows.columns.toSeq
+    val (plus, negative) = sides(spark, layers.generations, columns, view)
+    val unmatched        = Some(negative).filterNot(_ => layers.minusFree)
     val kept = unmatched.fold(rows) { signed =>
       // Compared and hashed as the snapshot's own types.
       val minus = signed.select(rows.schema.fields.toSeq.map { f =>
         col(DistinctPresence.quote(f.name)).cast(f.dataType).as(f.name)
       }: _*)
-      val removed = minus.count()
+      val removed =
+        if (layers.generations.forall(_.minus.nonEmpty)) layers.generations.flatMap(_.minus).sum else minus.count()
       if (removed == 0L) rows
       else if (removed > RoutedMinusRows || !rows.schema.fields.forall(f => hashable(f.dataType)))
         FloatingPointBits.exceptAll(rows, minus)
@@ -295,10 +306,33 @@ private[commands] object SkippedCompensation {
   def passed(spark: SparkSession, generation: Generation, kept: DataFrame => DataFrame, view: String): Boolean =
     kept(read(spark, generation, view)).limit(1).count() == 0L
 
-  /** `generations`, which hold no minus row, merged until at most `limit` remain: each time the adjacent two with the
-    * fewest rows, the newer two on a tie. A row is so rewritten about log2(rows / limit) times, and an older generation
-    * stays whole until the window passes it. A merge keeps only the rows `kept` admits; the generations in `fresh`,
-    * written by this refresh and named by no cut, go as soon as a merge replaces them.
+  // Range bounds cover all signed rows, including both images of updates. NULLs or missing legacy
+  // bounds cannot prove disjointness. Use exact multiset netting wherever ranges might intersect.
+  private def ordered(gs: Vector[Generation]): Option[Vector[Generation]] = {
+    val bounds = gs.flatMap(_.span)
+    if (bounds.size != gs.size || bounds.map(_.column).distinct.size != 1) None
+    else {
+      val sorted = gs.sortBy(_.span.get.low)
+      Some(sorted).filter(_.zip(sorted.drop(1)).forall { case (a, b) => a.span.get.high < b.span.get.low })
+    }
+  }
+
+  /** Prior generations that sort strictly before, might cancel, or sort strictly after `added`. */
+  def affected(
+      prior: Vector[Generation],
+      added: Generation
+  ): (Vector[Generation], Vector[Generation], Vector[Generation]) =
+    (for {
+      r      <- added.span
+      sorted <- ordered(prior) if sorted.head.span.get.column == r.column
+    } yield {
+      val (before, rest)   = sorted.span(_.span.get.high < r.low)
+      val (overlap, after) = rest.span(_.span.get.low <= r.high)
+      (before, overlap, after)
+    }).getOrElse((Vector.empty, prior, Vector.empty))
+
+  /** Merge the smallest adjacent pair until the generation count fits. Their rows were already netted:
+    * either both hold only plus rows or their ranges are disjoint.
     */
   def capped(
       spark: SparkSession,
@@ -310,14 +344,19 @@ private[commands] object SkippedCompensation {
       fresh: Set[String],
       view: String
   ): Vector[Generation] = {
-    require(generations.size <= 1 || generations.forall(_.minus.contains(0L)), "Only plus rows merge without netting")
+    require(
+      generations.size <= 1 || generations.forall(_.minus.contains(0L)) || ordered(generations).contains(generations),
+      "Unordered signed compensation"
+    )
     var current = generations
     var written = fresh
     while (current.size > math.max(1, limit)) {
-      val at     = (0 until current.size - 1).maxBy(i => (-(current(i).rows + current(i + 1).rows), i))
-      val pair   = current.slice(at, at + 2)
-      val rows   = pair.map(g => kept(side(read(spark, g, view), 1, columns))).reduce(_.unionByName(_))
-      val merged = writeNonEmpty(spark, location, rows.withColumn(Sign, lit(1)))
+      val at   = (0 until current.size - 1).maxBy(i => (-(current(i).rows + current(i + 1).rows), i))
+      val pair = current.slice(at, at + 2)
+      val rows = pair
+        .map(g => kept(read(spark, g, view)).select((columns :+ Sign).map(c => col(DistinctPresence.quote(c))): _*))
+        .reduce(_.unionByName(_))
+      val merged = writeNonEmpty(spark, location, rows)
       pair.filter(g => written.contains(g.path)).foreach(discard(spark, _))
       written ++= merged.map(_.path)
       current = current.take(at) ++ merged.toVector ++ current.drop(at + 2)
@@ -364,8 +403,19 @@ private[commands] object SkippedCompensation {
     val stored = read(spark, written)
     if (!stored.columns.contains(Sign)) written.copy(rows = stored.count())
     else {
-      val signs = stored.groupBy(col(Sign)).count().collect().map(r => r.getInt(0) -> r.getLong(1)).toMap
-      written.copy(rows = signs.values.sum, minus = Some(signs.getOrElse(-1, 0L)))
+      val key = stored.schema.fields.collectFirst {
+        case f if f.name != Sign && Set[DataType](ByteType, ShortType, IntegerType, LongType)(f.dataType) => f.name
+      }
+      val counts = Seq(count(lit(1)), count(when(col(Sign) === -1, 1)))
+      val stats = counts ++ key.toSeq.flatMap { name =>
+        val c = col(DistinctPresence.quote(name)).cast(LongType)
+        Seq(count(c), min(c), max(c))
+      }
+      val values = stored.agg(stats.head, stats.tail: _*).head()
+      val total  = values.getLong(0)
+      val span =
+        key.filter(_ => total > 0L && values.getLong(2) == total).map(Span(_, values.getLong(3), values.getLong(4)))
+      written.copy(rows = total, minus = Some(values.getLong(1)), span = span)
     }
   }
 

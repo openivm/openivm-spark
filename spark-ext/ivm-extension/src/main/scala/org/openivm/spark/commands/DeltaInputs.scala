@@ -1074,38 +1074,37 @@ private[commands] object DeltaInputs extends Logging {
         case generations if risen => generations.dropWhile(SkippedCompensation.passed(spark, _, kept, view))
         case generations          => generations
       }
-      // The whole compensation, netted again as one generation.
-      def renetted(added: Seq[SkippedCompensation.Generation]): Vector[SkippedCompensation.Generation] = {
-        val (before, after) = SkippedCompensation.sides(spark, earlier ++ added, columns, view)
-        val skipped         = files.filter(_ => added.isEmpty)
-        val plus            = (kept(before) +: skipped.map(f => projected(f._1))).reduce(_.unionByName(_))
-        val minus           = (kept(after) +: skipped.map(f => projected(f._2))).reduce(_.unionByName(_))
-        SkippedCompensation.writeNonEmpty(spark, location, SkippedCompensation.net(plus, minus)).toVector
-      }
       val generations =
         if (files.isEmpty) earlier
-        else if (earlier.nonEmpty && !earlier.forall(_.minus.contains(0L))) renetted(Nil)
         else {
           val plus  = files.map(f => projected(f._1)).reduce(_.unionByName(_))
           val minus = files.map(f => projected(f._2)).reduce(_.unionByName(_))
-          val rows  = SkippedCompensation.net(plus, minus)
-          SkippedCompensation.writeNonEmpty(spark, location, rows) match {
+          SkippedCompensation.writeNonEmpty(spark, location, SkippedCompensation.net(plus, minus)) match {
             case None => earlier
-            case Some(added) if earlier.isEmpty || added.minus.contains(0L) =>
+            case Some(added) =>
+              val (before, overlap, after) =
+                if (added.minus.contains(0L) && earlier.forall(_.minus.contains(0L)))
+                  (earlier, Vector.empty, Vector.empty)
+                else SkippedCompensation.affected(earlier, added)
+              val fresh =
+                if (overlap.isEmpty) Some(added)
+                else {
+                  val (p, m) = SkippedCompensation.sides(spark, overlap :+ added, columns, view)
+                  val merged =
+                    SkippedCompensation.writeNonEmpty(spark, location, SkippedCompensation.net(kept(p), kept(m)))
+                  SkippedCompensation.discard(spark, added)
+                  merged
+                }
               SkippedCompensation.capped(
                 spark,
                 location,
-                earlier :+ added,
+                before ++ fresh ++ after,
                 FeatureGate.compensationGenerations(spark),
                 columns,
                 kept,
-                Set(added.path),
+                fresh.map(_.path).toSet,
                 view
               )
-            case Some(added) =>
-              val netted = renetted(Seq(added))
-              SkippedCompensation.discard(spark, added)
-              netted
           }
         }
       restarted.copy(compensation = SkippedCompensation.Layers.of(generations), pruned = floor)
