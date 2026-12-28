@@ -5,9 +5,7 @@ import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, Complete, Count, Sum}
 import org.apache.spark.sql.catalyst.plans.Inner
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, Join, LogicalPlan}
-import org.apache.spark.sql.functions.col
 import org.apache.spark.sql.types.{ByteType, DateType, IntegerType, LongType, ShortType, TimestampType}
-import org.openivm.spark.common.{ChangeWatermark, DeltaTableVersion}
 
 import java.util.Collections
 import scala.util.Try
@@ -91,50 +89,8 @@ private[commands] object SlidingClockAggregate extends PredicateHelper {
 
   def rows(shape: Shape, input: ClockedCdf.Inputs, from: Long, to: Long): Option[DataFrame] = {
     val spark = input.spark
-    val zone  = spark.sessionState.conf.sessionLocalTimeZone
-    val batch = input.batches.headOption
-    if (
-      batch.exists(b =>
-        !b.hasBaseline || b.endVersionInclusive <= b.startVersionExclusive ||
-          shape.sourceNames != Set(b.baseTable) || input.batches.size != 1
-      ) ||
-      !input.rowsProven || !input.regional || input.originalTables.nonEmpty || input.reconcileOwners ||
-      input.agedPrior.nonEmpty || input.policies.values.exists(_.skip) ||
-      input.pinned.sources.map(_.name).toSet != shape.sourceNames || !input.pinned.sources.forall(s =>
-        s.tracked && batch.forall(_.endVersionInclusive == s.version) &&
-          input.meta.changeWatermarks
-            .get(s.name)
-            .contains(ChangeWatermark.DeltaVersion(batch.fold(s.version)(_.startVersionExclusive)))
-      ) ||
-      DeltaTableVersion.requireLatest(spark, input.meta.location) != input.meta.lastVersion
-    ) return None
-
+    if (!ClockAggregateCuts.eligible(shape, input)) return None
     Try {
-      val edges = shape.bounds.map { b =>
-        def bound(at: Long): Literal = Literal(ClockDelta.valueAt(spark, b.right, zone, at).get, b.right.dataType)
-        val old                      = bound(from)
-        val now                      = bound(to)
-        val cmp =
-          java.lang.Long.compare(now.value.asInstanceOf[Number].longValue, old.value.asInstanceOf[Number].longValue)
-        val floor = b.isInstanceOf[GreaterThan] || b.isInstanceOf[GreaterThanOrEqual]
-        (b.withNewChildren(Seq(b.left, old)), b.withNewChildren(Seq(b.left, now)), if (floor) cmp else -cmp)
-      }
-      val zero = Seq.fill(shape.aggregate.output.size)(0L)
-      def aggregate(cut: CdfCreateSnapshots.Captured, condition: Expression): Seq[Long] = {
-        val plan   = shape.aggregate.copy(child = Filter(condition, shape.source))
-        val result = cut.initialRows(spark, plan).head()
-        shape.aggregate.output.indices.map(i => if (result.isNullAt(i)) 0L else result.getLong(i))
-      }
-      def band(entering: Boolean): Seq[Long] = {
-        val other = edges.collect {
-          case (old, _, direction) if entering && direction < 0  => Not(old): Expression
-          case (_, now, direction) if !entering && direction > 0 => Not(now): Expression
-        }
-        other.reduceOption(Or).fold(zero) { outside =>
-          val inside = edges.map(e => if (entering) e._2 else e._1).reduce(And)
-          aggregate(input.pinned, And(inside, outside))
-        }
-      }
       val prior = StatementClockProjection.previousRows(spark, input.meta)
       require(
         prior.schema.fieldNames.toSeq == shape.aggregate.output.map(_.name) && prior.schema.fields.forall(
@@ -143,23 +99,16 @@ private[commands] object SlidingClockAggregate extends PredicateHelper {
       )
       val old = prior.take(2)
       require(old.length == 1)
-      // First update the stored result at the old clock, then slide the *new* input. An inserted row
-      // that the clock immediately removes is counted in both steps with opposite signs.
-      val (removed, added) = batch.fold(zero -> zero) { b =>
-        ClockDelta
-          .changeRows(input, b)
-          .fold(reason => throw new IllegalStateException(reason), identity)
-          .fold(zero -> zero) { images =>
-            val atPriorClock = edges.map(_._1).reduce(And)
-            def imageRows(first: String, second: String): Seq[Long] = {
-              val cut = input.pinned.withInput(b.baseTable, () => images.where(col("_change_type").isin(first, second)))
-              aggregate(cut, atPriorClock)
-            }
-            imageRows("delete", "update_preimage") -> imageRows("insert", "update_postimage")
-          }
-      }
-      val leaving  = band(entering = false)
-      val entering = band(entering = true)
+      val cuts = ClockAggregateCuts.parts(shape, input, from, to)
+      def aggregate(read: Option[ClockAggregateCuts.Read]): Seq[Long] =
+        read.fold(Seq.fill(shape.aggregate.output.size)(0L)) { r =>
+          val result = r.rows(spark, shape.aggregate, shape.source).head()
+          shape.aggregate.output.indices.map(i => if (result.isNullAt(i)) 0L else result.getLong(i))
+        }
+      val removed  = aggregate(cuts.removed)
+      val added    = aggregate(cuts.added)
+      val leaving  = aggregate(cuts.leaving)
+      val entering = aggregate(cuts.entering)
       def beforeSlide(i: Int): Long = {
         val priorValue = if (old.head.isNullAt(i)) 0L else old.head.getLong(i)
         Math.addExact(Math.subtractExact(priorValue, removed(i)), added(i))
