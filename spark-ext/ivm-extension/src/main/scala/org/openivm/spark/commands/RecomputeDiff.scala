@@ -2,6 +2,7 @@ package org.openivm.spark.commands
 
 import org.apache.spark.sql.{Column, DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
+import org.apache.spark.sql.catalyst.plans.logical.statsEstimation.EstimationUtils
 import org.apache.spark.sql.delta.commands.DeletionVectorUtils
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
@@ -258,8 +259,14 @@ private[commands] object RecomputeDiff {
     val (deleted, count)    = (total(0), total(1))
     // Each shrinking tuple is one source marker, but emits a CDC delete per old copy.
     // Charge the widest UTF-8 payload for every CDC row, including expanded inserts.
+    // Rows this can't compact are sized by their count instead: they are read from the caller's cache, whose
+    // partitions they keep (WriteSizing).
     def compact(source: DataFrame): DataFrame = {
-      if (stats.isNullAt(2) || total(2) > Long.MaxValue - count) return source
+      lazy val sized = {
+        val rowBytes = EstimationUtils.getSizePerRow(source.queryExecution.analyzed.output)
+        WriteSizing.sized(source, (BigInt(deleted) + count) * rowBytes, computed = true)
+      }
+      if (stats.isNullAt(2) || total(2) > Long.MaxValue - count) return sized
       val rows   = total(2) + count
       val conf   = spark.sessionState.conf
       val budget = math.min(conf.filesOpenCostInBytes, conf.filesMaxPartitionBytes)
@@ -268,7 +275,7 @@ private[commands] object RecomputeDiff {
             if (width.isEmpty || total(3) <= budget / rows) &&
               (deleted == 0L || usesMergeVectors(spark, location)) =>
           source.coalesce(n)
-        case _ => source
+        case _ => sized
       }
     }
     val columns = schema.fieldNames.toSeq.map(n => col(quote(n)))
@@ -288,14 +295,20 @@ private[commands] object RecomputeDiff {
             s"VALUES (${names.map("d." + _).mkString(", ")})"
         else ""
       source.createOrReplaceTempView(view)
+      val sourceBytes = (BigInt(deleted) + count) * EstimationUtils.getSizePerRow(source.queryExecution.analyzed.output)
       try
         commit {
-          spark
-            .sql(
-              s"MERGE INTO delta.${quote(location)} AS v USING ${quote(view)} AS d ON d.${quote(Delete)} AND " +
-                schema.fields.map(same(_, "v", "d")).mkString(" AND ") + " WHEN MATCHED THEN DELETE" + insert
-            )
-            .collect()
+          MvCommandHelper.withSessionConf(
+            spark,
+            WriteSizing.mergeConf(spark.read.format("delta").load(location), sourceBytes)
+          ) {
+            spark
+              .sql(
+                s"MERGE INTO delta.${quote(location)} AS v USING ${quote(view)} AS d ON d.${quote(Delete)} AND " +
+                  schema.fields.map(same(_, "v", "d")).mkString(" AND ") + " WHEN MATCHED THEN DELETE" + insert
+              )
+              .collect()
+          }
           ()
         }
       finally spark.catalog.dropTempView(view)

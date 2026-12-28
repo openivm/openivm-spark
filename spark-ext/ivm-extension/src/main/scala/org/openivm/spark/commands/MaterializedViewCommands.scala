@@ -11330,11 +11330,13 @@ case class RefreshMaterializedViewCommand(
           current: DataFrame,
           filter: String,
           grid: Boolean = false,
-          stagedSingleWriter: Boolean = false
+          stagedSingleWriter: Boolean = false,
+          presized: Boolean = false
       ): Unit =
         if (filter != "false") {
           val selected     = current.where(filter)
           var singleWriter = stagedSingleWriter
+          var sized        = stagedSingleWriter || presized
           val rows =
             if (grid) CumulativeGridJoin.restrictInputs(selected)
             else if (singleWriter) {
@@ -11343,9 +11345,11 @@ case class RefreshMaterializedViewCommand(
             } else
               CompactCdfWrite(
                 selected,
-                Some((label, bytes) => profile.appendStep(label, s"estimated_bytes=$bytes", 0L))
+                Some((label, bytes) => profile.appendStep(label, s"estimated_bytes=$bytes", 0L)),
+                anyMaster = true
               ) { writers =>
                 singleWriter = writers == 1
+                sized = true
                 profile.appendStep("slice_compact_writers", s"writers=$writers", 0L)
               }
           // A clocked slice includes expired keys too. Only use the small
@@ -11374,6 +11378,7 @@ case class RefreshMaterializedViewCommand(
               else {
                 profile.appendStep("grid_target_covered", "", 0L)
                 CompactCdfWrite.forCoveredGrid(rows, meta) { writers =>
+                  sized = true
                   profile.appendStep("grid_compact_writers", s"writers=$writers", 0L)
                 }
               }
@@ -11383,7 +11388,10 @@ case class RefreshMaterializedViewCommand(
             val writeConf =
               if (predicate == "true" || output.sparkSession.sessionState.conf.getConf(cdf)) overrides
               else overrides.updated(cdf.key, "true")
-            withSessionConf(output.sparkSession, writeConf) {
+            // A slice nothing sized by its bytes keeps the partitions its plan ends with (WriteSizing.sliceConf).
+            val sizing = if (sized) Map.empty[String, String] else WriteSizing.sliceConf(output.sparkSession)
+            if (sizing.nonEmpty) profile.appendStep("slice_optimized_write", "", 0L)
+            withSessionConf(output.sparkSession, writeConf ++ sizing) {
               output.write
                 .format("delta")
                 .option(
@@ -12336,10 +12344,12 @@ case class RefreshMaterializedViewCommand(
               profile.timeStep("clocked_slice_replace") {
                 if (clockedProgram.exists(p => ClockedUnionPartition.coversTarget(p.plan, spark, current, filter))) {
                   profile.appendStep("clocked_tag_all_matched", "", 0L)
+                  var tagged = false
                   val rows = CompactCdfWrite.forTaggedUnion(slice.selected(filter).where(filter), current) { writers =>
+                    tagged = true
                     profile.appendStep("slice_compact_writers", s"writers=$writers", 0L)
                   }
-                  overwriteKeySlice(rows, "true")
+                  overwriteKeySlice(rows, "true", presized = tagged)
                 } else {
                   val rows = slice.selected(filter)
                   val written = clockedProgram.exists(p => CalendarKeyed.dateLookups(p.plan)) &&
@@ -12565,7 +12575,13 @@ case class RefreshMaterializedViewCommand(
       if (directCdfAppend.isDefined) {
         val (batch, rows) = directCdfAppend.get
         return applyBoundedCdf(Seq(batch), "direct_cdf_projection_append", projectionAppend = true) {
-          rows.write.format("delta").mode("append").save(meta.location)
+          // A projection of the appends keeps a partition per file they read.
+          WriteSizing
+            .sized(rows, rows.queryExecution.optimizedPlan.stats.sizeInBytes, computed = false)
+            .write
+            .format("delta")
+            .mode("append")
+            .save(meta.location)
         }
       }
 
@@ -14590,6 +14606,7 @@ case class RefreshMaterializedViewCommand(
                 case _ => run()
               }
             }
+            // An INSERT or a MERGE is sized by its bytes on this refresh's own session (WriteSizing.statementConf).
             def executeSqlRowsAt(
                 plannedSql: String,
                 stmtIdx: Int,
@@ -14597,6 +14614,24 @@ case class RefreshMaterializedViewCommand(
                 fusedAggregateSources: Seq[Int] = Seq.empty,
                 sourceDispatchRule: String = "strip-execution-marker@1",
                 covers: Int = -1
+            ): Array[Row] =
+              withSessionConf(spark, WriteSizing.statementConf(spark, plannedSql)) {
+                executeStatementRowsAt(
+                  plannedSql,
+                  stmtIdx,
+                  sourceIndex,
+                  fusedAggregateSources,
+                  sourceDispatchRule,
+                  covers
+                )
+              }
+            def executeStatementRowsAt(
+                plannedSql: String,
+                stmtIdx: Int,
+                sourceIndex: Option[Int],
+                fusedAggregateSources: Seq[Int],
+                sourceDispatchRule: String,
+                covers: Int
             ): Array[Row] = {
               val typedSql = typeScalarDeltaStage(plannedSql)
               val stageSql = typedSql.getOrElse(plannedSql)
@@ -15180,8 +15215,9 @@ case class RefreshMaterializedViewCommand(
                     cascadeProducedChanges = false
                     projectedRows
                   }
+                // The projected rows keep a partition per file they read (WriteSizing).
                 executeSqlAt(
-                  s"INSERT INTO ${sqlIdent(mergeTargetId)} ($columns) $targetRows",
+                  s"INSERT INTO ${sqlIdent(mergeTargetId)} ($columns) ${WriteSizing.sizedSql(spark, targetRows)}",
                   if (stagedInsertOnly) 1 else 0,
                   sourceDispatchRule = if (union) "append-distinct-union@1" else "append-only-projection@1",
                   covers = wholeProgram
