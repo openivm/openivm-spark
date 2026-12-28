@@ -87,12 +87,10 @@ private[commands] object WriteSizing {
     * bytes after the join, so a small change into a large view still writes one file and the join keeps its
     * parallelism.
     */
-  def mergeConf(view: => DataFrame, sourceBytes: BigInt): Map[String, String] =
+  def mergeConf(spark: SparkSession, view: => DataFrame, sourceBytes: BigInt): Map[String, String] =
     try {
-      val frame = view
-      val spark = frame.sparkSession
       if (spark.sessionState.conf.numShufflePartitions <= 1) Map.empty
-      else if (writers(spark, frame.queryExecution.optimizedPlan.stats.sizeInBytes + sourceBytes.max(BigInt(0))) <= 1)
+      else if (writers(spark, view.queryExecution.optimizedPlan.stats.sizeInBytes + sourceBytes.max(BigInt(0))) <= 1)
         Map(SQLConf.SHUFFLE_PARTITIONS.key -> "1")
       else optimizedWrite(spark)
     } catch { case NonFatal(_) => Map.empty }

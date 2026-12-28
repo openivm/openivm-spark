@@ -325,7 +325,7 @@ private[commands] object RecomputeDiff {
           commit {
             MvCommandHelper.withSessionConf(
               spark,
-              WriteSizing.mergeConf(spark.read.format("delta").load(location), sourceBytes)
+              WriteSizing.mergeConf(spark, spark.read.format("delta").load(location), sourceBytes)
             ) {
               spark
                 .sql(

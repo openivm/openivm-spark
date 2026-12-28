@@ -953,7 +953,7 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
       // Keys the caller cached keep every shuffle partition while AQE may not change a cached plan's partitioning,
       // and the MERGE reads them with its source.
       val (changed, keyBytes) = WriteSizing.cachedSized(keys)
-      val sizing = WriteSizing.mergeConf(spark.table(target), (if (known) estimate else BigInt(0)) + keyBytes)
+      val sizing = WriteSizing.mergeConf(spark, spark.table(target), (if (known) estimate else BigInt(0)) + keyBytes)
       val source =
         if (sizing.contains(WriteSizing.OptimizedWrite) || !known) rows
         else WriteSizing.sized(rows, estimate, computed = false)
