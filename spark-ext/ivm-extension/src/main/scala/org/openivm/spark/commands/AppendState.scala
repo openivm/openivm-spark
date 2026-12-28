@@ -171,7 +171,7 @@ private[commands] object AppendState extends Logging {
         shape.keys.foreach(keys.add(_))
         record(input, node)
         logInfo(s"[openivm-mv] ${input.meta.name} refreshes its ${shape.name} rows from its state and appends")
-        Some(Update(plan.reason, write))
+        Some(Update(plan.reason, write, keepsHistory = shape.isInstanceOf[Kept]))
     }
   }
 

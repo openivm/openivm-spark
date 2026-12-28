@@ -218,7 +218,8 @@ private[commands] object ClockedCdf {
       step: String,
       write: () => Unit,
       uniformClock: Option[String] = None,
-      textWindow: Option[ExactTextCdf.ClockedWindow] = None
+      textWindow: Option[ExactTextCdf.ClockedWindow] = None,
+      keepsHistory: Boolean = false
   ) extends Result
   final case class RangeUpdate(pinned: CdfCreateSnapshots.Captured, prepared: RangeAggregateState.Prepared)
       extends Result

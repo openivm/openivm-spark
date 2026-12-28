@@ -3,7 +3,8 @@ package org.openivm.spark.commands
 import com.fasterxml.jackson.databind.{JsonNode, ObjectMapper}
 import org.apache.spark.OpenIvmCostCountBus
 import org.apache.spark.scheduler.{SparkListener, SparkListenerTaskEnd}
-import org.openivm.spark.common.FeatureGate
+import org.apache.spark.sql.catalyst.TableIdentifier
+import org.openivm.spark.common.{DeltaSourcePolicy, FeatureGate, MvCatalog}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 import java.util.concurrent.atomic.AtomicLong
@@ -167,6 +168,51 @@ class AppendStateSpec extends IvmParitySpecBase("append-state") with CdfMode {
     sql("INSERT INTO apst_tie VALUES (1, 10, 1, 'z'), (2, 10, 2, 'a')").collect()
     appendState(refresh("apst_tied")) shouldBe "kept:order_not_reconstructible"
     assertMvCorrect("apst_tied", query.replace(options, ""))
+  }
+
+  it("holds skipped rows only in stored groups until a reset and refuses to rebaseline them") {
+    val view  = "apst_hold_mv"
+    def cut   = MvCatalog.lookup(spark, TableIdentifier(view)).get.properties(DeltaSourcePolicy.Property)
+    def entry = json.readTree(cut).get("sources").get(0)
+    def check(expected: String): Unit =
+      assertMvCorrect(view, s"SELECT k, SUM(v) AS total FROM VALUES $expected AS t(k, v) GROUP BY k")
+    def refused(run: => Unit): Unit = {
+      val before  = cut
+      val version = mvDataVersion(view)
+      val failure = intercept[Exception](run)
+      Iterator
+        .iterate[Throwable](failure)(_.getCause)
+        .takeWhile(_ != null)
+        .exists(_.isInstanceOf[DeltaInputs.HistoryInView]) shouldBe true
+      cut shouldBe before
+      mvDataVersion(view) shouldBe version
+    }
+    spark.conf.set(FeatureGate.HistoryInViewKey, "true")
+    try {
+      sql("CREATE TABLE apst_hold (k INT, v INT) USING DELTA")
+      sql("INSERT INTO apst_hold VALUES (1, 5), (2, 9)").collect()
+      create(view, s"SELECT k, SUM(v) AS total FROM apst_hold $options GROUP BY k")
+      sql("INSERT INTO apst_hold VALUES (1, 4)").collect()
+      appendState(refresh(view)) shouldBe "grouped"
+      val since = entry.get("version").asLong()
+      entry.path("history_in_view").path("since").asLong(-1L) shouldBe since
+      sql("DELETE FROM apst_hold WHERE k = 2").collect()
+      refresh(view)
+      entry.path("accepted_source").asText() shouldBe "view_rows"
+      entry.has("compensation") shouldBe false
+      check("(1, 5), (2, 9), (1, 4)")
+      spark.conf.unset(FeatureGate.HistoryInViewKey)
+      sql("INSERT INTO apst_hold VALUES (2, 7)").collect()
+      withGate(false) { refused { refresh(view); () } }
+      refused { sql(s"ALTER MATERIALIZED VIEW $view RESUME INPUTS FROM CURRENT SNAPSHOT").collect(); () }
+      appendState(refresh(view)) shouldBe "grouped"
+      entry.path("history_in_view").path("since").asLong(-1L) shouldBe since
+      check("(1, 5), (2, 9), (1, 4), (2, 7)")
+      sql("INSERT OVERWRITE apst_hold VALUES (3, 11)").collect()
+      refresh(view)
+      entry.has("history_in_view") shouldBe false
+      check("(3, 11)")
+    } finally spark.conf.unset(FeatureGate.HistoryInViewKey)
   }
 
   it("adds appended counts, sums and extremes to its stored groups, and skips change commits") {

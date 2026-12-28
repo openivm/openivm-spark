@@ -1277,6 +1277,17 @@ per-key aggregate or join needs the summary setting above. Set
 `spark.openivm.refresh.appendState.enabled` to `false` to keep it for every
 view.
 
+`spark.openivm.refresh.appendState.historyInView.enabled` (default `false`)
+lets a ranked or grouped view keep skipped history only in its own rows.
+The first eligible append records `history_in_view.since` per snapshot input.
+On a later skip or when carrying compensation, the cut switches that input to
+`accepted_source: view_rows` instead of retaining compensation. This does not
+apply to maintained summaries. Disabling the setting cannot restore history.
+An input overwrite starts a new baseline; rebuilding while another input
+still needs the view's rows, resuming inputs, or falling back to a history
+scan fails with `[OPENIVM_HISTORY_IN_VIEW]`. If accepted appends are lost,
+`DROP` and `CREATE` restart from current snapshots **without purged rows**.
+
 #### Inputs read by path
 
 A definition can read a Delta table by its folder, as

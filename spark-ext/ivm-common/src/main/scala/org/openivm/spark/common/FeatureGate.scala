@@ -701,6 +701,7 @@ object FeatureGate {
     * the inputs' accepted history (#522). Read from the session conf. Default true.
     */
   val AppendStateEnabledKey: String = "spark.openivm.refresh.appendState.enabled"
+  val HistoryInViewKey: String      = "spark.openivm.refresh.appendState.historyInView.enabled"
 
   /** Also keep per-key aggregates a view's rows don't hold, such as MAX_BY of each key, as maintained summaries
     * under [[AppendStateEnabledKey]]. The first refresh builds them from the inputs' whole accepted history, and each
