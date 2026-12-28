@@ -987,7 +987,7 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
     val deleteCol = quote("openivm_replace_delete")
     // An absent all-NULL marker would match Delta's NULL-padded row but not qualify for insertion.
     def allNull(alias: String) = keys.map(k => s"$alias.${quote(k)} IS NULL").mkString(" AND ")
-    val targetFilter = among.fold("")(test => s" AND ($test)")
+    val targetFilter           = among.fold("")(test => s" AND ($test)")
     s"""|MERGE INTO $targetRef AS v
         |USING (
         |  SELECT ${columns.map(c => s"openivm_new.$c").mkString(", ")},
@@ -1001,7 +1001,9 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
         |         ${keys.zip(keyCols).map { case (k, c) => s"${quote(k)} AS $c" }.mkString(", ")},
         |         true AS $deleteCol
         |  FROM ${quote(changedView)} openivm_changed
-        |  WHERE NOT (${allNull("openivm_changed")}) OR EXISTS (SELECT 1 FROM $targetRef AS v WHERE ${allNull("v")}$targetFilter)
+        |  WHERE NOT (${allNull("openivm_changed")}) OR EXISTS (SELECT 1 FROM $targetRef AS v WHERE ${allNull(
+         "v"
+       )}$targetFilter)
         |) AS d
         |ON d.$deleteCol AND ${keys
          .zip(keyCols)

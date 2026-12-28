@@ -492,7 +492,10 @@ class WindowActiveKeysSpec extends AnyFunSpec with Matchers {
           actual.exceptAll(wanted).count() shouldBe 0L
           wanted.exceptAll(actual).count() shouldBe 0L
         }
-        replace("(1, 'a', 11), (NULL, NULL, 40), (NULL, NULL, 40)", "(2, 'b', 20), (1, 'a', 11), (NULL, NULL, 40), (NULL, NULL, 40)")
+        replace(
+          "(1, 'a', 11), (NULL, NULL, 40), (NULL, NULL, 40)",
+          "(2, 'b', 20), (1, 'a', 11), (NULL, NULL, 40), (NULL, NULL, 40)"
+        )
         deletionVectorFiles(spark, target) should be > 0L
         replace("(1, 'a', 12), (NULL, NULL, 41)", "(2, 'b', 20), (1, 'a', 12), (NULL, NULL, 41)")
         replace("(1, 'a', 13)", "(2, 'b', 20), (1, 'a', 13)")
