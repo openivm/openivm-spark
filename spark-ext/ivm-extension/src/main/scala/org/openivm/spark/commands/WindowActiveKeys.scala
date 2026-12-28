@@ -960,6 +960,8 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
 
   /** One MERGE that deletes every stored row of the changed keys and inserts their recomputed rows.
     * The keys travel in separate, source-typed columns so the NULL-safe match is unchanged.
+    * Only delete markers are distinct: repeated matches invoke Delta's CDF delete deduplication,
+    * which can conflate retained and inserted rows. Replacement rows must preserve multiplicity.
     */
   def keyedReplaceMerge(
       targetRef: String,
@@ -990,7 +992,7 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
          .mkString(", ")},
         |         ${keys.zip(keyCols).map { case (k, c) => s"${quote(k)} AS $c" }.mkString(", ")},
         |         true AS $deleteCol
-        |  FROM ${quote(changedView)} openivm_changed
+        |  FROM (SELECT DISTINCT ${keys.map(quote).mkString(", ")} FROM ${quote(changedView)}) openivm_changed
         |  WHERE NOT (${allNull("openivm_changed")}) OR EXISTS (SELECT 1 FROM $targetRef AS v WHERE ${allNull("v")})
         |) AS d
         |ON d.$deleteCol AND ${keys.zip(keyCols).map { case (k, c) => s"v.${quote(k)} <=> d.$c" }.mkString(" AND ")}
