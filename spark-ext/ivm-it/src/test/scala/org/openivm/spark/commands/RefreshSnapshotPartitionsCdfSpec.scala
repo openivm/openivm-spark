@@ -1,5 +1,6 @@
 package org.openivm.spark.commands
 
+import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.delta.DeltaLog
 import org.openivm.spark.common.FeatureGate
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
@@ -12,12 +13,19 @@ class RefreshSnapshotPartitionsCdfSpec extends IvmParitySpecBase("refresh-snapsh
   private val partitionsKey = MvCommandHelper.SnapshotPartitionsKey
   private val body          = "SELECT id, v + 1 AS w FROM rsp_source WHERE v > 0"
 
-  /** Refreshes the view and returns the partitions of the state the refresh left cached for it. */
+  /** Delta reads the active session when it first reconstructs a snapshot, not when it commits a version. */
   private def refreshed(): Int = {
-    sql("REFRESH MATERIALIZED VIEW rsp_view")
+    val location   = sql("DESCRIBE DETAIL rsp_source").head().getAs[String]("location")
+    var partitions = Option.empty[Int]
+    CommandConcurrencyInjection.withBeforeRefreshApply {
+      val active = SparkSession.getActiveSession.get
+      val state  = DeltaLog.forTable(active, location).getSnapshotAt(0L).stateDS
+      partitions = Some(state.rdd.getNumPartitions)
+    } {
+      sql("REFRESH MATERIALIZED VIEW rsp_view")
+    }
     assertMvCorrect("rsp_view", body)
-    val location = sql("DESCRIBE DETAIL rsp_view").head().getAs[String]("location")
-    DeltaLog.forTable(spark, location).unsafeVolatileSnapshot.stateDS.rdd.getNumPartitions
+    partitions.getOrElse(fail("refresh did not reach the apply phase"))
   }
 
   it("loads table states over few partitions and keeps the number a session sets") {
