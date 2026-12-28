@@ -12,19 +12,22 @@ class ClusterWriteSizingSpec extends IvmParitySpecBase("cluster-write-sizing") w
   override protected def sparkMaster: String = "local-cluster[1,2,1024]"
 
   override protected def extraSparkConf: Map[String, String] = Map(
-    FeatureGate.StateSyncAsyncEnabledKey                      -> "false",
-    FeatureGate.DeltaAutoCompactKey                           -> "false",
-    "spark.sql.shuffle.partitions"                            -> "500",
-    "spark.default.parallelism"                               -> "192",
-    "spark.sql.adaptive.enabled"                              -> "true",
+    FeatureGate.StateSyncAsyncEnabledKey                        -> "false",
+    FeatureGate.DeltaAutoCompactKey                             -> "false",
+    "spark.sql.shuffle.partitions"                              -> "500",
+    "spark.default.parallelism"                                 -> "192",
+    "spark.sql.adaptive.enabled"                                -> "true",
     "spark.sql.optimizer.canChangeCachedPlanOutputPartitioning" -> "false",
-    "spark.executor.extraClassPath"                           -> sys.props("java.class.path"),
+    "spark.executor.extraClassPath"                             -> sys.props("java.class.path"),
     "spark.executor.extraJavaOptions" -> ManagementFactory.getRuntimeMXBean.getInputArguments.toArray
       .map(_.toString)
       .filter(a => a.startsWith("--add-opens") || a.startsWith("--add-exports"))
       .mkString(" "),
     "spark.executorEnv.JAVA_HOME" -> sys.props("java.home"),
-    "spark.executorEnv.SPARK_SCALA_VERSION" -> scala.util.Properties.versionNumberString.split('.').take(2).mkString("."),
+    "spark.executorEnv.SPARK_SCALA_VERSION" -> scala.util.Properties.versionNumberString
+      .split('.')
+      .take(2)
+      .mkString("."),
     "spark.executorEnv.SPARK_SQL_TESTING" -> "1"
   )
 
@@ -35,8 +38,8 @@ class ClusterWriteSizingSpec extends IvmParitySpecBase("cluster-write-sizing") w
   }
 
   private def refreshFiles(view: String, query: String): Int = {
-    val log = DeltaLog.forTable(spark, new Path(mvDataLocation(view)))
-    def paths = log.update().allFiles.collect().map(_.path).toSet
+    val log    = DeltaLog.forTable(spark, new Path(mvDataLocation(view)))
+    def paths  = log.update().allFiles.collect().map(_.path).toSet
     val before = paths
     refreshMv(view)
     assertMvCorrect(view, query)
@@ -48,11 +51,16 @@ class ClusterWriteSizingSpec extends IvmParitySpecBase("cluster-write-sizing") w
     val table = "cws_projection_src"
     val view  = "cws_projection"
     def append(from: Long, files: Int): Unit =
-      spark.range(from, from + 900, 1, files).selectExpr("id", "repeat('p', 64) AS payload")
-        .write.format("delta").mode("append").saveAsTable(table)
+      spark
+        .range(from, from + 900, 1, files)
+        .selectExpr("id", "repeat('p', 64) AS payload")
+        .write
+        .format("delta")
+        .mode("append")
+        .saveAsTable(table)
     append(0L, 4)
     val query = s"SELECT id, payload FROM $table %s WHERE id %% 3 <> 0"
-    val body = query.format("WITH ('changeFeedMode'='log','skipChangeCommits'='true')")
+    val body  = query.format("WITH ('changeFeedMode'='log','skipChangeCommits'='true')")
     sql(s"CREATE MATERIALIZED VIEW $view REFRESH POLICY INCREMENTAL STRICT AS $body").collect()
     assertMvCorrect(view, query.format(""))
     append(10000L, 192)

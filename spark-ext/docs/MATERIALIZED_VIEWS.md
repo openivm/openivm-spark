@@ -2665,6 +2665,19 @@ The probe requires one exact registered CDF range per changed source and a
 matching, unambiguous schema. If it cannot prove the public row bag is
 unchanged, the normal refresh continues. Terminal windows do not run the probe.
 
+## Refresh file sizing
+
+On cluster and local masters, projection appends and staged window replacements
+use estimated or measured bytes to limit the number of writers. The target is
+`spark.databricks.delta.autoCompact.maxFileSize`. This does not require Spark
+to change the partitioning of cached plans. Already computed rows can be
+coalesced; larger inputs that still need computation are redistributed.
+
+For keyed replacements and MERGEs that would otherwise write one file per
+shuffle partition, the refresh can enable Delta optimized write for the
+statement. The session's explicit bin size is preserved. This does not set a
+table property or change the caller's session.
+
 ## Refresh timing
 
 With `spark.openivm.profile.refresh=true` and synchronous remote backup enabled,
