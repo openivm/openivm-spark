@@ -131,12 +131,14 @@ class OpenIvmRocksDBMemorySpec extends AnyFunSpec with Matchers with Eventually 
       val stores = Array.tabulate(854)(i =>
         new OpenIvmRocksDB(newDir(s"pressure-$i"), OpenIvmRocksDBConf.default, Seq("meta"), memory = memory)
       )
-      val pool   = Executors.newFixedThreadPool(32)
+      val pool = Executors.newFixedThreadPool(32)
       try {
         stores
-          .map(db => pool.submit(new Callable[Unit] {
-            override def call(): Unit = { db.load(); () }
-          }))
+          .map(db =>
+            pool.submit(new Callable[Unit] {
+              override def call(): Unit = { db.load(); () }
+            })
+          )
           .foreach(_.get(2, TimeUnit.MINUTES))
         val writes = stores.zipWithIndex.map { case (db, i) =>
           pool.submit(new Callable[Unit] {
