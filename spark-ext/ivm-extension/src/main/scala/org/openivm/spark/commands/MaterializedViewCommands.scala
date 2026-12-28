@@ -13120,6 +13120,19 @@ case class RefreshMaterializedViewCommand(
         }
         Seq.empty
       }
+      // The diff's prior image and its MERGE must start from one proven target cut, and
+      // publication must find only that MERGE after it. A retry proves the cut again.
+      def writeRecomputeDiff(current: DataFrame, target: StructType): Unit = {
+        val output  = new MvStateLag.ProjectionTarget(spark, name, meta)
+        val prior   = spark.read.format("delta").option("versionAsOf", output.readVersion).load(meta.location)
+        val changed = RecomputeDiff.changes(current, prior, target).persist()
+        try {
+          val (shrunk, appended) = RecomputeDiff.write(spark, meta.location, changed, target, Some(output))
+          projectionOutput = Some(output)
+          profile.appendStep("recompute_diff", s"shrunk_rows=$shrunk;appended_rows=$appended", 0L)
+        } finally changed.unpersist()
+      }
+
       def publishRanges(
           pinned: CdfCreateSnapshots.Captured,
           update: RangeAggregateState.Prepared,
@@ -14341,18 +14354,6 @@ case class RefreshMaterializedViewCommand(
             !plan.exists(_.expressions.exists(_.exists(FullSourceSnapshot.changesWithoutCommit)))
           }
           .map(plan => org.apache.spark.sql.openivm.StreamingDatasetAccess.ofRows(spark, plan) -> target)
-      }
-      // The diff's prior image and its MERGE must start from one proven target cut, and
-      // publication must find only that MERGE after it. A retry proves the cut again.
-      def writeRecomputeDiff(current: DataFrame, target: StructType): Unit = {
-        val output  = new MvStateLag.ProjectionTarget(spark, name, meta)
-        val prior   = spark.read.format("delta").option("versionAsOf", output.readVersion).load(meta.location)
-        val changed = RecomputeDiff.changes(current, prior, target).persist()
-        try {
-          val (shrunk, appended) = RecomputeDiff.write(spark, meta.location, changed, target, Some(output))
-          projectionOutput = Some(output)
-          profile.appendStep("recompute_diff", s"shrunk_rows=$shrunk;appended_rows=$appended", 0L)
-        } finally changed.unpersist()
       }
       // Each choice records its cost: the program's compile and run (or the estimate
       // that ruled it out), and the recompute's write. With both recorded, the next
