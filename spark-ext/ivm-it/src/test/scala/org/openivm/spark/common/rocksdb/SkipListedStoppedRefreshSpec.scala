@@ -11,6 +11,7 @@ import org.openivm.spark.common.{
   RefreshTypeCode
 }
 
+import java.io.File
 import java.time.{Instant, ZoneOffset}
 import java.time.format.DateTimeFormatter
 import scala.jdk.CollectionConverters._
@@ -30,6 +31,8 @@ class SkipListedStoppedRefreshSpec extends StrictRefreshLagSpecBase("skip-listed
       FeatureGate.DeltaAutoCompactKey                      -> "false",
       FeatureGate.DeltaInputsSkipChangeCommitsDatabasesKey -> "slr_landing",
       FeatureGate.RetainedCopyEnabledKey                   -> "true",
+      FeatureGate.StatePathKey                             -> new File(warehouseDir, "state").getAbsolutePath,
+      FeatureGate.StateSyncDrainTimeoutKey                 -> "0s",
       "spark.sql.session.timeZone"                         -> "UTC"
     )
 
@@ -40,6 +43,11 @@ class SkipListedStoppedRefreshSpec extends StrictRefreshLagSpecBase("skip-listed
   private val text    = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss").withZone(ZoneOffset.UTC)
   private val month   = DateTimeFormatter.ofPattern("yyyyMM").withZone(ZoneOffset.UTC)
   private val T0      = Instant.parse("2026-03-05T10:30:00Z")
+
+  private def coldStartWithFreshLocalState(): Unit = {
+    val stateRoot = FeatureGate.statePath(spark).map(new File(_)).getOrElse(fail("local state path is not configured"))
+    coldStart(deleteDir(stateRoot))
+  }
 
   private def hours(n: Long): Instant = T0.plusSeconds(n * 3600L)
 
@@ -143,7 +151,7 @@ class SkipListedStoppedRefreshSpec extends StrictRefreshLagSpecBase("skip-listed
     EvaluationClock.withFixedClock(hours(3))(losePublication(feeds.view))
     mvDataVersion(feeds.view) should be > recorded
 
-    coldStart()
+    coldStartWithFreshLocalState()
     meta(feeds.view).lastVersion shouldBe recorded
     feeds.create(hours(4))
     // dbt's CREATE IF NOT EXISTS leaves the stopped refresh to the REFRESH, which can publish it.
@@ -207,7 +215,7 @@ class SkipListedStoppedRefreshSpec extends StrictRefreshLagSpecBase("skip-listed
     // Its keyed replace kept deletion vectors, so VACUUM finds no file of the recorded version to remove.
     retired(meta(view).location, recorded) shouldBe empty
 
-    coldStart()
+    coldStartWithFreshLocalState()
     sql(create).collect()
     refreshMv(view)
     assertMvCorrect(view, oracle)
@@ -222,7 +230,7 @@ class SkipListedStoppedRefreshSpec extends StrictRefreshLagSpecBase("skip-listed
     vacuum(meta(view).location, recorded)
     val live = mvDataVersion(view)
 
-    coldStart()
+    coldStartWithFreshLocalState()
     var refusal = ""
     assertUnchangedAfter(view, recorded, live) {
       val refused = intercept[OpenIvmInputRebaselineRequiredException](refreshMv(view))
@@ -250,7 +258,7 @@ class SkipListedStoppedRefreshSpec extends StrictRefreshLagSpecBase("skip-listed
     val (create, oracle, recorded) = withMergeRewrites(lostChain("slrd", view))
     vacuum(meta(view).location, recorded)
 
-    coldStart()
+    coldStartWithFreshLocalState()
     sql(create).collect()
     refreshMv(view)
     assertMvCorrect(view, oracle)
@@ -266,7 +274,7 @@ class SkipListedStoppedRefreshSpec extends StrictRefreshLagSpecBase("skip-listed
     foreignWrite(meta(view).location, "")
     val live = mvDataVersion(view)
 
-    coldStart()
+    coldStartWithFreshLocalState()
     val auto   = s"ALTER MATERIALIZED VIEW $view SET REFRESH POLICY AUTO"
     val strict = s"ALTER MATERIALIZED VIEW $view SET REFRESH POLICY INCREMENTAL STRICT"
     assertUnchangedAfter(view, recorded, live) {
@@ -306,7 +314,7 @@ class SkipListedStoppedRefreshSpec extends StrictRefreshLagSpecBase("skip-listed
     }
     mvDataVersion(feeds.view) should be > recorded
 
-    coldStart()
+    coldStartWithFreshLocalState()
     feeds.append(1, Seq(feeds.row(1, "next", hours(4))))
     feeds.create(hours(5))
     feeds.refresh(hours(5))

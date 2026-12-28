@@ -24,6 +24,7 @@ import org.scalatest.matchers.should.Matchers
  * serialized section paid by every concurrent CREATE/REFRESH. Fact discovery
  * needs exactly one `CatalogTable` per source: the Delta metadata is read from
  * the resolved location and the catalog properties come from the same object.
+ * It reads the entries of all its sources in one catalog call.
  *
  * The budget is measured against a real (Derby-backed) Hive metastore rather
  * than an in-memory catalog because only the Hive path emits the audit records
@@ -37,13 +38,13 @@ class WorkloadFactsCatalogBudgetSpec extends AnyFunSpec with Matchers with Befor
   private var spark: SparkSession = _
 
   /**
-   * Two `get_table` calls for the shared `CatalogTable` (existence and metadata)
-   * plus the two Spark spends resolving the source relation for its schema
-   * (`DeltaCatalog.loadTable`).
+   * The two `get_table` calls Spark spends resolving the source relation for its
+   * schema (`DeltaCatalog.loadTable`); the shared `CatalogTable` comes from the one
+   * `get_multi_table` call for all sources.
    * Before the shared lookup this was 6: `deltaProperties` and
    * `catalogProperties` each resolved the same table independently.
    */
-  private val GetTableBudget = 4
+  private val GetTableBudget = 2
 
   /** `requireDbExists` for the shared lookup plus the schema resolution (was 3). */
   private val GetDatabaseBudget = 2
@@ -121,6 +122,7 @@ class WorkloadFactsCatalogBudgetSpec extends AnyFunSpec with Matchers with Befor
 
       withClue(s"metastore calls: ${calls.toSeq.sorted.mkString(", ")}: ") {
         calls.getOrElse("get_table", 0) should be <= GetTableBudget
+        calls.getOrElse("get_multi_table", 0) shouldBe 1
         calls.getOrElse("get_database", 0) should be <= GetDatabaseBudget
       }
 
@@ -149,8 +151,9 @@ class WorkloadFactsCatalogBudgetSpec extends AnyFunSpec with Matchers with Befor
       facts shouldBe expected
       info(s"baseline metastore calls: $baselineCalls; supplied-schema calls: $calls")
       withClue(s"metastore calls: ${calls.toSeq.sorted.mkString(", ")}: ") {
-        calls.getOrElse("get_table", 0) shouldBe 2
+        calls.getOrElse("get_table", 0) shouldBe 0
         calls.getOrElse("get_table", 0) should be < baselineCalls.getOrElse("get_table", 0)
+        calls.getOrElse("get_multi_table", 0) shouldBe 1
         calls.getOrElse("get_database", 0) shouldBe 1
       }
     }

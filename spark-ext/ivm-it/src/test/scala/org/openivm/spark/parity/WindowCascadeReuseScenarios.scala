@@ -261,7 +261,7 @@ abstract class WindowCascadeReuseScenarios(compileCacheEnabled: Boolean)
 
     itCdf("sends the atomic MERGE a NULL partition marker only when a stored partition is NULL") {
       sql("CREATE TABLE wcn_events(id BIGINT, seq INT, payload BIGINT) USING DELTA")
-      sql("INSERT INTO wcn_events SELECT id, 1, id FROM range(10001)")
+      sql("INSERT INTO wcn_events SELECT id, 1, id FROM range(10002)")
       val query =
         "SELECT id, seq, payload, LAG(payload) OVER (PARTITION BY id ORDER BY seq) AS previous_payload FROM wcn_events"
       val vectors  = "spark.databricks.delta.properties.defaults.enableDeletionVectors"
@@ -269,14 +269,21 @@ abstract class WindowCascadeReuseScenarios(compileCacheEnabled: Boolean)
       spark.conf.set(vectors, "true")
       try sql(s"CREATE MATERIALIZED VIEW wcn_mv AS $query")
       finally previous.fold(spark.conf.unset(vectors))(spark.conf.set(vectors, _))
-      // The first NULL partition arrives in the same batch as a change to every stored partition.
+      // The first NULL partition arrives in the same batch as changes to more than the bounded-key limit; one stored row stays in its file.
       Seq(
-        Seq("UPDATE wcn_events SET payload = payload + 1", "INSERT INTO wcn_events VALUES (NULL, 1, -1)"),
-        Seq("UPDATE wcn_events SET payload = payload + 1")
+        Seq(
+          "UPDATE wcn_events SET payload = payload + 1 WHERE id IS NULL OR id < 10001",
+          "INSERT INTO wcn_events VALUES (NULL, 1, -1)"
+        ),
+        Seq("UPDATE wcn_events SET payload = payload + 1 WHERE id IS NULL OR id < 10001")
       ).foreach { batch =>
         batch.foreach(sql)
         RefreshSqlLogCatalog.removeAll(spark)
-        refreshMv("wcn_mv")
+        val persistent = "spark.databricks.delta.merge.deletionVectors.persistent"
+        val prior      = spark.conf.getOption(persistent)
+        spark.conf.set(persistent, "true")
+        try refreshMv("wcn_mv")
+        finally prior.fold(spark.conf.unset(persistent))(spark.conf.set(persistent, _))
         assertMvCorrect("wcn_mv", query)
         assertAtomicCdfTargetWrite("wcn_mv")
       }

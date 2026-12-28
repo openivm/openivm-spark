@@ -112,6 +112,10 @@ private[spark] object CdfCreateSnapshots {
   ) {
     def versions: Map[String, Long] = sources.filter(_.tracked).map(s => s.name -> s.version).toMap
 
+    /** The data path and table ID each tracked source resolved to, as `MvCommandHelper.deltaPhysicalIdentity`. */
+    private[commands] def identities: Map[String, (String, String)] =
+      sources.filter(_.tracked).map(s => s.name -> (path(s.dataPath), s.tableId)).toMap
+
     private[commands] def withInputs(
         rows: Map[String, () => DataFrame],
         prior: Option[Captured] = None
@@ -188,14 +192,24 @@ private[spark] object CdfCreateSnapshots {
       Map(Property -> encoded)
     }
 
-    def verify(spark: SparkSession): Unit = sources.foreach(verifiedLog(spark, _))
+    /** Resolves every source by name again, over one reading of their catalog entries, and checks each in turn. */
+    def verify(spark: SparkSession): Unit = {
+      val logs = DeltaTableVersion.deltaLogOptions(spark, sources.map(reference))
+      sources.foreach(source => verified(source, logs.get(reference(source))))
+    }
 
     /** The log `source`'s name resolves to, or the log at the path the cut reads it at, provided it is still the
       * captured data path and table ID. A byte copy of the table elsewhere shares the table ID, so the ID alone does
       * not identify it.
       */
-    private[commands] def verifiedLog(spark: SparkSession, source: Source): DeltaLog = {
-      val log = DeltaTableVersion.deltaLogOption(spark, paths.getOrElse(source.name, source.name)).getOrElse {
+    private[commands] def verifiedLog(spark: SparkSession, source: Source): DeltaLog =
+      verified(source, DeltaTableVersion.deltaLogOption(spark, reference(source)))
+
+    /** What the cut resolves `source` by: the path it is read at, or its name. */
+    private def reference(source: Source): String = paths.getOrElse(source.name, source.name)
+
+    private def verified(source: Source, resolved: Option[DeltaLog]): DeltaLog = {
+      val log = resolved.getOrElse {
         throw new IllegalStateException(s"CREATE source '${source.name}' no longer resolves to a Delta table")
       }
       val snapshot = StatementSnapshots.latest(log)
@@ -642,12 +656,17 @@ private[spark] object CdfCreateSnapshots {
     // An absence of data files is a proof for this exact version only.
     // Recovered snapshots and before-images deliberately start without it.
     val empty = Set.newBuilder[String]
+    // Every name is resolved over one reading of their catalog entries.
+    val resolved = DeltaTableVersion.deltaLogOptions(
+      spark,
+      sourceNames.filterNot(locked.contains).map(name => paths.getOrElse(name, name))
+    )
     val trackedSources = sourceNames.distinct.map { name =>
       // A refresh may already hold the upstream MV lock and the exact
       // physical log. Check its current version before binding the read.
       val held = locked.get(name)
       // A source read at a recorded path keeps that table even if its name now resolves to another one.
-      val log = held.map(_.log).orElse(DeltaTableVersion.deltaLogOption(spark, paths.getOrElse(name, name))).getOrElse {
+      val log = held.map(_.log).orElse(resolved.get(paths.getOrElse(name, name))).getOrElse {
         throw new IllegalStateException(s"CREATE source '$name' has no readable Delta log")
       }
       val head = StatementSnapshots.latest(log)
@@ -961,9 +980,9 @@ private[spark] object CdfCreateSnapshots {
 
   /** Refuses when a name collected at `snapshots` no longer resolves to the same physical Delta table. */
   def verifyCollected(spark: SparkSession, snapshots: Map[String, Snapshot]): Unit = {
-    val logs = DeltaTableVersion.catalogLogs(spark, snapshots.keys.toSeq)
+    val logs = DeltaTableVersion.deltaLogOptions(spark, snapshots.keys.toSeq)
     snapshots.foreach { case (name, end) =>
-      val log = logs.get(name).orElse(DeltaTableVersion.deltaLogOption(spark, name)).getOrElse {
+      val log = logs.get(name).getOrElse {
         throw new IllegalStateException(s"CDF input '$name' is no longer a Delta table")
       }
       val head = StatementSnapshots.latest(log)

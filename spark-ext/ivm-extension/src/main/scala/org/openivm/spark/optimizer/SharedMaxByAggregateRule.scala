@@ -245,7 +245,11 @@ private[spark] class SharedMaxByAggregateRule(spark: SparkSession) extends Predi
       allowKeyedRecompute: Boolean,
       checkWinners: => Option[SharedMaxByAggregateRule.WinnerCheck]
   ): Either[String, (DataFrame, DataFrame)] = {
-    if (!SharedMaxByAggregateRule.stableQuery(query.queryExecution.analyzed)) return scala.util.Left("unstable_query")
+    val analyzed = query.queryExecution.analyzed
+    if (!SharedMaxByAggregateRule.stableQuery(analyzed)) return scala.util.Left("unstable_query")
+    // Every winner is a MAX_BY aggregate and no optimizer rule introduces one. Optimizing the
+    // query lists the files of each Delta input, one Spark job per scan, to reach the same answer.
+    if (!analyzed.exists(_.expressions.exists(_.exists(_.isInstanceOf[MaxBy])))) return scala.util.Left("winner_shape")
 
     query.queryExecution.optimizedPlan match {
       case project: Project =>

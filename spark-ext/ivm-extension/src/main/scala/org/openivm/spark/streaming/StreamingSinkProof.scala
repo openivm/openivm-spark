@@ -18,6 +18,7 @@ private[streaming] object StreamingSinkProof {
   private val UserConf      = "spark.databricks.delta.commitInfo.userMetadata"
   private val ReceiptPrefix = "openivm.sink.v1"
   private val FileField     = "file="
+  private val AdoptedField  = "adopted=true"
   val ReceiptDirectory      = "openivm-sink"
 
   /** Delta commit userMetadata binding a sink epoch to the checkpoint's end offsets for that batch.
@@ -41,6 +42,10 @@ private[streaming] object StreamingSinkProof {
   /** Stored in the checkpoint after the sink commits an epoch. It names that exact commit by its Delta version,
     * writer time and added data files (`size<TAB>path`), so the proof survives Delta log cleanup while the target
     * still holds those files.
+    *
+    * An adopted receipt instead records an epoch whose commit predates range proofs, adopted under
+    * [[org.openivm.spark.common.FeatureGate.StreamingAdoptLegacyCheckpointsKey]]: `version` is the target version
+    * whose continuity from that commit adoption checked, and `files` is empty.
     */
   final case class Receipt(
       query: String,
@@ -48,7 +53,8 @@ private[streaming] object StreamingSinkProof {
       version: Long,
       updated: Long,
       range: String,
-      files: Seq[String]
+      files: Seq[String],
+      adopted: Boolean = false
   ) {
     def encode: String =
       (Seq(
@@ -58,7 +64,7 @@ private[streaming] object StreamingSinkProof {
         s"version=$version",
         s"updated=$updated",
         s"range=$range"
-      ) ++ files.sorted.map(FileField + _)).mkString("", "\n", "\n")
+      ) ++ (if (adopted) Seq(AdoptedField) else Nil) ++ files.sorted.map(FileField + _)).mkString("", "\n", "\n")
   }
 
   object Receipt {
@@ -69,6 +75,7 @@ private[streaming] object StreamingSinkProof {
         val (entries, rest) = lines.tail.partition(_.startsWith(FileField))
         val files           = entries.map(_.drop(FileField.length))
         val fields          = pairs(rest)
+        val adopted         = fields.get("adopted")
         for {
           query   <- fields.get("query")
           epoch   <- fields.get("epoch").flatMap(value => Try(value.toLong).toOption)
@@ -76,7 +83,8 @@ private[streaming] object StreamingSinkProof {
           updated <- fields.get("updated").flatMap(value => Try(value.toLong).toOption)
           range   <- fields.get("range")
           if files.forall(file => fileEntry(file).nonEmpty)
-        } yield Receipt(query, epoch, version, updated, range, files)
+          if adopted.forall(value => value == "true" && files.isEmpty)
+        } yield Receipt(query, epoch, version, updated, range, files, adopted.nonEmpty)
       }
     }
   }
@@ -89,12 +97,14 @@ private[streaming] object StreamingSinkProof {
   case object Unowned                                 extends Ownership
   case object Truncated                               extends Ownership
 
+  /** `marked` when the commit carries any OpenIVM range tag, even one for another query or batch. */
   final case class Owned(
       version: Long,
       epoch: Long,
       lastUpdated: Option[Long],
       tag: Option[Tag],
-      files: Set[String]
+      files: Set[String],
+      marked: Boolean = false
   )
 
   private def file(add: AddFile): String = s"${add.size}\t${add.path}"
@@ -238,12 +248,18 @@ private[streaming] object StreamingSinkProof {
 
   private def owned(version: Long, actions: Seq[Action], query: String): Option[Owned] =
     actions.collectFirst { case txn: SetTransaction if txn.appId == query => txn }.map { txn =>
-      val tag = actions
-        .collectFirst { case info: CommitInfo => info.userMetadata }
-        .flatten
+      val metadata = actions.collectFirst { case info: CommitInfo => info.userMetadata }.flatten
+      val tag = metadata
         .flatMap(decode)
         .filter(value => value.query == query && value.batch == txn.version)
-      Owned(version, txn.version, txn.lastUpdated, tag, actions.collect { case add: AddFile => file(add) }.toSet)
+      Owned(
+        version,
+        txn.version,
+        txn.lastUpdated,
+        tag,
+        actions.collect { case add: AddFile => file(add) }.toSet,
+        metadata.exists(_.startsWith(TagPrefix))
+      )
     }
 
   /** Newest retained commit carrying the query's SetTransaction, read backwards in growing windows. */

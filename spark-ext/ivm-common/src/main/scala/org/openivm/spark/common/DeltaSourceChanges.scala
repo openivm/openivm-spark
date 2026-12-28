@@ -456,7 +456,8 @@ object DeltaSourceChanges {
     // A skipped interval only needs its end snapshot when the old file inventory has expired: those rows are
     // deliberately not read. Schema, protocol, reset and commit continuity checks below remain mandatory.
     val skipBaseline =
-      if (skip && end > start && start >= 0L && !changesMetadata && !needCoverage) Some(Try(log.getSnapshotAt(start)))
+      if (skip && end > start && start >= 0L && needsOldFiles && !changesMetadata && !needCoverage)
+        Some(Try(log.getSnapshotAt(start)))
       else None
     val missingSkipBaseline =
       skipBaseline.exists(_.failed.toOption.exists(CdfChangeAvailability.isChangeDataUnavailable))

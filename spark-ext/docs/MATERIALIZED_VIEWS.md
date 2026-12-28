@@ -865,6 +865,12 @@ The engine proves these keys:
   chain of views, including one that `EXPLAIN` only registered;
 - a unique key that a view declares and the engine verifies (see below).
 
+CREATE records the keys it proves, and the views that read the view take
+them from that record for as long as the view, and each view the keys were
+proved from, is the one that was created then. The keys of a view created
+before this record are proved from its definition again by each statement,
+through at most four views.
+
 It claims no key it can't prove. For example, `DATE_FORMAT(d, 'yyyyMMdd')` of
 a unique `d` isn't a key, because the session's datetime parser policy can
 format two dates alike. Declare such a key instead.
@@ -1147,6 +1153,15 @@ rows, including inserts in the same commit. Appended business events (even
 ones called deletes) and proven insert-only MERGEs still count. Maintenance
 with `dataChange=false` contributes no signed rows.
 
+For a projection such as `SELECT id, event_date ... WHERE event_date >=
+date_sub(current_date(), 90)` over one skipping input, a forward day change can
+expire rows from the committed view instead of reading the source history to
+find them. The `calendar_projection_expiry` step filters accepted appends at
+the new date and subtracts every expired copy. It requires the unchanged DATE
+column in the output and a lower bound that did not decrease. A backward clock
+or an unproven predicate keeps its existing boundary read. Preparing the
+accepted input for a skipped change commit can still require file reads.
+
 For exact inputs, including managed lookups, refresh can read the before
 image from newer files only when the Delta log proves every intervening
 commit preserved the snapshot and the comparison is independent of scan
@@ -1422,7 +1437,7 @@ only the version it read, and each refresh reads the input's snapshot at its
 cut, corrected by the net of the change commits the input skipped since its
 last reset: the rows those commits removed, which the view still sees, and the
 rows they wrote, which it never sees. That net, the input's `compensation`, is
-an immutable Delta table under the work root (`_ivm/skipped_changes`), outside
+stored in immutable Delta generations under the work root (`_ivm/skipped_changes`), outside
 the synchronized state root, named by the view's recorded cut; there is none
 until a skipped commit changes rows. A refresh reads the files of each commit
 in its interval, so refresh each view within its inputs'
@@ -1438,6 +1453,13 @@ past this change fails closed rather than dropping appends. Its cut entry
 records the `compensation` it reads with its rows and bytes, and the cut's
 `skipped_compensation`, which refresh evidence repeats, counts the view's
 generations on disk and their bytes.
+
+When skipped UPDATEs add negative rows, the engine nets only generations that
+could contain equal rows. A generation can prove disjointness with the minimum
+and maximum of its first projected integral column if no row is NULL there.
+Absent or incompatible ranges fall back to exact multiset comparison. Older
+engines that allow only positive rows in layered compensation refuse a mixed-sign
+cut rather than replaying it incorrectly.
 
 Compensation generation caps bound the generation count, not the number of
 rows or bytes retained. Without an applicable clock predicate, compensation
@@ -3509,6 +3531,11 @@ shuffle partition, the refresh can enable Delta optimized write for the
 statement. The session's explicit bin size is preserved. This does not set a
 table property or change the caller's session.
 
+The CREATE initial load and a clock-window refresh that overwrites the whole
+view bin output by bytes with multiple shuffle partitions, unless the table sets
+`delta.autoOptimize.optimizeWrite` itself. This changes the file layout, not
+the rows downstream views replay.
+
 ## Window partitions keyed by several columns
 
 The compiled program scopes a window partitioned by several columns, such as a
@@ -3718,6 +3745,15 @@ location no registration claims. A view that no refresh has committed to is
 what a first CREATE that stopped before it registered the view leaves; `CREATE
 ... IF NOT EXISTS` adopts it as before. Set `spark.openivm.stateSync.uri` when
 applications start to keep the state of their views across drivers.
+
+If OpenIVM created and refreshed a view but the current application cannot find
+its state, CREATE can refuse with `OPENIVM_VIEW_STATE_LOST`. Restore the state
+from the original `spark.openivm.stateSync.uri` or rebuild the view. With state
+sync configured, DROP and CREATE OR REPLACE remove lost relations only when the
+CREATE proof at the current state-sync location still identifies them. Otherwise
+both statements refuse before changing them. If the source skips change commits,
+a rebuild uses its current snapshot and can discard rows the view kept after
+those commits.
 
 A cascade of materialized views needs no streaming checkpoint archive.
 If it includes a streaming table, configure

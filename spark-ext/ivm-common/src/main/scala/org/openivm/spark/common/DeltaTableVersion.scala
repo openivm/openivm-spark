@@ -232,8 +232,55 @@ object DeltaTableVersion {
 
   // Resolve ordinary qualified tables together. Never retain this result across
   // a collection or validation boundary, where registrations can have changed.
-  private[spark] def catalogLogs(spark: SparkSession, names: Seq[String]): Map[String, DeltaLog] = {
-    if (names.size < 2) return Map.empty
+  private[spark] def catalogLogs(spark: SparkSession, names: Seq[String]): Map[String, DeltaLog] =
+    if (names.size < 2) Map.empty
+    else
+      catalogEntries(spark, names, atLeast = 2).flatMap { case (name, table) =>
+        registeredLog(spark, table).map(name -> _)
+      }
+
+  /** The catalog entries of the ordinary qualified names among `names`, read with one catalog call for a database
+    * instead of a lookup for every name: each lookup is a metastore read inside Spark's synchronized Hive client.
+    * A name the call does not answer has no entry and is looked up as before. The entries are a reading of the
+    * registrations at this call, never to be retained across a collection or validation boundary.
+    */
+  private[spark] def catalogTables(spark: SparkSession, names: Seq[String]): Map[String, CatalogTable] =
+    catalogEntries(spark, names, atLeast = 1)
+
+  /** [[deltaLogOption]] of each of `names` that has one, over one reading of their catalog entries.
+    *
+    * An entry that is a view without a location goes straight to the analyzer, which is where its lookup by
+    * identifier ends. An entry that does not yield a committed Delta table, and a name without an entry, resolve as
+    * [[deltaLogOption]] does. The same rule as for [[catalogTables]] applies to keeping the result.
+    */
+  private[spark] def deltaLogOptions(spark: SparkSession, names: Seq[String]): Map[String, DeltaLog] = {
+    // A relation this statement analyzed, and that the catalog still registers as it did then, names its log.
+    val analyzed = StatementRelations.registered(spark, names).flatMap { case (name, plan) =>
+      deltaLogFromPlan(plan).filter(_.tableExists).map(name -> _)
+    }
+    val others  = names.distinct.filterNot(analyzed.contains)
+    val entries = catalogTables(spark, others)
+    analyzed ++ others.flatMap { name =>
+      val log = entries.get(name) match {
+        case Some(view) if view.tableType == CatalogTableType.VIEW && view.storage.locationUri.isEmpty =>
+          analyzerDeltaLog(spark, name).filter { candidate =>
+            try candidate.tableExists
+            catch { case NonFatal(_) => false }
+          }
+        case Some(table) => registeredLog(spark, table).orElse(deltaLogOption(spark, name))
+        case None        => deltaLogOption(spark, name)
+      }
+      log.map(name -> _)
+    }
+  }
+
+  private[common] def registeredLog(spark: SparkSession, table: CatalogTable): Option[DeltaLog] =
+    if (!table.provider.exists(_.equalsIgnoreCase("delta"))) None
+    else
+      try Some(DeltaLog.forTable(spark, table)).filter(_.tableExists)
+      catch { case NonFatal(_) => None }
+
+  private def catalogEntries(spark: SparkSession, names: Seq[String], atLeast: Int): Map[String, CatalogTable] = {
     val tables = names.distinct.flatMap { name =>
       try {
         val id = CatalystSqlParser.parseTableIdentifier(name)
@@ -242,24 +289,26 @@ object DeltaTableVersion {
         else None
       } catch { case NonFatal(_) => None }
     }.toMap
-    val batches = tables.keys.toSeq.groupBy(_.database).values
-    batches
-      .filter(_.size > 1)
-      .flatMap { ids =>
-        try
-          spark.sessionState.catalog.getTablesByName(ids).flatMap { table =>
-            for {
-              name <- tables.get(table.identifier.copy(catalog = None))
-              if table.identifier.catalog.forall(_ == "spark_catalog") && table.provider
-                .exists(_.equalsIgnoreCase("delta"))
-              log = DeltaLog.forTable(spark, table)
-              if log.tableExists
-            } yield name -> log
-          }
-        catch { case NonFatal(_) => Nil }
-      }
-      .toMap
+    registrations(spark, tables.keys.toSeq, atLeast).flatMap { table =>
+      for {
+        name <- tables.get(table.identifier.copy(catalog = None))
+        if table.identifier.catalog.forall(_ == "spark_catalog")
+      } yield name -> table
+    }.toMap
   }
+
+  /** The session catalog's entries for `ids`, one call for each database that has `atLeast` of them. A database that
+    * refuses the call has none.
+    */
+  private[common] def registrations(
+      spark: SparkSession,
+      ids: Seq[TableIdentifier],
+      atLeast: Int = 1
+  ): Seq[CatalogTable] =
+    ids.groupBy(_.database).values.toSeq.filter(_.size >= atLeast).flatMap { batch =>
+      try spark.sessionState.catalog.getTablesByName(batch)
+      catch { case NonFatal(_) => Nil }
+    }
 
   private def looksLikePath(tableNameOrPath: String): Boolean =
     tableNameOrPath.startsWith("/") || tableNameOrPath.startsWith("file:") || tableNameOrPath.contains("/")

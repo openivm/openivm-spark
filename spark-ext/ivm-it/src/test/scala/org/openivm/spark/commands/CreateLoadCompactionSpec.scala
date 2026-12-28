@@ -123,6 +123,33 @@ class CreateLoadCompactionSpec extends IvmParitySpecBase("create-load-compaction
     }
   }
 
+  it("does not rewrite a load of many small files at the first refresh") {
+    val sources = (1 to 6).map(i => s"many_in$i")
+    sources.foreach { source =>
+      sql(s"CREATE TABLE $source(tag STRING, n INT) USING DELTA")
+      sql(s"INSERT INTO $source VALUES ('a',1)")
+    }
+    val query = sources.map(source => s"SELECT tag, n FROM $source").mkString(" UNION ALL ")
+    // The load alone reaches the threshold of six but counts as three files; each refresh adds one.
+    spark.conf.set(Trigger, "6")
+    try {
+      sql(s"CREATE MATERIALIZED VIEW many_view AS $query")
+      val data = s"delta.`${mvDataLocation("many_view")}`"
+      files(data) shouldBe 6L
+      (1 to 2).foreach { i =>
+        sql(s"INSERT INTO many_in$i VALUES ('b',$i)")
+        refreshMv("many_view")
+        operations(data) should not contain "OPTIMIZE"
+        files(data) shouldBe 6L + i
+      }
+      sql("INSERT INTO many_in3 VALUES ('b',3)")
+      refreshMv("many_view")
+      operations(data) should contain("OPTIMIZE")
+      files(data) shouldBe 1L
+    } finally spark.conf.unset(Trigger)
+    assertMvCorrect("many_view", query)
+  }
+
   it("appends a small change as one file, so the load's files stay under the threshold") {
     sql("CREATE TABLE append_facts(id BIGINT, code STRING) USING DELTA")
     sql("CREATE TABLE append_codes(code STRING, label STRING) USING DELTA")
@@ -167,13 +194,42 @@ class CreateLoadCompactionSpec extends IvmParitySpecBase("create-load-compaction
       Trigger                                         -> "2"
     )
     MvCommandHelper.withSessionConf(spark, settings) {
-      sql(s"CREATE MATERIALIZED VIEW clock_view REFRESH POLICY INCREMENTAL STRICT AS $query")
+      // The table keeps Delta's own write layout, so the load still has several files.
+      sql(
+        "CREATE MATERIALIZED VIEW clock_view TBLPROPERTIES ('delta.autoOptimize.optimizeWrite' = 'false') " +
+          s"REFRESH POLICY INCREMENTAL STRICT AS $query"
+      )
       val data = s"delta.`${mvDataLocation("clock_view")}`"
       operations(data) should contain("OPTIMIZE")
       val start = mvDataVersion("clock_view")
       refreshMv("clock_view")
       mvDataVersion("clock_view") shouldBe start + 1
       val id = spark.sessionState.sqlParser.parseTableIdentifier("clock_view")
+      MvCatalog.lookup(spark, id).get.properties should contain key ForwardedClock.Property
+    }
+  }
+
+  it("keeps a projected clock's first tick to one version when its load is written by its bytes") {
+    sql("CREATE TABLE sized_clock_inputs USING DELTA AS SELECT id, id % 40 AS k FROM range(0, 100, 1, 4)")
+    val query = """SELECT k, id, current_timestamp() AS placed
+                  |FROM (SELECT *, row_number() OVER (PARTITION BY k ORDER BY id) AS rn FROM sized_clock_inputs) t
+                  |WHERE rn = 1""".stripMargin
+    val settings = Map(
+      "spark.sql.shuffle.partitions"                  -> "4",
+      "spark.sql.files.openCostInBytes"               -> "1",
+      "spark.sql.files.minPartitionNum"               -> "4",
+      "spark.sql.adaptive.coalescePartitions.enabled" -> "false",
+      Trigger                                         -> "2"
+    )
+    MvCommandHelper.withSessionConf(spark, settings) {
+      sql(s"CREATE MATERIALIZED VIEW sized_clock_view REFRESH POLICY INCREMENTAL STRICT AS $query")
+      val data = s"delta.`${mvDataLocation("sized_clock_view")}`"
+      operations(data) should not contain "OPTIMIZE"
+      files(data) shouldBe 1L
+      val start = mvDataVersion("sized_clock_view")
+      refreshMv("sized_clock_view")
+      mvDataVersion("sized_clock_view") shouldBe start + 1
+      val id = spark.sessionState.sqlParser.parseTableIdentifier("sized_clock_view")
       MvCatalog.lookup(spark, id).get.properties should contain key ForwardedClock.Property
     }
   }
