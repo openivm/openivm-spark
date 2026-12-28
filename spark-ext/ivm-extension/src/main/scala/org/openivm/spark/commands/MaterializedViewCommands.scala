@@ -17135,7 +17135,7 @@ case class RefreshMaterializedViewCommand(
                     def holds(probe: String) = executeSqlRowsAt(probe, idx).nonEmpty
                     val oneSided = Try {
                       (holds(plan.nullGroup) && holds(plan.unmatchedGroup)) ||
-                        (countMergeStale && holds(plan.unmatchedRow))
+                      (countMergeStale && holds(plan.unmatchedRow))
                     }.getOrElse(true)
                     if (oneSided) profile.appendStep("empty_group_fold_eligibility", "rejected=null_group", 0L)
                     !oneSided && plan.repair.forall { repair =>
