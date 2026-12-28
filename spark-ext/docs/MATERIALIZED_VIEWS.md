@@ -2854,15 +2854,18 @@ every input is bounded:
   count per branch. Each refresh pins each input independently and adds the
   counts; duplicate non-null values count once per occurrence. This split
   does not apply to `COUNT(DISTINCT column)` or `UNION DISTINCT`.
-  For `GROUP BY f.kind` with `COUNT(*)` and `MAX(f.arrival_ts)` over
-  `fact f JOIN mapping m ON f.id = m.id`, two direct inputs can also keep
-  independent state. The fact stores a count and timestamp maximum per
-  `(kind, id)`; the mapping stores its row count per `id`. A refresh joins
-  those summaries at the captured source versions and regroups by `kind`.
-  Duplicate mapping rows multiply the count, not the maximum; NULL join keys
-  never match. This split requires a string group, matching INT or BIGINT join
-  keys, and an ordinary inner equality without other join predicates. Losing
-  a saved maximum can rebuild the fact summary, as for a single-input MAX.
+  A grouped inner equijoin of two distinct direct inputs on matching INT or
+  BIGINT columns can also use independent state. Each side groups by its join
+  key and its own grouping columns (boolean, INT, BIGINT, binary-collated
+  STRING, DATE or TIMESTAMP). The view can project those columns, including
+  aliases, together with `COUNT(*)`, `COUNT(column)` and timestamp `MIN` or
+  `MAX` from either side. For each matching pair of summaries, a column's
+  non-null count is multiplied by the opposite side's row count; its extremum
+  is unchanged by that repetition. A final grouping adds those BIGINT counts
+  and combines the extrema. NULL join keys never match, but NULL grouping
+  columns still form groups. All-null timestamps produce NULL extrema. Outer joins, extra join predicates, distinct counts and
+  expressions mixing both inputs are not admitted by this split. Losing a
+  saved extremum can rebuild just its input's summary.
   The state of a
   `DISTINCT` read counts the input rows of each of its rows, so a row leaves
   only with the last input row behind it. An
