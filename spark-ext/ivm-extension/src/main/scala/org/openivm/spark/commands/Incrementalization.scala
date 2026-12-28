@@ -152,7 +152,12 @@ private[spark] object Incrementalization {
   /** The reason a definition compiles only to a full recompute. A clock outside WHERE, and an input read with
     * change-feed options that no keyed shape maintains, are named with their fix; other reasons are reported as is.
     */
-  def fullRecompute(reason: String, analyzed: LogicalPlan, sources: Seq[String]): Seq[Finding] = {
+  def fullRecompute(
+      reason: String,
+      analyzed: LogicalPlan,
+      sources: Seq[String],
+      allowMultipleAntiJoins: Boolean = false
+  ): Seq[Finding] = {
     val clocks     = clockPlaces(analyzed).map { case (name, place) => placedClock(name, place) }
     val aggregates = unmaintained(analyzed)
     val formats    = if (reason == "compile_failed") perRowFormats(analyzed) else Nil
@@ -177,7 +182,8 @@ private[spark] object Incrementalization {
       val specific =
         if (reason == MvCommandHelper.OuterJoinNullTestReason)
           SemiJoins.nullTestedOuterColumn(analyzed).map(outerJoinNullTest).toSeq
-        else if (RecomputeReasons(reason) || reason == "compile_failed") SemiJoins.findings(analyzed)
+        else if (RecomputeReasons(reason) || reason == "compile_failed")
+          SemiJoins.findings(analyzed, allowMultipleAntiJoins)
         else Nil
       if (specific.nonEmpty) clocks ++ specific
       else

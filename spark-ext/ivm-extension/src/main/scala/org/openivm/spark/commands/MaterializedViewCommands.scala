@@ -4089,13 +4089,15 @@ private[commands] object MvCommandHelper {
   val AdvanceRecomputeCode = "ADVANCE_SOURCE_VERSIONS_NOT_INCREMENTALIZABLE"
 
   /** Why the program compiled as `refreshType` would miss changes to a view of `plan`. */
-  def unmaintained(plan: LogicalPlan)(refreshType: Int): Option[String] = refreshType match {
-    case RefreshTypeCode.SimpleAggregate if wholeAggregateOperator(plan) => Some(WholeAggregateOperatorReason)
-    case RefreshTypeCode.SimpleProjection if SemiJoins.nullTestedOuterColumn(plan).nonEmpty =>
-      Some(OuterJoinNullTestReason)
-    case RefreshTypeCode.SimpleProjection if SemiJoins.antiJoins(plan) > 1 => Some(SeveralAntiJoinsReason)
-    case _                                                                 => None
-  }
+  def unmaintained(plan: LogicalPlan, allowMultipleAntiJoins: Boolean = false)(refreshType: Int): Option[String] =
+    refreshType match {
+      case RefreshTypeCode.SimpleAggregate if wholeAggregateOperator(plan) => Some(WholeAggregateOperatorReason)
+      case RefreshTypeCode.SimpleProjection if SemiJoins.nullTestedOuterColumn(plan).nonEmpty =>
+        Some(OuterJoinNullTestReason)
+      case RefreshTypeCode.SimpleProjection if !allowMultipleAntiJoins && SemiJoins.antiJoins(plan) > 1 =>
+        Some(SeveralAntiJoinsReason)
+      case _ => None
+    }
 
   /** A FULL_REFRESH verdict's reason, naming the HAVING the backing table cannot evaluate when that is the cause. */
   def classificationReason(classification: EffectiveClassification, unboundGroupHaving: Option[String]): String =
@@ -5675,7 +5677,10 @@ case class CreateMaterializedViewCommand(
         rawHavingPred = rawHavingPred,
         aggregateHavingDataColumns = aggregateHavingDataColumns,
         unboundGroupHaving = publicationHaving.swap.toOption,
-        unmaintained = MvCommandHelper.unmaintained(analyzed)
+        unmaintained = MvCommandHelper.unmaintained(
+          analyzed,
+          allowMultipleAntiJoins = propagation.mode == ChangeFeedMode.Cdf && SemiJoins.provenMultipleAntiJoins(analyzed)
+        )
       )
     )
     lazy val fullQuery = MvCommandHelper.pathBindUserFullQuery(
@@ -5749,7 +5754,8 @@ case class CreateMaterializedViewCommand(
         Incrementalization.fullRecompute(
           classificationReason(classification, publicationHaving.swap.toOption),
           analyzed,
-          qualNames
+          qualNames,
+          allowMultipleAntiJoins = propagation.mode == ChangeFeedMode.Cdf && SemiJoins.provenMultipleAntiJoins(analyzed)
         )
     // The unique key the view declares, as its output spells it. CREATE checks it on the rows it loads, and every refresh
     // on the rows it is about to publish, so the checks below may rely on it as on a key they prove.

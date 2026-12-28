@@ -93,7 +93,14 @@ case class ExplainCreateMaterializedViewCommand(
       val incremental    = classification.refreshType != RefreshTypeCode.FullRefresh
       val recompute =
         if (incremental) Nil
-        else Incrementalization.fullRecompute(classification.reason, result.analyzed, result.sourceTables)
+        else
+          Incrementalization.fullRecompute(
+            classification.reason,
+            result.analyzed,
+            result.sourceTables,
+            allowMultipleAntiJoins = ChangePropagationFactory.forSession(spark).mode == ChangeFeedMode.Cdf &&
+              SemiJoins.provenMultipleAntiJoins(result.analyzed)
+          )
       // A unique key the view declares counts as CREATE counts it: CREATE and every refresh check it on the rows.
       val declaredKey = MvColumnContract.uniqueKey(
         spark,
