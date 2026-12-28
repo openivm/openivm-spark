@@ -3023,9 +3023,9 @@ instead subtract the counts of rows that left the clock window and add the count
 entered. The window must directly compare date or timestamp columns with clock bounds. The
 `clock_window_signed_aggregate` profile step identifies this path. It also handles `SUM` of a
 `TINYINT`, `SMALLINT`, or `INT` column when the same result includes its `COUNT(column)` and
-the counts bound every possible partial sum within `BIGINT`. For a single source with a verified change feed,
-refresh applies its before/after images at the previous clock, then slides the updated source. A change to a joined
-input, a skipping policy, or missing proof of the prior target leaves the ordinary clock-window path in charge.
+the counts bound every possible partial sum within `BIGINT`. When exactly one source has a verified change feed,
+refresh applies its before/after images at the previous clock, then slides the updated input. For an inner equijoin, both the images and the new bands join against the unchanged
+side at its pinned version. Changes to both sides of the join, a skipping policy, or missing proof of the prior target leaves the ordinary clock-window path in charge.
 
 A grouped clock slide (`clock_window_signed_groups`) uses the same signed edges for one stable
 input when the view projects all its simple grouping keys and `COUNT(*)`. That count determines
