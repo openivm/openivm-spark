@@ -4093,7 +4093,6 @@ private[commands] object MvCommandHelper {
     case RefreshTypeCode.SimpleAggregate if wholeAggregateOperator(plan) => Some(WholeAggregateOperatorReason)
     case RefreshTypeCode.SimpleProjection if SemiJoins.nullTestedOuterColumn(plan).nonEmpty =>
       Some(OuterJoinNullTestReason)
-    case RefreshTypeCode.SimpleProjection if SemiJoins.antiJoins(plan) > 1 => Some(SeveralAntiJoinsReason)
     case _                                                                 => None
   }
 
