@@ -132,7 +132,7 @@ class IdleSourceCheckpointSpec extends IvmParitySpecBase("idle-source-checkpoint
     changeFile.exists() shouldBe true
     changeFile.delete() shouldBe true
     CdfChangeAvailability.unavailableReason(spark, input.lookup, baselineVersion, end).get should include(
-      "cdf_change_data_unavailable"
+      "change data files no longer exist"
     )
 
     val failure = intercept[IllegalStateException](refreshMv(input.view))
