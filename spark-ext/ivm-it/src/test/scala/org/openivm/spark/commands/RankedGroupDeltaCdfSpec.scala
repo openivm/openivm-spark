@@ -238,19 +238,19 @@ class RankedGroupDeltaCdfSpec extends IvmParitySpecBase("ranked-group-delta") wi
     steps("stream_view", "ordinal_group_delta") shouldBe 2
   }
 
-  it("reads malformed text of the change feed only where the feed keeps its bytes") {
-    val malformed = "(TIMESTAMP'2024-01-23 00:00:00',CAST(X'41FF' AS STRING),2,'a',true,1,'')"
-    // The feed keeps the bytes of a view that sorts by text, and replaces malformed ones for any other view.
+  it("keeps a malformed winner key distinct from the replacement character for text and numeric group keys") {
     val sized: String => String = define(_, tier = "LENGTH(tier)")
-    Seq[(String, Boolean, String => String)](("texts", true, define(_)), ("sizes", false, sized)).foreach {
-      case (name, moved, query) =>
-        withClue(s"$name: ") {
-          create(name, query)
-          sql(s"INSERT INTO ${name}_events VALUES $malformed")
-          refreshed(name, moved, query)
-          sql(s"DELETE FROM ${name}_events WHERE at = TIMESTAMP'2024-01-23 00:00:00'")
-          refreshed(name, moved, query)
-        }
+    Seq[(String, String => String)](("texts", define(_)), ("sizes", sized)).foreach { case (name, query) =>
+      withClue(s"$name: ") {
+        create(name, query)
+        sql(s"INSERT INTO ${name}_events VALUES (TIMESTAMP'2024-01-24',CAST(X'41EFBFBD' AS STRING),2,'a',true,7,'')")
+        refreshMv(s"${name}_view")
+        val malformed = "(TIMESTAMP'2024-01-23',CAST(X'41FF' AS STRING),2,'a',true,1,'')"
+        sql(s"INSERT INTO ${name}_events VALUES $malformed")
+        refreshed(name, moved = true, query)
+        sql(s"DELETE FROM ${name}_events WHERE hex(who) = '41FF'")
+        refreshed(name, moved = true, query)
+      }
     }
   }
 
