@@ -1413,7 +1413,7 @@ only the version it read, and each refresh reads the input's snapshot at its
 cut, corrected by the net of the change commits the input skipped since its
 last reset: the rows those commits removed, which the view still sees, and the
 rows they wrote, which it never sees. That net, the input's `compensation`, is
-an immutable Delta table under the work root (`_ivm/skipped_changes`), outside
+stored in immutable Delta generations under the work root (`_ivm/skipped_changes`), outside
 the synchronized state root, named by the view's recorded cut; there is none
 until a skipped commit changes rows. A refresh reads the files of each commit
 in its interval, so refresh each view within its inputs'
@@ -1429,6 +1429,13 @@ past this change fails closed rather than dropping appends. Its cut entry
 records the `compensation` it reads with its rows and bytes, and the cut's
 `skipped_compensation`, which refresh evidence repeats, counts the view's
 generations on disk and their bytes.
+
+When skipped UPDATEs add negative rows, the engine nets only generations that
+could contain equal rows. A generation can prove disjointness with the minimum
+and maximum of its first projected integral column if no row is NULL there.
+Absent or incompatible ranges fall back to exact multiset comparison. Older
+engines that allow only positive rows in layered compensation refuse a mixed-sign
+cut rather than replaying it incorrectly.
 
 Compensation generation caps bound the generation count, not the number of
 rows or bytes retained. Without an applicable clock predicate, compensation

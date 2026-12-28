@@ -1023,8 +1023,8 @@ private[commands] object DeltaInputs extends Logging {
       *
       * The rows of this refresh's skipped commits become a generation of their own, so a refresh rewrites none of the
       * earlier ones (#510): rows the floor passed go with a whole generation, oldest first, or with a merge that keeps
-      * the generations within their configured count. Their plus rows sum while none of them holds a minus row; rows a
-      * skipped commit adds can cancel rows an earlier one removed, so such a commit nets the whole compensation again.
+      * the generations within their configured count. Plus rows sum directly. Signed rows need netting where a skipped
+      * commit may cancel earlier rows; disjoint integral ranges exclude unrelated generations.
       * A refresh that skipped nothing reads no generation unless its floor rose.
       */
     def compensated(

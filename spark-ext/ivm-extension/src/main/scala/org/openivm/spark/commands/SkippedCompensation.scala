@@ -76,7 +76,7 @@ private[commands] object SkippedCompensation {
     }
   }
 
-  /** The compensation a cut names: generations whose signed rows sum to it, oldest first. A refresh whose skipped
+  /** The compensation a cut names: generations whose signed rows sum to it. A refresh whose skipped
     * commits change it adds only their rows, as a new generation, instead of rewriting the others (#510). More than one
     * generation can hold signed rows only when disjoint ranges prove no rows can cancel across generations.
     */
@@ -399,7 +399,7 @@ private[commands] object SkippedCompensation {
     val snapshot = DeltaLog.forTable(spark, path).update()
     require(snapshot.version == 0L, s"Skipped-change compensation at $path has more than one version")
     val written = Generation(path.toString, snapshot.metadata.id, 0L, Some(snapshot.sizeInBytes))
-    // One pass over the sign column of this generation alone counts both of its sides.
+    // Collect both sign counts and a conservative range in one pass over this generation alone.
     val stored = read(spark, written)
     if (!stored.columns.contains(Sign)) written.copy(rows = stored.count())
     else {

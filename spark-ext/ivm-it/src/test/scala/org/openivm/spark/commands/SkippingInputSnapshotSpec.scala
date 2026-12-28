@@ -116,6 +116,29 @@ class SkippingInputSnapshotSpec extends IvmParitySpecBase("skipping-input-snapsh
       fresh.map(_.get("rows").asLong()).sum
     }
     written shouldBe Seq(2L, 2L, 2L, 2L)
+    def verify(): Unit = {
+      checked(view, query, Map(feed.input -> feed.ledger))
+      val replay = sql(s"VERIFY MATERIALIZED VIEW $view").head()
+      withClue(replay.getAs[String]("message")) { replay.getAs[String]("status") shouldBe "PASS" }
+    }
+    verify()
+    // Undo one update: opposite signs at the same key must cancel without rewriting the other three.
+    feed.skip("UPDATE $input SET v = 'original' WHERE id = 2")
+    refresh(view)
+    compensated(view) shouldBe 6L
+    verify()
+    spark.conf.set(FeatureGate.CompensationGenerationsKey, "2")
+    try {
+      feed.skip("UPDATE $input SET v = 'next' WHERE id = 11")
+      refresh(view)
+      entries(view).head.path("compensation").path("generations").size() shouldBe 2
+      verify()
+      // A NULL destroys the range proof. The new image must still cancel its earlier negative image.
+      feed.skip("UPDATE $input SET id = NULL WHERE id = 11")
+      refresh(view)
+      compensated(view) shouldBe 8L
+      verify()
+    } finally spark.conf.unset(FeatureGate.CompensationGenerationsKey)
   }
 
   it("keeps no input copy for a projection and a latest-per-key view over a skipping input") {
