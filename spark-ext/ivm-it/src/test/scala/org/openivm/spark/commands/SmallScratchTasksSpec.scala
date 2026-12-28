@@ -101,6 +101,8 @@ class SmallScratchTasksSpec extends IvmParitySpecBase("small-scratch-tasks") wit
     sql("CREATE MATERIALIZED VIEW eligible AS SELECT key, mode FROM members")
     sql(s"CREATE MATERIALIZED VIEW eligible_status AS ${status("raw_status", "eligible")}")
     sql(s"CREATE MATERIALIZED VIEW daily AS ${units("eligible_status")}")
+    // A refresh recomputes a view whose load took less time than its program would, so a slow analysis could skip it.
+    IvmParitySpecBase.keepCompiledProgram(spark, "eligible_status")
 
     val changes = Seq[(String, () => Unit)](
       "inserts and updates" -> (() => {
