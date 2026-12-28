@@ -23158,6 +23158,8 @@ case class DropMaterializedViewCommand(
         }
         else {
           lazy val lost = LostViewState.leftover(spark, name)
+          lazy val retainedRemoval =
+            if (preflight.isEmpty && lost.isEmpty) RetainedCreateRegistration.drop(spark, name) else None
           lookupRoot() match {
             case None if preflight.isEmpty && (removedUnpublished || MvCatalog.withLifecycle(spark, name) {
                   LostViewState.dropWrapper(spark, name, lost, "DROP MATERIALIZED VIEW")
@@ -23171,9 +23173,9 @@ case class DropMaterializedViewCommand(
               MvCatalog.withLifecycle(spark, name)(LostViewState.release(spark, lost.get))
               outcome = "drop_lost_state_released"
               OpenIvmStateSync.retryDropBackup(spark)
-            case None if preflight.isEmpty && lost.isEmpty && RetainedCreateRegistration.drop(spark, name) =>
+            case None if retainedRemoval.nonEmpty =>
               outcome = "drop_unpublished_retained_input"
-              OpenIvmStateSync.retryDropBackup(spark)
+              retainedRemoval.get
             case None if ifExists =>
               outcome = "drop_missing_ignored"
               reclaimInterruptedCreates(spark, name)

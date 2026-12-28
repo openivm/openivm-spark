@@ -67,6 +67,7 @@ private[rocksdb] object RetainedCreateRegistrationProbe {
       .config(FeatureGate.ChangeFeedModeKey, "cdf")
       .config(FeatureGate.StatePathKey, root.resolve(local).toString)
       .config(FeatureGate.StateSyncUriKey, root.resolve("remote").toUri.toString)
+      .config(FeatureGate.StateSyncIncrementalEnabledKey, "false")
       .config(FeatureGate.StateSyncAsyncEnabledKey, "false")
       .config(FeatureGate.StateSyncWriterLeaseTtlKey, StateSyncWriterLeaseSpec.CrashTtl)
       .getOrCreate()
@@ -83,6 +84,12 @@ private[rocksdb] object RetainedCreateRegistrationProbe {
         require(actual.exceptAll(expected).count() == 0 && expected.exceptAll(actual).count() == 0, name)
       }
       val failures = Seq("io", "runtime", "internal", "map")
+      val field = "dbo.capreg_field"
+      def commits = {
+        val files = Files.list(root.resolve("remote/.openivm-state-sync/commits"))
+        try files.iterator().asScala.map(_.getFileName.toString).filter(_.endsWith(".commit")).toSet
+        finally files.close()
+      }
       phase match {
         case "prepare" =>
           sql(
@@ -111,7 +118,8 @@ private[rocksdb] object RetainedCreateRegistrationProbe {
             require(Files.notExists(store(name)), name)
           }
           // Residue from older drivers: both the untouched empty store and one with an unpublished input segment.
-          Seq("capreg_empty", "capreg_staged").foreach { name =>
+          sql("CREATE DATABASE dbo")
+          Seq(field, "capreg_staged").foreach { name =>
             val db =
               OpenIvmRocksDBRegistry.getOrOpen(spark, store(name).toString, OpenIvmStatePaths.PerMvColumnFamilies)
             db.withSession(())
@@ -131,17 +139,29 @@ private[rocksdb] object RetainedCreateRegistrationProbe {
             require(Files.isRegularFile(store("capreg_killed").resolve("CURRENT")))
             sql("DROP MATERIALIZED VIEW capreg_killed")
           }
-          val target = if (phase == "local") "capreg_empty" else "capreg_staged"
+          val target = if (phase == "local") "capreg_staged" else field
           require(Files.isRegularFile(store(target).resolve("CURRENT")), target)
+          if (phase == "restore") {
+            require(!spark.catalog.tableExists(field) && !spark.catalog.tableExists(field + "__ivm_data"))
+            val db = OpenIvmRocksDBRegistry.getOrOpen(spark, store(field).toString, OpenIvmStatePaths.PerMvColumnFamilies)
+            db.withSession {
+              val families = OpenIvmStatePaths.PerMvColumnFamilies.toSet ++ Set("default", "__openivm_txn")
+              require(db.familyNames == families && families.forall(cf => db.reader.scan(cf, Array.emptyByteArray).isEmpty))
+            }
+            require(Option(store(field).resolve("openivm-manifests").toFile.list()).forall(_.isEmpty))
+          }
+          val before = commits
+          require(before.nonEmpty)
           val modifier = if (phase == "local") "" else "IF EXISTS "
           sql(s"DROP MATERIALIZED VIEW $modifier$target")
+          require((commits -- before).nonEmpty, "DROP did not publish the removal")
           require(Files.notExists(store(target)), target)
-          if (phase == "local") require(Files.isRegularFile(store("capreg_staged").resolve("CURRENT")))
-          else require(Files.notExists(store("capreg_empty")))
+          if (phase == "local") require(Files.isRegularFile(store(field).resolve("CURRENT")))
+          else require(Files.notExists(store("capreg_staged")))
           exact("capreg_healthy")
         case "verify" =>
           MvCatalog.ensureTables(spark)
-          (failures.map("capreg_" + _) ++ Seq("capreg_empty", "capreg_staged", "capreg_killed")).foreach { name =>
+          (failures.map("capreg_" + _) ++ Seq(field, "capreg_staged", "capreg_killed")).foreach { name =>
             require(Files.notExists(store(name)), name)
             create(name)
             exact(name)

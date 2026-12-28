@@ -51,9 +51,10 @@ private[commands] object RetainedCreateRegistration {
   }
 
   /** No catalog row means there is no stored identity to disambiguate a dotted name or a non-session catalog. */
-  def drop(spark: SparkSession, name: TableIdentifier): Boolean =
-    name.catalog.forall(_.equalsIgnoreCase("spark_catalog")) && !name.nameParts.exists(_.contains(".")) &&
-      Files.isRegularFile(path(spark, name).resolve("CURRENT"), LinkOption.NOFOLLOW_LINKS) &&
+  def drop(spark: SparkSession, name: TableIdentifier): Option[() => Unit] =
+    if (name.catalog.exists(!_.equalsIgnoreCase("spark_catalog")) || name.nameParts.exists(_.contains(".")) ||
+        !Files.isRegularFile(path(spark, name).resolve("CURRENT"), LinkOption.NOFOLLOW_LINKS)) None
+    else
       MvCatalog.withLifecycle(spark, name) {
         OpenIvmStateBarrier.withMutation(spark) {
           val catalog = spark.sessionState.catalog
@@ -62,14 +63,14 @@ private[commands] object RetainedCreateRegistration {
               SessionCatalogLookup.tableExists(spark, id.copy(database = Some(db)))
             )
           }
-          if (MvCatalog.lookupForRelation(spark, name).nonEmpty) false
+          if (MvCatalog.lookupForRelation(spark, name).nonEmpty) None
           else {
             require(unambiguous && noTarget(spark, name), s"Cannot prove ${name.unquotedString} has no target")
-            val (recordRemoval, _) = OpenIvmStateSync.prepareDropBackup(spark)
-            val removed            = MvCatalog.discardRetainedCreate(spark, name)
+            val (recordRemoval, publish) = OpenIvmStateSync.prepareDropBackup(spark)
+            val removed = MvCatalog.discardRetainedCreate(spark, name)
             require(removed, s"Cannot prove ${name.unquotedString} contains only unpublished retained input")
             recordRemoval()
-            true
+            Some(publish)
           }
         }
       }
