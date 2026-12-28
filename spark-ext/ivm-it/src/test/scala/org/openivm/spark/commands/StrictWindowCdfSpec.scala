@@ -198,6 +198,27 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
     }
   }
 
+  it("counts serialized key and row bytes before broadcasting a wide text key") {
+    import org.apache.spark.sql.execution.joins.BudgetedHashJoinExec
+    import org.openivm.spark.optimizer.BroadcastBoundedSides
+    val s = spark.newSession()
+    s.conf.set("spark.sql.adaptive.enabled", "false")
+    s.conf.set("spark.sql.autoBroadcastJoinThreshold", "-1")
+    s.conf.set("spark.sql.defaultSizeInBytes", "1")
+    val key  = new scala.util.Random(407L).alphanumeric.take(73728).mkString
+    val data = s.createDataFrame(Seq(Tuple1(key))).toDF("k")
+    val keys = s.createDataFrame(data.rdd, data.schema)
+    Seq(73744L -> 1L, 10485760L -> 0L).foreach { case (budget, fallbacks) =>
+      s.conf.set(BroadcastBoundedSides.BudgetKey, budget.toString)
+      val query = data.join(keys, Seq("k"), "left_semi")
+      val join  = query.queryExecution.executedPlan.collectFirst { case j: BudgetedHashJoinExec => j }.get
+      query.collect().map(_.getString(0)).toList shouldBe List(key)
+      join.metrics("fallback").value shouldBe fallbacks
+      if (fallbacks == 0L) join.metrics("dataSize").value should (be > 73744L and be <= budget)
+      else join.metrics("dataSize").value shouldBe 0L
+    }
+  }
+
   it("shuffles compressed and underreported build sides without replaying a nested join") {
     import org.apache.spark.sql.execution.joins.BudgetedHashJoinExec
     import org.openivm.spark.optimizer.BroadcastBoundedSides
