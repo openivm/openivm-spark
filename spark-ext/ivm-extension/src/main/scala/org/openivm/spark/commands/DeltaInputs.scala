@@ -1973,7 +1973,8 @@ private[commands] object DeltaInputs extends Logging {
               log.update().version,
               entry.path("change_feed_mode").asText(),
               skip = true,
-              managed = entry.path("managed").asBoolean(false)
+              managed = entry.path("managed").asBoolean(false),
+              verify = false
             )
             .provablyAppendOnly
         }.getOrElse(false)
