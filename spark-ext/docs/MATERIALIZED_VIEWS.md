@@ -49,9 +49,11 @@ the source-history checks or the guards on relation-local subscriptions.
 
 An unchanged `CREATE MATERIALIZED VIEW IF NOT EXISTS` can skip source
 discovery and refresh locks when the same registration is still attached,
-its statement, key and policy match, and no replacement or publication
-retry is pending. Delta input subscriptions and scope approvals still take
-the full validation path. REFRESH remains responsible for input changes.
+its statement, key, policy, recorded SQL settings and resolved input and
+output contracts match, and no replacement or publication retry is pending.
+Older registrations without recorded settings take the full path. Delta input
+subscriptions and scope approvals still take the full validation path.
+REFRESH remains responsible for input changes.
 
 ## Per-view refresh policy
 

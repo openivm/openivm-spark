@@ -442,7 +442,8 @@ object DeltaSourceChanges {
     commits.foreach { case (version, entries) =>
       validateActions(log, protocol, previous, version, entries, readColumns, replacements(version), cdf)
       // A later compaction must never move the before image past a real change.
-      if (equivalent == version - 1L && preservesSnapshot(previous, entries)) equivalent = version
+      if (equivalent == version - 1L && preservesSnapshot(previous, entries, priorProtocol = Some(protocol)))
+        equivalent = version
       entries.collectFirst { case m: Metadata => m }.foreach(m => previous = m)
       entries.collectFirst { case p: Protocol => p }.foreach(p => protocol = p)
     }
@@ -816,7 +817,8 @@ object DeltaSourceChanges {
       base: Metadata,
       actions: Seq[Action],
       allowProperties: Boolean = true,
-      read: Option[Set[String]] = None
+      read: Option[Set[String]] = None,
+      priorProtocol: Option[Protocol] = None
   ): Boolean = {
     def bindings(m: Metadata) = m.configuration.filter { case (key, _) =>
       key.startsWith("_ivm_") || key.startsWith("openivm.streaming.")
@@ -833,6 +835,18 @@ object DeltaSourceChanges {
         }
       case Seq("VACUUM START" | "VACUUM END") => actions.size == 1
       case _ if seal                          => true
+      case Seq("ADD CONSTRAINT" | "DROP CONSTRAINT") =>
+        def withoutChecks(m: Metadata) =
+          m.copy(configuration =
+            m.configuration.filterNot(_._1.toLowerCase(Locale.ROOT).startsWith("delta.constraints."))
+          )
+        allowProperties && actions.count(_.isInstanceOf[Metadata]) == 1 &&
+        actions.count(_.isInstanceOf[Protocol]) <= 1 && actions.forall {
+          case _: CommitInfo => true
+          case m: Metadata   => withoutChecks(base) == withoutChecks(m)
+          case p: Protocol   => priorProtocol.exists(writeOnlyUpgrade(_, p))
+          case _             => false
+        }
       case Seq("SET TBLPROPERTIES" | "UNSET TBLPROPERTIES") =>
         allowProperties && actions.size == 2 && actions.exists {
           case m: Metadata => compatible(base, m) && bindings(base) == bindings(m)
