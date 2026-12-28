@@ -17,8 +17,8 @@ permissions:
   packages: read
 
 jobs:
-  verify:
-    name: Nx verify (${{ matrix.target }})
+  verify-shards:
+    name: Nx verify shard (${{ matrix.target }}, ${{ matrix.shard }}/4)
     if: github.event_name == 'workflow_dispatch' || !github.event.pull_request.draft
     runs-on: [self-hosted, openivm-spark-azure]
     timeout-minutes: 350
@@ -26,12 +26,15 @@ jobs:
       image: ghcr.io/openivm/openivm-spark-devcontainer:a86b45cb05abfb872c178f428e5350b9c18940e74b4f67d7e8314d72d2446895
     strategy:
       fail-fast: false
-      max-parallel: 2
+      max-parallel: 8
       matrix:
         target: [spark-3.5, spark-4.1]
+        shard: [1, 2, 3, 4]
     env:
       NX_DAEMON: 'false'
       OPENIVM_TEST_FORKS: '24'
+      OPENIVM_TEST_SHARD_INDEX: ${{ matrix.shard }}
+      OPENIVM_TEST_SHARD_COUNT: '4'
     steps:
       - name: Checkout
         uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
@@ -41,6 +44,10 @@ jobs:
       - name: Install locked tooling from the warmed cache
         run: npm ci --prefer-offline --no-audit --no-fund
 
+      - name: Test CI tooling
+        if: matrix.shard == 1
+        run: npx --no-install nx run spark-ext:tooling-test
+
       - name: Verify
         run: >-
           npx --no-install nx run spark-ext:verify
@@ -48,9 +55,78 @@ jobs:
           -- -Dopenivm.test.forks=${OPENIVM_TEST_FORKS}
 
       - name: Window net-zero probe
+        if: matrix.shard == 1
         run: >-
           npx --no-install nx run spark-ext:window-benchmark
           --configuration=${{ matrix.target }}
+
+      - name: Upload shard evidence
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: test-shard-${{ matrix.target }}-${{ matrix.shard }}-${{ github.run_id }}
+          path: spark-ext/target/test-shards/${{ matrix.target }}/
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 14
+
+      - name: Upload test logs on failure
+        if: failure()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: test-logs-${{ matrix.target }}-${{ matrix.shard }}-${{ github.run_id }}
+          path: .logs/
+          if-no-files-found: ignore
+          include-hidden-files: true
+          retention-days: 14
+          overwrite: true
+
+      - name: Upload suite timing reports
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: test-reports-${{ matrix.target }}-${{ matrix.shard }}-${{ github.run_id }}
+          path: spark-ext/*/target/**/test-reports/*.xml
+          if-no-files-found: ignore
+          overwrite: true
+          retention-days: 14
+
+  verify:
+    name: Nx verify (${{ matrix.target }})
+    needs: verify-shards
+    if: ${{ !cancelled() && (github.event_name == 'workflow_dispatch' || !github.event.pull_request.draft) }}
+    runs-on: [self-hosted, openivm-spark-azure]
+    timeout-minutes: 10
+    container:
+      image: ghcr.io/openivm/openivm-spark-devcontainer:a86b45cb05abfb872c178f428e5350b9c18940e74b4f67d7e8314d72d2446895
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [spark-3.5, spark-4.1]
+    env:
+      NX_DAEMON: 'false'
+    steps:
+      - name: Require successful shards
+        env:
+          SHARDS_RESULT: ${{ needs.verify-shards.result }}
+        run: test "$SHARDS_RESULT" = success
+
+      - name: Checkout
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+
+      - name: Install locked tooling from the warmed cache
+        run: npm ci --prefer-offline --no-audit --no-fund
+
+      - name: Download shard evidence
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: test-shard-${{ matrix.target }}-*-${{ github.run_id }}
+          path: spark-ext/target/shard-evidence
+          merge-multiple: true
+
+      - name: Require exact executed inventory
+        run: >-
+          npx --no-install nx run spark-ext:verify-shard-inventory
+          -- --target ${{ matrix.target }} --count 4 --directory target/shard-evidence
 
       - name: Upload test inventory
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -58,16 +134,7 @@ jobs:
           name: test-inventory-${{ matrix.target }}-${{ github.run_id }}
           path: spark-ext/target/test-inventory/${{ matrix.target }}.txt
           if-no-files-found: error
-          retention-days: 14
-
-      - name: Upload test logs on failure
-        if: failure()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: test-logs-${{ matrix.target }}-${{ github.run_id }}
-          path: .logs/
-          if-no-files-found: ignore
-          include-hidden-files: true
+          overwrite: true
           retention-days: 14
 
   compare-test-inventory:
