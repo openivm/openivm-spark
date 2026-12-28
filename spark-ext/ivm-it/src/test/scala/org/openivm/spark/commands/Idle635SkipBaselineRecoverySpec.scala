@@ -38,7 +38,7 @@ abstract class Idle635(kind: String, scenario: String)
   private def snap(name: String) = DeltaTableVersion.requireSnapshot(spark, name)
   private def query(left: String, right: String): String = kind match {
     case "group" =>
-      s"SELECT s.k AS sk, SUM(s.v) AS total, COUNT(*) AS n FROM $left s INNER JOIN $right l ON s.k=l.k GROUP BY s.k"
+      s"SELECT s.k AS sk, SUM(s.v) AS total, SUM(l.v) AS right_total, COUNT(*) AS n FROM $left s INNER JOIN $right l ON s.k=l.k GROUP BY s.k"
     case _ =>
       val join = if (kind == "left") "LEFT" else "INNER"
       s"SELECT s.k AS sk,s.v AS amount,l.v AS label FROM $left s $join JOIN $right l ON s.k=l.k"
