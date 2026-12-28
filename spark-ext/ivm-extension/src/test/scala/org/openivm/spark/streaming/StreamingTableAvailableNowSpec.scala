@@ -50,8 +50,8 @@ class StreamingTableAvailableNowSpec extends AnyFunSpec with StreamingTableTestF
       def check(target: String, caller: Option[String], expected: String): Unit = {
         configure(caller)
         val observed = new AtomicReference[(Option[String], Option[String])]()
-        StreamingDeltaReset.beforeBatchWriteForTesting = _ =>
-          observed.set(SparkSession.active.conf.getOption(key) -> spark.conf.getOption(key))
+        StreamingDeltaReset.beforeBatchWriteForTesting =
+          _ => observed.set(SparkSession.active.conf.getOption(key) -> spark.conf.getOption(key))
         val status = createStreaming(
           target,
           readStream(left).union(readStream(right)),
