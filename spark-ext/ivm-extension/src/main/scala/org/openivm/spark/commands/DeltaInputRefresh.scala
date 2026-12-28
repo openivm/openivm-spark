@@ -1494,7 +1494,8 @@ private[commands] object DeltaInputRefresh {
       )
     }
     val instruction =
-      if (cut.overwrite) fullRecompute(cut)
+      if (cut.preserveTarget) ClockedCdf.Unchanged
+      else if (cut.overwrite) fullRecompute(cut)
       else if (netZero) ClockedCdf.Unchanged
       else {
         val inputs = ClockedCdf.Inputs(
@@ -1568,6 +1569,7 @@ private[commands] object DeltaInputRefresh {
       case ClockedCdf.Unchanged =>
         val (outcome, reason) =
           if (netZero) "cdf_net_zero_skip" -> None
+          else if (cut.preserveTarget) "noop_fast_exit" -> Some("inputs_resumed_with_unread_history")
           else if (cut.intervals.isEmpty) "no_pending_deltas" -> None
           else
             "noop_fast_exit" -> Some(

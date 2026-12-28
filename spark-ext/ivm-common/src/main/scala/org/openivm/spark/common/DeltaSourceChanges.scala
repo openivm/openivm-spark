@@ -191,7 +191,7 @@ object DeltaSourceChanges {
       )
       if (missingSkipBaseline && skippedChanges.nonEmpty) {
         if (!cdf)
-          throw new FileNotFoundException(
+          throw new java.io.FileNotFoundException(
             s"Cannot reconstruct skipped changes for ${log.dataPath} without its expired baseline or a readable CDF"
           )
         val skippedPlan = new Plan(
@@ -448,7 +448,8 @@ object DeltaSourceChanges {
       skip: Boolean,
       managed: Boolean,
       readColumns: Option[Set[String]] = None,
-      verify: Boolean = true
+      verify: Boolean = true,
+      allowMissingSkipBaseline: Boolean = false
   ): Plan = {
     require(
       start >= -1L && end >= 0L && end >= start && end - start >= 0 && end - start <= Int.MaxValue,
@@ -496,6 +497,11 @@ object DeltaSourceChanges {
       else None
     val missingSkipBaseline =
       skipBaseline.exists(_.failed.toOption.exists(CdfChangeAvailability.isChangeDataUnavailable))
+    if (missingSkipBaseline && !allowMissingSkipBaseline)
+      throw new java.io.FileNotFoundException(
+        s"The baseline snapshot at version $start of skip-listed Delta input ${log.dataPath} is unavailable; " +
+          "use ALTER MATERIALIZED VIEW ... RESUME INPUTS FROM CURRENT SNAPSHOT to acknowledge the gap"
+      )
     // An append with no intervening metadata change has exactly the end snapshot's schema and protocol.
     // The predecessor JSON may already have expired while the entire unconsumed interval is still present.
     val anchor =
