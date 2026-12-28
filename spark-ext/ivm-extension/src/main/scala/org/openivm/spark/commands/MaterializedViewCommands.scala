@@ -1601,10 +1601,12 @@ private[commands] object MvStateLag {
     // Split DELETE/INSERT programs need a fresh marker per statement. Reusing
     // one would cause Delta to silently suppress the second statement.
     def write(body: => Unit): Unit = {
+      // Only a completed statement can release the original planning cut.
+      if (verified.version > head.version) verified = prove(None)
       val marker = DeltaInputRefresh
         .nextMarker("projection", verified)
         .getOrElse(DeltaInputRefresh.TxnMarker(s"openivm.projection.${UUID.randomUUID()}", 0L))
-      DeltaWriteTransactions.fenced(verified, after => proven(after, None) || proven(after, Some(marker))) {
+      DeltaWriteTransactions.fenced(verified, after => proven(after, Some(marker))) {
         DeltaInputRefresh.withTransaction(spark, marker)(body)
       }
       verified = prove(Some(marker))
