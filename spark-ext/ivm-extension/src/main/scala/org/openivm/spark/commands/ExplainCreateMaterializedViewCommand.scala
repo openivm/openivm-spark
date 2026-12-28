@@ -123,17 +123,21 @@ case class ExplainCreateMaterializedViewCommand(
           prefix = proven
         )
       val definitionWindows = unscoped(result.analyzed)
-      // As CREATE does, a view keeps the sort keys its ordinal needs and doesn't output as hidden columns (#374).
+      // As CREATE does, a view keeps the sort or partition keys it needs and doesn't output as hidden columns (#374).
+      def carrySource =
+        HiddenOrdinalKeys.source(spark, result.definitionLoad(), result.physicalLoad(), result.analyzed)
       val carried =
-        if (definitionWindows.isEmpty) None
-        else
-          HiddenOrdinalKeys
-            .carry(
-              spark,
-              HiddenOrdinalKeys.source(spark, result.definitionLoad(), result.physicalLoad(), result.analyzed),
-              proven
-            )
-            .filter(c => unscoped(c.plan).isEmpty)
+        if (definitionWindows.nonEmpty)
+          HiddenOrdinalKeys.carry(spark, carrySource, proven).filter(c => unscoped(c.plan).isEmpty)
+        else if (
+          Incrementalization.scopedWindowRefresh(
+            refreshPolicy,
+            classification.refreshType,
+            ChangePropagationFactory.forSession(spark),
+            ordinaryCut = !result.clocked && sourceOptions.isEmpty
+          )
+        ) HiddenOrdinalKeys.carryPartition(spark, result.analyzed, carrySource)
+        else None
       val unscopedWindows = (if (carried.isDefined) Nil else definitionWindows) ++ Incrementalization.untracedLookup(
         result.analyzed,
         refreshPolicy,

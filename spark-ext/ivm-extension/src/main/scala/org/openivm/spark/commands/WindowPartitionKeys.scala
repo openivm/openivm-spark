@@ -1402,12 +1402,42 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         (changes, schema) <- netInput(name)
         rows              <- insertedRows(name, changes, schema)
       } yield {
-        val delta = rows.queryExecution.analyzed
-        val columns = leaf.output.zip(sourceColumns(leaf, delta)).map { case (a, c) =>
-          Alias(c, a.name)(exprId = a.exprId, qualifier = a.qualifier, explicitMetadata = Some(a.metadata))
-        }
-        Added(leaf, name, Project(columns, delta))
+        Added(leaf, name, readAs(leaf, rows))
       }
+    }
+
+    // `rows` of an input in place of `leaf`, a read of it.
+    private def readAs(leaf: LogicalPlan, rows: DataFrame): LogicalPlan = {
+      val delta = rows.queryExecution.analyzed
+      val columns = leaf.output.zip(sourceColumns(leaf, delta)).map { case (a, c) =>
+        Alias(c, a.name)(exprId = a.exprId, qualifier = a.qualifier, explicitMetadata = Some(a.metadata))
+      }
+      Project(columns, delta)
+    }
+
+    /** For a view of the first row of each partition of one input: its shape, and the first rows, each tie kept, among
+      * the rows the input gained, unless it also lost one. A partition's first row is then its stored one or one of
+      * these. Stored extrema over all rows can be out of date, so such a view is left out.
+      */
+    def gainedFirstRows(): Option[(WindowRankOne.Shape, DataFrame)] =
+      for {
+        (shape, ranked) <- WindowRankOne.withTies(root, hiddenOrder = true)
+        window          <- root.collectFirst { case w: Window => w }
+        if extrema.isEmpty && shape.stableInput && singleSourceInput(window.child)
+        leaf    <- root.collectFirst { case n if sources.containsKey(n) => n }
+        source  <- cut.sources.find(_.name == sources.get(leaf))
+        changes <- feeds.get(source.name).map(signedFeed)
+        if !source.schema.exists(_.name.equalsIgnoreCase("_change_type")) &&
+          (source.schema.fieldNames :+ "_change_type").forall(changes.columns.contains)
+        gained <- insertedRows(source.name, changes, source.schema)
+      } yield shape -> rows(ranked.transformUp { case n if sources.containsKey(n) => readAs(n, gained) })
+
+    // A feed registered for the compiled program holds a sign in place of the change type.
+    private def signedFeed(feed: DataFrame): DataFrame = {
+      import org.apache.spark.sql.functions.{col, lit, when}
+      val sign = CdfChangePropagation.SignColumn
+      if (!feed.columns.contains(sign)) feed
+      else feed.withColumn("_change_type", when(col(sign) > 0, lit("insert")).otherwise(lit("delete")))
     }
 
     // The rows the feed adds, each as often as it adds it, unless it also removes a row.
@@ -4265,7 +4295,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       batches: Map[String, CdfChangeBatch],
       feeds: Map[String, DataFrame],
       layouts: Map[String, RefreshPolicyTransition.LayoutBatch],
-      lookupInserts: Boolean,
+      insertOnly: Boolean,
       profile: RefreshProfile,
       joinedOwner: Set[String],
       aged: AgedCdf.Feeds = Map.empty
@@ -4365,7 +4395,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       joinedOwner =
         if (ordinal.isEmpty && meta.refreshType == RefreshTypeCode.WindowPartition) joinedOwner else Set.empty
     )
-    publish(planner, meta, target, ordinal, profile, lookupInserts = lookupInserts)(replace)
+    publish(planner, meta, target, ordinal, profile, insertOnly = insertOnly)(replace)
   }
 
   private def publish(
@@ -4375,7 +4405,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       ordinal: Option[OrdinalSuffix],
       profile: RefreshProfile,
       groupedOwner: Option[String] = None,
-      lookupInserts: Boolean = false
+      insertOnly: Boolean = false
   )(replace: Replace): Unit = {
     val spark = planner.spark
     val table = StatementRelations.table(spark, target)
@@ -4462,13 +4492,46 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         planner.scoped(table.schema, leadingOwner(ordinal, groupedOwner), emptyOrdinal)
       planner.lookupNet.foreach(detail => profile.appendStep(s"${kind}_lookup_net", detail, 0L))
       prove(comparableResult(stored.schema, writeFields), "Unsupported window result schema")
+      // Read the stored rows of the owners once, with their positions: their comparison and their removal both use them.
+      def storedRows(recomputed: Long): Option[Staged] =
+        if (ordinal.nonEmpty || planner.extrema.nonEmpty || !keys.columns.forall(writeFields.contains)) None
+        else
+          LocatedReplace
+            .locate(stored, head, recomputed)
+            .map(rows => planner.stage(UnionRepairKeys.restrict(rows, keys), s"${kind}_stored_rows"))
+      def priorRows(located: Option[Staged]): DataFrame =
+        located.fold(UnionRepairKeys.restrict(stored, keys))(s => LocatedReplace.rows(s.rows))
+      // Rows that an input only gained can't promote another of its rows, so they are ranked against the stored first
+      // rows alone. Where the stored columns can't break a tie, the input is read again.
+      val ranked =
+        if (!insertOnly || !window || ordinal.nonEmpty || marker.nonEmpty) None
+        else
+          for {
+            (shape, first) <- planner.gainedFirstRows()
+            if WindowRankOne.mergeableSchema(stored.schema, shape)
+            gained = planner.stage(first, "window_gained_rows")
+            held   = storedRows(gained.size)
+            best = planner.stage(
+              WindowRankOne.best(priorRows(held).unionAll(gained.rows), shape),
+              "window_gained_first_rows",
+              forWrite = true
+            )
+            if best.rows
+              .groupBy(shape.keys.map(k => best.rows.col(DistinctPresence.quote(k))): _*)
+              .count()
+              .where("count > 1")
+              .isEmpty
+          } yield best -> held
       val optimized =
-        if (window && FeatureGate.windowSnapshotCacheEnabled(spark)) PrefixRangeMin(scoped).map { rows =>
-          profile.appendStep("window_prefix_range_min", "", 0L)
-          rows
+        if (ranked.isEmpty && window && FeatureGate.windowSnapshotCacheEnabled(spark)) PrefixRangeMin(scoped).map {
+          rows =>
+            profile.appendStep("window_prefix_range_min", "", 0L)
+            rows
         }
         else None
-      val selected = planner.stage(optimized.getOrElse(scoped), s"${kind}_selected_rows", forWrite = ordinal.isEmpty)
+      val selected = ranked.fold(
+        planner.stage(optimized.getOrElse(scoped), s"${kind}_selected_rows", forWrite = ordinal.isEmpty)
+      )(_._1)
       def marked(name: String, added: Boolean) =
         selected.rows.where(selected.rows.col(name) === added).drop(name)
       // The rows of the added input rows. The rows read again for the owners in `keys` hold them too.
@@ -4480,19 +4543,13 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         profile.appendStep(s"${kind}_execution_scope", "scope=affected_partitions;changed_keys=0;selected_rows=0", 0L)
         return
       }
-      // Read the stored rows of the owners once, with their positions: their comparison and their removal both use them.
-      val located =
-        if (ordinal.nonEmpty || planner.extrema.nonEmpty || !keys.columns.forall(writeFields.contains)) None
-        else
-          LocatedReplace
-            .locate(stored, head, fresh.size)
-            .map(rows => planner.stage(UnionRepairKeys.restrict(rows, keys), s"${kind}_stored_rows"))
+      val located = ranked.fold(storedRows(fresh.size))(_._2)
       val (current, prior) = ordinal.flatMap(_.suffix(keys, fresh.rows, stored)) match {
         case Some((tail, numbered, offset)) =>
           val staged = planner.stage(numbered, "window_ordinal_suffix", forWrite = true)
           profile.appendStep("window_ordinal_suffix", s"prefix=$offset;rows=${staged.size}", 0L)
           staged -> tail
-        case None => fresh -> located.fold(UnionRepairKeys.restrict(stored, keys))(s => LocatedReplace.rows(s.rows))
+        case None => fresh -> priorRows(located)
       }
       // A fixed UNION member may share the leading key, but never the positive rank.
       val fields = ordinal.filter(_.hasConstant).fold(writeFields)(o => Seq(o.rank))
@@ -4501,7 +4558,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       // Reuse a non-empty probe for the ordinary multiset comparison.
       val checked =
         if (
-          lookupInserts && added.isEmpty && current.singleWriter && current.size > 0 && fields.size > 1 &&
+          insertOnly && !window && added.isEmpty && current.singleWriter && current.size > 0 && fields.size > 1 &&
           head.sizeInBytes <= spark.sessionState.conf.filesOpenCostInBytes
         )
           Some(planner.stage(prior, s"${kind}_prior"))

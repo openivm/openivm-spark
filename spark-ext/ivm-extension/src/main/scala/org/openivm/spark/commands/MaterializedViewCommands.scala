@@ -5689,24 +5689,27 @@ case class CreateMaterializedViewCommand(
       )
     val definitionWindows = unscoped(analyzed)
     // A global ROW_NUMBER ordered by columns the view doesn't output keeps them as hidden columns of a backing table,
-    // when the physical load can carry them and the refresh can then take the ordinal out (#374).
+    // when the physical load can carry them and the refresh can then take the ordinal out (#374). So does a view of the
+    // first row of each partition with the partition keys it doesn't output unchanged.
+    def carrySource = HiddenOrdinalKeys.source(
+      spark,
+      fullQuery,
+      if (classification.refreshType == RefreshTypeCode.FullRefresh || compiled.initialLoadSql.isEmpty) fullQuery
+      else sparkInitialLoadSql,
+      analyzed
+    )
     val carriedKeys =
-      if (definitionWindows.isEmpty) None
-      else
-        HiddenOrdinalKeys
-          .carry(
-            spark,
-            HiddenOrdinalKeys.source(
-              spark,
-              fullQuery,
-              if (classification.refreshType == RefreshTypeCode.FullRefresh || compiled.initialLoadSql.isEmpty)
-                fullQuery
-              else sparkInitialLoadSql,
-              analyzed
-            ),
-            provenPrefix
-          )
-          .filter(carried => unscoped(carried.plan).isEmpty)
+      if (definitionWindows.nonEmpty)
+        HiddenOrdinalKeys.carry(spark, carrySource, provenPrefix).filter(carried => unscoped(carried.plan).isEmpty)
+      else if (
+        archived.forall(_.backed) && Incrementalization.scopedWindowRefresh(
+          refreshPolicy,
+          classification.refreshType,
+          propagation,
+          ordinaryCut = clocked.isEmpty && sourceOptions.isEmpty
+        )
+      ) HiddenOrdinalKeys.carryPartition(spark, analyzed, carrySource)
+      else None
     val unscopedWindows = (if (carriedKeys.isDefined) Nil else definitionWindows) ++
       Incrementalization.untracedLookup(analyzed, refreshPolicy, classification.refreshType, propagation) ++
       Incrementalization.deduplicatedLookup(
@@ -12917,7 +12920,7 @@ case class RefreshMaterializedViewCommand(
               changedInputs,
               feeds,
               layoutBatches,
-              compositeLookup && layoutBatches.isEmpty && batchInsertOnly,
+              layoutBatches.isEmpty && (partitionedWindow || compositeLookup) && batchInsertOnly,
               profile,
               joinedOwner,
               aged = agedFeeds
@@ -14337,6 +14340,8 @@ case class RefreshMaterializedViewCommand(
                 val stages = SparkRefreshRewriter.nativeRefreshSnapshots(statements)
                 SparkRefreshRewriter.currentDiffStages(statements, name.table, stages).nonEmpty
               } else
+                // The compiled program doesn't write hidden keys.
+                HiddenOrdinalKeys.decode(meta.properties).nonEmpty ||
                 (statements.exists(isWholeWindowDeleteSql(_, mergeTargetId)) ||
                   WindowResultDiffProgram.affectedSnapshot(statements, name.table, target).nonEmpty) &&
                 groupedWindowRefresh.isEmpty
