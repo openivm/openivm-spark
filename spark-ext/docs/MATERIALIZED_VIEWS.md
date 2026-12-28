@@ -2849,7 +2849,17 @@ every input is bounded:
   positional `UNION ALL` branches that each read a different input can use one
   count per branch. Each refresh pins each input independently and adds the
   counts; duplicate non-null values count once per occurrence. This split
-  does not apply to `COUNT(DISTINCT column)` or `UNION DISTINCT`. The state of a
+  does not apply to `COUNT(DISTINCT column)` or `UNION DISTINCT`.
+  For `GROUP BY f.kind` with `COUNT(*)` and `MAX(f.arrival_ts)` over
+  `fact f JOIN mapping m ON f.id = m.id`, two direct inputs can also keep
+  independent state. The fact stores a count and timestamp maximum per
+  `(kind, id)`; the mapping stores its row count per `id`. A refresh joins
+  those summaries at the captured source versions and regroups by `kind`.
+  Duplicate mapping rows multiply the count, not the maximum; NULL join keys
+  never match. This split requires a string group, matching INT or BIGINT join
+  keys, and an ordinary inner equality without other join predicates. Losing
+  a saved maximum can rebuild the fact summary, as for a single-input MAX.
+  The state of a
   `DISTINCT` read counts the input rows of each of its rows, so a row leaves
   only with the last input row behind it. An
   input is maintained when every read of it whole is such a read; its other

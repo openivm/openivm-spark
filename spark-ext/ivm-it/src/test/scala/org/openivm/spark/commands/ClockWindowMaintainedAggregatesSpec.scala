@@ -300,4 +300,42 @@ class ClockWindowMaintainedAggregatesSpec extends IvmParitySpecBase("clock-windo
     sql(s"DELETE FROM $right")
     outcomes(refreshed(view, query, days(4))) shouldBe Map(left -> "reused", right -> "updated")
   }
+
+  it("maintains the count and last arrival of joined facts with nonunique mapping keys") {
+    val fact = "cwma_join_fact"
+    val map  = "cwma_join_map"
+    val view = "cwma_join_v"
+    sql(s"CREATE TABLE $fact (id INT, kind STRING, arrival_ts TIMESTAMP) USING DELTA")
+    sql(s"CREATE TABLE $map (id INT, tag STRING) USING DELTA")
+    sql(s"""INSERT INTO $fact VALUES
+           |  (1, 'vm', TIMESTAMP '2026-03-09 01:00:00'), (1, 'vm', TIMESTAMP '2026-03-09 01:00:00'),
+           |  (2, 'vm', TIMESTAMP '2026-03-11 11:00:00'), (1, NULL, NULL), (3, 'disk', NULL),
+           |  (NULL, 'never', TIMESTAMP '2026-03-12 12:00:00')""".stripMargin)
+    sql(s"INSERT INTO $map VALUES (1, 'a'), (1, 'a'), (3, 'c'), (NULL, 'never')")
+    val query = s"""WITH params AS (SELECT current_timestamp() AS as_of),
+                   |core AS (SELECT f.kind, MAX(f.arrival_ts) AS last_arrival, COUNT(*) AS n
+                   |  FROM $fact f JOIN $map m ON f.id = m.id GROUP BY f.kind)
+                   |SELECT c.kind, c.last_arrival, c.n, p.as_of,
+                   |       CASE WHEN c.last_arrival < p.as_of - INTERVAL 12 HOURS THEN 'stale' ELSE 'fresh' END AS status
+                   |FROM core c CROSS JOIN params p""".stripMargin
+    created(view, query)
+    val types = sql(s"SELECT last_arrival, n FROM $view").schema.fields.map(_.dataType.sql).toSeq
+    types shouldBe Seq("TIMESTAMP", "BIGINT")
+    outcomes(refreshed(view, query, days(1))) shouldBe Map(fact -> "rebuilt:no_state", map -> "rebuilt:no_state")
+    sql(s"INSERT INTO $map VALUES (2, 'b'), (2, 'b')")
+    outcomes(refreshed(view, query, days(2))) shouldBe Map(fact -> "reused", map -> "updated")
+    sql(s"INSERT INTO $fact VALUES (1, 'vm', TIMESTAMP '2026-03-13 10:00:00'), (3, 'disk', NULL)")
+    outcomes(refreshed(view, query, days(3))) shouldBe Map(fact -> "updated", map -> "reused")
+    sql(s"DELETE FROM $map WHERE id = 1")
+    outcomes(refreshed(view, query, days(4))) shouldBe Map(fact -> "reused", map -> "updated")
+    sql(s"DELETE FROM $fact WHERE id = 2")
+    outcomes(refreshed(view, query, days(5))) shouldBe Map(fact -> "rebuilt:extremum_deleted", map -> "reused")
+    val refused =
+      Seq(query.replace(" f JOIN ", " f LEFT JOIN "), query.replace("f.id = m.id", "f.id = m.id AND f.kind = m.tag"))
+    refused.foreach { body =>
+      intercept[AnalysisException](create("cwma_join_refused", body)).getMessage should include(
+        "CLOCK_WINDOW_LOOKUP_TOO_LARGE"
+      )
+    }
+  }
 }
