@@ -18,6 +18,7 @@ import org.openivm.spark.common.{
   RefreshPolicy,
   RefreshProfileCatalog
 }
+import org.openivm.spark.executor.DistributedRowNumberExec
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 import scala.collection.mutable
@@ -83,8 +84,9 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
       }
     // Netting an input's change images (#544) sums over a window of those images alone, not over a ranking's input.
     def windowRows(n: SparkPlanInfo): Vector[Long] = {
-      val below = n.children.toVector.flatMap(windowRows)
-      if (n.nodeName != "Window" || n.simpleString.contains(" AS openivm_image_net_")) below
+      val below   = n.children.toVector.flatMap(windowRows)
+      val ranking = n.nodeName == "Window" || n.nodeName == DistributedRowNumberExec.NodeName
+      if (!ranking || n.simpleString.contains(" AS openivm_image_net_")) below
       else {
         n.children.size shouldBe 1
         inputRows(n.children.head) +: below

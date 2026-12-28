@@ -3231,6 +3231,52 @@ one of its text keys, because Delta picks the files `REPLACE WHERE` replaces
 by those statistics. Set `spark.openivm.optimizer.textScanGuard.enabled=false`
 to push those comparisons into the scan as before.
 
+## Redundant window sort keys
+
+After analysis, OpenIVM can drop trailing order keys when the partition columns
+and an order prefix already cover an exact unique key of the window input.
+For example, filtering `ROW_NUMBER() OVER (PARTITION BY k, t ...)` to `1`
+makes `(k, t)` unique. A subsequent `LAG` partitioned by `k` and ordered by
+`t, STRUCT(*)` then needs only `t`. `RANK` and `DENSE_RANK` filters do not
+establish this key. The rule keeps at least one ordering term and leaves
+nondeterministic plans and inexact keys alone. Set
+`spark.openivm.optimizer.redundantWindowOrder.enabled=false` to retain the
+written order.
+
+## Global ROW_NUMBER
+
+A view that numbers rows over no PARTITION BY, such as the surrogate key
+`ROW_NUMBER() OVER (ORDER BY k, STRUCT(*))` that INCREMENTAL STRICT needs, used
+to run Spark's window operator. It moves every row to one partition, so one
+task sorts and numbers all of them, at CREATE and whenever a refresh recomputes
+the view.
+
+With OpenIVM enabled, every partition numbers its own rows instead. The rows are
+range-partitioned and sorted by the window's ORDER BY, as for a global ORDER BY.
+A first pass counts the rows of each partition, and each partition then numbers
+its rows on from the rows of the partitions before it, so the numbers are those
+of one sort of all rows.
+
+It applies only when rows that tie on the ORDER BY are identical in every column
+the window reads: the ORDER BY ends in `STRUCT(*)`, lists every column, or covers
+a unique key Spark proves, such as a GROUP BY output. Any numbering of such rows
+returns the same rows. Spark ties `0.0` with `-0.0`, and on Spark 4.1 strings
+that a non-binary collation compares as equal, so a FLOAT, DOUBLE or such a
+string column that only the ORDER BY pins keeps Spark's window operator unless a
+unique key separates the rows. So do windows with a PARTITION BY, other ranking
+functions, orderings that leave other ties, and windows over an input Spark
+already reduces to one partition, such as a LIMIT, a top-N filter on the number
+or a global aggregate.
+
+`EXPLAIN` shows the operator as `DistributedRowNumber` above an
+`Exchange rangepartitioning`, whose shuffle files both passes read. If an
+executor that held them is lost between the passes and the window's input
+depends on the order Spark reads rows, such as `first()` without a total
+ordering, Spark can recompute other rows, and the query fails instead of
+returning other numbers. Set
+`spark.openivm.optimizer.distributedRowNumber.enabled=false` to number the rows
+in one task again.
+
 ## CDF window net-change detection
 
 For a downstream-fed window MV that has selected bounded single-pass
