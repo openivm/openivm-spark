@@ -144,7 +144,7 @@ abstract class StrictSessionSettingsScenarios extends IvmParitySpecBase("strict-
     val control = "sss_zone_groups"
     val views   = zoned :+ (control -> ("", "SELECT grp, COUNT(*) AS n, SUM(amt) AS s FROM sss_zone GROUP BY grp"))
     def refresh(rebuild: Boolean, quiet: Boolean = false): Unit = views.foreach { case (view, (_, body)) =>
-      val before = if (quiet) Some(mvDataVersion(view)) else None
+      val before  = if (quiet) Some(mvDataVersion(view)) else None
       val receipt = sql(s"REFRESH MATERIALIZED VIEW $view EXPECT QUERY HASH '$hash' IF EXISTS").head()
       withClue(view) {
         (receipt.getAs[String]("outcome"), receipt.getAs[String]("reason")) shouldBe (
@@ -179,7 +179,7 @@ abstract class StrictSessionSettingsScenarios extends IvmParitySpecBase("strict-
       baselines shouldBe rebuilt
       sql("INSERT INTO sss_zone VALUES (6, TIMESTAMP '2026-03-10 12:00:00', 2, 4)")
       refresh(rebuild = false)
-      sql("UPDATE sss_zone SET amt = 9 WHERE id = 1")
+      sql("UPDATE sss_zone SET grp = 3, amt = 9, ts = TIMESTAMP '2026-03-12 12:00:00' WHERE id = 1")
       refresh(rebuild = false)
       baselines shouldBe rebuilt
       rebuilt
