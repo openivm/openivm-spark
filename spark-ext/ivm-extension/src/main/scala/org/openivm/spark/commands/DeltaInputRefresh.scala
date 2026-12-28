@@ -1056,7 +1056,7 @@ private[commands] object DeltaInputRefresh {
     val legacyExact   = DeltaInputs.unmarkedExact(meta.properties(Property), winner)
     val windowSources = pinned.sources.filter(program.plan.textWindow).map(_.name).toSet
     def windowCut(inputs: CdfCreateSnapshots.Captured, clock: String, encoded: String) =
-      new ExactTextCdf.ClockedWindow(meta, inputs, clock, Some(encoded))
+      new ExactTextCdf.ClockedWindow(spark, meta, inputs, clock, Some(encoded))
     lazy val priorWindow =
       windowCut(pinned.atVersions(positions), meta.properties(ClockedCdf.Property), meta.properties(Property))
     val proveWindow = !replaced && program.proofQuery.isEmpty &&
