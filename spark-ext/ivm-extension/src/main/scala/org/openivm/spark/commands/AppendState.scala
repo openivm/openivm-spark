@@ -3,7 +3,7 @@ package org.openivm.spark.commands
 import com.fasterxml.jackson.databind.ObjectMapper
 import com.fasterxml.jackson.databind.node.ObjectNode
 import org.apache.spark.internal.Logging
-import org.apache.spark.sql.DataFrame
+import org.apache.spark.sql.{DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.expressions.{
   Alias,
   Ascending,
@@ -158,7 +158,7 @@ private[commands] object AppendState extends Logging {
       _        <- check(!EvaluationClock.dependsOn(query), "clock")
       _        <- check(tieFree(input, query), "tie_dependent")
       sourceOf <- WindowRefreshSources.resolve(spark, sources).toRight("ambiguous_inputs")
-      shape    <- shaped(query, sourceOf, FeatureGate.appendStateSummariesEnabled(spark))
+      shape    <- shaped(spark, query, sourceOf, FeatureGate.appendStateSummariesEnabled(spark))
       write    <- prepared(input, shape, sourceOf)
     } yield shape -> write
     chosen match {
@@ -178,13 +178,14 @@ private[commands] object AppendState extends Logging {
   // A view kept as its own rows when its top operator allows, else as maintained summaries where those are enabled. A
   // view that is neither gives the first reason, unless its top is no operator its own rows can keep.
   private def shaped(
+      spark: SparkSession,
       query: LogicalPlan,
       sourceOf: LogicalPlan => Option[String],
       summaries: Boolean
   ): Either[String, Shape] =
     analyze(query, sourceOf) match {
       case Left(kept) =>
-        summarized(MaintainedReads.normalized(query), sourceOf) match {
+        summarized(spark, MaintainedReads.normalized(query), sourceOf) match {
           case Right(_) if !summaries => Left("summaries_disabled")
           case found                  => found.left.map(other => if (kept == "query_shape") other else kept)
         }
@@ -452,7 +453,11 @@ private[commands] object AppendState extends Logging {
           plan.expressions.flatMap(_.collect { case s: SubqueryExpression => s.plan }).flatMap(reads(_, sourceOf))
     }
 
-  private def summarized(root: LogicalPlan, sourceOf: LogicalPlan => Option[String]): Either[String, Shape] = {
+  private def summarized(
+      spark: SparkSession,
+      root: LogicalPlan,
+      sourceOf: LogicalPlan => Option[String]
+  ): Either[String, Shape] = {
     val keyed = root.output.iterator
       .filter(a => CdfNetChangeGrouping.lossless(a.dataType))
       .flatMap(a => perKey(root, a).map(a -> _))
@@ -464,7 +469,7 @@ private[commands] object AppendState extends Logging {
       aggregates = found._2
       _ <- check(aggregates.forall(a => linear(a.child, sourceOf)), "input_shape")
       whole     = reads(root, sourceOf)
-      detection = MaintainedReads.withRankedAggregates(MaintainedReads.detect(root, sourceOf, whole, Nil))
+      detection = MaintainedReads.withRankedAggregates(MaintainedReads.detect(spark, root, sourceOf, whole, Nil))
       _ <- check(whole.forall { case (_, read) => detection.covered.contains(read) }, "unsummarized_read")
       _ <- check(detection.summaries.forall(_.shape == "aggregate"), "summary_shape")
       _ <- check(aggregates.forall(a => detection.summaries.exists(_.matches(a))), "unsummarized_aggregate")
