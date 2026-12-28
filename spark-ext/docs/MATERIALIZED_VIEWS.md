@@ -2820,7 +2820,11 @@ When a CDF refresh depends on prior groups, a new driver replays the recorded
 cut before applying changes. This includes STRING groups behind CTEs and
 clocked grouped repairs at the previous evaluation instant. A Delta subscription
 uses its accepted rows, not just the physical snapshot. A mismatch refuses
-`INCREMENTAL STRICT` before changing rows or cursors.
+`INCREMENTAL STRICT` before changing rows or cursors. After a fresh, single-commit
+CTAS using strict file reads, the creating driver can reuse its pinned cut on
+the first grouped refresh. The proof is specific to the build, target version,
+input identities and versions, query, clock and subscription state. Reused or
+recovered loads do not establish it.
 
 For a direct DOUBLE-valued `SUM` or `AVG`, the proof bounds summation roundoff
 by the group's non-null count and sum of absolute inputs. It follows aliases
