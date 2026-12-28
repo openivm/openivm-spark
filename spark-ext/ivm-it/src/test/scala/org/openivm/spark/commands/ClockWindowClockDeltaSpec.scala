@@ -128,6 +128,21 @@ class ClockWindowClockDeltaSpec extends IvmParitySpecBase("clock-window-clock-de
     refreshed("cwcd_counts_v", query, hours(73)).keySet should not contain "clock_window_signed_aggregate"
   }
 
+  it("slides clock bands through a stable join without losing duplicate matches") {
+    sql("CREATE TABLE cwcd_jf (id INT, event_time TIMESTAMP, amount INT) USING DELTA")
+    sql("CREATE TABLE cwcd_jm (id INT, weight INT) USING DELTA")
+    sql(s"""INSERT INTO cwcd_jf VALUES (1, ${ts(hours(-47))}, 5), (1, ${ts(hours(-1))}, NULL),
+           |(2, ${ts(hours(1))}, 7), (2, ${ts(hours(1))}, 7), (3, ${ts(hours(1))}, 10)""".stripMargin)
+    sql("INSERT INTO cwcd_jm VALUES (1, 1), (1, 1), (2, 4), (2, 4)")
+    val query =
+      s"""SELECT COUNT(*) AS n, COUNT(amount) AS measured, SUM(amount) AS total, SUM(weight) AS w,
+         | COUNT(weight) AS weighted FROM cwcd_jf AS f JOIN cwcd_jm AS m ON f.id = m.id WHERE $window""".stripMargin
+    created("cwcd_jv", query)
+    refreshed("cwcd_jv", query, hours(2)).keySet should contain("clock_window_signed_aggregate")
+    sql("INSERT INTO cwcd_jm VALUES (3, 11), (2, 9)")
+    refreshed("cwcd_jv", query, hours(3)).keySet should not contain "clock_window_signed_aggregate"
+  }
+
   it("drops the rows a rising floor passes and adds those a rising ceiling reaches, from those regions alone") {
     sql("CREATE TABLE cwcd_ev (id STRING, event_time TIMESTAMP, kind STRING, seq INT) USING DELTA")
     sql(s"""INSERT INTO cwcd_ev VALUES

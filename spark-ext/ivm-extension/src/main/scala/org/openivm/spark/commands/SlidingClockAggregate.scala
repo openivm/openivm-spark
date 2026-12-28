@@ -3,7 +3,8 @@ package org.openivm.spark.commands
 import org.apache.spark.sql.{DataFrame, Row}
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, Complete, Count, Sum}
-import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, LogicalPlan}
+import org.apache.spark.sql.catalyst.plans.Inner
+import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, Join, LogicalPlan}
 import org.apache.spark.sql.types.{ByteType, DateType, IntegerType, LongType, ShortType, TimestampType}
 import org.openivm.spark.common.{ChangeWatermark, DeltaTableVersion}
 
@@ -19,7 +20,8 @@ private[commands] object SlidingClockAggregate extends PredicateHelper {
       aggregate: Aggregate,
       source: LogicalPlan,
       bounds: Seq[BinaryComparison],
-      sumCounts: Map[Int, Int]
+      sumCounts: Map[Int, Int],
+      sourceNames: Set[String]
   )
 
   private def measures(a: Aggregate): Option[Map[Int, Int]] = {
@@ -45,10 +47,28 @@ private[commands] object SlidingClockAggregate extends PredicateHelper {
     )
   }
 
+  private def stableInputs(source: LogicalPlan, sourceOf: LogicalPlan => Option[String]): Option[Set[String]] =
+    sourceOf(source).map(Set(_)).orElse {
+      source match {
+        case Join(left, right, Inner, Some(condition), _) =>
+          val keys = splitConjunctivePredicates(condition).forall {
+            case EqualTo(a: Attribute, b: Attribute) =>
+              (left.outputSet.contains(a) && right.outputSet.contains(b)) ||
+              (left.outputSet.contains(b) && right.outputSet.contains(a))
+            case _ => false
+          }
+          for {
+            l <- sourceOf(left) if keys
+            r <- sourceOf(right) if l != r
+          } yield Set(l, r)
+        case _ => None
+      }
+    }
+
   def analyze(plan: LogicalPlan, sourceOf: LogicalPlan => Option[String]): Option[Shape] = plan match {
     case a: Aggregate if a.groupingExpressions.isEmpty =>
       a.child match {
-        case Filter(predicate, source) if sourceOf(source).isDefined =>
+        case Filter(predicate, source) =>
           val terms = splitConjunctivePredicates(predicate)
           val bounds = terms.collect {
             case b: BinaryComparison
@@ -59,7 +79,10 @@ private[commands] object SlidingClockAggregate extends PredicateHelper {
                     .hasSubquery(b.right) && MaintainedReads.clocked(b.right) =>
               b
           }
-          measures(a).filter(_ => bounds.nonEmpty && bounds.size == terms.size).map(Shape(a, source, bounds, _))
+          for {
+            names <- stableInputs(source, sourceOf) if bounds.nonEmpty && bounds.size == terms.size
+            sums  <- measures(a)
+          } yield Shape(a, source, bounds, sums, names)
         case _ => None
       }
     case _ => None
@@ -71,7 +94,7 @@ private[commands] object SlidingClockAggregate extends PredicateHelper {
     if (
       !input.rowsProven || !input.regional || input.originalTables.nonEmpty || input.reconcileOwners ||
       input.agedPrior.nonEmpty || input.batches.nonEmpty || input.policies.values.exists(_.skip) ||
-      input.pinned.sources.size != 1 || !input.pinned.sources.forall(s =>
+      input.pinned.sources.map(_.name).toSet != shape.sourceNames || !input.pinned.sources.forall(s =>
         s.tracked &&
           input.meta.changeWatermarks.get(s.name).contains(ChangeWatermark.DeltaVersion(s.version))
       ) ||

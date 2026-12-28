@@ -3004,7 +3004,7 @@ fed a generator of slices, or `clock_window_region_skipped` with the reason.
 Set `spark.openivm.clockWindow.clockDelta.enabled=false` to recompute the whole view at every
 refresh.
 
-For a scalar `COUNT(*)` or `COUNT(column)` over a single unchanged Delta input, a refresh can
+For a scalar `COUNT(*)` or `COUNT(column)` over an unchanged Delta input or an inner equijoin of two unchanged Delta inputs, a refresh can
 instead subtract the counts of rows that left the clock window and add the counts of rows that
 entered. The window must directly compare date or timestamp columns with clock bounds. The
 `clock_window_signed_aggregate` profile step identifies this path. It also handles `SUM` of a
