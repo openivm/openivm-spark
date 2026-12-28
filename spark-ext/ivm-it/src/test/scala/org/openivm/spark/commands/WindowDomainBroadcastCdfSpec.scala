@@ -1,0 +1,152 @@
+package org.openivm.spark.commands
+
+import org.apache.spark.OpenIvmCostCountBus
+import org.apache.spark.sql.catalyst.plans.LeftSemi
+import org.apache.spark.sql.execution.joins.{BaseJoinExec, BroadcastHashJoinExec}
+import org.apache.spark.sql.execution.{QueryExecution, SparkPlan}
+import org.apache.spark.sql.util.QueryExecutionListener
+import org.openivm.spark.common.FeatureGate
+import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
+
+import scala.collection.mutable
+
+/** A window refresh broadcasts the measured key set it probes a lookup's input with (#573). Refreshes plan with
+  * broadcasts off, so the probe was a shuffle join: it moved every input row ahead of the lookup's partial
+  * aggregation, and a computed key was evaluated again in the exchange, the sort and the join.
+  */
+class WindowDomainBroadcastCdfSpec extends IvmParitySpecBase("window-domain-broadcast") with CdfMode {
+  override protected def extraSparkConf: Map[String, String] = Map(FeatureGate.StateSyncAsyncEnabledKey -> "false")
+  private val hash                                           = "0123456789abcdef0123456789abcdef"
+  private val strict =
+    s"TBLPROPERTIES ('dbt.fabricspark.materialized_view.query_hash'='$hash') REFRESH POLICY INCREMENTAL STRICT"
+
+  private def norm(column: String) = s"regexp_replace(lower($column), '^[a-z]+://', '')"
+
+  private def ranked(prefix: String, lookup: String, joinOn: String): String =
+    s"""WITH $lookup
+       |SELECT e.e_key, loc.k,
+       |  ROW_NUMBER() OVER (PARTITION BY e.e_key ORDER BY loc.seen DESC NULLS LAST, STRUCT(*)) AS rn
+       |FROM ${prefix}_e e LEFT JOIN loc ON $joinOn""".stripMargin
+
+  private def tables(prefix: String, lookups: String, owners: String): Unit = {
+    sql(s"CREATE TABLE ${prefix}_d (k STRING, path STRING, seen TIMESTAMP) USING DELTA")
+    sql(s"CREATE TABLE ${prefix}_e (e_key BIGINT, uri STRING) USING DELTA")
+    sql(s"INSERT INTO ${prefix}_d VALUES $lookups")
+    sql(s"INSERT INTO ${prefix}_e VALUES $owners")
+  }
+
+  /** Refreshes `name` incrementally and returns the physical plans of the rows it read for the affected partitions. */
+  private def refresh(name: String): Seq[SparkPlan] = {
+    val plans = mutable.Buffer.empty[SparkPlan]
+    val listener = new QueryExecutionListener {
+      override def onSuccess(funcName: String, qe: QueryExecution, durationNs: Long): Unit =
+        if (funcName == "window_selected_rows") plans.synchronized(plans += qe.executedPlan)
+      override def onFailure(funcName: String, qe: QueryExecution, error: Exception): Unit = ()
+    }
+    spark.listenerManager.register(listener)
+    val outcome =
+      try {
+        val row = sql(s"REFRESH MATERIALIZED VIEW $name EXPECT QUERY HASH '$hash' IF EXISTS").head()
+        OpenIvmCostCountBus.drain(spark.sparkContext)
+        row.getAs[String]("outcome")
+      } finally spark.listenerManager.unregister(listener)
+    outcome shouldBe "incremental_executed"
+    plans.synchronized(plans.toList)
+  }
+
+  // Every probe of the affected keys is a broadcast join.
+  private def assertBroadcastProbes(plans: Seq[SparkPlan]): Unit = {
+    plans should not be empty
+    plans.foreach { plan =>
+      val probes = plan.collect { case j: BaseJoinExec if j.joinType == LeftSemi => j }
+      withClue(plan.treeString) {
+        probes should not be empty
+        all(probes) shouldBe a[BroadcastHashJoinExec]
+      }
+    }
+  }
+
+  describe("a window over a lookup grouped by its join key") {
+    it("broadcasts the keys that probe a join grouped by a computed column") {
+      tables(
+        "wdb1",
+        "('k1', 'HTTP://a/x', TIMESTAMP '2026-01-01 00:00:00'), ('k2', 'https://a/x', TIMESTAMP '2026-01-02 00:00:00'), " +
+          "('k3', 'http://b/y', TIMESTAMP '2026-01-03 00:00:00'), ('k1', 'http://c/z', TIMESTAMP '2026-01-04 00:00:00')",
+        "(1, 'http://a/x'), (2, 'http://b/y'), (3, 'http://d/w')"
+      )
+      sql("CREATE TABLE wdb1_t (k STRING, live BOOLEAN) USING DELTA")
+      sql("INSERT INTO wdb1_t VALUES ('k1', true), ('k2', false), ('k3', true), ('k4', false)")
+      val lookup =
+        s"""hist AS (
+           |  SELECT d.k, t.live, d.seen, ${norm("d.path")} AS match_key FROM wdb1_d d JOIN wdb1_t t ON d.k = t.k
+           |),
+           |loc AS (SELECT k, match_key, MAX(live) AS live, MAX(seen) AS seen FROM hist GROUP BY k, match_key)""".stripMargin
+      val query = ranked("wdb1", lookup, s"${norm("e.uri")} = loc.match_key")
+      sql(s"CREATE MATERIALIZED VIEW wdb1_v $strict AS $query")
+      sql("INSERT INTO wdb1_d VALUES ('k4', 'http://A/x', TIMESTAMP '2026-01-05 00:00:00')")
+      sql("INSERT INTO wdb1_e VALUES (4, 'https://b/y'), (5, 'http://c/z')")
+      assertBroadcastProbes(refresh("wdb1_v"))
+      assertMvCorrect("wdb1_v", query)
+    }
+
+    it("broadcasts the keys that match NULL computed keys null-safely") {
+      tables(
+        "wdb2",
+        "('k1', NULL, TIMESTAMP '2026-01-01 00:00:00'), ('k2', 'http://a/x', TIMESTAMP '2026-01-02 00:00:00'), " +
+          "('k3', NULL, TIMESTAMP '2026-01-03 00:00:00')",
+        "(1, NULL), (2, 'http://a/x'), (3, 'http://b/y')"
+      )
+      val lookup =
+        s"loc AS (SELECT k, ${norm("path")} AS match_key, MAX(seen) AS seen FROM wdb2_d GROUP BY k, ${norm("path")})"
+      val query = ranked("wdb2", lookup, s"${norm("e.uri")} <=> loc.match_key")
+      sql(s"CREATE MATERIALIZED VIEW wdb2_v $strict AS $query")
+      sql("INSERT INTO wdb2_d VALUES ('k4', NULL, TIMESTAMP '2026-01-04 00:00:00')")
+      sql("INSERT INTO wdb2_e VALUES (4, NULL), (5, 'http://b/y')")
+      assertBroadcastProbes(refresh("wdb2_v"))
+      assertMvCorrect("wdb2_v", query)
+    }
+
+    it("broadcasts the keys that probe a filtered lookup") {
+      tables(
+        "wdb3",
+        "('k1', 'A', TIMESTAMP '2026-01-01 00:00:00'), ('k2', 'a', TIMESTAMP '2026-01-02 00:00:00'), " +
+          "('k3', 'b', TIMESTAMP '2026-01-03 00:00:00'), ('k9', 'B', TIMESTAMP '2030-01-01 00:00:00')",
+        "(1, 'a'), (2, 'B'), (3, 'c')"
+      )
+      val lookup =
+        "loc AS (SELECT k, LOWER(path) AS match_key, MAX(seen) AS seen FROM wdb3_d " +
+          "WHERE seen < TIMESTAMP '2027-01-01 00:00:00' GROUP BY k, LOWER(path))"
+      val query = ranked("wdb3", lookup, "LOWER(e.uri) = loc.match_key")
+      sql(s"CREATE MATERIALIZED VIEW wdb3_v $strict AS $query")
+      sql(
+        "INSERT INTO wdb3_d VALUES ('k4', 'A', TIMESTAMP '2026-01-04 00:00:00'), " +
+          "('k8', 'c', TIMESTAMP '2031-01-01 00:00:00')"
+      )
+      sql("INSERT INTO wdb3_e VALUES (4, 'b'), (5, 'C')")
+      assertBroadcastProbes(refresh("wdb3_v"))
+      assertMvCorrect("wdb3_v", query)
+    }
+
+    it("broadcasts the keys that probe an outer join grouped by a computed key") {
+      tables(
+        "wdb4",
+        "('k1', 'HTTP://a/x', TIMESTAMP '2026-01-01 00:00:00'), ('k2', 'http://b/y', TIMESTAMP '2026-01-02 00:00:00'), " +
+          "('k5', 'https://a/x', TIMESTAMP '2026-01-03 00:00:00')",
+        "(1, 'http://a/x'), (2, 'http://b/y'), (3, 'http://c/z')"
+      )
+      sql("CREATE TABLE wdb4_t (k STRING, live BOOLEAN) USING DELTA")
+      sql("INSERT INTO wdb4_t VALUES ('k1', true), ('k2', false)")
+      val lookup =
+        s"""loc AS (
+           |  SELECT d.k, ${norm("d.path")} AS match_key, MAX(t.live) AS live, MAX(d.seen) AS seen
+           |  FROM wdb4_d d LEFT JOIN wdb4_t t ON d.k = t.k GROUP BY d.k, ${norm("d.path")}
+           |)""".stripMargin
+      val query = ranked("wdb4", lookup, s"${norm("e.uri")} = loc.match_key")
+      sql(s"CREATE MATERIALIZED VIEW wdb4_v $strict AS $query")
+      sql("INSERT INTO wdb4_d VALUES ('k6', 'http://C/z', TIMESTAMP '2026-01-04 00:00:00')")
+      sql("INSERT INTO wdb4_e VALUES (4, 'https://a/x'), (5, 'http://c/z')")
+      assertBroadcastProbes(refresh("wdb4_v"))
+      assertMvCorrect("wdb4_v", query)
+    }
+  }
+}

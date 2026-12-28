@@ -31,8 +31,10 @@ import org.apache.spark.sql.catalyst.plans.{
   RightOuter
 }
 import org.apache.spark.sql.catalyst.plans.logical._
+import org.apache.spark.sql.catalyst.trees.TreeNodeTag
 import org.apache.spark.sql.execution.{LogicalRDD, SQLExecution}
 import org.apache.spark.sql.functions.{max, min}
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
 import org.apache.spark.sql.types.{
   ArrayType,
@@ -473,7 +475,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         .reduce(And(_, _))
 
     def restrict(plan: LogicalPlan): LogicalPlan =
-      Join(plan, keys, LeftSemi, Some(condition), JoinHint.NONE)
+      Join(plan, keys, LeftSemi, Some(condition), broadcastMeasured(keys))
 
     def subset(indices: Seq[Int]): Domain = {
       val kept = indices.map(terms)
@@ -526,17 +528,39 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         !e.exists(FullSourceSnapshot.changesWithoutCommit) && !e.exists(MvDeterminism.isTimeDependent)
     )
 
-  // A fresh LogicalRDD normally loses the statistics of its producer. Give only
-  // a fully measured key set back to Catalyst. No hints or session overrides.
+  private val MeasuredDomain = TreeNodeTag[Unit]("openivm.window.measuredDomain")
+
+  // Only a complete measurement can justify overriding the refresh's broadcast guard.
   private[commands] def measuredKeys(frame: DataFrame, count: Long, bytes: Long, limit: Long): DataFrame = {
     if (count <= 0L || bytes <= 0L || bytes >= limit) return frame
     val plan = frame.queryExecution
     plan.analyzed match {
       case leaf: LogicalRDD =>
-        val stats = Statistics(sizeInBytes = BigInt(bytes), rowCount = Some(BigInt(count)))
-        StreamingDatasetAccess.ofRows(plan.sparkSession, leaf.copy()(plan.sparkSession, Some(stats), None))
+        val stats    = Statistics(sizeInBytes = BigInt(bytes), rowCount = Some(BigInt(count)))
+        val measured = leaf.copy()(plan.sparkSession, Some(stats), None)
+        measured.setTagValue(MeasuredDomain, ())
+        StreamingDatasetAccess.ofRows(plan.sparkSession, measured)
       case _ => frame
     }
+  }
+
+  // The bytes a staged key set is measured within.
+  private def keyBudget(conf: SQLConf): Long =
+    math.min(conf.filesOpenCostInBytes, conf.filesMaxPartitionBytes).min(Int.MaxValue.toLong)
+
+  // A computed key can grow after staging. Only a simple subset or rename preserves the measured bound.
+  private def broadcastMeasured(keys: LogicalPlan): JoinHint = keys match {
+    case leaf: LogicalRDD if leaf.getTagValue(MeasuredDomain).isDefined =>
+      JoinHint(None, Some(HintInfo(strategy = Some(BROADCAST))))
+    case Project(fields, child) =>
+      val attrs = fields.collect {
+        case a: Attribute           => a
+        case Alias(a: Attribute, _) => a
+      }
+      if (attrs.length == fields.length && AttributeSet(attrs).size == fields.length)
+        broadcastMeasured(child)
+      else JoinHint.NONE
+    case _ => JoinHint.NONE
   }
 
   private final case class Staged(rows: DataFrame, size: Long, singleWriter: Boolean, bytes: Option[Long] = None)
@@ -896,12 +920,13 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         // Staging hides the scan estimates used by CompactCdfWrite. Measure the
         // actual output during the existing count, before any further filtering.
         // A write, or rows that may become one (`measure`), measures all of its bytes on any master, to size its files.
+        // A key set measures within its budget on any master, so that a probe can broadcast it (#573).
         val conf  = spark.sessionState.conf
-        val small = math.min(conf.filesOpenCostInBytes, conf.filesMaxPartitionBytes).min(Int.MaxValue.toLong)
+        val small = keyBudget(conf)
         val local = spark.sparkContext.isLocal && conf.numShufflePartitions > 1
         val budget =
           if (forWrite || measure) Long.MaxValue
-          else if (forKeys && conf.autoBroadcastJoinThreshold > 0L && local) small
+          else if (forKeys) small
           else 0L
         val (size, bytes) =
           if (budget <= 0) data.count() -> 0L
@@ -927,6 +952,13 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         val relation = if (forKeys) measuredKeys(result, size, bytes, budget) else result
         Staged(relation, size, forWrite && local && bytes < small, Some(bytes).filter(_ => forWrite || measure))
       }
+    }
+
+    private def probeKeys(input: LogicalPlan, terms: Terms): LogicalPlan = {
+      val projected = project(input, terms)
+      if (terms.exists(!_.isInstanceOf[Attribute]) && broadcastMeasured(input) != JoinHint.NONE)
+        share(projected)
+      else projected
     }
 
     private def share(plan: LogicalPlan): LogicalPlan = {
@@ -2948,7 +2980,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
             def lookupFirst(domain: Domain): LogicalPlan = {
               val r = share(read(j.right, domain.subset(right), old))
               val keys =
-                probe(pair.left, project(r, pair.right), pair.ordinary, sharedLookup = domain.sharedBy(pair.right))
+                probe(pair.left, probeKeys(r, pair.right), pair.ordinary, sharedLookup = domain.sharedBy(pair.right))
               domain.restrict(j.copy(left = read(j.left, keys, old), right = r))
             }
             lazy val absentLookup =
@@ -2986,12 +3018,13 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
               val viaOwn        = byOwn.restrict(read(j.left, d.subset(Seq(0)).copy(terms = Seq(own)), old))
               val r             = share(read(j.right, d.subset(Seq(0)).copy(terms = Seq(lookup)), old))
               val linked =
-                Domain(pair.left, project(r, pair.right), pair.ordinary, sharedLookup = d.sharedBy(pair.right))
+                Domain(pair.left, probeKeys(r, pair.right), pair.ordinary, sharedLookup = d.sharedBy(pair.right))
               val other = d.subset(Seq(0)).copy(terms = Seq(own))
               val viaLookup =
                 Join(read(j.left, linked, old), other.keys, LeftAnti, Some(other.condition), JoinHint.NONE)
-              val l    = share(Union(viaOwn, viaLookup))
-              val keys = Domain(pair.right, project(l, pair.left), pair.ordinary, sharedLookup = d.sharedBy(pair.left))
+              val l = share(Union(viaOwn, viaLookup))
+              val keys =
+                Domain(pair.right, probeKeys(l, pair.left), pair.ordinary, sharedLookup = d.sharedBy(pair.left))
               d.restrict(j.copy(left = l, right = read(j.right, keys, old)))
             } else if (left.isEmpty && refreshType == RefreshTypeCode.WindowPartition) {
               // No domain term reads the preserved side alone, as when a lookup above keys on a value computed from
@@ -3060,7 +3093,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
                   j.copy(left = selected, right = read(right, keys, old))
                 } else {
                   val l    = share(selected)
-                  val keys = probe(pair.right, project(l, pair.left), pair.ordinary, sharedLookup = sharedRight)
+                  val keys = probe(pair.right, probeKeys(l, pair.left), pair.ordinary, sharedLookup = sharedRight)
                   j.copy(left = l, right = readTotals(j, pair, keys, old))
                 }
               if (complete) joined else d.restrict(joined)
