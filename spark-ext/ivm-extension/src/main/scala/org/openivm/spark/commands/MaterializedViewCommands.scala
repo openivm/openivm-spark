@@ -5071,33 +5071,34 @@ case class CreateMaterializedViewCommand(
                 def underLocks[A](body: => A): A =
                   if (replacing.isEmpty) MvCatalog.verifyingLegacyRegistrationsOnce(body) else body
                 MvCatalog.withLifecycle(isolated, create.name) {
-                  underLocks {
-                    val outcome = create.runCreate(
-                      isolated,
-                      profile,
-                      sqlLog,
-                      createUpstreamReadKeys.toSet,
-                      createSourceKeys.toSet,
-                      managedParents,
-                      replacedDataPath,
-                      archived,
-                      approval,
-                      classification => createInsightClassification = Some(classification),
-                      attempted => {
-                        // A failure after metadata publication starts must leave a binding its retry can verify.
-                        if (attempted && publication.binding.isEmpty)
-                          publication.binding = Some(
-                            publication.previousFailure.flatten.getOrElse(OpenIvmStateSync.publicationBinding(spark))
-                          )
-                        publication.metadataPublicationAttempted = attempted
-                      }
-                    )
-                    // A view created before gets its extended statistics turned off once, when this CREATE restates it.
-                    MvCatalog
-                      .lookupForRelation(isolated, create.name)
-                      .foreach(view => ViewExtendedStats.stamp(isolated, view))
-                    outcome
-                  }
+                  val retry = new ManagedCreateRetry
+                  def attempt(): String = create.runCreate(
+                    isolated,
+                    retry,
+                    profile,
+                    sqlLog,
+                    createUpstreamReadKeys.toSet,
+                    createSourceKeys.toSet,
+                    managedParents,
+                    replacedDataPath,
+                    archived,
+                    approval,
+                    classification => createInsightClassification = Some(classification),
+                    attempted => {
+                      // A failure after metadata publication starts must leave a binding its retry can verify.
+                      if (attempted && publication.binding.isEmpty)
+                        publication.binding = Some(
+                          publication.previousFailure.flatten.getOrElse(OpenIvmStateSync.publicationBinding(spark))
+                        )
+                      publication.metadataPublicationAttempted = attempted
+                    }
+                  )
+                  val outcome = retry.once(underLocks(attempt()))
+                  // A view created before gets its extended statistics turned off once, when this CREATE restates it.
+                  MvCatalog
+                    .lookupForRelation(isolated, create.name)
+                    .foreach(view => ViewExtendedStats.stamp(isolated, view))
+                  outcome
                 }
               }
             } finally OpenIvmMetrics.CreateInflight.decrementAndGet()
@@ -5195,6 +5196,7 @@ case class CreateMaterializedViewCommand(
 
   private def runCreate(
       spark: SparkSession,
+      retry: ManagedCreateRetry,
       profile: RefreshProfile,
       sqlLog: RefreshSqlLog,
       expectedUpstreamMvLockKeys: Set[String],
@@ -5255,8 +5257,9 @@ case class CreateMaterializedViewCommand(
           DeltaInputPlan.validate(spark, approval, Some(scope))
           if (meta.querySql == originalQueryText && scope.digest != DeltaInputs.definition(meta.properties))
             DeltaInputs.requireInputsRead(spark, meta, live, cut)
+          require(meta.querySql == originalQueryText, "Existing Delta input scope changed")
           if (
-            meta.querySql != originalQueryText || scope.digest != DeltaInputs.definition(meta.properties) ||
+            scope.digest != DeltaInputs.definition(meta.properties) ||
             !meta.properties.get(MvMetadata.DefinitionIdentityKey).contains(scope.digest)
           ) throw DeltaInputs.subscriptionChanged(spark, meta)
           val program = DeltaInputs.program(spark, meta.querySql, live, sources, Some(meta))
@@ -5309,10 +5312,17 @@ case class CreateMaterializedViewCommand(
         // A pending CREATE can have reverse edges but no row. Only the locked lookup distinguishes it from a live view.
         if (replacing.isEmpty)
           LostViewState.unregistered(spark, name).filter(_.refreshed).foreach { left =>
+            val declared = Try {
+              val inputs =
+                if (sourceOptions.nonEmpty || !inputDefaults) sourceOptions
+                else DeltaInputs.implicitDeclarations(spark, this)
+              inputs.exists(_.policy.skip)
+            }.toOption
             throw LostViewState.refusal(
               spark,
               left,
-              if (ifNotExists) "CREATE MATERIALIZED VIEW IF NOT EXISTS" else "CREATE MATERIALIZED VIEW"
+              if (ifNotExists) "CREATE MATERIALIZED VIEW IF NOT EXISTS" else "CREATE MATERIALIZED VIEW",
+              declared
             )
           }
         // An async DROP may have removed the row only locally. Publish it before the name gets a new generation.
@@ -6710,6 +6720,7 @@ case class CreateMaterializedViewCommand(
       target.metadata.id -> target.version
     }
     val rollbackOwnedArtifactsOnFailure = !preexistingCatalogRegistration && !preexistingDeltaPath
+    var failedManagedLoad               = Option.empty[Throwable]
     var dataWriteMs                     = 0L
     var dataWriteDetail                 = ""
     var catalogPublicationMs            = 0L
@@ -7009,7 +7020,10 @@ case class CreateMaterializedViewCommand(
                         sqlLog.recordExecutedStatement(ddl)
                         writtenDataTableId = deltaIdentityAt(spark, dataLocation).flatMap(_._1)
                       }
-                      val load = spark.sql(loadSql)
+                      // The CREATE's own session: the load's write settings reach no other statement.
+                      val load = MvCommandHelper.withSessionConf(spark, WriteSizing.loadConf(spark, dataTableProps)) {
+                        spark.sql(loadSql)
+                      }
                       sqlLog.recordExecutedStatement(loadSql)
                       sealLoad.foreach { ddl =>
                         spark.sql(ddl)
@@ -7053,7 +7067,13 @@ case class CreateMaterializedViewCommand(
                             Thread.currentThread().interrupt()
                             throw t
                         }
-                      case Left(t) => throw t
+                      case Left(t) =>
+                        if (
+                          managedDataTarget.isDefined && requiredColumns.isEmpty && cdf && !usesBackingDataTable &&
+                          !orReplace && replacing.isEmpty && archived.isEmpty && recovery.isEmpty
+                        )
+                          failedManagedLoad = Some(t)
+                        throw t
                     }
                   } finally {
                     val ms = (System.nanoTime() - attemptT0) / 1000000L
@@ -7426,6 +7446,13 @@ case class CreateMaterializedViewCommand(
                 cleanupFailedCreateArtifacts(spark, name, dataIdent, dataLocation, writtenDataTableId)
                 try discardIfRolledBack()
                 catch { case NonFatal(cleanupFailure) => t.addSuppressed(cleanupFailure) }
+                if (failedManagedLoad.exists(_ eq t) && !reusedDeltaPath && !publicationRecorded)
+                  retry.afterRollback(t) {
+                    val path = new Path(dataLocation)
+                    !SessionCatalogLookup.tableExists(spark, dataIdent) &&
+                    MvCatalog.lookupStored(spark, name).isEmpty &&
+                    !path.getFileSystem(spark.sessionState.newHadoopConf()).exists(path)
+                  }
               }
             }
           catch { case NonFatal(rollbackFailure) => t.addSuppressed(rollbackFailure) }
@@ -7635,10 +7662,9 @@ case class ShowRefreshEligibilityCommand(name: TableIdentifier, expectedQueryHas
     val lockKeys = mvLockKeys(spark, name, MvCatalog.lookupReadOnly(spark, name))
     RefreshMutex.withLocks(lockKeys, Seq.empty) {
       MvCatalog.lookupReadOnly(spark, name) match {
-        // A view whose state an earlier driver kept declines too, for its own reason (#486).
         case None =>
           decline(
-            if (LostViewState.leftover(spark, name).exists(_.refreshed)) "state_lost" else "registration_missing",
+            if (LostViewState.unmaintainable(spark, name).nonEmpty) "state_lost" else "registration_missing",
             null
           )
         case Some(meta) =>
@@ -7828,8 +7854,10 @@ case class RefreshMaterializedViewCommand(
     LakehouseRoots.bind(spark, name, "Materialized view")
     OpenIvmStateSync.checkWriter(spark)
     val discovery = new MvCatalog.LegacyDiscovery
-    // A view whose state an earlier driver kept is refused before anything changes (#486).
-    discovery.verifyingOnce(LostViewState.leftover(spark, name)).filter(_.refreshed).foreach { left =>
+    // A statement may name a view the way a managed lakehouse reports it; act on the name its row was published with.
+    val published = discovery.verifyingOnce(MvCatalog.publishedName(spark, name))
+    if (published != name) return copy(name = published).run(spark)
+    discovery.verifyingOnce(LostViewState.unmaintainable(spark, name)).foreach { left =>
       throw LostViewState.refusal(
         spark,
         left,
@@ -7839,10 +7867,6 @@ case class RefreshMaterializedViewCommand(
         else "REFRESH MATERIALIZED VIEW"
       )
     }
-    // A statement may name a view the way a managed lakehouse reports it; act on the name its row was published with.
-    // Share one pre-lock registration check with lost-state discovery and lock planning.
-    val published = discovery.verifyingOnce(MvCatalog.publishedName(spark, name))
-    if (published != name) return copy(name = published).run(spark)
     // Delta skips a write whose app ID and version it has already committed. Refuse before
     // recovery writes anything; the isolated refresh session would inherit both settings.
     val txnAppId   = DeltaSQLConf.DELTA_IDEMPOTENT_DML_TXN_APP_ID.key
@@ -22988,14 +23012,16 @@ case class DropMaterializedViewCommand(
           publishDrop
         }
         else {
-          // What an earlier driver left of a view whose state it kept, which this DROP removes (#486).
           lazy val lost = LostViewState.leftover(spark, name)
           lookupRoot() match {
             case None if preflight.isEmpty && (removedUnpublished || MvCatalog.withLifecycle(spark, name) {
-                  CreateRecoveryProof.dropWrapper(spark, name)
+                  LostViewState.dropWrapper(spark, name, lost, "DROP MATERIALIZED VIEW")
                 }) =>
               OpenIvmStateSync.retryDropBackup(spark)
-            case None if preflight.isEmpty && lost.nonEmpty =>
+            case None
+                if preflight.isEmpty && StreamingDependencyWitness.configured(spark) && lost.exists(_.refreshed) =>
+              throw LostViewState.unremovable(spark, lost.get, "DROP MATERIALIZED VIEW")
+            case None if preflight.isEmpty && !StreamingDependencyWitness.configured(spark) && lost.nonEmpty =>
               LostViewState.requireUnread(spark, lost.get, "DROP MATERIALIZED VIEW")
               MvCatalog.withLifecycle(spark, name)(LostViewState.release(spark, lost.get))
               outcome = "drop_lost_state_released"

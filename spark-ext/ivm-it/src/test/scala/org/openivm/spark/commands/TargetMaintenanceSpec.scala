@@ -189,6 +189,10 @@ class AutoCompactTargetCdfSpec extends IvmParitySpecBase("auto-compact-target") 
     sql(s"INSERT INTO $src SELECT CAST(id AS INT), 1 FROM range(0, 32, 1, 4)")
   }
 
+  // A view naming optimized write keeps its load's file per partition (WriteSizing.loadConf), so the automatic
+  // OPTIMIZE has files to compact.
+  private val manyFiles = "TBLPROPERTIES ('delta.autoOptimize.optimizeWrite'='false')"
+
   // Request the automatic maintenance commit explicitly. Table-only compaction
   // defers the initial load and is covered by CreateLoadCompactionSpec.
   private def createWithAutoCompact(statement: String): Unit =
@@ -226,7 +230,7 @@ class AutoCompactTargetCdfSpec extends IvmParitySpecBase("auto-compact-target") 
       val query =
         if (backing) s"SELECT id, SUM(v) AS s, COUNT(*) AS c FROM $src GROUP BY id"
         else s"SELECT id, v FROM $src"
-      createWithAutoCompact(s"CREATE MATERIALIZED VIEW $mv REFRESH POLICY INCREMENTAL STRICT AS $query")
+      createWithAutoCompact(s"CREATE MATERIALIZED VIEW $mv $manyFiles REFRESH POLICY INCREMENTAL STRICT AS $query")
       val id   = TableIdentifier(mv)
       val meta = MvCatalog.lookupStored(spark, id).get
       val log  = DeltaLog.forTable(spark, meta.location)
@@ -246,7 +250,7 @@ class AutoCompactTargetCdfSpec extends IvmParitySpecBase("auto-compact-target") 
   it("proves automatic compaction before and after a pinned MERGE but rejects a foreign write") {
     source("tac_race_src")
     val mv = "tac_race_mv"
-    createWithAutoCompact(s"CREATE MATERIALIZED VIEW $mv AS SELECT id, v FROM tac_race_src")
+    createWithAutoCompact(s"CREATE MATERIALIZED VIEW $mv $manyFiles AS SELECT id, v FROM tac_race_src")
     val id     = TableIdentifier(mv)
     val meta   = MvCatalog.lookupStored(spark, id).get
     val log    = DeltaLog.forTable(spark, meta.location)

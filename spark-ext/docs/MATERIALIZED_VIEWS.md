@@ -3396,6 +3396,11 @@ shuffle partition, the refresh can enable Delta optimized write for the
 statement. The session's explicit bin size is preserved. This does not set a
 table property or change the caller's session.
 
+The CREATE initial load and a clock-window refresh that overwrites the whole
+view bin output by bytes with multiple shuffle partitions, unless the table sets
+`delta.autoOptimize.optimizeWrite` itself. This changes the file layout, not
+the rows downstream views replay.
+
 ## Window partitions keyed by several columns
 
 The compiled program scopes a window partitioned by several columns, such as a
@@ -3605,6 +3610,15 @@ location no registration claims. A view that no refresh has committed to is
 what a first CREATE that stopped before it registered the view leaves; `CREATE
 ... IF NOT EXISTS` adopts it as before. Set `spark.openivm.stateSync.uri` when
 applications start to keep the state of their views across drivers.
+
+If OpenIVM created and refreshed a view but the current application cannot find
+its state, CREATE can refuse with `OPENIVM_VIEW_STATE_LOST`. Restore the state
+from the original `spark.openivm.stateSync.uri` or rebuild the view. With state
+sync configured, DROP and CREATE OR REPLACE remove lost relations only when the
+CREATE proof at the current state-sync location still identifies them. Otherwise
+both statements refuse before changing them. If the source skips change commits,
+a rebuild uses its current snapshot and can discard rows the view kept after
+those commits.
 
 A cascade of materialized views needs no streaming checkpoint archive.
 If it includes a streaming table, configure

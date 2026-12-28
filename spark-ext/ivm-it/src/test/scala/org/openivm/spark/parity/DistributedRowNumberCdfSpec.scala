@@ -146,6 +146,16 @@ class DistributedRowNumberCdfSpec extends IvmParitySpecBase("distributed-row-num
     windows.flatMap(exchangeBelow).map(_.simpleString).filter(_.contains("SinglePartition")) shouldBe empty
   }
 
+  it("cleans up a deserialized ranking operator in a Spark task") {
+    val ranking = planned(surrogate).collectFirst { case op: DistributedRowNumberExec => op }.getOrElse {
+      fail("Expected a distributed ranking operator")
+    }
+    spark.sparkContext.parallelize(Seq(1), 1).foreach { _ =>
+      ranking.cleanupResources()
+      ranking.cleanupResources()
+    }
+  }
+
   it("numbers rows exactly as Spark's window does, across duplicate rows, NULL keys and a skewed leading key") {
     exact("drn_star", surrogate)
     exact(

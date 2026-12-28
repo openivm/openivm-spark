@@ -3,8 +3,9 @@ package org.openivm.spark.commands
 import com.fasterxml.jackson.databind.ObjectMapper
 import org.apache.spark.SparkContext
 import org.apache.spark.sql.catalyst.TableIdentifier
-import org.openivm.spark.common.{DeltaSourcePolicy, FeatureGate, LakehouseRoots, MvCatalog}
+import org.openivm.spark.common.{DeltaSourcePolicy, DeltaTableVersion, FeatureGate, LakehouseRoots, MvCatalog}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
+import org.openivm.spark.streaming.StreamingDependencyWitness
 
 import scala.jdk.CollectionConverters._
 
@@ -13,14 +14,25 @@ import scala.jdk.CollectionConverters._
   * application ever found it: CREATE must look again and, still missing, refuse rather than record the inputs as exact.
   * The evidence CREATE records names the listed databases as the statement that decided the view's options found them.
   */
-class ListedDatabaseMissCdfSpec extends IvmParitySpecBase("listed-database-miss") with CdfMode {
+abstract class ListedDatabaseMissBase(slug: String) extends IvmParitySpecBase(slug) with CdfMode {
 
   override protected def extraSparkConf: Map[String, String] =
     Map(FeatureGate.ProfileRefreshKey -> "true", FeatureGate.StateSyncAsyncEnabledKey -> "false")
 
-  private val Listed = FeatureGate.DeltaInputsSkipChangeCommitsDatabasesKey
+  protected val Listed = FeatureGate.DeltaInputsSkipChangeCommitsDatabasesKey
 
-  private def house = s"$warehouseDir/lmc_house"
+  protected def house = s"$warehouseDir/lmc_house"
+
+  protected def lakehouseTable(db: String, table: String): Unit = {
+    FabricLakehouseCatalog.schema(spark, db, Some(s"$house/Tables"))
+    sql(s"CREATE TABLE $db.$table (id INT, v INT) USING DELTA")
+    sql(s"INSERT INTO $db.$table VALUES (1, 10), (2, 20)")
+    ()
+  }
+
+}
+
+class ListedDatabaseMissCdfSpec extends ListedDatabaseMissBase("listed-database-miss") {
 
   /** Runs `body` as an application on OneLake runs it. */
   private def onOneLake[A](body: => A): A = {
@@ -30,13 +42,6 @@ class ListedDatabaseMissCdfSpec extends IvmParitySpecBase("listed-database-miss"
     cache.synchronized(cache.put(spark.sparkContext, java.lang.Boolean.TRUE))
     try body
     finally cache.synchronized(cache.remove(spark.sparkContext))
-  }
-
-  private def lakehouseTable(db: String, table: String): Unit = {
-    FabricLakehouseCatalog.schema(spark, db, Some(s"$house/Tables"))
-    sql(s"CREATE TABLE $db.$table (id INT, v INT) USING DELTA")
-    sql(s"INSERT INTO $db.$table VALUES (1, 10), (2, 20)")
-    ()
   }
 
   private def skips(view: String): Seq[Boolean] =
@@ -72,6 +77,41 @@ class ListedDatabaseMissCdfSpec extends IvmParitySpecBase("listed-database-miss"
     } finally spark.conf.unset(Listed)
     skips("lmc_marts.lmc_view") shouldBe Seq(true)
     unresolved("lmc_marts.lmc_view") shouldBe Nil
+  }
+
+  it("refuses to replace a synced leftover before removal when an unannotated input's listed database is missing") {
+    lakehouseTable("lmc_srfeed", "lmc_srevents")
+    lakehouseTable("lmc_srother", "lmc_srlookup")
+    FabricLakehouseCatalog.schema(spark, "lmc_srmarts", Some(s"$house/Tables"))
+    val view = "lmc_srmarts.lmc_srview"
+    val base = "SELECT id, v FROM lmc_srfeed.lmc_srevents"
+    val name = TableIdentifier("lmc_srview", Some("lmc_srmarts"))
+    onOneLake(sql(s"CREATE MATERIALIZED VIEW $view AS $base"))
+    sql("INSERT INTO lmc_srfeed.lmc_srevents VALUES (3, 30)")
+    onOneLake(refreshMv(view))
+    val location = mvDataLocation(view)
+    val before   = DeltaTableVersion.requireSnapshot(spark, location)
+    MvCatalog.remove(spark, name)
+    onOneLake {
+      StreamingDependencyWitness.configured(spark) shouldBe true
+      LostViewState.leftover(spark, name).map(left => (left.tableId, left.refreshed)) shouldBe
+        Some((before.metadata.id, true))
+    }
+    spark.conf.set(Listed, "lmc_srfeed")
+    FabricLakehouseCatalog.miss(spark, "lmc_srfeed", Long.MaxValue)
+    try {
+      val replacement = s"$base UNION ALL SELECT id, v FROM lmc_srother.lmc_srlookup " +
+        "WITH ('changeFeedMode'='cdf','skipChangeCommits'='false')"
+      onOneLake {
+        intercept[ListedDatabaseUnresolvedException](sql(s"CREATE OR REPLACE MATERIALIZED VIEW $view AS $replacement"))
+      }
+    } finally {
+      FabricLakehouseCatalog.miss(spark, "lmc_srfeed", 0)
+      spark.conf.unset(Listed)
+    }
+    val after = DeltaTableVersion.requireSnapshot(spark, location)
+    (after.metadata.id, after.version) shouldBe ((before.metadata.id, before.version))
+    assertMvCorrect(view, base)
   }
 
   it("looks a listed database up again after one miss at the first CREATE, and records skip") {
@@ -150,5 +190,38 @@ class ListedDatabaseMissCdfSpec extends IvmParitySpecBase("listed-database-miss"
       DeltaSourcePolicy.Property
     )
     assertMvCorrect("lmc_wmarts.lmc_wview", query)
+  }
+}
+
+// A lakehouse target binds state sync for the whole application; driver-local release needs its own session.
+class ListedDatabaseLeftoverCdfSpec extends ListedDatabaseMissBase("listed-database-leftover") {
+  it("refuses to replace a leftover before release when an unannotated input's listed database is missing") {
+    lakehouseTable("lmc_rfeed", "lmc_revents")
+    lakehouseTable("lmc_rother", "lmc_rlookup")
+    sql("CREATE DATABASE lmc_rmarts")
+    val view = "lmc_rmarts.lmc_rview"
+    val base = "SELECT id, v FROM lmc_rfeed.lmc_revents"
+    val name = TableIdentifier("lmc_rview", Some("lmc_rmarts"))
+    sql(s"CREATE MATERIALIZED VIEW $view AS $base")
+    sql("INSERT INTO lmc_rfeed.lmc_revents VALUES (3, 30)")
+    refreshMv(view)
+    val location = mvDataLocation(view)
+    val before   = DeltaTableVersion.requireSnapshot(spark, location)
+    MvCatalog.remove(spark, name)
+    LostViewState.leftover(spark, name).map(left => (left.tableId, left.refreshed)) shouldBe
+      Some((before.metadata.id, true))
+    spark.conf.set(Listed, "lmc_rfeed")
+    FabricLakehouseCatalog.miss(spark, "lmc_rfeed", Long.MaxValue)
+    try {
+      val replacement = s"$base UNION ALL SELECT id, v FROM lmc_rother.lmc_rlookup " +
+        "WITH ('changeFeedMode'='cdf','skipChangeCommits'='false')"
+      intercept[ListedDatabaseUnresolvedException](sql(s"CREATE OR REPLACE MATERIALIZED VIEW $view AS $replacement"))
+    } finally {
+      FabricLakehouseCatalog.miss(spark, "lmc_rfeed", 0)
+      spark.conf.unset(Listed)
+    }
+    val after = DeltaTableVersion.requireSnapshot(spark, location)
+    (after.metadata.id, after.version) shouldBe ((before.metadata.id, before.version))
+    assertMvCorrect(view, base)
   }
 }
