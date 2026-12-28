@@ -6,7 +6,7 @@ import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.analysis.{EliminateSubqueryAliases, UnresolvedAttribute}
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.optimizer.InlineCTE
-import org.apache.spark.sql.catalyst.plans.{FullOuter, LeftOuter, RightOuter}
+import org.apache.spark.sql.catalyst.plans.{FullOuter, Inner, LeftOuter, RightOuter}
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.execution.datasources.LogicalRelation
 import org.apache.spark.sql.types.{DataType, DoubleType, FloatType}
@@ -50,6 +50,47 @@ private[commands] object LeftJoinAffectedKeys extends PredicateHelper with Loggi
       .flatten
       .groupBy(_._1)
       .map { case (source, uses) => source -> uses.map(_._2).min }
+  }
+
+  /** Whether every changed input reaches the output only through deterministic projections and filters,
+    * EXPLODE, UNION ALL, inner joins and the preserved side of left outer joins. A changed row then changes only
+    * the rows it produces, joined to lookups that did not change, so the compiled view delta is the view's whole
+    * change (#549). An input this cannot resolve, or any other operator over a changed input, proves nothing.
+    */
+  def preservedChange(
+      spark: SparkSession,
+      analyzed: LogicalPlan,
+      sources: Seq[String],
+      changed: Set[String]
+  ): Boolean = {
+    val sourceOf = WindowRefreshSources.resolve(spark, sources).getOrElse(return false)
+    def reads(node: LogicalPlan): Boolean = sourceOf(node) match {
+      case Some(source) => changed(source)
+      case None =>
+        node.expressions.exists(SubqueryExpression.hasSubquery) || (node match {
+          case _: LocalRelation | _: OneRowRelation => false
+          case leaf if leaf.children.isEmpty        => true
+          case _                                    => node.children.exists(reads)
+        })
+    }
+    def linear(node: LogicalPlan): Boolean = sourceOf(node).isDefined || !reads(node) || (node match {
+      case p: Project => p.projectList.forall(AppendOnlyProjection.rowLocal) && linear(p.child)
+      case f: Filter  => AppendOnlyProjection.rowLocal(f.condition) && linear(f.child)
+      case g: Generate =>
+        g.generator.isInstanceOf[Explode] && AppendOnlyProjection.rowLocal(g.generator) && linear(g.child)
+      case a: SubqueryAlias => linear(a.child)
+      case v: View          => linear(v.child)
+      case h: ResolvedHint  => linear(h.child)
+      case u: Union         => !u.byName && !u.allowMissingCol && u.children.forall(linear)
+      case j: Join if j.condition.forall(AppendOnlyProjection.rowLocal) =>
+        j.joinType match {
+          case Inner     => linear(j.left) && linear(j.right)
+          case LeftOuter => !reads(j.right) && linear(j.left)
+          case _         => false
+        }
+      case _ => false
+    })
+    changed.nonEmpty && linear(InlineCTE(alwaysInline = true)(analyzed))
   }
 
   def joinedLookup(analyzed: LogicalPlan): Boolean =

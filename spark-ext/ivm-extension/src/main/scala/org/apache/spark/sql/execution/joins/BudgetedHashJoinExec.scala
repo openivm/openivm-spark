@@ -19,7 +19,8 @@ case class BudgetedHashJoinExec(
     buildSide: BuildSide,
     condition: Option[Expression],
     left: SparkPlan,
-    right: SparkPlan
+    right: SparkPlan,
+    domainBudget: Option[Long] = None
 ) extends BinaryExecNode {
   private def shuffled                = SortMergeJoinExec(leftKeys, rightKeys, joinType, condition, left, right)
   override def output: Seq[Attribute] = shuffled.output
@@ -29,7 +30,7 @@ case class BudgetedHashJoinExec(
   )
 
   override protected def doExecute(): RDD[InternalRow] = {
-    val budget = BroadcastBoundedSides.budget(session.sessionState.conf).min((8L << 30) - 1)
+    val budget = BroadcastBoundedSides.budget(session.sessionState.conf, domainBudget).min((8L << 30) - 1)
     val plan   = if (buildSide == BuildLeft) left else right
     val keys   = if (buildSide == BuildLeft) leftKeys else rightKeys
     // Keep nested joins and their shuffle dependencies if the parent falls back.

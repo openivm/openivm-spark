@@ -3,6 +3,7 @@ package org.openivm.spark.optimizer
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.optimizer.{BuildLeft, BuildRight}
 import org.apache.spark.sql.catalyst.planning.ExtractEquiJoinKeys
+import org.apache.spark.sql.catalyst.trees.TreeNodeTag
 import org.apache.spark.sql.catalyst.plans._
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.execution.{LogicalRDD, SparkPlan}
@@ -26,7 +27,8 @@ final class BroadcastBoundedJoins(session: SparkSession) extends SparkStrategyCo
     case join @ ExtractEquiJoinKeys(t, lk, rk, condition, _, l, r, hint)
         if org.openivm.spark.common.FeatureGate.enabled(session) && !join.isStreaming && hint == JoinHint.NONE && lk
           .forall(k => supported(k.dataType)) =>
-      val budget                = BroadcastBoundedSides.budget(session.sessionState.conf)
+      val domain                = if (t == LeftSemi) BroadcastBoundedSides.domainBudget(r) else None
+      val budget                = BroadcastBoundedSides.budget(session.sessionState.conf, domain)
       def small(p: LogicalPlan) = BroadcastBoundedSides.bound(p).filter(_ <= budget)
       val side =
         if (budget <= 0) None
@@ -38,7 +40,7 @@ final class BroadcastBoundedJoins(session: SparkSession) extends SparkStrategyCo
             case RightOuter if small(l).nonEmpty                              => Some(BuildLeft)
             case _                                                            => None
           }
-      side.toSeq.map(BudgetedHashJoinExec(lk, rk, t, _, condition, planLater(l), planLater(r)))
+      side.toSeq.map(BudgetedHashJoinExec(lk, rk, t, _, condition, planLater(l), planLater(r), domain))
     case _ => Nil
   }
 }
@@ -65,7 +67,20 @@ object BroadcastBoundedSides {
   /** Session-local byte budget. A refresh sets it where it turns plan-time broadcast off. */
   val BudgetKey: String = "spark.openivm.refresh.boundedBroadcastBytes"
 
-  def budget(conf: SQLConf): Long = conf.getConfString(BudgetKey, "-1").toLong
+  private[spark] val MeasuredDomain = TreeNodeTag[Long]("openivm.window.measuredDomain")
+
+  def budget(conf: SQLConf, domain: Option[Long] = None): Long = {
+    val limit = conf.getConfString(BudgetKey, domain.getOrElse(-1L).toString).toLong
+    domain.fold(limit)(_.min(limit))
+  }
+
+  // A window can nominate its own staged key set even when automatic broadcasts are disabled.
+  private[optimizer] def domainBudget(plan: LogicalPlan): Option[Long] = plan match {
+    case leaf: LogicalRDD         => leaf.getTagValue(MeasuredDomain)
+    case _: Filter | _: Project   => domainBudget(plan.children.head)
+    case stage: LogicalQueryStage => domainBudget(stage.logicalPlan)
+    case _                        => None
+  }
 
   /** Candidate input size; file and cached bytes are not a bound on the built hash table. */
   def bound(plan: LogicalPlan): Option[BigInt] = plan match {

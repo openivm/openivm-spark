@@ -945,8 +945,20 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
     val affected = s"openivm_keys_$suffix"
     val current  = s"openivm_rows_$suffix"
     try {
-      keys.createOrReplaceTempView(affected)
-      rows.createOrReplaceTempView(current)
+      // A MERGE into a view small enough to broadcast writes its source's partitions; into a larger one it is sized
+      // after its join (WriteSizing.mergeConf). A source without an estimate, such as a staged one, replaces part of
+      // the view, so the view's size bounds it.
+      val estimate = rows.queryExecution.optimizedPlan.stats.sizeInBytes
+      val known    = estimate < BigInt(spark.sessionState.conf.defaultSizeInBytes)
+      // Keys the caller cached keep every shuffle partition while AQE may not change a cached plan's partitioning,
+      // and the MERGE reads them with its source.
+      val (changed, keyBytes) = WriteSizing.cachedSized(keys)
+      val sizing = WriteSizing.mergeConf(spark.table(target), (if (known) estimate else BigInt(0)) + keyBytes)
+      val source =
+        if (sizing.contains(WriteSizing.OptimizedWrite) || !known) rows
+        else WriteSizing.sized(rows, estimate, computed = false)
+      changed.createOrReplaceTempView(affected)
+      source.createOrReplaceTempView(current)
       val retained = clock.fold("") { case (column, micros) =>
         s"\nWHEN NOT MATCHED BY SOURCE THEN UPDATE SET ${quote(column)} = timestamp_micros($micros)"
       }
@@ -959,7 +971,9 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
         keys.columns.toSeq,
         among
       ) + retained
-      spark.sql(merge).collect()
+      MvCommandHelper.withSessionConf(spark, sizing) {
+        spark.sql(merge).collect()
+      }
     } finally {
       spark.catalog.dropTempView(current)
       spark.catalog.dropTempView(affected)
@@ -970,6 +984,7 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
     * The keys travel in separate, source-typed columns so the NULL-safe match is unchanged. A row to insert
     * carries its own key there, or NULL where it does not fit the key's type, though only a delete marker can match,
     * so the MERGE shuffles the inserts by key rather than sending every one to the task of a NULL key.
+    * `targetFilter`, over the target's columns as `v`, holds for every row a marker matches and lets Delta skip files.
     */
   def keyedReplaceMerge(
       targetRef: String,
@@ -978,7 +993,7 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
       replacementSql: String,
       changedView: String,
       keys: Seq[String],
-      among: Option[String] = None
+      targetFilter: Option[String] = None
   ): String = {
     val names =
       targetSchema.fieldNames.toSeq ++ keys.indices.map(i => s"openivm_replace_key_$i") :+ "openivm_replace_delete"
@@ -987,9 +1002,9 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
     val keyCols   = keys.indices.map(i => quote(s"openivm_replace_key_$i"))
     val keyTypes  = keys.map(k => keySchema(k).dataType.sql)
     val deleteCol = quote("openivm_replace_delete")
+    val narrowed  = targetFilter.fold("")(f => s" AND ($f)")
     // An absent all-NULL marker would match Delta's NULL-padded row but not qualify for insertion.
     def allNull(alias: String) = keys.map(k => s"$alias.${quote(k)} IS NULL").mkString(" AND ")
-    val targetFilter           = among.fold("")(test => s" AND ($test)")
     s"""|MERGE INTO $targetRef AS v
         |USING (
         |  SELECT ${columns.map(c => s"openivm_new.$c").mkString(", ")},
@@ -1009,12 +1024,12 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
         |  FROM ${quote(changedView)} openivm_changed
         |  WHERE NOT (${allNull("openivm_changed")}) OR EXISTS (SELECT 1 FROM $targetRef AS v WHERE ${allNull(
          "v"
-       )}$targetFilter)
+       )}$narrowed)
         |) AS d
         |ON d.$deleteCol AND ${keys
          .zip(keyCols)
          .map { case (k, c) => s"v.${quote(k)} <=> d.$c" }
-         .mkString(" AND ")}$targetFilter
+         .mkString(" AND ")}$narrowed
         |WHEN MATCHED THEN DELETE
         |WHEN NOT MATCHED AND NOT d.$deleteCol THEN
         |  INSERT (${columns.mkString(", ")}) VALUES (${columns.map(c => s"d.$c").mkString(", ")})""".stripMargin

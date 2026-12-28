@@ -510,6 +510,15 @@ withdraws a NULL-extended row even if the compiler's key probe contains only
 inserts. Spark resolves the optional inputs from the analyzed query, including
 qualified names, aliases and CTEs.
 
+When a refresh changes only inputs that reach the view through deterministic
+projections, filters, `EXPLODE`, `UNION ALL`, inner joins and the preserved side
+of every `LEFT JOIN`, the compiled view delta is each changed row's old and new
+image, joined to lookups that didn't change. Spark applies that delta in one
+MERGE, as it does for a projection without an outer join, instead of replacing
+every stored row of each changed join key. The view's change feed then carries
+only the changed rows. A lookup change, or any other operator over a changed
+input, keeps the keyed replacement.
+
 In intercept mode, a joined lookup can move a row out of one key even if
 its new key has no match. Spark traces both images to find the keys for
 the native replacement, including when the view has no consumer. When
@@ -3230,6 +3239,56 @@ refresh finalization still records the consumed source version.
 The probe requires one exact registered CDF range per changed source and a
 matching, unambiguous schema. If it cannot prove the public row bag is
 unchanged, the normal refresh continues. Terminal windows do not run the probe.
+
+## Refresh file sizing
+
+On cluster and local masters, projection appends and staged window replacements
+use estimated or measured bytes to limit the number of writers. The target is
+`spark.databricks.delta.autoCompact.maxFileSize`. This does not require Spark
+to change the partitioning of cached plans. Already computed rows can be
+coalesced; larger inputs that still need computation are redistributed.
+
+For keyed replacements and MERGEs that would otherwise write one file per
+shuffle partition, the refresh can enable Delta optimized write for the
+statement. The session's explicit bin size is preserved. This does not set a
+table property or change the caller's session.
+
+## Window partitions keyed by several columns
+
+The compiled program scopes a window partitioned by several columns, such as a
+latest row per `(entity, day)`, by one key set per column. Their union is every
+row that shares any one value with a change: a change to ten `(entity, day)`
+pairs replaces each of those entities' days and each of those days' entities.
+
+When the view proves it, a refresh replaces only the partitions that hold a
+changed row. That holds when:
+
+- the session uses case-insensitive name resolution;
+- the view reads one relation through projections, filters and one window;
+- each scoped column is one of that window's partition expressions, read from
+  the same changed rows;
+- each key column has the stored column's type: an integer, boolean, date,
+  timestamp, decimal or binary-collation string;
+- no changed partition has NULL in every key column.
+
+One MERGE then deletes those partitions' stored rows and inserts their new rows,
+matching the changed tuples exactly. Each column's key list, where it fits,
+also lets Delta skip the view's files and Spark the other partitions' input
+rows. This also covers an append-only change that falls back from publishing
+its new winners. Every other view keeps the per-column scope.
+
+With `spark.openivm.profile.refresh=true`, such a refresh records a
+`window_tuple_slice` step. Its detail starts with one of the following and ends
+with `by=merge`:
+
+- `write=direct`;
+- `write=cascade`, when the target is written from the view delta that a
+  downstream view reads;
+- `write=append_fallback`, when an append-only change falls back from
+  publishing its new winners.
+
+Set `spark.openivm.refresh.windowTupleSlice.enabled=false` to replace every
+partition the per-column scope reaches again.
 
 ## Refresh timing
 
