@@ -2,7 +2,7 @@ package org.openivm.spark.common
 
 /** A materialized view's skip-listed Delta inputs cannot continue from the cut its state records, and rebuilding the
   * view from its inputs' current snapshots cannot prove which rows the skipped change commits removed. The statement
-  * refuses before it changes anything and names [[OpenIvmInputRebaselineRequiredException.remedy]].
+  * refuses before it changes anything and names its recovery action.
   *
   * @param view the view, as SQL
   */
@@ -14,8 +14,11 @@ final class OpenIvmInputRebaselineRequiredException(val view: String, message: S
 object OpenIvmInputRebaselineRequiredException {
   val Condition = "OPENIVM_INPUT_REBASELINE_REQUIRED"
 
-  /** Explicitly starts a new baseline when the missing source history cannot be restored. */
-  def remedy(view: String): String =
+  /** Proof-gated recovery from a current snapshot when it still preserves the accepted input rows. */
+  def remedy(view: String): String = s"ALTER MATERIALIZED VIEW $view RESUME INPUTS FROM CURRENT SNAPSHOT"
+
+  /** Starts a new baseline when the missing accepted input history cannot be restored. */
+  def rebaselineRemedy(view: String): String =
     s"DROP MATERIALIZED VIEW $view and CREATE it again to accept its current input snapshots as a new baseline"
 
   /** What a dbt run already issues that resumes a view's inputs where no row is lost. */
