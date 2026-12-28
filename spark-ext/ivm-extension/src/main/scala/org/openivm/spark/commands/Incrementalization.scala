@@ -409,9 +409,8 @@ private[spark] object Incrementalization {
           "Beside one ranking, it keeps only MIN, MAX, COUNT or SUM of a column, or AVG of a DECIMAL column, over " +
             "all rows and output as is, when the result isn't FLOAT or DOUBLE. Split the view in two: "
         else
-          "Over all rows, it keeps only a ROW_NUMBER() the view outputs as is, ordered by columns of type STRING, " +
-            "INT, BIGINT, DATE or TIMESTAMP that it also outputs, and, beside one ranking, MIN, MAX, COUNT, SUM or " +
-            "AVG output as is. Split the view in two: "
+          "A scoped repair can maintain a projected ROW_NUMBER, RANK or DENSE_RANK, or a one-row LAG or LEAD " +
+            "of a retained column in a proven unique order. This window has no such repair. Split the view in two: "
       Seq(
         Finding(
           OperatorCode,

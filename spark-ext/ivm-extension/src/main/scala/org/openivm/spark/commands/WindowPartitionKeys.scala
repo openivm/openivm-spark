@@ -3947,6 +3947,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       lookupInserts: Boolean,
       profile: RefreshProfile,
       joinedOwner: Set[String],
+      leadingPredicate: DataFrame => Option[String],
       aged: AgedCdf.Feeds = Map.empty
   )(replace: (DataFrame, DataFrame, Boolean) => Unit): Unit = {
     val query = windowQuery(analyzed)
@@ -4055,7 +4056,15 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         if (ordinal.isEmpty && meta.refreshType == RefreshTypeCode.WindowPartition) joinedOwner else Set.empty,
       equalPayloads = () => viewKeepsEqual(spark, meta, analyzed)
     )
-    publish(planner, meta, target, ordinal, profile, lookupInserts = lookupInserts)(replace)
+    publish(
+      planner,
+      meta,
+      target,
+      ordinal,
+      profile,
+      lookupInserts = lookupInserts,
+      leadingPredicate = leadingPredicate
+    )(replace)
   }
 
   private def publish(
@@ -4065,7 +4074,8 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       ordinal: Option[OrdinalSuffix],
       profile: RefreshProfile,
       groupedOwner: Option[String] = None,
-      lookupInserts: Boolean = false
+      lookupInserts: Boolean = false,
+      leadingPredicate: DataFrame => Option[String] = _ => None
   )(replace: (DataFrame, DataFrame, Boolean) => Unit): Unit = {
     val spark = planner.spark
     val table = spark.table(target)
@@ -4186,6 +4196,40 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       }
       // A fixed UNION member may share the leading key, but never the positive rank.
       val fields = ordinal.filter(_.hasConstant).fold(writeFields)(o => Seq(o.rank))
+      if (ordinal.exists(_.function != OrdinalSuffix.Number)) {
+        val sign = DistinctPresence.SignColumn
+        val net = planner.stage(
+          NetProjection.consolidated(
+            current.rows
+              .withColumn(sign, org.apache.spark.sql.functions.lit(1L))
+              .unionByName(prior.withColumn(sign, org.apache.spark.sql.functions.lit(-1L)))
+          ),
+          "window_changed_images"
+        )
+        verifyTarget()
+        if (net.size != 0L) {
+          val region = prior.queryExecution.analyzed match {
+            case Filter(condition, _) =>
+              condition.transform { case a: AttributeReference => a.withQualifier(Nil) }.sql
+            case _ => throw new Unproven("Missing window repair boundary")
+          }
+          val leading = ordinal.get.order.head
+          val changed = leadingPredicate(net.rows.select(net.rows.col(DistinctPresence.quote(leading))).distinct())
+          CompactCdfWrite.publishWindowImages(
+            sized(changed.fold(current.rows)(current.rows.where), current.bytes),
+            NetProjection.images(net.rows),
+            meta,
+            head.version,
+            changed.fold(region)(keys => s"($region) AND ($keys)")
+          )
+        }
+        profile.appendStep(
+          "window_execution_scope",
+          s"scope=affected_partitions;changed_tuples=${net.size};selected_rows=${fresh.size}",
+          0L
+        )
+        return
+      }
       // Inserts into the nullable side may displace a NULL-extended row.
       // Only append after ruling out *every* prior row of the complete keys.
       // Reuse a non-empty probe for the ordinary multiset comparison.
