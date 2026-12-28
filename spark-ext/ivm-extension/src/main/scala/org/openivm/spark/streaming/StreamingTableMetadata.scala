@@ -1859,19 +1859,45 @@ object StreamingTableMetadata {
         .iterator
         .filter(s => s.isDirectory && s.getPath.getName.matches(s"$CheckpointDirectory-[0-9]+"))
         .map(_.getPath)
-        .filter { dir =>
-          val file = new Path(dir, ArchiveEventFile)
-          fs.makeQualified(dir) != live && !fs.getFileLinkStatus(dir).isSymlink &&
-          fs.exists(file) && fs.getFileLinkStatus(file).isFile && {
-            val event = Mapper.readTree(readText(fs, file))
-            event.path("format").asText() == "openivm-streaming-checkpoint-archive" &&
-            event.path("formatVersion").asInt() == 1 &&
-            event.path("target").path("kind").asText() == "streaming" &&
-            event.path("target").path("identity").asText() == target.identity &&
-            dir.getName == s"$CheckpointDirectory-${event.path("archivedAtUtcEpochMillis").asLong()}"
+        .foreach { dir =>
+          try {
+            val file = new Path(dir, ArchiveEventFile)
+            if (
+              fs.makeQualified(dir) != live && !fs.getFileLinkStatus(dir).isSymlink &&
+              fs.exists(file) && fs.getFileLinkStatus(file).isFile
+            ) {
+              val event = Mapper.readTree(readText(fs, file))
+              if (
+                event.path("format").asText() == "openivm-streaming-checkpoint-archive" &&
+                event.path("formatVersion").asInt() == 1 &&
+                event.path("target").path("kind").asText() == "streaming" &&
+                event.path("target").path("identity").asText() == target.identity &&
+                dir.getName == s"$CheckpointDirectory-${event.path("archivedAtUtcEpochMillis").asLong()}"
+              ) {
+                val definition = new Path(dir, s"$OpenIvmDirectory/$DefinitionFile")
+                if (!fs.exists(definition) || !fs.getFileLinkStatus(definition).isFile)
+                  log.warn(s"openivm streaming: cannot prove archived checkpoint $dir without a regular definition")
+                else {
+                  val owner = parseManifest(readText(fs, definition), target.sqlIdentifier).target
+                  if (
+                    owner.identity == target.identity &&
+                    event.path("target") == archiveTarget(
+                      "streaming",
+                      owner.identity,
+                      owner.dataPath,
+                      owner.deltaTableId,
+                      owner.tableId
+                    )
+                  )
+                    pruneArchive(spark, fs, dir)
+                  else log.warn(s"openivm streaming: archive event and definition disagree for $dir; keeping payload")
+                }
+              }
+            }
+          } catch {
+            case NonFatal(error) => log.warn(s"openivm streaming: could not prune archived checkpoint $dir: $error")
           }
         }
-        .foreach(pruneArchive(spark, fs, _))
     catch {
       case NonFatal(error) =>
         log.warn(s"openivm streaming: could not prune archived checkpoints under ${archived.getParent}: $error")
