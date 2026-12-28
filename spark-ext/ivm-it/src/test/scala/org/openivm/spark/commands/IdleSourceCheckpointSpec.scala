@@ -187,7 +187,7 @@ class IdleSourceCheckpointSpec extends IvmParitySpecBase("idle-source-checkpoint
       skipListed = true,
       sourceDatabase = sourceDatabase
     )
-    val beforeRows   = input.body
+    val beforeRows   = "SELECT * FROM VALUES (1,10,100),(1,10,100),(2,20,200) AS t(id,v,label)"
     val beforeCursor = watermarks(input.view)
     val beforeTarget = mvDataVersion(input.view)
 
@@ -223,7 +223,7 @@ class IdleSourceCheckpointSpec extends IvmParitySpecBase("idle-source-checkpoint
       sourceDatabase = "iscp_auto_skiplisted_db"
     )
     sql(s"ALTER MATERIALIZED VIEW ${input.view} SET REFRESH POLICY AUTO")
-    val beforeRows   = input.body
+    val beforeRows   = "SELECT * FROM VALUES (1,10,100),(1,10,100),(2,20,200) AS t(id,v,label)"
     val beforeCursor = watermarks(input.view)
     val beforeTarget = mvDataVersion(input.view)
 

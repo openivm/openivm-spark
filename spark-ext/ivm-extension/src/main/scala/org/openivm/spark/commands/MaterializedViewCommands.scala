@@ -7675,7 +7675,8 @@ object ResumeMaterializedViewInputsCommand {
     */
   private[commands] def rebaselines(failure: Throwable): Boolean =
     Iterator.iterate(failure)(_.getCause).takeWhile(_ != null).take(32).exists {
-      case _: OpenIvmInputRebaselineRequiredException       => true
+      case missing if CdfChangeAvailability.isChangeDataUnavailable(missing) => true
+      case _: OpenIvmInputRebaselineRequiredException                         => true
       case _: DeltaInputs.MissingDeltaInputHistoryException => true
       case unproven: DeltaInputRefresh.UnprovenTarget       => unproven.reason == DeltaInputRefresh.StateLag
       case _                                                => false
