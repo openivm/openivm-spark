@@ -114,13 +114,17 @@ class RangePublicationFenceSpec extends IvmParitySpecBase("range-publication-fen
     }
     EvaluationClock.withFixedClock(at(4)) {
       if (!maintenance) {
-        if (subscription) sql(s"ALTER MATERIALIZED VIEW $view RESUME INPUTS FROM CURRENT SNAPSHOT")
-        else sql(s"ALTER MATERIALIZED VIEW $view SET REFRESH POLICY AUTO")
+        if (subscription) {
+          assert(Try(refreshMv(view)).isFailure)
+          assert(log.update().version == after.version && meta.lastVersion == initial.lastVersion)
+          sql(s"DROP MATERIALIZED VIEW $view")
+          sql(s"CREATE MATERIALIZED VIEW $view REFRESH POLICY INCREMENTAL STRICT AS $body")
+        } else sql(s"ALTER MATERIALIZED VIEW $view SET REFRESH POLICY AUTO")
       }
       refreshMv(view)
     }
     assertMvCorrect(view, body.replace("CURRENT_TIMESTAMP()", s"TIMESTAMP '${at(4)}'"))
-    assert(meta.lastVersion == log.update().version)
+    assert(meta.lastVersion == DeltaLog.forTable(spark, new Path(meta.location)).update().version)
   }
 
   it("fences a sparse range append against a competing blind append") {

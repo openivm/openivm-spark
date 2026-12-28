@@ -2947,8 +2947,9 @@ keeps the existing whole-result writer. Physically stored ages and moving-spine
 prefix totals still require their existing recomputation.
 
 Range publication, including its whole-result writer, skip-listed Delta input
-subscriptions, and writes using the projection target proof register a whole-target read in the actual Delta write
-transaction. That transaction uses Serializable conflict detection without
+subscriptions, and writes using the projection target proof register a
+whole-target read in the actual Delta write transaction. That transaction uses
+Serializable conflict detection without
 changing the table's persisted isolation setting. A competing append or file
 removal (including an OPTIMIZE rewrite with `dataChange=false`) prevents the
 stale write from committing. Range retries keep the same verified target cut;
