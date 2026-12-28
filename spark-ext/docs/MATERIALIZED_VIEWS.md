@@ -3012,6 +3012,12 @@ entered. The window must directly compare date or timestamp columns with clock b
 the counts bound every possible partial sum within `BIGINT`. A changed input, a skipping
 policy, or missing proof of the prior target leaves the ordinary clock-window path in charge.
 
+A grouped clock slide (`clock_window_signed_groups`) uses the same signed edges for one stable
+input when the view projects all its simple grouping keys and `COUNT(*)`. That count determines
+whether a group still exists; a non-empty group can have `COUNT(value) = 0` and `SUM(value) IS NULL`.
+Spark groups the stored and edge aggregates together, including NULL keys; the driver does not
+collect the groups. The same source, target-proof and integral-sum restrictions apply.
+
 A region leaves every other stored row as it was, so a wrong one, left by a defect or a write
 OpenIVM did not make, would stay. `CREATE` and each refresh, a whole recompute included, record, in
 `_ivm_clock_window_rows_proven_v1`, the version of the view's table they wrote, with the instant

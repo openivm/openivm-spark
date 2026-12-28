@@ -232,7 +232,8 @@ private[commands] object ClockWindow extends PredicateHelper {
       probeLimitSetting: String = FeatureGate.ClockWindowMaxProbeBytesKey,
       maintained: Seq[MaintainedReads.Summary] = Nil,
       delta: Either[String, ClockDelta.Shape] = scala.util.Left("not analyzed"),
-      slidingAggregate: Option[SlidingClockAggregate.Shape] = None
+      slidingAggregate: Option[SlidingClockAggregate.Shape] = None,
+      groupedAggregate: Option[GroupedClockAggregate.Shape] = None
   ) {
     def oversized: Seq[Lookup]      = lookups.filter(_.bytes > limit)
     def oversizedProbes: Seq[Probe] = probes.filter(_.bytes > probeLimit)
@@ -1022,7 +1023,8 @@ private[commands] object ClockWindow extends PredicateHelper {
       keyedSetting,
       detection.summaries,
       ClockDelta.analyze(inlined, sourceOf, clockConstants(inlined, nullExtended = false)),
-      SlidingClockAggregate.analyze(inlined, sourceOf)
+      SlidingClockAggregate.analyze(inlined, sourceOf),
+      GroupedClockAggregate.analyze(inlined, sourceOf)
     )
     oversizedRefusal(admission).filter(_ => refuseOversized) match {
       case Some(refused) => scala.util.Left(refused)
@@ -1129,16 +1131,23 @@ private[commands] object ClockWindow extends PredicateHelper {
 
     private def signedOrCompare(input: ClockedCdf.Inputs)(compare: => Unit): () => Unit = () => {
       val from = DateTimeUtils.instantToMicros(input.previous)
-      val signed = admission.slidingAggregate
-        .filter(_ =>
-          FeatureGate.clockWindowClockDeltaEnabled(spark) &&
-            recordedZone(input.meta.properties).contains(spark.sessionState.conf.sessionLocalTimeZone)
-        )
-        .flatMap(SlidingClockAggregate.rows(_, input, from, micros))
+      val enabled = FeatureGate.clockWindowClockDeltaEnabled(spark) &&
+        recordedZone(input.meta.properties).contains(spark.sessionState.conf.sessionLocalTimeZone)
+      val signed =
+        if (!enabled) None
+        else
+          admission.slidingAggregate
+            .flatMap(SlidingClockAggregate.rows(_, input, from, micros))
+            .map(_ -> "clock_window_signed_aggregate")
+            .orElse(
+              admission.groupedAggregate
+                .flatMap(GroupedClockAggregate.rows(_, input, from, micros))
+                .map(_ -> "clock_window_signed_groups")
+            )
       signed match {
-        case Some(rows) =>
+        case Some((rows, step)) =>
           write(spark, input.meta, rows, input.profile)
-          input.profile.appendStep("clock_window_signed_aggregate", "unchanged_source", 0L)
+          input.profile.appendStep(step, "unchanged_source", 0L)
         case None => compare
       }
     }
