@@ -9,7 +9,6 @@ import org.apache.spark.sql.delta.actions.AddCDCFile
 import org.openivm.spark.common.{
   CdfChangeAvailability,
   CdfWatermarkCatalog,
-  ChangeWatermark,
   DeltaTableVersion,
   MvCatalog
 }
@@ -26,7 +25,7 @@ class IdleSourceCheckpointSpec extends IvmParitySpecBase("idle-source-checkpoint
 
   private final case class Fixture(source: String, lookup: String, view: String, body: String, logDir: File)
 
-  private def watermarks(view: String): Map[String, ChangeWatermark] = {
+  private def watermarks(view: String): Map[String, Long] = {
     val meta = MvCatalog.lookup(spark, TableIdentifier(view)).get
     CdfWatermarkCatalog.getAll(spark, MvCommandHelper.metaName(meta.name), meta.sourceTables)
   }
@@ -88,7 +87,7 @@ class IdleSourceCheckpointSpec extends IvmParitySpecBase("idle-source-checkpoint
 
     refreshMv(input.view)
     assertMvCorrect(input.view, input.body)
-    watermarks(input.view).values should contain(ChangeWatermark.DeltaVersion(end))
+    watermarks(input.view).values should contain(end)
     refreshMv(input.view)
     assertMvCorrect(input.view, input.body)
   }
@@ -104,7 +103,7 @@ class IdleSourceCheckpointSpec extends IvmParitySpecBase("idle-source-checkpoint
 
     refreshMv(input.view)
     assertMvCorrect(input.view, input.body)
-    watermarks(input.view).values should contain(ChangeWatermark.DeltaVersion(end))
+    watermarks(input.view).values should contain(end)
   }
 
   it("refuses a missing CDF file without changing rows or source watermarks") {
