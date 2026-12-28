@@ -351,7 +351,7 @@ private[commands] object AppendState extends Logging {
         case _ => Left("partition_key")
       }
       derived = definitions(w.child)
-      order <- all(w.orderSpec)(o => term(o.child, exposed, derived).map(_ -> o).toRight("order_term"))
+      order <- all(w.orderSpec)(o => term(o.child, exposed, derived).map(_ -> o).toRight("order_not_reconstructible"))
     } yield Ranked(root, w.child, keys, order)
 
   private def integral(e: Expression): Boolean = e.dataType match {

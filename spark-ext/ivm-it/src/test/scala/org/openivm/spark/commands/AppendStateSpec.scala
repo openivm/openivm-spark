@@ -157,6 +157,18 @@ class AppendStateSpec extends IvmParitySpecBase("append-state") with CdfMode {
     withClue(s"rows read: $read; ")(read should be < 600L)
   }
 
+  it("keeps the full ordering when a struct tiebreak depends on an unstored column") {
+    sql("CREATE TABLE apst_tie (k INT, ts INT, priority INT, v STRING) USING DELTA")
+    sql("INSERT INTO apst_tie VALUES (1, 10, 2, 'a'), (2, 10, 1, 'z')").collect()
+    val query =
+      "SELECT k, ts, v FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY k ORDER BY ts DESC, struct(*)) AS rn " +
+        s"FROM apst_tie $options) WHERE rn = 1"
+    create("apst_tied", query)
+    sql("INSERT INTO apst_tie VALUES (1, 10, 1, 'z'), (2, 10, 2, 'a')").collect()
+    appendState(refresh("apst_tied")) shouldBe "kept:order_not_reconstructible"
+    assertMvCorrect("apst_tied", query.replace(options, ""))
+  }
+
   it("adds appended counts, sums and extremes to its stored groups, and skips change commits") {
     val columns = "(k STRING, v INT, ts TIMESTAMP, flag BOOLEAN)"
     sql(s"CREATE TABLE apst_ev $columns USING DELTA")

@@ -4,9 +4,10 @@ import com.fasterxml.jackson.databind.{JsonNode, ObjectMapper}
 import org.openivm.spark.common.FeatureGate
 import org.openivm.spark.common.rocksdb.StrictRefreshLagSpecBase
 
-/** A refresh that keeps a view over skip-listed inputs as its state (#522), then loses its state publication. The next
-  * application publishes the refresh as it wrote it, or restores the view and replays the refresh, and either way
-  * counts each appended row once, keeping the rows a skipped DELETE removed.
+/** A refresh that keeps a view over skip-listed inputs as its state (#522), then loses its state publication. An
+  * application that still ends gracefully publishes the refresh's state at its end. After its driver dies instead, the
+  * next application publishes the refresh as it wrote it, or restores the view and replays the refresh. Either way each
+  * appended row counts once, and the view keeps the rows a skipped DELETE removed.
   */
 class AppendStateRecoverySpec extends StrictRefreshLagSpecBase("append-state-recovery") {
   override protected def extraSparkConf: Map[String, String] =
@@ -109,21 +110,34 @@ class AppendStateRecoverySpec extends StrictRefreshLagSpecBase("append-state-rec
   it("recovers a lost refresh that added appended rows to stored groups, counting each row once") {
     val feed     = new Feed("asrg", grouped)
     val recorded = lose(feed, "grouped")
-    coldStart()
+    crashStart()
     recovered(feed, "grouped", recorded)
   }
 
   it("recovers a lost refresh that replaced a stored winner, keeping the winner a skipped DELETE removed") {
     val feed     = new Feed("asrr", ranked)
     val recorded = lose(feed, "ranked")
-    coldStart()
+    crashStart()
     recovered(feed, "ranked", recorded)
   }
 
   it("recovers a lost refresh of per-key MAX_BY kept as summaries") {
     val feed     = new Feed("asrs", summarized)
     val recorded = lose(feed, "summarized")
-    coldStart()
+    crashStart()
     recovered(feed, "summarized", recorded)
+  }
+
+  it("publishes a lost refresh when its application ends, then keeps the view as its state") {
+    val feed     = new Feed("asrp", grouped)
+    val recorded = lose(feed, "grouped")
+    coldStart()
+    // The application's end published the refresh's state, which records the version the refresh wrote.
+    meta(feed.view).lastVersion should be > recorded
+    meta(feed.view).lastVersion shouldBe mvDataVersion(feed.view)
+    feed.check()
+    feed.append("('a', 5, 3), ('e', 1, 1)")
+    appendState(refresh(feed.view)) shouldBe "grouped"
+    feed.check()
   }
 }

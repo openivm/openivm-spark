@@ -1268,7 +1268,12 @@ A reset, a whole-table replacement and every rebuild recompute the view as
 before. Any other view or refresh keeps its usual maintenance, which reads the
 inputs' accepted rows. Refresh evidence records `append_state`: `applied`, with
 the `shape` (`ranked`, `grouped` or `summarized`) and its `keys`, or the
-`reason` the refresh kept its usual maintenance. Set
+`reason` the refresh kept its usual maintenance. `order_not_reconstructible`
+means the comparison cannot be rebuilt from stored columns. For example,
+`struct(*)` may compare an input column omitted from the winner's output.
+Dropping that field can reverse a tie, so the refresh retains the original
+ordering and reads accepted history instead. `summaries_disabled` means a
+per-key aggregate or join needs the summary setting above. Set
 `spark.openivm.refresh.appendState.enabled` to `false` to keep it for every
 view.
 
