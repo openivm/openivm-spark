@@ -19993,10 +19993,8 @@ case class RefreshMaterializedViewCommand(
       if (sample.length <= limit) seen
       else {
         // A feed may contain many rows for the same owner. Retry with
-        // distributed deduplication only if even the smallest possible
-        // complete set could still fit in the encoded predicate.
-        val encodedBytes = 4 * ((seen.length * java.lang.Long.BYTES + 2) / 3)
-        if (keepDistinct || encodedBytes > WindowReplaceMaxPredicateBytes) return None
+        // distributed deduplication only if the set could still be complete.
+        if (keepDistinct || seen.length > limit) return None
         val unique = buckets.distinct().limit(limit + 1).collect()
         if (unique.length > limit) return None
         unique.map(_.getLong(0))
@@ -20005,17 +20003,19 @@ case class RefreshMaterializedViewCommand(
     else if (hashes.length <= CdfWindowReplaceMaxLiteralKeys)
       Some(s"$bucket IN (${hashes.mkString(",")})")
     else {
-      // Use one word per key, seven bits per byte so each byte is valid
+      // Use up to one word per key, seven bits per byte so each byte is valid
       // ASCII. Both sides use a positive modulus even for Long.MinValue.
-      val bytes = new Array[Byte](hashes.length * java.lang.Long.BYTES)
+      val bytes = new Array[Byte](math.min(hashes.length * java.lang.Long.BYTES, WidestKeyMapBytes))
       val bits  = 7 * bytes.length
       hashes.foreach { h =>
         val i = Math.floorMod(h, bits.toLong).toInt
         bytes(i / 7) = (bytes(i / 7) | (1 << (i % 7))).toByte
       }
-      val payload   = java.util.Base64.getEncoder.encodeToString(bytes)
+      // Delta checks every written row against replaceWhere without folding constants.
+      // A binary literal avoids decoding the entire map for every row.
+      val payload   = org.apache.commons.codec.binary.Hex.encodeHexString(bytes, false)
       val slot      = s"cast(pmod($bucket, $bits) AS INT)"
-      val value     = s"ascii(substring(unbase64('$payload'), cast($slot DIV 7 AS INT) + 1, 1))"
+      val value     = s"ascii(substring(X'$payload', cast($slot DIV 7 AS INT) + 1, 1))"
       val predicate = s"getbit($value, $slot % 7) = 1"
       Option(predicate).filter(_.length <= WindowReplaceMaxPredicateBytes)
     }
@@ -20467,7 +20467,9 @@ case class RefreshMaterializedViewCommand(
   private val WindowActiveKeysMaxFraction    = 0.5
   private val RegularNtermMaxLiteralKeys     = 10000
   private val WindowReplaceMaxPredicateBytes = 1024 * 1024
-  private val MaxHashedRepairKeys            = WindowReplaceMaxPredicateBytes / java.lang.Long.BYTES
+  private val MaxHashedRepairKeys            = 98304
+  // Hexadecimal writes a byte as two characters. Reserve space for the key expression.
+  private val WidestKeyMapBytes = (WindowReplaceMaxPredicateBytes - 8192) / 2
 
   private def buildWindowNetChangeProbeSql(
       spark: SparkSession,
