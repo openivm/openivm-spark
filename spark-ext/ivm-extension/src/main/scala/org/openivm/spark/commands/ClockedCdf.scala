@@ -846,6 +846,7 @@ private[commands] object ClockedCdf {
         if (!timed && staticKeys)
           KeyedMembership
             .plan(spark, query, sources)
+            .orElse(if (sourceLocal) None else NullableTupleAnti.plan(spark, query, sources))
             .orElse(LatestDistinctSnapshot.plan(spark, query, sources))
             .orElse(CalendarKeyed.static(spark, query, sources, instant))
             .orElse {

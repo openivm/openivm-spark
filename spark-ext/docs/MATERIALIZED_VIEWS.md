@@ -2299,7 +2299,7 @@ a left join that keeps the rows without a match for an anti-join. The table keep
 its alias and columns, so `*` and `struct(*)` read the same columns, and
 duplicate subquery rows never repeat a row. An anti-join may compare several
 columns, and so may a `NOT IN` whose compared columns are kept from being NULL
-on both sides, for example with `IS NOT NULL`. `NOT IN` keeps SQL's NULL rules: a
+on both sides, for example with `IS NOT NULL`. For a single compared column, a
 NULL in the subquery removes every row, and a NULL value is removed while the
 subquery returns any row. When the query as written would be recomputed in full,
 CREATE keeps this form as the view's query if it is incrementally maintainable. A
@@ -2314,12 +2314,19 @@ anti-join that correlates through anything else, sits under `OR`, `NOT` or
 outer join pads with NULLs, correlates a subquery that aggregates, deduplicates
 or limits rows, compares subquery values as a type that can make two of them
 equal or through an implicit cast, or is a `NOT IN` that compares values that
-can be NULL with a correlated subquery, or several columns that can be NULL
-([#423](https://github.com/openivm/openivm-spark/issues/423)), or matches NULLs
+can be NULL with a correlated subquery, or matches NULLs
 with `<=>` between two nullable columns. It also refuses a query that keeps rows
 through more than one anti-join or `NOT IN` that the compiler can't maintain
 together, as in a query without `DISTINCT` or `GROUP BY` above them; split it
 into a view per anti-join.
+
+In CDF mode, STRICT also maintains a nullable tuple `NOT IN` between two
+distinct sources when the projection and comparisons use plain columns, each
+pair has the same supported exact type, and the view outputs at least one
+compared column. A right tuple blocks a left tuple unless some coordinate is
+known to differ. A right-side change revisits the left keys compatible with
+either change image; deleting the last blocker restores all left copies.
+Other nullable tuple shapes remain refused ([#423](https://github.com/openivm/openivm-spark/issues/423)).
 
 A `DISTINCT` that the query reads below its output, such as
 `JOIN (SELECT DISTINCT k FROM t)` or the distinct keys a semi-join is written as,
