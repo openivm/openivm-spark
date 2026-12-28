@@ -9,6 +9,7 @@ import org.scalatest.time.{Seconds, Span}
 import java.io.{File, IOException}
 import java.util.UUID
 import java.util.concurrent.{Callable, Executors, TimeUnit}
+import java.util.concurrent.atomic.AtomicInteger
 import scala.jdk.CollectionConverters._
 import scala.util.Random
 
@@ -131,7 +132,9 @@ class OpenIvmRocksDBMemorySpec extends AnyFunSpec with Matchers with Eventually 
       val stores = Array.tabulate(854)(i =>
         new OpenIvmRocksDB(newDir(s"pressure-$i"), OpenIvmRocksDBConf.default, Seq("meta"), memory = memory)
       )
-      val pool = Executors.newFixedThreadPool(32)
+      val pool    = Executors.newFixedThreadPool(32)
+      val flushes = new AtomicInteger()
+      stores.foreach(_.setBeforeFlushHookForTesting(_ => flushes.incrementAndGet()))
       try {
         stores
           .map(db =>
@@ -160,7 +163,10 @@ class OpenIvmRocksDBMemorySpec extends AnyFunSpec with Matchers with Eventually 
           })
         }
         writes.foreach(_.get(2, TimeUnit.MINUTES))
-        memory.cache.getUsage should be <= memory.capacity
+        withClue(s"pinned cache bytes: ${memory.cache.getPinnedUsage}; ") {
+          memory.cache.getUsage should be <= memory.capacity
+        }
+        flushes.get() shouldBe 0
       } finally {
         pool.shutdownNow()
         pool.awaitTermination(2, TimeUnit.MINUTES)
@@ -196,6 +202,31 @@ class OpenIvmRocksDBMemorySpec extends AnyFunSpec with Matchers with Eventually 
     }
   }
 
+  it("refuses a write instead of hanging when empty stores exhaust the write-buffer target") {
+    val memory = new OpenIvmRocksDBMemory(64L << 10, writeStallTimeoutMs = 100L)
+    val stores = Array.tabulate(12)(i => open(newDir(s"idle-$i"), memory))
+    val pool   = Executors.newSingleThreadExecutor()
+    try {
+      val write = pool.submit(new Callable[Unit] {
+        override def call(): Unit = {
+          intercept[IOException] {
+            put(stores.head, Seq(key(0) -> value(32, 0)))
+          }.getMessage should include("write admission timed out")
+          stores.head.manifestVersions shouldBe empty
+        }
+      })
+      try write.get(5, TimeUnit.SECONDS)
+      finally stores.tail.foreach(_.close())
+      put(stores.head, Seq(key(0) -> value(32, 0)))
+      assertRows(stores.head, Seq(key(0) -> value(32, 0)))
+    } finally {
+      pool.shutdownNow()
+      pool.awaitTermination(5, TimeUnit.SECONDS)
+      stores.foreach(_.close())
+      memory.close()
+    }
+  }
+
   it("rolls back an interrupted logical transaction after memory pressure flushes its physical writes") {
     withMemory(4L << 20) { memory =>
       val path = newDir("pressure-rollback")
@@ -207,17 +238,18 @@ class OpenIvmRocksDBMemorySpec extends AnyFunSpec with Matchers with Eventually 
       )
       db.load()
       val original = Seq(key(0) -> value(1024, 0))
-      var flushes  = 0
       try {
         put(db, original)
-        db.setBeforeFlushHookForTesting(_ => flushes += 1)
+        val originalFiles = db.sstFileCount
         intercept[IOException] {
           db.withBatch { batch =>
             (0 until 64).foreach(i => db.put(batch, "meta", key(i), value(64 << 10, i + 1)))
+            eventually(timeout(Span(30, Seconds))) {
+              db.sstFileCount should be > originalFiles
+            }
             throw new IOException("interrupted before the logical manifest")
           }
         }.getMessage shouldBe "interrupted before the logical manifest"
-        flushes should be > 0
         db.manifestVersions shouldBe Seq(1L)
       } finally db.close()
       val reopened = open(path, memory)

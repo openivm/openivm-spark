@@ -255,13 +255,22 @@ read skips each file that cannot hold its key; a retained chain's blocks are rea
 filling the cache.  RocksDB ignores a file's filter block when it opens a store without
 these options, so state written before or after the change opens either way.
 
-When pinned cache charges exceed the write-buffer target, each physical write
-flushes all dirty column families of its own store. This includes small idle
-transaction families that native pressure-triggered flushes can leave charged
-across hundreds of stores. It neither acquires other stores' locks nor changes
-the commit manifest's durability ordering. The capacity is not a hard RSS limit:
-concurrent writes may transiently exceed it, and native allocations outside the
-cache still depend on open stores and families.
+Column families use 16 KiB allocation arenas so small idle transaction families
+do not reserve megabytes each. One cache shard avoids stranded per-shard capacity
+when write-buffer reservations are pinned. Native background flushes reclaim
+write buffers; application writes no longer force synchronous pressure flushes.
+The write-buffer manager enables backpressure, but writes use `no_slowdown` so
+an exhausted budget cannot trap a thread indefinitely inside JNI. Only the
+pre-write `Incomplete / Write stall` refusal is retried, interruptibly, for up
+to 60 seconds per physical batch. Exhaustion then raises an explicit write-admission
+error; other native failures propagate immediately. This also handles budgets too
+small for the fixed overhead of idle open stores, which no flush can reclaim.
+
+This policy neither acquires other stores' locks nor changes the commit manifest's
+durability ordering. The capacity is a target, not a hard RSS limit: concurrent
+writes may transiently exceed it, and native allocations outside the cache still
+depend on open stores and families. Lower memory budgets trade buffer space for
+background I/O and admission latency.
 
 ______________________________________________________________________
 

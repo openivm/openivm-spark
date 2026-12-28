@@ -11,9 +11,10 @@ import org.slf4j.LoggerFactory
   * filter blocks of its open files outside any cache, and writes into its own 64 MiB write buffers, so a driver that
   * keeps hundreds of stores open has no bound on RocksDB's native memory. Every store instead reads through one LRU
   * block cache of `capacity` bytes, which also holds the index and filter blocks, and charges its write buffers to that
-  * cache through one write buffer manager targeting half the capacity. When pinned cache charges exceed that target,
-  * a physical write flushes all dirty families of its store, including small idle transaction families native pressure
-  * flushes can leave behind. Concurrent writes can transiently exceed the target; the cache admits a block past its
+  * cache through one write buffer manager targeting half the capacity. Small allocation arenas keep idle transaction
+  * families from reserving megabytes per store; native background flushes handle aggregate write-buffer pressure.
+  * Writes use bounded admission retries instead of blocking indefinitely in the native manager.
+  * Concurrent writes can transiently exceed the target; the cache admits a block past its
   * capacity rather than fail a read. This is not a bound on total process RSS or allocations outside the cache.
   *
   * Whole-key bloom filters let a point read skip each file that cannot hold its key, as the reads of a retained chain's
@@ -23,11 +24,16 @@ import org.slf4j.LoggerFactory
   * Files written from now on also carry a filter block, which RocksDB ignores when it opens a store without these
   * options. A store therefore needs no rebuild, and a rollback still opens it.
   */
-private[common] final class OpenIvmRocksDBMemory(val capacity: Long) extends AutoCloseable {
+private[common] final class OpenIvmRocksDBMemory(
+    val capacity: Long,
+    private[rocksdb] val writeStallTimeoutMs: Long = 60000L
+) extends AutoCloseable {
   require(capacity > 0L, s"The RocksDB block cache needs a positive capacity, found $capacity")
+  require(writeStallTimeoutMs > 0L, "The RocksDB write-stall timeout must be positive")
 
-  val cache: LRUCache                  = new LRUCache(capacity, -1, false, OpenIvmRocksDBMemory.HighPriorityRatio)
-  val writeBuffers: WriteBufferManager = new WriteBufferManager(capacity / 2L, cache)
+  // Pinned reservations must share the whole budget rather than strand capacity in individual cache shards.
+  val cache: LRUCache                  = new LRUCache(capacity, 0, false, OpenIvmRocksDBMemory.HighPriorityRatio)
+  val writeBuffers: WriteBufferManager = new WriteBufferManager(capacity / 2L, cache, true)
   private val filter                   = new BloomFilter(OpenIvmRocksDBMemory.BloomBitsPerKey)
   private val table = new BlockBasedTableConfig()
     .setBlockCache(cache)
@@ -37,10 +43,8 @@ private[common] final class OpenIvmRocksDBMemory(val capacity: Long) extends Aut
     .setPinL0FilterAndIndexBlocksInCache(true)
 
   /** Options for one column family. A store copies them when it opens, so the caller closes them once it is open. */
-  def familyOptions(): ColumnFamilyOptions = new ColumnFamilyOptions().setTableFormatConfig(table)
-
-  // Native pressure-triggered flushes can leave small, idle families charged across many stores.
-  def shouldFlush: Boolean = cache.getPinnedUsage > capacity / 2L
+  def familyOptions(): ColumnFamilyOptions =
+    new ColumnFamilyOptions().setTableFormatConfig(table).setArenaBlockSize(16L << 10)
 
   /** Frees the cache, the manager and the filter. Only once no store this memory opened is still open. */
   override def close(): Unit = {
