@@ -469,6 +469,7 @@ private[commands] object CompactCdfWrite extends PredicateHelper {
         "Window target changed"
       )
       require(CDCReader.isCDCEnabledOnTable(txn.metadata, spark), "Window target no longer records changes")
+      txn.readWholeTable()
       val opts = new DeltaOptions(
         Map(
           "replaceWhere" -> filter,

@@ -781,6 +781,7 @@ refreshes under `INCREMENTAL STRICT` only in these forms:
 - a projected `RANK()` or `DENSE_RANK()` over the repaired partitions.
   The suffix starts at a complete peer group. Its starting rank counts
   preceding rows for `RANK` and distinct preceding sort keys for `DENSE_RANK`.
+  The target change feed publishes only the net copies inserted or deleted; unchanged peers emit no images.
 - a projected `LAG(value)` or `LEAD(value)` over the repaired partitions,
   when the ordering is proven unique, `value` is retained in the view, and
   the offset is one with a NULL default and `RESPECT NULLS`. The refresh

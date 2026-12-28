@@ -3947,6 +3947,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       lookupInserts: Boolean,
       profile: RefreshProfile,
       joinedOwner: Set[String],
+      leadingPredicate: DataFrame => Option[String],
       aged: AgedCdf.Feeds = Map.empty
   )(replace: (DataFrame, DataFrame, Boolean) => Unit): Unit = {
     val query = windowQuery(analyzed)
@@ -4055,7 +4056,15 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         if (ordinal.isEmpty && meta.refreshType == RefreshTypeCode.WindowPartition) joinedOwner else Set.empty,
       equalPayloads = () => viewKeepsEqual(spark, meta, analyzed)
     )
-    publish(planner, meta, target, ordinal, profile, lookupInserts = lookupInserts)(replace)
+    publish(
+      planner,
+      meta,
+      target,
+      ordinal,
+      profile,
+      lookupInserts = lookupInserts,
+      leadingPredicate = leadingPredicate
+    )(replace)
   }
 
   private def publish(
@@ -4065,7 +4074,8 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       ordinal: Option[OrdinalSuffix],
       profile: RefreshProfile,
       groupedOwner: Option[String] = None,
-      lookupInserts: Boolean = false
+      lookupInserts: Boolean = false,
+      leadingPredicate: DataFrame => Option[String] = _ => None
   )(replace: (DataFrame, DataFrame, Boolean) => Unit): Unit = {
     val spark = planner.spark
     val table = spark.table(target)
@@ -4198,17 +4208,19 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         )
         verifyTarget()
         if (net.size != 0L) {
-          val predicate = prior.queryExecution.analyzed match {
+          val region = prior.queryExecution.analyzed match {
             case Filter(condition, _) =>
               condition.transform { case a: AttributeReference => a.withQualifier(Nil) }.sql
             case _ => throw new Unproven("Missing window repair boundary")
           }
+          val leading = ordinal.get.order.head
+          val changed = leadingPredicate(net.rows.select(net.rows.col(DistinctPresence.quote(leading))).distinct())
           CompactCdfWrite.publishWindowImages(
-            sized(current.rows, current.bytes),
+            sized(changed.fold(current.rows)(current.rows.where), current.bytes),
             NetProjection.images(net.rows),
             meta,
             head.version,
-            predicate
+            changed.fold(region)(keys => s"($region) AND ($keys)")
           )
         }
         profile.appendStep(
