@@ -630,6 +630,27 @@ class OpenIvmRocksDBRegistrySpec extends AnyFunSpec with BeforeAndAfterEach with
       hasRow(spark, copied.toString, "key") shouldBe true
     }
 
+    it("replays an empty closed retained family as V3 without claiming an open sequence") {
+      val spark = newSpark("registry-closed-empty-retained")
+      val root  = newDir("closed-empty-retained").getCanonicalFile.toPath
+      val path  = root.resolve("rocksdb").toString
+      val db    = new OpenIvmRocksDB(path, OpenIvmRocksDBConf.default, Seq(OpenIvmRocksDB.RetainedBlocks))
+      try db.get(OpenIvmRocksDB.RetainedBlocks, Array[Byte](1)) shouldBe None
+      finally db.close()
+      captureClosed(spark, root, path)._2 shouldBe "fresh"
+      val destination = newDir("empty-replay").toPath.resolve("rocksdb")
+      OpenIvmStateBarrier.withCaptureRootForTesting(root) {
+        OpenIvmStateBarrier.withRootForTesting(root) {
+          val replay = OpenIvmStateBarrier
+            .captureDatabases(spark, Vector(path -> destination), reuse = false, copyClosed = true)
+            .head
+          replay.outcome shouldBe "closed"
+          replay.requiresV3 shouldBe true
+          replay.sequence shouldBe None
+        }
+      }
+    }
+
     it("opens a closed store again to capture it once it changed since its last capture") {
       val spark = newSpark("registry-closed-capture-changed")
       val root  = newDir("closed-capture-changed").getCanonicalFile.toPath

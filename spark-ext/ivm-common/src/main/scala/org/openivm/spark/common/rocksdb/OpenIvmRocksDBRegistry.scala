@@ -131,7 +131,7 @@ object OpenIvmRocksDBRegistry {
           replayed match {
             case Some(capture) =>
               OpenIvmMetrics.increment("rocksdb.registry.checkpoint.closed_copy")
-              capture.copy(outcome = "closed")
+              capture.copy(outcome = "closed", sequence = None)
             case None =>
               OpenIvmMetrics.increment("rocksdb.registry.checkpoint.closed_open")
               val db = new OpenIvmRocksDB(canonicalPath, conf, Seq.empty)
