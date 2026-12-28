@@ -10246,6 +10246,7 @@ case class RefreshMaterializedViewCommand(
         )
       }
       CommandConcurrencyInjection.maybePauseAfterRefreshCollect()
+      clockedCut.values.foreach(CollectedChangeFeed.verifyIdentity(spark, _))
       if (collectedChangeBatches.nonEmpty) {
         CdfCreateSnapshots.verifyCollected(spark, inputCut)
         // The lag classifier alone cannot exclude a schema or feed change.

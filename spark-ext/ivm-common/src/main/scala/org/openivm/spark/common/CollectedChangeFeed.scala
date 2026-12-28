@@ -5,6 +5,7 @@ import org.apache.spark.sql.{DataFrame, Row, SQLContext, SparkSession}
 import org.apache.spark.sql.delta.{
   DeltaColumnMapping,
   DeltaConfigs,
+  DeltaLog,
   DeltaUnsupportedOperationException,
   NoMapping,
   Snapshot
@@ -64,6 +65,22 @@ private[spark] final case class CollectedChangeFeed(
 }
 
 private[spark] object CollectedChangeFeed {
+
+  /** A new Delta log at the same path can reuse even the exact collected version number. Resolve the path again,
+    * not the DeltaLog or statement cache that supplied `end`.
+    */
+  def verifyIdentity(spark: SparkSession, end: Snapshot): Unit = {
+    val path = end.deltaLog.dataPath
+    val log  = DeltaLog.forTable(spark, path)
+    val head = log.update()
+    // A later, connected replacement can still serve a historical range under its original ID.
+    val cut =
+      if (head.version > end.version && head.metadata.id != end.metadata.id) log.getSnapshotAt(end.version)
+      else head
+    if (cut.version < end.version || cut.metadata.id != end.metadata.id)
+      throw new DeltaSourceChanges.RecreatedTable(path.toString, cut.version, end.metadata.id, cut.metadata.id)
+  }
+
   // Use Delta's clock and the committed timestamp (not the writer's wall clock).
   // This threshold selects a stronger read proof, not a reason to reject history.
   def pastRetention(snapshot: Snapshot, version: Long): Boolean = {
@@ -92,6 +109,7 @@ private[spark] object CollectedChangeFeed {
       last: Long,
       columns: Seq[String]
   ): DataFrame = {
+    verifyIdentity(spark, snapshot)
     val selected = columns.map(name => col(s"`${name.replace("`", "``")}`"))
     // A source without a change data feed is read from its Delta log (LogInputs).
     if (LogInputs.isLogInput(snapshot.deltaLog))

@@ -10,6 +10,7 @@ import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, LogicalRela
 import org.openivm.spark.common.{
   CdfChangeBatch,
   CollectedChangeFeed,
+  DeltaSourceChanges,
   DeltaTableVersion,
   FeatureGate,
   MvCatalog,
@@ -238,6 +239,7 @@ class NativeCdfReaderSpec extends IvmParitySpecBase("native-cdf-reader") with Cd
     deleteDir(new java.io.File(path))
     sql(s"CREATE TABLE $table (id INT, label STRING) USING DELTA LOCATION '$path'")
     (1 to 4).foreach(i => sql(s"INSERT INTO $table VALUES ($i, 'replaced')"))
+    intercept[DeltaSourceChanges.RecreatedTable](feed.select("label").collect()).recorded shouldBe end.metadata.id
     intercept[IllegalArgumentException](CollectedChangeFeed.read(spark, table, 1L, end)).getMessage should
       include(s"collected ${end.metadata.id}")
   }

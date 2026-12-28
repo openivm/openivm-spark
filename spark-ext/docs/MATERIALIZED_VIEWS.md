@@ -462,6 +462,10 @@ incremental and drop a record that no longer matches. Views without a record
 are unchanged. `ALTER MATERIALIZED VIEW ... ADVANCE SOURCE VERSIONS` does not
 recompute, so run it under the recorded settings.
 
+A clock-window refresh that finds a new Delta table at the path of a collected input
+refuses before writing. Reusing the path and version numbers does not make the
+replacement the source of the captured change feed.
+
 An ordinary STRICT CDF window records consumed versions in the view metadata
 even when no target write is needed. A missing or lagging secondary watermark
 uses that committed cut. A quiet refresh repairs a lagging offset only after
