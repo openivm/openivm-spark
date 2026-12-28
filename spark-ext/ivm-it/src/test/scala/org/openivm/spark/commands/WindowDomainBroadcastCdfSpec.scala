@@ -143,7 +143,8 @@ class WindowDomainBroadcastCdfSpec extends IvmParitySpecBase("window-domain-broa
       val budget = org.openivm.spark.optimizer.BroadcastBoundedSides.BudgetKey
       val before = spark.conf.getOption(budget)
       try {
-        spark.conf.set(budget, "65536")
+        // The staged keys fit, so they are nominated. The table built of them, with its 1 KiB of slots, doesn't.
+        spark.conf.set(budget, "512")
         sql("INSERT INTO wdb3_d VALUES ('k5', 'b', TIMESTAMP '2026-01-05 00:00:00')")
         sql("INSERT INTO wdb3_e VALUES (6, 'b')")
         assertBroadcastProbes(refresh("wdb3_v"), rejected = true)

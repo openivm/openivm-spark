@@ -179,6 +179,25 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
     }
   }
 
+  it("broadcasts a few text or composite keys whatever the memory page size") {
+    import org.apache.spark.sql.execution.joins.BudgetedHashJoinExec
+    import org.openivm.spark.optimizer.BroadcastBoundedSides
+    val session = spark.newSession()
+    session.conf.set("spark.sql.adaptive.enabled", "false")
+    session.conf.set("spark.sql.autoBroadcastJoinThreshold", "-1")
+    val budget = org.apache.spark.SparkEnv.get.memoryManager.pageSizeBytes.min(10485760L)
+    session.conf.set(BroadcastBoundedSides.BudgetKey, budget.toString)
+    val source = session.range(100).selectExpr("CAST(id AS STRING) AS k", "id AS n")
+    val keys   = session.createDataFrame(Seq(("1", 1L), ("2", 2L))).toDF("k", "n")
+    Seq(Seq("k"), Seq("k", "n")).foreach { on =>
+      val query = source.join(keys.select(on.map(keys(_)): _*), on, "left_semi")
+      val join  = query.queryExecution.executedPlan.collectFirst { case j: BudgetedHashJoinExec => j }.get
+      query.collect().map(_.getString(0)).sorted.toList shouldBe List("1", "2")
+      join.metrics("fallback").value shouldBe 0L
+      join.metrics("dataSize").value should (be > 0L and be <= budget)
+    }
+  }
+
   it("shuffles compressed and underreported build sides without replaying a nested join") {
     import org.apache.spark.sql.execution.joins.BudgetedHashJoinExec
     import org.openivm.spark.optimizer.BroadcastBoundedSides

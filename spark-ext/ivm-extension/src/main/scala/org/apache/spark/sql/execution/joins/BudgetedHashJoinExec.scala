@@ -1,5 +1,6 @@
 package org.apache.spark.sql.execution.joins
 
+import org.apache.spark.SparkEnv
 import org.apache.spark.broadcast.Broadcast
 import org.apache.spark.internal.config.MAX_RESULT_SIZE
 import org.apache.spark.rdd.RDD
@@ -79,12 +80,18 @@ case class BudgetedHashJoinExec(
         Iterator.single((bytes, if (bytes <= budget) rows.result() else Array.empty[UnsafeRow]))
       }
       .collect()
-    if (batches.map(_._1).sum > budget) return fallback()
+    val bytes = batches.map(_._1).sum
+    if (bytes > budget) return fallback()
     val rows = Array.newBuilder[InternalRow]
     batches.foreach { case (_, batch) => rows ++= batch }
     val bound = BindReferences.bindReferences(HashJoin.rewriteKeyExpr(keys), attrs)
     val table = HashedRelationBroadcastMode(bound).transform(rows.result())
-    val size  = table.estimatedSize
+    // A table on text or composite keys reports whole memory pages, up to 64 MiB for a single row. The unused rest of
+    // its last page isn't shipped, so it doesn't count.
+    val size = table match {
+      case paged: UnsafeHashedRelation => bytes.max(paged.estimatedSize - SparkEnv.get.memoryManager.pageSizeBytes)
+      case other                       => other.estimatedSize
+    }
     if (size > budget) {
       table.close()
       fallback()
