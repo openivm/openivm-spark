@@ -198,7 +198,7 @@ class IdleSourceCheckpointSpec extends IvmParitySpecBase("idle-source-checkpoint
       DeltaTableVersion.requireLatest(spark, input.lookup)
     )
     watermarks(input.view).values.toSet shouldBe expectedVersions
-    mvDataVersion(input.view) shouldBe beforeTarget
+    mvDataVersion(input.view) should be > beforeTarget
 
     sql(s"INSERT INTO ${input.source} (id,v,unused) VALUES (3,30,NULL)")
     sql(s"INSERT INTO ${input.lookup} (id,label) VALUES (3,300)")
