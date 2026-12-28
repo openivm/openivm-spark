@@ -107,8 +107,17 @@ verified fails closed without changing the remote root, naming the files to
 repair or delete.
 If the check fails, including when an older local store lacks native proof
 against a publication, preserve the local state for investigation. To restore
-the published cut, restart with a separate empty local root. No files are
-merged into or rolled back over the existing tree.
+the published cut, move the local root aside and restart with the same
+`spark.openivm.statePath`. No files are merged into or rolled back over the
+existing tree.
+
+A view's Delta input subscription records where the driver keeps its local
+state relative to that root, so a driver with another `spark.openivm.statePath`
+restores and maintains it too. A view subscribed by an earlier build recorded the
+driver's absolute state paths: its first refresh by a driver with the original
+`spark.openivm.statePath` records that directory on the view, after which a
+driver with any `spark.openivm.statePath` maintains it. Streaming tables with raw
+Delta inputs still need the `spark.openivm.statePath` they were created with.
 
 V1 committed tree snapshots and legacy flat snapshots remain readable.
 A reader that does not understand the latest commit version refuses the
@@ -616,7 +625,7 @@ names the `holder`.
 | --- | --- | --- | --- |
 | `OPENIVM_STATE_SYNC_WRITER_CONFLICT` | `55P03` | Another application holds the root's lease and is still running, or its lease outlasted `spark.openivm.stateSync.writerLease.wait`. The message names its application ID and name, host, process and local state, when its lease expires, and whether it is running or how long the command waited. Nothing was changed. | Retry after it ends. If its driver is gone, the next command waits for its lease to expire and takes it over; raise the wait if the lease outlasts it. To run both at once, give one its own `spark.openivm.stateSync.uri`. |
 | `OPENIVM_STATE_SYNC_STALE_STATE` | `40001` | Another application published a newer generation after this one restored the root. Writing would roll it back, so OpenIVM refused. | Restart the application so that it restores the newest generation, then rerun the command. |
-| `OPENIVM_STATE_SYNC_STALE_LOCAL_STATE` | `55000` | Restore found this application's local state older than the root's newest generation, as when another application published while this driver kept its `spark.openivm.statePath`, or incomplete. It refused to use it, and nothing was changed. | Delete the local state directory the message names, or set `spark.openivm.statePath` to an empty directory, then restart the application. |
+| `OPENIVM_STATE_SYNC_STALE_LOCAL_STATE` | `55000` | Restore found this application's local state older than the root's newest generation, as when another application published while this driver kept its `spark.openivm.statePath`, or incomplete. It refused to use it, and nothing was changed. | Delete the local state directory the message names, or move it aside, then restart the application with the same `spark.openivm.statePath`. |
 | `OPENIVM_STATE_SYNC_WRITER_LEASE_LOST` | `40001` | This application lost the lease, for example after a pause longer than the TTL, and another application took it over. Its publication was refused. | Restart the application and rerun the command. A refresh that was not published is recovered as after a lost driver. |
 | `OPENIVM_STATE_SYNC_WRITER_LEASE_UNSUPPORTED` | `0A000` | The root's filesystem cannot create a file only if it is absent. | Use `abfss://`, `hdfs://` or a local path, or disable the lease if only one application ever writes the root. |
 | `OPENIVM_STATE_SYNC_UNSUPPORTED_FORMAT` | `0A000` | The root's newest generation, or the first upload restore would adopt, is in a newer state format than this build reads. Nothing was restored or changed. | Run a build that reads that format. A root never returns to an older format. |
@@ -682,6 +691,11 @@ completed, so the next publication names neither, and CREATE starts again. A
 direct table whose first CREATE publication was lost is removed the same way.
 
 ### When CREATE publication fails
+
+Even without state sync, CDF CREATE records a definition proof beside a backing
+table. A retry without a client query hash must match that proof. A legacy
+load without either proof or hash cannot establish its definition: CREATE
+refuses it with `OPENIVM_CREATE_NOT_ADOPTED` and leaves the data untouched.
 
 A CDF CREATE loads its rows and records their proof, then registers the
 table, creates the public view of a backing table, and only then publishes
