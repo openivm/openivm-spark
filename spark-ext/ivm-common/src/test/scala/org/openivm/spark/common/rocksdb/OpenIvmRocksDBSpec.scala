@@ -85,6 +85,36 @@ class OpenIvmRocksDBSpec extends AnyFunSpec with Matchers {
       case _: Throwable => ()
     }
 
+  it("reseals a restored dependency store after a rollback wrote legacy commits past its head") {
+    val root  = newDbDir("rollback")
+    val store = "streaming/dependencies/rocksdb"
+    val path  = root.toPath.resolve(store)
+    val key   = RocksDBCodec.utf8("dependency")
+    def open() = new OpenIvmRocksDB(path.toString, OpenIvmRocksDBConf.default, Seq("meta"))
+    // A standalone writer leaves the state-sync head untouched. Give its commits the released transaction format.
+    def legacy(version: Int): Unit = {
+      val db = open()
+      try db.withBatch(batch => db.put(batch, "meta", key, RocksDBCodec.utf8(version.toString)))
+      finally db.close()
+      val file = path.resolve(s"openivm-manifests/MANIFEST-$version")
+      val json = java.nio.file.Files.readString(file).replaceFirst(""""txnId":"[^"]+"""", s""""txnId":"1-$version"""")
+      java.nio.file.Files.writeString(file, json)
+    }
+    try {
+      legacy(1)
+      OpenIvmRocksDB.sealRestoredStore(root.toPath, store, Some("upgrade"))
+      (2 to 10).foreach(legacy)
+      OpenIvmRocksDB.sealRestoredStore(root.toPath, store, Some("rollback"))
+      OpenIvmRocksDB.sealRestoredStore(root.toPath, store, Some("rollback"))
+      val restored = open()
+      try {
+        restored.get("meta", key).map(RocksDBCodec.fromUtf8) shouldBe Some("10")
+        val head = restored.get(OpenIvmRocksDB.InternalTxnColumnFamilyName, RocksDBCodec.utf8("state-sync-head")).get
+        RocksDBCodec.splitComposite(head).map(RocksDBCodec.fromUtf8) shouldBe Seq("10", "1-10", store, "rollback")
+      } finally restored.close()
+    } finally deleteRecursively(root)
+  }
+
   private def runCrashWriter(dir: File, walEnabled: Boolean): Unit = {
     val javaHome  = Paths.get(System.getProperty("java.home"), "bin", "java").toString
     val classpath = System.getProperty("java.class.path")
