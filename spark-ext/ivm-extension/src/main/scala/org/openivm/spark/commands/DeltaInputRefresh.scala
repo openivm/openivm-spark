@@ -1206,9 +1206,21 @@ private[commands] object DeltaInputRefresh {
               // Only its own transaction wrote the target, so the target must match that cut.
               val preparedExact  = DeltaInputs.unmarkedExact(encoded, winner)
               val preparedWindow = DeltaInputs.advancedWindowCdf(encoded, windowSources)
-              val restored       = validate(encoded, preparedExact)()
+              val restoredCut =
+                if (recovered.nonEmpty)
+                  DeltaInputs.recoverRaisedCopies(
+                    spark,
+                    meta,
+                    query,
+                    pinned,
+                    encoded,
+                    winner,
+                    DateTimeUtils.instantToMicros(program.now)
+                  )
+                else encoded
+              val restored = validate(restoredCut, preparedExact)()
               exact.foreach(c => c.verify(spark, query, base, restored.versions))
-              if ((preparedExact || preparedWindow) && program.proofQuery.isEmpty) {
+              if ((preparedExact || preparedWindow || restoredCut != encoded) && program.proofQuery.isEmpty) {
                 requireStrictReads()
                 ClockedCdf.verifyBaseline(spark, DeltaInputs.expanded(query), preparedAt, restored, snapshot, base)
               }
@@ -1228,7 +1240,7 @@ private[commands] object DeltaInputRefresh {
                 else if (pending.path(Recovery).asText() == Resumed) Full -> Resumed
                 else if (reason == Reset) Repair -> reason
                 else "incremental_executed"      -> reason
-              return result(meta, restored, base, encoded, clock, outcome, Some(decision), scope)
+              return result(meta, restored, base, restoredCut, clock, outcome, Some(decision), scope)
                 .copy(exactText = exactOutput, recovered = recovered.nonEmpty)
             }
           } catch {

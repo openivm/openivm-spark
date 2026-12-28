@@ -110,6 +110,13 @@ class RetainedFloorRestoreSpec extends IvmParitySpecBase("retained-floor-restore
       sql(s"REFRESH MATERIALIZED VIEW $mv EXPECT QUERY HASH '$hash' IF EXISTS").head()
     }
 
+    def explicit(day: LocalDate): Unit = EvaluationClock.withFixedClock(noon(day)) {
+      sql(s"REFRESH MATERIALIZED VIEW $mv").collect()
+      ()
+    }
+
+    def record: String = MvCatalog.lookup(spark, TableIdentifier(mv)).get.properties(DeltaSourcePolicy.Property)
+
     /** Appends a row for `day` and refreshes at its noon. */
     def advance(day: LocalDate): Row = {
       append(day)
@@ -252,5 +259,46 @@ class RetainedFloorRestoreSpec extends IvmParitySpecBase("retained-floor-restore
     input.segments.size shouldBe 1
     input.advance(day0.plusDays(4)).getString(5) shouldBe "incremental_executed"
     input.check(day0.plusDays(4))
+  }
+
+  private def unpublishedRaise(prefix: String, append: Boolean): Input = {
+    val input = new Input(prefix)
+    (0 to 12).foreach(back => input.append(day0.minusDays(back.toLong)))
+    input.create(day0)
+    (1 to 2).foreach(d => input.advance(day0.plusDays(d.toLong)))
+    sql(s"ALTER MATERIALIZED VIEW ${input.mv} SET REFRESH POLICY AUTO").collect()
+    val before = image(s"${prefix}_before")
+    if (append) input.append(day0.plusDays(3))
+    input.refreshAt(day0.plusDays(3))
+    input.floor.get("raised").asBoolean() shouldBe true
+    restore(before)
+    input
+  }
+
+  it("keeps the old cut on an early retry and recovers the raised copy on an explicit refresh") {
+    val input   = unpublishedRaise("rfrs_retry", append = false)
+    val record  = input.record
+    val written = mvDataVersion(input.mv)
+    intercept[Exception](input.explicit(day0.minusDays(7)))
+    (input.record, mvDataVersion(input.mv)) shouldBe ((record, written))
+    input.explicit(day0.plusDays(4))
+    input.check(day0.plusDays(4))
+  }
+
+  it("recovers a lost floor raise including the rows accepted by that refresh") {
+    val input = unpublishedRaise("rfrs_added", append = true)
+    input.explicit(day0.plusDays(4))
+    input.check(day0.plusDays(4))
+  }
+
+  it("refuses to reconstruct a lost floor raise without its published predecessor") {
+    val input = unpublishedRaise("rfrs_missing", append = false)
+    val cut   = input.record
+    val head  = json.readTree(cut).get("sources").get(0).get("history_id").asText()
+    val id    = MvCatalog.lookup(spark, TableIdentifier(input.mv)).get.name
+    RetainedDeltaRows.discard(spark, id.database.fold(id.table)(db => s"$db.${id.table}"), head)
+    val written = mvDataVersion(input.mv)
+    intercept[Exception](input.explicit(day0.plusDays(4)))
+    (input.record, mvDataVersion(input.mv)) shouldBe ((cut, written))
   }
 }
