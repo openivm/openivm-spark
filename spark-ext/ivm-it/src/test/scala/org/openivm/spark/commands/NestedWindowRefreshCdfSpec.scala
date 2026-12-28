@@ -281,10 +281,10 @@ class NestedWindowRefreshCdfSpec extends IvmParitySpecBase("nested-window-refres
         "(2, TIMESTAMP'2026-12-21 00:00:00', 'c', 3)"
     )
     val l      = latest("nwr_no_src")
-    val ranked = l + "SELECT RANK() OVER (ORDER BY l.k) AS r, l.* FROM l"
+    val ranked = l + "SELECT NTILE(2) OVER (ORDER BY l.k) AS r, l.* FROM l"
     val hidden = l + "SELECT ROW_NUMBER() OVER (ORDER BY l.v, struct(*)) AS r, l.k FROM l"
     Seq(
-      "nwr_no_rank" -> ranked -> "rank() over all rows sits in a view with a partitioned window",
+      "nwr_no_rank" -> ranked -> "over all rows sits in a view with a partitioned window",
       "nwr_no_avg" -> ("SELECT k, v, AVG(n) OVER () AS mean, " +
         "ROW_NUMBER() OVER (PARTITION BY k ORDER BY t DESC, struct(*)) AS rn FROM nwr_no_src") ->
         "AVG of a DECIMAL column"
@@ -297,11 +297,11 @@ class NestedWindowRefreshCdfSpec extends IvmParitySpecBase("nested-window-refres
     val plan = sql(s"EXPLAIN CREATE MATERIALIZED VIEW nwr_no_rank REFRESH POLICY INCREMENTAL STRICT AS $ranked")
       .head()
       .getAs[String]("plan")
-    plan should include("- OPERATOR_NOT_INCREMENTALIZABLE: rank() over all rows sits in a view")
+    plan should include("over all rows sits in a view")
     create("nwr_no_auto", ranked, policy = "AUTO")
     intercept[AnalysisException](
       sql("ALTER MATERIALIZED VIEW nwr_no_auto SET REFRESH POLICY INCREMENTAL STRICT")
-    ).getMessage should include("OPERATOR_NOT_INCREMENTALIZABLE: rank() over all rows")
+    ).getMessage should include("over all rows sits in a view")
     // A ROW_NUMBER ordered by columns the view doesn't output keeps them as hidden sort keys (#374).
     maintains(
       Seq("nwr_no_hidden" -> hidden),
@@ -310,6 +310,28 @@ class NestedWindowRefreshCdfSpec extends IvmParitySpecBase("nested-window-refres
           "(1, TIMESTAMP'2026-12-23 00:00:00', 'z', 4)",
         "UPDATE nwr_no_src SET v = 'a' WHERE k = 2",
         "DELETE FROM nwr_no_src WHERE k = 3"
+      )
+    )
+  }
+
+  it("repairs global ranks with peers and offsets beside partitioned windows") {
+    sql("CREATE TABLE nwr_peer_src (k INT, t INT, v STRING) USING DELTA")
+    sql("INSERT INTO nwr_peer_src VALUES (NULL,1,'n'), (1,1,'a'), (2,1,'b'), (2,2,'c'), (4,1,NULL), (5,1,'z')")
+    val base =
+      "WITH p AS (SELECT k, t, v, ROW_NUMBER() OVER (PARTITION BY k ORDER BY t, struct(*)) rn FROM nwr_peer_src) "
+    val grouped = base + ", g AS (SELECT k, MAX(v) v, MAX(rn) n FROM p GROUP BY k) "
+    val views = Seq(
+      "nwr_peer_rank"  -> (base + "SELECT k,t,v,rn,RANK() OVER (ORDER BY k) r FROM p"),
+      "nwr_peer_dense" -> (base + "SELECT k,t,v,rn,DENSE_RANK() OVER (ORDER BY k) r FROM p"),
+      "nwr_peer_lag"   -> (grouped + "SELECT k,v,n,LAG(v) OVER (ORDER BY k) prior_v FROM g"),
+      "nwr_peer_lead"  -> (grouped + "SELECT k,v,n,LEAD(v) OVER (ORDER BY k) next_v FROM g")
+    )
+    maintains(
+      views,
+      Seq(
+        "INSERT INTO nwr_peer_src VALUES (3,1,'d')",
+        "DELETE FROM nwr_peer_src WHERE k = 2",
+        "UPDATE nwr_peer_src SET k = 6 WHERE k IS NULL"
       )
     )
   }
