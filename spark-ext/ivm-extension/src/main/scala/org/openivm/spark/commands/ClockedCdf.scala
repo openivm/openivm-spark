@@ -844,6 +844,7 @@ private[commands] object ClockedCdf {
             .plan(spark, query, sources)
             .orElse(LatestDistinctSnapshot.plan(spark, query, sources))
             .orElse(CalendarKeyed.static(spark, query, sources, instant))
+            .orElse(CalendarAggregate.plan(spark, query, sources, now, static = true))
             .orElse {
               if (!sourceLocal) None
               else
