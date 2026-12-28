@@ -14,7 +14,9 @@ import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.analysis.{NoSuchDatabaseException, NoSuchNamespaceException}
 import org.apache.spark.sql.connector.catalog.CatalogNotFoundException
 import org.apache.spark.sql.openivm.SparkSessionAccess
+import org.openivm.spark.common.rocksdb.OpenIvmStateBarrier
 
+import scala.jdk.CollectionConverters._
 import scala.util.{Failure, Success, Try}
 
 /** A view or streaming table on OneLake whose database is no lakehouse schema the session's catalog can locate, in an
@@ -266,6 +268,88 @@ object LakehouseRoots {
   private val stateDirs = new java.util.WeakHashMap[SparkContext, Option[String]]()
   private val oneLake   = new java.util.WeakHashMap[SparkContext, java.lang.Boolean]()
 
+  /** A home that a command decided while it still runs (see [[command]]): whether the driver held no OpenIVM state when
+    * the command decided it, and whether another command has used it since.
+    */
+  private final class Provisional(val empty: Boolean) {
+    var relied = false
+  }
+  private val provisional = new java.util.WeakHashMap[SparkContext, Provisional]()
+
+  // The homes the command running on this thread decided, outermost command only.
+  private final class Running {
+    var decided = List.empty[(SparkContext, Provisional)]
+  }
+  private val running = new ThreadLocal[Option[Running]] {
+    override def initialValue(): Option[Running] = None
+  }
+
+  /** Runs `body`, a command on a view or streaming table, so that a home [[bind]] decides while it runs is final only
+    * once it completes (#487). A command that fails, or a dry run, withdraws the home it decided when the driver held
+    * no OpenIVM state before it and holds none after it, and no other command used that home meanwhile: the next
+    * command decides it. A command that opened OpenIVM state keeps the home it decided, since a home bound later over
+    * that state would restore over it (#473). A command run inside another is part of that one.
+    */
+  def command[A](spark: SparkSession, dryRun: Boolean = false)(body: => A): A =
+    if (running.get.nonEmpty) body
+    else {
+      val frame = new Running
+      running.set(Some(frame))
+      var completed = false
+      try {
+        val result = body
+        completed = true
+        result
+      } finally {
+        running.remove()
+        settle(spark, frame, keep = completed && !dryRun)
+      }
+    }
+
+  private def settle(spark: SparkSession, frame: Running, keep: Boolean): Unit = homes.synchronized {
+    frame.decided.foreach { case (context, decision) =>
+      if (provisional.get(context) eq decision) {
+        provisional.remove(context)
+        if (!keep && decision.empty && !decision.relied && !Try(holdsLocalState(spark)).getOrElse(true)) {
+          homes.remove(context)
+          workRoots.synchronized(workRoots.remove(context))
+        }
+      }
+    }
+  }
+
+  // The application's home, which is `home` when no command has decided it yet.
+  private def decide(spark: SparkSession)(home: => Home): Home = homes.synchronized {
+    val context = spark.sparkContext
+    val frame   = running.get
+    Option(homes.get(context)) match {
+      case Some(known) =>
+        Option(provisional.get(context))
+          .filterNot(decision => frame.exists(_.decided.exists(_._2 eq decision)))
+          .foreach(_.relied = true)
+        known
+      case None =>
+        val decided = home
+        homes.put(context, decided)
+        frame.foreach { command =>
+          val decision = new Provisional(!Try(holdsLocalState(spark)).getOrElse(true))
+          provisional.put(context, decision)
+          command.decided ::= context -> decision
+        }
+        decided
+    }
+  }
+
+  // Whether the driver holds any file of OpenIVM's local state.
+  private def holdsLocalState(spark: SparkSession): Boolean = {
+    val root = OpenIvmStateBarrier.root(spark)
+    java.nio.file.Files.exists(root) && {
+      val paths = java.nio.file.Files.walk(root)
+      try paths.iterator().asScala.exists(path => java.nio.file.Files.isRegularFile(path))
+      finally paths.close()
+    }
+  }
+
   private def memo[A](cache: java.util.WeakHashMap[SparkContext, A], context: SparkContext)(compute: => A): A =
     cache.synchronized {
       val known = cache.get(context)
@@ -352,7 +436,7 @@ object LakehouseRoots {
     } else
       target match {
         case Some(own) =>
-          memo[Home](homes, spark.sparkContext)(InLakehouse(own)) match {
+          decide(spark)(InLakehouse(own)) match {
             case InLakehouse(root) =>
               if (!same(spark, own, root))
                 throw new LakehouseHomeConflictException(
@@ -385,7 +469,7 @@ object LakehouseRoots {
           )
         case None =>
           val name = TableIdentifier(id.table, database.toOption).unquotedString
-          memo[Home](homes, spark.sparkContext)(OnDriver(name)) match {
+          decide(spark)(OnDriver(name)) match {
             case InLakehouse(root) =>
               throw new LakehouseHomeConflictException(
                 s"$kind $name is outside every lakehouse, but this Spark application keeps its OpenIVM state in the " +

@@ -4,7 +4,8 @@ import com.fasterxml.jackson.databind.{JsonNode, ObjectMapper}
 import com.fasterxml.jackson.databind.node.ObjectNode
 import org.apache.hadoop.fs.{FileSystem, Path}
 import org.apache.spark.sql.SparkSession
-import org.apache.spark.sql.catalyst.TableIdentifier
+import org.apache.spark.sql.catalyst.{QueryPlanningTracker, TableIdentifier}
+import org.apache.spark.sql.catalyst.analysis.UnresolvedRelation
 import org.apache.spark.sql.delta.{DeltaLog, Snapshot}
 import org.apache.spark.sql.delta.actions.{Metadata, Protocol}
 import org.apache.spark.sql.delta.clustering.ClusteringMetadataDomain
@@ -505,9 +506,11 @@ object StreamingTableMetadata {
   ): StreamingTableTarget = {
     val sqlIdentifier = quoteMultipart(name)
     val resolvedLog =
-      if (preserveResolutionFailure)
-        DeltaTableVersion.analyzedDeltaLogOption(spark, sqlIdentifier).filter(_.tableExists)
-      else DeltaTableVersion.deltaLogOption(spark, sqlIdentifier)
+      if (preserveResolutionFailure) {
+        // Spark 4 reports failed Dataset analysis as a SQL execution, even for a missing status target.
+        val plan = spark.sessionState.analyzer.executeAndCheck(UnresolvedRelation(name), new QueryPlanningTracker)
+        DeltaTableVersion.deltaLogFromPlan(plan).filter(_.tableExists)
+      } else DeltaTableVersion.deltaLogOption(spark, sqlIdentifier)
     val log = resolvedLog
       .getOrElse(
         StreamingTableErrors.invalid(
@@ -1838,8 +1841,7 @@ object StreamingTableMetadata {
 
   private lazy val log = org.slf4j.LoggerFactory.getLogger(getClass)
 
-  // An archive keeps OpenIVM's own records, and their checksums, which later operations read.
-  private def archiveRecord(name: String): Boolean = name.startsWith("_openivm") || name.startsWith("._openivm")
+  private val CheckpointData = Set("state", "offsets", "commits", "metadata", "sources", "openivm-sink")
 
   /** Deletes Spark's checkpoint data, its offsets, commits, state store and metadata, from each archived checkpoint of
     * the table `archived` was archived for, keeping the OpenIVM records later operations read there: the archive
@@ -1857,7 +1859,18 @@ object StreamingTableMetadata {
         .iterator
         .filter(s => s.isDirectory && s.getPath.getName.matches(s"$CheckpointDirectory-[0-9]+"))
         .map(_.getPath)
-        .filter(dir => fs.makeQualified(dir) != live && fs.exists(new Path(dir, ArchiveEventFile)))
+        .filter { dir =>
+          val file = new Path(dir, ArchiveEventFile)
+          fs.makeQualified(dir) != live && !fs.getFileLinkStatus(dir).isSymlink &&
+          fs.exists(file) && fs.getFileLinkStatus(file).isFile && {
+            val event = Mapper.readTree(readText(fs, file))
+            event.path("format").asText() == "openivm-streaming-checkpoint-archive" &&
+            event.path("formatVersion").asInt() == 1 &&
+            event.path("target").path("kind").asText() == "streaming" &&
+            event.path("target").path("identity").asText() == target.identity &&
+            dir.getName == s"$CheckpointDirectory-${event.path("archivedAtUtcEpochMillis").asLong()}"
+          }
+        }
         .foreach(pruneArchive(spark, fs, _))
     catch {
       case NonFatal(error) =>
@@ -1866,7 +1879,12 @@ object StreamingTableMetadata {
   }
 
   private def pruneArchive(spark: SparkSession, fs: FileSystem, dir: Path): Unit = {
-    val data = fs.listStatus(dir).filterNot(status => archiveRecord(status.getPath.getName)).sortBy(_.getPath.getName)
+    val data = fs
+      .listStatus(dir)
+      .filter { status =>
+        CheckpointData(status.getPath.getName) && !fs.getFileLinkStatus(status.getPath).isSymlink
+      }
+      .sortBy(_.getPath.getName)
     if (data.nonEmpty) {
       val pass = Mapper.createObjectNode()
       pass.put("prunedAt", System.currentTimeMillis())

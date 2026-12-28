@@ -18,6 +18,7 @@ import org.openivm.spark.common.{
   RefreshPolicy,
   RefreshProfileCatalog
 }
+import org.openivm.spark.executor.DistributedRowNumberExec
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 import scala.collection.mutable
@@ -83,8 +84,9 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
       }
     // Netting an input's change images (#544) sums over a window of those images alone, not over a ranking's input.
     def windowRows(n: SparkPlanInfo): Vector[Long] = {
-      val below = n.children.toVector.flatMap(windowRows)
-      if (n.nodeName != "Window" || n.simpleString.contains(" AS openivm_image_net_")) below
+      val below   = n.children.toVector.flatMap(windowRows)
+      val ranking = n.nodeName == "Window" || n.nodeName == DistributedRowNumberExec.NodeName
+      if (!ranking || n.simpleString.contains(" AS openivm_image_net_")) below
       else {
         n.children.size shouldBe 1
         inputRows(n.children.head) +: below
@@ -1213,11 +1215,18 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
     rejectWithoutProgress(view)
   }
 
-  private def rejectWithoutProgress(view: String): WindowPartitionKeys.Unproven = {
+  // The refresh refuses, typed, before it advances the view, its watermarks or its source cursors.
+  private def rejectWithoutProgress(view: String): AnalysisException = {
+    val failure = unchanged(view)(intercept[AnalysisException](refreshMv(view)))
+    failure.getMessage should include("MATERIALIZED_VIEW_NOT_INCREMENTALIZABLE")
+    failure
+  }
+
+  private def unchanged[T](view: String)(refused: => T): T = {
     def meta  = MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(view)).get
     def state = (mvDataVersion(view), meta.changeWatermarks, CdfWatermarkCatalog.getAll(spark, view, meta.sourceTables))
     val before  = state
-    val failure = intercept[WindowPartitionKeys.Unproven](refreshMv(view))
+    val failure = refused
     state shouldBe before
     failure
   }
@@ -1240,7 +1249,8 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
       sql(s"CREATE MATERIALIZED VIEW sw_daily $strict AS $query")
       sql("DELETE FROM sw_moments WHERE id=2")
       MvCommandHelper.withSessionConf(spark, Map(zone -> "America/Los_Angeles")) {
-        rejectWithoutProgress("sw_daily").getMessage should include(zone)
+        unchanged("sw_daily")(intercept[WindowPartitionKeys.Unproven](refreshMv("sw_daily"))).getMessage should
+          include(zone)
       }
       refresh("sw_daily", query, "d <> DATE '2026-01-01'")
     }

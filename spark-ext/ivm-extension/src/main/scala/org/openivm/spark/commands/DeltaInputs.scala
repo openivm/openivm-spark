@@ -1034,8 +1034,7 @@ private[commands] object DeltaInputs extends Logging {
         change: Option[DeltaSourceChanges.Plan],
         window: Option[Expression],
         prune: Option[Long],
-        clock: Long,
-        start: Long
+        clock: Long
     ): Point = {
       val reset = change.flatMap(_.overwrites.lastOption).map(_.version)
       if (
@@ -1070,12 +1069,7 @@ private[commands] object DeltaInputs extends Logging {
       val bound = for (condition <- window; at <- prune) yield EvaluationClock.bind(condition, zone, at)
       def kept(rows: DataFrame): DataFrame      = bound.fold(rows)(SkippedCompensation.where(rows, _))
       def projected(rows: DataFrame): DataFrame = projection.select(kept(rows))
-      // Name each generation by what decides its rows, so a retried refresh replaces its failed attempt's.
-      val seed = s"$view\n${restarted.identity}\n${prior.fold("")(_.key)}\n$start\n${source.version}\n" +
-        prune.fold("")(_.toString)
-      def named(kind: String) =
-        java.util.UUID.nameUUIDFromBytes(s"$seed$kind".getBytes(java.nio.charset.StandardCharsets.UTF_8))
-      val risen = bound.nonEmpty && prune.exists(at => pruned.forall(_ < at))
+      val risen                                 = bound.nonEmpty && prune.exists(at => pruned.forall(_ < at))
       val earlier = prior.fold(Vector.empty[SkippedCompensation.Generation])(_.generations) match {
         case generations if risen => generations.dropWhile(SkippedCompensation.passed(spark, _, kept, view))
         case generations          => generations
@@ -1086,7 +1080,7 @@ private[commands] object DeltaInputs extends Logging {
         val skipped         = files.filter(_ => added.isEmpty)
         val plus            = (kept(before) +: skipped.map(f => projected(f._1))).reduce(_.unionByName(_))
         val minus           = (kept(after) +: skipped.map(f => projected(f._2))).reduce(_.unionByName(_))
-        SkippedCompensation.writeNonEmpty(spark, location, named(""), SkippedCompensation.net(plus, minus)).toVector
+        SkippedCompensation.writeNonEmpty(spark, location, SkippedCompensation.net(plus, minus)).toVector
       }
       val generations =
         if (files.isEmpty) earlier
@@ -1095,7 +1089,7 @@ private[commands] object DeltaInputs extends Logging {
           val plus  = files.map(f => projected(f._1)).reduce(_.unionByName(_))
           val minus = files.map(f => projected(f._2)).reduce(_.unionByName(_))
           val rows  = SkippedCompensation.net(plus, minus)
-          SkippedCompensation.writeNonEmpty(spark, location, named("\nadded"), rows) match {
+          SkippedCompensation.writeNonEmpty(spark, location, rows) match {
             case None => earlier
             case Some(added) if earlier.isEmpty || added.minus.contains(0L) =>
               SkippedCompensation.capped(
@@ -1105,7 +1099,6 @@ private[commands] object DeltaInputs extends Logging {
                 FeatureGate.compensationGenerations(spark),
                 columns,
                 kept,
-                seed,
                 Set(added.path),
                 view
               )
@@ -1125,26 +1118,19 @@ private[commands] object DeltaInputs extends Logging {
       */
     def migrated(
         spark: SparkSession,
-        view: String,
         location: String,
         accepted: DataFrame,
-        start: Long,
         merge: Boolean = false
     ): Point = {
       val projection = rule.projection.get
       val snapshot   = projection.select(CdfCreateSnapshots.readSnapshot(spark, source))
       val restarted  = copy(head = None, snapshot = true, released = None, compensation = None, pruned = None)
-      // Named by the cut it migrates, so a retried refresh replaces its failed attempt's.
-      val seed =
-        s"$view\n${restarted.identity}\n${if (merge) "merged" else "migrated"}\n$start\n${source.version}"
-      val id   = java.util.UUID.nameUUIDFromBytes(seed.getBytes(java.nio.charset.StandardCharsets.UTF_8))
-      val rows = SkippedCompensation.net(accepted, snapshot)
+      val rows       = SkippedCompensation.net(accepted, snapshot)
       restarted.copy(
         compensation = SkippedCompensation
           .writeNonEmpty(
             spark,
             location,
-            id,
             if (merge) rows.filter(col(SkippedCompensation.Sign) === 1) else rows
           )
           .map(g => SkippedCompensation.Layers(Vector(g)))
@@ -2028,7 +2014,7 @@ private[commands] object DeltaInputs extends Logging {
     def carried(base: Point, accepted: String): Either[String, Recut] = {
       kept.put("accepted_rows", accepted)
       val point =
-        base.copy(source = source).compensated(spark, view, location, readable, None, None, clock, old.source.version)
+        base.copy(source = source).compensated(spark, view, location, readable, None, None, clock)
       Right(Recut(point, Some(kept)))
     }
     def loses(reason: String)(lose: => Either[String, Recut]): Either[String, Recut] =
@@ -2071,7 +2057,7 @@ private[commands] object DeltaInputs extends Logging {
       exact match {
         case scala.util.Success(accepted) =>
           kept.put("accepted_rows", "migrated_copy")
-          val point = old.copy(source = source).migrated(spark, view, location, accepted, old.source.version)
+          val point = old.copy(source = source).migrated(spark, location, accepted)
           Right(Recut(point, Some(kept)))
         case scala.util.Failure(cause) =>
           loses(s"input $name keeps a copy whose appends since version ${old.source.version} are unreadable ($cause)") {
@@ -2079,7 +2065,7 @@ private[commands] object DeltaInputs extends Logging {
             kept.put("accepted_rows", if (accepted.isSuccess) "merged_copy" else "snapshot")
             val point = accepted match {
               case scala.util.Success(rows) =>
-                old.copy(source = source).migrated(spark, view, location, rows, old.source.version, merge = true)
+                old.copy(source = source).migrated(spark, location, rows, merge = true)
               case scala.util.Failure(_) => Point(source, old.rule, source.version, None, snapshot = true)
             }
             Right(Recut(point, Some(kept)))
@@ -2832,13 +2818,13 @@ private[commands] object DeltaInputs extends Logging {
               restart -> (if (restart.head.isEmpty) added else chain.unionByName(added))
             case None => p -> chain
           }
-          base.migrated(spark, view, meta.location, accepted, versions(s.name))
+          base.migrated(spark, meta.location, accepted)
         case Some((restart, rows, version)) => advanced(restart, Some(rows -> version))
         case None if p.snapshot =>
           val change          = changes.get(s.name)
           val (window, prune) = pruning(s.name)
           val eligible        = if (resets.nonEmpty) p.copy(since = None) else p
-          try eligible.compensated(spark, view, meta.location, change, window, prune, clock, versions(s.name))
+          try eligible.compensated(spark, view, meta.location, change, window, prune, clock)
           catch {
             // A skipped commit's removed files must outlive the refresh that reads them, as appended files must.
             case NonFatal(failure) if CdfChangeAvailability.isChangeDataUnavailable(failure) =>

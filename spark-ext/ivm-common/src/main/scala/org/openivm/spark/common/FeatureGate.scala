@@ -54,8 +54,35 @@ object FeatureGate {
   val StateSyncUriKey: String        = "spark.openivm.stateSync.uri"
   val GuardedStateSyncUriKey: String = "spark.openivm.stateSync.guarded.uri"
 
-  /** Use V3 from the first publication. Roots that outgrow V2 or already use V3 always use V3. */
+  /** Use V3 from the first publication. Roots that outgrow V2 always use V3. A root that already uses V3 keeps it,
+    * unless an application starts with this set to `false`: it then publishes V2 again while the root holds no
+    * V3-only state (see [[StateSyncIncrementalOneWayKey]]) and fits V2, so a build without V3 can read it.
+    */
   val StateSyncIncrementalEnabledKey: String = "spark.openivm.stateSync.incremental.enabled"
+
+  /** The operator's commitment to V3 (default `false`). Once a V3 generation is committed, new retained-input
+    * segments use the `retained_blocks` column family, which only V3 publishes and only a build with V3 reads. Until
+    * then they keep the layout every build reads, so the root can go back to V2. An application that starts with
+    * [[StateSyncIncrementalEnabledKey]] set to `false` keeps that layout even when this is set.
+    */
+  val StateSyncIncrementalOneWayKey: String = "spark.openivm.stateSync.incremental.oneWay.enabled"
+
+  /** Reuse what the V3 generation a root descends from holds (default `true`): carry stores unchanged since, keep
+    * table files that are the same files on disk, and keep that generation's objects without a status call or a
+    * read-back. Store reuse needs single-process RocksDB. With `false`, every store is captured and every object is
+    * checked.
+    */
+  val StateSyncConfirmedReuseEnabledKey: String = "spark.openivm.stateSync.confirmedReuse.enabled"
+
+  /** Delete the V3 objects that no retained generation references. Each publication writes new objects into a
+    * namespace of its own and reuses only objects of the generation it descends from, so a delete that lands late, as
+    * from a writer that stalled after it confirmed its lease, never removes an object that a later generation
+    * references. Unset, deletion follows the writer lease: on while it fences the root's writers, off without one
+    * ([[StateSyncWriterLeaseEnabledKey]] `false`), since nothing then fences a delete. `true` deletes without a lease
+    * too, which is safe only while one application at a time writes the root. With `false`, objects stay, and only
+    * stale staged uploads, which no generation references, are deleted.
+    */
+  val StateSyncObjectDeletionEnabledKey: String = "spark.openivm.stateSync.incremental.objectDeletion.enabled"
 
   /** Mutation-covered acknowledgment for synchronous state snapshots (default `true`). A request that a committed
     * generation of this application already covers is acknowledged with it, without a new capture or upload. Set
@@ -519,6 +546,12 @@ object FeatureGate {
     */
   val WindowSinglePassReplaceEnabledKey: String = "spark.openivm.refresh.windowSinglePassReplace.enabled"
 
+  /** Replace only the changed partition tuples when the compiled program scopes a window by one key set per PARTITION
+    * BY column and every window of the view is partitioned by all of those columns. Default ON; flip OFF to replace
+    * every partition that shares any one column value with a change.
+    */
+  val WindowTupleSliceEnabledKey: String = "spark.openivm.refresh.windowTupleSlice.enabled"
+
   val GuardResolutionReuseEnabledKey: String = "spark.openivm.refresh.guardResolutionReuse.enabled"
 
   /** Reuse a materialized affected-partition key set plus the persisted signed
@@ -635,6 +668,25 @@ object FeatureGate {
     */
   val DeletionVectorScansEnabledKey: String = "spark.openivm.optimizer.deletionVectorScans.enabled"
 
+  /** Let OpenIVM's own plans compare text with a column on its bytes wherever a Parquet pushdown or Delta's file
+    * statistics could narrow the scan inexactly ([[org.openivm.spark.optimizer.TextScanGuard]], #562). Default ON.
+    * Off, those comparisons are pushed into the scan as before.
+    */
+  val TextScanGuardEnabledKey: String = "spark.openivm.optimizer.textScanGuard.enabled"
+
+  /** Set only on the session clones OpenIVM runs its own work on, so the text scan guard never rewrites a user's
+    * query.
+    */
+  val TextScanGuardScopeKey: String = "spark.openivm.internal.textScanGuard"
+
+  /** Let a ROW_NUMBER over no PARTITION BY whose ORDER BY ties only rows identical in every column number the rows in
+    * every partition of a range-partitioned sort, each from the count of rows before it, instead of sorting all rows
+    * in one task ([[org.openivm.spark.optimizer.DistributedRowNumber]]). Default ON. Off, Spark's window operator
+    * numbers them in one partition, as before.
+    */
+  val DistributedRowNumberEnabledKey: String = "spark.openivm.optimizer.distributedRowNumber.enabled"
+  val RedundantWindowOrderEnabledKey: String = "spark.openivm.optimizer.redundantWindowOrder.enabled"
+
   /** Let CREATE MATERIALIZED VIEW accept an incrementally maintained query that contains a random or
     * time-dependent expression (`rand()`, `uuid()`, `current_date()`, …). Default OFF: incremental
     * maintenance evaluates such an expression only for changed rows, so the view diverges from a
@@ -684,6 +736,19 @@ object FeatureGate {
     * Read from the session conf. Default true.
     */
   val ClockWindowMaintainedReadsEnabledKey: String = "spark.openivm.clockWindow.maintainedReads.enabled"
+
+  /** Whether a CLOCK_WINDOW_RECOMPUTE refresh in CDF or Delta-input mode rewrites only the region of the view that the
+    * clock's move and the input changes can reach, such as the rows a rising window floor drops and those a rising
+    * ceiling admits, instead of recomputing the whole view and comparing it with the stored rows. A refresh whose
+    * region it cannot prove recomputes the whole view. Read from the session conf. Default true.
+    */
+  val ClockWindowClockDeltaEnabledKey: String = "spark.openivm.clockWindow.clockDelta.enabled"
+
+  /** Whether such a refresh rewrites a region only while the view's table holds rows its CREATE loaded or a refresh of
+    * this build wrote, and otherwise compares every stored row with the recompute and rewrites those that differ
+    * (#597). Off, refreshes compare the whole view instead. Default true.
+    */
+  val ClockWindowRegionProofEnabledKey: String = "spark.openivm.clockWindow.regionProof.enabled"
 
   /** Compile-time cost model observability. Default OFF: when opted in, REFRESH
     * records the deterministic WorkloadFacts-derived cost hint in MV metadata.
@@ -774,6 +839,20 @@ object FeatureGate {
 
   def stateSyncIncrementalEnabled(spark: SparkSession): Boolean =
     SparkSessionAccess.contextConfBoolean(spark, StateSyncIncrementalEnabledKey, default = false)
+
+  /** Whether the application started with [[StateSyncIncrementalEnabledKey]] set to `false`, not merely unset. */
+  def stateSyncIncrementalDisabled(spark: SparkSession): Boolean =
+    SparkSessionAccess.contextConfOption(spark, StateSyncIncrementalEnabledKey).exists(_.trim.equalsIgnoreCase("false"))
+
+  def stateSyncIncrementalOneWay(spark: SparkSession): Boolean =
+    SparkSessionAccess.contextConfBoolean(spark, StateSyncIncrementalOneWayKey, default = false)
+
+  def stateSyncConfirmedReuseEnabled(spark: SparkSession): Boolean =
+    sessionConf(spark, StateSyncConfirmedReuseEnabledKey).forall(_.toBoolean)
+
+  /** [[StateSyncObjectDeletionEnabledKey]] as set at startup; None when unset. */
+  def stateSyncObjectDeletionSetting(spark: SparkSession): Option[Boolean] =
+    SparkSessionAccess.contextConfOption(spark, StateSyncObjectDeletionEnabledKey).map(_.toBoolean)
 
   def stateSyncCheckpointEnabled(spark: SparkSession): Boolean =
     SparkSessionAccess.contextConfBoolean(spark, StateSyncCheckpointEnabledKey, default = true)
@@ -1108,6 +1187,12 @@ object FeatureGate {
   def windowSinglePassReplaceEnabled(spark: SparkSession): Boolean =
     windowSinglePassReplaceEnabled(spark.sparkContext.getConf)
 
+  def windowTupleSliceEnabled(spark: SparkSession): Boolean =
+    spark.conf
+      .getOption(WindowTupleSliceEnabledKey)
+      .map(_.toBoolean)
+      .getOrElse(boolConf(spark.sparkContext.getConf, WindowTupleSliceEnabledKey, default = true))
+
   def guardResolutionReuseEnabled(spark: SparkSession): Boolean =
     spark.conf.get(GuardResolutionReuseEnabledKey, "true").toBoolean
 
@@ -1177,6 +1262,24 @@ object FeatureGate {
       .orElse(spark.sparkContext.getConf.getOption(DeletionVectorScansEnabledKey))
       .forall(!_.trim.equalsIgnoreCase("false"))
 
+  def textScanGuardEnabled(spark: SparkSession): Boolean =
+    spark.conf
+      .getOption(TextScanGuardEnabledKey)
+      .orElse(spark.sparkContext.getConf.getOption(TextScanGuardEnabledKey))
+      .forall(!_.trim.equalsIgnoreCase("false"))
+
+  def redundantWindowOrderEnabled(spark: SparkSession): Boolean =
+    spark.conf
+      .getOption(RedundantWindowOrderEnabledKey)
+      .orElse(spark.sparkContext.getConf.getOption(RedundantWindowOrderEnabledKey))
+      .forall(!_.trim.equalsIgnoreCase("false"))
+
+  def distributedRowNumberEnabled(spark: SparkSession): Boolean =
+    spark.conf
+      .getOption(DistributedRowNumberEnabledKey)
+      .orElse(spark.sparkContext.getConf.getOption(DistributedRowNumberEnabledKey))
+      .forall(!_.trim.equalsIgnoreCase("false"))
+
   def replacementDiffEnabled(spark: SparkSession): Boolean =
     spark.conf
       .getOption(ReplacementDiffEnabledKey)
@@ -1234,6 +1337,18 @@ object FeatureGate {
     spark.conf
       .getOption(ClockWindowMaintainedReadsEnabledKey)
       .orElse(spark.sparkContext.getConf.getOption(ClockWindowMaintainedReadsEnabledKey))
+      .forall(!_.trim.equalsIgnoreCase("false"))
+
+  def clockWindowClockDeltaEnabled(spark: SparkSession): Boolean =
+    spark.conf
+      .getOption(ClockWindowClockDeltaEnabledKey)
+      .orElse(spark.sparkContext.getConf.getOption(ClockWindowClockDeltaEnabledKey))
+      .forall(!_.trim.equalsIgnoreCase("false"))
+
+  def clockWindowRegionProofEnabled(spark: SparkSession): Boolean =
+    spark.conf
+      .getOption(ClockWindowRegionProofEnabledKey)
+      .orElse(spark.sparkContext.getConf.getOption(ClockWindowRegionProofEnabledKey))
       .forall(!_.trim.equalsIgnoreCase("false"))
 
   def clockWindowMaxProbeBytes(spark: SparkSession): Long =

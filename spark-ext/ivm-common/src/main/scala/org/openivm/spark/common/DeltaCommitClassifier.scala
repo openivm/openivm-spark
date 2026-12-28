@@ -98,6 +98,27 @@ object DeltaCommitClassifier {
   private def commitEvidence(actions: Seq[Action]): Option[Map[String, String]] =
     actions.collectFirst { case info: CommitInfo => info }.flatMap(_.userMetadata).flatMap(refreshEvidence)
 
+  // Only the evidence reader can discard a metadata action, and only against its exact predecessor.
+  private[spark] def evidenceActions(log: DeltaLog, version: Long, actions: Vector[Action]): Vector[Action] = {
+    def optimize(operation: String): Boolean = operation == "OPTIMIZE" || operation.startsWith("OPTIMIZE_")
+    val metadata                             = actions.collect { case m: Metadata => m }
+    if (metadata.size != 1 || version <= 0L) return actions
+    actions.collect { case info: CommitInfo => info } match {
+      case Vector(info) if optimize(info.operation) && actions.forall {
+            case _: CommitInfo | _: Metadata => true
+            case f: AddFile                  => !f.dataChange
+            case f: RemoveFile               => !f.dataChange
+            case _                           => false
+          } =>
+        val neutral = scala.util
+          .Try(log.getSnapshotAt(version - 1L).metadata)
+          .toOption
+          .exists(DeltaSourceChanges.neutralMetadata(_, metadata.head))
+        if (neutral) Vector(info) else actions
+      case _ => actions
+    }
+  }
+
   private def changesTable(actions: Seq[Action]): Boolean =
     actions.exists {
       case _: Metadata | _: Protocol => true
@@ -124,7 +145,7 @@ object DeltaCommitClassifier {
     val commits = deltaLog
       .getChanges(version + 1L, failOnDataLoss = true)
       .takeWhile(_._1 <= latest)
-      .map(_._2.toVector)
+      .map { case (v, actions) => evidenceActions(deltaLog, v, actions.toVector) }
       .filter(_.exists {
         case info: CommitInfo => info.txnId.exists(own.contains)
         case _                => false

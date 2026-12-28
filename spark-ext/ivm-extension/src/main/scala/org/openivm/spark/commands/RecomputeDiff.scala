@@ -2,6 +2,7 @@ package org.openivm.spark.commands
 
 import org.apache.spark.sql.{Column, DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
+import org.apache.spark.sql.catalyst.plans.logical.statsEstimation.EstimationUtils
 import org.apache.spark.sql.delta.commands.DeletionVectorUtils
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
@@ -199,6 +200,15 @@ private[commands] object RecomputeDiff {
       } ++ Seq(col(NewRows), col(OldRows)): _*)
   }
 
+  /** Of `changed`, the tuples that shrink and the copies added, as [[write]] counts the rows it removes and appends. */
+  def counts(changed: DataFrame): (Long, Long) = {
+    val shrinks = col(NewRows) < col(OldRows)
+    val copies  = when(shrinks, col(NewRows)).otherwise(col(NewRows) - col(OldRows))
+    val stats =
+      changed.agg(sum(when(shrinks, 1L).otherwise(0L)), sum(when(copies > 0, copies.cast("long")).otherwise(0L))).head()
+    (if (stats.isNullAt(0)) 0L else stats.getLong(0), if (stats.isNullAt(1)) 0L else stats.getLong(1))
+  }
+
   /** Same value, telling signed zeros apart as the grouping did. */
   private def same(field: org.apache.spark.sql.types.StructField, left: String, right: String): String = {
     val name  = quote(field.name)
@@ -222,14 +232,17 @@ private[commands] object RecomputeDiff {
     * the missing copies: all of them for such a row, the surplus for one that
     * occurs more often. Both go into one MERGE, so the view gets one commit and
     * the counts come from one pass over `changed`. Returns the shrinking tuple count
-    * and the number of rows appended.
+    * and the number of rows appended. `targetScope`, a condition over the target `v`
+    * that every stored copy of a shrinking row satisfies, lets the MERGE skip the
+    * target's other files.
     */
   def write(
       spark: SparkSession,
       location: String,
       changed: DataFrame,
       schema: StructType,
-      output: Option[MvStateLag.ProjectionTarget] = None
+      output: Option[MvStateLag.ProjectionTarget] = None,
+      targetScope: Option[String] = None
   ): (Long, Long) = {
     // Delta plans a MERGE's source again. Read from the rows a caller cached, it plans none of their inputs again,
     // each of which would list that input's files once more (#437).
@@ -258,8 +271,14 @@ private[commands] object RecomputeDiff {
     val (deleted, count)    = (total(0), total(1))
     // Each shrinking tuple is one source marker, but emits a CDC delete per old copy.
     // Charge the widest UTF-8 payload for every CDC row, including expanded inserts.
+    // Rows this can't compact are sized by their count instead: they are read from the caller's cache, whose
+    // partitions they keep (WriteSizing).
     def compact(source: DataFrame): DataFrame = {
-      if (stats.isNullAt(2) || total(2) > Long.MaxValue - count) return source
+      lazy val sized = {
+        val rowBytes = EstimationUtils.getSizePerRow(source.queryExecution.analyzed.output)
+        WriteSizing.sized(source, (BigInt(deleted) + count) * rowBytes, computed = true)
+      }
+      if (stats.isNullAt(2) || total(2) > Long.MaxValue - count) return sized
       val rows   = total(2) + count
       val conf   = spark.sessionState.conf
       val budget = math.min(conf.filesOpenCostInBytes, conf.filesMaxPartitionBytes)
@@ -268,7 +287,7 @@ private[commands] object RecomputeDiff {
             if (width.isEmpty || total(3) <= budget / rows) &&
               (deleted == 0L || usesMergeVectors(spark, location)) =>
           source.coalesce(n)
-        case _ => source
+        case _ => sized
       }
     }
     val columns = schema.fieldNames.toSeq.map(n => col(quote(n)))
@@ -288,14 +307,21 @@ private[commands] object RecomputeDiff {
             s"VALUES (${names.map("d." + _).mkString(", ")})"
         else ""
       source.createOrReplaceTempView(view)
+      val scoped      = targetScope.fold("")(scope => s"($scope) AND ")
+      val sourceBytes = (BigInt(deleted) + count) * EstimationUtils.getSizePerRow(source.queryExecution.analyzed.output)
       try
         commit {
-          spark
-            .sql(
-              s"MERGE INTO delta.${quote(location)} AS v USING ${quote(view)} AS d ON d.${quote(Delete)} AND " +
-                schema.fields.map(same(_, "v", "d")).mkString(" AND ") + " WHEN MATCHED THEN DELETE" + insert
-            )
-            .collect()
+          MvCommandHelper.withSessionConf(
+            spark,
+            WriteSizing.mergeConf(spark.read.format("delta").load(location), sourceBytes)
+          ) {
+            spark
+              .sql(
+                s"MERGE INTO delta.${quote(location)} AS v USING ${quote(view)} AS d ON d.${quote(Delete)} AND " +
+                  scoped + schema.fields.map(same(_, "v", "d")).mkString(" AND ") + " WHEN MATCHED THEN DELETE" + insert
+              )
+              .collect()
+          }
           ()
         }
       finally spark.catalog.dropTempView(view)

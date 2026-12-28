@@ -508,6 +508,7 @@ private[streaming] object StreamingDropRecovery {
       invalid(s"Cannot finish rebuild checkpoint move for ${drop.target.sqlIdentifier}")
     if (fs.exists(checkpoint) || !matches(dest))
       invalid(s"Rebuild archive changed for ${drop.target.sqlIdentifier}")
+    pruneArchives(spark, drop.target, dest)
     dest
   }
 
@@ -999,6 +1000,7 @@ private[streaming] object StreamingDropRecovery {
           path
         }
         verifyArchive(spark, drop, location)
+        pruneArchives(spark, target, location)
         location
     }
     val handoff = if (drop.reset.nonEmpty || drop.rebuildArchive.nonEmpty || drop.legacyReset.nonEmpty) {

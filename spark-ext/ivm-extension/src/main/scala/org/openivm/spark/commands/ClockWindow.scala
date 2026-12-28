@@ -45,6 +45,7 @@ import org.openivm.spark.common.{
 import java.time.Instant
 import scala.collection.mutable
 import scala.util.Try
+import scala.util.control.NonFatal
 
 /** Decides whether a view that reads the clock can be refreshed by recomputing it at one recorded instant without
   * reading the history of its inputs (CLOCK_WINDOW_RECOMPUTE).
@@ -77,6 +78,13 @@ private[commands] object ClockWindow extends PredicateHelper {
   val UnboundedInput = "CLOCK_WINDOW_LOOKUP_TOO_LARGE"
   val ProbeTooLarge  = "CLOCK_WINDOW_PROBE_TOO_LARGE"
   val Unsupported    = "CLOCK_WINDOW_UNSUPPORTED"
+
+  /** The reason a refresh that rewrote stored rows its region did not reach reports with `correctness_repair_executed`:
+    * rows a defect or a write OpenIVM did not make left wrong (#597).
+    */
+  val RepairedReason = "stored_rows_repaired"
+
+  private val Unproven = "the stored rows are not proven"
 
   /** A view's own lookup limit in its TBLPROPERTIES, which CREATE, EXPLAIN and each refresh read before the session's
     * [[FeatureGate.ClockWindowMaxLookupBytesKey]].
@@ -222,7 +230,8 @@ private[commands] object ClockWindow extends PredicateHelper {
       probes: Seq[Probe] = Nil,
       probeLimit: Long = FeatureGate.ClockWindowMaxProbeBytesDefault,
       probeLimitSetting: String = FeatureGate.ClockWindowMaxProbeBytesKey,
-      maintained: Seq[MaintainedReads.Summary] = Nil
+      maintained: Seq[MaintainedReads.Summary] = Nil,
+      delta: Either[String, ClockDelta.Shape] = scala.util.Left("not analyzed")
   ) {
     def oversized: Seq[Lookup]      = lookups.filter(_.bytes > limit)
     def oversizedProbes: Seq[Probe] = probes.filter(_.bytes > probeLimit)
@@ -1009,7 +1018,8 @@ private[commands] object ClockWindow extends PredicateHelper {
       probes.toSeq,
       keyedLimit,
       keyedSetting,
-      detection.summaries
+      detection.summaries,
+      ClockDelta.analyze(inlined, sourceOf, clockConstants(inlined, nullExtended = false))
     )
     oversizedRefusal(admission).filter(_ => refuseOversized) match {
       case Some(refused) => scala.util.Left(refused)
@@ -1071,19 +1081,68 @@ private[commands] object ClockWindow extends PredicateHelper {
 
     def changes(input: ClockedCdf.Inputs): Option[ClockedCdf.Result] = {
       requireProbesWithinLimit(input.meta.name, this)
+      var repaired = Option.empty[(Long, Long)]
       Some(
         ClockedCdf.Update(
           Reason,
-          () =>
-            write(
-              input.spark,
-              input.meta,
-              rows(input),
-              input.profile,
-              movedColumn(spark, admission.plan, DateTimeUtils.instantToMicros(input.previous), micros)
-            )
+          () => {
+            val from       = DateTimeUtils.instantToMicros(input.previous)
+            val moved      = movedColumn(spark, admission.plan, from, micros)
+            val recomputed = rows(input)
+            val area       = region(input, from, moved)
+            // A region leaves every other stored row as it was, which holds only while they are rows its CREATE loaded
+            // or a refresh of this build wrote; otherwise the whole view is compared, and the region tells the rows its
+            // changes reach from stored rows that were wrong (#597). The whole-view write compares with the table's
+            // head, so it stays exact after a region attempt that failed past its commit.
+            val written = area.filterOrElse(_ => input.rowsProven, Unproven).flatMap { bounded =>
+              try
+                if (ClockDelta.write(input.spark, input.meta, recomputed, bounded, input.profile)) scala.util.Right(())
+                else scala.util.Left("the stored rows cannot be compared exactly")
+              catch {
+                case NonFatal(failure) =>
+                  scala.util.Left(s"the region write failed (${failure.getClass.getSimpleName})")
+              }
+            }
+            written.left.foreach { reason =>
+              input.profile.appendStep("clock_window_region_skipped", s"reason=$reason", 0L)
+              val outside = area.toOption.filterNot(_ => input.rowsProven)
+              val wrong   = write(input.spark, input.meta, recomputed, input.profile, moved, outside)
+              if (!input.rowsProven) {
+                val outcome = wrong.fold("checked") {
+                  case (0L, 0L)            => "proved"
+                  case (removed, appended) => s"repaired;removed_rows=$removed;appended_rows=$appended"
+                }
+                input.profile.appendStep("stored_rows_proof", s"proof=clock_window;outcome=$outcome", 0L)
+                // A retry after a committed attempt finds nothing to rewrite; the rows that attempt repaired still count.
+                repaired = wrong.filter { case (removed, appended) => removed + appended > 0L }.orElse(repaired)
+              }
+            }
+          },
+          repaired = () => repaired
         )
       )
+    }
+
+    /** The region of the view this refresh can rewrite instead of the whole view (ClockDelta), or why it cannot. */
+    private def region(
+        input: ClockedCdf.Inputs,
+        from: Long,
+        moved: Option[String]
+    ): Either[String, ClockDelta.Region] = {
+      val zone = input.spark.sessionState.conf.sessionLocalTimeZone
+      if (!FeatureGate.clockWindowClockDeltaEnabled(input.spark)) scala.util.Left("disabled")
+      else if (moved.nonEmpty) scala.util.Left(s"every row holds the moved clock value of ${moved.get}")
+      else if (!input.regional || input.originalTables.nonEmpty || input.agedPrior.nonEmpty || input.reconcileOwners)
+        scala.util.Left("the cut is not a replay of the inputs' accepted changes")
+      else if (!recordedZone(input.meta.properties).forall(_ == zone))
+        scala.util.Left("the session time zone is not the view's")
+      else
+        admission.delta.flatMap { shape =>
+          try ClockDelta.region(input.spark, shape, from, micros, input)
+          catch {
+            case NonFatal(failure) => scala.util.Left(s"the region failed (${failure.getClass.getSimpleName})")
+          }
+        }
     }
 
     // Without the replay policy of each maintained input, the recompute reads that input whole, as without state.
@@ -1160,19 +1219,21 @@ private[commands] object ClockWindow extends PredicateHelper {
     * moved since the stored rows were computed, so while the table still holds them no row of `rows` equals a stored
     * row: one overwrite writes them, a signed refresh write whose consumers read it as change rows. Otherwise only the
     * rows that changed are written. Each attempt compares with the table's head, so a retry after a committed attempt
-    * writes nothing.
+    * writes nothing. With `region`, returns the rows that changed outside it, removed and appended (#597).
     */
   def write(
       spark: SparkSession,
       meta: MvMetadata,
       rows: DataFrame,
       profile: RefreshProfile = RefreshProfile.NoOp,
-      moved: Option[String] = None
-  ): Unit = {
+      moved: Option[String] = None,
+      region: Option[ClockDelta.Region] = None
+  ): Option[(Long, Long)] = {
     val head = DeltaTableVersion.requireLatest(spark, meta.location)
     moved.filter(_ => head == meta.lastVersion) match {
       case Some(column) =>
         profile.timeStep("clock_window_overwrite", s"moved_column=$column")(replace(spark, meta, rows))
+        None
       case None =>
         val prior = StatementClockProjection.previousRows(spark, meta.copy(lastVersion = head))
         if (RecomputeDiff.supports(prior.schema)) {
@@ -1184,11 +1245,16 @@ private[commands] object ClockWindow extends PredicateHelper {
               val count = changed.count()
               profile.appendStep("clock_window_diff", s"changed_rows=$count", (System.nanoTime() - start) / 1000000L)
             }
+            val inside = region.flatMap(area => Try(ClockDelta.counts(spark, changed, area)).toOption)
             val (removed, appended) =
               profile.timeStep("clock_window_merge")(RecomputeDiff.write(spark, meta.location, changed, prior.schema))
             profile.appendStep("clock_window_merged", s"removed_rows=$removed;appended_rows=$appended", 0L)
+            inside.map { case (removedInside, appendedInside) => (removed - removedInside, appended - appendedInside) }
           } finally changed.unpersist()
-        } else profile.timeStep("clock_window_overwrite", "unsupported_columns")(replace(spark, meta, rows))
+        } else {
+          profile.timeStep("clock_window_overwrite", "unsupported_columns")(replace(spark, meta, rows))
+          None
+        }
     }
   }
 

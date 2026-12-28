@@ -33,6 +33,7 @@ private[openivm] object OpenIvmStateBarrier {
   }
 
   private final class RootState(val path: NioPath) {
+    val stagingGeneration            = new AtomicLong()
     val lock: ReentrantReadWriteLock = new ReentrantReadWriteLock(true)
     // Durable scopes that finished, plus durable writes made outside any scope.
     val mutationGeneration: AtomicLong = new AtomicLong(0L)
@@ -194,6 +195,23 @@ private[openivm] object OpenIvmStateBarrier {
 
   private def forRoot(path: NioPath): RootState =
     roots.computeIfAbsent(path, p => new RootState(p))
+
+  private[common] def withStagingRegistration[A](spark: SparkSession)(body: => A): A = {
+    val state = forRoot(root(spark))
+    withRead(state) {
+      try body
+      finally state.stagingGeneration.incrementAndGet()
+    }
+  }
+
+  // Called under the deletion's mutation barrier. Another holder may have already written the stage
+  // without registering it. Once that writer leaves, its registration invalidates this scan even if
+  // local readers have since pruned the record that the published snapshot still needs.
+  private[common] def stagingScan(spark: SparkSession): () => Boolean = {
+    val state      = forRoot(root(spark))
+    val generation = state.stagingGeneration.get()
+    () => state.lock.getReadLockCount == state.lock.getReadHoldCount && state.stagingGeneration.get() == generation
+  }
 
   private def forDbPath(dbPath: String): RootState = {
     var path             = Paths.get(dbPath).toAbsolutePath.normalize()

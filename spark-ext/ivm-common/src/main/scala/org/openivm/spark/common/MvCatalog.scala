@@ -1510,6 +1510,10 @@ object MvCatalog {
       (registeredOverDeletedStorage(spark, backing, meta) || gone) && wraps(spark, name, backing)
     }
 
+  /** Whether the relation at `name` is still the public view OpenIVM's CREATE wrote over the view's backing table. */
+  private[spark] def wrapsBackingTable(spark: SparkSession, name: TableIdentifier): Boolean =
+    wraps(spark, name, TableIdentifier(s"${name.table}__ivm_data", name.database, name.catalog))
+
   /** Whether `name` registers a view that reads nothing but `backing`, in the view's own database, as the public view
     * OpenIVM's CREATE writes over its backing table does. Its text is parsed, not analyzed: `backing` can be gone.
     */
@@ -1625,16 +1629,9 @@ object MvCatalog {
         case _: AnalysisException if publicExists && meta.usesBackingDataTable =>
           DeltaTableVersion.registeredDeltaLogOption(spark, backing)
       }
-    Some(
-      log.exists { deltaLog =>
-        val matches = sameBackingPath(spark, meta, deltaLog)
-        // Resolving the relation above just loaded the log's latest snapshot.
-        def tableId = DeltaTableVersion.loadedSnapshot(deltaLog).metadata.id
-        if (matches && !meta.properties.get(MvMetadata.TargetDeltaTableIdKey).forall(_ == tableId))
-          throw new IllegalStateException(s"Materialized view $target has a mismatched Delta table ID")
-        matches
-      }
-    )
+    // A table replaced at the registered location still holds this view's name. Each statement then refuses or releases
+    // the view by its identity, as for a qualified name; DROP must find it to release it (#547).
+    Some(log.exists(deltaLog => sameBackingPath(spark, meta, deltaLog)))
   }
 
   private def resolveLookup(

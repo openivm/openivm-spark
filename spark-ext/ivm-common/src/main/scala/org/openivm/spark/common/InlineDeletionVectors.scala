@@ -54,17 +54,20 @@ object InlineDeletionVectors extends Logging {
     if (!inlineLimited) Long.MaxValue
     else spark.conf.getOption(LimitKey).map(_.trim.toLong).filter(_ > 0L).getOrElse(DefaultLimit)
 
-  /** At most the encoded bytes of the inline deletion vector Delta's change-feed reader writes for a file re-added as
-    * `added` after the commit removed it with the vector `removed`. Only a change from one stored vector to another is
-    * passed inline. A file's vector only grows, and a restore returns it to an earlier state, so of two of its vectors
-    * one holds the other and the inline vector marks as many rows as their cardinalities differ by. Each 65,536-row
-    * container takes two bytes a row up to 8 KB, plus its header, and Z85 encodes four bytes as five. Without row
-    * statistics every row may be in its own container.
+  /** At most the encoded bytes of the larger inline deletion vector Delta's change-feed reader writes for a file
+    * re-added as `added` after the commit removed it with the vector `removed`. Only a change from one stored vector to
+    * another is passed inline, as two vectors: the rows only the new one marks and the rows only the old one marks. A
+    * delete, update or merge only adds rows to a file's vector, so the first marks as many rows as the cardinalities
+    * differ by and the second none. A restore can swap a vector for one that marks other rows, so for a commit that
+    * `restores`, or a vector that doesn't grow, each may mark every row of its own vector. Each 65,536-row container
+    * takes two bytes a row up to 8 KB, plus its header, and Z85 encodes four bytes as five. Without row statistics
+    * every row may be in its own container.
     */
-  private[spark] def inlineBytes(removed: DeletionVectorDescriptor, added: AddFile): Long =
-    if (removed == null || added.deletionVector == null) 0L
+  private[spark] def inlineBytes(removed: DeletionVectorDescriptor, added: AddFile, restores: Boolean): Long =
+    if (removed == null || added.deletionVector == null || removed == added.deletionVector) 0L
     else {
-      val changed = math.abs(added.deletionVector.cardinality - removed.cardinality)
+      val (before, after) = (removed.cardinality, added.deletionVector.cardinality)
+      val changed         = if (!restores && after > before) after - before else math.max(before, after)
       val containers =
         added.numPhysicalRecords.fold(changed)(rows => math.min(changed, (rows + ContainerRows - 1L) / ContainerRows))
       if (changed == 0L) 0L
@@ -72,15 +75,17 @@ object InlineDeletionVectors extends Logging {
     }
 
   /** Whether Delta's change-feed reader would write an inline deletion vector over `limit` bytes for a commit without
-    * change files that removed the files at the paths of `removed`, with their deletion vectors, and added `added`.
+    * change files that removed the files at the paths of `removed`, with their deletion vectors, and added `added`. A
+    * commit that `restores` the table may swap a file's vector for one that marks other rows.
     */
   private[spark] def atRisk(
       removed: Seq[(String, DeletionVectorDescriptor)],
       added: Seq[AddFile],
-      limit: Long
+      limit: Long,
+      restores: Boolean
   ): Boolean = {
     val before = removed.toMap
-    added.exists(file => before.get(file.path).exists(inlineBytes(_, file) > limit))
+    added.exists(file => before.get(file.path).exists(inlineBytes(_, file, restores) > limit))
   }
 
   /** Whether, of the files [[atRisk]] flags under `limit`, Delta's change-feed reader would write an inline deletion
@@ -92,12 +97,13 @@ object InlineDeletionVectors extends Logging {
       log: DeltaLog,
       removed: Seq[(String, DeletionVectorDescriptor)],
       added: Seq[AddFile],
-      limit: Long
+      limit: Long,
+      restores: Boolean
   ): Boolean = {
     val before = removed.toMap
     added.exists { file =>
       before.get(file.path).exists { old =>
-        inlineBytes(old, file) > limit && InlineVectorSize.bytes(log, old, file.deletionVector) > UtfLimit
+        inlineBytes(old, file, restores) > limit && InlineVectorSize.bytes(log, old, file.deletionVector) > UtfLimit
       }
     }
   }
@@ -108,18 +114,23 @@ object InlineDeletionVectors extends Logging {
   private[spark] def comparable(schema: StructType): Boolean = SourceVersionDelta.supportsBagDiff(schema)
 
   /** Whether `check` holds for the files Delta's change-feed reader reads of a commit without change files: those it
-    * removed, with their deletion vectors, and those it added, whose paths `admit` keeps.
+    * removed, with their deletion vectors, and those it added, whose paths `admit` keeps, and whether it restores.
     */
   private def changedFiles(actions: Seq[Action], admit: String => Boolean)(
-      check: (Seq[(String, DeletionVectorDescriptor)], Seq[AddFile]) => Boolean
+      check: (Seq[(String, DeletionVectorDescriptor)], Seq[AddFile], Boolean) => Boolean
   ): Boolean =
     !actions.exists(_.isInstanceOf[AddCDCFile]) &&
       check(
         actions.collect {
           case file: RemoveFile if file.dataChange && admit(file.path) => file.path -> file.deletionVector
         },
-        actions.collect { case file: AddFile if file.dataChange && admit(file.path) => file }
+        actions.collect { case file: AddFile if file.dataChange && admit(file.path) => file },
+        actions.collectFirst { case info: CommitInfo => info.operation }.exists(isRestore)
       )
+
+  /** Whether `operation`, a commit's recorded operation name, is a `RESTORE`. */
+  private[spark] def isRestore(operation: String): Boolean =
+    operation != null && operation.trim.equalsIgnoreCase("RESTORE")
 
   /** The versions in (`startExclusive`, `endInclusive`] of `log` that Delta's change-feed reader can't read, counting
     * only the files whose paths `admit` keeps, as a stream's `excludeRegex` keeps them.
@@ -134,7 +145,7 @@ object InlineDeletionVectors extends Logging {
     if (endInclusive <= startExclusive || limit == Long.MaxValue) Vector.empty
     else
       commits(log, startExclusive, endInclusive).collect {
-        case (version, actions) if changedFiles(actions, admit)(atRisk(_, _, limit)) => version
+        case (version, actions) if changedFiles(actions, admit)(atRisk(_, _, limit, _)) => version
       }.toVector
 
   /** Whether a read replays `version` of `log`, which [[versions]] flags under `limit`, counting only the files whose
@@ -152,7 +163,7 @@ object InlineDeletionVectors extends Logging {
     DeltaConfigs.CHANGE_DATA_FEED.fromMetaData(snapshot.metadata) &&
     (comparable(snapshot.schema) ||
       commits(log, version - 1L, version).exists { case (_, actions) =>
-        changedFiles(actions, admit)(overflows(log, _, _, limit))
+        changedFiles(actions, admit)(overflows(log, _, _, limit, _))
       })
   }
 

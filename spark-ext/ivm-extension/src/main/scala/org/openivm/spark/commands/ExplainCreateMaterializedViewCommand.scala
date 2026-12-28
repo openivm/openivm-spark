@@ -55,7 +55,10 @@ case class ExplainCreateMaterializedViewCommand(
   )
 
   // Only a dry run reads the stand-ins of views that were only explained.
-  override def run(spark: SparkSession): Seq[Row] = StatementSnapshots(DryRunMvRegistry.dryRun(statement(spark)))
+  override def run(spark: SparkSession): Seq[Row] =
+    EvaluationClock.scoped(spark) {
+      LakehouseRoots.command(spark, dryRun = true)(StatementSnapshots(DryRunMvRegistry.dryRun(statement(spark))))
+    }
 
   private def statement(spark: SparkSession): Seq[Row] = {
     LakehouseRoots.bind(spark, name, "Materialized view")
@@ -190,7 +193,17 @@ case class ExplainCreateMaterializedViewCommand(
             result.sourceSchemas,
             // As CREATE records it, the ordinal's unique prefix comes from the plan it numbers: the carried load, or
             // else the definition.
-            WindowPartitionKeys.ordinalPrefix(spark, carried.fold(result.analyzed)(_.plan), tieMemo).getOrElse(Nil)
+            WindowPartitionKeys.ordinalPrefix(spark, carried.fold(result.analyzed)(_.plan), tieMemo).getOrElse(Nil),
+            groupedPlan = GroupedWindowStatePlan
+              .create(
+                spark,
+                viewName,
+                queryText,
+                result.sourceTables,
+                result.sourceSchemas,
+                OpenIvmCompilers.forSession(spark)
+              )
+              .nonEmpty
           )
       // As CREATE does, refuse a grouped join whose STRICT refresh can't key the groups it recomputes (#498).
       val untracedGroups =

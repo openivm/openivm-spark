@@ -17,7 +17,11 @@ class StreamingArchivePruneSpec extends IvmParitySpecBase("streaming-archive-pru
   private val archive = FeatureGate.StreamingCheckpointArchiveUriKey
 
   override protected def extraSparkConf: Map[String, String] =
-    Map(archive -> new File(warehouseDir, "archive").toURI.toString)
+    Map(
+      archive                                   -> new File(warehouseDir, "archive").toURI.toString,
+      "spark.hadoop.fs.file.impl"               -> classOf[StreamingDropTestFs].getName,
+      "spark.hadoop.fs.file.impl.disable.cache" -> "true"
+    )
 
   private val Records = Set(
     StreamingTableMetadata.ArchiveEventFile,
@@ -98,6 +102,46 @@ class StreamingArchivePruneSpec extends IvmParitySpecBase("streaming-archive-pru
     val live = target("sap_rb")
     fs(new Path(live.checkpointLocation, "state")).exists(new Path(live.checkpointLocation, "state")) shouldBe true
     assertMvCorrect("sap_rb", "SELECT part, COUNT(*) AS n FROM sap_rb_src WHERE id > 1 GROUP BY part")
+  }
+
+  it("retries pruning an already archived DROP after a partial payload deletion") {
+    val name = "sap_retry"
+    val old  = setUp(name)
+    assertMvCorrect(name, s"SELECT part, COUNT(*) AS n FROM ${name}_src GROUP BY part")
+    val drop = StreamingDropRecovery.resolve(spark, Seq(name)).get
+    StreamingDropTestFs.cut = Some(
+      (
+          (path: Path) =>
+            path.getName == "commits" &&
+              path.getParent.getName.startsWith(s"${StreamingTableMetadata.CheckpointDirectory}-")
+      ) -> true
+    )
+    val moved =
+      try
+        new Path(
+          StreamingTableMetadata
+            .archiveCheckpoint(
+              spark,
+              old,
+              StreamingArchiveContext("drop", "partial prune", old.identity),
+              Some(drop.binding)
+            )
+            .get
+        )
+      finally StreamingDropTestFs.cut = None
+    val partial = archived(old)
+    partial should have size 1
+    partial(moved) should contain allOf ("state", "offsets")
+    partial(moved) should not contain "commits"
+    partial(moved) should not contain StreamingTableMetadata.ArchivePrunedFile
+    StreamingDropRecovery.resolve(spark, Seq(name)).get.archived shouldBe Some(moved)
+
+    sql(s"DROP STREAMING TABLE IF EXISTS $name").head().getAs[String]("status") shouldBe "dropped"
+    spark.catalog.tableExists(name) shouldBe false
+    archived(old) shouldBe Map(moved -> Records)
+    passes(moved).head.keySet should contain allOf ("state", "offsets")
+    StreamingDropRecovery.pendingDrop(spark, old.identity) shouldBe false
+    sql(s"DROP STREAMING TABLE IF EXISTS $name").head().getAs[String]("status") shouldBe "not_found"
   }
 
   it("prunes a dropped stream's archive and archives kept whole before, and the DROP still finishes") {

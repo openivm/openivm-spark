@@ -45,8 +45,9 @@ CONSTRAINT` and `DROP CONSTRAINT`. Fabric's `OPTIMIZE_*` commits, such as the
 `OPTIMIZE_VORDER_FAST_REWRITE` its V-Order compaction and auto-compaction write,
 count as `OPTIMIZE`. Ordinary labels, the
 [read-neutral](MATERIALIZED_VIEWS.md#relation-local-delta-inputs) retention,
-checkpoint, statistics, auto-optimization, file-size and V-Order settings,
-`CHECK` constraints, which bind only the rows later writes add, and support for
+checkpoint, statistics, auto-optimization, file-size, V-Order and deletion
+vector settings, `CHECK` constraints, which bind only the rows later writes
+add, and support for
 the writer-only `allowColumnDefaults` and `checkConstraints` features are
 permitted. Each commit must preserve schema, partitioning, column
 mapping, change feed, reader features and OpenIVM bindings, even when a later
@@ -61,6 +62,14 @@ This consumes no new input and does not advance the
 evaluation clock. Only after source and target verification can a lagging
 secondary cursor catch up to an already committed input version. Older
 receipts keep their original versions and require those files.
+
+A refresh whose pending input commits change no rows, which reports
+`noop_fast_exit` or `cdf_net_zero_skip`, also advances the catalog and
+`mv_version` past such maintenance, so a view whose inputs stay quiet for
+longer than its table's `delta.logRetentionDuration` keeps every commit after
+the version it records (#593). Where it cannot prove that maintenance, or the
+cut of an input without pending commits, it keeps the recorded version rather
+than refusing.
 
 Automatic and manual `OPTIMIZE` may record a new or repeated
 `delta.targetFileSize.adaptive`, or change another read-neutral property,
@@ -247,6 +256,10 @@ For a scoped joined `GROUP_RECOMPUTE` refresh, the same seven columns report
 A lookup remap can remove one group key and add another for the same fact.
 A query that keeps a subquery predicate, which that scope can't replay row by
 row, refreshes through its compiled program instead.
+
+A `CLOCK_WINDOW_RECOMPUTE` refresh that found and rewrote stored rows outside
+the region it could rewrite reports `outcome=correctness_repair_executed` with
+`reason=stored_rows_repaired` (#597).
 
 For a [relation-local Delta input](MATERIALIZED_VIEWS.md#relation-local-delta-inputs),
 the seven columns stay unchanged. A whole-source reset has exactly

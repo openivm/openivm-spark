@@ -49,6 +49,7 @@ object DeltaInputPlan {
     * any `spark.openivm.statePath` or state-sync destination keeps the view (#484, #511).
     */
   private[spark] val PortableProperty = "_ivm_delta_input_portable_v1"
+  private val LocalRootProperty       = "_ivm_delta_input_local_root_v1"
 
   // The facets of an input's physical table that a scope hashes.
   private final case class Identity(tableId: String, read: String, whole: String, protocol: String, partitions: String)
@@ -167,7 +168,8 @@ object DeltaInputPlan {
       whole: Boolean = true,
       identities: Map[String, Identity] = Map.empty,
       recorded: Option[String] = None,
-      portable: Option[String] = None
+      portable: Option[String] = None,
+      recordedRoot: Option[String] = None
   ): Scope = {
     val binding = OpenIvmStateSync.publicationBinding(spark)
     val state   = RetainedDeltaRows.statePath(spark, owner)
@@ -217,25 +219,28 @@ object DeltaInputPlan {
     }
     // The digest with this driver's state placed as a build hashed it: not at all, with only its destination (#484's
     // views), or with its absolute state root, paths and destination (every earlier scope).
-    def placed(root: Boolean, destination: Boolean): String = {
-      val path = if (root) state else relative(binding.localRoot, state)
-      node.put("state_root", if (root) binding.localRoot else null)
+    def placed(root: Option[String], destination: Boolean): String = {
+      val path = root match {
+        case None                                      => relative(binding.localRoot, state)
+        case Some(value) if value == binding.localRoot => state
+        case Some(value) => Paths.get(value).resolve(relative(binding.localRoot, state)).toString
+      }
+      node.put("state_root", root.orNull)
       node.put("state_sync_uri", binding.destination.filter(_ => destination && !binding.guarded).orNull)
       node.put("guarded_state_sync_uri", binding.destination.filter(_ => destination && binding.guarded).orNull)
       if (kind == "mv") node.put("catalog_state_path", path)
       entries.foreach { case (entry, input) => entry.put("state_path", input.retained.map(_ => path).orNull) }
       sha256Utf8(json.writeValueAsString(node))
     }
-    val free = placed(root = false, destination = false)
+    val free = placed(None, destination = false)
     val digest =
-      if (earlierBuildForTesting) placed(root = true, destination = true)
+      if (earlierBuildForTesting) placed(Some(binding.localRoot), destination = true)
       else
         recorded
           .filter { earlier =>
             earlier != free && (portable.contains(free) ||
-              Iterator((true, true), (false, true)).exists { case (root, destination) =>
-                placed(root, destination) == earlier
-              })
+              (Iterator(None, Some(binding.localRoot)) ++ recordedRoot.iterator.map(Some(_)))
+                .exists(root => placed(root, destination = true) == earlier))
           }
           .getOrElse(free)
     val unbound = if (earlierBuildForTesting) digest else free
@@ -247,10 +252,10 @@ object DeltaInputPlan {
     if (kind == "mv") node.put("catalog_state_path", state)
     // A floor freezes when its input is captured, so it stays out of the digest that identifies the view.
     entries.foreach { case (entry, input) =>
-      entry.put("state_path", input.retained.map(_ => state).orNull)
       entry.put("table_id", input.pin.tableId)
       entry.put("skip_change_commits", input.pin.policy.skip)
       entry.put("version", input.pin.version)
+      entry.put("state_path", input.retained.map(_ => state).orNull)
       DeltaInputs.floorReport(input.retained).foreach(entry.set[ObjectNode]("retained_floor", _))
     }
     val alias = if (kind == "mv" && digest != unbound) Map(PortableProperty -> unbound) else Map.empty[String, String]
@@ -355,7 +360,8 @@ object DeltaInputPlan {
       whole,
       identities,
       recorded,
-      registered.flatMap(_.get(PortableProperty))
+      registered.flatMap(_.get(PortableProperty)),
+      registered.flatMap(_.get(LocalRootProperty))
     )
     val current = scoped(whole = false)
     // The digest is the view's identity, so one recorded over whole input schemas stays valid while they do, and so
@@ -550,9 +556,10 @@ object DeltaInputPlan {
 
   /** Return a pre-write description. Calling this method alone never authorizes execution. */
   def explain(spark: SparkSession, sql: String): String = {
-    // Catalyst captures cast and arithmetic modes from the thread's SQLConf during parsing.
+    // Catalyst captures cast and arithmetic modes from the thread's SQLConf during parsing. An inspection writes
+    // nothing, so it decides no application's home (#487).
     val inspected = SparkSessionAccess.withActiveSession(spark) {
-      inspect(spark, spark.sessionState.sqlParser.parsePlan(sql))
+      LakehouseRoots.command(spark, dryRun = true)(inspect(spark, spark.sessionState.sqlParser.parsePlan(sql)))
     }
     val result = inspected match {
       case None => json.createObjectNode().put("v", 1).put("requires_scope", false)
