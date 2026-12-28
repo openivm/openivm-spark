@@ -898,6 +898,13 @@ fields), it has these:
 A definition that doesn't compile reports `OPERATOR_NOT_INCREMENTALIZABLE`
 with reason `compile_failed` instead of failing the statement.
 
+`CREATE` distinguishes unsupported SQL from compiler helper failures. If the
+helper times out, exits unsuccessfully or leaves its output streams open,
+OpenIVM retries compilation twice, after 250 ms and 500 ms. If the failure
+persists, `CREATE` raises `OPENIVM_COMPILER_TRANSIENT` without registering
+the view or recording a full-refresh fallback. Retry the same statement under
+the original refresh policy.
+
 `EXPLAIN` writes no data, IVM state or catalog object. Set
 `spark.openivm.explain.standIns=true` so that a later `EXPLAIN` can read a
 view that was only explained. `EXPLAIN` then registers a stand-in with the
