@@ -14,10 +14,11 @@ abstract class CascadedUnreadChangesSpec(slug: String) extends IvmParitySpecBase
   )
 
   it("does not rewrite readers of unchanged columns, but preserves mixed signed multiplicities") {
-    val source    = s"cuc_${modeLabel}_source"
-    val parent    = s"cuc_${modeLabel}_parent"
-    val grouped   = s"cuc_${modeLabel}_group"
-    val projected = s"cuc_${modeLabel}_project"
+    val prefix    = s"cuc_${slug.replace('-', '_')}"
+    val source    = s"${prefix}_source"
+    val parent    = s"${prefix}_parent"
+    val grouped   = s"${prefix}_group"
+    val projected = s"${prefix}_project"
     sql(s"CREATE TABLE $source(id BIGINT, a STRING, b BIGINT, stamp INT) USING DELTA")
     sql(s"INSERT INTO $source SELECT id, IF(id % 3 = 0, NULL, CAST(id % 5 AS STRING)), id, 1 FROM range(100)")
     val policy = "REFRESH POLICY INCREMENTAL STRICT"
@@ -68,3 +69,8 @@ class CascadedUnreadChangesCdfSpec extends CascadedUnreadChangesSpec("cascade-un
 class CascadedUnreadChangesInterceptSpec
     extends CascadedUnreadChangesSpec("cascade-unread-intercept")
     with InterceptMode
+
+class CascadedUnreadTerminalCdfSpec extends CascadedUnreadChangesSpec("cascade-unread-terminal") with CdfMode {
+  override protected def extraSparkConf: Map[String, String] =
+    super.extraSparkConf + ("spark.sql.shuffle.partitions" -> "500")
+}
