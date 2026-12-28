@@ -10,9 +10,9 @@ class WrappedStoredRowsCdfSpec extends IvmParitySpecBase("wrapped-stored-rows") 
 
   for (shape <- Seq("cte", "window", "lookup", "subscription")) {
     it(s"accepts only summation roundoff in a $shape and rejects a wrong untouched group") {
-      val src  = s"wsr_${shape}_src"
-      val view = s"wsr_${shape}_mv"
-      val dim  = s"wsr_${shape}_dim"
+      val src          = s"wsr_${shape}_src"
+      val view         = s"wsr_${shape}_mv"
+      val dim          = s"wsr_${shape}_dim"
       val subscription = "WITH ('changeFeedMode'='cdf', 'skipChangeCommits'='false')"
       sql(s"CREATE TABLE $src (region STRING, day INT, v DOUBLE) USING DELTA")
       sql(s"INSERT INTO $src VALUES ('a',1,1D),('a',1,2D),('a',1,3D)")
