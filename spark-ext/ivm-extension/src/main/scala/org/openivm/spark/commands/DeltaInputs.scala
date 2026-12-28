@@ -1948,25 +1948,39 @@ private[commands] object DeltaInputs extends Logging {
       if (old.source.version == source.version) None
       else
         Some(
-          DeltaSourceChanges.plan(
-            log,
-            old.source.tableId,
-            old.source.version,
-            source.version,
-            old.rule.policy.mode,
-            skip = true,
-            managed = false,
-            old.rule.read,
-            verify = false
+          Try(
+            DeltaSourceChanges.plan(
+              log,
+              old.source.tableId,
+              old.source.version,
+              source.version,
+              old.rule.policy.mode,
+              skip = true,
+              managed = false,
+              old.rule.read,
+              verify = false
+            )
           )
         )
-    val (readable, unread) = gap.map(_.readableSkipped) match {
-      case Some((plan, skipped)) => Some(plan) -> skipped
-      case None                  => None       -> Vector.empty[Long]
+    val (readable, unread, unreadCount, acceptedCommits) = gap match {
+      case Some(Success(plan)) =>
+        val (readable, skipped) = plan.readableSkipped
+        val accepted            = plan.accepted.map { case (from, to) => to - from + 1L }.sum
+        (Some(readable), skipped, skipped.size.toLong, accepted)
+      case Some(Failure(failure)) if lossy && CdfChangeAvailability.isChangeDataUnavailable(failure) =>
+        // An explicit resume may accept an unread interval; retain only the prior accepted rows and mark it unread.
+        val unreadCount = source.version - old.source.version
+        val versions = Iterator
+          .iterate(old.source.version + 1L)(_ + 1L)
+          .take(math.min(unreadCount, 100L).toInt)
+          .toVector
+        (None: Option[DeltaSourceChanges.Plan], versions, unreadCount, 0L)
+      case Some(Failure(failure)) => throw failure
+      case None                   => (None: Option[DeltaSourceChanges.Plan], Vector.empty[Long], 0L, 0L)
     }
     val kept = json.createObjectNode().put("from_version", old.source.version)
-    kept.put("accepted_commits", gap.fold(0L)(_.accepted.map { case (from, to) => to - from + 1L }.sum))
-    kept.put("unread_skipped_commits", unread.size)
+    kept.put("accepted_commits", acceptedCommits)
+    kept.put("unread_skipped_commits", unreadCount)
     val unreadVersions = kept.putArray("unread_skipped_versions")
     unread.take(100).foreach(v => unreadVersions.add(v))
     def carried(base: Point, accepted: String): Either[String, Recut] = {
