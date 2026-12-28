@@ -440,6 +440,40 @@ abstract class AntiJoinStrictScenarios extends SemiAntiStrictScenarios("anti-joi
     }
   }
 
+  itCdf("maintains a non-key NULL test over a deduplicated lookup by refreshing affected rows") {
+    val (a, b) = inputs(
+      "sas_marker",
+      "('a', 10, 'one'), ('b', 20, 'two'), ('c', 30, 'three'), ('d', 40, 'four'), ('e', NULL, 'null')",
+      "('r', 99, 1), ('null', NULL, 2)"
+    )
+    val query =
+      s"SELECT x.k, x.v FROM $a x LEFT JOIN " +
+        s"(SELECT DISTINCT k2 AS lookup_key, 1 AS matched FROM $b) d ON x.k2 = d.lookup_key " +
+        "WHERE d.matched IS NULL"
+    maintained(
+      (a, b),
+      Seq("sas_marker_view" -> query),
+      Seq(
+        "UPDATE sas_marker_b SET k2 = 40 WHERE k = 'r'",
+        "UPDATE sas_marker_b SET k2 = 99 WHERE k = 'r'",
+        "INSERT INTO sas_marker_b VALUES ('s', 20, 1), ('t', 20, 2)",
+        "DELETE FROM sas_marker_b WHERE k = 's'",
+        "DELETE FROM sas_marker_b WHERE k = 't'",
+        "DELETE FROM sas_marker_b WHERE k = 'r'"
+      )
+    )
+  }
+
+  itIntercept("keeps refusing a non-key NULL test without proven affected-key maintenance") {
+    val (a, b) = inputs("sas_marker_intercept", "('a', 10, 'one')", "('r', 99, 1)")
+    val query =
+      s"SELECT x.k, x.v FROM $a x LEFT JOIN " +
+        s"(SELECT DISTINCT k2 AS lookup_key, 1 AS matched FROM $b) d ON x.k2 = d.lookup_key " +
+        "WHERE d.matched IS NULL"
+    val error = intercept[AnalysisException](create("sas_marker_intercept_view", query))
+    error.getMessage should include("tests a column that the LEFT JOIN")
+  }
+
   it("maintains DISTINCT and GROUP BY over two anti-joins by recomputing each group a change reaches") {
     val (a, b) = inputs(
       "sas_two",
