@@ -35,7 +35,7 @@ import java.security.MessageDigest
 import java.util.IdentityHashMap
 import java.util.Locale
 import java.util.regex.Pattern
-import org.openivm.spark.common.{MvCatalog, SourceColumns}
+import org.openivm.spark.common.{FeatureGate, MvCatalog, SourceColumns}
 import org.openivm.spark.parser.SparkParserCompat
 
 import scala.collection.mutable
@@ -226,7 +226,11 @@ final case class StreamingTableDefinition(
     inputScopeDigest: Option[String] = None,
     readSignature: Option[String] = None,
     sourceReads: Map[Int, Set[String]] = Map.empty,
-    inputReadScopeDigest: Option[String] = None
+    inputReadScopeDigest: Option[String] = None,
+    // Beside an input scope digest an earlier build bound to where its driver kept state, the location-free digest of
+    // that scope, and likewise for the read scope (#511).
+    inputScopePortableDigest: Option[String] = None,
+    inputReadScopePortableDigest: Option[String] = None
 ) {
 
   def hasSameSemantics(other: StreamingTableDefinition): Boolean = fingerprint == other.fingerprint
@@ -1501,5 +1505,39 @@ private[streaming] object StreamingTableErrors {
     throw new org.apache.spark.sql.AnalysisException(
       "_LEGACY_ERROR_TEMP_2273",
       Map("message" -> s"Streaming table: $message")
+    )
+
+  /** A stream whose recorded input scope differs from the one this driver computes (#511). */
+  val SubscriptionChanged: String = "STREAMING_TABLE_SUBSCRIPTION_CHANGE_REFUSED"
+
+  /** A stream whose retained lookup rows only an earlier driver held (#511). */
+  val StateLost: String = "STREAMING_TABLE_STATE_LOST"
+
+  def refused(condition: String, message: String): Nothing =
+    throw new org.apache.spark.sql.AnalysisException(
+      "_LEGACY_ERROR_TEMP_2273",
+      Map("message" -> s"$condition: $message")
+    )
+
+  /** The refusal of a stream whose recorded Delta input scope no longer matches the one this driver computes for it. */
+  def subscriptionChanged(target: String): Nothing =
+    refused(
+      SubscriptionChanged,
+      s"The Delta input scope of streaming table $target no longer matches the one its checkpoint recorded: an " +
+        "input's table, schema, protocol, partitioning or ownership, its retained columns, or its checkpoint " +
+        s"changed. Nothing was changed. DROP STREAMING TABLE $target and CREATE it again to subscribe to its inputs " +
+        "again; that replays its sources. If an OpenIVM build before this one created it, its scope also names where " +
+        s"that driver kept its state, its ${FeatureGate.StatePathKey} and state-sync destination: when only those " +
+        "changed, run its CREATE once from a driver with them instead, after which a driver with any of them resumes it."
+    )
+
+  /** The refusal of a stream whose retained lookup rows this driver's state lacks: only an earlier driver kept them. */
+  def stateLost(target: String, lookup: String): Nothing =
+    refused(
+      StateLost,
+      s"The rows streaming table $target retains of its static Delta lookup $lookup are not in this driver's " +
+        "OpenIVM state: an earlier driver kept them, and this application restored none. Nothing was changed. Set " +
+        s"${FeatureGate.StateSyncUriKey} so that drivers share that state, and resume the stream from the driver " +
+        s"that kept it; or DROP STREAMING TABLE $target and CREATE it again, which replays its sources."
     )
 }

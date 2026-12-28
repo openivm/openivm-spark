@@ -97,6 +97,18 @@ to keep, even when restoring a backup taken before the checkpoint changed.
 Vacuuming already retained files cannot bring back a skipped update. Retain
 the RocksDB state, the checkpoint and any not-yet-consumed Delta history.
 
+The checkpoint pins that scope wherever the driver keeps its OpenIVM state, so
+a driver with another `spark.openivm.statePath` or state-sync destination
+resumes the stream from the state it restored. A stream an earlier build
+created pinned where its driver kept that state: the first driver to resume it
+from there records the scope's location-free digest in the checkpoint, after
+which any driver resumes it. Until then, another driver refuses its CREATE with
+`STREAMING_TABLE_SUBSCRIPTION_CHANGE_REFUSED` and changes nothing. Without
+`spark.openivm.stateSync.uri`, the retained rows live only on the driver that
+kept them, so another driver refuses with `STREAMING_TABLE_STATE_LOST`: set the
+URI and resume the stream from the driver that kept them, or drop and create
+the stream again, which replays its sources.
+
 [Read-neutral table properties](MATERIALIZED_VIEWS.md#relation-local-delta-inputs),
 such as `delta.deletedFileRetentionDuration`, `delta.autoOptimize.optimizeWrite`,
 `delta.targetFileSize` and Fabric's `delta.targetFileSize.adaptive`, do not stop
@@ -330,7 +342,11 @@ order under one shared deadline, rather than acquiring new descendant guards
 after potentially slow manifest reconciliation. The cascade is revalidated
 under those guards before any writer is stopped; if it changed during admission,
 CREATE fails without authorizing cleanup and must be resubmitted.
-One admission deadline covers every guard in the command. A separate stop
+One admission deadline covers every guard in the command. A stream takes the
+guard of each managed upstream it reads shared, so streams that read the same
+upstream admit each other while each waits for its own state-sync publication;
+the upstream's own CREATE, rebuild or DROP still takes it exclusively.
+A separate stop
 deadline begins with the first native cancellation and covers every writer in a
 cascade:
 
@@ -413,6 +429,19 @@ Its `_openivm-archive-event.json` records the lifecycle action, operation ID,
 root target, old target identity, and—when a semantic change caused a rebuild—a
 redacted field-level definition diff. OpenIVM fails closed before deleting a
 checkpoint when the archive setting is absent or the move cannot complete.
+
+Once the move is verified, OpenIVM deletes Spark's checkpoint data from the
+archive: its offsets, commits, state store and metadata. It keeps only its own
+records, which later operations read: the archive event, the `_openivm`
+definition and a DROP's retirement proof. No operation starts or resumes a
+writer from an archived checkpoint, so a rebuild of a stateful stream no longer
+keeps a full copy of its state store. Each pass records the entries it deleted,
+with their file counts and bytes, in the archive's
+`_openivm-archive-pruned-v1.json`. Archives that an earlier build kept whole are
+pruned at the table's next DROP or rebuild. The live checkpoint is never
+touched, and a pass that fails leaves what remains for the next one.
+An interrupted DROP retries pruning after verifying its existing archive,
+before retiring the DROP receipt; it does not need another checkpoint move.
 Before stopping writers, it checks the normalized archive root against the
 root table and every streaming and materialized target in the cascade. Keep
 the archive and managed data directories disjoint and on the same filesystem
@@ -635,8 +664,9 @@ The checkpoint is bound to the persisted semantic definition. A changed query,
 source identity, source semantic option, watermark, output mode, partitioning,
 or target property fails without stopping or mutating the existing table by
 default. Explicit `OPTIONS ('onQueryChange' = 'rebuild')` opts into destructive
-replacement of the extension-owned target. The previous checkpoint remains in
-the archive for diagnosis and audit.
+replacement of the extension-owned target. The previous checkpoint's OpenIVM
+records remain in the archive for diagnosis and audit; its Spark data is
+deleted once the move is verified.
 
 Operational source options are not part of the semantic definition: the rate
 limits `maxFilesPerTrigger` / `maxBytesPerTrigger` and, **without an explicit
