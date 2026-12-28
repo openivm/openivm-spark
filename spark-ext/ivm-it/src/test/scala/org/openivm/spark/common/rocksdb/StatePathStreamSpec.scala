@@ -2,7 +2,9 @@ package org.openivm.spark.common.rocksdb
 
 import java.io.File
 
+import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.delta.DeltaLog
+import org.openivm.spark.commands.DeltaInputPlan
 import org.openivm.spark.common.FeatureGate
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 import org.openivm.spark.streaming.{StreamingTableManifest, StreamingTableMetadata}
@@ -83,4 +85,45 @@ class StatePathStreamSpec extends IvmParitySpecBase("state-path-stream") with Cd
     nextRun(Some("_openivm_a"))
     issue("spst_a")
     rows("spst_a") shouldBe Set(1 -> "a", 2 -> "b", 3 -> "l3")
+    manifest("spst_a").inputScopeDigest shouldBe scope
+  }
+
+  it("resumes a stream an earlier build created, once an application where it was created records its scope") {
+    nextRun(None)
+    sources("spst_b")
+    DeltaInputPlan.earlierBuildForTesting = true
+    try issue("spst_b")
+    finally DeltaInputPlan.earlierBuildForTesting = false
+    val created = manifest("spst_b")
+    arrive("spst_b", 3)
+    // Elsewhere, nothing proves the scope the earlier build bound to its own place: the CREATE refuses and names why.
+    nextRun(Some("_openivm_b1"))
+    val refused = intercept[AnalysisException](issue("spst_b")).getMessage
+    refused should include("STREAMING_TABLE_SUBSCRIPTION_CHANGE_REFUSED")
+    refused should include(FeatureGate.StatePathKey)
+    manifest("spst_b") shouldBe created
+    rows("spst_b") shouldBe Set(1 -> "a", 2 -> "b")
+    // Where it was created, the CREATE proves that scope, resumes the stream and records the scope's equivalent.
+    nextRun(None)
+    issue("spst_b")
+    manifest("spst_b").inputScopeDigest shouldBe created.inputScopeDigest
+    manifest("spst_b").inputScopePortableDigest should not be empty
+    arrive("spst_b", 4)
+    nextRun(Some("_openivm_b2"))
+    issue("spst_b")
+    rows("spst_b") shouldBe Set(1 -> "a", 2 -> "b", 3 -> "l3", 4 -> "l4")
+    manifest("spst_b").inputScopeDigest shouldBe created.inputScopeDigest
+  }
+
+  it("refuses a stream whose retained lookup rows only an earlier application without state sync kept") {
+    nextRun(None, synced = false)
+    sources("spst_c")
+    issue("spst_c")
+    val created = manifest("spst_c")
+    arrive("spst_c", 3)
+    nextRun(Some("_openivm_c"), synced = false)
+    intercept[AnalysisException](issue("spst_c")).getMessage should include("STREAMING_TABLE_STATE_LOST")
+    manifest("spst_c") shouldBe created
+    rows("spst_c") shouldBe Set(1 -> "a", 2 -> "b")
+  }
 }

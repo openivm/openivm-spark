@@ -125,7 +125,8 @@ object DeltaInputPlan {
       private[DeltaInputPlan] val reads: Option[(Boolean, Boolean)],
       val digest: String,
       binding: OpenIvmStateSync.PublicationBinding,
-      private[commands] val replaced: Map[String, String] = Map.empty
+      private[commands] val replaced: Map[String, String],
+      val portable: String
   ) {
     def verifyRoots(spark: SparkSession): Unit =
       require(OpenIvmStateSync.publicationBinding(spark) == binding, "Delta input state ownership changed")
@@ -152,7 +153,9 @@ object DeltaInputPlan {
       inputs: Seq[Source],
       reads: Option[(Boolean, Boolean)] = None,
       whole: Boolean = true,
-      identities: Map[String, Identity] = Map.empty
+      identities: Map[String, Identity] = Map.empty,
+      recorded: Option[String] = None,
+      portable: Option[String] = None
   ): Scope = {
     val binding = OpenIvmStateSync.publicationBinding(spark)
     val node    = json.createObjectNode()
@@ -200,7 +203,29 @@ object DeltaInputPlan {
       input.retained.foreach(_.columns.foreach(columns.add(_)))
       entry -> input
     }
-    val digest = sha256Utf8(json.writeValueAsString(node))
+    def hash(): String = sha256Utf8(json.writeValueAsString(node))
+    val legacy         = hash()
+    val unbound =
+      if (kind != "streaming_table" || earlierBuildForTesting) legacy
+      else {
+        val root = java.nio.file.Paths.get(binding.localRoot)
+        val path = java.nio.file.Paths.get(state)
+        require(path.startsWith(root), "Streaming lookup state is outside the approved state root")
+        node.putNull("state_root")
+        node.putNull("state_sync_uri")
+        node.putNull("guarded_state_sync_uri")
+        entries.foreach { case (entry, input) =>
+          entry.put("state_path", input.retained.map(_ => root.relativize(path).toString).orNull)
+        }
+        val result = hash()
+        node.put("state_root", binding.localRoot)
+        node.put("state_sync_uri", binding.destination.filter(_ => !binding.guarded).orNull)
+        node.put("guarded_state_sync_uri", binding.destination.filter(_ => binding.guarded).orNull)
+        entries.foreach { case (entry, input) => entry.put("state_path", input.retained.map(_ => state).orNull) }
+        result
+      }
+    // A legacy digest still keys the retained segments. Keep it only after proving the same subscription.
+    val digest = recorded.filter(old => portable.fold(old == legacy)(_ == unbound)).getOrElse(unbound)
     node.put("scope_sha256", digest)
     // A floor freezes when its input is captured, so it stays out of the digest that identifies the view.
     entries.foreach { case (entry, input) =>
@@ -209,8 +234,10 @@ object DeltaInputPlan {
       entry.put("version", input.pin.version)
       DeltaInputs.floorReport(input.retained).foreach(entry.set[ObjectNode]("retained_floor", _))
     }
-    new Scope(node, entries.map(_._2.pin), targetId, reads, digest, binding, Identity.encode(identities))
+    new Scope(node, entries.map(_._2.pin), targetId, reads, digest, binding, Identity.encode(identities), unbound)
   }
+
+  @volatile private[spark] var earlierBuildForTesting: Boolean = false
 
   private[spark] def streaming(
       spark: SparkSession,
@@ -219,7 +246,9 @@ object DeltaInputPlan {
       definition: String,
       inputs: Seq[Source],
       targetId: Option[String],
-      whole: Boolean = true
+      whole: Boolean = true,
+      recorded: Option[String] = None,
+      portable: Option[String] = None
   ): Scope = scope(
     spark,
     "streaming_table",
@@ -229,7 +258,9 @@ object DeltaInputPlan {
     targetId,
     definition,
     inputs,
-    whole = whole
+    whole = whole,
+    recorded = recorded,
+    portable = portable
   )
 
   private[commands] def batch(

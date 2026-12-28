@@ -22,7 +22,7 @@ class StreamingArchivePruneSpec extends IvmParitySpecBase("streaming-archive-pru
   private val Records = Set(
     StreamingTableMetadata.ArchiveEventFile,
     "_openivm",
-    "_openivm-archive-pruned-v1.json"
+    StreamingTableMetadata.ArchivePrunedFile
   )
 
   private def target(name: String) =
@@ -62,7 +62,7 @@ class StreamingArchivePruneSpec extends IvmParitySpecBase("streaming-archive-pru
 
   // The entries each pass of an archive's record deleted, apart from checksum files, with their bytes.
   private def passes(dir: Path): Seq[Map[String, Long]] = {
-    val record = new File(new URI(new Path(dir, "_openivm-archive-pruned-v1.json").toUri.toString))
+    val record = new File(new URI(new Path(dir, StreamingTableMetadata.ArchivePrunedFile).toUri.toString))
     new ObjectMapper().readTree(record).get("passes").elements().asScala.toSeq.map { pass =>
       pass
         .get("removed")

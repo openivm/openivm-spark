@@ -244,6 +244,17 @@ the exact cuts of its RocksDB-catalog readers.
 A per-source watermark can reject old rows.  A per-MV `consumed` marker can
 reject already-applied rows.  The remaining rows are sorted by transaction time.
 
+### Native memory
+
+Every store a process opens reads through one RocksDB block cache, `OpenIvmRocksDBMemory`
+(#530). It holds the data, index and filter blocks of every column family of every store,
+and the stores' write buffers count against it through one write buffer manager of half
+its size. `spark.openivm.rocksdb.blockCache.size` sizes it (default `128m`), read once
+when the process opens its first store.  Files carry whole-key bloom filters, so a point
+read skips each file that cannot hold its key; a retained chain's blocks are read without
+filling the cache.  RocksDB ignores a file's filter block when it opens a store without
+these options, so state written before or after the change opens either way.
+
 ______________________________________________________________________
 
 ## 7.5 `MvMetadata` and well-known properties

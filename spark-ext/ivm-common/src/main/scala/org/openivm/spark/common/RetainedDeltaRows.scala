@@ -458,6 +458,9 @@ private[spark] object RetainedDeltaRows {
     ()
   }
 
+  def holds(spark: SparkSession, view: String, head: Head): Boolean =
+    new java.io.File(statePath(spark, view)).isDirectory && open(spark, view).get(Family, key(head.id, -1)).nonEmpty
+
   private def verifiedParent(db: OpenIvmRocksDB, head: Head, identity: String)(
       visit: (String, Array[Byte], Array[Byte]) => Unit
   ): Option[Head] = {
@@ -496,7 +499,8 @@ private[spark] object RetainedDeltaRows {
             () =>
               OpenIvmStateBarrier.withInputBlock(path) {
                 val block =
-                  db.get(payload, blockKey).getOrElse(throw new IllegalStateException("Missing accepted input block"))
+                  db.getUncached(payload, blockKey)
+                    .getOrElse(throw new IllegalStateException("Missing accepted input block"))
                 require(
                   MessageDigest.isEqual(MessageDigest.getInstance("SHA-256").digest(block), checksum),
                   "Accepted input block digest mismatch"

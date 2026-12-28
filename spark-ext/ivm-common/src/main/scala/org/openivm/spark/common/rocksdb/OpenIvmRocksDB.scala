@@ -5,10 +5,10 @@ import org.rocksdb.{
   Checkpoint,
   ColumnFamilyDescriptor,
   ColumnFamilyHandle,
-  ColumnFamilyOptions,
   DBOptions,
   FlushOptions,
   Options,
+  ReadOptions,
   RocksDB,
   RocksDBException,
   WriteBatch,
@@ -231,7 +231,7 @@ object OpenIvmRocksDB {
       inspect: (RocksDB, Map[String, ColumnFamilyHandle]) => A
   ): A = {
     val options       = new Options()
-    val familyOptions = new ColumnFamilyOptions()
+    val familyOptions = OpenIvmRocksDBMemory.shared.familyOptions()
     val handles       = new java.util.ArrayList[ColumnFamilyHandle]()
     var db: RocksDB   = null
     try {
@@ -432,7 +432,7 @@ object OpenIvmRocksDB {
     val committed     = committedTransactions(dir.resolve("openivm-manifests"))
     val listOptions   = new Options()
     val options       = new DBOptions().setMaxOpenFiles(SnapshotMaxOpenFiles)
-    val familyOptions = new ColumnFamilyOptions()
+    val familyOptions = OpenIvmRocksDBMemory.shared.familyOptions()
     val handles       = new java.util.ArrayList[ColumnFamilyHandle]()
     var db: RocksDB   = null
     try {
@@ -530,12 +530,14 @@ object OpenIvmRocksDB {
   *
   * @param lockWait how long an open waits for another process to release the store's RocksDB lock before it
   *                 fails with [[OpenIvmStateLockedException]]; bounded by the configured lock timeout
+  * @param memory   the block cache and write buffer manager the store shares, by default the process's (#530)
   */
 final class OpenIvmRocksDB(
     dbPath: String,
     val conf: OpenIvmRocksDBConf,
     columnFamilies: Seq[String],
-    lockWait: Long = OpenIvmRocksDB.DefaultLockWaitMs
+    lockWait: Long = OpenIvmRocksDB.DefaultLockWaitMs,
+    memory: OpenIvmRocksDBMemory = OpenIvmRocksDBMemory.shared
 ) {
   import OpenIvmRocksDB._
 
@@ -1280,18 +1282,20 @@ final class OpenIvmRocksDB(
 
     val allColumnFamilies = (listExistingColumnFamilies() ++ declaredColumnFamilies).distinct
     val descriptors = allColumnFamilies.map { name =>
-      new ColumnFamilyDescriptor(RocksDBCodec.utf8(name), new ColumnFamilyOptions())
+      new ColumnFamilyDescriptor(RocksDBCodec.utf8(name), memory.familyOptions())
     }
     val handles = new java.util.ArrayList[ColumnFamilyHandle]()
     // RocksDB reserves 1.1 times the 64 MiB write buffer for each WAL and 4 MiB for each MANIFEST it writes, and an
     // open store keeps both, about 74 MiB for a few KiB of state. Writing without the reservation changes no byte and
-    // no sync. Each open also starts a new info log, of which RocksDB keeps 1,000 by default.
+    // no sync. Each open also starts a new info log, of which RocksDB keeps 1,000 by default. The write buffers count
+    // against the block cache every store shares.
     val options = new DBOptions()
       .setCreateIfMissing(true)
       .setCreateMissingColumnFamilies(true)
       .setAtomicFlush(true)
       .setAllowFAllocate(false)
       .setKeepLogFileNum(InfoLogFiles)
+      .setWriteBufferManager(memory.writeBuffers)
     var openedDb: RocksDB = null
     try {
       openedDb = openNative(options, descriptors, handles)
@@ -1561,7 +1565,7 @@ final class OpenIvmRocksDB(
   private[common] def ensureColumnFamilyInBatch(name: String): Unit = {
     require(activeBatchStats.get() != null, "Column family creation requires a write batch")
     if (!columnFamilyHandles.contains(name)) {
-      val options = new ColumnFamilyOptions()
+      val options = memory.familyOptions()
       try {
         val handle = dbHandle.createColumnFamily(new ColumnFamilyDescriptor(RocksDBCodec.utf8(name), options))
         columnFamilyHandles += name -> handle
@@ -1729,6 +1733,24 @@ final class OpenIvmRocksDB(
     value.foreach(bytes => OpenIvmMetrics.recordColumnFamilyRead(columnFamily, key.length.toLong + bytes.length.toLong))
     value
   }
+
+  /** [[get]] without adding the value's blocks to the block cache every store shares: for a large value read once,
+    * such as a block of a retained chain, which would otherwise evict what the other stores read again.
+    */
+  def getUncached(columnFamily: String, key: Array[Byte]): Option[Array[Byte]] = withNativeHandle("get") {
+    val options = new ReadOptions().setFillCache(false)
+    try {
+      val value = Option(dbHandle.get(cf(columnFamily), options, key))
+      value.foreach(bytes =>
+        OpenIvmMetrics.recordColumnFamilyRead(columnFamily, key.length.toLong + bytes.length.toLong)
+      )
+      value
+    } finally options.close()
+  }
+
+  /** An integer RocksDB property of one column family, such as `rocksdb.block-cache-capacity`. */
+  private[rocksdb] def propertyForTesting(columnFamily: String, name: String): Long =
+    withNativeHandle("property")(dbHandle.getLongProperty(cf(columnFamily), name))
 
   /** Fetch several keys from one column family under one native-handle scope.
     * The result preserves input order and represents missing keys as `None`.
