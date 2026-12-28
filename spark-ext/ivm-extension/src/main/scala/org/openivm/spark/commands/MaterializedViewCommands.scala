@@ -19188,6 +19188,8 @@ case class RefreshMaterializedViewCommand(
       targetLocation: String,
       operation: String
   ): Map[String, String] = {
+    val key = s"spark.databricks.delta.$operation.deletionVectors.persistent"
+    if (spark.sessionState.conf.getAllConfs.contains(key)) return Map.empty
     val smallTarget =
       try {
         val snapshot = DeltaLog.forTable(spark, new Path(targetLocation)).unsafeVolatileSnapshot
@@ -19195,7 +19197,7 @@ case class RefreshMaterializedViewCommand(
         snapshot.version >= 0 &&
         snapshot.checksumOpt.fold(snapshot.sizeInBytes)(_.tableSizeBytes) <= CopyOnWriteMaxBytes
       } catch { case NonFatal(_) => false }
-    if (smallTarget) Map(s"spark.databricks.delta.$operation.deletionVectors.persistent" -> "false")
+    if (smallTarget) Map(key -> "false")
     else Map.empty
   }
 
