@@ -792,8 +792,7 @@ private[commands] object DeltaInputs extends Logging {
         location: String,
         change: Option[DeltaSourceChanges.Plan],
         window: Option[Expression],
-        micros: Long,
-        start: Long
+        micros: Long
     ): Point = {
       val reset = change.flatMap(_.overwrites.lastOption).map(_.version)
       // A reset restarts the accepted rows at its snapshot, so the earlier difference no longer applies.
@@ -825,10 +824,7 @@ private[commands] object DeltaInputs extends Logging {
         if (count == 0L) None
         else if (files.isEmpty && prior.exists(_.rows == count)) prior
         else {
-          // Name the generation by what decides its rows, so a retried refresh replaces its failed attempt's.
-          val seed = s"$view\n${restarted.identity}\n${prior.fold("")(_.key)}\n$start\n${source.version}\n$micros"
-          val id   = java.util.UUID.nameUUIDFromBytes(seed.getBytes(java.nio.charset.StandardCharsets.UTF_8))
-          Some(SkippedCompensation.write(spark, location, id, rows))
+          Some(SkippedCompensation.write(spark, location, rows))
         }
       restarted.copy(compensation = next, pruned = window.map(_ => math.max(micros, pruned.getOrElse(micros))))
     }
@@ -1135,6 +1131,13 @@ private[commands] object DeltaInputs extends Logging {
     // Preview cuts could persist raw text that standard CDF negatives cannot retract.
     require(!state.has("cdf_text_decoder"), "Incompatible Delta CDF text decoder; recreate the materialized view")
     state
+  }
+
+  def compensationCleanup(spark: SparkSession, meta: MvMetadata): Option[() => Unit] = {
+    val entries = readCut(meta.properties(Property)).get("sources").elements().asScala.toVector
+    if (entries.exists(_.path("accepted_source").asText() == "snapshot"))
+      SkippedCompensation.prepareCleanup(spark, meta.location, entries.flatMap(SkippedCompensation.recorded).toSet)
+    else None
   }
 
   def exactCdf(meta: MvMetadata): Boolean = {
@@ -1977,8 +1980,6 @@ private[commands] object DeltaInputs extends Logging {
       check(proposed)
     }
     RetainedDeltaRows.reclaim(spark, view, points.flatMap(_.head.map(_.id)).toSet)
-    if (points.exists(_.snapshot))
-      SkippedCompensation.reclaim(spark, meta.location, points.flatMap(_.compensation).toSet)
     lazy val windows = program.plan match {
       case recompute: ClockWindow.Recompute => recompute.admission.windows
       case _                                => Map.empty[String, Expression]
@@ -1996,8 +1997,7 @@ private[commands] object DeltaInputs extends Logging {
               meta.location,
               change,
               windows.get(s.name),
-              clock - RetainedFloor.MarginMicros,
-              versions(s.name)
+              clock - RetainedFloor.MarginMicros
             )
           catch {
             // A skipped commit's removed files must outlive the refresh that reads them, as appended files must.

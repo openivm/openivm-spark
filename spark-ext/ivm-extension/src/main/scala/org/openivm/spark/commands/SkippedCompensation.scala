@@ -109,12 +109,9 @@ private[commands] object SkippedCompensation {
     }
   }
 
-  /** Writes `rows` as the generation `id` of the view at `location`, replacing what a failed attempt left there. */
-  def write(spark: SparkSession, location: String, id: UUID, rows: DataFrame): Generation = {
-    val path = new Path(root(spark, location), id.toString)
-    val fs   = path.getFileSystem(spark.sessionState.newHadoopConf())
-    if (fs.exists(path)) fs.delete(path, true)
-    DeltaLog.invalidateCache(spark, path)
+  /** Never reuse a path: an earlier publication's deferred cleanup may still own it. */
+  def write(spark: SparkSession, location: String, rows: DataFrame): Generation = {
+    val path = new Path(root(spark, location), UUID.randomUUID().toString)
     rows.write.format("delta").save(path.toString)
     val snapshot = DeltaLog.forTable(spark, path).update()
     require(snapshot.version == 0L, s"Skipped-change compensation at $path has more than one version")
@@ -130,17 +127,24 @@ private[commands] object SkippedCompensation {
       ()
     } catch { case NonFatal(_) => () }
 
-  /** Removes each generation of the view at `location` that its recorded cut does not name in `keep`: those of earlier
-    * cuts, and those of refreshes that failed before recording theirs. The view's mutation lock keeps out any reader.
+  /** List under the view lock, but delete only after publication. A retry's local cut can be ahead of
+    * the published one, and listing in an asynchronous callback could sweep a later refresh's writes.
     */
-  def reclaim(spark: SparkSession, location: String, keep: Set[Generation]): Unit =
+  def prepareCleanup(spark: SparkSession, location: String, keep: Set[Generation]): Option[() => Unit] =
     try {
       val path  = root(spark, location)
       val fs    = path.getFileSystem(spark.sessionState.newHadoopConf())
       val named = keep.map(g => new Path(g.path).getName)
-      fs.listStatus(path).iterator.map(_.getPath).filterNot(p => named.contains(p.getName)).foreach { stale =>
-        fs.delete(stale, true)
-        DeltaLog.invalidateCache(spark, stale)
-      }
-    } catch { case NonFatal(_) => () }
+      val stale = fs.listStatus(path).iterator.map(_.getPath).filterNot(p => named.contains(p.getName)).toVector
+      if (stale.isEmpty) None
+      else
+        Some(() =>
+          stale.foreach { generation =>
+            try {
+              fs.delete(generation, true)
+              DeltaLog.invalidateCache(spark, generation)
+            } catch { case NonFatal(_) => () }
+          }
+        )
+    } catch { case NonFatal(_) => None }
 }

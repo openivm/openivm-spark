@@ -30,6 +30,14 @@ streaming source can carry its own case-insensitive `WITH (...)` reader options;
 duplicate keys and simultaneous `startingVersion` / `startingTimestamp` are
 rejected before Spark receives the native options.
 
+For a new or rebuilt `availableNow` table with no explicit
+`spark.databricks.delta.snapshotPartitions`, OpenIVM sizes the initial Delta
+snapshot in the microbatch session: one partition per 5,000 files in the
+largest source, rounded up, with a minimum of one and a maximum of 50.
+This avoids scheduling many single-task iterator jobs for small snapshots.
+It does not change the caller's session, source offsets, or trigger limits.
+Resuming a checkpoint and `processingTime` queries retain their existing settings.
+
 ## Raw Delta input policies
 
 ```sql
@@ -547,6 +555,11 @@ than resetting the checkpoint.
 
 A first `CREATE`, or its pending first batch before any sink commit, needs no
 proof because the target has no writer transaction or data files yet.
+If the first offset write failed before publication, rerun the same `CREATE`.
+For an owned checkpoint with a query ID, no state or commits, and no target
+transactions or data files, OpenIVM removes unpublished `offsets/.0.<uuid>.tmp`
+files, empty or partially written, only when they are the sole entries in `offsets`. A published `offsets/0`
+instead follows Spark's normal replay path.
 
 A retained epoch from an older query is not enough if the target also records
 another streaming writer. OpenIVM refuses conflicting writer IDs and missing

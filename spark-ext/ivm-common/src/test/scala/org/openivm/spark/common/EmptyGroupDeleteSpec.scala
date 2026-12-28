@@ -32,6 +32,15 @@ class EmptyGroupDeleteSpec extends AnyFunSpec with Matchers {
       folded.staleRows shouldBe "SELECT 1 FROM `mv__ivm_data` WHERE COALESCE(cnt, 0) = 0 LIMIT 1"
       folded.nullGroup should startWith("WITH refresh_cte AS (")
       folded.nullGroup should endWith("SELECT 1 FROM refresh_cte `d` WHERE `d`.`grp` IS NULL LIMIT 1")
+      folded.unmatchedGroup should endWith(
+        "SELECT 1 FROM refresh_cte `d` WHERE `d`.`grp` IS NULL AND COALESCE((COALESCE((d.cnt), 0) = 0), FALSE) AND " +
+          "NOT EXISTS (SELECT 1 FROM `mv__ivm_data` `v` WHERE `v`.`grp` IS NULL) LIMIT 1"
+      )
+      folded.unmatchedRow should endWith(
+        "SELECT 1 FROM `mv__ivm_data` `v` WHERE `v`.`grp` IS NULL AND NOT COALESCE((COALESCE(`v`.`cnt`, 0) = 0), " +
+          "FALSE) AND NOT EXISTS (SELECT 1 FROM refresh_cte `d` WHERE `d`.`grp` IS NULL) LIMIT 1"
+      )
+      Seq(folded.unmatchedGroup, folded.unmatchedRow).foreach(CatalystSqlParser.parsePlan)
     }
 
     it("folds the cleanup after the program through backquoted names and derived values") {
@@ -107,6 +116,20 @@ class EmptyGroupDeleteSpec extends AnyFunSpec with Matchers {
       folded.stale shouldBe s"${folded.merge}\nWHEN NOT MATCHED BY SOURCE AND (COALESCE(`v`.`cnt`, 0) = 0) THEN DELETE"
       folded.nullGroup shouldBe
         "SELECT 1 FROM `delta`.`/vd` openivm_changed WHERE openivm_changed.`grp` IS NULL LIMIT 1"
+      folded.unmatchedGroup shouldBe Seq(
+        "SELECT 1 FROM (",
+        "SELECT a.`grp`, n.`s` AS `s`, n.`cnt` AS `cnt`, n.__openivm_aggregate_present",
+        "FROM (SELECT DISTINCT openivm_changed.`grp` AS `grp` FROM `delta`.`/vd` openivm_changed) a",
+        s"LEFT JOIN (SELECT r.*, TRUE AS __openivm_aggregate_present FROM ($rows) r) n",
+        "ON a.`grp` <=> n.`grp`",
+        ") `d` WHERE `d`.`grp` IS NULL AND (`d`.__openivm_aggregate_present IS NULL OR " +
+          "COALESCE((COALESCE(`d`.`cnt`, 0) = 0), FALSE)) AND NOT EXISTS (SELECT 1 FROM `mv__ivm_data` `v` WHERE " +
+          "`v`.`grp` IS NULL) LIMIT 1"
+      ).mkString("\n")
+      folded.unmatchedRow shouldBe
+        "SELECT 1 FROM `mv__ivm_data` `v` WHERE `v`.`grp` IS NULL AND NOT COALESCE((COALESCE(`v`.`cnt`, 0) = 0), " +
+        "FALSE) AND NOT EXISTS (SELECT 1 FROM `delta`.`/vd` openivm_changed WHERE openivm_changed.`grp` IS NULL) LIMIT 1"
+      Seq(folded.unmatchedGroup, folded.unmatchedRow).foreach(CatalystSqlParser.parsePlan)
     }
 
     it("folds the repair of an insert-only batch, whose program has no cleanup") {
@@ -116,6 +139,7 @@ class EmptyGroupDeleteSpec extends AnyFunSpec with Matchers {
       folded.merge should include("WHEN NOT MATCHED AND `d`.__openivm_aggregate_present IS NOT NULL THEN")
       folded.stale shouldBe folded.merge
       folded.staleRows shouldBe "SELECT 1 FROM `mv__ivm_data` WHERE false LIMIT 1"
+      folded.unmatchedRow shouldBe folded.staleRows
     }
 
     it("keeps a floating-point repair whose groups the MERGE does not write") {

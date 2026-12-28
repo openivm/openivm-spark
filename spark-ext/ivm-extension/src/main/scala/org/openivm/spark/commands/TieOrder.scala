@@ -639,10 +639,12 @@ private[commands] final class UniqueKeys(
           case alias: Alias if alias.child.deterministic && alias.child.references.forall(r => fixed(r.exprId)) =>
             alias.exprId
         }.toSet
-      case filter: Filter => determined(filter.child, start)
+      // A filter or a window passes its input's values on, so a column below it that `known` names stays known there,
+      // such as an input of the `struct(*)` that the windows of one SELECT share in their projection (#508).
+      case filter: Filter => determined(filter.child, known)
       case window: Window =>
         // A window column is fixed once the values its function is keyed by are (see TieOrder.keyedBy).
-        val fixed                             = determined(window.child, start)
+        val fixed                             = determined(window.child, known)
         def all(es: Seq[Expression]): Boolean = es.forall(_.references.forall(r => fixed(r.exprId)))
         val partition                         = all(window.partitionSpec)
         val ordered                           = partition && all(window.orderSpec.map(_.child))
@@ -653,7 +655,7 @@ private[commands] final class UniqueKeys(
         }
       case join: Join => joined(join, start)
       // A key marker only states a key of its input, so it fixes what its input fixes.
-      case marker: Aggregate if marker.getTagValue(UniqueKeys.Marker).isDefined => determined(marker.child, start)
+      case marker: Aggregate if marker.getTagValue(UniqueKeys.Marker).isDefined => determined(marker.child, known)
       case _                                                                    => Set.empty
     }
     val fixed = start ++ below

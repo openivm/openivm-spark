@@ -267,12 +267,17 @@ private[commands] object ClockedCdf {
     def columns(frame: DataFrame) = frame.schema.fields.map(f => f.name -> f.dataType).toSeq
     require(sameColumns(columns(actual), columns(expected)), "Cannot verify a changed clocked baseline schema")
     val (left, right) = (FloatingPointBits.comparable(actual), FloatingPointBits.comparable(expected))
-    val difference    = left.exceptAll(right).union(right.exceptAll(left)).select().limit(1)
+    nonEmpty(left.exceptAll(right).union(right.exceptAll(left)))
+  }
+
+  /** Whether `difference`, rows a proof derives from tables, has any. Cached rows prove nothing about the tables. */
+  def nonEmpty(difference: DataFrame): Boolean = {
+    val any = difference.select().limit(1)
     require(
-      difference.queryExecution.withCachedData.collectWithSubqueries { case _: InMemoryRelation => true }.isEmpty,
+      any.queryExecution.withCachedData.collectWithSubqueries { case _: InMemoryRelation => true }.isEmpty,
       "Cannot prove a clocked baseline from cached rows"
     )
-    difference.collect().nonEmpty
+    any.collect().nonEmpty
   }
 
   // A settings match proves which options were used, not whether every file was actually read.
@@ -488,16 +493,23 @@ private[commands] object ClockedCdf {
           batch => {
             val source = inputs(batch.baseTable)
             val exact  = plan.byteExactOrder || plan.textWindow(source)
-            readChanges(
-              spark,
-              source,
-              projected(source),
-              batch,
-              locked,
-              exact,
-              collected = collected.get(batch.baseTable),
-              staged = aged.get(batch)
-            )
+            def read(byteExact: Boolean): DataFrame =
+              readChanges(
+                spark,
+                source,
+                projected(source),
+                batch,
+                locked,
+                byteExact,
+                collected = collected.get(batch.baseTable),
+                staged = aged.get(batch)
+              )
+            val rows = read(exact)
+            // Delta's change feed decodes text that isn't valid UTF-8 into U+FFFD, which would key, bound or hash
+            // other rows, so such a batch is read again byte for byte (#562).
+            val logInput = aged.get(batch).isEmpty && collected.get(batch.baseTable).isEmpty &&
+              LogInputs.logOf(spark, source.dataPath).isDefined
+            if (exact || !ExactChanges.rereads(spark, logInput, rows)) rows else read(byteExact = true)
           },
           appends.nonEmpty || insertOnly,
           slice => writeSlice(current, slice),
