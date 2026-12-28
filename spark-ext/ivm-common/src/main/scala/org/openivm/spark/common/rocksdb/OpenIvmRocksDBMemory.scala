@@ -1,5 +1,9 @@
 package org.openivm.spark.common.rocksdb
 
+import java.io.IOException
+
+import scala.collection.mutable
+
 import org.apache.spark.SparkEnv
 import org.apache.spark.network.util.JavaUtils
 import org.rocksdb.{
@@ -24,6 +28,8 @@ import org.slf4j.LoggerFactory
   * The manager requests flushes without stalling a writer on memory held by unrelated idle stores.
   * Concurrent writes can transiently exceed the target; the cache admits a block past its
   * capacity rather than fail a read. This is not a bound on total process RSS or allocations outside the cache.
+  * A separate native-handle limit bounds persistent per-store metadata. Admission closes the least recently
+  * used idle handle; active operations, iterators, and state-publication barriers prevent eviction.
   *
   * Whole-key bloom filters let a point read skip each file that cannot hold its key, as the reads of a retained chain's
   * stamps and checksums do across files that each span the key space (#522). Prefix scans still visit every file: their
@@ -32,8 +38,65 @@ import org.slf4j.LoggerFactory
   * Files written from now on also carry a filter block, which RocksDB ignores when it opens a store without these
   * options. A store therefore needs no rebuild, and a rollback still opens it.
   */
-private[common] final class OpenIvmRocksDBMemory(val capacity: Long) extends AutoCloseable {
+private[common] final class OpenIvmRocksDBMemory(val capacity: Long, nativeStoreLimit: Int = 0) extends AutoCloseable {
   require(capacity >= 2L, s"The RocksDB block cache needs at least two bytes, found $capacity")
+  require(nativeStoreLimit >= 0, s"The native store limit cannot be negative, found $nativeStoreLimit")
+
+  val maxOpenStores: Int =
+    if (nativeStoreLimit > 0) nativeStoreLimit
+    else math.max(32L, math.min(Int.MaxValue.toLong, capacity >> 20)).toInt
+
+  private val nativeStores = mutable.LinkedHashSet.empty[OpenIvmRocksDB]
+
+  private def admit(store: OpenIvmRocksDB): Boolean = synchronized {
+    if (nativeStores.contains(store)) true
+    else if (nativeStores.size < maxOpenStores) {
+      nativeStores += store
+      true
+    } else false
+  }
+
+  private def evictOne(): Boolean = {
+    val candidates = synchronized { nativeStores.toVector }
+    candidates.exists(_.tryEvictIdleNativeHandle())
+  }
+
+  private[rocksdb] def reserve(store: OpenIvmRocksDB): Unit = {
+    var admitted = admit(store)
+    while (!admitted) {
+      val evicted = evictOne()
+      admitted = admit(store)
+      if (!admitted && !evicted)
+        throw new IOException(
+          s"OpenIVM native store limit $maxOpenStores is exhausted: all remaining handles are active, pinned, " +
+            "or protected by state publication. Close an iterator or increase the native store limit."
+        )
+    }
+  }
+
+  private[rocksdb] def touch(store: OpenIvmRocksDB): Unit = synchronized {
+    if (nativeStores.remove(store)) nativeStores += store
+    ()
+  }
+
+  private[rocksdb] def release(store: OpenIvmRocksDB): Unit = synchronized {
+    nativeStores -= store
+    ()
+  }
+
+  private[rocksdb] def leaveHeadroom(slots: Int): Unit = {
+    val target   = math.max(0, maxOpenStores - slots)
+    var canEvict = true
+    while (canEvict && synchronized { nativeStores.size > target })
+      canEvict = evictOne()
+  }
+
+  private[rocksdb] def releaseCheckpointHandle(path: String): Unit = {
+    val stores = synchronized { nativeStores.iterator.filter(_.path == path).toVector }
+    stores.foreach(_.tryEvictIdleNativeHandle())
+  }
+
+  private[rocksdb] def openStoreCount: Int = synchronized { nativeStores.size }
 
   // One native flush worker cannot drain hundreds of stores sharing the write-buffer budget promptly.
   Env.getDefault.incBackgroundThreadsIfNeeded(16, Priority.HIGH)
@@ -77,7 +140,11 @@ private[common] object OpenIvmRocksDBMemory {
     else
       synchronized {
         if (processWide == null) {
-          processWide = new OpenIvmRocksDBMemory(configuredCapacity)
+          val storeLimit = Option(SparkEnv.get)
+            .flatMap(_.conf.getOption(OpenIvmRocksDBConf.NativeStoreLimitKey))
+            .map(_.toInt)
+            .getOrElse(0)
+          processWide = new OpenIvmRocksDBMemory(configuredCapacity, storeLimit)
           log.info(s"[openivm-rocksdb] stores share one block cache of ${processWide.capacity} bytes")
         }
         processWide

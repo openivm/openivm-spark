@@ -22,7 +22,7 @@ import java.nio.ByteBuffer
 import java.nio.file.{FileAlreadyExistsException, Files, Path, Paths, StandardCopyOption, StandardOpenOption}
 import java.nio.file.attribute.BasicFileAttributes
 import java.util.Base64
-import java.util.concurrent.atomic.{AtomicBoolean, AtomicLong}
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicLong}
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.locks.ReentrantLock
 import scala.jdk.CollectionConverters._
@@ -583,8 +583,9 @@ final class OpenIvmRocksDB(
 ) {
   import OpenIvmRocksDB._
 
-  private val lockWaitMs = math.max(0L, math.min(lockWait, conf.lockTimeoutMs))
-  private val writeMutex = new ReentrantLock()
+  private val lockWaitMs    = math.max(0L, math.min(lockWait, conf.lockTimeoutMs))
+  private val writeMutex    = new ReentrantLock()
+  private val liveIterators = new AtomicInteger()
   private final class BatchStats {
     var activeKeys: Long                                    = 0L
     var activeBytes: Long                                   = 0L
@@ -1100,7 +1101,13 @@ final class OpenIvmRocksDB(
     private val rocksIterator = localDb.newIterator(handle)
     private var done          = false
 
-    rocksIterator.seek(prefix)
+    liveIterators.incrementAndGet()
+    try rocksIterator.seek(prefix)
+    catch {
+      case error: Throwable =>
+        close()
+        throw error
+    }
 
     override def hasNext: Boolean = {
       if (done) {
@@ -1131,7 +1138,8 @@ final class OpenIvmRocksDB(
     override def close(): Unit =
       if (!done) {
         done = true
-        rocksIterator.close()
+        try rocksIterator.close()
+        finally liveIterators.decrementAndGet()
       }
   }
 
@@ -1343,11 +1351,13 @@ final class OpenIvmRocksDB(
       .setCreateMissingColumnFamilies(true)
       .setAtomicFlush(true)
       .setAllowFAllocate(false)
+      .setAvoidFlushDuringShutdown(conf.walEnabled)
       .setWritableFileMaxBufferSize(64L << 10)
       .setKeepLogFileNum(InfoLogFiles)
       .setWriteBufferManager(memory.writeBuffers)
     var openedDb: RocksDB = null
     try {
+      memory.reserve(this)
       openedDb = openNative(options, descriptors, handles)
       if (creates) OpenIvmStateBarrier.recordWrite(normalizedDbPath)
       dbHandle = openedDb
@@ -1383,6 +1393,7 @@ final class OpenIvmRocksDB(
         dirtySinceFlush = false
         dirtyColumnFamilies = Set.empty
         versionValue = 0L
+        memory.release(this)
         throw t
     } finally {
       descriptors.foreach(descriptor => closeQuietly(descriptor.getOptions))
@@ -1390,7 +1401,7 @@ final class OpenIvmRocksDB(
     }
   }
 
-  private def closeInternal(): Unit = {
+  private def closeInternal(flushBeforeClose: Boolean = true): Unit = {
     val localDb               = dbHandle
     val localHandles          = columnFamilyHandles.values.toSeq
     var firstError: Throwable = null
@@ -1399,7 +1410,8 @@ final class OpenIvmRocksDB(
       if (localDb != null) {
         beforeCloseHookForTesting()
       }
-      if (localDb != null && dirtySinceFlush) flushDirtyColumnFamilies(localDb)
+      if (localDb != null && dirtySinceFlush && (flushBeforeClose || !conf.walEnabled))
+        flushDirtyColumnFamilies(localDb)
     } catch { case t: Throwable => firstError = t }
 
     try localHandles.foreach(closeQuietly)
@@ -1415,16 +1427,32 @@ final class OpenIvmRocksDB(
       dbHandle = null
       dirtySinceFlush = false
       dirtyColumnFamilies = Set.empty
+      memory.release(this)
     }
 
     if (firstError != null) throw firstError
   }
 
+  private[rocksdb] def tryEvictIdleNativeHandle(): Boolean =
+    if (writeMutex.isHeldByCurrentThread) false
+    else
+      OpenIvmStateBarrier.tryWithDbIdleClose(normalizedDbPath) {
+        if (!writeMutex.tryLock()) false
+        else
+          try {
+            if (dbHandle == null || liveIterators.get() != 0) false
+            else {
+              OpenIvmCheckpointReuse.evict(this)
+              closeInternal(flushBeforeClose = false)
+              true
+            }
+          } finally writeMutex.unlock()
+      }
+
   /** Wrap a body that needs the native RocksDB handle live for its duration.
     *
-    * In single-process mode this just ensures the cached handle is open;
-    * the handle is NOT closed afterwards (kept hot for the lifetime of the
-    * Spark application).
+    * In single-process mode this ensures the cached handle is open. An idle handle may be evicted by the
+    * process-wide native-store limit and reopened by a later operation.
     *
     * In multi-process mode this:
     *   1. acquires the external POSIX lock,
@@ -1461,6 +1489,7 @@ final class OpenIvmRocksDB(
           }
         } else {
           if (dbHandle == null) openInternal()
+          memory.touch(this)
           body
         }
       }
@@ -1479,8 +1508,10 @@ final class OpenIvmRocksDB(
 
     def timedBody(): A = {
       val started = System.nanoTime()
-      try body
-      finally bodyNanos += System.nanoTime() - started
+      try {
+        memory.touch(this)
+        body
+      } finally bodyNanos += System.nanoTime() - started
     }
 
     def timedOpen(): Unit = {
@@ -1722,7 +1753,8 @@ final class OpenIvmRocksDB(
     withNativeHandle("latest_sequence")(dbHandle.getLatestSequenceNumber)
 
   /** The column families open in this store. */
-  private[rocksdb] def familyNames: Set[String] = columnFamilyHandles.keySet
+  private[rocksdb] def familyNames: Set[String] =
+    withNativeHandle("family_names")(columnFamilyHandles.keySet)
 
   /** Compacts one column family's whole key range. */
   private[rocksdb] def compactFamily(name: String): Unit =
@@ -2049,10 +2081,6 @@ final class OpenIvmRocksDB(
 
   def sstFileCount: Int = {
     if (closed) 0
-    else if (conf.multiProcess) {
-      withNativeHandle("sst_file_count")(sstFileCountInternal(dbHandle))
-    } else {
-      sstFileCountInternal(ensureLoaded())
-    }
+    else withNativeHandle("sst_file_count")(sstFileCountInternal(dbHandle))
   }
 }

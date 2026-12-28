@@ -80,6 +80,21 @@ write-admission timeout. Atomic cross-family flush remains enabled.
 Writable-file buffers are capped at 64 KiB per file: open WALs otherwise
 retain up to 1 MiB each outside the shared write-buffer manager.
 
+Writable native handles also share a process-wide limit: by default one per
+MiB of configured cache capacity, with a minimum of 32 (1,024 at the default
+cache size). Set `spark.openivm.rocksdb.nativeStores.maxOpen` before the first
+store opens to override it; zero selects the automatic limit. Admission
+evicts the least recently used idle handle, not the logical store. Its next
+operation reopens it and runs normal recovery. WAL-enabled eviction preserves
+the durable WAL without forcing an SST flush; WAL-disabled eviction flushes
+atomically before closing.
+
+An active operation or lazy iterator pins its handle. Publication barriers
+also prevent eviction. When no eligible idle handle can make room, a new
+open fails before writing instead of waiting or closing a pinned handle.
+Finish or close iterators promptly. Scoped read-only snapshots still close
+at the end of their operation; they do not enter the writable-handle cache.
+
 This is a shared memory target, not a hard process-RSS limit. Concurrent
 writes and pinned blocks can temporarily exceed the cache capacity; native
 allocator retention, open-store metadata, JVM memory, and other native

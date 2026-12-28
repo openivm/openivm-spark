@@ -616,6 +616,23 @@ private[openivm] object OpenIvmStateBarrier {
     }
   }
 
+  private[rocksdb] def tryWithDbIdleClose(dbPath: String)(body: => Boolean): Boolean = {
+    val checkpointPath = checkpointWorkerPath.get()
+    if (checkpointPath != null) {
+      if (checkpointPath == dbPath) body else false
+    } else {
+      val state = forDbPath(dbPath)
+      if (state == null) body
+      else {
+        val lock = state.lock.readLock()
+        if (!lock.tryLock(0L, TimeUnit.NANOSECONDS)) false
+        else
+          try body
+          finally lock.unlock()
+      }
+    }
+  }
+
   // Inspection takes the root before any registry slot/native mutex, sharing
   // the scan deadline rather than entering the ordinary unbounded read wait.
   private[rocksdb] def withDbInspection[A](dbPath: String, budget: OpenIvmMetadataSnapshot.Budget)(
@@ -678,7 +695,10 @@ private[openivm] object OpenIvmStateBarrier {
       OpenIvmMetrics.increment("state_sync.capture.serial")
       jobs.indices.foreach(capture)
     } else {
-      val count = math.min(jobs.size, math.min(4, Runtime.getRuntime.availableProcessors()))
+      val memory = OpenIvmRocksDBMemory.shared
+      val count =
+        math.min(memory.maxOpenStores, math.min(jobs.size, math.min(4, Runtime.getRuntime.availableProcessors())))
+      memory.leaveHeadroom(count)
       OpenIvmMetrics.increment("state_sync.capture.worker_pool")
       OpenIvmMetrics.updateHistogram("state_sync.capture.worker_pool.width", count.toLong)
       val pool        = Executors.newFixedThreadPool(count)
@@ -695,7 +715,10 @@ private[openivm] object OpenIvmStateBarrier {
                 val job = jobs(index)
                 checkpointWorkerPath.set(job._1)
                 try capture(index)
-                finally checkpointWorkerPath.remove()
+                finally {
+                  try memory.releaseCheckpointHandle(job._1)
+                  finally checkpointWorkerPath.remove()
+                }
                 index = next.getAndIncrement()
               }
             }
