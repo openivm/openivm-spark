@@ -546,8 +546,14 @@ private[commands] object DeltaInputs extends Logging {
         .toMap
     }
 
-  private[commands] def hasGroupedSkipChangeInput(meta: MvMetadata, query: LogicalPlan): Boolean = {
-    val skipped = recordedPolicies(meta).collect { case (source, policy) if policy.skip => source }.toSet
+  private[commands] def hasGroupedSkipChangeInput(
+      meta: MvMetadata,
+      query: LogicalPlan,
+      changedSources: Set[String]
+  ): Boolean = {
+    val skipped = recordedPolicies(meta).collect {
+      case (source, policy) if policy.skip && changedSources.contains(source) => source
+    }.toSet
     skipped.nonEmpty && query
       .collectWithSubqueries {
         case aggregate: org.apache.spark.sql.catalyst.plans.logical.Aggregate
