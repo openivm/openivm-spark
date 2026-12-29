@@ -53,6 +53,10 @@ its statement, key, policy, recorded SQL settings and resolved input and
 output contracts match, and no replacement or publication retry is pending.
 Older registrations without recorded settings take the full path. Delta input
 subscriptions and scope approvals still take the full validation path.
+For an exact restatement, a matching live source fingerprint also rules out a
+source-type rebuild. An outer SELECT with explicit non-CDF aliases does not
+need a separate query analysis to identify its output names. A caller's query
+hash alone never establishes that a declaration matches.
 REFRESH remains responsible for input changes.
 
 ## Per-view refresh policy

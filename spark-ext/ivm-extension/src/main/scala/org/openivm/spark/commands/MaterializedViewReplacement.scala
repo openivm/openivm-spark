@@ -246,13 +246,16 @@ private[spark] object MaterializedViewReplacement extends Logging {
       key.nonEmpty && !meta.properties.contains(MvColumnContract.VerifiedUniqueKey)
     }
     Try(MvCatalog.lookupReadOnly(spark, cmd.name)).toOption.flatten.flatMap { meta =>
-      if (!stated(meta) && reconciliation(spark, cmd, meta).isEmpty)
-        Some(meta).filter { _ =>
-          cmd.refreshPolicy == meta.refreshPolicy && cmd.sourceOptions.isEmpty &&
-          !meta.properties.contains(DeltaSourcePolicy.Property) &&
-          meta.properties.get(RestatementSettingsKey).exists(FullSourceSnapshot.settingsCandidates(spark).contains) &&
-          sameDefinition(spark, cmd, meta, declaring = true, recomputable = true)
-        }
+      lazy val unchanged = cmd.refreshPolicy == meta.refreshPolicy && cmd.sourceOptions.isEmpty &&
+        !meta.properties.contains(DeltaSourcePolicy.Property) &&
+        meta.properties.get(RestatementSettingsKey).exists(FullSourceSnapshot.settingsCandidates(spark).contains) &&
+        sameDefinition(spark, cmd, meta, declaring = true, recomputable = true)
+      // sameDefinition checked the live source types of this exact SQL. A different stored body (including an
+      // output-name rewrite), a changed definition, and every under-lock recheck still run the retyping probe.
+      if (
+        !stated(meta) && reconciliation(spark, cmd, meta, cmd.originalQueryText == meta.querySql && unchanged).isEmpty
+      )
+        Some(meta).filter(_ => unchanged)
       else {
         val upstream = Try(resolveUpstreamMvDependencyLockKeys(spark, cmd.name)._1)
         val viewKeys = mvLockKeys(spark, cmd.name, Some(meta))
@@ -297,7 +300,8 @@ private[spark] object MaterializedViewReplacement extends Logging {
                         ResumeMaterializedViewInputsCommand.resuming(
                           spark,
                           refresh,
-                          allowRebaseline = DeltaInputs.canImplicitlyRebaseline(spark, live)
+                          allowRebaseline = live.properties.contains(DeltaSourcePolicy.Property) &&
+                            DeltaInputs.canImplicitlyRebaseline(spark, live)
                         )
                       else refresh.run(spark)
                       val sources = refresh.rebaselined.toSeq.sorted.map { case (source, why) => s"$source=$why" }
@@ -335,7 +339,8 @@ private[spark] object MaterializedViewReplacement extends Logging {
   private def reconciliation(
       spark: SparkSession,
       cmd: CreateMaterializedViewCommand,
-      meta: MvMetadata
+      meta: MvMetadata,
+      typesChecked: => Boolean = false
   ): Option[Either[RecordedProjection.Rederived, RefreshMaterializedViewCommand]] =
     if (!restates(spark, cmd, meta)) resumption(spark, cmd, meta)
     else {
@@ -348,7 +353,8 @@ private[spark] object MaterializedViewReplacement extends Logging {
         case Some(rederived)                                               => Some(Left(rederived))
         case None if meta.refreshPolicy != RefreshPolicy.IncrementalStrict => None
         case None if drift.nonEmpty                                        => rebuild(RecordedProjection.Reason)
-        case None if SourceFingerprint.retypedCommitted(spark, meta)       => rebuild(SourceFingerprint.RetypedReason)
+        case None if !typesChecked && SourceFingerprint.retypedCommitted(spark, meta) =>
+          rebuild(SourceFingerprint.RetypedReason)
         case None =>
           val lost = lostHistory(spark, meta, refreshReads = true) ++ replacedIdentities(spark, meta)
           if (lost.isEmpty) None else rebuild("cdf_rebaseline", lost)
