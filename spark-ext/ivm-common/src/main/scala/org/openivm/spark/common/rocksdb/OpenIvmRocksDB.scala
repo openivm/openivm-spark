@@ -1596,7 +1596,7 @@ final class OpenIvmRocksDB(
 
   def withBatch[A](f: WriteBatch => A): Long = withNativeHandle("with_batch") {
     resolveUnconfirmedManifest()
-    val batch = new WriteBatch()
+    val batch = new WriteBatch(16 * 1024 * 1024)
     val stats = new BatchStats
     activeBatchStats.set(stats)
     try {
