@@ -3,9 +3,11 @@ package org.openivm.spark.commands
 import java.io.File
 import java.net.URI
 
+import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.delta.DeltaLog
-import org.openivm.spark.common.{CdfWatermarkCatalog, DeltaTableVersion, FeatureGate, MvCatalog, RefreshPolicy}
+import org.apache.spark.sql.delta.actions.AddCDCFile
+import org.openivm.spark.common.{CdfWatermarkCatalog, DeltaTableVersion, FeatureGate, MvCatalog}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 /** A view goes longer than its table's `delta.logRetentionDuration` (30 days) without a refresh while maintenance
@@ -260,6 +262,48 @@ class OwnLogCleanupSpec extends OwnLogCleanupScenarios("own-log-cleanup") {
   */
 class OwnLogCleanupRecoverySpec extends OwnLogCleanupScenarios("own-log-cleanup-recovery") {
 
+  private final class ChildCase(
+      val parent: String,
+      val auto: String,
+      val strict: String,
+      val oracle: String,
+      val changeVersion: Long,
+      val latestVersion: Long
+  )
+
+  private def childCase(prefix: String): ChildCase = {
+    val src            = source(prefix)
+    val parent         = s"${prefix}_parent"
+    val (auto, strict) = (s"${prefix}_auto", s"${prefix}_strict")
+    val child          = (p: String) => s"SELECT g, s FROM $p WHERE s > 30"
+    val oracle         = child(s"(${aggregate(src)}) p")
+    create(parent, aggregate(src))
+    create(auto, child(parent))
+    create(strict, child(parent), strict = true)
+    sql(s"INSERT INTO $src VALUES (5,'a',50)")
+    refreshed(Seq(parent -> aggregate(src), auto -> oracle, strict -> oracle))
+    val consumed = meta(parent).lastVersion
+    sql(s"INSERT INTO $src VALUES (6,'b',60)")
+    refreshed(Seq(parent -> aggregate(src)))
+    age(parent, consumed)
+    vacuum(parent)
+    val changeVersion = consumed + 1L
+    commits(parent).head shouldBe changeVersion
+    new ChildCase(parent, auto, strict, oracle, changeVersion, DeltaTableVersion.latest(spark, meta(parent).location))
+  }
+
+  private def changeDataFile(parent: String, version: Long): File = {
+    val log = DeltaLog.forTable(spark, new Path(meta(parent).location))
+    log.update()
+    val path = log
+      .getChanges(version, failOnDataLoss = true)
+      .next()
+      ._2
+      .collectFirst { case file: AddCDCFile => file.path }
+      .get
+    new File(new Path(log.dataPath, path).toUri)
+  }
+
   it("recomputes an AUTO view once log cleanup also removed maintenance after its last refresh") {
     val src   = source("olcr_auto")
     val views = Seq("olcr_auto_agg" -> aggregate(src), "olcr_auto_proj" -> s"SELECT id, g, v FROM $src WHERE v > 15")
@@ -301,38 +345,44 @@ class OwnLogCleanupRecoverySpec extends OwnLogCleanupScenarios("own-log-cleanup-
     refreshed(Seq(mv -> query))
   }
 
-  it("rebaselines an AUTO child and refuses a STRICT child once log cleanup removed the parent version they read") {
-    val src            = source("olcr_child")
-    val parent         = "olcr_child_p"
-    val (auto, strict) = ("olcr_child_a", "olcr_child_s")
-    val child          = (p: String) => s"SELECT g, s FROM $p WHERE s > 30"
-    val oracle         = child(s"(${aggregate(src)}) p")
-    create(parent, aggregate(src))
-    create(auto, child(parent))
-    create(strict, child(parent), strict = true)
-    sql(s"INSERT INTO $src VALUES (5,'a',50)")
-    refreshed(Seq(parent -> aggregate(src), auto -> oracle, strict -> oracle))
-    // The parent refreshes on while its children do not. A month later, log cleanup removes the parent version the
-    // children consumed. Its next commit changes rows, so no later version has the rows they read.
-    val consumed = meta(parent).lastVersion
-    sql(s"INSERT INTO $src VALUES (6,'b',60)")
-    refreshed(Seq(parent -> aggregate(src)))
-    age(parent, consumed)
-    vacuum(parent)
-    commits(parent).head shouldBe consumed + 1
-    refresh(auto) shouldBe ("full_refresh_executed" -> "cdf_rebaseline")
-    assertMvCorrect(auto, oracle)
-    val before  = progress(strict)
-    val refused = intercept[Exception](refresh(strict)).getMessage
-    refused should (include("INCREMENTAL STRICT refuses a full refresh") and include("cdf_rebaseline") and
-      include(s"version $consumed") and include(s"REFRESH MATERIALIZED VIEW `$strict` FULL"))
-    progress(strict) shouldBe before
-    // The remedy the refusal names rebuilds the view in place and keeps its policy.
-    sql(s"REFRESH MATERIALIZED VIEW $strict FULL").collect()
-    meta(strict).refreshPolicy shouldBe RefreshPolicy.IncrementalStrict
-    assertMvCorrect(strict, oracle)
-    sql(s"UPDATE $src SET v = v + 1 WHERE id = 2")
-    refreshed(Seq(parent -> aggregate(src), auto -> oracle, strict -> oracle))
+  it("uses the complete parent CDF after log cleanup for AUTO and STRICT children") {
+    val input   = childCase("olcr_child_cdf")
+    val cdfFile = changeDataFile(input.parent, input.changeVersion)
+    cdfFile.exists() shouldBe true
+    val cdfRows = spark.read
+      .format("delta")
+      .option("readChangeFeed", "true")
+      .option("startingVersion", input.changeVersion)
+      .option("endingVersion", input.changeVersion)
+      .load(meta(input.parent).location)
+      .select("g", "s", "_change_type")
+      .collect()
+      .map(row => (row.getString(0), row.getLong(1), row.getString(2)))
+      .toSet
+    cdfRows should contain(("b", 60L, "update_preimage"))
+    cdfRows should contain(("b", 120L, "update_postimage"))
+
+    Seq(input.auto, input.strict).foreach { child =>
+      refresh(child) shouldBe ("incremental_executed" -> "projection_cdf_net")
+      assertMvCorrect(child, input.oracle)
+      progress(child)._3 shouldBe Map(meta(child).sourceTables.head -> input.latestVersion)
+    }
+  }
+
+  it("rebaselines AUTO and refuses STRICT when the parent CDF is missing after log cleanup") {
+    val input   = childCase("olcr_child_missing_cdf")
+    val cdfFile = changeDataFile(input.parent, input.changeVersion)
+    cdfFile.delete() shouldBe true
+    val before = progress(input.strict)
+
+    refresh(input.auto) shouldBe ("full_refresh_executed" -> "cdf_rebaseline")
+    assertMvCorrect(input.auto, input.oracle)
+    progress(input.auto)._3 shouldBe Map(meta(input.auto).sourceTables.head -> input.latestVersion)
+
+    val refusal = intercept[Exception](refresh(input.strict)).getMessage
+    refusal should include("INCREMENTAL STRICT refuses a full refresh")
+    refusal should include("cdf_change_data_unavailable")
+    progress(input.strict) shouldBe before
   }
 
   it("still treats a foreign write as state lag once log cleanup removed the last refresh's commit") {
