@@ -53,6 +53,15 @@ PARTITIONED BY (sale_day)
 AS SELECT sale_day, SUM(amount) AS total FROM sales GROUP BY sale_day;
 ```
 
+For a ranked daily snapshot, include the exposed `DATE` in the window's
+`PARTITION BY`. When a skip-listed input appends a single new day and a
+moving lower date bound expires old days, refresh can replace those days
+in one Delta write (`calendar_window_new_day`). If the day already has rows,
+the existing key repair still applies. On an unpartitioned target Delta may
+copy unchanged rows from mixed files; declare `PARTITIONED BY (sale_day)` on
+the view itself when daily partitions fit the workload. Refresh does not
+change an existing target's layout.
+
 The optional `openivm.contract.notNullColumns` property declares physical
 Delta `NOT NULL` constraints. Its value is a JSON array of distinct, top-level
 output names. The initial load and subsequent writes must satisfy those

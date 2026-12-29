@@ -6,13 +6,16 @@ import org.apache.spark.sql.catalyst.expressions.{
   Attribute,
   CurrentDate,
   Expression,
+  Literal,
   PredicateHelper,
   SubqueryExpression
 }
 import org.apache.spark.sql.catalyst.optimizer.InlineCTE
 import org.apache.spark.sql.catalyst.plans.logical.{Filter, LogicalPlan, Project, SubqueryAlias, Window}
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
-import org.openivm.spark.common.RefreshTypeCode
+import org.apache.spark.sql.delta.sources.DeltaSQLConf
+import org.apache.spark.sql.types.DateType
+import org.openivm.spark.common.{DeltaCommitClassifier, RefreshTypeCode}
 
 import java.time.Instant
 import scala.util.Try
@@ -76,7 +79,54 @@ private[commands] object CalendarRanking extends PredicateHelper {
     val refreshTypeName                                = "WINDOW_PARTITION"
     override def unchanged(previous: Instant): Boolean = lower.unchanged(previous)
 
-    def changes(input: Inputs): Option[Update] = {
+    def changes(input: Inputs): Option[Update] = newDay(input).orElse(keyChanges(input))
+
+    // A rising DATE floor removes entire ranking partitions. A single new day absent from the target has no
+    // retained winners to re-rank; replace the two regions in one transaction, without enumerating expired keys.
+    private def newDay(input: Inputs): Option[Update] = {
+      if (
+        upper.nonEmpty || input.batches.size != 1 ||
+        !input.spark.sessionState.conf.getConf(DeltaSQLConf.REPLACEWHERE_DATACOLUMNS_ENABLED)
+      ) return None
+      lower.expiring(input, projectedKey = true).flatMap { case (name, floor, feed) =>
+        val key   = DistinctPresence.quote(name)
+        val dates = feed.selectExpr(s"datediff($key, DATE '1970-01-01')").distinct().take(2)
+        if (dates.length != 1 || dates.head.isNullAt(0)) None
+        else {
+          val day   = Literal(dates.head.getInt(0), DateType).sql
+          val fresh = s"$key = $day"
+          val old   = StatementClockProjection.previousRows(input.spark, input.meta)
+          if (!old.where(fresh).isEmpty) None
+          else
+            Some(
+              Update(
+                "calendar_window_new_day",
+                () =>
+                  MvCommandHelper.withBoundedWritePlanning(input.spark) {
+                    val rows = input.pinned.initialRows(input.spark, frozen).where(fresh)
+                    val cdf  = DeltaSQLConf.REPLACEWHERE_DATACOLUMNS_WITH_CDF_ENABLED.key
+                    MvCommandHelper.withSessionConf(input.spark, Map(cdf -> "true")) {
+                      WriteSizing
+                        .sized(rows, rows.queryExecution.optimizedPlan.stats.sizeInBytes, computed = false)
+                        .write
+                        .format("delta")
+                        .mode("overwrite")
+                        .option("replaceWhere", s"$key < ${Literal(floor, DateType).sql} OR $fresh")
+                        .option("partitionOverwriteMode", "static")
+                        .option(
+                          "userMetadata",
+                          DeltaCommitClassifier.tagged(input.spark, DeltaCommitClassifier.WindowCdfCommit)
+                        )
+                        .save(input.meta.location)
+                    }
+                  }
+              )
+            )
+        }
+      }
+    }
+
+    private def keyChanges(input: Inputs): Option[Update] = {
       val probes  = if (unchanged(input.previous)) Seq(lower) else lower +: upper
       val changes = probes.map(_.signedChanges(input))
       if (changes.exists(_.isEmpty)) return None

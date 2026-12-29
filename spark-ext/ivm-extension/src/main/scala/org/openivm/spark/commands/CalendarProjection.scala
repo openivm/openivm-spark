@@ -2,6 +2,7 @@ package org.openivm.spark.commands
 
 import org.apache.spark.sql.{DataFrame, Row, SparkSession}
 import org.apache.spark.sql.catalyst.expressions.{
+  Alias,
   And,
   Attribute,
   Coalesce,
@@ -130,7 +131,7 @@ private[commands] object CalendarProjection extends PredicateHelper {
 
     // A rising lower bound only removes old rows. If the predicate's DATE survives the projection unchanged,
     // the committed target itself supplies every expired occurrence, including duplicates and skipped deletes.
-    private def expiry(input: Inputs): Option[Update] = {
+    def expiring(input: Inputs, projectedKey: Boolean = false): Option[(String, Int, DataFrame)] = {
       val previous = day(input.previous)
       if (
         static || previous >= today || slice.nonEmpty || !input.regional || !input.rowsProven ||
@@ -144,30 +145,43 @@ private[commands] object CalendarProjection extends PredicateHelper {
             if date.dataType == DateType && bound.dataType == DateType =>
           def threshold(d: Int): Option[Int] =
             Some(onDay(bound, d)).filter(_.foldable).flatMap(e => Try(e.eval()).toOption.collect { case n: Int => n })
+          val direct = query.output.find(_.semanticEquals(date))
+          val output = direct.orElse(query match {
+            case p: Project if projectedKey =>
+              p.projectList.collectFirst {
+                case a @ Alias(child: Attribute, _) if child.semanticEquals(date) => a.toAttribute
+              }
+            case _ => None
+          })
           for {
-            output <- query.output.find(_.semanticEquals(date))
-            old    <- threshold(previous)
-            next   <- threshold(today) if next >= old
-            feed   <- projectedFeed(input, frozen)
-          } yield Update(
-            "calendar_projection_expiry",
-            () => {
-              val stored = StatementClockProjection.previousRows(input.spark, input.meta)
-              val expired = stored
-                .where(s"${DistinctPresence.quote(output.name)} < ${Literal(next, DateType).sql}")
-                .select(query.output.map(a => col(DistinctPresence.quote(a.name))): _*)
-                .withColumn(SignColumn, lit(-1))
-              NetProjection.write(
-                NetProjection.consolidated(feed.unionByName(expired)),
-                input.target,
-                input.meta.location,
-                input.meta.lastVersion
-              )((_, _) => None)
-            }
-          )
+            key  <- output
+            old  <- threshold(previous)
+            next <- threshold(today) if next >= old
+            feed <- projectedFeed(input, frozen)
+          } yield (key.name, next, feed)
         case _ => None
       }
     }
+
+    private def expiry(input: Inputs): Option[Update] =
+      expiring(input).map { case (key, next, feed) =>
+        Update(
+          "calendar_projection_expiry",
+          () => {
+            val stored = StatementClockProjection.previousRows(input.spark, input.meta)
+            val expired = stored
+              .where(s"${DistinctPresence.quote(key)} < ${Literal(next, DateType).sql}")
+              .select(query.output.map(a => col(DistinctPresence.quote(a.name))): _*)
+              .withColumn(SignColumn, lit(-1))
+            NetProjection.write(
+              NetProjection.consolidated(feed.unionByName(expired)),
+              input.target,
+              input.meta.location,
+              input.meta.lastVersion
+            )((_, _) => None)
+          }
+        )
+      }
 
     def changes(input: Inputs): Option[Update] = expiry(input).orElse(standardChanges(input))
 
