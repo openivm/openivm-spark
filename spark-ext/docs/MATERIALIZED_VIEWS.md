@@ -1168,6 +1168,12 @@ column in the output (possibly renamed) and a lower bound that did not decrease.
 or an unproven predicate keeps its existing boundary read. Preparing the
 accepted input for a skipped change commit can still require file reads.
 
+A single-source, append-only rank-1 view with a rising DATE floor can also
+maintain winners from the target and the new rows when every previous winner
+survives. Expired losing rows cannot affect the result. If any stored winner
+expires, the original key-repair path still considers older runners-up. This
+optimization does not surrender input history or change skip policies.
+
 For exact inputs, including managed lookups, refresh can read the before
 image from newer files only when the Delta log proves every intervening
 commit preserved the snapshot and the comparison is independent of scan
