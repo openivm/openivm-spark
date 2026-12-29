@@ -1445,8 +1445,12 @@ last reset: the rows those commits removed, which the view still sees, and the
 rows they wrote, which it never sees. That net, the input's `compensation`, is
 stored in immutable Delta generations under the work root (`_ivm/skipped_changes`), outside
 the synchronized state root, named by the view's recorded cut; there is none
-until a skipped commit changes rows. A refresh reads the files of each commit
-in its interval, so refresh each view within its inputs'
+until a skipped commit changes rows. For a CDF input with no intervening
+metadata changes, a skipped commit with explicit change images can contribute
+just its preimages/deletes and postimages/inserts. Unchanged rows copied by an
+UPDATE cancel in the net. This shortcut still checks the original data and
+deletion-vector files; absent explicit images use the file difference instead.
+Log-mode inputs continue to use that difference. Refresh each view within its inputs'
 `delta.deletedFileRetentionDuration` after a change commit, a compaction or a
 `VACUUM`, as exact inputs already require. Otherwise it refuses with
 `[OPENIVM_INPUT_REBASELINE_REQUIRED]` before anything advances, naming
