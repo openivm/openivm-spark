@@ -72,7 +72,7 @@ families use that cache too. Retained payload reads do not populate it.
 
 Four-KiB allocation arenas avoid reserving large buffers in hundreds of
 mostly idle families. The native shared flush pool is raised to at least sixteen
-workers; OpenIVM does not synchronously flush every store under pressure.
+workers.
 The write-buffer manager requests background flushes without stalling a
 writer on allocations held by unrelated idle stores. RocksDB's ordinary
 per-store compaction backpressure remains unchanged; OpenIVM adds no
@@ -80,26 +80,18 @@ write-admission timeout. Atomic cross-family flush remains enabled.
 Writable-file buffers are capped at 64 KiB per file: open WALs otherwise
 retain up to 1 MiB each outside the shared write-buffer manager.
 
-Writable native handles also share a process-wide limit: by default one per
-MiB of configured cache capacity, with a minimum of 32 (1024 at the default
-cache size). Set `spark.openivm.rocksdb.nativeStores.maxOpen` before the first
-store opens to override it; zero selects the automatic limit. One-use stores
-start in a probationary pool targeted at one idle handle. A second outermost native operation other than
-`load` promotes a logical store, including after eviction. Nested operations
-in one session do not count as repeated use. Admission first reclaims idle
-probationary handles, so one-use stores do not fill the repeatedly used pool.
-Pinned probationary handles may temporarily borrow unused slots, but never
-exceed the overall limit. Within each pool eviction is least-recently-used.
-Eviction closes the native handle, not the logical store. Its next
-operation reopens it and runs normal recovery. WAL-enabled eviction preserves
-the durable WAL without forcing an SST flush; WAL-disabled eviction flushes
-atomically before closing.
+Before an open or write, aggregate memtable pressure can synchronously flush
+dirty idle stores until usage returns to the write-buffer target. A single
+drain runs at a time. It skips active operations, lazy iterators, and stores
+protected by publication barriers rather than waiting on their locks.
+Flush failures surface before the new operation begins.
 
-An active operation or lazy iterator pins its handle. Publication barriers
-also prevent eviction. When no eligible idle handle can make room, a new
-open fails before writing instead of waiting or closing a pinned handle.
-Finish or close iterators promptly. Scoped read-only snapshots still close
-at the end of their operation; they do not enter the writable-handle cache.
+Single-process stores retain their native handles and RocksDB `LOCK` until
+their owner explicitly closes them. Memory pressure never evicts a handle
+or substitutes a weaker locking protocol, so older binaries still see the
+native lock. Checkpoint retention is not discarded by pressure flushing.
+Scoped read-only snapshots and multi-process sessions retain their existing
+open/close behavior.
 
 This is a shared memory target, not a hard process-RSS limit. Concurrent
 writes and pinned blocks can temporarily exceed the cache capacity; native

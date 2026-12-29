@@ -26,8 +26,7 @@ object OpenIvmRocksDBConf {
     * of three quarters of its capacity (default 1g). Read once, from the Spark configuration of the application that opens
     * the first store: see [[OpenIvmRocksDBMemory]].
     */
-  val BlockCacheSizeKey   = "spark.openivm.rocksdb.blockCache.size"
-  val NativeStoreLimitKey = "spark.openivm.rocksdb.nativeStores.maxOpen"
+  val BlockCacheSizeKey = "spark.openivm.rocksdb.blockCache.size"
 
   /** Multi-process mode: when true, every catalog operation acquires a POSIX
     * file lock on `<dbPath>/openivm-jvm.lock`, opens RocksDB, performs the
@@ -37,8 +36,8 @@ object OpenIvmRocksDBConf {
     * rejects concurrent multi-process opens with `IOError: Resource temporarily
     * unavailable`, which OpenIVM reports as [[OpenIvmStateLockedException]].
     * Scans of other views' and sources' stores never need it: they read a
-    * read-only snapshot. Default `false` — single-JVM deployments cache native handles within the
-    * process-wide limit, reopening an evicted idle handle on demand.
+    * read-only snapshot. Default `false` — single-JVM deployments keep native handles and locks
+    * open for the lifetime of their registry owner.
     */
   val MultiProcessKey = "spark.openivm.rocksdb.multiProcess"
 

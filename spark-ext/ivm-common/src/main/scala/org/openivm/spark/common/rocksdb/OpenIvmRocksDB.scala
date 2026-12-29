@@ -596,18 +596,9 @@ final class OpenIvmRocksDB(
 ) {
   import OpenIvmRocksDB._
 
-  private val lockWaitMs               = math.max(0L, math.min(lockWait, conf.lockTimeoutMs))
-  private val writeMutex               = new ReentrantLock()
-  private val liveIterators            = new AtomicInteger()
-  @volatile private var nativeUseCount = 0
-
-  private[rocksdb] def nativeHandleReused: Boolean = nativeUseCount >= 2
-
-  private def touchNativeHandle(operation: String): Unit = {
-    if (writeMutex.getHoldCount == 1 && operation != "load" && nativeUseCount < 2)
-      nativeUseCount += 1
-    memory.touch(this)
-  }
+  private val lockWaitMs    = math.max(0L, math.min(lockWait, conf.lockTimeoutMs))
+  private val writeMutex    = new ReentrantLock()
+  private val liveIterators = new AtomicInteger()
   private final class BatchStats {
     var activeKeys: Long                                    = 0L
     var activeBytes: Long                                   = 0L
@@ -1374,13 +1365,11 @@ final class OpenIvmRocksDB(
       .setCreateMissingColumnFamilies(true)
       .setAtomicFlush(true)
       .setAllowFAllocate(false)
-      .setAvoidFlushDuringShutdown(conf.walEnabled)
       .setWritableFileMaxBufferSize(64L << 10)
       .setKeepLogFileNum(InfoLogFiles)
       .setWriteBufferManager(memory.writeBuffers)
     var openedDb: RocksDB = null
     try {
-      memory.reserve(this)
       openedDb = openNative(options, descriptors, handles)
       if (creates) OpenIvmStateBarrier.recordWrite(normalizedDbPath)
       dbHandle = openedDb
@@ -1395,6 +1384,7 @@ final class OpenIvmRocksDB(
       recoverLogicalTransactions()
       unconfirmedManifest = None
       versionValue = readCurrentVersion()
+      memory.register(this)
     } catch {
       case t: Throwable =>
         // A failed open must leave NO trace of a half-initialised handle. The
@@ -1424,7 +1414,7 @@ final class OpenIvmRocksDB(
     }
   }
 
-  private def closeInternal(flushBeforeClose: Boolean = true): Unit = {
+  private def closeInternal(): Unit = {
     val localDb               = dbHandle
     val localHandles          = columnFamilyHandles.values.toSeq
     var firstError: Throwable = null
@@ -1433,8 +1423,7 @@ final class OpenIvmRocksDB(
       if (localDb != null) {
         beforeCloseHookForTesting()
       }
-      if (localDb != null && dirtySinceFlush && (flushBeforeClose || !conf.walEnabled))
-        flushDirtyColumnFamilies(localDb)
+      if (localDb != null && dirtySinceFlush) flushDirtyColumnFamilies(localDb)
     } catch { case t: Throwable => firstError = t }
 
     try localHandles.foreach(closeQuietly)
@@ -1456,17 +1445,16 @@ final class OpenIvmRocksDB(
     if (firstError != null) throw firstError
   }
 
-  private[rocksdb] def tryEvictIdleNativeHandle(): Boolean =
+  private[rocksdb] def tryFlushIdleMemtables(): Boolean =
     if (writeMutex.isHeldByCurrentThread) false
     else
-      OpenIvmStateBarrier.tryWithDbIdleClose(normalizedDbPath) {
+      OpenIvmStateBarrier.tryWithDbIdleFlush(normalizedDbPath) {
         if (!writeMutex.tryLock()) false
         else
           try {
-            if (dbHandle == null || liveIterators.get() != 0) false
+            if (dbHandle == null || !dirtySinceFlush || liveIterators.get() != 0) false
             else {
-              OpenIvmCheckpointReuse.evict(this)
-              closeInternal(flushBeforeClose = false)
+              flushDirtyColumnFamilies(dbHandle)
               true
             }
           } finally writeMutex.unlock()
@@ -1474,8 +1462,7 @@ final class OpenIvmRocksDB(
 
   /** Wrap a body that needs the native RocksDB handle live for its duration.
     *
-    * In single-process mode this ensures the cached handle is open. An idle handle may be evicted by the
-    * process-wide native-store limit and reopened by a later operation.
+    * In single-process mode the native handle and its lock remain open until the owner closes the store.
     *
     * In multi-process mode this:
     *   1. acquires the external POSIX lock,
@@ -1487,12 +1474,14 @@ final class OpenIvmRocksDB(
     * Always holds the in-JVM `writeMutex` so within one JVM concurrent
     * threads serialise; the external lock then mutexes other JVMs.
     */
-  private[rocksdb] def withNativeHandle[A](operation: String)(body: => A): A =
+  private[rocksdb] def withNativeHandle[A](operation: String)(body: => A): A = {
+    if (operation == "load" || operation == "with_batch" || operation == "append_unsynced") memory.flushIdle()
     operation match {
       case "with_batch" | "append_unsynced" | "compact_range" =>
         OpenIvmStateBarrier.withDbMutation(normalizedDbPath) { withNativeHandleUnderBarrier(operation)(body) }
       case _ => OpenIvmStateBarrier.withDbOperation(normalizedDbPath) { withNativeHandleUnderBarrier(operation)(body) }
     }
+  }
 
   private def withNativeHandleUnderBarrier[A](operation: String)(body: => A): A = {
     if (!OpenIvmRocksDBTelemetry.isActive && !OpenIvmMetrics.enabled) {
@@ -1512,7 +1501,6 @@ final class OpenIvmRocksDB(
           }
         } else {
           if (dbHandle == null) openInternal()
-          touchNativeHandle(operation)
           body
         }
       }
@@ -1531,10 +1519,8 @@ final class OpenIvmRocksDB(
 
     def timedBody(): A = {
       val started = System.nanoTime()
-      try {
-        touchNativeHandle(operation)
-        body
-      } finally bodyNanos += System.nanoTime() - started
+      try body
+      finally bodyNanos += System.nanoTime() - started
     }
 
     def timedOpen(): Unit = {

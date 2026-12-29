@@ -19,8 +19,9 @@ For long-lived applications with many RocksDB stores, set
 `MALLOC_ARENA_MAX=2` in the startup environment of **every JVM that opens
 stores**, including the driver. This limits glibc's allocator arena count
 so freed native allocations can be reused without retaining a separate
-high-water mark for many threads. It complements the shared RocksDB memory
-budget; it is not a byte limit on live caches, write buffers, or total RSS.
+high-water mark for many threads. This mitigates allocator retention; it
+does not bound live caches, write buffers, aggregate store memory, or total
+RSS, and does not by itself resolve [#530](https://github.com/openivm/openivm-spark/issues/530).
 
 For a client-mode driver, export the setting before launching Spark:
 
@@ -56,8 +57,9 @@ call `mallopt` or trim the process allocator at runtime.
 
 This guidance is specific to glibc; do not assume it applies to other
 allocators or operating systems. Validate memory and throughput with the
-deployment's workload. See [state-storage memory accounting](../../docs/architecture/openivm-spark/7-state-storage-rocksdb-and-delta.md#driver-wide-native-memory)
-for the shared budget, native-handle limit, and allocations outside them.
+deployment's workload; a smaller arena count can change allocation
+contention. See the [glibc arena-limit documentation](https://sourceware.org/glibc/manual/latest/html_node/Memory-Allocation-Tunables.html)
+for the startup setting's scope.
 
 ## Native compiler
 

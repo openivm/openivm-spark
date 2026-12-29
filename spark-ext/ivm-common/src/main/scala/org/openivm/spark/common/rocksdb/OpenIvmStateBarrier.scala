@@ -616,7 +616,7 @@ private[openivm] object OpenIvmStateBarrier {
     }
   }
 
-  private[rocksdb] def tryWithDbIdleClose(dbPath: String)(body: => Boolean): Boolean = {
+  private[rocksdb] def tryWithDbIdleFlush(dbPath: String)(body: => Boolean): Boolean = {
     val checkpointPath = checkpointWorkerPath.get()
     if (checkpointPath != null) {
       if (checkpointPath == dbPath) body else false
@@ -695,10 +695,7 @@ private[openivm] object OpenIvmStateBarrier {
       OpenIvmMetrics.increment("state_sync.capture.serial")
       jobs.indices.foreach(capture)
     } else {
-      val memory = OpenIvmRocksDBMemory.shared
-      val count =
-        math.min(memory.maxOpenStores, math.min(jobs.size, math.min(4, Runtime.getRuntime.availableProcessors())))
-      memory.leaveHeadroom(count)
+      val count = math.min(jobs.size, math.min(4, Runtime.getRuntime.availableProcessors()))
       OpenIvmMetrics.increment("state_sync.capture.worker_pool")
       OpenIvmMetrics.updateHistogram("state_sync.capture.worker_pool.width", count.toLong)
       val pool        = Executors.newFixedThreadPool(count)
@@ -714,20 +711,8 @@ private[openivm] object OpenIvmStateBarrier {
               while (index < jobs.size && !stop.get()) {
                 val job = jobs(index)
                 checkpointWorkerPath.set(job._1)
-                var captureError: Throwable = null
                 try capture(index)
-                catch {
-                  case error: Throwable =>
-                    captureError = error
-                    throw error
-                } finally {
-                  try memory.releaseCheckpointHandle(job._1, count)
-                  catch {
-                    case cleanupError: Throwable =>
-                      if (captureError == null) throw cleanupError
-                      else captureError.addSuppressed(cleanupError)
-                  } finally checkpointWorkerPath.remove()
-                }
+                finally checkpointWorkerPath.remove()
                 index = next.getAndIncrement()
               }
             }

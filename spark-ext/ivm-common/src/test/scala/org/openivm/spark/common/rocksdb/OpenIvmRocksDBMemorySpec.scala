@@ -1,6 +1,14 @@
 package org.openivm.spark.common.rocksdb
 
-import org.rocksdb.{ColumnFamilyDescriptor, ColumnFamilyHandle, ColumnFamilyOptions, DBOptions, FlushOptions, RocksDB}
+import org.rocksdb.{
+  ColumnFamilyDescriptor,
+  ColumnFamilyHandle,
+  ColumnFamilyOptions,
+  DBOptions,
+  FlushOptions,
+  RocksDB,
+  RocksDBException
+}
 import org.scalatest.concurrent.Eventually
 import org.scalatest.funspec.AnyFunSpec
 import org.scalatest.matchers.should.Matchers
@@ -127,7 +135,7 @@ class OpenIvmRocksDBMemorySpec extends AnyFunSpec with Matchers with Eventually 
     }
   }
 
-  it("reclaims aggregate memtable charges across idle stores and dynamically created families") {
+  it("reclaims aggregate memtable charges without closing owners of idle stores and dynamically created families") {
     withMemory(256L << 20) { memory =>
       val stores = Array.tabulate(854)(i =>
         new OpenIvmRocksDB(
@@ -137,9 +145,9 @@ class OpenIvmRocksDBMemorySpec extends AnyFunSpec with Matchers with Eventually 
           memory = memory
         )
       )
-      val pool    = Executors.newFixedThreadPool(32)
-      val flushes = new AtomicInteger()
-      stores.foreach(_.setBeforeFlushHookForTesting(_ => flushes.incrementAndGet()))
+      val pool   = Executors.newFixedThreadPool(32)
+      val closes = new AtomicInteger()
+      stores.foreach(_.setBeforeCloseHookForTesting(() => { closes.incrementAndGet(); () }))
       try {
         stores
           .map(db =>
@@ -174,7 +182,11 @@ class OpenIvmRocksDBMemorySpec extends AnyFunSpec with Matchers with Eventually 
             memory.cache.getUsage should be <= memory.capacity
           }
         }
-        flushes.get() shouldBe 0
+        closes.get() shouldBe 0
+        val locked = intercept[RocksDBException] {
+          withDefaults(stores.head.path, readOnly = false)((_, _) => ())
+        }
+        OpenIvmStateLockedException.isLockConflict(locked) shouldBe true
       } finally {
         pool.shutdownNow()
         pool.awaitTermination(2, TimeUnit.MINUTES)
