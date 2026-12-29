@@ -60,7 +60,9 @@ in one Delta write (`calendar_window_new_day`). If the day already has rows,
 the existing key repair still applies. For ordinary source CDF and direct
 Delta subscriptions, the repair publishes only the difference between the old and new output bags:
 unchanged ranks produce no change-feed events, and duplicate changes retain
-their multiplicity. On an unpartitioned target Delta may
+their multiplicity. Replacement change files are written only when identical
+delete/insert images cancel; otherwise the repair retains Delta's original
+change feed, without a second writer. On an unpartitioned target Delta may
 copy unchanged rows from mixed files; declare `PARTITIONED BY (sale_day)` on
 the view itself when daily partitions fit the workload. Refresh does not
 change an existing target's layout.

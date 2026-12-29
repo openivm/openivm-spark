@@ -1,9 +1,14 @@
 package org.openivm.spark.commands
 
 import java.time.Instant
+import java.util.concurrent.ConcurrentLinkedQueue
 
+import org.apache.spark.OpenIvmCostCountBus
+import org.apache.spark.scheduler.{SparkListener, SparkListenerTaskEnd}
 import org.apache.spark.sql.functions.lit
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
+
+import scala.jdk.CollectionConverters._
 
 class CalendarRepairFeedSpec     extends CalendarRepairFeedCases(true)
 class CalendarRepairNoDvFeedSpec extends CalendarRepairFeedCases(false)
@@ -12,10 +17,35 @@ abstract class CalendarRepairFeedCases(dv: Boolean)
     extends IvmParitySpecBase(s"calendar-repair-feed-$dv")
     with CdfMode {
   override protected def extraSparkConf: Map[String, String] =
-    Map("spark.sql.session.timeZone" -> "UTC", "spark.openivm.delta.enableDeletionVectors" -> dv.toString)
+    Map(
+      "spark.sql.session.timeZone"                    -> "UTC",
+      "spark.openivm.delta.enableDeletionVectors"     -> dv.toString,
+      "spark.databricks.delta.history.metricsEnabled" -> "true",
+      "spark.databricks.delta.stats.collect"          -> "true"
+    )
+
+  private def writerStages(body: => Unit): Int = {
+    val stages = new ConcurrentLinkedQueue[Int]()
+    val sc     = spark.sparkContext
+    val listener = new SparkListener {
+      override def onTaskEnd(event: SparkListenerTaskEnd): Unit =
+        if (
+          event.taskType == "ResultTask" && event.taskInfo.successful && !event.taskInfo.speculative &&
+          event.taskMetrics != null && event.taskMetrics.outputMetrics.bytesWritten > 0L
+        ) stages.add(event.stageId)
+    }
+    OpenIvmCostCountBus.drain(sc)
+    sc.addSparkListener(listener)
+    try {
+      body
+      OpenIvmCostCountBus.drain(sc)
+      stages.iterator().asScala.toSet.size
+    } finally sc.removeSparkListener(listener)
+  }
 
   for (
     (label, incoming) <- Seq(
+      "expiry"              -> "",
       "late"                -> "(DATE '2026-03-07', 1, 999)",
       "mixed"               -> "(DATE '2026-03-07', 1, 998),(DATE '2026-03-09', 1, 999)",
       "reranked"            -> "(DATE '2026-03-07', 1, 0),(DATE '2026-03-07', 1, 0)",
@@ -55,9 +85,18 @@ abstract class CalendarRepairFeedCases(dv: Boolean)
         org.apache.spark.sql.delta.DeltaLog.forTable(spark, new org.apache.hadoop.fs.Path(mvDataLocation(mv)))
       target.update().metadata.configuration.get("delta.enableDeletionVectors").contains("true") shouldBe dv
       if (ordinary) sql(s"DELETE FROM $src WHERE $incoming")
-      else sql(s"INSERT INTO $src (d,k,id) VALUES $incoming")
-      val day = if (ordinary || label == "unchanged") 8 else 9
-      at(day)(refreshMv(mv))
+      else if (incoming.nonEmpty) sql(s"INSERT INTO $src (d,k,id) VALUES $incoming")
+      val day     = if (ordinary || label == "unchanged") 8 else 9
+      val writers = writerStages(at(day)(refreshMv(mv)))
+      val expectedWriters = label match {
+        case "unchanged"           => 0
+        case "expiry" | "reranked" => 1
+        // Predicate overwrite has two original Delta writers, unlike the skip-input MERGE.
+        case "ordinary_rerank"     => 2
+        case "ordinary_duplicates" => 3
+        case _                     => 2
+      }
+      withClue(s"$label all target and replacement CDF writers: ") { writers shouldBe expectedWriters }
       val text = query(src, f"DATE '2026-03-$day%02d'")
       assertMvCorrect(mv, text)
       val now = sql(text)
@@ -78,6 +117,17 @@ abstract class CalendarRepairFeedCases(dv: Boolean)
       val extra   = feed.exceptAll(expected).count()
       val missing = expected.exceptAll(feed).count()
       (extra, missing) shouldBe (0L, 0L)
+      val counts = feed.groupBy("_change_type").count().collect().map(r => r.getString(0) -> r.getLong(1)).toMap
+      val (deletes, inserts) = label match {
+        case "expiry"              => (100L, 0L)
+        case "late"                => (100L, 1L)
+        case "mixed"               => (100L, 2L)
+        case "reranked"            => (110L, 12L)
+        case "unchanged"           => (0L, 0L)
+        case "ordinary_duplicates" => (2L, 0L)
+        case "ordinary_rerank"     => (10L, 9L)
+      }
+      counts shouldBe Map("delete" -> deletes, "insert" -> inserts).filter(_._2 != 0L)
     } finally old.unpersist()
   }
 }

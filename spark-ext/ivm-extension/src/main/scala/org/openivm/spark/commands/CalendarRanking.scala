@@ -32,11 +32,10 @@ private[commands] object CalendarRanking extends PredicateHelper {
       write: DataFrame => Unit
   ): Unit =
     WindowRankOne.withStagedChanges(rows) { fresh =>
-      WindowRankOne.withStagedChanges(WindowPartitionKeys.changedImages(fresh, prior)) { images =>
-        if (!images.isEmpty)
-          WindowChangeFiles.withImages(head.metadata.id, head.version, images) {
-            DeltaWriteTransactions.fenced(head)(write(fresh))
-          }
+      WindowPartitionKeys.withChangedImages(fresh, prior) { (images, cancels) =>
+        def publish(): Unit = DeltaWriteTransactions.fenced(head)(write(fresh))
+        if (cancels) WindowChangeFiles.withImages(head.metadata.id, head.version, images)(publish())
+        else publish()
       }
     }
 
