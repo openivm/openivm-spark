@@ -384,20 +384,23 @@ class StrictGroupedCdfSpec extends IvmParitySpecBase("strict-grouped") with CdfM
       seed("sg_compatible", "sg_compatible")
       sql(s"CREATE MATERIALIZED VIEW $view $props REFRESH POLICY INCREMENTAL AS $body")
       sql("INSERT INTO sg_compatible VALUES ('2026-01-01','east','order','k1',true,2,'extra')")
-      refreshMv(view)
+      guarded(view).getAs[String]("outcome") shouldBe "incremental_executed"
       assertMvCorrect(view, body)
       val written = metadata(view)
-      MvCommandHelper.withSessionConf(spark, Map(zone -> "America/Los_Angeles")) {
-        guarded(view).getAs[String]("outcome") shouldBe "no_pending_deltas"
-        sql("INSERT INTO sg_compatible VALUES ('2026-01-01','east','order','k1',true,3,'transient')")
-        sql("DELETE FROM sg_compatible WHERE note='transient'")
-        guarded(view).getAs[String]("outcome") shouldBe "cdf_net_zero_skip"
-        sql("ALTER TABLE sg_compatible SET TBLPROPERTIES ('sg.marker'='unchanged')")
-        guarded(view).getAs[String]("outcome") shouldBe "noop_fast_exit"
-      }
+      guarded(view).getAs[String]("outcome") shouldBe "no_pending_deltas"
+      sql("INSERT INTO sg_compatible VALUES ('2026-01-01','east','order','k1',true,3,'transient')")
+      sql("DELETE FROM sg_compatible WHERE note='transient'")
+      guarded(view).getAs[String]("outcome") shouldBe "cdf_net_zero_skip"
+      sql("ALTER TABLE sg_compatible SET TBLPROPERTIES ('sg.marker'='unchanged')")
+      guarded(view).getAs[String]("outcome") shouldBe "noop_fast_exit"
       sql(s"CREATE OR REPLACE MATERIALIZED VIEW $view $strict AS $body")
       metadata(view).location shouldBe written.location
       mvDataVersion(view) shouldBe written.lastVersion
+      val promoted = state(view)
+      MvCommandHelper.withSessionConf(spark, Map(zone -> "America/Los_Angeles")) {
+        intercept[WindowPartitionKeys.Unproven](guarded(view)).getMessage should include(zone)
+      }
+      state(view) shouldBe promoted
       sql("DELETE FROM sg_compatible WHERE note='extra'")
       refresh(view, body, 1L, "NOT(code <=> 'k1')")
     }
