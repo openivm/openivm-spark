@@ -2663,7 +2663,7 @@ object StreamingTableMetadata {
       .map(_.asInt())
       .getOrElse(StreamingTableErrors.invalid(s"Manifest for $targetName has invalid '$field'"))
 
-  private[streaming] def writeNewAtomically(fs: FileSystem, path: Path, bytes: Array[Byte]): Unit = {
+  private[spark] def writeNewAtomically(fs: FileSystem, path: Path, bytes: Array[Byte]): Unit = {
     val parent = path.getParent
     if (parent == null)
       StreamingTableErrors.invalid(s"Cannot publish metadata without a parent directory: $path")

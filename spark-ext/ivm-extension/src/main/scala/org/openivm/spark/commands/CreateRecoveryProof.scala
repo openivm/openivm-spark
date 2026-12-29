@@ -39,6 +39,37 @@ private[commands] final class CreateRecoveryProof(
   private val fs   = path.getFileSystem(spark.sessionState.newHadoopConf())
 
   private def digest(target: Snapshot, views: String): Array[Byte] = {
+    definitionDigest(
+      target.deltaLog.dataPath.toString,
+      target.metadata.id,
+      target.version,
+      target.metadata.configuration,
+      views
+    )
+  }
+
+  def reservation(scope: String): String = {
+    val views =
+      RefreshEvidence.viewDefinitions(plan).getOrElse(throw new IllegalStateException("Unverifiable CREATE definition"))
+    val root  = OpenIvmStateSync.publicationBinding(spark)
+    val owner = root.destination.getOrElse(root.localRoot)
+    val fields =
+      Map("scope" -> scope, "owner" -> owner, "guarded" -> root.guarded.toString, "backed" -> backed.toString)
+    new String(
+      definitionDigest(StreamingTableMetadata.normalizePath(spark, location), "reservation-v1", -1L, fields, views),
+      java.nio.charset.StandardCharsets.US_ASCII
+    )
+  }
+
+  def recorded: Boolean = fs.exists(path)
+
+  private def definitionDigest(
+      dataPath: String,
+      tableId: String,
+      version: Long,
+      properties: Map[String, String],
+      views: String
+  ): Array[Byte] = {
     import CreateRecoveryProof.sorted
     val sync =
       if (StreamingDependencyWitness.configured(spark)) Some(OpenIvmStateSync.publicationBinding(spark))
@@ -49,9 +80,9 @@ private[commands] final class CreateRecoveryProof(
         sync.flatMap(_.destination).getOrElse(""),
         sync.exists(_.guarded).toString,
         FeatureGate.catalogBackend(spark),
-        target.deltaLog.dataPath.toString,
-        target.metadata.id,
-        target.version.toString,
+        dataPath,
+        tableId,
+        version.toString,
         command.originalQueryText,
         command.refreshPolicy.sql,
         command.provider.getOrElse("delta"),
@@ -67,7 +98,7 @@ private[commands] final class CreateRecoveryProof(
       command.clusterColumns.toArray,
       command.partitionColumns.toArray,
       sorted(command.properties),
-      sorted(target.metadata.configuration)
+      sorted(properties)
     )
     RewriteLineage
       .sha256Utf8(CreateRecoveryProof.json.writeValueAsString(definition))
