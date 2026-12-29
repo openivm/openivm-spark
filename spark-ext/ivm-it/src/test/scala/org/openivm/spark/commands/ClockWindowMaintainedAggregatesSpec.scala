@@ -281,24 +281,33 @@ class ClockWindowMaintainedAggregatesSpec extends IvmParitySpecBase("clock-windo
   }
 
   it("maintains a scalar count over union branches at their independent source versions") {
-    val left  = "cwma_union_l"
-    val right = "cwma_union_r"
-    val view  = "cwma_union_v"
-    Seq(left, right).foreach(table => sql(s"CREATE TABLE $table (v INT) USING DELTA"))
-    sql(s"INSERT INTO $left VALUES (2), (2), (NULL)")
-    sql(s"INSERT INTO $right VALUES (2), (NULL)")
-    val query = s"""WITH parameters AS (SELECT current_timestamp() AS as_of)
-                   |SELECT c.n, p.as_of FROM (
-                   |  SELECT COUNT(v) AS n FROM (SELECT v FROM $left UNION ALL SELECT v FROM $right) u
-                   |) c CROSS JOIN parameters p""".stripMargin
-    created(view, query)
-    outcomes(refreshed(view, query, days(1))) shouldBe Map(left -> "rebuilt:no_state", right -> "rebuilt:no_state")
-    sql(s"INSERT INTO $right VALUES (7), (7), (NULL)")
-    outcomes(refreshed(view, query, days(2))) shouldBe Map(left -> "reused", right -> "updated")
-    sql(s"DELETE FROM $left")
-    outcomes(refreshed(view, query, days(3))) shouldBe Map(left -> "updated", right -> "reused")
-    sql(s"DELETE FROM $right")
-    outcomes(refreshed(view, query, days(4))) shouldBe Map(left -> "reused", right -> "updated")
+    Seq("column" -> "v", "rows" -> "*").foreach { case (suffix, argument) =>
+      val left  = s"cwma_union_${suffix}_l"
+      val right = s"cwma_union_${suffix}_r"
+      val view  = s"cwma_union_${suffix}_v"
+      Seq(left, right).foreach(table => sql(s"CREATE TABLE $table (v INT) USING DELTA"))
+      sql(s"INSERT INTO $left VALUES (2), (2), (NULL)")
+      sql(s"INSERT INTO $right VALUES (2), (NULL)")
+      val query = s"""WITH parameters AS (SELECT current_timestamp() AS as_of)
+                     |SELECT c.n, p.as_of FROM (
+                     |  SELECT COUNT($argument) AS n FROM (SELECT v FROM $left UNION ALL SELECT v FROM $right) u
+                     |) c CROSS JOIN parameters p""".stripMargin
+      created(view, query)
+      val first = refreshed(view, query, days(1))
+      inputs(first.path("clock_window"), "lookups") shouldBe empty
+      inputs(first.path("clock_window"), "maintained") shouldBe Set(left, right)
+      outcomes(first) shouldBe Map(left -> "rebuilt:no_state", right -> "rebuilt:no_state")
+      sql(s"INSERT INTO $right VALUES (7), (7), (NULL)")
+      outcomes(refreshed(view, query, days(2))) shouldBe Map(left -> "reused", right -> "updated")
+      sql(s"UPDATE $right SET v = NULL WHERE v = 7")
+      outcomes(refreshed(view, query, days(3))) shouldBe Map(left -> "reused", right -> "updated")
+      sql(s"DELETE FROM $left")
+      outcomes(refreshed(view, query, days(4))) shouldBe Map(left -> "updated", right -> "reused")
+      sql(s"DELETE FROM $right")
+      outcomes(refreshed(view, query, days(5))) shouldBe Map(left -> "reused", right -> "updated")
+      sql(s"INSERT INTO $left VALUES (NULL), (NULL)")
+      outcomes(refreshed(view, query, days(6))) shouldBe Map(left -> "updated", right -> "reused")
+    }
   }
 
   it("maintains the count and last arrival of joined facts with nonunique mapping keys") {
