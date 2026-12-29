@@ -761,7 +761,7 @@ private[commands] object DeltaInputRefresh {
     val legacyExact   = DeltaInputs.unmarkedExact(meta.properties(Property), winner)
     val windowSources = pinned.sources.filter(program.plan.textWindow).map(_.name).toSet
     def windowCut(inputs: CdfCreateSnapshots.Captured, clock: String, encoded: String) =
-      new ExactTextCdf.ClockedWindow(meta, inputs, clock, Some(encoded))
+      new ExactTextCdf.ClockedWindow(spark, meta, inputs, clock, Some(encoded))
     lazy val priorWindow =
       windowCut(pinned.atVersions(positions), meta.properties(ClockedCdf.Property), meta.properties(Property))
     val proveWindow = !replaced && program.proofQuery.isEmpty &&
@@ -837,6 +837,33 @@ private[commands] object DeltaInputRefresh {
             None
         }
       } else None
+    // A subscription's committed logical rows include retained deletes. Replaying the
+    // physical source versions instead would report those accepted rows as corruption.
+    val proveGroups = program.proveGroups && !exactText && program.proofQuery.isEmpty
+    if (
+      proveGroups && !replaced && !recovering && !unprovenTarget && !priorWindow.known &&
+      (pinned.versions != positions || EvaluationClock.dependsOn(query))
+    ) {
+      require(committed.versions == positions, "Delta input cursor differs from the committed cut")
+      try {
+        profile.timeStep("stored_rows_proof") {
+          ClockedCdf.verifyBaseline(
+            spark,
+            DeltaInputs.expanded(query),
+            previous,
+            committed,
+            snapshot,
+            stored,
+            storedProof = true
+          )
+        }
+        priorWindow.remember(meta.lastVersion)
+      } catch {
+        case changed: ExactTextCdf.StoredRowsChanged => changedRows = Some(changed)
+        case NonFatal(missing) if CdfChangeAvailability.isChangeDataUnavailable(missing) =>
+          unreadableCut = Some(CdfChangeAvailability.unreadableCut(missing))
+      }
+    }
     val unprovenRows = unprovenTarget || changedRows.nonEmpty || unreadableCut.nonEmpty
     val exactOutput  = exact.nonEmpty || windowSources.nonEmpty || unprovenRows && exactText
     lazy val checkChild = LatestDistinctSnapshot.textOutput(program.plan) &&
@@ -1118,7 +1145,9 @@ private[commands] object DeltaInputRefresh {
           originalTables = cut.originalTables,
           reconcileOwners = cut.reconcileOwners,
           agedPrior = Option(staging).filter(_.sources.nonEmpty),
-          policies = cut.policies
+          policies = cut.policies,
+          // A recovered or replaced cut reads its inputs anew, so only a whole recompute proves its rows.
+          regional = cut.recoveryReason.isEmpty && cut.replaced.isEmpty
         )
         try
           program
@@ -1217,13 +1246,21 @@ private[commands] object DeltaInputRefresh {
         val (outcome, reason) =
           if (cut.recoveryReason.contains(StateLag)) Full -> Some(StateLag)
           else if (cut.overwrite) Repair -> Some(cut.recoveryReason.getOrElse(Reset))
+          else if (update.repaired().nonEmpty) Repair -> Some(ClockWindow.RepairedReason)
           else if (after.version == base && cut.active.nonEmpty && program.plan.unchanged(previous))
             "cdf_net_zero_skip"       -> None
           else "incremental_executed" -> Some(update.step)
-        result(meta, cut.pinned, after.version, cut.encoded, clock, outcome, reason, scope)
+        val nextMeta =
+          if (program.plan.isInstanceOf[ClockWindow.Recompute] && FeatureGate.clockWindowRegionProofEnabled(spark))
+            meta.copy(properties =
+              meta.properties ++ ExactTextCdf.clockWindowRows(spark, meta, tableId, after.version, clock)
+            )
+          else meta
+        result(nextMeta, cut.pinned, after.version, cut.encoded, clock, outcome, reason, scope)
     }
     exact.foreach(_.remember(completed.meta.lastVersion))
-    if (windowSources.nonEmpty)
+    // A quiet subscription need not read the target, but cannot certify it for the next active cut.
+    if (if (proveGroups) priorWindow.known else windowSources.nonEmpty)
       windowCut(cut.pinned, clock, cut.encoded).remember(completed.meta.lastVersion)
     completed.copy(exactText = exactOutput)
   }

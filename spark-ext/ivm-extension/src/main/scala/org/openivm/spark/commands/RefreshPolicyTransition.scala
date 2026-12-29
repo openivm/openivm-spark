@@ -660,6 +660,14 @@ private[commands] object RefreshPolicyTransition {
         if (!NestedGroups.nested(plan)) None
         else dry.map(result => NestedGroupChanges.proof(result.compiled.sql))
       val findings = Incrementalization.determinism(spark, plan, varying, memo) ++
+        Incrementalization.deduplicatedLookup(
+          spark,
+          plan,
+          policy,
+          meta.refreshType,
+          ChangePropagationFactory.forSession(spark),
+          distinctProof
+        ) ++
         ((if (carried) Nil else Seq(plan)) ++ restored.toSeq).flatMap { refreshed =>
           Incrementalization.windowOverWindow(
             refreshed,
@@ -673,13 +681,6 @@ private[commands] object RefreshPolicyTransition {
             policy,
             meta.refreshType,
             ChangePropagationFactory.forSession(spark)
-          ) ++ Incrementalization.deduplicatedLookup(
-            spark,
-            refreshed,
-            policy,
-            meta.refreshType,
-            ChangePropagationFactory.forSession(spark),
-            distinctProof
           ) ++ Incrementalization.nestedGroups(refreshed, policy, meta.refreshType, groupProof)
         }.distinct
       if (findings.nonEmpty) reject(meta, policy, findings.head.code + Incrementalization.lines(findings))
@@ -697,7 +698,8 @@ private[commands] object RefreshPolicyTransition {
         dry.fold(Seq.empty[String])(_.rewrittenStatements),
         sources,
         schemas,
-        meta.properties.get(OrdinalSuffix.UniquePrefixKey).fold(Seq.empty[String])(OrdinalSuffix.decodePrefix)
+        meta.properties.get(OrdinalSuffix.UniquePrefixKey).fold(Seq.empty[String])(OrdinalSuffix.decodePrefix),
+        groupedPlan = GroupedWindowStatePlan.load(spark, metaName(meta.name), meta, schemas).nonEmpty
       )
       if (untraced.nonEmpty) reject(meta, policy, untraced.head.code + Incrementalization.lines(untraced))
       // So do they a grouped join whose STRICT refresh can't key the groups it recomputes (#498).

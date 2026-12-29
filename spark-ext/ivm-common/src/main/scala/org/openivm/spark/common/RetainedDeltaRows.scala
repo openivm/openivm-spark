@@ -466,6 +466,9 @@ private[spark] object RetainedDeltaRows {
     ()
   }
 
+  def holds(spark: SparkSession, view: String, head: Head): Boolean =
+    new java.io.File(statePath(spark, view)).isDirectory && open(spark, view).get(Family, key(head.id, -1)).nonEmpty
+
   private def verifiedParent(db: OpenIvmRocksDB, head: Head, identity: String)(
       visit: (String, Array[Byte], Array[Byte]) => Unit
   ): Option[Head] = {

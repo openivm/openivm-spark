@@ -254,6 +254,10 @@ A lookup remap can remove one group key and add another for the same fact.
 A query that keeps a subquery predicate, which that scope can't replay row by
 row, refreshes through its compiled program instead.
 
+A `CLOCK_WINDOW_RECOMPUTE` refresh that found and rewrote stored rows outside
+the region it could rewrite reports `outcome=correctness_repair_executed` with
+`reason=stored_rows_repaired` (#597).
+
 For a [relation-local Delta input](MATERIALIZED_VIEWS.md#relation-local-delta-inputs),
 the seven columns stay unchanged. A whole-source reset has exactly
 `outcome=correctness_repair_executed` and `reason=whole_source_overwrite`,

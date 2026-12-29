@@ -107,6 +107,10 @@ private[spark] object CdfCreateSnapshots {
       // A skipped delete can empty the Delta table while its retained rows still drive a future clock tick.
       new Captured(sources, locked, emptySources -- rows.keySet, rows, prior, paths)
 
+    /** This cut with the input `name` read as `rows` and every other input read as before. */
+    private[commands] def withInput(name: String, rows: () => DataFrame): Captured =
+      new Captured(sources, locked, emptySources - name, retained + (name -> rows), previous, paths)
+
     private[commands] def hasLogicalInputs: Boolean = previous.nonEmpty
 
     private[commands] def emptyExactInput(spark: SparkSession, name: String): Boolean =
