@@ -5,11 +5,11 @@ import org.rocksdb.{
   Checkpoint,
   ColumnFamilyDescriptor,
   ColumnFamilyHandle,
-  ColumnFamilyOptions,
   CompactRangeOptions,
   DBOptions,
   FlushOptions,
   Options,
+  ReadOptions,
   RocksDB,
   RocksDBException,
   WriteBatch,
@@ -22,7 +22,7 @@ import java.nio.ByteBuffer
 import java.nio.file.{FileAlreadyExistsException, Files, Path, Paths, StandardCopyOption, StandardOpenOption}
 import java.nio.file.attribute.BasicFileAttributes
 import java.util.Base64
-import java.util.concurrent.atomic.{AtomicBoolean, AtomicLong}
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicLong}
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.locks.ReentrantLock
 import scala.jdk.CollectionConverters._
@@ -279,8 +279,11 @@ object OpenIvmRocksDB {
   private def readOnly[A](path: Path, checkpoint: Option[Path])(
       inspect: (RocksDB, Map[String, ColumnFamilyHandle]) => A
   ): A = {
-    val options       = new Options()
-    val familyOptions = new ColumnFamilyOptions()
+    val options = new Options()
+    val dbOptions = new DBOptions()
+      .setMaxOpenFiles(SnapshotMaxOpenFiles)
+      .setWriteBufferManager(OpenIvmRocksDBMemory.shared.writeBuffers)
+    val familyOptions = OpenIvmRocksDBMemory.shared.familyOptions()
     val handles       = new java.util.ArrayList[ColumnFamilyHandle]()
     var db: RocksDB   = null
     try {
@@ -294,7 +297,7 @@ object OpenIvmRocksDB {
           throw new IOException(Incomplete)
       }
       val descriptors = families.asScala.map(name => new ColumnFamilyDescriptor(name, familyOptions))
-      db = RocksDB.openReadOnly(path.toString, descriptors.asJava, handles)
+      db = RocksDB.openReadOnly(dbOptions, path.toString, descriptors.asJava, handles)
       inspect(db, names.zip(handles.asScala).toMap)
     } catch {
       case error: RocksDBException => throw new IOException(Incomplete, error)
@@ -302,6 +305,7 @@ object OpenIvmRocksDB {
       handles.asScala.foreach(closeQuietly)
       closeQuietly(db)
       familyOptions.close()
+      dbOptions.close()
       options.close()
     }
   }
@@ -478,10 +482,12 @@ object OpenIvmRocksDB {
     val dir             = Paths.get(path)
     def absent: Boolean = !Files.isRegularFile(dir.resolve("CURRENT"))
     if (absent) return CommittedRead.Absent
-    val committed     = committedTransactions(dir.resolve("openivm-manifests"))
-    val listOptions   = new Options()
-    val options       = new DBOptions().setMaxOpenFiles(SnapshotMaxOpenFiles)
-    val familyOptions = new ColumnFamilyOptions()
+    val committed   = committedTransactions(dir.resolve("openivm-manifests"))
+    val listOptions = new Options()
+    val options = new DBOptions()
+      .setMaxOpenFiles(SnapshotMaxOpenFiles)
+      .setWriteBufferManager(OpenIvmRocksDBMemory.shared.writeBuffers)
+    val familyOptions = OpenIvmRocksDBMemory.shared.familyOptions()
     val handles       = new java.util.ArrayList[ColumnFamilyHandle]()
     var db: RocksDB   = null
     try {
@@ -579,17 +585,29 @@ object OpenIvmRocksDB {
   *
   * @param lockWait how long an open waits for another process to release the store's RocksDB lock before it
   *                 fails with [[OpenIvmStateLockedException]]; bounded by the configured lock timeout
+  * @param memory   the block cache and write buffer manager the store shares, by default the process's (#530)
   */
 final class OpenIvmRocksDB(
     dbPath: String,
     val conf: OpenIvmRocksDBConf,
     columnFamilies: Seq[String],
-    lockWait: Long = OpenIvmRocksDB.DefaultLockWaitMs
+    lockWait: Long = OpenIvmRocksDB.DefaultLockWaitMs,
+    memory: OpenIvmRocksDBMemory = OpenIvmRocksDBMemory.shared
 ) {
   import OpenIvmRocksDB._
 
-  private val lockWaitMs = math.max(0L, math.min(lockWait, conf.lockTimeoutMs))
-  private val writeMutex = new ReentrantLock()
+  private val lockWaitMs               = math.max(0L, math.min(lockWait, conf.lockTimeoutMs))
+  private val writeMutex               = new ReentrantLock()
+  private val liveIterators            = new AtomicInteger()
+  @volatile private var nativeUseCount = 0
+
+  private[rocksdb] def nativeHandleReused: Boolean = nativeUseCount >= 2
+
+  private def touchNativeHandle(operation: String): Unit = {
+    if (writeMutex.getHoldCount == 1 && operation != "load" && nativeUseCount < 2)
+      nativeUseCount += 1
+    memory.touch(this)
+  }
   private final class BatchStats {
     var activeKeys: Long                                    = 0L
     var activeBytes: Long                                   = 0L
@@ -1105,7 +1123,14 @@ final class OpenIvmRocksDB(
     private val rocksIterator = localDb.newIterator(handle)
     private var done          = false
 
-    rocksIterator.seek(prefix)
+    liveIterators.incrementAndGet()
+    try rocksIterator.seek(prefix)
+    catch {
+      case error: Throwable =>
+        try close()
+        catch { case cleanupError: Throwable => error.addSuppressed(cleanupError) }
+        throw error
+    }
 
     override def hasNext: Boolean = {
       if (done) {
@@ -1136,7 +1161,8 @@ final class OpenIvmRocksDB(
     override def close(): Unit =
       if (!done) {
         done = true
-        rocksIterator.close()
+        try rocksIterator.close()
+        finally liveIterators.decrementAndGet()
       }
   }
 
@@ -1336,20 +1362,25 @@ final class OpenIvmRocksDB(
       declaredColumnFamilies.exists(name => !existingColumnFamilies.contains(name))
     val allColumnFamilies = (existingColumnFamilies ++ declaredColumnFamilies).distinct
     val descriptors = allColumnFamilies.map { name =>
-      new ColumnFamilyDescriptor(RocksDBCodec.utf8(name), new ColumnFamilyOptions())
+      new ColumnFamilyDescriptor(RocksDBCodec.utf8(name), memory.familyOptions())
     }
     val handles = new java.util.ArrayList[ColumnFamilyHandle]()
     // RocksDB reserves 1.1 times the 64 MiB write buffer for each WAL and 4 MiB for each MANIFEST it writes, and an
     // open store keeps both, about 74 MiB for a few KiB of state. Writing without the reservation changes no byte and
     // no sync. Each open also starts a new info log, of which RocksDB keeps 1,000 by default.
+    // A WAL's separate 1 MiB file buffer is outside the shared write-buffer manager, so cap it independently.
     val options = new DBOptions()
       .setCreateIfMissing(true)
       .setCreateMissingColumnFamilies(true)
       .setAtomicFlush(true)
       .setAllowFAllocate(false)
+      .setAvoidFlushDuringShutdown(conf.walEnabled)
+      .setWritableFileMaxBufferSize(64L << 10)
       .setKeepLogFileNum(InfoLogFiles)
+      .setWriteBufferManager(memory.writeBuffers)
     var openedDb: RocksDB = null
     try {
+      memory.reserve(this)
       openedDb = openNative(options, descriptors, handles)
       if (creates) OpenIvmStateBarrier.recordWrite(normalizedDbPath)
       dbHandle = openedDb
@@ -1385,6 +1416,7 @@ final class OpenIvmRocksDB(
         dirtySinceFlush = false
         dirtyColumnFamilies = Set.empty
         versionValue = 0L
+        memory.release(this)
         throw t
     } finally {
       descriptors.foreach(descriptor => closeQuietly(descriptor.getOptions))
@@ -1392,7 +1424,7 @@ final class OpenIvmRocksDB(
     }
   }
 
-  private def closeInternal(): Unit = {
+  private def closeInternal(flushBeforeClose: Boolean = true): Unit = {
     val localDb               = dbHandle
     val localHandles          = columnFamilyHandles.values.toSeq
     var firstError: Throwable = null
@@ -1401,7 +1433,8 @@ final class OpenIvmRocksDB(
       if (localDb != null) {
         beforeCloseHookForTesting()
       }
-      if (localDb != null && dirtySinceFlush) flushDirtyColumnFamilies(localDb)
+      if (localDb != null && dirtySinceFlush && (flushBeforeClose || !conf.walEnabled))
+        flushDirtyColumnFamilies(localDb)
     } catch { case t: Throwable => firstError = t }
 
     try localHandles.foreach(closeQuietly)
@@ -1417,16 +1450,32 @@ final class OpenIvmRocksDB(
       dbHandle = null
       dirtySinceFlush = false
       dirtyColumnFamilies = Set.empty
+      memory.release(this)
     }
 
     if (firstError != null) throw firstError
   }
 
+  private[rocksdb] def tryEvictIdleNativeHandle(): Boolean =
+    if (writeMutex.isHeldByCurrentThread) false
+    else
+      OpenIvmStateBarrier.tryWithDbIdleClose(normalizedDbPath) {
+        if (!writeMutex.tryLock()) false
+        else
+          try {
+            if (dbHandle == null || liveIterators.get() != 0) false
+            else {
+              OpenIvmCheckpointReuse.evict(this)
+              closeInternal(flushBeforeClose = false)
+              true
+            }
+          } finally writeMutex.unlock()
+      }
+
   /** Wrap a body that needs the native RocksDB handle live for its duration.
     *
-    * In single-process mode this just ensures the cached handle is open;
-    * the handle is NOT closed afterwards (kept hot for the lifetime of the
-    * Spark application).
+    * In single-process mode this ensures the cached handle is open. An idle handle may be evicted by the
+    * process-wide native-store limit and reopened by a later operation.
     *
     * In multi-process mode this:
     *   1. acquires the external POSIX lock,
@@ -1463,6 +1512,7 @@ final class OpenIvmRocksDB(
           }
         } else {
           if (dbHandle == null) openInternal()
+          touchNativeHandle(operation)
           body
         }
       }
@@ -1481,8 +1531,10 @@ final class OpenIvmRocksDB(
 
     def timedBody(): A = {
       val started = System.nanoTime()
-      try body
-      finally bodyNanos += System.nanoTime() - started
+      try {
+        touchNativeHandle(operation)
+        body
+      } finally bodyNanos += System.nanoTime() - started
     }
 
     def timedOpen(): Unit = {
@@ -1650,7 +1702,7 @@ final class OpenIvmRocksDB(
   private[common] def ensureColumnFamilyInBatch(name: String): Unit = {
     require(activeBatchStats.get() != null, "Column family creation requires a write batch")
     if (!columnFamilyHandles.contains(name)) {
-      val options = new ColumnFamilyOptions()
+      val options = memory.familyOptions()
       try {
         val handle = dbHandle.createColumnFamily(new ColumnFamilyDescriptor(RocksDBCodec.utf8(name), options))
         columnFamilyHandles += name -> handle
@@ -1736,7 +1788,8 @@ final class OpenIvmRocksDB(
     withNativeHandle("latest_sequence")(dbHandle.getLatestSequenceNumber)
 
   /** The column families open in this store. */
-  private[rocksdb] def familyNames: Set[String] = columnFamilyHandles.keySet
+  private[rocksdb] def familyNames: Set[String] =
+    withNativeHandle("family_names")(columnFamilyHandles.keySet)
 
   /** Inspect user keys, not payloads: a retained input block can be tens of MiB. */
   private[common] def onlyUserKeys(allowedFamilies: Set[String])(accept: (String, Array[Byte]) => Boolean): Boolean =
@@ -1883,6 +1936,24 @@ final class OpenIvmRocksDB(
         } finally iterator.close()
       }
     }
+
+  /** [[get]] without adding the value's blocks to the block cache every store shares: for a large value read once,
+    * such as a block of a retained chain, which would otherwise evict what the other stores read again.
+    */
+  def getUncached(columnFamily: String, key: Array[Byte]): Option[Array[Byte]] = withNativeHandle("get") {
+    val options = new ReadOptions().setFillCache(false)
+    try {
+      val value = Option(dbHandle.get(cf(columnFamily), options, key))
+      value.foreach(bytes =>
+        OpenIvmMetrics.recordColumnFamilyRead(columnFamily, key.length.toLong + bytes.length.toLong)
+      )
+      value
+    } finally options.close()
+  }
+
+  /** An integer RocksDB property of one column family, such as `rocksdb.block-cache-capacity`. */
+  private[rocksdb] def propertyForTesting(columnFamily: String, name: String): Long =
+    withNativeHandle("property")(dbHandle.getLongProperty(cf(columnFamily), name))
 
   /** Fetch several keys from one column family under one native-handle scope.
     * The result preserves input order and represents missing keys as `None`.
@@ -2060,10 +2131,6 @@ final class OpenIvmRocksDB(
 
   def sstFileCount: Int = {
     if (closed) 0
-    else if (conf.multiProcess) {
-      withNativeHandle("sst_file_count")(sstFileCountInternal(dbHandle))
-    } else {
-      sstFileCountInternal(ensureLoaded())
-    }
+    else withNativeHandle("sst_file_count")(sstFileCountInternal(dbHandle))
   }
 }

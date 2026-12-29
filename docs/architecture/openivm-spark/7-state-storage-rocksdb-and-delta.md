@@ -61,6 +61,63 @@ ______________________________________________________________________
 
 ## 7.2 On-disk layout
 
+### Driver-wide native memory
+
+All OpenIVM stores in a JVM share one block cache and write-buffer manager.
+Set `spark.openivm.rocksdb.blockCache.size` in the application's Spark
+configuration before its first store opens (default `1g`). Write buffers
+target three quarters of that capacity and are charged to the same cache as data, index,
+and Bloom-filter blocks. Read-only opens and dynamically created column
+families use that cache too. Retained payload reads do not populate it.
+
+Four-KiB allocation arenas avoid reserving large buffers in hundreds of
+mostly idle families. The native shared flush pool is raised to at least sixteen
+workers; OpenIVM does not synchronously flush every store under pressure.
+The write-buffer manager requests background flushes without stalling a
+writer on allocations held by unrelated idle stores. RocksDB's ordinary
+per-store compaction backpressure remains unchanged; OpenIVM adds no
+write-admission timeout. Atomic cross-family flush remains enabled.
+Writable-file buffers are capped at 64 KiB per file: open WALs otherwise
+retain up to 1 MiB each outside the shared write-buffer manager.
+
+Writable native handles also share a process-wide limit: by default one per
+MiB of configured cache capacity, with a minimum of 32 (1024 at the default
+cache size). Set `spark.openivm.rocksdb.nativeStores.maxOpen` before the first
+store opens to override it; zero selects the automatic limit. One-use stores
+start in a probationary pool targeted at one idle handle. A second outermost native operation other than
+`load` promotes a logical store, including after eviction. Nested operations
+in one session do not count as repeated use. Admission first reclaims idle
+probationary handles, so one-use stores do not fill the repeatedly used pool.
+Pinned probationary handles may temporarily borrow unused slots, but never
+exceed the overall limit. Within each pool eviction is least-recently-used.
+Eviction closes the native handle, not the logical store. Its next
+operation reopens it and runs normal recovery. WAL-enabled eviction preserves
+the durable WAL without forcing an SST flush; WAL-disabled eviction flushes
+atomically before closing.
+
+An active operation or lazy iterator pins its handle. Publication barriers
+also prevent eviction. When no eligible idle handle can make room, a new
+open fails before writing instead of waiting or closing a pinned handle.
+Finish or close iterators promptly. Scoped read-only snapshots still close
+at the end of their operation; they do not enter the writable-handle cache.
+
+This is a shared memory target, not a hard process-RSS limit. Concurrent
+writes and pinned blocks can temporarily exceed the cache capacity; native
+allocator retention, open-store metadata, JVM memory, and other native
+libraries require additional driver overhead. Increasing the number of open
+stores does not create another cache budget. Undersizing the shared budget
+amplifies flush and compaction work, so size driver overhead and the
+cache for the deployment's store count and concurrency.
+
+On Linux/glibc, deploy each store-opening JVM with `MALLOC_ARENA_MAX=2`
+already set at process startup. This controls allocator retention, not
+live RocksDB budgets. See the [driver and executor startup guidance](../../../spark-ext/docs/ACTIVATION.md#rocksdb-allocator-environment-linuxglibc)
+for platform-specific configuration and the `GLIBC_TUNABLES` alternative.
+
+These options do not change keys, values, transaction decisions, or SST
+format. Existing stores open without rebuilding, and an older build can
+still read newly written SSTs.
+
 The warehouse root is Spark's `spark.sql.warehouse.dir`, normalized to a local
 filesystem path before RocksDB opens it.  The current implementation requires
 RocksDB paths to be local: `RocksDBCodec.requireLocalPath` rejects remote URI
@@ -106,7 +163,7 @@ trigger tables used to wake FullRefresh-demoted downstream MVs.
 | `_openivm/mvs/<safe>/rocksdb`                 | Per-MV metadata database.                      | `MvCatalog.upsert`.                                                    | `RefreshMaterializedViewCommand`.                                         | Removed by `MvCatalog.remove`; also closed in registry.                              |
 | `_openivm/mvs/<safe>/rocksdb` CF `meta`       | Fixed metadata keys for `MvMetadata`.          | `MvCatalog.writeMetadata`.                                             | `MvCatalog.readMetadata`.                                                 | Updated at CREATE and when `last_version` advances.                                  |
 | `_openivm/mvs/<safe>/rocksdb` CF `properties` | User and internal TBLPROPERTIES.               | `MvCatalog.rewriteProperties`.                                         | Refresh path, count cleanup, compile cache, watermarks.                   | Rewritten atomically as a map.                                                       |
-| `_openivm/mvs/<safe>/rocksdb` CF `consumed`   | Per-MV consumed staging paths.                 | `MvCatalog.finalizeIntercept` or `StagingCatalog.markConsumed`.         | `StagingCatalog.collectFor`, `hasPendingDeltas`, `pruneAfterRefresh`.     | Receipts are retained while their staging paths remain referenced.                   |
+| `_openivm/mvs/<safe>/rocksdb` CF `consumed`   | Per-MV consumed staging paths.                 | `MvCatalog.finalizeIntercept` or `StagingCatalog.markConsumed`.        | `StagingCatalog.collectFor`, `hasPendingDeltas`, `pruneAfterRefresh`.     | Receipts are retained while their staging paths remain referenced.                   |
 | `_openivm/tables/<safe>/rocksdb`              | Per-source staging index database.             | `StagingCatalog.record`.                                               | `StagingCatalog.collectFor`.                                              | Created on first captured DML for a table.                                           |
 | `_openivm/tables/<safe>/rocksdb` CF `staging` | Pending staging delta index.                   | DML interception and MV cascade record.                                | Refresh collect path.                                                     | Each reader needs a receipt or a proven CREATE cut before refresh can prune.         |
 | `_openivm/triggers/<safe>/<uuid>`             | Empty Delta trigger for non-cascade upstreams. | `postRefreshCleanup`.                                                  | Downstream FullRefresh-demoted MV only observes presence.                 | No central GC besides DROP/pruning paths.                                            |
@@ -208,19 +265,19 @@ source name reconstructs the dependent MV list.
 
 ### Per-MV database: `_openivm/mvs/<safe>/rocksdb`
 
-| RocksDB instance              | CF           | Key schema                  | Value schema                | Producer                      | Consumer                                               |
-| ----------------------------- | ------------ | --------------------------- | --------------------------- | ----------------------------- | ------------------------------------------------------ |
-| `_openivm/mvs/<safe>/rocksdb` | `meta`       | `name`                      | serialized MV name UTF-8    | `MvCatalog.writeMetadata`     | `MvCatalog.readMetadata`                               |
-| `_openivm/mvs/<safe>/rocksdb` | `meta`       | `query_sql`                 | original MV body UTF-8      | CREATE MV                     | Refresh compile fallback, FullRefresh path             |
-| `_openivm/mvs/<safe>/rocksdb` | `meta`       | `refresh_type`              | integer as UTF-8            | CREATE MV                     | Refresh path dispatch                                  |
-| `_openivm/mvs/<safe>/rocksdb` | `meta`       | `refresh_type_name`         | string UTF-8                | CREATE MV                     | Logging, compile-cache reconstruction                  |
-| `_openivm/mvs/<safe>/rocksdb` | `meta`       | `last_version`              | Delta version as UTF-8 long | `MvCatalog.advance`           | Time-travel old snapshot rewrite, drift checks         |
-| `_openivm/mvs/<safe>/rocksdb` | `meta`       | `source_tables`             | composite UTF-8 parts       | CREATE MV                     | DML collection, source temp views                      |
-| `_openivm/mvs/<safe>/rocksdb` | `meta`       | `source_schema_fingerprint` | SHA-256 hex UTF-8           | CREATE MV                     | REFRESH schema-drift guard                             |
-| `_openivm/mvs/<safe>/rocksdb` | `meta`       | `location`                  | MV Delta path UTF-8         | CREATE MV                     | Refresh target path, DROP MV                           |
-| `_openivm/mvs/<safe>/rocksdb` | `meta`       | `created_at`                | epoch millis as UTF-8 long  | CREATE MV                     | Metadata listing and migration compatibility           |
-| `_openivm/mvs/<safe>/rocksdb` | `properties` | property key UTF-8          | property value UTF-8        | `MvCatalog.rewriteProperties` | Refresh path and debugging                             |
-| `_openivm/mvs/<safe>/rocksdb` | `consumed`   | staging path UTF-8          | empty bytes                 | `markConsumedInBatch`         | `collectFor`, `hasPendingDeltas`, `pruneAfterRefresh`  |
+| RocksDB instance              | CF           | Key schema                  | Value schema                | Producer                      | Consumer                                              |
+| ----------------------------- | ------------ | --------------------------- | --------------------------- | ----------------------------- | ----------------------------------------------------- |
+| `_openivm/mvs/<safe>/rocksdb` | `meta`       | `name`                      | serialized MV name UTF-8    | `MvCatalog.writeMetadata`     | `MvCatalog.readMetadata`                              |
+| `_openivm/mvs/<safe>/rocksdb` | `meta`       | `query_sql`                 | original MV body UTF-8      | CREATE MV                     | Refresh compile fallback, FullRefresh path            |
+| `_openivm/mvs/<safe>/rocksdb` | `meta`       | `refresh_type`              | integer as UTF-8            | CREATE MV                     | Refresh path dispatch                                 |
+| `_openivm/mvs/<safe>/rocksdb` | `meta`       | `refresh_type_name`         | string UTF-8                | CREATE MV                     | Logging, compile-cache reconstruction                 |
+| `_openivm/mvs/<safe>/rocksdb` | `meta`       | `last_version`              | Delta version as UTF-8 long | `MvCatalog.advance`           | Time-travel old snapshot rewrite, drift checks        |
+| `_openivm/mvs/<safe>/rocksdb` | `meta`       | `source_tables`             | composite UTF-8 parts       | CREATE MV                     | DML collection, source temp views                     |
+| `_openivm/mvs/<safe>/rocksdb` | `meta`       | `source_schema_fingerprint` | SHA-256 hex UTF-8           | CREATE MV                     | REFRESH schema-drift guard                            |
+| `_openivm/mvs/<safe>/rocksdb` | `meta`       | `location`                  | MV Delta path UTF-8         | CREATE MV                     | Refresh target path, DROP MV                          |
+| `_openivm/mvs/<safe>/rocksdb` | `meta`       | `created_at`                | epoch millis as UTF-8 long  | CREATE MV                     | Metadata listing and migration compatibility          |
+| `_openivm/mvs/<safe>/rocksdb` | `properties` | property key UTF-8          | property value UTF-8        | `MvCatalog.rewriteProperties` | Refresh path and debugging                            |
+| `_openivm/mvs/<safe>/rocksdb` | `consumed`   | staging path UTF-8          | empty bytes                 | `markConsumedInBatch`         | `collectFor`, `hasPendingDeltas`, `pruneAfterRefresh` |
 
 The `consumed` CF is deliberately per MV.  That makes the idempotency question
 local: "has this MV already applied this path?"  The per-table staging index can
@@ -282,18 +339,18 @@ final case class MvMetadata(
 
 ### Well-known property keys
 
-| Property key                     | Value type                      | Producer                                                                               | Consumer                                                                  | Refresh paths that read it                                                       |
-| -------------------------------- | ------------------------------- | -------------------------------------------------------------------------------------- | ------------------------------------------------------------------------- | -------------------------------------------------------------------------------- |
-| `_ivm_group_keys`                | comma-separated column list     | CREATE MV (`MaterializedViewCommands.scala:654`)                                       | Refresh assembler/count cleanup helpers                                   | AggregateGroup, AggregateHaving, GroupRecompute when grouping metadata is needed |
-| `_ivm_count_col`                 | column name                     | CREATE MV from user `COUNT(*)` alias (`MaterializedViewCommands.scala:655`)            | `countMonoidColumn` fallback (`MaterializedViewCommands.scala:1327-1351`) | AggregateGroup, AggregateHaving, DistinctIncremental cleanup                     |
-| `_ivm_having_pred`               | SQL predicate                   | CREATE MV for AggregateHaving (`MaterializedViewCommands.scala:656`)                   | Data-table/user-view split and refresh targeting                          | AggregateHaving                                                                  |
-| `_ivm_emits_cascade_view_delta`  | boolean string                  | `MvMetadata.cascadeViewDeltaProperties` (`MvCatalog.scala:107-109`)                    | `MvMetadata.emitsCascadeViewDelta` (`MvCatalog.scala:65-73`)              | MV-over-MV cascade decisions                                                     |
-| `_ivm_compiled_sql`              | full OpenIVM refresh SQL string | CREATE MV compile cache (`MaterializedViewCommands.scala:658-664`) or refresh backfill | Cached incremental refresh (`MaterializedViewCommands.scala:908-918`)     | Incremental paths only; absent for FullRefresh                                   |
-| `_ivm_compiled_initial_load_sql` | OpenIVM initial-load SQL string | CREATE MV compile cache                                                                | Cached `CompiledRefresh` reconstruction                                   | Incremental paths; used with `_ivm_compiled_sql`                                 |
-| `_ivm_watermark:<source>`        | `t:<epochMillis>@<targetId>` or `v:<version>` | CREATE or rebaseline (`MvMetadata.committedWatermarks`) | `meta.changeWatermarks` and `StagingCatalog.collectForView` | Target-bound intercept instants or Delta versions; legacy local times are proved from staged stamps or refused |
-| `_ivm_time_travel_pin_status`    | `APPLIED` / `NOT_APPLICABLE` / `COMPILE_FAILED` | CREATE MV (`MvMetadata.timeTravelPinProperties`)                      | `MvMetadata.timeTravelPinStatus`; REFRESH telemetry + fail-closed re-proof | All paths — reported on every REFRESH span and `[openivm-mv]` line               |
-| `_ivm_time_travel_pins`          | `;`-joined `<source>=<clause>`  | CREATE MV (`MvMetadata.timeTravelPinProperties`)                                       | `MvMetadata.timeTravelPins`; REFRESH pin-identity re-proof                 | All paths on a pinned view                                                       |
-| user TBLPROPERTIES               | string                          | `CREATE MATERIALIZED VIEW ... TBLPROPERTIES`                                           | Preserved and available for future behavior                               | Only if a future path reads them                                                 |
+| Property key                     | Value type                                      | Producer                                                                               | Consumer                                                                   | Refresh paths that read it                                                                                     |
+| -------------------------------- | ----------------------------------------------- | -------------------------------------------------------------------------------------- | -------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------- |
+| `_ivm_group_keys`                | comma-separated column list                     | CREATE MV (`MaterializedViewCommands.scala:654`)                                       | Refresh assembler/count cleanup helpers                                    | AggregateGroup, AggregateHaving, GroupRecompute when grouping metadata is needed                               |
+| `_ivm_count_col`                 | column name                                     | CREATE MV from user `COUNT(*)` alias (`MaterializedViewCommands.scala:655`)            | `countMonoidColumn` fallback (`MaterializedViewCommands.scala:1327-1351`)  | AggregateGroup, AggregateHaving, DistinctIncremental cleanup                                                   |
+| `_ivm_having_pred`               | SQL predicate                                   | CREATE MV for AggregateHaving (`MaterializedViewCommands.scala:656`)                   | Data-table/user-view split and refresh targeting                           | AggregateHaving                                                                                                |
+| `_ivm_emits_cascade_view_delta`  | boolean string                                  | `MvMetadata.cascadeViewDeltaProperties` (`MvCatalog.scala:107-109`)                    | `MvMetadata.emitsCascadeViewDelta` (`MvCatalog.scala:65-73`)               | MV-over-MV cascade decisions                                                                                   |
+| `_ivm_compiled_sql`              | full OpenIVM refresh SQL string                 | CREATE MV compile cache (`MaterializedViewCommands.scala:658-664`) or refresh backfill | Cached incremental refresh (`MaterializedViewCommands.scala:908-918`)      | Incremental paths only; absent for FullRefresh                                                                 |
+| `_ivm_compiled_initial_load_sql` | OpenIVM initial-load SQL string                 | CREATE MV compile cache                                                                | Cached `CompiledRefresh` reconstruction                                    | Incremental paths; used with `_ivm_compiled_sql`                                                               |
+| `_ivm_watermark:<source>`        | `t:<epochMillis>@<targetId>` or `v:<version>`   | CREATE or rebaseline (`MvMetadata.committedWatermarks`)                                | `meta.changeWatermarks` and `StagingCatalog.collectForView`                | Target-bound intercept instants or Delta versions; legacy local times are proved from staged stamps or refused |
+| `_ivm_time_travel_pin_status`    | `APPLIED` / `NOT_APPLICABLE` / `COMPILE_FAILED` | CREATE MV (`MvMetadata.timeTravelPinProperties`)                                       | `MvMetadata.timeTravelPinStatus`; REFRESH telemetry + fail-closed re-proof | All paths — reported on every REFRESH span and `[openivm-mv]` line                                             |
+| `_ivm_time_travel_pins`          | `;`-joined `<source>=<clause>`                  | CREATE MV (`MvMetadata.timeTravelPinProperties`)                                       | `MvMetadata.timeTravelPins`; REFRESH pin-identity re-proof                 | All paths on a pinned view                                                                                     |
+| user TBLPROPERTIES               | string                                          | `CREATE MATERIALIZED VIEW ... TBLPROPERTIES`                                           | Preserved and available for future behavior                                | Only if a future path reads them                                                                               |
 
 There is no persisted `demotion_reason` field in the current RocksDB schema.
 Demotion reasons are logged during CREATE (`classifyReason`) but not written as
@@ -582,19 +639,19 @@ scope. The scope is `index`, `mv`, `table`, `refresh_profile`,
 
 The `detail` field contains these counters and nanosecond timings:
 
-| Field | Description |
-|---|---|
-| `operation_count` | Number of matching operations. |
-| `failed_count` | Number of operations that threw an exception. |
-| `total_ns` | Total time from the JVM lock attempt through lock release. |
-| `jvm_lock_wait_ns` | Sum of time waiting for the per-database JVM mutex. |
-| `max_jvm_lock_wait_ns` | Longest single wait for the JVM mutex. |
-| `jvm_lock_held_ns` | Sum of time holding the JVM mutex. |
-| `external_lock_wait_ns` | Sum of time waiting for the cross-process file lock. |
-| `max_external_lock_wait_ns` | Longest single wait for the file lock. |
-| `native_open_ns` | Time opening RocksDB in multi-process mode or on first use. |
-| `native_close_ns` | Time closing RocksDB in multi-process mode. |
-| `body_ns` | Time in the requested RocksDB operation. |
+| Field                       | Description                                                 |
+| --------------------------- | ----------------------------------------------------------- |
+| `operation_count`           | Number of matching operations.                              |
+| `failed_count`              | Number of operations that threw an exception.               |
+| `total_ns`                  | Total time from the JVM lock attempt through lock release.  |
+| `jvm_lock_wait_ns`          | Sum of time waiting for the per-database JVM mutex.         |
+| `max_jvm_lock_wait_ns`      | Longest single wait for the JVM mutex.                      |
+| `jvm_lock_held_ns`          | Sum of time holding the JVM mutex.                          |
+| `external_lock_wait_ns`     | Sum of time waiting for the cross-process file lock.        |
+| `max_external_lock_wait_ns` | Longest single wait for the file lock.                      |
+| `native_open_ns`            | Time opening RocksDB in multi-process mode or on first use. |
+| `native_close_ns`           | Time closing RocksDB in multi-process mode.                 |
+| `body_ns`                   | Time in the requested RocksDB operation.                    |
 
 Use `jvm_lock_wait_ns` to diagnose same-driver contention. Use
 `external_lock_wait_ns` to diagnose contention between driver processes.

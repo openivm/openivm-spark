@@ -13,6 +13,52 @@ spark-shell \
 The feature gate (`spark.openivm.enabled`) defaults to false, so the jar is
 opt-in even when on the classpath.
 
+## RocksDB allocator environment (Linux/glibc)
+
+For long-lived applications with many RocksDB stores, set
+`MALLOC_ARENA_MAX=2` in the startup environment of **every JVM that opens
+stores**, including the driver. This limits glibc's allocator arena count
+so freed native allocations can be reused without retaining a separate
+high-water mark for many threads. It complements the shared RocksDB memory
+budget; it is not a byte limit on live caches, write buffers, or total RSS.
+
+For a client-mode driver, export the setting before launching Spark:
+
+```bash
+export MALLOC_ARENA_MAX=2
+```
+
+Also pass the executor setting with the application's Spark configuration:
+
+```text
+spark.executorEnv.MALLOC_ARENA_MAX=2
+```
+
+For a remotely launched driver, use the platform's driver-environment
+mechanism as well. For example, YARN **cluster mode** uses
+`spark.yarn.appMasterEnv.MALLOC_ARENA_MAX=2`, and Kubernetes uses
+`spark.kubernetes.driverEnv.MALLOC_ARENA_MAX=2`. Setting only
+`spark.executorEnv.*` does not configure the driver. On managed platforms
+such as Fabric, use the supported startup-environment configuration and
+verify the environment of the actual driver and executor JVMs.
+
+An alternative on glibc is `GLIBC_TUNABLES=glibc.malloc.arena_max=2`.
+If using it, propagate `GLIBC_TUNABLES` through the same driver and
+`spark.executorEnv.GLIBC_TUNABLES` mechanisms instead. Preserve unrelated
+entries in an existing colon-separated `GLIBC_TUNABLES` value and avoid
+conflicting settings for the arena limit.
+
+These settings must be present **before the JVM starts**. A notebook
+process's environment, a Java system property, or a Spark setting changed
+after startup cannot retune the running driver's allocator. Restart the
+affected JVMs after changing their launch configuration. OpenIVM does not
+call `mallopt` or trim the process allocator at runtime.
+
+This guidance is specific to glibc; do not assume it applies to other
+allocators or operating systems. Validate memory and throughput with the
+deployment's workload. See [state-storage memory accounting](../../docs/architecture/openivm-spark/7-state-storage-rocksdb-and-delta.md#driver-wide-native-memory)
+for the shared budget, native-handle limit, and allocations outside them.
+
 ## Native compiler
 
 The assembly jar carries the native compiler and the C++ runtime it loads, so
