@@ -1,7 +1,7 @@
 package org.openivm.spark.streaming
 
 import org.apache.hadoop.fs.Path
-import org.apache.spark.sql.streaming.{StreamingQuery, Trigger}
+import org.apache.spark.sql.streaming.Trigger
 import org.openivm.spark.common.FeatureGate
 import org.scalatest.funspec.AnyFunSpec
 
