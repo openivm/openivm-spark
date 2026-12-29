@@ -355,6 +355,10 @@ target still cannot be resolved, SHOW reports its live run when available, or
 `metadata_unavailable` if the lookup timed out. A non-transient lookup failure
 still reports `metadata_error`.
 
+For a registered target, SHOW also retries the Delta lookup on an Azure Blob
+503 `ServerBusy` response. Exhaustion reports `metadata_error` even for a live
+run. The retry never starts a stream or replays a write.
+
 These are the defaults. Admission waits longer than a stop: the command it
 waits behind can hold its guards through its own admission, its stop and the
 reconciliation after it, so concurrent lifecycle commands, such as a dbt run's

@@ -4870,13 +4870,20 @@ case class CreateMaterializedViewCommand(
   private def inputStatement(spark: SparkSession): Seq[Row] = {
     if (sourceOptions.isEmpty && replacing.isEmpty && inputDefaults) {
       val declared =
-        OpenIvmExecutionSpan.preSpanStep("implicit_declarations")(DeltaInputs.implicitDeclarations(spark, this))
+        try OpenIvmExecutionSpan.preSpanStep("implicit_declarations")(DeltaInputs.implicitDeclarations(spark, this))
+        catch {
+          case error: AnalysisException
+              if !orReplace && SparkCommandCompat.errorCondition(error).exists(_.startsWith("UNRESOLVED_COLUMN")) =>
+            // Discovery can see only the old columns while an upstream replacement is unpublished.
+            // Report through the recorded CREATE guard; never proceed without resolved input policies.
+            return runStatement(spark, None, None, Some(error))
+        }
       if (declared.nonEmpty) return copy(sourceOptions = declared).inputStatement(spark)
     }
     // Exact pins that relation-local inputs cannot serve keep the usual path, which reads every input exactly.
     if (
       replacing.isEmpty &&
-      DeltaInputs.pinsKeepUsualPath(spark, originalQueryText, refreshPolicy, sourceOptions, properties)
+      DeltaInputs.pinsKeepUsualPath(spark, name, originalQueryText, refreshPolicy, sourceOptions, properties)
     ) return copy(sourceOptions = Nil, inputDefaults = false).inputStatement(spark)
     require(
       !properties.keys.exists { key =>
@@ -4970,7 +4977,12 @@ case class CreateMaterializedViewCommand(
   /** @param restated the registration [[MaterializedViewReplacement.declare]] found this IF NOT EXISTS restating
     *                 exactly and left as it was
     */
-  private def runStatement(spark: SparkSession, approval: Option[String], restated: Option[MvMetadata]): Seq[Row] = {
+  private def runStatement(
+      spark: SparkSession,
+      approval: Option[String],
+      restated: Option[MvMetadata],
+      discoveryError: Option[AnalysisException] = None
+  ): Seq[Row] = {
     import MvCommandHelper._
 
     val createT0    = System.nanoTime()
@@ -5032,15 +5044,17 @@ case class CreateMaterializedViewCommand(
           profile.timeObservedStep("create_guard_discovery") {
             org.apache.spark.sql.openivm.SparkSessionAccess.withIsolatedSession(spark) { isolated =>
               MvCatalog.ensureTables(isolated)
-              if (replacing.isEmpty && MvCatalog.lookupForRelation(isolated, name).isDefined)
+              if (discoveryError.isEmpty && replacing.isEmpty && MvCatalog.lookupForRelation(isolated, name).isDefined)
                 (Seq.empty[String], Seq.empty[String], Seq.empty[StreamingDependencySource])
               else {
                 lazy val listed = MvCatalog.list(isolated)
                 // The clone resolves the body as the caller's session does, which declared its inputs' options
                 // from the same analysis moments ago.
                 val first =
-                  try StatementSnapshots.analyzed(spark, originalQueryText)
-                  catch {
+                  try {
+                    discoveryError.foreach(throw _)
+                    StatementSnapshots.analyzed(spark, originalQueryText)
+                  } catch {
                     case e: AnalysisException
                         if SparkCommandCompat.errorCondition(e).exists(_.startsWith("UNRESOLVED_COLUMN")) &&
                           listed.exists(_.properties.contains(MaterializedViewReplacement.JournalKey)) =>
@@ -5057,6 +5071,7 @@ case class CreateMaterializedViewCommand(
                 lazy val catalog = if (pending.isEmpty) listed else MvCatalog.list(isolated)
                 if (pending.nonEmpty)
                   MaterializedViewReplacement.requirePublishedSources(isolated, name, first, catalog)
+                discoveryError.foreach(throw _)
                 val analyzed = if (pending.isEmpty) first else isolated.sql(originalQueryText).queryExecution.analyzed
                 val sourceNames = collectSourceSchemas(analyzed)._1
                 (
@@ -5133,8 +5148,10 @@ case class CreateMaterializedViewCommand(
                   .fold(named)(definition => named.copy(originalQueryText = definition))
                 // Held from before the first reverse-index write until publication or rollback cleans up.
                 MvCatalog.withLifecycle(isolated, create.name) {
-                  val outcome = create.runCreate(
+                  val retry = new ManagedCreateRetry
+                  def attempt(): String = create.runCreate(
                     isolated,
+                    retry,
                     profile,
                     sqlLog,
                     createUpstreamReadKeys.toSet,
@@ -5154,6 +5171,7 @@ case class CreateMaterializedViewCommand(
                     },
                     meta => existing = Some(meta)
                   )
+                  val outcome = retry.once(attempt())
                   // A view created before gets its extended statistics turned off once, when this CREATE restates it.
                   MvCatalog
                     .lookupForRelation(isolated, create.name)
@@ -5177,7 +5195,7 @@ case class CreateMaterializedViewCommand(
         // discovery, locks and analyses a CREATE that writes takes, nor does one of a view with Delta input options
         // whose existence check holds without them (#545).
         val unchanged =
-          if (publication.previousFailure.nonEmpty) None
+          if (discoveryError.isDefined || publication.previousFailure.nonEmpty) None
           else restated.flatMap(restatedView(spark, profile, _)).orElse(checkedView(spark, profile, approval))
         existing = unchanged
         pendingCreateOutcome = Some(unchanged.fold(locked(publication))(alreadyExists(spark, _, profile)))
@@ -5383,6 +5401,7 @@ case class CreateMaterializedViewCommand(
 
   private def runCreate(
       spark: SparkSession,
+      retry: ManagedCreateRetry,
       profile: RefreshProfile,
       sqlLog: RefreshSqlLog,
       expectedUpstreamMvLockKeys: Set[String],
@@ -5631,6 +5650,8 @@ case class CreateMaterializedViewCommand(
           try DeltaInputs.program(spark, originalQueryText, analyzed, qualNames, properties = properties)
           catch {
             case _: DeltaInputs.NoInputPlan =>
+              val skipped = sourceRules.collect { case (source, rule) if rule.policy.skip => source }.toSeq
+              if (skipped.nonEmpty) throw new DeltaInputs.SkipPlanRequired(skipped, "no signed Delta input plan")
               val finding = Incrementalization.noInputPlan(analyzed, qualNames)
               throw Incrementalization.refusal(sqlIdent(name), refreshPolicy, finding.code, Seq(finding))
           }
@@ -6880,6 +6901,7 @@ case class CreateMaterializedViewCommand(
         DeltaTableVersion.requireSnapshot(spark, dataLocation).metadata.configuration
       )
     val rollbackOwnedArtifactsOnFailure = !preexistingCatalogRegistration && !preexistingDeltaPath
+    var failedManagedLoad               = Option.empty[Throwable]
     var dataWriteMs                     = 0L
     var dataWriteDetail                 = ""
     var catalogPublicationMs            = 0L
@@ -7250,7 +7272,13 @@ case class CreateMaterializedViewCommand(
                             Thread.currentThread().interrupt()
                             throw t
                         }
-                      case Left(t) => throw t
+                      case Left(t) =>
+                        if (
+                          managedDataTarget.isDefined && requiredColumns.isEmpty && cdf && !usesBackingDataTable &&
+                          !orReplace && replacing.isEmpty && archived.isEmpty && recovery.isEmpty
+                        )
+                          failedManagedLoad = Some(t)
+                        throw t
                     }
                   } finally {
                     val ms = (System.nanoTime() - attemptT0) / 1000000L
@@ -7587,6 +7615,13 @@ case class CreateMaterializedViewCommand(
                 cleanupFailedCreateArtifacts(spark, name, dataIdent, dataLocation, writtenDataTableId)
                 try discardIfRolledBack()
                 catch { case NonFatal(cleanupFailure) => t.addSuppressed(cleanupFailure) }
+                if (failedManagedLoad.exists(_ eq t) && !reusedDeltaPath && !publicationRecorded)
+                  retry.afterRollback(t) {
+                    val path = new Path(dataLocation)
+                    !SessionCatalogLookup.tableExists(spark, dataIdent) &&
+                    MvCatalog.lookupStored(spark, name).isEmpty &&
+                    !path.getFileSystem(spark.sessionState.newHadoopConf()).exists(path)
+                  }
               }
             }
           catch { case NonFatal(rollbackFailure) => t.addSuppressed(rollbackFailure) }
@@ -19975,10 +20010,8 @@ case class RefreshMaterializedViewCommand(
       if (sample.length <= limit) seen
       else {
         // A feed may contain many rows for the same owner. Retry with
-        // distributed deduplication only if even the smallest possible
-        // complete set could still fit in the encoded predicate.
-        val encodedBytes = 4 * ((seen.length * java.lang.Long.BYTES + 2) / 3)
-        if (keepDistinct || encodedBytes > WindowReplaceMaxPredicateBytes) return None
+        // distributed deduplication only if the set could still be complete.
+        if (keepDistinct || seen.length > limit) return None
         val unique = buckets.distinct().limit(limit + 1).collect()
         if (unique.length > limit) return None
         unique.map(_.getLong(0))
@@ -19987,17 +20020,19 @@ case class RefreshMaterializedViewCommand(
     else if (hashes.length <= CdfWindowReplaceMaxLiteralKeys)
       Some(s"$bucket IN (${hashes.mkString(",")})")
     else {
-      // Use one word per key, seven bits per byte so each byte is valid
+      // Use up to one word per key, seven bits per byte so each byte is valid
       // ASCII. Both sides use a positive modulus even for Long.MinValue.
-      val bytes = new Array[Byte](hashes.length * java.lang.Long.BYTES)
+      val bytes = new Array[Byte](math.min(hashes.length * java.lang.Long.BYTES, WidestKeyMapBytes))
       val bits  = 7 * bytes.length
       hashes.foreach { h =>
         val i = Math.floorMod(h, bits.toLong).toInt
         bytes(i / 7) = (bytes(i / 7) | (1 << (i % 7))).toByte
       }
-      val payload   = java.util.Base64.getEncoder.encodeToString(bytes)
+      // Delta checks every written row against replaceWhere without folding constants.
+      // A binary literal avoids decoding the entire map for every row.
+      val payload   = org.apache.commons.codec.binary.Hex.encodeHexString(bytes, false)
       val slot      = s"cast(pmod($bucket, $bits) AS INT)"
-      val value     = s"ascii(substring(unbase64('$payload'), cast($slot DIV 7 AS INT) + 1, 1))"
+      val value     = s"ascii(substring(X'$payload', cast($slot DIV 7 AS INT) + 1, 1))"
       val predicate = s"getbit($value, $slot % 7) = 1"
       Option(predicate).filter(_.length <= WindowReplaceMaxPredicateBytes)
     }
@@ -20449,7 +20484,9 @@ case class RefreshMaterializedViewCommand(
   private val WindowActiveKeysMaxFraction    = 0.5
   private val RegularNtermMaxLiteralKeys     = 10000
   private val WindowReplaceMaxPredicateBytes = 1024 * 1024
-  private val MaxHashedRepairKeys            = WindowReplaceMaxPredicateBytes / java.lang.Long.BYTES
+  private val MaxHashedRepairKeys            = 98304
+  // Hexadecimal writes a byte as two characters. Reserve space for the key expression.
+  private val WidestKeyMapBytes = (WindowReplaceMaxPredicateBytes - 8192) / 2
 
   private def buildWindowNetChangeProbeSql(
       spark: SparkSession,

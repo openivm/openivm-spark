@@ -363,14 +363,24 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
           val bindings = AttributeMap(pairs.map { case (a, b, _) => a -> b })
           require(key.references.nonEmpty)
           val foreign = equalities(j, j.right)
-            .collectFirst {
-              case (e, right, _) if key.semanticEquals(e) => right
+            .collectFirst { case (e, right, _) if key.semanticEquals(e) => right }
+            .orElse {
+              if (key.references.forall(bindings.contains)) Some(key.transformUp { case a: Attribute => bindings(a) })
+              else None
             }
-            .getOrElse {
-              require(key.references.forall(bindings.contains))
-              key.transformUp { case a: Attribute => bindings(a) }
-            }
-          trace(j.left, key) ++ trace(j.right, foreign)
+          val owners = foreign match {
+            case Some(id) => trace(j.right, id)
+            case None     =>
+              // A computed equality such as lower(id) cannot recover the original owner spelling. Probe the
+              // accepted left cut for every matching owner; disappearing or moved left rows have their own images.
+              val (id, fk) = WindowActiveKeys.antiJoinEquality(j).get
+              require(upstream.keySet == sources.toSet)
+              trace(j.right, fk).map { arm =>
+                require(arm.lookup.isEmpty)
+                arm.copy(lookup = Some(Lookup(j.left, id, key)))
+              }
+          }
+          trace(j.left, key) ++ owners
         case j: Join if j.joinType == LeftAnti && upstream.keySet == sources.toSet =>
           val own           = trace(j.left, key)
           val (id, foreign) = WindowActiveKeys.antiJoinEquality(j).get
