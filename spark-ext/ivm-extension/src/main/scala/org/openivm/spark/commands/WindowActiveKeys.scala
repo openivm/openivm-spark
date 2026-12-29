@@ -978,6 +978,17 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
     val keyCols   = keys.indices.map(i => quote(s"openivm_replace_key_$i"))
     val keyTypes  = keys.map(k => keySchema(k).dataType.sql)
     val deleteCol = quote("openivm_replace_delete")
+    // Keep the owner equalities for pruning and shuffle distribution. A residual delete flag alone lets a
+    // source-preserving sort-merge join probe the entire hot owner group for every insert. Add an ordinary
+    // equality with NULL on the insert side: even inserts of a NULL owner then have no target candidates.
+    // Only use equal types: a coercing owner comparison can turn a non-NULL value into NULL.
+    val markerDomain = keys
+      .zip(keyCols)
+      .collectFirst {
+        case (k, c) if targetSchema.fields.exists(f => f.name == k && f.dataType == keySchema(k).dataType) =>
+          s" AND array(v.${quote(k)}) = IF(d.$deleteCol, array(d.$c), NULL)"
+      }
+      .getOrElse("")
     // An absent all-NULL marker would match Delta's NULL-padded row but not qualify for insertion.
     def allNull(alias: String) = keys.map(k => s"$alias.${quote(k)} IS NULL").mkString(" AND ")
     s"""|MERGE INTO $targetRef AS v
@@ -999,7 +1010,10 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
         |  FROM ${quote(changedView)} openivm_changed
         |  WHERE NOT (${allNull("openivm_changed")}) OR EXISTS (SELECT 1 FROM $targetRef AS v WHERE ${allNull("v")})
         |) AS d
-        |ON d.$deleteCol AND ${keys.zip(keyCols).map { case (k, c) => s"v.${quote(k)} <=> d.$c" }.mkString(" AND ")}
+        |ON d.$deleteCol AND ${keys
+         .zip(keyCols)
+         .map { case (k, c) => s"v.${quote(k)} <=> d.$c" }
+         .mkString(" AND ")}$markerDomain
         |WHEN MATCHED THEN DELETE
         |WHEN NOT MATCHED AND NOT d.$deleteCol THEN
         |  INSERT (${columns.mkString(", ")}) VALUES (${columns.map(c => s"d.$c").mkString(", ")})""".stripMargin
