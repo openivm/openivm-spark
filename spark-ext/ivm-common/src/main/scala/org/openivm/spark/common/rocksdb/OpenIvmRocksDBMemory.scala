@@ -122,16 +122,13 @@ private[common] final class OpenIvmRocksDBMemory(val capacity: Long, nativeStore
     .setFilterPolicy(filter)
     .setCacheIndexAndFilterBlocks(true)
     .setCacheIndexAndFilterBlocksWithHighPriority(true)
-  private val familyTemplate =
-    new ColumnFamilyOptions().setTableFormatConfig(table).setArenaBlockSize(4L << 10)
 
   /** Options for one column family. A store copies them when it opens, so the caller closes them once it is open. */
   def familyOptions(): ColumnFamilyOptions =
-    new ColumnFamilyOptions(familyTemplate)
+    new ColumnFamilyOptions().setTableFormatConfig(table).setArenaBlockSize(4L << 10)
 
   /** Frees the cache, the manager and the filter. Only once no store this memory opened is still open. */
   override def close(): Unit = {
-    familyTemplate.close()
     filter.close()
     writeBuffers.close()
     cache.close()
