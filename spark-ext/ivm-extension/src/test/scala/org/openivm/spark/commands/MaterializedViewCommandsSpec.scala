@@ -1948,7 +1948,8 @@ class MaterializedViewCommandsSpec extends AnyFunSpec with Matchers with BeforeA
       payloads should have size 1
       val payload = payloads.head
       payload.path("outcome").asText() shouldBe "create_executed"
-      payload.path("delta_version_lookup_count").asLong() shouldBe 1L
+      // The committed identity check and final version read are both driver-side snapshot lookups.
+      payload.path("delta_version_lookup_count").asLong() shouldBe 2L
       payload.has("delta_version_lookup_ms") shouldBe true
       payload.path("catalog_publication_admission_width").asInt() shouldBe 32
       payload.has("hive_catalog_publication_ms") shouldBe true

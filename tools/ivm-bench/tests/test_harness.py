@@ -153,7 +153,7 @@ class BoundLeaseTests(HarnessTestCase):
         self.docker.exists.return_value = False
         self.harness = PairedHarness(self.docker, self.work)
         self.api = MagicMock()
-        self.api.env = dict(RUNNER_NAME="runner", GITHUB_TOKEN="offline", GITHUB_RUN_ID="43", GITHUB_RUN_ATTEMPT="1")
+        self.api.env = dict(RUNNER_NAME="runner", GITHUB_TOKEN="x", GITHUB_RUN_ID="43", GITHUB_RUN_ATTEMPT="1")
         self.job = dict(id=17, run_id=42, run_attempt=1, name=engine.MEASURE_JOB, runner_name="runner",
                         head_sha="b" * 40, status="completed", conclusion="cancelled")
         self.api.get_all.return_value = [self.job]
