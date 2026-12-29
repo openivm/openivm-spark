@@ -7,7 +7,7 @@ import org.apache.spark.sql.{Column, DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.expressions.{Attribute, Expression}
 import org.apache.spark.sql.catalyst.plans.logical.Filter
 import org.apache.spark.sql.delta.{DeltaLog, Snapshot}
-import org.apache.spark.sql.functions.{broadcast, col, count, lit, max, min, when, xxhash64}
+import org.apache.spark.sql.functions.{abs, broadcast, col, count, lit, max, min, when, xxhash64}
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
 import org.apache.spark.sql.types.{
   ArrayType,
@@ -372,11 +372,29 @@ private[commands] object SkippedCompensation {
   }
 
   /** `plus` less `minus`, as signed rows: rows on both sides cancel. */
-  def net(plus: DataFrame, minus: DataFrame): DataFrame =
-    FloatingPointBits
-      .exceptAll(plus, minus)
-      .withColumn(Sign, lit(1))
-      .unionByName(FloatingPointBits.exceptAll(minus, plus).withColumn(Sign, lit(-1)))
+  def net(plus: DataFrame, minus: DataFrame): DataFrame = {
+    val fields = plus.schema.fields.toIndexedSeq
+    if (
+      plus.sparkSession.conf.get("spark.sql.retainGroupColumns", "true").toBoolean &&
+      fields.nonEmpty && fields.forall(f => CdfNetChangeGrouping.supports(f.dataType)) &&
+      fields.map(f => f.name -> f.dataType) == minus.schema.fields.toIndexedSeq.map(f => f.name -> f.dataType) &&
+      !fields.exists(_.name.equalsIgnoreCase(Sign))
+    ) {
+      // One signed aggregate scans each file image once. Internal positional names keep even user columns named
+      // like the weight or raw floating-point keys out of the grouping machinery's namespace.
+      val names                               = fields.indices.map(i => s"_c$i")
+      val weight                              = DistinctPresence.SignColumn
+      def signed(rows: DataFrame, sign: Long) = rows.toDF(names: _*).withColumn(weight, lit(sign))
+      val balance  = NetProjection.consolidated(signed(plus, 1L).unionByName(signed(minus, -1L)))
+      val data     = names.map(col) :+ when(col(weight) > 0L, lit(1)).otherwise(lit(-1)).as(Sign)
+      val expanded = NetProjection.expand(balance.select((data :+ abs(col(weight)).as(weight)): _*))
+      expanded.select((names.zip(fields).map { case (n, f) => col(n).as(f.name, f.metadata) } :+ col(Sign)): _*)
+    } else
+      FloatingPointBits
+        .exceptAll(plus, minus)
+        .withColumn(Sign, lit(1))
+        .unionByName(FloatingPointBits.exceptAll(minus, plus).withColumn(Sign, lit(-1)))
+  }
 
   /** The rows of `rows` that `condition` admits, or all of them when `rows` lacks a column it reads. */
   def where(rows: DataFrame, condition: Expression): DataFrame = {

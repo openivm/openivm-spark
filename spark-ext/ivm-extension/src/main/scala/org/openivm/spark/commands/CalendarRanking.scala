@@ -81,6 +81,18 @@ private[commands] object CalendarRanking extends PredicateHelper {
     Ranked(pinned, keys.map(_.name), lower, upper)
   }.toOption
 
+  def winnersSurvive(plan: Plan, input: Inputs): Boolean = plan match {
+    case ranked: Ranked
+        if ranked.upper.isEmpty && input.regional && input.rowsProven && input.meta.sourceTables.size == 1 =>
+      ranked.lower.forwardFloor(input.previous).exists { case (date, floor) =>
+        ranked.frozen.output.find(_.semanticEquals(date)).filterNot(a => ranked.names.contains(a.name)).exists { key =>
+          val prior = StatementClockProjection.previousRows(input.spark, input.meta)
+          prior.where(s"${DistinctPresence.quote(key.name)} < ${Literal(floor, DateType).sql}").isEmpty
+        }
+      }
+    case _ => false
+  }
+
   private final case class Ranked(
       frozen: LogicalPlan,
       names: Seq[String],

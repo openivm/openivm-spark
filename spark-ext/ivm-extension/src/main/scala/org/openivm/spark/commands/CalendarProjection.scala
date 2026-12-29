@@ -139,26 +139,35 @@ private[commands] object CalendarProjection extends PredicateHelper {
         input.agedPrior.nonEmpty || input.checkOutput || input.meta.sourceTables.size != 1 ||
         !input.policies.get(input.meta.sourceTables.head).exists(_.skip) || query.exists(_.isInstanceOf[Union])
       ) return None
-      val terms = query.collect { case f: Filter => splitConjunctivePredicates(f.condition).filter(dated) }.flatten
-      terms match {
-        case Seq(GreaterThanOrEqual(date: Attribute, bound))
-            if date.dataType == DateType && bound.dataType == DateType =>
-          def threshold(d: Int): Option[Int] =
-            Some(onDay(bound, d)).filter(_.foldable).flatMap(e => Try(e.eval()).toOption.collect { case n: Int => n })
-          val direct = query.output.find(_.semanticEquals(date))
-          val output = direct.orElse(query match {
+      for {
+        floor <- forwardFloor(input.previous)
+        (date, next) = floor
+        key <- query.output
+          .find(_.semanticEquals(date))
+          .orElse(query match {
             case p: Project =>
               p.projectList.collectFirst {
                 case a @ Alias(child: Attribute, _) if child.semanticEquals(date) => a.toAttribute
               }
             case _ => None
           })
+        feed <- projectedFeed(input, frozen)
+      } yield (key.name, next, feed)
+    }
+
+    def forwardFloor(at: Instant): Option[(Attribute, Int)] = {
+      val previous = day(at)
+      if (static || previous >= today || query.exists(_.isInstanceOf[Union])) return None
+      val terms = query.collect { case f: Filter => splitConjunctivePredicates(f.condition).filter(dated) }.flatten
+      terms match {
+        case Seq(GreaterThanOrEqual(date: Attribute, bound))
+            if date.dataType == DateType && bound.dataType == DateType =>
+          def threshold(d: Int): Option[Int] =
+            Some(onDay(bound, d)).filter(_.foldable).flatMap(e => Try(e.eval()).toOption.collect { case n: Int => n })
           for {
-            key  <- output
             old  <- threshold(previous)
             next <- threshold(today) if next >= old
-            feed <- projectedFeed(input, frozen)
-          } yield (key.name, next, feed)
+          } yield date -> next
         case _ => None
       }
     }

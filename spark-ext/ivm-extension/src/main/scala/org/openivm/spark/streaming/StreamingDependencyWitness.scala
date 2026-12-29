@@ -285,6 +285,15 @@ private[spark] object StreamingDependencyWitness extends Logging {
       sha256(s"$binding\n$nonce")
     )
 
+  def pendingMaterializedReceipt(spark: SparkSession, path: String): Option[String] =
+    if (!configured(spark)) None
+    else {
+      val pending = receipt(spark, "create", StreamingTableMetadata.normalizePath(spark, path))
+      val fs      = pending.getFileSystem(spark.sessionState.newHadoopConf())
+      require(fs.getFileStatus(pending).getLen == 64, "Invalid pending materialized CREATE receipt")
+      Some(StreamingTableMetadata.readText(fs, pending))
+    }
+
   /** Whether the CREATE receipt at `path` admits `binding` for this generation, as certification requires. */
   def certifiesMaterializedCreate(
       spark: SparkSession,

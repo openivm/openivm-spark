@@ -1168,6 +1168,12 @@ column in the output (possibly renamed) and a lower bound that did not decrease.
 or an unproven predicate keeps its existing boundary read. Preparing the
 accepted input for a skipped change commit can still require file reads.
 
+A single-source, append-only rank-1 view with a rising DATE floor can also
+maintain winners from the target and the new rows when every previous winner
+survives. Expired losing rows cannot affect the result. If any stored winner
+expires, the original key-repair path still considers older runners-up. This
+optimization does not surrender input history or change skip policies.
+
 For exact inputs, including managed lookups, refresh can read the before
 image from newer files only when the Delta log proves every intervening
 commit preserved the snapshot and the comparison is independent of scan
@@ -1445,8 +1451,16 @@ last reset: the rows those commits removed, which the view still sees, and the
 rows they wrote, which it never sees. That net, the input's `compensation`, is
 stored in immutable Delta generations under the work root (`_ivm/skipped_changes`), outside
 the synchronized state root, named by the view's recorded cut; there is none
-until a skipped commit changes rows. A refresh reads the files of each commit
-in its interval, so refresh each view within its inputs'
+until a skipped commit changes rows. For a CDF input with no intervening
+metadata changes, a skipped commit with explicit change images can contribute
+just its preimages/deletes and postimages/inserts. Unchanged rows copied by an
+UPDATE cancel in the net. This shortcut still checks the original data and
+deletion-vector files; absent explicit images use the file difference instead.
+Log-mode inputs continue to use that difference. For matching scalar projections,
+one signed grouping computes both directions, reading each removed and added
+file image once. A sparse update that rewrites an entire file still has to read
+both images: the Delta log does not say which copied rows differ. Complex
+projections retain the exact two-direction comparison. Refresh each view within its inputs'
 `delta.deletedFileRetentionDuration` after a change commit, a compaction or a
 `VACUUM`, as exact inputs already require. Otherwise it refuses with
 `[OPENIVM_INPUT_REBASELINE_REQUIRED]` before anything advances, naming
