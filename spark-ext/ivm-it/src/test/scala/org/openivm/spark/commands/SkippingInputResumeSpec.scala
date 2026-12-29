@@ -207,7 +207,19 @@ class SkippingInputResumeSpec extends IvmParitySpecBase("skipping-input-resume")
     val feed    = new Feed("sir_fresh")
     val view    = "sir_fresh_mv"
     val sqlBody = s"SELECT k, v FROM ${feed.input}"
-    create(view, sqlBody)
+    val hash = "0123456789abcdef0123456789abcdef"
+    def declare(): Unit = {
+      sql(
+        s"CREATE MATERIALIZED VIEW IF NOT EXISTS $view TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}'='$hash') " +
+          s"REFRESH POLICY INCREMENTAL STRICT AS $sqlBody"
+      ).collect()
+      ()
+    }
+    def guarded(): Unit = {
+      sql(s"REFRESH MATERIALIZED VIEW $view EXPECT QUERY HASH '$hash' IF EXISTS").collect()
+      ()
+    }
+    declare()
     feed.skip("DELETE FROM $input WHERE k = 1")
     feed.append("(3, 30)")
     feed.compactAndVacuum()
@@ -219,10 +231,10 @@ class SkippingInputResumeSpec extends IvmParitySpecBase("skipping-input-resume")
     ) {
       val stopped = new IllegalStateException("stopped before fresh snapshot publication")
       CommandConcurrencyInjection.withBeforeRefreshFinalize(throw stopped) {
-        causes(intercept[Exception](refreshMv(view))) should contain(stopped)
+        causes(intercept[Exception] { declare(); guarded() }) should contain(stopped)
       }
     }
-    refreshMv(view)
+    declare(); guarded()
     assertMvCorrect(view, sqlBody)
     val point = entry(view)
     point.path("resumed").path("accepted_rows").asText() shouldBe "fresh_snapshot"
@@ -232,7 +244,7 @@ class SkippingInputResumeSpec extends IvmParitySpecBase("skipping-input-resume")
     after.properties(MvMetadata.TargetDeltaTableIdKey) shouldBe id
     feed.skip("UPDATE $input SET v=200 WHERE k=2")
     feed.append("(4, 40)")
-    refreshMv(view)
+    declare(); guarded()
     assertMvCorrect(view, "SELECT * FROM VALUES (2,20),(3,30),(4,40) AS t(k,v)")
   }
 
