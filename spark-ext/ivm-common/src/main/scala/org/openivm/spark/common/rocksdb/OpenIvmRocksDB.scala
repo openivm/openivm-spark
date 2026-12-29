@@ -820,7 +820,9 @@ final class OpenIvmRocksDB(
       .setDisableWAL(!conf.walEnabled)
     var failed = true
     try {
-      localDb.write(writeOptions, batch)
+      memory.executeNativeWrite(normalizedDbPath) {
+        localDb.write(writeOptions, batch)
+      }
       dirtySinceFlush = true
       dirtyColumnFamilies = dirtyColumnFamilies ++ stats.activeColumnFamilies
       failed = false

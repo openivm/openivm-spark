@@ -1,6 +1,15 @@
 package org.openivm.spark.common.rocksdb
 
-import org.rocksdb.{ColumnFamilyDescriptor, ColumnFamilyHandle, ColumnFamilyOptions, DBOptions, FlushOptions, RocksDB}
+import org.rocksdb.{
+  ColumnFamilyDescriptor,
+  ColumnFamilyHandle,
+  ColumnFamilyOptions,
+  DBOptions,
+  FlushOptions,
+  RocksDB,
+  RocksDBException,
+  WriteBatch
+}
 import org.scalatest.concurrent.Eventually
 import org.scalatest.funspec.AnyFunSpec
 import org.scalatest.matchers.should.Matchers
@@ -8,8 +17,8 @@ import org.scalatest.time.{Seconds, Span}
 
 import java.io.{File, IOException}
 import java.util.UUID
-import java.util.concurrent.{Callable, Executors, TimeUnit}
-import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.{Callable, CountDownLatch, Executors, TimeUnit}
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicReference}
 import scala.jdk.CollectionConverters._
 import scala.util.Random
 
@@ -48,6 +57,66 @@ class OpenIvmRocksDBMemorySpec extends AnyFunSpec with Matchers with Eventually 
 
   private def assertRows(db: OpenIvmRocksDB, rows: Seq[(Array[Byte], Array[Byte])]): Unit =
     rows.foreach { case (k, v) => db.get("meta", k).map(_.toSeq) shouldBe Some(v.toSeq) }
+
+  it("keeps a dispatched native batch alive until an interrupted caller's write finishes") {
+    withMemory(8L << 20) { memory =>
+      val entered     = new CountDownLatch(1)
+      val release     = new CountDownLatch(1)
+      val finished    = new CountDownLatch(1)
+      val closed      = new AtomicBoolean()
+      val interrupted = new AtomicBoolean()
+      val failure     = new AtomicReference[Throwable]()
+      val caller = new Thread(new Runnable {
+        override def run(): Unit = {
+          val batch = new WriteBatch()
+          try {
+            memory.executeNativeWrite("interrupted-writer") {
+              entered.countDown()
+              release.await(10, TimeUnit.SECONDS) shouldBe true
+              closed.get() shouldBe false
+              batch.put(key(0), value(64, 0))
+            }
+            batch.count() shouldBe 1
+          } catch {
+            case error: Throwable => failure.set(error)
+          } finally {
+            interrupted.set(Thread.currentThread().isInterrupted)
+            closed.set(true)
+            batch.close()
+            finished.countDown()
+          }
+        }
+      })
+      try {
+        caller.start()
+        entered.await(10, TimeUnit.SECONDS) shouldBe true
+        caller.interrupt()
+        finished.await(100, TimeUnit.MILLISECONDS) shouldBe false
+        release.countDown()
+        caller.join(10000)
+        caller.isAlive shouldBe false
+        failure.get() shouldBe null
+        interrupted.get() shouldBe true
+      } finally {
+        release.countDown()
+        caller.join(10000)
+      }
+    }
+  }
+
+  it("preserves native write failures without poisoning the writer's next batch") {
+    withMemory(8L << 20) { memory =>
+      val failure = new RocksDBException("native write failed")
+      intercept[RocksDBException] {
+        memory.executeNativeWrite("failed-writer") { throw failure }
+      } shouldBe failure
+      val batch = new WriteBatch()
+      try {
+        memory.executeNativeWrite("failed-writer") { batch.put(key(0), value(64, 0)) }
+        batch.count() shouldBe 1
+      } finally batch.close()
+    }
+  }
 
   /** The store at `path` opened as RocksDB's defaults open it, as a build without shared memory did. */
   private def withDefaults[A](path: String, readOnly: Boolean)(

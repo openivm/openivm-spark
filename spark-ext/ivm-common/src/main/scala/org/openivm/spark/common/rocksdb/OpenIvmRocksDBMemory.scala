@@ -1,6 +1,7 @@
 package org.openivm.spark.common.rocksdb
 
 import java.io.IOException
+import java.util.concurrent.{CompletableFuture, CompletionException, Executors}
 
 import scala.collection.mutable
 
@@ -49,6 +50,27 @@ private[common] final class OpenIvmRocksDBMemory(val capacity: Long, nativeStore
 
   private val probationLimit = math.max(1, math.min(32, maxOpenStores / 4))
   private val nativeStores   = mutable.LinkedHashSet.empty[OpenIvmRocksDB]
+  private val nativeWriters = Vector.tabulate(2) { index =>
+    Executors.newSingleThreadExecutor((task: Runnable) => {
+      val thread = new Thread(null, task, s"openivm-rocksdb-write-$index", 0L, false)
+      thread.setDaemon(true)
+      thread.setContextClassLoader(classOf[OpenIvmRocksDBMemory].getClassLoader)
+      thread
+    })
+  }
+
+  private[rocksdb] def executeNativeWrite(path: String)(body: => Unit): Unit = {
+    val writer = nativeWriters(Math.floorMod(path.hashCode, nativeWriters.size))
+    val pending = CompletableFuture.runAsync(
+      new Runnable {
+        override def run(): Unit = body
+      },
+      writer
+    )
+    // JNI must finish before an interrupted caller can close its batch or release the store lock.
+    try pending.join()
+    catch { case failure: CompletionException => throw failure.getCause }
+  }
 
   private def admit(store: OpenIvmRocksDB): Boolean = synchronized {
     if (nativeStores.contains(store)) true
@@ -129,6 +151,7 @@ private[common] final class OpenIvmRocksDBMemory(val capacity: Long, nativeStore
 
   /** Frees the cache, the manager and the filter. Only once no store this memory opened is still open. */
   override def close(): Unit = {
+    nativeWriters.foreach(_.shutdown())
     filter.close()
     writeBuffers.close()
     cache.close()
