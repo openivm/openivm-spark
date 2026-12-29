@@ -15130,6 +15130,8 @@ case class RefreshMaterializedViewCommand(
               case Some(true)  => Some("projected_union_net_zero")
               case Some(false) => None
               case None =>
+                // The presence probe is already a reader of the netted feed; share that copy with execution.
+                stageNetImages()
                 val hasRows = profile.timeStep("metadata_pre_sql", "phase=source_delta_presence") { anyDeltaRows }
                 if (hasRows) None else Some("limit1_empty")
             }
