@@ -43,7 +43,11 @@ class StreamingStatePartitionsSpec extends AnyFunSpec with StreamingTableTestFix
           spark.conf.get(ShufflePartitionsKey) shouldBe "1"
           assertBagEqual(target, fullRecompute(source))
 
+          spark.streams.resetTerminated()
           native.stop()
+          spark.streams.awaitAnyTermination(30000L) shouldBe true
+          spark.streams.resetTerminated()
+          spark.streams.awaitAnyTermination(10L) shouldBe false
           native.awaitTermination(30000L) shouldBe true
           spark.streams.get(queryId) shouldBe null
           spark.conf.set(FeatureGate.StreamingStatePartitionsKey, "2")

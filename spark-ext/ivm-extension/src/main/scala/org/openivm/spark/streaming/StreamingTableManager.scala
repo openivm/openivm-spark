@@ -3046,56 +3046,51 @@ object StreamingTableManager {
     if (manifest.inputScopeDigest != inputs.map(_.scope.digest) || (manifest.lookupVersions.nonEmpty && inputs.isEmpty))
       StreamingTableErrors.subscriptionChanged(target.sqlIdentifier)
     inputs.foreach(_.verifyAdmission(spark))
-    val query = StreamingStatePartitions.withPinnedForNewCheckpoint(spark, frame, target.checkpointLocation) {
-      (querySpark, queryFrame) =>
-        if (querySpark ne spark) SparkSessionAccess.shareStreamingQueryManager(spark, querySpark)
-        inputs.foreach(approved =>
-          StreamingDeltaLookup.bind(queryFrame.queryExecution.analyzed, target, manifest, approved)
-        )
-        StreamingCommittedReplayRepair.beforeStart(querySpark, queryFrame, target, Some(operationId))
-        val bound = DeltaStreamStartingVersion.forCheckpoint(queryFrame, target.checkpointLocation)
-        val output =
-          if (spec.partitionColumns.nonEmpty) StreamWinnerOutput.forSink(bound, runtime, manifest.sourcePaths)
-          else bound
-        val resumed    = StreamingCommittedReplayRepair.resumeFrame(output, runtime, target.checkpointLocation)
-        val resettable = inputs.flatMap(_ => StreamingDeltaReset.enable(resumed, runtime, target))
-        val routed     = StreamingReadColumns.annotate(StreamingChangeFeed.route(resettable.getOrElse(resumed)))
-        val sized =
-          if (fresh && runtime.trigger == "availablenow") StreamingSnapshotSizing.initial(routed, manifest.sourcePaths)
-          else routed
-        val writer = sized.writeStream
-          .format(classOf[StreamingDeltaResetSink].getName)
-          .outputMode(runtime.outputMode)
-          .options(
-            runtime.sinkOptions - StreamingCheckpointProgress.InputBinding - StreamingCheckpointProgress.InputCount -
-              StreamingCheckpointProgress.CommittedEnd
+    inputs.foreach(approved => StreamingDeltaLookup.bind(frame.queryExecution.analyzed, target, manifest, approved))
+    StreamingCommittedReplayRepair.beforeStart(spark, frame, target, Some(operationId))
+    val bound = DeltaStreamStartingVersion.forCheckpoint(frame, target.checkpointLocation)
+    val output =
+      if (spec.partitionColumns.nonEmpty) StreamWinnerOutput.forSink(bound, runtime, manifest.sourcePaths)
+      else bound
+    val resumed    = StreamingCommittedReplayRepair.resumeFrame(output, runtime, target.checkpointLocation)
+    val resettable = inputs.flatMap(_ => StreamingDeltaReset.enable(resumed, runtime, target))
+    val routed     = StreamingReadColumns.annotate(StreamingChangeFeed.route(resettable.getOrElse(resumed)))
+    val sized =
+      if (fresh && runtime.trigger == "availablenow") StreamingSnapshotSizing.initial(routed, manifest.sourcePaths)
+      else routed
+    val writer = sized.writeStream
+      .format(classOf[StreamingDeltaResetSink].getName)
+      .outputMode(runtime.outputMode)
+      .options(
+        runtime.sinkOptions - StreamingCheckpointProgress.InputBinding - StreamingCheckpointProgress.InputCount -
+          StreamingCheckpointProgress.CommittedEnd
+      )
+      .option("checkpointLocation", target.checkpointLocation)
+      .queryName(queryName)
+      .trigger(runtime.sparkTrigger)
+    inputs.foreach(_.verifyAdmission(spark))
+    StreamingTableRegistry.prepare(
+      spark,
+      key,
+      target,
+      manifest.definitionHash,
+      queryName,
+      StreamingLifecycleSettings.fromSpark(spark).firstProgressTimeout
+    )
+    val options =
+      if (resettable.isDefined)
+        Map(StreamingDeltaReset.Owner -> StreamingDeltaReset.generation(target))
+      else
+        StreamingCheckpointProgress.binding(target, manifest.semanticJson).fold(Map.empty[String, String]) { binding =>
+          Map(
+            StreamingCheckpointProgress.InputBinding -> binding,
+            StreamingCheckpointProgress.InputCount   -> StreamingCheckpointProgress.inputCount(resumed).toString
           )
-          .option("checkpointLocation", target.checkpointLocation)
-          .queryName(queryName)
-          .trigger(runtime.sparkTrigger)
-        inputs.foreach(_.verifyAdmission(spark))
-        StreamingTableRegistry.prepare(
-          querySpark,
-          key,
-          target,
-          manifest.definitionHash,
-          queryName,
-          StreamingLifecycleSettings.fromSpark(querySpark).firstProgressTimeout
-        )
-        val options =
-          if (resettable.isDefined)
-            Map(StreamingDeltaReset.Owner -> StreamingDeltaReset.generation(target))
-          else
-            StreamingCheckpointProgress.binding(target, manifest.semanticJson).fold(Map.empty[String, String]) {
-              binding =>
-                Map(
-                  StreamingCheckpointProgress.InputBinding -> binding,
-                  StreamingCheckpointProgress.InputCount   -> StreamingCheckpointProgress.inputCount(resumed).toString
-                )
-            }
-        val sink       = writer.options(options ++ committedEnd.map(StreamingCheckpointProgress.CommittedEnd -> _))
-        val configured = if (spec.partitionColumns.nonEmpty) sink.partitionBy(spec.partitionColumns: _*) else sink
-        configured.start(target.dataPath)
+        }
+    val sink       = writer.options(options ++ committedEnd.map(StreamingCheckpointProgress.CommittedEnd -> _))
+    val configured = if (spec.partitionColumns.nonEmpty) sink.partitionBy(spec.partitionColumns: _*) else sink
+    val query = StreamingStatePartitions.start(spark, queryName, target.checkpointLocation) {
+      configured.start(target.dataPath)
     }
     StreamingTableRegistry.register(spark, key, target, manifest.definitionHash, query)
     val observed = statusFor(spark, target, manifest, forcedStatus = Some(status))

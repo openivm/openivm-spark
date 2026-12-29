@@ -15,6 +15,20 @@ import scala.jdk.CollectionConverters._
   * replace that session.
   */
 object StreamingDatasetAccess {
+  // Spark 3.5 keeps this clone private; 4.1 exposes it to the sql package.
+  private lazy val executionSession = {
+    val field =
+      classOf[org.apache.spark.sql.execution.streaming.StreamExecution].getDeclaredField("sparkSessionForStream")
+    field.setAccessible(true)
+    field
+  }
+
+  def streamSession(query: org.apache.spark.sql.streaming.StreamingQuery): Option[SparkSession] = query match {
+    case wrapped: org.apache.spark.sql.execution.streaming.StreamingQueryWrapper =>
+      Some(executionSession.get(wrapped.streamingQuery).asInstanceOf[SparkSession])
+    case _ => None
+  }
+
   def fromInternalRows(
       spark: SparkSession,
       rows: org.apache.spark.rdd.RDD[org.apache.spark.sql.catalyst.InternalRow],
