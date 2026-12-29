@@ -1,6 +1,7 @@
 package org.openivm.spark.commands
 
 import org.apache.hadoop.fs.Path
+import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.util.DateTimeUtils
 import org.openivm.spark.common.{CdfWatermarkCatalog, DeltaTableVersion, FeatureGate, MvCatalog, RetainedDeltaRows}
@@ -48,7 +49,7 @@ class WindowTextCdfSpec extends IvmParitySpecBase("window-text-cdf") with CdfMod
     MvCatalog.upsert(spark, saved.copy(lastVersion = written))
   }
 
-  private def refuseStaleClock(mv: String): Unit = {
+  private def refuseStaleClock(mv: String, grouped: Boolean): Unit = {
     def progress = (
       mvDataVersion(mv),
       meta(mv),
@@ -56,7 +57,8 @@ class WindowTextCdfSpec extends IvmParitySpecBase("window-text-cdf") with CdfMod
       RetainedDeltaRows.pending(spark, mv)
     )
     val prior = progress
-    intercept[IllegalArgumentException](refreshMv(mv)).getMessage should include("recorded clocked baseline")
+    if (grouped) intercept[AnalysisException](refreshMv(mv)).getMessage should include("historical CDF text cut")
+    else intercept[IllegalArgumentException](refreshMv(mv)).getMessage should include("recorded clocked baseline")
     progress shouldBe prior
   }
 
@@ -114,7 +116,7 @@ class WindowTextCdfSpec extends IvmParitySpecBase("window-text-cdf") with CdfMod
       checkClock(mv, body)
       if (label == "ordinary") {
         historical(mv, "k", "stale")
-        refuseStaleClock(mv)
+        refuseStaleClock(mv, grouped = true)
       }
     }
   }
@@ -190,6 +192,6 @@ class WindowTextCdfSpec extends IvmParitySpecBase("window-text-cdf") with CdfMod
     checkClock(mv, body)
     historical(mv, "resource", "stale")
     sql(s"INSERT INTO $side VALUES ('new','new')")
-    refuseStaleClock(mv)
+    refuseStaleClock(mv, grouped = false)
   }
 }
