@@ -4843,7 +4843,15 @@ case class CreateMaterializedViewCommand(
     if (properties.contains(ClockWindow.LookupLimitProperty)) ClockWindow.lookupLimit(spark, properties)
     if (properties.contains(ClockWindow.ProbeLimitProperty)) ClockWindow.probeLimit(spark, properties)
     if (sourceOptions.isEmpty && replacing.isEmpty && inputDefaults) {
-      val declared = DeltaInputs.implicitDeclarations(spark, this)
+      val declared =
+        try DeltaInputs.implicitDeclarations(spark, this)
+        catch {
+          case error: AnalysisException
+              if !orReplace && SparkCommandCompat.errorCondition(error).exists(_.startsWith("UNRESOLVED_COLUMN")) =>
+            // Discovery can see only the old columns while an upstream replacement is unpublished.
+            // Report through the recorded CREATE guard; never proceed without resolved input policies.
+            return runStatement(spark, None, None, Some(error))
+        }
       if (declared.nonEmpty) return copy(sourceOptions = declared).run(spark)
     }
     // Exact pins that relation-local inputs cannot serve keep the usual path, which reads every input exactly.
@@ -4916,7 +4924,12 @@ case class CreateMaterializedViewCommand(
   /** @param restated the registration [[MaterializedViewReplacement.declare]] found this IF NOT EXISTS restating
     *                 exactly and left as it was
     */
-  private def runStatement(spark: SparkSession, approval: Option[String], restated: Option[MvMetadata]): Seq[Row] = {
+  private def runStatement(
+      spark: SparkSession,
+      approval: Option[String],
+      restated: Option[MvMetadata],
+      discoveryError: Option[AnalysisException] = None
+  ): Seq[Row] = {
     import MvCommandHelper._
 
     val createT0    = System.nanoTime()
@@ -4976,15 +4989,17 @@ case class CreateMaterializedViewCommand(
           profile.timeObservedStep("create_guard_discovery") {
             org.apache.spark.sql.openivm.SparkSessionAccess.withIsolatedSession(spark) { isolated =>
               MvCatalog.ensureTables(isolated)
-              if (replacing.isEmpty && MvCatalog.lookupForRelation(isolated, name).isDefined)
+              if (discoveryError.isEmpty && replacing.isEmpty && MvCatalog.lookupForRelation(isolated, name).isDefined)
                 (Seq.empty[String], Seq.empty[String], Seq.empty[StreamingDependencySource])
               else {
                 lazy val listed = MvCatalog.list(isolated)
                 // The clone resolves the body as the caller's session does, which declared its inputs' options
                 // from the same analysis moments ago.
                 val first =
-                  try StatementSnapshots.analyzed(spark, originalQueryText)
-                  catch {
+                  try {
+                    discoveryError.foreach(throw _)
+                    StatementSnapshots.analyzed(spark, originalQueryText)
+                  } catch {
                     case e: AnalysisException
                         if SparkCommandCompat.errorCondition(e).exists(_.startsWith("UNRESOLVED_COLUMN")) &&
                           listed.exists(_.properties.contains(MaterializedViewReplacement.JournalKey)) =>
@@ -5001,6 +5016,7 @@ case class CreateMaterializedViewCommand(
                 lazy val catalog = if (pending.isEmpty) listed else MvCatalog.list(isolated)
                 if (pending.nonEmpty)
                   MaterializedViewReplacement.requirePublishedSources(isolated, name, first, catalog)
+                discoveryError.foreach(throw _)
                 val analyzed = if (pending.isEmpty) first else isolated.sql(originalQueryText).queryExecution.analyzed
                 val sourceNames = collectSourceSchemas(analyzed)._1
                 (
