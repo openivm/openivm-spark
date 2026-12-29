@@ -1744,6 +1744,19 @@ private[commands] object MvCommandHelper {
       case NonFatal(_) => ()
     }
 
+  // Delta replans these generated sources, whose duplicate aliases can exhaust the driver during constraint inference.
+  def withBoundedWritePlanning[A](spark: SparkSession)(body: => A): A = {
+    val key  = "spark.sql.constraintPropagation.enabled"
+    val conf = spark.sessionState.conf
+    if (!conf.constraintPropagationEnabled) body
+    else {
+      val saved = conf.getAllConfs.get(key)
+      conf.setConfString(key, "false")
+      try body
+      finally saved.fold(conf.unsetConf(key))(conf.setConfString(key, _))
+    }
+  }
+
   def withSessionConf[A](spark: SparkSession, overrides: Map[String, String])(body: => A): A = {
     val prev = overrides.keys.map(k => k -> spark.conf.getOption(k)).toList
     try {
@@ -12284,20 +12297,6 @@ case class RefreshMaterializedViewCommand(
         Seq.empty
       }
 
-      // The generated projections duplicate aliases across SCD joins. Inferring their constraints
-      // can exhaust the driver before Delta writes a row. Only the private refresh session is changed.
-      def sliceWrite[A](body: => A): A = {
-        val key  = "spark.sql.constraintPropagation.enabled"
-        val conf = spark.sessionState.conf
-        if (!conf.constraintPropagationEnabled) body
-        else {
-          val saved = conf.getAllConfs.get(key)
-          conf.setConfString(key, "false")
-          try body
-          finally saved.fold(conf.unsetConf(key))(conf.setConfString(key, _))
-        }
-      }
-
       def overwriteKeySlice(
           current: => DataFrame,
           filter: String,
@@ -12305,7 +12304,7 @@ case class RefreshMaterializedViewCommand(
           stagedSingleWriter: Boolean = false,
           presized: Boolean = false
       ): Unit =
-        if (filter != "false") sliceWrite {
+        if (filter != "false") withBoundedWritePlanning(spark) {
           val selected     = current.where(filter)
           var singleWriter = stagedSingleWriter
           var sized        = stagedSingleWriter || presized
@@ -13472,7 +13471,7 @@ case class RefreshMaterializedViewCommand(
               profile.appendStep("clocked_slice_empty", "", 0L)
               true
             case Some(filter) =>
-              profile.timeStep("clocked_slice_replace")(sliceWrite {
+              profile.timeStep("clocked_slice_replace")(withBoundedWritePlanning(spark) {
                 if (clockedProgram.exists(p => ClockedUnionPartition.coversTarget(p.plan, spark, current, filter))) {
                   profile.appendStep("clocked_tag_all_matched", "", 0L)
                   var tagged = false

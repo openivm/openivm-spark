@@ -939,7 +939,7 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
       rows: DataFrame,
       clock: Option[(String, Long)] = None,
       among: Option[String] = None
-  ): Unit = {
+  ): Unit = MvCommandHelper.withBoundedWritePlanning(rows.sparkSession) {
     val spark    = rows.sparkSession
     val suffix   = java.util.UUID.randomUUID().toString.replace("-", "_")
     val affected = s"openivm_keys_$suffix"

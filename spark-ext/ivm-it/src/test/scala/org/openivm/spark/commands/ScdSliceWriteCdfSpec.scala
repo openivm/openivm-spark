@@ -64,10 +64,41 @@ class ScdSliceWriteCdfSpec extends IvmParitySpecBase("scd-slice-write") with Cdf
       assertMvCorrect(view, body)
     }
   }
+
+  it("propagates an upstream calendar MERGE through a STRICT cascade without a source append") {
+    val start      = java.time.Instant.parse("2026-03-10T10:30:00Z")
+    val end        = start.plusSeconds(86400)
+    val src        = "scds_roll_events"
+    val upstream   = "scds_roll_interval"
+    val downstream = "scds_roll_visible"
+    sql(s"CREATE TABLE $src (id INT, stamp TIMESTAMP) USING DELTA")
+    sql(s"""INSERT INTO $src VALUES (1,TIMESTAMP '2026-03-09 08:00:00'),
+               |(2,TIMESTAMP '2026-03-10 08:00:00'),(3,TIMESTAMP '2026-03-11 08:00:00')""".stripMargin)
+    val query = s"SELECT id, stamp FROM $src WHERE CAST(stamp AS DATE) >= date_sub(current_date(), 1) " +
+      "AND CAST(stamp AS DATE) <= current_date()"
+    val downstreamQuery = s"SELECT id, stamp FROM $upstream WHERE id <> 2"
+    EvaluationClock.withFixedClock(start) {
+      sql(s"CREATE MATERIALIZED VIEW $upstream REFRESH POLICY INCREMENTAL STRICT AS $query")
+      sql(s"CREATE MATERIALIZED VIEW $downstream REFRESH POLICY INCREMENTAL STRICT AS $downstreamQuery")
+    }
+    val sourceVersion = org.openivm.spark.common.DeltaCommitClassifier.latestVersion(spark, src)
+    ScdSlicePlanningProbe.sawBoundedMerge = false
+    EvaluationClock.withFixedClock(end) {
+      refreshMv(upstream)
+      ScdSlicePlanningProbe.sawBoundedMerge shouldBe true
+      refreshMv(downstream)
+    }
+    val expected = query.replace("current_date()", "DATE '2026-03-11'")
+    assertMvCorrect(upstream, expected)
+    assertMvCorrect(downstream, s"SELECT * FROM ($expected) moved WHERE id <> 2")
+    org.openivm.spark.common.DeltaCommitClassifier.latestVersion(spark, src) shouldBe sourceVersion
+    spark.conf.get("spark.sql.constraintPropagation.enabled") shouldBe "true"
+  }
 }
 
 private object ScdSlicePlanningProbe {
-  @volatile var sawBoundedPlan = false
+  @volatile var sawBoundedPlan  = false
+  @volatile var sawBoundedMerge = false
 }
 
 class ScdSlicePlanningProbe extends (SparkSessionExtensions => Unit) {
@@ -77,6 +108,10 @@ class ScdSlicePlanningProbe extends (SparkSessionExtensions => Unit) {
         override def apply(plan: LogicalPlan): LogicalPlan = {
           if (!s.sessionState.conf.constraintPropagationEnabled && plan.output.exists(_.name == "scds_history_hash"))
             ScdSlicePlanningProbe.sawBoundedPlan = true
+          if (
+            !s.sessionState.conf.constraintPropagationEnabled && plan.output.exists(_.name == "openivm_replace_delete")
+          )
+            ScdSlicePlanningProbe.sawBoundedMerge = true
           plan
         }
       }
