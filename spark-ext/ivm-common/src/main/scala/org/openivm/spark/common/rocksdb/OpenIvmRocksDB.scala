@@ -583,9 +583,9 @@ final class OpenIvmRocksDB(
 ) {
   import OpenIvmRocksDB._
 
-  private val lockWaitMs    = math.max(0L, math.min(lockWait, conf.lockTimeoutMs))
-  private val writeMutex    = new ReentrantLock()
-  private val liveIterators = new AtomicInteger()
+  private val lockWaitMs               = math.max(0L, math.min(lockWait, conf.lockTimeoutMs))
+  private val writeMutex               = new ReentrantLock()
+  private val liveIterators            = new AtomicInteger()
   @volatile private var nativeUseCount = 0
 
   private[rocksdb] def nativeHandleReused: Boolean = nativeUseCount >= 2

@@ -48,7 +48,7 @@ private[common] final class OpenIvmRocksDBMemory(val capacity: Long, nativeStore
     else math.max(32L, math.min(Int.MaxValue.toLong, capacity >> 20)).toInt
 
   private val probationLimit = math.max(1, math.min(32, maxOpenStores / 4))
-  private val nativeStores = mutable.LinkedHashSet.empty[OpenIvmRocksDB]
+  private val nativeStores   = mutable.LinkedHashSet.empty[OpenIvmRocksDB]
 
   private def admit(store: OpenIvmRocksDB): Boolean = synchronized {
     if (nativeStores.contains(store)) true
@@ -59,9 +59,9 @@ private[common] final class OpenIvmRocksDBMemory(val capacity: Long, nativeStore
   }
 
   private def evictOne(probationOnly: Boolean = false): Boolean = {
-    val candidates = synchronized { nativeStores.toVector }
+    val candidates          = synchronized { nativeStores.toVector }
     val (probation, reused) = candidates.partition(!_.nativeHandleReused)
-    val eligible = if (probationOnly) probation.iterator else probation.iterator ++ reused.iterator
+    val eligible            = if (probationOnly) probation.iterator else probation.iterator ++ reused.iterator
     eligible.exists(_.tryEvictIdleNativeHandle())
   }
 
