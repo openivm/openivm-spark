@@ -5528,6 +5528,14 @@ case class CreateMaterializedViewCommand(
     )
     lazy val createCompileRequest   = originalCreateCompileRequest.copy(viewSql = expressionBridge.nativeSql)
     var authoritativeClassification = Option.empty[EffectiveClassification]
+    if (
+      sourceRules.nonEmpty &&
+      refreshPolicy == RefreshPolicy.IncrementalStrict &&
+      Incrementalization.hasUnpartitionedWindow(analyzed)
+    ) {
+      val finding = Incrementalization.noInputPlan(analyzed, qualNames)
+      throw Incrementalization.refusal(sqlIdent(name), refreshPolicy, finding.code, Seq(finding))
+    }
     val clocked =
       if (sourceRules.nonEmpty)
         Some(
