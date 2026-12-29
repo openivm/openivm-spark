@@ -161,7 +161,9 @@ private[commands] object AppendState extends Logging {
       _        <- check(tieFree(input, query), "tie_dependent")
       sourceOf <- WindowRefreshSources.resolve(spark, sources).toRight("ambiguous_inputs")
       shape    <- shaped(spark, maintained, sourceOf, FeatureGate.appendStateSummariesEnabled(spark))
-      _     <- check(!clocked || (shape.isInstanceOf[Ranked] && CalendarRanking.winnersSurvive(plan, input)), "clock")
+      _ <- check(!clocked || (shape.isInstanceOf[Ranked] && CalendarRanking.winnersSurvive(plan, input)), "clock")
+      // A retained copy already supports keyed repair; a cold summary would aggregate its entire history instead.
+      _     <- check(!shape.isInstanceOf[Summarized] || !input.policies.values.exists(_.retainedCopy), "retained_copy")
       write <- prepared(input, shape, sourceOf)
     } yield (shape, write, !clocked && shape.isInstanceOf[Kept])
     chosen match {

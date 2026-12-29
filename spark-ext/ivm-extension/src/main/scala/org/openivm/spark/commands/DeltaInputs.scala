@@ -3178,7 +3178,13 @@ private[commands] object DeltaInputs extends Logging {
       recoveryReason = if (resume) Some(DeltaInputRefresh.Resumed) else None,
       replaced = replaced,
       policies = old.map { case (name, p) =>
-        name -> new MaintainedReads.Policy(p.rule.policy.mode, p.rule.policy.skip, p.rule.read, () => p.rule.managed)
+        name -> new MaintainedReads.Policy(
+          p.rule.policy.mode,
+          p.rule.policy.skip,
+          p.rule.read,
+          () => p.rule.managed,
+          retainedCopy = p.head.nonEmpty
+        )
       }
     )
   }

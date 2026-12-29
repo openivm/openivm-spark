@@ -90,7 +90,13 @@ private[commands] object MaintainedReads extends Logging {
   /** How a view replays an input's changes: its change-feed mode, whether it skips change commits, the columns it
     * reads, and whether OpenIVM maintains the input. Only a replay asks the last, so only a replay looks it up.
     */
-  final class Policy(val mode: String, val skip: Boolean, val read: Option[Set[String]], isManaged: () => Boolean) {
+  final class Policy(
+      val mode: String,
+      val skip: Boolean,
+      val read: Option[Set[String]],
+      isManaged: () => Boolean,
+      val retainedCopy: Boolean = false
+  ) {
     lazy val managed: Boolean = isManaged()
   }
 

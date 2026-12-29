@@ -5602,14 +5602,6 @@ case class CreateMaterializedViewCommand(
     )
     lazy val createCompileRequest   = originalCreateCompileRequest.copy(viewSql = expressionBridge.nativeSql)
     var authoritativeClassification = Option.empty[EffectiveClassification]
-    if (
-      sourceRules.nonEmpty &&
-      refreshPolicy == RefreshPolicy.IncrementalStrict &&
-      Incrementalization.hasUnpartitionedWindow(analyzed)
-    ) {
-      val finding = Incrementalization.noInputPlan(analyzed, qualNames)
-      throw Incrementalization.refusal(sqlIdent(name), refreshPolicy, finding.code, Seq(finding))
-    }
     val clocked =
       if (sourceRules.nonEmpty)
         Some(
@@ -5617,7 +5609,10 @@ case class CreateMaterializedViewCommand(
           catch {
             case _: DeltaInputs.NoInputPlan =>
               val skipped = sourceRules.collect { case (source, rule) if rule.policy.skip => source }.toSeq
-              if (skipped.nonEmpty) throw new DeltaInputs.SkipPlanRequired(skipped, "no signed Delta input plan")
+              val globalStrict =
+                refreshPolicy == RefreshPolicy.IncrementalStrict && Incrementalization.hasUnpartitionedWindow(analyzed)
+              if (skipped.nonEmpty && !globalStrict)
+                throw new DeltaInputs.SkipPlanRequired(skipped, "no signed Delta input plan")
               val finding = Incrementalization.noInputPlan(analyzed, qualNames)
               throw Incrementalization.refusal(sqlIdent(name), refreshPolicy, finding.code, Seq(finding))
           }
