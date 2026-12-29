@@ -288,8 +288,11 @@ private[spark] object MaterializedViewReplacement extends Logging {
                   rebuild match {
                     case Some(refresh) =>
                       // A resumption refreshes as REFRESH does where that refresh can, as RESUME INPUTS does.
-                      if (refresh.resumeInputs) ResumeMaterializedViewInputsCommand.resuming(spark, refresh)
-                      else refresh.run(spark)
+                      ResumeMaterializedViewInputsCommand.resuming(
+                        spark,
+                        refresh,
+                        allowRebaseline = DeltaInputs.canImplicitlyRebaseline(spark, live)
+                      )
                       val sources = refresh.rebaselined.toSeq.sorted.map { case (source, why) => s"$source=$why" }
                       logWarning(
                         s"[openivm-mv] create_if_not_exists view='$view' outcome='reconciled' " +

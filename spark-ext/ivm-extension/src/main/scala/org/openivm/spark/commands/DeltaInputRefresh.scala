@@ -1183,9 +1183,10 @@ private[commands] object DeltaInputRefresh {
     var superseded = Option.empty[String]
     // RESUME INPUTS replaces every row of the view from its inputs' current snapshots, so it needs no proof of the history
     // before it, and supersedes a staged write, including one its write's evidence recorded.
+    val inputResumeReason = if (resume && skipping) DeltaInputs.resumeReason(spark, meta) else None
     val unproven = if (resume) {
       superseded = staged.map(_._1)
-      true
+      if (skipping) staged.nonEmpty || unprovenRows || inputResumeReason.nonEmpty else true
     } else
       staged match {
         // Nothing proves the rows a staged write started from once log cleanup removed that history (#327). A rebuild
@@ -1445,7 +1446,8 @@ private[commands] object DeltaInputRefresh {
         checkWinner,
         legacyExact,
         exactText = exact.nonEmpty,
-        staging = Some(staging)
+        staging = Some(staging),
+        resume = resume
       )
     })
     // A complete snapshot rebuild replaces the old baseline; other cuts still prove it.
@@ -1494,7 +1496,8 @@ private[commands] object DeltaInputRefresh {
       )
     }
     val instruction =
-      if (cut.overwrite) fullRecompute(cut)
+      if (cut.preserveTarget) ClockedCdf.Unchanged
+      else if (cut.overwrite) fullRecompute(cut)
       else if (netZero) ClockedCdf.Unchanged
       else {
         val inputs = ClockedCdf.Inputs(
@@ -1575,6 +1578,7 @@ private[commands] object DeltaInputRefresh {
       case ClockedCdf.Unchanged =>
         val (outcome, reason) =
           if (netZero) "cdf_net_zero_skip" -> None
+          else if (cut.preserveTarget) "noop_fast_exit" -> Some("inputs_resumed_with_unread_history")
           else if (cut.intervals.isEmpty) "no_pending_deltas" -> None
           else
             "noop_fast_exit" -> Some(
