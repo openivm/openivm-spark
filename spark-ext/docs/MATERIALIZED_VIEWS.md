@@ -1530,6 +1530,17 @@ contrast, reads every input at its current snapshot as `CREATE` does. A view
 whose inputs cannot be re-cut, such as a managed input or one that needs a
 winner proof, refuses and names `DROP` and `CREATE`.
 
+A session can opt in to discarding accepted history by setting
+`spark.openivm.deltaInputs.freshSnapshotOnExpiredSkip.enabled=true` before
+`REFRESH` (default `false`). This applies only to one unmanaged snapshot-backed
+skipping input when its unchanged Delta table has missing files from a known
+skipped commit. The current snapshot becomes the new baseline, like a fresh
+CREATE: rows purged since the old baseline can disappear and ignored updates
+can become visible. The table identity, registration and refresh policy do not
+change. The cut records `resumed.accepted_rows=fresh_snapshot`; subsequent
+refreshes skip change commits again. A missing commit log, changed compensation,
+unsupported plan or unproven target is not permission to perform this reset.
+
 When every use of a skipping input keeps only rows at or above a bound that
 rises with the clock, as a top-level conjunct filtering that input before any
 join, aggregate, window or union (for example

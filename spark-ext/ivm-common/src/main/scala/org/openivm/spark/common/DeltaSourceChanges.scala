@@ -230,6 +230,13 @@ object DeltaSourceChanges {
       }
     }
 
+    private[spark] def missingSkippedFiles: Vector[Long] = skippedChanges.flatMap { change =>
+      try {
+        new FileChecks(log, cdf = missingSkipBaseline && cdf).verify(change)
+        None
+      } catch { case _: java.io.FileNotFoundException => Some(change.version) }
+    }
+
     /** This plan without the skipped commits whose files are gone, as VACUUM leaves those of a commit no reader read
       * in time, and their versions. A reader that resumes past such a commit accepts its change, since nothing can tell
       * which rows it removed.

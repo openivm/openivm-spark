@@ -100,7 +100,9 @@ private[commands] object DeltaInputs extends Logging {
       else "the baseline log history was cleaned"
     s"Input '$source' uses skipChangeCommits=true and $history. The explicit recovery is " +
       s"${OpenIvmInputRebaselineRequiredException.remedy(view)}; it preserves accepted rows when they can be " +
-      "reconstructed and otherwise refuses with a named recovery action."
+      s"reconstructed and otherwise refuses. For one snapshot-backed skipping input with missing skipped files, " +
+      s"SET ${FeatureGate.FreshSnapshotOnExpiredSkipKey}=true before REFRESH to discard prior accepted history " +
+      "and start a new baseline from the current snapshot."
   }
 
   private def skippedHistoryFailure(
@@ -2249,7 +2251,8 @@ private[commands] object DeltaInputs extends Logging {
       checkWinner: Option[Captured => Unit],
       provenExact: Boolean,
       superseded: Option[String] = None,
-      resume: Boolean = false
+      resume: Boolean = false,
+      expired: Vector[Long] = Vector.empty
   ): Either[String, Cut] = {
     val view = MvCommandHelper.metaName(meta.name)
     requireHistory(view, meta.properties(Property))
@@ -2307,7 +2310,15 @@ private[commands] object DeltaInputs extends Logging {
               val rule = rules(source.name)
               try {
                 if (rule.policy.skip) published(source.name).requireCovered(view, clock)
-                if (!rule.policy.skip) Right(Recut(Point(source, rule, source.version, None), None))
+                if (expired.nonEmpty) {
+                  val old = published(source.name)
+                  old.compensation.foreach(SkippedCompensation.verify(spark, _, view))
+                  val evidence = json.createObjectNode().put("from_version", old.source.version)
+                  evidence.put("accepted_rows", "fresh_snapshot").put("unread_skipped_commits", expired.size)
+                  val versions = evidence.putArray("unread_skipped_versions")
+                  expired.take(100).foreach(v => versions.add(v))
+                  Right(Recut(Point(source, rule, source.version, None, snapshot = true), Some(evidence)))
+                } else if (!rule.policy.skip) Right(Recut(Point(source, rule, source.version, None), None))
                 else
                   recut(
                     spark,
@@ -2348,7 +2359,7 @@ private[commands] object DeltaInputs extends Logging {
                 val fed   = !program.plan.isInstanceOf[ClockWindow.Recompute]
                 points.foreach { cut =>
                   val node = cut.point.entry(view, cut.point.source.version, None, fed = fed)
-                  cut.kept.filter(_ => resume).foreach(node.set[JsonNode]("resumed", _))
+                  cut.kept.filter(_ => resume || expired.nonEmpty).foreach(node.set[JsonNode]("resumed", _))
                   array.add(node)
                 }
                 if (points.exists(_.point.snapshot)) {
@@ -2366,7 +2377,8 @@ private[commands] object DeltaInputs extends Logging {
                   encoded = cutJson.writeValueAsString(next),
                   originalTables = Set.empty,
                   reconcileOwners = false,
-                  recoveryReason = Some(if (resume) DeltaInputRefresh.Resumed else "delta_input_history_rebuilt"),
+                  recoveryReason =
+                    Some(if (resume || expired.nonEmpty) DeltaInputRefresh.Resumed else "delta_input_history_rebuilt"),
                   preserveTarget = preserveTarget
                 )
                 if (unsupported.nonEmpty && !preserveTarget) Left(unsupported.get) else Right(cut)
@@ -2412,6 +2424,60 @@ private[commands] object DeltaInputs extends Logging {
         )
         if (!skip) missing else skippedHistoryFailure(view, missing)
     }
+  }
+
+  private[commands] def freshAfterExpiredSkip(
+      spark: SparkSession,
+      meta: MvMetadata,
+      target: Snapshot,
+      query: LogicalPlan,
+      captured: Captured,
+      previousClock: Option[Long],
+      program: ClockedCdf.Program,
+      winner: Option[String],
+      checkWinner: Option[Captured => Unit],
+      provenExact: Boolean
+  ): Option[Cut] = {
+    val state   = readCut(meta.properties(Property))
+    val entries = state.get("sources").elements().asScala.toVector
+    for {
+      entry <- entries.headOption if entries.size == 1 && captured.sources.size == 1
+      source = captured.sources.head
+      if source.name == entry.path("name").asText() && source.tableId == entry.path("table_id").asText()
+      if SnapshotSources(entry.path("accepted_source").asText()) && entry.path("skip_change_commits").asBoolean() &&
+        !entry.has("retained_floor") && !entry.path("managed").asBoolean()
+      start = entry.path("version").asLong(-1L) if start >= 0L && start < source.version
+      plan = DeltaSourceChanges.plan(
+        captured.verifiedLog(spark, source),
+        source.tableId,
+        start,
+        source.version,
+        entry.path("change_feed_mode").asText(),
+        skip = true,
+        managed = false,
+        readColumns = recordedReads(meta, query).get(source.name),
+        verify = false,
+        allowMissingSkipBaseline = true
+      )
+      if plan.overwrites.isEmpty
+      expired = plan.missingSkippedFiles if expired.nonEmpty
+      cut <- rebuildFromCurrentSnapshots(
+        spark,
+        meta,
+        target,
+        query,
+        captured,
+        previousClock,
+        state,
+        entries,
+        Seq(CdfChangeBatch(source.name, start, source.version)),
+        program,
+        winner,
+        checkWinner,
+        provenExact,
+        expired = expired
+      ).toOption
+    } yield cut
   }
 
   private[commands] def rebuildAfterUnavailablePrior(
