@@ -121,7 +121,7 @@ class StreamingStatePartitionsSpec extends AnyFunSpec with StreamingTableTestFix
               .outputMode("complete")
               .option("path", baselineOutput.toURI.toString)
               .option("checkpointLocation", baselineCheckpoint.toURI.toString)
-              .trigger(Trigger.Once())
+              .trigger(Trigger.AvailableNow())
               .start()
             try baseline.awaitTermination()
             finally if (baseline.isActive) baseline.stop()
