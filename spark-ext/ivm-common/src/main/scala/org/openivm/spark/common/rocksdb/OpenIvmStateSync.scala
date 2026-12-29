@@ -2766,7 +2766,7 @@ object OpenIvmStateSync {
     val archive            = new File(local.getParentFile, s".openivm-state-snapshot-$generation.zip")
     val capture            = Files.createTempDirectory(local.getParentFile.toPath, ".openivm-state-capture-").toFile
     val reuse              = objects.isDefined && FeatureGate.stateSyncCheckpointReuseEnabled(spark)
-    val copyClosed         = FeatureGate.stateSyncClosedStoreCopyEnabled(spark)
+    val copyClosed         = objects.isDefined && FeatureGate.stateSyncClosedStoreCopyEnabled(spark)
     var outcomes           = Vector.empty[(String, OpenIvmCheckpointReuse.Capture)]
     var published          = false
     var coveredLegacyDrop  = Option.empty[(BackupState, LegacyDrop)]
