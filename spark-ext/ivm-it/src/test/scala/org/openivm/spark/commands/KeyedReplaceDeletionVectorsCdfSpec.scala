@@ -5,8 +5,8 @@ import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.delta.DeltaLog
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
-/** A keyed replace keeps deletion vectors unless a changed key is NULL in every column. Turning them off for every
-  * nullable key made Delta copy each file a repair touched: a view's whole file for the keys of 10 dimension rows.
+/** A keyed replace keeps deletion vectors, even for a changed key that is NULL in every column. Turning them off for
+  * every nullable key made Delta copy each file a repair touched: a view's whole file for the keys of 10 dimension rows.
   */
 class KeyedReplaceDeletionVectorsCdfSpec extends IvmParitySpecBase("keyed-replace-dv") with CdfMode {
   // The suite default turns MERGE metrics off; they are what this spec measures.
@@ -82,11 +82,21 @@ class KeyedReplaceDeletionVectorsCdfSpec extends IvmParitySpecBase("keyed-replac
     )
   }
 
-  it("still turns deletion vectors off for a key that is NULL in every column") {
+  it("keeps deletion vectors for a key that is NULL in every column") {
     val name = target("krdv_null")
-    // The table holds no (NULL, NULL) row, so that key's delete marker matches nothing.
-    val metrics = replace(name, allNull = true)
-    withClue(metrics)(metrics("numTargetRowsCopied") should be > 0L)
+    // The table holds no (NULL, NULL) row, so that key's delete marker would match nothing and is not sent.
+    val first = replace(name, allNull = true)
+    withClue(first) {
+      first("numTargetRowsCopied") shouldBe 0L
+      first("numTargetRowsInserted") shouldBe 201L
+    }
     assertMvCorrect(name, s"$replaced UNION ALL SELECT NULL, NULL, -1")
+    // Now it holds one, which the marker deletes before the row is inserted again.
+    val second = replace(name, allNull = true)
+    withClue(second) {
+      second("numTargetRowsCopied") shouldBe 0L
+      second("numTargetRowsDeleted") shouldBe 201L
+    }
+    assertMvCorrect(name, s"SELECT g, d, v + IF($changed, 2, 0) AS v FROM ($stored) UNION ALL SELECT NULL, NULL, -1")
   }
 }
