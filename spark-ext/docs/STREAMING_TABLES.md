@@ -46,6 +46,14 @@ This avoids scheduling many single-task iterator jobs for small snapshots.
 It does not change the caller's session, source offsets, or trigger limits.
 Resuming a checkpoint and `processingTime` queries retain their existing settings.
 
+For new stateful streaming checkpoints, OpenIVM scopes the state-store partition
+count to `max(4, min(16, spark.sparkContext.defaultParallelism))`. Set
+`spark.openivm.streaming.statePartitions` to a positive integer to choose a count
+for new checkpoints, or `inherit` to keep Spark's configured value. The setting
+is applied only to the streaming query's configuration; it does not change the
+shared session. Spark restores the selected count from the checkpoint offset log
+on restart, and a rebuild with a new checkpoint selects it again.
+
 ## Raw Delta input policies
 
 ```sql

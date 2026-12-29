@@ -3073,7 +3073,9 @@ object StreamingTableManager {
         }
     val sink       = writer.options(options ++ committedEnd.map(StreamingCheckpointProgress.CommittedEnd -> _))
     val configured = if (spec.partitionColumns.nonEmpty) sink.partitionBy(spec.partitionColumns: _*) else sink
-    val query      = configured.start(target.dataPath)
+    val query = StreamingStatePartitions.withPinnedForNewCheckpoint(spark, target.checkpointLocation) {
+      configured.start(target.dataPath)
+    }
     StreamingTableRegistry.register(spark, key, target, manifest.definitionHash, query)
     val observed = statusFor(spark, target, manifest, forcedStatus = Some(status))
     if (!observed.isActive && observed.lastFailure.nonEmpty) observed.copy(status = "failed") else observed
