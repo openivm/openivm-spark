@@ -29,7 +29,8 @@ import org.slf4j.LoggerFactory
   * Concurrent writes can transiently exceed the target; the cache admits a block past its
   * capacity rather than fail a read. This is not a bound on total process RSS or allocations outside the cache.
   * A separate native-handle limit bounds persistent per-store metadata. Admission closes the least recently
-  * used idle handle; active operations, iterators, and state-publication barriers prevent eviction.
+  * used idle handle, preferring a small probationary pool of one-use stores over repeatedly used stores.
+  * Active operations, iterators, and state-publication barriers prevent eviction.
   *
   * Whole-key bloom filters let a point read skip each file that cannot hold its key, as the reads of a retained chain's
   * stamps and checksums do across files that each span the key space (#522). Prefix scans still visit every file: their
@@ -44,8 +45,9 @@ private[common] final class OpenIvmRocksDBMemory(val capacity: Long, nativeStore
 
   val maxOpenStores: Int =
     if (nativeStoreLimit > 0) nativeStoreLimit
-    else math.max(32L, math.min(Int.MaxValue.toLong, capacity >> 21)).toInt
+    else math.max(32L, math.min(Int.MaxValue.toLong, capacity >> 20)).toInt
 
+  private val probationLimit = math.max(1, math.min(32, maxOpenStores / 4))
   private val nativeStores = mutable.LinkedHashSet.empty[OpenIvmRocksDB]
 
   private def admit(store: OpenIvmRocksDB): Boolean = synchronized {
@@ -56,12 +58,19 @@ private[common] final class OpenIvmRocksDBMemory(val capacity: Long, nativeStore
     } else false
   }
 
-  private def evictOne(): Boolean = {
+  private def evictOne(probationOnly: Boolean = false): Boolean = {
     val candidates = synchronized { nativeStores.toVector }
-    candidates.exists(_.tryEvictIdleNativeHandle())
+    val (probation, reused) = candidates.partition(!_.nativeHandleReused)
+    val eligible = if (probationOnly) probation.iterator else probation.iterator ++ reused.iterator
+    eligible.exists(_.tryEvictIdleNativeHandle())
   }
 
   private[rocksdb] def reserve(store: OpenIvmRocksDB): Unit = {
+    if (!store.nativeHandleReused) {
+      var canEvict = true
+      while (canEvict && synchronized { nativeStores.count(!_.nativeHandleReused) >= probationLimit })
+        canEvict = evictOne(probationOnly = true)
+    }
     var admitted = admit(store)
     while (!admitted) {
       val evicted = evictOne()

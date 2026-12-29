@@ -81,10 +81,17 @@ Writable-file buffers are capped at 64 KiB per file: open WALs otherwise
 retain up to 1 MiB each outside the shared write-buffer manager.
 
 Writable native handles also share a process-wide limit: by default one per
-2 MiB of configured cache capacity, with a minimum of 32 (512 at the default
+MiB of configured cache capacity, with a minimum of 32 (1024 at the default
 cache size). Set `spark.openivm.rocksdb.nativeStores.maxOpen` before the first
-store opens to override it; zero selects the automatic limit. Admission
-evicts the least recently used idle handle, not the logical store. Its next
+store opens to override it; zero selects the automatic limit. One-use stores
+start in a probationary pool, targeted at one quarter of the handle limit
+(at least one, at most 32). A second outermost native operation other than
+`load` promotes a logical store, including after eviction. Nested operations
+in one session do not count as repeated use. Admission first reclaims idle
+probationary handles, so one-use stores do not fill the repeatedly used pool.
+Pinned probationary handles may temporarily borrow unused slots, but never
+exceed the overall limit. Within each pool eviction is least-recently-used.
+Eviction closes the native handle, not the logical store. Its next
 operation reopens it and runs normal recovery. WAL-enabled eviction preserves
 the durable WAL without forcing an SST flush; WAL-disabled eviction flushes
 atomically before closing.

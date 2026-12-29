@@ -41,6 +41,7 @@ object OpenIvmHandlePublicationProbe extends Matchers {
         paths.zipWithIndex.foreach { case (path, index) =>
           val db = OpenIvmRocksDBRegistry.getOrOpen(spark, path, Seq("meta"))
           db.withBatch(batch => db.put(batch, "meta", RocksDBCodec.utf8("key"), RocksDBCodec.utf8(s"value-$index")))
+          db.get("meta", RocksDBCodec.utf8("key")).map(RocksDBCodec.fromUtf8) shouldBe Some(s"value-$index")
           db.setAfterRawOpenHookForTesting(() => { reopened.incrementAndGet(); () })
         }
         val jobs = paths.zipWithIndex.map { case (path, index) =>

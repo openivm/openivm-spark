@@ -586,6 +586,15 @@ final class OpenIvmRocksDB(
   private val lockWaitMs    = math.max(0L, math.min(lockWait, conf.lockTimeoutMs))
   private val writeMutex    = new ReentrantLock()
   private val liveIterators = new AtomicInteger()
+  @volatile private var nativeUseCount = 0
+
+  private[rocksdb] def nativeHandleReused: Boolean = nativeUseCount >= 2
+
+  private def touchNativeHandle(operation: String): Unit = {
+    if (writeMutex.getHoldCount == 1 && operation != "load" && nativeUseCount < 2)
+      nativeUseCount += 1
+    memory.touch(this)
+  }
   private final class BatchStats {
     var activeKeys: Long                                    = 0L
     var activeBytes: Long                                   = 0L
@@ -1490,7 +1499,7 @@ final class OpenIvmRocksDB(
           }
         } else {
           if (dbHandle == null) openInternal()
-          memory.touch(this)
+          touchNativeHandle(operation)
           body
         }
       }
@@ -1510,7 +1519,7 @@ final class OpenIvmRocksDB(
     def timedBody(): A = {
       val started = System.nanoTime()
       try {
-        memory.touch(this)
+        touchNativeHandle(operation)
         body
       } finally bodyNanos += System.nanoTime() - started
     }

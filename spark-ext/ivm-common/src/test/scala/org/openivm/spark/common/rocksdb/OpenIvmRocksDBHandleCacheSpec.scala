@@ -67,6 +67,37 @@ class OpenIvmRocksDBHandleCacheSpec extends AnyFunSpec with Matchers {
       }
       .toVector
 
+  it("keeps repeatedly used handles resident while one-use stores accumulate") {
+    withStores(8) { (memory, create) =>
+      val reopened = new AtomicInteger()
+      val hot = Vector.fill(2) {
+        val db = create()
+        write(db, "hot")
+        rows(db) shouldBe Vector("key" -> "hot")
+        db.setAfterRawOpenHookForTesting(() => { reopened.incrementAndGet(); () })
+        db
+      }
+      val cold = Vector.fill(20) {
+        val db = create()
+        db.withBatch { batch =>
+          db.get("meta", RocksDBCodec.utf8("key")) shouldBe None
+          db.put(batch, "meta", RocksDBCodec.utf8("key"), RocksDBCodec.utf8("cold"))
+        }
+        db
+      }
+      memory.openStoreCount should be <= 4
+      hot.foreach(db => rows(db) shouldBe Vector("key" -> "hot"))
+      reopened.get() shouldBe 0
+      rows(cold.head) shouldBe Vector("key" -> "cold")
+      cold.head.manifestVersions shouldBe Seq(1L)
+      cold.head.setAfterRawOpenHookForTesting(() => { reopened.incrementAndGet(); () })
+      (0 until 20).foreach(_ => write(create(), "another"))
+      rows(cold.head) shouldBe Vector("key" -> "cold")
+      hot.foreach(db => rows(db) shouldBe Vector("key" -> "hot"))
+      reopened.get() shouldBe 0
+    }
+  }
+
   Seq(true, false).foreach { wal =>
     it(s"reopens evicted stores with exact rows and manifests when WAL is $wal") {
       withStores(2, wal) { (memory, create) =>
