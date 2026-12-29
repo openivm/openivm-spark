@@ -41,6 +41,48 @@ class IncrementalStateSyncCostSpec extends IncrementalStateSyncFixtures {
       read(sibling, restoreInto(sibling), "a") shouldBe rows("a", 1)
     }
 
+    it("reuses unchanged closed stores across V2 publications") {
+      val remote = newDir("v2-closed")
+      val spark  = newSpark(remote, FeatureGate.StateSyncIncrementalEnabledKey -> "false")
+      Seq("idle", "changed").foreach(store => write(spark, store, rows(store, 1)))
+      val root                        = OpenIvmStatePaths.openIvmRoot(spark)
+      def path(store: String): String = storePath(root, store)
+      Seq("idle", "changed").foreach(store => OpenIvmRocksDBRegistry.close(path(store)))
+      OpenIvmStateSync.backupNow(spark)
+
+      def stateFiles(store: String): Set[String] = {
+        val storeRoot = java.nio.file.Paths.get(path(store))
+        val files     = java.nio.file.Files.walk(storeRoot)
+        try
+          files
+            .iterator()
+            .asScala
+            .filter(file =>
+              java.nio.file.Files.isRegularFile(file) &&
+                !OpenIvmStateSync.isTransientRocksDbFile(file.getFileName.toString)
+            )
+            .map { file =>
+              val attrs = java.nio.file.Files.readAttributes(
+                file,
+                classOf[java.nio.file.attribute.BasicFileAttributes]
+              )
+              s"${storeRoot.relativize(file)}:${attrs.size()}:${attrs.lastModifiedTime().toMillis}"
+            }
+            .toSet
+        finally files.close()
+      }
+
+      val idleBefore = stateFiles("idle")
+      write(spark, "changed", rows("changed", 2).take(20))
+      OpenIvmRocksDBRegistry.close(path("changed"))
+      OpenIvmStateSync.backupNow(spark)
+
+      stateFiles("idle") shouldBe idleBefore
+      val restored = restoreInto(spark)
+      read(spark, restored, "idle") shouldBe rows("idle", 1)
+      read(spark, restored, "changed") shouldBe rows("changed", 1) ++ rows("changed", 2).take(20)
+    }
+
     it("publishes an unchanged root without a status call, a read-back or an upload") {
       val remote = newDir("remote")
       val spark  = newSpark(remote)
