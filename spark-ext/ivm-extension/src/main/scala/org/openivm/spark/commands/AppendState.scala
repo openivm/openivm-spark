@@ -155,23 +155,26 @@ private[commands] object AppendState extends Logging {
       query <- Try(InlineCTE(alwaysInline = true)(definition)).toOption
         .filter(q => q.output.map(a => a.name -> a.dataType) == plan.frozen.output.map(a => a.name -> a.dataType))
         .toRight("plan")
-      _        <- check(!EvaluationClock.dependsOn(query), "clock")
+      clocked    = EvaluationClock.dependsOn(query)
+      maintained = if (clocked) plan.frozen else query
+      _        <- check(!EvaluationClock.dependsOn(maintained), "clock")
       _        <- check(tieFree(input, query), "tie_dependent")
       sourceOf <- WindowRefreshSources.resolve(spark, sources).toRight("ambiguous_inputs")
-      shape    <- shaped(spark, query, sourceOf, FeatureGate.appendStateSummariesEnabled(spark))
-      write    <- prepared(input, shape, sourceOf)
-    } yield shape -> write
+      shape    <- shaped(spark, maintained, sourceOf, FeatureGate.appendStateSummariesEnabled(spark))
+      _     <- check(!clocked || (shape.isInstanceOf[Ranked] && CalendarRanking.winnersSurvive(plan, input)), "clock")
+      write <- prepared(input, shape, sourceOf)
+    } yield (shape, write, !clocked && shape.isInstanceOf[Kept])
     chosen match {
       case Left(reason) =>
         record(input, mapper.createObjectNode().put("applied", false).put("reason", reason))
         None
-      case Right((shape, write)) =>
+      case Right((shape, write, keepsHistory)) =>
         val node = mapper.createObjectNode().put("applied", true).put("shape", shape.name)
         val keys = node.putArray("keys")
         shape.keys.foreach(keys.add(_))
         record(input, node)
         logInfo(s"[openivm-mv] ${input.meta.name} refreshes its ${shape.name} rows from its state and appends")
-        Some(Update(plan.reason, write, keepsHistory = shape.isInstanceOf[Kept]))
+        Some(Update(plan.reason, write, keepsHistory = keepsHistory))
     }
   }
 
