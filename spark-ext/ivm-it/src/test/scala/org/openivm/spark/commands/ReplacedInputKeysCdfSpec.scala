@@ -15,11 +15,13 @@ import java.time.format.DateTimeFormatter
 class ReplacedInputKeysCdfSpec extends IvmParitySpecBase("replaced-input-keys") with CdfMode {
 
   override protected def extraSparkConf: Map[String, String] = Map(
-    FeatureGate.ProfileRefreshKey                   -> "true",
-    FeatureGate.StateSyncAsyncEnabledKey            -> "false",
-    "spark.sql.session.timeZone"                    -> "UTC",
-    "spark.sql.shuffle.partitions"                  -> "8",
-    "spark.sql.adaptive.coalescePartitions.enabled" -> "false"
+    FeatureGate.ProfileRefreshKey        -> "true",
+    FeatureGate.StateSyncAsyncEnabledKey -> "false",
+    "spark.sql.session.timeZone"         -> "UTC",
+    // Keep the existing target larger than one writer so the MERGE must shuffle its inserts.
+    "spark.databricks.delta.autoCompact.maxFileSize" -> "8192",
+    "spark.sql.shuffle.partitions"                   -> "8",
+    "spark.sql.adaptive.coalescePartitions.enabled"  -> "false"
   )
 
   private val hash      = "5f0c1a6e6b2b4f3d9a8e7c6b5a493827"
