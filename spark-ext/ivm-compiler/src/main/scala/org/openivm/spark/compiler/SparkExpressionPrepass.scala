@@ -1831,7 +1831,12 @@ private[spark] object SparkExpressionPrepass {
             flat   = distinctFields(flattenStruct(analyzed))
             fields = flat.collect { case a: Attribute => a }
             if fields.nonEmpty && fields.size == flat.size
-            columns <- fieldColumns(fields)
+            owners = order.child.collect {
+              case UnresolvedStar(Some(target)) => normalized(target.last)
+              case attr: UnresolvedAttribute if attr.nameParts.size > 1 =>
+                normalized(attr.nameParts.init.last)
+            }.toSet
+            columns <- fieldColumns(fields, owners)
           } {
             val direction = if (order.direction == Descending) "DESC NULLS LAST" else "ASC NULLS FIRST"
             structuralEdits.update(item, columns.map(c => s"$c $direction").mkString(", "))
@@ -1874,7 +1879,7 @@ private[spark] object SparkExpressionPrepass {
                   case None         => in.output
                   case Some(target) => in.output.filter(_.qualifier.map(normalized).endsWith(target.map(normalized)))
                 }
-                if (columns.isEmpty) None else fieldColumns(columns)
+                if (columns.isEmpty) None else fieldColumns(columns, star.target.map(t => normalized(t.last)).toSet)
               }
             case nested if structArgs(nested).isDefined => fields(structArgs(nested).get)
             case arg => Some(Seq(text(originSpan(sql, arg).start, originSpan(sql, arg).end)))
@@ -1899,13 +1904,16 @@ private[spark] object SparkExpressionPrepass {
       case _ =>
     }
 
-    // A struct's fields as columns, qualified by their relation where two share a name, as `struct(*)` over a join.
-    def fieldColumns(fields: Seq[Attribute]): Option[Seq[String]] = {
+    // A qualified star can share a name with a column outside the struct. Keep its owner even
+    // when the name occurs just once in the expanded fields.
+    def fieldColumns(fields: Seq[Attribute], owners: Set[String]): Option[Seq[String]] = {
       val shared = fields.groupBy(a => normalized(a.name)).collect { case (name, same) if same.size > 1 => name }.toSet
       val columns = fields.map { a =>
         val column = OpenIvmCompiler.quoteDuckdbIdent(a.name)
-        if (!shared(normalized(a.name))) Some(column)
-        else a.qualifier.lastOption.map(owner => s"${OpenIvmCompiler.quoteDuckdbIdent(owner)}.$column")
+        val owner  = a.qualifier.lastOption
+        if (shared(normalized(a.name)) || owner.exists(q => owners(normalized(q))))
+          owner.map(q => s"${OpenIvmCompiler.quoteDuckdbIdent(q)}.$column")
+        else Some(column)
       }
       if (columns.forall(_.isDefined) && columns.flatten.map(normalized).distinct.size == columns.size)
         Some(columns.flatten)
