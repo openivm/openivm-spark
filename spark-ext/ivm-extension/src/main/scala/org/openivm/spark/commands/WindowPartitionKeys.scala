@@ -8,6 +8,7 @@ import org.apache.spark.sql.catalyst.expressions.aggregate.{
   AggregateExpression,
   AnyValue,
   Average,
+  BloomFilterAggregate,
   Complete,
   Count,
   First,
@@ -31,6 +32,7 @@ import org.apache.spark.sql.catalyst.plans.{
   RightOuter
 }
 import org.apache.spark.sql.catalyst.plans.logical._
+import org.apache.spark.sql.catalyst.trees.TreeNodeTag
 import org.apache.spark.sql.execution.{LogicalRDD, SQLExecution}
 import org.apache.spark.sql.functions.{max, min}
 import org.apache.spark.sql.internal.SQLConf
@@ -53,6 +55,7 @@ import org.apache.spark.sql.types.{
   UserDefinedType
 }
 import org.apache.spark.storage.StorageLevel
+import org.apache.spark.util.sketch.BloomFilter
 import org.openivm.spark.common._
 import org.openivm.spark.compiler.SparkTimeTravelSql
 import org.openivm.spark.optimizer.{BroadcastBoundedSides, PrefixRangeMin}
@@ -583,6 +586,30 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     }
   }
 
+  private val KeyCount = TreeNodeTag[Long]("openivm.window.keyCount")
+
+  // The filter of more keys than this would itself be megabytes.
+  private val MaxFilterKeys = 4000000L
+
+  /** A staged key set too large to broadcast, with its row count for the filter that stands in for the broadcast. */
+  private def unmeasuredKeys(frame: DataFrame, count: Long): DataFrame = {
+    if (count <= MaxFilterKeys) frame.queryExecution.analyzed match {
+      case leaf: LogicalRDD => leaf.setTagValue(KeyCount, count)
+      case _                => ()
+    }
+    frame
+  }
+
+  /** At most how many rows `keys` holds, where every input of it is staged. */
+  private def keyCount(keys: LogicalPlan): Option[Long] = keys match {
+    case leaf: LogicalRDD  => leaf.getTagValue(KeyCount).orElse(leaf.stats.rowCount.map(_.toLong))
+    case _: OneRowRelation => Some(1L)
+    case _: Project | _: Filter | _: SubqueryAlias | _: Distinct => keyCount(keys.children.head)
+    case u: Union =>
+      u.children.foldLeft(Option(0L))((sum, c) => sum.flatMap(n => keyCount(c).map(_ + n)))
+    case _ => None
+  }
+
   private def sized(frame: DataFrame, stats: Statistics): DataFrame = {
     val plan = frame.queryExecution
     plan.analyzed match {
@@ -977,7 +1004,30 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     private val broadcastBudget         = BroadcastBoundedSides.budget(spark.sessionState.conf)
     private val cached                  = mutable.ArrayBuffer.empty[RDD[_]]
     private val shared                  = mutable.Map.empty[LogicalPlan, LogicalPlan]
-    private def rows(plan: LogicalPlan) = StreamingDatasetAccess.ofRows(spark, plan)
+    private def rows(plan: LogicalPlan) = StreamingDatasetAccess.ofRows(spark, filterProbes(plan))
+
+    /** The row count of a staged key set that is too large to broadcast and small enough to filter by. */
+    private def filterable(keys: LogicalPlan): Option[Long] =
+      if (!spark.sessionState.conf.runtimeFilterBloomFilterEnabled || broadcastable(keys)) None
+      else keyCount(keys).filter(n => n > 0L && n <= MaxFilterKeys)
+
+    /** Drops most rows no key matches ahead of the shuffle that joins an input to a key set too large to broadcast. The
+      * join still decides every row, so a false positive only costs its shuffle.
+      */
+    private def filterProbes(plan: LogicalPlan): LogicalPlan = plan.transformUp {
+      case j @ Join(input, keys, LeftSemi, Some(_), _) if !input.isInstanceOf[LogicalRDD] =>
+        val pairs = UnionRepairKeys.equalities(j, keys).collect {
+          case (term, key, _)
+              if term.references.nonEmpty && term.references.subsetOf(input.outputSet) && safeProbe(term) =>
+            term -> key
+        }
+        filterable(keys).filter(_ => pairs.nonEmpty).fold[LogicalPlan](j) { count =>
+          val bits  = BloomFilter.create(count, 0.03).bitSize()
+          val bloom = new BloomFilterAggregate(new XxHash64(pairs.map(_._2)), Literal(count), Literal(bits))
+          val built = Aggregate(Nil, Seq(Alias(bloom.toAggregateExpression(), "openivm_key_filter")()), keys)
+          j.copy(left = Filter(BloomFilterMightContain(ScalarSubquery(built), new XxHash64(pairs.map(_._1))), input))
+        }
+    }
 
     // An SQL cache still embeds its producer in every physical plan and AQE event.
     // Stage the bounded data once, with its own observable SQL execution. Keep
@@ -1029,7 +1079,8 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         profile.appendStep(s"${name}_stage", s"rows=$size", (System.nanoTime() - start) / 1000000L)
         val result = StreamingDatasetAccess.fromInternalRows(spark, data, frame.schema)
         val relation =
-          if (forKeys) measuredKeys(result, size, bytes, small)
+          if (forKeys && bytes >= small) unmeasuredKeys(result, size)
+          else if (forKeys) measuredKeys(result, size, bytes, small)
           else if (size > 0 && bytes > 0 && bytes < broadcastBudget)
             sized(result, Statistics(sizeInBytes = bytes, rowCount = Some(size)))
           else result
@@ -3546,7 +3597,8 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     private def byStagedKeys(j: Join, selected: LogicalPlan, pair: Link, lookup: LogicalPlan): LogicalPlan = {
       val scoped = strictLookup || refreshType == RefreshTypeCode.WindowPartition
       if (!scoped || j.joinType != LeftOuter || broadcastBudget <= 0L || broadcastable(lookup)) lookup
-      else
+      else {
+        val large = mutable.ArrayBuffer.empty[Domain]
         pair.left.indices.iterator
           .filter(i => pair.right(i).references.nonEmpty && pair.left(i).dataType == pair.right(i).dataType)
           .flatMap { i =>
@@ -3554,12 +3606,18 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
               counted(probe(Seq(pair.right(i)), values, if (pair.ordinary(i)) Set(0) else Set.empty))
             }
           }
-          .find(domain => broadcastable(domain.keys))
+          .find { domain =>
+            val small = broadcastable(domain.keys)
+            if (!small && filterable(domain.keys).nonEmpty) large += domain
+            small
+          }
+          .orElse(large.headOption)
           .fold(lookup) { domain =>
             val read = domain.restrict(lookup)
             restricted.put(read, java.lang.Boolean.TRUE)
             read
           }
+      }
     }
 
     // COALESCE returns its first non-null operand. If every operand reads one join

@@ -114,7 +114,11 @@ class StrictGroupedCountCdfSpec extends IvmParitySpecBase("strict-grouped-count"
     finally previous.fold(spark.conf.unset(vectors))(spark.conf.set(vectors, _))
     sql(s"INSERT INTO $table VALUES (NULL,NULL,2),(1,'a',5)")
     sql(s"DELETE FROM $table WHERE (k IS NULL AND v = 1) OR k = 2")
-    publish(view, query)
+    val persistent = "spark.databricks.delta.merge.deletionVectors.persistent"
+    val prior      = spark.conf.getOption(persistent)
+    spark.conf.set(persistent, "true")
+    try publish(view, query)
+    finally prior.fold(spark.conf.unset(persistent))(spark.conf.set(persistent, _))
     DeltaLog.forTable(spark, mvDataLocation(view)).update().allFiles.where("deletionVector IS NOT NULL").count() should
       be > 0L
   }

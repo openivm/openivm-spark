@@ -14,6 +14,9 @@ class CdfCreateBaselineSpec extends IvmParitySpecBase("cdf-create-baseline-race"
   override protected def sparkMaster: String                 = "local[2]"
   override protected def extraSparkConf: Map[String, String] = Map(FeatureGate.StateSyncAsyncEnabledKey -> "false")
 
+  private def queryHashProperty(query: String): String =
+    s"'${MaterializedViewLifecycle.QueryHashKey}' = '${RewriteLineage.sha256Utf8(query)}'"
+
   it("rejects a stale locked Delta handle even when its schema is unchanged") {
     import org.openivm.spark.common.{CdfChangePropagation, DeltaTableVersion}
     val name = "cdf_locked_version"
@@ -40,10 +43,9 @@ class CdfCreateBaselineSpec extends IvmParitySpecBase("cdf-create-baseline-race"
     val freshName   = "cdf_create_static_fresh"
     val reusedName  = "cdf_create_static_reused"
     val settingsKey = "_ivm_static_settings"
-    val queryHash   = RewriteLineage.sha256Utf8(body)
     def create(name: String): Unit = {
       sql(
-        s"CREATE MATERIALIZED VIEW default.$name USING DELTA TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}'='$queryHash') " +
+        s"CREATE MATERIALIZED VIEW default.$name USING DELTA TBLPROPERTIES (${queryHashProperty(body)}) " +
           s"REFRESH POLICY INCREMENTAL STRICT AS $body"
       ).collect()
     }
@@ -90,8 +92,7 @@ class CdfCreateBaselineSpec extends IvmParitySpecBase("cdf-create-baseline-race"
     val location       = s"${spark.conf.get("spark.sql.warehouse.dir").stripSuffix("/")}/_ivm/views/default/$reusedName"
     sql(
       s"CREATE TABLE delta.`$location` USING DELTA " +
-        s"TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}' = '$queryHash', " +
-        s"'_ivm_create_watermarks_v1' = 'true', '$settingsKey' = '$baseline', " +
+        s"TBLPROPERTIES (${queryHashProperty(body)}, '_ivm_create_watermarks_v1' = 'true', '$settingsKey' = '$baseline', " +
         s"'${CdfCreateSnapshots.Property}' = '$sourceSnapshot') AS $body"
     ).collect()
     val reusedVersion = version(location)
@@ -239,18 +240,16 @@ class CdfCreateBaselineSpec extends IvmParitySpecBase("cdf-create-baseline-race"
     assert(expected.exceptAll(actual).count() == 0L)
   }
 
-  private def createRecoverablePath(source: String, mv: String): (String, Long, String, String) = {
+  private def createLegacyRecoverablePath(source: String, mv: String): (String, Long, String) = {
     sql(s"CREATE TABLE $source (k INT) USING DELTA").collect()
     sql(s"INSERT INTO $source VALUES (1)").collect()
-    val query     = s"SELECT k FROM $source"
-    val queryHash = RewriteLineage.sha256Utf8(query)
-    val plan      = spark.sql(query).queryExecution.analyzed
-    val captured  = CdfCreateSnapshots.capture(spark, Seq(source), Map(source -> spark.table(source).schema), Nil, plan)
-    val version   = captured.versions(source)
+    val query    = s"SELECT k FROM $source"
+    val plan     = spark.sql(query).queryExecution.analyzed
+    val captured = CdfCreateSnapshots.capture(spark, Seq(source), Map(source -> spark.table(source).schema), Nil, plan)
+    val version  = captured.versions(source)
     val properties = captured.properties ++ Map(
-      MaterializedViewLifecycle.QueryHashKey -> queryHash,
-      "_ivm_create_watermarks_v1"            -> "true",
-      s"_ivm_watermark:$source"              -> ChangeWatermark.DeltaVersion(version).encode
+      "_ivm_create_watermarks_v1" -> "true",
+      s"_ivm_watermark:$source"   -> ChangeWatermark.DeltaVersion(version).encode
     )
     val props = properties.toSeq
       .map { case (key, value) =>
@@ -259,16 +258,18 @@ class CdfCreateBaselineSpec extends IvmParitySpecBase("cdf-create-baseline-race"
       .mkString(", ")
     val root     = spark.conf.get("spark.sql.warehouse.dir").stripSuffix("/")
     val location = s"$root/_ivm/views/default/$mv"
-    sql(s"CREATE TABLE delta.`$location` USING DELTA TBLPROPERTIES ($props) AS $query").collect()
-    (query, version, location, queryHash)
+    sql(
+      s"CREATE TABLE delta.`$location` USING DELTA TBLPROPERTIES ($props, ${queryHashProperty(query)}) AS $query"
+    ).collect()
+    (query, version, location)
   }
 
-  it("reuses a committed CREATE path with its original source snapshot") {
-    val source                         = "default.cdf_create_recover_src"
-    val (query, version, _, queryHash) = createRecoverablePath(source, "cdf_create_recover_mv")
+  it("reuses a legacy committed CREATE path with its client hash and original source snapshot") {
+    val source              = "default.cdf_create_recover_src"
+    val (query, version, _) = createLegacyRecoverablePath(source, "cdf_create_recover_mv")
     sql(s"INSERT INTO $source VALUES (2)").collect()
     sql(
-      s"CREATE MATERIALIZED VIEW default.cdf_create_recover_mv TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}'='$queryHash') AS $query"
+      s"CREATE MATERIALIZED VIEW default.cdf_create_recover_mv TBLPROPERTIES (${queryHashProperty(query)}) AS $query"
     ).collect()
     assertMvCorrect("default.cdf_create_recover_mv", s"SELECT k FROM $source VERSION AS OF $version")
     refreshMv("default.cdf_create_recover_mv")
@@ -305,18 +306,19 @@ class CdfCreateBaselineSpec extends IvmParitySpecBase("cdf-create-baseline-race"
   }
 
   it("does not publish recovered CREATE data if its source is rebound during recovery") {
-    val source                          = "default.cdf_create_recover_rebind_src"
-    val (query, _, location, queryHash) = createRecoverablePath(source, "cdf_create_recover_rebind_mv")
-    val entered                         = new CountDownLatch(1)
-    val release                         = new CountDownLatch(1)
-    implicit val ec: ExecutionContext   = ExecutionContext.global
+    val source                        = "default.cdf_create_recover_rebind_src"
+    val (query, _, location)          = createLegacyRecoverablePath(source, "cdf_create_recover_rebind_mv")
+    val entered                       = new CountDownLatch(1)
+    val release                       = new CountDownLatch(1)
+    implicit val ec: ExecutionContext = ExecutionContext.global
     CommandConcurrencyInjection.withAfterCreateDataWrite {
       entered.countDown()
       require(release.await(180, TimeUnit.SECONDS), "CREATE recovery hook was not released")
     } {
       val create = Future {
         sql(
-          s"CREATE MATERIALIZED VIEW default.cdf_create_recover_rebind_mv TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}'='$queryHash') AS $query"
+          s"CREATE MATERIALIZED VIEW default.cdf_create_recover_rebind_mv " +
+            s"TBLPROPERTIES (${queryHashProperty(query)}) AS $query"
         ).collect()
       }
       try {
@@ -332,7 +334,8 @@ class CdfCreateBaselineSpec extends IvmParitySpecBase("cdf-create-baseline-race"
     assert(io.delta.tables.DeltaTable.isDeltaTable(spark, location))
     sql(s"INSERT INTO $source VALUES (3)").collect()
     sql(
-      s"CREATE MATERIALIZED VIEW default.cdf_create_recover_rebind_mv TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}'='$queryHash') AS $query"
+      s"CREATE MATERIALIZED VIEW default.cdf_create_recover_rebind_mv " +
+        s"TBLPROPERTIES (${queryHashProperty(query)}) AS $query"
     ).collect()
     assertMvCorrect("default.cdf_create_recover_rebind_mv", query)
   }

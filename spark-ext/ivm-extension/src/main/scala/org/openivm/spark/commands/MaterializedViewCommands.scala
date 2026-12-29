@@ -5187,6 +5187,7 @@ case class CreateMaterializedViewCommand(
   private def restatedView(spark: SparkSession, profile: RefreshProfile, restated: MvMetadata): Option[MvMetadata] =
     if (
       !ifNotExists || orReplace || replacing.nonEmpty || sourceOptions.nonEmpty || DeltaInputPlan.required(spark) ||
+      (FeatureGate.extendedStatsDisabledOnExistingViews(spark) && FeatureGate.extendedStatsStampable(spark)) ||
       properties.keys.exists(_.equalsIgnoreCase(DeltaSourcePolicy.Property))
     ) None
     else
@@ -9896,7 +9897,10 @@ case class RefreshMaterializedViewCommand(
         lagBeforeCollection.isEmpty && !changeFeedSources.forall(lockedUpstreamOf(_).nonEmpty) &&
         meta.sourceTables.map(_.split("\\.").last.toLowerCase(java.util.Locale.ROOT)).distinct.size ==
         meta.sourceTables.distinct.size &&
-        JoinedCdfCut.rereadsInputs(meta.refreshType, Try(currentDefinition(meta)).toOption)
+        JoinedCdfCut.rereadsInputs(
+          meta.refreshType,
+          Try(StatementSnapshots.frame(spark, meta.querySql).queryExecution.analyzed).toOption
+        )
       // Retain the snapshots that determined the change ranges, including quiet
       // inputs. A later lookup can observe a commit outside this refresh, or a
       // name that now resolves to another physical table.

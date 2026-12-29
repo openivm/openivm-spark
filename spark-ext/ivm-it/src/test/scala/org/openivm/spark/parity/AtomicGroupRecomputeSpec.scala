@@ -74,7 +74,11 @@ class AtomicGroupRecomputeSpec extends IvmParitySpecBase("atomic-group-recompute
     finally previous.fold(spark.conf.unset(vectors))(spark.conf.set(vectors, _))
     sql("INSERT INTO null_group_events VALUES (NULL, 5), ('kept', 9)")
     sql("DELETE FROM null_group_events WHERE code IS NULL OR code = 'removed'")
-    refreshMv("null_group_issues")
+    val persistent = "spark.databricks.delta.merge.deletionVectors.persistent"
+    val prior      = spark.conf.getOption(persistent)
+    spark.conf.set(persistent, "true")
+    try refreshMv("null_group_issues")
+    finally prior.fold(spark.conf.unset(persistent))(spark.conf.set(persistent, _))
     assertMvCorrect("null_group_issues", query)
     val merges = sql("SHOW OPENIVM QUERY LOG").collect().filter { row =>
       row.getAs[String]("view_name").endsWith("null_group_issues") &&
