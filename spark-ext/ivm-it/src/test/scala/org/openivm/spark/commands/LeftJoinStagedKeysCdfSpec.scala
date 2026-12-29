@@ -8,6 +8,7 @@ import org.apache.spark.sql.execution.QueryExecution
 import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, LogicalRelation}
 import org.apache.spark.sql.util.QueryExecutionListener
 import org.openivm.spark.common.{FeatureGate, RefreshProfileCatalog}
+import org.openivm.spark.optimizer.BroadcastBoundedSides
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 import scala.collection.mutable
@@ -158,6 +159,19 @@ class LeftJoinStagedKeysCdfSpec extends IvmParitySpecBase("left-join-staged-keys
     sql("DELETE FROM ljk_registry WHERE reg = 4")
     sql("INSERT INTO ljk_matches VALUES (900000, 5), (3, NULL)")
     refresh()
+
+    // Keys too many to broadcast still keep most rows of a large lookup out of the shuffle that joins them.
+    val limits = Map(BroadcastBoundedSides.BudgetKey -> "1", "spark.sql.files.openCostInBytes" -> "1")
+    val prior  = limits.keys.map(k => k -> spark.conf.getOption(k)).toList
+    limits.foreach { case (k, v) => spark.conf.set(k, v) }
+    try {
+      sql("INSERT INTO ljk_registry VALUES (8,'h',8,true)")
+      sql("INSERT INTO ljk_events VALUES (30,8),(31,2)")
+      sql("UPDATE ljk_matches SET household = 6 WHERE account = 2 AND household = 5")
+      val large = refresh()
+      large.selected.map(lookups(_, "ljk_matches")) shouldBe Seq(Seq(true))
+      large.shuffled should be < 100000L
+    } finally prior.foreach { case (k, v) => v.fold(spark.conf.unset(k))(spark.conf.set(k, _)) }
 
     sql(s"REFRESH MATERIALIZED VIEW $view EXPECT QUERY HASH '$hash' IF EXISTS")
       .head()
