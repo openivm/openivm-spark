@@ -236,7 +236,7 @@ abstract class Idle635(kind: String, scenario: String)
         else old
       }
       val expectLeft = prefix + "_expect_l"; val expectRight = prefix + "_expect_r"
-      if (logLoss && scenario.contains("copyon")) {
+      if (scenario.contains("copyon")) {
         freezeFrame(mergedCopy(leftSeed, lhs), expectLeft)
         freezeFrame(mergedCopy(rightSeed, b), expectRight)
       } else {
@@ -263,19 +263,37 @@ abstract class Idle635(kind: String, scenario: String)
         val result = Try(sql(statement).collect())
         val chain =
           result.failed.toOption.toList.flatMap(e => Iterator.iterate(e)(_.getCause).takeWhile(_ != null).toList)
-        val exact = bag(stage + "_ledger", prior, probe)
-        check(
-          marksFor(probe) == m && mvDataVersion(probe) == v && c == cutFor(probe) && exact,
-          stage + " changed the v9 cut or target"
-        )
-        check(
-          chain.exists(_.isInstanceOf[org.openivm.spark.common.OpenIvmInputRebaselineRequiredException]) && chain
-            .exists(e =>
-              Option(e.getMessage)
-                .exists(_.contains(s"ALTER MATERIALIZED VIEW $probe RESUME INPUTS FROM CURRENT SNAPSHOT"))
+        if (stage == "implicit_cine" && scenario.contains("copyon")) {
+          val (missingCine, extraCine) = bagDiff(accepted, probe)
+          val after                    = cutFor(probe)
+          check(
+            result.isSuccess && missingCine.isEmpty && extraCine.isEmpty && marksFor(probe).size == 2 &&
+              marksFor(probe).values.forall(_ == 12L) && mvDataVersion(probe) > v && c != after,
+            s"retained-copy CINE did not re-cut exactly: missing=${missingCine.mkString(",")} " +
+              s"extra=${extraCine.mkString(",")}"
+          )
+          val sources = new com.fasterxml.jackson.databind.ObjectMapper().readTree(after).path("sources")
+          check(
+            sources.size() == 2 && (0 until sources.size()).forall(i =>
+              sources.get(i).path("resumed").path("accepted_rows").asText() == "merged_copy"
             ),
-          stage + " missing typed RESUME remedy"
-        )
+            "retained-copy CINE did not record merged_copy for both inputs"
+          )
+        } else {
+          val exact = bag(stage + "_ledger", prior, probe)
+          check(
+            marksFor(probe) == m && mvDataVersion(probe) == v && c == cutFor(probe) && exact,
+            stage + " changed the v9 cut or target"
+          )
+          check(
+            chain.exists(_.isInstanceOf[org.openivm.spark.common.OpenIvmInputRebaselineRequiredException]) && chain
+              .exists(e =>
+                Option(e.getMessage)
+                  .exists(_.contains(s"ALTER MATERIALIZED VIEW $probe RESUME INPUTS FROM CURRENT SNAPSHOT"))
+              ),
+            stage + " missing typed RESUME remedy"
+          )
+        }
       }
       val result = Try(sql(s"ALTER MATERIALIZED VIEW $view RESUME INPUTS FROM CURRENT SNAPSHOT").collect())
       if (logLoss && !scenario.contains("copyon")) {
