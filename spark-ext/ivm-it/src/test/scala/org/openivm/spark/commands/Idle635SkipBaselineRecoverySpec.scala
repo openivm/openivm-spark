@@ -236,7 +236,7 @@ abstract class Idle635(kind: String, scenario: String)
         else old
       }
       val expectLeft = prefix + "_expect_l"; val expectRight = prefix + "_expect_r"
-      if (scenario.contains("copyon")) {
+      if (logLoss && scenario.contains("copyon")) {
         freezeFrame(mergedCopy(leftSeed, lhs), expectLeft)
         freezeFrame(mergedCopy(rightSeed, b), expectRight)
       } else {
@@ -263,7 +263,7 @@ abstract class Idle635(kind: String, scenario: String)
         val result = Try(sql(statement).collect())
         val chain =
           result.failed.toOption.toList.flatMap(e => Iterator.iterate(e)(_.getCause).takeWhile(_ != null).toList)
-        if (stage == "implicit_cine" && scenario.contains("copyon")) {
+        if (stage == "implicit_cine" && logLoss && scenario.contains("copyon")) {
           val (missingCine, extraCine) = bagDiff(accepted, probe)
           val after                    = cutFor(probe)
           check(

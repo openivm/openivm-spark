@@ -1953,7 +1953,9 @@ private[commands] object DeltaInputs extends Logging {
       if (reasons.hasNext) Some(reasons.next()) else None
     }.toOption.flatten
 
-  /** Implicit re-cuts need an unchanged accepted-input cut and either its retained copy or a provably append-only gap. */
+  /** Implicit re-cuts need an unchanged accepted-input cut and either its retained copy for an unreadable gap or a
+    * provably append-only readable gap.
+    */
   def canImplicitlyRebaseline(spark: SparkSession, meta: MvMetadata): Boolean = {
     val view    = MvCommandHelper.metaName(meta.name)
     val entries = readCut(meta.properties(Property)).path("sources").elements().asScala.toVector
@@ -1976,25 +1978,24 @@ private[commands] object DeltaInputs extends Logging {
           RetainedDeltaRows.recordedIdentity(spark, view, head).nonEmpty
         }
       }.getOrElse(false)
+      def plan(verify: Boolean): DeltaSourceChanges.Plan = {
+        val log = DeltaLog.forTable(spark, new Path(entry.path("path").asText()))
+        DeltaSourceChanges.plan(
+          log,
+          entry.path("table_id").asText(),
+          start,
+          log.update().version,
+          entry.path("change_feed_mode").asText(),
+          skip = true,
+          managed = entry.path("managed").asBoolean(false),
+          verify = verify
+        )
+      }
       if (start < 0L || targetOnly) false
-      else if (retained) true
+      else if (retained)
+        Try(plan(verify = true)).failed.toOption.exists(CdfChangeAvailability.isChangeDataUnavailable)
       else if (hadSkips) false
-      else
-        Try {
-          val log = DeltaLog.forTable(spark, new Path(entry.path("path").asText()))
-          DeltaSourceChanges
-            .plan(
-              log,
-              entry.path("table_id").asText(),
-              start,
-              log.update().version,
-              entry.path("change_feed_mode").asText(),
-              skip = true,
-              managed = entry.path("managed").asBoolean(false),
-              verify = false
-            )
-            .provablyAppendOnly
-        }.getOrElse(false)
+      else Try(plan(verify = false).provablyAppendOnly).getOrElse(false)
     }
   }
 
