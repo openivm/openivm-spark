@@ -230,8 +230,10 @@ class LatestDistinctOutputCdfSpec extends IvmParitySpecBase("latest-distinct-out
     sql(s"INSERT INTO $src VALUES (1,1,2,CAST(X'80' AS STRING))")
     legacyExact(view)
     sql(s"INSERT INTO $src VALUES (1,1,3,'c')")
-    val before = progress(view)
-    intercept[IllegalArgumentException](refreshMv(view)).getMessage should include("incomplete")
+    val before  = progress(view)
+    val refused = intercept[DeltaInputRefresh.UnprovenTarget](refreshMv(view))
+    refused.reason shouldBe DeltaInputRefresh.StateLag
+    refused.getMessage should include("historical CDF text cut does not hold")
     progress(view) shouldBe before
     assertMvCorrect(view, "SELECT 1 AS id,'61' AS note")
   }
