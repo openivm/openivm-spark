@@ -7774,10 +7774,25 @@ object ResumeMaterializedViewInputsCommand {
   /** Runs `refresh` as REFRESH does and, where that refresh refuses for a reason [[rebaselines]] names, once more as
     * this statement's rebuild.
     */
-  private[commands] def resuming(spark: SparkSession, refresh: RefreshMaterializedViewCommand): Seq[Row] =
+  private[commands] def resuming(
+      spark: SparkSession,
+      refresh: RefreshMaterializedViewCommand,
+      allowRebaseline: Boolean = true
+  ): Seq[Row] =
     try refresh.copy(resumeInputs = false).run(spark)
     catch {
-      case NonFatal(refused) if rebaselines(refused) => refresh.copy(resumeInputs = true).run(spark)
+      case NonFatal(refused) if rebaselines(refused) && allowRebaseline =>
+        refresh.copy(resumeInputs = true).run(spark)
+      case NonFatal(refused) if rebaselines(refused) =>
+        val view = MvCommandHelper.metaName(refresh.name)
+        val refusal = new org.openivm.spark.common.OpenIvmInputRebaselineRequiredException(
+          view,
+          s"Materialized view $view cannot reconcile its Delta inputs implicitly because their history is unavailable " +
+            s"or unproven. Use ${org.openivm.spark.common.OpenIvmInputRebaselineRequiredException.remedy(view)}. " +
+            "No source cursor or target rows were advanced."
+        )
+        refusal.initCause(refused)
+        throw refusal
     }
 
   /** Whether `failure` is a refusal this statement's rebuild resolves: one that names it, that history a refresh
@@ -13650,14 +13665,23 @@ case class RefreshMaterializedViewCommand(
       def keyRows(source: String): DataFrame = netImages(source)(changedRows(source))
       // Netting reads every change row before it can drop one, and each statement or probe that reads the registered
       // view would net the whole feed again. The view reads one staged copy instead, which its first reader fills (#600).
-      val stagedImages = scala.collection.mutable.ArrayBuffer.empty[DataFrame]
-      def stagedNetImages(source: String)(rows: DataFrame): DataFrame = {
+      // Staging plans the whole feed, so a refresh that may still repair the changed keys alone waits for that decision:
+      // the repair nets the feeds itself and never reads the copy.
+      val stagedImages   = scala.collection.mutable.ArrayBuffer.empty[DataFrame]
+      val unstagedImages = scala.collection.mutable.ArrayBuffer.empty[DataFrame]
+      def registeredNetImages(source: String)(rows: DataFrame): DataFrame = {
         val netted = netImages(source)(rows)
-        if (netted eq rows) rows
-        else {
+        if (netted ne rows) unstagedImages += netted
+        netted
+      }
+      def stageNetImages(): Unit = {
+        if (unstagedImages.nonEmpty)
+          profile.appendStep("change_images_staged", s"sources=${unstagedImages.size}", 0L)
+        unstagedImages.foreach { netted =>
           stagedImages += netted
           NetProjection.cacheWithAdaptivePartitioning(netted)
         }
+        unstagedImages.clear()
       }
 
       val unionCdfAppend =
@@ -14837,7 +14861,7 @@ case class RefreshMaterializedViewCommand(
                             feedInput(qualTable),
                             inputCut.get(qualTable),
                             tableBatches.collectFirst { case b: CdfChangeBatch => b }.flatMap(preparedChanges),
-                            stagedNetImages(qualTable)
+                            registeredNetImages(qualTable)
                           )
                           if (partitionedWindow || strictGroup || projectedLayoutAllowed)
                             coverage.foreach(view => registeredCdfDeltaViews(view.batch) = view)
@@ -14893,6 +14917,7 @@ case class RefreshMaterializedViewCommand(
             }
           }
 
+          if (!strictWindow && !strictGroup && !strictLookup) stageNetImages()
           verifyProjectionBinding()
           def registeredFeeds = changedInputs.flatMap { case (s, b) =>
             registeredCdfDeltaViews
@@ -15394,6 +15419,7 @@ case class RefreshMaterializedViewCommand(
                 groupedWindowRefresh.isEmpty
             if (needsScope) return applyScopedKeys(target, registeredFeeds)
           }
+          stageNetImages()
           // A grouped lookup's change must not reach the compiled program, which misses the rows it moves (#392).
           if (groupedLookupChange && strictLookup) throw new RecomputeInstead(MvCommandHelper.GroupedLookupReason)
           // A native result-diff window scope re-evaluates the whole query in each statement and

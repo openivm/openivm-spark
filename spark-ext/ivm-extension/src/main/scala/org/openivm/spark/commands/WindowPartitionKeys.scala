@@ -3951,7 +3951,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     // A constant leading member plus one rank-one dedupe over a single
     // changing table. Multiplicity alone cannot change any displayed rank.
     def sameRankMembers(): Boolean = {
-      import org.apache.spark.sql.functions.{col, lit, sum, count}
+      import org.apache.spark.sql.functions.{coalesce, col, count, lit, sum}
       if (
         cut.sources.size != 1 || rawChanges.size != 1 || sources.size() != 1 ||
         cut.sources.head.schema.exists(_.name.equalsIgnoreCase("_change_type"))
@@ -3983,16 +3983,20 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         .groupBy(keys: _*)
         .agg(sum("change").as("net"))
         .filter(col("net") =!= lit(0L))
-      val held  = rows(input).select(cols :+ lit(1L).as("held"): _*)
-      val on    = namesByIndex.map(k => net(k) <=> held(k)).reduce(_ && _)
-      val group = net.columns.toIndexedSeq.map(net.col)
+      // Count the stored rows of the touched tuples alone, before the join: a tuple can have millions of them.
+      val touched = net.select(namesByIndex.map(k => col(k).as("touched_" + k)): _*)
+      val held = rows(input)
+        .select(cols: _*)
+        .join(touched, namesByIndex.map(k => col(k) <=> col("touched_" + k)).reduce(_ && _), "left_semi")
+        .groupBy(keys: _*)
+        .agg(count(lit(1L)).as("held"))
+      val on = namesByIndex.map(k => net(k) <=> held(k)).reduce(_ && _)
       // Only a touched tuple crossing zero changes the set. For signed
       // weight n and post-image count c the pre-image count is c - n.
       // Both must be positive for every nonzero n, including NULL keys.
       net
         .join(held, on, "left_outer")
-        .groupBy(group: _*)
-        .agg(count("held").as("current"))
+        .select(net("net"), coalesce(held("held"), lit(0L)).as("current"))
         .where(col("current") === 0L || col("current") <= col("net"))
         .isEmpty
     }

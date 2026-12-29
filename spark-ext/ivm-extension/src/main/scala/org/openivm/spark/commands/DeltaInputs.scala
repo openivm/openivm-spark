@@ -1847,7 +1847,8 @@ private[commands] object DeltaInputs extends Logging {
       recoveryReason: Option[String] = None,
       replaced: Set[String] = Set.empty,
       // How the cut replays each input, for state a clock-window view keeps of its whole reads.
-      policies: Map[String, MaintainedReads.Policy] = Map.empty
+      policies: Map[String, MaintainedReads.Policy] = Map.empty,
+      preserveTarget: Boolean = false
   )
 
   /** How a refresh read an input that a table replacement reset: as `feed`, the signed difference between the rows its
@@ -2009,6 +2010,59 @@ private[commands] object DeltaInputs extends Logging {
       if (reasons.hasNext) Some(reasons.next()) else None
     }.toOption.flatten
 
+  /** Implicit re-cuts need an unchanged accepted-input cut and either its retained copy for an unreadable gap or a
+    * provably append-only readable gap.
+    */
+  def canImplicitlyRebaseline(spark: SparkSession, meta: MvMetadata): Boolean = {
+    val view    = MvCommandHelper.metaName(meta.name)
+    val entries = readCut(meta.properties(Property)).path("sources").elements().asScala.toVector
+    val skipped = entries.filter(_.path("skip_change_commits").asBoolean(false))
+    skipped.isEmpty || skipped.forall { entry =>
+      val start      = entry.path("version").asLong(-1L)
+      val targetOnly = entry.path("resumed").path("accepted_rows").asText() == "target_state"
+      val hadSkips   = entry.path("skipped_commits").asLong(0L) > 0L
+      val retained = Try {
+        if (
+          !entry.path("history_id").isTextual || !entry.path("history_version").isIntegralNumber ||
+          !entry.path("history_sha256").isTextual
+        ) false
+        else {
+          val head = RetainedDeltaRows.Head(
+            entry.get("history_id").asText(),
+            entry.get("history_version").asLong(),
+            entry.get("history_sha256").asText()
+          )
+          RetainedDeltaRows.recordedIdentity(spark, view, head).nonEmpty
+        }
+      }.getOrElse(false)
+      def plan(verify: Boolean): DeltaSourceChanges.Plan = {
+        val log = DeltaLog.forTable(spark, new Path(entry.path("path").asText()))
+        DeltaSourceChanges.plan(
+          log,
+          entry.path("table_id").asText(),
+          start,
+          log.update().version,
+          entry.path("change_feed_mode").asText(),
+          skip = true,
+          managed = entry.path("managed").asBoolean(false),
+          verify = verify
+        )
+      }
+      if (start < 0L || targetOnly) false
+      else if (retained) {
+        val log         = DeltaLog.forTable(spark, new Path(entry.path("path").asText()))
+        val verifiedGap = Try(plan(verify = true)).failed.toOption.exists(CdfChangeAvailability.isChangeDataUnavailable)
+        val baselineReadable =
+          Try(log.getSnapshotAt(start).metadata.id).toOption.contains(entry.path("table_id").asText())
+        val commitsUnreadable =
+          Try(log.getChanges(start + 1L, failOnDataLoss = true).map(_._1).toVector).failed.toOption
+            .exists(CdfChangeAvailability.isChangeDataUnavailable)
+        verifiedGap && (baselineReadable || commitsUnreadable)
+      } else if (hadSkips) false
+      else Try(plan(verify = false).provablyAppendOnly).getOrElse(false)
+    }
+  }
+
   /** Whether a skipping input can be read from its snapshot and a compensation for the commits it skipped. */
   private def recuttable(rule: Rule, schema: StructType): Boolean =
     !rule.managed && rule.projection.exists(p => SkippedCompensation.supports(p.schema(schema)))
@@ -2047,7 +2101,8 @@ private[commands] object DeltaInputs extends Logging {
               skip = true,
               managed = false,
               old.rule.read,
-              verify = false
+              verify = false,
+              allowMissingSkipBaseline = resume
             )
           )
         )
@@ -2057,9 +2112,12 @@ private[commands] object DeltaInputs extends Logging {
         val accepted            = plan.accepted.map { case (from, to) => to - from + 1L }.sum
         (Some(readable), skipped, skipped.size.toLong, accepted, false)
       case Some(Failure(failure)) if resume && CdfChangeAvailability.isChangeDataUnavailable(failure) =>
-        val count    = source.version - old.source.version
-        val versions = (0L until count.min(100L)).map(old.source.version + _ + 1L).toVector
-        (None, versions, count, 0L, true)
+        val expected = (old.source.version + 1L to source.version).toVector
+        val present = Try(log.getChanges(old.source.version + 1L, failOnDataLoss = false).map(_._1).toVector)
+          .getOrElse(Vector.empty)
+        val versions = expected.filterNot(present.contains)
+        if (versions.isEmpty) throw failure
+        (None, versions.take(100), versions.size.toLong, 0L, true)
       case Some(Failure(failure)) => throw failure
       case None                   => (None: Option[DeltaSourceChanges.Plan], Vector.empty[Long], 0L, 0L, false)
     }
@@ -2095,17 +2153,26 @@ private[commands] object DeltaInputs extends Logging {
         accepted match {
           case Success(rows) =>
             kept.put("accepted_rows", "merged_copy")
-            val point = old.copy(source = source).migrated(spark, location, rows, merge = true)
+            val point = old.copy(source = source, compensation = None).migrated(spark, location, rows, merge = true)
             Right(Recut(point, Some(kept)))
           case Failure(cause) =>
-            loses(s"$reason; previously accepted rows cannot be reconstructed ($cause)")
+            val detail =
+              if (unknownGap && old.head.isEmpty && old.compensation.isEmpty)
+                s"$reason; no retained input copy is available to reconstruct the accepted rows ($cause)"
+              else s"$reason; previously accepted rows cannot be reconstructed ($cause)"
+            loses(detail)
         }
       }
     }
     val mergeSnapshot = unknownGap || unread.nonEmpty
     if (old.snapshot) {
       val intact = old.compensation.forall(SkippedCompensation.readable(spark, _, view))
-      if (!intact || mergeSnapshot) {
+      if (unknownGap)
+        mergedCopy(
+          s"input $name has an unreadable Delta version range (${old.source.version},${source.version}]",
+          useRetained = intact
+        )
+      else if (!intact || mergeSnapshot) {
         val reason =
           if (!intact) s"the compensation of input $name was modified"
           else if (unknownGap)
@@ -2130,7 +2197,9 @@ private[commands] object DeltaInputs extends Logging {
           .map(plan => projection.select(acceptedInserts(plan.read(spark, byteExact = true))))
           .foldLeft(projection.select(base))(_.unionByName(_))
       }
-      if (mergeSnapshot)
+      if (unknownGap)
+        mergedCopy(s"input $name has an unreadable Delta version range (${old.source.version},${source.version}]")
+      else if (mergeSnapshot)
         mergedCopy(s"input $name has an unreadable gap since version ${old.source.version}")
       else
         exact match {
@@ -2170,8 +2239,8 @@ private[commands] object DeltaInputs extends Logging {
       rebuildRefusal(spark, meta, target, query, captured, program, winner, checkWinner, provenExact, superseded)
 
     unsupported match {
-      case Some(reason) => Left(reason)
-      case None =>
+      case Some(reason) if !resume => Left(reason)
+      case _ =>
         val unavailable = captured.sources.iterator
           .flatMap { source =>
             try {
@@ -2251,8 +2320,9 @@ private[commands] object DeltaInputs extends Logging {
             recuts.collectFirst { case Left(reason) => reason } match {
               case Some(reason) => Left(reason)
               case None =>
-                val points = recuts.collect { case Right(cut) => cut }
-                val next   = json.createObjectNode()
+                val points         = recuts.collect { case Right(cut) => cut }
+                val preserveTarget = points.exists(_.kept.exists(_.path("accepted_rows").asText() == "target_state"))
+                val next           = json.createObjectNode()
                 next.put("definition", state.get("definition").asText())
                 previousClock.fold(next.putNull("previous_clock_micros"))(next.put("previous_clock_micros", _))
                 val array = next.putArray("sources")
@@ -2266,21 +2336,21 @@ private[commands] object DeltaInputs extends Logging {
                   val (generations, bytes) = SkippedCompensation.live(spark, meta.location)
                   next.putObject("skipped_compensation").put("generations", generations).put("bytes", bytes)
                 }
-                Right(
-                  Cut(
-                    captured.withInputs(points.flatMap(_.point.retained(spark, view)).toMap),
-                    intervals,
-                    Seq.empty,
-                    Map.empty,
-                    insertOnly = false,
-                    overwrite = true,
-                    skipped = false,
-                    encoded = cutJson.writeValueAsString(next),
-                    originalTables = Set.empty,
-                    reconcileOwners = false,
-                    recoveryReason = Some(if (resume) DeltaInputRefresh.Resumed else "delta_input_history_rebuilt")
-                  )
+                val cut = Cut(
+                  captured.withInputs(points.flatMap(_.point.retained(spark, view)).toMap),
+                  intervals,
+                  Seq.empty,
+                  Map.empty,
+                  insertOnly = false,
+                  overwrite = !preserveTarget,
+                  skipped = preserveTarget,
+                  encoded = cutJson.writeValueAsString(next),
+                  originalTables = Set.empty,
+                  reconcileOwners = false,
+                  recoveryReason = Some(if (resume) DeltaInputRefresh.Resumed else "delta_input_history_rebuilt"),
+                  preserveTarget = preserveTarget
                 )
+                if (unsupported.nonEmpty && !preserveTarget) Left(unsupported.get) else Right(cut)
             }
         }
     }
@@ -2373,7 +2443,8 @@ private[commands] object DeltaInputs extends Logging {
       checkWinner: Option[Captured => Unit] = None,
       provenExact: Boolean = false,
       exactText: Boolean = false,
-      staging: Option[AgedCdf] = None
+      staging: Option[AgedCdf] = None,
+      resume: Boolean = false
   ): Cut = {
     val plan     = program.plan
     val view     = MvCommandHelper.metaName(meta.name)
@@ -2396,6 +2467,14 @@ private[commands] object DeltaInputs extends Logging {
       else
         throw new DeltaSourceChanges.RecreatedTable(source.dataPath, start, recorded, source.tableId)
           .named(view, source.name)
+    }
+    if (intervals.nonEmpty && entries.exists(_.path("resumed").path("accepted_rows").asText() == "target_state")) {
+      throw new OpenIvmInputRebaselineRequiredException(
+        view,
+        s"Materialized view $view cannot apply new Delta input changes after RESUME preserved its target without " +
+          "a provable accepted-input cut. No source cursor or target rows were advanced. Restore the missing Delta " +
+          "history and retry, or recreate the materialized view from current snapshots with CREATE OR REPLACE."
+      )
     }
     val prior = captured.before(intervals).withTableIds(ids)
     val clock = DateTimeUtils.instantToMicros(program.now)
@@ -2472,22 +2551,28 @@ private[commands] object DeltaInputs extends Logging {
     def recover(missing: MissingHistory): Cut = {
       requireHistory(view, meta.properties(Property))
       val rebuilt =
-        if (meta.refreshPolicy == RefreshPolicy.Auto)
-          rebuildFromCurrentSnapshots(
-            spark,
-            meta,
-            target,
-            analyzed,
-            captured,
-            previousClock,
-            state,
-            entries,
-            intervals,
-            program,
-            winner,
-            checkWinner,
-            provenExact
-          )
+        if (resume || meta.refreshPolicy == RefreshPolicy.Auto)
+          try
+            rebuildFromCurrentSnapshots(
+              spark,
+              meta,
+              target,
+              analyzed,
+              captured,
+              previousClock,
+              state,
+              entries,
+              intervals,
+              program,
+              winner,
+              checkWinner,
+              provenExact,
+              resume = resume
+            )
+          catch {
+            case NonFatal(failure) if CdfChangeAvailability.isChangeDataUnavailable(failure) =>
+              Left(s"snapshot recovery could not read the skipped input history (${failure.getMessage})")
+          }
         else
           Left(
             s"Automatic recovery was not attempted because refresh policy is ${meta.refreshPolicy.sql}. " +
@@ -2506,7 +2591,7 @@ private[commands] object DeltaInputs extends Logging {
     val changes =
       try {
         if (program.proofQuery.nonEmpty) {
-          prior.sources.foreach { source =>
+          prior.sources.filterNot(source => resume && old(source.name).rule.policy.skip).foreach { source =>
             try {
               val log      = logs(source.name)
               val snapshot = log.getSnapshotAt(source.version)
@@ -2554,7 +2639,8 @@ private[commands] object DeltaInputs extends Logging {
                 policy.mode,
                 policy.skip,
                 p.rule.managed,
-                p.rule.read
+                p.rule.read,
+                allowMissingSkipBaseline = resume
               )
             } catch {
               // Never read across it: commits made while the feed was off have no change data.
@@ -2587,6 +2673,18 @@ private[commands] object DeltaInputs extends Logging {
       } catch {
         case missing: MissingHistory => return recover(missing)
       }
+    if (resume) changes.foreach { case (name, change) =>
+      if (old(name).rule.policy.skip) {
+        val unread = change.readableSkipped._2
+        if (unread.nonEmpty)
+          throw new OpenIvmInputRebaselineRequiredException(
+            view,
+            s"Materialized view $view cannot resume input $name because skipped Delta changes are not readable at " +
+              s"versions ${unread.mkString(", ")}. Restore the missing Delta history and retry. No source cursor " +
+              "or target rows were advanced."
+          )
+      }
+    }
     CommandConcurrencyInjection.maybePauseAfterRefreshCollect()
     val now                            = captured.sources.map(s => s.name -> s).toMap
     def location(path: String): String = new Path(path).toUri.normalize().toString.stripSuffix("/")
@@ -2944,9 +3042,21 @@ private[commands] object DeltaInputs extends Logging {
     next.put("definition", signature)
     previousClock.fold(next.putNull("previous_clock_micros"))(next.put("previous_clock_micros", _))
     val array = next.putArray("sources")
-    current.foreach(p =>
-      array.add(p.entry(view, versions(p.name), changes.get(p.name), replacements.get(p.name), fed = !recomputes))
-    )
+    current.foreach { p =>
+      val node = p.entry(view, versions(p.name), changes.get(p.name), replacements.get(p.name), fed = !recomputes)
+      if (resume && p.rule.policy.skip && p.source.version > versions(p.name)) {
+        val change  = changes(p.name)
+        val unread  = change.readableSkipped._2
+        val resumed = node.putObject("resumed")
+        resumed.put("from_version", versions(p.name))
+        resumed.put("accepted_rows", "cdf_compensated")
+        resumed.put("accepted_commits", change.accepted.map { case (from, to) => to - from + 1L }.sum)
+        resumed.put("unread_skipped_commits", unread.size.toLong)
+        val unreadVersions = resumed.putArray("unread_skipped_versions")
+        unread.take(100).foreach(unreadVersions.add)
+      }
+      array.add(node)
+    }
     if (current.exists(_.snapshot)) {
       // What the view keeps of its skipping inputs outside the synchronized state root.
       val (generations, bytes) = SkippedCompensation.live(spark, meta.location)
@@ -2963,6 +3073,7 @@ private[commands] object DeltaInputs extends Logging {
       cutJson.writeValueAsString(next),
       originalTables,
       reconcile,
+      recoveryReason = if (resume) Some(DeltaInputRefresh.Resumed) else None,
       replaced = replaced,
       policies = old.map { case (name, p) =>
         name -> new MaintainedReads.Policy(p.rule.policy.mode, p.rule.policy.skip, p.rule.read, () => p.rule.managed)
