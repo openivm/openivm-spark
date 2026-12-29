@@ -5169,6 +5169,7 @@ case class CreateMaterializedViewCommand(
   private def restatedView(spark: SparkSession, profile: RefreshProfile, restated: MvMetadata): Option[MvMetadata] =
     if (
       !ifNotExists || orReplace || replacing.nonEmpty || sourceOptions.nonEmpty || DeltaInputPlan.required(spark) ||
+      (FeatureGate.extendedStatsDisabledOnExistingViews(spark) && FeatureGate.extendedStatsStampable(spark)) ||
       properties.keys.exists(_.equalsIgnoreCase(DeltaSourcePolicy.Property))
     ) None
     else

@@ -215,7 +215,7 @@ abstract class Idle635(kind: String, scenario: String)
     def cutFor(name: String) =
       MvCatalog.lookup(spark, TableIdentifier(name)).get.properties(org.openivm.spark.common.DeltaSourcePolicy.Property)
     def cut    = cutFor(view)
-    val oldCut = cut
+    val oldCut = if (skip) Some(cut) else None
     def bagDiff(expected: String, name: String = view): (Vector[String], Vector[String]) = {
       val want    = spark.sql(expected)
       val got     = spark.table(name).select(want.columns.head, want.columns.tail.toIndexedSeq: _*)
@@ -306,7 +306,7 @@ abstract class Idle635(kind: String, scenario: String)
           "unreadable gap without a retained copy did not name the required recovery"
         )
         check(
-          result.isFailure && marks == old && mvDataVersion(view) == version && cut == oldCut && bag(
+          result.isFailure && marks == old && mvDataVersion(view) == version && oldCut.contains(cut) && bag(
             "RESUME_REFUSED",
             prior
           ),
