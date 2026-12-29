@@ -29,14 +29,23 @@ class StreamingStatePartitionsSpec extends AnyFunSpec with StreamingTableTestFix
             s"SELECT part, count(*) AS count FROM STREAM $source GROUP BY part",
             options = Map("outputMode" -> "complete")
           )
+          val queryId    = first.queryId.get
+          val firstRunId = first.runId.get
+          val native     = spark.streams.get(queryId)
+          native should not be null
+          native.id.toString shouldBe queryId
+          native.runId.toString shouldBe firstRunId
+          spark.streams.active.map(_.id.toString) should contain(queryId)
           insertRange(source, 64)
-          process(first)
+          native.processAllAvailable()
 
           statePartitionIds(target).size shouldBe 4
           spark.conf.get(ShufflePartitionsKey) shouldBe "1"
           assertBagEqual(target, fullRecompute(source))
 
-          StreamingTableManager.stop(spark, Seq(target))
+          native.stop()
+          native.awaitTermination(30000L) shouldBe true
+          spark.streams.get(queryId) shouldBe null
           spark.conf.set(FeatureGate.StreamingStatePartitionsKey, "2")
           spark.conf.set(ShufflePartitionsKey, "2")
           spark.sql(s"INSERT INTO `$source` VALUES (64, '64', '64')").collect()
@@ -46,12 +55,20 @@ class StreamingStatePartitionsSpec extends AnyFunSpec with StreamingTableTestFix
             s"SELECT part, count(*) AS count FROM STREAM $source GROUP BY part",
             options = Map("outputMode" -> "complete")
           )
-          process(resumed)
+          val resumedNative = spark.streams.get(queryId)
+          resumedNative should not be null
+          resumedNative.id.toString shouldBe queryId
+          resumedNative.runId.toString shouldBe resumed.runId.get
+          resumedNative.runId.toString should not be firstRunId
+          spark.streams.active.map(_.id.toString) should contain(queryId)
+          resumedNative.processAllAvailable()
 
           statePartitionIds(target).size shouldBe 4
           spark.conf.get(ShufflePartitionsKey) shouldBe "2"
           resumed.definitionHash shouldBe first.definitionHash
           assertBagEqual(target, fullRecompute(source))
+          resumedNative.stop()
+          resumedNative.awaitTermination(30000L) shouldBe true
         }
       }
     }

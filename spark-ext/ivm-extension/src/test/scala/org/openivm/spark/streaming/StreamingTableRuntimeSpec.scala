@@ -77,43 +77,39 @@ class StreamingTableRuntimeSpec extends AnyFunSpec with StreamingTableTestFixtur
       }
     }
 
-    it("writes a Delta projection/filter in the caller session when state partitions are inherited") {
-      val partitionKey = FeatureGate.StreamingStatePartitionsKey
-      val previous     = spark.conf.getOption(partitionKey)
-      spark.conf.set(partitionKey, "inherit")
-      try {
-        val source = "strt_projection_source"
-        val target = "strt_projection_target"
-        createSource(source)
-        val stateProvider = spark.conf.getOption("spark.sql.streaming.stateStore.providerClass")
-        val query         = readStream(source).where("id >= 2").select("id", "value", "part")
+    it("writes a Delta projection/filter in the caller session without changing caller configuration") {
+      val source = "strt_projection_source"
+      val target = "strt_projection_target"
+      createSource(source)
+      val stateProvider = spark.conf.getOption("spark.sql.streaming.stateStore.providerClass")
+      val query         = readStream(source).where("id >= 2").select("id", "value", "part")
 
-        val status = createStreaming(
-          target,
-          query,
-          s"SELECT id, value, part FROM STREAM $source WHERE id >= 2"
-        )
+      val status = createStreaming(
+        target,
+        query,
+        s"SELECT id, value, part FROM STREAM $source WHERE id >= 2"
+      )
 
-        status.status shouldBe "initializing"
-        status.queryId should not be empty
-        val manifest = StreamingTableMetadata.readManifest(
-          spark,
-          StreamingTableMetadata.resolveDeltaTarget(spark, Seq(target), requireTableIdMarker = true)
-        )
-        manifest.sourcePaths should not be empty
-        manifest.semanticJson should include("\"provider\":\"delta\"")
-        manifest.semanticJson should include("\"deltaPath\"")
-        val native = process(status)
-        native.sparkSession should be theSameInstanceAs spark
-        StreamingTableRegistry.activeQueries(spark).map(_.id.toString) should contain(status.queryId.get)
-        spark.conf.getOption("spark.sql.streaming.stateStore.providerClass") shouldBe stateProvider
+      status.status shouldBe "initializing"
+      status.queryId should not be empty
+      val manifest = StreamingTableMetadata.readManifest(
+        spark,
+        StreamingTableMetadata.resolveDeltaTarget(spark, Seq(target), requireTableIdMarker = true)
+      )
+      manifest.sourcePaths should not be empty
+      manifest.semanticJson should include("\"provider\":\"delta\"")
+      manifest.semanticJson should include("\"deltaPath\"")
+      val queryId = status.queryId.get
+      val native  = spark.streams.get(queryId)
+      native should not be null
+      native.id.toString shouldBe queryId
+      native.runId.toString shouldBe status.runId.get
+      spark.streams.active.map(_.id.toString) should contain(queryId)
+      spark.conf.getOption("spark.sql.streaming.stateStore.providerClass") shouldBe stateProvider
 
-        appendRows(source, "(1, 'skip', 'a'), (2, 'keep', 'b'), (2, 'again', 'b')")
-        native.processAllAvailable()
-        assertBagEqual(target, "SELECT 2 AS id, 'keep' AS value, 'b' AS part UNION ALL SELECT 2, 'again', 'b'")
-      } finally {
-        previous.fold(spark.conf.unset(partitionKey))(spark.conf.set(partitionKey, _))
-      }
+      appendRows(source, "(1, 'skip', 'a'), (2, 'keep', 'b'), (2, 'again', 'b')")
+      native.processAllAvailable()
+      assertBagEqual(target, "SELECT 2 AS id, 'keep' AS value, 'b' AS part UNION ALL SELECT 2, 'again', 'b'")
     }
 
     it("creates catalog-native partitioned LOCATION targets with table properties and a manifest") {

@@ -3048,6 +3048,7 @@ object StreamingTableManager {
     inputs.foreach(_.verifyAdmission(spark))
     val query = StreamingStatePartitions.withPinnedForNewCheckpoint(spark, frame, target.checkpointLocation) {
       (querySpark, queryFrame) =>
+        if (querySpark ne spark) SparkSessionAccess.shareStreamingQueryManager(spark, querySpark)
         inputs.foreach(approved =>
           StreamingDeltaLookup.bind(queryFrame.queryExecution.analyzed, target, manifest, approved)
         )
