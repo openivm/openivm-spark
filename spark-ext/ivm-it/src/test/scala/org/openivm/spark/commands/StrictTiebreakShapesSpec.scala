@@ -64,16 +64,18 @@ class StrictTiebreakShapesSpec extends IvmParitySpecBase("strict-tiebreak-shapes
     }
   }
 
-  it("requires a signed Delta input plan for a window over a change-feed read") {
+  it("refuses a window over every row of a change-feed read and names the view to create first") {
     sql("CREATE TABLE sts_global_src (k INT, t TIMESTAMP, v STRING, n INT) USING DELTA")
-    val error = intercept[DeltaInputs.SkipPlanRequired](
+    val error = intercept[AnalysisException](
       create(
         "sts_global_keys",
         s"SELECT ROW_NUMBER() OVER (ORDER BY k, struct(*)) AS key, k, v FROM ${raw("sts_global")}"
       )
     )
-    error.getMessage should include("OPENIVM_SKIP_PLAN_REQUIRED")
-    error.getMessage should include("default.sts_global_src: no signed Delta input plan")
+    error.getMessage should include("`sts_global_keys` cannot use INCREMENTAL STRICT: OPERATOR_NOT_INCREMENTALIZABLE")
+    error.getMessage should include(
+      "such as this query's window over all rows, are not supported. Create a materialized view over the read first"
+    )
     exists("sts_global_keys") shouldBe false
   }
 
