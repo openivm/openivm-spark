@@ -1723,8 +1723,9 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
       val id =
         sql(s"REFRESH MATERIALIZED VIEW $view EXPECT QUERY HASH '$hash' IF EXISTS").head().getAs[String]("refresh_id")
       val steps = RefreshProfileCatalog.scanAll(spark).filter(_.refreshId == id)
+      if (unchanged) steps.map(_.stepName) should contain("change_images_netted")
       steps.exists(s =>
-        s.stepName == "window_execution_scope" && s.detail.contains("scope=unchanged_projection")
+        s.stepName == "runtime_empty_delta_skip" && s.detail.contains("signal=limit1_empty")
       ) shouldBe unchanged
       (mvDataVersion(view) == start) shouldBe unchanged
       assertMvCorrect(view, q)

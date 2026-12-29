@@ -405,6 +405,8 @@ object CdfChangeAvailability {
           if (missing.isEmpty) {
             val tableId = snapshot.metadata.id
             DeltaCommitSummaries.rememberChecked(deltaLog, tableId, range)
+            if (!logRead && snapshot.version == endVersionInclusive && metadataChanges.isEmpty)
+              StatementSnapshots.rememberCdfMetadata(snapshot, first)
             val proof =
               if (
                 proveAppend && snapshot.version == endVersionInclusive && metadataChanges.isEmpty &&
