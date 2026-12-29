@@ -1,7 +1,7 @@
 package org.openivm.spark.commands
 
 import org.apache.spark.sql.Row
-import org.openivm.spark.common.FeatureGate
+import org.openivm.spark.common.{FeatureGate, RefreshProfileCatalog}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 /** A window can be partitioned by a group's aggregate. A refresh finds the groups of a changed key through a row that
@@ -9,14 +9,19 @@ import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
   * query as groups move between keys, NULL included (#394).
   */
 class NullableAggregatePartitionCdfSpec extends IvmParitySpecBase("nullable-aggregate-partition") with CdfMode {
-  override protected def extraSparkConf: Map[String, String] = Map(FeatureGate.StateSyncAsyncEnabledKey -> "false")
+  override protected def extraSparkConf: Map[String, String] =
+    Map(FeatureGate.StateSyncAsyncEnabledKey -> "false", FeatureGate.ProfileRefreshKey -> "true")
 
   private val hash = "0123456789abcdef0123456789abcdef"
 
   private def refresh(view: String): Row =
     sql(s"REFRESH MATERIALIZED VIEW $view EXPECT QUERY HASH '$hash' IF EXISTS").head()
 
-  private def maintains(views: Seq[(String, String)], changes: Seq[String]): Unit = {
+  private def maintains(
+      views: Seq[(String, String)],
+      changes: Seq[String],
+      cancelledInputs: Set[(String, String)] = Set.empty
+  ): Unit = {
     views.foreach { case (view, query) =>
       sql(
         s"CREATE MATERIALIZED VIEW $view TBLPROPERTIES ('dbt.fabricspark.materialized_view.query_hash'='$hash') " +
@@ -28,7 +33,20 @@ class NullableAggregatePartitionCdfSpec extends IvmParitySpecBase("nullable-aggr
       sql(change)
       views.foreach { case (view, query) =>
         withClue(s"$view after $change: ") {
-          refresh(view).getAs[String]("outcome") shouldBe "incremental_executed"
+          val start = mvDataVersion(view)
+          val row   = refresh(view)
+          if (cancelledInputs((view, change))) {
+            row.getAs[String]("outcome") shouldBe "runtime_empty_delta_skip"
+            row.getAs[String]("reason") shouldBe null
+            mvDataVersion(view) shouldBe start
+            val steps = RefreshProfileCatalog
+              .scanAll(spark)
+              .filter(_.refreshId == row.getAs[String]("refresh_id"))
+              .map(s => s.stepName -> s.detail)
+              .toMap
+            steps.getOrElse("runtime_empty_delta_skip", "") should endWith(";signal=limit1_empty")
+            steps.get("window_execution_scope") shouldBe None
+          } else row.getAs[String]("outcome") shouldBe "incremental_executed"
           assertMvCorrect(view, query)
         }
       }
@@ -72,7 +90,11 @@ class NullableAggregatePartitionCdfSpec extends IvmParitySpecBase("nullable-aggr
         "nap_b_case" -> ("WITH g AS (SELECT k, CASE WHEN COUNT(t) > 1 THEN MAX(t) END AS t FROM nap_b_src GROUP BY k) " +
           "SELECT g.k, g.t, ROW_NUMBER() OVER (PARTITION BY g.t ORDER BY g.k) AS rn FROM g")
       ),
-      moves("nap_b_src")
+      moves("nap_b_src"),
+      cancelledInputs = Set(
+        "nap_b_sum" -> "UPDATE nap_b_src SET t = NULL WHERE k = 3",
+        "nap_b_sum" -> "UPDATE nap_b_src SET t = 20 WHERE k = 5"
+      )
     )
   }
 }
