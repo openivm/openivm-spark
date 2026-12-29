@@ -35,10 +35,11 @@ object StatementSnapshots {
   private type Relations = mutable.Map[(Seq[String], Option[TimeTravelSpec]), LogicalPlan]
 
   private final class Scope(var since: Long, val scansLatest: Boolean) {
-    val plans     = mutable.ArrayBuffer.empty[(SparkSession, String, LogicalPlan)]
-    val versions  = mutable.Map.empty[(String, Long), Snapshot]
-    val relations = mutable.ArrayBuffer.empty[(SparkSession, Relations)]
-    val values    = mutable.Map.empty[Any, Any]
+    val plans           = mutable.ArrayBuffer.empty[(SparkSession, String, LogicalPlan)]
+    val versions        = mutable.Map.empty[(String, Long), Snapshot]
+    val relations       = mutable.ArrayBuffer.empty[(SparkSession, Relations)]
+    val values          = mutable.Map.empty[Any, Any]
+    val cdfMetadataFrom = mutable.Map.empty[Snapshot, Long]
   }
 
   private val scope = new ThreadLocal[Scope]
@@ -76,7 +77,19 @@ object StatementSnapshots {
     current.since = System.currentTimeMillis() + 1L
     current.plans.clear()
     current.relations.clear()
+    current.cdfMetadataFrom.clear()
   }
+
+  /** The checked CDF interval through `head` contained no metadata change. Delta's CDF reader needs only the
+    * starting metadata, never the starting rows. This witness must not be used by ordinary time travel.
+    */
+  private[common] def rememberCdfMetadata(head: Snapshot, first: Long): Unit =
+    Option(scope.get).foreach { current =>
+      current.cdfMetadataFrom.update(head, math.min(first, current.cdfMetadataFrom.getOrElse(head, first)))
+    }
+
+  private[common] def hasCdfMetadata(head: Snapshot, start: Long): Boolean =
+    start <= head.version && Option(scope.get).flatMap(_.cdfMetadataFrom.get(head)).exists(_ <= start)
 
   /** `log`'s latest snapshot, as the running statement sees it. */
   def latest(log: DeltaLog): Snapshot = {
@@ -123,7 +136,7 @@ object StatementSnapshots {
     }
 
   private def rows(current: Scope, spark: SparkSession, parsed: LogicalPlan): DataFrame = {
-    val relations = current.relations.collectFirst { case (session, known) if session eq spark => known }.getOrElse {
+    val relations       = current.relations.collectFirst { case (session, known) if session eq spark => known }.getOrElse {
       val known: Relations = mutable.Map.empty
       current.relations += ((spark, known))
       known
