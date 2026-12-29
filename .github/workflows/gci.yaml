@@ -93,7 +93,7 @@ jobs:
   verify:
     name: Nx verify (${{ matrix.target }})
     needs: verify-shards
-    if: always() && (github.event_name == 'workflow_dispatch' || !github.event.pull_request.draft)
+    if: ${{ !cancelled() && (github.event_name == 'workflow_dispatch' || !github.event.pull_request.draft) }}
     runs-on: [self-hosted, openivm-spark-azure]
     timeout-minutes: 10
     container:

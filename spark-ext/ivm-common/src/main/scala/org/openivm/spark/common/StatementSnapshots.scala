@@ -17,8 +17,9 @@ import scala.collection.mutable
   */
 object StatementSnapshots {
   private final class Scope(var since: Long, val scansLatest: Boolean) {
-    val plans    = mutable.ArrayBuffer.empty[(SparkSession, String, LogicalPlan)]
-    val versions = mutable.Map.empty[(String, Long), Snapshot]
+    val plans           = mutable.ArrayBuffer.empty[(SparkSession, String, LogicalPlan)]
+    val versions        = mutable.Map.empty[(String, Long), Snapshot]
+    val cdfMetadataFrom = mutable.Map.empty[Snapshot, Long]
   }
 
   private val scope = new ThreadLocal[Scope]
@@ -49,7 +50,19 @@ object StatementSnapshots {
   def locked(): Unit = Option(scope.get).foreach { current =>
     current.since = System.currentTimeMillis() + 1L
     current.plans.clear()
+    current.cdfMetadataFrom.clear()
   }
+
+  /** The checked CDF interval through `head` contained no metadata change. Delta's CDF reader needs only the
+    * starting metadata, never the starting rows. This witness must not be used by ordinary time travel.
+    */
+  private[common] def rememberCdfMetadata(head: Snapshot, first: Long): Unit =
+    Option(scope.get).foreach { current =>
+      current.cdfMetadataFrom.update(head, math.min(first, current.cdfMetadataFrom.getOrElse(head, first)))
+    }
+
+  private[common] def hasCdfMetadata(head: Snapshot, start: Long): Boolean =
+    start <= head.version && Option(scope.get).flatMap(_.cdfMetadataFrom.get(head)).exists(_ <= start)
 
   /** `log`'s latest snapshot, as the running statement sees it. */
   def latest(log: DeltaLog): Snapshot = {
