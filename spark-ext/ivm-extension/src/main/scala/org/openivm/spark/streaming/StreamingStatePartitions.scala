@@ -1,8 +1,8 @@
 package org.openivm.spark.streaming
 
 import org.apache.hadoop.fs.{FileSystem, Path}
-import org.apache.spark.sql.SparkSession
-import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.{DataFrame, SparkSession}
+import org.apache.spark.sql.openivm.{SparkSessionAccess, StreamingDatasetAccess}
 import org.openivm.spark.common.FeatureGate
 
 import scala.util.Try
@@ -14,15 +14,23 @@ private[streaming] object StreamingStatePartitions {
   private val MinimumDefaultPartitions  = 4
   private val MaximumDefaultPartitions  = 16
 
-  def withPinnedForNewCheckpoint[T](spark: SparkSession, checkpointLocation: String)(body: => T): T = {
+  def withPinnedForNewCheckpoint[T](
+      spark: SparkSession,
+      frame: DataFrame,
+      checkpointLocation: String
+  )(body: (SparkSession, DataFrame) => T): T = {
     val root = new Path(checkpointLocation)
     val fs   = root.getFileSystem(spark.sessionState.newHadoopConf())
-    if (hasStarted(fs, root)) body
+    if (hasStarted(fs, root)) body(spark, frame)
     else
-      configuredPartitions(spark).fold(body) { partitions =>
-        val queryConf = spark.sessionState.conf.clone()
-        queryConf.setConfString(partitionSettingKey(spark), partitions.toString)
-        SQLConf.withExistingConf(queryConf)(body)
+      configuredPartitions(spark) match {
+        case None => body(spark, frame)
+        case Some(partitions) =>
+          SparkSessionAccess.withIsolatedSession(spark) { querySpark =>
+            querySpark.conf.set(partitionSettingKey(spark), partitions.toString)
+            val queryFrame = StreamingDatasetAccess.ofRows(querySpark, frame.queryExecution.logical)
+            body(querySpark, queryFrame)
+          }
       }
   }
 
