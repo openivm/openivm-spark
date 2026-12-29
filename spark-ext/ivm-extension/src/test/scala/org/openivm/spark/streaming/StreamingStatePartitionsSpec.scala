@@ -137,7 +137,7 @@ class StreamingStatePartitionsSpec extends AnyFunSpec with StreamingTableTestFix
               s"SELECT part, count(*) AS count FROM STREAM $source GROUP BY part",
               options = Map("outputMode" -> "complete", "trigger" -> "availableNow")
             )
-            val query = status.queryId.flatMap(id => Option(spark.streams.get(id))).getOrElse {
+            val query = status.queryId.flatMap(id => StreamingTableRegistry.queryById(spark, id)).getOrElse {
               fail(s"No native query for ${status.tableName}")
             }
             query.awaitTermination()

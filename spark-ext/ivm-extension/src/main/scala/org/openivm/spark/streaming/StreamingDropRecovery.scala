@@ -360,7 +360,7 @@ private[streaming] object StreamingDropRecovery extends Logging {
       invalid(s"Reset journal disappeared during DROP of ${target.sqlIdentifier}")
     if (prior.isEmpty) archived.foreach(verifyArchive(spark, drop, _))
     if (!registered) {
-      if (spark.streams.active.exists(q => Option(q.name).exists(target.matchesQueryName)))
+      if (StreamingTableRegistry.activeQueries(spark).exists(q => Option(q.name).exists(target.matchesQueryName)))
         invalid(s"Cannot verify an active writer for unlinked target ${target.sqlIdentifier}")
       verifyResidue(spark, drop)
     }

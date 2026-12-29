@@ -119,7 +119,7 @@ class StreamingInsightsSpec extends AnyFunSpec with StreamingTableTestFixture {
       }
       val unchanged = StreamingTableMetadata.resolveDeltaTarget(spark, Seq(target), requireTableIdMarker = true)
       unchanged.deltaTableId shouldBe originalTarget.deltaTableId
-      original.queryId.flatMap(id => Option(spark.streams.get(id))).exists(_.isActive) shouldBe true
+      original.queryId.flatMap(id => StreamingTableRegistry.queryById(spark, id)).exists(_.isActive) shouldBe true
       val rejectedTerminal        = terminalOperation(s6)
       val rejectedTerminalDetails = details(rejectedTerminal)
       rejectedTerminal.eventType shouldBe EventType.OperationFailed

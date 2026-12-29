@@ -1928,9 +1928,11 @@ object StreamingTableManager {
         stopNative(spark, target, StreamingTableRegistry.targetKey(target), deadline, intent.operationId)
       case None =>
         if (
-          spark.streams.active.exists(query =>
-            StreamingTableTarget.matchesQueryName(intent.targetIdentity, intent.targetPath, query.name)
-          )
+          StreamingTableRegistry
+            .activeQueries(spark)
+            .exists(query =>
+              StreamingTableTarget.matchesQueryName(intent.targetIdentity, intent.targetPath, query.name)
+            )
         )
           StreamingTableErrors.invalid(
             s"Cannot confirm writer ownership for ${StreamingTableMetadata.quoteMultipart(name)} " +
@@ -3059,12 +3061,12 @@ object StreamingTableManager {
           .trigger(runtime.sparkTrigger)
         inputs.foreach(_.verifyAdmission(spark))
         StreamingTableRegistry.prepare(
-          spark,
+          querySpark,
           key,
           target,
           manifest.definitionHash,
           queryName,
-          StreamingLifecycleSettings.fromSpark(spark).firstProgressTimeout
+          StreamingLifecycleSettings.fromSpark(querySpark).firstProgressTimeout
         )
         val options =
           if (resettable.isDefined)
@@ -3810,11 +3812,29 @@ private[streaming] object StreamingTableRegistry {
     val registry = context(spark)
     val cached   = Option(registry.entries.get(key)).flatMap(_.currentQuery)
     cached.orElse {
-      spark.streams.active.find(query => target.matchesQueryName(query.name)).map { query =>
+      activeQueries(spark).find(query => target.matchesQueryName(query.name)).map { query =>
         register(spark, key, target, Option(registry.entries.get(key)).map(_.definitionHash).orNull, query)
         query
       }
     }
+  }
+
+  def queryById(spark: SparkSession, queryId: String): Option[StreamingQuery] = {
+    val registered = context(spark).entries
+      .values()
+      .asScala
+      .iterator
+      .flatMap(_.currentQuery)
+      .find(_.id.toString == queryId)
+    registered.orElse {
+      try Some(spark.streams.get(queryId))
+      catch { case _: NoSuchElementException => None }
+    }
+  }
+
+  def activeQueries(spark: SparkSession): Seq[StreamingQuery] = {
+    val registered = context(spark).entries.values().asScala.iterator.flatMap(_.currentQuery).filter(_.isActive).toSeq
+    (spark.streams.active.toSeq ++ registered).groupBy(_.id).values.map(_.head).toSeq
   }
 
   def stop(
