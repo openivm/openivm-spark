@@ -175,7 +175,10 @@ class ReplacedInputKeysCdfSpec extends IvmParitySpecBase("replaced-input-keys") 
     sql("INSERT INTO rik_c_src SELECT id, id FROM RANGE(1010, 151010)")
     sql("DELETE FROM rik_c_src WHERE k = 5")
     refresh("rik_c_base")
-    refresh(view, verify = true) should contain("union_projection_keys_merge")
+    // Keep the batch wider than one target file so write sizing preserves the MERGE shuffle.
+    MvCommandHelper.withSessionConf(spark, Map("spark.databricks.delta.autoCompact.maxFileSize" -> "1048576")) {
+      refresh(view, verify = true) should contain("union_projection_keys_merge")
+    }
     latest(view).getAs[String]("operation") shouldBe "MERGE"
     val largest = spark.read
       .format("delta")
