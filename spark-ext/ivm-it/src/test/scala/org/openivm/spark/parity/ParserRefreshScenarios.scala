@@ -146,7 +146,9 @@ abstract class ParserRefreshScenarios extends IvmParitySpecBase("parser-refresh"
       row.getString(2) shouldBe target
       row.isNullAt(3) shouldBe true
       row.getString(4) shouldBe reason
-      Option(row.getString(5)) shouldBe (if (reason == "registration_missing") None else Some("AUTO"))
+      Option(row.getString(5)) shouldBe (
+        if (Set("registration_missing", "state_lost").contains(reason)) None else Some("AUTO")
+      )
     }
 
     it("reports only truly absent names as absent") {
@@ -416,7 +418,7 @@ abstract class ParserRefreshScenarios extends IvmParitySpecBase("parser-refresh"
         assertMvCorrect("ensure_mv_p15", "SELECT id FROM ensure_src_p15")
         val finalVersion = io.delta.tables.DeltaTable.forPath(spark, meta.location).history(1).head().getLong(0)
         MvCatalog.remove(spark, meta.name)
-        decline(target, "registration_missing")
+        decline(target, "state_lost")
         intercept[Exception](guarded(target))
         io.delta.tables.DeltaTable.forPath(spark, meta.location).history(1).head().getLong(0) shouldBe finalVersion
       } finally {
