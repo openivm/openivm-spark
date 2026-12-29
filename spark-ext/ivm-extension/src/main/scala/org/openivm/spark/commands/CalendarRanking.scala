@@ -101,7 +101,7 @@ private[commands] object CalendarRanking extends PredicateHelper {
         upper.nonEmpty || input.batches.size != 1 ||
         !input.spark.sessionState.conf.getConf(DeltaSQLConf.REPLACEWHERE_DATACOLUMNS_ENABLED)
       ) return None
-      lower.expiring(input, projectedKey = true).flatMap { case (name, floor, feed) =>
+      lower.expiring(input).flatMap { case (name, floor, feed) =>
         val key   = DistinctPresence.quote(name)
         val dates = feed.selectExpr(s"datediff($key, DATE '1970-01-01')").distinct().take(2)
         if (dates.length != 1 || dates.head.isNullAt(0)) None
