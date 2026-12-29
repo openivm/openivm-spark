@@ -912,7 +912,7 @@ object StreamingTableManager {
       val target =
         try
           Some(
-            retryTransientCatalogFailure(spark) {
+            retryTransientCatalogFailure(spark, resolvingKnownTarget = known.nonEmpty) {
               StreamingTableMetadata.resolveDeltaTarget(
                 spark,
                 name,
@@ -1021,14 +1021,27 @@ object StreamingTableManager {
       message.contains("Timeout waiting for connection from pool")
     }
 
-  /** Run a catalog read, retrying transient connection timeouts with backoff within the configured budget. */
-  private[streaming] def retryTransientCatalogFailure[A](spark: SparkSession)(read: => A): A = {
+  private def blobServerBusy(error: Throwable): Boolean = {
+    def matches(cause: Throwable): Boolean =
+      cause.getClass.getName == "com.azure.storage.blob.models.BlobStorageException" &&
+        Option(cause.getMessage).exists(m =>
+          m.startsWith("Status code 503,") && m.contains("<Error><Code>ServerBusy</Code>")
+        )
+    matches(error) || (error.getClass == classOf[RuntimeException] && Option(error.getCause).exists(matches))
+  }
+
+  /** ServerBusy permits another known-target read, never an active-run fallback on exhaustion. */
+  private[streaming] def retryTransientCatalogFailure[A](
+      spark: SparkSession,
+      resolvingKnownTarget: Boolean = false
+  )(read: => A): A = {
     val deadline = System.nanoTime() + StreamingLifecycleSettings.fromSpark(spark).catalogRetryTimeout.toNanos
     @scala.annotation.tailrec
     def attempt(backoffMillis: Long): A =
       scala.util.Try(read) match {
         case scala.util.Success(value) => value
-        case scala.util.Failure(error @ NonFatal(_)) if transientCatalogFailure(error) =>
+        case scala.util.Failure(error @ NonFatal(_))
+            if transientCatalogFailure(error) || (resolvingKnownTarget && blobServerBusy(error)) =>
           val remainingMillis = (deadline - System.nanoTime()) / 1000000L
           if (remainingMillis <= 0L) throw error
           Thread.sleep(math.min(backoffMillis, remainingMillis))
