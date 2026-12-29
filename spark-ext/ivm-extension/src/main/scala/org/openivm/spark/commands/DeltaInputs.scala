@@ -1174,8 +1174,10 @@ private[commands] object DeltaInputs extends Logging {
     ): Point = {
       val projection = rule.projection.get
       val snapshot   = projection.select(CdfCreateSnapshots.readSnapshot(spark, source))
-      val restarted  = copy(head = None, snapshot = true, released = None, compensation = None, pruned = None)
-      val rows       = SkippedCompensation.net(accepted, snapshot)
+      // A merged copy can come from an already-pruned snapshot. Rewriting its compensation cannot restore those rows.
+      val restarted =
+        copy(head = None, snapshot = true, released = None, compensation = None, pruned = pruned.filter(_ => merge))
+      val rows = SkippedCompensation.net(accepted, snapshot)
       restarted.copy(
         compensation = SkippedCompensation
           .writeNonEmpty(
