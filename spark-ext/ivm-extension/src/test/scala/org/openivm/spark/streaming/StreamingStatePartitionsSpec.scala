@@ -79,23 +79,25 @@ class StreamingStatePartitionsSpec extends AnyFunSpec with StreamingTableTestFix
     }
 
     it("inherits Spark's configured count when asked") {
-      withConfig(FeatureGate.StreamingStatePartitionsKey, Some("inherit")) {
-        withStateProvider(Some(RocksDbProvider)) {
-          val source = "strt_partitions_inherit_source"
-          val target = "strt_partitions_inherit_target"
-          createSource(source)
-          insertRange(source, 64)
+      withConfig(ShufflePartitionsKey, Some("1")) {
+        withConfig(FeatureGate.StreamingStatePartitionsKey, Some("inherit")) {
+          withStateProvider(Some(RocksDbProvider)) {
+            val source = "strt_partitions_inherit_source"
+            val target = "strt_partitions_inherit_target"
+            createSource(source)
+            insertRange(source, 64)
 
-          val status = createStreaming(
-            target,
-            readStream(source).groupBy("part").count(),
-            s"SELECT part, count(*) AS count FROM STREAM $source GROUP BY part",
-            options = Map("outputMode" -> "complete")
-          )
-          process(status)
+            val status = createStreaming(
+              target,
+              readStream(source).groupBy("part").count(),
+              s"SELECT part, count(*) AS count FROM STREAM $source GROUP BY part",
+              options = Map("outputMode" -> "complete")
+            )
+            process(status)
 
-          statePartitionIds(target).size shouldBe 1
-          assertBagEqual(target, fullRecompute(source))
+            statePartitionIds(target).size shouldBe 1
+            assertBagEqual(target, fullRecompute(source))
+          }
         }
       }
     }

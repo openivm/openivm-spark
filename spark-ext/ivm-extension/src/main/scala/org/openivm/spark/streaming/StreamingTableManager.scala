@@ -3827,7 +3827,7 @@ private[streaming] object StreamingTableRegistry {
       .flatMap(_.currentQuery)
       .find(_.id.toString == queryId)
     registered.orElse {
-      try Some(spark.streams.get(queryId))
+      try Option(spark.streams.get(queryId))
       catch { case _: NoSuchElementException => None }
     }
   }
