@@ -11,11 +11,18 @@
 package org.apache.spark.sql.openivm
 
 import org.apache.spark.sql.SparkSession
+import org.apache.spark.sql.catalyst.catalog.CatalogTable
+import org.apache.spark.sql.connector.catalog.{Table, V1Table}
 import org.openivm.spark.common.FeatureGate
 
 import scala.util.control.NonFatal
 
 object SparkSessionAccess {
+
+  def v1CatalogTable(table: Table): Option[CatalogTable] = table match {
+    case entry: V1Table => Some(entry.catalogTable)
+    case _              => None
+  }
 
   /** One key of the live SparkContext configuration. `SparkContext.getConf`
     * copies every entry on each call; per-shard state paths read a few keys.
