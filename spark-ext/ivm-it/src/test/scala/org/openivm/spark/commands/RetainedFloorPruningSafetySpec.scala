@@ -440,4 +440,32 @@ class RetainedFloorPruningSafetySpec extends IvmParitySpecBase("retained-floor-p
     lane.refresh(mv, hours(days(1), 70L), mayRefuse = true) shouldBe false
     lane.refresh(mv, days(15)) shouldBe true
   }
+
+  it("keeps a pruned snapshot floor when RESUME merges accepted rows after an unread skipped commit") {
+    val lane = new Lane("rfps_merged")
+    val mv   = "rfps_merged_snap"
+    lane.seed(T0, 2)
+    lane.create(mv, T0, None)(recomputing(lane.dim, 168))
+    val old = lane.append(0, Seq(T0))
+    lane.skip(s"DELETE FROM ${lane.inputs.head} WHERE id = ${old.head}")
+    lane.refresh(mv, days(1))
+    val recent = lane.append(0, Seq(days(10)))
+    lane.skip(s"DELETE FROM ${lane.inputs.head} WHERE id = ${recent.head}")
+    lane.refresh(mv, days(10))
+    val floor = lane.compensationFloor(mv).get
+    lane.first(mv).has("compensation") shouldBe true
+
+    // Retire only a file added after the last cut: its snapshot and signed compensation remain readable.
+    lane.append(0, Seq(days(50)))
+    lane.skip(s"DELETE FROM ${lane.inputs.head} WHERE ymd = '${ymd.format(days(50))}'")
+    MvCommandHelper.withSessionConf(spark, Map("spark.databricks.delta.retentionDurationCheck.enabled" -> "false")) {
+      sql(s"VACUUM ${lane.inputs.head} RETAIN 0 HOURS").collect()
+    }
+    lane.foreignWrite(mv)
+    lane.resume(mv, days(10)) shouldBe true
+    lane.first(mv).path("resumed").path("accepted_rows").asText() shouldBe "merged_copy"
+    lane.refresh(mv, days(1), mayRefuse = true) shouldBe false
+    lane.compensationFloor(mv) shouldBe Some(floor)
+    lane.refresh(mv, days(11)) shouldBe true
+  }
 }
