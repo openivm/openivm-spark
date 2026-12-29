@@ -141,7 +141,7 @@ private[commands] object NetProjection {
   }
 
   // Spark's EXCEPT ALL generator. Avoid materializing an array of row indices.
-  private def expand(rows: DataFrame): DataFrame = {
+  private[commands] def expand(rows: DataFrame): DataFrame = {
     val input     = rows.queryExecution.analyzed
     val fields    = input.output.dropRight(1)
     val generator = ReplicateRows(Cast(input.output.last, LongType) +: fields)
