@@ -8,6 +8,7 @@ import org.openivm.spark.common.{
   ChangePropagationFactory,
   FeatureGate,
   MvCatalog,
+  RefreshProfileCatalog,
   RefreshSqlLogCatalog,
   RefreshTypeCode
 }
@@ -26,6 +27,7 @@ abstract class WindowCascadeReuseScenarios(compileCacheEnabled: Boolean)
     Map(
       FeatureGate.WindowCascadeMergeEnabledKey         -> "true",
       FeatureGate.CompileClassificationCacheEnabledKey -> compileCacheEnabled.toString,
+      FeatureGate.ProfileRefreshKey                   -> "true",
       FeatureGate.QueryLogEnabledKey                   -> "true"
     )
 
@@ -451,18 +453,20 @@ abstract class WindowCascadeReuseScenarios(compileCacheEnabled: Boolean)
       sql("UPDATE wcm_events SET payload = payload - 1 WHERE seq = 2")
 
       RefreshSqlLogCatalog.removeAll(spark)
+      RefreshProfileCatalog.removeAll(spark)
       refreshMv("wcm_mv")
       assertMvCorrect("wcm_mv", viewSql)
       mvDataVersion("wcm_mv") shouldBe upstreamVersion
 
       val noOpRows = rewrittenRows("wcm_mv")
       withClue(noOpRows.map(_.getString(ColSqlText)).mkString("\n---\n")) {
-        if (changeFeedMode != ChangeFeedMode.Cdf)
-          noOpRows.exists { row =>
-            val upper = row.getString(ColSqlText).toUpperCase(java.util.Locale.ROOT)
-            upper.startsWith("SELECT 1") &&
-            upper.contains("HAVING SUM(CAST(`OPENIVM_MULTIPLICITY` AS BIGINT)) <> 0")
-          } shouldBe true
+        if (changeFeedMode != ChangeFeedMode.Cdf) {
+          val steps = RefreshProfileCatalog.scanAll(spark).filter(_.viewName.endsWith("wcm_mv"))
+          steps.map(_.stepName) should contain("change_images_netted")
+          steps.exists(s =>
+            s.stepName == "runtime_empty_delta_skip" && s.detail.contains("signal=limit1_empty")
+          ) shouldBe true
+        }
         noOpRows.exists { row =>
           val upper = row.getString(ColSqlText).toUpperCase(java.util.Locale.ROOT)
           upper.startsWith("MERGE INTO") && upper.contains("WHEN MATCHED THEN DELETE")
