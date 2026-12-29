@@ -1189,6 +1189,7 @@ private[commands] object MaintainedReads extends Logging {
       from: Long,
       state: DataFrame,
       save: DataFrame => DataFrame,
+      imagesAt: mutable.Map[(String, Long), DataFrame],
       delta: Option[DataFrame => DataFrame] = None
   ): Either[String, DataFrame] = {
     val spark = input.spark
@@ -1205,21 +1206,25 @@ private[commands] object MaintainedReads extends Logging {
     if (changes.overwrites.nonEmpty) Left("input_replaced")
     else if (changes.accepted.isEmpty) Right(delta.fold(save(state))(write => write(state.limit(0))))
     else {
-      val raw = changes.read(spark)
-      // Both sides of the changes come from one read of them.
-      val projected = MvProjectionSource
-        .project(raw, source.schema, Seq(ChangeType), MvProjectionSource.outputNames(spark, source.name))
-        .persist(StorageLevel.MEMORY_AND_DISK)
-      try {
-        def signed(images: String*): DataFrame => DataFrame = _.where(col(ChangeType).isin(images: _*))
-        val sides = Seq(Seq("insert", "update_postimage"), Seq("delete", "update_preimage")).map { images =>
-          over(frozen.child, summary.leaf, signed(images: _*)(projected))
-        }
-        if (sides.exists(_.isEmpty)) Left("input_columns_changed")
-        else
-          merge(spark, frozen, values, state, sides.head.get, sides(1).get, delta.getOrElse(save), delta.isDefined)
-            .toRight("extremum_deleted")
-      } finally projected.unpersist()
+      val projected = imagesAt.getOrElseUpdate(
+        (source.name, from),
+        MvProjectionSource
+          .project(
+            changes.read(spark),
+            source.schema,
+            Seq(ChangeType),
+            MvProjectionSource.outputNames(spark, source.name)
+          )
+          .persist(StorageLevel.MEMORY_AND_DISK)
+      )
+      def signed(images: String*): DataFrame => DataFrame = _.where(col(ChangeType).isin(images: _*))
+      val sides = Seq(Seq("insert", "update_postimage"), Seq("delete", "update_preimage")).map { images =>
+        over(frozen.child, summary.leaf, signed(images: _*)(projected))
+      }
+      if (sides.exists(_.isEmpty)) Left("input_columns_changed")
+      else
+        merge(spark, frozen, values, state, sides.head.get, sides(1).get, delta.getOrElse(save), delta.isDefined)
+          .toRight("extremum_deleted")
     }
   }
 
@@ -1257,40 +1262,47 @@ private[commands] object MaintainedReads extends Logging {
       if (inputs.size != summary.inputs.size) unavailable(summary, "no_replay_policy", -1L)
       else Some((group, inputs, signature(spark, input.meta, index, summary, inputs)))
     }
-    val ready = signed.flatMap { case (group, inputs, folder) =>
-      val summary = group.head
-      val dir     = new Path(root, folder)
-      val version = inputs.find(_._1.name == summary.input).fold(-1L)(_._1.version)
-      // Each state replaces its node, an aggregate or a ranked read's window.
-      def aggregate(f: Aggregate => LogicalPlan): Summary => LogicalPlan => LogicalPlan = _ => {
-        case a: Aggregate => f(a)
-        case other        => other
-      }
+    // The cut and policy are fixed for each input; summaries can start from different generations.
+    val imagesAt = mutable.Map.empty[(String, Long), DataFrame]
+    val ready =
       try {
-        val state = (summary.slice, summary.ranked) match {
-          case (Some(slice), _) =>
-            SlicedReads
-              .prepare(input, bound, summary, slice, inputs, micros, dir, fs, recorded)
-              .map(f => (_: Summary) => f)
-          case (_, Some(ranked)) =>
-            RankedReads
-              .prepare(input, bound, summary, ranked, inputs.head._1, inputs.head._2, dir, fs, recorded)
-              .map(_._2)
-          case _ =>
-            prepare(input, bound, frozen, summary, inputs.head._1, inputs.head._2, dir, fs, recorded)
-              .map { case (_, f) => aggregate(f) }
+        signed.flatMap { case (group, inputs, folder) =>
+          val summary = group.head
+          val dir     = new Path(root, folder)
+          val version = inputs.find(_._1.name == summary.input).fold(-1L)(_._1.version)
+          // Each state replaces its node, an aggregate or a ranked read's window.
+          def aggregate(f: Aggregate => LogicalPlan): Summary => LogicalPlan => LogicalPlan = _ => {
+            case a: Aggregate => f(a)
+            case other        => other
+          }
+          try {
+            val state = (summary.slice, summary.ranked) match {
+              case (Some(slice), _) =>
+                SlicedReads
+                  .prepare(input, bound, summary, slice, inputs, micros, dir, fs, recorded)
+                  .map(f => (_: Summary) => f)
+              case (_, Some(ranked)) =>
+                RankedReads
+                  .prepare(input, bound, summary, ranked, inputs.head._1, inputs.head._2, dir, fs, recorded)
+                  .map(_._2)
+              case _ =>
+                prepare(input, bound, frozen, summary, inputs.head._1, inputs.head._2, dir, fs, recorded, imagesAt)
+                  .map { case (_, f) => aggregate(f) }
+            }
+            state match {
+              case Some(splice) => group.map(copy => copy -> splice(copy))
+              case None         => unavailable(summary, "plan_changed", version).toVector
+            }
+          } catch {
+            case NonFatal(e) =>
+              if (summary.joinedRank) throw e
+              logWarning(
+                s"[openivm-mv] ${input.meta.name} reads ${summary.inputs.mkString(", ")} whole this refresh: $e"
+              )
+              unavailable(summary, e.getClass.getSimpleName, version).toVector
+          }
         }
-        state match {
-          case Some(splice) => group.map(copy => copy -> splice(copy))
-          case None         => unavailable(summary, "plan_changed", version).toVector
-        }
-      } catch {
-        case NonFatal(e) =>
-          if (summary.joinedRank) throw e
-          logWarning(s"[openivm-mv] ${input.meta.name} reads ${summary.inputs.mkString(", ")} whole this refresh: $e")
-          unavailable(summary, e.getClass.getSimpleName, version).toVector
-      }
-    }
+      } finally imagesAt.valuesIterator.foreach(_.unpersist())
     Try(fs.listStatus(root).toSeq).getOrElse(Nil).foreach { folder =>
       if (folder.isDirectory && !signed.exists(_._3 == folder.getPath.getName)) delete(spark, fs, folder.getPath)
     }
@@ -1311,7 +1323,8 @@ private[commands] object MaintainedReads extends Logging {
       policy: Policy,
       dir: Path,
       fs: FileSystem,
-      recorded: mutable.ArrayBuffer[Outcome]
+      recorded: mutable.ArrayBuffer[Outcome],
+      imagesAt: mutable.Map[(String, Long), DataFrame]
   ): Option[(Summary, Aggregate => LogicalPlan)] = {
     val spark = input.spark
     for {
@@ -1391,7 +1404,7 @@ private[commands] object MaintainedReads extends Logging {
         case Some((g, old, chain)) =>
           val write = if (deltas) Some((rows: DataFrame) => extend(chain, rows)) else None
           val bridged =
-            try bridge(input, summary, unbound, values, source, policy, g.version, old, save, write)
+            try bridge(input, summary, unbound, values, source, policy, g.version, old, save, imagesAt, write)
             catch {
               case NonFatal(e) if CdfChangeAvailability.isChangeDataUnavailable(e) => Left("history_unavailable")
               case NonFatal(e) =>
