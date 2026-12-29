@@ -74,7 +74,11 @@ abstract class CountedDistinctWritesScenarios extends IvmParitySpecBase("counted
     ).foreach { batch =>
       batch.foreach(sql)
       refreshMv("null_projected")
-      refreshMv("null_distinct")
+      val persistent = "spark.databricks.delta.merge.deletionVectors.persistent"
+      val prior      = spark.conf.getOption(persistent)
+      spark.conf.set(persistent, "true")
+      try refreshMv("null_distinct")
+      finally prior.fold(spark.conf.unset(persistent))(spark.conf.set(persistent, _))
       refreshMv("null_counts")
       assertMvCorrect("null_distinct", query)
       assertMvCorrect("null_counts", s"SELECT site, COUNT(*) AS n FROM ($query) q GROUP BY site")
@@ -202,7 +206,12 @@ class CountedDistinctProjectionSpec extends CountedDistinctProjectionScenarios w
     sql(s"CREATE MATERIALIZED VIEW null_union_child REFRESH POLICY INCREMENTAL STRICT AS SELECT * FROM $view")
     sql("INSERT INTO null_union_a VALUES (3, NULL, NULL), (4, 'b', 1)")
     sql("DELETE FROM null_union_a WHERE id = 3")
-    val receipt = sql(s"REFRESH MATERIALIZED VIEW $view EXPECT QUERY HASH '$hash' IF EXISTS").head()
+    val persistent = "spark.databricks.delta.merge.deletionVectors.persistent"
+    val prior      = spark.conf.getOption(persistent)
+    spark.conf.set(persistent, "true")
+    val receipt =
+      try sql(s"REFRESH MATERIALIZED VIEW $view EXPECT QUERY HASH '$hash' IF EXISTS").head()
+      finally prior.fold(spark.conf.unset(persistent))(spark.conf.set(persistent, _))
     receipt.getAs[String]("outcome") shouldBe "incremental_executed"
     val steps = RefreshProfileCatalog.scanAll(spark).filter(_.refreshId == receipt.getAs[String]("refresh_id"))
     steps.exists(_.stepName == "counted_distinct_projection") shouldBe true
