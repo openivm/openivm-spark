@@ -4213,16 +4213,42 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       .reduceByKey((a, b) => Math.addExact(a, b))
       .filter(_._2 != 0L)
 
-  def changedImages(current: DataFrame, prior: DataFrame): DataFrame = {
+  def withChangedImages(current: DataFrame, prior: DataFrame)(use: (DataFrame, Boolean) => Unit): Unit = {
     val schema = current.schema
     val fields = schema.fieldNames.toSeq.map(DistinctPresence.quote)
     val signed = current.selectExpr(fields :+ "1L": _*).union(prior.selectExpr(fields :+ "-1L": _*))
-    val changes = netRows(signed, schema).flatMap { case (row, count) =>
-      val kind = org.apache.spark.unsafe.types.UTF8String.fromString(if (count > 0) "insert" else "delete")
-      val image: InternalRow = new JoinedRow(row, InternalRow(kind))
-      Iterator.iterate(0L)(_ + 1L).takeWhile(_ < Math.abs(count)).map(_ => image)
+    val counts = signed.queryExecution.toRdd
+      .mapPartitions { rows =>
+        val image = UnsafeProjection.create(schema)
+        rows.map { row =>
+          val weight = if (row.getLong(schema.size) > 0L) (1L, 0L) else (0L, 1L)
+          (image(row).copy(): InternalRow) -> weight
+        }
+      }
+      .reduceByKey { (a: (Long, Long), b: (Long, Long)) =>
+        (Math.addExact(a._1, b._1), Math.addExact(a._2, b._2))
+      }
+      .persist(org.apache.spark.storage.StorageLevel.MEMORY_AND_DISK)
+    try {
+      val (cancels, changed) = counts.values.aggregate((false, false))(
+        (flags, count) => (flags._1 || (count._1 > 0L && count._2 > 0L), flags._2 || count._1 != count._2),
+        (a, b) => (a._1 || b._1, a._2 || b._2)
+      )
+      val changes = counts.flatMap { case (row, (in, out)) =>
+        val count = Math.subtractExact(in, out)
+        val kind  = org.apache.spark.unsafe.types.UTF8String.fromString(if (count > 0) "insert" else "delete")
+        val image: InternalRow = new JoinedRow(row, InternalRow(kind))
+        Iterator.iterate(0L)(_ + 1L).takeWhile(_ < Math.abs(count)).map(_ => image)
+      }
+      if (changed)
+        use(
+          StreamingDatasetAccess
+            .fromInternalRows(current.sparkSession, changes, schema.add("_change_type", StringType)),
+          cancels
+        )
+    } finally {
+      counts.unpersist()
     }
-    StreamingDatasetAccess.fromInternalRows(current.sparkSession, changes, schema.add("_change_type", StringType))
   }
 
   // Key discovery needs one copy of each surviving image. Group by the source bytes
