@@ -57,10 +57,12 @@ class IncrementalStateSyncCostSpec extends IncrementalStateSyncFixtures {
           files
             .iterator()
             .asScala
-            .filter(file =>
+            .filter { file =>
+              val name = file.getFileName.toString
               java.nio.file.Files.isRegularFile(file) &&
-                !OpenIvmStateSync.isTransientRocksDbFile(file.getFileName.toString)
-            )
+              !name.endsWith(".crc") && name != "LOCK" && name != "LOG" &&
+              !name.startsWith("LOG.old.") && !name.startsWith("OPTIONS-") && !name.endsWith(".dbtmp")
+            }
             .map { file =>
               val attrs = java.nio.file.Files.readAttributes(
                 file,
