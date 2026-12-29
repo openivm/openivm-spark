@@ -8,7 +8,8 @@ import org.openivm.spark.common.{
   MvCatalog,
   MvMetadata,
   OpenIvmInputRebaselineRequiredException,
-  RefreshPolicy
+  RefreshPolicy,
+  RetainedDeltaRows
 }
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
@@ -234,11 +235,16 @@ class SkippingInputResumeSpec extends IvmParitySpecBase("skipping-input-resume")
         causes(intercept[Exception] { declare(); guarded() }) should contain(stopped)
       }
     }
-    declare(); guarded()
-    assertMvCorrect(view, sqlBody)
-    val point = entry(view)
+    val written = mvDataVersion(view)
+    val intent  = json.readTree(RetainedDeltaRows.pending(spark, view).get)
+    val point   = json.readTree(intent.get("cut").asText()).get("sources").get(0)
     point.path("resumed").path("accepted_rows").asText() shouldBe "fresh_snapshot"
-    point.path("baseline_version").asLong() shouldBe point.path("version").asLong()
+    point.get("baseline_version").asLong() shouldBe point.get("version").asLong()
+    declare(); guarded()
+    mvDataVersion(view) shouldBe written
+    RetainedDeltaRows.pending(spark, view) shouldBe None
+    entry(view).get("baseline_version") shouldBe point.get("baseline_version")
+    assertMvCorrect(view, sqlBody)
     val after = MvCatalog.lookup(spark, TableIdentifier(view)).get
     after.refreshPolicy shouldBe RefreshPolicy.IncrementalStrict
     after.properties(MvMetadata.TargetDeltaTableIdKey) shouldBe id
