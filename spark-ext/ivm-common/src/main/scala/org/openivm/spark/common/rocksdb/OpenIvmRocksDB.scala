@@ -820,9 +820,7 @@ final class OpenIvmRocksDB(
       .setDisableWAL(!conf.walEnabled)
     var failed = true
     try {
-      memory.executeNativeWrite(normalizedDbPath) {
-        localDb.write(writeOptions, batch)
-      }
+      localDb.write(writeOptions, batch)
       dirtySinceFlush = true
       dirtyColumnFamilies = dirtyColumnFamilies ++ stats.activeColumnFamilies
       failed = false
@@ -1596,7 +1594,7 @@ final class OpenIvmRocksDB(
 
   def withBatch[A](f: WriteBatch => A): Long = withNativeHandle("with_batch") {
     resolveUnconfirmedManifest()
-    val batch = new WriteBatch(16 * 1024 * 1024)
+    val batch = new WriteBatch()
     val stats = new BatchStats
     activeBatchStats.set(stats)
     try {

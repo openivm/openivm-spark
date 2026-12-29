@@ -85,7 +85,7 @@ class OpenIvmRocksDBHandleCacheSpec extends AnyFunSpec with Matchers {
         }
         db
       }
-      memory.openStoreCount should be <= 4
+      memory.openStoreCount should be <= 3
       hot.foreach(db => rows(db) shouldBe Vector("key" -> "hot"))
       reopened.get() shouldBe 0
       rows(cold.head) shouldBe Vector("key" -> "cold")

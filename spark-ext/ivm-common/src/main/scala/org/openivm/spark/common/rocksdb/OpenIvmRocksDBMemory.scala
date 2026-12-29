@@ -1,7 +1,6 @@
 package org.openivm.spark.common.rocksdb
 
 import java.io.IOException
-import java.util.concurrent.{CompletableFuture, CompletionException, Executors}
 
 import scala.collection.mutable
 
@@ -30,7 +29,7 @@ import org.slf4j.LoggerFactory
   * Concurrent writes can transiently exceed the target; the cache admits a block past its
   * capacity rather than fail a read. This is not a bound on total process RSS or allocations outside the cache.
   * A separate native-handle limit bounds persistent per-store metadata. Admission closes the least recently
-  * used idle handle, preferring a small probationary pool of one-use stores over repeatedly used stores.
+  * used idle handle. Before opening a one-use store it evicts other idle one-use handles, preserving reused stores.
   * Active operations, iterators, and state-publication barriers prevent eviction.
   *
   * Whole-key bloom filters let a point read skip each file that cannot hold its key, as the reads of a retained chain's
@@ -48,29 +47,8 @@ private[common] final class OpenIvmRocksDBMemory(val capacity: Long, nativeStore
     if (nativeStoreLimit > 0) nativeStoreLimit
     else math.max(32L, math.min(Int.MaxValue.toLong, capacity >> 20)).toInt
 
-  private val probationLimit = math.max(1, math.min(32, maxOpenStores / 4))
+  private val probationLimit = 1
   private val nativeStores   = mutable.LinkedHashSet.empty[OpenIvmRocksDB]
-  private val nativeWriters = Vector.tabulate(2) { index =>
-    Executors.newSingleThreadExecutor((task: Runnable) => {
-      val thread = new Thread(null, task, s"openivm-rocksdb-write-$index", 0L, false)
-      thread.setDaemon(true)
-      thread.setContextClassLoader(classOf[OpenIvmRocksDBMemory].getClassLoader)
-      thread
-    })
-  }
-
-  private[rocksdb] def executeNativeWrite(path: String)(body: => Unit): Unit = {
-    val writer = nativeWriters(Math.floorMod(path.hashCode, nativeWriters.size))
-    val pending = CompletableFuture.runAsync(
-      new Runnable {
-        override def run(): Unit = body
-      },
-      writer
-    )
-    // JNI must finish before an interrupted caller can close its batch or release the store lock.
-    try pending.join()
-    catch { case failure: CompletionException => throw failure.getCause }
-  }
 
   private def admit(store: OpenIvmRocksDB): Boolean = synchronized {
     if (nativeStores.contains(store)) true
@@ -151,7 +129,6 @@ private[common] final class OpenIvmRocksDBMemory(val capacity: Long, nativeStore
 
   /** Frees the cache, the manager and the filter. Only once no store this memory opened is still open. */
   override def close(): Unit = {
-    nativeWriters.foreach(_.shutdown())
     filter.close()
     writeBuffers.close()
     cache.close()
