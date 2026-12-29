@@ -804,8 +804,11 @@ private[spark] object Incrementalization {
         }
 
   /** Why no plan maintains a query over inputs read with change-feed options (`WITH ('changeFeedMode' = ...)`). */
+  private[commands] def hasUnpartitionedWindow(analyzed: LogicalPlan): Boolean =
+    analyzed.collectWithSubqueries { case w: Window if w.partitionSpec.isEmpty => w }.nonEmpty
+
   def noInputPlan(analyzed: LogicalPlan, sources: Seq[String]): Finding = {
-    val global = analyzed.collectWithSubqueries { case w: Window if w.partitionSpec.isEmpty => w }.nonEmpty
+    val global = hasUnpartitionedWindow(analyzed)
     val unsupported =
       if (global)
         "Operators that need every current row of the input, such as this query's window over all rows, " +

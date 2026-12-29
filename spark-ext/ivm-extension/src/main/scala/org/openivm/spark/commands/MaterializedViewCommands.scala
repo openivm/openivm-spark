@@ -5602,6 +5602,14 @@ case class CreateMaterializedViewCommand(
     )
     lazy val createCompileRequest   = originalCreateCompileRequest.copy(viewSql = expressionBridge.nativeSql)
     var authoritativeClassification = Option.empty[EffectiveClassification]
+    if (
+      sourceRules.nonEmpty &&
+      refreshPolicy == RefreshPolicy.IncrementalStrict &&
+      Incrementalization.hasUnpartitionedWindow(analyzed)
+    ) {
+      val finding = Incrementalization.noInputPlan(analyzed, qualNames)
+      throw Incrementalization.refusal(sqlIdent(name), refreshPolicy, finding.code, Seq(finding))
+    }
     val clocked =
       if (sourceRules.nonEmpty)
         Some(
@@ -15359,9 +15367,15 @@ case class RefreshMaterializedViewCommand(
             val skipSignal = projectedUnionUnchanged match {
               case Some(true)  => Some("projected_union_net_zero")
               case Some(false) => None
-              case None =>
-                // The presence probe is already a reader of the netted feed; share that copy with execution.
-                stageNetImages()
+              case None        =>
+                // Direct partition replacement reuses the feed; selective repairs consume their own inputs.
+                if (
+                  unstagedImages.nonEmpty && strictWindow && !strictGroup && !strictLookup &&
+                  meta.sourceTables.size == 1 && !meta.queryHasJoin && windowPartitionColumns(originalAnalyzed).exists(
+                    _.nonEmpty
+                  )
+                )
+                  stageNetImages()
                 val hasRows = profile.timeStep("metadata_pre_sql", "phase=source_delta_presence") { anyDeltaRows }
                 if (hasRows) None else Some("limit1_empty")
             }
@@ -21025,12 +21039,16 @@ case class RefreshMaterializedViewCommand(
     * which only that partition's input rows decide.
     */
   private def windowPartitionColumns(spark: SparkSession, meta: MvMetadata): Option[Map[String, Expression]] = Try {
-    import org.apache.spark.sql.catalyst.plans.logical.{LeafNode, ResolvedHint, UnaryNode, Window}
     val sql =
       if (meta.usesBackingDataTable)
         meta.properties.getOrElse(SparkExpressionPrepass.RestoredInitialLoadProperty, return None)
       else meta.querySql
-    val root    = InlineCTE(alwaysInline = true)(spark.sql(sql).queryExecution.analyzed)
+    windowPartitionColumns(spark.sql(sql).queryExecution.analyzed)
+  }.toOption.flatten
+
+  private def windowPartitionColumns(plan: LogicalPlan): Option[Map[String, Expression]] = {
+    import org.apache.spark.sql.catalyst.plans.logical.{LeafNode, ResolvedHint, UnaryNode, Window}
+    val root    = InlineCTE(alwaysInline = true)(plan)
     val windows = root.collect { case w: Window => w }
     val unshaped = root.exists {
       case _: Project | _: Filter | _: Window | _: SubqueryAlias | _: View | _: ResolvedHint | _: LeafNode => false
@@ -21060,7 +21078,7 @@ case class RefreshMaterializedViewCommand(
         output.name.toLowerCase(java.util.Locale.ROOT) -> windowKeyByName(partition)
       }
     }.toMap)
-  }.toOption.flatten
+  }
 
   private def buildWindowSinglePassPlanFromMaterializedKeys(
       spark: SparkSession,
