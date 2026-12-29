@@ -1520,17 +1520,13 @@ re-cut, by this statement or by a rebuild under `AUTO`, refuses with
 `RETAINED_FLOOR_CLOCK_REGRESSION` before anything advances when its clock is
 less than a day past a floor below which an input keeps no rows: a copy's
 floor, as its capture froze it or a refresh raised it, or the floor its
-compensation dropped rows under. Only this statement goes past what no re-cut
-keeps exactly. Nothing can tell which rows a
-skipped commit whose files are gone removed or wrote, so the input accepts that
-commit's change as the snapshot holds it. A compensation that was changed is
-dropped, and a copy whose later appends are gone keeps every row it accepted
-and gains every snapshot row it lacks. The re-cut entry's
-`resumed` records the version the input resumed from, how it kept its rows
-(`accepted_rows`: `compensated_snapshot`, `migrated_copy`,
-`compensation_dropped`, `merged_copy` or `snapshot`), its `accepted_commits`,
-and its `unread_skipped_commits` with their versions. `REFRESH ... FULL`, by
-contrast, reads every input at its current snapshot as `CREATE` does. A view
+compensation dropped rows under. If skipped files are gone, RESUME can use a readable copy
+of accepted rows, retaining its multiplicities and adding snapshot rows it lacks.
+Without a readable basis for recovering accepted rows, RESUME refuses; it does
+not silently accept skipped changes or discard damaged compensation. Its
+`resumed` evidence names the recovered basis (`compensated_snapshot`,
+`migrated_copy` or `merged_copy`) and reports unread skipped versions where
+known. A view
 whose inputs cannot be re-cut, such as a managed input or one that needs a
 winner proof, refuses and names `DROP` and `CREATE`.
 
