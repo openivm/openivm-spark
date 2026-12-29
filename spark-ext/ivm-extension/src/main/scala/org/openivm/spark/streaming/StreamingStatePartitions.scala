@@ -1,8 +1,10 @@
 package org.openivm.spark.streaming
 
 import org.apache.hadoop.fs.{FileSystem, Path}
-import org.apache.spark.sql.{DataFrame, SparkSession}
-import org.apache.spark.sql.openivm.{SparkSessionAccess, StreamingDatasetAccess}
+import org.apache.spark.sql.SparkSession
+import org.apache.spark.sql.openivm.StreamingDatasetAccess
+import org.apache.spark.sql.streaming.{StreamingQuery, StreamingQueryListener}
+import org.apache.spark.sql.streaming.StreamingQueryListener._
 import org.openivm.spark.common.FeatureGate
 
 import scala.util.Try
@@ -14,24 +16,49 @@ private[streaming] object StreamingStatePartitions {
   private val MinimumDefaultPartitions  = 4
   private val MaximumDefaultPartitions  = 16
 
-  def withPinnedForNewCheckpoint[T](
-      spark: SparkSession,
-      frame: DataFrame,
-      checkpointLocation: String
-  )(body: (SparkSession, DataFrame) => T): T = {
+  def start(spark: SparkSession, name: String, checkpointLocation: String)(
+      launch: => StreamingQuery
+  ): StreamingQuery = {
     val root = new Path(checkpointLocation)
     val fs   = root.getFileSystem(spark.sessionState.newHadoopConf())
-    if (hasStarted(fs, root)) body(spark, frame)
-    else
-      configuredPartitions(spark) match {
-        case None => body(spark, frame)
-        case Some(partitions) =>
-          SparkSessionAccess.withIsolatedSession(spark) { querySpark =>
-            querySpark.conf.set(partitionSettingKey(spark), partitions.toString)
-            val queryFrame = StreamingDatasetAccess.ofRows(querySpark, frame.queryExecution.logical)
-            body(querySpark, queryFrame)
+    val pin  = if (hasStarted(fs, root)) None else configuredPartitions(spark)
+    pin.fold(launch) { partitions =>
+      // Spark registers the query before posting Started synchronously on the stream thread.
+      // It initializes offset metadata from its private execution session only after Started returns.
+      final class PartitionListener extends StreamingQueryListener {
+        @volatile var applied: Option[(java.util.UUID, Try[Unit])] = None
+
+        override def onQueryStarted(event: QueryStartedEvent): Unit =
+          if (event.name == name) {
+            val result = Try {
+              val execution = Option(spark.streams.get(event.id))
+                .filter(_.runId == event.runId)
+                .flatMap(StreamingDatasetAccess.streamSession)
+                .filterNot(_ eq spark)
+                .getOrElse(throw new IllegalStateException(s"No execution session for streaming run ${event.runId}"))
+              execution.conf.set(partitionSettingKey(spark), partitions.toString)
+            }
+            applied = Some(event.runId -> result)
           }
+
+        override def onQueryProgress(event: QueryProgressEvent): Unit     = ()
+        override def onQueryTerminated(event: QueryTerminatedEvent): Unit = ()
       }
+      val settings = new PartitionListener
+      spark.streams.addListener(settings)
+      try {
+        val query = launch
+        settings.applied.collect { case (run, result) if run == query.runId => result } match {
+          case Some(scala.util.Success(_)) => query
+          case failure =>
+            query.stop()
+            throw new IllegalStateException(
+              s"Cannot pin state partitions for streaming run ${query.runId}",
+              failure.flatMap(_.failed.toOption).orNull
+            )
+        }
+      } finally spark.streams.removeListener(settings)
+    }
   }
 
   private def configuredPartitions(spark: SparkSession): Option[Int] =
