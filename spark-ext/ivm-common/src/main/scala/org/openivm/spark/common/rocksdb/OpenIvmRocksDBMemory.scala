@@ -54,12 +54,13 @@ private[common] final class OpenIvmRocksDBMemory(val capacity: Long) extends Aut
     ()
   }
 
+  // WBM reservations are pinned cache entries; pinned reads can conservatively trigger a drain too.
   private[rocksdb] def flushIdle(): Unit =
-    if (writeBuffers.memoryUsage() > capacity - capacity / 4L && flushing.compareAndSet(false, true))
+    if (cache.getPinnedUsage > capacity - capacity / 4L && flushing.compareAndSet(false, true))
       try {
         val stores = synchronized { nativeStores.toVector }
         stores.iterator
-          .takeWhile(_ => writeBuffers.memoryUsage() > capacity - capacity / 4L)
+          .takeWhile(_ => cache.getPinnedUsage > capacity - capacity / 4L)
           .foreach(_.tryFlushIdleMemtables())
       } finally flushing.set(false)
 
