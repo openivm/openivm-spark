@@ -208,7 +208,7 @@ class SkippingInputResumeSpec extends IvmParitySpecBase("skipping-input-resume")
     val feed    = new Feed("sir_fresh")
     val view    = "sir_fresh_mv"
     val sqlBody = s"SELECT k, v FROM ${feed.input}"
-    val hash = "0123456789abcdef0123456789abcdef"
+    val hash    = "0123456789abcdef0123456789abcdef"
     def declare(): Unit = {
       sql(
         s"CREATE MATERIALIZED VIEW IF NOT EXISTS $view TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}'='$hash') " +

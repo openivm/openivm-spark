@@ -1534,11 +1534,13 @@ A session can opt in to discarding accepted history by setting
 `spark.openivm.deltaInputs.freshSnapshotOnExpiredSkip.enabled=true` before
 `REFRESH` (default `false`). This applies only to one unmanaged snapshot-backed
 skipping input when its unchanged Delta table has missing files from a known
-skipped commit. The current snapshot becomes the new baseline, like a fresh
+skipped commit, or the earliest remaining transaction log is newer than the
+first unread commit. For an expired log range the cut records the earliest
+readable commit instead of inventing a count of skipped changes. The current snapshot becomes the new baseline, like a fresh
 CREATE: rows purged since the old baseline can disappear and ignored updates
 can become visible. The table identity, registration and refresh policy do not
 change. The cut records `resumed.accepted_rows=fresh_snapshot`; subsequent
-refreshes skip change commits again. A missing commit log, changed compensation,
+refreshes skip change commits again. Changed compensation,
 unsupported plan or unproven target is not permission to perform this reset.
 
 When every use of a skipping input keeps only rows at or above a bound that

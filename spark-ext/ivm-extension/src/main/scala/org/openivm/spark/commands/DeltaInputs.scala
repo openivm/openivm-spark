@@ -100,7 +100,7 @@ private[commands] object DeltaInputs extends Logging {
       else "the baseline log history was cleaned"
     s"Input '$source' uses skipChangeCommits=true and $history. The explicit recovery is " +
       s"${OpenIvmInputRebaselineRequiredException.remedy(view)}; it preserves accepted rows when they can be " +
-      s"reconstructed and otherwise refuses. For one snapshot-backed skipping input with missing skipped files, " +
+      s"reconstructed and otherwise refuses. For one snapshot-backed skipping input with missing skipped files or expired unread commits, " +
       s"SET ${FeatureGate.FreshSnapshotOnExpiredSkipKey}=true before REFRESH to discard prior accepted history " +
       "and start a new baseline from the current snapshot."
   }
@@ -2239,6 +2239,8 @@ private[commands] object DeltaInputs extends Logging {
     }
   }
 
+  private final case class FreshBaseline(missingSkipped: Vector[Long], earliestCommit: Option[Long])
+
   private def rebuildFromCurrentSnapshots(
       spark: SparkSession,
       meta: MvMetadata,
@@ -2255,7 +2257,7 @@ private[commands] object DeltaInputs extends Logging {
       provenExact: Boolean,
       superseded: Option[String] = None,
       resume: Boolean = false,
-      expired: Vector[Long] = Vector.empty
+      fresh: Option[FreshBaseline] = None
   ): Either[String, Cut] = {
     val view = MvCommandHelper.metaName(meta.name)
     requireHistory(view, meta.properties(Property))
@@ -2313,13 +2315,18 @@ private[commands] object DeltaInputs extends Logging {
               val rule = rules(source.name)
               try {
                 if (rule.policy.skip) published(source.name).requireCovered(view, clock)
-                if (expired.nonEmpty) {
+                if (fresh.nonEmpty) {
                   val old = published(source.name)
                   old.compensation.foreach(SkippedCompensation.verify(spark, _, view))
                   val evidence = json.createObjectNode().put("from_version", old.source.version)
-                  evidence.put("accepted_rows", "fresh_snapshot").put("unread_skipped_commits", expired.size)
-                  val versions = evidence.putArray("unread_skipped_versions")
-                  expired.take(100).foreach(v => versions.add(v))
+                  evidence.put("accepted_rows", "fresh_snapshot")
+                  fresh.get.earliestCommit match {
+                    case Some(first) => evidence.put("first_readable_commit", first)
+                    case None =>
+                      evidence.put("unread_skipped_commits", fresh.get.missingSkipped.size)
+                      val versions = evidence.putArray("unread_skipped_versions")
+                      fresh.get.missingSkipped.take(100).foreach(v => versions.add(v))
+                  }
                   Right(Recut(Point(source, rule, source.version, None, snapshot = true), Some(evidence)))
                 } else if (!rule.policy.skip) Right(Recut(Point(source, rule, source.version, None), None))
                 else
@@ -2362,7 +2369,7 @@ private[commands] object DeltaInputs extends Logging {
                 val fed   = !program.plan.isInstanceOf[ClockWindow.Recompute]
                 points.foreach { cut =>
                   val node = cut.point.entry(view, cut.point.source.version, None, fed = fed)
-                  cut.kept.filter(_ => resume || expired.nonEmpty).foreach(node.set[JsonNode]("resumed", _))
+                  cut.kept.filter(_ => resume || fresh.nonEmpty).foreach(node.set[JsonNode]("resumed", _))
                   array.add(node)
                 }
                 if (points.exists(_.point.snapshot)) {
@@ -2381,7 +2388,7 @@ private[commands] object DeltaInputs extends Logging {
                   originalTables = Set.empty,
                   reconcileOwners = false,
                   recoveryReason =
-                    Some(if (resume || expired.nonEmpty) DeltaInputRefresh.Resumed else "delta_input_history_rebuilt"),
+                    Some(if (resume || fresh.nonEmpty) DeltaInputRefresh.Resumed else "delta_input_history_rebuilt"),
                   preserveTarget = preserveTarget
                 )
                 if (unsupported.nonEmpty && !preserveTarget) Left(unsupported.get) else Right(cut)
@@ -2450,20 +2457,27 @@ private[commands] object DeltaInputs extends Logging {
       if SnapshotSources(entry.path("accepted_source").asText()) && entry.path("skip_change_commits").asBoolean() &&
         !entry.has("retained_floor") && !entry.path("managed").asBoolean()
       start = entry.path("version").asLong(-1L) if start >= 0L && start < source.version
-      plan = DeltaSourceChanges.plan(
-        captured.verifiedLog(spark, source),
-        source.tableId,
-        start,
-        source.version,
-        entry.path("change_feed_mode").asText(),
-        skip = true,
-        managed = false,
-        readColumns = recordedReads(meta, query).get(source.name),
-        verify = false,
-        allowMissingSkipBaseline = true
-      )
-      if plan.overwrites.isEmpty
-      expired = plan.missingSkippedFiles if expired.nonEmpty
+      log   = captured.verifiedLog(spark, source)
+      first = log.getChanges(0L, failOnDataLoss = false).map(_._1).take(1).toList.headOption
+      reason <- first.filter(_ > start + 1L).map(v => FreshBaseline(Vector.empty, Some(v))).orElse {
+        val plan = DeltaSourceChanges.plan(
+          log,
+          source.tableId,
+          start,
+          source.version,
+          entry.path("change_feed_mode").asText(),
+          skip = true,
+          managed = false,
+          readColumns = recordedReads(meta, query).get(source.name),
+          verify = false,
+          allowMissingSkipBaseline = true
+        )
+        Option(plan)
+          .filter(_.overwrites.isEmpty)
+          .map(_.missingSkippedFiles)
+          .filter(_.nonEmpty)
+          .map(versions => FreshBaseline(versions, None))
+      }
       cut <- rebuildFromCurrentSnapshots(
         spark,
         meta,
@@ -2478,7 +2492,7 @@ private[commands] object DeltaInputs extends Logging {
         winner,
         checkWinner,
         provenExact,
-        expired = expired
+        fresh = Some(reason)
       ).toOption
     } yield cut
   }
