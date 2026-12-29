@@ -1369,8 +1369,8 @@ those inputs:
 - Aggregates over one key that the view's rows don't hold, such as `MAX_BY`
   or `MIN_BY` of each key, alone or joined on that key with `LEFT JOIN` or
   `JOIN`, like the latest attributes of each machine from separately filtered
-  rows, when `spark.openivm.refresh.appendState.summaries.enabled` is `true`.
-  It is `false` by default. Each aggregate takes the aggregates above, `MAX_BY`
+  rows. This is on by default; set `spark.openivm.refresh.appendState.summaries.enabled`
+  to `false` to opt out. Each aggregate takes the aggregates above, `MAX_BY`
   or `MIN_BY` over projections and filters of one input, and is kept as state
   next to the view, as [clock windows](#clock-windows-clock_window_recompute)
   keep the whole reads they aggregate (`maintained_reads` in refresh evidence).
@@ -1405,7 +1405,7 @@ means the comparison cannot be rebuilt from stored columns. For example,
 `struct(*)` may compare an input column omitted from the winner's output.
 Dropping that field can reverse a tie, so the refresh retains the original
 ordering and reads accepted history instead. `summaries_disabled` means a
-per-key aggregate or join needs the summary setting above. Set
+per-key aggregate or join qualifies for summaries but the setting above is off. Set
 `spark.openivm.refresh.appendState.enabled` to `false` to keep it for every
 view.
 

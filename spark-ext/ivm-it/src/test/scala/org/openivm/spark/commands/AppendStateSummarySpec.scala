@@ -14,11 +14,10 @@ import java.util.concurrent.atomic.AtomicLong
 class AppendStateSummarySpec extends IvmParitySpecBase("append-state-summary") with CdfMode {
   override protected def sparkMaster: String = "local[2]"
   override protected def extraSparkConf: Map[String, String] = Map(
-    FeatureGate.ProfileRefreshKey              -> "true",
-    FeatureGate.StateSyncAsyncEnabledKey       -> "false",
-    FeatureGate.DeltaAutoCompactKey            -> "false",
-    FeatureGate.AppendStateSummariesEnabledKey -> "true",
-    "spark.sql.session.timeZone"               -> "UTC"
+    FeatureGate.ProfileRefreshKey        -> "true",
+    FeatureGate.StateSyncAsyncEnabledKey -> "false",
+    FeatureGate.DeltaAutoCompactKey      -> "false",
+    "spark.sql.session.timeZone"         -> "UTC"
   )
 
   private val json    = new ObjectMapper()
@@ -133,12 +132,15 @@ class AppendStateSummarySpec extends IvmParitySpecBase("append-state-summary") w
     assertMvCorrect("apss_current", current("apss_ledger"))
   }
 
-  it("reads only appended reports and summaries with a non-null nested winner field") {
+  it("builds nested winner summaries by default and bounds subsequent refresh reads") {
     sql(s"CREATE TABLE apss_history $machines USING DELTA")
     report(Seq("apss_history"), 0L, 6000L, 20, "id", "id % 11")
     create("apss_latest", current(s"apss_history $options", tagged = true))
     report(Seq("apss_history"), 6000L, 6040L, 25, "id", "id % 13")
-    appendState(refresh("apss_latest")) shouldBe "summarized"
+    val cold = refresh("apss_latest")
+    appendState(cold) shouldBe "summarized"
+    summaries(cold) shouldBe Seq.fill(3)("rebuilt:no_state")
+    assertMvCorrect("apss_latest", current("apss_history", tagged = true))
     for (from <- Seq(6040L, 6080L)) {
       report(Seq("apss_history"), from, from + 40L, 25, "id", "id % 13")
       var evidence: JsonNode = null
