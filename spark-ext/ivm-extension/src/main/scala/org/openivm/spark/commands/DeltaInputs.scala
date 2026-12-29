@@ -1953,15 +1953,32 @@ private[commands] object DeltaInputs extends Logging {
       if (reasons.hasNext) Some(reasons.next()) else None
     }.toOption.flatten
 
-  /** Implicit re-cuts require an unchanged accepted-input cut and a provably append-only history. */
+  /** Implicit re-cuts need an unchanged accepted-input cut and either its retained copy or a provably append-only gap. */
   def canImplicitlyRebaseline(spark: SparkSession, meta: MvMetadata): Boolean = {
+    val view    = MvCommandHelper.metaName(meta.name)
     val entries = readCut(meta.properties(Property)).path("sources").elements().asScala.toVector
     val skipped = entries.filter(_.path("skip_change_commits").asBoolean(false))
     skipped.isEmpty || skipped.forall { entry =>
       val start      = entry.path("version").asLong(-1L)
       val targetOnly = entry.path("resumed").path("accepted_rows").asText() == "target_state"
       val hadSkips   = entry.path("skipped_commits").asLong(0L) > 0L
-      if (start < 0L || targetOnly || hadSkips) false
+      val retained = Try {
+        if (
+          !entry.path("history_id").isTextual || !entry.path("history_version").isIntegralNumber ||
+          !entry.path("history_sha256").isTextual
+        ) false
+        else {
+          val head = RetainedDeltaRows.Head(
+            entry.get("history_id").asText(),
+            entry.get("history_version").asLong(),
+            entry.get("history_sha256").asText()
+          )
+          RetainedDeltaRows.recordedIdentity(spark, view, head).nonEmpty
+        }
+      }.getOrElse(false)
+      if (start < 0L || targetOnly) false
+      else if (retained) true
+      else if (hadSkips) false
       else
         Try {
           val log = DeltaLog.forTable(spark, new Path(entry.path("path").asText()))
