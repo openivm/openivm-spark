@@ -169,12 +169,13 @@ class StreamingTableRuntimeSpec extends AnyFunSpec with StreamingTableTestFixtur
       spark.catalog.tableExists(view) shouldBe true
     }
 
-    it("keeps one same-target writer while independent targets can start concurrently") {
+    it("keeps concurrent targets visible and independently controllable through caller streams") {
       implicit val executionContext: ExecutionContext = ExecutionContext.global
       val sourceA                                     = "strt_concurrent_source_a"
       val sourceB                                     = "strt_concurrent_source_b"
       val targetA                                     = "strt_concurrent_target_a"
       val targetB                                     = "strt_concurrent_target_b"
+      val callerShufflePartitions                     = spark.conf.get("spark.sql.shuffle.partitions")
       createSource(sourceA)
       createSource(sourceB)
       val queryA = readStream(sourceA)
@@ -198,7 +199,44 @@ class StreamingTableRuntimeSpec extends AnyFunSpec with StreamingTableTestFixtur
       statuses.take(2).map(_.queryId).distinct.size shouldBe 1
       statuses.last.queryId should not be empty
       StreamingTableRegistry.activeQueries(spark).map(_.name).count(_.startsWith("openivm_streaming_")) should be >= 2
-      statuses.flatMap(_.queryId).foreach(id => StreamingTableRegistry.queryById(spark, id).foreach(_.stop()))
+
+      val queryAId = statuses.head.queryId.get
+      val queryBId = statuses.last.queryId.get
+      queryAId shouldBe statuses(1).queryId.get
+      queryAId should not be queryBId
+      val nativeA = spark.streams.get(queryAId)
+      val nativeB = spark.streams.get(queryBId)
+      nativeA should not be null
+      nativeB should not be null
+      nativeA.id.toString shouldBe queryAId
+      nativeA.runId.toString shouldBe statuses.head.runId.get
+      nativeB.id.toString shouldBe queryBId
+      nativeB.runId.toString shouldBe statuses.last.runId.get
+      val initiallyActiveIds = spark.streams.active.map(_.id.toString).toSet
+      initiallyActiveIds should contain(queryAId)
+      initiallyActiveIds should contain(queryBId)
+      spark.conf.get("spark.sql.shuffle.partitions") shouldBe callerShufflePartitions
+
+      try {
+        nativeA.stop()
+        nativeA.awaitTermination(30000L) shouldBe true
+        spark.streams.get(queryAId) shouldBe null
+        nativeB.isActive shouldBe true
+        spark.streams.get(queryBId) should be theSameInstanceAs nativeB
+        val remainingActiveIds = spark.streams.active.map(_.id.toString).toSet
+        remainingActiveIds should contain(queryBId)
+        remainingActiveIds.contains(queryAId) shouldBe false
+        spark.conf.get("spark.sql.shuffle.partitions") shouldBe callerShufflePartitions
+
+        nativeB.stop()
+        nativeB.awaitTermination(30000L) shouldBe true
+        spark.streams.get(queryBId) shouldBe null
+        spark.conf.get("spark.sql.shuffle.partitions") shouldBe callerShufflePartitions
+      } finally
+        Seq(nativeA, nativeB).filter(_.isActive).foreach { native =>
+          native.stop()
+          native.awaitTermination(30000L)
+        }
     }
 
     it("admits healthy concurrent creates after pre-lock analysis outlives the stop budget") {
