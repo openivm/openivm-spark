@@ -1,6 +1,6 @@
 package org.openivm.spark.commands
 
-import org.apache.spark.sql.SparkSession
+import org.apache.spark.sql.{DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.expressions.{
   Alias,
   Attribute,
@@ -15,7 +15,8 @@ import org.apache.spark.sql.catalyst.plans.logical.{Filter, LogicalPlan, Project
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.types.DateType
-import org.openivm.spark.common.{DeltaCommitClassifier, RefreshTypeCode}
+import org.openivm.spark.common.{DeltaCommitClassifier, MvMetadata, RefreshTypeCode}
+import org.openivm.spark.analyzer.WindowChangeFiles
 
 import java.time.Instant
 import scala.util.Try
@@ -134,15 +135,33 @@ private[commands] object CalendarRanking extends PredicateHelper {
       // of its key. Keep both images until after extracting the key set.
       val affected = changes.flatten.reduce(_ union _).drop(DistinctPresence.SignColumn).distinct()
       val current  = input.pinned.bind(input.spark, frozen, (_, _) => (), pinSmallInputs = true)
-      def scoped(keys: org.apache.spark.sql.DataFrame) =
+      def scoped(keys: DataFrame) =
         WindowActiveKeys.scopedPlan(current, keys.queryExecution.analyzed, names)
       scoped(affected).map { _ =>
         Update(
           reason,
           () =>
-            input.replaceKeys(affected, _ => StreamingDatasetAccess.ofRows(input.spark, current)) { staged =>
-              StreamingDatasetAccess.ofRows(input.spark, scoped(staged).get)
-            }
+            if (!input.netCalendarFeed)
+              input.replaceKeys(affected, _ => StreamingDatasetAccess.ofRows(input.spark, current)) { staged =>
+                StreamingDatasetAccess.ofRows(input.spark, scoped(staged).get)
+              }
+            else
+              WindowRankOne.withStagedChanges(affected) { keys =>
+                val prior =
+                  UnionRepairKeys.restrict(StatementClockProjection.previousRows(input.spark, input.meta), keys)
+                WindowRankOne.withStagedChanges(StreamingDatasetAccess.ofRows(input.spark, scoped(keys).get)) { fresh =>
+                  WindowRankOne.withStagedChanges(WindowPartitionKeys.changedImages(fresh, prior)) { images =>
+                    if (!images.isEmpty)
+                      WindowChangeFiles.withImages(
+                        input.meta.properties(MvMetadata.TargetDeltaTableIdKey),
+                        input.meta.lastVersion,
+                        images
+                      ) {
+                        WindowActiveKeys.replaceKeys(input.target, keys, fresh)
+                      }
+                  }
+                }
+              }
         )
       }
     }

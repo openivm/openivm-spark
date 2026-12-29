@@ -103,7 +103,8 @@ private[commands] object ClockedCdf {
       regional: Boolean = true,
       // Whether the view's table holds rows its CREATE loaded or a refresh of this build wrote, so that each stored
       // row outside such a region is already the definition's (#597).
-      rowsProven: Boolean = false
+      rowsProven: Boolean = false,
+      netCalendarFeed: Boolean = false
   ) {
     lazy val before: CdfCreateSnapshots.Captured = pinned.before(batches)
 

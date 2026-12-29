@@ -1515,7 +1515,9 @@ private[commands] object DeltaInputRefresh {
           agedPrior = Option(staging).filter(_.sources.nonEmpty),
           policies = cut.policies,
           // A recovered or replaced cut reads its inputs anew, so only a whole recompute proves its rows.
-          regional = cut.recoveryReason.isEmpty && cut.replaced.isEmpty
+          regional = cut.recoveryReason.isEmpty && cut.replaced.isEmpty,
+          netCalendarFeed =
+            org.apache.spark.sql.delta.commands.cdc.CDCReader.isCDCEnabledOnTable(snapshot.metadata, spark)
         )
         try
           program

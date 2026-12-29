@@ -4155,6 +4155,18 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       .reduceByKey((a, b) => Math.addExact(a, b))
       .filter(_._2 != 0L)
 
+  def changedImages(current: DataFrame, prior: DataFrame): DataFrame = {
+    val schema = current.schema
+    val fields = schema.fieldNames.toSeq.map(DistinctPresence.quote)
+    val signed = current.selectExpr(fields :+ "1L": _*).union(prior.selectExpr(fields :+ "-1L": _*))
+    val changes = netRows(signed, schema).flatMap { case (row, count) =>
+      val kind = org.apache.spark.unsafe.types.UTF8String.fromString(if (count > 0) "insert" else "delete")
+      val image: InternalRow = new JoinedRow(row, InternalRow(kind))
+      Iterator.iterate(0L)(_ + 1L).takeWhile(_ < Math.abs(count)).map(_ => image)
+    }
+    StreamingDatasetAccess.fromInternalRows(current.sparkSession, changes, schema.add("_change_type", StringType))
+  }
+
   // Key discovery needs one copy of each surviving image. Group by the source bytes
   // (including floating-point bits), before Catalyst can push a partial filter or
   // projection onto values that existed only between the two cuts.

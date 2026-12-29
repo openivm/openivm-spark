@@ -25,6 +25,9 @@ private[spark] object DeltaTargetFence {
             s"found ${txn.snapshot.metadata.id}@${txn.snapshot.version}"
         )
       val fenced = new OptimisticTransaction(txn.deltaLog, txn.catalogTable, txn.snapshot) {
+        override protected def prepareCommit(actions: Seq[Action], op: DeltaOperations.Operation): Seq[Action] =
+          super.prepareCommit(WindowChangeFiles.forCommit(this, actions), op)
+
         // WriteSerializable ignores blind appends. This changes only this transaction, not table metadata.
         override protected def getIsolationLevelToUse(
             preparedActions: Seq[Action],
