@@ -6,6 +6,7 @@ import org.openivm.spark.common.{
   DeltaSourcePolicy,
   FeatureGate,
   MvCatalog,
+  MvMetadata,
   OpenIvmInputRebaselineRequiredException,
   RefreshPolicy
 }
@@ -200,6 +201,39 @@ class SkippingInputResumeSpec extends IvmParitySpecBase("skipping-input-resume")
       mvDataVersion("sir_cine_missing_mv"),
       spark.table("sir_cine_missing_mv").collect().toVector
     ) shouldBe before
+  }
+
+  it("starts a fresh snapshot baseline only when a skipped file is missing and the operator opts in") {
+    val feed    = new Feed("sir_fresh")
+    val view    = "sir_fresh_mv"
+    val sqlBody = s"SELECT k, v FROM ${feed.input}"
+    create(view, sqlBody)
+    feed.skip("DELETE FROM $input WHERE k = 1")
+    feed.append("(3, 30)")
+    feed.compactAndVacuum()
+    refused(view)
+    val id = MvCatalog.lookup(spark, TableIdentifier(view)).get.properties(MvMetadata.TargetDeltaTableIdKey)
+    MvCommandHelper.withSessionConf(
+      spark,
+      Map("spark.openivm.deltaInputs.freshSnapshotOnExpiredSkip.enabled" -> "true")
+    ) {
+      val stopped = new IllegalStateException("stopped before fresh snapshot publication")
+      CommandConcurrencyInjection.withBeforeRefreshFinalize(throw stopped) {
+        causes(intercept[Exception](refreshMv(view))) should contain(stopped)
+      }
+    }
+    refreshMv(view)
+    assertMvCorrect(view, sqlBody)
+    val point = entry(view)
+    point.path("resumed").path("accepted_rows").asText() shouldBe "fresh_snapshot"
+    point.path("baseline_version").asLong() shouldBe point.path("version").asLong()
+    val after = MvCatalog.lookup(spark, TableIdentifier(view)).get
+    after.refreshPolicy shouldBe RefreshPolicy.IncrementalStrict
+    after.properties(MvMetadata.TargetDeltaTableIdKey) shouldBe id
+    feed.skip("UPDATE $input SET v=200 WHERE k=2")
+    feed.append("(4, 40)")
+    refreshMv(view)
+    assertMvCorrect(view, "SELECT * FROM VALUES (2,20),(3,30),(4,40) AS t(k,v)")
   }
 
   it("merges a copy of a skip-listed input with its current snapshot when it resumes the input") {
