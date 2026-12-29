@@ -61,5 +61,5 @@ private[streaming] object StreamingStatePartitions {
 
   private def hasStateFiles(fs: FileSystem, path: Path): Boolean =
     if (!fs.exists(path)) false
-    else fs.listFiles(path, recursive = true).hasNext
+    else fs.listFiles(path, true).hasNext
 }

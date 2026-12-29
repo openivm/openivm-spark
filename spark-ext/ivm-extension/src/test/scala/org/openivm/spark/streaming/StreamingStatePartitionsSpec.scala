@@ -38,6 +38,7 @@ class StreamingStatePartitionsSpec extends AnyFunSpec with StreamingTableTestFix
 
           StreamingTableManager.stop(spark, Seq(target))
           spark.conf.set(FeatureGate.StreamingStatePartitionsKey, "2")
+          spark.conf.set(ShufflePartitionsKey, "2")
           spark.sql(s"INSERT INTO `$source` VALUES (64, '64', '64')").collect()
           val resumed = createStreaming(
             target,
@@ -48,6 +49,8 @@ class StreamingStatePartitionsSpec extends AnyFunSpec with StreamingTableTestFix
           process(resumed)
 
           statePartitionIds(target).size shouldBe 4
+          spark.conf.get(ShufflePartitionsKey) shouldBe "2"
+          resumed.definitionHash shouldBe first.definitionHash
           assertBagEqual(target, fullRecompute(source))
         }
       }
