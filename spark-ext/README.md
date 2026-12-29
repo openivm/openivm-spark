@@ -72,6 +72,14 @@ constraints. A contracted load uses a typed Delta table before inserting data;
 an interrupted, unsealed load is never reused as a completed MV. Without this
 property, ordinary Delta CTAS nullability is unchanged.
 
+For a fresh path-based CREATE over a `skipChangeCommits` input, the writer
+reserves the definition, Delta table ID and transaction before writing rows.
+If the driver loses that initial commit before publishing or certifying the
+view, repeating the same `CREATE MATERIALIZED VIEW IF NOT EXISTS` rebuilds
+it from fresh inputs. The reservation is not permission to adopt the rows.
+Another registration, an unmarked file, a later commit or a missing receipt
+prevents removal. Managed-catalog CTAS keeps its catalog-specific lifecycle.
+
 ## License
 
 See [LICENSE](../LICENSE).
