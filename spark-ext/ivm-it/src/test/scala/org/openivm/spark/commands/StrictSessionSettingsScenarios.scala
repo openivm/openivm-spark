@@ -143,23 +143,24 @@ abstract class StrictSessionSettingsScenarios extends IvmParitySpecBase("strict-
     // Rows that do not read the time zone stay incremental, even though the recorded digest changes.
     val control = "sss_zone_groups"
     val views   = zoned :+ (control -> ("", "SELECT grp, COUNT(*) AS n, SUM(amt) AS s FROM sss_zone GROUP BY grp"))
-    def refresh(rebuild: Boolean, quiet: Boolean = false, amountOnly: Boolean = false): Unit = views.foreach { case (view, (_, body)) =>
-      val unchanged = amountOnly && (view == "sss_zone_last" || view == "sss_zone_window")
-      val before    = if (quiet || unchanged) Some(mvDataVersion(view)) else None
-      val receipt   = sql(s"REFRESH MATERIALIZED VIEW $view EXPECT QUERY HASH '$hash' IF EXISTS").head()
-      withClue(view) {
-        (receipt.getAs[String]("outcome"), receipt.getAs[String]("reason")) shouldBe (
-          if (rebuild && view != control) ("full_refresh_executed", "sql_settings_changed")
-          else if (unchanged) ("runtime_empty_delta_skip", null)
-          else if (quiet) ("no_pending_deltas", null)
-          else ("incremental_executed", null)
-        )
-        before.foreach { version =>
-          if (rebuild && view != control) mvDataVersion(view) should be > version
-          else mvDataVersion(view) shouldBe version
+    def refresh(rebuild: Boolean, quiet: Boolean = false, amountOnly: Boolean = false): Unit = views.foreach {
+      case (view, (_, body)) =>
+        val unchanged = amountOnly && (view == "sss_zone_last" || view == "sss_zone_window")
+        val before    = if (quiet || unchanged) Some(mvDataVersion(view)) else None
+        val receipt   = sql(s"REFRESH MATERIALIZED VIEW $view EXPECT QUERY HASH '$hash' IF EXISTS").head()
+        withClue(view) {
+          (receipt.getAs[String]("outcome"), receipt.getAs[String]("reason")) shouldBe (
+            if (rebuild && view != control) ("full_refresh_executed", "sql_settings_changed")
+            else if (unchanged) ("runtime_empty_delta_skip", null)
+            else if (quiet) ("no_pending_deltas", null)
+            else ("incremental_executed", null)
+          )
+          before.foreach { version =>
+            if (rebuild && view != control) mvDataVersion(view) should be > version
+            else mvDataVersion(view) shouldBe version
+          }
+          assertMvCorrect(view, body)
         }
-        assertMvCorrect(view, body)
-      }
     }
     def baselines = zoned.map { case (view, _) => view -> settings(view) }.toMap
 
