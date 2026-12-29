@@ -390,6 +390,7 @@ object FeatureGate {
     * every other input stays exact. CREATE records each input's choice, so changing the setting never changes an
     * existing view. Read per statement, so `SET` can change it. Unset by default.
     */
+  val FreshSnapshotOnExpiredSkipKey: String            = "spark.openivm.deltaInputs.freshSnapshotOnExpiredSkip.enabled"
   val DeltaInputsSkipChangeCommitsDatabasesKey: String = "spark.openivm.deltaInputs.skipChangeCommits.databases"
 
   /** Capture a Spark `EXPLAIN FORMATTED` physical plan per executed refresh

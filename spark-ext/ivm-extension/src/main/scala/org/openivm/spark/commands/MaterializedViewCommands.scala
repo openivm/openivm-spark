@@ -7843,7 +7843,10 @@ object ResumeMaterializedViewInputsCommand {
           view,
           s"Materialized view $view cannot reconcile its Delta inputs implicitly because their history is unavailable " +
             s"or unproven. Use ${org.openivm.spark.common.OpenIvmInputRebaselineRequiredException.remedy(view)}. " +
-            "No source cursor or target rows were advanced."
+            "To discard accepted history for one eligible snapshot-backed input after retention, set " +
+            s"${FeatureGate.FreshSnapshotOnExpiredSkipKey}=true before rerunning CREATE IF NOT EXISTS and REFRESH. " +
+            s"Otherwise restore the missing history, or DROP MATERIALIZED VIEW $view and recreate it from current " +
+            "snapshots. No source cursor or target rows were advanced."
         )
         refusal.initCause(refused)
         throw refusal

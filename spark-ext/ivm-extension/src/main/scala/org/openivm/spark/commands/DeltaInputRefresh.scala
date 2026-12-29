@@ -1434,21 +1434,42 @@ private[commands] object DeltaInputRefresh {
     }
     if (rebuild.isEmpty) proveExact
     var cut = rebuild.getOrElse(profile.timeStep("delta_input_cut") {
-      DeltaInputs.collect(
-        spark,
-        meta,
-        query,
-        pinned,
-        previousMicros,
-        program,
-        snapshot,
-        winner,
-        checkWinner,
-        legacyExact,
-        exactText = exact.nonEmpty,
-        staging = Some(staging),
-        resume = resume
-      )
+      try
+        DeltaInputs.collect(
+          spark,
+          meta,
+          query,
+          pinned,
+          previousMicros,
+          program,
+          snapshot,
+          winner,
+          checkWinner,
+          legacyExact,
+          exactText = exact.nonEmpty,
+          staging = Some(staging),
+          resume = resume
+        )
+      catch {
+        case failure: OpenIvmInputRebaselineRequiredException
+            if !unproven && !replaced && failure.getCause.isInstanceOf[DeltaInputs.MissingDeltaInputHistoryException] &&
+              spark.conf.get(FeatureGate.FreshSnapshotOnExpiredSkipKey, "false").toBoolean =>
+          requireStrictReads()
+          DeltaInputs
+            .freshAfterExpiredSkip(
+              spark,
+              meta,
+              snapshot,
+              query,
+              pinned,
+              previousMicros,
+              program,
+              winner,
+              checkWinner,
+              legacyExact
+            )
+            .getOrElse(throw failure)
+      }
     })
     // A complete snapshot rebuild replaces the old baseline; other cuts still prove it.
     if (!replaced && !cut.recoveryReason.exists(Set("delta_input_history_rebuilt", StateLag, Resumed))) {

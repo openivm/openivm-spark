@@ -81,6 +81,18 @@ private[commands] object CalendarRanking extends PredicateHelper {
     Ranked(pinned, keys.map(_.name), lower, upper)
   }.toOption
 
+  def winnersSurvive(plan: Plan, input: Inputs): Boolean = plan match {
+    case ranked: Ranked
+        if ranked.upper.isEmpty && input.regional && input.rowsProven && input.meta.sourceTables.size == 1 =>
+      ranked.lower.forwardFloor(input.previous).exists { case (date, floor) =>
+        ranked.frozen.output.find(_.semanticEquals(date)).filterNot(a => ranked.names.contains(a.name)).exists { key =>
+          val prior = StatementClockProjection.previousRows(input.spark, input.meta)
+          prior.where(s"${DistinctPresence.quote(key.name)} < ${Literal(floor, DateType).sql}").isEmpty
+        }
+      }
+    case _ => false
+  }
+
   private final case class Ranked(
       frozen: LogicalPlan,
       names: Seq[String],
@@ -101,7 +113,7 @@ private[commands] object CalendarRanking extends PredicateHelper {
         upper.nonEmpty || input.batches.size != 1 ||
         !input.spark.sessionState.conf.getConf(DeltaSQLConf.REPLACEWHERE_DATACOLUMNS_ENABLED)
       ) return None
-      lower.expiring(input, projectedKey = true).flatMap { case (name, floor, feed) =>
+      lower.expiring(input).flatMap { case (name, floor, feed) =>
         val key   = DistinctPresence.quote(name)
         val dates = feed.selectExpr(s"datediff($key, DATE '1970-01-01')").distinct().take(2)
         if (dates.length != 1 || dates.head.isNullAt(0)) None

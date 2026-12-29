@@ -155,6 +155,59 @@ class GroupedClockAggregateSpec extends IvmParitySpecBase("grouped-clock-aggrega
     refreshed(view, query, hours(4)).keySet should not contain "clock_window_signed_groups"
   }
 
+  it("slides grouped joins with fact images without scanning the unchanged interior") {
+    val fact   = "cwgcs_fact_images"
+    val lookup = "cwgcs_fact_images_dim"
+    val view   = "cwgcs_fact_images_v"
+    sql(s"CREATE TABLE $fact (id INT, event_time TIMESTAMP, v INT) USING DELTA PARTITIONED BY (event_time)")
+    sql(s"CREATE TABLE $lookup (k INT, grp INT, weight INT) USING DELTA")
+    sql(s"INSERT INTO $lookup VALUES (1, 1, 3), (1, 1, 3), (1, NULL, NULL), (2, 2, -2), (3, 3, 1)")
+    sql(s"""INSERT INTO $fact VALUES
+           |(1, ${ts(hours(-47))}, 5), (1, ${ts(hours(-1))}, 7), (3, ${ts(hours(1))}, NULL),
+           |(NULL, ${ts(hours(-1))}, 99)""".stripMargin)
+    val interior = 32768
+    sql(s"INSERT INTO $fact SELECT 2, ${ts(hours(-12))}, CAST(id AS INT) FROM range($interior)")
+    val query =
+      s"SELECT grp, COUNT(*) AS n, COUNT(v) AS nn, SUM(v) AS total, COUNT(weight) AS nw, SUM(weight) AS w FROM $fact JOIN $lookup ON id = k WHERE $window GROUP BY grp"
+    created(view, query)
+    sql(s"INSERT INTO $fact VALUES (1, ${ts(hours(-1))}, -4), (1, ${ts(hours(-1))}, -4)")
+    sql(s"UPDATE $fact SET id = 3, v = NULL, event_time = ${ts(hours(2))} WHERE v = 7")
+    val (id, records) = measuredRefresh(view, hours(3))
+    assertMvCorrect(view, frozen(query, hours(3)))
+    records should be < interior.toLong
+    RefreshProfileCatalog
+      .scanAll(spark)
+      .filter(_.refreshId == id)
+      .map(r => r.stepName -> r.detail)
+      .toMap
+      .apply("clock_window_signed_groups") shouldBe "changed_source"
+    sql(s"DELETE FROM $fact WHERE id IN (1, 3)")
+    refreshed(view, query, hours(4))("clock_window_signed_groups") shouldBe "changed_source"
+  }
+
+  it("slides grouped joins with lookup images while preserving null groups and duplicate matches") {
+    val fact   = "cwgcs_lookup_images_fact"
+    val lookup = "cwgcs_lookup_images"
+    val view   = "cwgcs_lookup_images_v"
+    sql(s"CREATE TABLE $fact (id INT, event_time TIMESTAMP, v INT) USING DELTA")
+    sql(s"CREATE TABLE $lookup (k INT, grp INT, weight INT) USING DELTA")
+    sql(s"""INSERT INTO $fact VALUES
+           |(1, ${ts(hours(-47))}, 5), (1, ${ts(hours(-1))}, 7), (1, ${ts(hours(-1))}, 7),
+           |(2, ${ts(hours(1))}, NULL), (3, ${ts(hours(1))}, -6), (NULL, ${ts(hours(-1))}, 99)""".stripMargin)
+    sql(s"INSERT INTO $lookup VALUES (1, 1, 3), (1, 1, 3), (2, 2, NULL), (NULL, 9, 10)")
+    val query =
+      s"SELECT grp, COUNT(*) AS n, COUNT(v) AS nn, SUM(v) AS total, COUNT(weight) AS nw, SUM(weight) AS w FROM $lookup JOIN $fact ON k = id WHERE $window GROUP BY grp"
+    created(view, query)
+    sql(s"UPDATE $lookup SET grp = NULL, weight = -2 WHERE k = 1")
+    sql(s"INSERT INTO $lookup VALUES (3, NULL, 4), (3, NULL, 4), (1, 8, 1)")
+    sql(s"DELETE FROM $lookup WHERE grp = 8")
+    refreshed(view, query, hours(3))("clock_window_signed_groups") shouldBe "changed_source"
+    sql(s"DELETE FROM $lookup WHERE k = 1")
+    refreshed(view, query, hours(4))("clock_window_signed_groups") shouldBe "changed_source"
+    sql(s"DELETE FROM $lookup")
+    refreshed(view, query, hours(5))("clock_window_signed_groups") shouldBe "changed_source"
+  }
+
   it("applies grouped source images at the old clock before adding and removing boundary groups") {
     val table = "cwgcs_images"
     val view  = "cwgcs_images_v"
