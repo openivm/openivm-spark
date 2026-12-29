@@ -595,7 +595,18 @@ private[commands] object CalendarKeyed extends PredicateHelper {
         name -> StreamingDatasetAccess.ofRows(spark, p)
       }.toMap
       val previous = day(input.previous)
-      val cdf      = input.batches.map(b => b.baseTable -> input.read(b).drop("_change_type"))
+      // An input read as an empty relation, kept or with every image cancelled, changed no row the view reads.
+      // Counted as changed, it would key the repair on the columns it shares with the other inputs: every day of a
+      // fact key that changed on one day.
+      def emptyRelation(rows: DataFrame): Boolean = rows.queryExecution.analyzed match {
+        case relation: LocalRelation => relation.data.isEmpty
+        case _                       => false
+      }
+      val signed  = input.batches.map(b => b.baseTable -> input.read(b))
+      val changed = signed.filterNot { case (_, rows) => emptyRelation(rows) }
+      val cdf = (if (changed.isEmpty) signed else changed).map { case (name, rows) =>
+        name -> rows.drop("_change_type")
+      }
       // A deleted or moved row is already covered by its old CDF image.
       // For retained rows, compare membership at the two instants on the
       // pinned end snapshot. Both false and unknown exclude a row.

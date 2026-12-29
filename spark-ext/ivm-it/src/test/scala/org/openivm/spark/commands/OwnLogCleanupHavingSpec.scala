@@ -33,7 +33,7 @@ abstract class OwnLogCleanupHavingScenarios extends OwnLogCleanupScenarios("own-
       .collect { case r if r.getAs[Long]("version") > version => r.getAs[String]("operation") }
       .toSeq
 
-  // dbt's --full-refresh: CREATE OR REPLACE with the same definition and policy.
+  // CREATE OR REPLACE with the same definition and policy.
   private def replace(mv: String, query: String, strict: Boolean = false): Unit = {
     val key = MaterializedViewLifecycle.QueryHashKey
     sql(

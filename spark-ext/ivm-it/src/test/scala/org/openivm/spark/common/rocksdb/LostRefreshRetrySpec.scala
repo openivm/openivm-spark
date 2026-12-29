@@ -13,6 +13,8 @@ class LostRefreshRetrySpec extends IvmParitySpecBase("lost-refresh-retry") with 
   private val Land = "crr_land"
 
   override protected def extraSparkConf: Map[String, String] = Map(
+    // Force the second skipped delete to replace the published generation rather than append another layer.
+    FeatureGate.CompensationGenerationsKey               -> "1",
     FeatureGate.StateSyncUriKey                          -> new File(warehouseDir, "remote").toURI.toString,
     FeatureGate.StateSyncAsyncEnabledKey                 -> "false",
     FeatureGate.DeltaInputsSkipChangeCommitsDatabasesKey -> Land,
@@ -128,7 +130,9 @@ class LostRefreshRetrySpec extends IvmParitySpecBase("lost-refresh-retry") with 
   // The compensation generations under the work root, as view/generation name prefixes.
   private def generations(): Set[String] =
     Option(new File(warehouseDir, "_ivm/skipped_changes").listFiles()).toSeq.flatten.flatMap { view =>
-      Option(view.listFiles()).toSeq.flatten.map(g => s"${view.getName.take(8)}/${g.getName.take(8)}")
+      Option(view.listFiles()).toSeq.flatten
+        .filter(_.isDirectory)
+        .map(g => s"${view.getName.take(8)}/${g.getName.take(8)}")
     }.toSet
 
   it("refreshes the next application exactly after dbt retried a stopped compensation-only refresh") {
@@ -144,9 +148,26 @@ class LostRefreshRetrySpec extends IvmParitySpecBase("lost-refresh-retry") with 
     coldStart()
     withClue(s"compensation generations published $published, after the retry $retried: ") {
       at(86400)(f.run(view))
-      generations().intersect(retried) shouldBe empty
       assertMvCorrect(view, f.body(f.ledgers, "TIMESTAMP'2027-01-11 02:00:00'"))
+      // Each scan reads the incoming cut. First mark the recovered cut's predecessor, then collect it.
+      spark.conf.set(FeatureGate.CompensationRetentionKey, "0")
+      try {
+        at(86401)(f.run(view))
+        generations() should contain allElementsOf published
+        at(86402)(f.run(view))
+        generations().intersect(retried) shouldBe empty
+      } finally spark.conf.unset(FeatureGate.CompensationRetentionKey)
     }
+  }
+
+  it("refreshes the next application exactly after a stopped compensation-only refresh that dbt did not retry") {
+    val f    = new Feeds("crr_b")
+    val view = "crr_b_mv"
+    stopAfterCompensation(f, view)
+    f.skippedDelete(1, "b1")
+    coldStart()
+    at(86400)(f.run(view))
+    assertMvCorrect(view, f.body(f.ledgers, "TIMESTAMP'2027-01-11 02:00:00'"))
   }
 
   it("refuses a subscription policy switch without anchoring an unpublished target") {

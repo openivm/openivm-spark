@@ -1,6 +1,7 @@
 package org.openivm.spark.commands
 
 import org.apache.spark.sql.{AnalysisException, DataFrame, SparkSession}
+import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, Expression}
 import org.apache.spark.sql.catalyst.expressions.aggregate.{Max, Min}
 import org.apache.spark.sql.catalyst.optimizer.InlineCTE
@@ -141,10 +142,10 @@ private[commands] object ExactTextCdf {
 
   /** Whether the rows `meta` stores are not the rows its definition gives at the input versions its last refresh
     * recorded (#363). This is the proof the view's next refresh makes first, made without collecting a change or
-    * writing anything, so that a same-SQL CREATE OR REPLACE, as dbt's --full-refresh issues, rebuilds such a view.
-    * A passing proof is remembered for that refresh. True where VACUUM removed the files the proof reads, which only a
-    * rebuild recovers (#413). False wherever the refresh would not make the proof or it cannot be made here: the next
-    * refresh decides those views itself.
+    * writing anything, so that a same-SQL CREATE OR REPLACE rebuilds such a view. A passing proof is remembered for
+    * that refresh. True where VACUUM removed the files the proof reads, which only a rebuild recovers (#413). False
+    * wherever the refresh would not make the proof or it cannot be made here: the next refresh decides those views
+    * itself.
     */
   def storedRowsChanged(spark: SparkSession, meta: MvMetadata): Boolean =
     ChangePropagationFactory.forSession(spark).mode == ChangeFeedMode.Cdf && meta.lastVersion >= 0L &&
@@ -208,7 +209,25 @@ private[commands] object ExactTextCdf {
   /** Forgets every proof this JVM made, as a new driver starts with none. */
   private[spark] def forgetProofsForTesting(): Unit = verified.clear()
 
+  /** The property in which a refresh records, for the first refresh of a later driver, that the rows of a version of
+    * the view's table are the rows its definition gives at the input versions it consumed, as
+    * `<table id>@<version>:<digest>` (see [[Cut.evidence]]). The digest covers the view's table, definition and input
+    * cut, and the build and session settings that derived the rows. A record proves nothing to a refresh that differs
+    * in any of them, or whose version of the table a later commit changed rows of (#481).
+    */
+  val ProvenProperty = "_ivm_stored_rows_proven_v1"
+
   private val Proven = """([^@]+)@(\d{1,18}):([0-9a-f]{64})""".r
+
+  /** Records `proven`, a [[Cut.evidence]], on `name`'s view once its refresh has published the state it describes. A
+    * record that is lost costs the next driver's first refresh the proof that reads the view and its definition's
+    * rows, never a reuse that no proof covers.
+    */
+  def rememberProven(spark: SparkSession, name: TableIdentifier, proven: (String, String)): Unit =
+    MvCatalog.lookupStored(spark, name).foreach { meta =>
+      if (!meta.properties.get(proven._1).contains(proven._2))
+        MvCatalog.updateProperties(spark, meta.name, meta.properties + proven)
+    }
 
   /** The property in which CREATE and each refresh of a clock-window view record that a version of its table holds the
     * rows its definition gives at the instant its clocked state records, as `<table id>@<version>:<digest>` (#597). The
@@ -286,10 +305,54 @@ private[commands] object ExactTextCdf {
       MvMetadata.TargetDeltaTableIdKey,
       throw new IllegalStateException("Unverifiable CDF text target identity")
     )
+    // A source read before a replacement gave it its table ID is known by the ID it had there (#503).
     private def key(targetVersion: Long, cut: CdfCreateSnapshots.Captured): Key =
-      Key(meta.location, targetId, targetVersion, cut.sources, meta.querySql)
+      Key(
+        meta.location,
+        targetId,
+        targetVersion,
+        cut.sources.map(s =>
+          ReplacedTableIds.earlier(s.dataPath, s.tableId, s.version).fold(s)(id => s.copy(tableId = id))
+        ),
+        meta.querySql
+      )
 
     def remember(targetVersion: Long): Unit = record(key(targetVersion, captured))
+
+    // The settings Spark evaluates the definition under, as other recorded state signs them. Read once, so that the
+    // proof a refresh makes and the record it leaves agree.
+    private var settings = Option.empty[String]
+    private def signed(spark: SparkSession): String = settings.getOrElse {
+      val conf = spark.sessionState.conf
+      val read = Seq(
+        conf.ansiEnabled.toString,
+        conf.caseSensitiveAnalysis.toString,
+        conf.sessionLocalTimeZone,
+        spark.conf.get("spark.sql.storeAssignmentPolicy"),
+        spark.conf.getOption("spark.sql.session.collation.default").getOrElse("")
+      ).mkString(",")
+      settings = Some(read)
+      read
+    }
+
+    // Everything the rows of a version of the view's table at `cut` depend on, other than that version.
+    private def digest(spark: SparkSession, cut: CdfCreateSnapshots.Captured): Option[String] =
+      MaintenanceBuild.fingerprint(spark).map { build =>
+        val sources = cut.sources.sortBy(_.name).flatMap { s =>
+          Seq(s.name, s.dataPath, s.tableId, s.version.toString, s.schema.json, s.tracked.toString)
+        }
+        MaintenanceBuild.sha256(
+          Seq("stored-rows-v1", build, signed(spark), meta.location, targetId, meta.querySql) ++
+            Seq(meta.refreshType.toString) ++ sources
+        )
+      }
+
+    /** The record, for [[ProvenProperty]], of a refresh that published `targetVersion` of the view's table with the
+      * rows its definition gives at this cut, as [[remember]] notes for this driver. `None` when this build cannot be
+      * identified, which leaves the next driver to prove the rows.
+      */
+    def evidence(spark: SparkSession, targetVersion: Long): Option[(String, String)] =
+      digest(spark, captured).map(d => ProvenProperty -> s"$targetId@$targetVersion:$d")
 
     def source(batch: CdfChangeBatch): CdfCreateSnapshots.Source = {
       require(
@@ -300,14 +363,17 @@ private[commands] object ExactTextCdf {
       inputs(batch.baseTable)
     }
 
-    /** @param targetVersion a version of the target with the rows of its recorded version, such as the proven head */
+    /** As [[verify]], from the starts of `batches` and the collected ends of the inputs that have none.
+      *
+      * @param targetVersion a version of the target with the rows of its recorded version, such as the proven head
+      */
     def verifyBatches(
         spark: SparkSession,
         query: LogicalPlan,
         view: String,
         batches: Seq[CdfChangeBatch],
         targetVersion: Long = meta.lastVersion
-    ): Unit = {
+    ): String = {
       val changed = batches.map(b => source(b).name -> b.startVersionExclusive).toMap
       require(changed.size == batches.size, "Duplicate CDF text input range")
       // A quiet input has no batch. Its collected end must still equal its effective starting cursor.
@@ -329,7 +395,14 @@ private[commands] object ExactTextCdf {
       verify(spark, query, targetVersion, quiet ++ changed)
     }
 
-    def verify(spark: SparkSession, query: LogicalPlan, targetVersion: Long, versions: Map[String, Long]): Unit = {
+    /** Proves that `targetVersion` of the view's table holds the rows its definition gives at `versions` of its inputs
+      * (#363), and returns how, as the refresh profile's `stored_rows_proof` step reports it: the cut is the one CREATE
+      * loaded; this driver, or a refresh of this build, already proved that version or an earlier one whose rows it
+      * still holds; or the stored rows were compared with the definition's. Raises [[StoredRowsChanged]] before any
+      * write when they differ.
+      */
+    def verify(spark: SparkSession, query: LogicalPlan, targetVersion: Long, versions: Map[String, Long]): String = {
+      signed(spark)
       require(
         versions.keySet == inputs.keySet && versions.forall { case (name, v) =>
           v >= 0L && v <= inputs(name).version
@@ -338,7 +411,8 @@ private[commands] object ExactTextCdf {
       )
       val history = versions.collect { case (name, v) if v < inputs(name).version => name }.toSet
       val prior   = captured.atVersions(versions).withCollectedHistory(spark, history)
-      if (meta.properties.get(CdfCreateSnapshots.Property) == prior.properties.get(CdfCreateSnapshots.Property)) return
+      if (meta.properties.get(CdfCreateSnapshots.Property) == prior.properties.get(CdfCreateSnapshots.Property))
+        return "outcome=skipped;reason=create_cut"
       require(
         prior.sources.forall(s =>
           CdfCreateSnapshots.trackedAtCreate(meta.properties, s.name, s.dataPath, s.tableId, s.version)
@@ -346,10 +420,18 @@ private[commands] object ExactTextCdf {
         "Unverifiable CDF text source identity"
       )
       val proof = key(targetVersion, prior)
-      if (verified.contains(proof)) return
-      if (provenEarlier(spark, proof)) {
-        record(proof)
-        return
+      if (verified.contains(proof)) return s"outcome=reused;from=session;version=$targetVersion"
+      provenEarlier(spark, proof) match {
+        case Some(version) =>
+          record(proof)
+          return s"outcome=reused;from=session;version=$version"
+        case None => ()
+      }
+      recorded(spark, proof, prior) match {
+        case Some(version) =>
+          record(proof)
+          return s"outcome=reused;from=recorded;version=$version"
+        case None => ()
       }
       val rows = StatementClockProjection.previousRows(spark, meta.copy(lastVersion = targetVersion))
       // Spark adds the values of a FLOAT or DOUBLE SUM or AVG in no fixed order, so CREATE, a refresh that sums a
@@ -415,29 +497,48 @@ private[commands] object ExactTextCdf {
       val changed = floating.fold(ClockedCdf.differs(stored, expected))(FloatingSums.differs(stored, expected, _))
       if (changed) throw new StoredRowsChanged(targetVersion)
       record(proof)
+      s"outcome=proved;version=$targetVersion"
     }
 
-    // Whether this JVM proved the same cut at an earlier version of the target that `proof`'s version still holds the
-    // rows of: no commit since changed rows except a RESTORE back to rows proven equal, and the schema is the same.
-    // OPTIMIZE leaves such a version, and so does a refresh that a repeated unique key refused, whose RESTORE the next
-    // refresh starts from (#455). Proving it again would read the view and its definition's rows again.
-    private def provenEarlier(spark: SparkSession, proof: Key): Boolean = {
+    // The earlier version of the target at which this JVM proved the same cut, when `proof`'s version still holds its
+    // rows. Proving it again would read the view and its definition's rows again.
+    private def provenEarlier(spark: SparkSession, proof: Key): Option[Long] = {
       val earlier = mutable.ArrayBuffer.empty[Long]
       val known   = verified.iterator()
       while (known.hasNext) {
         val other = known.next()
         if (other.version < proof.version && other.copy(version = proof.version) == proof) earlier += other.version
       }
-      earlier.nonEmpty && Try {
-        val head = DeltaTableVersion.requireSnapshot(spark, meta.location)
-        val log  = head.deltaLog
-        head.metadata.id == proof.id && DeltaCommitClassifier.stateAt(log, proof.version, head).exists { target =>
-          earlier.exists { version =>
-            DeltaCommitClassifier.unchangedSuffixStart(log, version, proof.version).isDefined &&
-            DeltaCommitClassifier.stateAt(log, version, head).exists(_.schema == target.schema)
-          }
-        }
-      }.getOrElse(false)
+      holding(spark, proof, earlier.toSeq)
     }
+
+    // The version of the target that a refresh of this build recorded with the rows its definition gives at `cut`
+    // (#481), when `proof`'s version still holds those rows. A new driver has no proof of its own to reuse.
+    private def recorded(spark: SparkSession, proof: Key, cut: CdfCreateSnapshots.Captured): Option[Long] =
+      meta.properties.get(ProvenProperty).flatMap {
+        case Proven(id, version, digested)
+            if id == proof.id && version.toLong <= proof.version && digest(spark, cut).contains(digested) =>
+          holding(spark, proof, Seq(version.toLong))
+        case _ => None
+      }
+
+    // The first of `versions` whose rows `proof`'s version of the target still holds: no commit since changed rows
+    // except a RESTORE back to rows proven equal, and the schema is the same. OPTIMIZE and VACUUM leave such a version,
+    // and so does a refresh that a repeated unique key refused, whose RESTORE the next refresh starts from (#455).
+    private def holding(spark: SparkSession, proof: Key, versions: Seq[Long]): Option[Long] =
+      if (versions.isEmpty) None
+      else
+        Try {
+          val head = DeltaTableVersion.requireSnapshot(spark, meta.location)
+          val log  = head.deltaLog
+          if (head.metadata.id != proof.id) None
+          else
+            DeltaCommitClassifier.stateAt(log, proof.version, head).flatMap { target =>
+              versions.find { version =>
+                DeltaCommitClassifier.unchangedSuffixStart(log, version, proof.version).isDefined &&
+                DeltaCommitClassifier.stateAt(log, version, head).exists(_.schema == target.schema)
+              }
+            }
+        }.getOrElse(None)
   }
 }

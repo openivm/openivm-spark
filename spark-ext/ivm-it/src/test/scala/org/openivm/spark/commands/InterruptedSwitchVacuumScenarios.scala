@@ -15,11 +15,11 @@ import org.openivm.spark.parity.base.{IvmParityMode, IvmParitySpecBase}
 /** A refresh policy change pins a HAVING or Top-K view's public view to the latest version of its own table, rewrites
   * the table, then republishes the view. A change stopped after the rewrite leaves the pin, and once VACUUM removes the
   * pinned files the view cannot be read in either layout (#379). Reads, refreshes and the view's reader refuse typed
-  * until CREATE OR REPLACE, or DROP and CREATE, rebuild it. The view's own refusals name CREATE OR REPLACE, which dbt's
-  * --full-refresh runs, only where CREATE OR REPLACE would accept the view: it refuses one that another view reads or
-  * whose table locations a catalog manages. A refresh with strict repair refuses too. OPTIMIZE and VACUUM at the
-  * default retention, which run between refreshes, keep the pinned files, so the view stays readable and its next
-  * refresh recovers it. A plain view's change pins nothing.
+  * until CREATE OR REPLACE, or DROP and CREATE, rebuild it. The view's own refusals name DROP and CREATE, a DROP that
+  * also drops the views that read it. CREATE OR REPLACE refuses a view that another view reads or whose table
+  * locations a catalog manages. A refresh with strict repair refuses too. OPTIMIZE and VACUUM at the default
+  * retention, which run between refreshes, keep the pinned files, so the view stays readable and its next refresh
+  * recovers it. A plain view's change pins nothing.
   */
 abstract class InterruptedSwitchVacuumScenarios extends IvmParitySpecBase("interrupted-switch-vacuum") {
   self: IvmParityMode =>
@@ -27,13 +27,9 @@ abstract class InterruptedSwitchVacuumScenarios extends IvmParitySpecBase("inter
 
   private val Hash = "0123456789abcdef0123456789abcdef"
 
-  // What a refusal names while CREATE OR REPLACE can redefine the view, and while another view reads it.
-  private val Replace =
-    Seq("Run CREATE OR REPLACE MATERIALIZED VIEW", "as dbt run --full-refresh does", "and CREATE it again")
-  private val ReadByIt = Seq(
-    "so CREATE OR REPLACE refuses it",
-    "which also drops the views and streaming tables that read it, and CREATE them again"
-  )
+  // What a refusal names for a view nothing reads, and for one another view reads.
+  private val Rebuild  = Seq("DROP MATERIALIZED VIEW", "and CREATE it again")
+  private val ReadByIt = Seq("which also drops the views and streaming tables that read it, and CREATE them again")
 
   private def having(src: String) =
     s"SELECT region, SUM(amount) AS total, COUNT(*) AS n FROM $src GROUP BY region HAVING SUM(amount) > 25"
@@ -144,16 +140,19 @@ abstract class InterruptedSwitchVacuumScenarios extends IvmParitySpecBase("inter
     check()
   }
 
-  it("refuses reads and refreshes of a Top-K view that lost its pinned files and names CREATE OR REPLACE") {
+  it("refuses reads and refreshes of a Top-K view that lost its pinned files, then CREATE OR REPLACE rebuilds it") {
     stop("iswv_t", "iswv_t_src", topK("iswv_t_src"), "FULL", "AUTO")(vacuumAll)
-    readRefused("iswv_t", Replace: _*)
-    refused(sql("REFRESH MATERIALIZED VIEW iswv_t"), ("interrupted refresh policy change" +: Replace): _*)
+    readRefused("iswv_t", Rebuild: _*)
+    refused(sql("REFRESH MATERIALIZED VIEW iswv_t"), ("interrupted refresh policy change" +: Rebuild): _*)
+    Seq("SELECT * FROM iswv_t", "REFRESH MATERIALIZED VIEW iswv_t").foreach { statement =>
+      intercept[Exception](sql(statement).collect()).getMessage should not include "CREATE OR REPLACE"
+    }
     // Strict repair rebuilds a view from its sources' snapshots when their history is gone, not from its own table.
     spark.conf.set(FeatureGate.StrictRepairEnabledKey, "true")
     try
       refused(
         sql(s"REFRESH MATERIALIZED VIEW iswv_t EXPECT QUERY HASH '$Hash' IF EXISTS"),
-        ("interrupted refresh policy change" +: Replace): _*
+        ("interrupted refresh policy change" +: Rebuild): _*
       )
     finally spark.conf.unset(FeatureGate.StrictRepairEnabledKey)
     sql(s"CREATE OR REPLACE MATERIALIZED VIEW ${definition("iswv_t", "AUTO", topK("iswv_t_src"))}")
@@ -166,7 +165,7 @@ abstract class InterruptedSwitchVacuumScenarios extends IvmParitySpecBase("inter
     readRefused("iswv_h", ReadByIt: _*)
     refused(sql("REFRESH MATERIALIZED VIEW iswv_h_dep"), "cannot read upstream materialized view", "CREATE both again")
     sql("SELECT * FROM iswv_h_dep").collect()
-    // dbt's --full-refresh cannot redefine a view another view reads, and leaves it as it was.
+    // CREATE OR REPLACE cannot redefine a view another view reads, and leaves it as it was.
     val replaced = intercept[Exception] {
       sql(s"CREATE OR REPLACE MATERIALIZED VIEW ${definition("iswv_h", "AUTO", having("iswv_h_src"))}")
     }

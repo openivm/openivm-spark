@@ -2,7 +2,6 @@ package org.openivm.spark.parity
 
 import org.openivm.spark.parity.base.InterceptMode
 import org.openivm.spark.common.{FeatureGate, RefreshSqlLogAsyncFlusher}
-import org.openivm.spark.common.rocksdb.OpenIvmStateSync
 import org.openivm.spark.commands.CommandConcurrencyInjection
 import org.openivm.spark.testkit.ParkedCommandBarrier
 
@@ -92,7 +91,9 @@ class ConcurrencyStateSyncSpec extends ConcurrencyScenarios with InterceptMode {
     assertMvCorrect("state_sync_left", "SELECT id, total FROM state_sync_upstream")
     assertMvCorrect("state_sync_right", "SELECT id, total FROM state_sync_upstream")
     RefreshSqlLogAsyncFlusher.awaitQuiescence(60000L) shouldBe true
-    OpenIvmStateSync.backupNow(spark)
+    // Diagnostic rows publish with the next durable change, not on their own.
+    sql("INSERT INTO state_sync_chain_src VALUES (2, 5)")
+    refreshMv("state_sync_upstream")
     val snapshots = new File(warehouseDir, "state-sync-remote/.openivm-state-sync/snapshots")
     val newest    = snapshots.listFiles().filter(_.isDirectory).sortBy(_.getName).last
     val archive   = new ZipFile(new File(newest, "snapshot.zip"))

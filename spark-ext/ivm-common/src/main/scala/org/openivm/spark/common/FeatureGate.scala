@@ -84,7 +84,10 @@ object FeatureGate {
     */
   val StateSyncObjectDeletionEnabledKey: String = "spark.openivm.stateSync.incremental.objectDeletion.enabled"
 
-  /** Opt in to mutation-covered coalescing for synchronous state snapshots. */
+  /** Mutation-covered acknowledgment for synchronous state snapshots (default `true`). A request that a committed
+    * generation of this application already covers is acknowledged with it, without a new capture or upload. Set
+    * `false` to publish a fresh generation for every synchronous request batch.
+    */
   val StateSyncCheckpointEnabledKey: String = "spark.openivm.stateSync.checkpoint.enabled"
 
   /** Return from MV commands before remote backup completes (default true).
@@ -92,6 +95,11 @@ object FeatureGate {
     */
   val StateSyncAsyncEnabledKey: String           = "spark.openivm.stateSync.async.enabled"
   val StateSyncCheckpointReuseEnabledKey: String = "spark.openivm.stateSync.checkpointReuse.enabled"
+
+  /** Publish a closed store's last capture again, without opening the store, while its files stay exactly as that
+    * capture left them (default true). See STATE_SYNCHRONIZATION.md.
+    */
+  val StateSyncClosedStoreCopyEnabledKey: String = "spark.openivm.stateSync.closedStoreCopy.enabled"
 
   /** Consecutive failed asynchronous backup passes before the retry loop parks. Parked requests
     * stay pending: the next asynchronous request or the session-end drain publishes them.
@@ -110,6 +118,12 @@ object FeatureGate {
     */
   val StateSyncDrainTimeoutKey: String     = "spark.openivm.stateSync.drainTimeout"
   val StateSyncDrainTimeoutDefault: String = "120s"
+
+  /** How long a local root must go without a command before a publication captures the refresh evidence that covered
+    * synchronous commands left unpublished; a negative value leaves it to the next publication or the application's end.
+    */
+  val StateSyncEvidenceTailDelayKey: String     = "spark.openivm.stateSync.evidenceTailDelay"
+  val StateSyncEvidenceTailDelayDefault: String = "5s"
 
   /** Number of newest published state-sync snapshot generations kept under [[StateSyncUriKey]];
     * older generations are deleted after each publish. Restore only reads the newest one. Minimum 2.
@@ -238,6 +252,30 @@ object FeatureGate {
   val DeltaOptimizeWriteKey: String         = "spark.openivm.delta.optimizeWrite"
   val DeltaAutoCompactKey: String           = "spark.openivm.delta.autoCompact"
 
+  /** Turns Fabric's extended statistics off on each new view's table, where Delta accepts the properties (see
+    * [[extendedStatsStampable]]): Fabric collects them with extra jobs on every write and, while
+    * [[StatsInjectProperty]] is true, gives them to the optimizer, where the deletion vectors most refreshes write
+    * leave them stale, so Spark can broadcast a large view. A table's properties override Fabric's session settings,
+    * so the view's own properties decide. On by default; false leaves both properties to Fabric. Read per statement.
+    */
+  val DeltaExtendedStatsKey: String = "spark.openivm.delta.disableExtendedStats"
+
+  /** Also turns them off, once, on each view created before [[DeltaExtendedStatsKey]], after its next REFRESH or
+    * CREATE IF NOT EXISTS. Off by default: a release that does not count the properties as read-neutral refuses that
+    * commit on a refresh of a STRICT view, so turn it on once no deployment rolls back to such a release. Read per
+    * statement.
+    */
+  val DeltaExtendedStatsExistingKey: String = "spark.openivm.delta.disableExtendedStats.existingViews"
+
+  /** Fabric's table property that gives the optimizer the extended statistics collected as the table is written. */
+  val StatsInjectProperty: String = "delta.stats.extended.inject"
+
+  /** Fabric's table property that collects extended statistics as the table is written. */
+  val StatsCollectProperty: String = "delta.stats.extended.collect"
+
+  /** The properties [[DeltaExtendedStatsKey]] sets to false. */
+  val ExtendedStatsProperties: Seq[String] = Seq(StatsCollectProperty, StatsInjectProperty)
+
   /** Fuse `view_delta_ctas` + `insert_into` for SIMPLE_PROJECTION MVs.
     *
     * The per-refresh scratch Delta table that openivm emits as stmt[0] is
@@ -267,7 +305,8 @@ object FeatureGate {
     * collect telemetry while normal users get the silent-fast-path default.
     *
     * Read via `SHOW OPENIVM REFRESH PROFILE` (mirrors DuckDB-OpenIVM's
-    * `SELECT * FROM openivm_refresh_profile`).
+    * `SELECT * FROM openivm_refresh_profile`). Its `refresh_evidence` rows are
+    * also recorded under [[QueryLogEnabledKey]] alone.
     */
   val ProfileRefreshKey: String = "spark.openivm.profile.refresh"
 
@@ -295,9 +334,24 @@ object FeatureGate {
     * request-scoped export without a global flush barrier. Neither requires
     * refresh profiling. The catalog row's `refresh_id`
     * matches the corresponding `RefreshProfileCatalog` row so the two are
-    * joinable.
+    * joinable. Each CREATE and REFRESH also records its `refresh_evidence`
+    * row in `RefreshProfileCatalog`, as profiling does, and no other profile step.
     */
   val QueryLogEnabledKey: String = "spark.openivm.queryLog.enabled"
+
+  /** How long the query log keeps a statement. It lives in the synchronized state root, so every publication and
+    * restore carries it: rows older than this go at most hourly, on a later write. Zero or negative keeps every row.
+    */
+  val QueryLogRetentionKey: String     = "spark.openivm.queryLog.retention"
+  val QueryLogRetentionDefault: String = "7d"
+
+  /** How long the refresh profile keeps a row, including the `refresh_evidence` rows that [[QueryLogEnabledKey]] also
+    * records. It lives in the synchronized state root, so every publication and restore carries it: rows older than
+    * this go at most hourly, on a later write, except each view's newest refresh evidence. Zero or negative keeps every
+    * row.
+    */
+  val ProfileRetentionKey: String     = "spark.openivm.profile.retention"
+  val ProfileRetentionDefault: String = "7d"
 
   /** Register and update Spark-native OpenIVM Dropwizard metrics.
     * Default ON so benchmark containers only need to add the SparkPlugin and
@@ -558,11 +612,40 @@ object FeatureGate {
     */
   val RetainedClockFloorEnabledKey: String = "spark.openivm.deltaInputs.retainedClockFloor.enabled"
 
+  /** Let a refresh raise a skipping Delta input's clock floor as the clock advances and drop the retained rows below
+    * it, which no later evaluation can select. Default ON. Off, a view keeps the floor it last recorded and every row
+    * it retained, as before.
+    */
+  val RetainedFloorPruningEnabledKey: String = "spark.openivm.deltaInputs.retainedFloorPruning.enabled"
+
   /** Let a refresh read a Delta input that `CREATE OR REPLACE TABLE` or `REPLACE TABLE` replaced in place as the exact
     * difference between the rows its view last read and the rows it reads now, and maintain the view incrementally.
     * Default ON. Off, such a replacement resets the input and the refresh rebuilds the view, as before.
     */
   val ReplacementDiffEnabledKey: String = "spark.openivm.deltaInputs.replacementDiff.enabled"
+
+  /** Let CREATE keep a copy of each skipping Delta input's projected rows in the view's RocksDB shard, as before
+    * #510. Default OFF: a skipping input is read from its snapshot at the view's cut, corrected by the net of the
+    * change commits it skipped, which is kept as a Delta table in the lakehouse work root, and the first refresh of a
+    * view created with a copy replaces that copy the same way. On, a new view keeps a copy and an existing copy stays.
+    */
+  val RetainedCopyEnabledKey: String = "spark.openivm.deltaInputs.retainedCopy.enabled"
+
+  /** How long a skipping input's compensation table stays after its view's cut stops naming it, so that OpenIVM
+    * state restored from before the cut that superseded it, as after a lost state publication, still reads the rows
+    * it names. It also stays until a state publication of the view succeeds after that. Default 168 hours, Delta's
+    * default file retention. 0 removes it at the first refresh after such a publication.
+    */
+  val CompensationRetentionKey: String = "spark.openivm.deltaInputs.compensationRetention"
+  val CompensationRetentionDefault     = "168h"
+
+  /** How many generations a skipping input's compensation keeps (#510). A refresh whose skipped commits change it
+    * writes only their rows, as a new generation; past this many, the two adjacent generations with the fewest rows
+    * merge. So a row is rewritten about log2(rows / generations) times, instead of at each such refresh, and a read
+    * opens at most this many tables. Default 16. 1 rewrites the whole compensation at each such refresh, as before.
+    */
+  val CompensationGenerationsKey: String = "spark.openivm.deltaInputs.compensationGenerations"
+  val CompensationGenerationsDefault     = 16
 
   /** Let one look at a Delta table version settle Delta's deletion-vector check for every scan of that version in a
     * query, instead of a listing of the table's files per scan
@@ -729,7 +812,7 @@ object FeatureGate {
     SparkSessionAccess.contextConfOption(spark, StateSyncObjectDeletionEnabledKey).map(_.toBoolean)
 
   def stateSyncCheckpointEnabled(spark: SparkSession): Boolean =
-    SparkSessionAccess.contextConfBoolean(spark, StateSyncCheckpointEnabledKey, default = false)
+    SparkSessionAccess.contextConfBoolean(spark, StateSyncCheckpointEnabledKey, default = true)
 
   def stateSyncAsyncEnabled(spark: SparkSession): Boolean =
     spark.conf
@@ -756,11 +839,20 @@ object FeatureGate {
   def stateSyncDrainTimeoutMs(spark: SparkSession): Long =
     JavaUtils.timeStringAsMs(spark.sparkContext.getConf.get(StateSyncDrainTimeoutKey, StateSyncDrainTimeoutDefault))
 
+  /** The idle time before covered evidence is published, or -1 when that is turned off. */
+  def stateSyncEvidenceTailDelayMs(spark: SparkSession): Long = {
+    val value = sessionConf(spark, StateSyncEvidenceTailDelayKey).getOrElse(StateSyncEvidenceTailDelayDefault)
+    if (value.startsWith("-")) -1L else JavaUtils.timeStringAsMs(value)
+  }
+
   private def sessionConf(spark: SparkSession, key: String): Option[String] =
     spark.conf.getOption(key).orElse(spark.sparkContext.getConf.getOption(key)).map(_.trim).filter(_.nonEmpty)
 
   def stateSyncCheckpointReuseEnabled(spark: SparkSession): Boolean =
     boolConf(spark.sparkContext.getConf, StateSyncCheckpointReuseEnabledKey, default = false)
+
+  def stateSyncClosedStoreCopyEnabled(spark: SparkSession): Boolean =
+    boolConf(spark.sparkContext.getConf, StateSyncClosedStoreCopyEnabledKey, default = true)
 
   def stateSyncRetainGenerations(spark: SparkSession): Int =
     math.max(2, spark.sparkContext.getConf.getInt(StateSyncRetainGenerationsKey, StateSyncRetainGenerationsDefault))
@@ -859,6 +951,40 @@ object FeatureGate {
   def autoCompactEnabled(spark: SparkSession): Boolean =
     boolConf(spark.sparkContext.getConf, DeltaAutoCompactKey, default = true)
 
+  def extendedStatsDisabled(spark: SparkSession): Boolean =
+    spark.conf
+      .getOption(DeltaExtendedStatsKey)
+      .orElse(spark.sparkContext.getConf.getOption(DeltaExtendedStatsKey))
+      .forall(!_.trim.equalsIgnoreCase("false"))
+
+  def extendedStatsDisabledOnExistingViews(spark: SparkSession): Boolean =
+    extendedStatsDisabled(spark) && spark.conf
+      .getOption(DeltaExtendedStatsExistingKey)
+      .orElse(spark.sparkContext.getConf.getOption(DeltaExtendedStatsExistingKey))
+      .exists(_.trim.equalsIgnoreCase("true"))
+
+  /** Whether this Delta build accepts [[ExtendedStatsProperties]] on a table. Fabric's does; open-source Delta rejects
+    * an unknown `delta.` property unless `spark.databricks.delta.allowArbitraryProperties.enabled` is true.
+    */
+  def extendedStatsStampable(spark: SparkSession): Boolean = {
+    val previous = SparkSession.getActiveSession
+    try {
+      // Delta reads the arbitrary-property switch from the active session.
+      SparkSession.setActiveSession(spark)
+      org.apache.spark.sql.delta.DeltaConfigs.validateConfigurations(ExtendedStatsProperties.map(_ -> "false").toMap)
+      true
+    } catch {
+      case scala.util.control.NonFatal(_) | _: LinkageError => false
+    } finally previous.fold(SparkSession.clearActiveSession())(SparkSession.setActiveSession)
+  }
+
+  /** The properties a new view's table gets while [[DeltaExtendedStatsKey]] is on: each of [[ExtendedStatsProperties]]
+    * false, where Delta accepts them. A property the view names itself wins.
+    */
+  def mvStatsTblProperties(spark: SparkSession): Map[String, String] =
+    if (extendedStatsDisabled(spark) && extendedStatsStampable(spark)) ExtendedStatsProperties.map(_ -> "false").toMap
+    else Map.empty
+
   def fuseScratchEnabled(spark: SparkSession): Boolean =
     boolConf(spark.sparkContext.getConf, FuseScratchEnabledKey, default = false)
 
@@ -882,6 +1008,16 @@ object FeatureGate {
 
   def queryLogEnabled(conf: SparkConf): Boolean =
     boolConf(conf, QueryLogEnabledKey, default = false)
+
+  def queryLogRetentionMs(spark: SparkSession): Long = {
+    val value = spark.conf.getOption(QueryLogRetentionKey).map(_.trim).getOrElse(QueryLogRetentionDefault)
+    if (value.startsWith("-")) 0L else JavaUtils.timeStringAsMs(value)
+  }
+
+  def profileRetentionMs(spark: SparkSession): Long = {
+    val value = spark.conf.getOption(ProfileRetentionKey).map(_.trim).getOrElse(ProfileRetentionDefault)
+    if (value.startsWith("-")) 0L else JavaUtils.timeStringAsMs(value)
+  }
 
   def metricsEnabled(conf: SparkConf): Boolean =
     boolConf(conf, MetricsEnabledKey, default = true)
@@ -1065,6 +1201,12 @@ object FeatureGate {
       .orElse(spark.sparkContext.getConf.getOption(RetainedClockFloorEnabledKey))
       .forall(!_.trim.equalsIgnoreCase("false"))
 
+  def retainedFloorPruningEnabled(spark: SparkSession): Boolean =
+    spark.conf
+      .getOption(RetainedFloorPruningEnabledKey)
+      .orElse(spark.sparkContext.getConf.getOption(RetainedFloorPruningEnabledKey))
+      .forall(!_.trim.equalsIgnoreCase("false"))
+
   def deletionVectorScansEnabled(spark: SparkSession): Boolean =
     spark.conf
       .getOption(DeletionVectorScansEnabledKey)
@@ -1082,6 +1224,27 @@ object FeatureGate {
       .getOption(ReplacementDiffEnabledKey)
       .orElse(spark.sparkContext.getConf.getOption(ReplacementDiffEnabledKey))
       .forall(!_.trim.equalsIgnoreCase("false"))
+
+  def retainedCopyEnabled(spark: SparkSession): Boolean =
+    spark.conf
+      .getOption(RetainedCopyEnabledKey)
+      .orElse(spark.sparkContext.getConf.getOption(RetainedCopyEnabledKey))
+      .exists(_.trim.equalsIgnoreCase("true"))
+
+  def compensationRetentionMs(spark: SparkSession): Long =
+    math.max(
+      0L,
+      JavaUtils.timeStringAsMs(
+        spark.conf
+          .getOption(CompensationRetentionKey)
+          .orElse(spark.sparkContext.getConf.getOption(CompensationRetentionKey))
+          .getOrElse(CompensationRetentionDefault)
+          .trim
+      )
+    )
+
+  def compensationGenerations(spark: SparkSession): Int =
+    math.max(1, sessionConf(spark, CompensationGenerationsKey).fold(CompensationGenerationsDefault)(_.toInt))
 
   def allowNonDeterministic(spark: SparkSession): Boolean =
     spark.conf

@@ -91,6 +91,12 @@ both local artifacts are durably stored**. It removes this request's export
 index/metadata, not the cumulative legacy SHOW log. Unfinished/busy releases
 fail explicitly; missing/already-released requests are an idempotent no-op.
 
+The cumulative SHOW log keeps a statement for `spark.openivm.queryLog.retention`
+(default `7d`; zero or negative keeps every statement). It lives in the
+synchronized state root, so each publication and restore carries it: at most
+hourly, a write drops the statements older than that, and the export index of
+an unreleased request is unaffected.
+
 All retention settings below use the `spark.openivm.queryLog.export.` prefix
 and are read from SparkContext configuration at the application's first `begin`:
 

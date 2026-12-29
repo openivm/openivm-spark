@@ -1,10 +1,17 @@
 package org.openivm.spark.common
 
-import org.apache.spark.sql.SparkSession
-import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
+import org.apache.spark.sql.{DataFrame, SparkSession}
+import org.apache.spark.sql.catalyst.analysis.{AnalysisContext, CTESubstitution, TimeTravelSpec, UnresolvedRelation}
+import org.apache.spark.sql.catalyst.expressions.SubqueryExpression
+import org.apache.spark.sql.catalyst.plans.logical.{Command, InsertIntoStatement, LogicalPlan, View}
+import org.apache.spark.sql.catalyst.trees.TreePattern.PLAN_EXPRESSION
 import org.apache.spark.sql.delta.{DeltaLog, Snapshot}
+import org.apache.spark.sql.delta.catalog.DeltaTableV2
+import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
+import org.apache.spark.sql.openivm.{SparkSessionAccess, StreamingDatasetAccess}
 
 import scala.collection.mutable
+import scala.util.Try
 
 /** One look for new commits of each Delta table per statement.
   *
@@ -14,11 +21,24 @@ import scala.collection.mutable
   * since the statement began or last took a lock, whether by an earlier read, an analysis or a commit, and otherwise
   * returns that snapshot. A lock serializes the statement with the writers it excludes, so a snapshot loaded before
   * the lock never stands in for one after it. Outside a statement every read lists.
+  *
+  * Analysis resolves each table a text names, which loads the table's latest snapshot again. [[analyzed]], [[frame]]
+  * and [[table]] resolve a table the statement already resolved in the same session since its last lock as Spark
+  * resolves a table named twice in one query: the same relation, with new attributes, read at the same snapshot. A
+  * relation stops standing in once its log loads another snapshot, as a commit of the statement's own does. It
+  * still stands in after its name is dropped or bound to another table or view, so a check that a name still
+  * binds to what the statement read resolves the name with `spark.table`. Spark's key for a resolved table does not
+  * hold a read's options, so a read with options, such as a change feed, neither stands in for another read of its
+  * table nor has one stand in for it, in a view's or a CTE's body as in the query itself.
   */
 object StatementSnapshots {
+  private type Relations = mutable.Map[(Seq[String], Option[TimeTravelSpec]), LogicalPlan]
+
   private final class Scope(var since: Long, val scansLatest: Boolean) {
     val plans           = mutable.ArrayBuffer.empty[(SparkSession, String, LogicalPlan)]
     val versions        = mutable.Map.empty[(String, Long), Snapshot]
+    val relations       = mutable.ArrayBuffer.empty[(SparkSession, Relations)]
+    val values          = mutable.Map.empty[Any, Any]
     val cdfMetadataFrom = mutable.Map.empty[Snapshot, Long]
   }
 
@@ -44,12 +64,19 @@ object StatementSnapshots {
       finally scope.remove()
     }
 
+  /** `value` computed once for `key` in the statement running on this thread, so that every step of the statement that
+    * asks for it agrees on one result; computed on every call outside a statement.
+    */
+  def once[T](key: Any)(value: => T): T =
+    Option(scope.get).fold(value)(current => current.values.getOrElseUpdate(key, value).asInstanceOf[T])
+
   /** Marks a lock just taken: the reads that follow look for commits again, even one that a read in the same
     * millisecond, before the lock, missed.
     */
   def locked(): Unit = Option(scope.get).foreach { current =>
     current.since = System.currentTimeMillis() + 1L
     current.plans.clear()
+    current.relations.clear()
     current.cdfMetadataFrom.clear()
   }
 
@@ -88,15 +115,102 @@ object StatementSnapshots {
     */
   @volatile private[spark] var afterReadForTesting: DeltaLog => Unit = (_: DeltaLog) => ()
 
-  /** `sql` as `spark` analyzes it. Each analysis resolves every Delta input again, which lists its log, so a statement
-    * analyzes one text once in a session until it takes a lock.
-    */
+  /** `sql` as `spark` analyzes it, analyzed once per statement in a session until it takes a lock. */
   def analyzed(spark: SparkSession, sql: String): LogicalPlan =
     Option(scope.get).fold(spark.sql(sql).queryExecution.analyzed) { current =>
       current.plans.collectFirst { case (session, text, plan) if (session eq spark) && text == sql => plan }.getOrElse {
-        val plan = spark.sql(sql).queryExecution.analyzed
+        val plan = rows(current, spark, spark.sessionState.sqlParser.parsePlan(sql)).queryExecution.analyzed
         current.plans += ((spark, sql, plan))
         plan
       }
     }
+
+  /** `spark.sql(sql)`, a new analysis that reads each table the statement already resolved as it resolved it. */
+  def frame(spark: SparkSession, sql: String): DataFrame =
+    Option(scope.get).fold(spark.sql(sql))(rows(_, spark, spark.sessionState.sqlParser.parsePlan(sql)))
+
+  /** `spark.table(name)`, read as the statement already resolved it. */
+  def table(spark: SparkSession, name: String): DataFrame =
+    Option(scope.get).fold(spark.table(name)) { current =>
+      rows(current, spark, UnresolvedRelation(spark.sessionState.sqlParser.parseMultipartIdentifier(name)))
+    }
+
+  private def rows(current: Scope, spark: SparkSession, parsed: LogicalPlan): DataFrame = {
+    val relations = current.relations.collectFirst { case (session, known) if session eq spark => known }.getOrElse {
+      val known: Relations = mutable.Map.empty
+      current.relations += ((spark, known))
+      known
+    }
+    val substituted = CTESubstitution(parsed)
+    StreamingDatasetAccess.ofRows(spark, if (shared(substituted)) resolve(spark, substituted, relations) else parsed)
+  }
+
+  // A write, a stream or a read with options, in the query or a CTE's body, resolves its tables itself.
+  private def shared(substituted: LogicalPlan): Boolean =
+    !substituted.exists(node => node.isInstanceOf[Command] || node.isInstanceOf[InsertIntoStatement]) &&
+      !readsWithOptions(substituted)
+
+  private def readsWithOptions(parsed: LogicalPlan): Boolean =
+    parsed.collectWithSubqueries {
+      case relation: UnresolvedRelation if relation.isStreaming || !relation.options.isEmpty => relation
+    }.nonEmpty
+
+  // Whether `relation` reads a table with options, which its key in Spark's relation cache does not record.
+  private def withOptions(relation: LogicalPlan): Boolean = relation.exists {
+    case scan: DataSourceV2Relation     => !scan.options.isEmpty
+    case unresolved: UnresolvedRelation => unresolved.isStreaming || !unresolved.options.isEmpty
+    case _                              => false
+  }
+
+  // Whether a persistent view that `plan` reads reads a table with options in its body.
+  private def viewReadsWithOptions(spark: SparkSession, plan: LogicalPlan): Boolean =
+    plan.collectWithSubqueries { case view: View if !view.isTempView => view.desc.viewText }.flatten.exists { text =>
+      readsWithOptions(CTESubstitution(spark.sessionState.sqlParser.parsePlan(text)))
+    }
+
+  /** `substituted`, a query whose CTEs are substituted, with its tables resolved, each from `relations` while it holds
+    * there. Spark resolves the tables of one query through a relation cache of the same keys, so a cached table
+    * resolves exactly as a second mention of it would: views, CHAR padding and pinned versions included. A table read
+    * with options is kept out of `relations`, and a query that fails with them or whose persistent views read a table
+    * with options is resolved again without them, as Spark resolves it.
+    */
+  private def resolve(spark: SparkSession, substituted: LogicalPlan, relations: Relations): LogicalPlan =
+    SparkSessionAccess.withActiveSession(spark) {
+      val tables = spark.sessionState.analyzer.ResolveRelations
+      def resolved(plan: LogicalPlan): LogicalPlan =
+        tables(plan).transformAllExpressionsWithPruning(_.containsPattern(PLAN_EXPRESSION)) {
+          case subquery: SubqueryExpression => subquery.withNewPlan(resolved(subquery.plan))
+        }
+      def attempt(known: Iterable[((Seq[String], Option[TimeTravelSpec]), LogicalPlan)]) =
+        AnalysisContext.withNewAnalysisContext {
+          val cache = AnalysisContext.get.relationCache
+          cache ++= known
+          val plan = resolved(substituted)
+          plan -> cache.toList.filterNot { case (_, relation) => withOptions(relation) }
+        }
+      // A view's body is checked as it resolves, so a table that stood in for one it reads with options can fail it.
+      val shared = Try(attempt(relations.filter { case ((_, pinned), relation) =>
+        pinned.isDefined || unchanged(relation)
+      })).toOption.filterNot { case (plan, _) => viewReadsWithOptions(spark, plan) }
+      shared match {
+        case Some((plan, cached)) =>
+          relations.clear()
+          relations ++= cached
+          plan
+        case None =>
+          val (alone, own) = attempt(Nil)
+          relations ++= own
+          alone
+      }
+    }
+
+  // Whether each Delta table of `relation` still has the snapshot it was resolved at as its log's latest load.
+  private def unchanged(relation: LogicalPlan): Boolean = relation.collectLeaves().forall {
+    case scan: DataSourceV2Relation =>
+      scan.table match {
+        case delta: DeltaTableV2 => delta.deltaLog.unsafeVolatileSnapshot eq delta.initialSnapshot
+        case _                   => true
+      }
+    case _ => true
+  }
 }

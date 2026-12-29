@@ -584,6 +584,30 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
     }
     val simple = attempts.filterNot(_._2.exists(_.lookup.isDefined))
     val proofs = if (simple.nonEmpty) simple else attempts.take(1)
+    // In a clocked repair, an input that traces every key column directly keeps its own groups when each other
+    // changed input reaches the remaining columns through one lookup of its owners, as a dimension reaches a fact's
+    // days: that lookup supplies every key column of the owners it matches.
+    def matchKind(step: Lookup): Option[Class[_]] = step.matches(step.joinKey, step.joinKey) match {
+      case e @ (_: EqualNullSafe | _: EqualTo) => Some(e.getClass)
+      case _                                   => None
+    }
+    val widened = bindCalendar.nonEmpty && !useCurrentOwner && simple.nonEmpty && attempts.size > simple.size && {
+      val indices = attempts.head._2.indices
+      attempts.forall(_._2.size == indices.size) &&
+      indices.exists(i => attempts.forall(_._2(i).lookup.isEmpty)) &&
+      indices.forall { i =>
+        val arms  = attempts.map(_._2(i))
+        val steps = arms.flatMap(_.lookup)
+        arms.map(a => a.source -> a.attributes).distinct.size == 1 && (steps.isEmpty || {
+          val first = steps.head
+          steps.forall { step =>
+            step.previous.isEmpty && !step.includeImages && (step.owner eq first.owner) &&
+            step.joinKey.semanticEquals(first.joinKey) && matchKind(step).nonEmpty &&
+            matchKind(step) == matchKind(first)
+          } && arms.forall(_.key.semanticEquals(arms.head.key))
+        })
+      }
+    }
     if (
       proofs.isEmpty || (!allowTaggedOwners && calendarDomain.isEmpty && !proofs.exists(
         _._2.exists(_.key.references.nonEmpty)
@@ -636,7 +660,7 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
     val feeds = changed.iterator.map { source =>
       source -> direct.get(source).flatMap(_.changes).getOrElse(cdf(source)).queryExecution.analyzed
     }.toMap
-    val scans = proofs.head._2.indices.map { index =>
+    def scans(proofs: Seq[(Attribute, Seq[Arm])], widen: Boolean) = proofs.head._2.indices.map { index =>
       val Arm(source, _, attrs, lookup, replay) = proofs.head._2(index)
       val delta = replay.fold(feeds(source)) { plan =>
         AppendOnlyProjection
@@ -676,12 +700,30 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
             Union(Seq(currentKeys, changedKeys))
           } else currentKeys
       }
-      owners(lookup)
+      proofs.flatMap(_._2(index).lookup).headOption.filter(_ => widen) match {
+        case Some(step) =>
+          // The owners the changed keys match, with every key column. A column this input reads directly is the
+          // join key itself, which every matched owner equals.
+          val probe =
+            Project(Seq(Alias(through(proofs.head._2(index).key, attrs, columns), "openivm_lookup_key")()), delta)
+          val matched =
+            Join(pin(step.owner), probe, LeftSemi, Some(step.matches(step.joinKey, probe.output.head)), JoinHint.NONE)
+          Project(
+            proofs.map { case (output, arms) => Alias(arms(index).lookup.fold(step.joinKey)(_.output), output.name)() },
+            matched
+          )
+        case None => owners(lookup)
+      }
     }
-    val unique  = scans.groupBy(_.canonicalized).values.map(_.head).toSeq
-    val keys    = Distinct(Union(unique))
-    val changes = StreamingDatasetAccess.ofRows(spark, keys)
-    val rows    = StreamingDatasetAccess.ofRows(spark, current)
+    def keyRelation(proofs: Seq[(Attribute, Seq[Arm])], widen: Boolean): DataFrame = {
+      val unique = scans(proofs, widen).groupBy(_.canonicalized).values.map(_.head).toSeq
+      StreamingDatasetAccess.ofRows(spark, Distinct(Union(unique)))
+    }
+    // A widened proof only refines the keys of a proof that holds without it.
+    val changes =
+      if (widened) scala.util.Try(keyRelation(attempts, widen = true)).getOrElse(keyRelation(proofs, widen = false))
+      else keyRelation(proofs, widen = false)
+    val rows = StreamingDatasetAccess.ofRows(spark, current)
     Right(changes -> rows)
   } catch {
     case NonFatal(e) =>

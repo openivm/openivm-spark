@@ -14,6 +14,7 @@ import org.openivm.spark.commands.ExplainCreateMaterializedViewCommand
 import org.openivm.spark.commands.AdvanceMaterializedViewSourceVersionsCommand
 import org.openivm.spark.commands.RefreshMaterializedViewCommand
 import org.openivm.spark.commands.RefreshMaterializedViewFullCommand
+import org.openivm.spark.commands.ResumeMaterializedViewInputsCommand
 import org.openivm.spark.commands.ShowMaterializedViewRefreshSqlCommand
 import org.openivm.spark.commands.ShowQueryLogCommand
 import org.openivm.spark.commands.ShowRefreshProfileCommand
@@ -175,6 +176,14 @@ private[parser] class IvmAstBuilder(session: SparkSession, delegate: ParserInter
       statementHash = RewriteLineage.sha256Utf8(sqlText)
     )
   }
+
+  override def visitResumeMaterializedViewInputs(
+      ctx: IvmSqlBaseParser.ResumeMaterializedViewInputsContext
+  ): AnyRef =
+    ResumeMaterializedViewInputsCommand(
+      toTableIdentifier(ctx.multipartIdentifier()),
+      statementHash = RewriteLineage.sha256Utf8(sqlText)
+    )
 
   override def visitDropMaterializedView(
       ctx: IvmSqlBaseParser.DropMaterializedViewContext

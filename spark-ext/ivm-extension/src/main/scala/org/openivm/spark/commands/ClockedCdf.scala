@@ -5,13 +5,14 @@ import org.apache.spark.sql.{DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.analysis.EliminateSubqueryAliases
 import org.apache.spark.sql.catalyst.expressions.{CurrentDate, CurrentTimestamp, Literal, Now}
 import org.apache.spark.sql.catalyst.optimizer.{InlineCTE, PushDownPredicates}
-import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
+import org.apache.spark.sql.catalyst.plans.logical.{LocalRelation, LogicalPlan}
 import org.apache.spark.sql.catalyst.util.DateTimeUtils
 import org.apache.spark.sql.delta.{DeltaLog, Snapshot}
 import org.apache.spark.sql.delta.files.TahoeFileIndex
 import org.apache.spark.sql.execution.FileSourceScanExec
 import org.apache.spark.sql.execution.columnar.InMemoryRelation
 import org.apache.spark.sql.functions.{col, expr}
+import org.apache.spark.sql.openivm.StreamingDatasetAccess
 import org.apache.spark.sql.types.{DataType, StructType, TimestampType}
 import org.openivm.spark.common._
 import org.openivm.spark.compiler.{CompiledRefresh, SparkTimeTravelSql}
@@ -26,6 +27,11 @@ import scala.util.Try
   */
 private[commands] object ClockedCdf {
   val Property = "_ivm_clocked_cdf_v1"
+
+  /** Why a refresh did not run a clocked program: a whole-table replacement rewrote an input in a range the refresh
+    * could not read as the difference of its rows (#574).
+    */
+  val InputReplacedReason = "clocked_input_replaced"
 
   private[commands] final case class MissingPriorInputFile(source: String, cause: Throwable, raced: Boolean = false)
       extends RuntimeException(cause)
@@ -431,7 +437,7 @@ private[commands] object ClockedCdf {
           s"Clocked CDF source '$name' does not match the recorded Delta identity at version $start"
         )
       }
-      val before = batches.map { batch =>
+      val verified = batches.map { batch =>
         val name = batch.baseTable
         val s    = inputs(name)
         require(
@@ -441,7 +447,7 @@ private[commands] object ClockedCdf {
         )
         if (appends.nonEmpty) {
           require(appends(name) == CdfChangeAvailability.ProvenAppend(s.dataPath, s.tableId))
-          batch
+          (batch, false, false)
         } else {
           val log = collected
             .get(name)
@@ -449,6 +455,10 @@ private[commands] object ClockedCdf {
             .orElse(locked.get(name).map(_.log))
             .orElse(DeltaTableVersion.deltaLogOption(spark, name))
             .getOrElse(throw new IllegalStateException(s"Clocked CDF source '$name' has no readable Delta log"))
+          val feed      = !LogInputs.isLogInput(log)
+          var keepsRows = !aged.contains(batch)
+          // A staged feed can hold any change.
+          var retracts = aged.contains(batch)
           // The signed feed carries every row a RESTORE changes, such as one that takes an upstream view's failed
           // refresh back out. Only a commit that changes how rows are read refuses (#441).
           val start = CdfCreateSnapshots.verifyChanges(
@@ -459,11 +469,29 @@ private[commands] object ClockedCdf {
             allowMaintenance = true,
             read = read.get(name),
             keepContract = true,
-            startUnread = !plan.readsPriorInputs
+            startUnread = !plan.readsPriorInputs,
+            observe = (previous, actions) => {
+              keepsRows &&= DeltaSourceChanges.addsNoChangeRows(previous, actions, feed)
+              retracts ||= DeltaSourceChanges.mayRetract(actions)
+            }
           )
-          batch.copy(startVersionExclusive = start)
+          (batch.copy(startVersionExclusive = start), keepsRows, retracts)
         }
       }
+      val before = verified.map(_._1)
+      // An input whose pending commits only rewrite files, record maintenance or change properties that do not
+      // govern how rows are read, as OPTIMIZE, VACUUM and ALTER TABLE ... SET TBLPROPERTIES do, has no change rows.
+      // Its reader returns them as a scan the optimizer cannot prove empty, so every join the feed reaches would
+      // read its other inputs first (#507).
+      val keptRows = verified.collect { case (batch, true, _) => batch.baseTable }.toSet
+      if (keptRows.nonEmpty) profile.appendStep("clocked_rows_kept", s"inputs=${keptRows.size}", 0L)
+      // An update of only columns the plan does not read leaves images that cancel, yet each would name a key to
+      // repair (#544). Only a range that can take a row out holds such images.
+      val cancelling =
+        if (CdfNetChangeGrouping.valueDetermined(plan.frozen))
+          verified.collect { case (batch, false, true) => batch.baseTable }.toSet
+        else Set.empty[String]
+      if (cancelling.nonEmpty) profile.appendStep("change_images_netted", s"inputs=${cancelling.size}", 0L)
       // Rebind only the before-image files. The signed feed and the published
       // watermark still describe the entire interval collected by the caller.
       val agedNames = aged.keysIterator.map(_.baseTable).toSet
@@ -553,7 +581,24 @@ private[commands] object ClockedCdf {
             // other rows, so such a batch is read again byte for byte (#562).
             val logInput = aged.get(batch).isEmpty && collected.get(batch.baseTable).isEmpty &&
               LogInputs.logOf(spark, source.dataPath).isDefined
-            if (exact || !ExactChanges.rereads(spark, logInput, rows)) rows else read(byteExact = true)
+            val feed = if (exact || !ExactChanges.rereads(spark, logInput, rows)) rows else read(byteExact = true)
+            // The same columns as an empty relation let the optimizer drop each join the feed reaches.
+            if (keptRows(batch.baseTable))
+              StreamingDatasetAccess.ofRows(
+                spark,
+                LocalRelation(feed.queryExecution.analyzed.output.map(_.newInstance()))
+              )
+            else if (cancelling(batch.baseTable)) {
+              val netted = NetProjection.withoutCancelledImages(feed, projected(source).fieldNames.toSeq)
+              // Images that all cancel change no row. Beside other changed inputs, read them as a kept input's empty
+              // relation, so a plan keys its repair on the inputs that changed.
+              if (batches.count(b => !unread.contains(b.baseTable)) > 1 && netted.isEmpty)
+                StreamingDatasetAccess.ofRows(
+                  spark,
+                  LocalRelation(feed.queryExecution.analyzed.output.map(_.newInstance()))
+                )
+              else netted
+            } else feed
           },
           appends.nonEmpty || insertOnly,
           slice => writeSlice(current, slice),

@@ -18,11 +18,14 @@ import org.apache.spark.sql.functions.{coalesce, col, least, lit, sum, when}
 import org.apache.spark.sql.types._
 import org.openivm.spark.common.{
   CdfChangeAvailability,
+  DeltaCommitClassifier,
   DeltaTableVersion,
   FeatureGate,
+  LakehouseRoots,
   MvCatalog,
   MvMetadata,
-  RefreshProfileCatalog
+  RefreshProfileCatalog,
+  RefreshProfileRow
 }
 import org.openivm.spark.common.rocksdb.OpenIvmStateSync
 
@@ -33,7 +36,10 @@ import org.openivm.spark.common.rocksdb.OpenIvmStateSync
 case class VerifyMaterializedViewCommand(name: TableIdentifier, refreshId: Option[String]) extends LeafRunnableCommand {
   override val output: Seq[Attribute] = VerifyMaterializedView.schema
 
-  override def run(spark: SparkSession): Seq[Row] = Seq(VerifyMaterializedView.verify(spark, name, refreshId))
+  override def run(spark: SparkSession): Seq[Row] = {
+    LakehouseRoots.bindForRead(spark, name, "Materialized view")
+    Seq(VerifyMaterializedView.verify(spark, name, refreshId))
+  }
 }
 
 private[commands] object VerifyMaterializedView {
@@ -47,8 +53,10 @@ private[commands] object VerifyMaterializedView {
   val TieAware = "tie_aware"
 
   val EvidenceNotFound             = "REFRESH_EVIDENCE_NOT_FOUND"
+  val EvidenceExpired              = "REFRESH_EVIDENCE_EXPIRED"
   val InputNotDelta                = "INPUT_NOT_DELTA"
   val InputBindingLogical          = "INPUT_BINDING_LOGICAL"
+  val InputCompensationUnavailable = "INPUT_COMPENSATION_UNAVAILABLE"
   val InputReplaced                = "INPUT_REPLACED"
   val InputVersionUnavailable      = "INPUT_VERSION_UNAVAILABLE"
   val InputFilesUnavailable        = "INPUT_FILES_UNAVAILABLE"
@@ -139,48 +147,98 @@ private[commands] object VerifyMaterializedView {
       target: String,
       requested: Option[String]
   ): Either[(String, String), (String, JsonNode)] = {
-    val recorded = evidence(spark, MvCommandHelper.metaName(meta.name))
+    val view = MvCommandHelper.metaName(meta.name)
     requested match {
       case Some(id) =>
-        recorded.filter(_._1 == id) match {
+        evidence(spark, view).filter(_._1 == id) match {
           case Seq(only) => Right(only)
-          case Seq()     => Left(EvidenceNotFound -> s"Refresh $id of $target recorded no refresh evidence")
-          case _         => Left(Unreplayable.EvidenceUnsupported -> s"Refresh $id of $target has duplicate evidence")
+          case Seq() =>
+            expiredAt(spark, meta, id) match {
+              case Some(at) =>
+                Left(
+                  EvidenceExpired -> (s"Refresh $id of $target ran at $at, before the refresh profile's retention " +
+                    s"(${FeatureGate.ProfileRetentionKey}) began, and was not the view's latest, so its evidence " +
+                    "was dropped")
+                )
+              case None =>
+                Left(
+                  EvidenceNotFound -> (s"Refresh $id of $target recorded no refresh evidence that the refresh " +
+                    s"profile keeps: ${FeatureGate.ProfileRetentionKey} keeps older evidence only for a view's latest " +
+                    "refresh")
+                )
+            }
+          case _ => Left(Unreplayable.EvidenceUnsupported -> s"Refresh $id of $target has duplicate evidence")
         }
       case None =>
         def wroteCurrentVersion(row: JsonNode): Boolean =
           row.path("mv_version").asLong(-1L) == meta.lastVersion && text(row, "mv_path").contains(meta.location)
-        recorded.lastOption match {
-          case Some(latest @ (_, row)) if wroteCurrentVersion(row) => Right(latest)
-          case Some((id, _)) =>
-            Left(
-              EvidenceNotFound -> (s"The refresh that committed version ${meta.lastVersion} of $target recorded no " +
-                s"refresh evidence; the newest evidence is of refresh $id. Refresh with " +
-                s"${FeatureGate.ProfileRefreshKey}=true, or name a refresh with AT REFRESH")
-            )
+        // The latest command's evidence is read by itself. Only when it did not commit the current version is the rest
+        // of the view's evidence read, to name the newest.
+        latest(spark, view).filter { case (_, row) => wroteCurrentVersion(row) } match {
+          case Some(current) => Right(current)
           case None =>
-            Left(
-              EvidenceNotFound ->
-                s"No refresh of $target recorded refresh evidence. Refresh with ${FeatureGate.ProfileRefreshKey}=true"
-            )
+            evidence(spark, view).lastOption match {
+              case Some(newest @ (_, row)) if wroteCurrentVersion(row) => Right(newest)
+              case Some((id, _)) =>
+                Left(
+                  EvidenceNotFound -> (s"The refresh that committed version ${meta.lastVersion} of $target recorded " +
+                    s"no refresh evidence; the newest evidence is of refresh $id. Refresh with " +
+                    s"${FeatureGate.ProfileRefreshKey}=true, or name a refresh with AT REFRESH")
+                )
+              case None =>
+                Left(
+                  EvidenceNotFound ->
+                    s"No refresh of $target recorded refresh evidence. Refresh with ${FeatureGate.ProfileRefreshKey}=true"
+                )
+            }
         }
     }
   }
 
-  /** Every refresh evidence row recorded for `view`, oldest first, by refresh id. Opening a refresh profile that does
-    * not exist would create it, so none is read then.
-    */
-  private def evidence(spark: SparkSession, view: String): Seq[(String, JsonNode)] = {
+  // Opening a refresh profile that does not exist would create it, so none is read then.
+  private def profiled(spark: SparkSession): Boolean = {
     OpenIvmStateSync.maybeRestore(spark)
-    if (!new File(RefreshProfileCatalog.dbPath(spark), "CURRENT").isFile) Seq.empty
-    else
-      RefreshProfileCatalog.scanAll(spark).flatMap { row =>
-        if (row.stepName != RefreshEvidence.StepName) None
+    new File(RefreshProfileCatalog.dbPath(spark), "CURRENT").isFile
+  }
+
+  private def parsed(row: RefreshProfileRow): Option[(String, JsonNode)] =
+    Try(json.readTree(row.detail)).toOption.map(row.refreshId -> _)
+
+  /** The evidence of the latest command on `view`, by refresh id. */
+  private def latest(spark: SparkSession, view: String): Option[(String, JsonNode)] =
+    if (!profiled(spark)) None else RefreshProfileCatalog.latestEvidence(spark, view).flatMap(parsed)
+
+  /** Every refresh evidence row the refresh profile keeps for `view`, oldest first, by refresh id. */
+  private def evidence(spark: SparkSession, view: String): Seq[(String, JsonNode)] =
+    if (!profiled(spark)) Seq.empty else RefreshProfileCatalog.evidence(spark, view).flatMap(parsed)
+
+  /** When refresh `id` of `meta` ran, if that was before the refresh profile's retention began: the CREATE that built
+    * the view, or a refresh whose commit to the view's table names it.
+    */
+  private def expiredAt(spark: SparkSession, meta: MvMetadata, id: String): Option[java.time.Instant] = {
+    val retention = FeatureGate.profileRetentionMs(spark)
+    if (retention <= 0L) None
+    else {
+      val cutoff = System.currentTimeMillis() - retention
+      val ranAt =
+        if (meta.properties.get(MvMetadata.CreateRefreshIdKey).contains(id)) Option(meta.createdAt).map(_.getTime)
         else
-          Try(json.readTree(row.detail)).toOption
-            .filter(node => text(node, "view").contains(view))
-            .map(row.refreshId -> _)
-      }
+          Try {
+            DeltaLog
+              .forTable(spark, new Path(meta.location))
+              .getChanges(0L, failOnDataLoss = false)
+              .flatMap(_._2.collectFirst { case info: CommitInfo => info })
+              .find { info =>
+                info.userMetadata
+                  .flatMap(DeltaCommitClassifier.refreshEvidence)
+                  .flatMap(_.get("id"))
+                  .flatMap(DeltaCommitClassifier.refreshIdOf)
+                  .contains(id)
+              }
+              .map(_.timestamp.getTime)
+          }.toOption.flatten
+      ranAt.filter(_ < cutoff).map(java.time.Instant.ofEpochMilli)
+    }
   }
 
   private def check(
@@ -269,7 +327,10 @@ private[commands] object VerifyMaterializedView {
         Left(ReplayRefused -> describe(error))
     }
 
-  /** Why an input, or the view's own committed version, cannot be read at the version `row` recorded for it. */
+  /** Why an input, or the view's own committed version, cannot be read at the version `row` recorded for it. A
+    * skipChangeCommits input read from its snapshot is checked at that version, and with every generation of the
+    * skipped-change compensation its refresh read.
+    */
   private def unpinned(
       spark: SparkSession,
       row: JsonNode,
@@ -277,19 +338,22 @@ private[commands] object VerifyMaterializedView {
       refreshId: String
   ): Option[(String, String)] = {
     val inputs = sources(row).iterator.map { source =>
-      val name    = text(source, "name").getOrElse("")
-      val binding = text(source, "binding")
+      val name     = text(source, "name").getOrElse("")
+      val binding  = text(source, "binding")
+      val snapshot = fromSnapshot(source)
       (text(source, "path"), text(source, "table_id"), long(source, "version")) match {
-        case _ if binding.contains("logical") =>
+        case _ if binding.contains("logical") && !snapshot =>
           Some(
-            InputBindingLogical -> (s"Refresh $refreshId reads $name with skipChangeCommits, from rows the view " +
-              "retained rather than from a Delta version")
+            InputBindingLogical -> (s"Refresh $refreshId reads $name with skipChangeCommits from a copy of its rows " +
+              "that the view retains, rather than from a Delta version")
           )
         case (None, _, _) | (_, None, _) =>
           Some(InputNotDelta -> s"$name is not a Delta table, so refresh $refreshId recorded no version of it")
-        case (Some(path), Some(tableId), Some(version)) if binding.exists(Pinned) =>
+        case (Some(path), Some(tableId), Some(version)) if snapshot || binding.exists(Pinned) =>
           val identity = renamed(spark, source, name, path, tableId)
-          identity.orElse(unreadable(spark, name, path, tableId, version, input = true))
+          identity
+            .orElse(unreadable(spark, name, path, tableId, version, input = true))
+            .orElse(if (snapshot) uncompensated(spark, source, name, refreshId) else None)
         case _ =>
           Some(Unreplayable.InputNotPinned -> s"Refresh $refreshId did not record which version of $name it read")
       }
@@ -305,6 +369,31 @@ private[commands] object VerifyMaterializedView {
       }
     }
   }
+
+  /** Whether `source` is a skipChangeCommits input that its refresh read from its snapshot, corrected by the
+    * compensation its cut names, rather than from a copy of its rows the view retains.
+    */
+  private def fromSnapshot(source: JsonNode): Boolean =
+    text(source, "binding").contains("logical") && !source.has("history_id") &&
+      text(source, "accepted_source").exists(DeltaInputs.SnapshotSources)
+
+  /** Why a generation of the skipped-change compensation that refresh `refreshId` read for the snapshot input `name` is
+    * no longer the table OpenIVM wrote: gone, another table, changed by a commit that does not keep its rows, or
+    * missing a file. A compensation the evidence cannot describe is left to the replay, which refuses it.
+    */
+  private def uncompensated(
+      spark: SparkSession,
+      source: JsonNode,
+      name: String,
+      refreshId: String
+  ): Option[(String, String)] =
+    Try(SkippedCompensation.recorded(source)).toOption.flatten.iterator
+      .flatMap(_.generations)
+      .map(generation => generation -> SkippedCompensation.unavailable(spark, generation))
+      .collectFirst { case (generation, Some(detail)) =>
+        InputCompensationUnavailable -> (s"The skipped-change compensation at ${generation.path} that refresh " +
+          s"$refreshId read for $name $detail, so VERIFY cannot rebuild the rows that input accepted")
+      }
 
   /** Why a tracked input's name no longer resolves to the Delta table the refresh read, if it does not. */
   private def renamed(

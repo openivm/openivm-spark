@@ -440,6 +440,37 @@ abstract class AntiJoinStrictScenarios extends SemiAntiStrictScenarios("anti-joi
     }
   }
 
+  it("maintains DISTINCT and GROUP BY over two anti-joins by recomputing each group a change reaches") {
+    val (a, b) = inputs(
+      "sas_two",
+      "('a', 1, 'x'), ('a', 2, 'y'), ('b', 3, 'z'), ('c', 4, 'w'), ('d', NULL, 'n'), ('e', 5, 'q')",
+      "('q', 9, 1)"
+    )
+    val absent =
+      s"NOT EXISTS (SELECT 1 FROM $b y WHERE y.k = x.k) AND NOT EXISTS (SELECT 1 FROM $b z WHERE z.k2 = x.k2)"
+    maintained(
+      (a, b),
+      Seq(
+        "sas_two_distinct" -> s"SELECT DISTINCT x.k FROM $a x WHERE $absent",
+        "sas_two_grouped"  -> s"SELECT x.k, COUNT(*) AS n FROM $a x WHERE $absent GROUP BY x.k"
+      ),
+      Seq(
+        "INSERT INTO sas_two_b VALUES ('zz', 1, 1)",
+        "INSERT INTO sas_two_b VALUES ('zz', 2, 1)",
+        "UPDATE sas_two_b SET k2 = 3 WHERE k2 = 1",
+        "INSERT INTO sas_two_b VALUES ('c', 7, 1)",
+        "INSERT INTO sas_two_a VALUES ('f', 9, 'p'), ('g', 8, 'r')",
+        "UPDATE sas_two_a SET k2 = 6 WHERE k = 'b'",
+        "INSERT INTO sas_two_b VALUES (NULL, NULL, 1)",
+        "INSERT INTO sas_two_a VALUES ('h', NULL, 's'), ('i', 2, 't')",
+        "DELETE FROM sas_two_b WHERE k = 'zz'",
+        "DELETE FROM sas_two_a WHERE k = 'a' AND k2 = 1",
+        "UPDATE sas_two_b SET k2 = 5 WHERE k = 'q'",
+        "DELETE FROM sas_two_b"
+      )
+    )
+  }
+
   it("refuses semi-joins it can't keep exact, naming the reason and a fix") {
     val (a, b) = inputs("sas_refused", "('a', 1, 'x')", "('a', 1, 1)")
     Seq(
@@ -456,8 +487,6 @@ abstract class AntiJoinStrictScenarios extends SemiAntiStrictScenarios("anti-joi
         "so each correlation's NULLs decide its result",
       s"SELECT x.* FROM $a x LEFT ANTI JOIN $b y ON x.k IS NOT DISTINCT FROM y.k" -> "matches NULL to NULL with <=>",
       (s"SELECT x.k FROM $a x WHERE NOT EXISTS (SELECT 1 FROM $b y WHERE y.k = x.k) AND " +
-        s"NOT EXISTS (SELECT 1 FROM $b z WHERE z.k2 = x.k2)") -> "more than one anti-join or NOT IN",
-      (s"SELECT DISTINCT x.k FROM $a x WHERE NOT EXISTS (SELECT 1 FROM $b y WHERE y.k = x.k) AND " +
         s"NOT EXISTS (SELECT 1 FROM $b z WHERE z.k2 = x.k2)") -> "more than one anti-join or NOT IN"
     ).foreach { case (query, reason) =>
       withClue(query) {

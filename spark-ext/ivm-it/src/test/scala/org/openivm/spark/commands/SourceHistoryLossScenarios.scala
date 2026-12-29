@@ -9,11 +9,11 @@ import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
   * stored rows against the input versions its last refresh recorded (#363). Once VACUUM removed a source's history the
   * view had not read, that proof read files that no longer exist: after a maintenance commit on the view's own table,
   * or in a new session, as every scheduled dbt run starts, every refresh failed with Spark's raw FILE_NOT_EXIST. A
-  * same-SQL CREATE OR REPLACE, as dbt's --full-refresh issues, kept such views stale, and any other view too, such as a
-  * ROW_NUMBER window or a view grouped by a number, which INCREMENTAL STRICT then refused on every refresh. Each view
-  * now rebuilds under AUTO from current snapshots, as for lost history, INCREMENTAL STRICT refuses that recompute with
-  * cdf_change_data_unavailable before any write, and a same-SQL CREATE OR REPLACE rebuilds it under either policy,
-  * after which it refreshes incrementally, also from a new driver.
+  * same-SQL CREATE OR REPLACE kept such views stale, and any other view too, such as a ROW_NUMBER window or a view
+  * grouped by a number, which INCREMENTAL STRICT then refused on every refresh. Each view now rebuilds under AUTO from
+  * current snapshots, as for lost history, INCREMENTAL STRICT refuses that recompute with cdf_change_data_unavailable
+  * before any write, and a same-SQL CREATE OR REPLACE rebuilds it under either policy, after which it refreshes
+  * incrementally, also from a new driver.
   */
 abstract class SourceHistoryLossScenarios(slug: String)
     extends IvmParitySpecBase(slug)
@@ -96,14 +96,15 @@ abstract class SourceHistoryLossScenarios(slug: String)
     views
   }
 
-  /** INCREMENTAL STRICT refuses the recompute lost history needs before any write, and a same-SQL CREATE OR REPLACE,
-    * as dbt's --full-refresh issues, rebuilds the view.
+  /** INCREMENTAL STRICT refuses the recompute lost history needs before any write and names REFRESH ... FULL, and a
+    * same-SQL CREATE OR REPLACE rebuilds the view too.
     */
   private def refusesThenRebuilds(view: String, query: String): Unit = {
     val version = backingVersion(view)
     val refused = intercept[Exception](refresh(view))
     refused.getMessage should include("INCREMENTAL STRICT refuses a full refresh")
     refused.getMessage should include("cdf_change_data_unavailable")
+    refused.getMessage should include("Recompute it in place with REFRESH MATERIALIZED VIEW")
     backingVersion(view) shouldBe version
     create(view, "INCREMENTAL STRICT", query, orReplace = true)
     assertMvCorrect(view, query)

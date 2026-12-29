@@ -121,8 +121,10 @@ private[commands] object ClockWindow extends PredicateHelper {
   private def bound(input: String, d: Demand): Bound =
     Bound(input, d.row, d.floor, d.strict, d.nulls, d.alternatives.map(bound(input, _)))
 
-  /** An input that no clock window bounds, with the bytes of its current Delta snapshot. */
-  final case class Lookup(input: String, bytes: Long)
+  /** An input that no clock window bounds, with the bytes of its current Delta snapshot and, where a refresh keeps
+    * aggregates of such inputs as state, why it keeps none of this one ([[MaintainedReads.blocker]]).
+    */
+  final case class Lookup(input: String, bytes: Long, unmaintained: Option[String] = None)
 
   /** An input that no clock window bounds and whose rows reach the result only by matching `keys`, with the bytes of
     * its current Delta snapshot.
@@ -131,6 +133,9 @@ private[commands] object ClockWindow extends PredicateHelper {
 
   final case class Refusal(code: String, detail: String) {
     def message: String = s"$code: $detail"
+
+    /** Whether the strategy would maintain the view, clock and all, but for the size of an input it reads. */
+    def capacity: Boolean = code == UnboundedInput || code == ProbeTooLarge
   }
 
   /** How CREATE classifies a view it maintains as CLOCK_WINDOW_RECOMPUTE. */
@@ -151,6 +156,7 @@ private[commands] object ClockWindow extends PredicateHelper {
           s"input ${large.input} is not bounded by a lower-bound clock window such as " +
             "`event_time >= current_timestamp() - INTERVAL 168 HOURS`, so each refresh would read it whole, and its " +
             s"${human(large.bytes)} exceed ${admission.limitSetting} (${human(admission.limit)}). " +
+            large.unmaintained.fold("")(why => s"It isn't kept as aggregate state instead because $why. ") +
             "Bound its rows by such a window, read it through a smaller view, or raise the limit."
         )
       }
@@ -192,11 +198,14 @@ private[commands] object ClockWindow extends PredicateHelper {
   /** Why CREATE would not choose this strategy, given a verdict computed without refusing oversized lookups. */
   def refusal(verdict: Either[Refusal, Admission]): Option[Refusal] = verdict.fold(Some(_), oversizedRefusal)
 
-  /** `findings` with `refusal` as a reason of its own, right after the first clock reason or else last. */
+  /** `findings` with `refusal` as a reason of its own, right after the first clock reason or else last. A refusal only
+    * for an input's size leaves clock reasons saying the clock can stay ([[Incrementalization.boundedClock]]).
+    */
   def withFinding(findings: Seq[Finding], refusal: Option[Refusal]): Seq[Finding] =
     refusal.fold(findings) { r =>
-      val (before, after) = findings.splitAt(findings.indexWhere(_.clock) + 1 match {
-        case 0  => findings.size
+      val worded = if (r.capacity) findings.map(Incrementalization.boundedClock(_, r.code)) else findings
+      val (before, after) = worded.splitAt(worded.indexWhere(_.clock) + 1 match {
+        case 0  => worded.size
         case at => at
       })
       (before :+ Finding(r.code, r.detail)) ++ after
@@ -238,12 +247,13 @@ private[commands] object ClockWindow extends PredicateHelper {
       views.foreach(windowed.add)
       val reads = node.putArray("lookups")
       lookups.foreach { lookup =>
-        reads
+        val entry = reads
           .addObject()
           .put("input", lookup.input)
           .put("lookup_bytes", lookup.bytes)
           .put("max_lookup_bytes", limit)
           .put("oversized", lookup.bytes > limit)
+        lookup.unmaintained.foreach(entry.put("not_maintained_because", _))
       }
       val keyed = node.putArray("probes")
       probes.foreach { probe =>
@@ -936,8 +946,9 @@ private[commands] object ClockWindow extends PredicateHelper {
     val sourceOf = WindowRefreshSources
       .resolve(spark, sources)
       .getOrElse(return scala.util.Left(Refusal(Unsupported, "two inputs share one table name")))
-    // SELECT DISTINCT is a GROUP BY of every column, which a maintained read keeps as state like any other.
-    val inlined  = ReplaceDistinctWithAggregate(InlineCTE(alwaysInline = true)(analyzed))
+    // SELECT DISTINCT is a GROUP BY of every column, and COUNT_IF, BOOL_OR and BOOL_AND are a COUNT, a MAX and a MIN,
+    // which a maintained read keeps as state like any other.
+    val inlined  = MaintainedReads.normalized(ReplaceDistinctWithAggregate(InlineCTE(alwaysInline = true)(analyzed)))
     val windowed = mutable.Map.empty[String, Boolean]
     val proof =
       new Proof(
@@ -945,17 +956,27 @@ private[commands] object ClockWindow extends PredicateHelper {
         clockConstants(inlined),
         input => windowed.getOrElseUpdate(input, windowedView(spark, input, Set.empty))
       )
-    val plan = proof.visit(inlined, Nil)
+    val visited = proof.visit(inlined, Nil)
     if (proof.unhandled.nonEmpty)
       return scala.util.Left(
         Refusal(Unsupported, s"the query reads ${proof.unhandled.distinct.mkString(", ")}, not a Delta table")
       )
     // An input read whole only through aggregates it keeps as state is neither a lookup nor a windowed view, and a probe
-    // read only through one is no probe.
-    val detection =
-      if (maintain)
-        MaintainedReads.detect(plan, sourceOf, proof.whole.toSeq, proof.probes.map(_._1).zip(proof.probed).toSeq)
-      else MaintainedReads.Detection.Empty
+    // read only through one is no probe. An aggregate with a COUNT(DISTINCT) is kept once split as Spark splits it; the
+    // view keeps the split only where it keeps another input as state.
+    val (plan, detection) =
+      if (!maintain) visited -> MaintainedReads.Detection.Empty
+      else {
+        val wholeReads = proof.whole.toSeq
+        val keyedReads = proof.probes.map(_._1).zip(proof.probed).toSeq
+        val unsplit    = MaintainedReads.detect(visited, sourceOf, wholeReads, keyedReads)
+        val candidates = MaintainedReads.identities((wholeReads ++ keyedReads).map(_._2))
+        val split      = MaintainedReads.splitDistinct(visited, sourceOf, candidates, unsplit.summarized)
+        val detected =
+          if (split eq visited) unsplit else MaintainedReads.detect(split, sourceOf, wholeReads, keyedReads)
+        if (unsplit.inputs.subsetOf(detected.inputs) && detected.inputs != unsplit.inputs) split -> detected
+        else visited                                                                             -> unsplit
+      }
     val kept = detection.inputs
     // A read of an input whole makes it a lookup, whatever keys its other reads use.
     val whole = proof.lookups.distinct.filterNot(kept)
@@ -968,7 +989,11 @@ private[commands] object ClockWindow extends PredicateHelper {
       case Some(input) => return scala.util.Left(Refusal(Unsupported, s"$input is not a Delta table"))
       case None        => ()
     }
-    val lookups = whole.map(input => Lookup(input, sizes(input).get))
+    val lookups = whole.map { input =>
+      val reads = proof.whole.collect { case (read, leaf) if read == input => leaf }.toSeq
+      val why   = if (maintain) MaintainedReads.blocker(plan, sourceOf, input, reads, detection.summarized) else None
+      Lookup(input, sizes(input).get, why)
+    }
     val probes = keyed.map(_._1).distinct.map { input =>
       Probe(input, keyed.filter(_._1 == input).flatMap(_._2).map(render).distinct.toVector, sizes(input).get)
     }

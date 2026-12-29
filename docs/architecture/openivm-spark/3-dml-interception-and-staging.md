@@ -783,7 +783,11 @@ view created later starts after them.
    `spark.openivm.gc.orphanGracePeriod` (default `24h`), left by drivers that stopped between
    writing and recording a location, and mirrored telemetry spans under
    `spark.openivm.telemetry.oneLakeDir` older than `spark.openivm.telemetry.oneLakeDir.retention`
-   (default `7d`). The sweep touches only the file system.
+   (default `7d`). Before deleting a stage, GC checks that no other operation holds the root
+   barrier and no staging registration has finished since the scan began. An INSERT can write
+   a stage before the scan and register it before the asynchronous snapshot commits, without
+   changing the stage's age. A stale plan leaves deletion to a later scan; telemetry expiry
+   is independent of staging registrations.
 
 State-sync publishes keep the newest `spark.openivm.stateSync.retainGenerations` (default `10`,
 minimum `2`) committed generations, plus no snapshot or pending marker older than them, deleting
