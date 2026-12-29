@@ -1390,7 +1390,7 @@ object FeatureGate {
     spark.conf
       .getOption(AppendStateSummariesEnabledKey)
       .orElse(spark.sparkContext.getConf.getOption(AppendStateSummariesEnabledKey))
-      .exists(_.trim.equalsIgnoreCase("true"))
+      .forall(_.trim.equalsIgnoreCase("true"))
 
   def maintainedDeltasEnabled(spark: SparkSession): Boolean =
     spark.conf
