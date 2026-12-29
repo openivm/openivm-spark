@@ -1,7 +1,7 @@
 package org.openivm.spark.commands
 
 import org.apache.spark.OpenIvmCostCountBus
-import org.apache.spark.scheduler.{SparkListener, SparkListenerEvent}
+import org.apache.spark.scheduler.{SparkListener, SparkListenerEvent, SparkListenerJobStart}
 import org.apache.spark.sql.{AnalysisException, DataFrame, SparkSession}
 import org.apache.spark.sql.delta.actions.CommitInfo
 import org.apache.spark.sql.execution.{QueryExecution, SparkPlan, SparkPlanInfo}
@@ -188,6 +188,41 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
       // The rejected side is followed by one read of the other side, which exceeds the budget too.
       sc.statusTracker.getJobIdsForGroup(group).length should be <= 2 + fallbacks.toInt
     }
+  }
+
+  it("measures the build sides of one query together") {
+    import org.apache.spark.sql.execution.joins.BudgetedHashJoinExec
+    import org.openivm.spark.optimizer.BroadcastBoundedSides
+    val s = spark.newSession()
+    s.conf.set("spark.sql.adaptive.enabled", "false")
+    s.conf.set("spark.sql.autoBroadcastJoinThreshold", "-1")
+    s.conf.set("spark.sql.defaultSizeInBytes", "1024")
+    s.conf.set(BroadcastBoundedSides.BudgetKey, "10485760")
+    // Each lookup waits until both of them have a job. Measured one after the other, the first times out.
+    StrictWindowCdfSpec.jobs = new java.util.concurrent.CountDownLatch(2)
+    def lookup = {
+      val rows = s.range(0, 5, 1, 1).selectExpr("id AS k")
+      s.createDataFrame(
+        rows.rdd.mapPartitions { it =>
+          if (!StrictWindowCdfSpec.jobs.await(60, java.util.concurrent.TimeUnit.SECONDS))
+            throw new IllegalStateException("The other build side was not being measured")
+          it
+        },
+        rows.schema
+      )
+    }
+    val query =
+      s.range(20).selectExpr("id AS k").join(lookup, Seq("k"), "left_semi").join(lookup, Seq("k"), "left_semi")
+    val joins = query.queryExecution.executedPlan.collect { case j: BudgetedHashJoinExec => j }
+    joins.size shouldBe 2
+    val listener = new SparkListener {
+      override def onJobStart(job: SparkListenerJobStart): Unit = StrictWindowCdfSpec.jobs.countDown()
+    }
+    OpenIvmCostCountBus.drain(s.sparkContext)
+    s.sparkContext.addSparkListener(listener)
+    try query.collect().map(_.getLong(0)).sorted.toList shouldBe (0L until 5L).toList
+    finally s.sparkContext.removeSparkListener(listener)
+    all(joins.map(_.metrics("fallback").value)) shouldBe 0L
   }
 
   it("broadcasts a few text or composite keys whatever the memory page size") {
@@ -1699,4 +1734,8 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
     check("UPDATE sw_shared_items SET visible=false WHERE k=1", unchanged = false)
     check("INSERT INTO sw_shared_items VALUES (2,6,'c',true,3)", unchanged = false)
   }
+}
+
+object StrictWindowCdfSpec {
+  @volatile private var jobs: java.util.concurrent.CountDownLatch = _
 }

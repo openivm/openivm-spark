@@ -1,5 +1,7 @@
 package org.apache.spark.sql.execution.joins
 
+import java.util.concurrent.{ExecutionException, Future => JFuture}
+
 import com.google.common.io.{ByteStreams, CountingOutputStream}
 
 import org.apache.spark.SparkEnv
@@ -10,11 +12,11 @@ import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{Attribute, BindReferences, Expression, UnsafeProjection, UnsafeRow}
 import org.apache.spark.sql.catalyst.optimizer.{BuildLeft, BuildRight, BuildSide}
-import org.apache.spark.sql.catalyst.plans.{JoinType, LeftSemi}
-import org.apache.spark.sql.execution.{BinaryExecNode, LeafExecNode, RDDScanExec, SparkPlan}
+import org.apache.spark.sql.catalyst.plans.{Inner, JoinType, LeftSemi}
+import org.apache.spark.sql.execution.{BinaryExecNode, LeafExecNode, RDDScanExec, SparkPlan, SQLExecution}
 import org.apache.spark.sql.execution.exchange.EnsureRequirements
 import org.apache.spark.sql.execution.metric.{SQLMetric, SQLMetrics}
-import org.apache.spark.util.Utils
+import org.apache.spark.util.{ThreadUtils, Utils}
 import org.openivm.spark.optimizer.BroadcastBoundedSides
 
 /** Statistics only nominate a build side. Ship the measured Spark hash table, or that of the rows a few probe rows
@@ -49,47 +51,69 @@ case class BudgetedHashJoinExec(
     )
   }
 
+  private def build     = if (buildSide == BuildLeft) left else right
+  private def buildKeys = if (buildSide == BuildLeft) leftKeys else rightKeys
+
+  @transient private lazy val budget =
+    BroadcastBoundedSides.budget(session.sessionState.conf, domainBudget).min((8L << 30) - 1)
+  // Keep nested joins and their shuffle dependencies if the parent falls back.
+  @transient private lazy val buildRows = scan(build, build.execute(), "measured build side")
+
+  /** Measured in the background, as Spark builds its own broadcasts. The joins of one query then measure their build
+    * sides together, and not each after the join below it.
+    */
+  @transient private lazy val measuredBuild: JFuture[Option[Broadcast[HashedRelation]]] = {
+    val limit = budget
+    SQLExecution.withThreadLocalCaptured(session, BudgetedHashJoinExec.measuring) {
+      collect(buildRows, limit).flatMap(ship(_, buildKeys, build.output, limit))
+    }
+  }
+
+  override protected def doPrepare(): Unit = if (budget > 0L) measuredBuild
+
   private def executeJoin(): RDD[InternalRow] = {
-    val budget = BroadcastBoundedSides.budget(session.sessionState.conf, domainBudget).min((8L << 30) - 1)
-    val (build, buildKeys, probe, probeKeys) =
-      if (buildSide == BuildLeft) (left, leftKeys, right, rightKeys) else (right, rightKeys, left, leftKeys)
+    val (probe, probeKeys, probeSide) =
+      if (buildSide == BuildLeft) (right, rightKeys, BuildRight) else (left, leftKeys, BuildLeft)
     def joined(join: SparkPlan => SparkPlan => SparkPlan, buildInput: SparkPlan, probeInput: SparkPlan) =
       if (buildSide == BuildLeft) join(buildInput)(probeInput) else join(probeInput)(buildInput)
-    // Keep nested joins and their shuffle dependencies if the parent falls back.
-    lazy val buildRows = scan(build, build.execute(), "measured build side")
     lazy val probeRows = scan(probe, probe.execute(), "measured probe side")
-    def broadcast(table: Broadcast[HashedRelation], probeInput: SparkPlan): RDD[InternalRow] =
+    def broadcast(side: BuildSide, buildInput: SparkPlan, probeInput: SparkPlan): RDD[InternalRow] =
       joined(
-        l => r => BroadcastHashJoinExec(leftKeys, rightKeys, joinType, buildSide, condition, l, r),
-        BudgetedBroadcastInput(build.output, table),
+        l => r => BroadcastHashJoinExec(leftKeys, rightKeys, joinType, side, condition, l, r),
+        buildInput,
         probeInput
       ).execute()
 
     if (budget > 0L) {
-      collect(buildRows, budget).flatMap(ship(_, buildKeys, build.output, budget)) match {
-        case Some(table) => return broadcast(table, probe)
+      val measured =
+        try measuredBuild.get()
+        catch { case e: ExecutionException if e.getCause != null => throw e.getCause }
+      measured match {
+        case Some(table) => return broadcast(buildSide, BudgetedBroadcastInput(build.output, table), probe)
         case None        =>
           // Every join type here keeps only the build rows that match. Of a large lookup probed by a few changed rows
           // these can fit, and finding them doesn't shuffle the lookup.
           for {
             few  <- collect(probeRows, budget)
             keys <- ship(few, probeKeys, probe.output, budget)
-            found <- collect(
-              BroadcastHashJoinExec(
-                buildKeys,
-                probeKeys,
-                LeftSemi,
-                BuildRight,
-                None,
-                buildRows,
-                BudgetedBroadcastInput(probe.output, keys)
-              ),
-              budget
-            )
-            table <- ship(found, buildKeys, build.output, budget)
           } {
-            val local = sparkContext.parallelize(few.rows.toIndexedSeq, 1)
-            return broadcast(table, RDDScanExec(probe.output, local, "measured probe rows"))
+            val probed = BudgetedBroadcastInput(probe.output, keys)
+            // An inner join can build either side, so it needs no separate pass for the matches.
+            if (joinType == Inner) return broadcast(probeSide, buildRows, probed)
+            for {
+              found <- collect(
+                BroadcastHashJoinExec(buildKeys, probeKeys, LeftSemi, BuildRight, None, buildRows, probed),
+                budget
+              )
+              table <- ship(found, buildKeys, build.output, budget)
+            } {
+              val local = sparkContext.parallelize(few.rows.toIndexedSeq, 1)
+              return broadcast(
+                buildSide,
+                BudgetedBroadcastInput(build.output, table),
+                RDDScanExec(probe.output, local, "measured probe rows")
+              )
+            }
           }
       }
     }
@@ -179,6 +203,11 @@ case class BudgetedHashJoinExec(
 
   override protected def withNewChildrenInternal(l: SparkPlan, r: SparkPlan): BudgetedHashJoinExec =
     copy(left = l, right = r)
+}
+
+object BudgetedHashJoinExec {
+  // A nested join is waited for in its parent's thread, so a limit on the threads could block every one of them.
+  private lazy val measuring = ThreadUtils.newDaemonCachedThreadPool("openivm-measured-join")
 }
 
 private final case class Measured(rows: Array[InternalRow], bytes: Long)
