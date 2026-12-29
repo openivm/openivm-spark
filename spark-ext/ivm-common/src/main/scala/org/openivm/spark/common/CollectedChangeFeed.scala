@@ -114,11 +114,13 @@ private[spark] object CollectedChangeFeed {
     // Delta's reader rebuilds the start version to check its change feed. Log cleanup can remove the commits that
     // rebuild it while the range remains; a later snapshot with its metadata then stands in (#313).
     def startState(start: Long): Option[Snapshot] =
-      try Some(StatementSnapshots.at(snapshot.deltaLog, start))
-      catch {
-        case NonFatal(missing) if CdfChangeAvailability.isChangeDataUnavailable(missing) =>
-          DeltaCommitClassifier.stateAt(snapshot.deltaLog, start, snapshot)
-      }
+      if (StatementSnapshots.hasCdfMetadata(snapshot, start)) Some(snapshot)
+      else
+        try Some(StatementSnapshots.at(snapshot.deltaLog, start))
+        catch {
+          case NonFatal(missing) if CdfChangeAvailability.isChangeDataUnavailable(missing) =>
+            DeltaCommitClassifier.stateAt(snapshot.deltaLog, start, snapshot)
+        }
     def read(start: Long, end: Long, schema: Snapshot): DataFrame =
       CDCReader
         .changesToBatchDF(
