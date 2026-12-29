@@ -9857,7 +9857,10 @@ case class RefreshMaterializedViewCommand(
         lagBeforeCollection.isEmpty && !changeFeedSources.forall(lockedUpstreamOf(_).nonEmpty) &&
         meta.sourceTables.map(_.split("\\.").last.toLowerCase(java.util.Locale.ROOT)).distinct.size ==
         meta.sourceTables.distinct.size &&
-        JoinedCdfCut.rereadsInputs(meta.refreshType, Try(currentDefinition(meta)).toOption)
+        JoinedCdfCut.rereadsInputs(
+          meta.refreshType,
+          Try(StatementSnapshots.frame(spark, meta.querySql).queryExecution.analyzed).toOption
+        )
       // Retain the snapshots that determined the change ranges, including quiet
       // inputs. A later lookup can observe a commit outside this refresh, or a
       // name that now resolves to another physical table.
