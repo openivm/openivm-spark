@@ -2996,10 +2996,11 @@ every input is bounded:
   and `MIN` Spark runs them as. So does `COUNT(DISTINCT ...)` without `FILTER`,
   once split as Spark's optimizer splits it: the state keeps a row per group and
   distinct argument value, which a delete removes with that value's last input
-  row, and each refresh counts those rows. A single scalar `COUNT(column)` over
+  row, and each refresh counts those rows. A single scalar `COUNT(*)` or `COUNT(column)` over
   positional `UNION ALL` branches that each read a different input can use one
   count per branch. Each refresh pins each input independently and adds the
-  counts; duplicate non-null values count once per occurrence. This split
+  counts. `COUNT(*)` counts every row, including duplicates and NULL-valued rows;
+  `COUNT(column)` excludes NULL values. Empty branches contribute zero. This split
   does not apply to `COUNT(DISTINCT column)` or `UNION DISTINCT`.
   A grouped inner equijoin of two distinct direct inputs on matching INT or
   BIGINT columns can also use independent state. Each side groups by its join
