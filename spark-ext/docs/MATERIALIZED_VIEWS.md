@@ -1450,7 +1450,11 @@ metadata changes, a skipped commit with explicit change images can contribute
 just its preimages/deletes and postimages/inserts. Unchanged rows copied by an
 UPDATE cancel in the net. This shortcut still checks the original data and
 deletion-vector files; absent explicit images use the file difference instead.
-Log-mode inputs continue to use that difference. Refresh each view within its inputs'
+Log-mode inputs continue to use that difference. For matching scalar projections,
+one signed grouping computes both directions, reading each removed and added
+file image once. A sparse update that rewrites an entire file still has to read
+both images: the Delta log does not say which copied rows differ. Complex
+projections retain the exact two-direction comparison. Refresh each view within its inputs'
 `delta.deletedFileRetentionDuration` after a change commit, a compaction or a
 `VACUUM`, as exact inputs already require. Otherwise it refuses with
 `[OPENIVM_INPUT_REBASELINE_REQUIRED]` before anything advances, naming
