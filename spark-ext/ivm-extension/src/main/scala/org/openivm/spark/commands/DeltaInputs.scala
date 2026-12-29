@@ -1992,9 +1992,16 @@ private[commands] object DeltaInputs extends Logging {
         )
       }
       if (start < 0L || targetOnly) false
-      else if (retained)
-        Try(plan(verify = true)).failed.toOption.exists(CdfChangeAvailability.isChangeDataUnavailable)
-      else if (hadSkips) false
+      else if (retained) {
+        val log         = DeltaLog.forTable(spark, new Path(entry.path("path").asText()))
+        val verifiedGap = Try(plan(verify = true)).failed.toOption.exists(CdfChangeAvailability.isChangeDataUnavailable)
+        val baselineReadable =
+          Try(log.getSnapshotAt(start).metadata.id).toOption.contains(entry.path("table_id").asText())
+        val commitsUnreadable =
+          Try(log.getChanges(start + 1L, failOnDataLoss = true).map(_._1).toVector).failed.toOption
+            .exists(CdfChangeAvailability.isChangeDataUnavailable)
+        verifiedGap && (baselineReadable || commitsUnreadable)
+      } else if (hadSkips) false
       else Try(plan(verify = false).provablyAppendOnly).getOrElse(false)
     }
   }
