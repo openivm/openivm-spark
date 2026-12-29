@@ -182,6 +182,8 @@ object FeatureGate {
 
   val StreamingLifecycleAdmissionTimeoutKey: String =
     "spark.openivm.streaming.lifecycleAdmissionTimeout"
+  val StreamingStatePartitionsKey: String =
+    "spark.openivm.streaming.statePartitions"
   val StreamingRepairExpiredCommittedBatchReplayKey: String =
     "spark.openivm.streaming.repairExpiredCommittedBatchReplay"
 

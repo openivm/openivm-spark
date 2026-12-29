@@ -41,7 +41,7 @@ class StreamingTableRuntimeSpec extends AnyFunSpec with StreamingTableTestFixtur
   }
 
   private def cleanupStreamingTarget(target: String): Unit = {
-    spark.streams.active.filter(_.name.startsWith("openivm_streaming_")).foreach(_.stop())
+    StreamingTableRegistry.activeQueries(spark).filter(_.name.startsWith("openivm_streaming_")).foreach(_.stop())
     if (spark.catalog.tableExists(target))
       StreamingTableManager.drop(spark, Seq(target), ifExists = false)
   }
@@ -77,36 +77,43 @@ class StreamingTableRuntimeSpec extends AnyFunSpec with StreamingTableTestFixtur
       }
     }
 
-    it("writes a Delta projection/filter in the caller session without changing caller configuration") {
-      val source = "strt_projection_source"
-      val target = "strt_projection_target"
-      createSource(source)
-      val stateProvider = spark.conf.getOption("spark.sql.streaming.stateStore.providerClass")
-      val query         = readStream(source).where("id >= 2").select("id", "value", "part")
+    it("writes a Delta projection/filter in the caller session when state partitions are inherited") {
+      val partitionKey = FeatureGate.StreamingStatePartitionsKey
+      val previous     = spark.conf.getOption(partitionKey)
+      spark.conf.set(partitionKey, "inherit")
+      try {
+        val source = "strt_projection_source"
+        val target = "strt_projection_target"
+        createSource(source)
+        val stateProvider = spark.conf.getOption("spark.sql.streaming.stateStore.providerClass")
+        val query         = readStream(source).where("id >= 2").select("id", "value", "part")
 
-      val status = createStreaming(
-        target,
-        query,
-        s"SELECT id, value, part FROM STREAM $source WHERE id >= 2"
-      )
+        val status = createStreaming(
+          target,
+          query,
+          s"SELECT id, value, part FROM STREAM $source WHERE id >= 2"
+        )
 
-      status.status shouldBe "initializing"
-      status.queryId should not be empty
-      val manifest = StreamingTableMetadata.readManifest(
-        spark,
-        StreamingTableMetadata.resolveDeltaTarget(spark, Seq(target), requireTableIdMarker = true)
-      )
-      manifest.sourcePaths should not be empty
-      manifest.semanticJson should include("\"provider\":\"delta\"")
-      manifest.semanticJson should include("\"deltaPath\"")
-      val native = process(status)
-      native.sparkSession should be theSameInstanceAs spark
-      spark.streams.active.map(_.id.toString) should contain(status.queryId.get)
-      spark.conf.getOption("spark.sql.streaming.stateStore.providerClass") shouldBe stateProvider
+        status.status shouldBe "initializing"
+        status.queryId should not be empty
+        val manifest = StreamingTableMetadata.readManifest(
+          spark,
+          StreamingTableMetadata.resolveDeltaTarget(spark, Seq(target), requireTableIdMarker = true)
+        )
+        manifest.sourcePaths should not be empty
+        manifest.semanticJson should include("\"provider\":\"delta\"")
+        manifest.semanticJson should include("\"deltaPath\"")
+        val native = process(status)
+        native.sparkSession should be theSameInstanceAs spark
+        StreamingTableRegistry.activeQueries(spark).map(_.id.toString) should contain(status.queryId.get)
+        spark.conf.getOption("spark.sql.streaming.stateStore.providerClass") shouldBe stateProvider
 
-      appendRows(source, "(1, 'skip', 'a'), (2, 'keep', 'b'), (2, 'again', 'b')")
-      native.processAllAvailable()
-      assertBagEqual(target, "SELECT 2 AS id, 'keep' AS value, 'b' AS part UNION ALL SELECT 2, 'again', 'b'")
+        appendRows(source, "(1, 'skip', 'a'), (2, 'keep', 'b'), (2, 'again', 'b')")
+        native.processAllAvailable()
+        assertBagEqual(target, "SELECT 2 AS id, 'keep' AS value, 'b' AS part UNION ALL SELECT 2, 'again', 'b'")
+      } finally {
+        previous.fold(spark.conf.unset(partitionKey))(spark.conf.set(partitionKey, _))
+      }
     }
 
     it("creates catalog-native partitioned LOCATION targets with table properties and a manifest") {
@@ -194,8 +201,8 @@ class StreamingTableRuntimeSpec extends AnyFunSpec with StreamingTableTestFixtur
 
       statuses.take(2).map(_.queryId).distinct.size shouldBe 1
       statuses.last.queryId should not be empty
-      spark.streams.active.map(_.name).count(_.startsWith("openivm_streaming_")) should be >= 2
-      statuses.flatMap(_.queryId).foreach(id => Option(spark.streams.get(id)).foreach(_.stop()))
+      StreamingTableRegistry.activeQueries(spark).map(_.name).count(_.startsWith("openivm_streaming_")) should be >= 2
+      statuses.flatMap(_.queryId).foreach(id => StreamingTableRegistry.queryById(spark, id).foreach(_.stop()))
     }
 
     it("admits healthy concurrent creates after pre-lock analysis outlives the stop budget") {
@@ -270,7 +277,7 @@ class StreamingTableRuntimeSpec extends AnyFunSpec with StreamingTableTestFixtur
         spark.catalog.tableExists(target) shouldBe false
         plannedPath.foreach(path => pathExists(path) shouldBe false)
         StreamingDependencyCatalog.lookup(spark, identity) shouldBe None
-        spark.streams.active.exists(_.name.startsWith("openivm_streaming_")) shouldBe false
+        StreamingTableRegistry.activeQueries(spark).exists(_.name.startsWith("openivm_streaming_")) shouldBe false
       } finally {
         release.countDown()
         owner.join(5000L)

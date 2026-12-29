@@ -364,8 +364,8 @@ class StreamingTableRebuildRecoverySpec extends AnyFunSpec with StreamingTableTe
       unchangedA.deltaTableId shouldBe originalA.deltaTableId
       spark.catalog.tableExists(a) shouldBe true
       spark.catalog.tableExists(b) shouldBe true
-      aStatus.queryId.flatMap(id => Option(spark.streams.get(id))).exists(_.isActive) shouldBe true
-      bStatus.queryId.flatMap(id => Option(spark.streams.get(id))).exists(_.isActive) shouldBe true
+      aStatus.queryId.flatMap(id => StreamingTableRegistry.queryById(spark, id)).exists(_.isActive) shouldBe true
+      bStatus.queryId.flatMap(id => StreamingTableRegistry.queryById(spark, id)).exists(_.isActive) shouldBe true
     }
 
     it("recovers a missing root dependency record while preserving descendant cleanup") {

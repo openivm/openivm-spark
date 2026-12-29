@@ -27,7 +27,7 @@ import org.apache.spark.sql.delta.DeltaLog
 import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.connector.read.streaming.SparkDataStream
 import org.apache.spark.sql.streaming.{OutputMode, Trigger}
-import org.apache.spark.sql.types.{DataType, Metadata, StructField, StructType}
+import org.apache.spark.sql.types.{DataType, Metadata, MetadataBuilder, StructField, StructType}
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
 
 import java.nio.charset.StandardCharsets
@@ -312,9 +312,11 @@ object StreamingTableDefinition {
     """(?i)(['"]?(?:password|secret|token|access[_-]?key|credential|""" +
       """private[_-]?key|keytab|oauth|sas)['"]?\s*(?:=|:)\s*['"]?)([^,'"\s)]+)"""
   )
-  private val CommonExpressionIdClass = "org.apache.spark.sql.catalyst.expressions.CommonExpressionId"
-  private val CommonExpressionIdToken = "<common-expression-id>"
-  private val MaxAuditValueLength     = 512
+  private val SparkDatasetMetadataKeys    = Seq("__dataset_id", "__col_position")
+  private val SparkDatasetMetadataPattern = Pattern.compile("""metadata:("(?:\\.|[^"\\])*")""")
+  private val CommonExpressionIdClass     = "org.apache.spark.sql.catalyst.expressions.CommonExpressionId"
+  private val CommonExpressionIdToken     = "<common-expression-id>"
+  private val MaxAuditValueLength         = 512
   private val LegacyCommonExpressionIdPattern = Pattern.compile(
     """product:org\.apache\.spark\.sql\.catalyst\.expressions\.CommonExpressionId""" +
       """\(\[value:java\.lang\.Long:"-?\d+",value:java\.lang\.Boolean:"(?:true|false)"\]\)"""
@@ -788,9 +790,27 @@ object StreamingTableDefinition {
 
   private def normalizeLegacyPlan(plan: String): String = {
     val withoutExpressionIds = LegacyCommonExpressionIdPattern.matcher(plan).replaceAll(CommonExpressionIdToken)
-    val withoutLeading       = LeadingReclassifiedOptionPattern.matcher(withoutExpressionIds).replaceAll("")
+    val withoutDatasetIds    = normalizeSparkDatasetMetadata(withoutExpressionIds)
+    val withoutLeading       = LeadingReclassifiedOptionPattern.matcher(withoutDatasetIds).replaceAll("")
     val withoutTrailing      = TrailingReclassifiedOptionPattern.matcher(withoutLeading).replaceAll("")
     SoleReclassifiedOptionPattern.matcher(withoutTrailing).replaceAll("")
+  }
+
+  private def normalizeSparkDatasetMetadata(plan: String): String = {
+    val matcher = SparkDatasetMetadataPattern.matcher(plan)
+    val result  = new StringBuffer
+    while (matcher.find()) {
+      val encoded = matcher.group(1)
+      val cleaned = Try {
+        val metadata = Mapper.readTree(encoded).asText()
+        val node     = Mapper.readTree(metadata).deepCopy[ObjectNode]()
+        SparkDatasetMetadataKeys.foreach(node.remove)
+        jsonString(Mapper.writeValueAsString(node))
+      }.getOrElse(encoded)
+      matcher.appendReplacement(result, java.util.regex.Matcher.quoteReplacement(s"metadata:$cleaned"))
+    }
+    matcher.appendTail(result)
+    result.toString
   }
 
   def redactText(text: String): String =
@@ -1325,7 +1345,7 @@ object StreamingTableDefinition {
       s"unresolved-alias:${encodeExpression(alias.child)}"
     case attribute: Attribute =>
       s"attribute:${jsonString(attribute.name)}:${attribute.dataType.catalogString}:${attribute.nullable}:" +
-        s"${encodeSeq(attribute.qualifier)}:${jsonString(attribute.metadata.json)}"
+        s"${encodeSeq(attribute.qualifier)}:${jsonString(semanticMetadata(attribute.metadata))}"
     case subquery: SubqueryExpression =>
       s"expression:${expression.getClass.getName}(" +
         s"args=${encodeSeq(expression.productIterator.toSeq.map(encodeValue))},subquery=${encodePlan(subquery.plan)})"
@@ -1414,11 +1434,17 @@ object StreamingTableDefinition {
       .map(field => s"${jsonString(field.name)}:${field.dataType.catalogString}")
       .mkString("[", ",", "]")
 
+  private def semanticMetadata(metadata: Metadata): String = {
+    val builder = new MetadataBuilder().withMetadata(metadata)
+    SparkDatasetMetadataKeys.foreach(builder.remove)
+    builder.build().json
+  }
+
   private def attributesSignature(attributes: Seq[Attribute]): String =
     attributes
       .map(attribute =>
         s"${jsonString(attribute.name)}:${attribute.dataType.catalogString}:${attribute.nullable}:" +
-          s"${encodeSeq(attribute.qualifier)}:${jsonString(attribute.metadata.json)}"
+          s"${encodeSeq(attribute.qualifier)}:${jsonString(semanticMetadata(attribute.metadata))}"
       )
       .mkString("[", ",", "]")
 
