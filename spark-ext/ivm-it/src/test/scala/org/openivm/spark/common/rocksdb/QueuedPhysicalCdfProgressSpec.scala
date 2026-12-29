@@ -3,6 +3,7 @@ package org.openivm.spark.common.rocksdb
 import java.io.File
 
 import org.apache.spark.sql.DataFrame
+import org.apache.spark.sql.functions.{col, when}
 import org.openivm.spark.common.{
   CdfChangeBatch,
   CdfChangePropagation,
@@ -116,9 +117,14 @@ abstract class QueuedPhysicalCdfProgressScenarios(slug: String, tag: String, com
           sql(s"DELETE FROM $physical")
           mvDataVersion(up) shouldBe 1L
           spark.read.format("delta").option("versionAsOf", 1L).load(path).isEmpty shouldBe true
-          v0.write.format("delta").mode("append").save(path)
+          // Keep a real data change for the compiled program; the default case still
+          // tests progress when the queued delete and reinsert cancel exactly.
+          val replacement =
+            if (compiled) v0.withColumn("total", when(col("k") === 0, col("total") + 1L).otherwise(col("total")))
+            else v0
+          replacement.write.format("delta").mode("append").save(path)
           mvDataVersion(up) shouldBe 2L
-          assertBag(spark.read.format("delta").load(path), v0)
+          assertBag(spark.read.format("delta").load(path), replacement)
 
           // Execute the bounded read only after v2 exists: v2 cannot cancel v1 from outside the range.
           val bounded = cdf(path, 1L)
@@ -138,7 +144,8 @@ abstract class QueuedPhysicalCdfProgressScenarios(slug: String, tag: String, com
             .toSet shouldBe Set(1L -> "delete", 2L -> "insert")
           val deleted  = queued.where("_change_type = 'delete'").select(cols.head, cols.tail: _*)
           val inserted = queued.where("_change_type = 'insert'").select(cols.head, cols.tail: _*)
-          assertBag(inserted, deleted)
+          assertBag(deleted, v0)
+          assertBag(inserted, replacement)
 
           // These physical writes bypass the upstream refresh. Publish the
           // verified cut, leaving the consumer's watermark at v0 for replay.
@@ -179,10 +186,12 @@ abstract class QueuedPhysicalCdfProgressScenarios(slug: String, tag: String, com
               ) shouldBe 1
             }
           }
-          assertBag(
-            spark.read.format("delta").load(meta.location),
-            spark.read.format("delta").option("versionAsOf", originalVersion).load(meta.location)
-          )
+          if (compiled) mvDataVersion(name) should be > originalVersion
+          else
+            assertBag(
+              spark.read.format("delta").load(meta.location),
+              spark.read.format("delta").option("versionAsOf", originalVersion).load(meta.location)
+            )
           assertMvCorrect(name, meta.querySql)
         }
       }
@@ -214,12 +223,7 @@ abstract class QueuedPhysicalCdfProgressScenarios(slug: String, tag: String, com
 }
 
 class QueuedPhysicalCdfProgressSpec
-    extends QueuedPhysicalCdfProgressScenarios("queued-physical-cdf-progress", "qpc", compiled = true) {
-  // The upstream's rewrite only deletes and re-inserts its rows, a reload a refresh skips (#459). This variant asserts
-  // the compiled reads of those change rows; the default variant covers the skip.
-  override protected def extraSparkConf: Map[String, String] =
-    super.extraSparkConf + (FeatureGate.NetZeroReloadSkipEnabledKey -> "false")
-}
+    extends QueuedPhysicalCdfProgressScenarios("queued-physical-cdf-progress", "qpc", compiled = true)
 
 class QueuedPhysicalCdfDefaultProgressSpec
     extends QueuedPhysicalCdfProgressScenarios("queued-physical-cdf-default-progress", "qpd", compiled = false)
