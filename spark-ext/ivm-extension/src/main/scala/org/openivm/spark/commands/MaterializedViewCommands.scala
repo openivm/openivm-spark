@@ -10017,11 +10017,26 @@ case class RefreshMaterializedViewCommand(
         spark.sparkContext.getConf.getBoolean(AppendOnlyProjection.CdfUnionEnabledKey, true) &&
         AppendOnlyProjection.hasUnionAll(meta.querySql) && !SparkTimeTravelSql.hasSnapshotPin(meta.querySql)
       lazy val collectUnion = canBindCdf && !forcedFull && changeFeedSources.size > 1 && appendUnion
+      def unboundSource(source: String, cause: AnalysisException): IllegalArgumentException =
+        new IllegalArgumentException(
+          s"CDF source '$source' must be a whole Delta relation or a verified public MV projection",
+          cause
+        )
+
       // Evidence the query log records without profiling leaves the planner's analysis as it was.
       lazy val scopeQuery =
         lockedDefinition
           .orElse(evidenceQuery.filter(_ => profile.isActive))
-          .getOrElse(StatementSnapshots.frame(spark, meta.querySql).queryExecution.analyzed)
+          .getOrElse {
+            try StatementSnapshots.frame(spark, meta.querySql).queryExecution.analyzed
+            catch {
+              case e: AnalysisException =>
+                meta.sourceTables.find(source => MvProjectionSource.isProjection(spark, source)).foreach { source =>
+                  throw unboundSource(source, e)
+                }
+                throw e
+            }
+          }
       // The columns of a source the view reads: only their physical identity decides whether its change feed applies.
       def readColumns(source: String): Option[Set[String]] =
         Try(scopeQuery).toOption.flatMap(SourceColumnIdentity.referenced(_, source))
@@ -10611,11 +10626,6 @@ case class RefreshMaterializedViewCommand(
       val cdfChangeBatches   = changeBatches.collect { case b: CdfChangeBatch => b }
       lazy val layoutBatches = RefreshPolicyTransition.layoutBoundaries(spark, cdfChangeBatches, allMvsCached)
       lazy val wrapperResets = RefreshPolicyTransition.wrapperResets(spark, cdfChangeBatches, allMvsCached)
-      def unboundSource(source: String, cause: AnalysisException): IllegalArgumentException =
-        new IllegalArgumentException(
-          s"CDF source '$source' must be a whole Delta relation or a verified public MV projection",
-          cause
-        )
       // Matching a legacy registration analyzes the source, so a substitute that no longer analyzes is unbound.
       // Source fingerprints keep this binding by stored name, the one CREATE recorded them with.
       lazy val namedUpstreamBySource = meta.sourceTables.iterator.flatMap { source =>
