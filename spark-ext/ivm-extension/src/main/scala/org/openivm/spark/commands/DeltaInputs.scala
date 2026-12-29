@@ -1110,7 +1110,7 @@ private[commands] object DeltaInputs extends Logging {
       }
       // A reset restarts the accepted rows at its snapshot, so the earlier difference no longer applies.
       val prior      = if (reset.nonEmpty) None else compensation
-      val files      = change.toVector.flatMap(_.skippedFiles(spark))
+      val skipped    = change.filter(_.hasSkippedRows)
       val projection = rule.projection.get
       val columns    = projection.columns
       val restarted = copy(
@@ -1120,7 +1120,7 @@ private[commands] object DeltaInputs extends Logging {
         held = false
       )
       pruned.filter(_ => window.nonEmpty).foreach(RetainedFloor.requireCovers(view, name, _, clock))
-      if (prior.isEmpty && files.isEmpty) return restarted.copy(compensation = None)
+      if (prior.isEmpty && skipped.isEmpty) return restarted.copy(compensation = None)
       // A write OpenIVM did not make refuses the refresh before it advances, even one that reads none of the rows.
       prior.foreach(SkippedCompensation.verify(spark, _, view))
       // The rows a compensation dropped stay gone, so it keeps the floor it dropped them under, even through a re-cut
@@ -1138,11 +1138,14 @@ private[commands] object DeltaInputs extends Logging {
         case generations          => generations
       }
       val generations =
-        if (files.isEmpty) earlier
+        if (skipped.isEmpty) earlier
         else {
-          val plus  = files.map(f => projected(f._1)).reduce(_.unionByName(_))
-          val minus = files.map(f => projected(f._2)).reduce(_.unionByName(_))
-          SkippedCompensation.writeNonEmpty(spark, location, SkippedCompensation.net(plus, minus)) match {
+          val generation = skipped.get.prepareSkipped(spark) { files =>
+            val plus  = files.map(f => projected(f._1)).reduce(_.unionByName(_))
+            val minus = files.map(f => projected(f._2)).reduce(_.unionByName(_))
+            SkippedCompensation.writeNonEmpty(spark, location, SkippedCompensation.net(plus, minus))
+          }
+          generation match {
             case None => earlier
             case Some(added) =>
               val (before, overlap, after) =
