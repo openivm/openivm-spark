@@ -2109,6 +2109,17 @@ A clocked refresh checks the collected snapshots of aliases of the same
 Delta path before restoring an unpublished write. If their IDs or versions
 differ, retry `REFRESH`; the refused attempt leaves the target unchanged.
 
+For a single-source calendar ranking view in ordinary Delta CDF mode, target
+CDF becomes visible when Delta commits the rows, before OpenIVM acknowledges
+the source cut. If the driver stops there, retrying `REFRESH` acknowledges
+the proven final commit at its original clock and cut. It does not restore
+or rewrite the target: a reader checkpointed at that commit sees no recovery
+events. New source changes or a later clock can still produce new events.
+If the final receipt is missing or another writer changed the target,
+`calendar_publication_unproven` leaves both the target and the recorded cut
+unchanged. Preserve the Delta history and diagnose the mismatch rather than
+rewinding a consumer's checkpoint or treating the visible rows as acknowledged.
+
 In Delta CDF mode, a refresh checks its recorded direct MV dependencies,
 and CREATE checks the direct dependencies it resolves. The command fails
 with `does not acknowledge` while one of those upstream targets has

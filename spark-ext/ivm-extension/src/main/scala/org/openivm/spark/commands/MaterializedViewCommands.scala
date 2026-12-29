@@ -13584,12 +13584,36 @@ case class RefreshMaterializedViewCommand(
             rewrittenClock = update.uniformClock
             clockedTextWindow = update.textWindow
             clockWindowState = clockWindowClock
+            val program = clockedProgram.get
+            val calendarSource = for {
+              batch <- cdfChangeBatches.headOption
+              if cdfChangeBatches.size == 1 && meta.sourceTables == Seq(batch.baseTable)
+              if program.plan.reason == "calendar_window_partitions" && update.uniformClock.isEmpty &&
+                !program.pushedIntoUnions && policyChange.isEmpty && preparedSourceAdvance.isEmpty &&
+                frozenSources.isEmpty && connectedReplacements.isEmpty && settingsDrift.isEmpty &&
+                UnpublishedRefreshRecovery.calendarEligible(spark, name, meta)
+              source <- clockedCut.get(batch.baseTable) if source.version == batch.endVersionInclusive
+              if CdfCreateSnapshots.trackedAtCreate(
+                meta.properties,
+                batch.baseTable,
+                source.deltaLog.dataPath.toString,
+                source.metadata.id,
+                batch.startVersionExclusive
+              )
+            } yield source.metadata.id
             return applyBoundedCdf(
               cdfChangeBatches,
               update.step,
-              clockedProgram.get.state,
+              program.state,
               repaired = update.repaired()
-            )(update.write())
+            )(calendarSource.fold(update.write()) { id =>
+              RefreshCommitEvidence.calendarWrite(
+                spark,
+                program.state(ClockedCdf.Property),
+                EvaluationClock.recorded(evaluationClock).get(EvaluationClock.LastBound),
+                id
+              )(update.write())
+            })
           case Some(ClockedCdf.RangeUpdate(pinned, update)) =>
             return publishRanges(pinned, update, clockedProgram.get.state)
           // A lag makes the refresh ineligible whatever its plan; name it, so STRICT reports what repairs the view.
