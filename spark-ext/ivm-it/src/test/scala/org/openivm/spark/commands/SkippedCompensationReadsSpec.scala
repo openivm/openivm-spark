@@ -3,9 +3,9 @@ package org.openivm.spark.commands
 import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.delta.actions.AddCDCFile
 import org.openivm.spark.common.{DeltaSourceChanges, DeltaTableVersion}
-import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
+import org.openivm.spark.parity.base.CdfMode
 
-class SkippedCompensationReadsSpec extends IvmParitySpecBase("skipped-compensation-reads") with CdfMode {
+class SkippedCompensationReadsSpec extends VerifyMaterializedViewSpecBase("skipped-compensation-reads") with CdfMode {
   it("prepares a skipped update from its explicit change images without scanning copied rows") {
     val src = "scr_sparse_updates"
     sql(
@@ -24,10 +24,11 @@ class SkippedCompensationReadsSpec extends IvmParitySpecBase("skipped-compensati
     val end = log.update().version
     val cdc = log.getChanges(end, failOnDataLoss = true).next()._2.collect { case f: AddCDCFile => f }
     cdc should have size 1
-    def images(mode: String): (Vector[(Long, Long)], Vector[(Long, Long)]) = {
+    def images(mode: String, beforeRead: () => Unit = () => ()): (Vector[(Long, Long)], Vector[(Long, Long)]) = {
       val plan =
         DeltaSourceChanges.plan(log, before.metadata.id, before.version, end, mode, skip = true, managed = false)
       plan.prepareSkipped(spark) { sides =>
+        beforeRead()
         sides should have size 1
         val (plus, minus)                              = sides.head
         def read(rows: org.apache.spark.sql.DataFrame) = rows.collect().toVector.map(r => r.getLong(0) -> r.getLong(1))
@@ -42,7 +43,8 @@ class SkippedCompensationReadsSpec extends IvmParitySpecBase("skipped-compensati
     sql(s"INSERT INTO $src VALUES (17, 17)")
     refreshMv(mv)
     assertMvCorrect(mv, "SELECT id, id AS v FROM range(4096) UNION ALL SELECT 17L, 17L")
-    sql(s"VERIFY MATERIALIZED VIEW $mv").head().getAs[String]("status") shouldBe "PASS"
+    val replay = verify(mv)
+    withClue(replay.toString) { outcome(replay) shouldBe (("PASS", null)) }
     val data = new Path(log.dataPath, before.allFiles.head().path)
     val fs   = data.getFileSystem(spark.sessionState.newHadoopConf())
     val held = new Path(data.getParent, data.getName + ".held")
@@ -53,9 +55,8 @@ class SkippedCompensationReadsSpec extends IvmParitySpecBase("skipped-compensati
         data.getName
       )
     } finally fs.rename(held, data) shouldBe true
-    val file = new Path(log.dataPath, cdc.head.path)
-    file.getFileSystem(spark.sessionState.newHadoopConf()).delete(file, false) shouldBe true
-    val fallback = images("cdf")
+    val file     = new Path(log.dataPath, cdc.head.path)
+    val fallback = images("cdf", () => if (fs.exists(file)) { fs.delete(file, false) shouldBe true; () })
     fallback._1.sorted shouldBe raw._1.sorted
     fallback._2.sorted shouldBe raw._2.sorted
   }
