@@ -81,6 +81,9 @@ view, repeating the same `CREATE MATERIALIZED VIEW IF NOT EXISTS` rebuilds
 it from fresh inputs. The reservation is not permission to adopt the rows.
 Another registration, an unmarked file, a later commit or a missing receipt
 prevents removal. Managed-catalog CTAS keeps its catalog-specific lifecycle.
+Location checks include the target catalog's namespace and table inventory,
+even when it is not the current catalog. Overlapping locations and unreadable
+or location-opaque entries still prevent reservation or reclamation.
 
 ## License
 

@@ -3234,22 +3234,53 @@ private[commands] object MvCommandHelper {
       other == target || (includeNested && (ancestor(other, target) || ancestor(target, other)))
     }
     val sessionCatalog = "spark_catalog"
+    val targetCatalog  = dataIdent.catalog.getOrElse(spark.catalog.currentCatalog())
     val catalog        = spark.sharedState.externalCatalog
     val ownDatabase    = dataIdent.database.getOrElse(spark.catalog.currentDatabase)
     def isOwn(db: String, table: String) =
-      own && db.equalsIgnoreCase(ownDatabase) && table.equalsIgnoreCase(dataIdent.table)
+      own && targetCatalog.equalsIgnoreCase(sessionCatalog) &&
+        db.equalsIgnoreCase(ownDatabase) && table.equalsIgnoreCase(dataIdent.table)
     def hasRegistration = catalog.listDatabases().exists { db =>
       catalog.listTables(db).exists { table =>
         !isOwn(db, table) &&
         catalog.getTable(db, table).storage.locationUri.exists(uri => claims(new Path(uri)))
       }
     }
+    def hasOtherCatalogRegistration: Boolean = {
+      import org.apache.spark.sql.connector.catalog.{SupportsNamespaces, TableCatalog}
+      if (targetCatalog.equalsIgnoreCase(sessionCatalog)) false
+      else
+        spark.sessionState.catalogManager.catalog(targetCatalog) match {
+          case tables: TableCatalog with SupportsNamespaces =>
+            def inNamespace(namespace: Array[String]): Boolean =
+              tables.listTables(namespace).exists { id =>
+                val excluded = own && id.namespace().toSeq == Seq(ownDatabase) &&
+                  id.name().equalsIgnoreCase(dataIdent.table)
+                // Session-catalog delegates also list local temp views, which have no catalog storage claim.
+                val temporary = namespace.nonEmpty && id.namespace().isEmpty &&
+                  spark.sessionState.catalog.isTempView(TableIdentifier(id.name()))
+                !excluded && !temporary && {
+                  val table = tables.loadTable(id)
+                  org.apache.spark.sql.openivm.SparkSessionAccess.v1CatalogTable(table) match {
+                    case Some(entry) => entry.storage.locationUri.exists(uri => claims(new Path(uri)))
+                    case None =>
+                      Option(table.properties().get(TableCatalog.PROP_LOCATION))
+                        .fold(true)(path => claims(new Path(path)))
+                  }
+                }
+              } || tables.listNamespaces(namespace).exists(inNamespace)
+            val namespaces = tables.listNamespaces()
+            if (namespaces.isEmpty) inNamespace(Array.empty[String])
+            else namespaces.exists(inNamespace)
+          case _ => true
+        }
+    }
     val claimed =
-      !dataIdent.catalog.getOrElse(spark.catalog.currentCatalog()).equalsIgnoreCase(sessionCatalog) ||
-        (!(own && name == dataIdent) && MvCatalog.relationExists(spark, sqlIdent(name))) ||
+      (!(own && name == dataIdent) && MvCatalog.relationExists(spark, sqlIdent(name))) ||
         (!own && MvCatalog.relationExists(spark, sqlIdent(dataIdent))) ||
         MvCatalog.lookupForRelation(spark, name).isDefined ||
-        MvCatalog.list(spark).exists(m => claims(new Path(m.location))) || hasRegistration
+        MvCatalog.list(spark).exists(m => claims(new Path(m.location))) || hasRegistration ||
+        hasOtherCatalogRegistration
     !claimed
   }
 
