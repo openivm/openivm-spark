@@ -11,8 +11,10 @@
 package org.apache.spark.sql.openivm
 
 import org.apache.spark.sql.SparkSession
+import org.apache.spark.sql.streaming.{StreamingQuery, StreamingQueryManager}
 import org.openivm.spark.common.FeatureGate
 
+import scala.collection.mutable
 import scala.util.control.NonFatal
 
 object SparkSessionAccess {
@@ -25,6 +27,62 @@ object SparkSessionAccess {
 
   def contextConfBoolean(spark: SparkSession, key: String, default: Boolean): Boolean =
     spark.sparkContext.conf.getBoolean(key, default)
+
+  private final case class QueryManagerAccess(
+      manager: StreamingQueryManager,
+      activeQueriesField: java.lang.reflect.Field,
+      activeQueries: mutable.Map[java.util.UUID, StreamingQuery],
+      lock: AnyRef
+  )
+
+  private def queryManagerAccess(spark: SparkSession): QueryManagerAccess = {
+    val manager = spark.streams
+    try {
+      def field(name: String): java.lang.reflect.Field = {
+        val result = manager.getClass.getDeclaredField(name)
+        result.setAccessible(true)
+        result
+      }
+      val activeQueriesField = field("activeQueries")
+      QueryManagerAccess(
+        manager,
+        activeQueriesField,
+        activeQueriesField.get(manager).asInstanceOf[mutable.Map[java.util.UUID, StreamingQuery]],
+        field("activeQueriesSharedLock").get(manager).asInstanceOf[AnyRef]
+      )
+    } catch {
+      case NonFatal(error) =>
+        throw new IllegalStateException(
+          s"Spark ${spark.version} cannot safely expose isolated OpenIVM streaming queries through spark.streams.",
+          error
+        )
+    }
+  }
+
+  def shareStreamingQueryManager(caller: SparkSession, isolated: SparkSession): Unit = {
+    val callerAccess   = queryManagerAccess(caller)
+    val isolatedAccess = queryManagerAccess(isolated)
+    if (isolatedAccess.activeQueries.nonEmpty)
+      throw new IllegalStateException("Cannot share the caller's query registry with a non-empty isolated session.")
+    if (callerAccess.lock ne isolatedAccess.lock)
+      throw new IllegalStateException(
+        s"Spark ${caller.version} cannot share query visibility between the caller and isolated OpenIVM session."
+      )
+    try {
+      // Spark keeps this map session-local even though cloned sessions share the query lock and context.
+      isolatedAccess.lock.synchronized {
+        isolatedAccess.activeQueriesField.set(isolatedAccess.manager, callerAccess.activeQueries)
+        if (isolatedAccess.activeQueriesField.get(isolatedAccess.manager) ne callerAccess.activeQueries)
+          throw new IllegalStateException("Spark did not retain the caller's streaming-query registry.")
+      }
+    } catch {
+      case NonFatal(error) =>
+        throw new IllegalStateException(
+          s"Spark ${caller.version} cannot safely expose isolated OpenIVM streaming queries through spark.streams.",
+          error
+        )
+    }
+  }
 
   private val lineages = java.util.Collections.synchronizedMap(new java.util.WeakHashMap[SparkSession, AnyRef]())
 

@@ -42,7 +42,7 @@ class StreamingInterruptedCreationSpec extends AnyFunSpec with StreamingTableTes
       running.map(_.isActive) shouldBe Seq(true)
       running.flatMap(_.lastFailure) shouldBe empty
 
-      first.queryId.flatMap(id => Option(spark.streams.get(id))).foreach(_.stop())
+      first.queryId.flatMap(id => StreamingTableRegistry.queryById(spark, id)).foreach(_.stop())
       shown(target) shouldBe empty
 
       appendRows(source, "(3, 'c', 'x')")

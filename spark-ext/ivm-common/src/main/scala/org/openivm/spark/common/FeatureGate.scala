@@ -182,8 +182,18 @@ object FeatureGate {
 
   val StreamingLifecycleAdmissionTimeoutKey: String =
     "spark.openivm.streaming.lifecycleAdmissionTimeout"
+  val StreamingStatePartitionsKey: String =
+    "spark.openivm.streaming.statePartitions"
   val StreamingRepairExpiredCommittedBatchReplayKey: String =
     "spark.openivm.streaming.repairExpiredCommittedBatchReplay"
+
+  /** Operator attestation, default `false`: each streaming table that a release before range proofs or dependency
+    * witnesses wrote comes from one copy, and its readers register again. Resume then adopts its latest sink epoch
+    * once, after checking everything it can, and records a sink receipt so later resumes prove it without this
+    * setting. Registration adopts a missing dependency witness the same way.
+    */
+  val StreamingAdoptLegacyCheckpointsKey: String =
+    "spark.openivm.streaming.resume.adoptLegacyCheckpoints"
   val StreamingStopTimeoutKey: String                   = "spark.openivm.streaming.stopTimeout"
   val StreamingFirstProgressTimeoutKey: String          = "spark.openivm.streaming.firstProgressTimeout"
   val StreamingCatalogRetryTimeoutKey: String           = "spark.openivm.streaming.catalogRetryTimeout"
@@ -382,6 +392,7 @@ object FeatureGate {
     * every other input stays exact. CREATE records each input's choice, so changing the setting never changes an
     * existing view. Read per statement, so `SET` can change it. Unset by default.
     */
+  val FreshSnapshotOnExpiredSkipKey: String            = "spark.openivm.deltaInputs.freshSnapshotOnExpiredSkip.enabled"
   val DeltaInputsSkipChangeCommitsDatabasesKey: String = "spark.openivm.deltaInputs.skipChangeCommits.databases"
 
   /** Capture a Spark `EXPLAIN FORMATTED` physical plan per executed refresh
@@ -760,6 +771,27 @@ object FeatureGate {
     * or MERGE changed is probed only under [[RuntimeEmptyDeltaSkipEnabledKey]].
     */
   val NetZeroReloadSkipEnabledKey: String = "spark.openivm.refresh.netZeroReloadSkip.enabled"
+
+  /** Refresh a view whose every input skips change commits from the view's own rows when the refresh only appends:
+    * the keys the appends reach take their rows from the stored rows of those keys and the appended rows, never from
+    * the inputs' accepted history (#522). Read from the session conf. Default true.
+    */
+  val AppendStateEnabledKey: String = "spark.openivm.refresh.appendState.enabled"
+  val HistoryInViewKey: String      = "spark.openivm.refresh.appendState.historyInView.enabled"
+
+  /** Also keep per-key aggregates a view's rows don't hold, such as MAX_BY of each key, as maintained summaries
+    * under [[AppendStateEnabledKey]]. The first refresh builds them from the inputs' whole accepted history, and each
+    * refresh that changes them writes them whole, unless [[MaintainedDeltasEnabledKey]] is set. Read from the session
+    * conf. Default false.
+    */
+  val AppendStateSummariesEnabledKey: String = "spark.openivm.refresh.appendState.summaries.enabled"
+
+  /** Write the groups a refresh changes in a grouped maintained summary, of a clock window or of [[AppendState]], as a
+    * delta on top of the summary's earlier generations, instead of writing every group again (#529). A read takes each
+    * group's newest row, and a refresh writes every group once its deltas grow past their bounds. An engine without
+    * this setting reads only the generations that hold every group. Read from the session conf. Default false.
+    */
+  val MaintainedDeltasEnabledKey: String = "spark.openivm.refresh.maintainedDeltas.enabled"
 
   /** Optional process-wide admission for driver-heavy CREATE/REFRESH work.
     * Default OFF: normal dbt concurrency should scale like vanilla Spark CTAS.
@@ -1347,6 +1379,24 @@ object FeatureGate {
       .getOption(NetZeroReloadSkipEnabledKey)
       .orElse(spark.sparkContext.getConf.getOption(NetZeroReloadSkipEnabledKey))
       .forall(!_.trim.equalsIgnoreCase("false"))
+
+  def appendStateEnabled(spark: SparkSession): Boolean =
+    spark.conf
+      .getOption(AppendStateEnabledKey)
+      .orElse(spark.sparkContext.getConf.getOption(AppendStateEnabledKey))
+      .forall(!_.trim.equalsIgnoreCase("false"))
+
+  def appendStateSummariesEnabled(spark: SparkSession): Boolean =
+    spark.conf
+      .getOption(AppendStateSummariesEnabledKey)
+      .orElse(spark.sparkContext.getConf.getOption(AppendStateSummariesEnabledKey))
+      .forall(_.trim.equalsIgnoreCase("true"))
+
+  def maintainedDeltasEnabled(spark: SparkSession): Boolean =
+    spark.conf
+      .getOption(MaintainedDeltasEnabledKey)
+      .orElse(spark.sparkContext.getConf.getOption(MaintainedDeltasEnabledKey))
+      .exists(_.trim.equalsIgnoreCase("true"))
 
   def driverAdmissionEnabled(conf: SparkConf): Boolean =
     boolConf(conf, DriverAdmissionEnabledKey, default = false)

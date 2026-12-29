@@ -76,6 +76,11 @@ private[spark] object SqlSettingsDigestInput {
     }
   }
 
+  def hasCatalogOptions(spark: SparkSession): Boolean =
+    spark.sessionState.conf.getAllConfs.keysIterator.exists { key =>
+      key.startsWith(CatalogPrefix) && key.indexOf('.', CatalogPrefix.length) >= 0
+    }
+
   /** The options of the catalogs that none of `plans` reads: each `spark.sql.catalog.<name>.<option>` of a catalog
     * other than the session catalog that resolves no table in the plans. None when a plan calls a function a catalog
     * provides, which could read its catalog's options, or reads a table no catalog can be named for. The registration

@@ -173,6 +173,8 @@ class RecomputeDiffTargetRaceSpec extends IvmParitySpecBase("recompute-diff-targ
       // The racing commit is not the view's own output: never adopt it or consume the source.
       assert(result.isFailure, s"adopted an independent target commit; steps=$chosen")
       assert(meta.lastVersion == base && saved == savedBefore && cursors == cursorsBefore)
+      assert(log.update().version == base + 1L, "the refused refresh committed a stale target write")
+      assert(bag(spark.read.format("delta").load(path), prior.unionByName(rows())) == (0L -> 0L))
     }
 
     val next = ids

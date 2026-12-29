@@ -784,8 +784,8 @@ object OpenIvmStateSync {
         "object_status_calls"    -> objectStatusCalls,
         "object_io_nanos"        -> objectIoNanos,
         "snapshot_version"       -> snapshotVersion,
-        "v2_max_bytes"           -> Some(OpenIvmSnapshotArchive.MaxBytes),
-        "v2_max_files"           -> Some(OpenIvmSnapshotArchive.MaxEntries.toLong),
+        "v2_max_bytes"           -> Some(OpenIvmSnapshotArchive.v2MaxBytes),
+        "v2_max_files"           -> Some(OpenIvmSnapshotArchive.v2MaxEntries.toLong),
         "uploaded_objects"       -> uploadedObjects,
         "reused_objects"         -> reusedObjects,
         "reused_bytes"           -> reusedBytes,
@@ -2408,7 +2408,16 @@ object OpenIvmStateSync {
             read(staged, full = true, localState = false)
             stores.foreach { store =>
               OpenIvmSnapshotArchive.checkInterrupted()
-              if (OpenIvmRocksDB.sealRestoredStore(staged.toPath, store, generation)) resealed += store
+              try {
+                if (OpenIvmRocksDB.sealRestoredStore(staged.toPath, store, generation, pending = unpublished.isDefined))
+                  resealed += store
+              } catch {
+                // A published store that cannot be sealed stays unsealed on every restore: refuse typed.
+                case error: java.io.IOException
+                    if unpublished.isEmpty && !error.isInstanceOf[java.io.InterruptedIOException] &&
+                      !error.isInstanceOf[StateSyncWriterException] =>
+                  throw StateSyncWriterException.unprovenStore(uri, store, generation, error)
+              }
             }
           }
         catch {
@@ -2892,8 +2901,8 @@ object OpenIvmStateSync {
             .take(3)
             .mkString(", ")
           log.warn(
-            "openivm state-sync: captured " + inventory.bytes + "/" + OpenIvmSnapshotArchive.MaxBytes +
-              " V2 bytes, " + inventory.files + "/" + OpenIvmSnapshotArchive.MaxEntries +
+            "openivm state-sync: captured " + inventory.bytes + "/" + OpenIvmSnapshotArchive.v2MaxBytes +
+              " V2 bytes, " + inventory.files + "/" + OpenIvmSnapshotArchive.v2MaxEntries +
               " V2 files, largest stores (bytes) " + largest
           )
         }
@@ -2962,7 +2971,7 @@ object OpenIvmStateSync {
           else if (objects.isDefined && inventory.exceedsV2) {
             stillV3(
               s"its ${inventory.bytes} bytes in ${inventory.files} files exceed the V2 limits of " +
-                s"${OpenIvmSnapshotArchive.MaxBytes} bytes and ${OpenIvmSnapshotArchive.MaxEntries} files"
+                s"${OpenIvmSnapshotArchive.v2MaxBytes} bytes and ${OpenIvmSnapshotArchive.v2MaxEntries} files"
             )
             packIncremental()
           } else
@@ -3146,7 +3155,7 @@ object OpenIvmStateSync {
     log.info(
       s"openivm state-sync: published $version snapshot $generation at $uri" +
         s" captured_files=${packed.inventory.files} captured_bytes=${packed.inventory.bytes}" +
-        s" v2_max_files=${OpenIvmSnapshotArchive.MaxEntries} v2_max_bytes=${OpenIvmSnapshotArchive.MaxBytes}" +
+        s" v2_max_files=${OpenIvmSnapshotArchive.v2MaxEntries} v2_max_bytes=${OpenIvmSnapshotArchive.v2MaxBytes}" +
         s" archive_bytes=$archiveBytes$detail"
     )
     val deletionSetting = FeatureGate.stateSyncObjectDeletionSetting(spark)
@@ -3835,6 +3844,7 @@ object OpenIvmStateSync {
     }
 
   private[openivm] def resetForTesting(): Unit = {
+    OpenIvmSnapshotArchive.setV2LimitsForTesting(None, None)
     backupStates.values().asScala.foreach(_.stop())
     releaseWriterLeases(None)
     destinationLineage.clear()

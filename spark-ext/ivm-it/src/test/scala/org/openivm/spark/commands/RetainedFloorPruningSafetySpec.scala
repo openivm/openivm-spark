@@ -6,7 +6,7 @@ import java.time.temporal.ChronoUnit
 
 import com.fasterxml.jackson.databind.{JsonNode, ObjectMapper}
 import org.apache.spark.sql.catalyst.TableIdentifier
-import org.openivm.spark.common.{DeltaSourcePolicy, FeatureGate, MvCatalog}
+import org.openivm.spark.common.{CdfWatermarkCatalog, DeltaSourcePolicy, FeatureGate, MvCatalog}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 import scala.collection.mutable
@@ -169,12 +169,14 @@ class RetainedFloorPruningSafetySpec extends IvmParitySpecBase("retained-floor-p
     /** Creates `mv` at `at`. With a `lookback`, the view copies input 0; without one, it recomputes its clock window
       * and reads its inputs from their snapshots.
       */
-    def create(mv: String, at: Instant, lookback: Option[Int])(body: (Seq[String], Clock) => String): Unit = {
+    def create(mv: String, at: Instant, lookback: Option[Int], policy: String = "INCREMENTAL STRICT")(
+        body: (Seq[String], Clock) => String
+    ): Unit = {
       hashes += 1
       val hash = f"$hashes%032x"
       val statement =
         s"CREATE MATERIALIZED VIEW $mv TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}'='$hash') " +
-          s"REFRESH POLICY INCREMENTAL STRICT AS ${body(inputs, Live)}"
+          s"REFRESH POLICY $policy AS ${body(inputs, Live)}"
       // A clock-window recompute would read the input from its snapshot, so a copying view takes the exact strategy.
       val conf = lookback.fold(Map.empty[String, String])(_ => Map(FeatureGate.ClockWindowEnabledKey -> "false"))
       EvaluationClock.withFixedClock(at)(MvCommandHelper.withSessionConf(spark, conf)(sql(statement).collect()))
@@ -439,5 +441,57 @@ class RetainedFloorPruningSafetySpec extends IvmParitySpecBase("retained-floor-p
     lane.compensationFloor(mv) shouldBe Some(floor)
     lane.refresh(mv, hours(days(1), 70L), mayRefuse = true) shouldBe false
     lane.refresh(mv, days(15)) shouldBe true
+  }
+
+  for (
+    (policy, title) <- Seq(
+      "INCREMENTAL STRICT" -> "keeps a pruned snapshot floor when RESUME merges accepted rows after an unread skipped commit",
+      "AUTO" -> "refuses an AUTO rebuild behind a pruned snapshot floor after an unread skipped commit"
+    )
+  ) it(title) {
+    val prefix = if (policy == "AUTO") "rfps_auto" else "rfps_merged"
+    val lane   = new Lane(prefix)
+    val mv     = s"${prefix}_snap"
+    lane.seed(T0, 2)
+    lane.create(mv, T0, None, policy)(recomputing(lane.dim, 168))
+    val old = lane.append(0, Seq(T0))
+    lane.skip(s"DELETE FROM ${lane.inputs.head} WHERE id = ${old.head}")
+    lane.refresh(mv, days(1))
+    val recent = lane.append(0, Seq(days(10)))
+    lane.skip(s"DELETE FROM ${lane.inputs.head} WHERE id = ${recent.head}")
+    lane.refresh(mv, days(10))
+    val floor = lane.compensationFloor(mv).get
+    lane.first(mv).has("compensation") shouldBe true
+
+    // Retire only a file added after the last cut: its snapshot and signed compensation remain readable.
+    lane.append(0, Seq(days(50)))
+    lane.skip(s"DELETE FROM ${lane.inputs.head} WHERE ymd = '${ymd.format(days(50))}'")
+    MvCommandHelper.withSessionConf(spark, Map("spark.databricks.delta.retentionDurationCheck.enabled" -> "false")) {
+      sql(s"VACUUM ${lane.inputs.head} RETAIN 0 HOURS").collect()
+    }
+    lane.foreignWrite(mv)
+    if (policy == "AUTO") {
+      def state = {
+        val meta = MvCatalog.lookup(spark, TableIdentifier(mv)).get
+        (
+          lane.cut(mv),
+          mvDataVersion(mv),
+          CdfWatermarkCatalog.getAll(spark, MvCommandHelper.metaName(meta.name), meta.sourceTables)
+        )
+      }
+      val before  = state
+      val refused = intercept[RetainedFloor.Regression](lane.refresh(mv, days(1)))
+      Instant.EPOCH.plus(refused.floor, ChronoUnit.MICROS) shouldBe floor
+      state shouldBe before
+      val unread = intercept[DeltaInputRefresh.UnprovenTarget](lane.refresh(mv, days(10)))
+      unread.reason shouldBe DeltaInputRefresh.StateLag
+      unread.getMessage should include("skipped change commits whose files are gone")
+      state shouldBe before
+    }
+    lane.resume(mv, days(10)) shouldBe true
+    lane.first(mv).path("resumed").path("accepted_rows").asText() shouldBe "merged_copy"
+    lane.refresh(mv, days(1), mayRefuse = true) shouldBe false
+    lane.compensationFloor(mv) shouldBe Some(floor)
+    lane.refresh(mv, days(11)) shouldBe true
   }
 }

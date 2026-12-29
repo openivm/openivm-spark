@@ -41,7 +41,7 @@ class StreamingTableRuntimeSpec extends AnyFunSpec with StreamingTableTestFixtur
   }
 
   private def cleanupStreamingTarget(target: String): Unit = {
-    spark.streams.active.filter(_.name.startsWith("openivm_streaming_")).foreach(_.stop())
+    StreamingTableRegistry.activeQueries(spark).filter(_.name.startsWith("openivm_streaming_")).foreach(_.stop())
     if (spark.catalog.tableExists(target))
       StreamingTableManager.drop(spark, Seq(target), ifExists = false)
   }
@@ -99,9 +99,12 @@ class StreamingTableRuntimeSpec extends AnyFunSpec with StreamingTableTestFixtur
       manifest.sourcePaths should not be empty
       manifest.semanticJson should include("\"provider\":\"delta\"")
       manifest.semanticJson should include("\"deltaPath\"")
-      val native = process(status)
-      native.sparkSession should be theSameInstanceAs spark
-      spark.streams.active.map(_.id.toString) should contain(status.queryId.get)
+      val queryId = status.queryId.get
+      val native  = spark.streams.get(queryId)
+      native should not be null
+      native.id.toString shouldBe queryId
+      native.runId.toString shouldBe status.runId.get
+      spark.streams.active.map(_.id.toString) should contain(queryId)
       spark.conf.getOption("spark.sql.streaming.stateStore.providerClass") shouldBe stateProvider
 
       appendRows(source, "(1, 'skip', 'a'), (2, 'keep', 'b'), (2, 'again', 'b')")
@@ -166,12 +169,13 @@ class StreamingTableRuntimeSpec extends AnyFunSpec with StreamingTableTestFixtur
       spark.catalog.tableExists(view) shouldBe true
     }
 
-    it("keeps one same-target writer while independent targets can start concurrently") {
+    it("keeps concurrent targets visible and independently controllable through caller streams") {
       implicit val executionContext: ExecutionContext = ExecutionContext.global
       val sourceA                                     = "strt_concurrent_source_a"
       val sourceB                                     = "strt_concurrent_source_b"
       val targetA                                     = "strt_concurrent_target_a"
       val targetB                                     = "strt_concurrent_target_b"
+      val callerShufflePartitions                     = spark.conf.get("spark.sql.shuffle.partitions")
       createSource(sourceA)
       createSource(sourceB)
       val queryA = readStream(sourceA)
@@ -194,8 +198,45 @@ class StreamingTableRuntimeSpec extends AnyFunSpec with StreamingTableTestFixtur
 
       statuses.take(2).map(_.queryId).distinct.size shouldBe 1
       statuses.last.queryId should not be empty
-      spark.streams.active.map(_.name).count(_.startsWith("openivm_streaming_")) should be >= 2
-      statuses.flatMap(_.queryId).foreach(id => Option(spark.streams.get(id)).foreach(_.stop()))
+      StreamingTableRegistry.activeQueries(spark).map(_.name).count(_.startsWith("openivm_streaming_")) should be >= 2
+
+      val queryAId = statuses.head.queryId.get
+      val queryBId = statuses.last.queryId.get
+      queryAId shouldBe statuses(1).queryId.get
+      queryAId should not be queryBId
+      val nativeA = spark.streams.get(queryAId)
+      val nativeB = spark.streams.get(queryBId)
+      nativeA should not be null
+      nativeB should not be null
+      nativeA.id.toString shouldBe queryAId
+      nativeA.runId.toString shouldBe statuses.head.runId.get
+      nativeB.id.toString shouldBe queryBId
+      nativeB.runId.toString shouldBe statuses.last.runId.get
+      val initiallyActiveIds = spark.streams.active.map(_.id.toString).toSet
+      initiallyActiveIds should contain(queryAId)
+      initiallyActiveIds should contain(queryBId)
+      spark.conf.get("spark.sql.shuffle.partitions") shouldBe callerShufflePartitions
+
+      try {
+        nativeA.stop()
+        nativeA.awaitTermination(30000L) shouldBe true
+        spark.streams.get(queryAId) shouldBe null
+        nativeB.isActive shouldBe true
+        spark.streams.get(queryBId) should be theSameInstanceAs nativeB
+        val remainingActiveIds = spark.streams.active.map(_.id.toString).toSet
+        remainingActiveIds should contain(queryBId)
+        remainingActiveIds.contains(queryAId) shouldBe false
+        spark.conf.get("spark.sql.shuffle.partitions") shouldBe callerShufflePartitions
+
+        nativeB.stop()
+        nativeB.awaitTermination(30000L) shouldBe true
+        spark.streams.get(queryBId) shouldBe null
+        spark.conf.get("spark.sql.shuffle.partitions") shouldBe callerShufflePartitions
+      } finally
+        Seq(nativeA, nativeB).filter(_.isActive).foreach { native =>
+          native.stop()
+          native.awaitTermination(30000L)
+        }
     }
 
     it("admits healthy concurrent creates after pre-lock analysis outlives the stop budget") {
@@ -270,7 +311,7 @@ class StreamingTableRuntimeSpec extends AnyFunSpec with StreamingTableTestFixtur
         spark.catalog.tableExists(target) shouldBe false
         plannedPath.foreach(path => pathExists(path) shouldBe false)
         StreamingDependencyCatalog.lookup(spark, identity) shouldBe None
-        spark.streams.active.exists(_.name.startsWith("openivm_streaming_")) shouldBe false
+        StreamingTableRegistry.activeQueries(spark).exists(_.name.startsWith("openivm_streaming_")) shouldBe false
       } finally {
         release.countDown()
         owner.join(5000L)

@@ -25,6 +25,7 @@ import java.sql.Timestamp
 import java.util.Locale
 import scala.collection.mutable
 import scala.util.Try
+import scala.util.control.NonFatal
 
 /** A relation-local replay of an immutable (start, end] Delta interval. No watermark or session state is modified. */
 object DeltaSourceChanges {
@@ -170,27 +171,97 @@ object DeltaSourceChanges {
       metadataChanges: Vector[(Long, Metadata)],
       val skippedCommits: Long = 0L,
       val firstSkipped: Option[(Long, String)] = None,
-      skippedChanges: Vector[Change] = Vector.empty
+      skippedChanges: Vector[Change] = Vector.empty,
+      missingSkipBaseline: Boolean = false
   ) {
     val insertOnly: Boolean = overwrites.isEmpty && changes.nonEmpty && changes.forall(_.insertOnly)
     // Only whole-table resets: no change after the last one needs its change rows read.
     private[spark] def resetsOnly: Boolean           = overwrites.nonEmpty && changes.isEmpty
     private[spark] def retiresOriginalFiles: Boolean = firstRetirement.nonEmpty
     private[spark] def compactedBeforeImage: Boolean = firstRetirement.exists(_ <= beforeImageVersion)
+    private[spark] def provablyAppendOnly: Boolean =
+      overwrites.isEmpty && metadataChanges.isEmpty && changes.forall(_.insertOnly) &&
+        skippedChanges.forall(_.insertOnly)
 
-    /** For each change commit after the last overwrite that a skipping reader skipped, the rows of the files it removed
-      * and of those it added, each with its deletion vector. Such a reader keeps the removed rows and never sees the
-      * added ones, so these are what its accepted rows and the end snapshot differ by.
-      */
-    private[spark] def skippedFiles(spark: SparkSession): Vector[(DataFrame, DataFrame)] = {
-      val conf = spark.sessionState.conf
-      require(
-        skippedChanges.isEmpty || (!conf.ignoreMissingFiles && !conf.ignoreCorruptFiles),
-        "Delta replay requires strict file reads"
+    private[spark] def hasSkippedRows: Boolean = skippedChanges.nonEmpty
+
+    private def skippedFeed(
+        spark: SparkSession,
+        selected: Vector[Change],
+        byteExact: Boolean
+    ): (DataFrame, DataFrame) = {
+      val skippedPlan = new Plan(
+        log,
+        snapshot,
+        end,
+        cdf,
+        selected,
+        beforeImageVersion,
+        firstRetirement,
+        accepted,
+        skipped,
+        maintenance,
+        Vector.empty,
+        readColumns,
+        baseMetadata,
+        metadataChanges,
+        skippedCommits,
+        firstSkipped
       )
-      def scan(files: Vector[AddFile]): DataFrame =
-        log.createDataFrame(snapshot, files.toList, isStreaming = false).select(dataColumns(snapshot): _*)
-      skippedChanges.map(change => scan(change.removed) -> scan(change.added))
+      val rows = skippedPlan.read(spark, byteExact = byteExact)
+      val before = rows
+        .filter(col(ChangeType).isin("delete", "update_preimage"))
+        .drop(FeedColumns: _*)
+      val after = rows
+        .filter(col(ChangeType).isin("insert", "update_postimage"))
+        .drop(FeedColumns: _*)
+      before -> after
+    }
+
+    /** Prepare an unpublished compensation generation. Explicit CDC rows omit unchanged copies on both sides of a
+      * file rewrite, which cancel in the signed multiset even after projection/filtering. CDC is optional here: if its
+      * scan fails, retry only this preparation against the original files, never the publication or source cursor.
+      */
+    private[spark] def prepareSkipped[A](spark: SparkSession)(prepare: Vector[(DataFrame, DataFrame)] => A): A = {
+      val conf = spark.sessionState.conf
+      require(!conf.ignoreMissingFiles && !conf.ignoreCorruptFiles, "Delta replay requires strict file reads")
+      if (missingSkipBaseline && skippedChanges.nonEmpty) {
+        if (!cdf)
+          throw new java.io.FileNotFoundException(
+            s"Cannot reconstruct skipped changes for ${log.dataPath} without its expired baseline or a readable CDF"
+          )
+        prepare(Vector(skippedFeed(spark, skippedChanges, byteExact = false)))
+      } else {
+        def scan(files: Vector[AddFile]): DataFrame =
+          log.createDataFrame(snapshot, files.toList, isStreaming = false).select(dataColumns(snapshot): _*)
+        def raw(cs: Vector[Change]) = cs.map(c => scan(c.removed) -> scan(c.added))
+        val (fed, others) = skippedChanges.partition { c =>
+          cdf && metadataChanges.isEmpty && c.cdc.nonEmpty && Try {
+            // Never mask missing data/DV files that would have required the existing recovery path.
+            new FileChecks(log, cdf = false).verify(c)
+            new FileChecks(log, cdf = true).verify(c)
+          }.isSuccess
+        }
+        if (fed.isEmpty) prepare(raw(others))
+        else {
+          def unavailable(failure: Throwable): Boolean = {
+            val files = fed.flatMap(_.cdc).map(f => new Path(f.path).getName)
+            CdfChangeAvailability.isChangeDataUnavailable(failure) ||
+            Iterator.iterate(failure)(_.getCause).takeWhile(_ != null).exists { cause =>
+              Option(cause.getMessage).exists(text => files.exists(text.contains))
+            }
+          }
+          try prepare(raw(others) :+ skippedFeed(spark, fed, byteExact = true))
+          catch { case NonFatal(failure) if unavailable(failure) => prepare(raw(skippedChanges)) }
+        }
+      }
+    }
+
+    private[spark] def missingSkippedFiles: Vector[Long] = skippedChanges.flatMap { change =>
+      try {
+        new FileChecks(log, cdf = missingSkipBaseline && cdf).verify(change)
+        None
+      } catch { case _: java.io.FileNotFoundException => Some(change.version) }
     }
 
     /** This plan without the skipped commits whose files are gone, as VACUUM leaves those of a commit no reader read
@@ -198,7 +269,7 @@ object DeltaSourceChanges {
       * which rows it removed.
       */
     private[spark] def readableSkipped: (Plan, Vector[Long]) = {
-      val checks         = new FileChecks(log, cdf = false)
+      val checks         = new FileChecks(log, cdf = missingSkipBaseline && cdf)
       val (kept, unread) = skippedChanges.partition(change => Try(checks.verify(change)).isSuccess)
       val plan = new Plan(
         log,
@@ -217,7 +288,8 @@ object DeltaSourceChanges {
         metadataChanges,
         skippedCommits,
         firstSkipped,
-        kept
+        kept,
+        missingSkipBaseline
       )
       plan -> unread.map(_.version)
     }
@@ -413,7 +485,8 @@ object DeltaSourceChanges {
       skip: Boolean,
       managed: Boolean,
       readColumns: Option[Set[String]] = None,
-      verify: Boolean = true
+      verify: Boolean = true,
+      allowMissingSkipBaseline: Boolean = false
   ): Plan = {
     require(
       start >= -1L && end >= 0L && end >= start && end - start >= 0 && end - start <= Int.MaxValue,
@@ -456,14 +529,27 @@ object DeltaSourceChanges {
     // A skipped interval only needs its end snapshot when the old file inventory has expired: those rows are
     // deliberately not read. Schema, protocol, reset and commit continuity checks below remain mandatory.
     val skipBaseline =
-      if (skip && end > start && start >= 0L && !changesMetadata && !needCoverage) Some(Try(log.getSnapshotAt(start)))
+      if (skip && end > start && start >= 0L && needsOldFiles && !needCoverage)
+        Some(Try(log.getSnapshotAt(start)))
       else None
     val missingSkipBaseline =
       skipBaseline.exists(_.failed.toOption.exists(CdfChangeAvailability.isChangeDataUnavailable))
+    if (missingSkipBaseline && !allowMissingSkipBaseline && (changesMetadata || needCoverage))
+      throw new java.io.FileNotFoundException(
+        s"The baseline snapshot at version $start of skip-listed Delta input ${log.dataPath} is unavailable; " +
+          "use ALTER MATERIALIZED VIEW ... RESUME INPUTS FROM CURRENT SNAPSHOT to acknowledge the gap"
+      )
     // An append with no intervening metadata change has exactly the end snapshot's schema and protocol.
     // The predecessor JSON may already have expired while the entire unconsumed interval is still present.
     val anchor =
-      if (missingSkipBaseline) end
+      if (missingSkipBaseline && changesMetadata)
+        commits
+          .collectFirst {
+            case (version, entries) if entries.exists { case _: Metadata | _: Protocol => true; case _ => false } =>
+              version - 1L
+          }
+          .getOrElse(end)
+      else if (missingSkipBaseline) end
       else if (changesMetadata || needsOldFiles || needCoverage) math.max(start, 0L)
       else end
     val base =
@@ -644,7 +730,8 @@ object DeltaSourceChanges {
       commits.flatMap { case (version, entries) => entries.collectFirst { case m: Metadata => version -> m } },
       skippedVersions.size.toLong,
       firstSkipped,
-      skippedChanges.result()
+      skippedChanges.result(),
+      missingSkipBaseline
     )
   }
 

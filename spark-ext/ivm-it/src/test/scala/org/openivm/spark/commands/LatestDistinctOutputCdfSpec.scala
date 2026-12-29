@@ -187,6 +187,30 @@ class LatestDistinctOutputCdfSpec extends IvmParitySpecBase("latest-distinct-out
       assertMvCorrect(child, "SELECT 'EFBFBD' AS h")
     }
 
+  it("keeps log-mode text winners byte-exact without a retained input copy") {
+    val src    = "ldo_log_text"
+    val ledger = src + "_ledger"
+    val view   = src + "_mv"
+    val input  = s"default.$src WITH ('changeFeedMode'='log','skipChangeCommits'='true')"
+    Seq(src, ledger).foreach { table =>
+      sql(s"CREATE TABLE $table (part INT, stamp INT, id INT, note STRING) USING DELTA")
+      sql(s"INSERT INTO $table VALUES (1,1,1,CAST(X'80' AS STRING))")
+    }
+    create(view, latest(input, "hex(t.note)"))
+    def check(): Unit = {
+      assertMvCorrect(view, latest(ledger, "hex(t.note)"))
+      val state = progress(view)
+      val entry = json.readTree(state._1.properties(DeltaSourcePolicy.Property)).get("sources").get(0)
+      entry.path("accepted_source").asText() shouldBe "snapshot_feed"
+      state._5 shouldBe empty
+    }
+    check()
+    sql(s"UPDATE $src SET note=CAST(X'81' AS STRING) WHERE id=1")
+    Seq(src, ledger).foreach(table => sql(s"INSERT INTO $table VALUES (1,1,2,CAST(X'FF' AS STRING))"))
+    refreshMv(view)
+    check()
+  }
+
   it("publishes valid text derived from mixed bytes to a clocked child") {
     val src    = "ldo_mixed"
     val parent = "ldo_mixed_mv"
@@ -230,8 +254,10 @@ class LatestDistinctOutputCdfSpec extends IvmParitySpecBase("latest-distinct-out
     sql(s"INSERT INTO $src VALUES (1,1,2,CAST(X'80' AS STRING))")
     legacyExact(view)
     sql(s"INSERT INTO $src VALUES (1,1,3,'c')")
-    val before = progress(view)
-    intercept[IllegalArgumentException](refreshMv(view)).getMessage should include("incomplete")
+    val before  = progress(view)
+    val refused = intercept[DeltaInputRefresh.UnprovenTarget](refreshMv(view))
+    refused.reason shouldBe DeltaInputRefresh.StateLag
+    refused.getMessage should include("historical CDF text cut does not hold")
     progress(view) shouldBe before
     assertMvCorrect(view, "SELECT 1 AS id,'61' AS note")
   }

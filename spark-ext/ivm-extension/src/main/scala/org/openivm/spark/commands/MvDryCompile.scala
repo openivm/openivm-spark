@@ -477,7 +477,11 @@ object MvDryCompile {
           rawHavingPred = rawHavingPred,
           aggregateHavingDataColumns = aggregateHavingDataColumns,
           unboundGroupHaving = publicationHaving.swap.toOption,
-          unmaintained = MvCommandHelper.unmaintained(analyzed)
+          unmaintained = MvCommandHelper.unmaintained(
+            analyzed,
+            allowMultipleAntiJoins = ChangePropagationFactory.forSession(spark).mode == ChangeFeedMode.Cdf &&
+              SemiJoins.provenMultipleAntiJoins(analyzed)
+          )
         )
 
     // As CREATE does, refuse an output the backing table would store under another name.

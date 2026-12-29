@@ -10,6 +10,81 @@ import scala.jdk.CollectionConverters._
 /** What a V3 publication costs: it reads, checks and uploads only what changed, and its objects are collected. */
 class IncrementalStateSyncCostSpec extends IncrementalStateSyncFixtures {
   describe("V3 publication cost") {
+    it("automatically publishes V3 when a requested V2 capture exceeds its byte limit") {
+      val remote = newDir("remote")
+      val spark  = newSpark(remote, FeatureGate.StateSyncIncrementalEnabledKey -> "false")
+      write(spark, "a", rows("a", 1))
+      OpenIvmSnapshotArchive.setV2LimitsForTesting(Some(1L), None)
+      OpenIvmStateSync.backupNow(spark)
+
+      val commit = new File(new File(control(remote), "commits"), s"${commits(remote).last}.commit")
+      new String(java.nio.file.Files.readAllBytes(commit.toPath), "UTF-8")
+        .startsWith("OPENIVM_STATE_SNAPSHOT_V3\n") shouldBe true
+      read(spark, restoreInto(spark), "a") shouldBe rows("a", 1)
+    }
+
+    it("resets V2 test limits before a sibling SparkSession publishes") {
+      val remote = newDir("reset")
+      val spark  = newSpark(remote, FeatureGate.StateSyncIncrementalEnabledKey -> "false")
+      OpenIvmSnapshotArchive.setV2LimitsForTesting(Some(1L), Some(2))
+      OpenIvmStateSync.resetForTesting()
+
+      val sibling = spark.newSession()
+      OpenIvmSnapshotArchive.v2MaxBytes shouldBe OpenIvmSnapshotArchive.MaxBytes
+      OpenIvmSnapshotArchive.v2MaxEntries shouldBe OpenIvmSnapshotArchive.MaxEntries
+      write(sibling, "a", rows("a", 1))
+      OpenIvmStateSync.backupNow(sibling)
+
+      val commit = new File(new File(control(remote), "commits"), s"${commits(remote).last}.commit")
+      new String(java.nio.file.Files.readAllBytes(commit.toPath), "UTF-8")
+        .startsWith("OPENIVM_STATE_SNAPSHOT_V2\n") shouldBe true
+      read(sibling, restoreInto(sibling), "a") shouldBe rows("a", 1)
+    }
+
+    it("reuses unchanged closed stores across V2 publications") {
+      val remote = newDir("v2-closed")
+      val spark  = newSpark(remote, FeatureGate.StateSyncIncrementalEnabledKey -> "false")
+      Seq("idle", "changed").foreach(store => write(spark, store, rows(store, 1)))
+      val root                        = OpenIvmStatePaths.openIvmRoot(spark)
+      def path(store: String): String = storePath(root, store)
+      Seq("idle", "changed").foreach(store => OpenIvmRocksDBRegistry.close(path(store)))
+      OpenIvmStateSync.backupNow(spark)
+
+      def stateFiles(store: String): Set[String] = {
+        val storeRoot = java.nio.file.Paths.get(path(store))
+        val files     = java.nio.file.Files.walk(storeRoot)
+        try
+          files
+            .iterator()
+            .asScala
+            .filter { file =>
+              val name = file.getFileName.toString
+              java.nio.file.Files.isRegularFile(file) &&
+              !name.endsWith(".crc") && name != "LOCK" && name != "LOG" &&
+              !name.startsWith("LOG.old.") && !name.startsWith("OPTIONS-") && !name.endsWith(".dbtmp")
+            }
+            .map { file =>
+              val attrs = java.nio.file.Files.readAttributes(
+                file,
+                classOf[java.nio.file.attribute.BasicFileAttributes]
+              )
+              s"${storeRoot.relativize(file)}:${attrs.size()}:${attrs.lastModifiedTime().toMillis}"
+            }
+            .toSet
+        finally files.close()
+      }
+
+      val idleBefore = stateFiles("idle")
+      write(spark, "changed", rows("changed", 2).take(20))
+      OpenIvmRocksDBRegistry.close(path("changed"))
+      OpenIvmStateSync.backupNow(spark)
+
+      stateFiles("idle") shouldBe idleBefore
+      val restored = restoreInto(spark)
+      read(spark, restored, "idle") shouldBe rows("idle", 1)
+      read(spark, restored, "changed") shouldBe rows("changed", 1) ++ rows("changed", 2).take(20)
+    }
+
     it("publishes an unchanged root without a status call, a read-back or an upload") {
       val remote = newDir("remote")
       val spark  = newSpark(remote)
@@ -72,10 +147,9 @@ class IncrementalStateSyncCostSpec extends IncrementalStateSyncFixtures {
       objects.uploadedObjects shouldBe 0L
       write(spark, "a", rows("a", 2).take(20))
       OpenIvmStateSync.backupNow(spark)
-      // Only objects this publication wrote cost status calls: the pending and the installed upload. A namespace of
-      // its own needs no lookup first.
+      // A new namespace needs no lookup; verify each newly uploaded object once after it is installed.
       objects.uploadedObjects should be > 0L
-      objects.objectStatusCalls shouldBe 2L * objects.uploadedObjects
+      objects.objectStatusCalls shouldBe objects.uploadedObjects
       val restored = restoreInto(spark)
       read(spark, restored, "a") shouldBe rows("a", 1) ++ rows("a", 2).take(20)
       read(spark, restored, "b") shouldBe rows("b", 1)

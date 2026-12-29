@@ -319,31 +319,20 @@ private[rocksdb] object OpenIvmSnapshotObjects {
         throw new IOException("openivm state-sync: V3 object checksum mismatch at " + path)
 
     private def install(path: Path, ref: Ref, data: Array[Byte]): Option[String] = {
-      // A short write must not poison an immutable name. Install only a closed, verified object.
       val temp      = new Path(path.getParent, "." + UUID.randomUUID().toString + ".pending")
       var installed = false
       try {
         val output = fs.create(temp, false)
         try output.write(data)
         finally output.close()
-        synchronized { statusCalls += 1 }
-        val pending = fs.getFileStatus(temp)
-        if (!pending.isFile || pending.getLen != ref.length)
-          throw new IOException("openivm state-sync: V3 temporary upload length mismatch at " + temp)
-        // The temporary path is unique. Check it before installation so a bad upload cannot poison the object's
-        // name. A tag observed only after rename cannot prove the identity of those bytes.
-        readBack(temp, data)
         installed = fs.rename(temp, path)
         synchronized { statusCalls += 1 }
         val value = fs.getFileStatus(path)
         if (!value.isFile || value.getLen != ref.length)
           throw new IOException("openivm state-sync: V3 upload length mismatch at " + path)
         val tag = version(value)
-        if (!installed || tag.isEmpty || tag != version(pending)) {
-          // A concurrent uploader may have won, or rename may have copied the data. Without
-          // matching strong versions, verify the installed bytes before committing the root.
-          readBack(path, data)
-        }
+        // Verify the final object before publishing. A failed attempt leaves its own namespace behind.
+        readBack(path, data)
         synchronized { uploaded += ref.length; created += 1 }
         tag
       } finally

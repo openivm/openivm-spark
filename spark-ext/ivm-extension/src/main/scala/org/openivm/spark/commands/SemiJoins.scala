@@ -53,7 +53,7 @@ import org.apache.spark.sql.types.{
   ShortType,
   TimestampType
 }
-import org.openivm.spark.common.StatementSnapshots
+import org.openivm.spark.common.{ChangeFeedMode, ChangePropagationFactory, StatementSnapshots}
 
 /** `IN`, `EXISTS`, `NOT EXISTS`, `NOT IN`, `LEFT SEMI JOIN` and `LEFT ANTI JOIN` written as joins the compiler
   * maintains. Each one filters one table of its query, so that table is replaced by itself joined to the distinct keys
@@ -141,19 +141,97 @@ private[spark] object SemiJoins extends PredicateHelper {
 
   /** The definition with every semi- and anti-join it can write exactly as a join, or `None` when there is none. */
   def rewrite(spark: SparkSession, sql: String): Option[String] = {
+    val allowMultipleAntiJoins = ChangePropagationFactory.forSession(spark).mode == ChangeFeedMode.Cdf
+    val markerRewrite          = outerNullMarkerRewrite(spark, sql)
+    if (markerRewrite.isDefined && "(?i)IS\\s+NULL".r.findAllIn(sql).length > 1) return markerRewrite
     var current = sql
     var passes  = 0
-    var next    = pass(spark, current)
+    var next    = markerRewrite.orElse(pass(spark, current, allowMultipleAntiJoins))
     while (next.isDefined) {
       current = next.get
       passes += 1
-      next = if (passes < MaxPasses) pass(spark, current) else None
+      next =
+        if (passes < MaxPasses)
+          outerNullMarkerRewrite(spark, current).orElse(pass(spark, current, allowMultipleAntiJoins))
+        else None
     }
     if (current == sql) None else Some(current)
   }
 
+  /** A proven NULL-tested deduplicated LEFT JOIN is an anti-join when nothing else reads its right side. */
+  private def outerNullMarkerRewrite(spark: SparkSession, sql: String): Option[String] =
+    if (!sql.toUpperCase(Locale.ROOT).contains("IS NULL")) None
+    else
+      Try {
+        val mode     = ChangePropagationFactory.forSession(spark).mode
+        val analyzed = StatementSnapshots.analyzed(spark, sql)
+        analyzed match {
+          case Project(projectList, Filter(condition, joined)) =>
+            val terms   = splitConjunctivePredicates(condition)
+            val joins   = nodes(joined).collect { case j: Join => j }.distinct
+            val markers = terms.zipWithIndex.collect { case (IsNull(marker: Attribute), index) => index -> marker }
+            if (mode != ChangeFeedMode.Cdf) None
+            else {
+              val rewrites = markers.flatMap { case (index, marker) =>
+                val matching = joins.filter { join =>
+                  val output = join.right.output.find(_.exprId == marker.exprId)
+                  val testedByEquality = join.condition.toSeq.flatMap(splitConjunctivePredicates).exists {
+                    case EqualTo(left, right) => left.semanticEquals(marker) || right.semanticEquals(marker)
+                    case _                    => false
+                  }
+                  join.joinType == LeftOuter && output.isDefined && deduplicated(join.right) &&
+                  output.exists(a => !a.nullable || testedByEquality) &&
+                  projectList.flatMap(_.references).forall(a => !join.right.outputSet.contains(a)) &&
+                  joins.filterNot(_ == join).forall { other =>
+                    !other.condition.toSeq.flatMap(_.references).exists(join.right.outputSet.contains)
+                  }
+                }
+                if (matching.size == 1) Some(index -> matching.head) else None
+              }
+              val rewrittenTerms = rewrites.map(_._1).toSet
+              val rewrittenJoins = rewrites.map(_._2).distinct
+              val remaining      = terms.zipWithIndex.filterNot { case (_, index) => rewrittenTerms.contains(index) }
+              if (
+                markers.size != terms.size || rewrittenTerms.size != markers.size || rewrittenJoins.isEmpty ||
+                rewrittenJoins.size != joins.count(_.joinType == LeftOuter) ||
+                remaining.exists { case (term, _) =>
+                  rewrittenJoins.exists(join => join.right.outputSet.intersect(term.references).nonEmpty)
+                }
+              ) None
+              else
+                for {
+                  joinEdits <- traverse(rewrittenJoins) { join =>
+                    for {
+                      joinStart <- join.origin.startIndex
+                      joinEnd   <- join.origin.stopIndex.map(_ + 1)
+                      joinText = sql.substring(joinStart, joinEnd)
+                      antiText = """(?is)^LEFT\s+JOIN\b""".r.replaceFirstIn(joinText, "LEFT ANTI JOIN")
+                      if antiText != joinText
+                    } yield Edit(joinStart, joinEnd, antiText)
+                  }
+                  (conditionStart, conditionEnd) <- expressionSpan(condition)
+                  whereStart                     <- whereKeyword(sql, conditionStart)
+                  remainingText <- traverse(remaining.map(_._1)) { term =>
+                    expressionSpan(term).map { case (start, end) => sql.substring(start, end) }
+                  }
+                  whereText =
+                    if (remainingText.isEmpty) "" else s"WHERE ${remainingText.map(t => s"($t)").mkString(" AND ")}"
+                  rewritten <- applied(sql, joinEdits :+ Edit(whereStart, conditionEnd, whereText))
+                  after       = StatementSnapshots.analyzed(spark, rewritten)
+                  beforeJoins = joins.count(_.joinType == LeftOuter)
+                  beforeAnti  = joins.count(_.joinType == LeftAnti)
+                  afterJoins  = nodes(after).collect { case j: Join => j }.distinct
+                  if after.output.map(a => a.name -> a.dataType) == analyzed.output.map(a => a.name -> a.dataType)
+                  if afterJoins.count(_.joinType == LeftOuter) == beforeJoins - rewrittenJoins.size
+                  if afterJoins.count(_.joinType == LeftAnti) == beforeAnti + rewrittenJoins.size
+                } yield rewritten
+            }
+          case _ => None
+        }
+      }.toOption.flatten
+
   /** Why the semi- and anti-joins of `analyzed` that no join can replace stay as written. */
-  def findings(analyzed: LogicalPlan): Seq[Finding] =
+  def findings(analyzed: LogicalPlan, allowMultipleAntiJoins: Boolean = false): Seq[Finding] =
     analyzed.collectFirst { case p if p.origin.sqlText.isDefined => p.origin.sqlText.get } match {
       case Some(sql) =>
         val found   = occurrences(analyzed, sql)
@@ -165,7 +243,7 @@ private[spark] object SemiJoins extends PredicateHelper {
             refusal(describeTerm(t, sql), s"compares its values as ${t.cast.get.sql} through an implicit cast", CastFix)
         }
         if (refused.nonEmpty || shapes.isEmpty) refused
-        else if (anti > 1) Seq(refusal("The query", AntiJoinsWhy, AntiJoinsFix))
+        else if (anti > 1 && !allowMultipleAntiJoins) Seq(refusal("The query", AntiJoinsWhy, AntiJoinsFix))
         else cast.toSeq ++ nullTestedOuterColumn(analyzed).map(Incrementalization.outerJoinNullTest)
       case None => Nil
     }
@@ -180,6 +258,35 @@ private[spark] object SemiJoins extends PredicateHelper {
       case j @ Join(_, right, LeftOuter, _, _) if right.outputSet.intersect(tested).nonEmpty => j
       case j @ Join(left, _, RightOuter, _, _) if left.outputSet.intersect(tested).nonEmpty  => j
     }.size
+  }
+
+  /** Whether every NULL-tested outer side is an independent, deduplicated lookup whose tested key is compared. */
+  private[commands] def provenMultipleAntiJoins(plan: LogicalPlan): Boolean = {
+    val inlined = inlineCtes(plan)
+    val tested  = nullTested(inlined)
+    val joins = inlined.collect {
+      case j @ Join(_, right, LeftOuter, _, _) if right.outputSet.intersect(tested).nonEmpty => j
+    }
+    val project = inlined match {
+      case Project(expressions, _) => Some(expressions.flatMap(_.references))
+      case _                       => None
+    }
+    joins.size > 1 && tested.size == joins.size && project.exists { output =>
+      joins.forall { join =>
+        val markers = join.right.output.filter(tested.contains)
+        deduplicated(join.right) && markers.size == 1 &&
+        markers.forall { marker =>
+          !output.exists(join.right.outputSet.contains) &&
+          join.condition.toSeq.flatMap(splitConjunctivePredicates).exists {
+            case EqualTo(left, right) => left.semanticEquals(marker) || right.semanticEquals(marker)
+            case _                    => false
+          } &&
+          joins.filterNot(_ == join).forall { other =>
+            !other.condition.toSeq.flatMap(_.references).exists(join.right.outputSet.contains)
+          }
+        }
+      }
+    }
   }
 
   /** A NULL test of a column that a left join's deduplicated or grouped right side outputs but the join doesn't
@@ -226,7 +333,7 @@ private[spark] object SemiJoins extends PredicateHelper {
 
   // Each text is analyzed once per statement: an analysis resolves every Delta input again, which lists its log, and
   // CREATE and EXPLAIN analyze the definition and the rewrite they choose themselves.
-  private def pass(spark: SparkSession, sql: String): Option[String] =
+  private def pass(spark: SparkSession, sql: String, allowMultipleAntiJoins: Boolean): Option[String] =
     Try {
       val parser   = spark.sessionState.sqlParser
       val parsed   = parser.parsePlan(sql)
@@ -257,7 +364,7 @@ private[spark] object SemiJoins extends PredicateHelper {
           Try {
             val after = StatementSnapshots.analyzed(spark, text)
             after.output.map(a => a.name -> a.dataType) == output && exactKeys(after, chosen.flatMap(_._1)) &&
-            (antiJoins(after) <= 1 || grouped(after))
+            (allowMultipleAntiJoins || antiJoins(after) <= 1 || grouped(after))
           }.getOrElse(false)
         }
       // A view that reads the clock is left to the clock-window planner.

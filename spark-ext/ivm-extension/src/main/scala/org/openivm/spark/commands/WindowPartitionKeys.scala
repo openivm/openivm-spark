@@ -8,6 +8,7 @@ import org.apache.spark.sql.catalyst.expressions.aggregate.{
   AggregateExpression,
   AnyValue,
   Average,
+  BloomFilterAggregate,
   Complete,
   Count,
   First,
@@ -54,9 +55,10 @@ import org.apache.spark.sql.types.{
   UserDefinedType
 }
 import org.apache.spark.storage.StorageLevel
+import org.apache.spark.util.sketch.BloomFilter
 import org.openivm.spark.common._
 import org.openivm.spark.compiler.SparkTimeTravelSql
-import org.openivm.spark.optimizer.PrefixRangeMin
+import org.openivm.spark.optimizer.{BroadcastBoundedSides, PrefixRangeMin}
 
 import java.time.Instant
 import scala.collection.mutable
@@ -503,7 +505,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         .reduce(And(_, _))
 
     def restrict(plan: LogicalPlan): LogicalPlan =
-      Join(plan, keys, LeftSemi, Some(condition), broadcastMeasured(keys))
+      Join(plan, keys, LeftSemi, Some(condition), JoinHint.NONE)
 
     def subset(indices: Seq[Int]): Domain = {
       val kept = indices.map(terms)
@@ -570,9 +572,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         "AS max_dt FROM s) m ON dt = m.max_dt, which the refresh traces"
     else "Unstable window input"
 
-  private val MeasuredDomain = TreeNodeTag[Unit]("openivm.window.measuredDomain")
-
-  // Only a complete measurement can justify overriding the refresh's broadcast guard.
+  // Staged row bytes nominate a candidate; the physical join checks the built table.
   private[commands] def measuredKeys(frame: DataFrame, count: Long, bytes: Long, limit: Long): DataFrame = {
     if (count <= 0L || bytes <= 0L || bytes >= limit) return frame
     val plan = frame.queryExecution
@@ -580,8 +580,41 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       case leaf: LogicalRDD =>
         val stats    = Statistics(sizeInBytes = BigInt(bytes), rowCount = Some(BigInt(count)))
         val measured = leaf.copy()(plan.sparkSession, Some(stats), None)
-        measured.setTagValue(MeasuredDomain, ())
+        measured.setTagValue(BroadcastBoundedSides.MeasuredDomain, limit)
         StreamingDatasetAccess.ofRows(plan.sparkSession, measured)
+      case _ => frame
+    }
+  }
+
+  private val KeyCount = TreeNodeTag[Long]("openivm.window.keyCount")
+
+  // The filter of more keys than this would itself be megabytes.
+  private val MaxFilterKeys = 4000000L
+
+  /** A staged key set too large to broadcast, with its row count for the filter that stands in for the broadcast. */
+  private def unmeasuredKeys(frame: DataFrame, count: Long): DataFrame = {
+    if (count <= MaxFilterKeys) frame.queryExecution.analyzed match {
+      case leaf: LogicalRDD => leaf.setTagValue(KeyCount, count)
+      case _                => ()
+    }
+    frame
+  }
+
+  /** At most how many rows `keys` holds, where every input of it is staged. */
+  private def keyCount(keys: LogicalPlan): Option[Long] = keys match {
+    case leaf: LogicalRDD  => leaf.getTagValue(KeyCount).orElse(leaf.stats.rowCount.map(_.toLong))
+    case _: OneRowRelation => Some(1L)
+    case _: Project | _: Filter | _: SubqueryAlias | _: Distinct => keyCount(keys.children.head)
+    case u: Union =>
+      u.children.foldLeft(Option(0L))((sum, c) => sum.flatMap(n => keyCount(c).map(_ + n)))
+    case _ => None
+  }
+
+  private def sized(frame: DataFrame, stats: Statistics): DataFrame = {
+    val plan = frame.queryExecution
+    plan.analyzed match {
+      case leaf: LogicalRDD =>
+        StreamingDatasetAccess.ofRows(plan.sparkSession, leaf.copy()(plan.sparkSession, Some(stats), None))
       case _ => frame
     }
   }
@@ -591,18 +624,18 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     math.min(conf.filesOpenCostInBytes, conf.filesMaxPartitionBytes).min(Int.MaxValue.toLong)
 
   // A computed key can grow after staging. Only a simple subset or rename preserves the measured bound.
-  private def broadcastMeasured(keys: LogicalPlan): JoinHint = keys match {
-    case leaf: LogicalRDD if leaf.getTagValue(MeasuredDomain).isDefined =>
-      JoinHint(None, Some(HintInfo(strategy = Some(BROADCAST))))
+  private def measuredDomain(keys: LogicalPlan): Boolean = keys match {
+    case leaf: LogicalRDD if leaf.getTagValue(BroadcastBoundedSides.MeasuredDomain).isDefined =>
+      true
     case Project(fields, child) =>
       val attrs = fields.collect {
         case a: Attribute           => a
         case Alias(a: Attribute, _) => a
       }
       if (attrs.length == fields.length && AttributeSet(attrs).size == fields.length)
-        broadcastMeasured(child)
-      else JoinHint.NONE
-    case _ => JoinHint.NONE
+        measuredDomain(child)
+      else false
+    case _ => false
   }
 
   private final case class Staged(rows: DataFrame, size: Long, singleWriter: Boolean, bytes: Option[Long] = None)
@@ -610,9 +643,34 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
   // A staged result keeps every partition of its shuffle, so a write of it is sized by the bytes staged for it.
   private def sized(rows: DataFrame, bytes: Option[Long]): DataFrame =
     bytes.fold(rows)(b => WriteSizing.sized(rows, b, computed = true))
-  private final case class Slice(keys: DataFrame, current: DataFrame, writeFields: Seq[String])
+
+  /** Replaces the stored rows of changed keys: the keys, their new rows, whether one writer suffices for these, whether
+    * they include rows of other keys, and a commit of these rows that returns false where it can't stand in for a MERGE.
+    */
+  type Replace = (DataFrame, DataFrame, Boolean, Boolean, DataFrame => Boolean) => Unit
+
+  /** `added` names the column of `current` that marks the rows of view the added input rows make. */
+  private final case class Slice(
+      keys: DataFrame,
+      current: DataFrame,
+      writeFields: Seq[String],
+      added: Option[String] = None
+  )
+
+  /** Rows inserted into `leaf`, the only read of the input `name`, which nothing removed a row from. */
+  private final case class Added(leaf: LogicalPlan, name: String, rows: LogicalPlan)
   private final case class GuardedRow(guard: Aggregate, values: AttributeMap[Expression]) {
     def constants(terms: Terms): Terms = terms.map(_.transform { case a: Attribute => values(a) })
+  }
+
+  /** A ROW_NUMBER over one input of which only the first rows are read, in terms of its columns. `by` holds the
+    * partition, `shown` the columns read above the first rows and `guards` the filters below the window.
+    */
+  private final case class FirstRows(name: String, by: Terms, orders: Seq[SortOrder], shown: Terms, guards: Terms) {
+    def covers(other: FirstRows): Boolean = Seq(by -> other.by, guards -> other.guards).forall { case (a, b) =>
+      a.forall(x => b.exists(_.semanticEquals(x)))
+    }
+    def of(rows: LogicalPlan): LogicalPlan = guards.foldLeft(rows)((in, guard) => Filter(guard, in))
   }
 
   private final class Planner(
@@ -651,6 +709,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
             } =>
         Filter(condition, j.copy(joinType = Cross, condition = None))
     }
+    private var added: Option[Added] = None
     private val bound =
       cut.bind(spark, query, (leaf, s) => sources.put(leaf, s.name), pinSmallInputs = true).transformUp {
         case a: Aggregate
@@ -942,9 +1001,33 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       before.bind(spark, query, (leaf, s) => byId(s.name -> leaf.output.head.exprId) = leaf, pinSmallInputs = true)
       byId
     }
-    private val cached                  = mutable.ArrayBuffer.empty[RDD[InternalRow]]
+    private val broadcastBudget         = BroadcastBoundedSides.budget(spark.sessionState.conf)
+    private val cached                  = mutable.ArrayBuffer.empty[RDD[_]]
     private val shared                  = mutable.Map.empty[LogicalPlan, LogicalPlan]
-    private def rows(plan: LogicalPlan) = StreamingDatasetAccess.ofRows(spark, plan)
+    private def rows(plan: LogicalPlan) = StreamingDatasetAccess.ofRows(spark, filterProbes(plan))
+
+    /** The row count of a staged key set that is too large to broadcast and small enough to filter by. */
+    private def filterable(keys: LogicalPlan): Option[Long] =
+      if (!spark.sessionState.conf.runtimeFilterBloomFilterEnabled || broadcastable(keys)) None
+      else keyCount(keys).filter(n => n > 0L && n <= MaxFilterKeys)
+
+    /** Drops most rows no key matches ahead of the shuffle that joins an input to a key set too large to broadcast. The
+      * join still decides every row, so a false positive only costs its shuffle.
+      */
+    private def filterProbes(plan: LogicalPlan): LogicalPlan = plan.transformUp {
+      case j @ Join(input, keys, LeftSemi, Some(_), _) if !input.isInstanceOf[LogicalRDD] =>
+        val pairs = UnionRepairKeys.equalities(j, keys).collect {
+          case (term, key, _)
+              if term.references.nonEmpty && term.references.subsetOf(input.outputSet) && safeProbe(term) =>
+            term -> key
+        }
+        filterable(keys).filter(_ => pairs.nonEmpty).fold[LogicalPlan](j) { count =>
+          val bits  = BloomFilter.create(count, 0.03).bitSize()
+          val bloom = new BloomFilterAggregate(new XxHash64(pairs.map(_._2)), Literal(count), Literal(bits))
+          val built = Aggregate(Nil, Seq(Alias(bloom.toAggregateExpression(), "openivm_key_filter")()), keys)
+          j.copy(left = Filter(BloomFilterMightContain(ScalarSubquery(built), new XxHash64(pairs.map(_._1))), input))
+        }
+    }
 
     // An SQL cache still embeds its producer in every physical plan and AQE event.
     // Stage the bounded data once, with its own observable SQL execution. Keep
@@ -972,8 +1055,8 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         val local = spark.sparkContext.isLocal && conf.numShufflePartitions > 1
         val budget =
           if (forWrite || measure) Long.MaxValue
-          else if (forKeys) small
-          else 0L
+          else if (forKeys) math.max(small, broadcastBudget)
+          else broadcastBudget
         val (size, bytes) =
           if (budget <= 0) data.count() -> 0L
           else
@@ -994,15 +1077,20 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
               }
               .fold(0L -> 0L)((a, b) => (a._1 + b._1) -> (if (a._2 > budget - b._2) budget else a._2 + b._2))
         profile.appendStep(s"${name}_stage", s"rows=$size", (System.nanoTime() - start) / 1000000L)
-        val result   = StreamingDatasetAccess.fromInternalRows(spark, data, frame.schema)
-        val relation = if (forKeys) measuredKeys(result, size, bytes, budget) else result
+        val result = StreamingDatasetAccess.fromInternalRows(spark, data, frame.schema)
+        val relation =
+          if (forKeys && bytes >= small) unmeasuredKeys(result, size)
+          else if (forKeys) measuredKeys(result, size, bytes, small)
+          else if (size > 0 && bytes > 0 && bytes < broadcastBudget)
+            sized(result, Statistics(sizeInBytes = bytes, rowCount = Some(size)))
+          else result
         Staged(relation, size, forWrite && local && bytes < small, Some(bytes).filter(_ => forWrite || measure))
       }
     }
 
     private def probeKeys(input: LogicalPlan, terms: Terms): LogicalPlan = {
       val projected = project(input, terms)
-      if (terms.exists(!_.isInstanceOf[Attribute]) && broadcastMeasured(input) != JoinHint.NONE)
+      if (terms.exists(!_.isInstanceOf[Attribute]) && measuredDomain(input))
         share(projected)
       else projected
     }
@@ -1012,7 +1100,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       if (plan.maxRows.contains(0L)) return LocalRelation(plan.output)
       val reused = shared.getOrElseUpdate(
         plan.canonicalized, {
-          val Staged(frame, size, _, _) = stage(rows(plan), s"${kind}_domain", forKeys = true)
+          val Staged(frame, size, _, _) = stage(rows(withoutEmptyNets(plan)), s"${kind}_domain", forKeys = true)
           if (size == 0L) LocalRelation(plan.output) else frame.queryExecution.analyzed
         }
       )
@@ -1030,6 +1118,41 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         reused
       )
     }
+
+    // A republished lookup nets to no image, which only its shuffle can tell, and AQE submits the scans of
+    // an owner arm together with the keys that would have emptied it. One job finds the nets of a domain that
+    // hold a row, so that Catalyst drops an empty one with every read that depends on it before any is submitted.
+    private val netImages = mutable.Map.empty[Int, Option[Boolean]]
+    private def withoutEmptyNets(plan: LogicalPlan): LogicalPlan = {
+      val read    = plan.collect { case leaf: LogicalRDD if netImages.contains(leaf.rdd.id) => leaf.rdd }
+      val pending = read.filter(rdd => netImages(rdd.id).isEmpty).map(rdd => rdd.id -> rdd).toMap.values.toSeq
+      if (pending.nonEmpty) {
+        val start = System.nanoTime()
+        val marks = pending.map { rdd =>
+          val id = rdd.id
+          rdd.mapPartitions(rows => if (rows.hasNext) Iterator.single(id) else Iterator.empty)
+        }
+        val filled = spark.sparkContext.union(marks).collect().toSet
+        pending.foreach(rdd => netImages(rdd.id) = Some(filled(rdd.id)))
+        profile.appendStep(
+          s"${kind}_lookup_net_count",
+          s"nets=${pending.size};empty=${pending.count(rdd => !filled(rdd.id))}",
+          (System.nanoTime() - start) / 1000000L
+        )
+      }
+      plan.transformDown {
+        case leaf: LogicalRDD if netImages.get(leaf.rdd.id).exists(_.contains(false)) => LocalRelation(leaf.output)
+      }
+    }
+
+    // Keys that are themselves joined have no size until they run. Count them
+    // first, so a small set is broadcast and the input it restricts is not sorted.
+    private def counted(d: Domain): Domain =
+      if (
+        broadcastBudget <= 0L || !d.keys.exists(_.isInstanceOf[Join]) ||
+        BroadcastBoundedSides.bound(d.keys).exists(_ <= broadcastBudget)
+      ) d
+      else d.copy(keys = share(d.keys))
 
     def release(): Unit = cached.reverseIterator.foreach(_.unpersist())
 
@@ -1341,7 +1464,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       }
 
     private def changedInput(node: LogicalPlan): Boolean =
-      node.exists(n => sources.containsKey(n) && feeds.contains(sources.get(n)))
+      node.exists(n => sources.containsKey(n) && feed(sources.get(n)).nonEmpty)
 
     // Columns a preserved row can carry from an absent outer lookup, or compute from one.
     private def absentColumns(node: LogicalPlan): AttributeSet = {
@@ -1363,7 +1486,9 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     // defaults to, each such image selects every owner without that lookup. Only those
     // feeds keep one image of each row whose count changed, and only when the feed is the
     // Delta change feed itself: a payload named _change_type is never read as its sign.
-    // Ranked inputs and every other feed are used unchanged.
+    // A strict lookup refresh nets every feed that is not ranked. The images hold the columns the
+    // view reads, so a row whose other columns changed, such as the latest version of a history that
+    // moved on, cancels too and selects no owner. Ranked inputs and every other feed are used unchanged.
     private lazy val ranked: Set[String] =
       root.collect { case w: Window => w.collect { case n if sources.containsKey(n) => sources.get(n) } }.flatten.toSet
     private lazy val defaulted: Set[String] = root
@@ -1379,24 +1504,104 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       .toSet
     private val keyFeeds = mutable.Map.empty[String, DataFrame]
     private val netted   = mutable.SortedSet.empty[String]
-    private def keyFeed(name: String): Option[DataFrame] = feeds.get(name).map { feed =>
+    private def keyFeed(name: String): Option[DataFrame] = feed(name).map { feed =>
       keyFeeds.getOrElseUpdate(
         name,
-        cut.sources.find(_.name == name).map(_.schema) match {
-          case Some(schema)
-              if (refreshType == RefreshTypeCode.WindowPartition || strictLookup) && rawChanges.contains(name) &&
-                defaulted(name) && !ranked(name) && !schema.exists(_.name.equalsIgnoreCase("_change_type")) =>
-            val changes = rawChanges(name)()
-            if (
-              changes.columns.count(_.equalsIgnoreCase("_change_type")) == 1 &&
-              schema.fieldNames.forall(changes.columns.contains)
-            ) {
-              netted += name
-              netUnionImages(changes, schema)
-            } else feed
-          case _ => feed
-        }
+        if (strictLookup || (refreshType == RefreshTypeCode.WindowPartition && defaulted(name)))
+          netInput(name).fold(feed) { case (changes, schema) =>
+            netted += name
+            val images = netUnionImages(changes, schema)
+            images.queryExecution.analyzed match {
+              case leaf: LogicalRDD => netImages(leaf.rdd.id) = None
+              case _                => ()
+            }
+            images
+          }
+        else feed
       )
+    }
+
+    private def netInput(name: String): Option[(DataFrame, StructType)] =
+      cut.sources
+        .find(_.name == name)
+        .map(_.schema)
+        .filter(schema =>
+          rawChanges.contains(name) && !ranked(name) && !schema.exists(_.name.equalsIgnoreCase("_change_type"))
+        )
+        .map(rawChanges(name)() -> _)
+        .filter { case (changes, schema) =>
+          changes.columns.count(_.equalsIgnoreCase("_change_type")) == 1 &&
+          schema.fieldNames.forall(changes.columns.contains)
+        }
+
+    // Each row of the input that drives a chain of row-local joins makes its own rows of the view, whatever the
+    // other rows of that input are. So the rows inserted into it make rows to append, joined to the current lookups,
+    // and only a changed lookup can reach the rows the view already holds. An input that also lost a row, or that
+    // the query reads twice, keeps its feed among those that select owners.
+    private def feed(name: String): Option[DataFrame] = feeds.get(name).filterNot(_ => added.exists(_.name == name))
+
+    private def addedRows(): Option[Added] = {
+      def driving(n: LogicalPlan): Option[LogicalPlan] = n match {
+        case _ if sources.containsKey(n)               => Some(n)
+        case _: Project | _: SubqueryAlias | _: Filter => driving(n.children.head)
+        case Join(l, _, LeftOuter | Inner, _, _)       => driving(l)
+        case _                                         => None
+      }
+      for {
+        leaf <- if (strictLookup && rowLocalPrefix(root)) driving(root) else None
+        name = sources.get(leaf)
+        if feeds.contains(name) && root.collect { case n if sources.get(n) == name => n }.size == 1
+        (changes, schema) <- netInput(name)
+        rows              <- insertedRows(name, changes, schema)
+      } yield {
+        val delta = rows.queryExecution.analyzed
+        val columns = leaf.output.zip(sourceColumns(leaf, delta)).map { case (a, c) =>
+          Alias(c, a.name)(exprId = a.exprId, qualifier = a.qualifier, explicitMetadata = Some(a.metadata))
+        }
+        Added(leaf, name, Project(columns, delta))
+      }
+    }
+
+    // The rows the feed adds, each as often as it adds it, unless it also removes a row.
+    private def insertedRows(name: String, changes: DataFrame, schema: StructType): Option[DataFrame] = {
+      val start = System.nanoTime()
+      val net   = netRows(signedImages(changes, schema), schema).persist(StorageLevel.MEMORY_AND_DISK)
+      cached += net
+      netted += name
+      val (count, bytes, removed) = net
+        .mapPartitions { rows =>
+          var (n, size, gone) = (0L, 0L, 0L)
+          rows.foreach { case (row, weight) =>
+            size += math.abs(weight) * row.asInstanceOf[UnsafeRow].getSizeInBytes
+            if (weight > 0L) n += weight else gone -= weight
+          }
+          Iterator.single((n, size, gone))
+        }
+        .fold((0L, 0L, 0L)) { case ((a, b, c), (x, y, z)) => (a + x, b + y, c + z) }
+      profile.appendStep(
+        s"${kind}_added_input",
+        s"rows=$count;removed=$removed",
+        (System.nanoTime() - start) / 1000000L
+      )
+      def frame(rows: RDD[InternalRow]) = StreamingDatasetAccess.fromInternalRows(spark, rows, schema)
+      if (removed == 0L && count == 0L) Some(frame(spark.sparkContext.emptyRDD).limit(0))
+      else if (removed == 0L)
+        Some(
+          sized(
+            frame(net.flatMap { case (row, weight) => Iterator.range(0, Math.toIntExact(weight)).map(_ => row) }),
+            Statistics(sizeInBytes = BigInt(bytes), rowCount = Some(BigInt(count)))
+          )
+        )
+      else {
+        keyFeeds(name) = sized(frame(net.map(_._1)), Statistics(sizeInBytes = BigInt(bytes)))
+        None
+      }
+    }
+
+    private def sourceColumns(node: LogicalPlan, delta: LogicalPlan): Seq[Attribute] = node.output.map { a =>
+      val columns = delta.output.filter(b => b.name == a.name && b.dataType == a.dataType)
+      require(columns.size == 1, "Signed window input schema changed")
+      columns.head
     }
 
     def lookupNet: Option[String] =
@@ -2030,14 +2235,16 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
           else if (outputs.forall(_.references.subsetOf(f.outputSet))) {
             val attached = j.copy(right = dimension)
             union(affected(f, outputs), reverseLookup(attached, link(j), outputs))
-          } else if (strictLookup && directLookup(f) && sourceRows(r, r.output)) {
+          } else if (strictLookup && !changedInput(f) && outputs.forall(_.references.subsetOf(r.outputSet)))
+            affected(dimension, outputs)
+          else if (strictLookup && directLookup(f) && sourceRows(r, r.output)) {
             val pair       = link(j)
             val need       = AttributeSet((on +: outputs).flatMap(_.references))
             val factFields = f.output.filter(need.contains)
             // A fact preimage covers a removed or moved fact. Only a dimension
             // change needs to fetch its surviving facts, with both registry images.
             val linked = affected(dimension, pair.right).map { changed =>
-              project(probe(pair.left, changed, pair.ordinary).restrict(f), factFields)
+              project(counted(probe(pair.left, changed, pair.ordinary)).restrict(f), factFields)
             }
             union(affected(f, factFields), linked).map { probes =>
               val held = if (changedInput(r)) share(probes) else probes
@@ -2324,6 +2531,154 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       }
     }
 
+    private def inputOf(name: String): LogicalPlan = root.collectFirst { case n if sources.get(n) == name => n }.get
+
+    private def firstRows(w: Window, owners: Terms = Nil): Option[FirstRows] = {
+      def atSource(n: LogicalPlan, terms: Terms): (String, Terms) = n match {
+        case _ if sources.containsKey(n) =>
+          val name = sources.get(n)
+          name -> terms.map(through(_, n.output, sourceColumns(n, inputOf(name))))
+        case p: Project => atSource(p.child, terms.map(through(_, p.output, p.projectList)))
+        case f: Filter  => atSource(f.child, terms :+ f.condition)
+        case _          => atSource(n.children.head, terms)
+      }
+      if (
+        dry || refreshType != RefreshTypeCode.WindowPartition || firstOnly.get(w) != java.lang.Boolean.TRUE ||
+        !singleSourceInput(w.child)
+      ) None
+      else {
+        val by               = owners ++ w.partitionSpec.filterNot(p => owners.exists(_.semanticEquals(p)))
+        val shown            = w.child.output.filter(required.get(w).contains)
+        val fields           = by ++ w.orderSpec.map(_.child) ++ shown
+        val (name, terms)    = atSource(w.child, fields)
+        val (keys, rest)     = terms.splitAt(by.size)
+        val (sorted, reads)  = rest.splitAt(w.orderSpec.size)
+        val (values, guards) = reads.splitAt(shown.size)
+        val orders = w.orderSpec.zip(sorted).map { case (o, e) => o.copy(child = e, sameOrderExpressions = Nil) }
+        def exact(e: Expression) = CdfNetChangeGrouping.lossless(e.dataType)
+        val proven = keys.exists(_.references.nonEmpty) && terms.take(fields.size).forall(exact) &&
+          terms.forall(e => safeProbe(e) && e.references.forall(exact))
+        if (proven) Some(FirstRows(name, keys, orders, values, guards)) else None
+      }
+    }
+
+    // The rows of an input in each partition a batch touches, for all rankings over that input: how often it holds
+    // each row now, and the net change of the batch. The rankings share this one read of the input. For a single
+    // ranking it would be one read more whenever a first row does change.
+    private val held        = AttributeReference("openivm_held", LongType, nullable = false)()
+    private val change      = AttributeReference("openivm_change", LongType, nullable = false)()
+    private val touchedRows = mutable.Map.empty[String, Option[LogicalPlan]]
+    private def touched(name: String): Option[LogicalPlan] = touchedRows.getOrElseUpdate(
+      name, {
+        import org.apache.spark.sql.functions.{col, lit, sum}
+        val input = inputOf(name)
+        val ranks = root.collect { case w: Window => w }.flatMap(firstRows(_)).filter(_.name == name)
+        val read = AttributeSet(
+          ranks.flatMap(r => r.by ++ r.orders ++ r.shown ++ r.guards).flatMap(_.references)
+        )
+        val columns = input.output.filter(read.contains)
+        def counted(rows: DataFrame, step: String) = {
+          val staged = stage(rows, step).rows.queryExecution.analyzed
+          Project(
+            staged.output.zip(columns ++ Seq(held, change)).map { case (a, c) => Alias(a, c.name)(exprId = c.exprId) },
+            staged
+          )
+        }
+        if (
+          broadcastBudget <= 0L || ranks.size < 2 || !rawChanges.contains(name) || feed(name).isEmpty ||
+          input.output.exists(_.name.equalsIgnoreCase("_change_type"))
+        ) None
+        else {
+          val fields = columns.map(c => col(DistinctPresence.quote(c.name)))
+          val net = rawChanges(name)()
+            .groupBy(fields: _*)
+            .agg(sum(NetProjection.changeWeight).as(change.name))
+            .where(col(change.name) =!= 0)
+            .select(fields ++ Seq(lit(0L), col(change.name)): _*)
+          val changes = counted(net, "window_input_changes")
+          // The rows of every changed account hold those of every changed (account, household).
+          val widest = ranks.foldLeft(Seq.empty[FirstRows]) { (kept, r) =>
+            if (kept.exists(_.covers(r))) kept else kept.filterNot(r.covers) :+ r
+          }
+          val domains = widest
+            .map(r => Domain(r.by, share(Distinct(project(r.of(changes), r.by)))))
+            .filterNot(_.keys.maxRows.contains(0L))
+          // Without a broadcast the read would shuffle the whole input once for each partitioning.
+          val sizes = domains.map(d => BroadcastBoundedSides.bound(d.keys))
+          if (!sizes.forall(_.exists(_ <= broadcastBudget))) {
+            profile.appendStep(
+              "window_touched_rows_skipped",
+              s"key_bytes=${sizes.map(_.fold("unknown")(_.toString)).mkString(",")};broadcast_budget=$broadcastBudget",
+              0L
+            )
+            None
+          } else {
+            val marks = domains.map(_ => AttributeReference("openivm_touched", BooleanType, nullable = false)())
+            val marked = domains.zip(marks).foldLeft(input) { case (rows, (d, mark)) =>
+              Join(rows, d.keys, ExistenceJoin(mark), Some(d.condition), JoinHint.NONE)
+            }
+            val current = marks.reduceOption[Expression](Or(_, _)).map { any =>
+              Project(columns ++ Seq(Literal(1L), Literal(0L)).map(Alias(_, "openivm_count")()), Filter(any, marked))
+            }
+            Some(counted(rows(current.fold[LogicalPlan](changes)(c => Union(Seq(c, changes)))), "window_touched_rows"))
+          }
+        }
+      }
+    )
+
+    // Nothing above ROW_NUMBER() = 1 can tell two versions of a partition apart whose first rows show the same values.
+    // The previous rows are the current ones less the net change. A partition is unchanged only if every tied first
+    // row of both versions shows one and the same tuple, so that the choice between them does not matter either.
+    private def movedFirstRows(w: Window, owners: Terms): Option[LogicalPlan] =
+      for {
+        first  <- firstRows(w, owners)
+        counts <- touched(first.name)
+      } yield {
+        import org.apache.spark.sql.expressions.{Window => Over}
+        import org.apache.spark.sql.functions.{col, dense_rank, lit, struct, sum, when}
+        val fields                       = first.by ++ first.orders.map(_.child) ++ first.shown
+        val data                         = rows(project(first.of(counts), fields ++ Seq(held, change)))
+        val columns                      = data.columns.toSeq.map(col)
+        val (tuple, Seq(present, moved)) = columns.splitAt(fields.size)
+        val (by, rest)                   = tuple.splitAt(first.by.size)
+        val (sorted, shown)              = rest.splitAt(first.orders.size)
+        val orders = sorted.zip(first.orders).map { case (c, o) =>
+          (o.direction, o.nullOrdering) match {
+            case (Ascending, NullsFirst)  => c.asc_nulls_first
+            case (Ascending, _)           => c.asc_nulls_last
+            case (Descending, NullsFirst) => c.desc_nulls_first
+            case (Descending, _)          => c.desc_nulls_last
+          }
+        }
+        def leads(exists: Column) =
+          exists && dense_rank().over(Over.partitionBy(by: _*).orderBy(exists.desc +: orders: _*)) === 1
+        val (now, net) = (col("now"), col("net"))
+        val (was, is)  = (col("was"), col("is"))
+        val value      = when(was || is, col("shown"))
+        val changed = data
+          .groupBy(tuple: _*)
+          .agg(sum(present).as("now"), sum(moved).as("net"))
+          .select(
+            by ++ Seq(
+              now,
+              net,
+              struct(lit(1) +: shown: _*).as("shown"),
+              leads(now > net).as("was"),
+              leads(now > 0).as("is")
+            ): _*
+          )
+          .groupBy(by: _*)
+          .agg(
+            max(net =!= 0).as("touched"),
+            (max(was) && max(is) && min(value) === max(value)).as("same"),
+            // An added row that the input does not hold: the two reads disagree on its bytes.
+            max(now < net).as("unmatched")
+          )
+          .where("touched AND (unmatched OR NOT coalesce(same, false))")
+          .select(by.take(owners.size): _*)
+        share(changed.queryExecution.analyzed)
+      }
+
     /** Every returned key is a candidate, not necessarily a change. A missing old
       * owner in a reverse lookup is covered by the owner's own preimage.
       */
@@ -2353,12 +2708,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         else Some(Project(terms.zipWithIndex.map { case (e, i) => Alias(e, s"openivm_domain_$i")() }, OneRowRelation()))
       else if (sources.containsKey(node)) keyFeed(sources.get(node)).map { feed =>
         val delta = feed.queryExecution.analyzed
-        val matched = node.output.map { a =>
-          val columns = delta.output.filter(b => b.name == a.name && b.dataType == a.dataType)
-          require(columns.size == 1, "Signed window input schema changed")
-          columns.head
-        }
-        project(delta, terms.map(through(_, node.output, matched)))
+        project(delta, terms.map(through(_, node.output, sourceColumns(node, delta))))
       }
       else
         node match {
@@ -2452,8 +2802,9 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
                   val groups = a.groupingExpressions
                   both(a.child, groups, child => a.copy(child = stableAggregates(child, groups, mapped)))
               }
-          case w: Window if terms.forall(partitionLocal(w, _, expandProject = true)) => affected(w.child, terms)
-          case w: Window                                                             =>
+          case w: Window if terms.forall(partitionLocal(w, _, expandProject = true)) =>
+            movedFirstRows(w, terms).orElse(affected(w.child, terms))
+          case w: Window =>
             // A partition can lose its old winner or acquire another owner. Include
             // every candidate in both images, without assuming a digest is unique.
             if (firstOnly.get(w) == java.lang.Boolean.TRUE)
@@ -2856,7 +3207,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       else if (sources.containsKey(node)) {
         // Keep the key semi-join below DISTINCT and Sort, but above the
         // source predicates that make its expressions safe to evaluate.
-        d.restrict(guards.foldLeft(input(node, old))((rows, guard) => Filter(guard, rows)))
+        counted(d).restrict(guards.foldLeft(input(node, old))((rows, guard) => Filter(guard, rows)))
       } else
         node match {
           case p: Project if guardedRow(p).nonEmpty => d.restrict(guardedRows(p, old))
@@ -2865,11 +3216,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
           case f: Filter if refreshType == RefreshTypeCode.SimpleProjection && rowLocalPrefix(f) =>
             // A projected key may only be defined on rows that survive the join filter.
             // Keep the guard on the probe too, even if Catalyst pushes it below the filter.
-            val guarded = d.terms.map {
-              case a: Attribute => a
-              case term         => If(f.condition, term, Literal.create(null, term.dataType))
-            }
-            f.copy(child = read(f.child, d.copy(terms = guarded), old, allowPeers = allowPeers))
+            f.copy(child = read(f.child, d.copy(terms = guarded(f, d.terms)), old, allowPeers = allowPeers))
           case f: Filter =>
             val present  = splitConjunctivePredicates(f.condition).collect { case IsNotNull(e) => e }
             val required = d.terms.indices.filter(i => present.exists(_.semanticEquals(d.terms(i))))
@@ -3132,7 +3479,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
                 ) {
                   // Original join predicates already restrict the lookup to the bounded prefix.
                   // Avoid a second semi join and materializing the same prefix twice.
-                  j.copy(left = selected, right = snapshot(j.right, old))
+                  j.copy(left = selected, right = byStagedKeys(j, selected, pair, snapshot(j.right, old)))
                 } else if (indexes.nonEmpty) {
                   val carried = bound.subset(indexes.map(linked))
                   val keys = carried.copy(
@@ -3149,15 +3496,128 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
                         .getOrElse(j.right)
                     } else j.right
                   j.copy(left = selected, right = read(right, keys, old))
-                } else {
-                  val l    = share(selected)
-                  val keys = probe(pair.right, probeKeys(l, pair.left), pair.ordinary, sharedLookup = sharedRight)
-                  j.copy(left = l, right = readTotals(j, pair, keys, old))
-                }
+                } else bySelected(j, selected, pair, sharedRight, old)
               if (complete) joined else d.restrict(joined)
             }
           case _ => throw new Unproven(s"Untracked window input: ${node.nodeName}")
         }
+    }
+
+    private def guarded(f: Filter, terms: Terms): Terms = terms.map {
+      case a: Attribute => a
+      case term         => If(f.condition, term, Literal.create(null, term.dataType))
+    }
+
+    private def bySelected(
+        j: Join,
+        selected: LogicalPlan,
+        pair: Link,
+        sharedLookup: Boolean,
+        old: Boolean = false
+    ): Join = {
+      val l    = share(selected)
+      val keys = probe(pair.right, probeKeys(l, pair.left), pair.ordinary, sharedLookup = sharedLookup)
+      j.copy(left = l, right = readTotals(j, pair, keys, old))
+    }
+
+    // The current rows of the owners in `d`, and the rows the added input rows make, which `isAdded` marks. The two
+    // are joined once to the lookups above the first join, since most of the time goes into reading those lookups.
+    private val isAdded = AttributeReference("openivm_added_row", BooleanType, nullable = false)()
+    private def withAdded(node: LogicalPlan, d: Domain, more: Added): LogicalPlan = {
+      def optional(n: LogicalPlan): Boolean = !sources.containsKey(n) && (n match {
+        case _: Project | _: SubqueryAlias | _: Filter => optional(n.children.head)
+        case Join(_, _, LeftOuter, _, _)               => true
+        case _                                         => false
+      })
+      def alone(n: LogicalPlan): LogicalPlan = n match {
+        case _ if n eq more.leaf => more.rows
+        case j: Join =>
+          val pair = link(j)
+          val left = alone(j.left)
+          val keys = probe(pair.right, project(left, pair.left), pair.ordinary)
+          j.copy(left = left, right = share(read(j.right, keys, old = false)))
+        case _ => n.withNewChildren(Seq(alone(n.children.head)))
+      }
+      node match {
+        case p: Project if optional(p) =>
+          val terms = d.terms.map(through(_, p.output, p.projectList))
+          p.copy(projectList = p.projectList :+ isAdded, child = withAdded(p.child, d.copy(terms = terms), more))
+        case a: SubqueryAlias if optional(a) => a.copy(child = withAdded(a.child, d, more))
+        case f: Filter if optional(f) =>
+          f.copy(child = withAdded(f.child, d.copy(terms = guarded(f, d.terms)), more))
+        case j: Join if j.joinType == LeftOuter && d.terms.forall(_.references.subsetOf(j.left.outputSet)) =>
+          val pair = link(j)
+          val left = withAdded(j.left, d, more)
+          if (directLookup(j.right)) j.copy(left = left, right = byStagedKeys(j, left, pair, j.right))
+          else bySelected(j, left, pair, d.sharedBy(pair.left))
+        case _ =>
+          def marked(rows: LogicalPlan, value: Boolean) =
+            Project(node.output :+ Alias(Literal(value), isAdded.name)(exprId = isAdded.exprId), rows)
+          Union(Seq(marked(read(node, d, old = false), value = false), marked(alone(node), value = true)))
+      }
+    }
+
+    private def broadcastable(plan: LogicalPlan) = BroadcastBoundedSides.bound(plan).exists(_ <= broadcastBudget)
+
+    // Rows carrying every value `terms` take on the rows of `plan`, and possibly more, read only from
+    // relations this planner staged, from lookups it restricted by them, and from inputs small enough to broadcast:
+    // never from a large source scan. TRY keeps a term from failing on a row that the query filters before it
+    // evaluates the term.
+    private val restricted = new java.util.IdentityHashMap[LogicalPlan, java.lang.Boolean]()
+    private def stagedValues(plan: LogicalPlan, terms: Terms): Option[LogicalPlan] = {
+      def within(side: LogicalPlan) = terms.forall(_.references.subsetOf(side.outputSet))
+      def tolerant(e: Expression)   = if (e.isInstanceOf[Attribute]) e else TryEval(e)
+      if (!terms.forall(e => e.deterministic && e.references.nonEmpty) || !within(plan)) None
+      else
+        plan match {
+          case _: LogicalRDD | _: LocalRelation  => Some(project(plan, terms.map(tolerant)))
+          case _ if restricted.containsKey(plan) => Some(project(plan, terms.map(tolerant)))
+          case _ if broadcastable(plan)          => Some(project(plan, terms.map(tolerant)))
+          case p: Project                   => stagedValues(p.child, terms.map(through(_, p.output, p.projectList)))
+          case _: Filter | _: SubqueryAlias => stagedValues(plan.children.head, terms)
+          case u: Union if !u.byName && !u.allowMissingCol =>
+            val arms = u.children.map(c => stagedValues(c, terms.map(through(_, u.output, c.output))))
+            if (arms.forall(_.nonEmpty)) Some(Union(arms.flatten)) else None
+          case Join(l, _, Inner | LeftOuter | LeftSemi | LeftAnti, _, _) if within(l) => stagedValues(l, terms)
+          case Join(_, r, Inner, _, _) if within(r)                                   => stagedValues(r, terms)
+          // A row without a match carries the value the terms take on an absent lookup.
+          case Join(_, r, LeftOuter, _, _) if within(r) =>
+            stagedValues(r, terms).map { matched =>
+              val absent    = terms.map(_.transformUp { case a: Attribute => Literal.create(null, a.dataType) })
+              val unmatched = absent.zipWithIndex.map { case (e, i) => Alias(TryEval(e), s"openivm_domain_$i")() }
+              Union(matched, Project(unmatched, OneRowRelation()))
+            }
+          case _ => None
+        }
+    }
+
+    // The join's own predicate restricts a lookup to the selected rows, but a lookup too large to broadcast
+    // is first sorted whole against them. Where staged relations hold the join keys of those rows, read the
+    // lookup by them: a lookup row whose key none of them has matches no selected row.
+    private def byStagedKeys(j: Join, selected: LogicalPlan, pair: Link, lookup: LogicalPlan): LogicalPlan = {
+      val scoped = strictLookup || refreshType == RefreshTypeCode.WindowPartition
+      if (!scoped || j.joinType != LeftOuter || broadcastBudget <= 0L || broadcastable(lookup)) lookup
+      else {
+        val large = mutable.ArrayBuffer.empty[Domain]
+        pair.left.indices.iterator
+          .filter(i => pair.right(i).references.nonEmpty && pair.left(i).dataType == pair.right(i).dataType)
+          .flatMap { i =>
+            stagedValues(selected, Seq(pair.left(i))).map { values =>
+              counted(probe(Seq(pair.right(i)), values, if (pair.ordinary(i)) Set(0) else Set.empty))
+            }
+          }
+          .find { domain =>
+            val small = broadcastable(domain.keys)
+            if (!small && filterable(domain.keys).nonEmpty) large += domain
+            small
+          }
+          .orElse(large.headOption)
+          .fold(lookup) { domain =>
+            val read = domain.restrict(lookup)
+            restricted.put(read, java.lang.Boolean.TRUE)
+            read
+          }
+      }
     }
 
     // COALESCE returns its first non-null operand. If every operand reads one join
@@ -3341,6 +3801,30 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       step(root, fields, Nil).map(fields)
     }
 
+    // The driving rows of (F JOIN R) LEFT JOIN L1 ... take their lookup keys from R. While F loses no row, the
+    // fields of R alone name every owner a changed R, L1 ... can reach, without reading F to find it. They select no
+    // more than the rows of a changed lookup key as long as they hold every field of R that a later lookup reads.
+    private def firstLookupOwner(fields: Seq[Attribute]): Seq[Attribute] = {
+      def step(n: LogicalPlan, terms: Terms, read: AttributeSet): Seq[Int] = n match {
+        case _ if sources.containsKey(n)  => Nil
+        case _: SubqueryAlias | _: Filter => step(n.children.head, terms, read)
+        case p: Project =>
+          def bind(e: Expression) = through(e, p.output, p.projectList)
+          step(p.child, terms.map(bind), AttributeSet(read.toSeq.flatMap(a => bind(a).references)))
+        case j: Join if j.joinType == LeftOuter && terms.forall(_.references.subsetOf(j.left.outputSet)) =>
+          val used = read ++ AttributeSet(link(j).left.flatMap(_.references))
+          step(j.left, terms, used.intersect(j.left.outputSet))
+        case Join(f, r, Inner, _, _)
+            if directLookup(f, filters = true) && !changedInput(f) && sourceRows(r, r.output) =>
+          val own =
+            terms.indices.filter(i => terms(i).isInstanceOf[Attribute] && terms(i).references.subsetOf(r.outputSet))
+          val keys = read.intersect(r.outputSet)
+          if (keys.nonEmpty && keys.subsetOf(AttributeSet(own.flatMap(terms(_).references)))) own else Nil
+        case _ => Nil
+      }
+      if (strictLookup && rowLocalPrefix(root)) step(root, fields, AttributeSet.empty).map(fields) else Nil
+    }
+
     // The rank and its grouped companion can share a coarser owner than
     // their complete join tuple. The original join still matches every field.
     private def rankedGroup(j: Join): Boolean =
@@ -3392,6 +3876,8 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     private def ownerKeys(leading: Option[String], emptyOrdinal: => Boolean): (Domain, Seq[String]) = {
       validateRoot
       pickedOwners = true
+      // A dry run reads no rows. It traces the added input as a changed one, which a refresh that finds a removal does.
+      if (!dry) added = addedRows()
       // A folded extremum looks constant within each partition. It changes
       // between versions, so it must never become part of the repair key.
       val labels = extrema.toSeq.flatMap(_.labels.keys).map(root.output).map(_.exprId).toSet
@@ -3456,12 +3942,16 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       // the original partition (including a date or other payload key).
       val composite = primary.size > 1 && primary.size < localKeys.size && !strictLookup
       if (composite) profile.appendStep("window_shared_group_keys", s"fields=${primary.size}", 0L)
-      val fields = rawOwner(selected).fold(selected)(Seq(_))
+      val first  = firstLookupOwner(selected)
+      val fields = if (first.nonEmpty) first else rawOwner(selected).fold(selected)(Seq(_))
       prove(fields.nonEmpty, "No stored window owner")
       val preserved = leading.flatMap(_ => preservedPrefix(root, fields)).filter(_ => emptyOrdinal)
       val affectedKeys = preserved match {
         case Some((input, keys)) => affected(input, keys).getOrElse(LocalRelation(fields))
-        case None                => affected(root, fields).getOrElse(throw new Unproven("No tracked window changes"))
+        case None =>
+          affected(root, fields)
+            .orElse(added.map(_ => LocalRelation(fields)))
+            .getOrElse(throw new Unproven("No tracked window changes"))
       }
       // Only the owner domain is a set. Common CTE prefixes in separate UNION
       // arms often yield the same change plan. Read each such key source once,
@@ -3480,6 +3970,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         fields.size == 1 && cut.sources.size == 1 && sources.size() > 1 && root.exists(_.isInstanceOf[Join])
       val written =
         if (lookupGroup || composite) localKeys
+        else if (first.nonEmpty) selected
         else if (selfJoin) candidates.filter(a => fields.contains(a) || owner(root, a, allowPeer = true))
         else fields
       probe(fields, keys) -> written.map(_.name)
@@ -3518,7 +4009,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     // A constant leading member plus one rank-one dedupe over a single
     // changing table. Multiplicity alone cannot change any displayed rank.
     def sameRankMembers(): Boolean = {
-      import org.apache.spark.sql.functions.{col, lit, sum, count}
+      import org.apache.spark.sql.functions.{coalesce, col, count, lit, sum}
       if (
         cut.sources.size != 1 || rawChanges.size != 1 || sources.size() != 1 ||
         cut.sources.head.schema.exists(_.name.equalsIgnoreCase("_change_type"))
@@ -3550,16 +4041,20 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         .groupBy(keys: _*)
         .agg(sum("change").as("net"))
         .filter(col("net") =!= lit(0L))
-      val held  = rows(input).select(cols :+ lit(1L).as("held"): _*)
-      val on    = namesByIndex.map(k => net(k) <=> held(k)).reduce(_ && _)
-      val group = net.columns.toIndexedSeq.map(net.col)
+      // Count the stored rows of the touched tuples alone, before the join: a tuple can have millions of them.
+      val touched = net.select(namesByIndex.map(k => col(k).as("touched_" + k)): _*)
+      val held = rows(input)
+        .select(cols: _*)
+        .join(touched, namesByIndex.map(k => col(k) <=> col("touched_" + k)).reduce(_ && _), "left_semi")
+        .groupBy(keys: _*)
+        .agg(count(lit(1L)).as("held"))
+      val on = namesByIndex.map(k => net(k) <=> held(k)).reduce(_ && _)
       // Only a touched tuple crossing zero changes the set. For signed
       // weight n and post-image count c the pre-image count is c - n.
       // Both must be positive for every nonzero n, including NULL keys.
       net
         .join(held, on, "left_outer")
-        .groupBy(group: _*)
-        .agg(count("held").as("current"))
+        .select(net("net"), coalesce(held("held"), lit(0L)).as("current"))
         .where(col("current") === 0L || col("current") <= col("net"))
         .isEmpty
     }
@@ -3610,9 +4105,13 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         case Some(proof) => sameKey(numberWithinOwners(proof))
         case None =>
           val (domain, identity) = ownerKeys(leading, emptyOrdinal)
-          Slice(rows(domain.keys), rows(read(root, domain, old = false)), identity)
+          val keys               = rows(domain.keys)
+          added.fold(Slice(keys, rows(read(root, domain, old = false)), identity)) { more =>
+            Slice(keys, rows(withAdded(root, domain, more)), identity, Some(isAdded.name))
+          }
       }
-      require(UnionRepairKeys.matches(slice.keys, slice.current, target), "Window output schema changed")
+      val output = slice.added.fold(slice.current)(slice.current.drop(_))
+      require(UnionRepairKeys.matches(slice.keys, output, target), "Window output schema changed")
       slice
     }
   }
@@ -3683,7 +4182,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       equalPayloads = () => viewKeepsEqual(spark, meta, query)
     )
     try {
-      val Slice(keys, current, _) = planner.lookupRows(target)
+      val Slice(keys, current, _, _) = planner.lookupRows(target)
       // A temp view is lazy. Evaluate the full payload before the callback can guard or delete old rows.
       val fresh = planner.stage(current, s"${planner.kind}_selected_rows")
       cut.verify(spark)
@@ -3699,18 +4198,44 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     case _                      => false
   }
 
+  private def signedImages(changes: DataFrame, schema: StructType): DataFrame = {
+    val columns = schema.fieldNames.toIndexedSeq.map(n => changes.col(DistinctPresence.quote(n)))
+    changes.select(columns :+ NetProjection.changeWeight.cast("long"): _*)
+  }
+
+  /** The rows whose count the changes move, by their bytes, each with the difference. */
+  private def netRows(signed: DataFrame, schema: StructType): RDD[(InternalRow, Long)] =
+    signed.queryExecution.toRdd
+      .mapPartitions { rows =>
+        val image = UnsafeProjection.create(schema)
+        rows.map(row => (image(row).copy(): InternalRow) -> row.getLong(schema.size))
+      }
+      .reduceByKey((a, b) => Math.addExact(a, b))
+      .filter(_._2 != 0L)
+
+  def changedImages(current: DataFrame, prior: DataFrame): DataFrame = {
+    val schema = current.schema
+    val fields = schema.fieldNames.toSeq.map(DistinctPresence.quote)
+    val signed = current.selectExpr(fields :+ "1L": _*).union(prior.selectExpr(fields :+ "-1L": _*))
+    val changes = netRows(signed, schema).flatMap { case (row, count) =>
+      val kind = org.apache.spark.unsafe.types.UTF8String.fromString(if (count > 0) "insert" else "delete")
+      val image: InternalRow = new JoinedRow(row, InternalRow(kind))
+      Iterator.iterate(0L)(_ + 1L).takeWhile(_ < Math.abs(count)).map(_ => image)
+    }
+    StreamingDatasetAccess.fromInternalRows(current.sparkSession, changes, schema.add("_change_type", StringType))
+  }
+
   // Key discovery needs one copy of each surviving image. Group by the source bytes
   // (including floating-point bits), before Catalyst can push a partial filter or
   // projection onto values that existed only between the two cuts.
   private def netUnionImages(changes: DataFrame, schema: StructType): DataFrame = {
-    val columns = schema.fieldNames.toIndexedSeq.map(n => changes.col(DistinctPresence.quote(n)))
-    val signed  = changes.select(columns :+ NetProjection.changeWeight.cast("long"): _*)
-    val images = signed.queryExecution.toRdd.mapPartitions { rows =>
-      val image = UnsafeProjection.create(schema)
-      rows.map(row => image(row).copy() -> row.getLong(schema.size))
-    }
-    val net = images.reduceByKey((a, b) => Math.addExact(a, b)).filter(_._2 != 0L)
-    StreamingDatasetAccess.fromInternalRows(changes.sparkSession, net.map[InternalRow](_._1), schema)
+    val signed = signedImages(changes, schema)
+    val frame =
+      StreamingDatasetAccess.fromInternalRows(changes.sparkSession, netRows(signed, schema).map(_._1), schema)
+    // Netting only drops rows, so the images are no larger than the changes read.
+    BroadcastBoundedSides
+      .bound(signed.queryExecution.optimizedPlan)
+      .fold(frame)(bytes => sized(frame, Statistics(bytes)))
   }
 
   def requireWindowBaseline(meta: MvMetadata): String =
@@ -3870,8 +4395,8 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
               profile = input.profile,
               equalPayloads = () => viewKeepsEqual(input.spark, input.meta, frozen)
             )
-          publish(planner, input.meta, input.target, None, input.profile, Some(owner)) { (keys, rows, _) =>
-            WindowActiveKeys.replaceKeys(input.target, keys, rows)
+          publish(planner, input.meta, input.target, None, input.profile, Some(owner)) { (keys, rows, _, _, located) =>
+            if (!located(rows)) WindowActiveKeys.replaceKeys(input.target, keys, rows)
           }
         }
       )
@@ -3947,8 +4472,9 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       lookupInserts: Boolean,
       profile: RefreshProfile,
       joinedOwner: Set[String],
+      leadingPredicate: DataFrame => Option[String],
       aged: AgedCdf.Feeds = Map.empty
-  )(replace: (DataFrame, DataFrame, Boolean) => Unit): Unit = {
+  )(replace: Replace): Unit = {
     val query = windowQuery(analyzed)
     // Outer projections already checked their baseline before choosing a writer.
     if (meta.refreshType != RefreshTypeCode.SimpleProjection) requireSettings(spark, meta, analyzed)
@@ -4055,7 +4581,15 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         if (ordinal.isEmpty && meta.refreshType == RefreshTypeCode.WindowPartition) joinedOwner else Set.empty,
       equalPayloads = () => viewKeepsEqual(spark, meta, analyzed)
     )
-    publish(planner, meta, target, ordinal, profile, lookupInserts = lookupInserts)(replace)
+    publish(
+      planner,
+      meta,
+      target,
+      ordinal,
+      profile,
+      lookupInserts = lookupInserts,
+      leadingPredicate = leadingPredicate
+    )(replace)
   }
 
   private def publish(
@@ -4065,10 +4599,11 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       ordinal: Option[OrdinalSuffix],
       profile: RefreshProfile,
       groupedOwner: Option[String] = None,
-      lookupInserts: Boolean = false
-  )(replace: (DataFrame, DataFrame, Boolean) => Unit): Unit = {
+      lookupInserts: Boolean = false,
+      leadingPredicate: DataFrame => Option[String] = _ => None
+  )(replace: Replace): Unit = {
     val spark = planner.spark
-    val table = spark.table(target)
+    val table = StatementRelations.table(spark, target)
     val log = DeltaTableVersion
       .deltaLogFromPlan(table.queryExecution.analyzed)
       .getOrElse(throw new Unproven("Missing Delta window target"))
@@ -4103,13 +4638,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     val window = meta.refreshType == RefreshTypeCode.WindowPartition
     val kind   = planner.kind
     try {
-      val previous = spark.read
-        .format("delta")
-        .option("ignoreMissingFiles", "false")
-        .option("ignoreCorruptFiles", "false")
-        .option("versionAsOf", head.version)
-        .load(meta.location)
-      val stored = if (spark.sparkContext.isLocal) LockedDeltaScan.pinned(previous, head.version) else previous
+      val stored = LocatedReplace.read(spark, meta.location, head)
       def verifyTarget(): Unit = {
         planner.cut.verify(spark)
         require(
@@ -4145,7 +4674,8 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
             .Try(fresh.rows.exceptAll(stored).isEmpty && stored.exceptAll(fresh.rows).isEmpty)
             .getOrElse(false)
           verifyTarget()
-          if (!same) replace(spark.emptyDataFrame, sized(fresh.rows, fresh.bytes), fresh.singleWriter)
+          if (!same)
+            replace(spark.emptyDataFrame, sized(fresh.rows, fresh.bytes), fresh.singleWriter, false, _ => false)
           profile.appendStep(
             s"${kind}_execution_scope",
             s"scope=whole_row;changed_keys=${if (same) 0 else 1};selected_rows=${fresh.size}",
@@ -4154,7 +4684,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
           return
         case None => ()
       }
-      val Slice(keys, scoped, writeFields) =
+      val Slice(keys, scoped, writeFields, marker) =
         planner.scoped(table.schema, leadingOwner(ordinal, groupedOwner), emptyOrdinal)
       planner.lookupNet.foreach(detail => profile.appendStep(s"${kind}_lookup_net", detail, 0L))
       prove(comparableResult(stored.schema, writeFields), "Unsupported window result schema")
@@ -4165,33 +4695,79 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         }
         else None
       // A ranked view writes these rows too when no suffix restages them, so they are measured either way.
-      val fresh = planner.stage(
+      val selected = planner.stage(
         optimized.getOrElse(scoped),
         s"${kind}_selected_rows",
         forWrite = ordinal.isEmpty,
         measure = true
       )
+      def marked(name: String, added: Boolean) =
+        selected.rows.where(selected.rows.col(name) === added).drop(name)
+      // The rows of the added input rows. The rows read again for the owners in `keys` hold them too.
+      val added = marker.map(marked(_, added = true))
+      val fresh = marker.fold(selected)(name => selected.copy(rows = marked(name, added = false)))
       // Neither a stored ordinal nor an arriving row can shift the suffix.
       if (fresh.size == 0L && emptyOrdinal) {
         verifyTarget()
         profile.appendStep(s"${kind}_execution_scope", "scope=affected_partitions;changed_keys=0;selected_rows=0", 0L)
         return
       }
+      // Read the stored rows of the owners once, with their positions: their comparison and their removal both use them.
+      val located =
+        if (ordinal.nonEmpty || planner.extrema.nonEmpty || !keys.columns.forall(writeFields.contains)) None
+        else
+          LocatedReplace
+            .locate(stored, head, fresh.size)
+            .map(rows => planner.stage(UnionRepairKeys.restrict(rows, keys), s"${kind}_stored_rows"))
       val (current, prior) = ordinal.flatMap(_.suffix(keys, fresh.rows, stored)) match {
         case Some((tail, numbered, offset)) =>
           val staged = planner.stage(numbered, "window_ordinal_suffix", forWrite = true)
           profile.appendStep("window_ordinal_suffix", s"prefix=$offset;rows=${staged.size}", 0L)
           staged -> tail
-        case None => fresh -> UnionRepairKeys.restrict(stored, keys)
+        case None => fresh -> located.fold(UnionRepairKeys.restrict(stored, keys))(s => LocatedReplace.rows(s.rows))
       }
       // A fixed UNION member may share the leading key, but never the positive rank.
       val fields = ordinal.filter(_.hasConstant).fold(writeFields)(o => Seq(o.rank))
+      if (ordinal.exists(_.function != OrdinalSuffix.Number)) {
+        val sign = DistinctPresence.SignColumn
+        val net = planner.stage(
+          NetProjection.consolidated(
+            current.rows
+              .withColumn(sign, org.apache.spark.sql.functions.lit(1L))
+              .unionByName(prior.withColumn(sign, org.apache.spark.sql.functions.lit(-1L)))
+          ),
+          "window_changed_images"
+        )
+        verifyTarget()
+        if (net.size != 0L) {
+          val region = prior.queryExecution.analyzed match {
+            case Filter(condition, _) =>
+              condition.transform { case a: AttributeReference => a.withQualifier(Nil) }.sql
+            case _ => throw new Unproven("Missing window repair boundary")
+          }
+          val leading = ordinal.get.order.head
+          val changed = leadingPredicate(net.rows.select(net.rows.col(DistinctPresence.quote(leading))).distinct())
+          CompactCdfWrite.publishWindowImages(
+            sized(changed.fold(current.rows)(current.rows.where), current.bytes),
+            NetProjection.images(net.rows),
+            meta,
+            head.version,
+            changed.fold(region)(keys => s"($region) AND ($keys)")
+          )
+        }
+        profile.appendStep(
+          "window_execution_scope",
+          s"scope=affected_partitions;changed_tuples=${net.size};selected_rows=${fresh.size}",
+          0L
+        )
+        return
+      }
       // Inserts into the nullable side may displace a NULL-extended row.
       // Only append after ruling out *every* prior row of the complete keys.
       // Reuse a non-empty probe for the ordinary multiset comparison.
       val checked =
         if (
-          lookupInserts && current.singleWriter && current.size > 0 && fields.size > 1 &&
+          lookupInserts && added.isEmpty && current.singleWriter && current.size > 0 && fields.size > 1 &&
           head.sizeInBytes <= spark.sessionState.conf.filesOpenCostInBytes
         )
           Some(planner.stage(prior, s"${kind}_prior"))
@@ -4199,7 +4775,12 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       val appendOnly = checked.exists(_.size == 0L)
       val diff =
         if (appendOnly) current.rows.select(fields.map(c => current.rows.col(DistinctPresence.quote(c))): _*).distinct()
-        else WindowActiveKeys.changedKeys(current.rows, checked.fold(prior)(_.rows), fields)
+        else {
+          val held = checked.fold(prior)(_.rows)
+          // An owner whose stored rows only gain the added ones keeps them.
+          val expected = added.fold(held)(rows => held.unionByName(UnionRepairKeys.restrict(rows, keys)))
+          WindowActiveKeys.changedKeys(current.rows, expected, fields)
+        }
       val Staged(changed, size, _, _) = planner.stage(diff, s"${kind}_changed_keys")
       val retained = planner.extrema
         .map { extrema =>
@@ -4209,16 +4790,46 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         .filter(_.size > 0L)
       verifyTarget()
       lazy val updated = UnionRepairKeys.restrict(current.rows, changed)
+      // The rows of a changed owner already hold its added ones.
+      val appended =
+        added.map(rows => if (size == 0L) rows else UnionRepairKeys.restrict(rows, changed, exclude = true))
+      // A changed key outside the owners would have stored rows that were not read.
+      def replaceLocated(rows: DataFrame): Boolean = located.exists { held =>
+        UnionRepairKeys.restrict(changed, keys, exclude = true).isEmpty && {
+          val writers = if (current.singleWriter) 1 else current.rows.rdd.getNumPartitions.max(1)
+          val files   = LocatedReplace.commit(log, head, UnionRepairKeys.restrict(held.rows, changed), rows, writers)
+          files.foreach(n => profile.appendStep(s"${kind}_located_replace", s"files=$n;writers=$writers", 0L))
+          files.nonEmpty
+        }
+      }
       retained match {
         case Some(extra) =>
           val columns   = keys.columns.toSeq.map(name => extra.rows.col(DistinctPresence.quote(name)))
           val extraKeys = extra.rows.select(columns: _*).distinct()
           val bytes     = for { c <- current.bytes; e <- extra.bytes } yield c + e
-          replace(changed.unionByName(extraKeys), sized(updated.unionByName(extra.rows), bytes), false)
+          replace(
+            changed.unionByName(extraKeys),
+            sized(updated.unionByName(extra.rows), bytes),
+            false,
+            false,
+            _ => false
+          )
           profile.appendStep("window_retained_extrema", s"rows=${extra.size}", 0L)
         case None if appendOnly => CompactCdfWrite.appendSlice(current.rows.coalesce(1), meta)
-        case None if size != 0  => replace(changed, sized(updated, current.bytes), current.singleWriter)
-        case None               => ()
+        case None if size != 0 =>
+          replace(
+            changed,
+            sized(appended.fold(updated)(updated.unionByName(_)), current.bytes),
+            current.singleWriter,
+            appended.nonEmpty,
+            replaceLocated
+          )
+        // No stored row changes, so the added rows are the whole commit and the stored rows are not read.
+        case None =>
+          appended.filterNot(_.isEmpty).foreach { rows =>
+            val writers = if (current.singleWriter) 1 else spark.sparkContext.defaultParallelism
+            CompactCdfWrite.appendSlice(rows.coalesce(writers), meta)
+          }
       }
       val scope = meta.refreshType match {
         case RefreshTypeCode.GroupRecompute   => "affected_groups"

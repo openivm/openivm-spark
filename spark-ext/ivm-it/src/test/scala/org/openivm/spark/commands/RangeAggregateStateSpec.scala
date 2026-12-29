@@ -101,6 +101,44 @@ class RangeAggregateStateSpec extends IvmParitySpecBase("signed-interval-groups"
     assertMvCorrect(mv, input.replace("CURRENT_TIMESTAMP()", s"timestamp_micros($micros)"))
   }
 
+  it("publishes only changed range outputs across clock ticks and duplicate retractions") {
+    sql("CREATE TABLE diff_segments (k STRING, a INT, b INT) USING DELTA")
+    sql("CREATE TABLE diff_entries (k STRING) USING DELTA")
+    sql("INSERT INTO diff_segments VALUES ('a',1,3),('b',1,3),('c',2,5)")
+    sql("INSERT INTO diff_entries VALUES ('a'),('b'),('c')")
+    val ranges       = query.replace("segments", "diff_segments").replace("entries", "diff_entries")
+    val input        = s"SELECT pos, active FROM ($ranges) r WHERE pos <= DAYOFMONTH(CURRENT_TIMESTAMP())"
+    val view         = "diff_ranges"
+    def at(day: Int) = java.time.Instant.parse(f"2026-03-$day%02dT10:00:00Z")
+    def check(day: Int): Unit =
+      assertMvCorrect(view, input.replace("CURRENT_TIMESTAMP()", s"TIMESTAMP '${at(day).toString}'"))
+    EvaluationClock.withFixedClock(at(3)) {
+      sql(s"CREATE MATERIALIZED VIEW $view REFRESH POLICY INCREMENTAL STRICT AS $input")
+    }
+    check(3)
+    val before = mvDataVersion(view)
+    EvaluationClock.withFixedClock(at(4)) { refreshMv(view) }
+    check(4)
+    val after = mvDataVersion(view)
+    val changes = spark.read
+      .format("delta")
+      .option("readChangeFeed", "true")
+      .option("startingVersion", before + 1L)
+      .option("endingVersion", after)
+      .load(mvDataLocation(view))
+    changes.where("_change_type = 'insert'").count() shouldBe 2L
+    changes.where("_change_type = 'delete'").count() shouldBe 0L
+    EvaluationClock.withFixedClock(at(4)) { refreshMv(view) }
+    check(4)
+    mvDataVersion(view) shouldBe after
+    sql("DELETE FROM diff_segments WHERE k='a'")
+    EvaluationClock.withFixedClock(at(4)) { refreshMv(view) }
+    check(4)
+    sql("DELETE FROM diff_segments")
+    EvaluationClock.withFixedClock(at(6)) { refreshMv(view) }
+    check(6)
+  }
+
   it("advances strict range groups and refuses to refresh without a verified generation") {
     sql("CREATE TABLE strict_segments (k STRING, a INT, b INT) USING DELTA")
     sql("CREATE TABLE strict_entries (k STRING) USING DELTA")

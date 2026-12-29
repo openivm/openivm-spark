@@ -19,7 +19,12 @@ import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 class StrictOuterJoinCdfSpec extends IvmParitySpecBase("strict-outer-join") with CdfMode {
   override protected def extraSparkConf: Map[String, String] =
-    Map(FeatureGate.StateSyncAsyncEnabledKey -> "false", FeatureGate.ProfileRefreshKey -> "true")
+    Map(
+      FeatureGate.StateSyncAsyncEnabledKey -> "false",
+      FeatureGate.ProfileRefreshKey        -> "true",
+      // The suite default turns broadcast off. Cover the sides a refresh may still broadcast.
+      "spark.sql.autoBroadcastJoinThreshold" -> "10485760"
+    )
 
   private val hash   = "0123456789abcdef0123456789abcdef"
   private val props  = s"TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}'='$hash')"
@@ -499,18 +504,21 @@ class StrictOuterJoinCdfSpec extends IvmParitySpecBase("strict-outer-join") with
         metadata(view).changeWatermarks(source) shouldBe ChangeWatermark.DeltaVersion(end)
         CdfWatermarkCatalog.get(spark, view, source) shouldBe Some(end)
       }
-      MvCommandHelper.withSessionConf(spark, Map(zone -> "America/Los_Angeles")) {
-        guarded(view).getAs[String]("outcome") shouldBe "no_pending_deltas"
-        sql(s"INSERT INTO ${view}_tags VALUES (3,'transient')")
-        sql(s"DELETE FROM ${view}_tags WHERE id=3")
-        guarded(view).getAs[String]("outcome") shouldBe "cdf_net_zero_skip"
-        aligned()
-        sql(s"ALTER TABLE ${view}_tags SET TBLPROPERTIES ('sjo.marker'='unchanged')")
-        guarded(view).getAs[String]("outcome") shouldBe "noop_fast_exit"
-        aligned()
-      }
+      guarded(view).getAs[String]("outcome") shouldBe "no_pending_deltas"
+      sql(s"INSERT INTO ${view}_tags VALUES (3,'transient')")
+      sql(s"DELETE FROM ${view}_tags WHERE id=3")
+      guarded(view).getAs[String]("outcome") shouldBe "cdf_net_zero_skip"
+      aligned()
+      sql(s"ALTER TABLE ${view}_tags SET TBLPROPERTIES ('sjo.marker'='unchanged')")
+      guarded(view).getAs[String]("outcome") shouldBe "noop_fast_exit"
+      aligned()
       sql(s"CREATE OR REPLACE MATERIALIZED VIEW $view $strict AS $body")
       mvDataVersion(view) shouldBe written.lastVersion
+      MvCommandHelper.withSessionConf(spark, Map(zone -> "America/Los_Angeles")) {
+        intercept[WindowPartitionKeys.Unproven](guarded(view)).getMessage should include(zone)
+      }
+      mvDataVersion(view) shouldBe written.lastVersion
+      aligned()
       sql(s"DELETE FROM ${view}_tags WHERE id=2")
       val receipt = guarded(view)
       receipt.getAs[String]("reason") shouldBe "left_join_affected_keys"

@@ -13,6 +13,19 @@ private[rocksdb] object OpenIvmSnapshotArchive {
   val MaxEntries: Int = 100000
   val MaxBytes: Long  = 64L * 1024L * 1024L * 1024L
 
+  @volatile private var maxEntriesForTesting: Option[Int] = None
+  @volatile private var maxBytesForTesting: Option[Long]  = None
+
+  private[rocksdb] def v2MaxEntries: Int = maxEntriesForTesting.getOrElse(MaxEntries)
+  private[rocksdb] def v2MaxBytes: Long  = maxBytesForTesting.getOrElse(MaxBytes)
+
+  private[rocksdb] def setV2LimitsForTesting(maxBytes: Option[Long], maxEntries: Option[Int]): Unit = {
+    require(maxBytes.forall(limit => limit > 0L && limit <= MaxBytes), "invalid V2 test byte limit")
+    require(maxEntries.forall(limit => limit > 0 && limit <= MaxEntries), "invalid V2 test entry limit")
+    maxBytesForTesting = maxBytes
+    maxEntriesForTesting = maxEntries
+  }
+
   private val BlockBytes = 64 * 1024
 
   def checkInterrupted(): Unit =
@@ -29,13 +42,13 @@ private[rocksdb] object OpenIvmSnapshotArchive {
   final class ArchiveTooLarge extends IOException("openivm state-sync: archive size limit exceeded")
 
   final case class Inventory(files: Long, bytes: Long) {
-    def exceedsV2: Boolean = files > MaxEntries || bytes > MaxBytes
-    def nearV2: Boolean    = files >= MaxEntries * 4L / 5 || bytes >= MaxBytes * 4L / 5
+    def exceedsV2: Boolean = files > v2MaxEntries || bytes > v2MaxBytes
+    def nearV2: Boolean    = files >= v2MaxEntries * 4L / 5 || bytes >= v2MaxBytes * 4L / 5
 
     // Keep the original compressor near the limit. Reserve 1% for DEFLATE framing and
     // two maximum-length ZIP names plus ZIP64 headers per entry, even if nothing shrinks.
     def compressionHeadroom: Boolean =
-      bytes <= MaxBytes - MaxBytes / 100 - files * 132L * 1024
+      bytes <= v2MaxBytes - v2MaxBytes / 100 - files * 132L * 1024
   }
 
   def inventory(files: Seq[File]): Inventory = {
@@ -124,7 +137,7 @@ private[rocksdb] object OpenIvmSnapshotArchive {
       beforeCopy: File => Unit,
       captured: Option[Inventory] = None
   ): String = {
-    if (files.size > MaxEntries) throw new IOException("openivm state-sync: archive entry limit exceeded")
+    if (files.size > v2MaxEntries) throw new IOException("openivm state-sync: archive entry limit exceeded")
     val sizes = captured.getOrElse(inventory(files))
     if (sizes.exceedsV2) throw new ArchiveTooLarge
     val adaptive = sizes.compressionHeadroom
@@ -148,7 +161,7 @@ private[rocksdb] object OpenIvmSnapshotArchive {
           while (size >= 0) {
             checkInterrupted()
             total += size
-            if (total > MaxBytes) throw new ArchiveTooLarge
+            if (total > v2MaxBytes) throw new ArchiveTooLarge
             output.write(buffer, 0, size)
             size = input.read(buffer)
           }
@@ -156,7 +169,7 @@ private[rocksdb] object OpenIvmSnapshotArchive {
         output.closeEntry()
       }
     finally output.close()
-    if (archive.length() > MaxBytes) throw new ArchiveTooLarge
+    if (archive.length() > v2MaxBytes) throw new ArchiveTooLarge
     checkInterrupted()
     digest.digest().map(byte => f"${byte & 0xff}%02x").mkString
   }

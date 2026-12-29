@@ -56,7 +56,9 @@ case class ExplainCreateMaterializedViewCommand(
 
   // Only a dry run reads the stand-ins of views that were only explained.
   override def run(spark: SparkSession): Seq[Row] =
-    LakehouseRoots.command(spark, dryRun = true)(StatementSnapshots(DryRunMvRegistry.dryRun(statement(spark))))
+    EvaluationClock.scoped(spark) {
+      LakehouseRoots.command(spark, dryRun = true)(StatementSnapshots(DryRunMvRegistry.dryRun(statement(spark))))
+    }
 
   private def statement(spark: SparkSession): Seq[Row] = {
     LakehouseRoots.bind(spark, name, "Materialized view")
@@ -69,11 +71,14 @@ case class ExplainCreateMaterializedViewCommand(
     // below classifies a defaulted input exactly as a written one. `delta_inputs` reports a default CREATE would refuse.
     if (sourceOptions.isEmpty && inputDefaults) {
       val declared =
-        Try(DeltaInputs.implicitDeclarations(spark, name, queryText, refreshPolicy, None, properties)).getOrElse(Nil)
+        Try(DeltaInputs.implicitDeclarations(spark, name, queryText, refreshPolicy, None, properties)).recover {
+          case error: DeltaInputs.SkipPlanRequired => throw error
+          case scala.util.control.NonFatal(_)      => Nil
+        }.get
       if (declared.nonEmpty) return copy(sourceOptions = declared).run(spark)
     }
     // As CREATE does, keep the usual path for exact pins that relation-local inputs cannot serve.
-    if (DeltaInputs.pinsKeepUsualPath(spark, queryText, refreshPolicy, sourceOptions, properties))
+    if (DeltaInputs.pinsKeepUsualPath(spark, name, queryText, refreshPolicy, sourceOptions, properties))
       return copy(sourceOptions = Nil, inputDefaults = false).run(spark)
     val operationId = s"preflight-${UUID.randomUUID()}"
     val viewName    = MvCommandHelper.metaName(name)
@@ -91,7 +96,14 @@ case class ExplainCreateMaterializedViewCommand(
       val incremental    = classification.refreshType != RefreshTypeCode.FullRefresh
       val recompute =
         if (incremental) Nil
-        else Incrementalization.fullRecompute(classification.reason, result.analyzed, result.sourceTables)
+        else
+          Incrementalization.fullRecompute(
+            classification.reason,
+            result.analyzed,
+            result.sourceTables,
+            allowMultipleAntiJoins = ChangePropagationFactory.forSession(spark).mode == ChangeFeedMode.Cdf &&
+              SemiJoins.provenMultipleAntiJoins(result.analyzed)
+          )
       // A unique key the view declares counts as CREATE counts it: CREATE and every refresh check it on the rows.
       val declaredKey = MvColumnContract.uniqueKey(
         spark,

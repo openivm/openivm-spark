@@ -8,6 +8,7 @@ import org.openivm.spark.common.{
   ChangePropagationFactory,
   FeatureGate,
   MvCatalog,
+  RefreshProfileCatalog,
   RefreshSqlLogCatalog,
   RefreshTypeCode
 }
@@ -26,6 +27,7 @@ abstract class WindowCascadeReuseScenarios(compileCacheEnabled: Boolean)
     Map(
       FeatureGate.WindowCascadeMergeEnabledKey         -> "true",
       FeatureGate.CompileClassificationCacheEnabledKey -> compileCacheEnabled.toString,
+      FeatureGate.ProfileRefreshKey                    -> "true",
       FeatureGate.QueryLogEnabledKey                   -> "true"
     )
 
@@ -261,7 +263,7 @@ abstract class WindowCascadeReuseScenarios(compileCacheEnabled: Boolean)
 
     itCdf("sends the atomic MERGE a NULL partition marker only when a stored partition is NULL") {
       sql("CREATE TABLE wcn_events(id BIGINT, seq INT, payload BIGINT) USING DELTA")
-      sql("INSERT INTO wcn_events SELECT id, 1, id FROM range(10001)")
+      sql("INSERT INTO wcn_events SELECT id, 1, id FROM range(10002)")
       val query =
         "SELECT id, seq, payload, LAG(payload) OVER (PARTITION BY id ORDER BY seq) AS previous_payload FROM wcn_events"
       val vectors  = "spark.databricks.delta.properties.defaults.enableDeletionVectors"
@@ -269,14 +271,21 @@ abstract class WindowCascadeReuseScenarios(compileCacheEnabled: Boolean)
       spark.conf.set(vectors, "true")
       try sql(s"CREATE MATERIALIZED VIEW wcn_mv AS $query")
       finally previous.fold(spark.conf.unset(vectors))(spark.conf.set(vectors, _))
-      // The first NULL partition arrives in the same batch as a change to every stored partition.
+      // The first NULL partition arrives in the same batch as changes to more than the bounded-key limit; one stored row stays in its file.
       Seq(
-        Seq("UPDATE wcn_events SET payload = payload + 1", "INSERT INTO wcn_events VALUES (NULL, 1, -1)"),
-        Seq("UPDATE wcn_events SET payload = payload + 1")
+        Seq(
+          "UPDATE wcn_events SET payload = payload + 1 WHERE id IS NULL OR id < 10001",
+          "INSERT INTO wcn_events VALUES (NULL, 1, -1)"
+        ),
+        Seq("UPDATE wcn_events SET payload = payload + 1 WHERE id IS NULL OR id < 10001")
       ).foreach { batch =>
         batch.foreach(sql)
         RefreshSqlLogCatalog.removeAll(spark)
-        refreshMv("wcn_mv")
+        val persistent = "spark.databricks.delta.merge.deletionVectors.persistent"
+        val prior      = spark.conf.getOption(persistent)
+        spark.conf.set(persistent, "true")
+        try refreshMv("wcn_mv")
+        finally prior.fold(spark.conf.unset(persistent))(spark.conf.set(persistent, _))
         assertMvCorrect("wcn_mv", query)
         assertAtomicCdfTargetWrite("wcn_mv")
       }
@@ -444,18 +453,20 @@ abstract class WindowCascadeReuseScenarios(compileCacheEnabled: Boolean)
       sql("UPDATE wcm_events SET payload = payload - 1 WHERE seq = 2")
 
       RefreshSqlLogCatalog.removeAll(spark)
+      RefreshProfileCatalog.removeAll(spark)
       refreshMv("wcm_mv")
       assertMvCorrect("wcm_mv", viewSql)
       mvDataVersion("wcm_mv") shouldBe upstreamVersion
 
       val noOpRows = rewrittenRows("wcm_mv")
       withClue(noOpRows.map(_.getString(ColSqlText)).mkString("\n---\n")) {
-        if (changeFeedMode != ChangeFeedMode.Cdf)
-          noOpRows.exists { row =>
-            val upper = row.getString(ColSqlText).toUpperCase(java.util.Locale.ROOT)
-            upper.startsWith("SELECT 1") &&
-            upper.contains("HAVING SUM(CAST(`OPENIVM_MULTIPLICITY` AS BIGINT)) <> 0")
-          } shouldBe true
+        if (changeFeedMode != ChangeFeedMode.Cdf) {
+          val steps = RefreshProfileCatalog.scanAll(spark).filter(_.viewName.endsWith("wcm_mv"))
+          steps.map(_.stepName) should contain("change_images_netted")
+          steps.exists(s =>
+            s.stepName == "runtime_empty_delta_skip" && s.detail.contains("signal=limit1_empty")
+          ) shouldBe true
+        }
         noOpRows.exists { row =>
           val upper = row.getString(ColSqlText).toUpperCase(java.util.Locale.ROOT)
           upper.startsWith("MERGE INTO") && upper.contains("WHEN MATCHED THEN DELETE")

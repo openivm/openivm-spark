@@ -28,7 +28,8 @@ import org.openivm.spark.common.{
   MvMetadata,
   PublicOutputNames,
   RefreshProfileCatalog,
-  RetainedDeltaRows
+  RetainedDeltaRows,
+  SqlSettingsDigestInput
 }
 
 /** One durable row per successful CREATE or REFRESH naming what a parity check must evaluate to
@@ -245,7 +246,8 @@ object RefreshEvidence extends Logging {
       view: String,
       refreshId: String
   ): Replay = {
-    requireReplayable(spark, meta, row)
+    lazy val plan = spark.sql(meta.querySql).queryExecution.analyzed
+    requireReplayable(spark, meta, row, plan)
     val sources        = row.get("sources").elements().asScala.toSeq
     val local          = meta.properties.contains(DeltaSourcePolicy.Property)
     val bindings       = if (local) Set("exact", "logical") else Set("exact", "consumed")
@@ -266,7 +268,6 @@ object RefreshEvidence extends Logging {
       Unreplayable.ClockNotRecorded,
       s"Refresh $refreshId did not record the clock its query read"
     )
-    val plan  = spark.sql(meta.querySql).queryExecution.analyzed
     val views = text(row, "views_sha256")
     refuse(
       views.nonEmpty,
@@ -311,7 +312,7 @@ object RefreshEvidence extends Logging {
   ): Boolean = {
     val meta = lookup(spark, view)
     val row  = json.readTree(evidence(spark, view, refreshId))
-    requireReplayable(spark, meta, row)
+    requireReplayable(spark, meta, row, spark.sql(meta.querySql).queryExecution.analyzed)
     val entries = row.get("sources").elements().asScala.filter(n => text(n, "name").contains(source)).toVector
     rdd match {
       case input: RetainedDeltaRows.InputRDD if entries.size == 1 =>
@@ -336,7 +337,7 @@ object RefreshEvidence extends Logging {
       view: String,
       refreshId: String
   ): DataFrame = {
-    requireReplayable(spark, meta, row)
+    requireReplayable(spark, meta, row, spark.sql(meta.querySql).queryExecution.analyzed)
     val tableId = DeltaTableVersion.deltaLogOption(spark, meta.location).map(_.update().metadata.id)
     refuse(
       text(row, "mv_path").contains(meta.location) && tableId.exists(id => text(row, "mv_table_id").contains(id)),
@@ -358,7 +359,7 @@ object RefreshEvidence extends Logging {
     )
   }
 
-  private def requireReplayable(spark: SparkSession, meta: MvMetadata, row: JsonNode): Unit = {
+  private def requireReplayable(spark: SparkSession, meta: MvMetadata, row: JsonNode, plan: => LogicalPlan): Unit = {
     refuse(
       row.get("v").asInt() == Format,
       Unreplayable.EvidenceUnsupported,
@@ -375,8 +376,12 @@ object RefreshEvidence extends Logging {
         Unreplayable.SourcePolicyChanged,
         "The Delta source policy changed since that refresh"
       )
+    val scoped = row.path("plan_scoped_settings").asBoolean(false) && SqlSettingsDigestInput.hasCatalogOptions(spark)
+    val plans  = if (scoped) Try(plan).toOption.toList else Nil
     refuse(
-      text(row, "settings_digest").exists(FullSourceSnapshot.settingsCandidates(spark).map(sha256).contains),
+      text(row, "settings_digest").exists(
+        FullSourceSnapshot.settingsCandidates(spark, plans = plans).map(sha256).contains
+      ),
       Unreplayable.SettingsChanged,
       "The Spark version or SQL settings differ from that refresh"
     )
@@ -527,7 +532,8 @@ object RefreshEvidence extends Logging {
     filter.fold(node.putNull("public_filter"))(node.put("public_filter", _))
     suffix.fold(node.putNull("public_suffix"))(node.put("public_suffix", _))
     node.put("session_time_zone", spark.conf.get("spark.sql.session.timeZone"))
-    node.put("settings_digest", sha256(FullSourceSnapshot.settings(spark)))
+    if (analyzed.isDefined) node.put("plan_scoped_settings", true)
+    node.put("settings_digest", sha256(FullSourceSnapshot.settings(spark, plans = analyzed.toList)))
     // CREATE is the statement that consults the session's list of databases.
     if (operation == "create") DeltaInputs.putUnresolvedListedDatabases(spark, node)
     // The sources this view reads from their Delta logs because they have no change data feed.
@@ -550,6 +556,7 @@ object RefreshEvidence extends Logging {
         val value = node.putObject("evaluation_clock")
         value.put("micros", micros)
         value.put("instant", DateTimeUtils.microsToInstant(micros).toString)
+        EvaluationClock.pinned.foreach(at => value.put("pinned", DateTimeUtils.instantToMicros(at) == micros))
       case None => node.putNull("evaluation_clock")
     }
     node.put("clock_binding", binding)
@@ -582,6 +589,11 @@ object RefreshEvidence extends Logging {
       val reads = node.putArray("maintained_reads")
       maintained.foreach(detail => reads.add(json.readTree(detail)))
     }
+    // Whether the view took its new rows from its stored rows and its inputs' appends, or why not.
+    profile
+      .details(AppendState.Step)
+      .lastOption
+      .foreach(detail => node.set[JsonNode]("append_state", json.readTree(detail)))
     profile.recordNow(StepName, json.writeValueAsString(node))
   }
 

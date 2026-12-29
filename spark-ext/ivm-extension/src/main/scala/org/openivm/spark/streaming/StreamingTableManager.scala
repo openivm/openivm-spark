@@ -912,7 +912,7 @@ object StreamingTableManager {
       val target =
         try
           Some(
-            retryTransientCatalogFailure(spark) {
+            retryTransientCatalogFailure(spark, resolvingKnownTarget = known.nonEmpty) {
               StreamingTableMetadata.resolveDeltaTarget(
                 spark,
                 name,
@@ -1021,14 +1021,27 @@ object StreamingTableManager {
       message.contains("Timeout waiting for connection from pool")
     }
 
-  /** Run a catalog read, retrying transient connection timeouts with backoff within the configured budget. */
-  private[streaming] def retryTransientCatalogFailure[A](spark: SparkSession)(read: => A): A = {
+  private def blobServerBusy(error: Throwable): Boolean = {
+    def matches(cause: Throwable): Boolean =
+      cause.getClass.getName == "com.azure.storage.blob.models.BlobStorageException" &&
+        Option(cause.getMessage).exists(m =>
+          m.startsWith("Status code 503,") && m.contains("<Error><Code>ServerBusy</Code>")
+        )
+    matches(error) || (error.getClass == classOf[RuntimeException] && Option(error.getCause).exists(matches))
+  }
+
+  /** ServerBusy permits another known-target read, never an active-run fallback on exhaustion. */
+  private[streaming] def retryTransientCatalogFailure[A](
+      spark: SparkSession,
+      resolvingKnownTarget: Boolean = false
+  )(read: => A): A = {
     val deadline = System.nanoTime() + StreamingLifecycleSettings.fromSpark(spark).catalogRetryTimeout.toNanos
     @scala.annotation.tailrec
     def attempt(backoffMillis: Long): A =
       scala.util.Try(read) match {
         case scala.util.Success(value) => value
-        case scala.util.Failure(error @ NonFatal(_)) if transientCatalogFailure(error) =>
+        case scala.util.Failure(error @ NonFatal(_))
+            if transientCatalogFailure(error) || (resolvingKnownTarget && blobServerBusy(error)) =>
           val remainingMillis = (deadline - System.nanoTime()) / 1000000L
           if (remainingMillis <= 0L) throw error
           Thread.sleep(math.min(backoffMillis, remainingMillis))
@@ -1928,9 +1941,11 @@ object StreamingTableManager {
         stopNative(spark, target, StreamingTableRegistry.targetKey(target), deadline, intent.operationId)
       case None =>
         if (
-          spark.streams.active.exists(query =>
-            StreamingTableTarget.matchesQueryName(intent.targetIdentity, intent.targetPath, query.name)
-          )
+          StreamingTableRegistry
+            .activeQueries(spark)
+            .exists(query =>
+              StreamingTableTarget.matchesQueryName(intent.targetIdentity, intent.targetPath, query.name)
+            )
         )
           StreamingTableErrors.invalid(
             s"Cannot confirm writer ownership for ${StreamingTableMetadata.quoteMultipart(name)} " +
@@ -3031,49 +3046,57 @@ object StreamingTableManager {
     if (manifest.inputScopeDigest != inputs.map(_.scope.digest) || (manifest.lookupVersions.nonEmpty && inputs.isEmpty))
       StreamingTableErrors.subscriptionChanged(target.sqlIdentifier)
     inputs.foreach(_.verifyAdmission(spark))
-    inputs.foreach(approved => StreamingDeltaLookup.bind(frame.queryExecution.analyzed, target, manifest, approved))
-    StreamingCommittedReplayRepair.beforeStart(spark, frame, target, Some(operationId))
-    val bound = DeltaStreamStartingVersion.forCheckpoint(frame, target.checkpointLocation)
-    val output =
-      if (spec.partitionColumns.nonEmpty) StreamWinnerOutput.forSink(bound, runtime, manifest.sourcePaths) else bound
-    val resumed    = StreamingCommittedReplayRepair.resumeFrame(output, runtime, target.checkpointLocation)
-    val resettable = inputs.flatMap(_ => StreamingDeltaReset.enable(resumed, runtime, target))
-    val routed     = StreamingReadColumns.annotate(StreamingChangeFeed.route(resettable.getOrElse(resumed)))
-    val sized =
-      if (fresh && runtime.trigger == "availablenow") StreamingSnapshotSizing.initial(routed, manifest.sourcePaths)
-      else routed
-    val writer = sized.writeStream
-      .format(classOf[StreamingDeltaResetSink].getName)
-      .outputMode(runtime.outputMode)
-      .options(
-        runtime.sinkOptions - StreamingCheckpointProgress.InputBinding - StreamingCheckpointProgress.InputCount -
-          StreamingCheckpointProgress.CommittedEnd
-      )
-      .option("checkpointLocation", target.checkpointLocation)
-      .queryName(queryName)
-      .trigger(runtime.sparkTrigger)
-    inputs.foreach(_.verifyAdmission(spark))
-    StreamingTableRegistry.prepare(
-      spark,
-      key,
-      target,
-      manifest.definitionHash,
-      queryName,
-      StreamingLifecycleSettings.fromSpark(spark).firstProgressTimeout
-    )
-    val options =
-      if (resettable.isDefined)
-        Map(StreamingDeltaReset.Owner -> StreamingDeltaReset.generation(target))
-      else
-        StreamingCheckpointProgress.binding(target, manifest.semanticJson).fold(Map.empty[String, String]) { binding =>
-          Map(
-            StreamingCheckpointProgress.InputBinding -> binding,
-            StreamingCheckpointProgress.InputCount   -> StreamingCheckpointProgress.inputCount(resumed).toString
+    val query = StreamingStatePartitions.withPinnedForNewCheckpoint(spark, frame, target.checkpointLocation) {
+      (querySpark, queryFrame) =>
+        if (querySpark ne spark) SparkSessionAccess.shareStreamingQueryManager(spark, querySpark)
+        inputs.foreach(approved =>
+          StreamingDeltaLookup.bind(queryFrame.queryExecution.analyzed, target, manifest, approved)
+        )
+        StreamingCommittedReplayRepair.beforeStart(querySpark, queryFrame, target, Some(operationId))
+        val bound = DeltaStreamStartingVersion.forCheckpoint(queryFrame, target.checkpointLocation)
+        val output =
+          if (spec.partitionColumns.nonEmpty) StreamWinnerOutput.forSink(bound, runtime, manifest.sourcePaths)
+          else bound
+        val resumed    = StreamingCommittedReplayRepair.resumeFrame(output, runtime, target.checkpointLocation)
+        val resettable = inputs.flatMap(_ => StreamingDeltaReset.enable(resumed, runtime, target))
+        val routed     = StreamingReadColumns.annotate(StreamingChangeFeed.route(resettable.getOrElse(resumed)))
+        val sized =
+          if (fresh && runtime.trigger == "availablenow") StreamingSnapshotSizing.initial(routed, manifest.sourcePaths)
+          else routed
+        val writer = sized.writeStream
+          .format(classOf[StreamingDeltaResetSink].getName)
+          .outputMode(runtime.outputMode)
+          .options(
+            runtime.sinkOptions - StreamingCheckpointProgress.InputBinding - StreamingCheckpointProgress.InputCount -
+              StreamingCheckpointProgress.CommittedEnd
           )
-        }
-    val sink       = writer.options(options ++ committedEnd.map(StreamingCheckpointProgress.CommittedEnd -> _))
-    val configured = if (spec.partitionColumns.nonEmpty) sink.partitionBy(spec.partitionColumns: _*) else sink
-    val query      = configured.start(target.dataPath)
+          .option("checkpointLocation", target.checkpointLocation)
+          .queryName(queryName)
+          .trigger(runtime.sparkTrigger)
+        inputs.foreach(_.verifyAdmission(spark))
+        StreamingTableRegistry.prepare(
+          querySpark,
+          key,
+          target,
+          manifest.definitionHash,
+          queryName,
+          StreamingLifecycleSettings.fromSpark(querySpark).firstProgressTimeout
+        )
+        val options =
+          if (resettable.isDefined)
+            Map(StreamingDeltaReset.Owner -> StreamingDeltaReset.generation(target))
+          else
+            StreamingCheckpointProgress.binding(target, manifest.semanticJson).fold(Map.empty[String, String]) {
+              binding =>
+                Map(
+                  StreamingCheckpointProgress.InputBinding -> binding,
+                  StreamingCheckpointProgress.InputCount   -> StreamingCheckpointProgress.inputCount(resumed).toString
+                )
+            }
+        val sink       = writer.options(options ++ committedEnd.map(StreamingCheckpointProgress.CommittedEnd -> _))
+        val configured = if (spec.partitionColumns.nonEmpty) sink.partitionBy(spec.partitionColumns: _*) else sink
+        configured.start(target.dataPath)
+    }
     StreamingTableRegistry.register(spark, key, target, manifest.definitionHash, query)
     val observed = statusFor(spark, target, manifest, forcedStatus = Some(status))
     if (!observed.isActive && observed.lastFailure.nonEmpty) observed.copy(status = "failed") else observed
@@ -3803,11 +3826,29 @@ private[streaming] object StreamingTableRegistry {
     val registry = context(spark)
     val cached   = Option(registry.entries.get(key)).flatMap(_.currentQuery)
     cached.orElse {
-      spark.streams.active.find(query => target.matchesQueryName(query.name)).map { query =>
+      activeQueries(spark).find(query => target.matchesQueryName(query.name)).map { query =>
         register(spark, key, target, Option(registry.entries.get(key)).map(_.definitionHash).orNull, query)
         query
       }
     }
+  }
+
+  def queryById(spark: SparkSession, queryId: String): Option[StreamingQuery] = {
+    val registered = context(spark).entries
+      .values()
+      .asScala
+      .iterator
+      .flatMap(_.currentQuery)
+      .find(_.id.toString == queryId)
+    registered.orElse {
+      try Option(spark.streams.get(queryId))
+      catch { case _: NoSuchElementException => None }
+    }
+  }
+
+  def activeQueries(spark: SparkSession): Seq[StreamingQuery] = {
+    val registered = context(spark).entries.values().asScala.iterator.flatMap(_.currentQuery).filter(_.isActive).toSeq
+    (spark.streams.active.toSeq ++ registered).groupBy(_.id).values.map(_.head).toSeq
   }
 
   def stop(

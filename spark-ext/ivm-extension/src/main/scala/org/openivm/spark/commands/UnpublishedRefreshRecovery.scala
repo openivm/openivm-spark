@@ -81,12 +81,33 @@ private[commands] object UnpublishedRefreshRecovery extends Logging {
     val intercept   = propagation.requiresDmlInterception
     if (tableId.isEmpty || meta.lastVersion < 0L) return None
     val head = target
-    if (head.version <= meta.lastVersion || head.metadata.id != tableId.get || !adoptable(spark, name, meta))
+    if (head.version <= meta.lastVersion) return None
+    val calendar = !intercept && propagation.mode == ChangeFeedMode.Cdf &&
+      !meta.properties.contains(DeltaSourcePolicy.Property) &&
+      meta.properties.get(MvMetadata.RefreshReasonKey).contains("calendar_window_partitions")
+    def ambiguous(): Nothing = throw new DeltaInputRefresh.UnprovenTarget(
+      "calendar_publication_unproven",
+      s"calendar_publication_unproven: cannot acknowledge the calendar publication of ${MvCommandHelper.sqlIdent(name)} from version " +
+        s"${meta.lastVersion} through ${head.version}. No restore or replay was performed."
+    )
+    if (
+      calendar && head.metadata.id == tableId.get && DeltaInputRefresh.provesMaintenance(
+        head.deltaLog,
+        meta.lastVersion,
+        head
+      )
+    )
+      return None
+    if (calendar && (head.metadata.id != tableId.get || !calendarEligible(spark, name, meta))) ambiguous()
+    if (head.metadata.id != tableId.get || !calendar && !adoptable(spark, name, meta))
       return None
     val owner = MaterializedViewLifecycle.liveOwnership(spark, name, meta)
-    if (!owner.owned || !owner.dataTableId.contains(tableId.get)) return None
+    if (!owner.owned || !owner.dataTableId.contains(tableId.get)) {
+      if (calendar) ambiguous()
+      return None
+    }
     val label = MvCommandHelper.sqlIdent(name)
-    RefreshCommitEvidence
+    val result = RefreshCommitEvidence
       .adoptable(spark, meta, binding, cursors, head)
       .filter(writerAdopts(spark, label, _))
       .filter(_ => keyHolds(spark, label, meta, head))
@@ -94,7 +115,35 @@ private[commands] object UnpublishedRefreshRecovery extends Logging {
         // A stopped refresh that read a source past a whole-table replacement that gave it a new table ID publishes
         // that ID with the cursors it moved past it (#503).
         val adopted =
-          if (intercept) Map.empty[String, String]
+          if (calendar) {
+            CommandConcurrencyInjection.maybePauseBeforeRefreshPublication()
+            val properties = for {
+              source <- meta.sourceTables.headOption if meta.sourceTables.size == 1 &&
+                proven.runs == 1 && head.version == meta.lastVersion + 1 &&
+                proven.fields.get("b").contains(binding) && proven.fields.get("mv") == tableId &&
+                proven.fields.get(DeltaCommitClassifier.FinalCommitField).contains("1")
+              start   <- cursors.get(source)
+              end     <- proven.cursors.get(source) if end > start && proven.fields.get("x").contains(end.toString)
+              receipt <- RefreshCommitEvidence.calendarReceipt(proven.fields)
+              (sourceId, bound, clock) = receipt
+              live <- Try(DeltaTableVersion.requireSnapshot(spark, source)).toOption
+              if live.version >= end && live.metadata.id == sourceId &&
+                CdfCreateSnapshots.trackedAtCreate(
+                  meta.properties,
+                  source,
+                  live.deltaLog.dataPath.toString,
+                  sourceId,
+                  start
+                )
+              previous <- meta.properties.get(ClockedCdf.Property)
+              at       <- Try(java.time.Instant.parse(clock.takeWhile(_ != '|'))).toOption
+              if previous.contains('|') && clock == at.toString + previous.dropWhile(_ != '|') &&
+                ClockedCdf.recordedInstant(meta).exists(p => !at.isBefore(p))
+              micros = org.apache.spark.sql.catalyst.util.DateTimeUtils.instantToMicros(at).toString
+              if bound.forall(_ == micros) && (!meta.properties.contains(EvaluationClock.LastBound) || bound.nonEmpty)
+            } yield Map(ClockedCdf.Property -> clock) ++ bound.map(EvaluationClock.LastBound -> _)
+            properties.getOrElse(ambiguous())
+          } else if (intercept) Map.empty[String, String]
           else CdfCreateSnapshots.adoptReplaced(spark, meta.properties, cursors, proven.cursors)
         val published =
           if (intercept) adoptIntercept(spark, label, meta, binding, proven, publishIntercept)
@@ -105,6 +154,11 @@ private[commands] object UnpublishedRefreshRecovery extends Logging {
               source -> v
             }
             val version = proven.state.lastVersion
+            if (calendar) {
+              val latest = head.deltaLog.update()
+              if (latest.version != head.version || latest.metadata.id != head.metadata.id) ambiguous()
+              OpenIvmStateSync.requireWriter(spark)
+            }
             if (
               !MvCatalog
                 .advanceStoredWithCdfWatermarksAndConsumed(
@@ -130,7 +184,17 @@ private[commands] object UnpublishedRefreshRecovery extends Logging {
         if (published) Some(proven.state.copy(properties = proven.state.properties ++ adopted) -> proven.cursors)
         else None
       }
+    if (calendar && result.isEmpty) ambiguous()
+    result
   }
+
+  def calendarEligible(spark: SparkSession, name: TableIdentifier, meta: MvMetadata): Boolean =
+    ChangePropagationFactory.forSession(spark).mode == ChangeFeedMode.Cdf &&
+      meta.properties
+        .get(MvMetadata.RefreshReasonKey)
+        .contains("calendar_window_partitions") && meta.sourceTables.size == 1 &&
+      !meta.properties.contains(DeltaSourcePolicy.Property) &&
+      recoverable(spark, name, meta.copy(properties = meta.properties - ClockedCdf.Property))
 
   /** An intercept refresh that stopped after its final write: the state it would have recorded, the staged changes it
     * consumed and its refresh id, which names the changes staged for the views that read this one.

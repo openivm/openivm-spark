@@ -46,6 +46,14 @@ This avoids scheduling many single-task iterator jobs for small snapshots.
 It does not change the caller's session, source offsets, or trigger limits.
 Resuming a checkpoint and `processingTime` queries retain their existing settings.
 
+For new stateful streaming checkpoints, OpenIVM scopes the state-store partition
+count to `max(4, min(16, spark.sparkContext.defaultParallelism))`. Set
+`spark.openivm.streaming.statePartitions` to a positive integer to choose a count
+for new checkpoints, or `inherit` to keep Spark's configured value. The setting
+is applied only to the streaming query's configuration; it does not change the
+shared session. Spark restores the selected count from the checkpoint offset log
+on restart, and a rebuild with a new checkpoint selects it again.
+
 ## Raw Delta input policies
 
 ```sql
@@ -363,6 +371,10 @@ target still cannot be resolved, SHOW reports its live run when available, or
 `metadata_unavailable` if the lookup timed out. A non-transient lookup failure
 still reports `metadata_error`.
 
+For a registered target, SHOW also retries the Delta lookup on an Azure Blob
+503 `ServerBusy` response. Exhaustion reports `metadata_error` even for a live
+run. The retry never starts a stream or replays a write.
+
 These are the defaults. All settings require positive finite durations;
 invalid, infinite, or overflowing values fail before lifecycle mutation.
 Cancellation is limited to the native run-ID job group; unrelated jobs and
@@ -552,9 +564,10 @@ time and added files. After Delta log cleanup removes it, the target's
 retained transaction must still carry the recorded time, and the target must
 still hold every recorded file with its recorded size.
 
-Every resume must prove the range of the epoch it reconciles, and nothing
-certifies an unproven pairing. Resume refuses, and leaves the checkpoint and
-target unchanged, when:
+Every resume must prove the range of the epoch it reconciles. Only the
+operator's attestation, described below, certifies an epoch that predates
+these proofs. Resume refuses, and leaves the checkpoint and target unchanged,
+when:
 
 - the epoch's commit predates these proofs and the checkpoint has no receipt;
 - Delta log cleanup removed the commit before the checkpoint held its receipt;
@@ -572,12 +585,53 @@ stream applies the same check around each batch it writes. If resume or a
 running stream reports `cannot prove target continuity`, recover as described in
 [Restoring a streaming table's target](#restoring-a-streaming-tables-target).
 
-On upgrade, even a matching pair cannot resume if the latest sink epoch
-predates range proofs and has no receipt. There is no opt-in to adopt it.
-If the sources still contain **all** required input and the target is still
-owned and intact, you can rebuild under a new retention policy without an
-explicit `DROP`. For example, if `t` previously inherited a short session
-default, make the new retention explicit in its declaration:
+On upgrade, even a matching pair cannot resume on its own if the latest sink
+epoch predates range proofs and has no receipt: nothing in the pair proves
+that the target and checkpoint come from one recovery point. If they do, as
+when a stream has only ever run in place and you are upgrading from a release
+before range proofs, attest it by setting
+`spark.openivm.streaming.resume.adoptLegacyCheckpoints=true` for the first
+run after the upgrade. The refusal names this setting. Resume then adopts the
+epoch once, only if every other check passes:
+
+- the target's writer transaction is that epoch, and the checkpoint has
+  committed that batch, or planned it and has yet to commit it after the
+  sink wrote it;
+- Spark planned that batch no later than the Delta commit that wrote it, and
+  planned any later batch no earlier;
+- every state store in the checkpoint holds the version the next batch loads;
+- the writer commit, if Delta still retains it, carries no OpenIVM tag;
+- every commit after the writer commit is row-neutral. Once Delta log
+  cleanup has removed the writer commit, every retained commit must be.
+
+Adoption records an adopted receipt under
+`_openivm-checkpoint/openivm-sink/<epoch>` with the writer transaction's time,
+the range and the target version it checked, and logs a WARN. Later resumes
+prove the epoch from that receipt and need no setting, and the next batch is
+proved normally. The setting changes nothing for an epoch that is already
+proved, so you can remove it once every stream has run, or keep it. If Delta
+log cleanup later removes the history after an adopted receipt's version
+before the stream writes again, resume refuses and names the setting. Set it
+again to adopt the epoch from the retained history.
+
+The same setting adopts a streaming table that has no dependency witness
+(`_openivm-streaming-children-v1` in its directory), because a release before
+witnesses created it or state synchronization was off at the time. A child
+registering with such a source refuses with `missing generation witness` and
+names the setting. Under it, the table adopts its own generation when it
+registers again, and so does a child's source that has not run yet. Its
+witness then starts empty, and each child records itself as it registers
+again. Run every stream once with the setting, sources before their readers,
+before you drop or rebuild a source: until then, its witness does not list the
+readers that have not run.
+
+Attestation is a promise the checks cannot replace. A pair whose checkpoint
+is older than its target, with the same epoch, can pass every check. Never set
+the setting after restoring a target or checkpoint separately. Without
+attestation, if the sources still contain **all** required input and the
+target is still owned and intact, you can rebuild under a new retention
+policy without an explicit `DROP`. For example, if `t` previously inherited a
+short session default, make the new retention explicit in its declaration:
 
 ```sql
 CREATE STREAMING TABLE t
@@ -626,7 +680,7 @@ Spark discards the replay or Delta skips the duplicate epoch. This exception
 does not reconstruct the missing start or write an idle receipt. An unwritten
 batch, missing end position or stateful replay still requires the original proof.
 Neither receipt replaces the range proof or target continuity check above: an
-epoch whose commit has no range proof is still refused.
+epoch whose commit has no range proof is still refused unless it is adopted.
 
 A source edit that cannot change what the stream writes does not change the
 definition. OpenIVM records a read signature beside the definition: a digest of
@@ -910,6 +964,17 @@ snapshot is restored, DROP can retire its exact surviving edges against that
 archive without reusing an occupied path or archiving the checkpoint again.
 Keep the proof with the original event and definition; a rebuild event by
 itself is not evidence of a completed DROP.
+
+An unreadable live manifest is not treated as an absent manifest during raw
+Delta input-scope preparation: read and parse errors propagate before lifecycle
+writes. A genuinely absent manifest still follows first-creation recovery.
+
+When locating one known streaming generation's archive, a malformed historical
+event can be excluded only if its intact definition proves a different Delta
+and streaming-table generation at the same owned path. The historical archive
+is retained with a warning. Missing or corrupt definitions, corruption of the
+required event, and multiple matching archives still refuse recovery. This
+exclusion does not authorize pruning or apply to unbound archive searches.
 
 Recreate previously analyzed source DataFrames/Datasets after a destructive
 same-path rebuild. OpenIVM rejects a resolved Delta reader whose bound table

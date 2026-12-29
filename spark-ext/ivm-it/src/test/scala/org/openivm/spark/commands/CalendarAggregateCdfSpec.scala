@@ -118,4 +118,35 @@ class CalendarAggregateCdfSpec extends IvmParitySpecBase("calendar-aggregate") w
     }
     spark.conf.get("spark.databricks.delta.merge.deletionVectors.persistent") shouldBe "true"
   }
+
+  for (dv <- Seq(false, true); carry <- Seq(false, true)) {
+    it(s"preserves replacement and retained bags with repeated repair keys, DV=$dv and clock=$carry") {
+      val target = s"calendar_repeat_keys_${dv}_$carry"
+      sql(s"""CREATE TABLE $target (owner STRING, bucket INT, item INT, checked TIMESTAMP)
+        |USING DELTA TBLPROPERTIES ('delta.enableDeletionVectors'='$dv')""".stripMargin)
+      sql(s"""INSERT INTO $target VALUES
+        |(NULL,NULL,1,timestamp_micros(100)),('a',1,2,timestamp_micros(100)),
+        |('partial',NULL,3,timestamp_micros(100)),('untouched',1,4,timestamp_micros(100)),
+        |('untouched',1,4,timestamp_micros(100)),(NULL,9,5,timestamp_micros(100))""".stripMargin)
+      val keys = sql("""SELECT * FROM VALUES
+        |(CAST(NULL AS STRING),CAST(NULL AS INT)),(NULL,NULL),
+        |('a',1),('a',1),('partial',NULL),('partial',NULL) AS keys(owner,bucket)""".stripMargin)
+      val rows = sql("""SELECT owner,bucket,item,timestamp_micros(200) AS checked FROM VALUES
+        |(CAST(NULL AS STRING),CAST(NULL AS INT),10),(NULL,NULL,10),
+        |('a',1,20),('a',1,20),('partial',NULL,30) AS fresh(owner,bucket,item)""".stripMargin)
+      CommandLocalState.withDmlBypass {
+        WindowActiveKeys.replaceKeys(target, keys, rows, if (carry) Some("checked" -> 200L) else None)
+      }
+      val retainedClock = if (carry) 200 else 100
+      assertMvCorrect(
+        target,
+        s"""SELECT owner,bucket,item,timestamp_micros(micros) AS checked FROM VALUES
+           |(CAST(NULL AS STRING),CAST(NULL AS INT),10,200),(NULL,NULL,10,200),
+           |('a',1,20,200),('a',1,20,200),('partial',NULL,30,200),
+           |('untouched',1,4,$retainedClock),('untouched',1,4,$retainedClock),
+           |(NULL,9,5,$retainedClock) AS expected(owner,bucket,item,micros)""".stripMargin
+      )
+      spark.conf.get("spark.databricks.delta.merge.deletionVectors.persistent") shouldBe "true"
+    }
+  }
 }

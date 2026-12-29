@@ -58,7 +58,8 @@ class StreamingTableAvailableNowSpec extends AnyFunSpec with StreamingTableTestF
           s"SELECT * FROM STREAM $left UNION ALL SELECT * FROM STREAM $right",
           options = Map("trigger" -> "availableNow")
         )
-        Option(spark.streams.get(status.queryId.get)).foreach(_.awaitTermination(90000L) shouldBe true)
+        Option(StreamingTableRegistry.queryById(spark, status.queryId.get).get)
+          .foreach(_.awaitTermination(90000L) shouldBe true)
         observed.get() shouldBe (Some(expected) -> caller)
         spark.conf.getOption(key) shouldBe caller
         assertBagEqual(target, s"SELECT * FROM $left UNION ALL SELECT * FROM $right")

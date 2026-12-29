@@ -42,6 +42,8 @@ private[spark] object RetainedDeltaRows {
   // written after it in a family of their own, which a store that never used it lacks.
   private val Payloads = Seq(Family, "retained_blocks")
 
+  private[spark] val afterCaptureOpenForTesting = new scala.util.DynamicVariable[() => Unit](() => ())
+
   final case class Head(id: String, version: Long, digest: String)
 
   // Only a descriptor lives in the plan. The task serializer fetches its one immutable
@@ -95,6 +97,24 @@ private[spark] object RetainedDeltaRows {
     OpenIvmRocksDBRegistry.getOrOpen(spark, statePath(spark, view), OpenIvmStatePaths.PerMvColumnFamilies)
 
   private def key(id: String, index: Long) = RocksDBCodec.utf8(s"accepted_input:v1:$id:$index")
+
+  private[common] def onlyStagedInput(db: OpenIvmRocksDB): Boolean = {
+    val ids = scala.collection.mutable.Set.empty[String]
+    def staged(id: String): Boolean =
+      ids.contains(id) || (scala.util.Try(UUID.fromString(id).toString).toOption.contains(id) &&
+        db.get(Family, Staged ++ RocksDBCodec.utf8(id)).exists(value => RocksDBCodec.fromUtf8(value) == id) &&
+        ids.add(id))
+    db.withSession {
+      db.onlyUserKeys(OpenIvmStatePaths.PerMvColumnFamilies.toSet ++ Payloads) { (family, bytes) =>
+        val text = RocksDBCodec.fromUtf8(bytes)
+        (family == Family && text.startsWith("accepted_input:staged:") && staged(
+          text.stripPrefix("accepted_input:staged:")
+        )) ||
+        (Payloads.contains(family) && text.startsWith("accepted_input:v1:") &&
+          staged(text.stripPrefix("accepted_input:v1:").takeWhile(_ != ':')))
+      }
+    }
+  }
 
   // Keep the segment prefix for range retirement, even before a seal exists. The unsigned
   // big-endian suffix places each checksum immediately after its block. Every flush of one
@@ -428,6 +448,7 @@ private[spark] object RetainedDeltaRows {
     val stage  = if (stream) streamStages(identity) else Staged
     val schema = rows.schema
     val db     = open(rows.sparkSession, view)
+    afterCaptureOpenForTesting.value()
     // Keep recovery markers and seals in their original location. Only a committed V3 snapshot
     // fences older applications before they can open a root containing the new segment layout, and
     // only the operator's one-way commitment gives up the root's way back to V2. A request to go back
@@ -533,8 +554,7 @@ private[spark] object RetainedDeltaRows {
     else
       open(spark, view).get(Family, key(head.id, -1L)).map(bytes => RocksDBCodec.fromUtf8(bytes).split("\n", 2).head)
 
-  def holds(spark: SparkSession, view: String, head: Head): Boolean =
-    new java.io.File(statePath(spark, view)).isDirectory && open(spark, view).get(Family, key(head.id, -1)).nonEmpty
+  def holds(spark: SparkSession, view: String, head: Head): Boolean = recordedIdentity(spark, view, head).isDefined
 
   private def verifiedParent(db: OpenIvmRocksDB, head: Head, identity: String)(
       visit: (String, Array[Byte], Array[Byte]) => Unit

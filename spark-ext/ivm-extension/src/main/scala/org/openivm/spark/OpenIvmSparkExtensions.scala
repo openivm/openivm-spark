@@ -56,6 +56,8 @@ class OpenIvmSparkExtensions extends (SparkSessionExtensions => Unit) {
     ext.injectOptimizerRule(session => new optimizer.DistinctJoinReductionRule(session))
     ext.injectOptimizerRule(session => new optimizer.DeltaFirstOuterJoinRule(session))
     ext.injectOptimizerRule(session => new optimizer.ReuseStreamProjection(session))
+    ext.injectPlannerStrategy(session => new optimizer.BroadcastBoundedJoins(session))
+    ext.injectQueryStageOptimizerRule(session => new optimizer.CoalesceBoundedJoinInputs(session))
     // Text that OpenIVM's own plans compare with a column stays exact when a scan is narrowed (#562).
     ext.injectOptimizerRule(session => new optimizer.TextScanGuard(session))
     // Delta's planner lists a table's files for every scan of it; settle each table version once instead.
@@ -63,6 +65,7 @@ class OpenIvmSparkExtensions extends (SparkSessionExtensions => Unit) {
     // A view whose stopped refresh policy change pinned files that VACUUM removed refuses typed (#379).
     ext.injectCheckRule(session => (plan: LogicalPlan) => commands.PinnedViewReads.check(session)(plan))
     ext.injectColumnar(session => new streaming.StreamWinnerOutput(session))
+    ext.injectColumnar(session => new executor.SourcelessScanConf(session))
     ext.injectPlannerStrategy { session =>
       if (ChangePropagationFactory.forSession(session).requiresDmlInterception)
         new analyzer.IvmStrategy(session)

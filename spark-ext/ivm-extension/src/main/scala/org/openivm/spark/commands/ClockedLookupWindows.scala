@@ -162,7 +162,7 @@ private[commands] object ClockedLookupWindows extends PredicateHelper {
           val rows = data(current)
           val keys =
             (primary.toList ++ secondary).reduceOption(_.union(_)).getOrElse(rows.select(col(quote(key))).limit(0))
-          () => input.replaceKeys(keys, _ => rows, Some(clock))(UnionRepairKeys.restrict(rows, keys))
+          () => input.replaceKeys(keys, _ => rows, Some(clock))(staged => UnionRepairKeys.restrict(rows, staged))
         }
       )
   }
