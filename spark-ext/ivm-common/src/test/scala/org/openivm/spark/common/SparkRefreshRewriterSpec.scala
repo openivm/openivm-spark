@@ -1066,6 +1066,54 @@ class SparkRefreshRewriterSpec extends AnyFunSpec with Matchers {
     }
   }
 
+  describe("null-safe window partition deletes") {
+    def membership(col: String, source: String): String =
+      s"""(openivm_target.$col IN (SELECT openivm_aff.$col FROM $source openivm_aff) OR
+         |(openivm_target.$col IS NULL AND EXISTS (SELECT 1 FROM $source openivm_aff WHERE openivm_aff.$col IS NULL)))""".stripMargin
+        .replace("\n", " ")
+
+    def rewrite(predicate: String): Seq[String] =
+      SparkRefreshRewriter
+        .rewrite(
+          s"DELETE FROM openivm_data_mv_r AS openivm_target WHERE $predicate;",
+          mvName,
+          mvLocation,
+          viewLogicalName,
+          Map.empty,
+          viewDeltaPath
+        )
+        .statements
+
+    it("deletes the NULL partition and non-null keys with one Delta merge") {
+      val sql = rewrite(membership("account_id", "openivm_affected_mv_r"))
+      sql should have size 1
+      sql.head should include("USING openivm_affected_mv_r AS d")
+      sql.head should include("ON d.account_id <=> v.account_id")
+      sql.head should include("WHEN MATCHED THEN DELETE")
+    }
+
+    it("handles each inline source in a disjunction after stripping its watermark") {
+      def part(key: String) = membership(
+        key,
+        s"(SELECT DISTINCT $key AS $key FROM openivm_delta_src WHERE openivm_timestamp > CAST('2026-07-01' AS TIMESTAMP))"
+      )
+      val sql = rewrite(part("engagement_path") + " OR " + part("customer_path"))
+      sql should have size 2
+      sql.head should include("ON d.engagement_path <=> v.engagement_path")
+      sql.last should include("ON d.customer_path <=> v.customer_path")
+      sql.foreach(_ should not include "openivm_timestamp")
+    }
+
+    it("preserves the original delete if even one NULL probe does not match") {
+      val valid   = membership("k", "openivm_affected_mv_r")
+      val invalid = membership("j", "openivm_affected_mv_r").replace("WHERE openivm_aff.j", "WHERE openivm_aff.other")
+      val sql     = rewrite(valid + " OR " + invalid)
+      sql should have size 1
+      sql.head should startWith("DELETE FROM")
+      sql.head should include("openivm_aff.other")
+    }
+  }
+
   describe("WINDOW_PARTITION single delete MERGE rewrite") {
     val windowDeleteInput =
       """UPDATE openivm_views SET refresh_in_progress = true WHERE view_name = 'mv_trh';

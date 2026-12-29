@@ -5138,6 +5138,13 @@ object SparkRefreshRewriter {
     re.findFirstIn(upperCaseStmt).isDefined
   }
 
+  // Backreferences require the NULL probe to use the identical columns and relation,
+  // including any literals inside an inline query.
+  private val NullSafePartitionMembership =
+    (raw"""(?s)\(openivm_target\.($SqlColumnIdentifier) IN \(SELECT openivm_aff\.($SqlColumnIdentifier) """ +
+      raw"""FROM ($SqlColumnIdentifier|\(SELECT .+?\)) openivm_aff\) OR \(openivm_target\.\1 IS NULL AND """ +
+      raw"""EXISTS \(SELECT 1 FROM \3 openivm_aff WHERE openivm_aff\.\2 IS NULL\)\)\)""").r
+
   /** Rewrites a WINDOW_PARTITION DELETE statement into one or more `MERGE INTO
     * <mv> AS v USING (<subquery>) AS d ON v.<col> <=> d.<col> WHEN MATCHED THEN
     * DELETE` statements, one per `IN (SELECT …)` clause in the WHERE.
@@ -5176,17 +5183,23 @@ object SparkRefreshRewriter {
     var s = dataViewRe.replaceAllIn(stmt, java.util.regex.Matcher.quoteReplacement(mvRef))
     s = stripTimestampPredicate(s)
 
-    // Extract WHERE clause body.
     val whereRe = ("(?is)^\\s*DELETE\\s+FROM\\s+" + java.util.regex.Pattern.quote(mvRef) +
-      "\\s+WHERE\\s+(.+?)\\s*;?\\s*$").r
-    val whereBody = whereRe.findFirstMatchIn(s).map(_.group(1).trim).getOrElse {
-      return Seq(s)
-    }
+      "(?:\\s+AS\\s+(openivm_target))?\\s+WHERE\\s+(.+?)\\s*;?\\s*$").r
+    val header  = whereRe.findFirstMatchIn(s).getOrElse(return Seq(s))
+    val clauses = splitTopLevelOr(header.group(2).trim)
+    if (header.group(1) == null) return clauses.flatMap(clause => inClauseToMerge(clause.trim, mvRef))
 
-    splitTopLevelOr(whereBody).flatMap { clause =>
-      val trimmed = clause.trim
-      inClauseToMerge(trimmed, mvRef)
+    // BuildNullSafeKeyMembership emits IN plus a NULL probe against the same keys.
+    // Only lower a complete disjunction. An unmatched arm must never be dropped.
+    val merges = clauses.collect {
+      case NullSafePartitionMembership(target, key, source)
+          if !source.startsWith("(") || findMatchingCloseParen(source, 0) == source.length - 1 =>
+        s"""|MERGE INTO $mvRef AS v
+            |USING $source AS d
+            |ON d.$key <=> v.$target
+            |WHEN MATCHED THEN DELETE""".stripMargin
     }
+    if (merges.size == clauses.size) merges else Seq(s)
   }
 
   private case class ParsedInClause(targetCol: String, sourceExpr: String, subquery: String)
