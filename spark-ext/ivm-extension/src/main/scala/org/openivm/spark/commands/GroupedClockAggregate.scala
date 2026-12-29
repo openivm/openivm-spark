@@ -67,7 +67,7 @@ private[commands] object GroupedClockAggregate {
 
   def rows(shape: Shape, input: ClockedCdf.Inputs, from: Long, to: Long): Option[DataFrame] = {
     val spark = input.spark
-    if (!ClockAggregateCuts.eligible(shape.scalar, input, allowJoinedImages = false)) return None
+    if (!ClockAggregateCuts.eligible(shape.scalar, input, allowJoinedImages = true)) return None
     Try {
       val cuts   = ClockAggregateCuts.parts(shape.scalar, input, from, to).getOrElse(return None)
       val prior  = StatementClockProjection.previousRows(spark, input.meta)

@@ -3231,9 +3231,10 @@ side at its pinned version. Changes to both sides of the join, a skipping policy
 
 A grouped clock slide (`clock_window_signed_groups`) uses the same signed edges for a direct input or a stable
 inner equijoin when the view projects all its simple grouping keys and `COUNT(*)`. Duplicate
-join matches contribute separately. With a verified change batch for a single direct input, the
-refresh applies pre- and post-images at the old clock before sliding the updated groups. A change
-to either input of a join leaves it to the ordinary clock-window path. `COUNT(*)` determines
+join matches contribute separately. With a verified change batch for one input, the refresh
+applies pre- and post-images at the old clock before sliding the updated groups. For an inner
+equijoin, the images join against the unchanged side at its pinned version; either side can be
+the changed input. Changes to both sides leave the ordinary clock-window path in charge. `COUNT(*)` determines
 whether a group still exists; a non-empty group can have `COUNT(value) = 0` and `SUM(value) IS NULL`.
 Spark groups the stored and edge aggregates together, including NULL keys; the driver does not
 collect the groups. The same source, target-proof and integral-sum restrictions apply.
