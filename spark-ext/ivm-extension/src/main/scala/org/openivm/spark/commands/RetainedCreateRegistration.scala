@@ -65,9 +65,8 @@ private[commands] object RetainedCreateRegistration {
               SessionCatalogLookup.tableExists(spark, id.copy(database = Some(db)))
             )
           }
-          if (MvCatalog.lookupForRelation(spark, name).nonEmpty) None
+          if (MvCatalog.lookupForRelation(spark, name).nonEmpty || !unambiguous || !noTarget(spark, name)) None
           else {
-            require(unambiguous && noTarget(spark, name), s"Cannot prove ${name.unquotedString} has no target")
             val (recordRemoval, publish) = OpenIvmStateSync.prepareDropBackup(spark)
             val removed                  = MvCatalog.discardRetainedCreate(spark, name)
             require(removed, s"Cannot prove ${name.unquotedString} contains only unpublished retained input")
