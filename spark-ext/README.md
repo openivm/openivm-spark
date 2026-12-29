@@ -57,8 +57,8 @@ For a ranked daily snapshot, include the exposed `DATE` in the window's
 `PARTITION BY`. When a skip-listed input appends a single new day and a
 moving lower date bound expires old days, refresh can replace those days
 in one Delta write (`calendar_window_new_day`). If the day already has rows,
-the existing key repair still applies. For a direct Delta subscription, the
-repair publishes only the difference between the old and new output bags:
+the existing key repair still applies. For ordinary source CDF and direct
+Delta subscriptions, the repair publishes only the difference between the old and new output bags:
 unchanged ranks produce no change-feed events, and duplicate changes retain
 their multiplicity. On an unpartitioned target Delta may
 copy unchanged rows from mixed files; declare `PARTITIONED BY (sale_day)` on

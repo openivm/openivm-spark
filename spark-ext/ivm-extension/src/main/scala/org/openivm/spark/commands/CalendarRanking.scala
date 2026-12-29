@@ -15,8 +15,8 @@ import org.apache.spark.sql.catalyst.plans.logical.{Filter, LogicalPlan, Project
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.types.DateType
-import org.openivm.spark.common.{DeltaCommitClassifier, MvMetadata, RefreshTypeCode}
-import org.openivm.spark.analyzer.WindowChangeFiles
+import org.openivm.spark.common.{DeltaCommitClassifier, RefreshTypeCode}
+import org.openivm.spark.analyzer.{DeltaWriteTransactions, WindowChangeFiles}
 
 import java.time.Instant
 import scala.util.Try
@@ -27,6 +27,18 @@ import scala.util.Try
   */
 private[commands] object CalendarRanking extends PredicateHelper {
   import ClockedCdf.{Inputs, Plan, Update}
+
+  def publish(head: org.apache.spark.sql.delta.Snapshot, rows: DataFrame, prior: DataFrame)(
+      write: DataFrame => Unit
+  ): Unit =
+    WindowRankOne.withStagedChanges(rows) { fresh =>
+      WindowRankOne.withStagedChanges(WindowPartitionKeys.changedImages(fresh, prior)) { images =>
+        if (!images.isEmpty)
+          WindowChangeFiles.withImages(head.metadata.id, head.version, images) {
+            DeltaWriteTransactions.fenced(head)(write(fresh))
+          }
+      }
+    }
 
   def plan(spark: SparkSession, query: LogicalPlan, sources: Seq[String], now: Instant): Option[Plan] = Try {
     val root                          = InlineCTE(alwaysInline = true)(query)
@@ -141,27 +153,31 @@ private[commands] object CalendarRanking extends PredicateHelper {
         Update(
           reason,
           () =>
-            if (!input.netCalendarFeed)
-              input.replaceKeys(affected, _ => StreamingDatasetAccess.ofRows(input.spark, current)) { staged =>
-                StreamingDatasetAccess.ofRows(input.spark, scoped(staged).get)
-              }
-            else
-              WindowRankOne.withStagedChanges(affected) { keys =>
-                val prior =
-                  UnionRepairKeys.restrict(StatementClockProjection.previousRows(input.spark, input.meta), keys)
-                WindowRankOne.withStagedChanges(StreamingDatasetAccess.ofRows(input.spark, scoped(keys).get)) { fresh =>
-                  WindowRankOne.withStagedChanges(WindowPartitionKeys.changedImages(fresh, prior)) { images =>
-                    if (!images.isEmpty)
-                      WindowChangeFiles.withImages(
-                        input.meta.properties(MvMetadata.TargetDeltaTableIdKey),
-                        input.meta.lastVersion,
-                        images
-                      ) {
-                        WindowActiveKeys.replaceKeys(input.target, keys, fresh)
-                      }
-                  }
+            input.calendarFeedTarget match {
+              case None =>
+                input.replaceKeys(affected, _ => StreamingDatasetAccess.ofRows(input.spark, current)) { staged =>
+                  StreamingDatasetAccess.ofRows(input.spark, scoped(staged).get)
                 }
-              }
+              case Some(head) =>
+                val slice = ClockedCdf.KeySlice(
+                  Seq(affected),
+                  _ => StreamingDatasetAccess.ofRows(input.spark, current),
+                  None,
+                  keepDistinct = false,
+                  calendarTarget = Some(head)
+                )
+                if (!input.writeSlice(slice))
+                  WindowRankOne.withStagedChanges(affected) { keys =>
+                    val stored = StatementClockProjection.previousRows(input.spark, input.meta)
+                    publish(
+                      head,
+                      StreamingDatasetAccess.ofRows(input.spark, scoped(keys).get),
+                      UnionRepairKeys.restrict(stored, keys)
+                    ) { fresh =>
+                      WindowActiveKeys.replaceKeys(input.target, keys, fresh)
+                    }
+                  }
+            }
         )
       }
     }

@@ -12317,13 +12317,14 @@ case class RefreshMaterializedViewCommand(
           filter: String,
           grid: Boolean = false,
           stagedSingleWriter: Boolean = false,
-          presized: Boolean = false
+          presized: Boolean = false,
+          calendarTarget: Option[(MvMetadata, Snapshot)] = None
       ): Unit =
         if (filter != "false") withBoundedWritePlanning(spark) {
           val selected     = current.where(filter)
           var singleWriter = stagedSingleWriter
           var sized        = stagedSingleWriter || presized
-          val rows =
+          val planned =
             if (grid) CumulativeGridJoin.restrictInputs(selected)
             else if (singleWriter) {
               profile.appendStep("slice_compact_writers", "writers=1", 0L)
@@ -12340,54 +12341,66 @@ case class RefreshMaterializedViewCommand(
               }
           // A clocked slice includes expired keys too. Only use the small
           // write after bounding the result and probing that exact slice.
-          val written = (!clocked || singleWriter) && !grid && filter != "true" && batchInsertOnly &&
-            CompactCdfWrite.trySlice(
-              rows,
-              meta,
-              filter,
-              singleWriter,
-              files => profile.appendStep("slice_file_replacement", s"files=$files", 0L)
-            )
-          if (!written) {
-            // Dense cumulative grids can contain millions of repeated cells
-            // even when the compressed target fits the copy-on-write budget.
-            val overrides =
-              if (grid) Map.empty[String, String] else smallTargetWriteConf(rows.sparkSession, meta.location, "delete")
-            // Keep the affected-key filter on both grid inputs. When every old
-            // row is covered, Delta can derive the feed from file actions
-            // without materializing another copy of each cell in CDC files.
-            val covered = grid && profile.timeStep("grid_check_coverage") {
-              StatementClockProjection.coversTarget(rows.sparkSession, meta, filter)
-            }
-            val output =
-              if (!covered) rows
-              else {
-                profile.appendStep("grid_target_covered", "", 0L)
-                CompactCdfWrite.forCoveredGrid(rows, meta) { writers =>
-                  sized = true
-                  profile.appendStep("grid_compact_writers", s"writers=$writers", 0L)
-                }
+          def write(rows: DataFrame): Unit = {
+            val written = (!clocked || singleWriter) && !grid && filter != "true" && batchInsertOnly &&
+              CompactCdfWrite.trySlice(
+                rows,
+                meta,
+                filter,
+                singleWriter,
+                files => profile.appendStep("slice_file_replacement", s"files=$files", 0L)
+              )
+            if (!written) {
+              // Dense cumulative grids can contain millions of repeated cells
+              // even when the compressed target fits the copy-on-write budget.
+              val overrides =
+                if (grid) Map.empty[String, String]
+                else smallTargetWriteConf(rows.sparkSession, meta.location, "delete")
+              // Keep the affected-key filter on both grid inputs. When every old
+              // row is covered, Delta can derive the feed from file actions
+              // without materializing another copy of each cell in CDC files.
+              val covered = grid && profile.timeStep("grid_check_coverage") {
+                StatementClockProjection.coversTarget(rows.sparkSession, meta, filter)
               }
-            // Without data-column CDF, Delta can publish only the deletes of a keyed overwrite.
-            val predicate = if (covered) "true" else filter
-            val cdf       = DeltaSQLConf.REPLACEWHERE_DATACOLUMNS_WITH_CDF_ENABLED
-            val writeConf =
-              if (predicate == "true" || output.sparkSession.sessionState.conf.getConf(cdf)) overrides
-              else overrides.updated(cdf.key, "true")
-            // A slice nothing sized by its bytes keeps the partitions its plan ends with (WriteSizing.sliceConf).
-            val sizing = if (sized) Map.empty[String, String] else WriteSizing.sliceConf(output.sparkSession)
-            if (sizing.nonEmpty) profile.appendStep("slice_optimized_write", "", 0L)
-            withSessionConf(output.sparkSession, writeConf ++ sizing) {
-              output.write
-                .format("delta")
-                .option(
-                  "userMetadata",
-                  DeltaCommitClassifier.tagged(spark, DeltaCommitClassifier.WindowCdfCommit)
-                )
-                .mode("overwrite")
-                .option("replaceWhere", predicate)
-                .save(meta.location)
+              val output =
+                if (!covered) rows
+                else {
+                  profile.appendStep("grid_target_covered", "", 0L)
+                  CompactCdfWrite.forCoveredGrid(rows, meta) { writers =>
+                    sized = true
+                    profile.appendStep("grid_compact_writers", s"writers=$writers", 0L)
+                  }
+                }
+              // Without data-column CDF, Delta can publish only the deletes of a keyed overwrite.
+              val predicate = if (covered) "true" else filter
+              val cdf       = DeltaSQLConf.REPLACEWHERE_DATACOLUMNS_WITH_CDF_ENABLED
+              val writeConf =
+                if (predicate == "true" || output.sparkSession.sessionState.conf.getConf(cdf)) overrides
+                else overrides.updated(cdf.key, "true")
+              // A slice nothing sized by its bytes keeps the partitions its plan ends with (WriteSizing.sliceConf).
+              val sizing = if (sized) Map.empty[String, String] else WriteSizing.sliceConf(output.sparkSession)
+              if (sizing.nonEmpty) profile.appendStep("slice_optimized_write", "", 0L)
+              withSessionConf(output.sparkSession, writeConf ++ sizing) {
+                output.write
+                  .format("delta")
+                  .option(
+                    "userMetadata",
+                    DeltaCommitClassifier.tagged(spark, DeltaCommitClassifier.WindowCdfCommit)
+                  )
+                  .mode("overwrite")
+                  .option("replaceWhere", predicate)
+                  .save(meta.location)
+              }
             }
+          }
+          calendarTarget match {
+            case Some((currentMeta, head)) =>
+              CalendarRanking.publish(
+                head,
+                planned,
+                StatementClockProjection.previousRows(spark, currentMeta).where(filter)
+              )(write)
+            case None => write(planned)
           }
         }
 
@@ -13504,7 +13517,7 @@ case class RefreshMaterializedViewCommand(
                       filter,
                       files => profile.appendStep("clocked_lookup_replacement", s"files=$files", 0L)
                     )
-                  if (!written) overwriteKeySlice(rows, filter)
+                  if (!written) overwriteKeySlice(rows, filter, calendarTarget = slice.calendarTarget.map(current -> _))
                 }
               })
               true

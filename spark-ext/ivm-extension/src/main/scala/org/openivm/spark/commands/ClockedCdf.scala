@@ -104,7 +104,7 @@ private[commands] object ClockedCdf {
       // Whether the view's table holds rows its CREATE loaded or a refresh of this build wrote, so that each stored
       // row outside such a region is already the definition's (#597).
       rowsProven: Boolean = false,
-      netCalendarFeed: Boolean = false
+      calendarFeedTarget: Option[Snapshot] = None
   ) {
     lazy val before: CdfCreateSnapshots.Captured = pinned.before(batches)
 
@@ -198,7 +198,8 @@ private[commands] object ClockedCdf {
       alternatives: Seq[DataFrame],
       selected: String => DataFrame,
       clock: Option[(String, Long)],
-      keepDistinct: Boolean
+      keepDistinct: Boolean,
+      calendarTarget: Option[Snapshot] = None
   ) {
     def predicate(select: (DataFrame, Boolean) => Option[String]): Option[String] = {
       val tests = alternatives.map(select(_, keepDistinct))
@@ -403,7 +404,12 @@ private[commands] object ClockedCdf {
         Some(Update("clocked_empty_driver", () => ()))
       else if (!proven) plan.changes(input.copy(rowsProven = false))
       else {
-        val checked = input.copy(rowsProven = true)
+        val checked = input.copy(
+          rowsProven = true,
+          calendarFeedTarget = Some(head).filter(s =>
+            org.apache.spark.sql.delta.commands.cdc.CDCReader.isCDCEnabledOnTable(s.metadata, input.spark)
+          )
+        )
         definition.flatMap(AppendState.changes(plan, _, checked)).orElse(plan.changes(checked))
       }
     }
