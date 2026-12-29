@@ -279,10 +279,14 @@ class DeltaInputWinnersSpec extends IvmParitySpecBase("delta-input-winners") wit
       | positive AS (SELECT k,max_by(x,struct(rev,x)) AS pos FROM obs WHERE x>0 GROUP BY k)
       | SELECT a.k,a.latest,p.peak,p.n,b.pos FROM current_values a LEFT JOIN peaks p ON a.k=p.id
       | LEFT JOIN positive b ON a.k=b.k""".stripMargin
-      val source = s"$raw WITH ('changeFeedMode'='cdf','skipChangeCommits'='$skip')"
-      intercept[AnalysisException](create(s"${mv}_generated", query(source, "channel"))).getMessage should include(
-        "MATERIALIZED_VIEW_NOT_INCREMENTALIZABLE"
-      )
+      val source      = s"$raw WITH ('changeFeedMode'='cdf','skipChangeCommits'='$skip')"
+      def generated() = create(s"${mv}_generated", query(source, "channel"))
+      val message = if (skip) {
+        val refusal = intercept[DeltaInputs.SkipPlanRequired](generated())
+        refusal.getMessage should include("OPENIVM_SKIP_PLAN_REQUIRED")
+        refusal.getMessage
+      } else intercept[AnalysisException](generated()).getMessage
+      message should include("MATERIALIZED_VIEW_NOT_INCREMENTALIZABLE")
       create(mv, query(source))
       val before = mvDataVersion(mv)
       sql(s"DELETE FROM $raw WHERE tag=' A '")

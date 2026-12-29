@@ -138,13 +138,17 @@ abstract class StrictSessionSettingsScenarios extends IvmParitySpecBase("strict-
     // Rows that do not read the time zone stay incremental, even though the recorded digest changes.
     val control = "sss_zone_groups"
     val views   = zoned :+ (control -> ("", "SELECT grp, COUNT(*) AS n, SUM(amt) AS s FROM sss_zone GROUP BY grp"))
-    def refresh(rebuild: Boolean): Unit = views.foreach { case (view, (_, body)) =>
-      val receipt = sql(s"REFRESH MATERIALIZED VIEW $view EXPECT QUERY HASH '$hash' IF EXISTS").head()
+    def refresh(rebuild: Boolean, amountOnly: Boolean = false): Unit = views.foreach { case (view, (_, body)) =>
+      val unchanged = amountOnly && (view == "sss_zone_last" || view == "sss_zone_window")
+      val before    = if (unchanged) Some(mvDataVersion(view)) else None
+      val receipt   = sql(s"REFRESH MATERIALIZED VIEW $view EXPECT QUERY HASH '$hash' IF EXISTS").head()
       withClue(view) {
         (receipt.getAs[String]("outcome"), receipt.getAs[String]("reason")) shouldBe (
           if (rebuild && view != control) ("full_refresh_executed", "sql_settings_changed")
+          else if (unchanged) ("runtime_empty_delta_skip", null)
           else ("incremental_executed", null)
         )
+        before.foreach(version => mvDataVersion(view) shouldBe version)
         assertMvCorrect(view, body)
       }
     }
@@ -175,7 +179,7 @@ abstract class StrictSessionSettingsScenarios extends IvmParitySpecBase("strict-
       refresh(rebuild = true)
       val rebuilt = baselines
       sql("UPDATE sss_zone SET amt = 9 WHERE id = 1")
-      refresh(rebuild = false)
+      refresh(rebuild = false, amountOnly = true)
       baselines shouldBe rebuilt
       rebuilt
     }
