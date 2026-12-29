@@ -136,7 +136,7 @@ object StatementSnapshots {
     }
 
   private def rows(current: Scope, spark: SparkSession, parsed: LogicalPlan): DataFrame = {
-    val relations       = current.relations.collectFirst { case (session, known) if session eq spark => known }.getOrElse {
+    val relations = current.relations.collectFirst { case (session, known) if session eq spark => known }.getOrElse {
       val known: Relations = mutable.Map.empty
       current.relations += ((spark, known))
       known
