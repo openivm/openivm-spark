@@ -12284,14 +12284,28 @@ case class RefreshMaterializedViewCommand(
         Seq.empty
       }
 
+      // The generated projections duplicate aliases across SCD joins. Inferring their constraints
+      // can exhaust the driver before Delta writes a row. Only the private refresh session is changed.
+      def sliceWrite[A](body: => A): A = {
+        val key  = "spark.sql.constraintPropagation.enabled"
+        val conf = spark.sessionState.conf
+        if (!conf.constraintPropagationEnabled) body
+        else {
+          val saved = conf.getAllConfs.get(key)
+          conf.setConfString(key, "false")
+          try body
+          finally saved.fold(conf.unsetConf(key))(conf.setConfString(key, _))
+        }
+      }
+
       def overwriteKeySlice(
-          current: DataFrame,
+          current: => DataFrame,
           filter: String,
           grid: Boolean = false,
           stagedSingleWriter: Boolean = false,
           presized: Boolean = false
       ): Unit =
-        if (filter != "false") {
+        if (filter != "false") sliceWrite {
           val selected     = current.where(filter)
           var singleWriter = stagedSingleWriter
           var sized        = stagedSingleWriter || presized
@@ -13458,7 +13472,7 @@ case class RefreshMaterializedViewCommand(
               profile.appendStep("clocked_slice_empty", "", 0L)
               true
             case Some(filter) =>
-              profile.timeStep("clocked_slice_replace") {
+              profile.timeStep("clocked_slice_replace")(sliceWrite {
                 if (clockedProgram.exists(p => ClockedUnionPartition.coversTarget(p.plan, spark, current, filter))) {
                   profile.appendStep("clocked_tag_all_matched", "", 0L)
                   var tagged = false
@@ -13478,7 +13492,7 @@ case class RefreshMaterializedViewCommand(
                     )
                   if (!written) overwriteKeySlice(rows, filter)
                 }
-              }
+              })
               true
             case None =>
               profile.appendStep("clocked_slice_relational", "", 0L)
