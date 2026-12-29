@@ -1164,7 +1164,7 @@ date_sub(current_date(), 90)` over one skipping input, a forward day change can
 expire rows from the committed view instead of reading the source history to
 find them. The `calendar_projection_expiry` step filters accepted appends at
 the new date and subtracts every expired copy. It requires the unchanged DATE
-column in the output and a lower bound that did not decrease. A backward clock
+column in the output (possibly renamed) and a lower bound that did not decrease. A backward clock
 or an unproven predicate keeps its existing boundary read. Preparing the
 accepted input for a skipped change commit can still require file reads.
 
@@ -1488,9 +1488,10 @@ definition, not an offset edit.
 
 An input whose read columns hold a map or a variant, which set operations
 cannot compare, or whose text a latest-distinct subscription decodes from its
-change data, keeps a copy of its projected rows from the initial snapshot and
+CDF change data, keeps a copy of its projected rows from the initial snapshot and
 accepted appends in the view's synchronized RocksDB shard, as does every new
 skipping input under `spark.openivm.deltaInputs.retainedCopy.enabled=true`.
+Log-mode latest-distinct inputs read the Delta files directly and need no copy solely for text decoding.
 Such a copy survives a source delete and `VACUUM`; keep state sync enabled when
 moving between drivers. Under the default, the first refresh of a view created
 with a copy reads that input's snapshot instead: its compensation becomes the

@@ -1540,7 +1540,9 @@ private[commands] object DeltaInputs extends Logging {
       schema: StructType,
       decoded: Boolean
   ): Boolean =
-    (recomputes || (!decoded && !FeatureGate.retainedCopyEnabled(spark))) && rule.policy.skip && !rule.managed &&
+    (recomputes || ((!decoded || rule.policy.mode == "log") && !FeatureGate.retainedCopyEnabled(
+      spark
+    ))) && rule.policy.skip && !rule.managed &&
       rule.projection.exists(p => SkippedCompensation.supports(p.schema(schema)))
 
   /** Captures each skipping input. `clock` is the instant the view's first evaluation reads: a floor is frozen

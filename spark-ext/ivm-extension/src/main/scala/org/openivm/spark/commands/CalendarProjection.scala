@@ -131,7 +131,7 @@ private[commands] object CalendarProjection extends PredicateHelper {
 
     // A rising lower bound only removes old rows. If the predicate's DATE survives the projection unchanged,
     // the committed target itself supplies every expired occurrence, including duplicates and skipped deletes.
-    def expiring(input: Inputs, projectedKey: Boolean = false): Option[(String, Int, DataFrame)] = {
+    def expiring(input: Inputs): Option[(String, Int, DataFrame)] = {
       val previous = day(input.previous)
       if (
         static || previous >= today || slice.nonEmpty || !input.regional || !input.rowsProven ||
@@ -147,7 +147,7 @@ private[commands] object CalendarProjection extends PredicateHelper {
             Some(onDay(bound, d)).filter(_.foldable).flatMap(e => Try(e.eval()).toOption.collect { case n: Int => n })
           val direct = query.output.find(_.semanticEquals(date))
           val output = direct.orElse(query match {
-            case p: Project if projectedKey =>
+            case p: Project =>
               p.projectList.collectFirst {
                 case a @ Alias(child: Attribute, _) if child.semanticEquals(date) => a.toAttribute
               }

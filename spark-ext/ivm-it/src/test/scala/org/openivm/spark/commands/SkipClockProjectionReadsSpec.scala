@@ -60,10 +60,13 @@ class SkipClockProjectionReadsSpec extends IvmParitySpecBase("skip-clock-project
     val start = LocalDate.now(ZoneOffset.UTC)
     val opt   = "WITH ('changeFeedMode'='log','skipChangeCommits'='true')"
     for (partitioned <- Seq(true, false); n <- Seq(256, 4096)) {
-      val prefix                          = s"scpr_${if (partitioned) "p" else "u"}$n"
-      val src                             = prefix + "_src"; val ledger = prefix + "_ledger"; val view = prefix + "_mv"
-      val parts                           = if (partitioned) " PARTITIONED BY (event_date)" else ""
-      def query(t: String, clock: String) = s"SELECT id, event_date FROM $t WHERE event_date >= date_sub($clock, 90)"
+      val prefix = s"scpr_${if (partitioned) "p" else "u"}$n"
+      val src    = prefix + "_src"; val ledger = prefix + "_ledger"; val view = prefix + "_mv"
+      val parts  = if (partitioned) " PARTITIONED BY (event_date)" else ""
+      def query(t: String, clock: String) = {
+        val date = if (partitioned) "event_date" else "event_date AS observed_on"
+        s"SELECT id, $date FROM $t WHERE event_date >= date_sub($clock, 90)"
+      }
       def at[A](day: LocalDate)(f: => A): A =
         EvaluationClock.withFixedClock(day.atTime(12, 0).toInstant(ZoneOffset.UTC))(f)
       Seq(src, ledger).foreach { t =>
