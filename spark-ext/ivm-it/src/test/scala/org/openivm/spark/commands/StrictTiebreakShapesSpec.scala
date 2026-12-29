@@ -64,17 +64,31 @@ class StrictTiebreakShapesSpec extends IvmParitySpecBase("strict-tiebreak-shapes
     }
   }
 
-  it("requires a signed Delta input plan for a window over a change-feed read") {
+  it("gives actionable guidance for a global change-feed window with any query-hash form") {
     sql("CREATE TABLE sts_global_src (k INT, t TIMESTAMP, v STRING, n INT) USING DELTA")
-    val error = intercept[DeltaInputs.SkipPlanRequired](
-      create(
-        "sts_global_keys",
-        s"SELECT ROW_NUMBER() OVER (ORDER BY k, struct(*)) AS key, k, v FROM ${raw("sts_global")}"
-      )
+    val query =
+      s"SELECT ROW_NUMBER() OVER (ORDER BY k, struct(*)) AS key, k, v FROM ${raw("sts_global")}"
+    val variants: Seq[(String, Option[String])] = Seq(
+      ("sts_global_keys_no_hash", None),
+      ("sts_global_keys_placeholder_hash", Some(hash)),
+      ("sts_global_keys_query_hash", Some("3888c3786fd5f10571b06410e159ef2e2dbbdc7a003c3bd3dd5502601bf9eb2e"))
     )
-    error.getMessage should include("OPENIVM_SKIP_PLAN_REQUIRED")
-    error.getMessage should include("default.sts_global_src: no signed Delta input plan")
-    exists("sts_global_keys") shouldBe false
+    variants.foreach { case (view, queryHash) =>
+      val properties = queryHash.fold("") { value =>
+        s"TBLPROPERTIES ('dbt.fabricspark.materialized_view.query_hash'='$value') "
+      }
+      val error = intercept[AnalysisException](
+        sql(
+          s"CREATE MATERIALIZED VIEW IF NOT EXISTS $view $properties" +
+            s"REFRESH POLICY INCREMENTAL STRICT AS $query"
+        )
+      )
+      error.getMessage should include(s"`$view` cannot use INCREMENTAL STRICT: OPERATOR_NOT_INCREMENTALIZABLE")
+      error.getMessage should include(
+        "such as this query's window over all rows, are not supported. Create a materialized view over the read first"
+      )
+      exists(view) shouldBe false
+    }
   }
 
   it("names a clock in the SELECT list and keeps accepting a clock in WHERE") {
