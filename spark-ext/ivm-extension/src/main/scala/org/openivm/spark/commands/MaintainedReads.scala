@@ -424,9 +424,8 @@ private[commands] object MaintainedReads extends Logging {
                   case _                 => -1
                 }
                 val reads = u.children.flatMap(chain(_, sourceOf, candidates))
-                if (
-                  (argument.isInstanceOf[Attribute] && index < 0) || reads.map(_._1).distinct.size != u.children.size
-                ) a
+                if ((argument.isInstanceOf[Attribute] && index < 0) || reads.map(_._1).distinct.size != u.children.size)
+                  a
                 else {
                   val partials = u.children.map { branch =>
                     val value = if (index >= 0) branch.output(index) else argument
