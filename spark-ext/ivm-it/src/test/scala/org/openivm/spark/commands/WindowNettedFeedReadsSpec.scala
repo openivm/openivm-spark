@@ -30,8 +30,7 @@ package org.openivm.spark.commands {
 
   /** A window over a composite partition whose input is replaced a quarter at a time, as an upstream view's partition
     * replace writes it: a large change feed whose images mostly cancel (#600). Netting reads the whole feed before it
-    * can drop a row, so a refresh nets it once and its statements and probes read that copy. The refresh reads the
-    * feed twice: once to test it for a net change and once to net its images.
+    * can drop a row, so the presence check and generated refresh statements share the same netted images.
     */
   class WindowNettedFeedReadsSpec extends IvmParitySpecBase("window-netted-feed-reads") with CdfMode {
     override protected def extraSparkConf: Map[String, String] = Map(
@@ -114,9 +113,9 @@ package org.openivm.spark.commands {
       RefreshProfileCatalog.removeAll(spark)
       val read = feedRowsRead(refreshMv("wnfr_v"))
       assertMvCorrect("wnfr_v", query("wnfr_s"))
-      steps("wnfr_v") should contain("change_images_netted")
+      steps("wnfr_v") should contain("window_tuple_slice")
       withClue(s"change-feed rows read for a feed of $Feed rows: ") {
-        read should be <= 2L * Feed
+        read shouldBe Feed
       }
     }
 

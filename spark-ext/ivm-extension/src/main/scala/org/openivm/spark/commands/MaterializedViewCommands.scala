@@ -9167,7 +9167,8 @@ case class RefreshMaterializedViewCommand(
       }
     }
 
-    val staging = new AgedCdf
+    val staging          = new AgedCdf
+    var sharedWindowFeed = Option.empty[org.apache.spark.rdd.RDD[_]]
     try {
       // The view's locks have been held since `lockedMeta` was read, so a found row is still current. Only this lookup
       // finds a bare-name row whose relations DDL outside OpenIVM dropped, which refuses as any such row does (#377).
@@ -11648,6 +11649,68 @@ case class RefreshMaterializedViewCommand(
           cdfChangeBatches.filterNot(batch => cdfBatchVerdicts.get(batch.baseTable).contains(BatchVerdict.Noop))
         if (changed.nonEmpty) changed else cdfChangeBatches
       }
+      // An update of only columns the view and its initial load do not read leaves images that cancel, yet each would
+      // name a key to repair (#544). Only a range that can take a row out holds such images.
+      lazy val imageColumns: Map[String, Seq[String]] =
+        Try(
+          CdfNetChangeGrouping.imageColumns(
+            spark,
+            (meta.querySql +: meta.properties.get(SparkExpressionPrepass.RestoredInitialLoadProperty).toSeq)
+              .map(sql => StatementSnapshots.frame(spark, sql).queryExecution.analyzed),
+            meta.sourceTables
+          )
+        ).getOrElse(Map.empty)
+      var sharedWindowChanges = Option.empty[(CdfChangeBatch, DataFrame, Long)]
+      def prepareWindowChanges(): Option[Boolean] = {
+        if (
+          clocked || meta.refreshType != RefreshTypeCode.WindowPartition ||
+          meta.refreshPolicy != RefreshPolicy.IncrementalStrict || meta.sourceTables.size != 1 ||
+          cdfChangeBatches.size != 1 || !FeatureGate.windowTupleSliceEnabled(spark) ||
+          !windowPartitionColumns(originalAnalyzed).exists(_.values.toSet.size > 1)
+        ) return None
+        val batch  = cdfChangeBatches.head
+        val source = batch.baseTable
+        if (!batch.hasBaseline || agedFeeds.contains(batch) || !meta.sourceTables.contains(source)) return None
+        val base   = projectionRows.getOrElse(source, StatementSnapshots.table(spark, source))
+        val schema = base.schema
+        val names  = schema.fieldNames.toSeq
+        if (!imageColumns.get(source).exists(_.toSet == names.toSet)) return None
+        // A projected text feed may restore unread columns with NULLs. It can prove the full-source verdict only
+        // when it actually read every source field.
+        if (
+          textCut.exists(cut =>
+            textSchemas(cut.source(batch)).map(f => f.name -> f.dataType).toSet !=
+              schema.map(f => f.name -> f.dataType).toSet
+          )
+        ) return None
+        val raw = preparedChanges(batch)
+          .getOrElse(cdfRows(spark, source, Seq(batch), Some(base), inputCut.get(source)))
+          .filter(col("_change_type").isin("insert", "delete", "update_preimage", "update_postimage"))
+        val net = NetProjection.withoutCancelledImages(raw, names)
+        if (net eq raw) return None
+        val execution = net.queryExecution
+        val present = org.apache.spark.sql.execution.SQLExecution.withNewExecutionId(
+          execution,
+          Some("window_prepared_change_images")
+        ) {
+          val data = execution.toRdd.map(_.copy()).persist(org.apache.spark.storage.StorageLevel.MEMORY_AND_DISK)
+          sharedWindowFeed = Some(data)
+          val size = data.count()
+          if (size != 0L)
+            sharedWindowChanges = Some(
+              (
+                batch,
+                org.apache.spark.sql.openivm.StreamingDatasetAccess.fromInternalRows(spark, data, net.schema),
+                size
+              )
+            )
+          size != 0L
+        }
+        profile.appendStep("change_images_netted", s"source=$source;shared=window_preparation", 0L)
+        // Positive presence only routes to refresh. An empty ordinary string feed cannot prove a byte-exact cut.
+        if (!present && textCut.isEmpty && recordCommittedCut && WindowPartitionKeys.containsText(schema)) None
+        else Some(present)
+      }
       val noWriteOutcome =
         if (checkedUnionAppends.nonEmpty) None // These bounded CDF ranges contain inserts.
         else if (
@@ -11683,15 +11746,17 @@ case class RefreshMaterializedViewCommand(
                       )
                     ).getOrElse(Map.empty[String, Set[String]])
                   else Map.empty[String, Set[String]]
-                cdfSourceBatchesHaveNetChanges(
-                  spark,
-                  netChangeBatches,
-                  inputCut,
-                  observed,
-                  byteExactText = recordCommittedCut || textCut.nonEmpty,
-                  resolved = projectionRows,
-                  aged = agedFeeds
-                )
+                (if (observed.isEmpty) prepareWindowChanges() else None).getOrElse {
+                  cdfSourceBatchesHaveNetChanges(
+                    spark,
+                    netChangeBatches,
+                    inputCut,
+                    observed,
+                    byteExactText = recordCommittedCut || textCut.nonEmpty,
+                    resolved = projectionRows,
+                    aged = agedFeeds
+                  )
+                }
               }
             }
             !hasNetChanges
@@ -14005,17 +14070,6 @@ case class RefreshMaterializedViewCommand(
             inputCut.get(source)
           )
         )
-      // An update of only columns the view and its initial load do not read leaves images that cancel, yet each would
-      // name a key to repair (#544). Only a range that can take a row out holds such images.
-      lazy val imageColumns: Map[String, Seq[String]] =
-        Try(
-          CdfNetChangeGrouping.imageColumns(
-            spark,
-            (meta.querySql +: meta.properties.get(SparkExpressionPrepass.RestoredInitialLoadProperty).toSeq)
-              .map(sql => StatementSnapshots.frame(spark, sql).queryExecution.analyzed),
-            meta.sourceTables
-          )
-        ).getOrElse(Map.empty)
       val nettedImages = scala.collection.mutable.Set.empty[String]
       def netImages(source: String)(rows: DataFrame): DataFrame =
         if (!cdfBatchVerdicts.get(source).exists(v => v == BatchVerdict.InsertOnly || v == BatchVerdict.Noop))
@@ -15199,6 +15253,9 @@ case class RefreshMaterializedViewCommand(
                           )
                             registeredCdfDeltaViews(layout.batch) = coverage
                         case cdf: CdfChangePropagation =>
+                          val shared = sharedWindowChanges.collect {
+                            case (batch, rows, _) if tableBatches == Seq(batch) => rows
+                          }
                           val (_, coverage) = cdf.registerSourceDeltaWithCoverage(
                             spark,
                             qualTable,
@@ -15206,8 +15263,10 @@ case class RefreshMaterializedViewCommand(
                             tableBatches,
                             feedInput(qualTable),
                             inputCut.get(qualTable),
-                            tableBatches.collectFirst { case b: CdfChangeBatch => b }.flatMap(preparedChanges),
-                            registeredNetImages(qualTable)
+                            shared.orElse(
+                              tableBatches.collectFirst { case b: CdfChangeBatch => b }.flatMap(preparedChanges)
+                            ),
+                            if (shared.isDefined) identity[DataFrame] else registeredNetImages(qualTable)
                           )
                           if (partitionedWindow || strictGroup || projectedLayoutAllowed)
                             coverage.foreach(view => registeredCdfDeltaViews(view.batch) = view)
@@ -15376,7 +15435,11 @@ case class RefreshMaterializedViewCommand(
                   )
                 )
                   stageNetImages()
-                val hasRows = profile.timeStep("metadata_pre_sql", "phase=source_delta_presence") { anyDeltaRows }
+                val sharedPresent = sharedWindowChanges.exists { case (batch, _, _) =>
+                  registeredCdfDeltaViews.contains(batch)
+                }
+                val hasRows = sharedPresent ||
+                  profile.timeStep("metadata_pre_sql", "phase=source_delta_presence") { anyDeltaRows }
                 if (hasRows) None else Some("limit1_empty")
             }
             if (skipSignal.isDefined) {
@@ -17798,7 +17861,10 @@ case class RefreshMaterializedViewCommand(
                     mergeTargetId,
                     rewrittenSql,
                     viewDeltaPath,
-                    allowFullSnapshot = !propagation.requiresDmlInterception
+                    allowFullSnapshot = !propagation.requiresDmlInterception,
+                    localTuples = sharedWindowChanges.exists { case (batch, _, size) =>
+                      registeredCdfDeltaViews.contains(batch) && size <= WindowReplaceMaxLiteralKeys
+                    }
                   )
                 else None
               windowSinglePassPlan.foreach {
@@ -18570,7 +18636,10 @@ case class RefreshMaterializedViewCommand(
               // with a change. One replacement of the changed tuples' partitions stands in for them when the view proves it.
               def writeTupleSlice(idx: Int, deletes: Seq[String], detail: String): Boolean =
                 deletes.size > 1 && FeatureGate.windowTupleSliceEnabled(spark) && {
-                  val plan = windowTupleSlice(spark, meta, mergeTargetId, deletes).map {
+                  val localTuples = sharedWindowChanges.exists { case (batch, _, size) =>
+                    registeredCdfDeltaViews.contains(batch) && size <= WindowReplaceMaxLiteralKeys
+                  }
+                  val plan = windowTupleSlice(spark, meta, mergeTargetId, deletes, localTuples).map {
                     case WindowTuplesUnchanged => None
                     case WindowTupleKeys(keys, lists) =>
                       Some(windowTupleMerge(spark, meta, mergeTargetId, keys, lists, viewDeltaPath))
@@ -20124,7 +20193,8 @@ case class RefreshMaterializedViewCommand(
         }
     } finally {
       try {
-        staging.release()
+        try staging.release()
+        finally sharedWindowFeed.foreach(_.unpersist())
         if (!endEmitted) profile.persist()
       } finally profile.timeStep("prepare_query_log") { sqlLog.prepareFinish(queryLogOutcome) }
     }
@@ -20878,7 +20948,8 @@ case class RefreshMaterializedViewCommand(
       targetId: TableIdentifier,
       rewrittenStatements: Seq[String],
       viewDeltaPath: String,
-      allowFullSnapshot: Boolean
+      allowFullSnapshot: Boolean,
+      localTuples: Boolean
   ): Option[WindowSinglePassPlan] = {
     val insertIdx = rewrittenStatements.indexWhere(isWindowNewSnapshotInsertSql(_, targetId))
     if (insertIdx < 0) return None
@@ -20899,7 +20970,7 @@ case class RefreshMaterializedViewCommand(
     // their union covers every row sharing any one value with a change. The changed tuples alone are
     // the partitions it changes, so replace those whenever the view proves it.
     if (deleteSqls.size > 1 && FeatureGate.windowTupleSliceEnabled(spark))
-      windowTupleSlice(spark, meta, targetId, deleteSqls) match {
+      windowTupleSlice(spark, meta, targetId, deleteSqls, localTuples) match {
         case Some(WindowTuplesUnchanged) => return Some(WindowSinglePassNoAffectedPartitions)
         case Some(WindowTupleKeys(keys, lists)) =>
           return Some(windowTupleMerge(spark, meta, targetId, keys, lists, viewDeltaPath))
@@ -20920,7 +20991,8 @@ case class RefreshMaterializedViewCommand(
       spark: SparkSession,
       meta: MvMetadata,
       targetId: TableIdentifier,
-      deleteSqls: Seq[String]
+      deleteSqls: Seq[String],
+      localTuples: Boolean
   ): Option[WindowTupleSlice] = Try {
     import org.apache.spark.sql.catalyst.analysis.UnresolvedAlias
     if (spark.sessionState.conf.caseSensitiveAnalysis) return None
@@ -20971,6 +21043,52 @@ case class RefreshMaterializedViewCommand(
       }
     }
     if (!typed) return None
+    val fields = rows.schema.fields
+    if (localTuples && fields.length <= 16) {
+      val cellBytes = WindowReplaceMaxPredicateBytes / ((WindowReplaceMaxLiteralKeys + 1) * fields.length)
+      val fit = fields
+        .filter(_.dataType == StringType)
+        .map(f => s"COALESCE(LENGTH(CAST(${quoteCol(f.name)} AS BINARY)), 0) <= $cellBytes")
+        .mkString(" AND ")
+      val bounded =
+        if (fit.isEmpty) rows
+        else
+          rows.selectExpr(
+            (fields.map(f => s"CASE WHEN $fit THEN ${quoteCol(f.name)} END AS ${quoteCol(f.name)}").toSeq :+
+              s"NOT ($fit)"): _*
+          )
+      val execution = bounded.limit(WindowReplaceMaxLiteralKeys + 1).queryExecution
+      val sample =
+        org.apache.spark.sql.execution.SQLExecution.withNewExecutionId(execution, Some("window_tuple_keys")) {
+          execution.executedPlan.executeCollect()
+        }
+      if (sample.isEmpty) return Some(WindowTuplesUnchanged)
+      if (
+        sample.length <= WindowReplaceMaxLiteralKeys && (fit.isEmpty || !sample.exists(_.getBoolean(fields.length)))
+      ) {
+        // Delta's deletion-vector padding can match an all-NULL marker; keep its per-column fallback.
+        if (sample.exists(r => fields.indices.forall(r.isNullAt))) return None
+        val project = org.apache.spark.sql.catalyst.expressions.UnsafeProjection.create(rows.schema)
+        val plan = org.apache.spark.sql.catalyst.plans.logical.LocalRelation(
+          rows.queryExecution.analyzed.output,
+          sample.iterator.map(r => project(r).copy()).toVector.distinct
+        )
+        val local = org.apache.spark.sql.openivm.StreamingDatasetAccess.ofRows(spark, plan)
+        val lists = local.columns.zip(deletes).toSeq.flatMap { case (name, d) =>
+          collectWindowReplaceKeySet(local.select(col(quoteCol(name))), d.targetCol).filter(_.predicate.isDefined)
+        }
+        return Some(
+          WindowTupleKeys(
+            local,
+            if (
+              lists.flatMap(_.predicate).map(_.length).sum >
+                WindowReplaceMaxPredicateBytes / 2
+            ) Nil
+            else lists
+          )
+        )
+      }
+    }
     if (rows.head(1).isEmpty) return Some(WindowTuplesUnchanged)
     // With deletion vectors Delta re-tests a MERGE's ON clause on NULL-padded rows, where a marker whose keys are all
     // NULL holds and then reaches no clause. Such a change keeps the per-column scope.
