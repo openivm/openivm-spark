@@ -225,6 +225,7 @@ class SkippingInputResumeSpec extends IvmParitySpecBase("skipping-input-resume")
     feed.append("(3, 30)")
     feed.compactAndVacuum()
     refused(view)
+    intercept[Exception](declare()).getMessage should include("freshSnapshotOnExpiredSkip.enabled=true")
     val id = MvCatalog.lookup(spark, TableIdentifier(view)).get.properties(MvMetadata.TargetDeltaTableIdKey)
     MvCommandHelper.withSessionConf(
       spark,
