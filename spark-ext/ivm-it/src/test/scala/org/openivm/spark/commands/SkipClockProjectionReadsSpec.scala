@@ -2,7 +2,7 @@ package org.openivm.spark.commands
 
 import org.apache.logging.log4j.LogManager
 import org.apache.spark.OpenIvmCostCountBus
-import org.apache.spark.scheduler.{SparkListener, SparkListenerEvent, SparkListenerStageCompleted}
+import org.apache.spark.scheduler.{SparkListener, SparkListenerEvent, SparkListenerStageCompleted, SparkListenerTaskEnd}
 import org.apache.spark.sql.WindowNettedFeedReadsAccess
 import org.apache.spark.sql.execution.{FileSourceScanExec, SparkPlan}
 import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanExec, QueryStageExec}
@@ -68,7 +68,7 @@ class SkipClockProjectionReadsSpec extends IvmParitySpecBase("skip-clock-project
         s"FROM $t WHERE event_date >= date_sub($clock, 90)) r WHERE rn=1"
     Seq(src, ledger).foreach { t =>
       sql(s"CREATE TABLE $t (k INT, id BIGINT, event_date DATE) USING DELTA")
-      sql(s"INSERT INTO $t SELECT 1, id, IF(id < 255, DATE '${start.minusDays(90)}', DATE '$start') FROM range(256)")
+      sql(s"INSERT INTO $t SELECT 1, id, IF(id < 4095, DATE '${start.minusDays(90)}', DATE '$start') FROM range(4096)")
       sql(s"INSERT INTO $t VALUES (2, 10, DATE '$start'), (2, 9, DATE '${start.plusDays(15)}')")
     }
     at(start)(
@@ -77,11 +77,23 @@ class SkipClockProjectionReadsSpec extends IvmParitySpecBase("skip-clock-project
           query(s"$src WITH ('changeFeedMode'='log','skipChangeCommits'='true')", "current_date()")
       ).collect()
     )
-    Seq(src, ledger).foreach(t => sql(s"INSERT INTO $t VALUES (1, 300, DATE '$start')"))
-    val day = start.plusDays(1)
-    val got = reads(src)(at(day)(refreshMv(mv)))
+    Seq(src, ledger).foreach(t => sql(s"INSERT INTO $t VALUES (1, 5000, DATE '$start')"))
+    val day   = start.plusDays(1)
+    val total = new AtomicLong()
+    val sc    = spark.sparkContext
+    val listener = new SparkListener {
+      override def onTaskEnd(event: SparkListenerTaskEnd): Unit =
+        Option(event.taskMetrics).foreach(m => total.addAndGet(m.inputMetrics.recordsRead))
+    }
+    OpenIvmCostCountBus.drain(sc)
+    sc.addSparkListener(listener)
+    try {
+      at(day)(refreshMv(mv))
+      OpenIvmCostCountBus.drain(sc)
+    } finally sc.removeSparkListener(listener)
     assertMvCorrect(mv, query(ledger, s"DATE '$day'"))
-    withClue("rolling rank source rows: ") { got._1 should be <= 4L }
+    LogManager.getLogger(getClass).info(s"SIS_RANK task_input_records=${total.get()}")
+    withClue("rolling rank task input records including the two-key target: ") { total.get() should be < 1024L }
     sql(s"DELETE FROM $src WHERE k=2 AND id=9")
     val later = start.plusDays(92)
     at(later)(refreshMv(mv))
