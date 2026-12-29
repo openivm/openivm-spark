@@ -1435,7 +1435,10 @@ private[commands] object MaintainedReads extends Logging {
         case Key(j)   => column(s"k$j")
         case Value(i) => column(s"v$i")
       }
-      require(read.dataType == out.dataType, s"State column ${read.name} is ${read.dataType}, not ${out.dataType}")
+      require(
+        DataType.equalsIgnoreNullability(read.dataType, out.dataType),
+        s"State column ${read.name} is ${read.dataType}, not ${out.dataType}"
+      )
       Alias(read, out.name)(exprId = out.exprId, qualifier = out.qualifier, explicitMetadata = Some(out.metadata))
     }
     Project(projected, relation)
