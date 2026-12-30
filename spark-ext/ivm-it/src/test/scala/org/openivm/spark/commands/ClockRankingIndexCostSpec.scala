@@ -9,7 +9,7 @@ import java.util.concurrent.atomic.AtomicLong
 import com.fasterxml.jackson.databind.ObjectMapper
 import org.apache.hadoop.fs.Path
 import org.apache.spark.OpenIvmCostCountBus
-import org.apache.spark.scheduler.{SparkListener, SparkListenerEvent, SparkListenerTaskEnd}
+import org.apache.spark.scheduler.{SparkListener, SparkListenerEvent, SparkListenerStageSubmitted, SparkListenerTaskEnd}
 import org.apache.spark.sql.WindowNettedFeedReadsAccess
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.delta.DeltaLog
@@ -23,6 +23,7 @@ import org.openivm.spark.common.rocksdb.OpenIvmRocksDBRegistry
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 import scala.util.Try
+import scala.collection.mutable
 
 class ClockRankingIndexCostSpec extends IvmParitySpecBase("clock-ranking-index-cost") with CdfMode {
   override protected def sparkMaster: String = "local[2]"
@@ -53,11 +54,13 @@ class ClockRankingIndexCostSpec extends IvmParitySpecBase("clock-ranking-index-c
     def columns: Seq[Long] = Seq(rows.get(), files.get(), bytes.get())
   }
 
-  private final class Reads(source: String, target: String) extends SparkListener {
+  private final class Reads(source: String, target: Option[String]) extends SparkListener {
     val sourceScans  = new ScanCounts
     val targetScans  = new ScanCounts
     val taskRows     = new AtomicLong()
     val taskBytes    = new AtomicLong()
+    val stages       = mutable.Map.empty[(Int, Int), (String, Seq[(String, String)])]
+    val stageInputs  = mutable.Map.empty[(Int, Int), (Long, Long)]
     private val seen = Collections.newSetFromMap(new IdentityHashMap[SparkPlan, java.lang.Boolean]())
     private def visit(plan: SparkPlan): Unit = plan match {
       case p: AdaptiveSparkPlanExec => visit(p.executedPlan)
@@ -66,7 +69,7 @@ class ClockRankingIndexCostSpec extends IvmParitySpecBase("clock-ranking-index-c
       case p: InMemoryTableScanExec => visit(p.relation.cacheBuilder.cachedPlan)
       case scan: FileSourceScanExec if seen.add(scan) =>
         val paths = scan.relation.location.rootPaths.map(_.toUri.getPath).filterNot(_.contains("/_delta_log"))
-        if (paths.exists(p => p == target || p.startsWith(target + "/"))) targetScans.add(scan)
+        if (target.exists(root => paths.exists(p => p == root || p.startsWith(root + "/")))) targetScans.add(scan)
         if (paths.exists(_.split("/").contains(source))) sourceScans.add(scan)
       case p =>
         p.children.foreach(visit)
@@ -77,14 +80,26 @@ class ClockRankingIndexCostSpec extends IvmParitySpecBase("clock-ranking-index-c
         WindowNettedFeedReadsAccess.qe(end).flatMap(qe => Try(qe.executedPlan).toOption).foreach(visit)
       case _ => ()
     }
+    override def onStageSubmitted(event: SparkListenerStageSubmitted): Unit = {
+      val info = event.stageInfo
+      stages.update(
+        info.stageId -> info.attemptNumber(),
+        info.name    -> info.rddInfos.map(r => r.name -> r.callSite).toSeq
+      )
+    }
     override def onTaskEnd(event: SparkListenerTaskEnd): Unit =
       Option(event.taskMetrics).foreach { metrics =>
         taskRows.addAndGet(metrics.inputMetrics.recordsRead)
         taskBytes.addAndGet(metrics.inputMetrics.bytesRead)
+        val key           = event.stageId -> event.stageAttemptId
+        val (rows, bytes) = stageInputs.getOrElse(key, 0L -> 0L)
+        stageInputs.update(key, (rows + metrics.inputMetrics.recordsRead) -> (bytes + metrics.inputMetrics.bytesRead))
       }
   }
 
-  it("bounds warm target scans over twelve clock cuts without relying on target maintenance") {
+  it("reduces target SQL scans and total input over twelve clock cuts without target maintenance") {
+    val days = sys.props.get("openivm.test.clockIndex.days").map(_.toInt).getOrElse(12)
+    require(days >= 1 && days <= 12)
     val source = "cric_source"
     val views  = Seq("cric_baseline", "cric_index")
     val query = s"SELECT k,id,event_date FROM (SELECT *, ROW_NUMBER() OVER " +
@@ -102,26 +117,19 @@ class ClockRankingIndexCostSpec extends IvmParitySpecBase("clock-ranking-index-c
         "CASE WHEN id < 120000 THEN DATE '2026-08-16' " +
         "ELSE date_add(DATE '2026-08-17',CAST((id-120000)%91 AS INT)) END AS event_date FROM range(1320000)"
     ).collect()
-    views.foreach { view =>
-      at(0) {
-        sql(
-          s"CREATE MATERIALIZED VIEW $view TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}'='$hash') " +
-            s"REFRESH POLICY INCREMENTAL STRICT AS $query"
-        ).collect()
-      }
-    }
     val report = Paths.get(s"target/clock-ranking-index-cost-${spark.version}.tsv")
+    val trace  = Paths.get(s"target/clock-ranking-index-stages-${spark.version}.jsonl")
     Files.createDirectories(report.getParent)
-    val header = "day\tphase\tview\ttarget_scan_rows\ttarget_scan_files\ttarget_scan_file_bytes\t" +
-      "source_scan_rows\tsource_scan_files\tsource_scan_file_bytes\ttask_input_rows\ttask_input_bytes\t" +
+    val header = "day\tphase\tview\ttarget_sql_scan_rows\ttarget_sql_scan_files\ttarget_sql_scan_file_bytes\t" +
+      "source_sql_scan_rows\tsource_sql_scan_files\tsource_sql_scan_file_bytes\ttask_input_rows\ttask_input_bytes\t" +
       "new_target_rows\tnew_target_files\tnew_target_bytes\tcdf_bytes\tdv_descriptor_bytes\twall_ms\n"
     Files.write(report, header.getBytes(StandardCharsets.UTF_8))
-    def measure(day: Int, phase: String, view: String)(body: => Unit): Long = {
-      val log    = DeltaLog.forTable(spark, mvDataLocation(view))
-      val before = log.update()
-      val old    = before.allFiles.collect().map(_.path).toSet
-      val reads  = new Reads(source, log.dataPath.toUri.getPath.stripSuffix("/"))
-      val sc     = spark.sparkContext
+    Files.write(trace, Array.emptyByteArray)
+    def measure(day: Int, phase: String, view: String, creating: Boolean = false)(body: => Unit): (Long, Long) = {
+      val previous = if (creating) None else Some(DeltaLog.forTable(spark, mvDataLocation(view)).update())
+      val old      = previous.toSeq.flatMap(_.allFiles.collect().map(_.path)).toSet
+      val reads    = new Reads(source, previous.map(_.deltaLog.dataPath.toUri.getPath.stripSuffix("/")))
+      val sc       = spark.sparkContext
       OpenIvmCostCountBus.drain(sc)
       sc.addSparkListener(reads)
       val start = System.nanoTime()
@@ -130,10 +138,32 @@ class ClockRankingIndexCostSpec extends IvmParitySpecBase("clock-ranking-index-c
         OpenIvmCostCountBus.drain(sc)
       } finally sc.removeSparkListener(reads)
       val wall  = (System.nanoTime() - start) / 1000000L
+      val log   = DeltaLog.forTable(spark, mvDataLocation(view))
       val after = log.update()
       val added = after.allFiles.collect().filterNot(f => old(f.path))
       val json  = new ObjectMapper()
-      val actions = (before.version + 1L to after.version).flatMap { version =>
+      val stageLines = reads.stageInputs.toSeq.sortBy(_._1).map { case ((id, attempt), (rows, bytes)) =>
+        val (name, rdds) = reads.stages(id -> attempt)
+        val node = json
+          .createObjectNode()
+          .put("day", day)
+          .put("phase", phase)
+          .put("view", view)
+          .put("stage", id)
+          .put("attempt", attempt)
+          .put("name", name)
+          .put("rows", rows)
+          .put("bytes", bytes)
+        val lineage = node.putArray("rdds")
+        rdds.foreach { case (rdd, site) => lineage.addObject().put("name", rdd).put("callSite", site) }
+        node.toString
+      }
+      Files.write(
+        trace,
+        (stageLines.mkString("\n") + "\n").getBytes(StandardCharsets.UTF_8),
+        java.nio.file.StandardOpenOption.APPEND
+      )
+      val actions = (previous.fold(0L)(_.version + 1L) to after.version).flatMap { version =>
         log.store
           .read(new Path(log.logPath, f"$version%020d.json"), spark.sessionState.newHadoopConf())
           .map(line => json.readTree(line))
@@ -157,7 +187,17 @@ class ClockRankingIndexCostSpec extends IvmParitySpecBase("clock-ranking-index-c
         (columns.mkString("\t") + "\n").getBytes(StandardCharsets.UTF_8),
         java.nio.file.StandardOpenOption.APPEND
       )
-      reads.targetScans.rows.get()
+      reads.targetScans.rows.get() -> reads.taskRows.get()
+    }
+    views.foreach { view =>
+      measure(0, "create", view, creating = true) {
+        at(0) {
+          sql(
+            s"CREATE MATERIALIZED VIEW $view TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}'='$hash') " +
+              s"REFRESH POLICY INCREMENTAL STRICT AS $query"
+          ).collect()
+        }
+      }
     }
     val indexed = views.last
     measure(0, "seed", indexed) {
@@ -172,7 +212,7 @@ class ClockRankingIndexCostSpec extends IvmParitySpecBase("clock-ranking-index-c
         Some("event_date")
       ) shouldBe true
     }
-    def refresh(day: Int, phase: String): Seq[Long] = views.zipWithIndex.map { case (view, index) =>
+    def refresh(day: Int, phase: String): Seq[(Long, Long)] = views.zipWithIndex.map { case (view, index) =>
       val read = measure(day, phase, view) {
         MvCommandHelper.withSessionConf(spark, Map(FeatureGate.AppendStateEnabledKey -> (index == 1).toString)) {
           at(day) { sql(s"REFRESH MATERIALIZED VIEW $view EXPECT QUERY HASH '$hash' IF EXISTS").collect() }
@@ -181,13 +221,14 @@ class ClockRankingIndexCostSpec extends IvmParitySpecBase("clock-ranking-index-c
       assertMvCorrect(view, oracle(day))
       read
     }
-    (0 to 12).foreach { day =>
+    (0 to days).foreach { day =>
       if (day > 0) {
         if (day == 6) OpenIvmRocksDBRegistry.closeAll()
         val rows = refresh(day, "clock")
         withClue(s"day=$day baseline=${rows.head} indexed=${rows.last}; report=$report: ") {
-          rows.head should be > 0L
-          rows.last should be < rows.head / 4L
+          rows.head._1 should be > 0L
+          rows.last._1 should be < rows.head._1 / 4L
+          rows.last._2 should be < rows.head._2 / 2L
         }
       }
       sql(
@@ -197,8 +238,9 @@ class ClockRankingIndexCostSpec extends IvmParitySpecBase("clock-ranking-index-c
       ).collect()
       val rows = refresh(day, "append")
       withClue(s"day=$day append baseline=${rows.head} indexed=${rows.last}; report=$report: ") {
-        rows.head should be > 0L
-        rows.last should be < rows.head / 4L
+        rows.head._1 should be > 0L
+        rows.last._1 should be < rows.head._1 / 4L
+        rows.last._2 should be < rows.head._2 / 2L
       }
     }
   }
