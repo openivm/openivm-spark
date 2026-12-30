@@ -1981,6 +1981,29 @@ class MaterializedViewCommandsSpec extends AnyFunSpec with Matchers with BeforeA
       payloads should have size 1
       payloads.head.path("request_id").asText() shouldBe "req-create-lookup-fail"
       payloads.head.path("outcome").asText() shouldBe "create_failed"
+      OpenIvmExecutionSpan.hasCurrentSpan shouldBe false
+    }
+
+    Seq("refresh", "drop").foreach { operation =>
+      it(s"finishes $operation telemetry when the initial catalog lookup fails") {
+        val name = s"mv_t1a_${operation}_lookup_fail"
+        val payloads = withLogCapture { appender =>
+          withSparkLocalProperties("openivm.request_id" -> s"req-$operation-lookup-fail") {
+            val error = intercept[IllegalArgumentException] {
+              withSparkConfs(FeatureGate.CatalogBackendKey -> "invalid") {
+                if (operation == "refresh") RefreshMaterializedViewCommand(TableIdentifier(name)).run(spark)
+                else DropMaterializedViewCommand(TableIdentifier(name), ifExists = false).run(spark)
+              }
+            }
+            error.getMessage should include(FeatureGate.CatalogBackendKey)
+          }
+          executionSpanPayloads(appender.messages, name)
+        }
+        payloads should have size 1
+        payloads.head.path("request_id").asText() shouldBe s"req-$operation-lookup-fail"
+        payloads.head.path("outcome").asText() shouldBe s"${operation}_failed"
+        OpenIvmExecutionSpan.hasCurrentSpan shouldBe false
+      }
     }
 
     it("records non-zero CTAS timing when the initial save fails before returning") {
