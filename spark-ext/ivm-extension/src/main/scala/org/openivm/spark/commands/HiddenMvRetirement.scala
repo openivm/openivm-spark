@@ -69,7 +69,9 @@ private[commands] object HiddenMvRetirement {
     )
     val fields = (0 until 8).map(i => node.get(i).asText()).toVector
     require(
-      fields(0) == "retired-v1" && fields(1) == pair.token && fields(2).nonEmpty && fields(3).nonEmpty &&
+      fields(1) == pair.token && fields(4).nonEmpty &&
+        (if (fields(0) == "reserved-v1") fields(2).isEmpty && fields(3).isEmpty && fields(5).isEmpty
+         else fields(0) == "retired-v1" && fields(2).nonEmpty && fields(3).nonEmpty && fields(5).nonEmpty) &&
         fields(6) == pair.parent.tableId && fields(7) == pair.child.tableId,
       "Hidden pair retirement changed its reserved identities"
     )
@@ -162,13 +164,52 @@ private[commands] object HiddenMvRetirement {
     ReservedCreate.recoverPair(spark, pair.token, pair.binding, pair.parent.path, pair.child.path)
     val fields = read(spark, pair).getOrElse(throw new IllegalStateException("Hidden pair has no retirement journal"))
     val owner  = spark.sessionState.sqlParser.parseTableIdentifier(fields(4))
-    val child  = spark.sessionState.sqlParser.parseTableIdentifier(fields(5))
+    val registrationsGone =
+      if (fields(0) == "reserved-v1")
+        MvCatalog.lookupStored(spark, owner).isEmpty && HiddenMvNames.read(spark, pair).isEmpty
+      else {
+        val child = spark.sessionState.sqlParser.parseTableIdentifier(fields(5))
+        MvCatalog.lookupStored(spark, owner).forall(m => MvCatalog.mvIdentity(m) != fields(2)) &&
+        MvCatalog.lookupStored(spark, child).forall(m => MvCatalog.mvIdentity(m) != fields(3))
+      }
     require(
-      MvCatalog.lookupStored(spark, owner).forall(m => MvCatalog.mvIdentity(m) != fields(2)) &&
-        MvCatalog.lookupStored(spark, child).forall(m => MvCatalog.mvIdentity(m) != fields(3)) &&
-        absent(spark, pair.parent.path) && absent(spark, pair.child.path),
+      registrationsGone && absent(spark, pair.parent.path) && absent(spark, pair.child.path),
       "Hidden pair retirement is incomplete"
     )
+  }
+
+  private def requireUnexecuted(spark: SparkSession, pair: ReservedCreate.Pair, name: TableIdentifier): Unit = {
+    require(
+      HiddenMvNames.read(spark, pair).isEmpty &&
+        MvCatalog.lookupStored(spark, name).isEmpty &&
+        !MvCatalog.relationExists(spark, MvCommandHelper.sqlIdent(name)) &&
+        !MvCatalog.relationExists(spark, MvCommandHelper.sqlIdent(MvCommandHelper.dataTableId(name))) &&
+        Seq(pair.parent, pair.child).forall(member => ReservedCreate.emptyTarget(spark, new Path(member.path))),
+      "Hidden pair has started member execution; retry its original declaration before DROP"
+    )
+  }
+
+  private def removeEmptyMember(spark: SparkSession, member: ReservedCreate.Member): Unit = {
+    val root = new Path(member.path)
+    val fs   = root.getFileSystem(spark.sessionState.newHadoopConf())
+    Seq(
+      new Path(root, "_delta_log/_commits"),
+      new Path(root, "_delta_log/_staged_commits"),
+      new Path(root, "_delta_log"),
+      root
+    )
+      .foreach { entry =>
+        if (fs.exists(entry)) {
+          val status = fs.getFileLinkStatus(entry)
+          require(
+            status.isDirectory && !status.isSymlink && fs.listStatus(entry).isEmpty,
+            "Reserved member is not empty"
+          )
+          if (!fs.delete(entry, false))
+            throw new java.io.IOException(s"Cannot retire empty reserved directory $entry")
+        }
+      }
+    DeltaLog.invalidateCache(spark, root)
   }
 
   def releaseRetiredDiscovery(spark: SparkSession, name: TableIdentifier): Boolean = {
@@ -183,15 +224,42 @@ private[commands] object HiddenMvRetirement {
       )
       RefreshMutex.withLock("hidden-pair:" + reserved.token) {
         val fields = read(spark, reserved).getOrElse {
-          throw new IllegalStateException("Hidden pair CREATE has not been retired; retry its original declaration")
+          requireUnexecuted(spark, reserved, name)
+          val marker = path(spark, reserved)
+          val value = Vector(
+            "reserved-v1",
+            reserved.token,
+            "",
+            "",
+            name.quotedString,
+            "",
+            reserved.parent.tableId,
+            reserved.child.tableId
+          )
+          StreamingTableMetadata.writeNewAtomically(
+            marker.getFileSystem(spark.sessionState.newHadoopConf()),
+            marker,
+            json.writeValueAsBytes(value.toArray)
+          )
+          require(read(spark, reserved).contains(value), "Empty pair retirement changed generation")
+          value
         }
         val owner = spark.sessionState.sqlParser.parseTableIdentifier(fields(4))
         require(
           MvCatalog.qualifiedName(spark, owner) == MvCatalog.qualifiedName(spark, name),
           "Hidden pair discovery belongs to a different owner"
         )
+        if (fields(0) == "reserved-v1") {
+          requireUnexecuted(spark, reserved, name)
+          step("journal")
+          removeEmptyMember(spark, reserved.child)
+          step("child")
+          removeEmptyMember(spark, reserved.parent)
+          step("parent")
+        }
         requireRetired(spark, reserved)
         ReservedCreate.releaseManagedDiscovery(spark, reserved, name.database)
+        step("discovery")
         true
       }
     }
