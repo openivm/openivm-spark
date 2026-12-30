@@ -12,7 +12,7 @@ import org.apache.spark.internal.Logging
 import org.apache.spark.sql.{AnalysisException, Row, SparkSession}
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.catalog.{CatalogTable, CatalogTableType}
-import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
+import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, View}
 import org.apache.spark.sql.delta.{DeltaLog, Snapshot}
 import org.openivm.spark.common.{
   BatchVerdict,
@@ -70,6 +70,8 @@ private[spark] object MaterializedViewReplacement extends Logging {
   import MvCommandHelper._
 
   val RestatementSettingsKey = "_ivm_restatement_settings"
+
+  final case class Restatement(meta: MvMetadata, consumedCut: Boolean)
   val JournalKey: String     = "_ivm_replace_journal_v1"
 
   /** Data of generations that replacements of the view retired and that is not deleted yet, as each path's Delta
@@ -238,7 +240,7 @@ private[spark] object MaterializedViewReplacement extends Logging {
     * names, and keeps its policy and the views that read it. A view no refresh can rebuild in place is refused before
     * anything changes, naming the DROP after which the next CREATE creates it.
     */
-  def declare(spark: SparkSession, cmd: CreateMaterializedViewCommand, approval: Option[String]): Option[MvMetadata] = {
+  def declare(spark: SparkSession, cmd: CreateMaterializedViewCommand, approval: Option[String]): Option[Restatement] = {
     // An older engine stored a key without checking it, so restating that key checks it too.
     def stated(meta: MvMetadata): Boolean = {
       val key = cmd.properties.get(MvColumnContract.UniqueKeyProperty)
@@ -246,16 +248,31 @@ private[spark] object MaterializedViewReplacement extends Logging {
       key.nonEmpty && !meta.properties.contains(MvColumnContract.VerifiedUniqueKey)
     }
     Try(MvCatalog.lookupReadOnly(spark, cmd.name)).toOption.flatten.flatMap { meta =>
-      lazy val unchanged = cmd.refreshPolicy == meta.refreshPolicy && cmd.sourceOptions.isEmpty &&
-        !meta.properties.contains(DeltaSourcePolicy.Property) &&
-        meta.properties.get(RestatementSettingsKey).exists(FullSourceSnapshot.settingsCandidates(spark).contains) &&
-        sameDefinition(spark, cmd, meta, declaring = true, recomputable = true)
+      lazy val settingsMatch =
+        meta.properties.get(RestatementSettingsKey).exists(FullSourceSnapshot.settingsCandidates(spark).contains)
+      val guarded = cmd.properties.get(MaterializedViewLifecycle.QueryHashKey).exists(_.nonEmpty) &&
+        !FeatureGate.stateSyncAsyncEnabled(spark) && ChangeFeedMode.fromSession(spark) == ChangeFeedMode.Cdf &&
+        approval.isEmpty && !DeltaInputPlan.required(spark)
+      if (
+        guarded && !stated(meta) && cmd.sourceOptions.isEmpty && cmd.refreshPolicy == meta.refreshPolicy &&
+        !meta.properties.contains(JournalKey) && !meta.properties.contains(DeltaSourcePolicy.Property) &&
+        meta.timeTravelPins.isEmpty && settingsMatch && Try(
+          sameStatement(spark, cmd, meta, declaring = true) &&
+            atConsumedCut(spark, cmd, meta) &&
+            RecordedProjection.rederived(spark, cmd.name, meta, RecordedProjection.journaled(spark, meta)).isEmpty
+        ).getOrElse(false)
+      )
+        Some(Restatement(meta, consumedCut = true))
+      else {
+        lazy val unchanged = cmd.refreshPolicy == meta.refreshPolicy && cmd.sourceOptions.isEmpty &&
+          !meta.properties.contains(DeltaSourcePolicy.Property) && settingsMatch &&
+          sameDefinition(spark, cmd, meta, declaring = true, recomputable = true)
       // sameDefinition checked the live source types of this exact SQL. A different stored body (including an
       // output-name rewrite), a changed definition, and every under-lock recheck still run the retyping probe.
       if (
         !stated(meta) && reconciliation(spark, cmd, meta, cmd.originalQueryText == meta.querySql && unchanged).isEmpty
       )
-        Some(meta).filter(_ => unchanged)
+        Some(Restatement(meta, consumedCut = false)).filter(_ => unchanged)
       else {
         val upstream = Try(resolveUpstreamMvDependencyLockKeys(spark, cmd.name)._1)
         val viewKeys = mvLockKeys(spark, cmd.name, Some(meta))
@@ -320,7 +337,50 @@ private[spark] object MaterializedViewReplacement extends Logging {
               }
           }
         }
-        if (changed) declare(spark, cmd, approval) else None
+          if (changed) declare(spark, cmd, approval) else None
+        }
+      }
+    }
+  }
+
+  private def atConsumedCut(spark: SparkSession, cmd: CreateMaterializedViewCommand, meta: MvMetadata): Boolean = {
+    val recorded = meta.properties.get(CdfCreateSnapshots.Property).toSeq.flatMap(CdfCreateSnapshots.decode)
+    if (
+      recorded.isEmpty || recorded.exists(!_.tracked) || recorded.map(_.name).sorted != meta.sourceTables.sorted ||
+      StreamingDependencyWitness.storedSources(meta).exists(_.nonEmpty) ||
+      !readMvDependencyMap(meta.properties).exists(_.isEmpty) ||
+      meta.properties.contains(MvMetadata.SourceVersionAdvancePreMvVersionKey)
+    ) return false
+    val target = StatementSnapshots.latest(DeltaLog.forTable(spark, new Path(meta.location)))
+    if (
+      target.version != meta.lastVersion ||
+      !meta.properties.get(MvMetadata.TargetDeltaTableIdKey).contains(target.metadata.id)
+    ) return false
+    def visible(name: String) = !name.startsWith("openivm_")
+    val publicSchema =
+      if (meta.usesBackingDataTable) StatementSnapshots.table(spark, sqlIdent(cmd.name)).schema else target.schema
+    val expected = publicSchema.fields.toSeq.filter(f => visible(f.name)).map(f => f.name -> f.dataType)
+    val plan     = StatementSnapshots.analyzed(spark, cmd.originalQueryText)
+    val output   = plan.output.map(a => a.name -> a.dataType)
+    if (output != expected || plan.collectWithSubqueries { case v: View => v }.nonEmpty) return false
+    val (names, schemas, _, _) = collectSourceSchemas(plan)
+    if (
+      names.sorted != meta.sourceTables.sorted || !SourceReadColumns.recorded(meta).exists { columns =>
+        MvCatalog.schemaFingerprint(schemas, Map.empty, columns.read) == meta.sourceSchemaFingerprint
+      }
+    ) return false
+    val inputs = DeltaInputs.occurrences(plan)
+    inputs.map(_._1).distinct.sorted == names.sorted && inputs.forall { case (name, scan) =>
+      (recorded.find(_.name == name), relationDeltaLogs(scan)) match {
+        case (Some(entry), Seq(Some(log))) =>
+          val snapshot = StatementSnapshots.latest(log)
+          normalizeDeltaPath(log.dataPath) == normalizeDeltaPath(new Path(entry.dataPath)) &&
+          snapshot.metadata.id == entry.tableId && !snapshot.metadata.configuration.contains(
+            CreateRecoveryWatermarksMarker
+          ) &&
+          snapshot.metadata.configuration.get("delta.enableChangeDataFeed").exists(_.equalsIgnoreCase("true")) &&
+          meta.changeWatermarks.get(name).contains(ChangeWatermark.DeltaVersion(snapshot.version))
+        case _ => false
       }
     }
   }

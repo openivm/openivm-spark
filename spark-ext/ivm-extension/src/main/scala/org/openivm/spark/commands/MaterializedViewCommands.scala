@@ -5288,7 +5288,11 @@ case class CreateMaterializedViewCommand(
     * on it: the same registration, with no interrupted replacement to recover, no Delta input policy and no scope
     * approval to validate. A registration whose relations are gone refuses as the guard refuses it.
     */
-  private def restatedView(spark: SparkSession, profile: RefreshProfile, restated: MvMetadata): Option[MvMetadata] =
+  private def restatedView(
+      spark: SparkSession,
+      profile: RefreshProfile,
+      restated: MaterializedViewReplacement.Restatement
+  ): Option[MvMetadata] =
     if (
       !ifNotExists || orReplace || replacing.nonEmpty || sourceOptions.nonEmpty || DeltaInputPlan.required(spark) ||
       (FeatureGate.extendedStatsDisabledOnExistingViews(spark) && FeatureGate.extendedStatsStampable(spark)) ||
@@ -5296,14 +5300,33 @@ case class CreateMaterializedViewCommand(
     ) None
     else
       profile.timeObservedStep("create_guard_restated") {
-        ensureSystemTables(spark, ChangePropagationFactory.forSession(spark).requiresDmlInterception)
-        MvCatalog
-          .lookupForRelation(spark, name)
-          .filter { live =>
-            live == restated && !live.properties.contains(MaterializedViewReplacement.JournalKey) &&
-            !live.properties.contains(DeltaSourcePolicy.Property)
+        val hash = properties.get(MaterializedViewLifecycle.QueryHashKey)
+        if (hash.nonEmpty && !FeatureGate.stateSyncAsyncEnabled(spark)) {
+          Try {
+            ShowRefreshEligibilityCommand(name, hash.get).evaluate[Option[MvMetadata]](spark, Some(restated.meta))(
+              (_, _) => None,
+              (live, _, _) =>
+                Some(live).filter(m =>
+                  m == restated.meta &&
+                    !m.properties.contains(MaterializedViewReplacement.JournalKey) && !m.properties.contains(
+                      DeltaSourcePolicy.Property
+                    )
+                )
+            )
+          }.toOption.flatten.map { meta =>
+            if (restated.consumedCut) profile.appendStep("create_guard_eligible_cut", "", 0L)
+            meta
           }
-          .map(MaterializedViewLifecycle.requireAttached(spark, name, _))
+        } else {
+          ensureSystemTables(spark, ChangePropagationFactory.forSession(spark).requiresDmlInterception)
+          MvCatalog
+            .lookupForRelation(spark, name)
+            .filter { live =>
+              live == restated.meta && !live.properties.contains(MaterializedViewReplacement.JournalKey) &&
+              !live.properties.contains(DeltaSourcePolicy.Property)
+            }
+            .map(MaterializedViewLifecycle.requireAttached(spark, name, _))
+        }
       }
 
   private def ensureSystemTables(spark: SparkSession, interception: Boolean): Unit = {
@@ -7951,13 +7974,21 @@ case class ShowRefreshEligibilityCommand(name: TableIdentifier, expectedQueryHas
   override def run(spark: SparkSession): Seq[Row] = LakehouseRoots.command(spark, dryRun = true)(probe(spark))
 
   private def probe(spark: SparkSession): Seq[Row] = {
-    import MvCommandHelper._
     LakehouseRoots.bind(spark, name, "Materialized view")
-    val target = sqlIdent(name)
-    def decline(reason: String, policy: String): Seq[Row] =
-      Seq(Row("lifecycle_required", expectedQueryHash, target, null, reason, policy))
+    val target = MvCommandHelper.sqlIdent(name)
+    evaluate(spark, MvCatalog.lookupReadOnly(spark, name))(
+      (reason, policy) => Seq(Row("lifecycle_required", expectedQueryHash, target, null, reason, policy)),
+      (_, id, policy) => Seq(Row("eligible", expectedQueryHash, target, id, null, policy))
+    )
+  }
 
-    val lockKeys = mvLockKeys(spark, name, MvCatalog.lookupReadOnly(spark, name))
+  private[commands] def evaluate[A](spark: SparkSession, observed: Option[MvMetadata])(
+      decline: (String, String) => A,
+      eligible: (MvMetadata, String, String) => A
+  ): A = {
+    import MvCommandHelper._
+    val target   = sqlIdent(name)
+    val lockKeys = mvLockKeys(spark, name, observed)
     RefreshMutex.withLocks(lockKeys, Seq.empty) {
       MvCatalog.lookupReadOnly(spark, name) match {
         case None =>
@@ -8018,7 +8049,7 @@ case class ShowRefreshEligibilityCommand(name: TableIdentifier, expectedQueryHas
             }
           ) decline(RecordedProjection.Reason, policy)
           else if (FeatureGate.stateSyncAsyncEnabled(spark)) decline("async_unsupported", policy)
-          else Seq(Row("eligible", expectedQueryHash, target, tableId, null, policy))
+          else eligible(meta, tableId, policy)
       }
     }
   }
