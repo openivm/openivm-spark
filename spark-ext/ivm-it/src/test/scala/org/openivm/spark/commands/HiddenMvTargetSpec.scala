@@ -27,9 +27,23 @@ class HiddenMvTargetSpec extends IvmParitySpecBase("hidden-mv-target") with CdfM
       new File(warehouseDir, "cut-parent").toURI.toString,
       new File(warehouseDir, "cut-child").toURI.toString
     )
-    val target = HiddenMvTarget.Target(parent, child, pair)
+    val target    = HiddenMvTarget.Target(parent, child, pair)
+    val clock     = 1700000000000000L
+    val operation = org.openivm.spark.common.RewriteLineage.sha256Utf8(pair.binding)
+    val input = ReservedCreate.PairInput(
+      operation,
+      -1L,
+      -1L,
+      initial.properties(CdfCreateSnapshots.Property),
+      initial.sources.map(s => s.name -> s.schema.json).toMap,
+      clock
+    )
+    ReservedCreate.recordInput(spark, pair, input)
+    assert(ReservedCreate.recoverInput(spark.newSession(), pair, operation).contains(input))
+    intercept[IllegalArgumentException](ReservedCreate.recordInput(spark, pair, input.copy(clockMicros = clock + 1L)))
+    val initialTarget = target.copy(inputOperation = Some(operation))
     sql("INSERT INTO hmt_cut_source VALUES (2, 40)")
-    HiddenMvTarget(spark, target.copy(inputCut = Some(initial))) {
+    HiddenMvTarget(spark, initialTarget) {
       CreateMaterializedViewCommand(
         child,
         spark.sessionState.sqlParser.parseQuery(query),
@@ -57,8 +71,7 @@ class HiddenMvTargetSpec extends IvmParitySpecBase("hidden-mv-target") with CdfM
         "WHERE total > dayofmonth(current_date())"
     val parentPlan = spark.sql(parentSql).queryExecution.analyzed
     val split      = ClockFreeCore.split(spark, parentSql, parentPlan).get
-    val clock      = 1700000000000000L
-    val token = HiddenMvTarget(spark, target.copy(inputCut = Some(initial))) {
+    val token = HiddenMvTarget(spark, initialTarget) {
       val receipt = HiddenMvTarget.consumption(spark, child, clock)
       val rows    = HiddenMvTarget.parentRows(spark, child, split, receipt)
       ReservedCreate.write(
@@ -79,16 +92,42 @@ class HiddenMvTargetSpec extends IvmParitySpecBase("hidden-mv-target") with CdfM
     val written = DeltaLog.forTable(spark, new Path(pair.parent.path)).update()
     assert(written.metadata.configuration(ReservedCreate.ConsumedKey) == token)
     val receipt = ReservedCreate.recoverConsumption(spark.newSession(), pair, token)
-    assert(receipt.sourceCut == initial.properties(CdfCreateSnapshots.Property))
-    assert(receipt.clockMicros == clock)
+    assert(ReservedCreate.recoverInput(spark.newSession(), pair, receipt.input).contains(input))
     val expectedParent = initial.initialRows(spark, ClockWindow.freeze(spark, parentPlan, clock).get)
     val parentRows     = spark.read.format("delta").load(pair.parent.path)
     assert(parentRows.exceptAll(expectedParent).count() == 0L)
     assert(expectedParent.exceptAll(parentRows).count() == 0L)
     val next = capture()
+    val nextInput = input.copy(
+      operation = org.openivm.spark.common.RewriteLineage.sha256Utf8("next:" + operation),
+      parentVersion = written.version,
+      childVersion = MvCatalog.lookupStored(spark, child).get.lastVersion,
+      sourceCut = next.properties(CdfCreateSnapshots.Property),
+      clockMicros = clock + 86400000000L
+    )
+    ReservedCreate.recordInput(spark, pair, nextInput)
+    val nextTarget = target.copy(inputOperation = Some(nextInput.operation))
     sql("UPDATE hmt_cut_source SET amount = 100 WHERE id = 2")
-    HiddenMvTarget(spark, target.copy(inputCut = Some(next)))(RefreshMaterializedViewCommand(child).run(spark))
+    HiddenMvTarget(spark, nextTarget)(RefreshMaterializedViewCommand(child).run(spark))
     exact(next)
+    val nextToken = HiddenMvTarget(spark, nextTarget) {
+      val receipt = HiddenMvTarget.consumption(spark, child, nextInput.clockMicros)
+      val rows    = HiddenMvTarget.parentRows(spark, child, split, receipt)
+      val version = ReservedCreate.refreshParent(spark, pair, receipt, rows)
+      assert(ReservedCreate.refreshParent(spark, pair, receipt, rows) == version)
+      receipt
+    }
+    val refreshedParent = spark.read.format("delta").load(pair.parent.path)
+    val expectedNext    = next.initialRows(spark, ClockWindow.freeze(spark, parentPlan, nextInput.clockMicros).get)
+    assert(refreshedParent.exceptAll(expectedNext).count() == 0L)
+    assert(expectedNext.exceptAll(refreshedParent).count() == 0L)
+    assert(
+      DeltaLog
+        .forTable(spark, new Path(pair.parent.path))
+        .update()
+        .metadata
+        .configuration(ReservedCreate.ConsumedKey) == nextToken
+    )
     val last = capture()
     HiddenMvTarget(spark, target)(RefreshMaterializedViewCommand(child).run(spark))
     exact(last)

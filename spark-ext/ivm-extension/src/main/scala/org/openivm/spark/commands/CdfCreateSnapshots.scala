@@ -584,6 +584,25 @@ private[spark] object CdfCreateSnapshots {
       )
     }
 
+  /** Rebuilds a journaled logical cut without substituting the current catalog's schemas or versions. */
+  private[commands] def fromJournal(encoded: String, schemas: Map[String, String]): Captured = {
+    val recorded = decode(encoded)
+    require(
+      recorded.nonEmpty && recorded.map(_.name).distinct.size == recorded.size &&
+        recorded.map(_.name).toSet == schemas.keySet &&
+        recorded.forall(s => s.name.nonEmpty && s.dataPath.nonEmpty && s.tableId.nonEmpty && s.version >= 0L),
+      "Invalid journaled source vector"
+    )
+    val sources = recorded.map { source =>
+      val schema = DataType.fromJson(schemas(source.name)) match {
+        case struct: StructType => struct
+        case _                  => throw new IllegalArgumentException("Journaled source schema is not a struct")
+      }
+      Source(source.name, source.dataPath, source.tableId, source.version, schema, source.tracked)
+    }
+    new Captured(sources, Map.empty)
+  }
+
   /** Fails with [[CreateLoadInputs.Reason]] unless each source of the recovered CREATE vector in `properties` still
     * resolves to the Delta table and version it recorded; `remedy` tells the caller's user how to proceed.
     */

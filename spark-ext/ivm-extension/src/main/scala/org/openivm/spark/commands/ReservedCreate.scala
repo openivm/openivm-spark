@@ -21,7 +21,7 @@ import org.apache.spark.sql.delta.commands.WriteIntoDelta
 import org.apache.spark.sql.delta.skipping.clustering.ClusteredTableUtils
 import org.apache.spark.sql.delta.skipping.clustering.temp.ClusterBySpec
 import org.apache.spark.sql.types.StructType
-import org.openivm.spark.common.{FeatureGate, LakehouseRoots, RewriteLineage}
+import org.openivm.spark.common.{DeltaCommitClassifier, FeatureGate, LakehouseRoots, RewriteLineage}
 import org.openivm.spark.common.rocksdb.OpenIvmStateSync
 import org.openivm.spark.streaming.{StreamingDependencyWitness, StreamingTableMetadata}
 
@@ -37,35 +37,126 @@ private[commands] object ReservedCreate {
 
   final case class Member(path: String, tableId: String, writeToken: String)
   final case class Pair(token: String, binding: String, parent: Member, child: Member)
+  final case class PairInput(
+      operation: String,
+      parentVersion: Long,
+      childVersion: Long,
+      sourceCut: String,
+      schemas: Map[String, String],
+      clockMicros: Long
+  )
+
+  private def inputPath(spark: SparkSession, pair: Pair, operation: String): Path = {
+    require(operation.matches("[0-9a-f]{64}"), "Invalid pair operation")
+    val root = pairPath(spark, pair.token)
+    require(matches(spark, root, pairBytes(spark, pair)), "Missing CREATE pair reservation")
+    new Path(root.getParent, s"${pair.token}.inputs/$operation")
+  }
+
+  private def inputBytes(pair: Pair, input: PairInput): Array[Byte] = {
+    require(input.parentVersion >= -1L && input.childVersion >= -1L, "Invalid pair input baseline")
+    val bytes = json.writeValueAsBytes(
+      Array(
+        Array(
+          "input-v1",
+          pair.token,
+          input.operation,
+          input.parentVersion.toString,
+          input.childVersion.toString,
+          input.clockMicros.toString,
+          input.sourceCut
+        ),
+        input.schemas.toArray.sortBy(_._1).flatMap { case (name, schema) => Array(name, schema) }
+      )
+    )
+    require(bytes.length <= 262144, "Oversized pair input journal")
+    CdfCreateSnapshots.fromJournal(input.sourceCut, input.schemas)
+    bytes
+  }
+
+  /** The operation key is the parent's prior state binding, so a retry discovers its cut before reading inputs. */
+  def recordInput(spark: SparkSession, pair: Pair, input: PairInput): Unit = {
+    val path  = inputPath(spark, pair, input.operation)
+    val bytes = inputBytes(pair, input)
+    val fs    = path.getFileSystem(spark.sessionState.newHadoopConf())
+    if (!fs.exists(path)) {
+      Seq(pair.parent -> input.parentVersion, pair.child -> input.childVersion).foreach { case (member, version) =>
+        val snapshot = DeltaLog.forTable(spark, new Path(member.path)).update()
+        require(
+          snapshot.version == version && (version == -1L ||
+            (snapshot.metadata.id == member.tableId && snapshot.metadata.configuration
+              .get(PairKey)
+              .contains(pair.token))),
+          "Pair changed before its input cut was journaled"
+        )
+      }
+      StreamingTableMetadata.writeNewAtomically(fs, path, bytes)
+    }
+    require(matches(spark, path, bytes), "Pair operation already reserved a different input cut")
+  }
+
+  def recoverInput(spark: SparkSession, pair: Pair, operation: String): Option[PairInput] = {
+    val path = inputPath(spark, pair, operation)
+    val fs   = path.getFileSystem(spark.sessionState.newHadoopConf())
+    if (!fs.exists(path)) return None
+    require(fs.getFileStatus(path).getLen <= 262144, "Oversized pair input journal")
+    val in = json.getFactory.createParser(fs.open(path): java.io.InputStream)
+    val node =
+      try {
+        val value = json.readTree[JsonNode](in)
+        require(in.nextToken() == null, "Trailing pair input journal content")
+        value
+      } finally in.close()
+    require(
+      node != null && node.isArray && node.size() == 2 &&
+        node.get(0).isArray && node.get(0).size() == 7 && (0 until 7).forall(i => node.get(0).get(i).isTextual) &&
+        node.get(1).isArray && node.get(1).size() % 2 == 0 &&
+        (0 until node.get(1).size()).forall(i => node.get(1).get(i).isTextual),
+      "Invalid pair input journal"
+    )
+    val header = node.get(0)
+    require(
+      header.get(0).asText() == "input-v1" && header.get(1).asText() == pair.token &&
+        header.get(2).asText() == operation,
+      "Pair input journal binding changed"
+    )
+    val schemas = (0 until node.get(1).size() by 2).map { i =>
+      node.get(1).get(i).asText() -> node.get(1).get(i + 1).asText()
+    }
+    require(schemas.map(_._1).distinct.size == schemas.size, "Duplicate pair input schema")
+    val input = PairInput(
+      operation,
+      header.get(3).asText().toLong,
+      header.get(4).asText().toLong,
+      header.get(6).asText(),
+      schemas.toMap,
+      header.get(5).asText().toLong
+    )
+    require(matches(spark, path, inputBytes(pair, input)), "Pair input journal changed")
+    Some(input)
+  }
+
   final case class Consumption(
       pair: String,
+      input: String,
       childVersion: Long,
-      childState: String,
-      sourceCut: String,
-      clockMicros: Long
+      childState: String
   )
 
   private def consumptionBytes(value: Consumption): Array[Byte] = {
     require(UUID.fromString(value.pair).toString == value.pair, "Invalid consumed pair")
     require(value.childVersion >= 0L && value.childState.matches("[0-9a-f]{64}"), "Invalid consumed child state")
-    require(value.sourceCut.nonEmpty, "Missing consumed input cut")
+    require(value.input.matches("[0-9a-f]{64}"), "Missing consumed input operation")
     val bytes = json.writeValueAsBytes(
       Array(
         "consumed-v1",
         value.pair,
+        value.input,
         value.childVersion.toString,
-        value.childState,
-        value.sourceCut,
-        value.clockMicros.toString
+        value.childState
       )
     )
     require(bytes.length <= MaxPairBytes, "Oversized consumed child receipt")
-    val sources = CdfCreateSnapshots.decode(value.sourceCut)
-    require(
-      sources.nonEmpty && sources.map(_.name).distinct.size == sources.size &&
-        sources.forall(s => s.name.nonEmpty && s.dataPath.nonEmpty && s.tableId.nonEmpty && s.version >= 0L),
-      "Invalid consumed input cut"
-    )
     bytes
   }
 
@@ -81,6 +172,10 @@ private[commands] object ReservedCreate {
 
   private def verifyConsumption(spark: SparkSession, pair: Pair, value: Consumption): Unit = {
     require(value.pair == pair.token, "Consumed child belongs to another pair")
+    val input = recoverInput(spark, pair, value.input).getOrElse {
+      throw new IllegalStateException("Consumed child has no input journal")
+    }
+    require(value.childVersion >= input.childVersion, "Consumed child precedes its input operation")
     val log  = DeltaLog.forTable(spark, new Path(pair.child.path))
     val head = log.update()
     require(
@@ -119,16 +214,15 @@ private[commands] object ReservedCreate {
         value
       } finally in.close()
     require(
-      node != null && node.isArray && node.size() == 6 && (0 until 6).forall(i => node.get(i).isTextual) &&
+      node != null && node.isArray && node.size() == 5 && (0 until 5).forall(i => node.get(i).isTextual) &&
         node.get(0).asText() == "consumed-v1",
       "Invalid consumed child receipt"
     )
     val value = Consumption(
       node.get(1).asText(),
-      node.get(2).asText().toLong,
-      node.get(3).asText(),
-      node.get(4).asText(),
-      node.get(5).asText().toLong
+      node.get(2).asText(),
+      node.get(3).asText().toLong,
+      node.get(4).asText()
     )
     require(
       consumptionToken(value) == token && matches(spark, path, consumptionBytes(value)),
@@ -136,6 +230,57 @@ private[commands] object ReservedCreate {
     )
     verifyConsumption(spark, pair, value)
     value
+  }
+
+  /** Replace only the clock layer, committing its exact child receipt with the row actions. */
+  def refreshParent(spark: SparkSession, pair: Pair, token: String, rows: DataFrame): Long = {
+    val consumed = recoverConsumption(spark, pair, token)
+    val input    = recoverInput(spark, pair, consumed.input).get
+    require(input.parentVersion >= 0L, "Parent refresh has no committed baseline")
+    val log  = DeltaLog.forTable(spark, new Path(pair.parent.path))
+    val head = log.update()
+    require(
+      head.metadata.id == pair.parent.tableId && head.metadata.configuration.get(PairKey).contains(pair.token),
+      "Parent refresh changed generation"
+    )
+    if (head.version > input.parentVersion) {
+      val committed = log.getSnapshotAt(input.parentVersion + 1L)
+      require(
+        committed.metadata.id == pair.parent.tableId && committed.metadata.configuration
+          .get(ConsumedKey)
+          .contains(token) &&
+          DeltaInputRefresh.provesMaintenance(log, committed.version, head),
+        "Parent advanced without this child receipt"
+      )
+      return committed.version
+    }
+    val version = log.withNewTransaction(None) { txn =>
+      require(
+        txn.snapshot.version == input.parentVersion && txn.metadata == head.metadata,
+        "Parent changed before write"
+      )
+      txn.readWholeTable()
+      txn.updateMetadata(txn.metadata.copy(configuration = txn.metadata.configuration.updated(ConsumedKey, token)))
+      val options = new DeltaOptions(
+        Map(
+          "replaceWhere" -> "true",
+          "userMetadata" -> DeltaCommitClassifier.tagged(spark, DeltaCommitClassifier.WindowCdfCommit)
+        ),
+        spark.sessionState.conf
+      )
+      val data = WriteIntoDelta(log, SaveMode.Overwrite, options, Nil, Map.empty, rows)
+        .writeAndReturnCommitData(txn, spark)
+      require(txn.metadata.configuration.get(ConsumedKey).contains(token), "Parent write discarded its child receipt")
+      txn.commit(
+        data.actions,
+        DeltaOperations
+          .Write(SaveMode.Overwrite, Some(txn.metadata.partitionColumns), Some("true"), options.userMetadata),
+        data.stringTags
+      )
+    }
+    require(version == input.parentVersion + 1L, "Parent committed outside its reserved version")
+    spark.catalog.refreshByPath(pair.parent.path)
+    version
   }
 
   private def pairPath(spark: SparkSession, token: String): Path = {

@@ -27,7 +27,8 @@ private[commands] object HiddenMvTarget {
       owner: TableIdentifier,
       name: TableIdentifier,
       pair: ReservedCreate.Pair,
-      inputCut: Option[CdfCreateSnapshots.Captured] = None
+      inputCut: Option[CdfCreateSnapshots.Captured] = None,
+      inputOperation: Option[String] = None
   ) {
     def properties: Map[String, String] = Map(OwnerKey -> owner.unquotedString, PairKey -> pair.token)
   }
@@ -135,8 +136,13 @@ private[commands] object HiddenMvTarget {
   }
 
   def consumption(spark: SparkSession, name: TableIdentifier, clockMicros: Long): String = {
-    val target = active(name).getOrElse(throw new IllegalStateException("No active hidden materialized view"))
-    val cut    = target.inputCut.getOrElse(throw new IllegalStateException("Hidden core has no reserved input cut"))
+    val target    = active(name).getOrElse(throw new IllegalStateException("No active hidden materialized view"))
+    val cut       = target.inputCut.getOrElse(throw new IllegalStateException("Hidden core has no reserved input cut"))
+    val operation = target.inputOperation.getOrElse(throw new IllegalStateException("Hidden core has no input journal"))
+    val input = ReservedCreate.recoverInput(spark, target.pair, operation).getOrElse {
+      throw new IllegalStateException("Hidden core input journal disappeared")
+    }
+    require(input.clockMicros == clockMicros, "Hidden parent clock differs from its journal")
     val meta = MvCatalog.lookupStored(spark, name).getOrElse {
       throw new IllegalStateException("Hidden materialized view has no published state")
     }
@@ -156,10 +162,9 @@ private[commands] object HiddenMvTarget {
       target.pair,
       ReservedCreate.Consumption(
         target.pair.token,
+        operation,
         meta.lastVersion,
-        RefreshCommitEvidence.binding(meta, cursors),
-        cut.properties(CdfCreateSnapshots.Property),
-        clockMicros
+        RefreshCommitEvidence.binding(meta, cursors)
       )
     )
   }
@@ -167,10 +172,11 @@ private[commands] object HiddenMvTarget {
   def parentRows(spark: SparkSession, name: TableIdentifier, split: ClockFreeCore.Split, token: String): DataFrame = {
     val target   = active(name).getOrElse(throw new IllegalStateException("No active hidden materialized view"))
     val consumed = ReservedCreate.recoverConsumption(spark, target.pair, token)
+    val input    = ReservedCreate.recoverInput(spark, target.pair, consumed.input).get
     val bound = split.bind(rows(spark, name, consumed.childVersion).queryExecution.analyzed).getOrElse {
       throw new IllegalStateException("Hidden core output no longer matches the parent")
     }
-    val frozen = ClockWindow.freeze(spark, bound, consumed.clockMicros).getOrElse {
+    val frozen = ClockWindow.freeze(spark, bound, input.clockMicros).getOrElse {
       throw new IllegalStateException("Hidden core parent has no replayable clock")
     }
     StreamingDatasetAccess.ofRows(spark, frozen)
@@ -178,8 +184,21 @@ private[commands] object HiddenMvTarget {
 
   def apply[A](spark: SparkSession, target: Target)(body: => A): A = {
     require(scope.get() == null, "HIDDEN_MATERIALIZED_VIEW_DEPTH: nested hidden targets are not supported")
+    val effective = target.inputOperation.fold(target) { operation =>
+      val input = ReservedCreate.recoverInput(spark, target.pair, operation).getOrElse {
+        throw new IllegalStateException("Hidden core has no journaled input operation")
+      }
+      require(
+        target.inputCut.forall(c =>
+          c.properties(CdfCreateSnapshots.Property) == input.sourceCut &&
+            c.sources.map(s => s.name -> s.schema.json).toMap == input.schemas
+        ),
+        "Hidden core input cut differs from its journal"
+      )
+      target.copy(inputCut = Some(CdfCreateSnapshots.fromJournal(input.sourceCut, input.schemas)))
+    }
     require(
-      target.inputCut.isEmpty || FeatureGate.changeFeedMode(spark) == ChangeFeedMode.Cdf,
+      effective.inputCut.isEmpty || FeatureGate.changeFeedMode(spark) == ChangeFeedMode.Cdf,
       "Hidden materialized view input cuts require CDF"
     )
     require(target.name.database.nonEmpty && target.name != target.owner, "Invalid hidden materialized view name")
@@ -199,7 +218,7 @@ private[commands] object HiddenMvTarget {
         "Hidden materialized view name has a public registration"
       )
     }
-    scope.set(target)
+    scope.set(effective)
     try body
     finally scope.remove()
   }
