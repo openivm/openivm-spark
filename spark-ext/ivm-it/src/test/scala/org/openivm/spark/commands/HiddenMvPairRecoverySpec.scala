@@ -114,8 +114,9 @@ object HiddenMvPairRecoveryDriver {
       }
       def halt(point: String): Unit = if (phase == "crash" && stop == point) Runtime.getRuntime.halt(73)
       if (managedParent && phase == "crash" && stop == "parent-interrupted") {
-        ManagedCreateDiscoveryDisk.onMkdir = path =>
-          if (path.getName == "_delta_log" && path.getParent.getParent.getName == "_ivm-create-staging") {
+        // The reserved-files receipt follows the data write but precedes the Delta commit on both runtimes.
+        ManagedCreateDiscoveryDisk.onRename = path =>
+          if (path.getName == s"${pair.parent.writeToken}.files") {
             requireUndiscovered()
             halt("parent-interrupted")
           }
