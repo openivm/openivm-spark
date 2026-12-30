@@ -15,13 +15,12 @@ import java.util.concurrent.ConcurrentHashMap
 import scala.collection.mutable
 import scala.util.control.NonFatal
 
-/** Deletes the shuffle files a REFRESH wrote once the refresh has ended.
+/** Releases shuffle files after a local materialized view CREATE or REFRESH.
   *
   * Spark deletes shuffle files only after the driver garbage-collects the shuffle's
   * dependency. On a large driver heap that can be minutes after the statement that
   * wrote them finished, and in the meantime the kernel writes their dirty pages to
-  * disk. A refresh's plans are not executed again after the refresh ends, so the
-  * shuffles its jobs wrote can be deleted then.
+  * disk. Once the command has materialized its result it no longer needs those files.
   *
   * Only the files are deleted: the map outputs stay registered until the context
   * cleaner removes them as before. If a later job still reads one of these shuffles,
@@ -39,7 +38,7 @@ object RefreshShuffleScope {
 
   @volatile private var installed: Option[(SparkContext, Tracker)] = None
 
-  /** Run `body` as one shuffle scope; a refresh nested in an open scope joins it. */
+  /** Run `body` as one shuffle scope; a command nested in an open scope joins it. */
   def apply[A](context: SparkContext)(body: => A): A = {
     val outer = Option(context.getLocalProperty(ScopeProperty))
     if (!context.isLocal || outer.exists(openScopes.contains) || tracker(context).isEmpty) body

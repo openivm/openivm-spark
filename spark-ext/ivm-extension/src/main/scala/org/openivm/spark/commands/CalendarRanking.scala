@@ -17,6 +17,7 @@ import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.types.DateType
 import org.openivm.spark.common.{DeltaCommitClassifier, RefreshTypeCode}
 import org.openivm.spark.analyzer.{DeltaWriteTransactions, WindowChangeFiles}
+import org.openivm.spark.optimizer.BroadcastBoundedSides
 
 import java.time.Instant
 import scala.util.Try
@@ -177,8 +178,10 @@ private[commands] object CalendarRanking extends PredicateHelper {
                   keepDistinct = false,
                   calendarTarget = Some(head)
                 )
-                if (!input.writeSlice(slice))
-                  WindowRankOne.withStagedChanges(affected) { keys =>
+                if (!input.writeSlice(slice)) {
+                  val conf   = input.spark.sessionState.conf
+                  val budget = BroadcastBoundedSides.budget(conf, Some(conf.autoBroadcastJoinThreshold))
+                  WindowRankOne.withStagedChanges(affected, keyBudget = budget) { keys =>
                     val stored = StatementClockProjection.previousRows(input.spark, input.meta)
                     publish(
                       head,
@@ -188,6 +191,7 @@ private[commands] object CalendarRanking extends PredicateHelper {
                       WindowActiveKeys.replaceKeys(input.target, keys, fresh)
                     }
                   }
+                }
             }
         )
       }

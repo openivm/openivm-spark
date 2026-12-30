@@ -586,6 +586,26 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     }
   }
 
+  private[commands] def stagedSize(data: RDD[InternalRow], budget: Long): (Long, Long) =
+    if (budget <= 0) data.count() -> 0L
+    else
+      data
+        .mapPartitions { rows =>
+          var n     = 0L
+          var total = 0L
+          rows.foreach { row =>
+            n += 1
+            if (total < budget) row match {
+              case r: UnsafeRow =>
+                val added = r.getSizeInBytes.toLong
+                total = if (total > budget - added) budget else total + added
+              case _ => total = budget
+            }
+          }
+          Iterator.single(n -> total)
+        }
+        .fold(0L -> 0L)((a, b) => (a._1 + b._1) -> (if (a._2 > budget - b._2) budget else a._2 + b._2))
+
   private val KeyCount = TreeNodeTag[Long]("openivm.window.keyCount")
 
   // The filter of more keys than this would itself be megabytes.
@@ -1085,25 +1105,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
           if (forWrite || measure) Long.MaxValue
           else if (forKeys) math.max(small, broadcastBudget)
           else broadcastBudget
-        val (size, bytes) =
-          if (budget <= 0) data.count() -> 0L
-          else
-            data
-              .mapPartitions { rows =>
-                var n     = 0L
-                var total = 0L
-                rows.foreach { row =>
-                  n += 1
-                  if (total < budget) row match {
-                    case r: UnsafeRow =>
-                      val added = r.getSizeInBytes.toLong
-                      total = if (total > budget - added) budget else total + added
-                    case _ => total = budget
-                  }
-                }
-                Iterator.single(n -> total)
-              }
-              .fold(0L -> 0L)((a, b) => (a._1 + b._1) -> (if (a._2 > budget - b._2) budget else a._2 + b._2))
+        val (size, bytes) = stagedSize(data, budget)
         profile.appendStep(s"${name}_stage", s"rows=$size", (System.nanoTime() - start) / 1000000L)
         val result = StreamingDatasetAccess.fromInternalRows(spark, data, frame.schema)
         val relation =
@@ -2988,7 +2990,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     private def peerPayload(w: Window, values: Terms): Terms = {
       if (!w.orderSpec.exists(_.child.dataType.isInstanceOf[StructType])) return values
       val ordered = w.partitionSpec ++ w.orderSpec.map(_.child)
-      val fields = StructSortKeys.fields(w).map(_.child)
+      val fields  = StructSortKeys.fields(w).map(_.child)
       values.filterNot { value =>
         (UniqueKeys.exact(value.dataType) && ordered.exists(_.semanticEquals(value))) || functionOf(value, fields)
       }
@@ -3817,6 +3819,38 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
           case _ => None
         }
 
+    // A lookup-only change on an exact equality already names its preserved
+    // owners. The scoped replay keeps the original filter; testing it during
+    // discovery would read the preserved input again just to recover the key.
+    private def singleLookupOwner(fields: Seq[Attribute]): Option[(Attribute, LogicalPlan)] = {
+      def step(node: LogicalPlan, terms: Terms, filters: Terms): Option[(Int, LogicalPlan)] = node match {
+        case p: Project if !sources.containsKey(p) && p.outputSet.size == p.output.size =>
+          def bind(e: Expression) = through(e, p.output, p.projectList)
+          step(p.child, terms.map(bind), filters.map(bind))
+        case a: SubqueryAlias if !sources.containsKey(a) => step(a.child, terms, filters)
+        case f: Filter if !sources.containsKey(f) && safeProbe(f.condition) =>
+          step(f.child, terms, filters :+ f.condition)
+        case j @ Join(left, right, LeftOuter, _, _)
+            if !changedInput(left) && changedInput(right) && directLookup(left, filters = true) &&
+              directLookup(right) && filters.forall(_.references.subsetOf(left.outputSet)) =>
+          val pair = link(j)
+          val owner =
+            if (
+              pair.left.size == 1 && exactLookup(j, pair) &&
+              (pair.left ++ pair.right).forall(_.isInstanceOf[Attribute])
+            ) terms.indexWhere(_.semanticEquals(pair.left.head))
+            else -1
+          if (owner < 0) None
+          else
+            affected(right, pair.right).map { keys =>
+              owner -> (if (pair.ordinary(0)) Filter(IsNotNull(keys.output.head), keys) else keys)
+            }
+        case _ => None
+      }
+      if (strictLookup) step(root, fields, Nil).map { case (owner, keys) => fields(owner) -> keys }
+      else None
+    }
+
     // Prefer a complete composite key published by the preserved side.
     // Aligned lookups can report it directly. Other lookup keys still go
     // through reverseLookup to find every surviving owner.
@@ -4026,12 +4060,18 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       val fields = if (first.nonEmpty) first else rawOwner(selected).fold(selected)(Seq(_))
       prove(fields.nonEmpty, "No stored window owner")
       val preserved = leading.flatMap(_ => preservedPrefix(root, fields)).filter(_ => emptyOrdinal)
-      val affectedKeys = preserved match {
-        case Some((input, keys)) => affected(input, keys).getOrElse(LocalRelation(fields))
+      // Narrow discovery reads independently of the tuple used to diff and publish.
+      val (readFields, affectedKeys) = singleLookupOwner(fields) match {
+        case Some((field, domain)) => Seq(field) -> domain
         case None =>
-          affected(root, fields)
-            .orElse(added.map(_ => LocalRelation(fields)))
-            .getOrElse(throw new Unproven("No tracked window changes"))
+          val keys = preserved match {
+            case Some((input, keys)) => affected(input, keys).getOrElse(LocalRelation(fields))
+            case None =>
+              affected(root, fields)
+                .orElse(added.map(_ => LocalRelation(fields)))
+                .getOrElse(throw new Unproven("No tracked window changes"))
+          }
+          fields -> keys
       }
       // Only the owner domain is a set. Common CTE prefixes in separate UNION
       // arms often yield the same change plan. Read each such key source once,
@@ -4043,7 +4083,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
           if (arms.size == 1) arms.head else Union(arms)
         case other => other
       }
-      val keys = share(rows(unique).toDF(fields.map(_.name): _*).distinct().queryExecution.analyzed)
+      val keys = share(rows(unique).toDF(readFields.map(_.name): _*).distinct().queryExecution.analyzed)
       // A self-join can read by one owner shared by many rows. Write by its stored
       // peers as well, so unchanged siblings stay in place. Never probe by them.
       val selfJoin = refreshType == RefreshTypeCode.WindowPartition && leading.isEmpty && extrema.isEmpty &&
@@ -4053,7 +4093,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         else if (first.nonEmpty) selected
         else if (selfJoin) candidates.filter(a => fields.contains(a) || owner(root, a, allowPeer = true))
         else fields
-      probe(fields, keys) -> written.map(_.name)
+      probe(readFields, keys) -> written.map(_.name)
     }
 
     def lookupRows(target: StructType): Slice = {

@@ -34,8 +34,10 @@ import java.util.UUID
 abstract class IvmParitySpecBase(val specSlug: String) extends AnyFunSpec with Matchers with BeforeAndAfterAll {
   self: IvmParityMode =>
 
+  protected def warehouseParent: File = new File("target")
+
   protected val warehouseDir: String = {
-    val d = new File(s"target/test-warehouse-$specSlug-$modeLabel-${UUID.randomUUID().toString.take(8)}")
+    val d = new File(warehouseParent, s"test-warehouse-$specSlug-$modeLabel-${UUID.randomUUID().toString.take(8)}")
     d.mkdirs()
     d.getAbsolutePath
   }

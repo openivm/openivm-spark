@@ -234,6 +234,40 @@ class CreateLoadCompactionSpec extends IvmParitySpecBase("create-load-compaction
     }
   }
 
+  it("shuffles a load to size its files only where its rows are few for the files it would write") {
+    sql(
+      "CREATE TABLE large_in USING DELTA AS SELECT id, id % 40 AS k, sha2(CAST(id AS STRING), 256) AS v FROM range(0, 20000, 1, 4)"
+    )
+    sql("CREATE TABLE names_in USING DELTA AS SELECT id AS k, CONCAT('n', id) AS name FROM range(0, 40, 1, 1)")
+    val settings = Map(
+      "spark.sql.shuffle.partitions"                   -> "4",
+      "spark.sql.files.openCostInBytes"                -> "1",
+      "spark.sql.files.minPartitionNum"                -> "4",
+      "spark.databricks.delta.autoCompact.maxFileSize" -> "65536"
+    )
+    val large = Map(
+      "large_copy" -> "SELECT id, k, v FROM large_in",
+      "large_join" -> "SELECT id, name, v FROM large_in JOIN names_in USING (k)"
+    )
+    val small = Map(
+      "small_filter" -> "SELECT id, k, v FROM large_in WHERE id < 10",
+      "small_sum"    -> "SELECT k, COUNT(*) AS n FROM large_in GROUP BY k",
+      "small_copy"   -> "SELECT k, name FROM names_in"
+    )
+    def sizing(query: String) =
+      WriteSizing.loadConf(spark, Map.empty, spark.sql(query).queryExecution.optimizedPlan)
+    MvCommandHelper.withSessionConf(spark, settings) {
+      large.foreach { case (view, query) => withClue(s"$view: ")(sizing(query) shouldBe empty) }
+      small.foreach { case (view, query) => withClue(s"$view: ")(sizing(query) should not be empty) }
+      (large ++ small).foreach { case (view, query) =>
+        sql(s"CREATE MATERIALIZED VIEW $view AS $query")
+        val written = files(s"delta.`${mvDataLocation(view)}`")
+        withClue(s"$view wrote $written files: ")((written > 1L) shouldBe large.contains(view))
+        assertMvCorrect(view, query)
+      }
+    }
+  }
+
   it("leaves the session's own compaction setting alone") {
     sql("CREATE TABLE pinned_inputs(tag STRING, n INT) USING DELTA")
     sql("INSERT INTO pinned_inputs VALUES ('a',1),('b',2),('c',3)")

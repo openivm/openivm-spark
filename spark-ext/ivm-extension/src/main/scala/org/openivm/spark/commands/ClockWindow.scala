@@ -951,16 +951,13 @@ private[commands] object ClockWindow extends PredicateHelper {
     // SELECT DISTINCT is a GROUP BY of every column, and COUNT_IF, BOOL_OR and BOOL_AND are a COUNT, a MAX and a MIN,
     // which a maintained read keeps as state like any other.
     val inlined  = MaintainedReads.normalized(ReplaceDistinctWithAggregate(InlineCTE(alwaysInline = true)(analyzed)))
-    val windowed = mutable.Map.empty[String, Boolean]
+    val windowed = mutable.Map.empty[(String, Set[String]), Boolean]
     // Resolve alternate lakehouse names against one catalog for this admission.
-    // A base table can miss the direct lookup in several branches of the plan.
     lazy val published = MvCatalog.listReadOnly(spark)
-    val proof =
-      new Proof(
-        sourceOf,
-        clockConstants(inlined),
-        input => windowed.getOrElseUpdate(input, windowedView(spark, input, Set.empty, published))
-      )
+    // An upstream may occur in several branches. Its ancestry determines the cycle and depth checks.
+    def bounded(input: String, seen: Set[String]): Boolean =
+      windowed.getOrElseUpdate((input, seen), windowedView(spark, input, seen, published, bounded))
+    val proof   = new Proof(sourceOf, clockConstants(inlined), bounded(_, Set.empty))
     val visited = proof.visit(inlined, Nil)
     if (proof.unhandled.nonEmpty)
       return scala.util.Left(
@@ -1043,7 +1040,8 @@ private[commands] object ClockWindow extends PredicateHelper {
       spark: SparkSession,
       input: String,
       seen: Set[String],
-      published: => Seq[MvMetadata]
+      published: => Seq[MvMetadata],
+      bounded: (String, Set[String]) => Boolean
   ): Boolean =
     !seen.contains(input) && seen.size < 4 && Try {
       val parts = input.split('.')
@@ -1055,7 +1053,7 @@ private[commands] object ClockWindow extends PredicateHelper {
           val inlined  = InlineCTE(alwaysInline = true)(spark.sql(meta.querySql).queryExecution.analyzed)
           val sourceOf = WindowRefreshSources.resolve(spark, meta.sourceTables)
           sourceOf.exists { of =>
-            new Proof(of, clockConstants(inlined), windowedView(spark, _, seen + input, published)).windowed(inlined)
+            new Proof(of, clockConstants(inlined), bounded(_, seen + input)).windowed(inlined)
           }
         }
     }.getOrElse(false)
@@ -1081,7 +1079,8 @@ private[commands] object ClockWindow extends PredicateHelper {
       spark: SparkSession,
       admission: Admission,
       frozen: LogicalPlan,
-      micros: Long
+      micros: Long,
+      slidingProjection: Option[CalendarProjection.Projection] = None
   ) extends ClockedCdf.Plan {
     val reason          = Reason
     val refreshType     = RefreshTypeCode.ClockWindowRecompute
@@ -1159,8 +1158,50 @@ private[commands] object ClockWindow extends PredicateHelper {
           write(spark, input.meta, rows, input.profile)
           val change = if (input.batches.isEmpty) "unchanged_source" else "changed_source"
           input.profile.appendStep(step, change, 0L)
-        case None => compare
+        case None if enabled && slideProjection(input) => ()
+        case None                                      => compare
       }
+    }
+
+    private def slideProjection(input: ClockedCdf.Inputs): Boolean = {
+      if (
+        !input.regional || !input.rowsProven || input.checkOutput || input.originalTables.nonEmpty ||
+        input.reconcileOwners || input.agedPrior.nonEmpty || input.batches.size != 1 ||
+        input.policies.values.exists(_.mode != "log")
+      ) return false
+      val projection = slidingProjection.getOrElse(return false)
+      val batch      = input.batches.head
+      if (
+        !batch.hasBaseline || !input.pinned.sources.exists(s =>
+          s.name == batch.baseTable && s.version == batch.endVersionInclusive
+        ) || DeltaTableVersion.requireLatest(spark, input.meta.location) != input.meta.lastVersion
+      ) return false
+      val changes = ClockDelta.changeRows(input, batch).toOption.flatten.getOrElse(return false)
+      val signed  = projection.signedChanges(input.copy(read = _ => changes)).getOrElse(return false)
+      // The recompute family doesn't require historic change files. Finish reading them before the first write:
+      // if an image is unavailable the existing pinned comparison remains valid.
+      val staged = signed.persist()
+      try {
+        val count =
+          try staged.count()
+          catch {
+            case NonFatal(failure) =>
+              input.profile.appendStep(
+                "clock_window_slide_skipped",
+                s"images unavailable: ${failure.getClass.getSimpleName}",
+                0L
+              )
+              return false
+          }
+        NetProjection.write(
+          NetProjection.consolidated(staged),
+          input.target,
+          input.meta.location,
+          input.meta.lastVersion
+        )((_, _) => None)
+        input.profile.appendStep("clock_window_signed_projection", s"signed_rows=$count", 0L)
+        true
+      } finally staged.unpersist()
     }
 
     /** The region of the view this refresh can rewrite instead of the whole view (ClockDelta), or why it cannot. */
@@ -1210,7 +1251,14 @@ private[commands] object ClockWindow extends PredicateHelper {
       maintain = FeatureGate.clockWindowMaintainedReadsEnabled(spark)
     ).toOption.flatMap { admission =>
       val micros = DateTimeUtils.instantToMicros(now)
-      freeze(spark, admission.plan, micros).map(Recompute(spark, admission, _, micros))
+      val hidden = admission.delta.toOption.exists(
+        _.sites.exists(s => s.spine && s.compared.isEmpty && s.slice.isEmpty && s.below.isEmpty)
+      )
+      val projection =
+        if (hidden && sources.size == 1 && analyzed.output.forall(a => CdfNetChangeGrouping.supports(a.dataType)))
+          CalendarProjection.plan(spark, analyzed, sources, now, precise = true)
+        else None
+      freeze(spark, admission.plan, micros).map(Recompute(spark, admission, _, micros, projection))
     }
 
   /** The output columns of `plan` that hold one clock value in every row, with that value. Each is defined by a
@@ -1274,7 +1322,8 @@ private[commands] object ClockWindow extends PredicateHelper {
     val head = DeltaTableVersion.requireSnapshot(spark, meta.location)
     def replace(): Unit = {
       val writer = rows.sparkSession
-      MvCommandHelper.withSessionConf(writer, WriteSizing.loadConf(writer, head.metadata.configuration)) {
+      val sizing = WriteSizing.loadConf(writer, head.metadata.configuration, rows.queryExecution.optimizedPlan)
+      MvCommandHelper.withSessionConf(writer, sizing) {
         rows.write
           .format("delta")
           .mode("overwrite")

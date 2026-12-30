@@ -206,6 +206,30 @@ object DeltaCommitClassifier {
   def classifyShape(spark: SparkSession, tableNameOrPath: String, lastConsumedVersion: Long): DeltaShape =
     shapeOf(classify(spark, tableNameOrPath, lastConsumedVersion))
 
+  /** A published source cut covers a later physical read only if every intervening commit is present and
+    * contains nothing but commit information or dataChange=false file actions. Unlike a RESTORE proof, this
+    * cannot skip a data-changing commit: a consumer can read its change feed as well as its final rows.
+    */
+  private[spark] def maintenanceCovers(log: DeltaLog, published: Long, readVersion: Long): Boolean = {
+    if (published < 0L || readVersion <= published) return false
+    val commits = log.getChanges(published + 1L, failOnDataLoss = true)
+    var checked = published
+    while (checked < readVersion && commits.hasNext) {
+      val (version, batch) = commits.next()
+      val actions          = batch.toVector
+      if (
+        version != checked + 1L || actions.isEmpty || !actions.forall {
+          case _: CommitInfo    => true
+          case file: AddFile    => !file.dataChange
+          case file: RemoveFile => !file.dataChange
+          case _                => false
+        } || !keepsRowCount(actions)
+      ) return false
+      checked = version
+    }
+    checked == readVersion
+  }
+
   /** Whether the table's rows at its latest version equal its rows at `version`: every later
     * commit changes no rows, counting from the last RESTORE back to `version`, or to a later version
     * proven to hold its rows, when there is one. Unreadable history answers `false`.

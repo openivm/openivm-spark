@@ -668,6 +668,45 @@ class GroupProjectionAffectedKeysCdfSpec extends IvmParitySpecBase("group-projec
       .count(r => r.viewName.endsWith(mv) && r.stepName == "ordinal_suffix_repair") shouldBe 3
   }
 
+  it("reranks hidden peers across grouped union arms when a key moves or loses its last match") {
+    sql("CREATE TABLE roster(k STRING, tag STRING) USING DELTA")
+    sql("CREATE TABLE observation(k STRING, note STRING) USING DELTA")
+    sql("CREATE TABLE report(k STRING, note STRING) USING DELTA")
+    sql("INSERT INTO roster VALUES ('a','two'),('a','one'),('b','three'),('z','last')")
+    sql("INSERT INTO observation VALUES ('a','t'),('a','t'),('b','j'),(NULL,'anon')")
+    sql("INSERT INTO report VALUES ('a','h'),('m','r')")
+    val q = """WITH seen AS (
+              | SELECT k, MAX(note) AS label FROM (
+              |   SELECT k, note FROM observation UNION ALL SELECT k, note FROM report
+              | ) sightings GROUP BY k
+              |), ids AS (
+              | SELECT k FROM seen UNION SELECT k FROM roster
+              |), peers AS (
+              | SELECT i.k, r.tag, s.label FROM ids i
+              | LEFT JOIN roster r ON i.k = r.k
+              | LEFT JOIN seen s ON i.k = s.k
+              |)
+              |SELECT ROW_NUMBER() OVER (ORDER BY k, STRUCT(*)) AS pos, k, COALESCE(tag, label) AS display
+              |FROM peers""".stripMargin
+    val mv = "ranked_union_groups"
+    sql(s"CREATE MATERIALIZED VIEW $mv REFRESH POLICY INCREMENTAL STRICT AS $q")
+    def check(): Unit = {
+      refreshMv(mv)
+      assertMvCorrect(mv, q)
+    }
+    sql("UPDATE report SET k='c' WHERE k='m'")
+    check()
+    sql("DELETE FROM observation WHERE k='a' OR k IS NULL")
+    sql("INSERT INTO roster VALUES ('a','between')")
+    check()
+    sql("DELETE FROM roster WHERE k='a'")
+    sql("UPDATE observation SET k='a' WHERE k='b'")
+    check()
+    RefreshProfileCatalog
+      .scanAll(spark)
+      .count(r => r.viewName.endsWith(mv) && r.stepName == "ordinal_suffix_repair") shouldBe 3
+  }
+
   it("reranks grouped facts when only one visible sort column identifies the affected group") {
     sql("CREATE TABLE task_rollups(day INT, team STRING, step INT, attempt INT) USING DELTA")
     sql("CREATE TABLE task_owners(team STRING, label STRING) USING DELTA")
@@ -832,7 +871,8 @@ class GroupProjectionAffectedKeysCdfSpec extends IvmParitySpecBase("group-projec
       refreshMv(view)
       assertMvCorrect(view, query)
     }
-    RefreshProfileCatalog.scanAll(spark)
+    RefreshProfileCatalog
+      .scanAll(spark)
       .count(r => r.viewName.endsWith(view) && r.stepName == "ordinal_suffix_repair") shouldBe 3
   }
 
@@ -859,7 +899,38 @@ class GroupProjectionAffectedKeysCdfSpec extends IvmParitySpecBase("group-projec
       refreshMv(view)
       assertMvCorrect(view, query)
     }
-    RefreshProfileCatalog.scanAll(spark)
+    RefreshProfileCatalog
+      .scanAll(spark)
+      .count(r => r.viewName.endsWith(view) && r.stepName == "ordinal_suffix_repair") shouldBe changes.size
+  }
+
+  it("binds a struct peer prefix to the aliases below the ranking window") {
+    sql("CREATE TABLE peer_metrics (k INT, n INT, price DECIMAL(27,2), tag STRING) USING DELTA")
+    sql("CREATE TABLE peer_groups (k INT, label STRING) USING DELTA")
+    sql("INSERT INTO peer_groups VALUES (1,'one'),(2,'two')")
+    sql(
+      "INSERT INTO peer_metrics VALUES (1,1,9007199254740992.01,'z'),(1,1,9007199254740992.02,'a'),(2,NULL,1,'b')"
+    )
+    // Spark projects the identity cast below the Window. The two prices
+    // collide as doubles, so keep the decimal for ordering within a group.
+    val query =
+      """SELECT ROW_NUMBER() OVER (ORDER BY a.k, g.label, STRUCT(a.*)) AS rn,
+        |       a.k, CAST(a.n AS INT) AS n, CAST(a.price AS DOUBLE) AS price, a.tag, g.label
+        |FROM peer_metrics a LEFT JOIN peer_groups g ON a.k = g.k""".stripMargin
+    val view = "metric_peers"
+    sql(s"CREATE MATERIALIZED VIEW $view REFRESH POLICY INCREMENTAL STRICT AS $query")
+    val changes = Seq(
+      "UPDATE peer_metrics SET price = 9007199254740992.03 WHERE tag='z'",
+      "UPDATE peer_groups SET k=3 WHERE k=2",
+      "DELETE FROM peer_metrics WHERE tag='a'"
+    )
+    changes.foreach { change =>
+      sql(change)
+      refreshMv(view)
+      assertMvCorrect(view, query)
+    }
+    RefreshProfileCatalog
+      .scanAll(spark)
       .count(r => r.viewName.endsWith(view) && r.stepName == "ordinal_suffix_repair") shouldBe changes.size
   }
 
@@ -886,7 +957,8 @@ class GroupProjectionAffectedKeysCdfSpec extends IvmParitySpecBase("group-projec
       refreshMv(view)
       assertMvCorrect(view, query)
     }
-    RefreshProfileCatalog.scanAll(spark)
+    RefreshProfileCatalog
+      .scanAll(spark)
       .count(r => r.viewName.endsWith(view) && r.stepName == "ordinal_suffix_repair") shouldBe changes.size
   }
 }

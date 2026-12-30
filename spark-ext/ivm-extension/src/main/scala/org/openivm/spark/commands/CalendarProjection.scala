@@ -5,16 +5,22 @@ import org.apache.spark.sql.catalyst.expressions.{
   Alias,
   And,
   Attribute,
+  BinaryComparison,
   Coalesce,
   CurrentDate,
   Expression,
+  GreaterThan,
   GreaterThanOrEqual,
+  LessThan,
+  LessThanOrEqual,
   Literal,
   Not,
+  Or,
   PredicateHelper
 }
 import org.apache.spark.sql.catalyst.optimizer.InlineCTE
 import org.apache.spark.sql.catalyst.plans.logical.{Filter, LogicalPlan, Project, SubqueryAlias, Union}
+import org.apache.spark.sql.catalyst.util.DateTimeUtils
 import org.apache.spark.sql.functions.{col, lit}
 import org.apache.spark.sql.types.{ArrayType, DataType, DateType, MapType, StringType, StructType}
 import org.openivm.spark.common.RefreshTypeCode
@@ -45,18 +51,25 @@ private[commands] object CalendarProjection extends PredicateHelper {
       query: LogicalPlan,
       sources: Seq[String],
       now: Instant,
-      static: Boolean = false
+      static: Boolean = false,
+      precise: Boolean = false
   ): Option[Projection] = {
-    val zone     = spark.sessionState.conf.sessionLocalTimeZone
-    val sourceOf = WindowRefreshSources.resolve(spark, sources).getOrElse(return None)
-    val inlined  = InlineCTE(alwaysInline = true)(query)
+    val zone                           = spark.sessionState.conf.sessionLocalTimeZone
+    val sourceOf                       = WindowRefreshSources.resolve(spark, sources).getOrElse(return None)
+    val inlined                        = InlineCTE(alwaysInline = true)(query)
+    def moving(e: Expression): Boolean = if (precise) MaintainedReads.clocked(e) else dated(e)
     // Each path must have exactly one clock-sensitive filter. Multiple date
     // comparisons within that same predicate are evaluated together.
     def valid(node: LogicalPlan, filtered: Boolean): Boolean = node match {
-      case p: Project       => p.projectList.forall(AppendOnlyProjection.rowLocal) && valid(p.child, filtered)
+      case p: Project =>
+        p.projectList.forall(e => AppendOnlyProjection.rowLocal(e) && (!precise || !moving(e))) && valid(
+          p.child,
+          filtered
+        )
       case a: SubqueryAlias => valid(a.child, filtered)
-      case f: Filter if dated(f.condition) =>
-        !filtered && AppendOnlyProjection.rowLocal(onDay(f.condition, 0)) &&
+      case f: Filter if moving(f.condition) =>
+        val bound = if (precise) EvaluationClock.bind(f.condition, zone, 0L) else onDay(f.condition, 0)
+        !filtered && AppendOnlyProjection.rowLocal(bound) &&
         f.condition.collect { case c: CurrentDate => c }.forall(_.timeZoneId.forall(_ == zone)) &&
         valid(f.child, true)
       case f: Filter => AppendOnlyProjection.rowLocal(f.condition) && valid(f.child, filtered)
@@ -69,9 +82,13 @@ private[commands] object CalendarProjection extends PredicateHelper {
     val slice =
       if (inlined.output.forall(a => CdfNetChangeGrouping.supports(a.dataType))) None
       else {
-        val dates = inlined.collect { case f: Filter if dated(f.condition) => f.condition.references }.flatten
-        val key =
-          inlined.output.find(a => CdfNetChangeGrouping.lossless(a.dataType) && dates.exists(_.semanticEquals(a)))
+        val filters = inlined.collect { case f: Filter if dated(f.condition) => f.condition }
+        val terms   = filters.flatMap(splitConjunctivePredicates).filter(dated)
+        def exposed(predicates: Seq[Expression]): Option[Attribute] =
+          inlined.output.find(a =>
+            CdfNetChangeGrouping.lossless(a.dataType) && predicates.exists(_.references.exists(_.semanticEquals(a)))
+          )
+        val key = exposed(terms).orElse(exposed(filters))
         if (key.isEmpty) return None
         key.map(_.name)
       }
@@ -79,7 +96,7 @@ private[commands] object CalendarProjection extends PredicateHelper {
       names.isEmpty || names.distinct != names || names.exists(_.startsWith("openivm_")) ||
       !inlined.output.forall(a => canProject(a.dataType)) || !valid(inlined, static)
     ) None
-    else Some(Projection(inlined, ZoneId.of(zone, ZoneId.SHORT_IDS), now, slice, static))
+    else Some(Projection(inlined, ZoneId.of(zone, ZoneId.SHORT_IDS), now, slice, static, precise))
   }
 
   final case class Projection(
@@ -87,25 +104,58 @@ private[commands] object CalendarProjection extends PredicateHelper {
       zone: ZoneId,
       now: Instant,
       slice: Option[String],
-      static: Boolean = false
+      static: Boolean = false,
+      precise: Boolean = false
   ) extends Plan {
     val reason          = if (static) "signed_source_projection" else "calendar_projection_cdf"
     val refreshType     = RefreshTypeCode.SimpleProjection
     val refreshTypeName = "SIMPLE_PROJECTION"
 
-    private def day(t: Instant): Int                   = t.atZone(zone).toLocalDate.toEpochDay.toInt
-    private val today                                  = day(now)
-    override def unchanged(previous: Instant): Boolean = static || day(previous) == today
+    private def day(t: Instant): Int = t.atZone(zone).toLocalDate.toEpochDay.toInt
+    private val today                = day(now)
+    override def unchanged(previous: Instant): Boolean =
+      static || (if (precise) previous == now else day(previous) == today)
 
-    private def at(date: Int, excluding: Option[Int] = None): LogicalPlan = query.transformDown {
-      case f: Filter if dated(f.condition) =>
-        val included = onDay(f.condition, date)
+    private def moving(e: Expression): Boolean = if (precise) MaintainedReads.clocked(e) else dated(e)
+
+    private def bind(e: Expression, at: Instant): Expression =
+      if (precise) EvaluationClock.bind(e, zone.getId, DateTimeUtils.instantToMicros(at)) else onDay(e, day(at))
+
+    // Under the included predicate a row can fail a range bound only if the other bound is stricter.
+    // Keep that inequality visible to partition pruning, rather than negating the whole old window.
+    private def outside(term: Expression, date: Instant, other: Instant): Expression = {
+      val included = bind(term, date)
+      val excluded = bind(term, other)
+      val default  = Not(Coalesce(Seq(excluded, Literal(false))))
+      (included, excluded) match {
+        case (a: BinaryComparison, b: BinaryComparison)
+            if a.left.semanticEquals(b.left) && a.right.foldable && b.right.foldable =>
+          val tighter = a match {
+            case _: GreaterThan | _: GreaterThanOrEqual => Some(LessThan(a.right, b.right))
+            case _: LessThan | _: LessThanOrEqual       => Some(GreaterThan(a.right, b.right))
+            case _                                      => None
+          }
+          tighter
+            .flatMap(e => Try(e.eval()).toOption)
+            .collect {
+              case true  => Not(excluded)
+              case false => Literal.FalseLiteral
+            }
+            .getOrElse(default)
+        case _ => default
+      }
+    }
+
+    private def at(date: Instant, excluding: Option[Instant] = None): LogicalPlan = query.transformDown {
+      case f: Filter if moving(f.condition) =>
+        val included = bind(f.condition, date)
         f.copy(condition = excluding.fold(included) { other =>
-          And(included, Not(Coalesce(Seq(onDay(f.condition, other), Literal(false)))))
+          val band = splitConjunctivePredicates(f.condition).filter(moving).map(outside(_, date, other)).reduce(Or)
+          And(included, band)
         })
     }
 
-    val frozen: LogicalPlan               = at(today)
+    val frozen: LogicalPlan               = at(now)
     def freeze(e: Expression): Expression = onDay(e, today)
 
     private def projectedFeed(input: Inputs, plan: LogicalPlan): Option[DataFrame] = {
@@ -120,12 +170,12 @@ private[commands] object CalendarProjection extends PredicateHelper {
     }
 
     def signedChanges(input: Inputs): Option[DataFrame] = {
-      val old = if (static) today else day(input.previous)
-      projectedFeed(input, if (old == today) frozen else at(old)).map { signed =>
-        def boundary(added: Int, removed: Int, weight: Int): DataFrame =
+      val old = input.previous
+      projectedFeed(input, if (unchanged(old)) frozen else at(old)).map { signed =>
+        def boundary(added: Instant, removed: Instant, weight: Int): DataFrame =
           input.pinned.initialRows(input.spark, at(added, Some(removed))).withColumn(SignColumn, lit(weight))
-        if (old == today) signed
-        else signed.union(boundary(today, old, 1)).union(boundary(old, today, -1))
+        if (unchanged(old)) signed
+        else signed.union(boundary(now, old, 1)).union(boundary(old, now, -1))
       }
     }
 
