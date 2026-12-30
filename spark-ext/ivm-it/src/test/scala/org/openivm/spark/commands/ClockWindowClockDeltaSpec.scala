@@ -84,6 +84,16 @@ class ClockWindowClockDeltaSpec extends IvmParitySpecBase("clock-window-clock-de
     val step = refreshed("cwcd_valid_mv", query, hours(24))
     regional(step)
     step("clock_window_merged") shouldBe "removed_rows=0;appended_rows=2"
+    refreshed("cwcd_valid_mv", query, hours(25))
+    regional(refreshed("cwcd_valid_mv", query, hours(48)))
+    sql("INSERT INTO cwcd_valid VALUES ('a', DATE '2026-03-11', DATE '2026-03-20')")
+    whole(refreshed("cwcd_valid_mv", query, hours(72)))
+    sql("OPTIMIZE cwcd_valid")
+    MvCommandHelper.withSessionConf(spark, Map("spark.databricks.delta.retentionDurationCheck.enabled" -> "false")) {
+      sql("VACUUM cwcd_valid RETAIN 0 HOURS")
+    }
+    regional(refreshed("cwcd_valid_mv", query, hours(96)))
+    regional(refreshed("cwcd_valid_mv", query, hours(24 * 25)))
   }
 
   private val window =
@@ -305,7 +315,7 @@ class ClockWindowClockDeltaSpec extends IvmParitySpecBase("clock-window-clock-de
     regional(refreshed("cwcd_case_v", query, hours(3)))
   }
 
-  it("rewrites a month bound's rows when the view keeps the month, and recomputes the view when it drops it") {
+  it("bounds visible month keys and uses signed boundaries when the projection drops its month key") {
     val TM = Instant.parse("2026-03-31T22:30:00Z")
     sql(
       "CREATE TABLE cwcd_mon (id STRING, event_time TIMESTAMP, event_month STRING) USING DELTA " +
@@ -322,9 +332,9 @@ class ClockWindowClockDeltaSpec extends IvmParitySpecBase("clock-window-clock-de
     created("cwcd_mon_kept", kept, TM)
     created("cwcd_mon_dropped", dropped, TM)
     regional(refreshed("cwcd_mon_kept", kept, hours(2, TM)))
-    whole(refreshed("cwcd_mon_dropped", dropped, hours(2, TM))) should include("decides no column")
+    refreshed("cwcd_mon_dropped", dropped, hours(2, TM)).keySet should contain("clock_window_signed_projection")
     // Inside the new month only the ceiling moves.
-    regional(refreshed("cwcd_mon_dropped", dropped, hours(3, TM)))
+    refreshed("cwcd_mon_dropped", dropped, hours(3, TM)).keySet should contain("clock_window_signed_projection")
   }
 
   it("rewrites a region while a projected age keeps its value, and recomputes the view once the day moves it") {

@@ -7693,7 +7693,12 @@ case class CreateMaterializedViewCommand(
                 clockWindowRows ++ EvaluationClock.recorded(createClock) ++
                 (if (reusedDeltaPath) None
                  else
-                   Some(MaterializedViewReplacement.RestatementSettingsKey -> FullSourceSnapshot.settings(spark))) ++
+                   Some(
+                     MaterializedViewReplacement.RestatementSettingsKey -> FullSourceSnapshot.settings(
+                       spark,
+                       plans = Seq(analyzed)
+                     )
+                   )) ++
                 Some(RecomputeDiff.LoadMsProperty -> dataWriteMs.toString).filterNot(_ => reusedDeltaPath) ++
                 rangeBaseline.map(r => RangeAggregateState.Property -> r.stamp) ++
                 initialSet
@@ -13964,7 +13969,66 @@ case class RefreshMaterializedViewCommand(
                     DeltaCommitClassifier.tagged(spark, DeltaCommitClassifier.WindowCdfCommit)
                 )
               ) {
-                writeRecomputeDiff(update.rows, target, output)
+                val sameClock = clockedProgram.fold(MvDeterminism.varyingExpressions(originalAnalyzed).isEmpty) {
+                  program =>
+                    ClockedCdf.recordedInstant(meta).exists { before =>
+                      val old = ClockWindow.freeze(
+                        spark,
+                        originalAnalyzed,
+                        org.apache.spark.sql.catalyst.util.DateTimeUtils.instantToMicros(before)
+                      )
+                      val now = ClockWindow.freeze(
+                        spark,
+                        originalAnalyzed,
+                        org.apache.spark.sql.catalyst.util.DateTimeUtils.instantToMicros(program.now)
+                      )
+                      old.exists(p => now.exists(p.fastEquals))
+                    }
+                }
+                lazy val stored =
+                  spark.read.format("delta").option("versionAsOf", output.readVersion).load(meta.location)
+                val domain =
+                  if (sameClock)
+                    update.outputDomain.map(region =>
+                      (region.rows, region.prior(stored), s"partition_columns=${region.columns.mkString(",")}")
+                    )
+                  else if (
+                    update.unchangedInputs && FeatureGate.clockWindowClockDeltaEnabled(spark) &&
+                    FeatureGate.clockWindowRegionProofEnabled(spark)
+                  )
+                    for {
+                      program <- clockedProgram
+                      before  <- ClockedCdf.recordedInstant(meta)
+                      region <- ClockWindow.clockOnlyRegion(
+                        spark,
+                        originalAnalyzed,
+                        meta.sourceTables,
+                        org.apache.spark.sql.catalyst.util.DateTimeUtils.instantToMicros(before),
+                        org.apache.spark.sql.catalyst.util.DateTimeUtils.instantToMicros(program.now)
+                      )
+                    } yield (
+                      ClockDelta.regionRows(spark, update.rows, region, stored = false),
+                      ClockDelta.regionRows(spark, stored, region, stored = true),
+                      s"clock_only;${region.detail}"
+                    )
+                  else None
+                domain match {
+                  case Some((current, prior, detail)) =>
+                    val changed = NetProjection.cacheWithAdaptivePartitioning(
+                      RecomputeDiff.changes(current, prior, target)
+                    )
+                    try {
+                      val (shrunk, appended) = writeDiffRows(changed, target, output)
+                      projectionOutput = Some(output)
+                      profile.appendStep(
+                        "range_output_domain",
+                        detail,
+                        0L
+                      )
+                      profile.appendStep("recompute_diff", s"shrunk_rows=$shrunk;appended_rows=$appended", 0L)
+                    } finally changed.unpersist()
+                  case None => writeRecomputeDiff(update.rows, target, output)
+                }
               }
             } else {
               output.write {
