@@ -1572,6 +1572,13 @@ final class OpenIvmRocksDB(
     }
   }
 
+  /** Writes staged rows without a logical transaction or immediate WAL sync. The caller must keep these rows
+    * unpublished and issue a logical commit before relying on them; that commit's WAL sync or family flush makes the
+    * staged rows durable before publication.
+    */
+  private[common] def appendStaged(columnFamily: String, rows: Seq[(Array[Byte], Array[Byte])]): Unit =
+    appendWithoutCommit(columnFamily, rows, "append_staged")
+
   /** Writes one RocksDB batch without the logical-transaction undo log, the
     * manifest version, or a WAL fsync. Only for append-only diagnostics, such as
     * refresh profiles, that need neither cross-batch atomicity nor power-loss
@@ -1579,7 +1586,14 @@ final class OpenIvmRocksDB(
     * a process crash, and the next synced commit or flush makes it durable.
     */
   def appendUnsynced(columnFamily: String, rows: Seq[(Array[Byte], Array[Byte])]): Unit =
-    if (rows.nonEmpty) withNativeHandle("append_unsynced") {
+    appendWithoutCommit(columnFamily, rows, "append_unsynced")
+
+  private def appendWithoutCommit(
+      columnFamily: String,
+      rows: Seq[(Array[Byte], Array[Byte])],
+      operation: String
+  ): Unit =
+    if (rows.nonEmpty) withNativeHandle(operation) {
       val batch = new WriteBatch()
       val stats = new BatchStats
       try {

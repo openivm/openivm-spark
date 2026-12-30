@@ -99,7 +99,7 @@ private[spark] object AppendStateTargetIndexStore {
     ()
   }
 
-  /** Append one seed page without publishing a manifest until the full seed is durable. */
+  /** Append a staged seed page; finishSeed syncs all pages before publishing the manifest. */
   def seedPage(
       spark: SparkSession,
       view: String,
@@ -107,16 +107,11 @@ private[spark] object AppendStateTargetIndexStore {
       orderedPage: Seq[(Array[Byte], Array[Byte])] = Seq.empty
   ): Unit = {
     if (page.isEmpty) return
-    val db = open(spark, view)
-    db.withBatch { batch =>
-      page.foreach { case (key, value) =>
-        OpenIvmRocksDBBatchOps.put(db, batch, Family, entryKey(key), value)
-      }
-      orderedPage.foreach { case (key, value) =>
-        OpenIvmRocksDBBatchOps.put(db, batch, Family, OrderedPrefix ++ key, value)
-      }
-    }
-    ()
+    val db   = open(spark, view)
+    val rows = Vector.newBuilder[(Array[Byte], Array[Byte])]
+    page.foreach { case (key, value) => rows += entryKey(key) -> value }
+    orderedPage.foreach { case (key, value) => rows += (OrderedPrefix ++ key) -> value }
+    db.appendStaged(RocksDB.DEFAULT_COLUMN_FAMILY, rows.result())
   }
 
   def finishSeed(spark: SparkSession, view: String, counts: Map[String, Long], manifest: Array[Byte]): Unit = {
