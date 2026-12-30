@@ -410,7 +410,9 @@ private[commands] object ClockedCdf {
             org.apache.spark.sql.delta.commands.cdc.CDCReader.isCDCEnabledOnTable(s.metadata, input.spark)
           )
         )
-        definition.flatMap(AppendState.changes(plan, _, checked)).orElse(plan.changes(checked))
+        definition
+          .flatMap(AppendState.changes(plan, _, checked, head.metadata.partitionColumns))
+          .orElse(plan.changes(checked))
       }
     }
 

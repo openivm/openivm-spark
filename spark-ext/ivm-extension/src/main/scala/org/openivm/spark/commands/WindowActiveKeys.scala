@@ -1049,7 +1049,13 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
   }
 
   /** `(k1 = v1 AND k2 IS NULL) OR ...` over collected key rows, or None when too large. */
-  def literalPredicate(keysDf: DataFrame, keys: Seq[String], maxRows: Int, maxBytes: Int): Option[String] = {
+  def literalPredicate(
+      keysDf: DataFrame,
+      keys: Seq[String],
+      maxRows: Int,
+      maxBytes: Int,
+      qualifier: String = ""
+  ): Option[String] = {
     val rows = keysDf.limit(maxRows + 1).collect()
     if (rows.length > maxRows) return None
     val types = keys.map(k => keysDf.schema(k).dataType)
@@ -1065,8 +1071,9 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
       .map { row =>
         keys.indices
           .map { i =>
-            if (row.isNullAt(i)) s"${quote(keys(i))} IS NULL"
-            else s"${quote(keys(i))} = ${Literal.create(row.get(i), types(i)).sql}"
+            val key = qualifier + quote(keys(i))
+            if (row.isNullAt(i)) s"$key IS NULL"
+            else s"$key = ${Literal.create(row.get(i), types(i)).sql}"
           }
           .mkString("(", " AND ", ")")
       }

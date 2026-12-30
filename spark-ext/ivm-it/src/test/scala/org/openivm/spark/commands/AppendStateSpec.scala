@@ -78,6 +78,36 @@ class AppendStateSpec extends IvmParitySpecBase("append-state") with CdfMode {
     finally spark.conf.unset(FeatureGate.AppendStateEnabledKey)
   }
 
+  for (ranked <- Seq(false, true)) {
+    val kind = if (ranked) "ranked" else "grouped"
+    it(s"bounds $kind target reads by touched partitions, independently of retained history") {
+      val reads = Seq(4, 16).map { partitions =>
+        val src     = s"apst_${kind}_${partitions}_src"
+        val view    = s"apst_${kind}_${partitions}_mv"
+        val history = s"SELECT CAST(id DIV 256 AS INT) AS p, id AS k, id AS v FROM range(${partitions * 256})"
+        sql(s"CREATE TABLE $src USING DELTA AS $history")
+        val body = if (ranked)
+          s"SELECT p,k,v FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY p,k ORDER BY v DESC,struct(*)) AS rn FROM $src $options) WHERE rn=1"
+        else s"SELECT p,k,COUNT(*) AS n,MAX(v) AS v FROM $src $options GROUP BY p,k"
+        sql(
+          s"CREATE MATERIALIZED VIEW $view TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}'='$hash') " +
+            s"PARTITIONED BY (p) REFRESH POLICY INCREMENTAL STRICT AS $body"
+        ).collect()
+        sql(s"DELETE FROM $src WHERE k=3")
+        refresh(view)
+        val added = "SELECT * FROM VALUES (0,3L,10000L),(0,9001L,12L),(NULL,2L,22L) AS a(p,k,v)"
+        sql(s"INSERT INTO $src $added")
+        val measured = rowsRead { appendState(refresh(view)) shouldBe kind }
+        val ledger   = s"($history UNION ALL $added) accepted"
+        assertMvCorrect(view, body.replace(s"$src $options", ledger))
+        measured
+      }
+      withClue(s"$kind reads for 4 and 16 partitions: $reads") {
+        reads.max should be < 1000L
+      }
+    }
+  }
+
   // The latest delivery of each observation, by content hash, over two feeds.
   private def observations(obs: String, del: String, opts: String): String =
     s"""WITH observations AS (
