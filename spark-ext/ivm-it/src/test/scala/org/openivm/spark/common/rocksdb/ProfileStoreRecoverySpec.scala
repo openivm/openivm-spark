@@ -6,12 +6,15 @@ import java.nio.file.{Files, Path}
 import org.openivm.spark.common.{FeatureGate, RefreshProfileCatalog}
 import org.openivm.spark.parity.base.{InterceptMode, IvmParitySpecBase}
 
-class ProfileStoreRecoverySpec extends IvmParitySpecBase("profile-recovery") with InterceptMode {
+abstract class ProfileStoreRecoveryBase(slug: String, profiling: Boolean, prefix: String)
+    extends IvmParitySpecBase(slug)
+    with InterceptMode {
   private val remote = new File(warehouseDir, "profile-remote")
   private val state  = new File(warehouseDir, "_openivm")
 
   override protected def extraSparkConf: Map[String, String] = Map(
-    FeatureGate.ProfileRefreshKey              -> "true",
+    FeatureGate.ProfileRefreshKey              -> profiling.toString,
+    FeatureGate.QueryLogEnabledKey             -> "true",
     FeatureGate.StateSyncUriKey                -> remote.toURI.toString,
     FeatureGate.StateSyncAsyncEnabledKey       -> "false",
     FeatureGate.StateSyncIncrementalEnabledKey -> "false"
@@ -25,27 +28,16 @@ class ProfileStoreRecoverySpec extends IvmParitySpecBase("profile-recovery") wit
 
   private def newest = new File(remote, ".openivm-state-sync/commits").list().filter(_.endsWith(".commit")).max
 
-  it("reports native corruption to a committed reader instead of waiting for a writer") {
-    val path = Files.createTempDirectory(new File(warehouseDir).toPath, "pr681-read-")
-    val db   = new OpenIvmRocksDB(path.toString, OpenIvmRocksDBConf.default, Seq("rows"))
-    try db.withSession(())
-    finally db.close()
-    Files.write(path.resolve("CURRENT"), Array.emptyByteArray)
-    val error = intercept[OpenIvmStateCorruptException] {
-      OpenIvmRocksDBRegistry.read(spark, path.toString, Set("rows"), None)(_.get("rows", Array[Byte](1)))
-    }
-    error.condition shouldBe "OPENIVM_STATE_CORRUPT"
-  }
-
-  Seq("MANIFEST-", ".sst", "CURRENT").zipWithIndex.foreach { case (kind, i) =>
+  protected def recoveryCase(kind: String, i: Int): Unit =
     it(s"recovers a damaged diagnostic $kind before refreshing pending input and publishing the next cut") {
-      val source = s"pr681_src_$i"
-      val view   = s"pr681_mv_$i"
+      val source = s"${prefix}_src_$i"
+      val view   = s"${prefix}_mv_$i"
       val query  = s"SELECT k, SUM(v) AS s FROM $source GROUP BY k"
       sql(s"CREATE TABLE $source (k INT, v INT) USING DELTA")
       sql(s"INSERT INTO $source VALUES (1,10),(2,20)")
       sql(s"CREATE MATERIALIZED VIEW $view REFRESH POLICY INCREMENTAL STRICT AS $query")
       refreshMv(view)
+      if (!profiling) requireEvidenceOnly()
       val version = mvDataVersion(view)
       sql(s"INSERT INTO $source VALUES (1,30)")
       OpenIvmStateSync.backupNow(spark)
@@ -70,7 +62,7 @@ class ProfileStoreRecoverySpec extends IvmParitySpecBase("profile-recovery") wit
       refreshMv(view)
       mvDataVersion(view) shouldBe repairedVersion
       assertMvCorrect(view, query)
-      RefreshProfileCatalog.scanAll(spark) should not be empty
+      if (profiling) RefreshProfileCatalog.scanAll(spark) should not be empty else requireEvidenceOnly()
       Seq(s"INSERT INTO $source VALUES (3,9)", s"UPDATE $source SET v=2 WHERE k=2", s"DELETE FROM $source WHERE k=1")
         .foreach { dml =>
           sql(dml)
@@ -78,5 +70,29 @@ class ProfileStoreRecoverySpec extends IvmParitySpecBase("profile-recovery") wit
           assertMvCorrect(view, query)
         }
     }
+
+  private def requireEvidenceOnly(): Unit = {
+    FeatureGate.profileRefreshEnabled(spark) shouldBe false
+    RefreshProfileCatalog.scanAll(spark).map(_.stepName).toSet shouldBe Set(RefreshProfileCatalog.EvidenceStep)
   }
+}
+
+class ProfileStoreRecoverySpec extends ProfileStoreRecoveryBase("profile-recovery", true, "pr681") {
+  it("reports native corruption to a committed reader instead of waiting for a writer") {
+    val path = Files.createTempDirectory(new File(warehouseDir).toPath, "pr681-read-")
+    val db   = new OpenIvmRocksDB(path.toString, OpenIvmRocksDBConf.default, Seq("rows"))
+    try db.withSession(())
+    finally db.close()
+    Files.write(path.resolve("CURRENT"), Array.emptyByteArray)
+    val error = intercept[OpenIvmStateCorruptException] {
+      OpenIvmRocksDBRegistry.read(spark, path.toString, Set("rows"), None)(_.get("rows", Array[Byte](1)))
+    }
+    error.condition shouldBe "OPENIVM_STATE_CORRUPT"
+  }
+
+  Seq("MANIFEST-", ".sst", "CURRENT").zipWithIndex.foreach { case (kind, i) => recoveryCase(kind, i) }
+}
+
+class EvidenceOnlyStoreRecoverySpec extends ProfileStoreRecoveryBase("evidence-only-recovery", false, "ev681") {
+  recoveryCase("MANIFEST-", 0)
 }
