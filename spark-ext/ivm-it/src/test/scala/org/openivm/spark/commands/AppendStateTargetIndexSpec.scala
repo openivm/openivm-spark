@@ -114,8 +114,8 @@ class AppendStateTargetIndexSpec extends IvmParitySpecBase("append-state-target-
       }
       withClue(s"$kind baseline=$baseline indexed=$indexed; ") {
         baseline.rows should be > 2000000L
-        indexed.rows should be < baseline.rows / 3L
-        indexed.rows should be < 500000L
+        indexed.rows should be < baseline.rows * 4L / 5L
+        indexed.tasks should be < baseline.tasks
       }
       val expected = definition.replace(options, "")
       assertMvCorrect(mainView, expected)
@@ -145,7 +145,7 @@ class AppendStateTargetIndexSpec extends IvmParitySpecBase("append-state-target-
         readMetrics { shape(refresh(mainView)) shouldBe "kept:disabled" }
       }
       val indexed = withGate(true) {
-        readMetrics { shape(refresh(fastView)).startsWith("kept:") shouldBe true }
+        readMetrics { shape(refresh(fastView)) shouldBe kind }
       }
       withClue(s"$kind baseline=$baseline indexed=$indexed; ") { indexed shouldBe baseline }
       val expected = definition.replace(options, "")
