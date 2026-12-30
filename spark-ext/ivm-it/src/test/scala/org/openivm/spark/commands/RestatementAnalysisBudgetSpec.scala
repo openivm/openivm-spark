@@ -17,7 +17,12 @@ class RestatementWindowObserver extends (SparkSessionExtensions => Unit) {
       new Rule[LogicalPlan] {
         override def apply(plan: LogicalPlan): LogicalPlan = {
           val count = RestatementWindowAnalyses.observed.get()
-          if (count != null && plan.output.exists(_.name == "rab_winner") && plan.exists(_.isInstanceOf[Window]))
+          if (
+            count != null && ((plan.output.exists(_.name == "rab_winner") && plan.exists(_.isInstanceOf[Window])) ||
+              (plan.output.map(_.name) == Seq("rab_plain") && plan.nodeName == "Project" && plan.children.exists(
+                _.nodeName == "Filter"
+              )))
+          )
             count.incrementAndGet()
           plan
         }
@@ -41,7 +46,7 @@ class RestatementAnalysisBudgetSpec extends IvmParitySpecBase("restatement-analy
     sql("INSERT INTO rab_scope VALUES (1),(2)")
     val query = """WITH ranked AS (SELECT k,v,row_number() OVER (PARTITION BY k ORDER BY v DESC) AS rn
                   |FROM (SELECT e.k,e.v FROM rab_events e JOIN rab_dim d ON e.k=d.k JOIN rab_scope s ON s.k=d.k) t) SELECT k AS rab_key,v AS rab_winner FROM ranked WHERE rn=1""".stripMargin
-    val key = """'openivm.contract.uniqueKey'='["rab_key"]', 'owner'='rab'"""
+    val key = """'openivm.contract.uniqueKey'='["rab_key"]', 'app.label'='rab'"""
     def declare(): Unit = sql(
       s"CREATE MATERIALIZED VIEW IF NOT EXISTS rab_latest TBLPROPERTIES " +
         s"('${MaterializedViewLifecycle.QueryHashKey}'='0123456789abcdef0123456789abcdef', $key) " +
@@ -77,6 +82,33 @@ class RestatementAnalysisBudgetSpec extends IvmParitySpecBase("restatement-analy
     }
     mvDataVersion("rab_latest") shouldBe version
     assertMvCorrect("rab_latest", query)
+  }
+
+  it("does not analyze a hash-matched plain column, but checks an input that now binds to a temp view") {
+    sql("CREATE TABLE rab_plain_src (rab_plain INT) USING DELTA")
+    sql("INSERT INTO rab_plain_src VALUES (1)")
+    val query = "SELECT rab_plain FROM rab_plain_src WHERE rab_plain > 0"
+    def declare(): Unit = sql(
+      s"CREATE MATERIALIZED VIEW IF NOT EXISTS rab_plain_mv TBLPROPERTIES " +
+        s"('${MaterializedViewLifecycle.QueryHashKey}'='0123456789abcdef0123456789abcdef') AS $query"
+    ).collect()
+    declare()
+    val version = mvDataVersion("rab_plain_mv")
+    val count   = new AtomicInteger()
+    RestatementWindowAnalyses.observed.set(count)
+    try {
+      declare()
+      count.get() shouldBe 0
+      sql("CREATE TEMP VIEW rab_plain_src AS SELECT 7 AS rab_plain")
+      count.set(0)
+      declare()
+      count.get() should be >= 1
+    } finally {
+      RestatementWindowAnalyses.observed.remove()
+      spark.catalog.dropTempView("rab_plain_src")
+    }
+    mvDataVersion("rab_plain_mv") shouldBe version
+    assertMvCorrect("rab_plain_mv", query)
   }
 
   it("refuses reserved explicit and star-expanded outputs even when the caller repeats the query hash") {

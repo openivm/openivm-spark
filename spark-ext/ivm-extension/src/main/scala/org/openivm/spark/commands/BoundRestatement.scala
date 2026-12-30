@@ -170,6 +170,8 @@ private[commands] object BoundRestatement {
           spark.catalog.currentCatalog(),
           spark.catalog.currentDatabase,
           FullSourceSnapshot.settings(spark),
+          meta.properties(MaterializedViewReplacement.RestatementSettingsKey),
+          meta.sourceSchemaFingerprint,
           target.metadata.id,
           target.metadata.schema.json,
           publicSchema.json,
