@@ -60,11 +60,21 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
 
   // Catalyst can project a computed partition expression under the window
   // and apply the same expression independently in the outer SELECT.
-  def partitionLocal(w: Window, key: Expression, expandProject: Boolean): Boolean = w.child match {
-    case p: Project if expandProject && key.references.subsetOf(p.outputSet) =>
-      def expand(e: Expression) = through(e, p.output, p.projectList)
-      functionOf(expand(key), w.partitionSpec.map(expand))
-    case _ => functionOf(key, w.partitionSpec)
+  def partitionLocal(w: Window, key: Expression, expandProject: Boolean): Boolean = {
+    // Catalyst puts windows with different orderings above one shared projection.
+    // Look through a sibling only for attributes it passes through unchanged.
+    @scala.annotation.tailrec
+    def local(child: LogicalPlan): Boolean = child match {
+      case sibling: Window
+          if expandProject && key.references.subsetOf(sibling.child.outputSet) &&
+            w.partitionSpec.forall(_.references.subsetOf(sibling.child.outputSet)) =>
+        local(sibling.child)
+      case p: Project if expandProject && key.references.subsetOf(p.outputSet) =>
+        def expand(e: Expression) = through(e, p.output, p.projectList)
+        functionOf(expand(key), w.partitionSpec.map(expand))
+      case _ => functionOf(key, w.partitionSpec)
+    }
+    local(w.child)
   }
 
   def equalities(

@@ -534,6 +534,36 @@ class GroupProjectionAffectedKeysCdfSpec extends IvmParitySpecBase("group-projec
       .count(r => r.viewName.endsWith(mv) && r.stepName == "ordered_partition_repair") shouldBe 2
   }
 
+  it("keeps an aliased history key through sibling windows with different orderings") {
+    sql("CREATE TABLE transitions(k INT, seq INT) USING DELTA")
+    sql("INSERT INTO transitions VALUES (1,1),(1,3),(2,2),(NULL,4),(3,1)")
+    val q = """WITH ranges AS (
+              | SELECT k,seq,LEAD(seq) OVER (PARTITION BY k ORDER BY seq) AS next_seq FROM transitions
+              |)
+              |SELECT a.k AS owner, a.seq, b.seq AS successor, COUNT(b.seq) OVER (PARTITION BY a.k) AS links,
+              |       ROW_NUMBER() OVER (PARTITION BY a.k ORDER BY a.seq, b.seq) AS pos
+              |FROM ranges a LEFT JOIN transitions b ON a.k = b.k AND a.next_seq = b.seq""".stripMargin
+    val mv = "chain_links"
+    sql(s"CREATE MATERIALIZED VIEW $mv REFRESH POLICY INCREMENTAL STRICT AS $q")
+    val version = mvDataVersion(mv)
+    sql("INSERT INTO transitions VALUES (1,2),(NULL,5)")
+    refreshMv(mv)
+    assertMvCorrect(mv, q)
+    sql("UPDATE transitions SET k=2,seq=5 WHERE k=1 AND seq=2")
+    refreshMv(mv)
+    assertMvCorrect(mv, q)
+    spark.read
+      .format("delta")
+      .option("readChangeFeed", "true")
+      .option("startingVersion", version + 1)
+      .load(mvDataLocation(mv))
+      .where("owner=3")
+      .count() shouldBe 0L
+    RefreshProfileCatalog
+      .scanAll(spark)
+      .count(r => r.viewName.endsWith(mv) && r.stepName == "ordered_partition_repair") shouldBe 2
+  }
+
   it("reranks projected and distinct keys and replaces a removed partition winner") {
     sql("CREATE TABLE rank_runs(k INT,seq INT,v STRING) USING DELTA")
     sql("INSERT INTO rank_runs VALUES(NULL,0,'zero'),(1,1,'first'),(1,3,'second'),(2,2,'other')")
