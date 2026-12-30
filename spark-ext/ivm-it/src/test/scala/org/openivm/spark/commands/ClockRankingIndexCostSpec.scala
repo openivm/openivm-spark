@@ -9,7 +9,13 @@ import java.util.concurrent.atomic.AtomicLong
 import com.fasterxml.jackson.databind.ObjectMapper
 import org.apache.hadoop.fs.Path
 import org.apache.spark.OpenIvmCostCountBus
-import org.apache.spark.scheduler.{SparkListener, SparkListenerEvent, SparkListenerStageSubmitted, SparkListenerTaskEnd}
+import org.apache.spark.scheduler.{
+  SparkListener,
+  SparkListenerEvent,
+  SparkListenerStageCompleted,
+  SparkListenerStageSubmitted,
+  SparkListenerTaskEnd
+}
 import org.apache.spark.sql.WindowNettedFeedReadsAccess
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.delta.DeltaLog
@@ -18,7 +24,7 @@ import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanExec, QueryStag
 import org.apache.spark.sql.execution.columnar.InMemoryTableScanExec
 import org.apache.spark.sql.execution.exchange.ReusedExchangeExec
 import org.apache.spark.sql.execution.ui.SparkListenerSQLExecutionEnd
-import org.openivm.spark.common.FeatureGate
+import org.openivm.spark.common.{FeatureGate, RefreshProfileCatalog}
 import org.openivm.spark.common.rocksdb.OpenIvmRocksDBRegistry
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
@@ -61,6 +67,8 @@ class ClockRankingIndexCostSpec extends IvmParitySpecBase("clock-ranking-index-c
     val taskBytes    = new AtomicLong()
     val stages       = mutable.Map.empty[(Int, Int), (String, Seq[(String, String)])]
     val stageInputs  = mutable.Map.empty[(Int, Int), (Long, Long)]
+    val stageTimes   = mutable.Map.empty[(Int, Int), (Option[Long], Option[Long])]
+    val taskTimes    = mutable.Map.empty[(Int, Int), (Long, Long, Long)]
     private val seen = Collections.newSetFromMap(new IdentityHashMap[SparkPlan, java.lang.Boolean]())
     private def visit(plan: SparkPlan): Unit = plan match {
       case p: AdaptiveSparkPlanExec => visit(p.executedPlan)
@@ -87,6 +95,10 @@ class ClockRankingIndexCostSpec extends IvmParitySpecBase("clock-ranking-index-c
         info.name    -> info.rddInfos.map(r => r.name -> r.callSite).toSeq
       )
     }
+    override def onStageCompleted(event: SparkListenerStageCompleted): Unit = {
+      val info = event.stageInfo
+      stageTimes.update(info.stageId -> info.attemptNumber(), info.submissionTime -> info.completionTime)
+    }
     override def onTaskEnd(event: SparkListenerTaskEnd): Unit =
       Option(event.taskMetrics).foreach { metrics =>
         taskRows.addAndGet(metrics.inputMetrics.recordsRead)
@@ -94,6 +106,8 @@ class ClockRankingIndexCostSpec extends IvmParitySpecBase("clock-ranking-index-c
         val key           = event.stageId -> event.stageAttemptId
         val (rows, bytes) = stageInputs.getOrElse(key, 0L -> 0L)
         stageInputs.update(key, (rows + metrics.inputMetrics.recordsRead) -> (bytes + metrics.inputMetrics.bytesRead))
+        val (run, cpu, gc) = taskTimes.getOrElse(key, (0L, 0L, 0L))
+        taskTimes.update(key, (run + metrics.executorRunTime, cpu + metrics.executorCpuTime, gc + metrics.jvmGCTime))
       }
   }
 
@@ -132,18 +146,21 @@ class ClockRankingIndexCostSpec extends IvmParitySpecBase("clock-ranking-index-c
       val sc       = spark.sparkContext
       OpenIvmCostCountBus.drain(sc)
       sc.addSparkListener(reads)
-      val start = System.nanoTime()
+      val startedAt = System.currentTimeMillis()
+      val start     = System.nanoTime()
       try {
         body
         OpenIvmCostCountBus.drain(sc)
       } finally sc.removeSparkListener(reads)
-      val wall  = (System.nanoTime() - start) / 1000000L
-      val log   = DeltaLog.forTable(spark, mvDataLocation(view))
-      val after = log.update()
-      val added = after.allFiles.collect().filterNot(f => old(f.path))
-      val json  = new ObjectMapper()
+      val wall    = (System.nanoTime() - start) / 1000000L
+      val endedAt = System.currentTimeMillis()
+      val log     = DeltaLog.forTable(spark, mvDataLocation(view))
+      val after   = log.update()
+      val added   = after.allFiles.collect().filterNot(f => old(f.path))
+      val json    = new ObjectMapper()
       val stageLines = reads.stageInputs.toSeq.sortBy(_._1).map { case ((id, attempt), (rows, bytes)) =>
-        val (name, rdds) = reads.stages(id -> attempt)
+        val (name, rdds)   = reads.stages(id -> attempt)
+        val (run, cpu, gc) = reads.taskTimes(id -> attempt)
         val node = json
           .createObjectNode()
           .put("day", day)
@@ -154,6 +171,15 @@ class ClockRankingIndexCostSpec extends IvmParitySpecBase("clock-ranking-index-c
           .put("name", name)
           .put("rows", rows)
           .put("bytes", bytes)
+          .put("executor_run_ms", run)
+          .put("executor_cpu_ns", cpu)
+          .put("jvm_gc_ms", gc)
+          .put("phase_start_ms", startedAt)
+          .put("phase_end_ms", endedAt)
+        reads.stageTimes.get(id -> attempt).foreach { case (submitted, completed) =>
+          submitted.foreach(value => node.put("stage_submission_ms", value))
+          completed.foreach(value => node.put("stage_completion_ms", value))
+        }
         val lineage = node.putArray("rdds")
         rdds.foreach { case (rdd, site) => lineage.addObject().put("name", rdd).put("callSite", site) }
         node.toString
@@ -243,5 +269,22 @@ class ClockRankingIndexCostSpec extends IvmParitySpecBase("clock-ranking-index-c
         rows.last._2 should be < rows.head._2 / 2L
       }
     }
+    val json = new ObjectMapper()
+    val profiles = RefreshProfileCatalog.scanAll(spark).map { row =>
+      json
+        .createObjectNode()
+        .put("refresh_id", row.refreshId)
+        .put("view", row.viewName)
+        .put("timestamp", row.profileTimestamp.toString)
+        .put("step_order", row.stepOrder)
+        .put("step", row.stepName)
+        .put("duration_ms", row.durationMs)
+        .put("detail", row.detail)
+        .toString
+    }
+    Files.write(
+      Paths.get(s"target/clock-ranking-index-profile-${spark.version}.jsonl"),
+      (profiles.mkString("\n") + "\n").getBytes(StandardCharsets.UTF_8)
+    )
   }
 }
