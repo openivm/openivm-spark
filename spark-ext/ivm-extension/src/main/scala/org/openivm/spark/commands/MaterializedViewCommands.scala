@@ -11300,8 +11300,9 @@ case class RefreshMaterializedViewCommand(
         refuseLenientFileReads()
 
       // Validate before even a memoized net-zero decision, then reuse the checked relation for feed reads.
+      val unlockedRows = StatementRelations.tables(spark, projectionFeeds.keys.filterNot(resolvedCdf.contains).toSeq)
       val projectionRows = projectionFeeds.map { case (source, end) =>
-        source -> projectionSource(source, end, resolvedCdf.get(source).map(_.rows).getOrElse(spark.table(source)))
+        source -> projectionSource(source, end, resolvedCdf.get(source).map(_.rows).getOrElse(unlockedRows(source)))
       }
       verifyQuietWrappers()
       lazy val ordinaryCdf = cdfChangeBatches.filterNot(b => layoutBatches.contains(b.baseTable))
@@ -14066,13 +14067,20 @@ case class RefreshMaterializedViewCommand(
                 meta.properties.getOrElse(SparkExpressionPrepass.RestoredInitialLoadProperty, meta.querySql)
               val query   = joinedCut.bind(StatementSnapshots.frame(spark, physicalSql).queryExecution.analyzed)
               val lookups = meta.sourceTables.filterNot(_ == batch.baseTable)
+              val pure = lookups.forall(upstreamView(_, MvCatalog.lookupForRelation(spark, _)).isDefined) &&
+                MvDeterminism.varyingExpressions(query).isEmpty &&
+                !query.exists(_.expressions.exists(_.exists(FullSourceSnapshot.changesWithoutCommit)))
               for {
-                log <- DeltaTableVersion.deltaLogOption(spark, batch.baseTable)
-                if lookups.forall(upstreamView(_, MvCatalog.lookupForRelation(spark, _)).isDefined)
-                if MvDeterminism.varyingExpressions(query).isEmpty &&
-                  !query.exists(_.expressions.exists(_.exists(FullSourceSnapshot.changesWithoutCommit)))
-                inserts <- projectionAppends(batch)(readCdfAppends(batch, log, log.update().metadata.id))
-                rows    <- AppendOnlyProjection.projectCdfAppends(spark, query, batch.baseTable, inserts, lookups)
+                // The collected cut names the log to read. Writing checks again that the source still resolves to it.
+                inserts <-
+                  if (!pure) None
+                  else
+                    projectionAppends(batch)(
+                      DeltaTableVersion
+                        .deltaLogOption(spark, batch.baseTable)
+                        .flatMap(log => readCdfAppends(batch, log, log.update().metadata.id))
+                    )
+                rows <- AppendOnlyProjection.projectCdfAppends(spark, query, batch.baseTable, inserts, lookups)
                 target = spark.read.format("delta").load(meta.location).schema
                 if rows.schema.fields.map(f => f.name -> f.dataType).toSeq ==
                   target.fields.map(f => f.name -> f.dataType).toSeq
@@ -21624,7 +21632,7 @@ case class RefreshMaterializedViewCommand(
     val sourceDeltaView = StagingDeltaView.deltaViewName(meta.sourceTables.head)
     if (!spark.catalog.tableExists(sourceDeltaView)) return Left("no_source_delta_view")
     val target = MvCommandHelper.sqlIdent(targetId)
-    val schema = spark.table(target).schema
+    val schema = StatementSnapshots.table(spark, target).schema
     val appended = spark
       .table(quoteCol(sourceDeltaView))
       .where(col(CdfChangePropagation.SignColumn) > 0)
@@ -21899,12 +21907,12 @@ case class RefreshMaterializedViewCommand(
   ): Option[WindowSuffixSql] =
     windowSuffixShape(meta).flatMap { shape =>
       try {
-        val mvCols     = spark.table(MvCommandHelper.sqlIdent(targetId)).columns.toSeq
+        val mvCols     = StatementSnapshots.table(spark, MvCommandHelper.sqlIdent(targetId)).columns.toSeq
         val sourceCols = StatementSnapshots.table(spark, meta.sourceTables.head).columns.toSeq
         // This shortcut evaluates the user query, which cannot synthesize
         // native hidden ROWS positions. Keep the native refresh program when
         // the backing table has columns absent from the public result.
-        val publicCols = spark.table(MvCommandHelper.sqlIdent(name)).columns.toSeq
+        val publicCols = StatementSnapshots.table(spark, MvCommandHelper.sqlIdent(name)).columns.toSeq
         if (
           windowSuffixProvable(StatementSnapshots.frame(spark, meta.querySql).queryExecution.analyzed, shape) &&
           mvCols.nonEmpty &&
@@ -22095,7 +22103,7 @@ case class RefreshMaterializedViewCommand(
   ): Option[String] =
     boundedRankShape(meta).flatMap { shape =>
       try {
-        val mvCols     = spark.table(MvCommandHelper.sqlIdent(targetId)).columns.toSeq
+        val mvCols     = StatementSnapshots.table(spark, MvCommandHelper.sqlIdent(targetId)).columns.toSeq
         val sourceCols = StatementSnapshots.table(spark, meta.sourceTables.head).columns.toSeq
         if (
           mvCols.nonEmpty &&

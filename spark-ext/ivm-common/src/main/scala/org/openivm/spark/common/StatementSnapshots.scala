@@ -143,6 +143,22 @@ object StatementSnapshots {
       rows(current, spark, UnresolvedRelation(spark.sessionState.sqlParser.parseMultipartIdentifier(name)))
     }
 
+  /** [[table]] of `id` when the statement has resolved that session-catalog table since its last lock and its log has
+    * loaded no other snapshot since. It takes no look at the catalog: the name may be bound to another table by now,
+    * so a caller checks the name again before it writes what it read.
+    */
+  private[common] def resolved(spark: SparkSession, id: TableIdentifier): Option[DataFrame] = {
+    val same = spark.sessionState.conf.resolver
+    val name = "spark_catalog" +: id.database.toSeq :+ id.table
+    for {
+      current    <- Option(scope.get)
+      (_, known) <- current.relations.find(_._1 eq spark)
+      parts <- known.collectFirst {
+        case ((parts, None), relation) if parts.corresponds(name)(same(_, _)) && unchanged(relation) => parts
+      }
+    } yield rows(current, spark, UnresolvedRelation(parts))
+  }
+
   private def rows(current: Scope, spark: SparkSession, parsed: LogicalPlan): DataFrame = {
     val relations = current.relations.collectFirst { case (session, known) if session eq spark => known }.getOrElse {
       val known: Relations = mutable.Map.empty

@@ -141,10 +141,8 @@ object DeltaCommitClassifier {
     * @param own      ids of the Delta transactions a refresh started
     */
   private[spark] def ownWrites(deltaLog: DeltaLog, version: Long, own: Set[String]): Option[OwnWrites] = {
-    val latest = deltaLog.update().version
     val commits = deltaLog
       .getChanges(version + 1L, failOnDataLoss = true)
-      .takeWhile(_._1 <= latest)
       .map { case (v, actions) => evidenceActions(deltaLog, v, actions.toVector) }
       .filter(_.exists {
         case info: CommitInfo => info.txnId.exists(own.contains)

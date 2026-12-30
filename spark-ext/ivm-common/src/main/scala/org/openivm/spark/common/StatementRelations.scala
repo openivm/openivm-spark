@@ -4,6 +4,7 @@ import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.catalog.CatalogTable
 import org.apache.spark.sql.catalyst.expressions.SubqueryExpression
 import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, View}
+import org.apache.spark.sql.delta.DeltaLog
 import org.apache.spark.sql.delta.files.TahoeLogFileIndex
 import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, LogicalRelation}
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
@@ -11,6 +12,7 @@ import org.apache.spark.sql.{DataFrame, SparkSession}
 
 import java.util.Locale
 
+import scala.collection.mutable
 import scala.util.Try
 
 /** The relations a statement reads by name, analyzed again only when the catalog or a Delta log changed.
@@ -35,6 +37,13 @@ private[spark] object StatementRelations {
     * that is not kept is analyzed when it is asked for, and fails there as `spark.table` does.
     */
   def tables(spark: SparkSession, names: Seq[String]): String => DataFrame = {
+    // A table the statement resolved as part of a query is kept too, and checked below as any other kept one.
+    for {
+      kept <- StatementSnapshots.relations(spark).toSeq
+      name <- names.distinct
+      id   <- identifier(spark, name) if !kept.contains(id)
+      rows <- StatementSnapshots.resolved(spark, id)
+    } keep(kept, id, rows.queryExecution.analyzed)
     val asked   = System.currentTimeMillis()
     val current = registered(spark, names).filter { case (_, plan) => atHead(plan, asked) }
     name =>
@@ -44,10 +53,25 @@ private[spark] object StatementRelations {
           val rows = spark.table(name)
           val plan = rows.queryExecution.analyzed
           for (kept <- StatementSnapshots.relations(spark); id <- identifier(spark, name))
-            if (entries(plan).exists(_.headOption.exists(isEntry(_, id)))) kept(id) = plan else kept -= id
+            keep(kept, id, plan)
           rows
       }
   }
+
+  private def keep(kept: mutable.Map[TableIdentifier, LogicalPlan], id: TableIdentifier, plan: LogicalPlan): Unit =
+    if (entries(plan).exists(_.headOption.exists(isEntry(_, id)))) kept(id) = plan else kept -= id
+
+  /** The Delta log of each of `names` that the statement resolved to a table, not a view, since its last lock. As for
+    * [[StatementSnapshots.resolved]], a caller checks the names again before it writes what it read.
+    */
+  def resolvedLogs(spark: SparkSession, names: Seq[String]): Map[String, DeltaLog] =
+    (for {
+      name <- names.distinct
+      id   <- identifier(spark, name)
+      rows <- StatementSnapshots.resolved(spark, id)
+      plan = rows.queryExecution.analyzed if !plan.exists(_.isInstanceOf[View])
+      log <- DeltaTableVersion.deltaLogFromPlan(plan)
+    } yield name -> log).toMap
 
   /** The kept analyses of those of `names` that the catalog still registers as they were analyzed. The Delta tables
     * they read are the ones the names resolve to now, but may have newer commits than the analysis read.
