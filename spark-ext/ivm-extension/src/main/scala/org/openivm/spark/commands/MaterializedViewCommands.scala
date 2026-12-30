@@ -5711,7 +5711,7 @@ case class CreateMaterializedViewCommand(
               val globalStrict =
                 refreshPolicy == RefreshPolicy.IncrementalStrict && Incrementalization.hasUnpartitionedWindow(analyzed)
               if (skipped.nonEmpty && !globalStrict)
-                throw new DeltaInputs.SkipPlanRequired(skipped, "no signed Delta input plan")
+                throw DeltaInputs.skipRefusal(spark, analyzed, qualNames, skipped, properties)
               val finding = Incrementalization.noInputPlan(analyzed, qualNames)
               throw Incrementalization.refusal(sqlIdent(name), refreshPolicy, finding.code, Seq(finding))
           }

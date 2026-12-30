@@ -155,9 +155,11 @@ private[commands] object ClockWindow extends PredicateHelper {
           UnboundedInput,
           s"input ${large.input} is not bounded by a lower-bound clock window such as " +
             "`event_time >= current_timestamp() - INTERVAL 168 HOURS`, so each refresh would read it whole, and its " +
-            s"${human(large.bytes)} exceed ${admission.limitSetting} (${human(admission.limit)}). " +
+            s"${large.bytes} bytes (${human(large.bytes)}) exceed ${admission.limitSetting} " +
+            s"(${human(admission.limit)}, limit in bytes: ${admission.limit}). " +
             large.unmaintained.fold("")(why => s"It isn't kept as aggregate state instead because $why. ") +
-            "Bound its rows by such a window, read it through a smaller view, or raise the limit."
+            "Bound its rows by such a window, read it through a smaller view, or raise the limit with " +
+            s"the per-view TBLPROPERTIES setting '$LookupLimitProperty'."
         )
       }
       .orElse(admission.oversizedProbes.headOption.map { large =>

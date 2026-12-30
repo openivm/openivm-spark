@@ -322,7 +322,8 @@ object MvDryCompile {
           Seq.empty,
           outputSchema,
           analyzed,
-          analyzed
+          analyzed,
+          clockWindow = DeltaInputs.rejectedClock(spark, analyzed, qualNames, properties)
         )
       case _ =>
     }
