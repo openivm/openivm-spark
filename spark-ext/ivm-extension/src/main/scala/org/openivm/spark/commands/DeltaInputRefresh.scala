@@ -1,6 +1,7 @@
 package org.openivm.spark.commands
 
 import com.fasterxml.jackson.databind.{JsonNode, ObjectMapper}
+import com.fasterxml.jackson.databind.node.ObjectNode
 import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.{AnalysisException, SparkSession}
 import org.apache.spark.sql.catalyst.TableIdentifier
@@ -813,6 +814,41 @@ private[commands] object DeltaInputRefresh {
     }
   }
 
+  /** An empty interval need not erase the evidence of the last committed interval. Compare every state/proof field,
+    * allowing only that empty report and an absent zero compensation count; retain the original encoding on reuse.
+    */
+  private def sameIdleInputState(before: String, after: String): Boolean = {
+    if (before == after) return true
+    val prior      = json.readTree(before)
+    val next       = json.readTree(after)
+    val oldSources = prior.path("sources").elements().asScala.toVector
+    val newSources = next.path("sources").elements().asScala.toVector
+    val ranges     = Seq("accepted_ranges", "skipped_ranges", "maintenance_ranges", "overwrites")
+    if (oldSources.size != newSources.size) return false
+    val idle = oldSources.zip(newSources).forall {
+      case (old, node: ObjectNode)
+          if old.path("name") == node.path("name") && old.path("version") == node.path("version") &&
+            node.path("start_version") == node.path("version") &&
+            ranges.forall(k => node.path(k).isArray && node.path(k).size() == 0) &&
+            !node.has("skipped_commits") && !node.has("first_skipped") =>
+        (ranges ++ Seq("start_version", "skipped_commits", "first_skipped")).foreach { key =>
+          Option(old.get(key)) match {
+            case Some(value) => node.set[JsonNode](key, value)
+            case None        => node.remove(key)
+          }
+        }
+        true
+      case _ => false
+    }
+    next match {
+      case node: ObjectNode if !prior.has("skipped_compensation") =>
+        val empty = json.createObjectNode().put("generations", 0).put("bytes", 0)
+        if (node.path("skipped_compensation") == empty) node.remove("skipped_compensation")
+      case _ =>
+    }
+    idle && prior == next
+  }
+
   private def result(
       meta: MvMetadata,
       cut: CdfCreateSnapshots.Captured,
@@ -1416,21 +1452,38 @@ private[commands] object DeltaInputRefresh {
         }
       }
     }
+    def finishQuiet(completed: Result, recoveryFree: Boolean): Result = {
+      val quiet = completed.outcome == "no_pending_deltas" && staged.isEmpty && deferredRepair.isEmpty &&
+        recoveryFree && !resume && lag.isEmpty && !EvaluationClock.dependsOn(query)
+      val properties =
+        if (quiet && sameIdleInputState(meta.properties(Property), completed.meta.properties(Property)))
+          completed.meta.properties.updated(Property, meta.properties(Property))
+        else completed.meta.properties
+      // A clock-independent definition at the identical cut has no new state to publish. Keep its last evaluated
+      // clock only after all source, target and scope proofs; changing any other property still finalizes.
+      val unchanged = quiet && completed.meta.copy(
+        properties = properties ++ meta.properties.get(ClockedCdf.Property).map(ClockedCdf.Property -> _)
+      ) == meta && RetainedDeltaRows.pending(spark, view).isEmpty
+      if (unchanged) completed.copy(meta = meta, unchangedState = true) else completed
+    }
     // An idle cut publishes no rows and no cursor, so it keeps an unproven legacy vector as recorded.
     val idle = rebuild.isEmpty && lag.isEmpty && !EvaluationClock.dependsOn(query) && pinned.versions == positions &&
       consumed == positions && published.isEmpty
     if (legacyExact && idle) {
       committed.verify(spark)
       scope.verifyRoots(spark)
-      return result(
-        meta,
-        committed,
-        base,
-        meta.properties(Property),
-        program.state(ClockedCdf.Property),
-        "no_pending_deltas",
-        None,
-        scope
+      return finishQuiet(
+        result(
+          meta,
+          committed,
+          base,
+          meta.properties(Property),
+          program.state(ClockedCdf.Property),
+          "no_pending_deltas",
+          None,
+          scope
+        ),
+        recoveryFree = rebuild.isEmpty
       )
     }
     if (rebuild.isEmpty) proveExact
@@ -1609,15 +1662,7 @@ private[commands] object DeltaInputRefresh {
               else "maintenance_only"
             )
         val completed = result(meta, cut.pinned, base, cut.encoded, clock, outcome, reason, scope)
-        val quiet = outcome == "no_pending_deltas" && staged.isEmpty && deferredRepair.isEmpty &&
-          cut.recoveryReason.isEmpty && !resume && lag.isEmpty && !EvaluationClock.dependsOn(query)
-        // A clock-independent definition at the identical cut has no new state to publish. Keep its last evaluated
-        // clock only after all source, target and scope proofs above; changing any other property still finalizes.
-        val unchanged = quiet && completed.meta.copy(
-          properties =
-            completed.meta.properties ++ meta.properties.get(ClockedCdf.Property).map(ClockedCdf.Property -> _)
-        ) == meta && RetainedDeltaRows.pending(spark, view).isEmpty
-        if (unchanged) completed.copy(meta = meta, unchangedState = true) else completed
+        finishQuiet(completed, recoveryFree = cut.recoveryReason.isEmpty)
       case update: ClockedCdf.Update =>
         val ready = target.update()
         require(ready.version == base && ready.metadata.id == tableId, "Delta subscription target changed before write")

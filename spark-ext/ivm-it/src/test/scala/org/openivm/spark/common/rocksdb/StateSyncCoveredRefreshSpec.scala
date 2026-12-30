@@ -1,18 +1,8 @@
 package org.openivm.spark.common.rocksdb
 
-import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.catalyst.TableIdentifier
-import org.apache.spark.sql.delta.DeltaLog
-import org.openivm.spark.commands.{CdfCreateSnapshots, DeltaInputs, EvaluationClock, MvCommandHelper}
-import org.openivm.spark.common.{
-  CdfWatermarkCatalog,
-  ChangeWatermark,
-  DeltaSourcePolicy,
-  FeatureGate,
-  MvCatalog,
-  MvMetadata,
-  RefreshProfileCatalog
-}
+import org.openivm.spark.commands.{EvaluationClock, LatestDistinctOutputCdfSpec}
+import org.openivm.spark.common.{FeatureGate, MvCatalog, RefreshProfileCatalog}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 import java.io.{File, IOException}
@@ -229,68 +219,106 @@ class StateSyncCoveredRefreshSpec extends IvmParitySpecBase("state-sync-covered"
       receipt.capturedMutationGeneration.foreach(_ should be >= receipt.requestedMutationGeneration)
     }
 
-    for (maintenance <- Seq("OPTIMIZE", "VACUUM"))
-      it(s"reuses an unchanged legacy-exact publication immediately after $maintenance and applies the next change") {
-        val src  = s"sscr_legacy_${maintenance.toLowerCase}"
-        val view = src + "_mv"
-        sql(s"CREATE TABLE $src (part INT, stamp INT, id INT, note STRING) USING DELTA")
-        sql(s"INSERT INTO $src VALUES (1,1,1,'a')")
-        sql(s"INSERT INTO $src VALUES (1,1,2,'b')")
-        val input = s"default.$src WITH ('changeFeedMode'='cdf','skipChangeCommits'='false')"
-        val body =
-          s"""WITH p AS (SELECT max(part) AS part FROM $input),
+    newDriver()
+    (changed ++ unchanged).foreach { case (name, query) => assertMvCorrect(name, query) }
+  }
+
+  for (maintenance <- Seq("OPTIMIZE", "VACUUM"))
+    it(s"reuses an unchanged legacy-exact publication immediately after $maintenance and applies the next change") {
+      val src  = s"sscr_legacy_${maintenance.toLowerCase}"
+      val view = src + "_mv"
+      sql(s"CREATE TABLE $src (part INT, stamp INT, id INT, note STRING) USING DELTA")
+      sql(s"INSERT INTO $src VALUES (1,1,1,'a')")
+      sql(s"INSERT INTO $src VALUES (1,1,2,'b')")
+      val input = s"default.$src WITH ('changeFeedMode'='cdf','skipChangeCommits'='false')"
+      val body =
+        s"""WITH p AS (SELECT max(part) AS part FROM $input),
              | s AS (SELECT a.part, max(a.stamp) AS stamp FROM $input a
              | JOIN p ON a.part=p.part GROUP BY a.part)
              | SELECT DISTINCT t.id,hex(t.note) AS note FROM $input t JOIN s ON t.part=s.part AND t.stamp=s.stamp
              | WHERE t.id > 0""".stripMargin
-        sql(s"CREATE MATERIALIZED VIEW $view REFRESH POLICY INCREMENTAL STRICT AS $body")
-        MvCommandHelper.withSessionConf(spark, Map("spark.databricks.delta.vacuum.logging.enabled" -> "true")) {
-          sql(s"$maintenance $src").collect()
-        }
-        // Reproduce the exact maintenance cut recorded by a release before the byte-exact decoder marker.
-        val id      = TableIdentifier(view)
-        val created = MvCatalog.lookup(spark, id).get
-        val source  = created.sourceTables.head
-        val query   = sql(created.querySql).queryExecution.analyzed
-        val schemas = MvCommandHelper.collectSourceSchemas(query)._2
-        val end     = CdfCreateSnapshots.capture(spark, created.sourceTables, schemas, Nil, query)
-        val program = DeltaInputs.program(spark, created.querySql, query, created.sourceTables, Some(created))
-        val target  = DeltaLog.forTable(spark, new Path(created.location)).update()
-        val cut     = DeltaInputs.collect(spark, created, query, end, None, program, target)
-        DeltaInputs.unmarkedExact(cut.encoded, Some(source)) shouldBe true
-        val cursor =
-          MvMetadata.changeWatermarkProperties(Map(source -> ChangeWatermark.DeltaVersion(end.versions(source))))
-        MvCatalog.updateProperties(
-          spark,
-          id,
-          created.properties.updated(DeltaSourcePolicy.Property, cut.encoded) ++ cursor
-        )
-        CdfWatermarkCatalog.putAll(spark, view, Map(source -> end.versions(source)))
-        OpenIvmStateSync.backupNow(spark)
+      sql(s"CREATE MATERIALIZED VIEW $view REFRESH POLICY INCREMENTAL STRICT AS $body")
+      // Reproduce the exact maintenance cut recorded by a release before the byte-exact decoder marker.
+      LatestDistinctOutputCdfSpec.maintainLegacy(spark, view, s"$maintenance $src")
+      val id = TableIdentifier(view)
+      OpenIvmStateSync.backupNow(spark)
+      val published = commits
+      val recorded  = MvCatalog.lookup(spark, id).get
+      receipts.clear()
+      durableWrites {
+        (1 to 3).foreach(_ => refreshMv(view))
+      } shouldBe empty
+      MvCatalog.lookup(spark, id).get shouldBe recorded
+      commits shouldBe published
+      receipts.asScala.size shouldBe 3
+      receipts.asScala.map(_.outcome).toSet shouldBe Set("reused_committed_coverage")
+      receipts.asScala.foreach(_.acknowledged shouldBe true)
+      assertMvCorrect(view, s"SELECT id,hex(note) AS note FROM $src")
+
+      sql(s"INSERT INTO $src VALUES (1,1,3,CAST(X'80' AS STRING))")
+      durableWrites(refreshMv(view)) should not be empty
+      commits.last should not be published.last
+      assertMvCorrect(view, s"SELECT id,hex(note) AS note FROM $src")
+      newDriver()
+      assertMvCorrect(view, s"SELECT id,hex(note) AS note FROM $src")
+    }
+
+  for (mode <- Seq("cdf", "log"))
+    it(s"reuses the first $mode idle after each changed cut without a follow-up publication") {
+      val src  = s"sscr_first_$mode"
+      val view = src + "_mv"
+      val skip = mode == "log"
+      sql(s"CREATE TABLE $src (id INT, v INT) USING DELTA")
+      sql(s"INSERT INTO $src VALUES (1,10)")
+      sql(s"INSERT INTO $src VALUES (2,20)")
+      sql(
+        s"CREATE MATERIALIZED VIEW $view REFRESH POLICY INCREMENTAL STRICT AS " +
+          s"SELECT id,v FROM $src WITH ('changeFeedMode'='$mode','skipChangeCommits'='$skip')"
+      )
+      def idle(): Unit = {
         val published = commits
-        val recorded  = MvCatalog.lookup(spark, id).get
+        val before    = MvCatalog.lookup(spark, TableIdentifier(view)).get
         receipts.clear()
-        durableWrites {
-          (1 to 3).foreach(_ => refreshMv(view))
-        } shouldBe empty
-        MvCatalog.lookup(spark, id).get shouldBe recorded
+        val writes = durableWrites((1 to 3).foreach(_ => refreshMv(view)))
+        val after  = MvCatalog.lookup(spark, TableIdentifier(view)).get
+        val changed = (before.properties.keySet ++ after.properties.keySet)
+          .filter(k => before.properties.get(k) != after.properties.get(k))
+          .toSeq
+          .sorted
+          .map(k => s"$k: ${before.properties.get(k)} -> ${after.properties.get(k)}")
+        withClue(changed.mkString("\n")) { writes shouldBe empty }
+        after shouldBe before
         commits shouldBe published
         receipts.asScala.size shouldBe 3
-        receipts.asScala.map(_.outcome).toSet shouldBe Set("reused_committed_coverage")
-        receipts.asScala.foreach(_.acknowledged shouldBe true)
-        assertMvCorrect(view, s"SELECT id,hex(note) AS note FROM $src")
-
-        sql(s"INSERT INTO $src VALUES (1,1,3,CAST(X'80' AS STRING))")
-        durableWrites(refreshMv(view)) should not be empty
-        commits.last should not be published.last
-        assertMvCorrect(view, s"SELECT id,hex(note) AS note FROM $src")
-        newDriver()
-        assertMvCorrect(view, s"SELECT id,hex(note) AS note FROM $src")
+        receipts.asScala.foreach(_.reused shouldBe true)
       }
-
-    newDriver()
-    (changed ++ unchanged).foreach { case (name, query) => assertMvCorrect(name, query) }
-  }
+      idle()
+      Seq(s"OPTIMIZE $src", s"VACUUM $src", s"DELETE FROM $src WHERE id=1", s"INSERT INTO $src VALUES (3,30)").foreach {
+        change =>
+          val previous = spark.conf.getOption("spark.databricks.delta.vacuum.logging.enabled")
+          spark.conf.set("spark.databricks.delta.vacuum.logging.enabled", "true")
+          try sql(change).collect()
+          finally
+            previous.fold(spark.conf.unset("spark.databricks.delta.vacuum.logging.enabled"))(
+              spark.conf.set("spark.databricks.delta.vacuum.logging.enabled", _)
+            )
+          refreshMv(view)
+          idle()
+          assertMvCorrect(
+            view,
+            if (skip)
+              "SELECT 1 AS id,10 AS v UNION ALL SELECT 2,20" +
+                (if (change.startsWith("INSERT")) " UNION ALL SELECT 3,30" else "")
+            else s"SELECT id,v FROM $src"
+          )
+      }
+      newDriver()
+      assertMvCorrect(
+        view,
+        if (skip) "SELECT 1 AS id,10 AS v UNION ALL SELECT 2,20 UNION ALL SELECT 3,30"
+        else s"SELECT id,v FROM $src"
+      )
+    }
 
   it("publishes a clock-dependent subscription even when advancing its clock leaves its rows unchanged") {
     sql("CREATE TABLE sscr_clock_src (id INT, seen TIMESTAMP) USING DELTA")

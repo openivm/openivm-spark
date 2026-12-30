@@ -586,8 +586,15 @@ barrier. Writes that change nothing, such as an empty batch, are not counted.
 A clock-independent view over Delta inputs keeps its recorded evaluation clock
 when REFRESH proves the identical source cut, target version and metadata, with
 no pending recovery, cursor repair or input resume. It skips that redundant
-catalog write and can reuse covered acknowledgment. All source, target and scope
-checks still run. Clock-dependent definitions, changed input cuts (including
+catalog write and can reuse covered acknowledgment, including an older exact
+CDF cut whose maintenance advance predates the byte-exact decoder marker. Its
+idle exit preserves that legacy cut rather than rewriting only its clock.
+An idle subscription also keeps the last committed interval report (start
+version and accepted/skipped/maintenance ranges), instead of publishing a
+second generation just to replace that report with an empty interval. Every
+input identity, version, retained proof, nonzero compensation count and other
+metadata field must still match; the original report is retained, not discarded.
+All source, target and scope checks still run. Clock-dependent definitions, changed input cuts (including
 maintenance or skipped commits), and recovery still finalize and publish their
 state; a no-write target alone never grants a publication exemption.
 A maintenance pass that compacts a store or retires its old commit manifests is
