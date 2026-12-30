@@ -311,23 +311,28 @@ Clock changes can affect compaction locality. Recovery uses the complete
 segment IDs, source versions, parent links and digests independently of
 clock order.
 
-**Driver native memory.** Writable and read-only RocksDB stores share a
-strict 128 MiB block-cache budget per JVM by default, including index and
-filter blocks. A shared write-buffer manager charges memtables to the same
-cache and triggers flushing at one quarter of the budget (32 MiB by default).
-Override the startup JVM option `-Dopenivm.rocksdb.memory.maxBytes=256m`
-(minimum `16m`) to change the cap; this is not a session-level Spark SQL
-setting. The shared native owners live for the JVM lifetime, so closing one
-store cannot invalidate resources used by another or by a later reopen.
+**Driver native memory (bounded by default).** Writable and read-only
+RocksDB stores share a strict 512 MiB block-cache budget per JVM by default,
+including index and filter blocks. A shared write-buffer manager limits
+aggregate memtables to the lesser of one quarter of the cache budget and
+32 MiB (32 MiB by default). Override the startup JVM option
+`-Dopenivm.rocksdb.memory.maxBytes=512m` (minimum `16m`) to change the cap; this
+is not a session-level Spark SQL setting. Shared native owners live for the
+JVM lifetime, so closing one store cannot invalidate another or a later reopen.
 
 In a local 854-store fixture, the 128 MiB budget cut after-read memtable
 usage from about 3.6 GB to 36 MB and increased median elapsed time by
-22–23% across Spark 3.5 and 4.1. Larger tested budgets did not improve the
-median. The cap bounds shared block-cache and write-buffer allocations, not
-total process RSS: per-store RocksDB structures, pinned blocks, in-flight
-writes, handles and JVM memory still need headroom. With the budget enabled, retained payload point
-reads do not fill the shared cache and new retained-block SSTs use a
-whole-key Bloom filter. Existing key encoding and files do not need a rebuild.
+22–23% across Spark 3.5 and 4.1; larger budgets did not improve that fixture's
+median. A separate 40-view publication-cost A/B measured a 40-refresh small-
+change cycle at 152.5 s / 156.5 s for the 512 MiB cache with 32 MiB write-buffer
+cap, versus 137.4 s / 145.4 s unbounded on Spark 4.1 / 3.5. A 2 GiB cache was
+165.4 s / 131.5 s. These are fixture results, not production refresh timings;
+the harness did not capture RocksDB stall/compaction counters or peak native
+memory. The cap bounds shared cache/write-buffer allocations, not total process
+RSS: per-store structures, pinned blocks, in-flight writes, handles and JVM
+memory still need headroom. With the budget enabled, retained payload point
+reads do not fill the shared cache and new retained-block SSTs use a whole-key
+Bloom filter. Existing key encoding and files do not need a rebuild.
 
 Publication takes a RocksDB checkpoint and never requests compaction.
 RocksDB schedules automatic compaction per column family. Separately, the
