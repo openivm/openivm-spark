@@ -5140,7 +5140,7 @@ object SparkRefreshRewriter {
 
   // Backreferences require the NULL probe to use the identical columns and relation,
   // including any literals inside an inline query.
-  private val NullSafePartitionMembership =
+  private[spark] val NullSafePartitionMembership =
     (raw"""(?s)\(openivm_target\.($SqlColumnIdentifier) IN \(SELECT openivm_aff\.($SqlColumnIdentifier) """ +
       raw"""FROM ($SqlColumnIdentifier|\(SELECT .+?\)) openivm_aff\) OR \(openivm_target\.\1 IS NULL AND """ +
       raw"""EXISTS \(SELECT 1 FROM \3 openivm_aff WHERE openivm_aff\.\2 IS NULL\)\)\)""").r
