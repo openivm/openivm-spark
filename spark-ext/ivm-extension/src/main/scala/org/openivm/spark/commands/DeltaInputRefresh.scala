@@ -878,11 +878,12 @@ private[commands] object DeltaInputRefresh {
       expectedScope: Option[String],
       resume: Boolean
   ): Option[ReviewedCut] = {
+    // A renamed input must stop even an unguarded replay before it restores the target.
+    val query = analyzed(spark, meta)
     if (
       spark.conf.getOption(FeatureGate.SkipOnResetKey).isEmpty &&
       spark.conf.getOption(FeatureGate.SkipAcceptResetKey).isEmpty
     ) return None
-    val query                    = analyzed(spark, meta)
     val (sources, schemas, _, _) = MvCommandHelper.collectSourceSchemas(query)
     require(sources == meta.sourceTables, "Delta input lineage changed")
     val program = DeltaInputs.program(spark, meta.querySql, query, sources, Some(meta))
@@ -946,23 +947,19 @@ private[commands] object DeltaInputRefresh {
     }
   }
 
-  /** The query of `meta`, a view with a Delta subscription, analyzed now. A query that no longer resolves because a
-    * whole-table replacement of an input dropped a column it reads fails naming that replacement.
-    */
+  /** An unresolved column can be a renamed input or an incompatible whole-table replacement. */
   def analyzed(spark: SparkSession, meta: MvMetadata): LogicalPlan =
     try spark.sql(meta.querySql).queryExecution.analyzed
     catch {
-      case unresolved: AnalysisException => throw replacement(spark, meta, unresolved).getOrElse(unresolved)
+      case unresolved: AnalysisException => throw inputChange(spark, meta, unresolved).getOrElse(unresolved)
     }
 
-  /** The first whole-table replacement, after the version a refresh of `meta` last read, that changed a column one of
-    * its inputs is read for, with `cause`, the failure it explains.
-    */
-  private def replacement(
+  // Reuse the planner on failure only: a missing column prevents the ordinary query-based contract check.
+  private def inputChange(
       spark: SparkSession,
       meta: MvMetadata,
       cause: Throwable
-  ): Option[DeltaSourceChanges.IncompatibleReplacement] = {
+  ): Option[IllegalArgumentException] = {
     val read = SourceReadColumns.recorded(meta).map(_.read).getOrElse(Map.empty)
     json
       .readTree(meta.properties(Property))
@@ -988,13 +985,16 @@ private[commands] object DeltaInputRefresh {
             )
         } match {
           case scala.util.Failure(replaced: DeltaSourceChanges.IncompatibleReplacement) =>
-            val named = replaced.named(metaName(meta.name), name)
-            named.initCause(cause)
-            Some(named)
+            Some(replaced.named(metaName(meta.name), name))
+          case scala.util.Failure(changed: DeltaSourceChanges.ReadContractChange) =>
+            Some(changed.named(metaName(meta.name), name))
           case _ => None
         }
       }
-      .collectFirst { case Some(replaced) => replaced }
+      .collectFirst { case Some(change) =>
+        change.initCause(cause)
+        change
+      }
   }
 
   private def refresh(
@@ -1024,7 +1024,7 @@ private[commands] object DeltaInputRefresh {
           recordFingerprint(meta.name, meta.sourceSchemaFingerprint, fingerprint, properties)
       case drift =>
         val refused = schemaDrift(drift)
-        throw replacement(spark, meta, refused).getOrElse(refused)
+        throw inputChange(spark, meta, refused).getOrElse(refused)
     }
     val program   = DeltaInputs.program(spark, meta.querySql, query, sources, Some(meta))
     val target    = DeltaLog.forTable(spark, new Path(meta.location))
