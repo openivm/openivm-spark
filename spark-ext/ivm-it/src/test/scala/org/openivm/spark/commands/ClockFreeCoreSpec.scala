@@ -26,6 +26,24 @@ class ClockFreeCoreSpec extends IvmParitySpecBase("clock-free-core") with CdfMod
     split.bind(pinned.selectExpr("total", "kind").queryExecution.analyzed) shouldBe None
   }
 
+  it("proves recovered core SQL only against the recorded source schema") {
+    val name = "default.cfcs_recover"
+    sql(s"CREATE TABLE $name USING DELTA AS SELECT 4 AS n")
+    val schema = spark.table(name).schema
+    val pinned = StreamingDatasetAccess.fromInternalRows(spark, spark.sparkContext.emptyRDD, schema)
+    val query = s"""WITH core AS (SELECT SUM(n) AS total FROM $name)
+      |SELECT total, current_timestamp() AS as_of FROM core""".stripMargin
+    val inputs             = Map(name -> pinned)
+    def bound(sql: String) = AppendOnlyProjection.analyzeWithResolvedSources(spark, sql, inputs, Map(name -> name))
+    val parent             = bound(query).get
+    sql(s"DROP TABLE $name")
+    sql(s"CREATE TABLE $name USING DELTA AS SELECT 'new schema' AS replacement")
+    ClockFreeCore.split(spark, query, parent) shouldBe None
+    val recovered = ClockFreeCore.split(spark, query, parent, bound).get
+    recovered.bind(bound(recovered.coreSql).get).isDefined shouldBe true
+    ClockFreeCore.split(spark, query, parent, _ => None) shouldBe None
+  }
+
   it("does not lift a clock filter through an aggregate or treat a data join as a singleton clock") {
     sql("CREATE TABLE cfcs_unsafe (id INT, stamp TIMESTAMP) USING DELTA")
     val queries = Seq(

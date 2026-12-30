@@ -56,7 +56,26 @@ private[commands] object ClockFreeCore {
         case _ => None
       }
 
-  def split(spark: SparkSession, querySql: String, analyzed: LogicalPlan): Option[Split] = {
+  def split(spark: SparkSession, querySql: String, analyzed: LogicalPlan): Option[Split] =
+    split(
+      spark,
+      querySql,
+      analyzed,
+      sql => {
+        val candidate = spark.sessionState.executePlan(spark.sessionState.sqlParser.parseQuery(sql)).analyzed
+        Some(candidate).filter(_.exists(WindowRefreshSources.identifier(_).isDefined))
+      }
+    )
+
+  /** The supplied analyzer must prove each candidate reads the journaled inputs, not the live catalog.
+    * Schema-only bindings need not carry a catalog table on their leaves. None never retries live.
+    */
+  def split(
+      spark: SparkSession,
+      querySql: String,
+      analyzed: LogicalPlan,
+      analyzeCore: String => Option[LogicalPlan]
+  ): Option[Split] = {
     val plan = InlineCTE(alwaysInline = true)(analyzed)
     def permitted(e: Expression): Boolean = e.deterministic && !SubqueryExpression.hasSubquery(e) &&
       !e.exists(FullSourceSnapshot.changesWithoutCommit)
@@ -64,7 +83,7 @@ private[commands] object ClockFreeCore {
     val core = boundary(plan)
       .filter { p =>
         val names = p.output.map(_.name.toLowerCase(java.util.Locale.ROOT))
-        names.nonEmpty && names.distinct == names && p.exists(WindowRefreshSources.identifier(_).isDefined)
+        names.nonEmpty && names.distinct == names
       }
       .getOrElse(return None)
     val parsed =
@@ -144,16 +163,12 @@ private[commands] object ClockFreeCore {
     candidates.iterator
       .flatMap { sql =>
         try {
-          val candidate = InlineCTE(alwaysInline = true)(
-            spark.sessionState.executePlan(spark.sessionState.sqlParser.parseQuery(sql)).analyzed
-          )
-          if (
-            !hasClock(candidate) && layout(candidate) == layout(core) && definition(candidate).sameResult(
-              definition(core)
-            )
-          )
-            Some(new Split(sql, core, plan))
-          else None
+          analyzeCore(sql).filter(_.resolved).map(InlineCTE(alwaysInline = true)(_)).collect {
+            case candidate
+                if !hasClock(candidate) && layout(candidate) == layout(core) &&
+                  definition(candidate).sameResult(definition(core)) =>
+              new Split(sql, core, plan)
+          }
         } catch { case _: AnalysisException => None }
       }
       .take(1)
