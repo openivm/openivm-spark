@@ -4,7 +4,7 @@ import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.{DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.delta.DeltaLog
-import org.openivm.spark.common.LakehouseRoots
+import org.openivm.spark.common.{LakehouseRoots, MvMetadata}
 import org.openivm.spark.streaming.StreamingTableMetadata
 
 private[commands] object HiddenMvParent {
@@ -55,6 +55,34 @@ private[commands] object HiddenMvParent {
           snapshot.metadata.configuration.get(ReservedCreate.ConsumedKey).contains(consumed),
         "Hidden parent commit does not match its consumed child generation"
       )
+    }
+
+    def restoreRegistration(spark: SparkSession, meta: MvMetadata): Unit = {
+      validate(spark, meta.querySql, meta.location, meta.usesBackingDataTable)
+      require(
+        properties.forall { case (key, value) => meta.properties.get(key).contains(value) } &&
+          meta.properties.get(MvMetadata.TargetDeltaTableIdKey).contains(target.pair.parent.tableId),
+        "Hidden parent registration differs from its pair publication"
+      )
+      verifyCommit(spark, meta.location)
+      CreateCatalogPublicationAdmission.withPermit(spark) {
+        val present = MvCommandHelper.validateCatalogRegistration(
+          spark,
+          target.owner,
+          meta.location,
+          requireExists = false,
+          Some(target.pair.parent.tableId)
+        )
+        if (!present)
+          spark.sql(MvCommandHelper.createCatalogRegistrationSql(target.owner, meta.location))
+        MvCommandHelper.validateCatalogRegistration(
+          spark,
+          target.owner,
+          meta.location,
+          requireExists = true,
+          Some(target.pair.parent.tableId)
+        )
+      }
     }
   }
 

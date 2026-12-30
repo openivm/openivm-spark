@@ -3,6 +3,7 @@ package org.openivm.spark.commands
 import java.io.File
 
 import org.apache.hadoop.fs.Path
+import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.delta.DeltaLog
 import org.openivm.spark.common.{ChangeWatermark, MvCatalog, MvMetadata, RefreshPolicy, RewriteLineage}
@@ -107,6 +108,22 @@ class HiddenMvParentSpec extends IvmParitySpecBase("hidden-mv-parent") with CdfM
         val before = MvCatalog.lookupStored(spark, parent)
         publish()
         assert(MvCatalog.lookupStored(spark, parent) == before)
+        if (!interrupted) {
+          sql(s"DROP TABLE ${parent.unquotedString}")
+          val foreign = new File(warehouseDir, prefix + "-foreign").toURI.toString
+          sql(s"CREATE TABLE ${parent.unquotedString} USING DELTA LOCATION '$foreign' AS SELECT 7 AS foreign_id")
+          intercept[AnalysisException](publish())
+          val held        = spark.table(parent.unquotedString)
+          val foreignRows = spark.sql("SELECT 7 AS foreign_id")
+          assert(held.exceptAll(foreignRows).count() == 0L)
+          assert(foreignRows.exceptAll(held).count() == 0L)
+          assert(MvCatalog.lookupStored(spark, parent) == before)
+          sql(s"DROP TABLE ${parent.unquotedString}")
+          publish()
+          val restored = spark.table(parent.unquotedString)
+          assert(restored.exceptAll(expected).count() == 0L)
+          assert(expected.exceptAll(restored).count() == 0L)
+        }
       }
     }
   }

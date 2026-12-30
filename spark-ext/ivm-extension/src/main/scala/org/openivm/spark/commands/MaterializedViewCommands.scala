@@ -5406,6 +5406,7 @@ case class CreateMaterializedViewCommand(
         MaterializedViewReplacement.requireNoPendingSwap(spark, name, found)
         found
       } else MaterializedViewReplacement.recoverHeld(spark, name, found)
+      live.foreach(meta => HiddenMvParent.active(name).foreach(_.restoreRegistration(spark, meta)))
       live.map(MaterializedViewLifecycle.requireAttached(spark, name, _))
     } match {
       case Some(meta) if replacing.isDefined =>
