@@ -49,6 +49,57 @@ class HiddenMvTargetSpec extends IvmParitySpecBase("hidden-mv-target") with CdfM
     val refusal = intercept[IllegalArgumentException](RefreshMaterializedViewCommand(child).run(spark))
     assert(refusal.getMessage.contains("HIDDEN_MATERIALIZED_VIEW"))
     intercept[IllegalArgumentException](DropMaterializedViewCommand(child, ifExists = true).run(spark))
+    intercept[IllegalArgumentException](VerifyMaterializedViewCommand(child, None).run(spark))
+    intercept[IllegalArgumentException](ShowRefreshEligibilityCommand(child, "").run(spark))
+    intercept[IllegalArgumentException](
+      AlterMaterializedViewSetRefreshPolicyCommand(child, RefreshPolicy.Full).run(spark)
+    )
+    exact()
+  }
+
+  it("maintains a private grouped join with HAVING as groups enter and leave") {
+    sql("CREATE TABLE hmt_sales (id INT, amount BIGINT) USING DELTA")
+    sql("CREATE TABLE hmt_lookup (id INT, label STRING) USING DELTA")
+    sql("INSERT INTO hmt_sales VALUES (1, 10), (1, 20), (2, 5)")
+    sql("INSERT INTO hmt_lookup VALUES (1, 'one'), (2, 'two')")
+    val query =
+      """SELECT l.label, SUM(s.amount) AS total
+        |FROM hmt_sales s JOIN hmt_lookup l ON s.id = l.id
+        |GROUP BY l.label HAVING SUM(s.amount) > 15""".stripMargin
+    val parent = TableIdentifier("hmt_join_parent", Some("default"))
+    val child  = TableIdentifier("hmt_join_child", Some("default"))
+    val pair = ReservedCreate.reservePair(
+      spark,
+      query,
+      new File(warehouseDir, "join-parent").toURI.toString,
+      new File(warehouseDir, "join-child").toURI.toString
+    )
+    val target = HiddenMvTarget.Target(parent, child, pair)
+    HiddenMvTarget(spark, target) {
+      CreateMaterializedViewCommand(
+        child,
+        spark.sessionState.sqlParser.parseQuery(query),
+        target.properties,
+        ifNotExists = true,
+        Some("delta"),
+        query,
+        refreshPolicy = RefreshPolicy.IncrementalStrict,
+        inputDefaults = false
+      ).run(spark)
+    }
+    def exact(): Unit = {
+      val expected = spark.sql(query)
+      val actual   = spark.read.format("delta").load(pair.child.path).select("label", "total")
+      assert(actual.exceptAll(expected).count() == 0L)
+      assert(expected.exceptAll(actual).count() == 0L)
+      assert(!spark.catalog.tableExists("default.hmt_join_child"))
+      assert(!spark.catalog.tableExists("default.hmt_join_child__ivm_data"))
+    }
+    exact()
+    sql("DELETE FROM hmt_sales WHERE id = 1 AND amount = 20")
+    sql("UPDATE hmt_lookup SET label = 'renamed' WHERE id = 2")
+    sql("INSERT INTO hmt_sales VALUES (2, 40)")
+    HiddenMvTarget(spark, target)(RefreshMaterializedViewCommand(child).run(spark))
     exact()
   }
 }
