@@ -8016,6 +8016,7 @@ case class ShowRefreshEligibilityCommand(name: TableIdentifier, expectedQueryHas
   override def run(spark: SparkSession): Seq[Row] = LakehouseRoots.command(spark, dryRun = true)(probe(spark))
 
   private def probe(spark: SparkSession): Seq[Row] = {
+    HiddenMvTarget.requireAccess(spark, name)
     LakehouseRoots.bind(spark, name, "Materialized view")
     val target = MvCommandHelper.sqlIdent(name)
     evaluate(spark, MvCatalog.lookupReadOnly(spark, name))(
@@ -15925,7 +15926,7 @@ case class RefreshMaterializedViewCommand(
                 else None
               SparkRefreshRewriter.rewrite(
                 compiledSql = compiled.sql,
-                mvName = mergeTargetId,
+                mvName = HiddenMvTarget.identifier(mergeTargetId),
                 mvLocation = meta.location,
                 viewLogicalName = compiled.maintenanceViewName(name.table),
                 sourceTempViews = tempViewShortNames.map(n => n -> s"openivm_delta_$n").toMap,

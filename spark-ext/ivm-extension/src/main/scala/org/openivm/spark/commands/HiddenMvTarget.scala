@@ -27,8 +27,11 @@ private[commands] object HiddenMvTarget {
 
   def path(name: TableIdentifier): Option[String] = active(name).map(_.pair.child.path)
 
+  def identifier(name: TableIdentifier): TableIdentifier =
+    path(name).fold(name)(location => TableIdentifier(location, Some("delta")))
+
   def sql(name: TableIdentifier): Option[String] =
-    path(name).map(location => s"delta.`${location.replace("`", "``")}`")
+    path(name).map(location => s"`delta`.`${location.replace("`", "``")}`")
 
   def requireAccess(spark: SparkSession, name: TableIdentifier): Unit =
     MvCatalog.lookupReadOnly(spark, name).filter(_.properties.contains(OwnerKey)).foreach { meta =>

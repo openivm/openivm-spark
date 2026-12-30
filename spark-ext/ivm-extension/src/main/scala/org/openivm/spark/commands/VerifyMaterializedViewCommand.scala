@@ -37,6 +37,7 @@ case class VerifyMaterializedViewCommand(name: TableIdentifier, refreshId: Optio
   override val output: Seq[Attribute] = VerifyMaterializedView.schema
 
   override def run(spark: SparkSession): Seq[Row] = {
+    HiddenMvTarget.requireAccess(spark, name)
     LakehouseRoots.bindForRead(spark, name, "Materialized view")
     Seq(VerifyMaterializedView.verify(spark, name, refreshId))
   }
