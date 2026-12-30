@@ -77,7 +77,6 @@ object BroadcastBoundedSides {
   // A window can nominate its own staged key set even when automatic broadcasts are disabled.
   private[optimizer] def domainBudget(plan: LogicalPlan): Option[Long] = plan match {
     case leaf: LogicalRDD         => leaf.getTagValue(MeasuredDomain)
-    case leaf: LocalRelation      => leaf.getTagValue(MeasuredDomain)
     case _: Filter | _: Project   => domainBudget(plan.children.head)
     case stage: LogicalQueryStage => domainBudget(stage.logicalPlan)
     case _                        => None

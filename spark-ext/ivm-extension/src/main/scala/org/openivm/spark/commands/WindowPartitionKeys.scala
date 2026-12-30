@@ -606,35 +606,6 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         }
         .fold(0L -> 0L)((a, b) => (a._1 + b._1) -> (if (a._2 > budget - b._2) budget else a._2 + b._2))
 
-  private final case class KeyMeasurement(size: Long, bytes: Long, local: Option[Vector[InternalRow]])
-
-  private def measureKeys(data: RDD[InternalRow], budget: Long, localBytes: Long): KeyMeasurement = {
-    val maxRows                     = 256
-    def add(a: Long, b: Long): Long = if (a > budget - b) budget else a + b
-    data
-      .mapPartitions { rows =>
-        var size  = 0L
-        var bytes = 0L
-        var kept  = Option(Vector.empty[InternalRow])
-        rows.foreach { row =>
-          size += 1L
-          bytes = row match {
-            case value: UnsafeRow => add(bytes, value.getSizeInBytes.toLong.min(budget))
-            case _                => budget
-          }
-          if (size > maxRows || bytes >= localBytes) kept = None
-          else kept = kept.map(_ :+ row)
-        }
-        Iterator.single(KeyMeasurement(size, bytes, kept))
-      }
-      .fold(KeyMeasurement(0L, 0L, Some(Vector.empty))) { (a, b) =>
-        val size  = a.size + b.size
-        val bytes = add(a.bytes, b.bytes)
-        val kept  = if (size > maxRows || bytes >= localBytes) None else for { l <- a.local; r <- b.local } yield l ++ r
-        KeyMeasurement(size, bytes, kept)
-      }
-  }
-
   private val KeyCount = TreeNodeTag[Long]("openivm.window.keyCount")
 
   // The filter of more keys than this would itself be megabytes.
@@ -674,8 +645,8 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
 
   // A computed key can grow after staging. Only a simple subset or rename preserves the measured bound.
   private def measuredDomain(keys: LogicalPlan): Boolean = keys match {
-    case leaf: LogicalRDD if leaf.getTagValue(BroadcastBoundedSides.MeasuredDomain).isDefined    => true
-    case leaf: LocalRelation if leaf.getTagValue(BroadcastBoundedSides.MeasuredDomain).isDefined => true
+    case leaf: LogicalRDD if leaf.getTagValue(BroadcastBoundedSides.MeasuredDomain).isDefined =>
+      true
     case Project(fields, child) =>
       val attrs = fields.collect {
         case a: Attribute           => a
@@ -1106,22 +1077,11 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
           if (forWrite || measure) Long.MaxValue
           else if (forKeys) math.max(small, broadcastBudget)
           else broadcastBudget
-        // Bound task results as well as the final local relation (512 partitions * 64 KiB).
-        val KeyMeasurement(size, bytes, kept) =
-          if (forKeys && small > 0L && data.getNumPartitions <= 512) measureKeys(data, budget, small.min(65536L))
-          else {
-            val (size, bytes) = stagedSize(data, budget)
-            KeyMeasurement(size, bytes, None)
-          }
+        val (size, bytes) = stagedSize(data, budget)
         profile.appendStep(s"${name}_stage", s"rows=$size", (System.nanoTime() - start) / 1000000L)
         val result = StreamingDatasetAccess.fromInternalRows(spark, data, frame.schema)
         val relation =
-          if (kept.nonEmpty) {
-            val plan = LocalRelation(result.queryExecution.analyzed.output, kept.get)
-            plan.setTagValue(BroadcastBoundedSides.MeasuredDomain, small)
-            data.unpersist()
-            StreamingDatasetAccess.ofRows(spark, plan)
-          } else if (forKeys && bytes >= small) unmeasuredKeys(result, size)
+          if (forKeys && bytes >= small) unmeasuredKeys(result, size)
           else if (forKeys) measuredKeys(result, size, bytes, small)
           else if (size > 0 && bytes > 0 && bytes < broadcastBudget)
             sized(result, Statistics(sizeInBytes = bytes, rowCount = Some(size)))
