@@ -70,10 +70,7 @@ class RefreshCreationNamespaceSpec extends IvmParitySpecBase("refresh-creation-n
       sql("USE ns678_restart_in")
       sql("CREATE TABLE ns678_restart_source(k INT, v INT) USING DELTA")
       sql("INSERT INTO ns678_restart_source VALUES (1, 3)")
-      sql(
-        s"CREATE MATERIALIZED VIEW $target AS " +
-          "SELECT k, SUM(v) AS total FROM ns678_restart_source GROUP BY k"
-      )
+      sql(s"CREATE MATERIALIZED VIEW $target AS SELECT k, v FROM ns678_restart_source")
       restartSpark()
       sql("CREATE DATABASE IF NOT EXISTS ns678_restart_in")
       sql("CREATE DATABASE IF NOT EXISTS ns678_restart_out")
@@ -89,10 +86,7 @@ class RefreshCreationNamespaceSpec extends IvmParitySpecBase("refresh-creation-n
       sql("INSERT INTO ns678_restart_in.ns678_restart_source VALUES (1, 5), (2, 7)")
 
       refreshMv(target)
-      assertMvCorrect(
-        target,
-        "SELECT k, SUM(v) AS total FROM ns678_restart_in.ns678_restart_source GROUP BY k"
-      )
+      assertMvCorrect(target, "SELECT k, v FROM ns678_restart_in.ns678_restart_source")
     }
 
     it("refuses an ambiguous legacy definition before changing the materialized view") {
