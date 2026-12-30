@@ -103,12 +103,13 @@ ivmStatement
     ;
 
 createMaterializedView
-    : CREATE (OR REPLACE)? MATERIALIZED VIEW (IF NOT EXISTS)? multipartIdentifier
+    : CREATE (OR (REPLACE | refreshing=REFRESH))? MATERIALIZED VIEW (IF NOT EXISTS)? multipartIdentifier
       (USING tableProvider=identifier)?
       (TBLPROPERTIES tableProperties)?
       partitionedClause?
       clusterByClause?
       refreshPolicyClause?
+      fullRecompute=FULL?
       AS queryBody
     ;
 

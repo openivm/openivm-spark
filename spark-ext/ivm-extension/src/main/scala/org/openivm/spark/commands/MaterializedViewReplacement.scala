@@ -980,6 +980,38 @@ private[spark] object MaterializedViewReplacement extends Logging {
     cmd.partitionColumns.map(names.physical) == target.metadata.partitionColumns
   }
 
+  val InputBindings = "_ivm_create_or_refresh_sources"
+
+  def requireEquivalent(spark: SparkSession, cmd: CreateMaterializedViewCommand, meta: MvMetadata): Unit = {
+    def check(ok: Boolean, reason: String): Unit =
+      if (!ok) throw new IllegalStateException(s"CREATE OR REFRESH refused ${sqlIdent(cmd.name)}: $reason")
+    check(!meta.properties.contains(JournalKey), "replacement pending")
+    val owner = MaterializedViewLifecycle.liveOwnership(spark, cmd.name, meta)
+    check(owner.owned && owner.dataTableId.exists(meta.properties.get(MvMetadata.TargetDeltaTableIdKey).contains),
+      "target ownership or Delta identity is unproven")
+    if (meta.usesBackingDataTable) {
+      val public = org.openivm.spark.common.MvProjectionSource.projection(spark.table(sqlIdent(cmd.name)).queryExecution.analyzed)
+      check(public.exists(v => PublicProjectionLayout.verdict(spark, v, meta) == PublicProjectionLayout.Generated),
+        "public projection ownership is unproven")
+    }
+    check(cmd.refreshPolicy == meta.refreshPolicy && sameDefinition(spark, cmd, meta, recomputable = true),
+      "definition, policy, layout, keys or properties differ")
+    val analyzed = spark.sql(cmd.originalQueryText).queryExecution.analyzed
+    val (sources, schemas, _, _) = collectSourceSchemas(analyzed)
+    val saved = meta.properties.get(CdfCreateSnapshots.Property).orElse(meta.properties.get(InputBindings))
+    check(saved.isDefined, "no recorded physical input identities")
+    CdfCreateSnapshots.recorded(spark, CdfCreateSnapshots.decode(saved.get), sources, schemas, analyzed)
+    check(cmd.sourceOptions.nonEmpty == meta.properties.contains(DeltaSourcePolicy.Property), "subscription differs")
+    if (cmd.sourceOptions.nonEmpty) {
+      val rules = DeltaInputs.resolve(spark, analyzed, cmd.sourceOptions, sources, Some(cmd.name),
+        DeltaInputs.recordedPolicies(meta), defines = false)
+      val cut = CdfCreateSnapshots.capture(spark, sources, schemas, Nil, analyzed)
+      val scope = DeltaInputPlan.batch(spark, meta.name, cmd.originalQueryText, analyzed, cut, rules, Some(meta.properties))
+      check(scope.digest == DeltaInputs.definition(meta.properties) &&
+        meta.properties.get(MvMetadata.DefinitionIdentityKey).contains(scope.digest), "subscription contract differs")
+    }
+  }
+
   /** Whether `cmd` restates `meta`'s definition. With `declaring`, the unique key it declares may differ: that path
     * applies it to the view as it is (see [[MvColumnContract.redeclare]]). With `recomputable`, stored rows or a
     * recorded projection that an earlier build left apart from the definition do not make it another one: that path

@@ -2270,6 +2270,16 @@ before writing it, and name the column to alias. A view can't output
 adds to a read of a change data feed: EXPLAIN and CREATE refuse it with
 `MATERIALIZED_VIEW_RESERVED_COLUMN_NAME`.
 
+### CREATE OR REFRESH
+
+`CREATE OR REFRESH MATERIALIZED VIEW name [clauses] [FULL] AS query` creates
+an absent view or refreshes a proven, equivalent OpenIVM registration. Put
+`FULL` immediately before `AS` for a one-shot `REFRESH MATERIALIZED VIEW name
+FULL`; it does not change the stored refresh policy. Even with no pending
+input, the full request rebuilds in place. Plain tables, substituted views,
+unproven physical inputs and changed definitions are refused, not replaced.
+This is not a migration or takeover command. `IF NOT EXISTS` is not allowed.
+
 ### CREATE OR REPLACE
 
 `CREATE OR REPLACE MATERIALIZED VIEW` declares the complete desired state of a

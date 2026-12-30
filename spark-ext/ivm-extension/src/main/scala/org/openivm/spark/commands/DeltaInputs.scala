@@ -575,7 +575,8 @@ private[commands] object DeltaInputs extends Logging {
     def existing =
       try MvCatalog.lookupReadOnly(spark, create.name)
       catch { case error: IllegalStateException if incompleteRegistration(error) => None }
-    if (create.orReplace) existing.filter(MaterializedViewReplacement.sameDefinition(spark, create, _))
+    if (create.refreshExisting.isDefined) existing
+    else if (create.orReplace) existing.filter(MaterializedViewReplacement.sameDefinition(spark, create, _))
     else if (create.ifNotExists) existing
     else None
   }
