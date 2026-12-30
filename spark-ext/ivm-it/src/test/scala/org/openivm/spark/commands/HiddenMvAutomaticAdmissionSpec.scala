@@ -139,4 +139,37 @@ class HiddenMvAutomaticAdmissionSpec extends IvmParitySpecBase("hidden-mv-auto-a
     assert(actual.exceptAll(expected).count() == 0L)
     assert(expected.exceptAll(actual).count() == 0L)
   }
+
+  it("leaves a clocked maintained aggregate on the existing public path") {
+    sql(
+      "CREATE TABLE hmaa_kept (id INT, kind STRING, amount BIGINT) USING DELTA " +
+        "TBLPROPERTIES ('delta.enableChangeDataFeed'='true')"
+    )
+    sql("INSERT INTO hmaa_kept VALUES (1, 'a', 10), (2, 'b', 20)")
+    val name = TableIdentifier("hmaa_kept_mv", Some("default"))
+    val query =
+      "WITH params AS (SELECT current_timestamp() AS as_of), " +
+        "core AS (SELECT kind, MAX(amount) AS max_amount, COUNT(*) AS n FROM hmaa_kept GROUP BY kind) " +
+        "SELECT c.kind, c.max_amount, c.n, p.as_of FROM core c CROSS JOIN params p"
+    val statement = s"CREATE MATERIALIZED VIEW default.hmaa_kept_mv REFRESH POLICY INCREMENTAL STRICT AS $query"
+    val first     = Instant.parse("2025-01-01T00:00:00Z")
+    val second    = Instant.parse("2025-01-02T00:00:00Z")
+
+    def assertAt(at: Instant): Unit = {
+      val actual   = spark.table("default.hmaa_kept_mv")
+      val expected = spark.sql(query.replace("current_timestamp()", s"TIMESTAMP '${at.toString}'"))
+      assert(actual.exceptAll(expected).count() == 0L)
+      assert(expected.exceptAll(actual).count() == 0L)
+    }
+
+    EvaluationClock.withFixedClock(first)(sql(statement))
+    val meta = MvCatalog.lookupStored(spark, name).get
+    assert(meta.refreshType == RefreshTypeCode.ClockWindowRecompute)
+    assert(!HiddenMvAdmission.automatic(meta))
+    assertAt(first)
+
+    sql("INSERT INTO hmaa_kept VALUES (3, 'a', 42)")
+    EvaluationClock.withFixedClock(second)(sql("REFRESH MATERIALIZED VIEW default.hmaa_kept_mv"))
+    assertAt(second)
+  }
 }
