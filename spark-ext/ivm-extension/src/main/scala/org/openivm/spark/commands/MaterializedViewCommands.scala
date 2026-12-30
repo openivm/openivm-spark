@@ -10042,6 +10042,8 @@ case class RefreshMaterializedViewCommand(
           }
         if (completed.unchangedState) {
           DeltaInputPlan.remember(approval, completed.meta, completed.outcome, completed.reason)
+          DeltaInputs.retireReplaced(spark, completed.meta)
+          CommandConcurrencyInjection.maybeStopAfterRetainedRetire()
           profile.appendObservedSkip("metadata_post_sql", "reason=unchanged_subscription_state")
         }
         emitEnd(completed.outcome, meta.refreshTypeName, completed.intervals.size)
