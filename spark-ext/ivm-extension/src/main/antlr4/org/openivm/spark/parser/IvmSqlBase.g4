@@ -6,6 +6,8 @@
  *   CREATE [OR REPLACE] MATERIALIZED VIEW <multipart_identifier>
  *     [USING <provider>] [<table_clauses>] [CLUSTER BY (<cols>)] [REFRESH POLICY <policy>] AS <query>
  *
+ *   CREATE OR REFRESH MATERIALIZED VIEW <multipart_identifier> [<table_clauses>] [FULL] AS <query>
+ *
  *   REFRESH MATERIALIZED VIEW <multipart_identifier>
  *     [EXPECT QUERY HASH '<32-hex>' [EXPECT TABLE ID '<uuid>'] IF EXISTS]
  *
@@ -103,12 +105,13 @@ ivmStatement
     ;
 
 createMaterializedView
-    : CREATE (OR REPLACE)? MATERIALIZED VIEW (IF NOT EXISTS)? multipartIdentifier
+    : CREATE (OR (REPLACE | refreshing=REFRESH))? MATERIALIZED VIEW (IF NOT EXISTS)? multipartIdentifier
       (USING tableProvider=identifier)?
       (TBLPROPERTIES tableProperties)?
       partitionedClause?
       clusterByClause?
       refreshPolicyClause?
+      fullRecompute=FULL?
       AS queryBody
     ;
 
