@@ -79,6 +79,17 @@ safe ZIP entries/CRC in an isolated local staging directory before atomically
 publishing local state. Corrupt committed snapshots fail closed, without falling
 back to older or empty state. Incomplete generations are ignored.
 
+After verifying the archive, cold restore opens each native RocksDB store and
+checks its table checksums before installing the local root. This includes
+stores with no OpenIVM transaction manifest. If only `refresh_profile/rocksdb`
+fails native validation, restore moves that private copy to a sibling
+`.openivm-profile-quarantine-*` directory and logs its location. The original
+published archive is unchanged. Historical diagnostics, including the latest
+refresh evidence, are unavailable until new commands record evidence. The
+authoritative MV, staging and dependency stores never take this fallback.
+A committed reader that receives native corruption reports
+`OPENIVM_STATE_CORRUPT`, not a retryable writer conflict.
+
 On first use of `spark.openivm.stateSync.uri`, an empty local root restores
 the latest committed snapshot. Without the setting, the first command that names
 a view or streaming table in a lakehouse binds the application to that
