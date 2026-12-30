@@ -9902,8 +9902,20 @@ case class RefreshMaterializedViewCommand(
         emitEnd("schema_drift", meta.refreshTypeName, pendingDeltasForFailure)
         val (column, expected, actual) = verdict match {
           case SourceFingerprint.Widened(source, read, now) =>
-            (source, read.toSeq.sorted.mkString("[", ", ", "]"), now.toSeq.sorted.mkString("[", ", ", "]"))
-          case SourceFingerprint.Changed(fresh) => ("source schema fingerprint", meta.sourceSchemaFingerprint, fresh)
+            (source, read.size.toString, s"${now.size}: ${now.toSeq.sorted.mkString(", ")}")
+          case SourceFingerprint.Changed(_) =>
+            val changes = DeltaInputRefresh.changedFields(spark, meta)
+            changes.headOption match {
+              case Some(change) =>
+                val first  = change.fields.head
+                val key    = s"${change.input}.${first.path}"
+                val detail = changes.map(_.detail).mkString("; ")
+                first.before match {
+                  case Some(tpe) => (s"$key of type $tpe", "1", s"0 with the recorded type. $detail")
+                  case None      => (key, "0", s"1. $detail")
+                }
+              case None => ("the recorded input projection", "1", "no matching schema")
+            }
           case current: SourceFingerprint.Current =>
             throw new IllegalStateException(s"Unchanged Delta inputs reported as drift: $current")
         }

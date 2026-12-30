@@ -1,5 +1,6 @@
 package org.openivm.spark.parity
 
+import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.openivm.spark.commands.MaterializedViewLifecycle
 import org.openivm.spark.common.{CdfWatermarkCatalog, DeltaSourceChanges, DeltaTableVersion, FeatureGate, MvCatalog}
@@ -114,5 +115,49 @@ class DeltaInputColumnDriftSpec extends IvmParitySpecBase("delta-input-column-dr
     refused()
     sql(s"INSERT INTO $source VALUES (3,'later','z')")
     refused()
+  }
+
+  it("names the version and field types of a projected widening and a nested addition before any write") {
+    val (small, large) = if (spark.version.startsWith("3.")) ("SMALLINT", "INT") else ("INT", "BIGINT")
+    def check(prefix: String, initial: String, next: String, detail: String): Unit = {
+      val source   = s"${prefix}_src"
+      val view     = s"${prefix}_mv"
+      val original = s"SELECT 1 AS k, $initial AS payload"
+      spark.sql(s"CREATE TABLE $source USING DELTA AS $original")
+      sql(
+        s"CREATE MATERIALIZED VIEW $view REFRESH POLICY INCREMENTAL STRICT AS SELECT k, payload FROM $source " +
+          "WITH ('changeFeedMode'='log','skipChangeCommits'='true')"
+      ).collect()
+      def state = {
+        val meta = MvCatalog.lookup(spark, TableIdentifier(view)).get
+        (meta, mvDataVersion(view), CdfWatermarkCatalog.getAll(spark, view, meta.sourceTables))
+      }
+      val before = state
+      if (prefix == "dicd_wide") sql(s"ALTER TABLE $source SET TBLPROPERTIES ('delta.enableTypeWidening'='true')")
+      def append(k: Int): Unit = spark
+        .sql(s"SELECT $k AS k, $next AS payload")
+        .write
+        .format("delta")
+        .mode("append")
+        .option("mergeSchema", "true")
+        .saveAsTable(source)
+      append(2)
+      val version = DeltaTableVersion.requireLatest(spark, source)
+      append(3)
+      val error = intercept[AnalysisException](sql(s"REFRESH MATERIALIZED VIEW $view").collect())
+      error.getMessage should include("INCOMPATIBLE_VIEW_SCHEMA_CHANGE")
+      error.getMessage should not include before._1.sourceSchemaFingerprint
+      if (!spark.version.startsWith("3.")) error.getSqlState shouldBe "51024"
+      error.getMessage should include(s"Delta input default.$source at version $version: $detail")
+      state shouldBe before
+      assertMvCorrect(view, original)
+    }
+    check("dicd_wide", s"CAST(1 AS $small)", s"CAST(70000 AS $large)", s"`payload`: $small -> $large")
+    check(
+      "dicd_struct",
+      "named_struct('n', 1)",
+      "named_struct('n', 2, 'extra', 'x')",
+      "`payload`.`extra`: <absent> -> STRING"
+    )
   }
 }
