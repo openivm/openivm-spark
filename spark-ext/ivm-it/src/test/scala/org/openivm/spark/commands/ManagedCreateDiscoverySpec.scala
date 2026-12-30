@@ -10,10 +10,24 @@ import org.apache.spark.sql.types.StructType
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 object ManagedCreateDiscoveryDisk {
-  @volatile var onLog: Path => Unit = (_: Path) => ()
+  @volatile var opaqueStore             = false
+  @volatile var onMkdir: Path => Unit   = (_: Path) => ()
+  @volatile var onMissing: Path => Unit = (_: Path) => ()
+  @volatile var onLog: Path => Unit     = (_: Path) => ()
 }
 
 class ManagedCreateDiscoveryDisk extends LocalFileSystem {
+  override def getScheme: String = if (ManagedCreateDiscoveryDisk.opaqueStore) "abfss" else super.getScheme
+  override def exists(path: Path): Boolean = {
+    val exists = super.exists(path)
+    if (!exists) ManagedCreateDiscoveryDisk.onMissing(path)
+    exists
+  }
+  override def mkdirs(path: Path): Boolean = {
+    val result = super.mkdirs(path)
+    ManagedCreateDiscoveryDisk.onMkdir(path)
+    result
+  }
   override def listStatus(path: Path): Array[FileStatus] = {
     if (path.getName == "_delta_log") ManagedCreateDiscoveryDisk.onLog(path)
     super.listStatus(path)
@@ -78,6 +92,99 @@ class ManagedCreateDiscoverySpec extends IvmParitySpecBase("managed-create-disco
       retry.sql(s"REFRESH MATERIALIZED VIEW $view").collect()
       assertMvCorrect(view, body)
     }
+  }
+
+  Seq(false, true).foreach { parquet =>
+    it(s"creates over an unregistered logless directory (contains Parquet: $parquet)") {
+      val view     = s"mcd_stale_$parquet"
+      val src      = s"mcd_input_$parquet"
+      val location = new Path(s"$warehouseDir/Tables/$view")
+      val fs       = location.getFileSystem(spark.sessionState.newHadoopConf())
+      if (parquet) sql("SELECT 99 AS k").write.parquet(location.toString)
+      else fs.mkdirs(location) shouldBe true
+      sql(s"CREATE TABLE $src (k INT) USING DELTA")
+      sql(s"INSERT INTO $src VALUES (1), (1), (2)")
+      val body = s"SELECT k FROM $src"
+      sql(s"CREATE MATERIALIZED VIEW $view REFRESH POLICY INCREMENTAL STRICT AS $body").collect()
+      assertMvCorrect(view, body)
+      if (parquet) {
+        val saved    = new Path(s"$warehouseDir/Files/_ivm-create-residue")
+        val retained = fs.listStatus(saved).map(_.getPath.toString)
+        spark.read.parquet(retained.toIndexedSeq: _*).collect().toList shouldBe List(org.apache.spark.sql.Row(99))
+      }
+    }
+  }
+
+  it("refuses an occupied opaque destination before the staged data write") {
+    val view = "mcd_opaque"
+    val src  = "mcd_opaque_src"
+    val path = new Path(s"$warehouseDir/Tables/$view")
+    val fs   = path.getFileSystem(spark.sessionState.newHadoopConf())
+    fs.mkdirs(path) shouldBe true
+    val keep = new Path(path, "keep")
+    fs.create(keep, false).close()
+    sql(s"CREATE TABLE $src(k INT) USING DELTA")
+    val wrote = new AtomicBoolean()
+    ManagedCreateDiscoveryDisk.opaqueStore = true
+    try {
+      val error = intercept[Exception] {
+        CommandConcurrencyInjection.withBeforeCreateDataWrite { wrote.set(true) } {
+          sql(s"CREATE MATERIALIZED VIEW $view AS SELECT k FROM $src").collect()
+        }
+      }
+      error.getMessage should include("It may be a shortcut")
+      error.getMessage should include(path.toString)
+      wrote.get() shouldBe false
+    } finally ManagedCreateDiscoveryDisk.opaqueStore = false
+    fs.exists(keep) shouldBe true
+    spark.catalog.tableExists(view) shouldBe false
+  }
+
+  it("refuses a shortcut-like public directory without moving its pointer or target files") {
+    val view   = "mcd_shortcut"
+    val src    = "mcd_shortcut_src"
+    val root   = java.nio.file.Paths.get(warehouseDir.toString).toAbsolutePath
+    val target = java.nio.file.Files.createTempDirectory(root, "shortcut-target-")
+    val keep   = java.nio.file.Files.write(target.resolve("keep"), Array[Byte](42))
+    val link   = root.resolve(s"Tables/$view")
+    java.nio.file.Files.createDirectories(link.getParent)
+    java.nio.file.Files.createSymbolicLink(link, target)
+    sql(s"CREATE TABLE $src(k INT) USING DELTA")
+    intercept[Exception](sql(s"CREATE MATERIALIZED VIEW $view AS SELECT k FROM $src").collect())
+    java.nio.file.Files.isSymbolicLink(link) shouldBe true
+    java.nio.file.Files.readAllBytes(keep).toSeq shouldBe Seq[Byte](42)
+    spark.catalog.tableExists(view) shouldBe false
+  }
+
+  it("keeps a competing version zero intact when it appears during quarantine") {
+    val view     = "mcd_racing"
+    val src      = "mcd_racing_src"
+    val location = new Path(s"$warehouseDir/Tables/$view")
+    val fs       = location.getFileSystem(spark.sessionState.newHadoopConf())
+    fs.mkdirs(location) shouldBe true
+    sql(s"CREATE TABLE $src(k INT) USING DELTA")
+    val won      = new AtomicBoolean()
+    val prepared = new AtomicBoolean()
+    try {
+      ManagedCreateDiscoveryDisk.onMkdir = { path =>
+        if (path.getName == "_ivm-create-residue") prepared.set(true)
+      }
+      ManagedCreateDiscoveryDisk.onMissing = { path =>
+        if (
+          prepared
+            .get() && path.getName == "_delta_log" && path.getParent.getName == view && won.compareAndSet(false, true)
+        )
+          sql("SELECT 77 AS k").write.format("delta").mode("append").save(location.toString)
+      }
+      intercept[Exception](sql(s"CREATE MATERIALIZED VIEW $view AS SELECT k FROM $src").collect())
+    } finally {
+      ManagedCreateDiscoveryDisk.onMkdir = (_: Path) => ()
+      ManagedCreateDiscoveryDisk.onMissing = (_: Path) => ()
+    }
+    won.get() shouldBe true
+    fs.exists(new Path(location, "_delta_log/00000000000000000000.json")) shouldBe true
+    spark.read.format("delta").load(location.toString).collect().toList shouldBe List(org.apache.spark.sql.Row(77))
+    spark.catalog.tableExists(view) shouldBe false
   }
 
   it("publishes when Fabric discovers the complete public generation before named registration") {

@@ -6950,7 +6950,11 @@ case class CreateMaterializedViewCommand(
     // forensics — trades_history failed 24× over 87 minutes because the
     // location had non-Delta Parquet from a prior partial write).
     profile.timeStep("create_cleanup_stale_location") {
-      if (!skipCreate && stagedLoad.isEmpty) cleanupStaleMvLocation(spark, dataLocation)
+      if (!skipCreate) stagedLoad match {
+        case None => cleanupStaleMvLocation(spark, dataLocation)
+        case Some(staged) =>
+          ManagedCreateResidue.release(spark, dataIdent, new Path(dataLocation), staged)
+      }
     }
     val preexistingDeltaPath = profile.timeStep("create_probe_existing_delta_path") {
       DeltaTable.isDeltaTable(spark, dataLocation)
@@ -7128,6 +7132,13 @@ case class CreateMaterializedViewCommand(
               }
               if (!reusedDeltaPath) {
                 stagedLoad.foreach { path =>
+                  val dest = new Path(dataLocation)
+                  val fs   = dest.getFileSystem(spark.sessionState.newHadoopConf())
+                  if (fs.getScheme != "file" && fs.exists(dest))
+                    throw new IllegalStateException(
+                      s"Managed CREATE destination is occupied: $dest. It may be a shortcut. " +
+                        "Verify its ownership and shortcut status; remove it manually only if safe, then retry."
+                    )
                   require(
                     !path.getFileSystem(spark.sessionState.newHadoopConf()).exists(path),
                     "CREATE staging path exists"
@@ -7335,6 +7346,7 @@ case class CreateMaterializedViewCommand(
                           val dest    = new Path(dataLocation)
                           val fs      = dest.getFileSystem(conf)
                           require(registeredCatalogEntry(spark, dataIdent).isEmpty, "Managed CREATE name was claimed")
+                          require(!fs.exists(dest), s"Managed CREATE destination is occupied: $dest")
                           fs.mkdirs(dest.getParent)
                           org.apache.hadoop.fs.FileContext
                             .getFileContext(fs.getUri, conf)
@@ -22871,13 +22883,24 @@ private[spark] object MaterializedViewLifecycle extends org.apache.spark.interna
     (!held(relation) || MvCatalog.registeredWithoutDeltaTable(spark, relation, meta)) && wrapperOnly
   }
 
+  // Poll only after this DROP proved ownership; never repeat the delete while waiting for visibility.
+  private def awaitOwnedPathAbsent(fs: org.apache.hadoop.fs.FileSystem, path: Path): Boolean = {
+    val deadline = scala.concurrent.duration.Deadline.now + scala.concurrent.duration.DurationInt(5).seconds
+    var present  = fs.exists(path)
+    while (present && deadline.hasTimeLeft()) {
+      Thread.sleep(100L)
+      present = fs.exists(path)
+    }
+    !present
+  }
+
   /** Finishes the delete an [[interruptedDeletion]] proves, so the registration is left over deleted storage. */
   private def finishInterruptedDeletion(spark: SparkSession, meta: MvMetadata): Boolean =
     interruptedDeletion(spark, meta) && {
       val path = new Path(meta.location)
       val fs   = path.getFileSystem(spark.sessionState.newHadoopConf())
       fs.delete(path, /* recursive = */ true)
-      if (fs.exists(path))
+      if (!awaitOwnedPathAbsent(fs, path))
         throw new java.io.IOException(
           s"Could not remove owned MV storage at ${meta.location}; registration retained for retry"
         )
@@ -23427,7 +23450,7 @@ private[spark] object MaterializedViewLifecycle extends org.apache.spark.interna
           if (replacedBacking) meta.properties.get(MvMetadata.TargetDeltaTableIdKey) else ownership.dataTableId
         generation.foreach(recordDeletion(spark, meta, _))
         fs.delete(hadoopPath, /* recursive = */ true)
-        !fs.exists(hadoopPath)
+        awaitOwnedPathAbsent(fs, hadoopPath)
       }
     if (pathExisted && ownedData && !pathDeleted)
       throw new java.io.IOException(
@@ -23475,6 +23498,10 @@ private[spark] object MaterializedViewLifecycle extends org.apache.spark.interna
       )
     }
 
+    if ((ownedData || resumed) && !awaitOwnedPathAbsent(fs, hadoopPath))
+      throw new java.io.IOException(
+        s"MV storage at ${meta.location} is occupied after catalog DROP; refusing to reclaim it"
+      )
     if (StreamingDependencyWitness.configured(spark) && (!pathDeleted || fs.exists(hadoopPath)))
       throw new AnalysisException(
         "_LEGACY_ERROR_TEMP_2273",

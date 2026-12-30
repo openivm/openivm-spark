@@ -3963,7 +3963,20 @@ For a fresh CDF view whose public name is its data table and whose columns do
 not require a separate schema declaration, a lakehouse load writes under
 `Files/_ivm-create-staging` first. Only after verifying the initial Delta commit
 does CREATE rename the directory into `Tables`, without overwriting an existing
-destination, and register the name. A cancelled load therefore never exposes an
+destination, and register the name. Before staging on a verified local filesystem, CREATE can
+move a pre-existing unregistered, logless directory to
+`Files/_ivm-create-residue/<attempt>` without overwriting anything. CREATE
+keeps the original contents there; if the folder or registration changes,
+it refuses and restores the directory when its public name is still free.
+It does not traverse links or clean occupied ABFS paths: OneLake shortcuts
+look like ordinary folders to Hadoop. Quarantine is local-only, not an HDFS feature.
+A fresh staged ABFS load refuses an occupied destination before writing data;
+verify ownership and shortcut status before manually removing anything.
+Promotion still refuses a new claimant. A registered MV's DROP checks its
+owned storage for absence before and after catalog cleanup, polling for up
+to five seconds per check without deleting again. A plain Spark DROP gives a
+later CREATE no OpenIVM ownership proof.
+A cancelled load therefore never exposes an
 empty public Delta log to Fabric auto-discovery. An already occupied, unproven
 public name is not dropped. Non-managed deployments retain concurrent path CTAS.
 
