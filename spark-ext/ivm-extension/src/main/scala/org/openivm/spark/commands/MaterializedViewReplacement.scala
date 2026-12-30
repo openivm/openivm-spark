@@ -144,6 +144,8 @@ private[spark] object MaterializedViewReplacement extends Logging {
               RefreshPolicyTransition.releaseJournal(spark, held)
             } match {
             case None => Some(cmd.copy(orReplace = false))
+            case Some(live) if PublishedTable.changesDestination(live, cmd.properties) =>
+              reject(cmd.name, "a publisher must retain its declared destination and takeover guard")
             case Some(live) if cmd.sourceOptions.nonEmpty || live.properties.contains(DeltaSourcePolicy.Property) =>
               if (cmd.refreshPolicy != live.refreshPolicy || !sameDefinition(spark, cmd, live))
                 reject(cmd.name, "a Delta subscription requires an explicit lifecycle change")

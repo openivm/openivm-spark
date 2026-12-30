@@ -1,0 +1,144 @@
+package org.openivm.spark.commands
+
+import org.apache.spark.sql.delta.Snapshot
+import org.apache.spark.sql.delta.actions.{AddFile, RemoveFile}
+import org.openivm.spark.common.{DeltaTableVersion, MvCatalog, MvMetadata, RefreshTypeCode}
+import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
+
+class PublishedTableCdfSpec extends IvmParitySpecBase("published-table") with CdfMode {
+  private def head(table: String): Snapshot = DeltaTableVersion.registeredDeltaLogOption(spark, table).get.update()
+  private def meta(view: String): MvMetadata =
+    MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(view)).get
+  private def guard(table: String): String = { val s = head(table); s"${s.metadata.id}@${s.version}" }
+  private def publish(name: String, table: String, query: String, options: String = ""): String =
+    s"CREATE MATERIALIZED VIEW $name TBLPROPERTIES ('openivm.publish.table'='$table'$options) REFRESH POLICY INCREMENTAL STRICT AS $query"
+  private def adopt(name: String, table: String, query: String): String =
+    publish(name, table, query, s",'openivm.publish.takeover'='${guard(table)}'")
+
+  it("#564 projects public rows, advances an idle receipt without files, and only appends the new rows") {
+    sql("CREATE TABLE pub564_src(k INT,v STRING) USING DELTA")
+    sql("INSERT INTO pub564_src VALUES (1,'a'),(2,NULL)")
+    val query = "SELECT k,v FROM pub564_src"
+    val out   = "pub564_copy"
+    sql(publish("pub564_mv", out, query))
+    assertMvCorrect(out, query)
+    val start = head(out)
+    refreshMv("pub564_mv")
+    val idle = head(out)
+    idle.version shouldBe start.version + 1
+    idle.metadata.configuration("openivm.publication.refreshId") should not be start.metadata.configuration(
+      "openivm.publication.refreshId"
+    )
+    idle.deltaLog.getChanges(idle.version, failOnDataLoss = true).next()._2.exists {
+      case _: AddFile | _: RemoveFile => true
+      case _                          => false
+    } shouldBe false
+    sql("INSERT INTO pub564_src VALUES (3,'b')")
+    refreshMv("pub564_mv")
+    val appended = head(out)
+    appended.deltaLog
+      .getChanges(appended.version, failOnDataLoss = true)
+      .next()
+      ._2
+      .exists(_.isInstanceOf[RemoveFile]) shouldBe false
+    assertMvCorrect(out, query)
+    sql("UPDATE pub564_src SET v='x' WHERE k=2")
+    refreshMv("pub564_mv")
+    assertMvCorrect(out, query)
+    sql("DELETE FROM pub564_src WHERE k=3")
+    sql("REFRESH MATERIALIZED VIEW pub564_mv FULL")
+    assertMvCorrect(out, query)
+    head(out).metadata.id shouldBe start.metadata.id
+  }
+
+  it(
+    "#177 adopts a grouped result without moving or rewriting it, and preserves the table through maintenance and DROP"
+  ) {
+    val out   = "pub177_prod"
+    val view  = "pub177_internal"
+    val query = "SELECT k, SUM(v) AS total FROM pub177_src GROUP BY k"
+    sql("CREATE TABLE pub177_src(k INT,v INT) USING DELTA")
+    sql("INSERT INTO pub177_src VALUES (1,4),(1,5),(2,3)")
+    spark.sql(s"CREATE TABLE $out USING DELTA TBLPROPERTIES ('business.owner'='team') AS $query")
+    val start = head(out)
+    val files = spark.table(out).inputFiles.toSet
+    val ddl   = adopt(view, out, query)
+    sql(ddl)
+    spark.table(out).inputFiles.toSet shouldBe files
+    spark.table(out).columns.toList shouldBe List("k", "total")
+    head(out).metadata.configuration("openivm.publication.originalVersion") shouldBe start.version.toString
+    val first = guard(out)
+    sql(ddl.replace("VIEW ", "VIEW IF NOT EXISTS "))
+    guard(out) shouldBe first
+    sql("INSERT INTO pub177_src VALUES (1,7),(3,8)")
+    refreshMv(view)
+    meta(view).refreshType should not be RefreshTypeCode.FullRefresh
+    assertMvCorrect(out, query)
+    sql(s"OPTIMIZE $out").collect()
+    sql(s"VACUUM $out RETAIN 168 HOURS").collect()
+    sql("DELETE FROM pub177_src WHERE k=2")
+    refreshMv(view)
+    assertMvCorrect(out, query)
+    sql(s"DROP MATERIALIZED VIEW $view")
+    head(out).metadata.id shouldBe start.metadata.id
+    head(out).deltaLog.dataPath shouldBe start.deltaLog.dataPath
+    head(out).metadata.configuration("business.owner") shouldBe "team"
+    assertMvCorrect(out, query)
+  }
+
+  it(
+    "#177 refuses duplicate-count drift, stale UUID/version, incompatible schema and implicit takeover without touching the original"
+  ) {
+    sql("CREATE TABLE pub177_badsrc(k INT) USING DELTA")
+    sql("INSERT INTO pub177_badsrc VALUES (1),(1),(2)")
+    val out   = "pub177_bad"
+    val query = "SELECT k FROM pub177_badsrc"
+    spark.sql(s"CREATE TABLE $out(k INT) USING DELTA")
+    val stale = adopt("pub177_stale", out, query)
+    sql(s"INSERT INTO $out VALUES (1),(2),(2)")
+    val original = guard(out)
+    Seq(
+      stale                                                                         -> "UUID@version",
+      publish("pub177_implicit", out, query)                                        -> "without an explicit takeover",
+      adopt("pub177_type", out, "SELECT CAST(k AS BIGINT) AS k FROM pub177_badsrc") -> "schema mismatch",
+      adopt("pub177_counts", out, query)                                            -> "row parity"
+    ).foreach { case (ddl, reason) =>
+      intercept[IllegalArgumentException](sql(ddl)).getMessage should include(reason)
+      guard(out) shouldBe original
+    }
+    assertMvCorrect(out, "SELECT * FROM VALUES(1),(2),(2) AS t(k)")
+  }
+
+  it("#23 publishes a changed definition from a new generation and keeps the reader identity") {
+    val out  = "pub23_copy"
+    val view = "pub23_mv"
+    sql("CREATE TABLE pub23_src(k INT,v INT) USING DELTA")
+    sql("INSERT INTO pub23_src VALUES (1,1),(2,2)")
+    val first = "SELECT k,v FROM pub23_src WHERE k=1"
+    val next  = "SELECT k,v FROM pub23_src WHERE k>1"
+    sql(publish(view, out, first))
+    val before = head(out)
+    val old    = meta(view).properties(MvMetadata.TargetDeltaTableIdKey)
+    sql(publish(view, out, next).replace("CREATE MATERIALIZED", "CREATE OR REPLACE MATERIALIZED"))
+    head(out).metadata.id shouldBe before.metadata.id
+    meta(view).properties(MvMetadata.TargetDeltaTableIdKey) should not be old
+    assertMvCorrect(out, next)
+    sql("INSERT INTO pub23_src VALUES (3,3)")
+    refreshMv(view)
+    assertMvCorrect(out, next)
+  }
+
+  it("#177 fences an independent writer before advancing the publisher") {
+    sql("CREATE TABLE pub177_racesrc(k INT) USING DELTA")
+    sql("INSERT INTO pub177_racesrc VALUES (1)")
+    val query = "SELECT k FROM pub177_racesrc"
+    spark.sql(s"CREATE TABLE pub177_race USING DELTA AS $query")
+    sql(adopt("pub177_racemv", "pub177_race", query))
+    val before = meta("pub177_racemv")
+    sql("INSERT INTO pub177_racesrc VALUES (2)")
+    spark.sql("INSERT INTO pub177_race VALUES (99)")
+    intercept[IllegalArgumentException](refreshMv("pub177_racemv")).getMessage should include("outside OpenIVM")
+    meta("pub177_racemv") shouldBe before
+    assertMvCorrect("pub177_race", "SELECT * FROM VALUES(1),(99) AS t(k)")
+  }
+}

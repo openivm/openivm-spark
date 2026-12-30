@@ -4932,6 +4932,7 @@ case class CreateMaterializedViewCommand(
     // A statement may name a view the way a managed lakehouse reports it; act on the name its row was published with.
     val published = MvCatalog.publishedName(spark, name)
     if (published != name) return copy(name = published).run(spark)
+    PublishedTable.validate(name, properties)
     if (properties.contains(MvColumnContract.UniqueKeyProperty)) MvColumnContract.declaredKey(properties)
     if (
       !ifNotExists || !properties.contains(MaterializedViewLifecycle.QueryHashKey) ||
@@ -5278,6 +5279,8 @@ case class CreateMaterializedViewCommand(
                 OpenIvmStateSync.backupNowBound(spark, binding)
               } else OpenIvmStateSync.backupForCommand(spark)
             }
+            if (properties.contains(PublishedTable.Table))
+              PublishedTable.publish(spark, name, creating = true, rebuild = false)
             createOutcome = outcome
             if (outcome == "create_executed")
               createInsightClassification.foreach { classification =>
@@ -7592,6 +7595,7 @@ case class CreateMaterializedViewCommand(
           registerView()
           recordDirectGeneration()
         }
+        val publicationPlan = PublishedTable.prepare(spark, meta, replaced, analyzed.schema, publicOutputs)
         val replaceJournal = replaced.map { old =>
           // Open before the journal: no publication may capture the root until the swap commits or rolls back.
           replacementWindow = Some(OpenIvmStateBarrier.openReplacement(spark))
@@ -7645,29 +7649,31 @@ case class CreateMaterializedViewCommand(
               .flatMap(ExactTextCdf.clockWindowRows(spark, meta, writtenDataTableId.get, version, _))
             val builtMeta = meta.copy(
               lastVersion = version,
-              properties = committed ++ Map(MvMetadata.TargetDeltaTableIdKey -> writtenDataTableId.get) ++
-                clockWindowRows ++ EvaluationClock.recorded(createClock) ++
-                (if (reusedDeltaPath) None
-                 else Some(MaterializedViewReplacement.RestatementSettingsKey -> FullSourceSnapshot.settings(spark))) ++
-                Some(RecomputeDiff.LoadMsProperty -> dataWriteMs.toString).filterNot(_ => reusedDeltaPath) ++
-                rangeBaseline.map(r => RangeAggregateState.Property -> r.stamp) ++
-                initialSet
-                  .filter(p => !reusedDeltaPath && p.day.stillToday)
-                  .map(p => RollingSetAppend.Property -> p.atVersion(version)) ++
-                initialClock
-                  .filter(p => !reusedDeltaPath && p.day.forall(_.stillToday))
-                  .map(p => StatementClockProjection.Property -> p.atVersion(version)) ++
-                witnessToken.map(StagingCatalog.CompletedRefreshTokenKey -> _) ++
-                witnessToken.map(StagingCatalog.CreatedRefreshKey -> StagingCatalog.createdRefresh(_, version)) ++
-                committedStaticSettings.map(FullSourceSnapshot.StaticSettingsKey -> _) ++
-                (for {
-                  date   <- calendarCreateWitness if !reusedDeltaPath && date.stillToday
-                  source <- cdfCreateSnapshots.toSeq.flatMap(_.sources).find(_.tracked)
-                } yield AppendOnlyProjection.DateSnapshotKey -> date
-                  .atVersion(version, source.version, source.tableId)) ++
-                fullSourceSnapshot
-                  .filterNot(_ => reusedDeltaPath)
-                  .map(snapshot => FullSourceSnapshot.Key -> FullSourceSnapshot.encode(version, snapshot))
+              properties =
+                committed ++ publicationPlan ++ Map(MvMetadata.TargetDeltaTableIdKey -> writtenDataTableId.get) ++
+                  clockWindowRows ++ EvaluationClock.recorded(createClock) ++
+                  (if (reusedDeltaPath) None
+                   else
+                     Some(MaterializedViewReplacement.RestatementSettingsKey -> FullSourceSnapshot.settings(spark))) ++
+                  Some(RecomputeDiff.LoadMsProperty -> dataWriteMs.toString).filterNot(_ => reusedDeltaPath) ++
+                  rangeBaseline.map(r => RangeAggregateState.Property -> r.stamp) ++
+                  initialSet
+                    .filter(p => !reusedDeltaPath && p.day.stillToday)
+                    .map(p => RollingSetAppend.Property -> p.atVersion(version)) ++
+                  initialClock
+                    .filter(p => !reusedDeltaPath && p.day.forall(_.stillToday))
+                    .map(p => StatementClockProjection.Property -> p.atVersion(version)) ++
+                  witnessToken.map(StagingCatalog.CompletedRefreshTokenKey -> _) ++
+                  witnessToken.map(StagingCatalog.CreatedRefreshKey -> StagingCatalog.createdRefresh(_, version)) ++
+                  committedStaticSettings.map(FullSourceSnapshot.StaticSettingsKey -> _) ++
+                  (for {
+                    date   <- calendarCreateWitness if !reusedDeltaPath && date.stillToday
+                    source <- cdfCreateSnapshots.toSeq.flatMap(_.sources).find(_.tracked)
+                  } yield AppendOnlyProjection.DateSnapshotKey -> date
+                    .atVersion(version, source.version, source.tableId)) ++
+                  fullSourceSnapshot
+                    .filterNot(_ => reusedDeltaPath)
+                    .map(snapshot => FullSourceSnapshot.Key -> FullSourceSnapshot.encode(version, snapshot))
             )
             val publishedMeta =
               replaceJournal.fold(builtMeta)(MaterializedViewReplacement.withRetirement(builtMeta, _, replaced.get))
@@ -8378,6 +8384,7 @@ case class RefreshMaterializedViewCommand(
           MaterializedViewReplacement.requireEquivalent(spark, cmd, live)
         }
         currentMeta.foreach(MaterializedViewLifecycle.requireAttached(spark, name, _))
+        currentMeta.filter(_.properties.contains(PublishedTable.Table)).foreach(PublishedTable.beforeRefresh(spark, _))
         if (expectedQueryHash.isEmpty && sourceVersionAdvance.isEmpty && policyChange.isEmpty) {
           // The direct map includes both the lock keys and the physical identities they protect.
           if (upstreamMvDependencies(viewMeta, currentMeta) != upstreamMvDeps)
@@ -8585,6 +8592,8 @@ case class RefreshMaterializedViewCommand(
           OpenIvmGarbageCollector.collect(spark, garbage)
         }
       }
+      if (initialMeta.exists(_.properties.contains(PublishedTable.Table)))
+        PublishedTable.publish(spark, name, creating = false, rebuild = full || resumeInputs || policyChange.nonEmpty)
       commandCompleted = true
       expectedQueryHash match {
         case None => rows
