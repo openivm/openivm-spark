@@ -67,7 +67,7 @@ object DeltaSourceChanges {
       new IncompatibleReplacement(path, version, operation, changes, Some(view -> input))
   }
 
-  /** A proved whole-source reset would discard accepted input rows, including rows kept across skipped deletes. */
+  /** A skipping input would lose accepted rows, or an untagged partition overwrite needs explicit reset intent. */
   final class DestructiveReset private[spark] (
       val view: String,
       val input: String,
@@ -78,11 +78,15 @@ object DeltaSourceChanges {
       val toTableId: String,
       val toVersion: Long,
       val deletedRows: Long,
-      val acceptance: String
+      val acceptance: String,
+      val ambiguousVersions: Seq[Long]
   ) extends IllegalStateException(
         s"MATERIALIZED_VIEW_DESTRUCTIVE_RESET: $operation at version $resetVersion on skipping input $input of " +
           s"materialized view $view ($fromTableId@$fromVersion -> $toTableId@$toVersion) would delete " +
-          s"$deletedRows accepted rows. No target rows or cursors were advanced. To accept this cut, SET " +
+          s"$deletedRows accepted rows. " +
+          (if (ambiguousVersions.isEmpty) "" else
+            s"Ambiguous partitioned Delta overwrite at ${ambiguousVersions.mkString(",")}; accept only for a full reload. ") +
+          s"No target rows or cursors were advanced. To accept this cut, SET " +
           s"${FeatureGate.SkipAcceptResetKey}=$acceptance and retry REFRESH, then RESET ${FeatureGate.SkipAcceptResetKey}."
       )
 
@@ -505,7 +509,8 @@ object DeltaSourceChanges {
       managed: Boolean,
       readColumns: Option[Set[String]] = None,
       verify: Boolean = true,
-      allowMissingSkipBaseline: Boolean = false
+      allowMissingSkipBaseline: Boolean = false,
+      reviewAmbiguous: Long => Unit = _ => throw new IllegalArgumentException("Ambiguous partitioned Delta overwrite")
   ): Plan = {
     require(
       start >= -1L && end >= 0L && end >= start && end - start >= 0 && end - start <= Int.MaxValue,
@@ -687,7 +692,7 @@ object DeltaSourceChanges {
         val operation = operationName(commit)
         val overwrite = !managed && version > 0L && isOverwrite(commit) &&
           files.size == added.size && tombstones.size == removed.size &&
-          wholeSource(current, commit, skip, before, removed, added)
+          wholeSource(current, commit, skip, before, removed, added, reviewAmbiguous(version))
         if (overwrite) reset(operation, before)
         else if (noRows) maintenance += version
         else
@@ -1225,7 +1230,8 @@ object DeltaSourceChanges {
       skip: Boolean,
       previous: Long,
       removed: Vector[AddFile],
-      added: Vector[AddFile]
+      added: Vector[AddFile],
+      reviewAmbiguous: => Unit
   ): Boolean = {
     val params   = parameters(info)
     val oldPaths = removed.iterator.map(_.path).toSet
@@ -1241,12 +1247,12 @@ object DeltaSourceChanges {
       val tagsDynamic = info.operation == "WRITE" && params.contains("partitionby") &&
         info.engineInfo.exists(_.matches("""Apache-Spark/\d+\.\d+\.\d+ Delta-Lake/4\.2\.0"""))
       val output = added.iterator.map(_.partitionValues).toSet
-      require(
-        params.get("isdynamicpartitionoverwrite").contains("false") ||
+      val proved = params.get("isdynamicpartitionoverwrite").contains("false") ||
           params.get("partitionoverwritemode").contains("static") || tagsDynamic ||
-          removed.exists(f => !output.contains(f.partitionValues)),
-        "Ambiguous partitioned Delta overwrite"
-      )
+          removed.exists(f => !output.contains(f.partitionValues))
+      // Only the reset preflight may inspect this candidate. It withholds the plan until the operator has
+      // confirmed the writer's intent for these exact versions, even if a reset would remove no rows.
+      if (!proved) reviewAmbiguous
       true
     }
   }

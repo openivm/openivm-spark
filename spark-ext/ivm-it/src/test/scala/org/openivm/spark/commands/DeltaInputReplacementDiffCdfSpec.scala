@@ -79,7 +79,7 @@ class DeltaInputReplacementDiffCdfSpec extends IvmParitySpecBase("delta-input-re
     * no metadata, so the table keeps its ID.
     */
   private def replaceKeepingId(table: String, rows: String): Unit = {
-    val stage = s"${table}_stage"
+    val stage = s"${table}_stage_${log(table).update().version}"
     spark.sql(s"CREATE TABLE $stage USING DELTA AS SELECT * FROM VALUES $rows AS t(k, v)")
     val (from, to) = (new File(new URI(location(stage))), new File(new URI(location(table))))
     val now        = System.currentTimeMillis()

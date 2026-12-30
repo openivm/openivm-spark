@@ -1934,7 +1934,7 @@ private[commands] object DeltaInputs extends Logging {
       state.get("sources").elements().asScala.foreach { entry =>
         approvals.get(entry.get("name").asText()).foreach { receipt =>
           require(
-            entry.get("version") == receipt.get("to_version") && entry.get("table_id") == receipt.get("to_table_id"),
+            entry.get("version").asLong() == receipt.get("to_version").asLong() && entry.get("table_id") == receipt.get("to_table_id"),
             "Reset approval does not match the published cut"
           )
           entry.asInstanceOf[ObjectNode].set[JsonNode]("accepted_reset", receipt)
@@ -1985,6 +1985,7 @@ private[commands] object DeltaInputs extends Logging {
           .named(view, name)
       require(from.version <= to.version, s"Delta input $name moved backwards")
       if (from.version < to.version) {
+        val ambiguous = Vector.newBuilder[Long]
         val change = DeltaSourceChanges.plan(
           log,
           from.tableId,
@@ -1994,8 +1995,10 @@ private[commands] object DeltaInputs extends Logging {
           skip = true,
           managed = rule.managed,
           readColumns = rule.read,
-          allowMissingSkipBaseline = resume
+          allowMissingSkipBaseline = resume,
+          reviewAmbiguous = version => { ambiguous += version; () }
         )
+        val unproved = ambiguous.result()
         plans += name -> change
         change.overwrites.lastOption.foreach { reset =>
           val entry = entries.find(_.get("name").asText() == name).get
@@ -2013,9 +2016,10 @@ private[commands] object DeltaInputs extends Logging {
               MvProjectionSource.outputNames(spark, name)
             )
           )
-          val deleted =
-            snapshotDiff(before, after, from.schema, columns).filter(col("_change_type") === "delete").count()
-          if (deleted > 0L) {
+          def comparable(rows: DataFrame): DataFrame =
+            FloatingPointBits.comparable(rows.select(columns.map(c => col(quote(c))): _*))
+          val deleted = comparable(before).exceptAll(comparable(after)).count()
+          if (deleted > 0L || unproved.nonEmpty) {
             val receipt = json.createObjectNode()
             receipt.put("view", view)
             receipt.put("name", name)
@@ -2027,6 +2031,10 @@ private[commands] object DeltaInputs extends Logging {
             receipt.put("to_table_id", to.tableId)
             receipt.put("to_version", to.version)
             receipt.put("deleted_rows", deleted)
+            if (unproved.nonEmpty) {
+              val versions = receipt.putArray("ambiguous_overwrites")
+              unproved.foreach(versions.add)
+            }
             val token = sha256Utf8(
               json.writeValueAsString(
                 Seq(
@@ -2050,7 +2058,8 @@ private[commands] object DeltaInputs extends Logging {
                 to.tableId,
                 to.version,
                 deleted,
-                token
+                token,
+                unproved
               )
             }
             approvals += name -> receipt
