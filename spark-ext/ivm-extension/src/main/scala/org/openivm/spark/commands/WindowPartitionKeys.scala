@@ -2121,7 +2121,14 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
           // missing-owner proof. Keep only the winner-independent prefixes here.
           else if (j.joinType == LeftOuter && l.exists(_.isInstanceOf[Window])) None
           else if (condition.forall(safeProbe))
-            below(l, (needed ++ j.references).intersect(l.outputSet)).map(input => j.copy(left = input))
+            below(l, (needed ++ j.references).intersect(l.outputSet)).map { input =>
+              // A later lookup can read a null-extended value. Restrict by the preserved
+              // witnesses' own keys, never by the later change that would hide other matches.
+              val lookup =
+                if (j.joinType == LeftOuter && broadcastable(input) && anchored(j)) byStagedKeys(j, input, link(j), r)
+                else r
+              j.copy(left = input, right = lookup)
+            }
           else None
         case u: Union if lookups && !u.byName && !u.allowMissingCol =>
           val positions = u.output.indices.filter(i => needed.contains(u.output(i)))
@@ -2483,7 +2490,8 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
           val keys     = sharedTotal(j, pair, input).fold(input) { case (zero, _) => Filter(Not(zero), input) }
           val ordinary = indices.indices.filter(i => pair.ordinary(indices(i))).toSet
           val keysOnce =
-            if (
+            if (broadcastBudget > 0L && !broadcastable(keys) && keys.exists(_.isInstanceOf[Window])) share(keys)
+            else if (
               j.left.exists(_.isInstanceOf[Window]) && keys.exists {
                 case _: Join | _: Window | _: Aggregate => true
                 case _                                  => false

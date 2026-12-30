@@ -61,7 +61,9 @@ the existing key repair still applies. Relational repairs can broadcast their
 staged keys for exact source and prior-target probes when the built key table
 fits the broadcast budget. Tiny key domains can return with the staging count
 (at most 256 rows and 64 KiB divided across partitions), avoiding a second
-collection job. Independent lookup change sets can share one Spark action in
+collection job. For a large lookup filtered by those keys, Spark can also
+build the outer join from the matches. The actual hash table must still fit
+the budget, even for a single key with many matches. Independent lookup change sets can share one Spark action in
 batches of up to four inputs. For ordinary source CDF and direct Delta subscriptions,
 the repair publishes only the difference between the old and new output bags:
 unchanged ranks produce no change-feed events, and duplicate changes retain
