@@ -310,6 +310,45 @@ class ClockWindowMaintainedAggregatesSpec extends IvmParitySpecBase("clock-windo
     }
   }
 
+  it("maintains scalar union extrema through empty branches, independent changes and clock-only refreshes") {
+    Seq("MIN" -> 1, "MAX" -> 9).foreach { case (aggregate, extremum) =>
+      val prefix = s"cwma_union_${aggregate.toLowerCase}"
+      val left   = s"${prefix}_l"
+      val right  = s"${prefix}_r"
+      val view   = s"${prefix}_v"
+      Seq(left, right).foreach(table => sql(s"CREATE TABLE $table (v INT) USING DELTA"))
+      sql(s"INSERT INTO $right VALUES (NULL), (NULL)")
+      val query = s"""WITH parameters AS (SELECT current_timestamp() AS as_of)
+                     |SELECT c.extremum, p.as_of FROM (
+                     |  SELECT $aggregate(v) AS extremum FROM (SELECT v FROM $left UNION ALL SELECT v FROM $right) u
+                     |) c CROSS JOIN parameters p""".stripMargin
+      created(view, query)
+      val first = refreshed(view, query, days(1))
+      inputs(first.path("clock_window"), "lookups") shouldBe empty
+      inputs(first.path("clock_window"), "maintained") shouldBe Set(left, right)
+      outcomes(first) shouldBe Map(left -> "rebuilt:no_state", right -> "rebuilt:no_state")
+      outcomes(refreshed(view, query, days(2))) shouldBe Map(left -> "reused", right -> "reused")
+      sql(s"INSERT INTO $left VALUES (2), (7), (NULL)")
+      outcomes(refreshed(view, query, days(3))) shouldBe Map(left -> "updated", right -> "reused")
+      sql(s"UPDATE $left SET v = 4 WHERE v IS NULL")
+      outcomes(refreshed(view, query, days(4))) shouldBe Map(left -> "updated", right -> "reused")
+      sql(s"INSERT INTO $right VALUES (1), (9)")
+      outcomes(refreshed(view, query, days(5))) shouldBe Map(left -> "reused", right -> "updated")
+      intercept[AnalysisException](
+        create(s"${prefix}_sum", query.replace(s"$aggregate(v)", "SUM(v)"))
+      ).getMessage should include("CLOCK_WINDOW_LOOKUP_TOO_LARGE")
+      sql(s"DELETE FROM $right WHERE v = $extremum")
+      outcomes(refreshed(view, query, days(6))) shouldBe Map(left -> "reused", right -> "rebuilt:extremum_deleted")
+      sql(s"DELETE FROM $left")
+      refreshed(view, query, days(7))
+      sql(s"DELETE FROM $right WHERE v IS NOT NULL")
+      refreshed(view, query, days(8))
+      sql(s"DELETE FROM $right")
+      refreshed(view, query, days(9))
+      outcomes(refreshed(view, query, days(10))) shouldBe Map(left -> "reused", right -> "reused")
+    }
+  }
+
   it("maintains the count and last arrival of joined facts with nonunique mapping keys") {
     val fact = "cwma_join_fact"
     val map  = "cwma_join_map"

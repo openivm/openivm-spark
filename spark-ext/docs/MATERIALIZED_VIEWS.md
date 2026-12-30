@@ -3121,7 +3121,12 @@ every input is bounded:
   count per branch. Each refresh pins each input independently and adds the
   counts. `COUNT(*)` counts every row, including duplicates and NULL-valued rows;
   `COUNT(column)` excludes NULL values. Empty branches contribute zero. This split
-  does not apply to `COUNT(DISTINCT column)` or `UNION DISTINCT`.
+  does not apply to `COUNT(DISTINCT column)` or `UNION DISTINCT`. A single scalar
+  `MIN(column)` or `MAX(column)` over the same branches similarly combines their
+  independently maintained extrema. Empty or all-null branches contribute NULL;
+  the result is NULL if every branch does. Deleting a saved extremum can rebuild
+  only that branch's summary. This split does not apply to `SUM`, whose partial
+  sums can overflow even when the combined result would fit.
   A grouped inner equijoin of two distinct direct inputs on matching INT or
   BIGINT columns can also use independent state. Each side groups by its join
   key and its own grouping columns (boolean, INT, BIGINT, binary-collated
@@ -3341,12 +3346,18 @@ fed a generator of slices, or `clock_window_region_skipped` with the reason.
 Set `spark.openivm.clockWindow.clockDelta.enabled=false` to recompute the whole view at every
 refresh.
 
-A row-local projection can slide even when a filter uses a calendar key the view does not
-expose. For a single changed input, the `clock_window_signed_projection` step counts the
+A row-local projection, including `UNION ALL` branches, can slide even when a filter uses
+a calendar key the view does not expose. This also applies when no input changed, or when
+several independent inputs changed. The `clock_window_signed_projection` step counts the
 accepted change images visible at the old clock plus rows entering or leaving the window
 on the new pinned input. Its `signed_rows` is the number of rows before cancellation, not
 the number of source records scanned. A retained log input still ignores skipped commits.
 Without proven stored rows or readable change images, refresh uses the existing comparison.
+When the signed rows expose a small set of temporal or target partition keys, the write
+restricts the target to those keys rather than scanning the whole view for matching rows.
+Physical read savings depend on file layout: all disjuncts of a boundary predicate need
+usable partition predicates or safe file statistics. In particular, a hidden string month
+key that is not a partition column can still make a scan read the interior of the window.
 For date projections with nested payloads, slice repair prefers an exposed key from a moving
 predicate (such as month) over a static filter key (such as region).
 

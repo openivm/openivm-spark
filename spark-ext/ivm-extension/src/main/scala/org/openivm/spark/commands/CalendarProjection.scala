@@ -22,7 +22,7 @@ import org.apache.spark.sql.catalyst.optimizer.InlineCTE
 import org.apache.spark.sql.catalyst.plans.logical.{Filter, LogicalPlan, Project, SubqueryAlias, Union}
 import org.apache.spark.sql.catalyst.util.DateTimeUtils
 import org.apache.spark.sql.functions.{col, lit}
-import org.apache.spark.sql.types.{ArrayType, DataType, DateType, MapType, StringType, StructType}
+import org.apache.spark.sql.types.{ArrayType, DataType, DateType, MapType, StringType, StructType, TimestampType}
 import org.openivm.spark.common.RefreshTypeCode
 
 import java.time.{Instant, ZoneId}
@@ -179,6 +179,31 @@ private[commands] object CalendarProjection extends PredicateHelper {
       }
     }
 
+    def writeSigned(input: Inputs, signed: DataFrame): Unit = {
+      val partitions = input.calendarFeedTarget.toSeq.flatMap(_.metadata.partitionColumns)
+      val columns = query.output
+        .filter(a =>
+          CdfNetChangeGrouping.lossless(a.dataType) &&
+            (partitions.contains(a.name) || a.dataType == DateType || a.dataType == TimestampType)
+        )
+        .map(_.name)
+      NetProjection.write(
+        NetProjection.consolidated(signed),
+        input.target,
+        input.meta.location,
+        input.meta.lastVersion
+      ) { (rows, _) =>
+        if (columns.isEmpty) None
+        else
+          WindowActiveKeys.literalPredicate(
+            rows.select(columns.map(n => col(DistinctPresence.quote(n))): _*).distinct(),
+            columns,
+            maxRows = 64,
+            maxBytes = 16384
+          )
+      }
+    }
+
     // A rising lower bound only removes old rows. If the predicate's DATE survives the projection unchanged,
     // the committed target itself supplies every expired occurrence, including duplicates and skipped deletes.
     def expiring(input: Inputs): Option[(String, Int, DataFrame)] = {
@@ -232,12 +257,7 @@ private[commands] object CalendarProjection extends PredicateHelper {
               .where(s"${DistinctPresence.quote(key)} < ${Literal(next, DateType).sql}")
               .select(query.output.map(a => col(DistinctPresence.quote(a.name))): _*)
               .withColumn(SignColumn, lit(-1))
-            NetProjection.write(
-              NetProjection.consolidated(feed.unionByName(expired)),
-              input.target,
-              input.meta.location,
-              input.meta.lastVersion
-            )((_, _) => None)
+            writeSigned(input, feed.unionByName(expired))
           }
         )
       }
@@ -263,13 +283,7 @@ private[commands] object CalendarProjection extends PredicateHelper {
       else
         Update(
           "calendar_projection_net",
-          () =>
-            NetProjection.write(
-              NetProjection.consolidated(signed),
-              input.target,
-              input.meta.location,
-              input.meta.lastVersion
-            )((_, _) => None)
+          () => writeSigned(input, signed)
         )
     }
   }

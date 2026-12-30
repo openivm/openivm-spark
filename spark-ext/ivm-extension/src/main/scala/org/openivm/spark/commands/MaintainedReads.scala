@@ -405,9 +405,9 @@ private[commands] object MaintainedReads extends Logging {
       Detection(distinct.values.toVector, identities(keptReads.map(_._2)), keptReads.map(_._1).toSet, covered)
     }
 
-  /** A scalar COUNT(*) or COUNT of one column of a positional UNION ALL is the sum of the branches' counts, even when
-    * every branch is empty. Each branch keeps its own ordinary single-source generation at its own pinned version;
-    * only their one-row results are combined. Never apply this to a distinct union or count.
+  /** Scalar COUNT, MIN and MAX of a positional UNION ALL combine the branches' counts or extrema, even when every
+    * branch is empty. Each branch keeps its own ordinary single-source generation at its own pinned version; only
+    * their one-row results are combined. Never apply this to a distinct union or aggregate.
     */
   def splitUnionCounts(
       plan: LogicalPlan,
@@ -423,8 +423,14 @@ private[commands] object MaintainedReads extends Logging {
       case a: Aggregate if a.groupingExpressions.isEmpty =>
         (a.aggregateExpressions, union(a.child)) match {
           case (Seq(alias @ Alias(ae: AggregateExpression, _)), Some(u)) if supported(ae) =>
-            ae.aggregateFunction match {
-              case Count(Seq(argument)) if argument.isInstanceOf[Attribute] || argument == Literal(1) =>
+            val argument = ae.aggregateFunction match {
+              case Count(Seq(value)) if value.isInstanceOf[Attribute] || value == Literal(1) => Some(value)
+              case Min(value: Attribute)                                                     => Some(value)
+              case Max(value: Attribute)                                                     => Some(value)
+              case _                                                                         => None
+            }
+            argument
+              .map { argument =>
                 val index = argument match {
                   case column: Attribute => u.output.indexWhere(_.exprId == column.exprId)
                   case _                 => -1
@@ -435,15 +441,25 @@ private[commands] object MaintainedReads extends Logging {
                 else {
                   val partials = u.children.map { branch =>
                     val value = if (index >= 0) branch.output(index) else argument
-                    val count = Count(Seq(value)).toAggregateExpression()
-                    Aggregate(Nil, Seq(Alias(count, "partial_count")()), branch)
+                    val measure =
+                      ae.aggregateFunction.withNewChildren(Seq(value)).asInstanceOf[AggregateFunction]
+                    val name = if (measure.isInstanceOf[Count]) "partial_count" else "partial_extremum"
+                    Aggregate(Nil, Seq(Alias(measure.toAggregateExpression(), name)()), branch)
                   }
-                  val counts = u.withNewChildren(partials)
-                  val total  = Coalesce(Seq(Sum(counts.output.head).toAggregateExpression(), Literal(0L)))
-                  Aggregate(Nil, Seq(alias.withNewChildren(Seq(total)).asInstanceOf[Alias]), counts)
+                  val combined = u.withNewChildren(partials)
+                  val total = ae.aggregateFunction match {
+                    case _: Count =>
+                      Coalesce(Seq(Sum(combined.output.head).toAggregateExpression(), Literal(0L)))
+                    case extremum =>
+                      extremum
+                        .withNewChildren(Seq(combined.output.head))
+                        .asInstanceOf[AggregateFunction]
+                        .toAggregateExpression()
+                  }
+                  Aggregate(Nil, Seq(alias.withNewChildren(Seq(total)).asInstanceOf[Alias]), combined)
                 }
-              case _ => a
-            }
+              }
+              .getOrElse(a)
           case _ => a
         }
     }
