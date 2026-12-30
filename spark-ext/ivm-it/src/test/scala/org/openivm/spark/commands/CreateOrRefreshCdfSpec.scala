@@ -9,15 +9,15 @@ import org.openivm.spark.common.rocksdb.StateSyncWriterLeaseSpec
 private[commands] object CreateOrRefreshStop {
   val source = "default.cor23_source"
   val parent = "default.cor23_parent"
-  val child = "default.cor23_child"
-  val query = s"SELECT k, COUNT(*) AS n FROM $source GROUP BY k"
+  val child  = "default.cor23_child"
+  val query  = s"SELECT k, COUNT(*) AS n FROM $source GROUP BY k"
   val reader = s"SELECT k,n FROM $parent"
   def ddl(full: Boolean, body: String = query): String =
     s"CREATE OR REFRESH MATERIALIZED VIEW $parent TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}'='${RetypeStopRestart.Hash}') " +
       s"REFRESH POLICY INCREMENTAL STRICT ${if (full) "FULL " else ""}AS $body"
 
   def generation(spark: SparkSession, view: String): (String, Long) = {
-    val id = spark.sessionState.sqlParser.parseTableIdentifier(view)
+    val id   = spark.sessionState.sqlParser.parseTableIdentifier(view)
     val head = DeltaTableVersion.requireSnapshot(spark, MvCatalog.lookup(spark, id).get.location)
     head.metadata.id -> head.version
   }
@@ -30,13 +30,17 @@ private[commands] object CreateOrRefreshStop {
   }
 
   def main(args: Array[String]): Unit = {
-    val root = Paths.get(args(0))
+    val root  = Paths.get(args(0))
     val spark = RetypeStopRestart.start(root, 0)
     setup(spark)
-    Files.write(root.resolve("ids"), (generation(spark,parent)._1 + "\n" + generation(spark,child)._1).getBytes("UTF-8"))
+    Files.write(
+      root.resolve("ids"),
+      (generation(spark, parent)._1 + "\n" + generation(spark, child)._1).getBytes("UTF-8")
+    )
     spark.sql(s"INSERT INTO $source VALUES (1),(3)")
     val stop = () => Runtime.getRuntime.halt(73)
-    if (args(1) == "before") CommandConcurrencyInjection.withBeforeRefreshCapture(stop())(spark.sql(ddl(full = true)).collect())
+    if (args(1) == "before")
+      CommandConcurrencyInjection.withBeforeRefreshCapture(stop())(spark.sql(ddl(full = true)).collect())
     else CommandConcurrencyInjection.withBeforeRefreshPublication(stop())(spark.sql(ddl(full = true)).collect())
   }
 }
@@ -45,7 +49,7 @@ class CreateOrRefreshCdfSpec extends RetypeStopRestartScenarios(backing = true) 
   import CreateOrRefreshStop._
 
   private def inDriver(root: Path, epoch: Int)(check: SparkSession => Unit): Unit = {
-    val spark = RetypeStopRestart.start(root,epoch)
+    val spark = RetypeStopRestart.start(root, epoch)
     try check(spark)
     finally {
       spark.stop()
@@ -56,7 +60,7 @@ class CreateOrRefreshCdfSpec extends RetypeStopRestartScenarios(backing = true) 
 
   private def exact(spark: SparkSession): Unit = {
     val expected = spark.sql(query)
-    Seq(parent,child).foreach { view =>
+    Seq(parent, child).foreach { view =>
       val actual = spark.table(view)
       actual.exceptAll(expected).count() shouldBe 0L
       expected.exceptAll(actual).count() shouldBe 0L
@@ -65,29 +69,36 @@ class CreateOrRefreshCdfSpec extends RetypeStopRestartScenarios(backing = true) 
 
   it("forces a full rebuild despite an unchanged hash and refuses a different body or plain target") {
     val root = Files.createTempDirectory(Paths.get("target").toAbsolutePath, "cor23-")
-    inDriver(root,0) { spark =>
+    inDriver(root, 0) { spark =>
       setup(spark)
-      val (id,v) = generation(spark,parent)
+      val (id, v) = generation(spark, parent)
       spark.sql(ddl(full = true))
-      generation(spark,parent) shouldBe (id -> (v+1))
-      val changed = ddl(full = true, body = query.replace("COUNT(*)","COUNT(*)+1"))
+      generation(spark, parent) shouldBe (id -> (v + 1))
+      val changed = ddl(full = true, body = query.replace("COUNT(*)", "COUNT(*)+1"))
       intercept[IllegalStateException](spark.sql(changed)).getMessage should include("definition")
-      generation(spark,parent) shouldBe (id -> (v+1))
-      intercept[IllegalStateException](spark.sql(ddl(full = true).replace(parent, source))).getMessage should include("unowned")
+      generation(spark, parent) shouldBe (id -> (v + 1))
+      intercept[IllegalStateException](spark.sql(ddl(full = true).replace(parent, source))).getMessage should include(
+        "unowned"
+      )
       spark.sql(s"INSERT INTO $source VALUES (3),(3)")
       spark.sql(ddl(full = false))
       spark.sql(s"REFRESH MATERIALIZED VIEW $child")
       exact(spark)
+      val state = generation(spark, parent)
+      spark.sql(s"DROP TABLE $source")
+      spark.sql(s"CREATE TABLE $source(k INT) USING DELTA TBLPROPERTIES ('delta.enableChangeDataFeed'='true')")
+      intercept[IllegalStateException](spark.sql(ddl(full = true))).getMessage should include("definition")
+      generation(spark, parent) shouldBe state
     }
   }
 
-  Seq("before","after").foreach { point =>
+  Seq("before", "after").foreach { point =>
     it(s"recovers the same parent and reader in a cold driver after stopping $point the target commit") {
       val root = Files.createTempDirectory(Paths.get("target").toAbsolutePath, "cor23-")
-      stopDriver(root,"org.openivm.spark.commands.CreateOrRefreshStop",point)
+      stopDriver(root, "org.openivm.spark.commands.CreateOrRefreshStop", point)
       StateSyncWriterLeaseSpec.awaitExpiry(root.resolve("sync"))
       val ids = Files.readAllLines(root.resolve("ids"))
-      inDriver(root,1) { spark =>
+      inDriver(root, 1) { spark =>
         spark.sql(ddl(full = true))
         spark.sql(s"REFRESH MATERIALIZED VIEW $child")
         exact(spark)
@@ -95,8 +106,8 @@ class CreateOrRefreshCdfSpec extends RetypeStopRestartScenarios(backing = true) 
         spark.sql(ddl(full = false))
         spark.sql(s"REFRESH MATERIALIZED VIEW $child")
         exact(spark)
-        generation(spark,parent)._1 shouldBe ids.get(0)
-        generation(spark,child)._1 shouldBe ids.get(1)
+        generation(spark, parent)._1 shouldBe ids.get(0)
+        generation(spark, child)._1 shouldBe ids.get(1)
       }
     }
   }

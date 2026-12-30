@@ -4946,7 +4946,9 @@ case class CreateMaterializedViewCommand(
         try DeltaInputs.implicitDeclarations(spark, this)
         catch {
           case error: AnalysisException
-              if !orReplace && refreshExisting.isEmpty && SparkCommandCompat.errorCondition(error).exists(_.startsWith("UNRESOLVED_COLUMN")) =>
+              if !orReplace && refreshExisting.isEmpty && SparkCommandCompat
+                .errorCondition(error)
+                .exists(_.startsWith("UNRESOLVED_COLUMN")) =>
             // Discovery can see only the old columns while an upstream replacement is unpublished.
             // Report through the recorded CREATE guard; never proceed without resolved input policies.
             return runStatement(spark, None, None, Some(error))
@@ -4963,7 +4965,7 @@ case class CreateMaterializedViewCommand(
         val normalized = key.toLowerCase(java.util.Locale.ROOT)
         normalized.startsWith(MvMetadata.WatermarkKeyPrefix) ||
         normalized == MvCommandHelper.CreateRecoveryWatermarksMarker ||
-        normalized == MvCommandHelper.InterceptLoadKey
+        normalized == MaterializedViewReplacement.InputBindings || normalized == MvCommandHelper.InterceptLoadKey
       },
       "Reserved CREATE watermark property"
     )
@@ -5365,9 +5367,12 @@ case class CreateMaterializedViewCommand(
 
     // Existence guard
     val replaced = profile.timeStep("create_catalog_lookup") {
-      MaterializedViewReplacement
-        .recoverHeld(spark, name, MvCatalog.lookupForRelation(spark, name))
-        .map(MaterializedViewLifecycle.requireAttached(spark, name, _))
+      val found = MvCatalog.lookupForRelation(spark, name)
+      val live = if (refreshExisting.isDefined) {
+        MaterializedViewReplacement.requireNoPendingSwap(spark, name, found)
+        found
+      } else MaterializedViewReplacement.recoverHeld(spark, name, found)
+      live.map(MaterializedViewLifecycle.requireAttached(spark, name, _))
     } match {
       case Some(meta) if replacing.isDefined =>
         if (
@@ -6628,7 +6633,8 @@ case class CreateMaterializedViewCommand(
                   propagation.currentWatermarks(spark, tracked)
                 }
             val bindings = refreshExisting.toSeq.map { _ =>
-              val cut = CdfCreateSnapshots.capture(spark, qualNames, qualSchemas, pinBinding.resolvedPins, physicalInitialPlan)
+              val cut =
+                CdfCreateSnapshots.capture(spark, qualNames, qualSchemas, pinBinding.resolvedPins, physicalInitialPlan)
               MaterializedViewReplacement.InputBindings -> cut.properties(CdfCreateSnapshots.Property)
             }
             MvMetadata.changeWatermarkProperties(watermarks) ++ pinnedWatermarks ++ load ++ settings ++ bindings
@@ -8227,7 +8233,8 @@ case class RefreshMaterializedViewCommand(
       try discovery.verifyingOnce(MvCatalog.lookupForRelation(spark, name))
       catch { case failure: IllegalStateException => throw RestoredGeneration.releasable(spark, name, failure) }
     foundMeta.foreach(EvaluationClock.requireForward)
-    val initialMeta = if (declaration.isDefined) foundMeta else MaterializedViewReplacement.recoverInterrupted(spark, name, foundMeta)
+    val initialMeta =
+      if (declaration.isDefined) foundMeta else MaterializedViewReplacement.recoverInterrupted(spark, name, foundMeta)
     initialMeta.foreach(EvaluationClock.requireForward)
     initialMeta match {
       case Some(meta) if metaName(meta.name) != metaName(name) =>
@@ -8309,7 +8316,8 @@ case class RefreshMaterializedViewCommand(
         if (currentMeta.exists(meta => !viewLockKeys.contains(metaName(meta.name))))
           throw new IllegalStateException(s"Materialized view ${sqlIdent(name)} changed while acquiring locks")
         declaration.foreach { cmd =>
-          val live = currentMeta.getOrElse(throw new IllegalStateException(s"CREATE OR REFRESH lost registration $name"))
+          val live =
+            currentMeta.getOrElse(throw new IllegalStateException(s"CREATE OR REFRESH lost registration $name"))
           MaterializedViewReplacement.requireEquivalent(spark, cmd, live)
         }
         currentMeta.foreach(MaterializedViewLifecycle.requireAttached(spark, name, _))

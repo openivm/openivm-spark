@@ -67,6 +67,22 @@ class SubscriptionRefreshFullCdfSpec extends IvmParitySpecBase("subscription-ref
     assertMvCorrect(view, sums(src))
   }
 
+  it("refreshes an equivalent declaration but refuses one-shot FULL on a retained input") {
+    val (src, mv) = ("srfx_decl_src", "srfx_decl_mv")
+    source(src)
+    val input     = sums(src, Log)
+    val statement = s"CREATE OR REFRESH MATERIALIZED VIEW $mv REFRESH POLICY INCREMENTAL STRICT"
+    sql(s"$statement AS $input")
+    sql(s"INSERT INTO $src VALUES (42, 'a', 42)")
+    sql(s"$statement AS $input")
+    assertMvCorrect(mv, sums(src))
+    val before = meta(mv) -> mvDataVersion(mv)
+    intercept[AnalysisException](sql(s"$statement FULL AS $input")).getMessage should include(
+      RefreshPolicyTransition.SubscriptionErrorClass
+    )
+    (meta(mv) -> mvDataVersion(mv)) shouldBe before
+  }
+
   it("refuses REFRESH ... FULL of a subscription over a log-mode input and names DROP and CREATE, which rebuild it") {
     val (src, mv) = ("srfx_log_src", "srfx_log_mv")
     source(src)

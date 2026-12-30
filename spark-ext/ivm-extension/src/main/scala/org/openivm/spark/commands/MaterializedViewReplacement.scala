@@ -797,6 +797,12 @@ private[spark] object MaterializedViewReplacement extends Logging {
       case _                                                  => found
     }
 
+  def requireNoPendingSwap(spark: SparkSession, name: TableIdentifier, found: Option[MvMetadata]): Unit =
+    require(
+      !found.orElse(storedJournal(spark, name)).exists(_.properties.contains(JournalKey)),
+      s"CREATE OR REFRESH refused ${sqlIdent(name)}: replacement pending"
+    )
+
   private def storedJournal(spark: SparkSession, name: TableIdentifier): Option[MvMetadata] = {
     val qualified = plain(MvCatalog.qualifiedName(spark, name))
     Seq(qualified, TableIdentifier(name.table)).distinct.iterator
@@ -986,29 +992,61 @@ private[spark] object MaterializedViewReplacement extends Logging {
     def check(ok: Boolean, reason: String): Unit =
       if (!ok) throw new IllegalStateException(s"CREATE OR REFRESH refused ${sqlIdent(cmd.name)}: $reason")
     check(!meta.properties.contains(JournalKey), "replacement pending")
-    val owner = MaterializedViewLifecycle.liveOwnership(spark, cmd.name, meta)
-    check(owner.owned && owner.dataTableId.exists(meta.properties.get(MvMetadata.TargetDeltaTableIdKey).contains),
-      "target ownership or Delta identity is unproven")
-    if (meta.usesBackingDataTable) {
-      val public = org.openivm.spark.common.MvProjectionSource.projection(spark.table(sqlIdent(cmd.name)).queryExecution.analyzed)
-      check(public.exists(v => PublicProjectionLayout.verdict(spark, v, meta) == PublicProjectionLayout.Generated),
-        "public projection ownership is unproven")
+    val owner = MaterializedViewLifecycle.liveOwnership(spark, cmd.name, meta, reuseResolution = true)
+    check(
+      meta.properties.get(RestatementSettingsKey).exists(FullSourceSnapshot.settingsCandidates(spark).contains),
+      "query analysis settings are unproven"
+    )
+    check(
+      owner.owned && owner.dataTableId.exists(meta.properties.get(MvMetadata.TargetDeltaTableIdKey).contains),
+      "target ownership or Delta identity is unproven"
+    )
+    meta.properties.get(MaterializedViewLifecycle.QueryHashKey).foreach { hash =>
+      check(MaterializedViewLifecycle.liveQueryHash(spark, cmd.name, owner).contains(hash), "public query hash differs")
     }
-    check(cmd.refreshPolicy == meta.refreshPolicy && sameDefinition(spark, cmd, meta, recomputable = true),
-      "definition, policy, layout, keys or properties differ")
-    val analyzed = spark.sql(cmd.originalQueryText).queryExecution.analyzed
+    if (meta.usesBackingDataTable) {
+      validateCatalogRegistration(
+        spark,
+        dataTableId(cmd.name),
+        meta.location,
+        requireExists = true,
+        expectedTableId = owner.dataTableId
+      )
+      val public =
+        org.openivm.spark.common.MvProjectionSource.projection(spark.table(sqlIdent(cmd.name)).queryExecution.analyzed)
+      check(
+        public.exists(v => PublicProjectionLayout.verdict(spark, v, meta) == PublicProjectionLayout.Generated),
+        "public projection ownership is unproven"
+      )
+    }
+    check(
+      cmd.refreshPolicy == meta.refreshPolicy && sameDefinition(spark, cmd, meta, recomputable = true),
+      "definition, policy, layout, keys or properties differ"
+    )
+    val analyzed                 = spark.sql(cmd.originalQueryText).queryExecution.analyzed
     val (sources, schemas, _, _) = collectSourceSchemas(analyzed)
     val saved = meta.properties.get(CdfCreateSnapshots.Property).orElse(meta.properties.get(InputBindings))
     check(saved.isDefined, "no recorded physical input identities")
     CdfCreateSnapshots.recorded(spark, CdfCreateSnapshots.decode(saved.get), sources, schemas, analyzed)
     check(cmd.sourceOptions.nonEmpty == meta.properties.contains(DeltaSourcePolicy.Property), "subscription differs")
     if (cmd.sourceOptions.nonEmpty) {
-      val rules = DeltaInputs.resolve(spark, analyzed, cmd.sourceOptions, sources, Some(cmd.name),
-        DeltaInputs.recordedPolicies(meta), defines = false)
+      val rules = DeltaInputs.resolve(
+        spark,
+        analyzed,
+        cmd.sourceOptions,
+        sources,
+        Some(cmd.name),
+        DeltaInputs.recordedPolicies(meta),
+        defines = false
+      )
       val cut = CdfCreateSnapshots.capture(spark, sources, schemas, Nil, analyzed)
-      val scope = DeltaInputPlan.batch(spark, meta.name, cmd.originalQueryText, analyzed, cut, rules, Some(meta.properties))
-      check(scope.digest == DeltaInputs.definition(meta.properties) &&
-        meta.properties.get(MvMetadata.DefinitionIdentityKey).contains(scope.digest), "subscription contract differs")
+      val scope =
+        DeltaInputPlan.batch(spark, meta.name, cmd.originalQueryText, analyzed, cut, rules, Some(meta.properties))
+      check(
+        scope.digest == DeltaInputs.definition(meta.properties) &&
+          meta.properties.get(MvMetadata.DefinitionIdentityKey).contains(scope.digest),
+        "subscription contract differs"
+      )
     }
   }
 
