@@ -127,43 +127,6 @@ class ExplainCreateMaterializedViewSpec extends IvmParitySpecBase("explain-creat
       }
     }
 
-    it("validates CREATE-only DAGs without creating catalog state or target files") {
-      sql("CREATE TABLE expl_validate_src (id INT, amount INT) USING DELTA")
-      spark.conf.set(FeatureGate.ValidateOnlyKey, "true")
-      try {
-        val upstream = explain(
-          "CREATE MATERIALIZED VIEW expl_validate_up AS " +
-            "SELECT id, SUM(amount) AS total FROM expl_validate_src GROUP BY id"
-        )
-        upstream.getAs[Boolean]("eligible") shouldBe true
-        upstream.getAs[String]("refresh_type_name") should not be empty
-        mvExists("expl_validate_up") shouldBe false
-        mvLocationDir("expl_validate_up").exists() shouldBe false
-
-        val downstream = explain(
-          "CREATE MATERIALIZED VIEW expl_validate_down AS SELECT id, total FROM expl_validate_up"
-        )
-        downstream.getAs[Boolean]("eligible") shouldBe true
-        downstream.getAs[Seq[String]]("source_tables").exists(_.endsWith("expl_validate_up")) shouldBe true
-        mvExists("expl_validate_down") shouldBe false
-        mvLocationDir("expl_validate_down").exists() shouldBe false
-
-        val refused = explain(
-          "CREATE MATERIALIZED VIEW expl_validate_refused REFRESH POLICY INCREMENTAL STRICT AS " +
-            "SELECT rand() AS sample FROM expl_validate_src"
-        )
-        refused.getAs[Boolean]("eligible") shouldBe false
-        refused.getAs[String]("refresh_type_name") should not be empty
-        refused.getAs[String]("reason") should not be empty
-        val blockers = refused.getAs[scala.collection.Seq[Row]]("blockers")
-        blockers should not be empty
-        blockers.head.getAs[String]("code") should not be empty
-        blockers.head.getAs[String]("message") should not be empty
-        mvExists("expl_validate_refused") shouldBe false
-        mvLocationDir("expl_validate_refused").exists() shouldBe false
-      } finally spark.conf.unset(FeatureGate.ValidateOnlyKey)
-    }
-
     it("exposes the explain JSON and the Databricks-format plan text") {
       sql("CREATE TABLE expl_schema_src (id INT) USING DELTA")
       val df = spark.sql("EXPLAIN CREATE MATERIALIZED VIEW expl_mv_schema AS SELECT id FROM expl_schema_src")

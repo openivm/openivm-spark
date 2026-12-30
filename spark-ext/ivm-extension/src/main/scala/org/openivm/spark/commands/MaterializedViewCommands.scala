@@ -6529,7 +6529,7 @@ case class CreateMaterializedViewCommand(
             location = dataLocation,
             createdAt = new Timestamp(0L),
             properties = properties.filter(_._1 == MvMetadata.DefinitionIdentityKey) ++
-              definition.map(MvMetadata.DefinitionIdentityKey -> _)
+              definition.map(MvMetadata.DefinitionIdentityKey -> _) ++ MvCreationNamespace.properties(spark)
           )
           materializedCreateBinding(
             name,
@@ -6809,7 +6809,8 @@ case class CreateMaterializedViewCommand(
       ) Map(DistinctPresence.Property -> "true")
       else Map.empty[String, String]
     val allProps =
-      userProps ++ baseProps ++ countProp ++ havingProp ++ backingViewProp ++ clusterColsProp ++ cascadeDeltaProps ++
+      MvCreationNamespace.properties(spark) ++ userProps ++ baseProps ++ countProp ++ havingProp ++ backingViewProp ++
+        clusterColsProp ++ cascadeDeltaProps ++
         queryShapeProps ++ classificationProps ++ timeTravelPinProps ++ pinIdentityProps ++ compiledProps ++
         watermarkProps ++ mvDependencyMapProps ++ groupedWindowPlan.toSeq.flatMap(_.properties) ++
         watermarkProps
@@ -8339,6 +8340,15 @@ case class RefreshMaterializedViewCommand(
     val foundMeta =
       try discovery.verifyingOnce(MvCatalog.lookupForRelation(spark, name))
       catch { case failure: IllegalStateException => throw RestoredGeneration.releasable(spark, name, failure) }
+    val creationNamespace = foundMeta.map(MvCreationNamespace.resolve(spark, _)).flatten
+    creationNamespace match {
+      case Some(context) if !context.isCurrent(spark) =>
+        return org.apache.spark.sql.openivm.SparkSessionAccess.withIsolatedSession(spark) { isolated =>
+          context.applyTo(isolated, sqlIdent(name))
+          runRefresh(isolated, approval, discovery)
+        }
+      case _ => ()
+    }
     foundMeta.foreach(EvaluationClock.requireForward)
     val initialMeta =
       if (declaration.isDefined) foundMeta else MaterializedViewReplacement.recoverInterrupted(spark, name, foundMeta)
@@ -8350,8 +8360,12 @@ case class RefreshMaterializedViewCommand(
         val storedName = TableIdentifier(meta.name.table, meta.name.database, catalog)
         val stored     = copy(name = storedName)
         val rows = org.apache.spark.sql.openivm.SparkSessionAccess.withIsolatedSession(spark) { isolated =>
-          name.catalog.foreach(isolated.catalog.setCurrentCatalog)
-          name.database.foreach(isolated.catalog.setCurrentDatabase)
+          creationNamespace match {
+            case Some(context) => context.applyTo(isolated, sqlIdent(name))
+            case None =>
+              name.catalog.foreach(isolated.catalog.setCurrentCatalog)
+              name.database.foreach(isolated.catalog.setCurrentDatabase)
+          }
           stored.runRefresh(isolated, approval)
         }
         recoveredPublication = stored.recoveredPublication
@@ -15917,7 +15931,7 @@ case class RefreshMaterializedViewCommand(
             hasReplacementBatch(changeBatches, cdfBatchVerdicts.values)
 
           val currentRelations = joinedCut.snapshots.keysIterator.map { source =>
-            val view = s"openivm_source_snapshot_${source.split("\\.").last}"
+            val view = joinedCut.snapshotTempViewName(source)
             currentSourceRelations(source).createOrReplaceTempView(view)
             sourceSnapshotTempViews += view
             source -> quoteCol(view)
@@ -16010,7 +16024,7 @@ case class RefreshMaterializedViewCommand(
             .collect {
               case s if !executionSnapshotPinsByQualified.contains(s.name) && !lockedLookup(s) =>
                 val short = s.name.split("\\.").last
-                val alias = s"openivm_source_snapshot_$short"
+                val alias = CdfCreateSnapshots.snapshotTempViewName(s)
                 CdfCreateSnapshots.readSnapshot(spark, s).createTempView(alias)
                 sourceSnapshotTempViews += alias
                 short -> alias

@@ -867,6 +867,13 @@ private[spark] object MaterializedViewReplacement extends Logging {
     found.orElse(storedJournal(spark, name)).filter(_.properties.contains(JournalKey)) match {
       case None => found
       case Some(meta) =>
+        val creationNamespace = MvCreationNamespace.resolve(spark, meta)
+        creationNamespace.filterNot(_.isCurrent(spark)).foreach { context =>
+          return org.apache.spark.sql.openivm.SparkSessionAccess.withIsolatedSession(spark) { isolated =>
+            context.applyTo(isolated, meta.name.toString)
+            recoverInterrupted(isolated, name, found)
+          }
+        }
         RefreshMutex.withLocks(mvLockKeys(spark, name, Some(meta))) {
           MvCatalog.lookupStored(spark, meta.name).map(recoverHeld(spark, _))
         }
@@ -1074,6 +1081,13 @@ private[spark] object MaterializedViewReplacement extends Logging {
   val InputBindings = "_ivm_create_or_refresh_sources"
 
   def requireEquivalent(spark: SparkSession, cmd: CreateMaterializedViewCommand, meta: MvMetadata): Unit = {
+    val creationNamespace = MvCreationNamespace.resolve(spark, meta)
+    creationNamespace.filterNot(_.isCurrent(spark)).foreach { context =>
+      return org.apache.spark.sql.openivm.SparkSessionAccess.withIsolatedSession(spark) { isolated =>
+        context.applyTo(isolated, meta.name.toString)
+        requireEquivalent(isolated, cmd, meta)
+      }
+    }
     def check(ok: Boolean, reason: String): Unit =
       if (!ok) throw new IllegalStateException(s"CREATE OR REFRESH refused ${sqlIdent(cmd.name)}: $reason")
     check(!meta.properties.contains(JournalKey), "replacement pending")
