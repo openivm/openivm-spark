@@ -24,8 +24,8 @@ import org.apache.spark.sql.functions.{array, col, explode, lit}
   * rows, and both sides of the change feed) needs no scan of the view at all.
   */
 private[commands] object LocatedReplace {
-  private val File     = "openivm_stored_file"
-  private val Position = "openivm_stored_position"
+  private[commands] val File     = "openivm_stored_file"
+  private[commands] val Position = "openivm_stored_position"
 
   // The stored rows of the keys are kept beside the recomputed ones, and the file list is collected on the driver.
   // Beyond these sizes the scans are a small part of the MERGE.
@@ -178,7 +178,7 @@ private[commands] object LocatedReplace {
   }
 
   // The file actions that remove the located rows, how many rows that is, and from how many files.
-  private def retire(
+  private[commands] def retire(
       spark: SparkSession,
       log: DeltaLog,
       txn: org.apache.spark.sql.delta.OptimisticTransaction,
