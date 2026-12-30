@@ -1789,6 +1789,18 @@ private[commands] object MvCommandHelper {
   def metaName(id: TableIdentifier): String =
     id.database.fold(id.table)(db => s"$db.${id.table}")
 
+  def withStatementTelemetry[A](spark: SparkSession, name: TableIdentifier, operation: String)(body: => A): A = {
+    val span = OpenIvmExecutionSpan.start(spark, metaName(name), operation)
+    try body
+    catch {
+      case NonFatal(error) =>
+        // A redirected or nested statement may already have emitted and detached its own failure.
+        if (OpenIvmExecutionSpan.captureCurrent().exists(_ eq span))
+          span.emitIfNeeded(s"${operation}_failed", Thread.currentThread().getName)
+        throw error
+    } finally OpenIvmExecutionSpan.clearCurrent(span)
+  }
+
   def mvLockKeys(spark: SparkSession, name: TableIdentifier, meta: Option[MvMetadata]): Seq[String] =
     (Seq(metaName(MvCatalog.qualifiedName(spark, name))) ++ meta.map(m => metaName(m.name))).distinct
 
@@ -4944,7 +4956,10 @@ case class CreateMaterializedViewCommand(
       LakehouseRoots.command(spark)(StatementSnapshots.scanningLatest(LogInputs.scoped(statement(spark))))
     }
 
-  private def statement(spark: SparkSession): Seq[Row] = {
+  private def statement(spark: SparkSession): Seq[Row] =
+    MvCommandHelper.withStatementTelemetry(spark, name, "create")(createStatement(spark))
+
+  private def createStatement(spark: SparkSession): Seq[Row] = {
     HiddenMvParent.requireProperties(properties)
     HiddenMvTarget.requireProperties(name, properties)
     HiddenMvTarget.requireAccess(spark, name)
@@ -8335,6 +8350,11 @@ case class RefreshMaterializedViewCommand(
   override def run(spark: SparkSession): Seq[Row] = EvaluationClock.scoped(spark)(refreshStatement(spark))
 
   private def refreshStatement(spark: SparkSession): Seq[Row] = LakehouseRoots.command(spark) {
+    if (expectedQueryHash.nonEmpty) admittedRefreshStatement(spark)
+    else MvCommandHelper.withStatementTelemetry(spark, name, "refresh")(admittedRefreshStatement(spark))
+  }
+
+  private def admittedRefreshStatement(spark: SparkSession): Seq[Row] = {
     // After a CREATE IF NOT EXISTS that restated the view while refreshes of it were stopped, this refresh publishes,
     // or restores and replays, them where it can, and resumes the view's inputs only where it refuses (#518).
     val resumable =
@@ -23906,13 +23926,16 @@ case class DropMaterializedViewCommand(
   private def dropView(spark: SparkSession): Seq[Row] = {
     import MvCommandHelper._
 
-    HiddenMvTarget.requireAccess(spark, name, retiring = true)
-    LakehouseRoots.bind(spark, name, "Materialized view")
-    OpenIvmStateSync.checkWriter(spark)
     // A statement may name a view the way a managed lakehouse reports it; act on the name its row was published with.
-    val published = MvCatalog.publishedName(spark, name)
+    val published = withStatementTelemetry(spark, name, "drop") {
+      HiddenMvTarget.requireAccess(spark, name, retiring = true)
+      LakehouseRoots.bind(spark, name, "Materialized view")
+      OpenIvmStateSync.checkWriter(spark)
+      val resolved = MvCatalog.publishedName(spark, name)
+      if (resolved == name) HiddenMvRetirement.requireDropAdmission(spark, name)
+      resolved
+    }
     if (published != name) return copy(name = published).run(spark)
-    HiddenMvRetirement.requireDropAdmission(spark, name)
     val viewName                              = metaName(name)
     var planned                               = Option.empty[StreamingTableManager.CascadePlan]
     def qualified(parts: Seq[String]): String = StreamingTableMetadata.qualifiedNameParts(spark, parts).mkString(".")
