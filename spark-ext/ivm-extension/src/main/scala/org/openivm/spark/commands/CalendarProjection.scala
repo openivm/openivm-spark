@@ -171,12 +171,12 @@ private[commands] object CalendarProjection extends PredicateHelper {
 
     def signedChanges(input: Inputs): Option[DataFrame] = {
       val old = input.previous
-      def boundary(added: Instant, removed: Instant, weight: Int): DataFrame =
-        input.pinned.initialRows(input.spark, at(added, Some(removed))).withColumn(SignColumn, lit(weight))
-      lazy val bands = boundary(now, old, 1).union(boundary(old, now, -1))
-      if (unchanged(old)) projectedFeed(input, frozen)
-      else if (precise && input.batches.isEmpty) Some(bands)
-      else projectedFeed(input, at(old)).map(_.union(bands))
+      projectedFeed(input, if (unchanged(old)) frozen else at(old)).map { signed =>
+        def boundary(added: Instant, removed: Instant, weight: Int): DataFrame =
+          input.pinned.initialRows(input.spark, at(added, Some(removed))).withColumn(SignColumn, lit(weight))
+        if (unchanged(old)) signed
+        else signed.union(boundary(now, old, 1)).union(boundary(old, now, -1))
+      }
     }
 
     // A rising lower bound only removes old rows. If the predicate's DATE survives the projection unchanged,
