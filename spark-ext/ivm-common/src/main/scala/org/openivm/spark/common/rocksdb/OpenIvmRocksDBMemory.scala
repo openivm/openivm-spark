@@ -17,11 +17,11 @@ import org.rocksdb.{
 private[rocksdb] object OpenIvmRocksDBMemory {
   val BudgetProperty = "openivm.rocksdb.memory.maxBytes"
 
-  val DefaultCapacityBytes: Long = 512L << 20
+  val DefaultCapacityBytes: Long = 2L << 30
   private val MaxWriteBufferBytes: Long = 32L << 20
 
   lazy val capacityBytes: Long = {
-    val bytes = JavaUtils.byteStringAsBytes(sys.props.getOrElse(BudgetProperty, "512m"))
+    val bytes = JavaUtils.byteStringAsBytes(sys.props.getOrElse(BudgetProperty, "2g"))
     require(bytes >= (16L << 20), s"$BudgetProperty must be at least 16 MiB")
     bytes
   }
