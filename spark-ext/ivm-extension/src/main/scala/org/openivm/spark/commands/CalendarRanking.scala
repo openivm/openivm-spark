@@ -14,6 +14,7 @@ import org.apache.spark.sql.catalyst.optimizer.InlineCTE
 import org.apache.spark.sql.catalyst.plans.logical.{Filter, LogicalPlan, Project, SubqueryAlias, Window}
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.DateType
 import org.openivm.spark.common.{DeltaCommitClassifier, RefreshTypeCode}
 import org.openivm.spark.analyzer.{DeltaWriteTransactions, WindowChangeFiles}
@@ -135,12 +136,25 @@ private[commands] object CalendarRanking extends PredicateHelper {
                 "calendar_window_new_day",
                 () =>
                   MvCommandHelper.withBoundedWritePlanning(input.spark) {
-                    val rows = input.pinned.initialRows(input.spark, frozen).where(fresh)
-                    val output =
-                      WriteSizing.sized(rows, rows.queryExecution.optimizedPlan.stats.sizeInBytes, computed = false)
+                    val rows   = input.pinned.initialRows(input.spark, frozen).where(fresh)
+                    val bytes  = rows.queryExecution.optimizedPlan.stats.sizeInBytes
+                    val output = WriteSizing.sized(rows, bytes, computed = false)
                     val sizing = if (output eq rows) WriteSizing.sliceConf(input.spark) else Map.empty[String, String]
-                    val cdf    = DeltaSQLConf.REPLACEWHERE_DATACOLUMNS_WITH_CDF_ENABLED.key
-                    MvCommandHelper.withSessionConf(input.spark, sizing.updated(cdf, "true")) {
+                    // replaceWhere also shuffles the touched file names, even for a one-file delete.
+                    // Bound both sides before reducing parallelism for that entire Delta command.
+                    val conf = input.spark.sessionState.conf
+                    val budget =
+                      math.min(conf.filesMaxPartitionBytes, conf.getConf(SQLConf.ADVISORY_PARTITION_SIZE_IN_BYTES))
+                    val small =
+                      conf.numShufflePartitions > 1 && bytes <= budget && input.calendarFeedTarget.exists { head =>
+                        !head.metadata.partitionColumns.contains(name) && bytes + head.sizeInBytes <= budget
+                      }
+                    val settings =
+                      if (small)
+                        sizing.updated(SQLConf.SHUFFLE_PARTITIONS.key, "1")
+                      else sizing
+                    val cdf = DeltaSQLConf.REPLACEWHERE_DATACOLUMNS_WITH_CDF_ENABLED.key
+                    MvCommandHelper.withSessionConf(input.spark, settings.updated(cdf, "true")) {
                       output.write
                         .format("delta")
                         .mode("overwrite")

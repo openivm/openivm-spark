@@ -103,6 +103,9 @@ incremental estimate exceeds 110% of the full estimate. It applies to ordinary
 CDF partitioned windows, changes to the nullable side of a left join, and
 calendar rankings on Delta subscriptions. The latter use the accepted input cut,
 including compensation for skipped commits, not the current physical rows.
+A single insert-only batch across a calendar boundary stays incremental so
+the ranking plan can prove a new day and expire old partitions directly.
+For non-vector targets, partitioning by the visible date at creation avoids copying survivors.
 The guard never overrides `INCREMENTAL` or `INCREMENTAL STRICT`.
 
 The `refresh_cost_guard` profile step records the path and byte estimates.

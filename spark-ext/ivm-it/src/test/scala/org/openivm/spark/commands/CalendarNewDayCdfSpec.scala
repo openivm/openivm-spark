@@ -133,4 +133,69 @@ class CalendarNewDayCdfSpec extends IvmParitySpecBase("calendar-new-day") with C
     }
   }
 
+  it("bounds small non-vector expiry shuffles and retires date files without copying survivors") {
+    def at[A](day: Int)(f: => A): A =
+      EvaluationClock.withFixedClock(Instant.parse(f"2026-03-$day%02dT00:00:00Z"))(f)
+    val options = Map(
+      "spark.openivm.delta.enableDeletionVectors"     -> "false",
+      "spark.databricks.delta.stats.collect"          -> "true",
+      "spark.sql.shuffle.partitions"                  -> "48",
+      "spark.sql.adaptive.coalescePartitions.enabled" -> "false"
+    )
+    restartSpark(extraSparkConf ++ options ++ Map(FeatureGate.StateSyncAsyncEnabledKey -> "false"))
+    try {
+      Seq("mixed", "dated").foreach { layout =>
+        val src = s"cnd_${layout}_source"
+        val mv  = s"cnd_${layout}_rank"
+        def query(from: String, day: String) =
+          s"SELECT d,id,rank() OVER (PARTITION BY d ORDER BY id) AS r FROM $from WHERE d >= date_sub($day,1)"
+        val clause = if (layout == "dated") "USING DELTA PARTITIONED BY (d)" else ""
+        val input  = s"$src WITH ('changeFeedMode'='log','skipChangeCommits'='true')"
+        val create =
+          s"CREATE MATERIALIZED VIEW IF NOT EXISTS $mv $clause REFRESH POLICY INCREMENTAL STRICT AS ${query(input, "current_date()")}"
+        sql(
+          s"CREATE TABLE $src USING DELTA AS SELECT date_add(DATE '2026-03-01', CAST(id % 2 AS INT)) AS d,id FROM range(4000)"
+        )
+        at(2) { spark.sql(create).collect() }
+        val location = mvDataLocation(mv)
+        val log      = DeltaLog.forTable(spark, new Path(location))
+        val before   = log.update()
+        org.apache.spark.sql.delta.commands.DeletionVectorUtils.deletionVectorsWritable(before) shouldBe false
+        sql(s"INSERT INTO $src VALUES (DATE '2026-03-03',4001)")
+        val tasks = new AtomicLong()
+        val listener = new SparkListener {
+          override def onTaskEnd(end: SparkListenerTaskEnd): Unit = { tasks.incrementAndGet(); () }
+        }
+        val sc = spark.sparkContext
+        OpenIvmCostCountBus.drain(sc)
+        sc.addSparkListener(listener)
+        try
+          at(3) {
+            spark.sql(create).collect()
+            OpenIvmCostCountBus.drain(sc)
+            tasks.get() shouldBe 0L
+            refreshMv(mv)
+            OpenIvmCostCountBus.drain(sc)
+            tasks.get() should be < 48L
+          }
+        finally sc.removeSparkListener(listener)
+        val after = log.update()
+        after.version shouldBe before.version + 1
+        if (layout == "dated") {
+          val files = log.getChanges(after.version).next()._2.collect { case file: AddFile => file }
+          files.map(_.numPhysicalRecords) shouldBe Seq(Some(1L))
+        }
+        assertMvCorrect(mv, query(src, "DATE '2026-03-03'"))
+        val feed = spark.read
+          .format("delta")
+          .option("readChangeFeed", "true")
+          .option("startingVersion", after.version)
+          .load(location)
+          .select("id", "_change_type")
+        val expected = sql("SELECT id,'delete' FROM range(0,4000,2) UNION ALL SELECT 4001L,'insert'")
+        feed.exceptAll(expected).count() shouldBe 0L
+        expected.exceptAll(feed).count() shouldBe 0L
+      }
+    } finally restartSpark(extraSparkConf)
+  }
 }
