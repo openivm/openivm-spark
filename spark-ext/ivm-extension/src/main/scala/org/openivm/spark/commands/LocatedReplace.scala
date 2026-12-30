@@ -158,7 +158,9 @@ private[commands] object LocatedReplace {
         txn.snapshot.version == head.version && txn.metadata.id == head.metadata.id,
         "The target changed after its rows were located"
       )
-      val files   = txn.snapshot.allFiles.collect().toSeq
+      val files = LockedDeltaScan
+        .committedFiles(txn.snapshot, spark.sessionState.conf, whole = false)
+        .getOrElse(txn.snapshot.allFiles.collect().toSeq)
       val vectors = useVectors(head, spark)
       val conf    = spark.sessionState.conf
       if (
@@ -249,13 +251,19 @@ private[commands] object LocatedReplace {
       removed: DataFrame,
       keys: DataFrame
   ): Option[Retirement] = {
-    val byName = DMLWithDeletionVectorsHelper.generateCandidateFileMap(log.dataPath, files)
-    // The caller restricts the pinned rows with a left-semi join over the complete delete keys.
-    val counts = removed.groupBy(col(File)).count().limit((MaxFiles + 1).toInt).collect().toSeq
-    if (counts.size > MaxFiles) return None
-    val matched = counts.map { row =>
-      val file = byName.get(DeltaFileOperations.absolutePath(log.dataPath.toString, row.getString(0)).toString)
-      file.filter(_.numPhysicalRecords.exists(_ >= row.getLong(1))).map(_ -> row.getLong(1))
+    // The left-semi join only removes rows of this pinned snapshot. When it has one file there is no file
+    // grouping to shuffle, and an empty match must still leave the commit append-only.
+    val matched = if (files.size == 1) {
+      val count = RefreshProfile.timeActiveStep("window_single_file_count")(removed.queryExecution.toRdd.count())
+      if (count == 0L) Nil else Seq(files.headOption.filter(_.numPhysicalRecords.exists(_ >= count)).map(_ -> count))
+    } else {
+      val byName = DMLWithDeletionVectorsHelper.generateCandidateFileMap(log.dataPath, files)
+      val counts = removed.groupBy(col(File)).count().limit((MaxFiles + 1).toInt).collect().toSeq
+      if (counts.size > MaxFiles) return None
+      counts.map { row =>
+        val file = byName.get(DeltaFileOperations.absolutePath(log.dataPath.toString, row.getString(0)).toString)
+        file.filter(_.numPhysicalRecords.exists(_ >= row.getLong(1))).map(_ -> row.getLong(1))
+      }
     }
     if (matched.exists(_.isEmpty)) return None
     val touched = matched.flatten

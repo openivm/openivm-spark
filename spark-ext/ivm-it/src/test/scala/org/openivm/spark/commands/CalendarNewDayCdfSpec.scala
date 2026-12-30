@@ -1,8 +1,11 @@
 package org.openivm.spark.commands
 
 import java.time.Instant
+import java.util.concurrent.atomic.AtomicLong
 
 import org.apache.hadoop.fs.Path
+import org.apache.spark.OpenIvmCostCountBus
+import org.apache.spark.scheduler.{SparkListener, SparkListenerTaskEnd}
 import org.apache.spark.sql.DataFrame
 import org.apache.spark.sql.delta.DeltaLog
 import org.apache.spark.sql.delta.actions.AddFile
@@ -88,7 +91,19 @@ class CalendarNewDayCdfSpec extends IvmParitySpecBase("calendar-new-day") with C
       val location = mvDataLocation(mv)
       val before   = mvDataVersion(mv)
       sql(s"INSERT INTO $src SELECT DATE '2026-03-03', IF(id=0,NULL,id % 200), CAST(id AS STRING) FROM range(1200)")
-      at(3)(refreshMv(mv))
+      val tasks = new AtomicLong()
+      val listener = new SparkListener {
+        override def onTaskEnd(end: SparkListenerTaskEnd): Unit = { tasks.incrementAndGet(); () }
+      }
+      val sc = spark.sparkContext
+      OpenIvmCostCountBus.drain(sc)
+      sc.addSparkListener(listener)
+      try {
+        at(3)(refreshMv(mv))
+        OpenIvmCostCountBus.drain(sc)
+      } finally sc.removeSparkListener(listener)
+      // The DISTINCT day probe alone used all 12 shuffle partitions (92-93 tasks overall).
+      tasks.get() should be < 90L
       val after = mvDataVersion(mv)
       after shouldBe before + 1L
       def visible(rows: DataFrame) = rows.select("d", "k", "payload", "r")
@@ -111,6 +126,9 @@ class CalendarNewDayCdfSpec extends IvmParitySpecBase("calendar-new-day") with C
       val actions = DeltaLog.forTable(spark, new Path(location)).getChanges(after, failOnDataLoss = true).next()._2
       val files   = actions.collect { case file: AddFile if file.deletionVector == null => file }
       files.size shouldBe 1
+      actions.collect {
+        case f: AddFile if f.deletionVector != null => f.deletionVector.cardinality
+      }.sum shouldBe 80000L
     }
   }
 

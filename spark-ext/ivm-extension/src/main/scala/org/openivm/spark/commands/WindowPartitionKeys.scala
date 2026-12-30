@@ -1128,6 +1128,9 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     private def withoutEmptyNets(plan: LogicalPlan): LogicalPlan = {
       val read    = plan.collect { case leaf: LogicalRDD if netImages.contains(leaf.rdd.id) => leaf.rdd }
       val pending = read.filter(rdd => netImages(rdd.id).isEmpty).map(rdd => rdd.id -> rdd).toMap.values.toSeq
+      // If staging only reads the net itself, its own count already prunes an empty domain. There is no
+      // independent owner scan for a separate emptiness job to save.
+      if (pending.size == 1 && plan.collectLeaves().size == 1) return plan
       if (pending.nonEmpty) {
         val start = System.nanoTime()
         val marks = pending.map { rdd =>
@@ -1609,6 +1612,9 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     def lookupNet: Option[String] =
       if (netted.isEmpty) None
       else Some(s"ranked=${ranked.toSeq.sorted.mkString(",")};netted=${netted.mkString(",")}")
+
+    def emptyLookup(keys: DataFrame): Boolean =
+      strictLookup && added.isEmpty && keys.queryExecution.analyzed.maxRows.contains(0L) && rowLocalPrefix(root)
 
     // The restored definition can lower DISTINCT to GROUP BY with a hidden
     // count. Only predicates on grouping values survive that boundary.
@@ -2579,8 +2585,8 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
           ranks.flatMap(r => r.by ++ r.orders ++ r.shown ++ r.guards).flatMap(_.references)
         )
         val columns = input.output.filter(read.contains)
-        def counted(rows: DataFrame, step: String) = {
-          val staged = stage(rows, step).rows.queryExecution.analyzed
+        def counted(rows: DataFrame, step: String, forKeys: Boolean = false) = {
+          val staged = stage(rows, step, forKeys = forKeys).rows.queryExecution.analyzed
           Project(
             staged.output.zip(columns ++ Seq(held, change)).map { case (a, c) => Alias(a, c.name)(exprId = c.exprId) },
             staged
@@ -2597,13 +2603,20 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
             .agg(sum(NetProjection.changeWeight).as(change.name))
             .where(col(change.name) =!= 0)
             .select(fields ++ Seq(lit(0L), col(change.name)): _*)
-          val changes = counted(net, "window_input_changes")
+          val changes = counted(net, "window_input_changes", forKeys = true)
           // The rows of every changed account hold those of every changed (account, household).
           val widest = ranks.foldLeft(Seq.empty[FirstRows]) { (kept, r) =>
             if (kept.exists(_.covers(r))) kept else kept.filterNot(r.covers) :+ r
           }
+          // Repeated keys cannot multiply rows in an existence join. Narrower projections of the measured batch
+          // share its byte bound and need no separate distinct shuffle or materialization job.
+          val bounded = measuredDomain(changes) && BroadcastBoundedSides.bound(changes).exists(_ <= broadcastBudget)
           val domains = widest
-            .map(r => Domain(r.by, share(Distinct(project(r.of(changes), r.by)))))
+            .map { r =>
+              val keys   = project(r.of(changes), r.by)
+              val direct = bounded && r.by.forall(_.isInstanceOf[Attribute]) && AttributeSet(r.by).size == r.by.size
+              Domain(r.by, if (direct) keys else share(Distinct(keys)))
+            }
             .filterNot(_.keys.maxRows.contains(0L))
           // Without a broadcast the read would shuffle the whole input once for each partitioning.
           val sizes = domains.map(d => BroadcastBoundedSides.bound(d.keys))
@@ -4754,6 +4767,11 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         planner.scoped(table.schema, leadingOwner(ordinal, groupedOwner), emptyOrdinal)
       planner.lookupNet.foreach(detail => profile.appendStep(s"${kind}_lookup_net", detail, 0L))
       prove(comparableResult(stored.schema, writeFields), "Unsupported window result schema")
+      if (planner.emptyLookup(keys)) {
+        verifyTarget()
+        profile.appendStep(s"${kind}_execution_scope", "scope=affected_keys;changed_keys=0;selected_rows=0", 0L)
+        return
+      }
       val optimized =
         if (window && FeatureGate.windowSnapshotCacheEnabled(spark)) PrefixRangeMin(scoped).map { rows =>
           profile.appendStep("window_prefix_range_min", "", 0L)

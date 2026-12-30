@@ -24,7 +24,7 @@ class LeftJoinReadColumnsCdfSpec extends IvmParitySpecBase("left-join-read-colum
                        |LEFT JOIN ljr_tiers t ON COALESCE(UPPER(v.tier), 'UNKNOWN') = t.tier""".stripMargin
 
   /** The rows the refresh computed again, and the keys among them whose rows changed. */
-  private def refresh(): (Long, Long) = {
+  private def refresh(emptyOwners: Boolean = false): (Long, Long) = {
     val row = sql(s"REFRESH MATERIALIZED VIEW $view EXPECT QUERY HASH '$hash' IF EXISTS").head()
     row.getAs[String]("outcome") shouldBe "incremental_executed"
     row.getAs[String]("reason") shouldBe "left_join_affected_keys"
@@ -35,6 +35,10 @@ class LeftJoinReadColumnsCdfSpec extends IvmParitySpecBase("left-join-read-colum
       .map(s => s.stepName -> s.detail)
       .toMap
     val scope = steps("left_join_execution_scope")
+    if (emptyOwners) {
+      steps.keySet should not contain "left_join_selected_rows_stage"
+      steps.keySet should not contain "left_join_changed_keys_stage"
+    }
     val count = "scope=affected_keys;changed_keys=(\\d+);selected_rows=(\\d+)".r
     scope match {
       case count(changed, selected) => selected.toLong -> changed.toLong
@@ -68,7 +72,7 @@ class LeftJoinReadColumnsCdfSpec extends IvmParitySpecBase("left-join-read-colum
     sql("UPDATE ljr_versions SET units = units + 1, since = 2")
     sql("UPDATE ljr_registry SET kind = 'm' WHERE reg < 25")
     sql("UPDATE ljr_accounts SET offer = offer WHERE account = 4")
-    refresh() shouldBe (0L -> 0L)
+    refresh(emptyOwners = true) shouldBe (0L -> 0L)
 
     // One tier changes among versions that all move on again, with appended facts.
     sql("UPDATE ljr_versions SET units = units + 1, since = 3, tier = CASE WHEN path = 'p7' THEN 'gold' ELSE tier END")
@@ -92,7 +96,7 @@ class LeftJoinReadColumnsCdfSpec extends IvmParitySpecBase("left-join-read-colum
     // A tier that leaves and returns in two commits is a version that did not change.
     sql("UPDATE ljr_versions SET tier = 'lead' WHERE path = 'p20'")
     sql("UPDATE ljr_versions SET tier = 'gold' WHERE path = 'p20'")
-    refresh() shouldBe (0L -> 0L)
+    refresh(emptyOwners = true) shouldBe (0L -> 0L)
 
     sql(s"REFRESH MATERIALIZED VIEW $view EXPECT QUERY HASH '$hash' IF EXISTS")
       .head()

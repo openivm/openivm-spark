@@ -114,11 +114,16 @@ private[commands] object CalendarRanking extends PredicateHelper {
         !input.spark.sessionState.conf.getConf(DeltaSQLConf.REPLACEWHERE_DATACOLUMNS_ENABLED)
       ) return None
       lower.expiring(input).flatMap { case (name, floor, feed) =>
-        val key   = DistinctPresence.quote(name)
-        val dates = feed.selectExpr(s"datediff($key, DATE '1970-01-01')").distinct().take(2)
-        if (dates.length != 1 || dates.head.isNullAt(0)) None
+        val key = DistinctPresence.quote(name)
+        // A global aggregate needs one final task, not a shuffle partition per possible date. Distinct would
+        // also count a null as a second day, so require every input row to have a date.
+        val dates = feed
+          .selectExpr(s"datediff($key, DATE '1970-01-01') AS day")
+          .selectExpr("min(day)", "max(day)", "count(day)", "count(*)")
+          .head()
+        if (dates.isNullAt(0) || dates.getInt(0) != dates.getInt(1) || dates.getLong(2) != dates.getLong(3)) None
         else {
-          val day   = Literal(dates.head.getInt(0), DateType).sql
+          val day   = Literal(dates.getInt(0), DateType).sql
           val fresh = s"$key = $day"
           val old   = StatementClockProjection.previousRows(input.spark, input.meta)
           if (!old.where(fresh).isEmpty) None

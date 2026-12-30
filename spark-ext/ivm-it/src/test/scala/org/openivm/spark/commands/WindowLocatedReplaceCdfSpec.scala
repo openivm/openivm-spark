@@ -2,7 +2,7 @@ package org.openivm.spark.commands
 
 import org.apache.hadoop.fs.Path
 import org.apache.spark.OpenIvmCostCountBus
-import org.apache.spark.scheduler.{SparkListener, SparkListenerTaskEnd}
+import org.apache.spark.scheduler.{SparkListener, SparkListenerJobStart, SparkListenerTaskEnd}
 import org.apache.spark.sql.DataFrame
 import org.apache.spark.sql.delta.DeltaLog
 import org.apache.spark.sql.delta.commands.DeletionVectorUtils
@@ -32,6 +32,7 @@ class WindowLocatedReplaceCdfSpec extends IvmParitySpecBase("window-located-repl
   private final class Refreshed(
       val steps: Map[String, String],
       val read: Long,
+      val jobs: Long,
       val before: Long,
       val after: Long,
       val cost: String
@@ -78,9 +79,11 @@ class WindowLocatedReplaceCdfSpec extends IvmParitySpecBase("window-located-repl
 
   private def bagDiff(a: DataFrame, b: DataFrame): Long = a.exceptAll(b).count() + b.exceptAll(a).count()
 
-  private def measured[A](run: => A): (A, Long, Long) = {
+  private def measured[A](run: => A): (A, Long, Long, Long) = {
     val read = new AtomicLong()
+    val jobs = new AtomicLong()
     val tasks = new SparkListener {
+      override def onJobStart(start: SparkListenerJobStart): Unit = { jobs.incrementAndGet(); () }
       override def onTaskEnd(end: SparkListenerTaskEnd): Unit =
         Option(end.taskMetrics).foreach(m => read.addAndGet(m.inputMetrics.recordsRead))
     }
@@ -91,7 +94,7 @@ class WindowLocatedReplaceCdfSpec extends IvmParitySpecBase("window-located-repl
     try {
       val value = run
       OpenIvmCostCountBus.drain(sc)
-      (value, read.get(), (System.nanoTime() - start) / 1000000L)
+      (value, read.get(), jobs.get(), (System.nanoTime() - start) / 1000000L)
     } finally sc.removeSparkListener(tasks)
   }
 
@@ -101,13 +104,13 @@ class WindowLocatedReplaceCdfSpec extends IvmParitySpecBase("window-located-repl
   private def refresh(p: String, kind: String, changedKeys: Option[String] = None): Refreshed = {
     val (view, body) = (s"${p}_$kind", if (kind == "ranked") ranked(p) else latest(p))
     val before       = mvDataVersion(view)
-    val (receipt, read, elapsed) = measured {
+    val (receipt, read, jobs, elapsed) = measured {
       sql(s"REFRESH MATERIALIZED VIEW $view EXPECT QUERY HASH '$hash' IF EXISTS").head()
     }
     val (full, ctasRead, ctasMs) = changedKeys match {
       case Some(_) =>
-        val full             = s"${view}_full"
-        val (_, records, ms) = measured(sql(s"CREATE TABLE $full USING DELTA AS $body").collect())
+        val full                = s"${view}_full"
+        val (_, records, _, ms) = measured(sql(s"CREATE TABLE $full USING DELTA AS $body").collect())
         (spark.table(full), records, ms)
       case None => (sql(body), 0L, 0L)
     }
@@ -141,7 +144,14 @@ class WindowLocatedReplaceCdfSpec extends IvmParitySpecBase("window-located-repl
       .filter(_.refreshId == receipt.getAs[String]("refresh_id"))
       .map(s => s.stepName -> s.detail)
       .toMap
-    new Refreshed(steps, read, before, after, s"refresh=$read records/$elapsed ms; CTAS=$ctasRead records/$ctasMs ms")
+    new Refreshed(
+      steps,
+      read,
+      jobs,
+      before,
+      after,
+      s"refresh=$read records/$jobs jobs/$elapsed ms; CTAS=$ctasRead records/$ctasMs ms"
+    )
   }
 
   it("reads the source and the view once each") {
@@ -188,6 +198,8 @@ class WindowLocatedReplaceCdfSpec extends IvmParitySpecBase("window-located-repl
           done.after shouldBe done.before + 1L
           done.located shouldBe (kind == "ranked")
           if (kind == "ranked") {
+            done.steps.keySet should contain("window_single_file_count")
+            done.jobs should be < (if (spark.version.startsWith("3.")) 25L else 19L)
             val metrics = sql(s"DESCRIBE HISTORY delta.`$path`").head().getAs[Map[String, String]]("operationMetrics")
             metrics("numTargetRowsCopied").toLong should be > 0L
           }
