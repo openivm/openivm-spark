@@ -271,8 +271,14 @@ reads, checks and uploads only what changed since. When publication checks an
 object it keeps, a bounded cache can skip the read-back when a strong storage
 ETag matches the previous confirmed publication for that destination. An
 absent, weak, changed or evicted version requires verification of the bytes.
-A filename or timestamp cannot establish identity. If rename does not preserve
-a strong ETag, publication also verifies the bytes it installs. A cold restore checks
+A filename or timestamp cannot establish identity. Publication verifies the
+length and full bytes of every new object, even with a strong ETag. In a new
+generation's private namespace, it creates the final object name once without
+overwriting or renaming it. Failed or partial uploads remain unreferenced;
+no manifest is exposed until all transfers finish and verify. Legacy shared
+object names retain their staged-rename installation. Commit-record publication,
+writer fencing, synchronous coverage, and object-collection grace are unchanged.
+A cold restore checks
 available local space, verifies all objects and totals, and installs the
 staged tree only after verification. A warm check currently also reads all
 objects. Provision the driver for the full live state, capture files,
