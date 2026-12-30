@@ -362,7 +362,7 @@ private[commands] object AppendStateTargetIndex {
   def fileCounts(spark: SparkSession, view: String): Map[String, Long] =
     AppendStateTargetIndexStore.fileCounts(spark, view)
 
-  /** Current target rows for these keys, fenced by the supplied Delta head and index manifest. */
+  /** Existing target rows for these keys, fenced by the supplied Delta head and complete index manifest. */
   def lookupAt(
       spark: SparkSession,
       view: String,
@@ -378,8 +378,7 @@ private[commands] object AppendStateTargetIndex {
     val expected = manifest(head, schema, keys, orderedColumn)
     if (!AppendStateTargetIndexStore.manifest(spark, view).exists(Arrays.equals(_, expected))) return None
     val values = AppendStateTargetIndexStore.lookup(spark, view, changed)
-    if (values.exists(_.isEmpty)) None
-    else Some(changed.zip(values).map { case (key, value) => decode(key, value.get) }.toVector)
+    Some(changed.zip(values).collect { case (key, Some(value)) => decode(key, value) }.toVector)
   }
 
   def lookup(spark: SparkSession, view: String, keys: Seq[Array[Byte]]): Vector[Entry] =

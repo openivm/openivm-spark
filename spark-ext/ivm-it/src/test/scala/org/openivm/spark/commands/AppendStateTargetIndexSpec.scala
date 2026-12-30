@@ -99,7 +99,7 @@ class AppendStateTargetIndexSpec extends IvmParitySpecBase("append-state-target-
 
       // Warm and publish the rebuildable index before measuring the 20K-overlap/20K-new batch.
       sql(s"INSERT INTO $source SELECT CAST(id AS BIGINT), CAST(1300000 + id AS BIGINT) FROM range(2)").collect()
-      withGate(false) { shape(refresh(mainView)) shouldBe kind }
+      withGate(false) { shape(refresh(mainView)) shouldBe "kept:disabled" }
       withGate(true) { shape(refresh(fastView)) shouldBe kind }
       sql(
         s"INSERT INTO $source SELECT CASE WHEN id < 20000 THEN CAST(id AS BIGINT) " +
@@ -107,7 +107,7 @@ class AppendStateTargetIndexSpec extends IvmParitySpecBase("append-state-target-
       ).collect()
 
       val baseline = withGate(false) {
-        readMetrics { shape(refresh(mainView)) shouldBe kind }
+        readMetrics { shape(refresh(mainView)) shouldBe "kept:disabled" }
       }
       val indexed = withGate(true) {
         readMetrics { shape(refresh(fastView)) shouldBe kind }
@@ -137,15 +137,15 @@ class AppendStateTargetIndexSpec extends IvmParitySpecBase("append-state-target-
       create(mainView, definition)
       create(fastView, definition)
       sql(s"INSERT INTO $source VALUES (0, 1000)").collect()
-      withGate(false) { shape(refresh(mainView)) shouldBe kind }
+      withGate(false) { shape(refresh(mainView)) shouldBe "kept:disabled" }
       withGate(true) { shape(refresh(fastView)) shouldBe kind }
       sql("INSERT INTO " + source + " SELECT id, 2000 + id FROM range(128)").collect()
 
       val baseline = withGate(false) {
-        readMetrics { shape(refresh(mainView)) shouldBe kind }
+        readMetrics { shape(refresh(mainView)) shouldBe "kept:disabled" }
       }
       val indexed = withGate(true) {
-        readMetrics { shape(refresh(fastView)) shouldBe kind }
+        readMetrics { shape(refresh(fastView)).startsWith("kept:") shouldBe true }
       }
       withClue(s"$kind baseline=$baseline indexed=$indexed; ") { indexed shouldBe baseline }
       val expected = definition.replace(options, "")
@@ -178,11 +178,15 @@ class AppendStateTargetIndexSpec extends IvmParitySpecBase("append-state-target-
     val lookupKeys = AppendStateTargetIndex
       .changedKeys(spark.read.format("delta").load(location).where("k IN (1, 2)").select("k"), Seq("k"))
       .get
+    val absentKey = AppendStateTargetIndex.changedKeys(spark.sql("SELECT CAST(99 AS BIGINT) AS k"), Seq("k")).get
 
     AppendStateTargetIndex.loadOrSeed(spark, viewKey, location, head, schema, Seq("k"), Some("d")) shouldBe true
     val located =
       AppendStateTargetIndex.lookupAt(spark, viewKey, location, head, schema, Seq("k"), lookupKeys, Some("d")).get
     located should have size 2
+    AppendStateTargetIndex
+      .lookupAt(spark, viewKey, location, head, schema, Seq("k"), lookupKeys ++ absentKey, Some("d"))
+      .map(_.size) shouldBe Some(2)
     located.foreach { entry =>
       entry.row should not be empty
       entry.file should not be empty

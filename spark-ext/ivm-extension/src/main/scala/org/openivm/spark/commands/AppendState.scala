@@ -584,9 +584,8 @@ private[commands] object AppendState extends Logging {
       head.metadata.partitionColumns.nonEmpty || !AppendStateTargetIndex.compatibleSchema(head.metadata.schema, schema)
     )
       return false
-    val targetRows = LocatedReplace.read(spark, input.meta.location, head)
     if (!AppendStateTargetIndex.belowTouchLimit(spark, head, input.pinned.sources, input.batches)) return false
-    if (LocatedReplace.locate(targetRows, head, 0L, allowDistributed = true).isEmpty) return false
+    if (!LocatedReplace.canLocate(spark, head, 0L, allowDistributed = true, schema.fieldNames.toSeq)) return false
     val view  = MvCommandHelper.metaName(input.meta.name)
     val ready = AppendStateTargetIndex.loadOrSeed(spark, view, input.meta.location, head, schema, shape.keys)
     if (!ready) return false

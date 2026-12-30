@@ -35,6 +35,29 @@ private[commands] object LocatedReplace {
   private val MaxFiles = 10000L
 
   /** The rows of `stored`, the table at `head`, with their positions, or None where only a MERGE may replace them. */
+  def canLocate(
+      spark: SparkSession,
+      head: Snapshot,
+      recomputed: Long,
+      allowDistributed: Boolean,
+      columns: Seq[String]
+  ): Boolean = {
+    val conf  = spark.sessionState.conf
+    val names = Set(File, Position, "_metadata", CDCReader.CDC_TYPE_COLUMN_NAME)
+    (allowDistributed || spark.sparkContext.isLocal) && recomputed <= MaxRows &&
+    head.checksumOpt.fold(head.numOfFiles)(_.numFiles) <= MaxFiles &&
+    conf.getConf(DeltaSQLConf.MERGE_USE_PERSISTENT_DELETION_VECTORS) &&
+    conf.getConf(DeltaSQLConf.DELETION_VECTORS_USE_METADATA_ROW_INDEX) &&
+    conf.getConf(DeltaSQLConf.DELTA_IDEMPOTENT_DML_TXN_APP_ID).isEmpty &&
+    conf.getConf(DeltaSQLConf.DELTA_IDEMPOTENT_DML_TXN_VERSION).isEmpty &&
+    DeletionVectorUtils.deletionVectorsWritable(head) && CDCReader.isCDCEnabledOnTable(head.metadata, spark) &&
+    head.protocol.writerFeatures.exists(
+      _.subsetOf(Set("appendOnly", "invariants", "changeDataFeed", "deletionVectors"))
+    ) &&
+    head.metadata.partitionColumns.isEmpty && !columns.exists(c => names.exists(_.equalsIgnoreCase(c))) &&
+    head.metadata.schema.forall(f => CharVarcharUtils.getRawType(f.metadata).isEmpty)
+  }
+
   def locate(
       stored: DataFrame,
       head: Snapshot,
@@ -42,21 +65,7 @@ private[commands] object LocatedReplace {
       allowDistributed: Boolean = false
   ): Option[DataFrame] = {
     val spark = stored.sparkSession
-    val conf  = spark.sessionState.conf
-    val names = Set(File, Position, "_metadata", CDCReader.CDC_TYPE_COLUMN_NAME)
-    val eligible = (allowDistributed || spark.sparkContext.isLocal) && recomputed <= MaxRows &&
-      head.checksumOpt.fold(head.numOfFiles)(_.numFiles) <= MaxFiles &&
-      conf.getConf(DeltaSQLConf.MERGE_USE_PERSISTENT_DELETION_VECTORS) &&
-      conf.getConf(DeltaSQLConf.DELETION_VECTORS_USE_METADATA_ROW_INDEX) &&
-      conf.getConf(DeltaSQLConf.DELTA_IDEMPOTENT_DML_TXN_APP_ID).isEmpty &&
-      conf.getConf(DeltaSQLConf.DELTA_IDEMPOTENT_DML_TXN_VERSION).isEmpty &&
-      DeletionVectorUtils.deletionVectorsWritable(head) && CDCReader.isCDCEnabledOnTable(head.metadata, spark) &&
-      head.protocol.writerFeatures.exists(
-        _.subsetOf(Set("appendOnly", "invariants", "changeDataFeed", "deletionVectors"))
-      ) &&
-      head.metadata.partitionColumns.isEmpty && !stored.columns.exists(c => names.exists(_.equalsIgnoreCase(c))) &&
-      head.metadata.schema.forall(f => CharVarcharUtils.getRawType(f.metadata).isEmpty)
-    if (!eligible) None
+    if (!canLocate(spark, head, recomputed, allowDistributed, stored.columns.toSeq)) None
     else
       Some(
         stored.select(
