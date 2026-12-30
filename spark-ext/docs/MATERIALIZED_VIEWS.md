@@ -1099,14 +1099,25 @@ persists, `CREATE` raises `OPENIVM_COMPILER_TRANSIENT` without registering
 the view or recording a full-refresh fallback. Retry the same statement under
 the original refresh policy.
 
-`EXPLAIN` writes no data, IVM state or catalog object. Set
+`EXPLAIN` writes no data, IVM state, catalog object, or file. Set
 `spark.openivm.explain.standIns=true` so that a later `EXPLAIN` can read a
-view that was only explained. `EXPLAIN` then registers a stand-in with the
-view's schema: an empty Delta table at a scratch path of the driver, outside
-every database. Only a later dry run reads the view's name as that stand-in,
-and only while the catalog has nothing by that name, so it never replaces or
-shadows a table that already has the name. A CREATE of the view forgets its
-stand-in.
+view that was only explained. It registers an in-memory schema-only relation
+visible only to dry-run analysis. The stand-in never replaces or shadows a
+table that already has the name. A CREATE of the view forgets its stand-in.
+
+### Validation-only CREATE
+
+For a dbt DAG, set the session conf `spark.openivm.validateOnly=true` and run
+the models' ordinary `CREATE MATERIALIZED VIEW` statements in dependency
+order. OpenIVM runs the same definition preflight used by `EXPLAIN`, returning
+its `explain` JSON and `plan` columns instead of creating the view. The JSON
+reports `eligible`, the selected `refresh_type_name`, and `blockers` with each
+refusal code and message. Strict determinism, source binding, and change-feed
+checks are included; downstream definitions resolve upstream schemas through
+in-memory stand-ins. No target data, catalog entry, IVM state, insight event,
+or file is created. This validates definitions only; it does not guarantee
+that an initial load will succeed on real data. With the conf unset or false,
+CREATE behavior is unchanged.
 
 ### Checking definitions offline
 
