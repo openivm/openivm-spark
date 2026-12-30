@@ -811,4 +811,28 @@ class GroupProjectionAffectedKeysCdfSpec extends IvmParitySpecBase("group-projec
       .scanAll(spark)
       .exists(r => r.viewName.endsWith(mv) && r.stepName == "ordinal_scope_keys") shouldBe true
   }
+
+  it("repairs a joined ordinal with repeated and nullable fields in its STRUCT tie breaker") {
+    sql("CREATE TABLE ord_events (k INT, seq BIGINT, payload STRING) USING DELTA")
+    sql("CREATE TABLE ord_dim (k INT, code STRING) USING DELTA")
+    sql("INSERT INTO ord_events VALUES (1, 2, 'b'), (1, 2, NULL), (2, 1, 'a'), (3, 1, 'q')")
+    sql("INSERT INTO ord_dim VALUES (1, 'A'), (2, 'B')")
+    val query =
+      """SELECT ROW_NUMBER() OVER (ORDER BY e.k, e.seq, d.code, STRUCT(e.*)) AS rn,
+        |       e.k, e.seq, e.payload, d.code
+        |FROM ord_events e LEFT JOIN ord_dim d ON d.k = e.k""".stripMargin
+    val view = "ord_struct"
+    sql(s"CREATE MATERIALIZED VIEW $view REFRESH POLICY INCREMENTAL STRICT AS $query")
+    Seq(
+      "INSERT INTO ord_events VALUES (1, 2, 'a')",
+      "UPDATE ord_dim SET code='C' WHERE k=1",
+      "DELETE FROM ord_events WHERE k=2"
+    ).foreach { change =>
+      sql(change)
+      refreshMv(view)
+      assertMvCorrect(view, query)
+    }
+    RefreshProfileCatalog.scanAll(spark)
+      .count(r => r.viewName.endsWith(view) && r.stepName == "ordinal_suffix_repair") shouldBe 3
+  }
 }
