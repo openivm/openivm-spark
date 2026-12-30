@@ -95,6 +95,10 @@ private[spark] object CdfCreateSnapshots {
       tracked: Boolean
   )
 
+  private[commands] def snapshotTempViewName(source: Source): String =
+    "openivm_source_snapshot_" +
+      MaintenanceBuild.sha256(Seq(path(source.dataPath), source.tableId, source.version.toString)).take(32)
+
   /** A snapshot of `source` that lacks a column the plan reads, or types it otherwise than the cut captured, as after
     * that column was retyped, renamed or dropped since the snapshot.
     */
