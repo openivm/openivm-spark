@@ -37,6 +37,16 @@ private[commands] object AppendStateTargetIndex {
   private val MaxRangeBytes             = 64L * 1024L * 1024L
 
   final case class Entry(key: Array[Byte], row: Array[Byte], file: String, position: Long)
+  private final case class SeedPage(
+      entries: Vector[(Array[Byte], Array[Byte])],
+      orderedEntries: Vector[(Array[Byte], Array[Byte])],
+      fileCounts: Map[String, Long],
+      unique: Boolean
+  )
+  private final case class UpdatePage(
+      entries: Vector[(Array[Byte], Array[Byte])],
+      orderedEntries: Vector[(Array[Byte], Array[Byte])]
+  )
   private final case class ManifestState(
       tableId: String,
       schemaJson: String,
@@ -263,58 +273,59 @@ private[commands] object AppendStateTargetIndex {
     val fileCounts = mutable.Map.empty[String, Long] ++ files.flatMap { file =>
       file.numPhysicalRecords.map(count => new Path(location, file.path).toString -> count)
     }
-    val read        = indexedRows(spark, target, schema)
-    val fileIndex   = schema.length
-    val posIndex    = schema.length + 1
-    val keyEncoder  = new KeyEncoder(read.schema, keyIndices)
-    val rowEncoder  = new RowEncoder(schema)
-    val it          = read.queryExecution.toRdd.map(_.copy()).toLocalIterator
-    val page        = mutable.ArrayBuffer.empty[(Array[Byte], Array[Byte])]
-    val orderedPage = mutable.ArrayBuffer.empty[(Array[Byte], Array[Byte])]
-    var pageBytes   = 0L
-    def flush(): Boolean = {
-      if (page.isEmpty) true
-      else {
-        val values     = page.toVector
-        val withinPage = pageUnique(values)
-        val absent     = AppendStateTargetIndexStore.lookup(spark, view, values.map(_._1)).forall(_.isEmpty)
-        if (!withinPage || !absent) false
-        else {
-          AppendStateTargetIndexStore.seedPage(spark, view, values, orderedPage.toVector)
-          page.clear()
-          orderedPage.clear()
-          pageBytes = 0L
-          true
+    val read       = indexedRows(spark, target, schema)
+    val readSchema = read.schema
+    val fileIndex  = schema.length
+    val posIndex   = schema.length + 1
+    val pages = read.queryExecution.toRdd.mapPartitions { rows =>
+      val keyEncoder = new KeyEncoder(readSchema, keyIndices)
+      val rowEncoder = new RowEncoder(schema)
+      val input      = rows.buffered
+      new Iterator[SeedPage] {
+        override def hasNext: Boolean = input.hasNext
+
+        override def next(): SeedPage = {
+          if (!hasNext) throw new NoSuchElementException("No more append-state seed pages")
+          val entries        = mutable.ArrayBuffer.empty[(Array[Byte], Array[Byte])]
+          val ordered        = mutable.ArrayBuffer.empty[(Array[Byte], Array[Byte])]
+          val pageFileCounts = mutable.Map.empty[String, Long]
+          var pageBytes      = 0L
+          while (input.hasNext && entries.size < SeedPageSize && pageBytes < MaxSeedPageBytes) {
+            val row     = input.next().copy()
+            val key     = keyEncoder(row)
+            val file    = row.getUTF8String(fileIndex).toString
+            val pos     = row.getLong(posIndex)
+            val encoded = rowEncoder(row, file, pos)
+            entries += key -> encoded
+            pageBytes += key.length.toLong + encoded.length.toLong
+            orderedColumn.foreach { column =>
+              orderedPair(key, row, schema, column).foreach { entry =>
+                ordered += entry
+                pageBytes += entry._1.length.toLong + entry._2.length.toLong
+              }
+            }
+            pageFileCounts.update(file, math.max(pageFileCounts.getOrElse(file, 0L), pos + 1L))
+          }
+          val values        = entries.toVector.sortWith((left, right) => Arrays.compareUnsigned(left._1, right._1) < 0)
+          val sortedOrdered = ordered.toVector.sortWith((left, right) => Arrays.compareUnsigned(left._1, right._1) < 0)
+          SeedPage(values, sortedOrdered, pageFileCounts.toMap, pageUnique(values))
         }
       }
-    }
-    while (it.hasNext) {
-      val row     = it.next().copy()
-      val key     = keyEncoder(row)
-      val file    = row.getUTF8String(fileIndex).toString
-      val pos     = row.getLong(posIndex)
-      val encoded = rowEncoder(row, file, pos)
-      page += key -> encoded
-      pageBytes += key.length.toLong + encoded.length.toLong
-      orderedColumn.foreach { column =>
-        orderedPair(key, row, schema, column).foreach { entry =>
-          orderedPage += entry
-          pageBytes += entry._1.length.toLong + entry._2.length.toLong
-        }
-      }
-      fileCounts.update(file, math.max(fileCounts.getOrElse(file, 0L), pos + 1L))
-      if ((page.size >= SeedPageSize || pageBytes >= MaxSeedPageBytes) && !flush()) {
+    }.toLocalIterator
+    while (pages.hasNext) {
+      val page   = pages.next()
+      val absent = AppendStateTargetIndexStore.lookup(spark, view, page.entries.map(_._1)).forall(_.isEmpty)
+      if (!page.unique || !absent) {
         AppendStateTargetIndexStore.clear(spark, view)
         return false
       }
+      AppendStateTargetIndexStore.seedPage(spark, view, page.entries, page.orderedEntries)
+      page.fileCounts.foreach { case (file, count) =>
+        fileCounts.update(file, math.max(fileCounts.getOrElse(file, 0L), count))
+      }
     }
-    if (!flush()) {
-      AppendStateTargetIndexStore.clear(spark, view)
-      false
-    } else {
-      AppendStateTargetIndexStore.finishSeed(spark, view, fileCounts.toMap, manifest(head, schema, keys, orderedColumn))
-      true
-    }
+    AppendStateTargetIndexStore.finishSeed(spark, view, fileCounts.toMap, manifest(head, schema, keys, orderedColumn))
+    true
   }
 
   def loadOrSeed(
@@ -376,14 +387,33 @@ private[commands] object AppendStateTargetIndex {
 
   def changedKeys(rows: DataFrame, keys: Seq[String]): Option[Vector[Array[Byte]]] =
     indices(rows.schema, keys).flatMap { keyIndices =>
-      val encoder = new KeyEncoder(rows.schema, keyIndices)
-      val it      = rows.queryExecution.toRdd.map(_.copy()).toLocalIterator
-      val seen    = mutable.LinkedHashMap.empty[Vector[Byte], Array[Byte]]
-      while (it.hasNext && seen.size <= MaxKeys) {
-        val key = encoder(it.next())
-        seen.getOrElseUpdate(key.toVector, key)
+      val rowSchema = rows.schema
+      val pages = rows.queryExecution.toRdd.mapPartitions { source =>
+        val encoder = new KeyEncoder(rowSchema, keyIndices)
+        val input   = source.buffered
+        new Iterator[Vector[Array[Byte]]] {
+          override def hasNext: Boolean = input.hasNext
+
+          override def next(): Vector[Array[Byte]] = {
+            if (!hasNext) throw new NoSuchElementException("No more append-state key pages")
+            val page  = Vector.newBuilder[Array[Byte]]
+            var rows  = 0
+            var bytes = 0L
+            while (input.hasNext && rows < SeedPageSize && bytes < MaxSeedPageBytes) {
+              val key = encoder(input.next())
+              page += key
+              rows += 1
+              bytes += key.length
+            }
+            page.result()
+          }
+        }
+      }.toLocalIterator
+      val seen = mutable.LinkedHashMap.empty[Vector[Byte], Array[Byte]]
+      while (pages.hasNext && seen.size <= MaxKeys) {
+        pages.next().foreach(key => seen.getOrElseUpdate(key.toVector, key))
       }
-      if (it.hasNext || seen.size > MaxKeys) None else Some(seen.values.toVector)
+      if (pages.hasNext || seen.size > MaxKeys) None else Some(seen.values.toVector)
     }
 
   def fileCounts(spark: SparkSession, view: String): Map[String, Long] =
@@ -464,21 +494,49 @@ private[commands] object AppendStateTargetIndex {
     val puts =
       if (files.isEmpty) Vector.empty
       else {
-        val table      = LocatedReplace.read(spark, location, newHead)
-        val data       = LockedDeltaScan.subset(table, newHead, files).getOrElse(return false)
-        val indexed    = indexedRows(spark, data, schema)
-        val keyIndices = indices(schema, keys).getOrElse(return false)
-        val keyEncoder = new KeyEncoder(indexed.schema, keyIndices)
-        val rowEncoder = new RowEncoder(schema)
-        val fileIndex  = schema.length
-        val posIndex   = schema.length + 1
-        val values     = Vector.newBuilder[(Array[Byte], Array[Byte])]
-        val it         = indexed.queryExecution.toRdd.map(_.copy()).toLocalIterator
-        while (it.hasNext) {
-          val row = it.next()
-          val key = keyEncoder(row)
-          values += key -> rowEncoder(row, row.getUTF8String(fileIndex).toString, row.getLong(posIndex))
-          effective.foreach(column => orderedPair(key, row, schema, column).foreach(pair => orderedPutsBuilder += pair))
+        val table         = LocatedReplace.read(spark, location, newHead)
+        val data          = LockedDeltaScan.subset(table, newHead, files).getOrElse(return false)
+        val indexed       = indexedRows(spark, data, schema)
+        val keyIndices    = indices(schema, keys).getOrElse(return false)
+        val indexedSchema = indexed.schema
+        val pages = indexed.queryExecution.toRdd.mapPartitions { rows =>
+          val keyEncoder = new KeyEncoder(indexedSchema, keyIndices)
+          val rowEncoder = new RowEncoder(schema)
+          val input      = rows.buffered
+          new Iterator[UpdatePage] {
+            override def hasNext: Boolean = input.hasNext
+
+            override def next(): UpdatePage = {
+              if (!hasNext) throw new NoSuchElementException("No more append-state update pages")
+              val entries = mutable.ArrayBuffer.empty[(Array[Byte], Array[Byte])]
+              val ordered = mutable.ArrayBuffer.empty[(Array[Byte], Array[Byte])]
+              var bytes   = 0L
+              while (input.hasNext && entries.size < SeedPageSize && bytes < MaxSeedPageBytes) {
+                val row   = input.next().copy()
+                val key   = keyEncoder(row)
+                val value = rowEncoder(row, row.getUTF8String(fileIndex).toString, row.getLong(posIndex))
+                entries += key -> value
+                bytes += key.length.toLong + value.length.toLong
+                effective.foreach { column =>
+                  orderedPair(key, row, schema, column).foreach { pair =>
+                    ordered += pair
+                    bytes += pair._1.length.toLong + pair._2.length.toLong
+                  }
+                }
+              }
+              val sortedEntries =
+                entries.toVector.sortWith((left, right) => Arrays.compareUnsigned(left._1, right._1) < 0)
+              val sortedOrdered =
+                ordered.toVector.sortWith((left, right) => Arrays.compareUnsigned(left._1, right._1) < 0)
+              UpdatePage(sortedEntries, sortedOrdered)
+            }
+          }
+        }.toLocalIterator
+        val values = Vector.newBuilder[(Array[Byte], Array[Byte])]
+        while (pages.hasNext) {
+          val page = pages.next()
+          values ++= page.entries
+          orderedPutsBuilder ++= page.orderedEntries
         }
         val result     = values.result()
         val changedSet = changed.iterator.map(_.toVector).toSet
