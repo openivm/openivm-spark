@@ -10,6 +10,15 @@ import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 import scala.jdk.CollectionConverters._
 
 class DetachedInsightsRequestSpec extends IvmParitySpecBase("detached-insights-request") with CdfMode {
+  it("preserves legacy request IDs supplied as Spark local properties") {
+    val sc       = spark.sparkContext
+    val previous = sc.getLocalProperty(OpenIvmInsightsContract.RequestIdProperty)
+    try {
+      sc.setLocalProperty(OpenIvmInsightsContract.RequestIdProperty, "legacy-unpinned-request")
+      OpenIvmInsightsBroker.currentRequestId(spark) shouldBe Some("legacy-unpinned-request")
+    } finally sc.setLocalProperty(OpenIvmInsightsContract.RequestIdProperty, previous)
+  }
+
   it("attributes overlapping refresh spans and terminal events by statement, not by gateway thread") {
     val ids = 1 to 4
     val sc  = spark.sparkContext

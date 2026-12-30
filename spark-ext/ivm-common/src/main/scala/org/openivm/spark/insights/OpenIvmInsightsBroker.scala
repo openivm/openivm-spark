@@ -471,7 +471,11 @@ object OpenIvmInsightsBroker {
     }
 
   def currentRequestId(spark: SparkSession): Option[String] =
-    currentCapture(spark).map(_._2.requestId)
+    if (spark == null) None
+    else
+      currentCapture(spark).map(_._2.requestId).orElse(
+        Option(spark.sparkContext.getLocalProperty(OpenIvmInsightsContract.RequestIdProperty))
+      )
 
   def currentModelContext(spark: SparkSession): Option[ModelContext] =
     currentCapture(spark).flatMap { case (_, capture) => capture.modelContext }
