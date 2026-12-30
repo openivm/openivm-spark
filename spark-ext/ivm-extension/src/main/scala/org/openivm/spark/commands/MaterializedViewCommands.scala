@@ -4944,7 +4944,7 @@ case class CreateMaterializedViewCommand(
     // A statement may name a view the way a managed lakehouse reports it; act on the name its row was published with.
     val published = MvCatalog.publishedName(spark, name)
     if (published != name) return copy(name = published).run(spark)
-    PublishedTable.validate(name, properties)
+    PublishedTable.validate(spark, name, properties)
     if (properties.contains(MvColumnContract.UniqueKeyProperty)) MvColumnContract.declaredKey(properties)
     if (
       !ifNotExists || !properties.contains(MaterializedViewLifecycle.QueryHashKey) ||
@@ -5280,7 +5280,7 @@ case class CreateMaterializedViewCommand(
             val retry = publication.previousFailure.map(_.getOrElse {
               throw new java.io.IOException("CREATE publication has no verified retry binding")
             })
-            if (retry.isDefined || outcome != "create_already_exists" || OpenIvmStateSync.guardedSqlEnabled(spark)) {
+            if (retry.isDefined || outcome != "create_already_exists" || OpenIvmStateSync.guardedSqlEnabled(spark) || properties.contains(PublishedTable.Table)) {
               if (retry.isDefined || !FeatureGate.stateSyncAsyncEnabled(spark)) {
                 val binding = OpenIvmStateSync.publicationBinding(spark)
                 if (retry.exists(_ != binding))
@@ -5292,7 +5292,7 @@ case class CreateMaterializedViewCommand(
               } else OpenIvmStateSync.backupForCommand(spark)
             }
             if (properties.contains(PublishedTable.Table))
-              PublishedTable.publish(spark, name, declaration = Some(this), rebuild = false)
+              PublishedTable.publish(spark, name, declaration = Some(this), refreshId = profile.refreshId, rebuild = false)
             createOutcome = outcome
             if (outcome == "create_executed")
               createInsightClassification.foreach { classification =>
@@ -8343,6 +8343,7 @@ case class RefreshMaterializedViewCommand(
     var absent             = false
     var targetTableId      = Option.empty[String]
     var completedRefresh   = Option.empty[(String, String, Option[String])]
+    var publication = Option.empty[MvMetadata]
     val groupCommitArrival = DeltaGroupCommit.refreshStarted()
     try {
       // Every refresh — ordinary or source-version-advance — deterministically
@@ -8560,7 +8561,10 @@ case class RefreshMaterializedViewCommand(
                     // A view created before gets its extended statistics turned off once, after a refresh completed.
                     MvCatalog
                       .lookupForRelation(cloned, name)
-                      .foreach(view => ViewExtendedStats.stamp(cloned, view))
+                      .foreach { view =>
+                        ViewExtendedStats.stamp(cloned, view)
+                        if (view.properties.contains(PublishedTable.Table)) publication = Some(view)
+                      }
                     refreshed
                   }
                 }
@@ -8606,8 +8610,11 @@ case class RefreshMaterializedViewCommand(
           OpenIvmGarbageCollector.collect(spark, garbage)
         }
       }
-      if (initialMeta.exists(_.properties.contains(PublishedTable.Table)))
-        PublishedTable.publish(spark, name, declaration = None, rebuild = full || resumeInputs || policyChange.nonEmpty)
+      publication.foreach { expected =>
+        val id = completedRefresh.map(_._1).getOrElse(throw new IllegalStateException("Missing publisher refresh proof"))
+        PublishedTable.publish(spark, name, declaration = None, refreshId = id,
+          rebuild = full || resumeInputs || policyChange.nonEmpty, expected = Some(expected))
+      }
       commandCompleted = true
       expectedQueryHash match {
         case None => rows
@@ -13482,6 +13489,8 @@ case class RefreshMaterializedViewCommand(
           val definitionSchema =
             if (sourcesRetyped) DefinitionTypes.published(spark, viewLabel, meta.querySql, publicSchema)
             else publicSchema
+          if (sourcesRetyped && meta.properties.contains(PublishedTable.Table))
+            PublishedTable.schemaMatches(name, publicSchema, definitionSchema)
           // HAVING and Top-K change the public view's filter or limit together with the backing rows. A rebuild that
           // adopts its sources' new types rewrites its table's schema, and a backing table's public view takes the new
           // types once the write is done (#476): both are journaled as a policy change is, under any request.

@@ -41,7 +41,12 @@ private[commands] object PublishedTable {
   private val Stamp       = "openivm.publication.refreshId"
   private val Original    = "openivm.publication.originalVersion"
 
-  def validate(name: TableIdentifier, props: Map[String, String]): Unit = {
+  private def strict(spark: SparkSession): Unit = {
+    val conf = spark.sessionState.conf
+    require(!conf.ignoreMissingFiles && !conf.ignoreCorruptFiles, "Publication requires strict file reads")
+  }
+
+  def validate(spark: SparkSession, name: TableIdentifier, props: Map[String, String]): Unit = {
     props.keys.foreach { key =>
       val lower = key.toLowerCase(java.util.Locale.ROOT)
       require(
@@ -53,6 +58,7 @@ private[commands] object PublishedTable {
     require(!(props.contains(Takeover) && props.contains(Previous)), "Specify only one publication guard")
     require(props.contains(Table) || !props.keys.exists(Options), s"A publication guard requires $Table")
     props.get(Table).foreach { table =>
+      strict(spark)
       require(
         table.matches("[a-zA-Z_][a-zA-Z_0-9]*") && !table.equalsIgnoreCase(name.table) &&
           !table.equalsIgnoreCase(dataTableId(name).table),
@@ -69,7 +75,7 @@ private[commands] object PublishedTable {
 
   private def generation(meta: MvMetadata): String = meta.properties(MvMetadata.TargetDeltaTableIdKey)
 
-  private def schemaMatches(table: TableIdentifier, expected: StructType, actual: StructType): Unit =
+  def schemaMatches(table: TableIdentifier, expected: StructType, actual: StructType): Unit =
     require(
       DataType.equalsIgnoreNullability(expected, actual),
       s"Publication schema mismatch for $table: expected ${expected.sql}, found ${actual.sql}"
@@ -117,7 +123,8 @@ private[commands] object PublishedTable {
         !MvCatalog.relationExists(spark, sqlIdent(target)) && ReservedCreate.emptyTarget(spark, tablePath),
         s"Refusing existing publication destination $target without an explicit takeover"
       )
-      binding + (Destination -> UUID.randomUUID().toString)
+      val source = DeltaTableVersion.requireSnapshot(spark, meta.location)
+      binding ++ Map(Destination -> UUID.randomUUID().toString, InitialCut -> s"${source.metadata.id}@${source.version}")
     } else {
       val log  = logFor(spark, target)
       val head = log.update()
@@ -175,24 +182,33 @@ private[commands] object PublishedTable {
     continuous(head)
   }
 
+  def pendingHandoff(spark: SparkSession, meta: MvMetadata): Boolean =
+    meta.properties.get(Prior).exists { prior =>
+      logFor(spark, sibling(spark, meta)).update().metadata.configuration.get(Owner).contains(prior)
+    }
+
   def beforeRefresh(spark: SparkSession, meta: MvMetadata): Unit = {
+    strict(spark)
     val log = logFor(spark, sibling(spark, meta))
     require(normalizePath(spark, log.dataPath) == meta.properties(Location), "Published table moved")
-    verify(meta, log.update())
+    val head = log.update()
+    verify(meta, head)
+    schemaMatches(sibling(spark, meta), spark.table(sqlIdent(meta.name)).schema, head.metadata.schema)
   }
 
   def publish(
       spark: SparkSession,
       name: TableIdentifier,
       declaration: Option[CreateMaterializedViewCommand],
-      rebuild: Boolean
+      refreshId: String,
+      rebuild: Boolean,
+      expected: Option[MvMetadata] = None
   ): Unit = {
     val creating = declaration.nonEmpty
-    val found = MvCatalog
-      .lookupForRelation(spark, name)
+    val found = expected.orElse(MvCatalog.lookupForRelation(spark, name))
       .filter(_.properties.contains(Table))
       .getOrElse(throw new IllegalStateException(s"Missing publisher registration for $name"))
-    if (FeatureGate.stateSyncAsyncEnabled(spark) || creating) OpenIvmStateSync.backupNow(spark)
+    if (FeatureGate.stateSyncAsyncEnabled(spark)) OpenIvmStateSync.backupNow(spark)
     RefreshMutex.withLocks(mvLockKeys(spark, name, Some(found))) {
       val meta = MvCatalog
         .lookupForRelation(spark, name)
@@ -224,7 +240,8 @@ private[commands] object PublishedTable {
       val schema = spark.table(sqlIdent(name)).schema
       if (fresh) {
         require(
-          creating && !first && !props.contains(Prior) && !MvCatalog.relationExists(spark, sqlIdent(target)) &&
+          creating && !first && !props.contains(Prior) && props.get(InitialCut).contains(s"$owner@${source.version}") &&
+            !MvCatalog.relationExists(spark, sqlIdent(target)) &&
             ReservedCreate.emptyTarget(spark, log.dataPath),
           s"Missing publication destination $target"
         )
@@ -250,7 +267,8 @@ private[commands] object PublishedTable {
             )
           continuous(head)
         }
-        if (!attached || !creating || MvCatalog.relationExists(spark, sqlIdent(target)))
+        if (!attached || !creating || props.contains(Takeover) || props.contains(Prior) ||
+            MvCatalog.relationExists(spark, sqlIdent(target)))
           validateCatalogRegistration(
             spark,
             target,
@@ -266,7 +284,7 @@ private[commands] object PublishedTable {
           Owner   -> owner,
           Cut     -> source.version.toString,
           Receipt -> (head.version + 1).toString,
-          Stamp   -> UUID.randomUUID.toString
+          Stamp   -> refreshId
         ) ++ (if (first) Some(Original -> head.version.toString) else None)
         lazy val rows =
           RefreshPolicyTransition.publicSnapshot(spark, meta, schema, PublicOutputNames.of(props), source.version)

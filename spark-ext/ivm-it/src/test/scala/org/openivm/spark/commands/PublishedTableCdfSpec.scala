@@ -2,10 +2,14 @@ package org.openivm.spark.commands
 
 import org.apache.spark.sql.delta.Snapshot
 import org.apache.spark.sql.delta.actions.{AddFile, RemoveFile}
-import org.openivm.spark.common.{DeltaTableVersion, MvCatalog, MvMetadata, RefreshTypeCode}
+import org.openivm.spark.common.{DeltaTableVersion, FeatureGate, MvCatalog, MvMetadata, RefreshTypeCode}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 class PublishedTableCdfSpec extends IvmParitySpecBase("published-table") with CdfMode {
+  override protected def extraSparkConf: Map[String,String] = Map(
+    "spark.databricks.delta.stats.collect" -> "true",
+    FeatureGate.StateSyncAsyncEnabledKey -> "false"
+  )
   private def head(table: String): Snapshot = DeltaTableVersion.registeredDeltaLogOption(spark, table).get.update()
   private def meta(view: String): MvMetadata =
     MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(view)).get
@@ -119,7 +123,15 @@ class PublishedTableCdfSpec extends IvmParitySpecBase("published-table") with Cd
     sql(publish(view, out, first))
     val before = head(out)
     val old    = meta(view).properties(MvMetadata.TargetDeltaTableIdKey)
-    sql(publish(view, out, next).replace("CREATE MATERIALIZED", "CREATE OR REPLACE MATERIALIZED"))
+    val replace = publish(view, out, next).replace("CREATE MATERIALIZED", "CREATE OR REPLACE MATERIALIZED")
+    intercept[IllegalStateException] {
+      CommandConcurrencyInjection.withPublicationPoint(committed => if (!committed) throw new IllegalStateException("stop handoff"))(sql(replace))
+    }.getMessage should include("stop handoff")
+    head(out).version shouldBe before.version
+    assertMvCorrect(out, first)
+    val staged = meta(view).properties(MvMetadata.TargetDeltaTableIdKey)
+    sql(replace)
+    meta(view).properties(MvMetadata.TargetDeltaTableIdKey) shouldBe staged
     head(out).metadata.id shouldBe before.metadata.id
     meta(view).properties(MvMetadata.TargetDeltaTableIdKey) should not be old
     assertMvCorrect(out, next)
@@ -173,15 +185,31 @@ class PublishedTableCdfSpec extends IvmParitySpecBase("published-table") with Cd
     sql("CREATE TABLE pub564_skip_src(k INT,v INT) USING DELTA")
     sql("INSERT INTO pub564_skip_src VALUES (1,10),(2,20)")
     val query = "SELECT k,v FROM pub564_skip_src WITH ('changeFeedMode'='log','skipChangeCommits'='true')"
-    val ddl   = publish("pub564_skip_mv", "pub564_skip", query).replace("VIEW ", "VIEW IF NOT EXISTS ")
+    val hash = RetypeStopRestart.Hash
+    val ddl = publish("pub564_skip_mv", "pub564_skip", query, s",'${MaterializedViewLifecycle.QueryHashKey}'='$hash'").replace("VIEW ", "VIEW IF NOT EXISTS ")
     sql(ddl)
     sql("UPDATE pub564_skip_src SET v=90 WHERE k=1")
     sql("INSERT INTO pub564_skip_src VALUES (3,30)")
     sql(ddl)
-    refreshMv("pub564_skip_mv")
+    val receipt = sql(s"REFRESH MATERIALIZED VIEW pub564_skip_mv EXPECT QUERY HASH '$hash' IF EXISTS").head()
+    head("pub564_skip").metadata.configuration("openivm.publication.refreshId") shouldBe receipt.getString(4)
     val accepted = "SELECT * FROM VALUES(1,10),(2,20),(3,30) AS t(k,v)"
     assertMvCorrect("pub564_skip_mv", accepted)
     assertMvCorrect("pub564_skip", accepted)
+  }
+
+  it("#564 removes only the requested duplicate copies from a DV-enabled published table") {
+    sql("CREATE TABLE pub564_dvsrc(k INT, v STRING) USING DELTA")
+    sql("INSERT INTO pub564_dvsrc VALUES (1,'x'),(2,'x'),(3,'x'),(4,NULL)")
+    val query = "SELECT v FROM pub564_dvsrc"
+    spark.sql(s"CREATE TABLE pub564_dv USING DELTA TBLPROPERTIES ('delta.enableDeletionVectors'='true') AS $query")
+    sql(adopt("pub564_dvmv", "pub564_dv", query))
+    Seq(1,2).foreach { k =>
+      sql(s"DELETE FROM pub564_dvsrc WHERE k=$k")
+      refreshMv("pub564_dvmv")
+      assertMvCorrect("pub564_dv",query)
+      head("pub564_dv").allFiles.collect().exists(_.deletionVector != null) shouldBe true
+    }
   }
 
   it("#177 fences an independent writer before advancing the publisher") {

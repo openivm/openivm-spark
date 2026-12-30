@@ -100,7 +100,9 @@ AS SELECT k, SUM(v) AS total FROM dbo.sales_src GROUP BY k;
    `DESCRIBE DETAIL dbo.sales`: `openivm.publication.originalVersion` is the
    rollback version, `generation` and `version` (same prefix) identify the MV
    backing cut, `commit` the publication version, and `refreshId` the latest
-   publication. Refresh with `REFRESH MATERIALIZED VIEW dbo.sales_mv_v1`.
+   command (the same `refresh_id` returned by a hash-guarded refresh). Keep
+   `spark.sql.files.ignoreMissingFiles` and `spark.sql.files.ignoreCorruptFiles`
+   false. Refresh with `REFRESH MATERIALIZED VIEW dbo.sales_mv_v1`.
    Confirm parity, endpoint/shortcut visibility and Direct Lake refresh before
    enabling the schedule. Keep external writers disabled. Use only table-scoped
    `OPTIMIZE dbo.sales` and `VACUUM dbo.sales RETAIN 168 HOURS` after the
@@ -124,7 +126,8 @@ rebuild when change history has expired. If the identity, schema or external
 write guard fails, stop and reconcile; never advance the guard blindly.
 
 **Changed SQL.** For replaceable external MVs, keep the same properties on
-`CREATE OR REPLACE MATERIALIZED VIEW`. For a managed lakehouse, stop the old
+`CREATE OR REPLACE MATERIALIZED VIEW`. Retry that same command if interrupted
+between generation replacement and its publication. For a managed lakehouse, stop the old
 publisher, record its `generation`, the reader ID and current version, and
 create `sales_mv_v2` with the new query and the same `openivm.publish.table`.
 Replace the takeover property with `openivm.publish.previous` set to
