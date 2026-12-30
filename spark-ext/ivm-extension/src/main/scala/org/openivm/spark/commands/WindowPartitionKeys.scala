@@ -33,6 +33,8 @@ import org.apache.spark.sql.catalyst.plans.{
 }
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.trees.TreeNodeTag
+import org.apache.spark.sql.delta.commands.DeletionVectorUtils
+import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.execution.{LogicalRDD, SQLExecution}
 import org.apache.spark.sql.functions.{max, min}
 import org.apache.spark.sql.internal.SQLConf
@@ -4865,12 +4867,18 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         profile.appendStep(s"${kind}_execution_scope", "scope=affected_partitions;changed_keys=0;selected_rows=0", 0L)
         return
       }
+      // A small non-vector target and a measured repair fit one writer even when the scan ran on executors.
+      val conf = spark.sessionState.conf
+      val compactRepair =
+        !spark.sparkContext.isLocal && (window || meta.refreshType == RefreshTypeCode.SimpleProjection) &&
+          fresh.bytes.exists(_ < keyBudget(conf)) && head.checksumOpt.exists(_.tableSizeBytes <= keyBudget(conf)) &&
+          conf.getConf(DeltaSQLConf.DELTA_COLLECT_STATS) && !DeletionVectorUtils.deletionVectorsWritable(head)
       // Read the stored rows of the owners once, with their positions: their comparison and their removal both use them.
       val located =
         if (ordinal.nonEmpty || planner.extrema.nonEmpty || !keys.columns.forall(writeFields.contains)) None
         else
           LocatedReplace
-            .locate(stored, head, fresh.size, wholeKeys = true)
+            .locate(stored, head, fresh.size, allowDistributed = compactRepair, wholeKeys = true)
             .map(rows => planner.stage(UnionRepairKeys.restrict(rows, keys), s"${kind}_stored_rows"))
       val (current, prior) = ordinal.flatMap(_.suffix(keys, fresh.rows, stored)) match {
         case Some((tail, numbered, offset)) =>
@@ -4949,7 +4957,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       // A changed key outside the owners would have stored rows that were not read.
       def replaceLocated(rows: DataFrame): Boolean = located.exists { held =>
         UnionRepairKeys.restrict(changed, keys, exclude = true).isEmpty && {
-          val writers = if (current.singleWriter) 1 else current.rows.rdd.getNumPartitions.max(1)
+          val writers = if (current.singleWriter || compactRepair) 1 else current.rows.rdd.getNumPartitions.max(1)
           val files =
             LocatedReplace.commit(log, head, UnionRepairKeys.restrict(held.rows, changed), rows, writers, Some(changed))
           files.foreach(n => profile.appendStep(s"${kind}_located_replace", s"files=$n;writers=$writers", 0L))

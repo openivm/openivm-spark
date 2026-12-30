@@ -34,9 +34,9 @@ class WindowClusterTargetCdfSpec extends IvmParitySpecBase("window-cluster-targe
     "spark.executorEnv.SPARK_SQL_TESTING" -> "1"
   )
 
-  override def afterAll(): Unit = {
+  override protected def stopSpark(): Unit = {
     val app = Option(spark).map(_.sparkContext.applicationId)
-    try super.afterAll()
+    try super.stopSpark()
     finally app.foreach(id => deleteDir(new File("work", id)))
   }
 
@@ -109,6 +109,56 @@ class WindowClusterTargetCdfSpec extends IvmParitySpecBase("window-cluster-targe
     withClue(s"refresh records=$read ms=$ms; CTAS records=$ctasRead ms=$ctasMs; steps=$steps: ") {
       steps should contain("window_located_replace")
       read should be < ctasRead * 3
+    }
+  }
+
+  it("publishes mixed-file repairs and their exact changes on executors without deletion vectors") {
+    restartSpark(extraSparkConf.updated(FeatureGate.DeltaEnableDeletionVectorsKey, "false"))
+    val hash = "0123456789abcdef0123456789abcdef"
+    sql("CREATE TABLE wct_input (k INT, ts INT) USING DELTA")
+    sql("CREATE TABLE wct_owner (k INT, h INT) USING DELTA")
+    sql("CREATE TABLE wct_member (h INT, v INT) USING DELTA")
+    sql("INSERT INTO wct_input VALUES (1,10),(1,11),(2,20)")
+    sql("INSERT INTO wct_owner VALUES (1,5),(2,6)")
+    sql("INSERT INTO wct_member VALUES (6,60)")
+    sql("CREATE TABLE wct_match (h INT, m INT) USING DELTA")
+    sql("INSERT INTO wct_match VALUES (5,5),(6,6)")
+    val ranked = """SELECT k, ts FROM (SELECT e.k, e.ts, ROW_NUMBER() OVER
+                   |(PARTITION BY e.k ORDER BY e.ts DESC) AS rn
+                   |FROM wct_input e JOIN wct_owner o ON e.k = o.k) r WHERE rn = 1""".stripMargin
+    val queries = Seq(
+      "window" -> s"""SELECT f.k, f.ts, COALESCE(m.v, 1) AS v FROM ($ranked) f
+                     |JOIN wct_owner o ON f.k = o.k LEFT JOIN wct_member m ON COALESCE(o.h,-1) = m.h""".stripMargin,
+      "left_join" -> """SELECT f.ts, o.k AS owner, COALESCE(m.v, 1) AS v FROM wct_input f
+                       |JOIN wct_owner o ON f.k = o.k LEFT JOIN wct_match t ON o.h = t.h
+                       |LEFT JOIN wct_member m ON COALESCE(t.m,-1) = m.h""".stripMargin
+    )
+    queries.foreach { case (kind, body) =>
+      sql(
+        s"CREATE MATERIALIZED VIEW wct_$kind TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}'='$hash') " +
+          s"REFRESH POLICY INCREMENTAL STRICT AS $body"
+      )
+    }
+    sql("INSERT INTO wct_member VALUES (5,50),(5,50)")
+    queries.foreach { case (kind, body) =>
+      val view    = s"wct_$kind"
+      val path    = mvDataLocation(view)
+      val before  = mvDataVersion(view)
+      val receipt = sql(s"REFRESH MATERIALIZED VIEW $view EXPECT QUERY HASH '$hash' IF EXISTS").head()
+      val steps =
+        RefreshProfileCatalog.scanAll(spark).filter(_.refreshId == receipt.getAs[String]("refresh_id")).map(_.stepName)
+      steps should contain(s"${kind}_located_replace")
+      mvDataVersion(view) shouldBe before + 1L
+      assertMvCorrect(view, body)
+      val feed =
+        spark.read.format("delta").option("readChangeFeed", "true").option("startingVersion", before + 1L).load(path)
+      val old                           = spark.read.format("delta").option("versionAsOf", before).load(path)
+      val now                           = spark.read.format("delta").load(path)
+      def images(op: String): DataFrame = feed.where(s"_change_type = '$op'").selectExpr(old.columns.toSeq: _*)
+      val a                             = old.unionAll(images("insert"))
+      val b                             = now.unionAll(images("delete"))
+      a.exceptAll(b).count() shouldBe 0L
+      b.exceptAll(a).count() shouldBe 0L
     }
   }
 }
