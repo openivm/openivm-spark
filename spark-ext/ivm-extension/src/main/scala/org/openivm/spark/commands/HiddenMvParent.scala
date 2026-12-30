@@ -3,8 +3,16 @@ package org.openivm.spark.commands
 import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.{DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.TableIdentifier
+import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.delta.DeltaLog
-import org.openivm.spark.common.{CreateCatalogPublicationAdmission, LakehouseRoots, MvMetadata}
+import org.openivm.spark.common.{
+  CreateCatalogPublicationAdmission,
+  LakehouseRoots,
+  MvCatalog,
+  MvMetadata,
+  RefreshPolicy,
+  RefreshTypeCode
+}
 import org.openivm.spark.streaming.StreamingTableMetadata
 
 private[commands] object HiddenMvParent {
@@ -13,11 +21,12 @@ private[commands] object HiddenMvParent {
   val ChildKey     = "_ivm_hidden_core_name_v1"
   val ChildPathKey = "_ivm_hidden_core_path_v1"
 
-  final class Create private[HiddenMvParent] (
+  final class Publication private[HiddenMvParent] (
       val target: HiddenMvTarget.Target,
       querySql: String,
       split: ClockFreeCore.Split,
-      val consumed: String
+      val consumed: String,
+      val isCreate: Boolean
   ) {
     def properties: Map[String, String] = Map(
       PairKey                    -> target.pair.token,
@@ -31,7 +40,7 @@ private[commands] object HiddenMvParent {
       require(
         querySql == sql && !backed &&
           StreamingTableMetadata.normalizePath(spark, path) == target.pair.parent.path,
-        "Hidden parent CREATE changed its definition or physical layout"
+        "Hidden parent changed its definition or physical layout"
       )
       require(
         LakehouseRoots.managedTablesRoot(spark, target.owner.database).isEmpty,
@@ -43,7 +52,10 @@ private[commands] object HiddenMvParent {
       HiddenMvTarget(spark, target) {
         val result                   = HiddenMvTarget.parentRows(spark, target.name, split, consumed)
         def layout(frame: DataFrame) = frame.schema.fields.toSeq.map(f => f.name -> f.dataType)
-        require(layout(result) == layout(expected), "Hidden parent output differs from its CREATE layout")
+        require(
+          ClockedCdf.sameColumns(layout(result), layout(expected)),
+          "Hidden parent output differs from its published layout"
+        )
         result
       }
 
@@ -58,6 +70,7 @@ private[commands] object HiddenMvParent {
     }
 
     def restoreRegistration(spark: SparkSession, meta: MvMetadata): Unit = {
+      require(isCreate, "Only CREATE can restore its published registration")
       validate(spark, meta.querySql, meta.location, meta.usesBackingDataTable)
       require(
         properties.forall { case (key, value) => meta.properties.get(key).contains(value) } &&
@@ -84,12 +97,55 @@ private[commands] object HiddenMvParent {
         )
       }
     }
+
+    def plan(spark: SparkSession, sql: String, analyzed: LogicalPlan): ClockedCdf.Plan = {
+      require(querySql == sql, "Hidden parent clock program changed definition")
+      val pinned = ClockWindow.freeze(spark, analyzed, target.clockMicros.get).getOrElse {
+        throw new IllegalStateException("Hidden parent has no replayable clock")
+      }
+      new ClockedCdf.Plan {
+        val frozen                    = pinned
+        val reason                    = "clock_free_core"
+        val refreshType               = RefreshTypeCode.ClockWindowRecompute
+        val refreshTypeName           = RefreshTypeCode.ClockWindowRecomputeName
+        override val readsPriorInputs = false
+
+        def changes(input: ClockedCdf.Inputs): Option[ClockedCdf.Result] = {
+          require(!isCreate, "Hidden parent REFRESH cannot reuse a CREATE operation")
+          validate(input.spark, input.meta.querySql, input.meta.location, input.meta.usesBackingDataTable)
+          require(
+            input.meta.properties.get(PairKey).contains(target.pair.token) &&
+              input.meta.properties.get(MvMetadata.TargetDeltaTableIdKey).contains(target.pair.parent.tableId) &&
+              input.pinned.versions == target.inputCut.get.versions,
+            "Hidden parent REFRESH changed its pair or input cut"
+          )
+          Some(
+            ClockedCdf.Update(
+              reason,
+              () => {
+                val expected = input.spark.table(MvCommandHelper.sqlIdent(input.meta.name))
+                ReservedCreate.refreshParent(input.spark, target.pair, consumed, rows(input.spark, expected))
+                verifyCommit(input.spark, input.meta.location)
+              }
+            )
+          )
+        }
+      }
+    }
   }
 
-  private val creating = new ThreadLocal[Create]
+  private val scope = new ThreadLocal[Publication]
 
-  def active(name: TableIdentifier): Option[Create] =
-    Option(creating.get()).filter(_.target.owner == name)
+  def active(name: TableIdentifier): Option[Publication] =
+    Option(scope.get()).filter(_.target.owner == name)
+
+  def activeCreate(name: TableIdentifier): Option[Publication] = active(name).filter(_.isCreate)
+
+  def plan(spark: SparkSession, sql: String, analyzed: LogicalPlan): Option[ClockedCdf.Plan] =
+    Option(scope.get()).map(_.plan(spark, sql, analyzed))
+
+  def refreshProperties: Map[String, String] =
+    Option(scope.get()).filterNot(_.isCreate).fold(Map.empty[String, String])(_.properties)
 
   def requireProperties(properties: Map[String, String]): Unit = {
     val reserved = Set(PairKey, BindingKey, ChildKey, ChildPathKey, ReservedCreate.ConsumedKey)
@@ -106,17 +162,42 @@ private[commands] object HiddenMvParent {
       querySql: String,
       split: ClockFreeCore.Split,
       consumed: String
+  )(body: => A): A = publish(spark, name, querySql, split, consumed, isCreate = true)(body)
+
+  def publishRefresh[A](
+      spark: SparkSession,
+      name: TableIdentifier,
+      querySql: String,
+      split: ClockFreeCore.Split,
+      consumed: String
+  )(body: => A): A = publish(spark, name, querySql, split, consumed, isCreate = false)(body)
+
+  private def publish[A](
+      spark: SparkSession,
+      name: TableIdentifier,
+      querySql: String,
+      split: ClockFreeCore.Split,
+      consumed: String,
+      isCreate: Boolean
   )(body: => A): A = {
-    require(creating.get() == null, "Nested hidden parent publication")
+    require(scope.get() == null, "Nested hidden parent publication")
     val target = HiddenMvTarget.owner(name).getOrElse {
       throw new IllegalStateException("Hidden parent publication requires its owning input scope")
     }
     val receipt = ReservedCreate.recoverConsumption(spark, target.pair, consumed)
     require(target.inputOperation.contains(receipt.input), "Hidden parent consumption changed input operation")
     val input = ReservedCreate.recoverInput(spark, target.pair, receipt.input).get
-    require(input.parentVersion == -1L, "Hidden parent CREATE requires an unpublished input operation")
-    creating.set(new Create(target, querySql, split, consumed))
+    require((input.parentVersion == -1L) == isCreate, "Hidden parent operation changed publication phase")
+    HiddenMvTarget(spark, target) {
+      val core = MvCatalog.lookupStored(spark, target.name).get
+      require(
+        HiddenMvTarget.owns(spark, target.name, core) && core.querySql == split.coreSql &&
+          core.refreshPolicy == RefreshPolicy.IncrementalStrict && core.refreshType != RefreshTypeCode.FullRefresh,
+        "Hidden parent requires its exact STRICT core"
+      )
+    }
+    scope.set(new Publication(target, querySql, split, consumed, isCreate))
     try body
-    finally creating.remove()
+    finally scope.remove()
   }
 }

@@ -3318,7 +3318,7 @@ private[commands] object MvCommandHelper {
       location,
       target,
       binding,
-      HiddenMvParent.active(name).map(_.target.pair)
+      HiddenMvParent.activeCreate(name).map(_.target.pair)
     )
   }
 
@@ -5406,7 +5406,7 @@ case class CreateMaterializedViewCommand(
         MaterializedViewReplacement.requireNoPendingSwap(spark, name, found)
         found
       } else MaterializedViewReplacement.recoverHeld(spark, name, found)
-      live.foreach(meta => HiddenMvParent.active(name).foreach(_.restoreRegistration(spark, meta)))
+      live.foreach(meta => HiddenMvParent.activeCreate(name).foreach(_.restoreRegistration(spark, meta)))
       live.map(MaterializedViewLifecycle.requireAttached(spark, name, _))
     } match {
       case Some(meta) if replacing.isDefined =>
@@ -6315,7 +6315,7 @@ case class CreateMaterializedViewCommand(
     if (replaced.isEmpty && archived.isEmpty && usesBackingDataTable && MvCatalog.relationExists(spark, sqlIdent(name)))
       throw new AnalysisException("TABLE_OR_VIEW_ALREADY_EXISTS", Map("relationName" -> sqlIdent(name)))
     val hiddenTarget = HiddenMvTarget.active(name)
-    val hiddenParent = HiddenMvParent.active(name)
+    val hiddenParent = HiddenMvParent.activeCreate(name)
     hiddenParent.foreach(_.validate(spark, originalQueryText, dataLocation, usesBackingDataTable))
     val reservedPair = hiddenTarget.map(_.pair).orElse(hiddenParent.map(_.target.pair))
     val skipCreate = hiddenTarget.nonEmpty || hiddenParent.nonEmpty ||
@@ -12904,6 +12904,10 @@ case class RefreshMaterializedViewCommand(
           .flatMap(_.state.get(ClockedCdf.Property))
 
       def executeFull(reason: String): Seq[Row] = {
+        require(
+          HiddenMvParent.active(name).isEmpty,
+          s"Hidden parent cannot replace its consumed-core publication with a full refresh: $reason"
+        )
         // This recompute would read an advance's pinned sources at their previous versions while the advance publishes
         // the new ones.
         if (preparedSourceAdvance.nonEmpty && MvCommandHelper.LookupRecomputeReasons(reason))
