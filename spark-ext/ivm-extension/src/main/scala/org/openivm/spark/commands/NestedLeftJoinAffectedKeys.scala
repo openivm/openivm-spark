@@ -428,6 +428,12 @@ private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with
     // column, or another lossless fact column when the probe is bounded
     // or the first join only tests DISTINCT membership.
     lazy val projectedGroup = boundedLookups || membershipJoin(firstJoin).nonEmpty
+    // A computed physical identity can hide the key we used before. For an INNER
+    // base, either input owns each joined row. The existing right-side probes
+    // cover the complete group even when several facts share its projected key.
+    lazy val lookupGroups =
+      if (innerBase(firstJoin)) firstJoin.right.output.flatMap(baseAttribute(firstJoin.right, _)).map(_.exprId).toSet
+      else Set.empty[ExprId]
     val outputKeys =
       if (!hasHiddenKey) plan.output
       else if (isCdf && directFact.isEmpty && observed.tail.exists(active)) hidden ++ plan.output
@@ -436,7 +442,7 @@ private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with
       .flatMap { output =>
         baseAttribute(plan, output)
           .filter { a =>
-            val group = hasHiddenKey && (hidden.contains(output) || projectedGroup)
+            val group = hasHiddenKey && (hidden.contains(output) || projectedGroup || lookupGroups(a.exprId))
             val isKey = group || compactBase || joinKeys(a.exprId) || physicalKey.exists(resolver(_, a.name))
             isKey && CdfNetChangeGrouping.lossless(a.dataType)
           }
