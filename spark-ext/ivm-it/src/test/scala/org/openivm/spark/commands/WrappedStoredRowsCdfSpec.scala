@@ -8,6 +8,52 @@ class WrappedStoredRowsCdfSpec extends IvmParitySpecBase("wrapped-stored-rows") 
   override protected def extraSparkConf: Map[String, String] =
     Map(FeatureGate.StateSyncAsyncEnabledKey -> "false")
 
+  it("proves rounded sums and averages through a lookup with a hidden grouping key only for unambiguous groups") {
+    sql("CREATE TABLE wsr_hidden_f (id STRING, route STRING, v DOUBLE) USING DELTA")
+    sql("CREATE TABLE wsr_hidden_d (route STRING, label STRING) USING DELTA")
+    sql("INSERT INTO wsr_hidden_f VALUES ('a','x',1D),('a','x',2D),('a','x',3D)")
+    sql("INSERT INTO wsr_hidden_d VALUES ('x','same'),('y','same')")
+    val view = "wsr_hidden_mv"
+    val query = """WITH g AS (
+                  | SELECT id,route,SUM(v) total,AVG(v) mean,COUNT(*) n FROM wsr_hidden_f GROUP BY id,route
+                  |) SELECT g.id, COALESCE(d.label,'missing') label,g.total,g.mean,g.n
+                  |FROM g LEFT JOIN wsr_hidden_d d ON g.route=d.route""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW $view REFRESH POLICY INCREMENTAL STRICT AS $query")
+    def meta = MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(view)).get
+    def advance(): Unit = sql("INSERT INTO wsr_hidden_f VALUES ('b','x',5D)").collect()
+    def change(set: String): Unit = {
+      CommandLocalState.withDmlBypass {
+        sql(s"UPDATE delta.`${meta.location}` SET $set WHERE id='a' AND n=3").collect()
+      }
+      acknowledgeTarget(view)
+      ExactTextCdf.forgetProofsForTesting()
+    }
+    def refused(): Unit = {
+      val before = meta
+      intercept[AnalysisException](refreshMv(view)).getMessage should include("historical CDF text cut")
+      meta shouldBe before
+      mvDataVersion(view) shouldBe before.lastVersion
+    }
+    advance()
+    refreshMv(view)
+    assertMvCorrect(view, query)
+    change("total=6.000000000000001D,mean=2.0000000000000004D")
+    advance()
+    refreshMv(view)
+    change("total=1006D")
+    advance()
+    refused()
+    change("total=6D,mean=2D,label='wrong'")
+    refused()
+    change("label='same'")
+    sql("INSERT INTO wsr_hidden_f VALUES ('a','y',4D)")
+    refreshMv(view)
+    assertMvCorrect(view, query)
+    change("total=6.000000000000001D")
+    advance()
+    refused()
+  }
+
   for (shape <- Seq("cte", "window", "lookup", "subscription")) {
     it(s"accepts only summation roundoff in a $shape and rejects a wrong untouched group") {
       val src  = s"wsr_${shape}_src"
