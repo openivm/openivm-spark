@@ -38,12 +38,12 @@ private[commands] object AppendStateTargetIndex {
   private val MaxRangeBytes             = 64L * 1024L * 1024L
 
   final case class Entry(key: Array[Byte], row: Array[Byte], file: String, position: Long)
-  final class LookupToken private (
-      private val view: String,
-      private val tableId: String,
-      private val headVersion: Long,
-      private val manifest: Array[Byte],
-      private val requestedKeys: Set[Vector[Byte]],
+  final class LookupToken private[AppendStateTargetIndex] (
+      private[AppendStateTargetIndex] val view: String,
+      private[AppendStateTargetIndex] val tableId: String,
+      private[AppendStateTargetIndex] val headVersion: Long,
+      private[AppendStateTargetIndex] val manifest: Array[Byte],
+      private[AppendStateTargetIndex] val requestedKeys: Set[Vector[Byte]],
       private[commands] val entries: Vector[Entry]
   )
   private final case class SeedPage(
