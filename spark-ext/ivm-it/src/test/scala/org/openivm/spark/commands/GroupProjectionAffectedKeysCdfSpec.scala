@@ -862,4 +862,31 @@ class GroupProjectionAffectedKeysCdfSpec extends IvmParitySpecBase("group-projec
     RefreshProfileCatalog.scanAll(spark)
       .count(r => r.viewName.endsWith(view) && r.stepName == "ordinal_suffix_repair") shouldBe changes.size
   }
+
+  it("reranks complete peer groups when a grouped fact joins a hidden lookup order key") {
+    sql("CREATE TABLE ord_sales (team STRING, area INT, amount INT) USING DELTA")
+    sql("CREATE TABLE ord_map (team STRING, pos INT, label STRING) USING DELTA")
+    sql("INSERT INTO ord_sales VALUES ('a',1,5),('a',1,12),('b',2,3),('a',3,2),('c',1,7)")
+    sql("INSERT INTO ord_map VALUES ('a',2,'x'),('a',NULL,'y'),('b',1,'z'),('b',3,'b')")
+    val query =
+      """WITH totals AS (SELECT team, area, SUM(amount) AS n FROM ord_sales GROUP BY team, area)
+        |SELECT CAST(ROW_NUMBER() OVER (ORDER BY a.team, a.area, m.pos, m.label) AS INT) AS rn,
+        |       a.team, a.area, a.n, COALESCE(m.pos, -1) AS position_key, m.label
+        |FROM totals a LEFT JOIN ord_map m ON m.team = a.team""".stripMargin
+    val view = "ord_grouped_peers"
+    sql(s"CREATE MATERIALIZED VIEW $view REFRESH POLICY INCREMENTAL STRICT AS $query")
+    val changes = Seq(
+      "INSERT INTO ord_sales VALUES ('a',1,3),('b',3,7)",
+      "UPDATE ord_map SET pos = 4 WHERE label = 'y'",
+      "UPDATE ord_map SET team = 'c' WHERE label = 'x'",
+      "DELETE FROM ord_sales WHERE team = 'b' AND area = 2"
+    )
+    changes.foreach { change =>
+      sql(change)
+      refreshMv(view)
+      assertMvCorrect(view, query)
+    }
+    RefreshProfileCatalog.scanAll(spark)
+      .count(r => r.viewName.endsWith(view) && r.stepName == "ordinal_suffix_repair") shouldBe changes.size
+  }
 }

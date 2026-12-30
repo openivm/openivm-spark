@@ -537,10 +537,7 @@ private[commands] object OrdinalSuffix extends PredicateHelper {
     val localRank = hidden.nonEmpty && peers && visible.nonEmpty && nested.isEmpty &&
       extra.isEmpty && defaultMember.isEmpty && unique.isEmpty &&
       win.child.exists(_.isInstanceOf[Join]) &&
-      !win.child.exists {
-        case _: Aggregate | _: Union => true
-        case _                       => false
-      }
+      !win.child.exists(_.isInstanceOf[Union])
     if (hidden.nonEmpty && !localRank) scala.util.Left(hidden)
     else {
       // The repair keys lie in this visible ORDER BY prefix. Each group of rows tied on the
