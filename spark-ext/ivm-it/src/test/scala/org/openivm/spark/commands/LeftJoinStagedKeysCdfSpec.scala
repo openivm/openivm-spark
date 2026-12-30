@@ -149,6 +149,8 @@ class LeftJoinStagedKeysCdfSpec extends IvmParitySpecBase("left-join-staged-keys
     sql("DELETE FROM ljk_matches WHERE account = 3")
     sql("UPDATE ljk_households SET hkey = 999 WHERE household = 5")
     val changed = refresh()
+    changed.domains.flatMap(lookups(_, "ljk_matches")) should contain(true)
+    changed.shuffled should be < 20000L
     changed.nets shouldBe Seq("nets=2;empty=0")
     changed.selected.map(lookups(_, "ljk_matches")) shouldBe Seq(Seq(true))
     changed.selected.map(lookups(_, "ljk_households")) shouldBe Seq(Seq(true))
@@ -159,7 +161,7 @@ class LeftJoinStagedKeysCdfSpec extends IvmParitySpecBase("left-join-staged-keys
     sql("UPDATE ljk_registry SET account = 4 WHERE reg = 1")
     sql("DELETE FROM ljk_registry WHERE reg = 4")
     sql("INSERT INTO ljk_matches VALUES (900000, 5), (3, NULL)")
-    refresh()
+    refresh().shuffled should be < 20000L
 
     // Keys too many to broadcast still keep most rows of a large lookup out of the shuffle that joins them.
     val limits = Map(BroadcastBoundedSides.BudgetKey -> "1", "spark.sql.files.openCostInBytes" -> "1")

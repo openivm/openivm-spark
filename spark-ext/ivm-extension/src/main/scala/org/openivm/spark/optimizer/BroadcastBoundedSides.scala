@@ -30,10 +30,19 @@ final class BroadcastBoundedJoins(session: SparkSession) extends SparkStrategyCo
       val domain                = if (t == LeftSemi) BroadcastBoundedSides.domainBudget(r) else None
       val budget                = BroadcastBoundedSides.budget(session.sessionState.conf, domain)
       def small(p: LogicalPlan) = BroadcastBoundedSides.bound(p).filter(_ <= budget)
+      // A large lookup filtered by a small domain can be tiny. Nominate it for measurement,
+      // not a size estimate: one key could still match the whole lookup.
+      def restrictedLookup(plan: LogicalPlan): Boolean = plan match {
+        case Join(_, keys, LeftSemi, _, _) => small(keys).nonEmpty
+        case _: Project | _: Filter        => restrictedLookup(plan.children.head)
+        case stage: LogicalQueryStage      => restrictedLookup(stage.logicalPlan)
+        case _                             => false
+      }
       val side =
         if (budget <= 0) None
         else
           t match {
+            case LeftOuter if restrictedLookup(r)                             => Some(BuildRight)
             case Inner if small(l).exists(n => small(r).forall(_ > n))        => Some(BuildLeft)
             case Inner | LeftOuter | LeftSemi | LeftAnti if small(r).nonEmpty => Some(BuildRight)
             case _: ExistenceJoin if small(r).nonEmpty                        => Some(BuildRight)
