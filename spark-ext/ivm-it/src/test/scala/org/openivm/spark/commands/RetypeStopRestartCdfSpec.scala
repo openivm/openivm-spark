@@ -57,14 +57,15 @@ private[commands] object RetypeStopRestart {
         "SELECT id, g FROM default.rsr_o_rows"
       )
 
-  def start(root: Path, epoch: Int): SparkSession = {
+  def start(root: Path, epoch: Int, extraExtensions: Seq[String] = Nil): SparkSession = {
     val builder = SparkSession
       .builder()
       .master("local[2]")
       .appName("retype-stop-restart")
       .config(
         "spark.sql.extensions",
-        "io.delta.sql.DeltaSparkSessionExtension,org.openivm.spark.OpenIvmSparkExtensions"
+        (Seq("io.delta.sql.DeltaSparkSessionExtension", "org.openivm.spark.OpenIvmSparkExtensions") ++
+          extraExtensions).mkString(",")
       )
       .config("spark.sql.catalog.spark_catalog", "org.apache.spark.sql.delta.catalog.DeltaCatalog")
       .config("spark.sql.catalogImplementation", "hive")
