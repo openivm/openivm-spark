@@ -64,6 +64,7 @@ private[commands] object DeltaInputRefresh {
       outcome: String,
       reason: Option[String],
       republish: Boolean = false,
+      unchangedState: Boolean = false,
       exactText: Boolean = false,
       // It publishes a refresh whose state publication was lost from that refresh's write, at its cut: the source
       // commits after that cut still have to be applied.
@@ -1607,7 +1608,16 @@ private[commands] object DeltaInputRefresh {
               else if (cut.skipped) "skip_change_commits"
               else "maintenance_only"
             )
-        result(meta, cut.pinned, base, cut.encoded, clock, outcome, reason, scope)
+        val completed = result(meta, cut.pinned, base, cut.encoded, clock, outcome, reason, scope)
+        val quiet = outcome == "no_pending_deltas" && staged.isEmpty && deferredRepair.isEmpty &&
+          cut.recoveryReason.isEmpty && !resume && lag.isEmpty && !EvaluationClock.dependsOn(query)
+        // A clock-independent definition at the identical cut has no new state to publish. Keep its last evaluated
+        // clock only after all source, target and scope proofs above; changing any other property still finalizes.
+        val unchanged = quiet && completed.meta.copy(
+          properties =
+            completed.meta.properties ++ meta.properties.get(ClockedCdf.Property).map(ClockedCdf.Property -> _)
+        ) == meta
+        if (unchanged) completed.copy(meta = meta, unchangedState = true) else completed
       case update: ClockedCdf.Update =>
         val ready = target.update()
         require(ready.version == base && ready.metadata.id == tableId, "Delta subscription target changed before write")

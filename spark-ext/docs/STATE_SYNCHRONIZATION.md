@@ -572,8 +572,13 @@ generation for every synchronous request batch.
 The driver counts state changes as they happen: a write to a RocksDB store, the
 creation or deletion of a store, and any other change made under the state
 barrier. Writes that change nothing, such as an empty batch, are not counted.
-A view over Delta inputs records its evaluation clock in its catalog row on
-every REFRESH, so even its no-op REFRESH publishes a generation.
+A clock-independent view over Delta inputs keeps its recorded evaluation clock
+when REFRESH proves the identical source cut, target version and metadata, with
+no pending recovery, cursor repair or input resume. It skips that redundant
+catalog write and can reuse covered acknowledgment. All source, target and scope
+checks still run. Clock-dependent definitions, changed input cuts (including
+maintenance or skipped commits), and recovery still finalize and publish their
+state; a no-write target alone never grants a publication exemption.
 A maintenance pass that compacts a store or retires its old commit manifests is
 not counted: neither changes a row or the version a reader or a restore uses, so
 a publication from before it restores the same state, and the next publication
@@ -603,6 +608,22 @@ V3 counts only the evidence captured by a trusted generation. If collection
 finds a missing object and the full repair fails, that evidence stays pending
 for the next command or the application-end drain. Evidence written after
 capture also stays pending, even when the publication succeeds.
+
+With `spark.openivm.profile.refresh=true`, `SHOW OPENIVM REFRESH PROFILE` records
+monotonic intervals for adoption (`unpublished_refresh_adoption`), state-lag
+validation (`state_lag_check`), mutation admission (`state_barrier_wait`), and
+synchronous publication. `state_sync_request_generation` includes admission to
+the generation fence; `state_sync_destination_wait` measures destination-lock
+acquisition; `state_sync_publication` covers the publishing pass. Its
+`spark.backup.barrier_wait`, `spark.backup.capture`, and subsequent backup phases
+separate waiting for mutations from capture and remote I/O. Cached acknowledgment
+has no publishing-pass interval. Failed intervals retain `status=failed`.
+These are overlapping intervals, not additive costs: use their
+`start_monotonic_ns` and `duration_ns` within the same `clock_domain_id`.
+The bounded phase timeline also receives these intervals when enabled. No new
+timers or rows are allocated for the observer when profiling, metrics, insights
+capture and that timeline are all disabled. Async publication keeps its existing
+publication telemetry rather than attaching background work to a finished profile.
 
 Whenever state sync has a destination, `spark.openivm.stateSync.uri`
 or the home lakehouse's `Files/_openivm-state-sync`, the application's end
