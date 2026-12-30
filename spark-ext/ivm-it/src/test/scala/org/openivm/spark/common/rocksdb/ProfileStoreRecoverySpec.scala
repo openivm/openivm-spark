@@ -26,7 +26,7 @@ class ProfileStoreRecoverySpec extends IvmParitySpecBase("profile-recovery") wit
   private def newest = new File(remote, ".openivm-state-sync/commits").list().filter(_.endsWith(".commit")).max
 
   it("reports native corruption to a committed reader instead of waiting for a writer") {
-    val path = Files.createTempDirectory(warehouseDir.toPath, "pr681-read-")
+    val path = Files.createTempDirectory(new File(warehouseDir).toPath, "pr681-read-")
     val db   = new OpenIvmRocksDB(path.toString, OpenIvmRocksDBConf.default, Seq("rows"))
     try db.withSession(())
     finally db.close()
