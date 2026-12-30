@@ -179,6 +179,7 @@ object OpenIvmStateSync {
     }
 
   private final class BackupState(val passLock: ReentrantLock = new ReentrantLock(true)) {
+    var committedCut               = Option.empty[CommittedCut]
     val receipts                   = new OpenIvmSnapshotObjects.Receipts
     val requested                  = new AtomicBoolean(false)
     val running                    = new AtomicBoolean(false)
@@ -1255,6 +1256,13 @@ object OpenIvmStateSync {
 
   /** A store of a confirmed generation: the RocksDB identity of the instance captured, and its state since. */
   private final case class StoreRecord(identity: Option[String], state: Option[StoreState])
+
+  private final case class CommittedCut(
+      generation: String,
+      mutationGeneration: Long,
+      stores: Map[String, StoreRecord],
+      directory: Option[File]
+  )
 
   /** A V3 generation this application committed or restored for one local root and destination: its inventory, and
     * its stores. It names the objects the next publication may reuse, the files of stores unchanged since, and the
@@ -2822,7 +2830,10 @@ object OpenIvmStateSync {
     // A root that uses V3 keeps it, unless this application was started to take it back to V2.
     val incremental = FeatureGate.stateSyncIncrementalEnabled(spark) ||
       (incrementalSnapshotCommitted(spark, uri) && !FeatureGate.stateSyncIncrementalDisabled(spark))
-    withPackedSnapshot(spark, local, generation, trace, Some(state), Some(objects), incremental, confirmed) {
+    val priorCut = state.committedCut.filter(c =>
+      committed.contains(c.generation) && lineage(OpenIvmStateBarrier.root(spark), uri).flatten.contains(c.generation)
+    )
+    withPackedSnapshot(spark, local, generation, trace, Some(state), Some(objects), incremental, confirmed, priorCut) {
       (archive, packed, onCommitted) =>
         try {
           publishSnapshot(
@@ -2878,7 +2889,8 @@ object OpenIvmStateSync {
       backup: Option[BackupState],
       objects: Option[OpenIvmSnapshotObjects.Writer],
       incremental: Boolean,
-      confirmed: Option[Confirmed] = None
+      confirmed: Option[Confirmed] = None,
+      priorCut: Option[CommittedCut] = None
   )(
       consume: (File, PackedArchive, () => Unit) => Unit
   ): Unit = {
@@ -2898,13 +2910,26 @@ object OpenIvmStateSync {
     var requiresV3                 = incremental
     var stores                     = Map.empty[String, StoreRecord]
     var carriedFiles               = Map.empty[String, OpenIvmIncrementalSnapshot.Listed]
+    var retainedCapture            = false
+    var excluded                   = Set.empty[String]
+    def canExclude(): Boolean =
+      if (!OpenIvmStateBarrier.publicationCutsEnabled(spark)) false
+      else
+        priorCut.exists { cut =>
+          val available = cut.directory.exists(_.isDirectory) ||
+            (incremental && confirmed.exists(_.generation == cut.generation))
+          available && OpenIvmStateBarrier.excludedStores(spark, cut.mutationGeneration).exists { paths =>
+            excluded = paths
+            true
+          }
+        }
     try {
       val captureHook = beforeCaptureHookForTesting
       if (captureHook != null) captureHook()
       val barrierStarted  = trace.beginPhase("spark.backup.barrier_wait", "wait")
       var barrierAcquired = false
       try {
-        OpenIvmStateBarrier.withCapture(spark, publication = true) {
+        OpenIvmStateBarrier.withCapture(spark, publication = true, canExclude = () => canExclude()) {
           trace.endPhase(barrierStarted, "success")
           barrierAcquired = true
           // Its duration estimates a session-end publication's, which no writer delays.
@@ -2928,16 +2953,17 @@ object OpenIvmStateSync {
               .distinct
               .sortBy(_.toString)
             def statePath(db: java.nio.file.Path): String = localBase.relativize(db).iterator().asScala.mkString("/")
+            val included                                  = databases.filterNot(db => excluded(statePath(db)))
             // With V3 certain, a store unchanged since the generation this root descends from keeps that
             // generation's files: it is neither checkpointed nor read.
             val tracked   = incremental && objects.isDefined && storeReuseEnabled(spark)
             val carryFrom = confirmed.filter(_ => tracked)
             val clean = carryFrom.fold(Set.empty[java.nio.file.Path]) { base =>
-              databases
+              included
                 .filter(db => base.stores.get(statePath(db)).flatMap(_.state).exists(storeUnchanged(db, _)))
                 .toSet
             }
-            val dirty = databases.filterNot(clean)
+            val dirty = included.filterNot(clean)
             val captures = trace.measure("spark.backup.capture.databases", "durability") {
               OpenIvmMetrics.time("state_sync.capture.databases") {
                 OpenIvmStateBarrier.captureDatabases(
@@ -2955,6 +2981,28 @@ object OpenIvmStateSync {
               val owners = clean.map(statePath)
               stores = owners.iterator.map(owner => owner -> base.stores(owner)).toMap
               carriedFiles = base.inventory.files.filter { case (name, _) => ownerOf(name, owners).nonEmpty }
+            }
+            priorCut.filter(_ => excluded.nonEmpty).foreach { cut =>
+              stores ++= cut.stores.filter { case (owner, _) => excluded(owner) }
+              cut.directory match {
+                case Some(directory) =>
+                  backupFiles(directory).foreach { file =>
+                    val relative = directory.toPath.relativize(file.toPath)
+                    val name     = relative.iterator().asScala.mkString("/")
+                    if (ownerOf(name, excluded).nonEmpty) {
+                      val target = capture.toPath.resolve(relative)
+                      Files.createDirectories(target.getParent)
+                      Files.copy(file.toPath, target)
+                    }
+                  }
+                case None =>
+                  val base = confirmed
+                    .filter(_.generation == cut.generation)
+                    .getOrElse(
+                      throw new java.io.IOException("openivm state-sync: excluded stores have no committed baseline")
+                    )
+                  carriedFiles ++= base.inventory.files.filter { case (name, _) => ownerOf(name, excluded).nonEmpty }
+              }
             }
             // A checkpoint has no IDENTITY file, so the live store, unchanged under the barrier, supplies it.
             stores ++= dirty.iterator.zip(captures.iterator).map { case (db, outcome) =>
@@ -2979,12 +3027,17 @@ object OpenIvmStateSync {
               while (path != null && path != localBase && !roots.contains(path)) path = path.getParent
               path != null && roots.contains(path)
             }
-            files.filterNot(inDatabase).foreach { file =>
-              OpenIvmSnapshotArchive.checkInterrupted()
-              val target = capture.toPath.resolve(localBase.relativize(file.toPath))
-              Files.createDirectories(target.getParent)
-              Files.copy(file.toPath, target)
-            }
+            files
+              .filterNot(inDatabase)
+              .filterNot { file =>
+                ownerOf(localBase.relativize(file.toPath).iterator().asScala.mkString("/"), excluded).nonEmpty
+              }
+              .foreach { file =>
+                OpenIvmSnapshotArchive.checkInterrupted()
+                val target = capture.toPath.resolve(localBase.relativize(file.toPath))
+                Files.createDirectories(target.getParent)
+                Files.copy(file.toPath, target)
+              }
             CapturedState(
               dirty.size,
               if (FeatureGate.stateSyncCheckpointEnabled(spark))
@@ -2995,6 +3048,10 @@ object OpenIvmStateSync {
           capturedMutationGeneration = captured.mutationGeneration
           OpenIvmStateBarrier.capturedPublication(spark, generation)
           trace.markCaptured(captured.databaseCount, captured.mutationGeneration)
+          if (excluded.nonEmpty)
+            log.info(
+              s"openivm state-sync: cut=$generation carried_inflight_stores=${excluded.toSeq.sorted.mkString(",")}"
+            )
         }
       } catch {
         case error: Throwable =>
@@ -3110,6 +3167,18 @@ object OpenIvmStateSync {
       }
       val onCommitted = () => {
         published = true
+        if (OpenIvmStateBarrier.publicationCutsEnabled(spark))
+          for {
+            state   <- backup
+            covered <- packed.mutationGeneration
+          } {
+            val previous  = state.committedCut
+            val directory = if (packed.contents.isEmpty) Some(capture) else None
+            state.committedCut = Some(CommittedCut(generation, covered, stores, directory))
+            retainedCapture = directory.nonEmpty
+            OpenIvmStateBarrier.committedCut(spark, covered)
+            previous.flatMap(_.directory).foreach(deleteStagedTree)
+          }
         // V3 collection can still invalidate this generation before publishOnce returns.
         if (packed.contents.isEmpty) OpenIvmStateBarrier.publishedEvidence(spark, packed.evidenceGeneration)
         lastPublicationNanos.put(canonicalLocalRoot(spark), System.nanoTime() - publicationStarted)
@@ -3142,7 +3211,7 @@ object OpenIvmStateSync {
       if (reuse && !published)
         log.warn(s"openivm state-sync: checkpoint generation=$generation outcome=failed_publication")
       try Files.deleteIfExists(archive.toPath)
-      finally deleteStagedTree(capture)
+      finally if (!retainedCapture) deleteStagedTree(capture)
     }
   }
 
@@ -3995,6 +4064,7 @@ object OpenIvmStateSync {
     OpenIvmExecutionSpan.resetStateSyncForTesting()
     stateSyncRequestReceiptHookForTesting = null
     restoreStates.clear()
+    backupStates.values().asScala.foreach(_.committedCut.flatMap(_.directory).foreach(deleteStagedTree))
     backupStates.clear()
     legacyDrops.clear()
     destinationLocks.clear()
