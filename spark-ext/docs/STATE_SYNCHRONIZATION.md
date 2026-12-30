@@ -47,7 +47,10 @@ A CDF-mode materialized view can read a managed view in another lakehouse's
 default state home. The consumer binds the analyzed Delta path and table ID
 to exactly one registration in the owner's committed state snapshot. It
 keeps its own state home and records the owner's home with the dependency.
-If the owner has not published the version being read, or the location has
+A newer physical version is also covered when every intervening Delta commit
+contains only commit information or row-preserving `dataChange=false` file
+rewrites, as with VACUUM and OPTIMIZE. If the owner has not published a
+data-changing version being read, or the location has
 ambiguous registrations, CREATE or REFRESH refuses the read. Retry after the
 owner publishes its state. An owner marker alone does not establish a binding.
 

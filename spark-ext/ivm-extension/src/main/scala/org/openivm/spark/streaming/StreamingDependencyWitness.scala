@@ -7,6 +7,7 @@ import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.delta.DeltaLog
 import org.openivm.spark.common.{
   ChangeFeedMode,
+  DeltaCommitClassifier,
   DeltaTableVersion,
   FeatureGate,
   LakehouseRoots,
@@ -527,7 +528,11 @@ private[spark] object StreamingDependencyWitness extends Logging {
     matches match {
       case Seq(meta)
           if meta.properties.get(MvMetadata.TargetDeltaTableIdKey).contains(deltaId) &&
-            meta.lastVersion >= version =>
+            (meta.lastVersion >= version || DeltaCommitClassifier.maintenanceCovers(
+              DeltaLog.forTable(spark, new Path(path)),
+              meta.lastVersion,
+              version
+            )) =>
         sourceForMaterialized(spark, meta, verify = true).copy(ownerHome = Some(home))
       case _ =>
         StreamingTableErrors.invalid(

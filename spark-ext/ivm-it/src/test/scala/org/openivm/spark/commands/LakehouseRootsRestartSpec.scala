@@ -323,8 +323,20 @@ class LakehouseRootsRestartSpec extends IvmParitySpecBase("lakehouse-roots-resta
     restart(shared + (FeatureGate.StateSyncUriKey -> s"$serving/${LakehouseRoots.StateSyncFolder}"))
     refreshMv(child)
     assertMvCorrect(child, oracle)
+    val published = org.apache.spark.sql.delta.DeltaLog.forTable(spark, location).update().version
+    spark.conf.set("spark.databricks.delta.vacuum.logging.enabled", "true")
+    sql(s"VACUUM delta.`$location` RETAIN 168 HOURS")
+    val vacuumed = org.apache.spark.sql.delta.DeltaLog.forTable(spark, location).update().version
+    vacuumed should be >= (published + 2L)
+    refreshMv(child)
+    assertMvCorrect(child, oracle)
+    sql(s"OPTIMIZE delta.`$location` ZORDER BY (bucket)")
+    org.apache.spark.sql.delta.DeltaLog.forTable(spark, location).update().version should be > vacuumed
+    refreshMv(child)
+    assertMvCorrect(child, oracle)
     val version = mvDataVersion(child)
     sql(s"INSERT INTO delta.`$location` SELECT * FROM delta.`$location` LIMIT 1")
+    sql(s"VACUUM delta.`$location` RETAIN 168 HOURS")
     intercept[AnalysisException](refreshMv(child)).getMessage should include("published generation")
     mvDataVersion(child) shouldBe version
     assertMvCorrect(child, oracle)
