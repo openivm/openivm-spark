@@ -274,7 +274,7 @@ private[spark] object MaterializedViewReplacement extends Logging {
       else {
         lazy val unchanged = cmd.refreshPolicy == meta.refreshPolicy && cmd.sourceOptions.isEmpty &&
           !meta.properties.contains(DeltaSourcePolicy.Property) && settingsMatch &&
-          sameDefinition(spark, cmd, meta, declaring = true, recomputable = true)
+          sameDefinition(spark, cmd, meta, declaring = true, recomputable = true, analyzedPlan = recordedQuery)
         // sameDefinition checked the live source types of this exact SQL. A different stored body (including an
         // output-name rewrite), a changed definition, and every under-lock recheck still run the retyping probe.
         if (
@@ -1137,10 +1137,11 @@ private[spark] object MaterializedViewReplacement extends Logging {
       cmd: CreateMaterializedViewCommand,
       meta: MvMetadata,
       declaring: Boolean = false,
-      recomputable: Boolean = false
+      recomputable: Boolean = false,
+      analyzedPlan: Option[LogicalPlan] = None
   ): Boolean =
     try {
-      lazy val analyzed = spark.sql(cmd.originalQueryText).queryExecution.analyzed
+      lazy val analyzed = analyzedPlan.getOrElse(spark.sql(cmd.originalQueryText).queryExecution.analyzed)
       lazy val sources  = collectSourceSchemas(analyzed)
       lazy val upstream = computeUpstreamMvByQual(spark, sources._1).map { case (q, m) => q -> MvCatalog.mvIdentity(m) }
       def visible(name: String) = !name.startsWith("openivm_")
