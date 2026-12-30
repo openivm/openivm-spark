@@ -69,7 +69,7 @@ private[commands] object HiddenMvTarget {
       .getOrElse(Map.empty)
 
   def requireAccess(spark: SparkSession, name: TableIdentifier): Unit =
-    MvCatalog.lookupReadOnly(spark, name).filter(_.properties.contains(OwnerKey)).foreach { meta =>
+    MvCatalog.lookupForRelation(spark, name).filter(_.properties.contains(OwnerKey)).foreach { meta =>
       require(bound(spark, name, meta), "HIDDEN_MATERIALIZED_VIEW: operate on the owning materialized view")
     }
 
