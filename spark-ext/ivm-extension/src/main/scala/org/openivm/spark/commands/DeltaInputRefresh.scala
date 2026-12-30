@@ -1045,10 +1045,11 @@ private[commands] object DeltaInputRefresh {
     // equal the committed vector, and no clock or state recovery can publish.
     if (lag.nonEmpty || EvaluationClock.dependsOn(query) || pinned.versions != positions || consumed != positions)
       requireStrictReads()
+    val winner = LatestDistinctSnapshot.textSource(program.plan)
+    val checked = DeltaInputs.checkResets(spark, meta, query, pinned, positions, winner, profile, resume)
     val previous = program.previous(meta.properties)
     val scope    = DeltaInputs.currentScope(spark, meta, query, pinned)
     DeltaInputPlan.validate(spark, expectedScope, Some(scope))
-    val winner = LatestDistinctSnapshot.textSource(program.plan)
     // An older engine could advance an exact cursor without decoding a change row. Such a cut
     // is used only after the stored target matches the query at that cut, read byte-exactly.
     val legacyExact   = DeltaInputs.unmarkedExact(meta.properties(Property), winner)
@@ -1449,6 +1450,7 @@ private[commands] object DeltaInputRefresh {
           legacyExact,
           exactText = exact.nonEmpty,
           staging = Some(staging),
+          checked = checked.plans,
           resume = resume
         )
       catch {
@@ -1590,6 +1592,7 @@ private[commands] object DeltaInputRefresh {
       case ClockedCdf.Unchanged if cut.active.isEmpty =>
       case _                                          => DeltaInputs.requireHistory(view, cut.encoded)
     }
+    if (checked.approvals.nonEmpty) cut = cut.copy(encoded = checked.audit(cut.encoded))
     if (deferredRepair.nonEmpty) CdfWatermarkCatalog.putAll(spark, view, deferredRepair)
     cut.pinned.verify(spark)
     scope.verifyRoots(spark)

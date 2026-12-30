@@ -67,6 +67,25 @@ object DeltaSourceChanges {
       new IncompatibleReplacement(path, version, operation, changes, Some(view -> input))
   }
 
+  /** A proved whole-source reset would discard accepted input rows, including rows kept across skipped deletes. */
+  final class DestructiveReset private[spark] (
+      val view: String,
+      val input: String,
+      val operation: String,
+      val resetVersion: Long,
+      val fromTableId: String,
+      val fromVersion: Long,
+      val toTableId: String,
+      val toVersion: Long,
+      val deletedRows: Long,
+      val acceptance: String
+  ) extends IllegalStateException(
+        s"MATERIALIZED_VIEW_DESTRUCTIVE_RESET: $operation at version $resetVersion on skipping input $input of " +
+          s"materialized view $view ($fromTableId@$fromVersion -> $toTableId@$toVersion) would delete " +
+          s"$deletedRows accepted rows. No target rows or cursors were advanced. To accept this cut, SET " +
+          s"${FeatureGate.SkipAcceptResetKey}=$acceptance and retry REFRESH, then RESET ${FeatureGate.SkipAcceptResetKey}."
+      )
+
   /** The log at an input's path no longer holds the version its reader last read under the table ID it read: the
     * table was dropped and created again, and no commit connects the two tables.
     */
