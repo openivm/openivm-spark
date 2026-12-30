@@ -9,7 +9,10 @@ import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 class HiddenMvAutomaticAdmissionSpec extends IvmParitySpecBase("hidden-mv-auto-admission") with CdfMode {
   override protected def extraSparkConf: Map[String, String] =
-    super.extraSparkConf + (FeatureGate.ProfileRefreshKey -> "true")
+    super.extraSparkConf ++ Map(
+      FeatureGate.ProfileRefreshKey               -> "true",
+      FeatureGate.HiddenMvAutoAdmissionEnabledKey -> "true"
+    )
 
   private val target = TableIdentifier("hmaa_parent", Some("default"))
   private val body = "WITH core AS (SELECT l.id, l.amount + r.adjustment AS total " +
@@ -50,6 +53,8 @@ class HiddenMvAutomaticAdmissionSpec extends IvmParitySpecBase("hidden-mv-auto-a
     assert(HiddenMvAdmission.automatic(before), before.properties.toString)
     assert(before.refreshType == RefreshTypeCode.ClockWindowRecompute)
     equalAt(first)
+    spark.conf.set(FeatureGate.HiddenMvAutoAdmissionEnabledKey, "false")
+    assert(!FeatureGate.hiddenMvAutoAdmissionEnabled(spark))
     val pair    = HiddenMvRetirement.target(spark, before).pair
     val key     = RewriteLineage.sha256Utf8(s"auto-hidden-core-v1:${before.lastVersion}")
     val hash    = before.properties(MaterializedViewLifecycle.QueryHashKey)

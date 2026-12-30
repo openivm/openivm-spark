@@ -712,6 +712,11 @@ object FeatureGate {
     */
   val ClockWindowEnabledKey: String = "spark.openivm.clockWindow.enabled"
 
+  /** Whether eligible public CREATE statements may automatically register a hidden core pair. Existing pairs remain
+    * refreshable when this is off. Read from the session conf. Default OFF.
+    */
+  val HiddenMvAutoAdmissionEnabledKey: String = "spark.openivm.hiddenMv.autoAdmission.enabled"
+
   /** Largest input, in bytes of its current Delta snapshot, that a CLOCK_WINDOW_RECOMPUTE view reads whole at each
     * refresh because no lower-bound clock window bounds it (a lookup such as a small dimension). CREATE refuses a
     * larger one. A refresh always runs and records an input that has since outgrown it in its refresh evidence.
@@ -1327,6 +1332,15 @@ object FeatureGate {
       .getOption(ClockWindowEnabledKey)
       .orElse(spark.sparkContext.getConf.getOption(ClockWindowEnabledKey))
       .forall(!_.trim.equalsIgnoreCase("false"))
+
+  def hiddenMvAutoAdmissionEnabled(conf: SparkConf): Boolean =
+    boolConf(conf, HiddenMvAutoAdmissionEnabledKey, default = false)
+
+  def hiddenMvAutoAdmissionEnabled(spark: SparkSession): Boolean =
+    spark.conf
+      .getOption(HiddenMvAutoAdmissionEnabledKey)
+      .map(_.trim.equalsIgnoreCase("true"))
+      .getOrElse(hiddenMvAutoAdmissionEnabled(spark.sparkContext.getConf))
 
   def clockWindowMaxLookupBytes(spark: SparkSession): Long =
     spark.conf

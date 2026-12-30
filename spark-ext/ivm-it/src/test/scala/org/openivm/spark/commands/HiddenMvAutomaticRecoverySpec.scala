@@ -3,7 +3,7 @@ package org.openivm.spark.commands
 import java.nio.file.Paths
 import java.time.Instant
 import org.apache.spark.sql.catalyst.TableIdentifier
-import org.openivm.spark.common.{MvCatalog, RewriteLineage}
+import org.openivm.spark.common.{FeatureGate, MvCatalog, RewriteLineage}
 import org.scalatest.funspec.AnyFunSpec
 
 object HiddenMvAutomaticRecoveryDriver {
@@ -12,9 +12,10 @@ object HiddenMvAutomaticRecoveryDriver {
     val crash    = args(1) == "crash"
     val boundary = args(2)
     val spark    = HiddenMvPairRecoveryDriver.session(root)
-    val at       = Instant.parse("2025-01-01T00:00:00Z")
-    val next     = at.plusSeconds(86400L)
-    val name     = TableIdentifier("hmar_parent", Some("default"))
+    spark.conf.set(FeatureGate.HiddenMvAutoAdmissionEnabledKey, "true")
+    val at   = Instant.parse("2025-01-01T00:00:00Z")
+    val next = at.plusSeconds(86400L)
+    val name = TableIdentifier("hmar_parent", Some("default"))
     val body = "WITH core AS (SELECT l.id, l.amount + r.adjustment AS total " +
       "FROM hmar_left l JOIN hmar_right r ON l.id = r.id) " +
       "SELECT total, current_timestamp() AS tick FROM core"

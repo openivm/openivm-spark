@@ -5631,6 +5631,7 @@ case class CreateMaterializedViewCommand(
       expectedUpstreamMvLockKeys.isEmpty && sourceRules.isEmpty && pinBinding.resolvedPins.isEmpty &&
       publicOutputs.isEmpty && logInputs.isEmpty && qualNames.nonEmpty &&
       propagation.mode == ChangeFeedMode.Cdf && FeatureGate.clockWindowEnabled(spark) &&
+      FeatureGate.hiddenMvAutoAdmissionEnabled(spark) &&
       (refreshPolicy == RefreshPolicy.IncrementalStrict || refreshPolicy == RefreshPolicy.Incremental) &&
       ClockWindow.clocked(analyzed)
     ) {
