@@ -114,6 +114,7 @@ private[commands] object HiddenMvRetirement {
       target.pair.parent.tableId,
       target.pair.child.tableId
     )
+    ReservedCreate.retainRetirementDiscovery(spark, target.pair, target.owner.database)
     if (saved.isEmpty) {
       val marker = path(spark, target.pair)
       StreamingTableMetadata.writeNewAtomically(
@@ -160,6 +161,24 @@ private[commands] object HiddenMvRetirement {
     val value = new Path(location)
     !value.getFileSystem(spark.sessionState.newHadoopConf()).exists(value)
   }
+
+  private def discovery(spark: SparkSession, name: TableIdentifier): Option[ReservedCreate.Pair] = {
+    val parentPath = MvCommandHelper.mvLocation(spark, name)
+    ReservedCreate
+      .managedStagingRoot(spark, name.database, parentPath)
+      .fold(
+        ReservedCreate.loadUnmanagedDiscovery(spark, parentPath)
+      )(root => ReservedCreate.loadManagedDiscovery(spark, parentPath, root))
+  }
+
+  def requireDropAdmission(spark: SparkSession, name: TableIdentifier): Unit =
+    discovery(spark, name).foreach { pair =>
+      require(
+        HiddenMvNames.read(spark, pair).isEmpty || read(spark, pair).nonEmpty ||
+          MvCatalog.lookupStored(spark, name).exists(_.properties.get(HiddenMvParent.PairKey).contains(pair.token)),
+        "HIDDEN_MATERIALIZED_VIEW_PENDING_CREATE: retry its original CREATE before DROP"
+      )
+    }
 
   def requireRetired(spark: SparkSession, pair: ReservedCreate.Pair): Unit = {
     ReservedCreate.recoverPair(spark, pair.token, pair.binding, pair.parent.path, pair.child.path)
@@ -214,11 +233,7 @@ private[commands] object HiddenMvRetirement {
   }
 
   def releaseRetiredDiscovery(spark: SparkSession, name: TableIdentifier): Boolean = {
-    val parentPath = MvCommandHelper.mvLocation(spark, name)
-    val pair = ReservedCreate
-      .managedStagingRoot(spark, name.database, parentPath)
-      .flatMap(root => ReservedCreate.loadManagedDiscovery(spark, parentPath, root))
-    pair.exists { reserved =>
+    discovery(spark, name).exists { reserved =>
       require(
         MvCommandHelper.mvLockKeys(spark, name, None).exists(RefreshMutex.writeHeldByCurrentThread),
         "Hidden pair discovery retirement requires its owner lock"
@@ -259,7 +274,7 @@ private[commands] object HiddenMvRetirement {
           step("parent")
         }
         requireRetired(spark, reserved)
-        ReservedCreate.releaseManagedDiscovery(spark, reserved, name.database)
+        ReservedCreate.releaseRetirementDiscovery(spark, reserved, name.database)
         step("discovery")
         true
       }
@@ -290,7 +305,7 @@ private[commands] object HiddenMvRetirement {
           body
           step("parent")
           requireRetired(spark, owned.pair)
-          ReservedCreate.releaseManagedDiscovery(spark, owned.pair, owned.owner.database)
+          ReservedCreate.releaseRetirementDiscovery(spark, owned.pair, owned.owner.database)
           step("discovery")
         }
       }

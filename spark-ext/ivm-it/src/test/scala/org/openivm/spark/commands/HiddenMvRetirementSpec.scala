@@ -48,6 +48,11 @@ object HiddenMvRetirementDriver {
       val sourceBefore = sourceLog.update()
       val expected     = spark.read.format("delta").option("versionAsOf", sourceBefore.version).load(sourcePath)
       if (phase == "recover") {
+        if (!managedParent && stop == "parent")
+          require(
+            ReservedCreate.loadUnmanagedDiscovery(spark, parentPath).contains(pair),
+            "Unmanaged retirement lost discovery after deleting the parent"
+          )
         var retired = false
         try {
           HiddenMvTarget.withOwner(
@@ -89,6 +94,11 @@ object HiddenMvRetirementDriver {
       require(phase == "recover", "Retirement did not reach its crash boundary")
       DropMaterializedViewCommand(parent, ifExists = true).run(spark)
       HiddenMvRetirement.requireRetired(spark, pair)
+      if (!managedParent)
+        require(
+          ReservedCreate.loadUnmanagedDiscovery(spark, parentPath).isEmpty,
+          "Pair retirement retained its unmanaged discovery generation"
+        )
       ReservedCreate.managedStagingRoot(spark, parent.database, parentPath).foreach { staging =>
         require(
           ReservedCreate.loadManagedDiscovery(spark, parentPath, staging).isEmpty,
@@ -148,7 +158,7 @@ class HiddenMvManagedRetirementSpec extends AnyFunSpec {
 }
 
 class HiddenMvRetirementSpec extends AnyFunSpec {
-  Seq("journal", "child", "parent", "cascade-child").foreach { point =>
+  Seq("journal", "child", "parent", "cascade-child", "discovery").foreach { point =>
     it(s"finishes paired DROP after $point in a fresh JVM and recreates a new pair") {
       PairRecoveryJvm.run("org.openivm.spark.commands.HiddenMvRetirementDriver", point)
     }

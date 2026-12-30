@@ -23811,6 +23811,7 @@ case class DropMaterializedViewCommand(
     // A statement may name a view the way a managed lakehouse reports it; act on the name its row was published with.
     val published = MvCatalog.publishedName(spark, name)
     if (published != name) return copy(name = published).run(spark)
+    HiddenMvRetirement.requireDropAdmission(spark, name)
     val viewName                              = metaName(name)
     var planned                               = Option.empty[StreamingTableManager.CascadePlan]
     def qualified(parts: Seq[String]): String = StreamingTableMetadata.qualifiedNameParts(spark, parts).mkString(".")
@@ -23842,6 +23843,7 @@ case class DropMaterializedViewCommand(
     // Removing it first leaves only that retired row, which the rest of this DROP releases.
     val removedUnpublished = RestoredGeneration.holdsUnregistered(spark, name) &&
       RefreshMutex.withLocks(RestoredGeneration.unpublishedLocks(spark, name)) {
+        HiddenMvRetirement.requireDropAdmission(spark, name)
         MvCatalog.withLifecycle(spark, name)(RestoredGeneration.dropUnregistered(spark, name))
       }
 

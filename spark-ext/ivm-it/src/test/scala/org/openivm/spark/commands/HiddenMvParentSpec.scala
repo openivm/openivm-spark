@@ -129,6 +129,31 @@ class HiddenMvParentSpec extends IvmParitySpecBase("hidden-mv-parent") with CdfM
           assert(expected.exceptAll(restored).count() == 0L)
         }
       }
+      val parentBefore = MvCatalog.lookupStored(spark, parent)
+      val childBefore  = MvCatalog.lookupStored(spark, child)
+      val versionsBefore =
+        Seq(pair.parent, pair.child).map(member => DeltaLog.forTable(spark, new Path(member.path)).update().version)
+      val publicReplacement = intercept[IllegalArgumentException] {
+        sql(s"CREATE OR REPLACE MATERIALIZED VIEW ${parent.unquotedString} AS SELECT id, amount FROM $source")
+      }
+      assert(publicReplacement.getMessage.contains("HIDDEN_MATERIALIZED_VIEW_PAIR"))
+      val replacement = intercept[AnalysisException] {
+        RefreshMutex.withLocks(MvCommandHelper.mvLockKeys(spark, parent, parentBefore)) {
+          MaterializedViewReplacement.admit(spark, parent, parentBefore.get, Some(pair.parent.path))
+        }
+      }
+      assert(replacement.getMessage.contains("hidden materialized-view pair"))
+      assert(MvCatalog.lookupStored(spark, parent) == parentBefore)
+      assert(MvCatalog.lookupStored(spark, child) == childBefore)
+      assert(
+        Seq(pair.parent, pair.child).map(member =>
+          DeltaLog.forTable(spark, new Path(member.path)).update().version
+        ) == versionsBefore
+      )
+      val actual   = spark.table(parent.unquotedString)
+      val expected = cut.initialRows(spark, ClockWindow.freeze(spark, plan, micros).get)
+      assert(actual.exceptAll(expected).count() == 0L)
+      assert(expected.exceptAll(actual).count() == 0L)
     }
   }
 }
