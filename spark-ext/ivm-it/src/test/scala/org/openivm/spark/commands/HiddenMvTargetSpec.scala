@@ -51,6 +51,8 @@ class HiddenMvTargetSpec extends IvmParitySpecBase("hidden-mv-target") with CdfM
     intercept[IllegalArgumentException](DropMaterializedViewCommand(child, ifExists = true).run(spark))
     intercept[IllegalArgumentException](VerifyMaterializedViewCommand(child, None).run(spark))
     intercept[IllegalArgumentException](ShowRefreshEligibilityCommand(child, "").run(spark))
+    intercept[IllegalArgumentException](ExplainCreateMaterializedViewCommand(child, query).run(spark))
+    intercept[IllegalArgumentException](ShowMaterializedViewRefreshSqlCommand(child, query).run(spark))
     intercept[IllegalArgumentException](
       AlterMaterializedViewSetRefreshPolicyCommand(child, RefreshPolicy.Full).run(spark)
     )
@@ -97,10 +99,23 @@ class HiddenMvTargetSpec extends IvmParitySpecBase("hidden-mv-target") with CdfM
       assert(!spark.catalog.tableExists("default.hmt_join_child__ivm_data"))
     }
     exact()
+    val initialVersion = MvCatalog.lookupStored(spark, child).get.lastVersion
     sql("DELETE FROM hmt_sales WHERE id = 1 AND amount = 20")
     sql("UPDATE hmt_lookup SET label = 'renamed' WHERE id = 2")
     sql("INSERT INTO hmt_sales VALUES (2, 40)")
     HiddenMvTarget(spark, target)(RefreshMaterializedViewCommand(child).run(spark))
     exact()
+    val expectedInitial = spark.sql(
+      """SELECT l.label, SUM(s.amount) AS total
+        |FROM hmt_sales VERSION AS OF 1 s JOIN hmt_lookup VERSION AS OF 1 l ON s.id = l.id
+        |GROUP BY l.label HAVING SUM(s.amount) > 15""".stripMargin
+    )
+    val initial = HiddenMvTarget(spark, target)(HiddenMvTarget.rows(spark, child, initialVersion))
+    assert(initial.exceptAll(expectedInitial).count() == 0L)
+    assert(expectedInitial.exceptAll(initial).count() == 0L)
+    HiddenMvTarget(spark, target) {
+      intercept[IllegalArgumentException](HiddenMvTarget.rows(spark, child, Long.MaxValue))
+      intercept[IllegalArgumentException](HiddenMvTarget(spark, target)(()))
+    }
   }
 }

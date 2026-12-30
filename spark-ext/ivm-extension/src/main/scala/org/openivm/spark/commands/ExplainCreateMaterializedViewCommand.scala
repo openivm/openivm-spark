@@ -61,6 +61,8 @@ case class ExplainCreateMaterializedViewCommand(
     }
 
   private def statement(spark: SparkSession): Seq[Row] = {
+    HiddenMvTarget.requireProperties(name, properties)
+    HiddenMvTarget.requireAccess(spark, name)
     LakehouseRoots.bind(spark, name, "Materialized view")
     if (properties.contains(MvColumnContract.UniqueKeyProperty)) MvColumnContract.declaredKey(properties)
     // So does an output named as a column of a change data feed, and an invalid lookup or probe limit.

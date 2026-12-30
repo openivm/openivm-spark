@@ -82,7 +82,9 @@ private[commands] object HiddenMvTarget {
     meta.properties.get(ReadSqlKey) match {
       case None =>
         require(!meta.usesBackingDataTable, "Hidden materialized view has no recorded output projection")
-        raw.select(raw.columns.filterNot(_.startsWith("openivm_")).map(org.apache.spark.sql.functions.col): _*)
+        raw.select(
+          raw.columns.toIndexedSeq.filterNot(_.startsWith("openivm_")).map(org.apache.spark.sql.functions.col): _*
+        )
       case Some(text) =>
         val parsed = spark.sessionState.sqlParser.parseQuery(text)
         require(
