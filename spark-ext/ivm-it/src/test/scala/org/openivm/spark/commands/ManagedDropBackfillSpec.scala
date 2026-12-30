@@ -8,14 +8,16 @@ import org.openivm.spark.parity.base.{CdfMode, InterceptMode, IvmParitySpecBase}
 
 object ManagedDropBackfillDisk {
   @volatile var owned = Option.empty[String]
+  val delayed         = new AtomicInteger()
   val pending         = new AtomicInteger()
 }
 
 class ManagedDropBackfillDisk extends LocalFileSystem {
   override def delete(path: Path, recursive: Boolean): Boolean = {
     val removed = super.delete(path, recursive)
-    if (removed && ManagedDropBackfillDisk.owned.contains(path.toUri.getPath))
-      ManagedDropBackfillDisk.pending.set(2)
+    if (removed && ManagedDropBackfillDisk.owned.contains(path.toUri.getPath)) {
+      ManagedDropBackfillDisk.pending.set(2); ManagedDropBackfillDisk.delayed.incrementAndGet()
+    }
     removed
   }
 
@@ -41,10 +43,12 @@ abstract class ManagedDropBackfillScenarios extends IvmParitySpecBase("managed-d
     sql(ddl).collect()
     try {
       (2 to 3).foreach { round =>
-        val location = org.openivm.spark.catalog.MvCatalog.lookupStored(spark, TableIdentifier(view)).get.location
+        val location = org.openivm.spark.common.MvCatalog.lookupStored(spark, TableIdentifier(view)).get.location
         ManagedDropBackfillDisk.owned = Some(new Path(location).toUri.getPath)
         sql(s"INSERT INTO $src VALUES ($round)")
+        val before = ManagedDropBackfillDisk.delayed.get()
         sql(s"DROP MATERIALIZED VIEW $view").collect()
+        ManagedDropBackfillDisk.delayed.get() should be > before
         sql(ddl).collect()
         assertMvCorrect(view, body)
       }
