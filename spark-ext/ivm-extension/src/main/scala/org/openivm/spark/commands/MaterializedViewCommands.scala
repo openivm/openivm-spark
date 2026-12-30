@@ -4990,7 +4990,7 @@ case class CreateMaterializedViewCommand(
         val normalized = key.toLowerCase(java.util.Locale.ROOT)
         normalized.startsWith(MvMetadata.WatermarkKeyPrefix) ||
         normalized == MvCommandHelper.CreateRecoveryWatermarksMarker ||
-        normalized == MaterializedViewReplacement.InputBindings || normalized == MvCommandHelper.InterceptLoadKey
+        normalized == BoundRestatement.Property || normalized == MaterializedViewReplacement.InputBindings || normalized == MvCommandHelper.InterceptLoadKey
       },
       "Reserved CREATE watermark property"
     )
@@ -7720,8 +7720,11 @@ case class CreateMaterializedViewCommand(
                   .filterNot(_ => reusedDeltaPath)
                   .map(snapshot => FullSourceSnapshot.Key -> FullSourceSnapshot.encode(version, snapshot))
             )
+            val boundMeta =
+              if (reusedDeltaPath || recovering.nonEmpty) builtMeta
+              else BoundRestatement.record(spark, this, builtMeta, analyzed)
             val publishedMeta =
-              replaceJournal.fold(builtMeta)(MaterializedViewReplacement.withRetirement(builtMeta, _, replaced.get))
+              replaceJournal.fold(boundMeta)(MaterializedViewReplacement.withRetirement(boundMeta, _, replaced.get))
             if (managedParents.nonEmpty && StreamingDependencyWitness.configured(spark)) {
               pendingEdges = Some(publishedMeta)
               StreamingDependencyWitness.recordMaterialized(spark, publishedMeta)

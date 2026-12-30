@@ -266,15 +266,20 @@ private[spark] object MaterializedViewReplacement extends Logging {
         FullSourceSnapshot.restatementSettingsMatch(spark, recorded, plans = recordedQuery.toSeq)
       }
       val guarded = cmd.properties.get(MaterializedViewLifecycle.QueryHashKey).exists(_.nonEmpty) &&
-        !FeatureGate.stateSyncAsyncEnabled(spark) && ChangeFeedMode.fromSession(spark) == ChangeFeedMode.Cdf &&
+        ChangeFeedMode.fromSession(spark) == ChangeFeedMode.Cdf &&
         approval.isEmpty && !DeltaInputPlan.required(spark)
       if (
         guarded && !stated(meta) && cmd.sourceOptions.isEmpty && cmd.refreshPolicy == meta.refreshPolicy &&
         !meta.properties.contains(JournalKey) && !meta.properties.contains(DeltaSourcePolicy.Property) &&
         meta.timeTravelPins.isEmpty && Try(
-          sameStatement(spark, cmd, meta, declaring = true) && settingsMatch &&
-            recordedQuery.exists(plan => atConsumedCut(spark, cmd, meta, plan)) &&
-            RecordedProjection.rederived(spark, cmd.name, meta, RecordedProjection.journaled(spark, meta)).isEmpty
+          sameStatement(spark, cmd, meta, declaring = true) &&
+            ((readMvDependencyMap(meta.properties).exists(_.isEmpty) &&
+              !StreamingDependencyWitness.storedSources(meta).exists(_.nonEmpty) &&
+              !meta.properties.contains(MvMetadata.SourceVersionAdvancePreMvVersionKey) &&
+              BoundRestatement.matches(spark, cmd, meta)) ||
+              (!FeatureGate.stateSyncAsyncEnabled(spark) && settingsMatch && recordedQuery
+                .exists(plan => atConsumedCut(spark, cmd, meta, plan)) &&
+                RecordedProjection.rederived(spark, cmd.name, meta, RecordedProjection.journaled(spark, meta)).isEmpty))
         ).getOrElse(false)
       )
         Some(Restatement(meta, consumedCut = true))

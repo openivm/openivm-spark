@@ -186,6 +186,18 @@ root holds V3-only state or outgrows V2. Its driver log then says why it still
 publishes V3. See
 [Rolling back to a build without V3](#rolling-back-to-a-build-without-v3).
 
+For synchronous deployments with many `skipChangeCommits` subscriptions, use
+`spark.openivm.stateSync.async.enabled=false` and opt into
+`spark.openivm.stateSync.incremental.enabled=true` at startup **after every
+reader of the root supports V3**. One changed view then publishes changed
+objects and references unchanged siblings instead of uploading the entire V2
+ZIP. Check `uploaded_bytes`, not `archive_bytes` (the V3 root manifest size),
+and verify the retained inputs on a cold restore before rollout. Keep the
+single-writer lease enabled. Leave `spark.openivm.stateSync.incremental.oneWay.enabled`
+off to preserve the option of [publishing a V2 generation before downgrading](#rolling-back-to-a-build-without-v3);
+an over-limit root cannot downgrade. This deployment choice does not change
+the engine default.
+
 V3-only state is retained input in the `retained_blocks` column family. A new
 segment goes there only after you commit to V3 with
 `spark.openivm.stateSync.incremental.oneWay.enabled=true` at Spark startup,

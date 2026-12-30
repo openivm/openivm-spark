@@ -32,23 +32,49 @@ class RestatementAnalysisBudgetSpec extends IvmParitySpecBase("restatement-analy
         classOf[RestatementWindowObserver].getName)
   )
 
-  it("checks an unchanged window definition against the live sources in one body analysis") {
+  it("skips body analysis only for the unchanged inputs and settings of its hash-matched window") {
     sql("CREATE TABLE rab_events (k INT, v INT) USING DELTA")
     sql("INSERT INTO rab_events VALUES (1, 7), (1, 9), (2, 5)")
+    sql("CREATE TABLE rab_dim (k INT) USING DELTA")
+    sql("CREATE TABLE rab_scope (k INT) USING DELTA")
+    sql("INSERT INTO rab_dim VALUES (1),(2)")
+    sql("INSERT INTO rab_scope VALUES (1),(2)")
     val query = """WITH ranked AS (SELECT k,v,row_number() OVER (PARTITION BY k ORDER BY v DESC) AS rn
-                  |FROM rab_events) SELECT k AS rab_key,v AS rab_winner FROM ranked WHERE rn=1""".stripMargin
+                  |FROM (SELECT e.k,e.v FROM rab_events e JOIN rab_dim d ON e.k=d.k JOIN rab_scope s ON s.k=d.k) t) SELECT k AS rab_key,v AS rab_winner FROM ranked WHERE rn=1""".stripMargin
+    val key = """'openivm.contract.uniqueKey'='["rab_key"]', 'owner'='rab'"""
     def declare(): Unit = sql(
       s"CREATE MATERIALIZED VIEW IF NOT EXISTS rab_latest TBLPROPERTIES " +
-        s"('${MaterializedViewLifecycle.QueryHashKey}'='0123456789abcdef0123456789abcdef') " +
+        s"('${MaterializedViewLifecycle.QueryHashKey}'='0123456789abcdef0123456789abcdef', $key) " +
         s"REFRESH POLICY INCREMENTAL STRICT AS $query"
     ).collect()
     declare()
     val version = mvDataVersion("rab_latest")
     val count   = new AtomicInteger()
     RestatementWindowAnalyses.observed.set(count)
-    try declare()
-    finally RestatementWindowAnalyses.observed.remove()
-    count.get() shouldBe 1
+    def check(expected: Int): Unit = {
+      count.set(0)
+      declare()
+      if (expected == 0) count.get() shouldBe 0 else count.get() should be >= 1
+    }
+    val async     = spark.conf.getOption("spark.openivm.stateSync.async.enabled")
+    val sensitive = spark.conf.getOption("spark.sql.caseSensitive")
+    try {
+      Seq("true", "false").foreach { mode =>
+        spark.conf.set("spark.openivm.stateSync.async.enabled", mode)
+        check(0)
+      }
+      spark.conf.set("spark.sql.caseSensitive", "true")
+      check(1)
+      sensitive.fold(spark.conf.unset("spark.sql.caseSensitive"))(spark.conf.set("spark.sql.caseSensitive", _))
+      sql("INSERT INTO rab_dim VALUES (99)")
+      check(1)
+    } finally {
+      async.fold(spark.conf.unset("spark.openivm.stateSync.async.enabled"))(
+        spark.conf.set("spark.openivm.stateSync.async.enabled", _)
+      )
+      sensitive.fold(spark.conf.unset("spark.sql.caseSensitive"))(spark.conf.set("spark.sql.caseSensitive", _))
+      RestatementWindowAnalyses.observed.remove()
+    }
     mvDataVersion("rab_latest") shouldBe version
     assertMvCorrect("rab_latest", query)
   }
