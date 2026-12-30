@@ -129,6 +129,50 @@ class LocatedReplaceCdfSpec extends IvmParitySpecBase("located-replace") with Cd
     sql(s"INSERT INTO ${p}_households VALUES (-1, 7, 'none')")
   }
 
+  it("computes the whole view once where the owners to repair hold most of its rows") {
+    val (view, body) = ("lrw_status", joined("lrw"))
+    tables("lrw")
+    // Twelve facts for each of 10,000 more owners, whose accounts spread evenly over ten households.
+    sql("INSERT INTO lrw_events SELECT CAST(id AS INT), CAST(1000 + id % 10000 AS INT) FROM range(120000)")
+    sql(
+      "INSERT INTO lrw_registry SELECT CAST(1000 + id AS INT), concat('w', id), CAST(1000 + id AS INT), true " +
+        "FROM range(10000)"
+    )
+    sql("INSERT INTO lrw_matches SELECT CAST(1000 + id AS INT), CAST(id % 10 AS INT) FROM range(10000)")
+    sql(s"CREATE MATERIALIZED VIEW $view $strict AS $body")
+    assertMvCorrect(view, body)
+
+    // Three households hold less than half of the rows.
+    sql("UPDATE lrw_households SET hkey = hkey + 1000 WHERE household IN (1, 2, 3)")
+    val few = refresh(view, body)
+    few.ran("_whole_view_stage") shouldBe false
+    few.after shouldBe few.before + 1
+
+    // Seven hold most of them, while an owner leaves and one arrives.
+    sql("UPDATE lrw_households SET hkey = hkey + 1000 WHERE household IN (1, 2, 3, 4, 5, 6, 7)")
+    sql("UPDATE lrw_registry SET live = false WHERE reg = 1000")
+    sql("INSERT INTO lrw_events VALUES (900000, 1009)")
+    val most = refresh(view, body)
+    most.ran("_whole_view_stage") shouldBe true
+    most.ran("_selected_rows_stage") shouldBe false
+    most.after shouldBe most.before + 1
+
+    // Most accounts move to another household, which decides before any owner is traced.
+    sql(
+      "INSERT INTO lrw_matches SELECT CAST(100000 + id AS INT), CAST(id % 10 AS INT) FROM range(100000)"
+    )
+    refresh(view, body).ran("_whole_view_stage") shouldBe false
+    sql("UPDATE lrw_matches SET household = (household + 1) % 10 WHERE account % 10 < 8")
+    val input = refresh(view, body)
+    input.ran("_whole_view_stage") shouldBe true
+    input.ran("_domain_stage") shouldBe false
+    input.after shouldBe input.before + 1
+
+    // The next refresh reads the rewritten view as usual.
+    sql("UPDATE lrw_matches SET household = 9 WHERE account = 1001")
+    refresh(view, body).ran("_whole_view_stage") shouldBe false
+  }
+
   it("reads the stored rows once and commits one MERGE's worth of file actions and changes") {
     val (view, body) = ("lrr_status", joined("lrr"))
     tables("lrr")
