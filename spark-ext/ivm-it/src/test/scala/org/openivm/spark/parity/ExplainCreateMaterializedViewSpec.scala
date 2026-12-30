@@ -155,7 +155,10 @@ class ExplainCreateMaterializedViewSpec extends IvmParitySpecBase("explain-creat
         refused.getAs[Boolean]("eligible") shouldBe false
         refused.getAs[String]("refresh_type_name") should not be empty
         refused.getAs[String]("reason") should not be empty
-        refused.getAs[String]("plan") should not be empty
+        val blockers = refused.getAs[Seq[Row]]("blockers")
+        blockers should not be empty
+        blockers.head.getAs[String]("code") should not be empty
+        blockers.head.getAs[String]("message") should not be empty
         mvExists("expl_validate_refused") shouldBe false
         mvLocationDir("expl_validate_refused").exists() shouldBe false
       } finally spark.conf.unset(FeatureGate.ValidateOnlyKey)
