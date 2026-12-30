@@ -7067,7 +7067,10 @@ case class CreateMaterializedViewCommand(
     val preparationProof =
       if (protectBeforeLoad)
         interceptLoadEdge(originalQueryText, qualNames, watermarkProps, dataLocation, adoptable = replaced.isEmpty)
-      else UUID.randomUUID().toString
+      else
+        reservedPair.fold(UUID.randomUUID().toString) { pair =>
+          HiddenMvPreparation.record(spark, pair, name, dataLocation, meta.sourceTables)
+        }
     def discardIfRolledBack(): Unit = {
       // Artifact deletion is best effort. Never unprotect a CTAS that could still be retried.
       val path = new Path(dataLocation)

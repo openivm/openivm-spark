@@ -60,7 +60,8 @@ object HiddenMvPairRecoveryDriver {
       args: Array[String],
       publicParent: Boolean,
       profile: Boolean = false,
-      managedParent: Boolean = false
+      managedParent: Boolean = false,
+      beforeCrash: SparkSession => Unit = _ => ()
   ): Unit = {
     val root  = Paths.get(args(0))
     val phase = args(1)
@@ -112,7 +113,10 @@ object HiddenMvPairRecoveryDriver {
           validateLocation = false
         )
       }
-      def halt(point: String): Unit = if (phase == "crash" && stop == point) Runtime.getRuntime.halt(73)
+      def halt(point: String): Unit = if (phase == "crash" && stop == point) {
+        beforeCrash(spark)
+        Runtime.getRuntime.halt(73)
+      }
       if (managedParent && phase == "crash" && stop == "parent-interrupted") {
         // The reserved-files receipt follows the data write but precedes the Delta commit on both runtimes.
         ManagedCreateDiscoveryDisk.onRename = path =>
