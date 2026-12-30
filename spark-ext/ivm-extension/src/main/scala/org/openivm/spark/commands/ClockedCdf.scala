@@ -589,7 +589,15 @@ private[commands] object ClockedCdf {
           batches.filterNot(batch => unread.contains(batch.baseTable)),
           batch => {
             val source = inputs(batch.baseTable)
-            val exact  = plan.byteExactOrder || plan.textWindow(source)
+            // For a locked upstream MV we have its Delta log and the exact version.
+            // Read the underlying change DataFrame directly instead of decoding every
+            // text column to JVM rows in a separate probe and then reading it again.
+            val conf = spark.sessionState.conf
+            val direct = !conf.ignoreMissingFiles && !conf.ignoreCorruptFiles &&
+              !collected.contains(source.name) && !aged.contains(batch) &&
+              locked.get(source.name).exists(s => !LogInputs.isLogInput(s.log))
+            val exact = plan.byteExactOrder || plan.textWindow(source)
+            if (direct && !exact) profile.appendStep("clocked_locked_change_feed", "", 0L)
             def read(byteExact: Boolean): DataFrame =
               readChanges(
                 spark,
@@ -601,12 +609,16 @@ private[commands] object ClockedCdf {
                 collected = collected.get(batch.baseTable),
                 staged = aged.get(batch)
               )
-            val rows = read(exact)
-            // Delta's change feed decodes text that isn't valid UTF-8 into U+FFFD, which would key, bound or hash
-            // other rows, so such a batch is read again byte for byte (#562).
-            val logInput = aged.get(batch).isEmpty && collected.get(batch.baseTable).isEmpty &&
-              LogInputs.logOf(spark, source.dataPath).isDefined
-            val feed = if (exact || !ExactChanges.rereads(spark, logInput, rows)) rows else read(byteExact = true)
+            val feed =
+              if (exact || direct) read(byteExact = true)
+              else {
+                // Delta can decode invalid UTF-8 as U+FFFD. In that case recover the
+                // original bytes before deriving a key, bound, or hash (#562).
+                val rows = read(byteExact = false)
+                val logInput = aged.get(batch).isEmpty && collected.get(batch.baseTable).isEmpty &&
+                  LogInputs.logOf(spark, source.dataPath).isDefined
+                if (ExactChanges.rereads(spark, logInput, rows)) read(byteExact = true) else rows
+              }
             // The same columns as an empty relation let the optimizer drop each join the feed reaches.
             if (keptRows(batch.baseTable))
               StreamingDatasetAccess.ofRows(
