@@ -4929,7 +4929,15 @@ case class CreateMaterializedViewCommand(
     LakehouseRoots.bind(spark, name, "Materialized view")
     OpenIvmStateSync.checkWriter(spark)
     // A statement may name a view the way a managed lakehouse reports it; act on the name its row was published with.
-    val published = MvCatalog.publishedName(spark, name)
+    val warmCandidate = ifNotExists && !orReplace && replacing.isEmpty && sourceOptions.isEmpty && inputDefaults &&
+      properties.get(MaterializedViewLifecycle.QueryHashKey).exists(_.nonEmpty) &&
+      !FeatureGate.stateSyncAsyncEnabled(spark) && ChangeFeedMode.fromSession(spark) == ChangeFeedMode.Cdf
+    // The name and input defaults are discovered before admission. Neither this legacy-name proof nor
+    // the observed row authorizes a no-op: eligibility re-reads the registration and ownership under lock.
+    val discovery = new MvCatalog.LegacyDiscovery
+    val published =
+      if (warmCandidate) discovery.verifyingOnce(MvCatalog.publishedName(spark, name))
+      else MvCatalog.publishedName(spark, name)
     if (published != name) return copy(name = published).run(spark)
     if (properties.contains(MvColumnContract.UniqueKeyProperty)) MvColumnContract.declaredKey(properties)
     if (
@@ -4940,10 +4948,14 @@ case class CreateMaterializedViewCommand(
     // An invalid lookup or probe limit fails CREATE even when no clock window would read it.
     if (properties.contains(ClockWindow.LookupLimitProperty)) ClockWindow.lookupLimit(spark, properties)
     if (properties.contains(ClockWindow.ProbeLimitProperty)) ClockWindow.probeLimit(spark, properties)
+    lazy val observed = discovery.verifyingOnce(DeltaInputs.kept(spark, this))
     if (sourceOptions.isEmpty && replacing.isEmpty && inputDefaults) {
       val declared =
-        try DeltaInputs.implicitDeclarations(spark, this)
-        catch {
+        try {
+          if (warmCandidate)
+            DeltaInputs.implicitDeclarations(spark, name, originalQueryText, refreshPolicy, observed, properties)
+          else DeltaInputs.implicitDeclarations(spark, this)
+        } catch {
           case error: AnalysisException
               if !orReplace && SparkCommandCompat.errorCondition(error).exists(_.startsWith("UNRESOLVED_COLUMN")) =>
             // Discovery can see only the old columns while an upstream replacement is unpublished.
@@ -4975,7 +4987,10 @@ case class CreateMaterializedViewCommand(
         if (sourceOptions.nonEmpty) DeltaInputPlan.requireApproval(spark, approval)
         // IF NOT EXISTS that restates an existing view declares the unique key it states on the view as it is, or
         // removes the view's key when it states none, as a run that stops declaring the key restates it (#449).
-        val restated = if (ifNotExists) MaterializedViewReplacement.declare(spark, this, approval) else None
+        val restated =
+          if (ifNotExists)
+            MaterializedViewReplacement.declare(spark, this, approval, if (warmCandidate) observed else None)
+          else None
         runStatement(spark, approval, restated)
       }
   }

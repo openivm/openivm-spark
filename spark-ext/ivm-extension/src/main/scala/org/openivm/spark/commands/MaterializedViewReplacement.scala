@@ -243,7 +243,8 @@ private[spark] object MaterializedViewReplacement extends Logging {
   def declare(
       spark: SparkSession,
       cmd: CreateMaterializedViewCommand,
-      approval: Option[String]
+      approval: Option[String],
+      observed: Option[MvMetadata] = None
   ): Option[Restatement] = {
     // An older engine stored a key without checking it, so restating that key checks it too.
     def stated(meta: MvMetadata): Boolean = {
@@ -251,7 +252,7 @@ private[spark] object MaterializedViewReplacement extends Logging {
       key != meta.properties.get(MvColumnContract.UniqueKeyProperty) ||
       key.nonEmpty && !meta.properties.contains(MvColumnContract.VerifiedUniqueKey)
     }
-    Try(MvCatalog.lookupReadOnly(spark, cmd.name)).toOption.flatten.flatMap { meta =>
+    observed.orElse(Try(MvCatalog.lookupReadOnly(spark, cmd.name)).toOption.flatten).flatMap { meta =>
       lazy val settingsMatch =
         meta.properties.get(RestatementSettingsKey).exists(FullSourceSnapshot.restatementSettingsMatch(spark, _))
       val guarded = cmd.properties.get(MaterializedViewLifecycle.QueryHashKey).exists(_.nonEmpty) &&
@@ -267,6 +268,7 @@ private[spark] object MaterializedViewReplacement extends Logging {
         ).getOrElse(false)
       )
         Some(Restatement(meta, consumedCut = true))
+      else if (observed.nonEmpty) declare(spark, cmd, approval)
       else {
         lazy val unchanged = cmd.refreshPolicy == meta.refreshPolicy && cmd.sourceOptions.isEmpty &&
           !meta.properties.contains(DeltaSourcePolicy.Property) &&
