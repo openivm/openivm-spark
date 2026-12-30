@@ -305,7 +305,11 @@ clock order.
 write-buffer manager charges memtables to that cache and triggers flushing at
 one quarter of the budget. To change the budget, set the driver JVM option
 `-Dopenivm.rocksdb.memory.maxBytes=128m` before startup (minimum `16m`);
-this is not a session-level Spark SQL setting. The budget governs cache and
+this is not a session-level Spark SQL setting. The default is fixed rather
+than derived from the driver heap: a large heap does not imply a large native
+memory allowance. Size overrides against available driver native headroom,
+not heap size. Increasing the budget also increases the write-buffer flush
+threshold and does not necessarily improve elapsed time. The budget governs cache and
 memtable pressure, not total process RSS: pinned blocks, in-flight writes,
 RocksDB handles, and JVM memory still need headroom. Retained payload point
 reads do not fill the shared cache; new retained-block SSTs use a whole-key
