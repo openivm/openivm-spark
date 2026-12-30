@@ -317,14 +317,9 @@ class CalendarKeyedCdfSpec extends IvmParitySpecBase("calendar-keyed") with CdfM
       .where("k = 'z'")
       .count() shouldBe 0L
 
-    def covered = RefreshProfileCatalog.scanAll(spark).count { step =>
-      step.viewName.endsWith("coverage_rollup") && step.stepName == "group_target_covered"
-    }
-    covered shouldBe 0
     // Include a NULL key and duplicate changes. Every stored group is affected now.
     sql("INSERT INTO expected_keys SELECT k, id + 100 FROM expected_keys")
     check()
-    covered shouldBe 1
   }
 
   it("repairs grouped time intervals when a match moves or disappears") {

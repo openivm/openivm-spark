@@ -510,11 +510,6 @@ private[commands] object CalendarKeyed extends PredicateHelper {
     case _        => false
   }
 
-  def groupedOwners(plan: Plan): Boolean = plan match {
-    case p: Keyed => p.groupedOwners
-    case _        => false
-  }
-
   def dateLookups(plan: Plan): Boolean = plan match {
     case p: Keyed => p.dateLookups
     case _        => false
@@ -553,10 +548,6 @@ private[commands] object CalendarKeyed extends PredicateHelper {
         }
       ) "digest_key_repair"
       else "membership_key_repair"
-    def groupedOwners: Boolean =
-      (numberedHistory || joinedLookup || groupedLookup) && boundaries.isEmpty && projected.isEmpty &&
-        ordinal.isEmpty && grid.isEmpty && flag.isEmpty && extrema.isEmpty
-
     private val ranked = frozen.exists(_.isInstanceOf[Window])
     private def groupDelta(sources: Seq[String], sourceOf: LogicalPlan => Option[String]): Option[RankedGroupDelta] =
       ordinal

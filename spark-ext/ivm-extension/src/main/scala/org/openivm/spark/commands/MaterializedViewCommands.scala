@@ -13839,18 +13839,6 @@ case class RefreshMaterializedViewCommand(
                     profile.appendStep("slice_compact_writers", s"writers=$writers", 0L)
                   }
                   overwriteKeySlice(rows, "true", presized = tagged, coveredTarget = Some(current))
-                } else if (
-                  clockedProgram.exists(p => CalendarKeyed.groupedOwners(p.plan)) &&
-                  slice.alternatives.exists(_.columns.length == 1) &&
-                  profile.timeStep("group_check_coverage") {
-                    StatementClockProjection.coversTarget(spark, current, filter)
-                  }
-                ) {
-                  // Only the affected groups are read. If every old row belongs
-                  // to them, no per-row delete or separate CDC file is needed.
-                  profile.appendStep("group_target_covered", "", 0L)
-                  val rows = slice.selected(filter).where(filter)
-                  overwriteKeySlice(rows, "true", coveredTarget = Some(current))
                 } else {
                   val rows = slice.selected(filter)
                   val written = clockedProgram.exists(p => CalendarKeyed.dateLookups(p.plan)) &&
