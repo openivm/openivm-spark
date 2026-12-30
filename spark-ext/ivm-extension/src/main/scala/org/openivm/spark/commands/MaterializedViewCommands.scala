@@ -1386,9 +1386,16 @@ private[commands] object MvStateLag {
     * @param spark active session
     * @param meta  the MV's recorded state
     * @param target target snapshot observed before collecting inputs
+    * @param registered whether this statement already checked, under the view's lock, that its name resolves to its
+    *                   registered table
     */
-  def detect(spark: SparkSession, meta: MvMetadata, target: Snapshot): Option[MvStateLag] = {
-    MaterializedViewLifecycle.requireRegisteredGeneration(spark, meta.name, meta, target)
+  def detect(
+      spark: SparkSession,
+      meta: MvMetadata,
+      target: Snapshot,
+      registered: Boolean = false
+  ): Option[MvStateLag] = {
+    MaterializedViewLifecycle.requireRegisteredGeneration(spark, meta.name, meta, target, !registered)
     val live = target.version
     if (live == meta.lastVersion) None
     else if (live < meta.lastVersion || meta.lastVersion < 0L) Some(MvStateLag(live))
@@ -1438,10 +1445,16 @@ private[commands] object MvStateLag {
     *
     * @param spark active session
     * @param meta  the MV's recorded state
+    * @param target the target's latest snapshot, when the caller has just read it, and whether it also proved that the
+    *               MV's name resolves to that table
     */
-  def unacknowledged(spark: SparkSession, meta: MvMetadata): Option[Long] = {
-    val head = DeltaTableVersion.requireSnapshot(spark, meta.location)
-    MaterializedViewLifecycle.requireRegisteredGeneration(spark, meta.name, meta, head)
+  def unacknowledged(
+      spark: SparkSession,
+      meta: MvMetadata,
+      target: Option[(Snapshot, Boolean)] = None
+  ): Option[Long] = {
+    val (head, registered) = target.getOrElse(DeltaTableVersion.requireSnapshot(spark, meta.location) -> false)
+    MaterializedViewLifecycle.requireRegisteredGeneration(spark, meta.name, meta, head, !registered)
     val unchanged =
       meta.lastVersion >= 0L && head.version > meta.lastVersion &&
         (try DeltaCommitClassifier.unchangedSuffixStart(head.deltaLog, meta.lastVersion, head.version).isDefined
@@ -1508,7 +1521,7 @@ private[commands] object MvStateLag {
     * not a refusal: that refresh keeps the recorded version, and its outcome, as it would without this proof.
     */
   def quietMaintenanceVersion(spark: SparkSession, name: TableIdentifier, meta: MvMetadata): Option[Long] = {
-    val head = DeltaTableVersion.requireSnapshot(spark, meta.location)
+    val head = UnpublishedRefreshRecovery.head(spark, meta)
     val id   = meta.properties.get(MvMetadata.TargetDeltaTableIdKey)
     if (meta.lastVersion < 0L || head.version <= meta.lastVersion || !id.contains(head.metadata.id)) None
     else checkedVersion(spark, name, meta, head, allowMissingId = false, refuse = false)
@@ -1615,8 +1628,14 @@ private[commands] object MvStateLag {
     }
 
     def publication(): Snapshot = {
-      val owner     = MaterializedViewLifecycle.liveOwnership(spark, name, meta)
-      val after     = prove(None)
+      val after = prove(None)
+      val owner = MaterializedViewLifecycle.liveOwnership(
+        spark,
+        name,
+        meta,
+        FeatureGate.guardResolutionReuseEnabled(spark),
+        Some(after)
+      )
       val confirmed = head.deltaLog.update()
       require(
         owner.owned && owner.dataTableId.contains(head.metadata.id) &&
@@ -2813,15 +2832,22 @@ private[commands] object MvCommandHelper {
       upstreamMeta match {
         case None =>
           mvDependencyMapFailClosed(viewMeta, s"upstream managed materialized view '${dep.key}' no longer exists")
-        case Some(meta) if MaterializedViewLifecycle.detachedUpstream(spark, upstreamKey, meta, sources, registered) =>
+        case Some(meta)
+            if MaterializedViewLifecycle.detachedUpstream(spark, upstreamKey, meta, sources, registered.keySet) =>
           throw MaterializedViewLifecycle.orphanedUpstream(viewMeta, upstreamKey)
         case Some(meta) =>
-          mvBackingIdentity(spark, meta) match {
+          val backing = mvBackingSnapshot(spark, meta)
+          backing.map { case (log, head) => (normalizeDeltaPath(log.dataPath), head.metadata.id) } match {
             case Some((path, id)) if path == dep.deltaLogDataPath && id == dep.deltaTableMetadataId =>
               // Before the reader reads anything: the upstream's table can hold rows of a rebuild that stopped (#494).
               if (meta.properties.contains(RefreshPolicyTransition.RetypeJournalKey))
                 throw RefreshPolicyTransition.interruptedRetype(sqlIdent(view), sqlIdent(upstreamKey))
-              requireAcknowledgedUpstream(spark, viewMeta, meta)
+              // The reading above answers what an analysis of the upstream's name would, for one stored as a table.
+              val target = backing.map { case (_, head) =>
+                head -> (MaterializedViewLifecycle.createdByOpenIvm(head) &&
+                  registered.get(upstreamKey).exists(MvCatalog.registersTarget(spark, upstreamKey, meta, _)))
+              }
+              requireAcknowledgedUpstream(spark, viewMeta, meta, target)
               // The published cut, against which the snapshot actually collected is checked again.
               dep -> meta.lastVersion
             case Some((path, id)) =>
@@ -2848,9 +2874,14 @@ private[commands] object MvCommandHelper {
     * intercept-mode consumer reads the upstream's table when it is created, recomputed or joined. Refreshing the
     * upstream first acknowledges, repairs or recomputes them.
     */
-  private[commands] def requireAcknowledgedUpstream(spark: SparkSession, viewMeta: String, upstream: MvMetadata): Unit =
+  private[commands] def requireAcknowledgedUpstream(
+      spark: SparkSession,
+      viewMeta: String,
+      upstream: MvMetadata,
+      target: Option[(Snapshot, Boolean)] = None
+  ): Unit =
     if (!CommandConcurrencyInjection.legacyUpstreamReads)
-      MvStateLag.unacknowledged(spark, upstream).foreach { live =>
+      MvStateLag.unacknowledged(spark, upstream, target).foreach { live =>
         RefreshPolicyTransition.wedgedPin(spark, upstream).foreach { version =>
           throw new OpenIvmPinnedVersionRemovedException(
             sqlIdent(upstream.name),
@@ -9399,7 +9430,7 @@ case class RefreshMaterializedViewCommand(
       }
       // A stopped refresh that marked its final commit is published rather than restored (#389): readers may have
       // read its rows. This refresh then starts from the published state, so its commits carry that state's binding.
-      lazy val admissionTarget = DeltaTableVersion.requireSnapshot(spark, loadedMeta.location)
+      lazy val admissionTarget = UnpublishedRefreshRecovery.head(spark, loadedMeta)
       val adopted =
         if (
           (advanced ne loadedMeta) || policyChange.nonEmpty || sourceVersionAdvance.nonEmpty ||
@@ -9952,7 +9983,8 @@ case class RefreshMaterializedViewCommand(
         profile.timeObservedStep("state_lag_check") {
           if (preparedSourceAdvance.nonEmpty) None
           else
-            MvStateLag.detect(spark, meta, initialTarget).orElse {
+            // `registeredTarget` checked the view's name under the lock this refresh still holds.
+            MvStateLag.detect(spark, meta, initialTarget, registered = true).orElse {
               staleWitness
                 .filterNot(_ => witnessRestored)
                 .map(_ => MvStateLag(DeltaTableVersion.requireLatest(spark, meta.location)))
@@ -22766,6 +22798,12 @@ private[spark] object MaterializedViewLifecycle extends org.apache.spark.interna
     def owned: Boolean = publicOwned && dataOwned
   }
 
+  /** Whether the Delta table at `snapshot` carries the marker every CREATE writes. */
+  private[commands] def createdByOpenIvm(snapshot: Snapshot): Boolean =
+    snapshot.metadata.configuration
+      .get(MvCommandHelper.CreateRecoveryWatermarksMarker)
+      .exists(_.equalsIgnoreCase("true"))
+
   /** Probe the live relation and storage an MV registration names. A relation replaced or
     * dropped outside OpenIVM (for example by a dbt `table` materialization) is not OpenIVM's
     * to drop. Read failures propagate instead of downgrading ownership.
@@ -22773,20 +22811,21 @@ private[spark] object MaterializedViewLifecycle extends org.apache.spark.interna
     * @param spark active session
     * @param name  registered MV identifier
     * @param meta  registered MV metadata
+    * @param target the latest snapshot at the registered location, when the caller has just read it
     */
   def liveOwnership(
       spark: SparkSession,
       name: TableIdentifier,
       meta: MvMetadata,
-      reuseResolution: Boolean = false
+      reuseResolution: Boolean = false,
+      target: Option[Snapshot] = None
   ): LiveOwnership = {
     import MvCommandHelper._
 
-    val snapshot    = DeltaLog.forTable(spark, new Path(meta.location)).update()
+    val snapshot    = target.getOrElse(DeltaLog.forTable(spark, new Path(meta.location)).update())
     val dataPresent = snapshot.version >= 0L
-    val dataOwned = dataPresent &&
-      snapshot.metadata.configuration.get(CreateRecoveryWatermarksMarker).exists(_.equalsIgnoreCase("true"))
-    val ident = sqlIdent(name)
+    val dataOwned   = dataPresent && createdByOpenIvm(snapshot)
+    val ident       = sqlIdent(name)
     // A named Delta V2 table resolution proves table presence and supplies the
     // same properties as SHOW TBLPROPERTIES. For a public view, inspect both
     // its own descriptor and the underlying Delta relation from the same plan.
@@ -23012,12 +23051,14 @@ private[spark] object MaterializedViewLifecycle extends org.apache.spark.interna
     * @param name     requested MV identifier
     * @param meta     registered MV metadata
     * @param snapshot target observed at the decision point
+    * @param checkName whether to also resolve the name, unless this statement already did under the view's lock
     */
   def requireRegisteredGeneration(
       spark: SparkSession,
       name: TableIdentifier,
       meta: MvMetadata,
-      snapshot: Snapshot
+      snapshot: Snapshot,
+      checkName: Boolean = true
   ): Unit =
     meta.properties.get(MvMetadata.TargetDeltaTableIdKey).foreach { registered =>
       if (
@@ -23035,11 +23076,12 @@ private[spark] object MaterializedViewLifecycle extends org.apache.spark.interna
         )
       }
       // An interrupted swap can leave an intact old Delta log at the registered path.
-      if (
-        StreamingDependencyWitness
-          .configured(spark) && MvCatalog.relationExists(spark, MvCommandHelper.sqlIdent(name)) &&
-        !liveOwnership(spark, name, meta).publicOwned
-      )
+      def replaced: Boolean = {
+        val live =
+          liveOwnership(spark, name, meta, FeatureGate.guardResolutionReuseEnabled(spark), Some(snapshot))
+        live.publicPresent && !live.publicOwned
+      }
+      if (checkName && StreamingDependencyWitness.configured(spark) && replaced)
         throw new IllegalStateException(
           s"Materialized view ${MvCommandHelper.sqlIdent(name)} no longer resolves to its registered Delta table ID $registered; nothing was modified."
         )
@@ -23104,9 +23146,7 @@ private[spark] object MaterializedViewLifecycle extends org.apache.spark.interna
   private def replacedOutside(spark: SparkSession, meta: MvMetadata, snapshot: Snapshot): Boolean =
     snapshot.version >= 0L && MvCatalog.sameBackingPath(spark, meta, snapshot.deltaLog) &&
       meta.properties.get(MvMetadata.TargetDeltaTableIdKey).exists(_ != snapshot.metadata.id) &&
-      !snapshot.metadata.configuration
-        .get(MvCommandHelper.CreateRecoveryWatermarksMarker)
-        .exists(_.equalsIgnoreCase("true"))
+      !createdByOpenIvm(snapshot)
 
   /** The refusal of a statement on a view whose own Delta table was [[replacedOutside]] OpenIVM (#547). DROP removes
     * a view stored behind a backing table together with the table that replaced that backing table, so CREATE

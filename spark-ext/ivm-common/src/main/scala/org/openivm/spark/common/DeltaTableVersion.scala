@@ -88,8 +88,15 @@ object DeltaTableVersion {
   def requireLatest(spark: SparkSession, tableNameOrPath: String): Long =
     requireSnapshot(spark, tableNameOrPath).version
 
-  private[spark] def requireSnapshot(spark: SparkSession, tableNameOrPath: String): Snapshot = {
-    val snapshot = current(spark, tableNameOrPath)
+  /** The latest snapshot of a table that must already be committed. With `statement`, the running statement's look at
+    * it (see [[StatementSnapshots.latest]]).
+    */
+  private[spark] def requireSnapshot(
+      spark: SparkSession,
+      tableNameOrPath: String,
+      statement: Boolean = false
+  ): Snapshot = {
+    val snapshot = current(spark, tableNameOrPath, statement = statement)
     if (snapshot.version < 0L)
       throw new IllegalStateException(
         s"$tableNameOrPath has no committed Delta version; expected a committed Delta table"
