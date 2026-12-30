@@ -15903,7 +15903,21 @@ case class RefreshMaterializedViewCommand(
                 (statements.exists(isWholeWindowDeleteSql(_, mergeTargetId)) ||
                   WindowResultDiffProgram.affectedSnapshot(statements, name.table, target).nonEmpty) &&
                 groupedWindowRefresh.isEmpty
-            if (needsScope) return applyScopedKeys(target, registeredFeeds)
+            // A new winner can move to another output group. Repair both groups from
+            // the old and new winner images instead of rereading the ranking for every group.
+            lazy val groupedRank = strictWindow && meta.usesBackingDataTable && meta.sourceTables.size == 1 &&
+              !meta.queryHasJoin && !hasUnion && feedRepairAllowed && cdfAppendAllowed && !filteredBackingCascade &&
+              !replaceBatch && !staticSettingsChanged && groupedWindowRefresh.isEmpty &&
+              (InlineCTE(alwaysInline = true)(originalAnalyzed) match {
+                case a: Aggregate if CompactCdfWrite.exactGroup(a, countFlags = true) =>
+                  a.groupingExpressions match {
+                    case Seq(key: Attribute) if a.outputSet.contains(key) =>
+                      WindowRankOne.uniqueOn(a.child, a.child.output)
+                    case _ => false
+                  }
+                case _ => false
+              })
+            if (needsScope || groupedRank) return applyScopedKeys(target, registeredFeeds)
           }
           stageNetImages()
           // A grouped lookup's change must not reach the compiled program, which misses the rows it moves (#392).
