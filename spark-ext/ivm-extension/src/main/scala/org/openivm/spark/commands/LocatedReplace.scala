@@ -68,8 +68,8 @@ private[commands] object LocatedReplace {
       head.metadata.schema.forall(f => CharVarcharUtils.getRawType(f.metadata).isEmpty)
     if (!eligible) None
     else {
-      val fields = stored.columns.toSeq.map(c => stored.col(DistinctPresence.quote(c)))
-      val file = col("_metadata.file_path").as(File)
+      val fields   = stored.columns.toSeq.map(c => stored.col(DistinctPresence.quote(c)))
+      val file     = col("_metadata.file_path").as(File)
       val locators = if (useVectors(head, spark)) Seq(file, col("_metadata.row_index").as(Position)) else Seq(file)
       Some(stored.select((fields ++ locators): _*))
     }
@@ -98,7 +98,12 @@ private[commands] object LocatedReplace {
     /** [[commit]]s the removal of the held rows `removed` and the insertion of `current`, about `bytes` large. Returns
       * a description of the commit, or None, with nothing written, where the caller must MERGE.
       */
-    def replace(removed: DataFrame, current: DataFrame, bytes: Long, deleteKeys: Option[DataFrame] = None): Option[String] =
+    def replace(
+        removed: DataFrame,
+        current: DataFrame,
+        bytes: Long,
+        deleteKeys: Option[DataFrame] = None
+    ): Option[String] =
       if (log.update().version != head.version) None
       else {
         val spark = current.sparkSession
@@ -112,15 +117,23 @@ private[commands] object LocatedReplace {
   /** Runs `use` with the rows that `select` keeps of the table at `location`, read once, or with None where only a MERGE
     * may replace them. `select` returns its argument where it can't narrow it.
     */
-  def hold(spark: SparkSession, location: String, recomputed: Long, allowDistributed: Boolean = false,
-      wholeKeys: Boolean = false)(
+  def hold(
+      spark: SparkSession,
+      location: String,
+      recomputed: Long,
+      allowDistributed: Boolean = false,
+      wholeKeys: Boolean = false
+  )(
       select: DataFrame => DataFrame
   )(use: Option[Held] => Unit): Unit = {
     val log  = DeltaLog.forTable(spark, new Path(location))
     val head = log.update()
     val selected =
       if (head.version < 0L) None
-      else locate(read(spark, location, head), head, recomputed, allowDistributed, wholeKeys).map(all => all -> select(all))
+      else
+        locate(read(spark, location, head), head, recomputed, allowDistributed, wholeKeys).map(all =>
+          all -> select(all)
+        )
     selected match {
       case Some((all, some)) if all ne some =>
         WindowRankOne.withStagedChanges(some)(rows => use(Some(new Held(log, head, rows))))
@@ -131,20 +144,28 @@ private[commands] object LocatedReplace {
   /** Commits, on top of `head`, the removal of the `removed` located rows and the insertion of `rows`. Returns the
     * number of files that lost rows, or None, with nothing written, if a file does not record its row count.
     */
-  def commit(log: DeltaLog, head: Snapshot, removed: DataFrame, rows: DataFrame, writers: Int,
-      deleteKeys: Option[DataFrame] = None): Option[Int] = {
+  def commit(
+      log: DeltaLog,
+      head: Snapshot,
+      removed: DataFrame,
+      rows: DataFrame,
+      writers: Int,
+      deleteKeys: Option[DataFrame] = None
+  ): Option[Int] = {
     val spark = rows.sparkSession
     val touched = log.withNewTransaction(None) { txn =>
       require(
         txn.snapshot.version == head.version && txn.metadata.id == head.metadata.id,
         "The target changed after its rows were located"
       )
-      val files = txn.snapshot.allFiles.collect().toSeq
+      val files   = txn.snapshot.allFiles.collect().toSeq
       val vectors = useVectors(head, spark)
-      val conf = spark.sessionState.conf
+      val conf    = spark.sessionState.conf
       if (
         files.exists(_.numPhysicalRecords.isEmpty) || (!vectors && (
-          deleteKeys.isEmpty || files.exists(_.deletionVector != null) || conf.ignoreMissingFiles || conf.ignoreCorruptFiles ||
+          deleteKeys.isEmpty || files.exists(
+            _.deletionVector != null
+          ) || conf.ignoreMissingFiles || conf.ignoreCorruptFiles ||
             !conf.getConf(DeltaSQLConf.DELTA_COLLECT_STATS)
         ))
       ) None

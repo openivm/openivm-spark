@@ -18816,7 +18816,13 @@ case class RefreshMaterializedViewCommand(
                     val current = spark.table(snapshot).select(target.columns.toSeq.map(c => col(quoteCol(c))): _*)
                     if (count.isValidLong && UnionRepairKeys.matches(keys, current, target.schema))
                       withPlanTimeBroadcastDisabled {
-                        LocatedReplace.hold(spark, meta.location, count.toLong, allowDistributed = true, wholeKeys = true)(
+                        LocatedReplace.hold(
+                          spark,
+                          meta.location,
+                          count.toLong,
+                          allowDistributed = true,
+                          wholeKeys = true
+                        )(
                           UnionRepairKeys.restrict(_, keys)
                         ) {
                           _.filter(_.matches(keys, current)).foreach { held =>

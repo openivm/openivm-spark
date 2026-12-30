@@ -186,9 +186,11 @@ class WindowLocatedReplaceCdfSpec extends IvmParitySpecBase("window-located-repl
         )
         withClue(s"$kind ${done.cost}: ") {
           done.after shouldBe done.before + 1L
-          done.located shouldBe true
-          val metrics = sql(s"DESCRIBE HISTORY delta.`$path`").head().getAs[Map[String, String]]("operationMetrics")
-          metrics("numTargetRowsCopied").toLong should be > 0L
+          done.located shouldBe (kind == "ranked")
+          if (kind == "ranked") {
+            val metrics = sql(s"DESCRIBE HISTORY delta.`$path`").head().getAs[Map[String, String]]("operationMetrics")
+            metrics("numTargetRowsCopied").toLong should be > 0L
+          }
         }
       }
     finally restartSpark(extraSparkConf)

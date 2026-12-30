@@ -4863,7 +4863,8 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       def replaceLocated(rows: DataFrame): Boolean = located.exists { held =>
         UnionRepairKeys.restrict(changed, keys, exclude = true).isEmpty && {
           val writers = if (current.singleWriter) 1 else current.rows.rdd.getNumPartitions.max(1)
-          val files   = LocatedReplace.commit(log, head, UnionRepairKeys.restrict(held.rows, changed), rows, writers, Some(changed))
+          val files =
+            LocatedReplace.commit(log, head, UnionRepairKeys.restrict(held.rows, changed), rows, writers, Some(changed))
           files.foreach(n => profile.appendStep(s"${kind}_located_replace", s"files=$n;writers=$writers", 0L))
           files.nonEmpty
         }
