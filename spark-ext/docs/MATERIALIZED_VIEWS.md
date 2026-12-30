@@ -3036,7 +3036,13 @@ every input is bounded:
   with or without `GROUP BY`, or a `SELECT DISTINCT`, of projections and filters
   of the input that do not read the clock, such as
   `SELECT MAX(CAST(event_ts AS DATE)) FROM usage WHERE event_ts IS NOT NULL` or
-  `SELECT DISTINCT subscription_id, tenant_id FROM tenant_map`. `COUNT_IF`,
+  `SELECT DISTINCT subscription_id, tenant_id FROM tenant_map`. The aggregate
+  can also read through row-local `STACK`, `EXPLODE`, `POSEXPLODE` and `INLINE`
+  generators whose arguments are deterministic, clock-free and contain no
+  subquery (`POSEXPLODE` accepts arrays only: map positions have no stable
+  ordering). Each inserted or removed input contributes all of its generated
+  rows, including duplicates and rows produced by `LATERAL VIEW OUTER`.
+  `COUNT_IF`,
   `BOOL_OR` (`ANY`, `SOME`) and `BOOL_AND` (`EVERY`) count as the `COUNT`, `MAX`
   and `MIN` Spark runs them as. So does `COUNT(DISTINCT ...)` without `FILTER`,
   once split as Spark's optimizer splits it: the state keeps a row per group and

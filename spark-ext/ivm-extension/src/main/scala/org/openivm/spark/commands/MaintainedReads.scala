@@ -312,8 +312,9 @@ private[commands] object MaintainedReads extends Logging {
 
   // Only built-ins that finish each input row independently can be replayed on separate change images.
   private[commands] def rowLocal(g: Generate): Boolean = g.generator match {
-    case _: Stack | _: Explode | _: PosExplode | _: Inline => plain(g.generator)
-    case _                                                 => false
+    case pos: PosExplode => pos.child.dataType.isInstanceOf[ArrayType] && plain(pos)
+    case _: Stack | _: Explode | _: Inline => plain(g.generator)
+    case _                                 => false
   }
 
   /** The whole read beneath a chain of deterministic row-local transformations. */
