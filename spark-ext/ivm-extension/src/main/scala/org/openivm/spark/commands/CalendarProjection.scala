@@ -160,7 +160,7 @@ private[commands] object CalendarProjection extends PredicateHelper {
             .filter(moving)
             .map(outside(_, date, other))
             .reduceOption(Or)
-            .getOrElse(Not(Coalesce(Seq(bind(f.condition, other)), Literal(false))))
+            .getOrElse(Not(Coalesce(Seq(bind(f.condition, other), Literal(false)))))
           And(included, band)
         })
     }

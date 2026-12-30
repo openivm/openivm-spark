@@ -10,9 +10,11 @@ import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 class SlidingProjectionCdfSpec extends IvmParitySpecBase("sliding-projection") with CdfMode {
   override protected def extraSparkConf: Map[String, String] = Map(
-    "spark.sql.session.timeZone"         -> "UTC",
-    FeatureGate.ProfileRefreshKey        -> "true",
-    FeatureGate.StateSyncAsyncEnabledKey -> "false"
+    "spark.sql.session.timeZone"                         -> "UTC",
+    "spark.databricks.delta.stats.collect"               -> "true",
+    "spark.databricks.delta.dataSkipping.numIndexedCols" -> "32",
+    FeatureGate.ProfileRefreshKey                        -> "true",
+    FeatureGate.StateSyncAsyncEnabledKey                 -> "false"
   )
 
   it("reads clock-only boundary rows across feeds without rereading the window interior") {
@@ -59,6 +61,7 @@ class SlidingProjectionCdfSpec extends IvmParitySpecBase("sliding-projection") w
       total.get()
     }
     val reads = Seq("2026-04-01T00:30:00", "2026-04-01T00:45:00").map(advance)
+    advance("2026-03-31T23:30:00")
     withClue(s"clock-only task input records (entering duplicate, empty band): $reads") {
       reads.max should be < 1500L
     }
