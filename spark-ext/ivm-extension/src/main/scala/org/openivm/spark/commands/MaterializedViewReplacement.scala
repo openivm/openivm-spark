@@ -265,7 +265,7 @@ private[spark] object MaterializedViewReplacement extends Logging {
         !meta.properties.contains(JournalKey) && !meta.properties.contains(DeltaSourcePolicy.Property) &&
         meta.timeTravelPins.isEmpty && settingsMatch && Try(
           sameStatement(spark, cmd, meta, declaring = true) &&
-            atConsumedCut(spark, cmd, meta) &&
+            recordedQuery.exists(plan => atConsumedCut(spark, cmd, meta, plan)) &&
             RecordedProjection.rederived(spark, cmd.name, meta, RecordedProjection.journaled(spark, meta)).isEmpty
         ).getOrElse(false)
       )
@@ -350,7 +350,12 @@ private[spark] object MaterializedViewReplacement extends Logging {
     }
   }
 
-  private def atConsumedCut(spark: SparkSession, cmd: CreateMaterializedViewCommand, meta: MvMetadata): Boolean = {
+  private def atConsumedCut(
+      spark: SparkSession,
+      cmd: CreateMaterializedViewCommand,
+      meta: MvMetadata,
+      queryPlan: LogicalPlan
+  ): Boolean = {
     val recorded = meta.properties.get(CdfCreateSnapshots.Property).toSeq.flatMap(CdfCreateSnapshots.decode)
     if (
       recorded.isEmpty || recorded.exists(!_.tracked) || recorded.map(_.name).sorted != meta.sourceTables.sorted ||
@@ -367,16 +372,15 @@ private[spark] object MaterializedViewReplacement extends Logging {
     val publicSchema =
       if (meta.usesBackingDataTable) StatementSnapshots.table(spark, sqlIdent(cmd.name)).schema else target.schema
     val expected = publicSchema.fields.toSeq.filter(f => visible(f.name)).map(f => f.name -> f.dataType)
-    val plan     = StatementSnapshots.analyzed(spark, cmd.originalQueryText)
-    val output   = plan.output.map(a => a.name -> a.dataType)
-    if (output != expected || plan.collectWithSubqueries { case v: View => v }.nonEmpty) return false
-    val (names, schemas, _, _) = collectSourceSchemas(plan)
+    val output   = queryPlan.output.map(a => a.name -> a.dataType)
+    if (output != expected || queryPlan.collectWithSubqueries { case v: View => v }.nonEmpty) return false
+    val (names, schemas, _, _) = collectSourceSchemas(queryPlan)
     if (
       names.sorted != meta.sourceTables.sorted || !SourceReadColumns.recorded(meta).exists { columns =>
         MvCatalog.schemaFingerprint(schemas, Map.empty, columns.read) == meta.sourceSchemaFingerprint
       }
     ) return false
-    val inputs = DeltaInputs.occurrences(plan)
+    val inputs = DeltaInputs.occurrences(queryPlan)
     inputs.map(_._1).distinct.sorted == names.sorted && inputs.forall { case (name, scan) =>
       (recorded.find(_.name == name), relationDeltaLogs(scan)) match {
         case (Some(entry), Seq(Some(log))) =>
