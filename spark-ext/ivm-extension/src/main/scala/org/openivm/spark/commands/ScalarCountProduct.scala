@@ -78,7 +78,7 @@ private[commands] object ScalarCountProduct {
 
     def changes(input: ClockedCdf.Inputs): Option[ClockedCdf.Update] = {
       val batches = input.batches.map(b => b.baseTable -> b).toMap
-      val bound   = input.pinned.bind(input.spark, frozen, (_, _) => ())
+      val bound   = input.pinned.bind(input.spark, frozen, (_, _) => (), pinSmallInputs = true)
       Some(
         ClockedCdf.Update(
           reason,
