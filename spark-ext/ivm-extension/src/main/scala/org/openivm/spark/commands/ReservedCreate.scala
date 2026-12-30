@@ -30,8 +30,9 @@ import org.openivm.spark.streaming.{StreamingDependencyWitness, StreamingTableMe
   * never publishing the existing rows.
   */
 private[commands] object ReservedCreate {
-  val Key     = "openivm.create.reservedGeneration"
-  val PairKey = "openivm.create.reservedPair"
+  val Key                  = "openivm.create.reservedGeneration"
+  val PairKey              = "openivm.create.reservedPair"
+  private val MaxPairBytes = 65536
 
   final case class Member(path: String, tableId: String, writeToken: String)
   final case class Pair(token: String, binding: String, parent: Member, child: Member)
@@ -60,7 +61,7 @@ private[commands] object ReservedCreate {
         !pair.child.path.startsWith(pair.parent.path.stripSuffix("/") + "/"),
       "CREATE pair members must have disjoint paths and identities"
     )
-    json.writeValueAsBytes(
+    val bytes = json.writeValueAsBytes(
       Array(
         Array(
           "pair-v1",
@@ -73,11 +74,12 @@ private[commands] object ReservedCreate {
         Array(pair.parent.path, pair.parent.tableId, pair.parent.writeToken),
         Array(pair.child.path, pair.child.tableId, pair.child.writeToken)
       )
+        require (bytes.length <= MaxPairBytes, "Oversized CREATE pair reservation") bytes
     )
   }
 
-  /** Reserves both physical identities before either member writes. The lifecycle journal keeps the returned token;
-    * recovery loads that same reservation instead of allocating a new child for an already written parent.
+  /** Reserves both physical identities before either member writes. The caller must journal the returned token;
+    * recovery loads that reservation instead of allocating a new child for an already written parent.
     */
   def reservePair(spark: SparkSession, binding: String, parentPath: String, childPath: String): Pair = {
     def member(path: String): Member =
@@ -102,7 +104,7 @@ private[commands] object ReservedCreate {
   ): Pair = {
     val path = pairPath(spark, token)
     val fs   = path.getFileSystem(spark.sessionState.newHadoopConf())
-    require(fs.getFileStatus(path).getLen <= 65536L, "Oversized CREATE pair reservation")
+    require(fs.getFileStatus(path).getLen <= MaxPairBytes, "Oversized CREATE pair reservation")
     val in = json.getFactory.createParser(fs.open(path): java.io.InputStream)
     val saved =
       try {

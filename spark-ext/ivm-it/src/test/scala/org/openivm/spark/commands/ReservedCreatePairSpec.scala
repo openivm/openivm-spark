@@ -74,6 +74,9 @@ class ReservedCreatePairSpec extends IvmParitySpecBase("reserved-create-pair") w
 
   it("refuses overlapping pair paths and already occupied members") {
     intercept[IllegalArgumentException] {
+      ReservedCreate.reservePair(spark, "x" * 65536, path("large-parent"), path("large-child"))
+    }
+    intercept[IllegalArgumentException] {
       ReservedCreate.reservePair(spark, "pair-definition", path("same"), path("same"))
     }
     intercept[IllegalArgumentException] {
