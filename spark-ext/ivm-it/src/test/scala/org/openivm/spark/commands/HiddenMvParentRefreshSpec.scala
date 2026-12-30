@@ -1,6 +1,7 @@
 package org.openivm.spark.commands
 
 import java.io.{File, OutputStream, PrintStream}
+import java.util.concurrent.{Callable, CountDownLatch, FutureTask, TimeUnit}
 
 import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.catalyst.TableIdentifier
@@ -28,7 +29,7 @@ class HiddenMvParentRefreshSpec extends IvmParitySpecBase("hidden-mv-parent-refr
     )
     var operationNumber = 0
 
-    def publish(micros: Long)(afterCapture: => Unit): Unit = {
+    def publish(micros: Long, concurrent: Boolean = false)(afterCapture: => Unit): Unit = {
       val plan = spark.sql(body).queryExecution.analyzed
       val childVersion = MvCatalog.lookupStored(spark, child).fold(-1L) { meta =>
         val log  = DeltaLog.forTable(spark, new Path(pair.child.path))
@@ -43,21 +44,21 @@ class HiddenMvParentRefreshSpec extends IvmParitySpecBase("hidden-mv-parent-refr
       val parentVersion          = DeltaLog.forTable(spark, new Path(pair.parent.path)).update().version
       val operation              = RewriteLineage.sha256Utf8(s"${pair.token}:$operationNumber")
       operationNumber += 1
-      ReservedCreate.recordInput(
-        spark,
-        pair,
-        ReservedCreate.PairInput(
-          operation,
-          parentVersion,
-          childVersion,
-          cut.properties(CdfCreateSnapshots.Property),
-          cut.sources.map(s => s.name -> s.schema.json).toMap,
-          micros
-        )
+      val input = ReservedCreate.PairInput(
+        operation,
+        parentVersion,
+        childVersion,
+        cut.properties(CdfCreateSnapshots.Property),
+        cut.sources.map(s => s.name -> s.schema.json).toMap,
+        micros
       )
+      ReservedCreate.recordInput(spark, pair, input)
+      val staleOperation = RewriteLineage.sha256Utf8(operation + ":stale")
+      if (concurrent) ReservedCreate.recordInput(spark, pair, input.copy(operation = staleOperation))
       afterCapture
       val target = HiddenMvTarget.Target(parent, child, pair, inputOperation = Some(operation))
-      HiddenMvTarget.withOwner(spark, target, micros) {
+      def execute(entered: () => Unit): Unit = HiddenMvTarget.withOwner(spark, target, micros) {
+        entered()
         val consumed = HiddenMvTarget(spark, target) {
           if (childVersion < 0L)
             CreateMaterializedViewCommand(
@@ -102,10 +103,54 @@ class HiddenMvParentRefreshSpec extends IvmParitySpecBase("hidden-mv-parent-refr
         val head = DeltaLog.forTable(spark, new Path(pair.parent.path)).update()
         assert(head.metadata.configuration(ReservedCreate.ConsumedKey) == consumed)
         assert(head.version == meta.lastVersion)
+        assert(head.version == parentVersion + 1L)
         val actual   = spark.table(parent.unquotedString)
         val expected = cut.initialRows(spark, ClockWindow.freeze(spark, plan, micros).get)
         assert(actual.exceptAll(expected).count() == 0L)
         assert(expected.exceptAll(actual).count() == 0L)
+      }
+      if (!concurrent) execute(() => ())
+      else {
+        val firstEntered  = new CountDownLatch(1)
+        val releaseFirst  = new CountDownLatch(1)
+        val secondEntered = new CountDownLatch(1)
+        val first = new FutureTask[Unit](new Callable[Unit] {
+          def call(): Unit = execute(() => {
+            firstEntered.countDown()
+            require(releaseFirst.await(30, TimeUnit.SECONDS), "First owner was not released")
+          })
+        })
+        val second = new FutureTask[Unit](new Callable[Unit] {
+          def call(): Unit = execute(() => secondEntered.countDown())
+        })
+        val firstThread  = new Thread(first, "hidden-pair-first")
+        val secondThread = new Thread(second, "hidden-pair-second")
+        try {
+          firstThread.start()
+          assert(firstEntered.await(30, TimeUnit.SECONDS))
+          secondThread.start()
+          val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
+          while (
+            !RefreshMutex.hasQueuedThread(MvCommandHelper.metaName(parent), secondThread) &&
+            secondEntered.getCount != 0L && System.nanoTime() < deadline
+          ) Thread.sleep(10L)
+          assert(RefreshMutex.hasQueuedThread(MvCommandHelper.metaName(parent), secondThread))
+          assert(secondEntered.getCount == 1L)
+          releaseFirst.countDown()
+          first.get(180, TimeUnit.SECONDS)
+          second.get(180, TimeUnit.SECONDS)
+        } finally {
+          releaseFirst.countDown()
+          first.cancel(true)
+          second.cancel(true)
+          firstThread.join(30000L)
+          secondThread.join(30000L)
+        }
+        intercept[IllegalArgumentException] {
+          HiddenMvTarget.withOwner(spark, target.copy(inputOperation = Some(staleOperation)), micros) {
+            fail("Stale pair operation reached its child")
+          }
+        }
       }
     }
 
@@ -124,6 +169,7 @@ class HiddenMvParentRefreshSpec extends IvmParitySpecBase("hidden-mv-parent-refr
       }
     }
     publish(1700259200000000L)(())
+    publish(1700345600000000L, concurrent = true)(())
     assert(!spark.catalog.tableExists(child.unquotedString))
     intercept[IllegalArgumentException](RefreshMaterializedViewCommand(parent).run(spark))
   }

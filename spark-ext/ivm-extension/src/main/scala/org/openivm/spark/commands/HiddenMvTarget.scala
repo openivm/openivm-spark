@@ -206,11 +206,38 @@ private[commands] object HiddenMvTarget {
       "HIDDEN_MATERIALIZED_VIEW_DEPTH: nested hidden owners are not supported"
     )
     require(target.clockMicros.forall(_ == micros), "Hidden owner clock changed")
-    val effective = validated(spark, target.copy(clockMicros = Some(micros)))
-    require(effective.inputCut.nonEmpty, "Hidden owner requires its reserved input cut")
-    ownerScope.set(effective)
-    try EvaluationClock.replaying(micros)(body)
-    finally ownerScope.remove()
+    val ownerLocks = MvCommandHelper.mvLockKeys(spark, target.owner, MvCatalog.lookupStored(spark, target.owner))
+    RefreshMutex.withLocks(ownerLocks) {
+      RefreshMutex.withLock("hidden-pair:" + target.pair.token) {
+        val effective = validated(spark, target.copy(clockMicros = Some(micros)))
+        require(effective.inputCut.nonEmpty, "Hidden owner requires its reserved input cut")
+        effective.inputOperation.foreach { operation =>
+          val input = ReservedCreate.recoverInput(spark, target.pair, operation).get
+          val log   = DeltaLog.forTable(spark, new Path(target.pair.parent.path))
+          val head  = log.update()
+          require(
+            head.version >= input.parentVersion &&
+              (head.version < 0L || (head.metadata.id == target.pair.parent.tableId &&
+                head.metadata.configuration.get(ReservedCreate.PairKey).contains(target.pair.token))),
+            "Hidden parent changed its reserved generation"
+          )
+          if (head.version > input.parentVersion) {
+            val written = log.getSnapshotAt(input.parentVersion + 1L)
+            require(
+              written.metadata.configuration
+                .get(ReservedCreate.ConsumedKey)
+                .exists(token =>
+                  ReservedCreate.recoverConsumption(spark, target.pair, token).input == input.operation
+                ) && DeltaInputRefresh.provesMaintenance(log, written.version, head),
+              "Hidden parent already published a different operation"
+            )
+          }
+        }
+        ownerScope.set(effective)
+        try EvaluationClock.replaying(micros)(body)
+        finally ownerScope.remove()
+      }
+    }
   }
 
   private def validated(spark: SparkSession, target: Target): Target = {
