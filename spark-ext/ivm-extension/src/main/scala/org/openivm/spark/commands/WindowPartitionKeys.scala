@@ -4871,8 +4871,9 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       val conf = spark.sessionState.conf
       val compactRepair =
         !spark.sparkContext.isLocal && (window || meta.refreshType == RefreshTypeCode.SimpleProjection) &&
-          fresh.bytes.exists(_ < keyBudget(conf)) && head.checksumOpt.exists(_.tableSizeBytes <= keyBudget(conf)) &&
-          conf.getConf(DeltaSQLConf.DELTA_COLLECT_STATS) && !DeletionVectorUtils.deletionVectorsWritable(head)
+          conf.getConf(DeltaSQLConf.DELTA_COLLECT_STATS) && !DeletionVectorUtils.deletionVectorsWritable(head) &&
+          fresh.bytes.exists(_ < keyBudget(conf)) &&
+          head.checksumOpt.fold(head.sizeInBytes)(_.tableSizeBytes) <= keyBudget(conf)
       // Read the stored rows of the owners once, with their positions: their comparison and their removal both use them.
       val located =
         if (ordinal.nonEmpty || planner.extrema.nonEmpty || !keys.columns.forall(writeFields.contains)) None
