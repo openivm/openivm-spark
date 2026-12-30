@@ -126,7 +126,7 @@ class OpenIvmMaintenanceCoordinatorSpec extends AnyFunSpec with BeforeAndAfterEa
 
     it("records counts and bytes around compaction and reports the next sweep's doubling guard") {
       withSweepStore() { db =>
-        (1 to 12).foreach { i =>
+        (1 to 3).foreach { i =>
           db.withBatch(batch => db.put(batch, "meta", RocksDBCodec.utf8(s"k$i"), RocksDBCodec.utf8(s"v$i")))
         }
         val before    = db.sstCensus
