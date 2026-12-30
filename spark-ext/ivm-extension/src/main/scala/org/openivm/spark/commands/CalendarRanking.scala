@@ -1,5 +1,6 @@
 package org.openivm.spark.commands
 
+import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.{DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.expressions.{
   Alias,
@@ -13,9 +14,11 @@ import org.apache.spark.sql.catalyst.expressions.{
 import org.apache.spark.sql.catalyst.optimizer.InlineCTE
 import org.apache.spark.sql.catalyst.plans.logical.{Filter, LogicalPlan, Project, SubqueryAlias, Window}
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
+import org.apache.spark.sql.delta.{DeltaLog, Snapshot}
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
-import org.apache.spark.sql.types.DateType
-import org.openivm.spark.common.{DeltaCommitClassifier, RefreshTypeCode}
+import org.apache.spark.sql.functions.col
+import org.apache.spark.sql.types.{DateType, StructType}
+import org.openivm.spark.common.{AppendStateTargetIndexStore, DeltaCommitClassifier, FeatureGate, RefreshTypeCode}
 import org.openivm.spark.analyzer.{DeltaWriteTransactions, WindowChangeFiles}
 import org.openivm.spark.optimizer.BroadcastBoundedSides
 
@@ -86,8 +89,10 @@ private[commands] object CalendarRanking extends PredicateHelper {
         if ranked.upper.isEmpty && input.regional && input.rowsProven && input.meta.sourceTables.size == 1 =>
       ranked.lower.forwardFloor(input.previous).exists { case (date, floor) =>
         ranked.frozen.output.find(_.semanticEquals(date)).filterNot(a => ranked.names.contains(a.name)).exists { key =>
-          val prior = StatementClockProjection.previousRows(input.spark, input.meta)
-          prior.where(s"${DistinctPresence.quote(key.name)} < ${Literal(floor, DateType).sql}").isEmpty
+          ranked.expired(input).map(_._2.isEmpty).getOrElse {
+            val prior = StatementClockProjection.previousRows(input.spark, input.meta)
+            prior.where(s"${DistinctPresence.quote(key.name)} < ${Literal(floor, DateType).sql}").isEmpty
+          }
         }
       }
     case _ => false
@@ -104,7 +109,120 @@ private[commands] object CalendarRanking extends PredicateHelper {
     val refreshTypeName                                = "WINDOW_PARTITION"
     override def unchanged(previous: Instant): Boolean = lower.unchanged(previous)
 
-    def changes(input: Inputs): Option[Update] = newDay(input).orElse(keyChanges(input))
+    def changes(input: Inputs): Option[Update] =
+      newDay(input).orElse(clockKeys(input)).orElse(keyChanges(input))
+
+    private def indexSchema(input: Inputs, head: Snapshot): Option[StructType] = {
+      if (
+        !FeatureGate.appendStateEnabled(input.spark) || !input.regional || !input.rowsProven ||
+        input.meta.sourceTables.size != 1 || !input.policies.get(input.meta.sourceTables.head).exists(_.skip) ||
+        input.originalTables.nonEmpty || input.reconcileOwners || input.agedPrior.nonEmpty || input.checkOutput ||
+        EvaluationClock.dependsOn(frozen) ||
+        !WindowRankOne.uniqueOn(frozen, frozen.output.filter(a => names.contains(a.name)))
+      ) return None
+      val schema = StreamingDatasetAccess.ofRows(input.spark, frozen).schema
+      if (
+        AppendStateTargetIndex.compatibleSchema(head.metadata.schema, schema) &&
+        LocatedReplace.canLocate(input.spark, head, 0L, allowDistributed = true, schema.fieldNames.toSeq)
+      ) Some(schema)
+      else None
+    }
+
+    def expired(input: Inputs): Option[(StructType, Vector[AppendStateTargetIndex.Entry])] =
+      for {
+        head                   <- input.calendarFeedTarget
+        schema                 <- indexSchema(input, head)
+        (date, previous, next) <- lower.forwardBounds(input.previous)
+        key                    <- frozen.output.find(_.semanticEquals(date)).filterNot(a => names.contains(a.name))
+        if upper.isEmpty
+        view = MvCommandHelper.metaName(input.meta.name)
+        if AppendStateTargetIndex.loadOrSeed(
+          input.spark,
+          view,
+          input.meta.location,
+          head,
+          schema,
+          names,
+          Some(key.name)
+        )
+        entries <- AppendStateTargetIndex.range(
+          input.spark,
+          view,
+          input.meta.location,
+          head,
+          schema,
+          names,
+          key.name,
+          Some(AppendStateTargetIndex.DateBound(previous)),
+          Some(AppendStateTargetIndex.DateBound(next))
+        )
+      } yield schema -> entries
+
+    private def clockKeys(input: Inputs): Option[Update] =
+      if (input.batches.nonEmpty) None
+      else
+        expired(input).flatMap { case (schema, entries) =>
+          // Only a visible rank-one winner can reveal a runner-up on expiry. Recompute that key from accepted inputs.
+          val keys = AppendStateTargetIndex
+            .frame(input.spark, schema, entries)
+            .select(names.map(n => col(DistinctPresence.quote(n))): _*)
+          updateKeys(input, keys)
+        }
+
+    private def writeIndexed(input: Inputs, head: Snapshot, keys: DataFrame)(fresh: => DataFrame): Boolean = {
+      val schema  = indexSchema(input, head).getOrElse(return false)
+      val changed = AppendStateTargetIndex.changedKeys(keys, names).getOrElse(return false)
+      if (changed.isEmpty) return true
+      if (!AppendStateTargetIndex.belowTouchLimit(head, changed.size.toLong)) return false
+      val spark = input.spark
+      val view  = MvCommandHelper.metaName(input.meta.name)
+      if (!AppendStateTargetIndex.loadOrSeed(spark, view, input.meta.location, head, schema, names)) return false
+      val entries = AppendStateTargetIndex
+        .lookupAt(
+          spark,
+          view,
+          input.meta.location,
+          head,
+          schema,
+          names,
+          changed
+        )
+        .getOrElse(return false)
+      val stored    = AppendStateTargetIndex.frame(spark, schema, entries)
+      val log       = DeltaLog.forTable(spark, new Path(input.meta.location))
+      var committed = false
+      publish(head, fresh, stored.drop(AppendStateTargetIndex.FileColumn, AppendStateTargetIndex.PositionColumn)) {
+        rows =>
+          val writers = rows.rdd.getNumPartitions.min(spark.sparkContext.defaultParallelism).max(1)
+          LocatedReplace
+            .commitIndexed(
+              log,
+              head,
+              stored,
+              rows,
+              writers,
+              AppendStateTargetIndex.fileCounts(spark, view)
+            )
+            .foreach { case (_, files) =>
+              val next = log.update()
+              if (
+                !AppendStateTargetIndex.update(
+                  spark,
+                  view,
+                  input.meta.location,
+                  head,
+                  next,
+                  schema,
+                  names,
+                  changed,
+                  files
+                )
+              ) AppendStateTargetIndexStore.clear(spark, view)
+              committed = true
+            }
+      }
+      committed
+    }
 
     // A rising DATE floor removes entire ranking partitions. A single new day absent from the target has no
     // retained winners to re-rank; replace the two regions in one transaction, without enumerating expired keys.
@@ -158,7 +276,11 @@ private[commands] object CalendarRanking extends PredicateHelper {
       // An update can replace a winner without changing the multiplicity
       // of its key. Keep both images until after extracting the key set.
       val affected = changes.flatten.reduce(_ union _).drop(DistinctPresence.SignColumn).distinct()
-      val current  = input.pinned.bind(input.spark, frozen, (_, _) => (), pinSmallInputs = true)
+      updateKeys(input, affected)
+    }
+
+    private def updateKeys(input: Inputs, affected: DataFrame): Option[Update] = {
+      val current = input.pinned.bind(input.spark, frozen, (_, _) => (), pinSmallInputs = true)
       def scoped(keys: DataFrame) =
         WindowActiveKeys.scopedPlan(current, keys.queryExecution.analyzed, names)
       scoped(affected).map { _ =>
@@ -171,24 +293,30 @@ private[commands] object CalendarRanking extends PredicateHelper {
                   StreamingDatasetAccess.ofRows(input.spark, scoped(staged).get)
                 }
               case Some(head) =>
-                val slice = ClockedCdf.KeySlice(
-                  Seq(affected),
-                  _ => StreamingDatasetAccess.ofRows(input.spark, current),
-                  None,
-                  keepDistinct = false,
-                  calendarTarget = Some(head)
-                )
-                if (!input.writeSlice(slice)) {
-                  val conf   = input.spark.sessionState.conf
-                  val budget = BroadcastBoundedSides.budget(conf, Some(conf.autoBroadcastJoinThreshold))
-                  WindowRankOne.withStagedChanges(affected, keyBudget = budget) { keys =>
-                    val stored = StatementClockProjection.previousRows(input.spark, input.meta)
-                    publish(
-                      head,
-                      StreamingDatasetAccess.ofRows(input.spark, scoped(keys).get),
-                      UnionRepairKeys.restrict(stored, keys)
-                    ) { fresh =>
-                      WindowActiveKeys.replaceKeys(input.target, keys, fresh)
+                if (
+                  !writeIndexed(input, head, affected) {
+                    StreamingDatasetAccess.ofRows(input.spark, scoped(affected).get)
+                  }
+                ) {
+                  val slice = ClockedCdf.KeySlice(
+                    Seq(affected),
+                    _ => StreamingDatasetAccess.ofRows(input.spark, current),
+                    None,
+                    keepDistinct = false,
+                    calendarTarget = Some(head)
+                  )
+                  if (!input.writeSlice(slice)) {
+                    val conf   = input.spark.sessionState.conf
+                    val budget = BroadcastBoundedSides.budget(conf, Some(conf.autoBroadcastJoinThreshold))
+                    WindowRankOne.withStagedChanges(affected, keyBudget = budget) { keys =>
+                      val stored = StatementClockProjection.previousRows(input.spark, input.meta)
+                      publish(
+                        head,
+                        StreamingDatasetAccess.ofRows(input.spark, scoped(keys).get),
+                        UnionRepairKeys.restrict(stored, keys)
+                      ) { fresh =>
+                        WindowActiveKeys.replaceKeys(input.target, keys, fresh)
+                      }
                     }
                   }
                 }

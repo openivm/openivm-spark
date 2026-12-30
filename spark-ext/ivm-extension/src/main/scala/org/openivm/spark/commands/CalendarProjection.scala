@@ -230,7 +230,10 @@ private[commands] object CalendarProjection extends PredicateHelper {
       } yield (key.name, next, feed)
     }
 
-    def forwardFloor(at: Instant): Option[(Attribute, Int)] = {
+    def forwardFloor(at: Instant): Option[(Attribute, Int)] =
+      forwardBounds(at).map { case (date, _, next) => date -> next }
+
+    def forwardBounds(at: Instant): Option[(Attribute, Int, Int)] = {
       val previous = day(at)
       if (static || previous >= today || query.exists(_.isInstanceOf[Union])) return None
       val terms = query.collect { case f: Filter => splitConjunctivePredicates(f.condition).filter(dated) }.flatten
@@ -242,25 +245,29 @@ private[commands] object CalendarProjection extends PredicateHelper {
           for {
             old  <- threshold(previous)
             next <- threshold(today) if next >= old
-          } yield date -> next
+          } yield (date, old, next)
         case _ => None
       }
     }
 
     private def expiry(input: Inputs): Option[Update] =
-      expiring(input).map { case (key, next, feed) =>
-        Update(
-          "calendar_projection_expiry",
-          () => {
-            val stored = StatementClockProjection.previousRows(input.spark, input.meta)
-            val expired = stored
-              .where(s"${DistinctPresence.quote(key)} < ${Literal(next, DateType).sql}")
-              .select(query.output.map(a => col(DistinctPresence.quote(a.name))): _*)
-              .withColumn(SignColumn, lit(-1))
-            writeSigned(input, feed.unionByName(expired))
-          }
-        )
-      }
+      for {
+        (key, next, feed) <- expiring(input)
+        (_, previous, _)  <- forwardBounds(input.previous)
+      } yield Update(
+        "calendar_projection_expiry",
+        () => {
+          val stored = StatementClockProjection.previousRows(input.spark, input.meta)
+          val expired = stored
+            .where(
+              s"${DistinctPresence.quote(key)} >= ${Literal(previous, DateType).sql} AND " +
+                s"${DistinctPresence.quote(key)} < ${Literal(next, DateType).sql}"
+            )
+            .select(query.output.map(a => col(DistinctPresence.quote(a.name))): _*)
+            .withColumn(SignColumn, lit(-1))
+          writeSigned(input, feed.unionByName(expired))
+        }
+      )
 
     def changes(input: Inputs): Option[Update] = expiry(input).orElse(standardChanges(input))
 

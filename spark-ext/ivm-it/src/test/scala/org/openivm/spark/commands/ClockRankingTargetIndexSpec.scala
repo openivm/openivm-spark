@@ -1,0 +1,177 @@
+package org.openivm.spark.commands
+
+import java.time.Instant
+
+import org.apache.spark.sql.catalyst.TableIdentifier
+import org.apache.spark.sql.delta.DeltaLog
+import org.openivm.spark.common.FeatureGate
+import org.openivm.spark.common.rocksdb.OpenIvmRocksDBRegistry
+import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
+
+class ClockRankingTargetIndexSpec extends IvmParitySpecBase("clock-ranking-target-index") with CdfMode {
+  override protected def extraSparkConf: Map[String, String] = Map(
+    FeatureGate.ProfileRefreshKey                             -> "true",
+    FeatureGate.StateSyncAsyncEnabledKey                      -> "false",
+    FeatureGate.DeltaAutoCompactKey                           -> "false",
+    FeatureGate.AppendStateEnabledKey                         -> "true",
+    "spark.databricks.delta.stats.collect"                    -> "true",
+    "spark.databricks.delta.merge.deletionVectors.persistent" -> "true",
+    "spark.openivm.delta.enableDeletionVectors"               -> "true",
+    "spark.sql.session.timeZone"                              -> "UTC"
+  )
+
+  private val hash    = "6a04bb612fb84d4d817634d86400e195"
+  private val anchor  = Instant.parse("2026-11-15T12:00:00Z")
+  private val options = "WITH ('changeFeedMode'='log','skipChangeCommits'='true')"
+
+  private def at[A](day: Int)(body: => A): A =
+    EvaluationClock.withFixedClock(anchor.plusSeconds(day * 86400L))(body)
+
+  private def query(source: String, suffix: String = ""): String =
+    s"SELECT k,id,event_date FROM (SELECT *, ROW_NUMBER() OVER " +
+      s"(PARTITION BY k ORDER BY id DESC, struct(*)) AS rn FROM $source $options " +
+      s"WHERE event_date >= date_sub(current_date(),90)) r WHERE rn=1 $suffix"
+
+  private def expected(definition: String, day: Int): String =
+    definition
+      .replace(options, "")
+      .replace("current_date()", s"DATE '${anchor.plusSeconds(day * 86400L).toString.take(10)}'")
+
+  private def create(view: String, definition: String): Unit = at(0) {
+    sql(
+      s"CREATE MATERIALIZED VIEW $view " +
+        s"TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}'='$hash') " +
+        s"REFRESH POLICY INCREMENTAL STRICT AS $definition"
+    ).collect()
+  }
+
+  private def refresh(view: String, definition: String, day: Int): Unit = {
+    at(day) {
+      sql(s"REFRESH MATERIALIZED VIEW $view EXPECT QUERY HASH '$hash' IF EXISTS").collect()
+    }
+    assertMvCorrect(view, expected(definition, day))
+  }
+
+  private def seedIndex(view: String, definition: String): Unit = {
+    val location = mvDataLocation(view)
+    val head     = DeltaLog.forTable(spark, location).update()
+    AppendStateTargetIndex.loadOrSeed(
+      spark,
+      MvCommandHelper.metaName(TableIdentifier(view, None)),
+      location,
+      head,
+      sql(expected(definition, 0)).schema,
+      Seq("k"),
+      Some("event_date")
+    ) shouldBe true
+  }
+
+  private def assertIndexAdvanced(view: String, definition: String): Unit = {
+    val location = mvDataLocation(view)
+    val head     = DeltaLog.forTable(spark, location).update()
+    AppendStateTargetIndex
+      .lookupAt(
+        spark,
+        MvCommandHelper.metaName(TableIdentifier(view, None)),
+        location,
+        head,
+        sql(expected(definition, 0)).schema,
+        Seq("k"),
+        Seq.empty,
+        Some("event_date")
+      )
+      .isDefined shouldBe true
+  }
+
+  private def source(name: String): Unit =
+    sql(
+      s"CREATE TABLE $name USING DELTA PARTITIONED BY (event_date) AS " +
+        "SELECT CAST(id AS BIGINT) AS k, CAST(id AS BIGINT) AS id, DATE '2026-11-15' AS event_date FROM range(128)"
+    ).collect()
+
+  it("promotes eligible runner-ups for expired and late backdated winners, including NULL keys") {
+    val name = "crti_runner_src"
+    val view = "crti_runner_mv"
+    source(name)
+    sql(
+      s"INSERT INTO $name VALUES (0,1000,DATE '2026-08-17')," +
+        "(NULL,1001,DATE '2026-08-17'),(NULL,1,DATE '2026-11-15')"
+    ).collect()
+    val definition = query(name)
+    create(view, definition)
+    seedIndex(view, definition)
+    refresh(view, definition, 1)
+    assertIndexAdvanced(view, definition)
+    OpenIvmRocksDBRegistry.closeAll()
+    sql(s"INSERT INTO $name VALUES (0,2000,DATE '2026-08-18')").collect()
+    refresh(view, definition, 1)
+    assertIndexAdvanced(view, definition)
+    refresh(view, definition, 2)
+    assertIndexAdvanced(view, definition)
+  }
+
+  it("keeps accepted runner-ups across skipped deletes and scoped source maintenance") {
+    val name = "crti_skip_src"
+    val view = "crti_skip_mv"
+    source(name)
+    sql(s"INSERT INTO $name VALUES (0,1000,DATE '2026-08-17')").collect()
+    val definition = query(name)
+    create(view, definition)
+    seedIndex(view, definition)
+    val oracle = sql(expected(definition, 1)).localCheckpoint(eager = true)
+    oracle.createOrReplaceTempView("crti_skip_expected")
+    try {
+      sql(s"DELETE FROM $name WHERE id=0").collect()
+      sql(s"OPTIMIZE $name WHERE event_date = DATE '2026-11-15'").collect()
+      sql(s"VACUUM $name RETAIN 168 HOURS").collect()
+      at(1) {
+        sql(s"REFRESH MATERIALIZED VIEW $view EXPECT QUERY HASH '$hash' IF EXISTS").collect()
+      }
+      assertMvCorrect(view, "SELECT * FROM crti_skip_expected")
+    } finally {
+      spark.catalog.dropTempView("crti_skip_expected")
+      oracle.unpersist()
+    }
+  }
+
+  it("does not infer absent partitions from a target filtered after ranking") {
+    val name = "crti_hidden_src"
+    val view = "crti_hidden_mv"
+    sql(
+      s"CREATE TABLE $name USING DELTA AS SELECT CAST(id AS BIGINT) AS k, CAST(id AS BIGINT) AS id," +
+        "DATE '2026-11-15' AS event_date, 'visible' AS status FROM range(128)"
+    ).collect()
+    sql(s"INSERT INTO $name VALUES (0,1000,DATE '2026-08-17','hidden')").collect()
+    val definition = query(name, "AND status='visible'")
+    create(view, definition)
+    seedIndex(view, definition)
+    refresh(view, definition, 1)
+  }
+
+  it("adopts an indexed expiry after interrupted finalization without a second target write") {
+    val name = "crti_recover_src"
+    val view = "crti_recover_mv"
+    source(name)
+    sql(s"INSERT INTO $name VALUES (0,1000,DATE '2026-08-17'),(1,1001,DATE '2026-08-18')").collect()
+    val definition = query(name)
+    create(view, definition)
+    seedIndex(view, definition)
+    intercept[IllegalStateException] {
+      CommandConcurrencyInjection.withBeforeRefreshFinalize(throw new IllegalStateException("indexed expiry stopped")) {
+        at(1) {
+          sql(s"REFRESH MATERIALIZED VIEW $view EXPECT QUERY HASH '$hash' IF EXISTS").collect()
+        }
+      }
+    }
+    val log       = DeltaLog.forTable(spark, mvDataLocation(view))
+    val published = log.update().version
+    OpenIvmRocksDBRegistry.closeAll()
+    at(1) {
+      spark.newSession().sql(s"REFRESH MATERIALIZED VIEW $view EXPECT QUERY HASH '$hash' IF EXISTS").collect()
+    }
+    log.update().version shouldBe published
+    assertMvCorrect(view, expected(definition, 1))
+    refresh(view, definition, 2)
+    assertIndexAdvanced(view, definition)
+  }
+}
