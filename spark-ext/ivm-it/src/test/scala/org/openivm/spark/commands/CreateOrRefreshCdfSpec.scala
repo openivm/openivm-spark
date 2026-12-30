@@ -86,6 +86,7 @@ private[commands] object CreateOrRefreshFreshJvmProbe {
     def sql(text: String): Unit = { spark.sql(text).collect(); () }
     try {
       if (phase == "record") {
+        spark.conf.set("spark.sql.catalog.openivm_unused", "org.apache.spark.sql.delta.catalog.DeltaCatalog")
         sql("CREATE TABLE cor23_cold_columns(k INT) USING DELTA")
         sql("ALTER TABLE cor23_cold_columns ADD COLUMNS (v INT)")
         setup(spark)
@@ -95,6 +96,8 @@ private[commands] object CreateOrRefreshFreshJvmProbe {
         )
         Files.write(root.resolve("parent-id"), generation(spark, parent)._1.getBytes(UTF_8))
       } else {
+        spark.conf.set("spark.sql.catalog.openivm_unused", "org.apache.spark.sql.delta.catalog.DeltaCatalog")
+        spark.conf.set("spark.sql.catalog.openivm_unused.extraOption", "set-after-start")
         val expectedId = new String(Files.readAllBytes(root.resolve("parent-id")), UTF_8)
         val meta = MvCatalog
           .lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(parent))
