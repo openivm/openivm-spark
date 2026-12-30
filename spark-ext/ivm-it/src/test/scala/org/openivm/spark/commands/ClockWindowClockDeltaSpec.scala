@@ -305,7 +305,7 @@ class ClockWindowClockDeltaSpec extends IvmParitySpecBase("clock-window-clock-de
     regional(refreshed("cwcd_case_v", query, hours(3)))
   }
 
-  it("rewrites a month bound's rows when the view keeps the month, and recomputes the view when it drops it") {
+  it("rewrites an exposed month region and slides the boundary when the month is hidden") {
     val TM = Instant.parse("2026-03-31T22:30:00Z")
     sql(
       "CREATE TABLE cwcd_mon (id STRING, event_time TIMESTAMP, event_month STRING) USING DELTA " +
@@ -322,7 +322,7 @@ class ClockWindowClockDeltaSpec extends IvmParitySpecBase("clock-window-clock-de
     created("cwcd_mon_kept", kept, TM)
     created("cwcd_mon_dropped", dropped, TM)
     regional(refreshed("cwcd_mon_kept", kept, hours(2, TM)))
-    whole(refreshed("cwcd_mon_dropped", dropped, hours(2, TM))) should include("decides no column")
+    refreshed("cwcd_mon_dropped", dropped, hours(2, TM))("clock_window_signed_projection") shouldBe "signed_rows=1"
     // Inside the new month only the ceiling moves.
     regional(refreshed("cwcd_mon_dropped", dropped, hours(3, TM)))
   }

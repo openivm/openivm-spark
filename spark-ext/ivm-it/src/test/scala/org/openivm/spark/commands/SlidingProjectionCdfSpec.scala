@@ -89,11 +89,11 @@ class SlidingProjectionCdfSpec extends IvmParitySpecBase("sliding-projection") w
     sql(s"DELETE FROM $source WHERE id=0")
     sql(s"INSERT INTO $source SELECT * FROM $source WHERE id=1")
     val accepted = s"(SELECT * FROM $source UNION ALL SELECT 0L, '2026-03-29 06:00:00','202603') accepted"
-    def slide(time: String, images: Int): Unit = {
-      val refresh = EvaluationClock.withFixedClock(Instant.parse(s"2026-04-01T${time}Z")) {
+    def slide(time: String, images: Int, date: String = "2026-04-01"): Unit = {
+      val refresh = EvaluationClock.withFixedClock(Instant.parse(s"${date}T${time}Z")) {
         sql(s"REFRESH MATERIALIZED VIEW $view EXPECT QUERY HASH '$hash' IF EXISTS").head().getString(4)
       }
-      assertMvCorrect(view, query.replace(s"$source $policy", accepted).replace(clock, s"TIMESTAMP '2026-04-01 $time'"))
+      assertMvCorrect(view, query.replace(s"$source $policy", accepted).replace(clock, s"TIMESTAMP '$date $time'"))
       val steps = RefreshProfileCatalog
         .scanAll(spark)
         .filter(r => r.refreshId == refresh && r.stepName.startsWith("clock_window_"))
@@ -104,7 +104,7 @@ class SlidingProjectionCdfSpec extends IvmParitySpecBase("sliding-projection") w
     slide("00:30:00", 4)
     sql(s"INSERT INTO $source SELECT * FROM $source WHERE id=2")
     slide("01:01:00", 2)
-    slide("00:30:00", 1)
+    slide("23:30:00", 4, "2026-03-31")
   }
 
   for (monthly <- Seq(true, false)) {

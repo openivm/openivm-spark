@@ -1088,15 +1088,15 @@ private[commands] object ClockWindow extends PredicateHelper {
 
     def changes(input: ClockedCdf.Inputs): Option[ClockedCdf.Result] = {
       requireProbesWithinLimit(input.meta.name, this)
-      var repaired = Option.empty[(Long, Long)]
+      var repaired   = Option.empty[(Long, Long)]
+      lazy val from  = DateTimeUtils.instantToMicros(input.previous)
+      lazy val moved = movedColumn(spark, admission.plan, from, micros)
+      lazy val area  = region(input, from, moved)
       Some(
         ClockedCdf.Update(
           Reason,
-          signedOrCompare(input) {
-            val from       = DateTimeUtils.instantToMicros(input.previous)
-            val moved      = movedColumn(spark, admission.plan, from, micros)
+          signedOrCompare(input, area.isRight) {
             val recomputed = rows(input)
-            val area       = region(input, from, moved)
             // A region leaves every other stored row as it was, which holds only while they are rows its CREATE loaded
             // or a refresh of this build wrote; otherwise the whole view is compared, and the region tells the rows its
             // changes reach from stored rows that were wrong (#597). The whole-view write compares with the table's
@@ -1131,7 +1131,7 @@ private[commands] object ClockWindow extends PredicateHelper {
       )
     }
 
-    private def signedOrCompare(input: ClockedCdf.Inputs)(compare: => Unit): () => Unit = () => {
+    private def signedOrCompare(input: ClockedCdf.Inputs, hasRegion: => Boolean)(compare: => Unit): () => Unit = () => {
       val from = DateTimeUtils.instantToMicros(input.previous)
       val enabled = FeatureGate.clockWindowClockDeltaEnabled(spark) &&
         recordedZone(input.meta.properties).contains(spark.sessionState.conf.sessionLocalTimeZone)
@@ -1151,12 +1151,12 @@ private[commands] object ClockWindow extends PredicateHelper {
           write(spark, input.meta, rows, input.profile)
           val change = if (input.batches.isEmpty) "unchanged_source" else "changed_source"
           input.profile.appendStep(step, change, 0L)
-        case None if enabled && slideProjection(input) => ()
-        case None                                      => compare
+        case None if enabled && slideProjection(input, hasRegion) => ()
+        case None                                                 => compare
       }
     }
 
-    private def slideProjection(input: ClockedCdf.Inputs): Boolean = {
+    private def slideProjection(input: ClockedCdf.Inputs, hasRegion: => Boolean): Boolean = {
       if (
         !input.regional || !input.rowsProven || input.checkOutput || input.originalTables.nonEmpty ||
         input.reconcileOwners || input.agedPrior.nonEmpty ||
@@ -1165,7 +1165,7 @@ private[commands] object ClockWindow extends PredicateHelper {
       val projection = slidingProjection.getOrElse(return false)
       if (DeltaTableVersion.requireLatest(spark, input.meta.location) != input.meta.lastVersion) return false
       val replay = input.batches match {
-        case Seq() if input.pinned.sources.forall(_.tracked) => input
+        case Seq() if input.pinned.sources.forall(_.tracked) && !hasRegion => input
         case Seq(batch)
             if input.meta.sourceTables.size == 1 && batch.hasBaseline &&
               input.pinned.sources.exists(s => s.name == batch.baseTable && s.version == batch.endVersionInclusive) =>
