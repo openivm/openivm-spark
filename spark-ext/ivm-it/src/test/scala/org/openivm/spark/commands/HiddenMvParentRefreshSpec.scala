@@ -112,6 +112,10 @@ class HiddenMvParentRefreshSpec extends IvmParitySpecBase("hidden-mv-parent-refr
       sql("DELETE FROM hmpr_source WHERE id = 1")
     }
     publish(1700172800000000L)(())
+    Seq("hmpr_source", s"delta.`${pair.child.path}`", s"delta.`${pair.parent.path}`").foreach { table =>
+      sql(s"OPTIMIZE $table")
+      sql(s"VACUUM $table RETAIN 168 HOURS")
+    }
     publish(1700259200000000L)(())
     assert(!spark.catalog.tableExists(child.unquotedString))
     intercept[IllegalArgumentException](RefreshMaterializedViewCommand(parent).run(spark))

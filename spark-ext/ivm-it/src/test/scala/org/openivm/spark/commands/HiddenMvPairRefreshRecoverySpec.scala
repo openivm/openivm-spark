@@ -30,8 +30,10 @@ object HiddenMvPairRefreshRecoveryDriver {
           root.resolve("child").toUri.toString
         )
         .get
-      val operation                 = RewriteLineage.sha256Utf8("refresh:" + pair.binding)
-      def halt(point: String): Unit = if (phase == "crash" && stop == point) Runtime.getRuntime.halt(73)
+      val operation = RewriteLineage.sha256Utf8("refresh:" + pair.binding)
+      def halt(point: String): Unit =
+        if (phase == "crash" && (stop == point || stop == "unmarked" && point == "parent-written"))
+          Runtime.getRuntime.halt(73)
       if (phase == "crash") {
         spark.sql("UPDATE hpr_source SET amount = 50 WHERE id = 2")
         val plan                   = spark.sql(coreSql).queryExecution.analyzed
@@ -88,25 +90,41 @@ object HiddenMvPairRefreshRecoveryDriver {
           halt("consumed")
           token
         }
-        val plan  = spark.sql(parentSql).queryExecution.analyzed
-        val split = ClockFreeCore.split(spark, parentSql, plan).get
-        HiddenMvParent.publishRefresh(spark, parent, parentSql, split, token) {
-          CommandConcurrencyInjection.withBeforeRefreshFinalize(halt("parent-written")) {
-            RefreshMaterializedViewCommand(parent).run(spark)
+        val plan   = spark.sql(parentSql).queryExecution.analyzed
+        val split  = ClockFreeCore.split(spark, parentSql, plan).get
+        val prior  = MvCatalog.lookupStored(spark, parent).get
+        val before = DeltaLog.forTable(spark, new Path(pair.parent.path)).update()
+        if (stop == "unmarked" && phase == "crash") spark.conf.set(RefreshCommitEvidence.UnmarkedKey, "true")
+        var refused = false
+        try {
+          HiddenMvParent.publishRefresh(spark, parent, parentSql, split, token) {
+            CommandConcurrencyInjection.withBeforeRefreshFinalize(halt("parent-written")) {
+              RefreshMaterializedViewCommand(parent).run(spark)
+            }
           }
+        } catch {
+          case e: DeltaInputRefresh.UnprovenTarget if stop == "unmarked" && phase == "recover" =>
+            require(e.getMessage.contains("hidden_core_publication_unproven"), "Unexpected refusal")
+            refused = true
         }
         halt("parent-published")
         val head = DeltaLog.forTable(spark, new Path(pair.parent.path)).update()
         val meta = MvCatalog.lookupStored(spark, parent).get
-        require(
-          head.version == input.parentVersion + 1L && meta.lastVersion == head.version &&
-            meta.properties(ReservedCreate.ConsumedKey) == token &&
-            head.metadata.configuration(ReservedCreate.ConsumedKey) == token &&
-            meta.changeWatermarks == cut.versions.map { case (source, version) =>
-              source -> ChangeWatermark.DeltaVersion(version)
-            },
-          "Parent refresh duplicated its generation or published mismatched state"
-        )
+        if (stop == "unmarked")
+          require(
+            refused && head.version == before.version && head.metadata == before.metadata && meta == prior,
+            "Unproven parent publication was restored or acknowledged"
+          )
+        else
+          require(
+            head.version == input.parentVersion + 1L && meta.lastVersion == head.version &&
+              meta.properties(ReservedCreate.ConsumedKey) == token &&
+              head.metadata.configuration(ReservedCreate.ConsumedKey) == token &&
+              meta.changeWatermarks == cut.versions.map { case (source, version) =>
+                source -> ChangeWatermark.DeltaVersion(version)
+              },
+            "Parent refresh duplicated its generation or published mismatched state"
+          )
         val actual   = spark.table(parent.unquotedString)
         val expected = cut.initialRows(spark, ClockWindow.freeze(spark, plan, EvaluationClock.now()).get)
         require(
@@ -122,6 +140,9 @@ class HiddenMvPairRefreshRecoverySpec extends AnyFunSpec {
   Seq("inputs", "child-write", "child-published", "consumed", "parent-written", "parent-published").foreach { point =>
     it(s"recovers an exact paired REFRESH in a fresh JVM after $point") {
       PairRecoveryJvm.run("org.openivm.spark.commands.HiddenMvPairRefreshRecoveryDriver", point)
+    }
+    it("refuses an unmarked paired parent write without restoring or acknowledging it") {
+      PairRecoveryJvm.run("org.openivm.spark.commands.HiddenMvPairRefreshRecoveryDriver", "unmarked")
     }
   }
 }
