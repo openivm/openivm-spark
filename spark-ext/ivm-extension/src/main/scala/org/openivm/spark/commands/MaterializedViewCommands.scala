@@ -6558,6 +6558,10 @@ case class CreateMaterializedViewCommand(
               pinBinding.resolvedPins,
               physicalInitialPlan
             )
+            val foreign = StreamingDependencyWitness.foreignSources(spark, managedParents)
+            captured.sources.foreach(input =>
+              StreamingDependencyWitness.verifyForeignCut(spark, foreign, input.dataPath, input.tableId, input.version)
+            )
             cdfCreateSnapshots = Some(captured)
             val subscription =
               if (sourceRules.isEmpty) Map.empty[String, String]
@@ -9208,6 +9212,20 @@ case class RefreshMaterializedViewCommand(
             Map("relationName" -> sqlIdent(name))
           )
         }
+      val foreignParents = StreamingDependencyWitness.foreignSources(
+        spark,
+        StreamingDependencyWitness.storedSources(loadedMeta).getOrElse(Nil)
+      )
+      foreignParents.foreach { parent =>
+        val snapshot = DeltaTableVersion.requireSnapshot(spark, parent.parentPath)
+        StreamingDependencyWitness.verifyForeignCut(
+          spark,
+          foreignParents,
+          parent.parentPath,
+          snapshot.metadata.id,
+          snapshot.version
+        )
+      }
       EvaluationClock.requireForward(loadedMeta)
       val propagation    = ChangePropagationFactory.forSession(spark)
       val recoverableCdf = propagation.mode == ChangeFeedMode.Cdf
@@ -10274,6 +10292,13 @@ case class RefreshMaterializedViewCommand(
             sourceWatermarks,
             resolvedCdf,
             (source, snapshot) => {
+              StreamingDependencyWitness.verifyForeignCut(
+                spark,
+                foreignParents,
+                snapshot.deltaLog.dataPath.toString,
+                snapshot.metadata.id,
+                snapshot.version
+              )
               collectedSnapshots(source) = snapshot
               if (collectUnion) unionLogs += source -> snapshot.deltaLog
               inputSnapshots += source              -> snapshot

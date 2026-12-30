@@ -4,7 +4,14 @@ import org.apache.hadoop.fs.{FileStatus, FileSystem, Path}
 import org.apache.spark.SparkContext
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.openivm.SparkSessionAccess
-import org.openivm.spark.common.{FeatureGate, OpenIvmStatePaths, RefreshSqlLogAsyncFlusher, RocksDbMvCatalogBackend}
+import org.openivm.spark.common.{
+  FeatureGate,
+  MvMetadata,
+  OpenIvmStatePaths,
+  StatementSnapshots,
+  RefreshSqlLogAsyncFlusher,
+  RocksDbMvCatalogBackend
+}
 import org.openivm.spark.telemetry.{BoundedTelemetryRuntime, OpenIvmExecutionSpan}
 import org.openivm.spark.telemetry.metrics.OpenIvmMetrics
 import org.slf4j.LoggerFactory
@@ -2353,6 +2360,41 @@ object OpenIvmStateSync {
   }
 
   private val StoreFile = """((?:.*/)?rocksdb)/(?:openivm-manifests/)?([^/]+)""".r
+
+  /** Read only MV registrations from an immutable, committed publication. Never bind the reader's application
+    * to the producer's state or open a store in the reader's live state tree.
+    */
+  private[spark] def publishedMvCatalog(spark: SparkSession, uri: String): Seq[MvMetadata] = {
+    val root = new Path(uri)
+    val fs   = root.getFileSystem(spark.sessionState.newHadoopConf())
+    latestCommit(fs, root).filter(_.archive.nonEmpty).toSeq.flatMap { commit =>
+      StatementSnapshots.once(("publishedMvCatalog", fs.makeQualified(commit.root).toString, commit.archive)) {
+        val staged = Files.createTempDirectory("openivm-parent-catalog-")
+        try {
+          val stores = scala.collection.mutable.Set.empty[String]
+          readSnapshot(
+            fs,
+            root,
+            staged.toFile,
+            Some(commit),
+            localState = false,
+            full = false,
+            collectInventory = false,
+            _ => ()
+          ) {
+            case StoreFile(store, _) if store.startsWith("mvs/") =>
+              stores += store
+              true
+            case _ => false
+          }
+          stores.toVector.sorted.flatMap { store =>
+            OpenIvmRocksDB.sealRestoredStore(staged, store, Some(commit.root.getName))
+            RocksDbMvCatalogBackend.snapshotMetadata(spark, staged.resolve(store).toString)
+          }
+        } finally deleteStagedTree(staged.toFile)
+      }
+    }
+  }
 
   private def restoreNow(spark: SparkSession, uri: String): Unit = {
     val local      = localRoot(spark)

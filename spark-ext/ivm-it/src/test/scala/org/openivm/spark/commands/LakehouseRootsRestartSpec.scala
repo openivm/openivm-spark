@@ -93,6 +93,38 @@ class LakehouseRootsRestartSpec extends IvmParitySpecBase("lakehouse-roots-resta
     }
   }
 
+  it("creates and incrementally refreshes a strict consumer across two default state homes") {
+    val landing = s"file:$warehouseDir/lhrs_landing"
+    val serving = s"file:$warehouseDir/lhrs_serving"
+    val parent  = "lhrs_landing.filtered"
+    val child   = "lhrs_serving.totals"
+    val events  = "lhrs_landing.events"
+    val query   = s"SELECT bucket, SUM(units) AS total FROM $parent WHERE units >= 2 GROUP BY bucket"
+    val oracle  = query.replace(parent, events)
+    restart(shared)
+    sql(s"CREATE DATABASE lhrs_landing LOCATION '$landing/Tables/lhrs_landing'")
+    sql(s"CREATE DATABASE lhrs_serving LOCATION '$serving/Tables/lhrs_serving'")
+    sql(
+      s"CREATE TABLE $events (bucket INT, units BIGINT) USING DELTA TBLPROPERTIES ('delta.enableChangeDataFeed'='true')"
+    )
+    sql(s"INSERT INTO $events VALUES (1, 2), (1, 3), (2, 4)")
+    sql(
+      s"CREATE MATERIALIZED VIEW $parent REFRESH POLICY INCREMENTAL STRICT AS " +
+        s"SELECT bucket, units FROM $events WITH ('skipChangeCommits'='false') WHERE units >= 2"
+    )
+    LakehouseRoots.home(spark) shouldBe Some(landing)
+    restart(shared)
+    sql(s"CREATE MATERIALIZED VIEW $child REFRESH POLICY INCREMENTAL STRICT AS $query")
+    LakehouseRoots.home(spark) shouldBe Some(serving)
+    assertMvCorrect(child, oracle)
+    restart(shared)
+    sql(s"INSERT INTO $events VALUES (1, 7), (3, 8)")
+    refreshMv(parent)
+    restart(shared)
+    refreshMv(child)
+    assertMvCorrect(child, oracle)
+  }
+
   it("keeps every location and subscription identity when the lakehouse settings are dropped") {
     sql(s"CREATE DATABASE lhrs_dbo LOCATION '$lakehouse/Tables/lhrs_dbo'")
     sql("CREATE TABLE lhrs_dbo.lhrs_src (k INT, v BIGINT) USING DELTA")

@@ -721,6 +721,9 @@ private[common] object RocksDbMvCatalogBackend extends MvCatalogBackend {
       .read(spark, path, MetadataFamilies, Some("mv-metadata"), patienceMs)(readMetadataFrom)
       .flatten
 
+  private[common] def snapshotMetadata(spark: SparkSession, path: String): Option[MvMetadata] =
+    OpenIvmRocksDBRegistry.read(spark, path, MetadataFamilies, cacheKey = None)(readMetadataFrom).flatten
+
   private def readMetadataAtPath(spark: SparkSession, path: String): Option[MvMetadata] = {
     def read(attemptsRemaining: Int): Option[MvMetadata] =
       try openExistingPerMvDbAt(spark, path).flatMap(readMetadata)

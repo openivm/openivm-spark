@@ -8,6 +8,7 @@ import org.apache.spark.sql.delta.DeltaLog
 import org.openivm.spark.common.{
   DeltaTableVersion,
   FeatureGate,
+  LakehouseRoots,
   MvCatalog,
   MvMetadata,
   StatementSnapshots,
@@ -490,6 +491,64 @@ private[spark] object StreamingDependencyWitness extends Logging {
     }
   }
 
+  private def foreignHome(spark: SparkSession, path: String): Option[String] =
+    for {
+      local <- LakehouseRoots.home(spark)
+      owner <- LakehouseRoots.lakehouseOf(path)
+      if LakehouseRoots
+        .differentOnOneLake(local, owner)
+        .getOrElse(
+          StreamingTableMetadata.normalizePath(spark, local) != StreamingTableMetadata.normalizePath(spark, owner)
+        )
+    } yield owner
+
+  private def publishedForeignSource(
+      spark: SparkSession,
+      path: String,
+      deltaId: String,
+      version: Long
+  ): StreamingDependencySource = {
+    val home    = foreignHome(spark, path).getOrElse(StreamingTableErrors.invalid(s"No owning lakehouse for '$path'"))
+    val catalog = OpenIvmStateSync.publishedMvCatalog(spark, s"$home/${LakehouseRoots.StateSyncFolder}")
+    val matches = catalog.filter(meta => StreamingTableMetadata.normalizePath(spark, meta.location) == path)
+    if (
+      catalog.exists(meta =>
+        org.openivm.spark.commands.MaterializedViewReplacement
+          .pendingPaths(meta)
+          .exists(location => StreamingTableMetadata.normalizePath(spark, location) == path)
+      )
+    )
+      StreamingTableErrors.invalid(s"Managed Delta source '$path' has an unpublished replacement in '$home'")
+    matches match {
+      case Seq(meta)
+          if meta.properties.get(MvMetadata.TargetDeltaTableIdKey).contains(deltaId) &&
+            meta.lastVersion >= version =>
+        sourceForMaterialized(spark, meta, verify = true)
+      case _ =>
+        StreamingTableErrors.invalid(
+          s"Cannot uniquely bind managed Delta source '$path' at version $version to a published generation in '$home'"
+        )
+    }
+  }
+
+  def foreignSources(spark: SparkSession, sources: Seq[StreamingDependencySource]): Seq[StreamingDependencySource] =
+    sources.filter(s => s.parentIdentity.startsWith("materialized:") && foreignHome(spark, s.parentPath).nonEmpty)
+
+  def verifyForeignCut(
+      spark: SparkSession,
+      sources: Seq[StreamingDependencySource],
+      path: String,
+      deltaId: String,
+      version: Long
+  ): Unit =
+    if (sources.nonEmpty) {
+      val normalized = StreamingTableMetadata.normalizePath(spark, path)
+      sources.filter(_.parentPath == normalized).foreach { source =>
+        if (publishedForeignSource(spark, normalized, deltaId, version) != source)
+          StreamingTableErrors.invalid(s"Managed Delta source '$normalized' no longer has its recorded owner")
+      }
+    }
+
   def analyzedSources(
       spark: SparkSession,
       paths: Set[String],
@@ -512,6 +571,8 @@ private[spark] object StreamingDependencyWitness extends Logging {
           case Seq(meta) if !streaming => Some(sourceForMaterialized(spark, meta, verify = true))
           case Seq() if streaming      => Some(sourceForStreaming(spark, normalized, snapshot.metadata.id))
           case Seq() if !hasOwnerWitness(spark, normalized, snapshot.metadata.id) => None
+          case Seq() if foreignHome(spark, normalized).nonEmpty =>
+            Some(publishedForeignSource(spark, normalized, snapshot.metadata.id, snapshot.version))
           case _ =>
             StreamingTableErrors.invalid(s"Cannot uniquely bind managed Delta source '$path' before MV creation")
         }
