@@ -83,7 +83,7 @@ class AppendStateTargetIndexSpec extends IvmParitySpecBase("append-state-target-
         s"FROM $source $options) WHERE rn=1"
     else s"SELECT k,COUNT(*) AS n,MAX(v) AS v FROM $source $options GROUP BY k"
 
-  it("cuts million-row grouped and latest target reads for 40K mixed-key appends") {
+  it("declines cold 1.2M-row seeds and keeps warm 40K appends exact") {
     Seq(false, true).foreach { ranked =>
       val kind       = if (ranked) "ranked" else "grouped"
       val source     = s"apti_large_${kind}_src"
@@ -97,27 +97,46 @@ class AppendStateTargetIndexSpec extends IvmParitySpecBase("append-state-target-
       create(mainView, definition)
       create(fastView, definition)
 
-      // Warm and publish the rebuildable index before measuring the 20K-overlap/20K-new batch.
-      sql(s"INSERT INTO $source SELECT CAST(id AS BIGINT), CAST(1300000 + id AS BIGINT) FROM range(2)").collect()
-      withGate(false) { shape(refresh(mainView)) shouldBe "kept:disabled" }
-      withGate(true) { shape(refresh(fastView)) shouldBe kind }
       sql(
         s"INSERT INTO $source SELECT CASE WHEN id < 20000 THEN CAST(id AS BIGINT) " +
           "ELSE CAST(1200000 + id - 20000 AS BIGINT) END, CAST(2000000 + id AS BIGINT) FROM range(40000)"
       ).collect()
-
-      val baseline = withGate(false) {
+      val coldBaseline = withGate(false) {
         readMetrics { shape(refresh(mainView)) shouldBe "kept:disabled" }
       }
-      val indexed = withGate(true) {
+      val coldIndexed = withGate(true) {
         readMetrics { shape(refresh(fastView)) shouldBe kind }
       }
-      withClue(s"$kind baseline=$baseline indexed=$indexed; ") {
-        baseline.rows should be > 2000000L
-        indexed.rows should be < baseline.rows * 4L / 5L
-        indexed.tasks should be < baseline.tasks
+      val viewKey = MvCommandHelper.metaName(TableIdentifier(fastView, None))
+      AppendStateTargetIndexStore.manifest(spark, viewKey) shouldBe None
+      withClue(s"$kind cold baseline=$coldBaseline indexed=$coldIndexed; ") {
+        coldIndexed.rows should be <= coldBaseline.rows
+        coldIndexed.tasks should be <= coldBaseline.tasks
       }
+
       val expected = definition.replace(options, "")
+      val location = mvDataLocation(fastView)
+      val head     = DeltaLog.forTable(spark, new Path(location)).update()
+      val schema   = spark.sql(expected).schema
+      AppendStateTargetIndex.loadOrSeed(spark, viewKey, location, head, schema, Seq("k")) shouldBe true
+      assertMvCorrect(mainView, expected)
+      assertMvCorrect(fastView, expected)
+
+      sql(
+        s"INSERT INTO $source SELECT CASE WHEN id < 20000 THEN CAST(id AS BIGINT) " +
+          "ELSE CAST(1240000 + id - 20000 AS BIGINT) END, CAST(3000000 + id AS BIGINT) FROM range(40000)"
+      ).collect()
+      val warmBaseline = withGate(false) {
+        readMetrics { shape(refresh(mainView)) shouldBe "kept:disabled" }
+      }
+      val warmIndexed = withGate(true) {
+        readMetrics { shape(refresh(fastView)) shouldBe kind }
+      }
+      withClue(s"$kind warm baseline=$warmBaseline indexed=$warmIndexed; ") {
+        warmBaseline.rows should be > 2000000L
+        warmIndexed.rows should be < warmBaseline.rows * 4L / 5L
+        warmIndexed.tasks should be < warmBaseline.tasks
+      }
       assertMvCorrect(mainView, expected)
       assertMvCorrect(fastView, expected)
     }

@@ -33,10 +33,19 @@ private[commands] object AppendStateTargetIndex {
   private val MaxSeedPageBytes          = 8L * 1024L * 1024L
   private val MaxKeys                   = 250000
   private val MaxIndexedTouchedFraction = 0.05d
+  private val MaxAutomaticSeedRows      = 250000L
   private val MaxRangeEntries           = 250000
   private val MaxRangeBytes             = 64L * 1024L * 1024L
 
   final case class Entry(key: Array[Byte], row: Array[Byte], file: String, position: Long)
+  final class LookupToken private (
+      private val view: String,
+      private val tableId: String,
+      private val headVersion: Long,
+      private val manifest: Array[Byte],
+      private val requestedKeys: Set[Vector[Byte]],
+      private[commands] val entries: Vector[Entry]
+  )
   private final case class SeedPage(
       entries: Vector[(Array[Byte], Array[Byte])],
       orderedEntries: Vector[(Array[Byte], Array[Byte])],
@@ -197,27 +206,32 @@ private[commands] object AppendStateTargetIndex {
   ): Option[(Array[Byte], Array[Byte])] =
     orderedValue(row, schema, column).map(value => (orderedBytes(value) ++ key) -> key)
 
-  private def orderedPairFromEncoded(
-      key: Array[Byte],
-      encoded: Array[Byte],
+  private def orderedPairFromEntry(
+      entry: Entry,
       schema: StructType,
       column: String
   ): Option[(Array[Byte], Array[Byte])] = {
-    val entry = decode(key, encoded)
-    val row   = new UnsafeRow(schema.length)
+    val row = new UnsafeRow(schema.length)
     row.pointTo(entry.row, entry.row.length)
-    orderedPair(key, row, schema, column)
+    orderedPair(entry.key, row, schema, column)
   }
 
-  def belowTouchLimit(head: Snapshot, touchedKeys: Long): Boolean = {
-    if (touchedKeys < 0L) return false
-    val targetRows = head.allFiles.collect().foldLeft(Option(0L)) { (total, file) =>
+  def targetLogicalRows(head: Snapshot): Option[Long] =
+    head.allFiles.collect().foldLeft(Option(0L)) { (total, file) =>
       for {
         current <- total; count <- file.numLogicalRecords if count >= 0L && Long.MaxValue - current >= count
       } yield current + count
     }
-    targetRows.exists(target => target > 0L && touchedKeys.toDouble / target.toDouble < MaxIndexedTouchedFraction)
-  }
+
+  def belowTouchLimit(head: Snapshot, touchedKeys: Long): Boolean =
+    targetLogicalRows(head).exists(belowTouchLimit(_, touchedKeys))
+
+  def belowTouchLimit(targetRows: Long, touchedKeys: Long): Boolean =
+    touchedKeys >= 0L && targetRows > 0L &&
+      touchedKeys.toDouble / targetRows.toDouble < MaxIndexedTouchedFraction
+
+  def allowAutomaticSeed(targetRows: Long): Boolean =
+    targetRows >= 0L && targetRows <= MaxAutomaticSeedRows
 
   private final class RowEncoder(schema: StructType) {
     private val projection = UnsafeProjection.create(schema)
@@ -328,6 +342,18 @@ private[commands] object AppendStateTargetIndex {
     true
   }
 
+  def currentManifestMatches(
+      spark: SparkSession,
+      view: String,
+      head: Snapshot,
+      schema: StructType,
+      keys: Seq[String]
+  ): Boolean =
+    effectiveOrderedColumn(spark, view, head, schema, keys, None).exists { effective =>
+      val expected = manifest(head, schema, keys, effective)
+      AppendStateTargetIndexStore.manifest(spark, view).exists(Arrays.equals(_, expected))
+    }
+
   def loadOrSeed(
       spark: SparkSession,
       view: String,
@@ -335,12 +361,14 @@ private[commands] object AppendStateTargetIndex {
       head: Snapshot,
       schema: StructType,
       keys: Seq[String],
-      orderedColumn: Option[String] = None
+      orderedColumn: Option[String] = None,
+      allowSeed: Boolean = true
   ): Boolean = {
     val effective = effectiveOrderedColumn(spark, view, head, schema, keys, orderedColumn).getOrElse(return false)
     indices(schema, keys).exists { keyIndices =>
       val expected = manifest(head, schema, keys, effective)
       if (AppendStateTargetIndexStore.manifest(spark, view).exists(Arrays.equals(_, expected))) true
+      else if (!allowSeed) false
       else {
         AppendStateTargetIndexStore.clear(spark, view)
         seed(spark, view, location, head, schema, keys, keyIndices, effective)
@@ -420,6 +448,35 @@ private[commands] object AppendStateTargetIndex {
     AppendStateTargetIndexStore.fileCounts(spark, view)
 
   /** Existing target rows for these keys, fenced by the supplied Delta head and complete index manifest. */
+  def lookupTokenAt(
+      spark: SparkSession,
+      view: String,
+      location: String,
+      head: Snapshot,
+      schema: StructType,
+      keys: Seq[String],
+      requestedKeys: Seq[Array[Byte]],
+      orderedColumn: Option[String] = None
+  ): Option[LookupToken] = {
+    val current = DeltaLog.forTable(spark, new Path(location)).update()
+    if (current.version != head.version || current.metadata.id != head.metadata.id) return None
+    val effective = effectiveOrderedColumn(spark, view, head, schema, keys, orderedColumn).getOrElse(return None)
+    val expected  = manifest(head, schema, keys, effective)
+    if (!AppendStateTargetIndexStore.manifest(spark, view).exists(Arrays.equals(_, expected))) return None
+    val values  = AppendStateTargetIndexStore.lookup(spark, view, requestedKeys)
+    val entries = requestedKeys.zip(values).collect { case (key, Some(value)) => decode(key, value) }.toVector
+    Some(
+      new LookupToken(
+        view,
+        head.metadata.id,
+        head.version,
+        expected.clone(),
+        requestedKeys.iterator.map(_.toVector).toSet,
+        entries
+      )
+    )
+  }
+
   def lookupAt(
       spark: SparkSession,
       view: String,
@@ -429,15 +486,8 @@ private[commands] object AppendStateTargetIndex {
       keys: Seq[String],
       changed: Seq[Array[Byte]],
       orderedColumn: Option[String] = None
-  ): Option[Vector[Entry]] = {
-    val current = DeltaLog.forTable(spark, new Path(location)).update()
-    if (current.version != head.version || current.metadata.id != head.metadata.id) return None
-    val effective = effectiveOrderedColumn(spark, view, head, schema, keys, orderedColumn).getOrElse(return None)
-    val expected  = manifest(head, schema, keys, effective)
-    if (!AppendStateTargetIndexStore.manifest(spark, view).exists(Arrays.equals(_, expected))) return None
-    val values = AppendStateTargetIndexStore.lookup(spark, view, changed)
-    Some(changed.zip(values).collect { case (key, Some(value)) => decode(key, value) }.toVector)
-  }
+  ): Option[Vector[Entry]] =
+    lookupTokenAt(spark, view, location, head, schema, keys, changed, orderedColumn).map(_.entries)
 
   def lookup(spark: SparkSession, view: String, keys: Seq[Array[Byte]]): Vector[Entry] =
     keys
@@ -477,6 +527,7 @@ private[commands] object AppendStateTargetIndex {
       schema: StructType,
       keys: Seq[String],
       changed: Seq[Array[Byte]],
+      lookupToken: LookupToken,
       files: Seq[org.apache.spark.sql.delta.actions.AddFile],
       orderedColumn: Option[String] = None
   ): Boolean = {
@@ -484,10 +535,14 @@ private[commands] object AppendStateTargetIndex {
     val fresh = log.update()
     if (fresh.version != newHead.version || fresh.metadata.id != newHead.metadata.id) return false
     val effective = effectiveOrderedColumn(spark, view, head, schema, keys, orderedColumn).getOrElse(return false)
+    val expected  = manifest(head, schema, keys, effective)
     if (
-      !AppendStateTargetIndexStore
-        .manifest(spark, view)
-        .exists(Arrays.equals(_, manifest(head, schema, keys, effective)))
+      lookupToken.view != view ||
+      lookupToken.tableId != head.metadata.id ||
+      lookupToken.headVersion != head.version ||
+      !Arrays.equals(lookupToken.manifest, expected) ||
+      !changed.forall(key => lookupToken.requestedKeys.contains(key.toVector)) ||
+      !AppendStateTargetIndexStore.manifest(spark, view).exists(Arrays.equals(_, expected))
     )
       return false
     val orderedPutsBuilder = Vector.newBuilder[(Array[Byte], Array[Byte])]
@@ -555,10 +610,12 @@ private[commands] object AppendStateTargetIndex {
       file -> (entries.map(_.position).max + 1L)
     }
     if (!addedPaths.subsetOf(newCounts.keySet)) return false
+    val changedSet = changed.iterator.map(_.toVector).toSet
     val orderedDeletes = effective.toVector.flatMap { column =>
-      changed.zip(AppendStateTargetIndexStore.lookup(spark, view, changed)).flatMap { case (key, value) =>
-        value.flatMap(encoded => orderedPairFromEncoded(key, encoded, schema, column).map(_._1))
-      }
+      lookupToken.entries.iterator
+        .filter(entry => changedSet.contains(entry.key.toVector))
+        .flatMap(entry => orderedPairFromEntry(entry, schema, column).map(_._1))
+        .toVector
     }
     AppendStateTargetIndexStore.update(
       spark,

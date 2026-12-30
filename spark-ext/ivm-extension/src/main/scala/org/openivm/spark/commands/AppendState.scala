@@ -585,17 +585,32 @@ private[commands] object AppendState extends Logging {
     )
       return false
     if (!LocatedReplace.canLocate(spark, head, 0L, allowDistributed = true, schema.fieldNames.toSeq)) return false
+    val view       = MvCommandHelper.metaName(input.meta.name)
+    val targetRows = AppendStateTargetIndex.targetLogicalRows(head).getOrElse(return false)
+    val allowSeed  = AppendStateTargetIndex.allowAutomaticSeed(targetRows)
+    if (!allowSeed && !AppendStateTargetIndex.currentManifestMatches(spark, view, head, schema, shape.keys))
+      return false
     val touched = AppendStateTargetIndex.changedKeys(rows, shape.keys).getOrElse(return false)
     if (touched.isEmpty) return true
-    if (!AppendStateTargetIndex.belowTouchLimit(head, touched.size.toLong)) return false
-    val view  = MvCommandHelper.metaName(input.meta.name)
-    val ready = AppendStateTargetIndex.loadOrSeed(spark, view, input.meta.location, head, schema, shape.keys)
+    if (!AppendStateTargetIndex.belowTouchLimit(targetRows, touched.size.toLong)) return false
+    val ready = AppendStateTargetIndex.loadOrSeed(
+      spark,
+      view,
+      input.meta.location,
+      head,
+      schema,
+      shape.keys,
+      allowSeed = allowSeed
+    )
     if (!ready) return false
 
     val source   = s"openivm_append_source_${UUID.randomUUID().toString.replace("-", "_")}"
     val target   = s"openivm_append_index_${UUID.randomUUID().toString.replace("-", "_")}"
     val keysView = s"openivm_append_keys_${UUID.randomUUID().toString.replace("-", "_")}"
-    val stored   = AppendStateTargetIndex.frame(spark, schema, AppendStateTargetIndex.lookup(spark, view, touched))
+    val lookupToken = AppendStateTargetIndex
+      .lookupTokenAt(spark, view, input.meta.location, head, schema, shape.keys, touched)
+      .getOrElse(return false)
+    val stored = AppendStateTargetIndex.frame(spark, schema, lookupToken.entries)
     rows.createOrReplaceTempView(source)
     stored.createOrReplaceTempView(target)
     try {
@@ -673,6 +688,7 @@ private[commands] object AppendState extends Logging {
               schema,
               shape.keys,
               changed,
+              lookupToken,
               files
             )
             if (!indexed && (next.version != head.version || files.nonEmpty))
