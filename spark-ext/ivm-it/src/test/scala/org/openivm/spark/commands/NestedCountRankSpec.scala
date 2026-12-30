@@ -1,7 +1,8 @@
 package org.openivm.spark.commands
 
 import org.apache.spark.sql.DataFrame
-import org.apache.spark.sql.catalyst.plans.logical.Window
+import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Join, Window}
+import org.apache.spark.sql.execution.columnar.InMemoryRelation
 import org.openivm.spark.common.{FeatureGate, RefreshProfileCatalog}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
@@ -88,6 +89,44 @@ class NestedCountRankSpec extends IvmParitySpecBase("nested-count-rank") with Cd
         |      COUNT(*) OVER (PARTITION BY id, region) AS b FROM ncr_kept) s) r WHERE rn = 1""".stripMargin,
       rewritten = false
     )
+  }
+
+  it("keeps the windows where a count partitions another count") {
+    fill("ncr_counted", 500)
+    same(
+      """SELECT id, name FROM (
+        |  SELECT *, ROW_NUMBER() OVER (PARTITION BY id ORDER BY a DESC, b DESC, name ASC) AS rn FROM (
+        |    SELECT *, COUNT(*) OVER (PARTITION BY id, name, a) AS b FROM (
+        |      SELECT id, name, COUNT(*) OVER (PARTITION BY id, name) AS a FROM ncr_counted) s) t) r
+        |WHERE rn = 1""".stripMargin,
+      rewritten = false
+    )
+  }
+
+  it("aggregates only the changed partitions, without broadcasting them") {
+    fill("ncr_changed", 500)
+    // A fixed member and a second rank lie between the changed keys and the counts, as in a dimension.
+    val query =
+      s"""SELECT id, name FROM (
+         |  SELECT id, name, ROW_NUMBER() OVER (PARTITION BY id ORDER BY priority) AS rn FROM (
+         |    SELECT id, name, 1 AS priority FROM (${winners("ncr_changed")}) w
+         |    UNION ALL SELECT -7 AS id, 'fixed' AS name, 2 AS priority) u) r WHERE rn = 1""".stripMargin
+    sql("CREATE TABLE ncr_keys (id INT) USING DELTA")
+    sql("INSERT INTO ncr_keys VALUES (-1), (NULL), (-7), (3)")
+    val keys     = spark.table("ncr_keys").distinct()
+    val expected = UnionRepairKeys.restrict(sql(query), keys)
+    keys.persist()
+    try {
+      val actual  = NestedCountRank(UnionRepairKeys.restrict(sql(query), keys)).get
+      val plan    = actual.queryExecution.optimizedPlan
+      val counted = plan.collect { case a: Aggregate => a }
+      counted should not be empty
+      counted.foreach(a => withClue(plan)(a.exists(_.isInstanceOf[Join]) shouldBe true))
+      withClue("reads the cached keys: ")(plan.exists(_.isInstanceOf[InMemoryRelation]) shouldBe true)
+      actual.count() should be > 0L
+      actual.exceptAll(expected).count() shouldBe 0L
+      expected.exceptAll(actual).count() shouldBe 0L
+    } finally keys.unpersist()
   }
 
   it("maintains a numbered view of the winners") {

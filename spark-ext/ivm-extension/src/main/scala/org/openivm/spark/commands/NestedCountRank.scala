@@ -5,6 +5,7 @@ import scala.annotation.tailrec
 import org.apache.spark.sql.DataFrame
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, Complete, Count, Min, Sum}
+import org.apache.spark.sql.catalyst.plans.LeftSemi
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
 import org.apache.spark.sql.types._
@@ -17,12 +18,13 @@ import org.apache.spark.sql.types._
   * those without collecting a group.
   */
 private[commands] object NestedCountRank {
+  private val Prefix = "openivm_rank_"
 
   def apply(input: DataFrame): Option[DataFrame] = {
     val analyzed = input.queryExecution.analyzed
     if (analyzed.isStreaming) return None
     var found = false
-    val updated = analyzed.transformUp { case p @ Project(fields, FirstRow(f)) =>
+    val updated = restricted(analyzed).transformUp { case p @ Project(fields, FirstRow(f)) =>
       val used = AttributeSet(fields.flatMap(_.references))
       rewrite(f, f.output.filter(used.contains)).fold[LogicalPlan](p) { plan =>
         found = true
@@ -30,12 +32,49 @@ private[commands] object NestedCountRank {
         p.copy(child = plan)
       }
     }
-    if (!found) None
+    // The aggregates would read every partition, where the windows read the changed ones.
+    val unrestricted = updated.exists {
+      case Join(left, _, LeftSemi, _, _) => left.exists(_.output.exists(_.name.startsWith(Prefix)))
+      case _                             => false
+    }
+    if (!found || unrestricted) None
     else {
       val result                   = StreamingDatasetAccess.ofRows(input.sparkSession, updated)
       def fields(frame: DataFrame) = frame.schema.map(f => f.name -> f.dataType)
       if (fields(result) == fields(input)) Some(result) else None
     }
+  }
+
+  /** Moves a semijoin with the changed keys to the rows below the windows. Spark does not move one below a filter on a
+    * rank, and moves it below an aggregate only if it can broadcast the keys.
+    */
+  private def restricted(plan: LogicalPlan): LogicalPlan = plan match {
+    case Join(left, keys, LeftSemi, Some(condition), hint) if condition.deterministic =>
+      def push(node: LogicalPlan, condition: Expression): LogicalPlan = {
+        val used = condition.references.filter(node.outputSet.contains)
+        def onto(from: Seq[Attribute], to: Seq[Expression], child: LogicalPlan): Option[LogicalPlan] = {
+          val below = AttributeMap(from.zip(to).collect { case (a, b: Attribute) => a -> b })
+          if (used.forall(below.contains))
+            Some(push(child, condition.transform { case a: Attribute => below.getOrElse(a, a) }))
+          else None
+        }
+        val moved = node match {
+          case a: SubqueryAlias                       => Some(a.copy(child = push(a.child, condition)))
+          case f: Filter if f.condition.deterministic => Some(f.copy(child = push(f.child, condition)))
+          case p: Project if p.projectList.forall(_.deterministic) =>
+            val values = p.projectList.map { case a: Alias => a.child; case other => other }
+            onto(p.output, values, p.child).map(child => p.copy(child = child))
+          case w: Window if used.subsetOf(AttributeSet(w.partitionSpec.filter(_.isInstanceOf[Attribute]))) =>
+            Some(w.copy(child = push(w.child, condition)))
+          case u: Union if !u.byName && !u.allowMissingCol =>
+            val children = u.children.map(c => onto(u.output, c.output, c))
+            if (children.forall(_.isDefined)) Some(u.copy(children = children.flatten)) else None
+          case _ => None
+        }
+        moved.getOrElse(Join(node, keys, LeftSemi, Some(condition), hint))
+      }
+      push(left, condition)
+    case other => other
   }
 
   private object FirstRow {
@@ -116,7 +155,7 @@ private[commands] object NestedCountRank {
     value.map(v => if (e.nullable && o.nullOrdering == NullsLast) Seq(IsNull(e), v) else Seq(v))
   }
 
-  private def named(e: Expression, name: String): Alias = Alias(e, s"openivm_rank_$name")()
+  private def named(e: Expression, name: String): Alias = Alias(e, s"$Prefix$name")()
 
   private def rewrite(f: Filter, read: Seq[Attribute]): Option[LogicalPlan] = {
     val rank = WindowRankOne.oneRankAttribute(f.condition).get
@@ -155,6 +194,8 @@ private[commands] object NestedCountRank {
     if (!steps.zip(steps.tail).forall { case (fine, coarse) => AttributeSet(coarse).subsetOf(AttributeSet(fine)) })
       return None
     val finest = steps.head
+    // A count can itself be a key of another count.
+    if (!AttributeSet(finest).subsetOf(base.outputSet)) return None
     val totals = AttributeSet(counts.map(_._1))
     val known  = AttributeSet(finest) ++ totals
     if (

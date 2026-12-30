@@ -744,11 +744,7 @@ private[commands] object CalendarKeyed extends PredicateHelper {
             val moved = groupDelta(sources, sourceOf).exists {
               _.write(input, signed.map(_._2).reduce(_ unionByName _), sourceOf, bind)(o.write(input, _, _))
             }
-            if (!moved) {
-              val counted = NestedCountRank(rows)
-              if (counted.isDefined) RefreshProfile.timeActiveStep("ordinal_nested_counts")(())
-              o.write(input, keys, counted.getOrElse(rows))
-            }
+            if (!moved) o.write(input, keys, rows)
           }
       )
     }
