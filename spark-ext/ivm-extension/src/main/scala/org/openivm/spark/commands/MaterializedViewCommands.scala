@@ -12220,6 +12220,14 @@ case class RefreshMaterializedViewCommand(
         Seq.empty
       }
 
+      def writeBoundedLookup(rows: DataFrame, current: MvMetadata, filter: String, step: String): Boolean =
+        CompactCdfWrite.tryLookupSlice(
+          rows,
+          current,
+          filter,
+          files => profile.appendStep(step, s"files=$files", 0L)
+        )
+
       def overwriteKeySlice(
           current: DataFrame,
           filter: String,
@@ -13351,12 +13359,7 @@ case class RefreshMaterializedViewCommand(
                 } else {
                   val rows = slice.selected(filter)
                   val written = clockedProgram.exists(p => CalendarKeyed.dateLookups(p.plan)) &&
-                    CompactCdfWrite.tryLookupSlice(
-                      rows,
-                      current,
-                      filter,
-                      files => profile.appendStep("clocked_lookup_replacement", s"files=$files", 0L)
-                    )
+                    writeBoundedLookup(rows, current, filter, "clocked_lookup_replacement")
                   if (!written) overwriteKeySlice(rows, filter)
                 }
               }
@@ -14427,7 +14430,8 @@ case class RefreshMaterializedViewCommand(
             if (subset.nonEmpty) {
               val (current, filter) = subset.get
               return applyBoundedCdf(cdfChangeBatches, "left_join_group_replace") {
-                overwriteKeySlice(current, filter)
+                if (filter != "false" && !writeBoundedLookup(current, meta, filter, "left_join_file_replacement"))
+                  overwriteKeySlice(current, filter)
               }
             }
             // The MERGE below compares all stored and replacement rows of a key.
