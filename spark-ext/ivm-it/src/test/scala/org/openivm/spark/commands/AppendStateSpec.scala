@@ -82,8 +82,8 @@ class AppendStateSpec extends IvmParitySpecBase("append-state") with CdfMode {
     val kind = if (ranked) "ranked" else "grouped"
     it(s"bounds $kind target reads by touched partitions, independently of retained history") {
       val reads = Seq(4, 16).map { partitions =>
-        val src  = s"apst_${kind}_${partitions}_src"
-        val view = s"apst_${kind}_${partitions}_mv"
+        val src     = s"apst_${kind}_${partitions}_src"
+        val view    = s"apst_${kind}_${partitions}_mv"
         val history = s"SELECT CAST(id DIV 256 AS INT) AS p, id AS k, id AS v FROM range(${partitions * 256})"
         sql(s"CREATE TABLE $src USING DELTA AS $history")
         val body = if (ranked)
@@ -97,7 +97,7 @@ class AppendStateSpec extends IvmParitySpecBase("append-state") with CdfMode {
         val added = "SELECT * FROM VALUES (0,3L,10000L),(0,9001L,12L),(NULL,2L,22L) AS a(p,k,v)"
         sql(s"INSERT INTO $src $added")
         val measured = rowsRead { appendState(refresh(view)) shouldBe kind }
-        val ledger = s"($history UNION ALL $added) accepted"
+        val ledger   = s"($history UNION ALL $added) accepted"
         assertMvCorrect(view, body.replace(s"$src $options", ledger))
         measured
       }

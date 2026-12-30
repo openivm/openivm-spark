@@ -135,7 +135,7 @@ private[commands] object AppendState extends Logging {
   /** The update of a refresh whose every input is append-only, from the view's query as written, or None to keep
     * `plan`'s.
     */
-  def changes(plan: Plan, definition: LogicalPlan, input: Inputs): Option[Update] = {
+  def changes(plan: Plan, definition: LogicalPlan, input: Inputs, partitions: Seq[String]): Option[Update] = {
     val sources = input.meta.sourceTables
     // Clock windows keep their own state of skipping inputs, and other plans read no input whole.
     val keyed =
@@ -164,7 +164,7 @@ private[commands] object AppendState extends Logging {
       _ <- check(!clocked || (shape.isInstanceOf[Ranked] && CalendarRanking.winnersSurvive(plan, input)), "clock")
       // A retained copy already supports keyed repair; a cold summary would aggregate its entire history instead.
       _     <- check(!shape.isInstanceOf[Summarized] || !input.policies.values.exists(_.retainedCopy), "retained_copy")
-      write <- prepared(input, shape, sourceOf)
+      write <- prepared(input, shape, sourceOf, partitions)
     } yield (shape, write, !clocked && shape.isInstanceOf[Kept])
     chosen match {
       case Left(reason) =>
@@ -201,12 +201,13 @@ private[commands] object AppendState extends Logging {
   private def prepared(
       input: Inputs,
       shape: Shape,
-      sourceOf: LogicalPlan => Option[String]
+      sourceOf: LogicalPlan => Option[String],
+      partitions: Seq[String]
   ): Either[String, () => Unit] = shape match {
     case kept: Kept =>
       appended(input, kept.input, sourceOf).map { delta =>
         val rows = kept.root.transformDown { case node if node eq kept.input => delta }
-        () => merge(input, kept, StreamingDatasetAccess.ofRows(input.spark, rows))
+        () => merge(input, kept, StreamingDatasetAccess.ofRows(input.spark, rows), partitions)
       }
     case s: Summarized =>
       val key = s.keys.head
@@ -574,7 +575,7 @@ private[commands] object AppendState extends Logging {
   /** One MERGE of the appended rows' result, `rows`, into the view: a new key is inserted, and a stored key keeps its
     * row unless the appended rows change it.
     */
-  private def merge(input: Inputs, shape: Kept, rows: DataFrame): Unit = {
+  private def merge(input: Inputs, shape: Kept, rows: DataFrame, partitions: Seq[String]): Unit = {
     val spark   = input.spark
     val source  = s"openivm_append_${UUID.randomUUID().toString.replace("-", "_")}"
     val columns = rows.schema.fieldNames.toSeq
@@ -594,16 +595,34 @@ private[commands] object AppendState extends Logging {
               s"THEN UPDATE SET ${values.map { case (c, v) => s"${quote(c)} = $v" }.mkString(", ")}"
           )
     }
-    val sql =
-      s"MERGE INTO ${input.target} AS t USING ${quote(source)} AS s ON $on " + matched.fold("")(_ + " ") +
-        s"WHEN NOT MATCHED THEN INSERT (${columns.map(quote).mkString(", ")}) " +
-        s"VALUES (${columns.map(column("s", _)).mkString(", ")})"
     // With deletion vectors Delta tests the null-safe ON condition again on null-padded rows, where an unmatched
     // all-NULL key would match, as in WindowActiveKeys.replaceKeys. Only a result that holds such a key writes
     // copy-on-write, which rewrites every file holding a key the MERGE matches, so the result is kept to look.
     val nullable = shape.keys.forall(k => rows.schema(k).nullable)
-    val kept     = if (nullable) rows.persist(StorageLevel.MEMORY_AND_DISK) else rows
+    val layout = shape.keys
+      .filter(k =>
+        partitions.contains(k) && (rows.schema(k).dataType match {
+          case ByteType | ShortType | IntegerType | LongType => true
+          case _                                             => false
+        })
+      )
+      .take(1)
+    val cache = nullable || layout.nonEmpty
+    val kept  = if (cache) rows.persist(StorageLevel.MEMORY_AND_DISK) else rows
     try {
+      // A static target-only predicate lets Delta prune before matching. Use only partition columns that
+      // participate in the null-safe key; a payload partition can differ between the old and new winner.
+      val scope =
+        if (layout.isEmpty) None
+        else {
+          val keys = kept.select(layout.map(k => col(quote(k))): _*).distinct()
+          WindowActiveKeys.literalPredicate(keys, layout, maxRows = 64, maxBytes = 8192, qualifier = "t.")
+        }
+      val sql =
+        s"MERGE INTO ${input.target} AS t USING ${quote(source)} AS s ON $on " +
+          scope.fold("")(p => s"AND ($p) ") + matched.fold("")(_ + " ") +
+          s"WHEN NOT MATCHED THEN INSERT (${columns.map(quote).mkString(", ")}) " +
+          s"VALUES (${columns.map(column("s", _)).mkString(", ")})"
       val overrides =
         if (nullable && !kept.where(shape.keys.map(k => col(quote(k)).isNull).reduce(_ && _)).isEmpty)
           Map("spark.databricks.delta.merge.deletionVectors.persistent" -> "false")
@@ -611,7 +630,7 @@ private[commands] object AppendState extends Logging {
       kept.createOrReplaceTempView(source)
       try MvCommandHelper.withSessionConf(spark, overrides)(spark.sql(sql).collect())
       finally spark.catalog.dropTempView(source)
-    } finally if (nullable) kept.unpersist()
+    } finally if (cache) kept.unpersist()
     ()
   }
 }
