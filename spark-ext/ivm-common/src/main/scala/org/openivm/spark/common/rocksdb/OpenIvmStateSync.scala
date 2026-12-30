@@ -7,6 +7,7 @@ import org.apache.spark.sql.openivm.SparkSessionAccess
 import org.openivm.spark.common.{
   FeatureGate,
   MvMetadata,
+  RefreshProfileCatalog,
   OpenIvmStatePaths,
   StatementSnapshots,
   RefreshSqlLogAsyncFlusher,
@@ -2480,7 +2481,7 @@ object OpenIvmStateSync {
     }
 
     val committed = latestCommit(fs, remoteRoot)
-    val files     = if (Files.notExists(local.toPath)) Seq.empty else listLocalFiles(local)
+    val files     = if (Files.notExists(local.toPath)) Seq.empty else listLocalFiles(local, skipLocalPhases = true)
     // A commit directory with no commit, no legacy files and no local state is what a driver lost
     // during the first publication leaves. Adopt that generation only if its archive was fully
     // uploaded and recorded; a partial upload was never published and is ignored, as beside a commit.
@@ -3706,7 +3707,7 @@ object OpenIvmStateSync {
   }
 
   private[rocksdb] def backupFiles(local: File): Seq[File] =
-    listLocalFiles(local)
+    listLocalFiles(local, skipLocalPhases = true)
       .filterNot(file => isTransientRocksDbFile(file.getName))
       .sortBy(_.getAbsolutePath)
 
@@ -4041,15 +4042,16 @@ object OpenIvmStateSync {
     if (c.startsWith(r + "/")) c.substring(r.length + 1) else child.getName
   }
 
-  private def listLocalFiles(dir: File): Seq[File] = {
-    val out = scala.collection.mutable.ArrayBuffer.empty[File]
+  private def listLocalFiles(dir: File, skipLocalPhases: Boolean = false): Seq[File] = {
+    val phases = new File(dir, RefreshProfileCatalog.LocalPhases)
+    val out    = scala.collection.mutable.ArrayBuffer.empty[File]
     def walk(f: File): Unit =
       if (Files.isSymbolicLink(f.toPath))
         throw new java.io.IOException("openivm state-sync: symbolic state path")
       else if (f.isDirectory) {
         val children = f.listFiles()
         if (children == null) throw new java.io.IOException("openivm state-sync: cannot enumerate state directory")
-        children.foreach(walk)
+        children.foreach(child => if (!skipLocalPhases || child != phases) walk(child))
       } else out += f
     walk(dir)
     out.toSeq

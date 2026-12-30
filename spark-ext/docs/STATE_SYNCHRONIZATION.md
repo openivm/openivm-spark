@@ -660,6 +660,13 @@ finds a missing object and the full repair fails, that evidence stays pending
 for the next command or the application-end drain. Evidence written after
 capture also stays pending, even when the publication succeeds.
 
+Buffered phase timings are local to the state directory (`_openivm/refresh_profile/local_phases`).
+V2, V3 and guarded SQL publications do not capture them. A cold restore keeps the
+`refresh_evidence` receipts needed by `VERIFY`, including `AT REFRESH`, but not
+new timing rows from the previous driver. Export phase history before recycling
+the local state directory if it must survive. Earlier mixed-format stores stay
+readable; their old phase rows age out under the configured retention.
+
 Set `spark.openivm.profile.refresh` in the issuing session to override its startup default for subsequent commands.
 With `spark.openivm.profile.refresh=true`, `SHOW OPENIVM REFRESH PROFILE` records
 monotonic intervals for adoption (`unpublished_refresh_adoption`), state-lag

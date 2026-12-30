@@ -418,7 +418,11 @@ private[openivm] object OpenIvmStateBarrier {
   }
 
   // Stores whose rows are read only to report on past commands, never to maintain or recover a view.
-  private val DiagnosticStores = Set("refresh_profile/rocksdb", "refresh_sql_log/rocksdb")
+  private val DiagnosticStores = Set(
+    "refresh_profile/rocksdb",
+    "refresh_sql_log/rocksdb",
+    org.openivm.spark.common.RefreshProfileCatalog.LocalPhases
+  )
 
   private def diagnosticStore(state: RootState, dbPath: String): Boolean = {
     val path = Paths.get(dbPath).toAbsolutePath.normalize()
