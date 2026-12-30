@@ -383,6 +383,46 @@ private[commands] object ReservedCreate {
       new Path(root, s"_pairs/$key")
     }
 
+  private def retirementDiscoveryPath(spark: SparkSession, parentPath: String): Path = {
+    val key = RewriteLineage.sha256Utf8(StreamingTableMetadata.normalizePath(spark, parentPath))
+    new Path(LakehouseRoots.workRoot(spark), s"_ivm/create-reservations/retiring/$key")
+  }
+
+  def retainRetirementDiscovery(spark: SparkSession, pair: Pair, database: Option[String]): Unit =
+    if (managedStagingRoot(spark, database, pair.parent.path).isEmpty)
+      RefreshMutex.withLock("hidden-pair:" + pair.parent.path) {
+        require(
+          recoverPair(spark, pair.token, pair.binding, pair.parent.path, pair.child.path) == pair &&
+            loadUnmanagedDiscovery(spark, pair.parent.path).forall(_ == pair),
+          "Unmanaged CREATE discovery belongs to another generation"
+        )
+        val path  = retirementDiscoveryPath(spark, pair.parent.path)
+        val fs    = path.getFileSystem(spark.sessionState.newHadoopConf())
+        val bytes = pairBytes(spark, pair)
+        if (!fs.exists(path)) StreamingTableMetadata.writeNewAtomically(fs, path, bytes)
+        require(
+          loadDiscoveryAt(spark, pair.parent.path, path).contains(pair),
+          "Unmanaged retirement discovery changed generation"
+        )
+      }
+
+  def releaseRetirementDiscovery(spark: SparkSession, pair: Pair, database: Option[String]): Unit = {
+    releaseManagedDiscovery(spark, pair, database)
+    if (managedStagingRoot(spark, database, pair.parent.path).isEmpty)
+      RefreshMutex.withLock("hidden-pair:" + pair.parent.path) {
+        val path = retirementDiscoveryPath(spark, pair.parent.path)
+        val fs   = path.getFileSystem(spark.sessionState.newHadoopConf())
+        if (fs.exists(path)) {
+          require(
+            loadDiscoveryAt(spark, pair.parent.path, path).contains(pair),
+            "Unmanaged retirement discovery changed generation"
+          )
+          if (!fs.delete(path, false))
+            throw new java.io.IOException(s"Cannot retire unmanaged CREATE discovery at $path")
+        }
+      }
+  }
+
   /** The lifecycle caller must prove retirement and hold the owner fence before releasing the name. */
   def releaseManagedDiscovery(spark: SparkSession, pair: Pair, database: Option[String]): Unit =
     RefreshMutex.withLock("hidden-pair:" + pair.parent.path) {
@@ -436,26 +476,33 @@ private[commands] object ReservedCreate {
       parentPath: String,
       childPath: String,
       managedRoot: Option[Path] = None
-  ): Option[Pair] = {
-    val path = discoveryPath(spark, parentPath, managedRoot)
-    val fs   = path.getFileSystem(spark.sessionState.newHadoopConf())
-    if (!fs.exists(path)) None
-    else {
-      val pair = readPair(spark, path, binding, parentPath, childPath)
-      require(matches(spark, pairPath(spark, pair.token), pairBytes(spark, pair)), "Missing CREATE pair reservation")
-      Some(pair)
-    }
-  }
+  ): Option[Pair] =
+    managedRoot
+      .fold(loadUnmanagedDiscovery(spark, parentPath))(root => loadManagedDiscovery(spark, parentPath, root))
+      .map { pair =>
+        require(
+          pair.binding == binding &&
+            pair.child.path == StreamingTableMetadata.normalizePath(spark, childPath),
+          "CREATE pair declaration or owner changed"
+        )
+        pair
+      }
 
   def loadManagedDiscovery(spark: SparkSession, parentPath: String, root: Path): Option[Pair] =
     loadDiscovery(spark, parentPath, Some(root))
 
-  def loadUnmanagedDiscovery(spark: SparkSession, parentPath: String): Option[Pair] =
-    loadDiscovery(spark, parentPath, None)
+  def loadUnmanagedDiscovery(spark: SparkSession, parentPath: String): Option[Pair] = {
+    val local    = loadDiscovery(spark, parentPath, None)
+    val retained = loadDiscoveryAt(spark, parentPath, retirementDiscoveryPath(spark, parentPath))
+    require(local.isEmpty || retained.isEmpty || local == retained, "Unmanaged CREATE discovery changed generation")
+    local.orElse(retained)
+  }
 
-  private def loadDiscovery(spark: SparkSession, parentPath: String, managedRoot: Option[Path]): Option[Pair] = {
-    val path = discoveryPath(spark, parentPath, managedRoot)
-    val fs   = path.getFileSystem(spark.sessionState.newHadoopConf())
+  private def loadDiscovery(spark: SparkSession, parentPath: String, managedRoot: Option[Path]): Option[Pair] =
+    loadDiscoveryAt(spark, parentPath, discoveryPath(spark, parentPath, managedRoot))
+
+  private def loadDiscoveryAt(spark: SparkSession, parentPath: String, path: Path): Option[Pair] = {
+    val fs = path.getFileSystem(spark.sessionState.newHadoopConf())
     if (!fs.exists(path)) None
     else {
       val pair = readPairFile(spark, path)

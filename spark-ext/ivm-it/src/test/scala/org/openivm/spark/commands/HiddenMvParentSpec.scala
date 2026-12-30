@@ -49,6 +49,8 @@ class HiddenMvParentSpec extends IvmParitySpecBase("hidden-mv-parent") with CdfM
         )
       )
       val target = HiddenMvTarget.Target(parent, child, pair, inputOperation = Some(operation))
+      FabricLakehouseCatalog.reportDeltaPathsAsTables(spark)
+      assert(MvCatalog.relationExists(spark, s"`delta`.`${pair.child.path}`"))
       HiddenMvTarget.withOwner(spark, target, micros) {
         val consumed = HiddenMvTarget(spark, target) {
           CreateMaterializedViewCommand(
@@ -61,6 +63,7 @@ class HiddenMvParentSpec extends IvmParitySpecBase("hidden-mv-parent") with CdfM
             refreshPolicy = RefreshPolicy.IncrementalStrict,
             inputDefaults = false
           ).run(spark)
+          assert(MvCatalog.lookupStored(spark, child).get.usesBackingDataTable)
           HiddenMvTarget.consumption(spark, child, micros)
         }
         sql(s"INSERT INTO $source VALUES (1, 7), (3, 99)")
@@ -105,6 +108,7 @@ class HiddenMvParentSpec extends IvmParitySpecBase("hidden-mv-parent") with CdfM
         intercept[IllegalArgumentException](RefreshMaterializedViewCommand(child).run(spark))
         intercept[IllegalArgumentException](RefreshMaterializedViewCommand(parent).run(spark))
         intercept[IllegalArgumentException](DropMaterializedViewCommand(parent, ifExists = false).run(spark))
+        HiddenMvRetirement.requireLive(spark, pair)
         val before = MvCatalog.lookupStored(spark, parent)
         publish()
         assert(MvCatalog.lookupStored(spark, parent) == before)
@@ -125,6 +129,31 @@ class HiddenMvParentSpec extends IvmParitySpecBase("hidden-mv-parent") with CdfM
           assert(expected.exceptAll(restored).count() == 0L)
         }
       }
+      val parentBefore = MvCatalog.lookupStored(spark, parent)
+      val childBefore  = MvCatalog.lookupStored(spark, child)
+      val versionsBefore =
+        Seq(pair.parent, pair.child).map(member => DeltaLog.forTable(spark, new Path(member.path)).update().version)
+      val publicReplacement = intercept[IllegalArgumentException] {
+        sql(s"CREATE OR REPLACE MATERIALIZED VIEW ${parent.unquotedString} AS SELECT id, amount FROM $source")
+      }
+      assert(publicReplacement.getMessage.contains("HIDDEN_MATERIALIZED_VIEW_PAIR"))
+      val replacement = intercept[AnalysisException] {
+        RefreshMutex.withLocks(MvCommandHelper.mvLockKeys(spark, parent, parentBefore)) {
+          MaterializedViewReplacement.admit(spark, parent, parentBefore.get, Some(pair.parent.path))
+        }
+      }
+      assert(replacement.getMessage.contains("hidden materialized-view pair"))
+      assert(MvCatalog.lookupStored(spark, parent) == parentBefore)
+      assert(MvCatalog.lookupStored(spark, child) == childBefore)
+      assert(
+        Seq(pair.parent, pair.child).map(member =>
+          DeltaLog.forTable(spark, new Path(member.path)).update().version
+        ) == versionsBefore
+      )
+      val actual   = spark.table(parent.unquotedString)
+      val expected = cut.initialRows(spark, ClockWindow.freeze(spark, plan, micros).get)
+      assert(actual.exceptAll(expected).count() == 0L)
+      assert(expected.exceptAll(actual).count() == 0L)
     }
   }
 }

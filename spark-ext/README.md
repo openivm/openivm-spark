@@ -98,6 +98,26 @@ Location checks include the target catalog's namespace and table inventory,
 even when it is not the current catalog. Overlapping locations and unreadable
 or location-opaque entries still prevent reservation or reclamation.
 
+### Internal hidden-pair lifecycle
+
+A clock-free-core pair reserves both Delta identities and uses one durable source
+and clock cut. Its parent commit records the exact child version consumed;
+recovery and read-only verification never substitute the latest child version.
+The child is private and cannot be operated on independently.
+
+Dropping a published parent retires its child first. Managed discovery lives
+outside the final table directory; unmanaged retirement retains an authenticated
+external discovery copy before removing member storage. Discovery is released
+only after both catalog generations and member paths are gone. Retry the parent
+DROP after an interrupted retirement.
+
+Paired `CREATE OR REPLACE` is refused without changing either member; explicitly
+drop the parent before redefining it. Once an unpublished pair has bound its
+member names, DROP is also refused: retry the original CREATE to finish its
+pinned publication first. Only managed reservations that have not started member
+execution can be rolled back directly by DROP. Ordinary single-view registrations
+retain their existing behavior.
+
 ## License
 
 See [LICENSE](../LICENSE).

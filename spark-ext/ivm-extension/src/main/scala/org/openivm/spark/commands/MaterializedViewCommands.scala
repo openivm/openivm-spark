@@ -3292,8 +3292,8 @@ private[commands] object MvCommandHelper {
         }
     }
     val claimed =
-      (!(own && name == dataIdent) && MvCatalog.relationExists(spark, sqlIdent(name))) ||
-        (!own && MvCatalog.relationExists(spark, sqlIdent(dataIdent))) ||
+      (!(own && name == dataIdent) && MvCatalog.relationExists(spark, name.quotedString)) ||
+        (!own && MvCatalog.relationExists(spark, dataIdent.quotedString)) ||
         MvCatalog.lookupForRelation(spark, name).isDefined ||
         MvCatalog.list(spark).exists(m => claims(new Path(m.location))) || hasRegistration ||
         hasOtherCatalogRegistration
@@ -6366,7 +6366,9 @@ case class CreateMaterializedViewCommand(
         "Recovery needs a fresh Delta location and matching layout"
       )
     }
-    if (replaced.isEmpty && archived.isEmpty && usesBackingDataTable && MvCatalog.relationExists(spark, sqlIdent(name)))
+    if (
+      replaced.isEmpty && archived.isEmpty && usesBackingDataTable && MvCatalog.relationExists(spark, name.quotedString)
+    )
       throw new AnalysisException("TABLE_OR_VIEW_ALREADY_EXISTS", Map("relationName" -> sqlIdent(name)))
     val hiddenTarget = HiddenMvTarget.active(name)
     val hiddenParent = HiddenMvParent.activeCreate(name)
@@ -7111,7 +7113,10 @@ case class CreateMaterializedViewCommand(
     val preparationProof =
       if (protectBeforeLoad)
         interceptLoadEdge(originalQueryText, qualNames, watermarkProps, dataLocation, adoptable = replaced.isEmpty)
-      else UUID.randomUUID().toString
+      else
+        reservedPair.fold(UUID.randomUUID().toString) { pair =>
+          HiddenMvPreparation.record(spark, pair, name, dataLocation, meta.sourceTables)
+        }
     def discardIfRolledBack(): Unit = {
       // Artifact deletion is best effort. Never unprotect a CTAS that could still be retried.
       val path = new Path(dataLocation)
@@ -23906,6 +23911,7 @@ case class DropMaterializedViewCommand(
     // A statement may name a view the way a managed lakehouse reports it; act on the name its row was published with.
     val published = MvCatalog.publishedName(spark, name)
     if (published != name) return copy(name = published).run(spark)
+    HiddenMvRetirement.requireDropAdmission(spark, name)
     val viewName                              = metaName(name)
     var planned                               = Option.empty[StreamingTableManager.CascadePlan]
     def qualified(parts: Seq[String]): String = StreamingTableMetadata.qualifiedNameParts(spark, parts).mkString(".")
@@ -23937,6 +23943,7 @@ case class DropMaterializedViewCommand(
     // Removing it first leaves only that retired row, which the rest of this DROP releases.
     val removedUnpublished = RestoredGeneration.holdsUnregistered(spark, name) &&
       RefreshMutex.withLocks(RestoredGeneration.unpublishedLocks(spark, name)) {
+        HiddenMvRetirement.requireDropAdmission(spark, name)
         MvCatalog.withLifecycle(spark, name)(RestoredGeneration.dropUnregistered(spark, name))
       }
 
