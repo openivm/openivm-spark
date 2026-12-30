@@ -190,6 +190,8 @@ class HiddenMvTargetSpec extends IvmParitySpecBase("hidden-mv-target") with CdfM
       AlterMaterializedViewSetRefreshPolicyCommand(child, RefreshPolicy.Full).run(spark)
     )
     exact()
+    HiddenMvTarget(spark, target)(DropMaterializedViewCommand(child, ifExists = true).run(spark))
+    assert(MaterializedViewLifecycle.removed(spark, child, new Path(pair.child.path)))
   }
 
   it("maintains a private grouped join with HAVING as groups enter and leave") {
@@ -250,5 +252,33 @@ class HiddenMvTargetSpec extends IvmParitySpecBase("hidden-mv-target") with CdfM
       intercept[IllegalArgumentException](HiddenMvTarget.rows(spark, child, Long.MaxValue))
       intercept[IllegalArgumentException](HiddenMvTarget(spark, target)(()))
     }
+    val path = new Path(pair.child.path)
+    val fs   = path.getFileSystem(spark.sessionState.newHadoopConf())
+    assert(fs.delete(path, true))
+    DeltaLog.invalidateCache(spark, path)
+    val foreign = spark.range(1L).toDF("foreign")
+    foreign.write.format("delta").save(pair.child.path)
+    HiddenMvTarget(spark, target) {
+      val refused = intercept[IllegalArgumentException](DropMaterializedViewCommand(child, ifExists = true).run(spark))
+      assert(refused.getMessage.contains("ownership changed"))
+    }
+    val kept = spark.read.format("delta").load(pair.child.path)
+    assert(kept.exceptAll(foreign).count() == 0L)
+    assert(foreign.exceptAll(kept).count() == 0L)
+    assert(MvCatalog.lookupStored(spark, child).isDefined)
+    assert(fs.delete(path, true))
+    DeltaLog.invalidateCache(spark, path)
+    intercept[IllegalArgumentException](DropMaterializedViewCommand(child, ifExists = true).run(spark))
+    HiddenMvTarget(spark, target)(DropMaterializedViewCommand(child, ifExists = true).run(spark))
+    assert(MaterializedViewLifecycle.removed(spark, child, path))
+    assert(
+      org.openivm.spark.common.CdfWatermarkCatalog
+        .getAll(
+          spark,
+          MvCommandHelper.metaName(child),
+          Seq("default.hmt_sales", "default.hmt_lookup")
+        )
+        .isEmpty
+    )
   }
 }

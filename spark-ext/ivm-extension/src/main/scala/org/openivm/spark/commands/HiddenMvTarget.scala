@@ -70,7 +70,7 @@ private[commands] object HiddenMvTarget {
 
   def requireAccess(spark: SparkSession, name: TableIdentifier): Unit =
     MvCatalog.lookupReadOnly(spark, name).filter(_.properties.contains(OwnerKey)).foreach { meta =>
-      require(owns(spark, name, meta), "HIDDEN_MATERIALIZED_VIEW: operate on the owning materialized view")
+      require(bound(spark, name, meta), "HIDDEN_MATERIALIZED_VIEW: operate on the owning materialized view")
     }
 
   def requireProperties(name: TableIdentifier, properties: Map[String, String]): Unit = {
@@ -83,16 +83,20 @@ private[commands] object HiddenMvTarget {
     )
   }
 
-  def owns(spark: SparkSession, name: TableIdentifier, meta: MvMetadata): Boolean =
+  def bound(spark: SparkSession, name: TableIdentifier, meta: MvMetadata): Boolean =
     active(name).exists { target =>
       val child = target.pair.child
       target.properties.forall { case (key, value) => meta.properties.get(key).contains(value) } &&
       StreamingTableMetadata.normalizePath(spark, meta.location) == child.path &&
-      meta.properties.get(MvMetadata.TargetDeltaTableIdKey).contains(child.tableId) && {
-        val snapshot = DeltaLog.forTable(spark, new Path(child.path)).update()
-        snapshot.version >= 0L && snapshot.metadata.id == child.tableId &&
-        snapshot.metadata.configuration.get(ReservedCreate.PairKey).contains(target.pair.token)
-      }
+      meta.properties.get(MvMetadata.TargetDeltaTableIdKey).contains(child.tableId)
+    }
+
+  def owns(spark: SparkSession, name: TableIdentifier, meta: MvMetadata): Boolean =
+    bound(spark, name, meta) && active(name).exists { target =>
+      val child    = target.pair.child
+      val snapshot = DeltaLog.forTable(spark, new Path(child.path)).update()
+      snapshot.version >= 0L && snapshot.metadata.id == child.tableId &&
+      snapshot.metadata.configuration.get(ReservedCreate.PairKey).contains(target.pair.token)
     }
 
   def rows(spark: SparkSession, name: TableIdentifier, version: Long): DataFrame = {

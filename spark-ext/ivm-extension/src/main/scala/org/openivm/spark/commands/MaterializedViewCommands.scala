@@ -22964,19 +22964,23 @@ private[spark] object MaterializedViewLifecycle extends org.apache.spark.interna
   ): LiveOwnership = {
     import MvCommandHelper._
 
-    if (HiddenMvTarget.owns(spark, name, meta))
+    if (HiddenMvTarget.bound(spark, name, meta)) {
+      val privateSnapshot = DeltaLog.forTable(spark, new Path(meta.location)).update()
+      val present         = privateSnapshot.version >= 0L
+      require(!present || HiddenMvTarget.owns(spark, name, meta), "Hidden materialized view ownership changed")
       return LiveOwnership(
         false,
-        true,
-        true,
-        meta.properties.get(MvMetadata.TargetDeltaTableIdKey),
-        "",
+        present,
+        present,
+        if (present) Some(privateSnapshot.metadata.id) else None,
+        if (present) "" else "private storage was removed",
         false,
         None,
         None,
         None,
         privateOwned = true
       )
+    }
     val snapshot    = DeltaLog.forTable(spark, new Path(meta.location)).update()
     val dataPresent = snapshot.version >= 0L
     val dataOwned = dataPresent &&
