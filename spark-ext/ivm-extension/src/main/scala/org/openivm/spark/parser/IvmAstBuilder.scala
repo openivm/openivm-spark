@@ -56,12 +56,22 @@ private[parser] class IvmAstBuilder(session: SparkSession, delegate: ParserInter
 
   override def visitCreateMaterializedView(
       ctx: IvmSqlBaseParser.CreateMaterializedViewContext
-  ): AnyRef = buildCreateCommand(ctx)
+  ): AnyRef =
+    if (ctx.validationOnlyClause() != null) buildExplainCommand(ctx, validationOnly = true)
+    else buildCreateCommand(ctx)
 
   override def visitExplainCreateMaterializedView(
       ctx: IvmSqlBaseParser.ExplainCreateMaterializedViewContext
   ): AnyRef = {
     val create = ctx.createMaterializedView()
+    if (create.validationOnlyClause() != null) parseError("VALIDATE ONLY cannot be combined with EXPLAIN")
+    buildExplainCommand(create, validationOnly = false)
+  }
+
+  private def buildExplainCommand(
+      create: IvmSqlBaseParser.CreateMaterializedViewContext,
+      validationOnly: Boolean
+  ): ExplainCreateMaterializedViewCommand = {
     rejectRefreshDryRun(create)
     if (create.REPLACE() != null) parseError("OR REPLACE is not supported in materialized view dry runs")
     // Strip relation-local Delta options exactly as CREATE does, so both classify the same query.
@@ -73,7 +83,8 @@ private[parser] class IvmAstBuilder(session: SparkSession, delegate: ParserInter
       createPolicy(create),
       sourceOptions,
       properties =
-        if (create.tableProperties() != null) buildProperties(create.tableProperties()) else Map.empty[String, String]
+        if (create.tableProperties() != null) buildProperties(create.tableProperties()) else Map.empty[String, String],
+      validationOnly = validationOnly
     )
   }
 
@@ -81,6 +92,7 @@ private[parser] class IvmAstBuilder(session: SparkSession, delegate: ParserInter
       ctx: IvmSqlBaseParser.ShowRefreshSqlContext
   ): AnyRef = {
     val create = ctx.createMaterializedView()
+    if (create.validationOnlyClause() != null) parseError("VALIDATE ONLY cannot be combined with SHOW REFRESH SQL")
     rejectDryRunPolicy(create)
     ShowMaterializedViewRefreshSqlCommand(
       toTableIdentifier(create.multipartIdentifier()),

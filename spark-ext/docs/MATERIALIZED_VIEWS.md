@@ -1107,17 +1107,24 @@ table that already has the name. A CREATE of the view forgets its stand-in.
 
 ### Validation-only CREATE
 
-For a dbt DAG, set the session conf `spark.openivm.validateOnly=true` and run
-the models' ordinary `CREATE MATERIALIZED VIEW` statements in dependency
-order. OpenIVM runs the same definition preflight used by `EXPLAIN`, returning
-its `explain` JSON and `plan` columns instead of creating the view. The JSON
-reports `eligible`, the selected `refresh_type_name`, and `blockers` with each
-refusal code and message. Strict determinism, source binding, and change-feed
-checks are included; downstream definitions resolve upstream schemas through
-in-memory stand-ins. No target data, catalog entry, IVM state, insight event,
-or file is created. This validates definitions only; it does not guarantee
-that an initial load will succeed on real data. With the conf unset or false,
-CREATE behavior is unchanged.
+For a dbt DAG, use a dedicated SparkSession with no registered materialized
+views, set `spark.openivm.validateOnly=true`, and append `VALIDATE ONLY` to each
+model's `CREATE MATERIALIZED VIEW` statement, running them in dependency order.
+For example: `CREATE MATERIALIZED VIEW sales_by_region VALIDATE ONLY AS
+SELECT region, SUM(amount) AS total FROM sales GROUP BY region`. OpenIVM runs
+the same definition preflight used by `EXPLAIN`; each result row includes the
+`explain` JSON, `plan`, and a `validation_status` of
+`validated only: no table created`. A WARN log is emitted for every validated
+statement. The JSON reports `eligible`, the selected `refresh_type_name`, and
+`blockers` with each refusal code and message. Strict determinism, source
+binding, and change-feed checks are included; downstream definitions resolve
+upstream schemas through in-memory stand-ins. No target data, catalog entry,
+IVM state, insight event, or file is created. This validates definitions only;
+it does not guarantee that an initial load will succeed on real data. The
+session conf alone does not turn ordinary CREATE into validation: an unmarked
+CREATE while it is enabled fails explicitly, preventing concurrent work from
+being silently swallowed. With the conf unset or false, ordinary CREATE
+behavior is unchanged.
 
 ### Checking definitions offline
 

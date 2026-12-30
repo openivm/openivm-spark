@@ -16,8 +16,7 @@ import org.apache.spark.sql.catalyst.parser.ParserInterface
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.types.DataType
 import org.apache.spark.sql.types.StructType
-import org.openivm.spark.commands.{CreateMaterializedViewCommand, ExplainCreateMaterializedViewCommand}
-import org.openivm.spark.common.FeatureGate
+import org.openivm.spark.common.{FeatureGate, MvCatalog}
 import org.openivm.spark.parser.gen.IvmSqlBaseLexer
 import org.openivm.spark.parser.gen.IvmSqlBaseParser
 
@@ -149,23 +148,26 @@ class IvmParser(session: SparkSession, override protected val delegate: ParserIn
       case Some(errorMsg) =>
         throw SparkParserCompat.parseException(sqlText, errorMsg)
       case None =>
-        val plan = IvmAstBuilder.buildPlan(session, delegate, sqlText, tree)
-        if (FeatureGate.validateOnly(session))
-          plan match {
-            case create: CreateMaterializedViewCommand =>
-              ExplainCreateMaterializedViewCommand(
-                name = create.name,
-                queryText = create.originalQueryText,
-                clusterColumns = create.clusterColumns,
-                refreshPolicy = create.refreshPolicy,
-                sourceOptions = create.sourceOptions,
-                properties = create.properties,
-                inputDefaults = create.inputDefaults,
-                validationOnly = true
-              )
-            case other => other
-          }
-        else plan
+        val create                = tree.createMaterializedView()
+        val sessionValidateOnly   = FeatureGate.validateOnly(session)
+        val statementValidateOnly = create != null && create.validationOnlyClause() != null
+        if (sessionValidateOnly && create != null && !statementValidateOnly)
+          throw SparkParserCompat.parseException(
+            sqlText,
+            s"${FeatureGate.ValidateOnlyKey}=true requires VALIDATE ONLY on each CREATE MATERIALIZED VIEW statement; " +
+              "unmarked CREATE is refused to prevent concurrent real work from being swallowed"
+          )
+        if (statementValidateOnly && !sessionValidateOnly)
+          throw SparkParserCompat.parseException(
+            sqlText,
+            s"VALIDATE ONLY requires ${FeatureGate.ValidateOnlyKey}=true"
+          )
+        if (statementValidateOnly && MvCatalog.listReadOnly(session).nonEmpty)
+          throw SparkParserCompat.parseException(
+            sqlText,
+            s"${FeatureGate.ValidateOnlyKey} requires a dedicated SparkSession with no registered materialized views"
+          )
+        IvmAstBuilder.buildPlan(session, delegate, sqlText, tree)
     }
   }
 }

@@ -21,6 +21,8 @@ import org.openivm.spark.common.{
 }
 
 import java.util.UUID
+
+import org.slf4j.LoggerFactory
 import scala.util.Try
 
 /**
@@ -50,10 +52,14 @@ case class ExplainCreateMaterializedViewCommand(
     validationOnly: Boolean = false
 ) extends LeafRunnableCommand {
 
-  override val output: Seq[Attribute] = Seq(
-    AttributeReference("explain", StringType, nullable = false)(),
-    AttributeReference("plan", StringType, nullable = false)()
-  )
+  override val output: Seq[Attribute] = {
+    val verdict = Seq(
+      AttributeReference("explain", StringType, nullable = false)(),
+      AttributeReference("plan", StringType, nullable = false)()
+    )
+    if (validationOnly) verdict :+ AttributeReference("validation_status", StringType, nullable = false)()
+    else verdict
+  }
 
   // Only a dry run reads the stand-ins of views that were only explained.
   override def run(spark: SparkSession): Seq[Row] =
@@ -81,6 +87,10 @@ case class ExplainCreateMaterializedViewCommand(
     // As CREATE does, keep the usual path for exact pins that relation-local inputs cannot serve.
     if (DeltaInputs.pinsKeepUsualPath(spark, name, queryText, refreshPolicy, sourceOptions, properties))
       return copy(sourceOptions = Nil, inputDefaults = false).run(spark)
+    if (validationOnly)
+      ExplainCreateMaterializedViewCommand.logger.warn(
+        s"[openivm] validated only: no table created view='${MvCommandHelper.metaName(name)}'"
+      )
     val operationId = s"preflight-${UUID.randomUUID()}"
     val viewName    = MvCommandHelper.metaName(name)
     val startedAt   = System.nanoTime()
@@ -354,7 +364,9 @@ case class ExplainCreateMaterializedViewCommand(
           durationMs = (System.nanoTime() - startedAt) / 1000000L,
           failed = false
         )
-      Seq(Row(json, Incrementalization.explainText(blockers, warnings)))
+      val plan = Incrementalization.explainText(blockers, warnings)
+      if (validationOnly) Seq(Row(json, plan, "validated only: no table created"))
+      else Seq(Row(json, plan))
     } catch {
       case error: Throwable =>
         if (!validationOnly)
@@ -374,6 +386,7 @@ case class ExplainCreateMaterializedViewCommand(
 
 object ExplainCreateMaterializedViewCommand {
 
+  private[commands] val logger = LoggerFactory.getLogger(classOf[ExplainCreateMaterializedViewCommand])
   private[commands] val mapper = new com.fasterxml.jackson.databind.ObjectMapper()
 
   /** Minimal JSON string encoder (escapes `"` `\` and control chars). Avoids a
