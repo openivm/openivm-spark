@@ -6558,6 +6558,20 @@ case class CreateMaterializedViewCommand(
               pinBinding.resolvedPins,
               physicalInitialPlan
             )
+            val foreign = managedParents.filter(_.ownerHome.isDefined)
+            if (foreign.nonEmpty) {
+              val paths = captured.sources.map { input =>
+                StreamingDependencyWitness.verifyForeignCut(
+                  spark,
+                  foreign,
+                  input.dataPath,
+                  input.tableId,
+                  input.version
+                )
+                StreamingTableMetadata.normalizePath(spark, input.dataPath)
+              }
+              require(foreign.forall(s => paths.contains(s.parentPath)), "Cross-home source changed before CREATE")
+            }
             cdfCreateSnapshots = Some(captured)
             val subscription =
               if (sourceRules.isEmpty) Map.empty[String, String]
@@ -9208,6 +9222,26 @@ case class RefreshMaterializedViewCommand(
             Map("relationName" -> sqlIdent(name))
           )
         }
+      val foreignParents =
+        StreamingDependencyWitness.storedSources(loadedMeta).toSeq.flatten.filter(_.ownerHome.isDefined)
+      if (foreignParents.nonEmpty) {
+        val paths = analyzedDeltaPaths(StatementSnapshots.analyzed(spark, loadedMeta.querySql))
+          .map(uri => StreamingTableMetadata.normalizePath(spark, new Path(java.net.URI.create(uri))))
+        foreignParents.foreach { parent =>
+          require(
+            paths.contains(parent.parentPath),
+            s"Cross-home source ${parent.parentPath} no longer binds to ${sqlIdent(name)}"
+          )
+          val snapshot = DeltaTableVersion.requireSnapshot(spark, parent.parentPath)
+          StreamingDependencyWitness.verifyForeignCut(
+            spark,
+            Seq(parent),
+            parent.parentPath,
+            snapshot.metadata.id,
+            snapshot.version
+          )
+        }
+      }
       EvaluationClock.requireForward(loadedMeta)
       val propagation    = ChangePropagationFactory.forSession(spark)
       val recoverableCdf = propagation.mode == ChangeFeedMode.Cdf
@@ -10274,6 +10308,13 @@ case class RefreshMaterializedViewCommand(
             sourceWatermarks,
             resolvedCdf,
             (source, snapshot) => {
+              StreamingDependencyWitness.verifyForeignCut(
+                spark,
+                foreignParents,
+                snapshot.deltaLog.dataPath.toString,
+                snapshot.metadata.id,
+                snapshot.version
+              )
               collectedSnapshots(source) = snapshot
               if (collectUnion) unionLogs += source -> snapshot.deltaLog
               inputSnapshots += source              -> snapshot
