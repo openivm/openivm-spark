@@ -141,30 +141,43 @@ private[commands] object CalendarRanking extends PredicateHelper {
       ) return None
       val expiry = lower
         .expiring(input)
-        .map(x => (x, DateType))
-        .orElse(numeric.flatMap(_.numericExpiry(input)).map(x => (x, IntegerType)))
-      expiry.flatMap { case ((name, floor, feed), kind) =>
-        val key = DistinctPresence.quote(name)
-        // A global aggregate needs one final task, not a shuffle partition per possible date. Distinct would
-        // also count a null as a second day, so require every input row to have a date.
-        val dates = feed
-          .selectExpr(
-            if (kind == DateType) s"datediff($key, DATE '1970-01-01') AS day" else s"CAST($key AS INT) AS day"
-          )
-          .selectExpr("min(day)", "max(day)", "count(day)", "count(*)")
-          .head()
-        if (dates.isNullAt(0) || dates.getInt(0) != dates.getInt(1) || dates.getLong(2) != dates.getLong(3)) None
-        else {
-          val day   = Literal(dates.getInt(0), kind).sql
-          val fresh = s"$key = $day"
-          val prior = StatementClockProjection.previousRows(input.spark, input.meta).where(fresh)
+        .map { case (name, floor, feed) => (CalendarProjection.RankingExpiry(name, floor, feed, None), DateType) }
+        .orElse(numeric.flatMap(_.numericExpiry(input)).map(_ -> IntegerType))
+      expiry.flatMap { case (probe, kind) =>
+        val name  = probe.name
+        val floor = probe.floor
+        val key   = DistinctPresence.quote(name)
+        val proof = probe.appended.orElse {
+          // A global aggregate needs one final task, not a shuffle partition per possible date.
+          // Distinct would also count a null as a second day, so require every row to have a date.
+          val dates = probe.feed
+            .selectExpr(
+              if (kind == DateType) s"datediff($key, DATE '1970-01-01') AS day" else s"CAST($key AS INT) AS day"
+            )
+            .selectExpr("min(day)", "max(day)", "count(day)", "count(*)")
+            .head()
+          if (dates.isNullAt(0) || dates.getInt(0) != dates.getInt(1) || dates.getLong(2) != dates.getLong(3)) None
+          else
+            Some(
+              CalendarProjection.DaySlice(
+                dates.getInt(0),
+                BigInt(dates.getLong(3)) * EstimationUtils.getSizePerRow(frozen.output),
+                input.pinned
+              )
+            )
+        }
+        proof.flatMap { candidate =>
+          val day        = Literal(candidate.value, kind).sql
+          val fresh      = s"$key = $day"
+          lazy val prior = StatementClockProjection.previousRows(input.spark, input.meta).where(fresh)
           // No candidate files proves absence without planning a vector scan of the entire target.
-          val absent = input.calendarFeedTarget.exists { head =>
+          val absent = probe.appended.nonEmpty || input.calendarFeedTarget.exists { head =>
             head.version == input.meta.lastVersion && (prior.queryExecution.analyzed match {
               case Filter(condition, _) => head.filesForScan(Seq(condition)).files.isEmpty
               case _                    => false
             })
           }
+          if (probe.appended.nonEmpty) input.profile.appendStep("calendar_partition_proof", "source=log", 0L)
           if (!absent && !prior.isEmpty) None
           else
             Some(
@@ -172,10 +185,8 @@ private[commands] object CalendarRanking extends PredicateHelper {
                 "calendar_window_new_day",
                 () =>
                   MvCommandHelper.withBoundedWritePlanning(input.spark) {
-                    val rows = input.pinned.initialRows(input.spark, frozen).where(fresh)
-                    // Estimate output from the day probe, not a second Delta scan plan. The write still
-                    // ranks the full accepted day: a prior input may have had no visible winner.
-                    val bytes  = BigInt(dates.getLong(3)) * EstimationUtils.getSizePerRow(frozen.output)
+                    val rows   = candidate.cut.initialRows(input.spark, frozen).where(fresh)
+                    val bytes  = candidate.bytes
                     val output = WriteSizing.sized(rows, bytes, computed = false)
                     val sizing = if (output eq rows) WriteSizing.sliceConf(input.spark) else Map.empty[String, String]
                     // replaceWhere also shuffles the touched file names, even for a one-file delete.

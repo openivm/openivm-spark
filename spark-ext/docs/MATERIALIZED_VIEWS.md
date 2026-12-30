@@ -192,6 +192,13 @@ so that the integer cast preserves ordering and cannot merge partitions.
 An unproven domain, multiple incoming days or an existing winner on the new
 day leaves the refresh on key repair. No source history is discarded.
 
+For a direct STRING day partition and an insert-only log feed, the
+`calendar_partition_proof` step means the captured file list proved both the
+day format and that the append supplied every file for that day. The ranking
+then reads those files at the captured version. A retained or compensated
+input, an incomplete file list, or a day with earlier files still requires
+the row checks above. The target write and its recovery marker are unchanged.
+
 The `refresh_cost_guard` profile step records the path and byte estimates.
 Changed inputs and lookup key widths approximate domains. The model prices
 one target file per domain, survivor copies without deletion vectors, and each

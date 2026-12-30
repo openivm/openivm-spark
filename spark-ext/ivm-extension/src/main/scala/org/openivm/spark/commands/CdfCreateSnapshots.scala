@@ -131,6 +131,8 @@ private[spark] object CdfCreateSnapshots {
     private[commands] def withInput(name: String, rows: () => DataFrame): Captured =
       new Captured(sources, locked, emptySources - name, retained + (name -> rows), previous, paths)
 
+    private[commands] def readsOnlySnapshots: Boolean = retained.isEmpty
+
     private[commands] def hasLogicalInputs: Boolean = previous.nonEmpty
 
     private[commands] def emptyExactInput(spark: SparkSession, name: String): Boolean =
