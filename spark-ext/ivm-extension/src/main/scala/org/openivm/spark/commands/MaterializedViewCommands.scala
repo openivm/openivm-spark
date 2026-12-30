@@ -11729,17 +11729,26 @@ case class RefreshMaterializedViewCommand(
           cdfChangeBatches.filterNot(batch => cdfBatchVerdicts.get(batch.baseTable).contains(BatchVerdict.Noop))
         if (changed.nonEmpty) changed else cdfChangeBatches
       }
+      // The typed join and the change-image proof inspect the same physical load. Reuse its
+      // analysis only within this refresh, when every source is bound to the locked cut.
+      lazy val lockedLoad = meta.properties.get(SparkExpressionPrepass.RestoredInitialLoadProperty).flatMap { sql =>
+        if (
+          lockedDefinition.isEmpty || !meta.sourceTables.forall(lockedInputs.contains) ||
+          SparkTimeTravelSql.hasSnapshotPin(sql)
+        ) None
+        else AppendOnlyProjection.analyzeWithResolvedSources(spark, sql, lockedInputs)
+      }
       // An update of only columns the view and its initial load do not read leaves images that cancel, yet each would
       // name a key to repair (#544). Only a range that can take a row out holds such images.
       lazy val imageColumns: Map[String, Seq[String]] =
-        Try(
-          CdfNetChangeGrouping.imageColumns(
-            spark,
-            (meta.querySql +: meta.properties.get(SparkExpressionPrepass.RestoredInitialLoadProperty).toSeq)
-              .map(sql => StatementSnapshots.frame(spark, sql).queryExecution.analyzed),
-            meta.sourceTables
-          )
-        ).getOrElse(Map.empty)
+        Try {
+          val query = lockedDefinition.getOrElse(StatementSnapshots.frame(spark, meta.querySql).queryExecution.analyzed)
+          val load = meta.properties.get(SparkExpressionPrepass.RestoredInitialLoadProperty).map { sql =>
+            lockedLoad.foreach(_ => profile.appendStep("change_images_locked_load", "", 0L))
+            lockedLoad.getOrElse(StatementSnapshots.frame(spark, sql).queryExecution.analyzed)
+          }
+          CdfNetChangeGrouping.imageColumns(spark, query +: load.toSeq, meta.sourceTables)
+        }.getOrElse(Map.empty)
       var sharedWindowChanges = Option.empty[(CdfChangeBatch, DataFrame, Long)]
       def prepareWindowChanges(): Option[Boolean] = {
         if (
@@ -14855,7 +14864,8 @@ case class RefreshMaterializedViewCommand(
               val query = profile.timeStep("left_join_typed_query_analysis") {
                 // Both key discovery and the replacement scan the locked lookups.
                 val inputs = currentSourceRelations ++ lockedInputs
-                val bound  = AppendOnlyProjection.analyzeWithResolvedSources(spark, physical, inputs)
+                val bound = (if (physical == meta.querySql) None else lockedLoad)
+                  .orElse(AppendOnlyProjection.analyzeWithResolvedSources(spark, physical, inputs))
                 bound.foreach(_ => profile.appendStep("left_join_typed_reuse_analysis", "", 0L))
                 InlineCTE(alwaysInline = true)(
                   joinedCut.bind(bound.getOrElse(spark.sql(physical).queryExecution.analyzed))
