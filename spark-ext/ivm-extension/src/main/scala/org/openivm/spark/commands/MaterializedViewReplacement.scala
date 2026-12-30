@@ -234,8 +234,6 @@ private[spark] object MaterializedViewReplacement extends Logging {
     }
   }
 
-  final case class Restatement(meta: MvMetadata, consumedCut: Boolean)
-
   /** Declares the unique key that a CREATE IF NOT EXISTS states on the view it names, or removes the view's key when
     * the statement states none, when the view exists with the same definition, under the locks of a same-definition
     * CREATE OR REPLACE: a new key must hold on the view's rows, and the view is not rebuilt (see
