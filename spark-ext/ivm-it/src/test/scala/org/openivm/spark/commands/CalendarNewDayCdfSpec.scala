@@ -72,6 +72,7 @@ class CalendarNewDayCdfSpec extends IvmParitySpecBase("calendar-new-day") with C
       s"SELECT d, k, payload, rank() OVER (PARTITION BY d, k ORDER BY payload) AS r " +
         s"FROM $input WHERE d >= date_sub($day, 1)"
     val options = Map(
+      RefreshCostGuard.RatioKey                        -> "0.001",
       "spark.sql.shuffle.partitions"                   -> "12",
       "spark.sql.adaptive.coalescePartitions.enabled"  -> "false",
       "spark.databricks.delta.autoCompact.maxFileSize" -> "1048576",

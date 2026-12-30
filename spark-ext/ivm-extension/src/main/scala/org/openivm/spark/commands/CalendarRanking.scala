@@ -29,6 +29,8 @@ import scala.util.Try
 private[commands] object CalendarRanking extends PredicateHelper {
   import ClockedCdf.{Inputs, Plan, Update}
 
+  val Reason = "calendar_window_partitions"
+
   def publish(head: org.apache.spark.sql.delta.Snapshot, rows: DataFrame, prior: DataFrame)(
       write: DataFrame => Unit
   ): Unit =
@@ -99,7 +101,7 @@ private[commands] object CalendarRanking extends PredicateHelper {
       lower: CalendarProjection.Projection,
       upper: Seq[CalendarProjection.Projection]
   ) extends Plan {
-    val reason                                         = "calendar_window_partitions"
+    val reason                                         = Reason
     val refreshType                                    = RefreshTypeCode.WindowPartition
     val refreshTypeName                                = "WINDOW_PARTITION"
     override def unchanged(previous: Instant): Boolean = lower.unchanged(previous)

@@ -14168,6 +14168,19 @@ case class RefreshMaterializedViewCommand(
           )
         return executeFull(reason)
       }
+      if (
+        RefreshCostGuard.configured(
+          spark
+        ) && ordinaryCdfCut && cdfAppendAllowed && wrapperResets.isEmpty && cdfChangeBatches.nonEmpty &&
+        cdfChangeBatches.size == changeBatches.size && !filteredBackingCascade &&
+        (meta.refreshType == RefreshTypeCode.WindowPartition || nullableInputs.nonEmpty)
+      ) {
+        val domains =
+          if (meta.refreshType == RefreshTypeCode.WindowPartition) cdfChangeBatches.size
+          else cdfChangeBatches.map(b => nullableInputs.getOrElse(b.baseTable, 0)).sum
+        if (RefreshCostGuard.chooseFull(spark, meta, profile, inputCut.values.toSeq, initialTarget, domains))
+          return executeFull(RefreshCostGuard.Reason)
+      }
       // Decide before any write. An input replaced after the write must not be analyzed again.
       settledSettingsDrift = Some(settingsDrift)
       // A recompute, a policy change, a source advance and drifted settings each publish a replacement state.
