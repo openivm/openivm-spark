@@ -114,6 +114,9 @@ class StateSyncReadAdmissionSpec extends IvmParitySpecBase("state-sync-read-admi
     deleteDir(new File(state, "_openivm"))
     OpenIvmStateSync.resetForTesting()
     OpenIvmStateSync.setStateSyncRequestReceiptHookForTesting(receipt => { receipts.add(receipt); () })
+    OpenIvmStateSync.maybeRestore(spark)
+    if (durable)
+      Files.readAllBytes(OpenIvmStatePaths.openIvmRoot(spark).resolve("admission-durable")).toSeq shouldBe Seq[Byte](1)
     Seq("slow", "fast").foreach(side => assertMvCorrect(s"${prefix}_$side", s"SELECT id, v FROM ${prefix}_${side}_src"))
   }
 
