@@ -1,11 +1,14 @@
 package org.openivm.spark.commands
 
 import java.nio.file.Paths
+import java.util.concurrent.{Callable, CountDownLatch, ExecutionException, FutureTask, TimeUnit}
 
 import org.apache.hadoop.fs.Path
-import org.apache.spark.sql.{DataFrame, SparkSession}
+import org.apache.spark.sql.{AnalysisException, DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.TableIdentifier
+import org.apache.spark.sql.catalyst.catalog.{CatalogStorageFormat, CatalogTable, CatalogTableType}
 import org.apache.spark.sql.delta.DeltaLog
+import org.apache.spark.sql.types.StructType
 import org.openivm.spark.common.{
   CdfWatermarkCatalog,
   ChangeWatermark,
@@ -22,7 +25,7 @@ object HiddenMvPairRecoveryDriver {
   val parentSql = s"WITH core AS ($coreSql) SELECT id, total, current_timestamp() AS tick FROM core " +
     "WHERE total > dayofmonth(current_date())"
 
-  def session(root: java.nio.file.Path, managedParent: Boolean): SparkSession = {
+  def session(root: java.nio.file.Path, managedParent: Boolean = false): SparkSession = {
     val builder = SparkSession
       .builder()
       .master("local[1]")
@@ -84,6 +87,21 @@ object HiddenMvPairRecoveryDriver {
         )
       }
       if (managedParent && phase == "crash") requireUndiscovered()
+      if (managedParent && phase == "recover" && stop == "parent-written") {
+        // Fabric can register the physical name as soon as the staged directory is promoted.
+        spark.sessionState.catalog.createTable(
+          CatalogTable(
+            identifier = parent,
+            tableType = CatalogTableType.MANAGED,
+            storage = CatalogStorageFormat.empty.copy(locationUri = Some(new Path(parentPath).toUri)),
+            schema = new StructType(),
+            provider = Some("delta"),
+            properties = Map("trident.autodiscovered.table" -> "true")
+          ),
+          ignoreIfExists = false,
+          validateLocation = false
+        )
+      }
       def halt(point: String): Unit = if (phase == "crash" && stop == point) Runtime.getRuntime.halt(73)
       halt("reserved")
       val operation = RewriteLineage.sha256Utf8(pair.binding)
@@ -167,6 +185,27 @@ object HiddenMvPairRecoveryDriver {
         val plan = spark.sql(parentSql).queryExecution.analyzed
         if (publicParent) {
           val split = ClockFreeCore.split(spark, parentSql, plan).get
+          def command(session: SparkSession, ifNotExists: Boolean): CreateMaterializedViewCommand =
+            CreateMaterializedViewCommand(
+              parent,
+              session.sessionState.sqlParser.parseQuery(parentSql),
+              Map.empty,
+              ifNotExists,
+              Some("delta"),
+              parentSql,
+              refreshPolicy = RefreshPolicy.IncrementalStrict,
+              inputDefaults = false
+            )
+          val competing = new CountDownLatch(1)
+          val competitor = new FutureTask(new Callable[Unit] {
+            override def call(): Unit = {
+              val session = spark.newSession()
+              val create  = command(session, ifNotExists = false)
+              competing.countDown()
+              create.run(session)
+              ()
+            }
+          })
           HiddenMvParent.publishCreate(spark, parent, parentSql, split, token) {
             CommandConcurrencyInjection.withBeforeCreateDataWrite {
               if (managedParent) {
@@ -178,22 +217,29 @@ object HiddenMvPairRecoveryDriver {
                 if (managedParent) {
                   requireUndiscovered()
                   halt("parent-staged")
+                  if (phase == "crash" && stop == "concurrent") {
+                    val thread = new Thread(competitor)
+                    thread.setDaemon(true)
+                    thread.start()
+                    require(competing.await(30, TimeUnit.SECONDS), "Competing CREATE did not start")
+                  }
                 }
               } {
                 CommandConcurrencyInjection.withAfterCreateDataWrite(halt("parent-written")) {
-                  CreateMaterializedViewCommand(
-                    parent,
-                    spark.sessionState.sqlParser.parseQuery(parentSql),
-                    Map.empty,
-                    ifNotExists = true,
-                    Some("delta"),
-                    parentSql,
-                    refreshPolicy = RefreshPolicy.IncrementalStrict,
-                    inputDefaults = false
-                  ).run(spark)
+                  command(spark, ifNotExists = true).run(spark)
                 }
               }
             }
+          }
+          if (managedParent && phase == "crash" && stop == "concurrent") {
+            try {
+              competitor.get(60, TimeUnit.SECONDS)
+              throw new AssertionError("Competing CREATE took the managed parent")
+            } catch {
+              case error: ExecutionException =>
+                require(error.getCause.isInstanceOf[AnalysisException], s"Unexpected CREATE failure: $error")
+            }
+            halt("concurrent")
           }
           halt("parent-published")
           val meta = MvCatalog.lookupStored(spark, parent).get
@@ -238,6 +284,10 @@ object HiddenMvManagedRecoveryDriver {
 }
 
 class HiddenMvManagedPairRecoverySpec extends AnyFunSpec {
+  it("refuses a competing CREATE while an identical declaration is staged against the same public name") {
+    PairRecoveryJvm.run("org.openivm.spark.commands.HiddenMvManagedRecoveryDriver", "concurrent")
+  }
+
   Seq("before-parent-staging", "parent-staged", "parent-written", "parent-published").foreach { point =>
     it(s"promotes the same reserved managed pair across fresh drivers after $point") {
       PairRecoveryJvm.run("org.openivm.spark.commands.HiddenMvManagedRecoveryDriver", point)

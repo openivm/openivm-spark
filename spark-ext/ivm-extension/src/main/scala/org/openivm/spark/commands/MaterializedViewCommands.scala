@@ -3326,15 +3326,7 @@ private[commands] object MvCommandHelper {
           .configured(spark) || StreamingDependencyWitness.uncertifiedMaterializedCreate(spark, location, props)),
       "Cannot prove reserved CREATE is unpublished and unclaimed"
     )
-    val hiddenParent = HiddenMvParent.activeCreate(name)
-    ReservedCreate.remove(
-      spark,
-      location,
-      target,
-      binding,
-      hiddenParent.map(_.target.pair),
-      hiddenParent.flatMap(_.managedStaging(spark, location))
-    )
+    ReservedCreate.remove(spark, location, target, binding, HiddenMvParent.activeCreate(name).map(_.target.pair))
   }
 
   /** Called under the view's CREATE or DROP locks. A retry whose `retryBinding` certifies an interrupted load
@@ -6331,9 +6323,9 @@ case class CreateMaterializedViewCommand(
       throw new AnalysisException("TABLE_OR_VIEW_ALREADY_EXISTS", Map("relationName" -> sqlIdent(name)))
     val hiddenTarget = HiddenMvTarget.active(name)
     val hiddenParent = HiddenMvParent.activeCreate(name)
-    hiddenParent.foreach(_.validate(spark, originalQueryText, dataLocation, usesBackingDataTable))
-    val managedPairRoot = hiddenParent.flatMap(_.managedStaging(spark, dataLocation))
-    val reservedPair    = hiddenTarget.map(_.pair).orElse(hiddenParent.map(_.target.pair))
+    val managedPairRoot =
+      hiddenParent.flatMap(_.validate(spark, originalQueryText, dataLocation, usesBackingDataTable))
+    val reservedPair = hiddenTarget.map(_.pair).orElse(hiddenParent.map(_.target.pair))
     val skipCreate = hiddenTarget.nonEmpty || hiddenParent.nonEmpty ||
       (replaced.isEmpty && archived.isEmpty && recovery.isEmpty && sourceRules.values.exists(_.policy.skip) &&
         LakehouseRoots.managedTablesRoot(spark, dataIdent.database).isEmpty)
@@ -6483,6 +6475,7 @@ case class CreateMaterializedViewCommand(
         s"Missing the original CREATE proof for the Delta data at $dataLocation; keeping the unreserved generation"
       )
     if (reservedTarget && !reservationProof.recorded) {
+      require(managedPairRoot.isEmpty, "Promoted hidden parent is missing its original CREATE proof")
       require(skipCreate && ifNotExists, "Only the original CREATE IF NOT EXISTS can rebuild reserved data")
       val binding = reservedPair.filter(_ => sourceRules.isEmpty).map(_.binding).getOrElse {
         val cut =
@@ -6883,7 +6876,10 @@ case class CreateMaterializedViewCommand(
       )
         Map(CreateRecoveryProof.RequiredKey -> "true")
       else Map.empty[String, String]
-    val nonce = if (StreamingDependencyWitness.configured(spark)) Some(UUID.randomUUID().toString) else None
+    val nonce =
+      if (StreamingDependencyWitness.configured(spark))
+        Some(managedPairRoot.fold(UUID.randomUUID().toString)(_ => reservedPair.get.parent.writeToken))
+      else None
     val createBinding =
       if (nonce.isEmpty) ""
       else
@@ -6921,7 +6917,7 @@ case class CreateMaterializedViewCommand(
          else Map.empty[String, String])
     var rangeBaseline = Option.empty[RangeAggregateState.Prepared]
     val requiredDataTablePropKeys =
-      (requiredDataTableProps.keySet + ReservedCreate.Key + ReservedCreate.ManagedAttemptKey + RangeAggregateState.Property)
+      (requiredDataTableProps.keySet + ReservedCreate.Key + RangeAggregateState.Property)
         .map(_.toLowerCase(java.util.Locale.ROOT))
     val baseTableProps =
       userProps.filterNot { case (key, _) =>
@@ -7396,7 +7392,13 @@ case class CreateMaterializedViewCommand(
                       case Right(df) =>
                         stagedLoad.foreach { staged =>
                           val receipt = CreateCommitReceipt.read(spark, staged.toString, createWriteToken)
-                          hiddenParent.foreach(_.verifyCommit(spark, staged.toString))
+                          hiddenParent.foreach { parent =>
+                            parent.verifyCommit(spark, staged.toString)
+                            val snapshot = DeltaTableVersion.requireSnapshot(spark, staged.toString)
+                            require(snapshot.version == 0L, "Managed hidden parent changed before promotion")
+                            reservationProof.recordStaged(snapshot)
+                            ReservedCreate.retire(spark, staged.toString, createWriteToken)
+                          }
                           CommandConcurrencyInjection.maybePauseBeforeManagedPromotion()
                           val conf = spark.sessionState.newHadoopConf()
                           val dest = new Path(dataLocation)
@@ -7526,7 +7528,8 @@ case class CreateMaterializedViewCommand(
           if (!reusedDeltaPath) {
             createProof.foreach { proof =>
               val loaded = DeltaTableVersion.requireSnapshot(spark, dataLocation)
-              proof.record(loaded)
+              if (managedPairRoot.nonEmpty) proof.verify(loaded, preexistingCatalogRegistration)
+              else proof.record(loaded)
               provenLoad = Some(loaded.metadata.id -> loaded.version)
             }
           }
@@ -7792,8 +7795,7 @@ case class CreateMaterializedViewCommand(
             val fs = path.getFileSystem(spark.sessionState.newHadoopConf())
             if (fs.exists(path) && !fs.delete(path, true))
               throw new java.io.IOException(s"Could not remove private CREATE staging directory $path")
-            if (managedPairRoot.nonEmpty && !fs.exists(new Path(dataLocation)))
-              ReservedCreate.retire(spark, path.toString, createWriteToken)
+            if (managedPairRoot.nonEmpty) ReservedCreate.retire(spark, path.toString, createWriteToken)
           } catch { case NonFatal(cleanupError) => t.addSuppressed(cleanupError) }
         }
         preparedMetadata.foreach(_.awaitAfter(t))
@@ -7872,25 +7874,14 @@ case class CreateMaterializedViewCommand(
       cdfInitialView.foreach(spark.catalog.dropTempView)
       groupedInitial.foreach(_.close())
     }
-    if (skipCreate) {
+    if (skipCreate && managedPairRoot.isEmpty) {
       val token =
         if (!reusedDeltaPath) Some(createWriteToken)
         else
           existingLoad
             .filter(_.metadata.configuration.contains(ReservedCreate.Key))
             .flatMap(_.metadata.configuration.get(CreateCommitReceipt.TokenKey))
-      token.foreach { value =>
-        val receiptPath = managedPairRoot.fold(dataLocation) { _ =>
-          ReservedCreate.managedReceiptPath(
-            spark,
-            dataLocation,
-            DeltaTableVersion.requireSnapshot(spark, dataLocation),
-            reservedPair,
-            managedPairRoot
-          )
-        }
-        ReservedCreate.retire(spark, receiptPath, value)
-      }
+      token.foreach(ReservedCreate.retire(spark, dataLocation, _))
     }
     replaced.foreach(RangeAggregateState.retireStored(spark, _))
     replaced.foreach(old => MaintainedReads.retire(spark, old.location))

@@ -34,7 +34,6 @@ private[commands] object ReservedCreate {
   val PairKey              = "openivm.create.reservedPair"
   val ConsumedKey          = "openivm.hiddenCore.consumed"
   private val MaxPairBytes = 65536
-  val ManagedAttemptKey    = "openivm.create.reservedManagedAttempt"
   private val PairIntent   = "_openivm-pair-create-v1"
 
   final case class Member(path: String, tableId: String, writeToken: String)
@@ -378,17 +377,20 @@ private[commands] object ReservedCreate {
       new Path(root, s"_pairs/$key")
     }
 
+  /** The lifecycle caller must prove retirement and hold the owner fence before releasing the name. */
   def releaseManagedDiscovery(spark: SparkSession, pair: Pair, database: Option[String]): Unit =
-    managedStagingRoot(spark, database, pair.parent.path).foreach { root =>
-      val path = discoveryPath(spark, pair.parent.path, Some(root))
-      val fs   = path.getFileSystem(spark.sessionState.newHadoopConf())
-      if (fs.exists(path)) {
-        require(
-          discoverPair(spark, pair.binding, pair.parent.path, pair.child.path, Some(root)).contains(pair),
-          "Managed CREATE discovery belongs to another generation"
-        )
-        if (!fs.delete(path, false))
-          throw new java.io.IOException(s"Cannot retire managed CREATE discovery at $path")
+    RefreshMutex.withLock("hidden-pair:" + pair.parent.path) {
+      managedStagingRoot(spark, database, pair.parent.path).foreach { root =>
+        val path = discoveryPath(spark, pair.parent.path, Some(root))
+        val fs   = path.getFileSystem(spark.sessionState.newHadoopConf())
+        if (fs.exists(path)) {
+          require(
+            loadManagedDiscovery(spark, pair.parent.path, root).contains(pair),
+            "Managed CREATE discovery belongs to another generation"
+          )
+          if (!fs.delete(path, false))
+            throw new java.io.IOException(s"Cannot retire managed CREATE discovery at $path")
+        }
       }
     }
 
@@ -600,7 +602,7 @@ private[commands] object ReservedCreate {
     val log   = DeltaLog.forTable(spark, new Path(path))
     val base  = log.update()
     val token = properties(CreateCommitReceipt.TokenKey)
-    val attempt = managedRoot.map { root =>
+    managedRoot.foreach { root =>
       val group  = pair.getOrElse(throw new IllegalArgumentException("Managed staging requires a reserved pair"))
       val prefix = group.parent.writeToken + "-"
       val name   = log.dataPath.getName
@@ -612,14 +614,13 @@ private[commands] object ReservedCreate {
           discoverPair(spark, group.binding, group.parent.path, group.child.path, Some(root)).contains(group),
         "Missing managed CREATE discovery or invalid staging path"
       )
-      id
     }
     val reserved = pair.map { group =>
       require(group.binding == binding, "CREATE pair binding differs")
       require(matches(spark, pairPath(spark, group.token), pairBytes(spark, group)), "Missing CREATE pair reservation")
       val normalized = StreamingTableMetadata.normalizePath(spark, path)
       val member =
-        if (attempt.nonEmpty) group.parent
+        if (managedRoot.nonEmpty) group.parent
         else
           Seq(group.parent, group.child)
             .find(_.path == normalized)
@@ -628,7 +629,7 @@ private[commands] object ReservedCreate {
       member
     }
     val allowed = pair
-      .filter(group => attempt.isEmpty && reserved.contains(group.parent))
+      .filter(group => managedRoot.isEmpty && reserved.contains(group.parent))
       .map(group => Map(PairIntent -> pairBytes(spark, group)))
       .getOrElse(Map.empty[String, Array[Byte]])
     require(
@@ -636,7 +637,7 @@ private[commands] object ReservedCreate {
       "Reserved CREATE requires an empty target"
     )
     require(
-      !properties.contains(PairKey) && !properties.contains(ConsumedKey) && !properties.contains(ManagedAttemptKey),
+      !properties.contains(PairKey) && !properties.contains(ConsumedKey),
       "Reserved CREATE pair property"
     )
     consumed.foreach { token =>
@@ -650,7 +651,7 @@ private[commands] object ReservedCreate {
     val witness = properties
       .get(StreamingDependencyWitness.CreateKey)
       .map(nonce => RewriteLineage.sha256Utf8(s"$witnessBinding\n$nonce"))
-    val witnessPath = if (attempt.nonEmpty) pair.get.parent.path else path
+    val witnessPath = if (managedRoot.nonEmpty) pair.get.parent.path else path
     require(
       StreamingDependencyWitness.pendingMaterializedReceipt(spark, witnessPath) == witness,
       "Reserved CREATE witness differs"
@@ -679,8 +680,7 @@ private[commands] object ReservedCreate {
       if (clusters.isEmpty) None
       else Some(ClusterBySpec(clusters.map(c => Expressions.column(s"`${c.replace("`", "``")}`"))))
     val configured = DeltaConfigs.validateConfigurations(
-      properties.updated(Key, binding) ++ pair.map(group => PairKey -> group.token) ++ consumed.map(ConsumedKey -> _) ++
-        attempt.map(ManagedAttemptKey -> _)
+      properties.updated(Key, binding) ++ pair.map(group => PairKey -> group.token) ++ consumed.map(ConsumedKey -> _)
     )
     val props =
       if (spec.nonEmpty) configured ++ ClusteredTableUtils.getTableFeatureProperties(configured) else configured
@@ -730,8 +730,7 @@ private[commands] object ReservedCreate {
       path: String,
       target: Snapshot,
       binding: String,
-      preservePairIntent: Option[Pair] = None,
-      managedRoot: Option[Path] = None
+      preservePairIntent: Option[Pair] = None
   ): Unit = {
     val properties = target.metadata.configuration
     require(target.version == 0L && properties.contains(Key), "Reserved CREATE generation changed")
@@ -742,9 +741,8 @@ private[commands] object ReservedCreate {
     require(version == 0L, "Missing reserved CREATE commit")
     val txns = actions.collect { case info: CommitInfo => info.txnId }.flatten
     require(txns.size == 1, "Missing reserved CREATE transaction identity")
-    val receiptPath = managedReceiptPath(spark, path, target, preservePairIntent, managedRoot)
-    val marker      = receipt(spark, receiptPath, token)
-    val witness     = StreamingDependencyWitness.pendingMaterializedReceipt(spark, path)
+    val marker  = receipt(spark, path, token)
+    val witness = StreamingDependencyWitness.pendingMaterializedReceipt(spark, path)
     require(
       properties.get(Key).contains(binding) && matches(
         spark,
@@ -757,21 +755,18 @@ private[commands] object ReservedCreate {
     val root = target.deltaLog.dataPath
     val fs   = root.getFileSystem(spark.sessionState.newHadoopConf())
     require(!fs.getFileLinkStatus(root).isSymlink, "Reserved CREATE path is a symlink")
-    val preserved = preservePairIntent
-      .filter(_ => managedRoot.isEmpty)
-      .map { pair =>
-        val bytes  = pairBytes(spark, pair)
-        val intent = new Path(root, PairIntent)
-        require(
-          pair.binding == binding && pair.parent.path == StreamingTableMetadata.normalizePath(spark, path) &&
-            pair.parent.tableId == target.metadata.id && pair.parent.writeToken == token &&
-            properties.get(PairKey).contains(pair.token) &&
-            matches(spark, pairPath(spark, pair.token), bytes) && matches(spark, intent, bytes),
-          "Reserved parent CREATE intent changed"
-        )
-        intent -> bytes
-      }
-      .toMap
+    val preserved = preservePairIntent.map { pair =>
+      val bytes  = pairBytes(spark, pair)
+      val intent = new Path(root, PairIntent)
+      require(
+        pair.binding == binding && pair.parent.path == StreamingTableMetadata.normalizePath(spark, path) &&
+          pair.parent.tableId == target.metadata.id && pair.parent.writeToken == token &&
+          properties.get(PairKey).contains(pair.token) &&
+          matches(spark, pairPath(spark, pair.token), bytes) && matches(spark, intent, bytes),
+        "Reserved parent CREATE intent changed"
+      )
+      intent -> bytes
+    }.toMap
     val log = new Path(root, "_delta_log")
     val files = actions.collect { case add: AddFile =>
       val relative = new Path(new java.net.URI(add.path))
@@ -821,29 +816,7 @@ private[commands] object ReservedCreate {
       )
       StreamingDependencyWitness.discardMaterializedCreate(spark, path)
     }
-    retire(spark, receiptPath, token)
-  }
-
-  def managedReceiptPath(
-      spark: SparkSession,
-      path: String,
-      target: Snapshot,
-      pair: Option[Pair],
-      managedRoot: Option[Path]
-  ): String = {
-    val attempt = target.metadata.configuration.get(ManagedAttemptKey)
-    require(attempt.isDefined == managedRoot.isDefined, "Reserved CREATE staging layout changed")
-    managedRoot.fold(path) { root =>
-      val group = pair.getOrElse(throw new IllegalArgumentException("Managed staging requires a reserved pair"))
-      require(
-        group.parent.tableId == target.metadata.id &&
-          target.metadata.configuration.get(CreateCommitReceipt.TokenKey).contains(group.parent.writeToken) &&
-          target.metadata.configuration.get(PairKey).contains(group.token) &&
-          discoverPair(spark, group.binding, path, group.child.path, Some(root)).contains(group),
-        "Managed CREATE generation differs from its reservation"
-      )
-      managedAttempt(root, group, attempt.get).toString
-    }
+    retire(spark, path, token)
   }
 
   def retire(spark: SparkSession, path: String, token: String): Unit = {
