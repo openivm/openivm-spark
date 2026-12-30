@@ -10,6 +10,7 @@ import org.openivm.spark.common.{
   FeatureGate,
   MvCatalog,
   RefreshPolicy,
+  RefreshTypeCode,
   RewriteLineage
 }
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
@@ -30,7 +31,7 @@ class HiddenMvApprovalSpec extends IvmParitySpecBase("hidden-mv-approval") with 
     val parent    = TableIdentifier("hma_parent", Some("default"))
     val child     = TableIdentifier("hma_child", Some("default"))
     val plan      = spark.sql(body).queryExecution.analyzed
-    val split     = ClockFreeCore.split(spark, body, plan).get
+    val split     = HiddenMvDefinition.admit(spark, child, body, plan, Nil).get
     val (names, schemas, _, _) = MvCommandHelper.collectSourceSchemas(plan)
     val cut                    = CdfCreateSnapshots.capture(spark, names, schemas, Nil, plan)
     val parentScope            = DeltaInputPlan.inspect(spark, spark.sessionState.sqlParser.parsePlan(statement)).get
@@ -94,5 +95,20 @@ class HiddenMvApprovalSpec extends IvmParitySpecBase("hidden-mv-approval") with 
           }
       }
     } finally DeltaInputPlan.release(spark, handle)
+  }
+
+  it("refuses a clock-free core whose incremental refresh type still fails STRICT eligibility") {
+    sql("CREATE TABLE hma_tied_source (id INT, grp INT, amount BIGINT) USING DELTA")
+    sql("INSERT INTO hma_tied_source VALUES (1, 1, 10), (2, 1, 10)")
+    val child = TableIdentifier("hma_tied_child", Some("default"))
+    val core  = "SELECT id, ROW_NUMBER() OVER (PARTITION BY grp ORDER BY amount) AS rn FROM hma_tied_source"
+    val body  = s"WITH core AS ($core) SELECT id, rn, current_timestamp() AS tick FROM core"
+    val plan  = spark.sql(body).queryExecution.analyzed
+    assert(ClockFreeCore.split(spark, body, plan).nonEmpty)
+    val compiled = MvDryCompile.dryCompile(spark, child, core, policy = RefreshPolicy.IncrementalStrict)
+    assert(compiled.classification.refreshType != RefreshTypeCode.FullRefresh)
+    assert(HiddenMvDefinition.admit(spark, child, body, plan, Nil).isEmpty)
+    assert(MvCatalog.lookupStored(spark, child).isEmpty)
+    assert(!spark.catalog.tableExists("default.hma_tied_child"))
   }
 }
