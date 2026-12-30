@@ -3046,7 +3046,12 @@ every input is bounded:
   count per branch. Each refresh pins each input independently and adds the
   counts. `COUNT(*)` counts every row, including duplicates and NULL-valued rows;
   `COUNT(column)` excludes NULL values. Empty branches contribute zero. This split
-  does not apply to `COUNT(DISTINCT column)` or `UNION DISTINCT`.
+  does not apply to `COUNT(DISTINCT column)` or `UNION DISTINCT`. A single scalar
+  `MIN(column)` or `MAX(column)` over the same branches similarly combines their
+  independently maintained extrema. Empty or all-null branches contribute NULL;
+  the result is NULL if every branch does. Deleting a saved extremum can rebuild
+  only that branch's summary. This split does not apply to `SUM`, whose partial
+  sums can overflow even when the combined result would fit.
   A grouped inner equijoin of two distinct direct inputs on matching INT or
   BIGINT columns can also use independent state. Each side groups by its join
   key and its own grouping columns (boolean, INT, BIGINT, binary-collated
