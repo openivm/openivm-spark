@@ -4,8 +4,8 @@ import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.{DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.expressions.Literal.TrueLiteral
 import org.apache.spark.sql.catalyst.util.CharVarcharUtils
-import org.apache.spark.sql.delta.{DeltaLog, DeltaOperations, Snapshot}
-import org.apache.spark.sql.delta.actions.AddFile
+import org.apache.spark.sql.delta.{DeltaLog, DeltaOperations, OptimisticTransaction, Snapshot}
+import org.apache.spark.sql.delta.actions.{Action, AddCDCFile, AddFile}
 import org.apache.spark.sql.delta.commands.{
   DeletionVectorBitmapGenerator,
   DeletionVectorUtils,
@@ -13,15 +13,15 @@ import org.apache.spark.sql.delta.commands.{
 }
 import org.apache.spark.sql.delta.commands.cdc.CDCReader
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
+import org.apache.spark.sql.delta.util.DeltaFileOperations
 import org.apache.spark.sql.execution.metric.SQLMetrics
 import org.apache.spark.sql.functions.{array, col, explode, lit}
 
 /** Replaces stored rows whose positions a refresh already knows.
   *
-  * A keyed MERGE scans every file of the view for the stored rows of the changed keys, then each file that holds one
-  * twice more: for the change feed, and for the deletion vectors. The refresh has read those same rows to find which
-  * keys changed. If it keeps their file and row index, the same commit (deletion vectors on the touched files, the new
-  * rows, and both sides of the change feed) needs no scan of the view at all.
+  * The refresh already reads changed keys and their old rows for comparison. Keep their positions to publish CDF
+  * from those rows rather than rescan the target for delete images. With deletion vectors, data files need no reread;
+  * otherwise read only mixed files, writing survivors as data (not change images).
   */
 private[commands] object LocatedReplace {
   private val File     = "openivm_stored_file"
@@ -31,6 +31,14 @@ private[commands] object LocatedReplace {
   // Beyond these sizes the scans are a small part of the MERGE.
   private val MaxRows  = 1L << 20
   private val MaxFiles = 10000L
+
+  private def simpleProtocol(head: Snapshot): Boolean =
+    head.protocol.writerFeatures match {
+      case Some(features) => features.subsetOf(Set("appendOnly", "invariants", "changeDataFeed", "deletionVectors"))
+      // Legacy CDF protocol makes generated columns available even for ordinary tables that have none.
+      case None => head.protocol.minReaderVersion == 1 && head.protocol.minWriterVersion <= 4 &&
+          !head.metadata.schema.exists(_.metadata.contains("delta.generationExpression"))
+    }
 
   /** The rows of `stored`, the table at `head`, with their positions, or None where only a MERGE may replace them. */
   def locate(
@@ -44,14 +52,11 @@ private[commands] object LocatedReplace {
     val names = Set(File, Position, "_metadata", CDCReader.CDC_TYPE_COLUMN_NAME)
     val eligible = (allowDistributed || spark.sparkContext.isLocal) && recomputed <= MaxRows &&
       head.checksumOpt.fold(head.numOfFiles)(_.numFiles) <= MaxFiles &&
-      conf.getConf(DeltaSQLConf.MERGE_USE_PERSISTENT_DELETION_VECTORS) &&
       conf.getConf(DeltaSQLConf.DELETION_VECTORS_USE_METADATA_ROW_INDEX) &&
       conf.getConf(DeltaSQLConf.DELTA_IDEMPOTENT_DML_TXN_APP_ID).isEmpty &&
       conf.getConf(DeltaSQLConf.DELTA_IDEMPOTENT_DML_TXN_VERSION).isEmpty &&
-      DeletionVectorUtils.deletionVectorsWritable(head) && CDCReader.isCDCEnabledOnTable(head.metadata, spark) &&
-      head.protocol.writerFeatures.exists(
-        _.subsetOf(Set("appendOnly", "invariants", "changeDataFeed", "deletionVectors"))
-      ) &&
+      CDCReader.isCDCEnabledOnTable(head.metadata, spark) &&
+      simpleProtocol(head) &&
       head.metadata.partitionColumns.isEmpty && !stored.columns.exists(c => names.exists(_.equalsIgnoreCase(c))) &&
       head.metadata.schema.forall(f => CharVarcharUtils.getRawType(f.metadata).isEmpty)
     if (!eligible) None
@@ -127,54 +132,128 @@ private[commands] object LocatedReplace {
         "The target changed after its rows were located"
       )
       val files = txn.snapshot.allFiles.collect().toSeq
-      if (files.exists(_.numPhysicalRecords.isEmpty)) None
+      val vectors = spark.sessionState.conf.getConf(DeltaSQLConf.MERGE_USE_PERSISTENT_DELETION_VECTORS) &&
+        DeletionVectorUtils.deletionVectorsWritable(head)
+      val conf = spark.sessionState.conf
+      if (
+        files.exists(_.numPhysicalRecords.isEmpty) || (!vectors && (
+          files.exists(_.deletionVector != null) || conf.ignoreMissingFiles || conf.ignoreCorruptFiles ||
+            !conf.getConf(DeltaSQLConf.DELTA_COLLECT_STATS)
+        ))
+      ) None
       else {
         DeltaLog.assertRemovable(txn.snapshot)
         txn.readWholeTable()
         txn.trackFilesRead(files)
-        val (retired, deleted, count) = retire(spark, log, txn, files, removed)
-        // Delta routes tagged rows to change files and untagged rows to the new snapshot. Without a removed row the
-        // feed reads the new files themselves.
-        val kind = CDCReader.CDC_TYPE_COLUMN_NAME
-        val output =
-          if (count == 0) rows
-          else {
-            val inserted =
-              rows.withColumn(kind, explode(array(lit(null).cast("string"), lit(CDCReader.CDC_TYPE_INSERT))))
-            this.rows(removed).withColumn(kind, lit(CDCReader.CDC_TYPE_DELETE_STRING)).unionByName(inserted)
+        val retirement = if (vectors) {
+          val (actions, deleted, count) = retire(spark, log, txn, files, removed)
+          Some(Retirement(actions, deleted, count, None, 0L))
+        } else rewriteMixed(log, txn, files, removed)
+        retirement.map { result =>
+          // Delta routes tagged rows to change files and untagged rows to the new snapshot. Without a removed row the
+          // feed reads the new files themselves.
+          val kind = CDCReader.CDC_TYPE_COLUMN_NAME
+          val output =
+            if (result.deleted == 0L) rows
+            else {
+              val inserted =
+                rows.withColumn(kind, explode(array(lit(null).cast("string"), lit(CDCReader.CDC_TYPE_INSERT))))
+              val changes =
+                this.rows(removed).withColumn(kind, lit(CDCReader.CDC_TYPE_DELETE_STRING)).unionByName(inserted)
+              result.survivors.fold(changes)(kept =>
+                changes.unionByName(kept.withColumn(kind, lit(null).cast("string")))
+              )
+            }
+          val written = txn.writeFiles(output.coalesce(writers))
+          val data    = written.collect { case f: AddFile => f }
+          if (!vectors) {
+            require(data.forall(_.numLogicalRecords.nonEmpty), "Missing row counts for rewritten window files")
+            require(result.deleted == 0L || written.exists(_.isInstanceOf[AddCDCFile]), "Missing window change files")
           }
-        val written  = txn.writeFiles(output.coalesce(writers))
-        val inserted = written.collect { case f: AddFile => f.numLogicalRecords.getOrElse(0L) }.sum
-        // Readers of the log tell an insert-only MERGE, and one without an effect, by the target metrics. Delta fails
-        // the commit of a MERGE that counts no source rows.
-        val metrics = Map(
-          "operationNumSourceRows" -> inserted,
-          "numSourceRows"          -> inserted,
-          "numTargetRowsInserted"  -> inserted,
-          "numTargetRowsUpdated"   -> 0L,
-          "numTargetRowsDeleted"   -> deleted
-        ).map { case (name, value) =>
-          val metric = SQLMetrics.createMetric(spark.sparkContext, name)
-          metric.set(value)
-          name -> metric
+          val inserted = data.map(_.numLogicalRecords.getOrElse(0L)).sum - result.copied
+          require(inserted >= 0L, "Cannot account for surviving and inserted window rows")
+          // Readers of the log tell an insert-only MERGE, and one without an effect, by the target metrics. Delta fails
+          // the commit of a MERGE that counts no source rows.
+          val metrics = Map(
+            "operationNumSourceRows" -> inserted,
+            "numSourceRows"          -> inserted,
+            "numTargetRowsInserted"  -> inserted,
+            "numTargetRowsUpdated"   -> 0L,
+            "numTargetRowsDeleted"   -> result.deleted,
+            "numTargetRowsCopied"    -> result.copied
+          ).map { case (name, value) =>
+            val metric = SQLMetrics.createMetric(spark.sparkContext, name)
+            metric.set(value)
+            name -> metric
+          }
+          txn.registerSQLMetrics(spark, metrics)
+          val operation = DeltaOperations.Merge(
+            None,
+            None,
+            None,
+            None,
+            Seq(DeltaOperations.MergePredicate(None, "delete")),
+            Seq(DeltaOperations.MergePredicate(None, "insert")),
+            Nil
+          )
+          txn.commitIfNeeded(result.actions ++ written, operation)
+          result.count
         }
-        txn.registerSQLMetrics(spark, metrics)
-        val operation = DeltaOperations.Merge(
-          None,
-          None,
-          None,
-          None,
-          Seq(DeltaOperations.MergePredicate(None, "delete")),
-          Seq(DeltaOperations.MergePredicate(None, "insert")),
-          Nil
-        )
-        txn.commitIfNeeded(retired ++ written, operation)
-        Some(count)
       }
     }
     // Direct commits bypass Delta's normal cache refresh after a write.
     touched.foreach(_ => spark.catalog.refreshByPath(log.dataPath.toString))
     touched
+  }
+
+  private final case class Retirement(
+      actions: Seq[Action],
+      deleted: Long,
+      count: Int,
+      survivors: Option[DataFrame],
+      copied: Long
+  )
+
+  private def rewriteMixed(
+      log: DeltaLog,
+      txn: OptimisticTransaction,
+      files: Seq[AddFile],
+      removed: DataFrame
+  ): Option[Retirement] = {
+    val byName = DMLWithDeletionVectorsHelper.generateCandidateFileMap(log.dataPath, files)
+    // Count distinct positions: repeated copies of one position cannot prove that the whole file is removed.
+    val counts =
+      removed.select(File, Position).distinct().groupBy(col(File)).count().limit((MaxFiles + 1).toInt).collect().toSeq
+    if (counts.size > MaxFiles) return None
+    val matched = counts.map { row =>
+      val file = byName.get(DeltaFileOperations.absolutePath(log.dataPath.toString, row.getString(0)).toString)
+      file.filter(_.numPhysicalRecords.exists(_ >= row.getLong(1))).map(_ -> row.getLong(1))
+    }
+    if (matched.exists(_.isEmpty)) return None
+    val touched = matched.flatten
+    if (touched.map(_._1.path).distinct.size != touched.size) return None
+    val mixed = touched.filter { case (file, n) => file.numPhysicalRecords.get != n }
+    if (mixed.map(_._1.numPhysicalRecords.get).sum > MaxRows) return None
+    val survivors =
+      if (mixed.isEmpty) None
+      else
+        Some {
+          val rows = log.createDataFrame(txn.snapshot, mixed.map(_._1).toList, isStreaming = false)
+          val located = rows.select(
+            rows.columns.toSeq.map(c => rows.col(DistinctPresence.quote(c))) :+
+              col("_metadata.file_path").as(File) :+ col("_metadata.row_index").as(Position): _*
+          )
+          this.rows(located.join(removed.select(File, Position), Seq(File, Position), "left_anti"))
+        }
+    Some(
+      Retirement(
+        touched.map(_._1.remove),
+        touched.map(_._2).sum,
+        touched.size,
+        survivors,
+        mixed.map { case (file, n) => file.numPhysicalRecords.get - n }.sum
+      )
+    )
   }
 
   // The file actions that remove the located rows, how many rows that is, and from how many files.
