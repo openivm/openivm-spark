@@ -197,7 +197,7 @@ private[commands] object CreateRecoveryProof {
     spark.catalog.currentCatalog() == "spark_catalog" && name.catalog.forall(_ == "spark_catalog")
 
   def supportsWrapper(spark: SparkSession, name: TableIdentifier): Boolean =
-    sessionCatalog(spark, name) && !FeatureGate
+    HiddenMvTarget.active(name).isEmpty && sessionCatalog(spark, name) && !FeatureGate
       .deltaCatalogEnabled(spark) && FeatureGate.stateSyncUri(spark).nonEmpty &&
       LakehouseRoots.managedTablesRoot(spark, name.database).isEmpty
 

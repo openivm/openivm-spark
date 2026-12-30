@@ -3043,7 +3043,7 @@ private[commands] object MvCommandHelper {
   /** Backtick-quoted SQL identifier, including optional catalog and database. */
   def sqlIdent(id: TableIdentifier): String = {
     val parts = id.catalog.toSeq ++ id.database.toSeq ++ Seq(id.table)
-    parts.map(p => s"`${p.replace("`", "``")}`").mkString(".")
+    HiddenMvTarget.sql(id).getOrElse(parts.map(p => s"`${p.replace("`", "``")}`").mkString("."))
   }
 
   /** Snapshot-pin fields for an `[openivm-mv]` classification line, in one
@@ -3627,19 +3627,21 @@ private[commands] object MvCommandHelper {
     * database of its notebooks, so a view named without a schema still lives
     * in `Tables/dbo`. */
   def mvLocation(spark: SparkSession, id: TableIdentifier): String =
-    LakehouseRoots.managedTablesRoot(spark, id.database) match {
-      case Some(root) =>
-        // The catalog keeps a table named without a database in the current database.
-        val folder = id.database match {
-          case Some(db) => Some(managedFolder(spark, root, db).getOrElse(db))
-          case None     => managedFolder(spark, root, spark.catalog.currentDatabase)
-        }
-        s"${root.stripSuffix("/")}/${folder.fold(id.table)(f => s"$f/${id.table}")}"
-      case None =>
-        val segment   = id.database.fold(id.table)(db => s"$db/${id.table}")
-        val warehouse = spark.conf.get("spark.sql.warehouse.dir").stripSuffix("/")
-        s"$warehouse/_ivm/views/$segment"
-    }
+    HiddenMvTarget
+      .path(id)
+      .getOrElse(LakehouseRoots.managedTablesRoot(spark, id.database) match {
+        case Some(root) =>
+          // The catalog keeps a table named without a database in the current database.
+          val folder = id.database match {
+            case Some(db) => Some(managedFolder(spark, root, db).getOrElse(db))
+            case None     => managedFolder(spark, root, spark.catalog.currentDatabase)
+          }
+          s"${root.stripSuffix("/")}/${folder.fold(id.table)(f => s"$f/${id.table}")}"
+        case None =>
+          val segment   = id.database.fold(id.table)(db => s"$db/${id.table}")
+          val warehouse = spark.conf.get("spark.sql.warehouse.dir").stripSuffix("/")
+          s"$warehouse/_ivm/views/$segment"
+      })
 
   /** The folder directly under the managed `root` that the catalog keeps the tables of `database` in, as its location
     * reports. None when the catalog does not know the database or keeps it elsewhere.
@@ -4927,6 +4929,8 @@ case class CreateMaterializedViewCommand(
     }
 
   private def statement(spark: SparkSession): Seq[Row] = {
+    HiddenMvTarget.requireProperties(name, properties)
+    HiddenMvTarget.requireAccess(spark, name)
     LakehouseRoots.bind(spark, name, "Materialized view")
     OpenIvmStateSync.checkWriter(spark)
     // A statement may name a view the way a managed lakehouse reports it; act on the name its row was published with.
@@ -6302,9 +6306,10 @@ case class CreateMaterializedViewCommand(
     }
     if (replaced.isEmpty && archived.isEmpty && usesBackingDataTable && MvCatalog.relationExists(spark, sqlIdent(name)))
       throw new AnalysisException("TABLE_OR_VIEW_ALREADY_EXISTS", Map("relationName" -> sqlIdent(name)))
-    val skipCreate =
-      replaced.isEmpty && archived.isEmpty && recovery.isEmpty && sourceRules.values.exists(_.policy.skip) &&
-        LakehouseRoots.managedTablesRoot(spark, dataIdent.database).isEmpty
+    val hiddenTarget = HiddenMvTarget.active(name)
+    val skipCreate = hiddenTarget.nonEmpty ||
+      (replaced.isEmpty && archived.isEmpty && recovery.isEmpty && sourceRules.values.exists(_.policy.skip) &&
+        LakehouseRoots.managedTablesRoot(spark, dataIdent.database).isEmpty)
     // A missing Delta log cannot identify files left at a skipped-input target.
     if (skipCreate) {
       val path = new Path(dataLocation)
@@ -6457,7 +6462,7 @@ case class CreateMaterializedViewCommand(
         dataIdent,
         dataLocation,
         reservationProof,
-        reservationProof.reservation(scope.digest)
+        hiddenTarget.map(_.pair.binding).getOrElse(reservationProof.reservation(scope.digest))
       )
     }
     if (replaced.isEmpty && !reservedTarget)
@@ -6854,7 +6859,7 @@ case class CreateMaterializedViewCommand(
           meta.properties(StreamingDependencyWitness.SourcesKey)
         )
     val namedProps       = userProps.keySet.map(_.toLowerCase(java.util.Locale.ROOT))
-    val createWriteToken = UUID.randomUUID().toString
+    val createWriteToken = hiddenTarget.map(_.pair.child.writeToken).getOrElse(UUID.randomUUID().toString)
     val requiredDataTableProps =
       Map(CreateCommitReceipt.TokenKey -> createWriteToken) ++ wrapperGeneration ++ proofRequired ++
         FeatureGate.mvDataTblProperties(spark, effectiveClusterCols.getOrElse(Nil)) ++
@@ -6890,7 +6895,7 @@ case class CreateMaterializedViewCommand(
       val tblProps = renderTableProperties(dataTableProps)
       if (tblProps.nonEmpty) s"TBLPROPERTIES (${tblProps.mkString(", ")}) " else ""
     }
-    val managedRoot       = LakehouseRoots.managedTablesRoot(spark, dataIdent.database)
+    val managedRoot = if (hiddenTarget.nonEmpty) None else LakehouseRoots.managedTablesRoot(spark, dataIdent.database)
     val managedDataTarget = managedRoot.map(_ => dataIdent)
     // A lakehouse discovers the public name as soon as the first _delta_log directory appears, even
     // if the job is cancelled before version zero. Keep the unnamed CTAS outside Tables until it has
@@ -7060,7 +7065,7 @@ case class CreateMaterializedViewCommand(
         if (protectBeforeLoad) awaitPreparation()
       }
       def registerData(): Unit =
-        try {
+        if (hiddenTarget.isEmpty) try {
           profile.timeStep(
             "create_mv_catalog_registration",
             s"data_table=${sqlIdent(dataIdent)}"
@@ -7311,8 +7316,11 @@ case class CreateMaterializedViewCommand(
                             partitionColumns,
                             effectiveClusterCols.getOrElse(Nil),
                             requiredColumns,
-                            reservationProof.reservation(DeltaInputs.definition(watermarkProps)),
-                            createBinding
+                            hiddenTarget
+                              .map(_.pair.binding)
+                              .getOrElse(reservationProof.reservation(DeltaInputs.definition(watermarkProps))),
+                            createBinding,
+                            hiddenTarget.map(_.pair)
                           )
                         } else spark.sql(loadSql)
                       }
@@ -7548,7 +7556,7 @@ case class CreateMaterializedViewCommand(
           )
         } else None
 
-        def registerView(): Unit = publicView.foreach { view =>
+        def registerView(): Unit = publicView.filter(_ => hiddenTarget.isEmpty).foreach { view =>
           profile.timeStep("create_mv_user_view", s"having=$isHavingViewIncremental;top_k=${topKViewSuffix.nonEmpty}") {
             val select        = view.text
             val viewSql       = view.ddl(name)
@@ -7586,7 +7594,7 @@ case class CreateMaterializedViewCommand(
         }
 
         def recordDirectGeneration(): Unit =
-          if (!usesBackingDataTable && !reusedDeltaPath && managedParents.isEmpty)
+          if (hiddenTarget.isEmpty && !usesBackingDataTable && !reusedDeltaPath && managedParents.isEmpty)
             RestoredGeneration.record(spark, name, dataLocation, writtenDataTableId.get, replaced, None)
         if (replaced.isEmpty) {
           registerView()
@@ -7778,7 +7786,9 @@ case class CreateMaterializedViewCommand(
                       dataIdent,
                       dataLocation,
                       reservationProof,
-                      reservationProof.reservation(DeltaInputs.definition(watermarkProps))
+                      hiddenTarget
+                        .map(_.pair.binding)
+                        .getOrElse(reservationProof.reservation(DeltaInputs.definition(watermarkProps)))
                     )
                   }
                   cleanupFailedCreateArtifacts(spark, name, dataIdent, dataLocation, writtenDataTableId, removeReserved)
@@ -8231,6 +8241,7 @@ case class RefreshMaterializedViewCommand(
   }
 
   private def statement(spark: SparkSession): Seq[Row] = {
+    HiddenMvTarget.requireAccess(spark, name)
     LakehouseRoots.bind(spark, name, "Materialized view")
     OpenIvmStateSync.checkWriter(spark)
     val discovery = new MvCatalog.LegacyDiscovery
@@ -22928,9 +22939,10 @@ private[spark] object MaterializedViewLifecycle extends org.apache.spark.interna
       publicPresent: Boolean,
       resolvedDelta: Option[DeltaTableV2],
       resolvedViewHash: Option[String],
-      resolvedProjection: Option[DeltaLog]
+      resolvedProjection: Option[DeltaLog],
+      privateOwned: Boolean = false
   ) {
-    def owned: Boolean = publicOwned && dataOwned
+    def owned: Boolean = (publicOwned || privateOwned) && dataOwned
   }
 
   /** Probe the live relation and storage an MV registration names. A relation replaced or
@@ -22949,6 +22961,19 @@ private[spark] object MaterializedViewLifecycle extends org.apache.spark.interna
   ): LiveOwnership = {
     import MvCommandHelper._
 
+    if (HiddenMvTarget.owns(spark, name, meta))
+      return LiveOwnership(
+        false,
+        true,
+        true,
+        meta.properties.get(MvMetadata.TargetDeltaTableIdKey),
+        "",
+        false,
+        None,
+        None,
+        None,
+        privateOwned = true
+      )
     val snapshot    = DeltaLog.forTable(spark, new Path(meta.location)).update()
     val dataPresent = snapshot.version >= 0L
     val dataOwned = dataPresent &&
@@ -23056,6 +23081,7 @@ private[spark] object MaterializedViewLifecycle extends org.apache.spark.interna
     */
   def detached(spark: SparkSession, name: TableIdentifier, meta: MvMetadata): Boolean = {
     import MvCommandHelper._
+    if (HiddenMvTarget.owns(spark, name, meta)) return false
     // A metastore lookup, never an analysis of the view: this runs before every refresh. A managed lakehouse refuses
     // the schema an upstream's dependency key spells in that lookup, and answers under the name SQL resolves (#430).
     def registered(id: TableIdentifier): Boolean =
@@ -23642,6 +23668,7 @@ case class DropMaterializedViewCommand(
   private def dropView(spark: SparkSession): Seq[Row] = {
     import MvCommandHelper._
 
+    HiddenMvTarget.requireAccess(spark, name)
     LakehouseRoots.bind(spark, name, "Materialized view")
     OpenIvmStateSync.checkWriter(spark)
     // A statement may name a view the way a managed lakehouse reports it; act on the name its row was published with.
