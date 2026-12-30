@@ -67,6 +67,13 @@ copy unchanged rows from mixed files; declare `PARTITIONED BY (sale_day)` on
 the view itself when daily partitions fit the workload. Refresh does not
 change an existing target's layout.
 
+For strict incremental projections with a single left join on a published
+equality key, a change to only the lookup table can identify affected keys
+from the lookup change feed without scanning the preserved table to discover
+them. The repair still evaluates the original join and filters for those
+keys and publishes only the exact output changes. Null lookup keys name
+affected rows only for null-safe equality (`<=>`).
+
 The optional `openivm.contract.notNullColumns` property declares physical
 Delta `NOT NULL` constraints. Its value is a JSON array of distinct, top-level
 output names. The initial load and subsequent writes must satisfy those
