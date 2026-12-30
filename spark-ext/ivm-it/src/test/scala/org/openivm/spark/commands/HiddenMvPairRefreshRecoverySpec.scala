@@ -1,7 +1,6 @@
 package org.openivm.spark.commands
 
-import java.nio.charset.StandardCharsets.UTF_8
-import java.nio.file.{Files, Paths}
+import java.nio.file.Paths
 
 import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.catalyst.TableIdentifier
@@ -23,13 +22,14 @@ object HiddenMvPairRefreshRecoveryDriver {
       val parentSql = HiddenMvPairRecoveryDriver.parentSql
       val parent    = TableIdentifier("hpr_parent", Some("default"))
       val child     = TableIdentifier("hpr_child", Some("default"))
-      val pair = ReservedCreate.recoverPair(
-        spark,
-        new String(Files.readAllBytes(root.resolve("token")), UTF_8),
-        parentSql,
-        root.resolve("parent").toUri.toString,
-        root.resolve("child").toUri.toString
-      )
+      val pair = ReservedCreate
+        .discoverPair(
+          spark,
+          parentSql,
+          root.resolve("parent").toUri.toString,
+          root.resolve("child").toUri.toString
+        )
+        .get
       val operation                 = RewriteLineage.sha256Utf8("refresh:" + pair.binding)
       def halt(point: String): Unit = if (phase == "crash" && stop == point) Runtime.getRuntime.halt(73)
       if (phase == "crash") {

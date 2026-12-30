@@ -1,7 +1,6 @@
 package org.openivm.spark.commands
 
-import java.nio.charset.StandardCharsets.UTF_8
-import java.nio.file.{Files, Paths}
+import java.nio.file.Paths
 
 import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.{DataFrame, SparkSession}
@@ -59,25 +58,15 @@ object HiddenMvPairRecoveryDriver {
         )
         spark.sql("INSERT INTO hpr_source VALUES (1, 10), (1, 20), (2, 5)")
       } else spark.sql(s"CREATE TABLE hpr_source USING DELTA LOCATION '$sourcePath'")
-      val parent     = TableIdentifier("hpr_parent", Some("default"))
-      val child      = TableIdentifier("hpr_child", Some("default"))
-      val parentPath = root.resolve("parent").toUri.toString
-      val childPath  = root.resolve("child").toUri.toString
-      val pair = if (phase == "crash") {
-        val reserved = ReservedCreate.reservePair(spark, parentSql, parentPath, childPath)
-        Files.write(root.resolve("token"), reserved.token.getBytes(UTF_8))
-        reserved
-      } else
-        ReservedCreate.recoverPair(
-          spark,
-          new String(Files.readAllBytes(root.resolve("token")), UTF_8),
-          parentSql,
-          parentPath,
-          childPath
-        )
+      val parent                    = TableIdentifier("hpr_parent", Some("default"))
+      val child                     = TableIdentifier("hpr_child", Some("default"))
+      val parentPath                = root.resolve("parent").toUri.toString
+      val childPath                 = root.resolve("child").toUri.toString
+      val pair                      = ReservedCreate.reserveDiscoverablePair(spark, parentSql, parentPath, childPath)
       def halt(point: String): Unit = if (phase == "crash" && stop == point) Runtime.getRuntime.halt(73)
-      val operation                 = RewriteLineage.sha256Utf8(pair.binding)
-      if (phase == "crash") {
+      halt("reserved")
+      val operation = RewriteLineage.sha256Utf8(pair.binding)
+      if (ReservedCreate.recoverInput(spark, pair, operation).isEmpty) {
         val plan                   = spark.sql(coreSql).queryExecution.analyzed
         val (names, schemas, _, _) = MvCommandHelper.collectSourceSchemas(plan)
         val cut                    = CdfCreateSnapshots.capture(spark, names, schemas, Nil, plan)
@@ -175,7 +164,7 @@ object HiddenMvPairRecoveryDriver {
 }
 
 class HiddenMvPairRecoverySpec extends AnyFunSpec {
-  Seq("inputs", "child-write", "child-published", "consumed", "parent-written").foreach { point =>
+  Seq("reserved", "inputs", "child-write", "child-published", "consumed", "parent-written").foreach { point =>
     it(s"recovers the same private core and clock layer in a fresh JVM after $point") {
       PairRecoveryJvm.run("org.openivm.spark.commands.HiddenMvPairRecoveryDriver", point)
     }

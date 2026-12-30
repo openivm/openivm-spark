@@ -34,6 +34,7 @@ private[commands] object ReservedCreate {
   val PairKey              = "openivm.create.reservedPair"
   val ConsumedKey          = "openivm.hiddenCore.consumed"
   private val MaxPairBytes = 65536
+  private val PairIntent   = "_openivm-pair-create-v1"
 
   final case class Member(path: String, tableId: String, writeToken: String)
   final case class Pair(token: String, binding: String, parent: Member, child: Member)
@@ -349,9 +350,49 @@ private[commands] object ReservedCreate {
       parentPath: String,
       childPath: String
   ): Pair = {
-    val path = pairPath(spark, token)
+    val pair = readPair(spark, pairPath(spark, token), binding, parentPath, childPath)
+    require(pair.token == token, "CREATE pair token changed")
+    pair
+  }
+
+  /** The parent-local intent is written before either member. It survives an unpublished CREATE and is
+    * removed with the parent's storage, so DROP followed by CREATE cannot reuse the old physical identities.
+    */
+  def reserveDiscoverablePair(spark: SparkSession, binding: String, parentPath: String, childPath: String): Pair =
+    RefreshMutex.withLock("hidden-pair:" + StreamingTableMetadata.normalizePath(spark, parentPath)) {
+      discoverPair(spark, binding, parentPath, childPath).getOrElse {
+        val pair = reservePair(spark, binding, parentPath, childPath)
+        val path = new Path(pair.parent.path, PairIntent)
+        StreamingTableMetadata.writeNewAtomically(
+          path.getFileSystem(spark.sessionState.newHadoopConf()),
+          path,
+          pairBytes(spark, pair)
+        )
+        pair
+      }
+    }
+
+  def discoverPair(spark: SparkSession, binding: String, parentPath: String, childPath: String): Option[Pair] = {
+    val path = new Path(parentPath, PairIntent)
     val fs   = path.getFileSystem(spark.sessionState.newHadoopConf())
-    require(fs.getFileStatus(path).getLen <= MaxPairBytes, "Oversized CREATE pair reservation")
+    if (!fs.exists(path)) None
+    else {
+      val pair = readPair(spark, path, binding, parentPath, childPath)
+      require(matches(spark, pairPath(spark, pair.token), pairBytes(spark, pair)), "Missing CREATE pair reservation")
+      Some(pair)
+    }
+  }
+
+  private def readPair(
+      spark: SparkSession,
+      path: Path,
+      binding: String,
+      parentPath: String,
+      childPath: String
+  ): Pair = {
+    val fs   = path.getFileSystem(spark.sessionState.newHadoopConf())
+    val file = fs.getFileLinkStatus(path)
+    require(file.isFile && !file.isSymlink && file.getLen <= MaxPairBytes, "Invalid CREATE pair reservation file")
     val in = json.getFactory.createParser(fs.open(path): java.io.InputStream)
     val saved =
       try {
@@ -367,7 +408,7 @@ private[commands] object ReservedCreate {
     )
     def member(index: Int): Member =
       Member(saved.get(index).get(0).asText(), saved.get(index).get(1).asText(), saved.get(index).get(2).asText())
-    val pair = Pair(token, binding, member(1), member(2))
+    val pair = Pair(saved.get(0).get(1).asText(), binding, member(1), member(2))
     require(
       pair.parent.path == StreamingTableMetadata.normalizePath(spark, parentPath) &&
         pair.child.path == StreamingTableMetadata.normalizePath(spark, childPath) &&
@@ -428,14 +469,22 @@ private[commands] object ReservedCreate {
     * empty directories; the next transaction creates version zero without removing anything there.
     */
   def emptyTarget(spark: SparkSession, root: Path): Boolean = {
+    emptyTarget(spark, root, Map.empty)
+  }
+
+  private def emptyTarget(spark: SparkSession, root: Path, allowed: Map[String, Array[Byte]]): Boolean = {
     val fs                       = root.getFileSystem(spark.sessionState.newHadoopConf())
     def dir(path: Path): Boolean = fs.getFileLinkStatus(path).isDirectory && !fs.getFileLinkStatus(path).isSymlink
     !fs.exists(root) || (dir(root) && fs.listStatus(root).forall { entry =>
       val log = entry.getPath
-      log.getName == "_delta_log" && dir(log) && fs.listStatus(log).forall { child =>
+      val marker = allowed.get(log.getName).exists { bytes =>
+        val file = fs.getFileLinkStatus(log)
+        file.isFile && !file.isSymlink && matches(spark, log, bytes)
+      }
+      marker || (log.getName == "_delta_log" && dir(log) && fs.listStatus(log).forall { child =>
         val path = child.getPath
         Set("_commits", "_staged_commits")(path.getName) && dir(path) && fs.listStatus(path).isEmpty
-      }
+      })
     })
   }
 
@@ -465,9 +514,8 @@ private[commands] object ReservedCreate {
       pair: Option[Pair] = None,
       consumed: Option[String] = None
   ): DataFrame = {
-    val log  = DeltaLog.forTable(spark, new Path(path))
-    val base = log.update()
-    require(base.version == -1L && emptyTarget(spark, log.dataPath), "Reserved CREATE requires an empty target")
+    val log   = DeltaLog.forTable(spark, new Path(path))
+    val base  = log.update()
     val token = properties(CreateCommitReceipt.TokenKey)
     val reserved = pair.map { group =>
       require(group.binding == binding, "CREATE pair binding differs")
@@ -479,6 +527,14 @@ private[commands] object ReservedCreate {
       require(member.writeToken == token, "CREATE pair write token differs")
       member
     }
+    val allowed = pair
+      .filter(group => reserved.contains(group.parent))
+      .map(group => Map(PairIntent -> pairBytes(spark, group)))
+      .getOrElse(Map.empty[String, Array[Byte]])
+    require(
+      base.version == -1L && emptyTarget(spark, log.dataPath, allowed),
+      "Reserved CREATE requires an empty target"
+    )
     require(!properties.contains(PairKey) && !properties.contains(ConsumedKey), "Reserved CREATE pair property")
     consumed.foreach { token =>
       val group = pair.getOrElse(throw new IllegalArgumentException("Consumed child requires a reserved pair"))

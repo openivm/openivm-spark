@@ -90,4 +90,41 @@ class ReservedCreatePairSpec extends IvmParitySpecBase("reserved-create-pair") w
     val target = DeltaLog.forTable(spark, new Path(occupied.path)).update()
     assert(!target.metadata.configuration.contains(ReservedCreate.PairKey))
   }
+
+  it("discovers an unpublished pair without a client token and allocates fresh identities after removal") {
+    val parent = path("discoverable-parent")
+    val child  = path("discoverable-child")
+    val pair   = ReservedCreate.reserveDiscoverablePair(spark, "pair-definition", parent, child)
+    val retry  = ReservedCreate.reserveDiscoverablePair(spark.newSession(), "pair-definition", parent, child)
+    assert(retry == pair)
+    intercept[IllegalArgumentException] {
+      ReservedCreate.reserveDiscoverablePair(spark, "changed-definition", parent, child)
+    }
+    intercept[IllegalArgumentException] {
+      ReservedCreate.reserveDiscoverablePair(spark, "pair-definition", parent, path("another-child"))
+    }
+    intercept[IllegalArgumentException](write(pair.parent, None))
+    assert(DeltaLog.forTable(spark, new Path(parent)).update().version == -1L)
+    write(pair.child, Some(pair))
+    write(pair.parent, Some(pair))
+    val rows     = spark.read.format("delta").load(parent)
+    val expected = spark.sql("SELECT CAST(1 AS INT) AS id UNION ALL SELECT CAST(1 AS INT)")
+    assert(rows.exceptAll(expected).count() == 0L)
+    assert(expected.exceptAll(rows).count() == 0L)
+    val target = new Path(parent)
+    assert(target.getFileSystem(spark.sessionState.newHadoopConf()).delete(target, true))
+    DeltaLog.invalidateCache(spark, target)
+    intercept[IllegalArgumentException] {
+      ReservedCreate.reserveDiscoverablePair(spark, "pair-definition", parent, child)
+    }
+    val childTarget = new Path(child)
+    assert(childTarget.getFileSystem(spark.sessionState.newHadoopConf()).delete(childTarget, true))
+    DeltaLog.invalidateCache(spark, childTarget)
+    val recreated = ReservedCreate.reserveDiscoverablePair(spark, "pair-definition", parent, child)
+    assert(recreated.parent.tableId != pair.parent.tableId)
+    assert(recreated.child.tableId != pair.child.tableId)
+    assert(recreated.parent.writeToken != pair.parent.writeToken)
+    assert(recreated.child.writeToken != pair.child.writeToken)
+    assert(ReservedCreate.recoverPair(spark, pair.token, pair.binding, parent, child) == pair)
+  }
 }
