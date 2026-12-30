@@ -70,14 +70,32 @@ private[commands] object HiddenMvParent {
     }
 
     def restoreRegistration(spark: SparkSession, meta: MvMetadata): Unit = {
-      require(isCreate, "Only CREATE can restore its published registration")
       validate(spark, meta.querySql, meta.location, meta.usesBackingDataTable)
       require(
-        properties.forall { case (key, value) => meta.properties.get(key).contains(value) } &&
+        (properties - ReservedCreate.ConsumedKey).forall { case (key, value) =>
+          meta.properties.get(key).contains(value)
+        } &&
           meta.properties.get(MvMetadata.TargetDeltaTableIdKey).contains(target.pair.parent.tableId),
         "Hidden parent registration differs from its pair publication"
       )
-      verifyCommit(spark, meta.location)
+      val published = meta.properties(ReservedCreate.ConsumedKey)
+      ReservedCreate.recoverConsumption(spark, target.pair, published)
+      val log       = DeltaLog.forTable(spark, new Path(meta.location))
+      val head      = log.update()
+      val committed = log.getSnapshotAt(meta.lastVersion)
+      require(
+        Seq(committed, head).forall(snapshot =>
+          snapshot.metadata.id == target.pair.parent.tableId &&
+            snapshot.metadata.configuration.get(ReservedCreate.PairKey).contains(target.pair.token)
+        ) &&
+          committed.metadata.configuration.get(ReservedCreate.ConsumedKey).contains(published) &&
+          head.metadata.configuration.get(ReservedCreate.ConsumedKey).exists(Set(published, consumed)),
+        "Hidden parent catalog recovery lost its published generation"
+      )
+      if (isCreate) {
+        require(published == consumed, "Hidden parent CREATE changed its published child")
+        verifyCommit(spark, meta.location)
+      }
       CreateCatalogPublicationAdmission.withPermit(spark) {
         val present = MvCommandHelper.validateCatalogRegistration(
           spark,

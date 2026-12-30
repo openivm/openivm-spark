@@ -8415,6 +8415,7 @@ case class RefreshMaterializedViewCommand(
             currentMeta.getOrElse(throw new IllegalStateException(s"CREATE OR REFRESH lost registration $name"))
           MaterializedViewReplacement.requireEquivalent(spark, cmd, live)
         }
+        currentMeta.foreach(meta => HiddenMvParent.active(name).foreach(_.restoreRegistration(spark, meta)))
         currentMeta.foreach(MaterializedViewLifecycle.requireAttached(spark, name, _))
         if (expectedQueryHash.isEmpty && sourceVersionAdvance.isEmpty && policyChange.isEmpty) {
           // The direct map includes both the lock keys and the physical identities they protect.

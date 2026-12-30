@@ -13,7 +13,7 @@ object HiddenMvPairRefreshRecoveryDriver {
     val root  = Paths.get(args(0))
     val phase = args(1)
     val stop  = args(2)
-    if (phase == "crash") HiddenMvPairRecoveryDriver.main(Array(args(0), "crash", "seed"))
+    if (phase == "crash") HiddenMvPublicRecoveryDriver.main(Array(args(0), "crash", "seed"))
     val spark = HiddenMvPairRecoveryDriver.session(root)
     try {
       val sourcePath = root.resolve("source").toUri.toString
@@ -26,7 +26,7 @@ object HiddenMvPairRefreshRecoveryDriver {
         .discoverPair(
           spark,
           parentSql,
-          root.resolve("parent").toUri.toString,
+          MvCommandHelper.mvLocation(spark, parent),
           root.resolve("child").toUri.toString
         )
         .get
@@ -42,7 +42,7 @@ object HiddenMvPairRefreshRecoveryDriver {
           pair,
           ReservedCreate.PairInput(
             operation,
-            0L,
+            DeltaLog.forTable(spark, new Path(pair.parent.path)).update().version,
             MvCatalog.lookupStored(spark, child).get.lastVersion,
             cut.properties(CdfCreateSnapshots.Property),
             cut.sources.map(s => s.name -> s.schema.json).toMap,
@@ -56,7 +56,7 @@ object HiddenMvPairRefreshRecoveryDriver {
       val cut    = CdfCreateSnapshots.fromJournal(input.sourceCut, input.schemas)
       val target = HiddenMvTarget.Target(parent, child, pair, inputOperation = Some(operation))
       HiddenMvTarget.withOwner(spark, target, input.clockMicros) {
-        HiddenMvTarget(spark, target) {
+        val token = HiddenMvTarget(spark, target) {
           CommandConcurrencyInjection.withBeforeRefreshFinalize(halt("child-write")) {
             RefreshMaterializedViewCommand(child).run(spark)
           }
@@ -86,29 +86,40 @@ object HiddenMvPairRefreshRecoveryDriver {
             "Recovered parent consumed another pair operation"
           )
           halt("consumed")
-          val plan    = spark.sql(parentSql).queryExecution.analyzed
-          val split   = ClockFreeCore.split(spark, parentSql, plan).get
-          val rows    = HiddenMvTarget.parentRows(spark, child, split, token)
-          val version = ReservedCreate.refreshParent(spark, pair, token, rows)
-          halt("parent-written")
-          require(
-            version == input.parentVersion + 1L && parentLog.update().version == version,
-            "Parent refresh was duplicated during recovery"
-          )
-          val actual   = spark.read.format("delta").load(pair.parent.path)
-          val expected = cut.initialRows(spark, ClockWindow.freeze(spark, plan, EvaluationClock.now()).get)
-          require(
-            actual.exceptAll(expected).count() == 0L && expected.exceptAll(actual).count() == 0L,
-            "Recovered parent mixed child versions or clock instants"
-          )
+          token
         }
+        val plan  = spark.sql(parentSql).queryExecution.analyzed
+        val split = ClockFreeCore.split(spark, parentSql, plan).get
+        HiddenMvParent.publishRefresh(spark, parent, parentSql, split, token) {
+          CommandConcurrencyInjection.withBeforeRefreshFinalize(halt("parent-written")) {
+            RefreshMaterializedViewCommand(parent).run(spark)
+          }
+        }
+        halt("parent-published")
+        val head = DeltaLog.forTable(spark, new Path(pair.parent.path)).update()
+        val meta = MvCatalog.lookupStored(spark, parent).get
+        require(
+          head.version == input.parentVersion + 1L && meta.lastVersion == head.version &&
+            meta.properties(ReservedCreate.ConsumedKey) == token &&
+            head.metadata.configuration(ReservedCreate.ConsumedKey) == token &&
+            meta.changeWatermarks == cut.versions.map { case (source, version) =>
+              source -> ChangeWatermark.DeltaVersion(version)
+            },
+          "Parent refresh duplicated its generation or published mismatched state"
+        )
+        val actual   = spark.table(parent.unquotedString)
+        val expected = cut.initialRows(spark, ClockWindow.freeze(spark, plan, EvaluationClock.now()).get)
+        require(
+          actual.exceptAll(expected).count() == 0L && expected.exceptAll(actual).count() == 0L,
+          "Recovered parent mixed child versions or clock instants"
+        )
       }
     } finally spark.stop()
   }
 }
 
 class HiddenMvPairRefreshRecoverySpec extends AnyFunSpec {
-  Seq("inputs", "child-write", "child-published", "consumed", "parent-written").foreach { point =>
+  Seq("inputs", "child-write", "child-published", "consumed", "parent-written", "parent-published").foreach { point =>
     it(s"recovers an exact paired REFRESH in a fresh JVM after $point") {
       PairRecoveryJvm.run("org.openivm.spark.commands.HiddenMvPairRefreshRecoveryDriver", point)
     }
