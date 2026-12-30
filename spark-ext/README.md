@@ -66,8 +66,9 @@ their multiplicity. Replacement change files are written only when identical
 delete/insert images cancel; otherwise the repair retains Delta's original
 change feed, without a second writer. On an unpartitioned target Delta may
 copy unchanged rows from mixed files; declare `PARTITIONED BY (sale_day)` on
-the view itself when daily partitions fit the workload. Refresh does not
-change an existing target's layout.
+the view itself when daily partitions fit the workload. A new-day ranking
+repair bins its output by actual size if the plan cannot size the write,
+without changing an existing target's layout.
 On both local and distributed Spark, eligible unpartitioned window repairs
 can reuse the old rows read during key repair. Deletion vectors use row
 positions to avoid rereading data files. Without deletion vectors, repairs

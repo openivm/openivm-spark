@@ -2,6 +2,10 @@ package org.openivm.spark.commands
 
 import java.time.Instant
 
+import org.apache.hadoop.fs.Path
+import org.apache.spark.sql.DataFrame
+import org.apache.spark.sql.delta.DeltaLog
+import org.apache.spark.sql.delta.actions.AddFile
 import org.openivm.spark.common.{FeatureGate, RefreshProfileCatalog}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
@@ -87,8 +91,8 @@ class CalendarNewDayCdfSpec extends IvmParitySpecBase("calendar-new-day") with C
       at(3)(refreshMv(mv))
       val after = mvDataVersion(mv)
       after shouldBe before + 1L
-      def visible(rows: org.apache.spark.sql.DataFrame) = rows.select("d", "k", "payload", "r")
-      def same(left: org.apache.spark.sql.DataFrame, right: org.apache.spark.sql.DataFrame): Unit = {
+      def visible(rows: DataFrame) = rows.select("d", "k", "payload", "r")
+      def same(left: DataFrame, right: DataFrame): Unit = {
         left.exceptAll(right).count() shouldBe 0L
         right.exceptAll(left).count() shouldBe 0L
       }
@@ -104,7 +108,9 @@ class CalendarNewDayCdfSpec extends IvmParitySpecBase("calendar-new-day") with C
       RefreshProfileCatalog.scanAll(spark).filter(_.viewName.endsWith(mv)).map(_.stepName) should contain(
         "calendar_window_new_day"
       )
-      current.where("d = DATE '2026-03-03'").selectExpr("_metadata.file_path").distinct().count() shouldBe 1L
+      val actions = DeltaLog.forTable(spark, new Path(location)).getChanges(after, failOnDataLoss = true).next()._2
+      val files   = actions.collect { case file: AddFile if file.deletionVector == null => file }
+      files.size shouldBe 1
     }
   }
 

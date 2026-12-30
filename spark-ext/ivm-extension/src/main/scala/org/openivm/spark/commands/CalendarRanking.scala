@@ -129,11 +129,12 @@ private[commands] object CalendarRanking extends PredicateHelper {
                 () =>
                   MvCommandHelper.withBoundedWritePlanning(input.spark) {
                     val rows = input.pinned.initialRows(input.spark, frozen).where(fresh)
-                    val cdf  = DeltaSQLConf.REPLACEWHERE_DATACOLUMNS_WITH_CDF_ENABLED.key
-                    MvCommandHelper.withSessionConf(input.spark, Map(cdf -> "true")) {
-                      WriteSizing
-                        .sized(rows, rows.queryExecution.optimizedPlan.stats.sizeInBytes, computed = false)
-                        .write
+                    val output =
+                      WriteSizing.sized(rows, rows.queryExecution.optimizedPlan.stats.sizeInBytes, computed = false)
+                    val sizing = if (output eq rows) WriteSizing.sliceConf(input.spark) else Map.empty[String, String]
+                    val cdf    = DeltaSQLConf.REPLACEWHERE_DATACOLUMNS_WITH_CDF_ENABLED.key
+                    MvCommandHelper.withSessionConf(input.spark, sizing.updated(cdf, "true")) {
+                      output.write
                         .format("delta")
                         .mode("overwrite")
                         .option("replaceWhere", s"$key < ${Literal(floor, DateType).sql} OR $fresh")
