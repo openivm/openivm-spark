@@ -3,8 +3,7 @@ package org.openivm.spark.commands
 import java.io.IOException
 import java.util.concurrent.atomic.AtomicBoolean
 
-import org.apache.hadoop.fs.{LocalFileSystem, Path}
-import org.apache.hadoop.fs.permission.FsPermission
+import org.apache.hadoop.fs.{FileStatus, LocalFileSystem, Path}
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.catalog.{CatalogStorageFormat, CatalogTable, CatalogTableType}
 import org.apache.spark.sql.types.StructType
@@ -15,11 +14,11 @@ object ManagedCreateDiscoveryDisk {
 }
 
 class ManagedCreateDiscoveryDisk extends LocalFileSystem {
-  override def mkdirs(path: Path, permission: FsPermission): Boolean = {
-    val made = super.mkdirs(path, permission)
-    if (made && path.getName == "_delta_log") ManagedCreateDiscoveryDisk.onLog(path)
-    made
+  override def listStatus(path: Path): Array[FileStatus] = {
+    if (path.getName == "_delta_log") ManagedCreateDiscoveryDisk.onLog(path)
+    super.listStatus(path)
   }
+
 }
 
 class ManagedCreateDiscoverySpec extends IvmParitySpecBase("managed-create-discovery") with CdfMode {
@@ -55,8 +54,13 @@ class ManagedCreateDiscoverySpec extends IvmParitySpecBase("managed-create-disco
       try {
         CommandConcurrencyInjection.withBeforeCreateDataWrite {
           ManagedCreateDiscoveryDisk.onLog = { log =>
-            if (once.compareAndSet(false, true)) {
-              if (log.getParent.getName == view) discover(view, log.getParent)
+            val parent = log.getParent
+            if (parent.getName == view || parent.getParent.getName == "_ivm-create-staging") {
+              if (once.compareAndSet(false, true)) {
+                java.nio.file.Files.createDirectories(java.nio.file.Paths.get(log.toUri.getPath))
+                if (parent.getName == view)
+                  discover(view, parent.getFileSystem(spark.sessionState.newHadoopConf()).makeQualified(parent))
+              }
               throw new IOException("cancelled before CREATE version zero")
             }
           }
@@ -74,6 +78,24 @@ class ManagedCreateDiscoverySpec extends IvmParitySpecBase("managed-create-disco
       retry.sql(s"REFRESH MATERIALIZED VIEW $view").collect()
       assertMvCorrect(view, body)
     }
+  }
+
+  it("publishes when Fabric discovers the complete public generation before named registration") {
+    val view = "mcd_published"
+    val src  = "mcd_published_src"
+    sql(s"CREATE TABLE $src (k INT) USING DELTA")
+    sql(s"INSERT INTO $src VALUES (1), (1), (2)")
+    val body = s"SELECT k FROM $src"
+    CommandConcurrencyInjection.withAfterCreateDataWrite {
+      val path = new Path(MvCommandHelper.mvLocation(spark, TableIdentifier(view)))
+      discover(view, path.getFileSystem(spark.sessionState.newHadoopConf()).makeQualified(path))
+    } {
+      sql(s"CREATE MATERIALIZED VIEW $view AS $body").collect()
+    }
+    assertMvCorrect(view, body)
+    sql(s"INSERT INTO $src VALUES (3)")
+    refreshMv(view)
+    assertMvCorrect(view, body)
   }
 
   it("preserves an autodiscovered non-Delta public name claimed during the load") {

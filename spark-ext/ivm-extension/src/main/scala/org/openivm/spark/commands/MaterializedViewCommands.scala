@@ -6844,9 +6844,10 @@ case class CreateMaterializedViewCommand(
         root.getName == "Tables" && root.getParent != null &&
         Set("file", "abfs", "abfss")(root.getFileSystem(spark.sessionState.newHadoopConf()).getScheme)
     } yield new Path(root.getParent, s"Files/_ivm-create-staging/$createWriteToken")
-    var promotedLoad = false
-    var initialQuery = viewBodySql
-    val target       = physicalDataTarget(dataLocation, managedDataTarget)
+    var stagingStarted = false
+    var promotedLoad   = false
+    var initialQuery   = viewBodySql
+    val target         = physicalDataTarget(dataLocation, managedDataTarget)
     def declareSchema: Option[String] =
       if (requiredColumns.isEmpty) None
       else
@@ -7069,6 +7070,13 @@ case class CreateMaterializedViewCommand(
                 CdfCreateSnapshots.verifyRecovered(spark, recovered, qualNames, CreateLoadInputs.RetryRemedy)
               }
               if (!reusedDeltaPath) {
+                stagedLoad.foreach { path =>
+                  require(
+                    !path.getFileSystem(spark.sessionState.newHadoopConf()).exists(path),
+                    "CREATE staging path exists"
+                  )
+                  stagingStarted = true
+                }
                 nonce.foreach(n =>
                   StreamingDependencyWitness.beginMaterializedCreate(spark, dataLocation, createBinding, n)
                 )
@@ -7335,7 +7343,7 @@ case class CreateMaterializedViewCommand(
           }
 
           if (!reusedDeltaPath) {
-            val receipt = CreateCommitReceipt.read(spark, dataLocation, createWriteToken)
+            val receipt = createReceipt.getOrElse(CreateCommitReceipt.read(spark, dataLocation, createWriteToken))
             if (writtenDataTableId.exists(_ != receipt.tableId))
               throw new CreateCommitReceipt.Unverified(
                 dataLocation,
@@ -7652,6 +7660,13 @@ case class CreateMaterializedViewCommand(
       }
     } catch {
       case t: Throwable =>
+        if (stagingStarted && !promotedLoad) stagedLoad.foreach { path =>
+          try {
+            val fs = path.getFileSystem(spark.sessionState.newHadoopConf())
+            if (fs.exists(path) && !fs.delete(path, true))
+              throw new java.io.IOException(s"Could not remove private CREATE staging directory $path")
+          } catch { case NonFatal(cleanupError) => t.addSuppressed(cleanupError) }
+        }
         preparedMetadata.foreach(_.awaitAfter(t))
         // Before cleanup can remove a row that did commit, so a retained table never loses its record.
         if (publicationRecorded && !publicationCommitted)
@@ -7725,11 +7740,6 @@ case class CreateMaterializedViewCommand(
       if (!publicationCommitted) rangeBaseline.foreach(_.discardAfterFailedCreate(meta))
       cdfInitialView.foreach(spark.catalog.dropTempView)
       groupedInitial.foreach(_.close())
-      if (!promotedLoad && !reusedDeltaPath) stagedLoad.foreach { path =>
-        val fs = path.getFileSystem(spark.sessionState.newHadoopConf())
-        if (fs.exists(path) && !fs.delete(path, true))
-          throw new java.io.IOException(s"Could not remove private CREATE staging directory $path")
-      }
     }
     if (skipCreate) {
       val token =
