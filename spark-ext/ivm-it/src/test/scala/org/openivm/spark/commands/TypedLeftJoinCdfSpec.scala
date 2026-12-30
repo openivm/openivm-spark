@@ -165,8 +165,9 @@ class TypedLeftJoinCdfSpec extends IvmParitySpecBase("typed-left-join-cdf") with
     sql("INSERT INTO labels_src VALUES (1,'old'),(2,'two')")
     val sources = Seq("moves", "owners", "labels")
     sources.foreach(n => sql(s"CREATE MATERIALIZED VIEW $n $policy AS SELECT * FROM ${n}_src"))
-    val query = """SELECT m.id, o.owner, l.label FROM moves m
-                  |LEFT JOIN owners o ON m.code=o.code LEFT JOIN labels l ON o.owner=l.owner""".stripMargin
+    val query = """SELECT m.id, o.owner, l.label, other.label AS other_label FROM moves m
+                  |LEFT JOIN owners o ON m.code=o.code LEFT JOIN labels l ON o.owner=l.owner
+                  |LEFT JOIN labels other ON m.id=other.owner""".stripMargin
     sql(s"CREATE MATERIALIZED VIEW mapped $policy AS $query")
     sql(s"CREATE MATERIALIZED VIEW copied_map $policy AS SELECT * FROM mapped")
     val conf = Map(NestedLeftJoinAffectedKeys.BoundedLookupKeysEnabled -> "true", "spark.sql.shuffle.partitions" -> "8")
@@ -178,12 +179,14 @@ class TypedLeftJoinCdfSpec extends IvmParitySpecBase("typed-left-join-cdf") with
       }
       sql("INSERT INTO labels_src VALUES (1,'new'),(3,'three')")
       check()
+      sql("DELETE FROM labels_src WHERE owner=1")
+      check()
       if (spark.version.startsWith("4.")) {
         val steps = RefreshProfileCatalog.scanAll(spark).filter(_.viewName.endsWith("mapped")).map(_.stepName)
         steps should contain("left_join_file_replacement")
+        steps should contain("change_images_netted")
+        steps.count(_ == "left_join_group_replace") shouldBe 2
       }
-      sql("DELETE FROM labels_src WHERE owner=1")
-      check()
     }
   }
 

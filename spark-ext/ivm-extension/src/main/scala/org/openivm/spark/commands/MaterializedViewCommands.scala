@@ -14824,6 +14824,7 @@ case class RefreshMaterializedViewCommand(
                   lineage = None,
                   isCdf = true,
                   lookupRetractions = sourceDeltaShape.collect { case (s, DeltaShape.General) => s }.toSet,
+                  imagesNetted = nettedImages.contains,
                   typedReplacement = true,
                   directFact = fact,
                   lockedView = input => lockedUpstreamView(input, MvCatalog.lookup(spark, _)),

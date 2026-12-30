@@ -265,7 +265,8 @@ private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with
       directFact: Option[BoundedLeftJoinFact] = None,
       lookupCut: Option[CdfCreateSnapshots.Captured] = None,
       traceOnly: Boolean = false,
-      lockedView: String => Option[MvMetadata] = _ => None
+      lockedView: String => Option[MvMetadata] = _ => None,
+      imagesNetted: String => Boolean = _ => false
   ): Option[Repair] = try {
     val parser   = spark.sessionState.sqlParser
     val resolver = spark.sessionState.conf.resolver
@@ -477,13 +478,16 @@ private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with
 
     // Rewritten lookups can publish before/after images for columns the
     // query never reads. Cancel those images before probing the preserved rows.
+    // The typed path may have already netted the registered images. Its
+    // semi joins only test membership, so duplicate keys need no second
+    // aggregation. Check after prepareChangeViews has bound the feeds.
     val lookupsToCompact =
       if (isCdf)
         observed.tail
           .groupBy(identity)
           .collect {
             case (source, uses)
-                if active(source) && lookupRetractions(source) &&
+                if active(source) && lookupRetractions(source) && !(boundedLookups && imagesNetted(source)) &&
                   (uses.size > 1 || MvCatalog
                     .lookup(spark, parser.parseTableIdentifier(source))
                     .orElse(lockedView(source))
