@@ -17254,10 +17254,12 @@ case class RefreshMaterializedViewCommand(
                   // CDF publishes the replacement, so both a whole and a selective
                   // overwrite have one reader of the new snapshot. A MERGE can
                   // consume its input more than once.
+                  // Direct Delta inputs have no upstream MV lock. Their generated
+                  // aliases bind each source to the snapshot captured with its CDF.
                   val cdfWindowSnapshot = cacheWindowSinglePassSnapshot &&
-                    (globalWindowSnapshotTarget.nonEmpty || (lockedInputs.nonEmpty && meta.sourceTables.forall(
-                      lockedInputs.contains
-                    ))) &&
+                    (globalWindowSnapshotTarget.nonEmpty ||
+                      (lockedInputs.nonEmpty && meta.sourceTables.forall(lockedInputs.contains)) ||
+                      (currentRelations.nonEmpty && meta.sourceTables.forall(currentRelations.contains))) &&
                     propagation.requiresMvCdf && !propagation.requiresDmlInterception &&
                     windowCascadeCtasIdx > windowInsertIdx && windowInsertIdx > idx
                   val oneWindowReader = cdfWindowSnapshot && windowSinglePassPlan.exists {
