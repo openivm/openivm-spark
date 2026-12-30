@@ -1,6 +1,7 @@
 package org.openivm.spark.commands
 
 import java.time.Instant
+import java.io.{OutputStream, PrintStream}
 
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.delta.DeltaLog
@@ -46,10 +47,34 @@ class ClockRankingTargetIndexSpec extends IvmParitySpecBase("clock-ranking-targe
   }
 
   private def refresh(view: String, definition: String, day: Int): Unit = {
-    at(day) {
-      sql(s"REFRESH MATERIALIZED VIEW $view EXPECT QUERY HASH '$hash' IF EXISTS").collect()
+    val before = mvDataVersion(view)
+    val receipt = at(day) {
+      sql(s"REFRESH MATERIALIZED VIEW $view EXPECT QUERY HASH '$hash' IF EXISTS").head()
     }
+    Set("incremental_executed", "no_pending_deltas") should contain(receipt.getAs[String]("outcome"))
     assertMvCorrect(view, expected(definition, day))
+    assertFeed(view, before)
+  }
+
+  private def assertFeed(view: String, before: Long): Unit = {
+    val after = mvDataVersion(view)
+    after should be <= before + 1L
+    if (after > before) {
+      val location            = mvDataLocation(view)
+      def rows(version: Long) = spark.read.format("delta").option("versionAsOf", version).load(location)
+      val columns             = rows(after).columns.map(c => s"`$c`").toSeq
+      val feed = spark.read
+        .format("delta")
+        .option("readChangeFeed", "true")
+        .option("startingVersion", after)
+        .option("endingVersion", after)
+        .load(location)
+      def side(kinds: String*) = feed.where(feed("_change_type").isin(kinds: _*)).selectExpr(columns: _*)
+      val left                 = rows(before).selectExpr(columns: _*).unionAll(side("insert", "update_postimage"))
+      val right                = rows(after).selectExpr(columns: _*).unionAll(side("delete", "update_preimage"))
+      left.exceptAll(right).count() shouldBe 0L
+      right.exceptAll(left).count() shouldBe 0L
+    }
   }
 
   private def seedIndex(view: String, definition: String): Unit = {
@@ -120,14 +145,18 @@ class ClockRankingTargetIndexSpec extends IvmParitySpecBase("clock-ranking-targe
     seedIndex(view, definition)
     val oracle = sql(expected(definition, 1)).localCheckpoint(eager = true)
     oracle.createOrReplaceTempView("crti_skip_expected")
+    val before = mvDataVersion(view)
     try {
       sql(s"DELETE FROM $name WHERE id=0").collect()
       sql(s"OPTIMIZE $name WHERE event_date = DATE '2026-11-15'").collect()
-      sql(s"VACUUM $name RETAIN 168 HOURS").collect()
+      val quiet = new PrintStream(OutputStream.nullOutputStream())
+      try Console.withOut(quiet) { sql(s"VACUUM $name RETAIN 168 HOURS").collect() }
+      finally quiet.close()
       at(1) {
         sql(s"REFRESH MATERIALIZED VIEW $view EXPECT QUERY HASH '$hash' IF EXISTS").collect()
       }
       assertMvCorrect(view, "SELECT * FROM crti_skip_expected")
+      assertFeed(view, before)
     } finally {
       spark.catalog.dropTempView("crti_skip_expected")
       oracle.unpersist()
@@ -156,6 +185,7 @@ class ClockRankingTargetIndexSpec extends IvmParitySpecBase("clock-ranking-targe
     val definition = query(name)
     create(view, definition)
     seedIndex(view, definition)
+    val before = mvDataVersion(view)
     intercept[IllegalStateException] {
       CommandConcurrencyInjection.withBeforeRefreshFinalize(throw new IllegalStateException("indexed expiry stopped")) {
         at(1) {
@@ -171,6 +201,7 @@ class ClockRankingTargetIndexSpec extends IvmParitySpecBase("clock-ranking-targe
     }
     log.update().version shouldBe published
     assertMvCorrect(view, expected(definition, 1))
+    assertFeed(view, before)
     refresh(view, definition, 2)
     assertIndexAdvanced(view, definition)
   }
