@@ -4,7 +4,7 @@ import java.util.concurrent.atomic.AtomicInteger
 
 import org.apache.hadoop.fs.{LocalFileSystem, Path}
 import org.apache.spark.sql.catalyst.TableIdentifier
-import org.openivm.spark.parity.base.{CdfMode, InterceptMode, IvmParitySpecBase}
+import org.openivm.spark.parity.base.{CdfMode, InterceptMode, IvmParityMode, IvmParitySpecBase}
 
 object ManagedDropBackfillDisk {
   @volatile var owned = Option.empty[String]
@@ -26,7 +26,7 @@ class ManagedDropBackfillDisk extends LocalFileSystem {
       ManagedDropBackfillDisk.pending.getAndUpdate(n => math.max(0, n - 1)) > 0)
 }
 
-abstract class ManagedDropBackfillScenarios extends IvmParitySpecBase("managed-drop-backfill") {
+abstract class ManagedDropBackfillScenarios extends IvmParitySpecBase("managed-drop-backfill") { self: IvmParityMode =>
   override protected def extraSparkConf: Map[String, String] = Map(
     "spark.hadoop.fs.file.impl"               -> classOf[ManagedDropBackfillDisk].getName,
     "spark.hadoop.fs.file.impl.disable.cache" -> "true",
