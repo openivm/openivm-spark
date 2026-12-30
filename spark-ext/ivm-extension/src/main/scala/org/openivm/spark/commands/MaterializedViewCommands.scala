@@ -3313,7 +3313,13 @@ private[commands] object MvCommandHelper {
           .configured(spark) || StreamingDependencyWitness.uncertifiedMaterializedCreate(spark, location, props)),
       "Cannot prove reserved CREATE is unpublished and unclaimed"
     )
-    ReservedCreate.remove(spark, location, target, binding)
+    ReservedCreate.remove(
+      spark,
+      location,
+      target,
+      binding,
+      HiddenMvParent.active(name).map(_.target.pair)
+    )
   }
 
   /** Called under the view's CREATE or DROP locks. A retry whose `retryBinding` certifies an interrupted load

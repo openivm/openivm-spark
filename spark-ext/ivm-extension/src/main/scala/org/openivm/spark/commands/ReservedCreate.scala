@@ -625,7 +625,13 @@ private[commands] object ReservedCreate {
     } finally in.close()
   }
 
-  def remove(spark: SparkSession, path: String, target: Snapshot, binding: String): Unit = {
+  def remove(
+      spark: SparkSession,
+      path: String,
+      target: Snapshot,
+      binding: String,
+      preservePairIntent: Option[Pair] = None
+  ): Unit = {
     val properties = target.metadata.configuration
     require(target.version == 0L && properties.contains(Key), "Reserved CREATE generation changed")
     val token    = properties(CreateCommitReceipt.TokenKey)
@@ -649,6 +655,18 @@ private[commands] object ReservedCreate {
     val root = target.deltaLog.dataPath
     val fs   = root.getFileSystem(spark.sessionState.newHadoopConf())
     require(!fs.getFileLinkStatus(root).isSymlink, "Reserved CREATE path is a symlink")
+    val preserved = preservePairIntent.map { pair =>
+      val bytes  = pairBytes(spark, pair)
+      val intent = new Path(root, PairIntent)
+      require(
+        pair.binding == binding && pair.parent.path == StreamingTableMetadata.normalizePath(spark, path) &&
+          pair.parent.tableId == target.metadata.id && pair.parent.writeToken == token &&
+          properties.get(PairKey).contains(pair.token) &&
+          matches(spark, pairPath(spark, pair.token), bytes) && matches(spark, intent, bytes),
+        "Reserved parent CREATE intent changed"
+      )
+      intent -> bytes
+    }.toMap
     val log = new Path(root, "_delta_log")
     val files = actions.collect { case add: AddFile =>
       val relative = new Path(new java.net.URI(add.path))
@@ -660,7 +678,7 @@ private[commands] object ReservedCreate {
     }.toMap
     val crc = new Path(log, "00000000000000000000.crc")
     require(checksumOwned(spark, crc, original.tableId, txns.head), "Foreign version-zero Delta checksum")
-    val known = files.keySet ++ Set(new Path(log, "00000000000000000000.json"), crc)
+    val known = files.keySet ++ Set(new Path(log, "00000000000000000000.json"), crc) ++ preserved.keySet
     val dirs =
       known.flatMap(file => Iterator.iterate(file.getParent)(_.getParent).takeWhile(p => p != null && p != root)) ++
         Set(new Path(log, "_commits"), new Path(log, "_staged_commits"))
@@ -679,16 +697,17 @@ private[commands] object ReservedCreate {
     }
     verifyDirectory(root)
     CreateCommitReceipt.verify(spark, path, token, original)
+    require(preserved.forall { case (file, bytes) => matches(spark, file, bytes) }, "Reserved parent intent changed")
     // Never recursively remove a directory: an unrelated file arriving after inventory is not part of this CREATE.
     def unlink(file: Path): Unit = if (fs.exists(file) && !fs.delete(file, false))
       throw new java.io.IOException(s"Could not retire reserved CREATE file $file")
     val first = new Path(log, "00000000000000000000.json")
-    (known - first).foreach(unlink)
+    (known -- preserved.keySet - first).foreach(unlink)
     dirs.filterNot(_ == log).toSeq.sortBy(dir => -dir.depth()).foreach(unlink)
     CreateCommitReceipt.verify(spark, path, token, original)
     unlink(first)
     unlink(log)
-    unlink(root)
+    if (preserved.isEmpty) unlink(root)
     DeltaLog.invalidateCache(spark, root)
     if (witness.nonEmpty) {
       require(

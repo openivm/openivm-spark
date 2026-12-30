@@ -95,6 +95,7 @@ class HiddenMvParentSpec extends IvmParitySpecBase("hidden-mv-parent") with CdfM
         val snapshot = DeltaLog.forTable(spark, new Path(pair.parent.path)).update()
         assert(snapshot.metadata.id == pair.parent.tableId)
         assert(snapshot.metadata.configuration(ReservedCreate.ConsumedKey) == consumed)
+        assert(ReservedCreate.discoverPair(spark, body, pair.parent.path, pair.child.path).contains(pair))
         val actual   = spark.table(parent.unquotedString)
         val expected = cut.initialRows(spark, ClockWindow.freeze(spark, plan, micros).get)
         assert(actual.exceptAll(expected).count() == 0L)
