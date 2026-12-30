@@ -9,7 +9,7 @@ import org.apache.spark.sql.{DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{GenericInternalRow, UnsafeProjection, UnsafeRow}
 import org.apache.spark.sql.delta.{DeltaLog, Snapshot}
-import org.apache.spark.sql.delta.actions.{AddFile, RemoveFile}
+import org.apache.spark.sql.delta.actions.AddFile
 import org.apache.spark.sql.functions.col
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
 import org.apache.spark.sql.types.{
@@ -22,7 +22,7 @@ import org.apache.spark.sql.types.{
   TimestampType
 }
 import org.apache.spark.unsafe.types.UTF8String
-import org.openivm.spark.common.{AppendStateTargetIndexStore, CdfChangeBatch}
+import org.openivm.spark.common.AppendStateTargetIndexStore
 
 import scala.collection.mutable
 
@@ -137,64 +137,14 @@ private[commands] object AppendStateTargetIndex {
     orderedValue(row, schema, column).map(value => (orderedBytes(value) ++ key) -> key)
   }
 
-  def belowTouchLimit(
-      spark: SparkSession,
-      head: Snapshot,
-      sources: Seq[CdfCreateSnapshots.Source],
-      batches: Seq[CdfChangeBatch]
-  ): Boolean = {
+  def belowTouchLimit(head: Snapshot, touchedKeys: Long): Boolean = {
+    if (touchedKeys < 0L) return false
     val targetRows = head.allFiles.collect().foldLeft(Option(0L)) { (total, file) =>
       for {
         current <- total; count <- file.numLogicalRecords if count >= 0L && Long.MaxValue - current >= count
       } yield current + count
     }
-    val acceptedRows = batches.foldLeft(Option(0L)) { (total, batch) =>
-      for {
-        current <- total
-        source  <- sources.find(s => s.tracked && s.name == batch.baseTable)
-        count   <- appendedRows(spark, batch, source)
-        if Long.MaxValue - current >= count
-      } yield current + count
-    }
-    (targetRows, acceptedRows) match {
-      case (Some(target), Some(appended)) if target > 0L =>
-        appended.toDouble / target.toDouble < MaxIndexedTouchedFraction
-      case _ => false
-    }
-  }
-
-  private def appendedRows(
-      spark: SparkSession,
-      batch: CdfChangeBatch,
-      source: CdfCreateSnapshots.Source
-  ): Option[Long] = {
-    if (!batch.hasBaseline || batch.endVersionInclusive < batch.startVersionExclusive) return None
-    if (batch.endVersionInclusive == batch.startVersionExclusive) return Some(0L)
-    val log     = DeltaLog.forTable(spark, new Path(source.dataPath))
-    val current = log.update()
-    if (current.metadata.id != source.tableId || current.version < batch.endVersionInclusive) return None
-    var expected = batch.startVersionExclusive + 1L
-    var total    = 0L
-    var valid    = true
-    val changes  = log.getChanges(expected, failOnDataLoss = true)
-    while (changes.hasNext && valid && expected <= batch.endVersionInclusive) {
-      val (version, actions) = changes.next()
-      if (version > batch.endVersionInclusive) valid = false
-      else if (version != expected) valid = false
-      else {
-        actions.foreach {
-          case add: AddFile if add.dataChange =>
-            add.numLogicalRecords match {
-              case Some(count) if count >= 0L && Long.MaxValue - total >= count => total += count
-              case _                                                            => valid = false
-            }
-          case remove: RemoveFile if remove.dataChange => valid = false
-          case _                                       => ()
-        }
-        expected += 1L
-      }
-    }
-    if (valid && expected == batch.endVersionInclusive + 1L) Some(total) else None
+    targetRows.exists(target => target > 0L && touchedKeys.toDouble / target.toDouble < MaxIndexedTouchedFraction)
   }
 
   private def encode(row: InternalRow, schema: StructType, file: String, position: Long): Array[Byte] = {

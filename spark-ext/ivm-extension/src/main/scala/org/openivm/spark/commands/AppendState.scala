@@ -584,14 +584,13 @@ private[commands] object AppendState extends Logging {
       head.metadata.partitionColumns.nonEmpty || !AppendStateTargetIndex.compatibleSchema(head.metadata.schema, schema)
     )
       return false
-    if (!AppendStateTargetIndex.belowTouchLimit(spark, head, input.pinned.sources, input.batches)) return false
     if (!LocatedReplace.canLocate(spark, head, 0L, allowDistributed = true, schema.fieldNames.toSeq)) return false
+    val touched = AppendStateTargetIndex.changedKeys(rows, shape.keys).getOrElse(return false)
+    if (touched.isEmpty) return true
+    if (!AppendStateTargetIndex.belowTouchLimit(head, touched.size.toLong)) return false
     val view  = MvCommandHelper.metaName(input.meta.name)
     val ready = AppendStateTargetIndex.loadOrSeed(spark, view, input.meta.location, head, schema, shape.keys)
     if (!ready) return false
-    val touchedOption = AppendStateTargetIndex.changedKeys(rows, shape.keys)
-    val touched       = touchedOption.getOrElse(return false)
-    if (touched.isEmpty) return true
 
     val source   = s"openivm_append_source_${UUID.randomUUID().toString.replace("-", "_")}"
     val target   = s"openivm_append_index_${UUID.randomUUID().toString.replace("-", "_")}"
