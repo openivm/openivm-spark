@@ -3174,11 +3174,23 @@ Range sweeps with maintained additive input groups also compare their final
 result with the stored bag and publish only differing tuples, preserving duplicate
 counts. A quiet result writes no data commit, while its clock and source state can
 still advance. The `recompute_diff` profile step reports shrinking tuples and
-appended copies. This still evaluates the whole final result over the maintained
-groups; it does not yet derive a bounded output domain from changed edges.
-A moved uniform clock column, or an output type the exact diff cannot group,
-keeps the existing whole-result writer. Physically stored ages and moving-spine
-prefix totals still require their existing recomputation.
+appended copies. A single-input prefix sweep that exposes its window partition
+keys through deterministic projections and filters can restrict its final
+evaluation to changed partitions when every clock expression keeps its value.
+The partition and ordering keys must together cover every maintained grouping
+key. Differences of the previous and next groups include both signed totals and
+support counts, so NULL keys, retractions, and live zero-sum edges stay exact.
+The refresh restricts groups before running the window and compares only the
+matching stored output partitions at its verified target version; the
+`range_output_domain` profile step identifies this path. It still reads the
+maintained groups to discover changes; it does not claim bounded physical scans
+of those groups or of an unclustered target.
+
+Joins, hidden partition keys, outer aggregation, other window shapes, or changed
+clock expressions keep the complete final-result comparison. A moved uniform
+clock column, or an output type the exact diff cannot group, keeps the existing
+whole-result writer. Physically stored ages and moving-spine prefix totals still
+require their existing recomputation.
 
 Range publication, including its whole-result writer, skip-listed Delta input
 subscriptions, and writes using the projection target proof register a
@@ -3248,6 +3260,17 @@ need not reach the output. A change to the events still needs a different proof:
 can change the validity interval of its predecessor. A change to an input that a left join only matches, such as a dimension of
 subscription keys, leaves the region as it is when that side holds the same rows after the change
 as before it.
+
+A cumulative `COUNT`, `MIN`, `MAX` or integral `SUM`, ordered by one exposed DATE
+column through `CURRENT ROW`, can also restrict a clock-only tick to the days its
+upper ceiling reaches. The input must have one proven ceiling: either a filter
+every row satisfies, or a fixed-start daily `SEQUENCE` with an explicit positive
+step and a clock-only stop. The rule refuses UNION branches, following frames,
+nested windows, moving starts and input changes. The final window still sees all
+preceding rows, from maintained summaries where available; only the target
+comparison and publication are bounded. A moving lower bound can change every
+retained cumulative total, even when no source changed, so it keeps the exact
+recompute rather than claiming that only boundary output rows can change.
 
 The refresh recomputes the whole view instead when:
 
