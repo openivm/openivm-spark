@@ -565,10 +565,7 @@ object OpenIvmRocksDBRegistry {
         }
       if (result.isEmpty) {
         if (System.nanoTime() - deadline > 0L)
-          failure match {
-            case Some(native: RocksDBException) => throw native
-            case _ => throw OpenIvmStateLockedException.busy(canonicalPath, waitMs, failure.orNull)
-          }
+          throw OpenIvmStateLockedException.busy(canonicalPath, waitMs, failure.orNull)
         if (pause > 0L) Thread.sleep(pause)
         pause = math.min(math.max(pause * 2L, 5L), 250L)
       }
