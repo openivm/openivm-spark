@@ -8453,7 +8453,9 @@ case class RefreshMaterializedViewCommand(
         }
       } else {
         RefreshProfile.timeActiveStep("state_backup") {
-          OpenIvmStateSync.backupForCommand(spark)
+          RefreshProfile.observeStateSync {
+            OpenIvmStateSync.backupForCommand(spark)
+          }
         }
         RangeAggregateState.reclaim(spark, ranges)
         covered()
@@ -10053,23 +10055,28 @@ case class RefreshMaterializedViewCommand(
           "pending_source_versions",
           observed
         )
-        if (!completed.republish) profile.timeStep("metadata_post_sql", "phase=post_cleanup") {
-          postRefreshCleanup(
-            spark,
-            name,
-            meta,
-            completed.intervals,
-            viewNameStr,
-            profile,
-            sqlLog,
-            qlogOrder,
-            Some(completed.meta.lastVersion),
-            Some(completed.meta)
-          )
+        if (!completed.republish && !completed.unchangedState)
+          profile.timeStep("metadata_post_sql", "phase=post_cleanup") {
+            postRefreshCleanup(
+              spark,
+              name,
+              meta,
+              completed.intervals,
+              viewNameStr,
+              profile,
+              sqlLog,
+              qlogOrder,
+              Some(completed.meta.lastVersion),
+              Some(completed.meta)
+            )
+            DeltaInputPlan.remember(approval, completed.meta, completed.outcome, completed.reason)
+            // The committed cut no longer reaches a copy this refresh replaced, so the state it publishes omits it.
+            DeltaInputs.retireReplaced(spark, completed.meta)
+            CommandConcurrencyInjection.maybeStopAfterRetainedRetire()
+          }
+        if (completed.unchangedState) {
           DeltaInputPlan.remember(approval, completed.meta, completed.outcome, completed.reason)
-          // The committed cut no longer reaches a copy this refresh replaced, so the state it publishes omits it.
-          DeltaInputs.retireReplaced(spark, completed.meta)
-          CommandConcurrencyInjection.maybeStopAfterRetainedRetire()
+          profile.appendObservedSkip("metadata_post_sql", "reason=unchanged_subscription_state")
         }
         emitEnd(completed.outcome, meta.refreshTypeName, completed.intervals.size)
         return Seq.empty
