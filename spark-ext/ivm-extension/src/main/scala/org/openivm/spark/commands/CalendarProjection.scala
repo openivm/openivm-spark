@@ -118,7 +118,7 @@ private[commands] object CalendarProjection {
       if (input.insertOnly && unchanged(input.previous))
         Update(
           "calendar_projection_append",
-          () => signed.drop(SignColumn).write.format("delta").mode("append").save(input.meta.location)
+          () => WriteSizing.append(signed.drop(SignColumn), input.meta.location)
         )
       else if (slice.isDefined)
         Update(

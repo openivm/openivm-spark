@@ -81,8 +81,10 @@ class BoundedLeftJoinFactSpec extends IvmParitySpecBase("bounded-fact") with Cdf
       .collect()
       .map(_.getString(0))
     steps.count(_ == RefreshEvidence.StepName) should be >= 3
-    steps.count(_ == "left_join_pinned_fact") shouldBe 3
-    steps.count(_ == "left_join_typed_keyed_replace") shouldBe 3
+    // The last round changes only the fact. Its view delta is the change, so it replaces no key.
+    steps.count(_ == "left_join_pinned_fact") shouldBe 2
+    steps.count(_ == "left_join_typed_keyed_replace") shouldBe 2
+    steps.count(_ == "left_join_preserved_bag_apply") shouldBe 1
     steps.count(_ == "left_join_typed_append_facts") shouldBe 1
   }
 
