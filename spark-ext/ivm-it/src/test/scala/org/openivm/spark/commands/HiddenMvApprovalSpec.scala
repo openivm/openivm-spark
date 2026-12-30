@@ -4,11 +4,22 @@ import java.io.File
 
 import com.fasterxml.jackson.databind.ObjectMapper
 import org.apache.spark.sql.catalyst.TableIdentifier
-import org.openivm.spark.common.{DeltaSourcePolicy, MvCatalog, RefreshPolicy, RewriteLineage}
+import org.openivm.spark.common.{
+  DeltaSourcePolicy,
+  DriverHeavyOperationAdmission,
+  FeatureGate,
+  MvCatalog,
+  RefreshPolicy,
+  RewriteLineage
+}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 class HiddenMvApprovalSpec extends IvmParitySpecBase("hidden-mv-approval") with CdfMode {
-  override protected def extraSparkConf: Map[String, String] = Map(DeltaInputPlan.RequireScope -> "true")
+  override protected def extraSparkConf: Map[String, String] = Map(
+    DeltaInputPlan.RequireScope                 -> "true",
+    FeatureGate.DriverAdmissionEnabledKey       -> "true",
+    FeatureGate.DriverAdmissionMaxConcurrentKey -> "1"
+  )
 
   it("derives one private dispatch from the exact parent scope without widening policies or retaining authority") {
     sql("CREATE TABLE hma_source (id INT, amount BIGINT) USING DELTA")
@@ -68,7 +79,9 @@ class HiddenMvApprovalSpec extends IvmParitySpecBase("hidden-mv-approval") with 
               }
             }
             DeltaInputPlan.withHiddenCore(spark, approval, parentScope, childScope, child) { hash =>
-              create.copy(statementHash = hash).run(spark)
+              DriverHeavyOperationAdmission.withPermit(spark, "parent") {
+                create.copy(statementHash = hash).run(spark)
+              }
             }
             val meta     = MvCatalog.lookupStored(spark, child).get
             val actual   = HiddenMvTarget.rows(spark, child, meta.lastVersion)
