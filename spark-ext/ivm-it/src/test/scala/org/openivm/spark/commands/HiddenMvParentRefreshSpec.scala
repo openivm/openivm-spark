@@ -6,7 +6,14 @@ import java.util.concurrent.{Callable, CountDownLatch, FutureTask, TimeUnit}
 import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.delta.DeltaLog
-import org.openivm.spark.common.{ChangeWatermark, FeatureGate, MvCatalog, RefreshPolicy, RefreshTypeCode, RewriteLineage}
+import org.openivm.spark.common.{
+  ChangeWatermark,
+  FeatureGate,
+  MvCatalog,
+  RefreshPolicy,
+  RefreshTypeCode,
+  RewriteLineage
+}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 class HiddenMvParentRefreshSpec extends IvmParitySpecBase("hidden-mv-parent-refresh") with CdfMode {
@@ -169,7 +176,7 @@ class HiddenMvParentRefreshSpec extends IvmParitySpecBase("hidden-mv-parent-refr
     val latest = sql("VERIFY MATERIALIZED VIEW hmpr_parent").head()
     assert(latest.getAs[String]("status") == "PASS", latest.toString)
     assert(latest.getAs[Long]("target_version") > created.getAs[Long]("target_version"))
-    val firstId = created.getAs[String]("refresh_id")
+    val firstId    = created.getAs[String]("refresh_id")
     val historical = sql(s"VERIFY MATERIALIZED VIEW hmpr_parent AT REFRESH '$firstId'").head()
     assert(historical == created, historical.toString)
     intercept[IllegalArgumentException](HiddenMvTarget.requireAccess(spark, child))

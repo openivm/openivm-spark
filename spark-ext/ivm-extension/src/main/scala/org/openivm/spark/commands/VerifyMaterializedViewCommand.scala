@@ -328,16 +328,22 @@ private[commands] object VerifyMaterializedView {
       !current || meta.properties.get(ReservedCreate.ConsumedKey).contains(token),
       "The current parent consumption token differs from its published state"
     )
-    val consumed = ReservedCreate.recoverConsumption(spark, pair, token, childVersion =>
-      unreadable(spark, target.name.unquotedString, pair.child.path, pair.child.tableId, childVersion, input = true)
-        .foreach { case (code, why) => throw new Unreplayable(code, why) }
+    val consumed = ReservedCreate.recoverConsumption(
+      spark,
+      pair,
+      token,
+      childVersion =>
+        unreadable(spark, target.name.unquotedString, pair.child.path, pair.child.tableId, childVersion, input = true)
+          .foreach { case (code, why) => throw new Unreplayable(code, why) }
     )
-    val input = ReservedCreate.recoverInput(spark, pair, consumed.input).get
-    val cut   = CdfCreateSnapshots.fromJournal(input.sourceCut, input.schemas)
+    val journal = ReservedCreate.recoverInput(spark, pair, consumed.input).getOrElse {
+      throw new Unreplayable(HiddenPairEvidenceMismatch, "The consumed child has no input journal")
+    }
+    val cut   = CdfCreateSnapshots.fromJournal(journal.sourceCut, journal.schemas)
     val clock = row.path("evaluation_clock").path("micros")
     prove(
-      version == input.parentVersion + 1L && clock.isIntegralNumber && clock.canConvertToLong &&
-        clock.asLong() == input.clockMicros,
+      version == journal.parentVersion + 1L && clock.isIntegralNumber && clock.canConvertToLong &&
+        clock.asLong() == journal.clockMicros,
       "The parent version or evaluation clock differs from the consumed child's input journal"
     )
     val recorded = sources(row).map { source =>

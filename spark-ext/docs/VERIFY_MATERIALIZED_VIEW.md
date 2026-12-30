@@ -144,6 +144,8 @@ depend on how other orderings break ties.
 |---|---|---|
 | `ROWS_DIFFER` | `FAIL` | the counts are not both 0 |
 | `SCHEMA_MISMATCH` | `FAIL` | `schema_equal` is false |
+| `HIDDEN_CHILD_ROWS_DIFFER` | `FAIL` | the hidden child snapshot differs from the core query at its journaled input cut; `message` describes the child mismatch |
+| `HIDDEN_PAIR_EVIDENCE_MISMATCH` | `UNAVAILABLE` | the parent version, child lineage, clock, or source cut cannot be reconciled |
 | `REFRESH_EVIDENCE_NOT_FOUND` | `UNAVAILABLE` | no evidence for that refresh, or the latest refresh recorded none |
 | `REFRESH_EVIDENCE_EXPIRED` | `UNAVAILABLE` | with `AT REFRESH`, the refresh ran before `spark.openivm.profile.retention` and was not the view's latest, so the refresh profile dropped its evidence |
 | `REFRESH_EVIDENCE_UNSUPPORTED` | `UNAVAILABLE` | evidence of an unknown format, or more than one row for the refresh |

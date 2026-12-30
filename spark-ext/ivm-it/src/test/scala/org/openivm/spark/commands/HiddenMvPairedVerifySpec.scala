@@ -18,13 +18,13 @@ object HiddenMvPairedVerifyDriver {
       val child  = TableIdentifier("hpr_child", Some("default"))
       val source = root.resolve("source").toUri.toString
       spark.sql(s"CREATE TABLE hpr_source USING DELTA LOCATION '$source'")
-      val meta   = MvCatalog.lookupReadOnly(spark, parent).get
-      val pair   = HiddenMvRetirement.target(spark, meta).pair
-      val parentLog = DeltaLog.forTable(spark, new Path(pair.parent.path))
-      val childLog  = DeltaLog.forTable(spark, new Path(pair.child.path))
+      val meta          = MvCatalog.lookupReadOnly(spark, parent).get
+      val pair          = HiddenMvRetirement.target(spark, meta).pair
+      val parentLog     = DeltaLog.forTable(spark, new Path(pair.parent.path))
+      val childLog      = DeltaLog.forTable(spark, new Path(pair.child.path))
       val parentVersion = parentLog.update().version
       val childVersion  = childLog.update().version
-      val consumed = ReservedCreate.recoverConsumption(spark, pair, meta.properties(ReservedCreate.ConsumedKey))
+      val consumed      = ReservedCreate.recoverConsumption(spark, pair, meta.properties(ReservedCreate.ConsumedKey))
       require(childVersion > consumed.childVersion, "The child did not advance beyond the parent's consumed cut")
       spark.sql(s"CREATE TABLE hpr_parent USING DELTA LOCATION '${pair.parent.path}'")
 
@@ -42,13 +42,14 @@ object HiddenMvPairedVerifyDriver {
         "VERIFY wrote to a pair member"
       )
 
-      val oldId = row.getAs[String]("refresh_id")
-      val view  = MvCommandHelper.metaName(parent)
+      val oldId  = row.getAs[String]("refresh_id")
+      val view   = MvCommandHelper.metaName(parent)
       val ledger = RefreshProfileCatalog.evidence(spark, view).find(_.refreshId == oldId).get
       // A new app's first profile write prunes old non-latest evidence. Keep a later profile entry as the latest.
       spark.conf.set(FeatureGate.ProfileRetentionKey, "1ms")
       Thread.sleep(10L)
-      val detail = new com.fasterxml.jackson.databind.ObjectMapper().readTree(ledger.detail)
+      val detail = new com.fasterxml.jackson.databind.ObjectMapper()
+        .readTree(ledger.detail)
         .asInstanceOf[com.fasterxml.jackson.databind.node.ObjectNode]
         .put("refresh_id", "later")
       RefreshProfileCatalog.record(spark, Seq(ledger.copy(refreshId = "later", detail = detail.toString)))
