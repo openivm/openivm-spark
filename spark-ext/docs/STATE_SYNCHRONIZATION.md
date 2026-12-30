@@ -343,16 +343,15 @@ whole-key Bloom filter. Existing key encoding and files do not need a rebuild.
 Publication takes a RocksDB checkpoint and never requests compaction.
 RocksDB schedules automatic compaction per column family. Separately, the
 OpenIVM maintenance loop checks registered databases every 60 seconds by
-default (`spark.openivm.rocksdb.maintenanceInterval`). It calls
-`compactRange()` when a store's SST count exceeds **both** the configured
+default (`spark.openivm.rocksdb.maintenanceInterval`). It compacts all column
+families, including small files already at the bottommost level, when live SSTs
+average under 4 MiB and their count exceeds **both** the configured
 threshold (32 by default, `spark.openivm.rocksdb.compactionThresholdSstCount`)
 and twice the count after the last maintenance compaction for that registration.
 These settings govern the maintenance sweep only. A compaction can replace
 multiple immutable files and cause a burst of writes on the next publication.
-The maintenance threshold counts files across families. The current
-no-argument `compactRange()` targets the default family. A range deletion
-in `retained_blocks` can therefore leave dead bytes until RocksDB reclaims
-them during automatic compaction.
+The maintenance threshold counts files across families. Stores with larger
+average SSTs remain under RocksDB's automatic compaction policy.
 
 **Retention.** Generation pruning removes old commits and their snapshot
 directories, then collects objects. At most once an hour, and at an

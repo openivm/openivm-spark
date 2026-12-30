@@ -134,9 +134,8 @@ object OpenIvmMaintenanceCoordinator {
                 if (!db.isClosed) {
                   db.cleanup(conf.minVersionsToRetain)
                   val last = this.synchronized(compacted.getOrElse(db, 0))
-                  if (db.sstFileCount > math.max(conf.compactionThresholdSstCount, 2 * last)) {
+                  if (db.compactSmallTables(math.max(conf.compactionThresholdSstCount, 2 * last))) {
                     OpenIvmMetrics.increment("rocksdb.maintenance.compaction.count")
-                    db.compactRange()
                     val files = db.sstFileCount
                     this.synchronized(if (registrations.contains(db)) compacted.update(db, files))
                   }

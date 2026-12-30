@@ -156,7 +156,7 @@ class OpenIvmMaintenanceCoordinatorSpec extends AnyFunSpec with BeforeAndAfterEa
       }
     }
 
-    it("triggers compaction when the SST count exceeds the configured threshold") {
+    it("merges small SSTs in registered named families without changing their rows") {
       val dir = newDbDir("compact")
       val conf = OpenIvmRocksDBConf.default.copy(
         minVersionsToRetain = 64,
@@ -164,17 +164,27 @@ class OpenIvmMaintenanceCoordinatorSpec extends AnyFunSpec with BeforeAndAfterEa
         compactionThresholdSstCount = 0,
         walEnabled = false
       )
-      val db = new OpenIvmRocksDB(dir.getAbsolutePath, conf, Seq("meta"))
+      val families = Seq("staging", "gc")
+      val db       = new OpenIvmRocksDB(dir.getAbsolutePath, conf, families)
+      def rows = families.map { family =>
+        db.withSession(db.reader.scan(family, Array.emptyByteArray)).map { case (k, v) =>
+          RocksDBCodec.fromUtf8(k) -> RocksDBCodec.fromUtf8(v)
+        }
+      }
 
       try {
         db.load()
-        populateUntilSst(db)
-        OpenIvmMaintenanceCoordinator.register(db, conf)
-
-        awaitCondition() {
-          db.compactCallCount > 0L
+        (1 to 64).foreach { i =>
+          db.withBatch { batch =>
+            families.foreach(f => db.put(batch, f, RocksDBCodec.utf8(f"$i%04d"), RocksDBCodec.utf8(s"$f:$i")))
+          }
         }
-        db.compactCallCount should be > 0L
+        val expected = rows
+        val before   = db.sstFileCount
+        OpenIvmMaintenanceCoordinator.register(db, conf)
+        awaitCondition(timeoutMs = 10000L)(db.compactCallCount > 0L)
+        db.sstFileCount should be < (before / 2)
+        rows shouldBe expected
       } finally {
         closeQuietly(db)
         deleteRecursively(dir)

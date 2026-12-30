@@ -2034,7 +2034,7 @@ final class OpenIvmRocksDB(
     * moves such files, unmerged, to the bottommost level, which a default manual compaction then skips. A store of
     * large files is left to RocksDB. Returns whether it compacted.
     */
-  private[rocksdb] def compactSmallTables(minFiles: Int, smallBytes: Long): Boolean =
+  private[rocksdb] def compactSmallTables(minFiles: Int, smallBytes: Long = 4L * 1024L * 1024L): Boolean =
     withNativeHandle("compact_small_tables") {
       val files = dbHandle.getLiveFilesMetaData.asScala
       val small = files.size > minFiles && files.iterator.map(_.size).sum < smallBytes * files.size
