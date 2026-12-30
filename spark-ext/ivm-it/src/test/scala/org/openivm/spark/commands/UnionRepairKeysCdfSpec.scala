@@ -854,7 +854,13 @@ class UnionRepairKeysCdfSpec extends IvmParitySpecBase("union-repair-keys") with
     }
     // Hashing skips NULL fields. (NULL,'X') and ('X',NULL) collide, and the latter must survive.
     sql("DELETE FROM north_ids WHERE (k='X' AND tag IS NOT NULL) OR k IS NULL")
-    check()
+    MvCommandHelper.withSessionConf(spark, Map("spark.sql.shuffle.partitions" -> "8")) {
+      check()
+    }
+    if (spark.version.startsWith("4.")) {
+      val first = RefreshProfileCatalog.scanAll(spark).filter(_.viewName.endsWith("united_ids"))
+      first.map(_.stepName) should contain("slice_file_replacement")
+    }
     sql("UPDATE south_ids SET k='X' WHERE k='y'")
     sql("UPDATE north_ids SET k=NULL WHERE k='x'")
     check()

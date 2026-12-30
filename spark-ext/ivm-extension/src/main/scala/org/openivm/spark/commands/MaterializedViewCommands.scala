@@ -12594,6 +12594,7 @@ case class RefreshMaterializedViewCommand(
           grid: Boolean = false,
           stagedSingleWriter: Boolean = false,
           presized: Boolean = false,
+          signedUnion: Boolean = false,
           calendarTarget: Option[(MvMetadata, Snapshot)] = None
       ): Unit =
         if (filter != "false") withBoundedWritePlanning(spark) {
@@ -12618,7 +12619,10 @@ case class RefreshMaterializedViewCommand(
           // A clocked slice includes expired keys too. Only use the small
           // write after bounding the result and probing that exact slice.
           def write(rows: DataFrame): Unit = {
-            val written = (!clocked || singleWriter) && !grid && filter != "true" && batchInsertOnly &&
+            // The UNION repair includes both images of key moves. A bounded single-writer
+            // slice can therefore use the same verified file replacement after a deletion.
+            val probe = batchInsertOnly || (signedUnion && singleWriter)
+            val written = (!clocked || singleWriter) && !grid && filter != "true" && probe &&
               CompactCdfWrite.trySlice(
                 rows,
                 meta,
@@ -14695,7 +14699,7 @@ case class RefreshMaterializedViewCommand(
             predicate match {
               case Some(filter) =>
                 return applyBoundedCdf(cdfChangeBatches, strategy) {
-                  overwriteKeySlice(current, filter, grid.isDefined)
+                  overwriteKeySlice(current, filter, grid.isDefined, signedUnion = unionGroup)
                 }
               case None if dateUnion => () // Keep the standard signed projection program.
               case None              =>
