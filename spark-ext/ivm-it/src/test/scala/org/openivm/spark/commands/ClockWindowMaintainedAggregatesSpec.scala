@@ -211,6 +211,45 @@ class ClockWindowMaintainedAggregatesSpec extends IvmParitySpecBase("clock-windo
     why("cwma_plan_n") should startWith("the aggregate over it computes avg(n), which a refresh can't update")
   }
 
+  it("reports the oversized cross join lookup on a skipping input without changing its admission policy") {
+    val table = "cwma_landing.cwma_skip_events"
+    sql("CREATE DATABASE IF NOT EXISTS cwma_landing")
+    notifications(table)
+    val query = s"""WITH p AS (SELECT current_timestamp() AS as_of)
+                   |SELECT e.kind, MAX(e.arrival_ts) AS latest, p.as_of
+                   |FROM $table e CROSS JOIN p GROUP BY e.kind, p.as_of""".stripMargin
+    val key = FeatureGate.DeltaInputsSkipChangeCommitsDatabasesKey
+    spark.conf.set(key, "cwma_landing")
+    try {
+      val view        = "cwma_skip_v"
+      val explainPlan = explain(view, query)
+      explainPlan.path("eligible").asBoolean(true) shouldBe false
+      withClue(explainPlan.toString) {
+        explainPlan.path("delta_inputs").path("inputs").path(0).path("skip_change_commits").asBoolean() shouldBe true
+      }
+      explainPlan.path("blockers").elements().asScala.map(_.path("code").asText()).toSet should contain(
+        ClockWindow.UnboundedInput
+      )
+      val lookup = explainPlan.path("clock_window").path("lookups").get(0)
+      val why    = unmaintained(explainPlan)(short(table))
+      why should include("CROSS JOIN")
+      lookup.path("max_lookup_bytes").asLong() shouldBe 1L
+      val bytes = lookup.path("lookup_bytes").asLong()
+      bytes should be > 1L
+      val message = intercept[DeltaInputs.SkipPlanRequired](create(view, query)).getMessage
+      Seq(ClockWindow.UnboundedInput, table, why, s"$bytes bytes", "limit in bytes: 1", ClockWindow.LookupLimitProperty)
+        .foreach { detail =>
+          message should include(detail)
+        }
+      EvaluationClock.withFixedClock(T0) {
+        sql(
+          s"CREATE MATERIALIZED VIEW $view TBLPROPERTIES ('${ClockWindow.LookupLimitProperty}'='64m') REFRESH POLICY INCREMENTAL STRICT AS $query"
+        ).collect()
+      }
+      assertMvCorrect(view, frozen(query, T0))
+    } finally spark.conf.unset(key)
+  }
+
   it("names what keeps each other input it reads whole from being state") {
     notifications("cwma_why_n")
     staged("cwma_why_s")
