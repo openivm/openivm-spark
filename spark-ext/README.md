@@ -66,6 +66,10 @@ change feed, without a second writer. On an unpartitioned target Delta may
 copy unchanged rows from mixed files; declare `PARTITIONED BY (sale_day)` on
 the view itself when daily partitions fit the workload. Refresh does not
 change an existing target's layout.
+On both local and distributed Spark, eligible unpartitioned window targets
+with deletion vectors can reuse the row positions read during key repair
+instead of scanning the target again in a MERGE. The replacement and its
+change feed are still published in one Delta commit.
 
 For strict incremental projections with a single left join on a published
 equality key, a change to only the lookup table can identify affected keys
