@@ -71,7 +71,7 @@ private[commands] object AppendStateTargetIndex {
         values(target) = source.get(sourceIndex, schema(sourceIndex).dataType)
         target += 1
       }
-      projection(row).getBytes
+      projection(row).getBytes.clone()
     }
   }
 
