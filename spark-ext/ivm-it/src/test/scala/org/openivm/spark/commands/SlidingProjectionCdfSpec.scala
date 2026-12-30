@@ -1,7 +1,10 @@
 package org.openivm.spark.commands
 
 import java.time.Instant
+import java.util.concurrent.atomic.AtomicLong
 
+import org.apache.spark.OpenIvmCostCountBus
+import org.apache.spark.scheduler.{SparkListener, SparkListenerTaskEnd}
 import org.openivm.spark.common.{FeatureGate, RefreshProfileCatalog}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
@@ -11,6 +14,47 @@ class SlidingProjectionCdfSpec extends IvmParitySpecBase("sliding-projection") w
     FeatureGate.ProfileRefreshKey        -> "true",
     FeatureGate.StateSyncAsyncEnabledKey -> "false"
   )
+
+  it("reads clock-only boundary rows across feeds without rereading the window interior") {
+    val sources = Seq("sl506_first", "sl506_second")
+    val view    = "sl506_mv"
+    val clock   = "current_timestamp()"
+    val policy  = "WITH ('changeFeedMode'='log','skipChangeCommits'='true')"
+    val hash    = "162c7e30e6594d58b81408206e778306"
+    def query(opts: String, asOf: String): String = sources.map { t =>
+      s"""SELECT id FROM $t $opts
+         |WHERE ym BETWEEN date_format(date_sub(to_date($asOf),9),'yyyyMM') AND date_format($asOf,'yyyyMM')
+         |AND stamp BETWEEN date_trunc('HOUR',$asOf) - INTERVAL 197 HOURS AND $asOf""".stripMargin
+    }.mkString(" UNION ALL ")
+    sources.foreach { t =>
+      sql(s"CREATE TABLE $t USING DELTA AS SELECT id, TIMESTAMP '2026-03-29 06:00:00' AS stamp, '202603' AS ym FROM range(4096)")
+      sql(s"INSERT INTO $t VALUES (0,TIMESTAMP '2026-04-01 00:30:00','202604'),(-1,TIMESTAMP '2026-04-01 00:50:00','202604')")
+    }
+    def at[A](time: String)(f: => A): A = EvaluationClock.withFixedClock(Instant.parse(time + "Z"))(f)
+    at("2026-03-31T23:30:00") {
+      sql(s"CREATE MATERIALIZED VIEW $view TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}'='$hash') REFRESH POLICY INCREMENTAL STRICT AS ${query(policy, clock)}").collect()
+    }
+    def advance(time: String): Long = {
+      val total = new AtomicLong()
+      val listener = new SparkListener {
+        override def onTaskEnd(e: SparkListenerTaskEnd): Unit =
+          Option(e.taskMetrics).foreach(m => total.addAndGet(m.inputMetrics.recordsRead))
+      }
+      val sc = spark.sparkContext
+      OpenIvmCostCountBus.drain(sc)
+      sc.addSparkListener(listener)
+      try {
+        at(time)(sql(s"REFRESH MATERIALIZED VIEW $view EXPECT QUERY HASH '$hash' IF EXISTS").collect())
+        OpenIvmCostCountBus.drain(sc)
+      } finally sc.removeSparkListener(listener)
+      assertMvCorrect(view, query("", s"TIMESTAMP '${time.replace('T',' ')}'"))
+      total.get()
+    }
+    val reads = Seq("2026-04-01T00:30:00","2026-04-01T00:45:00").map(advance)
+    withClue(s"clock-only task input records (entering duplicate, empty band): $reads") {
+      reads.max should be < 1500L
+    }
+  }
 
   it("slides an hour horizon with a hidden month key over the accepted log rows") {
     val source = "sl412_hours_src"
