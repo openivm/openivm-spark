@@ -330,6 +330,13 @@ class StateSyncPublicationCostHarness extends IvmParitySpecBase("ss-cost") with 
     measured("first_after_restore", 1, 1)(sql(s"REFRESH MATERIALIZED VIEW ${view(1, 0)}"))
     val summary =
       s"""{"label":"$label","ballast_mb":$ballastMb,"text_ballast":$textBallast,"depth":$depth,"width":$width,""" +
+        s""""rocksdb_memory_budget_bytes":${OpenIvmRocksDBMemory.capacityBytes},""" +
+        s""""rocksdb_cache_capacity_bytes":${OpenIvmRocksDBMemory.cacheCapacityBytes(
+            OpenIvmRocksDBMemory.capacityBytes
+          )},""" +
+        s""""rocksdb_write_buffer_capacity_bytes":${OpenIvmRocksDBMemory.writeBufferCapacityBytes(
+            OpenIvmRocksDBMemory.capacityBytes
+          )},""" +
         s""""state_root_bytes":${size(new File(state, "_openivm"))},"remote_bytes":${size(remote)},""" +
         s""""op_ms":${PublicationCostFileSystem.opMs},"mbps":${PublicationCostFileSystem.bytesPerSecond / 1000000d}}"""
     Files.write(

@@ -32,11 +32,26 @@ private[rocksdb] object OpenIvmRocksDBMemory {
     math.max(MinimumCapacityBytes, available / 4L)
   }
 
-  private def physicalMemoryBytes: Long =
-    ManagementFactory.getOperatingSystemMXBean match {
-      case bean: com.sun.management.OperatingSystemMXBean if bean.getTotalMemorySize > 0L => bean.getTotalMemorySize
-      case _                                                                              => FallbackPhysicalMemoryBytes
+  private def physicalMemoryBytes: Long = {
+    val detected = ManagementFactory.getOperatingSystemMXBean match {
+      case bean: com.sun.management.OperatingSystemMXBean =>
+        Seq("getTotalMemorySize", "getTotalPhysicalMemorySize").iterator
+          .flatMap { methodName =>
+            try {
+              classOf[com.sun.management.OperatingSystemMXBean].getMethod(methodName).invoke(bean) match {
+                case bytes: java.lang.Number => Some(bytes.longValue())
+                case _                       => None
+              }
+            } catch {
+              case _: ReflectiveOperationException => None
+              case _: SecurityException            => None
+            }
+          }
+          .find(_ > 0L)
+      case _ => None
     }
+    detected.getOrElse(FallbackPhysicalMemoryBytes)
+  }
 
   private def parseContainerLimit(value: String): Option[Long] = {
     val trimmed = value.trim
@@ -66,7 +81,7 @@ private[rocksdb] object OpenIvmRocksDBMemory {
       .toSeq
       .headOption
 
-  val DefaultCapacityBytes: Long            = budgetFor(physicalMemoryBytes, containerMemoryLimitBytes)
+  val DefaultCapacityBytes: Long = budgetFor(physicalMemoryBytes, containerMemoryLimitBytes)
   private[rocksdb] def writeBufferCapacityBytes(capacity: Long): Long = math.min(capacity / 4L, MaxWriteBufferBytes)
   private[rocksdb] def cacheCapacityBytes(capacity: Long): Long       = capacity - writeBufferCapacityBytes(capacity)
 
