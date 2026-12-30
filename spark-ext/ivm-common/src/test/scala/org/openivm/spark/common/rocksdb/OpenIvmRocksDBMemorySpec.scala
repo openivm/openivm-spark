@@ -83,10 +83,8 @@ object OpenIvmRocksDBMemoryFixture {
 }
 
 class OpenIvmRocksDBMemorySpec extends AnyFunSpec with Matchers {
-  it("uses one quarter of the available memory with a 512 MiB floor") {
-    OpenIvmRocksDBMemory.budgetFor(16L << 30, None) shouldBe 4L << 30
-    OpenIvmRocksDBMemory.budgetFor(16L << 30, Some(8L << 30)) shouldBe 2L << 30
-    OpenIvmRocksDBMemory.budgetFor(1L << 30, None) shouldBe 512L << 20
+  it("leaves the shared memory budget disabled by default") {
+    OpenIvmRocksDBMemory.enabled shouldBe false
   }
 
   it("keeps the cache and write-buffer manager inside the total budget") {
@@ -96,11 +94,7 @@ class OpenIvmRocksDBMemorySpec extends AnyFunSpec with Matchers {
     ) shouldBe budget
   }
 
-  it("bounds cache and memtables across many stores with the safe default") {
-    verifyMemory(limit = OpenIvmRocksDBMemory.DefaultCapacityBytes, overrideCapacity = false)
-  }
-
-  it("honors a smaller startup override across many stores") {
+  it("bounds cache and memtables across many stores with an explicit budget") {
     verifyMemory(limit = 16L << 20, overrideCapacity = true)
   }
 
