@@ -791,6 +791,22 @@ class SparkExpressionPrepassSpec extends AnyFlatSpec with Matchers {
     "__openivm_expr_".r.findAllIn(prepared.sql).length shouldBe 1
   }
 
+  it should "preserve a zoned timestamp cast and reuse its typed literal marker" in {
+    val prepared = SparkExpressionPrepass.prepare(
+      "SELECT ts < CAST('2026-01-08 01:03:00+01:00' AS TIMESTAMP) AS early, COUNT(*) " +
+        "FROM events GROUP BY ts < TIMESTAMP '2026-01-08T00:03:00Z'",
+      caseSensitive = false
+    )
+    val ids = markerId.findAllMatchIn(prepared.sql).map(_.group(1)).toVector
+    ids.size shouldBe 2
+    ids.distinct.size shouldBe 1
+    val local = SparkExpressionPrepass.prepare(
+      "SELECT CAST('2026-01-08 01:03:00' AS TIMESTAMP), CAST('2026-01-08 01:03:00+01:00' AS TIMESTAMP_NTZ) FROM events",
+      caseSensitive = false
+    )
+    markerId.findAllIn(local.sql).size shouldBe 0
+  }
+
   it should "share equivalent zoned timestamp markers while keeping HAVING markers in their own scope" in {
     val cutoff    = "TIMESTAMP '2026-01-08T00:03:00Z'"
     val commented = "TIMESTAMP /* UTC /* nested */ */ -- cutoff\n '2026-01-08T01:03:00+01:00'"

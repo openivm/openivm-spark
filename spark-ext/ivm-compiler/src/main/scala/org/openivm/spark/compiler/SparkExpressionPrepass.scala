@@ -1601,6 +1601,20 @@ private[spark] object SparkExpressionPrepass {
         targets += ((cast, Text, scope))
       case literal: Literal if hasExplicitOffset(literal) =>
         targets += ((literal, Timestamp, scope))
+      // CAST('…+00:00' AS TIMESTAMP) and TIMESTAMP '…+00:00' denote the same instant.
+      // Keep local times and TIMESTAMP_NTZ untouched. An invalid cast stays with Spark.
+      case cast @ Cast(text @ Literal(_: UTF8String, StringType), TimestampType, _, _)
+          if offsetTimestampText.pattern.matcher(text.sql).matches() =>
+        bindSparkConstant(cast).flatMap(bound => scala.util.Try(bound.eval()).toOption) match {
+          case Some(micros: Long) =>
+            val span = expressionSpan(sql, cast)
+            val origin = cast.origin.copy(startIndex = Some(span.start), stopIndex = Some(span.end - 1))
+            val instant = org.apache.spark.sql.catalyst.trees.CurrentOrigin.withOrigin(origin) {
+              Literal(micros, TimestampType)
+            }
+            targets += ((instant, Timestamp, scope))
+          case _ => expressions(text, scope)
+        }
       case alias: Alias if safeKeyAliases.contains(normalized(alias.name)) && canTemplate(alias.child) =>
         val span = expressionSpan(sql, alias.child)
         SparkFunctionShimSql.namedStructTypeSeed(sql.substring(span.start, span.end)) match {

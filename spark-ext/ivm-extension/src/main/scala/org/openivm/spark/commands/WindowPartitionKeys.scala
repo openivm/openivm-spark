@@ -2983,6 +2983,17 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       case other                 => CdfNetChangeGrouping.supports(other)
     }
 
+    // Spark projects STRUCT(*) sort keys to aliases below the window. Rows
+    // tied on that struct must agree on every lossless field it contains.
+    private def peerPayload(w: Window, values: Terms): Terms = {
+      if (!w.orderSpec.exists(_.child.dataType.isInstanceOf[StructType])) return values
+      val ordered = w.partitionSpec ++ w.orderSpec.map(_.child)
+      val fields = StructSortKeys.fields(w).map(_.child)
+      values.filterNot { value =>
+        (UniqueKeys.exact(value.dataType) && ordered.exists(_.semanticEquals(value))) || functionOf(value, fields)
+      }
+    }
+
     /** Checks that the tied peers of `w`, replayed in every partition, agree on their payload. */
     private def wholePeers(w: Window, old: Boolean): Unit = {
       val calls    = w.windowExpressions.flatMap(_.collect { case e: WindowExpression => e })
@@ -2991,7 +3002,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         stableLookup(
           sharedSnapshot(w.child, old),
           w.partitionSpec ++ w.orderSpec.map(_.child),
-          w.child.output,
+          peerPayload(w, w.child.output),
           if (numbered) "ROW_NUMBER" else "window"
         )
         ()
@@ -3332,7 +3343,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
                   val fields = required.get(w) ++ AttributeSet(d.terms.flatMap(_.references))
                   w.child.output.filter(fields.contains)
                 } else w.child.output
-                stableLookup(rows, peers, payload, if (numbered) "ROW_NUMBER" else "window")
+                stableLookup(rows, peers, peerPayload(w, payload), if (numbered) "ROW_NUMBER" else "window")
               } else {
                 val stable = stableAggregates(rows, peers, calls, window = true)
                 if (numbered && !scope.terms.forall(functionOf(_, peers)))
