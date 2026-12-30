@@ -628,6 +628,32 @@ object LakehouseRoots {
       }
     }
 
+  /** Whether namespaces `a` and `b` can be one lakehouse schema under two spellings. A lakehouse session may report its
+    * current schema by the internal database name [[namesLakehouseSchema]] reads, by its own name or after its
+    * lakehouse, while a definition writes `lakehouse.schema`. The names both spell must agree. A leading name that is
+    * a catalog of this session is no lakehouse. No catalog is asked where a namespace is.
+    */
+  def sameLakehouseSchema(spark: SparkSession, a: Seq[String], b: Seq[String]): Boolean = {
+    def names(parts: Seq[String]): (Seq[String], Boolean) = {
+      val own = if (parts.size > 1 && parts.head.equalsIgnoreCase("spark_catalog")) parts.tail else parts
+      own match {
+        case Seq(database) =>
+          lakehouseNames(database).map(_ -> true).getOrElse {
+            Try(spark.sessionState.sqlParser.parseMultipartIdentifier(database)).getOrElse(own) -> false
+          }
+        case _ => own -> false
+      }
+    }
+    val (left, leftInternal)   = names(a)
+    val (right, rightInternal) = names(b)
+    def catalog(parts: Seq[String]) =
+      parts.size > 1 && spark.sessionState.catalogManager.isCatalogRegistered(parts.head)
+    left.nonEmpty && right.nonEmpty && (leftInternal || !catalog(left)) && (rightInternal || !catalog(right)) &&
+    left.reverse.zip(right.reverse).forall { case (x, y) =>
+      x.equalsIgnoreCase(y) || Guid.pattern.matcher(x).matches() || Guid.pattern.matcher(y).matches()
+    }
+  }
+
   // The names a lakehouse catalog encodes in an internal database, after `default`: workspace, lakehouse and schema.
   private def lakehouseNames(database: String): Option[Seq[String]] =
     Some(database)
