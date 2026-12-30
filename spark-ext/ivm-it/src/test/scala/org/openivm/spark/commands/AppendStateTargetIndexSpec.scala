@@ -1,0 +1,266 @@
+package org.openivm.spark.commands
+
+import com.fasterxml.jackson.databind.{JsonNode, ObjectMapper}
+import org.apache.hadoop.fs.Path
+import org.apache.spark.OpenIvmCostCountBus
+import org.apache.spark.scheduler.{SparkListener, SparkListenerTaskEnd}
+import org.apache.spark.sql.delta.DeltaLog
+import org.openivm.spark.common.FeatureGate
+import org.openivm.spark.common.rocksdb.OpenIvmRocksDBRegistry
+import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
+
+import java.time.LocalDate
+import java.util.concurrent.atomic.AtomicLong
+
+class AppendStateTargetIndexSpec extends IvmParitySpecBase("append-state-target-index") with CdfMode {
+  override protected def sparkMaster: String = "local[2]"
+  override protected def extraSparkConf: Map[String, String] = Map(
+    FeatureGate.ProfileRefreshKey                             -> "true",
+    FeatureGate.StateSyncAsyncEnabledKey                      -> "false",
+    FeatureGate.DeltaAutoCompactKey                           -> "false",
+    FeatureGate.AppendStateEnabledKey                         -> "true",
+    "spark.databricks.delta.stats.collect"                    -> "true",
+    "spark.databricks.delta.merge.deletionVectors.persistent" -> "true",
+    "spark.openivm.delta.enableDeletionVectors"               -> "true",
+    "spark.sql.session.timeZone"                              -> "UTC"
+  )
+
+  private val json    = new ObjectMapper()
+  private val hash    = "6b1d3f5a7c9e0b2d4f6a8c0e1d3f5b7a"
+  private val options = "WITH ('changeFeedMode'='log','skipChangeCommits'='true')"
+
+  private final case class ReadMetrics(rows: Long, tasks: Long)
+
+  private def create(view: String, query: String): Unit =
+    sql(
+      s"CREATE MATERIALIZED VIEW $view TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}'='$hash') " +
+        s"REFRESH POLICY INCREMENTAL STRICT AS $query"
+    ).collect()
+
+  private def refresh(view: String): JsonNode = {
+    val receipt = sql(s"REFRESH MATERIALIZED VIEW $view EXPECT QUERY HASH '$hash' IF EXISTS").head()
+    json.readTree(RefreshEvidence.evidence(spark, view, receipt.getString(4)))
+  }
+
+  private def shape(evidence: JsonNode): String = {
+    val node = evidence.path("append_state")
+    if (node.path("applied").asBoolean(false)) node.path("shape").asText()
+    else s"kept:${node.path("reason").asText()}"
+  }
+
+  private def withGate[A](enabled: Boolean)(body: => A): A = {
+    spark.conf.set(FeatureGate.AppendStateEnabledKey, enabled.toString)
+    try body
+    finally spark.conf.unset(FeatureGate.AppendStateEnabledKey)
+  }
+
+  private def readMetrics(body: => Unit): ReadMetrics = {
+    val sc    = spark.sparkContext
+    val rows  = new AtomicLong()
+    val tasks = new AtomicLong()
+    val listener = new SparkListener {
+      override def onTaskEnd(event: SparkListenerTaskEnd): Unit = {
+        tasks.incrementAndGet()
+        Option(event.taskMetrics).foreach(metrics => rows.addAndGet(metrics.inputMetrics.recordsRead))
+      }
+    }
+    OpenIvmCostCountBus.drain(sc)
+    sc.addSparkListener(listener)
+    try {
+      body
+      OpenIvmCostCountBus.drain(sc)
+      ReadMetrics(rows.get(), tasks.get())
+    } finally sc.removeSparkListener(listener)
+  }
+
+  private def query(source: String, ranked: Boolean): String =
+    if (ranked)
+      s"SELECT k,v FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY k ORDER BY v DESC, struct(*)) AS rn " +
+        s"FROM $source $options) WHERE rn=1"
+    else s"SELECT k,COUNT(*) AS n,MAX(v) AS v FROM $source $options GROUP BY k"
+
+  it("cuts million-row grouped and latest target reads for 40K mixed-key appends") {
+    Seq(false, true).foreach { ranked =>
+      val kind       = if (ranked) "ranked" else "grouped"
+      val source     = s"apti_large_${kind}_src"
+      val mainView   = s"apti_large_${kind}_main"
+      val fastView   = s"apti_large_${kind}_index"
+      val definition = query(source, ranked)
+      sql(
+        s"CREATE TABLE $source USING DELTA AS SELECT CAST(id AS BIGINT) AS k, CAST(id AS BIGINT) AS v " +
+          "FROM range(1200000)"
+      ).collect()
+      create(mainView, definition)
+      create(fastView, definition)
+
+      // Warm and publish the rebuildable index before measuring the 20K-overlap/20K-new batch.
+      sql(s"INSERT INTO $source SELECT CAST(id AS BIGINT), CAST(1300000 + id AS BIGINT) FROM range(2)").collect()
+      withGate(false) { shape(refresh(mainView)) shouldBe kind }
+      withGate(true) { shape(refresh(fastView)) shouldBe kind }
+      sql(
+        s"INSERT INTO $source SELECT CASE WHEN id < 20000 THEN CAST(id AS BIGINT) " +
+          "ELSE CAST(1200000 + id - 20000 AS BIGINT) END, CAST(2000000 + id AS BIGINT) FROM range(40000)"
+      ).collect()
+
+      val baseline = withGate(false) {
+        readMetrics { shape(refresh(mainView)) shouldBe kind }
+      }
+      val indexed = withGate(true) {
+        readMetrics { shape(refresh(fastView)) shouldBe kind }
+      }
+      withClue(s"$kind baseline=$baseline indexed=$indexed; ") {
+        baseline.rows should be > 2000000L
+        indexed.rows should be < baseline.rows / 3L
+        indexed.rows should be < 500000L
+      }
+      val expected = definition.replace(options, "")
+      assertMvCorrect(mainView, expected)
+      assertMvCorrect(fastView, expected)
+    }
+  }
+
+  it("falls back to the unchanged merge for dense touches without extra target work") {
+    Seq(false, true).foreach { ranked =>
+      val kind       = if (ranked) "ranked" else "grouped"
+      val source     = s"apti_dense_${kind}_src"
+      val mainView   = s"apti_dense_${kind}_main"
+      val fastView   = s"apti_dense_${kind}_index"
+      val definition = query(source, ranked)
+      sql(
+        s"CREATE TABLE $source USING DELTA AS SELECT CAST(id AS BIGINT) AS k, CAST(id AS BIGINT) AS v " +
+          "FROM range(128)"
+      ).collect()
+      create(mainView, definition)
+      create(fastView, definition)
+      sql(s"INSERT INTO $source VALUES (0, 1000)").collect()
+      withGate(false) { shape(refresh(mainView)) shouldBe kind }
+      withGate(true) { shape(refresh(fastView)) shouldBe kind }
+      sql("INSERT INTO " + source + " SELECT id, 2000 + id FROM range(128)").collect()
+
+      val baseline = withGate(false) {
+        readMetrics { shape(refresh(mainView)) shouldBe kind }
+      }
+      val indexed = withGate(true) {
+        readMetrics { shape(refresh(fastView)) shouldBe kind }
+      }
+      withClue(s"$kind baseline=$baseline indexed=$indexed; ") { indexed shouldBe baseline }
+      val expected = definition.replace(options, "")
+      assertMvCorrect(mainView, expected)
+      assertMvCorrect(fastView, expected)
+    }
+  }
+
+  it("reopens the persisted secondary index and fences ordered ranges by target version") {
+    val source = "apti_ordered_src"
+    val view   = "apti_ordered_mv"
+    sql(s"CREATE TABLE $source (k BIGINT, d DATE, ts TIMESTAMP) USING DELTA")
+    sql(
+      s"INSERT INTO $source VALUES " +
+        "(1L, DATE '2026-01-01', TIMESTAMP '2026-01-01 00:00:00'), " +
+        "(2, DATE '2026-01-02', TIMESTAMP '2026-01-02 00:00:00'), " +
+        "(3, DATE '2026-01-03', TIMESTAMP '2026-01-03 00:00:00'), " +
+        "(4, DATE '2026-01-04', TIMESTAMP '2026-01-04 00:00:00'), " +
+        "(5, DATE '2026-01-05', TIMESTAMP '2026-01-05 00:00:00')"
+    ).collect()
+    val definition =
+      s"SELECT k,MAX(d) AS d,MAX(ts) AS ts,COUNT(*) AS n FROM $source $options GROUP BY k"
+    create(view, definition)
+    val location = mvDataLocation(view)
+    val head     = DeltaLog.forTable(spark, new Path(location)).update()
+    val schema   = spark.read.format("delta").load(location).schema
+    val viewKey  = MvCommandHelper.metaName(view)
+    val startDay = LocalDate.parse("2026-01-01").toEpochDay.toInt
+    val expected = Set(2L, 3L, 4L)
+
+    AppendStateTargetIndex.loadOrSeed(spark, viewKey, location, head, schema, Seq("k"), Some("d")) shouldBe true
+    def indexedKeys(entries: Vector[AppendStateTargetIndex.Entry]): Set[Long] =
+      AppendStateTargetIndex.frame(spark, schema, entries).select("k").collect().map(_.getLong(0)).toSet
+    val dates = AppendStateTargetIndex
+      .range(
+        spark,
+        viewKey,
+        location,
+        viewKey,
+        head,
+        schema,
+        Seq("k"),
+        "d",
+        Some(AppendStateTargetIndex.DateBound(startDay + 1)),
+        Some(AppendStateTargetIndex.DateBound(startDay + 4))
+      )
+      .get
+    indexedKeys(dates) shouldBe expected
+
+    AppendStateTargetIndex.loadOrSeed(spark, viewKey, location, head, schema, Seq("k"), Some("ts")) shouldBe true
+    val dayMicros = 86400000000L
+    def timestamps = AppendStateTargetIndex
+      .range(
+        spark,
+        viewKey,
+        location,
+        viewKey,
+        head,
+        schema,
+        Seq("k"),
+        "ts",
+        Some(AppendStateTargetIndex.TimestampBound((startDay + 1L) * dayMicros)),
+        Some(AppendStateTargetIndex.TimestampBound((startDay + 4L) * dayMicros))
+      )
+      .get
+    indexedKeys(timestamps) shouldBe expected
+    OpenIvmRocksDBRegistry.closeAll()
+    indexedKeys(timestamps) shouldBe expected
+
+    sql(s"INSERT INTO $source VALUES (6, DATE '2026-01-06', TIMESTAMP '2026-01-06 00:00:00')").collect()
+    withGate(true) { shape(refresh(view)) shouldBe "grouped" }
+    assertMvCorrect(view, definition.replace(options, ""))
+    val next = DeltaLog.forTable(spark, new Path(location)).update()
+    AppendStateTargetIndex.loadOrSeed(spark, viewKey, location, next, schema, Seq("k"), Some("ts")) shouldBe true
+    AppendStateTargetIndex.range(
+      spark,
+      viewKey,
+      location,
+      viewKey,
+      head,
+      schema,
+      Seq("k"),
+      "ts",
+      None,
+      Some(AppendStateTargetIndex.TimestampBound((startDay + 4L) * dayMicros))
+    ) shouldBe None
+    indexedKeys(
+      AppendStateTargetIndex
+        .range(
+          spark,
+          viewKey,
+          location,
+          viewKey,
+          next,
+          schema,
+          Seq("k"),
+          "ts",
+          None,
+          Some(AppendStateTargetIndex.TimestampBound((startDay + 7L) * dayMicros))
+        )
+        .get
+    ) shouldBe Set(1L, 2L, 3L, 4L, 5L, 6L)
+  }
+
+  it("keeps sparse equality lookups warm after RocksDB handles reopen") {
+    val source = "apti_restart_src"
+    val view   = "apti_restart_mv"
+    sql(s"CREATE TABLE $source USING DELTA AS SELECT CAST(id AS BIGINT) AS k, CAST(id AS BIGINT) AS v FROM range(128)")
+      .collect()
+    val definition = s"SELECT k,COUNT(*) AS n,MAX(v) AS v FROM $source $options GROUP BY k"
+    create(view, definition)
+    sql(s"INSERT INTO $source VALUES (128, 128), (129, 129)").collect()
+    withGate(true) { shape(refresh(view)) shouldBe "grouped" }
+    OpenIvmRocksDBRegistry.closeAll()
+    sql(s"INSERT INTO $source VALUES (130, 130), (131, 131)").collect()
+    val reads = withGate(true) {
+      readMetrics { shape(refresh(view)) shouldBe "grouped" }
+    }
+    withClue(s"post-reopen indexed read metrics: $reads; ") { reads.rows should be < 100L }
+    assertMvCorrect(view, definition.replace(options, ""))
+  }
+}

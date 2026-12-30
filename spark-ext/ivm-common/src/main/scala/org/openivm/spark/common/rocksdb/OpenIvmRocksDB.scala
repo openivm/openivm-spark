@@ -1988,6 +1988,51 @@ final class OpenIvmRocksDB(
     }
   }
 
+  /** Materialize a bounded bytewise range within one key prefix. The lower bound is inclusive and the upper bound
+    * exclusive; both bounds, when present, must begin with `prefix`.
+    */
+  def boundedRangeScan(
+      columnFamily: String,
+      prefix: Array[Byte],
+      fromInclusive: Array[Byte],
+      untilExclusive: Option[Array[Byte]],
+      maxEntries: Int,
+      maxBytes: Long
+  ): Vector[(Array[Byte], Array[Byte])] = {
+    require(maxEntries >= 0 && maxBytes >= 0L, "Range read limits must be nonnegative")
+    require(startsWith(fromInclusive, prefix), "Range lower bound must start with the prefix")
+    require(untilExclusive.forall(bound => startsWith(bound, prefix)), "Range upper bound must start with the prefix")
+    if (untilExclusive.exists(bound => java.util.Arrays.compareUnsigned(fromInclusive, bound) >= 0)) return Vector.empty
+    withNativeHandle("bounded_range_scan") {
+      val iterator  = dbHandle.newIterator(cf(columnFamily))
+      val rows      = Vector.newBuilder[(Array[Byte], Array[Byte])]
+      var count     = 0
+      var bytes     = 0L
+      val sizeProbe = ByteBuffer.allocate(0)
+      try {
+        iterator.seek(fromInclusive)
+        var inRange = iterator.isValid && startsWith(iterator.key(), prefix) &&
+          untilExclusive.forall(bound => java.util.Arrays.compareUnsigned(iterator.key(), bound) < 0)
+        while (inRange) {
+          if (count >= maxEntries) throw new PrefixReadLimitExceeded
+          val entryBytes = iterator.key(sizeProbe).toLong + iterator.value(sizeProbe).toLong
+          if (entryBytes > maxBytes - bytes) throw new PrefixReadLimitExceeded
+          val key   = iterator.key()
+          val value = iterator.value()
+          OpenIvmMetrics.recordColumnFamilyRead(columnFamily, entryBytes)
+          rows += key -> value
+          count += 1
+          bytes += entryBytes
+          iterator.next()
+          inRange = iterator.isValid && startsWith(iterator.key(), prefix) &&
+            untilExclusive.forall(bound => java.util.Arrays.compareUnsigned(iterator.key(), bound) < 0)
+        }
+        iterator.status()
+        rows.result()
+      } finally iterator.close()
+    }
+  }
+
   def currentVersion: Long = withNativeHandle("current_version") {
     versionValue
   }

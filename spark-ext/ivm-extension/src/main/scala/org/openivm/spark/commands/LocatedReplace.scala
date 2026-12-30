@@ -13,6 +13,8 @@ import org.apache.spark.sql.delta.commands.{
 }
 import org.apache.spark.sql.delta.commands.cdc.CDCReader
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
+import com.fasterxml.jackson.databind.ObjectMapper
+import com.fasterxml.jackson.databind.node.ObjectNode
 import org.apache.spark.sql.execution.metric.SQLMetrics
 import org.apache.spark.sql.functions.{array, col, explode, lit}
 
@@ -177,6 +179,70 @@ private[commands] object LocatedReplace {
     touched
   }
 
+  /** Commits located target rows without broadening the transaction-marker support of the normal writer. */
+  def commitIndexed(
+      log: DeltaLog,
+      head: Snapshot,
+      removed: DataFrame,
+      rows: DataFrame,
+      writers: Int,
+      physicalRows: Map[String, Long]
+  ): Option[(Int, Seq[AddFile])] = {
+    val spark = rows.sparkSession
+    val conf  = spark.sessionState.conf
+    if (
+      conf.getConf(DeltaSQLConf.DELTA_IDEMPOTENT_DML_TXN_APP_ID).isDefined ||
+      conf.getConf(DeltaSQLConf.DELTA_IDEMPOTENT_DML_TXN_VERSION).isDefined
+    ) return None
+    val touched = log.withNewTransaction(None) { txn =>
+      if (txn.snapshot.version != head.version || txn.metadata.id != head.metadata.id) None
+      else {
+        val files = txn.snapshot.allFiles.collect().toSeq
+        DeltaLog.assertRemovable(txn.snapshot)
+        txn.readWholeTable()
+        txn.trackFilesRead(files)
+        retireWithCounts(spark, log, txn, files, removed, physicalRows).map { case (retired, deleted, count) =>
+          val kind = CDCReader.CDC_TYPE_COLUMN_NAME
+          val output =
+            if (count == 0) rows
+            else {
+              val inserted =
+                rows.withColumn(kind, explode(array(lit(null).cast("string"), lit(CDCReader.CDC_TYPE_INSERT))))
+              this.rows(removed).withColumn(kind, lit(CDCReader.CDC_TYPE_DELETE_STRING)).unionByName(inserted)
+            }
+          val written  = txn.writeFiles(output.coalesce(writers))
+          val added    = written.collect { case f: AddFile => f }
+          val inserted = added.map(_.numLogicalRecords.getOrElse(0L)).sum
+          val metrics = Map(
+            "operationNumSourceRows" -> inserted,
+            "numSourceRows"          -> inserted,
+            "numTargetRowsInserted"  -> inserted,
+            "numTargetRowsUpdated"   -> 0L,
+            "numTargetRowsDeleted"   -> deleted
+          ).map { case (name, value) =>
+            val metric = SQLMetrics.createMetric(spark.sparkContext, name)
+            metric.set(value)
+            name -> metric
+          }
+          txn.registerSQLMetrics(spark, metrics)
+          val operation = DeltaOperations.Merge(
+            None,
+            None,
+            None,
+            None,
+            Seq(DeltaOperations.MergePredicate(None, "delete")),
+            Seq(DeltaOperations.MergePredicate(None, "insert")),
+            Nil
+          )
+          txn.commitIfNeeded(retired ++ written, operation)
+          count -> added
+        }
+      }
+    }
+    touched.foreach(_ => spark.catalog.refreshByPath(log.dataPath.toString))
+    touched
+  }
+
   // The file actions that remove the located rows, how many rows that is, and from how many files.
   private def retire(
       spark: SparkSession,
@@ -212,4 +278,59 @@ private[commands] object LocatedReplace {
     }
     (actions, deleted, touched.size)
   }
+
+  private def retireWithCounts(
+      spark: SparkSession,
+      log: DeltaLog,
+      txn: org.apache.spark.sql.delta.OptimisticTransaction,
+      files: Seq[AddFile],
+      removed: DataFrame,
+      physicalRows: Map[String, Long]
+  ): Option[(Seq[org.apache.spark.sql.delta.actions.Action], Long, Int)] = {
+    val vectors = DeletionVectorBitmapGenerator.buildRowIndexSetsForFilesMatchingCondition(
+      spark,
+      txn,
+      files.exists(_.deletionVector != null),
+      removed.select(File, Position),
+      files,
+      TrueLiteral,
+      Some(col(File)),
+      Some(col(Position))
+    )
+    val byName  = DMLWithDeletionVectorsHelper.generateCandidateFileMap(log.dataPath, files)
+    val touched = DMLWithDeletionVectorsHelper.findFilesWithMatchingRows(txn, byName, vectors)
+    val deleted = vectors.map(_.matchedRowCount).sum
+    val gained = touched.map { t =>
+      t.newDeletionVector.cardinality - Option(t.fileLogEntry.deletionVector).fold(0L)(_.cardinality)
+    }.sum
+    require(gained == deleted, s"Located $deleted stored rows but removed $gained")
+    val actions = Vector.newBuilder[org.apache.spark.sql.delta.actions.Action]
+    var valid   = true
+    touched.foreach { t =>
+      if (t.isFullyReplaced()) actions += t.fileLogEntry.remove
+      else {
+        val (kept, old) = t.fileLogEntry.removeRows(t.newDeletionVector, updateStats = true)
+        val path        = new Path(log.dataPath.toString, kept.path).toString
+        val counted =
+          if (kept.numPhysicalRecords.isDefined) Some(kept)
+          else physicalRows.get(path).map(addNumRecords(kept, _))
+        counted match {
+          case Some(file) => actions += file; actions += old
+          case None       => valid = false
+        }
+      }
+    }
+    if (valid) Some((actions.result(), deleted, touched.size)) else None
+  }
+
+  private def addNumRecords(file: AddFile, physicalRows: Long): AddFile = {
+    val mapper = new ObjectMapper()
+    val stats =
+      if (file.stats == null || file.stats.isEmpty) mapper.createObjectNode()
+      else mapper.readTree(file.stats).asInstanceOf[ObjectNode]
+    stats.put("numRecords", physicalRows)
+    stats.put("tightBounds", false)
+    file.copy(stats = mapper.writeValueAsString(stats))
+  }
+
 }

@@ -584,6 +584,12 @@ class OpenIvmRocksDBSpec extends AnyFunSpec with Matchers {
           val all = db.boundedPrefixScan("scan", prefix, 4, 12L)
           all.map(_._1.toVector) shouldBe keys.map(_.toVector)
           all.map(_._2.toVector) shouldBe Vector.fill(4)(Vector[Byte](1))
+          db.boundedRangeScan("scan", prefix, key(127), Some(key(255)), 2, 6L).map(_._1.toVector) shouldBe
+            keys.slice(1, 3).map(_.toVector)
+          intercept[OpenIvmRocksDB.PrefixReadLimitExceeded] {
+            db.boundedRangeScan("scan", prefix, key(127), Some(key(255)), 1, 6L)
+          }
+          db.boundedRangeScan("scan", prefix, key(127), Some(key(127)), 0, 0L) shouldBe empty
           intercept[OpenIvmRocksDB.PrefixReadLimitExceeded] { db.boundedPrefixScan("scan", prefix, 3, 12L) }
           intercept[OpenIvmRocksDB.PrefixReadLimitExceeded] { db.boundedPrefixScan("scan", prefix, 4, 11L) }
           intercept[OpenIvmRocksDB.PrefixReadLimitExceeded] { db.boundedPrefixScan("scan", prefix, 0, 0L) }
