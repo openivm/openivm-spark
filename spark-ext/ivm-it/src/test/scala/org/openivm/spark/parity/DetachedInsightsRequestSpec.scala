@@ -33,8 +33,8 @@ class DetachedInsightsRequestSpec extends IvmParitySpecBase("detached-insights-r
       props shouldBe initial
     }
     sql("INSERT INTO dir_src VALUES (4), (4)")
-    val export = Files.createDirectories(java.nio.file.Paths.get(warehouseDir).resolve("insight-export"))
-    spark.conf.set("spark.openivm.telemetry.uri", export.toUri.toString)
+    val exportDir = Files.createDirectories(java.nio.file.Paths.get(warehouseDir).resolve("insight-export"))
+    spark.conf.set("spark.openivm.telemetry.uri", exportDir.toUri.toString)
     spark.conf.set("spark.openivm.telemetry.campaignId", "dir")
     spark.conf.set("spark.openivm.telemetry.phase", "refresh")
     val pool    = Executors.newFixedThreadPool(ids.size)
@@ -59,7 +59,7 @@ class DetachedInsightsRequestSpec extends IvmParitySpecBase("detached-insights-r
         })
       }
       results.foreach(_.get(180, TimeUnit.SECONDS))
-      val files  = Files.list(export.resolve("completed/v1"))
+      val files  = Files.list(exportDir.resolve("completed/v1"))
       val mapper = new ObjectMapper
       val spans =
         try files.iterator().asScala.filter(_.toString.endsWith(".json")).map(p => mapper.readTree(p.toFile)).toVector
