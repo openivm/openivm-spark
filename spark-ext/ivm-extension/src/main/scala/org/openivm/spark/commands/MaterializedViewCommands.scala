@@ -4922,7 +4922,9 @@ case class CreateMaterializedViewCommand(
 
   override def run(spark: SparkSession): Seq[Row] =
     EvaluationClock.scoped(spark) {
-      LakehouseRoots.command(spark)(StatementSnapshots.scanningLatest(LogInputs.scoped(statement(spark))))
+      org.apache.spark.openivm.RefreshShuffleScope(spark.sparkContext) {
+        LakehouseRoots.command(spark)(StatementSnapshots.scanningLatest(LogInputs.scoped(statement(spark))))
+      }
     }
 
   private def statement(spark: SparkSession): Seq[Row] = {
