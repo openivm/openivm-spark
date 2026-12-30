@@ -16,7 +16,8 @@ import org.apache.spark.sql.catalyst.expressions.{
   Literal,
   Not,
   Or,
-  PredicateHelper
+  PredicateHelper,
+  RuntimeReplaceable
 }
 import org.apache.spark.sql.catalyst.optimizer.InlineCTE
 import org.apache.spark.sql.catalyst.plans.logical.{Filter, LogicalPlan, Project, SubqueryAlias, Union}
@@ -150,7 +151,16 @@ private[commands] object CalendarProjection extends PredicateHelper {
       case f: Filter if moving(f.condition) =>
         val included = bind(f.condition, date)
         f.copy(condition = excluding.fold(included) { other =>
-          val band = splitConjunctivePredicates(f.condition).filter(moving).map(outside(_, date, other)).reduce(Or)
+          // Compare the executable bounds: BETWEEN may share its value, and date/interval functions
+          // can wrap a foldable bound in a non-foldable expression until Spark optimizes the query.
+          val predicate = SparkExpressionCompat.inlineCommon(f.condition.transformUp { case r: RuntimeReplaceable =>
+            r.replacement
+          })
+          val band = splitConjunctivePredicates(predicate)
+            .filter(moving)
+            .map(outside(_, date, other))
+            .reduceOption(Or)
+            .getOrElse(Not(Coalesce(Seq(bind(f.condition, other)), Literal(false))))
           And(included, band)
         })
     }
