@@ -106,7 +106,8 @@ private[commands] object CompactCdfWrite extends PredicateHelper {
       rows.queryExecution.analyzed,
       keyProbe,
       membership,
-      math.min(budget.getOrElse(conf.filesOpenCostInBytes), conf.filesMaxPartitionBytes)
+      math.min(budget.getOrElse(conf.filesOpenCostInBytes), conf.filesMaxPartitionBytes),
+      allowLookupChain = keyProbe
     )
   }
 
@@ -127,7 +128,17 @@ private[commands] object CompactCdfWrite extends PredicateHelper {
     case _ => None
   }
 
-  private def planBytes(input: LogicalPlan, keyProbe: Boolean, membership: Boolean, budget: Long): Option[Long] = {
+  private def equiLookup(j: Join): Boolean =
+    j.joinType == LeftOuter && j.hint == JoinHint.NONE && ExtractEquiJoinKeys.unapply(j).isDefined &&
+      j.expressions.forall(e => e.deterministic && !SubqueryExpression.hasSubquery(e))
+
+  private def planBytes(
+      input: LogicalPlan,
+      keyProbe: Boolean,
+      membership: Boolean,
+      budget: Long,
+      allowLookupChain: Boolean = false
+  ): Option[Long] = {
     if (
       input.exists {
         case v: View if v.isTempView || keyProbe || membership => false
@@ -135,6 +146,7 @@ private[commands] object CompactCdfWrite extends PredicateHelper {
         case a: Aggregate if keyProbe                          => !exactGroup(a)
         case j: Join if membership && j.joinType.isInstanceOf[ExistenceJoin] =>
           membershipKey(j).isEmpty
+        case j: Join if allowLookupChain && equiLookup(j) => false
         case j: Join if keyProbe && j.joinType == LeftSemi =>
           j.expressions.exists(e => !e.deterministic || SubqueryExpression.hasSubquery(e))
         // CDCReader unions an empty schema anchor with its file scans.
@@ -205,12 +217,23 @@ private[commands] object CompactCdfWrite extends PredicateHelper {
   def forLookupKeys(rows: DataFrame): Option[DataFrame] = try {
     val measured = ChangeFeedStatistics.sized(rows.sparkSession, rows)
     compactBytes(measured, keyProbe = true).map { _ =>
-      val probes = measured.queryExecution.analyzed.transformUp {
-        case d: Distinct  => d.copy(child = single(d.child))
-        case a: Aggregate => a.copy(child = single(a.child))
-        case j: Join      => j.copy(left = single(j.left), right = single(j.right))
+      // A lookup through another lookup can multiply keys. Keep the joins
+      // distributed. The hash probe caps the number of buckets it collects.
+      val plan = measured.queryExecution.analyzed
+      if (
+        plan.exists {
+          case j: Join => j.joinType == LeftOuter
+          case _       => false
+        }
+      ) rows
+      else {
+        val probes = plan.transformUp {
+          case d: Distinct  => d.copy(child = single(d.child))
+          case a: Aggregate => a.copy(child = single(a.child))
+          case j: Join      => j.copy(left = single(j.left), right = single(j.right))
+        }
+        StreamingDatasetAccess.ofRows(rows.sparkSession, probes)
       }
-      StreamingDatasetAccess.ofRows(rows.sparkSession, probes)
     }
   } catch { case NonFatal(_) => None }
 
@@ -276,9 +299,7 @@ private[commands] object CompactCdfWrite extends PredicateHelper {
     val plan = rows.queryExecution.analyzed
     if (
       plan.exists {
-        case j: Join =>
-          j.joinType != LeftOuter || j.hint != JoinHint.NONE || ExtractEquiJoinKeys.unapply(j).isEmpty ||
-          j.expressions.exists(e => !e.deterministic || SubqueryExpression.hasSubquery(e))
+        case j: Join                                                                        => !equiLookup(j)
         case n @ (_: Project | _: Filter | _: SubqueryAlias | _: LogicalRelation | _: View) => !bounded(n)
         case _                                                                              => true
       }
@@ -769,23 +790,24 @@ private[commands] object CompactCdfWrite extends PredicateHelper {
   // A row-local UNION can pass every input file through to a separate
   // writer. For a small, unpartitioned replacement, keep the output below
   // Delta's compaction threshold instead of writing and clustering twice.
-  def forTaggedUnion(rows: DataFrame, meta: MvMetadata, alreadySized: Int => Unit)(observe: Int => Unit): DataFrame = try {
-    val spark = rows.sparkSession
-    val conf  = spark.sessionState.conf
-    if (rows.isStreaming || conf.numShufflePartitions <= 1) return rows
-    val scans = rows.queryExecution.analyzed.collectLeaves().map(leaf => scanSize(leaf).getOrElse(return rows))
-    val files = scans.map(_._2).sum
-    if (
-      files <= 0 || files > Int.MaxValue || scans.exists(_._1 < 0L) ||
-      scans.map(s => BigInt(s._1)).sum > conf.filesMaxPartitionBytes
-    ) return rows
-    // Each arm is a row-local projection or filter. When even one writer per input file
-    // stays below the compaction threshold, keep that plan without a sizing shuffle.
-    if (files < conf.getConf(DeltaSQLConf.DELTA_AUTO_COMPACT_MIN_NUM_FILES)) {
-      alreadySized(files.toInt)
-      rows
-    } else belowCompactionThreshold(rows, meta, files.toInt, checkTargetSize = false)(observe)
-  } catch { case NonFatal(_) => rows }
+  def forTaggedUnion(rows: DataFrame, meta: MvMetadata, alreadySized: Int => Unit)(observe: Int => Unit): DataFrame =
+    try {
+      val spark = rows.sparkSession
+      val conf  = spark.sessionState.conf
+      if (rows.isStreaming || conf.numShufflePartitions <= 1) return rows
+      val scans = rows.queryExecution.analyzed.collectLeaves().map(leaf => scanSize(leaf).getOrElse(return rows))
+      val files = scans.map(_._2).sum
+      if (
+        files <= 0 || files > Int.MaxValue || scans.exists(_._1 < 0L) ||
+        scans.map(s => BigInt(s._1)).sum > conf.filesMaxPartitionBytes
+      ) return rows
+      // Each arm is a row-local projection or filter. When even one writer per input file
+      // stays below the compaction threshold, keep that plan without a sizing shuffle.
+      if (files < conf.getConf(DeltaSQLConf.DELTA_AUTO_COMPACT_MIN_NUM_FILES)) {
+        alreadySized(files.toInt)
+        rows
+      } else belowCompactionThreshold(rows, meta, files.toInt, checkTargetSize = false)(observe)
+    } catch { case NonFatal(_) => rows }
 
   // A covered grid expands *after* the shuffle. Keep all reducers and cap
   // only the final writers, using the previous grid's stored size as a hint.
