@@ -377,7 +377,7 @@ class OpenIvmIncrementalSnapshotSpec extends AnyFunSpec with Matchers {
           override def getFileStatus(path: RemotePath): FileStatus = {
             val status = super.getFileStatus(path)
             if (path.getName.length == DigestChars) {
-              val out = fs.create(path, true)
+              val out = this.fs.create(path, true)
               try out.write(new Array[Byte](status.getLen.toInt))
               finally out.close()
             }
