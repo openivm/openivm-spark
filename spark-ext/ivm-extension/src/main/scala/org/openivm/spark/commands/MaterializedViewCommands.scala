@@ -7897,6 +7897,7 @@ case class RefreshMaterializedViewCommand(
         viewLockKeys,
         metaName(MvCatalog.qualifiedName(spark, name))
       ) {
+        val lockEntered = System.nanoTime()
         groupCommitArrival.ready()
         val currentMeta = MvCatalog.lookupForRelation(spark, name)
         if (currentMeta.exists(meta => !viewLockKeys.contains(metaName(meta.name))))
@@ -8018,12 +8019,14 @@ case class RefreshMaterializedViewCommand(
             // Under the acquired upstream locks, re-verify each upstream MV still has
             // the exact physical Delta identity the map recorded at CREATE; a rebind,
             // vanished upstream, or catalog read failure fails the refresh closed.
+            val startParents = System.nanoTime()
             val upstreamCuts = validateUpstreamMvDependenciesUnderLock(
               spark,
               name,
               upstreamMvDeps,
               currentMeta.toSeq.flatMap(_.sourceTables)
             )
+            val startStreaming = System.nanoTime()
             currentMeta.foreach(meta => requireReadableStreamingSources(spark, viewMeta, meta.sourceTables))
             val lockAcqMs = (System.nanoTime() - lockT0) / 1000000L
             OpenIvmMetrics.RefreshInflight.incrementAndGet()
@@ -8046,6 +8049,8 @@ case class RefreshMaterializedViewCommand(
                         cloned,
                         currentMeta,
                         lockAcqMs,
+                        Seq("entry" -> (lockEntered - lockT0), "catalog" -> (startParents - lockEntered),
+                          "parents" -> (startStreaming - startParents), "streaming" -> (lockT0 + lockAcqMs * 1000000L - startStreaming)) ,
                         id => targetTableId = Some(id),
                         (id, outcome, reason) => completedRefresh = Some((id, outcome, reason)),
                         (stored, from, to, properties) => recordedFingerprint = Some((stored, from, to, properties)),
@@ -8634,6 +8639,7 @@ case class RefreshMaterializedViewCommand(
       spark: SparkSession,
       lockedMeta: Option[MvMetadata],
       lockAcqMs: Long,
+      lockSplit: Seq[(String, Long)],
       recordTargetId: String => Unit,
       recordOutcome: (String, String, Option[String]) => Unit,
       recordFingerprint: (TableIdentifier, String, String, Map[String, String]) => Unit,
@@ -8766,6 +8772,7 @@ case class RefreshMaterializedViewCommand(
     // post-cleanup, and drop-cleanup get clean sequential row ids.
     val qlogOrder = new java.util.concurrent.atomic.AtomicInteger(0)
     profile.appendStep("acquire_locks", s"thread=$threadName", lockAcqMs)
+    lockSplit.foreach { case (phase, ns) => profile.appendStep("admission." + phase, "", ns / 1000000L) }
     RefreshProjectionCandidateLimit.record(profile, RefreshProjectionCandidateLimit(spark))
     RefreshPerf.emit(refreshId, viewLabel, "start", s"thread='$threadName'")
     var endEmitted                                                  = false

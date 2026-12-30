@@ -548,6 +548,7 @@ private[commands] object ClockedCdf {
             .get(CdfCreateSnapshots.Property) != meta.properties.get(CdfCreateSnapshots.Property))
         ) {
           // The head keeps the recorded rows (proven above); log cleanup may have removed their version (#315).
+          profile.appendStep("clock_proof_check." + cut.reasonForCheck, "", 0L)
           profile.timeStep("stored_rows_proof") {
             verifyBaseline(
               spark,

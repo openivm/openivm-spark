@@ -291,6 +291,31 @@ private[commands] object ExactTextCdf {
       MaintenanceBuild.fingerprint(spark)
     )
     def known: Boolean                = key.build.nonEmpty && verified.contains(key)
+    def reasonForCheck: String = {
+      import scala.jdk.CollectionConverters._
+      val recorded = verified.asScala.iterator.find(k => k.target == key.target)
+      if (key.build.isEmpty) "build_unavailable"
+      else recorded match {
+        case None if verified.isEmpty      => "no_session_proofs"
+        case None if key.version > 0L      => "unrecorded_later_cut"
+        case None                          => "unrecorded_create"
+        case Some(a) if a.id != key.id     => "identity"
+        case Some(a) if a.version != key.version => "version"
+        case Some(a) if a.sql != key.sql   => "query"
+        case Some(a) if a.build != key.build => "build"
+        case Some(a) if a.subscription != key.subscription => "subscription"
+        case Some(a) if a.clock != key.clock => "clock"
+        case Some(a) if a.sources.toSet == key.sources.toSet => "source_order"
+        case Some(a) if a.sources.map(_.name).toSet != key.sources.map(_.name).toSet => "source_names"
+        case Some(a) =>
+          val sources = a.sources.map(s => s.name -> s).toMap
+          if (key.sources.exists(s => sources(s.name).version != s.version)) "source_versions"
+          else if (key.sources.exists(s => sources(s.name).tableId != s.tableId)) "source_ids"
+          else if (key.sources.exists(s => sources(s.name).dataPath != s.dataPath)) "source_locations"
+          else if (key.sources.exists(s => sources(s.name).schema != s.schema)) "source_schemas"
+          else "other"
+      }
+    }
     def remember(version: Long): Unit = if (key.build.nonEmpty) record(key.copy(version = version))
   }
 
