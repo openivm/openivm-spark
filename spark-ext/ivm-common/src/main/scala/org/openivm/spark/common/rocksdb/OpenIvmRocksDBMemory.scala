@@ -60,8 +60,8 @@ private[rocksdb] object OpenIvmRocksDBMemory {
         .setPinL0FilterAndIndexBlocksInCache(false)
         .setPinTopLevelIndexAndFilter(false)
         .setFormatVersion(5) // Also readable by the older JNI line.
+      if (name == OpenIvmRocksDB.RetainedBlocks) table.setFilterPolicy(shared.retainedBloom)
       options.setTableFormatConfig(table)
-      if (name == OpenIvmRocksDB.RetainedBlocks) options.setFilterPolicy(shared.retainedBloom)
     }
     options
   }
