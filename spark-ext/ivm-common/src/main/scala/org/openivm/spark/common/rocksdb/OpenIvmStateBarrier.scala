@@ -23,27 +23,59 @@ import scala.util.control.NonFatal
 private[openivm] object OpenIvmStateBarrier {
   private val telemetryLog = org.slf4j.LoggerFactory.getLogger(getClass)
   private final case class Lineage(published: Option[String], captured: Option[String] = None)
-  private final class RootState(val path: NioPath) {
-    val lock: ReentrantReadWriteLock    = new ReentrantReadWriteLock(true)
-    val mutationGeneration: AtomicLong  = new AtomicLong(0L)
-    @volatile var lineage               = Option.empty[Lineage]
-    @volatile var trackingEnabled       = false
-    @volatile var untrackedSinkObserved = false
-    private val mutationMonitor         = new Object
-    private var activeMutations         = 0
 
-    def beginMutation(): Unit = mutationMonitor.synchronized {
-      activeMutations += 1
+  /** One tracked mutation scope. It counts toward its root's durable generation only once it changes state that
+    * recovery reads; a scope of a diagnostic store never does.
+    */
+  private final class MutationScope(val state: RootState, val diagnostic: Boolean) {
+    // Guarded by the root's mutation monitor.
+    var durable = false
+  }
+
+  private final class RootState(val path: NioPath) {
+    val stagingGeneration            = new AtomicLong()
+    val lock: ReentrantReadWriteLock = new ReentrantReadWriteLock(true)
+    // Durable scopes that finished, plus durable writes made outside any scope.
+    val mutationGeneration: AtomicLong = new AtomicLong(0L)
+    // Writes to diagnostic stores. A publication captures them, but no request waits for them.
+    val diagnosticGeneration: AtomicLong = new AtomicLong(0L)
+    // Refresh evidence written to the refresh profile, and how much of it a committed publication captured.
+    val evidenceGeneration: AtomicLong          = new AtomicLong(0L)
+    val publishedEvidenceGeneration: AtomicLong = new AtomicLong(0L)
+    @volatile var lineage                       = Option.empty[Lineage]
+    @volatile var trackingEnabled               = false
+    @volatile var untrackedSinkObserved         = false
+    // Commands admitted under this root that have not finished.
+    val admitted: AtomicInteger = new AtomicInteger(0)
+    private val mutationMonitor = new Object
+    private var activeDurable   = 0
+
+    def openScope(diagnostic: Boolean, durable: Boolean): MutationScope = {
+      val scope = new MutationScope(this, diagnostic)
+      if (durable) markDurable(scope)
+      scope
     }
 
-    def finishMutation(): Unit = mutationMonitor.synchronized {
-      mutationGeneration.incrementAndGet()
-      activeMutations -= 1
+    def markDurable(scope: MutationScope): Unit = mutationMonitor.synchronized {
+      if (!scope.diagnostic && !scope.durable) {
+        scope.durable = true
+        activeDurable += 1
+      }
+    }
+
+    def closeScope(scope: MutationScope): Unit = mutationMonitor.synchronized {
+      if (scope.durable) {
+        mutationGeneration.incrementAndGet()
+        activeDurable -= 1
+      }
       mutationMonitor.notifyAll()
     }
 
+    /** A capture whose generation reaches this value includes every durable write that finished before it was read
+      * and every scope already durable then. A scope that has changed nothing yet is not waited for.
+      */
     def requestMutationGeneration(): Long = mutationMonitor.synchronized {
-      mutationGeneration.get() + activeMutations
+      mutationGeneration.get() + activeDurable
     }
 
     def recordMutation(): Unit = mutationMonitor.synchronized { mutationGeneration.incrementAndGet() }
@@ -119,6 +151,7 @@ private[openivm] object OpenIvmStateBarrier {
   private final class AdmissionTicket(val state: RootState) {
     var dirty                 = false
     var tracked               = false
+    var scope: MutationScope  = null
     var dirtyRequestedEpochMs = 0L
     var dirtyRequestedNs      = 0L
     var dirtyAcquiredEpochMs  = 0L
@@ -132,6 +165,7 @@ private[openivm] object OpenIvmStateBarrier {
   private val rootOverrideForTesting = new ThreadLocal[NioPath]()
   private val checkpointWorkerPath   = new ThreadLocal[String]()
   private val admissionTicket        = new ThreadLocal[AdmissionTicket]()
+  private val openScopes             = ThreadLocal.withInitial[List[MutationScope]](() => Nil)
   @volatile private var stateSyncConfiguredHookForTesting: SparkSession => Boolean = null
 
   private def stateSyncConfigured(spark: SparkSession): Boolean = {
@@ -162,6 +196,23 @@ private[openivm] object OpenIvmStateBarrier {
   private def forRoot(path: NioPath): RootState =
     roots.computeIfAbsent(path, p => new RootState(p))
 
+  private[common] def withStagingRegistration[A](spark: SparkSession)(body: => A): A = {
+    val state = forRoot(root(spark))
+    withRead(state) {
+      try body
+      finally state.stagingGeneration.incrementAndGet()
+    }
+  }
+
+  // Called under the deletion's mutation barrier. Another holder may have already written the stage
+  // without registering it. Once that writer leaves, its registration invalidates this scan even if
+  // local readers have since pruned the record that the published snapshot still needs.
+  private[common] def stagingScan(spark: SparkSession): () => Boolean = {
+    val state      = forRoot(root(spark))
+    val generation = state.stagingGeneration.get()
+    () => state.lock.getReadLockCount == state.lock.getReadHoldCount && state.stagingGeneration.get() == generation
+  }
+
   private def forDbPath(dbPath: String): RootState = {
     var path             = Paths.get(dbPath).toAbsolutePath.normalize()
     var state: RootState = null
@@ -180,6 +231,36 @@ private[openivm] object OpenIvmStateBarrier {
   private[rocksdb] def capturedPublication(spark: SparkSession, generation: String): Unit = {
     val state = forRoot(root(spark))
     state.lineage = state.lineage.map(_.copy(captured = Some(generation)))
+  }
+
+  /** Counts a write of refresh evidence to `spark`'s refresh profile. Call it under the root barrier, with the write. */
+  private[common] def evidenceRecorded(spark: SparkSession): Unit = {
+    forRoot(root(spark)).evidenceGeneration.incrementAndGet()
+    ()
+  }
+
+  /** The refresh evidence written to `spark`'s root so far. A capture, which holds the barrier, sees exactly this. */
+  private[rocksdb] def evidenceGeneration(spark: SparkSession): Long = forRoot(root(spark)).evidenceGeneration.get()
+
+  /** Records that a committed publication captured the refresh evidence of `spark`'s root through `generation`. */
+  private[rocksdb] def publishedEvidence(spark: SparkSession, generation: Long): Unit = {
+    forRoot(root(spark)).publishedEvidenceGeneration.accumulateAndGet(generation, (a: Long, b: Long) => math.max(a, b))
+    ()
+  }
+
+  /** Whether `spark`'s root holds refresh evidence that no committed publication captured. */
+  private[rocksdb] def unpublishedEvidence(spark: SparkSession): Boolean = {
+    val state = forRoot(root(spark))
+    state.trackingEnabled && state.evidenceGeneration.get() > state.publishedEvidenceGeneration.get()
+  }
+
+  /** Whether no command is admitted under `spark`'s root and nothing holds or waits for its barrier, so a capture would
+    * neither wait for a command nor hold one back.
+    */
+  private[rocksdb] def idle(spark: SparkSession): Boolean = {
+    val state = forRoot(root(spark))
+    state.admitted.get() == 0 && state.lock.getReadLockCount == 0 && !state.lock.isWriteLocked &&
+    !state.lock.hasQueuedThreads
   }
 
   private[rocksdb] def publicationLineage(dbPath: String): Option[Seq[String]] =
@@ -226,7 +307,8 @@ private[openivm] object OpenIvmStateBarrier {
       ticket.dirtyAcquiredNs = System.nanoTime()
       ticket.dirty = true
       if (ticket.state.trackingEnabled) {
-        ticket.state.beginMutation()
+        // Its own store calls count their own writes; the ticket counts only writes outside them.
+        ticket.scope = ticket.state.openScope(diagnostic = false, durable = false)
         ticket.tracked = true
       }
     }
@@ -250,25 +332,31 @@ private[openivm] object OpenIvmStateBarrier {
     }
   }
 
-  private def withMutationTracking[A](state: RootState)(body: => A): A =
+  private def withMutationTracking[A](state: RootState, diagnostic: Boolean, durable: Boolean)(body: => A): A =
     if (!state.trackingEnabled) body
     else {
-      state.beginMutation()
+      val scope = state.openScope(diagnostic, durable)
+      val outer = openScopes.get()
+      openScopes.set(scope :: outer)
       try body
-      finally state.finishMutation()
+      finally {
+        if (outer.isEmpty) openScopes.remove() else openScopes.set(outer)
+        state.closeScope(scope)
+      }
     }
 
-  private def withRootMutation[A](state: RootState)(body: => A): A = {
+  private def withRootMutation[A](state: RootState, diagnostic: Boolean, durable: Boolean)(body: => A): A = {
     val ticket = ticketFor(state)
-    if (ticket == null) withRead(state)(withMutationTracking(state)(body))
+    if (ticket == null) withRead(state)(withMutationTracking(state, diagnostic, durable)(body))
     else {
       markDirty(ticket)
-      withMutationTracking(state)(body)
+      withMutationTracking(state, diagnostic, durable)(body)
     }
   }
 
   /** Runs a state mutation under the root barrier. A synchronized root's writer lease is taken first, so a second
-    * application fails before it changes anything; `writer = false` is only for reads that need the barrier.
+    * application fails before it changes anything; `writer = false` is only for reads that need the barrier, and
+    * such a scope changes no durable generation.
     */
   def withMutation[A](spark: SparkSession, writer: Boolean = true)(body: => A): A =
     if (OpenIvmStateSync.guardedSqlEnabled(spark) || stateSyncConfigured(spark)) {
@@ -276,7 +364,21 @@ private[openivm] object OpenIvmStateBarrier {
       val state = forRoot(root(spark))
       if (writer) OpenIvmStateSync.requireWriter(spark, state.path)
       state.trackingEnabled = state.trackingEnabled || trackingEnabled(spark)
-      withRootMutation(state)(body)
+      val observer = writeObserverForTesting
+      if (writer && observer != null && state.trackingEnabled) observer(state.path.toString, true)
+      withRootMutation(state, diagnostic = false, durable = writer)(body)
+    } else body
+
+  /** [[withMutation]] for a body whose every state change is a write to a RocksDB store under the root. Those writes
+    * report themselves, so a body that writes nothing changes no durable generation.
+    */
+  private[openivm] def withStoreMutation[A](spark: SparkSession)(body: => A): A =
+    if (OpenIvmStateSync.guardedSqlEnabled(spark) || stateSyncConfigured(spark)) {
+      OpenIvmStateSync.maybeRestore(spark)
+      val state = forRoot(root(spark))
+      OpenIvmStateSync.requireWriter(spark, state.path)
+      state.trackingEnabled = state.trackingEnabled || trackingEnabled(spark)
+      withRootMutation(state, diagnostic = false, durable = false)(body)
     } else body
 
   /** Makes the admitted refresh on this thread hold the root barrier before it
@@ -285,8 +387,74 @@ private[openivm] object OpenIvmStateBarrier {
   private[openivm] def admitStateWrite(spark: SparkSession): Unit =
     if (admissionTicket.get() != null) {
       val ticket = ticketFor(forRoot(root(spark)))
-      if (ticket != null) markDirty(ticket)
+      if (ticket != null) {
+        markDirty(ticket)
+        if (ticket.scope != null) {
+          val observer = writeObserverForTesting
+          if (observer != null) observer(ticket.state.path.toString, true)
+          ticket.state.markDurable(ticket.scope)
+        }
+      }
     }
+
+  /** Ends the barrier epoch of the admitted command on this thread: a ticket that holds the read barrier finishes its
+    * mutation and releases the barrier, so a capture observes every state write the command made so far, and the
+    * command's next state write takes the barrier again. Returns whether this thread then holds no read barrier, as a
+    * capture needs; a scope that took the barrier other than through a ticket keeps it until it ends.
+    */
+  private[openivm] def endAdmittedEpoch(spark: SparkSession): Boolean = {
+    val state  = forRoot(root(spark))
+    val ticket = ticketFor(state)
+    if (ticket != null && ticket.dirty)
+      try if (ticket.tracked) state.closeScope(ticket.scope)
+      finally {
+        ticket.dirty = false
+        ticket.tracked = false
+        ticket.scope = null
+        state.lock.readLock().unlock()
+      }
+    state.lock.getReadHoldCount == 0
+  }
+
+  // Stores whose rows are read only to report on past commands, never to maintain or recover a view.
+  private val DiagnosticStores = Set("refresh_profile/rocksdb", "refresh_sql_log/rocksdb")
+
+  private def diagnosticStore(state: RootState, dbPath: String): Boolean = {
+    val path = Paths.get(dbPath).toAbsolutePath.normalize()
+    path.startsWith(state.path) &&
+    DiagnosticStores.contains(state.path.relativize(path).toString.replace(java.io.File.separatorChar, '/'))
+  }
+
+  /** Records that the store at `dbPath` changed on disk. A write to a diagnostic store moves only the diagnostic
+    * generation. Any other write makes this thread's innermost scope of its root durable, else its admitted
+    * refresh, else counts at once: no publication that captured the root before this write covers a request made
+    * after it.
+    */
+  private[rocksdb] def recordWrite(dbPath: String): Unit = {
+    val state = forDbPath(dbPath)
+    if (state != null && state.trackingEnabled) {
+      val observer = writeObserverForTesting
+      if (diagnosticStore(state, dbPath)) {
+        state.diagnosticGeneration.incrementAndGet()
+        if (observer != null) observer(dbPath, false)
+      } else {
+        if (observer != null) observer(dbPath, true)
+        openScopes.get().find(scope => (scope.state eq state) && !scope.diagnostic) match {
+          case Some(scope) => state.markDurable(scope)
+          case None =>
+            val ticket = ticketFor(state)
+            if (ticket != null && ticket.scope != null) state.markDurable(ticket.scope)
+            else state.recordMutation()
+        }
+      }
+    }
+  }
+
+  // Sees each store write the generations count, with whether it is durable.
+  @volatile private var writeObserverForTesting: (String, Boolean) => Unit = null
+
+  private[spark] def setWriteObserverForTesting(observer: (String, Boolean) => Unit): Unit =
+    writeObserverForTesting = observer
 
   private def reportBarrier(
       report: (Long, Long, Long, Long, Long, Boolean) => Unit,
@@ -326,16 +494,18 @@ private[openivm] object OpenIvmStateBarrier {
       val ticket          = new AdmissionTicket(state)
       val previous        = admissionTicket.get()
       admissionTicket.set(ticket)
+      state.admitted.incrementAndGet()
       var succeeded = false
       try {
         val result = body
         succeeded = true
         result
       } finally {
+        state.admitted.decrementAndGet()
         if (previous == null) admissionTicket.remove() else admissionTicket.set(previous)
         val releasedNs = System.nanoTime()
         if (ticket.dirty)
-          try if (ticket.tracked) state.finishMutation()
+          try if (ticket.tracked) state.closeScope(ticket.scope)
           finally lock.unlock()
         report.foreach { sink =>
           reportBarrier(sink, requestedEpochMs, requestedNs, admittedEpochMs, admittedNs, admittedNs, succeeded)
@@ -381,7 +551,7 @@ private[openivm] object OpenIvmStateBarrier {
       val acquiredNs      = System.nanoTime()
       var succeeded       = false
       try {
-        val result = withMutationTracking(state)(body)
+        val result = withMutationTracking(state, diagnostic = false, durable = true)(body)
         succeeded = true
         result
       } finally {
@@ -402,6 +572,16 @@ private[openivm] object OpenIvmStateBarrier {
 
   private[rocksdb] def currentMutationGeneration(spark: SparkSession): Long =
     forRoot(root(spark)).mutationGeneration.get()
+
+  /** How many durable changes to the root have finished, when this application counts every one of them (see
+    * [[mutationCoverageEnabled]]); None otherwise. Two equal values mean that no durable change finished in between.
+    */
+  private[spark] def trackedMutationGeneration(spark: SparkSession): Option[Long] =
+    if (!mutationCoverageEnabled(spark)) None
+    else {
+      val state = forRoot(root(spark))
+      if (state.trackingEnabled) Some(state.mutationGeneration.get()) else None
+    }
 
   private[rocksdb] def markRestoredMutationGeneration(spark: SparkSession): Unit =
     forRoot(root(spark)).recordMutation()
@@ -454,26 +634,39 @@ private[openivm] object OpenIvmStateBarrier {
       }
     }
 
-  private[openivm] def withDbMutation[A](dbPath: String)(body: => A): A = {
+  /** Runs a change of the store at `dbPath` under its root barrier. Its writes report themselves through
+    * [[recordWrite]]; `durable` counts the scope as a durable change from its start, as creating or deleting a store
+    * does.
+    */
+  private[openivm] def withDbMutation[A](dbPath: String, durable: Boolean = false)(body: => A): A = {
     if (checkpointWorkerPath.get() != null)
       throw new IllegalStateException("Checkpoint worker attempted to mutate database state")
     val state = forDbPath(dbPath)
-    if (state == null) body else withRootMutation(state)(body)
+    if (state == null) body
+    else {
+      val observer = writeObserverForTesting
+      if (durable && observer != null && state.trackingEnabled) observer(dbPath, !diagnosticStore(state, dbPath))
+      withRootMutation(state, diagnostic = diagnosticStore(state, dbPath), durable = durable)(body)
+    }
   }
 
   private[rocksdb] val ParallelCaptureKey = "spark.openivm.stateSync.parallelCapture.enabled"
 
+  /** Captures each store of `jobs` into its destination. With `copyClosed`, a closed store unchanged since this JVM
+    * last captured it is copied from its files instead of being opened (#583).
+    */
   private[rocksdb] def captureDatabases(
       spark: SparkSession,
       jobs: Vector[(String, NioPath)],
-      reuse: Boolean
+      reuse: Boolean,
+      copyClosed: Boolean = false
   ): Vector[OpenIvmCheckpointReuse.Capture] = {
     val outcomes = new Array[OpenIvmCheckpointReuse.Capture](jobs.size)
     def capture(index: Int): Unit = {
       val job = jobs(index)
       OpenIvmSnapshotArchive.checkInterrupted()
       Files.createDirectories(job._2.getParent)
-      outcomes(index) = OpenIvmRocksDBRegistry.checkpoint(spark, job._1, job._2, reuse)
+      outcomes(index) = OpenIvmRocksDBRegistry.checkpoint(spark, job._1, job._2, reuse, copyClosed)
     }
 
     val state = forRoot(root(spark))
@@ -532,7 +725,11 @@ private[openivm] object OpenIvmStateBarrier {
     else
       try {
         val stateRoot = root(spark)
-        val warehouse = localPath(spark.conf.get("spark.sql.warehouse.dir"))
+        val conf      = spark.sessionState.newHadoopConf()
+        val warehouseDisjoint = localPathOf(spark.conf.get("spark.sql.warehouse.dir")) match {
+          case Some(path) => disjoint(stateRoot, path)
+          case None       => nonLocalFileSystem(spark.conf.get("spark.sql.warehouse.dir"), conf)
+        }
         val remoteUri = FeatureGate.stateSyncUri(spark).get
         val remoteDisjoint = remoteLocalPath(remoteUri) match {
           case Some(path) => disjoint(stateRoot, path)
@@ -541,7 +738,7 @@ private[openivm] object OpenIvmStateBarrier {
         observeTelemetrySinks(spark, stateRoot)
         val telemetryIsUncaptured = !forRoot(stateRoot).untrackedSinkObserved
         FeatureGate.statePath(spark).isDefined &&
-        disjoint(stateRoot, warehouse) &&
+        warehouseDisjoint &&
         remoteDisjoint &&
         telemetryIsUncaptured
       } catch {
@@ -582,47 +779,57 @@ private[openivm] object OpenIvmStateBarrier {
       .forall(telemetrySinkDisjoint(_, sc.hadoopConfiguration, stateRoot))
   }
 
+  /** Whether telemetry written to `value` stays outside `stateRoot`. A `file:` URI names a local path whichever
+    * filesystem serves the scheme, as Hive's `ProxyLocalFileSystem` does, so that path must lie outside the root. Any
+    * other URI must name an authority on a filesystem that is not the local one, whatever class implements it, as
+    * OneLake's `abfss:` is, and a path that is not the root's own.
+    */
   private[spark] def telemetrySinkDisjoint(value: String, conf: Configuration, stateRoot: NioPath): Boolean =
     try {
       val path = new Path(value)
       val uri  = path.toUri
-      // Do not guess what a relative/default-FS path or a custom filesystem maps to.
+      // Do not guess what a relative or default-FS path maps to.
       if (!path.isAbsolute || uri.getScheme == null || uri.getFragment != null || uri.getQuery != null) false
-      else {
-        val scheme = uri.getScheme.toLowerCase(java.util.Locale.ROOT)
-        val impl   = FileSystem.getFileSystemClass(scheme, conf)
-        scheme match {
-          case "file" if impl == classOf[LocalFileSystem] || impl == classOf[RawLocalFileSystem] =>
-            if (uri.getAuthority != null) false
-            else {
-              val lexical = Paths.get(uri).toAbsolutePath.normalize()
-              // Resolve existing ancestor symlinks even when the output directory does not yet exist.
-              // Probe each path once: a sink directory that a queue worker creates or removes between
-              // separate existence probes must not read as unresolvable and permanently disable reuse.
-              def resolve(path: NioPath): NioPath =
-                try path.toRealPath()
-                catch {
-                  case _: NoSuchFileException if !Files.isSymbolicLink(path) && path.getParent != null =>
-                    resolve(path.getParent).resolve(path.getFileName)
-                }
-              disjoint(stateRoot, lexical) && disjoint(stateRoot, resolve(lexical))
+      else if (uri.getScheme.equalsIgnoreCase("file")) {
+        if (uri.getAuthority != null) false
+        else {
+          val lexical = Paths.get(uri).toAbsolutePath.normalize()
+          // Resolve existing ancestor symlinks even when the output directory does not yet exist.
+          // Probe each path once: a sink directory that a queue worker creates or removes between
+          // separate existence probes must not read as unresolvable and permanently disable reuse.
+          def resolve(path: NioPath): NioPath =
+            try path.toRealPath()
+            catch {
+              case _: NoSuchFileException if !Files.isSymbolicLink(path) && path.getParent != null =>
+                resolve(path.getParent).resolve(path.getFileName)
             }
-          case "abfs" =>
-            uri.getAuthority != null && impl.getName == "org.apache.hadoop.fs.azurebfs.AzureBlobFileSystem"
-          case "abfss" =>
-            uri.getAuthority != null && impl.getName == "org.apache.hadoop.fs.azurebfs.SecureAzureBlobFileSystem"
-          case "hdfs" =>
-            uri.getAuthority != null && impl.getName == "org.apache.hadoop.hdfs.DistributedFileSystem"
-          case _ => false
+          disjoint(stateRoot, lexical) && disjoint(stateRoot, resolve(lexical))
         }
-      }
+      } else
+        // A filesystem that writes the URI's path to local disk, as a local emulation may, must still miss the root.
+        uri.getAuthority != null && nonLocalFileSystem(value, conf) &&
+        scala.util.Try(Paths.get(uri.getPath).normalize()).toOption.forall(disjoint(stateRoot, _))
     } catch { case NonFatal(_) => false }
 
-  private def localPath(value: String): NioPath = {
-    val uri  = new Path(value).toUri
-    val path = if (uri.getScheme == null) Paths.get(value) else Paths.get(uri)
-    path.toFile.getCanonicalFile.toPath
+  /** The local path `value` names: a path without a scheme or a `file:` URI. None for any other scheme. */
+  private def localPathOf(value: String): Option[NioPath] = {
+    val uri = new Path(value).toUri
+    if (uri.getScheme == null) Some(Paths.get(value).toFile.getCanonicalFile.toPath)
+    else if (uri.getScheme.equalsIgnoreCase("file")) Some(Paths.get(uri).toFile.getCanonicalFile.toPath)
+    else None
   }
+
+  /** Whether `value` names a filesystem that cannot hold local files, such as OneLake's `abfss:`. A scheme whose
+    * implementation is the local filesystem, or that cannot be resolved, is not.
+    */
+  private def nonLocalFileSystem(value: String, conf: Configuration): Boolean =
+    try {
+      val scheme = new Path(value).toUri.getScheme
+      scheme != null && !scheme.equalsIgnoreCase("file") && {
+        val impl = FileSystem.getFileSystemClass(scheme, conf)
+        !classOf[LocalFileSystem].isAssignableFrom(impl) && !classOf[RawLocalFileSystem].isAssignableFrom(impl)
+      }
+    } catch { case NonFatal(_) => false }
 
   private def remoteLocalPath(value: String): Option[NioPath] =
     try {
@@ -649,9 +856,9 @@ private[openivm] object OpenIvmStateBarrier {
     val state = forRoot(path.toFile.getCanonicalFile.toPath)
     withRead(state) {
       state.trackingEnabled = true
-      state.beginMutation()
+      val scope = state.openScope(diagnostic = false, durable = true)
       try body
-      finally state.finishMutation()
+      finally state.closeScope(scope)
     }
   }
 
@@ -668,6 +875,9 @@ private[openivm] object OpenIvmStateBarrier {
 
   private[rocksdb] def mutationGenerationForTesting(path: NioPath): Long =
     forRoot(path.toFile.getCanonicalFile.toPath).mutationGeneration.get()
+
+  private[rocksdb] def diagnosticGenerationForTesting(path: NioPath): Long =
+    forRoot(path.toFile.getCanonicalFile.toPath).diagnosticGeneration.get()
 
   private[rocksdb] def requestMutationGenerationForTesting(path: NioPath): Long =
     forRoot(path.toFile.getCanonicalFile.toPath).requestMutationGeneration()

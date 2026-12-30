@@ -1,7 +1,7 @@
 package org.openivm.spark.common.rocksdb
 
 import org.apache.hadoop.fs.{FileSystem, FilterFileSystem, Path => HadoopPath}
-import org.openivm.spark.common.FeatureGate
+import org.openivm.spark.common.{FeatureGate, RefreshProfileCatalog, RefreshProfileRow}
 
 import java.io.{DataInputStream, File, IOException}
 import java.nio.file.Files
@@ -31,7 +31,88 @@ class IncrementalStateSyncRepairSpec extends IncrementalStateSyncFixtures {
     read(spark, restored, "b") shouldBe rows("b", 1)
   }
 
+  private def topPage(remote: File, generation: String): String = {
+    val manifest = control(remote).toPath
+      .resolve("snapshots")
+      .resolve(generation)
+      .resolve(OpenIvmIncrementalSnapshot.ManifestName)
+    val in = new DataInputStream(Files.newInputStream(manifest))
+    try {
+      in.readFully(new Array[Byte](OpenIvmIncrementalSnapshot.RootBytes - OpenIvmSnapshotObjects.RefBytes))
+      OpenIvmSnapshotObjects.readRef(in).name
+    } finally in.close()
+  }
+
   describe("a V3 publication") {
+    it("retries idle evidence at session end after an untrusted commit and a failed repair") {
+      val remote = newDir("remote")
+      val spark = newSpark(
+        remote,
+        FeatureGate.StateSyncCheckpointEnabledKey     -> "true",
+        FeatureGate.StateSyncConfirmedReuseEnabledKey -> "true",
+        FeatureGate.ProfileRefreshKey                 -> "true",
+        FeatureGate.StateSyncEvidenceTailDelayKey     -> "800ms"
+      )
+      val start = System.currentTimeMillis()
+      val clock = new java.util.concurrent.atomic.AtomicLong(start)
+      OpenIvmStateSync.setCollectionClockForTesting(() => clock.get())
+      val view = "default.repair"
+      def record(id: String): Unit =
+        RefreshProfileCatalog.record(
+          spark,
+          Seq(
+            RefreshProfileRow(
+              id,
+              view,
+              new java.sql.Timestamp(start),
+              0,
+              RefreshProfileCatalog.EvidenceStep,
+              1L,
+              s"""{"view":"$view"}"""
+            )
+          )
+        )
+      val expected = rows("a", 1)
+      write(spark, "a", expected)
+      record("initial")
+      OpenIvmStateSync.backupForCommand(spark)
+      val first    = commits(remote).last
+      val original = referenced(remote, first)
+      val failed   = new CountDownLatch(1)
+      val damaged  = new AtomicReference[String]()
+      OpenIvmStateSync.setAfterSnapshotCommitHookForTesting(() => {
+        val generation = commits(remote).last
+        val page       = topPage(remote, generation)
+        if (!original.contains(page)) {
+          Files.delete(objectFile(remote, page))
+          damaged.set(generation)
+        }
+      })
+      OpenIvmStateSync.setBeforeSnapshotCommitHookForTesting(() =>
+        if (damaged.get() != null) {
+          failed.countDown()
+          throw new IOException("injected full repair failure")
+        }
+      )
+      try {
+        record("latest")
+        OpenIvmStateSync.backupForCommand(spark)
+        commits(remote).last shouldBe first
+        clock.addAndGet(3600000L)
+        failed.await(30, TimeUnit.SECONDS) shouldBe true
+        original.diff(stored(remote)) shouldBe empty
+        commits(remote).last shouldBe damaged.get()
+      } finally {
+        OpenIvmStateSync.setAfterSnapshotCommitHookForTesting(null)
+        OpenIvmStateSync.setBeforeSnapshotCommitHookForTesting(null)
+      }
+      OpenIvmStateSync.drainAtSessionEnd(Some(spark.sparkContext.applicationId), 10000L) shouldBe true
+      newApplication(spark)
+      commits(remote).last should not be damaged.get()
+      read(spark, OpenIvmStateBarrier.root(spark), "a") shouldBe expected
+      RefreshProfileCatalog.latestEvidence(spark, view).map(_.refreshId) shouldBe Some("latest")
+    }
+
     it("publishes a complete generation before it returns once the whole object directory is gone") {
       val remote = newDir("remote")
       val spark  = newSpark(remote)
@@ -96,18 +177,9 @@ class IncrementalStateSyncRepairSpec extends IncrementalStateSyncFixtures {
         Seq("a", "b").foreach(store => write(spark, store, rows(store, 1)))
         OpenIvmStateSync.backupNow(spark)
         val generation = commits(remote).last
-        val manifest = control(remote).toPath
-          .resolve("snapshots")
-          .resolve(generation)
-          .resolve(OpenIvmIncrementalSnapshot.ManifestName)
-        val in = new DataInputStream(Files.newInputStream(manifest))
-        val page =
-          try {
-            in.readFully(new Array[Byte](OpenIvmIncrementalSnapshot.RootBytes - OpenIvmSnapshotObjects.RefBytes))
-            OpenIvmSnapshotObjects.readRef(in).name
-          } finally in.close()
-        val data  = referenced(remote, generation) - page
-        val block = data.maxBy(name => Files.size(objectFile(remote, name)))
+        val page       = topPage(remote, generation)
+        val data       = referenced(remote, generation) - page
+        val block      = data.maxBy(name => Files.size(objectFile(remote, name)))
         Files.size(objectFile(remote, block)) should be > 8192L
         now = start + 3599999L
         OpenIvmStateSync.backupNow(spark)

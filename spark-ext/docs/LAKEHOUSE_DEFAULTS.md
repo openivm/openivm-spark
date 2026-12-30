@@ -62,9 +62,9 @@ application's **home lakehouse**, before it opens any state. The state-sync,
 archive, telemetry and work-area defaults then follow that lakehouse for the
 rest of the application.
 
-A later CREATE, REFRESH, ALTER, DROP, EXPLAIN or `SHOW REFRESH SQL` of a view,
-or a streaming-table command, for an object in another lakehouse fails with
-`LakehouseHomeConflictException` before it changes anything. Its state would
+A later CREATE, REFRESH, ALTER, DROP, EXPLAIN, `SHOW REFRESH SQL` or VERIFY of
+a view, or a streaming-table command, for an object in another lakehouse fails
+with `LakehouseHomeConflictException` before it changes anything. Its state would
 land in a tree that the object's own lakehouse never restores. Maintain it from
 another Spark application, one per lakehouse, or set
 `spark.openivm.stateSync.uri` to a location outside every lakehouse to keep one
@@ -113,6 +113,23 @@ fails with `LakehouseHomeUnresolvedException` before it changes anything. Set
 `spark.openivm.stateSync.uri` and `spark.openivm.managedTablesRoot` to maintain
 one there.
 
+A lakehouse catalog can miss a schema that exists for a moment. Such an
+application therefore remembers where it first found each lakehouse schema. A
+later lookup that fails uses that location while its folder exists, so a schema
+that was dropped still fails. A lookup that location can't serve is tried four
+times, over about 1.3 seconds, before the command fails. A lookup that finds a
+schema somewhere else than it first did fails with
+`LakehouseDatabaseMovedException`, and from then on a failed lookup of that
+schema fails too. Maintain that schema's views from a new Spark application, or
+set `spark.openivm.stateSync.uri` and `spark.openivm.managedTablesRoot`. A
+failed lookup of a database that
+`spark.openivm.deltaInputs.skipChangeCommits.databases` lists uses the location
+last found for it while that folder exists, so a miss doesn't make a new view
+read its inputs exactly. A listed database that was never found is looked up
+again only when a new view's input may lie in it, and CREATE then fails rather
+than read that input exactly (see
+[Inputs without annotations](MATERIALIZED_VIEWS.md#inputs-without-annotations)).
+
 ## Explicit settings stay in the view's lakehouse
 
 A CREATE, REFRESH, ALTER, DROP, EXPLAIN or `SHOW REFRESH SQL` of a view, or a
@@ -156,6 +173,11 @@ the same way: run them from an application whose first view or streaming table
 is in that lakehouse. They never bind the home themselves, because the
 application's first view may be in another lakehouse.
 
+`VERIFY MATERIALIZED VIEW` and the `RefreshEvidence` reads name their view, so,
+like a command on it, they bind the home when the view is in a lakehouse. An
+application whose first statement verifies such a view, or reads its evidence
+by refresh ID, restores its lakehouse's published state first.
+
 ## Runtime and startup settings
 
 `spark.openivm.managedTablesRoot`, `spark.openivm.streaming.checkpointArchive.uri`,
@@ -179,6 +201,35 @@ wrapper view cannot be built. A new view in a lakehouse database therefore
 keeps its mixed-case columns in its own table. The choice is part of each
 view's recorded layout, so existing views keep the layout they were created
 with.
+
+## Extended statistics on Fabric
+
+Fabric collects extended statistics with extra Spark jobs every time it writes
+a Delta table and, while the table's `delta.stats.extended.inject` is true,
+gives them to Spark's optimizer. A view's refreshes pay for that collection on
+every write, and the deletion vectors most refreshes write leave the statistics
+stale, so Spark can underestimate a view and broadcast it
+([Microsoft's guidance](https://learn.microsoft.com/fabric/data-engineering/automated-table-statistics)).
+A table's own properties override Fabric's session settings, so OpenIVM turns
+both off on each view's own table:
+
+- CREATE writes `delta.stats.extended.collect=false` and
+  `delta.stats.extended.inject=false` with the view's other table properties.
+  A view that names either property in its own TBLPROPERTIES keeps its value.
+- A view created before gets them only when
+  `spark.openivm.delta.disableExtendedStats.existingViews=true`: once, in one
+  metadata-only commit after its next REFRESH, or when CREATE IF NOT EXISTS
+  restates it, again leaving a property the view names. Its refreshes treat
+  that commit as maintenance, and readers of its changes see no rows from it.
+  It is off by default because a release without this change refuses that
+  commit on a refresh of a STRICT view, so a rollback to such a release would
+  stop those views. Turn it on once no deployment rolls back that far.
+- Source tables, streaming tables and any other table are left alone.
+
+Open-source Delta rejects an unknown `delta.*` property unless
+`spark.databricks.delta.allowArbitraryProperties.enabled` is true, so there
+OpenIVM sets neither. `spark.openivm.delta.disableExtendedStats=false` leaves
+both properties to Fabric. These settings are read per statement.
 
 ## Defaults for view definitions
 

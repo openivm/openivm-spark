@@ -44,8 +44,8 @@ final case class RefreshSqlLogRow(
   * `<warehouse>/_openivm/refresh_sql_log/rocksdb` so write-hot SQL appends do
   * not contend with read-hot MV / staging-index lookups.
   *
-  * Cumulative by default: `scanAll` returns every row ever written since the
-  * last `removeAll`. The `SHOW OPENIVM QUERY LOG` statement reads via
+  * Cumulative within [[FeatureGate.QueryLogRetentionKey]]: `scanAll` returns every row written since then and since
+  * the last `removeAll`. The `SHOW OPENIVM QUERY LOG` statement reads via
   * `scanAll`; bench-side exporters tag rows with their batch number at SELECT
   * time, so no on-engine drain is needed.
   *
@@ -164,38 +164,64 @@ object RefreshSqlLogCatalog {
   ): Unit = {
     if (rows.isEmpty) return
     OpenIvmRocksDBRegistry.writeDiagnostics(spark, dbPath(spark), ColumnFamilies) { db =>
-      db.withBatch { batch =>
-        rows.zipWithIndex.foreach { case (row, index) =>
-          val key = encodeKey(
-            row.refreshId,
-            tsToMicros(row.profileTimestamp),
-            row.stmtOrder,
-            row.attemptIdx,
-            row.category
+      write(db, rows, exportTicket)
+      expire(spark, db)
+    }
+  }
+
+  // When this application last dropped expired statements, by store.
+  private val expiredAt        = new java.util.concurrent.ConcurrentHashMap[String, java.lang.Long]()
+  private val ExpiryIntervalMs = 60L * 60L * 1000L
+
+  /** Drops statements older than [[FeatureGate.QueryLogRetentionKey]], at most hourly per store and application. */
+  private def expire(spark: SparkSession, db: OpenIvmRocksDB): Unit = {
+    val retention = FeatureGate.queryLogRetentionMs(spark)
+    val now       = System.currentTimeMillis()
+    val store     = dbPath(spark)
+    if (retention > 0L && now - Option(expiredAt.get(store)).fold(0L)(_.longValue) >= ExpiryIntervalMs) {
+      expiredAt.put(store, now)
+      val cutoffMicros = math.max(0L, now - retention) * 1000L
+      db.expireUnsynced(CfName, RocksDBCodec.compositeKey(Seq(RocksDBCodec.encodeLongBE(cutoffMicros))))
+      ()
+    }
+  }
+
+  private def write(
+      db: OpenIvmRocksDB,
+      rows: Seq[RefreshSqlLogRow],
+      exportTicket: Option[QueryLogExport.FlushTicket]
+  ): Unit = {
+    db.withBatch { batch =>
+      rows.zipWithIndex.foreach { case (row, index) =>
+        val key = encodeKey(
+          row.refreshId,
+          tsToMicros(row.profileTimestamp),
+          row.stmtOrder,
+          row.attemptIdx,
+          row.category
+        )
+        val value = encodeValue(row)
+        OpenIvmRocksDBBatchOps.put(db, batch, CfName, key, value)
+        exportTicket.foreach { ticket =>
+          val invocation = ticket.invocation
+          val exportKey = RocksDBCodec.compositeKey(
+            Seq(
+              RocksDBCodec.utf8(invocation.applicationId),
+              RocksDBCodec.utf8(invocation.requestId),
+              RocksDBCodec.encodeLongBE(invocation.ordinal.toLong),
+              RocksDBCodec.encodeLongBE(ticket.firstRecord.toLong + index)
+            )
           )
-          val value = encodeValue(row)
-          OpenIvmRocksDBBatchOps.put(db, batch, CfName, key, value)
-          exportTicket.foreach { ticket =>
-            val invocation = ticket.invocation
-            val exportKey = RocksDBCodec.compositeKey(
-              Seq(
-                RocksDBCodec.utf8(invocation.applicationId),
-                RocksDBCodec.utf8(invocation.requestId),
-                RocksDBCodec.encodeLongBE(invocation.ordinal.toLong),
-                RocksDBCodec.encodeLongBE(ticket.firstRecord.toLong + index)
-              )
-            )
-            // Self-contained rows, rather than pointers to legacy timestamp keys:
-            // e.g. EXPLAIN and its SQL can share a millisecond/order/attempt.
-            // The export ordinal preserves both without changing the SHOW schema.
-            OpenIvmRocksDBBatchOps.put(
-              db,
-              batch,
-              ExportCfName,
-              exportKey,
-              RocksDBCodec.compositeKey(Seq(key, value))
-            )
-          }
+          // Self-contained rows, rather than pointers to legacy timestamp keys:
+          // e.g. EXPLAIN and its SQL can share a millisecond/order/attempt.
+          // The export ordinal preserves both without changing the SHOW schema.
+          OpenIvmRocksDBBatchOps.put(
+            db,
+            batch,
+            ExportCfName,
+            exportKey,
+            RocksDBCodec.compositeKey(Seq(key, value))
+          )
         }
       }
     }

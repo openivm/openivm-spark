@@ -39,7 +39,9 @@ private[commands] object DeltaInputRefresh {
   private val Repair             = "correctness_repair_executed"
   private val Full               = "full_refresh_executed"
   private[commands] val StateLag = "state_lag"
-  private val Recovery           = "recovery"
+  // ALTER MATERIALIZED VIEW ... RESUME INPUTS FROM CURRENT SNAPSHOT re-cut the view's inputs and rebuilt it.
+  private[commands] val Resumed = "inputs_resumed"
+  private val Recovery          = "recovery"
 
   /** The class of the error a refresh raises when its view's own Delta table holds history it cannot prove. Each such
     * refusal keeps its decision reason, which tells them apart.
@@ -47,7 +49,8 @@ private[commands] object DeltaInputRefresh {
   val TargetUnproven = "MATERIALIZED_VIEW_TARGET_UNPROVEN"
 
   /** The view's own Delta table holds history this refresh cannot prove, and the refresh may not rebuild the view.
-    * It fails before writing anything, with a message that starts with [[TargetUnproven]].
+    * It fails before writing anything, except [[unprovenOutput]] after its write, with a message that starts with
+    * [[TargetUnproven]].
     *
     * @param reason refresh decision reason
     */
@@ -61,7 +64,10 @@ private[commands] object DeltaInputRefresh {
       outcome: String,
       reason: Option[String],
       republish: Boolean = false,
-      exactText: Boolean = false
+      exactText: Boolean = false,
+      // It publishes a refresh whose state publication was lost from that refresh's write, at its cut: the source
+      // commits after that cut still have to be applied.
+      recovered: Boolean = false
   )
 
   final case class TxnMarker(appId: String, version: Long)
@@ -253,6 +259,95 @@ private[commands] object DeltaInputRefresh {
         s"that its last refresh recorded. ${rewrite(spark, view, meta, head)}"
     )
 
+  /** The refusal of a refresh whose own write to `view`'s table, or a commit after that write, is not proven to keep the
+    * rows and table contract the refresh wrote: another writer's commit, or a write that changed the table's metadata
+    * beyond a read-neutral property, as a writer's configuration can inside the refresh's own commit (#590). The
+    * refresh's writes stay committed, but the view still records its last refresh's version and no source cursor
+    * advanced. A refresh under REFRESH POLICY FULL rewrites its rows from its query, a RESTORE back to the recorded
+    * version keeps the view incremental where it can, and DROP and CREATE always rebuild it.
+    *
+    * @param view     the view, as its errors name it
+    * @param meta     the view's recorded state
+    * @param verified the last snapshot of its own table that the refresh proved
+    * @param after    the latest snapshot of its own table
+    * @param expected the transaction of the refresh's write after `verified`, when it wrote
+    */
+  private[commands] def unprovenOutput(
+      spark: SparkSession,
+      view: String,
+      meta: MvMetadata,
+      verified: Snapshot,
+      after: Snapshot,
+      expected: Option[TxnMarker]
+  ): UnprovenTarget =
+    new UnprovenTarget(
+      "projection_output_unproven",
+      s"Unproven projection output for $view from ${verified.version} to ${after.version}: " +
+        s"${unprovenOutputCommit(verified, after, expected)} is not proven to keep the rows and table contract that " +
+        "the refresh wrote. A refresh's own write may change only read-neutral table properties, such as " +
+        s"${DeltaSourceChanges.AdaptiveFileSize}, and no other writer may commit to the view's table while it " +
+        s"refreshes. Stop the writer or setting that made that change. Then ALTER MATERIALIZED VIEW $view SET REFRESH " +
+        s"POLICY FULL lets the next refresh rewrite its rows from its query, and ALTER MATERIALIZED VIEW $view SET " +
+        s"REFRESH POLICY ${meta.refreshPolicy.sql} after that refresh restores its policy. Alternatively, " +
+        s"${recovery(spark, view, meta, after)}. Any write of this refresh stays committed, but the view still records " +
+        s"version ${meta.lastVersion}, and no source cursor was advanced."
+    )
+
+  // The first commit after `verified` that keeps the refresh's output from being proven, for the error that names it.
+  private def unprovenOutputCommit(verified: Snapshot, after: Snapshot, expected: Option[TxnMarker]): String =
+    scala.util
+      .Try {
+        val log = after.deltaLog
+        val commits = log
+          .getChanges(verified.version + 1L, failOnDataLoss = true)
+          .takeWhile(_._1 <= after.version)
+          .map { case (version, actions) => version -> actions.toVector }
+          .toVector
+        def own(actions: Seq[Action]): Boolean = actions.exists {
+          case txn: SetTransaction => expected.contains(TxnMarker(txn.appId, txn.version))
+          case _                   => false
+        }
+        val written = commits.collectFirst { case (version, actions) if own(actions) => version }
+        commits
+          .find { case (version, _) =>
+            val marker = expected.filter(_ => written.exists(_ <= version))
+            !provesTargetInterval(log, verified.version, version, marker, Some(verified))
+          }
+          .map { case (version, actions) =>
+            val operation = actions.collectFirst { case info: CommitInfo => info.operation }.getOrElse("unknown")
+            val metadata  = actions.collectFirst { case m: Metadata => m }
+            val changes = metadata.toSeq.flatMap(metadataChanges(log.getSnapshotAt(version - 1L).metadata, _)) ++
+              actions.collectFirst { case _: Protocol => "a protocol change" }
+            val by     = if (own(actions)) "this refresh's " else ""
+            val detail = if (changes.isEmpty) "" else changes.mkString(": ", ", ", "")
+            s"version $version of its Delta table ($by$operation$detail)"
+          }
+          .getOrElse {
+            if (written.isEmpty && expected.nonEmpty)
+              s"its Delta table after version ${verified.version}, which does not hold the refresh's write"
+            else s"its Delta table at version ${after.version}"
+          }
+      }
+      .getOrElse(s"the history of its Delta table after version ${verified.version}, which cannot be read in full")
+
+  // What one commit's metadata changed beyond read-neutral properties.
+  private def metadataChanges(before: Metadata, after: Metadata): Seq[String] =
+    if (DeltaSourceChanges.neutralMetadata(before, after)) Nil
+    else {
+      // readContractChanges names the Delta properties that change how the table is read; these are the others.
+      def others(m: Metadata): Map[String, String] = m.configuration.filter { case (key, _) =>
+        val lower = key.toLowerCase(java.util.Locale.ROOT)
+        !lower.startsWith("delta.") || lower.startsWith("delta.constraints.")
+      }
+      val (was, now) = (others(before), others(after))
+      val properties = (was.keySet ++ now.keySet).toVector.sorted.collect {
+        case key if was.get(key) != now.get(key) =>
+          s"$key: ${was.getOrElse(key, "unset")} -> ${now.getOrElse(key, "unset")}"
+      }
+      val changes = DeltaSourceChanges.readContractChanges(before, after) ++ properties
+      if (changes.isEmpty) Seq("table metadata") else changes
+    }
+
   /** The refusal of a refresh of `view` whose own table's log cleanup removed the history after the version its last
     * refresh recorded, so nothing proves its rows did not change since.
     */
@@ -406,21 +501,26 @@ private[commands] object DeltaInputRefresh {
         protocol = upgrades.headOption.orElse(protocol)
         compatible
       }
-      val valid = operations match {
-        case Vector("SET TBLPROPERTIES" | "UNSET TBLPROPERTIES")        => metadataOnly()
-        case Vector("REORG") if !DeltaCommitClassifier.isPurge(actions) => false
-        case Vector("OPTIMIZE" | "REORG") =>
-          actions.count(_.isInstanceOf[Metadata]) <= 1 && actions.forall {
+      // The same rewrite as OPTIMIZE: every file action keeps its rows, and the live rows they hold stay equal.
+      def rewrite(op: String): Boolean =
+        DeltaCommitClassifier.keepsRowCount(actions) && actions.count(_.isInstanceOf[Metadata]) <= 1 &&
+          actions.forall {
             case _: CommitInfo     => true
             case file: AddFile     => !file.dataChange
             case file: RemoveFile  => !file.dataChange
             case _: DomainMetadata => highWaterMark.nonEmpty
-            case m: Metadata if operations.head == "OPTIMIZE" =>
+            case m: Metadata if op != "REORG" =>
               DeltaSourceChanges.neutralMetadata(previous.getOrElse(log.getSnapshotAt(cursor).metadata), m)
             case _ => false
           }
-        case Vector("VACUUM START") | Vector("VACUUM END") => actions.size == 1
-        case _ if seal                                     => true
+      val valid = operations match {
+        case Vector("SET TBLPROPERTIES" | "UNSET TBLPROPERTIES")        => metadataOnly()
+        case Vector("REORG") if !DeltaCommitClassifier.isPurge(actions) => false
+        case Vector(op @ ("OPTIMIZE" | "REORG"))                        => rewrite(op)
+        // Fabric commits its V-Order compaction as OPTIMIZE_VORDER_FAST_REWRITE.
+        case Vector(op) if DeltaCommitClassifier.isOptimize(op) && rewrite(op) => true
+        case Vector("VACUUM START") | Vector("VACUUM END")                     => actions.size == 1
+        case _ if seal                                                         => true
         case Vector(_) if documentsOnly(previous.getOrElse(log.getSnapshotAt(cursor).metadata), actions) => true
         // ALTER TABLE ... ADD CONSTRAINT, DROP CONSTRAINT and protocol upgrades commit metadata alone too.
         case Vector(_) if actions.forall {
@@ -433,10 +533,14 @@ private[commands] object DeltaInputRefresh {
           if (operations.size > 1 || txns.size != 1 || !remaining.contains(txns.head))
             return false
           remaining = None
-          actions.forall {
+          // A writer may record a read-neutral property in the refresh's own write, as Fabric's adaptive file sizing
+          // records the size it chose for a table that has none (#590).
+          actions.count(_.isInstanceOf[Metadata]) <= 1 && actions.forall {
             case _: CommitInfo | _: SetTransaction | _: AddCDCFile | _: AddFile | _: RemoveFile => true
             case _: DomainMetadata => highWaterMark.nonEmpty
-            case _                 => false
+            case m: Metadata =>
+              DeltaSourceChanges.neutralMetadata(previous.getOrElse(log.getSnapshotAt(cursor).metadata), m)
+            case _ => false
           }
       }
       if (!valid) return false
@@ -452,6 +556,191 @@ private[commands] object DeltaInputRefresh {
 
   private def before(meta: MvMetadata): String =
     RewriteLineage.sha256Utf8(meta.properties(Property) + "\n" + meta.properties(ClockedCdf.Property))
+
+  // Whether an input of `meta` skips change commits, so that its accepted rows keep what those commits removed.
+  private def skipsChangeCommits(meta: MvMetadata): Boolean =
+    sourceEntries(meta).exists(_.path("skip_change_commits").asBoolean(false))
+
+  /** Whether a skipping input of `meta` keeps a retained chain in the view's OpenIVM state. A lost publication loses
+    * that chain's newest segments together with the refresh's intent, so such a stopped refresh can't be published
+    * from its write's evidence: a STRICT refresh restores and replays it instead.
+    */
+  private[commands] def retainsChain(meta: MvMetadata): Boolean = sourceEntries(meta).exists(_.has("history_id"))
+
+  /** Whether a stopped refresh of `meta` can be one that [[restoresStopped]] restores: a skipping input keeps a retained
+    * chain, or the view's inputs skip change commits. It reads only the view's metadata.
+    */
+  private[commands] def mayRestoreStopped(meta: MvMetadata): Boolean = retainsChain(meta) || skipsChangeCommits(meta)
+
+  /** Whether an INCREMENTAL STRICT refresh restores the recorded version of `meta` and replays a stopped refresh rather
+    * than publish it from its write's evidence: a skipping input keeps a retained chain (see [[retainsChain]]), or the
+    * view's inputs skip change commits and no commit of its table after the recorded version through `head` carries a
+    * refresh's intent, as a release before #516 wrote them. Either holds only while the view's state has none of that
+    * refresh's intent: a state that still holds it, as after a stop in the same application, publishes the refresh
+    * exactly.
+    */
+  private[commands] def restoresStopped(spark: SparkSession, meta: MvMetadata, head: Snapshot): Boolean =
+    (retainsChain(meta) || skipsChangeCommits(meta) && !writtenIntent(meta, head)) &&
+      RetainedDeltaRows.pending(spark, metaName(meta.name)).isEmpty
+
+  // Whether a commit of `head`'s table after the recorded version of `meta` carries a refresh's intent. A log that
+  // cannot be read counts as one, so the refresh keeps the path that refuses.
+  private def writtenIntent(meta: MvMetadata, head: Snapshot): Boolean =
+    scala.util
+      .Try {
+        head.deltaLog
+          .getChanges(meta.lastVersion + 1L, failOnDataLoss = true)
+          .takeWhile(_._1 <= head.version)
+          .map(_._2)
+          .toVector
+          .flatMap(_.collectFirst { case info: CommitInfo => info })
+          .flatMap(_.userMetadata)
+          .flatMap(DeltaCommitClassifier.refreshEvidence)
+          .exists(fields =>
+            fields.get("mv").contains(head.metadata.id) && RefreshCommitEvidence.intentOf(fields).nonEmpty
+          )
+      }
+      .getOrElse(true)
+
+  private def sourceEntries(meta: MvMetadata): Seq[JsonNode] =
+    scala.util
+      .Try(json.readTree(meta.properties(Property)).get("sources").elements().asScala.toVector)
+      .getOrElse(Vector.empty)
+
+  /** Why a refresh of `meta`'s view may refuse with the re-baseline (see [[stoppedRefresh]]): inputs of it skip change
+    * commits, and only its own refreshes wrote its table after the version its OpenIVM state records, as when that
+    * state was restored from before their publication. A refresh still publishes such a write where it can.
+    */
+  private[commands] def stopped(spark: SparkSession, meta: MvMetadata): Option[String] =
+    if (!skipsChangeCommits(meta)) None
+    else
+      scala.util
+        .Try {
+          val target = DeltaLog.forTable(spark, new Path(meta.location))
+          val head   = target.update()
+          if (
+            head.version <= meta.lastVersion ||
+            !meta.properties.get(MvMetadata.TargetDeltaTableIdKey).contains(head.metadata.id)
+          ) None
+          else
+            DeltaCommitClassifier
+              .unpublishedRefreshCommits(target, head.metadata.id, meta.lastVersion, head.version)
+              .filter(_.nonEmpty)
+              .map(commits =>
+                s"its refreshes wrote versions ${commits.mkString(", ")} of its table after version " +
+                  s"${meta.lastVersion}, which its OpenIVM state records"
+              )
+        }
+        .toOption
+        .flatten
+
+  // Per session, the views a CREATE IF NOT EXISTS restated while refreshes of them were stopped, by location, with the
+  // version their OpenIVM state recorded and their table's head then.
+  private val restated =
+    new java.util.WeakHashMap[SparkSession, java.util.concurrent.ConcurrentHashMap[String, (Long, Long)]]()
+
+  private def targetHead(spark: SparkSession, meta: MvMetadata): Option[Long] =
+    scala.util.Try(DeltaLog.forTable(spark, new Path(meta.location)).update().version).toOption
+
+  /** Lets the next refresh of `meta`'s view in this session resume the view's inputs where that refresh refuses the
+    * re-baseline, as long as its state and table stay as this CREATE IF NOT EXISTS, which restates the view, found
+    * them (#518). That refresh still publishes, or restores and replays, the stopped refreshes where it can.
+    */
+  private[commands] def restate(spark: SparkSession, meta: MvMetadata): Unit =
+    targetHead(spark, meta).foreach { head =>
+      restated
+        .synchronized {
+          Option(restated.get(spark)).getOrElse {
+            val views = new java.util.concurrent.ConcurrentHashMap[String, (Long, Long)]()
+            restated.put(spark, views)
+            views
+          }
+        }
+        .put(meta.location, meta.lastVersion -> head)
+    }
+
+  /** Whether a refresh of `name` that refuses the re-baseline resumes the view's inputs instead: a CREATE IF NOT EXISTS
+    * restated the view in this session, and its state and table are still as that statement found them. Asking takes
+    * the permission, so it serves one refresh.
+    */
+  private[commands] def resumable(spark: SparkSession, name: TableIdentifier): Option[() => Boolean] =
+    restated
+      .synchronized(Option(restated.get(spark)))
+      .filterNot(_.isEmpty)
+      .flatMap(views => MvCatalog.lookup(spark, name).flatMap(meta => Option(views.remove(meta.location))))
+      .map { case (recorded, head) =>
+        () =>
+          MvCatalog
+            .lookup(spark, name)
+            .exists(meta => meta.lastVersion == recorded && targetHead(spark, meta).contains(head))
+      }
+
+  /** The intent of the refresh of `meta` that wrote its table after the recorded version, from that write's commit
+    * evidence (see [[RefreshCommitEvidence.withIntent]]): OpenIVM state restored from before that refresh's
+    * publication holds none of it. It counts only when the refresh started from `meta`'s cut and clock, nothing but
+    * maintenance precedes its write, and the target proves that write its own with nothing but maintenance after it,
+    * as for an intent this driver prepared.
+    */
+  private def committedIntent(
+      target: DeltaLog,
+      meta: MvMetadata,
+      tableId: String,
+      base: Long,
+      lag: Option[MvStateLag]
+  ): Option[(String, JsonNode)] =
+    if (base <= meta.lastVersion || lag.exists(_.liveVersion != base)) None
+    else
+      scala.util
+        .Try(
+          target
+            .getChanges(meta.lastVersion + 1L, failOnDataLoss = true)
+            .takeWhile(_._1 <= base)
+            .map(_._2)
+            .toVector
+            .flatMap(_.collectFirst { case info: CommitInfo => info })
+            .flatMap(_.userMetadata)
+            .flatMap(DeltaCommitClassifier.refreshEvidence)
+            .filter(_.get("mv").contains(tableId))
+            .flatMap(RefreshCommitEvidence.intentOf)
+            .distinct
+        )
+        .getOrElse(Vector.empty)
+        .flatMap(intent => scala.util.Try(intent -> json.readTree(intent)).toOption)
+        .find { case (intent, pending) =>
+          val start = pending.path("base").asLong(-1L)
+          scala.util
+            .Try(
+              pending.path("table").asText() == tableId && pending.path("before").asText() == before(meta) &&
+                meta.lastVersion <= start && start <= base &&
+                (pending.path("reason").asText() == Reset ||
+                  provesTargetInterval(target, meta.lastVersion, start, None)) &&
+                provesTargetInterval(target, start, base, Some(marker(intent, pending)))
+            )
+            .getOrElse(false)
+        }
+
+  /** The refusal of a refresh of `view`, a view whose inputs skip change commits, when refreshes of it wrote its table
+    * after the version its OpenIVM state records and that state cannot publish them, as when it was restored from
+    * before they were published. A rebuild from its inputs' current snapshots alone would lose the rows those commits
+    * removed, so the refusal names the re-baseline, which keeps them and the view's policy, rather than DROP and
+    * CREATE.
+    */
+  private def stoppedRefresh(
+      view: String,
+      meta: MvMetadata,
+      head: Long,
+      why: String,
+      rebuild: Option[String] = None
+  ): OpenIvmInputRebaselineRequiredException =
+    new OpenIvmInputRebaselineRequiredException(
+      view,
+      s"Materialized view $view cannot continue from its OpenIVM state: refreshes of it wrote its Delta table after " +
+        s"version ${meta.lastVersion}, which that state records, through version $head, and that state cannot " +
+        s"publish them: $why. A rebuild from its inputs' current snapshots alone would lose the rows that the change " +
+        s"commits its inputs skipped removed${rebuild.fold("")(reason => s", and AUTO refuses it because $reason")}. " +
+        s"Nothing was modified. Run ${OpenIvmInputRebaselineRequiredException.remedy(view)}, which keeps the view's " +
+        s"rows and resumes each input from its current snapshot. ${OpenIvmInputRebaselineRequiredException.Restating}"
+    )
 
   /** Whether log cleanup removed the first commit that publishing the write `pending` stages must read: the one after
     * the recorded version or, for a staged rebuild, which needs no older history, the one after its start.
@@ -590,7 +879,9 @@ private[commands] object DeltaInputRefresh {
       requireStrictReads: () => Unit,
       recordFingerprint: (TableIdentifier, String, String, Map[String, String]) => Unit,
       staging: AgedCdf,
-      schemaDrift: SourceFingerprint.Verdict => Throwable
+      schemaDrift: SourceFingerprint.Verdict => Throwable,
+      resume: Boolean = false,
+      lossy: Boolean = false
   ): Result =
     try
       refresh(
@@ -603,7 +894,9 @@ private[commands] object DeltaInputRefresh {
         requireStrictReads,
         recordFingerprint,
         staging,
-        schemaDrift
+        schemaDrift,
+        resume,
+        lossy
       )
     catch {
       case change: DeltaSourceChanges.ReadContractChange if change.subscription.isEmpty =>
@@ -687,7 +980,9 @@ private[commands] object DeltaInputRefresh {
       requireStrictReads: () => Unit,
       recordFingerprint: (TableIdentifier, String, String, Map[String, String]) => Unit,
       staging: AgedCdf,
-      schemaDrift: SourceFingerprint.Verdict => Throwable
+      schemaDrift: SourceFingerprint.Verdict => Throwable,
+      resume: Boolean,
+      lossy: Boolean
   ): Result = {
     val view                     = metaName(meta.name)
     val (sources, schemas, _, _) = MvCommandHelper.collectSourceSchemas(query)
@@ -761,14 +1056,14 @@ private[commands] object DeltaInputRefresh {
     val legacyExact   = DeltaInputs.unmarkedExact(meta.properties(Property), winner)
     val windowSources = pinned.sources.filter(program.plan.textWindow).map(_.name).toSet
     def windowCut(inputs: CdfCreateSnapshots.Captured, clock: String, encoded: String) =
-      new ExactTextCdf.ClockedWindow(meta, inputs, clock, Some(encoded))
+      new ExactTextCdf.ClockedWindow(spark, meta, inputs, clock, Some(encoded))
     lazy val priorWindow =
       windowCut(pinned.atVersions(positions), meta.properties(ClockedCdf.Property), meta.properties(Property))
     val proveWindow = !replaced && program.proofQuery.isEmpty &&
       DeltaInputs.advancedWindowCdf(meta.properties(Property), windowSources) && !priorWindow.known
     // Only a lenient baseline needs the retained seed files again. The window probe changes
     // non-skipping CDF reads; its proof uses the verified logical bag for any skipping peer.
-    def validate(encoded: String, provenExact: Boolean = false) =
+    def validate(encoded: String, provenExact: Boolean = false, recoveryClock: Option[Long] = None) =
       DeltaInputs.validateRecorded(
         spark,
         view,
@@ -779,7 +1074,8 @@ private[commands] object DeltaInputRefresh {
         scope.digest,
         winner,
         program.proofQuery.nonEmpty && !replaced,
-        provenExact
+        provenExact,
+        recoveryClock
       )
     lazy val committed = validate(meta.properties(Property), legacyExact)()
     if (winner.nonEmpty || program.proofQuery.nonEmpty || windowSources.nonEmpty)
@@ -798,9 +1094,16 @@ private[commands] object DeltaInputRefresh {
         ClockedCdf.verifyBaseline(spark, DeltaInputs.expanded(query), previous, committed, snapshot, stored)
       }
     val base = snapshot.version
-    val staged =
+    val prepared =
       if (!separate && lag.isEmpty && base == meta.lastVersion) None
       else RetainedDeltaRows.pending(spark, view).map(intent => intent -> json.readTree(intent))
+    // OpenIVM state restored from before a refresh's publication holds none of its intent, but its write's evidence
+    // does. Only a view whose inputs skip change commits needs it: a rebuild of any other loses nothing.
+    lazy val skipping = skipsChangeCommits(meta)
+    val recovered =
+      if (prepared.nonEmpty || lag.isEmpty || !skipping) None
+      else committedIntent(target, meta, tableId, base, lag)
+    val staged = prepared.orElse(recovered)
     val published = staged.filter { case (_, pending) =>
       separate && pending.path("table").asText() == tableId && pending.path("cut").asText() == meta.properties(
         Property
@@ -837,6 +1140,33 @@ private[commands] object DeltaInputRefresh {
             None
         }
       } else None
+    // A subscription's committed logical rows include retained deletes. Replaying the
+    // physical source versions instead would report those accepted rows as corruption.
+    val proveGroups = program.proveGroups && !exactText && program.proofQuery.isEmpty
+    if (
+      proveGroups && !replaced && !recovering && !unprovenTarget && !priorWindow.known &&
+      (pinned.versions != positions || EvaluationClock.dependsOn(query))
+    ) {
+      require(committed.versions == positions, "Delta input cursor differs from the committed cut")
+      try {
+        profile.timeStep("stored_rows_proof") {
+          ClockedCdf.verifyBaseline(
+            spark,
+            DeltaInputs.expanded(query),
+            previous,
+            committed,
+            snapshot,
+            stored,
+            storedProof = true
+          )
+        }
+        priorWindow.remember(meta.lastVersion)
+      } catch {
+        case changed: ExactTextCdf.StoredRowsChanged => changedRows = Some(changed)
+        case NonFatal(missing) if CdfChangeAvailability.isChangeDataUnavailable(missing) =>
+          unreadableCut = Some(CdfChangeAvailability.unreadableCut(missing))
+      }
+    }
     val unprovenRows = unprovenTarget || changedRows.nonEmpty || unreadableCut.nonEmpty
     val exactOutput  = exact.nonEmpty || windowSources.nonEmpty || unprovenRows && exactText
     lazy val checkChild = LatestDistinctSnapshot.textOutput(program.plan) &&
@@ -853,81 +1183,115 @@ private[commands] object DeltaInputRefresh {
       return Result(meta, committed, Nil, outcome, reason, republish = true)
     }
     var superseded = Option.empty[String]
-    val unproven = staged match {
-      // Nothing proves the rows a staged write started from once log cleanup removed that history (#327). A rebuild
-      // replaces the write, so only AUTO rebuilds; other policies refuse before writing.
-      case Some((intent, pending)) if recovering && publicationCleaned(target, meta, pending, base) =>
-        superseded = Some(intent)
-        true
-      case Some((intent, pending)) if recovering =>
-        val start = pending.path("base").asLong(-1L)
-        // A rebuild replaces every row, so it needs no proof of the history before it.
-        val reset        = pending.path("reason").asText() == Reset
-        lazy val written = provesTargetInterval(target, start, base, Some(marker(intent, pending)))
-        require(
-          pending.path("table").asText() == tableId && pending.path("before").asText() == before(meta) &&
-            lag.forall(_.liveVersion == base) && meta.lastVersion <= start && start <= base &&
-            (reset || provesTargetInterval(target, meta.lastVersion, start, None)) &&
-            (written || ((lag.isEmpty || reset) && provesTargetInterval(target, start, base, None))),
-          s"Unproven Delta input publication for $view"
-        )
-        val encoded    = pending.get("cut").asText()
-        val clock      = pending.get("clock").asText()
-        val preparedAt = program.previous(Map(ClockedCdf.Property -> clock))
-        require(
-          DeltaInputs.definition(Map(Property -> encoded)) == scope.digest,
-          "Recovered Delta input definition changed"
-        )
-        // A prior reclaim may have removed unwritten segments before clearing the intent.
-        // Recollect from the committed vector unless our exact transaction needs finalizing.
-        if (written) {
-          // An older engine could prepare an exact cut past its seed without decoding a row.
-          // Only its own transaction wrote the target, so the target must match that cut.
-          val preparedExact  = DeltaInputs.unmarkedExact(encoded, winner)
-          val preparedWindow = DeltaInputs.advancedWindowCdf(encoded, windowSources)
-          val restored       = validate(encoded, preparedExact)()
-          exact.foreach(c => c.verify(spark, query, base, restored.versions))
-          if ((preparedExact || preparedWindow) && program.proofQuery.isEmpty) {
-            requireStrictReads()
-            ClockedCdf.verifyBaseline(spark, DeltaInputs.expanded(query), preparedAt, restored, snapshot, base)
-          }
-          if (checkChild) {
-            requireStrictReads()
-            LatestDistinctSnapshot.requireReadableCascade(
-              StatementClockProjection.previousRows(spark, meta),
-              StatementClockProjection.previousRows(spark, meta.copy(lastVersion = base))
+    // RESUME INPUTS replaces every row of the view from its inputs' current snapshots, so it needs no proof of the history
+    // before it, and supersedes a staged write, including one its write's evidence recorded.
+    val unproven = if (resume) {
+      superseded = staged.map(_._1)
+      true
+    } else
+      staged match {
+        // Nothing proves the rows a staged write started from once log cleanup removed that history (#327). A rebuild
+        // replaces the write, so only AUTO rebuilds; other policies refuse before writing.
+        case Some((intent, pending)) if recovering && publicationCleaned(target, meta, pending, base) =>
+          superseded = Some(intent)
+          true
+        case Some((intent, pending)) if recovering =>
+          val start = pending.path("base").asLong(-1L)
+          // A rebuild replaces every row, so it needs no proof of the history before it.
+          val reset        = pending.path("reason").asText() == Reset
+          lazy val written = provesTargetInterval(target, start, base, Some(marker(intent, pending)))
+          require(
+            pending.path("table").asText() == tableId && pending.path("before").asText() == before(meta) &&
+              lag.forall(_.liveVersion == base) && meta.lastVersion <= start && start <= base &&
+              (reset || provesTargetInterval(target, meta.lastVersion, start, None)) &&
+              (written || ((lag.isEmpty || reset) && provesTargetInterval(target, start, base, None))),
+            s"Unproven Delta input publication for $view"
+          )
+          try {
+            val encoded    = pending.get("cut").asText()
+            val clock      = pending.get("clock").asText()
+            val preparedAt = program.previous(Map(ClockedCdf.Property -> clock))
+            require(
+              DeltaInputs.definition(Map(Property -> encoded)) == scope.digest,
+              "Recovered Delta input definition changed"
             )
+            // A prior reclaim may have removed unwritten segments before clearing the intent.
+            // Recollect from the committed vector unless our exact transaction needs finalizing.
+            if (written) {
+              // An older engine could prepare an exact cut past its seed without decoding a row.
+              // Only its own transaction wrote the target, so the target must match that cut.
+              val preparedExact  = DeltaInputs.unmarkedExact(encoded, winner)
+              val preparedWindow = DeltaInputs.advancedWindowCdf(encoded, windowSources)
+              val recoveryClock  = recovered.map(_ => DateTimeUtils.instantToMicros(program.now))
+              val restoredCut = recoveryClock.fold(encoded) { at =>
+                DeltaInputs.recoverRaisedCopies(spark, meta, query, pinned, encoded, winner, at)
+              }
+              val restored = validate(restoredCut, preparedExact, recoveryClock)()
+              exact.foreach(c => c.verify(spark, query, base, restored.versions))
+              if ((preparedExact || preparedWindow || restoredCut != encoded) && program.proofQuery.isEmpty) {
+                requireStrictReads()
+                ClockedCdf.verifyBaseline(spark, DeltaInputs.expanded(query), preparedAt, restored, snapshot, base)
+              }
+              if (checkChild) {
+                requireStrictReads()
+                LatestDistinctSnapshot.requireReadableCascade(
+                  StatementClockProjection.previousRows(spark, meta),
+                  StatementClockProjection.previousRows(spark, meta.copy(lastVersion = base))
+                )
+              }
+              program.proofQuery.foreach { original =>
+                ClockedCdf.verifyBaseline(spark, original, preparedAt, restored, snapshot, base)
+              }
+              val reason = pending.get("reason").asText()
+              val (outcome, decision) =
+                if (pending.path(Recovery).asText() == StateLag) Full -> StateLag
+                else if (pending.path(Recovery).asText() == Resumed) Full -> Resumed
+                else if (reason == Reset) Repair -> reason
+                else "incremental_executed"      -> reason
+              return result(meta, restored, base, restoredCut, clock, outcome, Some(decision), scope)
+                .copy(exactText = exactOutput, recovered = recovered.nonEmpty)
+            }
+          } catch {
+            case regression: RetainedFloor.Regression => throw regression
+            // Its write's evidence names a cut whose retained rows this state lacks, such as a chain the lost
+            // publication held, or that no longer proves the rows it wrote.
+            case NonFatal(cause) if recovered.nonEmpty =>
+              throw stoppedRefresh(
+                view,
+                meta,
+                base,
+                s"the cut their last write recorded does not prove the rows it wrote (${cause.getMessage})"
+              )
           }
-          program.proofQuery.foreach { original =>
-            ClockedCdf.verifyBaseline(spark, original, preparedAt, restored, snapshot, base)
-          }
-          val reason = pending.get("reason").asText()
-          val (outcome, decision) =
-            if (pending.path(Recovery).asText() == StateLag) Full -> StateLag
-            else if (reason == Reset) Repair -> reason
-            else "incremental_executed"      -> reason
-          return result(meta, restored, base, encoded, clock, outcome, Some(decision), scope)
-            .copy(exactText = exactOutput)
-        }
-        // An unwritten rebuild leaves the history it was to replace.
-        if (reset && !maintained) superseded = Some(intent)
-        superseded.nonEmpty
-      case _ => unprovenRows
-    }
+          // An unwritten rebuild leaves the history it was to replace.
+          if (reset && !maintained) superseded = Some(intent)
+          superseded.nonEmpty
+        case _ => unprovenRows
+      }
     val previousMicros = if (EvaluationClock.dependsOn(query)) Some(DateTimeUtils.instantToMicros(previous)) else None
-    // History the view's own table cannot prove leaves no baseline to extend. Only AUTO may rebuild it.
+    // History the view's own table cannot prove leaves no baseline to extend. Only AUTO and RESUME INPUTS may rebuild it.
+    // When this view's own refreshes wrote every commit that changed its table since its recorded version, as when
+    // OpenIVM state was restored from before their publication, a refusal names the re-baseline, which keeps the rows
+    // its skipping inputs accepted and the view's policy.
+    lazy val ownStopped =
+      skipping && lag.nonEmpty && changedRows.isEmpty && unreadableCut.isEmpty &&
+        scala.util
+          .Try(DeltaCommitClassifier.unpublishedRefreshCommits(target, tableId, meta.lastVersion, base))
+          .toOption
+          .flatten
+          .exists(_.nonEmpty)
     val rebuild =
       if (!unproven) None
       else {
-        val detail = changedRows
+        lazy val detail = changedRows
           .map(_.getMessage)
           .orElse(unreadableCut)
           .getOrElse(
             s"${unprovenCommit(target, meta.lastVersion, snapshot)} is not proven to keep the rows of " +
               s"version ${meta.lastVersion}"
           )
-        if (meta.refreshPolicy != RefreshPolicy.Auto) {
-          val recovery =
+        if (meta.refreshPolicy != RefreshPolicy.Auto && !resume) {
+          val refusal =
             DeltaInputs.rebuildRefusal(
               spark,
               meta,
@@ -939,15 +1303,20 @@ private[commands] object DeltaInputRefresh {
               checkWinner,
               legacyExact,
               superseded
-            ) match {
-              case Some(reason) =>
-                s"AUTO cannot rebuild it because $reason; DROP MATERIALIZED VIEW $view and CREATE it again"
-              case None =>
-                s"ALTER MATERIALIZED VIEW $view SET REFRESH POLICY AUTO lets the next refresh rebuild it once from its " +
-                  s"inputs' current snapshots, and ALTER MATERIALIZED VIEW $view SET REFRESH POLICY " +
-                  s"${meta.refreshPolicy.sql} after that refresh restores its policy; DROP MATERIALIZED VIEW $view and " +
-                  s"CREATE it again also keeps ${meta.refreshPolicy.sql}"
-            }
+            )
+          // The re-baseline keeps the rows its skipping inputs accepted and the view's policy, whether or not AUTO could
+          // rebuild it.
+          if (ownStopped) throw stoppedRefresh(view, meta, base, s"$StateLag ($detail)", refusal)
+          val recovery = refusal match {
+            case Some(reason) =>
+              s"AUTO cannot rebuild it because $reason; DROP MATERIALIZED VIEW $view and CREATE it again"
+            case None =>
+              val compensation = if (skipping) ", compensating for skipped commits" else ""
+              s"ALTER MATERIALIZED VIEW $view SET REFRESH POLICY AUTO lets the next refresh rebuild it once from its " +
+                s"inputs' current snapshots$compensation, and ALTER MATERIALIZED VIEW $view SET REFRESH POLICY " +
+                s"${meta.refreshPolicy.sql} after that refresh restores its policy; DROP MATERIALIZED VIEW $view and " +
+                s"CREATE it again also keeps ${meta.refreshPolicy.sql}"
+          }
           throw new UnprovenTarget(
             StateLag,
             s"${meta.refreshPolicy.sql} refuses a full refresh of $view: $StateLag ($detail). $recovery. " +
@@ -972,10 +1341,19 @@ private[commands] object DeltaInputRefresh {
             winner,
             checkWinner,
             legacyExact,
-            superseded
+            superseded,
+            resume,
+            lossy
           )
         } match {
-          case Right(cut) => Some(cut.copy(recoveryReason = Some(StateLag)))
+          case Right(cut) => Some(cut.copy(recoveryReason = Some(if (resume) Resumed else StateLag)))
+          case Left(reason) if resume =>
+            throw new IllegalStateException(
+              s"Resuming the inputs of $view from their current snapshots cannot re-cut them because $reason; DROP " +
+                s"MATERIALIZED VIEW $view and CREATE it again. No source cursor or target rows were advanced."
+            )
+          case Left(reason) if ownStopped =>
+            throw stoppedRefresh(view, meta, base, s"$StateLag ($detail)", Some(reason))
           case Left(reason) =>
             throw new UnprovenTarget(
               StateLag,
@@ -1057,7 +1435,7 @@ private[commands] object DeltaInputRefresh {
       )
     })
     // A complete snapshot rebuild replaces the old baseline; other cuts still prove it.
-    if (!replaced && !cut.recoveryReason.exists(Set("delta_input_history_rebuilt", StateLag))) {
+    if (!replaced && !cut.recoveryReason.exists(Set("delta_input_history_rebuilt", StateLag, Resumed))) {
       program.proofQuery.foreach { original =>
         ClockedCdf.verifyBaseline(spark, original, previous, committed, snapshot, stored)
       }
@@ -1118,7 +1496,9 @@ private[commands] object DeltaInputRefresh {
           originalTables = cut.originalTables,
           reconcileOwners = cut.reconcileOwners,
           agedPrior = Option(staging).filter(_.sources.nonEmpty),
-          policies = cut.policies
+          policies = cut.policies,
+          // A recovered or replaced cut reads its inputs anew, so only a whole recompute proves its rows.
+          regional = cut.recoveryReason.isEmpty && cut.replaced.isEmpty
         )
         try
           program
@@ -1201,8 +1581,12 @@ private[commands] object DeltaInputRefresh {
         RetainedDeltaRows.prepare(spark, view, intent)
         profile.timeStep(update.step) {
           CommandLocalState.withDmlBypass {
-            withTransaction(spark, txn) {
-              update.write()
+            // The intent travels with the rows: OpenIVM state restored from before this refresh's publication holds
+            // none, and the next refresh publishes the write from it (see `committedIntent`).
+            RefreshCommitEvidence.withIntent(spark, intent) {
+              withTransaction(spark, txn) {
+                update.write()
+              }
             }
           }
         }
@@ -1215,15 +1599,23 @@ private[commands] object DeltaInputRefresh {
         )
         cut.pinned.verify(spark)
         val (outcome, reason) =
-          if (cut.recoveryReason.contains(StateLag)) Full -> Some(StateLag)
+          if (cut.recoveryReason.exists(Set(StateLag, Resumed))) Full -> cut.recoveryReason
           else if (cut.overwrite) Repair -> Some(cut.recoveryReason.getOrElse(Reset))
+          else if (update.repaired().nonEmpty) Repair -> Some(ClockWindow.RepairedReason)
           else if (after.version == base && cut.active.nonEmpty && program.plan.unchanged(previous))
             "cdf_net_zero_skip"       -> None
           else "incremental_executed" -> Some(update.step)
-        result(meta, cut.pinned, after.version, cut.encoded, clock, outcome, reason, scope)
+        val nextMeta =
+          if (program.plan.isInstanceOf[ClockWindow.Recompute] && FeatureGate.clockWindowRegionProofEnabled(spark))
+            meta.copy(properties =
+              meta.properties ++ ExactTextCdf.clockWindowRows(spark, meta, tableId, after.version, clock)
+            )
+          else meta
+        result(nextMeta, cut.pinned, after.version, cut.encoded, clock, outcome, reason, scope)
     }
     exact.foreach(_.remember(completed.meta.lastVersion))
-    if (windowSources.nonEmpty)
+    // A quiet subscription need not read the target, but cannot certify it for the next active cut.
+    if (if (proveGroups) priorWindow.known else windowSources.nonEmpty)
       windowCut(cut.pinned, clock, cut.encoded).remember(completed.meta.lastVersion)
     completed.copy(exactText = exactOutput)
   }

@@ -62,6 +62,19 @@ result = bridge.executeCommand(
 )
 ```
 
+For frequent polling, read pages directly from the driver without SQL execution
+events. The returned schema JSON and rows match SHOW, including the leading
+status row. Pass the previous page's `next_sequence` as the next cursor:
+
+```python
+status = spark._jvm.org.openivm.spark.common.FabricStatusBridge
+page = status.showOpenIvmInsights(spark._jsparkSession, request_id, 0, 100)
+schema_json, rows = page.getSchemaJson(), page.getRows()
+```
+
+Drain pages while `has_more` is true. Otherwise allow at least one second
+between SQL polls.
+
 The bridge sets the job group and request properties, begins the insight and
 optional query-log captures, collects the SQL result, ends both captures with
 the actual outcome, and restores the caller's prior properties. It propagates

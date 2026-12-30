@@ -191,26 +191,30 @@ class IncrementalRefreshSpec extends AnyFunSpec with Matchers with BeforeAndAfte
     }
   }
 
-  // ── Test 7: Source schema change → refresh fails fast ────────────────────
-  describe("(7) Source schema change → REFRESH throws AnalysisException") {
-    it("schema fingerprint mismatch is detected before any rewrite is executed") {
+  // ── Test 7: Source schema change → AUTO rebuilds, STRICT refuses ─────────
+  describe("(7) Source schema change → AUTO rebuilds the view, STRICT refuses") {
+    it("detects the schema fingerprint mismatch before any rewrite and acts on it under the view's policy") {
       import org.apache.spark.sql.AnalysisException
 
+      val query = "SELECT region, SUM(amount) AS total FROM sales_i7 GROUP BY region"
       spark.sql("CREATE TABLE IF NOT EXISTS sales_i7(region STRING, amount INT NOT NULL) USING DELTA")
       spark.sql("INSERT INTO sales_i7 VALUES ('east', 100)")
-      spark.sql(
-        "CREATE MATERIALIZED VIEW mv_i7 AS SELECT region, SUM(amount) AS total FROM sales_i7 GROUP BY region"
-      )
+      spark.sql(s"CREATE MATERIALIZED VIEW mv_i7 AS $query")
+      spark.sql(s"CREATE MATERIALIZED VIEW mv_i7_strict REFRESH POLICY INCREMENTAL STRICT AS $query")
+      val strictRows = spark.table("mv_i7_strict").collect().toSet
 
-      // Relax a column the view reads after CREATE — fingerprint will diverge.
+      // Relax a column the views read after CREATE — fingerprint will diverge.
       spark.sql("ALTER TABLE sales_i7 ALTER COLUMN amount DROP NOT NULL")
 
       // Insert so the staging catalog has at least one row, otherwise the
       // refresh command short-circuits before the fingerprint check.
       spark.sql("INSERT INTO sales_i7 VALUES ('west', 200)")
 
-      val ex = intercept[AnalysisException] { refreshMv("mv_i7") }
+      refreshMv("mv_i7")
+      assertMvCorrect("mv_i7", query)
+      val ex = intercept[AnalysisException] { refreshMv("mv_i7_strict") }
       ex.getMessage should include("schema")
+      spark.table("mv_i7_strict").collect().toSet shouldBe strictRows
     }
   }
 }

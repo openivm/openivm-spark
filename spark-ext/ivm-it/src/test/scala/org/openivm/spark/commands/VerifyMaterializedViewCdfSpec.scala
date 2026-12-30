@@ -1,15 +1,11 @@
 package org.openivm.spark.commands
 
-import com.fasterxml.jackson.databind.ObjectMapper
-import com.fasterxml.jackson.databind.node.ObjectNode
 import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.functions.lit
-import org.openivm.spark.common.RefreshProfileCatalog
+import org.openivm.spark.common.FeatureGate
 import org.openivm.spark.parity.base.CdfMode
 
 class VerifyMaterializedViewCdfSpec extends VerifyMaterializedViewSpecBase("verify-mv-cdf") with CdfMode {
-
-  private val json = new ObjectMapper()
 
   /** Appends a copy of the view's stored rows matching `where`, with `v` set to `value`, as the view's own commit. */
   private def corrupt(mv: String, where: String, value: Int): Unit = {
@@ -24,19 +20,6 @@ class VerifyMaterializedViewCdfSpec extends VerifyMaterializedViewSpecBase("veri
       .mode("append")
       .save(location)
     acknowledgeTarget(mv)
-  }
-
-  /** Records a copy of the evidence of refresh `refreshId`, changed by `edit`, as refresh `<refreshId>_<suffix>`. */
-  private def rerecord(refreshId: String, suffix: String)(edit: ObjectNode => Unit): String = {
-    val evidence = RefreshProfileCatalog
-      .scanAll(spark)
-      .find(row => row.refreshId == refreshId && row.stepName == RefreshEvidence.StepName)
-      .getOrElse(fail(s"No evidence of refresh $refreshId"))
-    val copied = s"${refreshId}_$suffix"
-    val node   = json.readTree(evidence.detail).asInstanceOf[ObjectNode].put("refresh_id", copied)
-    edit(node)
-    RefreshProfileCatalog.record(spark, Seq(evidence.copy(refreshId = copied, detail = json.writeValueAsString(node))))
-    copied
   }
 
   /** Retypes `column` of the view's public schema to BIGINT, as a later change to its public view would. */
@@ -178,13 +161,16 @@ class VerifyMaterializedViewCdfSpec extends VerifyMaterializedViewSpecBase("veri
     outcome(verify("vmv_vac")) shouldBe (("PASS", null))
   }
 
-  it("refuses a skipChangeCommits input, which it replays from retained rows rather than a Delta version") {
+  it("refuses a skipChangeCommits input that keeps a copy of its rows, which it reads rather than a Delta version") {
     sql("CREATE TABLE vmv_skip_src (id INT, g STRING) USING DELTA")
     sql("INSERT INTO vmv_skip_src VALUES (1, 'a')")
-    sql(
-      "CREATE MATERIALIZED VIEW vmv_skip REFRESH POLICY INCREMENTAL STRICT AS SELECT id, g FROM vmv_skip_src " +
-        "WITH ('changeFeedMode'='cdf','skipChangeCommits'='true')"
-    )
+    spark.conf.set(FeatureGate.RetainedCopyEnabledKey, "true")
+    try
+      sql(
+        "CREATE MATERIALIZED VIEW vmv_skip REFRESH POLICY INCREMENTAL STRICT AS SELECT id, g FROM vmv_skip_src " +
+          "WITH ('changeFeedMode'='cdf','skipChangeCommits'='true')"
+      )
+    finally spark.conf.unset(FeatureGate.RetainedCopyEnabledKey)
     outcome(verify("vmv_skip")) shouldBe (("UNAVAILABLE", "INPUT_BINDING_LOGICAL"))
   }
 

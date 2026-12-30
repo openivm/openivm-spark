@@ -1,5 +1,6 @@
 package org.openivm.spark.commands
 
+import org.apache.spark.sql.AnalysisException
 import org.openivm.spark.common.{CdfWatermarkCatalog, FeatureGate, MvCatalog, RefreshProfileCatalog}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
@@ -85,7 +86,8 @@ class WindowOwnerKeysCdfSpec extends IvmParitySpecBase("window-owner-keys") with
 
   private def rejectWithoutProgress(view: String, operator: String): Unit = {
     val before = cut(view)
-    intercept[WindowPartitionKeys.Unproven](refreshMv(view)).getMessage should include(operator)
+    intercept[AnalysisException](refreshMv(view)).getMessage should
+      (include("MATERIALIZED_VIEW_NOT_INCREMENTALIZABLE") and include(operator))
     cut(view) shouldBe before
   }
 
@@ -157,22 +159,45 @@ class WindowOwnerKeysCdfSpec extends IvmParitySpecBase("window-owner-keys") with
     }
   }
 
-  it("distinguishes signed zeros in a shared nested winner before the final string cast") {
+  it("refreshes shared winners whose tied zeros the view can't tell apart, and refuses one it shows (#570, #589)") {
     sql("CREATE TABLE bit_bids(owner STRING, ref INT, score INT) USING DELTA")
     sql("INSERT INTO bit_bids VALUES ('east',1,7),('clean',3,8)")
     sql("CREATE TABLE bit_labels(ref INT, v DOUBLE, rev INT) USING DELTA")
     sql("INSERT INTO bit_labels VALUES (1,CAST('-0.0' AS DOUBLE),1),(1,CAST('0.0' AS DOUBLE),1),(3,NULL,1)")
-    val query = """WITH bids AS (
+    def query(lookup: String, label: String) = s"""WITH bids AS (
       | SELECT *,ROW_NUMBER() OVER(PARTITION BY LOWER(owner) ORDER BY score DESC,struct(*)) rn FROM bit_bids
-      |), labels AS (SELECT ref,MAX_BY(STRUCT(v),STRUCT(rev,v)) AS entry FROM bit_labels GROUP BY ref)
-      |SELECT LOWER(b.owner) owner,CAST(l.entry.v AS STRING) label FROM (SELECT * FROM bids WHERE rn=1) b
+      |), labels AS ($lookup)
+      |SELECT LOWER(b.owner) owner,CAST($label AS STRING) label FROM (SELECT * FROM bids WHERE rn=1) b
       |LEFT JOIN labels l ON b.ref=l.ref""".stripMargin
-    val view = "bit_winner"
-    sql(s"CREATE MATERIALIZED VIEW $view $policy AS $query")
+    val winner = "SELECT ref,MAX_BY(STRUCT(v),STRUCT(rev,v)) AS entry FROM bit_labels GROUP BY ref"
+    def ranked(order: String) =
+      s"SELECT * FROM (SELECT *,ROW_NUMBER() OVER(PARTITION BY ref ORDER BY $order) rn FROM bit_labels) WHERE rn=1"
+    // Each lookup keeps either of the zeros tied at rev 1: a MAX_BY winner, a MAX, and a rank-one row. Adding 0.0 shows
+    // the same text for either zero.
+    val views = Seq(
+      "bit_winner" -> query(winner, "l.entry.v + 0.0"),
+      "bit_max"    -> query("SELECT ref,MAX(v) AS v FROM bit_labels GROUP BY ref", "l.v + 0.0"),
+      "bit_ranked" -> query(ranked("rev DESC,struct(*)"), "l.v + 0.0")
+    )
+    // The cast alone shows which zero MAX_BY kept, and a rank-one row ordered by rev alone can keep either of two rows
+    // that differ anywhere. CREATE refuses both, and a view an older engine created can't replay their tie either.
+    val shown = Seq(
+      ("bit_shown", "MAX_BY", "NONDETERMINISTIC_AGGREGATE_ORDER", query(winner, "l.entry.v")),
+      ("bit_open", "ROW_NUMBER", "NONDETERMINISTIC_WINDOW_ORDER", query(ranked("rev DESC"), "l.v"))
+    )
+    shown.foreach { case (view, _, code, q) =>
+      intercept[AnalysisException](sql(s"CREATE MATERIALIZED VIEW $view $policy AS $q")).getMessage should include(code)
+      Incrementalization.asOlderEngine(sql(s"CREATE MATERIALIZED VIEW $view $policy AS $q"))
+    }
+    views.foreach { case (view, q) => sql(s"CREATE MATERIALIZED VIEW $view $policy AS $q") }
+    // West shares east's lookup row. A refresh replays its tie for both owners, which only the older views can tell.
     sql("INSERT INTO bit_bids VALUES ('west',1,9)")
-    rejectWithoutProgress(view, "MAX_BY")
-    sql("INSERT INTO bit_labels VALUES (1,CAST('-0.0' AS DOUBLE),2),(1,CAST('-0.0' AS DOUBLE),2)")
-    check(view, query)
+    views.foreach { case (view, q) => check(view, q) }
+    shown.foreach { case (view, operator, _, _) => rejectWithoutProgress(view, operator) }
+    // A later winner settles the tie for the older views too, and changes every view's label, so each refresh commits.
+    sql("INSERT INTO bit_labels VALUES (1,CAST('2.5' AS DOUBLE),2),(1,CAST('2.5' AS DOUBLE),2)")
+    views.foreach { case (view, q) => check(view, q) }
+    shown.foreach { case (view, _, _, q) => check(view, q) }
   }
 
   it("does not split a floating reduction across owners while retaining exact shared sums") {

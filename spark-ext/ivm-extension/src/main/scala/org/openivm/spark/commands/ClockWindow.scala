@@ -18,7 +18,20 @@ import org.apache.spark.sql.catalyst.plans.{
 }
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.util.DateTimeUtils
-import org.apache.spark.sql.types.{DataType, DateType, IntegerType, LongType, StringType, TimestampType}
+import org.apache.spark.sql.openivm.StreamingDatasetAccess
+import org.apache.spark.sql.types.{
+  BooleanType,
+  ByteType,
+  DataType,
+  DateType,
+  DecimalType,
+  IntegerType,
+  LongType,
+  ShortType,
+  StringType,
+  TimestampNTZType,
+  TimestampType
+}
 import org.openivm.spark.common.{
   DeltaCommitClassifier,
   DeltaTableVersion,
@@ -32,6 +45,7 @@ import org.openivm.spark.common.{
 import java.time.Instant
 import scala.collection.mutable
 import scala.util.Try
+import scala.util.control.NonFatal
 
 /** Decides whether a view that reads the clock can be refreshed by recomputing it at one recorded instant without
   * reading the history of its inputs (CLOCK_WINDOW_RECOMPUTE).
@@ -64,6 +78,13 @@ private[commands] object ClockWindow extends PredicateHelper {
   val UnboundedInput = "CLOCK_WINDOW_LOOKUP_TOO_LARGE"
   val ProbeTooLarge  = "CLOCK_WINDOW_PROBE_TOO_LARGE"
   val Unsupported    = "CLOCK_WINDOW_UNSUPPORTED"
+
+  /** The reason a refresh that rewrote stored rows its region did not reach reports with `correctness_repair_executed`:
+    * rows a defect or a write OpenIVM did not make left wrong (#597).
+    */
+  val RepairedReason = "stored_rows_repaired"
+
+  private val Unproven = "the stored rows are not proven"
 
   /** A view's own lookup limit in its TBLPROPERTIES, which CREATE, EXPLAIN and each refresh read before the session's
     * [[FeatureGate.ClockWindowMaxLookupBytesKey]].
@@ -100,8 +121,10 @@ private[commands] object ClockWindow extends PredicateHelper {
   private def bound(input: String, d: Demand): Bound =
     Bound(input, d.row, d.floor, d.strict, d.nulls, d.alternatives.map(bound(input, _)))
 
-  /** An input that no clock window bounds, with the bytes of its current Delta snapshot. */
-  final case class Lookup(input: String, bytes: Long)
+  /** An input that no clock window bounds, with the bytes of its current Delta snapshot and, where a refresh keeps
+    * aggregates of such inputs as state, why it keeps none of this one ([[MaintainedReads.blocker]]).
+    */
+  final case class Lookup(input: String, bytes: Long, unmaintained: Option[String] = None)
 
   /** An input that no clock window bounds and whose rows reach the result only by matching `keys`, with the bytes of
     * its current Delta snapshot.
@@ -110,6 +133,9 @@ private[commands] object ClockWindow extends PredicateHelper {
 
   final case class Refusal(code: String, detail: String) {
     def message: String = s"$code: $detail"
+
+    /** Whether the strategy would maintain the view, clock and all, but for the size of an input it reads. */
+    def capacity: Boolean = code == UnboundedInput || code == ProbeTooLarge
   }
 
   /** How CREATE classifies a view it maintains as CLOCK_WINDOW_RECOMPUTE. */
@@ -130,6 +156,7 @@ private[commands] object ClockWindow extends PredicateHelper {
           s"input ${large.input} is not bounded by a lower-bound clock window such as " +
             "`event_time >= current_timestamp() - INTERVAL 168 HOURS`, so each refresh would read it whole, and its " +
             s"${human(large.bytes)} exceed ${admission.limitSetting} (${human(admission.limit)}). " +
+            large.unmaintained.fold("")(why => s"It isn't kept as aggregate state instead because $why. ") +
             "Bound its rows by such a window, read it through a smaller view, or raise the limit."
         )
       }
@@ -171,11 +198,14 @@ private[commands] object ClockWindow extends PredicateHelper {
   /** Why CREATE would not choose this strategy, given a verdict computed without refusing oversized lookups. */
   def refusal(verdict: Either[Refusal, Admission]): Option[Refusal] = verdict.fold(Some(_), oversizedRefusal)
 
-  /** `findings` with `refusal` as a reason of its own, right after the first clock reason or else last. */
+  /** `findings` with `refusal` as a reason of its own, right after the first clock reason or else last. A refusal only
+    * for an input's size leaves clock reasons saying the clock can stay ([[Incrementalization.boundedClock]]).
+    */
   def withFinding(findings: Seq[Finding], refusal: Option[Refusal]): Seq[Finding] =
     refusal.fold(findings) { r =>
-      val (before, after) = findings.splitAt(findings.indexWhere(_.clock) + 1 match {
-        case 0  => findings.size
+      val worded = if (r.capacity) findings.map(Incrementalization.boundedClock(_, r.code)) else findings
+      val (before, after) = worded.splitAt(worded.indexWhere(_.clock) + 1 match {
+        case 0  => worded.size
         case at => at
       })
       (before :+ Finding(r.code, r.detail)) ++ after
@@ -200,7 +230,8 @@ private[commands] object ClockWindow extends PredicateHelper {
       probes: Seq[Probe] = Nil,
       probeLimit: Long = FeatureGate.ClockWindowMaxProbeBytesDefault,
       probeLimitSetting: String = FeatureGate.ClockWindowMaxProbeBytesKey,
-      maintained: Seq[MaintainedReads.Summary] = Nil
+      maintained: Seq[MaintainedReads.Summary] = Nil,
+      delta: Either[String, ClockDelta.Shape] = scala.util.Left("not analyzed")
   ) {
     def oversized: Seq[Lookup]      = lookups.filter(_.bytes > limit)
     def oversizedProbes: Seq[Probe] = probes.filter(_.bytes > probeLimit)
@@ -216,12 +247,13 @@ private[commands] object ClockWindow extends PredicateHelper {
       views.foreach(windowed.add)
       val reads = node.putArray("lookups")
       lookups.foreach { lookup =>
-        reads
+        val entry = reads
           .addObject()
           .put("input", lookup.input)
           .put("lookup_bytes", lookup.bytes)
           .put("max_lookup_bytes", limit)
           .put("oversized", lookup.bytes > limit)
+        lookup.unmaintained.foreach(entry.put("not_maintained_because", _))
       }
       val keyed = node.putArray("probes")
       probes.foreach { probe =>
@@ -432,9 +464,10 @@ private[commands] object ClockWindow extends PredicateHelper {
   private val MaxDisjunctions = 8
 
   /** Clock values that one-row projections define and joins bring in, by attribute. A UNION reuses the attribute IDs
-    * of its first branch for values of every branch, so its outputs are never constant.
+    * of its first branch for values of every branch, so its outputs are never constant. Without `nullExtended`, neither
+    * is a value from a side an outer join extends with nulls, nor anything projected from it above that join.
     */
-  private def clockConstants(plan: LogicalPlan): Map[ExprId, Expression] = {
+  private def clockConstants(plan: LogicalPlan, nullExtended: Boolean = true): Map[ExprId, Expression] = {
     val known = mutable.Map.empty[ExprId, Expression]
     def bind(e: Expression): Expression = e.transform {
       case a: Attribute if known.contains(a.exprId) => known(a.exprId)
@@ -454,12 +487,21 @@ private[commands] object ClockWindow extends PredicateHelper {
                 known(a.exprId) = value
             case _ => ()
           }
-        case _: Union | _: Expand => node.output.foreach(a => known.remove(a.exprId))
-        case _                    => ()
+        case _: Union | _: Expand     => node.output.foreach(a => known.remove(a.exprId))
+        case j: Join if !nullExtended => padded(j).foreach(a => known.remove(a.exprId))
+        case _                        => ()
       }
     }
     visit(plan)
     known.toMap
+  }
+
+  /** The outputs of `join` that it extends with nulls for rows without a match. */
+  private def padded(join: Join): Seq[Attribute] = join.joinType match {
+    case LeftOuter  => join.right.output
+    case RightOuter => join.left.output
+    case FullOuter  => join.left.output ++ join.right.output
+    case _          => Nil
   }
 
   private final class Proof(
@@ -904,8 +946,9 @@ private[commands] object ClockWindow extends PredicateHelper {
     val sourceOf = WindowRefreshSources
       .resolve(spark, sources)
       .getOrElse(return scala.util.Left(Refusal(Unsupported, "two inputs share one table name")))
-    // SELECT DISTINCT is a GROUP BY of every column, which a maintained read keeps as state like any other.
-    val inlined  = ReplaceDistinctWithAggregate(InlineCTE(alwaysInline = true)(analyzed))
+    // SELECT DISTINCT is a GROUP BY of every column, and COUNT_IF, BOOL_OR and BOOL_AND are a COUNT, a MAX and a MIN,
+    // which a maintained read keeps as state like any other.
+    val inlined  = MaintainedReads.normalized(ReplaceDistinctWithAggregate(InlineCTE(alwaysInline = true)(analyzed)))
     val windowed = mutable.Map.empty[String, Boolean]
     val proof =
       new Proof(
@@ -913,17 +956,27 @@ private[commands] object ClockWindow extends PredicateHelper {
         clockConstants(inlined),
         input => windowed.getOrElseUpdate(input, windowedView(spark, input, Set.empty))
       )
-    val plan = proof.visit(inlined, Nil)
+    val visited = proof.visit(inlined, Nil)
     if (proof.unhandled.nonEmpty)
       return scala.util.Left(
         Refusal(Unsupported, s"the query reads ${proof.unhandled.distinct.mkString(", ")}, not a Delta table")
       )
     // An input read whole only through aggregates it keeps as state is neither a lookup nor a windowed view, and a probe
-    // read only through one is no probe.
-    val detection =
-      if (maintain)
-        MaintainedReads.detect(plan, sourceOf, proof.whole.toSeq, proof.probes.map(_._1).zip(proof.probed).toSeq)
-      else MaintainedReads.Detection.Empty
+    // read only through one is no probe. An aggregate with a COUNT(DISTINCT) is kept once split as Spark splits it; the
+    // view keeps the split only where it keeps another input as state.
+    val (plan, detection) =
+      if (!maintain) visited -> MaintainedReads.Detection.Empty
+      else {
+        val wholeReads = proof.whole.toSeq
+        val keyedReads = proof.probes.map(_._1).zip(proof.probed).toSeq
+        val unsplit    = MaintainedReads.detect(visited, sourceOf, wholeReads, keyedReads)
+        val candidates = MaintainedReads.identities((wholeReads ++ keyedReads).map(_._2))
+        val split      = MaintainedReads.splitDistinct(visited, sourceOf, candidates, unsplit.summarized)
+        val detected =
+          if (split eq visited) unsplit else MaintainedReads.detect(split, sourceOf, wholeReads, keyedReads)
+        if (unsplit.inputs.subsetOf(detected.inputs) && detected.inputs != unsplit.inputs) split -> detected
+        else visited                                                                             -> unsplit
+      }
     val kept = detection.inputs
     // A read of an input whole makes it a lookup, whatever keys its other reads use.
     val whole = proof.lookups.distinct.filterNot(kept)
@@ -936,7 +989,11 @@ private[commands] object ClockWindow extends PredicateHelper {
       case Some(input) => return scala.util.Left(Refusal(Unsupported, s"$input is not a Delta table"))
       case None        => ()
     }
-    val lookups = whole.map(input => Lookup(input, sizes(input).get))
+    val lookups = whole.map { input =>
+      val reads = proof.whole.collect { case (read, leaf) if read == input => leaf }.toSeq
+      val why   = if (maintain) MaintainedReads.blocker(plan, sourceOf, input, reads, detection.summarized) else None
+      Lookup(input, sizes(input).get, why)
+    }
     val probes = keyed.map(_._1).distinct.map { input =>
       Probe(input, keyed.filter(_._1 == input).flatMap(_._2).map(render).distinct.toVector, sizes(input).get)
     }
@@ -961,7 +1018,8 @@ private[commands] object ClockWindow extends PredicateHelper {
       probes.toSeq,
       keyedLimit,
       keyedSetting,
-      detection.summaries
+      detection.summaries,
+      ClockDelta.analyze(inlined, sourceOf, clockConstants(inlined, nullExtended = false))
     )
     oversizedRefusal(admission).filter(_ => refuseOversized) match {
       case Some(refused) => scala.util.Left(refused)
@@ -1023,7 +1081,68 @@ private[commands] object ClockWindow extends PredicateHelper {
 
     def changes(input: ClockedCdf.Inputs): Option[ClockedCdf.Result] = {
       requireProbesWithinLimit(input.meta.name, this)
-      Some(ClockedCdf.Update(Reason, () => write(input.spark, input.meta, rows(input))))
+      var repaired = Option.empty[(Long, Long)]
+      Some(
+        ClockedCdf.Update(
+          Reason,
+          () => {
+            val from       = DateTimeUtils.instantToMicros(input.previous)
+            val moved      = movedColumn(spark, admission.plan, from, micros)
+            val recomputed = rows(input)
+            val area       = region(input, from, moved)
+            // A region leaves every other stored row as it was, which holds only while they are rows its CREATE loaded
+            // or a refresh of this build wrote; otherwise the whole view is compared, and the region tells the rows its
+            // changes reach from stored rows that were wrong (#597). The whole-view write compares with the table's
+            // head, so it stays exact after a region attempt that failed past its commit.
+            val written = area.filterOrElse(_ => input.rowsProven, Unproven).flatMap { bounded =>
+              try
+                if (ClockDelta.write(input.spark, input.meta, recomputed, bounded, input.profile)) scala.util.Right(())
+                else scala.util.Left("the stored rows cannot be compared exactly")
+              catch {
+                case NonFatal(failure) =>
+                  scala.util.Left(s"the region write failed (${failure.getClass.getSimpleName})")
+              }
+            }
+            written.left.foreach { reason =>
+              input.profile.appendStep("clock_window_region_skipped", s"reason=$reason", 0L)
+              val outside = area.toOption.filterNot(_ => input.rowsProven)
+              val wrong   = write(input.spark, input.meta, recomputed, input.profile, moved, outside)
+              if (!input.rowsProven) {
+                val outcome = wrong.fold("checked") {
+                  case (0L, 0L)            => "proved"
+                  case (removed, appended) => s"repaired;removed_rows=$removed;appended_rows=$appended"
+                }
+                input.profile.appendStep("stored_rows_proof", s"proof=clock_window;outcome=$outcome", 0L)
+                // A retry after a committed attempt finds nothing to rewrite; the rows that attempt repaired still count.
+                repaired = wrong.filter { case (removed, appended) => removed + appended > 0L }.orElse(repaired)
+              }
+            }
+          },
+          repaired = () => repaired
+        )
+      )
+    }
+
+    /** The region of the view this refresh can rewrite instead of the whole view (ClockDelta), or why it cannot. */
+    private def region(
+        input: ClockedCdf.Inputs,
+        from: Long,
+        moved: Option[String]
+    ): Either[String, ClockDelta.Region] = {
+      val zone = input.spark.sessionState.conf.sessionLocalTimeZone
+      if (!FeatureGate.clockWindowClockDeltaEnabled(input.spark)) scala.util.Left("disabled")
+      else if (moved.nonEmpty) scala.util.Left(s"every row holds the moved clock value of ${moved.get}")
+      else if (!input.regional || input.originalTables.nonEmpty || input.agedPrior.nonEmpty || input.reconcileOwners)
+        scala.util.Left("the cut is not a replay of the inputs' accepted changes")
+      else if (!recordedZone(input.meta.properties).forall(_ == zone))
+        scala.util.Left("the session time zone is not the view's")
+      else
+        admission.delta.flatMap { shape =>
+          try ClockDelta.region(input.spark, shape, from, micros, input)
+          catch {
+            case NonFatal(failure) => scala.util.Left(s"the region failed (${failure.getClass.getSimpleName})")
+          }
+        }
     }
 
     // Without the replay policy of each maintained input, the recompute reads that input whole, as without state.
@@ -1052,25 +1171,101 @@ private[commands] object ClockWindow extends PredicateHelper {
       freeze(spark, admission.plan, micros).map(Recompute(spark, admission, _, micros))
     }
 
-  /** Replaces the rows of `meta`'s table by `rows`, writing only those that changed. Each attempt compares with the
-    * table's head, so a retry after a committed attempt writes nothing.
+  /** The output columns of `plan` that hold one clock value in every row, with that value. Each is defined by a
+    * projection of the clock and constants alone, such as a one-row CTE of instants, and reaches the output through
+    * projections, filters, inner joins, GROUP BY keys and windows, never from a side that an outer join extends with
+    * nulls, whether a projection above that join passes it on, renames it or derives another value from it. A UNION or
+    * a grouping set makes such a value one of several, so its output is no such column ([[clockConstants]]).
     */
-  def write(spark: SparkSession, meta: MvMetadata, rows: DataFrame): Unit = {
-    val head  = DeltaTableVersion.requireLatest(spark, meta.location)
-    val prior = StatementClockProjection.previousRows(spark, meta.copy(lastVersion = head))
-    if (RecomputeDiff.supports(prior.schema)) {
-      val changed = RecomputeDiff.changes(rows, prior, prior.schema).persist()
-      try RecomputeDiff.write(spark, meta.location, changed, prior.schema)
-      finally changed.unpersist()
-    } else
-      rows.write
-        .format("delta")
-        .mode("overwrite")
-        .option("replaceWhere", "true")
-        .option("partitionOverwriteMode", "static")
-        .option("userMetadata", DeltaCommitClassifier.tagged(spark, DeltaCommitClassifier.FullRecomputeCdfCommit))
-        .save(meta.location)
+  private[commands] def uniformClockColumns(plan: LogicalPlan): Seq[(Attribute, Expression)] = {
+    val constants = clockConstants(plan, nullExtended = false)
+    plan.output.collect {
+      case a
+          if exactlyComparable(a.dataType) && constants
+            .get(a.exprId)
+            .exists(_.exists(e => clock(e) || MvDeterminism.isTimeDependent(e))) =>
+        a -> constants(a.exprId)
+    }
   }
+
+  // Values whose equality as JVM objects is the equality a MERGE compares rows by.
+  private def exactlyComparable(dataType: DataType): Boolean = dataType match {
+    case TimestampType | TimestampNTZType | DateType | StringType | BooleanType => true
+    case ByteType | ShortType | IntegerType | LongType | _: DecimalType         => true
+    case _                                                                      => false
+  }
+
+  /** The first of `plan`'s [[uniformClockColumns]] whose value at `from` differs from its value at `to`: every row
+    * computed at `from` holds the first value and every row computed at `to` the second, so no row of one equals a row
+    * of the other.
+    */
+  private[commands] def movedColumn(spark: SparkSession, plan: LogicalPlan, from: Long, to: Long): Option[String] =
+    Try {
+      val uniform = uniformClockColumns(plan)
+      if (uniform.isEmpty || from == to) None
+      else {
+        val values = Project(uniform.map { case (column, value) => Alias(value, column.name)() }, OneRowRelation())
+        def at(micros: Long): Option[org.apache.spark.sql.Row] =
+          freeze(spark, values, micros).map(StreamingDatasetAccess.ofRows(spark, _).collect().head)
+        for {
+          before <- at(from)
+          after  <- at(to)
+          moved  <- uniform.indices.find(i => before.get(i) != after.get(i))
+        } yield uniform(moved)._1.name
+      }
+    }.toOption.flatten
+
+  /** Replaces the rows of `meta`'s table by `rows`. With `moved`, a column whose one clock value every row holds has
+    * moved since the stored rows were computed, so while the table still holds them no row of `rows` equals a stored
+    * row: one overwrite writes them, a signed refresh write whose consumers read it as change rows. Otherwise only the
+    * rows that changed are written. Each attempt compares with the table's head, so a retry after a committed attempt
+    * writes nothing. With `region`, returns the rows that changed outside it, removed and appended (#597).
+    */
+  def write(
+      spark: SparkSession,
+      meta: MvMetadata,
+      rows: DataFrame,
+      profile: RefreshProfile = RefreshProfile.NoOp,
+      moved: Option[String] = None,
+      region: Option[ClockDelta.Region] = None
+  ): Option[(Long, Long)] = {
+    val head = DeltaTableVersion.requireLatest(spark, meta.location)
+    moved.filter(_ => head == meta.lastVersion) match {
+      case Some(column) =>
+        profile.timeStep("clock_window_overwrite", s"moved_column=$column")(replace(spark, meta, rows))
+        None
+      case None =>
+        val prior = StatementClockProjection.previousRows(spark, meta.copy(lastVersion = head))
+        if (RecomputeDiff.supports(prior.schema)) {
+          val changed = RecomputeDiff.changes(rows, prior, prior.schema).persist()
+          try {
+            // The count fills the cache the write reads next, so it only splits the time between diff and write.
+            if (profile.isActive) {
+              val start = System.nanoTime()
+              val count = changed.count()
+              profile.appendStep("clock_window_diff", s"changed_rows=$count", (System.nanoTime() - start) / 1000000L)
+            }
+            val inside = region.flatMap(area => Try(ClockDelta.counts(spark, changed, area)).toOption)
+            val (removed, appended) =
+              profile.timeStep("clock_window_merge")(RecomputeDiff.write(spark, meta.location, changed, prior.schema))
+            profile.appendStep("clock_window_merged", s"removed_rows=$removed;appended_rows=$appended", 0L)
+            inside.map { case (removedInside, appendedInside) => (removed - removedInside, appended - appendedInside) }
+          } finally changed.unpersist()
+        } else {
+          profile.timeStep("clock_window_overwrite", "unsupported_columns")(replace(spark, meta, rows))
+          None
+        }
+    }
+  }
+
+  private def replace(spark: SparkSession, meta: MvMetadata, rows: DataFrame): Unit =
+    rows.write
+      .format("delta")
+      .mode("overwrite")
+      .option("replaceWhere", "true")
+      .option("partitionOverwriteMode", "static")
+      .option("userMetadata", DeltaCommitClassifier.tagged(spark, DeltaCommitClassifier.FullRecomputeCdfCommit))
+      .save(meta.location)
 
   /** The analysis an intercept-mode CREATE records, with the session time zone its clock binds in. Base64 keeps the
     * bounds' SQL literals out of the quoted table property.

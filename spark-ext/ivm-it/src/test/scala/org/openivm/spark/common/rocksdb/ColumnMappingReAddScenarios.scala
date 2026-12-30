@@ -51,7 +51,7 @@ abstract class ColumnMappingReAddScenarios(slug: String) extends IvmParitySpecBa
 
   protected def createView(mv: String, query: String, policy: String = ""): Unit = define("CREATE", mv, query, policy)
 
-  /** A `CREATE OR REPLACE` that restates the definition, as dbt --full-refresh issues it. */
+  /** A `CREATE OR REPLACE` that restates the definition. */
   protected def replaceView(mv: String, query: String, policy: String = ""): Unit =
     define("CREATE OR REPLACE", mv, query, policy)
 

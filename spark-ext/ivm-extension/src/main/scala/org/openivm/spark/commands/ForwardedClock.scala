@@ -179,7 +179,7 @@ private[commands] object ForwardedClock {
         require(
           b.hasBaseline && b.endVersionInclusive == source.version && b.startVersionExclusive + 1L == source.version
         )
-        val m = MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(source.name)).get
+        val m = MvCatalog.lookupRelation(spark, spark.sessionState.sqlParser.parseTableIdentifier(source.name)).get
         require(
           m.lastVersion == source.version && m.properties.get(MvMetadata.TargetDeltaTableIdKey).contains(source.tableId)
         )

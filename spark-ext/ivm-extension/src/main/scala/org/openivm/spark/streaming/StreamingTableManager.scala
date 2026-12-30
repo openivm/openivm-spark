@@ -9,7 +9,7 @@ import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.analysis.UnsupportedOperationChecker
 import org.apache.spark.sql.catalyst.plans.logical.EventTimeWatermark
 import org.apache.spark.sql.catalyst.util.StringUtils
-import org.apache.spark.sql.openivm.{SparkSessionAccess, StreamingDatasetAccess}
+import org.apache.spark.sql.openivm.{OpenIvmListenerQueue, SparkSessionAccess, StreamingDatasetAccess}
 import org.apache.spark.sql.delta.{DeltaLog, DeltaOptions, Snapshot}
 import org.apache.spark.sql.streaming.{StreamingQuery, StreamingQueryException, StreamingQueryListener}
 import org.apache.spark.sql.types.{TimestampNTZType, TimestampType}
@@ -24,6 +24,7 @@ import org.openivm.spark.common.rocksdb.{OpenIvmStateBarrier, OpenIvmStateSync}
 import org.openivm.spark.common.{
   LifecycleDeadline,
   LifecycleDeadlineContext,
+  LifecycleReadWriteLock,
   RetainedDeltaRows,
   LifecycleLockTimeoutException,
   MvCatalog,
@@ -37,7 +38,6 @@ import org.slf4j.LoggerFactory
 
 import java.util.concurrent.{ConcurrentHashMap, ScheduledFuture}
 import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.locks.ReentrantLock
 import java.util.{Collections, UUID, WeakHashMap}
 import scala.concurrent.duration.FiniteDuration
 import scala.jdk.CollectionConverters._
@@ -220,7 +220,9 @@ object StreamingTableManager {
       StreamingInputScope.prepare(spark, spec, frame.queryExecution.analyzed, identity, plannedPath, definition)
     val scoped = definition.copy(
       inputScopeDigest = inputs.map(_.scope.digest),
-      inputReadScopeDigest = inputs.flatMap(_.readDigest)
+      inputReadScopeDigest = inputs.flatMap(_.readDigest),
+      inputScopePortableDigest = inputs.flatMap(_.portable),
+      inputReadScopePortableDigest = inputs.flatMap(_.readPortable)
     )
     val approval = inputs
       .map(_.scope)
@@ -251,16 +253,18 @@ object StreamingTableManager {
     ).orElse(StreamingTableMetadata.pendingResetIntent(spark, identity, plannedPath).map(_.descendants))
     val descendants = rebuildAdmission.getOrElse(Seq.empty)
     val lockKeys = StreamingTableRegistry.provisionalKey(identity, plannedPath) +:
-      (dependencySources.map(source => StreamingTableRegistry.lifecycleLockKey(source.parentIdentity)) ++
-        descendants
-          .filter(_.kind == "streaming")
-          .map(target => StreamingTableRegistry.lifecycleLockKey(target.identity)))
-    val readLockKeys      = dependencySources.map(_.parentIdentity)
-    val writeLockKeys     = identity +: descendants.map(_.identity)
+      descendants
+        .filter(_.kind == "streaming")
+        .map(target => StreamingTableRegistry.lifecycleLockKey(target.identity))
+    // A stream only reads its managed upstreams, so streams over one upstream share its guard while each waits for
+    // its own synchronous publication; the upstream's own CREATE, rebuild or DROP still excludes them (#531).
+    val sourceLockKeys = dependencySources.map(source => StreamingTableRegistry.lifecycleLockKey(source.parentIdentity))
+    val readLockKeys   = dependencySources.map(_.parentIdentity)
+    val writeLockKeys  = identity +: descendants.map(_.identity)
     val admissionDeadline = insight.startAdmission()
 
     RefreshMutex.withLocks(readLockKeys, writeLockKeys, admissionDeadline) {
-      StreamingTableRegistry.withTargetLocks(spark, lockKeys, admissionDeadline) {
+      StreamingTableRegistry.withTargetLocks(spark, lockKeys, sourceLockKeys, admissionDeadline) {
         val verifiedDependencySources = resolveManagedDependencySources(spark, definition)
         if (verifiedDependencySources != dependencySources)
           StreamingTableErrors.invalid(
@@ -306,17 +310,20 @@ object StreamingTableManager {
             scoped
           }
           // Resumable drift in what the stream does not read keeps its read scope (#297).
+          val sameDefinition = compatibleDefinition(manifest, declared)
           if (
             DeltaInputPlan.required(spark) && manifest.inputScopeDigest != declared.inputScopeDigest &&
             !(manifest.inputReadScopeDigest.nonEmpty &&
               manifest.inputReadScopeDigest == declared.inputReadScopeDigest &&
               resumableDrift(spark, manifest, spec, declared, expandsViews))
-          )
+          ) {
+            if (sameDefinition) StreamingTableErrors.subscriptionChanged(target.sqlIdentifier)
             StreamingTableErrors.invalid(
               "Guarded streaming input scope changed; cannot adopt or rebuild a different definition"
             )
-          if (compatibleDefinition(manifest, declared) && manifest.inputScopeDigest != declared.inputScopeDigest)
-            StreamingTableErrors.invalid("The streaming input scope no longer matches its checkpoint definition")
+          }
+          if (sameDefinition && manifest.inputScopeDigest != declared.inputScopeDigest)
+            StreamingTableErrors.subscriptionChanged(target.sqlIdentifier)
           StreamingTableMetadata.validateNoSourceTargetOverlap(
             spark,
             declared.sourcePaths,
@@ -1306,8 +1313,13 @@ object StreamingTableManager {
       insight.observe(before)
       // A manifest from before read signatures gains one, so later unread-column drift can resume.
       val recordsReads = StreamingDefinitionDrift.recordsReads(storedManifest.readSignature, definition)
+      // One keeping an input scope an earlier build bound to its location records that scope's location-free digest,
+      // so a driver with any state path or state-sync destination resumes it (#511).
+      val recordsPortable =
+        definition.inputScopePortableDigest.exists(_ => storedManifest.inputScopePortableDigest.isEmpty) ||
+          definition.inputReadScopePortableDigest.exists(_ => storedManifest.inputReadScopePortableDigest.isEmpty)
       lazy val effectiveManifest =
-        if (adoptedDrift || compatibleLegacyDefinition || changedTuning || recordsReads)
+        if (adoptedDrift || compatibleLegacyDefinition || changedTuning || recordsReads || recordsPortable)
           StreamingTableMetadata.replaceManifest(spark, target, definition)
         else manifest
       if (active.nonEmpty && !changedTuning) {
@@ -3017,12 +3029,13 @@ object StreamingTableManager {
     val key       = StreamingTableRegistry.targetKey(target)
     val queryName = target.queryName(runtime.displayName)
     if (manifest.inputScopeDigest != inputs.map(_.scope.digest) || (manifest.lookupVersions.nonEmpty && inputs.isEmpty))
-      StreamingTableErrors.invalid("Cannot resume streaming lookups outside the approved input scope")
+      StreamingTableErrors.subscriptionChanged(target.sqlIdentifier)
     inputs.foreach(_.verifyAdmission(spark))
     inputs.foreach(approved => StreamingDeltaLookup.bind(frame.queryExecution.analyzed, target, manifest, approved))
     StreamingCommittedReplayRepair.beforeStart(spark, frame, target, Some(operationId))
+    val bound = DeltaStreamStartingVersion.forCheckpoint(frame, target.checkpointLocation)
     val output =
-      if (spec.partitionColumns.nonEmpty) StreamWinnerOutput.forSink(frame, runtime, manifest.sourcePaths) else frame
+      if (spec.partitionColumns.nonEmpty) StreamWinnerOutput.forSink(bound, runtime, manifest.sourcePaths) else bound
     val resumed    = StreamingCommittedReplayRepair.resumeFrame(output, runtime, target.checkpointLocation)
     val resettable = inputs.flatMap(_ => StreamingDeltaReset.enable(resumed, runtime, target))
     val routed     = StreamingReadColumns.annotate(StreamingChangeFeed.route(resettable.getOrElse(resumed)))
@@ -3618,7 +3631,7 @@ private[streaming] object StreamingTableRegistry {
   )
 
   private[streaming] final class ContextRegistry(workActive: String => Option[Boolean]) {
-    val locks            = new ConcurrentHashMap[String, ReentrantLock]()
+    val locks            = new ConcurrentHashMap[String, LifecycleReadWriteLock]()
     val entries          = new ConcurrentHashMap[String, Entry]()
     val queryToTarget    = new ConcurrentHashMap[String, String]()
     val preparedNames    = new ConcurrentHashMap[String, String]()
@@ -3686,17 +3699,17 @@ private[streaming] object StreamingTableRegistry {
   def lifecycleLockKey(identity: String): String = s"identity:$identity"
 
   def withTargetLock[A](spark: SparkSession, key: String)(body: => A): A = {
-    val lock = targetLock(context(spark), key)
+    val lock = targetLock(context(spark), key).writeLock()
     lock.lock()
     try body
     finally lock.unlock()
   }
 
   def withTargetLock[A](spark: SparkSession, key: String, deadline: LifecycleDeadline)(body: => A): A =
-    deadline.withLock(targetLock(context(spark), key), key)(body)
+    deadline.withWriteLock(targetLock(context(spark), key), key)(body)
 
-  private[streaming] def targetLock(registry: ContextRegistry, key: String): ReentrantLock = {
-    val proposed = new ReentrantLock()
+  private[streaming] def targetLock(registry: ContextRegistry, key: String): LifecycleReadWriteLock = {
+    val proposed = new LifecycleReadWriteLock()
     val existing = registry.locks.putIfAbsent(key, proposed)
     if (existing == null) proposed else existing
   }
@@ -3709,11 +3722,25 @@ private[streaming] object StreamingTableRegistry {
     acquire(0)
   }
 
-  def withTargetLocks[A](spark: SparkSession, keys: Seq[String], deadline: LifecycleDeadline)(body: => A): A = {
-    val ordered = keys.distinct.sorted
+  def withTargetLocks[A](spark: SparkSession, keys: Seq[String], deadline: LifecycleDeadline)(body: => A): A =
+    withTargetLocks(spark, keys, Seq.empty, deadline)(body)
+
+  /** Takes the guards of `keys` exclusively and those of `shared`, which the command only reads, shared with other
+    * readers, in one canonical order under `deadline`.
+    */
+  def withTargetLocks[A](spark: SparkSession, keys: Seq[String], shared: Seq[String], deadline: LifecycleDeadline)(
+      body: => A
+  ): A = {
+    val exclusive = keys.toSet
+    val ordered   = (keys ++ shared).distinct.sorted
     def acquire(index: Int): A =
       if (index == ordered.size) body
-      else withTargetLock(spark, ordered(index), deadline)(acquire(index + 1))
+      else {
+        val key  = ordered(index)
+        val lock = targetLock(context(spark), key)
+        if (exclusive(key)) deadline.withWriteLock(lock, key)(acquire(index + 1))
+        else deadline.withReadLock(lock, key)(acquire(index + 1))
+      }
     acquire(0)
   }
 
@@ -3859,10 +3886,13 @@ private[streaming] object StreamingTableRegistry {
       else {
         val created = new ContextRegistry(run => OpenIvmSchedulerObservation.workActive(contextKey, run))
         registries.put(contextKey, created)
-        contextKey.addSparkListener(new SparkListener {
-          override def onApplicationEnd(applicationEnd: SparkListenerApplicationEnd): Unit =
-            removeContext(contextKey)
-        })
+        OpenIvmListenerQueue.add(
+          contextKey,
+          new SparkListener {
+            override def onApplicationEnd(applicationEnd: SparkListenerApplicationEnd): Unit =
+              removeContext(contextKey)
+          }
+        )
         created
       }
     }

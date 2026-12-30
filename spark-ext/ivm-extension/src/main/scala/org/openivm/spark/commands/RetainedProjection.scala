@@ -7,7 +7,8 @@ import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.optimizer.InlineCTE
 import org.apache.spark.sql.catalyst.plans.{Cross, Inner, LeftAnti, LeftOuter, LeftSemi, RightOuter}
 import org.apache.spark.sql.catalyst.plans.logical._
-import org.apache.spark.sql.functions.{col, lit}
+import org.apache.spark.sql.catalyst.util.DateTimeUtils
+import org.apache.spark.sql.functions.{col, count, lit, when}
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
 import org.apache.spark.sql.types.{DataType, DateType, StringType, StructType, TimestampType}
 
@@ -24,18 +25,43 @@ private[spark] final case class RetainedProjection(
   def filterSql: Option[String]            = predicate.map(_.sql)
   def schema(full: StructType): StructType = StructType(columns.map(full(_)))
 
-  def select(frame: DataFrame): DataFrame = {
+  // The predicate and floor bound over `frame`'s columns, matched by name and type, and the plan it filters.
+  private def condition(frame: DataFrame): Option[(Expression, LogicalPlan)] = {
     val bound = floor.flatMap(_.bound(frame.sparkSession.sessionState.conf.sessionLocalTimeZone))
-    val filtered = (predicate.toSeq ++ bound).reduceOption(And).fold(frame) { condition =>
+    (predicate.toSeq ++ bound).reduceOption(And).map { condition =>
       val plan = frame.queryExecution.analyzed
       val rebound = condition.transformUp { case a: Attribute =>
         val matches = plan.output.filter(x => x.name == a.name && x.dataType == a.dataType)
         require(matches.size == 1, s"Retained predicate column '${a.name}' changed")
         matches.head
       }
+      rebound -> plan
+    }
+  }
+
+  def select(frame: DataFrame): DataFrame = {
+    val filtered = condition(frame).fold(frame) { case (rebound, plan) =>
       StreamingDatasetAccess.ofRows(frame.sparkSession, Filter(rebound, plan))
     }
     filtered.select(columns.map(n => col(quote(n))): _*)
+  }
+
+  /** How many rows `frame` holds, and how many of them [[select]] drops under each of `floors`, counted in one pass. */
+  def dropped(frame: DataFrame, floors: Seq[RetainedFloor]): (Long, Seq[Long]) = {
+    val conditions = floors.map(f => copy(floor = Some(f)).condition(frame))
+    if (conditions.forall(_.isEmpty)) frame.count() -> floors.map(_ => 0L)
+    else {
+      val plan = frame.queryExecution.analyzed
+      val kept = conditions.zipWithIndex.map { case (condition, i) =>
+        Alias(condition.fold[Expression](Literal(true))(c => Coalesce(Seq(c._1, Literal(false)))), s"kept_$i")()
+      }
+      val counts = kept.indices.map(i => count(when(!col(s"kept_$i"), 1)))
+      val row = StreamingDatasetAccess
+        .ofRows(frame.sparkSession, Project(kept, plan))
+        .agg(count(lit(1)), counts: _*)
+        .head()
+      row.getLong(0) -> kept.indices.map(i => row.getLong(i + 1))
+    }
   }
 
   def restore(frame: DataFrame, full: StructType): DataFrame =
@@ -47,13 +73,38 @@ private[spark] final case class RetainedProjection(
 /** A lower bound on the clock that every use of an input applies to it directly. It only tightens as local time
   * advances: a row it rejects at `micros` it rejects at every later local time. A daylight-saving change can step
   * local time back, so the rows retained from `micros` on cover only evaluations at least `SettleMicros` later. A
-  * capture sets `micros`; until then the floor only describes the bound.
+  * capture sets `micros`; until then the floor only describes the bound. `raised` marks a floor a refresh raised
+  * above the one its capture froze, which dropped the retained rows below it. `counted` is the latest count that
+  * kept this floor where it is.
   */
-private[spark] final case class RetainedFloor(condition: Expression, micros: Option[Long]) {
+private[spark] final case class RetainedFloor(
+    condition: Expression,
+    micros: Option[Long],
+    raised: Boolean = false,
+    counted: Option[RetainedFloor.Count] = None
+) {
   def sql: String                             = condition.sql
   def at(instant: Long): RetainedFloor        = copy(micros = Some(instant))
   def covers(clock: Long): Boolean            = micros.forall(_ + RetainedFloor.SettleMicros <= clock)
   def bound(zone: String): Option[Expression] = micros.map(EvaluationClock.bind(condition, zone, _))
+
+  /** The floor a refresh evaluating at `clock`, after its view last evaluated at `previous`, may raise this one to,
+    * as [[RetainedFloor.next]] places it. None when the floor would rise less than `StepMicros` or the bound would
+    * give a row the same threshold.
+    */
+  def raise(clock: Long, previous: Long, wall: Long, zone: String): Option[RetainedFloor] =
+    for {
+      current <- micros
+      next    <- RetainedFloor.next(clock, previous, wall)
+      higher = RetainedFloor(condition, Some(next), raised = true)
+      if next >= current + RetainedFloor.StepMicros
+      if higher.bound(zone).map(RetainedFloor.folded) != bound(zone).map(RetainedFloor.folded)
+    } yield higher
+
+  /** Whether a count of the rows raising this floor to `higher` drops can find a quarter of those held: not before
+    * `higher` reaches the floor the latest count expected that of.
+    */
+  def due(higher: RetainedFloor): Boolean = counted.forall(c => higher.micros.exists(_ >= c.due))
 }
 
 private[spark] object RetainedFloor {
@@ -65,6 +116,96 @@ private[spark] object RetainedFloor {
     * margin, a refresh clock up to a day behind its capture's clock still relies on it.
     */
   val SettleMicros: Long = TimeUnit.HOURS.toMicros(24)
+
+  /** The least a refresh raises a floor by, so a bound on a timestamp rewrites the rows above it at most twice a day. */
+  val StepMicros: Long = TimeUnit.HOURS.toMicros(12)
+
+  /** Whether a raised floor that drops `dropped` of the `held` rows an input retains is worth rewriting the rest: it
+    * drops at least a quarter of them. Each rewrite so writes at most three rows per row it drops, and an input holds
+    * at most a third more rows than the floor it could rise to keeps.
+    */
+  def worthRaising(held: Long, dropped: Long): Boolean = dropped > 0L && dropped * 4L >= held
+
+  // Rungs above a candidate floor, each about a fifth higher than the last, up to about five years above it.
+  private val Rungs = 48
+
+  /** `candidate`, then the floors a count also tries above it, rising from `StepMicros` above it. */
+  def ladder(candidate: RetainedFloor): Seq[RetainedFloor] =
+    candidate +: (0 until Rungs).map { i =>
+      candidate.copy(micros = candidate.micros.map(_ + (StepMicros * math.pow(2.0, i / 4.0)).toLong))
+    }
+
+  /** A refresh's count of the `held` rows an input retains, too few of which (`dropped`) a floor raised to `micros`
+    * drops. `due` is the floor at which the next count can expect to drop a quarter of the rows held then.
+    */
+  final case class Count(micros: Long, held: Long, dropped: Long, due: Long)
+
+  object Count {
+
+    /** The count of `held` rows that each floor of a [[ladder]], at `floors`, drops `dropped` of. After a `previous`
+      * count of the same floor, the input holds rows appended since as the floor moves. The next count is due at the
+      * floor below the lowest that drops a quarter of the rows held then, so the ladder's spacing never delays it past
+      * that floor; without one, at the highest.
+      */
+    def of(floors: Seq[Long], held: Long, dropped: Seq[Long], previous: Option[Count]): Count = {
+      val candidate = floors.head
+      val growth = previous
+        .filter(p => candidate > p.micros && held >= p.held)
+        .fold(0.0)(p => (held - p.held).toDouble / (candidate - p.micros))
+      val quarter = floors.zip(dropped).indexWhere { case (at, rows) =>
+        at > candidate && 4.0 * rows >= held + growth * (at - candidate)
+      }
+      Count(candidate, held, dropped.head, if (quarter < 0) floors.last else floors(quarter - 1))
+    }
+  }
+
+  /** Why a refresh refused a clock too far behind the floor its input's rows were dropped below. */
+  val ClockRegression = "RETAINED_FLOOR_CLOCK_REGRESSION"
+
+  /** The highest floor a refresh evaluating at `clock` can drop an input's rows below, after its view last evaluated
+    * at `previous`: `MarginMicros` before the earlier of `clock` and `wall`, the actual time, and `SettleMicros`
+    * before `previous`. Every evaluation that refresh makes, at `clock` or `previous`, and every later one at or after
+    * `clock` still finds its rows, while a clock set ahead of the actual time never drops a row. None when the clock
+    * went back: only a clock that keeps moving forward may drop rows.
+    */
+  def next(clock: Long, previous: Long, wall: Long): Option[Long] =
+    if (clock < previous) None else Some(math.min(math.min(clock, wall) - MarginMicros, previous - SettleMicros))
+
+  /** A refresh evaluating at a clock too far behind the floor below which its input keeps no rows, so it could select
+    * rows that are gone. `detail` says why they cannot be read again.
+    */
+  final class Regression(
+      view: String,
+      input: String,
+      val clock: Long,
+      val floor: Long,
+      detail: String = "",
+      cause: Throwable = null
+  ) extends IllegalStateException(
+        s"$ClockRegression: The refresh clock ${DateTimeUtils.microsToInstant(clock)} of materialized view '$view' " +
+          s"is too far behind the floor ${DateTimeUtils.microsToInstant(floor)} below which its input $input keeps " +
+          s"no rows$detail, so this refresh could select rows that are gone. Correct the driver clock, or DROP and " +
+          "CREATE the view again. No source cursor or target rows were advanced.",
+        cause
+      )
+
+  /** Refuses a refresh of `view` evaluating at `clock` unless the rows of `input` kept above `floor` cover it. */
+  def requireCovers(view: String, input: String, floor: Long, clock: Long): Unit =
+    if (clock < floor + SettleMicros) throw new Regression(view, input, clock, floor)
+
+  // The bound with each constant subexpression evaluated, so two clocks compare by the threshold they give a row.
+  private def folded(bound: Expression): String =
+    scala.util
+      .Try {
+        bound
+          .transformUp { case replaced: RuntimeReplaceable => replaced.replacement }
+          .transformDown {
+            case constant if constant.foldable && !constant.isInstanceOf[Literal] =>
+              Literal(constant.eval(), constant.dataType)
+          }
+          .sql
+      }
+      .getOrElse(bound.sql)
 }
 
 private[spark] object RetainedProjection extends PredicateHelper {

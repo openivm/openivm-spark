@@ -83,6 +83,69 @@ class OpenIvmRocksDBRegistrySpec extends AnyFunSpec with BeforeAndAfterEach with
     snapshot.has("column_families") shouldBe false
   }
 
+  /** Captures the store at `path`, under the state root `root`, as a publication does: where, and how. */
+  private def captureClosed(
+      spark: SparkSession,
+      root: java.nio.file.Path,
+      path: String
+  ): (java.nio.file.Path, String) = {
+    val destination = newDir("closed-capture").getCanonicalFile.toPath.resolve("rocksdb")
+    var outcome     = ""
+    OpenIvmStateBarrier.withCaptureRootForTesting(root) {
+      OpenIvmStateBarrier.withRootForTesting(root) {
+        outcome = OpenIvmStateBarrier
+          .captureDatabases(spark, Vector(path -> destination), reuse = false, copyClosed = true)
+          .head
+          .outcome
+      }
+    }
+    destination -> outcome
+  }
+
+  /** The files a publication carries from a captured store, with their digests. */
+  private def published(capture: java.nio.file.Path): Map[String, String] = {
+    val files = Files.walk(capture)
+    try
+      files
+        .iterator()
+        .asScala
+        .filter(file => Files.isRegularFile(file))
+        .filterNot(file => OpenIvmStateSync.isTransientRocksDbFile(file.getFileName.toString))
+        .map { file =>
+          capture.relativize(file).iterator().asScala.mkString("/") -> OpenIvmSnapshotArchive.sha256(file.toFile)
+        }
+        .toMap
+    finally files.close()
+  }
+
+  /** Each file of the store at `path`, with its size and modification time. */
+  private def storeFiles(path: String): Map[String, (Long, Long)] =
+    new File(path)
+      .listFiles()
+      .filter(_.isFile)
+      .map(file => file.getName -> (file.length() -> file.lastModified()))
+      .toMap
+
+  /** Commits `key` to the store at `path`, under the state root `root`. Once a publication there is `verified`, the
+    * commit carries its native head.
+    */
+  private def putRow(
+      spark: SparkSession,
+      root: java.nio.file.Path,
+      path: String,
+      key: String,
+      verified: Boolean = true
+  ): Unit =
+    OpenIvmStateBarrier.withRootForTesting(root) {
+      if (verified) OpenIvmStateBarrier.verifiedPublication(null, Some("published"))
+      OpenIvmRocksDBRegistry.withTransient(spark, path, Seq("meta")) { db =>
+        db.withBatch(batch => OpenIvmRocksDBBatchOps.put(db, batch, "meta", RocksDBCodec.utf8(key), Array[Byte](1)))
+      }
+    }
+
+  private def hasRow(spark: SparkSession, path: String, key: String): Boolean =
+    OpenIvmRocksDBRegistry.withTransient(spark, path, Seq("meta"))(_.get("meta", RocksDBCodec.utf8(key)).isDefined)
+
   override def afterEach(): Unit = {
     OpenIvmRocksDBRegistry.clearAfterSlotSelectionHookForTesting()
     OpenIvmRocksDBRegistry.closeAll()
@@ -591,6 +654,71 @@ class OpenIvmRocksDBRegistrySpec extends AnyFunSpec with BeforeAndAfterEach with
       }
     }
 
+    it("publishes a closed store's last capture again, without opening the store, while it is unchanged") {
+      val spark = newSpark("registry-closed-capture-replay")
+      val root  = newDir("closed-capture-replay").getCanonicalFile.toPath
+      val path  = root.resolve("rocksdb").toString
+      putRow(spark, root, path, "key")
+      val (opened, first) = captureClosed(spark, root, path)
+      val files           = storeFiles(path)
+      val (copied, again) = captureClosed(spark, root, path)
+      Seq(first, again) shouldBe Seq("fresh", "closed")
+      // An open would have written a new MANIFEST and write-ahead log into the store.
+      storeFiles(path) shouldBe files
+      published(copied) shouldBe published(opened)
+      hasRow(spark, copied.toString, "key") shouldBe true
+    }
+
+    it("replays an empty closed retained family as V3 without claiming an open sequence") {
+      val spark = newSpark("registry-closed-empty-retained")
+      val root  = newDir("closed-empty-retained").getCanonicalFile.toPath
+      val path  = root.resolve("rocksdb").toString
+      val db    = new OpenIvmRocksDB(path, OpenIvmRocksDBConf.default, Seq(OpenIvmRocksDB.RetainedBlocks))
+      try db.get(OpenIvmRocksDB.RetainedBlocks, Array[Byte](1)) shouldBe None
+      finally db.close()
+      captureClosed(spark, root, path)._2 shouldBe "fresh"
+      val destination = newDir("empty-replay").toPath.resolve("rocksdb")
+      OpenIvmStateBarrier.withCaptureRootForTesting(root) {
+        OpenIvmStateBarrier.withRootForTesting(root) {
+          val replay = OpenIvmStateBarrier
+            .captureDatabases(spark, Vector(path -> destination), reuse = false, copyClosed = true)
+            .head
+          replay.outcome shouldBe "closed"
+          replay.requiresV3 shouldBe true
+          replay.sequence shouldBe None
+        }
+      }
+    }
+
+    it("opens a closed store again to capture it once it changed since its last capture") {
+      val spark = newSpark("registry-closed-capture-changed")
+      val root  = newDir("closed-capture-changed").getCanonicalFile.toPath
+      val path  = root.resolve("rocksdb").toString
+      putRow(spark, root, path, "first")
+      captureClosed(spark, root, path)._2 shouldBe "fresh"
+      captureClosed(spark, root, path)._2 shouldBe "closed"
+      putRow(spark, root, path, "second")
+      val (capture, outcome) = captureClosed(spark, root, path)
+      outcome shouldBe "fresh"
+      hasRow(spark, capture.toString, "second") shouldBe true
+    }
+
+    it("publishes a closed store's capture again only once its newest commit has its native head") {
+      val spark = newSpark("registry-closed-capture-head")
+      val root  = newDir("closed-capture-head").getCanonicalFile.toPath
+      val path  = root.resolve("rocksdb").toString
+      // Before any publication is verified, a commit has no head and a capture cannot seal it.
+      putRow(spark, root, path, "key", verified = false)
+      captureClosed(spark, root, path)._2 shouldBe "fresh"
+      captureClosed(spark, root, path)._2 shouldBe "fresh"
+      // Once one is, the next capture seals the commit, and the one after publishes that capture again.
+      OpenIvmStateBarrier.withRootForTesting(root)(OpenIvmStateBarrier.verifiedPublication(null, Some("published")))
+      val (sealing, opened) = captureClosed(spark, root, path)
+      val (copied, again)   = captureClosed(spark, root, path)
+      Seq(opened, again) shouldBe Seq("fresh", "closed")
+      published(copied) shouldBe published(sealing)
+    }
+
     it("snapshot API bounds registry and direct inspection waits at the checkpoint root") {
       val spark   = newSpark("registry-snapshot-checkpoint-timeout")
       val root    = newDir("snapshot-checkpoint-timeout").getCanonicalFile.toPath
@@ -691,6 +819,26 @@ class OpenIvmRocksDBRegistrySpec extends AnyFunSpec with BeforeAndAfterEach with
       OpenIvmRocksDBRegistry.closeAll()
 
       an[IllegalStateException] should be thrownBy db.currentVersion
+    }
+
+    it("retires old manifests and compacts table files of a store opened for one operation at a time") {
+      val spark  = newSpark("registry-transient-maintenance")
+      val dbDir  = newDir("transient-maintenance-db")
+      val writes = 2 * OpenIvmRocksDBConf.default.compactionThresholdSstCount
+      (1 to writes).foreach { index =>
+        OpenIvmRocksDBRegistry.withTransient(spark, dbDir.getAbsolutePath, Seq("meta")) { db =>
+          db.withBatch(batch =>
+            OpenIvmRocksDBBatchOps.put(db, batch, "meta", RocksDBCodec.utf8(s"k$index"), Array[Byte](1))
+          )
+        }
+      }
+      val manifests = new File(dbDir, "openivm-manifests").list().filter(_.startsWith("MANIFEST-"))
+      manifests.length should be <= OpenIvmRocksDBConf.default.minVersionsToRetain + 1
+      // Each write leaves a table file in each of its two families; compaction runs once they pass the threshold.
+      dbDir.list().count(_.endsWith(".sst")) should be <= OpenIvmRocksDBConf.default.compactionThresholdSstCount + 2
+      OpenIvmRocksDBRegistry.withTransient(spark, dbDir.getAbsolutePath, Seq("meta")) { db =>
+        (1 to writes).forall(index => db.get("meta", RocksDBCodec.utf8(s"k$index")).isDefined) shouldBe true
+      }
     }
 
     it("waits for same-path reopen while allowing other paths to open") {

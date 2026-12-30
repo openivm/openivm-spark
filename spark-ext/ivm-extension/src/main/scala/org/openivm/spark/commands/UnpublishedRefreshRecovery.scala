@@ -90,6 +90,11 @@ private[commands] object UnpublishedRefreshRecovery extends Logging {
       .filter(writerAdopts(spark, label, _))
       .filter(_ => keyHolds(spark, label, meta, head))
       .flatMap { proven =>
+        // A stopped refresh that read a source past a whole-table replacement that gave it a new table ID publishes
+        // that ID with the cursors it moved past it (#503).
+        val adopted =
+          if (intercept) Map.empty[String, String]
+          else CdfCreateSnapshots.adoptReplaced(spark, meta.properties, cursors, proven.cursors)
         val published =
           if (intercept) adoptIntercept(spark, label, meta, binding, proven, publishIntercept)
           else {
@@ -101,9 +106,17 @@ private[commands] object UnpublishedRefreshRecovery extends Logging {
             val version = proven.state.lastVersion
             if (
               !MvCatalog
-                .advanceStoredWithCdfWatermarksAndConsumed(spark, meta.name, view, version, watermarks, proven.cursors)
+                .advanceStoredWithCdfWatermarksAndConsumed(
+                  spark,
+                  meta.name,
+                  view,
+                  version,
+                  watermarks,
+                  proven.cursors,
+                  adopted
+                )
             ) {
-              MvCatalog.advanceStoredWithCdfWatermarks(spark, meta.name, version, watermarks)
+              MvCatalog.advanceStoredWithCdfWatermarks(spark, meta.name, version, watermarks, adopted)
               CdfWatermarkCatalog.putAll(spark, view, proven.cursors)
             }
             true
@@ -113,7 +126,8 @@ private[commands] object UnpublishedRefreshRecovery extends Logging {
             s"[openivm-mv] refresh view='$label' outcome='unpublished_refresh_adopted' " +
               s"recorded_version=${meta.lastVersion} adopted_version=${proven.state.lastVersion}"
           )
-        if (published) Some(proven.state -> proven.cursors) else None
+        if (published) Some(proven.state.copy(properties = proven.state.properties ++ adopted) -> proven.cursors)
+        else None
       }
   }
 
