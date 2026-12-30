@@ -234,6 +234,8 @@ private[spark] object MaterializedViewReplacement extends Logging {
     }
   }
 
+  final case class Restatement(meta: MvMetadata, consumedCut: Boolean)
+
   /** Declares the unique key that a CREATE IF NOT EXISTS states on the view it names, or removes the view's key when
     * the statement states none, when the view exists with the same definition, under the locks of a same-definition
     * CREATE OR REPLACE: a new key must hold on the view's rows, and the view is not rebuilt (see
@@ -249,7 +251,8 @@ private[spark] object MaterializedViewReplacement extends Logging {
   def declare(
       spark: SparkSession,
       cmd: CreateMaterializedViewCommand,
-      approval: Option[String]
+      approval: Option[String],
+      observed: Option[MvMetadata] = None
   ): Option[Restatement] = {
     // An older engine stored a key without checking it, so restating that key checks it too.
     def stated(meta: MvMetadata): Boolean = {
@@ -257,9 +260,9 @@ private[spark] object MaterializedViewReplacement extends Logging {
       key != meta.properties.get(MvColumnContract.UniqueKeyProperty) ||
       key.nonEmpty && !meta.properties.contains(MvColumnContract.VerifiedUniqueKey)
     }
-    Try(MvCatalog.lookupReadOnly(spark, cmd.name)).toOption.flatten.flatMap { meta =>
+    observed.orElse(Try(MvCatalog.lookupReadOnly(spark, cmd.name)).toOption.flatten).flatMap { meta =>
       lazy val settingsMatch =
-        meta.properties.get(RestatementSettingsKey).exists(FullSourceSnapshot.settingsCandidates(spark).contains)
+        meta.properties.get(RestatementSettingsKey).exists(FullSourceSnapshot.restatementSettingsMatch(spark, _))
       val guarded = cmd.properties.get(MaterializedViewLifecycle.QueryHashKey).exists(_.nonEmpty) &&
         !FeatureGate.stateSyncAsyncEnabled(spark) && ChangeFeedMode.fromSession(spark) == ChangeFeedMode.Cdf &&
         approval.isEmpty && !DeltaInputPlan.required(spark)
@@ -273,6 +276,7 @@ private[spark] object MaterializedViewReplacement extends Logging {
         ).getOrElse(false)
       )
         Some(Restatement(meta, consumedCut = true))
+      else if (observed.nonEmpty) declare(spark, cmd, approval)
       else {
         lazy val unchanged = cmd.refreshPolicy == meta.refreshPolicy && cmd.sourceOptions.isEmpty &&
           !meta.properties.contains(DeltaSourcePolicy.Property) && settingsMatch &&
@@ -353,6 +357,11 @@ private[spark] object MaterializedViewReplacement extends Logging {
     }
   }
 
+  /** For an ordinary CDF view exactly at its consumed cut, there is no pending change history to reconcile.
+    * Resolve the actual SQL (including session-local names and functions), but use its resolved input logs
+    * rather than scanning the MV catalog or resolving each source again. Managed inputs retain their own
+    * generation and replacement checks on the ordinary path.
+    */
   private def atConsumedCut(spark: SparkSession, cmd: CreateMaterializedViewCommand, meta: MvMetadata): Boolean = {
     val recorded = meta.properties.get(CdfCreateSnapshots.Property).toSeq.flatMap(CdfCreateSnapshots.decode)
     if (

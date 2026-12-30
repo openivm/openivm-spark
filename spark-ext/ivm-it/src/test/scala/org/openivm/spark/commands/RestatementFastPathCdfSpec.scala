@@ -111,7 +111,7 @@ class RestatementFastPathCdfSpec extends IvmParitySpecBase("restatement-fast-pat
     refreshMv("rfp_quiet")
     val (_, createdLogs)   = DeltaLogListings.counted(declare())
     val (_, refreshedLogs) = DeltaLogListings.counted(refreshMv("rfp_quiet"))
-    createdLogs("rfp_quiet") should be <= 7
+    createdLogs("rfp_quiet") should be <= 4
     refreshedLogs("rfp_quiet") should be <= 11
     sql("INSERT INTO rfp_quiet_src VALUES (2)")
     refreshMv("rfp_quiet")
