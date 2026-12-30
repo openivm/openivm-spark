@@ -142,8 +142,10 @@ private[commands] object HiddenMvTarget {
     }
     require(owns(spark, name, meta), "Hidden materialized view ownership changed")
     val cursors = CdfWatermarkCatalog.getAll(spark, MvCommandHelper.metaName(name), meta.sourceTables)
+    // CREATE publishes the authoritative vector in metadata; secondary CDF cursors can remain lazy or lag behind.
     require(
-      meta.sourceTables.toSet == cut.versions.keySet && cursors == cut.versions &&
+      meta.sourceTables.toSet == cut.versions.keySet &&
+        cursors.forall { case (source, version) => version >= 0L && cut.versions.get(source).exists(_ >= version) } &&
         meta.changeWatermarks == cut.versions.map { case (source, version) =>
           source -> ChangeWatermark.DeltaVersion(version)
         },
