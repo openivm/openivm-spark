@@ -664,11 +664,12 @@ private[commands] object MaintainedReads extends Logging {
               case Nil    => Some(s"a ${j.joinType.sql} JOIN reads it before any aggregate does")
               case others => Some(s"it is joined with ${others.mkString(", ")} before any aggregate reads it")
             }
-          case _: Union    => Some("a UNION combines it with other reads before any aggregate reads it")
-          case _: Expand   => Some("GROUPING SETS, ROLLUP or CUBE reads it before the aggregate does")
-          case _: Generate => Some("a generator such as explode() reads it before any aggregate does")
-          case _: Window   => Some("a window function reads it before any aggregate does")
-          case other       => Some(s"${other.nodeName} reads it before any aggregate does")
+          case _: Union  => Some("a UNION combines it with other reads before any aggregate reads it")
+          case _: Expand => Some("GROUPING SETS, ROLLUP or CUBE reads it before the aggregate does")
+          case g: Generate =>
+            Some(s"the generator ${shown(g.generator)} cannot be replayed independently on each changed row")
+          case _: Window => Some("a window function reads it before any aggregate does")
+          case other     => Some(s"${other.nodeName} reads it before any aggregate does")
         }
     }
 

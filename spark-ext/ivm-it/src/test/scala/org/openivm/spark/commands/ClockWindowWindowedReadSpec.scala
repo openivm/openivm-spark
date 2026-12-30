@@ -104,12 +104,20 @@ class ClockWindowWindowedReadSpec extends IvmParitySpecBase("clock-window-window
       |SELECT day,SUM(COALESCE(net,0)) OVER (ORDER BY day ROWS UNBOUNDED PRECEDING) AS running
       |FROM calendar LEFT JOIN deltas ON day=d""".stripMargin
     def at[A](day: Int)(f: => A): A = EvaluationClock.withFixedClock(Instant.parse(f"2026-03-$day%02dT00:00:00Z"))(f)
-    val hash = "79bd79bd79bd79bd79bd79bd79bd79bd"
-    at(10)(sql(s"CREATE MATERIALIZED VIEW $view TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}'='$hash') REFRESH POLICY INCREMENTAL STRICT AS $body").collect())
+    val hash                        = "79bd79bd79bd79bd79bd79bd79bd79bd"
+    at(10)(
+      sql(
+        s"CREATE MATERIALIZED VIEW $view TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}'='$hash') REFRESH POLICY INCREMENTAL STRICT AS $body"
+      ).collect()
+    )
     def advance(day: Int): String = at(day) {
       val receipt = sql(s"REFRESH MATERIALIZED VIEW $view EXPECT QUERY HASH '$hash' IF EXISTS").head()
-      val reads = new ObjectMapper().readTree(RefreshEvidence.evidence(spark, view, receipt.getString(4))).path("maintained_reads")
-      withClue(s"maintained_reads=$reads: ") { reads.size() shouldBe 1; reads.get(0).path("shape").asText() shouldBe "windowed" }
+      val reads = new ObjectMapper()
+        .readTree(RefreshEvidence.evidence(spark, view, receipt.getString(4)))
+        .path("maintained_reads")
+      withClue(s"maintained_reads=$reads: ") {
+        reads.size() shouldBe 1; reads.get(0).path("shape").asText() shouldBe "windowed"
+      }
       reads.get(0).path("outcome").asText()
     }
     advance(11) shouldBe "rebuilt"
