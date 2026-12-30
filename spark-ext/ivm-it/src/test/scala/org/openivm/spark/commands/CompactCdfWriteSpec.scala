@@ -23,7 +23,7 @@ class CompactCdfWriteSpec extends IvmParitySpecBase("compact-cdf-write") with Cd
     val union = session.sql(q)
     def budget(): Int = {
       var cap    = 0
-      val output = CompactCdfWrite.forTaggedUnion(union, meta)(n => cap = n)
+      val output = CompactCdfWrite.forTaggedUnion(union, meta, _ => ())(n => cap = n)
       if (cap > 0) output.collect().toSeq should contain theSameElementsAs union.collect().toSeq
       cap
     }
@@ -35,6 +35,12 @@ class CompactCdfWriteSpec extends IvmParitySpecBase("compact-cdf-write") with Cd
     budget() shouldBe (if (measured) 4 else 0)
     session.conf.set(files, "100")
     budget() shouldBe 0
+    var small = 0
+    val stayed = CompactCdfWrite.forTaggedUnion(union, meta, n => small = n)(_ => fail("unexpected new writer limit"))
+    (stayed eq union) shouldBe true
+    (small > 0) shouldBe measured
+    session.conf.set("spark.sql.files.maxPartitionBytes", "1")
+    CompactCdfWrite.forTaggedUnion(union, meta, _ => fail("oversized input"))(_ => fail("unexpected limit"))
     session.conf.get("spark.sql.shuffle.partitions") shouldBe "8"
   }
 

@@ -725,17 +725,22 @@ private[commands] object CompactCdfWrite extends PredicateHelper {
   // A row-local UNION can pass every input file through to a separate
   // writer. For a small, unpartitioned replacement, keep the output below
   // Delta's compaction threshold instead of writing and clustering twice.
-  def forTaggedUnion(rows: DataFrame, meta: MvMetadata)(observe: Int => Unit): DataFrame = try {
+  def forTaggedUnion(rows: DataFrame, meta: MvMetadata, alreadySized: Int => Unit)(observe: Int => Unit): DataFrame = try {
     val spark = rows.sparkSession
     val conf  = spark.sessionState.conf
     if (rows.isStreaming || conf.numShufflePartitions <= 1) return rows
     val scans = rows.queryExecution.analyzed.collectLeaves().map(leaf => scanSize(leaf).getOrElse(return rows))
     val files = scans.map(_._2).sum
     if (
-      files <= 1 || files > Int.MaxValue || scans.exists(_._1 < 0L) ||
+      files <= 0 || files > Int.MaxValue || scans.exists(_._1 < 0L) ||
       scans.map(s => BigInt(s._1)).sum > conf.filesMaxPartitionBytes
     ) return rows
-    belowCompactionThreshold(rows, meta, files.toInt, checkTargetSize = false)(observe)
+    // Each arm is a row-local projection or filter. When even one writer per input file
+    // stays below the compaction threshold, keep that plan without a sizing shuffle.
+    if (files < conf.getConf(DeltaSQLConf.DELTA_AUTO_COMPACT_MIN_NUM_FILES)) {
+      alreadySized(files.toInt)
+      rows
+    } else belowCompactionThreshold(rows, meta, files.toInt, checkTargetSize = false)(observe)
   } catch { case NonFatal(_) => rows }
 
   // A covered grid expands *after* the shuffle. Keep all reducers and cap

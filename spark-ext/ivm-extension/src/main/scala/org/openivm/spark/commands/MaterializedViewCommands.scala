@@ -13339,7 +13339,11 @@ case class RefreshMaterializedViewCommand(
                 if (clockedProgram.exists(p => ClockedUnionPartition.coversTarget(p.plan, spark, current, filter))) {
                   profile.appendStep("clocked_tag_all_matched", "", 0L)
                   var tagged = false
-                  val rows = CompactCdfWrite.forTaggedUnion(slice.selected(filter).where(filter), current) { writers =>
+                  def alreadySized(files: Int): Unit = {
+                    tagged = true
+                    profile.appendStep("slice_input_files", s"files=$files", 0L)
+                  }
+                  val rows = CompactCdfWrite.forTaggedUnion(slice.selected(filter).where(filter), current, alreadySized) { writers =>
                     tagged = true
                     profile.appendStep("slice_compact_writers", s"writers=$writers", 0L)
                   }
