@@ -3,6 +3,8 @@ package org.openivm.spark.parity
 import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.TableIdentifier
+import org.openivm.spark.commands.FabricLakehouseCatalog
+import org.openivm.spark.common.LakehouseRoots
 import org.openivm.spark.parity.base.{CdfMode, InterceptMode, IvmParityMode, IvmParitySpecBase}
 
 import java.security.MessageDigest
@@ -88,6 +90,46 @@ abstract class ExplainStandInScenarios extends IvmParitySpecBase("explain-stand-
     down should include("default.eis_up")
     (catalog, warehouse) shouldBe before
     intercept[AnalysisException](spark.sql("SELECT * FROM eis_up").collect())
+  }
+
+  // A lakehouse session reports its current schema by an internal name, while a dbt model spells lakehouse and schema.
+  it("reads a stand-in registered in a lakehouse schema by any spelling of that schema") {
+    val schema   = s"eis_lake_${spark.conf.get("spark.openivm.changeFeed.mode", "x").toLowerCase}"
+    val internal = FabricLakehouseCatalog.schema(spark, schema)
+    sql(s"CREATE TABLE $schema.eis_lh_base (k INT, v INT) USING DELTA")
+    val current = spark.catalog.currentDatabase
+    try
+      Seq(internal, schema).zipWithIndex.foreach { case (database, i) =>
+        spark.catalog.setCurrentDatabase(database)
+        withStandIns(enabled = true) {
+          explain(
+            s"EXPLAIN CREATE MATERIALIZED VIEW eis_lh_up$i AS SELECT k, SUM(v) AS s FROM $schema.eis_lh_base GROUP BY k"
+          )
+          Seq(s"eis_lh_up$i", s"$schema.eis_lh_up$i").foreach { up =>
+            withClue(s"$up in $database: ") {
+              explain(s"EXPLAIN CREATE MATERIALIZED VIEW eis_lh_down$i AS SELECT k, s FROM $up").mkString should
+                include(s"eis_lh_up$i")
+            }
+          }
+          intercept[AnalysisException](
+            explain(s"EXPLAIN CREATE MATERIALIZED VIEW eis_lh_other$i AS SELECT k FROM elsewhere.eis_lh_up$i")
+          ).getMessage should include("TABLE_OR_VIEW_NOT_FOUND")
+        }
+      }
+    finally spark.catalog.setCurrentDatabase(current)
+
+    // Spark's own session catalog refuses a lakehouse before the schema, so these names are only compared.
+    def same(a: Seq[String], b: Seq[String]) = {
+      val both = Seq(LakehouseRoots.sameLakehouseSchema(spark, a, b), LakehouseRoots.sameLakehouseSchema(spark, b, a))
+      both.distinct should have size 1
+      both.head
+    }
+    val written = Seq("lakehouse", schema)
+    Seq(Seq("spark_catalog", internal), Seq("spark_catalog", schema), Seq("spark_catalog", s"lakehouse.$schema"))
+      .map(same(written, _)) shouldBe Seq(true, true, true)
+    Seq(Seq("spark_catalog", internal), Seq("spark_catalog", s"lakehouse.$schema"))
+      .map(same(Seq("other", schema), _)) shouldBe Seq(false, false)
+    same(Seq("lakehouse", "elsewhere"), Seq("spark_catalog", internal)) shouldBe false
   }
 }
 
