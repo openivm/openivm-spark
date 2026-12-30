@@ -12021,7 +12021,10 @@ case class RefreshMaterializedViewCommand(
       // A view that adopted a source's new table ID publishes it with the cut, before the cursors move past the
       // replacement (#503).
       def publishSkippedCut(properties: Map[String, String]): Unit =
-        if ((recordCommittedCut || adoptedIdentity.nonEmpty) && consumedCut.nonEmpty)
+        if (
+          (recordCommittedCut || adoptedIdentity.nonEmpty ||
+            HiddenMvTarget.active(name).exists(_.inputCut.nonEmpty)) && consumedCut.nonEmpty
+        )
           MvCatalog.updateProperties(spark, meta.name, properties ++ consumedCut)
 
       if (noWriteOutcome.nonEmpty) {
