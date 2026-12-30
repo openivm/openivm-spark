@@ -2405,6 +2405,7 @@ object StreamingTableMetadata {
       edge.put("parentDeltaTableId", source.parentDeltaTableId)
       edge.put("parentTableId", source.parentTableId)
       edge.put("formatVersion", source.formatVersion)
+      source.ownerHome.foreach(edge.put("ownerHome", _))
     }
     edges
   }
@@ -2421,7 +2422,8 @@ object StreamingTableMetadata {
         parentPath = requiredText(edge, "parentPath", targetName),
         parentDeltaTableId = requiredText(edge, "parentDeltaTableId", targetName),
         parentTableId = requiredText(edge, "parentTableId", targetName),
-        formatVersion = requiredInt(edge, "formatVersion", targetName)
+        formatVersion = requiredInt(edge, "formatVersion", targetName),
+        ownerHome = Option(edge.get("ownerHome")).map(_ => requiredText(edge, "ownerHome", targetName))
       )
     }
     if (sources.map(_.parentIdentity).distinct.size != sources.size)
