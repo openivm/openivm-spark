@@ -6893,7 +6893,37 @@ case class CreateMaterializedViewCommand(
     // forensics — trades_history failed 24× over 87 minutes because the
     // location had non-Delta Parquet from a prior partial write).
     profile.timeStep("create_cleanup_stale_location") {
-      if (!skipCreate && stagedLoad.isEmpty) cleanupStaleMvLocation(spark, dataLocation)
+      if (!skipCreate) stagedLoad match {
+        case None => cleanupStaleMvLocation(spark, dataLocation)
+        case Some(staged) =>
+          val conf      = spark.sessionState.newHadoopConf()
+          val dest      = new Path(dataLocation)
+          val fs        = dest.getFileSystem(conf)
+          val log       = new Path(dest, "_delta_log")
+          def unclaimed = !fs.exists(log) && registeredCatalogEntry(spark, dataIdent).isEmpty
+          if (fs.exists(dest) && fs.getFileStatus(dest).isDirectory && unclaimed) {
+            // A logless folder is not proof that this CREATE owns its files. Retain the old entries outside
+            // Tables and remove only an empty directory; never recursively delete a racing writer's log.
+            val entries = fs.listStatus(dest)
+            if (!entries.exists(_.getPath.getName == "_delta_log")) {
+              if (entries.nonEmpty) {
+                val retained = new Path(staged.getParent.getParent, s"_ivm-create-residue/$createWriteToken")
+                val context  = org.apache.hadoop.fs.FileContext.getFileContext(fs.getUri, conf)
+                require(fs.mkdirs(retained), s"Could not retain unregistered files from $dest at $retained")
+                logWarning(s"[openivm] Retaining unregistered files from $dest at $retained before CREATE")
+                entries.foreach { entry =>
+                  require(unclaimed, s"Managed CREATE location was claimed: $dest")
+                  context.rename(
+                    fs.makeQualified(entry.getPath),
+                    fs.makeQualified(new Path(retained, entry.getPath.getName)),
+                    org.apache.hadoop.fs.Options.Rename.NONE
+                  )
+                }
+              }
+              require(unclaimed && fs.delete(dest, false), s"Could not release unregistered CREATE directory $dest")
+            }
+          }
+      }
     }
     val preexistingDeltaPath = profile.timeStep("create_probe_existing_delta_path") {
       DeltaTable.isDeltaTable(spark, dataLocation)

@@ -80,6 +80,27 @@ class ManagedCreateDiscoverySpec extends IvmParitySpecBase("managed-create-disco
     }
   }
 
+  Seq(false, true).foreach { parquet =>
+    it(s"creates over an unregistered logless directory (contains Parquet: $parquet)") {
+      val view     = s"mcd_stale_$parquet"
+      val src      = s"mcd_input_$parquet"
+      val location = new Path(s"$warehouseDir/Tables/$view")
+      val fs       = location.getFileSystem(spark.sessionState.newHadoopConf())
+      if (parquet) sql("SELECT 99 AS k").write.parquet(location.toString)
+      else fs.mkdirs(location) shouldBe true
+      sql(s"CREATE TABLE $src (k INT) USING DELTA")
+      sql(s"INSERT INTO $src VALUES (1), (1), (2)")
+      val body = s"SELECT k FROM $src"
+      sql(s"CREATE MATERIALIZED VIEW $view REFRESH POLICY INCREMENTAL STRICT AS $body").collect()
+      assertMvCorrect(view, body)
+      if (parquet) {
+        val saved    = new Path(s"$warehouseDir/Files/_ivm-create-residue")
+        val retained = fs.listStatus(saved).map(_.getPath.toString)
+        spark.read.parquet(retained: _*).collect().toList shouldBe List(org.apache.spark.sql.Row(99))
+      }
+    }
+  }
+
   it("publishes when Fabric discovers the complete public generation before named registration") {
     val view = "mcd_published"
     val src  = "mcd_published_src"
