@@ -43,6 +43,14 @@ DROP with the same warehouse and checkpoint archive. OpenIVM reconciles
 already removed children only when their archived generations match the
 restored edges. Asynchronous backups can still lag committed streaming batches.
 
+A CDF-mode materialized view can read a managed view in another lakehouse's
+default state home. The consumer binds the analyzed Delta path and table ID
+to exactly one registration in the owner's committed state snapshot. It
+keeps its own state home and records the owner's home with the dependency.
+If the owner has not published the version being read, or the location has
+ambiguous registrations, CREATE or REFRESH refuses the read. Retry after the
+owner publishes its state. An owner marker alone does not establish a binding.
+
 Packing stores RocksDB table and blob files (`.sst`, `.blob`) with level-zero
 DEFLATE: RocksDB has already compressed their blocks, and compressing them
 again costs far more time than uploading the few bytes it saves. For other

@@ -2389,7 +2389,13 @@ object OpenIvmStateSync {
           }
           stores.toVector.sorted.flatMap { store =>
             OpenIvmRocksDB.sealRestoredStore(staged, store, Some(commit.root.getName))
-            RocksDbMvCatalogBackend.snapshotMetadata(spark, staged.resolve(store).toString)
+            OpenIvmRocksDB.readCommitted(staged.resolve(store).toString, RocksDbMvCatalogBackend.MetadataFamilies)(
+              RocksDbMvCatalogBackend.readMetadataFrom
+            ) match {
+              case OpenIvmRocksDB.CommittedRead.Read(meta) => meta
+              case _ =>
+                throw new java.io.IOException(s"Cannot read committed MV registration '$store' in ${commit.root}")
+            }
           }
         } finally deleteStagedTree(staged.toFile)
       }

@@ -19,7 +19,8 @@ final case class StreamingDependencySource(
     parentPath: String,
     parentDeltaTableId: String,
     parentTableId: String,
-    formatVersion: Int
+    formatVersion: Int,
+    ownerHome: Option[String] = None
 )
 
 final case class StreamingDependencyTarget(
@@ -263,6 +264,7 @@ object StreamingDependencyCatalog {
       node.put("parentDeltaTableId", source.parentDeltaTableId)
       node.put("parentTableId", source.parentTableId)
       node.put("formatVersion", source.formatVersion)
+      source.ownerHome.foreach(node.put("ownerHome", _))
     }
     Mapper.writeValueAsString(root)
   }
@@ -294,7 +296,8 @@ object StreamingDependencyCatalog {
             parentPath = text(node, "parentPath", identity),
             parentDeltaTableId = text(node, "parentDeltaTableId", identity),
             parentTableId = text(node, "parentTableId", identity),
-            formatVersion = integer(node, "formatVersion", identity)
+            formatVersion = integer(node, "formatVersion", identity),
+            ownerHome = Option(node.get("ownerHome")).map(_ => text(node, "ownerHome", identity))
           )
         }
       )

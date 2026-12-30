@@ -6,6 +6,7 @@ import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.delta.DeltaLog
 import org.openivm.spark.common.{
+  ChangeFeedMode,
   DeltaTableVersion,
   FeatureGate,
   LakehouseRoots,
@@ -16,6 +17,7 @@ import org.openivm.spark.common.{
   StreamingDependencySource,
   StreamingDependencyTarget
 }
+import org.openivm.spark.commands.MaterializedViewReplacement
 import org.openivm.spark.common.rocksdb.{OpenIvmStateBarrier, OpenIvmStateSync}
 import java.nio.charset.StandardCharsets
 
@@ -508,12 +510,15 @@ private[spark] object StreamingDependencyWitness extends Logging {
       deltaId: String,
       version: Long
   ): StreamingDependencySource = {
-    val home    = foreignHome(spark, path).getOrElse(StreamingTableErrors.invalid(s"No owning lakehouse for '$path'"))
+    val home =
+      LakehouseRoots.lakehouseOf(path).getOrElse(StreamingTableErrors.invalid(s"No owning lakehouse for '$path'"))
+    if (ChangeFeedMode.fromSession(spark) != ChangeFeedMode.Cdf)
+      StreamingTableErrors.invalid(s"Reading managed Delta source $path from another state home requires CDF mode")
     val catalog = OpenIvmStateSync.publishedMvCatalog(spark, s"$home/${LakehouseRoots.StateSyncFolder}")
     val matches = catalog.filter(meta => StreamingTableMetadata.normalizePath(spark, meta.location) == path)
     if (
       catalog.exists(meta =>
-        org.openivm.spark.commands.MaterializedViewReplacement
+        MaterializedViewReplacement
           .pendingPaths(meta)
           .exists(location => StreamingTableMetadata.normalizePath(spark, location) == path)
       )
@@ -523,16 +528,13 @@ private[spark] object StreamingDependencyWitness extends Logging {
       case Seq(meta)
           if meta.properties.get(MvMetadata.TargetDeltaTableIdKey).contains(deltaId) &&
             meta.lastVersion >= version =>
-        sourceForMaterialized(spark, meta, verify = true)
+        sourceForMaterialized(spark, meta, verify = true).copy(ownerHome = Some(home))
       case _ =>
         StreamingTableErrors.invalid(
           s"Cannot uniquely bind managed Delta source '$path' at version $version to a published generation in '$home'"
         )
     }
   }
-
-  def foreignSources(spark: SparkSession, sources: Seq[StreamingDependencySource]): Seq[StreamingDependencySource] =
-    sources.filter(s => s.parentIdentity.startsWith("materialized:") && foreignHome(spark, s.parentPath).nonEmpty)
 
   def verifyForeignCut(
       spark: SparkSession,

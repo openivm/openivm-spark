@@ -663,9 +663,9 @@ private[common] object RocksDbMvCatalogBackend extends MvCatalogBackend {
   private def readMetadata(db: OpenIvmRocksDB): Option[MvMetadata] =
     db.withSession(readMetadataFrom(db.reader))
 
-  private val MetadataFamilies = Set(MetaCf, PropertiesCf)
+  private[common] val MetadataFamilies = Set(MetaCf, PropertiesCf)
 
-  private def readMetadataFrom(reader: OpenIvmRocksDB.StateReader): Option[MvMetadata] = {
+  private[common] def readMetadataFrom(reader: OpenIvmRocksDB.StateReader): Option[MvMetadata] = {
     val keys = Seq(
       NameMetaKey,
       QuerySqlMetaKey,
@@ -720,9 +720,6 @@ private[common] object RocksDbMvCatalogBackend extends MvCatalogBackend {
     OpenIvmRocksDBRegistry
       .read(spark, path, MetadataFamilies, Some("mv-metadata"), patienceMs)(readMetadataFrom)
       .flatten
-
-  private[common] def snapshotMetadata(spark: SparkSession, path: String): Option[MvMetadata] =
-    OpenIvmRocksDBRegistry.read(spark, path, MetadataFamilies, cacheKey = None)(readMetadataFrom).flatten
 
   private def readMetadataAtPath(spark: SparkSession, path: String): Option[MvMetadata] = {
     def read(attemptsRemaining: Int): Option[MvMetadata] =
