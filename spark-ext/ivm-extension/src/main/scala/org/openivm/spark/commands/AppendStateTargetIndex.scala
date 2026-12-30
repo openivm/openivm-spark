@@ -29,7 +29,8 @@ import scala.collection.mutable
 private[commands] object AppendStateTargetIndex {
   val FileColumn                        = "openivm_stored_file"
   val PositionColumn                    = "openivm_stored_position"
-  private val SeedPageSize              = 512
+  private val SeedPageSize              = 8192
+  private val MaxSeedPageBytes          = 8L * 1024L * 1024L
   private val MaxKeys                   = 250000
   private val MaxIndexedTouchedFraction = 0.05d
   private val MaxRangeEntries           = 250000
@@ -57,13 +58,21 @@ private[commands] object AppendStateTargetIndex {
     if (result.distinct.size != result.size || result.exists(i => i < 0)) None else Some(result)
   }
 
-  private def keyBytes(row: InternalRow, schema: StructType, keyIndices: Seq[Int]): Array[Byte] = {
-    val keySchema = StructType(keyIndices.map(schema.fields))
-    val values    = new Array[Any](keyIndices.size)
-    keyIndices.zipWithIndex.foreach { case (source, target) =>
-      values(target) = row.get(source, schema(source).dataType)
+  private final class KeyEncoder(schema: StructType, keyIndices: Seq[Int]) {
+    private val keySchema  = StructType(keyIndices.map(schema.fields))
+    private val values     = new Array[Any](keyIndices.size)
+    private val row        = new GenericInternalRow(values)
+    private val projection = UnsafeProjection.create(keySchema)
+
+    def apply(source: InternalRow): Array[Byte] = {
+      var target = 0
+      while (target < keyIndices.size) {
+        val sourceIndex = keyIndices(target)
+        values(target) = source.get(sourceIndex, schema(sourceIndex).dataType)
+        target += 1
+      }
+      projection(row).getBytes
     }
-    UnsafeProjection.create(keySchema)(new GenericInternalRow(values)).getBytes
   }
 
   private def indexedRows(spark: SparkSession, rows: DataFrame, schema: StructType): DataFrame = {
@@ -172,6 +181,14 @@ private[commands] object AppendStateTargetIndex {
 
   private def orderedPair(
       key: Array[Byte],
+      row: InternalRow,
+      schema: StructType,
+      column: String
+  ): Option[(Array[Byte], Array[Byte])] =
+    orderedValue(row, schema, column).map(value => (orderedBytes(value) ++ key) -> key)
+
+  private def orderedPairFromEncoded(
+      key: Array[Byte],
       encoded: Array[Byte],
       schema: StructType,
       column: String
@@ -179,7 +196,7 @@ private[commands] object AppendStateTargetIndex {
     val entry = decode(key, encoded)
     val row   = new UnsafeRow(schema.length)
     row.pointTo(entry.row, entry.row.length)
-    orderedValue(row, schema, column).map(value => (orderedBytes(value) ++ key) -> key)
+    orderedPair(key, row, schema, column)
   }
 
   def belowTouchLimit(head: Snapshot, touchedKeys: Long): Boolean = {
@@ -192,18 +209,22 @@ private[commands] object AppendStateTargetIndex {
     targetRows.exists(target => target > 0L && touchedKeys.toDouble / target.toDouble < MaxIndexedTouchedFraction)
   }
 
-  private def encode(row: InternalRow, schema: StructType, file: String, position: Long): Array[Byte] = {
-    val bytes = UnsafeProjection.create(schema)(row).getBytes
-    val out   = new ByteArrayOutputStream(bytes.length + file.length + 16)
-    val data  = new DataOutputStream(out)
-    try {
-      data.writeLong(position)
-      data.writeUTF(file)
-      data.writeInt(bytes.length)
-      data.write(bytes)
-      data.flush()
-      out.toByteArray
-    } finally data.close()
+  private final class RowEncoder(schema: StructType) {
+    private val projection = UnsafeProjection.create(schema)
+
+    def apply(row: InternalRow, file: String, position: Long): Array[Byte] = {
+      val bytes = projection(row).getBytes
+      val out   = new ByteArrayOutputStream(bytes.length + file.length + 16)
+      val data  = new DataOutputStream(out)
+      try {
+        data.writeLong(position)
+        data.writeUTF(file)
+        data.writeInt(bytes.length)
+        data.write(bytes)
+        data.flush()
+        out.toByteArray
+      } finally data.close()
+    }
   }
 
   private def decode(key: Array[Byte], encoded: Array[Byte]): Entry = {
@@ -242,11 +263,15 @@ private[commands] object AppendStateTargetIndex {
     val fileCounts = mutable.Map.empty[String, Long] ++ files.flatMap { file =>
       file.numPhysicalRecords.map(count => new Path(location, file.path).toString -> count)
     }
-    val read      = indexedRows(spark, target, schema)
-    val fileIndex = schema.length
-    val posIndex  = schema.length + 1
-    val it        = read.queryExecution.toRdd.map(_.copy()).toLocalIterator
-    val page      = mutable.ArrayBuffer.empty[(Array[Byte], Array[Byte])]
+    val read        = indexedRows(spark, target, schema)
+    val fileIndex   = schema.length
+    val posIndex    = schema.length + 1
+    val keyEncoder  = new KeyEncoder(read.schema, keyIndices)
+    val rowEncoder  = new RowEncoder(schema)
+    val it          = read.queryExecution.toRdd.map(_.copy()).toLocalIterator
+    val page        = mutable.ArrayBuffer.empty[(Array[Byte], Array[Byte])]
+    val orderedPage = mutable.ArrayBuffer.empty[(Array[Byte], Array[Byte])]
+    var pageBytes   = 0L
     def flush(): Boolean = {
       if (page.isEmpty) true
       else {
@@ -255,25 +280,30 @@ private[commands] object AppendStateTargetIndex {
         val absent     = AppendStateTargetIndexStore.lookup(spark, view, values.map(_._1)).forall(_.isEmpty)
         if (!withinPage || !absent) false
         else {
-          val ordered = orderedColumn.toVector.flatMap(column =>
-            values.flatMap { case (key, value) =>
-              orderedPair(key, value, schema, column)
-            }
-          )
-          AppendStateTargetIndexStore.seedPage(spark, view, values, ordered)
+          AppendStateTargetIndexStore.seedPage(spark, view, values, orderedPage.toVector)
           page.clear()
+          orderedPage.clear()
+          pageBytes = 0L
           true
         }
       }
     }
     while (it.hasNext) {
-      val row  = it.next().copy()
-      val key  = keyBytes(row, read.schema, keyIndices)
-      val file = row.getUTF8String(fileIndex).toString
-      val pos  = row.getLong(posIndex)
-      page += key -> encode(row, schema, file, pos)
+      val row     = it.next().copy()
+      val key     = keyEncoder(row)
+      val file    = row.getUTF8String(fileIndex).toString
+      val pos     = row.getLong(posIndex)
+      val encoded = rowEncoder(row, file, pos)
+      page += key -> encoded
+      pageBytes += key.length.toLong + encoded.length.toLong
+      orderedColumn.foreach { column =>
+        orderedPair(key, row, schema, column).foreach { entry =>
+          orderedPage += entry
+          pageBytes += entry._1.length.toLong + entry._2.length.toLong
+        }
+      }
       fileCounts.update(file, math.max(fileCounts.getOrElse(file, 0L), pos + 1L))
-      if (page.size >= SeedPageSize && !flush()) {
+      if ((page.size >= SeedPageSize || pageBytes >= MaxSeedPageBytes) && !flush()) {
         AppendStateTargetIndexStore.clear(spark, view)
         return false
       }
@@ -346,10 +376,11 @@ private[commands] object AppendStateTargetIndex {
 
   def changedKeys(rows: DataFrame, keys: Seq[String]): Option[Vector[Array[Byte]]] =
     indices(rows.schema, keys).flatMap { keyIndices =>
-      val it   = rows.queryExecution.toRdd.map(_.copy()).toLocalIterator
-      val seen = mutable.LinkedHashMap.empty[Vector[Byte], Array[Byte]]
+      val encoder = new KeyEncoder(rows.schema, keyIndices)
+      val it      = rows.queryExecution.toRdd.map(_.copy()).toLocalIterator
+      val seen    = mutable.LinkedHashMap.empty[Vector[Byte], Array[Byte]]
       while (it.hasNext && seen.size <= MaxKeys) {
-        val key = keyBytes(it.next(), rows.schema, keyIndices)
+        val key = encoder(it.next())
         seen.getOrElseUpdate(key.toVector, key)
       }
       if (it.hasNext || seen.size > MaxKeys) None else Some(seen.values.toVector)
@@ -429,6 +460,7 @@ private[commands] object AppendStateTargetIndex {
         .exists(Arrays.equals(_, manifest(head, schema, keys, effective)))
     )
       return false
+    val orderedPutsBuilder = Vector.newBuilder[(Array[Byte], Array[Byte])]
     val puts =
       if (files.isEmpty) Vector.empty
       else {
@@ -436,14 +468,17 @@ private[commands] object AppendStateTargetIndex {
         val data       = LockedDeltaScan.subset(table, newHead, files).getOrElse(return false)
         val indexed    = indexedRows(spark, data, schema)
         val keyIndices = indices(schema, keys).getOrElse(return false)
+        val keyEncoder = new KeyEncoder(indexed.schema, keyIndices)
+        val rowEncoder = new RowEncoder(schema)
         val fileIndex  = schema.length
         val posIndex   = schema.length + 1
         val values     = Vector.newBuilder[(Array[Byte], Array[Byte])]
         val it         = indexed.queryExecution.toRdd.map(_.copy()).toLocalIterator
         while (it.hasNext) {
           val row = it.next()
-          val key = keyBytes(row, indexed.schema, keyIndices)
-          values += key -> encode(row, schema, row.getUTF8String(fileIndex).toString, row.getLong(posIndex))
+          val key = keyEncoder(row)
+          values += key -> rowEncoder(row, row.getUTF8String(fileIndex).toString, row.getLong(posIndex))
+          effective.foreach(column => orderedPair(key, row, schema, column).foreach(pair => orderedPutsBuilder += pair))
         }
         val result     = values.result()
         val changedSet = changed.iterator.map(_.toVector).toSet
@@ -451,6 +486,7 @@ private[commands] object AppendStateTargetIndex {
         result
       }
     if (files.nonEmpty && puts.isEmpty) return false
+    val orderedPuts  = orderedPutsBuilder.result()
     val paths        = newHead.allFiles.collect().map(f => new Path(location, f.path).toString).toSet
     val oldPaths     = head.allFiles.collect().map(f => new Path(location, f.path).toString).toSet
     val removedFiles = oldPaths.diff(paths).toVector
@@ -461,11 +497,8 @@ private[commands] object AppendStateTargetIndex {
     if (!addedPaths.subsetOf(newCounts.keySet)) return false
     val orderedDeletes = effective.toVector.flatMap { column =>
       changed.zip(AppendStateTargetIndexStore.lookup(spark, view, changed)).flatMap { case (key, value) =>
-        value.flatMap(encoded => orderedPair(key, encoded, schema, column).map(_._1))
+        value.flatMap(encoded => orderedPairFromEncoded(key, encoded, schema, column).map(_._1))
       }
-    }
-    val orderedPuts = effective.toVector.flatMap { column =>
-      puts.flatMap { case (key, value) => orderedPair(key, value, schema, column) }
     }
     AppendStateTargetIndexStore.update(
       spark,
