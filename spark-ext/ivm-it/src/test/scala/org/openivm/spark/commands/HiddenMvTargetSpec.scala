@@ -5,10 +5,67 @@ import java.io.File
 import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.delta.DeltaLog
-import org.openivm.spark.common.{MvCatalog, RefreshPolicy}
+import org.openivm.spark.common.{DeltaSourcePolicy, MvCatalog, RefreshPolicy}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 class HiddenMvTargetSpec extends IvmParitySpecBase("hidden-mv-target") with CdfMode {
+  it("inherits skipChangeCommits unchanged while stopping at the reserved cut") {
+    sql("CREATE TABLE hmt_policy_source (id INT, amount BIGINT) USING DELTA")
+    sql("INSERT INTO hmt_policy_source VALUES (1, 10), (2, 20)")
+    val query = "SELECT id, SUM(amount) AS total FROM hmt_policy_source GROUP BY id"
+    def capture(): CdfCreateSnapshots.Captured = {
+      val plan                   = spark.sql(query).queryExecution.analyzed
+      val (names, schemas, _, _) = MvCommandHelper.collectSourceSchemas(plan)
+      CdfCreateSnapshots.capture(spark, names, schemas, Nil, plan)
+    }
+    val child = TableIdentifier("hmt_policy_child", Some("default"))
+    val pair = ReservedCreate.reservePair(
+      spark,
+      query,
+      new File(warehouseDir, "policy-parent").toURI.toString,
+      new File(warehouseDir, "policy-child").toURI.toString
+    )
+    val target = HiddenMvTarget.Target(TableIdentifier("hmt_policy_parent", Some("default")), child, pair)
+    HiddenMvTarget(spark, target.copy(inputCut = Some(capture()))) {
+      CreateMaterializedViewCommand(
+        child,
+        spark.sessionState.sqlParser.parseQuery(query),
+        target.properties,
+        ifNotExists = true,
+        Some("delta"),
+        query,
+        refreshPolicy = RefreshPolicy.IncrementalStrict,
+        sourceOptions =
+          Seq(DeltaSourcePolicy.Declaration(Seq("hmt_policy_source"), DeltaSourcePolicy("cdf", skip = true))),
+        inputDefaults = false
+      ).run(spark)
+    }
+    def exact(rows: String): Unit = {
+      val expected =
+        spark.sql(s"SELECT id, SUM(amount) AS total FROM VALUES $rows AS logical_source(id, amount) GROUP BY id")
+      val meta   = MvCatalog.lookupStored(spark, child).get
+      val actual = HiddenMvTarget(spark, target)(HiddenMvTarget.rows(spark, child, meta.lastVersion))
+      assert(actual.exceptAll(expected).count() == 0L)
+      assert(expected.exceptAll(actual).count() == 0L)
+      assert(meta.refreshPolicy == RefreshPolicy.IncrementalStrict)
+    }
+    exact("(1, CAST(10 AS BIGINT)), (2, CAST(20 AS BIGINT))")
+    sql("INSERT INTO hmt_policy_source VALUES (1, 7)")
+    val cut = capture()
+    sql("UPDATE hmt_policy_source SET amount = 100 WHERE id = 1")
+    HiddenMvTarget(spark, target.copy(inputCut = Some(cut)))(RefreshMaterializedViewCommand(child).run(spark))
+    exact("(1, CAST(10 AS BIGINT)), (2, CAST(20 AS BIGINT)), (1, CAST(7 AS BIGINT))")
+    assert(MvCatalog.lookupStored(spark, child).get.changeWatermarks == cut.versions.map { case (name, version) =>
+      name -> org.openivm.spark.common.ChangeWatermark.DeltaVersion(version)
+    })
+    sql("DELETE FROM hmt_policy_source WHERE id = 2")
+    sql("INSERT INTO hmt_policy_source VALUES (3, 5)")
+    HiddenMvTarget(spark, target)(RefreshMaterializedViewCommand(child).run(spark))
+    exact("(1, CAST(10 AS BIGINT)), (2, CAST(20 AS BIGINT)), (1, CAST(7 AS BIGINT)), (3, CAST(5 AS BIGINT))")
+    HiddenMvTarget(spark, target)(DropMaterializedViewCommand(child, ifExists = true).run(spark))
+    assert(MaterializedViewLifecycle.removed(spark, child, new Path(pair.child.path)))
+  }
+
   it("keeps CREATE and REFRESH at the reserved cut when source commits arrive later") {
     sql("CREATE TABLE hmt_cut_source (id INT, amount BIGINT) USING DELTA")
     sql("INSERT INTO hmt_cut_source VALUES (1, 10), (1, 20)")
