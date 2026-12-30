@@ -3186,8 +3186,16 @@ matching stored output partitions at its verified target version; the
 maintained groups to discover changes; it does not claim bounded physical scans
 of those groups or of an unclustered target.
 
-Joins, hidden partition keys, outer aggregation, other window shapes, or changed
-clock expressions keep the complete final-result comparison. A moved uniform
+When the inputs are unchanged but the clock moves, a separately proven
+clock-output region can restrict the final comparison to entering and leaving
+output keys. This path retains the full preceding window input; it does not
+claim boundary-only reads of maintained state. Its `range_output_domain` detail
+starts with `clock_only`. Delta subscriptions keep their accepted-row writer
+rather than directly consuming range groups; skipped source mutations never
+become accepted changes through this optimization.
+
+Joins, hidden partition keys, outer aggregation, other window shapes, or clock
+changes without a proven output region keep the complete final-result comparison. A moved uniform
 clock column, or an output type the exact diff cannot group, keeps the existing
 whole-result writer. Physically stored ages and moving-spine prefix totals still
 require their existing recomputation.

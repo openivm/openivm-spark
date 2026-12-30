@@ -1196,15 +1196,21 @@ private[commands] object ClockDelta extends PredicateHelper {
       val batch  = batches.next()
       val name   = batch.baseTable
       val reads  = shape.reads.filter(_.input == name)
-      if (reads.isEmpty) return scala.util.Left(s"$name changed and is read off the row-local spine")
-      else if (reads.exists(!_.spine))
-        lookupChanges(spark, shape, active, name, from, to) match {
+      if (reads.isEmpty || reads.exists(!_.spine)) {
+        val nonempty = changeRows(active, batch) match {
           case scala.util.Left(reason) => return scala.util.Left(reason)
-          case scala.util.Right(pieces) =>
-            stored ++= pieces
-            recomputed ++= pieces
+          case scala.util.Right(rows)  => rows.exists(!_.isEmpty)
         }
-      else {
+        if (nonempty) {
+          if (reads.isEmpty) return scala.util.Left(s"$name changed and is read off the row-local spine")
+          lookupChanges(spark, shape, active, name, from, to) match {
+            case scala.util.Left(reason) => return scala.util.Left(reason)
+            case scala.util.Right(pieces) =>
+              stored ++= pieces
+              recomputed ++= pieces
+          }
+        }
+      } else {
         val local = reads.filter(_.sliced.isEmpty)
         val anchors = (preferred ++ shape.output.map(_.exprId)).distinct.flatMap { id =>
           shape.output.find(_.exprId == id).filter { column =>

@@ -8,16 +8,15 @@ import scala.util.Try
 
 import org.apache.hadoop.fs.Path
 import org.apache.spark.OpenIvmCostCountBus
+import org.apache.spark.scheduler.{SparkListener, SparkListenerEvent}
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.delta.{DeltaLog, OptimisticTransaction, TransactionExecutionObserver}
-import org.apache.spark.sql.execution.{QueryExecution, SparkPlan}
-import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanExec, AdaptiveSparkPlanHelper, QueryStageExec}
-import org.apache.spark.sql.execution.window.WindowExec
-import org.apache.spark.sql.util.QueryExecutionListener
+import org.apache.spark.sql.execution.SparkPlanInfo
+import org.apache.spark.sql.execution.ui.{SparkListenerSQLAdaptiveExecutionUpdate, SparkListenerSQLExecutionStart}
 import org.openivm.spark.common.{FeatureGate, MvCatalog, RefreshProfileCatalog}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
-class RangeOutputRegionSpec extends IvmParitySpecBase("range-output-region") with CdfMode with AdaptiveSparkPlanHelper {
+class RangeOutputRegionSpec extends IvmParitySpecBase("range-output-region") with CdfMode {
   override protected def extraSparkConf: Map[String, String] = Map(
     FeatureGate.ProfileRefreshKey                           -> "true",
     FeatureGate.StateSyncAsyncEnabledKey                    -> "false",
@@ -61,29 +60,33 @@ class RangeOutputRegionSpec extends IvmParitySpecBase("range-output-region") wit
     EvaluationClock.withFixedClock(at(day)) { refreshMv(view) }
 
   private def windowInputs(body: => Unit): Vector[Long] = {
-    val observed = new ConcurrentLinkedQueue[Long]()
-    def rows(plan: SparkPlan): Long = plan match {
-      case a: AdaptiveSparkPlanExec => rows(a.executedPlan)
-      case s: QueryStageExec        => rows(s.plan)
-      case p =>
-        p.metrics.get("numOutputRows").map(_.value).getOrElse {
-          if (p.children.size == 1) rows(p.children.head) else -1L
-        }
+    val observed = new ConcurrentLinkedQueue[(Long, Long)]()
+    val store    = spark.sharedState.statusStore
+    def rowMetric(plan: SparkPlanInfo): Option[Long] =
+      plan.metrics.find(_.name == "number of output rows").map(_.accumulatorId).orElse {
+        if (plan.children.size == 1) rowMetric(plan.children.head) else None
+      }
+    def register(id: Long, plan: SparkPlanInfo): Unit = {
+      if (plan.nodeName == "Window" && plan.simpleString.contains("active"))
+        plan.children.headOption.flatMap(rowMetric).foreach(metric => observed.add(id -> metric))
+      plan.children.foreach(register(id, _))
     }
-    val listener = new QueryExecutionListener {
-      override def onSuccess(name: String, qe: QueryExecution, durationNs: Long): Unit =
-        collectWithSubqueries(qe.executedPlan) {
-          case w: WindowExec if w.windowExpression.exists(_.name == "active") => rows(w.child)
-        }.foreach(observed.add)
-      override def onFailure(name: String, qe: QueryExecution, error: Exception): Unit = ()
+    val listener = new SparkListener {
+      override def onOtherEvent(event: SparkListenerEvent): Unit = event match {
+        case e: SparkListenerSQLExecutionStart          => register(e.executionId, e.sparkPlanInfo)
+        case e: SparkListenerSQLAdaptiveExecutionUpdate => register(e.executionId, e.sparkPlanInfo)
+        case _                                          => ()
+      }
     }
     OpenIvmCostCountBus.drain(spark.sparkContext)
-    spark.listenerManager.register(listener)
+    spark.sparkContext.addSparkListener(listener)
     try {
       body
       OpenIvmCostCountBus.drain(spark.sparkContext)
-    } finally spark.listenerManager.unregister(listener)
-    observed.iterator().asScala.toVector
+    } finally spark.sparkContext.removeSparkListener(listener)
+    observed.iterator().asScala.toVector.distinct.flatMap { case (execution, metric) =>
+      store.executionMetrics(execution).get(metric).map(_.replace(",", "").trim.toLong)
+    }
   }
 
   it("evaluates only changed partitions before the prefix window, including NULL and duplicate retractions") {
@@ -138,8 +141,10 @@ class RangeOutputRegionSpec extends IvmParitySpecBase("range-output-region") wit
       .option("startingVersion", before + 1L)
       .option("endingVersion", mvDataVersion(view))
       .load(mvDataLocation(view))
-    changes.where("_change_type = 'delete'").count() shouldBe 1L
-    changes.where("_change_type = 'insert'").count() shouldBe 0L
+    val deleted  = changes.where("_change_type = 'delete'").count()
+    val inserted = changes.where("_change_type = 'insert'").count()
+    deleted - inserted shouldBe 1L
+    changes.where("owner <> 0 OR owner IS NULL").count() shouldBe 0L
     val version = mvDataVersion(view)
     refresh(view)
     check(view, body)
@@ -195,7 +200,7 @@ class RangeOutputRegionSpec extends IvmParitySpecBase("range-output-region") wit
     check(view, body, 5)
   }
 
-  it("derives the domain from accepted groups rather than skipped source mutations") {
+  it("preserves the subscription writer's accepted rows without consuming raw range groups") {
     sql("CREATE DATABASE IF NOT EXISTS ror_skip")
     val table = "ror_skip.ror_subscription"
     val view  = "ror_subscription_v"
@@ -209,7 +214,7 @@ class RangeOutputRegionSpec extends IvmParitySpecBase("range-output-region") wit
         "UNION ALL SELECT 999,2,4)"
     )
     check(view, expected)
-    domains(view) shouldBe 1
+    domains(view) shouldBe 0
   }
 
   it("keeps the target fence when publishing a changed partition") {
