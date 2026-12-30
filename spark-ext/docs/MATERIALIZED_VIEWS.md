@@ -3249,6 +3249,15 @@ fed a generator of slices, or `clock_window_region_skipped` with the reason.
 Set `spark.openivm.clockWindow.clockDelta.enabled=false` to recompute the whole view at every
 refresh.
 
+A row-local projection can slide even when a filter uses a calendar key the view does not
+expose. For a single changed input, the `clock_window_signed_projection` step counts the
+accepted change images visible at the old clock plus rows entering or leaving the window
+on the new pinned input. Its `signed_rows` is the number of rows before cancellation, not
+the number of source records scanned. A retained log input still ignores skipped commits.
+Without proven stored rows or readable change images, refresh uses the existing comparison.
+For date projections with nested payloads, slice repair prefers an exposed key from a moving
+predicate (such as month) over a static filter key (such as region).
+
 For a scalar `COUNT(*)` or `COUNT(column)` over an unchanged Delta input or an inner equijoin of two unchanged Delta inputs, a refresh can
 instead subtract the counts of rows that left the clock window and add the counts of rows that
 entered. The window must directly compare date or timestamp columns with clock bounds. The
