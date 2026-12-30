@@ -74,8 +74,9 @@ private[commands] object ReservedCreate {
         Array(pair.parent.path, pair.parent.tableId, pair.parent.writeToken),
         Array(pair.child.path, pair.child.tableId, pair.child.writeToken)
       )
-        require (bytes.length <= MaxPairBytes, "Oversized CREATE pair reservation") bytes
     )
+    require(bytes.length <= MaxPairBytes, "Oversized CREATE pair reservation")
+    bytes
   }
 
   /** Reserves both physical identities before either member writes. The caller must journal the returned token;
