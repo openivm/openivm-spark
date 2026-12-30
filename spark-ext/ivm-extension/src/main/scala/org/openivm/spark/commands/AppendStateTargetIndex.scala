@@ -148,7 +148,7 @@ private[commands] object AppendStateTargetIndex {
         current <- total; count <- file.numLogicalRecords if count >= 0L && Long.MaxValue - current >= count
       } yield current + count
     }
-    val appendedRows = batches.foldLeft(Option(0L)) { (total, batch) =>
+    val acceptedRows = batches.foldLeft(Option(0L)) { (total, batch) =>
       for {
         current <- total
         source  <- sources.find(s => s.tracked && s.name == batch.baseTable)
@@ -156,7 +156,7 @@ private[commands] object AppendStateTargetIndex {
         if Long.MaxValue - current >= count
       } yield current + count
     }
-    (targetRows, appendedRows) match {
+    (targetRows, acceptedRows) match {
       case (Some(target), Some(appended)) if target > 0L =>
         appended.toDouble / target.toDouble < MaxIndexedTouchedFraction
       case _ => false
