@@ -4783,7 +4783,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         if (ordinal.nonEmpty || planner.extrema.nonEmpty || !keys.columns.forall(writeFields.contains)) None
         else
           LocatedReplace
-            .locate(stored, head, fresh.size)
+            .locate(stored, head, fresh.size, wholeKeys = true)
             .map(rows => planner.stage(UnionRepairKeys.restrict(rows, keys), s"${kind}_stored_rows"))
       val (current, prior) = ordinal.flatMap(_.suffix(keys, fresh.rows, stored)) match {
         case Some((tail, numbered, offset)) =>
@@ -4863,7 +4863,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       def replaceLocated(rows: DataFrame): Boolean = located.exists { held =>
         UnionRepairKeys.restrict(changed, keys, exclude = true).isEmpty && {
           val writers = if (current.singleWriter) 1 else current.rows.rdd.getNumPartitions.max(1)
-          val files   = LocatedReplace.commit(log, head, UnionRepairKeys.restrict(held.rows, changed), rows, writers)
+          val files   = LocatedReplace.commit(log, head, UnionRepairKeys.restrict(held.rows, changed), rows, writers, Some(changed))
           files.foreach(n => profile.appendStep(s"${kind}_located_replace", s"files=$n;writers=$writers", 0L))
           files.nonEmpty
         }
