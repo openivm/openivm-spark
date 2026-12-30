@@ -951,16 +951,13 @@ private[commands] object ClockWindow extends PredicateHelper {
     // SELECT DISTINCT is a GROUP BY of every column, and COUNT_IF, BOOL_OR and BOOL_AND are a COUNT, a MAX and a MIN,
     // which a maintained read keeps as state like any other.
     val inlined  = MaintainedReads.normalized(ReplaceDistinctWithAggregate(InlineCTE(alwaysInline = true)(analyzed)))
-    val windowed = mutable.Map.empty[String, Boolean]
+    val windowed = mutable.Map.empty[(String, Set[String]), Boolean]
     // Resolve alternate lakehouse names against one catalog for this admission.
-    // A base table can miss the direct lookup in several branches of the plan.
     lazy val published = MvCatalog.listReadOnly(spark)
-    val proof =
-      new Proof(
-        sourceOf,
-        clockConstants(inlined),
-        input => windowed.getOrElseUpdate(input, windowedView(spark, input, Set.empty, published))
-      )
+    // An upstream may occur in several branches. Its ancestry determines the cycle and depth checks.
+    def bounded(input: String, seen: Set[String]): Boolean =
+      windowed.getOrElseUpdate((input, seen), windowedView(spark, input, seen, published, bounded))
+    val proof   = new Proof(sourceOf, clockConstants(inlined), bounded(_, Set.empty))
     val visited = proof.visit(inlined, Nil)
     if (proof.unhandled.nonEmpty)
       return scala.util.Left(
@@ -1043,7 +1040,8 @@ private[commands] object ClockWindow extends PredicateHelper {
       spark: SparkSession,
       input: String,
       seen: Set[String],
-      published: => Seq[MvMetadata]
+      published: => Seq[MvMetadata],
+      bounded: (String, Set[String]) => Boolean
   ): Boolean =
     !seen.contains(input) && seen.size < 4 && Try {
       val parts = input.split('.')
@@ -1055,7 +1053,7 @@ private[commands] object ClockWindow extends PredicateHelper {
           val inlined  = InlineCTE(alwaysInline = true)(spark.sql(meta.querySql).queryExecution.analyzed)
           val sourceOf = WindowRefreshSources.resolve(spark, meta.sourceTables)
           sourceOf.exists { of =>
-            new Proof(of, clockConstants(inlined), windowedView(spark, _, seen + input, published)).windowed(inlined)
+            new Proof(of, clockConstants(inlined), bounded(_, seen + input)).windowed(inlined)
           }
         }
     }.getOrElse(false)

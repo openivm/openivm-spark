@@ -188,6 +188,19 @@ class ClockWindowMonthBoundsSpec extends IvmParitySpecBase("clock-window-month-b
     }
   }
 
+  it("checks a shared upstream separately when only one path reaches it within the depth limit") {
+    sql("CREATE TABLE cwm_days (d DATE) USING DELTA")
+    sql("INSERT INTO cwm_days VALUES (DATE '2026-03-26')")
+    create("cwm_link0", "SELECT d FROM cwm_days WHERE d >= ADD_MONTHS(CURRENT_DATE(), -1)", recomputed = false)
+    (1 to 4).foreach { i =>
+      create(s"cwm_link$i", s"SELECT d FROM cwm_link${i - 1}", recomputed = false)
+    }
+    def branch(i: Int) = s"SELECT d, CURRENT_TIMESTAMP() AS observed FROM cwm_link$i"
+    val expected       = (none, Set("cwm_link3"), Set("cwm_link4"))
+    admitted(Seq(3, 4, 3).map(branch).mkString(" UNION ALL ")) shouldBe expected
+    admitted(Seq(4, 3, 4).map(branch).mkString(" UNION ALL ")) shouldBe expected
+  }
+
   it("bounds a date less a year-month interval across a month end it clamps to") {
     sql("CREATE TABLE cwm_events (k INT, t TIMESTAMP) USING DELTA")
     sql("""INSERT INTO cwm_events VALUES
