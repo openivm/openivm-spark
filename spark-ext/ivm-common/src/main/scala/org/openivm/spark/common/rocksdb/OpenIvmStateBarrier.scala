@@ -529,7 +529,8 @@ private[openivm] object OpenIvmStateBarrier {
   def withMeasuredMutation[A](spark: SparkSession)(
       report: (Long, Long, Long, Long, Long, Boolean) => Unit
   )(body: => A): A = {
-    val measured = spark.sparkContext.getConf.getBoolean(BoundedTelemetryQueue.EnabledKey, false)
+    val measured = spark.sparkContext.getConf.getBoolean(BoundedTelemetryQueue.EnabledKey, false) ||
+      spark.conf.get(FeatureGate.ProfileRefreshKey, "false").toBoolean
     if (!(OpenIvmStateSync.guardedSqlEnabled(spark) || stateSyncConfigured(spark))) body
     else if (spark.conf.get(OwnedAdmissionKey, "true").toBoolean) {
       OpenIvmStateSync.maybeRestore(spark)

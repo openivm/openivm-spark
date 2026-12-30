@@ -155,6 +155,43 @@ class TypedLeftJoinCdfSpec extends IvmParitySpecBase("typed-left-join-cdf") with
       }
   }
 
+  it("keeps a multiplying lookup chain distributed when probing a bounded file replacement") {
+    val policy = "REFRESH POLICY INCREMENTAL STRICT"
+    sql("CREATE TABLE moves_src(id BIGINT, code STRING) USING DELTA")
+    sql("CREATE TABLE chain_owners_src(code STRING, owner INT) USING DELTA")
+    sql("CREATE TABLE labels_src(owner INT, label STRING) USING DELTA")
+    sql("INSERT INTO moves_src VALUES (1,'a'),(1,'b'),(2,'z'),(NULL,'a')")
+    sql("INSERT INTO chain_owners_src VALUES ('a',1),('a',2),('b',3)")
+    sql("INSERT INTO labels_src VALUES (1,'old'),(2,'two')")
+    val sources = Seq("moves", "chain_owners", "labels")
+    sources.foreach(n => sql(s"CREATE MATERIALIZED VIEW $n $policy AS SELECT * FROM ${n}_src"))
+    val query = """SELECT m.id, o.owner, l.label, other.label AS other_label FROM default.moves m
+                  |LEFT JOIN default.chain_owners o ON m.code=o.code
+                  |LEFT JOIN default.labels l ON o.owner=l.owner
+                  |LEFT JOIN default.labels other ON m.id=other.owner""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW mapped $policy AS $query")
+    sql(s"CREATE MATERIALIZED VIEW copied_map $policy AS SELECT * FROM mapped")
+    val conf = Map(NestedLeftJoinAffectedKeys.BoundedLookupKeysEnabled -> "true", "spark.sql.shuffle.partitions" -> "8")
+    MvCommandHelper.withSessionConf(spark, conf) {
+      def check(): Unit = {
+        (sources ++ Seq("mapped", "copied_map")).foreach(refreshMv)
+        assertMvCorrect("mapped", query)
+        assertMvCorrect("copied_map", query)
+      }
+      sql("INSERT INTO labels_src VALUES (1,'new'),(3,'three')")
+      check()
+      sql("DELETE FROM labels_src WHERE owner=1")
+      check()
+      if (spark.version.startsWith("4.")) {
+        val steps = RefreshProfileCatalog.scanAll(spark).filter(_.viewName.endsWith("mapped")).map(_.stepName)
+        steps should contain("left_join_file_replacement")
+        steps should contain("change_images_netted")
+        steps should contain("change_images_locked_load")
+        steps.count(_ == "left_join_group_replace") shouldBe 2
+      }
+    }
+  }
+
   it("uses group replacement for mixed lookups only when every key scan fits") {
     val policy = "REFRESH POLICY INCREMENTAL STRICT"
     sql("CREATE TABLE mixed_entries_src(k STRING, v INT) USING DELTA")

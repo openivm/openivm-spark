@@ -1607,7 +1607,7 @@ private[spark] object SparkExpressionPrepass {
           if offsetTimestampText.pattern.matcher(text.sql).matches() =>
         bindSparkConstant(cast).flatMap(bound => scala.util.Try(bound.eval()).toOption) match {
           case Some(micros: Long) =>
-            val span = expressionSpan(sql, cast)
+            val span   = expressionSpan(sql, cast)
             val origin = cast.origin.copy(startIndex = Some(span.start), stopIndex = Some(span.end - 1))
             val instant = org.apache.spark.sql.catalyst.trees.CurrentOrigin.withOrigin(origin) {
               Literal(micros, TimestampType)
