@@ -54,4 +54,58 @@ class CalendarNewDayCdfSpec extends IvmParitySpecBase("calendar-new-day") with C
       .scanAll(spark)
       .count(r => r.viewName.endsWith(mv) && r.stepName == "calendar_window_new_day") shouldBe 1
   }
+
+  it("bins an unestimated new day without fanning out small output files") {
+    val src = "cnd_fanout_source"
+    val mv  = "cnd_fanout_rank"
+    val log = "WITH ('changeFeedMode'='log','skipChangeCommits'='true')"
+    def at[A](day: Int)(f: => A): A =
+      EvaluationClock.withFixedClock(Instant.parse(f"2026-03-$day%02dT00:00:00Z"))(f)
+    def query(input: String, day: String): String =
+      s"SELECT d, k, payload, rank() OVER (PARTITION BY d, k ORDER BY payload) AS r " +
+        s"FROM $input WHERE d >= date_sub($day, 1)"
+    val options = Map(
+      "spark.sql.shuffle.partitions"                   -> "12",
+      "spark.sql.adaptive.coalescePartitions.enabled"  -> "false",
+      "spark.databricks.delta.autoCompact.maxFileSize" -> "1048576",
+      "spark.databricks.delta.autoCompact.enabled"     -> "false"
+    )
+    MvCommandHelper.withSessionConf(spark, options) {
+      sql(s"CREATE TABLE $src(d DATE, k BIGINT, payload STRING) USING DELTA")
+      sql(
+        s"INSERT INTO $src SELECT date_add(DATE '2026-03-01', CAST(id % 2 AS INT)), id % 1000, " +
+          "sha2(CAST(id AS STRING), 256) FROM range(160000)"
+      )
+      at(2) {
+        sql(
+          s"CREATE MATERIALIZED VIEW $mv REFRESH POLICY INCREMENTAL STRICT AS ${query(s"$src $log", "current_date()")}"
+        )
+      }
+      val location = mvDataLocation(mv)
+      val before   = mvDataVersion(mv)
+      sql(s"INSERT INTO $src SELECT DATE '2026-03-03', IF(id=0,NULL,id % 200), CAST(id AS STRING) FROM range(1200)")
+      at(3)(refreshMv(mv))
+      val after = mvDataVersion(mv)
+      after shouldBe before + 1L
+      def visible(rows: org.apache.spark.sql.DataFrame) = rows.select("d", "k", "payload", "r")
+      def same(left: org.apache.spark.sql.DataFrame, right: org.apache.spark.sql.DataFrame): Unit = {
+        left.exceptAll(right).count() shouldBe 0L
+        right.exceptAll(left).count() shouldBe 0L
+      }
+      sql(s"CREATE TABLE cnd_fanout_full USING DELTA AS ${query(src, "DATE '2026-03-03'")}")
+      val expected = visible(spark.table("cnd_fanout_full"))
+      val current  = spark.read.format("delta").load(location)
+      val previous = spark.read.format("delta").option("versionAsOf", before).load(location)
+      val feed =
+        spark.read.format("delta").option("readChangeFeed", "true").option("startingVersion", after).load(location)
+      same(visible(current), expected)
+      same(visible(feed.where("_change_type = 'delete'")), visible(previous).exceptAll(expected))
+      same(visible(feed.where("_change_type = 'insert'")), expected.exceptAll(visible(previous)))
+      RefreshProfileCatalog.scanAll(spark).filter(_.viewName.endsWith(mv)).map(_.stepName) should contain(
+        "calendar_window_new_day"
+      )
+      current.where("d = DATE '2026-03-03'").selectExpr("_metadata.file_path").distinct().count() shouldBe 1L
+    }
+  }
+
 }
