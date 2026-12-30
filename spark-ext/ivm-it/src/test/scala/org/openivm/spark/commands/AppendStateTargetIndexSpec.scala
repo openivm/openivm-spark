@@ -6,7 +6,7 @@ import org.apache.spark.OpenIvmCostCountBus
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.scheduler.{SparkListener, SparkListenerTaskEnd}
 import org.apache.spark.sql.delta.DeltaLog
-import org.openivm.spark.common.FeatureGate
+import org.openivm.spark.common.{AppendStateTargetIndexStore, FeatureGate}
 import org.openivm.spark.common.rocksdb.OpenIvmRocksDBRegistry
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
@@ -182,6 +182,8 @@ class AppendStateTargetIndexSpec extends IvmParitySpecBase("append-state-target-
       .get
     val absentKey = AppendStateTargetIndex.changedKeys(spark.sql("SELECT CAST(9999 AS BIGINT) AS k"), Seq("k")).get
 
+    AppendStateTargetIndexStore.seedPage(spark, viewKey, Seq(Array[Byte](99) -> Array[Byte](1)))
+    AppendStateTargetIndexStore.manifest(spark, viewKey) shouldBe None
     AppendStateTargetIndex.loadOrSeed(spark, viewKey, location, head, schema, Seq("k"), Some("d")) shouldBe true
     val located =
       AppendStateTargetIndex.lookupAt(spark, viewKey, location, head, schema, Seq("k"), lookupKeys, Some("d")).get
