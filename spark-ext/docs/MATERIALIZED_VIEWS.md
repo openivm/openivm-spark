@@ -3933,8 +3933,13 @@ logical qualified target identifier plus LOCATION, not a `delta.<path>` CTAS
 identifier. This keeps Fabric auto-discovery in the target's real namespace.
 An absolute local root and its `file:/` or `file:///` URI spellings identify the
 same managed parents for CREATE locks and the child's direct dependency map.
-Non-managed deployments retain concurrent path CTAS. Ownership, table identity,
-precommit cleanup, committed-path reuse and subsequent registration are unchanged.
+For a fresh CDF view whose public name is its data table and whose columns do
+not require a separate schema declaration, a lakehouse load writes under
+`Files/_ivm-create-staging` first. Only after verifying the initial Delta commit
+does CREATE rename the directory into `Tables`, without overwriting an existing
+destination, and register the name. A cancelled load therefore never exposes an
+empty public Delta log to Fabric auto-discovery. An already occupied, unproven
+public name is not dropped. Non-managed deployments retain concurrent path CTAS.
 
 A view's managed path is `<managedTablesRoot>/<folder>/<table>`. Without the
 setting, `<managedTablesRoot>` is the `Tables` folder of the view's lakehouse.
