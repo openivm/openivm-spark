@@ -253,7 +253,7 @@ private[commands] object DeltaInputs extends Logging {
   }
 
   // The outer SQL does not expose pins in stored views. Binding those scans to a live cursor would change their rows.
-  private def requireLiveInputs(query: LogicalPlan): Unit = {
+  private[commands] def requireLiveInputs(query: LogicalPlan): Unit = {
     val pinned = query.collectWithSubqueries {
       case DeltaTable(index: TahoeLogFileIndex) => index.versionToUse.nonEmpty
       case relation: DataSourceV2Relation =>
@@ -1332,7 +1332,7 @@ private[commands] object DeltaInputs extends Logging {
   }
 
   // `read` holds the input columns the view recorded it reads, which its subscription identity covers.
-  private def rulesFor(
+  private[commands] def rulesFor(
       query: LogicalPlan,
       entries: Seq[JsonNode],
       read: Map[String, Set[String]]
@@ -1616,6 +1616,30 @@ private[commands] object DeltaInputs extends Logging {
 
   def definition(properties: Map[String, String]): String =
     readCut(properties(Property)).get("definition").asText()
+
+  // A direct projection holds every accepted input column, including rows its source no longer has.
+  // Seed the new chain from the committed target so a lost publication can recreate it without a source replay.
+  def adoptedProjection(
+      spark: SparkSession,
+      meta: MvMetadata,
+      rule: Rule,
+      source: Source,
+      target: Snapshot,
+      receipt: ObjectNode,
+      scope: DeltaInputPlan.Scope
+  ): String = {
+    val view  = MvCommandHelper.metaName(meta.name)
+    val start = receipt.get("from_version").asLong()
+    val point = Point(source, rule, source.version, None)
+    val rows  = RefreshStartHeads.read(spark, target)
+    val state = json.createObjectNode()
+    state.put("definition", scope.digest)
+    state.putNull("previous_clock_micros")
+    val entry = point.retain(view, rows, source.version).entry(view, start, None)
+    entry.set[JsonNode]("accepted_schema_change", receipt)
+    state.putArray("sources").add(entry)
+    cutJson.writeValueAsString(state)
+  }
 
   def currentScope(spark: SparkSession, meta: MvMetadata, query: LogicalPlan, cut: Captured): DeltaInputPlan.Scope = {
     requireLiveInputs(query)

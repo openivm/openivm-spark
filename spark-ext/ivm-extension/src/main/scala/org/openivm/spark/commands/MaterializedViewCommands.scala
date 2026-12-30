@@ -9822,8 +9822,7 @@ case class RefreshMaterializedViewCommand(
           )
         )
       }
-      // CREATE OR REPLACE cannot redefine a view with a Delta subscription: only DROP and CREATE adopt the change.
-      def subscriptionDrift(verdict: SourceFingerprint.Verdict): AnalysisException = {
+      def subscriptionDrift(verdict: SourceFingerprint.Verdict, approvalHint: Option[String]): AnalysisException = {
         emitEnd("schema_drift", meta.refreshTypeName, pendingDeltasForFailure)
         val (column, expected, actual) = verdict match {
           case SourceFingerprint.Widened(source, read, now) =>
@@ -9851,8 +9850,10 @@ case class RefreshMaterializedViewCommand(
             "colName"     -> column,
             "expectedNum" -> expected,
             "actualCols"  -> actual,
-            "suggestion" -> ("DROP and recreate the materialized view; CREATE OR REPLACE cannot redefine one with " +
-              "a Delta subscription")
+            "suggestion" -> approvalHint.getOrElse(
+              "DROP and recreate the materialized view; CREATE OR REPLACE cannot redefine one with " +
+                "a Delta subscription"
+            )
           )
         )
       }

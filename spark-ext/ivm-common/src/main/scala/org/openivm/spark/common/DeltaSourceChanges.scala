@@ -1192,7 +1192,7 @@ object DeltaSourceChanges {
       }
     }
 
-  private def parameters(info: CommitInfo): Map[String, String] = {
+  private[spark] def parameters(info: CommitInfo): Map[String, String] = {
     val parameters = Option(info.operationParameters).getOrElse(Map.empty[String, String])
     val values = parameters.map { case (key, value) =>
       val trimmed = value.trim

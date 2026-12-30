@@ -582,7 +582,8 @@ private[commands] object DeltaInputRefresh extends Logging {
     * exactly.
     */
   private[commands] def restoresStopped(spark: SparkSession, meta: MvMetadata, head: Snapshot): Boolean =
-    (retainsChain(meta) || skipsChangeCommits(meta) && !writtenIntent(meta, head)) &&
+    !SubscriptionSchemaChange.committed(meta, head) &&
+      (retainsChain(meta) || skipsChangeCommits(meta) && !writtenIntent(meta, head)) &&
       RetainedDeltaRows.pending(spark, metaName(meta.name)).isEmpty
 
   // Whether a commit of `head`'s table after the recorded version of `meta` carries a refresh's intent. A log that
@@ -814,7 +815,7 @@ private[commands] object DeltaInputRefresh extends Logging {
     }
   }
 
-  private def result(
+  private[commands] def result(
       meta: MvMetadata,
       cut: CdfCreateSnapshots.Captured,
       version: Long,
@@ -895,8 +896,8 @@ private[commands] object DeltaInputRefresh extends Logging {
     Some(ReviewedCut(pinned, DeltaInputs.checkResets(spark, meta, query, pinned, positions, winner, profile, resume)))
   }
 
-  /** Refreshes a view with a Delta subscription. `schemaDrift` reports a changed or widened read of its inputs, which
-    * only DROP and CREATE can adopt: CREATE OR REPLACE cannot redefine a subscription.
+  /** Refreshes a view with a Delta subscription. `schemaDrift` reports a changed or widened input read and, for an
+    * eligible projection, the cut-specific approval needed to adopt it.
     */
   def run(
       spark: SparkSession,
@@ -908,7 +909,7 @@ private[commands] object DeltaInputRefresh extends Logging {
       requireStrictReads: () => Unit,
       recordFingerprint: (TableIdentifier, String, String, Map[String, String]) => Unit,
       staging: AgedCdf,
-      schemaDrift: SourceFingerprint.Verdict => Throwable,
+      schemaDrift: (SourceFingerprint.Verdict, Option[String]) => Throwable,
       reviewed: Option[ReviewedCut],
       resume: Boolean = false
   ): Result =
@@ -1066,7 +1067,7 @@ private[commands] object DeltaInputRefresh extends Logging {
       requireStrictReads: () => Unit,
       recordFingerprint: (TableIdentifier, String, String, Map[String, String]) => Unit,
       staging: AgedCdf,
-      schemaDrift: SourceFingerprint.Verdict => Throwable,
+      schemaDrift: (SourceFingerprint.Verdict, Option[String]) => Throwable,
       reviewed: Option[ReviewedCut],
       resume: Boolean
   ): Result = {
@@ -1082,8 +1083,28 @@ private[commands] object DeltaInputRefresh extends Logging {
         if (fingerprint != meta.sourceSchemaFingerprint || properties.nonEmpty)
           recordFingerprint(meta.name, meta.sourceSchemaFingerprint, fingerprint, properties)
       case drift =>
-        val refused = schemaDrift(drift)
-        throw inputChange(spark, meta, refused).getOrElse(refused)
+        def refuse(hint: Option[String]): Nothing = {
+          val refused = schemaDrift(drift, hint)
+          throw inputChange(spark, meta, refused).getOrElse(refused)
+        }
+        drift match {
+          case SourceFingerprint.Changed(fingerprint)
+              if !resume && reviewed.isEmpty && upstream.isEmpty &&
+                skipsChangeCommits(meta) && SubscriptionSchemaChange.direct(query) =>
+            return SubscriptionSchemaChange.adopt(
+              spark,
+              meta,
+              query,
+              schemas,
+              fingerprint,
+              profile,
+              expectedScope,
+              requireStrictReads,
+              inventory,
+              refuse
+            )
+          case _ => refuse(None)
+        }
     }
     val program   = DeltaInputs.program(spark, meta.querySql, query, sources, Some(meta))
     val target    = DeltaLog.forTable(spark, new Path(meta.location))
