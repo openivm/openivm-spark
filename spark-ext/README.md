@@ -81,7 +81,9 @@ that delete complete keys can retire fully removed files and reread only
 touched files that still contain live rows. This includes distributed
 window and left-join repairs when the target snapshot and measured output
 fit the smaller of the file-open and scan-partition byte budgets and Delta
-collects file row counts.
+collects file row counts. Small distributed left-join repairs can also use
+row positions on deletion-vector targets when Delta supports persistent
+merge vectors and metadata row indexes.
 Survivors are rewritten as data, not as changes. A bounded replacement and
 its change feed are still published in one Delta commit; larger or unsupported
 rewrites keep using Delta MERGE.

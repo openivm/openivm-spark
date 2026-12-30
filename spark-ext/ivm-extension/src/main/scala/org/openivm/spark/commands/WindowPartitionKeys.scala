@@ -4867,11 +4867,12 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         profile.appendStep(s"${kind}_execution_scope", "scope=affected_partitions;changed_keys=0;selected_rows=0", 0L)
         return
       }
-      // A small non-vector target and a measured repair fit one writer even when the scan ran on executors.
-      val conf = spark.sessionState.conf
+      // A small target and a measured repair fit one writer even when the scan ran on executors.
+      val conf          = spark.sessionState.conf
+      val compactWindow = window && !DeletionVectorUtils.deletionVectorsWritable(head)
       val compactRepair =
-        !spark.sparkContext.isLocal && (window || meta.refreshType == RefreshTypeCode.SimpleProjection) &&
-          conf.getConf(DeltaSQLConf.DELTA_COLLECT_STATS) && !DeletionVectorUtils.deletionVectorsWritable(head) &&
+        !spark.sparkContext.isLocal && (compactWindow || meta.refreshType == RefreshTypeCode.SimpleProjection) &&
+          conf.getConf(DeltaSQLConf.DELTA_COLLECT_STATS) &&
           fresh.bytes.exists(_ < keyBudget(conf)) &&
           head.checksumOpt.fold(head.sizeInBytes)(_.tableSizeBytes) <= keyBudget(conf)
       // Read the stored rows of the owners once, with their positions: their comparison and their removal both use them.
