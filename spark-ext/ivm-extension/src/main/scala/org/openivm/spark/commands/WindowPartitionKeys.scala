@@ -586,6 +586,26 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     }
   }
 
+  private[commands] def stagedSize(data: RDD[InternalRow], budget: Long): (Long, Long) =
+    if (budget <= 0) data.count() -> 0L
+    else
+      data
+        .mapPartitions { rows =>
+          var n     = 0L
+          var total = 0L
+          rows.foreach { row =>
+            n += 1
+            if (total < budget) row match {
+              case r: UnsafeRow =>
+                val added = r.getSizeInBytes.toLong
+                total = if (total > budget - added) budget else total + added
+              case _ => total = budget
+            }
+          }
+          Iterator.single(n -> total)
+        }
+        .fold(0L -> 0L)((a, b) => (a._1 + b._1) -> (if (a._2 > budget - b._2) budget else a._2 + b._2))
+
   private val KeyCount = TreeNodeTag[Long]("openivm.window.keyCount")
 
   // The filter of more keys than this would itself be megabytes.
@@ -1057,25 +1077,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
           if (forWrite || measure) Long.MaxValue
           else if (forKeys) math.max(small, broadcastBudget)
           else broadcastBudget
-        val (size, bytes) =
-          if (budget <= 0) data.count() -> 0L
-          else
-            data
-              .mapPartitions { rows =>
-                var n     = 0L
-                var total = 0L
-                rows.foreach { row =>
-                  n += 1
-                  if (total < budget) row match {
-                    case r: UnsafeRow =>
-                      val added = r.getSizeInBytes.toLong
-                      total = if (total > budget - added) budget else total + added
-                    case _ => total = budget
-                  }
-                }
-                Iterator.single(n -> total)
-              }
-              .fold(0L -> 0L)((a, b) => (a._1 + b._1) -> (if (a._2 > budget - b._2) budget else a._2 + b._2))
+        val (size, bytes) = stagedSize(data, budget)
         profile.appendStep(s"${name}_stage", s"rows=$size", (System.nanoTime() - start) / 1000000L)
         val result = StreamingDatasetAccess.fromInternalRows(spark, data, frame.schema)
         val relation =

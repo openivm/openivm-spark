@@ -57,8 +57,10 @@ For a ranked daily snapshot, include the exposed `DATE` in the window's
 `PARTITION BY`. When a skip-listed input appends a single new day and a
 moving lower date bound expires old days, refresh can replace those days
 in one Delta write (`calendar_window_new_day`). If the day already has rows,
-the existing key repair still applies. For ordinary source CDF and direct
-Delta subscriptions, the repair publishes only the difference between the old and new output bags:
+the existing key repair still applies. Relational repairs can broadcast their
+staged keys for exact source and prior-target probes when the built key table
+fits the broadcast budget. For ordinary source CDF and direct Delta subscriptions,
+the repair publishes only the difference between the old and new output bags:
 unchanged ranks produce no change-feed events, and duplicate changes retain
 their multiplicity. Replacement change files are written only when identical
 delete/insert images cancel; otherwise the repair retains Delta's original
