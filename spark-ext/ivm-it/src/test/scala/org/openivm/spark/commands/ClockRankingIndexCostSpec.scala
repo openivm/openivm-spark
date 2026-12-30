@@ -98,7 +98,7 @@ class ClockRankingIndexCostSpec extends IvmParitySpecBase("clock-ranking-index-c
   }
 
   it("reduces target SQL scans and total input over twelve clock cuts without target maintenance") {
-    val days = sys.props.get("openivm.test.clockIndex.days").map(_.toInt).getOrElse(12)
+    val days = sys.env.get("OPENIVM_CLOCK_INDEX_COST_DAYS").map(_.toInt).getOrElse(12)
     require(days >= 1 && days <= 12)
     val source = "cric_source"
     val views  = Seq("cric_baseline", "cric_index")
