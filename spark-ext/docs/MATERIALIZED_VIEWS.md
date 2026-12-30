@@ -108,6 +108,15 @@ the ranking plan can prove a new day and expire old partitions directly.
 For non-vector targets, partitioning by the visible date at creation avoids copying survivors.
 The guard never overrides `INCREMENTAL` or `INCREMENTAL STRICT`.
 
+For a skip-listed calendar ranking, `calendar_window_new_day` also supports a
+binary STRING partition key projected as `CAST(day AS INT)`, with a moving
+lower bound such as `date_format(date_sub(current_date(), 7), 'yyyyMMdd')`.
+Each refresh checks the accepted inputs at the prior floor, including nulls.
+Both bounds and all relevant day keys must contain exactly eight ASCII digits
+so that the integer cast preserves ordering and cannot merge partitions.
+An unproven domain, multiple incoming days or an existing winner on the new
+day leaves the refresh on key repair. No source history is discarded.
+
 The `refresh_cost_guard` profile step records the path and byte estimates.
 Changed inputs and lookup key widths approximate domains. The model prices
 one target file per domain, survivor copies without deletion vectors, and each
