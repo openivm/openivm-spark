@@ -74,6 +74,8 @@ private[commands] object ClockedCdf {
     // A plan that reads each input only at the version a refresh captures needs no proof that the log rebuilds an
     // earlier one.
     def readsPriorInputs: Boolean = true
+    // A plan that consumes only the net row count can sum the original change signs directly.
+    def readsOnlyCounts: Boolean = false
     def changes(input: Inputs): Option[Result]
   }
 
@@ -499,7 +501,7 @@ private[commands] object ClockedCdf {
       // repair (#544). Only a range that can take a row out holds such images.
       lazy val cancelling = {
         val sources =
-          if (CdfNetChangeGrouping.valueDetermined(plan.frozen))
+          if (!plan.readsOnlyCounts && CdfNetChangeGrouping.valueDetermined(plan.frozen))
             verified.collect { case (batch, false, true) => batch.baseTable }.toSet
           else Set.empty[String]
         if (sources.nonEmpty) profile.appendStep("change_images_netted", s"inputs=${sources.size}", 0L)

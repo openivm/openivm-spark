@@ -72,6 +72,9 @@ private[commands] object ScalarCountProduct {
     val refreshType                                    = RefreshTypeCode.GroupRecompute
     val refreshTypeName                                = "GROUP_RECOMPUTE"
     override def unchanged(previous: Instant): Boolean = frozen.isInstanceOf[Aggregate]
+    // Only the count(*) fields below use the feed. A cancelling insert/delete pair already contributes
+    // zero to SUM(changeWeight). Other scalar aggregates read their pinned input as before.
+    override def readsOnlyCounts: Boolean = true
 
     def changes(input: ClockedCdf.Inputs): Option[ClockedCdf.Update] = {
       val batches = input.batches.map(b => b.baseTable -> b).toMap
