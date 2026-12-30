@@ -21,7 +21,7 @@ import org.apache.spark.sql.catalyst.plans.logical.{
   SubqueryAlias,
   Window
 }
-import org.apache.spark.sql.functions.{udf, when}
+import org.apache.spark.sql.functions.{col, count, lit, udf, when}
 import org.apache.spark.sql.types.{DoubleType, StructField}
 import org.openivm.spark.common.FloatingPointBits
 
@@ -42,7 +42,12 @@ private[commands] object FloatingSums {
   final case class Bounded(column: Attribute, average: Boolean, count: String, magnitude: String)
 
   /** A derivation of an aggregate with one row per group that also outputs what bounds each such value. */
-  final case class Derivation(plan: LogicalPlan, keys: Seq[Attribute], bounded: Seq[Bounded])
+  final case class Derivation(
+      plan: LogicalPlan,
+      keys: Seq[Attribute],
+      bounded: Seq[Bounded],
+      partialKey: Boolean = false
+  )
 
   /** The argument of a `SUM` or of an `AVG`, and which of the two it is. */
   private object Added {
@@ -69,7 +74,7 @@ private[commands] object FloatingSums {
         val extra = d.plan.output.filter(_.name.startsWith(prefix))
         val next = node match {
           case p: Project => p.copy(projectList = p.projectList ++ extra, child = d.plan)
-          case j: Join    => j.copy(left = d.plan)
+          case j: Join    => if (j.left eq child) j.copy(left = d.plan) else j.copy(right = d.plan)
           case other      => other.withNewChildren(Seq(d.plan))
         }
         val passthrough = node match {
@@ -80,22 +85,42 @@ private[commands] object FloatingSums {
             }
           case other => other.output.map(a => a.exprId -> a)
         }
-        val output = passthrough.toMap
-        if (!d.keys.forall(a => output.contains(a.exprId)) || !d.bounded.forall(b => output.contains(b.column.exprId)))
-          None
+        val output   = passthrough.toMap
+        val retained = d.keys.flatMap(a => output.get(a.exprId))
+        val nullExtended = node match {
+          case j: Join => j.joinType == LeftOuter && (j.right eq child)
+          case _       => false
+        }
+        val partial = d.partialKey || retained.size != d.keys.size || nullExtended
+        val keys =
+          if (!partial || retained.nonEmpty) retained
+          else
+            node match {
+              case p: Project =>
+                // A dimension or spine may supply every visible key. These exact outputs are
+                // correspondence candidates, never assumed unique until checked on the pinned replay.
+                p.projectList
+                  .filter(e =>
+                    e.deterministic && e.references.nonEmpty &&
+                      !e.references.exists(r => d.bounded.exists(_.column.exprId == r.exprId))
+                  )
+                  .map(_.toAttribute)
+              case _ => Nil
+            }
+        if (keys.isEmpty || !d.bounded.forall(b => output.contains(b.column.exprId))) None
         else {
           def renamed(a: Attribute) = output(a.exprId)
-          Some(Derivation(next, d.keys.map(renamed), d.bounded.map(b => b.copy(column = renamed(b.column)))))
+          Some(Derivation(next, keys, d.bounded.map(b => b.copy(column = renamed(b.column))), partial))
         }
       }
     def visit(plan: LogicalPlan): Option[Derivation] = plan match {
-      case a: Aggregate                               => grouped(a, prefix)
-      case p: Project                                 => through(p, p.child)
-      case w: Window                                  => through(w, w.child)
-      case s: SubqueryAlias                           => through(s, s.child)
-      case f: Filter                                  => through(f, f.child)
-      case j @ Join(left, _, Inner | LeftOuter, _, _) => through(j, left)
-      case _                                          => None
+      case a: Aggregate                                   => grouped(a, prefix)
+      case p: Project                                     => through(p, p.child)
+      case w: Window                                      => through(w, w.child)
+      case s: SubqueryAlias                               => through(s, s.child)
+      case f: Filter                                      => through(f, f.child)
+      case j @ Join(left, right, Inner | LeftOuter, _, _) => through(j, left).orElse(through(j, right))
+      case _                                              => None
     }
     val output = inlined.output.map(_.name.toLowerCase(Locale.ROOT))
     if (output.distinct.size != output.size) None
@@ -200,7 +225,7 @@ private[commands] object FloatingSums {
     val keys                 = derivation.keys
     def key(rows: DataFrame, a: Attribute) =
       FloatingPointBits.comparable(rows.col(quoted(a.name)), a.dataType)
-    val evidence = derived
+    val candidates = derived
       .select(
         keys.zipWithIndex.map { case (a, i) => key(derived, a).as(s"k$i") } ++
           sums.zipWithIndex.flatMap { case (b, i) =>
@@ -211,8 +236,17 @@ private[commands] object FloatingSums {
             )
           }: _*
       )
-      .distinct()
-      .alias("e")
+    // A projected subset or expression of the original grouping key need not be unique. Use a rounding
+    // witness only for a singleton in this pinned replay; all ambiguous keys retain exact bag comparison.
+    val evidence = (if (!derivation.partialKey) candidates.distinct()
+                    else {
+                      val partition =
+                        org.apache.spark.sql.expressions.Window.partitionBy(keys.indices.map(i => col(s"k$i")): _*)
+                      candidates
+                        .withColumn("copies", count(lit(1)).over(partition))
+                        .where(col("copies") === 1)
+                        .drop("copies")
+                    }).alias("e")
     val held = stored.alias("s")
     val pairs = held.join(
       evidence,
