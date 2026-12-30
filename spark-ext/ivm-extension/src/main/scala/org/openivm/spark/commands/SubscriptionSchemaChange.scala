@@ -5,18 +5,23 @@ import com.fasterxml.jackson.databind.node.ObjectNode
 import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.{DataFrame, SaveMode, SparkSession}
 import org.apache.spark.sql.catalyst.analysis.EliminateSubqueryAliases
-import org.apache.spark.sql.catalyst.expressions.AttributeReference
-import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, Project}
+import org.apache.spark.sql.catalyst.expressions.{AttributeReference, CreateNamedStruct, RowNumber, SubqueryExpression}
+import org.apache.spark.sql.catalyst.optimizer.InlineCTE
+import org.apache.spark.sql.catalyst.util.DateTimeUtils
+import org.apache.spark.sql.catalyst.plans.logical.{Filter, LogicalPlan, Project, Union, Window}
 import org.apache.spark.sql.delta.{DeltaLog, DeltaOperations, RowId, Snapshot}
-import org.apache.spark.sql.delta.actions.{AddFile, CommitInfo, Metadata, Protocol, SetTransaction}
+import org.apache.spark.sql.delta.commands.cdc.CDCReader
+import org.apache.spark.sql.delta.actions.{AddCDCFile, AddFile, CommitInfo, Metadata, Protocol, SetTransaction}
 import org.apache.spark.sql.execution.datasources.LogicalRelation
-import org.apache.spark.sql.functions.col
+import org.apache.spark.sql.functions.{col, lit}
 import org.apache.spark.sql.types._
 import org.openivm.spark.analyzer.DeltaWriteTransactions
 import org.openivm.spark.common._
 
-/** Only an unfiltered projection is invertible: every accepted input row and every retained column can be
-  * recovered from its published table. The schema change and the append share a single fenced Delta commit.
+import scala.jdk.CollectionConverters._
+
+/** Migrate the accepted input bags, not today's snapshots. Only a direct projection can use the target as its
+  * accepted input. The new definition, schema and signed changes share a single fenced Delta commit.
   */
 private[commands] object SubscriptionSchemaChange {
   import DeltaSourcePolicy.Property
@@ -24,7 +29,22 @@ private[commands] object SubscriptionSchemaChange {
   private val Receipt = "accepted_schema_change"
   private val Step    = "delta_input_schema_adoption"
 
-  def direct(query: LogicalPlan): Boolean = EliminateSubqueryAliases(query) match {
+  def supported(query: LogicalPlan): Boolean = {
+    val plan    = EliminateSubqueryAliases(InlineCTE(alwaysInline = true)(DeltaInputs.expanded(query)))
+    val windows = plan.collect { case w: Window => w }
+    val union   = plan.exists(_.isInstanceOf[Union])
+    val rank = windows.size == 1 && windows.head.partitionSpec.nonEmpty &&
+      windows.head.windowExpressions.size == 1 && windows.head.windowExpressions.head
+        .exists(_.isInstanceOf[RowNumber]) &&
+      plan.exists(_.expressions.exists(_.exists(_.isInstanceOf[CreateNamedStruct])))
+    direct(query) || ((if (union) windows.isEmpty else rank) && !plan.exists {
+      case node @ (_: Project | _: Filter | _: Union | _: Window | _: LogicalRelation) =>
+        node.expressions.exists(_.exists(_.isInstanceOf[SubqueryExpression]))
+      case _ => true
+    })
+  }
+
+  private def direct(query: LogicalPlan): Boolean = EliminateSubqueryAliases(query) match {
     case Project(fields, _: LogicalRelation) =>
       fields.forall(_.isInstanceOf[AttributeReference]) &&
       fields.map(_.name).distinct.size == fields.size
@@ -82,9 +102,7 @@ private[commands] object SubscriptionSchemaChange {
       )
       actions.foreach {
         case f: AddFile if f.dataChange && f.deletionVector == null && infos.head.operation == "WRITE" => files += f
-        case m: Metadata
-            if normalized(m) == normalized(metadata) && compatible(metadata.schema, m.schema) &&
-              metadata.schema.fieldNames.sameElements(m.schema.fieldNames) =>
+        case m: Metadata if normalized(m) == normalized(metadata) && compatible(metadata.schema, m.schema) =>
           metadata = m
         case p: Protocol =>
           val widened               = Set("typeWidening", "typeWidening-preview")
@@ -114,69 +132,92 @@ private[commands] object SubscriptionSchemaChange {
       meta: MvMetadata,
       query: LogicalPlan,
       schemas: Map[String, StructType],
-      fingerprint: String,
       profile: RefreshProfile,
       expectedScope: Option[String],
       strict: () => Unit,
       inventory: Seq[MvMetadata],
       refuse: Option[String] => Nothing
   ): DeltaInputRefresh.Result = {
-    val view    = MvCommandHelper.metaName(meta.name)
-    val state   = json.readTree(meta.properties(Property))
-    val entries = state.get("sources")
+    val view       = MvCommandHelper.metaName(meta.name)
+    val state      = json.readTree(meta.properties(Property))
+    val entries    = state.get("sources").elements().asScala.toVector
+    val byName     = entries.map(e => e.get("name").asText() -> e).toMap
+    val projection = direct(query)
     if (
-      entries.size() != 1 || schemas.size != 1 || !entries.get(0).path("skip_change_commits").asBoolean() ||
-      entries.get(0).path("managed").asBoolean() || entries.get(0).has("resumed") ||
+      byName.size != entries.size || byName.keySet != schemas.keySet ||
+      entries.exists(e =>
+        !e.path("skip_change_commits").asBoolean() || e.path("managed").asBoolean() ||
+          e.has("resumed") || (!projection && (e.has("history_in_view") || e.has("latest_distinct_cdf_decoder")))
+      ) ||
       meta.properties.contains(DeltaInputPlan.ReplacedProperty)
     ) refuse(None)
-    val entry = entries.get(0)
-    val name  = entry.get("name").asText()
-    val start = entry.get("version").asLong()
-    val read  = SourceReadColumns.recorded(meta).getOrElse(refuse(None)).read
-    val names = query.output.map(_.name)
-    if (names.toSet != read(name) || !schemas.contains(name)) refuse(None)
-    val captured = CdfCreateSnapshots.capture(spark, meta.sourceTables, schemas, Nil, query)
-    val source   = captured.sources.head
-    if (
-      source.tableId != entry.get("table_id").asText() || source.dataPath != entry
-        .get("path")
-        .asText() || source.version <= start
-    ) refuse(None)
-    val log        = captured.verifiedLog(spark, source)
+    val recorded    = SourceReadColumns.recorded(meta).getOrElse(refuse(None)).read
+    val read        = SourceReadColumns.of(query)
+    val fingerprint = MvCatalog.schemaFingerprint(schemas, Map.empty, read)
+    val names       = query.output.map(_.name)
+    val changes     = DeltaInputRefresh.changedFields(spark, meta, Some(read))
+    if (changes.size != 1 || read.keySet != recorded.keySet) refuse(None)
+    val name   = changes.head.input
+    val starts = byName.map { case (k, e) => k -> e.get("version").asLong() }
+    val start  = starts(name)
+    if (projection && (entries.size != 1 || names.toSet != read(name))) refuse(None)
+    val captured   = CdfCreateSnapshots.capture(spark, meta.sourceTables, schemas, Nil, query)
     val target     = DeltaLog.forTable(spark, new Path(meta.location))
     val head       = target.update()
     val recovering = committed(meta, head)
     val saved      = json.readTree(head.metadata.configuration.getOrElse(Property, refuse(None))).path(Receipt)
-    val end        = if (recovering) saved.get("to_version").asLong() else source.version
+    val ends =
+      if (!recovering) captured.versions
+      else
+        starts.keys.map { k =>
+          k -> (if (k == name) saved.get("to_version").asLong() else saved.get("siblings").get(k).asLong())
+        }.toMap
+    val end     = ends(name)
+    val cut     = captured.atVersions(ends)
+    val updated = cut.sources.find(_.name == name).get
+    val logs = cut.sources.map { s =>
+      val entry = byName(s.name)
+      if (
+        s.tableId != entry.get("table_id").asText() || s.dataPath != entry.get("path").asText() ||
+        s.version < starts(s.name) || s.version > captured.versions(s.name)
+      ) refuse(None)
+      s.name -> captured.verifiedLog(spark, s)
+    }.toMap
+    if (end <= start || changes.head.version > end || cut.sources.map(_.tableId).distinct.size != entries.size)
+      refuse(None)
+    val log = logs(name)
     def history[A](read: => A): A = try read
     catch {
       case scala.util.control.NonFatal(missing) if CdfChangeAvailability.isChangeDataUnavailable(missing) =>
         refuse(None)
     }
-    val old       = history(log.getSnapshotAt(start))
-    val next      = history(log.getSnapshotAt(end))
-    val oldSchema = history(DeltaTableVersion.schemaAt(spark, log, start))
-    val updated   = source.copy(version = end)
-    val cut       = captured.atSchema(updated)
-    val prior     = captured.atSchema(source.copy(version = start, schema = oldSchema))
+    val old        = history(log.getSnapshotAt(start))
+    val next       = history(log.getSnapshotAt(end))
+    val oldSchema  = history(DeltaTableVersion.schemaAt(spark, log, start))
+    val prior      = cut.atVersions(starts).atSchema(updated.copy(version = start, schema = oldSchema))
+    val oldSchemas = schemas.updated(name, oldSchema)
+    val extra      = updated.schema.fieldNames.toSet -- oldSchema.fieldNames.toSet
     if (
-      old.metadata.id != source.tableId || next.metadata.id != source.tableId || end > source.version ||
+      extra.nonEmpty && (projection || entries.size != 1 || !query.exists(_.isInstanceOf[Window]) ||
+        recorded(name) != oldSchema.fieldNames.toSet || read(name) != updated.schema.fieldNames.toSet)
+    ) refuse(None)
+    if (read != recorded.updated(name, recorded(name) ++ extra)) refuse(None)
+    if (
+      old.metadata.id != updated.tableId || next.metadata.id != updated.tableId ||
       mapped(old) || mapped(next) || mapped(head) || RowId.isSupported(head.protocol) ||
       BackingRetype
         .keepsLayout(head, Nil) || !meta.properties.get(MvMetadata.TargetDeltaTableIdKey).contains(head.metadata.id) ||
-      !oldSchema.fieldNames.sameElements(source.schema.fieldNames) || !compatible(oldSchema, source.schema) ||
-      !MvCatalog.sameReadStructure(DeltaTableVersion.schemaAt(spark, log, end), source.schema, Some(read(name))) ||
-      MvCatalog.schemaFingerprint(Map(name -> oldSchema), Map.empty, read) != meta.sourceSchemaFingerprint
+      !compatible(oldSchema, updated.schema) ||
+      !MvCatalog.sameReadStructure(DeltaTableVersion.schemaAt(spark, log, end), updated.schema, Some(read(name))) ||
+      MvCatalog.schemaFingerprint(oldSchemas, Map.empty, recorded) != meta.sourceSchemaFingerprint
     ) refuse(None)
-    val changes = DeltaInputRefresh.changedFields(spark, meta)
-    if (changes.size != 1 || changes.head.version > end) refuse(None)
     val receipt = json
       .createObjectNode()
       .put("view", view)
       .put("target_id", head.metadata.id)
       .put("input", name)
-      .put("table_id", source.tableId)
-      .put("path", source.dataPath)
+      .put("table_id", updated.tableId)
+      .put("path", updated.dataPath)
       .put("from_version", start)
       .put("to_version", end)
       .put("previous", previous(meta))
@@ -184,61 +225,135 @@ private[commands] object SubscriptionSchemaChange {
       .put("change", changes.head.detail)
       .put("schema_sha256", RewriteLineage.sha256Utf8(next.metadata.schema.json))
       .put("fingerprint", fingerprint)
-    val added =
-      if (recovering) Vector.empty
-      else
-        try history(additions(old, next))
-        catch {
-          case _: IllegalArgumentException => refuse(None)
-        }
+    if (!projection) {
+      val siblings = receipt.putObject("siblings")
+      (ends.keySet - name).toSeq.sorted.foreach(k => siblings.put(k, ends(k)))
+    }
+    val added = cut.sources.map { s =>
+      val k = s.name
+      val files =
+        if ((recovering && projection) || s.version == starts(k)) Vector.empty
+        else
+          try {
+            val before = history(logs(k).getSnapshotAt(starts(k)))
+            val after  = history(logs(k).getSnapshotAt(s.version))
+            if (
+              k != name && (before.metadata != after.metadata || before.protocol != after.protocol ||
+                before.metadata.id != s.tableId || mapped(before))
+            ) refuse(None)
+            history(additions(before, after))
+          } catch { case _: IllegalArgumentException => refuse(None) }
+      k -> files
+    }.toMap
     val key    = FeatureGate.SkipAcceptSchemaChangeKey
     val digest = RewriteLineage.sha256Utf8(json.writeValueAsString(receipt))
     receipt.put("approval", digest)
     if (!recovering && !spark.conf.getOption(key).exists(_.trim == digest))
       refuse(
         Some(
-          s"Review $view, $name through version $end and the change. For compatible append-only evolution SET $key=$digest; retry REFRESH, then RESET $key"
+          s"Review $view, ${changes.head.detail} through version $end. For compatible append-only evolution SET $key=$digest; retry REFRESH, then RESET $key"
         )
       )
     strict()
     DeltaInputs.requireLiveInputs(query)
-    val rules = DeltaInputs.rulesFor(query, Seq(entry), read)
+    val nextEntries = entries.map { entry =>
+      if (extra.isEmpty) entry
+      else {
+        val nextEntry = entry.deepCopy[ObjectNode]()
+        updated.schema.fieldNames.filter(extra).foreach(n => nextEntry.withArray("retained_columns").add(n))
+        nextEntry
+      }
+    }
+    val rules = DeltaInputs.rulesFor(query, nextEntries, read)
     val rule  = rules(name)
+    if (
+      !projection && cut.sources.exists { source =>
+        DeltaInputs.SnapshotSources(byName(source.name).path("accepted_source").asText()) &&
+        !SkippedCompensation.supports(rules(source.name).projection.get.schema(source.schema))
+      }
+    ) refuse(None)
+    val priorRules =
+      if (extra.isEmpty) rules
+      else
+        rules.updated(
+          name,
+          rule.copy(
+            projection = rule.projection.map(p => p.copy(columns = p.columns.filterNot(extra))),
+            read = Some(recorded(name))
+          )
+        )
+    val readProperties = SourceReadColumns.properties(read, schemas)
+    val managed        = DeltaSourcePolicy.managedTargets(spark)
     require(
-      rule.columns.toSet == names.toSet && rule.projection.exists(p => p.filterSql.isEmpty && p.floor.isEmpty) &&
+      (!projection || rule.columns.toSet == names.toSet && rule.projection.exists(p =>
+        p.filterSql.isEmpty && p.floor.isEmpty
+      )) &&
         RefreshPolicyTransition.consumers(spark, meta, inventory).isEmpty &&
-        !DeltaSourcePolicy.isManaged(next.metadata, source.tableId, DeltaSourcePolicy.managedTargets(spark)) &&
-        CdfCreateSnapshots.trackedAtCreate(meta.properties, name, source.dataPath, source.tableId, start),
+        cut.sources.forall { s =>
+          val k        = s.name
+          val mode     = rules(k).policy.mode
+          val snapshot = logs(k).getSnapshotAt(s.version)
+          !mapped(snapshot) && snapshot.metadata.id == s.tableId &&
+          !DeltaSourcePolicy.isManaged(snapshot.metadata, s.tableId, managed) &&
+          CdfCreateSnapshots.trackedAtCreate(meta.properties, k, s.dataPath, s.tableId, starts(k)) &&
+          (mode == "log" || mode == "cdf" && CdfChangePropagation.logHasCdf(logs(k)))
+        },
       "Unsupported schema adoption input"
     )
     require(
-      meta.changeWatermarks == Map(name -> ChangeWatermark.DeltaVersion(start)) &&
-        CdfWatermarkCatalog.getAll(spark, view, meta.sourceTables) == Map(name -> start),
+      meta.changeWatermarks == starts.map { case (k, v) => k -> ChangeWatermark.DeltaVersion(v) } &&
+        CdfWatermarkCatalog.getAll(spark, view, meta.sourceTables) == starts,
       "Schema adoption cursor mismatch"
     )
-    val oldScope = DeltaInputPlan.batch(spark, meta.name, meta.querySql, query, prior, rules, Some(meta.properties))
+    val oldScope =
+      DeltaInputPlan.batch(spark, meta.name, meta.querySql, query, prior, priorRules, Some(meta.properties))
     require(
       oldScope.digest == DeltaInputs
         .definition(meta.properties) && meta.properties.get(MvMetadata.DefinitionIdentityKey).contains(oldScope.digest),
       "Schema adoption changed the prior subscription"
     )
-    val scope = DeltaInputPlan.batch(spark, meta.name, meta.querySql, query, cut, rules, Some(meta.properties))
+    val scope =
+      DeltaInputPlan.batch(spark, meta.name, meta.querySql, query, cut, rules, Some(meta.properties ++ readProperties))
     DeltaInputPlan.validate(spark, expectedScope, Some(scope))
     val program = DeltaInputs.program(spark, meta.querySql, query, meta.sourceTables, Some(meta))
     require(
       program.plan.refreshType == meta.refreshType && scope.digest != oldScope.digest && CdfChangePropagation.logHasCdf(
         target
-      ) &&
-        (rule.policy.mode == "log" || rule.policy.mode == "cdf" && CdfChangePropagation.logHasCdf(log)),
+      ),
       "Schema adoption target changed"
     )
-    val planned  = names.map(n => n -> source.schema(n).dataType)
-    val original = names.map(n => n -> oldSchema(n).dataType)
+    val planned        = program.plan.frozen.output.map(a => a.name -> a.dataType)
+    val priorClock     = program.previous(meta.properties)
+    val previousMicros = DateTimeUtils.instantToMicros(priorClock)
+    val original       = head.metadata.schema.fields.toSeq.map(f => f.name -> f.dataType)
+    def tail(s: CdfCreateSnapshots.Source): DataFrame = {
+      val input = logs(s.name)
+      input.createDataFrame(input.getSnapshotAt(s.version), added(s.name).toList, isStreaming = false)
+    }
+    // A raised compensation floor must cover both evaluations. A recovery publishes the already committed clock.
+    lazy val accepted = DeltaInputs.adoptionRows(
+      spark,
+      meta,
+      prior,
+      priorRules,
+      if (recovering) previousMicros else math.min(previousMicros, DateTimeUtils.instantToMicros(program.now))
+    )
+    lazy val converted = cut.sources.map { s =>
+      val rows = accepted(s.name).unionByName(tail(s).limit(0), allowMissingColumns = true)
+      s.name -> rows
+    }.toMap
+    lazy val advanced = cut.sources.map { s =>
+      val rows = converted(s.name)
+      s.name -> (if (added(s.name).isEmpty) rows else rows.unionByName(tail(s)))
+    }.toMap
+    def pinned(rows: Map[String, DataFrame]) = cut.withInputs(rows.map { case (k, v) => k -> (() => v) })
     def holds(snapshot: Snapshot, fields: Seq[(String, DataType)]) =
       ClockedCdf.sameColumns(snapshot.metadata.schema.fields.toSeq.map(f => f.name -> f.dataType), fields)
     if (!recovering) {
       require(
-        head.version == meta.lastVersion && holds(head, original) &&
+        head.version == meta.lastVersion && original.size == planned.size && original.zip(planned).forall {
+          case ((column, a), (output, b)) => column == output && compatible(a, b)
+        } &&
           spark.conf.get("spark.databricks.delta.commitInfo.enabled", "true").toBoolean &&
           !CommandConcurrencyInjection.refreshIntentOmitted && spark.conf
             .getOption(DeltaCommitClassifier.RefreshEvidenceKey)
@@ -247,14 +362,25 @@ private[commands] object SubscriptionSchemaChange {
           RetainedDeltaRows.pending(spark, view).isEmpty,
         "Schema adoption requires an unchanged published target"
       )
-      val inserts = log
-        .createDataFrame(next, added.toList, isStreaming = false)
-        .select(names.map(n => col(DistinctPresence.quote(n))): _*)
-      val kept = RefreshStartHeads.read(spark, head).unionByName(inserts.limit(0), allowMissingColumns = true)
+      val before = RefreshStartHeads.read(spark, head)
+      val inserts =
+        if (projection) tail(updated).select(names.map(n => col(DistinctPresence.quote(n))): _*)
+        else pinned(advanced).initialRows(spark, program.plan.frozen)
+      val kept = before.unionByName(inserts.limit(0), allowMissingColumns = true)
       require(
         ClockedCdf.sameColumns(kept.schema.fields.toSeq.map(f => f.name -> f.dataType), planned),
         "Unsafe projection conversion"
       )
+      if (!projection) {
+        val bound = EvaluationClock
+          .bind(spark, query, previousMicros)
+          .getOrElse(throw new IllegalStateException("Cannot replay the recorded adoption clock"))
+        ClockedCdf.requireComplete(
+          kept,
+          pinned(converted).initialRows(spark, bound),
+          "Retained inputs do not reproduce the published target"
+        )
+      }
       val txn = DeltaInputRefresh
         .nextMarker("inputs", head)
         .getOrElse(throw new IllegalStateException("Schema adoption exhausted target transaction markers"))
@@ -273,7 +399,7 @@ private[commands] object SubscriptionSchemaChange {
         CommandLocalState.withDmlBypass {
           RefreshCommitEvidence.withIntent(spark, json.writeValueAsString(journal)) {
             DeltaWriteTransactions.fenced(head) {
-              write(target, kept, inserts, json.writeValueAsString(binding), txn)
+              write(target, kept, inserts, json.writeValueAsString(binding), txn, projection)
             }
           }
         }
@@ -310,16 +436,18 @@ private[commands] object SubscriptionSchemaChange {
     program.previous(Map(ClockedCdf.Property -> clock))
     cut.verify(spark)
     scope.verifyRoots(spark)
-    val encoded = DeltaInputs.adoptedProjection(spark, meta, rule, updated, written, receipt, scope)
+    val encoded =
+      if (projection) DeltaInputs.adoptedProjection(spark, meta, rule, updated, written, receipt, scope)
+      else DeltaInputs.adoptedInputs(spark, meta, prior, cut, rules, advanced, receipt, scope, previousMicros)
     val changed = meta.copy(
       sourceSchemaFingerprint = fingerprint,
       properties = (meta.properties - DeltaInputPlan.PortableProperty) ++
-        SourceReadColumns.properties(read, schemas) + (MvMetadata.DefinitionIdentityKey -> scope.digest)
+        readProperties + (MvMetadata.DefinitionIdentityKey -> scope.digest)
     )
     spark.catalog.refreshTable(MvCommandHelper.sqlIdent(meta.name))
     DeltaInputRefresh
       .result(changed, cut, after.version, encoded, clock, "incremental_executed", Some(Step), scope)
-      .copy(recovered = recovering && source.version > end)
+      .copy(recovered = recovering && captured.versions != ends)
   }
 
   private def write(
@@ -327,7 +455,8 @@ private[commands] object SubscriptionSchemaChange {
       kept: DataFrame,
       inserts: DataFrame,
       binding: String,
-      marker: DeltaInputRefresh.TxnMarker
+      marker: DeltaInputRefresh.TxnMarker,
+      projection: Boolean
   ): Unit = {
     val txn    = log.startTransaction(None, None)
     val before = txn.metadata
@@ -341,13 +470,24 @@ private[commands] object SubscriptionSchemaChange {
         )
       )
     )
-    // A one-for-one re-encoding is not a logical delete and reinsert. CDF must expose only the admitted tail.
-    val retired = txn.filterFiles().map(_.remove.copy(dataChange = false))
-    val rewritten = txn.writeFiles(kept).map {
-      case f: AddFile => f.copy(dataChange = false)
+    // For a non-invertible view the new bags can retire winners as well as add rows. Publish only net images.
+    val oldFiles = txn.filterFiles()
+    val images =
+      if (projection) Nil
+      else {
+        val kind     = CDCReader.CDC_TYPE_COLUMN_NAME
+        val deleted  = kept.exceptAll(inserts).withColumn(kind, lit("delete"))
+        val inserted = inserts.exceptAll(kept).withColumn(kind, lit("insert"))
+        val files    = txn.writeFiles(deleted.unionByName(inserted))
+        require(files.forall(_.isInstanceOf[AddCDCFile]), "Expected explicit schema migration change files")
+        files
+      }
+    val retired = oldFiles.map(_.remove.copy(dataChange = images.nonEmpty))
+    val rewritten = txn.writeFiles(if (projection) kept else inserts).map {
+      case f: AddFile => f.copy(dataChange = images.nonEmpty)
       case _          => throw new IllegalStateException("Unexpected change file while re-encoding a projection")
     }
-    val appended = txn.writeFiles(inserts)
+    val appended = if (projection) txn.writeFiles(inserts) else images
     val token    = SetTransaction(marker.appId, marker.version, Some(System.currentTimeMillis()))
     txn.commit(
       retired ++ rewritten ++ appended :+ token,

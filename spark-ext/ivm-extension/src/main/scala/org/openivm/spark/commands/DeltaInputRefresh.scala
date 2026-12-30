@@ -897,7 +897,7 @@ private[commands] object DeltaInputRefresh extends Logging {
   }
 
   /** Refreshes a view with a Delta subscription. `schemaDrift` reports a changed or widened input read and, for an
-    * eligible projection, the cut-specific approval needed to adopt it.
+    * eligible subscription, the cut-specific approval needed to adopt it.
     */
   def run(
       spark: SparkSession,
@@ -1010,7 +1010,11 @@ private[commands] object DeltaInputRefresh extends Logging {
 
   // A protocol upgrade can precede the widening. Report the metadata commit that changed the read field,
   // not the first protocol change or the version of a later append.
-  def changedFields(spark: SparkSession, meta: MvMetadata): Seq[SchemaChange] = {
+  def changedFields(
+      spark: SparkSession,
+      meta: MvMetadata,
+      expandedRead: Option[Map[String, Set[String]]] = None
+  ): Seq[SchemaChange] = {
     def fields(before: StructType, after: StructType, prefix: String): Vector[FieldChange] = {
       val old = before.fields.map(f => f.name -> f.dataType).toMap
       val now = after.fields.map(f => f.name -> f.dataType).toMap
@@ -1024,7 +1028,7 @@ private[commands] object DeltaInputRefresh extends Logging {
         }
       }
     }
-    val read = SourceReadColumns.recorded(meta).map(_.read).getOrElse(Map.empty)
+    val read = expandedRead.orElse(SourceReadColumns.recorded(meta).map(_.read)).getOrElse(Map.empty)
     json.readTree(meta.properties(Property)).get("sources").elements().asScala.toVector.flatMap { node =>
       val name                   = node.path("name").asText()
       val start                  = node.path("version").asLong(-1L)
@@ -1088,15 +1092,14 @@ private[commands] object DeltaInputRefresh extends Logging {
           throw inputChange(spark, meta, refused).getOrElse(refused)
         }
         drift match {
-          case SourceFingerprint.Changed(fingerprint)
+          case _: SourceFingerprint.Changed | _: SourceFingerprint.Widened
               if !resume && reviewed.isEmpty && upstream.isEmpty &&
-                skipsChangeCommits(meta) && SubscriptionSchemaChange.direct(query) =>
+                skipsChangeCommits(meta) && SubscriptionSchemaChange.supported(query) =>
             return SubscriptionSchemaChange.adopt(
               spark,
               meta,
               query,
               schemas,
-              fingerprint,
               profile,
               expectedScope,
               requireStrictReads,

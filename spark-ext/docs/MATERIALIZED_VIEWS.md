@@ -1742,7 +1742,7 @@ change all but the columns the
 view reads (see above). Column comments, and columns the view does not read,
 are not part of this contract. The error names the view, the input, the version and
 each change, and leaves the view and its cursors as they were. Except for the
-approved projection change below, a new contract needs `DROP MATERIALIZED VIEW`
+approved subscription change below, a new contract needs `DROP MATERIALIZED VIEW`
 and `CREATE`. For a
 renamed input column, `DeltaSourceChanges.ReadContractChange` reports the first
 incompatible Delta version and both names by column-mapping identity, even after
@@ -1756,7 +1756,11 @@ starts from the current source, not from the view's retained rows.
 unfiltered projection such as `SELECT k, v FROM events` over one skip-listed
 Delta input, a schema-evolving append can widen `SMALLINT` to `INT` or `INT`
 to `BIGINT` where Delta supports it, or append nullable fields to a projected
-struct. All refresh policies still refuse by default. Review the view, input,
+struct. A `UNION ALL` of projections and a partitioned `ROW_NUMBER` ranker
+with a `STRUCT(*)` tie-breaker can also adopt one changing input. The ranker
+can absorb a new nullable column at the end of the row it orders by. Every
+input must be skip-listed. Static predicates and clock lookbacks can stay in
+these two shapes. All refresh policies still refuse by default. Review the view, input,
 field types and Delta versions in `INCOMPATIBLE_VIEW_SCHEMA_CHANGE`. Only for
 the reviewed cut, use the digest in that refusal, in the same Spark session as
 the refresh:
@@ -1767,19 +1771,25 @@ REFRESH MATERIALIZED VIEW events_mv;
 RESET spark.openivm.deltaInputs.skipChangeCommits.acceptSchemaChange;
 ```
 
-Clear the setting even on failure. Another source commit invalidates the
-approval. A reset approval cannot substitute for it. The interval must contain
-only appends and their compatible metadata changes. A rename, removal,
-replacement, correction, narrowing, mapped column, expression, filter, join or
-aggregate is not eligible. Use a plain, unpartitioned and unclustered target
+Clear the setting even on failure. Another commit to **any** input invalidates
+the approval. A reset approval cannot substitute for it. The intervals must
+contain only appends and compatible metadata changes. A rename, removal,
+replacement, correction, narrowing, mapped column, join or aggregate is not
+eligible. Use a plain, unpartitioned and unclustered target
 without downstream incremental views, constraints or row tracking. The prior
 source cut and complete intervening log must still be available.
 
-The refresh re-encodes the **accepted view rows**, not the current source
-snapshot. Allow space for one rewrite of the target and retained state. The
-same Delta commit preserves the table ID, installs the schema and appends the
-new rows. Old struct fields keep their values; new fields on old rows are
-`NULL`. Only the appends appear in the target change feed. Check
+The refresh migrates **accepted rows**, not the current source snapshots.
+Allow space for one rewrite of the target and retained state. A direct
+projection keeps those rows in its target. A union or ranker must still have
+its per-input history: a retained copy or a readable prior snapshot plus its
+recorded compensation. The engine checks that those bags reproduce the old
+result at its recorded clock. A target-only history is insufficient here.
+
+One Delta commit preserves the table ID and installs the new schema. New
+nullable fields on old rows are `NULL`. Only net changes appear in the target
+change feed: inserts for a direct append, or, for example, a delete and an
+insert for a changed winner. Check
 `sources[].accepted_schema_change` on the adopting refresh. After a stop
 between the Delta commit and catalog publication, retry ordinary `REFRESH`:
 the recorded receipt and transaction prove the cut, so the retry publishes

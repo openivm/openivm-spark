@@ -112,6 +112,152 @@ class SubscriptionSchemaChangeSpec extends IvmParitySpecBase("subscription-schem
   it("publishes a nullable struct addition once after interruption, retaining null structs and duplicates") {
     adopt("scad_struct", nested = true)
   }
+  private def listed(body: => Unit): Unit = {
+    val key = FeatureGate.DeltaInputsSkipChangeCommitsDatabasesKey
+    sql("CREATE DATABASE IF NOT EXISTS scad_landing")
+    spark.conf.set(key, "scad_landing")
+    try body
+    finally spark.conf.unset(key)
+  }
+
+  private def verifyAdoption(
+      view: String,
+      digest: String,
+      cdf: String,
+      expected: String,
+      interrupt: Boolean = false
+  ): Unit = {
+    val before = state(view)
+    val target = DeltaLog.forTable(spark, mvDataLocation(view))
+    val id     = target.update().metadata.id
+    if (interrupt) {
+      val stopped = intercept[IllegalStateException] {
+        CommandConcurrencyInjection.withBeforeRefreshFinalize(throw new IllegalStateException("after union commit")) {
+          withApproval(digest)(refresh(view))
+        }
+      }
+      stopped.getMessage shouldBe "after union commit"
+      state(view)._1 shouldBe before._1
+      refresh(view)
+    } else withApproval(digest)(refresh(view)).getString(5) shouldBe "incremental_executed"
+    val after = state(view)
+    after._2 shouldBe before._2 + 1L
+    target.update().metadata.id shouldBe id
+    after._3 shouldBe before._3.keys.map(k => k -> DeltaTableVersion.requireLatest(spark, k)).toMap
+    after._1.properties(DeltaSourcePolicy.Property) should include(digest)
+    val changes = spark.read
+      .format("delta")
+      .option("readChangeFeed", "true")
+      .option("startingVersion", after._2)
+      .load(mvDataLocation(view))
+      .drop("_commit_version", "_commit_timestamp")
+    val images = spark.sql(cdf)
+    changes.exceptAll(images).count() shouldBe 0L
+    images.exceptAll(changes).count() shouldBe 0L
+    assertMvCorrect(view, expected)
+    refresh(view)
+    mvDataVersion(view) shouldBe after._2
+  }
+
+  it("adopts a widened UNION ALL branch and binds approval to the other retained branch too") {
+    listed {
+      val view = "scad_union_mv"
+      val (narrow, wide, large) =
+        if (spark.version.startsWith("3.")) ("SMALLINT", "INT", 70000L) else ("INT", "BIGINT", 3000000000L)
+      val tables = Seq("scad_landing.scad_west", "scad_landing.scad_east")
+      val day    = "date_format(current_date(),'yyyyMMdd')"
+      tables.foreach { t =>
+        sql(
+          s"CREATE TABLE $t USING DELTA AS SELECT CAST(k AS $narrow) AS k, '$t' AS region, $day AS d FROM VALUES (1), (1), (2) AS t(k)"
+        )
+      }
+      val query = tables
+        .map(t =>
+          s"SELECT k,region,d FROM $t WHERE d >= date_format(date_sub(current_date(), 7),'yyyyMMdd') AND region = '$t'"
+        )
+        .mkString(" UNION ALL ")
+      sql(
+        s"CREATE MATERIALIZED VIEW $view TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}'='$hash') REFRESH POLICY INCREMENTAL STRICT AS $query"
+      )
+      tables.foreach(t => sql(s"DELETE FROM $t WHERE k=1"))
+      refresh(view)
+      sql("ALTER TABLE scad_landing.scad_west SET TBLPROPERTIES ('delta.enableTypeWidening'='true')")
+      val appended = s"SELECT CAST($large AS $wide) AS k, 'scad_landing.scad_west' AS region, $day AS d"
+      spark
+        .sql(appended)
+        .write
+        .format("delta")
+        .mode("append")
+        .option("mergeSchema", "true")
+        .saveAsTable("scad_landing.scad_west")
+      val first = review(view)
+      sql(s"INSERT INTO scad_landing.scad_east SELECT 3,'scad_landing.scad_east',$day")
+      val digest = withApproval(first)(review(view))
+      digest should not be first
+      val expected = tables
+        .map(t => s"SELECT CAST(k AS $wide) AS k,'$t' AS region,$day AS d FROM VALUES (1),(1),(2) AS t(k)")
+        .mkString(" UNION ALL ") + s" UNION ALL $appended UNION ALL SELECT 3,'scad_landing.scad_east',$day"
+      verifyAdoption(
+        view,
+        digest,
+        s"SELECT *, 'insert' AS _change_type FROM ($appended UNION ALL SELECT 3,'scad_landing.scad_east',$day)",
+        expected,
+        interrupt = true
+      )
+      val published = state(view)
+      val back      = java.time.Instant.now().minusSeconds(5L * 86400L)
+      val refused   = intercept[Exception](EvaluationClock.withFixedClock(back)(refresh(view)))
+      Iterator
+        .iterate(refused: Throwable)(_.getCause)
+        .takeWhile(_ != null)
+        .map(_.getMessage)
+        .mkString("\n") should include(RetainedFloor.ClockRegression)
+      state(view) shouldBe published
+      sql("DELETE FROM scad_landing.scad_west WHERE k=2")
+      sql(s"INSERT INTO scad_landing.scad_east SELECT 4,'scad_landing.scad_east',$day")
+      refresh(view)
+      assertMvCorrect(view, expected + s" UNION ALL SELECT 4,'scad_landing.scad_east',$day")
+    }
+  }
+
+  it("retains a deleted winner and publishes just the changed rank after STRUCT(*) evolves") {
+    listed {
+      val view  = "scad_rank_mv"
+      val day   = "date_format(current_date(),'yyyyMMdd')"
+      val table = "scad_landing.scad_rank_events"
+      sql(
+        s"CREATE TABLE $table USING DELTA AS SELECT k, $day AS yearmonthdate, pulled, named_struct('a',v) AS payload FROM VALUES (1,1,7),(2,1,5),(2,2,6) AS t(k,pulled,v)"
+      )
+      val query = s"""WITH ranked AS (SELECT k,yearmonthdate,payload.a AS v,
+        |ROW_NUMBER() OVER(PARTITION BY k,yearmonthdate ORDER BY pulled DESC, STRUCT(*)) AS rn
+        |FROM $table WHERE yearmonthdate >= date_format(date_sub(current_date(),7),'yyyyMMdd'))
+        |SELECT k,yearmonthdate,v FROM ranked WHERE rn=1""".stripMargin
+      sql(
+        s"CREATE MATERIALIZED VIEW $view TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}'='$hash') REFRESH POLICY INCREMENTAL STRICT AS $query"
+      )
+      sql(s"DELETE FROM $table WHERE k=1")
+      refresh(view)
+      val append = s"SELECT 2 AS k,$day AS yearmonthdate,3 AS pulled,named_struct('a',8,'extra','new') AS payload"
+      spark.sql(append).write.format("delta").mode("append").option("mergeSchema", "true").saveAsTable(table)
+      val expected = s"SELECT 1 AS k,$day AS yearmonthdate,7 AS v UNION ALL SELECT 2,$day,8"
+      verifyAdoption(view, review(view), s"SELECT 2,$day,6,'delete' UNION ALL SELECT 2,$day,8,'insert'", expected)
+      sql(s"DELETE FROM $table WHERE k=2")
+      sql(s"INSERT INTO $table SELECT 3,$day,4,named_struct('a',9,'extra',NULL)")
+      refresh(view)
+      val next = expected + s" UNION ALL SELECT 3,$day,9"
+      assertMvCorrect(view, next)
+      val extra =
+        s"SELECT 3 AS k,$day AS yearmonthdate,5 AS pulled,named_struct('a',10,'extra','ok') AS payload,'tag' AS tie"
+      spark.sql(extra).write.format("delta").mode("append").option("mergeSchema", "true").saveAsTable(table)
+      verifyAdoption(
+        view,
+        review(view),
+        s"SELECT 3,$day,9,'delete' UNION ALL SELECT 3,$day,10,'insert'",
+        expected + s" UNION ALL SELECT 3,$day,10"
+      )
+    }
+  }
+
   it("leaves a projection and its cursors unchanged without approval and rejects a stale cut") {
     val (source, view, _, appended) = fixture("scad_stale", nested = true)
     val digest                      = review(view)

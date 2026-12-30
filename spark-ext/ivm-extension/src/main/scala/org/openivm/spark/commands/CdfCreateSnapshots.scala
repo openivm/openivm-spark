@@ -136,8 +136,8 @@ private[spark] object CdfCreateSnapshots {
       previous.getOrElse(atVersions(batches.map(b => b.baseTable -> b.startVersionExclusive).toMap))
 
     private[commands] def atSchema(source: Source): Captured = {
-      require(sources.size == 1 && sources.head.name == source.name)
-      new Captured(Seq(source), locked, paths = paths)
+      require(sources.count(_.name == source.name) == 1)
+      new Captured(sources.map(s => if (s.name == source.name) source else s), locked, paths = paths)
     }
 
     def atVersions(versions: Map[String, Long]): Captured =
