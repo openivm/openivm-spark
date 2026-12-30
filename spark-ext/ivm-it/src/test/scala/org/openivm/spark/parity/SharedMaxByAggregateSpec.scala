@@ -76,7 +76,18 @@ class SharedMaxByAggregateSpec extends IvmParitySpecBase("shared-max-by-aggregat
       "INSERT INTO max_by_events VALUES ('a', 1, 0, 27), ('b', 1, 25, 30), ('x', 2, 3, 5), ('x', 2, 3, 5), (NULL, 2, 9, 9), ('w', 1, 4, 8), ('g', 2, 0, NULL)"
     )
     val scalarRank = differentFilters.replace("named_struct('seq', sequence)", "sequence")
-    for (appendQuery <- Seq(differentFilters, scalarRank)) {
+    // The native refresh SQL can project new names for the driving key
+    // and both winners before joining the next aggregate.
+    val renamed = differentFilters.take(differentFilters.indexOf("SELECT b.key")) +
+      """SELECT j.driving_key AS key, j.latest.sequence, j.latest.latest_physical, j.latest.latest_logical,
+        |       j.picked.physical AS physical, j.picked.sequence AS physical_sequence,
+        |       l.winner.logical AS logical, l.winner.sequence AS logical_sequence
+        |FROM (SELECT b.key AS driving_key, b.winner AS latest, p.winner AS picked
+        |      FROM base b LEFT JOIN physical p ON b.key = p.key) j
+        |LEFT JOIN logical l ON j.driving_key = l.key""".stripMargin
+    val computed = renamed.replace("b.key AS driving_key", "upper(b.key) AS driving_key")
+    SharedMaxByAggregateRule.keyedRecompute(spark, computed, spark.table("max_by_events"), signed) shouldBe empty
+    for (appendQuery <- Seq(differentFilters, scalarRank, renamed)) {
       var repaired = Option.empty[Boolean]
       val (appendKeys, appendRows) = SharedMaxByAggregateRule
         .keyedRecompute(
