@@ -10,7 +10,7 @@ import org.apache.spark.sql.types.StructType
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 object ManagedCreateDiscoveryDisk {
-  @volatile var onListing: Path => Unit = (_: Path) => ()
+  @volatile var onMkdir: Path => Unit   = (_: Path) => ()
   @volatile var onMissing: Path => Unit = (_: Path) => ()
   @volatile var onLog: Path => Unit     = (_: Path) => ()
 }
@@ -21,11 +21,14 @@ class ManagedCreateDiscoveryDisk extends LocalFileSystem {
     if (!exists) ManagedCreateDiscoveryDisk.onMissing(path)
     exists
   }
+  override def mkdirs(path: Path): Boolean = {
+    val result = super.mkdirs(path)
+    ManagedCreateDiscoveryDisk.onMkdir(path)
+    result
+  }
   override def listStatus(path: Path): Array[FileStatus] = {
     if (path.getName == "_delta_log") ManagedCreateDiscoveryDisk.onLog(path)
-    val files = super.listStatus(path)
-    ManagedCreateDiscoveryDisk.onListing(path)
-    files
+    super.listStatus(path)
   }
 
 }
@@ -133,22 +136,22 @@ class ManagedCreateDiscoverySpec extends IvmParitySpecBase("managed-create-disco
     val fs       = location.getFileSystem(spark.sessionState.newHadoopConf())
     fs.mkdirs(location) shouldBe true
     sql(s"CREATE TABLE $src(k INT) USING DELTA")
-    val won    = new AtomicBoolean()
-    val listed = new AtomicBoolean()
+    val won      = new AtomicBoolean()
+    val prepared = new AtomicBoolean()
     try {
-      ManagedCreateDiscoveryDisk.onListing = { path =>
-        if (path.getName == view) listed.set(true)
+      ManagedCreateDiscoveryDisk.onMkdir = { path =>
+        if (path.getName == "_ivm-create-residue") prepared.set(true)
       }
       ManagedCreateDiscoveryDisk.onMissing = { path =>
         if (
-          listed
+          prepared
             .get() && path.getName == "_delta_log" && path.getParent.getName == view && won.compareAndSet(false, true)
         )
           sql("SELECT 77 AS k").write.format("delta").mode("append").save(location.toString)
       }
       intercept[Exception](sql(s"CREATE MATERIALIZED VIEW $view AS SELECT k FROM $src").collect())
     } finally {
-      ManagedCreateDiscoveryDisk.onListing = (_: Path) => ()
+      ManagedCreateDiscoveryDisk.onMkdir = (_: Path) => ()
       ManagedCreateDiscoveryDisk.onMissing = (_: Path) => ()
     }
     won.get() shouldBe true
