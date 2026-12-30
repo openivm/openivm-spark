@@ -168,6 +168,16 @@ class LocatedReplaceCdfSpec extends IvmParitySpecBase("located-replace") with Cd
     input.ran("_domain_stage") shouldBe false
     input.after shouldBe input.before + 1
 
+    // Most accounts move to a household with the same values, so no row of the view changes and nothing is written.
+    sql(
+      "INSERT INTO lrw_households SELECT household + 10, hkey, name FROM lrw_households WHERE household BETWEEN 0 AND 9"
+    )
+    refresh(view, body)
+    sql("UPDATE lrw_matches SET household = household + 10 WHERE account % 10 < 8")
+    val same = refresh(view, body)
+    same.ran("_whole_view_stage") shouldBe true
+    same.after shouldBe same.before
+
     // The next refresh reads the rewritten view as usual.
     sql("UPDATE lrw_matches SET household = 9 WHERE account = 1001")
     refresh(view, body).ran("_whole_view_stage") shouldBe false

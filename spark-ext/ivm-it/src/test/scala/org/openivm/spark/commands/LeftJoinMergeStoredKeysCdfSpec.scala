@@ -140,7 +140,7 @@ class LeftJoinMergeStoredKeysCdfSpec extends IvmParitySpecBase("left-join-merge-
     // The default member changes the rows of the others, which are most of the view, so no MERGE reads it.
     sql("UPDATE ljm_households SET hkey = 8 WHERE household = -1")
     val most = refresh()
-    most.steps("left_join_execution_scope") should startWith("scope=whole_view;by=owners;")
+    most.steps("left_join_whole_view") should startWith("by=owners;written=true;")
     most.joins shouldBe empty
 
     sql(s"REFRESH MATERIALIZED VIEW $view EXPECT QUERY HASH '$hash' IF EXISTS")

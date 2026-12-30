@@ -593,7 +593,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
 
   /** A staged key set too large to broadcast, with its row count for the filter that stands in for the broadcast. */
   private def unmeasuredKeys(frame: DataFrame, count: Long): DataFrame = {
-    if (count <= MaxFilterKeys) frame.queryExecution.analyzed match {
+    frame.queryExecution.analyzed match {
       case leaf: LogicalRDD => leaf.setTagValue(KeyCount, count)
       case _                => ()
     }
@@ -604,6 +604,29 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
   private val WholeViewMinRows = 100000L
   // The owners' stored rows are counted only where their number of keys makes a majority plausible.
   private val WholeViewProbeFraction = 0.05
+
+  // One in this many rows, chosen by the hash of their values, tells what share of a view changed.
+  private val ChangeSample = 16
+
+  /** Whether more than half of the rows of `fresh` are not in `stored`, by a sample. Only the choice of a write may
+    * depend on it.
+    */
+  private def mostlyDiffers(fresh: DataFrame, stored: DataFrame): Boolean = {
+    import org.apache.spark.sql.functions.{col, greatest, lit, pmod, sum, xxhash64}
+    val columns = stored.columns.toSeq.map(c => col(DistinctPresence.quote(c)))
+    def sample(rows: DataFrame, sign: Long) = rows
+      .select(xxhash64(columns: _*).as("hash"))
+      .where(pmod(col("hash"), lit(ChangeSample)) === 0)
+      .withColumn("current", lit(if (sign > 0) 1L else 0L))
+      .withColumn("sign", lit(sign))
+    val row = sample(fresh, 1L)
+      .union(sample(stored, -1L))
+      .groupBy("hash")
+      .agg(sum("sign").as("net"), sum("current").as("current"))
+      .agg(sum(greatest(col("net"), lit(0L))), sum("current"))
+      .head()
+    !row.isNullAt(0) && row.getLong(0) * 2 > row.getLong(1)
+  }
 
   /** At most how many rows `keys` holds, where every input of it is staged. */
   private def keyCount(keys: LogicalPlan): Option[Long] = keys match {
@@ -4762,40 +4785,48 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       // One new row can change every row of a large owner. Where the owners hold most of the view, computing it once
       // costs less than reading, comparing and replacing the rows of the owners.
       lazy val total = stored.count()
-      def writeWhole(reason: String): Unit = {
-        val fresh = planner.stage(planner.wholeView, s"${kind}_whole_view", forWrite = true)
+      lazy val whole = ordinal.isEmpty && groupedOwner.isEmpty && planner.extrema.isEmpty &&
+        table.schema.forall(f => CdfNetChangeGrouping.supports(f.dataType)) && total >= WholeViewMinRows
+      // A view whose owners were selected without a change to most of its rows keeps them, so that the views that read
+      // its feed see only what changed.
+      def writeWhole(reason: String): Boolean = {
+        val rows  = planner.wholeView
+        val fresh = planner.stage(ranged(rows).getOrElse(rows), s"${kind}_whole_view", forWrite = true)
         require(
           UnionRepairKeys.matches(spark.emptyDataFrame, fresh.rows, table.schema),
           "Window output schema changed"
         )
-        verifyTarget()
-        replace(spark.emptyDataFrame, sized(fresh.rows, fresh.bytes), fresh.singleWriter, false, _ => false)
-        profile.appendStep(s"${kind}_execution_scope", s"scope=whole_view;by=$reason;selected_rows=${fresh.size}", 0L)
+        val differs = profile.timeStep(s"${kind}_whole_view_sample")(mostlyDiffers(fresh.rows, stored))
+        if (differs) {
+          verifyTarget()
+          replace(spark.emptyDataFrame, sized(fresh.rows, fresh.bytes), fresh.singleWriter, false, _ => false)
+        }
+        profile.appendStep(
+          s"${kind}_whole_view",
+          s"by=$reason;written=$differs;rows=${fresh.size}",
+          0L
+        )
+        differs
       }
-      if (ordinal.isEmpty && planner.mostlyChanged(WholeViewMinRows) && total >= WholeViewMinRows) {
-        writeWhole("input")
-        return
-      }
+      def ranged(rows: DataFrame): Option[DataFrame] =
+        if (window && FeatureGate.windowSnapshotCacheEnabled(spark)) PrefixRangeMin(rows).map { faster =>
+          profile.appendStep("window_prefix_range_min", "", 0L)
+          faster
+        }
+        else None
+      val byInput = planner.mostlyChanged(WholeViewMinRows) && whole
+      if (byInput && writeWhole("input")) return
       val Slice(keys, scoped, writeFields, marker) =
         planner.scoped(table.schema, leadingOwner(ordinal, groupedOwner), emptyOrdinal)
       planner.lookupNet.foreach(detail => profile.appendStep(s"${kind}_lookup_net", detail, 0L))
       prove(comparableResult(stored.schema, writeFields), "Unsupported window result schema")
-      val optimized =
-        if (window && FeatureGate.windowSnapshotCacheEnabled(spark)) PrefixRangeMin(scoped).map { rows =>
-          profile.appendStep("window_prefix_range_min", "", 0L)
-          rows
-        }
-        else None
-      val most = ordinal.isEmpty && planner.extrema.isEmpty &&
-        keyCount(keys.queryExecution.analyzed).exists(_ >= WholeViewMinRows * WholeViewProbeFraction) &&
-        total >= WholeViewMinRows && {
-          val affected = profile.timeStep(s"${kind}_affected_count")(UnionRepairKeys.restrict(stored, keys).count())
-          affected > total * LeftJoinKeyedRepairGuard.MaxAffectedFraction
-        }
-      if (most) {
-        writeWhole("owners")
-        return
+      val most = !byInput && keyCount(keys.queryExecution.analyzed)
+        .exists(_ >= WholeViewMinRows * WholeViewProbeFraction) && whole && {
+        val affected = profile.timeStep(s"${kind}_affected_count")(UnionRepairKeys.restrict(stored, keys).count())
+        affected > total * LeftJoinKeyedRepairGuard.MaxAffectedFraction
       }
+      if (most && writeWhole("owners")) return
+      val optimized = ranged(scoped)
       // A ranked view writes these rows too when no suffix restages them, so they are measured either way.
       val selected = planner.stage(
         optimized.getOrElse(scoped),
