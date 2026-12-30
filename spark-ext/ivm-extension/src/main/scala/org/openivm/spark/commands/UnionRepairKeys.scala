@@ -6,6 +6,7 @@ import org.apache.spark.sql.catalyst.expressions.{
   And,
   Attribute,
   AttributeMap,
+  AttributeSet,
   CaseWhen,
   Cast,
   Coalesce,
@@ -14,11 +15,16 @@ import org.apache.spark.sql.catalyst.expressions.{
   Explode,
   Expression,
   GetStructField,
+  GreaterThan,
   Literal,
   RLike,
   Md5,
   Sha2,
   Stack,
+  SpecifiedWindowFrame,
+  UnboundedFollowing,
+  UnboundedPreceding,
+  WindowExpression,
   PredicateHelper
 }
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, Complete, Count, Max, MaxBy, Min}
@@ -26,7 +32,7 @@ import org.apache.spark.sql.catalyst.optimizer.InlineCTE
 import org.apache.spark.sql.catalyst.plans.{Cross, ExistenceJoin, FullOuter, Inner, LeftAnti, LeftOuter, LeftSemi}
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
-import org.apache.spark.sql.types.{BooleanType, DataType, StringType, StructType}
+import org.apache.spark.sql.types.{BooleanType, DataType, LongType, StringType, StructType}
 import scala.util.control.NonFatal
 
 /** Derive repair keys for UNION ALL queries and joined window partitions.
@@ -65,6 +71,56 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
       def expand(e: Expression) = through(e, p.output, p.projectList)
       functionOf(expand(key), w.partitionSpec.map(expand))
     case _ => functionOf(key, w.partitionSpec)
+  }
+
+  private def countsPartition(e: Expression): Boolean = strip(e) match {
+    case WindowExpression(AggregateExpression(Count(args), Complete, false, None, _), spec) =>
+      args.nonEmpty && args.forall {
+        case Literal(value, _) => value != null
+        case _                 => false
+      } && (spec.frameSpecification match {
+        case SpecifiedWindowFrame(_, UnboundedPreceding, UnboundedFollowing) => true
+        case _                                                               => false
+      })
+    case _ => false
+  }
+
+  // A whole-partition COUNT(*) is positive on every emitted row, even for a NULL partition key.
+  // If a group reads the count only through that guard, its fact images need not repair peers.
+  private def throughCountGuard(group: Aggregate, groupKey: Expression): Option[(LogicalPlan, Expression)] = {
+    def descend(
+        node: LogicalPlan,
+        key: Expression,
+        used: AttributeSet,
+        positive: AttributeSet
+    ): Option[(LogicalPlan, Expression)] = node match {
+      case a: SubqueryAlias => descend(a.child, key, used, positive)
+      case f: Filter =>
+        val (guards, other) = splitConjunctivePredicates(f.condition).partition {
+          case GreaterThan(_: Attribute, Literal(0L, _))                                             => true
+          case GreaterThan(_: Attribute, c: Cast) if c.dataType == LongType && c.child == Literal(0) => true
+          case _                                                                                     => false
+        }
+        descend(f.child, key, used ++ AttributeSet(other), positive ++ AttributeSet(guards.flatMap(_.references)))
+      case p: Project =>
+        val needed             = p.projectList.filter(e => used.contains(e.toAttribute))
+        val tested             = p.projectList.filter(e => positive.contains(e.toAttribute)).map(strip)
+        val (direct, computed) = tested.partition(_.isInstanceOf[Attribute])
+        descend(
+          p.child,
+          through(key, p.output, p.projectList),
+          AttributeSet((needed ++ computed).flatMap(_.references)),
+          AttributeSet(direct.collect { case a: Attribute => a })
+        )
+      case w: Window
+          if w.windowExpressions.exists(e => positive.contains(e.toAttribute)) &&
+            w.windowExpressions.forall { e =>
+              !used.contains(e.toAttribute) && (!positive.contains(e.toAttribute) || countsPartition(e))
+            } && key.references.subsetOf(w.child.outputSet) =>
+        Some(w.child -> key)
+      case _ => None
+    }
+    descend(group.child, groupKey, group.references, AttributeSet.empty)
   }
 
   def equalities(
@@ -165,6 +221,12 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
       equalities(join, side).collect { case (a: Attribute, b, safe) => (a, b, safe) }
     val joins   = root.collect { case j: Join => j }
     val windows = root.collect { case w: Window => w }
+    // A dimension can reach every day of its owner. When the fact also changed, enumerate those
+    // keys on the pinned preserved side; fact images already cover vanished or moved resource-days.
+    val mixedCountGroups = bindCalendar.nonEmpty && eligibleKeys.isEmpty && changedSources.size > 1 &&
+      root.exists(_.isInstanceOf[Union]) && windows.nonEmpty && windows.forall(
+        _.windowExpressions.forall(countsPartition)
+      )
     val partitionRepair =
       windowSlice && bindCalendar.nonEmpty && eligibleKeys.nonEmpty && windows.nonEmpty && !useCurrentOwner
     // A changed direct fact can be bounded by its groups only if the
@@ -316,7 +378,9 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
             case _ =>
               require(!childKey.exists(_.isInstanceOf[AggregateExpression]))
               require(functionOf(childKey, a.groupingExpressions))
-              trace(a.child, childKey)
+              val local =
+                if (bindCalendar.nonEmpty && !filterDistinctImages) throughCountGuard(a, childKey) else None
+              local.fold(trace(a.child, childKey)) { case (input, key) => trace(input, key) }
           }
         case w: Window if partitionLocal(w, key, windowSlice) =>
           trace(w.child, key)
@@ -429,7 +493,12 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
                       key.references.subsetOf(owner.outputSet)
                   )
                   Lookup(owner, id, key)
-                } else if (rankedLookup || (windowSlice && !partitionRepair && owner.exists(_.isInstanceOf[Window])))
+                } else if (
+                  rankedLookup || (windowSlice && !partitionRepair &&
+                    !(mixedCountGroups && own.nonEmpty && j.joinType == LeftOuter) && owner.exists(
+                      _.isInstanceOf[Window]
+                    ))
+                )
                   beforeRank(owner, id, key, nonNull = windowSlice && !nullSafe)
                 else {
                   // Prior LEFT JOINs can repeat preserved rows, but never
