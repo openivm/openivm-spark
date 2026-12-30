@@ -149,4 +149,27 @@ class CalendarRankingCdfSpec extends IvmParitySpecBase("calendar-ranking") with 
     reason(sqlText.replace("SELECT key_name, id", "SELECT key_name, id, current_date() AS d")) shouldBe
       Some(ClockWindow.Reason)
   }
+
+  it("uses the same source versions for windowed UNION owner discovery and lookup repair") {
+    def arm(i: Int): String = {
+      sql(s"CREATE TABLE facts$i(d INT,k INT) USING DELTA")
+      sql(s"CREATE TABLE keys$i(k INT,v STRING) USING DELTA")
+      sql(s"INSERT INTO facts$i VALUES (1,1),(1,1),(1,2),(2,NULL)")
+      sql(s"INSERT INTO keys$i VALUES (1,'a'),(1,'a'),(2,'b')")
+      s"""SELECT $i AS kind,f.d,MAX(f.total) AS total,COUNT(DISTINCT b.v) AS matched
+         |FROM (SELECT d,k,SUM(COUNT(*)) OVER (PARTITION BY d) AS total FROM facts$i GROUP BY d,k) f
+         |LEFT JOIN (SELECT DISTINCT k,v FROM keys$i) b ON f.k=b.k GROUP BY f.d""".stripMargin
+    }
+    val q = Seq(arm(1), arm(2)).mkString(" UNION ALL ")
+    sql(s"CREATE MATERIALIZED VIEW totals REFRESH POLICY INCREMENTAL STRICT AS $q")
+    sql("INSERT INTO facts1 VALUES (1,3),(3,2)")
+    sql("INSERT INTO keys1 VALUES (3,'c')")
+    sql("DELETE FROM keys2 WHERE k=1")
+    refreshMv("totals")
+    assertMvCorrect("totals", q)
+    sql("DELETE FROM facts2 WHERE d=2")
+    sql("UPDATE keys1 SET v='b' WHERE k=1")
+    refreshMv("totals")
+    assertMvCorrect("totals", q)
+  }
 }
