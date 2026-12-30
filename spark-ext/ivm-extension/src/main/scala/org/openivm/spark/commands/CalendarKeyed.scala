@@ -529,6 +529,7 @@ private[commands] object CalendarKeyed extends PredicateHelper {
   ) extends Plan {
     override val byteExactOrder: Boolean = ordinal.exists(_.order.exists(k => frozen.schema(k).dataType == StringType))
     private val numberedHistory          = orderedRows(frozen) || historyJoin(frozen)
+    private val joinedLookup             = joinedGroups(frozen)
     private val groupedLookup            = groupedInterval(frozen) || projectedGroups(frozen)
     val reason =
       if (extrema.nonEmpty) "timestamp_boundary_repair"
@@ -538,7 +539,7 @@ private[commands] object CalendarKeyed extends PredicateHelper {
       else if (projected.isDefined) "keyed_clock_repair"
       else if (boundaries.nonEmpty) "calendar_keyed_repair"
       else if (numberedHistory) "ordered_partition_repair"
-      else if (joinedGroups(frozen) || groupedLookup) "scoped_group_repair"
+      else if (joinedLookup || groupedLookup) "scoped_group_repair"
       else if (frozen.isInstanceOf[Union]) "union_partition_repair"
       else if (
         frozen.exists {
@@ -579,7 +580,7 @@ private[commands] object CalendarKeyed extends PredicateHelper {
       // Bound the key probe separately so payload joins keep their parallelism.
       val localLookup =
         // A windowed UNION probes each arm for changed owners and reads it again for the replacement.
-        spark.sparkContext.isLocal && (flag.nonEmpty || ordinal.nonEmpty || groupedLookup || dateLookups ||
+        spark.sparkContext.isLocal && (flag.nonEmpty || ordinal.nonEmpty || groupedLookup || joinedLookup || dateLookups ||
           (ranked && frozen.isInstanceOf[Union]))
       val reuseLookups =
         (spark.sparkContext.isLocal && (numberedHistory || ordinal.exists(_.clock.isEmpty))) || frozen.exists {
