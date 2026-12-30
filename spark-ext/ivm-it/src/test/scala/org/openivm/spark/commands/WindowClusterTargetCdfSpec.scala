@@ -143,11 +143,11 @@ class WindowClusterTargetCdfSpec extends IvmParitySpecBase("window-cluster-targe
          |JOIN ${prefix}_owner o ON f.k = o.k LEFT JOIN ${prefix}_match t ON o.h = t.h
          |LEFT JOIN ${prefix}_member m ON COALESCE(t.m,-1) = m.h""".stripMargin
     val shapes = Seq(
-      "window" -> s"""SELECT f.k, f.ts, COALESCE(m.v, 1) AS v FROM ($ranked) f
+      "window" -> s"""SELECT f.k, f.ts AS path, COALESCE(m.v, 1) AS v FROM ($ranked) f
                      |JOIN ${prefix}_owner o ON f.k = o.k LEFT JOIN ${prefix}_member m ON COALESCE(o.h,-1) = m.h""".stripMargin,
       "left_join" -> lookup("owner")
     )
-    val queries = if (vectors) Seq("left_join" -> lookup("owner"), "path" -> lookup("path")) else shapes
+    val queries = if (vectors) shapes :+ ("path" -> lookup("path")) else shapes
     queries.foreach { case (kind, body) =>
       sql(
         s"CREATE MATERIALIZED VIEW ${prefix}_$kind TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}'='$hash') " +
@@ -161,14 +161,20 @@ class WindowClusterTargetCdfSpec extends IvmParitySpecBase("window-cluster-targe
       val before = mvDataVersion(view)
       val head   = DeltaLog.forTable(spark, new Path(path)).update()
       DeletionVectorUtils.deletionVectorsWritable(head) shouldBe vectors
-      if (kind == "path") head.metadata.schema.fieldNames.toSeq should contain("path")
       val receipt = sql(s"REFRESH MATERIALIZED VIEW $view EXPECT QUERY HASH '$hash' IF EXISTS").head()
       val steps =
         RefreshProfileCatalog.scanAll(spark).filter(_.refreshId == receipt.getAs[String]("refresh_id")).map(_.stepName)
-      if (kind == "path") {
-        steps should contain("left_join_slice_merge")
-        steps should not contain "left_join_located_replace"
-      } else steps should contain(s"${kind}_located_replace")
+      val repair = if (kind == "path") "left_join" else kind
+      steps should contain(s"${repair}_located_replace")
+      if (vectors && kind != "left_join") {
+        head.metadata.schema.fieldNames.toSeq should contain("path")
+        DeltaLog
+          .forTable(spark, new Path(path))
+          .update()
+          .allFiles
+          .collect()
+          .forall(_.deletionVector == null) shouldBe true
+      }
       mvDataVersion(view) shouldBe before + 1L
       assertMvCorrect(view, body)
       val feed =

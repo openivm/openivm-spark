@@ -4869,7 +4869,8 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       }
       // A small target and a measured repair fit one writer even when the scan ran on executors.
       val conf          = spark.sessionState.conf
-      val compactWindow = window && !DeletionVectorUtils.deletionVectorsWritable(head)
+      val copyOnWrite   = !conf.getConf(DeltaSQLConf.MERGE_USE_PERSISTENT_DELETION_VECTORS)
+      val compactWindow = window && (copyOnWrite || !DeletionVectorUtils.deletionVectorsWritable(head))
       val compactRepair =
         !spark.sparkContext.isLocal && (compactWindow || meta.refreshType == RefreshTypeCode.SimpleProjection) &&
           conf.getConf(DeltaSQLConf.DELTA_COLLECT_STATS) &&
@@ -4880,7 +4881,14 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         if (ordinal.nonEmpty || planner.extrema.nonEmpty || !keys.columns.forall(writeFields.contains)) None
         else
           LocatedReplace
-            .locate(stored, head, fresh.size, allowDistributed = compactRepair, wholeKeys = true)
+            .locate(
+              stored,
+              head,
+              fresh.size,
+              allowDistributed = compactRepair,
+              wholeKeys = true,
+              compactCopy = compactRepair && copyOnWrite
+            )
             .map(rows => planner.stage(UnionRepairKeys.restrict(rows, keys), s"${kind}_stored_rows"))
       val (current, prior) = ordinal.flatMap(_.suffix(keys, fresh.rows, stored)) match {
         case Some((tail, numbered, offset)) =>

@@ -83,7 +83,9 @@ window and left-join repairs when the target snapshot and measured output
 fit the smaller of the file-open and scan-partition byte budgets and Delta
 collects file row counts. Small distributed left-join repairs can also use
 row positions on deletion-vector targets when Delta supports persistent
-merge vectors and metadata row indexes.
+merge vectors and metadata row indexes. When persistent merge vectors are
+disabled, a compact whole-key repair can use copy-on-write on a vector-capable
+table only if no active file has a deletion vector.
 Survivors are rewritten as data, not as changes. A bounded replacement and
 its change feed are still published in one Delta commit; larger or unsupported
 rewrites keep using Delta MERGE.
