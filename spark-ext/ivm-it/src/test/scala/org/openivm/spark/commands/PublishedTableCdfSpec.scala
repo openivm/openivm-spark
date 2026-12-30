@@ -1,14 +1,16 @@
 package org.openivm.spark.commands
 
 import org.apache.spark.sql.delta.Snapshot
+import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.delta.actions.{AddFile, RemoveFile}
 import org.openivm.spark.common.{DeltaTableVersion, FeatureGate, MvCatalog, MvMetadata, RefreshTypeCode}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 class PublishedTableCdfSpec extends IvmParitySpecBase("published-table") with CdfMode {
-  override protected def extraSparkConf: Map[String,String] = Map(
-    "spark.databricks.delta.stats.collect" -> "true",
-    FeatureGate.StateSyncAsyncEnabledKey -> "false"
+  override protected def extraSparkConf: Map[String, String] = Map(
+    "spark.databricks.delta.stats.collect"                   -> "true",
+    DeltaSQLConf.DELETION_VECTORS_USE_METADATA_ROW_INDEX.key -> "true",
+    FeatureGate.StateSyncAsyncEnabledKey                     -> "false"
   )
   private def head(table: String): Snapshot = DeltaTableVersion.registeredDeltaLogOption(spark, table).get.update()
   private def meta(view: String): MvMetadata =
@@ -121,11 +123,13 @@ class PublishedTableCdfSpec extends IvmParitySpecBase("published-table") with Cd
     val first = "SELECT k,v FROM pub23_src WHERE k=1"
     val next  = "SELECT k,v FROM pub23_src WHERE k>1"
     sql(publish(view, out, first))
-    val before = head(out)
-    val old    = meta(view).properties(MvMetadata.TargetDeltaTableIdKey)
+    val before  = head(out)
+    val old     = meta(view).properties(MvMetadata.TargetDeltaTableIdKey)
     val replace = publish(view, out, next).replace("CREATE MATERIALIZED", "CREATE OR REPLACE MATERIALIZED")
     intercept[IllegalStateException] {
-      CommandConcurrencyInjection.withPublicationPoint(committed => if (!committed) throw new IllegalStateException("stop handoff"))(sql(replace))
+      CommandConcurrencyInjection.withPublicationPoint(committed =>
+        if (!committed) throw new IllegalStateException("stop handoff")
+      )(sql(replace))
     }.getMessage should include("stop handoff")
     head(out).version shouldBe before.version
     assertMvCorrect(out, first)
@@ -185,8 +189,9 @@ class PublishedTableCdfSpec extends IvmParitySpecBase("published-table") with Cd
     sql("CREATE TABLE pub564_skip_src(k INT,v INT) USING DELTA")
     sql("INSERT INTO pub564_skip_src VALUES (1,10),(2,20)")
     val query = "SELECT k,v FROM pub564_skip_src WITH ('changeFeedMode'='log','skipChangeCommits'='true')"
-    val hash = RetypeStopRestart.Hash
-    val ddl = publish("pub564_skip_mv", "pub564_skip", query, s",'${MaterializedViewLifecycle.QueryHashKey}'='$hash'").replace("VIEW ", "VIEW IF NOT EXISTS ")
+    val hash  = RetypeStopRestart.Hash
+    val ddl = publish("pub564_skip_mv", "pub564_skip", query, s",'${MaterializedViewLifecycle.QueryHashKey}'='$hash'")
+      .replace("VIEW ", "VIEW IF NOT EXISTS ")
     sql(ddl)
     sql("UPDATE pub564_skip_src SET v=90 WHERE k=1")
     sql("INSERT INTO pub564_skip_src VALUES (3,30)")
@@ -202,13 +207,20 @@ class PublishedTableCdfSpec extends IvmParitySpecBase("published-table") with Cd
     sql("CREATE TABLE pub564_dvsrc(k INT, v STRING) USING DELTA")
     sql("INSERT INTO pub564_dvsrc VALUES (1,'x'),(2,'x'),(3,'x'),(4,NULL)")
     val query = "SELECT v FROM pub564_dvsrc"
-    spark.sql(s"CREATE TABLE pub564_dv USING DELTA TBLPROPERTIES ('delta.enableDeletionVectors'='true') AS $query")
+    spark.sql(
+      s"CREATE TABLE pub564_dv USING DELTA TBLPROPERTIES ('delta.enableChangeDataFeed'='false','delta.enableDeletionVectors'='true') AS $query"
+    )
+    val initial = head("pub564_dv")
+    initial.allFiles.collect().map(_.numPhysicalRecords).toList shouldBe List(Some(4L))
     sql(adopt("pub564_dvmv", "pub564_dv", query))
-    Seq(1,2).foreach { k =>
+    Seq(1, 2).foreach { k =>
       sql(s"DELETE FROM pub564_dvsrc WHERE k=$k")
       refreshMv("pub564_dvmv")
-      assertMvCorrect("pub564_dv",query)
-      head("pub564_dv").allFiles.collect().exists(_.deletionVector != null) shouldBe true
+      assertMvCorrect("pub564_dv", query)
+      val current = head("pub564_dv")
+      withClue(s"delete $k, ${current.metadata.configuration}, ${current.protocol}: ") {
+        current.allFiles.collect().flatMap(f => Option(f.deletionVector).map(_.cardinality)).sum shouldBe k.toLong
+      }
     }
   }
 

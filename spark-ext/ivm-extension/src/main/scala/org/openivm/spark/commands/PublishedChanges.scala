@@ -52,11 +52,17 @@ private[commands] object PublishedChanges {
       else if (stats.getLong(0) > 0) txn.writeFiles(NetProjection.expand(net))
       else {
         DeltaLog.assertRemovable(head)
-        val files = txn.filterFiles()
-        val vectors =
+        val canVectorize =
           spark.sessionState.conf.getConf(DeltaSQLConf.DELETION_VECTORS_USE_METADATA_ROW_INDEX) &&
-            DeletionVectorUtils.deletionVectorsWritable(head) && !CDCReader.isCDCEnabledOnTable(head.metadata, spark) &&
-            files.forall(_.numPhysicalRecords.nonEmpty)
+            spark.sessionState.conf.getConf(DeltaSQLConf.MERGE_USE_PERSISTENT_DELETION_VECTORS) &&
+            DeletionVectorUtils.deletionVectorsWritable(head) && !CDCReader.isCDCEnabledOnTable(head.metadata, spark)
+        // filterFiles drops the row counts required to distinguish partial from complete file retirement.
+        val files = if (canVectorize) {
+          val tracked = head.allFiles.collect().toSeq
+          txn.trackFilesRead(tracked)
+          tracked
+        } else txn.filterFiles()
+        val vectors = canVectorize && files.forall(_.numPhysicalRecords.nonEmpty)
         val key     = struct(schema.fields.toSeq.map(CdfNetChangeGrouping.key): _*)
         val removed = net.filter(col(SignColumn) < 0).select(key.as("removedKey"), (-col(SignColumn)).as("copies"))
         val located = stored.select(

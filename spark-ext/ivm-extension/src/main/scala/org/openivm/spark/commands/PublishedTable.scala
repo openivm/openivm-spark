@@ -124,7 +124,10 @@ private[commands] object PublishedTable {
         s"Refusing existing publication destination $target without an explicit takeover"
       )
       val source = DeltaTableVersion.requireSnapshot(spark, meta.location)
-      binding ++ Map(Destination -> UUID.randomUUID().toString, InitialCut -> s"${source.metadata.id}@${source.version}")
+      binding ++ Map(
+        Destination -> UUID.randomUUID().toString,
+        InitialCut  -> s"${source.metadata.id}@${source.version}"
+      )
     } else {
       val log  = logFor(spark, target)
       val head = log.update()
@@ -162,11 +165,16 @@ private[commands] object PublishedTable {
     }
   }
 
-  private def parity(a: DataFrame, b: DataFrame): Unit =
+  private def parity(a: DataFrame, b: DataFrame): Unit = {
+    // The copy must agree on the same bits that a later signed delete will look up, including signed zero.
+    def keys(rows: DataFrame): DataFrame = rows.select(rows.schema.fields.toSeq.map(CdfNetChangeGrouping.key): _*)
+    val expected                         = keys(a)
+    val actual                           = keys(b)
     require(
-      a.exceptAll(b).isEmpty && b.exceptAll(a).isEmpty,
+      expected.exceptAll(actual).isEmpty && actual.exceptAll(expected).isEmpty,
       "Takeover row parity failed (EXCEPT ALL); original retained"
     )
+  }
 
   private def continuous(head: Snapshot): Unit = {
     val ack = head.metadata.configuration(Receipt).toLong
@@ -205,7 +213,8 @@ private[commands] object PublishedTable {
       expected: Option[MvMetadata] = None
   ): Unit = {
     val creating = declaration.nonEmpty
-    val found = expected.orElse(MvCatalog.lookupForRelation(spark, name))
+    val found = expected
+      .orElse(MvCatalog.lookupForRelation(spark, name))
       .filter(_.properties.contains(Table))
       .getOrElse(throw new IllegalStateException(s"Missing publisher registration for $name"))
     if (FeatureGate.stateSyncAsyncEnabled(spark)) OpenIvmStateSync.backupNow(spark)
@@ -267,8 +276,10 @@ private[commands] object PublishedTable {
             )
           continuous(head)
         }
-        if (!attached || !creating || props.contains(Takeover) || props.contains(Prior) ||
-            MvCatalog.relationExists(spark, sqlIdent(target)))
+        if (
+          !attached || !creating || props.contains(Takeover) || props.contains(Prior) ||
+          MvCatalog.relationExists(spark, sqlIdent(target))
+        )
           validateCatalogRegistration(
             spark,
             target,

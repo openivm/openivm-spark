@@ -5280,7 +5280,11 @@ case class CreateMaterializedViewCommand(
             val retry = publication.previousFailure.map(_.getOrElse {
               throw new java.io.IOException("CREATE publication has no verified retry binding")
             })
-            if (retry.isDefined || outcome != "create_already_exists" || OpenIvmStateSync.guardedSqlEnabled(spark) || properties.contains(PublishedTable.Table)) {
+            if (
+              retry.isDefined || outcome != "create_already_exists" || OpenIvmStateSync.guardedSqlEnabled(
+                spark
+              ) || properties.contains(PublishedTable.Table)
+            ) {
               if (retry.isDefined || !FeatureGate.stateSyncAsyncEnabled(spark)) {
                 val binding = OpenIvmStateSync.publicationBinding(spark)
                 if (retry.exists(_ != binding))
@@ -5292,7 +5296,13 @@ case class CreateMaterializedViewCommand(
               } else OpenIvmStateSync.backupForCommand(spark)
             }
             if (properties.contains(PublishedTable.Table))
-              PublishedTable.publish(spark, name, declaration = Some(this), refreshId = profile.refreshId, rebuild = false)
+              PublishedTable.publish(
+                spark,
+                name,
+                declaration = Some(this),
+                refreshId = profile.refreshId,
+                rebuild = false
+              )
             createOutcome = outcome
             if (outcome == "create_executed")
               createInsightClassification.foreach { classification =>
@@ -8343,7 +8353,7 @@ case class RefreshMaterializedViewCommand(
     var absent             = false
     var targetTableId      = Option.empty[String]
     var completedRefresh   = Option.empty[(String, String, Option[String])]
-    var publication = Option.empty[MvMetadata]
+    var publication        = Option.empty[MvMetadata]
     val groupCommitArrival = DeltaGroupCommit.refreshStarted()
     try {
       // Every refresh — ordinary or source-version-advance — deterministically
@@ -8611,9 +8621,16 @@ case class RefreshMaterializedViewCommand(
         }
       }
       publication.foreach { expected =>
-        val id = completedRefresh.map(_._1).getOrElse(throw new IllegalStateException("Missing publisher refresh proof"))
-        PublishedTable.publish(spark, name, declaration = None, refreshId = id,
-          rebuild = full || resumeInputs || policyChange.nonEmpty, expected = Some(expected))
+        val id =
+          completedRefresh.map(_._1).getOrElse(throw new IllegalStateException("Missing publisher refresh proof"))
+        PublishedTable.publish(
+          spark,
+          name,
+          declaration = None,
+          refreshId = id,
+          rebuild = full || resumeInputs || policyChange.nonEmpty,
+          expected = Some(expected)
+        )
       }
       commandCompleted = true
       expectedQueryHash match {
