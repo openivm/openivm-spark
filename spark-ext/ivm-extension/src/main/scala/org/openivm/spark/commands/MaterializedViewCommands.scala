@@ -6453,16 +6453,20 @@ case class CreateMaterializedViewCommand(
       )
     if (reservedTarget && !reservationProof.recorded) {
       require(skipCreate && ifNotExists, "Only the original CREATE IF NOT EXISTS can rebuild reserved data")
-      val cut = CdfCreateSnapshots.capture(spark, qualNames, qualSchemas, pinBinding.resolvedPins, physicalInitialPlan)
-      val scope = DeltaInputPlan.batch(spark, name, originalQueryText, analyzed, cut, sourceRules)
-      DeltaInputPlan.validate(spark, approval, Some(scope))
+      val binding = hiddenTarget.filter(_ => sourceRules.isEmpty).map(_.pair.binding).getOrElse {
+        val cut =
+          CdfCreateSnapshots.capture(spark, qualNames, qualSchemas, pinBinding.resolvedPins, physicalInitialPlan)
+        val scope = DeltaInputPlan.batch(spark, name, originalQueryText, analyzed, cut, sourceRules)
+        DeltaInputPlan.validate(spark, approval, Some(scope))
+        hiddenTarget.map(_.pair.binding).getOrElse(reservationProof.reservation(scope.digest))
+      }
       rebuildReservedCreate(
         spark,
         name,
         dataIdent,
         dataLocation,
         reservationProof,
-        hiddenTarget.map(_.pair.binding).getOrElse(reservationProof.reservation(scope.digest))
+        binding
       )
     }
     if (replaced.isEmpty && !reservedTarget)
