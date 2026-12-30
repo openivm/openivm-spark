@@ -170,18 +170,19 @@ private[commands] object CalendarRanking extends PredicateHelper {
       val changed = AppendStateTargetIndex.changedKeys(keys, names).getOrElse(return false)
       if (changed.isEmpty) return true
       if (!AppendStateTargetIndex.belowTouchLimit(head, changed.size.toLong)) return false
-      val entries = AppendStateTargetIndex
-        .lookupAt(
+      val lookup = AppendStateTargetIndex
+        .lookupTokenAt(
           spark,
           view,
           input.meta.location,
           head,
           schema,
           names,
-          changed
+          changed,
+          orderedColumn = None
         )
         .getOrElse(return false)
-      val stored    = AppendStateTargetIndex.frame(spark, schema, entries)
+      val stored    = AppendStateTargetIndex.frame(spark, schema, lookup.entries)
       val log       = DeltaLog.forTable(spark, new Path(input.meta.location))
       var committed = false
       publish(head, fresh, stored.drop(AppendStateTargetIndex.FileColumn, AppendStateTargetIndex.PositionColumn)) {
@@ -208,6 +209,7 @@ private[commands] object CalendarRanking extends PredicateHelper {
                   schema,
                   names,
                   changed,
+                  lookup,
                   files
                 )
               ) AppendStateTargetIndexStore.clear(spark, view)
