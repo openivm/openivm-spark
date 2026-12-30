@@ -5,9 +5,9 @@ import org.apache.spark.sql.{DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.analysis.UnresolvedRelation
 import org.apache.spark.sql.catalyst.expressions.SubqueryExpression
-import org.apache.spark.sql.delta.DeltaLog
+import org.apache.spark.sql.delta.{DeltaLog, Snapshot}
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
-import org.openivm.spark.common.{MvCatalog, MvMetadata}
+import org.openivm.spark.common.{ChangeFeedMode, FeatureGate, MvCatalog, MvMetadata}
 import org.openivm.spark.streaming.StreamingTableMetadata
 
 /** An internal execution target has an OpenIVM state shard, but never a Spark catalog relation. */
@@ -16,7 +16,12 @@ private[commands] object HiddenMvTarget {
   val PairKey    = "_ivm_hidden_pair_v1"
   val ReadSqlKey = "_ivm_hidden_read_sql_v1"
 
-  final case class Target(owner: TableIdentifier, name: TableIdentifier, pair: ReservedCreate.Pair) {
+  final case class Target(
+      owner: TableIdentifier,
+      name: TableIdentifier,
+      pair: ReservedCreate.Pair,
+      inputCut: Option[CdfCreateSnapshots.Captured] = None
+  ) {
     def properties: Map[String, String] = Map(OwnerKey -> owner.unquotedString, PairKey -> pair.token)
   }
 
@@ -36,6 +41,24 @@ private[commands] object HiddenMvTarget {
 
   def sql(name: TableIdentifier): Option[String] =
     path(name).map(location => s"`delta`.`${location.replace("`", "``")}`")
+
+  def inputSnapshots(spark: SparkSession, sources: Seq[String]): Map[String, Snapshot] =
+    Option(scope.get())
+      .flatMap(_.inputCut)
+      .map { cut =>
+        require(sources.forall(cut.versions.contains), "Hidden core reads outside its reserved input cut")
+        cut.verify(spark)
+        cut.sources
+          .filter(source => sources.contains(source.name))
+          .map { source =>
+            val log      = DeltaLog.forTable(spark, new Path(source.dataPath))
+            val snapshot = log.getSnapshotAt(source.version)
+            require(snapshot.metadata.id == source.tableId, "Hidden core input changed generation")
+            source.name -> snapshot
+          }
+          .toMap
+      }
+      .getOrElse(Map.empty)
 
   def requireAccess(spark: SparkSession, name: TableIdentifier): Unit =
     MvCatalog.lookupReadOnly(spark, name).filter(_.properties.contains(OwnerKey)).foreach { meta =>
@@ -106,6 +129,10 @@ private[commands] object HiddenMvTarget {
 
   def apply[A](spark: SparkSession, target: Target)(body: => A): A = {
     require(scope.get() == null, "HIDDEN_MATERIALIZED_VIEW_DEPTH: nested hidden targets are not supported")
+    require(
+      target.inputCut.isEmpty || FeatureGate.changeFeedMode(spark) == ChangeFeedMode.Cdf,
+      "Hidden materialized view input cuts require CDF"
+    )
     require(target.name.database.nonEmpty && target.name != target.owner, "Invalid hidden materialized view name")
     require(
       ReservedCreate.recoverPair(

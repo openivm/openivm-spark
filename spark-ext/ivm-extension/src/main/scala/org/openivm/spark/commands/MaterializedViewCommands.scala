@@ -10476,7 +10476,8 @@ case class RefreshMaterializedViewCommand(
               ) verifiedLookups += source
             },
             requireCommittedCut = requireCommittedCut,
-            replayFromCommittedCut = mixedPinnedCdf
+            replayFromCommittedCut = mixedPinnedCdf,
+            upperBounds = HiddenMvTarget.inputSnapshots(spark, changeFeedSources)
           )
           verifyUpstreamCut(pending)
           if (preparedSourceAdvance.nonEmpty)

@@ -7,6 +7,62 @@ import org.openivm.spark.common.{MvCatalog, RefreshPolicy}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 class HiddenMvTargetSpec extends IvmParitySpecBase("hidden-mv-target") with CdfMode {
+  it("keeps CREATE and REFRESH at the reserved cut when source commits arrive later") {
+    sql("CREATE TABLE hmt_cut_source (id INT, amount BIGINT) USING DELTA")
+    sql("INSERT INTO hmt_cut_source VALUES (1, 10), (1, 20)")
+    val query = "SELECT id, SUM(amount) AS total FROM hmt_cut_source GROUP BY id"
+    def capture(): CdfCreateSnapshots.Captured = {
+      val plan                   = spark.sql(query).queryExecution.analyzed
+      val (names, schemas, _, _) = MvCommandHelper.collectSourceSchemas(plan)
+      CdfCreateSnapshots.capture(spark, names, schemas, Nil, plan)
+    }
+    val initial = capture()
+    val parent  = TableIdentifier("hmt_cut_parent", Some("default"))
+    val child   = TableIdentifier("hmt_cut_child", Some("default"))
+    val pair = ReservedCreate.reservePair(
+      spark,
+      query,
+      new File(warehouseDir, "cut-parent").toURI.toString,
+      new File(warehouseDir, "cut-child").toURI.toString
+    )
+    val target = HiddenMvTarget.Target(parent, child, pair)
+    sql("INSERT INTO hmt_cut_source VALUES (2, 40)")
+    HiddenMvTarget(spark, target.copy(inputCut = Some(initial))) {
+      CreateMaterializedViewCommand(
+        child,
+        spark.sessionState.sqlParser.parseQuery(query),
+        target.properties,
+        ifNotExists = true,
+        Some("delta"),
+        query,
+        refreshPolicy = RefreshPolicy.IncrementalStrict,
+        inputDefaults = false
+      ).run(spark)
+    }
+    def exact(cut: CdfCreateSnapshots.Captured): Unit = {
+      val expected = cut.initialRows(spark, spark.sql(query).queryExecution.analyzed)
+      val meta     = MvCatalog.lookupStored(spark, child).get
+      val actual   = HiddenMvTarget(spark, target)(HiddenMvTarget.rows(spark, child, meta.lastVersion))
+      assert(actual.exceptAll(expected).count() == 0L)
+      assert(expected.exceptAll(actual).count() == 0L)
+      assert(meta.changeWatermarks == cut.versions.map { case (source, version) =>
+        source -> org.openivm.spark.common.ChangeWatermark.DeltaVersion(version)
+      })
+    }
+    exact(initial)
+    val next = capture()
+    sql("UPDATE hmt_cut_source SET amount = 100 WHERE id = 2")
+    HiddenMvTarget(spark, target.copy(inputCut = Some(next)))(RefreshMaterializedViewCommand(child).run(spark))
+    exact(next)
+    val last = capture()
+    HiddenMvTarget(spark, target)(RefreshMaterializedViewCommand(child).run(spark))
+    exact(last)
+    intercept[IllegalArgumentException] {
+      HiddenMvTarget(spark, target.copy(inputCut = Some(next)))(RefreshMaterializedViewCommand(child).run(spark))
+    }
+    exact(last)
+  }
+
   it("maintains a STRICT private core without registering a public relation") {
     sql("CREATE TABLE hmt_source (id INT, amount BIGINT) USING DELTA")
     sql("INSERT INTO hmt_source VALUES (1, 10), (1, 20), (2, 5)")

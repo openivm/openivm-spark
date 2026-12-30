@@ -629,6 +629,14 @@ private[spark] object CdfCreateSnapshots {
       collected: Map[String, Snapshot] = Map.empty,
       paths: Map[String, String] = Map.empty
   ): Captured = {
+    val reserved = HiddenMvTarget.inputSnapshots(spark, sourceNames)
+    reserved.foreach { case (name, snapshot) =>
+      require(
+        collected.get(name).forall(s => s.metadata.id == snapshot.metadata.id && s.version == snapshot.version),
+        "Hidden core collected a different input cut"
+      )
+    }
+    val collectedCut = collected ++ reserved
     def scans(plan: LogicalPlan): Seq[(LogicalRelation, TahoeFileIndex)] = {
       val local = plan match {
         case logical: LogicalRelation =>
@@ -674,7 +682,7 @@ private[spark] object CdfCreateSnapshots {
       require(held.forall(_.version == head.version), s"Locked source '$name' advanced during capture")
       // A commit after change collection belongs to the next refresh. Bind the read to the
       // collected snapshot of the same table instead of the latest version.
-      val snapshot = collected.get(name).fold(head) { end =>
+      val snapshot = collectedCut.get(name).fold(head) { end =>
         require(
           held.isEmpty && path(log.dataPath.toString) == path(end.deltaLog.dataPath.toString) &&
             head.metadata.id == end.metadata.id && end.version >= 0L && head.version >= end.version,
