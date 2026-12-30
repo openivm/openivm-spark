@@ -4,7 +4,7 @@ import org.apache.spark.sql.DataFrame
 import org.apache.spark.sql.catalyst.expressions.Expression
 import org.apache.spark.sql.delta.{DeltaLog, Snapshot}
 import org.apache.spark.sql.delta.actions.{AddFile, RemoveFile}
-import org.apache.spark.sql.delta.files.{TahoeBatchFileIndex, TahoeLogFileIndex}
+import org.apache.spark.sql.delta.files.{TahoeBatchFileIndex, TahoeFileIndex, TahoeLogFileIndex}
 import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, LogicalRelation}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
@@ -23,6 +23,38 @@ private[commands] object LockedDeltaScan {
   // log budget still bounds the descriptor list and the scan keeps its splits.
   def wholeTarget(rows: DataFrame, version: Long): DataFrame =
     scan(rows, version, None, whole = rows.sparkSession.sparkContext.isLocal)
+
+  private[commands] def subset(rows: DataFrame, head: Snapshot, files: Seq[AddFile]): Option[DataFrame] = {
+    if (files.isEmpty) return None
+    val spark = rows.sparkSession
+    val plan  = rows.queryExecution.analyzed
+    if (plan.collectLeaves().size != 1) return None
+    var replaced = false
+    val updated = plan.transformUp {
+      case leaf: LogicalRelation if !leaf.isStreaming =>
+        Option(leaf.relation)
+          .collect { case relation: HadoopFsRelation => relation }
+          .flatMap { relation =>
+            relation.location match {
+              case index: TahoeFileIndex
+                  if index.metadata.id == head.metadata.id && index.deltaLog.dataPath == head.deltaLog.dataPath =>
+                replaced = true
+                val selected = new TahoeBatchFileIndex(
+                  spark,
+                  "openivm_append_state_target",
+                  files,
+                  head.deltaLog,
+                  index.path,
+                  head
+                )
+                Some(leaf.copy(relation = relation.copy(location = selected)(spark)))
+              case _ => None
+            }
+          }
+          .getOrElse(leaf)
+    }
+    if (replaced) Some(StreamingDatasetAccess.ofRows(spark, updated)) else None
+  }
 
   private def scan(rows: DataFrame, version: Long, lock: Option[DeltaLog], whole: Boolean = false): DataFrame = try {
     val spark = rows.sparkSession

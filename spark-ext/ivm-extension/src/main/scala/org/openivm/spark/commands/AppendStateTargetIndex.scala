@@ -7,24 +7,28 @@ import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.{DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{GenericInternalRow, UnsafeProjection, UnsafeRow}
-import org.apache.spark.sql.catalyst.util.DateTimeUtils
 import org.apache.spark.sql.delta.{DeltaLog, Snapshot}
 import org.apache.spark.sql.functions.col
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
 import org.apache.spark.sql.types.{LongType, StringType, StructField, StructType}
 import org.apache.spark.unsafe.types.UTF8String
-import org.openivm.spark.common.{AppendStateTargetIndexStore, RetainedDeltaRows}
+import org.openivm.spark.common.AppendStateTargetIndexStore
 
 import scala.collection.mutable
 
 /** A versioned, rebuildable lookup from a kept key to its current row and Delta position. */
 private[commands] object AppendStateTargetIndex {
-  val FileColumn     = "openivm_stored_file"
-  val PositionColumn = "openivm_stored_position"
+  val FileColumn           = "openivm_stored_file"
+  val PositionColumn       = "openivm_stored_position"
   private val SeedPageSize = 512
   private val MaxKeys      = 250000
 
   final case class Entry(key: Array[Byte], row: Array[Byte], file: String, position: Long)
+
+  def compatibleSchema(left: StructType, right: StructType): Boolean =
+    left.length == right.length && left.fields.zip(right.fields).forall { case (a, b) =>
+      a.name == b.name && a.dataType == b.dataType
+    }
 
   private def indices(schema: StructType, keys: Seq[String]): Option[Seq[Int]] = {
     val result = keys.map(name => schema.fieldIndex(name)).toVector
@@ -33,17 +37,25 @@ private[commands] object AppendStateTargetIndex {
 
   private def keyBytes(row: InternalRow, schema: StructType, keyIndices: Seq[Int]): Array[Byte] = {
     val keySchema = StructType(keyIndices.map(schema.fields))
-    val values = keyIndices.map(i => row.get(i, schema(i).dataType)).toArray
+    val values    = new Array[Any](keyIndices.size)
+    keyIndices.zipWithIndex.foreach { case (source, target) =>
+      values(target) = row.get(source, schema(source).dataType)
+    }
     UnsafeProjection.create(keySchema)(new GenericInternalRow(values)).getBytes
   }
 
   private def indexedRows(spark: SparkSession, rows: DataFrame, schema: StructType): DataFrame = {
     val quoted = schema.fieldNames.map(name => col("`" + name.replace("`", "``") + "`"))
-    rows.select((quoted ++ Seq(col("_metadata.file_path").as(FileColumn), col("_metadata.row_index").as(PositionColumn))): _*)
+    rows.select(
+      (quoted.toSeq ++ Seq(
+        col("_metadata.file_path").as(FileColumn),
+        col("_metadata.row_index").as(PositionColumn)
+      )): _*
+    )
   }
 
   private def manifest(head: Snapshot, schema: StructType, keys: Seq[String]): Array[Byte] = {
-    val out = new ByteArrayOutputStream()
+    val out  = new ByteArrayOutputStream()
     val data = new DataOutputStream(out)
     try {
       data.writeUTF(head.metadata.id)
@@ -99,19 +111,25 @@ private[commands] object AppendStateTargetIndex {
       keyIndices: Seq[Int]
   ): Boolean = {
     val target = LocatedReplace.read(spark, location, head)
-    if (target.schema != schema) return false
-    val read = indexedRows(spark, target, schema)
-    val fileIndex = schema.length
-    val posIndex  = schema.length + 1
+    if (!compatibleSchema(target.schema, schema)) return false
+    val files = head.allFiles.collect().toSeq
+    if (files.exists(f => f.deletionVector != null && f.numPhysicalRecords.isEmpty)) return false
+    val fileCounts = mutable.Map.empty[String, Long] ++ files.flatMap { file =>
+      file.numPhysicalRecords.map(count => new Path(location, file.path).toString -> count)
+    }
+    val read       = indexedRows(spark, target, schema)
+    val fileIndex  = schema.length
+    val posIndex   = schema.length + 1
     val projection = UnsafeProjection.create(schema)
-    val it = read.queryExecution.toRdd.toLocalIterator
-    val page = mutable.ArrayBuffer.empty[(Array[Byte], Array[Byte])]
+    val it         = read.queryExecution.toRdd.map(_.copy()).toLocalIterator
+    val page       = mutable.ArrayBuffer.empty[(Array[Byte], Array[Byte])]
     def flush(): Boolean = {
       if (page.isEmpty) true
       else {
-        val values = page.toVector
-        val unique = pageUnique(values) && AppendStateTargetIndexStore.lookup(spark, view, values.map(_._1)).forall(_.isEmpty)
-        if (!unique) false
+        val values     = page.toVector
+        val withinPage = pageUnique(values)
+        val absent     = AppendStateTargetIndexStore.lookup(spark, view, values.map(_._1)).forall(_.isEmpty)
+        if (!withinPage || !absent) false
         else {
           AppendStateTargetIndexStore.seedPage(spark, view, values)
           page.clear()
@@ -120,11 +138,12 @@ private[commands] object AppendStateTargetIndex {
       }
     }
     while (it.hasNext) {
-      val row = it.next()
-      val key = keyBytes(row, read.schema, keyIndices)
+      val row  = it.next().copy()
+      val key  = keyBytes(row, read.schema, keyIndices)
       val file = row.getUTF8String(fileIndex).toString
       val pos  = row.getLong(posIndex)
       page += key -> encode(row, schema, file, pos)
+      fileCounts.update(file, math.max(fileCounts.getOrElse(file, 0L), pos + 1L))
       if (page.size >= SeedPageSize && !flush()) {
         AppendStateTargetIndexStore.clear(spark, view)
         return false
@@ -134,7 +153,7 @@ private[commands] object AppendStateTargetIndex {
       AppendStateTargetIndexStore.clear(spark, view)
       false
     } else {
-      AppendStateTargetIndexStore.finishSeed(spark, view, manifest(head, schema, keys))
+      AppendStateTargetIndexStore.finishSeed(spark, view, fileCounts.toMap, manifest(head, schema, keys))
       true
     }
   }
@@ -157,7 +176,7 @@ private[commands] object AppendStateTargetIndex {
 
   def changedKeys(rows: DataFrame, keys: Seq[String]): Option[Vector[Array[Byte]]] =
     indices(rows.schema, keys).flatMap { keyIndices =>
-      val it   = rows.queryExecution.toRdd.toLocalIterator
+      val it   = rows.queryExecution.toRdd.map(_.copy()).toLocalIterator
       val seen = mutable.LinkedHashMap.empty[Vector[Byte], Array[Byte]]
       while (it.hasNext && seen.size <= MaxKeys) {
         val key = keyBytes(it.next(), rows.schema, keyIndices)
@@ -166,16 +185,24 @@ private[commands] object AppendStateTargetIndex {
       if (it.hasNext || seen.size > MaxKeys) None else Some(seen.values.toVector)
     }
 
+  def fileCounts(spark: SparkSession, view: String): Map[String, Long] =
+    AppendStateTargetIndexStore.fileCounts(spark, view)
+
   def lookup(spark: SparkSession, view: String, keys: Seq[Array[Byte]]): Vector[Entry] =
-    keys.zip(AppendStateTargetIndexStore.lookup(spark, view, keys)).collect {
-      case (key, Some(value)) => decode(key, value)
-    }.toVector
+    keys
+      .zip(AppendStateTargetIndexStore.lookup(spark, view, keys))
+      .collect { case (key, Some(value)) =>
+        decode(key, value)
+      }
+      .toVector
 
   def frame(spark: SparkSession, schema: StructType, entries: Seq[Entry]): DataFrame = {
-    val output = StructType(schema.fields ++ Seq(
-      StructField(FileColumn, StringType, nullable = false),
-      StructField(PositionColumn, LongType, nullable = false)
-    ))
+    val output = StructType(
+      schema.fields ++ Seq(
+        StructField(FileColumn, StringType, nullable = false),
+        StructField(PositionColumn, LongType, nullable = false)
+      )
+    )
     val projection = UnsafeProjection.create(output)
     val rows = entries.map { entry =>
       val stored = new UnsafeRow(schema.length)
@@ -204,30 +231,42 @@ private[commands] object AppendStateTargetIndex {
     val log   = DeltaLog.forTable(spark, new Path(location))
     val fresh = log.update()
     if (fresh.version != newHead.version || fresh.metadata.id != newHead.metadata.id) return false
-    val puts = if (files.isEmpty) Vector.empty else {
-      val table = LocatedReplace.read(spark, location, newHead)
-      val data  = LockedDeltaScan.subset(table, newHead.version, files)
-      val indexed = indexedRows(spark, data, schema)
-      val keyIndices = indices(schema, keys).getOrElse(return false)
-      val fileIndex  = schema.length
-      val posIndex   = schema.length + 1
-      val values     = Vector.newBuilder[(Array[Byte], Array[Byte])]
-      val it         = indexed.queryExecution.toRdd.toLocalIterator
-      while (it.hasNext) {
-        val row = it.next()
-        val key = keyBytes(row, indexed.schema, keyIndices)
-        values += key -> encode(row, schema, row.getUTF8String(fileIndex).toString, row.getLong(posIndex))
+    val puts =
+      if (files.isEmpty) Vector.empty
+      else {
+        val table      = LocatedReplace.read(spark, location, newHead)
+        val data       = LockedDeltaScan.subset(table, newHead, files).getOrElse(return false)
+        val indexed    = indexedRows(spark, data, schema)
+        val keyIndices = indices(schema, keys).getOrElse(return false)
+        val fileIndex  = schema.length
+        val posIndex   = schema.length + 1
+        val values     = Vector.newBuilder[(Array[Byte], Array[Byte])]
+        val it         = indexed.queryExecution.toRdd.map(_.copy()).toLocalIterator
+        while (it.hasNext) {
+          val row = it.next()
+          val key = keyBytes(row, indexed.schema, keyIndices)
+          values += key -> encode(row, schema, row.getUTF8String(fileIndex).toString, row.getLong(posIndex))
+        }
+        val result = values.result()
+        if (result.exists { case (key, _) => !changed.exists(Arrays.equals(_, key)) }) return false
+        result
       }
-      val result = values.result()
-      if (result.exists { case (key, _) => !changed.exists(Arrays.equals(_, key)) }) return false
-      result
-    }
     if (files.nonEmpty && puts.isEmpty) return false
+    val paths        = newHead.allFiles.collect().map(f => new Path(location, f.path).toString).toSet
+    val oldPaths     = head.allFiles.collect().map(f => new Path(location, f.path).toString).toSet
+    val removedFiles = oldPaths.diff(paths).toVector
+    val addedPaths   = files.map(f => new Path(location, f.path).toString).toSet
+    val newCounts = puts.map { case (key, value) => decode(key, value) }.groupBy(_.file).map { case (file, entries) =>
+      file -> (entries.map(_.position).max + 1L)
+    }
+    if (!addedPaths.subsetOf(newCounts.keySet)) return false
     AppendStateTargetIndexStore.update(
       spark,
       view,
       changed,
       puts,
+      removedFiles,
+      addedPaths.map(path => path -> newCounts(path)).toMap,
       manifest(newHead, schema, keys)
     )
     head.version < newHead.version

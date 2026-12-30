@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.{JsonNode, ObjectMapper}
 import org.apache.spark.OpenIvmCostCountBus
 import org.apache.spark.scheduler.{SparkListener, SparkListenerTaskEnd}
 import org.apache.spark.sql.catalyst.TableIdentifier
+import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.openivm.spark.common.{DeltaSourcePolicy, FeatureGate, MvCatalog}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
@@ -76,6 +77,21 @@ class AppendStateSpec extends IvmParitySpecBase("append-state") with CdfMode {
     spark.conf.set(FeatureGate.AppendStateEnabledKey, enabled.toString)
     try body
     finally spark.conf.unset(FeatureGate.AppendStateEnabledKey)
+  }
+
+  private def withLocatedTargetIndex[A](body: => A): A = {
+    val keys = Seq(
+      DeltaSQLConf.MERGE_USE_PERSISTENT_DELETION_VECTORS.key,
+      DeltaSQLConf.DELETION_VECTORS_USE_METADATA_ROW_INDEX.key
+    )
+    val previous = keys.map(key => key -> spark.conf.getOption(key)).toMap
+    keys.foreach(spark.conf.set(_, "true"))
+    try body
+    finally
+      previous.foreach {
+        case (key, Some(value)) => spark.conf.set(key, value)
+        case (key, None)        => spark.conf.unset(key)
+      }
   }
 
   for (ranked <- Seq(false, true)) {
@@ -353,5 +369,38 @@ class AppendStateSpec extends IvmParitySpecBase("append-state") with CdfMode {
     sql("INSERT INTO apst_off VALUES ('a', 5), ('c', 3)").collect()
     withGate(enabled = false)(appendState(refresh("apst_off_mv"))) shouldBe "kept:disabled"
     assertMvCorrect("apst_off_mv", query.replace(options, ""))
+  }
+
+  for (ranked <- Seq(false, true)) {
+    val kind = if (ranked) "ranked" else "grouped"
+    it(s"avoids scanning an unpartitioned $kind target after its row index is warm") {
+      val src      = s"apst_unpart_${kind}_src"
+      val baseline = s"apst_unpart_${kind}_baseline"
+      val indexed  = s"apst_unpart_${kind}_indexed"
+      sql(s"CREATE TABLE $src USING DELTA AS SELECT id AS k, id AS v FROM range(20000)")
+      val body =
+        if (ranked)
+          s"SELECT k,v FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY k ORDER BY v DESC,struct(*)) AS rn FROM $src $options) WHERE rn=1"
+        else s"SELECT k,COUNT(*) AS n,MAX(v) AS v FROM $src $options GROUP BY k"
+      create(baseline, body)
+      create(indexed, body)
+
+      sql(s"INSERT INTO $src VALUES (1,30000L),(20000L,10L)")
+      withGate(false) { refresh(baseline) }
+      withLocatedTargetIndex { withGate(true) { appendState(refresh(indexed)) shouldBe kind } }
+
+      sql(s"INSERT INTO $src VALUES (2,40000L),(20001L,20L)")
+      val baselineRows = withGate(false) { rowsRead { refresh(baseline) } }
+      val indexedRows = withLocatedTargetIndex {
+        withGate(true) { rowsRead { appendState(refresh(indexed)) shouldBe kind } }
+      }
+      val expected = body.replace(s"$src $options", src)
+      assertMvCorrect(baseline, expected)
+      assertMvCorrect(indexed, expected)
+      withClue(s"$kind unpartitioned target rows read, baseline=$baselineRows indexed=$indexedRows") {
+        baselineRows should be > 10000L
+        indexedRows should be < baselineRows / 10
+      }
+    }
   }
 }

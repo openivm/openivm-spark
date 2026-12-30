@@ -1,14 +1,17 @@
 package org.openivm.spark.common
 
+import java.nio.ByteBuffer
+
 import org.apache.spark.sql.SparkSession
-import org.openivm.spark.common.rocksdb.{OpenIvmRocksDBBatchOps, OpenIvmRocksDBRegistry, OpenIvmStatePaths, RocksDBCodec}
+import org.openivm.spark.common.rocksdb.{OpenIvmRocksDBBatchOps, OpenIvmRocksDBRegistry, RocksDBCodec}
 import org.rocksdb.RocksDB
 
 /** Durable, rebuildable lookup entries for the current rows of an append-maintained view. */
 private[spark] object AppendStateTargetIndexStore {
-  private val Family      = RocksDBCodec.fromUtf8(RocksDB.DEFAULT_COLUMN_FAMILY)
-  private val EntryPrefix = RocksDBCodec.utf8("append_state_target_index:v1:entry:")
-  private val Manifest   = RocksDBCodec.utf8("append_state_target_index:v1:manifest")
+  private val Family          = RocksDBCodec.fromUtf8(RocksDB.DEFAULT_COLUMN_FAMILY)
+  private val EntryPrefix     = RocksDBCodec.utf8("append_state_target_index:v1:entry:")
+  private val FileCountPrefix = RocksDBCodec.utf8("append_state_target_index:v1:file_count:")
+  private val Manifest        = RocksDBCodec.utf8("append_state_target_index:v1:manifest")
 
   private def open(spark: SparkSession, view: String) =
     OpenIvmRocksDBRegistry.getOrOpen(
@@ -18,16 +21,28 @@ private[spark] object AppendStateTargetIndexStore {
     )
 
   private def entryKey(key: Array[Byte]): Array[Byte] = EntryPrefix ++ key
+  private def fileCountKey(path: String): Array[Byte] = FileCountPrefix ++ RocksDBCodec.utf8(path)
 
   def manifest(spark: SparkSession, view: String): Option[Array[Byte]] = open(spark, view).get(Family, Manifest)
 
   def lookup(spark: SparkSession, view: String, keys: Seq[Array[Byte]]): Seq[Option[Array[Byte]]] =
     if (keys.isEmpty) Seq.empty else open(spark, view).multiGet(Family, keys.map(entryKey))
 
+  def fileCounts(spark: SparkSession, view: String): Map[String, Long] = {
+    val result = scala.collection.mutable.Map.empty[String, Long]
+    open(spark, view).foreachPrefix(Family, FileCountPrefix) { (key, value) =>
+      result(RocksDBCodec.fromUtf8(key.drop(FileCountPrefix.length))) = ByteBuffer.wrap(value).getLong
+    }
+    result.toMap
+  }
+
   def clear(spark: SparkSession, view: String): Unit = {
     val db = open(spark, view)
     db.withBatch { batch =>
       db.foreachPrefix(Family, EntryPrefix) { (key, _) =>
+        OpenIvmRocksDBBatchOps.delete(db, batch, Family, key)
+      }
+      db.foreachPrefix(Family, FileCountPrefix) { (key, _) =>
         OpenIvmRocksDBBatchOps.delete(db, batch, Family, key)
       }
       OpenIvmRocksDBBatchOps.delete(db, batch, Family, Manifest)
@@ -41,6 +56,8 @@ private[spark] object AppendStateTargetIndexStore {
       view: String,
       deletes: Seq[Array[Byte]],
       puts: Seq[(Array[Byte], Array[Byte])],
+      removedFiles: Seq[String],
+      fileCounts: Map[String, Long],
       manifest: Array[Byte]
   ): Unit = {
     val db = open(spark, view)
@@ -48,6 +65,10 @@ private[spark] object AppendStateTargetIndexStore {
       deletes.foreach(key => OpenIvmRocksDBBatchOps.delete(db, batch, Family, entryKey(key)))
       puts.foreach { case (key, value) =>
         OpenIvmRocksDBBatchOps.put(db, batch, Family, entryKey(key), value)
+      }
+      removedFiles.foreach(path => OpenIvmRocksDBBatchOps.delete(db, batch, Family, fileCountKey(path)))
+      fileCounts.foreach { case (path, count) =>
+        OpenIvmRocksDBBatchOps.put(db, batch, Family, fileCountKey(path), ByteBuffer.allocate(8).putLong(count).array())
       }
       OpenIvmRocksDBBatchOps.put(db, batch, Family, Manifest, manifest)
     }
@@ -66,9 +87,14 @@ private[spark] object AppendStateTargetIndexStore {
     ()
   }
 
-  def finishSeed(spark: SparkSession, view: String, manifest: Array[Byte]): Unit = {
+  def finishSeed(spark: SparkSession, view: String, counts: Map[String, Long], manifest: Array[Byte]): Unit = {
     val db = open(spark, view)
-    db.withBatch(batch => OpenIvmRocksDBBatchOps.put(db, batch, Family, Manifest, manifest))
+    db.withBatch { batch =>
+      counts.foreach { case (path, count) =>
+        OpenIvmRocksDBBatchOps.put(db, batch, Family, fileCountKey(path), ByteBuffer.allocate(8).putLong(count).array())
+      }
+      OpenIvmRocksDBBatchOps.put(db, batch, Family, Manifest, manifest)
+    }
     ()
   }
 }
