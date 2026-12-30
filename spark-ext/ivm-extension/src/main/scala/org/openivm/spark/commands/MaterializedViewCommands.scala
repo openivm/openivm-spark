@@ -14178,7 +14178,17 @@ case class RefreshMaterializedViewCommand(
         val domains =
           if (meta.refreshType == RefreshTypeCode.WindowPartition) cdfChangeBatches.size
           else cdfChangeBatches.map(b => nullableInputs.getOrElse(b.baseTable, 0)).sum
-        if (RefreshCostGuard.chooseFull(spark, meta, profile, inputCut.values.toSeq, initialTarget, domains))
+        if (
+          RefreshCostGuard.chooseFull(
+            spark,
+            meta,
+            profile,
+            inputCut.values.toSeq,
+            initialTarget,
+            domains,
+            provenTerminal
+          )
+        )
           return executeFull(RefreshCostGuard.Reason)
       }
       // Decide before any write. An input replaced after the write must not be analyzed again.

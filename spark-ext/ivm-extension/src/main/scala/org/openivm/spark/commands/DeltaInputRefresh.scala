@@ -1529,7 +1529,8 @@ private[commands] object DeltaInputRefresh {
           StatementSnapshots.at(log, source.version)
         },
         snapshot,
-        cut.active.size
+        cut.active.size,
+        MvCommandHelper.provenTerminalMv(Some(inventory), Set(view), meta.name.identifier)
       )
     if (costFull) cut = cut.copy(overwrite = true, recoveryReason = Some(RefreshCostGuard.Reason))
     val instruction =

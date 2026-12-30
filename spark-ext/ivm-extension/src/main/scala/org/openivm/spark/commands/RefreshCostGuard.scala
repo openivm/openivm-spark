@@ -19,7 +19,8 @@ private[commands] object RefreshCostGuard {
       profile: RefreshProfile,
       sources: => Seq[Snapshot],
       target: => Snapshot,
-      domains: Int
+      domains: Int,
+      terminal: => Boolean
   ): Boolean = {
     val ratio =
       spark.conf.getOption(RatioKey).orElse(spark.sparkContext.getConf.getOption(RatioKey)).fold(0.0)(_.toDouble)
@@ -42,9 +43,10 @@ private[commands] object RefreshCostGuard {
     val jobs        = domains.toLong + 2
     val incremental = read + touched + survivors * 2 + BigInt(jobs) * spark.sessionState.conf.filesOpenCostInBytes
     val full        = read + stored
-    val allowed     = meta.refreshPolicy == RefreshPolicy.Auto
-    val chosen      = allowed && full > 0 && incremental.toDouble > full.toDouble * ratio
-    val path        = if (chosen) "full" else "incremental"
+    // An overwrite has the right signed net, but replaces an append-only child feed with all old and new rows.
+    val allowed = meta.refreshPolicy == RefreshPolicy.Auto && terminal
+    val chosen  = allowed && full > 0 && incremental.toDouble > full.toDouble * ratio
+    val path    = if (chosen) "full" else "incremental"
     profile.appendStep(
       Reason,
       s"path=$path;incremental_bytes=$incremental;full_bytes=$full;domains=$domains;survivor_bytes=$survivors;staging_jobs=$jobs;ratio=$ratio;allowed=$allowed",

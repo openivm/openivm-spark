@@ -68,6 +68,36 @@ class RefreshCostGuardCdfSpec extends IvmParitySpecBase("refresh-cost-guard") wi
     right.exceptAll(left).count() shouldBe 0L
   }
 
+  it("preserves the insert-only feed of a new window partition for a downstream projection") {
+    sql("CREATE TABLE rcg_parent_rows USING DELTA AS SELECT id,id%100 AS k FROM range(60000)")
+    val query = "SELECT id,k,row_number() OVER (PARTITION BY k ORDER BY id) AS rn FROM rcg_parent_rows"
+    sql(s"CREATE MATERIALIZED VIEW rcg_parent REFRESH POLICY AUTO AS $query")
+    sql("CREATE MATERIALIZED VIEW rcg_child AS SELECT k, id FROM rcg_parent WHERE rn=1")
+    val before = mvDataVersion("rcg_parent")
+    sql("INSERT INTO rcg_parent_rows VALUES (60001,101)")
+    MvCommandHelper.withSessionConf(spark, Map(RefreshCostGuard.RatioKey -> "0.001")) { refreshMv("rcg_parent") }
+    RefreshProfileCatalog
+      .scanAll(spark)
+      .exists(s =>
+        s.viewName.endsWith("rcg_parent") &&
+          s.stepName == RefreshCostGuard.Reason && s.detail.startsWith("path=incremental;") && s.detail
+            .endsWith("allowed=false")
+      ) shouldBe true
+    assertMvCorrect("rcg_parent", query)
+    val feed = spark.read
+      .format("delta")
+      .option("readChangeFeed", "true")
+      .option("startingVersion", before + 1)
+      .load(mvDataLocation("rcg_parent"))
+      .selectExpr("id", "k", "rn", "_change_type")
+    val expected = sql("SELECT 60001L AS id,101L AS k,1 AS rn,'insert' AS _change_type")
+    feed.exceptAll(expected).count() shouldBe 0L
+    expected.exceptAll(feed).count() shouldBe 0L
+    val childRead = reads { refreshMv("rcg_child") }
+    childRead should be < 6000L
+    assertMvCorrect("rcg_child", s"SELECT k,id FROM ($query) q WHERE rn=1")
+  }
+
   it("bounds a ranked refresh without changing the target or consuming the next batch") {
     sql("CREATE TABLE rcg_events USING DELTA AS SELECT id, id % 1000 AS k FROM range(60000)")
     val query = "SELECT id,k,row_number() OVER (PARTITION BY k ORDER BY id DESC) AS rn FROM rcg_events"

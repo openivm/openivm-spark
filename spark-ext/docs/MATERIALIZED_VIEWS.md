@@ -95,7 +95,9 @@ REFRESH MATERIALIZED VIEW sales_summary FULL;
 | `INCREMENTAL STRICT` | Require an incrementalizable, [deterministic](#deterministic-definitions-under-incremental-strict) definition and fail a refresh rather than silently switching to full recomputation. |
 
 For `AUTO` views, `spark.openivm.refresh.costGuard.ratio` enables an optional
-choice between incremental repair and an in-place recompute. The default `0`
+choice between incremental repair and an in-place recompute. A view must be
+proven to have no downstream consumers: an overwrite would turn a small
+append into a whole-table change feed. The default `0`
 disables it. A positive finite value such as `1.1` chooses recompute when the
 incremental estimate exceeds 110% of the full estimate. It applies to ordinary
 CDF partitioned windows, changes to the nullable side of a left join, and
