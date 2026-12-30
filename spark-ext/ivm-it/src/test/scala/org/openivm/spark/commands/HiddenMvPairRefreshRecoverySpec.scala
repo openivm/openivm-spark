@@ -9,12 +9,15 @@ import org.openivm.spark.common.{ChangeWatermark, MvCatalog, RewriteLineage}
 import org.scalatest.funspec.AnyFunSpec
 
 object HiddenMvPairRefreshRecoveryDriver {
-  def main(args: Array[String]): Unit = {
+  def main(args: Array[String]): Unit = run(args)
+
+  def run(args: Array[String], profile: Boolean = false): Unit = {
     val root  = Paths.get(args(0))
     val phase = args(1)
     val stop  = args(2)
-    if (phase == "crash") HiddenMvPublicRecoveryDriver.main(Array(args(0), "crash", "seed"))
-    val spark = HiddenMvPairRecoveryDriver.session(root)
+    if (phase == "crash")
+      HiddenMvPairRecoveryDriver.run(Array(args(0), "crash", "seed"), publicParent = true, profile = profile)
+    val spark = HiddenMvPairRecoveryDriver.session(root, profile)
     try {
       val sourcePath = root.resolve("source").toUri.toString
       spark.sql(s"CREATE TABLE hpr_source USING DELTA LOCATION '$sourcePath'")

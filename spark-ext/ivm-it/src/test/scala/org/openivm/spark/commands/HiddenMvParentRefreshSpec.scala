@@ -6,10 +6,20 @@ import java.util.concurrent.{Callable, CountDownLatch, FutureTask, TimeUnit}
 import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.delta.DeltaLog
-import org.openivm.spark.common.{ChangeWatermark, MvCatalog, RefreshPolicy, RefreshTypeCode, RewriteLineage}
+import org.openivm.spark.common.{
+  ChangeWatermark,
+  FeatureGate,
+  MvCatalog,
+  RefreshPolicy,
+  RefreshTypeCode,
+  RewriteLineage
+}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 class HiddenMvParentRefreshSpec extends IvmParitySpecBase("hidden-mv-parent-refresh") with CdfMode {
+  override protected def extraSparkConf: Map[String, String] =
+    super.extraSparkConf + (FeatureGate.ProfileRefreshKey -> "true")
+
   it("publishes child maintenance and the clock layer through normal parent REFRESH at one input cut") {
     sql(
       "CREATE TABLE hmpr_source (id INT, amount BIGINT) USING DELTA " +
@@ -157,10 +167,19 @@ class HiddenMvParentRefreshSpec extends IvmParitySpecBase("hidden-mv-parent-refr
     publish(1700000000000000L) {
       sql("INSERT INTO hmpr_source VALUES (1, 7), (3, 99)")
     }
+    val created = sql("VERIFY MATERIALIZED VIEW hmpr_parent").head()
+    assert(created.getAs[String]("status") == "PASS", created.toString)
     sql("UPDATE hmpr_source SET amount = 50 WHERE id = 2")
     publish(1700086400000000L) {
       sql("DELETE FROM hmpr_source WHERE id = 1")
     }
+    val latest = sql("VERIFY MATERIALIZED VIEW hmpr_parent").head()
+    assert(latest.getAs[String]("status") == "PASS", latest.toString)
+    assert(latest.getAs[Long]("target_version") > created.getAs[Long]("target_version"))
+    val firstId    = created.getAs[String]("refresh_id")
+    val historical = sql(s"VERIFY MATERIALIZED VIEW hmpr_parent AT REFRESH '$firstId'").head()
+    assert(historical == created, historical.toString)
+    intercept[IllegalArgumentException](HiddenMvTarget.requireAccess(spark, child))
     publish(1700172800000000L)(())
     Seq("hmpr_source", s"delta.`${pair.child.path}`", s"delta.`${pair.parent.path}`").foreach { table =>
       sql(s"OPTIMIZE $table")

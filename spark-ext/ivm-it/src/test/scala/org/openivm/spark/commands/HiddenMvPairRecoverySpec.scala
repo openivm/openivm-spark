@@ -25,7 +25,7 @@ object HiddenMvPairRecoveryDriver {
   val parentSql = s"WITH core AS ($coreSql) SELECT id, total, current_timestamp() AS tick FROM core " +
     "WHERE total > dayofmonth(current_date())"
 
-  def session(root: java.nio.file.Path, managedParent: Boolean = false): SparkSession = {
+  def session(root: java.nio.file.Path, profile: Boolean = false, managedParent: Boolean = false): SparkSession = {
     val builder = SparkSession
       .builder()
       .master("local[1]")
@@ -39,6 +39,7 @@ object HiddenMvPairRecoveryDriver {
       .config("spark.sql.catalog.spark_catalog", "org.apache.spark.sql.delta.catalog.DeltaCatalog")
       .config("spark.openivm.enabled", "true")
       .config("spark.openivm.changeFeed.mode", "cdf")
+      .config(FeatureGate.ProfileRefreshKey, profile.toString)
       .config("spark.sql.warehouse.dir", root.resolve("warehouse").toString)
       .config(FeatureGate.StatePathKey, root.resolve("state").toString)
     if (managedParent) {
@@ -55,11 +56,16 @@ object HiddenMvPairRecoveryDriver {
 
   def main(args: Array[String]): Unit = run(args, publicParent = false)
 
-  def run(args: Array[String], publicParent: Boolean, managedParent: Boolean = false): Unit = {
+  def run(
+      args: Array[String],
+      publicParent: Boolean,
+      profile: Boolean = false,
+      managedParent: Boolean = false
+  ): Unit = {
     val root  = Paths.get(args(0))
     val phase = args(1)
     val stop  = args(2)
-    val spark = session(root, managedParent)
+    val spark = session(root, profile = profile, managedParent = managedParent)
     try {
       val sourcePath = root.resolve("source").toUri.toString
       if (phase == "crash") {

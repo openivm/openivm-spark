@@ -203,7 +203,12 @@ private[commands] object ReservedCreate {
     token
   }
 
-  def recoverConsumption(spark: SparkSession, pair: Pair, token: String): Consumption = {
+  def recoverConsumption(
+      spark: SparkSession,
+      pair: Pair,
+      token: String,
+      checkRetention: Long => Unit = _ => ()
+  ): Consumption = {
     val path = consumptionPath(spark, pair, token)
     val fs   = path.getFileSystem(spark.sessionState.newHadoopConf())
     require(fs.getFileStatus(path).getLen <= MaxPairBytes, "Oversized consumed child receipt")
@@ -229,6 +234,7 @@ private[commands] object ReservedCreate {
       consumptionToken(value) == token && matches(spark, path, consumptionBytes(value)),
       "Consumed child receipt changed"
     )
+    checkRetention(value.childVersion)
     verifyConsumption(spark, pair, value)
     value
   }

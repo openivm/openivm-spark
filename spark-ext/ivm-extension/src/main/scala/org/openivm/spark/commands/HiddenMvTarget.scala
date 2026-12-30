@@ -117,11 +117,28 @@ private[commands] object HiddenMvTarget {
     }
     require(owns(spark, name, meta), "Hidden materialized view ownership changed")
     require(version >= 0L && version <= meta.lastVersion, "Hidden materialized view version is not published")
-    val target = active(name).get
-    val raw    = spark.read.format("delta").option("versionAsOf", version).load(target.pair.child.path)
+    snapshotRows(spark, active(name).get, meta, version)
+  }
+
+  /** Reads the child projection at an already-proven consumption version, without entering either execution scope. */
+  def verificationRows(spark: SparkSession, target: Target, version: Long): DataFrame = {
+    val meta = MvCatalog.lookupReadOnly(spark, target.name).getOrElse {
+      throw new IllegalStateException("Hidden materialized view has no published output projection")
+    }
+    require(
+      target.properties.forall { case (key, value) => meta.properties.get(key).contains(value) } &&
+        StreamingTableMetadata.normalizePath(spark, meta.location) == target.pair.child.path &&
+        meta.properties.get(MvMetadata.TargetDeltaTableIdKey).contains(target.pair.child.tableId),
+      "Hidden materialized view output projection changed ownership"
+    )
+    snapshotRows(spark, target, meta, version)
+  }
+
+  private def snapshotRows(spark: SparkSession, target: Target, meta: MvMetadata, version: Long): DataFrame = {
+    val raw = spark.read.format("delta").option("versionAsOf", version).load(target.pair.child.path)
     CdfCreateSnapshots.verifyRead(
       raw,
-      name.unquotedString,
+      target.name.unquotedString,
       target.pair.child.path,
       target.pair.child.tableId,
       version
