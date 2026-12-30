@@ -46,6 +46,14 @@ This avoids scheduling many single-task iterator jobs for small snapshots.
 It does not change the caller's session, source offsets, or trigger limits.
 Resuming a checkpoint and `processingTime` queries retain their existing settings.
 
+For new stateful streaming checkpoints, OpenIVM scopes the state-store partition
+count to `max(4, min(16, spark.sparkContext.defaultParallelism))`. Set
+`spark.openivm.streaming.statePartitions` to a positive integer to choose a count
+for new checkpoints, or `inherit` to keep Spark's configured value. The setting
+is applied only to the streaming query's configuration; it does not change the
+shared session. Spark restores the selected count from the checkpoint offset log
+on restart, and a rebuild with a new checkpoint selects it again.
+
 ## Raw Delta input policies
 
 ```sql
@@ -362,6 +370,10 @@ transient failures, including catalog Future and connection timeouts. If a known
 target still cannot be resolved, SHOW reports its live run when available, or
 `metadata_unavailable` if the lookup timed out. A non-transient lookup failure
 still reports `metadata_error`.
+
+For a registered target, SHOW also retries the Delta lookup on an Azure Blob
+503 `ServerBusy` response. Exhaustion reports `metadata_error` even for a live
+run. The retry never starts a stream or replays a write.
 
 These are the defaults. All settings require positive finite durations;
 invalid, infinite, or overflowing values fail before lifecycle mutation.
@@ -952,6 +964,17 @@ snapshot is restored, DROP can retire its exact surviving edges against that
 archive without reusing an occupied path or archiving the checkpoint again.
 Keep the proof with the original event and definition; a rebuild event by
 itself is not evidence of a completed DROP.
+
+An unreadable live manifest is not treated as an absent manifest during raw
+Delta input-scope preparation: read and parse errors propagate before lifecycle
+writes. A genuinely absent manifest still follows first-creation recovery.
+
+When locating one known streaming generation's archive, a malformed historical
+event can be excluded only if its intact definition proves a different Delta
+and streaming-table generation at the same owned path. The historical archive
+is retained with a warning. Missing or corrupt definitions, corruption of the
+required event, and multiple matching archives still refuse recovery. This
+exclusion does not authorize pruning or apply to unbound archive searches.
 
 Recreate previously analyzed source DataFrames/Datasets after a destructive
 same-path rebuild. OpenIVM rejects a resolved Delta reader whose bound table

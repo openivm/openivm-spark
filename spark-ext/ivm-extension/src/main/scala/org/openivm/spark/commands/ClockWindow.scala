@@ -231,7 +231,9 @@ private[commands] object ClockWindow extends PredicateHelper {
       probeLimit: Long = FeatureGate.ClockWindowMaxProbeBytesDefault,
       probeLimitSetting: String = FeatureGate.ClockWindowMaxProbeBytesKey,
       maintained: Seq[MaintainedReads.Summary] = Nil,
-      delta: Either[String, ClockDelta.Shape] = scala.util.Left("not analyzed")
+      delta: Either[String, ClockDelta.Shape] = scala.util.Left("not analyzed"),
+      slidingAggregate: Option[SlidingClockAggregate.Shape] = None,
+      groupedAggregate: Option[GroupedClockAggregate.Shape] = None
   ) {
     def oversized: Seq[Lookup]      = lookups.filter(_.bytes > limit)
     def oversizedProbes: Seq[Probe] = probes.filter(_.bytes > probeLimit)
@@ -950,11 +952,14 @@ private[commands] object ClockWindow extends PredicateHelper {
     // which a maintained read keeps as state like any other.
     val inlined  = MaintainedReads.normalized(ReplaceDistinctWithAggregate(InlineCTE(alwaysInline = true)(analyzed)))
     val windowed = mutable.Map.empty[String, Boolean]
+    // Resolve alternate lakehouse names against one catalog for this admission.
+    // A base table can miss the direct lookup in several branches of the plan.
+    lazy val published = MvCatalog.listReadOnly(spark)
     val proof =
       new Proof(
         sourceOf,
         clockConstants(inlined),
-        input => windowed.getOrElseUpdate(input, windowedView(spark, input, Set.empty))
+        input => windowed.getOrElseUpdate(input, windowedView(spark, input, Set.empty, published))
       )
     val visited = proof.visit(inlined, Nil)
     if (proof.unhandled.nonEmpty)
@@ -969,11 +974,13 @@ private[commands] object ClockWindow extends PredicateHelper {
       else {
         val wholeReads = proof.whole.toSeq
         val keyedReads = proof.probes.map(_._1).zip(proof.probed).toSeq
-        val unsplit    = MaintainedReads.detect(visited, sourceOf, wholeReads, keyedReads)
+        val unsplit    = MaintainedReads.detect(spark, visited, sourceOf, wholeReads, keyedReads)
         val candidates = MaintainedReads.identities((wholeReads ++ keyedReads).map(_._2))
-        val split      = MaintainedReads.splitDistinct(visited, sourceOf, candidates, unsplit.summarized)
+        val distinct   = MaintainedReads.splitDistinct(visited, sourceOf, candidates, unsplit.summarized)
+        val union      = MaintainedReads.splitUnionCounts(distinct, sourceOf, candidates)
+        val split      = JoinedAggregateReads.split(union, sourceOf, candidates)
         val detected =
-          if (split eq visited) unsplit else MaintainedReads.detect(split, sourceOf, wholeReads, keyedReads)
+          if (split eq visited) unsplit else MaintainedReads.detect(spark, split, sourceOf, wholeReads, keyedReads)
         if (unsplit.inputs.subsetOf(detected.inputs) && detected.inputs != unsplit.inputs) split -> detected
         else visited                                                                             -> unsplit
       }
@@ -1019,7 +1026,9 @@ private[commands] object ClockWindow extends PredicateHelper {
       keyedLimit,
       keyedSetting,
       detection.summaries,
-      ClockDelta.analyze(inlined, sourceOf, clockConstants(inlined, nullExtended = false))
+      ClockDelta.analyze(inlined, sourceOf, clockConstants(inlined, nullExtended = false)),
+      SlidingClockAggregate.analyze(inlined, sourceOf),
+      GroupedClockAggregate.analyze(inlined, sourceOf)
     )
     oversizedRefusal(admission).filter(_ => refuseOversized) match {
       case Some(refused) => scala.util.Left(refused)
@@ -1030,17 +1039,23 @@ private[commands] object ClockWindow extends PredicateHelper {
   /** Whether `input` is a materialized view whose own clock window bounds every row, directly or through the views it
     * reads. Such a view holds only its window's rows, so reading it whole costs about as much as reading the window.
     */
-  private def windowedView(spark: SparkSession, input: String, seen: Set[String]): Boolean =
+  private def windowedView(
+      spark: SparkSession,
+      input: String,
+      seen: Set[String],
+      published: => Seq[MvMetadata]
+  ): Boolean =
     !seen.contains(input) && seen.size < 4 && Try {
       val parts = input.split('.')
       // A lakehouse reports the view's relation under its internal database, and the view keeps its schema's (#534).
+      val id = TableIdentifier(parts.last, parts.dropRight(1).lastOption)
       MvCatalog
-        .lookupRelation(spark, TableIdentifier(parts.last, parts.dropRight(1).lastOption))
+        .lookupRelation(spark, id, MvCatalog.lookup(spark, _), published)
         .exists { meta =>
           val inlined  = InlineCTE(alwaysInline = true)(spark.sql(meta.querySql).queryExecution.analyzed)
           val sourceOf = WindowRefreshSources.resolve(spark, meta.sourceTables)
           sourceOf.exists { of =>
-            new Proof(of, clockConstants(inlined), windowedView(spark, _, seen + input)).windowed(inlined)
+            new Proof(of, clockConstants(inlined), windowedView(spark, _, seen + input, published)).windowed(inlined)
           }
         }
     }.getOrElse(false)
@@ -1085,7 +1100,7 @@ private[commands] object ClockWindow extends PredicateHelper {
       Some(
         ClockedCdf.Update(
           Reason,
-          () => {
+          signedOrCompare(input) {
             val from       = DateTimeUtils.instantToMicros(input.previous)
             val moved      = movedColumn(spark, admission.plan, from, micros)
             val recomputed = rows(input)
@@ -1096,7 +1111,8 @@ private[commands] object ClockWindow extends PredicateHelper {
             // head, so it stays exact after a region attempt that failed past its commit.
             val written = area.filterOrElse(_ => input.rowsProven, Unproven).flatMap { bounded =>
               try
-                if (ClockDelta.write(input.spark, input.meta, recomputed, bounded, input.profile)) scala.util.Right(())
+                if (ClockDelta.write(input.spark, input.meta, recomputed, bounded, input.profile))
+                  scala.util.Right(())
                 else scala.util.Left("the stored rows cannot be compared exactly")
               catch {
                 case NonFatal(failure) =>
@@ -1123,6 +1139,30 @@ private[commands] object ClockWindow extends PredicateHelper {
       )
     }
 
+    private def signedOrCompare(input: ClockedCdf.Inputs)(compare: => Unit): () => Unit = () => {
+      val from = DateTimeUtils.instantToMicros(input.previous)
+      val enabled = FeatureGate.clockWindowClockDeltaEnabled(spark) &&
+        recordedZone(input.meta.properties).contains(spark.sessionState.conf.sessionLocalTimeZone)
+      val signed =
+        if (!enabled) None
+        else
+          admission.slidingAggregate
+            .flatMap(SlidingClockAggregate.rows(_, input, from, micros))
+            .map(_ -> "clock_window_signed_aggregate")
+            .orElse(
+              admission.groupedAggregate
+                .flatMap(GroupedClockAggregate.rows(_, input, from, micros))
+                .map(_ -> "clock_window_signed_groups")
+            )
+      signed match {
+        case Some((rows, step)) =>
+          write(spark, input.meta, rows, input.profile)
+          val change = if (input.batches.isEmpty) "unchanged_source" else "changed_source"
+          input.profile.appendStep(step, change, 0L)
+        case None => compare
+      }
+    }
+
     /** The region of the view this refresh can rewrite instead of the whole view (ClockDelta), or why it cannot. */
     private def region(
         input: ClockedCdf.Inputs,
@@ -1147,8 +1187,10 @@ private[commands] object ClockWindow extends PredicateHelper {
 
     // Without the replay policy of each maintained input, the recompute reads that input whole, as without state.
     private def rows(input: ClockedCdf.Inputs): DataFrame =
-      if (admission.maintained.isEmpty || input.policies.isEmpty) input.pinned.initialRows(input.spark, frozen)
-      else MaintainedReads.rows(input, frozen, admission.maintained, micros)
+      if (admission.maintained.isEmpty || input.policies.isEmpty) {
+        val pinned = input.pinned.bind(input.spark, frozen, (_, _) => (), pinSmallInputs = true)
+        StreamingDatasetAccess.ofRows(input.spark, pinned)
+      } else MaintainedReads.rows(input, frozen, admission.maintained, micros)
   }
 
   def plan(

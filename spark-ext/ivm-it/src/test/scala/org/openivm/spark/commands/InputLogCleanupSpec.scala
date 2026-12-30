@@ -183,6 +183,30 @@ class InputLogCleanupSpec extends IvmParitySpecBase("input-log-cleanup") with Cd
     scenario("ilc_none", "cdf", "none")
   }
 
+  it("starts a fresh skip baseline after transaction-log cleanup only with explicit consent") {
+    val src = "ilc_skip_source"
+    val mv  = "ilc_skip_mv"
+    sql(s"CREATE TABLE $src (k INT, v INT) USING DELTA TBLPROPERTIES ('delta.checkpointInterval'='1')")
+    sql(s"INSERT INTO $src VALUES (1,10)")
+    val query = s"SELECT k, v FROM $src WITH ('changeFeedMode'='log','skipChangeCommits'='true')"
+    create(mv, query, strict = true)
+    month(src, i => if (i == 2) sql(s"UPDATE $src SET v=20 WHERE k=1") else sql(s"INSERT INTO $src VALUES ($i,30)"))
+    val before = progress(mv)
+    intercept[Exception](refresh(mv))
+    progress(mv) shouldBe before
+    MvCommandHelper.withSessionConf(
+      spark,
+      Map("spark.openivm.deltaInputs.freshSnapshotOnExpiredSkip.enabled" -> "true")
+    ) {
+      refresh(mv)
+    }
+    assertMvCorrect(mv, s"SELECT k, v FROM $src")
+    sql(s"DELETE FROM $src WHERE k=1")
+    sql(s"INSERT INTO $src VALUES (7,40)")
+    refresh(mv)
+    assertMvCorrect(mv, "SELECT * FROM VALUES (1,20),(1,20),(3,30),(4,30),(5,30),(6,30),(7,40) AS t(k,v)")
+  }
+
   // Delta 3.2 deletes expired files up to the first newer one, so the oldest remaining commits can precede every
   // remaining checkpoint and no longer rebuild a snapshot. Delta 4.2 only deletes below a checkpoint.
   it("keeps ordinary CDF views incremental once log cleanup removed the source version they consumed") {

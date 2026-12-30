@@ -105,7 +105,8 @@ private[commands] object ClockedCdf {
       regional: Boolean = true,
       // Whether the view's table holds rows its CREATE loaded or a refresh of this build wrote, so that each stored
       // row outside such a region is already the definition's (#597).
-      rowsProven: Boolean = false
+      rowsProven: Boolean = false,
+      calendarFeedTarget: Option[Snapshot] = None
   ) {
     lazy val before: CdfCreateSnapshots.Captured = pinned.before(batches)
 
@@ -162,7 +163,7 @@ private[commands] object ClockedCdf {
               if (WindowPartitionKeys.comparableResult(fresh.schema, keys))
                 owners(WindowActiveKeys.changedKeys(fresh, prior, keys))
               else owners(fresh).unionByName(owners(prior)).distinct()
-            replaceKeys(changed, _ => fresh, clock)(UnionRepairKeys.restrict(fresh, changed))
+            replaceKeys(changed, _ => fresh, clock)(keys => UnionRepairKeys.restrict(fresh, keys))
           }
       )
     }
@@ -175,14 +176,17 @@ private[commands] object ClockedCdf {
         clock: Option[(String, Long)] = None,
         keepDistinct: Boolean = false,
         alternatives: Seq[DataFrame] = Nil
-    )(joined: => DataFrame): Unit = {
+    )(joined: DataFrame => DataFrame): Unit = {
       lazy val exact = keys
       val slices     = if (alternatives.nonEmpty) alternatives else Seq(exact)
       if (!writeSlice(KeySlice(slices, selected, clock, keepDistinct))) {
-        exact.persist()
+        // Plan before persisting: CacheManager disables AQE (3.5) or its final-stage coalescing (4.1)
+        // when cached output partitioning is fixed. Even opting in leaves the final stage fixed on 3.5.
+        // This refresh-owned cache stores the already planned RDD and never changes the caller's cache policy.
+        val staged = StreamingDatasetAccess.fromInternalRows(spark, exact.queryExecution.toRdd, exact.schema).persist()
         try {
-          if (clock.nonEmpty || !exact.isEmpty) WindowActiveKeys.replaceKeys(target, exact, joined, clock)
-        } finally exact.unpersist()
+          if (clock.nonEmpty || !staged.isEmpty) WindowActiveKeys.replaceKeys(target, staged, joined(staged), clock)
+        } finally staged.unpersist()
       }
     }
 
@@ -196,7 +200,8 @@ private[commands] object ClockedCdf {
       alternatives: Seq[DataFrame],
       selected: String => DataFrame,
       clock: Option[(String, Long)],
-      keepDistinct: Boolean
+      keepDistinct: Boolean,
+      calendarTarget: Option[Snapshot] = None
   ) {
     def predicate(select: (DataFrame, Boolean) => Option[String]): Option[String] = {
       val tests = alternatives.map(select(_, keepDistinct))
@@ -401,7 +406,12 @@ private[commands] object ClockedCdf {
         Some(Update("clocked_empty_driver", () => ()))
       else if (!proven) plan.changes(input.copy(rowsProven = false))
       else {
-        val checked = input.copy(rowsProven = true)
+        val checked = input.copy(
+          rowsProven = true,
+          calendarFeedTarget = Some(head).filter(s =>
+            org.apache.spark.sql.delta.commands.cdc.CDCReader.isCDCEnabledOnTable(s.metadata, input.spark)
+          )
+        )
         definition.flatMap(AppendState.changes(plan, _, checked)).orElse(plan.changes(checked))
       }
     }
@@ -862,8 +872,10 @@ private[commands] object ClockedCdf {
         if (!timed && staticKeys)
           KeyedMembership
             .plan(spark, query, sources)
+            .orElse(if (sourceLocal) None else NullableTupleAnti.plan(spark, query, sources))
             .orElse(LatestDistinctSnapshot.plan(spark, query, sources))
             .orElse(CalendarKeyed.static(spark, query, sources, instant))
+            .orElse(CalendarAggregate.plan(spark, query, sources, now, static = true))
             .orElse {
               if (!sourceLocal) None
               else

@@ -311,8 +311,8 @@ private[commands] object InventorySnapshot extends PredicateHelper {
             val probe = projected(w.child, keys(window)).where(filter).queryExecution.analyzed.asInstanceOf[Filter]
             restricted(Filter(substitute(probe.condition, probe.child.output, Seq(keys(window))), w.child))
           }
-        ) {
-          val selection = affected.queryExecution.analyzed
+        ) { staged =>
+          val selection = staged.queryExecution.analyzed
           val selected =
             Join(w.child, selection, LeftSemi, Some(EqualNullSafe(keys(window), selection.output.head)), JoinHint.NONE)
           restricted(selected)

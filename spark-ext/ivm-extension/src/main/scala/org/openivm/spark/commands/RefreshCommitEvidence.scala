@@ -133,13 +133,25 @@ private[commands] object RefreshCommitEvidence extends Logging {
   /** Runs `write` with `intent` in the refresh evidence of each commit it makes (see [[IntentField]]). Without refresh
     * evidence on the session, `write` runs as it is.
     */
-  def withIntent[A](spark: SparkSession, intent: String)(write: => A): A = {
+  def withIntent[A](spark: SparkSession, intent: String)(write: => A): A =
+    if (CommandConcurrencyInjection.refreshIntentOmitted) write else withField(spark, IntentField, intent)(write)
+
+  private val CalendarField = "cal"
+
+  def calendarWrite[A](spark: SparkSession, clock: String, bound: Option[String], sourceId: String)(write: => A): A =
+    withField(spark, CalendarField, Seq(sourceId, bound.getOrElse(""), clock).mkString("\n"))(finalWrite(spark)(write))
+
+  def calendarReceipt(fields: Map[String, String]): Option[(String, Option[String], String)] =
+    fields.get(CalendarField).flatMap(decode).map(_.split("\n", -1)).collect { case Array(sourceId, bound, clock) =>
+      (sourceId, Option(bound).filter(_.nonEmpty), clock)
+    }
+
+  private def withField[A](spark: SparkSession, field: String, value: String)(write: => A): A = {
     val evidence = spark.conf
       .getOption(DeltaCommitClassifier.RefreshEvidenceKey)
-      .filterNot(_ => CommandConcurrencyInjection.refreshIntentOmitted)
     val tag = spark.conf.getOption(DeltaCommitClassifier.CommitUserMetadataKey)
     evidence.fold(write) { fields =>
-      val stamped = s"$fields;$IntentField=${encode(intent)}"
+      val stamped = s"$fields;$field=${encode(value)}"
       spark.conf.set(DeltaCommitClassifier.RefreshEvidenceKey, stamped)
       tag.foreach(t =>
         spark.conf.set(DeltaCommitClassifier.CommitUserMetadataKey, DeltaCommitClassifier.marker(t) + stamped)
@@ -449,6 +461,7 @@ private[commands] object RefreshCommitEvidence extends Logging {
               "c",
               "t",
               IntentField,
+              CalendarField,
               DeltaCommitClassifier.FinalCommitField,
               DeltaCommitClassifier.WriterTokenField
             )

@@ -271,7 +271,7 @@ class StreamingTableShowSpec extends AnyFunSpec with StreamingTableTestFixture w
       val active = spark.sql("SHOW STREAMING TABLES LIKE 'show_active_target'").collect().head
       active.getAs[Boolean]("is_active") shouldBe true
       active.getAs[String]("query_id") shouldBe status.queryId.get
-      val query = spark.streams.get(status.queryId.get)
+      val query = StreamingTableRegistry.queryById(spark, status.queryId.get).get
       query.stop()
       val target =
         StreamingTableMetadata.resolveDeltaTarget(spark, Seq("show_active_target"), requireTableIdMarker = true)
@@ -300,7 +300,7 @@ class StreamingTableShowSpec extends AnyFunSpec with StreamingTableTestFixture w
         "SELECT id, value, part FROM STREAM show_listener_gap_source",
         options = Map("trigger" -> "availableNow")
       )
-      val query = spark.streams.get(status.queryId.get)
+      val query = StreamingTableRegistry.queryById(spark, status.queryId.get).get
       query.awaitTermination(30000L) shouldBe true
       val target =
         StreamingTableMetadata.resolveDeltaTarget(spark, Seq("show_listener_gap_target"), requireTableIdMarker = true)
@@ -329,7 +329,7 @@ class StreamingTableShowSpec extends AnyFunSpec with StreamingTableTestFixture w
         "SELECT id, value, part FROM STREAM show_pending_stop_source",
         options = Map("trigger" -> "availableNow")
       )
-      val query = spark.streams.get(status.queryId.get)
+      val query = StreamingTableRegistry.queryById(spark, status.queryId.get).get
       query.awaitTermination(30000L) shouldBe true
       val target =
         StreamingTableMetadata.resolveDeltaTarget(spark, Seq("show_pending_stop_target"), requireTableIdMarker = true)
@@ -358,7 +358,7 @@ class StreamingTableShowSpec extends AnyFunSpec with StreamingTableTestFixture w
         "SELECT id, value, part FROM STREAM show_restart_source",
         options = Map("trigger" -> "availableNow")
       )
-      spark.streams.get(status.queryId.get).awaitTermination(30000L) shouldBe true
+      StreamingTableRegistry.queryById(spark, status.queryId.get).get.awaitTermination(30000L) shouldBe true
       val target =
         StreamingTableMetadata.resolveDeltaTarget(spark, Seq("show_restart_target"), requireTableIdMarker = true)
       val key = StreamingTableRegistry.targetKey(target)
@@ -435,7 +435,7 @@ class StreamingTableShowSpec extends AnyFunSpec with StreamingTableTestFixture w
         "SELECT id, value, part FROM STREAM show_source",
         options = Map("trigger" -> "availableNow")
       )
-      spark.streams.get(status.queryId.get).awaitTermination(30000L) shouldBe true
+      StreamingTableRegistry.queryById(spark, status.queryId.get).get.awaitTermination(30000L) shouldBe true
       val filtered = spark.sql("SHOW STREAMING TABLES LIKE 'show_target'")
       filtered.columns.toSeq shouldBe Seq(
         "table_name",

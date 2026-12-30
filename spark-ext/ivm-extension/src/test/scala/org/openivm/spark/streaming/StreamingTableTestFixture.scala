@@ -54,7 +54,7 @@ trait StreamingTableTestFixture extends BeforeAndAfterAll with BeforeAndAfterEac
     try {
       if (spark != null) {
         ownedQueryIds.foreach { id =>
-          Option(spark.streams.get(id)).filter(_.isActive).foreach(_.stop())
+          StreamingTableRegistry.queryById(spark, id).filter(_.isActive).foreach(_.stop())
         }
         spark.stop()
         SparkSession.clearActiveSession()
@@ -72,7 +72,7 @@ trait StreamingTableTestFixture extends BeforeAndAfterAll with BeforeAndAfterEac
       StreamingTableMetadata.setAfterTargetBoundHookForTesting((_: Seq[String]) => ())
       if (spark != null)
         ownedQueryIds.foreach { id =>
-          Option(spark.streams.get(id)).filter(_.isActive).foreach(_.stop())
+          StreamingTableRegistry.queryById(spark, id).filter(_.isActive).foreach(_.stop())
         }
     } finally {
       super.afterEach()
@@ -115,7 +115,7 @@ trait StreamingTableTestFixture extends BeforeAndAfterAll with BeforeAndAfterEac
   }
 
   protected def process(status: StreamingTableStatus): StreamingQuery = {
-    val query = status.queryId.flatMap(id => Option(spark.streams.get(id))).getOrElse {
+    val query = status.queryId.flatMap(id => StreamingTableRegistry.queryById(spark, id)).getOrElse {
       fail(s"No active native streaming query for ${status.tableName}")
     }
     query.processAllAvailable()

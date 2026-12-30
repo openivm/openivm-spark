@@ -2,7 +2,7 @@ package org.openivm.spark.commands
 
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.expressions.{Alias, And, EqualNullSafe, Expression, NamedExpression}
-import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, Complete, Max, Sum}
+import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, Complete, Max, Median, Percentile, Sum}
 import org.apache.spark.sql.catalyst.plans.LeftSemi
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Join, JoinHint, LogicalPlan, Project}
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
@@ -22,28 +22,35 @@ private[commands] object CalendarAggregate {
     case c        => c
   }
 
-  private def supported(column: NamedExpression): Boolean = unalias(column) match {
+  private def supported(column: NamedExpression, static: Boolean): Boolean = unalias(column) match {
     case a: AggregateExpression if a.mode == Complete && !a.isDistinct && a.filter.isEmpty =>
       CdfNetChangeGrouping.supports(a.dataType) && AppendOnlyProjection.rowLocal(a) &&
-      (a.aggregateFunction.isInstanceOf[Max] || a.aggregateFunction.isInstanceOf[Sum])
+      (if (static) a.aggregateFunction.isInstanceOf[Percentile] || a.aggregateFunction.isInstanceOf[Median]
+       else a.aggregateFunction.isInstanceOf[Max] || a.aggregateFunction.isInstanceOf[Sum])
     case _ => false
   }
 
-  def plan(spark: SparkSession, query: LogicalPlan, sources: Seq[String], now: Instant): Option[Plan] = query match {
+  def plan(
+      spark: SparkSession,
+      query: LogicalPlan,
+      sources: Seq[String],
+      now: Instant,
+      static: Boolean = false
+  ): Option[Plan] = query match {
     case a: Aggregate if sources.size == 1 && a.groupingExpressions.nonEmpty =>
       val groups         = a.groupingExpressions
       val (keys, values) = a.aggregateExpressions.splitAt(groups.size)
       val names          = a.output.map(_.name.toLowerCase(java.util.Locale.ROOT))
       if (
         values.isEmpty || !values
-          .forall(supported) || names.distinct != names || names.exists(_.startsWith("openivm_")) ||
+          .forall(supported(_, static)) || names.distinct != names || names.exists(_.startsWith("openivm_")) ||
         !groups.zip(keys).forall { case (group, key) =>
           group.references.nonEmpty && CdfNetChangeGrouping.lossless(group.dataType) && group
             .semanticEquals(unalias(key))
         }
       ) None
       else
-        CalendarProjection.plan(spark, Project(keys, a.child), sources, now).flatMap { projection =>
+        CalendarProjection.plan(spark, Project(keys, a.child), sources, now, static).flatMap { projection =>
           projection.frozen match {
             case Project(_, child) => Some(Grouped(a.copy(child = child), projection))
             case _                 => None
@@ -53,16 +60,16 @@ private[commands] object CalendarAggregate {
   }
 
   private final case class Grouped(frozen: Aggregate, keys: CalendarProjection.Projection) extends Plan {
-    val reason                                         = "calendar_aggregate_cdf"
-    val refreshType                                    = RefreshTypeCode.GroupRecompute
-    val refreshTypeName                                = "GROUP_RECOMPUTE"
+    val reason          = if (keys.static) "exact_percentile_groups" else "calendar_aggregate_cdf"
+    val refreshType     = RefreshTypeCode.GroupRecompute
+    val refreshTypeName = "GROUP_RECOMPUTE"
     override def unchanged(previous: Instant): Boolean = keys.unchanged(previous)
 
     def changes(input: Inputs): Option[Update] = keys.signedChanges(input).map { signed =>
       val affected = signed.drop(DistinctPresence.SignColumn).distinct()
       val current  = input.pinned.bind(input.spark, frozen.child, (_, _) => ())
-      def rows = {
-        val right = affected.queryExecution.analyzed
+      def rows(keys: org.apache.spark.sql.DataFrame) = {
+        val right = keys.queryExecution.analyzed
         // A projected key may also be a bare attribute of the current input.
         val changed = Project(right.output.map(a => Alias(a, a.name)()), right)
         val matches = frozen.groupingExpressions
@@ -73,7 +80,7 @@ private[commands] object CalendarAggregate {
         StreamingDatasetAccess.ofRows(input.spark, frozen.copy(child = restricted))
       }
       Update(
-        "calendar_aggregate_groups",
+        if (keys.static) reason else "calendar_aggregate_groups",
         () =>
           input
             .replaceKeys(affected, _ => StreamingDatasetAccess.ofRows(input.spark, frozen.copy(child = current)))(rows)

@@ -1,7 +1,8 @@
 package org.openivm.spark.commands
 
 import com.fasterxml.jackson.databind.{JsonNode, ObjectMapper}
-import org.openivm.spark.common.FeatureGate
+import org.apache.spark.sql.catalyst.TableIdentifier
+import org.openivm.spark.common.{CdfWatermarkCatalog, DeltaSourceChanges, DeltaTableVersion, FeatureGate, MvCatalog}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 import java.time.{Instant, ZoneOffset}
@@ -26,6 +27,45 @@ class ClockWindowReplacedInputSpec extends IvmParitySpecBase("clock-window-repla
   private val T0        = Instant.parse("2026-03-10T10:30:00Z")
 
   private def days(n: Long): Instant = T0.plusSeconds(n * 86400L)
+
+  it("refuses a ranked clock window whose collected source was recreated at the same path") {
+    val src  = "cwri_cut_src"
+    val mv   = "cwri_cut_mv"
+    val path = new java.io.File(warehouseDir, src + "_data")
+    val ddl = s"CREATE TABLE $src (id INT, k INT, v INT, event_time TIMESTAMP) USING DELTA " +
+      s"LOCATION '${path.toURI}' TBLPROPERTIES ('delta.enableChangeDataFeed'='true')"
+    val seed = s"INSERT INTO $src VALUES (1, 1, 10, TIMESTAMP '2026-03-10 08:00:00')"
+    val query = s"SELECT id,k,v,ROW_NUMBER() OVER(PARTITION BY k ORDER BY v,id) AS rn FROM $src " +
+      "WHERE event_time >= CURRENT_TIMESTAMP() - INTERVAL 72 HOURS"
+    sql(ddl)
+    sql(seed)
+    EvaluationClock.withFixedClock(T0) {
+      sql(s"CREATE MATERIALIZED VIEW $mv REFRESH POLICY INCREMENTAL STRICT AS $query")
+    }
+    def state = {
+      val meta = MvCatalog.lookup(spark, TableIdentifier(mv)).get
+      (mvDataVersion(mv), meta.changeWatermarks, CdfWatermarkCatalog.getAll(spark, mv, meta.sourceTables))
+    }
+    val before = state
+    sql(s"INSERT INTO $src VALUES (2, 1, 20, TIMESTAMP '2026-03-10 09:00:00')")
+    val end = DeltaTableVersion.requireSnapshot(spark, src)
+    end.version shouldBe 2L
+    val failure = intercept[DeltaSourceChanges.RecreatedTable] {
+      EvaluationClock.withFixedClock(T0.plusSeconds(60)) {
+        CommandConcurrencyInjection.withAfterRefreshCollect {
+          sql(s"DROP TABLE $src")
+          deleteDir(path)
+          sql(ddl)
+          sql(seed)
+          DeltaTableVersion.requireSnapshot(spark, src).metadata.id should not be end.metadata.id
+        }(refreshMv(mv))
+      }
+    }
+    failure.recorded shouldBe end.metadata.id
+    failure.found shouldBe DeltaTableVersion.requireSnapshot(spark, src).metadata.id
+    state shouldBe before
+    assertMvCorrect(mv, "SELECT 1 AS id, 1 AS k, 10 AS v, 1 AS rn")
+  }
 
   private def frozen(query: String, at: Instant): String =
     query

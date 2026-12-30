@@ -143,7 +143,10 @@ class TypedLeftJoinCdfSpec extends IvmParitySpecBase("typed-left-join-cdf") with
       val steps = RefreshProfileCatalog.scanAll(spark).filter(_.viewName.endsWith("labeled")).map(_.stepName)
       withClue(steps.mkString(", ")) {
         steps.count(s => s == "left_join_group_replace" || s == "left_join_typed_keyed_replace") shouldBe 2
-        if (spark.version.startsWith("4.")) steps should contain("left_join_group_replace")
+        if (spark.version.startsWith("4.")) {
+          steps should contain("left_join_group_replace")
+          steps should contain("left_join_file_replacement")
+        }
       }
     } finally
       saved.foreach {

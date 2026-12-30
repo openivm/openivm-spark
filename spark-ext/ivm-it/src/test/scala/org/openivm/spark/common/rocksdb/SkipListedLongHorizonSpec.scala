@@ -5,7 +5,7 @@ import java.io.{File, IOException}
 import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.delta.DeltaLog
 import org.openivm.spark.commands.CommandConcurrencyInjection
-import org.openivm.spark.common.FeatureGate
+import org.openivm.spark.common.{CreatePublicationLedger, FeatureGate}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 /** Views over a database in spark.openivm.deltaInputs.skipChangeCommits.databases across events a long-running product
@@ -81,6 +81,21 @@ class SkipListedLongHorizonSpec extends IvmParitySpecBase("skip-listed-long-hori
     }
   }
 
+  it("enforces a NOT NULL contract and partition layout on a reserved skip-listed load") {
+    val src   = source("sllh_layout_src")
+    val view  = "sllh_layout_mv"
+    val query = s"SELECT k, COUNT(*) AS n, SUM(v) AS s FROM $src GROUP BY k"
+    val props = """TBLPROPERTIES ('openivm.contract.notNullColumns'='["k"]')"""
+    sql(s"CREATE MATERIALIZED VIEW $view $props PARTITIONED BY (k) REFRESH POLICY INCREMENTAL STRICT AS $query")
+    val snapshot = DeltaLog.forTable(spark, new Path(mvDataLocation(view))).update()
+    snapshot.metadata.schema("k").nullable shouldBe false
+    snapshot.metadata.partitionColumns shouldBe Seq("k")
+    assertMvCorrect(view, query)
+    sql(s"INSERT INTO $src VALUES (1, 10)")
+    refreshMv(view)
+    assertMvCorrect(view, query)
+  }
+
   it("creates a skip-listed view again after a driver was lost during its first CREATE, before any publication") {
     val src   = source("sllh_c_src")
     val query = s"SELECT k, COUNT(*) AS n, SUM(v) AS s FROM $src GROUP BY k"
@@ -116,16 +131,51 @@ class SkipListedLongHorizonSpec extends IvmParitySpecBase("skip-listed-long-hori
     storage.rename(aside, load) shouldBe true
     DeltaLog.clearCache()
     startSpark(extraSparkConf)
-    // That load records no CREATE proof, so nothing can tell which statement wrote it: CREATE IF NOT EXISTS refuses
-    // it with a typed error naming the remedy, and once the location is removed it creates the view again.
-    val refused = causes(intercept[Exception](cine(view, query))).map(e => String.valueOf(e.getMessage))
-    withClue(refused.mkString("\n")) {
-      refused.exists(_.contains("Missing the original CREATE proof")) shouldBe true
-      refused.exists(_.contains("Missing accepted input state")) shouldBe false
+    val snapshot = DeltaLog.forTable(spark, load).update()
+    val original = snapshot.metadata.id
+    def refuses(statement: String, reason: String, expectedId: String = original): Unit = {
+      val refused = causes(intercept[Exception](cine(view, statement))).map(e => String.valueOf(e.getMessage))
+      withClue(refused.mkString("\n")) { refused.exists(_.contains(reason)) shouldBe true }
+      DeltaLog.forTable(spark, load).update().metadata.id shouldBe expectedId
     }
-    storage.delete(load, true) shouldBe true
+    refuses(query.replace(" GROUP BY", " WHERE v >= 10 GROUP BY"), "declaration or generation differs")
+    val receipts = storage.listFiles(new Path(warehouseDir, "_ivm/create-reservations"), true)
+    val token    = snapshot.metadata.configuration("openivm.create.writeToken")
+    val marker = Iterator.continually(receipts).takeWhile(_.hasNext).map(_.next().getPath).find(_.getName == token).get
+    val hidden = new Path(marker.getParent, token + ".aside")
+    storage.rename(marker, hidden) shouldBe true
+    try refuses(query, "Missing reserved CREATE intent")
+    finally storage.rename(hidden, marker) shouldBe true
+    val clone = new Path(load.getParent, load.getName + "-clone")
+    spark.sql(s"CREATE TABLE delta.`$clone` SHALLOW CLONE delta.`$load`")
+    val other = DeltaLog.forTable(spark, clone).update().metadata
+    other.id should not be original
+    other.configuration("openivm.create.writeToken") shouldBe token
+    storage.rename(load, aside) shouldBe true
+    storage.rename(clone, load) shouldBe true
     DeltaLog.clearCache()
+    try {
+      refuses(query, "declaration or generation differs", other.id)
+      spark.sql(s"ALTER TABLE delta.`$load` UNSET TBLPROPERTIES ('openivm.create.reservedGeneration')")
+      refuses(query, "Missing the original CREATE proof", other.id)
+    } finally {
+      storage.rename(load, clone) shouldBe true
+      storage.rename(aside, load) shouldBe true
+      DeltaLog.clearCache()
+    }
+    val stranger = new Path(load, "keep-me")
+    storage.create(stranger, false).close()
+    try refuses(query, "Unmarked file or directory")
+    finally storage.delete(stranger, false) shouldBe true
+    spark.sql(s"CREATE TABLE sllh_c_alias USING DELTA LOCATION '$load'")
+    try refuses(query, "unpublished and unclaimed")
+    finally sql("DROP TABLE sllh_c_alias")
+    CreatePublicationLedger.record(spark, load.toString, original)
+    try refuses(query, "unpublished and unclaimed")
+    finally CreatePublicationLedger.forget(spark, load.toString, original)
+    sql(s"INSERT INTO $src VALUES (4, 40)")
     cine(view, query)
+    DeltaLog.forTable(spark, load).update().metadata.id should not be original
     refreshMv(view)
     assertMvCorrect(view, query)
     sql(s"INSERT INTO $src VALUES (3, 30)")

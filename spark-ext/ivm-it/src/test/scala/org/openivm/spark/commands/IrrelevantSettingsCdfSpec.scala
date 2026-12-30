@@ -1,5 +1,6 @@
 package org.openivm.spark.commands
 
+import com.fasterxml.jackson.databind.ObjectMapper
 import org.openivm.spark.common.{FeatureGate, MvCatalog, SqlSettingsDigestInput}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
@@ -14,6 +15,7 @@ class IrrelevantSettingsCdfSpec extends IvmParitySpecBase("irrelevant-settings")
 
   override protected def extraSparkConf: Map[String, String] = Map(
     FeatureGate.StateSyncAsyncEnabledKey -> "false",
+    FeatureGate.ProfileRefreshKey        -> "true",
     "spark.sql.catalog.dip_catalog"      -> classOf[DeltaInputAliasCatalog].getName,
     Read                                 -> "a",
     "spark.sql.catalog.dsc_unused"       -> classOf[DeltaInputAliasCatalog].getName,
@@ -34,6 +36,9 @@ class IrrelevantSettingsCdfSpec extends IvmParitySpecBase("irrelevant-settings")
   private def messages(error: Throwable): String =
     Iterator.iterate(error)(_.getCause).takeWhile(_ != null).map(e => String.valueOf(e.getMessage)).mkString(" | ")
 
+  private def digest(view: String, id: String): String =
+    new ObjectMapper().readTree(RefreshEvidence.evidence(spark, view, id)).get("settings_digest").asText()
+
   it("keeps STRICT and FULL views when an option of a catalog they never read changes") {
     spark.sql("CREATE TABLE dsc_src (k INT, v BIGINT) USING DELTA TBLPROPERTIES ('delta.enableChangeDataFeed'='true')")
     spark.sql("INSERT INTO dsc_src VALUES (1, 10), (2, 20)")
@@ -41,6 +46,7 @@ class IrrelevantSettingsCdfSpec extends IvmParitySpecBase("irrelevant-settings")
     create("dsc_sum", "INCREMENTAL STRICT", sum)
     create("dsc_sub", "INCREMENTAL STRICT", "SELECT k, v FROM dsc_src WITH ('changeFeedMode'='log')")
     create("dsc_full", "FULL", "SELECT k, v FROM dsc_src")
+    val initial = digest("dsc_sum", RefreshEvidence.createRefreshId(spark, "dsc_sum"))
 
     spark.conf.set(Unused, "/warehouse/b")
     try {
@@ -48,7 +54,9 @@ class IrrelevantSettingsCdfSpec extends IvmParitySpecBase("irrelevant-settings")
       guarded("dsc_full") shouldBe "no_pending_deltas"
       mvDataVersion("dsc_full") shouldBe full
       spark.sql("INSERT INTO dsc_src VALUES (1, 5), (3, 30)")
-      guarded("dsc_sum") shouldBe "incremental_executed"
+      val receipt = sql(s"REFRESH MATERIALIZED VIEW dsc_sum EXPECT QUERY HASH '$hash' IF EXISTS").head()
+      receipt.getAs[String]("outcome") shouldBe "incremental_executed"
+      digest("dsc_sum", receipt.getAs[String]("refresh_id")) shouldBe initial
       guarded("dsc_sub") shouldBe "incremental_executed"
     } finally spark.conf.set(Unused, "/warehouse/a")
     assertMvCorrect("dsc_sum", sum)
@@ -71,6 +79,35 @@ class IrrelevantSettingsCdfSpec extends IvmParitySpecBase("irrelevant-settings")
     finally spark.conf.set(Read, "a")
     guarded("dsc_read") shouldBe "incremental_executed"
     assertMvCorrect("dsc_read", s"SELECT k FROM $source")
+  }
+
+  it("keeps CREATE and REFRESH evidence stable across unused catalog drift but refuses a changed input catalog") {
+    val source = "dip_catalog.default.dsc_evidence_src"
+    val view   = "dsc_evidence"
+    spark.sql(s"CREATE TABLE $source (k INT) USING DELTA TBLPROPERTIES ('delta.enableChangeDataFeed'='true')")
+    spark.sql(s"INSERT INTO $source VALUES (1), (1)")
+    create(view, "INCREMENTAL STRICT", s"SELECT k FROM $source WITH ('changeFeedMode'='log')")
+    val created  = RefreshEvidence.createRefreshId(spark, view)
+    val original = digest(view, created)
+    spark.conf.set(Unused, "/warehouse/moved")
+    try {
+      val expected = RefreshEvidence.expected(spark, view, created)
+      val actual   = RefreshEvidence.actual(spark, view, created)
+      actual.exceptAll(expected).count() shouldBe 0L
+      expected.exceptAll(actual).count() shouldBe 0L
+      spark.sql(s"INSERT INTO $source VALUES (2)")
+      val receipt = sql(s"REFRESH MATERIALIZED VIEW $view EXPECT QUERY HASH '$hash' IF EXISTS").head()
+      receipt.getAs[String]("outcome") shouldBe "incremental_executed"
+      val refreshed = receipt.getAs[String]("refresh_id")
+      digest(view, refreshed) shouldBe original
+      spark.conf.set(Read, "changed")
+      try {
+        intercept[RefreshEvidence.Unreplayable](RefreshEvidence.expected(spark, view, refreshed)).code shouldBe
+          RefreshEvidence.Unreplayable.SettingsChanged
+        intercept[RefreshEvidence.Unreplayable](RefreshEvidence.actual(spark, view, refreshed)).code shouldBe
+          RefreshEvidence.Unreplayable.SettingsChanged
+      } finally spark.conf.set(Read, "a")
+    } finally spark.conf.set(Unused, "/warehouse/a")
   }
 
   it("matches a FULL snapshot recorded with the warehouse location and unused catalog options") {

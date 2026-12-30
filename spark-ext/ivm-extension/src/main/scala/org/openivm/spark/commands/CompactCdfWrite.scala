@@ -436,12 +436,14 @@ private[commands] object CompactCdfWrite extends PredicateHelper {
             case Some((prior, filter)) =>
               // Delta routes tagged rows to change files and untagged rows to the
               // new snapshot. Carry unmatched rows, including UNKNOWN, exactly once.
-              // The probe found at least one removal, so a change file must exist.
+              // The slice has a removal or an insertion, so a change file must exist.
               val kind     = CDCReader.CDC_TYPE_COLUMN_NAME
               val previous = prior.withColumn(kind, when(expr(filter), CDCReader.CDC_TYPE_DELETE_STRING))
               val next =
                 rows.withColumn(kind, explode(array(lit(null).cast("string"), lit(CDCReader.CDC_TYPE_INSERT))))
-              val files = txn.writeFiles(previous.unionByName(next).coalesce(writers.getOrElse(1)))
+              val files = RefreshProfile.timeActiveStep("slice_file_write") {
+                txn.writeFiles(previous.unionByName(next).coalesce(writers.getOrElse(1)))
+              }
               require(files.exists(_.isInstanceOf[AddCDCFile]), "Missing changes for a nonempty key slice")
               txn.commitIfNeeded(files ++ removed, operation)
           }
@@ -452,6 +454,48 @@ private[commands] object CompactCdfWrite extends PredicateHelper {
       written.foreach(_ => spark.catalog.refreshByPath(meta.location))
       written
     }
+  }
+
+  // The count repair already has a pinned priorState. Carry rows outside
+  // the affected buckets without reporting them as changes to consumers.
+  def publishCountedSlice(rows: DataFrame, prior: DataFrame, meta: MvMetadata, filter: String): Unit =
+    if (replaceFromFileList(rows, meta, Some(1), Some(prior -> filter)).isEmpty)
+      publish(rows, meta.location, filter)
+
+  /** Replace the proved window region with Delta's normal data/DV actions, but publish only the
+    * net row images. Both sets of files belong to the same optimistic transaction.
+    */
+  def publishWindowImages(rows: DataFrame, images: DataFrame, meta: MvMetadata, version: Long, filter: String): Unit = {
+    val spark = rows.sparkSession
+    val log = DeltaTableVersion
+      .deltaLogOption(spark, meta.location)
+      .getOrElse(throw new IllegalStateException("Missing Delta window target"))
+    log.withNewTransaction(None) { txn =>
+      require(
+        txn.snapshot.version == version &&
+          meta.properties.get(MvMetadata.TargetDeltaTableIdKey).contains(txn.metadata.id),
+        "Window target changed"
+      )
+      require(CDCReader.isCDCEnabledOnTable(txn.metadata, spark), "Window target no longer records changes")
+      txn.readWholeTable()
+      val opts = new DeltaOptions(
+        Map(
+          "replaceWhere" -> filter,
+          "userMetadata" -> DeltaCommitClassifier.tagged(spark, DeltaCommitClassifier.WindowCdfCommit)
+        ),
+        spark.sessionState.conf
+      )
+      val data =
+        WriteIntoDelta(log, SaveMode.Overwrite, opts, Nil, Map.empty, rows).writeAndReturnCommitData(txn, spark)
+      val changes = txn.writeFiles(images)
+      require(changes.nonEmpty && changes.forall(_.isInstanceOf[AddCDCFile]), "Expected explicit window change files")
+      txn.commitIfNeeded(
+        data.actions.filterNot(_.isInstanceOf[AddCDCFile]) ++ changes,
+        DeltaOperations.Write(SaveMode.Overwrite, Some(txn.metadata.partitionColumns), Some(filter), opts.userMetadata),
+        tags = data.stringTags
+      )
+    }
+    spark.catalog.refreshByPath(meta.location)
   }
 
   def publish(rows: DataFrame, path: String, filter: String = "true", writers: Int = 1): Unit =

@@ -1,20 +1,32 @@
 package org.openivm.spark.commands
 
 import org.apache.spark.sql.{DataFrame, Row, SparkSession}
-import org.apache.spark.sql.catalyst.expressions.{And, Coalesce, CurrentDate, Expression, Literal, Not}
+import org.apache.spark.sql.catalyst.expressions.{
+  Alias,
+  And,
+  Attribute,
+  Coalesce,
+  CurrentDate,
+  Expression,
+  GreaterThanOrEqual,
+  Literal,
+  Not,
+  PredicateHelper
+}
 import org.apache.spark.sql.catalyst.optimizer.InlineCTE
 import org.apache.spark.sql.catalyst.plans.logical.{Filter, LogicalPlan, Project, SubqueryAlias, Union}
-import org.apache.spark.sql.functions.lit
+import org.apache.spark.sql.functions.{col, lit}
 import org.apache.spark.sql.types.{ArrayType, DataType, DateType, MapType, StringType, StructType}
 import org.openivm.spark.common.RefreshTypeCode
 
 import java.time.{Instant, ZoneId}
+import scala.util.Try
 
 /** Project both CDF images through the previous predicate. When the day moves,
   * add the signed boundary of the two predicates over the new pinned snapshot.
   * Each source row then contributes its new visibility minus its old visibility.
   */
-private[commands] object CalendarProjection {
+private[commands] object CalendarProjection extends PredicateHelper {
   import ClockedCdf.{Inputs, Plan, Update}
   import DistinctPresence.SignColumn
 
@@ -96,8 +108,7 @@ private[commands] object CalendarProjection {
     val frozen: LogicalPlan               = at(today)
     def freeze(e: Expression): Expression = onDay(e, today)
 
-    def signedChanges(input: Inputs): Option[DataFrame] = {
-      val old     = if (static) today else day(input.previous)
+    private def projectedFeed(input: Inputs, plan: LogicalPlan): Option[DataFrame] = {
       val changes = input.batches.map(b => b.baseTable -> input.read(b)).toMap
       def feed(source: String): DataFrame = changes.getOrElse(
         source, {
@@ -105,8 +116,12 @@ private[commands] object CalendarProjection {
           input.spark.createDataFrame(java.util.Collections.emptyList[Row](), schema)
         }
       )
-      val prior = if (old == today) frozen else at(old)
-      NetProjection.signed(input.spark, prior, input.meta.sourceTables, feed, canProject).map { signed =>
+      NetProjection.signed(input.spark, plan, input.meta.sourceTables, feed, canProject)
+    }
+
+    def signedChanges(input: Inputs): Option[DataFrame] = {
+      val old = if (static) today else day(input.previous)
+      projectedFeed(input, if (old == today) frozen else at(old)).map { signed =>
         def boundary(added: Int, removed: Int, weight: Int): DataFrame =
           input.pinned.initialRows(input.spark, at(added, Some(removed))).withColumn(SignColumn, lit(weight))
         if (old == today) signed
@@ -114,7 +129,72 @@ private[commands] object CalendarProjection {
       }
     }
 
-    def changes(input: Inputs): Option[Update] = signedChanges(input).map { signed =>
+    // A rising lower bound only removes old rows. If the predicate's DATE survives the projection unchanged,
+    // the committed target itself supplies every expired occurrence, including duplicates and skipped deletes.
+    def expiring(input: Inputs): Option[(String, Int, DataFrame)] = {
+      val previous = day(input.previous)
+      if (
+        static || previous >= today || slice.nonEmpty || !input.regional || !input.rowsProven ||
+        (!input.insertOnly && input.batches.nonEmpty) || input.originalTables.nonEmpty || input.reconcileOwners ||
+        input.agedPrior.nonEmpty || input.checkOutput || input.meta.sourceTables.size != 1 ||
+        !input.policies.get(input.meta.sourceTables.head).exists(_.skip) || query.exists(_.isInstanceOf[Union])
+      ) return None
+      for {
+        floor <- forwardFloor(input.previous)
+        (date, next) = floor
+        key <- query.output
+          .find(_.semanticEquals(date))
+          .orElse(query match {
+            case p: Project =>
+              p.projectList.collectFirst {
+                case a @ Alias(child: Attribute, _) if child.semanticEquals(date) => a.toAttribute
+              }
+            case _ => None
+          })
+        feed <- projectedFeed(input, frozen)
+      } yield (key.name, next, feed)
+    }
+
+    def forwardFloor(at: Instant): Option[(Attribute, Int)] = {
+      val previous = day(at)
+      if (static || previous >= today || query.exists(_.isInstanceOf[Union])) return None
+      val terms = query.collect { case f: Filter => splitConjunctivePredicates(f.condition).filter(dated) }.flatten
+      terms match {
+        case Seq(GreaterThanOrEqual(date: Attribute, bound))
+            if date.dataType == DateType && bound.dataType == DateType =>
+          def threshold(d: Int): Option[Int] =
+            Some(onDay(bound, d)).filter(_.foldable).flatMap(e => Try(e.eval()).toOption.collect { case n: Int => n })
+          for {
+            old  <- threshold(previous)
+            next <- threshold(today) if next >= old
+          } yield date -> next
+        case _ => None
+      }
+    }
+
+    private def expiry(input: Inputs): Option[Update] =
+      expiring(input).map { case (key, next, feed) =>
+        Update(
+          "calendar_projection_expiry",
+          () => {
+            val stored = StatementClockProjection.previousRows(input.spark, input.meta)
+            val expired = stored
+              .where(s"${DistinctPresence.quote(key)} < ${Literal(next, DateType).sql}")
+              .select(query.output.map(a => col(DistinctPresence.quote(a.name))): _*)
+              .withColumn(SignColumn, lit(-1))
+            NetProjection.write(
+              NetProjection.consolidated(feed.unionByName(expired)),
+              input.target,
+              input.meta.location,
+              input.meta.lastVersion
+            )((_, _) => None)
+          }
+        )
+      }
+
+    def changes(input: Inputs): Option[Update] = expiry(input).orElse(standardChanges(input))
+
+    private def standardChanges(input: Inputs): Option[Update] = signedChanges(input).map { signed =>
       if (input.insertOnly && unchanged(input.previous))
         Update(
           "calendar_projection_append",
@@ -127,7 +207,7 @@ private[commands] object CalendarProjection {
             val key          = slice.get
             val affected     = signed.select(signed.col(DistinctPresence.quote(key)).as(key)).distinct()
             lazy val current = input.pinned.initialRows(input.spark, frozen)
-            input.replaceKeys(affected, _ => current)(UnionRepairKeys.restrict(current, affected))
+            input.replaceKeys(affected, _ => current)(keys => UnionRepairKeys.restrict(current, keys))
           }
         )
       else

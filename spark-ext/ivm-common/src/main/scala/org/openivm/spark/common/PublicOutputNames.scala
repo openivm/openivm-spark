@@ -58,6 +58,19 @@ object PublicOutputNames {
   /** The columns Delta adds to every read of a table's change data feed. */
   val ChangeFeedNames: Seq[String] = Seq("_change_type", "_commit_version", "_commit_timestamp")
 
+  /** An outer SELECT consisting entirely of explicit aliases cannot acquire a CDF column name from an input.
+    * Stars, generated names and other query forms still resolve their actual outputs.
+    */
+  def explicitNonCdfOutputs(plan: LogicalPlan): Boolean = plan match {
+    case w: UnresolvedWith => explicitNonCdfOutputs(w.child)
+    case p: Project =>
+      p.projectList.nonEmpty && p.projectList.forall {
+        case a: Alias => !ChangeFeedNames.exists(_.equalsIgnoreCase(a.name))
+        case _        => false
+      }
+    case _ => false
+  }
+
   /** Refuses a definition with an output named as one of [[ChangeFeedNames]]: Delta refuses to write such a column to a
     * table whose change data feed is on, and a read of such a feed would carry two columns of that name (#434). It reads
     * the statement's one analysis of `sql`, which classifying the definition reuses, so it lists no input's log again.

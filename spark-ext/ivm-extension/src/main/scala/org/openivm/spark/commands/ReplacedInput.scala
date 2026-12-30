@@ -24,7 +24,12 @@ private[commands] object ReplacedInput {
         gone ++= actions.collect { case remove: RemoveFile if remove.dataChange && listed => remove.path }
         gone --= actions.collect { case add: AddFile => add.path }
       }
-      val held = StatementSnapshots.at(log, start).allFiles.collect()
-      held.nonEmpty && held.forall(file => gone.contains(file.path))
+      gone.nonEmpty && {
+        val held = StatementSnapshots.at(log, start)
+        held.checksumOpt.forall(_.numFiles <= gone.size) && {
+          val files = held.allFiles.collect()
+          files.nonEmpty && files.forall(file => gone.contains(file.path))
+        }
+      }
     }.getOrElse(false)
 }
