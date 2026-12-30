@@ -279,7 +279,6 @@ object OpenIvmRocksDB {
       inspect: (RocksDB, Map[String, ColumnFamilyHandle]) => A
   ): A = {
     val listOptions = new Options()
-    val options     = OpenIvmRocksDBMemory.dbOptions()
     val handles     = new java.util.ArrayList[ColumnFamilyHandle]()
     var db: RocksDB = null
     try {
@@ -292,8 +291,12 @@ object OpenIvmRocksDB {
         if (!required.asScala.forall(name => names.contains(RocksDBCodec.fromUtf8(name))))
           throw new IOException(Incomplete)
       }
-      db = OpenIvmRocksDBMemory.withDescriptors(names.toVector) { descriptors =>
-        RocksDB.openReadOnly(options, path.toString, descriptors.asJava, handles)
+      db = OpenIvmRocksDBMemory.withDescriptors(names.toVector, shareLegacyOptions = true) { descriptors =>
+        if (OpenIvmRocksDBMemory.enabled) {
+          val options = OpenIvmRocksDBMemory.dbOptions()
+          try RocksDB.openReadOnly(options, path.toString, descriptors.asJava, handles)
+          finally options.close()
+        } else RocksDB.openReadOnly(path.toString, descriptors.asJava, handles)
       }
       inspect(db, names.zip(handles.asScala).toMap)
     } catch {
@@ -301,7 +304,6 @@ object OpenIvmRocksDB {
     } finally {
       handles.asScala.foreach(closeQuietly)
       closeQuietly(db)
-      options.close()
       listOptions.close()
     }
   }
@@ -494,7 +496,7 @@ object OpenIvmRocksDB {
       val opened =
         (DefaultColumnFamilyName +: InternalTxnColumnFamilyName +: families.toSeq.sorted).distinct
           .filter(existing.contains)
-      db = OpenIvmRocksDBMemory.withDescriptors(opened) { descriptors =>
+      db = OpenIvmRocksDBMemory.withDescriptors(opened, shareLegacyOptions = true) { descriptors =>
         RocksDB.openReadOnly(options, path, descriptors.asJava, handles)
       }
       val byName = opened.zip(handles.asScala).toMap

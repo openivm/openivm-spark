@@ -11,10 +11,11 @@ import scala.jdk.CollectionConverters._
 
 object OpenIvmRocksDBMemoryFixture {
   def main(args: Array[String]): Unit = {
-    val root   = Paths.get(args(0))
-    val stores = ArrayBuffer.empty[OpenIvmRocksDB]
-    val limit  = 16L << 20
-    require(OpenIvmRocksDBMemory.capacityBytes == limit)
+    val root    = Paths.get(args(0))
+    val stores  = ArrayBuffer.empty[OpenIvmRocksDB]
+    val limit   = 16L << 20
+    val bounded = args(1).toBoolean
+    require(OpenIvmRocksDBMemory.capacityBytes == (if (bounded) Some(limit) else None))
     val retained                  = OpenIvmRocksDB.RetainedBlocks
     def key(id: Int): Array[Byte] = RocksDBCodec.utf8(f"$id%04d")
     def value(seed: Int): Array[Byte] = {
@@ -35,7 +36,9 @@ object OpenIvmRocksDBMemoryFixture {
         }
       }
       // Finished WAL commits leave cold stores open; their memtables cannot each keep a private budget.
-      require(stores.iterator.map(_.memtableBytes).sum < limit, "memtables grew with the number of stores")
+      val memtables = stores.iterator.map(_.memtableBytes).sum
+      if (bounded) require(memtables < limit, "memtables grew with the number of stores")
+      else require(memtables > limit, "the default unexpectedly applied a shared write-buffer budget")
       stores.zipWithIndex.foreach { case (db, index) =>
         val rows = db.multiGet("meta", (0 until 24).map(key) :+ key(24))
         require(rows.last.isEmpty && rows.dropRight(1).zipWithIndex.forall { case (row, id) =>
@@ -72,23 +75,38 @@ object OpenIvmRocksDBMemoryFixture {
         dbOptions.close()
         options.close()
       }
-      require(OpenIvmRocksDBMemory.cacheUsageBytes <= limit, "shared cache exceeded its budget")
+      val cacheBytes = OpenIvmRocksDBMemory.cacheUsageBytes
+      if (bounded) require(cacheBytes > 0 && cacheBytes <= limit, "shared cache was unused or exceeded its budget")
+      else require(cacheBytes == 0, "the default unexpectedly used a shared cache")
     } finally stores.reverseIterator.foreach(_.close())
   }
 }
 
 class OpenIvmRocksDBMemorySpec extends AnyFunSpec with Matchers {
+  it("keeps legacy per-store memory and exact reads when no budget is configured") {
+    verifyMemory(bounded = false)
+  }
+
   it("bounds native block cache and memtables across open stores without changing reads") {
-    val root = Files.createTempDirectory("openivm-rocks-budget-")
-    val log  = root.resolve("fixture.log")
-    val process = new ProcessBuilder(
-      Paths.get(sys.props("java.home"), "bin", "java").toString,
-      s"-D${OpenIvmRocksDBMemory.BudgetProperty}=16m",
+    verifyMemory(bounded = true)
+  }
+
+  private def verifyMemory(bounded: Boolean): Unit = {
+    val root    = Files.createTempDirectory("openivm-rocks-budget-")
+    val log     = root.resolve("fixture.log")
+    val javaBin = Paths.get(sys.props("java.home"), "bin", "java").toString
+    val options = if (bounded) Seq(s"-D${OpenIvmRocksDBMemory.BudgetProperty}=16m") else Seq.empty
+    val args = Seq(
       "-cp",
       sys.props("java.class.path"),
       OpenIvmRocksDBMemoryFixture.getClass.getName.stripSuffix("$"),
-      root.toString
-    ).redirectErrorStream(true).redirectOutput(log.toFile).start()
+      root.toString,
+      bounded.toString
+    )
+    val process = new ProcessBuilder((Seq(javaBin) ++ options ++ args): _*)
+      .redirectErrorStream(true)
+      .redirectOutput(log.toFile)
+      .start()
     try {
       if (!process.waitFor(180L, TimeUnit.SECONDS)) fail("RocksDB memory fixture timed out")
       withClue(new String(Files.readAllBytes(log), java.nio.charset.StandardCharsets.UTF_8)) {

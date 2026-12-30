@@ -17,44 +17,59 @@ import org.rocksdb.{
 private[rocksdb] object OpenIvmRocksDBMemory {
   val BudgetProperty = "openivm.rocksdb.memory.maxBytes"
 
-  // These native owners live as long as the JVM. Read-only and recovery opens can precede any Spark session.
-  lazy val capacityBytes: Long = {
-    val bytes = JavaUtils.byteStringAsBytes(sys.props.getOrElse(BudgetProperty, "128m"))
+  lazy val capacityBytes: Option[Long] = sys.props.get(BudgetProperty).map { value =>
+    val bytes = JavaUtils.byteStringAsBytes(value)
     require(bytes >= (16L << 20), s"$BudgetProperty must be at least 16 MiB")
     bytes
   }
-  private lazy val cache = {
+
+  def enabled: Boolean = capacityBytes.isDefined
+
+  // These native owners live as long as the JVM. Read-only and recovery opens can precede any Spark session.
+  private final class Shared(capacity: Long) {
     RocksDB.loadLibrary()
-    new LRUCache(capacityBytes, -1, false)
-  }
-  // Do not stall unrelated databases while cold stores still own memtables.
-  private lazy val writers       = new WriteBufferManager(capacityBytes / 4L, cache, false)
-  private lazy val retainedBloom = new BloomFilter(10.0)
-  private lazy val noFill        = new ReadOptions().setFillCache(false)
-
-  def cacheUsageBytes: Long = cache.getUsage
-
-  def dbOptions(): DBOptions = {
-    val manager = writers
-    new DBOptions().setWriteBufferManager(manager)
+    val cache = new LRUCache(capacity, -1, false)
+    // Do not stall unrelated databases while cold stores still own memtables.
+    val writers            = new WriteBufferManager(capacity / 4L, cache, false)
+    lazy val retainedBloom = new BloomFilter(10.0)
+    lazy val noFill        = new ReadOptions().setFillCache(false)
   }
 
-  def familyOptions(name: String): ColumnFamilyOptions = {
-    val table = new BlockBasedTableConfig()
-      .setBlockCache(cache)
-      .setCacheIndexAndFilterBlocks(true)
-      .setCacheIndexAndFilterBlocksWithHighPriority(true)
-      .setPinL0FilterAndIndexBlocksInCache(false)
-      .setPinTopLevelIndexAndFilter(false)
-      .setFormatVersion(5) // Also readable by the older JNI line.
-    if (name == OpenIvmRocksDB.RetainedBlocks) table.setFilterPolicy(retainedBloom)
-    new ColumnFamilyOptions().setTableFormatConfig(table)
+  private lazy val shared = capacityBytes.map(new Shared(_))
+
+  def cacheUsageBytes: Long = shared.fold(0L)(_.cache.getUsage)
+
+  def dbOptions(): DBOptions = shared match {
+    case Some(memory) => new DBOptions().setWriteBufferManager(memory.writers)
+    case None         => new DBOptions()
   }
 
-  def withDescriptors[A](names: Seq[String])(use: Seq[ColumnFamilyDescriptor] => A): A = {
-    val descriptors = names.map(name => new ColumnFamilyDescriptor(RocksDBCodec.utf8(name), familyOptions(name)))
-    try use(descriptors)
-    finally descriptors.foreach(d => d.getOptions.close())
+  def familyOptions(name: String): ColumnFamilyOptions = shared match {
+    case Some(memory) =>
+      val table = new BlockBasedTableConfig()
+        .setBlockCache(memory.cache)
+        .setCacheIndexAndFilterBlocks(true)
+        .setCacheIndexAndFilterBlocksWithHighPriority(true)
+        .setPinL0FilterAndIndexBlocksInCache(false)
+        .setPinTopLevelIndexAndFilter(false)
+        .setFormatVersion(5) // Also readable by the older JNI line.
+      if (name == OpenIvmRocksDB.RetainedBlocks) table.setFilterPolicy(memory.retainedBloom)
+      new ColumnFamilyOptions().setTableFormatConfig(table)
+    case None => new ColumnFamilyOptions()
+  }
+
+  def withDescriptors[A](names: Seq[String], shareLegacyOptions: Boolean = false)(
+      use: Seq[ColumnFamilyDescriptor] => A
+  ): A = {
+    if (shareLegacyOptions && !enabled) {
+      val defaults = new ColumnFamilyOptions()
+      try use(names.map(name => new ColumnFamilyDescriptor(RocksDBCodec.utf8(name), defaults)))
+      finally defaults.close()
+    } else {
+      val descriptors = names.map(name => new ColumnFamilyDescriptor(RocksDBCodec.utf8(name), familyOptions(name)))
+      try use(descriptors)
+      finally descriptors.foreach(d => d.getOptions.close())
+    }
   }
 
   def get(
@@ -64,7 +79,10 @@ private[rocksdb] object OpenIvmRocksDBMemory {
       key: Array[Byte],
       fillCache: Boolean = true
   ): Array[Byte] =
-    if (!fillCache || name == OpenIvmRocksDB.RetainedBlocks) db.get(handle, noFill, key)
+    if (!fillCache || name == OpenIvmRocksDB.RetainedBlocks) shared match {
+      case Some(memory) => db.get(handle, memory.noFill, key)
+      case None         => db.get(handle, key)
+    }
     else db.get(handle, key)
 
   def multiGet(
@@ -73,6 +91,9 @@ private[rocksdb] object OpenIvmRocksDBMemory {
       handles: java.util.List[ColumnFamilyHandle],
       keys: java.util.List[Array[Byte]]
   ): java.util.List[Array[Byte]] =
-    if (name == OpenIvmRocksDB.RetainedBlocks) db.multiGetAsList(noFill, handles, keys)
+    if (name == OpenIvmRocksDB.RetainedBlocks) shared match {
+      case Some(memory) => db.multiGetAsList(memory.noFill, handles, keys)
+      case None         => db.multiGetAsList(handles, keys)
+    }
     else db.multiGetAsList(handles, keys)
 }
