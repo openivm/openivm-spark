@@ -223,6 +223,24 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
   private def prove(condition: Boolean, reason: String): Unit =
     if (!condition) throw new Unproven(reason)
 
+  // Filtering the outer partition alone can still rank an entire lookup. Trace the
+  // changed winners through the join before ranking the surviving owners.
+  def rankedLookup(query: LogicalPlan): Boolean =
+    InlineCTE(alwaysInline = true)(query).exists {
+      case w: Window
+          if w.partitionSpec.nonEmpty && w.windowExpressions.size == 1 &&
+            w.windowExpressions.head.exists(_.isInstanceOf[RowNumber]) =>
+        w.child.exists {
+          case Join(_, right, LeftOuter | LeftAnti, Some(on), _) if safeProbe(on) =>
+            right.exists {
+              case f: Filter => WindowRankOne.uniqueOn(f, f.output)
+              case _         => false
+            }
+          case _ => false
+        }
+      case _ => false
+    }
+
   def partitioned(query: LogicalPlan): Boolean =
     query.exists {
       case w: Window => w.partitionSpec.nonEmpty
@@ -1982,15 +2000,18 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
 
     // A derived lookup can invalidate its own domain while replaying (e.g.
     // a projected constant join key). Keep those proofs on the original path.
-    private def directLookup(node: LogicalPlan, filters: Boolean = false): Boolean =
+    private def directLookup(node: LogicalPlan, filters: Boolean = false, factHash: Boolean = false): Boolean =
       sources.containsKey(node) || (node match {
-        case a: SubqueryAlias                               => directLookup(a.child, filters)
-        case f: Filter if filters && safeProbe(f.condition) => directLookup(f.child, filters)
+        case a: SubqueryAlias                               => directLookup(a.child, filters, factHash)
+        case f: Filter if filters && safeProbe(f.condition) => directLookup(f.child, filters, factHash)
         case p: Project =>
           p.outputSet.size == p.output.size && p.projectList.forall {
             case _: Attribute | Alias(_: Attribute, _) => true
-            case _                                     => false
-          } && directLookup(p.child, filters)
+            // The fact's physical row identity is recomputed from its two images.
+            // A lookup still needs an unmodified key for its reverse probe.
+            case Alias(hash: Murmur3Hash, _) if factHash => hash.children.forall(_.isInstanceOf[Attribute])
+            case _                                       => false
+          } && directLookup(p.child, filters, factHash)
         case _ => false
       })
 
@@ -2239,7 +2260,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
             union(affected(f, outputs), reverseLookup(attached, link(j), outputs))
           } else if (strictLookup && !changedInput(f) && outputs.forall(_.references.subsetOf(r.outputSet)))
             affected(dimension, outputs)
-          else if (strictLookup && directLookup(f) && sourceRows(r, r.output)) {
+          else if (strictLookup && directLookup(f, factHash = true) && sourceRows(r, r.output)) {
             val pair       = link(j)
             val need       = AttributeSet((on +: outputs).flatMap(_.references))
             val factFields = f.output.filter(need.contains)

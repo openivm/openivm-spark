@@ -16042,11 +16042,12 @@ case class RefreshMaterializedViewCommand(
                 (statements.exists(isWholeWindowDeleteSql(_, mergeTargetId)) ||
                   WindowResultDiffProgram.affectedSnapshot(statements, name.table, target).nonEmpty) &&
                 groupedWindowRefresh.isEmpty
+            lazy val rankRepair = strictWindow && !hasUnion && wrapperResets.isEmpty && cdfAppendAllowed &&
+              !filteredBackingCascade && !replaceBatch && !staticSettingsChanged && groupedWindowRefresh.isEmpty
             // A new winner can move to another output group. Repair both groups from
             // the old and new winner images instead of rereading the ranking for every group.
-            lazy val groupedRank = strictWindow && meta.usesBackingDataTable && meta.sourceTables.size == 1 &&
-              !meta.queryHasJoin && !hasUnion && feedRepairAllowed && cdfAppendAllowed && !filteredBackingCascade &&
-              !replaceBatch && !staticSettingsChanged && groupedWindowRefresh.isEmpty &&
+            lazy val groupedRank = rankRepair && meta.usesBackingDataTable && meta.sourceTables.size == 1 &&
+              !meta.queryHasJoin && feedRepairAllowed &&
               (InlineCTE(alwaysInline = true)(originalAnalyzed) match {
                 case a: Aggregate if CompactCdfWrite.exactGroup(a, countFlags = true) =>
                   a.groupingExpressions match {
@@ -16056,7 +16057,9 @@ case class RefreshMaterializedViewCommand(
                   }
                 case _ => false
               })
-            if (needsScope || groupedRank) return applyScopedKeys(target, registeredFeeds)
+            lazy val rankedProbe = rankRepair && !meta.usesBackingDataTable && meta.queryHasJoin &&
+              WindowPartitionKeys.rankedLookup(signedPlan)
+            if (needsScope || groupedRank || rankedProbe) return applyScopedKeys(target, registeredFeeds)
           }
           stageNetImages()
           // A grouped lookup's change must not reach the compiled program, which misses the rows it moves (#392).
