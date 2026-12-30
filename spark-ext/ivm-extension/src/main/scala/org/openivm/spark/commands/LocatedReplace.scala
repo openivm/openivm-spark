@@ -33,11 +33,16 @@ private[commands] object LocatedReplace {
   private val MaxFiles = 10000L
 
   /** The rows of `stored`, the table at `head`, with their positions, or None where only a MERGE may replace them. */
-  def locate(stored: DataFrame, head: Snapshot, recomputed: Long): Option[DataFrame] = {
+  def locate(
+      stored: DataFrame,
+      head: Snapshot,
+      recomputed: Long,
+      allowDistributed: Boolean = false
+  ): Option[DataFrame] = {
     val spark = stored.sparkSession
     val conf  = spark.sessionState.conf
     val names = Set(File, Position, "_metadata", CDCReader.CDC_TYPE_COLUMN_NAME)
-    val eligible = spark.sparkContext.isLocal && recomputed <= MaxRows &&
+    val eligible = (allowDistributed || spark.sparkContext.isLocal) && recomputed <= MaxRows &&
       head.checksumOpt.fold(head.numOfFiles)(_.numFiles) <= MaxFiles &&
       conf.getConf(DeltaSQLConf.MERGE_USE_PERSISTENT_DELETION_VECTORS) &&
       conf.getConf(DeltaSQLConf.DELETION_VECTORS_USE_METADATA_ROW_INDEX) &&
@@ -96,14 +101,14 @@ private[commands] object LocatedReplace {
   /** Runs `use` with the rows that `select` keeps of the table at `location`, read once, or with None where only a MERGE
     * may replace them. `select` returns its argument where it can't narrow it.
     */
-  def hold(spark: SparkSession, location: String, recomputed: Long)(
+  def hold(spark: SparkSession, location: String, recomputed: Long, allowDistributed: Boolean = false)(
       select: DataFrame => DataFrame
   )(use: Option[Held] => Unit): Unit = {
     val log  = DeltaLog.forTable(spark, new Path(location))
     val head = log.update()
     val selected =
       if (head.version < 0L) None
-      else locate(read(spark, location, head), head, recomputed).map(all => all -> select(all))
+      else locate(read(spark, location, head), head, recomputed, allowDistributed).map(all => all -> select(all))
     selected match {
       case Some((all, some)) if all ne some =>
         WindowRankOne.withStagedChanges(some)(rows => use(Some(new Held(log, head, rows))))
