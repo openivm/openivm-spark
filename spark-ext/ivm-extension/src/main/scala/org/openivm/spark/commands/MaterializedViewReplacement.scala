@@ -260,7 +260,7 @@ private[spark] object MaterializedViewReplacement extends Logging {
     }
     observed.orElse(Try(MvCatalog.lookupReadOnly(spark, cmd.name)).toOption.flatten).flatMap { meta =>
       lazy val recordedQuery =
-        meta.properties.get(RestatementSettingsKey).map(_ => spark.sql(meta.querySql).queryExecution.analyzed)
+        meta.properties.get(RestatementSettingsKey).map(_ => StatementSnapshots.analyzed(spark, meta.querySql))
       lazy val settingsMatch = meta.properties.get(RestatementSettingsKey).exists { recorded =>
         FullSourceSnapshot.restatementSettingsMatch(spark, recorded, plans = recordedQuery.toSeq)
       }
@@ -270,8 +270,8 @@ private[spark] object MaterializedViewReplacement extends Logging {
       if (
         guarded && !stated(meta) && cmd.sourceOptions.isEmpty && cmd.refreshPolicy == meta.refreshPolicy &&
         !meta.properties.contains(JournalKey) && !meta.properties.contains(DeltaSourcePolicy.Property) &&
-        meta.timeTravelPins.isEmpty && settingsMatch && Try(
-          sameStatement(spark, cmd, meta, declaring = true) &&
+        meta.timeTravelPins.isEmpty && Try(
+          settingsMatch && sameStatement(spark, cmd, meta, declaring = true) &&
             atConsumedCut(spark, cmd, meta) &&
             RecordedProjection.rederived(spark, cmd.name, meta, RecordedProjection.journaled(spark, meta)).isEmpty
         ).getOrElse(false)
