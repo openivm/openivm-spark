@@ -43,6 +43,17 @@ DROP with the same warehouse and checkpoint archive. OpenIVM reconciles
 already removed children only when their archived generations match the
 restored edges. Asynchronous backups can still lag committed streaming batches.
 
+A CDF-mode materialized view can read a managed view in another lakehouse's
+default state home. The consumer binds the analyzed Delta path and table ID
+to exactly one registration in the owner's committed state snapshot. It
+keeps its own state home and records the owner's home with the dependency.
+A newer physical version is also covered when every intervening Delta commit
+contains only commit information or row-preserving `dataChange=false` file
+rewrites, as with VACUUM and OPTIMIZE. If the owner has not published a
+data-changing version being read, or the location has
+ambiguous registrations, CREATE or REFRESH refuses the read. Retry after the
+owner publishes its state. An owner marker alone does not establish a binding.
+
 Packing stores RocksDB table and blob files (`.sst`, `.blob`) with level-zero
 DEFLATE: RocksDB has already compressed their blocks, and compressing them
 again costs far more time than uploading the few bytes it saves. For other
@@ -299,6 +310,24 @@ to keep adjacent appends close together. Existing UUIDv4 IDs remain valid.
 Clock changes can affect compaction locality. Recovery uses the complete
 segment IDs, source versions, parent links and digests independently of
 clock order.
+
+**Driver native memory (opt-in).** By default, stores retain RocksDB's
+legacy per-store options. On a memory-constrained driver, set the startup
+JVM option `-Dopenivm.rocksdb.memory.maxBytes=128m` (minimum `16m`). This
+shares a 128 MiB cache, including index and filter blocks, across writable
+and read-only stores in the JVM. A shared write-buffer manager charges
+memtables to that cache and triggers flushing at one quarter of its budget
+(32 MiB with the recommended setting). This is not a session-level Spark SQL
+setting; size the budget against available native headroom, not driver heap.
+
+In a local 854-store fixture, the 128 MiB option cut after-read memtable
+usage from about 3.6 GB to 36 MB and increased median elapsed time by
+22–23% across Spark 3.5 and 4.1. Larger tested budgets did not improve the
+median. These are fixture results, not production refresh timings or a
+process RSS limit: pinned blocks, in-flight writes, RocksDB handles and JVM
+memory still need headroom. With the budget enabled, retained payload point
+reads do not fill the shared cache and new retained-block SSTs use a
+whole-key Bloom filter. Existing key encoding and files do not need a rebuild.
 
 Publication takes a RocksDB checkpoint and never requests compaction.
 RocksDB schedules automatic compaction per column family. Separately, the
@@ -569,11 +598,27 @@ publication, and any other request for the next one. Disable this with
 `spark.openivm.stateSync.checkpoint.enabled=false`, which publishes a fresh
 generation for every synchronous request batch.
 
+Owned REFRESH admission holds the root barrier for the remainder of a command
+only after a recovery-state mutation. Read-only scopes and writes confined to
+the diagnostic `refresh_profile` and `refresh_sql_log` stores hold it during
+their operation, not during the command's later computation. A publication can
+therefore cover completed work while another command is still doing read-only
+work. Once a command has changed recovery state, subsequent reads or diagnostic
+writes do not release its barrier: capture still waits for its complete epoch.
+Replacement windows and covering-generation checks are unchanged. This does
+not remove waits behind a slow command that has already changed recovery state,
+or change V2/V3 archive selection and reader compatibility.
+
 The driver counts state changes as they happen: a write to a RocksDB store, the
 creation or deletion of a store, and any other change made under the state
 barrier. Writes that change nothing, such as an empty batch, are not counted.
-A view over Delta inputs records its evaluation clock in its catalog row on
-every REFRESH, so even its no-op REFRESH publishes a generation.
+A clock-independent view over Delta inputs keeps its recorded evaluation clock
+when REFRESH proves the identical source cut, target version and metadata, with
+no pending recovery, cursor repair or input resume. It skips that redundant
+catalog write and can reuse covered acknowledgment. All source, target and scope
+checks still run. Clock-dependent definitions, changed input cuts (including
+maintenance or skipped commits), and recovery still finalize and publish their
+state; a no-write target alone never grants a publication exemption.
 A maintenance pass that compacts a store or retires its old commit manifests is
 not counted: neither changes a row or the version a reader or a restore uses, so
 a publication from before it restores the same state, and the next publication
@@ -603,6 +648,22 @@ V3 counts only the evidence captured by a trusted generation. If collection
 finds a missing object and the full repair fails, that evidence stays pending
 for the next command or the application-end drain. Evidence written after
 capture also stays pending, even when the publication succeeds.
+
+With `spark.openivm.profile.refresh=true`, `SHOW OPENIVM REFRESH PROFILE` records
+monotonic intervals for adoption (`unpublished_refresh_adoption`), state-lag
+validation (`state_lag_check`), mutation admission (`state_barrier_wait`), and
+synchronous publication. `state_sync_request_generation` includes admission to
+the generation fence; `state_sync_destination_wait` measures destination-lock
+acquisition; `state_sync_publication` covers the publishing pass. Its
+`spark.backup.barrier_wait`, `spark.backup.capture`, and subsequent backup phases
+separate waiting for mutations from capture and remote I/O. Cached acknowledgment
+has no publishing-pass interval. Failed intervals retain `status=failed`.
+These are overlapping intervals, not additive costs: use their
+`start_monotonic_ns` and `duration_ns` within the same `clock_domain_id`.
+The bounded phase timeline also receives these intervals when enabled. No new
+timers or rows are allocated for the observer when profiling, metrics, insights
+capture and that timeline are all disabled. Async publication keeps its existing
+publication telemetry rather than attaching background work to a finished profile.
 
 Whenever state sync has a destination, `spark.openivm.stateSync.uri`
 or the home lakehouse's `Files/_openivm-state-sync`, the application's end

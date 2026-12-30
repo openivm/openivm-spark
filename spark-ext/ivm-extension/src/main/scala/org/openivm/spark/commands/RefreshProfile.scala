@@ -2,7 +2,7 @@ package org.openivm.spark.commands
 
 import org.apache.spark.sql.SparkSession
 import org.openivm.spark.common.{FeatureGate, MonotonicClockDomain, RefreshProfileCatalog, RefreshProfileRow}
-import org.openivm.spark.common.rocksdb.OpenIvmRocksDBTelemetry
+import org.openivm.spark.common.rocksdb.{OpenIvmRocksDBTelemetry, OpenIvmStateSync}
 import org.openivm.spark.compiler.CompileTraceContext
 import org.openivm.spark.insights.{OpenIvmInsightJson, OpenIvmInsightsBroker, OpenIvmInsightsContract}
 import org.openivm.spark.telemetry.{BoundedTelemetryQueue, OpenIvmExecutionSpan}
@@ -98,9 +98,30 @@ final class RefreshProfile private (
       acquiredNs: Long,
       releasedNs: Long,
       succeeded: Boolean
-  ): Unit = phaseTimeline.foreach { timeline =>
-    timeline.external("state_barrier_wait", requestedEpochMs, requestedNs, acquiredNs, succeeded)
-    timeline.external("state_barrier_hold", acquiredEpochMs, acquiredNs, releasedNs, succeeded)
+  ): Unit = {
+    recordObservedInterval("state_barrier_wait", requestedEpochMs, requestedNs, acquiredNs, succeeded)
+    recordObservedInterval("state_barrier_hold", acquiredEpochMs, acquiredNs, releasedNs, succeeded)
+  }
+
+  private def observesPhases: Boolean =
+    active || phaseTimeline.nonEmpty || OpenIvmMetrics.enabled || OpenIvmInsightsBroker.hasActiveCapture(spark)
+
+  private def recordObservedInterval(
+      name: String,
+      epochMs: Long,
+      startNs: Long,
+      endNs: Long,
+      succeeded: Boolean
+  ): Unit = if (observesPhases) {
+    val duration = math.max(0L, endNs - startNs)
+    phaseTimeline.foreach(_.external(name, epochMs, startNs, endNs, succeeded))
+    appendStepInternal(
+      name,
+      s"clock_domain_id=${RefreshProfile.clockDomainId};start_epoch_ms=$epochMs;start_monotonic_ns=$startNs;" +
+        s"duration_ns=$duration;status=${if (succeeded) "success" else "failed"}",
+      duration / 1000000L,
+      succeeded
+    )
   }
 
   /** True when this profile is wired to a real RocksDB sink. False instances
@@ -425,6 +446,12 @@ object RefreshProfile {
   def timeObservedActiveStep[A](stepName: String)(body: => A): A =
     Option(current.get()) match {
       case Some(profile) => profile.timeObservedStep(stepName)(body)
+      case None          => body
+    }
+
+  private[commands] def observeStateSync[A](body: => A): A =
+    Option(current.get()).filter(_.observesPhases) match {
+      case Some(profile) => OpenIvmStateSync.withPhaseObserver(profile.recordObservedInterval)(body)
       case None          => body
     }
 

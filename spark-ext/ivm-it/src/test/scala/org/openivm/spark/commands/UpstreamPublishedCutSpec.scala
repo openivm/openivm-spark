@@ -163,9 +163,15 @@ class UpstreamPublishedCutSpec extends IvmParitySpecBase("upstream-published-cut
     val (up, dep, expected) = chain("upc_o")
     sql("INSERT INTO upc_o_src VALUES (1,12),(5,50)")
     refreshMv(up)
+    spark.conf.set("spark.databricks.delta.vacuum.logging.enabled", "true")
+    sql(s"VACUUM delta.`${meta(up).location}` RETAIN 168 HOURS")
+    val vacuumed = DeltaLog.forTable(spark, meta(up).location).update().version
+    assert(vacuumed >= meta(up).lastVersion + 2L)
+    refreshMv(dep)
+    assertMvCorrect(dep, expected)
     sql(s"OPTIMIZE delta.`${meta(up).location}`")
     assert(
-      DeltaLog.forTable(spark, meta(up).location).update().version > meta(up).lastVersion
+      DeltaLog.forTable(spark, meta(up).location).update().version > vacuumed
     )
     refreshMv(dep)
     assertMvCorrect(dep, expected)

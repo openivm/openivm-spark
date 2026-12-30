@@ -51,7 +51,25 @@ synchronous sequence of `SparkSession.sql(...).collect()` calls. Servers that
 dispatch consecutive SQL statements to different driver threads must
 use a same-thread bridge or preserve/propagate these local properties.
 
-For Py4J `JavaGateway` hosts, including Fabric, execute the entire action in
+For concurrent MV statements on a shared session (including Fabric's unpinned
+Py4J gateway), use a detached reservation and put the ID on **each** managed
+statement. Neither BEGIN nor END binds properties to its gateway thread.
+
+```sql
+OPENIVM INSIGHTS BEGIN REQUEST 'r42' RUN 'run1' NODE 'model.sales' DETACHED;
+OPENIVM INSIGHTS FOR REQUEST 'r42' REFRESH MATERIALIZED VIEW sales_summary;
+OPENIVM INSIGHTS END REQUEST 'r42' STATUS SUCCEEDED;
+```
+
+`DETACHED` follows the optional `MATERIALIZATION ... TARGET ...` pair.
+The prefix supports CREATE, REFRESH, DROP, VERIFY, ALTER and SHOW REFRESH
+ELIGIBILITY for MVs; it preserves the command's result rows and errors.
+Only one statement at a time may use the same detached ID. Other requests can
+execute concurrently. Use explicit `FOR REQUEST` for annotations as well.
+Untagged SQL is not part of a detached reservation. This scopes insights,
+not a separate `setJobGroup` call or cancellation.
+
+Alternatively, for Py4J `JavaGateway` hosts, execute the entire action in
 one JVM call rather than assuming separate Python calls use the same thread:
 
 ```python

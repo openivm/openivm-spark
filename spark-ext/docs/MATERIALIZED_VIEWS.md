@@ -57,7 +57,14 @@ For an exact restatement, a matching live source fingerprint also rules out a
 source-type rebuild. An outer SELECT with explicit non-CDF aliases does not
 need a separate query analysis to identify its output names. A caller's query
 hash alone never establishes that a declaration matches.
-REFRESH remains responsible for input changes.
+
+With synchronous state publication, a hash-bearing declaration over ordinary
+CDF tables can skip history reconciliation when each live Delta identity still
+matches and each input is exactly at the version the view has consumed. The
+guard uses the same live ownership, table ID and query-hash checks as
+`SHOW OPENIVM REFRESH ELIGIBILITY`. Managed inputs, pending input changes and
+missing evidence retain normal declaration validation. REFRESH remains
+responsible for input changes.
 
 ## Per-view refresh policy
 
@@ -2270,6 +2277,16 @@ before writing it, and name the column to alias. A view can't output
 adds to a read of a change data feed: EXPLAIN and CREATE refuse it with
 `MATERIALIZED_VIEW_RESERVED_COLUMN_NAME`.
 
+### CREATE OR REFRESH
+
+`CREATE OR REFRESH MATERIALIZED VIEW name [clauses] [FULL] AS query` creates
+an absent view or refreshes a proven, equivalent OpenIVM registration. Put
+`FULL` immediately before `AS` for a one-shot `REFRESH MATERIALIZED VIEW name
+FULL`; it does not change the stored refresh policy. Even with no pending
+input, the full request rebuilds in place. Plain tables, substituted views,
+unproven physical inputs and changed definitions are refused, not replaced.
+This is not a migration or takeover command. `IF NOT EXISTS` is not allowed.
+
 ### CREATE OR REPLACE
 
 `CREATE OR REPLACE MATERIALIZED VIEW` declares the complete desired state of a
@@ -3249,6 +3266,15 @@ fed a generator of slices, or `clock_window_region_skipped` with the reason.
 Set `spark.openivm.clockWindow.clockDelta.enabled=false` to recompute the whole view at every
 refresh.
 
+A row-local projection can slide even when a filter uses a calendar key the view does not
+expose. For a single changed input, the `clock_window_signed_projection` step counts the
+accepted change images visible at the old clock plus rows entering or leaving the window
+on the new pinned input. Its `signed_rows` is the number of rows before cancellation, not
+the number of source records scanned. A retained log input still ignores skipped commits.
+Without proven stored rows or readable change images, refresh uses the existing comparison.
+For date projections with nested payloads, slice repair prefers an exposed key from a moving
+predicate (such as month) over a static filter key (such as region).
+
 For a scalar `COUNT(*)` or `COUNT(column)` over an unchanged Delta input or an inner equijoin of two unchanged Delta inputs, a refresh can
 instead subtract the counts of rows that left the clock window and add the counts of rows that
 entered. The window must directly compare date or timestamp columns with clock bounds. The
@@ -3933,8 +3959,26 @@ logical qualified target identifier plus LOCATION, not a `delta.<path>` CTAS
 identifier. This keeps Fabric auto-discovery in the target's real namespace.
 An absolute local root and its `file:/` or `file:///` URI spellings identify the
 same managed parents for CREATE locks and the child's direct dependency map.
-Non-managed deployments retain concurrent path CTAS. Ownership, table identity,
-precommit cleanup, committed-path reuse and subsequent registration are unchanged.
+For a fresh CDF view whose public name is its data table and whose columns do
+not require a separate schema declaration, a lakehouse load writes under
+`Files/_ivm-create-staging` first. Only after verifying the initial Delta commit
+does CREATE rename the directory into `Tables`, without overwriting an existing
+destination, and register the name. Before staging on a verified local filesystem, CREATE can
+move a pre-existing unregistered, logless directory to
+`Files/_ivm-create-residue/<attempt>` without overwriting anything. CREATE
+keeps the original contents there; if the folder or registration changes,
+it refuses and restores the directory when its public name is still free.
+It does not traverse links or clean occupied ABFS paths: OneLake shortcuts
+look like ordinary folders to Hadoop. Quarantine is local-only, not an HDFS feature.
+A fresh staged ABFS load refuses an occupied destination before writing data;
+verify ownership and shortcut status before manually removing anything.
+Promotion still refuses a new claimant. A registered MV's DROP checks its
+owned storage for absence before and after catalog cleanup, polling for up
+to five seconds per check without deleting again. A plain Spark DROP gives a
+later CREATE no OpenIVM ownership proof.
+A cancelled load therefore never exposes an
+empty public Delta log to Fabric auto-discovery. An already occupied, unproven
+public name is not dropped. Non-managed deployments retain concurrent path CTAS.
 
 A view's managed path is `<managedTablesRoot>/<folder>/<table>`. Without the
 setting, `<managedTablesRoot>` is the `Tables` folder of the view's lakehouse.
