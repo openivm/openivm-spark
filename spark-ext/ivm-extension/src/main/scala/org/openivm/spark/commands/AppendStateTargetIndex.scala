@@ -362,6 +362,26 @@ private[commands] object AppendStateTargetIndex {
   def fileCounts(spark: SparkSession, view: String): Map[String, Long] =
     AppendStateTargetIndexStore.fileCounts(spark, view)
 
+  /** Current target rows for these keys, fenced by the supplied Delta head and index manifest. */
+  def lookupAt(
+      spark: SparkSession,
+      view: String,
+      location: String,
+      head: Snapshot,
+      schema: StructType,
+      keys: Seq[String],
+      changed: Seq[Array[Byte]],
+      orderedColumn: Option[String] = None
+  ): Option[Vector[Entry]] = {
+    val current = DeltaLog.forTable(spark, new Path(location)).update()
+    if (current.version != head.version || current.metadata.id != head.metadata.id) return None
+    val expected = manifest(head, schema, keys, orderedColumn)
+    if (!AppendStateTargetIndexStore.manifest(spark, view).exists(Arrays.equals(_, expected))) return None
+    val values = AppendStateTargetIndexStore.lookup(spark, view, changed)
+    if (values.exists(_.isEmpty)) None
+    else Some(changed.zip(values).map { case (key, value) => decode(key, value.get) }.toVector)
+  }
+
   def lookup(spark: SparkSession, view: String, keys: Seq[Array[Byte]]): Vector[Entry] =
     keys
       .zip(AppendStateTargetIndexStore.lookup(spark, view, keys))

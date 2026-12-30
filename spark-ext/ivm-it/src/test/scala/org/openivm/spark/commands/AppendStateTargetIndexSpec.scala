@@ -13,7 +13,12 @@ import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 import java.time.LocalDate
 import java.util.concurrent.atomic.AtomicLong
 
+object AppendStateTargetIndexSpec {
+  final case class ReadMetrics(rows: Long, tasks: Long)
+}
+
 class AppendStateTargetIndexSpec extends IvmParitySpecBase("append-state-target-index") with CdfMode {
+  import AppendStateTargetIndexSpec.ReadMetrics
   override protected def sparkMaster: String = "local[2]"
   override protected def extraSparkConf: Map[String, String] = Map(
     FeatureGate.ProfileRefreshKey                             -> "true",
@@ -29,8 +34,6 @@ class AppendStateTargetIndexSpec extends IvmParitySpecBase("append-state-target-
   private val json    = new ObjectMapper()
   private val hash    = "6b1d3f5a7c9e0b2d4f6a8c0e1d3f5b7a"
   private val options = "WITH ('changeFeedMode'='log','skipChangeCommits'='true')"
-
-  private final case class ReadMetrics(rows: Long, tasks: Long)
 
   private def create(view: String, query: String): Unit =
     sql(
@@ -172,8 +175,19 @@ class AppendStateTargetIndexSpec extends IvmParitySpecBase("append-state-target-
     val viewKey  = MvCommandHelper.metaName(TableIdentifier(view, None))
     val startDay = LocalDate.parse("2026-01-01").toEpochDay.toInt
     val expected = Set(2L, 3L, 4L)
+    val lookupKeys = AppendStateTargetIndex
+      .changedKeys(spark.read.format("delta").load(location).where("k IN (1, 2)").select("k"), Seq("k"))
+      .get
 
     AppendStateTargetIndex.loadOrSeed(spark, viewKey, location, head, schema, Seq("k"), Some("d")) shouldBe true
+    val located =
+      AppendStateTargetIndex.lookupAt(spark, viewKey, location, head, schema, Seq("k"), lookupKeys, Some("d")).get
+    located should have size 2
+    located.foreach { entry =>
+      entry.row should not be empty
+      entry.file should not be empty
+      entry.position should be >= 0L
+    }
     def indexedKeys(entries: Vector[AppendStateTargetIndex.Entry]): Set[Long] =
       AppendStateTargetIndex.frame(spark, schema, entries).select("k").collect().map(_.getLong(0)).toSet
     val dates = AppendStateTargetIndex
@@ -215,6 +229,19 @@ class AppendStateTargetIndexSpec extends IvmParitySpecBase("append-state-target-
     assertMvCorrect(view, definition.replace(options, ""))
     val next = DeltaLog.forTable(spark, new Path(location)).update()
     AppendStateTargetIndex.loadOrSeed(spark, viewKey, location, next, schema, Seq("k"), Some("ts")) shouldBe true
+    AppendStateTargetIndex.lookupAt(
+      spark,
+      viewKey,
+      location,
+      head,
+      schema,
+      Seq("k"),
+      lookupKeys,
+      Some("ts")
+    ) shouldBe None
+    AppendStateTargetIndex
+      .lookupAt(spark, viewKey, location, next, schema, Seq("k"), lookupKeys, Some("ts"))
+      .map(_.size) shouldBe Some(2)
     AppendStateTargetIndex.range(
       spark,
       viewKey,
