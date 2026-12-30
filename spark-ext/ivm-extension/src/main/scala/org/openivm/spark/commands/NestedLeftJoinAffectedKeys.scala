@@ -423,9 +423,10 @@ private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with
       else None
     val boundedLookups = isCdf && spark.conf.getOption(BoundedLookupKeysEnabled).contains("true")
     val hasHiddenKey   = typedReplacement && hidden.nonEmpty
-    // A native scope hash has no direct lineage. Keep writing the hash, but
-    // repair by a projected fact-side equality key when available. With bounded
-    // lookup probes any lossless fact column can identify a complete group.
+    // Prefer the physical key. For a computed hash use a fact equality
+    // column, or another lossless fact column when the probe is bounded
+    // or the first join only tests DISTINCT membership.
+    lazy val projectedGroup = boundedLookups || membershipJoin(firstJoin).nonEmpty
     val outputKeys =
       if (!hasHiddenKey) plan.output
       else if (isCdf && directFact.isEmpty && observed.tail.exists(active)) hidden ++ plan.output
@@ -434,8 +435,8 @@ private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with
       .flatMap { output =>
         baseAttribute(plan, output)
           .filter { a =>
-            val hiddenOrBounded = hasHiddenKey && (hidden.contains(output) || boundedLookups)
-            val isKey = hiddenOrBounded || compactBase || joinKeys(a.exprId) || physicalKey.exists(resolver(_, a.name))
+            val group = hasHiddenKey && (hidden.contains(output) || projectedGroup)
+            val isKey = group || compactBase || joinKeys(a.exprId) || physicalKey.exists(resolver(_, a.name))
             isKey && CdfNetChangeGrouping.lossless(a.dataType)
           }
           .map(output -> _)
