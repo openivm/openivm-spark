@@ -2,6 +2,7 @@ package org.openivm.spark.commands
 
 import com.fasterxml.jackson.databind.{JsonNode, ObjectMapper}
 import org.apache.hadoop.fs.Path
+import org.apache.spark.internal.Logging
 import org.apache.spark.sql.{AnalysisException, SparkSession}
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
@@ -28,7 +29,7 @@ import scala.util.control.NonFatal
 /** The only path from a source-local subscription to a write. Ordinary CDF repair,
   * staging and the live-snapshot shortcuts must never see this subscription.
   */
-private[commands] object DeltaInputRefresh {
+private[commands] object DeltaInputRefresh extends Logging {
   import DeltaSourcePolicy.Property
   import MvCommandHelper.metaName
 
@@ -951,14 +952,16 @@ private[commands] object DeltaInputRefresh {
   def analyzed(spark: SparkSession, meta: MvMetadata): LogicalPlan =
     try spark.sql(meta.querySql).queryExecution.analyzed
     catch {
-      case unresolved: AnalysisException => throw inputChange(spark, meta, unresolved).getOrElse(unresolved)
+      case unresolved: AnalysisException =>
+        throw inputChange(spark, meta, unresolved, diagnoseRead = true).getOrElse(unresolved)
     }
 
   // Reuse the planner on failure only: a missing column prevents the ordinary query-based contract check.
   private def inputChange(
       spark: SparkSession,
       meta: MvMetadata,
-      cause: Throwable
+      cause: Throwable,
+      diagnoseRead: Boolean = false
   ): Option[IllegalArgumentException] = {
     val read = SourceReadColumns.recorded(meta).map(_.read).getOrElse(Map.empty)
     json
@@ -986,7 +989,7 @@ private[commands] object DeltaInputRefresh {
         } match {
           case scala.util.Failure(replaced: DeltaSourceChanges.IncompatibleReplacement) =>
             Some(replaced.named(metaName(meta.name), name))
-          case scala.util.Failure(changed: DeltaSourceChanges.ReadContractChange) =>
+          case scala.util.Failure(changed: DeltaSourceChanges.ReadContractChange) if diagnoseRead =>
             Some(changed.named(metaName(meta.name), name))
           case _ => None
         }
@@ -995,6 +998,62 @@ private[commands] object DeltaInputRefresh {
         change.initCause(cause)
         change
       }
+  }
+
+  final case class FieldChange(path: String, before: Option[String], after: Option[String]) {
+    def detail: String = s"$path: ${before.getOrElse("<absent>")} -> ${after.getOrElse("<absent>")}"
+  }
+  final case class SchemaChange(input: String, version: Long, fields: Vector[FieldChange]) {
+    def detail: String = s"Delta input $input at version $version: ${fields.map(_.detail).mkString(", ")}"
+  }
+
+  // A protocol upgrade can precede the widening. Report the metadata commit that changed the read field,
+  // not the first protocol change or the version of a later append.
+  def changedFields(spark: SparkSession, meta: MvMetadata): Seq[SchemaChange] = {
+    def fields(before: StructType, after: StructType, prefix: String): Vector[FieldChange] = {
+      val old = before.fields.map(f => f.name -> f.dataType).toMap
+      val now = after.fields.map(f => f.name -> f.dataType).toMap
+      (before.fieldNames.toVector ++ after.fieldNames).distinct.flatMap { name =>
+        val path = prefix + "`" + name.replace("`", "``") + "`"
+        (old.get(name), now.get(name)) match {
+          case (Some(a: StructType), Some(b: StructType)) => fields(a, b, path + ".")
+          case (a, b) if a.map(_.sql) != b.map(_.sql) =>
+            Vector(FieldChange(path, a.map(_.sql), b.map(_.sql)))
+          case _ => Vector.empty
+        }
+      }
+    }
+    val read = SourceReadColumns.recorded(meta).map(_.read).getOrElse(Map.empty)
+    json.readTree(meta.properties(Property)).get("sources").elements().asScala.toVector.flatMap { node =>
+      val name                   = node.path("name").asText()
+      val start                  = node.path("version").asLong(-1L)
+      val id                     = node.path("table_id").asText()
+      def projected(m: Metadata) = SourceColumns.readOnly(m.schema, read.get(name))
+      try {
+        val log  = DeltaLog.forTable(spark, new Path(node.path("path").asText()))
+        val head = StatementSnapshots.latest(log)
+        if (start < 0 || start >= head.version || head.metadata.id != id) None
+        else {
+          val base = log.getSnapshotAt(start).metadata
+          if (base.id != id) None
+          else
+            log
+              .getChanges(start + 1L, failOnDataLoss = true)
+              .takeWhile(_._1 <= head.version)
+              .flatMap { case (version, actions) => actions.collect { case m: Metadata => version -> m } }
+              .takeWhile(_._2.id == id)
+              .map { case (version, m) => version -> fields(projected(base), projected(m), "") }
+              .collectFirst {
+                case (version, diff) if diff.nonEmpty =>
+                  SchemaChange(name, version, diff)
+              }
+        }
+      } catch {
+        case NonFatal(e) =>
+          logWarning(s"Could not resolve schema history for Delta input $name", e)
+          None
+      }
+    }
   }
 
   private def refresh(

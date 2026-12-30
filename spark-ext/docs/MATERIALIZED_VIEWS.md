@@ -1745,7 +1745,9 @@ each change, and leaves the view and its cursors as they were. To read the new
 contract, run `DROP MATERIALIZED VIEW` and `CREATE` the view again. For a
 renamed input column, `DeltaSourceChanges.ReadContractChange` reports the first
 incompatible Delta version and both names by column-mapping identity, even after
-later appends. A reset approval cannot rewrite the stored query. Preserve any
+later appends. When Delta history is available, `INCOMPATIBLE_VIEW_SCHEMA_CHANGE`
+identifies the input, version and old and new types of changed fields, including
+nested struct fields. A reset approval cannot rewrite the stored query. Preserve any
 history retained only in the view before recreating it: a new subscription
 starts from the current source, not from the view's retained rows.
 
