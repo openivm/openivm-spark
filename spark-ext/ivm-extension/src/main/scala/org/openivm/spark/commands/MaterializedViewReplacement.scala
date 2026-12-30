@@ -259,8 +259,9 @@ private[spark] object MaterializedViewReplacement extends Logging {
       key.nonEmpty && !meta.properties.contains(MvColumnContract.VerifiedUniqueKey)
     }
     observed.orElse(Try(MvCatalog.lookupReadOnly(spark, cmd.name)).toOption.flatten).flatMap { meta =>
+      // Check the definition first so this analysis can reuse the current statement's body plan.
       lazy val recordedQuery =
-        meta.properties.get(RestatementSettingsKey).map(_ => StatementSnapshots.analyzed(spark, meta.querySql))
+        meta.properties.get(RestatementSettingsKey).map(_ => StatementSnapshots.analyzed(spark, cmd.originalQueryText))
       lazy val settingsMatch = meta.properties.get(RestatementSettingsKey).exists { recorded =>
         FullSourceSnapshot.restatementSettingsMatch(spark, recorded, plans = recordedQuery.toSeq)
       }
@@ -271,8 +272,8 @@ private[spark] object MaterializedViewReplacement extends Logging {
         guarded && !stated(meta) && cmd.sourceOptions.isEmpty && cmd.refreshPolicy == meta.refreshPolicy &&
         !meta.properties.contains(JournalKey) && !meta.properties.contains(DeltaSourcePolicy.Property) &&
         meta.timeTravelPins.isEmpty && Try(
-          settingsMatch && sameStatement(spark, cmd, meta, declaring = true) &&
-            atConsumedCut(spark, cmd, meta) &&
+          sameStatement(spark, cmd, meta, declaring = true) && settingsMatch &&
+            recordedQuery.exists(plan => atConsumedCut(spark, cmd, meta, plan)) &&
             RecordedProjection.rederived(spark, cmd.name, meta, RecordedProjection.journaled(spark, meta)).isEmpty
         ).getOrElse(false)
       )
@@ -281,7 +282,7 @@ private[spark] object MaterializedViewReplacement extends Logging {
       else {
         lazy val unchanged = cmd.refreshPolicy == meta.refreshPolicy && cmd.sourceOptions.isEmpty &&
           !meta.properties.contains(DeltaSourcePolicy.Property) && settingsMatch &&
-          sameDefinition(spark, cmd, meta, declaring = true, recomputable = true)
+          sameDefinition(spark, cmd, meta, declaring = true, recomputable = true, analyzedPlan = recordedQuery)
         // sameDefinition checked the live source types of this exact SQL. A different stored body (including an
         // output-name rewrite), a changed definition, and every under-lock recheck still run the retyping probe.
         if (
@@ -363,7 +364,12 @@ private[spark] object MaterializedViewReplacement extends Logging {
     * rather than scanning the MV catalog or resolving each source again. Managed inputs retain their own
     * generation and replacement checks on the ordinary path.
     */
-  private def atConsumedCut(spark: SparkSession, cmd: CreateMaterializedViewCommand, meta: MvMetadata): Boolean = {
+  private def atConsumedCut(
+      spark: SparkSession,
+      cmd: CreateMaterializedViewCommand,
+      meta: MvMetadata,
+      queryPlan: LogicalPlan
+  ): Boolean = {
     val recorded = meta.properties.get(CdfCreateSnapshots.Property).toSeq.flatMap(CdfCreateSnapshots.decode)
     if (
       recorded.isEmpty || recorded.exists(!_.tracked) || recorded.map(_.name).sorted != meta.sourceTables.sorted ||
@@ -380,16 +386,15 @@ private[spark] object MaterializedViewReplacement extends Logging {
     val publicSchema =
       if (meta.usesBackingDataTable) StatementSnapshots.table(spark, sqlIdent(cmd.name)).schema else target.schema
     val expected = publicSchema.fields.toSeq.filter(f => visible(f.name)).map(f => f.name -> f.dataType)
-    val plan     = StatementSnapshots.analyzed(spark, cmd.originalQueryText)
-    val output   = plan.output.map(a => a.name -> a.dataType)
-    if (output != expected || plan.collectWithSubqueries { case v: View => v }.nonEmpty) return false
-    val (names, schemas, _, _) = collectSourceSchemas(plan)
+    val output   = queryPlan.output.map(a => a.name -> a.dataType)
+    if (output != expected || queryPlan.collectWithSubqueries { case v: View => v }.nonEmpty) return false
+    val (names, schemas, _, _) = collectSourceSchemas(queryPlan)
     if (
       names.sorted != meta.sourceTables.sorted || !SourceReadColumns.recorded(meta).exists { columns =>
         MvCatalog.schemaFingerprint(schemas, Map.empty, columns.read) == meta.sourceSchemaFingerprint
       }
     ) return false
-    val inputs = DeltaInputs.occurrences(plan)
+    val inputs = DeltaInputs.occurrences(queryPlan)
     inputs.map(_._1).distinct.sorted == names.sorted && inputs.forall { case (name, scan) =>
       (recorded.find(_.name == name), relationDeltaLogs(scan)) match {
         case (Some(entry), Seq(Some(log))) =>
@@ -1145,10 +1150,11 @@ private[spark] object MaterializedViewReplacement extends Logging {
       cmd: CreateMaterializedViewCommand,
       meta: MvMetadata,
       declaring: Boolean = false,
-      recomputable: Boolean = false
+      recomputable: Boolean = false,
+      analyzedPlan: Option[LogicalPlan] = None
   ): Boolean =
     try {
-      lazy val analyzed = spark.sql(cmd.originalQueryText).queryExecution.analyzed
+      lazy val analyzed = analyzedPlan.getOrElse(spark.sql(cmd.originalQueryText).queryExecution.analyzed)
       lazy val sources  = collectSourceSchemas(analyzed)
       lazy val upstream = computeUpstreamMvByQual(spark, sources._1).map { case (q, m) => q -> MvCatalog.mvIdentity(m) }
       def visible(name: String) = !name.startsWith("openivm_")
