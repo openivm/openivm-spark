@@ -230,9 +230,7 @@ private[commands] object DeltaInputRefresh extends Logging {
           DeltaSourceChanges.writeOnlyUpgrade(state.protocol, head.protocol) &&
           scala.util.Try(RefreshCommitEvidence.restorable(spark, state, head)).getOrElse(false)
         }
-    if (read)
-      s"DROP MATERIALIZED VIEW $view, which also drops the views and streaming tables that read it, and CREATE " +
-        "them again"
+    if (read) RefreshPolicyTransition.wedgedRecovery(spark, view, meta)
     else if (restorable)
       s"RESTORE TABLE delta.`${meta.location}` TO VERSION AS OF ${meta.lastVersion} keeps the view incremental, " +
         s"or DROP MATERIALIZED VIEW $view and CREATE it again"
@@ -930,11 +928,17 @@ private[commands] object DeltaInputRefresh extends Logging {
       )
     catch {
       case change: DeltaSourceChanges.ReadContractChange if change.subscription.isEmpty =>
-        throw input(spark, meta, change.path).fold(change)(change.named(metaName(meta.name), _))
+        throw input(spark, meta, change.path).fold(change)(
+          change.named(metaName(meta.name), _, MaterializedDropPolicy.warning(spark, meta))
+        )
       case replaced: DeltaSourceChanges.IncompatibleReplacement if replaced.subscription.isEmpty =>
-        throw input(spark, meta, replaced.path).fold(replaced)(replaced.named(metaName(meta.name), _))
+        throw input(spark, meta, replaced.path).fold(replaced)(
+          replaced.named(metaName(meta.name), _, MaterializedDropPolicy.warning(spark, meta))
+        )
       case recreated: DeltaSourceChanges.RecreatedTable if recreated.subscription.isEmpty =>
-        throw input(spark, meta, recreated.path).fold(recreated)(recreated.named(metaName(meta.name), _))
+        throw input(spark, meta, recreated.path).fold(recreated)(
+          recreated.named(metaName(meta.name), _, MaterializedDropPolicy.warning(spark, meta))
+        )
     }
 
   // The input of `meta` that reads the Delta table at `path`.
@@ -989,9 +993,9 @@ private[commands] object DeltaInputRefresh extends Logging {
             )
         } match {
           case scala.util.Failure(replaced: DeltaSourceChanges.IncompatibleReplacement) =>
-            Some(replaced.named(metaName(meta.name), name))
+            Some(replaced.named(metaName(meta.name), name, MaterializedDropPolicy.warning(spark, meta)))
           case scala.util.Failure(changed: DeltaSourceChanges.ReadContractChange) if diagnoseRead =>
-            Some(changed.named(metaName(meta.name), name))
+            Some(changed.named(metaName(meta.name), name, MaterializedDropPolicy.warning(spark, meta)))
           case _ => None
         }
       }

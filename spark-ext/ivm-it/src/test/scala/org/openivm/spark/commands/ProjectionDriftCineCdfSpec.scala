@@ -262,7 +262,7 @@ class ProjectionDriftCineCdfSpec extends IvmParitySpecBase("projection-drift-cin
     val refused = intercept[AnalysisException](cine("pdc_x", query)).getMessage
     refused should include(RecordedProjection.ErrorClass)
     refused should include(
-      "DROP MATERIALIZED VIEW `pdc_x`, which also drops the views and streaming tables that read it"
+      "DROP MATERIALIZED VIEW `pdc_x` CASCADE, which also drops the views and streaming tables that read it"
     )
     refused should include("the next CREATE MATERIALIZED VIEW IF NOT EXISTS creates it")
     (backingVersion("pdc_x"), meta("pdc_x").lastVersion, meta("pdc_x").refreshPolicy) shouldBe before

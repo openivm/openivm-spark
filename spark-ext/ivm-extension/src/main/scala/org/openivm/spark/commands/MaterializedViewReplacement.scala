@@ -146,7 +146,10 @@ private[spark] object MaterializedViewReplacement extends Logging {
             case None => Some(cmd.copy(orReplace = false))
             case Some(live) if cmd.sourceOptions.nonEmpty || live.properties.contains(DeltaSourcePolicy.Property) =>
               if (cmd.refreshPolicy != live.refreshPolicy || !sameDefinition(spark, cmd, live))
-                reject(cmd.name, "a Delta subscription requires an explicit lifecycle change")
+                reject(
+                  cmd.name,
+                  s"a Delta subscription requires an explicit lifecycle change. ${MaterializedDropPolicy.warning(spark, live)}"
+                )
               Some(cmd.copy(orReplace = false, ifNotExists = true))
             case Some(live)
                 if sameDefinition(spark, cmd, live, declaring = true, recomputable = true) &&

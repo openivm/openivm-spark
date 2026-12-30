@@ -181,7 +181,7 @@ class StreamingCascadeAdmissionSpec extends IvmParitySpecBase("stcadm") with Int
     it(s"serializes a late FULL reader with a materialized DROP cascade ($alias)") {
       val name = s"stcadm_mdrop_$alias"
       chain(name, alias)
-      refused(name, s"${name}_$alias")(sql(s"DROP MATERIALIZED VIEW ${name}_m").collect())
+      refused(name, s"${name}_$alias")(sql(s"DROP MATERIALIZED VIEW ${name}_m CASCADE").collect())
       registered(s"${name}_m") shouldBe false
       assertMvCorrect(name, "SELECT 1 AS id")
     }

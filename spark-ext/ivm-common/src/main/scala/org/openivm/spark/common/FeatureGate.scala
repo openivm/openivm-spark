@@ -384,6 +384,7 @@ object FeatureGate {
     * resolved policy on the view, so changing the setting never changes an existing view.
     */
   val CreateDefaultRefreshPolicyKey: String = "spark.openivm.create.defaultRefreshPolicy"
+  val DropDefaultBehaviorKey: String        = "spark.openivm.dropMaterializedView.defaultBehavior"
 
   /** Session default for the raw Delta inputs a `CREATE MATERIALIZED VIEW` does not annotate: a comma-separated list
     * of databases, such as `lakehouse.schema` or `schema`, whose inputs skip change commits. Each entry resolves

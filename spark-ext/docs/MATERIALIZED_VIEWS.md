@@ -1999,7 +1999,8 @@ reports `outcome=subscription_change_rejected` with the reason in parentheses.
   options.
 - `REFRESH ... FULL` (`refresh_full`), which would recompute it from its inputs'
   snapshots without reading their changes the same way. `DROP` the view and
-  `CREATE` it again, a `DROP` that also drops the views that read it.
+  `CREATE` it again. With readers this requires explicit `CASCADE` or dropping
+  leaves first. Both discard retained history.
 - `SET REFRESH POLICY INCREMENTAL` or `INCREMENTAL STRICT` while its own table
   holds history its last refresh did not record (`state_lag` or
   `target_history_unavailable`).
@@ -2340,7 +2341,7 @@ that version's files, a read refuses with `[OPENIVM_PINNED_VERSION_REMOVED]`
 before it scans a file. Every later refresh of the view, or of a view that reads
 it, refuses with the same condition, since neither its committed result nor its
 layout can be restored. The refusals of the view's own reads and refreshes name
-`DROP` and `CREATE`, and that `DROP` also drops the views and streaming tables
+`DROP` and `CREATE`, and that `DROP ... CASCADE` also drops the views and streaming tables
 that read it. A refresh with `spark.openivm.refresh.strictRepair.enabled`
 refuses the same way: that
 setting repairs lost source history, not the view's own table. `VACUUM` at its
@@ -2501,7 +2502,7 @@ when OpenIVM does not own the view's catalog registration, or when
 `DROP` followed by `CREATE` for those views. A switch whose pinned version no
 `RESTORE` returns to can never finish, so it rejects no redefinition, which
 rebuilds the view; a rejection for another reason, such as views that read it,
-names `DROP`, which also drops them, and `CREATE`. A
+names `DROP ... CASCADE`, which also drops them, and `CREATE`. A
 `CREATE MATERIALIZED VIEW` whose
 sources resolve to the view's Delta table, under any name, waits for a running
 redefinition and fails if that redefinition retired the table, and a
@@ -3872,19 +3873,31 @@ VERIFY MATERIALIZED VIEW sales_summary;
 [`VERIFY MATERIALIZED VIEW`](VERIFY_MATERIALIZED_VIEW.md) is read-only and
 returns `PASS`, `FAIL` or `UNAVAILABLE` with a reason.
 
-`DROP MATERIALIZED VIEW` cascades to all dependent materialized views and
-streaming tables, leaves first.
-`IF EXISTS` ignores a missing root; it does not disable the cascade. A
-successful DROP returns one row per dependent (`dropped_dependent`, `kind`)
+`DROP MATERIALIZED VIEW [IF EXISTS] name [RESTRICT | CASCADE]` defaults to
+`RESTRICT`. A root with dependent materialized views or streaming tables
+raises `OPENIVM_DROP_RESTRICTED` before any reader is removed or stopped.
+`IF EXISTS` ignores a missing root only. `CASCADE` explicitly removes the
+readers, leaves first. A successful DROP returns one row per dependent (`dropped_dependent`, `kind`)
 in removal order, not a row for the requested view. `dropped_dependent` is
 fully qualified (for example, `spark_catalog.sales.daily`). A leaf or a
 missing `IF EXISTS` target returns no rows. An MV-only cascade also logs a
 single `WARN` listing the same qualified names in the same order.
 
-When selectively rebuilding an upstream dbt model `p`, use `dbt run --select p+`.
-The trailing `+` selects its descendants so dbt re-creates them after `p`.
-`dbt-fabricspark` ignores the DROP result rows, so `dbt run --select p` alone
-can leave the dependent views missing after a rebuild.
+Before upgrading a job that intentionally removes a whole graph, change the
+statement to `DROP MATERIALIZED VIEW IF EXISTS p CASCADE` or drop leaves first.
+For an unmodified legacy client, `SET spark.openivm.dropMaterializedView.defaultBehavior=CASCADE`
+restores the old default for that session. Explicit `RESTRICT` still wins.
+`RESET spark.openivm.dropMaterializedView.defaultBehavior` after the migration.
+
+**Destructive recovery:** save the definitions and back up accepted rows for
+the root and every named dependent first. DROP discards their retained-only
+history; rebuilding from today's source snapshots cannot recover those rows.
+Prefer an approved in-place adoption where possible. Only after reviewing the
+loss, stop writers, drop explicitly with `CASCADE`, then recreate the root
+first and the dependents in reverse removal order. Verify each accepted bag
+and cursor before resuming writers. For dbt, `dbt run --select p+` selects the
+whole graph after an intentional wipe. `dbt-fabricspark` ignores DROP result
+rows. Running just `p` cannot restore missing descendants or retained history.
 
 Remove a materialized view with `DROP MATERIALIZED VIEW`, not with `DROP VIEW`
 and `DROP TABLE` of its public view and backing table. Those leave its
@@ -3892,7 +3905,7 @@ registration, so `CREATE`, `CREATE OR REPLACE`, `REFRESH`,
 `ALTER ... SET REFRESH POLICY`, `SHOW OPENIVM REFRESH ELIGIBILITY` and the
 refresh of a view that reads it refuse with `[OPENIVM_ORPHANED_REGISTRATION]`
 before they change anything. The refusal names `DROP MATERIALIZED VIEW`, which
-releases the registration together with the views that read it. A bare-name
+requires `CASCADE` to release the registration together with its readers. A bare-name
 `CREATE` refuses the same way rather than register the view a second time.
 A view created under a bare name records no database, so a view that reads it
 looks for it in the database its own query read it from, and a statement that

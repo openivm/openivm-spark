@@ -197,7 +197,7 @@ class StateSyncRecoverySpec extends IvmParitySpecBase("state-sync-recovery") wit
     Seq(older, newer).foreach(v => sql(s"CREATE MATERIALIZED VIEW ${v}_child AS SELECT id FROM $v"))
     def cascade(view: String): Set[String] = Set(view, s"${view}_child")
     val error                              = new IOException("injected later publication failure")
-    failBeforeCommit(error) { expectFailure(error) { sql(s"DROP MATERIALIZED VIEW $older").collect() } }
+    failBeforeCommit(error) { expectFailure(error) { sql(s"DROP MATERIALIZED VIEW $older CASCADE").collect() } }
 
     val uploaded = new CountDownLatch(1)
     val release  = new CountDownLatch(1)
@@ -214,7 +214,7 @@ class StateSyncRecoverySpec extends IvmParitySpecBase("state-sync-recovery") wit
       uploaded.await(30, TimeUnit.SECONDS) shouldBe true
       spark.conf.set(FeatureGate.StateSyncAsyncEnabledKey, "true")
       try {
-        sql(s"DROP MATERIALIZED VIEW $newer").collect()
+        sql(s"DROP MATERIALIZED VIEW $newer CASCADE").collect()
         MaterializedDropProofs.targets(warehouseDir) shouldBe (cascade(older) ++ cascade(newer))
       } finally {
         spark.conf.set(FeatureGate.StateSyncAsyncEnabledKey, "false")

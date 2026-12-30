@@ -2771,7 +2771,8 @@ object StreamingTableManager {
           meta,
           context.operationId,
           Some(ownership),
-          onCatalogRemoved
+          onCatalogRemoved,
+          cascadeRoot = Some(context.rootTarget)
         )
         CascadeDropResult(archiveLocation = archived, runtime = None)
 

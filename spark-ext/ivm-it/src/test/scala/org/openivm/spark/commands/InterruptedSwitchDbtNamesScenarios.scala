@@ -211,13 +211,13 @@ abstract class InterruptedSwitchDbtNamesScenarios extends IvmParitySpecBase("int
             s"REFRESH MATERIALIZED VIEW $name$guard",
             "interrupted refresh policy change",
             "DROP MATERIALIZED VIEW ",
-            s"`${schema.name}`.`isd_r`, which also drops the views and streaming tables that read it, and CREATE"
+            s"`${schema.name}`.`isd_r` CASCADE, which also drops the views and streaming tables that read it, and CREATE"
           )
         }
       }
       refuses(s"ALTER MATERIALIZED VIEW $view SET REFRESH POLICY FULL", "interrupted refresh policy change")
       refuses(s"REFRESH MATERIALIZED VIEW ${view}_dep", "cannot read upstream materialized view", "CREATE both again")
-      sql(s"DROP MATERIALIZED VIEW $view")
+      sql(s"DROP MATERIALIZED VIEW $view CASCADE")
       dropped(schema, "isd_r", files)
       create(view, having(src))
       reader(view)
@@ -260,7 +260,7 @@ abstract class InterruptedSwitchDbtNamesScenarios extends IvmParitySpecBase("int
         "other materialized views or streaming tables read it",
         "which also drops the views and streaming tables that read it, and CREATE them again"
       )
-      sql(s"DROP MATERIALIZED VIEW $view")
+      sql(s"DROP MATERIALIZED VIEW $view CASCADE")
       dropped(schema, "isd_c", files)
       create(view, having(src))
       reader(view)

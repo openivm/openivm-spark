@@ -18,7 +18,7 @@
  *
  *   ALTER MATERIALIZED VIEW <multipart_identifier> RESUME INPUTS FROM CURRENT SNAPSHOT
  *
- *   DROP MATERIALIZED VIEW [IF EXISTS] <multipart_identifier>
+ *   DROP MATERIALIZED VIEW [IF EXISTS] <multipart_identifier> [RESTRICT | CASCADE]
  *
  *   VERIFY MATERIALIZED VIEW <multipart_identifier> [AT REFRESH '<refresh-id>']
  *
@@ -159,7 +159,7 @@ resumeMaterializedViewInputs
     ;
 
 dropMaterializedView
-    : DROP MATERIALIZED VIEW (IF EXISTS)? multipartIdentifier
+    : DROP MATERIALIZED VIEW (IF EXISTS)? multipartIdentifier (RESTRICT | CASCADE)?
     ;
 
 verifyMaterializedView
@@ -283,7 +283,7 @@ nonReserved
     | DETACHED | INSIGHTS | BEGIN | REQUEST | RUN | NODE | AFTER | LIMIT | END | STATUS | SUCCEEDED | FAILED | RELEASE
     | MATERIALIZATION | TARGET | ERROR_CLASS | ERROR_CODE | ANNOTATE | HASH | OLD | NEW | POLICY | DECISION | REASON
     | ELIGIBILITY | ID | SET | AUTO | FULL | INCREMENTAL | STRICT | OR | REPLACE | VERIFY | AT
-    | RESUME | INPUTS | FROM | CURRENT | SNAPSHOT
+    | RESUME | INPUTS | FROM | CURRENT | SNAPSHOT | RESTRICT | CASCADE
     ;
 
 CREATE        : [Cc][Rr][Ee][Aa][Tt][Ee];
@@ -302,6 +302,8 @@ ADVANCE       : [Aa][Dd][Vv][Aa][Nn][Cc][Ee];
 SOURCE        : [Ss][Oo][Uu][Rr][Cc][Ee];
 VERSIONS      : [Vv][Ee][Rr][Ss][Ii][Oo][Nn][Ss];
 DROP          : [Dd][Rr][Oo][Pp];
+RESTRICT      : [Rr][Ee][Ss][Tt][Rr][Ii][Cc][Tt];
+CASCADE       : [Cc][Aa][Ss][Cc][Aa][Dd][Ee];
 VERIFY        : [Vv][Ee][Rr][Ii][Ff][Yy];
 AT            : [Aa][Tt];
 IF            : [Ii][Ff];

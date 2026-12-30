@@ -197,7 +197,8 @@ private[parser] class IvmAstBuilder(session: SparkSession, delegate: ParserInter
   ): AnyRef = {
     val name     = toTableIdentifier(ctx.multipartIdentifier())
     val ifExists = ctx.IF() != null
-    DropMaterializedViewCommand(name, ifExists)
+    val cascade  = if (ctx.CASCADE() != null) Some(true) else if (ctx.RESTRICT() != null) Some(false) else None
+    DropMaterializedViewCommand(name, ifExists, cascade)
   }
 
   override def visitVerifyMaterializedView(

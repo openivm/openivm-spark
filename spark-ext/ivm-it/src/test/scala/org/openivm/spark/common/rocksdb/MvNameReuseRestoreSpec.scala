@@ -44,7 +44,7 @@ class MvNameReuseRestoreSpec extends StreamingDependencySpecBase("mv-name-reuse"
     tableId(s"${prefix}_c") shouldBe live
     refreshMv(s"${prefix}_c")
     assertMvCorrect(s"${prefix}_c", s"SELECT id, amt FROM ${prefix}_p")
-    sql(s"DROP MATERIALIZED VIEW ${prefix}_p").collect()
+    sql(s"DROP MATERIALIZED VIEW ${prefix}_p CASCADE").collect()
     Seq("p", "c").foreach(suffix => tableId(s"${prefix}_$suffix") shouldBe None)
     Seq("p", "c", "s").foreach(suffix => spark.catalog.tableExists(s"${prefix}_$suffix") shouldBe false)
   }

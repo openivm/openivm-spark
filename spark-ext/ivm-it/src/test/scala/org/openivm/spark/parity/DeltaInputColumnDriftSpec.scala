@@ -93,6 +93,7 @@ class DeltaInputColumnDriftSpec extends IvmParitySpecBase("delta-input-column-dr
     spark.conf.set(key, "dicd_bronze")
     try sql(s"CREATE MATERIALIZED VIEW $view REFRESH POLICY INCREMENTAL STRICT AS SELECT k,v FROM $source").collect()
     finally saved.fold(spark.conf.unset(key))(spark.conf.set(key, _))
+    sql(s"CREATE MATERIALIZED VIEW dicd_reader AS SELECT k,v FROM $view")
     sql(s"DELETE FROM $source WHERE k = 1")
     sql(s"REFRESH MATERIALIZED VIEW $view").collect()
     def state = {
@@ -100,12 +101,19 @@ class DeltaInputColumnDriftSpec extends IvmParitySpecBase("delta-input-column-dr
       (meta, mvDataVersion(view), CdfWatermarkCatalog.getAll(spark, view, meta.sourceTables))
     }
     val before = state
+    val replace =
+      intercept[AnalysisException](sql(s"CREATE OR REPLACE MATERIALIZED VIEW $view AS SELECT k FROM $source"))
+    replace.getMessage should (include("dicd_reader") and include("retained-only history"))
+    val drop = intercept[AnalysisException](sql(s"DROP MATERIALIZED VIEW IF EXISTS $view"))
+    drop.getMessage should include("OPENIVM_DROP_RESTRICTED")
+    assertMvCorrect("dicd_reader", "SELECT * FROM VALUES (1,'kept'), (2,NULL) AS t(k,v)")
     sql(s"ALTER TABLE $source RENAME COLUMN note TO memo")
     sql(s"ALTER TABLE $source RENAME COLUMN v TO payload")
     val version = DeltaTableVersion.requireLatest(spark, source)
     def refused(): Unit = {
       val error = intercept[DeltaSourceChanges.ReadContractChange](sql(s"REFRESH MATERIALIZED VIEW $view").collect())
       error.subscription shouldBe Some(view -> source)
+      error.getMessage should (include("dicd_reader") and include("retained-only history"))
       error.version shouldBe version
       error.changes shouldBe Seq("schema: renamed `v` -> `payload`")
       error.getMessage should (include(s"DROP MATERIALIZED VIEW $view") and include("CREATE it again"))

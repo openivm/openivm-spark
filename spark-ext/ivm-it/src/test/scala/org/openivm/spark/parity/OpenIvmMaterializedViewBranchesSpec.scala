@@ -134,7 +134,7 @@ class OpenIvmMaterializedViewBranchesSpec extends IvmParitySpecBase("openivm-mv-
             |DECISION 'rebuild'
             |REASON 'query_hash_changed'""".stripMargin
         ).collect()
-        sql("DROP MATERIALIZED VIEW mvbr_cascade_root").collect()
+        sql("DROP MATERIALIZED VIEW mvbr_cascade_root CASCADE").collect()
         sql(
           "CREATE MATERIALIZED VIEW mvbr_cascade_root AS " +
             "SELECT id, id + 1 AS shifted_id FROM mvbr_cascade_src"
