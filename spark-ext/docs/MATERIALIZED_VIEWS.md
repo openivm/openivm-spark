@@ -1174,16 +1174,33 @@ For a projection such as `SELECT id, event_date ... WHERE event_date >=
 date_sub(current_date(), 90)` over one skipping input, a forward day change can
 expire rows from the committed view instead of reading the source history to
 find them. The `calendar_projection_expiry` step filters accepted appends at
-the new date and subtracts every expired copy. It requires the unchanged DATE
+the new date and subtracts copies in the previous-to-next floor interval. It requires the unchanged DATE
 column in the output (possibly renamed) and a lower bound that did not decrease. A backward clock
 or an unproven predicate keeps its existing boundary read. Preparing the
 accepted input for a skipped change commit can still require file reads.
 
 A single-source, append-only rank-1 view with a rising DATE floor can also
 maintain winners from the target and the new rows when every previous winner
-survives. Expired losing rows cannot affect the result. If any stored winner
-expires, the original key-repair path still considers older runners-up. This
-optimization does not surrender input history or change skip policies.
+survives. Expired losing rows cannot affect the result. When an expired winner
+can expose an older runner-up, refresh still recomputes that key from accepted
+inputs; it never treats expiry as an unconditional deletion of the key.
+
+With `spark.openivm.refresh.appendState.enabled`, a proven rank-1 result can use
+the shared target-position cache and its exposed DATE secondary to find expired
+winners in the previous-to-next floor interval. Sparse key repairs then read
+the old winners from the cache and publish deletion vectors, replacement rows
+and signed CDF in one fenced Delta transaction. This requires an unpartitioned,
+writable deletion-vector target, one skipping input, a forward lower-only DATE
+bound and no post-rank filter that can hide a winner. Dense repairs, unsupported
+shapes and unproven prior rows retain the existing exact repair path.
+
+The cache is rebuildable, not accepted-input history. Seeding or invalidation
+after target maintenance can read the whole target; a compatible cold reopen
+does not require a reseed. Its table identity, version, schema, key and ordered
+column must match before cached rows can be used. Target lookup does not promise
+bounded source reads: finding surviving runner-ups can still scan accepted
+inputs. These optimizations neither discard input history nor change skip
+policies, and do not depend on `OPTIMIZE` purging expired target rows.
 
 For exact inputs, including managed lookups, refresh can read the before
 image from newer files only when the Delta log proves every intervening
