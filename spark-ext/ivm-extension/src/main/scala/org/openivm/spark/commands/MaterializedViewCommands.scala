@@ -7648,7 +7648,13 @@ case class CreateMaterializedViewCommand(
               properties = committed ++ Map(MvMetadata.TargetDeltaTableIdKey -> writtenDataTableId.get) ++
                 clockWindowRows ++ EvaluationClock.recorded(createClock) ++
                 (if (reusedDeltaPath) None
-                 else Some(MaterializedViewReplacement.RestatementSettingsKey -> FullSourceSnapshot.settings(spark))) ++
+                 else
+                   Some(
+                     MaterializedViewReplacement.RestatementSettingsKey -> FullSourceSnapshot.settings(
+                       spark,
+                       plans = Seq(analyzed)
+                     )
+                   )) ++
                 Some(RecomputeDiff.LoadMsProperty -> dataWriteMs.toString).filterNot(_ => reusedDeltaPath) ++
                 rangeBaseline.map(r => RangeAggregateState.Property -> r.stamp) ++
                 initialSet
