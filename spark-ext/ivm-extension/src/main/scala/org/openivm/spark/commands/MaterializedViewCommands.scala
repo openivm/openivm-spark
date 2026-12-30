@@ -11268,8 +11268,14 @@ case class RefreshMaterializedViewCommand(
         refuseLenientFileReads()
 
       // Validate before even a memoized net-zero decision, then reuse the checked relation for feed reads.
-      val projectionRows = projectionFeeds.map { case (source, end) =>
-        source -> projectionSource(source, end, resolvedCdf.get(source).map(_.rows).getOrElse(spark.table(source)))
+      val projectionRows = {
+        // Keep the first binding for the pre-write check. It rechecks catalog entries in
+        // one read per database, then checks each Delta identity and version again.
+        lazy val read =
+          StatementRelations.tables(spark, projectionFeeds.keysIterator.filterNot(resolvedCdf.contains).toSeq)
+        projectionFeeds.map { case (source, end) =>
+          source -> projectionSource(source, end, resolvedCdf.get(source).map(_.rows).getOrElse(read(source)))
+        }
       }
       verifyQuietWrappers()
       lazy val ordinaryCdf = cdfChangeBatches.filterNot(b => layoutBatches.contains(b.baseTable))
