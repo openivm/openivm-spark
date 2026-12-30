@@ -1,6 +1,6 @@
 package org.openivm.spark.commands
 
-import java.io.File
+import java.io.{File, OutputStream, PrintStream}
 
 import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.catalyst.TableIdentifier
@@ -29,8 +29,13 @@ class HiddenMvParentRefreshSpec extends IvmParitySpecBase("hidden-mv-parent-refr
     var operationNumber = 0
 
     def publish(micros: Long)(afterCapture: => Unit): Unit = {
-      val plan         = spark.sql(body).queryExecution.analyzed
-      val childVersion = MvCatalog.lookupStored(spark, child).fold(-1L)(_.lastVersion)
+      val plan = spark.sql(body).queryExecution.analyzed
+      val childVersion = MvCatalog.lookupStored(spark, child).fold(-1L) { meta =>
+        val log  = DeltaLog.forTable(spark, new Path(pair.child.path))
+        val head = log.update()
+        require(DeltaInputRefresh.provesMaintenance(log, meta.lastVersion, head))
+        head.version
+      }
       val split = (if (childVersion < 0L) HiddenMvDefinition.admit(spark, child, body, plan, Nil)
                    else ClockFreeCore.split(spark, body, plan)).get
       val (names, schemas, _, _) = MvCommandHelper.collectSourceSchemas(plan)
@@ -114,7 +119,9 @@ class HiddenMvParentRefreshSpec extends IvmParitySpecBase("hidden-mv-parent-refr
     publish(1700172800000000L)(())
     Seq("hmpr_source", s"delta.`${pair.child.path}`", s"delta.`${pair.parent.path}`").foreach { table =>
       sql(s"OPTIMIZE $table")
-      sql(s"VACUUM $table RETAIN 168 HOURS")
+      Console.withOut(new PrintStream(OutputStream.nullOutputStream())) {
+        sql(s"VACUUM $table RETAIN 168 HOURS")
+      }
     }
     publish(1700259200000000L)(())
     assert(!spark.catalog.tableExists(child.unquotedString))

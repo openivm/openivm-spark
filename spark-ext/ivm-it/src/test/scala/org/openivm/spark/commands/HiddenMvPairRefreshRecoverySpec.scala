@@ -141,8 +141,8 @@ class HiddenMvPairRefreshRecoverySpec extends AnyFunSpec {
     it(s"recovers an exact paired REFRESH in a fresh JVM after $point") {
       PairRecoveryJvm.run("org.openivm.spark.commands.HiddenMvPairRefreshRecoveryDriver", point)
     }
-    it("refuses an unmarked paired parent write without restoring or acknowledging it") {
-      PairRecoveryJvm.run("org.openivm.spark.commands.HiddenMvPairRefreshRecoveryDriver", "unmarked")
-    }
+  }
+  it("refuses an unmarked paired parent write without restoring or acknowledging it") {
+    PairRecoveryJvm.run("org.openivm.spark.commands.HiddenMvPairRefreshRecoveryDriver", "unmarked")
   }
 }
