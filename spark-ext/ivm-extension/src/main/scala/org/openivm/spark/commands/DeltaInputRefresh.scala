@@ -1045,8 +1045,8 @@ private[commands] object DeltaInputRefresh {
     // equal the committed vector, and no clock or state recovery can publish.
     if (lag.nonEmpty || EvaluationClock.dependsOn(query) || pinned.versions != positions || consumed != positions)
       requireStrictReads()
-    val winner = LatestDistinctSnapshot.textSource(program.plan)
-    val checked = DeltaInputs.checkResets(spark, meta, query, pinned, positions, winner, profile, resume)
+    val winner   = LatestDistinctSnapshot.textSource(program.plan)
+    val checked  = DeltaInputs.checkResets(spark, meta, query, pinned, positions, winner, profile, resume)
     val previous = program.previous(meta.properties)
     val scope    = DeltaInputs.currentScope(spark, meta, query, pinned)
     DeltaInputPlan.validate(spark, expectedScope, Some(scope))

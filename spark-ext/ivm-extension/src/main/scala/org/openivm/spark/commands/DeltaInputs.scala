@@ -1915,10 +1915,12 @@ private[commands] object DeltaInputs extends Logging {
       feed: => DataFrame
   ): (String, DataFrame, DataFrame, Seq[String]) = {
     val projection = p.rule.projection.get
-    val reset = change.overwrites.last.version
-    val seed = projection.select(CdfCreateSnapshots.readSnapshot(spark, to.copy(version = reset)))
-    val rows = if (change.accepted.lastOption.exists(_._2 > reset))
-      seed.unionByName(projection.select(acceptedInserts(feed))) else seed
+    val reset      = change.overwrites.last.version
+    val seed       = projection.select(CdfCreateSnapshots.readSnapshot(spark, to.copy(version = reset)))
+    val rows =
+      if (change.accepted.lastOption.exists(_._2 > reset))
+        seed.unionByName(projection.select(acceptedInserts(feed)))
+      else seed
     val earlier = retained.fold(
       projection.restore(projection.select(CdfCreateSnapshots.readSnapshot(spark, p.source)), p.source.schema)
     )(_())
@@ -1926,12 +1928,15 @@ private[commands] object DeltaInputs extends Logging {
   }
 
   final case class ResetCheck(plans: Map[String, DeltaSourceChanges.Plan], approvals: Map[String, ObjectNode]) {
-    def audit(encoded: String): String = if (approvals.isEmpty) encoded else {
+    def audit(encoded: String): String = if (approvals.isEmpty) encoded
+    else {
       val state = readCut(encoded)
       state.get("sources").elements().asScala.foreach { entry =>
         approvals.get(entry.get("name").asText()).foreach { receipt =>
-          require(entry.get("version") == receipt.get("to_version") && entry.get("table_id") == receipt.get("to_table_id"),
-            "Reset approval does not match the published cut")
+          require(
+            entry.get("version") == receipt.get("to_version") && entry.get("table_id") == receipt.get("to_table_id"),
+            "Reset approval does not match the published cut"
+          )
           entry.asInstanceOf[ObjectNode].set[JsonNode]("accepted_reset", receipt)
         }
       }
@@ -1954,37 +1959,62 @@ private[commands] object DeltaInputs extends Logging {
     val accept = spark.conf.getOption(FeatureGate.SkipAcceptResetKey).toSeq.flatMap(_.split(",")).map(_.trim).toSet
     spark.conf.get(FeatureGate.SkipOnResetKey, "apply").trim.toLowerCase(java.util.Locale.ROOT) match {
       case "apply" if accept.isEmpty => return ResetCheck(Map.empty, Map.empty)
-      case "fail" =>
-      case _ => throw new IllegalArgumentException(s"${FeatureGate.SkipOnResetKey} must be apply or fail; " +
-        s"${FeatureGate.SkipAcceptResetKey} requires fail")
+      case "fail"                    =>
+      case _ =>
+        throw new IllegalArgumentException(
+          s"${FeatureGate.SkipOnResetKey} must be apply or fail; " +
+            s"${FeatureGate.SkipAcceptResetKey} requires fail"
+        )
     }
-    val view = MvCommandHelper.metaName(meta.name)
-    val entries = readCut(meta.properties(Property)).get("sources").elements().asScala.toVector
-    val ids = recordedIds(entries)
-    val rules = rulesFor(query, entries, recordedReads(meta, query))
-    val plans = Map.newBuilder[String, DeltaSourceChanges.Plan]
+    val view      = MvCommandHelper.metaName(meta.name)
+    val entries   = readCut(meta.properties(Property)).get("sources").elements().asScala.toVector
+    val ids       = recordedIds(entries)
+    val rules     = rulesFor(query, entries, recordedReads(meta, query))
+    val plans     = Map.newBuilder[String, DeltaSourceChanges.Plan]
     val approvals = Map.newBuilder[String, ObjectNode]
     pinned.sources.filter(s => rules(s.name).policy.skip).foreach { to =>
       val name = to.name
       val from = to.copy(tableId = ids(name), version = positions(name))
       val rule = rules(name)
-      val log = pinned.verifiedLog(spark, to)
-      if (from.tableId != to.tableId && (from.version >= to.version ||
-          !DeltaSourceChanges.replacedFrom(from.tableId, from.version, StatementSnapshots.at(log, to.version))))
-        throw new DeltaSourceChanges.RecreatedTable(to.dataPath, from.version, from.tableId, to.tableId).named(view, name)
+      val log  = pinned.verifiedLog(spark, to)
+      if (
+        from.tableId != to.tableId && (from.version >= to.version ||
+          !DeltaSourceChanges.replacedFrom(from.tableId, from.version, StatementSnapshots.at(log, to.version)))
+      )
+        throw new DeltaSourceChanges.RecreatedTable(to.dataPath, from.version, from.tableId, to.tableId)
+          .named(view, name)
       require(from.version <= to.version, s"Delta input $name moved backwards")
       if (from.version < to.version) {
-        val change = DeltaSourceChanges.plan(log, from.tableId, from.version, to.version, rule.policy.mode,
-          skip = true, managed = rule.managed, readColumns = rule.read, allowMissingSkipBaseline = resume)
+        val change = DeltaSourceChanges.plan(
+          log,
+          from.tableId,
+          from.version,
+          to.version,
+          rule.policy.mode,
+          skip = true,
+          managed = rule.managed,
+          readColumns = rule.read,
+          allowMissingSkipBaseline = resume
+        )
         plans += name -> change
         change.overwrites.lastOption.foreach { reset =>
           val entry = entries.find(_.get("name").asText() == name).get
           val prior = point(spark, view, from, entry, rule, winner, provenExact = false)
-          val (_, before, after, columns) = skippingDifference(spark, prior, to, change,
+          val (_, before, after, columns) = skippingDifference(
+            spark,
+            prior,
+            to,
+            change,
             prior.retained(spark, view).map(_._2),
-            MvProjectionSource.project(change.read(spark, byteExact = true, collected = change.agedFeed),
-              from.schema, Seq("_change_type"), MvProjectionSource.outputNames(spark, name)))
-          val deleted = snapshotDiff(before, after, from.schema, columns).filter(col("_change_type") === "delete").count()
+            MvProjectionSource.project(
+              change.read(spark, byteExact = true, collected = change.agedFeed),
+              from.schema,
+              Seq("_change_type"),
+              MvProjectionSource.outputNames(spark, name)
+            )
+          )
+          val deleted =
+            snapshotDiff(before, after, from.schema, columns).filter(col("_change_type") === "delete").count()
           if (deleted > 0L) {
             val receipt = json.createObjectNode()
             receipt.put("view", view)
@@ -1997,13 +2027,31 @@ private[commands] object DeltaInputs extends Logging {
             receipt.put("to_table_id", to.tableId)
             receipt.put("to_version", to.version)
             receipt.put("deleted_rows", deleted)
-            val token = sha256Utf8(json.writeValueAsString(Seq(meta.properties(MvMetadata.TargetDeltaTableIdKey),
-              sha256Utf8(meta.properties(Property)), to.dataPath, receipt.toString).asJava))
+            val token = sha256Utf8(
+              json.writeValueAsString(
+                Seq(
+                  meta.properties(MvMetadata.TargetDeltaTableIdKey),
+                  sha256Utf8(meta.properties(Property)),
+                  to.dataPath,
+                  receipt.toString
+                ).asJava
+              )
+            )
             receipt.put("acceptance", token)
             if (!accept(token)) {
               profile.recordNow("delta_input_reset_refused", receipt.toString)
-              throw new DeltaSourceChanges.DestructiveReset(view, name, reset.operation, reset.version,
-                from.tableId, from.version, to.tableId, to.version, deleted, token)
+              throw new DeltaSourceChanges.DestructiveReset(
+                view,
+                name,
+                reset.operation,
+                reset.version,
+                from.tableId,
+                from.version,
+                to.tableId,
+                to.version,
+                deleted,
+                token
+              )
             }
             approvals += name -> receipt
           }
@@ -2843,18 +2891,20 @@ private[commands] object DeltaInputs extends Logging {
           val policy = p.rule.policy
           val change =
             try {
-              checked.getOrElse(b.baseTable,
-              DeltaSourceChanges.plan(
-                logs(b.baseTable),
-                p.source.tableId,
-                b.startVersionExclusive,
-                b.endVersionInclusive,
-                policy.mode,
-                policy.skip,
-                p.rule.managed,
-                p.rule.read,
-                allowMissingSkipBaseline = resume
-              ))
+              checked.getOrElse(
+                b.baseTable,
+                DeltaSourceChanges.plan(
+                  logs(b.baseTable),
+                  p.source.tableId,
+                  b.startVersionExclusive,
+                  b.endVersionInclusive,
+                  policy.mode,
+                  policy.skip,
+                  p.rule.managed,
+                  p.rule.read,
+                  allowMissingSkipBaseline = resume
+                )
+              )
             } catch {
               // Never read across it: commits made while the feed was off have no change data.
               case change: DeltaSourceChanges.ReadContractChange
@@ -3014,8 +3064,8 @@ private[commands] object DeltaInputs extends Logging {
     }
     // Each replaced input's difference, read once: its rows are the input's feed, counted for its evidence.
     val replacements = replaced.toSeq.sorted.map { name =>
-      val p     = old(name)
-      val to    = now(name)
+      val p  = old(name)
+      val to = now(name)
       val (prior, before, after, columns) =
         if (p.rule.policy.skip) skippingDifference(spark, p, to, changes(name), retained.get(name), feeds(name))
         else
