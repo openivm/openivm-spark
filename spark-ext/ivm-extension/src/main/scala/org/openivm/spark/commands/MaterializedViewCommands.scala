@@ -14295,6 +14295,29 @@ case class RefreshMaterializedViewCommand(
           )
         return executeFull(reason)
       }
+      if (
+        RefreshCostGuard.configured(
+          spark
+        ) && ordinaryCdfCut && cdfAppendAllowed && wrapperResets.isEmpty && cdfChangeBatches.nonEmpty &&
+        cdfChangeBatches.size == changeBatches.size && !filteredBackingCascade &&
+        (meta.refreshType == RefreshTypeCode.WindowPartition || nullableInputs.nonEmpty)
+      ) {
+        val domains =
+          if (meta.refreshType == RefreshTypeCode.WindowPartition) cdfChangeBatches.size
+          else cdfChangeBatches.map(b => nullableInputs.getOrElse(b.baseTable, 0)).sum
+        if (
+          RefreshCostGuard.chooseFull(
+            spark,
+            meta,
+            profile,
+            inputCut.values.toSeq,
+            initialTarget,
+            domains,
+            provenTerminal
+          )
+        )
+          return executeFull(RefreshCostGuard.Reason)
+      }
       // Decide before any write. An input replaced after the write must not be analyzed again.
       settledSettingsDrift = Some(settingsDrift)
       // A recompute, a policy change, a source advance and drifted settings each publish a replacement state.
@@ -18949,12 +18972,18 @@ case class RefreshMaterializedViewCommand(
                     val current = spark.table(snapshot).select(target.columns.toSeq.map(c => col(quoteCol(c))): _*)
                     if (count.isValidLong && UnionRepairKeys.matches(keys, current, target.schema))
                       withPlanTimeBroadcastDisabled {
-                        LocatedReplace.hold(spark, meta.location, count.toLong, allowDistributed = true)(
+                        LocatedReplace.hold(
+                          spark,
+                          meta.location,
+                          count.toLong,
+                          allowDistributed = true,
+                          wholeKeys = true
+                        )(
                           UnionRepairKeys.restrict(_, keys)
                         ) {
                           _.filter(_.matches(keys, current)).foreach { held =>
                             done = replaceLocated(idx) {
-                              held.replace(held.located, current, size.sizeInBytes.toLong)
+                              held.replace(held.located, current, size.sizeInBytes.toLong, Some(keys))
                             }
                           }
                         }

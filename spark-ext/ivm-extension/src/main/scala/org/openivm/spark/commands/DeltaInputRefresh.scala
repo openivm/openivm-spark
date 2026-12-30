@@ -1316,6 +1316,7 @@ private[commands] object DeltaInputRefresh {
               val (outcome, decision) =
                 if (pending.path(Recovery).asText() == StateLag) Full -> StateLag
                 else if (pending.path(Recovery).asText() == Resumed) Full -> Resumed
+                else if (pending.path(Recovery).asText() == RefreshCostGuard.Reason) Full -> RefreshCostGuard.Reason
                 else if (reason == Reset) Repair -> reason
                 else "incremental_executed"      -> reason
               return result(meta, restored, base, restoredCut, clock, outcome, Some(decision), scope)
@@ -1605,6 +1606,24 @@ private[commands] object DeltaInputRefresh {
             .save(meta.location)
       )
     }
+    val costFull = RefreshCostGuard.configured(spark) && !cut.preserveTarget && !cut.overwrite && !netZero &&
+      cut.active.nonEmpty && cut.replaced.isEmpty && cut.recoveryReason.isEmpty && !resume &&
+      program.plan.reason == CalendarRanking.Reason &&
+      // A single append across a date boundary can expire whole partitions without staging keys.
+      !(cut.insertOnly && cut.active.size == 1 && !program.plan.unchanged(previous)) &&
+      RefreshCostGuard.chooseFull(
+        spark,
+        meta,
+        profile,
+        cut.pinned.sources.map { source =>
+          val log = cut.pinned.verifiedLog(spark, source)
+          StatementSnapshots.at(log, source.version)
+        },
+        snapshot,
+        cut.active.size,
+        MvCommandHelper.provenTerminalMv(Some(inventory), Set(view), meta.name.identifier)
+      )
+    if (costFull) cut = cut.copy(overwrite = true, recoveryReason = Some(RefreshCostGuard.Reason))
     val instruction =
       if (cut.preserveTarget) ClockedCdf.Unchanged
       else if (cut.overwrite) fullRecompute(cut)
@@ -1736,7 +1755,7 @@ private[commands] object DeltaInputRefresh {
         )
         cut.pinned.verify(spark)
         val (outcome, reason) =
-          if (cut.recoveryReason.exists(Set(StateLag, Resumed))) Full -> cut.recoveryReason
+          if (cut.recoveryReason.exists(Set(StateLag, Resumed, RefreshCostGuard.Reason))) Full -> cut.recoveryReason
           else if (cut.overwrite) Repair -> Some(cut.recoveryReason.getOrElse(Reset))
           else if (update.repaired().nonEmpty) Repair -> Some(ClockWindow.RepairedReason)
           else if (after.version == base && cut.active.nonEmpty && program.plan.unchanged(previous))

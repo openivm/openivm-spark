@@ -169,6 +169,35 @@ REFRESH MATERIALIZED VIEW sales_summary FULL;
 | `INCREMENTAL` | Require an incrementalizable definition on CREATE or ALTER; allow a safe runtime fallback if incremental maintenance is unavailable for a refresh. |
 | `INCREMENTAL STRICT` | Require an incrementalizable, [deterministic](#deterministic-definitions-under-incremental-strict) definition and fail a refresh rather than silently switching to full recomputation. |
 
+For `AUTO` views, `spark.openivm.refresh.costGuard.ratio` enables an optional
+choice between incremental repair and an in-place recompute. A view must be
+proven to have no downstream consumers: an overwrite would turn a small
+append into a whole-table change feed. The default `0`
+disables it. A positive finite value such as `1.1` chooses recompute when the
+incremental estimate exceeds 110% of the full estimate. It applies to ordinary
+CDF partitioned windows, changes to the nullable side of a left join, and
+calendar rankings on Delta subscriptions. The latter use the accepted input cut,
+including compensation for skipped commits, not the current physical rows.
+A single insert-only batch across a calendar boundary stays incremental so
+the ranking plan can prove a new day and expire old partitions directly.
+For non-vector targets, partitioning by the visible date at creation avoids copying survivors.
+The guard never overrides `INCREMENTAL` or `INCREMENTAL STRICT`.
+
+For a skip-listed calendar ranking, `calendar_window_new_day` also supports a
+binary STRING partition key projected as `CAST(day AS INT)`, with a moving
+lower bound such as `date_format(date_sub(current_date(), 7), 'yyyyMMdd')`.
+Each refresh checks the accepted inputs at the prior floor, including nulls.
+Both bounds and all relevant day keys must contain exactly eight ASCII digits
+so that the integer cast preserves ordering and cannot merge partitions.
+An unproven domain, multiple incoming days or an existing winner on the new
+day leaves the refresh on key repair. No source history is discarded.
+
+The `refresh_cost_guard` profile step records the path and byte estimates.
+Changed inputs and lookup key widths approximate domains. The model prices
+one target file per domain, survivor copies without deletion vectors, and each
+staging job at Spark's file-open cost. It does not predict elapsed time or
+guarantee CTAS cost: a refresh must also publish its change feed and state.
+
 `INCREMENTAL STRICT` is stricter than Databricks' policy of that name, which
 runs a full refresh when the view needs re-initialization, such as after a
 schema change. A `REFRESH` of such a view never recomputes it: a refresh that
