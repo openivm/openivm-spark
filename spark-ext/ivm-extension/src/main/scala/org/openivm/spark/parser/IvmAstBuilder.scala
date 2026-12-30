@@ -22,6 +22,7 @@ import org.openivm.spark.commands.ShowRefreshEligibilityCommand
 import org.openivm.spark.commands.ShowStreamingTablesCommand
 import org.openivm.spark.commands.StopStreamingTableCommand
 import org.openivm.spark.commands.VerifyMaterializedViewCommand
+import org.openivm.spark.commands.ScopedInsightsStatementCommand
 import org.openivm.spark.commands.BeginOpenIvmInsightsRequestCommand
 import org.openivm.spark.commands.AnnotateOpenIvmMvQueryHashCommand
 import org.openivm.spark.commands.EndOpenIvmInsightsRequestCommand
@@ -225,8 +226,21 @@ private[parser] class IvmAstBuilder(session: SparkSession, delegate: ParserInter
       StreamingQuerySql.parseStringLiteral(ctx.runId.getText, sqlText),
       StreamingQuerySql.parseStringLiteral(ctx.dbtNodeId.getText, sqlText),
       Option(ctx.materialization).map(token => StreamingQuerySql.parseStringLiteral(token.getText, sqlText)),
-      Option(ctx.targetRelation).map(token => StreamingQuerySql.parseStringLiteral(token.getText, sqlText))
+      Option(ctx.targetRelation).map(token => StreamingQuerySql.parseStringLiteral(token.getText, sqlText)),
+      detached = ctx.DETACHED() != null
     )
+
+  override def visitScopedInsightsStatement(ctx: IvmSqlBaseParser.ScopedInsightsStatementContext): AnyRef = {
+    val command = ctx.managedInsightsStatement()
+    val text =
+      command.start.getInputStream.getText(new Interval(command.start.getStartIndex, command.stop.getStopIndex))
+    val plan = new IvmParser(session, delegate).parsePlan(text)
+    ScopedInsightsStatementCommand(
+      StreamingQuerySql.parseStringLiteral(ctx.requestId.getText, sqlText),
+      text,
+      plan.output
+    )
+  }
 
   override def visitShowOpenivmInsights(
       ctx: IvmSqlBaseParser.ShowOpenivmInsightsContext
