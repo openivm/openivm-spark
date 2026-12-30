@@ -4,7 +4,8 @@ import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.{DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
-import org.apache.spark.sql.delta.DeltaLog
+import org.apache.spark.sql.catalyst.util.DateTimeUtils
+import org.apache.spark.sql.delta.{DeltaLog, Snapshot}
 import org.openivm.spark.common.{
   CreateCatalogPublicationAdmission,
   LakehouseRoots,
@@ -116,6 +117,40 @@ private[commands] object HiddenMvParent {
       }
     }
 
+    def adoptedProperties(
+        spark: SparkSession,
+        meta: MvMetadata,
+        proven: RefreshCommitEvidence.Adoptable,
+        head: Snapshot
+    ): Map[String, String] = {
+      val receipt   = ReservedCreate.recoverConsumption(spark, target.pair, consumed)
+      val input     = ReservedCreate.recoverInput(spark, target.pair, receipt.input).get
+      val cut       = CdfCreateSnapshots.fromJournal(input.sourceCut, input.schemas)
+      val written   = input.parentVersion + 1L
+      val committed = head.deltaLog.getSnapshotAt(written)
+      val previous  = meta.properties(ClockedCdf.Property)
+      val at        = DateTimeUtils.microsToInstant(input.clockMicros)
+      require(
+        !isCreate && target.inputOperation.contains(receipt.input) &&
+          input.parentVersion >= meta.lastVersion && proven.runs == 1 &&
+          proven.state.lastVersion == head.version && proven.cursors == cut.versions &&
+          proven.state.changeWatermarks == cut.versions.map { case (source, version) =>
+            source -> org.openivm.spark.common.ChangeWatermark.DeltaVersion(version)
+          } &&
+          committed.metadata.id == target.pair.parent.tableId &&
+          committed.metadata.configuration.get(ReservedCreate.PairKey).contains(target.pair.token) &&
+          committed.metadata.configuration.get(ReservedCreate.ConsumedKey).contains(consumed) &&
+          DeltaInputRefresh.provesMaintenance(head.deltaLog, written, head) &&
+          previous.contains('|') && ClockedCdf.recordedInstant(meta).exists(p => !at.isBefore(p)),
+        "Hidden parent publication does not prove its consumed cut and clock"
+      )
+      cut.verify(spark)
+      properties ++ Map(
+        ClockedCdf.Property       -> (at.toString + previous.dropWhile(_ != '|')),
+        EvaluationClock.LastBound -> input.clockMicros.toString
+      )
+    }
+
     def plan(spark: SparkSession, sql: String, analyzed: LogicalPlan): ClockedCdf.Plan = {
       require(querySql == sql, "Hidden parent clock program changed definition")
       val pinned = ClockWindow.freeze(spark, analyzed, target.clockMicros.get).getOrElse {
@@ -142,7 +177,9 @@ private[commands] object HiddenMvParent {
               reason,
               () => {
                 val expected = input.spark.table(MvCommandHelper.sqlIdent(input.meta.name))
-                ReservedCreate.refreshParent(input.spark, target.pair, consumed, rows(input.spark, expected))
+                RefreshCommitEvidence.finalWrite(input.spark) {
+                  ReservedCreate.refreshParent(input.spark, target.pair, consumed, rows(input.spark, expected))
+                }
                 verifyCommit(input.spark, input.meta.location)
               }
             )
