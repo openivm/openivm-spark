@@ -630,7 +630,11 @@ private[commands] object OrdinalSuffix extends PredicateHelper {
       val plan =
         if (!localRank) unnumbered
         else {
-          val groups = keys.take(visible.size).distinct
+          // A struct sort can expose a field from below a projection.
+          // Bind peer groups to its lossless alias on the window input.
+          val groups = exposed(win, keys.take(visible.size))._1.map { fields =>
+            win.child.output.find(fields.contains).get
+          }.distinct
           val ranked = win.windowExpressions.map { expr =>
             expr.transform {
               case spec: WindowSpecDefinition => spec.copy(partitionSpec = groups)

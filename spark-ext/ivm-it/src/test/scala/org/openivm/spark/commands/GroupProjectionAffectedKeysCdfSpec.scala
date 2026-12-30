@@ -863,6 +863,35 @@ class GroupProjectionAffectedKeysCdfSpec extends IvmParitySpecBase("group-projec
       .count(r => r.viewName.endsWith(view) && r.stepName == "ordinal_suffix_repair") shouldBe changes.size
   }
 
+  it("binds a struct peer prefix to the aliases below the ranking window") {
+    sql("CREATE TABLE peer_metrics (k INT, n INT, price DECIMAL(27,2), tag STRING) USING DELTA")
+    sql("CREATE TABLE peer_groups (k INT, label STRING) USING DELTA")
+    sql("INSERT INTO peer_groups VALUES (1,'one'),(2,'two')")
+    sql(
+      "INSERT INTO peer_metrics VALUES (1,1,9007199254740992.01,'z'),(1,1,9007199254740992.02,'a'),(2,NULL,1,'b')"
+    )
+    // Spark projects the identity cast below the Window. The two prices
+    // collide as doubles, so keep the decimal for ordering within a group.
+    val query =
+      """SELECT ROW_NUMBER() OVER (ORDER BY a.k, g.label, STRUCT(a.*)) AS rn,
+        |       a.k, CAST(a.n AS INT) AS n, CAST(a.price AS DOUBLE) AS price, a.tag, g.label
+        |FROM peer_metrics a LEFT JOIN peer_groups g ON a.k = g.k""".stripMargin
+    val view = "metric_peers"
+    sql(s"CREATE MATERIALIZED VIEW $view REFRESH POLICY INCREMENTAL STRICT AS $query")
+    val changes = Seq(
+      "UPDATE peer_metrics SET price = 9007199254740992.03 WHERE tag='z'",
+      "UPDATE peer_groups SET k=3 WHERE k=2",
+      "DELETE FROM peer_metrics WHERE tag='a'"
+    )
+    changes.foreach { change =>
+      sql(change)
+      refreshMv(view)
+      assertMvCorrect(view, query)
+    }
+    RefreshProfileCatalog.scanAll(spark)
+      .count(r => r.viewName.endsWith(view) && r.stepName == "ordinal_suffix_repair") shouldBe changes.size
+  }
+
   it("reranks complete peer groups when a grouped fact joins a hidden lookup order key") {
     sql("CREATE TABLE ord_sales (team STRING, area INT, amount INT) USING DELTA")
     sql("CREATE TABLE ord_map (team STRING, pos INT, label STRING) USING DELTA")
