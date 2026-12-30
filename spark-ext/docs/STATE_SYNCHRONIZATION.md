@@ -300,6 +300,17 @@ Clock changes can affect compaction locality. Recovery uses the complete
 segment IDs, source versions, parent links and digests independently of
 clock order.
 
+**Driver native memory.** OpenIVM's writable and read-only stores share a
+128 MiB block-cache budget per JVM, including index and filter blocks. A shared
+write-buffer manager charges memtables to that cache and triggers flushing at
+one quarter of the budget. To change the budget, set the driver JVM option
+`-Dopenivm.rocksdb.memory.maxBytes=128m` before startup (minimum `16m`);
+this is not a session-level Spark SQL setting. The budget governs cache and
+memtable pressure, not total process RSS: pinned blocks, in-flight writes,
+RocksDB handles, and JVM memory still need headroom. Retained payload point
+reads do not fill the shared cache; new retained-block SSTs use a whole-key
+Bloom filter without changing key encoding or requiring a rebuild.
+
 Publication takes a RocksDB checkpoint and never requests compaction.
 RocksDB schedules automatic compaction per column family. Separately, the
 OpenIVM maintenance loop checks registered databases every 60 seconds by
