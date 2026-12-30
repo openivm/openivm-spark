@@ -310,7 +310,7 @@ from that verified cut, never advance the cut from an ahead watermark.
 An intercept-mode child receives only the signed changes not already staged,
 even when compaction advances the parent between attempts.
 
-With `spark.openivm.profile.refresh=true` or `spark.openivm.queryLog.enabled=true`,
+With session-level `spark.openivm.profile.refresh=true` or startup `spark.openivm.queryLog.enabled=true`,
 `RefreshEvidence.evidence` records
 the previous clock in `previous_clock_micros` when applicable, the evaluated
 clock, and a `snapshot_bound` source vector. For each source the inclusive

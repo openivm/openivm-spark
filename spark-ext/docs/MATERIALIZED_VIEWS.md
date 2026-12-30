@@ -3573,6 +3573,7 @@ types or rows. Persisted-state fingerprints (the FULL no-op source snapshot and
 the grouped-state identity) are computed from the value the refresh inherited,
 so toggling the gate never invalidates existing state.
 
+Set `spark.openivm.profile.refresh` in the issuing session to override its startup default for subsequent commands.
 With `spark.openivm.profile.refresh=true`, `SHOW OPENIVM REFRESH PROFILE` records
 one `projection_candidate_limit` step per refresh whose detail reports the gate,
 whether it was applied, and the inherited and effective values.

@@ -1,7 +1,7 @@
 # Request-scoped SQL log export (JVM API v1)
 
 Enable `spark.openivm.queryLog.enabled=true` in **SparkContext startup
-configuration**. `spark.openivm.profile.refresh` can remain false. This exports
+configuration**. The session-level `spark.openivm.profile.refresh` can remain false. This exports
 the existing OpenIVM CREATE/REFRESH logger, not universal Spark SQL interception
 or every DataFrame operation.
 

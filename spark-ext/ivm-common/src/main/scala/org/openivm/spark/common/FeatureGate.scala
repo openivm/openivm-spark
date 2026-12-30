@@ -1037,7 +1037,7 @@ object FeatureGate {
     boolConf(spark.sparkContext.getConf, FuseScratchCascadeCacheEnabledKey, default = false)
 
   def profileRefreshEnabled(spark: SparkSession): Boolean =
-    boolConf(spark.sparkContext.getConf, ProfileRefreshKey, default = false)
+    spark.conf.getOption(ProfileRefreshKey).fold(profileRefreshEnabled(spark.sparkContext.getConf))(_.trim.toBoolean)
 
   def profileRefreshEnabled(conf: SparkConf): Boolean =
     boolConf(conf, ProfileRefreshKey, default = false)

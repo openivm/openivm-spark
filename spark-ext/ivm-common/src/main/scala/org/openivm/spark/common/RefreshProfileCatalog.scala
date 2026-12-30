@@ -54,6 +54,7 @@ final case class RefreshProfileRow(
 object RefreshProfileCatalog {
 
   private[common] val CfName: String = "refresh_profile"
+  private[common] val LocalPhases    = "refresh_profile/local_phases"
 
   /** The `refresh_evidence` row that each view's latest command recorded, by view. */
   private[common] val LatestEvidenceCfName: String = "refresh_evidence_latest"
@@ -77,6 +78,9 @@ object RefreshProfileCatalog {
   /** Filesystem path of the RocksDB DB backing this catalog. */
   def dbPath(spark: SparkSession): String =
     warehouseRoot(spark).resolve("_openivm").resolve("refresh_profile").resolve("rocksdb").toString
+
+  private def phasePath(spark: SparkSession): String =
+    warehouseRoot(spark).resolve("_openivm").resolve(LocalPhases).toString
 
   // Applications that share a state root all write here. Each write opens the store for itself alone and each read
   // takes a read-only snapshot, so no application keeps the store, or its lock, from another.
@@ -194,6 +198,16 @@ object RefreshProfileCatalog {
     }
   }
 
+  /** Buffered timings are local diagnostics, unlike the receipt written before publication. */
+  private[openivm] def recordPhases(spark: SparkSession, rows: Seq[RefreshProfileRow]): Unit = {
+    require(!rows.exists(_.stepName == EvidenceStep), "refresh evidence must be recorded before publication")
+    val path = phasePath(spark)
+    OpenIvmRocksDBRegistry.withTransient(spark, path, Seq(CfName)) { db =>
+      expireRows(spark, db, path)(())
+      db.appendUnsynced(CfName, rows.map(row => keyOf(row) -> encodeValue(row)))
+    }
+  }
+
   // When this application last dropped expired rows, by store.
   private val expiredAt        = new java.util.concurrent.ConcurrentHashMap[String, java.lang.Long]()
   private val ExpiryIntervalMs = 60L * 60L * 1000L
@@ -202,13 +216,17 @@ object RefreshProfileCatalog {
     * written before views' latest evidence was kept by view first keeps the newest evidence of each view, and commits
     * it before any row goes.
     */
-  private def expire(spark: SparkSession, db: OpenIvmRocksDB): Unit = {
+  private def expire(spark: SparkSession, db: OpenIvmRocksDB): Unit =
+    expireRows(spark, db, dbPath(spark)) {
+      if (db.get(LatestEvidenceCfName, IndexedKey).isEmpty) indexEarlierEvidence(db)
+    }
+
+  private def expireRows(spark: SparkSession, db: OpenIvmRocksDB, store: String)(before: => Unit): Unit = {
     val retention = FeatureGate.profileRetentionMs(spark)
     val now       = System.currentTimeMillis()
-    val store     = dbPath(spark)
     if (retention > 0L && now - Option(expiredAt.get(store)).fold(0L)(_.longValue) >= ExpiryIntervalMs) {
       expiredAt.put(store, now)
-      if (db.get(LatestEvidenceCfName, IndexedKey).isEmpty) indexEarlierEvidence(db)
+      before
       val cutoffMicros = math.max(0L, now - retention) * 1000L
       db.expireUnsynced(CfName, RocksDBCodec.compositeKey(Seq(RocksDBCodec.encodeLongBE(cutoffMicros))))
       ()
@@ -244,15 +262,19 @@ object RefreshProfileCatalog {
     * `(profile_timestamp, refresh_id, step_order)` to match DuckDB's
     * `SELECT * FROM openivm_refresh_profile ORDER BY ...`.
     */
-  def scanAll(spark: SparkSession): Seq[RefreshProfileRow] =
-    OpenIvmRocksDBRegistry
+  def scanAll(spark: SparkSession): Seq[RefreshProfileRow] = {
+    val durable = OpenIvmRocksDBRegistry
       .read(spark, dbPath(spark), ColumnFamilies.toSet, cacheKey = None) { reader =>
         val rows = reader.scan(CfName, Array.emptyByteArray).map { case (key, value) => decodeRow(key, value) }
         val kept = rows.iterator.map(rowId).toSet
         rows ++ latestRows(reader).filterNot(row => kept(rowId(row)))
       }
       .getOrElse(Vector.empty)
-      .sorted(order)
+    val phases = OpenIvmRocksDBRegistry.read(spark, phasePath(spark), Set(CfName), cacheKey = None) { reader =>
+      reader.scan(CfName, Array.emptyByteArray).map { case (key, value) => decodeRow(key, value) }
+    }
+    (durable ++ phases.getOrElse(Vector.empty)).sorted(order)
+  }
 
   /** The refresh evidence rows of `view`, oldest first: those within [[FeatureGate.ProfileRetentionKey]] and its latest.
     * Of the latest evidence it reads only that of `view`.
@@ -299,10 +321,10 @@ object RefreshProfileCatalog {
   private[common] def resetExpiryForTesting(): Unit = expiredAt.clear()
 
   /** Test helper — purge every row in the column families. */
-  def removeAll(spark: SparkSession): Unit =
-    withStore(spark) { db =>
+  def removeAll(spark: SparkSession): Unit = {
+    def clear(db: OpenIvmRocksDB, families: Seq[String]): Unit = {
       db.withBatch { batch =>
-        ColumnFamilies.foreach { columnFamily =>
+        families.foreach { columnFamily =>
           OpenIvmRocksDBBatchOps.deleteRange(
             db,
             batch,
@@ -314,4 +336,9 @@ object RefreshProfileCatalog {
       }
       ()
     }
+    withStore(spark)(clear(_, ColumnFamilies))
+    val path = phasePath(spark)
+    if (new File(path, "CURRENT").isFile)
+      OpenIvmRocksDBRegistry.withTransient(spark, path, Seq(CfName))(clear(_, Seq(CfName)))
+  }
 }
