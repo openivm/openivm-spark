@@ -172,6 +172,23 @@ class ClockWindowMaintainedAggregatesSpec extends IvmParitySpecBase("clock-windo
     )
   }
 
+  it("replays duplicate and null STACK outputs on both change images below a maintained aggregate") {
+    val input = "cwma_stack_input"
+    val view  = "cwma_stack_v"
+    sql(s"CREATE TABLE $input (id INT, a INT, b INT) USING DELTA")
+    sql(s"INSERT INTO $input VALUES (1, 4, 4), (2, 7, NULL), (3, NULL, NULL)")
+    val query = s"""WITH counts AS (
+                   |  SELECT val, COUNT(*) AS n FROM $input LATERAL VIEW STACK(2, a, b) s AS val GROUP BY val
+                   |)
+                   |SELECT val, n, current_timestamp() AS as_of FROM counts""".stripMargin
+    created(view, query)
+    outcomes(refreshed(view, query, days(1))) shouldBe Map(input -> "rebuilt:no_state")
+    sql(s"UPDATE $input SET b = 7 WHERE id = 1")
+    sql(s"DELETE FROM $input WHERE id = 3")
+    outcomes(refreshed(view, query, days(2))) shouldBe Map(input -> "updated")
+    outcomes(refreshed(view, query, days(3))) shouldBe Map(input -> "reused")
+  }
+
   private def explain(view: String, query: String): JsonNode =
     json.readTree(EvaluationClock.withFixedClock(T0) {
       sql(s"EXPLAIN CREATE MATERIALIZED VIEW $view REFRESH POLICY INCREMENTAL STRICT AS $query").head().getString(0)

@@ -310,7 +310,13 @@ private[commands] object MaintainedReads extends Logging {
     else None
   }
 
-  /** The whole read that `plan` passes on row by row, through projections and filters of plain expressions. */
+  // Only built-ins that finish each input row independently can be replayed on separate change images.
+  private[commands] def rowLocal(g: Generate): Boolean = g.generator match {
+    case _: Stack | _: Explode | _: PosExplode | _: Inline => plain(g.generator)
+    case _                                                 => false
+  }
+
+  /** The whole read beneath a chain of deterministic row-local transformations. */
   private def chain(
       plan: LogicalPlan,
       sourceOf: LogicalPlan => Option[String],
@@ -320,6 +326,7 @@ private[commands] object MaintainedReads extends Logging {
       case Some(input) => if (whole.contains(plan)) Some(input -> plan) else None
       case None =>
         plan match {
+          case g: Generate if rowLocal(g)                  => chain(g.child, sourceOf, whole)
           case p: Project if p.projectList.forall(plain)   => chain(p.child, sourceOf, whole)
           case f: Filter if plain(f.condition)             => chain(f.child, sourceOf, whole)
           case s: SubqueryAlias                            => chain(s.child, sourceOf, whole)
@@ -625,6 +632,7 @@ private[commands] object MaintainedReads extends Logging {
   // The first operator above a read that a summary does not read through, as `chain` walks it, and why.
   private def why(path: List[Above], sourceOf: LogicalPlan => Option[String], input: String): Option[String] =
     path.dropWhile {
+      case Parent(g: Generate)                                 => rowLocal(g)
       case Parent(p: Project)                                  => p.projectList.forall(plain)
       case Parent(f: Filter)                                   => plain(f.condition)
       case Parent(_: SubqueryAlias)                            => true
