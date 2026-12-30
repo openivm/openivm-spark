@@ -9,7 +9,11 @@ import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
   */
 class StrictLookupHistoryCdfSpec extends IvmParitySpecBase("strict-lookup-history") with CdfMode {
   override protected def extraSparkConf: Map[String, String] =
-    Map(FeatureGate.StateSyncAsyncEnabledKey -> "false", "spark.databricks.delta.stats.collect" -> "true")
+    Map(
+      FeatureGate.StateSyncAsyncEnabledKey   -> "false",
+      "spark.databricks.delta.stats.collect" -> "true",
+      "spark.sql.autoBroadcastJoinThreshold" -> "10485760"
+    )
 
   private val hash   = "0123456789abcdef0123456789abcdef"
   private val props  = s"TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}'='$hash')"

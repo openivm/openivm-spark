@@ -5,6 +5,7 @@ import org.apache.spark.SparkContext
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.openivm.spark.common.{DeltaSourcePolicy, DeltaTableVersion, FeatureGate, LakehouseRoots, MvCatalog}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
+import org.openivm.spark.streaming.StreamingDependencyWitness
 
 import scala.jdk.CollectionConverters._
 
@@ -76,6 +77,41 @@ class ListedDatabaseMissCdfSpec extends ListedDatabaseMissBase("listed-database-
     } finally spark.conf.unset(Listed)
     skips("lmc_marts.lmc_view") shouldBe Seq(true)
     unresolved("lmc_marts.lmc_view") shouldBe Nil
+  }
+
+  it("refuses to replace a synced leftover before removal when an unannotated input's listed database is missing") {
+    lakehouseTable("lmc_srfeed", "lmc_srevents")
+    lakehouseTable("lmc_srother", "lmc_srlookup")
+    FabricLakehouseCatalog.schema(spark, "lmc_srmarts", Some(s"$house/Tables"))
+    val view = "lmc_srmarts.lmc_srview"
+    val base = "SELECT id, v FROM lmc_srfeed.lmc_srevents"
+    val name = TableIdentifier("lmc_srview", Some("lmc_srmarts"))
+    onOneLake(sql(s"CREATE MATERIALIZED VIEW $view AS $base"))
+    sql("INSERT INTO lmc_srfeed.lmc_srevents VALUES (3, 30)")
+    onOneLake(refreshMv(view))
+    val location = mvDataLocation(view)
+    val before   = DeltaTableVersion.requireSnapshot(spark, location)
+    MvCatalog.remove(spark, name)
+    onOneLake {
+      StreamingDependencyWitness.configured(spark) shouldBe true
+      LostViewState.leftover(spark, name).map(left => (left.tableId, left.refreshed)) shouldBe
+        Some((before.metadata.id, true))
+    }
+    spark.conf.set(Listed, "lmc_srfeed")
+    FabricLakehouseCatalog.miss(spark, "lmc_srfeed", Long.MaxValue)
+    try {
+      val replacement = s"$base UNION ALL SELECT id, v FROM lmc_srother.lmc_srlookup " +
+        "WITH ('changeFeedMode'='cdf','skipChangeCommits'='false')"
+      onOneLake {
+        intercept[ListedDatabaseUnresolvedException](sql(s"CREATE OR REPLACE MATERIALIZED VIEW $view AS $replacement"))
+      }
+    } finally {
+      FabricLakehouseCatalog.miss(spark, "lmc_srfeed", 0)
+      spark.conf.unset(Listed)
+    }
+    val after = DeltaTableVersion.requireSnapshot(spark, location)
+    (after.metadata.id, after.version) shouldBe ((before.metadata.id, before.version))
+    assertMvCorrect(view, base)
   }
 
   it("looks a listed database up again after one miss at the first CREATE, and records skip") {

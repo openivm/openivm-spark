@@ -932,7 +932,14 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
     }
   }
 
-  def replaceKeys(target: String, keys: DataFrame, rows: DataFrame, clock: Option[(String, Long)] = None): Unit = {
+  /** `among` is a test of the target's columns, qualified by `v`, that every stored row of a key in `keys` passes. */
+  def replaceKeys(
+      target: String,
+      keys: DataFrame,
+      rows: DataFrame,
+      clock: Option[(String, Long)] = None,
+      among: Option[String] = None
+  ): Unit = {
     val spark    = rows.sparkSession
     val suffix   = java.util.UUID.randomUUID().toString.replace("-", "_")
     val affected = s"openivm_keys_$suffix"
@@ -946,7 +953,7 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
       // Keys the caller cached keep every shuffle partition while AQE may not change a cached plan's partitioning,
       // and the MERGE reads them with its source.
       val (changed, keyBytes) = WriteSizing.cachedSized(keys)
-      val sizing = WriteSizing.mergeConf(spark.table(target), (if (known) estimate else BigInt(0)) + keyBytes)
+      val sizing = WriteSizing.mergeConf(spark, spark.table(target), (if (known) estimate else BigInt(0)) + keyBytes)
       val source =
         if (sizing.contains(WriteSizing.OptimizedWrite) || !known) rows
         else WriteSizing.sized(rows, estimate, computed = false)
@@ -961,7 +968,8 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
         keys.schema,
         s"SELECT * FROM ${quote(current)}",
         affected,
-        keys.columns.toSeq
+        keys.columns.toSeq,
+        among
       ) + retained
       MvCommandHelper.withSessionConf(spark, sizing) {
         spark.sql(merge).collect()
@@ -1014,7 +1022,9 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
         |         ${keys.zip(keyCols).map { case (k, c) => s"${quote(k)} AS $c" }.mkString(", ")},
         |         true AS $deleteCol
         |  FROM ${quote(changedView)} openivm_changed
-        |  WHERE NOT (${allNull("openivm_changed")}) OR EXISTS (SELECT 1 FROM $targetRef AS v WHERE ${allNull("v")})
+        |  WHERE NOT (${allNull("openivm_changed")}) OR EXISTS (SELECT 1 FROM $targetRef AS v WHERE ${allNull(
+         "v"
+       )}$narrowed)
         |) AS d
         |ON d.$deleteCol AND ${keys
          .zip(keyCols)

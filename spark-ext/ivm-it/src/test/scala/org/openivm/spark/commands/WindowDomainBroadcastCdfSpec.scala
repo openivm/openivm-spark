@@ -2,7 +2,7 @@ package org.openivm.spark.commands
 
 import org.apache.spark.OpenIvmCostCountBus
 import org.apache.spark.sql.catalyst.plans.LeftSemi
-import org.apache.spark.sql.execution.joins.{BaseJoinExec, BroadcastHashJoinExec}
+import org.apache.spark.sql.execution.joins.{BaseJoinExec, BudgetedHashJoinExec}
 import org.apache.spark.sql.execution.{QueryExecution, SparkPlan}
 import org.apache.spark.sql.util.QueryExecutionListener
 import org.openivm.spark.common.FeatureGate
@@ -15,8 +15,9 @@ import scala.collection.mutable
   * aggregation, and a computed key was evaluated again in the exchange, the sort and the join.
   */
 class WindowDomainBroadcastCdfSpec extends IvmParitySpecBase("window-domain-broadcast") with CdfMode {
-  override protected def extraSparkConf: Map[String, String] = Map(FeatureGate.StateSyncAsyncEnabledKey -> "false")
-  private val hash                                           = "0123456789abcdef0123456789abcdef"
+  override protected def extraSparkConf: Map[String, String] =
+    Map(FeatureGate.StateSyncAsyncEnabledKey -> "false", "spark.buffer.pageSize" -> "1m")
+  private val hash = "0123456789abcdef0123456789abcdef"
   private val strict =
     s"TBLPROPERTIES ('dbt.fabricspark.materialized_view.query_hash'='$hash') REFRESH POLICY INCREMENTAL STRICT"
 
@@ -55,13 +56,27 @@ class WindowDomainBroadcastCdfSpec extends IvmParitySpecBase("window-domain-broa
   }
 
   // Every probe of the affected keys is a broadcast join.
-  private def assertBroadcastProbes(plans: Seq[SparkPlan]): Unit = {
+  private def assertBroadcastProbes(plans: Seq[SparkPlan], rejected: Boolean = false): Unit = {
     plans should not be empty
     plans.foreach { plan =>
-      val probes = plan.collect { case j: BaseJoinExec if j.joinType == LeftSemi => j }
+      val probes = plan.collect {
+        case j: BaseJoinExec if j.joinType == LeftSemi         => j
+        case j: BudgetedHashJoinExec if j.joinType == LeftSemi => j
+      }
       withClue(plan.treeString) {
         probes should not be empty
-        all(probes) shouldBe a[BroadcastHashJoinExec]
+        probes.foreach {
+          case j: BudgetedHashJoinExec =>
+            if (rejected) {
+              j.metrics("dataSize").value shouldBe 0L
+              j.metrics("fallback").value shouldBe 1L
+            } else {
+              j.metrics("dataSize").value should be > 0L
+              j.metrics("dataSize").value should be <= j.domainBudget.get
+              j.metrics("fallback").value shouldBe 0L
+            }
+          case other => fail(s"Unbudgeted probe: $other")
+        }
       }
     }
   }
@@ -125,6 +140,16 @@ class WindowDomainBroadcastCdfSpec extends IvmParitySpecBase("window-domain-broa
       sql("INSERT INTO wdb3_e VALUES (4, 'b'), (5, 'C')")
       assertBroadcastProbes(refresh("wdb3_v"))
       assertMvCorrect("wdb3_v", query)
+      val budget = org.openivm.spark.optimizer.BroadcastBoundedSides.BudgetKey
+      val before = spark.conf.getOption(budget)
+      try {
+        // The staged keys fit, so they are nominated. The table built of them, with its 1 KiB of slots, doesn't.
+        spark.conf.set(budget, "512")
+        sql("INSERT INTO wdb3_d VALUES ('k5', 'b', TIMESTAMP '2026-01-05 00:00:00')")
+        sql("INSERT INTO wdb3_e VALUES (6, 'b')")
+        assertBroadcastProbes(refresh("wdb3_v"), rejected = true)
+        assertMvCorrect("wdb3_v", query)
+      } finally before.fold(spark.conf.unset(budget))(spark.conf.set(budget, _))
     }
 
     it("broadcasts the keys that probe an outer join grouped by a computed key") {

@@ -171,7 +171,7 @@ abstract class CompileCacheScenarios extends IvmParitySpecBase("compile-cache") 
       restored.values.exists(_.contains("cc_obsolete_compiler")) shouldBe false
     }
 
-    it("reuses a running-window program with fresh scratch paths and recompiles mixed changes") {
+    it("reuses a running-window program with fresh scratch paths, and none of it for mixed changes") {
       sql("CREATE TABLE cc_window_source(id INT, k STRING, t INT, v INT) USING DELTA")
       sql("INSERT INTO cc_window_source VALUES (1,'A',1,10),(2,'A',2,8),(3,'B',1,20)")
       val query = "SELECT id,k,t,v,MIN(v) OVER (PARTITION BY k ORDER BY t) AS lo FROM cc_window_source"
@@ -214,7 +214,11 @@ abstract class CompileCacheScenarios extends IvmParitySpecBase("compile-cache") 
       sql("DELETE FROM cc_window_source WHERE id = 6")
       sql("INSERT INTO cc_window_source VALUES (8,'A',1,3)")
       refreshAndCheck()
-      latestCompileDetail should include("compile_cache_hit=false")
+      // Over committed changes a mixed batch runs the signed program CREATE compiled, whichever sources changed.
+      latestCompileDetail should include(s"compile_cache_hit=${changeFeedMode == ChangeFeedMode.Cdf}")
+      sql("INSERT INTO cc_window_source VALUES (9,'A',5,2),(10,'B',4,30)")
+      refreshAndCheck()
+      latestCompileDetail should include("compile_cache_hit=true")
     }
   }
 }

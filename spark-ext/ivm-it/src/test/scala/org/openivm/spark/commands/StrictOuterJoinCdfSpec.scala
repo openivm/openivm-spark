@@ -19,7 +19,12 @@ import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 class StrictOuterJoinCdfSpec extends IvmParitySpecBase("strict-outer-join") with CdfMode {
   override protected def extraSparkConf: Map[String, String] =
-    Map(FeatureGate.StateSyncAsyncEnabledKey -> "false", FeatureGate.ProfileRefreshKey -> "true")
+    Map(
+      FeatureGate.StateSyncAsyncEnabledKey -> "false",
+      FeatureGate.ProfileRefreshKey        -> "true",
+      // The suite default turns broadcast off. Cover the sides a refresh may still broadcast.
+      "spark.sql.autoBroadcastJoinThreshold" -> "10485760"
+    )
 
   private val hash   = "0123456789abcdef0123456789abcdef"
   private val props  = s"TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}'='$hash')"

@@ -59,15 +59,15 @@ abstract class TargetMaintenanceScenarios extends IvmParitySpecBase("target-main
       ).foreach { statement =>
         val before = meta
         val purge  = statement.startsWith("REORG")
-        // Every variant's target holds deletion vectors here, which REORG PURGE rewrites in a commit of its own. The
-        // count MERGE runs copy-on-write only for a batch that touches an all-NULL key group or stale rows (#336).
-        if (purge) withClue("deletion vectors before REORG PURGE: ") {
-          val files = DeltaLog.forTable(spark, before.location).update().allFiles
-          files.where("deletionVector IS NOT NULL").isEmpty shouldBe false
-        }
-        spark.sql(statement).collect()
+        // A compiled MERGE into a target this small runs copy-on-write, so only the window variant, whose
+        // replaceWhere deletes rows, holds deletion vectors here. REORG PURGE rewrites them in a commit of its own
+        // and commits nothing where there are none.
+        val vectors =
+          !DeltaLog.forTable(spark, before.location).update().allFiles.where("deletionVector IS NOT NULL").isEmpty
+        if (purge) withClue("deletion vectors before REORG PURGE: ")(vectors shouldBe (kind == "window"))
+        if (!purge || vectors) spark.sql(statement).collect()
         val end = mvDataVersion(mv)
-        withClue(statement) {
+        if (!purge || vectors) withClue(statement) {
           end should be > before.lastVersion
           guarded(mv) shouldBe "no_pending_deltas"
           refreshMv(mv)
@@ -189,6 +189,10 @@ class AutoCompactTargetCdfSpec extends IvmParitySpecBase("auto-compact-target") 
     sql(s"INSERT INTO $src SELECT CAST(id AS INT), 1 FROM range(0, 32, 1, 4)")
   }
 
+  // A view naming optimized write keeps its load's file per partition (WriteSizing.loadConf), so the automatic
+  // OPTIMIZE has files to compact.
+  private val manyFiles = "TBLPROPERTIES ('delta.autoOptimize.optimizeWrite'='false')"
+
   // Request the automatic maintenance commit explicitly. Table-only compaction
   // defers the initial load and is covered by CreateLoadCompactionSpec.
   private def createWithAutoCompact(statement: String): Unit =
@@ -226,7 +230,7 @@ class AutoCompactTargetCdfSpec extends IvmParitySpecBase("auto-compact-target") 
       val query =
         if (backing) s"SELECT id, SUM(v) AS s, COUNT(*) AS c FROM $src GROUP BY id"
         else s"SELECT id, v FROM $src"
-      createWithAutoCompact(s"CREATE MATERIALIZED VIEW $mv REFRESH POLICY INCREMENTAL STRICT AS $query")
+      createWithAutoCompact(s"CREATE MATERIALIZED VIEW $mv $manyFiles REFRESH POLICY INCREMENTAL STRICT AS $query")
       val id   = TableIdentifier(mv)
       val meta = MvCatalog.lookupStored(spark, id).get
       val log  = DeltaLog.forTable(spark, meta.location)
@@ -246,7 +250,7 @@ class AutoCompactTargetCdfSpec extends IvmParitySpecBase("auto-compact-target") 
   it("proves automatic compaction before and after a pinned MERGE but rejects a foreign write") {
     source("tac_race_src")
     val mv = "tac_race_mv"
-    createWithAutoCompact(s"CREATE MATERIALIZED VIEW $mv AS SELECT id, v FROM tac_race_src")
+    createWithAutoCompact(s"CREATE MATERIALIZED VIEW $mv $manyFiles AS SELECT id, v FROM tac_race_src")
     val id     = TableIdentifier(mv)
     val meta   = MvCatalog.lookupStored(spark, id).get
     val log    = DeltaLog.forTable(spark, meta.location)

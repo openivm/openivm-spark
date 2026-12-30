@@ -2408,7 +2408,16 @@ object OpenIvmStateSync {
             read(staged, full = true, localState = false)
             stores.foreach { store =>
               OpenIvmSnapshotArchive.checkInterrupted()
-              if (OpenIvmRocksDB.sealRestoredStore(staged.toPath, store, generation)) resealed += store
+              try {
+                if (OpenIvmRocksDB.sealRestoredStore(staged.toPath, store, generation, pending = unpublished.isDefined))
+                  resealed += store
+              } catch {
+                // A published store that cannot be sealed stays unsealed on every restore: refuse typed.
+                case error: java.io.IOException
+                    if unpublished.isEmpty && !error.isInstanceOf[java.io.InterruptedIOException] &&
+                      !error.isInstanceOf[StateSyncWriterException] =>
+                  throw StateSyncWriterException.unprovenStore(uri, store, generation, error)
+              }
             }
           }
         catch {

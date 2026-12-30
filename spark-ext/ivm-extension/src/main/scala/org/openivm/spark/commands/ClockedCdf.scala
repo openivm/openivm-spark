@@ -87,6 +87,8 @@ private[commands] object ClockedCdf {
       insertOnly: Boolean,
       writeSlice: SliceWriter,
       keyPredicate: DataFrame => Option[String] = _ => None,
+      // A predicate over the MERGE target `v` that holds for every row with one of the keys. It may hold for others.
+      keyPruning: DataFrame => Option[String] = _ => None,
       profile: RefreshProfile = RefreshProfile.NoOp,
       // An incremental consumer may read this target's change feed. The plan checks the
       // previous and proposed result before the caller starts any target write.
@@ -412,6 +414,7 @@ private[commands] object ClockedCdf {
         writeSlice: (MvMetadata, KeySlice) => Boolean = (_, _) => false,
         locked: Map[String, CdfChangePropagation.ResolvedSource] = Map.empty,
         keyPredicate: DataFrame => Option[String] = _ => None,
+        keyPruning: DataFrame => Option[String] = _ => None,
         collected: Map[String, Snapshot] = Map.empty,
         checkOutput: => Boolean = false,
         aged: AgedCdf.Feeds = Map.empty,
@@ -610,6 +613,7 @@ private[commands] object ClockedCdf {
           appends.nonEmpty || insertOnly,
           slice => writeSlice(current, slice),
           keyPredicate,
+          keyPruning,
           profile = profile,
           checkOutput = checkOutput,
           agedPrior = staging.filter(_ => aged.nonEmpty && plan.beforeImagePlans.nonEmpty),
