@@ -34,6 +34,10 @@ object OpenIvmRocksDB {
 
   private[common] val RetainedBlocks = "retained_blocks"
 
+  private[rocksdb] val SmallSstAverageBytes = 4L * 1024L * 1024L
+  private[rocksdb] final case class SstCensus(count: Int, bytes: Long)
+  private[rocksdb] final case class SmallTableCompaction(outcome: String, before: SstCensus)
+
   final class PrefixReadLimitExceeded
       extends IllegalStateException("RocksDB prefix read exceeded its row or byte limit")
 
@@ -2029,24 +2033,33 @@ final class OpenIvmRocksDB(
     ()
   }
 
-  /** Compacts every column family once the live table files number more than `minFiles` and average under
-    * `smallBytes`. That is what a store opened and closed for each small write leaves: RocksDB's own compaction only
-    * moves such files, unmerged, to the bottommost level, which a default manual compaction then skips. A store of
-    * large files is left to RocksDB. Returns whether it compacted.
-    */
-  private[rocksdb] def compactSmallTables(minFiles: Int, smallBytes: Long = 4L * 1024L * 1024L): Boolean =
+  /** Rewrites small SSTs across all families, including bottommost files left behind by automatic compaction. */
+  private[rocksdb] def compactSmallTables(minFiles: Int, doublingFloor: Int = 0): SmallTableCompaction =
     withNativeHandle("compact_small_tables") {
-      val files = dbHandle.getLiveFilesMetaData.asScala
-      val small = files.size > minFiles && files.iterator.map(_.size).sum < smallBytes * files.size
-      if (small) {
-        val options = new CompactRangeOptions()
-          .setBottommostLevelCompaction(CompactRangeOptions.BottommostLevelCompaction.kForceOptimized)
-        try columnFamilyHandles.values.foreach(handle => dbHandle.compactRange(handle, null, null, options))
-        finally options.close()
-        compactCalls.incrementAndGet()
-      }
-      small
+      val before = liveSstCensus(dbHandle)
+      val outcome =
+        if (before.count <= minFiles) "below_count_threshold"
+        else if (before.count <= doublingFloor) "doubling_guard"
+        else if (before.bytes >= SmallSstAverageBytes * before.count) "below_size_threshold"
+        else {
+          val options = new CompactRangeOptions()
+            .setBottommostLevelCompaction(CompactRangeOptions.BottommostLevelCompaction.kForceOptimized)
+          try columnFamilyHandles.values.foreach(handle => dbHandle.compactRange(handle, null, null, options))
+          finally options.close()
+          compactCalls.incrementAndGet()
+          "compacted"
+        }
+      SmallTableCompaction(outcome, before)
     }
+
+  private def liveSstCensus(localDb: RocksDB): SstCensus = {
+    val files = localDb.getLiveFilesMetaData.asScala
+    SstCensus(files.size, files.iterator.map(_.size).sum)
+  }
+
+  private[rocksdb] def sstCensus: SstCensus =
+    if (conf.multiProcess) withNativeHandle("sst_file_count")(liveSstCensus(dbHandle))
+    else liveSstCensus(ensureLoaded())
 
   /** Drops the SST files that hold only keys of `[from, until)` ranges a delete already covers, and compacts what is
     * left of those ranges, so their bytes leave the store before its next capture: deletes alone never start the

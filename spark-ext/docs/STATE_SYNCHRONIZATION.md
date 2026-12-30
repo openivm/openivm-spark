@@ -353,6 +353,22 @@ multiple immutable files and cause a burst of writes on the next publication.
 The maintenance threshold counts files across families. Stores with larger
 average SSTs remain under RocksDB's automatic compaction policy.
 
+With the [bounded telemetry queue](BOUNDED_TELEMETRY_QUEUE.md) enabled, a
+scheduled maintenance sweep emits a `rocksdb_maintenance_sweep` JSONL record
+for each candidate, keyed by `clock_domain_id` and `sweep_id` and carrying a
+hashed `store_id`. An `empty_sweep` record has no store. A `closed` or
+`registration_race` candidate (no longer registered when the write lock was
+acquired) has no SST census and is not counted as inspected. A registered
+store with no SSTs instead reports `below_count_threshold`. If the configured
+file-count threshold passes but the post-compaction doubling floor does not,
+the outcome is `doubling_guard`; if both pass but the SSTs are not small
+enough, it is `below_size_threshold`. Successful `compacted` records carry
+both live SST counts and byte totals; `failed` records do not imply a
+successful maintenance pass. Store records include the configured count and
+average-size thresholds, the doubling floor when known, and `lock_wait_ns`
+when a write lock was acquired. The timer includes the state barrier and the
+store write mutex; contention delays maintenance rather than skipping it.
+
 **Retention.** Generation pruning removes old commits and their snapshot
 directories, then collects objects. At most once an hour, and at an
 application's first publication, it lists the destination's objects and marks
