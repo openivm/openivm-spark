@@ -71,15 +71,17 @@ private[commands] object HiddenMvTarget {
       }
       .getOrElse(Map.empty)
 
-  def requireAccess(spark: SparkSession, name: TableIdentifier): Unit =
+  def requireAccess(spark: SparkSession, name: TableIdentifier, retiring: Boolean = false): Unit =
     MvCatalog.lookupForRelation(spark, name).foreach { meta =>
       if (meta.properties.contains(OwnerKey))
         require(bound(spark, name, meta), "HIDDEN_MATERIALIZED_VIEW: operate on the owning materialized view")
       meta.properties.get(HiddenMvParent.PairKey).foreach { pair =>
-        require(
-          HiddenMvParent.active(name).exists(_.target.pair.token == pair),
-          "HIDDEN_MATERIALIZED_VIEW_PAIR: lifecycle operation requires the owning pair protocol"
-        )
+        if (retiring) HiddenMvRetirement.target(spark, meta)
+        else
+          require(
+            HiddenMvParent.active(name).exists(_.target.pair.token == pair),
+            "HIDDEN_MATERIALIZED_VIEW_PAIR: lifecycle operation requires the owning pair protocol"
+          )
       }
     }
 
@@ -272,6 +274,7 @@ private[commands] object HiddenMvTarget {
       ) == target.pair,
       "Hidden materialized view reservation changed"
     )
+    if (!HiddenMvRetirement.permitsRetired(effective)) HiddenMvRetirement.requireLive(spark, effective.pair)
     Seq(target.name, MvCommandHelper.dataTableId(target.name)).foreach { name =>
       require(
         !MvCatalog.relationExists(spark, MvCommandHelper.sqlIdent(name)),

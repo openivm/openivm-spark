@@ -387,6 +387,9 @@ private[spark] object RefreshMutex {
     Option(locks.get(StreamingDependencyCatalog.lifecycleLockKey(mvKey)))
       .exists(lock => lock.isWriteLockedByCurrentThread || lock.getReadHoldCount > 0)
 
+  private[commands] def writeHeldByCurrentThread(mvKey: String): Boolean =
+    Option(locks.get(StreamingDependencyCatalog.lifecycleLockKey(mvKey))).exists(_.isWriteLockedByCurrentThread)
+
   def withLocks[A](mvKeys: Seq[String])(body: => A): A =
     withLockRequests(mvKeys.map(_ -> Write))(body)
 
@@ -23498,7 +23501,9 @@ private[spark] object MaterializedViewLifecycle extends org.apache.spark.interna
       probedOwnership: Option[LiveOwnership] = None,
       onCatalogRemoved: () => Unit = () => ()
   ): Unit =
-    MvCatalog.withLifecycle(spark, name)(dropHeld(spark, name, meta, operationId, probedOwnership, onCatalogRemoved))
+    HiddenMvRetirement.drop(spark, name, meta, operationId) {
+      MvCatalog.withLifecycle(spark, name)(dropHeld(spark, name, meta, operationId, probedOwnership, onCatalogRemoved))
+    }
 
   private def dropHeld(
       spark: SparkSession,
@@ -23767,7 +23772,7 @@ case class DropMaterializedViewCommand(
   private def dropView(spark: SparkSession): Seq[Row] = {
     import MvCommandHelper._
 
-    HiddenMvTarget.requireAccess(spark, name)
+    HiddenMvTarget.requireAccess(spark, name, retiring = true)
     LakehouseRoots.bind(spark, name, "Materialized view")
     OpenIvmStateSync.checkWriter(spark)
     // A statement may name a view the way a managed lakehouse reports it; act on the name its row was published with.
