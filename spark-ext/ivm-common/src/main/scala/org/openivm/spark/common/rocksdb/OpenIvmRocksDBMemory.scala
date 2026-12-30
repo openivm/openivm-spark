@@ -14,14 +14,65 @@ import org.rocksdb.{
   WriteBufferManager
 }
 
+import java.io.IOException
+import java.lang.management.ManagementFactory
+import java.nio.charset.StandardCharsets
+import java.nio.file.{Files, Paths}
+
 private[rocksdb] object OpenIvmRocksDBMemory {
   val BudgetProperty = "openivm.rocksdb.memory.maxBytes"
 
-  val DefaultCapacityBytes: Long = 512L << 20
-  private val MaxWriteBufferBytes: Long = 32L << 20
+  private val MinimumCapacityBytes: Long        = 512L << 20
+  private val FallbackPhysicalMemoryBytes: Long = 2L << 30
+  private val MaxWriteBufferBytes: Long         = 32L << 20
+
+  private[rocksdb] def budgetFor(physicalMemoryBytes: Long, containerLimitBytes: Option[Long]): Long = {
+    require(physicalMemoryBytes > 0L, "physical memory must be positive")
+    val available = containerLimitBytes.filter(_ > 0L).fold(physicalMemoryBytes)(math.min(physicalMemoryBytes, _))
+    math.max(MinimumCapacityBytes, available / 4L)
+  }
+
+  private def physicalMemoryBytes: Long =
+    ManagementFactory.getOperatingSystemMXBean match {
+      case bean: com.sun.management.OperatingSystemMXBean if bean.getTotalMemorySize > 0L => bean.getTotalMemorySize
+      case _                                                                              => FallbackPhysicalMemoryBytes
+    }
+
+  private def parseContainerLimit(value: String): Option[Long] = {
+    val trimmed = value.trim
+    if (trimmed.isEmpty || trimmed == "max") None
+    else {
+      try {
+        val bytes = java.lang.Long.parseLong(trimmed)
+        if (bytes > 0L) Some(bytes) else None
+      } catch {
+        case _: NumberFormatException => None
+      }
+    }
+  }
+
+  private def readContainerLimit(path: java.nio.file.Path): Option[Long] =
+    try {
+      if (!Files.isRegularFile(path) || !Files.isReadable(path)) None
+      else parseContainerLimit(new String(Files.readAllBytes(path), StandardCharsets.US_ASCII))
+    } catch {
+      case _: IOException       => None
+      case _: SecurityException => None
+    }
+
+  private def containerMemoryLimitBytes: Option[Long] =
+    Seq(Paths.get("/sys/fs/cgroup/memory.max"), Paths.get("/sys/fs/cgroup/memory/memory.limit_in_bytes")).iterator
+      .flatMap(readContainerLimit)
+      .toSeq
+      .headOption
+
+  val DefaultCapacityBytes: Long            = budgetFor(physicalMemoryBytes, containerMemoryLimitBytes)
+  private[rocksdb] def writeBufferCapacityBytes(capacity: Long): Long = math.min(capacity / 4L, MaxWriteBufferBytes)
+  private[rocksdb] def cacheCapacityBytes(capacity: Long): Long       = capacity - writeBufferCapacityBytes(capacity)
 
   lazy val capacityBytes: Long = {
-    val bytes = JavaUtils.byteStringAsBytes(sys.props.getOrElse(BudgetProperty, "512m"))
+    val bytes =
+      sys.props.get(BudgetProperty).map(value => JavaUtils.byteStringAsBytes(value)).getOrElse(DefaultCapacityBytes)
     require(bytes >= (16L << 20), s"$BudgetProperty must be at least 16 MiB")
     bytes
   }
@@ -31,9 +82,9 @@ private[rocksdb] object OpenIvmRocksDBMemory {
   // These native owners live as long as the JVM. Read-only and recovery opens can precede any Spark session.
   private final class Shared(capacity: Long) {
     RocksDB.loadLibrary()
-    val cache = new LRUCache(capacity, -1, true)
+    val cache = new LRUCache(cacheCapacityBytes(capacity), -1, true)
     // Do not stall unrelated databases while cold stores still own memtables.
-    val writers            = new WriteBufferManager(math.min(capacity / 4L, MaxWriteBufferBytes), cache, false)
+    val writers            = new WriteBufferManager(writeBufferCapacityBytes(capacity), cache, false)
     lazy val retainedBloom = new BloomFilter(10.0)
     lazy val noFill        = new ReadOptions().setFillCache(false)
   }

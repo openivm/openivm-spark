@@ -312,12 +312,14 @@ segment IDs, source versions, parent links and digests independently of
 clock order.
 
 **Driver native memory (bounded by default).** Writable and read-only
-RocksDB stores share a strict 512 MiB block-cache budget per JVM by default,
-including index and filter blocks. A shared write-buffer manager limits
-aggregate memtables to the lesser of one quarter of the cache budget and
-32 MiB (32 MiB by default). Override the startup JVM option
-`-Dopenivm.rocksdb.memory.maxBytes=512m` (minimum `16m`) to change the cap; this
-is not a session-level Spark SQL setting. Shared native owners live for the
+RocksDB stores share a total cache and write-buffer budget per JVM, set to one
+quarter of the smaller of physical driver memory and the detected cgroup limit,
+with a 512 MiB floor. The shared write-buffer manager receives the lesser of
+one quarter of that budget and 32 MiB; the shared block cache receives the
+remainder, including index and filter blocks. Cgroup v2 and v1 memory limits are
+recognized. Override the startup JVM option
+`-Dopenivm.rocksdb.memory.maxBytes=512m` (minimum `16m`) to change the total cap;
+this is not a session-level Spark SQL setting. Shared native owners live for the
 JVM lifetime, so closing one store cannot invalidate another or a later reopen.
 
 In a local 854-store fixture, the 128 MiB budget cut after-read memtable
