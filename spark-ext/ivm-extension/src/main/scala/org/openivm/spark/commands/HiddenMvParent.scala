@@ -4,6 +4,7 @@ import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.{DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.delta.DeltaLog
+import org.openivm.spark.common.LakehouseRoots
 import org.openivm.spark.streaming.StreamingTableMetadata
 
 private[commands] object HiddenMvParent {
