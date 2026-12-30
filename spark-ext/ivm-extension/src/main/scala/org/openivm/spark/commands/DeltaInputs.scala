@@ -1667,14 +1667,17 @@ private[commands] object DeltaInputs extends Logging {
       val start    = entry.path("version").asLong(-1L)
       val name     = entry.path("name").asText()
       val recorded = entry.path("table_id").asText()
-      cut.sources.find(s => s.name == name && start >= 0L && start <= s.version).foreach { s =>
+      cut.sources.find(s => s.name == name && start >= 0L).foreach { s =>
         val log = cut.verifiedLog(spark, s)
-        // A table dropped and created again has the version the view last read under another table ID.
-        if (recorded != s.tableId)
-          scala.util.Try(log.getSnapshotAt(start).metadata.id).toOption.filter(_ != recorded).foreach { found =>
-            val recreated = new DeltaSourceChanges.RecreatedTable(s.dataPath, start, recorded, found)
+        // A replacement must follow the recorded version. A different ID at a shorter head cannot connect to it.
+        if (recorded != s.tableId) {
+          val at = math.min(start, s.version)
+          val id = if (at == s.version) Some(s.tableId) else Try(log.getSnapshotAt(at).metadata.id).toOption
+          id.filterNot(_ == recorded).foreach { found =>
+            val recreated = new DeltaSourceChanges.RecreatedTable(s.dataPath, at, recorded, found)
             throw view.fold(recreated)(recreated.named(_, name))
           }
+        }
         val read = rules.get(name).flatMap(_.read)
         val cdf  = !rules.get(name).exists(_.policy.mode == "log")
         if (start < s.version)
@@ -1982,7 +1985,12 @@ private[commands] object DeltaInputs extends Logging {
         from.tableId != to.tableId && (from.version >= to.version ||
           !DeltaSourceChanges.replacedFrom(from.tableId, from.version, StatementSnapshots.at(log, to.version)))
       )
-        throw new DeltaSourceChanges.RecreatedTable(to.dataPath, from.version, from.tableId, to.tableId)
+        throw new DeltaSourceChanges.RecreatedTable(
+          to.dataPath,
+          math.min(from.version, to.version),
+          from.tableId,
+          to.tableId
+        )
           .named(view, name)
       require(from.version <= to.version, s"Delta input $name moved backwards")
       if (from.version < to.version) {

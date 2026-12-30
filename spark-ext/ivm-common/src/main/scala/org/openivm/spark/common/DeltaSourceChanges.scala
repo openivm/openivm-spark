@@ -451,18 +451,15 @@ object DeltaSourceChanges {
       else {
         val available = frame.columns.toSet
         val mapped    = snapshot.metadata.columnMappingMode != NoMapping
-        def identity(field: StructField): Option[(Long, String)] =
-          if (DeltaColumnMapping.hasColumnId(field) && DeltaColumnMapping.hasPhysicalName(field))
-            Some(DeltaColumnMapping.getColumnId(field).toLong -> DeltaColumnMapping.getPhysicalName(field))
-          else None
         def unreadable(detail: String): Nothing =
           throw new ReadContractChange(log.dataPath.toString, last, Seq(s"change data of [$first,$last] $detail"))
         snapshot.schema.fields.toSeq.map { field =>
           val counterpart =
             if (!mapped) own.fields.find(_.name == field.name)
             else
-              identity(field).flatMap(id => own.fields.find(identity(_).contains(id))).orElse {
-                if (identity(field).isEmpty) unreadable(s"cannot map column `${field.name}` by column-mapping identity")
+              mappingIdentity(field).flatMap(id => own.fields.find(mappingIdentity(_).contains(id))).orElse {
+                if (mappingIdentity(field).isEmpty)
+                  unreadable(s"cannot map column `${field.name}` by column-mapping identity")
                 None
               }
           def isRead = readColumns.forall(_.contains(field.name))
@@ -778,6 +775,11 @@ object DeltaSourceChanges {
 
   private val MaxColumnId = "delta.columnmapping.maxcolumnid"
 
+  private def mappingIdentity(field: StructField): Option[(Long, String)] =
+    if (DeltaColumnMapping.hasColumnId(field) && DeltaColumnMapping.hasPhysicalName(field))
+      Some(DeltaColumnMapping.getColumnId(field).toLong -> DeltaColumnMapping.getPhysicalName(field))
+    else None
+
   // dbt's persist_docs: ALTER TABLE ... CHANGE COLUMN ... COMMENT changes nothing else.
   private def commentsOnly(base: Metadata, next: Metadata): Boolean =
     next.copy(schemaString = base.schemaString) == base &&
@@ -849,9 +851,16 @@ object DeltaSourceChanges {
       else {
         val old  = was.fields.map(f => f.name -> f).toMap
         val next = now.fields.map(f => f.name -> f).toMap
-        val parts = Vector(
-          "added"   -> now.fieldNames.toSeq.filterNot(old.contains),
-          "dropped" -> was.fieldNames.toSeq.filterNot(next.contains),
+        // A read projection still names the old field. Look up its new name in the unpruned schema.
+        val missing = was.fields.toVector.filterNot(f => next.contains(f.name))
+        val renamed = missing.flatMap { field =>
+          mappingIdentity(field).filter(_ => before.id == after.id).flatMap { id =>
+            after.schema.fields.find(mappingIdentity(_).contains(id)).map(f => field.name -> f.name)
+          }
+        }
+        val parts = renamed.map { case (from, to) => s"renamed `$from` -> `$to`" } ++ Vector(
+          "added"   -> now.fieldNames.toSeq.filterNot(name => old.contains(name) || renamed.exists(_._2 == name)),
+          "dropped" -> missing.map(_.name).filterNot(name => renamed.exists(_._1 == name)),
           "changed" -> now.fieldNames.toSeq.filter(name => old.get(name).exists(_ != next(name)))
         ).collect { case (kind, names) if names.nonEmpty => s"$kind ${quoted(names)}" }
         Vector("schema: " + (if (parts.isEmpty) "column order" else parts.mkString(", ")))

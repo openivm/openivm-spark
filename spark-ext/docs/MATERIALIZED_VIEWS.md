@@ -1806,9 +1806,10 @@ replacement that drops or retypes a column the view reads fails with
 `DeltaSourceChanges.IncompatibleReplacement`, which names the input, the
 version, the operation and each such column. A table dropped and created again
 fails with `DeltaSourceChanges.RecreatedTable`, which names the table ID the
-view last read: no commit connects the two tables. Both leave the view and its
-cursors as they were; DROP and CREATE the view to read the new table. State lag
-on the view's own table is described below.
+view last read: no commit connects the two tables. This also applies when a
+shortcut points to another table whose latest version is below the saved cursor.
+Both leave the view and its cursors as they were; DROP and CREATE the view to
+read the new table. State lag on the view's own table is described below.
 
 A whole-table replacement does not rebuild the view while the rows the view
 last read from that input are still readable. The refresh reads the
@@ -1863,7 +1864,12 @@ change all but the columns the
 view reads (see above). Column comments, and columns the view does not read,
 are not part of this contract. The error names the view, the input, the version and
 each change, and leaves the view and its cursors as they were. To read the new
-contract, run `DROP MATERIALIZED VIEW` and `CREATE` the view again.
+contract, run `DROP MATERIALIZED VIEW` and `CREATE` the view again. For a
+renamed input column, `DeltaSourceChanges.ReadContractChange` reports the first
+incompatible Delta version and both names by column-mapping identity, even after
+later appends. A reset approval cannot rewrite the stored query. Preserve any
+history retained only in the view before recreating it: a new subscription
+starts from the current source, not from the view's retained rows.
 
 A view reads the source columns its result depends on, as Spark's column
 pruning keeps them. A column that a `SELECT *` in a CTE or a subquery brings in
