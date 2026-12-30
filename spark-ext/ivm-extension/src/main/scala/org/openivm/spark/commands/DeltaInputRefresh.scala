@@ -1616,7 +1616,7 @@ private[commands] object DeltaInputRefresh {
         val unchanged = quiet && completed.meta.copy(
           properties =
             completed.meta.properties ++ meta.properties.get(ClockedCdf.Property).map(ClockedCdf.Property -> _)
-        ) == meta
+        ) == meta && RetainedDeltaRows.pending(spark, view).isEmpty
         if (unchanged) completed.copy(meta = meta, unchangedState = true) else completed
       case update: ClockedCdf.Update =>
         val ready = target.update()

@@ -713,6 +713,7 @@ object OpenIvmStateSync {
         counts: Map[String, Long] = Map.empty,
         error: Option[Throwable] = None
     ): Unit = {
+      if (!enabled && phaseObserver.get() == null) return
       val endedAt = System.nanoTime()
       if (phaseObserver.get() != null && started.startNanos != 0L)
         reportPhase(
