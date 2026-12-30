@@ -7296,12 +7296,12 @@ case class CreateMaterializedViewCommand(
             publishedMeta
           }
         }
-        // A fresh single-commit CTAS already evaluated this exact cut. Recovered, reused or lenient loads
-        // must not seed a proof for the first grouped refresh.
+        // A fresh CTAS evaluated this cut. Recovered, reused, declared-schema or lenient loads must not seed a proof.
         if (
-          cdfInitialView.nonEmpty && groupedInitial.isEmpty && published.lastVersion == 0L && !reusedDeltaPath && recovering.isEmpty &&
+          cdfInitialView.nonEmpty && groupedInitial.isEmpty && !reusedDeltaPath && recovering.isEmpty &&
           !spark.sessionState.conf.ignoreMissingFiles && !spark.sessionState.conf.ignoreCorruptFiles &&
-          clocked.exists(_.proveGroups)
+          clocked.exists(_.proveGroups) && requiredColumns.isEmpty &&
+          createReceipt.exists(_.ctasRowsIntact(spark, dataLocation, published.lastVersion))
         ) {
           for (captured <- cdfCreateSnapshots; clock <- published.properties.get(ClockedCdf.Property)) {
             new ExactTextCdf.ClockedWindow(
