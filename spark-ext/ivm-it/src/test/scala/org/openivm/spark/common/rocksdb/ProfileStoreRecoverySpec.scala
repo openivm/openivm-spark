@@ -95,4 +95,25 @@ class ProfileStoreRecoverySpec extends ProfileStoreRecoveryBase("profile-recover
 
 class EvidenceOnlyStoreRecoverySpec extends ProfileStoreRecoveryBase("evidence-only-recovery", false, "ev681") {
   recoveryCase("MANIFEST-", 0)
+
+  it("uses the issuing session's SET for the next refresh without disabling query-log evidence") {
+    val other  = spark.newSession()
+    val key    = FeatureGate.ProfileRefreshKey
+    val before = spark.conf.getOption(key)
+    sql("CREATE TABLE ev682_src (k INT) USING DELTA")
+    sql("INSERT INTO ev682_src VALUES (1)")
+    sql("CREATE MATERIALIZED VIEW ev682_mv AS SELECT k FROM ev682_src")
+    def steps(): Set[String] = {
+      val prior = RefreshProfileCatalog.scanAll(spark).iterator.map(_.refreshId).toSet
+      refreshMv("ev682_mv")
+      RefreshProfileCatalog.scanAll(spark).filterNot(r => prior(r.refreshId)).map(_.stepName).toSet
+    }
+    try {
+      sql(s"SET $key=true").collect()
+      steps() should contain("command_span")
+      FeatureGate.profileRefreshEnabled(other) shouldBe false
+      sql(s"SET $key=false").collect()
+      steps() shouldBe Set(RefreshProfileCatalog.EvidenceStep)
+    } finally before.fold(spark.conf.unset(key))(spark.conf.set(key, _))
+  }
 }

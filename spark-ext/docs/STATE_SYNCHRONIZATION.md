@@ -660,6 +660,7 @@ finds a missing object and the full repair fails, that evidence stays pending
 for the next command or the application-end drain. Evidence written after
 capture also stays pending, even when the publication succeeds.
 
+Set `spark.openivm.profile.refresh` in the issuing session to override its startup default for subsequent commands.
 With `spark.openivm.profile.refresh=true`, `SHOW OPENIVM REFRESH PROFILE` records
 monotonic intervals for adoption (`unpublished_refresh_adoption`), state-lag
 validation (`state_lag_check`), mutation admission (`state_barrier_wait`), and
