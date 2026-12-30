@@ -18,6 +18,7 @@ private[rocksdb] object OpenIvmRocksDBMemory {
   val BudgetProperty = "openivm.rocksdb.memory.maxBytes"
 
   val DefaultCapacityBytes: Long = 512L << 20
+  private val MaxWriteBufferBytes: Long = 32L << 20
 
   lazy val capacityBytes: Long = {
     val bytes = JavaUtils.byteStringAsBytes(sys.props.getOrElse(BudgetProperty, "512m"))
@@ -32,7 +33,7 @@ private[rocksdb] object OpenIvmRocksDBMemory {
     RocksDB.loadLibrary()
     val cache = new LRUCache(capacity, -1, true)
     // Do not stall unrelated databases while cold stores still own memtables.
-    val writers            = new WriteBufferManager(capacity / 4L, cache, false)
+    val writers            = new WriteBufferManager(math.min(capacity / 4L, MaxWriteBufferBytes), cache, false)
     lazy val retainedBloom = new BloomFilter(10.0)
     lazy val noFill        = new ReadOptions().setFillCache(false)
   }
