@@ -59,6 +59,11 @@ class ForwardedClockSpec extends IvmParitySpecBase("forward-clock") with CdfMode
       // The parent clock and this view's own timestamp both moved.
       m.properties.contains(ForwardedClock.Property) shouldBe false
       (hits - before) shouldBe (if (expectForward) 1 else 0)
+      if (expectForward) {
+        val steps = RefreshProfileCatalog.scanAll(spark).filter(_.viewName.endsWith(id))
+        val forwarded = steps.filter(_.stepName == "clock_column_forward").map(_.refreshId).toSet
+        steps.exists(s => forwarded(s.refreshId) && s.stepName == "change_images_netted") shouldBe false
+      }
     }
     def advance(): Unit = {
       val start  = mvDataVersion("clk_daily")

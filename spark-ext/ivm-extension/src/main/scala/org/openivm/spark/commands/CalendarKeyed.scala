@@ -605,7 +605,17 @@ private[commands] object CalendarKeyed extends PredicateHelper {
         case relation: LocalRelation => relation.data.isEmpty
         case _                       => false
       }
-      val signed  = input.batches.map(b => b.baseTable -> input.read(b))
+      // A certificate covers only the source clocks. A day boundary or
+      // any data change must still take the partition repair path below.
+      val forwarded =
+        if (
+          !input.pinned.hasLogicalInputs && flag.nonEmpty && previous == today && projected.nonEmpty && input.batches.nonEmpty
+        )
+          ForwardedClock.onPinned(input, frozen)
+        else None
+      // Checking the marker above verifies each changed source's exact one-commit range.
+      // Reading and cancelling images for that same range would shuffle the whole clock update.
+      val signed = if (forwarded.isDefined) Nil else input.batches.map(b => b.baseTable -> input.read(b))
       val changed = signed.filterNot { case (_, rows) => emptyRelation(rows) }
       val cdf = (if (changed.isEmpty) signed else changed).map { case (name, rows) =>
         name -> rows.drop("_change_type")
@@ -652,15 +662,7 @@ private[commands] object CalendarKeyed extends PredicateHelper {
               )
             )
           }
-      // A certificate covers only the source clocks. A day boundary or
-      // any data change must still take the partition repair path below.
-      val forwarded =
-        if (
-          !input.pinned.hasLogicalInputs && flag.nonEmpty && previous == today && projected.nonEmpty && input.batches.nonEmpty
-        )
-          ForwardedClock.onPinned(input, frozen)
-        else None
-      if (feeds.isEmpty && ordinal.nonEmpty) return ordinal.flatMap(_.tick(input))
+      if (forwarded.isEmpty && feeds.isEmpty && ordinal.nonEmpty) return ordinal.flatMap(_.tick(input))
       if (feeds.isEmpty || forwarded.nonEmpty) return projected.map { case (column, micros) =>
         Update(
           if (forwarded.isDefined) "clock_column_forward" else "clock_column_advance",

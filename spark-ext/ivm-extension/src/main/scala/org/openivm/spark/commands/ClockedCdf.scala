@@ -494,11 +494,14 @@ private[commands] object ClockedCdf {
       if (keptRows.nonEmpty) profile.appendStep("clocked_rows_kept", s"inputs=${keptRows.size}", 0L)
       // An update of only columns the plan does not read leaves images that cancel, yet each would name a key to
       // repair (#544). Only a range that can take a row out holds such images.
-      val cancelling =
-        if (CdfNetChangeGrouping.valueDetermined(plan.frozen))
-          verified.collect { case (batch, false, true) => batch.baseTable }.toSet
-        else Set.empty[String]
-      if (cancelling.nonEmpty) profile.appendStep("change_images_netted", s"inputs=${cancelling.size}", 0L)
+      lazy val cancelling = {
+        val sources =
+          if (CdfNetChangeGrouping.valueDetermined(plan.frozen))
+            verified.collect { case (batch, false, true) => batch.baseTable }.toSet
+          else Set.empty[String]
+        if (sources.nonEmpty) profile.appendStep("change_images_netted", s"inputs=${sources.size}", 0L)
+        sources
+      }
       // Rebind only the before-image files. The signed feed and the published
       // watermark still describe the entire interval collected by the caller.
       val agedNames = aged.keysIterator.map(_.baseTable).toSet
