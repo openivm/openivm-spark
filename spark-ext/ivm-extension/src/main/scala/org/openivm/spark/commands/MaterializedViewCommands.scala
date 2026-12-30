@@ -5079,17 +5079,7 @@ case class CreateMaterializedViewCommand(
       }
 
     try {
-      // Record the user-supplied CREATE-MV body up front. Not executed by us
-      // (stmt_order = -1, duration = -1) but invaluable for the benchmarker
-      // because it's the verbatim user query.
-      sqlLog.record(
-        category = "original_query",
-        stmtOrder = -1,
-        attemptIdx = 0,
-        stmtKind = "select",
-        sql = originalQueryText,
-        durationMs = -1L
-      )
+      sqlLog.recordOriginal(originalQueryText)
       // Refuse inside the recorded lifecycle so the failed CREATE still exports its original query.
       requireDistinctFeedsBeforeCatalog(spark)
       val createLockKeys = (mvLockKeys(spark, name, MvCatalog.lookup(spark, name)) :+ metaName(name)).distinct
@@ -10141,6 +10131,7 @@ case class RefreshMaterializedViewCommand(
         )
         val query = evidenceQuery.getOrElse(DeltaInputRefresh.analyzed(spark, meta))
         evidenceQuery = Some(query)
+        sqlLog.recordOriginal(meta.querySql)
         val completed =
           try
             DeltaInputRefresh.run(
@@ -12215,19 +12206,7 @@ case class RefreshMaterializedViewCommand(
         }
       }
 
-      // Once we know we'll be doing real work, record the user-supplied CREATE-MV
-      // body as the leading row of this refresh's query log. Not executed by us
-      // (stmt_order = -1, duration_ms = -1) but invaluable for the benchmarker
-      // because it pins "what the user asked for" alongside "what we actually ran"
-      // in a single refresh-id folder.
-      sqlLog.record(
-        category = "original_query",
-        stmtOrder = -1,
-        attemptIdx = 0,
-        stmtKind = "select",
-        sql = meta.querySql,
-        durationMs = -1L
-      )
+      sqlLog.recordOriginal(meta.querySql)
 
       logInfo(
         s"[openivm-mv] refresh view='${sqlIdent(name)}' refresh_type='${meta.refreshTypeName}' " +
