@@ -5,14 +5,22 @@ import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.delta.{DeltaLog, Snapshot}
-import org.openivm.spark.common.{LakehouseRoots, MvCatalog, MvMetadata, RefreshPolicy, RewriteLineage}
+import org.openivm.spark.common.{
+  LakehouseRoots,
+  MvCatalog,
+  MvMetadata,
+  RefreshPolicy,
+  RewriteLineage,
+  StatementSnapshots
+}
 import org.openivm.spark.streaming.StreamingTableMetadata
 
 private[commands] object HiddenMvAdmission {
   private val Prefix = "auto-hidden-core-v1:"
 
   def automatic(meta: MvMetadata): Boolean =
-    meta.properties.get(HiddenMvParent.BindingKey).exists(_.startsWith(Prefix))
+    meta.properties.contains(HiddenMvParent.PairKey) &&
+      meta.properties.get(HiddenMvParent.BindingKey).exists(_.startsWith(Prefix))
 
   private def binding(sql: String): String = Prefix + RewriteLineage.sha256Utf8(sql)
 
@@ -57,7 +65,8 @@ private[commands] object HiddenMvAdmission {
       sql: String,
       analyzed: LogicalPlan,
       parentScope: Option[DeltaInputPlan.Scope],
-      approval: Option[String]
+      approval: Option[String],
+      eligible: => Boolean
   )(publish: => A): Option[A] = {
     val parentPath = MvCommandHelper.mvLocation(spark, name)
     val root       = ReservedCreate.managedStagingRoot(spark, name.database, parentPath)
@@ -70,7 +79,11 @@ private[commands] object HiddenMvAdmission {
     )
     val childPath = new Path(LakehouseRoots.workRoot(spark), s"_ivm/hidden-cores/$suffix").toString
     val key       = operation(-1L)
-    val prior     = ReservedCreate.discoverPair(spark, binding(sql), parentPath, childPath, root)
+    val discovery = root.fold(ReservedCreate.loadUnmanagedDiscovery(spark, parentPath))(staging =>
+      ReservedCreate.loadManagedDiscovery(spark, parentPath, staging)
+    )
+    if (discovery.exists(!_.binding.startsWith(Prefix)) || (discovery.isEmpty && !eligible)) return None
+    val prior = ReservedCreate.discoverPair(spark, binding(sql), parentPath, childPath, root)
     val saved = prior.map(pair =>
       ReservedCreate.recoverInput(spark, pair, key).getOrElse {
         throw new IllegalStateException("Hidden CREATE reservation has no input cut")
@@ -110,6 +123,13 @@ private[commands] object HiddenMvAdmission {
   )(publish: => A): A = {
     val target = HiddenMvRetirement.target(spark, meta)
     require(target.pair.binding == binding(meta.querySql), "Automatic hidden pair changed its definition")
+    HiddenMvRetirement.requireLive(spark, target.pair)
+    require(HiddenMvNames.read(spark, target.pair).contains(target), "Hidden pair changed its recorded names")
+    require(
+      parentHead.metadata.id == target.pair.parent.tableId &&
+        parentHead.metadata.configuration.get(ReservedCreate.PairKey).contains(target.pair.token),
+      "Hidden parent changed its recorded generation"
+    )
     val key   = operation(meta.lastVersion)
     val saved = ReservedCreate.recoverInput(spark, target.pair, key)
     lazy val cut = saved.fold(capture(spark, StatementSnapshots.analyzed(spark, meta.querySql))) { v =>
@@ -128,6 +148,12 @@ private[commands] object HiddenMvAdmission {
       val parentLog = DeltaLog.forTable(spark, new Path(target.pair.parent.path))
       val childLog  = DeltaLog.forTable(spark, new Path(target.pair.child.path))
       val childHead = childLog.update()
+      require(
+        childHead.metadata.id == target.pair.child.tableId &&
+          childHead.metadata.configuration.get(ReservedCreate.PairKey).contains(target.pair.token) &&
+          target.properties.forall { case (key, value) => child.properties.get(key).contains(value) },
+        "Hidden core changed its recorded generation"
+      )
       require(
         DeltaInputRefresh.provesMaintenance(parentLog, meta.lastVersion, parentHead) &&
           DeltaInputRefresh.provesMaintenance(childLog, child.lastVersion, childHead),

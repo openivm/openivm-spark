@@ -5632,24 +5632,25 @@ case class CreateMaterializedViewCommand(
       publicOutputs.isEmpty && logInputs.isEmpty && qualNames.nonEmpty &&
       propagation.mode == ChangeFeedMode.Cdf && FeatureGate.clockWindowEnabled(spark) &&
       (refreshPolicy == RefreshPolicy.IncrementalStrict || refreshPolicy == RefreshPolicy.Incremental) &&
-      ClockWindow.clocked(analyzed) &&
-      !MvCatalog.relationExists(spark, sqlIdent(name)) &&
-      (catalogPreservesColumnCase(spark, name) || analyzed.output
-        .forall(a => a.name == a.name.toLowerCase(java.util.Locale.ROOT))) &&
-      clockedCdf.forall(_.plan.isInstanceOf[ClockWindow.Recompute]) &&
-      ClockWindow
-        .admit(
-          spark,
-          analyzed,
-          qualNames,
-          refuseOversized = false,
-          properties = properties,
-          maintain = FeatureGate.clockWindowMaintainedReadsEnabled(spark)
-        )
-        .exists(a => a.lookups.nonEmpty && a.bounds.isEmpty && a.probes.isEmpty && a.maintained.isEmpty)
+      ClockWindow.clocked(analyzed)
     ) {
+      def eligible: Boolean =
+        !MvCatalog.relationExists(spark, sqlIdent(name)) &&
+          (catalogPreservesColumnCase(spark, name) || analyzed.output
+            .forall(a => a.name == a.name.toLowerCase(java.util.Locale.ROOT))) &&
+          clockedCdf.forall(_.plan.isInstanceOf[ClockWindow.Recompute]) &&
+          ClockWindow
+            .admit(
+              spark,
+              analyzed,
+              qualNames,
+              refuseOversized = false,
+              properties = properties,
+              maintain = FeatureGate.clockWindowMaintainedReadsEnabled(spark)
+            )
+            .exists(a => a.lookups.nonEmpty && a.bounds.isEmpty && a.probes.isEmpty && a.maintained.isEmpty)
       HiddenMvAdmission
-        .create(spark, name, originalQueryText, analyzed, plainScope, approval) {
+        .create(spark, name, originalQueryText, analyzed, plainScope, approval, eligible) {
           runCreate(
             spark,
             retry,
@@ -9224,6 +9225,95 @@ case class RefreshMaterializedViewCommand(
     recovered
   }
 
+  private def guardedRefreshTarget(
+      spark: SparkSession,
+      loadedMeta: MvMetadata,
+      recordTargetId: String => Unit,
+      profile: Option[RefreshProfile] = None
+  ): Option[DeltaLog] = {
+    import MvCommandHelper._
+    def measured[A](step: String, detail: String)(body: => A): A =
+      profile.fold(body)(_.timeObservedStep(step, detail)(body))
+    expectedQueryHash.flatMap { hash =>
+      measured("ensure_refresh_validation", "") {
+        val ownership =
+          MaterializedViewLifecycle.liveOwnership(
+            spark,
+            name,
+            loadedMeta,
+            reuseResolution = FeatureGate.guardResolutionReuseEnabled(spark)
+          )
+        if (!ownership.owned) {
+          if (!ownership.dataPresent) MaterializedViewLifecycle.requireStorage(spark, name, loadedMeta)
+          MaterializedViewLifecycle.requireNotReplaced(spark, name, loadedMeta)
+          throw new IllegalStateException(
+            s"Materialized view ${sqlIdent(name)} is not the registered live target: ${ownership.reason}"
+          )
+        }
+        val key = MaterializedViewLifecycle.QueryHashKey
+        val path =
+          if (ownership.resolvedDelta.isDefined) "direct_delta"
+          else if (ownership.resolvedViewHash.isDefined) "public_view"
+          else "catalog"
+        val liveHash = measured("guard_query_hash", s"resolution=$path") {
+          MaterializedViewLifecycle.liveQueryHash(spark, name, ownership)
+        }
+        if (!loadedMeta.properties.get(key).contains(hash) || !liveHash.contains(hash))
+          throw new IllegalStateException(s"Materialized view ${sqlIdent(name)} query hash mismatch")
+        val tableId = ownership.dataTableId.getOrElse {
+          throw new IllegalStateException(s"Materialized view ${sqlIdent(name)} has no physical Delta table ID")
+        }
+        if (!loadedMeta.properties.get(MvMetadata.TargetDeltaTableIdKey).contains(tableId))
+          throw new IllegalStateException(
+            s"Materialized view ${sqlIdent(name)} has no matching persisted physical Delta table ID; " +
+              "guarded refresh cannot verify this target"
+          )
+        expectedTableId.foreach { expected =>
+          if (expected != tableId)
+            throw new IllegalStateException(s"Materialized view ${sqlIdent(name)} expected table ID mismatch")
+        }
+        recordTargetId(tableId)
+        ownership.resolvedDelta.map(_.deltaLog).orElse(ownership.resolvedProjection)
+      }
+    }
+  }
+
+  private def registeredRefreshTarget(spark: SparkSession, loadedMeta: MvMetadata): Snapshot = {
+    // Interrupted apply and unacknowledged refresh recovery can both write to the registered path.
+    val snapshot =
+      try {
+        val snapshot = DeltaLog.forTable(spark, new Path(loadedMeta.location)).update()
+        MaterializedViewLifecycle.requireRegisteredGeneration(spark, name, loadedMeta, snapshot)
+        snapshot
+      } catch { case failure: IllegalStateException => throw RestoredGeneration.releasable(spark, name, failure) }
+    CreateLoadCompaction.beforeRefresh(spark, snapshot)
+    snapshot
+    // With requireScope, a view without relation-local inputs needs its Delta inputs approved too (#429), for the
+    // target this refresh claimed them under (#475).
+  }
+
+  private def validatePlainRefreshScope(
+      spark: SparkSession,
+      loadedMeta: MvMetadata,
+      approval: Option[String]
+  ): Option[DeltaInputPlan.Scope] = {
+    val subscription = loadedMeta.properties.contains(DeltaSourcePolicy.Property)
+    val plainScope =
+      if (subscription || !DeltaInputPlan.required(spark)) None
+      else
+        DeltaInputPlan.plain(
+          spark,
+          loadedMeta.name,
+          loadedMeta.querySql,
+          spark.sql(loadedMeta.querySql).queryExecution.analyzed,
+          policyChange.getOrElse(loadedMeta.refreshPolicy),
+          Some(loadedMeta.properties),
+          Some(name)
+        )
+    if (!subscription) DeltaInputPlan.validate(spark, approval, plainScope)
+    plainScope
+  }
+
   private def runUnderLock(
       spark: SparkSession,
       lockedMeta: Option[MvMetadata],
@@ -9239,6 +9329,35 @@ case class RefreshMaterializedViewCommand(
   ): Seq[Row] = {
     import MvCommandHelper._
     import org.openivm.spark.compiler.LptsSparkDialect
+
+    lockedMeta.filter(meta => HiddenMvAdmission.automatic(meta) && HiddenMvParent.active(name).isEmpty).foreach {
+      meta =>
+        guardedRefreshTarget(spark, meta, recordTargetId)
+        val target     = registeredRefreshTarget(spark, meta)
+        val plainScope = validatePlainRefreshScope(spark, meta, approval)
+        require(
+          ordinaryPairRefresh && !meta.properties.contains(DeltaSourcePolicy.Property) &&
+            ChangePropagationFactory.forSession(spark).mode == ChangeFeedMode.Cdf &&
+            (meta.refreshPolicy == RefreshPolicy.IncrementalStrict || meta.refreshPolicy == RefreshPolicy.Incremental),
+          "Automatic hidden pair requires ordinary CDF refresh under its incremental policy"
+        )
+        return HiddenMvAdmission.refresh(spark, meta, target, plainScope, approval) {
+          HiddenMvParent.active(name).foreach(_.restoreRegistration(spark, meta))
+          runUnderLock(
+            spark,
+            Some(meta),
+            lockAcqMs,
+            recordTargetId,
+            recordOutcome,
+            recordFingerprint,
+            compilerSession,
+            lockedUpstreams,
+            upstreamCuts,
+            approval,
+            targetWrites
+          )
+        }
+    }
 
     // Refresh-scoped AQE broadcast cap.
     //
@@ -9515,95 +9634,9 @@ case class RefreshMaterializedViewCommand(
         interceptCut,
         commitToken
       )
-      val guardedTarget = expectedQueryHash.flatMap { hash =>
-        profile.timeObservedStep("ensure_refresh_validation") {
-          val ownership =
-            MaterializedViewLifecycle.liveOwnership(
-              spark,
-              name,
-              loadedMeta,
-              reuseResolution = FeatureGate.guardResolutionReuseEnabled(spark)
-            )
-          if (!ownership.owned) {
-            if (!ownership.dataPresent) MaterializedViewLifecycle.requireStorage(spark, name, loadedMeta)
-            MaterializedViewLifecycle.requireNotReplaced(spark, name, loadedMeta)
-            throw new IllegalStateException(
-              s"Materialized view ${sqlIdent(name)} is not the registered live target: ${ownership.reason}"
-            )
-          }
-          val key = MaterializedViewLifecycle.QueryHashKey
-          val path =
-            if (ownership.resolvedDelta.isDefined) "direct_delta"
-            else if (ownership.resolvedViewHash.isDefined) "public_view"
-            else "catalog"
-          val liveHash = profile.timeObservedStep("guard_query_hash", s"resolution=$path") {
-            MaterializedViewLifecycle.liveQueryHash(spark, name, ownership)
-          }
-          if (!loadedMeta.properties.get(key).contains(hash) || !liveHash.contains(hash))
-            throw new IllegalStateException(s"Materialized view ${sqlIdent(name)} query hash mismatch")
-          val tableId = ownership.dataTableId.getOrElse {
-            throw new IllegalStateException(s"Materialized view ${sqlIdent(name)} has no physical Delta table ID")
-          }
-          if (!loadedMeta.properties.get(MvMetadata.TargetDeltaTableIdKey).contains(tableId))
-            throw new IllegalStateException(
-              s"Materialized view ${sqlIdent(name)} has no matching persisted physical Delta table ID; " +
-                "guarded refresh cannot verify this target"
-            )
-          expectedTableId.foreach { expected =>
-            if (expected != tableId)
-              throw new IllegalStateException(s"Materialized view ${sqlIdent(name)} expected table ID mismatch")
-          }
-          recordTargetId(tableId)
-          ownership.resolvedDelta.map(_.deltaLog).orElse(ownership.resolvedProjection)
-        }
-      }
-      // Interrupted apply and unacknowledged refresh recovery can both write to the registered path.
-      val registeredTarget =
-        try {
-          val snapshot = DeltaLog.forTable(spark, new Path(loadedMeta.location)).update()
-          MaterializedViewLifecycle.requireRegisteredGeneration(spark, name, loadedMeta, snapshot)
-          snapshot
-        } catch { case failure: IllegalStateException => throw RestoredGeneration.releasable(spark, name, failure) }
-      CreateLoadCompaction.beforeRefresh(spark, registeredTarget)
-      // With requireScope, a view without relation-local inputs needs its Delta inputs approved too (#429), for the
-      // target this refresh claimed them under (#475).
-      val subscription = loadedMeta.properties.contains(DeltaSourcePolicy.Property)
-      val plainScope =
-        if (subscription || !DeltaInputPlan.required(spark)) None
-        else
-          DeltaInputPlan.plain(
-            spark,
-            loadedMeta.name,
-            loadedMeta.querySql,
-            spark.sql(loadedMeta.querySql).queryExecution.analyzed,
-            policyChange.getOrElse(loadedMeta.refreshPolicy),
-            Some(loadedMeta.properties),
-            Some(name)
-          )
-      if (!subscription) DeltaInputPlan.validate(spark, approval, plainScope)
-      if (HiddenMvAdmission.automatic(loadedMeta) && HiddenMvParent.active(name).isEmpty) {
-        require(
-          ordinaryPairRefresh && !subscription && recoverableCdf &&
-            (loadedMeta.refreshPolicy == RefreshPolicy.IncrementalStrict || loadedMeta.refreshPolicy == RefreshPolicy.Incremental),
-          "Automatic hidden pair requires ordinary CDF refresh under its incremental policy"
-        )
-        return HiddenMvAdmission.refresh(spark, loadedMeta, registeredTarget, plainScope, approval) {
-          HiddenMvParent.active(name).foreach(_.restoreRegistration(spark, loadedMeta))
-          runUnderLock(
-            spark,
-            Some(loadedMeta),
-            lockAcqMs,
-            recordTargetId,
-            recordOutcome,
-            recordFingerprint,
-            compilerSession,
-            lockedUpstreams,
-            upstreamCuts,
-            approval,
-            targetWrites
-          )
-        }
-      }
+      val guardedTarget = guardedRefreshTarget(spark, loadedMeta, recordTargetId, Some(profile))
+      registeredRefreshTarget(spark, loadedMeta)
+      validatePlainRefreshScope(spark, loadedMeta, approval)
       // A column the view reads changed type while every column it read is still there. AUTO and INCREMENTAL rebuild
       // the view once from its sources' current columns, as REFRESH ... FULL does (#476), with reason
       // source_schema_changed, rather than refuse it below. INCREMENTAL STRICT refuses it and names REFRESH ... FULL,
