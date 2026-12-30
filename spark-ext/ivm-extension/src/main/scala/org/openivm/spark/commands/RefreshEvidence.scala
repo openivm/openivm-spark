@@ -550,6 +550,7 @@ object RefreshEvidence extends Logging {
         val value = node.putObject("evaluation_clock")
         value.put("micros", micros)
         value.put("instant", DateTimeUtils.microsToInstant(micros).toString)
+        EvaluationClock.pinned.foreach(at => value.put("pinned", DateTimeUtils.instantToMicros(at) == micros))
       case None => node.putNull("evaluation_clock")
     }
     node.put("clock_binding", binding)
@@ -582,6 +583,11 @@ object RefreshEvidence extends Logging {
       val reads = node.putArray("maintained_reads")
       maintained.foreach(detail => reads.add(json.readTree(detail)))
     }
+    // Whether the view took its new rows from its stored rows and its inputs' appends, or why not.
+    profile
+      .details(AppendState.Step)
+      .lastOption
+      .foreach(detail => node.set[JsonNode]("append_state", json.readTree(detail)))
     profile.recordNow(StepName, json.writeValueAsString(node))
   }
 

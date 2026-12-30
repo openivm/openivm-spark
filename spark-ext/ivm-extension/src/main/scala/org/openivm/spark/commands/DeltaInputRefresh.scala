@@ -738,8 +738,8 @@ private[commands] object DeltaInputRefresh {
         s"version ${meta.lastVersion}, which that state records, through version $head, and that state cannot " +
         s"publish them: $why. A rebuild from its inputs' current snapshots alone would lose the rows that the change " +
         s"commits its inputs skipped removed${rebuild.fold("")(reason => s", and AUTO refuses it because $reason")}. " +
-        s"Nothing was modified. Run ${OpenIvmInputRebaselineRequiredException.remedy(view)}, which keeps the view's " +
-        s"rows and resumes each input from its current snapshot. ${OpenIvmInputRebaselineRequiredException.Restating}"
+        s"Nothing was modified. Restore the missing Delta history and retry, or explicitly " +
+        s"${OpenIvmInputRebaselineRequiredException.remedy(view)}. ${OpenIvmInputRebaselineRequiredException.Restating}"
     )
 
   /** Whether log cleanup removed the first commit that publishing the write `pending` stages must read: the one after
@@ -880,8 +880,7 @@ private[commands] object DeltaInputRefresh {
       recordFingerprint: (TableIdentifier, String, String, Map[String, String]) => Unit,
       staging: AgedCdf,
       schemaDrift: SourceFingerprint.Verdict => Throwable,
-      resume: Boolean = false,
-      lossy: Boolean = false
+      resume: Boolean = false
   ): Result =
     try
       refresh(
@@ -895,8 +894,7 @@ private[commands] object DeltaInputRefresh {
         recordFingerprint,
         staging,
         schemaDrift,
-        resume,
-        lossy
+        resume
       )
     catch {
       case change: DeltaSourceChanges.ReadContractChange if change.subscription.isEmpty =>
@@ -981,8 +979,7 @@ private[commands] object DeltaInputRefresh {
       recordFingerprint: (TableIdentifier, String, String, Map[String, String]) => Unit,
       staging: AgedCdf,
       schemaDrift: SourceFingerprint.Verdict => Throwable,
-      resume: Boolean,
-      lossy: Boolean
+      resume: Boolean
   ): Result = {
     val view                     = metaName(meta.name)
     val (sources, schemas, _, _) = MvCommandHelper.collectSourceSchemas(query)
@@ -1142,7 +1139,8 @@ private[commands] object DeltaInputRefresh {
       } else None
     // A subscription's committed logical rows include retained deletes. Replaying the
     // physical source versions instead would report those accepted rows as corruption.
-    val proveGroups = program.proveGroups && !exactText && program.proofQuery.isEmpty
+    // Current source snapshots do not represent rows a skip-listed subscription accepted.
+    val proveGroups = program.proveGroups && !exactText && program.proofQuery.isEmpty && !skipping
     if (
       proveGroups && !replaced && !recovering && !unprovenTarget && !priorWindow.known &&
       (pinned.versions != positions || EvaluationClock.dependsOn(query))
@@ -1185,9 +1183,10 @@ private[commands] object DeltaInputRefresh {
     var superseded = Option.empty[String]
     // RESUME INPUTS replaces every row of the view from its inputs' current snapshots, so it needs no proof of the history
     // before it, and supersedes a staged write, including one its write's evidence recorded.
+    val inputResumeReason = if (resume && skipping) DeltaInputs.resumeReason(spark, meta) else None
     val unproven = if (resume) {
       superseded = staged.map(_._1)
-      true
+      if (skipping) staged.nonEmpty || unprovenRows || inputResumeReason.nonEmpty else true
     } else
       staged match {
         // Nothing proves the rows a staged write started from once log cleanup removed that history (#327). A rebuild
@@ -1283,6 +1282,7 @@ private[commands] object DeltaInputRefresh {
     val rebuild =
       if (!unproven) None
       else {
+        DeltaInputs.requireHistory(view, meta.properties(Property))
         lazy val detail = changedRows
           .map(_.getMessage)
           .orElse(unreadableCut)
@@ -1290,8 +1290,13 @@ private[commands] object DeltaInputRefresh {
             s"${unprovenCommit(target, meta.lastVersion, snapshot)} is not proven to keep the rows of " +
               s"version ${meta.lastVersion}"
           )
-        if (meta.refreshPolicy != RefreshPolicy.Auto && !resume) {
-          val refusal =
+        lazy val rebuildRefusal = {
+          val changedSources = pinned.sources.iterator.collect {
+            case source if positions.get(source.name).exists(_ < source.version) => source.name
+          }.toSet
+          if (DeltaInputs.hasGroupedSkipChangeInput(meta, query, changedSources))
+            Some("a grouped view over skipChangeCommits=true inputs cannot be rebuilt from current snapshots")
+          else
             DeltaInputs.rebuildRefusal(
               spark,
               meta,
@@ -1304,6 +1309,9 @@ private[commands] object DeltaInputRefresh {
               legacyExact,
               superseded
             )
+        }
+        if (meta.refreshPolicy != RefreshPolicy.Auto && !resume) {
+          val refusal = rebuildRefusal
           // The re-baseline keeps the rows its skipping inputs accepted and the view's policy, whether or not AUTO could
           // rebuild it.
           if (ownStopped) throw stoppedRefresh(view, meta, base, s"$StateLag ($detail)", refusal)
@@ -1323,6 +1331,14 @@ private[commands] object DeltaInputRefresh {
               "No source cursor or target rows were advanced."
           )
         }
+        if (meta.refreshPolicy == RefreshPolicy.Auto && !resume && skipping)
+          rebuildRefusal.foreach(reason =>
+            throw new UnprovenTarget(
+              StateLag,
+              s"AUTO cannot rebuild $view after $StateLag ($detail) because $reason. " +
+                "No source cursor or target rows were advanced."
+            )
+          )
         requireStrictReads()
         val intervals = pinned.sources.flatMap { s =>
           val start = positions(s.name)
@@ -1342,8 +1358,7 @@ private[commands] object DeltaInputRefresh {
             checkWinner,
             legacyExact,
             superseded,
-            resume,
-            lossy
+            resume
           )
         } match {
           case Right(cut) => Some(cut.copy(recoveryReason = Some(if (resume) Resumed else StateLag)))
@@ -1431,7 +1446,8 @@ private[commands] object DeltaInputRefresh {
         checkWinner,
         legacyExact,
         exactText = exact.nonEmpty,
-        staging = Some(staging)
+        staging = Some(staging),
+        resume = resume
       )
     })
     // A complete snapshot rebuild replaces the old baseline; other cuts still prove it.
@@ -1480,7 +1496,8 @@ private[commands] object DeltaInputRefresh {
       )
     }
     val instruction =
-      if (cut.overwrite) fullRecompute(cut)
+      if (cut.preserveTarget) ClockedCdf.Unchanged
+      else if (cut.overwrite) fullRecompute(cut)
       else if (netZero) ClockedCdf.Unchanged
       else {
         val inputs = ClockedCdf.Inputs(
@@ -1544,6 +1561,13 @@ private[commands] object DeltaInputRefresh {
             }
         }
       }
+    instruction match {
+      case update: ClockedCdf.Update if update.keepsHistory =>
+        if (spark.conf.get(FeatureGate.HistoryInViewKey, "false").toBoolean)
+          cut = cut.copy(encoded = DeltaInputs.markHistory(cut.encoded))
+      case ClockedCdf.Unchanged if cut.active.isEmpty =>
+      case _                                          => DeltaInputs.requireHistory(view, cut.encoded)
+    }
     if (deferredRepair.nonEmpty) CdfWatermarkCatalog.putAll(spark, view, deferredRepair)
     cut.pinned.verify(spark)
     scope.verifyRoots(spark)
@@ -1554,6 +1578,7 @@ private[commands] object DeltaInputRefresh {
       case ClockedCdf.Unchanged =>
         val (outcome, reason) =
           if (netZero) "cdf_net_zero_skip" -> None
+          else if (cut.preserveTarget) "noop_fast_exit" -> Some("inputs_resumed_with_unread_history")
           else if (cut.intervals.isEmpty) "no_pending_deltas" -> None
           else
             "noop_fast_exit" -> Some(

@@ -4,6 +4,7 @@ import org.apache.spark.sql.{DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.expressions.{Cast, ReplicateRows}
 import org.apache.spark.sql.catalyst.optimizer.InlineCTE
 import org.apache.spark.sql.catalyst.plans.logical.{Generate, LogicalPlan}
+import org.apache.spark.sql.catalyst.plans.logical.statsEstimation.EstimationUtils
 import org.apache.spark.sql.expressions.Window
 import org.apache.spark.sql.functions.{col, coalesce, count, first, instr, lit, max, min, raise_error, sum, when}
 import org.apache.spark.sql.openivm.{SparkSessionAccess, StreamingDatasetAccess}
@@ -171,9 +172,12 @@ private[commands] object NetProjection {
       def commit(dml: => Unit): Unit = output.fold(dml)(_.write(dml))
       val positive                   = net.filter(weight > 0)
       val inserts = if (stats.getDecimal(1).longValueExact() > 1) expand(positive) else positive.drop(SignColumn)
-      if (stats.getDecimal(0).longValueExact() >= 0)
-        commit { inserts.write.format("delta").mode("append").save(path) }
-      else {
+      // The cached net keeps every shuffle partition when AQE may not change a cached plan's partitioning, so its
+      // appends are sized by the rows it counted (WriteSizing).
+      if (stats.getDecimal(0).longValueExact() >= 0) {
+        val bytes = BigInt(stats.getLong(2)) * EstimationUtils.getSizePerRow(inserts.queryExecution.analyzed.output)
+        commit { WriteSizing.sized(inserts, bytes, computed = true).write.format("delta").mode("append").save(path) }
+      } else {
         lazy val old = spark.read.format("delta").option("versionAsOf", version).load(path)
         def affected(keys: DataFrame): DataFrame = {
           val matches =
@@ -187,7 +191,9 @@ private[commands] object NetProjection {
             // collisions. This avoids regrouping the old target plus the net.
             val next = projectedSnapshot.fold(replacement(old.where(filter), net))(_.where(filter))
             commit {
-              next.write
+              WriteSizing
+                .sized(next, next.queryExecution.optimizedPlan.stats.sizeInBytes, computed = false)
+                .write
                 .format("delta")
                 .mode("overwrite")
                 .option("replaceWhere", filter)

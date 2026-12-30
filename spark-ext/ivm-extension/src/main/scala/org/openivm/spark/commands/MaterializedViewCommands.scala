@@ -4763,7 +4763,9 @@ case class CreateMaterializedViewCommand(
 ) extends LeafRunnableCommand {
 
   override def run(spark: SparkSession): Seq[Row] =
-    LakehouseRoots.command(spark)(StatementSnapshots.scanningLatest(LogInputs.scoped(statement(spark))))
+    EvaluationClock.scoped(spark) {
+      LakehouseRoots.command(spark)(StatementSnapshots.scanningLatest(LogInputs.scoped(statement(spark))))
+    }
 
   private def statement(spark: SparkSession): Seq[Row] = {
     LakehouseRoots.bind(spark, name, "Materialized view")
@@ -6424,6 +6426,7 @@ case class CreateMaterializedViewCommand(
       MvMetadata.RefreshPolicyKey,
       DistinctPresence.Property,
       ClockedCdf.Property,
+      EvaluationClock.LastBound,
       RangeAggregateState.Property,
       MvColumnContract.VerifiedUniqueKey
     ) -- WindowPartitionKeys.SettingsKeys
@@ -7238,7 +7241,7 @@ case class CreateMaterializedViewCommand(
             val builtMeta = meta.copy(
               lastVersion = version,
               properties = committed ++ Map(MvMetadata.TargetDeltaTableIdKey -> writtenDataTableId.get) ++
-                clockWindowRows ++
+                clockWindowRows ++ EvaluationClock.recorded(createClock) ++
                 (if (reusedDeltaPath) None
                  else Some(MaterializedViewReplacement.RestatementSettingsKey -> FullSourceSnapshot.settings(spark))) ++
                 Some(RecomputeDiff.LoadMsProperty -> dataWriteMs.toString).filterNot(_ => reusedDeltaPath) ++
@@ -7648,16 +7651,15 @@ case class AlterMaterializedViewSetRefreshPolicyCommand(
 /** ALTER MATERIALIZED VIEW ... RESUME INPUTS FROM CURRENT SNAPSHOT refreshes the view to its Delta inputs' current
   * snapshots under any refresh policy, which it keeps (#518). It refreshes as REFRESH does where that refresh can. Where
   * that refresh refuses because history it reads or its view's own table history is gone or unproven, it rebuilds the
-  * view once from those snapshots instead, and each input that skips change commits keeps the rows it accepted: its
-  * snapshot, compensated for the commits it skipped whose files remain. Unlike the resumption a CREATE IF NOT EXISTS
-  * runs, it also goes past what no re-cut keeps exactly, as [[DeltaInputs]] reports in the re-cut entry.
+  * view once from those snapshots instead, preserving each skip-listed input's accepted rows only when they can be
+  * proven exactly. It refuses before writing if the missing history prevents that proof.
   */
 case class ResumeMaterializedViewInputsCommand(name: TableIdentifier, statementHash: String = "")
     extends LeafRunnableCommand {
   override def run(spark: SparkSession): Seq[Row] =
     ResumeMaterializedViewInputsCommand.resuming(
       spark,
-      RefreshMaterializedViewCommand(name, statementHash = statementHash, lossyResume = true)
+      RefreshMaterializedViewCommand(name, statementHash = statementHash, explicitResume = true)
     )
 }
 
@@ -7666,10 +7668,25 @@ object ResumeMaterializedViewInputsCommand {
   /** Runs `refresh` as REFRESH does and, where that refresh refuses for a reason [[rebaselines]] names, once more as
     * this statement's rebuild.
     */
-  private[commands] def resuming(spark: SparkSession, refresh: RefreshMaterializedViewCommand): Seq[Row] =
+  private[commands] def resuming(
+      spark: SparkSession,
+      refresh: RefreshMaterializedViewCommand,
+      allowRebaseline: Boolean = true
+  ): Seq[Row] =
     try refresh.copy(resumeInputs = false).run(spark)
     catch {
-      case NonFatal(refused) if rebaselines(refused) => refresh.copy(resumeInputs = true).run(spark)
+      case NonFatal(refused) if rebaselines(refused) && allowRebaseline =>
+        refresh.copy(resumeInputs = true).run(spark)
+      case NonFatal(refused) if rebaselines(refused) =>
+        val view = MvCommandHelper.metaName(refresh.name)
+        val refusal = new org.openivm.spark.common.OpenIvmInputRebaselineRequiredException(
+          view,
+          s"Materialized view $view cannot reconcile its Delta inputs implicitly because their history is unavailable " +
+            s"or unproven. Use ${org.openivm.spark.common.OpenIvmInputRebaselineRequiredException.remedy(view)}. " +
+            "No source cursor or target rows were advanced."
+        )
+        refusal.initCause(refused)
+        throw refusal
     }
 
   /** Whether `failure` is a refusal this statement's rebuild resolves: one that names it, that history a refresh
@@ -7677,10 +7694,11 @@ object ResumeMaterializedViewInputsCommand {
     */
   private[commands] def rebaselines(failure: Throwable): Boolean =
     Iterator.iterate(failure)(_.getCause).takeWhile(_ != null).take(32).exists {
-      case _: OpenIvmInputRebaselineRequiredException       => true
-      case _: DeltaInputs.MissingDeltaInputHistoryException => true
-      case unproven: DeltaInputRefresh.UnprovenTarget       => unproven.reason == DeltaInputRefresh.StateLag
-      case _                                                => false
+      case missing if CdfChangeAvailability.isChangeDataUnavailable(missing) => true
+      case _: OpenIvmInputRebaselineRequiredException                        => true
+      case _: DeltaInputs.MissingDeltaInputHistoryException                  => true
+      case unproven: DeltaInputRefresh.UnprovenTarget => unproven.reason == DeltaInputRefresh.StateLag
+      case _                                          => false
     }
 }
 
@@ -7699,8 +7717,8 @@ case class RefreshMaterializedViewCommand(
     rebaselined: Map[String, String] = Map.empty,
     // RESUME INPUTS FROM CURRENT SNAPSHOT: rebuild the view from its Delta inputs' current snapshots under any policy.
     resumeInputs: Boolean = false,
-    // Whether that rebuild may go past what no re-cut keeps exactly, as only the ALTER statement does.
-    lossyResume: Boolean = false
+    // ALTER tries an ordinary refresh before its rebuild. Both attempts require retained input history.
+    explicitResume: Boolean = false
 ) extends LeafRunnableCommand {
 
   require(expectedTableId.isEmpty || expectedQueryHash.isDefined, "A table ID pin requires an expected query hash")
@@ -7733,11 +7751,13 @@ case class RefreshMaterializedViewCommand(
 
   // The refresh's shuffle files are deleted when it ends instead of when the driver next collects
   // their dependencies; see RefreshShuffleScope.
-  override def run(spark: SparkSession): Seq[Row] = LakehouseRoots.command(spark) {
+  override def run(spark: SparkSession): Seq[Row] = EvaluationClock.scoped(spark)(refreshStatement(spark))
+
+  private def refreshStatement(spark: SparkSession): Seq[Row] = LakehouseRoots.command(spark) {
     // After a CREATE IF NOT EXISTS that restated the view while refreshes of it were stopped, this refresh publishes,
     // or restores and replays, them where it can, and resumes the view's inputs only where it refuses (#518).
     val resumable =
-      if (resumeInputs || lossyResume || full || reconciled.nonEmpty || policyChange.nonEmpty) None
+      if (resumeInputs || explicitResume || full || reconciled.nonEmpty || policyChange.nonEmpty) None
       else if (sourceVersionAdvance.nonEmpty) None
       else DeltaInputRefresh.resumable(spark, name)
     try StatementSnapshots(LogInputs.scoped(statement(spark)))
@@ -7802,7 +7822,9 @@ case class RefreshMaterializedViewCommand(
     val foundMeta =
       try MvCatalog.lookupForRelation(spark, name)
       catch { case failure: IllegalStateException => throw RestoredGeneration.releasable(spark, name, failure) }
+    foundMeta.foreach(EvaluationClock.requireForward)
     val initialMeta = MaterializedViewReplacement.recoverInterrupted(spark, name, foundMeta)
+    initialMeta.foreach(EvaluationClock.requireForward)
     initialMeta match {
       case Some(meta) if metaName(meta.name) != metaName(name) =>
         // A row a notebook published by a bare name has no database to carry the statement's catalog.
@@ -8830,6 +8852,7 @@ case class RefreshMaterializedViewCommand(
             Map("relationName" -> sqlIdent(name))
           )
         }
+      EvaluationClock.requireForward(loadedMeta)
       val propagation    = ChangePropagationFactory.forSession(spark)
       val recoverableCdf = propagation.mode == ChangeFeedMode.Cdf
       val acknowledgedCursors =
@@ -9571,6 +9594,8 @@ case class RefreshMaterializedViewCommand(
             "SNAPSHOT has no input to re-cut. No source cursor or target rows were advanced."
         )
       if (meta.properties.contains(DeltaSourcePolicy.Property)) {
+        if (explicitResume || resumeInputs)
+          DeltaInputs.requireHistory(sqlIdent(name), meta.properties(DeltaSourcePolicy.Property))
         require(
           !forcedFull && clocked && !initializingPolicy && refreshResolvedPins.isEmpty,
           "Delta subscription has no incremental baseline"
@@ -9590,8 +9615,7 @@ case class RefreshMaterializedViewCommand(
               recordFingerprint,
               staging,
               subscriptionDrift,
-              resumeInputs,
-              lossyResume
+              resumeInputs
             )
           catch {
             case refused: DeltaInputRefresh.UnprovenTarget =>
@@ -11391,7 +11415,8 @@ case class RefreshMaterializedViewCommand(
             )(_.contains(key))
         }
         val invalidateSettings = staleSettings.exists(refreshProperties.contains)
-        val cleanupMeta        = meta.copy(properties = refreshProperties -- staleSettings)
+        val cleanupMeta =
+          meta.copy(properties = refreshProperties -- staleSettings ++ EvaluationClock.recorded(evaluationClock))
         // The authoritative pinned-identity gate has already run at the boundary
         // immediately after the final source-consuming MV data mutation (before
         // any cascade/staging write), so by here identity is proven. Consume the
@@ -12072,11 +12097,13 @@ case class RefreshMaterializedViewCommand(
           current: DataFrame,
           filter: String,
           grid: Boolean = false,
-          stagedSingleWriter: Boolean = false
+          stagedSingleWriter: Boolean = false,
+          presized: Boolean = false
       ): Unit =
         if (filter != "false") {
           val selected     = current.where(filter)
           var singleWriter = stagedSingleWriter
+          var sized        = stagedSingleWriter || presized
           val rows =
             if (grid) CumulativeGridJoin.restrictInputs(selected)
             else if (singleWriter) {
@@ -12085,9 +12112,11 @@ case class RefreshMaterializedViewCommand(
             } else
               CompactCdfWrite(
                 selected,
-                Some((label, bytes) => profile.appendStep(label, s"estimated_bytes=$bytes", 0L))
+                Some((label, bytes) => profile.appendStep(label, s"estimated_bytes=$bytes", 0L)),
+                anyMaster = true
               ) { writers =>
                 singleWriter = writers == 1
+                sized = true
                 profile.appendStep("slice_compact_writers", s"writers=$writers", 0L)
               }
           // A clocked slice includes expired keys too. Only use the small
@@ -12116,6 +12145,7 @@ case class RefreshMaterializedViewCommand(
               else {
                 profile.appendStep("grid_target_covered", "", 0L)
                 CompactCdfWrite.forCoveredGrid(rows, meta) { writers =>
+                  sized = true
                   profile.appendStep("grid_compact_writers", s"writers=$writers", 0L)
                 }
               }
@@ -12125,7 +12155,10 @@ case class RefreshMaterializedViewCommand(
             val writeConf =
               if (predicate == "true" || output.sparkSession.sessionState.conf.getConf(cdf)) overrides
               else overrides.updated(cdf.key, "true")
-            withSessionConf(output.sparkSession, writeConf) {
+            // A slice nothing sized by its bytes keeps the partitions its plan ends with (WriteSizing.sliceConf).
+            val sizing = if (sized) Map.empty[String, String] else WriteSizing.sliceConf(output.sparkSession)
+            if (sizing.nonEmpty) profile.appendStep("slice_optimized_write", "", 0L)
+            withSessionConf(output.sparkSession, writeConf ++ sizing) {
               output.write
                 .format("delta")
                 .option(
@@ -12458,7 +12491,7 @@ case class RefreshMaterializedViewCommand(
             snapshot <- dateSourceSnapshot
           } yield (date, batch.endVersionInclusive, snapshot.metadata.id)
           return applyBoundedCdf(Seq(batch), "calendar_filter_append") {
-            dateAppends.get.write.format("delta").mode("append").save(meta.location)
+            WriteSizing.append(dateAppends.get, meta.location)
           }
         }
         profile.appendStep(
@@ -13178,10 +13211,12 @@ case class RefreshMaterializedViewCommand(
               profile.timeStep("clocked_slice_replace") {
                 if (clockedProgram.exists(p => ClockedUnionPartition.coversTarget(p.plan, spark, current, filter))) {
                   profile.appendStep("clocked_tag_all_matched", "", 0L)
+                  var tagged = false
                   val rows = CompactCdfWrite.forTaggedUnion(slice.selected(filter).where(filter), current) { writers =>
+                    tagged = true
                     profile.appendStep("slice_compact_writers", s"writers=$writers", 0L)
                   }
-                  overwriteKeySlice(rows, "true")
+                  overwriteKeySlice(rows, "true", presized = tagged)
                 } else {
                   val rows = slice.selected(filter)
                   val written = clockedProgram.exists(p => CalendarKeyed.dateLookups(p.plan)) &&
@@ -13304,7 +13339,7 @@ case class RefreshMaterializedViewCommand(
           val (plan, rows) = result.get
           calendarSet = Some(plan)
           return applyBoundedCdf(cdfChangeBatches, "calendar_set_append") {
-            rows.write.format("delta").mode("append").save(meta.location)
+            WriteSizing.append(rows, meta.location)
           }
         }
       }
@@ -13432,7 +13467,7 @@ case class RefreshMaterializedViewCommand(
       if (directCdfAppend.isDefined) {
         val (batch, rows) = directCdfAppend.get
         return applyBoundedCdf(Seq(batch), "direct_cdf_projection_append", projectionAppend = true) {
-          rows.write.format("delta").mode("append").save(meta.location)
+          WriteSizing.append(rows, meta.location)
         }
       }
 
@@ -13605,7 +13640,7 @@ case class RefreshMaterializedViewCommand(
           )
         }
         return applyBoundedCdf(cdfChangeBatches, "direct_cdf_union_append", projectionAppend = true) {
-          unionCdfAppend.get.write.format("delta").mode("append").save(meta.location)
+          WriteSizing.append(unionCdfAppend.get, meta.location)
         }
       }
       // An unsupported UNION shape keeps the normal replacement and compiler decisions.
@@ -13700,6 +13735,13 @@ case class RefreshMaterializedViewCommand(
       lazy val batchTouchesOuterNullableSource = nullableInputs.nonEmpty && changeBatches.exists { batch =>
         nullableInputs.contains(batch.baseTable) || !meta.sourceTables.contains(batch.baseTable)
       }
+      // Every change reaches the view only through the preserved side of its outer joins. The compiled view delta is
+      // then each changed row's old and new image, joined to lookups this batch leaves unchanged (#549).
+      lazy val preservedChange = nullableInputs.nonEmpty && !batchTouchesOuterNullableSource &&
+        !hasReplacementBatch(changeBatches, cdfBatchVerdicts.values) &&
+        MvDeterminism.varyingExpressions(scopeQuery).isEmpty &&
+        !scopeQuery.exists(_.expressions.exists(_.exists(FullSourceSnapshot.changesWithoutCommit))) &&
+        LeftJoinAffectedKeys.preservedChange(spark, scopeQuery, meta.sourceTables, changeBatches.map(_.baseTable).toSet)
       // A single equality can still read a joined lookup whose old key
       // cannot be found by probing its current matches.
       lazy val hasJoinedLookup = LeftJoinAffectedKeys.joinedLookup(originalAnalyzed)
@@ -14118,7 +14160,7 @@ case class RefreshMaterializedViewCommand(
       // in the public output. Prove its lineage before the one-commit repair.
       if (
         meta.refreshType == RefreshTypeCode.SimpleProjection && meta.queryHasJoin && !filteredBackingCascade &&
-        leftJoinKeysEnabled &&
+        leftJoinKeysEnabled && !preservedChange &&
         spark.conf
           .getOption(NestedLeftJoinAffectedKeys.PhysicalKeysEnabled)
           .fold(spark.sparkContext.getConf.getBoolean(NestedLeftJoinAffectedKeys.PhysicalKeysEnabled, false))(
@@ -15530,6 +15572,7 @@ case class RefreshMaterializedViewCommand(
                 case _ => run()
               }
             }
+            // An INSERT or a MERGE is sized by its bytes on this refresh's own session (WriteSizing.statementConf).
             def executeSqlRowsAt(
                 plannedSql: String,
                 stmtIdx: Int,
@@ -15537,6 +15580,24 @@ case class RefreshMaterializedViewCommand(
                 fusedAggregateSources: Seq[Int] = Seq.empty,
                 sourceDispatchRule: String = "strip-execution-marker@1",
                 covers: Int = -1
+            ): Array[Row] =
+              withSessionConf(spark, WriteSizing.statementConf(spark, plannedSql)) {
+                executeStatementRowsAt(
+                  plannedSql,
+                  stmtIdx,
+                  sourceIndex,
+                  fusedAggregateSources,
+                  sourceDispatchRule,
+                  covers
+                )
+              }
+            def executeStatementRowsAt(
+                plannedSql: String,
+                stmtIdx: Int,
+                sourceIndex: Option[Int],
+                fusedAggregateSources: Seq[Int],
+                sourceDispatchRule: String,
+                covers: Int
             ): Array[Row] = {
               val typedSql = typeScalarDeltaStage(plannedSql)
               val stageSql = typedSql.getOrElse(plannedSql)
@@ -15890,7 +15951,7 @@ case class RefreshMaterializedViewCommand(
               if (
                 appendOnlyProjection.isEmpty &&
                 meta.refreshType == RefreshTypeCode.SimpleProjection &&
-                (leftJoinKeysEnabled || signedLookupCascade || groupedLookup || computedLookup) &&
+                (leftJoinKeysEnabled || signedLookupCascade || groupedLookup || computedLookup) && !preservedChange &&
                 (propagation.requiresDmlInterception ||
                   (propagation.requiresMvCdf && cdfChangeBatches.size == changeBatches.size)) &&
                 preparedSourceAdvance.isEmpty && stateLag.isEmpty && layoutBatches.isEmpty &&
@@ -16122,8 +16183,9 @@ case class RefreshMaterializedViewCommand(
                     cascadeProducedChanges = false
                     projectedRows
                   }
+                // The projected rows keep a partition per file they read (WriteSizing).
                 executeSqlAt(
-                  s"INSERT INTO ${sqlIdent(mergeTargetId)} ($columns) $targetRows",
+                  s"INSERT INTO ${sqlIdent(mergeTargetId)} ($columns) ${WriteSizing.sizedSql(spark, targetRows)}",
                   if (stagedInsertOnly) 1 else 0,
                   sourceDispatchRule = if (union) "append-distinct-union@1" else "append-only-projection@1",
                   covers = wholeProgram
@@ -16529,6 +16591,63 @@ case class RefreshMaterializedViewCommand(
                   executeSqlAt(insertOnlyInsertSql.get, 1, covers = rewritten.statements.size - 1)
                 }
               } else {
+                // When only preserved inputs changed, the view delta holds each changed row's old and new image,
+                // joined to lookups that did not change. Apply it as a bag, as a plain projection's program does,
+                // rather than replace every stored row of each changed join key. Any other delta keeps the keys.
+                def preservedBagApply(delete: String, insert: String, scratch: String => String): Option[String] =
+                  Try {
+                    val resolver = spark.sessionState.conf.resolver
+                    val schema   = spark.table(sqlIdent(mergeTargetId)).schema
+                    val columns  = schema.fieldNames.toSeq
+                    val targets  = Seq(sqlIdent(mergeTargetId), s"delta.${quoteCol(meta.location)}")
+                    val delta =
+                      fusedView.fold(spark.read.format("delta").load(viewDeltaPath))(v =>
+                        spark.table(s"global_temp.$v")
+                      )
+                    // A NULL weight marks a key to recompute, not a row (hasNonAppendSimpleProjectionRows).
+                    if (
+                      SparkRefreshRewriter.fuseKeyedReplacement(delete, insert, targets, columns, resolver).isEmpty ||
+                      !(columns :+ "openivm_multiplicity").forall(c => delta.columns.exists(resolver(_, c))) ||
+                      !RowOrdering.isOrderable(schema) ||
+                      delta.where(col("openivm_multiplicity").isNull).head(1).nonEmpty
+                    ) None
+                    else {
+                      val net      = s"openivm_preserved_net_${UUID.randomUUID().toString.replace("-", "")}"
+                      val floating = SparkRefreshRewriter.floatingColumns(schema)
+                      SparkRefreshRewriter.simpleProjectionBagApply(
+                        columns.map(quoteCol),
+                        net,
+                        mergeTargetId,
+                        meta.location,
+                        viewDeltaPath,
+                        Some(preApplyVersion),
+                        floating,
+                        SparkRefreshRewriter.storedNumericTypes(schema)
+                      ) match {
+                        case Seq(create, bagDelete, bagInsert) =>
+                          spark.sql(scratch(create))
+                          sourceSnapshotTempViews += net
+                          val predicate =
+                            profile.timeStep("simple_projection_target_keys", "source=preserved_retractions") {
+                              collectSimpleProjectionTargetPredicate(spark, mergeTargetId, net)
+                            }
+                          SparkRefreshRewriter
+                            .fuseSimpleProjectionApply(
+                              bagDelete,
+                              bagInsert,
+                              mergeTargetId,
+                              columns,
+                              predicate,
+                              resolver,
+                              floating
+                            )
+                        case _ => None
+                      }
+                    }
+                  }.recover { case NonFatal(error) =>
+                    logDebug("Replacing keys after the preserved-side apply could not be planned", error)
+                    None
+                  }.get
                 var atomicApplyInsertIdx = Option.empty[Int]
                 rewritten.statements.tail.zipWithIndex.foreach { case (stmt, idx) =>
                   val stmtIdx = 1 + idx
@@ -16575,11 +16694,15 @@ case class RefreshMaterializedViewCommand(
                             }
                         }
                       } else None
+                    val preservedApply =
+                      if (bagApply.isEmpty && stmtIdx == 1 && rewritten.statements.size == 3 && preservedChange)
+                        preservedBagApply(stmt, rewritten.statements(2), scratch)
+                      else None
                     // Every other delete followed by its insert, including the outer-join key replacement.
                     val keyed =
-                      if (bagApply.isDefined) None
+                      if (bagApply.isDefined || preservedApply.isDefined) None
                       else rewritten.statements.lift(stmtIdx + 1).flatMap(keyedReplacement(stmt, _, scratch))
-                    val atomicApply = bagApply.nonEmpty || keyed.nonEmpty
+                    val atomicApply = bagApply.nonEmpty || preservedApply.nonEmpty || keyed.nonEmpty
                     if (atomicApply && stmtIdx + 2 == rewritten.statements.size && recomputeDiffEligible)
                       beforeMergeMs = Some((System.nanoTime() - programStartNs) / 1000000L)
                     // Wrap EVERY openivm-emitted MERGE in the SIMPLE_PROJECTION
@@ -16632,14 +16755,17 @@ case class RefreshMaterializedViewCommand(
                         )
                       }
                     }
-                    val applied = bagApply.fold(
-                      keyed.exists { case (merge, conf) =>
-                        appliedKeyedReplacement(stmtIdx)(execute(merge, atomic = true, conf))
+                    val applied = bagApply
+                      .orElse(preservedApply)
+                      .fold(
+                        keyed.exists { case (merge, conf) =>
+                          appliedKeyedReplacement(stmtIdx)(execute(merge, atomic = true, conf))
+                        }
+                      ) { bag =>
+                        execute(bag, atomic = true, Map.empty)
+                        true
                       }
-                    ) { bag =>
-                      execute(bag, atomic = true, Map.empty)
-                      true
-                    }
+                    if (preservedApply.isDefined) profile.appendStep("left_join_preserved_bag_apply", "", 0L)
                     if (applied) atomicApplyInsertIdx = Some(stmtIdx + 1)
                     else execute(sql, atomic = false, Map.empty)
                   }
@@ -17092,6 +17218,10 @@ case class RefreshMaterializedViewCommand(
                     allowFullSnapshot = !propagation.requiresDmlInterception
                   )
                 else None
+              windowSinglePassPlan.foreach {
+                case write: WindowSinglePassWrite => write.tempView.foreach(sourceSnapshotTempViews += _)
+                case _                            => ()
+              }
               lazy val refinedWindowAffectedSql: Option[String] =
                 windowCascadeMergeShape.filter(_ => preparedSourceAdvance.isEmpty).flatMap { shape =>
                   profile.timeStep("generate_refresh_sql.affected_join_prune") {
@@ -17806,6 +17936,25 @@ case class RefreshMaterializedViewCommand(
                 if (propagation.requiresDmlInterception) executeSqlAt(s"CACHE TABLE ${quoteCol(input.deltaName)}", idx)
               }
 
+              // A composite window's per-column deletes and the insert after them replace every partition sharing one value
+              // with a change. One replacement of the changed tuples' partitions stands in for them when the view proves it.
+              def writeTupleSlice(idx: Int, deletes: Seq[String], detail: String): Boolean =
+                deletes.size > 1 && FeatureGate.windowTupleSliceEnabled(spark) && {
+                  val plan = windowTupleSlice(spark, meta, mergeTargetId, deletes).map {
+                    case WindowTuplesUnchanged => None
+                    case WindowTupleKeys(keys, lists) =>
+                      Some(windowTupleMerge(spark, meta, mergeTargetId, keys, lists, viewDeltaPath))
+                  }
+                  plan.foreach {
+                    case None => profile.appendStep("window_tuple_slice", s"$detail;rows=none", 0L)
+                    case Some(write) =>
+                      write.tempView.foreach(sourceSnapshotTempViews += _)
+                      profile.appendStep("window_tuple_slice", s"$detail;by=${write.tuples.getOrElse("")}", 0L)
+                      withPlanTimeBroadcastDisabled(executeCdfWindowWrite(write.directSql, idx))
+                  }
+                  plan.isDefined
+                }
+
               def publishCdfWinners(input: WindowAppendCandidates, target: String, idx: Int)(onTie: => Unit): Unit = {
                 val flag    = quoteCol(input.storedFlag)
                 val changed = quoteCol(input.changedName)
@@ -17955,7 +18104,7 @@ case class RefreshMaterializedViewCommand(
                     true
                   case SharedMaxByAggregateRule.Append =>
                     profile.timeStep("max_by_append") {
-                      programWrite(checked.rows.write.format("delta").mode("append").save(meta.location))
+                      programWrite(WriteSizing.append(checked.rows, meta.location))
                     }
                     true
                   case SharedMaxByAggregateRule.Replace(writers, _) =>
@@ -18255,7 +18404,12 @@ case class RefreshMaterializedViewCommand(
                       // so the insert must not read the view's live table; Delta refuses it, before writing, when a
                       // stored row matches two delete markers. The statements then run apart, as before.
                       val dataPath = deltaDataPath(spark.sessionState.newHadoopConf(), meta.location)
-                      val fused = deferredCdfAppendDeletes.toSeq match {
+                      val sliced = writeTupleSlice(
+                        idx,
+                        deferredCdfAppendDeletes.sortBy(_._1).map(_._2).toSeq,
+                        "write=append_fallback"
+                      )
+                      val fused = !sliced && (deferredCdfAppendDeletes.toSeq match {
                         case Seq((_, delete)) if Try(spark.sessionState.sqlParser.parsePlan(sql)).toOption.exists {
                               case write: InsertIntoStatement =>
                                 !readsLiveDeltaPath(spark.sessionState.executePlan(write.query).analyzed, dataPath)
@@ -18276,13 +18430,13 @@ case class RefreshMaterializedViewCommand(
                             }
                           }
                         case _ => false
-                      }
+                      })
                       profile.appendStep(
                         "window_cdf_append_fallback",
-                        s"reason=$reason;commits=${if (fused) 1 else 2}",
+                        s"reason=$reason;commits=${if (sliced || fused) 1 else 2}",
                         0L
                       )
-                      if (!fused) {
+                      if (!sliced && !fused) {
                         deferredCdfAppendDeletes.sortBy(_._1).foreach { case (deleteIdx, deleteSql) =>
                           withPlanTimeBroadcastDisabled {
                             executeSqlAt(deleteSql, deleteIdx, sourceIndex = Some(deleteIdx))
@@ -18581,6 +18735,7 @@ case class RefreshMaterializedViewCommand(
                       case WindowSinglePassNoAffectedPartitions =>
                         logSkippedStmt(idx, "window_replace_empty_skipped")
                       case plan: WindowSinglePassWrite if useCascadeFirstWindowPlan =>
+                        plan.tuples.foreach(by => profile.appendStep("window_tuple_slice", s"write=cascade;by=$by", 0L))
                         deferredWindowTargetSql = Some(idx -> plan.cascadeSql)
                         logInfo(
                           s"[openivm-mv] refresh view='${sqlIdent(name)}' " +
@@ -18590,6 +18745,7 @@ case class RefreshMaterializedViewCommand(
                       case _: WindowSinglePassWrite if tryWindowSlice(idx)      => ()
                       case plan: WindowSinglePassWrite =>
                         RefreshPerf.emit(refreshId, viewLabel, "fast_path", "outcome='window_single_pass_replace'")
+                        plan.tuples.foreach(by => profile.appendStep("window_tuple_slice", s"write=direct;by=$by", 0L))
                         logInfo(
                           s"[openivm-mv] refresh view='${sqlIdent(name)}' " +
                             "outcome='window_single_pass_replace'"
@@ -19333,7 +19489,8 @@ case class RefreshMaterializedViewCommand(
 
   private def collectSimpleProjectionTargetPredicate(
       spark: SparkSession,
-      targetId: TableIdentifier
+      targetId: TableIdentifier,
+      netView: String = s"openivm_sp_net_${name.table}"
   ): Option[String] = {
     val fields = spark
       .table(MvCommandHelper.sqlIdent(targetId))
@@ -19351,7 +19508,7 @@ case class RefreshMaterializedViewCommand(
         }
       }
       .take(4)
-    val net = quoteCol(s"openivm_sp_net_${name.table}")
+    val net = quoteCol(netView)
     boundedKeyPredicate(spark.table(net).where("__openivm_net < 0"), fields, "v.")
   }
 
@@ -19801,9 +19958,21 @@ case class RefreshMaterializedViewCommand(
       appendPartitions: Option[Int]
   )
 
-  private final class WindowSinglePassWrite(val directSql: String, cascade: => String) extends WindowSinglePassPlan {
+  private final class WindowSinglePassWrite(
+      val directSql: String,
+      cascade: => String,
+      val tuples: Option[String] = None,
+      val tempView: Option[String] = None
+  ) extends WindowSinglePassPlan {
     lazy val cascadeSql: String = cascade
   }
+
+  /** A composite window's changed partition tuples, in `keys`, with each column's key list where it fits, for Delta
+    * to skip files by; or no changed tuple.
+    */
+  private sealed trait WindowTupleSlice
+  private case object WindowTuplesUnchanged                                            extends WindowTupleSlice
+  private case class WindowTupleKeys(keys: DataFrame, lists: Seq[WindowReplaceKeySet]) extends WindowTupleSlice
 
   /** `singleKey` is false when the ON clause has more than the parsed comparison, so the
     * delete scopes by a composite key that the single-column rewrites cannot reproduce.
@@ -20053,10 +20222,186 @@ case class RefreshMaterializedViewCommand(
     val deleteSqls = rewrittenStatements.take(insertIdx).filter(isWindowPartitionDeleteSql(_, targetId))
     if (deleteSqls.isEmpty) return None
 
+    // The native program scopes a window partitioned by several columns by one delete a column, and
+    // their union covers every row sharing any one value with a change. The changed tuples alone are
+    // the partitions it changes, so replace those whenever the view proves it.
+    if (deleteSqls.size > 1 && FeatureGate.windowTupleSliceEnabled(spark))
+      windowTupleSlice(spark, meta, targetId, deleteSqls) match {
+        case Some(WindowTuplesUnchanged) => return Some(WindowSinglePassNoAffectedPartitions)
+        case Some(WindowTupleKeys(keys, lists)) =>
+          return Some(windowTupleMerge(spark, meta, targetId, keys, lists, viewDeltaPath))
+        case None => ()
+      }
+
     val keySets = deleteSqls.flatMap(collectWindowReplaceKeySet(spark, _))
     if (keySets.size != deleteSqls.size || keySets.isEmpty) return None
     buildWindowSinglePassPlanFromKeySets(spark, meta, targetId, keySets, viewDeltaPath)
   }
+
+  /** The partition tuples a change reaches, when `deleteSqls`, one delete a column, scope a view whose only window is
+    * partitioned by all their columns: the view reads one relation through projections, filters and that window, each
+    * delete's column holds one of the window's partition expressions, and each delete reads that expression from the
+    * same changed rows. Each changed row's tuple is then its partition's, and those partitions are all it changes.
+    */
+  private def windowTupleSlice(
+      spark: SparkSession,
+      meta: MvMetadata,
+      targetId: TableIdentifier,
+      deleteSqls: Seq[String]
+  ): Option[WindowTupleSlice] = Try {
+    import org.apache.spark.sql.catalyst.analysis.UnresolvedAlias
+    if (spark.sessionState.conf.caseSensitiveAnalysis) return None
+    val partitions = windowPartitionColumns(spark, meta).getOrElse(return None)
+    val deletes    = deleteSqls.map(parseWindowDeleteMerge(_).filter(_.singleKey).getOrElse(return None))
+    val columns    = deletes.map(d => stripSqlIdent(d.targetCol))
+    val lower      = columns.map(_.toLowerCase(java.util.Locale.ROOT))
+    if (lower.distinct.size != lower.size || !lower.forall(partitions.contains)) return None
+    val parts = deletes.map { d =>
+      val raw = rawWindowAffectedKeySql(d.subquery).getOrElse(return None)
+      spark.sessionState.sqlParser.parsePlan(raw) match {
+        case Project(Seq(item), from) =>
+          val key = item match {
+            case a: Alias           => a.child
+            case u: UnresolvedAlias => u.child
+            case other              => other
+          }
+          key -> from
+        case _ => return None
+      }
+    }
+    if (parts.map(_._2).distinct.size != 1) return None
+    val projected =
+      Project(parts.zip(columns).map { case ((key, _), column) => Alias(key, column)() }, parts.head._2)
+    // The changed rows' tuples, read once each for the checks below without a shuffle.
+    val rows   = org.apache.spark.sql.openivm.StreamingDatasetAccess.ofRows(spark, projected)
+    val tuples = org.apache.spark.sql.openivm.StreamingDatasetAccess.ofRows(spark, Distinct(projected))
+    val keys = rows.queryExecution.analyzed match {
+      case Project(list, _) => list.map { case Alias(child, _) => child; case other => other }
+      case _                => return None
+    }
+    // Each changed row's key is then the value its partition holds in that column.
+    if (keys.zip(lower).exists { case (key, column) => windowKeyByName(key) != partitions(column) }) return None
+    // The markers match stored keys of their own type. Floating-point zeros and non-binary collations stay per column.
+    val stored   = spark.table(MvCommandHelper.sqlIdent(targetId)).schema
+    val resolver = spark.sessionState.conf.resolver
+    val typed = tuples.schema.fields.forall { field =>
+      stored.fields.filter(f => resolver(f.name, field.name)) match {
+        case Array(column) =>
+          column.dataType == field.dataType && (field.dataType match {
+            case ByteType | ShortType | IntegerType | LongType | BooleanType | DateType | TimestampType |
+                TimestampNTZType | _: DecimalType =>
+              true
+            case s: StringType => s == StringType
+            case _             => false
+          })
+        case _ => false
+      }
+    }
+    if (!typed) return None
+    if (rows.head(1).isEmpty) return Some(WindowTuplesUnchanged)
+    // With deletion vectors Delta re-tests a MERGE's ON clause on NULL-padded rows, where a marker whose keys are all
+    // NULL holds and then reaches no clause. Such a change keeps the per-column scope.
+    if (rows.where(rows.columns.map(c => s"${quoteCol(c)} IS NULL").mkString(" AND ")).head(1).nonEmpty)
+      return None
+    val lists = deleteSqls.flatMap(collectWindowReplaceKeySet(spark, _)).filter(_.predicate.isDefined)
+    Some(
+      WindowTupleKeys(
+        tuples,
+        if (lists.flatMap(_.predicate).map(_.length).sum > WindowReplaceMaxPredicateBytes / 2) Nil else lists
+      )
+    )
+  }.toOption.flatten
+
+  /** One MERGE that deletes the stored rows of the changed `keys`' partitions and inserts their new rows, which the
+    * changed tuples select from every partition the native program recomputed. Each column's key list, on both sides,
+    * lets Delta skip the target's files and Spark the input rows of other partitions.
+    */
+  private def windowTupleMerge(
+      spark: SparkSession,
+      meta: MvMetadata,
+      targetId: TableIdentifier,
+      keys: DataFrame,
+      lists: Seq[WindowReplaceKeySet],
+      viewDeltaPath: String
+  ): WindowSinglePassWrite = {
+    val view   = s"openivm_tuples_${UUID.randomUUID().toString.replace("-", "")}"
+    val schema = spark.table(MvCommandHelper.sqlIdent(targetId)).schema
+    val target = s"delta.`${meta.location.replace("`", "``")}`"
+    val same = keys.columns.toSeq
+      .map(c => s"openivm_rows.${quoteCol(c)} <=> openivm_tuple.${quoteCol(c)}")
+      .mkString(" AND ")
+    val within = (lists.flatMap(_.predicate) :+
+      s"EXISTS (SELECT 1 FROM ${quoteCol(view)} openivm_tuple WHERE $same)").map(p => s"($p)").mkString(" AND ")
+    val stored = lists.flatMap(set => set.copy(targetCol = s"v.${set.targetCol}").predicate).map(p => s"($p)")
+    def merge(rows: String): String =
+      WindowActiveKeys.keyedReplaceMerge(
+        target,
+        schema,
+        keys.schema,
+        s"SELECT * FROM ($rows) openivm_rows WHERE $within",
+        view,
+        keys.columns.toSeq,
+        Some(stored.mkString(" AND ")).filter(_.nonEmpty)
+      )
+    keys.createOrReplaceTempView(view)
+    val columns = schema.fieldNames.toSeq.map(quoteCol).mkString(", ")
+    new WindowSinglePassWrite(
+      merge(s"SELECT * FROM `openivm_new_${name.table.replace("`", "``")}`"),
+      merge(
+        s"SELECT $columns FROM delta.`${viewDeltaPath.replace("`", "``")}` WHERE `openivm_multiplicity` > 0"
+      ),
+      tuples = Some("merge"),
+      tempView = Some(view)
+    )
+  }
+
+  /** `e` with each column read by its lower-case name, so expressions over relations with the same columns compare. */
+  private def windowKeyByName(e: Expression): Expression = e.transform { case a: Attribute =>
+    UnresolvedAttribute(Seq(a.name.toLowerCase(java.util.Locale.ROOT)))
+  }
+
+  /** Each output column, in lower case, of `meta`'s query that holds one partition expression of its only window, to
+    * that expression over the relation the query reads (see [[windowKeyByName]]), when the query reads one relation
+    * through projections, filters and that window alone. Each output row then belongs to one partition of the window,
+    * which only that partition's input rows decide.
+    */
+  private def windowPartitionColumns(spark: SparkSession, meta: MvMetadata): Option[Map[String, Expression]] = Try {
+    import org.apache.spark.sql.catalyst.plans.logical.{LeafNode, ResolvedHint, UnaryNode, Window}
+    val sql =
+      if (meta.usesBackingDataTable)
+        meta.properties.getOrElse(SparkExpressionPrepass.RestoredInitialLoadProperty, return None)
+      else meta.querySql
+    val root    = InlineCTE(alwaysInline = true)(spark.sql(sql).queryExecution.analyzed)
+    val windows = root.collect { case w: Window => w }
+    val unshaped = root.exists {
+      case _: Project | _: Filter | _: Window | _: SubqueryAlias | _: View | _: ResolvedHint | _: LeafNode => false
+      case _                                                                                               => true
+    }
+    if (
+      windows.size != 1 || unshaped ||
+      root.exists(_.expressions.exists(e => !e.deterministic || SubqueryExpression.hasSubquery(e)))
+    ) return None
+    // `e`, over `node`'s output, over the relation's columns. Every node down to the relation has one child.
+    @scala.annotation.tailrec
+    def source(e: Expression, node: LogicalPlan): Option[Expression] = node match {
+      case _: LeafNode => Some(e)
+      case p: Project =>
+        val defined = p.projectList.map {
+          case a: Alias => a.exprId     -> a.child
+          case other    => other.exprId -> (other: Expression)
+        }.toMap
+        source(e.transformUp { case a: Attribute if defined.contains(a.exprId) => defined(a.exprId) }, p.child)
+      case u: UnaryNode => source(e, u.child)
+      case _            => None
+    }
+    val window     = windows.head
+    val partitions = window.partitionSpec.map(source(_, window.child).getOrElse(return None))
+    Some(root.output.flatMap { output =>
+      source(output, root).flatMap(e => partitions.find(_.semanticEquals(e))).map { partition =>
+        output.name.toLowerCase(java.util.Locale.ROOT) -> windowKeyByName(partition)
+      }
+    }.toMap)
+  }.toOption.flatten
 
   private def buildWindowSinglePassPlanFromMaterializedKeys(
       spark: SparkSession,
