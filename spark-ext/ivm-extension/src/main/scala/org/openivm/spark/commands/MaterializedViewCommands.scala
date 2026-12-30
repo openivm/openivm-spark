@@ -5025,7 +5025,7 @@ case class CreateMaterializedViewCommand(
   private def runStatement(
       spark: SparkSession,
       approval: Option[String],
-      restated: Option[MvMetadata],
+      restated: Option[MaterializedViewReplacement.Restatement],
       discoveryError: Option[AnalysisException] = None
   ): Seq[Row] = {
     import MvCommandHelper._
