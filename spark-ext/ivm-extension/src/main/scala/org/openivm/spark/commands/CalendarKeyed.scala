@@ -623,7 +623,7 @@ private[commands] object CalendarKeyed extends PredicateHelper {
         else None
       // Checking the marker above verifies each changed source's exact one-commit range.
       // Reading and cancelling images for that same range would shuffle the whole clock update.
-      val signed = if (forwarded.isDefined) Nil else input.batches.map(b => b.baseTable -> input.read(b))
+      val signed  = if (forwarded.isDefined) Nil else input.batches.map(b => b.baseTable -> input.read(b))
       val changed = signed.filterNot { case (_, rows) => emptyRelation(rows) }
       val cdf = (if (changed.isEmpty) signed else changed).map { case (name, rows) =>
         name -> rows.drop("_change_type")
@@ -744,7 +744,11 @@ private[commands] object CalendarKeyed extends PredicateHelper {
             val moved = groupDelta(sources, sourceOf).exists {
               _.write(input, signed.map(_._2).reduce(_ unionByName _), sourceOf, bind)(o.write(input, _, _))
             }
-            if (!moved) o.write(input, keys, rows)
+            if (!moved) {
+              val counted = NestedCountRank(rows)
+              if (counted.isDefined) RefreshProfile.timeActiveStep("ordinal_nested_counts")(())
+              o.write(input, keys, counted.getOrElse(rows))
+            }
           }
       )
     }
