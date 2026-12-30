@@ -67,15 +67,15 @@ private[commands] object ClockFreeCore {
     } yield querySql.substring(from, end + 1)
     def start(p: LogicalPlan): Option[Int] = p.origin.startIndex.orElse {
       for {
-        line <- p.origin.line if line >= 1
+        line   <- p.origin.line if line >= 1
         column <- p.origin.startPosition if column >= 0
         lines = querySql.split("\n", -1) if line <= lines.length && column <= lines(line - 1).length
       } yield lines.take(line - 1).map(_.length + 1).sum + column
     }
     def definition(p: LogicalPlan): LogicalPlan = p match {
-      case s: SubqueryAlias => definition(s.child)
+      case s: SubqueryAlias                              => definition(s.child)
       case p: Project if p.projectList == p.child.output => definition(p.child)
-      case _ => p
+      case _                                             => p
     }
     val prefix = parsed match {
       case w: UnresolvedWith =>
@@ -101,7 +101,11 @@ private[commands] object ClockFreeCore {
           val candidate = InlineCTE(alwaysInline = true)(
             spark.sessionState.executePlan(spark.sessionState.sqlParser.parseQuery(sql)).analyzed
           )
-          if (!hasClock(candidate) && layout(candidate) == layout(core) && definition(candidate).sameResult(definition(core)))
+          if (
+            !hasClock(candidate) && layout(candidate) == layout(core) && definition(candidate).sameResult(
+              definition(core)
+            )
+          )
             Some(new Split(sql, core, plan))
           else None
         } catch { case _: AnalysisException => None }
