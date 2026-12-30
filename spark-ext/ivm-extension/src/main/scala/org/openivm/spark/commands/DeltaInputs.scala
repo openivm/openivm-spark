@@ -224,7 +224,7 @@ private[commands] object DeltaInputs extends Logging {
   private[commands] def floorReport(projection: Option[RetainedProjection]): Option[ObjectNode] =
     projection.flatMap(_.floor).map(floorReport)
 
-  private def occurrences(query: LogicalPlan): Seq[(String, LogicalPlan)] = {
+  private[commands] def occurrences(query: LogicalPlan): Seq[(String, LogicalPlan)] = {
     def visit(plan: LogicalPlan): Seq[(String, LogicalPlan)] = plan match {
       case _: LogicalRelation | _: DataSourceV2Relation =>
         WindowRefreshSources.identifier(plan).map(id => MvCommandHelper.metaName(id) -> plan).toSeq

@@ -57,6 +57,21 @@ class RestatementFastPathCdfSpec extends IvmParitySpecBase("restatement-fast-pat
     (statement.map(_.getAs[String]("step_name")).toSet, outcome.headOption.getOrElse(""))
   }
 
+  it("admits an exact CDF cut only while the public query hash matches") {
+    sql("CREATE TABLE rfp_hash_src (k INT, v BIGINT) USING DELTA")
+    sql("INSERT INTO rfp_hash_src VALUES (1, 4)")
+    val query = summed("rfp_hash_src")
+    val view = "rfp_hash"
+    restate(view, query)
+    val (matched, _) = created(profiled(view)(restate(view, query)))
+    matched should contain("create_guard_eligible_cut")
+    sql(s"ALTER TABLE $view SET TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}'='other')")
+    val (mismatch, _) = created(profiled(view)(restate(view, query)))
+    mismatch should contain(discovery)
+    mismatch should not contain "create_guard_eligible_cut"
+    assertMvCorrect(view, query)
+  }
+
   it("takes the full restatement path after a session time zone change") {
     val key   = "spark.sql.session.timeZone"
     val saved = spark.conf.get(key)
