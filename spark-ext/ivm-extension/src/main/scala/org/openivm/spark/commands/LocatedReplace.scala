@@ -34,6 +34,28 @@ private[commands] object LocatedReplace {
   private val MaxRows  = 1L << 20
   private val MaxFiles = 10000L
 
+  private final case class TargetMarker(appId: String, version: Long)
+
+  // Only refresh-owned markers for the next target version are safe on the direct writer. It must register the same
+  // SetTransaction action as Delta's normal writer so the outer refresh fence can prove this commit.
+  private def targetMarker(spark: SparkSession, head: Snapshot): Option[Option[TargetMarker]] = {
+    val conf    = spark.sessionState.conf
+    val appId   = conf.getConf(DeltaSQLConf.DELTA_IDEMPOTENT_DML_TXN_APP_ID)
+    val version = conf.getConf(DeltaSQLConf.DELTA_IDEMPOTENT_DML_TXN_VERSION)
+    (appId, version) match {
+      case (None, None) => Some(None)
+      case (Some(id), Some(v)) =>
+        val next  = head.version + 1L
+        val owned = id == s"openivm.inputs.${head.metadata.id}" || id == s"openivm.projection.${head.metadata.id}"
+        if (
+          owned && next >= 0L && next < (1L << 31) && (v >>> 32) == next &&
+          head.transactions.get(id).forall(_ < v)
+        ) Some(Some(TargetMarker(id, v)))
+        else None
+      case _ => None
+    }
+  }
+
   /** The rows of `stored`, the table at `head`, with their positions, or None where only a MERGE may replace them. */
   def canLocate(
       spark: SparkSession,
@@ -48,8 +70,7 @@ private[commands] object LocatedReplace {
     head.checksumOpt.fold(head.numOfFiles)(_.numFiles) <= MaxFiles &&
     conf.getConf(DeltaSQLConf.MERGE_USE_PERSISTENT_DELETION_VECTORS) &&
     conf.getConf(DeltaSQLConf.DELETION_VECTORS_USE_METADATA_ROW_INDEX) &&
-    conf.getConf(DeltaSQLConf.DELTA_IDEMPOTENT_DML_TXN_APP_ID).isEmpty &&
-    conf.getConf(DeltaSQLConf.DELTA_IDEMPOTENT_DML_TXN_VERSION).isEmpty &&
+    targetMarker(spark, head).isDefined &&
     DeletionVectorUtils.deletionVectorsWritable(head) && CDCReader.isCDCEnabledOnTable(head.metadata, spark) &&
     head.protocol.writerFeatures.exists(
       _.subsetOf(Set("appendOnly", "invariants", "changeDataFeed", "deletionVectors"))
@@ -197,15 +218,13 @@ private[commands] object LocatedReplace {
       writers: Int,
       physicalRows: Map[String, Long]
   ): Option[(Int, Seq[AddFile])] = {
-    val spark = rows.sparkSession
-    val conf  = spark.sessionState.conf
-    if (
-      conf.getConf(DeltaSQLConf.DELTA_IDEMPOTENT_DML_TXN_APP_ID).isDefined ||
-      conf.getConf(DeltaSQLConf.DELTA_IDEMPOTENT_DML_TXN_VERSION).isDefined
-    ) return None
+    val spark  = rows.sparkSession
+    val marker = targetMarker(spark, head).getOrElse(return None)
     val touched = log.withNewTransaction(None) { txn =>
       if (txn.snapshot.version != head.version || txn.metadata.id != head.metadata.id) None
+      else if (marker.exists(m => txn.snapshot.transactions.get(m.appId).exists(_ >= m.version))) None
       else {
+        marker.foreach(m => txn.updateSetTransaction(m.appId, m.version, None))
         val files = txn.snapshot.allFiles.collect().toSeq
         DeltaLog.assertRemovable(txn.snapshot)
         txn.readWholeTable()
