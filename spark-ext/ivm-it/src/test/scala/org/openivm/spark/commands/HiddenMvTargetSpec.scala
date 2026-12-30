@@ -2,7 +2,9 @@ package org.openivm.spark.commands
 
 import java.io.File
 
+import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.catalyst.TableIdentifier
+import org.apache.spark.sql.delta.DeltaLog
 import org.openivm.spark.common.{MvCatalog, RefreshPolicy}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
@@ -50,6 +52,39 @@ class HiddenMvTargetSpec extends IvmParitySpecBase("hidden-mv-target") with CdfM
       })
     }
     exact(initial)
+    val parentSql =
+      s"WITH core AS ($query) SELECT id, total, current_timestamp() AS tick FROM core " +
+        "WHERE total > dayofmonth(current_date())"
+    val parentPlan = spark.sql(parentSql).queryExecution.analyzed
+    val split      = ClockFreeCore.split(spark, parentSql, parentPlan).get
+    val clock      = 1700000000000000L
+    val token = HiddenMvTarget(spark, target.copy(inputCut = Some(initial))) {
+      val receipt = HiddenMvTarget.consumption(spark, child, clock)
+      val rows    = HiddenMvTarget.parentRows(spark, child, split, receipt)
+      ReservedCreate.write(
+        spark,
+        pair.parent.path,
+        rows,
+        Map(CreateCommitReceipt.TokenKey -> pair.parent.writeToken),
+        Nil,
+        Nil,
+        Set.empty,
+        pair.binding,
+        "",
+        Some(pair),
+        Some(receipt)
+      )
+      receipt
+    }
+    val written = DeltaLog.forTable(spark, new Path(pair.parent.path)).update()
+    assert(written.metadata.configuration(ReservedCreate.ConsumedKey) == token)
+    val receipt = ReservedCreate.recoverConsumption(spark.newSession(), pair, token)
+    assert(receipt.sourceCut == initial.properties(CdfCreateSnapshots.Property))
+    assert(receipt.clockMicros == clock)
+    val expectedParent = initial.initialRows(spark, ClockWindow.freeze(spark, parentPlan, clock).get)
+    val parentRows     = spark.read.format("delta").load(pair.parent.path)
+    assert(parentRows.exceptAll(expectedParent).count() == 0L)
+    assert(expectedParent.exceptAll(parentRows).count() == 0L)
     val next = capture()
     sql("UPDATE hmt_cut_source SET amount = 100 WHERE id = 2")
     HiddenMvTarget(spark, target.copy(inputCut = Some(next)))(RefreshMaterializedViewCommand(child).run(spark))
@@ -61,6 +96,9 @@ class HiddenMvTargetSpec extends IvmParitySpecBase("hidden-mv-target") with CdfM
       HiddenMvTarget(spark, target.copy(inputCut = Some(next)))(RefreshMaterializedViewCommand(child).run(spark))
     }
     exact(last)
+    val replayed = HiddenMvTarget(spark, target)(HiddenMvTarget.parentRows(spark, child, split, token))
+    assert(replayed.exceptAll(expectedParent).count() == 0L)
+    assert(expectedParent.exceptAll(replayed).count() == 0L)
   }
 
   it("maintains a STRICT private core without registering a public relation") {

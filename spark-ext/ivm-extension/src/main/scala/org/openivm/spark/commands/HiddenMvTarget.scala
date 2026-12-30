@@ -7,7 +7,14 @@ import org.apache.spark.sql.catalyst.analysis.UnresolvedRelation
 import org.apache.spark.sql.catalyst.expressions.SubqueryExpression
 import org.apache.spark.sql.delta.{DeltaLog, Snapshot}
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
-import org.openivm.spark.common.{ChangeFeedMode, FeatureGate, MvCatalog, MvMetadata}
+import org.openivm.spark.common.{
+  CdfWatermarkCatalog,
+  ChangeFeedMode,
+  ChangeWatermark,
+  FeatureGate,
+  MvCatalog,
+  MvMetadata
+}
 import org.openivm.spark.streaming.StreamingTableMetadata
 
 /** An internal execution target has an OpenIVM state shard, but never a Spark catalog relation. */
@@ -125,6 +132,46 @@ private[commands] object HiddenMvTarget {
           parsed.transformDown { case _: UnresolvedRelation => raw.queryExecution.analyzed }
         )
     }
+  }
+
+  def consumption(spark: SparkSession, name: TableIdentifier, clockMicros: Long): String = {
+    val target = active(name).getOrElse(throw new IllegalStateException("No active hidden materialized view"))
+    val cut    = target.inputCut.getOrElse(throw new IllegalStateException("Hidden core has no reserved input cut"))
+    val meta = MvCatalog.lookupStored(spark, name).getOrElse {
+      throw new IllegalStateException("Hidden materialized view has no published state")
+    }
+    require(owns(spark, name, meta), "Hidden materialized view ownership changed")
+    val cursors = CdfWatermarkCatalog.getAll(spark, MvCommandHelper.metaName(name), meta.sourceTables)
+    require(
+      meta.sourceTables.toSet == cut.versions.keySet && cursors == cut.versions &&
+        meta.changeWatermarks == cut.versions.map { case (source, version) =>
+          source -> ChangeWatermark.DeltaVersion(version)
+        },
+      "Hidden core did not publish the reserved input cut"
+    )
+    ReservedCreate.recordConsumption(
+      spark,
+      target.pair,
+      ReservedCreate.Consumption(
+        target.pair.token,
+        meta.lastVersion,
+        RefreshCommitEvidence.binding(meta, cursors),
+        cut.properties(CdfCreateSnapshots.Property),
+        clockMicros
+      )
+    )
+  }
+
+  def parentRows(spark: SparkSession, name: TableIdentifier, split: ClockFreeCore.Split, token: String): DataFrame = {
+    val target   = active(name).getOrElse(throw new IllegalStateException("No active hidden materialized view"))
+    val consumed = ReservedCreate.recoverConsumption(spark, target.pair, token)
+    val bound = split.bind(rows(spark, name, consumed.childVersion).queryExecution.analyzed).getOrElse {
+      throw new IllegalStateException("Hidden core output no longer matches the parent")
+    }
+    val frozen = ClockWindow.freeze(spark, bound, consumed.clockMicros).getOrElse {
+      throw new IllegalStateException("Hidden core parent has no replayable clock")
+    }
+    StreamingDatasetAccess.ofRows(spark, frozen)
   }
 
   def apply[A](spark: SparkSession, target: Target)(body: => A): A = {

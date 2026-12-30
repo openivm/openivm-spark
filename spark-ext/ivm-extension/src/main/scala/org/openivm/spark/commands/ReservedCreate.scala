@@ -32,10 +32,111 @@ import org.openivm.spark.streaming.{StreamingDependencyWitness, StreamingTableMe
 private[commands] object ReservedCreate {
   val Key                  = "openivm.create.reservedGeneration"
   val PairKey              = "openivm.create.reservedPair"
+  val ConsumedKey          = "openivm.hiddenCore.consumed"
   private val MaxPairBytes = 65536
 
   final case class Member(path: String, tableId: String, writeToken: String)
   final case class Pair(token: String, binding: String, parent: Member, child: Member)
+  final case class Consumption(
+      pair: String,
+      childVersion: Long,
+      childState: String,
+      sourceCut: String,
+      clockMicros: Long
+  )
+
+  private def consumptionBytes(value: Consumption): Array[Byte] = {
+    require(UUID.fromString(value.pair).toString == value.pair, "Invalid consumed pair")
+    require(value.childVersion >= 0L && value.childState.matches("[0-9a-f]{64}"), "Invalid consumed child state")
+    require(value.sourceCut.nonEmpty, "Missing consumed input cut")
+    val bytes = json.writeValueAsBytes(
+      Array(
+        "consumed-v1",
+        value.pair,
+        value.childVersion.toString,
+        value.childState,
+        value.sourceCut,
+        value.clockMicros.toString
+      )
+    )
+    require(bytes.length <= MaxPairBytes, "Oversized consumed child receipt")
+    val sources = CdfCreateSnapshots.decode(value.sourceCut)
+    require(
+      sources.nonEmpty && sources.map(_.name).distinct.size == sources.size &&
+        sources.forall(s => s.name.nonEmpty && s.dataPath.nonEmpty && s.tableId.nonEmpty && s.version >= 0L),
+      "Invalid consumed input cut"
+    )
+    bytes
+  }
+
+  def consumptionToken(value: Consumption): String =
+    RewriteLineage.sha256Utf8(new String(consumptionBytes(value), UTF_8))
+
+  private def consumptionPath(spark: SparkSession, pair: Pair, token: String): Path = {
+    require(token.matches("[0-9a-f]{64}"), "Invalid consumed child token")
+    val root = pairPath(spark, pair.token)
+    require(matches(spark, root, pairBytes(spark, pair)), "Missing CREATE pair reservation")
+    new Path(root.getParent, s"${pair.token}.consumed/$token")
+  }
+
+  private def verifyConsumption(spark: SparkSession, pair: Pair, value: Consumption): Unit = {
+    require(value.pair == pair.token, "Consumed child belongs to another pair")
+    val log  = DeltaLog.forTable(spark, new Path(pair.child.path))
+    val head = log.update()
+    require(
+      head.version >= value.childVersion && head.metadata.id == pair.child.tableId,
+      "Consumed child changed identity"
+    )
+    val snapshot = log.getSnapshotAt(value.childVersion)
+    require(
+      snapshot.metadata.id == pair.child.tableId &&
+        snapshot.metadata.configuration.get(PairKey).contains(pair.token),
+      "Consumed child version is not owned by this pair"
+    )
+  }
+
+  /** Seal the exact published child state before a parent write. The parent commits the returned token with its rows. */
+  def recordConsumption(spark: SparkSession, pair: Pair, value: Consumption): String = {
+    val bytes = consumptionBytes(value)
+    val token = consumptionToken(value)
+    val path  = consumptionPath(spark, pair, token)
+    verifyConsumption(spark, pair, value)
+    val fs = path.getFileSystem(spark.sessionState.newHadoopConf())
+    if (!fs.exists(path)) StreamingTableMetadata.writeNewAtomically(fs, path, bytes)
+    require(matches(spark, path, bytes), "Consumed child receipt differs")
+    token
+  }
+
+  def recoverConsumption(spark: SparkSession, pair: Pair, token: String): Consumption = {
+    val path = consumptionPath(spark, pair, token)
+    val fs   = path.getFileSystem(spark.sessionState.newHadoopConf())
+    require(fs.getFileStatus(path).getLen <= MaxPairBytes, "Oversized consumed child receipt")
+    val in = json.getFactory.createParser(fs.open(path): java.io.InputStream)
+    val node =
+      try {
+        val value = json.readTree[JsonNode](in)
+        require(in.nextToken() == null, "Trailing consumed child receipt content")
+        value
+      } finally in.close()
+    require(
+      node != null && node.isArray && node.size() == 6 && (0 until 6).forall(i => node.get(i).isTextual) &&
+        node.get(0).asText() == "consumed-v1",
+      "Invalid consumed child receipt"
+    )
+    val value = Consumption(
+      node.get(1).asText(),
+      node.get(2).asText().toLong,
+      node.get(3).asText(),
+      node.get(4).asText(),
+      node.get(5).asText().toLong
+    )
+    require(
+      consumptionToken(value) == token && matches(spark, path, consumptionBytes(value)),
+      "Consumed child receipt changed"
+    )
+    verifyConsumption(spark, pair, value)
+    value
+  }
 
   private def pairPath(spark: SparkSession, token: String): Path = {
     require(UUID.fromString(token).toString == token, "Invalid CREATE pair token")
@@ -216,7 +317,8 @@ private[commands] object ReservedCreate {
       required: Set[String],
       binding: String,
       witnessBinding: String,
-      pair: Option[Pair] = None
+      pair: Option[Pair] = None,
+      consumed: Option[String] = None
   ): DataFrame = {
     val log  = DeltaLog.forTable(spark, new Path(path))
     val base = log.update()
@@ -232,7 +334,12 @@ private[commands] object ReservedCreate {
       require(member.writeToken == token, "CREATE pair write token differs")
       member
     }
-    require(!properties.contains(PairKey), "Reserved CREATE pair property")
+    require(!properties.contains(PairKey) && !properties.contains(ConsumedKey), "Reserved CREATE pair property")
+    consumed.foreach { token =>
+      val group = pair.getOrElse(throw new IllegalArgumentException("Consumed child requires a reserved pair"))
+      require(reserved.contains(group.parent), "Only the parent can consume a hidden child")
+      recoverConsumption(spark, group, token)
+    }
     val id       = reserved.map(_.tableId).getOrElse(UUID.randomUUID().toString)
     val intent   = receipt(spark, path, token)
     val intentFs = intent.getFileSystem(spark.sessionState.newHadoopConf())
@@ -267,7 +374,7 @@ private[commands] object ReservedCreate {
       if (clusters.isEmpty) None
       else Some(ClusterBySpec(clusters.map(c => Expressions.column(s"`${c.replace("`", "``")}`"))))
     val configured = DeltaConfigs.validateConfigurations(
-      properties.updated(Key, binding) ++ pair.map(group => PairKey -> group.token)
+      properties.updated(Key, binding) ++ pair.map(group => PairKey -> group.token) ++ consumed.map(ConsumedKey -> _)
     )
     val props =
       if (spec.nonEmpty) configured ++ ClusteredTableUtils.getTableFeatureProperties(configured) else configured
