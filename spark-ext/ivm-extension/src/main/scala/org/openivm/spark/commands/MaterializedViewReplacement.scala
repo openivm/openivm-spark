@@ -252,8 +252,9 @@ private[spark] object MaterializedViewReplacement extends Logging {
       key.nonEmpty && !meta.properties.contains(MvColumnContract.VerifiedUniqueKey)
     }
     Try(MvCatalog.lookupReadOnly(spark, cmd.name)).toOption.flatten.flatMap { meta =>
+      // Check the definition first so this analysis can reuse the current statement's body plan.
       lazy val recordedQuery =
-        meta.properties.get(RestatementSettingsKey).map(_ => StatementSnapshots.analyzed(spark, meta.querySql))
+        meta.properties.get(RestatementSettingsKey).map(_ => StatementSnapshots.analyzed(spark, cmd.originalQueryText))
       lazy val settingsMatch = meta.properties.get(RestatementSettingsKey).exists { recorded =>
         FullSourceSnapshot.settingsCandidates(spark, plans = recordedQuery.toSeq).contains(recorded)
       }
@@ -263,8 +264,8 @@ private[spark] object MaterializedViewReplacement extends Logging {
       if (
         guarded && !stated(meta) && cmd.sourceOptions.isEmpty && cmd.refreshPolicy == meta.refreshPolicy &&
         !meta.properties.contains(JournalKey) && !meta.properties.contains(DeltaSourcePolicy.Property) &&
-        meta.timeTravelPins.isEmpty && settingsMatch && Try(
-          sameStatement(spark, cmd, meta, declaring = true) &&
+        meta.timeTravelPins.isEmpty && Try(
+          sameStatement(spark, cmd, meta, declaring = true) && settingsMatch &&
             recordedQuery.exists(plan => atConsumedCut(spark, cmd, meta, plan)) &&
             RecordedProjection.rederived(spark, cmd.name, meta, RecordedProjection.journaled(spark, meta)).isEmpty
         ).getOrElse(false)
@@ -273,7 +274,7 @@ private[spark] object MaterializedViewReplacement extends Logging {
       else {
         lazy val unchanged = cmd.refreshPolicy == meta.refreshPolicy && cmd.sourceOptions.isEmpty &&
           !meta.properties.contains(DeltaSourcePolicy.Property) && settingsMatch &&
-          sameDefinition(spark, cmd, meta, declaring = true, recomputable = true)
+          sameDefinition(spark, cmd, meta, declaring = true, recomputable = true, analyzedPlan = recordedQuery)
         // sameDefinition checked the live source types of this exact SQL. A different stored body (including an
         // output-name rewrite), a changed definition, and every under-lock recheck still run the retyping probe.
         if (
@@ -1136,10 +1137,11 @@ private[spark] object MaterializedViewReplacement extends Logging {
       cmd: CreateMaterializedViewCommand,
       meta: MvMetadata,
       declaring: Boolean = false,
-      recomputable: Boolean = false
+      recomputable: Boolean = false,
+      analyzedPlan: Option[LogicalPlan] = None
   ): Boolean =
     try {
-      lazy val analyzed = spark.sql(cmd.originalQueryText).queryExecution.analyzed
+      lazy val analyzed = analyzedPlan.getOrElse(spark.sql(cmd.originalQueryText).queryExecution.analyzed)
       lazy val sources  = collectSourceSchemas(analyzed)
       lazy val upstream = computeUpstreamMvByQual(spark, sources._1).map { case (q, m) => q -> MvCatalog.mvIdentity(m) }
       def visible(name: String) = !name.startsWith("openivm_")
