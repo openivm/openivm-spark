@@ -36,6 +36,9 @@ class ManagedCreateDiscoveryDisk extends LocalFileSystem {
 }
 
 class ManagedCreateDiscoverySpec extends IvmParitySpecBase("managed-create-discovery") with CdfMode {
+  // Positive quarantine cases need a plain local directory, not the CI checkout's bind mount.
+  override protected def warehouseParent: java.io.File = new java.io.File(System.getProperty("java.io.tmpdir"))
+
   override protected def extraSparkConf: Map[String, String] = Map(
     "spark.hadoop.fs.file.impl"               -> classOf[ManagedCreateDiscoveryDisk].getName,
     "spark.hadoop.fs.file.impl.disable.cache" -> "true",
