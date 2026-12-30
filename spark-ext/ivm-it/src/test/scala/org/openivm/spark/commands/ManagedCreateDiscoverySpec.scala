@@ -105,7 +105,7 @@ class ManagedCreateDiscoverySpec extends IvmParitySpecBase("managed-create-disco
       if (parquet) {
         val saved    = new Path(s"$warehouseDir/Files/_ivm-create-residue")
         val retained = fs.listStatus(saved).map(_.getPath.toString)
-        spark.read.parquet(retained: _*).collect().toList shouldBe List(org.apache.spark.sql.Row(99))
+        spark.read.parquet(retained.toIndexedSeq: _*).collect().toList shouldBe List(org.apache.spark.sql.Row(99))
       }
     }
   }
