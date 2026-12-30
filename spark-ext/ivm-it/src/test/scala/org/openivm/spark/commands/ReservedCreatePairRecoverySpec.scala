@@ -82,28 +82,34 @@ object ReservedCreatePairRecoveryDriver {
 class ReservedCreatePairRecoverySpec extends AnyFunSpec {
   Seq("reserved", "child", "parent").foreach { point =>
     it(s"reuses exactly the reserved pair after a JVM halt at $point") {
-      val root = Paths.get("target").toAbsolutePath.resolve(s"reserved-pair-crash-${UUID.randomUUID()}")
-      Files.createDirectories(root)
-      val java = Paths.get(System.getProperty("java.home"), "bin", "java").toString
-      val modules = ManagementFactory.getRuntimeMXBean.getInputArguments.asScala
-        .filter(arg => arg.startsWith("--add-opens=") || arg.startsWith("--add-exports="))
-      Seq("crash" -> 73, "recover" -> 0).foreach { case (phase, expected) =>
-        val log = root.resolve(s"$phase.log")
-        val process = new ProcessBuilder(
-          (Seq(java, "-Xmx2g") ++ modules ++ Seq(
-            "-cp",
-            System.getProperty("java.class.path"),
-            "org.openivm.spark.commands.ReservedCreatePairRecoveryDriver",
-            root.toString,
-            phase,
-            point
-          )): _*
-        ).redirectErrorStream(true).redirectOutput(log.toFile).start()
-        try {
-          assert(process.waitFor(300, TimeUnit.SECONDS), s"$phase timed out; see $log")
-          assert(process.exitValue() == expected, s"$phase returned ${process.exitValue()}; see $log")
-        } finally if (process.isAlive) process.destroyForcibly()
-      }
+      PairRecoveryJvm.run("org.openivm.spark.commands.ReservedCreatePairRecoveryDriver", point)
+    }
+  }
+}
+
+private[commands] object PairRecoveryJvm {
+  def run(driver: String, point: String): Unit = {
+    val root = Paths.get("target").toAbsolutePath.resolve(s"reserved-pair-crash-${UUID.randomUUID()}")
+    Files.createDirectories(root)
+    val java = Paths.get(System.getProperty("java.home"), "bin", "java").toString
+    val modules = ManagementFactory.getRuntimeMXBean.getInputArguments.asScala
+      .filter(arg => arg.startsWith("--add-opens=") || arg.startsWith("--add-exports="))
+    Seq("crash" -> 73, "recover" -> 0).foreach { case (phase, expected) =>
+      val log = root.resolve(s"$phase.log")
+      val process = new ProcessBuilder(
+        (Seq(java, "-Xmx2g") ++ modules ++ Seq(
+          "-cp",
+          System.getProperty("java.class.path"),
+          driver,
+          root.toString,
+          phase,
+          point
+        )): _*
+      ).redirectErrorStream(true).redirectOutput(log.toFile).start()
+      try {
+        assert(process.waitFor(300, TimeUnit.SECONDS), s"$phase timed out; see $log")
+        assert(process.exitValue() == expected, s"$phase returned ${process.exitValue()}; see $log")
+      } finally if (process.isAlive) process.destroyForcibly()
     }
   }
 }
