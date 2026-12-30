@@ -415,14 +415,11 @@ private[commands] object ReservedCreate {
       binding: String,
       parentPath: String,
       childPath: String,
-      managedRoot: Option[Path] = None,
-      beforeDiscovery: Pair => Unit = _ => ()
+      managedRoot: Option[Path] = None
   ): Pair =
     RefreshMutex.withLock("hidden-pair:" + StreamingTableMetadata.normalizePath(spark, parentPath)) {
       discoverPair(spark, binding, parentPath, childPath, managedRoot).getOrElse {
         val pair = reservePair(spark, binding, parentPath, childPath)
-        // A CREATE retry must not discover a generation without its input cut.
-        beforeDiscovery(pair)
         val path = discoveryPath(spark, pair.parent.path, managedRoot)
         StreamingTableMetadata.writeNewAtomically(
           path.getFileSystem(spark.sessionState.newHadoopConf()),

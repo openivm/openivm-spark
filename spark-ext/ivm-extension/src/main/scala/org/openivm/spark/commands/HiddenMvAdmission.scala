@@ -84,11 +84,11 @@ private[commands] object HiddenMvAdmission {
     )
     if (discovery.exists(!_.binding.startsWith(Prefix)) || (discovery.isEmpty && !eligible)) return None
     val prior = ReservedCreate.discoverPair(spark, binding(sql), parentPath, childPath, root)
-    val saved = prior.map(pair =>
-      ReservedCreate.recoverInput(spark, pair, key).getOrElse {
-        throw new IllegalStateException("Hidden CREATE reservation has no input cut")
-      }
-    )
+    val saved = prior.flatMap { pair =>
+      val journal = ReservedCreate.recoverInput(spark, pair, key)
+      require(journal.nonEmpty || HiddenMvNames.read(spark, pair).isEmpty, "A started hidden CREATE has no input cut")
+      journal
+    }
     lazy val cut = saved.fold(capture(spark, analyzed))(v => CdfCreateSnapshots.fromJournal(v.sourceCut, v.schemas))
     val split =
       if (saved.isDefined) pinnedSplit(spark, sql, cut)
@@ -99,16 +99,10 @@ private[commands] object HiddenMvAdmission {
       val childScope = scope(spark, child, program, parentScope, None)
       preflight(spark, parentScope, childScope, approval)
       val journal = saved.getOrElse(input(key, -1L, -1L, cut))
-      val pair = prior.getOrElse(
-        ReservedCreate.reserveDiscoverablePair(
-          spark,
-          binding(sql),
-          parentPath,
-          childPath,
-          root,
-          ReservedCreate.recordInput(spark, _, journal)
-        )
-      )
+      val pair =
+        prior.getOrElse(ReservedCreate.reserveDiscoverablePair(spark, binding(sql), parentPath, childPath, root))
+      // No member can write until the discoverable pair has its first journal.
+      ReservedCreate.recordInput(spark, pair, journal)
       val target = HiddenMvTarget.Target(name, child, pair, inputOperation = Some(key))
       execute(spark, target, journal, sql, program, parentScope, childScope, approval)(publish)
     }
