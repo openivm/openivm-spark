@@ -10183,11 +10183,6 @@ case class RefreshMaterializedViewCommand(
             AppendOnlyProjection.analyzeWithResolvedSources(spark, meta.querySql, inputs)
           }
         else None
-      if (profile.recordsEvidence)
-        // A locked file read can lose the catalog that resolved the table name.
-        evidenceQuery = lockedDefinition
-          .filterNot(_ => SqlSettingsDigestInput.hasCatalogOptions(spark))
-          .orElse(RefreshEvidence.analyzedQuery(spark, profile, meta))
       // Keep unlocked handles local to this refresh and separate from resolvedCdf.
       // The schema check resolves the name again. A proven append still
       // requires both the original path and the table identity to match.
@@ -10195,6 +10190,17 @@ case class RefreshMaterializedViewCommand(
         spark.sparkContext.getConf.getBoolean(AppendOnlyProjection.CdfUnionEnabledKey, true) &&
         AppendOnlyProjection.hasUnionAll(meta.querySql) && !SparkTimeTravelSql.hasSnapshotPin(meta.querySql)
       lazy val collectUnion = canBindCdf && !forcedFull && changeFeedSources.size > 1 && appendUnion
+      if (profile.recordsEvidence) {
+        // For a union, retain the input analyses for the two CDF binding checks.
+        // Neither the evidence nor those checks can stand in for the locked cut.
+        evidenceQuery = lockedDefinition
+          .filterNot(_ => SqlSettingsDigestInput.hasCatalogOptions(spark))
+          .orElse {
+            if (collectUnion && !SqlSettingsDigestInput.hasCatalogOptions(spark))
+              Try(AppendOnlyProjection.analyzeByName(spark, meta.querySql, meta.sourceTables)).toOption
+            else RefreshEvidence.analyzedQuery(spark, profile, meta)
+          }
+      }
       def unboundSource(source: String, cause: AnalysisException): IllegalArgumentException =
         new IllegalArgumentException(
           s"CDF source '$source' must be a whole Delta relation or a verified public MV projection",
@@ -11268,8 +11274,15 @@ case class RefreshMaterializedViewCommand(
         refuseLenientFileReads()
 
       // Validate before even a memoized net-zero decision, then reuse the checked relation for feed reads.
-      val projectionRows = projectionFeeds.map { case (source, end) =>
-        source -> projectionSource(source, end, resolvedCdf.get(source).map(_.rows).getOrElse(spark.table(source)))
+      val projectionRows = {
+        lazy val read =
+          StatementRelations.tables(spark, projectionFeeds.keysIterator.filterNot(resolvedCdf.contains).toSeq)
+        projectionFeeds.map { case (source, end) =>
+          val rows = resolvedCdf.get(source).map(_.rows).getOrElse {
+            if (collectUnion) read(source) else spark.table(source)
+          }
+          source -> projectionSource(source, end, rows)
+        }
       }
       verifyQuietWrappers()
       lazy val ordinaryCdf = cdfChangeBatches.filterNot(b => layoutBatches.contains(b.baseTable))
