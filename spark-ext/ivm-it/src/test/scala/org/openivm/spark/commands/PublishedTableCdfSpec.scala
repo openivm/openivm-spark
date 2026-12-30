@@ -147,6 +147,43 @@ class PublishedTableCdfSpec extends IvmParitySpecBase("published-table") with Cd
     assertMvCorrect(out, next)
   }
 
+  it("#177 conflicts with a path append between the parity proof and the metadata commit") {
+    sql("CREATE TABLE pub177_txsrc(k INT) USING DELTA")
+    sql("INSERT INTO pub177_txsrc VALUES (1)")
+    val query = "SELECT k FROM pub177_txsrc"
+    spark.sql(s"CREATE TABLE pub177_tx USING DELTA AS $query")
+    val initial = head("pub177_tx")
+    val ddl     = adopt("pub177_txmv", "pub177_tx", query)
+    val writer  = spark.newSession()
+    val error = intercept[Exception] {
+      CommandConcurrencyInjection.withPublicationPoint(committed =>
+        if (!committed) {
+          writer.sql("SELECT 99 AS k").write.format("delta").mode("append").save(initial.deltaLog.dataPath.toString)
+        }
+      )(sql(ddl))
+    }
+    error.getMessage.toLowerCase should include("concurrent")
+    val current = head("pub177_tx")
+    current.version shouldBe initial.version + 1
+    current.metadata.configuration shouldBe initial.metadata.configuration
+    assertMvCorrect("pub177_tx", "SELECT * FROM VALUES(1),(99) AS t(k)")
+  }
+
+  it("#564 publishes only accepted rows for an input with skipChangeCommits") {
+    sql("CREATE TABLE pub564_skip_src(k INT,v INT) USING DELTA")
+    sql("INSERT INTO pub564_skip_src VALUES (1,10),(2,20)")
+    val query = "SELECT k,v FROM pub564_skip_src WITH ('changeFeedMode'='log','skipChangeCommits'='true')"
+    val ddl   = publish("pub564_skip_mv", "pub564_skip", query).replace("VIEW ", "VIEW IF NOT EXISTS ")
+    sql(ddl)
+    sql("UPDATE pub564_skip_src SET v=90 WHERE k=1")
+    sql("INSERT INTO pub564_skip_src VALUES (3,30)")
+    sql(ddl)
+    refreshMv("pub564_skip_mv")
+    val accepted = "SELECT * FROM VALUES(1,10),(2,20),(3,30) AS t(k,v)"
+    assertMvCorrect("pub564_skip_mv", accepted)
+    assertMvCorrect("pub564_skip", accepted)
+  }
+
   it("#177 fences an independent writer before advancing the publisher") {
     sql("CREATE TABLE pub177_racesrc(k INT) USING DELTA")
     sql("INSERT INTO pub177_racesrc VALUES (1)")

@@ -66,6 +66,78 @@ guard uses the same live ownership, table ID and query-hash checks as
 missing evidence retain normal declaration validation. REFRESH remains
 responsible for input changes.
 
+## Publishing to a plain Delta table and taking over production data
+
+Readers keep their **original Delta table**. A separately named MV owns the
+incremental state; its public projection, not its hidden backing columns, is
+published to a sibling table in one Delta commit. No rename, folder move, or
+DROP/CREATE switch is involved. `DROP MATERIALIZED VIEW` retains the published
+table and its last receipt. Treat that table as read-only between cutovers.
+
+1. Fence all writers (including path writers) and freeze maintenance on the
+   destination. Confirm this is the local managed table at the schema's normal
+   location, **not a shortcut**, alias, stream, MV, or input to the proposed MV.
+   Inventory shortcuts, SQL endpoint and Direct Lake readers, grants and the
+   retention window. Record the ID and location from `DESCRIBE DETAIL dbo.sales`
+   and version from `DESCRIBE HISTORY dbo.sales LIMIT 1`. Retain an independent
+   recovery copy if the rollback window exceeds Delta retention. Use a single
+   state-sync writer and the production source policies, including skip lists.
+2. Use a new MV name, never the existing reader name. Substitute the recorded
+   UUID and version. Without `openivm.publish.takeover` the destination must be
+   absent; omit both properties to keep ordinary MV behavior.
+
+```sql
+CREATE MATERIALIZED VIEW IF NOT EXISTS dbo.sales_mv_v1
+TBLPROPERTIES ('openivm.publish.table' = 'sales',
+               'openivm.publish.takeover' = '<sales-uuid>@<sales-version>')
+REFRESH POLICY INCREMENTAL STRICT
+AS SELECT k, SUM(v) AS total FROM dbo.sales_src GROUP BY k;
+```
+
+3. Verify the original ID, path, grants, schema and files did not change. The
+   engine checks ordered names/types and `EXCEPT ALL` in both directions at the
+   captured cuts; a mismatch leaves `sales` untouched. Verify the receipt in
+   `DESCRIBE DETAIL dbo.sales`: `openivm.publication.originalVersion` is the
+   rollback version, `generation` and `version` (same prefix) identify the MV
+   backing cut, `commit` the publication version, and `refreshId` the latest
+   publication. Refresh with `REFRESH MATERIALIZED VIEW dbo.sales_mv_v1`.
+   Confirm parity, endpoint/shortcut visibility and Direct Lake refresh before
+   enabling the schedule. Keep external writers disabled. Use only table-scoped
+   `OPTIMIZE dbo.sales` and `VACUUM dbo.sales RETAIN 168 HOURS` after the
+   rollback window; increase retention to match reader and recovery SLAs.
+
+For dbt, use `materialized='materialized_view'`, `alias='sales_mv_v1'`,
+`on_query_change='fail'` and the two `tblproperties` above in the model config.
+Let dbt issue the first CREATE so its compiled-query hash is present. Remove
+the full-copy writer from the schedule. Do not use adapter drop/rebuild for
+cutover. Existing external readers still use `sales`; `ref()` names the MV.
+
+**Recovery.** If CREATE stops, replay the identical `IF NOT EXISTS` statement
+with the original guard. After a stopped refresh, retry REFRESH. The MV's
+committed state can be ahead of publication, never use an unacknowledged cut
+as a source. A committed publication records its cursor atomically with the
+rows; an idle refresh advances only metadata. Row-local changes use signed
+backing images when available; deletes use deletion vectors where supported
+or rewrite touched files. A limit or absent feed can require comparing both
+snapshots. Use `REFRESH MATERIALIZED VIEW dbo.sales_mv_v1 FULL` for an explicit
+rebuild when change history has expired. If the identity, schema or external
+write guard fails, stop and reconcile; never advance the guard blindly.
+
+**Changed SQL.** For replaceable external MVs, keep the same properties on
+`CREATE OR REPLACE MATERIALIZED VIEW`. For a managed lakehouse, stop the old
+publisher, record its `generation`, the reader ID and current version, and
+create `sales_mv_v2` with the new query and the same `openivm.publish.table`.
+Replace the takeover property with `openivm.publish.previous` set to
+`<old-generation>@<sales-uuid>@<sales-version>`. This guarded handoff replaces
+the rows in one commit; it requires the same public schema and fences the old
+publisher. Migrate downstream MV dependencies separately before retiring v1.
+
+**Rollback.** Stop publication, confirm no independent writes and the original
+table ID, and drop only the private MV once its dependents are safe. Use
+`RESTORE TABLE dbo.sales TO VERSION AS OF <original-version>` within retention
+if the original rows are needed. Recheck consumers and parity before restarting
+the original writer. Never delete a folder or write through a shortcut.
+
 ## Per-view refresh policy
 
 A refresh policy applies to one materialized view, not to its sources or its

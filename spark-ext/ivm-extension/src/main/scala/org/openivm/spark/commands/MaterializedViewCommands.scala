@@ -975,6 +975,18 @@ private[spark] object CommandConcurrencyInjection {
     if (hook != null) hook()
   }
 
+  private val publicationPoint = new ThreadLocal[Boolean => Unit]
+
+  def withPublicationPoint[A](hook: Boolean => Unit)(body: => A): A = {
+    val previous = publicationPoint.get()
+    publicationPoint.set(hook)
+    try body
+    finally if (previous == null) publicationPoint.remove() else publicationPoint.set(previous)
+  }
+
+  private[commands] def publicationCommit(committed: Boolean): Unit =
+    Option(publicationPoint.get()).foreach(_(committed))
+
   @volatile private var replaceSwap: Boolean => Unit = null
 
   def withReplaceSwapPoint[A](hook: Boolean => Unit)(body: => A): A = synchronized {

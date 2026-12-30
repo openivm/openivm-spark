@@ -294,8 +294,10 @@ private[commands] object PublishedTable {
           current.metadata.id == owner && current.version == source.version,
           "Publisher backing table changed before commit"
         )
+        CommandConcurrencyInjection.publicationCommit(committed = false)
         val version =
           txn.commit(actions, DeltaOperations.Write(SaveMode.Overwrite, Some(txn.metadata.partitionColumns)))
+        CommandConcurrencyInjection.publicationCommit(committed = true)
         require(version == head.version + 1L, "Publication version changed during commit")
         spark.catalog.refreshByPath(path)
       }
