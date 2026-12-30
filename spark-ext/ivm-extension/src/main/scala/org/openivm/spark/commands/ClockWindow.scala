@@ -1244,8 +1244,11 @@ private[commands] object ClockWindow extends PredicateHelper {
       maintain = FeatureGate.clockWindowMaintainedReadsEnabled(spark)
     ).toOption.flatMap { admission =>
       val micros = DateTimeUtils.instantToMicros(now)
+      val hidden = admission.delta.toOption.exists(
+        _.sites.exists(s => s.spine && s.compared.isEmpty && s.slice.isEmpty && s.below.isEmpty)
+      )
       val projection =
-        if (analyzed.output.forall(a => CdfNetChangeGrouping.supports(a.dataType)))
+        if (hidden && analyzed.output.forall(a => CdfNetChangeGrouping.supports(a.dataType)))
           CalendarProjection.plan(spark, analyzed, sources, now, precise = true)
         else None
       freeze(spark, admission.plan, micros).map(Recompute(spark, admission, _, micros, projection))
