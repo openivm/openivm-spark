@@ -59,7 +59,7 @@ private[commands] object LocatedReplace {
     val names = Set(File, Position, "_metadata", CDCReader.CDC_TYPE_COLUMN_NAME)
     val eligible = (allowDistributed || spark.sparkContext.isLocal) && recomputed <= MaxRows &&
       head.checksumOpt.fold(head.numOfFiles)(_.numFiles) <= MaxFiles &&
-      (useVectors(head, spark) || wholeKeys) &&
+      (useVectors(head, spark) || (wholeKeys && !DeletionVectorUtils.deletionVectorsWritable(head))) &&
       conf.getConf(DeltaSQLConf.DELTA_IDEMPOTENT_DML_TXN_APP_ID).isEmpty &&
       conf.getConf(DeltaSQLConf.DELTA_IDEMPOTENT_DML_TXN_VERSION).isEmpty &&
       CDCReader.isCDCEnabledOnTable(head.metadata, spark) &&
