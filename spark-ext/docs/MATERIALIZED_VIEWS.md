@@ -2936,9 +2936,12 @@ input identities and versions, query, clock and subscription state. Reused or
 recovered loads do not establish it.
 
 For a direct DOUBLE-valued `SUM` or `AVG`, the proof bounds summation roundoff
-by the group's non-null count and sum of absolute inputs. It follows aliases
-and values passed through windows or left-side lookups when the group keys
-remain visible. It does not relax comparisons of ranks, computed expressions,
+by the group's non-null count and sum of absolute inputs. The rounding evidence
+and expected public row come from the same evaluation: pruning a sibling
+`COUNT(DISTINCT ...)` could otherwise change the order of addition. When a
+projection or lookup hides the full group key, a visible key can supply
+evidence only if it identifies one replay row. Ambiguous keys compare exactly.
+The proof does not relax comparisons of ranks, computed expressions,
 row multiplicity, or other columns. Changes inside the bound cannot be
 distinguished from rounding by the sum alone.
 
