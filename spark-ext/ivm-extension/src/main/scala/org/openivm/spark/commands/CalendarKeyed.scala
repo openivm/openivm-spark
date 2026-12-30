@@ -475,10 +475,8 @@ private[commands] object CalendarKeyed extends PredicateHelper {
               case j: Join => j.joinType != LeftOuter && !(rolling && j.joinType == Inner)
               case _       => false
             }
-        // Reuse the suffix planner's field-by-field order for STRUCT tie breakers. No unique prefix
-        // is assumed, so every sort key still has to be recoverable from the stored row.
-        val order = if (projectedRank) Some(OrdinalSuffix.Recorded(Nil)) else None
-        Some(OrdinalSuffix.analyze(frozen, clockRank, composite = projectedRank, prefix = order).get)
+        if (projectedRank && clockRank.isEmpty) Some(OrdinalSuffix.keyedRank(frozen).get)
+        else Some(OrdinalSuffix.analyze(frozen, clockRank, composite = projectedRank).get)
       } else None
     val (keys, rows) = UnionRepairKeys
       .repair(

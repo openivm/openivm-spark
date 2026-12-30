@@ -55,7 +55,8 @@ private[commands] final case class OrdinalSuffix(
     fixedRanks: Long = 0L,
     descending: Seq[Boolean] = Nil,
     nullsLast: Seq[Boolean] = Nil,
-    uniquePrefix: Option[Int] = None
+    uniquePrefix: Option[Int] = None,
+    rankWithinPeers: Boolean = false
 ) {
   import DistinctPresence.quote
 
@@ -85,7 +86,8 @@ private[commands] final case class OrdinalSuffix(
   }
 
   private def numbered(saved: DataFrame, changed: DataFrame, offset: Long): DataFrame = {
-    val sort     = order.zipWithIndex.map { case (k, i) => sorted(col(quote(k)), i) }
+    val sort = order.zipWithIndex.map { case (k, i) => sorted(col(quote(k)), i) } ++
+      (if (rankWithinPeers) Seq(col(quote(rank)).asc) else Nil)
     val combined = clock.fold(saved)(_.update(saved)).unionByName(changed)
     val suffix   = if (clock.isEmpty) CompactCdfWrite.forRankedSuffix(combined) else combined
     suffix.withColumn(
@@ -206,12 +208,18 @@ private[commands] object OrdinalSuffix extends PredicateHelper {
   def hiddenKeys(root: LogicalPlan, composite: Boolean, scopedInputs: Boolean, prefix: Option[Prefix]): Seq[Attribute] =
     inspect(root, None, composite, scopedInputs, prefix).flatMap(_.left.toOption).getOrElse(Nil)
 
+  /** A static joined rank can use the order of its retained rows within a visible prefix. */
+  def keyedRank(definition: LogicalPlan): Option[OrdinalSuffix] =
+    inspect(definition, None, composite = true, scopedInputs = false, prefix = Some(Recorded(Nil)), peers = true)
+      .flatMap(_.toOption)
+
   private def inspect(
       definition: LogicalPlan,
       clock: Option[RetainedClock],
       composite: Boolean,
       scopedInputs: Boolean,
-      prefix: Option[Prefix]
+      prefix: Option[Prefix],
+      peers: Boolean = false
   ): Option[Either[Seq[Attribute], OrdinalSuffix]] = scala.util.Try {
     // A REPARTITION, COALESCE or REBALANCE hint only redistributes the rows below it: number the plan without it, as
     // the refresh reads it.
@@ -404,21 +412,49 @@ private[commands] object OrdinalSuffix extends PredicateHelper {
       }
     }))
     val hidden = keys.zip(visibleKey).collect { case (key, shown) if shown.isEmpty => key }
-    if (hidden.nonEmpty) scala.util.Left(hidden)
-    else
+    val visible =
+      if (hidden.isEmpty) visibleKey
+      else visibleKey.zip(keys).takeWhile { case (attrs, key) =>
+        attrs.nonEmpty && supported(key.dataType, composite = true)
+      }.map(_._1)
+    val localRank = hidden.nonEmpty && peers && visible.nonEmpty && nested.isEmpty &&
+      extra.isEmpty && defaultMember.isEmpty && unique.isEmpty &&
+      win.child.exists(_.isInstanceOf[Join]) &&
+      !win.child.exists {
+        case _: Aggregate | _: Union => true
+        case _                       => false
+      }
+    if (hidden.nonEmpty && !localRank) scala.util.Left(hidden)
+    else {
+      // The repair keys lie in this visible ORDER BY prefix. Each group of rows tied on the
+      // prefix is therefore either wholly retained or wholly reread. The stored global rank
+      // orders the former; the original sort (including hidden fields) orders the latter.
+      val plan =
+        if (!localRank) unnumbered
+        else {
+          val groups = keys.take(visible.size).distinct
+          val ranked = win.windowExpressions.map { expr =>
+            expr.transform {
+              case spec: WindowSpecDefinition => spec.copy(partitionSpec = groups)
+            }.asInstanceOf[NamedExpression]
+          }
+          branch.transformDown { case n if n eq win => win.copy(windowExpressions = ranked, partitionSpec = groups) }
+        }
       scala.util.Right(
         OrdinalSuffix(
-          visibleKey.map(attrs => root.output.find(attrs.contains).get.name),
+          visible.map(attrs => root.output.find(attrs.contains).get.name),
           visibleRank.head.name,
-          unnumbered,
+          plan,
           clock,
           extra.isDefined || defaultMember.isDefined,
           if (defaultMember.isDefined) 1L else 0L,
           ordering.map(_.direction == Descending),
           ordering.map(_.nullOrdering == NullsLast),
-          unique
+          unique,
+          localRank
         )
       )
+    }
   }.toOption
 
   /** The output columns of a widened ordering's unique prefix, as a JSON array, that CREATE proved and recorded for

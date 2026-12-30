@@ -835,4 +835,31 @@ class GroupProjectionAffectedKeysCdfSpec extends IvmParitySpecBase("group-projec
     RefreshProfileCatalog.scanAll(spark)
       .count(r => r.viewName.endsWith(view) && r.stepName == "ordinal_suffix_repair") shouldBe 3
   }
+
+  it("orders whole groups by a hidden tie breaker and retains the prior order of untouched groups") {
+    sql("CREATE TABLE ord_root (k INT, hidden STRING, payload STRING) USING DELTA")
+    sql("CREATE TABLE ord_lookup (k INT, label STRING) USING DELTA")
+    sql("INSERT INTO ord_root VALUES (1,'a','z'),(1,'b','b'),(2,'z','a'),(2,'a','y'),(NULL,'z','m'),(NULL,NULL,'z')")
+    sql("INSERT INTO ord_lookup VALUES (1,'left'),(2,'right')")
+    val query =
+      """SELECT CAST(ROW_NUMBER() OVER (ORDER BY a.k DESC NULLS LAST, STRUCT(a.*), b.label) AS BIGINT) AS rn,
+        |       a.k, a.payload, b.label
+        |FROM ord_root a LEFT JOIN ord_lookup b ON b.k = a.k""".stripMargin
+    val view = "ord_peers"
+    sql(s"CREATE MATERIALIZED VIEW $view REFRESH POLICY INCREMENTAL STRICT AS $query")
+    val changes = Seq(
+      "INSERT INTO ord_root VALUES (2,'b','c'),(2,'b','c')",
+      "UPDATE ord_root SET hidden = 'zz' WHERE payload = 'z' AND k = 1",
+      "UPDATE ord_lookup SET k = 1 WHERE k = 2",
+      "DELETE FROM ord_root WHERE k IS NULL AND hidden IS NOT NULL",
+      "UPDATE ord_root SET k = 3 WHERE payload = 'b'"
+    )
+    changes.foreach { change =>
+      sql(change)
+      refreshMv(view)
+      assertMvCorrect(view, query)
+    }
+    RefreshProfileCatalog.scanAll(spark)
+      .count(r => r.viewName.endsWith(view) && r.stepName == "ordinal_suffix_repair") shouldBe changes.size
+  }
 }
