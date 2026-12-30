@@ -35,7 +35,9 @@ private[commands] object CreateOrRefreshStop {
     setup(spark)
     Files.write(
       root.resolve("ids"),
-      (generation(spark, parent)._1 + "\n" + generation(spark, child)._1).getBytes("UTF-8")
+      Seq(generation(spark, parent)._1, generation(spark, child)._1, generation(spark, parent)._2.toString)
+        .mkString("\n")
+        .getBytes("UTF-8")
     )
     spark.sql(s"INSERT INTO $source VALUES (1),(3)")
     val stop = () => Runtime.getRuntime.halt(73)
@@ -99,6 +101,7 @@ class CreateOrRefreshCdfSpec extends RetypeStopRestartScenarios(backing = true) 
       StateSyncWriterLeaseSpec.awaitExpiry(root.resolve("sync"))
       val ids = Files.readAllLines(root.resolve("ids"))
       inDriver(root, 1) { spark =>
+        generation(spark, parent) shouldBe (ids.get(0) -> (ids.get(2).toLong + (if (point == "after") 1L else 0L)))
         spark.sql(ddl(full = true))
         spark.sql(s"REFRESH MATERIALIZED VIEW $child")
         exact(spark)
