@@ -7205,7 +7205,9 @@ case class CreateMaterializedViewCommand(
                         writtenDataTableId = deltaIdentityAt(spark, dataLocation).flatMap(_._1)
                       }
                       // The CREATE's own session: the load's write settings reach no other statement.
-                      val load = MvCommandHelper.withSessionConf(spark, WriteSizing.loadConf(spark, dataTableProps)) {
+                      def loaded = spark.sql(initialQuery).queryExecution.optimizedPlan
+                      val sizing = WriteSizing.loadConf(spark, dataTableProps, loaded)
+                      val load = MvCommandHelper.withSessionConf(spark, sizing) {
                         if (skipCreate) {
                           require(
                             unclaimedCreateData(spark, name, dataIdent, dataLocation, includeNested = true),
@@ -13783,10 +13785,12 @@ case class RefreshMaterializedViewCommand(
                     tagged = true
                     profile.appendStep("slice_input_files", s"files=$files", 0L)
                   }
-                  val rows = CompactCdfWrite.forTaggedUnion(slice.selected(filter).where(filter), current, alreadySized) { writers =>
-                    tagged = true
-                    profile.appendStep("slice_compact_writers", s"writers=$writers", 0L)
-                  }
+                  val rows =
+                    CompactCdfWrite.forTaggedUnion(slice.selected(filter).where(filter), current, alreadySized) {
+                      writers =>
+                        tagged = true
+                        profile.appendStep("slice_compact_writers", s"writers=$writers", 0L)
+                    }
                   overwriteKeySlice(rows, "true", presized = tagged)
                 } else {
                   val rows = slice.selected(filter)
