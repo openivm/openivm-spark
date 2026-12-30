@@ -72,9 +72,19 @@ class RefreshCreationNamespaceSpec extends IvmParitySpecBase("refresh-creation-n
         s"CREATE MATERIALIZED VIEW $target AS " +
           "SELECT k, SUM(v) AS total FROM ns678_restart_source GROUP BY k"
       )
-      sql("INSERT INTO ns678_restart_in.ns678_restart_source VALUES (1, 5), (2, 7)")
       restartSpark()
+      sql("CREATE DATABASE IF NOT EXISTS ns678_restart_in")
+      sql("CREATE DATABASE IF NOT EXISTS ns678_restart_out")
+      val sourceLocation = new File(warehouseDir, "ns678_restart_in.db/ns678_restart_source").toURI.toString
+      sql(
+        s"CREATE TABLE IF NOT EXISTS ns678_restart_in.ns678_restart_source(k INT, v INT) " +
+          s"USING DELTA LOCATION '$sourceLocation'"
+      )
+      val targetId       = spark.sessionState.sqlParser.parseTableIdentifier(target)
+      val targetLocation = MvCatalog.lookup(spark, targetId).get.location
+      sql(s"CREATE TABLE IF NOT EXISTS $target USING DELTA LOCATION '$targetLocation'")
       sql("USE default")
+      sql("INSERT INTO ns678_restart_in.ns678_restart_source VALUES (1, 5), (2, 7)")
 
       refreshMv(target)
       assertMvCorrect(
