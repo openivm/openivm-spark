@@ -1520,7 +1520,10 @@ private[commands] object DeltaInputRefresh {
     }
     val costFull = RefreshCostGuard.configured(spark) && !cut.preserveTarget && !cut.overwrite && !netZero &&
       cut.active.nonEmpty && cut.replaced.isEmpty && cut.recoveryReason.isEmpty && !resume &&
-      program.plan.reason == CalendarRanking.Reason && RefreshCostGuard.chooseFull(
+      program.plan.reason == CalendarRanking.Reason &&
+      // A single append across a date boundary can expire whole partitions without staging keys.
+      !(cut.insertOnly && cut.active.size == 1 && !program.plan.unchanged(previous)) &&
+      RefreshCostGuard.chooseFull(
         spark,
         meta,
         profile,
@@ -1529,7 +1532,8 @@ private[commands] object DeltaInputRefresh {
           StatementSnapshots.at(log, source.version)
         },
         snapshot,
-        cut.active.size
+        cut.active.size,
+        MvCommandHelper.provenTerminalMv(Some(inventory), Set(view), meta.name.identifier)
       )
     if (costFull) cut = cut.copy(overwrite = true, recoveryReason = Some(RefreshCostGuard.Reason))
     val instruction =
