@@ -215,6 +215,7 @@ class AppendStateTargetIndexSpec extends IvmParitySpecBase("append-state-target-
     indexedKeys(dates) shouldBe expected
 
     AppendStateTargetIndex.loadOrSeed(spark, viewKey, location, head, schema, Seq("k"), Some("ts")) shouldBe true
+    AppendStateTargetIndex.loadOrSeed(spark, viewKey, location, head, schema, Seq("k")) shouldBe true
     val dayMicros = 86400000000L
     def timestamps = AppendStateTargetIndex
       .range(
@@ -277,6 +278,37 @@ class AppendStateTargetIndexSpec extends IvmParitySpecBase("append-state-target-
         )
         .get
     ) shouldBe Set(1L, 2L, 3L, 4L, 5L, 6L)
+  }
+
+  it("keeps the sole DATE index through equality-only append updates") {
+    val source = "apti_single_date_src"
+    val view   = "apti_single_date_mv"
+    sql(s"CREATE TABLE $source (k BIGINT, d DATE) USING DELTA")
+    sql(s"INSERT INTO $source VALUES (1, DATE '2026-01-01')").collect()
+    val definition = s"SELECT k,MAX(d) AS d FROM $source $options GROUP BY k"
+    create(view, definition)
+    sql(s"INSERT INTO $source VALUES (1, DATE '2026-01-03'), (2, DATE '2026-01-04')").collect()
+    withGate(true) { shape(refresh(view)) shouldBe "grouped" }
+
+    val location = mvDataLocation(view)
+    val head     = DeltaLog.forTable(spark, new Path(location)).update()
+    val schema   = spark.read.format("delta").load(location).schema
+    val fromDay  = LocalDate.parse("2026-01-03").toEpochDay.toInt
+    val entries = AppendStateTargetIndex
+      .range(
+        spark,
+        MvCommandHelper.metaName(TableIdentifier(view, None)),
+        location,
+        head,
+        schema,
+        Seq("k"),
+        "d",
+        Some(AppendStateTargetIndex.DateBound(fromDay)),
+        None
+      )
+      .get
+    entries should have size 2
+    assertMvCorrect(view, definition.replace(options, ""))
   }
 
   it("reopens the persisted target index after RocksDB handles close") {
