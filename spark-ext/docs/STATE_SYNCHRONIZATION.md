@@ -406,6 +406,49 @@ every object the destination holds, and those that no retained generation and
 no newer snapshot references, before that publication's deletes. The driver
 log records each listing's numbers too.
 
+### Wider V3 rollout gate
+
+[Issue #594](https://github.com/openivm/openivm-spark/issues/594) remains the
+release gate for wider or unattended V3 deployment. V3 is not the default,
+and neither a local passing suite nor automatic V2 overflow is rollout
+approval. Overflow already selects V3 for that capture; do not remove its
+large-state support or change existing roots' formats to implement this gate.
+
+Before expanding deployment, retain evidence for the exact integrated revision
+on Spark 3.5 and 4.1:
+
+- First capture, idle reuse, small changes and fresh compaction: elapsed phase
+  times, store opens, SST bytes read, status calls, uploaded bytes and full
+  read-back bytes. Compare compression choices on identical checkpoints, with
+  strong storage versions and without them. Summed worker I/O time is not
+  elapsed caller time.
+- Cold and warm restore: exact keys/values and no extras, peak local disk and
+  memory, and first publication after restore. Include natural file-count
+  overflow; limit-injection tests do not establish a measured 64-GiB transfer.
+- Interrupted retained appends and two interleaved inputs: capture before seal,
+  recovered exactness, physical dead bytes after reclaim, and unchanged live
+  bytes rewritten while retiring only one input. Logical key deletion alone
+  does not prove physical reclamation.
+- Repeated resets and floor moves: local live bytes and remote live/unreferenced
+  bytes through collection grace, retained generations and reader grace,
+  delayed deletes after writer takeover, missing pages/blocks, destination
+  rewind and failed/partial listings. Preserve refusal and trust-expiry checks.
+- Reader compatibility and replacement drivers: reversible snapshots versus
+  one-way retained writes, explicit opt-in and overflow, and a commit racing
+  restore/lease acquisition. A dirty stale root must refuse; any retry requires
+  proof the local root is unchanged. A transient-download retry is not evidence
+  for this race.
+
+The release owner must record supported reader versions, acceptable caller
+latency, physical retained/remote growth bounds, and driver headroom for the
+deployment's workload. Missing measurements or unmet bounds keep the rollout
+hold in place; they are not waived by a performance fix. Current bounded
+transfer concurrency, caches and per-pass GC deletion limits do not themselves
+bound the entire live state or all physically retained bytes. Completing the
+evidence matrix and accepting those operational limits is separate from
+merging code. Do not mark this gate complete or enable the one-way format on
+the strength of the small-root or entry-count-overflow evidence alone.
+
 ### Rolling back to a build without V3
 
 A build without V3 can take over a root again once the root's newest
