@@ -1160,6 +1160,7 @@ private[commands] object ClockWindow extends PredicateHelper {
       if (
         !input.regional || !input.rowsProven || input.checkOutput || input.originalTables.nonEmpty ||
         input.reconcileOwners || input.agedPrior.nonEmpty ||
+        input.batches.map(_.baseTable).distinct.size != input.batches.size ||
         input.policies.values.exists(_.mode != "log")
       ) return false
       val projection = slidingProjection.getOrElse(return false)

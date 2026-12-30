@@ -120,7 +120,9 @@ class SlidingClockCostSpec extends IvmParitySpecBase("sliding-clock-cost") with 
         else
           spark.read
             .parquet(
-              added.map(file => DeltaFileOperations.absolutePath(log.dataPath.toString, file.path).toString): _*
+              added.toIndexedSeq.map(file =>
+                DeltaFileOperations.absolutePath(log.dataPath.toString, file.path).toString
+              ): _*
             )
             .count()
       val result =
