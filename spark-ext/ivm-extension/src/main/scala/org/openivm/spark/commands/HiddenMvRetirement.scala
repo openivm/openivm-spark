@@ -127,6 +127,7 @@ private[commands] object HiddenMvRetirement {
   }
 
   private def withGuard[A](spark: SparkSession, owned: HiddenMvTarget.Target, parent: MvMetadata)(body: => A): A = {
+    require(HiddenMvTarget.owner(owned.owner).isEmpty, "Cannot retire a hidden pair during its own publication")
     require(
       MvCommandHelper.mvLockKeys(spark, owned.owner, Some(parent)).exists(RefreshMutex.writeHeldByCurrentThread),
       "Hidden pair retirement requires its owner lock"

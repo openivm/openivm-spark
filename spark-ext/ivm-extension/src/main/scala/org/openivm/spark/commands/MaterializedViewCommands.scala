@@ -3292,8 +3292,8 @@ private[commands] object MvCommandHelper {
         }
     }
     val claimed =
-      (!(own && name == dataIdent) && MvCatalog.relationExists(spark, sqlIdent(name))) ||
-        (!own && MvCatalog.relationExists(spark, sqlIdent(dataIdent))) ||
+      (!(own && name == dataIdent) && MvCatalog.relationExists(spark, name.quotedString)) ||
+        (!own && MvCatalog.relationExists(spark, dataIdent.quotedString)) ||
         MvCatalog.lookupForRelation(spark, name).isDefined ||
         MvCatalog.list(spark).exists(m => claims(new Path(m.location))) || hasRegistration ||
         hasOtherCatalogRegistration
@@ -6322,7 +6322,9 @@ case class CreateMaterializedViewCommand(
         "Recovery needs a fresh Delta location and matching layout"
       )
     }
-    if (replaced.isEmpty && archived.isEmpty && usesBackingDataTable && MvCatalog.relationExists(spark, sqlIdent(name)))
+    if (
+      replaced.isEmpty && archived.isEmpty && usesBackingDataTable && MvCatalog.relationExists(spark, name.quotedString)
+    )
       throw new AnalysisException("TABLE_OR_VIEW_ALREADY_EXISTS", Map("relationName" -> sqlIdent(name)))
     val hiddenTarget = HiddenMvTarget.active(name)
     val hiddenParent = HiddenMvParent.activeCreate(name)

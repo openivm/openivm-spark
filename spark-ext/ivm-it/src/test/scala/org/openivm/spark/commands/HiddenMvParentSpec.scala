@@ -49,6 +49,8 @@ class HiddenMvParentSpec extends IvmParitySpecBase("hidden-mv-parent") with CdfM
         )
       )
       val target = HiddenMvTarget.Target(parent, child, pair, inputOperation = Some(operation))
+      FabricLakehouseCatalog.reportDeltaPathsAsTables(spark)
+      assert(MvCatalog.relationExists(spark, s"`delta`.`${pair.child.path}`"))
       HiddenMvTarget.withOwner(spark, target, micros) {
         val consumed = HiddenMvTarget(spark, target) {
           CreateMaterializedViewCommand(
@@ -61,6 +63,7 @@ class HiddenMvParentSpec extends IvmParitySpecBase("hidden-mv-parent") with CdfM
             refreshPolicy = RefreshPolicy.IncrementalStrict,
             inputDefaults = false
           ).run(spark)
+          assert(MvCatalog.lookupStored(spark, child).get.usesBackingDataTable)
           HiddenMvTarget.consumption(spark, child, micros)
         }
         sql(s"INSERT INTO $source VALUES (1, 7), (3, 99)")
@@ -105,6 +108,7 @@ class HiddenMvParentSpec extends IvmParitySpecBase("hidden-mv-parent") with CdfM
         intercept[IllegalArgumentException](RefreshMaterializedViewCommand(child).run(spark))
         intercept[IllegalArgumentException](RefreshMaterializedViewCommand(parent).run(spark))
         intercept[IllegalArgumentException](DropMaterializedViewCommand(parent, ifExists = false).run(spark))
+        HiddenMvRetirement.requireLive(spark, pair)
         val before = MvCatalog.lookupStored(spark, parent)
         publish()
         assert(MvCatalog.lookupStored(spark, parent) == before)
