@@ -3943,7 +3943,13 @@ move a pre-existing unregistered, logless directory to
 keeps the original contents there; if the folder or registration changes,
 it refuses and restores the directory when its public name is still free.
 It does not traverse links or clean occupied ABFS paths: OneLake shortcuts
-look like ordinary folders to Hadoop. Promotion never clears a new claimant.
+look like ordinary folders to Hadoop. Quarantine is local-only, not an HDFS feature.
+A fresh staged ABFS load refuses an occupied destination before writing data;
+verify ownership and shortcut status before manually removing anything.
+Promotion still refuses a new claimant. A registered MV's DROP checks its
+owned storage for absence before and after catalog cleanup, polling for up
+to five seconds per check without deleting again. A plain Spark DROP gives a
+later CREATE no OpenIVM ownership proof.
 A cancelled load therefore never exposes an
 empty public Delta log to Fabric auto-discovery. An already occupied, unproven
 public name is not dropped. Non-managed deployments retain concurrent path CTAS.

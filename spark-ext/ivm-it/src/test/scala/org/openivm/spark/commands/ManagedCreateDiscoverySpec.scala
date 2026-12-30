@@ -10,12 +10,14 @@ import org.apache.spark.sql.types.StructType
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 object ManagedCreateDiscoveryDisk {
+  @volatile var opaqueStore             = false
   @volatile var onMkdir: Path => Unit   = (_: Path) => ()
   @volatile var onMissing: Path => Unit = (_: Path) => ()
   @volatile var onLog: Path => Unit     = (_: Path) => ()
 }
 
 class ManagedCreateDiscoveryDisk extends LocalFileSystem {
+  override def getScheme: String = if (ManagedCreateDiscoveryDisk.opaqueStore) "abfss" else super.getScheme
   override def exists(path: Path): Boolean = {
     val exists = super.exists(path)
     if (!exists) ManagedCreateDiscoveryDisk.onMissing(path)
@@ -111,6 +113,31 @@ class ManagedCreateDiscoverySpec extends IvmParitySpecBase("managed-create-disco
         spark.read.parquet(retained.toIndexedSeq: _*).collect().toList shouldBe List(org.apache.spark.sql.Row(99))
       }
     }
+  }
+
+  it("refuses an occupied opaque destination before the staged data write") {
+    val view = "mcd_opaque"
+    val src  = "mcd_opaque_src"
+    val path = new Path(s"$warehouseDir/Tables/$view")
+    val fs   = path.getFileSystem(spark.sessionState.newHadoopConf())
+    fs.mkdirs(path) shouldBe true
+    val keep = new Path(path, "keep")
+    fs.create(keep, false).close()
+    sql(s"CREATE TABLE $src(k INT) USING DELTA")
+    val wrote = new AtomicBoolean()
+    ManagedCreateDiscoveryDisk.opaqueStore = true
+    try {
+      val error = intercept[Exception] {
+        CommandConcurrencyInjection.withBeforeCreateDataWrite { wrote.set(true) } {
+          sql(s"CREATE MATERIALIZED VIEW $view AS SELECT k FROM $src").collect()
+        }
+      }
+      error.getMessage should include("It may be a shortcut")
+      error.getMessage should include(path.toString)
+      wrote.get() shouldBe false
+    } finally ManagedCreateDiscoveryDisk.opaqueStore = false
+    fs.exists(keep) shouldBe true
+    spark.catalog.tableExists(view) shouldBe false
   }
 
   it("refuses a shortcut-like public directory without moving its pointer or target files") {
