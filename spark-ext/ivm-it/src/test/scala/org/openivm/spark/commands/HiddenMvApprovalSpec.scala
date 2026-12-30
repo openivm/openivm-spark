@@ -67,10 +67,11 @@ class HiddenMvApprovalSpec extends IvmParitySpecBase("hidden-mv-approval") with 
               HiddenMvTarget(spark, target.copy(clockMicros = Some(micros + 1L)))(fail("changed clock ran"))
             }
             sql("INSERT INTO hma_source VALUES (3, 30)")
-            val ownerCut      = CdfCreateSnapshots.capture(spark, names, schemas, Nil, plan)
-            val frozen        = ClockWindow.freeze(spark, plan, micros).get
-            val ownerRows     = ownerCut.initialRows(spark, frozen)
-            val expectedOwner = cut.initialRows(spark, frozen)
+            val ownerCut = CdfCreateSnapshots.capture(spark, names, schemas, Nil, plan)
+            val ownerRows = EvaluationClock.scoped(spark) {
+              ownerCut.initialRows(spark, ClockWindow.freeze(spark, plan, EvaluationClock.now()).get)
+            }
+            val expectedOwner = cut.initialRows(spark, ClockWindow.freeze(spark, plan, micros).get)
             assert(ownerRows.exceptAll(expectedOwner).count() == 0L)
             assert(expectedOwner.exceptAll(ownerRows).count() == 0L)
             HiddenMvTarget(spark, target) {
