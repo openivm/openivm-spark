@@ -21,7 +21,7 @@ import org.apache.spark.sql.catalyst.plans.logical.{
   SubqueryAlias,
   Window
 }
-import org.apache.spark.sql.functions.{col, count, lit, udf, when}
+import org.apache.spark.sql.functions.{col, count, first, lit, struct, udf, when}
 import org.apache.spark.sql.types.{DoubleType, StructField}
 import org.openivm.spark.common.FloatingPointBits
 
@@ -218,55 +218,51 @@ private[commands] object FloatingSums {
       ClockedCdf.sameColumns(columns(stored.schema.fields.toSeq), columns(public)),
       "Cannot verify a changed clocked baseline schema"
     )
-    // A lookup may duplicate a group. Match the evidence by the complete grouping key,
-    // then compare the original bags, including duplicate rows and every unbounded output.
     def quoted(name: String) = s"`${name.replace("`", "``")}`"
     val sums                 = derivation.bounded
-    val keys                 = derivation.keys
-    def key(rows: DataFrame, a: Attribute) =
-      FloatingPointBits.comparable(rows.col(quoted(a.name)), a.dataType)
-    val candidates = derived
-      .select(
-        keys.zipWithIndex.map { case (a, i) => key(derived, a).as(s"k$i") } ++
-          sums.zipWithIndex.flatMap { case (b, i) =>
-            Seq(
-              derived.col(quoted(b.column.name)).as(s"v$i"),
-              derived.col(quoted(b.count)).as(s"n$i"),
-              derived.col(quoted(b.magnitude)).as(s"m$i")
-            )
-          }: _*
+    val witness = struct(sums.zipWithIndex.flatMap { case (b, i) =>
+      Seq(
+        derived.col(quoted(b.column.name)).as(s"v$i"),
+        derived.col(quoted(b.count)).as(s"n$i"),
+        derived.col(quoted(b.magnitude)).as(s"m$i")
       )
-    // A projected subset or expression of the original grouping key need not be unique. Use a rounding
-    // witness only for a singleton in this pinned replay; all ambiguous keys retain exact bag comparison.
-    val evidence = (if (!derivation.partialKey) candidates.distinct()
-                    else {
-                      val partition =
-                        org.apache.spark.sql.expressions.Window.partitionBy(keys.indices.map(i => col(s"k$i")): _*)
-                      candidates
-                        .withColumn("copies", count(lit(1)).over(partition))
-                        .where(col("copies") === 1)
-                        .drop("copies")
-                    }).alias("e")
-    val held = stored.alias("s")
-    val pairs = held.join(
-      evidence,
-      keys.zipWithIndex
-        .map { case (a, i) =>
-          key(held, a) <=> evidence.col(s"k$i")
-        }
-        .reduce(_ && _),
-      "left_outer"
-    )
-    val normalized = pairs.select(public.map { field =>
-      val value = held.col(quoted(field.name))
-      val i     = sums.indexWhere(_.column.name == field.name)
-      if (i < 0) value
-      else {
-        val close = if (sums(i).average) averageWithin else sumWithin
-        val total = evidence.col(s"v$i")
-        when(close(value, total, evidence.col(s"n$i"), evidence.col(s"m$i")), total).otherwise(value).as(field.name)
-      }
     }: _*)
-    ClockedCdf.differs(normalized, derived.select(public.map(f => derived.col(quoted(f.name))): _*))
+    def tagged(rows: DataFrame, replay: Boolean): DataFrame = {
+      val values = public.zipWithIndex.map { case (f, i) => rows.col(quoted(f.name)).as(s"p$i") }
+      rows.select((values ++ Seq(lit(replay).as("replay"), (if (replay) witness else lit(null)).as("e"))): _*)
+    }
+    // Keep the rounding witness and the public row from the same evaluation. A separate projection can
+    // prune COUNT(DISTINCT), change the addition order, and compare two legal sums bit-for-bit.
+    val partition = org.apache.spark.sql.expressions.Window.partitionBy(derivation.keys.map { a =>
+      val i = public.indexWhere(_.name == a.name)
+      FloatingPointBits.comparable(col(s"p$i"), a.dataType)
+    }: _*)
+    val both      = tagged(stored, replay = false).union(tagged(derived, replay = true))
+    val candidate = first(col("e"), ignoreNulls = true).over(partition)
+    val attested = both.withColumn(
+      "w",
+      if (derivation.partialKey)
+        when(count(col("e")).over(partition) === 1, candidate)
+      else candidate
+    )
+    val normalized = public.zipWithIndex.map { case (field, j) =>
+      val value = col(s"p$j")
+      val i     = sums.indexWhere(_.column.name == field.name)
+      val checked =
+        if (i < 0) value
+        else {
+          val close = if (sums(i).average) averageWithin else sumWithin
+          val total = col(s"w.v$i")
+          when(!col("replay") && close(value, total, col(s"w.n$i"), col(s"w.m$i")), total).otherwise(value)
+        }
+      FloatingPointBits.comparable(checked, field.dataType).as(s"p$j")
+    }
+    val copies = attested
+      .groupBy(normalized: _*)
+      .agg(
+        count(when(col("replay"), 1)).as("expected"),
+        count(when(!col("replay"), 1)).as("stored")
+      )
+    ClockedCdf.nonEmpty(copies.where(col("expected") =!= col("stored")))
   }
 }
