@@ -79,7 +79,7 @@ can reuse the old rows read during key repair. Deletion vectors use row
 positions to avoid rereading data files. Without deletion vectors, repairs
 that delete complete keys can retire fully removed files and reread only
 touched files that still contain live rows. This includes distributed
-window and left-join repairs when the target checksum and measured output
+window and left-join repairs when the target snapshot and measured output
 fit the smaller of the file-open and scan-partition byte budgets and Delta
 collects file row counts.
 Survivors are rewritten as data, not as changes. A bounded replacement and
