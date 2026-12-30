@@ -36,11 +36,11 @@ class WindowOwnerKeysCdfSpec extends IvmParitySpecBase("window-owner-keys") with
                   |)
                   |SELECT owner, COUNT(*) AS n, SUM(CASE WHEN v > 0 THEN 1 ELSE 0 END) AS active
                   |FROM ranked WHERE rn = 1 GROUP BY owner""".stripMargin
-    sql(s"CREATE MATERIALIZED VIEW owners $policy AS $query")
-    sql(s"CREATE MATERIALIZED VIEW totals $policy AS SELECT * FROM owners")
+    sql(s"CREATE MATERIALIZED VIEW reading_groups $policy AS $query")
+    sql(s"CREATE MATERIALIZED VIEW totals $policy AS SELECT * FROM reading_groups")
     def verify(): Unit = {
       refreshMv("history")
-      check("owners", query, WindowPartitionKeys.Step)
+      check("reading_groups", query, WindowPartitionKeys.Step)
       refreshMv("totals")
       assertMvCorrect("totals", query)
     }
