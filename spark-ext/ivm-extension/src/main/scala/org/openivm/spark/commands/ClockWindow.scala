@@ -1254,6 +1254,21 @@ private[commands] object ClockWindow extends PredicateHelper {
       freeze(spark, admission.plan, micros).map(Recompute(spark, admission, _, micros, projection))
     }
 
+  private[commands] def clockOnlyRegion(
+      spark: SparkSession,
+      analyzed: LogicalPlan,
+      sources: Seq[String],
+      from: Long,
+      to: Long
+  ): Option[ClockDelta.Region] =
+    WindowRefreshSources.resolve(spark, sources).flatMap { sourceOf =>
+      val inlined = InlineCTE(alwaysInline = true)(analyzed)
+      ClockDelta
+        .analyze(inlined, sourceOf, clockConstants(inlined, nullExtended = false))
+        .toOption
+        .flatMap(ClockDelta.clockOnlyRegion(spark, _, from, to).toOption)
+    }
+
   /** The output columns of `plan` that hold one clock value in every row, with that value. Each is defined by a
     * projection of the clock and constants alone, such as a one-row CTE of instants, and reaches the output through
     * projections, filters, inner joins, GROUP BY keys and windows, never from a side that an outer join extends with
