@@ -5288,7 +5288,11 @@ case class CreateMaterializedViewCommand(
     * on it: the same registration, with no interrupted replacement to recover, no Delta input policy and no scope
     * approval to validate. A registration whose relations are gone refuses as the guard refuses it.
     */
-  private def restatedView(spark: SparkSession, profile: RefreshProfile, restated: MaterializedViewReplacement.Restatement): Option[MvMetadata] =
+  private def restatedView(
+      spark: SparkSession,
+      profile: RefreshProfile,
+      restated: MaterializedViewReplacement.Restatement
+  ): Option[MvMetadata] =
     if (
       !ifNotExists || orReplace || replacing.nonEmpty || sourceOptions.nonEmpty || DeltaInputPlan.required(spark) ||
       (FeatureGate.extendedStatsDisabledOnExistingViews(spark) && FeatureGate.extendedStatsStampable(spark)) ||
@@ -5301,8 +5305,13 @@ case class CreateMaterializedViewCommand(
           Try {
             ShowRefreshEligibilityCommand(name, hash.get).evaluate[Option[MvMetadata]](spark, Some(restated.meta))(
               (_, _) => None,
-              (live, _, _) => Some(live).filter(m => m == restated.meta &&
-                !m.properties.contains(MaterializedViewReplacement.JournalKey) && !m.properties.contains(DeltaSourcePolicy.Property))
+              (live, _, _) =>
+                Some(live).filter(m =>
+                  m == restated.meta &&
+                    !m.properties.contains(MaterializedViewReplacement.JournalKey) && !m.properties.contains(
+                      DeltaSourcePolicy.Property
+                    )
+                )
             )
           }.toOption.flatten.map { meta =>
             if (restated.consumedCut) profile.appendStep("create_guard_eligible_cut", "", 0L)
@@ -5310,10 +5319,13 @@ case class CreateMaterializedViewCommand(
           }
         } else {
           ensureSystemTables(spark, ChangePropagationFactory.forSession(spark).requiresDmlInterception)
-          MvCatalog.lookupForRelation(spark, name).filter { live =>
-            live == restated.meta && !live.properties.contains(MaterializedViewReplacement.JournalKey) &&
-            !live.properties.contains(DeltaSourcePolicy.Property)
-          }.map(MaterializedViewLifecycle.requireAttached(spark, name, _))
+          MvCatalog
+            .lookupForRelation(spark, name)
+            .filter { live =>
+              live == restated.meta && !live.properties.contains(MaterializedViewReplacement.JournalKey) &&
+              !live.properties.contains(DeltaSourcePolicy.Property)
+            }
+            .map(MaterializedViewLifecycle.requireAttached(spark, name, _))
         }
       }
 
@@ -7909,7 +7921,7 @@ case class ShowRefreshEligibilityCommand(name: TableIdentifier, expectedQueryHas
       eligible: (MvMetadata, String, String) => A
   ): A = {
     import MvCommandHelper._
-    val target = sqlIdent(name)
+    val target   = sqlIdent(name)
     val lockKeys = mvLockKeys(spark, name, observed)
     RefreshMutex.withLocks(lockKeys, Seq.empty) {
       MvCatalog.lookupReadOnly(spark, name) match {

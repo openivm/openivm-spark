@@ -61,11 +61,11 @@ class RestatementFastPathCdfSpec extends IvmParitySpecBase("restatement-fast-pat
     sql("CREATE TABLE rfp_hash_src (k INT, v BIGINT) USING DELTA")
     sql("INSERT INTO rfp_hash_src VALUES (1, 4)")
     val query = summed("rfp_hash_src")
-    val view = "rfp_hash"
+    val view  = "rfp_hash"
     restate(view, query)
     val (matched, _) = created(profiled(view)(restate(view, query)))
     matched should contain("create_guard_eligible_cut")
-    sql(s"ALTER TABLE $view SET TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}'='other')")
+    sql(s"ALTER VIEW $view SET TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}'='other')")
     val (mismatch, _) = created(profiled(view)(restate(view, query)))
     mismatch should contain(discovery)
     mismatch should not contain "create_guard_eligible_cut"

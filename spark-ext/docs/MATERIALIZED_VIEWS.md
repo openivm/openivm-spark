@@ -57,7 +57,14 @@ For an exact restatement, a matching live source fingerprint also rules out a
 source-type rebuild. An outer SELECT with explicit non-CDF aliases does not
 need a separate query analysis to identify its output names. A caller's query
 hash alone never establishes that a declaration matches.
-REFRESH remains responsible for input changes.
+
+With synchronous state publication, a hash-bearing declaration over ordinary
+CDF tables can skip history reconciliation when each live Delta identity still
+matches and each input is exactly at the version the view has consumed. The
+guard uses the same live ownership, table ID and query-hash checks as
+`SHOW OPENIVM REFRESH ELIGIBILITY`. Managed inputs, pending input changes and
+missing evidence retain normal declaration validation. REFRESH remains
+responsible for input changes.
 
 ## Per-view refresh policy
 

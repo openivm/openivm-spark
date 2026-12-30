@@ -115,7 +115,9 @@ private[commands] object FullSourceSnapshot {
     val input = SqlSettingsDigestInput(spark)
     def matches(settings: Map[String, String]): Boolean =
       settingsDigest(spark.version, settings, ignoreBinaryOutputStyle = false, ignorePartitionSizing = false) == stored
-    matches(input) || SqlSettingsDigestInput.registrations(spark, input).exists(settings => settings != input && matches(settings))
+    matches(input) || SqlSettingsDigestInput
+      .registrations(spark, input)
+      .exists(settings => settings != input && matches(settings))
   }
 
   def settingsDigest(
