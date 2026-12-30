@@ -30,7 +30,103 @@ import org.openivm.spark.streaming.{StreamingDependencyWitness, StreamingTableMe
   * never publishing the existing rows.
   */
 private[commands] object ReservedCreate {
-  val Key = "openivm.create.reservedGeneration"
+  val Key     = "openivm.create.reservedGeneration"
+  val PairKey = "openivm.create.reservedPair"
+
+  final case class Member(path: String, tableId: String, writeToken: String)
+  final case class Pair(token: String, binding: String, parent: Member, child: Member)
+
+  private def pairPath(spark: SparkSession, token: String): Path = {
+    require(UUID.fromString(token).toString == token, "Invalid CREATE pair token")
+    new Path(LakehouseRoots.workRoot(spark), s"_ivm/create-reservations/pairs/$token")
+  }
+
+  private def pairBytes(spark: SparkSession, pair: Pair): Array[Byte] = {
+    val owner   = OpenIvmStateSync.publicationBinding(spark)
+    val members = Seq(pair.parent, pair.child)
+    require(pair.binding.nonEmpty, "Missing CREATE pair binding")
+    members.foreach { member =>
+      require(
+        member.path == StreamingTableMetadata.normalizePath(spark, member.path) &&
+          UUID.fromString(member.tableId).toString == member.tableId &&
+          UUID.fromString(member.writeToken).toString == member.writeToken,
+        "Invalid CREATE pair member"
+      )
+    }
+    require(
+      members.map(_.tableId).distinct.size == 2 && members.map(_.writeToken).distinct.size == 2 &&
+        pair.parent.path != pair.child.path &&
+        !pair.parent.path.startsWith(pair.child.path.stripSuffix("/") + "/") &&
+        !pair.child.path.startsWith(pair.parent.path.stripSuffix("/") + "/"),
+      "CREATE pair members must have disjoint paths and identities"
+    )
+    json.writeValueAsBytes(
+      Array(
+        Array(
+          "pair-v1",
+          pair.token,
+          pair.binding,
+          FeatureGate.catalogBackend(spark),
+          owner.destination.getOrElse(owner.localRoot),
+          owner.guarded.toString
+        ),
+        Array(pair.parent.path, pair.parent.tableId, pair.parent.writeToken),
+        Array(pair.child.path, pair.child.tableId, pair.child.writeToken)
+      )
+    )
+  }
+
+  /** Reserves both physical identities before either member writes. The lifecycle journal keeps the returned token;
+    * recovery loads that same reservation instead of allocating a new child for an already written parent.
+    */
+  def reservePair(spark: SparkSession, binding: String, parentPath: String, childPath: String): Pair = {
+    def member(path: String): Member =
+      Member(StreamingTableMetadata.normalizePath(spark, path), UUID.randomUUID().toString, UUID.randomUUID().toString)
+    val pair  = Pair(UUID.randomUUID().toString, binding, member(parentPath), member(childPath))
+    val bytes = pairBytes(spark, pair)
+    Seq(pair.parent, pair.child).foreach { member =>
+      val log = DeltaLog.forTable(spark, new Path(member.path))
+      require(log.update().version == -1L && emptyTarget(spark, log.dataPath), "CREATE pair requires empty targets")
+    }
+    val path = pairPath(spark, pair.token)
+    StreamingTableMetadata.writeNewAtomically(path.getFileSystem(spark.sessionState.newHadoopConf()), path, bytes)
+    pair
+  }
+
+  def recoverPair(
+      spark: SparkSession,
+      token: String,
+      binding: String,
+      parentPath: String,
+      childPath: String
+  ): Pair = {
+    val path = pairPath(spark, token)
+    val fs   = path.getFileSystem(spark.sessionState.newHadoopConf())
+    require(fs.getFileStatus(path).getLen <= 65536L, "Oversized CREATE pair reservation")
+    val in = json.getFactory.createParser(fs.open(path): java.io.InputStream)
+    val saved =
+      try {
+        val node = json.readTree[JsonNode](in)
+        require(in.nextToken() == null, "Trailing CREATE pair reservation content")
+        node
+      } finally in.close()
+    require(
+      saved != null && saved.isArray && saved.size() == 3 &&
+        (0 until 3).forall(i => saved.get(i).isArray && saved.get(i).size() == (if (i == 0) 6 else 3)) &&
+        (0 until 3).forall(i => (0 until saved.get(i).size()).forall(j => saved.get(i).get(j).isTextual)),
+      "Invalid CREATE pair reservation"
+    )
+    def member(index: Int): Member =
+      Member(saved.get(index).get(0).asText(), saved.get(index).get(1).asText(), saved.get(index).get(2).asText())
+    val pair = Pair(token, binding, member(1), member(2))
+    require(
+      pair.parent.path == StreamingTableMetadata.normalizePath(spark, parentPath) &&
+        pair.child.path == StreamingTableMetadata.normalizePath(spark, childPath) &&
+        matches(spark, path, pairBytes(spark, pair)),
+      "CREATE pair declaration or owner changed"
+    )
+    pair
+  }
 
   private def receipt(spark: SparkSession, path: String, token: String): Path = {
     require(UUID.fromString(token).toString == token, "Invalid CREATE write token")
@@ -116,13 +212,25 @@ private[commands] object ReservedCreate {
       clusters: Seq[String],
       required: Set[String],
       binding: String,
-      witnessBinding: String
+      witnessBinding: String,
+      pair: Option[Pair] = None
   ): DataFrame = {
     val log  = DeltaLog.forTable(spark, new Path(path))
     val base = log.update()
     require(base.version == -1L && emptyTarget(spark, log.dataPath), "Reserved CREATE requires an empty target")
-    val token    = properties(CreateCommitReceipt.TokenKey)
-    val id       = UUID.randomUUID().toString
+    val token = properties(CreateCommitReceipt.TokenKey)
+    val reserved = pair.map { group =>
+      require(group.binding == binding, "CREATE pair binding differs")
+      require(matches(spark, pairPath(spark, group.token), pairBytes(spark, group)), "Missing CREATE pair reservation")
+      val normalized = StreamingTableMetadata.normalizePath(spark, path)
+      val member = Seq(group.parent, group.child)
+        .find(_.path == normalized)
+        .getOrElse(throw new IllegalArgumentException("Target is not a CREATE pair member"))
+      require(member.writeToken == token, "CREATE pair write token differs")
+      member
+    }
+    require(!properties.contains(PairKey), "Reserved CREATE pair property")
+    val id       = reserved.map(_.tableId).getOrElse(UUID.randomUUID().toString)
     val intent   = receipt(spark, path, token)
     val intentFs = intent.getFileSystem(spark.sessionState.newHadoopConf())
     val witness = properties
@@ -155,7 +263,9 @@ private[commands] object ReservedCreate {
     val spec =
       if (clusters.isEmpty) None
       else Some(ClusterBySpec(clusters.map(c => Expressions.column(s"`${c.replace("`", "``")}`"))))
-    val configured = DeltaConfigs.validateConfigurations(properties.updated(Key, binding))
+    val configured = DeltaConfigs.validateConfigurations(
+      properties.updated(Key, binding) ++ pair.map(group => PairKey -> group.token)
+    )
     val props =
       if (spec.nonEmpty) configured ++ ClusteredTableUtils.getTableFeatureProperties(configured) else configured
     val mode    = SaveMode.ErrorIfExists
