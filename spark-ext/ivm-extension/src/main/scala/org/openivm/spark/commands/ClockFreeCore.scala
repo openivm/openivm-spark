@@ -62,13 +62,24 @@ private[commands] object ClockFreeCore {
     val core   = boundary(plan).filter(p => !clockRow(p) && p.output.nonEmpty).getOrElse(return None)
     val parsed = spark.sessionState.sqlParser.parseQuery(querySql)
     def span(p: LogicalPlan): Option[String] = for {
-      sql  <- p.origin.sqlText if sql == querySql
       from <- p.origin.startIndex
-      end  <- p.origin.stopIndex if from >= 0 && end >= from && end < sql.length
-    } yield sql.substring(from, end + 1)
+      end  <- p.origin.stopIndex if from >= 0 && end >= from && end < querySql.length
+    } yield querySql.substring(from, end + 1)
+    def start(p: LogicalPlan): Option[Int] = p.origin.startIndex.orElse {
+      for {
+        line <- p.origin.line if line >= 1
+        column <- p.origin.startPosition if column >= 0
+        lines = querySql.split("\n", -1) if line <= lines.length && column <= lines(line - 1).length
+      } yield lines.take(line - 1).map(_.length + 1).sum + column
+    }
+    def definition(p: LogicalPlan): LogicalPlan = p match {
+      case s: SubqueryAlias => definition(s.child)
+      case p: Project if p.projectList == p.child.output => definition(p.child)
+      case _ => p
+    }
     val prefix = parsed match {
       case w: UnresolvedWith =>
-        w.child.origin.startIndex.filter(i => i > 0 && i < querySql.length).map(querySql.substring(0, _))
+        start(w.child).filter(i => i > 0 && i < querySql.length).map(querySql.substring(0, _))
       case _ => None
     }
     def unwrap(p: LogicalPlan): Seq[LogicalPlan] = p match {
@@ -90,7 +101,7 @@ private[commands] object ClockFreeCore {
           val candidate = InlineCTE(alwaysInline = true)(
             spark.sessionState.executePlan(spark.sessionState.sqlParser.parseQuery(sql)).analyzed
           )
-          if (!hasClock(candidate) && layout(candidate) == layout(core) && candidate.sameResult(core))
+          if (!hasClock(candidate) && layout(candidate) == layout(core) && definition(candidate).sameResult(definition(core)))
             Some(new Split(sql, core, plan))
           else None
         } catch { case _: AnalysisException => None }

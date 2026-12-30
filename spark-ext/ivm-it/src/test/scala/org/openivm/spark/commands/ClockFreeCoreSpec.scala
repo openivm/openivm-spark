@@ -25,7 +25,7 @@ class ClockFreeCoreSpec extends IvmParitySpecBase("clock-free-core") with CdfMod
     split.bind(pinned.selectExpr("total", "kind").queryExecution.analyzed) shouldBe None
   }
 
-  it("does not lift a clock filter through a window or treat a data join as a singleton clock") {
+  it("does not lift a clock filter through an aggregate or treat a data join as a singleton clock") {
     sql("CREATE TABLE cfcs_unsafe (id INT, stamp TIMESTAMP) USING DELTA")
     val queries = Seq(
       "SELECT id, COUNT(*) AS n FROM cfcs_unsafe WHERE stamp < current_timestamp() GROUP BY id",
