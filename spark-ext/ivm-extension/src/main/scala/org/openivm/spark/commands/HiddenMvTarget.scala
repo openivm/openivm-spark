@@ -281,6 +281,7 @@ private[commands] object HiddenMvTarget {
         "Hidden materialized view name has a public registration"
       )
     }
+    HiddenMvNames.record(spark, effective)
     effective
   }
 

@@ -117,6 +117,15 @@ class HiddenMvApprovalSpec extends IvmParitySpecBase("hidden-mv-approval") with 
             }
           }
           assert(EvaluationClock.pinned == previousClock)
+          intercept[IllegalArgumentException] {
+            HiddenMvTarget.withOwner(
+              spark,
+              target.copy(name = TableIdentifier("hma_other_child", Some("default"))),
+              micros
+            ) {
+              fail("A different child reused the pair's reserved generations")
+            }
+          }
       }
     } finally DeltaInputPlan.release(spark, handle)
   }
