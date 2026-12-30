@@ -380,12 +380,13 @@ private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with
     // have few values and make a sparse change rewrite unrelated base rows.
     val compactBase = !typedReplacement && lineage.isEmpty && isCdf &&
       MvCatalog.lookupRelation(spark, base).exists(_.refreshType == RefreshTypeCode.FullRefresh)
-    def firstLookup(node: LogicalPlan): Option[Join] = node match {
-      case join: Join            => firstLookup(join.left).orElse(Some(join))
-      case other if unary(other) => firstLookup(other.children.head)
-      case _                     => None
+    def lookupChain(node: LogicalPlan, rest: List[Join]): List[Join] = node match {
+      case join: Join            => lookupChain(join.left, join :: rest)
+      case other if unary(other) => lookupChain(other.children.head, rest)
+      case _                     => rest
     }
-    val firstJoin = firstLookup(plan).getOrElse(return None)
+    val joins     = lookupChain(plan, Nil)
+    val firstJoin = joins.headOption.getOrElse(return None)
     // A computed equality need not expose the comparison value. Discover
     // keys with the original predicate, then replace *all* rows with the raw
     // fact value. Different raw values can normalize to the same lookup key.
@@ -431,9 +432,14 @@ private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with
     // A computed physical identity can hide the key we used before. For an INNER
     // base, either input owns each joined row. The existing right-side probes
     // cover the complete group even when several facts share its projected key.
-    lazy val lookupGroups =
+    lazy val innerKeys =
       if (innerBase(firstJoin)) firstJoin.right.output.flatMap(baseAttribute(firstJoin.right, _)).map(_.exprId).toSet
       else Set.empty[ExprId]
+    // A later equality may still expose a fact key (id after a DISTINCT part lookup).
+    // Probe the original predicate, including casts on a lookup column.
+    lazy val laterKeys = joins.tail.iterator.flatMap { join =>
+      join.condition.iterator.flatMap(_.references.iterator).flatMap(baseAttribute(join.left, _)).map(_.exprId)
+    }.toSet
     val outputKeys =
       if (!hasHiddenKey) plan.output
       else if (isCdf && directFact.isEmpty && observed.tail.exists(active)) hidden ++ plan.output
@@ -442,7 +448,8 @@ private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with
       .flatMap { output =>
         baseAttribute(plan, output)
           .filter { a =>
-            val group = hasHiddenKey && (hidden.contains(output) || projectedGroup || lookupGroups(a.exprId))
+            val group = hasHiddenKey && (hidden.contains(output) || projectedGroup || innerKeys(a.exprId) ||
+              laterKeys(a.exprId))
             val isKey = group || compactBase || joinKeys(a.exprId) || physicalKey.exists(resolver(_, a.name))
             isKey && CdfNetChangeGrouping.lossless(a.dataType)
           }
