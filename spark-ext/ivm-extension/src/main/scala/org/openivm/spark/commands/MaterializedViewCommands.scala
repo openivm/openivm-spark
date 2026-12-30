@@ -14540,14 +14540,22 @@ case class RefreshMaterializedViewCommand(
       val projectedUnion = meta.refreshType == RefreshTypeCode.SimpleProjection && !meta.queryHasJoin &&
         !meta.usesBackingDataTable && !batchInsertOnly && hasUnion && feedRepairAllowed
       val dateUnion = projectedUnion && originalAnalyzed.output.exists(_.dataType == DateType)
+      // A lookup after selecting one row per partition can repair entire
+      // owner groups. Require both locked feeds and the existing key proof.
+      lazy val rankedLookup = strictWindow && meta.sourceTables.size == 2 &&
+        InlineCTE(alwaysInline = true)(originalAnalyzed).exists {
+          case j: Join if j.joinType == org.apache.spark.sql.catalyst.plans.LeftOuter =>
+            WindowRankOne.uniqueOn(j.left, j.left.output)
+          case _ => false
+        }
       val keyedFeed =
         (projectedUnion && !dateUnion) || grid.isDefined || directRankedGroup || groupedLookup || groupedWinner || unionGroup || unionRank || ((partitionedWindow || meta.refreshType == RefreshTypeCode.AggregateGroup) &&
           meta.queryHasJoin && !hasUnion && feedRepairAllowed &&
           (if (meta.usesBackingDataTable) meta.properties.contains(SparkExpressionPrepass.RestoredInitialLoadProperty)
            else
-             partitionedWindow && originalAnalyzed.exists(
+             partitionedWindow && (rankedLookup || originalAnalyzed.exists(
                _.isInstanceOf[org.apache.spark.sql.catalyst.plans.logical.Aggregate]
-             )))
+             ))))
       val groupedWindow =
         meta.refreshType == RefreshTypeCode.WindowPartition && meta.usesBackingDataTable && compiledUnion
       val unionLookup = meta.refreshType == RefreshTypeCode.SimpleProjection && meta.queryHasJoin &&
