@@ -111,8 +111,8 @@ private[commands] object FullSourceSnapshot {
   private def ignoredBy(spark: SparkSession, plans: Seq[LogicalPlan]): Set[String] =
     if (plans.isEmpty) Set.empty else SqlSettingsDigestInput.unusedCatalogOptions(spark, plans)
 
-  def restatementSettingsMatch(spark: SparkSession, stored: String): Boolean = {
-    val input = SqlSettingsDigestInput(spark)
+  def restatementSettingsMatch(spark: SparkSession, stored: String, plans: Seq[LogicalPlan] = Nil): Boolean = {
+    val input = SqlSettingsDigestInput(spark, ignoredBy(spark, plans))
     def matches(settings: Map[String, String]): Boolean =
       settingsDigest(spark.version, settings, ignoreBinaryOutputStyle = false, ignorePartitionSizing = false) == stored
     matches(input) || SqlSettingsDigestInput

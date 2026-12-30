@@ -259,8 +259,11 @@ private[spark] object MaterializedViewReplacement extends Logging {
       key.nonEmpty && !meta.properties.contains(MvColumnContract.VerifiedUniqueKey)
     }
     observed.orElse(Try(MvCatalog.lookupReadOnly(spark, cmd.name)).toOption.flatten).flatMap { meta =>
-      lazy val settingsMatch =
-        meta.properties.get(RestatementSettingsKey).exists(FullSourceSnapshot.restatementSettingsMatch(spark, _))
+      lazy val recordedQuery =
+        meta.properties.get(RestatementSettingsKey).map(_ => spark.sql(meta.querySql).queryExecution.analyzed)
+      lazy val settingsMatch = meta.properties.get(RestatementSettingsKey).exists { recorded =>
+        FullSourceSnapshot.restatementSettingsMatch(spark, recorded, plans = recordedQuery.toSeq)
+      }
       val guarded = cmd.properties.get(MaterializedViewLifecycle.QueryHashKey).exists(_.nonEmpty) &&
         !FeatureGate.stateSyncAsyncEnabled(spark) && ChangeFeedMode.fromSession(spark) == ChangeFeedMode.Cdf &&
         approval.isEmpty && !DeltaInputPlan.required(spark)
@@ -1074,7 +1077,9 @@ private[spark] object MaterializedViewReplacement extends Logging {
     // A fresh session may not yet have registered settings that analysis of this persisted query registers lazily.
     val recordedQuery = recordedSettings.map(_ => spark.sql(meta.querySql).queryExecution.analyzed)
     check(
-      recordedSettings.exists(FullSourceSnapshot.settingsCandidates(spark).contains),
+      recordedSettings.exists { recorded =>
+        FullSourceSnapshot.settingsCandidates(spark, plans = recordedQuery.toSeq).contains(recorded)
+      },
       "query analysis settings are unproven"
     )
     check(
