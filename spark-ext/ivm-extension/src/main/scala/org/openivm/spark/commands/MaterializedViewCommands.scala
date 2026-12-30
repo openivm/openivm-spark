@@ -7655,6 +7655,7 @@ case class CreateMaterializedViewCommand(
               lastVersion = version,
               properties = committed ++ Map(MvMetadata.TargetDeltaTableIdKey -> writtenDataTableId.get) ++
                 clockWindowRows ++ EvaluationClock.recorded(createClock) ++
+                publicView.filter(_ => hiddenTarget.nonEmpty).map(v => HiddenMvTarget.ReadSqlKey -> v.text) ++
                 (if (reusedDeltaPath) None
                  else Some(MaterializedViewReplacement.RestatementSettingsKey -> FullSourceSnapshot.settings(spark))) ++
                 Some(RecomputeDiff.LoadMsProperty -> dataWriteMs.toString).filterNot(_ => reusedDeltaPath) ++

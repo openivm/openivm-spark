@@ -1,16 +1,20 @@
 package org.openivm.spark.commands
 
 import org.apache.hadoop.fs.Path
-import org.apache.spark.sql.SparkSession
+import org.apache.spark.sql.{DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.TableIdentifier
+import org.apache.spark.sql.catalyst.analysis.UnresolvedRelation
+import org.apache.spark.sql.catalyst.expressions.SubqueryExpression
 import org.apache.spark.sql.delta.DeltaLog
+import org.apache.spark.sql.openivm.StreamingDatasetAccess
 import org.openivm.spark.common.{MvCatalog, MvMetadata}
 import org.openivm.spark.streaming.StreamingTableMetadata
 
 /** An internal execution target has an OpenIVM state shard, but never a Spark catalog relation. */
 private[commands] object HiddenMvTarget {
-  val OwnerKey = "_ivm_hidden_owner_v1"
-  val PairKey  = "_ivm_hidden_pair_v1"
+  val OwnerKey   = "_ivm_hidden_owner_v1"
+  val PairKey    = "_ivm_hidden_pair_v1"
+  val ReadSqlKey = "_ivm_hidden_read_sql_v1"
 
   final case class Target(owner: TableIdentifier, name: TableIdentifier, pair: ReservedCreate.Pair) {
     def properties: Map[String, String] = Map(OwnerKey -> owner.unquotedString, PairKey -> pair.token)
@@ -40,7 +44,7 @@ private[commands] object HiddenMvTarget {
 
   def requireProperties(name: TableIdentifier, properties: Map[String, String]): Unit = {
     val hidden = properties.filter { case (key, _) =>
-      key.equalsIgnoreCase(OwnerKey) || key.equalsIgnoreCase(PairKey)
+      key.equalsIgnoreCase(OwnerKey) || key.equalsIgnoreCase(PairKey) || key.equalsIgnoreCase(ReadSqlKey)
     }
     require(
       hidden.isEmpty || active(name).exists(_.properties == hidden),
@@ -59,6 +63,44 @@ private[commands] object HiddenMvTarget {
         snapshot.metadata.configuration.get(ReservedCreate.PairKey).contains(target.pair.token)
       }
     }
+
+  def rows(spark: SparkSession, name: TableIdentifier, version: Long): DataFrame = {
+    val meta = MvCatalog.lookupStored(spark, name).getOrElse {
+      throw new IllegalStateException("Hidden materialized view has no published state")
+    }
+    require(owns(spark, name, meta), "Hidden materialized view ownership changed")
+    require(version >= 0L && version <= meta.lastVersion, "Hidden materialized view version is not published")
+    val target = active(name).get
+    val raw    = spark.read.format("delta").option("versionAsOf", version).load(target.pair.child.path)
+    CdfCreateSnapshots.verifyRead(
+      raw,
+      name.unquotedString,
+      target.pair.child.path,
+      target.pair.child.tableId,
+      version
+    )
+    meta.properties.get(ReadSqlKey) match {
+      case None =>
+        require(!meta.usesBackingDataTable, "Hidden materialized view has no recorded output projection")
+        raw.select(raw.columns.filterNot(_.startsWith("openivm_")).map(org.apache.spark.sql.functions.col): _*)
+      case Some(text) =>
+        val parsed = spark.sessionState.sqlParser.parseQuery(text)
+        require(
+          !parsed.exists(_.expressions.exists(SubqueryExpression.hasSubquery)),
+          "Hidden materialized view output projection contains a subquery"
+        )
+        val relations = parsed.collect { case relation: UnresolvedRelation => relation }
+        require(
+          relations.size == 1 &&
+            relations.head.multipartIdentifier == Seq("delta", target.pair.child.path),
+          "Hidden materialized view output projection changed target"
+        )
+        StreamingDatasetAccess.ofRows(
+          spark,
+          parsed.transformDown { case _: UnresolvedRelation => raw.queryExecution.analyzed }
+        )
+    }
+  }
 
   def apply[A](spark: SparkSession, target: Target)(body: => A): A = {
     require(scope.get() == null, "HIDDEN_MATERIALIZED_VIEW_DEPTH: nested hidden targets are not supported")

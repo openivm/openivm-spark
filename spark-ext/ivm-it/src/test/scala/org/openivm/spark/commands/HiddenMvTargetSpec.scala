@@ -89,7 +89,8 @@ class HiddenMvTargetSpec extends IvmParitySpecBase("hidden-mv-target") with CdfM
     }
     def exact(): Unit = {
       val expected = spark.sql(query)
-      val actual   = spark.read.format("delta").load(pair.child.path).select("label", "total")
+      val meta     = MvCatalog.lookupStored(spark, child).get
+      val actual   = HiddenMvTarget(spark, target)(HiddenMvTarget.rows(spark, child, meta.lastVersion))
       assert(actual.exceptAll(expected).count() == 0L)
       assert(expected.exceptAll(actual).count() == 0L)
       assert(!spark.catalog.tableExists("default.hmt_join_child"))
