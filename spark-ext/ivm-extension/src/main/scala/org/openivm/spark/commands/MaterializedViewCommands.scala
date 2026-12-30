@@ -5619,12 +5619,55 @@ case class CreateMaterializedViewCommand(
         propagation.validateSources(spark, qualNames.filterNot(logInputs.contains))
       }
     // With requireScope, a view whose inputs take no relation-local options needs its Delta inputs approved too (#429).
-    if (sourceRules.isEmpty && DeltaInputPlan.required(spark))
-      DeltaInputPlan.validate(
-        spark,
-        approval,
+    val plainScope =
+      if (sourceRules.isEmpty && DeltaInputPlan.required(spark))
         DeltaInputPlan.plain(spark, name, originalQueryText, analyzed, refreshPolicy, None)
-      )
+      else None
+    if (sourceRules.isEmpty && DeltaInputPlan.required(spark)) DeltaInputPlan.validate(spark, approval, plainScope)
+
+    if (
+      HiddenMvTarget.active(name).isEmpty && HiddenMvParent.activeCreate(name).isEmpty &&
+      replacing.isEmpty && replaced.isEmpty && archived.isEmpty && managedParents.isEmpty &&
+      expectedUpstreamMvLockKeys.isEmpty && sourceRules.isEmpty && pinBinding.resolvedPins.isEmpty &&
+      publicOutputs.isEmpty && logInputs.isEmpty && qualNames.nonEmpty &&
+      propagation.mode == ChangeFeedMode.Cdf && FeatureGate.clockWindowEnabled(spark) &&
+      (refreshPolicy == RefreshPolicy.IncrementalStrict || refreshPolicy == RefreshPolicy.Incremental) &&
+      ClockWindow.clocked(analyzed) &&
+      !MvCatalog.relationExists(spark, sqlIdent(name)) &&
+      (catalogPreservesColumnCase(spark, name) || analyzed.output
+        .forall(a => a.name == a.name.toLowerCase(java.util.Locale.ROOT))) &&
+      clockedCdf.forall(_.plan.isInstanceOf[ClockWindow.Recompute]) &&
+      ClockWindow
+        .admit(
+          spark,
+          analyzed,
+          qualNames,
+          refuseOversized = false,
+          properties = properties,
+          maintain = FeatureGate.clockWindowMaintainedReadsEnabled(spark)
+        )
+        .exists(a => a.lookups.nonEmpty && a.bounds.isEmpty && a.probes.isEmpty && a.maintained.isEmpty)
+    ) {
+      HiddenMvAdmission
+        .create(spark, name, originalQueryText, analyzed, plainScope, approval) {
+          runCreate(
+            spark,
+            retry,
+            retained,
+            profile,
+            sqlLog,
+            expectedUpstreamMvLockKeys,
+            lockedSourceKeys,
+            managedParents,
+            lockedReplacedPath,
+            archived,
+            approval,
+            recordInsightClassification,
+            metadataPublicationAttempted
+          )
+        }
+        .foreach(outcome => return outcome)
+    }
 
     // Snapshot-pin telemetry contract.  Derived from the USER's body plus this
     // view's tracked sources — never from compiled text, whose delta statements
@@ -8298,8 +8341,11 @@ case class RefreshMaterializedViewCommand(
     }
   }
 
+  private def ordinaryPairRefresh: Boolean =
+    sourceVersionAdvance.isEmpty && policyChange.isEmpty && !full && !resumeInputs && !explicitResume && reconciled.isEmpty
+
   private def statement(spark: SparkSession): Seq[Row] = {
-    HiddenMvTarget.requireAccess(spark, name)
+    HiddenMvTarget.requireAccess(spark, name, automaticRefresh = ordinaryPairRefresh)
     LakehouseRoots.bind(spark, name, "Materialized view")
     OpenIvmStateSync.checkWriter(spark)
     val discovery = new MvCatalog.LegacyDiscovery
@@ -9521,22 +9567,43 @@ case class RefreshMaterializedViewCommand(
       CreateLoadCompaction.beforeRefresh(spark, registeredTarget)
       // With requireScope, a view without relation-local inputs needs its Delta inputs approved too (#429), for the
       // target this refresh claimed them under (#475).
-      if (!loadedMeta.properties.contains(DeltaSourcePolicy.Property))
-        DeltaInputPlan.validate(
-          spark,
-          approval,
-          if (!DeltaInputPlan.required(spark)) None
-          else
-            DeltaInputPlan.plain(
-              spark,
-              loadedMeta.name,
-              loadedMeta.querySql,
-              spark.sql(loadedMeta.querySql).queryExecution.analyzed,
-              policyChange.getOrElse(loadedMeta.refreshPolicy),
-              Some(loadedMeta.properties),
-              Some(name)
-            )
+      val subscription = loadedMeta.properties.contains(DeltaSourcePolicy.Property)
+      val plainScope =
+        if (subscription || !DeltaInputPlan.required(spark)) None
+        else
+          DeltaInputPlan.plain(
+            spark,
+            loadedMeta.name,
+            loadedMeta.querySql,
+            spark.sql(loadedMeta.querySql).queryExecution.analyzed,
+            policyChange.getOrElse(loadedMeta.refreshPolicy),
+            Some(loadedMeta.properties),
+            Some(name)
+          )
+      if (!subscription) DeltaInputPlan.validate(spark, approval, plainScope)
+      if (HiddenMvAdmission.automatic(loadedMeta) && HiddenMvParent.active(name).isEmpty) {
+        require(
+          ordinaryPairRefresh && !subscription && recoverableCdf &&
+            (loadedMeta.refreshPolicy == RefreshPolicy.IncrementalStrict || loadedMeta.refreshPolicy == RefreshPolicy.Incremental),
+          "Automatic hidden pair requires ordinary CDF refresh under its incremental policy"
         )
+        return HiddenMvAdmission.refresh(spark, loadedMeta, registeredTarget, plainScope, approval) {
+          HiddenMvParent.active(name).foreach(_.restoreRegistration(spark, loadedMeta))
+          runUnderLock(
+            spark,
+            Some(loadedMeta),
+            lockAcqMs,
+            recordTargetId,
+            recordOutcome,
+            recordFingerprint,
+            compilerSession,
+            lockedUpstreams,
+            upstreamCuts,
+            approval,
+            targetWrites
+          )
+        }
+      }
       // A column the view reads changed type while every column it read is still there. AUTO and INCREMENTAL rebuild
       // the view once from its sources' current columns, as REFRESH ... FULL does (#476), with reason
       // source_schema_changed, rather than refuse it below. INCREMENTAL STRICT refuses it and names REFRESH ... FULL,

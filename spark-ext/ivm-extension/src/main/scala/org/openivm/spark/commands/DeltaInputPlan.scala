@@ -674,25 +674,7 @@ object DeltaInputPlan {
         child.targetId.forall(_ == target.pair.child.tableId),
       "Hidden core approval changed the reserved pair"
     )
-    validateScope(spark, expectedParent, Some(parent))
-    parent.verifyRoots(spark)
-    child.verifyRoots(spark)
-    require(
-      parent.pins == child.pins && parent.reads == child.reads,
-      "Hidden core input cut or file-read settings changed"
-    )
-    def sources(plan: Scope): Vector[ObjectNode] =
-      plan.report
-        .get("sources")
-        .elements()
-        .asScala
-        .map { source =>
-          val node = source.deepCopy[ObjectNode]()
-          node.remove("state_path")
-          node
-        }
-        .toVector
-    require(sources(parent) == sources(child), "Hidden core input policies or retained reads changed")
+    verifyHiddenCoreInputs(spark, expectedParent, parent, child)
     val id   = UUID.randomUUID().toString
     val hash = sha256Utf8(s"hidden-core:${target.pair.token}:${child.digest}:$id")
     sessions.synchronized {
@@ -719,6 +701,33 @@ object DeltaInputPlan {
     }
     try body(hash)
     finally release(spark, id)
+  }
+
+  private[commands] def verifyHiddenCoreInputs(
+      spark: SparkSession,
+      expectedParent: Option[String],
+      parent: Scope,
+      child: Scope
+  ): Unit = {
+    validateScope(spark, expectedParent, Some(parent))
+    parent.verifyRoots(spark)
+    child.verifyRoots(spark)
+    require(
+      parent.pins == child.pins && parent.reads == child.reads,
+      "Hidden core input cut or file-read settings changed"
+    )
+    def sources(plan: Scope): Vector[ObjectNode] =
+      plan.report
+        .get("sources")
+        .elements()
+        .asScala
+        .map { source =>
+          val node = source.deepCopy[ObjectNode]()
+          node.remove("state_path")
+          node
+        }
+        .toVector
+    require(sources(parent) == sources(child), "Hidden core input policies or retained reads changed")
   }
 
   /** Runs `body`, statements an approved statement runs on its own `target`, under the approval that statement

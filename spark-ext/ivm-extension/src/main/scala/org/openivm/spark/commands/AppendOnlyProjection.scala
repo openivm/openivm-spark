@@ -517,7 +517,8 @@ private[commands] object AppendOnlyProjection {
       spark: SparkSession,
       sql: String,
       sources: Map[String, DataFrame],
-      snapshotAliases: Map[String, String] = Map.empty
+      snapshotAliases: Map[String, String] = Map.empty,
+      exact: Boolean = false
   ): Option[LogicalPlan] = try {
     val parser    = spark.sessionState.sqlParser
     val collected = snapshotAliases.nonEmpty
@@ -544,19 +545,32 @@ private[commands] object AppendOnlyProjection {
         definitions.copy(child = bind(withCtes.child, ctes))
       case relation: UnresolvedRelation if relation.options.isEmpty && !relation.isStreaming =>
         val name = relation.multipartIdentifier
-        if (name.size == 1 && (!collected || scope.exists(spark.sessionState.conf.resolver(_, name.head)))) relation
+        if (name.size == 1 && ((!collected && !exact) || scope.exists(spark.sessionState.conf.resolver(_, name.head))))
+          relation
         else
-          plans.get(name) match {
+          plans.get(name).orElse {
+            if (!exact) None
+            else {
+              val resolver = spark.sessionState.conf.resolver
+              val matching = plans.iterator.collect {
+                case (parts, source)
+                    if parts.size >= name.size &&
+                      parts.takeRight(name.size).zip(name).forall { case (a, b) => resolver(a, b) } =>
+                  source
+              }.toSeq
+              if (matching.size == 1) matching.headOption else None
+            }
+          } match {
             case Some(source) =>
               rebound += name
               SubqueryAlias(AliasIdentifier(name.last, name.dropRight(1)), source)
             case None =>
-              require(!collected, "Uncollected window input")
+              require(!collected && !exact, "Uncollected window input")
               relation
           }
       case other =>
         require(
-          !collected || (!other.isInstanceOf[UnresolvedRelation] &&
+          (!collected && !exact) || (!other.isInstanceOf[UnresolvedRelation] &&
             !other.expressions.exists(SubqueryExpression.hasSubquery)),
           "Unsupported collected window input"
         )

@@ -1,0 +1,90 @@
+package org.openivm.spark.commands
+
+import java.time.Instant
+
+import org.apache.spark.sql.catalyst.TableIdentifier
+import org.openivm.spark.common.{FeatureGate, MvCatalog, MvMetadata, RefreshTypeCode, RewriteLineage}
+import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
+
+class HiddenMvAutomaticAdmissionSpec extends IvmParitySpecBase("hidden-mv-auto-admission") with CdfMode {
+  override protected def extraSparkConf: Map[String, String] =
+    super.extraSparkConf + (FeatureGate.ProfileRefreshKey -> "true")
+
+  private val target = TableIdentifier("hmaa_parent", Some("default"))
+  private val body = "WITH core AS (SELECT l.id, l.amount + r.adjustment AS total " +
+    "FROM hmaa_left l JOIN hmaa_right r ON l.id = r.id) " +
+    "SELECT id, total, current_timestamp() AS tick FROM core"
+  private val create = "CREATE MATERIALIZED VIEW default.hmaa_parent " +
+    s"TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}'='${RewriteLineage.sha256Utf8(body)}') " +
+    s"REFRESH POLICY INCREMENTAL STRICT AS $body"
+
+  private def metadata = MvCatalog.lookupStored(spark, target).get
+
+  private def equalAt(at: Instant): Unit = {
+    val actual = spark.table("default.hmaa_parent")
+    val expected = spark.sql(body.replace("current_timestamp()", s"TIMESTAMP '${at.toString}'"))
+    assert(actual.exceptAll(expected).count() == 0L)
+    assert(expected.exceptAll(actual).count() == 0L)
+  }
+
+  it("reserves only an admitted public pair and retries the same clock and input cut") {
+    sql("CREATE TABLE hmaa_left (id INT, amount BIGINT) USING DELTA TBLPROPERTIES ('delta.enableChangeDataFeed'='true')")
+    sql("CREATE TABLE hmaa_right (id INT, adjustment BIGINT) USING DELTA TBLPROPERTIES ('delta.enableChangeDataFeed'='true')")
+    sql("INSERT INTO hmaa_left VALUES (1, 10), (2, 20)")
+    sql("INSERT INTO hmaa_right VALUES (1, 1), (2, 2)")
+    spark.conf.set(DeltaInputPlan.RequireScope, "true")
+    try intercept[DeltaInputScopeRequiredException](sql(create))
+    finally spark.conf.unset(DeltaInputPlan.RequireScope)
+    val path = MvCommandHelper.mvLocation(spark, target)
+    assert(ReservedCreate.loadUnmanagedDiscovery(spark, path).isEmpty)
+
+    val first = Instant.parse("2025-01-01T00:00:00Z")
+    val second = Instant.parse("2025-01-02T00:00:00Z")
+    EvaluationClock.withFixedClock(first)(sql(create))
+    val before = metadata
+    assert(HiddenMvAdmission.automatic(before), before.properties.toString)
+    assert(before.refreshType == RefreshTypeCode.ClockWindowRecompute)
+    equalAt(first)
+    val pair = HiddenMvRetirement.target(spark, before).pair
+    val key = RewriteLineage.sha256Utf8(s"auto-hidden-core-v1:${before.lastVersion}")
+    val hash = before.properties(MaterializedViewLifecycle.QueryHashKey)
+    val tableId = before.properties(MvMetadata.TargetDeltaTableIdKey)
+    def guarded(h: String, id: String) = RefreshMaterializedViewCommand(target,
+      expectedQueryHash = Some(h), expectedTableId = Some(id)).run(spark)
+    intercept[IllegalStateException](guarded("not-the-query", tableId))
+    intercept[IllegalStateException](guarded(hash, "not-the-table"))
+    intercept[IllegalArgumentException](RefreshMaterializedViewCommand(target, full = true).run(spark))
+    spark.conf.set("spark.databricks.delta.write.txnAppId", "not-an-ivm-writer")
+    try intercept[IllegalStateException](sql("REFRESH MATERIALIZED VIEW default.hmaa_parent"))
+    finally spark.conf.unset("spark.databricks.delta.write.txnAppId")
+    assert(ReservedCreate.recoverInput(spark, pair, key).isEmpty)
+    assert(metadata == before)
+
+    sql("UPDATE hmaa_left SET amount = 42 WHERE id = 1")
+    val stopped = intercept[IllegalStateException] {
+      CommandConcurrencyInjection.withBeforeRefreshFinalize(throw new IllegalStateException("paired child stopped")) {
+        EvaluationClock.withFixedClock(second)(sql("REFRESH MATERIALIZED VIEW default.hmaa_parent"))
+      }
+    }
+    assert(stopped.getMessage.contains("paired child stopped"))
+    val reserved = ReservedCreate.recoverInput(spark, pair, key).get
+    EvaluationClock.withFixedClock(second.plusSeconds(60))(sql("REFRESH MATERIALIZED VIEW default.hmaa_parent"))
+    assert(ReservedCreate.recoverInput(spark, pair, key).contains(reserved))
+    assert(metadata.lastVersion == before.lastVersion + 1L)
+    equalAt(second)
+  }
+
+  it("leaves unclocked CREATE and REFRESH unpaired") {
+    sql("CREATE TABLE hmaa_plain (id INT) USING DELTA TBLPROPERTIES ('delta.enableChangeDataFeed'='true')")
+    sql("INSERT INTO hmaa_plain VALUES (1)")
+    sql("CREATE MATERIALIZED VIEW default.hmaa_plain_mv REFRESH POLICY INCREMENTAL STRICT AS SELECT id FROM hmaa_plain")
+    sql("INSERT INTO hmaa_plain VALUES (2), (2)")
+    sql("REFRESH MATERIALIZED VIEW default.hmaa_plain_mv")
+    val id = TableIdentifier("hmaa_plain_mv", Some("default"))
+    assert(!MvCatalog.lookupStored(spark, id).get.properties.contains(HiddenMvParent.PairKey))
+    val actual = spark.table("default.hmaa_plain_mv")
+    val expected = spark.table("hmaa_plain")
+    assert(actual.exceptAll(expected).count() == 0L)
+    assert(expected.exceptAll(actual).count() == 0L)
+  }
+}
