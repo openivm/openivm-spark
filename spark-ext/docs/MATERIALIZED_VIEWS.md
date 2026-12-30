@@ -1349,7 +1349,10 @@ MVs, streaming tables or their aliases: these remain exact. See also
 
 **The contract of `spark.openivm.deltaInputs.skipChangeCommits.databases`:** a
 new view reads every unmanaged Delta input in a listed database as an
-append-only log. Appends and proven insert-only MERGEs reach the view. A commit
+append-only log. Appends and proven insert-only MERGEs reach the view. A scoped
+or dynamic partition overwrite that only adds plain files (no data removals,
+change files or deletion vectors) is also an append. If it replaces an existing
+partition, the entire commit is skipped, even rows in new partitions. A commit
 that updates, deletes or merges rows is ignored entirely, including any rows it
 also inserts, even when it empties the table. Only a single-commit overwrite or
 replacement of the whole table restarts the input exactly. Every other input,
@@ -1783,7 +1786,7 @@ earlier rows are the snapshot its view last read, which the log and its files
 must still hold. A skipping input's are the rows it accepted: that snapshot
 corrected by its compensation, or the rows a copy retained, which need no
 source history. The difference ends at what a restart at the replacement
-accepts: a skipping input never skips a replacement. The input's evidence
+accepts: by default a skipping input never skips a replacement. The input's evidence
 records `change_capture` `snapshot_diff`, `change_capture_reason`
 `input_replaced` and a `snapshot_diff` object with the earlier rows' source
 (`prior`: `snapshot`, `retained`), both versions and table IDs and the deleted
@@ -1920,10 +1923,57 @@ version and current session settings are not evidence about the writer.
 Without one of those proofs, a skipping input refuses the cut before publishing
 or advancing, including after later appends. This includes an untagged Delta
 3.2.0 reload that preserves every old partition key, or the same write with
-missing or unrecognized writer metadata. Recreate the subscription to start
-from the current snapshot. To avoid ambiguity **before** a reload of a nonempty
+missing or unrecognized writer metadata. Confirm a known full reload with the
+reset guard below, or recreate the subscription to start from the current snapshot. To avoid ambiguity **before** a reload of a nonempty
 source, use a static empty overwrite followed by an append from staged data.
 These are two commits; readers can observe the empty table between them.
+
+**Protect accepted rows from destructive resets.** Set the following in every
+refresh session, including restarted jobs. The default is `apply`. The guard
+checks each input whose recorded subscription skips change commits, including
+inputs through shortcuts; it does not consult the session's current database list.
+
+```sql
+SET spark.openivm.deltaInputs.skipChangeCommits.onReset=fail;
+REFRESH MATERIALIZED VIEW daily_events;
+```
+
+Before advancing any cursor or writing the view or its retained state, the
+refresh compares the previously accepted rows to the last reset snapshot plus
+accepted appends through the pinned version. It counts missing copies of each
+row on the retained columns, including rows kept across skipped deletes. A
+proved reset that loses none proceeds normally. This covers replacements,
+whole-source overwrites (even with the same ID), and `TRUNCATE`. An untagged
+partition overwrite with full file coverage but ambiguous intent always needs
+confirmation, even at zero loss. Only confirm if the writer intended a full
+reload. Tagged dynamic and predicate writes keep their usual semantics.
+`DELETE` is still skipped, even if it empties the table. Do not implement a
+reload as DELETE then append: retained rows can be duplicated.
+
+`DeltaSourceChanges.DestructiveReset` names the input, operation, reset version,
+old and pinned IDs and versions, missing row count and an acceptance digest.
+With refresh profiling or query logging enabled, `SHOW OPENIVM REFRESH PROFILE`
+records the input in `delta_input_reset_refused` (`change_capture_reason` is
+`input_replaced` for replacements or `whole_source_overwrite` for other resets).
+This diagnostic does not replace the last successful parity evidence.
+
+After reviewing the loss, copy the digest from the exception into the same
+session. Clear it even on failure. For multiple refusals on one view supply
+only the reviewed digests, comma-separated, and retry the statement.
+
+```sql
+SET spark.openivm.deltaInputs.skipChangeCommits.acceptReset=<digest>;
+REFRESH MATERIALIZED VIEW daily_events;
+RESET spark.openivm.deltaInputs.skipChangeCommits.acceptReset;
+```
+
+Each digest binds one view generation, committed input state, input path,
+reset and pinned end. A later source version or another view needs its own
+approval. The committed input cut and that refresh's evidence record
+`accepted_reset`, including the digest and any `ambiguous_overwrites` versions.
+A digest cannot authorize a disconnected history (drop/recreate), missing
+proof or an incompatible schema. Restore the history or explicitly drop
+and recreate the view to subscribe anew.
 
 On retry, only the exact committed target transaction can publish a prepared
 input cut. If only target maintenance ran, refresh collects again from the

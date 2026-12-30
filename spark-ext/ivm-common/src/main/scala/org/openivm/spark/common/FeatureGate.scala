@@ -394,6 +394,8 @@ object FeatureGate {
     */
   val FreshSnapshotOnExpiredSkipKey: String            = "spark.openivm.deltaInputs.freshSnapshotOnExpiredSkip.enabled"
   val DeltaInputsSkipChangeCommitsDatabasesKey: String = "spark.openivm.deltaInputs.skipChangeCommits.databases"
+  val SkipOnResetKey: String                           = "spark.openivm.deltaInputs.skipChangeCommits.onReset"
+  val SkipAcceptResetKey: String                       = "spark.openivm.deltaInputs.skipChangeCommits.acceptReset"
 
   /** Capture a Spark `EXPLAIN FORMATTED` physical plan per executed refresh
     * statement, recorded alongside the SQL in the query log. Default OFF so it

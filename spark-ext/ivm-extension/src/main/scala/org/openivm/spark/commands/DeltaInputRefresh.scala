@@ -903,6 +903,32 @@ private[commands] object DeltaInputRefresh {
     else captured.atVersions(versions)
   }
 
+  final case class ReviewedCut(pinned: CdfCreateSnapshots.Captured, checked: DeltaInputs.ResetCheck)
+
+  // STRICT may have to RESTORE an unacknowledged target before replay. Check the reset first and replay only
+  // this cut; capturing again could reject a newer replacement after RESTORE had already changed the target.
+  def beforeRestore(
+      spark: SparkSession,
+      meta: MvMetadata,
+      profile: RefreshProfile,
+      expectedScope: Option[String],
+      resume: Boolean
+  ): Option[ReviewedCut] = {
+    if (
+      spark.conf.getOption(FeatureGate.SkipOnResetKey).isEmpty &&
+      spark.conf.getOption(FeatureGate.SkipAcceptResetKey).isEmpty
+    ) return None
+    val query                    = analyzed(spark, meta)
+    val (sources, schemas, _, _) = MvCommandHelper.collectSourceSchemas(query)
+    require(sources == meta.sourceTables, "Delta input lineage changed")
+    val program = DeltaInputs.program(spark, meta.querySql, query, sources, Some(meta))
+    val pinned  = aligned(CdfCreateSnapshots.capture(spark, sources, schemas, Nil, program.plan.frozen))
+    DeltaInputPlan.validate(spark, expectedScope, Some(DeltaInputs.currentScope(spark, meta, query, pinned)))
+    val positions = meta.changeWatermarks.collect { case (name, ChangeWatermark.DeltaVersion(v)) => name -> v }
+    val winner    = LatestDistinctSnapshot.textSource(program.plan)
+    Some(ReviewedCut(pinned, DeltaInputs.checkResets(spark, meta, query, pinned, positions, winner, profile, resume)))
+  }
+
   /** Refreshes a view with a Delta subscription. `schemaDrift` reports a changed or widened read of its inputs, which
     * only DROP and CREATE can adopt: CREATE OR REPLACE cannot redefine a subscription.
     */
@@ -917,6 +943,7 @@ private[commands] object DeltaInputRefresh {
       recordFingerprint: (TableIdentifier, String, String, Map[String, String]) => Unit,
       staging: AgedCdf,
       schemaDrift: SourceFingerprint.Verdict => Throwable,
+      reviewed: Option[ReviewedCut],
       resume: Boolean = false
   ): Result =
     try
@@ -931,6 +958,7 @@ private[commands] object DeltaInputRefresh {
         recordFingerprint,
         staging,
         schemaDrift,
+        reviewed,
         resume
       )
     catch {
@@ -1016,6 +1044,7 @@ private[commands] object DeltaInputRefresh {
       recordFingerprint: (TableIdentifier, String, String, Map[String, String]) => Unit,
       staging: AgedCdf,
       schemaDrift: SourceFingerprint.Verdict => Throwable,
+      reviewed: Option[ReviewedCut],
       resume: Boolean
   ): Result = {
     val view                     = metaName(meta.name)
@@ -1070,8 +1099,10 @@ private[commands] object DeltaInputRefresh {
                                             else consumed == positions),
       "Delta input watermark and MV state disagree"
     )
-    CommandConcurrencyInjection.maybePauseBeforeRefreshCapture()
-    val pinned = aligned(CdfCreateSnapshots.capture(spark, sources, schemas, Nil, program.plan.frozen))
+    val pinned = reviewed.map(_.pinned).getOrElse {
+      CommandConcurrencyInjection.maybePauseBeforeRefreshCapture()
+      aligned(CdfCreateSnapshots.capture(spark, sources, schemas, Nil, program.plan.frozen))
+    }
     // A whole-table replacement since the last refresh resets its input, so no proof of the rows it replaced applies.
     val replaced = {
       val recorded = tableIds(meta.properties(Property))
@@ -1085,6 +1116,9 @@ private[commands] object DeltaInputRefresh {
     val scope    = DeltaInputs.currentScope(spark, meta, query, pinned)
     DeltaInputPlan.validate(spark, expectedScope, Some(scope))
     val winner = LatestDistinctSnapshot.textSource(program.plan)
+    val checked = reviewed
+      .map(_.checked)
+      .getOrElse(DeltaInputs.checkResets(spark, meta, query, pinned, positions, winner, profile, resume))
     // An older engine could advance an exact cursor without decoding a change row. Such a cut
     // is used only after the stored target matches the query at that cut, read byte-exactly.
     val legacyExact   = DeltaInputs.unmarkedExact(meta.properties(Property), winner)
@@ -1502,6 +1536,7 @@ private[commands] object DeltaInputRefresh {
           legacyExact,
           exactText = exact.nonEmpty,
           staging = Some(staging),
+          checked = checked.plans,
           resume = resume
         )
       catch {
@@ -1643,6 +1678,7 @@ private[commands] object DeltaInputRefresh {
       case ClockedCdf.Unchanged if cut.active.isEmpty =>
       case _                                          => DeltaInputs.requireHistory(view, cut.encoded)
     }
+    if (checked.approvals.nonEmpty) cut = cut.copy(encoded = checked.audit(cut.encoded))
     if (deferredRepair.nonEmpty) CdfWatermarkCatalog.putAll(spark, view, deferredRepair)
     cut.pinned.verify(spark)
     scope.verifyRoots(spark)

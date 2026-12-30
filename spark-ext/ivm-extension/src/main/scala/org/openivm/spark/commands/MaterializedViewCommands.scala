@@ -8987,6 +8987,7 @@ case class RefreshMaterializedViewCommand(
       binding: String,
       cursors: Map[String, Long],
       profile: RefreshProfile,
+      beforeDeltaRestore: () => Unit,
       interceptReplay: Option[InterceptRefreshInput.Replay] = None
   ): MvMetadata = {
     val propagation = ChangePropagationFactory.forSession(spark)
@@ -9046,6 +9047,7 @@ case class RefreshMaterializedViewCommand(
     val restored =
       if (DeltaCommitClassifier.unchangedSuffixStart(log, meta.lastVersion, head.version).isDefined) head.version
       else {
+        if (deltaInputs) beforeDeltaRestore()
         CommandConcurrencyInjection.maybePauseBeforeUnacknowledgedRestore()
         try RefreshCommitEvidence.restore(spark, base, head)
         catch {
@@ -9667,6 +9669,7 @@ case class RefreshMaterializedViewCommand(
         sourceVersionAdvance.isEmpty && loadedMeta.refreshPolicy == RefreshPolicy.IncrementalStrict &&
         !loadedMeta.properties.contains(DeltaSourcePolicy.Property) && (interceptReplay || recoverableCdf &&
           loadedMeta.properties.contains(ClockedCdf.Property) && loadedMeta.sourceTables.size > 1)
+      var reviewedCut = Option.empty[DeltaInputRefresh.ReviewedCut]
       def recoverTarget(collected: Seq[ChangeBatch] = Seq.empty, from: MvMetadata = loadedMeta): MvMetadata =
         restoreUnacknowledgedRefresh(
           spark,
@@ -9674,6 +9677,7 @@ case class RefreshMaterializedViewCommand(
           commitBinding,
           acknowledgedCursors,
           profile,
+          () => reviewedCut = DeltaInputRefresh.beforeRestore(spark, from, profile, approval, resumeInputs),
           interceptCut.filter(_ => interceptReplay).map(InterceptRefreshInput.Replay(_, collected))
         )
       // An acknowledged target has no suffix to restore. Share only the immediate admission read;
@@ -10211,6 +10215,7 @@ case class RefreshMaterializedViewCommand(
               recordFingerprint,
               staging,
               subscriptionDrift,
+              reviewedCut,
               resumeInputs
             )
           catch {
