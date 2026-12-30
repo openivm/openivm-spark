@@ -136,15 +136,6 @@ private[commands] object CalendarRanking extends PredicateHelper {
         key                    <- frozen.output.find(_.semanticEquals(date)).filterNot(a => names.contains(a.name))
         if upper.isEmpty
         view = MvCommandHelper.metaName(input.meta.name)
-        if AppendStateTargetIndex.loadOrSeed(
-          input.spark,
-          view,
-          input.meta.location,
-          head,
-          schema,
-          names,
-          Some(key.name)
-        )
         entries <- AppendStateTargetIndex.range(
           input.spark,
           view,
@@ -170,13 +161,15 @@ private[commands] object CalendarRanking extends PredicateHelper {
         }
 
     private def writeIndexed(input: Inputs, head: Snapshot, keys: DataFrame)(fresh: => DataFrame): Boolean = {
-      val schema  = indexSchema(input, head).getOrElse(return false)
+      val schema = indexSchema(input, head).getOrElse(return false)
+      val spark  = input.spark
+      val view   = MvCommandHelper.metaName(input.meta.name)
+      // A clock repair must not add a whole-target seed to the ordinary repair it can already execute.
+      if (AppendStateTargetIndex.lookupAt(spark, view, input.meta.location, head, schema, names, Seq.empty).isEmpty)
+        return false
       val changed = AppendStateTargetIndex.changedKeys(keys, names).getOrElse(return false)
       if (changed.isEmpty) return true
       if (!AppendStateTargetIndex.belowTouchLimit(head, changed.size.toLong)) return false
-      val spark = input.spark
-      val view  = MvCommandHelper.metaName(input.meta.name)
-      if (!AppendStateTargetIndex.loadOrSeed(spark, view, input.meta.location, head, schema, names)) return false
       val entries = AppendStateTargetIndex
         .lookupAt(
           spark,

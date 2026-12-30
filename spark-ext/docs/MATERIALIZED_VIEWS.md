@@ -1194,9 +1194,11 @@ writable deletion-vector target, one skipping input, a forward lower-only DATE
 bound and no post-rank filter that can hide a winner. Dense repairs, unsupported
 shapes and unproven prior rows retain the existing exact repair path.
 
-The cache is rebuildable, not accepted-input history. Seeding or invalidation
-after target maintenance can read the whole target; a compatible cold reopen
-does not require a reseed. Its table identity, version, schema, key and ordered
+The cache is rebuildable, not accepted-input history. Clock repairs use an
+already complete cache; an absent or invalidated cache keeps the existing repair
+path without adding a whole-target seed. Eligible append maintenance can seed
+or rebuild it, which can read the whole target. A compatible cold reopen does
+not require a reseed. Its table identity, version, schema, key and ordered
 column must match before cached rows can be used. Target lookup does not promise
 bounded source reads: finding surviving runner-ups can still scan accepted
 inputs. These optimizations neither discard input history nor change skip

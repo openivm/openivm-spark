@@ -5,7 +5,7 @@ import java.io.{OutputStream, PrintStream}
 
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.delta.DeltaLog
-import org.openivm.spark.common.FeatureGate
+import org.openivm.spark.common.{AppendStateTargetIndexStore, FeatureGate}
 import org.openivm.spark.common.rocksdb.OpenIvmRocksDBRegistry
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
@@ -133,6 +133,19 @@ class ClockRankingTargetIndexSpec extends IvmParitySpecBase("clock-ranking-targe
     assertIndexAdvanced(view, definition)
     refresh(view, definition, 2)
     assertIndexAdvanced(view, definition)
+  }
+
+  it("keeps the existing repair path when a clock-only refresh has no complete target cache") {
+    val name = "crti_cold_src"
+    val view = "crti_cold_mv"
+    source(name)
+    sql(s"INSERT INTO $name VALUES (0,1000,DATE '2026-08-17')").collect()
+    val definition = query(name)
+    create(view, definition)
+    refresh(view, definition, 1)
+    AppendStateTargetIndexStore
+      .manifest(spark, MvCommandHelper.metaName(TableIdentifier(view, None)))
+      .isEmpty shouldBe true
   }
 
   it("keeps accepted runner-ups across skipped deletes and scoped source maintenance") {
