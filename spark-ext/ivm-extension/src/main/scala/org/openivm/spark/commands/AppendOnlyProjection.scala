@@ -567,13 +567,12 @@ private[commands] object AppendOnlyProjection {
     // outer query. Leave self-correlations to Spark so inner and outer attributes have distinct IDs.
     val plan = bind(parser.parsePlan(sql), Set.empty) match {
       case p: Project if !collected && rebound.nonEmpty =>
-        p.transformExpressionsDown {
-          case e: Exists =>
-            e.plan.collect { case r: UnresolvedRelation => r.multipartIdentifier } match {
-              case Seq(name) if plans.contains(name) && !rebound.contains(name) =>
-                e.withNewPlan(bind(e.plan, Set.empty))
-              case _ => e
-            }
+        p.transformExpressionsDown { case e: Exists =>
+          e.plan.collect { case r: UnresolvedRelation => r.multipartIdentifier } match {
+            case Seq(name) if plans.contains(name) && !rebound.contains(name) =>
+              e.withNewPlan(bind(e.plan, Set.empty))
+            case _ => e
+          }
         }
       case other => other
     }

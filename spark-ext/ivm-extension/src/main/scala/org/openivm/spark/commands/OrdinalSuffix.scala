@@ -7,6 +7,7 @@ import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression,
 import org.apache.spark.sql.catalyst.optimizer.{CollapseProject, PushProjectionThroughUnion}
 import org.apache.spark.sql.catalyst.plans.logical.{
   Aggregate,
+  Distinct,
   Filter,
   Join,
   LogicalPlan,
@@ -95,7 +96,9 @@ private[commands] final case class OrdinalSuffix(
   }
 
   private def numbered(saved: DataFrame, changed: DataFrame, offset: Long): DataFrame = {
-    val sort = order.zipWithIndex.map { case (k, i) => sorted(col(quote(k)), i) } ++
+    val sort = order.zipWithIndex.map { case (k, i) =>
+      sorted(col(quote(k)), i)
+    } ++
       (if (rankWithinPeers) Seq(col(quote(rank)).asc) else Nil)
     val combined = clock.fold(saved)(_.update(saved)).unionByName(changed)
     val suffix   = if (clock.isEmpty) CompactCdfWrite.forRankedSuffix(combined) else combined
@@ -278,7 +281,7 @@ private[commands] final case class OrdinalSuffix(
           of.orderBy(sorted(key, 0)).select(leading).take(1).headOption.map(row => Option(row.get(0)))
         // The rows of a key hold one dense run of ranks. New rows fill the run their key already has.
         def placed(of: DataFrame): DataFrame = {
-          val run   = counted.select(cells.zipWithIndex.map { case (c, i) => c.as(s"$cell$i") } :+ col(low): _*)
+          val run = counted.select(cells.zipWithIndex.map { case (c, i) => c.as(s"$cell$i") } :+ col(low): _*)
           // A hidden sort suffix distinguishes peers of this key. The recomputed rank already carries
           // their exact one-based position, including opposite-direction and nullable fields.
           val positions =
@@ -615,13 +618,24 @@ private[commands] object OrdinalSuffix extends PredicateHelper {
     val hidden = keys.zip(visibleKey).collect { case (key, shown) if shown.isEmpty => key }
     val visible =
       if (hidden.isEmpty) visibleKey
-      else visibleKey.zip(keys).takeWhile { case (attrs, key) =>
-        attrs.nonEmpty && supported(key.dataType, composite = true)
-      }.map(_._1)
+      else
+        visibleKey
+          .zip(keys)
+          .takeWhile { case (attrs, key) =>
+            attrs.nonEmpty && supported(key.dataType, composite = true)
+          }
+          .map(_._1)
+    // A grouped union can supply peer keys. UnionRepairKeys traces the visible prefix through
+    // the grouping expressions and every arm. Keep ungrouped unions on their existing path.
+    def groupedUnions(plan: LogicalPlan): Boolean = plan match {
+      case _: Distinct                                    => true
+      case a: Aggregate if a.groupingExpressions.nonEmpty => true
+      case _: Union                                       => false
+      case other                                          => other.children.forall(groupedUnions)
+    }
     val localRank = function == Number && hidden.nonEmpty && peers && visible.nonEmpty && nested.isEmpty &&
       extra.isEmpty && defaultMember.isEmpty && unique.isEmpty &&
-      win.child.exists(_.isInstanceOf[Join]) &&
-      !win.child.exists(_.isInstanceOf[Union])
+      win.child.exists(_.isInstanceOf[Join]) && groupedUnions(win.child)
     if (hidden.nonEmpty && !localRank) scala.util.Left(hidden)
     else {
       // The repair keys lie in this visible ORDER BY prefix. Each group of rows tied on the
@@ -636,9 +650,11 @@ private[commands] object OrdinalSuffix extends PredicateHelper {
             win.child.output.find(fields.contains).get
           }.distinct
           val ranked = win.windowExpressions.map { expr =>
-            expr.transform {
-              case spec: WindowSpecDefinition => spec.copy(partitionSpec = groups)
-            }.asInstanceOf[NamedExpression]
+            expr
+              .transform { case spec: WindowSpecDefinition =>
+                spec.copy(partitionSpec = groups)
+              }
+              .asInstanceOf[NamedExpression]
           }
           branch.transformDown { case n if n eq win => win.copy(windowExpressions = ranked, partitionSpec = groups) }
         }
