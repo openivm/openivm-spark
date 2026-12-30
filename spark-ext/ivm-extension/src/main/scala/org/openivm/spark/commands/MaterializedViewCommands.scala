@@ -15000,6 +15000,9 @@ case class RefreshMaterializedViewCommand(
                   lookupRetractions = sourceDeltaShape.collect { case (s, DeltaShape.General) => s }.toSet,
                   typedReplacement = true,
                   directFact = fact,
+                  snapshotViewNames = joinedCut.snapshotTempViewNames.map { case (source, alias) =>
+                    source -> Set(alias)
+                  },
                   lockedView = input => lockedUpstreamView(input, MvCatalog.lookup(spark, _)),
                   prepareChangeViews = () =>
                     profile.timeStep("left_join_typed_register_changes") {
@@ -16803,6 +16806,16 @@ case class RefreshMaterializedViewCommand(
                   }
               } else None
 
+            val registeredSnapshotViewNames = {
+              val candidates =
+                joinedCut.snapshotTempViewNames.toSeq ++ lookupCut.toSeq.flatMap(_.sources.map { source =>
+                  source.name -> CdfCreateSnapshots.snapshotTempViewName(source)
+                })
+              candidates
+                .filter { case (_, alias) => sourceSnapshotTempViews.contains(alias) }
+                .groupBy(_._1)
+                .map { case (source, aliases) => source -> aliases.map(_._2).toSet }
+            }
             val leftJoinRepair =
               if (
                 appendOnlyProjection.isEmpty &&
@@ -16818,7 +16831,14 @@ case class RefreshMaterializedViewCommand(
                 }
                 for {
                   source <- leftJoinSource
-                  simple = LeftJoinAffectedKeys.query(spark, publicRepair, meta.sourceTables, byTable.keySet, source)
+                  simple = LeftJoinAffectedKeys.query(
+                    spark,
+                    publicRepair,
+                    meta.sourceTables,
+                    byTable.keySet,
+                    source,
+                    registeredSnapshotViewNames
+                  )
                   nested =
                     if (simple.isEmpty) {
                       val isCdf       = !propagation.requiresDmlInterception
@@ -16835,7 +16855,8 @@ case class RefreshMaterializedViewCommand(
                             retractions,
                             physicalProjection,
                             lookupCut = lookupCut,
-                            lockedView = input => lockedUpstreamView(input, MvCatalog.lookup(spark, _))
+                            lockedView = input => lockedUpstreamView(input, MvCatalog.lookup(spark, _)),
+                            snapshotViewNames = registeredSnapshotViewNames
                           )
                           .flatMap(r => source.scopedBy(quoteCol(r.baseKey), quoteCol(r.targetKey)).map(r -> _))
                       repair(publicRepair, physicalProjection = false).orElse {
