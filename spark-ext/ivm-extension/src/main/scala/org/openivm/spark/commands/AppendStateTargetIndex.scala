@@ -502,6 +502,8 @@ private[commands] object AppendStateTargetIndex {
         val pages = indexed.queryExecution.toRdd.mapPartitions { rows =>
           val keyEncoder = new KeyEncoder(indexedSchema, keyIndices)
           val rowEncoder = new RowEncoder(schema)
+          val fileIndex  = schema.length
+          val posIndex   = schema.length + 1
           val input      = rows.buffered
           new Iterator[UpdatePage] {
             override def hasNext: Boolean = input.hasNext
