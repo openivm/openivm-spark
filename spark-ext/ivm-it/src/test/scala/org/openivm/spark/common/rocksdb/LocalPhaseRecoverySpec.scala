@@ -29,7 +29,7 @@ class LocalPhaseRecoverySpec extends IvmParitySpecBase("local-phase-recovery") w
     sql("INSERT INTO lpr683_src VALUES (1,4),(2,5)")
     sql(s"CREATE MATERIALIZED VIEW $view REFRESH POLICY INCREMENTAL STRICT AS $query")
     val created = verified()
-    RefreshProfileCatalog.scanAll(spark).map(_.stepName) should contain("command_span")
+    RefreshProfileCatalog.scanAll(spark).map(_.stepName) should contain("create_mv_total")
     sql("INSERT INTO lpr683_src VALUES (1,7)")
     OpenIvmRocksDBRegistry.closeAll()
     Files.write(phases.resolve("CURRENT"), Array.emptyByteArray)
