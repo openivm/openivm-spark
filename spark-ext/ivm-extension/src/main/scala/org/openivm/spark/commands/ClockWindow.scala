@@ -1159,18 +1159,21 @@ private[commands] object ClockWindow extends PredicateHelper {
     private def slideProjection(input: ClockedCdf.Inputs): Boolean = {
       if (
         !input.regional || !input.rowsProven || input.checkOutput || input.originalTables.nonEmpty ||
-        input.reconcileOwners || input.agedPrior.nonEmpty || input.batches.size != 1 ||
+        input.reconcileOwners || input.agedPrior.nonEmpty ||
         input.policies.values.exists(_.mode != "log")
       ) return false
       val projection = slidingProjection.getOrElse(return false)
-      val batch      = input.batches.head
-      if (
-        !batch.hasBaseline || !input.pinned.sources.exists(s =>
-          s.name == batch.baseTable && s.version == batch.endVersionInclusive
-        ) || DeltaTableVersion.requireLatest(spark, input.meta.location) != input.meta.lastVersion
-      ) return false
-      val changes = ClockDelta.changeRows(input, batch).toOption.flatten.getOrElse(return false)
-      val signed  = projection.signedChanges(input.copy(read = _ => changes)).getOrElse(return false)
+      if (DeltaTableVersion.requireLatest(spark, input.meta.location) != input.meta.lastVersion) return false
+      val replay = input.batches match {
+        case Seq() => input
+        case Seq(batch)
+            if input.meta.sourceTables.size == 1 && batch.hasBaseline &&
+              input.pinned.sources.exists(s => s.name == batch.baseTable && s.version == batch.endVersionInclusive) =>
+          val changes = ClockDelta.changeRows(input, batch).toOption.flatten.getOrElse(return false)
+          input.copy(read = _ => changes)
+        case _ => return false
+      }
+      val signed = projection.signedChanges(replay).getOrElse(return false)
       // The recompute family doesn't require historic change files. Finish reading them before the first write:
       // if an image is unavailable the existing pinned comparison remains valid.
       val staged = signed.persist()
@@ -1246,7 +1249,7 @@ private[commands] object ClockWindow extends PredicateHelper {
         _.sites.exists(s => s.spine && s.compared.isEmpty && s.slice.isEmpty && s.below.isEmpty)
       )
       val projection =
-        if (hidden && sources.size == 1 && analyzed.output.forall(a => CdfNetChangeGrouping.supports(a.dataType)))
+        if (hidden && analyzed.output.forall(a => CdfNetChangeGrouping.supports(a.dataType)))
           CalendarProjection.plan(spark, analyzed, sources, now, precise = true)
         else None
       freeze(spark, admission.plan, micros).map(Recompute(spark, admission, _, micros, projection))
