@@ -94,6 +94,7 @@ class AppendStateSpec extends IvmParitySpecBase("append-state") with CdfMode {
             s"PARTITIONED BY (p) REFRESH POLICY INCREMENTAL STRICT AS $body"
         ).collect()
         sql(s"DELETE FROM $src WHERE k=3")
+        refresh(view)
         val added = "SELECT * FROM VALUES (0,3L,10000L),(0,9001L,12L),(NULL,2L,22L) AS a(p,k,v)"
         sql(s"INSERT INTO $src $added")
         val measured = rowsRead { appendState(refresh(view)) shouldBe kind }
