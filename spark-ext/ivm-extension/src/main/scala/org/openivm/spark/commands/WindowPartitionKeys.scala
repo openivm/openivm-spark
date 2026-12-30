@@ -2962,7 +2962,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     private def peerPayload(w: Window, values: Terms): Terms = {
       if (!w.orderSpec.exists(_.child.dataType.isInstanceOf[StructType])) return values
       val ordered = w.partitionSpec ++ w.orderSpec.map(_.child)
-      val fields = StructSortKeys.fields(w).map(_.child)
+      val fields  = StructSortKeys.fields(w).map(_.child)
       values.filterNot { value =>
         (UniqueKeys.exact(value.dataType) && ordered.exists(_.semanticEquals(value))) || functionOf(value, fields)
       }

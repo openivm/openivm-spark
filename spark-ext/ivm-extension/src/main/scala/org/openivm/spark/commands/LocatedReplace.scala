@@ -130,10 +130,9 @@ private[commands] object LocatedReplace {
       )
       // For a short log use the same verified file list as the pinned row scan.
       // The transaction still tracks every file, including its deletion vector.
-      val files = Try(LockedDeltaScan.committedFiles(txn.snapshot, spark.sessionState.conf, whole = true))
-        .toOption
-        .flatten
-        .getOrElse(txn.snapshot.allFiles.collect().toSeq)
+      val files =
+        Try(LockedDeltaScan.committedFiles(txn.snapshot, spark.sessionState.conf, whole = true)).toOption.flatten
+          .getOrElse(txn.snapshot.allFiles.collect().toSeq)
       if (files.exists(_.numPhysicalRecords.isEmpty)) None
       else {
         DeltaLog.assertRemovable(txn.snapshot)

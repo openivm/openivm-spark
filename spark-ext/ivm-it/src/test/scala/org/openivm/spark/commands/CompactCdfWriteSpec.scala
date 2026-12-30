@@ -35,7 +35,7 @@ class CompactCdfWriteSpec extends IvmParitySpecBase("compact-cdf-write") with Cd
     budget() shouldBe (if (measured) 4 else 0)
     session.conf.set(files, "100")
     budget() shouldBe 0
-    var small = 0
+    var small  = 0
     val stayed = CompactCdfWrite.forTaggedUnion(union, meta, n => small = n)(_ => fail("unexpected new writer limit"))
     (stayed eq union) shouldBe true
     (small > 0) shouldBe measured

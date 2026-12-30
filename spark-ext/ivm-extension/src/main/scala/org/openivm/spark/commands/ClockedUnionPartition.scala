@@ -93,7 +93,7 @@ private[commands] object ClockedUnionPartition {
       }
       // One tag can represent millions of changed rows. Group by tag
       // before applying the driver's limit on collected keys.
-      val affected     = StreamingDatasetAccess.ofRows(input.spark, Union(keys)).dropDuplicates(Seq(column))
+      val affected = StreamingDatasetAccess.ofRows(input.spark, Union(keys)).dropDuplicates(Seq(column))
       lazy val current = StreamingDatasetAccess.ofRows(
         input.spark,
         input.pinned.bind(input.spark, frozen, (_, _) => (), pinSmallInputs = true)

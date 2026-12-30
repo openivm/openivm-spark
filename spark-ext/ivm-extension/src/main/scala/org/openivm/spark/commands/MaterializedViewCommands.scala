@@ -13918,10 +13918,12 @@ case class RefreshMaterializedViewCommand(
                     tagged = true
                     profile.appendStep("slice_input_files", s"files=$files", 0L)
                   }
-                  val rows = CompactCdfWrite.forTaggedUnion(slice.selected(filter).where(filter), current, alreadySized) { writers =>
-                    tagged = true
-                    profile.appendStep("slice_compact_writers", s"writers=$writers", 0L)
-                  }
+                  val rows =
+                    CompactCdfWrite.forTaggedUnion(slice.selected(filter).where(filter), current, alreadySized) {
+                      writers =>
+                        tagged = true
+                        profile.appendStep("slice_compact_writers", s"writers=$writers", 0L)
+                    }
                   overwriteKeySlice(rows, "true", presized = tagged, coveredTarget = Some(current))
                 } else {
                   val rows = slice.selected(filter)
