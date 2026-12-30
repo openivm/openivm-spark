@@ -111,7 +111,7 @@ private[spark] object AppendStateTargetIndexStore {
     val rows = Vector.newBuilder[(Array[Byte], Array[Byte])]
     page.foreach { case (key, value) => rows += entryKey(key) -> value }
     orderedPage.foreach { case (key, value) => rows += (OrderedPrefix ++ key) -> value }
-    db.appendStaged(RocksDBCodec.fromUtf8(Family), rows.result())
+    db.appendStaged(Family, rows.result())
   }
 
   def finishSeed(spark: SparkSession, view: String, counts: Map[String, Long], manifest: Array[Byte]): Unit = {
