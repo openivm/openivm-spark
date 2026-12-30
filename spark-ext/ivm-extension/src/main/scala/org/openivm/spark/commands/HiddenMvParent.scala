@@ -37,16 +37,25 @@ private[commands] object HiddenMvParent {
       ReservedCreate.ConsumedKey -> consumed
     )
 
-    def validate(spark: SparkSession, sql: String, path: String, backed: Boolean): Unit = {
+    private def managedStaging(spark: SparkSession, path: String): Option[Path] =
+      LakehouseRoots.managedTablesRoot(spark, target.owner.database).map { _ =>
+        val root = ReservedCreate.managedStagingRoot(spark, target.owner.database, path).filter { staging =>
+          ReservedCreate
+            .discoverPair(spark, target.pair.binding, path, target.pair.child.path, Some(staging))
+            .contains(target.pair)
+        }
+        root.getOrElse(
+          throw new IllegalArgumentException("Hidden parent CREATE requires pair-aware managed-table staging")
+        )
+      }
+
+    def validate(spark: SparkSession, sql: String, path: String, backed: Boolean): Option[Path] = {
       require(
         querySql == sql && !backed &&
           StreamingTableMetadata.normalizePath(spark, path) == target.pair.parent.path,
         "Hidden parent changed its definition or physical layout"
       )
-      require(
-        LakehouseRoots.managedTablesRoot(spark, target.owner.database).isEmpty,
-        "Hidden parent CREATE requires pair-aware managed-table staging"
-      )
+      managedStaging(spark, path)
     }
 
     def rows(spark: SparkSession, expected: DataFrame): DataFrame =

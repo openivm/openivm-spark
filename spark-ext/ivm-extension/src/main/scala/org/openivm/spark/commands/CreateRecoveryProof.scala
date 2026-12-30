@@ -38,9 +38,9 @@ private[commands] final class CreateRecoveryProof(
   private val path = new Path(location, if (backed) "_openivm-backed-create-v1" else "_openivm-direct-create-v1")
   private val fs   = path.getFileSystem(spark.sessionState.newHadoopConf())
 
-  private def digest(target: Snapshot, views: String): Array[Byte] = {
+  private def digest(target: Snapshot, views: String, dataPath: String): Array[Byte] = {
     definitionDigest(
-      target.deltaLog.dataPath.toString,
+      dataPath,
       target.metadata.id,
       target.version,
       target.metadata.configuration,
@@ -108,8 +108,20 @@ private[commands] final class CreateRecoveryProof(
   // An input view without replayable SQL cannot authorize a future recovery.
   def record(target: Snapshot): Unit =
     RefreshEvidence.viewDefinitions(plan).foreach { views =>
-      CreateRecoveryProof.write(spark, path, digest(target, views))
+      CreateRecoveryProof.write(spark, path, digest(target, views, target.deltaLog.dataPath.toString))
     }
+
+  /** Promote the declaration proof with the data. A managed catalog can discover the table immediately after
+    * rename, so a retry must not need to unlink or rewrite the public generation to finish publication.
+    */
+  def recordStaged(target: Snapshot): Unit = {
+    val views = RefreshEvidence.viewDefinitions(plan).getOrElse {
+      throw new IllegalStateException("Unverifiable managed CREATE definition")
+    }
+    val destination = DeltaLog.forTable(spark, new Path(location)).dataPath
+    val stagedProof = new Path(target.deltaLog.dataPath, path.getName)
+    CreateRecoveryProof.write(spark, stagedProof, digest(target, views, destination.toString))
+  }
 
   def verify(target: Snapshot, registered: Boolean): Unit = {
     def refuse(mismatch: String, message: String): Nothing =
@@ -135,7 +147,7 @@ private[commands] final class CreateRecoveryProof(
       .getOrElse(
         refuse("view_definition", s"Unverifiable CREATE view definition. ${OpenIvmCreateNotAdoptedException.Remedy}")
       )
-    if (!CreateRecoveryProof.matches(spark, path, digest(target, views)))
+    if (!CreateRecoveryProof.matches(spark, path, digest(target, views, target.deltaLog.dataPath.toString)))
       refuse(
         "definition",
         s"CREATE definition or target differs from the original load at $location. " +

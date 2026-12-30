@@ -355,14 +355,66 @@ private[commands] object ReservedCreate {
     pair
   }
 
-  /** The parent-local intent is written before either member. It survives an unpublished CREATE and is
-    * removed with the parent's storage, so DROP followed by CREATE cannot reuse the old physical identities.
+  def managedStagingRoot(spark: SparkSession, database: Option[String], parentPath: String): Option[Path] =
+    LakehouseRoots.managedTablesRoot(spark, database).flatMap { root =>
+      val tables = new Path(StreamingTableMetadata.normalizePath(spark, root))
+      val parent = new Path(StreamingTableMetadata.normalizePath(spark, parentPath))
+      val fs     = tables.getFileSystem(spark.sessionState.newHadoopConf())
+      val inTables = Iterator
+        .iterate(parent.getParent)(p => if (p == null) null else p.getParent)
+        .takeWhile(_ != null)
+        .contains(tables)
+      if (
+        tables.getName == "Tables" && tables.getParent != null && inTables &&
+        Set("file", "abfs", "abfss")(fs.getScheme)
+      ) Some(new Path(tables.getParent, "Files/_ivm-create-staging"))
+      else None
+    }
+
+  private def discoveryPath(spark: SparkSession, parentPath: String, managedRoot: Option[Path]): Path =
+    managedRoot.fold(new Path(parentPath, PairIntent)) { root =>
+      val key = RewriteLineage.sha256Utf8(StreamingTableMetadata.normalizePath(spark, parentPath))
+      new Path(root, s"_pairs/$key")
+    }
+
+  /** The lifecycle caller must prove retirement and hold the owner fence before releasing the name. */
+  def releaseManagedDiscovery(spark: SparkSession, pair: Pair, database: Option[String]): Unit =
+    RefreshMutex.withLock("hidden-pair:" + pair.parent.path) {
+      managedStagingRoot(spark, database, pair.parent.path).foreach { root =>
+        val path = discoveryPath(spark, pair.parent.path, Some(root))
+        val fs   = path.getFileSystem(spark.sessionState.newHadoopConf())
+        if (fs.exists(path)) {
+          require(
+            loadManagedDiscovery(spark, pair.parent.path, root).contains(pair),
+            "Managed CREATE discovery belongs to another generation"
+          )
+          if (!fs.delete(path, false))
+            throw new java.io.IOException(s"Cannot retire managed CREATE discovery at $path")
+        }
+      }
+    }
+
+  private def managedAttempt(root: Path, pair: Pair, attempt: String): Path = {
+    require(UUID.fromString(attempt).toString == attempt, "Invalid managed CREATE attempt")
+    new Path(root, s"${pair.parent.writeToken}-$attempt")
+  }
+
+  def newManagedAttempt(root: Path, pair: Pair): Path = managedAttempt(root, pair, UUID.randomUUID().toString)
+
+  /** Publish discovery before either member writes. A managed parent must not create its final directory
+    * until an atomic, no-overwrite promotion, so its discovery record lives outside Tables.
     */
-  def reserveDiscoverablePair(spark: SparkSession, binding: String, parentPath: String, childPath: String): Pair =
+  def reserveDiscoverablePair(
+      spark: SparkSession,
+      binding: String,
+      parentPath: String,
+      childPath: String,
+      managedRoot: Option[Path] = None
+  ): Pair =
     RefreshMutex.withLock("hidden-pair:" + StreamingTableMetadata.normalizePath(spark, parentPath)) {
-      discoverPair(spark, binding, parentPath, childPath).getOrElse {
+      discoverPair(spark, binding, parentPath, childPath, managedRoot).getOrElse {
         val pair = reservePair(spark, binding, parentPath, childPath)
-        val path = new Path(pair.parent.path, PairIntent)
+        val path = discoveryPath(spark, pair.parent.path, managedRoot)
         StreamingTableMetadata.writeNewAtomically(
           path.getFileSystem(spark.sessionState.newHadoopConf()),
           path,
@@ -372,13 +424,40 @@ private[commands] object ReservedCreate {
       }
     }
 
-  def discoverPair(spark: SparkSession, binding: String, parentPath: String, childPath: String): Option[Pair] = {
-    val path = new Path(parentPath, PairIntent)
+  def discoverPair(
+      spark: SparkSession,
+      binding: String,
+      parentPath: String,
+      childPath: String,
+      managedRoot: Option[Path] = None
+  ): Option[Pair] = {
+    val path = discoveryPath(spark, parentPath, managedRoot)
     val fs   = path.getFileSystem(spark.sessionState.newHadoopConf())
     if (!fs.exists(path)) None
     else {
       val pair = readPair(spark, path, binding, parentPath, childPath)
       require(matches(spark, pairPath(spark, pair.token), pairBytes(spark, pair)), "Missing CREATE pair reservation")
+      Some(pair)
+    }
+  }
+
+  def loadManagedDiscovery(spark: SparkSession, parentPath: String, root: Path): Option[Pair] =
+    loadDiscovery(spark, parentPath, Some(root))
+
+  def loadUnmanagedDiscovery(spark: SparkSession, parentPath: String): Option[Pair] =
+    loadDiscovery(spark, parentPath, None)
+
+  private def loadDiscovery(spark: SparkSession, parentPath: String, managedRoot: Option[Path]): Option[Pair] = {
+    val path = discoveryPath(spark, parentPath, managedRoot)
+    val fs   = path.getFileSystem(spark.sessionState.newHadoopConf())
+    if (!fs.exists(path)) None
+    else {
+      val pair = readPairFile(spark, path)
+      require(
+        pair.parent.path == StreamingTableMetadata.normalizePath(spark, parentPath) &&
+          matches(spark, pairPath(spark, pair.token), pairBytes(spark, pair)),
+        "Missing or different discoverable CREATE pair reservation"
+      )
       Some(pair)
     }
   }
@@ -390,6 +469,17 @@ private[commands] object ReservedCreate {
       parentPath: String,
       childPath: String
   ): Pair = {
+    val pair = readPairFile(spark, path)
+    require(
+      pair.binding == binding &&
+        pair.parent.path == StreamingTableMetadata.normalizePath(spark, parentPath) &&
+        pair.child.path == StreamingTableMetadata.normalizePath(spark, childPath),
+      "CREATE pair declaration or owner changed"
+    )
+    pair
+  }
+
+  private def readPairFile(spark: SparkSession, path: Path): Pair = {
     val fs   = path.getFileSystem(spark.sessionState.newHadoopConf())
     val file = fs.getFileLinkStatus(path)
     require(file.isFile && !file.isSymlink && file.getLen <= MaxPairBytes, "Invalid CREATE pair reservation file")
@@ -408,13 +498,8 @@ private[commands] object ReservedCreate {
     )
     def member(index: Int): Member =
       Member(saved.get(index).get(0).asText(), saved.get(index).get(1).asText(), saved.get(index).get(2).asText())
-    val pair = Pair(saved.get(0).get(1).asText(), binding, member(1), member(2))
-    require(
-      pair.parent.path == StreamingTableMetadata.normalizePath(spark, parentPath) &&
-        pair.child.path == StreamingTableMetadata.normalizePath(spark, childPath) &&
-        matches(spark, path, pairBytes(spark, pair)),
-      "CREATE pair declaration or owner changed"
-    )
+    val pair = Pair(saved.get(0).get(1).asText(), saved.get(0).get(2).asText(), member(1), member(2))
+    require(matches(spark, path, pairBytes(spark, pair)), "CREATE pair declaration or owner changed")
     pair
   }
 
@@ -517,30 +602,50 @@ private[commands] object ReservedCreate {
       binding: String,
       witnessBinding: String,
       pair: Option[Pair] = None,
-      consumed: Option[String] = None
+      consumed: Option[String] = None,
+      managedRoot: Option[Path] = None
   ): DataFrame = {
     val log   = DeltaLog.forTable(spark, new Path(path))
     val base  = log.update()
     val token = properties(CreateCommitReceipt.TokenKey)
+    managedRoot.foreach { root =>
+      val group  = pair.getOrElse(throw new IllegalArgumentException("Managed staging requires a reserved pair"))
+      val prefix = group.parent.writeToken + "-"
+      val name   = log.dataPath.getName
+      require(name.startsWith(prefix), "Invalid managed CREATE staging path")
+      val id = name.stripPrefix(prefix)
+      require(
+        StreamingTableMetadata.normalizePath(spark, managedAttempt(root, group, id).toString) ==
+          StreamingTableMetadata.normalizePath(spark, path) &&
+          discoverPair(spark, group.binding, group.parent.path, group.child.path, Some(root)).contains(group),
+        "Missing managed CREATE discovery or invalid staging path"
+      )
+    }
     val reserved = pair.map { group =>
       require(group.binding == binding, "CREATE pair binding differs")
       require(matches(spark, pairPath(spark, group.token), pairBytes(spark, group)), "Missing CREATE pair reservation")
       val normalized = StreamingTableMetadata.normalizePath(spark, path)
-      val member = Seq(group.parent, group.child)
-        .find(_.path == normalized)
-        .getOrElse(throw new IllegalArgumentException("Target is not a CREATE pair member"))
+      val member =
+        if (managedRoot.nonEmpty) group.parent
+        else
+          Seq(group.parent, group.child)
+            .find(_.path == normalized)
+            .getOrElse(throw new IllegalArgumentException("Target is not a CREATE pair member"))
       require(member.writeToken == token, "CREATE pair write token differs")
       member
     }
     val allowed = pair
-      .filter(group => reserved.contains(group.parent))
+      .filter(group => managedRoot.isEmpty && reserved.contains(group.parent))
       .map(group => Map(PairIntent -> pairBytes(spark, group)))
       .getOrElse(Map.empty[String, Array[Byte]])
     require(
       base.version == -1L && emptyTarget(spark, log.dataPath, allowed),
       "Reserved CREATE requires an empty target"
     )
-    require(!properties.contains(PairKey) && !properties.contains(ConsumedKey), "Reserved CREATE pair property")
+    require(
+      !properties.contains(PairKey) && !properties.contains(ConsumedKey),
+      "Reserved CREATE pair property"
+    )
     consumed.foreach { token =>
       val group = pair.getOrElse(throw new IllegalArgumentException("Consumed child requires a reserved pair"))
       require(reserved.contains(group.parent), "Only the parent can consume a hidden child")
@@ -552,8 +657,9 @@ private[commands] object ReservedCreate {
     val witness = properties
       .get(StreamingDependencyWitness.CreateKey)
       .map(nonce => RewriteLineage.sha256Utf8(s"$witnessBinding\n$nonce"))
+    val witnessPath = if (managedRoot.nonEmpty) pair.get.parent.path else path
     require(
-      StreamingDependencyWitness.pendingMaterializedReceipt(spark, path) == witness,
+      StreamingDependencyWitness.pendingMaterializedReceipt(spark, witnessPath) == witness,
       "Reserved CREATE witness differs"
     )
     val session = spark

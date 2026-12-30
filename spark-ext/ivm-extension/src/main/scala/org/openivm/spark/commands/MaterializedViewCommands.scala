@@ -689,12 +689,13 @@ private[spark] object RefreshFailureInjection {
   */
 private[spark] object CommandConcurrencyInjection {
 
-  @volatile private var beforeCreateBody: () => Unit      = null
-  @volatile private var beforeCreateDataWrite: () => Unit = null
-  @volatile private var afterCreateDataWrite: () => Unit  = null
-  @volatile private var beforeRefreshApply: () => Unit    = null
-  @volatile private var beforeRefreshFinalize: () => Unit = null
-  @volatile private var afterRetainedRetire: () => Unit   = null
+  @volatile private var beforeCreateBody: () => Unit       = null
+  @volatile private var beforeCreateDataWrite: () => Unit  = null
+  @volatile private var afterCreateDataWrite: () => Unit   = null
+  @volatile private var beforeManagedPromotion: () => Unit = null
+  @volatile private var beforeRefreshApply: () => Unit     = null
+  @volatile private var beforeRefreshFinalize: () => Unit  = null
+  @volatile private var afterRetainedRetire: () => Unit    = null
 
   def withBeforeCreateBody[A](hook: => Unit)(body: => A): A = synchronized {
     val previous = beforeCreateBody
@@ -713,6 +714,18 @@ private[spark] object CommandConcurrencyInjection {
     beforeCreateDataWrite = () => hook
     try body
     finally beforeCreateDataWrite = previous
+  }
+
+  def withBeforeManagedPromotion[A](hook: => Unit)(body: => A): A = synchronized {
+    val previous = beforeManagedPromotion
+    beforeManagedPromotion = () => hook
+    try body
+    finally beforeManagedPromotion = previous
+  }
+
+  private[commands] def maybePauseBeforeManagedPromotion(): Unit = {
+    val hook = beforeManagedPromotion
+    if (hook != null) hook()
   }
 
   def withAfterCreateDataWrite[A](hook: => Unit)(body: => A): A = synchronized {
@@ -3316,13 +3329,7 @@ private[commands] object MvCommandHelper {
           .configured(spark) || StreamingDependencyWitness.uncertifiedMaterializedCreate(spark, location, props)),
       "Cannot prove reserved CREATE is unpublished and unclaimed"
     )
-    ReservedCreate.remove(
-      spark,
-      location,
-      target,
-      binding,
-      HiddenMvParent.activeCreate(name).map(_.target.pair)
-    )
+    ReservedCreate.remove(spark, location, target, binding, HiddenMvParent.activeCreate(name).map(_.target.pair))
   }
 
   /** Called under the view's CREATE or DROP locks. A retry whose `retryBinding` certifies an interrupted load
@@ -6319,7 +6326,8 @@ case class CreateMaterializedViewCommand(
       throw new AnalysisException("TABLE_OR_VIEW_ALREADY_EXISTS", Map("relationName" -> sqlIdent(name)))
     val hiddenTarget = HiddenMvTarget.active(name)
     val hiddenParent = HiddenMvParent.activeCreate(name)
-    hiddenParent.foreach(_.validate(spark, originalQueryText, dataLocation, usesBackingDataTable))
+    val managedPairRoot =
+      hiddenParent.flatMap(_.validate(spark, originalQueryText, dataLocation, usesBackingDataTable))
     val reservedPair = hiddenTarget.map(_.pair).orElse(hiddenParent.map(_.target.pair))
     val skipCreate = hiddenTarget.nonEmpty || hiddenParent.nonEmpty ||
       (replaced.isEmpty && archived.isEmpty && recovery.isEmpty && sourceRules.values.exists(_.policy.skip) &&
@@ -6328,9 +6336,11 @@ case class CreateMaterializedViewCommand(
     if (skipCreate) {
       val path = new Path(dataLocation)
       require(
-        hiddenParent.fold(ReservedCreate.emptyTarget(spark, path))(parent =>
-          ReservedCreate.emptyParentTarget(spark, parent.target.pair)
-        ) || DeltaTable.isDeltaTable(spark, dataLocation),
+        (if (managedPairRoot.nonEmpty) !path.getFileSystem(spark.sessionState.newHadoopConf()).exists(path)
+         else
+           hiddenParent.fold(ReservedCreate.emptyTarget(spark, path))(parent =>
+             ReservedCreate.emptyParentTarget(spark, parent.target.pair)
+           )) || DeltaTable.isDeltaTable(spark, dataLocation),
         "Unmarked skipped-input CREATE location"
       )
     }
@@ -6468,6 +6478,7 @@ case class CreateMaterializedViewCommand(
         s"Missing the original CREATE proof for the Delta data at $dataLocation; keeping the unreserved generation"
       )
     if (reservedTarget && !reservationProof.recorded) {
+      require(managedPairRoot.isEmpty, "Promoted hidden parent is missing its original CREATE proof")
       require(skipCreate && ifNotExists, "Only the original CREATE IF NOT EXISTS can rebuild reserved data")
       val binding = reservedPair.filter(_ => sourceRules.isEmpty).map(_.binding).getOrElse {
         val cut =
@@ -6868,7 +6879,10 @@ case class CreateMaterializedViewCommand(
       )
         Map(CreateRecoveryProof.RequiredKey -> "true")
       else Map.empty[String, String]
-    val nonce = if (StreamingDependencyWitness.configured(spark)) Some(UUID.randomUUID().toString) else None
+    val nonce =
+      if (StreamingDependencyWitness.configured(spark))
+        Some(managedPairRoot.fold(UUID.randomUUID().toString)(_ => reservedPair.get.parent.writeToken))
+      else None
     val createBinding =
       if (nonce.isEmpty) ""
       else
@@ -6928,7 +6942,10 @@ case class CreateMaterializedViewCommand(
         replaced.isEmpty && archived.isEmpty && recovery.isEmpty && propagation.mode == ChangeFeedMode.Cdf &&
         root.getName == "Tables" && root.getParent != null &&
         Set("file", "abfs", "abfss")(root.getFileSystem(spark.sessionState.newHadoopConf()).getScheme)
-    } yield new Path(root.getParent, s"Files/_ivm-create-staging/$createWriteToken")
+    } yield managedPairRoot.fold(new Path(root.getParent, s"Files/_ivm-create-staging/$createWriteToken"))(staging =>
+      ReservedCreate.newManagedAttempt(staging, reservedPair.get)
+    )
+    require(managedPairRoot.isEmpty || stagedLoad.nonEmpty, "Hidden parent requires managed CREATE promotion")
     var stagingStarted = false
     var promotedLoad   = false
     var initialQuery   = viewBodySql
@@ -7336,7 +7353,7 @@ case class CreateMaterializedViewCommand(
                           )
                           ReservedCreate.write(
                             spark,
-                            dataLocation,
+                            stagedLoad.fold(dataLocation)(_.toString),
                             hiddenParent.fold(spark.sql(initialQuery))(_.rows(spark, spark.sql(initialQuery))),
                             dataTableProps,
                             partitionColumns,
@@ -7347,7 +7364,8 @@ case class CreateMaterializedViewCommand(
                               .getOrElse(reservationProof.reservation(DeltaInputs.definition(watermarkProps))),
                             createBinding,
                             reservedPair,
-                            hiddenParent.map(_.consumed)
+                            hiddenParent.map(_.consumed),
+                            managedPairRoot
                           )
                         } else spark.sql(loadSql)
                       }
@@ -7377,9 +7395,17 @@ case class CreateMaterializedViewCommand(
                       case Right(df) =>
                         stagedLoad.foreach { staged =>
                           val receipt = CreateCommitReceipt.read(spark, staged.toString, createWriteToken)
-                          val conf    = spark.sessionState.newHadoopConf()
-                          val dest    = new Path(dataLocation)
-                          val fs      = dest.getFileSystem(conf)
+                          hiddenParent.foreach { parent =>
+                            parent.verifyCommit(spark, staged.toString)
+                            val snapshot = DeltaTableVersion.requireSnapshot(spark, staged.toString)
+                            require(snapshot.version == 0L, "Managed hidden parent changed before promotion")
+                            reservationProof.recordStaged(snapshot)
+                            ReservedCreate.retire(spark, staged.toString, createWriteToken)
+                          }
+                          CommandConcurrencyInjection.maybePauseBeforeManagedPromotion()
+                          val conf = spark.sessionState.newHadoopConf()
+                          val dest = new Path(dataLocation)
+                          val fs   = dest.getFileSystem(conf)
                           require(registeredCatalogEntry(spark, dataIdent).isEmpty, "Managed CREATE name was claimed")
                           require(!fs.exists(dest), s"Managed CREATE destination is occupied: $dest")
                           fs.mkdirs(dest.getParent)
@@ -7505,7 +7531,8 @@ case class CreateMaterializedViewCommand(
           if (!reusedDeltaPath) {
             createProof.foreach { proof =>
               val loaded = DeltaTableVersion.requireSnapshot(spark, dataLocation)
-              proof.record(loaded)
+              if (managedPairRoot.nonEmpty) proof.verify(loaded, preexistingCatalogRegistration)
+              else proof.record(loaded)
               provenLoad = Some(loaded.metadata.id -> loaded.version)
             }
           }
@@ -7771,6 +7798,7 @@ case class CreateMaterializedViewCommand(
             val fs = path.getFileSystem(spark.sessionState.newHadoopConf())
             if (fs.exists(path) && !fs.delete(path, true))
               throw new java.io.IOException(s"Could not remove private CREATE staging directory $path")
+            if (managedPairRoot.nonEmpty) ReservedCreate.retire(spark, path.toString, createWriteToken)
           } catch { case NonFatal(cleanupError) => t.addSuppressed(cleanupError) }
         }
         preparedMetadata.foreach(_.awaitAfter(t))
@@ -7849,7 +7877,7 @@ case class CreateMaterializedViewCommand(
       cdfInitialView.foreach(spark.catalog.dropTempView)
       groupedInitial.foreach(_.close())
     }
-    if (skipCreate) {
+    if (skipCreate && managedPairRoot.isEmpty) {
       val token =
         if (!reusedDeltaPath) Some(createWriteToken)
         else
