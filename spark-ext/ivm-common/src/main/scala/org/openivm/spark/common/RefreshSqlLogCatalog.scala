@@ -73,7 +73,7 @@ object RefreshSqlLogCatalog {
   def dbPath(spark: SparkSession): String =
     warehouseRoot(spark).resolve("_openivm").resolve("refresh_sql_log").resolve("rocksdb").toString
 
-  // Applications that share a state root all write here. Overlapping diagnostic writes may share an opening. Each read
+  // Applications that share a state root all write here. Each write opens the store for itself alone and each read
   // takes a read-only snapshot, so no application keeps the store, or its lock, from another.
   private def withStore[A](spark: SparkSession)(body: OpenIvmRocksDB => A): A =
     OpenIvmRocksDBRegistry.withTransient(spark, dbPath(spark), ColumnFamilies)(body)
@@ -163,7 +163,7 @@ object RefreshSqlLogCatalog {
       exportTicket: Option[QueryLogExport.FlushTicket]
   ): Unit = {
     if (rows.isEmpty) return
-    OpenIvmRocksDBRegistry.writeDiagnostics(spark, dbPath(spark), ColumnFamilies) { db =>
+    withStore(spark) { db =>
       write(db, rows, exportTicket)
       expire(spark, db)
     }

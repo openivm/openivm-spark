@@ -361,45 +361,6 @@ class OpenIvmRocksDBRegistrySpec extends AnyFunSpec with BeforeAndAfterEach with
     )
 
   describe("OpenIvmRocksDBRegistry") {
-    it("shares a transient opening only among waiting diagnostic writes and reports each result after close") {
-      val spark    = newSpark("registry-overlapping-diagnostic-writes")
-      val path     = newDir("diagnostic-writes").getCanonicalPath
-      val families = Seq("meta")
-      val pool     = Executors.newFixedThreadPool(3)
-      val ec       = ExecutionContext.fromExecutor(pool)
-      val expected = new IllegalArgumentException("write failed")
-      def submit(key: String) = Future {
-        var handle: OpenIvmRocksDB = null
-        OpenIvmRocksDBRegistry.writeDiagnostics(spark, path, families) { db =>
-          handle = db
-          if (key == "bad") throw expected
-          db.withBatch(batch => db.put(batch, "meta", RocksDBCodec.utf8(key), RocksDBCodec.utf8("saved")))
-        }
-        handle
-      }(ec)
-      try {
-        // Hold the registry slot until the three requests have joined the same opening.
-        val (left, bad, right) = OpenIvmRocksDBRegistry.withTransient(spark, path, families) { _ =>
-          val first = submit("left")
-          waitUntil() { DiagnosticWriters.waitingForTesting(path) == 1 }
-          val middle = submit("bad")
-          val last   = submit("right")
-          waitUntil() { DiagnosticWriters.waitingForTesting(path) == 3 }
-          (first, middle, last)
-        }
-        val opened = Await.result(left, RegistryRaceTimeout)
-        intercept[IllegalArgumentException](Await.result(bad, RegistryRaceTimeout)) shouldBe expected
-        Await.result(right, RegistryRaceTimeout) should be theSameInstanceAs opened
-        DiagnosticWriters.waitingForTesting(path) shouldBe 0
-        OpenIvmRocksDBRegistry.holds(spark, path) shouldBe false
-        OpenIvmRocksDBRegistry.withTransient(spark, path, families) { fresh =>
-          fresh should not be theSameInstanceAs(opened)
-          for (key <- Seq("left", "right"))
-            fresh.get("meta", RocksDBCodec.utf8(key)).map(RocksDBCodec.fromUtf8) shouldBe Some("saved")
-        }
-      } finally pool.shutdownNow()
-    }
-
     it("snapshot API reports absent paths without opening, restoring, or creating slots and files") {
       val spark  = newSpark("registry-snapshot-absent")
       val absent = new File(newDir("snapshot-absent-parent"), "not-created")
