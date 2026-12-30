@@ -253,7 +253,7 @@ private[spark] object MaterializedViewReplacement extends Logging {
     }
     Try(MvCatalog.lookupReadOnly(spark, cmd.name)).toOption.flatten.flatMap { meta =>
       lazy val recordedQuery =
-        meta.properties.get(RestatementSettingsKey).map(_ => spark.sql(meta.querySql).queryExecution.analyzed)
+        meta.properties.get(RestatementSettingsKey).map(_ => StatementSnapshots.analyzed(spark, meta.querySql))
       lazy val settingsMatch = meta.properties.get(RestatementSettingsKey).exists { recorded =>
         FullSourceSnapshot.settingsCandidates(spark, plans = recordedQuery.toSeq).contains(recorded)
       }
