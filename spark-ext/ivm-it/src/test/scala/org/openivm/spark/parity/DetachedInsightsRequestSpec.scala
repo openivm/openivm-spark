@@ -33,7 +33,7 @@ class DetachedInsightsRequestSpec extends IvmParitySpecBase("detached-insights-r
       props shouldBe initial
     }
     sql("INSERT INTO dir_src VALUES (4), (4)")
-    val export = Files.createDirectories(warehouseDir.toPath.resolve("insight-export"))
+    val export = Files.createDirectories(java.nio.file.Paths.get(warehouseDir).resolve("insight-export"))
     spark.conf.set("spark.openivm.telemetry.uri", export.toUri.toString)
     spark.conf.set("spark.openivm.telemetry.campaignId", "dir")
     spark.conf.set("spark.openivm.telemetry.phase", "refresh")
