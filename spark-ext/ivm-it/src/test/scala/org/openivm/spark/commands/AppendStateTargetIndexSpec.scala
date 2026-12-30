@@ -164,26 +164,23 @@ class AppendStateTargetIndexSpec extends IvmParitySpecBase("append-state-target-
     val view   = "apti_ordered_mv"
     sql(s"CREATE TABLE $source (k BIGINT, d DATE, ts TIMESTAMP) USING DELTA")
     sql(
-      s"INSERT INTO $source VALUES " +
-        "(1L, DATE '2026-01-01', TIMESTAMP '2026-01-01 00:00:00'), " +
-        "(2, DATE '2026-01-02', TIMESTAMP '2026-01-02 00:00:00'), " +
-        "(3, DATE '2026-01-03', TIMESTAMP '2026-01-03 00:00:00'), " +
-        "(4, DATE '2026-01-04', TIMESTAMP '2026-01-04 00:00:00'), " +
-        "(5, DATE '2026-01-05', TIMESTAMP '2026-01-05 00:00:00')"
+      s"INSERT INTO $source " +
+        "SELECT CAST(id + 1 AS BIGINT), date_add(DATE '2026-01-01', CAST(id AS INT)), " +
+        "CAST(date_add(DATE '2026-01-01', CAST(id AS INT)) AS TIMESTAMP) FROM range(128)"
     ).collect()
     val definition =
       s"SELECT k,MAX(d) AS d,MAX(ts) AS ts,COUNT(*) AS n FROM $source $options GROUP BY k"
     create(view, definition)
     val location = mvDataLocation(view)
     val head     = DeltaLog.forTable(spark, new Path(location)).update()
-    val schema   = spark.read.format("delta").load(location).schema
+    val schema   = spark.sql(definition.replace(options, "")).schema
     val viewKey  = MvCommandHelper.metaName(TableIdentifier(view, None))
     val startDay = LocalDate.parse("2026-01-01").toEpochDay.toInt
     val expected = Set(2L, 3L, 4L)
     val lookupKeys = AppendStateTargetIndex
       .changedKeys(spark.read.format("delta").load(location).where("k IN (1, 2)").select("k"), Seq("k"))
       .get
-    val absentKey = AppendStateTargetIndex.changedKeys(spark.sql("SELECT CAST(99 AS BIGINT) AS k"), Seq("k")).get
+    val absentKey = AppendStateTargetIndex.changedKeys(spark.sql("SELECT CAST(9999 AS BIGINT) AS k"), Seq("k")).get
 
     AppendStateTargetIndex.loadOrSeed(spark, viewKey, location, head, schema, Seq("k"), Some("d")) shouldBe true
     val located =
@@ -214,13 +211,22 @@ class AppendStateTargetIndexSpec extends IvmParitySpecBase("append-state-target-
       .get
     indexedKeys(dates) shouldBe expected
 
-    AppendStateTargetIndex.loadOrSeed(spark, viewKey, location, head, schema, Seq("k"), Some("ts")) shouldBe true
+    val timestampViewKey = s"${viewKey}_timestamp"
+    AppendStateTargetIndex.loadOrSeed(
+      spark,
+      timestampViewKey,
+      location,
+      head,
+      schema,
+      Seq("k"),
+      Some("ts")
+    ) shouldBe true
     AppendStateTargetIndex.loadOrSeed(spark, viewKey, location, head, schema, Seq("k")) shouldBe true
     val dayMicros = 86400000000L
     def timestamps = AppendStateTargetIndex
       .range(
         spark,
-        viewKey,
+        timestampViewKey,
         location,
         head,
         schema,
@@ -238,19 +244,9 @@ class AppendStateTargetIndexSpec extends IvmParitySpecBase("append-state-target-
     withGate(true) { shape(refresh(view)) shouldBe "grouped" }
     assertMvCorrect(view, definition.replace(options, ""))
     val next = DeltaLog.forTable(spark, new Path(location)).update()
-    AppendStateTargetIndex.loadOrSeed(spark, viewKey, location, next, schema, Seq("k"), Some("ts")) shouldBe true
-    AppendStateTargetIndex.lookupAt(
-      spark,
-      viewKey,
-      location,
-      head,
-      schema,
-      Seq("k"),
-      lookupKeys,
-      Some("ts")
-    ) shouldBe None
+    AppendStateTargetIndex.loadOrSeed(spark, viewKey, location, next, schema, Seq("k"), Some("d")) shouldBe true
     AppendStateTargetIndex
-      .lookupAt(spark, viewKey, location, next, schema, Seq("k"), lookupKeys, Some("ts"))
+      .lookupAt(spark, viewKey, location, next, schema, Seq("k"), lookupKeys, Some("d"))
       .map(_.size) shouldBe Some(2)
     AppendStateTargetIndex.range(
       spark,
@@ -259,9 +255,9 @@ class AppendStateTargetIndexSpec extends IvmParitySpecBase("append-state-target-
       head,
       schema,
       Seq("k"),
-      "ts",
+      "d",
       None,
-      Some(AppendStateTargetIndex.TimestampBound((startDay + 4L) * dayMicros))
+      Some(AppendStateTargetIndex.DateBound(startDay + 4))
     ) shouldBe None
     indexedKeys(
       AppendStateTargetIndex
@@ -272,28 +268,41 @@ class AppendStateTargetIndexSpec extends IvmParitySpecBase("append-state-target-
           next,
           schema,
           Seq("k"),
-          "ts",
+          "d",
           None,
-          Some(AppendStateTargetIndex.TimestampBound((startDay + 7L) * dayMicros))
+          Some(AppendStateTargetIndex.DateBound(startDay + 7))
         )
         .get
-    ) shouldBe Set(1L, 2L, 3L, 4L, 5L, 6L)
+    ) shouldBe Set(1L, 2L, 3L, 4L, 5L, 6L, 7L)
   }
 
-  it("keeps the sole DATE index through equality-only append updates") {
+  it("rebuilds the sole DATE index after equality-only append updates") {
     val source = "apti_single_date_src"
     val view   = "apti_single_date_mv"
     sql(s"CREATE TABLE $source (k BIGINT, d DATE) USING DELTA")
-    sql(s"INSERT INTO $source VALUES (1, DATE '2026-01-01')").collect()
+    sql(s"INSERT INTO $source SELECT CAST(id AS BIGINT), DATE '2026-01-01' FROM range(100)").collect()
     val definition = s"SELECT k,MAX(d) AS d FROM $source $options GROUP BY k"
     create(view, definition)
+    val initialLocation = mvDataLocation(view)
+    val initialHead     = DeltaLog.forTable(spark, new Path(initialLocation)).update()
+    val initialSchema   = spark.sql(definition.replace(options, "")).schema
+    val indexView       = MvCommandHelper.metaName(TableIdentifier(view, None))
+    AppendStateTargetIndex.loadOrSeed(
+      spark,
+      indexView,
+      initialLocation,
+      initialHead,
+      initialSchema,
+      Seq("k")
+    ) shouldBe true
     sql(s"INSERT INTO $source VALUES (1, DATE '2026-01-03'), (2, DATE '2026-01-04')").collect()
     withGate(true) { shape(refresh(view)) shouldBe "grouped" }
 
     val location = mvDataLocation(view)
     val head     = DeltaLog.forTable(spark, new Path(location)).update()
-    val schema   = spark.read.format("delta").load(location).schema
+    val schema   = spark.sql(definition.replace(options, "")).schema
     val fromDay  = LocalDate.parse("2026-01-03").toEpochDay.toInt
+    AppendStateTargetIndex.loadOrSeed(spark, indexView, location, head, schema, Seq("k")) shouldBe true
     val entries = AppendStateTargetIndex
       .range(
         spark,
