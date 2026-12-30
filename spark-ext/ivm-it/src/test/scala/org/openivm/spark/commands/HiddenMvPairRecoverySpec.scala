@@ -18,10 +18,11 @@ import org.openivm.spark.common.{
 import org.scalatest.funspec.AnyFunSpec
 
 object HiddenMvPairRecoveryDriver {
-  def main(args: Array[String]): Unit = {
-    val root  = Paths.get(args(0))
-    val phase = args(1)
-    val stop  = args(2)
+  val coreSql = "SELECT id, SUM(amount) AS total FROM hpr_source GROUP BY id"
+  val parentSql = s"WITH core AS ($coreSql) SELECT id, total, current_timestamp() AS tick FROM core " +
+    "WHERE total > dayofmonth(current_date())"
+
+  def session(root: java.nio.file.Path): SparkSession = {
     val spark = SparkSession
       .builder()
       .master("local[1]")
@@ -38,10 +39,18 @@ object HiddenMvPairRecoveryDriver {
       .config("spark.sql.warehouse.dir", root.resolve("warehouse").toString)
       .config(FeatureGate.StatePathKey, root.resolve("state").toString)
       .getOrCreate()
+    MvCatalog.ensureTables(spark)
+    CdfWatermarkCatalog.ensureTables(spark)
+    StagingCatalog.ensureTables(spark)
+    spark
+  }
+
+  def main(args: Array[String]): Unit = {
+    val root  = Paths.get(args(0))
+    val phase = args(1)
+    val stop  = args(2)
+    val spark = session(root)
     try {
-      MvCatalog.ensureTables(spark)
-      CdfWatermarkCatalog.ensureTables(spark)
-      StagingCatalog.ensureTables(spark)
       val sourcePath = root.resolve("source").toUri.toString
       if (phase == "crash") {
         spark.sql(
@@ -50,9 +59,6 @@ object HiddenMvPairRecoveryDriver {
         )
         spark.sql("INSERT INTO hpr_source VALUES (1, 10), (1, 20), (2, 5)")
       } else spark.sql(s"CREATE TABLE hpr_source USING DELTA LOCATION '$sourcePath'")
-      val coreSql = "SELECT id, SUM(amount) AS total FROM hpr_source GROUP BY id"
-      val parentSql = s"WITH core AS ($coreSql) SELECT id, total, current_timestamp() AS tick FROM core " +
-        "WHERE total > dayofmonth(current_date())"
       val parent     = TableIdentifier("hpr_parent", Some("default"))
       val child      = TableIdentifier("hpr_child", Some("default"))
       val parentPath = root.resolve("parent").toUri.toString
