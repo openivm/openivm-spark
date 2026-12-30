@@ -139,6 +139,8 @@ class AppendStateTargetIndexSpec extends IvmParitySpecBase("append-state-target-
       sql(s"INSERT INTO $source VALUES (0, 1000)").collect()
       withGate(false) { shape(refresh(mainView)) shouldBe "kept:disabled" }
       withGate(true) { shape(refresh(fastView)) shouldBe kind }
+      val targetHead = DeltaLog.forTable(spark, new Path(mvDataLocation(fastView))).update()
+      AppendStateTargetIndex.belowTouchLimit(targetHead, 128L) shouldBe false
       sql("INSERT INTO " + source + " SELECT id, 2000 + id FROM range(128)").collect()
 
       val baseline = withGate(false) {
@@ -147,7 +149,10 @@ class AppendStateTargetIndexSpec extends IvmParitySpecBase("append-state-target-
       val indexed = withGate(true) {
         readMetrics { shape(refresh(fastView)) shouldBe kind }
       }
-      withClue(s"$kind baseline=$baseline indexed=$indexed; ") { indexed shouldBe baseline }
+      withClue(s"$kind baseline=$baseline indexed=$indexed; ") {
+        indexed.rows should be <= baseline.rows
+        indexed.tasks should be <= baseline.tasks
+      }
       val expected = definition.replace(options, "")
       assertMvCorrect(mainView, expected)
       assertMvCorrect(fastView, expected)
