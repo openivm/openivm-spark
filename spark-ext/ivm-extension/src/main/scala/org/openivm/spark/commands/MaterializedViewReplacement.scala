@@ -1021,7 +1021,7 @@ private[spark] object MaterializedViewReplacement extends Logging {
   /** Whether `cmd` states `meta`'s definition: the same query tokens, public names, provider, layout and user
     * properties, among them a recorded query hash. With `declaring`, the unique key it declares may differ.
     */
-  private def sameStatement(
+  private[commands] def sameStatement(
       spark: SparkSession,
       cmd: CreateMaterializedViewCommand,
       meta: MvMetadata,

@@ -9,6 +9,7 @@ import org.apache.spark.sql.delta.commands.cdc.CDCReader
 import org.apache.spark.sql.expressions.Window
 import org.apache.spark.sql.functions.{col, lit, min, row_number, struct}
 import org.apache.spark.sql.types.StructType
+import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.openivm.spark.common.{CollectedChangeFeed, MvMetadata, MvProjectionSource, PublicOutputNames}
 
 private[commands] object PublishedChanges {
@@ -53,14 +54,15 @@ private[commands] object PublishedChanges {
         DeltaLog.assertRemovable(head)
         val files = txn.filterFiles()
         val vectors =
-          DeletionVectorUtils.deletionVectorsWritable(head) && !CDCReader.isCDCEnabledOnTable(head.metadata, spark) &&
+          spark.sessionState.conf.getConf(DeltaSQLConf.DELETION_VECTORS_USE_METADATA_ROW_INDEX) &&
+            DeletionVectorUtils.deletionVectorsWritable(head) && !CDCReader.isCDCEnabledOnTable(head.metadata, spark) &&
             files.forall(_.numPhysicalRecords.nonEmpty)
         val key     = struct(schema.fields.toSeq.map(CdfNetChangeGrouping.key): _*)
         val removed = net.filter(col(SignColumn) < 0).select(key.as("removedKey"), (-col(SignColumn)).as("copies"))
         val located = stored.select(
           key.as("storedKey"),
           col("_metadata.file_path").as(File),
-          col("_metadata.row_index").as(Position)
+          (if (vectors) col("_metadata.row_index") else lit(0L)).as(Position)
         )
         val rank = Window.partitionBy(col("storedKey")).orderBy(col(File), col(Position))
         val selected = located

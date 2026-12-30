@@ -128,6 +128,25 @@ class PublishedTableCdfSpec extends IvmParitySpecBase("published-table") with Cd
     assertMvCorrect(out, next)
   }
 
+  it("#23 moves a stable Delta publication between two named generations and fences the old publisher") {
+    val out = "pub23_public"
+    sql("CREATE TABLE pub23_switch(k INT) USING DELTA")
+    sql("INSERT INTO pub23_switch VALUES (1),(2)")
+    val previous = "SELECT k FROM pub23_switch WHERE k=1"
+    val next     = "SELECT k FROM pub23_switch WHERE k>1"
+    sql(publish("pub23_old", out, previous))
+    val owner = head(out).metadata.configuration("openivm.publication.generation")
+    val start = head(out).metadata.id
+    sql(publish("pub23_new", out, next, s",'openivm.publish.previous'='$owner@${guard(out)}'"))
+    head(out).metadata.id shouldBe start
+    assertMvCorrect(out, next)
+    sql("INSERT INTO pub23_switch VALUES (3)")
+    intercept[IllegalArgumentException](refreshMv("pub23_old")).getMessage should include("ownership differs")
+    sql("DROP MATERIALIZED VIEW pub23_old")
+    refreshMv("pub23_new")
+    assertMvCorrect(out, next)
+  }
+
   it("#177 fences an independent writer before advancing the publisher") {
     sql("CREATE TABLE pub177_racesrc(k INT) USING DELTA")
     sql("INSERT INTO pub177_racesrc VALUES (1)")

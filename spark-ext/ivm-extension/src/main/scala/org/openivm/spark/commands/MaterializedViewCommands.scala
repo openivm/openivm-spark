@@ -5280,7 +5280,7 @@ case class CreateMaterializedViewCommand(
               } else OpenIvmStateSync.backupForCommand(spark)
             }
             if (properties.contains(PublishedTable.Table))
-              PublishedTable.publish(spark, name, creating = true, rebuild = false)
+              PublishedTable.publish(spark, name, declaration = Some(this), rebuild = false)
             createOutcome = outcome
             if (outcome == "create_executed")
               createInsightClassification.foreach { classification =>
@@ -7640,7 +7640,10 @@ case class CreateMaterializedViewCommand(
                 initial.commit(dataLocation, version)
               }
             }
-            val committed = meta.properties ++ MvMetadata.committedWatermarks(watermarkProps, writtenDataTableId.get)
+            val committed = meta.properties ++ publicationPlan ++ MvMetadata.committedWatermarks(
+              watermarkProps,
+              writtenDataTableId.get
+            )
             // The rows CREATE loaded are its definition's at the instant its clocked plan records (#597).
             val clockWindowRows = clocked
               .filter(p => !reusedDeltaPath && recovering.isEmpty && p.plan.isInstanceOf[ClockWindow.Recompute])
@@ -7649,31 +7652,30 @@ case class CreateMaterializedViewCommand(
               .flatMap(ExactTextCdf.clockWindowRows(spark, meta, writtenDataTableId.get, version, _))
             val builtMeta = meta.copy(
               lastVersion = version,
-              properties =
-                committed ++ publicationPlan ++ Map(MvMetadata.TargetDeltaTableIdKey -> writtenDataTableId.get) ++
-                  clockWindowRows ++ EvaluationClock.recorded(createClock) ++
-                  (if (reusedDeltaPath) None
-                   else
-                     Some(MaterializedViewReplacement.RestatementSettingsKey -> FullSourceSnapshot.settings(spark))) ++
-                  Some(RecomputeDiff.LoadMsProperty -> dataWriteMs.toString).filterNot(_ => reusedDeltaPath) ++
-                  rangeBaseline.map(r => RangeAggregateState.Property -> r.stamp) ++
-                  initialSet
-                    .filter(p => !reusedDeltaPath && p.day.stillToday)
-                    .map(p => RollingSetAppend.Property -> p.atVersion(version)) ++
-                  initialClock
-                    .filter(p => !reusedDeltaPath && p.day.forall(_.stillToday))
-                    .map(p => StatementClockProjection.Property -> p.atVersion(version)) ++
-                  witnessToken.map(StagingCatalog.CompletedRefreshTokenKey -> _) ++
-                  witnessToken.map(StagingCatalog.CreatedRefreshKey -> StagingCatalog.createdRefresh(_, version)) ++
-                  committedStaticSettings.map(FullSourceSnapshot.StaticSettingsKey -> _) ++
-                  (for {
-                    date   <- calendarCreateWitness if !reusedDeltaPath && date.stillToday
-                    source <- cdfCreateSnapshots.toSeq.flatMap(_.sources).find(_.tracked)
-                  } yield AppendOnlyProjection.DateSnapshotKey -> date
-                    .atVersion(version, source.version, source.tableId)) ++
-                  fullSourceSnapshot
-                    .filterNot(_ => reusedDeltaPath)
-                    .map(snapshot => FullSourceSnapshot.Key -> FullSourceSnapshot.encode(version, snapshot))
+              properties = committed ++ Map(MvMetadata.TargetDeltaTableIdKey -> writtenDataTableId.get) ++
+                clockWindowRows ++ EvaluationClock.recorded(createClock) ++
+                (if (reusedDeltaPath) None
+                 else
+                   Some(MaterializedViewReplacement.RestatementSettingsKey -> FullSourceSnapshot.settings(spark))) ++
+                Some(RecomputeDiff.LoadMsProperty -> dataWriteMs.toString).filterNot(_ => reusedDeltaPath) ++
+                rangeBaseline.map(r => RangeAggregateState.Property -> r.stamp) ++
+                initialSet
+                  .filter(p => !reusedDeltaPath && p.day.stillToday)
+                  .map(p => RollingSetAppend.Property -> p.atVersion(version)) ++
+                initialClock
+                  .filter(p => !reusedDeltaPath && p.day.forall(_.stillToday))
+                  .map(p => StatementClockProjection.Property -> p.atVersion(version)) ++
+                witnessToken.map(StagingCatalog.CompletedRefreshTokenKey -> _) ++
+                witnessToken.map(StagingCatalog.CreatedRefreshKey -> StagingCatalog.createdRefresh(_, version)) ++
+                committedStaticSettings.map(FullSourceSnapshot.StaticSettingsKey -> _) ++
+                (for {
+                  date   <- calendarCreateWitness if !reusedDeltaPath && date.stillToday
+                  source <- cdfCreateSnapshots.toSeq.flatMap(_.sources).find(_.tracked)
+                } yield AppendOnlyProjection.DateSnapshotKey -> date
+                  .atVersion(version, source.version, source.tableId)) ++
+                fullSourceSnapshot
+                  .filterNot(_ => reusedDeltaPath)
+                  .map(snapshot => FullSourceSnapshot.Key -> FullSourceSnapshot.encode(version, snapshot))
             )
             val publishedMeta =
               replaceJournal.fold(builtMeta)(MaterializedViewReplacement.withRetirement(builtMeta, _, replaced.get))
@@ -8593,7 +8595,7 @@ case class RefreshMaterializedViewCommand(
         }
       }
       if (initialMeta.exists(_.properties.contains(PublishedTable.Table)))
-        PublishedTable.publish(spark, name, creating = false, rebuild = full || resumeInputs || policyChange.nonEmpty)
+        PublishedTable.publish(spark, name, declaration = None, rebuild = full || resumeInputs || policyChange.nonEmpty)
       commandCompleted = true
       expectedQueryHash match {
         case None => rows

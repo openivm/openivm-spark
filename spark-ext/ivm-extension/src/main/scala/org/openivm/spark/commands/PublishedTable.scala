@@ -34,6 +34,7 @@ private[commands] object PublishedTable {
   private val Destination = Prefix + "id"
   private val Location    = Prefix + "path"
   private val Prior       = Prefix + "prior"
+  private val InitialCut  = Prefix + "initial_cut"
   private val Owner       = "openivm.publication.generation"
   private val Cut         = "openivm.publication.version"
   private val Receipt     = "openivm.publication.commit"
@@ -148,7 +149,7 @@ private[commands] object PublishedTable {
             log.update().version == head.version && log.update().metadata.id == id,
             "Takeover target changed during parity check"
           )
-          None
+          return binding ++ Map(Destination -> id, InitialCut -> s"${source.metadata.id}@${source.version}")
       }
       binding + (Destination -> id) ++ prior.map(Prior -> _)
     }
@@ -180,16 +181,30 @@ private[commands] object PublishedTable {
     verify(meta, log.update())
   }
 
-  def publish(spark: SparkSession, name: TableIdentifier, creating: Boolean, rebuild: Boolean): Unit = {
+  def publish(
+      spark: SparkSession,
+      name: TableIdentifier,
+      declaration: Option[CreateMaterializedViewCommand],
+      rebuild: Boolean
+  ): Unit = {
+    val creating = declaration.nonEmpty
     val found = MvCatalog
       .lookupForRelation(spark, name)
       .filter(_.properties.contains(Table))
       .getOrElse(throw new IllegalStateException(s"Missing publisher registration for $name"))
+    if (FeatureGate.stateSyncAsyncEnabled(spark) || creating) OpenIvmStateSync.backupNow(spark)
     RefreshMutex.withLocks(mvLockKeys(spark, name, Some(found))) {
       val meta = MvCatalog
         .lookupForRelation(spark, name)
-        .filter(m => generation(m) == generation(found))
+        .filter(_ == found)
         .getOrElse(throw new IllegalStateException(s"Publisher $name was replaced"))
+      declaration.filter(_.ifNotExists).foreach { cmd =>
+        require(
+          MaterializedViewReplacement
+            .sameStatement(spark, cmd, meta, declaring = false) && cmd.refreshPolicy == meta.refreshPolicy,
+          "Publication retry differs from the original CREATE"
+        )
+      }
       val props    = meta.properties
       val target   = sibling(spark, meta)
       val path     = props(Location)
@@ -219,7 +234,8 @@ private[commands] object PublishedTable {
         if (attached) verify(meta, head)
         else if (first)
           require(
-            creating && !state.contains(Owner) && props(Takeover) == s"${head.metadata.id}@${head.version}",
+            creating && !state.contains(Owner) && props(Takeover) == s"${head.metadata.id}@${head.version}" &&
+              props.get(InitialCut).contains(s"$owner@${source.version}"),
             "Takeover target changed before commit"
           )
         else {
@@ -227,6 +243,11 @@ private[commands] object PublishedTable {
             creating && state.get(Owner).exists(o => props.get(Prior).contains(o)),
             "Publisher handoff lost ownership"
           )
+          if (props.contains(Previous) && props(Previous).startsWith(props(Prior) + "@"))
+            require(
+              props(Previous) == s"${props(Prior)}@${head.metadata.id}@${head.version}",
+              "Publisher handoff version changed"
+            )
           continuous(head)
         }
         if (!attached || !creating || MvCatalog.relationExists(spark, sqlIdent(target)))
@@ -241,7 +262,6 @@ private[commands] object PublishedTable {
       val previous = if (attached) state(Cut).toLong else -1L
       require(previous <= source.version, "Published cut is ahead of the restored view")
       if (!creating || !attached || previous != source.version) {
-        if (FeatureGate.stateSyncAsyncEnabled(spark) || creating) OpenIvmStateSync.backupNow(spark)
         val stamp = Map(
           Owner   -> owner,
           Cut     -> source.version.toString,
@@ -269,6 +289,11 @@ private[commands] object PublishedTable {
             requireExists = true,
             expectedTableId = Some(props(Destination))
           )
+        val current = source.deltaLog.update()
+        require(
+          current.metadata.id == owner && current.version == source.version,
+          "Publisher backing table changed before commit"
+        )
         val version =
           txn.commit(actions, DeltaOperations.Write(SaveMode.Overwrite, Some(txn.metadata.partitionColumns)))
         require(version == head.version + 1L, "Publication version changed during commit")
