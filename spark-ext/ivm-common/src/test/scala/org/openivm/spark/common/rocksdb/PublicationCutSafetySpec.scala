@@ -61,6 +61,9 @@ abstract class PublicationCutSafetyScenarios(incremental: Boolean) extends Incre
         OpenIvmStateSync.setCopyLocalFileHookForTesting(null)
         OpenIvmStateSync.setBeforeSnapshotCommitHookForTesting(null)
         OpenIvmStateSync.setAfterSnapshotCommitHookForTesting(null)
+        val restored = restoreInto(spark)
+        read(spark, restored, "a") shouldBe Map("value" -> "old")
+        read(spark, restored, "b") shouldBe Map("value" -> (if (failure.contains("after_commit")) "fast" else "old"))
       }
       val publish = Future(OpenIvmStateSync.backupNow(spark))
       try {

@@ -3028,17 +3028,21 @@ object OpenIvmStateSync {
               statePath(db) -> StoreRecord(storeIdentity(db), if (tracked) Some(capturedState(db, outcome)) else None)
             }
             if (OpenIvmStateBarrier.publicationCutsEnabled(spark))
-              included.filter(db => statePath(db).startsWith("mvs/")).foreach { db =>
-                val path = statePath(db)
-                stores += path -> stores(path).copy(
-                  metadata = OpenIvmRocksDBRegistry.read(
-                    spark,
-                    db.toString,
-                    RocksDbMvCatalogBackend.MetadataFamilies,
-                    Some("mv-metadata")
-                  )(RocksDbMvCatalogBackend.readMetadataFrom)
+              included
+                .filter(db =>
+                  statePath(db).startsWith("mvs/") && (!clean(db) || stores(statePath(db)).metadata.isEmpty)
                 )
-              }
+                .foreach { db =>
+                  val path = statePath(db)
+                  stores += path -> stores(path).copy(
+                    metadata = OpenIvmRocksDBRegistry.read(
+                      spark,
+                      db.toString,
+                      RocksDbMvCatalogBackend.MetadataFamilies,
+                      Some("mv-metadata")
+                    )(RocksDbMvCatalogBackend.readMetadataFrom)
+                  )
+                }
             // The local root may have moved to another destination since adopting V3.
             // Inspect the actual cut so an older reader can never receive V3-only seals inside a V2 ZIP.
             if (captures.exists(_.requiresV3)) {
