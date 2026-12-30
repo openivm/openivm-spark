@@ -112,6 +112,21 @@ class WindowOwnerKeysCdfSpec extends IvmParitySpecBase("window-owner-keys") with
        |LEFT JOIN (SELECT * FROM labels WHERE rn=1) l ON b.id=l.ref""".stripMargin
   }
 
+  it("keeps duplicate peers and nullable fields of a structured lookup order exact") {
+    sql("CREATE TABLE peer_bids(owner STRING, ref INT, score INT) USING DELTA")
+    sql("CREATE TABLE peer_labels(ref INT, label STRING, rev INT) USING DELTA")
+    sql("INSERT INTO peer_bids VALUES ('east',1,7),('clean',3,8)")
+    sql("INSERT INTO peer_labels VALUES (1,'old',1),(1,'old',1),(3,'stable',1)")
+    val q = rankedLabels("peer_bids", "peer_labels")
+      .replace("score DESC", "score DESC, STRUCT(*)")
+      .replace("rev DESC", "rev DESC, STRUCT(*)")
+    sql(s"CREATE MATERIALIZED VIEW peer_owners $policy AS $q")
+    sql("INSERT INTO peer_bids VALUES ('west',1,9)")
+    check("peer_owners", q)
+    sql("INSERT INTO peer_labels VALUES (1,NULL,1),(1,NULL,1)")
+    check("peer_owners", q)
+  }
+
   it("traces either tied candidate to its partition on lookup-only changes") {
     sql("CREATE TABLE tied_bids(owner STRING, ref INT, score INT) USING DELTA")
     sql("INSERT INTO tied_bids VALUES ('east',1,7),('east',2,7),('clean',3,8)")
