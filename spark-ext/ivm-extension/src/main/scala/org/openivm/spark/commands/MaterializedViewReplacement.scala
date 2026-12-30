@@ -1058,9 +1058,12 @@ private[spark] object MaterializedViewReplacement extends Logging {
     def check(ok: Boolean, reason: String): Unit =
       if (!ok) throw new IllegalStateException(s"CREATE OR REFRESH refused ${sqlIdent(cmd.name)}: $reason")
     check(!meta.properties.contains(JournalKey), "replacement pending")
-    val owner = MaterializedViewLifecycle.liveOwnership(spark, cmd.name, meta, reuseResolution = true)
+    val owner            = MaterializedViewLifecycle.liveOwnership(spark, cmd.name, meta, reuseResolution = true)
+    val recordedSettings = meta.properties.get(RestatementSettingsKey)
+    // A fresh session may not yet have registered settings that analysis of this persisted query registers lazily.
+    val recordedQuery = recordedSettings.map(_ => spark.sql(meta.querySql).queryExecution.analyzed)
     check(
-      meta.properties.get(RestatementSettingsKey).exists(FullSourceSnapshot.settingsCandidates(spark).contains),
+      recordedSettings.exists(FullSourceSnapshot.settingsCandidates(spark).contains),
       "query analysis settings are unproven"
     )
     check(
@@ -1089,7 +1092,7 @@ private[spark] object MaterializedViewReplacement extends Logging {
       cmd.refreshPolicy == meta.refreshPolicy && sameDefinition(spark, cmd, meta, recomputable = true),
       "definition, policy, layout, keys or properties differ"
     )
-    val analyzed                 = spark.sql(cmd.originalQueryText).queryExecution.analyzed
+    val analyzed                 = recordedQuery.getOrElse(spark.sql(cmd.originalQueryText).queryExecution.analyzed)
     val (sources, schemas, _, _) = collectSourceSchemas(analyzed)
     val saved = meta.properties.get(CdfCreateSnapshots.Property).orElse(meta.properties.get(InputBindings))
     check(saved.isDefined, "no recorded physical input identities")
