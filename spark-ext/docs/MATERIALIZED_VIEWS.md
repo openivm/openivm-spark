@@ -53,6 +53,10 @@ its statement, key, policy, recorded SQL settings and resolved input and
 output contracts match, and no replacement or publication retry is pending.
 Older registrations without recorded settings take the full path. Delta input
 subscriptions and scope approvals still take the full validation path.
+For an exact restatement, a matching live source fingerprint also rules out a
+source-type rebuild. An outer SELECT with explicit non-CDF aliases does not
+need a separate query analysis to identify its output names. A caller's query
+hash alone never establishes that a declaration matches.
 REFRESH remains responsible for input changes.
 
 ## Per-view refresh policy
@@ -453,12 +457,18 @@ changes to a view that reads the session time zone, such as
 from the source snapshot instead of merging rows evaluated in both zones. The
 refresh reports `full_refresh_executed` with reason `sql_settings_changed` and
 records the current settings, so later refreshes under them are incremental
-again. A refresh with nothing to apply keeps the rows and the record. The
+again. This also applies when there are no source changes: a view that reads
+the session time zone rebuilds if its recorded settings differ. Otherwise a
+refresh with nothing to apply keeps the rows and the record. The
 digest cannot tell which setting changed, so any recorded setting change or a
 Spark version change triggers one recompute of such a view. Other views stay
 incremental and drop a record that no longer matches. Views without a record
 are unchanged. `ALTER MATERIALIZED VIEW ... ADVANCE SOURCE VERSIONS` does not
 recompute, so run it under the recorded settings.
+
+A clock-window refresh that finds a new Delta table at the path of a collected input
+refuses before writing. Reusing the path and version numbers does not make the
+replacement the source of the captured change feed.
 
 An ordinary STRICT CDF window records consumed versions in the view metadata
 even when no target write is needed. A missing or lagging secondary watermark
@@ -778,6 +788,15 @@ refreshes under `INCREMENTAL STRICT` only in these forms:
   lead the order and keep rank 1 through a key that is a literal in each
   branch, or that the data branch's filters fold to one later value, as
   `CASE WHEN id = -1 THEN 0 ELSE 1 END` does under `WHERE id > 0`.
+- a projected `RANK()` or `DENSE_RANK()` over the repaired partitions.
+  The suffix starts at a complete peer group. Its starting rank counts
+  preceding rows for `RANK` and distinct preceding sort keys for `DENSE_RANK`.
+  The target change feed publishes only the net copies inserted or deleted; unchanged peers emit no images.
+- a projected `LAG(value)` or `LEAD(value)` over the repaired partitions,
+  when the ordering is proven unique, `value` is retained in the view, and
+  the offset is one with a NULL default and `RESPECT NULLS`. The refresh
+  includes the adjacent owner whose neighbor may have changed; it does not
+  rewrite owners whose results are unchanged.
 - `MIN`, `MAX`, `COUNT` or `SUM` of a column, or `AVG` of a `DECIMAL`
   column, over all rows beside one ranking, output as is, when the result
   isn't `FLOAT` or `DOUBLE`.
@@ -1144,6 +1163,21 @@ rows, including inserts in the same commit. Appended business events (even
 ones called deletes) and proven insert-only MERGEs still count. Maintenance
 with `dataChange=false` contributes no signed rows.
 
+For a projection such as `SELECT id, event_date ... WHERE event_date >=
+date_sub(current_date(), 90)` over one skipping input, a forward day change can
+expire rows from the committed view instead of reading the source history to
+find them. The `calendar_projection_expiry` step filters accepted appends at
+the new date and subtracts every expired copy. It requires the unchanged DATE
+column in the output (possibly renamed) and a lower bound that did not decrease. A backward clock
+or an unproven predicate keeps its existing boundary read. Preparing the
+accepted input for a skipped change commit can still require file reads.
+
+A single-source, append-only rank-1 view with a rising DATE floor can also
+maintain winners from the target and the new rows when every previous winner
+survives. Expired losing rows cannot affect the result. If any stored winner
+expires, the original key-repair path still considers older runners-up. This
+optimization does not surrender input history or change skip policies.
+
 For exact inputs, including managed lookups, refresh can read the before
 image from newer files only when the Delta log proves every intervening
 commit preserved the snapshot and the comparison is independent of scan
@@ -1250,8 +1284,7 @@ and schema, and the input could lie there when the listed name spells them;
 elsewhere, when the input's database or the folder that holds its table carries
 the listed name. If the database is still missing, the statement fails with
 `ListedDatabaseUnresolvedException` before it records anything, rather than read
-the input exactly; a definition that relation-local inputs cannot serve keeps
-the usual path, which the list does not change, and is not refused. Run it
+the input exactly. An unsupported definition cannot bypass that check. Run it
 again, or remove the database from the list in an
 environment that lacks it. Such a statement likewise reads its definition again
 when the catalog misses one of its inputs, and fails if the input is still
@@ -1279,7 +1312,7 @@ alone, without `changeFeedMode`. The view then reads the input's change data
 feed when it is enabled, and its log otherwise. When every option a definition
 writes is such a pin and relation-local inputs cannot serve the definition,
 CREATE keeps the usual path, as for a definition without options, provided the
-usual path reads each pinned input exactly: in CDF mode through its change data
+usual path reads each pinned input exactly and no other input must skip changes: in CDF mode through its change data
 feed, and otherwise, read by name, through the writes it intercepts. The usual
 path skips no change commits, so every input of such a view is read exactly, and
 EXPLAIN CREATE reports each one as `session`. Any other written option refuses a
@@ -1291,10 +1324,11 @@ setting or a table property later never changes an existing view: `CREATE ...
 IF NOT EXISTS` and `CREATE OR REPLACE` with the same definition keep the
 options that the view recorded. `CREATE OR REPLACE` with another definition
 takes the current defaults, as a new view does; when they declare options it
-refuses like written options do, so DROP and CREATE the view. A time-travel
-scan, an input that is not a Delta table, a temporary view built from a
-DataFrame, or a definition that relation-local inputs cannot serve keeps the
-usual path.
+refuses like written options do, so DROP and CREATE the view. If a source must skip changes but its definition cannot be maintained over accepted
+inputs, CREATE refuses with `OPENIVM_SKIP_PLAN_REQUIRED`, naming the affected
+inputs. It never substitutes the physical change feed. A registered skipping
+view whose signed plan can no longer be constructed also refuses; this does
+not retrofit skip policies onto registrations created by older versions.
 
 In CDF mode the usual path reads an unmanaged Delta input without a change
 feed from its Delta log as well, exactly and including deletion vectors, under
@@ -1339,8 +1373,8 @@ those inputs:
 - Aggregates over one key that the view's rows don't hold, such as `MAX_BY`
   or `MIN_BY` of each key, alone or joined on that key with `LEFT JOIN` or
   `JOIN`, like the latest attributes of each machine from separately filtered
-  rows, when `spark.openivm.refresh.appendState.summaries.enabled` is `true`.
-  It is `false` by default. Each aggregate takes the aggregates above, `MAX_BY`
+  rows. This is on by default; set `spark.openivm.refresh.appendState.summaries.enabled`
+  to `false` to opt out. Each aggregate takes the aggregates above, `MAX_BY`
   or `MIN_BY` over projections and filters of one input, and is kept as state
   next to the view, as [clock windows](#clock-windows-clock_window_recompute)
   keep the whole reads they aggregate (`maintained_reads` in refresh evidence).
@@ -1375,7 +1409,7 @@ means the comparison cannot be rebuilt from stored columns. For example,
 `struct(*)` may compare an input column omitted from the winner's output.
 Dropping that field can reverse a tie, so the refresh retains the original
 ordering and reads accepted history instead. `summaries_disabled` means a
-per-key aggregate or join needs the summary setting above. Set
+per-key aggregate or join qualifies for summaries but the setting above is off. Set
 `spark.openivm.refresh.appendState.enabled` to `false` to keep it for every
 view.
 
@@ -1419,10 +1453,18 @@ only the version it read, and each refresh reads the input's snapshot at its
 cut, corrected by the net of the change commits the input skipped since its
 last reset: the rows those commits removed, which the view still sees, and the
 rows they wrote, which it never sees. That net, the input's `compensation`, is
-an immutable Delta table under the work root (`_ivm/skipped_changes`), outside
+stored in immutable Delta generations under the work root (`_ivm/skipped_changes`), outside
 the synchronized state root, named by the view's recorded cut; there is none
-until a skipped commit changes rows. A refresh reads the files of each commit
-in its interval, so refresh each view within its inputs'
+until a skipped commit changes rows. For a CDF input with no intervening
+metadata changes, a skipped commit with explicit change images can contribute
+just its preimages/deletes and postimages/inserts. Unchanged rows copied by an
+UPDATE cancel in the net. This shortcut still checks the original data and
+deletion-vector files; absent explicit images use the file difference instead.
+Log-mode inputs continue to use that difference. For matching scalar projections,
+one signed grouping computes both directions, reading each removed and added
+file image once. A sparse update that rewrites an entire file still has to read
+both images: the Delta log does not say which copied rows differ. Complex
+projections retain the exact two-direction comparison. Refresh each view within its inputs'
 `delta.deletedFileRetentionDuration` after a change commit, a compaction or a
 `VACUUM`, as exact inputs already require. Otherwise it refuses with
 `[OPENIVM_INPUT_REBASELINE_REQUIRED]` before anything advances, naming
@@ -1435,6 +1477,13 @@ past this change fails closed rather than dropping appends. Its cut entry
 records the `compensation` it reads with its rows and bytes, and the cut's
 `skipped_compensation`, which refresh evidence repeats, counts the view's
 generations on disk and their bytes.
+
+When skipped UPDATEs add negative rows, the engine nets only generations that
+could contain equal rows. A generation can prove disjointness with the minimum
+and maximum of its first projected integral column if no row is NULL there.
+Absent or incompatible ranges fall back to exact multiset comparison. Older
+engines that allow only positive rows in layered compensation refuse a mixed-sign
+cut rather than replaying it incorrectly.
 
 Compensation generation caps bound the generation count, not the number of
 rows or bytes retained. Without an applicable clock predicate, compensation
@@ -1457,9 +1506,10 @@ definition, not an offset edit.
 
 An input whose read columns hold a map or a variant, which set operations
 cannot compare, or whose text a latest-distinct subscription decodes from its
-change data, keeps a copy of its projected rows from the initial snapshot and
+CDF change data, keeps a copy of its projected rows from the initial snapshot and
 accepted appends in the view's synchronized RocksDB shard, as does every new
 skipping input under `spark.openivm.deltaInputs.retainedCopy.enabled=true`.
+Log-mode latest-distinct inputs read the Delta files directly and need no copy solely for text decoding.
 Such a copy survives a source delete and `VACUUM`; keep state sync enabled when
 moving between drivers. Under the default, the first refresh of a view created
 with a copy reads that input's snapshot instead: its compensation becomes the
@@ -1484,19 +1534,28 @@ re-cut, by this statement or by a rebuild under `AUTO`, refuses with
 `RETAINED_FLOOR_CLOCK_REGRESSION` before anything advances when its clock is
 less than a day past a floor below which an input keeps no rows: a copy's
 floor, as its capture froze it or a refresh raised it, or the floor its
-compensation dropped rows under. Only this statement goes past what no re-cut
-keeps exactly. Nothing can tell which rows a
-skipped commit whose files are gone removed or wrote, so the input accepts that
-commit's change as the snapshot holds it. A compensation that was changed is
-dropped, and a copy whose later appends are gone keeps every row it accepted
-and gains every snapshot row it lacks. The re-cut entry's
-`resumed` records the version the input resumed from, how it kept its rows
-(`accepted_rows`: `compensated_snapshot`, `migrated_copy`,
-`compensation_dropped`, `merged_copy` or `snapshot`), its `accepted_commits`,
-and its `unread_skipped_commits` with their versions. `REFRESH ... FULL`, by
-contrast, reads every input at its current snapshot as `CREATE` does. A view
+compensation dropped rows under. If skipped files are gone, RESUME can use a readable copy
+of accepted rows, retaining its multiplicities and adding snapshot rows it lacks.
+Without a readable basis for recovering accepted rows, RESUME refuses; it does
+not silently accept skipped changes or discard damaged compensation. Its
+`resumed` evidence names the recovered basis (`compensated_snapshot`,
+`migrated_copy` or `merged_copy`) and reports unread skipped versions where
+known. A view
 whose inputs cannot be re-cut, such as a managed input or one that needs a
 winner proof, refuses and names `DROP` and `CREATE`.
+
+A session can opt in to discarding accepted history by setting
+`spark.openivm.deltaInputs.freshSnapshotOnExpiredSkip.enabled=true` before
+`REFRESH` (default `false`). This applies only to one unmanaged snapshot-backed
+skipping input when its unchanged Delta table has missing files from a known
+skipped commit, or the earliest remaining transaction log is newer than the
+first unread commit. For an expired log range the cut records the earliest
+readable commit instead of inventing a count of skipped changes. The current snapshot becomes the new baseline, like a fresh
+CREATE: rows purged since the old baseline can disappear and ignored updates
+can become visible. The table identity, registration and refresh policy do not
+change. The cut records `resumed.accepted_rows=fresh_snapshot`; subsequent
+refreshes skip change commits again. Changed compensation,
+unsupported plan or unproven target is not permission to perform this reset.
 
 When every use of a skipping input keeps only rows at or above a bound that
 rises with the clock, as a top-level conjunct filtering that input before any
@@ -1897,6 +1956,13 @@ configuration, default `false`) to allow it when the only cause is one of:
 | `source_identity_changed` | The source was dropped and recreated or replaced. |
 | `source_replaced` | The source was overwritten. |
 
+A no-op refresh can omit the change-file availability probe only when every version in its
+range is still present and the range consists exclusively of row-preserving `OPTIMIZE`
+commits, with change data feed enabled at the baseline and no table-identity, metadata,
+protocol or deletion-vector changes. This proof trusts Delta's `dataChange=false` marker: a
+writer that incorrectly marks a row-changing rewrite that way cannot be detected without
+reading the data. All other ranges keep the normal availability preflight.
+
 The repair reads every source at one pinned version, records those versions as
 the view's watermarks and keeps the `INCREMENTAL STRICT` policy. Its refresh
 receipt has outcome `correctness_repair_executed` and reason
@@ -2070,6 +2136,17 @@ refresh that refuses a state lag leaves them pending.
 A clocked refresh checks the collected snapshots of aliases of the same
 Delta path before restoring an unpublished write. If their IDs or versions
 differ, retry `REFRESH`; the refused attempt leaves the target unchanged.
+
+For a single-source calendar ranking view in ordinary Delta CDF mode, target
+CDF becomes visible when Delta commits the rows, before OpenIVM acknowledges
+the source cut. If the driver stops there, retrying `REFRESH` acknowledges
+the proven final commit at its original clock and cut. It does not restore
+or rewrite the target: a reader checkpointed at that commit sees no recovery
+events. New source changes or a later clock can still produce new events.
+If the final receipt is missing or another writer changed the target,
+`calendar_publication_unproven` leaves both the target and the recorded cut
+unchanged. Preserve the Delta history and diagnose the mismatch rather than
+rewinding a consumer's checkpoint or treating the visible rows as acknowledged.
 
 In Delta CDF mode, a refresh checks its recorded direct MV dependencies,
 and CREATE checks the direct dependencies it resolves. The command fails
@@ -2376,7 +2453,7 @@ a left join that keeps the rows without a match for an anti-join. The table keep
 its alias and columns, so `*` and `struct(*)` read the same columns, and
 duplicate subquery rows never repeat a row. An anti-join may compare several
 columns, and so may a `NOT IN` whose compared columns are kept from being NULL
-on both sides, for example with `IS NOT NULL`. `NOT IN` keeps SQL's NULL rules: a
+on both sides, for example with `IS NOT NULL`. For a single compared column, a
 NULL in the subquery removes every row, and a NULL value is removed while the
 subquery returns any row. When the query as written would be recomputed in full,
 CREATE keeps this form as the view's query if it is incrementally maintainable. A
@@ -2391,12 +2468,21 @@ anti-join that correlates through anything else, sits under `OR`, `NOT` or
 outer join pads with NULLs, correlates a subquery that aggregates, deduplicates
 or limits rows, compares subquery values as a type that can make two of them
 equal or through an implicit cast, or is a `NOT IN` that compares values that
-can be NULL with a correlated subquery, or several columns that can be NULL
-([#423](https://github.com/openivm/openivm-spark/issues/423)), or matches NULLs
+can be NULL with a correlated subquery, or matches NULLs
 with `<=>` between two nullable columns. It also refuses a query that keeps rows
 through more than one anti-join or `NOT IN` that the compiler can't maintain
 together, as in a query without `DISTINCT` or `GROUP BY` above them; split it
 into a view per anti-join.
+
+In CDF mode, STRICT also maintains a nullable tuple `NOT IN` between two
+distinct sources when the projection and comparisons use plain columns, each
+pair has the same supported exact type, and the view outputs at least one
+compared column. A right tuple blocks a left tuple unless some coordinate is
+known to differ. A right-side change revisits the left keys compatible with
+either change image; deleting the last blocker restores all left copies.
+The target change feed contains only the projected copies gained or lost.
+Unchanged rows sharing a projected key do not produce change images.
+Other nullable tuple shapes remain refused ([#423](https://github.com/openivm/openivm-spark/issues/423)).
 
 A `DISTINCT` that the query reads below its output, such as
 `JOIN (SELECT DISTINCT k FROM t)` or the distinct keys a semi-join is written as,
@@ -2938,7 +3024,25 @@ every input is bounded:
   and `MIN` Spark runs them as. So does `COUNT(DISTINCT ...)` without `FILTER`,
   once split as Spark's optimizer splits it: the state keeps a row per group and
   distinct argument value, which a delete removes with that value's last input
-  row, and each refresh counts those rows. The state of a
+  row, and each refresh counts those rows. A single scalar `COUNT(*)` or `COUNT(column)` over
+  positional `UNION ALL` branches that each read a different input can use one
+  count per branch. Each refresh pins each input independently and adds the
+  counts. `COUNT(*)` counts every row, including duplicates and NULL-valued rows;
+  `COUNT(column)` excludes NULL values. Empty branches contribute zero. This split
+  does not apply to `COUNT(DISTINCT column)` or `UNION DISTINCT`.
+  A grouped inner equijoin of two distinct direct inputs on matching INT or
+  BIGINT columns can also use independent state. Each side groups by its join
+  key and its own grouping columns (boolean, INT, BIGINT, binary-collated
+  STRING, DATE or TIMESTAMP). The view can project those columns, including
+  aliases, together with `COUNT(*)`, `COUNT(column)` and timestamp `MIN` or
+  `MAX` from either side. For each matching pair of summaries, a column's
+  non-null count is multiplied by the opposite side's row count; its extremum
+  is unchanged by that repetition. A final grouping adds those BIGINT counts
+  and combines the extrema. NULL join keys never match, but NULL grouping
+  columns still form groups. All-null timestamps produce NULL extrema. Outer joins, extra join predicates, distinct counts and
+  expressions mixing both inputs are not admitted by this split. Losing a
+  saved extremum can rebuild just its input's summary.
+  The state of a
   `DISTINCT` read counts the input rows of each of its rows, so a row leaves
   only with the last input row behind it. An
   input is maintained when every read of it whole is such a read; its other
@@ -2981,7 +3085,16 @@ every input is bounded:
     removed a row recomputes the slices it touched from the input, or, with no
     slice, rebuilds the state for the reason `rows_deleted`.
 
-  Either kind rebuilds for the reason `too_many_slices` when changes touch more
+  A `joined_rank` read keeps the winning **joined row** rather than choosing
+  a winner from each input separately. It admits a clock-free inner join of
+  two distinct inputs on one equality key, with that key exposed in the result
+  and in the `ROW_NUMBER()` partition. The filter must select row number 1,
+  and the ordering must decide the winner. Order terms may then depend on
+  both inputs, for example `ORDER BY ABS(f.x - d.y), STRUCT(*)`. A clock tick
+  reuses the winners; changes on either side recompute the affected keys.
+  A restored generation is checked against **both** pinned input versions.
+
+  These reads rebuild for the reason `too_many_slices` when changes touch more
   than 10,000 slices. The state at an input version is a function of
   that version and of the view's definition and own table, so a refresh that
   stops after writing it leaves nothing to repair, and a view created again
@@ -3035,6 +3148,34 @@ verdict and reports under `clock_window` how `INCREMENTAL` and
 each maintained input, with a warning for an oversized lookup. A view that fails
 the rule keeps its refusal, which now names the first unbounded input.
 
+Range sweeps with maintained additive input groups also compare their final
+result with the stored bag and publish only differing tuples, preserving duplicate
+counts. A quiet result writes no data commit, while its clock and source state can
+still advance. The `recompute_diff` profile step reports shrinking tuples and
+appended copies. This still evaluates the whole final result over the maintained
+groups; it does not yet derive a bounded output domain from changed edges.
+A moved uniform clock column, or an output type the exact diff cannot group,
+keeps the existing whole-result writer. Physically stored ages and moving-spine
+prefix totals still require their existing recomputation.
+
+Range publication, including its whole-result writer, skip-listed Delta input
+subscriptions, and writes using the projection target proof register a
+whole-target read in the actual Delta write transaction. That transaction uses
+Serializable conflict detection without
+changing the table's persisted isolation setting. A competing append or file
+removal (including an OPTIMIZE rewrite with `dataChange=false`) prevents the
+stale write from committing. Range retries keep the same verified target cut;
+they do not silently accept a newer target. Refusal leaves the competing write
+intact and does not advance the view catalog or input cursors. A later refresh
+rechecks the normal target-recovery policy. Successful writes restore the previous
+transaction observer while running post-commit hooks, so their own automatic
+compaction is not mistaken for a concurrent precommit writer.
+Between projection statements, maintenance can advance the verified snapshot
+only after the interval proof succeeds. During a statement, a newer snapshot
+requires proof of that statement's own marked write plus any maintenance, on the
+same table identity. The first statement keeps the original target cut; unproven
+intervening data writes prevent the next target write from starting.
+
 A projection over `UNION ALL` branches of one upstream view replaces the rows of
 the keys its input's changes reach. When the changes remove every file the input
 held, each in a commit whose change feed lists all of their rows, as after such an
@@ -3077,15 +3218,18 @@ So a view that ranks, for each resource and day, the events whose expiry covers 
 `EXPLODE(SEQUENCE(TO_DATE(event_time), TO_DATE(event_time + INTERVAL 60 HOURS)))`) rewrites only
 the days its new events and the clock reach, and its recompute reads and expands only the events
 whose days fall in them. A view that derives each event's days from the next event's time with
-`LEAD` over all of a resource's events does not qualify, because a new event changes the days of
-the one before it. A change to an input that a left join only matches, such as a dimension of
+`LEAD` over all of a resource's events can also restrict a **clock-only** tick when it exposes
+its generated day (or a supported monotone function of it). For example, with
+`EXPLODE(SEQUENCE(start_day, LEAST(COALESCE(next_day, current_date()), expiry), INTERVAL 1 DAY))`,
+only days between the previous and current clock dates can gain or lose rows. The partition key
+need not reach the output. A change to the events still needs a different proof: a new event
+can change the validity interval of its predecessor. A change to an input that a left join only matches, such as a dimension of
 subscription keys, leaves the region as it is when that side holds the same rows after the change
 as before it.
 
 The refresh recomputes the whole view instead when:
 
-- a moved clock value sits elsewhere: inside an aggregate, a window or a generator that no slice
-  partitions, in an age such as `DATEDIFF(current_date(), d)`, or in a column every row holds;
+- a moved clock value sits elsewhere: inside an aggregate, a window or a generator without a proven day range, in an age such as `DATEDIFF(current_date(), d)`, or in a column every row holds;
 - the compared column does not reach the output, such as a month bound on a partition column the
   view drops, which moves at most twice a month;
 - an input read outside the row-local part changed, a lookup a left join matches holds other rows
@@ -3094,11 +3238,35 @@ The refresh recomputes the whole view instead when:
 - its table does not hold rows its `CREATE` loaded or a refresh of this build wrote, as on the first
   refresh after an upgrade or after a commit changed its rows outside OpenIVM's refreshes (#597).
 
+On a clock-only tick, a dense departing partition can cost more to subtract than the current window costs to read.
+For a single input with partition filters, refresh compares the selected files.
+If the departing files exceed 16 KiB and the entire new window has fewer file bytes, refresh uses
+the current-window recompute (`clock_window_dense_departure`). These estimates choose work, not results.
+
 With `spark.openivm.profile.refresh=true` the refresh records `clock_window_region` with the
 values that moved and the ranges it compared, `clock_window_region_generator` with the key range it
 fed a generator of slices, or `clock_window_region_skipped` with the reason.
 Set `spark.openivm.clockWindow.clockDelta.enabled=false` to recompute the whole view at every
 refresh.
+
+For a scalar `COUNT(*)` or `COUNT(column)` over an unchanged Delta input or an inner equijoin of two unchanged Delta inputs, a refresh can
+instead subtract the counts of rows that left the clock window and add the counts of rows that
+entered. The window must directly compare date or timestamp columns with clock bounds. The
+`clock_window_signed_aggregate` profile step identifies this path. It also handles `SUM` of a
+`TINYINT`, `SMALLINT`, or `INT` column when the same result includes its `COUNT(column)` and
+the counts bound every possible partial sum within `BIGINT`. When exactly one source has a verified change feed,
+refresh applies its before/after images at the previous clock, then slides the updated input. For an inner equijoin, both the images and the new bands join against the unchanged
+side at its pinned version. Changes to both sides of the join, a skipping policy, or missing proof of the prior target leaves the ordinary clock-window path in charge.
+
+A grouped clock slide (`clock_window_signed_groups`) uses the same signed edges for a direct input or a stable
+inner equijoin when the view projects all its simple grouping keys and `COUNT(*)`. Duplicate
+join matches contribute separately. With a verified change batch for one input, the refresh
+applies pre- and post-images at the old clock before sliding the updated groups. For an inner
+equijoin, the images join against the unchanged side at its pinned version; either side can be
+the changed input. Changes to both sides leave the ordinary clock-window path in charge. `COUNT(*)` determines
+whether a group still exists; a non-empty group can have `COUNT(value) = 0` and `SUM(value) IS NULL`.
+Spark groups the stored and edge aggregates together, including NULL keys; the driver does not
+collect the groups. The same source, target-proof and integral-sum restrictions apply.
 
 A region leaves every other stored row as it was, so a wrong one, left by a defect or a write
 OpenIVM did not make, would stay. `CREATE` and each refresh, a whole recompute included, record, in
@@ -3157,8 +3325,24 @@ file that reads as an insert, and the view refreshes. A view
 whose query reads the clock still refreshes. The check
 costs one aggregate of the change rows. Set
 `spark.openivm.refresh.netZeroReloadSkip.enabled=false` to turn it off.
-Inputs that `UPDATE` or `MERGE` changed are checked only with
+The whole-source probe for inputs that `UPDATE` or `MERGE` changed runs only with
 `spark.openivm.refresh.runtimeEmptyDeltaSkip.enabled=true`.
+
+Independently, refreshes cancel balanced change images on the columns each
+consumer reads, including filter and ordering columns, when the query is
+value-determined and those columns can be compared exactly. This also applies
+to signed intercept-mode cascades. An upstream timestamp restamp therefore
+does not rewrite a downstream view that never reads that timestamp. If all
+registered inputs become empty after this cancellation, refresh verifies and
+consumes the input cut without a target write, even with the optional
+whole-source probe disabled. This default skip does not apply to clocked
+queries, recovery or source-rebaselining work. Mixed batches keep their real changes and signed
+multiplicities; floating-point bit patterns and malformed-text safeguards
+remain in force.
+
+The bounded terminal-projection fold also consolidates signed changes before
+publishing its replacement. A balanced restamp therefore consumes its input cut
+without replacing a terminal view's files, including with compact writes enabled.
 
 ## Opt-in running-window refresh
 
@@ -3385,11 +3569,27 @@ unchanged, the normal refresh continues. Terminal windows do not run the probe.
 
 ## Refresh file sizing
 
+When a driver has no Delta auto-compaction counts for a view, refresh seeds
+them from the registered target snapshot. This keeps a small first append
+below the file threshold without disabling compaction when the threshold is
+reached. Partitioned views count files per partition, up to Delta's per-table
+statistics limit. Partitions outside that limit retain Delta's own behavior.
+This applies when the table enables auto-compaction, partition statistics are
+enabled and the session has no explicit auto-compaction override. Sessions
+with a OneLake default filesystem or warehouse keep their native behavior.
+
 On cluster and local masters, projection appends and staged window replacements
 use estimated or measured bytes to limit the number of writers. The target is
 `spark.databricks.delta.autoCompact.maxFileSize`. This does not require Spark
 to change the partitioning of cached plans. Already computed rows can be
 coalesced; larger inputs that still need computation are redistributed.
+
+Calendar key replacements plan their key producer before registering the SQL
+cache. Each repair consumer reads that same staged key set, so an explicit
+`spark.sql.optimizer.canChangeCachedPlanOutputPartitioning=false` does not force
+the producer to materialize every configured shuffle partition. The setting is
+not overridden, unrelated caller caches keep their partitioning, and the staged
+keys are unpersisted after the replacement.
 
 For keyed replacements and MERGEs that would otherwise write one file per
 shuffle partition, the refresh can enable Delta optimized write for the
@@ -3490,6 +3690,12 @@ retry. With no pending deletion, dropping a missing view with `IF EXISTS`
 neither opens the state-sync destination nor creates a snapshot. It does
 remove an initial load that an interrupted CREATE of that name left before
 certification, as described in [Streaming tables](STREAMING_TABLES.md).
+If an older CREATE failed while capturing a retained input, the next CREATE
+can report `Incomplete MV registration` even though no table exists.
+`DROP MATERIALIZED VIEW name` (with or without `IF EXISTS`) removes the
+unpublished input store and publishes its removal. It refuses a partial
+catalog record, an existing target, or state it cannot identify as an
+unpublished capture. Do not delete the state directory by hand.
 DROP deletes the storage it owns before the catalog entry. If that location
 remains, DROP fails and keeps the registration, so the same DROP can be retried.
 If DROP stops after the storage is gone, the retried DROP first removes the

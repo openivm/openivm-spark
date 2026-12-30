@@ -43,7 +43,13 @@ abstract class ScalarPublishScenarios extends IvmParitySpecBase("scalar-publish"
   /** @param select the definition over `SRC`
     * @param child  a view over the view's name
     */
-  private def check(view: String, policy: String, select: String, child: String => String): Unit = {
+  private def check(
+      view: String,
+      policy: String,
+      select: String,
+      child: String => String,
+      filtered: Boolean = false
+  ): Unit = {
     val src = s"${view}_src"
     def over(query: String, version: Option[Long] = None): String =
       query.replace("SRC", version.fold(src)(v => s"$src VERSION AS OF $v"))
@@ -97,8 +103,19 @@ abstract class ScalarPublishScenarios extends IvmParitySpecBase("scalar-publish"
         }
       }
       withClue(s"${view}_child round ${round + 1}: ") {
-        Set("incremental_executed", "no_pending_deltas", "cdf_net_zero_skip") should contain(refresh(s"${view}_child"))
-        assertMvCorrect(s"${view}_child", child(s"(${over(select)}) AS q"))
+        val name = s"${view}_child"
+        if (filtered && round + 1 == 4) {
+          val before = mvDataVersion(name)
+          val expected =
+            if (changeFeedMode == ChangeFeedMode.Intercept) "runtime_empty_delta_skip" else "incremental_executed"
+          refresh(name) shouldBe expected
+          mvDataVersion(name) shouldBe before
+        } else if (filtered && round + 1 == 5) {
+          val before = mvDataVersion(name)
+          refresh(name) shouldBe "incremental_executed"
+          mvDataVersion(name) shouldBe before + 1
+        } else Set("incremental_executed", "no_pending_deltas", "cdf_net_zero_skip") should contain(refresh(name))
+        assertMvCorrect(name, child(s"(${over(select)}) AS q"))
       }
     }
 
@@ -137,7 +154,8 @@ abstract class ScalarPublishScenarios extends IvmParitySpecBase("scalar-publish"
         s"scp_where_$suffix",
         policy,
         "SELECT MIN(v) AS lo, AVG(v) AS a, COUNT(*) AS n FROM SRC WHERE v > 15",
-        view => s"SELECT lo, n FROM $view"
+        view => s"SELECT lo, n FROM $view",
+        filtered = true
       )
     }
 
@@ -158,7 +176,8 @@ abstract class ScalarPublishScenarios extends IvmParitySpecBase("scalar-publish"
       "scp_sum",
       "AUTO",
       "SELECT COUNT(*) AS n, SUM(v) AS s FROM SRC WHERE v > 15",
-      view => s"SELECT n, s FROM $view"
+      view => s"SELECT n, s FROM $view",
+      filtered = true
     )
   }
 }

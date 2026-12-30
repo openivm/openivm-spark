@@ -288,6 +288,41 @@ private[commands] object ClockDelta extends PredicateHelper {
           case _                                => None
         }.flatMap { case (op, key) => sliceOf(key.asInstanceOf[Attribute], lineage).map(op -> _) }
 
+      // A fixed endpoint can cap the clock (LEAST/GREATEST) or take its place (COALESCE).
+      // If the resulting stop changes, both stops lie between the two clock dates.
+      def ceiling(e: Expression): Option[Expression] = {
+        def fixed(x: Expression): Boolean =
+          x.deterministic && !MaintainedReads.clocked(x) && !SubqueryExpression.hasSubquery(x)
+        e match {
+          case v if isValue(v) && v.dataType == DateType            => Some(v)
+          case c: Coalesce if c.children.dropRight(1).forall(fixed) => ceiling(c.children.last)
+          case _: Least | _: Greatest =>
+            e.children.filterNot(fixed) match {
+              case Seq(one) => ceiling(one)
+              case _        => None
+            }
+          case _ => None
+        }
+      }
+
+      def generatorCeiling(g: Generate, lineage: Lineage): Option[Site] = g.generator match {
+        case Explode(s: Sequence) if !g.outer && g.generatorOutput.size == 1 && s.start.dataType == DateType =>
+          val start  = bind(s.start)
+          val stable = start.deterministic && !MaintainedReads.clocked(start) && !SubqueryExpression.hasSubquery(start)
+          val daily = s.stepOpt.forall {
+            case Literal(i: CalendarInterval, _)               => i.months == 0 && i.days == 1 && i.microseconds == 0
+            case Literal(micros: Long, _: DayTimeIntervalType) => micros == 86400000000L
+            case _                                             => false
+          }
+          for {
+            // The sequence starts at the same day and uses the same step on both cuts.
+            // Restrict explicit steps to positive literal days; a month interval can be calendar-dependent.
+            stop  <- ceiling(bind(s.stop)) if stable && daily
+            slice <- sliceOf(g.generatorOutput.head, lineage)
+          } yield Site(stop, "day sequence", spine = true, None, fact = false, slice = Some(Le -> slice))
+        case _ => None
+      }
+
       // The clock values of `e`, an expression of a node at `place` over `side` that decides no row by itself, such as
       // a projected column: a comparison in it decides only the value it computes. Under a window partitioned by a
       // slice (`below`), a probe filters the node's input at `at` to the rows whose value moves.
@@ -495,16 +530,21 @@ private[commands] object ClockDelta extends PredicateHelper {
                   j.children.foreach(visit(_, spine = false, fact = false, Lineage.Empty, Map.empty))
               }
             case g: Generate =>
-              // Above a window partitioned by a slice, a generator's clock values move every row it generates.
-              walkValues(
-                g.generator,
-                "generator",
-                under.nonEmpty,
-                Lineage.Empty,
-                g.child.outputSet,
-                under,
-                Some(g -> false)
-              )
+              val stop = if (spine && under.isEmpty) generatorCeiling(g, lineage) else None
+              stop match {
+                case Some(site) => sites += site
+                case None       =>
+                  // Above a window partitioned by a slice, a generator's clock values move every row it generates.
+                  walkValues(
+                    g.generator,
+                    "generator",
+                    under.nonEmpty,
+                    Lineage.Empty,
+                    g.child.outputSet,
+                    under,
+                    Some(g -> false)
+                  )
+              }
               val side = g.child.outputSet
               visit(g.child, spine, fact, lineage.within(side), over(down, side), under)
             // A window partitioned by a column that output columns hold rising functions of keeps the rows of each value
@@ -541,7 +581,7 @@ private[commands] object ClockDelta extends PredicateHelper {
     }.toEither.left.map(failure => s"the plan could not be analyzed (${failure.getClass.getSimpleName})")
 
   /** `value` at `micros` in `zone`, as Catalyst holds it. */
-  private def valueAt(spark: SparkSession, value: Expression, zone: String, micros: Long): Option[Any] = {
+  private[commands] def valueAt(spark: SparkSession, value: Expression, zone: String, micros: Long): Option[Any] = {
     val bound = EvaluationClock.bind(value, zone, micros).transformUp { case r: RuntimeReplaceable => r.replacement }
     if (bound.references.nonEmpty || MaintainedReads.clocked(bound)) None
     else
@@ -727,7 +767,10 @@ private[commands] object ClockDelta extends PredicateHelper {
   /** The changes of `batch`'s input as its view accepts them, or None when it accepted none. An input whose cut records
     * how it replays reads them as the cut does, so a skipping input yields only the rows its accepted commits appended.
     */
-  private def changeRows(input: ClockedCdf.Inputs, batch: CdfChangeBatch): Either[String, Option[DataFrame]] = {
+  private[commands] def changeRows(
+      input: ClockedCdf.Inputs,
+      batch: CdfChangeBatch
+  ): Either[String, Option[DataFrame]] = {
     val spark = input.spark
     val name  = batch.baseTable
     input.policies.get(name) match {

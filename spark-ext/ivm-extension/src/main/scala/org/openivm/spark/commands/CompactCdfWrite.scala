@@ -454,6 +454,42 @@ private[commands] object CompactCdfWrite extends PredicateHelper {
     }
   }
 
+  /** Replace the proved window region with Delta's normal data/DV actions, but publish only the
+    * net row images. Both sets of files belong to the same optimistic transaction.
+    */
+  def publishWindowImages(rows: DataFrame, images: DataFrame, meta: MvMetadata, version: Long, filter: String): Unit = {
+    val spark = rows.sparkSession
+    val log = DeltaTableVersion
+      .deltaLogOption(spark, meta.location)
+      .getOrElse(throw new IllegalStateException("Missing Delta window target"))
+    log.withNewTransaction(None) { txn =>
+      require(
+        txn.snapshot.version == version &&
+          meta.properties.get(MvMetadata.TargetDeltaTableIdKey).contains(txn.metadata.id),
+        "Window target changed"
+      )
+      require(CDCReader.isCDCEnabledOnTable(txn.metadata, spark), "Window target no longer records changes")
+      txn.readWholeTable()
+      val opts = new DeltaOptions(
+        Map(
+          "replaceWhere" -> filter,
+          "userMetadata" -> DeltaCommitClassifier.tagged(spark, DeltaCommitClassifier.WindowCdfCommit)
+        ),
+        spark.sessionState.conf
+      )
+      val data =
+        WriteIntoDelta(log, SaveMode.Overwrite, opts, Nil, Map.empty, rows).writeAndReturnCommitData(txn, spark)
+      val changes = txn.writeFiles(images)
+      require(changes.nonEmpty && changes.forall(_.isInstanceOf[AddCDCFile]), "Expected explicit window change files")
+      txn.commitIfNeeded(
+        data.actions.filterNot(_.isInstanceOf[AddCDCFile]) ++ changes,
+        DeltaOperations.Write(SaveMode.Overwrite, Some(txn.metadata.partitionColumns), Some(filter), opts.userMetadata),
+        tags = data.stringTags
+      )
+    }
+    spark.catalog.refreshByPath(meta.location)
+  }
+
   def publish(rows: DataFrame, path: String, filter: String = "true", writers: Int = 1): Unit =
     overwrite(rows.coalesce(writers), path, filter)
 

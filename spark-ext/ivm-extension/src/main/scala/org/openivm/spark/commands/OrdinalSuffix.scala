@@ -21,7 +21,7 @@ import org.apache.spark.sql.catalyst.plans.logical.{
 }
 import org.apache.spark.sql.catalyst.util.TypeUtils
 import org.apache.spark.sql.expressions.{Window => Ordered}
-import org.apache.spark.sql.functions.{col, lit, max, min, row_number, sum}
+import org.apache.spark.sql.functions.{col, dense_rank, lag, lit, max, min, rank => sparkRank, row_number, sum}
 import org.apache.spark.sql.types.{
   BinaryType,
   BooleanType,
@@ -56,19 +56,22 @@ private[commands] final case class OrdinalSuffix(
     fixedRanks: Long = 0L,
     descending: Seq[Boolean] = Nil,
     nullsLast: Seq[Boolean] = Nil,
-    uniquePrefix: Option[Int] = None
+    uniquePrefix: Option[Int] = None,
+    function: OrdinalSuffix.Function = OrdinalSuffix.Number
 ) {
   import DistinctPresence.quote
+  import OrdinalSuffix.{Dense, Neighbor, Number, Ranked}
 
   private def ascending(i: Int): Boolean  = !descending.lift(i).getOrElse(false)
   private def nullsFirst(i: Int): Boolean = !nullsLast.lift(i).getOrElse(false)
 
-  private def sorted(key: Column, i: Int): Column = (ascending(i), nullsFirst(i)) match {
-    case (true, true)   => key.asc_nulls_first
-    case (true, false)  => key.asc_nulls_last
-    case (false, true)  => key.desc_nulls_first
-    case (false, false) => key.desc_nulls_last
-  }
+  private def sorted(key: Column, i: Int, reverse: Boolean = false): Column =
+    (ascending(i) != reverse, nullsFirst(i) != reverse) match {
+      case (true, true)   => key.asc_nulls_first
+      case (true, false)  => key.asc_nulls_last
+      case (false, true)  => key.desc_nulls_first
+      case (false, false) => key.desc_nulls_last
+    }
 
   private def publish(rows: DataFrame, input: ClockedCdf.Inputs, filter: String): Unit = {
     // Without data-column CDF, Delta can publish only the deletes of a keyed overwrite.
@@ -94,11 +97,18 @@ private[commands] final case class OrdinalSuffix(
     val sort     = order.zipWithIndex.map { case (k, i) => sorted(col(quote(k)), i) }
     val combined = clock.fold(saved)(_.update(saved)).unionByName(changed)
     val suffix   = if (clock.isEmpty) CompactCdfWrite.forRankedSuffix(combined) else combined
-    suffix.withColumn(
-      rank,
-      (row_number()
-        .over(Ordered.orderBy(sort: _*)) + lit(offset)).cast(IntegerType).cast(changed.schema(rank).dataType)
-    )
+    val window   = Ordered.orderBy(sort: _*)
+    val label = function match {
+      case Neighbor(value) => lag(col(quote(value)), 1).over(window)
+      case f =>
+        val local = f match {
+          case Dense  => dense_rank()
+          case Ranked => sparkRank()
+          case _      => row_number()
+        }
+        (local.over(window) + lit(offset)).cast(IntegerType)
+    }
+    suffix.withColumn(rank, label.cast(changed.schema(rank).dataType))
   }
 
   def suffix(
@@ -127,20 +137,45 @@ private[commands] final case class OrdinalSuffix(
         val earlier = if (ascending(0)) leading < lit(v) else leading > lit(v)
         if (nullsFirst(0)) key.isNull || earlier else key.isNotNull && earlier
       }
-      val offset = fixedRanks + (if (first.isEmpty) 0L else old.where(before).count())
-      val tail   = old.where(!before)
-      // A hash collision can widen the suffix repair, but cannot pull a row
-      // out of the untouched prefix. A scoped aggregate must be widened too.
-      val updated = scope match {
-        case Some(filter) =>
-          val saved   = tail.where(s"NOT coalesce(($filter), false)")
-          val current = repairGroups.fold(rows)(_(filter))
-          numbered(saved, current.where(!before).where(filter), offset)
-        case None =>
-          val saved = UnionRepairKeys.restrict(tail, keys, exclude = true)
-          numbered(saved, UnionRepairKeys.restrict(rows, keys), offset)
+      val offset = fixedRanks + (if (first.isEmpty || function.isInstanceOf[Neighbor]) 0L
+                                 else if (function == Dense)
+                                   old.where(before).select(order.map(k => col(quote(k))): _*).distinct().count()
+                                 else old.where(before).count())
+      val tail = old.where(!before)
+      if (function.isInstanceOf[Neighbor]) {
+        // LEAD is LAG in reverse order. Keep the complete first owner beyond the changed range
+        // (its first row lost or gained a predecessor), and seed the calculation with one prior row.
+        val last =
+          if (keys.columns.contains(order.head))
+            keys.orderBy(sorted(key, 0, reverse = true)).select(leading).take(1).headOption
+          else None
+        def after(value: Any): Column =
+          if (value == null) { if (nullsFirst(0)) key.isNotNull else lit(false) }
+          else {
+            val later = if (ascending(0)) leading > lit(value) else leading < lit(value)
+            if (nullsFirst(0)) key.isNotNull && later else key.isNull || later
+          }
+        val next =
+          last.flatMap(v => old.where(after(v.get(0))).orderBy(sorted(key, 0)).select(leading).take(1).headOption)
+        val region  = next.fold(tail)(v => old.where(!before && !after(v.get(0))))
+        val reverse = order.zipWithIndex.map { case (k, i) => sorted(col(quote(k)), i, reverse = true) }
+        val seed    = old.where(before).orderBy(reverse: _*).limit(1)
+        val saved   = UnionRepairKeys.restrict(region, keys, exclude = true).unionByName(seed)
+        (region, numbered(saved, UnionRepairKeys.restrict(rows, keys), 0L).where(!before), 0L)
+      } else {
+        // A hash collision can widen the suffix repair, but cannot pull a row
+        // out of the untouched prefix. A scoped aggregate must be widened too.
+        val updated = scope match {
+          case Some(filter) =>
+            val saved   = tail.where(s"NOT coalesce(($filter), false)")
+            val current = repairGroups.fold(rows)(_(filter))
+            numbered(saved, current.where(!before).where(filter), offset)
+          case None =>
+            val saved = UnionRepairKeys.restrict(tail, keys, exclude = true)
+            numbered(saved, UnionRepairKeys.restrict(rows, keys), offset)
+        }
+        (tail, updated, offset)
       }
-      (tail, updated, offset)
     }
   }
 
@@ -150,6 +185,7 @@ private[commands] final case class OrdinalSuffix(
       rows: DataFrame,
       repairGroups: Option[String => DataFrame] = None
   ): Unit = {
+    require(function == Number)
     require(keys.columns.nonEmpty && keys.columns.forall(order.contains))
     // Clock labels can change even in the prefix. Use the same filter to
     // remove and recompute whole groups, so hash collisions only add work.
@@ -299,6 +335,11 @@ private[commands] final case class OrdinalSuffix(
 private[commands] object OrdinalSuffix extends PredicateHelper {
   private val RewriteShare = 4L
 
+  sealed trait Function
+  case object Number                       extends Function
+  case object Ranked                       extends Function
+  case object Dense                        extends Function
+  final case class Neighbor(value: String) extends Function
   // Above the window the rank must only be copied, never used to select
   // rows or calculate another column. The ordering key must survive too.
   // With `prefix`, an ordering that isn't plain ascending columns the view outputs can still qualify: keys after a
@@ -374,10 +415,33 @@ private[commands] object OrdinalSuffix extends PredicateHelper {
     val defaultMember =
       if (scopedInputs && extra.isEmpty) effective.headOption.flatMap(leadingMember(win, _)) else None
     val written = if (defaultMember.isDefined) effective.tail else effective
-    val rank = win.windowExpressions match {
-      case Seq(a @ Alias(WindowExpression(_: RowNumber, _), _)) => a.toAttribute
-      case _                                                    => return None
+    val (rank, call) = win.windowExpressions match {
+      case Seq(a @ Alias(WindowExpression(f, _), _)) => a.toAttribute -> f
+      case _                                         => return None
     }
+    val neighbor = call match {
+      case f: FrameLessOffsetWindowFunction =>
+        require(!f.ignoreNulls && f.default.foldable && f.default.eval() == null)
+        require((f.isInstanceOf[Lag] && f.offset.eval() == -1) || (f.isInstanceOf[Lead] && f.offset.eval() == 1))
+        f.input match {
+          case a: Attribute => Some(a)
+          case _            => return None
+        }
+      case _ => None
+    }
+    require(
+      call.isInstanceOf[RowNumber] ||
+        (scopedInputs && prefix.nonEmpty && clock.isEmpty && extra.isEmpty && defaultMember.isEmpty &&
+          root.output.forall(a =>
+            CdfNetChangeGrouping.supports(a.dataType) &&
+              !a.name.equalsIgnoreCase(DistinctPresence.SignColumn) &&
+              !a.name.toLowerCase(java.util.Locale.ROOT).startsWith("openivm_float_bits_")
+          ) &&
+          win.child.exists {
+            case w: Window => w.partitionSpec.nonEmpty; case _ => false
+          } &&
+          (call.isInstanceOf[Rank] || call.isInstanceOf[DenseRank] || neighbor.nonEmpty))
+    )
     @scala.annotation.tailrec
     def original(e: Expression): Expression = e match {
       case a: Alias                                  => original(a.child)
@@ -417,7 +481,10 @@ private[commands] object OrdinalSuffix extends PredicateHelper {
         val (k, r) = exposed(p.child, keys)
         def direct(e: Expression, a: Attribute): Boolean = original(e) match {
           case x: Attribute => x.exprId == a.exprId
-          case c: Cast if composite && r.contains(a) && a.dataType == IntegerType && c.dataType == LongType =>
+          case c: Cast
+              if neighbor.isEmpty && composite && r.contains(
+                a
+              ) && a.dataType == IntegerType && c.dataType == LongType =>
             direct(c.child, a)
           case _ => false
         }
@@ -483,6 +550,22 @@ private[commands] object OrdinalSuffix extends PredicateHelper {
         (composite || clock.nonEmpty || keys.size == 1)
     )
     val (visibleKey, visibleRank) = exposed(branch, keys)
+    val keyNames                  = visibleKey.map(attrs => root.output.find(attrs.contains).map(_.name))
+    val function: Function = call match {
+      case _: Rank      => Ranked
+      case _: DenseRank => Dense
+      case _: RowNumber => Number
+      case _ =>
+        require(keyNames.forall(_.isDefined))
+        val shown = keyNames.flatten.distinct
+        require(prefix.exists {
+          case Proven(length, declared) =>
+            length(win, ordering :+ ordering.last).nonEmpty || (declared.nonEmpty && declared.forall(shown.contains))
+          case Recorded(columns) => columns.nonEmpty && columns == shown
+        })
+        val payload = exposed(branch, neighbor.toSeq)._1.head
+        Neighbor(root.output.find(payload.contains).get.name)
+    }
     extra.foreach { cols =>
       val index = branch.output.indexWhere(visibleRank.contains)
       require(index >= 0 && (cols(index).eval() match {
@@ -497,8 +580,9 @@ private[commands] object OrdinalSuffix extends PredicateHelper {
     // The placeholder is replaced by the suffix rank before anything is written.
     val unnumbered = branch.transformDown {
       case w if w eq win =>
-        val input = defaultMember.fold(win.child)(Filter(_, win.child))
-        Project(win.child.output :+ Alias(Literal(0), rank.name)(exprId = rank.exprId), input)
+        val input       = defaultMember.fold(win.child)(Filter(_, win.child))
+        val placeholder = if (neighbor.nonEmpty) Literal.create(null, rank.dataType) else Literal(0)
+        Project(win.child.output :+ Alias(placeholder, rank.name)(exprId = rank.exprId), input)
     }
     val plainProjection = composite && !unnumbered.exists {
       case _: Join | _: Aggregate => true
@@ -526,9 +610,10 @@ private[commands] object OrdinalSuffix extends PredicateHelper {
           clock,
           extra.isDefined || defaultMember.isDefined,
           if (defaultMember.isDefined) 1L else 0L,
-          ordering.map(_.direction == Descending),
-          ordering.map(_.nullOrdering == NullsLast),
-          unique
+          ordering.map(o => (o.direction == Descending) != call.isInstanceOf[Lead]),
+          ordering.map(o => (o.nullOrdering == NullsLast) != call.isInstanceOf[Lead]),
+          if (neighbor.nonEmpty) Some(ordering.size) else unique,
+          function
         )
       )
   }.toOption

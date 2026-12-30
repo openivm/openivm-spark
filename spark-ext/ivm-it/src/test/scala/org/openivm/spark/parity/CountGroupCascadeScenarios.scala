@@ -2,7 +2,7 @@ package org.openivm.spark.parity
 
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.openivm.spark.commands.MaterializedViewLifecycle
-import org.openivm.spark.common.{FeatureGate, MvCatalog, RefreshTypeCode}
+import org.openivm.spark.common.{ChangeFeedMode, FeatureGate, MvCatalog, RefreshTypeCode}
 import org.openivm.spark.parity.base.{IvmParityMode, IvmParitySpecBase}
 
 /** #339: a GROUP BY view whose only aggregate is COUNT(*) keeps no backing table, and its native view delta holds
@@ -50,7 +50,8 @@ abstract class CountGroupCascadeScenarios extends IvmParitySpecBase("count-group
       policy: String,
       parents: Seq[String],
       views: Seq[(String, String)],
-      rounds: Seq[Seq[String]]
+      rounds: Seq[Seq[String]],
+      cancelled: Map[Int, Set[String]]
   ): Unit = {
     views.foreach { case (view, body) =>
       sql(
@@ -70,9 +71,17 @@ abstract class CountGroupCascadeScenarios extends IvmParitySpecBase("count-group
       statements.foreach(sql)
       views.foreach { case (view, body) =>
         withClue(s"$view after round ${round + 1}: ") {
+          val skip   = cancelled.get(round + 1).exists(_.contains(view))
+          val before = if (skip) Some(mvDataVersion(view)) else None
           val outcome =
             sql(s"REFRESH MATERIALIZED VIEW $view EXPECT QUERY HASH '$hash' IF EXISTS").head().getAs[String]("outcome")
-          Seq("incremental_executed", "no_pending_deltas", "cdf_net_zero_skip") should contain(outcome)
+          before match {
+            case Some(version) =>
+              outcome shouldBe "runtime_empty_delta_skip"
+              mvDataVersion(view) shouldBe version
+            case None if round + 1 == 4 => outcome shouldBe "incremental_executed"
+            case None => Seq("incremental_executed", "no_pending_deltas", "cdf_net_zero_skip") should contain(outcome)
+          }
           assertMvCorrect(view, body)
         }
       }
@@ -98,12 +107,22 @@ abstract class CountGroupCascadeScenarios extends IvmParitySpecBase("count-group
           s"${p}_sum"      -> s"SELECT g, SUM(n) AS s FROM $m GROUP BY g",
           s"${p}_chain"    -> s"SELECT groups, COUNT(*) AS k FROM ${p}_by_n GROUP BY groups"
         ),
-        rounds(p)
+        rounds(p),
+        Map(
+          1 -> Set(s"${p}_chain"),
+          2 -> Set(s"${p}_chain"),
+          3 -> Set(m),
+          7 -> Set(s"${p}_by_n", s"${p}_total", s"${p}_range")
+        )
       )
     }
 
   it("keeps consumers exact over COUNT(*) views with two keys, a filter or a join") {
     val p = "cgc_var"
+    val keptReaders = changeFeedMode match {
+      case ChangeFeedMode.Intercept => Set(s"${p}_kept_by_n", s"${p}_kept_many")
+      case ChangeFeedMode.Cdf       => Set(s"${p}_kept_by_n")
+    }
     source(p)
     val parents = Seq(
       s"${p}_two"    -> s"SELECT g, owner, COUNT(*) AS n FROM ${p}_src GROUP BY g, owner",
@@ -120,7 +139,8 @@ abstract class CountGroupCascadeScenarios extends IvmParitySpecBase("count-group
           s"${parent}_many" -> s"SELECT * FROM $parent WHERE n > 1"
         )
       },
-      rounds(p).take(4)
+      rounds(p).take(4),
+      Map(1 -> keptReaders, 2 -> keptReaders, 3 -> (keptReaders ++ Set(s"${p}_two", s"${p}_joined")))
     )
   }
 }

@@ -57,6 +57,72 @@ object CdfChangeAvailability {
     "Available versions:"
   )
 
+  /** Whether the complete source interval consists only of row-preserving OPTIMIZE commits.
+    *
+    * Used only to omit the ordinary change-file availability probe for a no-op refresh. It requires
+    * a readable, contiguous log range, an unchanged table identity, CDF enabled at the baseline,
+    * and commits containing only OPTIMIZE metadata plus dataChange=false files without deletion
+    * vectors. Delta's dataChange flag is the trust boundary: a writer that mislabels a row-changing
+    * rewrite cannot be distinguished without reading the data.
+    */
+  private[spark] final class Candidate private[CdfChangeAvailability] (
+      val log: DeltaLog,
+      val batch: CdfChangeBatch,
+      val commits: Vector[(Long, Vector[Action])]
+  ) {
+    def maintenanceOnly(tracked: String => Boolean): Boolean = {
+      val start = batch.startVersionExclusive
+      val end   = batch.endVersionInclusive
+      safeMaintenanceNoopCommits(start, end, commits) && {
+        // No version in (start, end] contains Metadata. Hence the end's CDF setting and table ID
+        // also hold at start. Check that ID against the recorded source, or replay a legacy baseline.
+        val after = StatementSnapshots.at(log, end)
+        val id    = after.metadata.id
+        val verified = after.version == end && changeDataFeedEnabled(after.metadata) &&
+          (tracked(id) || StatementSnapshots.at(log, start).metadata.id == id)
+        if (verified) DeltaCommitSummaries.rememberChecked(log, id, commits)
+        verified
+      }
+    }
+  }
+
+  private[spark] def readCandidate(log: DeltaLog, batch: CdfChangeBatch): Candidate = {
+    val commits = log
+      .getChanges(batch.startVersionExclusive + 1L, failOnDataLoss = true)
+      .takeWhile(_._1 <= batch.endVersionInclusive)
+      .map { case (version, actions) => version -> actions.toVector }
+      .toVector
+    new Candidate(log, batch, commits)
+  }
+
+  private[spark] def safeMaintenanceNoopCommits(
+      startVersionExclusive: Long,
+      endVersionInclusive: Long,
+      commits: Seq[(Long, Seq[Action])]
+  ): Boolean = {
+    if (startVersionExclusive < 0L || endVersionInclusive <= startVersionExclusive) return false
+    val first = startVersionExclusive + 1L
+    commits.size.toLong == endVersionInclusive - startVersionExclusive &&
+    commits.zipWithIndex.forall { case ((version, actions), offset) =>
+      version == first + offset.toLong && maintenanceNoopCommit(actions)
+    }
+  }
+
+  private def maintenanceNoopCommit(actions: Seq[Action]): Boolean = {
+    val operations = actions.collect { case info: CommitInfo => info.operation }
+    operations match {
+      case Seq(operation)
+          if Option(operation).exists(op => DeltaCommitClassifier.isOptimize(op.toUpperCase(java.util.Locale.ROOT))) =>
+        actions.forall {
+          case _: CommitInfo    => true
+          case file: AddFile    => !file.dataChange && file.deletionVector == null
+          case file: RemoveFile => !file.dataChange && file.deletionVector == null
+          case _                => false
+        } && DeltaCommitClassifier.classifyCommit(actions) == BatchVerdict.Noop
+      case _ => false
+    }
+  }
+
   private lazy val probePool: ExecutorService =
     Executors.newFixedThreadPool(
       ProbeParallelism,
@@ -131,7 +197,8 @@ object CdfChangeAvailability {
       resolved: Map[String, DeltaLog] = Map.empty,
       columns: String => Option[Set[String]] = _ => None,
       prior: String => Boolean = _ => false,
-      diffed: String => Boolean = _ => false
+      diffed: String => Boolean = _ => false,
+      candidate: Option[Candidate] = None
   ): Checked = {
     val reasons = Map.newBuilder[String, String]
     val appends = Map.newBuilder[String, ProvenAppend]
@@ -150,7 +217,8 @@ object CdfChangeAvailability {
               resolved = resolved.get(source),
               columns = () => columns(source),
               prior = prior(source),
-              diffed = diffed(source)
+              diffed = diffed(source),
+              candidate = candidate.filter(_.batch.baseTable == source)
             )
             () => check().left.map(_.reason)
           }
@@ -173,7 +241,8 @@ object CdfChangeAvailability {
       resolved: Option[DeltaLog] = None,
       columns: () => Option[Set[String]] = () => None,
       prior: Boolean = false,
-      diffed: Boolean = false
+      diffed: Boolean = false,
+      candidate: Option[Candidate] = None
   ): () => Either[Gap, Option[ProvenAppend]] = {
     def unreadable[A](body: => A): Either[Gap, A] =
       try Right(body)
@@ -192,7 +261,8 @@ object CdfChangeAvailability {
           proveAppend,
           columns,
           prior,
-          diffed
+          diffed,
+          candidate
         )
       )
       () => check.flatMap(finish => unreadable(finish()).flatMap(identity))
@@ -239,7 +309,8 @@ object CdfChangeAvailability {
       proveAppend: Boolean,
       columns: () => Option[Set[String]],
       prior: Boolean,
-      diffed: Boolean
+      diffed: Boolean,
+      candidate: Option[Candidate]
   ): () => Either[Gap, Option[ProvenAppend]] = {
     val first    = startVersionExclusive + 1L
     val snapshot = StatementSnapshots.latest(deltaLog)
@@ -257,11 +328,19 @@ object CdfChangeAvailability {
               )
             )
       }
-    val commits = deltaLog
-      .getChanges(first, failOnDataLoss = false)
-      .takeWhile(_._1 <= math.max(snapshot.version, endVersionInclusive))
-      .map { case (version, actions) => version -> actions.toVector }
-      .toVector
+    val commits = candidate
+      .filter { observed =>
+        (observed.log eq deltaLog) && observed.batch.startVersionExclusive == startVersionExclusive &&
+        observed.batch.endVersionInclusive == endVersionInclusive && snapshot.version == endVersionInclusive
+      }
+      .map(_.commits)
+      .getOrElse {
+        deltaLog
+          .getChanges(first, failOnDataLoss = false)
+          .takeWhile(_._1 <= math.max(snapshot.version, endVersionInclusive))
+          .map { case (version, actions) => version -> actions.toVector }
+          .toVector
+      }
     val range = commits.takeWhile(_._1 <= endVersionInclusive)
     if (range.size.toLong != endVersionInclusive - startVersionExclusive || range.headOption.forall(_._1 != first)) {
       val found = range.headOption.fold("none")(_._1.toString)

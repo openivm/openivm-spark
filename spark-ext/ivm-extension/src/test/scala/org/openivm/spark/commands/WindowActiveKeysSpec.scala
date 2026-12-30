@@ -4,6 +4,8 @@ import org.apache.spark.sql.{DataFrame, Row, SparkSession}
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.plans.{LeftAnti, LeftSemi}
 import org.apache.spark.sql.catalyst.plans.logical.{Join, Window}
+import org.apache.spark.sql.catalyst.expressions.UnsafeProjection
+import org.apache.spark.sql.execution.joins.SortMergeJoinExec
 import org.apache.spark.sql.delta.DeltaLog
 import org.openivm.spark.common.SparkRefreshRewriter
 import org.scalatest.funspec.AnyFunSpec
@@ -472,6 +474,40 @@ class WindowActiveKeysSpec extends AnyFunSpec with Matchers {
         spark.sql(s"DESCRIBE HISTORY ${f.target}").count() shouldBe before + 1
         multiset(spark.table(f.target)) shouldBe multiset(spark.sql(f.query))
       }
+    }
+  }
+
+  it("bounds physical MERGE join candidates for a hot owner, including a NULL owner") {
+    withSpark { spark =>
+      spark.conf.set("spark.sql.adaptive.enabled", "false")
+      val stored = spark.sql("SELECT IF(id < 256, 'hot', NULL) AS owner, id AS resource FROM range(512)")
+      stored.createOrReplaceTempView("wk_stored")
+      val keys = stored.select("owner").distinct()
+      keys.createOrReplaceTempView("wk_changed")
+      val merge = WindowActiveKeys.keyedReplaceMerge(
+        "wk_stored",
+        stored.schema,
+        keys.schema,
+        "SELECT owner, resource + 1 AS resource FROM wk_stored",
+        "wk_changed",
+        Seq("owner")
+      )
+      // Model Delta's low-shuffle rewrite: it materializes USING, then left-joins it to the touched target files.
+      val source = merge.substring(merge.indexOf("USING (") + 7, merge.indexOf(") AS d\nON"))
+      spark.sql(source).localCheckpoint().createOrReplaceTempView("wk_source")
+      val on       = merge.substring(merge.indexOf("\nON ") + 4, merge.indexOf("\nWHEN MATCHED"))
+      val joined   = spark.sql(s"SELECT * FROM wk_source d LEFT JOIN wk_stored v ON $on")
+      val physical = joined.queryExecution.executedPlan.collectFirst { case join: SortMergeJoinExec => join }.get
+      def frequencies(left: Boolean) = {
+        val (child, expressions) =
+          if (left) (physical.left, physical.leftKeys) else (physical.right, physical.rightKeys)
+        val project = UnsafeProjection.create(expressions, child.output)
+        child.executeCollect().groupBy(row => project(row).copy()).map { case (key, rows) => key -> rows.length.toLong }
+      }
+      val targets    = frequencies(left = false)
+      val candidates = frequencies(left = true).iterator.map { case (key, n) => n * targets.getOrElse(key, 0L) }.sum
+      candidates shouldBe 512L // Only the two delete markers should reach the stored rows.
+      joined.count() shouldBe 1024L
     }
   }
 
