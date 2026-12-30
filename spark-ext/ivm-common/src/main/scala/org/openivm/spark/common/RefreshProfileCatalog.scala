@@ -58,7 +58,7 @@ object RefreshProfileCatalog {
   def dbPath(spark: SparkSession): String =
     warehouseRoot(spark).resolve("_openivm").resolve("refresh_profile").resolve("rocksdb").toString
 
-  // Applications that share a state root all write here. Each write opens the store for itself alone and each read
+  // Applications that share a state root all write here. Overlapping diagnostic writes may share an opening. Each read
   // takes a read-only snapshot, so no application keeps the store, or its lock, from another.
   private def withStore[A](spark: SparkSession)(body: OpenIvmRocksDB => A): A =
     OpenIvmRocksDBRegistry.withTransient(spark, dbPath(spark), ColumnFamilies)(body)
@@ -123,7 +123,7 @@ object RefreshProfileCatalog {
     */
   def record(spark: SparkSession, rows: Seq[RefreshProfileRow]): Unit = {
     if (rows.isEmpty) return
-    withStore(spark)(
+    OpenIvmRocksDBRegistry.writeDiagnostics(spark, dbPath(spark), ColumnFamilies)(
       _.appendUnsynced(
         CfName,
         rows.map(row => encodeKey(row.refreshId, tsToMicros(row.profileTimestamp), row.stepOrder) -> encodeValue(row))

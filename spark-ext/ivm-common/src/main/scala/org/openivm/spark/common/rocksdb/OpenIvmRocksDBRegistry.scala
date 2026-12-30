@@ -525,8 +525,24 @@ object OpenIvmRocksDBRegistry {
   private[common] def withTransient[A](spark: SparkSession, dbPath: String, columnFamilies: Seq[String])(
       body: OpenIvmRocksDB => A
   ): A = {
+    transientAccess[A](spark, dbPath, columnFamilies)((_, _, open) => open(body))
+  }
+
+  // Only for the standalone profile and SQL-log appends. Keep the original
+  // per-caller state barrier and configuration checks before joining writes.
+  private[common] def writeDiagnostics(spark: SparkSession, dbPath: String, columnFamilies: Seq[String])(
+      write: OpenIvmRocksDB => Unit
+  ): Unit =
+    transientAccess[Unit](spark, dbPath, columnFamilies) { (path, conf, open) =>
+      if (conf.multiProcess) open(write)
+      else DiagnosticWriters(spark.sparkContext.applicationId, path, columnFamilies, conf, open, write)
+    }
+
+  private def transientAccess[A](spark: SparkSession, dbPath: String, columnFamilies: Seq[String])(
+      access: (String, OpenIvmRocksDBConf, (OpenIvmRocksDB => A) => A) => A
+  ): A = {
     val conf = OpenIvmRocksDBConf.fromSpark(spark)
-    if (conf.multiProcess) body(getOrOpen(spark, dbPath, columnFamilies))
+    if (conf.multiProcess) access(dbPath, conf, body => body(getOrOpen(spark, dbPath, columnFamilies)))
     else {
       installShutdownHookIfNeeded(spark)
       OpenIvmStateSync.maybeRestore(spark)
@@ -535,7 +551,7 @@ object OpenIvmRocksDBRegistry {
         Set(OpenIvmRocksDB.DefaultColumnFamilyName) ++ columnFamilies.filterNot(
           _ == OpenIvmRocksDB.DefaultColumnFamilyName
         )
-      def underBarrier(): A = {
+      def useStore(body: OpenIvmRocksDB => A): A = {
         var result   = Option.empty[A]
         var attempts = 0
         while (result.isEmpty) {
@@ -554,6 +570,7 @@ object OpenIvmRocksDBRegistry {
         }
         result.get
       }
+      def underBarrier(): A = access(canonicalPath, conf, useStore)
       if (new File(canonicalPath, "CURRENT").isFile) OpenIvmStateBarrier.withDbOperation(canonicalPath)(underBarrier())
       else OpenIvmStateBarrier.withDbMutation(canonicalPath)(underBarrier())
     }
