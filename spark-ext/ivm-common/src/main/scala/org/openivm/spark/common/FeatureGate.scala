@@ -1270,7 +1270,7 @@ object FeatureGate {
     spark.conf
       .getOption(DistributedRowNumberEnabledKey)
       .orElse(spark.sparkContext.getConf.getOption(DistributedRowNumberEnabledKey))
-      .forall(!_.trim.equalsIgnoreCase("false"))
+      .exists(!_.trim.equalsIgnoreCase("false"))
 
   def replacementDiffEnabled(spark: SparkSession): Boolean =
     spark.conf
