@@ -68,6 +68,9 @@ private[commands] object ForwardedClock {
       columns: Map[String, String]
   ): Map[String, String] = {
     val seen = scala.collection.mutable.Set.empty[String]
+    // A lexicographic sort of bare columns keeps the same order when a uniform timestamp moves.
+    // The tuple itself changes, so reject any use except a bare window order key.
+    val sortTuples = scala.collection.mutable.Set.empty[ExprId]
     def walk(p: LogicalPlan): Map[ExprId, String] = sourceOf(p) match {
       case Some(source) =>
         columns.get(source) match {
@@ -82,9 +85,21 @@ private[commands] object ForwardedClock {
         val children = p.children.map(walk)
         val input    = children.flatten.toMap
         require(input.size == children.map(_.size).sum)
-        def stable(e: Expression): Boolean = !e.references.exists(a => input.contains(a.exprId))
+        def stable(e: Expression): Boolean = !e.references.exists(a => input.contains(a.exprId) || sortTuples(a.exprId))
+        if (sortTuples.nonEmpty && !p.isInstanceOf[Window])
+          p.expressions.foreach {
+            case _: Attribute if p.isInstanceOf[Project] =>
+            case e => require(!e.references.exists(a => sortTuples(a.exprId)), "Clock tuple read outside window order")
+          }
         p match {
-          case pr: Project => projected(pr.projectList, input)
+          case pr: Project =>
+            val fields = pr.projectList.filterNot {
+              case a @ Alias(s: CreateNamedStruct, _) if !stable(s) && s.valExprs.forall(_.isInstanceOf[Attribute]) =>
+                sortTuples += a.exprId
+                true
+              case _ => false
+            }
+            projected(fields, input)
           case a: Aggregate if a.groupingExpressions.forall(stable) && safeAggregate(a) =>
             projected(a.aggregateExpressions, input)
           case _: SubqueryAlias                      => input
@@ -103,6 +118,7 @@ private[commands] object ForwardedClock {
         }
     }
     val clocks = walk(plan)
+    require(!plan.output.exists(a => sortTuples(a.exprId)), "A clock tuple is returned")
     require(seen.toSet == columns.keySet)
     require(plan.output.map(_.name.toLowerCase(java.util.Locale.ROOT)).distinct.size == plan.output.size)
     plan.output.flatMap(a => clocks.get(a.exprId).map(a.name -> _)).toMap

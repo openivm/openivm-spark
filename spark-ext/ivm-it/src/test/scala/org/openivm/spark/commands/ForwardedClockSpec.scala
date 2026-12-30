@@ -44,7 +44,7 @@ class ForwardedClockSpec extends IvmParitySpecBase("forward-clock") with CdfMode
     )
     val query = """WITH scored AS (
       | SELECT *, datediff(current_date(),observed)>7 AS expired FROM clk_daily)
-      | SELECT *, row_number() OVER (PARTITION BY region ORDER BY expired ASC NULLS LAST,placed DESC,item) AS pos,
+      | SELECT *, row_number() OVER (PARTITION BY region ORDER BY expired ASC NULLS LAST,placed DESC,item,struct(*)) AS pos,
       | current_timestamp() AS published FROM scored""".stripMargin
     val id = "clk_ranked"
     sql(s"CREATE MATERIALIZED VIEW $id REFRESH POLICY INCREMENTAL STRICT AS $query")
@@ -167,6 +167,10 @@ class ForwardedClockSpec extends IvmParitySpecBase("forward-clock") with CdfMode
         "SELECT coalesce(ts, timestamp '2022-01-01 01:00:00') FROM clk_table",
         "SELECT count(*) FROM clk_table GROUP BY ts",
         "SELECT row_number() OVER(ORDER BY hour(ts)) FROM clk_table",
+        "SELECT row_number() OVER(ORDER BY struct(i,hour(ts))) FROM clk_table",
+        "SELECT row_number() OVER(PARTITION BY struct(ts) ORDER BY i) FROM clk_table",
+        "SELECT struct(i,ts) AS payload FROM clk_table",
+        "SELECT t FROM (SELECT struct(ts,i) AS t FROM clk_table) WHERE t.i > 1",
         "SELECT row_number() OVER(PARTITION BY ts ORDER BY i) FROM clk_table",
         "SELECT min(ts) FILTER(WHERE ts IS NOT NULL) FROM clk_table",
         "SELECT max(ts),sum(CAST(i AS DOUBLE)) FROM clk_table",
