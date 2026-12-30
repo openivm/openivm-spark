@@ -3070,6 +3070,18 @@ every input is bounded:
   columns still form groups. All-null timestamps produce NULL extrema. Outer joins, extra join predicates, distinct counts and
   expressions mixing both inputs are not admitted by this split. Losing a
   saved extremum can rebuild just its input's summary.
+  A clock-free window between the read and the aggregate can also keep state
+  (`shape: windowed`). Its input may be a positional `UNION ALL`. The partition
+  keys must be plain columns, and the partition and order keys together must
+  determine the input tuple: peers with the same ordering must be indistinguishable.
+  For example, an interval-history view can compute a preceding `MAX(end_day)`
+  by entity, emit start and end deltas with `STACK`, and sum them by day. The
+  state keeps both the aggregate and a versioned copy of the window input. A
+  change reads the copy's affected partitions, recomputes the window over their
+  before and after rows, and applies the signed difference to the aggregate.
+  Clock-only refreshes reuse the aggregate. An unprovable order stays on the
+  existing path; a missing generation, replaced input or unusable copy requires
+  rebuilding from the pinned input cut. Change-feed and skip policies do not change.
   The state of a
   `DISTINCT` read counts the input rows of each of its rows, so a row leaves
   only with the last input row behind it. An

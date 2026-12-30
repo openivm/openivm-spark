@@ -12,8 +12,9 @@ class ClockFreeCoreSpec extends IvmParitySpecBase("clock-free-core") with CdfMod
     val query = """WITH params AS (SELECT current_timestamp() AS as_of),
       |core AS (SELECT kind, sum(n) AS total FROM cfcs_left l JOIN cfcs_right r ON l.id=r.id GROUP BY kind)
       |SELECT kind, total, as_of FROM core CROSS JOIN params WHERE as_of >= TIMESTAMP '2020-01-01'""".stripMargin
-    val plan     = sql(query).queryExecution.analyzed
-    val split    = ClockFreeCore.split(spark, query, plan).getOrElse(fail(plan.treeString))
+    val plan  = sql(query).queryExecution.analyzed
+    val split = ClockFreeCore.split(spark, query, plan).getOrElse(fail(plan.treeString))
+    split.coreSql.toLowerCase(java.util.Locale.ROOT) should not include "current_timestamp"
     val stored   = sql(split.coreSql)
     val pinned   = StreamingDatasetAccess.fromInternalRows(spark, stored.queryExecution.toRdd, stored.schema)
     val rebound  = split.bind(pinned.queryExecution.analyzed).get

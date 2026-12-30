@@ -1,10 +1,12 @@
 package org.openivm.spark.commands
 
 import org.apache.spark.sql.{AnalysisException, SparkSession}
+import org.apache.spark.sql.catalyst.analysis.UnresolvedRelation
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.optimizer.InlineCTE
 import org.apache.spark.sql.catalyst.plans.{Cross, Inner}
 import org.apache.spark.sql.catalyst.plans.logical._
+import org.openivm.spark.common.SparkRefreshRewriter
 
 /** Splits only a row-wise clock layer. A candidate is not admission: the child still needs its own STRICT verdict,
   * pinned input policies and durable ownership. No SQL is synthesized from expression display strings.
@@ -59,38 +61,82 @@ private[commands] object ClockFreeCore {
     def permitted(e: Expression): Boolean = e.deterministic && !SubqueryExpression.hasSubquery(e) &&
       !e.exists(FullSourceSnapshot.changesWithoutCommit)
     if (!plan.resolved || !hasClock(plan) || plan.exists(_.expressions.exists(e => !permitted(e)))) return None
-    val core   = boundary(plan).filter(p => !clockRow(p) && p.output.nonEmpty).getOrElse(return None)
-    val parsed = spark.sessionState.sqlParser.parseQuery(querySql)
-    def span(p: LogicalPlan): Option[String] = for {
-      from <- p.origin.startIndex
-      end  <- p.origin.stopIndex if from >= 0 && end >= from && end < querySql.length
-    } yield querySql.substring(from, end + 1)
+    val core = boundary(plan)
+      .filter { p =>
+        val names = p.output.map(_.name.toLowerCase(java.util.Locale.ROOT))
+        names.nonEmpty && names.distinct == names && p.exists(WindowRefreshSources.identifier(_).isDefined)
+      }
+      .getOrElse(return None)
+    val parsed =
+      try spark.sessionState.sqlParser.parseQuery(querySql)
+      catch { case _: AnalysisException => return None }
     def start(p: LogicalPlan): Option[Int] = p.origin.startIndex.orElse {
       for {
-        line <- p.origin.line if line >= 1
+        line   <- p.origin.line if line >= 1
         column <- p.origin.startPosition if column >= 0
         lines = querySql.split("\n", -1) if line <= lines.length && column <= lines(line - 1).length
       } yield lines.take(line - 1).map(_.length + 1).sum + column
     }
-    def definition(p: LogicalPlan): LogicalPlan = p match {
-      case s: SubqueryAlias => definition(s.child)
-      case p: Project if p.projectList == p.child.output => definition(p.child)
-      case _ => p
+    def span(p: LogicalPlan): Option[String] = {
+      val offsets = for {
+        from <- p.origin.startIndex
+        end  <- p.origin.stopIndex if from >= 0 && end >= from && end < querySql.length
+      } yield querySql.substring(from, end + 1)
+      offsets.orElse(start(p).flatMap { i =>
+        val open = querySql.lastIndexWhere(c => !c.isWhitespace, i - 1)
+        if (open < 0 || querySql(open) != '(') None
+        else {
+          val close = SparkRefreshRewriter.findMatchingCloseParen(querySql, open)
+          if (close > i) Some(querySql.substring(i, close)) else None
+        }
+      })
     }
-    val prefix = parsed match {
-      case w: UnresolvedWith =>
-        start(w.child).filter(i => i > 0 && i < querySql.length).map(querySql.substring(0, _))
-      case _ => None
+    def definition(p: LogicalPlan): LogicalPlan = p match {
+      case s: SubqueryAlias                              => definition(s.child)
+      case p: Project if p.projectList == p.child.output => definition(p.child)
+      case _                                             => p
     }
     def unwrap(p: LogicalPlan): Seq[LogicalPlan] = p match {
       case a: SubqueryAlias => a +: unwrap(a.child)
       case _                => Seq(p)
     }
-    val spans = unwrap(core).flatMap(span)
+    val spans = unwrap(core).filter(_.origin.sqlText.contains(querySql)).flatMap(span)
     val ctes = parsed match {
       case w: UnresolvedWith =>
+        // Spark 3.5's Aggregate origin may point to GROUP BY, not the start of SELECT. Follow the parsed
+        // CTE names from the start of WITH and the matching delimiters; never search literals for SQL.
+        def skip(i: Int): Int = i + querySql.view.drop(i).takeWhile(_.isWhitespace).size
+        val first             = skip(0)
+        var cursor            = if (querySql.regionMatches(true, first, "WITH", 0, 4)) Some(skip(first + 4)) else None
+        def nextBody(name: String): Option[String] = {
+          val found = for {
+            i <- cursor
+            spelling <- Seq(DistinctPresence.quote(name), name).find(k =>
+              querySql.regionMatches(true, i, k, 0, k.length)
+            )
+            open <- SparkRefreshRewriter.cteBodyOpen(querySql, i + spelling.length)
+            close = SparkRefreshRewriter.findMatchingCloseParen(querySql, open) if close > open
+          } yield (querySql.substring(open + 1, close), skip(close + 1))
+          cursor = found.collect { case (_, i) if i < querySql.length && querySql(i) == ',' => skip(i + 1) }
+          found.map(_._1)
+        }
+        var prior = Vector.empty[(String, String, Set[String])]
         w.cteRelations.flatMap { r =>
-          span(r._2.child).toSeq ++ prefix.map(_ + "SELECT * FROM " + DistinctPresence.quote(r._1))
+          val body = r._2.child
+          val refs = body.collect {
+            case u: UnresolvedRelation if u.multipartIdentifier.size == 1 => u.multipartIdentifier.head
+          }
+          val needed = prior
+            .collect { case (name, _, deps) if refs.exists(spark.sessionState.conf.resolver(_, name)) => deps + name }
+            .flatten
+            .toSet
+          nextBody(r._1).orElse(span(body)).map { text =>
+            val dependencies = prior.collect {
+              case (name, sql, _) if needed(name) => DistinctPresence.quote(name) + " AS (" + sql + ")"
+            }
+            prior :+= ((r._1, text, needed))
+            if (dependencies.isEmpty) text else dependencies.mkString("WITH ", ", ", " ") + text
+          }
         }
       case _ => Nil
     }
@@ -101,7 +147,11 @@ private[commands] object ClockFreeCore {
           val candidate = InlineCTE(alwaysInline = true)(
             spark.sessionState.executePlan(spark.sessionState.sqlParser.parseQuery(sql)).analyzed
           )
-          if (!hasClock(candidate) && layout(candidate) == layout(core) && definition(candidate).sameResult(definition(core)))
+          if (
+            !hasClock(candidate) && layout(candidate) == layout(core) && definition(candidate).sameResult(
+              definition(core)
+            )
+          )
             Some(new Split(sql, core, plan))
           else None
         } catch { case _: AnalysisException => None }
