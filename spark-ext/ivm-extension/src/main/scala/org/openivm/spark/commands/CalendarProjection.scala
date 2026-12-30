@@ -69,9 +69,13 @@ private[commands] object CalendarProjection extends PredicateHelper {
     val slice =
       if (inlined.output.forall(a => CdfNetChangeGrouping.supports(a.dataType))) None
       else {
-        val dates = inlined.collect { case f: Filter if dated(f.condition) => f.condition.references }.flatten
-        val key =
-          inlined.output.find(a => CdfNetChangeGrouping.lossless(a.dataType) && dates.exists(_.semanticEquals(a)))
+        val filters = inlined.collect { case f: Filter if dated(f.condition) => f.condition }
+        val terms   = filters.flatMap(splitConjunctivePredicates).filter(dated)
+        def exposed(predicates: Seq[Expression]): Option[Attribute] =
+          inlined.output.find(a =>
+            CdfNetChangeGrouping.lossless(a.dataType) && predicates.exists(_.references.exists(_.semanticEquals(a)))
+          )
+        val key = exposed(terms).orElse(exposed(filters))
         if (key.isEmpty) return None
         key.map(_.name)
       }
