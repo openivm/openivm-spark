@@ -1165,7 +1165,7 @@ private[commands] object ClockWindow extends PredicateHelper {
       val projection = slidingProjection.getOrElse(return false)
       if (DeltaTableVersion.requireLatest(spark, input.meta.location) != input.meta.lastVersion) return false
       val replay = input.batches match {
-        case Seq() => input
+        case Seq() if input.pinned.sources.forall(_.tracked) => input
         case Seq(batch)
             if input.meta.sourceTables.size == 1 && batch.hasBaseline &&
               input.pinned.sources.exists(s => s.name == batch.baseTable && s.version == batch.endVersionInclusive) =>

@@ -104,6 +104,7 @@ class SlidingProjectionCdfSpec extends IvmParitySpecBase("sliding-projection") w
     slide("00:30:00", 4)
     sql(s"INSERT INTO $source SELECT * FROM $source WHERE id=2")
     slide("01:01:00", 2)
+    slide("00:30:00", 1)
   }
 
   for (monthly <- Seq(true, false)) {

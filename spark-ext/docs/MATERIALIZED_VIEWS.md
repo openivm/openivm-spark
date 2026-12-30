@@ -3255,6 +3255,10 @@ accepted change images visible at the old clock plus rows entering or leaving th
 on the new pinned input. Its `signed_rows` is the number of rows before cancellation, not
 the number of source records scanned. A retained log input still ignores skipped commits.
 Without proven stored rows or readable change images, refresh uses the existing comparison.
+When only the clock moves, a row-local projection over one tracked input or a `UNION ALL`
+of tracked inputs can use the same step without change images. It reads the entering and
+leaving bands from the accepted input at the pinned cut. Delta can skip interior files
+when partition values or file statistics separate them from both bands.
 For date projections with nested payloads, slice repair prefers an exposed key from a moving
 predicate (such as month) over a static filter key (such as region).
 
