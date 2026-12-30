@@ -22,8 +22,8 @@ object HiddenMvPairRecoveryDriver {
   val parentSql = s"WITH core AS ($coreSql) SELECT id, total, current_timestamp() AS tick FROM core " +
     "WHERE total > dayofmonth(current_date())"
 
-  def session(root: java.nio.file.Path): SparkSession = {
-    val spark = SparkSession
+  def session(root: java.nio.file.Path, managedParent: Boolean): SparkSession = {
+    val builder = SparkSession
       .builder()
       .master("local[1]")
       .appName("hidden-pair-recovery")
@@ -38,7 +38,8 @@ object HiddenMvPairRecoveryDriver {
       .config("spark.openivm.changeFeed.mode", "cdf")
       .config("spark.sql.warehouse.dir", root.resolve("warehouse").toString)
       .config(FeatureGate.StatePathKey, root.resolve("state").toString)
-      .getOrCreate()
+    if (managedParent) builder.config("spark.openivm.managedTablesRoot", root.resolve("Tables").toString)
+    val spark = builder.getOrCreate()
     MvCatalog.ensureTables(spark)
     CdfWatermarkCatalog.ensureTables(spark)
     StagingCatalog.ensureTables(spark)
@@ -47,11 +48,11 @@ object HiddenMvPairRecoveryDriver {
 
   def main(args: Array[String]): Unit = run(args, publicParent = false)
 
-  def run(args: Array[String], publicParent: Boolean): Unit = {
+  def run(args: Array[String], publicParent: Boolean, managedParent: Boolean = false): Unit = {
     val root  = Paths.get(args(0))
     val phase = args(1)
     val stop  = args(2)
-    val spark = session(root)
+    val spark = session(root, managedParent)
     try {
       val sourcePath = root.resolve("source").toUri.toString
       if (phase == "crash") {
@@ -66,8 +67,23 @@ object HiddenMvPairRecoveryDriver {
       val parentPath =
         if (publicParent) MvCommandHelper.mvLocation(spark, parent)
         else root.resolve("parent").toUri.toString
-      val childPath                 = root.resolve("child").toUri.toString
-      val pair                      = ReservedCreate.reserveDiscoverablePair(spark, parentSql, parentPath, childPath)
+      val childPath   = root.resolve("child").toUri.toString
+      val managedRoot = ReservedCreate.managedStagingRoot(spark, parent.database, parentPath)
+      require(managedRoot.isDefined == managedParent, "Managed parent did not resolve the managed staging root")
+      val pair = ReservedCreate.reserveDiscoverablePair(spark, parentSql, parentPath, childPath, managedRoot)
+      def requireUndiscovered(): Unit = {
+        val path = new Path(parentPath)
+        require(
+          !path.getFileSystem(spark.sessionState.newHadoopConf()).exists(path),
+          "Parent appeared under Tables before promotion"
+        )
+        require(!spark.catalog.tableExists("default.hpr_parent"), "Parent was catalog-visible before promotion")
+        require(
+          ReservedCreate.loadManagedDiscovery(spark, parentPath, managedRoot.get).contains(pair),
+          "No recoverable managed CREATE intent before promotion"
+        )
+      }
+      if (managedParent && phase == "crash") requireUndiscovered()
       def halt(point: String): Unit = if (phase == "crash" && stop == point) Runtime.getRuntime.halt(73)
       halt("reserved")
       val operation = RewriteLineage.sha256Utf8(pair.binding)
@@ -152,17 +168,31 @@ object HiddenMvPairRecoveryDriver {
         if (publicParent) {
           val split = ClockFreeCore.split(spark, parentSql, plan).get
           HiddenMvParent.publishCreate(spark, parent, parentSql, split, token) {
-            CommandConcurrencyInjection.withAfterCreateDataWrite(halt("parent-written")) {
-              CreateMaterializedViewCommand(
-                parent,
-                spark.sessionState.sqlParser.parseQuery(parentSql),
-                Map.empty,
-                ifNotExists = true,
-                Some("delta"),
-                parentSql,
-                refreshPolicy = RefreshPolicy.IncrementalStrict,
-                inputDefaults = false
-              ).run(spark)
+            CommandConcurrencyInjection.withBeforeCreateDataWrite {
+              if (managedParent) {
+                requireUndiscovered()
+                halt("before-parent-staging")
+              }
+            } {
+              CommandConcurrencyInjection.withBeforeManagedPromotion {
+                if (managedParent) {
+                  requireUndiscovered()
+                  halt("parent-staged")
+                }
+              } {
+                CommandConcurrencyInjection.withAfterCreateDataWrite(halt("parent-written")) {
+                  CreateMaterializedViewCommand(
+                    parent,
+                    spark.sessionState.sqlParser.parseQuery(parentSql),
+                    Map.empty,
+                    ifNotExists = true,
+                    Some("delta"),
+                    parentSql,
+                    refreshPolicy = RefreshPolicy.IncrementalStrict,
+                    inputDefaults = false
+                  ).run(spark)
+                }
+              }
             }
           }
           halt("parent-published")
@@ -201,6 +231,18 @@ object HiddenMvPairRecoveryDriver {
 
 object HiddenMvPublicRecoveryDriver {
   def main(args: Array[String]): Unit = HiddenMvPairRecoveryDriver.run(args, publicParent = true)
+}
+
+object HiddenMvManagedRecoveryDriver {
+  def main(args: Array[String]): Unit = HiddenMvPairRecoveryDriver.run(args, publicParent = true, managedParent = true)
+}
+
+class HiddenMvManagedPairRecoverySpec extends AnyFunSpec {
+  Seq("before-parent-staging", "parent-staged", "parent-written", "parent-published").foreach { point =>
+    it(s"promotes the same reserved managed pair across fresh drivers after $point") {
+      PairRecoveryJvm.run("org.openivm.spark.commands.HiddenMvManagedRecoveryDriver", point)
+    }
+  }
 }
 
 class HiddenMvPairRecoverySpec extends AnyFunSpec {
