@@ -11,17 +11,20 @@ import scala.concurrent.duration._
 import scala.concurrent.{Await, ExecutionContext, Future}
 import scala.jdk.CollectionConverters._
 
-class StateSyncPublicationCutSpec extends IvmParitySpecBase("state-sync-publication-cut") with CdfMode {
+abstract class StateSyncPublicationCutScenarios(incremental: Boolean)
+    extends IvmParitySpecBase(s"state-sync-publication-cut-$incremental")
+    with CdfMode {
   private val tag      = UUID.randomUUID().toString.take(8)
   private val state    = new File(s"target/publication-cut-state-$tag").getAbsoluteFile
   private val remote   = new File(s"target/publication-cut-remote-$tag").getAbsoluteFile
   private val receipts = new CopyOnWriteArrayList[OpenIvmStateSync.StateSyncRequestReceipt]()
 
   override protected def extraSparkConf: Map[String, String] = Map(
-    FeatureGate.StateSyncUriKey          -> remote.toURI.toString,
-    FeatureGate.StateSyncAsyncEnabledKey -> "false",
-    FeatureGate.StatePathKey             -> state.getPath,
-    FeatureGate.ProfileRefreshKey        -> "true"
+    FeatureGate.StateSyncUriKey                -> remote.toURI.toString,
+    FeatureGate.StateSyncAsyncEnabledKey       -> "false",
+    FeatureGate.StateSyncIncrementalEnabledKey -> incremental.toString,
+    FeatureGate.StatePathKey                   -> state.getPath,
+    FeatureGate.ProfileRefreshKey              -> "true"
   )
 
   override def afterAll(): Unit =
@@ -33,9 +36,8 @@ class StateSyncPublicationCutSpec extends IvmParitySpecBase("state-sync-publicat
       deleteDir(remote)
     }
 
-  private def exercise(incremental: Boolean, step: Int, crash: Boolean): Unit = {
-    spark.conf.set(FeatureGate.StateSyncIncrementalEnabledKey, incremental.toString)
-    val prefix = s"sspc_${if (incremental) "v3" else "v2"}_${step}_${if (crash) "crash" else "commit"}"
+  private def exercise(step: Int, crash: Boolean, metadataChange: Boolean = false): Unit = {
+    val prefix = s"sspc_${if (incremental) "v3" else "v2"}_${step}_${if (crash) "crash" else "commit"}_$metadataChange"
     val names = Seq("a", "b", "fast").map { suffix =>
       val name = s"${prefix}_$suffix"
       sql(s"CREATE TABLE ${name}_src (id INT, v INT) USING DELTA")
@@ -57,6 +59,10 @@ class StateSyncPublicationCutSpec extends IvmParitySpecBase("state-sync-publicat
     val slow = Future {
       OpenIvmStateBarrier.withMeasuredMutation(spark)((_, _, _, _, _, _) => ()) {
         names.take(step).foreach(name => CdfWatermarkCatalog.put(spark, name, "cut_probe", 91L))
+        if (metadataChange) {
+          val meta = MvCatalog.lookup(spark, TableIdentifier(s"${prefix}_a")).get
+          MvCatalog.updateProperties(spark, meta.name, meta.properties.updated("cut_probe", "changed"))
+        }
         parked.countDown()
         require(release.await(60, TimeUnit.SECONDS), "cut writer was not released")
         if (crash) throw failure
@@ -67,9 +73,21 @@ class StateSyncPublicationCutSpec extends IvmParitySpecBase("state-sync-publicat
       parked.await(30, TimeUnit.SECONDS) shouldBe true
       val fast = Future { refreshMv(s"${prefix}_fast") }
       try {
-        Await.result(fast, 30.seconds)
-        slow.isCompleted shouldBe false
-        receipts.asScala.exists(r => r.acknowledged && r.coverageProven) shouldBe true
+        if (metadataChange) {
+          val deadline = System.nanoTime() + 30.seconds.toNanos
+          val root     = org.openivm.spark.common.OpenIvmStatePaths.openIvmRoot(spark)
+          while (
+            !OpenIvmStateBarrier.captureQueuedForTesting(root) && !fast.isCompleted &&
+            System.nanoTime() < deadline
+          ) Thread.sleep(10L)
+          OpenIvmStateBarrier.captureQueuedForTesting(root) shouldBe true
+          fast.isCompleted shouldBe false
+          receipts.asScala.exists(_.acknowledged) shouldBe false
+        } else {
+          Await.result(fast, 30.seconds)
+          slow.isCompleted shouldBe false
+          receipts.asScala.exists(r => r.acknowledged && r.coverageProven) shouldBe true
+        }
       } finally {
         release.countDown()
         if (crash) intercept[IllegalStateException](Await.result(slow, 60.seconds)) shouldBe failure
@@ -92,15 +110,19 @@ class StateSyncPublicationCutSpec extends IvmParitySpecBase("state-sync-publicat
     }
   }
 
-  Seq(false, true).foreach { incremental =>
-    val format = if (incremental) "V3" else "V2"
-    (0 to 2).foreach { step =>
-      it(s"$format restores one coherent cut after a writer crashes at multi-shard step $step") {
-        exercise(incremental, step, crash = true)
-      }
-    }
-    it(s"$format publishes unrelated work before a multi-shard writer and later covers all its shards") {
-      exercise(incremental, 2, crash = false)
+  private val format = if (incremental) "V3" else "V2"
+  (0 to 2).foreach { step =>
+    it(s"$format restores one coherent cut after a writer crashes at multi-shard step $step") {
+      exercise(step, crash = true)
     }
   }
+  it(s"$format publishes unrelated work before a multi-shard writer and later covers all its shards") {
+    exercise(2, crash = false)
+  }
+  it(s"$format waits when a catalog projection read by the fast command differs from the committed cut") {
+    exercise(2, crash = false, metadataChange = true)
+  }
 }
+
+class StateSyncPublicationCutV2Spec extends StateSyncPublicationCutScenarios(false)
+class StateSyncPublicationCutV3Spec extends StateSyncPublicationCutScenarios(true)

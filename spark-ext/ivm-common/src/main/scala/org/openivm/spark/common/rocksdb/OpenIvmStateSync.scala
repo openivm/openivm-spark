@@ -628,6 +628,15 @@ object OpenIvmStateSync {
       stopped = true
       owner = None
       wakeRetry()
+      if (passLock.tryLock())
+        try discardCommittedCut()
+        finally passLock.unlock()
+    }
+
+    def discardCommittedCut(): Unit = {
+      val previous = committedCut
+      committedCut = None
+      previous.flatMap(_.directory).foreach(deleteStagedTree)
     }
 
     def retryGeneration: Long = retryMonitor.synchronized(retryWakeups)
@@ -1255,7 +1264,11 @@ object OpenIvmStateSync {
   private final case class StoreState(logical: Option[String], closed: Option[String])
 
   /** A store of a confirmed generation: the RocksDB identity of the instance captured, and its state since. */
-  private final case class StoreRecord(identity: Option[String], state: Option[StoreState])
+  private final case class StoreRecord(
+      identity: Option[String],
+      state: Option[StoreState],
+      metadata: Option[Option[MvMetadata]] = None
+  )
 
   private final case class CommittedCut(
       generation: String,
@@ -2918,7 +2931,8 @@ object OpenIvmStateSync {
         priorCut.exists { cut =>
           val available = cut.directory.exists(_.isDirectory) ||
             (incremental && confirmed.exists(_.generation == cut.generation))
-          available && OpenIvmStateBarrier.excludedStores(spark, cut.mutationGeneration).exists { paths =>
+          val metadata = cut.stores.iterator.flatMap { case (store, record) => record.metadata.map(store -> _) }.toMap
+          available && OpenIvmStateBarrier.excludedStores(spark, cut.mutationGeneration, metadata).exists { paths =>
             excluded = paths
             true
           }
@@ -2926,7 +2940,12 @@ object OpenIvmStateSync {
     try {
       val captureHook = beforeCaptureHookForTesting
       if (captureHook != null) captureHook()
-      val barrierStarted  = trace.beginPhase("spark.backup.barrier_wait", "wait")
+      val barrierStarted = trace.beginPhase("spark.backup.barrier_wait", "wait")
+      val activeStores   = OpenIvmStateBarrier.activeStores(spark)
+      if (activeStores.nonEmpty)
+        log.info(
+          s"openivm state-sync: cut=$generation active_mutation_stores=${activeStores.toSeq.sorted.mkString(",")}"
+        )
       var barrierAcquired = false
       try {
         OpenIvmStateBarrier.withCapture(spark, publication = true, canExclude = () => canExclude()) {
@@ -3008,6 +3027,18 @@ object OpenIvmStateSync {
             stores ++= dirty.iterator.zip(captures.iterator).map { case (db, outcome) =>
               statePath(db) -> StoreRecord(storeIdentity(db), if (tracked) Some(capturedState(db, outcome)) else None)
             }
+            if (OpenIvmStateBarrier.publicationCutsEnabled(spark))
+              included.filter(db => statePath(db).startsWith("mvs/")).foreach { db =>
+                val path = statePath(db)
+                stores += path -> stores(path).copy(
+                  metadata = OpenIvmRocksDBRegistry.read(
+                    spark,
+                    db.toString,
+                    RocksDbMvCatalogBackend.MetadataFamilies,
+                    Some("mv-metadata")
+                  )(RocksDbMvCatalogBackend.readMetadataFrom)
+                )
+              }
             // The local root may have moved to another destination since adopting V3.
             // Inspect the actual cut so an older reader can never receive V3-only seals inside a V2 ZIP.
             if (captures.exists(_.requiresV3)) {
@@ -3167,18 +3198,19 @@ object OpenIvmStateSync {
       }
       val onCommitted = () => {
         published = true
+        packed.mutationGeneration.foreach(OpenIvmStateBarrier.committedCut(spark, _))
         if (OpenIvmStateBarrier.publicationCutsEnabled(spark))
           for {
-            state   <- backup
+            state   <- backup.filterNot(_.stopped)
             covered <- packed.mutationGeneration
           } {
             val previous  = state.committedCut
             val directory = if (packed.contents.isEmpty) Some(capture) else None
             state.committedCut = Some(CommittedCut(generation, covered, stores, directory))
             retainedCapture = directory.nonEmpty
-            OpenIvmStateBarrier.committedCut(spark, covered)
             previous.flatMap(_.directory).foreach(deleteStagedTree)
           }
+        else backup.foreach(_.discardCommittedCut())
         // V3 collection can still invalidate this generation before publishOnce returns.
         if (packed.contents.isEmpty) OpenIvmStateBarrier.publishedEvidence(spark, packed.evidenceGeneration)
         lastPublicationNanos.put(canonicalLocalRoot(spark), System.nanoTime() - publicationStarted)
@@ -3211,7 +3243,10 @@ object OpenIvmStateSync {
       if (reuse && !published)
         log.warn(s"openivm state-sync: checkpoint generation=$generation outcome=failed_publication")
       try Files.deleteIfExists(archive.toPath)
-      finally if (!retainedCapture) deleteStagedTree(capture)
+      finally {
+        backup.filter(_.stopped).foreach(_.discardCommittedCut())
+        if (!retainedCapture || backup.exists(_.stopped)) deleteStagedTree(capture)
+      }
     }
   }
 
