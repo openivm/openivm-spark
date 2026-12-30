@@ -14,12 +14,13 @@ class WrappedStoredRowsCdfSpec extends IvmParitySpecBase("wrapped-stored-rows") 
     sql("INSERT INTO wsr_hidden_f VALUES ('a','x',1D),('a','x',2D),('a','x',3D)")
     sql("INSERT INTO wsr_hidden_d VALUES ('x','same'),('y','same')")
     val view = "wsr_hidden_mv"
-    val query = """WITH g AS (
-                  | SELECT id,route,SUM(v) total,AVG(v) mean,COUNT(*) n FROM wsr_hidden_f GROUP BY id,route
-                  |) SELECT g.id, COALESCE(d.label,'missing') label,g.total,g.mean,g.n
+    val query = """WITH readings AS (SELECT *, 'batch' kind, 1 revision FROM wsr_hidden_f),
+                  |g AS (SELECT id,route,kind,revision,SUM(v) total,AVG(v) mean,COUNT(*) n
+                  | FROM readings GROUP BY id,route,kind,revision)
+                  |SELECT g.id,g.kind,g.revision,COALESCE(d.label,'missing') label,g.total,g.mean,g.n
                   |FROM g LEFT JOIN wsr_hidden_d d ON g.route=d.route""".stripMargin
     sql(s"CREATE MATERIALIZED VIEW $view REFRESH POLICY INCREMENTAL STRICT AS $query")
-    def meta = MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(view)).get
+    def meta            = MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(view)).get
     def advance(): Unit = sql("INSERT INTO wsr_hidden_f VALUES ('b','x',5D)").collect()
     def change(set: String): Unit = {
       CommandLocalState.withDmlBypass {
@@ -52,6 +53,25 @@ class WrappedStoredRowsCdfSpec extends IvmParitySpecBase("wrapped-stored-rows") 
     change("total=6.000000000000001D")
     advance()
     refused()
+  }
+
+  it("keeps exact evidence for collisions of a derived key above two lookups") {
+    sql("CREATE TABLE wsr_expr_f (k STRING, v DOUBLE) USING DELTA")
+    sql("CREATE TABLE wsr_expr_d (k STRING, note STRING) USING DELTA")
+    sql("INSERT INTO wsr_expr_f VALUES ('A',1D),('A',2D),('A',3D)")
+    val q = """WITH g AS (SELECT k AS renamed,SUM(v) total FROM wsr_expr_f GROUP BY k)
+              |SELECT lower(g.renamed) AS folded, g.total, a.note AS first_note,b.note AS second_note
+              |FROM g LEFT JOIN wsr_expr_d a ON a.k=g.renamed LEFT JOIN wsr_expr_d b ON b.k=g.renamed""".stripMargin
+    def compare(): Boolean = {
+      val expected = spark.sql(q)
+      val proof    = FloatingSums.derivation(expected.queryExecution.analyzed).get
+      val held =
+        expected.selectExpr("folded", "IF(total=6D,6.000000000000001D,total) total", "first_note", "second_note")
+      FloatingSums.differs(held, org.apache.spark.sql.openivm.StreamingDatasetAccess.ofRows(spark, proof.plan), proof)
+    }
+    compare() shouldBe false
+    sql("INSERT INTO wsr_expr_f VALUES ('a',5D)")
+    compare() shouldBe true
   }
 
   for (shape <- Seq("cte", "window", "lookup", "subscription")) {

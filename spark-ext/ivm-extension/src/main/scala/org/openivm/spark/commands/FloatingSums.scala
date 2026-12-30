@@ -21,7 +21,7 @@ import org.apache.spark.sql.catalyst.plans.logical.{
   SubqueryAlias,
   Window
 }
-import org.apache.spark.sql.functions.{udf, when}
+import org.apache.spark.sql.functions.{col, count, lit, udf, when}
 import org.apache.spark.sql.types.{DoubleType, StructField}
 import org.openivm.spark.common.FloatingPointBits
 
@@ -42,7 +42,12 @@ private[commands] object FloatingSums {
   final case class Bounded(column: Attribute, average: Boolean, count: String, magnitude: String)
 
   /** A derivation of an aggregate with one row per group that also outputs what bounds each such value. */
-  final case class Derivation(plan: LogicalPlan, keys: Seq[Attribute], bounded: Seq[Bounded])
+  final case class Derivation(
+      plan: LogicalPlan,
+      keys: Seq[Attribute],
+      bounded: Seq[Bounded],
+      partialKey: Boolean = false
+  )
 
   /** The argument of a `SUM` or of an `AVG`, and which of the two it is. */
   private object Added {
@@ -80,12 +85,26 @@ private[commands] object FloatingSums {
             }
           case other => other.output.map(a => a.exprId -> a)
         }
-        val output = passthrough.toMap
-        if (!d.keys.forall(a => output.contains(a.exprId)) || !d.bounded.forall(b => output.contains(b.column.exprId)))
-          None
+        val output   = passthrough.toMap
+        val retained = d.keys.flatMap(a => output.get(a.exprId))
+        val partial  = d.partialKey || retained.size != d.keys.size
+        val keys =
+          if (!partial || retained.nonEmpty) retained
+          else
+            node match {
+              case p: Project =>
+                p.projectList.collect {
+                  case a @ Alias(e, _)
+                      if e.deterministic && e.references.nonEmpty &&
+                        e.references.forall(r => d.keys.exists(_.exprId == r.exprId)) =>
+                    a.toAttribute
+                }
+              case _ => Nil
+            }
+        if (keys.isEmpty || !d.bounded.forall(b => output.contains(b.column.exprId))) None
         else {
           def renamed(a: Attribute) = output(a.exprId)
-          Some(Derivation(next, d.keys.map(renamed), d.bounded.map(b => b.copy(column = renamed(b.column)))))
+          Some(Derivation(next, keys, d.bounded.map(b => b.copy(column = renamed(b.column))), partial))
         }
       }
     def visit(plan: LogicalPlan): Option[Derivation] = plan match {
@@ -200,7 +219,7 @@ private[commands] object FloatingSums {
     val keys                 = derivation.keys
     def key(rows: DataFrame, a: Attribute) =
       FloatingPointBits.comparable(rows.col(quoted(a.name)), a.dataType)
-    val evidence = derived
+    val candidates = derived
       .select(
         keys.zipWithIndex.map { case (a, i) => key(derived, a).as(s"k$i") } ++
           sums.zipWithIndex.flatMap { case (b, i) =>
@@ -211,8 +230,17 @@ private[commands] object FloatingSums {
             )
           }: _*
       )
-      .distinct()
-      .alias("e")
+    // A projected subset or expression of the original grouping key need not be unique. Use a rounding
+    // witness only for a singleton in this pinned replay; all ambiguous keys retain exact bag comparison.
+    val evidence = (if (!derivation.partialKey) candidates.distinct()
+                    else {
+                      val partition =
+                        org.apache.spark.sql.expressions.Window.partitionBy(keys.indices.map(i => col(s"k$i")): _*)
+                      candidates
+                        .withColumn("copies", count(lit(1)).over(partition))
+                        .where(col("copies") === 1)
+                        .drop("copies")
+                    }).alias("e")
     val held = stored.alias("s")
     val pairs = held.join(
       evidence,
