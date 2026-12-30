@@ -6,7 +6,7 @@ import java.time.Instant
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.delta.DeltaLog
 import org.openivm.spark.commands.{EvaluationClock, RetainedFloor}
-import org.openivm.spark.common.{DeltaSourcePolicy, FeatureGate, MvCatalog}
+import org.openivm.spark.common.{DeltaSourceChanges, DeltaSourcePolicy, FeatureGate, MvCatalog}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 /** Views over inputs of a database in spark.openivm.deltaInputs.skipChangeCommits.databases, the product's setup, when
@@ -60,6 +60,37 @@ class SkipSubscriptionLostPublicationSpec extends IvmParitySpecBase("skip-subscr
     val table = s"$Land.$name"
     sql(s"CREATE TABLE $table (k INT, v INT, d DATE) USING DELTA")
     table
+  }
+
+  it("rejects a destructive reset before STRICT restores a target whose retained copy lost publication") {
+    val src   = source("sslp_guard_src")
+    val mv    = "sslp_guard_mv"
+    val query = s"SELECT k, v FROM $src"
+    spark.conf.set(FeatureGate.RetainedCopyEnabledKey, "true")
+    sql(s"INSERT INTO $src VALUES (1, 10, DATE'2027-01-01')")
+    run(mv, query)
+    def cut       = MvCatalog.lookup(spark, TableIdentifier(mv)).get.properties(DeltaSourcePolicy.Property)
+    val published = cut
+    val original  = mvDataVersion(mv)
+    sql(s"INSERT INTO $src VALUES (2, 20, DATE'2027-01-02')")
+    losePublication(mv)
+    OpenIvmStateSync.resetForTesting()
+    coldStart()
+    spark.conf.set(FeatureGate.SkipOnResetKey, "fail")
+    try {
+      val written = mvDataVersion(mv)
+      written should be > original
+      cut shouldBe published
+      sql(s"INSERT OVERWRITE TABLE $src VALUES (3, 30, DATE'2027-01-03')")
+      val refused = intercept[DeltaSourceChanges.DestructiveReset](refreshMv(mv))
+      (mvDataVersion(mv), cut) shouldBe ((written, published))
+      spark.conf.set(FeatureGate.SkipAcceptResetKey, refused.acceptance)
+      refreshMv(mv)
+      assertMvCorrect(mv, query)
+    } finally {
+      spark.conf.unset(FeatureGate.SkipOnResetKey)
+      spark.conf.unset(FeatureGate.SkipAcceptResetKey)
+    }
   }
 
   it("refreshes a skip-listed projection whose refresh lost its publication, in the next application") {

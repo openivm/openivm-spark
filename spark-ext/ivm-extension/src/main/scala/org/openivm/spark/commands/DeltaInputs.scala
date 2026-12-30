@@ -1934,7 +1934,8 @@ private[commands] object DeltaInputs extends Logging {
       state.get("sources").elements().asScala.foreach { entry =>
         approvals.get(entry.get("name").asText()).foreach { receipt =>
           require(
-            entry.get("version").asLong() == receipt.get("to_version").asLong() && entry.get("table_id") == receipt.get("to_table_id"),
+            entry.get("version").asLong() == receipt.get("to_version").asLong() && entry.get("table_id") == receipt
+              .get("to_table_id"),
             "Reset approval does not match the published cut"
           )
           entry.asInstanceOf[ObjectNode].set[JsonNode]("accepted_reset", receipt)

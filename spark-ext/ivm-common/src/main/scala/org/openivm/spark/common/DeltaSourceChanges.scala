@@ -84,8 +84,9 @@ object DeltaSourceChanges {
         s"MATERIALIZED_VIEW_DESTRUCTIVE_RESET: $operation at version $resetVersion on skipping input $input of " +
           s"materialized view $view ($fromTableId@$fromVersion -> $toTableId@$toVersion) would delete " +
           s"$deletedRows accepted rows. " +
-          (if (ambiguousVersions.isEmpty) "" else
-            s"Ambiguous partitioned Delta overwrite at ${ambiguousVersions.mkString(",")}; accept only for a full reload. ") +
+          (if (ambiguousVersions.isEmpty) ""
+           else
+             s"Ambiguous partitioned Delta overwrite at ${ambiguousVersions.mkString(",")}; accept only for a full reload. ") +
           s"No target rows or cursors were advanced. To accept this cut, SET " +
           s"${FeatureGate.SkipAcceptResetKey}=$acceptance and retry REFRESH, then RESET ${FeatureGate.SkipAcceptResetKey}."
       )
@@ -1248,8 +1249,8 @@ object DeltaSourceChanges {
         info.engineInfo.exists(_.matches("""Apache-Spark/\d+\.\d+\.\d+ Delta-Lake/4\.2\.0"""))
       val output = added.iterator.map(_.partitionValues).toSet
       val proved = params.get("isdynamicpartitionoverwrite").contains("false") ||
-          params.get("partitionoverwritemode").contains("static") || tagsDynamic ||
-          removed.exists(f => !output.contains(f.partitionValues))
+        params.get("partitionoverwritemode").contains("static") || tagsDynamic ||
+        removed.exists(f => !output.contains(f.partitionValues))
       // Only the reset preflight may inspect this candidate. It withholds the plan until the operator has
       // confirmed the writer's intent for these exact versions, even if a reset would remove no rows.
       if (!proved) reviewAmbiguous

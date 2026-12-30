@@ -422,10 +422,11 @@ class DeltaInputResetCdfSpec extends IvmParitySpecBase("delta-input-reset") with
     source(src, "(1, 10), (2, 20)", "PARTITIONED BY (k)")
     create(mv, s"SELECT k, v FROM $src $skip")
     val sourceLog = log(src)
-    val old = sourceLog.update().allFiles.collect().toSeq.map(_.remove.json)
-    val replacement = sourceLog.startTransaction(None, None).writeFiles(
-      spark.sql("SELECT * FROM VALUES (1, 11), (2, 22) AS t(k,v)"))
-    val write = """{"commitInfo":{"operation":"WRITE","operationParameters":{"mode":"Overwrite","partitionBy":"[\"k\"]"}}}"""
+    val old       = sourceLog.update().allFiles.collect().toSeq.map(_.remove.json)
+    val replacement =
+      sourceLog.startTransaction(None, None).writeFiles(spark.sql("SELECT * FROM VALUES (1, 11), (2, 22) AS t(k,v)"))
+    val write =
+      """{"commitInfo":{"operation":"WRITE","operationParameters":{"mode":"Overwrite","partitionBy":"[\"k\"]"}}}"""
     val reset = commit(src, (write +: old) ++ replacement.map(_.json))
     spark.sql(s"INSERT INTO $src VALUES (3, 33)")
     val before = cursors(mv) -> mvDataVersion(mv)
@@ -454,7 +455,7 @@ class DeltaInputResetCdfSpec extends IvmParitySpecBase("delta-input-reset") with
       spark.sql(s"DELETE FROM $src WHERE k <= 10")
       refresh(mv) shouldBe ("noop_fast_exit" -> "skip_change_commits")
       val before = cursors(mv) -> mvDataVersion(mv)
-      val old = tableId(src)
+      val old    = tableId(src)
       spark.sql(s"DROP TABLE $src")
       source(src, "(2, 20)")
       spark.sql(s"INSERT INTO $src VALUES (3, 30)")
