@@ -89,11 +89,14 @@ class AppendStateSpec extends IvmParitySpecBase("append-state") with CdfMode {
         val body = if (ranked)
           s"SELECT p,k,v FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY p,k ORDER BY v DESC,struct(*)) AS rn FROM $src $options) WHERE rn=1"
         else s"SELECT p,k,COUNT(*) AS n,MAX(v) AS v FROM $src $options GROUP BY p,k"
-        sql(s"CREATE MATERIALIZED VIEW $view PARTITIONED BY (p) REFRESH POLICY INCREMENTAL STRICT AS $body").collect()
+        sql(
+          s"CREATE MATERIALIZED VIEW $view TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}'='$hash') " +
+            s"PARTITIONED BY (p) REFRESH POLICY INCREMENTAL STRICT AS $body"
+        ).collect()
         sql(s"DELETE FROM $src WHERE k=3")
         val added = "SELECT * FROM VALUES (0,3L,10000L),(0,9001L,12L),(NULL,2L,22L) AS a(p,k,v)"
         sql(s"INSERT INTO $src $added")
-        val measured = rowsRead { appendState(refreshMvEvidence(view)) shouldBe kind }
+        val measured = rowsRead { appendState(refresh(view)) shouldBe kind }
         val ledger = s"($history UNION ALL $added) accepted"
         assertMvCorrect(view, body.replace(s"$src $options", ledger))
         measured
@@ -102,11 +105,6 @@ class AppendStateSpec extends IvmParitySpecBase("append-state") with CdfMode {
         reads.max should be < 1000L
       }
     }
-  }
-
-  private def refreshMvEvidence(view: String): JsonNode = {
-    val receipt = sql(s"REFRESH MATERIALIZED VIEW $view").head()
-    json.readTree(RefreshEvidence.evidence(spark, view, receipt.getString(4)))
   }
 
   // The latest delivery of each observation, by content hash, over two feeds.
