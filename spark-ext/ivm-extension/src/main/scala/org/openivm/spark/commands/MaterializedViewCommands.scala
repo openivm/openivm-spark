@@ -12594,6 +12594,7 @@ case class RefreshMaterializedViewCommand(
           grid: Boolean = false,
           stagedSingleWriter: Boolean = false,
           presized: Boolean = false,
+          coveredTarget: Option[MvMetadata] = None,
           calendarTarget: Option[(MvMetadata, Snapshot)] = None
       ): Unit =
         if (filter != "false") withBoundedWritePlanning(spark) {
@@ -12648,8 +12649,9 @@ case class RefreshMaterializedViewCommand(
                   }
                 }
               // Without data-column CDF, Delta can publish only the deletes of a keyed overwrite.
-              val predicate = if (covered) "true" else filter
-              val cdf       = DeltaSQLConf.REPLACEWHERE_DATACOLUMNS_WITH_CDF_ENABLED
+              val replacement = if (covered) Some(meta) else coveredTarget
+              val predicate   = if (replacement.isDefined) "true" else filter
+              val cdf         = DeltaSQLConf.REPLACEWHERE_DATACOLUMNS_WITH_CDF_ENABLED
               val writeConf =
                 if (predicate == "true" || output.sparkSession.sessionState.conf.getConf(cdf)) overrides
                 else overrides.updated(cdf.key, "true")
@@ -12657,15 +12659,10 @@ case class RefreshMaterializedViewCommand(
               val sizing = if (sized) Map.empty[String, String] else WriteSizing.sliceConf(output.sparkSession)
               if (sizing.nonEmpty) profile.appendStep("slice_optimized_write", "", 0L)
               withSessionConf(output.sparkSession, writeConf ++ sizing) {
-                output.write
-                  .format("delta")
-                  .option(
-                    "userMetadata",
-                    DeltaCommitClassifier.tagged(spark, DeltaCommitClassifier.WindowCdfCommit)
-                  )
-                  .mode("overwrite")
-                  .option("replaceWhere", predicate)
-                  .save(meta.location)
+                replacement match {
+                  case Some(target) => CompactCdfWrite.publishClock(output, target)
+                  case None         => CompactCdfWrite.overwrite(output, meta.location, predicate)
+                }
               }
             }
           }
@@ -13787,7 +13784,7 @@ case class RefreshMaterializedViewCommand(
                     tagged = true
                     profile.appendStep("slice_compact_writers", s"writers=$writers", 0L)
                   }
-                  overwriteKeySlice(rows, "true", presized = tagged)
+                  overwriteKeySlice(rows, "true", presized = tagged, coveredTarget = Some(current))
                 } else {
                   val rows = slice.selected(filter)
                   val written = clockedProgram.exists(p => CalendarKeyed.dateLookups(p.plan)) &&

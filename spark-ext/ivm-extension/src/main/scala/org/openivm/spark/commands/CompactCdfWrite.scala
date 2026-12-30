@@ -399,7 +399,7 @@ private[commands] object CompactCdfWrite extends PredicateHelper {
       case None        => publish(rows, meta.location, writers = writers)
     }
 
-  // Every row gets a new clock value. Bound the file metadata, but leave the
+  // The clock or affected keys cover every target row. Bound file metadata, but leave the
   // scan and write parallel even when the target spans many scan partitions.
   def publishClock(rows: DataFrame, meta: MvMetadata): Unit =
     if (replaceFromFileList(rows, meta, None).isEmpty) overwrite(rows, meta.location, "true")
@@ -522,7 +522,7 @@ private[commands] object CompactCdfWrite extends PredicateHelper {
   def publish(rows: DataFrame, path: String, filter: String = "true", writers: Int = 1): Unit =
     overwrite(rows.coalesce(writers), path, filter)
 
-  private def overwrite(rows: DataFrame, path: String, filter: String): Unit =
+  def overwrite(rows: DataFrame, path: String, filter: String): Unit =
     rows.write
       .format("delta")
       .mode("overwrite")

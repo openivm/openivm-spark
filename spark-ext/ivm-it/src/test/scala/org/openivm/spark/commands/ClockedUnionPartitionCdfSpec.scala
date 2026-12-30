@@ -93,6 +93,7 @@ class ClockedUnionPartitionCdfSpec extends IvmParitySpecBase("union-clock") with
     // Only the second refresh included every old tag (a, b and NULL).
     // The following two retained c, so their writes must stay filtered.
     steps.count(_.stepName == "clocked_tag_all_matched") shouldBe 1
+    if (spark.version.startsWith("4.")) steps.count(_.stepName == "clock_file_replacement") shouldBe 1
     steps.count(_.stepName == "clocked_slice_replace") shouldBe 4
     steps.exists(_.stepName == "clocked_slice_relational") shouldBe false
     val unstamped = sqlText.replace("cast('a' AS STRING)", "cast(id AS STRING)")
