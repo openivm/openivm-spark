@@ -80,6 +80,26 @@ class WrappedStoredRowsCdfSpec extends IvmParitySpecBase("wrapped-stored-rows") 
     compare() shouldBe true
   }
 
+  it("requires a singleton when the lookup or spine supplies every output key") {
+    sql("CREATE TABLE wsr_spine_f (k STRING, v DOUBLE) USING DELTA")
+    sql("CREATE TABLE wsr_spine_d (k STRING, label STRING) USING DELTA")
+    sql("INSERT INTO wsr_spine_f VALUES ('x',1D),('x',2D),('x',3D),('y',7D)")
+    sql("INSERT INTO wsr_spine_d VALUES ('x','one'),('y','two'),('z','unmatched')")
+    val grouped = "(SELECT k,SUM(v) total FROM wsr_spine_f GROUP BY k) g"
+    val dim     = "wsr_spine_d d"
+    def check(collision: Boolean): Unit =
+      for (from <- Seq(s"$grouped LEFT JOIN $dim", s"$dim LEFT JOIN $grouped", s"$dim INNER JOIN $grouped")) {
+        val expected = spark.sql(s"SELECT COALESCE(d.label,'missing') label,g.total FROM $from ON g.k=d.k")
+        val proof    = FloatingSums.derivation(expected.queryExecution.analyzed).get
+        val replay   = org.apache.spark.sql.openivm.StreamingDatasetAccess.ofRows(spark, proof.plan)
+        val held     = expected.selectExpr("label", "IF(total=6D,6.000000000000001D,total) total")
+        withClue(from)(FloatingSums.differs(held, replay, proof) shouldBe collision)
+      }
+    check(collision = false)
+    sql("UPDATE wsr_spine_d SET label='one' WHERE k='y'")
+    check(collision = true)
+  }
+
   for (shape <- Seq("cte", "window", "lookup", "subscription")) {
     it(s"accepts only summation roundoff in a $shape and rejects a wrong untouched group") {
       val src  = s"wsr_${shape}_src"

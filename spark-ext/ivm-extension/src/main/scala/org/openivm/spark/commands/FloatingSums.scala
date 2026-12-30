@@ -74,7 +74,7 @@ private[commands] object FloatingSums {
         val extra = d.plan.output.filter(_.name.startsWith(prefix))
         val next = node match {
           case p: Project => p.copy(projectList = p.projectList ++ extra, child = d.plan)
-          case j: Join    => j.copy(left = d.plan)
+          case j: Join    => if (j.left eq child) j.copy(left = d.plan) else j.copy(right = d.plan)
           case other      => other.withNewChildren(Seq(d.plan))
         }
         val passthrough = node match {
@@ -87,18 +87,24 @@ private[commands] object FloatingSums {
         }
         val output   = passthrough.toMap
         val retained = d.keys.flatMap(a => output.get(a.exprId))
-        val partial  = d.partialKey || retained.size != d.keys.size
+        val nullExtended = node match {
+          case j: Join => j.joinType == LeftOuter && (j.right eq child)
+          case _       => false
+        }
+        val partial = d.partialKey || retained.size != d.keys.size || nullExtended
         val keys =
           if (!partial || retained.nonEmpty) retained
           else
             node match {
               case p: Project =>
-                p.projectList.collect {
-                  case a @ Alias(e, _)
-                      if e.deterministic && e.references.nonEmpty &&
-                        e.references.forall(r => d.keys.exists(_.exprId == r.exprId)) =>
-                    a.toAttribute
-                }
+                // A dimension or spine may supply every visible key. These exact outputs are
+                // correspondence candidates, never assumed unique until checked on the pinned replay.
+                p.projectList
+                  .filter(e =>
+                    e.deterministic && e.references.nonEmpty &&
+                      !e.references.exists(r => d.bounded.exists(_.column.exprId == r.exprId))
+                  )
+                  .map(_.toAttribute)
               case _ => Nil
             }
         if (keys.isEmpty || !d.bounded.forall(b => output.contains(b.column.exprId))) None
@@ -108,13 +114,13 @@ private[commands] object FloatingSums {
         }
       }
     def visit(plan: LogicalPlan): Option[Derivation] = plan match {
-      case a: Aggregate                               => grouped(a, prefix)
-      case p: Project                                 => through(p, p.child)
-      case w: Window                                  => through(w, w.child)
-      case s: SubqueryAlias                           => through(s, s.child)
-      case f: Filter                                  => through(f, f.child)
-      case j @ Join(left, _, Inner | LeftOuter, _, _) => through(j, left)
-      case _                                          => None
+      case a: Aggregate                                   => grouped(a, prefix)
+      case p: Project                                     => through(p, p.child)
+      case w: Window                                      => through(w, w.child)
+      case s: SubqueryAlias                               => through(s, s.child)
+      case f: Filter                                      => through(f, f.child)
+      case j @ Join(left, right, Inner | LeftOuter, _, _) => through(j, left).orElse(through(j, right))
+      case _                                              => None
     }
     val output = inlined.output.map(_.name.toLowerCase(Locale.ROOT))
     if (output.distinct.size != output.size) None
