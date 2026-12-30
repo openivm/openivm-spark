@@ -100,7 +100,15 @@ abstract class GlobalWindowSinglePassCdfBase(backing: Boolean, cache: Boolean = 
         .map(_.getString(9))
         .filter(_.contains("openivm_grouped_initial_"))
       writes.length shouldBe 1
-      writes.head should startWith("CREATE TABLE `default`.")
+      val table = if (backing) "gw_managed_rank__ivm_data" else "gw_managed_rank"
+      if (backing) writes.head should startWith(s"CREATE TABLE `default`.`$table` ")
+      else writes.head should startWith(s"CREATE TABLE delta.`$warehouseDir/Files/_ivm-create-staging/")
+      val physical = id.copy(table = table)
+      val location = spark.sessionState.catalog.getTableMetadata(physical).location
+      new java.io.File(location).getCanonicalFile shouldBe new java.io.File(
+        warehouseDir,
+        s"Tables/default/$table"
+      ).getCanonicalFile
       assertMvCorrect("gw_managed_rank", query)
       sql("INSERT INTO gw_managed_input VALUES(1,9),(4,10)")
       sql("DELETE FROM gw_managed_input WHERE k=2")

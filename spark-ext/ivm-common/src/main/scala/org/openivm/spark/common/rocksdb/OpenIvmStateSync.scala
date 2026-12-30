@@ -149,6 +149,34 @@ object OpenIvmStateSync {
 
   private final class LegacyDrop(val localRoot: String)
 
+  private val phaseObserver = new ThreadLocal[(String, Long, Long, Long, Boolean) => Unit]()
+
+  private[openivm] def withPhaseObserver[A](observer: (String, Long, Long, Long, Boolean) => Unit)(body: => A): A = {
+    val previous = phaseObserver.get()
+    phaseObserver.set(observer)
+    try body
+    finally if (previous == null) phaseObserver.remove() else phaseObserver.set(previous)
+  }
+
+  private def reportPhase(name: String, epoch: Long, start: Long, end: Long, succeeded: Boolean): Unit =
+    Option(phaseObserver.get()).foreach { observer =>
+      try observer(name, epoch, start, end, succeeded)
+      catch { case NonFatal(error) => log.warn(s"openivm state-sync: optional phase observation failed: $error") }
+    }
+
+  private def observePhase[A](name: String)(body: => A): A =
+    if (phaseObserver.get() == null) body
+    else {
+      val epoch     = System.currentTimeMillis()
+      val start     = System.nanoTime()
+      var succeeded = false
+      try {
+        val value = body
+        succeeded = true
+        value
+      } finally reportPhase(name, epoch, start, System.nanoTime(), succeeded)
+    }
+
   private final class BackupState(val passLock: ReentrantLock = new ReentrantLock(true)) {
     val receipts                   = new OpenIvmSnapshotObjects.Receipts
     val requested                  = new AtomicBoolean(false)
@@ -282,7 +310,7 @@ object OpenIvmStateSync {
       try {
         while (!request.completion.isDone) {
           val destination = destinationLock(uri)
-          destination.lockInterruptibly()
+          observePhase("state_sync_destination_wait")(destination.lockInterruptibly())
           var unclaimedPublication = Option.empty[() => Unit]
           try {
             var batch = Vector.empty[SynchronousCandidateRequest]
@@ -346,7 +374,7 @@ object OpenIvmStateSync {
               var result: CandidatePassResult = null
               var failure: Throwable          = null
               try {
-                result = pass(trace)
+                result = observePhase("state_sync_publication")(pass(trace))
                 val hook = afterCandidatePublicationHookForTesting
                 if (result.publication.nonEmpty && hook != null) {
                   try hook()
@@ -675,7 +703,8 @@ object OpenIvmStateSync {
     def setSnapshotGeneration(generation: String): Unit = snapshotGeneration = Some(generation)
 
     def beginPhase(operation: String, workClass: String): StateSyncPhaseStart =
-      if (enabled) StateSyncPhaseStart(operation, workClass, System.nanoTime(), Instant.now().toString)
+      if (enabled || phaseObserver.get() != null)
+        StateSyncPhaseStart(operation, workClass, System.nanoTime(), Instant.now().toString)
       else StateSyncPhaseStart(operation, workClass, 0L, "")
 
     def endPhase(
@@ -683,22 +712,32 @@ object OpenIvmStateSync {
         status: String,
         counts: Map[String, Long] = Map.empty,
         error: Option[Throwable] = None
-    ): Unit = if (enabled) {
+    ): Unit = {
+      if (!enabled && phaseObserver.get() == null) return
       val endedAt = System.nanoTime()
-      phases += OpenIvmExecutionSpan.StateSyncPhaseEvidence(
-        started.operation,
-        status,
-        started.workClass,
-        started.startNanos,
-        elapsedNanos(started.startNanos, endedAt),
-        started.startUtc,
-        counts,
-        error.map(_.getClass.getSimpleName.take(128))
-      )
+      if (phaseObserver.get() != null && started.startNanos != 0L)
+        reportPhase(
+          started.operation,
+          Instant.parse(started.startUtc).toEpochMilli,
+          started.startNanos,
+          endedAt,
+          status == "success"
+        )
+      if (enabled)
+        phases += OpenIvmExecutionSpan.StateSyncPhaseEvidence(
+          started.operation,
+          status,
+          started.workClass,
+          started.startNanos,
+          elapsedNanos(started.startNanos, endedAt),
+          started.startUtc,
+          counts,
+          error.map(_.getClass.getSimpleName.take(128))
+        )
     }
 
     def measure[A](operation: String, workClass: String)(body: => A): A = {
-      if (!enabled) return body
+      if (!enabled && phaseObserver.get() == null) return body
       val started = beginPhase(operation, workClass)
       try {
         val result = body
@@ -2269,16 +2308,18 @@ object OpenIvmStateSync {
         if (!request.span.forall(_.stateSyncSinksDisjoint(root))) OpenIvmStateBarrier.markUntrackedSink(root)
         val coverageEligible = OpenIvmStateBarrier.mutationCoverageEnabled(spark) && !sharedDestination
         var candidate: SynchronousCandidateRequest = null
-        OpenIvmStateBarrier.withCurrentMutationGeneration(spark) { requestedGeneration =>
-          candidate = SynchronousCandidateRequest(
-            requestId,
-            request,
-            requestedGeneration,
-            coverageEligible,
-            new CompletableFuture[CandidateCompletion](),
-            new CompletableFuture[Unit]()
-          )
-          state.submitCandidate(candidate)
+        observePhase("state_sync_request_generation") {
+          OpenIvmStateBarrier.withCurrentMutationGeneration(spark) { requestedGeneration =>
+            candidate = SynchronousCandidateRequest(
+              requestId,
+              request,
+              requestedGeneration,
+              coverageEligible,
+              new CompletableFuture[CandidateCompletion](),
+              new CompletableFuture[Unit]()
+            )
+            state.submitCandidate(candidate)
+          }
         }
         state.awaitCandidate(
           candidate,

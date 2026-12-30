@@ -1,9 +1,11 @@
 package org.openivm.spark.common.rocksdb
 
-import org.openivm.spark.common.FeatureGate
+import org.openivm.spark.commands.EvaluationClock
+import org.openivm.spark.common.{FeatureGate, RefreshProfileCatalog}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 import java.io.{File, IOException}
+import java.time.Instant
 import java.util.UUID
 import java.util.concurrent.{CopyOnWriteArrayList, Executors}
 import scala.concurrent.duration._
@@ -73,7 +75,28 @@ class StateSyncCoveredRefreshSpec extends IvmParitySpecBase("state-sync-covered"
   it("acknowledges no-op refreshes with the generation that already covers them") {
     val all = create("sscr_noop")
     sql("INSERT INTO sscr_noop_src VALUES (3, 1, 30)")
+    RefreshProfileCatalog.removeAll(spark)
     all.foreach { case (name, _) => refreshMv(name) }
+    val phases = sql("SHOW OPENIVM REFRESH PROFILE").collect().groupBy(_.getString(4))
+    Seq(
+      "unpublished_refresh_adoption",
+      "state_lag_check",
+      "state_barrier_wait",
+      "state_sync_request_generation",
+      "state_sync_destination_wait",
+      "state_sync_publication",
+      "spark.backup.barrier_wait",
+      "spark.backup.capture"
+    ).foreach { phase =>
+      withClue(phase) {
+        phases.keySet should contain(phase)
+        phases(phase).foreach { row =>
+          row.getString(6) should include("start_monotonic_ns=")
+          row.getString(6) should include("duration_ns=")
+          row.getString(6) should include("status=success")
+        }
+      }
+    }
     val published = commits
     receipts.clear()
     all.foreach { case (name, _) => refreshMv(name) }
@@ -118,10 +141,16 @@ class StateSyncCoveredRefreshSpec extends IvmParitySpecBase("state-sync-covered"
     val all = create("sscr_lost")
     sql("INSERT INTO sscr_lost_src VALUES (3, 1, 30)")
     val published = commits
+    RefreshProfileCatalog.removeAll(spark)
     OpenIvmStateSync.setBeforeSnapshotCommitHookForTesting(() => throw new IOException("driver lost"))
     try intercept[Exception](refreshMv("sscr_lost_proj"))
     finally OpenIvmStateSync.setBeforeSnapshotCommitHookForTesting(null)
     commits shouldBe published
+    val failedPublication = sql("SHOW OPENIVM REFRESH PROFILE")
+      .collect()
+      .filter(_.getString(4) == "state_sync_publication")
+    failedPublication should not be empty
+    failedPublication.foreach(_.getString(6) should include("status=failed"))
 
     newDriver()
     sql("INSERT INTO sscr_lost_src VALUES (4, 2, 40)")
@@ -132,7 +161,7 @@ class StateSyncCoveredRefreshSpec extends IvmParitySpecBase("state-sync-covered"
     all.foreach { case (name, query) => assertMvCorrect(name, query) }
   }
 
-  it("publishes the catalog row that a no-op refresh of a STRICT view over a skip-listed source rewrites") {
+  it("reuses published state for clock-independent quiet subscriptions but publishes new input cuts") {
     val log = "sscr_log_src WITH ('changeFeedMode'='log','skipChangeCommits'='true')"
     sql("CREATE TABLE sscr_log_src (id INT, k INT, v INT) USING DELTA")
     sql("INSERT INTO sscr_log_src VALUES (1, 1, 10), (2, 2, 20), (3, 1, 30)")
@@ -152,15 +181,18 @@ class StateSyncCoveredRefreshSpec extends IvmParitySpecBase("state-sync-covered"
     strict.foreach { case (name, _) => refreshMv(name) }
     val published = commits
     receipts.clear()
-    // Such a view records its evaluation clock on every refresh, so a no-op refresh rewrites its catalog row.
-    strict.foreach { case (name, _) => refreshMv(name) }
-    commits.last should not be published.last
+    durableWrites {
+      strict.foreach { case (name, _) => refreshMv(name) }
+    } shouldBe empty
+    commits shouldBe published
     receipts.asScala should not be empty
+    receipts.asScala.map(_.outcome).toSet shouldBe Set("reused_committed_coverage")
     receipts.asScala.foreach(_.acknowledged shouldBe true)
     strict.foreach { case (name, (_, expected)) => assertMvCorrect(name, expected) }
 
     sql("INSERT INTO sscr_log_src VALUES (5, 1, 50)")
     strict.foreach { case (name, _) => refreshMv(name) }
+    commits.last should not be published.last
     newDriver()
     strict.foreach { case (name, (_, expected)) => assertMvCorrect(name, expected) }
   }
@@ -188,5 +220,25 @@ class StateSyncCoveredRefreshSpec extends IvmParitySpecBase("state-sync-covered"
 
     newDriver()
     (changed ++ unchanged).foreach { case (name, query) => assertMvCorrect(name, query) }
+  }
+
+  it("publishes a clock-dependent subscription even when advancing its clock leaves its rows unchanged") {
+    sql("CREATE TABLE sscr_clock_src (id INT, seen TIMESTAMP) USING DELTA")
+    sql("INSERT INTO sscr_clock_src VALUES (1, TIMESTAMP'2026-02-01 08:00:00')")
+    val body = "SELECT id FROM sscr_clock_src WITH ('changeFeedMode'='log','skipChangeCommits'='true') " +
+      "WHERE seen >= current_timestamp() - INTERVAL 1 DAY"
+    EvaluationClock.withFixedClock(Instant.parse("2026-02-01T10:00:00Z")) {
+      sql(s"CREATE MATERIALIZED VIEW sscr_clock_mv REFRESH POLICY INCREMENTAL STRICT AS $body")
+    }
+    val published = commits
+    receipts.clear()
+    durableWrites {
+      EvaluationClock.withFixedClock(Instant.parse("2026-02-01T10:30:00Z"))(refreshMv("sscr_clock_mv"))
+    } should not be empty
+    commits.last should not be published.last
+    receipts.asScala.exists(_.published) shouldBe true
+    assertMvCorrect("sscr_clock_mv", "SELECT 1 AS id")
+    EvaluationClock.withFixedClock(Instant.parse("2026-02-03T10:30:00Z"))(refreshMv("sscr_clock_mv"))
+    assertMvCorrect("sscr_clock_mv", "SELECT id FROM sscr_clock_src WHERE false")
   }
 }

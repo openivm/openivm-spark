@@ -6847,10 +6847,21 @@ case class CreateMaterializedViewCommand(
       val tblProps = renderTableProperties(dataTableProps)
       if (tblProps.nonEmpty) s"TBLPROPERTIES (${tblProps.mkString(", ")}) " else ""
     }
-    val managedDataTarget =
-      LakehouseRoots.managedTablesRoot(spark, dataIdent.database).map(_ => dataIdent)
-    var initialQuery = viewBodySql
-    val target       = physicalDataTarget(dataLocation, managedDataTarget)
+    val managedRoot       = LakehouseRoots.managedTablesRoot(spark, dataIdent.database)
+    val managedDataTarget = managedRoot.map(_ => dataIdent)
+    // A lakehouse discovers the public name as soon as the first _delta_log directory appears, even
+    // if the job is cancelled before version zero. Keep the unnamed CTAS outside Tables until it has
+    // a verified commit. Recovery of a previously committed initial load still reads the public path.
+    val stagedLoad = for {
+      root <- managedRoot.map(new Path(_)) if dataIdent == name && requiredColumns.isEmpty &&
+        replaced.isEmpty && archived.isEmpty && recovery.isEmpty && propagation.mode == ChangeFeedMode.Cdf &&
+        root.getName == "Tables" && root.getParent != null &&
+        Set("file", "abfs", "abfss")(root.getFileSystem(spark.sessionState.newHadoopConf()).getScheme)
+    } yield new Path(root.getParent, s"Files/_ivm-create-staging/$createWriteToken")
+    var stagingStarted = false
+    var promotedLoad   = false
+    var initialQuery   = viewBodySql
+    val target         = physicalDataTarget(dataLocation, managedDataTarget)
     def declareSchema: Option[String] =
       if (requiredColumns.isEmpty) None
       else
@@ -6869,7 +6880,13 @@ case class CreateMaterializedViewCommand(
     val sealLoad =
       declareSchema.map(_ => s"ALTER TABLE $target SET TBLPROPERTIES ('$CreateRecoveryWatermarksMarker'='true')")
     def loadSql: String = if (declareSchema.isEmpty)
-      createDataWriteSql(dataLocation, layoutClause, tblPropsClause, initialQuery, managedDataTarget)
+      createDataWriteSql(
+        stagedLoad.fold(dataLocation)(_.toString),
+        layoutClause,
+        tblPropsClause,
+        initialQuery,
+        managedDataTarget.filter(_ => stagedLoad.isEmpty)
+      )
     else {
       val columns = physicalOutput.map(a => s"`${a.name.replace("`", "``")}`").mkString(", ")
       s"INSERT INTO $target ($columns) $initialQuery"
@@ -6890,7 +6907,11 @@ case class CreateMaterializedViewCommand(
     // forensics — trades_history failed 24× over 87 minutes because the
     // location had non-Delta Parquet from a prior partial write).
     profile.timeStep("create_cleanup_stale_location") {
-      if (!skipCreate) cleanupStaleMvLocation(spark, dataLocation)
+      if (!skipCreate) stagedLoad match {
+        case None => cleanupStaleMvLocation(spark, dataLocation)
+        case Some(staged) =>
+          ManagedCreateResidue.release(spark, dataIdent, new Path(dataLocation), staged)
+      }
     }
     val preexistingDeltaPath = profile.timeStep("create_probe_existing_delta_path") {
       DeltaTable.isDeltaTable(spark, dataLocation)
@@ -7067,6 +7088,20 @@ case class CreateMaterializedViewCommand(
                 CdfCreateSnapshots.verifyRecovered(spark, recovered, qualNames, CreateLoadInputs.RetryRemedy)
               }
               if (!reusedDeltaPath) {
+                stagedLoad.foreach { path =>
+                  val dest = new Path(dataLocation)
+                  val fs   = dest.getFileSystem(spark.sessionState.newHadoopConf())
+                  if (fs.getScheme != "file" && fs.exists(dest))
+                    throw new IllegalStateException(
+                      s"Managed CREATE destination is occupied: $dest. It may be a shortcut. " +
+                        "Verify its ownership and shortcut status; remove it manually only if safe, then retry."
+                    )
+                  require(
+                    !path.getFileSystem(spark.sessionState.newHadoopConf()).exists(path),
+                    "CREATE staging path exists"
+                  )
+                  stagingStarted = true
+                }
                 nonce.foreach(n =>
                   StreamingDependencyWitness.beginMaterializedCreate(spark, dataLocation, createBinding, n)
                 )
@@ -7249,7 +7284,8 @@ case class CreateMaterializedViewCommand(
                       try {
                         if (deferCompaction) {
                           val load = CreateLoadCompaction.deferred(spark)(writeData())
-                          deferredCompactionFiles = CreateLoadCompaction.seed(spark, dataLocation)
+                          deferredCompactionFiles =
+                            CreateLoadCompaction.seed(spark, stagedLoad.fold(dataLocation)(_.toString))
                           Right(load)
                         } else Right(writeData())
                       } catch { case t: Throwable => Left(t) }
@@ -7261,6 +7297,26 @@ case class CreateMaterializedViewCommand(
                       }
                     dataWriteOutcome match {
                       case Right(df) =>
+                        stagedLoad.foreach { staged =>
+                          val receipt = CreateCommitReceipt.read(spark, staged.toString, createWriteToken)
+                          val conf    = spark.sessionState.newHadoopConf()
+                          val dest    = new Path(dataLocation)
+                          val fs      = dest.getFileSystem(conf)
+                          require(registeredCatalogEntry(spark, dataIdent).isEmpty, "Managed CREATE name was claimed")
+                          require(!fs.exists(dest), s"Managed CREATE destination is occupied: $dest")
+                          fs.mkdirs(dest.getParent)
+                          org.apache.hadoop.fs.FileContext
+                            .getFileContext(fs.getUri, conf)
+                            .rename(
+                              fs.makeQualified(staged),
+                              fs.makeQualified(dest),
+                              org.apache.hadoop.fs.Options.Rename.NONE
+                            )
+                          promotedLoad = true
+                          createReceipt = Some(receipt)
+                          writtenDataTableId = Some(receipt.tableId)
+                          DeltaLog.invalidateCache(spark, dest)
+                        }
                         if (profile.isActive) {
                           val layout = CreateLoadShape.outputLayout(spark, dataLocation)
                           if (layout.nonEmpty) dataWriteDetail += ";" + layout
@@ -7313,7 +7369,7 @@ case class CreateMaterializedViewCommand(
           }
 
           if (!reusedDeltaPath) {
-            val receipt = CreateCommitReceipt.read(spark, dataLocation, createWriteToken)
+            val receipt = createReceipt.getOrElse(CreateCommitReceipt.read(spark, dataLocation, createWriteToken))
             if (writtenDataTableId.exists(_ != receipt.tableId))
               throw new CreateCommitReceipt.Unverified(
                 dataLocation,
@@ -7630,6 +7686,13 @@ case class CreateMaterializedViewCommand(
       }
     } catch {
       case t: Throwable =>
+        if (stagingStarted && !promotedLoad) stagedLoad.foreach { path =>
+          try {
+            val fs = path.getFileSystem(spark.sessionState.newHadoopConf())
+            if (fs.exists(path) && !fs.delete(path, true))
+              throw new java.io.IOException(s"Could not remove private CREATE staging directory $path")
+          } catch { case NonFatal(cleanupError) => t.addSuppressed(cleanupError) }
+        }
         preparedMetadata.foreach(_.awaitAfter(t))
         // Before cleanup can remove a row that did commit, so a retained table never loses its record.
         if (publicationRecorded && !publicationCommitted)
@@ -7658,11 +7721,12 @@ case class CreateMaterializedViewCommand(
               if (unpublished && rollbackOwnedArtifactsOnFailure && !(createProof.isDefined && reusedDeltaPath)) {
                 pendingEdges.foreach(StreamingDependencyWitness.retireMaterializedEdges(spark, _))
                 if (
-                  !skipCreate || (writtenDataTableId.nonEmpty && deltaIdentityAt(spark, dataLocation).flatMap(
+                  (stagedLoad.isEmpty || promotedLoad) &&
+                  (!skipCreate || (writtenDataTableId.nonEmpty && deltaIdentityAt(spark, dataLocation).flatMap(
                     _._1
-                  ) == writtenDataTableId)
+                  ) == writtenDataTableId))
                 ) {
-                  if (skipCreate) verifyWrittenCommit()
+                  if (skipCreate || promotedLoad) verifyWrittenCommit()
                   val removeReserved = skipCreate && !reservationProof.recorded
                   if (removeReserved) {
                     rebuildReservedCreate(
@@ -8453,7 +8517,9 @@ case class RefreshMaterializedViewCommand(
         }
       } else {
         RefreshProfile.timeActiveStep("state_backup") {
-          OpenIvmStateSync.backupForCommand(spark)
+          RefreshProfile.observeStateSync {
+            OpenIvmStateSync.backupForCommand(spark)
+          }
         }
         RangeAggregateState.reclaim(spark, ranges)
         covered()
@@ -10053,23 +10119,30 @@ case class RefreshMaterializedViewCommand(
           "pending_source_versions",
           observed
         )
-        if (!completed.republish) profile.timeStep("metadata_post_sql", "phase=post_cleanup") {
-          postRefreshCleanup(
-            spark,
-            name,
-            meta,
-            completed.intervals,
-            viewNameStr,
-            profile,
-            sqlLog,
-            qlogOrder,
-            Some(completed.meta.lastVersion),
-            Some(completed.meta)
-          )
+        if (!completed.republish && !completed.unchangedState)
+          profile.timeStep("metadata_post_sql", "phase=post_cleanup") {
+            postRefreshCleanup(
+              spark,
+              name,
+              meta,
+              completed.intervals,
+              viewNameStr,
+              profile,
+              sqlLog,
+              qlogOrder,
+              Some(completed.meta.lastVersion),
+              Some(completed.meta)
+            )
+            DeltaInputPlan.remember(approval, completed.meta, completed.outcome, completed.reason)
+            // The committed cut no longer reaches a copy this refresh replaced, so the state it publishes omits it.
+            DeltaInputs.retireReplaced(spark, completed.meta)
+            CommandConcurrencyInjection.maybeStopAfterRetainedRetire()
+          }
+        if (completed.unchangedState) {
           DeltaInputPlan.remember(approval, completed.meta, completed.outcome, completed.reason)
-          // The committed cut no longer reaches a copy this refresh replaced, so the state it publishes omits it.
           DeltaInputs.retireReplaced(spark, completed.meta)
           CommandConcurrencyInjection.maybeStopAfterRetainedRetire()
+          profile.appendObservedSkip("metadata_post_sql", "reason=unchanged_subscription_state")
         }
         emitEnd(completed.outcome, meta.refreshTypeName, completed.intervals.size)
         return Seq.empty
@@ -18736,7 +18809,9 @@ case class RefreshMaterializedViewCommand(
                     val current = spark.table(snapshot).select(target.columns.toSeq.map(c => col(quoteCol(c))): _*)
                     if (count.isValidLong && UnionRepairKeys.matches(keys, current, target.schema))
                       withPlanTimeBroadcastDisabled {
-                        LocatedReplace.hold(spark, meta.location, count.toLong)(UnionRepairKeys.restrict(_, keys)) {
+                        LocatedReplace.hold(spark, meta.location, count.toLong, allowDistributed = true)(
+                          UnionRepairKeys.restrict(_, keys)
+                        ) {
                           _.filter(_.matches(keys, current)).foreach { held =>
                             done = replaceLocated(idx) {
                               held.replace(held.located, current, size.sizeInBytes.toLong)
@@ -22803,13 +22878,24 @@ private[spark] object MaterializedViewLifecycle extends org.apache.spark.interna
     (!held(relation) || MvCatalog.registeredWithoutDeltaTable(spark, relation, meta)) && wrapperOnly
   }
 
+  // Poll only after this DROP proved ownership; never repeat the delete while waiting for visibility.
+  private def awaitOwnedPathAbsent(fs: org.apache.hadoop.fs.FileSystem, path: Path): Boolean = {
+    val deadline = scala.concurrent.duration.Deadline.now + scala.concurrent.duration.DurationInt(5).seconds
+    var present  = fs.exists(path)
+    while (present && deadline.hasTimeLeft()) {
+      Thread.sleep(100L)
+      present = fs.exists(path)
+    }
+    !present
+  }
+
   /** Finishes the delete an [[interruptedDeletion]] proves, so the registration is left over deleted storage. */
   private def finishInterruptedDeletion(spark: SparkSession, meta: MvMetadata): Boolean =
     interruptedDeletion(spark, meta) && {
       val path = new Path(meta.location)
       val fs   = path.getFileSystem(spark.sessionState.newHadoopConf())
       fs.delete(path, /* recursive = */ true)
-      if (fs.exists(path))
+      if (!awaitOwnedPathAbsent(fs, path))
         throw new java.io.IOException(
           s"Could not remove owned MV storage at ${meta.location}; registration retained for retry"
         )
@@ -23359,7 +23445,7 @@ private[spark] object MaterializedViewLifecycle extends org.apache.spark.interna
           if (replacedBacking) meta.properties.get(MvMetadata.TargetDeltaTableIdKey) else ownership.dataTableId
         generation.foreach(recordDeletion(spark, meta, _))
         fs.delete(hadoopPath, /* recursive = */ true)
-        !fs.exists(hadoopPath)
+        awaitOwnedPathAbsent(fs, hadoopPath)
       }
     if (pathExisted && ownedData && !pathDeleted)
       throw new java.io.IOException(
@@ -23407,6 +23493,10 @@ private[spark] object MaterializedViewLifecycle extends org.apache.spark.interna
       )
     }
 
+    if ((ownedData || resumed) && !awaitOwnedPathAbsent(fs, hadoopPath))
+      throw new java.io.IOException(
+        s"MV storage at ${meta.location} is occupied after catalog DROP; refusing to reclaim it"
+      )
     if (StreamingDependencyWitness.configured(spark) && (!pathDeleted || fs.exists(hadoopPath)))
       throw new AnalysisException(
         "_LEGACY_ERROR_TEMP_2273",
