@@ -7,7 +7,8 @@ class SourceHistoryLossMaintenanceCdfSpec extends SourceHistoryLossScenarios("so
     val views = stranded("shlo")
     views.foreach { case (view, _, _) =>
       val before = backingVersion(view)
-      sql(s"OPTIMIZE delta.`${meta(view).location}`")
+      // A refresh can leave a view this small in one file, which OPTIMIZE rewrites only to order its rows.
+      sql(s"OPTIMIZE delta.`${meta(view).location}` ZORDER BY (${spark.table(view).columns.head})")
       withClue(s"$view: ")(backingVersion(view) should be > before)
     }
     recovers(views)

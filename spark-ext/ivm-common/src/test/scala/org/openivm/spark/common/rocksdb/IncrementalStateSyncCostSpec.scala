@@ -139,10 +139,13 @@ class IncrementalStateSyncCostSpec extends IncrementalStateSyncFixtures {
         2000L,
         () => now.get()
       )
-      // Between this commit and its collection, the lease expires and another writer takes the root over.
+      val holder = OpenIvmStateSync.writerLeaseForTesting(spark).getOrElse(fail("no writer lease"))
+      // Model a paused holder: its heartbeat cannot renew at the advanced time before the rival takes over.
       OpenIvmStateSync.setAfterSnapshotCommitHookForTesting { () =>
-        now.addAndGet(10000L)
-        rival.acquire(None)
+        holder.synchronized {
+          now.addAndGet(10000L)
+          rival.acquire(None)
+        }
       }
       try OpenIvmStateSync.backupNow(spark)
       finally OpenIvmStateSync.setAfterSnapshotCommitHookForTesting(null)

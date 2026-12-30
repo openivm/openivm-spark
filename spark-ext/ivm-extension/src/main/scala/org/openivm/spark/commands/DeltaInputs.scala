@@ -741,8 +741,12 @@ private[commands] object DeltaInputs extends Logging {
         val refusals = scala.collection.mutable.ArrayBuffer.empty[ListedDatabaseUnresolvedException]
         val inputs = leaves.flatMap { case (name, uses) =>
           for {
-            log <- DeltaTableVersion.deltaLogOption(spark, name)
-            id  <- WindowRefreshSources.identifier(uses.head._2)
+            // The relation analyzed just above names its log; any other input is looked up by name.
+            log <- DeltaTableVersion
+              .deltaLogFromPlan(uses.head._2)
+              .filter(_.tableExists)
+              .orElse(DeltaTableVersion.deltaLogOption(spark, name))
+            id <- WindowRefreshSources.identifier(uses.head._2)
           } yield {
             val snapshot = StatementSnapshots.latest(log)
             val managed  = DeltaSourcePolicy.isManaged(snapshot.metadata, snapshot.metadata.id, maintained)
@@ -1605,26 +1609,25 @@ private[commands] object DeltaInputs extends Logging {
   }
 
   /** The refusal of a view whose recorded Delta input subscription no longer matches it, once no check named the
-    * change: its definition, a view it reads, an input's table, schema or change feed, its state-sync location or the
-    * SQL settings it records. An earlier build also bound a subscription to the local state root of the driver that
-    * subscribed it, until a refresh recorded that root on the view (#484).
+    * change: its definition, a view it reads, an input's table, schema or change feed, or the SQL settings it records.
+    * An earlier build also bound a subscription to where the driver that subscribed it kept its state, until a refresh
+    * recorded its location-free digest on the view (#484, #511).
     */
   def subscriptionChanged(spark: SparkSession, meta: MvMetadata): AnalysisException = {
     val view = MvCommandHelper.sqlIdent(meta.name)
-    val root =
-      if (meta.properties.contains(DeltaInputPlan.LocalRootProperty)) ""
+    val earlier =
+      if (meta.properties.contains(DeltaInputPlan.PortableProperty)) ""
       else
-        s" An earlier OpenIVM build also bound a view's subscription to the ${FeatureGate.StatePathKey} of the " +
-          "driver that subscribed it: when that path is the only change, refresh the view once from a driver with " +
-          "that path instead, after which a driver with any path keeps it."
+        " If an OpenIVM build before this one subscribed the view, its subscription also names where that driver " +
+          s"kept its state, its ${FeatureGate.StatePathKey} and state-sync destination: when only those changed, " +
+          "refresh the view once from a driver with them instead, after which a driver with any of them keeps it."
     new AnalysisException(
       "_LEGACY_ERROR_TEMP_2273",
       Map(
         "message" -> (s"${RefreshPolicyTransition.SubscriptionErrorClass}: The Delta input subscription of " +
           s"materialized view $view no longer matches it: its definition, a view it reads, an input's table, schema " +
-          "or change data feed, its state-sync location or the SQL settings it records changed. Nothing was " +
-          s"changed. ${RefreshPolicyTransition.wedgedRecovery(spark, view, meta)} to subscribe to its inputs " +
-          s"again.$root")
+          "or change data feed, or the SQL settings it records changed. Nothing was changed. " +
+          s"${RefreshPolicyTransition.wedgedRecovery(spark, view, meta)} to subscribe to its inputs again.$earlier")
       )
     )
   }

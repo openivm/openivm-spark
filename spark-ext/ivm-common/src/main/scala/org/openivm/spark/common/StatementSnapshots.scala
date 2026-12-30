@@ -1,6 +1,7 @@
 package org.openivm.spark.common
 
 import org.apache.spark.sql.{DataFrame, SparkSession}
+import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.analysis.{AnalysisContext, CTESubstitution, TimeTravelSpec, UnresolvedRelation}
 import org.apache.spark.sql.catalyst.expressions.SubqueryExpression
 import org.apache.spark.sql.catalyst.plans.logical.{Command, InsertIntoStatement, LogicalPlan, View}
@@ -40,6 +41,9 @@ object StatementSnapshots {
     val relations       = mutable.ArrayBuffer.empty[(SparkSession, Relations)]
     val values          = mutable.Map.empty[Any, Any]
     val cdfMetadataFrom = mutable.Map.empty[Snapshot, Long]
+    // Per session, the analyses [[StatementRelations]] keeps. It checks each against the catalog before every use, so
+    // they outlast a lock.
+    val registrations = mutable.Map.empty[SparkSession, mutable.Map[TableIdentifier, LogicalPlan]]
   }
 
   private val scope = new ThreadLocal[Scope]
@@ -79,6 +83,10 @@ object StatementSnapshots {
     current.relations.clear()
     current.cdfMetadataFrom.clear()
   }
+
+  /** The analyses of relations the running statement keeps for `spark`, or None outside a statement. */
+  private[common] def relations(spark: SparkSession): Option[mutable.Map[TableIdentifier, LogicalPlan]] =
+    Option(scope.get).map(_.registrations.getOrElseUpdate(spark, mutable.Map.empty))
 
   /** The checked CDF interval through `head` contained no metadata change. Delta's CDF reader needs only the
     * starting metadata, never the starting rows. This witness must not be used by ordinary time travel.
