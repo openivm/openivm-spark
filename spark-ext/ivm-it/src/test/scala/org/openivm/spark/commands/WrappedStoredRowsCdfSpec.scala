@@ -1,27 +1,30 @@
 package org.openivm.spark.commands
 
 import org.apache.spark.sql.AnalysisException
-import org.openivm.spark.common.{FeatureGate, MvCatalog}
+import org.openivm.spark.common.{FeatureGate, MvCatalog, RefreshProfileCatalog}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 class WrappedStoredRowsCdfSpec extends IvmParitySpecBase("wrapped-stored-rows") with CdfMode {
   override protected def extraSparkConf: Map[String, String] =
-    Map(FeatureGate.StateSyncAsyncEnabledKey -> "false")
+    Map(
+      FeatureGate.StateSyncAsyncEnabledKey                        -> "false",
+      FeatureGate.ProfileRefreshKey                               -> "true",
+      "spark.openivm.refresh.groupProjectionAffectedKeys.enabled" -> "true"
+    )
 
   it("proves rounded sums and averages through a lookup with a hidden grouping key only for unambiguous groups") {
-    sql("CREATE TABLE wsr_hidden_f (id STRING, route STRING, v DOUBLE) USING DELTA")
+    sql("CREATE TABLE wsr_hidden_f (id STRING, route STRING, kind STRING, revision INT, v DOUBLE) USING DELTA")
     sql("CREATE TABLE wsr_hidden_d (route STRING, label STRING) USING DELTA")
-    sql("INSERT INTO wsr_hidden_f VALUES ('a','x',1D),('a','x',2D),('a','x',3D)")
+    sql("INSERT INTO wsr_hidden_f VALUES ('a','x','p',1,1D),('a','x','p',1,2D),('a','x','p',1,3D)")
     sql("INSERT INTO wsr_hidden_d VALUES ('x','same'),('y','same')")
     val view = "wsr_hidden_mv"
-    val query = """WITH readings AS (SELECT *, 'batch' kind, 1 revision FROM wsr_hidden_f),
-                  |g AS (SELECT id,route,kind,revision,SUM(v) total,AVG(v) mean,COUNT(*) n
-                  | FROM readings GROUP BY id,route,kind,revision)
+    val query = """WITH g AS (SELECT id,route,kind,revision,SUM(v) total,AVG(v) mean,COUNT(*) n
+                  | FROM wsr_hidden_f GROUP BY id,route,kind,revision)
                   |SELECT g.id,g.kind,g.revision,COALESCE(d.label,'missing') label,g.total,g.mean,g.n
                   |FROM g LEFT JOIN wsr_hidden_d d ON g.route=d.route""".stripMargin
     sql(s"CREATE MATERIALIZED VIEW $view REFRESH POLICY INCREMENTAL STRICT AS $query")
     def meta            = MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(view)).get
-    def advance(): Unit = sql("INSERT INTO wsr_hidden_f VALUES ('b','x',5D)").collect()
+    def advance(): Unit = sql("INSERT INTO wsr_hidden_f VALUES ('b','x','q',2,5D)").collect()
     def change(set: String): Unit = {
       CommandLocalState.withDmlBypass {
         sql(s"UPDATE delta.`${meta.location}` SET $set WHERE id='a' AND n=3").collect()
@@ -38,6 +41,9 @@ class WrappedStoredRowsCdfSpec extends IvmParitySpecBase("wrapped-stored-rows") 
     advance()
     refreshMv(view)
     assertMvCorrect(view, query)
+    RefreshProfileCatalog
+      .scanAll(spark)
+      .exists(r => r.viewName.endsWith(view) && r.stepName == "scoped_group_repair") shouldBe true
     change("total=6.000000000000001D,mean=2.0000000000000004D")
     advance()
     refreshMv(view)
@@ -47,7 +53,7 @@ class WrappedStoredRowsCdfSpec extends IvmParitySpecBase("wrapped-stored-rows") 
     change("total=6D,mean=2D,label='wrong'")
     refused()
     change("label='same'")
-    sql("INSERT INTO wsr_hidden_f VALUES ('a','y',4D)")
+    sql("INSERT INTO wsr_hidden_f VALUES ('a','y','p',1,4D)")
     refreshMv(view)
     assertMvCorrect(view, query)
     change("total=6.000000000000001D")
