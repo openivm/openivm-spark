@@ -8,11 +8,13 @@ import org.rocksdb.RocksDB
 
 /** Durable, rebuildable lookup entries for the current rows of an append-maintained view. */
 private[spark] object AppendStateTargetIndexStore {
-  private val Family          = RocksDBCodec.fromUtf8(RocksDB.DEFAULT_COLUMN_FAMILY)
-  private val EntryPrefix     = RocksDBCodec.utf8("append_state_target_index:v1:entry:")
-  private val FileCountPrefix = RocksDBCodec.utf8("append_state_target_index:v1:file_count:")
-  private val OrderedPrefix   = RocksDBCodec.utf8("append_state_target_index:v1:ordered:")
-  private val Manifest        = RocksDBCodec.utf8("append_state_target_index:v1:manifest")
+  private val Family               = RocksDBCodec.fromUtf8(RocksDB.DEFAULT_COLUMN_FAMILY)
+  private val EntryPrefix          = RocksDBCodec.utf8("append_state_target_index:v1:entry:")
+  private val FileCountPrefix      = RocksDBCodec.utf8("append_state_target_index:v1:file_count:")
+  private val OrderedPrefix        = RocksDBCodec.utf8("append_state_target_index:v1:ordered:")
+  private val Manifest             = RocksDBCodec.utf8("append_state_target_index:v1:manifest")
+  private val MutationPageSize     = 8192
+  private val MaxMutationPageBytes = 8L * 1024L * 1024L
 
   private def open(spark: SparkSession, view: String) =
     OpenIvmRocksDBRegistry.getOrOpen(
@@ -68,7 +70,7 @@ private[spark] object AppendStateTargetIndexStore {
     ()
   }
 
-  /** Apply a target-version change and its manifest atomically; the cache is invalidated by a missing manifest. */
+  /** Apply target-version changes behind an absent manifest and publish only after the staged writes are durable. */
   def update(
       spark: SparkSession,
       view: String,
@@ -81,22 +83,59 @@ private[spark] object AppendStateTargetIndexStore {
       orderedPuts: Seq[(Array[Byte], Array[Byte])] = Seq.empty
   ): Unit = {
     val db = open(spark, view)
-    db.withBatch { batch =>
-      deletes.foreach(key => OpenIvmRocksDBBatchOps.delete(db, batch, Family, entryKey(key)))
-      puts.foreach { case (key, value) =>
-        OpenIvmRocksDBBatchOps.put(db, batch, Family, entryKey(key), value)
+    db.withNativeHandle("append_state_index_update") {
+      val hasMutations =
+        deletes.nonEmpty || puts.nonEmpty || removedFiles.nonEmpty || fileCounts.nonEmpty || orderedDeletes.nonEmpty ||
+          orderedPuts.nonEmpty
+      if (hasMutations) {
+        db.withBatch { batch => OpenIvmRocksDBBatchOps.delete(db, batch, Family, Manifest) }
+        val allDeletes =
+          deletes.iterator.map(entryKey) ++ removedFiles.iterator.map(fileCountKey) ++
+            orderedDeletes.iterator.map(key => OrderedPrefix ++ key)
+        stageDeletes(db, allDeletes)
+        val allPuts =
+          puts.iterator.map { case (key, value) => entryKey(key) -> value } ++
+            fileCounts.iterator.map { case (path, count) =>
+              fileCountKey(path) -> ByteBuffer.allocate(8).putLong(count).array()
+            } ++
+            orderedPuts.iterator.map { case (key, value) => (OrderedPrefix ++ key) -> value }
+        stagePuts(db, allPuts)
       }
-      removedFiles.foreach(path => OpenIvmRocksDBBatchOps.delete(db, batch, Family, fileCountKey(path)))
-      fileCounts.foreach { case (path, count) =>
-        OpenIvmRocksDBBatchOps.put(db, batch, Family, fileCountKey(path), ByteBuffer.allocate(8).putLong(count).array())
-      }
-      orderedDeletes.foreach(key => OpenIvmRocksDBBatchOps.delete(db, batch, Family, OrderedPrefix ++ key))
-      orderedPuts.foreach { case (key, value) =>
-        OpenIvmRocksDBBatchOps.put(db, batch, Family, OrderedPrefix ++ key, value)
-      }
-      OpenIvmRocksDBBatchOps.put(db, batch, Family, Manifest, manifest)
+      db.withBatch { batch => OpenIvmRocksDBBatchOps.put(db, batch, Family, Manifest, manifest) }
     }
     ()
+  }
+
+  private def stageDeletes(db: OpenIvmRocksDB, keys: Iterator[Array[Byte]]): Unit = {
+    val input = keys.buffered
+    while (input.hasNext) {
+      val page  = Vector.newBuilder[Array[Byte]]
+      var count = 0
+      var bytes = 0L
+      while (input.hasNext && count < MutationPageSize && bytes < MaxMutationPageBytes) {
+        val key = input.next()
+        page += key
+        count += 1
+        bytes += key.length
+      }
+      db.mutateStaged(Family, page.result(), Seq.empty)
+    }
+  }
+
+  private def stagePuts(db: OpenIvmRocksDB, puts: Iterator[(Array[Byte], Array[Byte])]): Unit = {
+    val input = puts.buffered
+    while (input.hasNext) {
+      val page  = Vector.newBuilder[(Array[Byte], Array[Byte])]
+      var count = 0
+      var bytes = 0L
+      while (input.hasNext && count < MutationPageSize && bytes < MaxMutationPageBytes) {
+        val put = input.next()
+        page += put
+        count += 1
+        bytes += put._1.length.toLong + put._2.length.toLong
+      }
+      db.mutateStaged(Family, Seq.empty, page.result())
+    }
   }
 
   /** Append a staged seed page; finishSeed syncs all pages before publishing the manifest. */

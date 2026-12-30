@@ -1433,7 +1433,7 @@ final class OpenIvmRocksDB(
     * Always holds the in-JVM `writeMutex` so within one JVM concurrent
     * threads serialise; the external lock then mutexes other JVMs.
     */
-  private[rocksdb] def withNativeHandle[A](operation: String)(body: => A): A =
+  private[common] def withNativeHandle[A](operation: String)(body: => A): A =
     operation match {
       case "with_batch" | "append_unsynced" | "compact_range" =>
         OpenIvmStateBarrier.withDbMutation(normalizedDbPath) { withNativeHandleUnderBarrier(operation)(body) }
@@ -1577,7 +1577,16 @@ final class OpenIvmRocksDB(
     * staged rows durable before publication.
     */
   private[common] def appendStaged(columnFamily: String, rows: Seq[(Array[Byte], Array[Byte])]): Unit =
-    appendWithoutCommit(columnFamily, rows, "append_staged")
+    writeWithoutCommit(columnFamily, Seq.empty, rows, "append_staged")
+
+  /** Applies staged deletes and puts without per-key undo records or an immediate WAL sync. Callers must durably
+    * invalidate any publication marker first, then publish a new marker only after a logical commit syncs these writes.
+    */
+  private[common] def mutateStaged(
+      columnFamily: String,
+      deletes: Seq[Array[Byte]],
+      puts: Seq[(Array[Byte], Array[Byte])]
+  ): Unit = writeWithoutCommit(columnFamily, deletes, puts, "mutate_staged")
 
   /** Writes one RocksDB batch without the logical-transaction undo log, the
     * manifest version, or a WAL fsync. Only for append-only diagnostics, such as
@@ -1586,19 +1595,26 @@ final class OpenIvmRocksDB(
     * a process crash, and the next synced commit or flush makes it durable.
     */
   def appendUnsynced(columnFamily: String, rows: Seq[(Array[Byte], Array[Byte])]): Unit =
-    appendWithoutCommit(columnFamily, rows, "append_unsynced")
+    writeWithoutCommit(columnFamily, Seq.empty, rows, "append_unsynced")
 
-  private def appendWithoutCommit(
+  private def writeWithoutCommit(
       columnFamily: String,
-      rows: Seq[(Array[Byte], Array[Byte])],
+      deletes: Seq[Array[Byte]],
+      puts: Seq[(Array[Byte], Array[Byte])],
       operation: String
   ): Unit =
-    if (rows.nonEmpty) withNativeHandle(operation) {
+    if (deletes.nonEmpty || puts.nonEmpty) withNativeHandle(operation) {
       val batch = new WriteBatch()
       val stats = new BatchStats
       try {
         stats.touch(columnFamily)
-        rows.foreach { case (key, value) =>
+        deletes.foreach { key =>
+          val bytes = key.length.toLong
+          batch.delete(cf(columnFamily), key)
+          stats.add(bytes)
+          OpenIvmMetrics.recordColumnFamilyWrite(columnFamily, bytes)
+        }
+        puts.foreach { case (key, value) =>
           val bytes = key.length.toLong + value.length.toLong
           batch.put(cf(columnFamily), key, value)
           stats.add(bytes)
