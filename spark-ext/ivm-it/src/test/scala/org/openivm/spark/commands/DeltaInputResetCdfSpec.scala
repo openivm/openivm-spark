@@ -5,7 +5,14 @@ import org.apache.spark.sql.Row
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.delta.DeltaLog
 import org.apache.spark.sql.delta.actions.{Action, AddFile, Metadata}
-import org.openivm.spark.common.{CdfChangePropagation, DeltaSourceChanges, DeltaSourcePolicy, FeatureGate, MvCatalog}
+import org.openivm.spark.common.{
+  CdfChangePropagation,
+  CdfWatermarkCatalog,
+  DeltaSourceChanges,
+  DeltaSourcePolicy,
+  FeatureGate,
+  MvCatalog
+}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 import java.io.File
@@ -229,7 +236,14 @@ class DeltaInputResetCdfSpec extends IvmParitySpecBase("delta-input-reset") with
         val (outcome, reason) = refresh(mv)
         if (reset) (outcome, reason) shouldBe Reset else outcome shouldBe Incremental
         assertMvCorrect(mv, query.format(src))
-        refresh(child)._1 shouldBe Incremental
+        if (label == "CREATE OR REPLACE TABLE AS SELECT") {
+          // The keys changed but the child still reads one group of size 1 and one of size 2.
+          val version = mvDataVersion(child)
+          refresh(child) shouldBe (("runtime_empty_delta_skip", null))
+          mvDataVersion(child) shouldBe version
+          val parent = MvCatalog.lookup(spark, TableIdentifier(child)).get.sourceTables.head
+          CdfWatermarkCatalog.get(spark, child, parent) shouldBe Some(mvDataVersion(mv))
+        } else refresh(child)._1 shouldBe Incremental
         assertMvCorrect(child, s"SELECT n, COUNT(*) AS keys FROM (${query.format(src)}) GROUP BY n")
       }
     }

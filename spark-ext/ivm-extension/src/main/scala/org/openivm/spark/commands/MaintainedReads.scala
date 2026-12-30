@@ -90,7 +90,13 @@ private[commands] object MaintainedReads extends Logging {
   /** How a view replays an input's changes: its change-feed mode, whether it skips change commits, the columns it
     * reads, and whether OpenIVM maintains the input. Only a replay asks the last, so only a replay looks it up.
     */
-  final class Policy(val mode: String, val skip: Boolean, val read: Option[Set[String]], isManaged: () => Boolean) {
+  final class Policy(
+      val mode: String,
+      val skip: Boolean,
+      val read: Option[Set[String]],
+      isManaged: () => Boolean,
+      val retainedCopy: Boolean = false
+  ) {
     lazy val managed: Boolean = isManaged()
   }
 
@@ -110,10 +116,17 @@ private[commands] object MaintainedReads extends Logging {
     def matches(plan: LogicalPlan): Boolean = (plan, node) match {
       case (a: Aggregate, _: Aggregate) => a.output.map(_.exprId) == output
       case (w: Window, _: Window)       => w.output.map(_.exprId) == output
-      case _                            => false
+      case (f: Filter, original: Filter) =>
+        f.output.map(_.exprId) == output && f.condition.semanticEquals(original.condition)
+      case _ => false
     }
 
-    def shape: String = if (ranked.isDefined) "ranked" else if (slice.isDefined) "sliced" else "aggregate"
+    def joinedRank: Boolean = node.isInstanceOf[Filter] && slice.nonEmpty
+    def shape: String =
+      if (joinedRank) "joined_rank"
+      else if (ranked.isDefined) "ranked"
+      else if (slice.isDefined) "sliced"
+      else "aggregate"
 
     def inputs: Seq[String] = slice.fold(Seq(input))(_.reads.map(_.input).distinct)
 
@@ -329,6 +342,7 @@ private[commands] object MaintainedReads extends Logging {
     * `whole` and `keyed` that those summaries cover. A summary may also cover a read that keys restrict.
     */
   def detect(
+      spark: SparkSession,
       plan: LogicalPlan,
       sourceOf: LogicalPlan => Option[String],
       whole: Seq[(String, LogicalPlan)],
@@ -352,6 +366,10 @@ private[commands] object MaintainedReads extends Logging {
             RankedReads
               .detect(f, sourceOf, candidates)
               .map(r => Summary(r.input, r.window, r.leaf, r.keys.map(render), ranked = Some(r)))
+              .orElse(SlicedReads.joinedRank(spark, f, sourceOf, candidates).map { slice =>
+                val first = slice.reads.head
+                Summary(first.input, f, first.leaf, Seq(render(slice.column)), Some(slice))
+              })
           case _ => None
         }
         def below(): Unit = {
@@ -386,6 +404,50 @@ private[commands] object MaintainedReads extends Logging {
       val keptReads = kept.flatMap(reads).toVector
       Detection(distinct.values.toVector, identities(keptReads.map(_._2)), keptReads.map(_._1).toSet, covered)
     }
+
+  /** A scalar COUNT(*) or COUNT of one column of a positional UNION ALL is the sum of the branches' counts, even when
+    * every branch is empty. Each branch keeps its own ordinary single-source generation at its own pinned version;
+    * only their one-row results are combined. Never apply this to a distinct union or count.
+    */
+  def splitUnionCounts(
+      plan: LogicalPlan,
+      sourceOf: LogicalPlan => Option[String],
+      candidates: java.util.Set[LogicalPlan]
+  ): LogicalPlan = {
+    def union(p: LogicalPlan): Option[Union] = p match {
+      case s: SubqueryAlias                            => union(s.child)
+      case u: Union if !u.byName && !u.allowMissingCol => Some(u)
+      case _                                           => None
+    }
+    plan.transformDownWithSubqueries {
+      case a: Aggregate if a.groupingExpressions.isEmpty =>
+        (a.aggregateExpressions, union(a.child)) match {
+          case (Seq(alias @ Alias(ae: AggregateExpression, _)), Some(u)) if supported(ae) =>
+            ae.aggregateFunction match {
+              case Count(Seq(argument)) if argument.isInstanceOf[Attribute] || argument == Literal(1) =>
+                val index = argument match {
+                  case column: Attribute => u.output.indexWhere(_.exprId == column.exprId)
+                  case _                 => -1
+                }
+                val reads = u.children.flatMap(chain(_, sourceOf, candidates))
+                if ((argument.isInstanceOf[Attribute] && index < 0) || reads.map(_._1).distinct.size != u.children.size)
+                  a
+                else {
+                  val partials = u.children.map { branch =>
+                    val value = if (index >= 0) branch.output(index) else argument
+                    val count = Count(Seq(value)).toAggregateExpression()
+                    Aggregate(Nil, Seq(Alias(count, "partial_count")()), branch)
+                  }
+                  val counts = u.withNewChildren(partials)
+                  val total  = Coalesce(Seq(Sum(counts.output.head).toAggregateExpression(), Literal(0L)))
+                  Aggregate(Nil, Seq(alias.withNewChildren(Seq(total)).asInstanceOf[Alias]), counts)
+                }
+              case _ => a
+            }
+          case _ => a
+        }
+    }
+  }
 
   /** Marks an Expand that [[splitDistinct]] built, which a summary reads through as it reads through a projection. */
   private val Split = TreeNodeTag[Unit]("openivm.maintainedRead.distinctSplit")
@@ -700,9 +762,10 @@ private[commands] object MaintainedReads extends Logging {
     sha(
       Seq(
         summary.shape match {
-          case "ranked" => "openivm-maintained-read-ranked-v2"
-          case "sliced" => "openivm-maintained-read-sliced-v2"
-          case _        => "openivm-maintained-read-v2"
+          case "ranked"      => "openivm-maintained-read-ranked-v2"
+          case "sliced"      => "openivm-maintained-read-sliced-v2"
+          case "joined_rank" => "openivm-maintained-read-joined-rank-v1"
+          case _             => "openivm-maintained-read-v2"
         },
         meta.properties.getOrElse(MvMetadata.TargetDeltaTableIdKey, ""),
         meta.querySql,
@@ -1132,6 +1195,7 @@ private[commands] object MaintainedReads extends Logging {
       from: Long,
       state: DataFrame,
       save: DataFrame => DataFrame,
+      imagesAt: mutable.Map[(String, Long), DataFrame],
       delta: Option[DataFrame => DataFrame] = None
   ): Either[String, DataFrame] = {
     val spark = input.spark
@@ -1148,21 +1212,25 @@ private[commands] object MaintainedReads extends Logging {
     if (changes.overwrites.nonEmpty) Left("input_replaced")
     else if (changes.accepted.isEmpty) Right(delta.fold(save(state))(write => write(state.limit(0))))
     else {
-      val raw = changes.read(spark)
-      // Both sides of the changes come from one read of them.
-      val projected = MvProjectionSource
-        .project(raw, source.schema, Seq(ChangeType), MvProjectionSource.outputNames(spark, source.name))
-        .persist(StorageLevel.MEMORY_AND_DISK)
-      try {
-        def signed(images: String*): DataFrame => DataFrame = _.where(col(ChangeType).isin(images: _*))
-        val sides = Seq(Seq("insert", "update_postimage"), Seq("delete", "update_preimage")).map { images =>
-          over(frozen.child, summary.leaf, signed(images: _*)(projected))
-        }
-        if (sides.exists(_.isEmpty)) Left("input_columns_changed")
-        else
-          merge(spark, frozen, values, state, sides.head.get, sides(1).get, delta.getOrElse(save), delta.isDefined)
-            .toRight("extremum_deleted")
-      } finally projected.unpersist()
+      val projected = imagesAt.getOrElseUpdate(
+        (source.name, from),
+        MvProjectionSource
+          .project(
+            changes.read(spark),
+            source.schema,
+            Seq(ChangeType),
+            MvProjectionSource.outputNames(spark, source.name)
+          )
+          .persist(StorageLevel.MEMORY_AND_DISK)
+      )
+      def signed(images: String*): DataFrame => DataFrame = _.where(col(ChangeType).isin(images: _*))
+      val sides = Seq(Seq("insert", "update_postimage"), Seq("delete", "update_preimage")).map { images =>
+        over(frozen.child, summary.leaf, signed(images: _*)(projected))
+      }
+      if (sides.exists(_.isEmpty)) Left("input_columns_changed")
+      else
+        merge(spark, frozen, values, state, sides.head.get, sides(1).get, delta.getOrElse(save), delta.isDefined)
+          .toRight("extremum_deleted")
     }
   }
 
@@ -1176,9 +1244,9 @@ private[commands] object MaintainedReads extends Logging {
     val root     = rootOf(spark, input.meta.location)
     val fs       = root.getFileSystem(spark.sessionState.newHadoopConf())
     val recorded = mutable.ArrayBuffer.empty[Outcome]
-    // A summary the refresh cannot keep reads its inputs whole, and the evidence says why.
     def unavailable(summary: Summary, reason: String, version: Long): None.type = {
       recorded += Outcome(summary.input, "unavailable", Some(reason), version, None)
+      require(!summary.joinedRank, s"Cannot maintain joined rank for ${summary.inputs.mkString(", ")}: $reason")
       None
     }
     // Spark gives each further copy of an inlined CTE new IDs, so each copy is a summary of its own. Copies keep one
@@ -1200,39 +1268,47 @@ private[commands] object MaintainedReads extends Logging {
       if (inputs.size != summary.inputs.size) unavailable(summary, "no_replay_policy", -1L)
       else Some((group, inputs, signature(spark, input.meta, index, summary, inputs)))
     }
-    val ready = signed.flatMap { case (group, inputs, folder) =>
-      val summary = group.head
-      val dir     = new Path(root, folder)
-      val version = inputs.find(_._1.name == summary.input).fold(-1L)(_._1.version)
-      // Each state replaces its node, an aggregate or a ranked read's window.
-      def aggregate(f: Aggregate => LogicalPlan): Summary => LogicalPlan => LogicalPlan = _ => {
-        case a: Aggregate => f(a)
-        case other        => other
-      }
+    // The cut and policy are fixed for each input; summaries can start from different generations.
+    val imagesAt = mutable.Map.empty[(String, Long), DataFrame]
+    val ready =
       try {
-        val state = (summary.slice, summary.ranked) match {
-          case (Some(slice), _) =>
-            SlicedReads
-              .prepare(input, bound, summary, slice, inputs, micros, dir, fs, recorded)
-              .map { case (_, f) => aggregate(f) }
-          case (_, Some(ranked)) =>
-            RankedReads
-              .prepare(input, bound, summary, ranked, inputs.head._1, inputs.head._2, dir, fs, recorded)
-              .map(_._2)
-          case _ =>
-            prepare(input, bound, frozen, summary, inputs.head._1, inputs.head._2, dir, fs, recorded)
-              .map { case (_, f) => aggregate(f) }
+        signed.flatMap { case (group, inputs, folder) =>
+          val summary = group.head
+          val dir     = new Path(root, folder)
+          val version = inputs.find(_._1.name == summary.input).fold(-1L)(_._1.version)
+          // Each state replaces its node, an aggregate or a ranked read's window.
+          def aggregate(f: Aggregate => LogicalPlan): Summary => LogicalPlan => LogicalPlan = _ => {
+            case a: Aggregate => f(a)
+            case other        => other
+          }
+          try {
+            val state = (summary.slice, summary.ranked) match {
+              case (Some(slice), _) =>
+                SlicedReads
+                  .prepare(input, bound, summary, slice, inputs, micros, dir, fs, recorded)
+                  .map(f => (_: Summary) => f)
+              case (_, Some(ranked)) =>
+                RankedReads
+                  .prepare(input, bound, summary, ranked, inputs.head._1, inputs.head._2, dir, fs, recorded)
+                  .map(_._2)
+              case _ =>
+                prepare(input, bound, frozen, summary, inputs.head._1, inputs.head._2, dir, fs, recorded, imagesAt)
+                  .map { case (_, f) => aggregate(f) }
+            }
+            state match {
+              case Some(splice) => group.map(copy => copy -> splice(copy))
+              case None         => unavailable(summary, "plan_changed", version).toVector
+            }
+          } catch {
+            case NonFatal(e) =>
+              if (summary.joinedRank) throw e
+              logWarning(
+                s"[openivm-mv] ${input.meta.name} reads ${summary.inputs.mkString(", ")} whole this refresh: $e"
+              )
+              unavailable(summary, e.getClass.getSimpleName, version).toVector
+          }
         }
-        state match {
-          case Some(splice) => group.map(copy => copy -> splice(copy))
-          case None         => unavailable(summary, "plan_changed", version).toVector
-        }
-      } catch {
-        case NonFatal(e) =>
-          logWarning(s"[openivm-mv] ${input.meta.name} reads ${summary.inputs.mkString(", ")} whole this refresh: $e")
-          unavailable(summary, e.getClass.getSimpleName, version).toVector
-      }
-    }
+      } finally imagesAt.valuesIterator.foreach(_.unpersist())
     Try(fs.listStatus(root).toSeq).getOrElse(Nil).foreach { folder =>
       if (folder.isDirectory && !signed.exists(_._3 == folder.getPath.getName)) delete(spark, fs, folder.getPath)
     }
@@ -1253,7 +1329,8 @@ private[commands] object MaintainedReads extends Logging {
       policy: Policy,
       dir: Path,
       fs: FileSystem,
-      recorded: mutable.ArrayBuffer[Outcome]
+      recorded: mutable.ArrayBuffer[Outcome],
+      imagesAt: mutable.Map[(String, Long), DataFrame]
   ): Option[(Summary, Aggregate => LogicalPlan)] = {
     val spark = input.spark
     for {
@@ -1333,7 +1410,7 @@ private[commands] object MaintainedReads extends Logging {
         case Some((g, old, chain)) =>
           val write = if (deltas) Some((rows: DataFrame) => extend(chain, rows)) else None
           val bridged =
-            try bridge(input, summary, unbound, values, source, policy, g.version, old, save, write)
+            try bridge(input, summary, unbound, values, source, policy, g.version, old, save, imagesAt, write)
             catch {
               case NonFatal(e) if CdfChangeAvailability.isChangeDataUnavailable(e) => Left("history_unavailable")
               case NonFatal(e) =>
@@ -1377,7 +1454,10 @@ private[commands] object MaintainedReads extends Logging {
         case Key(j)   => column(s"k$j")
         case Value(i) => column(s"v$i")
       }
-      require(read.dataType == out.dataType, s"State column ${read.name} is ${read.dataType}, not ${out.dataType}")
+      require(
+        DataType.equalsIgnoreNullability(read.dataType, out.dataType),
+        s"State column ${read.name} is ${read.dataType}, not ${out.dataType}"
+      )
       Alias(read, out.name)(exprId = out.exprId, qualifier = out.qualifier, explicitMetadata = Some(out.metadata))
     }
     Project(projected, relation)

@@ -6,8 +6,10 @@ import org.openivm.spark.common.{
   DeltaSourcePolicy,
   FeatureGate,
   MvCatalog,
+  MvMetadata,
   OpenIvmInputRebaselineRequiredException,
-  RefreshPolicy
+  RefreshPolicy,
+  RetainedDeltaRows
 }
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
@@ -200,6 +202,57 @@ class SkippingInputResumeSpec extends IvmParitySpecBase("skipping-input-resume")
       mvDataVersion("sir_cine_missing_mv"),
       spark.table("sir_cine_missing_mv").collect().toVector
     ) shouldBe before
+  }
+
+  it("starts a fresh snapshot baseline only when a skipped file is missing and the operator opts in") {
+    val feed    = new Feed("sir_fresh")
+    val view    = "sir_fresh_mv"
+    val sqlBody = s"SELECT k, v FROM ${feed.input}"
+    val hash    = "0123456789abcdef0123456789abcdef"
+    def declare(): Unit = {
+      sql(
+        s"CREATE MATERIALIZED VIEW IF NOT EXISTS $view TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}'='$hash') " +
+          s"REFRESH POLICY INCREMENTAL STRICT AS $sqlBody"
+      ).collect()
+      ()
+    }
+    def guarded(): Unit = {
+      sql(s"REFRESH MATERIALIZED VIEW $view EXPECT QUERY HASH '$hash' IF EXISTS").collect()
+      ()
+    }
+    declare()
+    feed.skip("DELETE FROM $input WHERE k = 1")
+    feed.append("(3, 30)")
+    feed.compactAndVacuum()
+    refused(view)
+    intercept[Exception](declare()).getMessage should include("freshSnapshotOnExpiredSkip.enabled=true")
+    val id = MvCatalog.lookup(spark, TableIdentifier(view)).get.properties(MvMetadata.TargetDeltaTableIdKey)
+    MvCommandHelper.withSessionConf(
+      spark,
+      Map("spark.openivm.deltaInputs.freshSnapshotOnExpiredSkip.enabled" -> "true")
+    ) {
+      val stopped = new IllegalStateException("stopped before fresh snapshot publication")
+      CommandConcurrencyInjection.withBeforeRefreshFinalize(throw stopped) {
+        causes(intercept[Exception] { declare(); guarded() }) should contain(stopped)
+      }
+    }
+    val written = mvDataVersion(view)
+    val intent  = json.readTree(RetainedDeltaRows.pending(spark, view).get)
+    val point   = json.readTree(intent.get("cut").asText()).get("sources").get(0)
+    point.path("resumed").path("accepted_rows").asText() shouldBe "fresh_snapshot"
+    point.get("baseline_version").asLong() shouldBe point.get("version").asLong()
+    declare(); guarded()
+    mvDataVersion(view) shouldBe written
+    RetainedDeltaRows.pending(spark, view) shouldBe None
+    entry(view).get("baseline_version") shouldBe point.get("baseline_version")
+    assertMvCorrect(view, sqlBody)
+    val after = MvCatalog.lookup(spark, TableIdentifier(view)).get
+    after.refreshPolicy shouldBe RefreshPolicy.IncrementalStrict
+    after.properties(MvMetadata.TargetDeltaTableIdKey) shouldBe id
+    feed.skip("UPDATE $input SET v=200 WHERE k=2")
+    feed.append("(4, 40)")
+    declare(); guarded()
+    assertMvCorrect(view, "SELECT * FROM VALUES (2,20),(3,30),(4,40) AS t(k,v)")
   }
 
   it("merges a copy of a skip-listed input with its current snapshot when it resumes the input") {

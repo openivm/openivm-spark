@@ -14,7 +14,7 @@ class RestatementFastPathCdfSpec extends IvmParitySpecBase("restatement-fast-pat
   override protected def extraSparkConf: Map[String, String] = Map(
     FeatureGate.StateSyncAsyncEnabledKey -> "false",
     FeatureGate.ProfileRefreshKey        -> "true"
-  )
+  ) ++ DeltaLogListings.SparkConf
 
   private val hash      = "0123456789abcdef0123456789abcdef"
   private val keyed     = """["k"]"""
@@ -82,6 +82,25 @@ class RestatementFastPathCdfSpec extends IvmParitySpecBase("restatement-fast-pat
     val (steps, _) = created(profiled("rfp_type")(restate("rfp_type", query)))
     steps should contain(discovery)
     steps should not contain fast
+  }
+
+  it("bounds target log listings when a client restates and refreshes an unchanged STRICT projection") {
+    sql("CREATE TABLE rfp_quiet_src (k INT) USING DELTA")
+    sql("INSERT INTO rfp_quiet_src VALUES (1)")
+    val query = "SELECT k FROM rfp_quiet_src"
+    def declare(): Unit = sql(
+      s"CREATE MATERIALIZED VIEW IF NOT EXISTS rfp_quiet TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}' = " +
+        s"'$hash') REFRESH POLICY INCREMENTAL STRICT AS $query"
+    ).collect()
+    declare()
+    refreshMv("rfp_quiet")
+    val (_, createdLogs)   = DeltaLogListings.counted(declare())
+    val (_, refreshedLogs) = DeltaLogListings.counted(refreshMv("rfp_quiet"))
+    createdLogs("rfp_quiet") should be <= 7
+    refreshedLogs("rfp_quiet") should be <= 11
+    sql("INSERT INTO rfp_quiet_src VALUES (2)")
+    refreshMv("rfp_quiet")
+    assertMvCorrect("rfp_quiet", query)
   }
 
   it("returns an unchanged restatement without discovery or locks, and the view keeps refreshing exactly") {

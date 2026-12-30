@@ -35,7 +35,10 @@ versions. An error while reading the rows it compares fails the statement.
   refresh that committed the view's current version published its evidence
   with that version.
 - Run VERIFY in a session with that refresh's Spark version, SQL settings and
-  `spark.sql.session.timeZone`.
+  `spark.sql.session.timeZone`. New evidence excludes options of registered
+  catalogs the defining query can be proven not to read. Catalog registrations,
+  options of catalogs the query reads, and ambiguous dependencies remain
+  guarded. Older evidence retains its original settings comparison.
 - Name the view as `REFRESH` would. That includes the internal database a
   managed lakehouse reports for a schema, and a bare name in that database.
 

@@ -2,7 +2,7 @@ package org.openivm.spark.parity
 
 import org.apache.spark.sql.DataFrame
 import org.openivm.spark.commands.MaterializedViewLifecycle
-import org.openivm.spark.common.{DecimalSumOverflowException, FeatureGate, MvCatalog}
+import org.openivm.spark.common.{ChangeFeedMode, DecimalSumOverflowException, FeatureGate, MvCatalog}
 import org.openivm.spark.parity.DecimalOverflowRefreshScenarios.Column
 import org.openivm.spark.parity.base.{CdfMode, InterceptMode, IvmParityMode, IvmParitySpecBase}
 
@@ -105,8 +105,9 @@ abstract class DecimalOverflowRefreshScenarios(name: String) extends IvmParitySp
                 case Recomputed => (outcome, end) shouldBe (("full_refresh_executed", start + 1))
                 case Applied    => (outcome, end) shouldBe (("incremental_executed", start + 1))
                 case _ =>
-                  Set("incremental_executed", "no_pending_deltas", "cdf_net_zero_skip") should contain(outcome)
-                  end should be <= start + 1
+                  val expected =
+                    if (changeFeedMode == ChangeFeedMode.Intercept) "runtime_empty_delta_skip" else "cdf_net_zero_skip"
+                  (outcome, end) shouldBe ((expected, start))
               }
               sameRows(spark.table(mv), spark.sql(select))
           }

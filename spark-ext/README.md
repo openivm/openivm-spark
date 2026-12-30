@@ -53,12 +53,37 @@ PARTITIONED BY (sale_day)
 AS SELECT sale_day, SUM(amount) AS total FROM sales GROUP BY sale_day;
 ```
 
+For a ranked daily snapshot, include the exposed `DATE` in the window's
+`PARTITION BY`. When a skip-listed input appends a single new day and a
+moving lower date bound expires old days, refresh can replace those days
+in one Delta write (`calendar_window_new_day`). If the day already has rows,
+the existing key repair still applies. For ordinary source CDF and direct
+Delta subscriptions, the repair publishes only the difference between the old and new output bags:
+unchanged ranks produce no change-feed events, and duplicate changes retain
+their multiplicity. Replacement change files are written only when identical
+delete/insert images cancel; otherwise the repair retains Delta's original
+change feed, without a second writer. On an unpartitioned target Delta may
+copy unchanged rows from mixed files; declare `PARTITIONED BY (sale_day)` on
+the view itself when daily partitions fit the workload. Refresh does not
+change an existing target's layout.
+
 The optional `openivm.contract.notNullColumns` property declares physical
 Delta `NOT NULL` constraints. Its value is a JSON array of distinct, top-level
 output names. The initial load and subsequent writes must satisfy those
 constraints. A contracted load uses a typed Delta table before inserting data;
 an interrupted, unsealed load is never reused as a completed MV. Without this
 property, ordinary Delta CTAS nullability is unchanged.
+
+For a fresh path-based CREATE over a `skipChangeCommits` input, the writer
+reserves the definition, Delta table ID and transaction before writing rows.
+If the driver loses that initial commit before publishing or certifying the
+view, repeating the same `CREATE MATERIALIZED VIEW IF NOT EXISTS` rebuilds
+it from fresh inputs. The reservation is not permission to adopt the rows.
+Another registration, an unmarked file, a later commit or a missing receipt
+prevents removal. Managed-catalog CTAS keeps its catalog-specific lifecycle.
+Location checks include the target catalog's namespace and table inventory,
+even when it is not the current catalog. Overlapping locations and unreadable
+or location-opaque entries still prevent reservation or reclamation.
 
 ## License
 

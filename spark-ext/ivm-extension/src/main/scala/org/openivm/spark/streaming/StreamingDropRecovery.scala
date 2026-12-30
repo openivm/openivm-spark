@@ -1,7 +1,8 @@
 package org.openivm.spark.streaming
 
-import com.fasterxml.jackson.databind.{JsonNode, ObjectMapper}
+import com.fasterxml.jackson.databind.{DeserializationFeature, JsonNode, ObjectMapper}
 import org.apache.hadoop.fs.Path
+import org.apache.spark.internal.Logging
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.delta.DeltaLog
 import org.openivm.spark.common.{
@@ -20,7 +21,7 @@ import scala.util.control.NonFatal
 /** The checkpoint archive is independent of both the catalog and a restored dependency snapshot.
   * Keep the exact reverse edges outside the deletion root until their witnesses have been retired.
   */
-private[streaming] object StreamingDropRecovery {
+private[streaming] object StreamingDropRecovery extends Logging {
   import StreamingTableDefinition.sha256
   import StreamingTableErrors.invalid
   import StreamingTableMetadata._
@@ -80,14 +81,8 @@ private[streaming] object StreamingDropRecovery {
       StreamingDependencyCatalog.lookup(spark, canonicalIdentity(spark, name)).exists { record =>
         val target     = targetOf(spark, record)
         val checkpoint = new Path(target.checkpointLocation)
-        val dir        = archivePath(spark, target, archiveRoot(spark, target.name))
-        val fs         = dir.getFileSystem(spark.sessionState.newHadoopConf())
-        !checkpoint.getFileSystem(spark.sessionState.newHadoopConf()).exists(checkpoint) && fs.exists(dir) &&
-        fs.listStatus(dir).exists { status =>
-          val file = new Path(status.getPath, ArchiveEventFile)
-          status.isDirectory && status.getPath.getName.matches(s"$CheckpointDirectory-[0-9]+") && fs.exists(file) &&
-          sameGeneration(parse(readText(fs, file), file), target)
-        }
+        !checkpoint.getFileSystem(spark.sessionState.newHadoopConf()).exists(checkpoint) &&
+        uniqueGenerationArchive(spark, target, archiveRoot(spark, target.name)).nonEmpty
       }
 
   def requireNoPendingDrop(spark: SparkSession, identity: String): Unit =
@@ -338,7 +333,7 @@ private[streaming] object StreamingDropRecovery {
       invalid(s"Rebuild archive changed during DROP of ${target.sqlIdentifier}")
     if (
       legacyReset.nonEmpty && archived.isEmpty &&
-      uniqueArchive(spark, archivePath(spark, target, root))((event, _) => sameGeneration(event, target)).nonEmpty
+      uniqueGenerationArchive(spark, target, root).nonEmpty
     )
       invalid(s"Conflicting live and archived DROP generation for ${target.sqlIdentifier}")
     val drop = Drop(
@@ -365,7 +360,7 @@ private[streaming] object StreamingDropRecovery {
       invalid(s"Reset journal disappeared during DROP of ${target.sqlIdentifier}")
     if (prior.isEmpty) archived.foreach(verifyArchive(spark, drop, _))
     if (!registered) {
-      if (spark.streams.active.exists(q => Option(q.name).exists(target.matchesQueryName)))
+      if (StreamingTableRegistry.activeQueries(spark).exists(q => Option(q.name).exists(target.matchesQueryName)))
         invalid(s"Cannot verify an active writer for unlinked target ${target.sqlIdentifier}")
       verifyResidue(spark, drop)
     }
@@ -407,7 +402,7 @@ private[streaming] object StreamingDropRecovery {
     checkArchiveDestination(spark, dest.toString, Seq(target.dataPath))
     if (
       !sameGeneration(event, target) ||
-      (archived.isEmpty && (fs.exists(dest) || uniqueArchive(spark, dir)((e, _) => sameGeneration(e, target)).nonEmpty))
+      (archived.isEmpty && (fs.exists(dest) || uniqueGenerationArchive(spark, target, root).nonEmpty))
     ) refuse()
 
     // Clearing the last journal copy precedes retiring the DROP ticket. Even in that
@@ -512,7 +507,11 @@ private[streaming] object StreamingDropRecovery {
     dest
   }
 
-  private def uniqueArchive(spark: SparkSession, dir: Path)(matches: (JsonNode, Path) => Boolean): Option[Path] = {
+  private def uniqueArchive(
+      spark: SparkSession,
+      dir: Path,
+      unrelated: Path => Boolean = _ => false
+  )(matches: (JsonNode, Path) => Boolean): Option[Path] = {
     val fs = dir.getFileSystem(spark.sessionState.newHadoopConf())
     if (!fs.exists(dir)) return None
     val found = fs
@@ -522,7 +521,17 @@ private[streaming] object StreamingDropRecovery {
       .map(_.getPath)
       .filter { candidate =>
         val file = new Path(candidate, ArchiveEventFile)
-        fs.exists(file) && matches(parse(readText(fs, file), file), candidate)
+        fs.exists(file) && {
+          val text = readText(fs, file)
+          val event =
+            try Some(parse(text, file))
+            catch {
+              case NonFatal(_) if unrelated(candidate) =>
+                logWarning(s"Keeping malformed archive event $file for a different verified streaming generation")
+                None
+            }
+          event.exists(matches(_, candidate))
+        }
       }
       .take(2)
       .toVector
@@ -530,8 +539,34 @@ private[streaming] object StreamingDropRecovery {
     found.headOption
   }
 
+  private def uniqueGenerationArchive(
+      spark: SparkSession,
+      target: StreamingTableTarget,
+      root: String
+  ): Option[Path] =
+    uniqueArchive(
+      spark,
+      archivePath(spark, target, root),
+      candidate => {
+        val path = new Path(candidate, s"$OpenIvmDirectory/$DefinitionFile")
+        val fs   = path.getFileSystem(spark.sessionState.newHadoopConf())
+        if (fs.getFileLinkStatus(candidate).isSymlink || !fs.exists(path) || !fs.getFileLinkStatus(path).isFile) false
+        else {
+          val text = readText(fs, path)
+          json.reader().withFeatures(DeserializationFeature.FAIL_ON_TRAILING_TOKENS).readTree(text)
+          val manifest = parseManifest(text, target.sqlIdentifier)
+          val owner    = manifest.target
+          // Only an intact definition of another physical generation can exclude a malformed event.
+          manifest.formatVersion == StreamingTableDefinition.FormatVersion &&
+          json.readTree(manifest.semanticJson).path("targetIdentity").asText() == target.identity &&
+          owner.identity == target.identity && owner.dataPath == target.dataPath &&
+          owner.deltaTableId != target.deltaTableId && owner.tableId != target.tableId
+        }
+      }
+    )((event, _) => sameGeneration(event, target))
+
   private def findArchive(spark: SparkSession, target: StreamingTableTarget, root: String): Path =
-    uniqueArchive(spark, archivePath(spark, target, root))((event, _) => sameGeneration(event, target))
+    uniqueGenerationArchive(spark, target, root)
       .getOrElse(invalid(s"Missing $DefinitionFile and no unique DROP archive for ${target.sqlIdentifier}"))
 
   // A v1 retry chose a fresh timestamp for the move, but kept the failed attempt's event.

@@ -19,7 +19,7 @@ import org.apache.spark.sql.delta.actions.{
   SetTransaction
 }
 import org.apache.spark.sql.types.{DataType, StructType}
-import org.openivm.spark.analyzer.SourceChangeLedger
+import org.openivm.spark.analyzer.{DeltaWriteTransactions, SourceChangeLedger}
 import org.openivm.spark.common._
 
 import scala.jdk.CollectionConverters._
@@ -1434,21 +1434,42 @@ private[commands] object DeltaInputRefresh {
     }
     if (rebuild.isEmpty) proveExact
     var cut = rebuild.getOrElse(profile.timeStep("delta_input_cut") {
-      DeltaInputs.collect(
-        spark,
-        meta,
-        query,
-        pinned,
-        previousMicros,
-        program,
-        snapshot,
-        winner,
-        checkWinner,
-        legacyExact,
-        exactText = exact.nonEmpty,
-        staging = Some(staging),
-        resume = resume
-      )
+      try
+        DeltaInputs.collect(
+          spark,
+          meta,
+          query,
+          pinned,
+          previousMicros,
+          program,
+          snapshot,
+          winner,
+          checkWinner,
+          legacyExact,
+          exactText = exact.nonEmpty,
+          staging = Some(staging),
+          resume = resume
+        )
+      catch {
+        case failure: OpenIvmInputRebaselineRequiredException
+            if !unproven && !replaced && failure.getCause.isInstanceOf[DeltaInputs.MissingDeltaInputHistoryException] &&
+              spark.conf.get(FeatureGate.FreshSnapshotOnExpiredSkipKey, "false").toBoolean =>
+          requireStrictReads()
+          DeltaInputs
+            .freshAfterExpiredSkip(
+              spark,
+              meta,
+              snapshot,
+              query,
+              pinned,
+              previousMicros,
+              program,
+              winner,
+              checkWinner,
+              legacyExact
+            )
+            .getOrElse(throw failure)
+      }
     })
     // A complete snapshot rebuild replaces the old baseline; other cuts still prove it.
     if (!replaced && !cut.recoveryReason.exists(Set("delta_input_history_rebuilt", StateLag, Resumed))) {
@@ -1610,7 +1631,7 @@ private[commands] object DeltaInputRefresh {
             // none, and the next refresh publishes the write from it (see `committedIntent`).
             RefreshCommitEvidence.withIntent(spark, intent) {
               withTransaction(spark, txn) {
-                update.write()
+                DeltaWriteTransactions.fenced(ready)(update.write())
               }
             }
           }

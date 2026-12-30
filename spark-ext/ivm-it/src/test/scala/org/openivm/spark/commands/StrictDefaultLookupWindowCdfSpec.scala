@@ -395,6 +395,13 @@ class StrictDefaultLookupWindowCdfSpec extends IvmParitySpecBase("strict-default
     assertMvCorrect(s"${f.p}_consumer", consumer(s"(${f.sql}) AS v"))
   }
 
+  private def profileSteps(row: Row): Map[String, String] =
+    RefreshProfileCatalog
+      .scanAll(spark)
+      .filter(_.refreshId == row.getAs[String]("refresh_id"))
+      .map(s => s.stepName -> s.detail)
+      .toMap
+
   /** Refresh incrementally, compare the view, its signed CDF and its consumer, and return its profile steps. */
   private def refresh(f: Fixture, bound: Option[String] = None): Map[String, String] = {
     val start = mvDataVersion(f.view)
@@ -403,11 +410,7 @@ class StrictDefaultLookupWindowCdfSpec extends IvmParitySpecBase("strict-default
     row.getAs[String]("reason") shouldBe "window_partition_keys"
     assertMvCorrect(f.view, f.sql)
     assertReplay(f, start)
-    val steps = RefreshProfileCatalog
-      .scanAll(spark)
-      .filter(_.refreshId == row.getAs[String]("refresh_id"))
-      .map(s => s.stepName -> s.detail)
-      .toMap
+    val steps = profileSteps(row)
     val scope = steps.getOrElse("window_execution_scope", "")
     bound.foreach { predicate =>
       val owners = defaultOwners(f, predicate)
@@ -499,9 +502,18 @@ class StrictDefaultLookupWindowCdfSpec extends IvmParitySpecBase("strict-default
     val latest = "int_engagement_version_latest" -> "engagement_path_norm = 'path-4'"
     val older  = defaultChanges(f, publicDefaults :+ latest)
     older should include("int_engagement_version_latest default[delete=1,insert=1]")
-    val restated = withClue(s"older row: $older: ")(refresh(f))
-    restated.get("window_execution_scope") shouldBe Some("scope=affected_partitions;changed_keys=0;selected_rows=0")
-    routes(f, restated) shouldBe Map("ranked" -> ranked, "netted" -> Set("dim_product_tier", "dim_product_version"))
+    val restated = withClue(s"older row: $older: ") {
+      val start = mvDataVersion(f.view)
+      val row   = refreshView(f)
+      row.getAs[String]("outcome") shouldBe "runtime_empty_delta_skip"
+      row.getAs[String]("reason") shouldBe null
+      assertMvCorrect(f.view, f.sql)
+      assertReplay(f, start)
+      profileSteps(row)
+    }
+    restated.getOrElse("runtime_empty_delta_skip", "") should endWith(";signal=limit1_empty")
+    restated.get("window_execution_scope") shouldBe None
+    restated.get("window_lookup_net") shouldBe None
     mvDataVersion(f.view) shouldBe written
 
     // Existing values only: a later version for some paths, with known tiers and versions.

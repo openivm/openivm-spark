@@ -14,11 +14,10 @@ import java.util.concurrent.atomic.AtomicLong
 class AppendStateSummarySpec extends IvmParitySpecBase("append-state-summary") with CdfMode {
   override protected def sparkMaster: String = "local[2]"
   override protected def extraSparkConf: Map[String, String] = Map(
-    FeatureGate.ProfileRefreshKey              -> "true",
-    FeatureGate.StateSyncAsyncEnabledKey       -> "false",
-    FeatureGate.DeltaAutoCompactKey            -> "false",
-    FeatureGate.AppendStateSummariesEnabledKey -> "true",
-    "spark.sql.session.timeZone"               -> "UTC"
+    FeatureGate.ProfileRefreshKey        -> "true",
+    FeatureGate.StateSyncAsyncEnabledKey -> "false",
+    FeatureGate.DeltaAutoCompactKey      -> "false",
+    "spark.sql.session.timeZone"         -> "UTC"
   )
 
   private val json    = new ObjectMapper()
@@ -70,14 +69,16 @@ class AppendStateSummarySpec extends IvmParitySpecBase("append-state-summary") w
 
   // Each machine's latest operating system, latest positive core count and latest known version, from separately
   // filtered rows joined on the machine.
-  private def current(source: String): String =
+  private def current(source: String, tagged: Boolean = false): String = {
+    val tag     = if (tagged) ", 'kind', 'observed'" else ""
+    val display = if (tagged) ", b.winner.kind AS observation_kind" else ""
     s"""WITH candidates AS (
        |  SELECT arm AS arm_id, os AS os_name, version AS os_version, cores AS physical_cores, seq AS sequence_number,
        |    CAST(id AS STRING) AS notification_id, NAMED_STRUCT('seq', seq, 'id', CAST(id AS STRING)) AS selection_rank
        |  FROM $source
        |), base_rows AS (
        |  SELECT arm_id, MAX_BY(NAMED_STRUCT('os_name', os_name, 'os_version', os_version,
-       |    'sequence_number', sequence_number), STRUCT(selection_rank, *)) AS winner
+       |    'sequence_number', sequence_number$tag), STRUCT(selection_rank, *)) AS winner
        |  FROM candidates GROUP BY arm_id
        |), physical_rows AS (
        |  SELECT arm_id, MAX_BY(NAMED_STRUCT('physical_cores', physical_cores, 'sequence_number', sequence_number),
@@ -90,9 +91,10 @@ class AppendStateSummarySpec extends IvmParitySpecBase("append-state-summary") w
        |)
        |SELECT b.arm_id, b.winner.os_name AS os_name, b.winner.os_version AS os_version,
        |  b.winner.sequence_number AS selected_sequence_number, p.winner.physical_cores AS physical_cores,
-       |  v.version_name, v.version_sequence
+       |  v.version_name, v.version_sequence$display
        |FROM base_rows AS b LEFT JOIN physical_rows AS p ON b.arm_id = p.arm_id
        |LEFT JOIN version_rows AS v ON b.arm_id = v.arm_id""".stripMargin
+  }
 
   private val machines = "(id BIGINT, arm STRING, os STRING, version STRING, cores BIGINT, seq BIGINT)"
 
@@ -130,18 +132,23 @@ class AppendStateSummarySpec extends IvmParitySpecBase("append-state-summary") w
     assertMvCorrect("apss_current", current("apss_ledger"))
   }
 
-  it("reads the appended reports and its summaries, not the reports' history") {
+  it("builds nested winner summaries by default and bounds subsequent refresh reads") {
     sql(s"CREATE TABLE apss_history $machines USING DELTA")
     report(Seq("apss_history"), 0L, 6000L, 20, "id", "id % 11")
-    create("apss_latest", current(s"apss_history $options"))
+    create("apss_latest", current(s"apss_history $options", tagged = true))
     report(Seq("apss_history"), 6000L, 6040L, 25, "id", "id % 13")
-    appendState(refresh("apss_latest")) shouldBe "summarized"
-    report(Seq("apss_history"), 6040L, 6080L, 25, "id", "id % 13")
-    var evidence: JsonNode = null
-    val read               = rowsRead { evidence = refresh("apss_latest") }
-    summaries(evidence) shouldBe Seq.fill(3)("updated")
-    assertMvCorrect("apss_latest", current("apss_history"))
-    withClue(s"rows read: $read; ")(read should be < 1000L)
+    val cold = refresh("apss_latest")
+    appendState(cold) shouldBe "summarized"
+    summaries(cold) shouldBe Seq.fill(3)("rebuilt:no_state")
+    assertMvCorrect("apss_latest", current("apss_history", tagged = true))
+    for (from <- Seq(6040L, 6080L)) {
+      report(Seq("apss_history"), from, from + 40L, 25, "id", "id % 13")
+      var evidence: JsonNode = null
+      val read               = rowsRead { evidence = refresh("apss_latest") }
+      summaries(evidence) shouldBe Seq.fill(3)("updated")
+      assertMvCorrect("apss_latest", current("apss_history", tagged = true))
+      withClue(s"rows read: $read; ")(read should be < 1000L)
+    }
   }
 
   it("keeps the earliest row per key of a MIN_BY") {

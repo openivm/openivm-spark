@@ -1,6 +1,6 @@
 package org.openivm.spark.commands
 
-import org.apache.spark.sql.{DataFrame, SparkSession}
+import org.apache.spark.sql.{Column, DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.expressions.{Cast, ReplicateRows}
 import org.apache.spark.sql.catalyst.optimizer.InlineCTE
 import org.apache.spark.sql.catalyst.plans.logical.{Generate, LogicalPlan}
@@ -76,11 +76,24 @@ private[commands] object NetProjection {
     * rebuilt a string from malformed UTF-8 wrote U+FFFD over bytes the images need not share, so a value holding
     * U+FFFD always stays. Without a change type, or with a column it cannot compare exactly, `rows` stays whole.
     */
-  def withoutCancelledImages(rows: DataFrame, columns: Seq[String]): DataFrame = {
+  def withoutCancelledImages(rows: DataFrame, columns: Seq[String]): DataFrame =
+    if (!rows.columns.contains("_change_type")) rows
+    else withoutCancelledImages(rows, columns, changeWeight)
+
+  def withoutCancelledSignedImages(rows: DataFrame, columns: Seq[String]): DataFrame =
+    if (!rows.columns.contains(SignColumn)) rows
+    else
+      withoutCancelledImages(
+        rows,
+        columns,
+        coalesce(col(SignColumn).cast("decimal(38,0)"), raise_error(lit("Invalid signed change image")))
+      )
+
+  private def withoutCancelledImages(rows: DataFrame, columns: Seq[String], weight: Column): DataFrame = {
     val names  = columns.map(_.toLowerCase(java.util.Locale.ROOT)).distinct
     val fields = names.flatMap(n => rows.schema.fields.find(_.name.toLowerCase(java.util.Locale.ROOT) == n))
     if (
-      names.isEmpty || fields.size != names.size || !rows.columns.contains("_change_type") ||
+      names.isEmpty || fields.size != names.size ||
       !fields.forall(f => CdfNetChangeGrouping.supports(f.dataType))
     ) rows
     else {
@@ -92,7 +105,7 @@ private[commands] object NetProjection {
       val rebuilt = fields.collect {
         case f if f.dataType == StringType => coalesce(instr(col(quote(f.name)), Replacement) > 0, lit(false))
       }
-      val balance = sum(changeWeight).over(Window.partitionBy(fields.map(CdfNetChangeGrouping.key): _*))
+      val balance = sum(weight).over(Window.partitionBy(fields.map(CdfNetChangeGrouping.key): _*))
       rows.withColumn(net, balance).where(rebuilt.foldLeft(col(net) =!= 0)(_ || _)).drop(net)
     }
   }
@@ -114,8 +127,21 @@ private[commands] object NetProjection {
     else signed(spark, plan, Seq(source), _ => read, CdfNetChangeGrouping.supports)
   } catch { case NonFatal(_) => None }
 
+  def images(net: DataFrame): DataFrame = {
+    val weight = col(SignColumn)
+    val data   = net.schema.fieldNames.toSeq.filterNot(_ == SignColumn).map(n => col(quote(n)))
+    expand(
+      net.select(
+        data ++ Seq(
+          when(weight > 0L, lit("insert")).otherwise(lit("delete")).as("_change_type"),
+          org.apache.spark.sql.functions.abs(weight).as(SignColumn)
+        ): _*
+      )
+    )
+  }
+
   // Spark's EXCEPT ALL generator. Avoid materializing an array of row indices.
-  private def expand(rows: DataFrame): DataFrame = {
+  private[commands] def expand(rows: DataFrame): DataFrame = {
     val input     = rows.queryExecution.analyzed
     val fields    = input.output.dropRight(1)
     val generator = ReplicateRows(Cast(input.output.last, LongType) +: fields)

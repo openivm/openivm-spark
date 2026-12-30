@@ -158,6 +158,7 @@ class OpenIvmIncrementalSnapshotSpec extends AnyFunSpec with Matchers {
       f.write("empty", Array.emptyByteArray)
       val first = f.publish("first")
       first.uploadedObjects shouldBe 4L
+      first.readBackBytes shouldBe first.uploadedBytes
       val identical = f.publish("same", f.files.reverse.toVector)
       identical.uploadedBytes shouldBe 0L
       identical.reusedBytes shouldBe first.uploadedBytes

@@ -210,7 +210,10 @@ private[spark] object RetainedFloor {
 
 private[spark] object RetainedProjection extends PredicateHelper {
   private def stable(term: Expression): Boolean =
-    AppendOnlyProjection.rowLocal(term) && !term.exists(FullSourceSnapshot.changesWithoutCommit)
+    // OuterReference is a leaf and is not in references: a correlated condition cannot filter an input in isolation.
+    AppendOnlyProjection.rowLocal(term) && !term.exists(e =>
+      e.isInstanceOf[OuterReference] || FullSourceSnapshot.changesWithoutCommit(e)
+    )
 
   // NULLIF renders its original parameters but Catalyst traverses only its replacement.
   // Bind both so the displayed, hashed predicate describes the executed leaf predicate.

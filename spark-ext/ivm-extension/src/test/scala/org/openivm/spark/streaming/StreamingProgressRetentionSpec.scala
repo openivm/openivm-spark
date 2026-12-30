@@ -71,7 +71,7 @@ class StreamingProgressRetentionSpec extends AnyFunSpec with StreamingTableTestF
               options = Map("onQueryChange" -> "rebuild")
             )
           }.getMessage should include(retentionKey)
-          spark.streams.get(first.queryId.get).isActive shouldBe true
+          StreamingTableRegistry.queryById(spark, first.queryId.get).get.isActive shouldBe true
           StreamingTableMetadata.resolveDeltaTarget(spark, Seq(target), true) shouldBe before
           StreamingTableMetadata.pendingResetIntent(spark, before.identity) shouldBe None
           archivedCheckpoints(before) shouldBe empty

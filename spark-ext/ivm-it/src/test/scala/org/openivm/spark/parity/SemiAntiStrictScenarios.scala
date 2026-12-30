@@ -396,13 +396,6 @@ abstract class AntiJoinStrictScenarios extends SemiAntiStrictScenarios("anti-joi
       "('a', 1, 1), (NULL, 2, 1), ('z', 9, 1)"
     )
     val refused = Seq(
-      "sas_tested_column" ->
-        (s"SELECT x.k, x.k2 FROM $a x LEFT JOIN (SELECT DISTINCT k AS key, 1 AS seen FROM $b) y ON x.k = y.key " +
-          "WHERE y.seen IS NULL", "y.seen IS NULL tests a column that the LEFT JOIN to y doesn't compare"),
-      "sas_tested_twice" ->
-        (s"SELECT x.k, x.v FROM $a x LEFT JOIN (SELECT DISTINCT k FROM $b) y ON x.k = y.k " +
-          s"LEFT JOIN (SELECT DISTINCT k FROM $b) z ON x.v = z.k WHERE y.k IS NULL AND z.k IS NULL",
-        "tests the right sides of 2 LEFT JOINs for NULL"),
       "sas_tested_tables" ->
         (s"SELECT x.k, x.v FROM $a x LEFT JOIN $b y ON x.k = y.k LEFT JOIN $b z ON x.v = z.k " +
           "WHERE y.k IS NULL AND z.k IS NULL", "tests the right sides of 2 LEFT JOINs for NULL")
@@ -440,6 +433,50 @@ abstract class AntiJoinStrictScenarios extends SemiAntiStrictScenarios("anti-joi
     }
   }
 
+  itCdf("maintains a non-key NULL test over a deduplicated lookup by refreshing affected rows") {
+    val (a, b) = inputs(
+      "sas_marker",
+      "('a', 10, 'one'), ('b', 20, 'two'), ('c', 30, 'three'), ('d', 40, 'four'), ('e', NULL, 'null')",
+      "('r', 99, 1), ('null', NULL, 2)"
+    )
+    val query =
+      s"SELECT x.k, x.v FROM $a x LEFT JOIN " +
+        s"(SELECT DISTINCT k2 AS lookup_key, 1 AS matched FROM $b) d ON x.k2 = d.lookup_key " +
+        "WHERE d.matched IS NULL"
+    val nonKeyMarker =
+      s"SELECT x.k, x.k2 FROM $a x LEFT JOIN (SELECT DISTINCT k AS key, 1 AS seen FROM $b) y ON x.k = y.key " +
+        "WHERE y.seen IS NULL"
+    val multiMarker =
+      s"SELECT x.k, x.v FROM $a x LEFT JOIN (SELECT DISTINCT k FROM $b) y ON x.k = y.k " +
+        s"LEFT JOIN (SELECT DISTINCT k FROM $b) z ON x.v = z.k WHERE y.k IS NULL AND z.k IS NULL"
+    maintained(
+      (a, b),
+      Seq(
+        "sas_marker_view"   -> query,
+        "sas_tested_column" -> nonKeyMarker,
+        "sas_tested_twice"  -> multiMarker
+      ),
+      Seq(
+        "UPDATE sas_marker_b SET k2 = 40 WHERE k = 'r'",
+        "UPDATE sas_marker_b SET k2 = 99 WHERE k = 'r'",
+        "INSERT INTO sas_marker_b VALUES ('s', 20, 1), ('t', 20, 2)",
+        "DELETE FROM sas_marker_b WHERE k = 's'",
+        "DELETE FROM sas_marker_b WHERE k = 't'",
+        "DELETE FROM sas_marker_b WHERE k = 'r'"
+      )
+    )
+  }
+
+  itIntercept("keeps refusing a non-key NULL test without proven affected-key maintenance") {
+    val (a, b) = inputs("sas_marker_intercept", "('a', 10, 'one')", "('r', 99, 1)")
+    val query =
+      s"SELECT x.k, x.v FROM $a x LEFT JOIN " +
+        s"(SELECT DISTINCT k2 AS lookup_key, 1 AS matched FROM $b) d ON x.k2 = d.lookup_key " +
+        "WHERE d.matched IS NULL"
+    val error = intercept[AnalysisException](create("sas_marker_intercept_view", query))
+    error.getMessage should include("tests a column that the LEFT JOIN")
+  }
+
   it("maintains DISTINCT and GROUP BY over two anti-joins by recomputing each group a change reaches") {
     val (a, b) = inputs(
       "sas_two",
@@ -471,6 +508,62 @@ abstract class AntiJoinStrictScenarios extends SemiAntiStrictScenarios("anti-joi
     )
   }
 
+  itCdf("maintains several row-level anti-joins against deduplicated lookups") {
+    val (a, b) = inputs(
+      "sas_multi_cdf",
+      "('a', 1, 'x'), ('a', 2, 'y'), ('b', 3, 'z'), ('c', 4, 'w'), ('d', NULL, 'n'), ('e', 5, 'q')",
+      "('q', 9, 1)"
+    )
+    val markerQuery =
+      s"SELECT x.k, x.k2, x.v FROM $a x " +
+        s"LEFT JOIN (SELECT DISTINCT k AS j FROM $b) y ON x.k = y.j " +
+        s"LEFT JOIN (SELECT DISTINCT k2 AS c FROM $b) z ON x.k2 = z.c " +
+        "WHERE y.j IS NULL AND z.c IS NULL"
+    val existsQuery =
+      s"SELECT x.k, x.k2, x.v FROM $a x WHERE NOT EXISTS (SELECT 1 FROM $b y WHERE y.k = x.k) " +
+        s"AND NOT EXISTS (SELECT 1 FROM $b z WHERE z.k2 = x.k2)"
+    maintained(
+      (a, b),
+      Seq("sas_multi_markers" -> markerQuery, "sas_multi_exists" -> existsQuery),
+      Seq(
+        "INSERT INTO sas_multi_cdf_b VALUES ('zz', 1, 1), ('zz', 1, 2)",
+        "INSERT INTO sas_multi_cdf_b VALUES ('zz', 2, 1)",
+        "UPDATE sas_multi_cdf_b SET k2 = 3 WHERE k2 = 1",
+        "INSERT INTO sas_multi_cdf_b VALUES ('c', 7, 1)",
+        "INSERT INTO sas_multi_cdf_a VALUES ('f', 9, 'p'), ('g', 8, 'r')",
+        "UPDATE sas_multi_cdf_a SET k2 = 6 WHERE k = 'b'",
+        "INSERT INTO sas_multi_cdf_b VALUES (NULL, NULL, 1)",
+        "INSERT INTO sas_multi_cdf_a VALUES ('h', NULL, 's'), ('i', 2, 't')",
+        "DELETE FROM sas_multi_cdf_b WHERE k = 'zz' AND k2 = 1",
+        "DELETE FROM sas_multi_cdf_a WHERE k = 'a' AND k2 = 1",
+        "UPDATE sas_multi_cdf_b SET k2 = 5 WHERE k = 'q'",
+        "DELETE FROM sas_multi_cdf_b"
+      )
+    )
+  }
+
+  itIntercept("keeps refusing multiple row-level anti-joins without CDF maintenance") {
+    val (a, b) = inputs("sas_multi_intercept", "('a', 1, 'x'), ('b', 2, 'y')", "('a', 1, 1)")
+    val query =
+      s"SELECT x.k, x.k2, x.v FROM $a x " +
+        s"LEFT JOIN (SELECT DISTINCT k AS j FROM $b) y ON x.k = y.j " +
+        s"LEFT JOIN (SELECT DISTINCT k2 AS c FROM $b) z ON x.k2 = z.c " +
+        "WHERE y.j IS NULL AND z.c IS NULL"
+    val error = intercept[AnalysisException](create("sas_multi_intercept_view", query))
+    error.getMessage should include("OPERATOR_NOT_INCREMENTALIZABLE")
+    error.getMessage should include("openivm-spark/issues/383")
+  }
+
+  itIntercept("keeps refusing multiple NOT EXISTS anti-joins without CDF maintenance") {
+    val (a, b) = inputs("sas_multi_exists_intercept", "('a', 1, 'x')", "('a', 1, 1)")
+    val query =
+      s"SELECT x.k FROM $a x WHERE NOT EXISTS (SELECT 1 FROM $b y WHERE y.k = x.k) AND " +
+        s"NOT EXISTS (SELECT 1 FROM $b z WHERE z.k2 = x.k2)"
+    val error = intercept[AnalysisException](create("sas_multi_exists_intercept_view", query))
+    error.getMessage should include("OPERATOR_NOT_INCREMENTALIZABLE")
+    error.getMessage should include("more than one anti-join or NOT IN")
+  }
+
   it("refuses semi-joins it can't keep exact, naming the reason and a fix") {
     val (a, b) = inputs("sas_refused", "('a', 1, 'x')", "('a', 1, 1)")
     Seq(
@@ -479,15 +572,13 @@ abstract class AntiJoinStrictScenarios extends SemiAntiStrictScenarios("anti-joi
       s"SELECT x.k FROM $a x WHERE x.v = 'q' OR x.k IN (SELECT k FROM $b)"        -> "through OR, NOT or CASE",
       s"SELECT x.k FROM $a x JOIN $b y ON x.k = y.k WHERE EXISTS (SELECT 1 FROM $b z WHERE z.k = x.k AND z.w = y.w)" ->
         "while it can filter only one table",
-      s"SELECT x.k FROM $a x WHERE (x.k, x.k2) NOT IN (SELECT k, k2 FROM $b)" -> "openivm-spark/issues/423",
+      s"SELECT x.v FROM $a x WHERE (x.k, x.k2) NOT IN (SELECT k, k2 FROM $b)" -> "openivm-spark/issues/423",
       s"SELECT x.k FROM $a x WHERE CAST(x.k2 AS DOUBLE) IN (SELECT CAST(w AS BIGINT) FROM $b)" ->
         "which can make two of them equal",
       s"SELECT x.k FROM $a x LEFT ANTI JOIN $b y ON x.k2 <=> y.k" -> "matches NULL to NULL with <=>",
       s"SELECT x.k FROM $a x WHERE x.k NOT IN (SELECT y.k FROM $b y WHERE y.k2 = x.k2)" ->
         "so each correlation's NULLs decide its result",
-      s"SELECT x.* FROM $a x LEFT ANTI JOIN $b y ON x.k IS NOT DISTINCT FROM y.k" -> "matches NULL to NULL with <=>",
-      (s"SELECT x.k FROM $a x WHERE NOT EXISTS (SELECT 1 FROM $b y WHERE y.k = x.k) AND " +
-        s"NOT EXISTS (SELECT 1 FROM $b z WHERE z.k2 = x.k2)") -> "more than one anti-join or NOT IN"
+      s"SELECT x.* FROM $a x LEFT ANTI JOIN $b y ON x.k IS NOT DISTINCT FROM y.k" -> "matches NULL to NULL with <=>"
     ).foreach { case (query, reason) =>
       withClue(query) {
         val error = intercept[AnalysisException](create("sas_refused_view", query))
@@ -512,4 +603,74 @@ abstract class AntiJoinStrictScenarios extends SemiAntiStrictScenarios("anti-joi
 class SemiJoinStrictSpec    extends SemiJoinStrictScenarios with InterceptMode
 class SemiJoinStrictCdfSpec extends SemiJoinStrictScenarios with CdfMode
 class AntiJoinStrictSpec    extends AntiJoinStrictScenarios with InterceptMode
-class AntiJoinStrictCdfSpec extends AntiJoinStrictScenarios with CdfMode
+class AntiJoinStrictCdfSpec extends AntiJoinStrictScenarios with CdfMode {
+  it("removes duplicate projected rows when a right coordinate becomes a wildcard") {
+    sql("CREATE TABLE sas_wild_l (a STRING, b INT, payload STRING) USING DELTA")
+    sql("CREATE TABLE sas_wild_r (i STRING, j INT, w INT) USING DELTA")
+    sql(
+      """INSERT INTO sas_wild_l VALUES ('a',NULL,'blocked'),('a',1,'same-owner-untouched'),
+        |('a',4,'same-owner-other'),('b',NULL,'duplicate'),('b',NULL,'duplicate'),
+        |(NULL,2,'null-left'),(NULL,NULL,'all-null'),('z',9,'untouched')""".stripMargin
+    )
+    sql("INSERT INTO sas_wild_r VALUES ('a',2,1),('a',2,2)")
+    val query =
+      """SELECT x.a AS owner,x.payload AS p FROM sas_wild_l x
+        |WHERE (x.a,x.b) NOT IN (SELECT y.i AS m,y.j AS n FROM sas_wild_r y)""".stripMargin
+    val view = "sas_wild_projected"
+    create(view, query)
+    assertMvCorrect(view, query)
+    Seq("DELETE FROM sas_wild_r WHERE w=1", "UPDATE sas_wild_r SET i=NULL WHERE w=2").foreach { change =>
+      sql(change)
+      val result = refresh(view)
+      withClue(s"after $change ($result): ") {
+        incremental should contain(result)
+        assertMvCorrect(view, query)
+      }
+    }
+    val before = mvDataVersion(view)
+    sql("UPDATE sas_wild_r SET j=4 WHERE w=2")
+    incremental should contain(refresh(view))
+    assertMvCorrect(view, query)
+    val changes = spark.read
+      .format("delta")
+      .option("readChangeFeed", "true")
+      .option("startingVersion", before + 1L)
+      .option("endingVersion", mvDataVersion(view))
+      .load(mvDataLocation(view))
+      .selectExpr("owner", "p", "_change_type")
+    val expected = spark.sql(
+      """SELECT * FROM VALUES ('a','same-owner-other','delete'),(CAST(NULL AS STRING),'null-left','insert')
+        |AS cd(owner,p,_change_type)""".stripMargin
+    )
+    changes.exceptAll(expected).count() shouldBe 0L
+    expected.exceptAll(changes).count() shouldBe 0L
+  }
+
+  it("repairs nullable NOT IN tuples by coordinate without losing duplicate left rows") {
+    val (a, b) = inputs(
+      "sas_tuple",
+      "('a',NULL,'p'),('b',NULL,'q'),('b',NULL,'q'),(NULL,2,'n'),('z',9,'keep')",
+      "('a',1,1),('a',1,2)"
+    )
+    val query = s"SELECT k,k2,v FROM $a WHERE (k,k2) NOT IN (SELECT k,k2 FROM $b)"
+    maintained(
+      (a, b),
+      Seq("sas_tuple_mv" -> query, "sas_tuple_owner" -> query.replace("SELECT k,k2,v", "SELECT k AS owner")),
+      Seq(
+        "DELETE FROM sas_tuple_b WHERE w = 1",
+        "UPDATE sas_tuple_b SET k = NULL WHERE w = 2",
+        "INSERT INTO sas_tuple_a VALUES ('c',2,'new')",
+        "UPDATE sas_tuple_a SET k2 = 1 WHERE k = 'c'",
+        "INSERT INTO sas_tuple_b VALUES (NULL,NULL,3)",
+        "DELETE FROM sas_tuple_b",
+        "INSERT INTO sas_tuple_b VALUES ('a',NULL,4)"
+      )
+    )
+    val feed = spark.read
+      .format("delta")
+      .option("readChangeFeed", "true")
+      .option("startingVersion", mvDataVersion("sas_tuple_mv"))
+      .load(mvDataLocation("sas_tuple_mv"))
+    feed.where("k = 'z'").count() shouldBe 0L
+  }
+}

@@ -939,7 +939,7 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
       rows: DataFrame,
       clock: Option[(String, Long)] = None,
       among: Option[String] = None
-  ): Unit = {
+  ): Unit = MvCommandHelper.withBoundedWritePlanning(rows.sparkSession) {
     val spark    = rows.sparkSession
     val suffix   = java.util.UUID.randomUUID().toString.replace("-", "_")
     val affected = s"openivm_keys_$suffix"
@@ -985,6 +985,8 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
     * carries its own key there, or NULL where it does not fit the key's type, though only a delete marker can match,
     * so the MERGE shuffles the inserts by key rather than sending every one to the task of a NULL key.
     * `targetFilter`, over the target's columns as `v`, holds for every row a marker matches and lets Delta skip files.
+    * Only delete markers are distinct: repeated matches invoke Delta's CDF delete deduplication,
+    * which can conflate retained and inserted rows. Replacement rows must preserve multiplicity.
     */
   def keyedReplaceMerge(
       targetRef: String,
@@ -1003,6 +1005,17 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
     val keyTypes  = keys.map(k => keySchema(k).dataType.sql)
     val deleteCol = quote("openivm_replace_delete")
     val narrowed  = targetFilter.fold("")(f => s" AND ($f)")
+    // Keep the owner equalities for pruning and shuffle distribution. A residual delete flag alone lets a
+    // source-preserving sort-merge join probe the entire hot owner group for every insert. Add an ordinary
+    // equality with NULL on the insert side: even inserts of a NULL owner then have no target candidates.
+    // Only use equal types: a coercing owner comparison can turn a non-NULL value into NULL.
+    val markerDomain = keys
+      .zip(keyCols)
+      .collectFirst {
+        case (k, c) if targetSchema.fields.exists(f => f.name == k && f.dataType == keySchema(k).dataType) =>
+          s" AND array(v.${quote(k)}) = IF(d.$deleteCol, array(d.$c), NULL)"
+      }
+      .getOrElse("")
     // An absent all-NULL marker would match Delta's NULL-padded row but not qualify for insertion.
     def allNull(alias: String) = keys.map(k => s"$alias.${quote(k)} IS NULL").mkString(" AND ")
     s"""|MERGE INTO $targetRef AS v
@@ -1021,7 +1034,7 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
          .mkString(", ")},
         |         ${keys.zip(keyCols).map { case (k, c) => s"${quote(k)} AS $c" }.mkString(", ")},
         |         true AS $deleteCol
-        |  FROM ${quote(changedView)} openivm_changed
+        |  FROM (SELECT DISTINCT ${keys.map(quote).mkString(", ")} FROM ${quote(changedView)}) openivm_changed
         |  WHERE NOT (${allNull("openivm_changed")}) OR EXISTS (SELECT 1 FROM $targetRef AS v WHERE ${allNull(
          "v"
        )}$narrowed)
@@ -1029,7 +1042,7 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
         |ON d.$deleteCol AND ${keys
          .zip(keyCols)
          .map { case (k, c) => s"v.${quote(k)} <=> d.$c" }
-         .mkString(" AND ")}$narrowed
+         .mkString(" AND ")}$markerDomain$narrowed
         |WHEN MATCHED THEN DELETE
         |WHEN NOT MATCHED AND NOT d.$deleteCol THEN
         |  INSERT (${columns.mkString(", ")}) VALUES (${columns.map(c => s"d.$c").mkString(", ")})""".stripMargin

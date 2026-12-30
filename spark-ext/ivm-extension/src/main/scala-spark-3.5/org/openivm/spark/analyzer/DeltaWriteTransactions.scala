@@ -4,6 +4,7 @@ import org.apache.spark.sql.delta.{
   DeltaLog,
   NoOpTransactionExecutionObserver,
   OptimisticTransaction,
+  Snapshot,
   TransactionExecutionObserver
 }
 
@@ -40,11 +41,32 @@ private[spark] object DeltaWriteTransactions {
   def asAnotherWriter[A](body: => A): A =
     TransactionExecutionObserver.withObserver(NoOpTransactionExecutionObserver)(body)
 
-  private final class Recorder(previous: TransactionExecutionObserver) extends TransactionExecutionObserver {
+  def fenced[A](expected: Snapshot, canAdvance: Snapshot => Boolean = _ => false)(body: => A): A = {
+    val previous = TransactionExecutionObserver.threadObserver.get()
+    val observer = new Recorder(
+      previous,
+      txn => {
+        val snapshot = txn.snapshot
+        val anchor =
+          if (
+            txn.deltaLog.dataPath == expected.deltaLog.dataPath &&
+            snapshot.metadata.id == expected.metadata.id && snapshot.version > expected.version && canAdvance(snapshot)
+          ) snapshot
+          else expected
+        DeltaTargetFence(txn, anchor, previous)
+      }
+    )
+    TransactionExecutionObserver.withObserver(observer)(body)
+  }
+
+  private final class Recorder(
+      previous: TransactionExecutionObserver,
+      prepare: OptimisticTransaction => OptimisticTransaction = identity[OptimisticTransaction]
+  ) extends TransactionExecutionObserver {
     val logs = new ConcurrentHashMap[String, DeltaLog]()
 
     override def startingTransaction(f: => OptimisticTransaction): OptimisticTransaction = {
-      val txn = previous.startingTransaction(f)
+      val txn = previous.startingTransaction(prepare(f))
       logs.put(txn.txnId, txn.deltaLog)
       txn
     }
