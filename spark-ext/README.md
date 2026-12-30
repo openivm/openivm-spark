@@ -57,8 +57,10 @@ For a ranked daily snapshot, include the exposed `DATE` in the window's
 `PARTITION BY`. When a skip-listed input appends a single new day and a
 moving lower date bound expires old days, refresh can replace those days
 in one Delta write (`calendar_window_new_day`). If the day already has rows,
-the existing key repair still applies. For ordinary source CDF and direct
-Delta subscriptions, the repair publishes only the difference between the old and new output bags:
+the existing key repair still applies. Relational repairs can broadcast their
+staged keys for exact source and prior-target probes when the built key table
+fits the broadcast budget. For ordinary source CDF and direct Delta subscriptions,
+the repair publishes only the difference between the old and new output bags:
 unchanged ranks produce no change-feed events, and duplicate changes retain
 their multiplicity. Replacement change files are written only when identical
 delete/insert images cancel; otherwise the repair retains Delta's original
@@ -66,6 +68,17 @@ change feed, without a second writer. On an unpartitioned target Delta may
 copy unchanged rows from mixed files; declare `PARTITIONED BY (sale_day)` on
 the view itself when daily partitions fit the workload. Refresh does not
 change an existing target's layout.
+On both local and distributed Spark, eligible unpartitioned window targets
+with deletion vectors can reuse the row positions read during key repair
+instead of scanning the target again in a MERGE. The replacement and its
+change feed are still published in one Delta commit.
+
+For strict incremental projections with a single left join on a published
+equality key, a change to only the lookup table can identify affected keys
+from the lookup change feed without scanning the preserved table to discover
+them. The repair still evaluates the original join and filters for those
+keys and publishes only the exact output changes. Null lookup keys name
+affected rows only for null-safe equality (`<=>`).
 
 The optional `openivm.contract.notNullColumns` property declares physical
 Delta `NOT NULL` constraints. Its value is a JSON array of distinct, top-level

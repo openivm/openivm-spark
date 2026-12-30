@@ -271,4 +271,74 @@ class LakehouseRootsRestartSpec extends IvmParitySpecBase("lakehouse-roots-resta
     restart(conf)
     sql(s"VERIFY MATERIALIZED VIEW $view AT REFRESH '$noOp'").head().getAs[String]("status") shouldBe "PASS"
   }
+
+  it("creates and incrementally refreshes a strict consumer across two default state homes") {
+    val landing = s"file:$warehouseDir/lhrs_landing"
+    val serving = s"file:$warehouseDir/lhrs_serving"
+    val parent  = "lhrs_landing.filtered"
+    val child   = "lhrs_serving.totals"
+    val events  = "lhrs_landing.events"
+    val query   = s"SELECT bucket, SUM(units) AS total FROM $parent WHERE units >= 2 GROUP BY bucket"
+    val oracle  = query.replace(parent, events)
+    restart(shared)
+    sql(s"CREATE DATABASE lhrs_landing LOCATION '$landing/Tables/lhrs_landing'")
+    sql(s"CREATE DATABASE lhrs_serving LOCATION '$serving/Tables/lhrs_serving'")
+    sql(
+      s"CREATE TABLE $events (bucket INT, units BIGINT) USING DELTA TBLPROPERTIES ('delta.enableChangeDataFeed'='true')"
+    )
+    sql(s"INSERT INTO $events VALUES (1, 2), (1, 3), (2, 4)")
+    sql(
+      s"CREATE MATERIALIZED VIEW $parent REFRESH POLICY INCREMENTAL STRICT AS " +
+        s"SELECT bucket, units FROM $events WITH ('skipChangeCommits'='false') WHERE units >= 2"
+    )
+    LakehouseRoots.home(spark) shouldBe Some(landing)
+    val location  = mvDataLocation(parent)
+    val owner     = MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(parent)).get
+    val duplicate = owner.copy(name = owner.name.copy(table = "duplicate"))
+    MvCatalog.upsert(spark, duplicate)
+    OpenIvmStateSync.backupNow(spark)
+    restart(shared)
+    val refused = intercept[AnalysisException] {
+      sql(s"CREATE MATERIALIZED VIEW $child REFRESH POLICY INCREMENTAL STRICT AS $query")
+    }
+    refused.getMessage should include("Cannot uniquely bind managed Delta source")
+    spark.catalog.tableExists(child) shouldBe false
+    restart(shared)
+    LakehouseRoots.bind(spark, owner.name, "materialized view")
+    MvCatalog.remove(spark, duplicate.name)
+    OpenIvmStateSync.backupNow(spark)
+    restart(shared)
+    sql(s"CREATE MATERIALIZED VIEW $child REFRESH POLICY INCREMENTAL STRICT AS $query")
+    LakehouseRoots.home(spark) shouldBe Some(serving)
+    MvCatalog.lookup(spark, owner.name) shouldBe empty
+    val consumer = MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(child)).get
+    org.openivm.spark.streaming.StreamingDependencyWitness
+      .storedSources(consumer)
+      .get
+      .flatMap(_.ownerHome) shouldBe Seq(landing)
+    assertMvCorrect(child, oracle)
+    restart(shared)
+    sql(s"INSERT INTO $events VALUES (1, 7), (3, 8)")
+    refreshMv(parent)
+    restart(shared + (FeatureGate.StateSyncUriKey -> s"$serving/${LakehouseRoots.StateSyncFolder}"))
+    refreshMv(child)
+    assertMvCorrect(child, oracle)
+    val published = org.apache.spark.sql.delta.DeltaLog.forTable(spark, location).update().version
+    spark.conf.set("spark.databricks.delta.vacuum.logging.enabled", "true")
+    sql(s"VACUUM delta.`$location` RETAIN 168 HOURS")
+    val vacuumed = org.apache.spark.sql.delta.DeltaLog.forTable(spark, location).update().version
+    vacuumed should be >= (published + 2L)
+    refreshMv(child)
+    assertMvCorrect(child, oracle)
+    sql(s"OPTIMIZE delta.`$location` ZORDER BY (bucket)")
+    org.apache.spark.sql.delta.DeltaLog.forTable(spark, location).update().version should be > vacuumed
+    refreshMv(child)
+    assertMvCorrect(child, oracle)
+    val version = mvDataVersion(child)
+    sql(s"INSERT INTO delta.`$location` SELECT * FROM delta.`$location` LIMIT 1")
+    sql(s"VACUUM delta.`$location` RETAIN 168 HOURS")
+    intercept[AnalysisException](refreshMv(child)).getMessage should include("published generation")
+    mvDataVersion(child) shouldBe version
+    assertMvCorrect(child, oracle)
+  }
 }

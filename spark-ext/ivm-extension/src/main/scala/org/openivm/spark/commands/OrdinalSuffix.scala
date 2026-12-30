@@ -7,6 +7,7 @@ import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression,
 import org.apache.spark.sql.catalyst.optimizer.{CollapseProject, PushProjectionThroughUnion}
 import org.apache.spark.sql.catalyst.plans.logical.{
   Aggregate,
+  Distinct,
   Filter,
   Join,
   LogicalPlan,
@@ -627,10 +628,17 @@ private[commands] object OrdinalSuffix extends PredicateHelper {
             attrs.nonEmpty && supported(key.dataType, composite = true)
           }
           .map(_._1)
+    // A grouped union can supply peer keys. UnionRepairKeys traces the visible prefix through
+    // the grouping expressions and every arm. Keep ungrouped unions on their existing path.
+    def groupedUnions(plan: LogicalPlan): Boolean = plan match {
+      case _: Distinct                                    => true
+      case a: Aggregate if a.groupingExpressions.nonEmpty => true
+      case _: Union                                       => false
+      case other                                          => other.children.forall(groupedUnions)
+    }
     val localRank = function == Number && hidden.nonEmpty && peers && visible.nonEmpty && nested.isEmpty &&
       extra.isEmpty && defaultMember.isEmpty && unique.isEmpty &&
-      win.child.exists(_.isInstanceOf[Join]) &&
-      !win.child.exists(_.isInstanceOf[Union])
+      win.child.exists(_.isInstanceOf[Join]) && groupedUnions(win.child)
     if (hidden.nonEmpty && !localRank) scala.util.Left(hidden)
     else {
       // The repair keys lie in this visible ORDER BY prefix. Each group of rows tied on the
@@ -639,7 +647,11 @@ private[commands] object OrdinalSuffix extends PredicateHelper {
       val plan =
         if (!localRank) unnumbered
         else {
-          val groups = keys.take(visible.size).distinct
+          // A struct sort can expose a field from below a projection.
+          // Bind peer groups to its lossless alias on the window input.
+          val groups = exposed(win, keys.take(visible.size))._1.map { fields =>
+            win.child.output.find(fields.contains).get
+          }.distinct
           val ranked = win.windowExpressions.map { expr =>
             expr
               .transform { case spec: WindowSpecDefinition =>

@@ -35,9 +35,9 @@ class CreateCommitReceiptSpec extends IvmParitySpecBase("create-commit-receipt")
     sql("CREATE TABLE ccr_events (k INT, v INT) USING DELTA")
     sql("INSERT INTO ccr_events VALUES (1, 2), (2, 1)")
     sql("CREATE MATERIALIZED VIEW ccr_ranked CLUSTER BY (k) AS SELECT k, v FROM ccr_events")
-    val path = mvDataLocation("ccr_ranked")
-    val log = DeltaLog.forTable(spark, new Path(path))
-    val token = log.update().metadata.configuration(CreateCommitReceipt.TokenKey)
+    val path    = mvDataLocation("ccr_ranked")
+    val log     = DeltaLog.forTable(spark, new Path(path))
+    val token   = log.update().metadata.configuration(CreateCommitReceipt.TokenKey)
     def receipt = CreateCommitReceipt.read(spark, path, token)
     val version = log.update().version
     receipt.ctasRowsIntact(spark, path, version) shouldBe true

@@ -2,7 +2,7 @@ package org.openivm.spark.commands
 
 import org.apache.spark.sql.SparkSession
 import org.openivm.spark.common.{FeatureGate, MonotonicClockDomain, RefreshProfileCatalog, RefreshProfileRow}
-import org.openivm.spark.common.rocksdb.OpenIvmRocksDBTelemetry
+import org.openivm.spark.common.rocksdb.{OpenIvmRocksDBTelemetry, OpenIvmStateSync}
 import org.openivm.spark.compiler.CompileTraceContext
 import org.openivm.spark.insights.{OpenIvmInsightJson, OpenIvmInsightsBroker, OpenIvmInsightsContract}
 import org.openivm.spark.telemetry.{BoundedTelemetryQueue, OpenIvmExecutionSpan}
@@ -98,9 +98,30 @@ final class RefreshProfile private (
       acquiredNs: Long,
       releasedNs: Long,
       succeeded: Boolean
-  ): Unit = phaseTimeline.foreach { timeline =>
-    timeline.external("state_barrier_wait", requestedEpochMs, requestedNs, acquiredNs, succeeded)
-    timeline.external("state_barrier_hold", acquiredEpochMs, acquiredNs, releasedNs, succeeded)
+  ): Unit = {
+    recordObservedInterval("state_barrier_wait", requestedEpochMs, requestedNs, acquiredNs, succeeded)
+    recordObservedInterval("state_barrier_hold", acquiredEpochMs, acquiredNs, releasedNs, succeeded)
+  }
+
+  private def observesPhases: Boolean =
+    active || phaseTimeline.nonEmpty || OpenIvmMetrics.enabled || OpenIvmInsightsBroker.hasActiveCapture(spark)
+
+  private def recordObservedInterval(
+      name: String,
+      epochMs: Long,
+      startNs: Long,
+      endNs: Long,
+      succeeded: Boolean
+  ): Unit = if (observesPhases) {
+    val duration = math.max(0L, endNs - startNs)
+    phaseTimeline.foreach(_.external(name, epochMs, startNs, endNs, succeeded))
+    appendStepInternal(
+      name,
+      s"clock_domain_id=${RefreshProfile.clockDomainId};start_epoch_ms=$epochMs;start_monotonic_ns=$startNs;" +
+        s"duration_ns=$duration;status=${if (succeeded) "success" else "failed"}",
+      duration / 1000000L,
+      succeeded
+    )
   }
 
   /** True when this profile is wired to a real RocksDB sink. False instances
@@ -190,34 +211,32 @@ final class RefreshProfile private (
     }
   }
 
+  /** REFRESH persists its profile immediately after gathering evidence, before publishing
+    * the state. Include the evidence in that write so we open the transient store only once.
+    * CREATE publishes earlier, and a query-log-only collector never flushes profile rows.
+    */
+  private[commands] def recordEvidence(detail: String): Unit =
+    if (evidence) {
+      val row = RefreshProfileRow(
+        refreshId,
+        viewName,
+        new Timestamp(System.currentTimeMillis()),
+        stepOrder.getAndIncrement(),
+        RefreshProfileCatalog.EvidenceStep,
+        0L,
+        detail
+      )
+      if (active && mode == RefreshProfile.Mode.Refresh) buffer += row
+      else
+        try RefreshProfileCatalog.record(spark, Seq(row))
+        catch { case NonFatal(error) => RefreshPerfBridge.logProfileFailure(refreshId, viewName, error) }
+    }
+
   /** Append a row with an explicitly-measured duration. Use for marker-style
     * events (e.g. `total_refresh` at end of lifecycle) or where the duration
     * is computed by an outer scope (e.g. lock-acquisition time measured
     * outside the lock body).
     */
-  /** Persist one step row now, ahead of the buffered rows, so state the command publishes before
-    * its profile is flushed already contains it. Like the buffered rows, a write that fails, for
-    * example while another application writes the profile, only logs a warning.
-    */
-  private[commands] def recordNow(stepName: String, detail: String): Unit =
-    if (evidence)
-      try
-        RefreshProfileCatalog.record(
-          spark,
-          Seq(
-            RefreshProfileRow(
-              refreshId,
-              viewName,
-              new Timestamp(System.currentTimeMillis()),
-              stepOrder.getAndIncrement(),
-              stepName,
-              0L,
-              detail
-            )
-          )
-        )
-      catch { case NonFatal(error) => RefreshPerfBridge.logProfileFailure(refreshId, viewName, error) }
-
   def appendStep(stepName: String, detail: String, durationMs: Long): Unit = {
     appendStepInternal(stepName, detail, durationMs, succeeded = true)
   }
@@ -425,6 +444,12 @@ object RefreshProfile {
   def timeObservedActiveStep[A](stepName: String)(body: => A): A =
     Option(current.get()) match {
       case Some(profile) => profile.timeObservedStep(stepName)(body)
+      case None          => body
+    }
+
+  private[commands] def observeStateSync[A](body: => A): A =
+    Option(current.get()).filter(_.observesPhases) match {
+      case Some(profile) => OpenIvmStateSync.withPhaseObserver(profile.recordObservedInterval)(body)
       case None          => body
     }
 

@@ -663,9 +663,9 @@ private[common] object RocksDbMvCatalogBackend extends MvCatalogBackend {
   private def readMetadata(db: OpenIvmRocksDB): Option[MvMetadata] =
     db.withSession(readMetadataFrom(db.reader))
 
-  private val MetadataFamilies = Set(MetaCf, PropertiesCf)
+  private[common] val MetadataFamilies = Set(MetaCf, PropertiesCf)
 
-  private def readMetadataFrom(reader: OpenIvmRocksDB.StateReader): Option[MvMetadata] = {
+  private[common] def readMetadataFrom(reader: OpenIvmRocksDB.StateReader): Option[MvMetadata] = {
     val keys = Seq(
       NameMetaKey,
       QuerySqlMetaKey,

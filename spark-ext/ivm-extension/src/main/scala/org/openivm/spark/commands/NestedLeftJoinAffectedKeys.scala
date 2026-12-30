@@ -265,7 +265,8 @@ private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with
       directFact: Option[BoundedLeftJoinFact] = None,
       lookupCut: Option[CdfCreateSnapshots.Captured] = None,
       traceOnly: Boolean = false,
-      lockedView: String => Option[MvMetadata] = _ => None
+      lockedView: String => Option[MvMetadata] = _ => None,
+      imagesNetted: String => Boolean = _ => false
   ): Option[Repair] = try {
     val parser   = spark.sessionState.sqlParser
     val resolver = spark.sessionState.conf.resolver
@@ -379,12 +380,13 @@ private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with
     // have few values and make a sparse change rewrite unrelated base rows.
     val compactBase = !typedReplacement && lineage.isEmpty && isCdf &&
       MvCatalog.lookupRelation(spark, base).exists(_.refreshType == RefreshTypeCode.FullRefresh)
-    def firstLookup(node: LogicalPlan): Option[Join] = node match {
-      case join: Join            => firstLookup(join.left).orElse(Some(join))
-      case other if unary(other) => firstLookup(other.children.head)
-      case _                     => None
+    def lookupChain(node: LogicalPlan, rest: List[Join]): List[Join] = node match {
+      case join: Join            => lookupChain(join.left, join :: rest)
+      case other if unary(other) => lookupChain(other.children.head, rest)
+      case _                     => rest
     }
-    val firstJoin = firstLookup(plan).getOrElse(return None)
+    val joins     = lookupChain(plan, Nil)
+    val firstJoin = joins.headOption.getOrElse(return None)
     // A computed equality need not expose the comparison value. Discover
     // keys with the original predicate, then replace *all* rows with the raw
     // fact value. Different raw values can normalize to the same lookup key.
@@ -423,9 +425,21 @@ private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with
       else None
     val boundedLookups = isCdf && spark.conf.getOption(BoundedLookupKeysEnabled).contains("true")
     val hasHiddenKey   = typedReplacement && hidden.nonEmpty
-    // A native scope hash has no direct lineage. Keep writing the hash, but
-    // repair by a projected fact-side equality key when available. With bounded
-    // lookup probes any lossless fact column can identify a complete group.
+    // Prefer the physical key. For a computed hash use a fact equality
+    // column, or another lossless fact column when the probe is bounded
+    // or the first join only tests DISTINCT membership.
+    lazy val projectedGroup = boundedLookups || membershipJoin(firstJoin).nonEmpty
+    // A computed physical identity can hide the key we used before. For an INNER
+    // base, either input owns each joined row. The existing right-side probes
+    // cover the complete group even when several facts share its projected key.
+    lazy val innerKeys =
+      if (innerBase(firstJoin)) firstJoin.right.output.flatMap(baseAttribute(firstJoin.right, _)).map(_.exprId).toSet
+      else Set.empty[ExprId]
+    // A later equality may still expose a fact key (id after a DISTINCT part lookup).
+    // Probe the original predicate, including casts on a lookup column.
+    lazy val laterKeys = joins.tail.iterator.flatMap { join =>
+      join.condition.iterator.flatMap(_.references.iterator).flatMap(baseAttribute(join.left, _)).map(_.exprId)
+    }.toSet
     val outputKeys =
       if (!hasHiddenKey) plan.output
       else if (isCdf && directFact.isEmpty && observed.tail.exists(active)) hidden ++ plan.output
@@ -434,8 +448,9 @@ private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with
       .flatMap { output =>
         baseAttribute(plan, output)
           .filter { a =>
-            val hiddenOrBounded = hasHiddenKey && (hidden.contains(output) || boundedLookups)
-            val isKey = hiddenOrBounded || compactBase || joinKeys(a.exprId) || physicalKey.exists(resolver(_, a.name))
+            val group = hasHiddenKey && (hidden.contains(output) || projectedGroup || innerKeys(a.exprId) ||
+              laterKeys(a.exprId))
+            val isKey = group || compactBase || joinKeys(a.exprId) || physicalKey.exists(resolver(_, a.name))
             isKey && CdfNetChangeGrouping.lossless(a.dataType)
           }
           .map(output -> _)
@@ -476,13 +491,16 @@ private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with
 
     // Rewritten lookups can publish before/after images for columns the
     // query never reads. Cancel those images before probing the preserved rows.
+    // The typed path may have already netted the registered images. Its
+    // semi joins only test membership, so duplicate keys need no second
+    // aggregation. Check after prepareChangeViews has bound the feeds.
     val lookupsToCompact =
       if (isCdf)
         observed.tail
           .groupBy(identity)
           .collect {
             case (source, uses)
-                if active(source) && lookupRetractions(source) &&
+                if active(source) && lookupRetractions(source) && !(boundedLookups && imagesNetted(source)) &&
                   (uses.size > 1 || MvCatalog
                     .lookup(spark, parser.parseTableIdentifier(source))
                     .orElse(lockedView(source))

@@ -113,6 +113,11 @@ abstract class RefreshProfileScenarios extends IvmParitySpecBase("refresh-profil
       skips.head should include("origin_class=unknown")
       skips.head should include("credit_ns=0")
       skips.head should include("reason=no_pending_deltas")
+      val evidence = detailsForStep(rows, RefreshProfileCatalog.EvidenceStep)
+      evidence should have size 1
+      val view = new com.fasterxml.jackson.databind.ObjectMapper().readTree(evidence.head).get("view").asText()
+      view.split('.').last shouldBe "profile_mv2"
+      RefreshProfileCatalog.latestEvidence(spark, view).map(_.refreshId) shouldBe Some(refreshRid)
       names should contain("profile_persist")
       names should contain("state_backup")
       names should contain("after_query_span")
