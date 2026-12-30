@@ -136,6 +136,7 @@ class LeftJoinStagedKeysCdfSpec extends IvmParitySpecBase("left-join-staged-keys
     // The net of the appended registry row holds a row. The appended facts select no owner.
     appended.steps.get("left_join_lookup_net") shouldBe
       Some("ranked=;netted=default.ljk_events,default.ljk_households,default.ljk_registry")
+    appended.steps("left_join_added_input") should include("co_staged=2")
     appended.nets shouldBe Seq("nets=2;empty=1")
     // Each large lookup is probed with the keys of the selected rows before it is joined to them.
     appended.selected.map(lookups(_, "ljk_matches")) shouldBe Seq(Seq(true))

@@ -59,7 +59,10 @@ moving lower date bound expires old days, refresh can replace those days
 in one Delta write (`calendar_window_new_day`). If the day already has rows,
 the existing key repair still applies. Relational repairs can broadcast their
 staged keys for exact source and prior-target probes when the built key table
-fits the broadcast budget. For ordinary source CDF and direct Delta subscriptions,
+fits the broadcast budget. Tiny key domains can return with the staging count
+(at most 256 rows and 64 KiB divided across partitions), avoiding a second
+collection job. Independent lookup change sets can share one Spark action in
+batches of up to four inputs. For ordinary source CDF and direct Delta subscriptions,
 the repair publishes only the difference between the old and new output bags:
 unchanged ranks produce no change-feed events, and duplicate changes retain
 their multiplicity. Replacement change files are written only when identical
