@@ -1263,7 +1263,10 @@ MVs, streaming tables or their aliases: these remain exact. See also
 
 **The contract of `spark.openivm.deltaInputs.skipChangeCommits.databases`:** a
 new view reads every unmanaged Delta input in a listed database as an
-append-only log. Appends and proven insert-only MERGEs reach the view. A commit
+append-only log. Appends and proven insert-only MERGEs reach the view. A scoped
+or dynamic partition overwrite that only adds plain files (no data removals,
+change files or deletion vectors) is also an append. If it replaces an existing
+partition, the entire commit is skipped, even rows in new partitions. A commit
 that updates, deletes or merges rows is ignored entirely, including any rows it
 also inserts, even when it empties the table. Only a single-commit overwrite or
 replacement of the whole table restarts the input exactly. Every other input,

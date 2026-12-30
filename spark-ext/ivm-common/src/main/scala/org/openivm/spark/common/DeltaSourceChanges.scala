@@ -1275,9 +1275,9 @@ object DeltaSourceChanges {
         )
       case "SET TBLPROPERTIES" if plainAdds => Some(true)
       // Spark's UPDATE always removes the files it rewrites. A writer that names a load an update only adds rows.
-      case "UPDATE" if plainAdds                                                      => Some(true)
-      case "DELETE" | "UPDATE" | "RESTORE" | "TRUNCATE"                               => Some(false)
-      case "WRITE" if isOverwrite(info)                                               => Some(false)
+      case "UPDATE" if plainAdds                        => Some(true)
+      case "DELETE" | "UPDATE" | "RESTORE" | "TRUNCATE" => Some(false)
+      case "WRITE" if isOverwrite(info)                 => Some(plainAdds && added.forall(_.deletionVector == null))
       case "WRITE" if plainAdds && parameters(info).get("mode").forall(_ == "append") => Some(true)
       case "STREAMING UPDATE" => Some(plainAdds && parameters(info).get("outputmode").contains("append"))
       case _ if info.isBlindAppend.contains(true) && plainAdds => Some(true)

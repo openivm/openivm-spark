@@ -75,7 +75,8 @@ With no starting offset the stream starts from Delta's current snapshot.
 `skipChangeCommits` defaults to `false`: stream corrections fail instead of
 silently changing prior append output. With `true`, the entire mutating commit is omitted, including
 inserts in a mixed MERGE. Insert-only MERGEs and business tombstone rows
-written as appends still flow.
+written as appends still flow. A scoped or dynamic partition overwrite with only
+plain file additions also flows; one that replaces rows is skipped as a whole.
 Mode and skip are semantic checkpoint settings. Without `changeFeedMode`,
 legacy `STREAM` options, including native `skipChangeCommits`, are unchanged.
 Even with an annotated static lookup, changing only a native driver's
