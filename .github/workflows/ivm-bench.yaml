@@ -43,7 +43,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     container: &devcontainer
-      image: ghcr.io/openivm/openivm-spark-devcontainer:a86b45cb05abfb872c178f428e5350b9c18940e74b4f67d7e8314d72d2446895
+      image: ghcr.io/openivm/openivm-spark-devcontainer:c0f143e7c395c299fb91d87a992b43a6e6cfdf84ebe3846ab9087f91597a7358
       options: --user root
     permissions: &read-state
       actions: read
@@ -74,7 +74,7 @@ jobs:
     runs-on: [self-hosted, openivm-spark-azure]
     timeout-minutes: 720
     container:
-      image: ghcr.io/openivm/openivm-spark-devcontainer:a86b45cb05abfb872c178f428e5350b9c18940e74b4f67d7e8314d72d2446895
+      image: ghcr.io/openivm/openivm-spark-devcontainer:c0f143e7c395c299fb91d87a992b43a6e6cfdf84ebe3846ab9087f91597a7358
     permissions: *read-state
     env:
       IVM_BENCH_MAIN_SHA: ${{ needs.resolve.outputs.main }}
