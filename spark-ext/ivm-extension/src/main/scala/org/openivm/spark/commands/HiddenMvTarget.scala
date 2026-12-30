@@ -28,12 +28,14 @@ private[commands] object HiddenMvTarget {
       name: TableIdentifier,
       pair: ReservedCreate.Pair,
       inputCut: Option[CdfCreateSnapshots.Captured] = None,
-      inputOperation: Option[String] = None
+      inputOperation: Option[String] = None,
+      clockMicros: Option[Long] = None
   ) {
     def properties: Map[String, String] = Map(OwnerKey -> owner.unquotedString, PairKey -> pair.token)
   }
 
-  private val scope = new ThreadLocal[Target]
+  private val scope      = new ThreadLocal[Target]
+  private val ownerScope = new ThreadLocal[Target]
 
   private def same(a: TableIdentifier, b: TableIdentifier): Boolean =
     a.table == b.table && a.database == b.database && a.catalog == b.catalog
@@ -52,6 +54,7 @@ private[commands] object HiddenMvTarget {
 
   def inputSnapshots(spark: SparkSession, sources: Seq[String]): Map[String, Snapshot] =
     Option(scope.get())
+      .orElse(Option(ownerScope.get()))
       .flatMap(_.inputCut)
       .map { cut =>
         require(sources.forall(cut.versions.contains), "Hidden core reads outside its reserved input cut")
@@ -186,8 +189,24 @@ private[commands] object HiddenMvTarget {
     StreamingDatasetAccess.ofRows(spark, frozen)
   }
 
-  def apply[A](spark: SparkSession, target: Target)(body: => A): A = {
-    require(scope.get() == null, "HIDDEN_MATERIALIZED_VIEW_DEPTH: nested hidden targets are not supported")
+  def owner(name: TableIdentifier): Option[Target] =
+    Option(ownerScope.get()).filter(target => same(target.owner, name))
+
+  /** Shares only the frozen input and clock with the public command; it grants no access to its private child. */
+  def withOwner[A](spark: SparkSession, target: Target, micros: Long)(body: => A): A = {
+    require(
+      scope.get() == null && ownerScope.get() == null,
+      "HIDDEN_MATERIALIZED_VIEW_DEPTH: nested hidden owners are not supported"
+    )
+    require(target.clockMicros.forall(_ == micros), "Hidden owner clock changed")
+    val effective = validated(spark, target.copy(clockMicros = Some(micros)))
+    require(effective.inputCut.nonEmpty, "Hidden owner requires its reserved input cut")
+    ownerScope.set(effective)
+    try EvaluationClock.replaying(micros)(body)
+    finally ownerScope.remove()
+  }
+
+  private def validated(spark: SparkSession, target: Target): Target = {
     val effective = target.inputOperation.fold(target) { operation =>
       val input = ReservedCreate.recoverInput(spark, target.pair, operation).getOrElse {
         throw new IllegalStateException("Hidden core has no journaled input operation")
@@ -196,10 +215,13 @@ private[commands] object HiddenMvTarget {
         target.inputCut.forall(c =>
           c.properties(CdfCreateSnapshots.Property) == input.sourceCut &&
             c.sources.map(s => s.name -> s.schema.json).toMap == input.schemas
-        ),
+        ) && target.clockMicros.forall(_ == input.clockMicros),
         "Hidden core input cut differs from its journal"
       )
-      target.copy(inputCut = Some(CdfCreateSnapshots.fromJournal(input.sourceCut, input.schemas)))
+      target.copy(
+        inputCut = Some(CdfCreateSnapshots.fromJournal(input.sourceCut, input.schemas)),
+        clockMicros = Some(input.clockMicros)
+      )
     }
     require(
       effective.inputCut.isEmpty || FeatureGate.changeFeedMode(spark) == ChangeFeedMode.Cdf,
@@ -220,6 +242,23 @@ private[commands] object HiddenMvTarget {
       require(
         !MvCatalog.relationExists(spark, MvCommandHelper.sqlIdent(name)),
         "Hidden materialized view name has a public registration"
+      )
+    }
+    effective
+  }
+
+  def apply[A](spark: SparkSession, target: Target)(body: => A): A = {
+    require(scope.get() == null, "HIDDEN_MATERIALIZED_VIEW_DEPTH: nested hidden targets are not supported")
+    val effective = validated(spark, target)
+    Option(ownerScope.get()).foreach { parent =>
+      require(
+        effective.owner == parent.owner && effective.name == parent.name && effective.pair == parent.pair &&
+          effective.clockMicros.forall(parent.clockMicros.contains) &&
+          effective.inputCut.map(_.properties(CdfCreateSnapshots.Property)) ==
+          parent.inputCut.map(_.properties(CdfCreateSnapshots.Property)) &&
+          effective.inputCut.map(_.sources.map(s => s.name -> s.schema.json).toMap) ==
+          parent.inputCut.map(_.sources.map(s => s.name -> s.schema.json).toMap),
+        "Hidden child differs from the owning operation"
       )
     }
     scope.set(effective)

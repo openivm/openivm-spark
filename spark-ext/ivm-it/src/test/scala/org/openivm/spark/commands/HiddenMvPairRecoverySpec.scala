@@ -88,76 +88,78 @@ object HiddenMvPairRecoveryDriver {
       val input  = ReservedCreate.recoverInput(spark, pair, operation).get
       val cut    = CdfCreateSnapshots.fromJournal(input.sourceCut, input.schemas)
       val target = HiddenMvTarget.Target(parent, child, pair, inputOperation = Some(operation))
-      HiddenMvTarget(spark, target) {
-        if (MvCatalog.lookupStored(spark, child).isEmpty) {
-          CommandConcurrencyInjection.withAfterCreateDataWrite(halt("child-write")) {
-            CreateMaterializedViewCommand(
-              child,
-              spark.sessionState.sqlParser.parseQuery(coreSql),
-              target.properties,
-              ifNotExists = true,
-              Some("delta"),
-              coreSql,
-              refreshPolicy = RefreshPolicy.IncrementalStrict,
-              inputDefaults = false
-            ).run(spark)
+      HiddenMvTarget.withOwner(spark, target, input.clockMicros) {
+        HiddenMvTarget(spark, target) {
+          if (MvCatalog.lookupStored(spark, child).isEmpty) {
+            CommandConcurrencyInjection.withAfterCreateDataWrite(halt("child-write")) {
+              CreateMaterializedViewCommand(
+                child,
+                spark.sessionState.sqlParser.parseQuery(coreSql),
+                target.properties,
+                ifNotExists = true,
+                Some("delta"),
+                coreSql,
+                refreshPolicy = RefreshPolicy.IncrementalStrict,
+                inputDefaults = false
+              ).run(spark)
+            }
           }
-        }
-        halt("child-published")
-        def exact(actual: DataFrame, expected: DataFrame): Unit =
+          halt("child-published")
+          def exact(actual: DataFrame, expected: DataFrame): Unit =
+            require(
+              actual.exceptAll(expected).count() == 0L && expected.exceptAll(actual).count() == 0L,
+              "Recovered pair rows differ from its journaled input and clock"
+            )
+          val meta = MvCatalog.lookupStored(spark, child).get
+          require(meta.refreshPolicy == RefreshPolicy.IncrementalStrict, "Private core lost STRICT policy")
+          exact(
+            HiddenMvTarget.rows(spark, child, meta.lastVersion),
+            cut.initialRows(spark, spark.sql(coreSql).queryExecution.analyzed)
+          )
+          val parentLog = DeltaLog.forTable(spark, new Path(pair.parent.path))
+          val before    = parentLog.update()
+          val token =
+            if (before.version < 0L) HiddenMvTarget.consumption(spark, child, input.clockMicros)
+            else before.metadata.configuration(ReservedCreate.ConsumedKey)
+          val consumed = ReservedCreate.recoverConsumption(spark, pair, token)
+          require(consumed.input == operation, "Recovered parent consumed a different input operation")
+          halt("consumed")
+          val plan  = spark.sql(parentSql).queryExecution.analyzed
+          val split = ClockFreeCore.split(spark, parentSql, plan).get
+          if (before.version < 0L)
+            ReservedCreate.write(
+              spark,
+              pair.parent.path,
+              HiddenMvTarget.parentRows(spark, child, split, token),
+              Map(CreateCommitReceipt.TokenKey -> pair.parent.writeToken),
+              Nil,
+              Nil,
+              Set.empty,
+              pair.binding,
+              "",
+              Some(pair),
+              Some(token)
+            )
+          halt("parent-written")
+          val committed = parentLog.update()
           require(
-            actual.exceptAll(expected).count() == 0L && expected.exceptAll(actual).count() == 0L,
-            "Recovered pair rows differ from its journaled input and clock"
+            committed.version == 0L && committed.metadata.id == pair.parent.tableId,
+            "Recovery replaced the parent generation"
           )
-        val meta = MvCatalog.lookupStored(spark, child).get
-        require(meta.refreshPolicy == RefreshPolicy.IncrementalStrict, "Private core lost STRICT policy")
-        exact(
-          HiddenMvTarget.rows(spark, child, meta.lastVersion),
-          cut.initialRows(spark, spark.sql(coreSql).queryExecution.analyzed)
-        )
-        val parentLog = DeltaLog.forTable(spark, new Path(pair.parent.path))
-        val before    = parentLog.update()
-        val token =
-          if (before.version < 0L) HiddenMvTarget.consumption(spark, child, input.clockMicros)
-          else before.metadata.configuration(ReservedCreate.ConsumedKey)
-        val consumed = ReservedCreate.recoverConsumption(spark, pair, token)
-        require(consumed.input == operation, "Recovered parent consumed a different input operation")
-        halt("consumed")
-        val plan  = spark.sql(parentSql).queryExecution.analyzed
-        val split = ClockFreeCore.split(spark, parentSql, plan).get
-        if (before.version < 0L)
-          ReservedCreate.write(
-            spark,
-            pair.parent.path,
-            HiddenMvTarget.parentRows(spark, child, split, token),
-            Map(CreateCommitReceipt.TokenKey -> pair.parent.writeToken),
-            Nil,
-            Nil,
-            Set.empty,
-            pair.binding,
-            "",
-            Some(pair),
-            Some(token)
+          require(
+            committed.metadata.configuration(ReservedCreate.ConsumedKey) == token,
+            "Recovery substituted the consumed child"
           )
-        halt("parent-written")
-        val committed = parentLog.update()
-        require(
-          committed.version == 0L && committed.metadata.id == pair.parent.tableId,
-          "Recovery replaced the parent generation"
-        )
-        require(
-          committed.metadata.configuration(ReservedCreate.ConsumedKey) == token,
-          "Recovery substituted the consumed child"
-        )
-        exact(
-          spark.read.format("delta").load(pair.parent.path),
-          cut.initialRows(spark, ClockWindow.freeze(spark, plan, input.clockMicros).get)
-        )
-        require(
-          !spark.catalog.tableExists("default.hpr_child") &&
-            !spark.catalog.tableExists("default.hpr_child__ivm_data"),
-          "Private child became public"
-        )
+          exact(
+            spark.read.format("delta").load(pair.parent.path),
+            cut.initialRows(spark, ClockWindow.freeze(spark, plan, EvaluationClock.now()).get)
+          )
+          require(
+            !spark.catalog.tableExists("default.hpr_child") &&
+              !spark.catalog.tableExists("default.hpr_child__ivm_data"),
+            "Private child became public"
+          )
+        }
       }
     } finally spark.stop()
   }

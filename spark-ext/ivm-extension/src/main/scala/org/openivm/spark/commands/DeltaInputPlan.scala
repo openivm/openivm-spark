@@ -149,7 +149,7 @@ object DeltaInputPlan {
   }
 
   private def registration(spark: SparkSession, name: TableIdentifier): Option[MvMetadata] =
-    if (HiddenMvTarget.active(name).nonEmpty) {
+    if (HiddenMvTarget.active(name).nonEmpty || HiddenMvTarget.owner(name).nonEmpty) {
       HiddenMvTarget.requireAccess(spark, name)
       MvCatalog.lookupForRelation(spark, name)
     } else MvCatalog.lookupReadOnly(spark, name)
@@ -468,7 +468,7 @@ object DeltaInputPlan {
             c.originalQueryText,
             spark.sql(c.originalQueryText).queryExecution.analyzed,
             c.refreshPolicy,
-            MvCatalog.lookupReadOnly(spark, c.name).map(_.properties)
+            registration(spark, c.name).map(_.properties)
           )
       } else {
         val declared = options

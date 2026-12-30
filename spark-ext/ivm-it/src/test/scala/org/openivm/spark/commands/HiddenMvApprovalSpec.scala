@@ -56,43 +56,66 @@ class HiddenMvApprovalSpec extends IvmParitySpecBase("hidden-mv-approval") with 
     try {
       DeltaInputPlan.withApproval(spark, RewriteLineage.sha256Utf8(statement), DeltaInputPlan.mvKey(spark, parent)) {
         approval =>
-          HiddenMvTarget(spark, target) {
-            val childScope = DeltaInputPlan.inspect(spark, create).get
-            val skipped = DeltaInputPlan
-              .inspect(
-                spark,
-                create.copy(
-                  sourceOptions =
-                    Seq(DeltaSourcePolicy.Declaration(Seq("hma_source"), DeltaSourcePolicy("cdf", skip = true)))
-                )
-              )
-              .get
+          val micros        = 1700000000000000L
+          val previousClock = EvaluationClock.pinned
+          HiddenMvTarget.withOwner(spark, target, micros) {
+            assert(EvaluationClock.now() == micros)
             intercept[IllegalArgumentException] {
-              DeltaInputPlan.withHiddenCore(spark, approval, parentScope, skipped, child)(_ =>
-                fail("changed policy ran")
-              )
+              HiddenMvTarget.withOwner(spark, target, micros)(fail("nested owner ran"))
             }
-            DeltaInputPlan.within(DeltaInputPlan.mvKey(spark, parent)) {
-              intercept[DeltaInputScopeRequiredException] {
-                DeltaInputPlan.withHiddenCore(spark, None, parentScope, childScope, child)(_ =>
-                  fail("ambient approval ran")
+            intercept[IllegalArgumentException] {
+              HiddenMvTarget(spark, target.copy(clockMicros = Some(micros + 1L)))(fail("changed clock ran"))
+            }
+            sql("INSERT INTO hma_source VALUES (3, 30)")
+            val ownerCut      = CdfCreateSnapshots.capture(spark, names, schemas, Nil, plan)
+            val frozen        = ClockWindow.freeze(spark, plan, micros).get
+            val ownerRows     = ownerCut.initialRows(spark, frozen)
+            val expectedOwner = cut.initialRows(spark, frozen)
+            assert(ownerRows.exceptAll(expectedOwner).count() == 0L)
+            assert(expectedOwner.exceptAll(ownerRows).count() == 0L)
+            HiddenMvTarget(spark, target) {
+              val childScope = DeltaInputPlan.inspect(spark, create).get
+              val skipped = DeltaInputPlan
+                .inspect(
+                  spark,
+                  create.copy(
+                    sourceOptions =
+                      Seq(DeltaSourcePolicy.Declaration(Seq("hma_source"), DeltaSourcePolicy("cdf", skip = true)))
+                  )
+                )
+                .get
+              intercept[IllegalArgumentException] {
+                DeltaInputPlan.withHiddenCore(spark, approval, parentScope, skipped, child)(_ =>
+                  fail("changed policy ran")
                 )
               }
-            }
-            DeltaInputPlan.withHiddenCore(spark, approval, parentScope, childScope, child) { hash =>
-              DriverHeavyOperationAdmission.withPermit(spark, "parent") {
-                create.copy(statementHash = hash).run(spark)
+              DeltaInputPlan.within(DeltaInputPlan.mvKey(spark, parent)) {
+                intercept[DeltaInputScopeRequiredException] {
+                  DeltaInputPlan.withHiddenCore(spark, None, parentScope, childScope, child)(_ =>
+                    fail("ambient approval ran")
+                  )
+                }
               }
+              DeltaInputPlan.withHiddenCore(spark, approval, parentScope, childScope, child) { hash =>
+                DriverHeavyOperationAdmission.withPermit(spark, "parent") {
+                  create.copy(statementHash = hash).run(spark)
+                }
+              }
+              val meta     = MvCatalog.lookupStored(spark, child).get
+              val actual   = HiddenMvTarget.rows(spark, child, meta.lastVersion)
+              val expected = cut.initialRows(spark, split.core)
+              assert(actual.exceptAll(expected).count() == 0L)
+              assert(expected.exceptAll(actual).count() == 0L)
+              intercept[DeltaInputScopeRequiredException](RefreshMaterializedViewCommand(child).run(spark))
+              assert(MvCatalog.lookupStored(spark, child).get == meta)
             }
-            val meta     = MvCatalog.lookupStored(spark, child).get
-            val actual   = HiddenMvTarget.rows(spark, child, meta.lastVersion)
-            val expected = spark.sql(split.coreSql)
-            assert(actual.exceptAll(expected).count() == 0L)
-            assert(expected.exceptAll(actual).count() == 0L)
-            intercept[DeltaInputScopeRequiredException](RefreshMaterializedViewCommand(child).run(spark))
-            assert(MvCatalog.lookupStored(spark, child).get == meta)
-            DropMaterializedViewCommand(child, ifExists = true).run(spark)
+            assert(EvaluationClock.now() == micros)
+            intercept[IllegalArgumentException](RefreshMaterializedViewCommand(child).run(spark))
+            HiddenMvTarget(spark, target) {
+              DropMaterializedViewCommand(child, ifExists = true).run(spark)
+            }
           }
+          assert(EvaluationClock.pinned == previousClock)
       }
     } finally DeltaInputPlan.release(spark, handle)
   }

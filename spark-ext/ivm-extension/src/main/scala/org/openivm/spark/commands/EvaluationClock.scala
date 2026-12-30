@@ -42,6 +42,13 @@ private[spark] object EvaluationClock {
 
   def pinned: Option[Instant] = Option(statementPin.get())
 
+  private[commands] def replaying[A](micros: Long)(body: => A): A = {
+    val previous = pinned
+    statementPin.set(DateTimeUtils.microsToInstant(micros))
+    try body
+    finally previous.fold(statementPin.remove())(statementPin.set)
+  }
+
   def scoped[A](spark: SparkSession)(body: => A): A = {
     val previous = pinned
     val pin = spark.conf.getOption(InstantKey).map { value =>

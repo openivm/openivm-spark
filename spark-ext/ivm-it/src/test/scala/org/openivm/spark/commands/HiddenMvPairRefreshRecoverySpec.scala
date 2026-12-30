@@ -55,51 +55,53 @@ object HiddenMvPairRefreshRecoveryDriver {
       val input  = ReservedCreate.recoverInput(spark, pair, operation).get
       val cut    = CdfCreateSnapshots.fromJournal(input.sourceCut, input.schemas)
       val target = HiddenMvTarget.Target(parent, child, pair, inputOperation = Some(operation))
-      HiddenMvTarget(spark, target) {
-        CommandConcurrencyInjection.withBeforeRefreshFinalize(halt("child-write")) {
-          RefreshMaterializedViewCommand(child).run(spark)
+      HiddenMvTarget.withOwner(spark, target, input.clockMicros) {
+        HiddenMvTarget(spark, target) {
+          CommandConcurrencyInjection.withBeforeRefreshFinalize(halt("child-write")) {
+            RefreshMaterializedViewCommand(child).run(spark)
+          }
+          halt("child-published")
+          val meta = MvCatalog.lookupStored(spark, child).get
+          require(
+            meta.changeWatermarks == cut.versions.map { case (source, version) =>
+              source -> ChangeWatermark.DeltaVersion(version)
+            },
+            "Recovered child cursor differs from the pair input cut"
+          )
+          val childRows     = HiddenMvTarget.rows(spark, child, meta.lastVersion)
+          val expectedChild = cut.initialRows(spark, spark.sql(coreSql).queryExecution.analyzed)
+          require(
+            childRows.exceptAll(expectedChild).count() == 0L &&
+              expectedChild.exceptAll(childRows).count() == 0L,
+            "Recovered child applied changes twice or skipped them"
+          )
+          val parentLog = DeltaLog.forTable(spark, new Path(pair.parent.path))
+          val before    = parentLog.update()
+          val token =
+            if (before.version == input.parentVersion)
+              HiddenMvTarget.consumption(spark, child, input.clockMicros)
+            else before.metadata.configuration(ReservedCreate.ConsumedKey)
+          require(
+            ReservedCreate.recoverConsumption(spark, pair, token).input == operation,
+            "Recovered parent consumed another pair operation"
+          )
+          halt("consumed")
+          val plan    = spark.sql(parentSql).queryExecution.analyzed
+          val split   = ClockFreeCore.split(spark, parentSql, plan).get
+          val rows    = HiddenMvTarget.parentRows(spark, child, split, token)
+          val version = ReservedCreate.refreshParent(spark, pair, token, rows)
+          halt("parent-written")
+          require(
+            version == input.parentVersion + 1L && parentLog.update().version == version,
+            "Parent refresh was duplicated during recovery"
+          )
+          val actual   = spark.read.format("delta").load(pair.parent.path)
+          val expected = cut.initialRows(spark, ClockWindow.freeze(spark, plan, EvaluationClock.now()).get)
+          require(
+            actual.exceptAll(expected).count() == 0L && expected.exceptAll(actual).count() == 0L,
+            "Recovered parent mixed child versions or clock instants"
+          )
         }
-        halt("child-published")
-        val meta = MvCatalog.lookupStored(spark, child).get
-        require(
-          meta.changeWatermarks == cut.versions.map { case (source, version) =>
-            source -> ChangeWatermark.DeltaVersion(version)
-          },
-          "Recovered child cursor differs from the pair input cut"
-        )
-        val childRows     = HiddenMvTarget.rows(spark, child, meta.lastVersion)
-        val expectedChild = cut.initialRows(spark, spark.sql(coreSql).queryExecution.analyzed)
-        require(
-          childRows.exceptAll(expectedChild).count() == 0L &&
-            expectedChild.exceptAll(childRows).count() == 0L,
-          "Recovered child applied changes twice or skipped them"
-        )
-        val parentLog = DeltaLog.forTable(spark, new Path(pair.parent.path))
-        val before    = parentLog.update()
-        val token =
-          if (before.version == input.parentVersion)
-            HiddenMvTarget.consumption(spark, child, input.clockMicros)
-          else before.metadata.configuration(ReservedCreate.ConsumedKey)
-        require(
-          ReservedCreate.recoverConsumption(spark, pair, token).input == operation,
-          "Recovered parent consumed another pair operation"
-        )
-        halt("consumed")
-        val plan    = spark.sql(parentSql).queryExecution.analyzed
-        val split   = ClockFreeCore.split(spark, parentSql, plan).get
-        val rows    = HiddenMvTarget.parentRows(spark, child, split, token)
-        val version = ReservedCreate.refreshParent(spark, pair, token, rows)
-        halt("parent-written")
-        require(
-          version == input.parentVersion + 1L && parentLog.update().version == version,
-          "Parent refresh was duplicated during recovery"
-        )
-        val actual   = spark.read.format("delta").load(pair.parent.path)
-        val expected = cut.initialRows(spark, ClockWindow.freeze(spark, plan, input.clockMicros).get)
-        require(
-          actual.exceptAll(expected).count() == 0L && expected.exceptAll(actual).count() == 0L,
-          "Recovered parent mixed child versions or clock instants"
-        )
       }
     } finally spark.stop()
   }
