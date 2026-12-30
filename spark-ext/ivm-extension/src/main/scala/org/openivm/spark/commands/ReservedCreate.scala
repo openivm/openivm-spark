@@ -472,6 +472,11 @@ private[commands] object ReservedCreate {
     emptyTarget(spark, root, Map.empty)
   }
 
+  def emptyParentTarget(spark: SparkSession, pair: Pair): Boolean = {
+    require(matches(spark, pairPath(spark, pair.token), pairBytes(spark, pair)), "Missing CREATE pair reservation")
+    emptyTarget(spark, new Path(pair.parent.path), Map(PairIntent -> pairBytes(spark, pair)))
+  }
+
   private def emptyTarget(spark: SparkSession, root: Path, allowed: Map[String, Array[Byte]]): Boolean = {
     val fs                       = root.getFileSystem(spark.sessionState.newHadoopConf())
     def dir(path: Path): Boolean = fs.getFileLinkStatus(path).isDirectory && !fs.getFileLinkStatus(path).isSymlink

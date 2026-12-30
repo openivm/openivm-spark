@@ -4929,6 +4929,7 @@ case class CreateMaterializedViewCommand(
     }
 
   private def statement(spark: SparkSession): Seq[Row] = {
+    HiddenMvParent.requireProperties(properties)
     HiddenMvTarget.requireProperties(name, properties)
     HiddenMvTarget.requireAccess(spark, name)
     LakehouseRoots.bind(spark, name, "Materialized view")
@@ -6307,14 +6308,19 @@ case class CreateMaterializedViewCommand(
     if (replaced.isEmpty && archived.isEmpty && usesBackingDataTable && MvCatalog.relationExists(spark, sqlIdent(name)))
       throw new AnalysisException("TABLE_OR_VIEW_ALREADY_EXISTS", Map("relationName" -> sqlIdent(name)))
     val hiddenTarget = HiddenMvTarget.active(name)
-    val skipCreate = hiddenTarget.nonEmpty ||
+    val hiddenParent = HiddenMvParent.active(name)
+    hiddenParent.foreach(_.validate(spark, originalQueryText, dataLocation, usesBackingDataTable))
+    val reservedPair = hiddenTarget.map(_.pair).orElse(hiddenParent.map(_.target.pair))
+    val skipCreate = hiddenTarget.nonEmpty || hiddenParent.nonEmpty ||
       (replaced.isEmpty && archived.isEmpty && recovery.isEmpty && sourceRules.values.exists(_.policy.skip) &&
         LakehouseRoots.managedTablesRoot(spark, dataIdent.database).isEmpty)
     // A missing Delta log cannot identify files left at a skipped-input target.
     if (skipCreate) {
       val path = new Path(dataLocation)
       require(
-        ReservedCreate.emptyTarget(spark, path) || DeltaTable.isDeltaTable(spark, dataLocation),
+        hiddenParent.fold(ReservedCreate.emptyTarget(spark, path))(parent =>
+          ReservedCreate.emptyParentTarget(spark, parent.target.pair)
+        ) || DeltaTable.isDeltaTable(spark, dataLocation),
         "Unmarked skipped-input CREATE location"
       )
     }
@@ -6453,12 +6459,12 @@ case class CreateMaterializedViewCommand(
       )
     if (reservedTarget && !reservationProof.recorded) {
       require(skipCreate && ifNotExists, "Only the original CREATE IF NOT EXISTS can rebuild reserved data")
-      val binding = hiddenTarget.filter(_ => sourceRules.isEmpty).map(_.pair.binding).getOrElse {
+      val binding = reservedPair.filter(_ => sourceRules.isEmpty).map(_.binding).getOrElse {
         val cut =
           CdfCreateSnapshots.capture(spark, qualNames, qualSchemas, pinBinding.resolvedPins, physicalInitialPlan)
         val scope = DeltaInputPlan.batch(spark, name, originalQueryText, analyzed, cut, sourceRules)
         DeltaInputPlan.validate(spark, approval, Some(scope))
-        hiddenTarget.map(_.pair.binding).getOrElse(reservationProof.reservation(scope.digest))
+        reservedPair.map(_.binding).getOrElse(reservationProof.reservation(scope.digest))
       }
       rebuildReservedCreate(
         spark,
@@ -6862,8 +6868,11 @@ case class CreateMaterializedViewCommand(
           MvCatalog.mvIdentity(meta),
           meta.properties(StreamingDependencyWitness.SourcesKey)
         )
-    val namedProps       = userProps.keySet.map(_.toLowerCase(java.util.Locale.ROOT))
-    val createWriteToken = hiddenTarget.map(_.pair.child.writeToken).getOrElse(UUID.randomUUID().toString)
+    val namedProps = userProps.keySet.map(_.toLowerCase(java.util.Locale.ROOT))
+    val createWriteToken = hiddenTarget
+      .map(_.pair.child.writeToken)
+      .orElse(hiddenParent.map(_.target.pair.parent.writeToken))
+      .getOrElse(UUID.randomUUID().toString)
     val requiredDataTableProps =
       Map(CreateCommitReceipt.TokenKey -> createWriteToken) ++ wrapperGeneration ++ proofRequired ++
         FeatureGate.mvDataTblProperties(spark, effectiveClusterCols.getOrElse(Nil)) ++
@@ -6989,19 +6998,22 @@ case class CreateMaterializedViewCommand(
       proof.verify(target, preexistingCatalogRegistration)
       target.metadata.id -> target.version
     }
-    val rollbackOwnedArtifactsOnFailure = !preexistingCatalogRegistration && !preexistingDeltaPath
-    var failedManagedLoad               = Option.empty[Throwable]
-    var dataWriteMs                     = 0L
-    var dataWriteDetail                 = ""
-    var catalogPublicationMs            = 0L
-    var reusedDeltaPath                 = false
-    var committedStaticSettings         = staticSettings
+    val rollbackOwnedArtifactsOnFailure =
+      hiddenParent.isEmpty && !preexistingCatalogRegistration && !preexistingDeltaPath
+    var failedManagedLoad       = Option.empty[Throwable]
+    var dataWriteMs             = 0L
+    var dataWriteDetail         = ""
+    var catalogPublicationMs    = 0L
+    var reusedDeltaPath         = false
+    var committedStaticSettings = staticSettings
     // Delta identity of the backing table this operation actually wrote, used
     // to prove the catalog registration resolved to that exact table.
     var writtenDataTableId: Option[String] = None
     var createReceipt                      = Option.empty[CreateCommitReceipt]
-    def verifyWrittenCommit(): Unit =
+    def verifyWrittenCommit(): Unit = {
       createReceipt.foreach(CreateCommitReceipt.verify(spark, dataLocation, createWriteToken, _))
+      hiddenParent.foreach(_.verifyCommit(spark, dataLocation))
+    }
     var provenLoad                              = Option.empty[(String, Long)]
     var createdPublicView: Option[CatalogTable] = None
     var publicationCommitted                    = false
@@ -7315,16 +7327,17 @@ case class CreateMaterializedViewCommand(
                           ReservedCreate.write(
                             spark,
                             dataLocation,
-                            spark.sql(initialQuery),
+                            hiddenParent.fold(spark.sql(initialQuery))(_.rows(spark, spark.sql(initialQuery))),
                             dataTableProps,
                             partitionColumns,
                             effectiveClusterCols.getOrElse(Nil),
                             requiredColumns,
-                            hiddenTarget
-                              .map(_.pair.binding)
+                            reservedPair
+                              .map(_.binding)
                               .getOrElse(reservationProof.reservation(DeltaInputs.definition(watermarkProps))),
                             createBinding,
-                            hiddenTarget.map(_.pair)
+                            reservedPair,
+                            hiddenParent.map(_.consumed)
                           )
                         } else spark.sql(loadSql)
                       }
@@ -7648,7 +7661,8 @@ case class CreateMaterializedViewCommand(
                 initial.commit(dataLocation, version)
               }
             }
-            val committed = meta.properties ++ MvMetadata.committedWatermarks(watermarkProps, writtenDataTableId.get)
+            val committed = meta.properties ++ MvMetadata.committedWatermarks(watermarkProps, writtenDataTableId.get) ++
+              hiddenParent.toSeq.flatMap(_.properties)
             // The rows CREATE loaded are its definition's at the instant its clocked plan records (#597).
             val clockWindowRows = clocked
               .filter(p => !reusedDeltaPath && recovering.isEmpty && p.plan.isInstanceOf[ClockWindow.Recompute])
