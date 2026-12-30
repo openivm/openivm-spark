@@ -11,11 +11,10 @@ import scala.jdk.CollectionConverters._
 
 object OpenIvmRocksDBMemoryFixture {
   def main(args: Array[String]): Unit = {
-    val root    = Paths.get(args(0))
-    val stores  = ArrayBuffer.empty[OpenIvmRocksDB]
-    val limit   = 16L << 20
-    val bounded = args(1).toBoolean
-    require(OpenIvmRocksDBMemory.capacityBytes == (if (bounded) Some(limit) else None))
+    val root   = Paths.get(args(0))
+    val stores = ArrayBuffer.empty[OpenIvmRocksDB]
+    val limit  = args(1).toLong
+    require(OpenIvmRocksDBMemory.capacityBytes == limit)
     val retained                  = OpenIvmRocksDB.RetainedBlocks
     def key(id: Int): Array[Byte] = RocksDBCodec.utf8(f"$id%04d")
     def value(seed: Int): Array[Byte] = {
@@ -37,8 +36,7 @@ object OpenIvmRocksDBMemoryFixture {
       }
       // Finished WAL commits leave cold stores open; their memtables cannot each keep a private budget.
       val memtables = stores.iterator.map(_.memtableBytes).sum
-      if (bounded) require(memtables < limit, "memtables grew with the number of stores")
-      else require(memtables > limit, "the default unexpectedly applied a shared write-buffer budget")
+      require(memtables < limit, "memtables grew with the number of stores")
       stores.zipWithIndex.foreach { case (db, index) =>
         val rows = db.multiGet("meta", (0 until 24).map(key) :+ key(24))
         require(rows.last.isEmpty && rows.dropRight(1).zipWithIndex.forall { case (row, id) =>
@@ -49,6 +47,9 @@ object OpenIvmRocksDBMemoryFixture {
       first.compactFamily(retained)
       require(first.get(retained, key(0)).exists(_.sameElements(value(2000))))
       first.close()
+      val reopened = new OpenIvmRocksDB(root.resolve("0").toString, OpenIvmRocksDBConf.default, Seq("meta", retained))
+      try require(reopened.get(retained, key(0)).exists(_.sameElements(value(2000))))
+      finally reopened.close()
       val snapshot = OpenIvmRocksDB.readCommitted(root.resolve("0").toString, Set(retained)) { reader =>
         val results = reader.multiGet(retained, Seq(key(0), key(1)))
         results.head.exists(_.sameElements(value(2000))) && results.last.isEmpty
@@ -76,32 +77,31 @@ object OpenIvmRocksDBMemoryFixture {
         options.close()
       }
       val cacheBytes = OpenIvmRocksDBMemory.cacheUsageBytes
-      if (bounded) require(cacheBytes > 0 && cacheBytes <= limit, "shared cache was unused or exceeded its budget")
-      else require(cacheBytes == 0, "the default unexpectedly used a shared cache")
+      require(cacheBytes > 0 && cacheBytes <= limit, "shared cache was unused or exceeded its budget")
     } finally stores.reverseIterator.foreach(_.close())
   }
 }
 
 class OpenIvmRocksDBMemorySpec extends AnyFunSpec with Matchers {
-  it("keeps legacy per-store memory and exact reads when no budget is configured") {
-    verifyMemory(bounded = false)
+  it("bounds cache and memtables across many stores with the safe default") {
+    verifyMemory(limit = OpenIvmRocksDBMemory.DefaultCapacityBytes, overrideCapacity = false)
   }
 
-  it("bounds native block cache and memtables across open stores without changing reads") {
-    verifyMemory(bounded = true)
+  it("honors a smaller startup override across many stores") {
+    verifyMemory(limit = 16L << 20, overrideCapacity = true)
   }
 
-  private def verifyMemory(bounded: Boolean): Unit = {
+  private def verifyMemory(limit: Long, overrideCapacity: Boolean): Unit = {
     val root    = Files.createTempDirectory("openivm-rocks-budget-")
     val log     = root.resolve("fixture.log")
     val javaBin = Paths.get(sys.props("java.home"), "bin", "java").toString
-    val options = if (bounded) Seq(s"-D${OpenIvmRocksDBMemory.BudgetProperty}=16m") else Seq.empty
+    val options = if (overrideCapacity) Seq(s"-D${OpenIvmRocksDBMemory.BudgetProperty}=16m") else Seq.empty
     val args = Seq(
       "-cp",
       sys.props("java.class.path"),
       OpenIvmRocksDBMemoryFixture.getClass.getName.stripSuffix("$"),
       root.toString,
-      bounded.toString
+      limit.toString
     )
     val process = new ProcessBuilder((Seq(javaBin) ++ options ++ args): _*)
       .redirectErrorStream(true)

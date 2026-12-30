@@ -46,7 +46,8 @@ case class ExplainCreateMaterializedViewCommand(
     refreshPolicy: RefreshPolicy = RefreshPolicy.Auto,
     sourceOptions: Seq[DeltaSourcePolicy.Declaration] = Nil,
     properties: Map[String, String] = Map.empty,
-    inputDefaults: Boolean = true
+    inputDefaults: Boolean = true,
+    validationOnly: Boolean = false
 ) extends LeafRunnableCommand {
 
   override val output: Seq[Attribute] = Seq(
@@ -83,12 +84,13 @@ case class ExplainCreateMaterializedViewCommand(
     val operationId = s"preflight-${UUID.randomUUID()}"
     val viewName    = MvCommandHelper.metaName(name)
     val startedAt   = System.nanoTime()
-    OpenIvmInsightEvents.operationStarted(
-      spark,
-      operationId,
-      viewName,
-      org.openivm.spark.insights.OpenIvmInsightsContract.Operation.Preflight
-    )
+    if (!validationOnly)
+      OpenIvmInsightEvents.operationStarted(
+        spark,
+        operationId,
+        viewName,
+        org.openivm.spark.insights.OpenIvmInsightsContract.Operation.Preflight
+      )
     try {
       val result =
         MvDryCompile.dryCompile(spark, name, queryText, clusterColumns, refreshPolicy, sourceOptions, properties)
@@ -245,17 +247,18 @@ case class ExplainCreateMaterializedViewCommand(
       val tieCodes     = Set(TieOrder.WindowCode, TieOrder.AggregateCode, TieOrder.LimitCode)
       val tieDependent = determinism.exists(f => tieCodes(f.code))
 
-      OpenIvmInsightEvents.classification(
-        spark = spark,
-        operationId = operationId,
-        materializedView = viewName,
-        operation = org.openivm.spark.insights.OpenIvmInsightsContract.Operation.Preflight,
-        compileRefreshType = classification.compileRefreshTypeName,
-        effectiveRefreshType = classification.refreshTypeName,
-        reason = classification.reason,
-        emitsCascadeViewDelta = classification.emitsCascadeViewDelta,
-        upstreamSnapshotTrigger = classification.upstreamSnapshotTrigger
-      )
+      if (!validationOnly)
+        OpenIvmInsightEvents.classification(
+          spark = spark,
+          operationId = operationId,
+          materializedView = viewName,
+          operation = org.openivm.spark.insights.OpenIvmInsightsContract.Operation.Preflight,
+          compileRefreshType = classification.compileRefreshTypeName,
+          effectiveRefreshType = classification.refreshTypeName,
+          reason = classification.reason,
+          emitsCascadeViewDelta = classification.emitsCascadeViewDelta,
+          upstreamSnapshotTrigger = classification.upstreamSnapshotTrigger
+        )
 
       // Register the empty schema-only stand-in so downstream dry compiles resolve. It has the public schema, so the
       // declared key goes by the names readers see.
@@ -341,27 +344,29 @@ case class ExplainCreateMaterializedViewCommand(
           s""""cascade_capability":${ExplainCreateMaterializedViewCommand
               .jsonStr(if (classification.emitsCascadeViewDelta) "view_delta" else "snapshot_or_terminal")}}"""
 
-      OpenIvmInsightEvents.operationFinished(
-        spark,
-        operationId,
-        viewName,
-        org.openivm.spark.insights.OpenIvmInsightsContract.Operation.Preflight,
-        outcome = "preflight_completed",
-        durationMs = (System.nanoTime() - startedAt) / 1000000L,
-        failed = false
-      )
-      Seq(Row(json, Incrementalization.explainText(blockers, warnings)))
-    } catch {
-      case error: Throwable =>
+      if (!validationOnly)
         OpenIvmInsightEvents.operationFinished(
           spark,
           operationId,
           viewName,
           org.openivm.spark.insights.OpenIvmInsightsContract.Operation.Preflight,
-          outcome = "preflight_failed",
+          outcome = "preflight_completed",
           durationMs = (System.nanoTime() - startedAt) / 1000000L,
-          failed = true
+          failed = false
         )
+      Seq(Row(json, Incrementalization.explainText(blockers, warnings)))
+    } catch {
+      case error: Throwable =>
+        if (!validationOnly)
+          OpenIvmInsightEvents.operationFinished(
+            spark,
+            operationId,
+            viewName,
+            org.openivm.spark.insights.OpenIvmInsightsContract.Operation.Preflight,
+            outcome = "preflight_failed",
+            durationMs = (System.nanoTime() - startedAt) / 1000000L,
+            failed = true
+          )
         throw error
     }
   }
