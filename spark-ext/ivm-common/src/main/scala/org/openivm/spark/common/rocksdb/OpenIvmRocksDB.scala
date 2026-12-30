@@ -1433,7 +1433,7 @@ final class OpenIvmRocksDB(
     * Always holds the in-JVM `writeMutex` so within one JVM concurrent
     * threads serialise; the external lock then mutexes other JVMs.
     */
-  private[rocksdb] def withNativeHandle[A](operation: String)(body: => A): A =
+  private[common] def withNativeHandle[A](operation: String)(body: => A): A =
     operation match {
       case "with_batch" | "append_unsynced" | "compact_range" =>
         OpenIvmStateBarrier.withDbMutation(normalizedDbPath) { withNativeHandleUnderBarrier(operation)(body) }
