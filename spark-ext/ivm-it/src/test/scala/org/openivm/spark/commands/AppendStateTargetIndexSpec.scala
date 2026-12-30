@@ -3,6 +3,7 @@ package org.openivm.spark.commands
 import com.fasterxml.jackson.databind.{JsonNode, ObjectMapper}
 import org.apache.hadoop.fs.Path
 import org.apache.spark.OpenIvmCostCountBus
+import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.scheduler.{SparkListener, SparkListenerTaskEnd}
 import org.apache.spark.sql.delta.DeltaLog
 import org.openivm.spark.common.FeatureGate
@@ -168,7 +169,7 @@ class AppendStateTargetIndexSpec extends IvmParitySpecBase("append-state-target-
     val location = mvDataLocation(view)
     val head     = DeltaLog.forTable(spark, new Path(location)).update()
     val schema   = spark.read.format("delta").load(location).schema
-    val viewKey  = MvCommandHelper.metaName(view)
+    val viewKey  = MvCommandHelper.metaName(TableIdentifier(view, None))
     val startDay = LocalDate.parse("2026-01-01").toEpochDay.toInt
     val expected = Set(2L, 3L, 4L)
 
@@ -180,7 +181,6 @@ class AppendStateTargetIndexSpec extends IvmParitySpecBase("append-state-target-
         spark,
         viewKey,
         location,
-        viewKey,
         head,
         schema,
         Seq("k"),
@@ -198,7 +198,6 @@ class AppendStateTargetIndexSpec extends IvmParitySpecBase("append-state-target-
         spark,
         viewKey,
         location,
-        viewKey,
         head,
         schema,
         Seq("k"),
@@ -220,7 +219,6 @@ class AppendStateTargetIndexSpec extends IvmParitySpecBase("append-state-target-
       spark,
       viewKey,
       location,
-      viewKey,
       head,
       schema,
       Seq("k"),
@@ -234,7 +232,6 @@ class AppendStateTargetIndexSpec extends IvmParitySpecBase("append-state-target-
           spark,
           viewKey,
           location,
-          viewKey,
           next,
           schema,
           Seq("k"),
