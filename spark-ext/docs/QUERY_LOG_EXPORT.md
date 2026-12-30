@@ -70,6 +70,11 @@ attempts; this label does **not** assert statement success). Source-delta
 reconstructions, synthetic cascade/cleanup representations, and unknown
 categories are `diagnostic`, regardless of their SQL-looking text.
 
+A Delta subscription refresh records its stored view definition once as
+`original_query`, including when it skips a change commit (`noop_fast_exit`)
+or has `no_pending_deltas`. Its statement order and duration are both `-1`:
+the definition is not a submitted statement.
+
 Accept only `status=complete`, `capture_complete=true`, `sql_succeeded=true`,
 and `failure=null`. A successful **zero-row** invocation additionally requires
 a completed native refresh no-op outcome: `no_pending_deltas`, `noop_fast_exit`,
