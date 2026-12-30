@@ -10,13 +10,22 @@ import org.apache.spark.sql.types.StructType
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 object ManagedCreateDiscoveryDisk {
-  @volatile var onLog: Path => Unit = (_: Path) => ()
+  @volatile var onListing: Path => Unit = (_: Path) => ()
+  @volatile var onMissing: Path => Unit = (_: Path) => ()
+  @volatile var onLog: Path => Unit     = (_: Path) => ()
 }
 
 class ManagedCreateDiscoveryDisk extends LocalFileSystem {
+  override def exists(path: Path): Boolean = {
+    val exists = super.exists(path)
+    if (!exists) ManagedCreateDiscoveryDisk.onMissing(path)
+    exists
+  }
   override def listStatus(path: Path): Array[FileStatus] = {
     if (path.getName == "_delta_log") ManagedCreateDiscoveryDisk.onLog(path)
-    super.listStatus(path)
+    val files = super.listStatus(path)
+    ManagedCreateDiscoveryDisk.onListing(path)
+    files
   }
 
 }
@@ -99,6 +108,53 @@ class ManagedCreateDiscoverySpec extends IvmParitySpecBase("managed-create-disco
         spark.read.parquet(retained: _*).collect().toList shouldBe List(org.apache.spark.sql.Row(99))
       }
     }
+  }
+
+  it("refuses a shortcut-like public directory without moving its pointer or target files") {
+    val view   = "mcd_shortcut"
+    val src    = "mcd_shortcut_src"
+    val root   = java.nio.file.Paths.get(warehouseDir.toString).toAbsolutePath
+    val target = java.nio.file.Files.createTempDirectory(root, "shortcut-target-")
+    val keep   = java.nio.file.Files.write(target.resolve("keep"), Array[Byte](42))
+    val link   = root.resolve(s"Tables/$view")
+    java.nio.file.Files.createDirectories(link.getParent)
+    java.nio.file.Files.createSymbolicLink(link, target)
+    sql(s"CREATE TABLE $src(k INT) USING DELTA")
+    intercept[Exception](sql(s"CREATE MATERIALIZED VIEW $view AS SELECT k FROM $src").collect())
+    java.nio.file.Files.isSymbolicLink(link) shouldBe true
+    java.nio.file.Files.readAllBytes(keep).toSeq shouldBe Seq[Byte](42)
+    spark.catalog.tableExists(view) shouldBe false
+  }
+
+  it("keeps a competing version zero intact when it appears during quarantine") {
+    val view     = "mcd_racing"
+    val src      = "mcd_racing_src"
+    val location = new Path(s"$warehouseDir/Tables/$view")
+    val fs       = location.getFileSystem(spark.sessionState.newHadoopConf())
+    fs.mkdirs(location) shouldBe true
+    sql(s"CREATE TABLE $src(k INT) USING DELTA")
+    val won    = new AtomicBoolean()
+    val listed = new AtomicBoolean()
+    try {
+      ManagedCreateDiscoveryDisk.onListing = { path =>
+        if (path.getName == view) listed.set(true)
+      }
+      ManagedCreateDiscoveryDisk.onMissing = { path =>
+        if (
+          listed
+            .get() && path.getName == "_delta_log" && path.getParent.getName == view && won.compareAndSet(false, true)
+        )
+          sql("SELECT 77 AS k").write.format("delta").mode("append").save(location.toString)
+      }
+      intercept[Exception](sql(s"CREATE MATERIALIZED VIEW $view AS SELECT k FROM $src").collect())
+    } finally {
+      ManagedCreateDiscoveryDisk.onListing = (_: Path) => ()
+      ManagedCreateDiscoveryDisk.onMissing = (_: Path) => ()
+    }
+    won.get() shouldBe true
+    fs.exists(new Path(location, "_delta_log/00000000000000000000.json")) shouldBe true
+    spark.read.format("delta").load(location.toString).collect().toList shouldBe List(org.apache.spark.sql.Row(77))
+    spark.catalog.tableExists(view) shouldBe false
   }
 
   it("publishes when Fabric discovers the complete public generation before named registration") {

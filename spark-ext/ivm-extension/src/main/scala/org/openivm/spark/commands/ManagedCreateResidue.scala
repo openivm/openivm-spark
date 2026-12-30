@@ -1,0 +1,72 @@
+package org.openivm.spark.commands
+
+import java.nio.file.{Files, LinkOption, Paths}
+import java.nio.file.attribute.BasicFileAttributes
+
+import org.apache.hadoop.fs.{FileContext, Options, Path}
+import org.apache.spark.sql.SparkSession
+import org.apache.spark.sql.catalyst.TableIdentifier
+
+/** Public residue has no ownership receipt. Never unlink its contents. */
+private[commands] object ManagedCreateResidue {
+  def release(spark: SparkSession, ident: TableIdentifier, dest: Path, stage: Path): Unit = {
+    val conf = spark.sessionState.newHadoopConf()
+    val fs   = dest.getFileSystem(conf)
+    // ABFS presents OneLake shortcuts (including a schema shortcut) as ordinary directories.
+    // No Hadoop status proves absence of redirection. Leave the path alone; promotion refuses it.
+    if (fs.getScheme != "file") return
+    val public         = fs.makeQualified(dest)
+    val retained       = fs.makeQualified(new Path(stage.getParent.getParent, s"_ivm-create-residue/${stage.getName}"))
+    val ctx            = FileContext.getFileContext(fs.getUri, conf)
+    def local(p: Path) = Paths.get(p.toUri).toAbsolutePath.normalize()
+    def plain(p: Path): Boolean = {
+      val raw = local(p)
+      raw.toRealPath() == raw &&
+      Set("ext4", "xfs", "btrfs", "overlay", "tmpfs").contains(Files.getFileStore(raw).`type`())
+    }
+    def registered = MvCommandHelper.registeredCatalogEntry(spark, ident).nonEmpty
+    if (!Files.exists(local(public), LinkOption.NOFOLLOW_LINKS)) return
+    require(plain(public), s"Refusing redirected or unproven managed CREATE location: $public")
+    if (registered || fs.exists(new Path(public, "_delta_log"))) return
+    // Snapshot only plain files. Do not traverse an unknown directory or a link inside the candidate.
+    def key(p: Path) = {
+      val attrs = Files.readAttributes(local(p), classOf[BasicFileAttributes], LinkOption.NOFOLLOW_LINKS)
+      require(attrs.fileKey() != null && !attrs.isSymbolicLink, s"Unproven CREATE residue identity: $p")
+      (attrs.fileKey(), attrs.size(), attrs.lastModifiedTime())
+    }
+    def contents(p: Path) = fs
+      .listStatus(p)
+      .map { entry =>
+        require(
+          entry.isFile && entry.getPath.getName != "_delta_log" && plain(entry.getPath),
+          s"Refusing non-file or redirected CREATE residue: ${entry.getPath}"
+        )
+        entry.getPath.getName -> key(entry.getPath)
+      }
+      .toMap
+    val original = key(public)
+    val entries  = contents(public)
+    // Check every existing ancestor before mkdirs: Files itself or the quarantine root could be a link.
+    var parent = retained.getParent
+    while (!Files.exists(local(parent), LinkOption.NOFOLLOW_LINKS)) parent = parent.getParent
+    require(
+      plain(parent) && Files.getFileStore(local(parent)) == Files.getFileStore(local(public)),
+      s"Unproven managed CREATE quarantine: $retained"
+    )
+    require(fs.mkdirs(retained.getParent) && plain(retained.getParent), s"Cannot prepare CREATE quarantine: $retained")
+    require(!registered && !fs.exists(new Path(public, "_delta_log")), s"Managed CREATE location was claimed: $public")
+    ctx.rename(public, retained, Options.Rename.NONE)
+    var verified = false
+    try {
+      require(
+        !registered && !fs.exists(public) && plain(retained) && key(retained) == original &&
+          !fs.exists(new Path(retained, "_delta_log")) && contents(retained) == entries,
+        s"Managed CREATE location changed while quarantining $public at $retained"
+      )
+      verified = true
+    } finally {
+      // Restore the original directory as one unit, including any racing commit. Never overwrite a new owner.
+      if (!verified && !fs.exists(public)) ctx.rename(retained, public, Options.Rename.NONE)
+    }
+  }
+}

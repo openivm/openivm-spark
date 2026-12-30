@@ -3937,11 +3937,13 @@ For a fresh CDF view whose public name is its data table and whose columns do
 not require a separate schema declaration, a lakehouse load writes under
 `Files/_ivm-create-staging` first. Only after verifying the initial Delta commit
 does CREATE rename the directory into `Tables`, without overwriting an existing
-destination, and register the name. Before staging, CREATE can release an
-empty, unregistered destination. If the directory contains files but no
-`_delta_log` and has no catalog entry, it retains the files under
-`Files/_ivm-create-residue/<attempt>` rather than deleting them. A destination
-claimed during the staged write is never cleared for promotion.
+destination, and register the name. Before staging on a verified local filesystem, CREATE can
+move a pre-existing unregistered, logless directory to
+`Files/_ivm-create-residue/<attempt>` without overwriting anything. CREATE
+keeps the original contents there; if the folder or registration changes,
+it refuses and restores the directory when its public name is still free.
+It does not traverse links or clean occupied ABFS paths: OneLake shortcuts
+look like ordinary folders to Hadoop. Promotion never clears a new claimant.
 A cancelled load therefore never exposes an
 empty public Delta log to Fabric auto-discovery. An already occupied, unproven
 public name is not dropped. Non-managed deployments retain concurrent path CTAS.
