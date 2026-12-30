@@ -57,6 +57,13 @@ no rows, such as `OPTIMIZE`, and a `RESTORE` back to that version keep its rows,
 so VERIFY still checks it. `AT REFRESH` checks the named refresh at the version
 it committed, whatever followed.
 
+For a view with a hidden clock-free core, VERIFY also compares the exact child
+snapshot named by that parent commit with the core query at its journaled source
+cut. It checks that the cut and clock agree with the parent refresh evidence.
+Later child commits are never used, even when checking the latest parent.
+The command does not expose the child as a relation or grant access to mutate
+either member of the pair.
+
 ## Output
 
 | column | type | meaning |
