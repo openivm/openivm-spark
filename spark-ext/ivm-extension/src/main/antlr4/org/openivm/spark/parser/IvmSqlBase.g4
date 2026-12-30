@@ -90,6 +90,7 @@ ivmStatement
       | showOpenivmRefreshProfile
       | showOpenivmQueryLog
       | beginOpenivmInsightsRequest
+      | scopedInsightsStatement
       | showOpenivmInsights
       | endOpenivmInsightsRequest
       | annotateOpenivmMvQueryHash
@@ -176,7 +177,17 @@ showOpenivmQueryLog
 
 beginOpenivmInsightsRequest
     : OPENIVM INSIGHTS BEGIN REQUEST requestId=STRING RUN runId=STRING NODE dbtNodeId=STRING
-      (MATERIALIZATION materialization=STRING TARGET targetRelation=STRING)?
+      (MATERIALIZATION materialization=STRING TARGET targetRelation=STRING)? DETACHED?
+    ;
+
+scopedInsightsStatement
+    : OPENIVM INSIGHTS FOR REQUEST requestId=STRING managedInsightsStatement
+    ;
+
+managedInsightsStatement
+    : createMaterializedView | refreshMaterializedView | dropMaterializedView
+    | verifyMaterializedView | showOpenivmRefreshEligibility | setMaterializedViewRefreshPolicy
+    | advanceMaterializedViewSourceVersions | resumeMaterializedViewInputs
     ;
 
 showOpenivmInsights
@@ -266,7 +277,7 @@ nonReserved
     | AS  | BY  | DROP   | REFRESH | SHOW | OPENIVM | PROFILE
     | QUERY | EXPECT | LOG | EXPLAIN | CLUSTER | SQL | FOR | ALTER | ADVANCE
     | SOURCE | VERSIONS | STREAMING | TABLE | TABLES | LOCATION | OPTIONS | IN | STOP | LIKE
-    | INSIGHTS | BEGIN | REQUEST | RUN | NODE | AFTER | LIMIT | END | STATUS | SUCCEEDED | FAILED | RELEASE
+    | DETACHED | INSIGHTS | BEGIN | REQUEST | RUN | NODE | AFTER | LIMIT | END | STATUS | SUCCEEDED | FAILED | RELEASE
     | MATERIALIZATION | TARGET | ERROR_CLASS | ERROR_CODE | ANNOTATE | HASH | OLD | NEW | POLICY | DECISION | REASON
     | ELIGIBILITY | ID | SET | AUTO | FULL | INCREMENTAL | STRICT | OR | REPLACE | VERIFY | AT
     | RESUME | INPUTS | FROM | CURRENT | SNAPSHOT
@@ -318,6 +329,7 @@ LOCATION      : [Ll][Oo][Cc][Aa][Tt][Ii][Oo][Nn];
 OPTIONS       : [Oo][Pp][Tt][Ii][Oo][Nn][Ss];
 IN            : [Ii][Nn];
 STOP          : [Ss][Tt][Oo][Pp];
+DETACHED      : [Dd][Ee][Tt][Aa][Cc][Hh][Ee][Dd];
 INSIGHTS      : [Ii][Nn][Ss][Ii][Gg][Hh][Tt][Ss];
 BEGIN         : [Bb][Ee][Gg][Ii][Nn];
 REQUEST       : [Rr][Ee][Qq][Uu][Ee][Ss][Tt];

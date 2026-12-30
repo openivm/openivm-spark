@@ -178,7 +178,7 @@ private object IvmParser {
       "show\\s+openivm\\s+refresh\\s+eligibility|" +
       "show\\s+openivm\\s+query\\s+log|" +
       "show\\s+openivm\\s+insights|" +
-      "openivm\\s+insights\\s+(?:begin|end|annotate|release)" +
+      "openivm\\s+insights\\s+(?:begin|end|annotate|release|for)" +
       ")\\b",
     Pattern.CASE_INSENSITIVE
   )
