@@ -436,12 +436,14 @@ private[commands] object CompactCdfWrite extends PredicateHelper {
             case Some((prior, filter)) =>
               // Delta routes tagged rows to change files and untagged rows to the
               // new snapshot. Carry unmatched rows, including UNKNOWN, exactly once.
-              // The probe found at least one removal, so a change file must exist.
+              // The slice has a removal or an insertion, so a change file must exist.
               val kind     = CDCReader.CDC_TYPE_COLUMN_NAME
               val previous = prior.withColumn(kind, when(expr(filter), CDCReader.CDC_TYPE_DELETE_STRING))
               val next =
                 rows.withColumn(kind, explode(array(lit(null).cast("string"), lit(CDCReader.CDC_TYPE_INSERT))))
-              val files = txn.writeFiles(previous.unionByName(next).coalesce(writers.getOrElse(1)))
+              val files = RefreshProfile.timeActiveStep("slice_file_write") {
+                txn.writeFiles(previous.unionByName(next).coalesce(writers.getOrElse(1)))
+              }
               require(files.exists(_.isInstanceOf[AddCDCFile]), "Missing changes for a nonempty key slice")
               txn.commitIfNeeded(files ++ removed, operation)
           }
@@ -453,6 +455,12 @@ private[commands] object CompactCdfWrite extends PredicateHelper {
       written
     }
   }
+
+  // The count repair already has a pinned priorState. Carry rows outside
+  // the affected buckets without reporting them as changes to consumers.
+  def publishCountedSlice(rows: DataFrame, prior: DataFrame, meta: MvMetadata, filter: String): Unit =
+    if (replaceFromFileList(rows, meta, Some(1), Some(prior -> filter)).isEmpty)
+      publish(rows, meta.location, filter)
 
   def publish(rows: DataFrame, path: String, filter: String = "true", writers: Int = 1): Unit =
     overwrite(rows.coalesce(writers), path, filter)
