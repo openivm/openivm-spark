@@ -171,6 +171,32 @@ private[commands] object HiddenMvRetirement {
     )
   }
 
+  def releaseRetiredDiscovery(spark: SparkSession, name: TableIdentifier): Boolean = {
+    val parentPath = MvCommandHelper.mvLocation(spark, name)
+    val pair = ReservedCreate
+      .managedStagingRoot(spark, name.database, parentPath)
+      .flatMap(root => ReservedCreate.loadManagedDiscovery(spark, parentPath, root))
+    pair.exists { reserved =>
+      require(
+        MvCommandHelper.mvLockKeys(spark, name, None).exists(RefreshMutex.writeHeldByCurrentThread),
+        "Hidden pair discovery retirement requires its owner lock"
+      )
+      RefreshMutex.withLock("hidden-pair:" + reserved.token) {
+        val fields = read(spark, reserved).getOrElse {
+          throw new IllegalStateException("Hidden pair CREATE has not been retired; retry its original declaration")
+        }
+        val owner = spark.sessionState.sqlParser.parseTableIdentifier(fields(4))
+        require(
+          MvCatalog.qualifiedName(spark, owner) == MvCatalog.qualifiedName(spark, name),
+          "Hidden pair discovery belongs to a different owner"
+        )
+        requireRetired(spark, reserved)
+        ReservedCreate.releaseManagedDiscovery(spark, reserved, name.database)
+        true
+      }
+    }
+  }
+
   def drop(
       spark: SparkSession,
       name: TableIdentifier,
@@ -180,19 +206,24 @@ private[commands] object HiddenMvRetirement {
     if (meta.properties.contains(HiddenMvParent.PairKey)) {
       val owned = target(spark, meta)
       withGuard(spark, owned, meta) {
-        begin(spark, owned, meta)
-        withChild(spark, owned, operationId) {
-          MvCatalog.lookupStored(spark, owned.name).foreach { child =>
-            MaterializedViewLifecycle.dropOne(spark, owned.name, child, operationId)
+        MvCatalog.withLifecycle(spark, name) {
+          begin(spark, owned, meta)
+          withChild(spark, owned, operationId) {
+            MvCatalog.lookupStored(spark, owned.name).foreach { child =>
+              MaterializedViewLifecycle.dropOne(spark, owned.name, child, operationId)
+            }
           }
+          require(
+            MvCatalog.lookupStored(spark, owned.name).isEmpty && absent(spark, owned.pair.child.path),
+            "Hidden child retirement is incomplete"
+          )
+          step("child")
+          body
+          step("parent")
+          requireRetired(spark, owned.pair)
+          ReservedCreate.releaseManagedDiscovery(spark, owned.pair, owned.owner.database)
+          step("discovery")
         }
-        require(
-          MvCatalog.lookupStored(spark, owned.name).isEmpty && absent(spark, owned.pair.child.path),
-          "Hidden child retirement is incomplete"
-        )
-        step("child")
-        body
-        step("parent")
       }
     } else if (meta.properties.contains(HiddenMvTarget.OwnerKey) && !HiddenMvTarget.bound(spark, name, meta)) {
       val owner = spark.sessionState.sqlParser.parseTableIdentifier(meta.properties(HiddenMvTarget.OwnerKey))

@@ -10,12 +10,19 @@ import org.openivm.spark.common.{CdfWatermarkCatalog, MvCatalog, RewriteLineage}
 import org.scalatest.funspec.AnyFunSpec
 
 object HiddenMvRetirementDriver {
-  def main(args: Array[String]): Unit = {
+  def main(args: Array[String]): Unit = run(args, managedParent = false)
+
+  def run(args: Array[String], managedParent: Boolean): Unit = {
     val root  = Paths.get(args(0))
     val phase = args(1)
     val stop  = args(2)
-    if (phase == "crash") HiddenMvPublicRecoveryDriver.main(Array(args(0), "crash", "seed"))
-    val spark         = HiddenMvPairRecoveryDriver.session(root)
+    if (phase == "crash")
+      HiddenMvPairRecoveryDriver.run(
+        Array(args(0), "crash", "seed"),
+        publicParent = true,
+        managedParent = managedParent
+      )
+    val spark         = HiddenMvPairRecoveryDriver.session(root, managedParent = managedParent)
     val parent        = TableIdentifier("hpr_parent", Some("default"))
     val child         = TableIdentifier("hpr_child", Some("default"))
     var originalToken = ""
@@ -82,6 +89,12 @@ object HiddenMvRetirementDriver {
       require(phase == "recover", "Retirement did not reach its crash boundary")
       DropMaterializedViewCommand(parent, ifExists = true).run(spark)
       HiddenMvRetirement.requireRetired(spark, pair)
+      ReservedCreate.managedStagingRoot(spark, parent.database, parentPath).foreach { staging =>
+        require(
+          ReservedCreate.loadManagedDiscovery(spark, parentPath, staging).isEmpty,
+          "Pair retirement retained its managed discovery generation"
+        )
+      }
       require(
         MvCatalog.lookupStored(spark, parent).isEmpty && MvCatalog.lookupStored(spark, child).isEmpty &&
           !spark.catalog.tableExists(parent.unquotedString) && !spark.catalog.tableExists(child.unquotedString),
@@ -107,14 +120,30 @@ object HiddenMvRetirementDriver {
         "Pair retirement changed source rows"
       )
     } finally spark.stop()
-    HiddenMvPublicRecoveryDriver.main(Array(args(0), "recover", "seed"))
-    val recreated = HiddenMvPairRecoveryDriver.session(root)
+    HiddenMvPairRecoveryDriver.run(
+      Array(args(0), "recover", "seed"),
+      publicParent = true,
+      managedParent = managedParent
+    )
+    val recreated = HiddenMvPairRecoveryDriver.session(root, managedParent = managedParent)
     try {
       require(
         MvCatalog.lookupStored(recreated, parent).get.properties(HiddenMvParent.PairKey) != originalToken,
         "Recreation reused the retired pair"
       )
     } finally recreated.stop()
+  }
+}
+
+object HiddenMvManagedRetirementDriver {
+  def main(args: Array[String]): Unit = HiddenMvRetirementDriver.run(args, managedParent = true)
+}
+
+class HiddenMvManagedRetirementSpec extends AnyFunSpec {
+  Seq("journal", "child", "parent", "discovery").foreach { point =>
+    it(s"retires the managed pair discovery after $point in a fresh JVM before recreation") {
+      PairRecoveryJvm.run("org.openivm.spark.commands.HiddenMvManagedRetirementDriver", point)
+    }
   }
 }
 

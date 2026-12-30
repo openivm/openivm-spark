@@ -23936,6 +23936,11 @@ case class DropMaterializedViewCommand(
           lazy val retainedRemoval =
             if (preflight.isEmpty && lost.isEmpty) RetainedCreateRegistration.drop(spark, name) else None
           lookupRoot() match {
+            case None if preflight.isEmpty && MvCatalog.withLifecycle(spark, name) {
+                  HiddenMvRetirement.releaseRetiredDiscovery(spark, name)
+                } =>
+              outcome = "drop_retired_pair_discovery"
+              OpenIvmStateSync.retryDropBackup(spark)
             case None if preflight.isEmpty && (removedUnpublished || MvCatalog.withLifecycle(spark, name) {
                   LostViewState.dropWrapper(spark, name, lost, "DROP MATERIALIZED VIEW")
                 }) =>
