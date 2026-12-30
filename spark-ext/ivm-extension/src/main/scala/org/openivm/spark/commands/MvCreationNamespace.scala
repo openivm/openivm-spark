@@ -80,9 +80,9 @@ private[commands] object MvCreationNamespace {
     def visit(plan: LogicalPlan, visibleCtes: Set[String]): Unit = plan match {
       case withCtes: UnresolvedWith =>
         var scope = visibleCtes
-        withCtes.cteRelations.foreach { case (name, definition) =>
-          visit(definition, scope)
-          scope += name.toLowerCase(Locale.ROOT)
+        withCtes.cteRelations.foreach { cte =>
+          visit(cte._2, scope)
+          scope += cte._1.toLowerCase(Locale.ROOT)
         }
         visit(withCtes.child, scope)
       case relation: UnresolvedRelation =>
