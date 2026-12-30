@@ -1,5 +1,7 @@
 package org.openivm.spark.commands
 
+import scala.util.Try
+
 import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.{DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.expressions.Literal.TrueLiteral
@@ -121,7 +123,12 @@ private[commands] object LocatedReplace {
         txn.snapshot.version == head.version && txn.metadata.id == head.metadata.id,
         "The target changed after its rows were located"
       )
-      val files = txn.snapshot.allFiles.collect().toSeq
+      // For a short log use the same verified file list as the pinned row scan.
+      // The transaction still tracks every file, including its deletion vector.
+      val files = Try(LockedDeltaScan.committedFiles(txn.snapshot, spark.sessionState.conf, whole = true))
+        .toOption
+        .flatten
+        .getOrElse(txn.snapshot.allFiles.collect().toSeq)
       if (files.exists(_.numPhysicalRecords.isEmpty)) None
       else {
         DeltaLog.assertRemovable(txn.snapshot)
