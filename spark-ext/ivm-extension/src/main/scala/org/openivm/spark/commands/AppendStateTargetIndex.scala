@@ -342,18 +342,6 @@ private[commands] object AppendStateTargetIndex {
     true
   }
 
-  def currentManifestMatches(
-      spark: SparkSession,
-      view: String,
-      head: Snapshot,
-      schema: StructType,
-      keys: Seq[String]
-  ): Boolean =
-    effectiveOrderedColumn(spark, view, head, schema, keys, None).exists { effective =>
-      val expected = manifest(head, schema, keys, effective)
-      AppendStateTargetIndexStore.manifest(spark, view).exists(Arrays.equals(_, expected))
-    }
-
   def loadOrSeed(
       spark: SparkSession,
       view: String,
