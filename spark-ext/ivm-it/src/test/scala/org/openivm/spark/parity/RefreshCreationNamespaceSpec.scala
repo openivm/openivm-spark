@@ -3,6 +3,8 @@ package org.openivm.spark.parity
 import org.openivm.spark.common.{MvCatalog, MvMetadata}
 import org.openivm.spark.parity.base.{InterceptMode, IvmParitySpecBase}
 
+import java.io.File
+
 class RefreshCreationNamespaceSpec extends IvmParitySpecBase("refresh-creation-namespace") with InterceptMode {
   describe("stored materialized-view creation namespace") {
     it("refreshes an aggregate against its original source after USE changes, despite a same-named table") {
