@@ -25,7 +25,11 @@ import org.apache.spark.sql.execution.columnar.InMemoryTableScanExec
 import org.apache.spark.sql.execution.exchange.ReusedExchangeExec
 import org.apache.spark.sql.execution.ui.SparkListenerSQLExecutionEnd
 import org.openivm.spark.common.{FeatureGate, RefreshProfileCatalog}
-import org.openivm.spark.common.rocksdb.OpenIvmRocksDBRegistry
+import org.openivm.spark.common.rocksdb.{
+  OpenIvmRocksDBRegistry,
+  OpenIvmRocksDBTelemetry,
+  OpenIvmRocksDBTelemetrySummary
+}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 import scala.util.Try
@@ -225,19 +229,23 @@ class ClockRankingIndexCostSpec extends IvmParitySpecBase("clock-ranking-index-c
         }
       }
     }
-    val indexed = views.last
-    measure(0, "seed", indexed) {
-      val location = mvDataLocation(indexed)
-      AppendStateTargetIndex.loadOrSeed(
-        spark,
-        MvCommandHelper.metaName(TableIdentifier(indexed, None)),
-        location,
-        DeltaLog.forTable(spark, location).update(),
-        sql(oracle(0)).schema,
-        Seq("k"),
-        Some("event_date")
-      ) shouldBe true
-    }
+    val indexed        = views.last
+    val seedTelemetry  = OpenIvmRocksDBTelemetry.start()
+    var seedOperations = Seq.empty[OpenIvmRocksDBTelemetrySummary]
+    try
+      measure(0, "seed", indexed) {
+        val location = mvDataLocation(indexed)
+        AppendStateTargetIndex.loadOrSeed(
+          spark,
+          MvCommandHelper.metaName(TableIdentifier(indexed, None)),
+          location,
+          DeltaLog.forTable(spark, location).update(),
+          sql(oracle(0)).schema,
+          Seq("k"),
+          Some("event_date")
+        ) shouldBe true
+      }
+    finally seedOperations = seedTelemetry.finish()
     def refresh(day: Int, phase: String): Seq[(Long, Long)] = views.zipWithIndex.map { case (view, index) =>
       val read = measure(day, phase, view) {
         MvCommandHelper.withSessionConf(spark, Map(FeatureGate.AppendStateEnabledKey -> (index == 1).toString)) {
@@ -270,6 +278,22 @@ class ClockRankingIndexCostSpec extends IvmParitySpecBase("clock-ranking-index-c
       }
     }
     val json = new ObjectMapper()
+    val seedProfiles = seedOperations.map { summary =>
+      json
+        .createObjectNode()
+        .put("refresh_id", s"${indexed}_seed")
+        .put("view", indexed)
+        .put("step", "rocksdb_operation")
+        .put("duration_ms", summary.totalNanos / 1000000L)
+        .put(
+          "detail",
+          s"db_scope=${summary.dbScope};operation=${summary.operation};operation_count=${summary.operationCount};" +
+            s"failed_count=${summary.failedCount};body_ns=${summary.bodyNanos};" +
+            s"jvm_lock_wait_ns=${summary.jvmLockWaitNanos};external_lock_wait_ns=${summary.externalLockWaitNanos};" +
+            s"native_open_ns=${summary.nativeOpenNanos};native_close_ns=${summary.nativeCloseNanos}"
+        )
+        .toString
+    }
     val profiles = RefreshProfileCatalog.scanAll(spark).map { row =>
       json
         .createObjectNode()
@@ -284,7 +308,7 @@ class ClockRankingIndexCostSpec extends IvmParitySpecBase("clock-ranking-index-c
     }
     Files.write(
       Paths.get(s"target/clock-ranking-index-profile-${spark.version}.jsonl"),
-      (profiles.mkString("\n") + "\n").getBytes(StandardCharsets.UTF_8)
+      ((seedProfiles ++ profiles).mkString("\n") + "\n").getBytes(StandardCharsets.UTF_8)
     )
   }
 }
