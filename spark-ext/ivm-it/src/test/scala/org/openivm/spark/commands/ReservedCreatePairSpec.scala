@@ -97,6 +97,7 @@ class ReservedCreatePairSpec extends IvmParitySpecBase("reserved-create-pair") w
     val pair   = ReservedCreate.reserveDiscoverablePair(spark, "pair-definition", parent, child)
     val retry  = ReservedCreate.reserveDiscoverablePair(spark.newSession(), "pair-definition", parent, child)
     assert(retry == pair)
+    assert(ReservedCreate.loadUnmanagedDiscovery(spark.newSession(), parent).contains(pair))
     intercept[IllegalArgumentException] {
       ReservedCreate.reserveDiscoverablePair(spark, "changed-definition", parent, child)
     }

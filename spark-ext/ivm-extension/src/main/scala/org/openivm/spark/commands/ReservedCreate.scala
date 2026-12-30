@@ -441,8 +441,14 @@ private[commands] object ReservedCreate {
     }
   }
 
-  def loadManagedDiscovery(spark: SparkSession, parentPath: String, root: Path): Option[Pair] = {
-    val path = discoveryPath(spark, parentPath, Some(root))
+  def loadManagedDiscovery(spark: SparkSession, parentPath: String, root: Path): Option[Pair] =
+    loadDiscovery(spark, parentPath, Some(root))
+
+  def loadUnmanagedDiscovery(spark: SparkSession, parentPath: String): Option[Pair] =
+    loadDiscovery(spark, parentPath, None)
+
+  private def loadDiscovery(spark: SparkSession, parentPath: String, managedRoot: Option[Path]): Option[Pair] = {
+    val path = discoveryPath(spark, parentPath, managedRoot)
     val fs   = path.getFileSystem(spark.sessionState.newHadoopConf())
     if (!fs.exists(path)) None
     else {
@@ -450,7 +456,7 @@ private[commands] object ReservedCreate {
       require(
         pair.parent.path == StreamingTableMetadata.normalizePath(spark, parentPath) &&
           matches(spark, pairPath(spark, pair.token), pairBytes(spark, pair)),
-        "Missing or different managed CREATE pair reservation"
+        "Missing or different discoverable CREATE pair reservation"
       )
       Some(pair)
     }
