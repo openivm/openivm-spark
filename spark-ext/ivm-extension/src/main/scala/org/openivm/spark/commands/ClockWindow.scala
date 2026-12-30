@@ -1072,7 +1072,8 @@ private[commands] object ClockWindow extends PredicateHelper {
       spark: SparkSession,
       admission: Admission,
       frozen: LogicalPlan,
-      micros: Long
+      micros: Long,
+      slidingProjection: Option[CalendarProjection.Projection] = None
   ) extends ClockedCdf.Plan {
     val reason          = Reason
     val refreshType     = RefreshTypeCode.ClockWindowRecompute
@@ -1150,8 +1151,50 @@ private[commands] object ClockWindow extends PredicateHelper {
           write(spark, input.meta, rows, input.profile)
           val change = if (input.batches.isEmpty) "unchanged_source" else "changed_source"
           input.profile.appendStep(step, change, 0L)
-        case None => compare
+        case None if enabled && slideProjection(input) => ()
+        case None                                      => compare
       }
+    }
+
+    private def slideProjection(input: ClockedCdf.Inputs): Boolean = {
+      if (
+        !input.regional || !input.rowsProven || input.checkOutput || input.originalTables.nonEmpty ||
+        input.reconcileOwners || input.agedPrior.nonEmpty || input.batches.size != 1 ||
+        input.policies.values.exists(_.mode != "log")
+      ) return false
+      val projection = slidingProjection.getOrElse(return false)
+      val batch      = input.batches.head
+      if (
+        !batch.hasBaseline || !input.pinned.sources.exists(s =>
+          s.name == batch.baseTable && s.version == batch.endVersionInclusive
+        ) || DeltaTableVersion.requireLatest(spark, input.meta.location) != input.meta.lastVersion
+      ) return false
+      val changes = ClockDelta.changeRows(input, batch).toOption.flatten.getOrElse(return false)
+      val signed  = projection.signedChanges(input.copy(read = _ => changes)).getOrElse(return false)
+      // The recompute family doesn't require historic change files. Finish reading them before the first write:
+      // if an image is unavailable the existing pinned comparison remains valid.
+      val staged = signed.persist()
+      try {
+        val count =
+          try staged.count()
+          catch {
+            case NonFatal(failure) =>
+              input.profile.appendStep(
+                "clock_window_slide_skipped",
+                s"images unavailable: ${failure.getClass.getSimpleName}",
+                0L
+              )
+              return false
+          }
+        NetProjection.write(
+          NetProjection.consolidated(staged),
+          input.target,
+          input.meta.location,
+          input.meta.lastVersion
+        )((_, _) => None)
+        input.profile.appendStep("clock_window_signed_projection", s"signed_rows=$count", 0L)
+        true
+      } finally staged.unpersist()
     }
 
     /** The region of the view this refresh can rewrite instead of the whole view (ClockDelta), or why it cannot. */
@@ -1199,7 +1242,14 @@ private[commands] object ClockWindow extends PredicateHelper {
       maintain = FeatureGate.clockWindowMaintainedReadsEnabled(spark)
     ).toOption.flatMap { admission =>
       val micros = DateTimeUtils.instantToMicros(now)
-      freeze(spark, admission.plan, micros).map(Recompute(spark, admission, _, micros))
+      val hidden = admission.delta.toOption.exists(
+        _.sites.exists(s => s.spine && s.compared.isEmpty && s.slice.isEmpty && s.below.isEmpty)
+      )
+      val projection =
+        if (hidden && sources.size == 1 && analyzed.output.forall(a => CdfNetChangeGrouping.supports(a.dataType)))
+          CalendarProjection.plan(spark, analyzed, sources, now, precise = true)
+        else None
+      freeze(spark, admission.plan, micros).map(Recompute(spark, admission, _, micros, projection))
     }
 
   /** The output columns of `plan` that hold one clock value in every row, with that value. Each is defined by a
