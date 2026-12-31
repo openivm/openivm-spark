@@ -5012,11 +5012,7 @@ case class CreateMaterializedViewCommand(
         if (sourceOptions.nonEmpty) DeltaInputPlan.requireApproval(spark, approval)
         // IF NOT EXISTS that restates an existing view declares the unique key it states on the view as it is, or
         // removes the view's key when it states none, as a run that stops declaring the key restates it (#449).
-        val restated =
-          if (ifNotExists)
-            MaterializedViewReplacement.declare(spark, this, approval, if (warmCandidate) observed else None)
-          else None
-        runStatement(spark, approval, restated)
+        runStatement(spark, approval, if (warmCandidate) observed else None)
       }
   }
 
@@ -5059,13 +5055,10 @@ case class CreateMaterializedViewCommand(
     else paths
   }
 
-  /** @param restated the registration [[MaterializedViewReplacement.declare]] found this IF NOT EXISTS restating
-    *                 exactly and left as it was
-    */
   private def runStatement(
       spark: SparkSession,
       approval: Option[String],
-      restated: Option[MaterializedViewReplacement.Restatement],
+      observed: Option[MvMetadata],
       discoveryError: Option[AnalysisException] = None
   ): Seq[Row] = {
     import MvCommandHelper._
@@ -5083,6 +5076,7 @@ case class CreateMaterializedViewCommand(
     var createFinalizationAttempted = false
     var createTelemetryFinished     = false
     var pendingCreateOutcome        = Option.empty[String]
+    var keyWriteAttempted           = false
     var createInsightClassification =
       Option.empty[OpenIvmMaterializedViewInsightEvents.Classification]
 
@@ -5258,7 +5252,7 @@ case class CreateMaterializedViewCommand(
                             publication.binding = Some(
                               publication.previousFailure.flatten.getOrElse(OpenIvmStateSync.publicationBinding(spark))
                             )
-                          publication.metadataPublicationAttempted = attempted
+                          publication.metadataPublicationAttempted = attempted || keyWriteAttempted
                         }
                       )
                     )
@@ -5285,6 +5279,20 @@ case class CreateMaterializedViewCommand(
         }
         // A restatement of the view exactly as it is registered, which IF NOT EXISTS leaves as it is, needs none of the
         // discovery, locks and analyses a CREATE that writes takes (#545).
+        val restated =
+          if (!ifNotExists || discoveryError.nonEmpty) None
+          else
+            MaterializedViewReplacement.declare(
+              spark,
+              this,
+              approval,
+              observed,
+              () => {
+                publication.binding = Some(OpenIvmStateSync.publicationBinding(spark))
+                publication.metadataPublicationAttempted = true
+                keyWriteAttempted = true
+              }
+            )
         val unchanged =
           restated.filter(_ => publication.previousFailure.isEmpty).flatMap(restatedView(spark, profile, _))
         pendingCreateOutcome = Some(unchanged.fold(locked(publication))(alreadyExists(spark, _, profile)))
@@ -5296,11 +5304,11 @@ case class CreateMaterializedViewCommand(
               throw new java.io.IOException("CREATE publication has no verified retry binding")
             })
             if (
-              retry.isDefined || outcome != "create_already_exists" || OpenIvmStateSync.guardedSqlEnabled(
+              retry.isDefined || keyWriteAttempted || outcome != "create_already_exists" || OpenIvmStateSync.guardedSqlEnabled(
                 spark
               ) || properties.contains(PublishedTable.Table)
             ) {
-              if (retry.isDefined || !FeatureGate.stateSyncAsyncEnabled(spark)) {
+              if (retry.isDefined || keyWriteAttempted || !FeatureGate.stateSyncAsyncEnabled(spark)) {
                 val binding = OpenIvmStateSync.publicationBinding(spark)
                 if (retry.exists(_ != binding))
                   throw new java.io.IOException(

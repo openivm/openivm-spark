@@ -250,7 +250,8 @@ private[spark] object MaterializedViewReplacement extends Logging {
       spark: SparkSession,
       cmd: CreateMaterializedViewCommand,
       approval: Option[String],
-      observed: Option[MvMetadata] = None
+      observed: Option[MvMetadata],
+      beforeKeyWrite: () => Unit
   ): Option[Restatement] = {
     // An older engine stored a key without checking it, so restating that key checks it too.
     def stated(meta: MvMetadata): Boolean = {
@@ -283,7 +284,7 @@ private[spark] object MaterializedViewReplacement extends Logging {
         ).getOrElse(false)
       )
         Some(Restatement(meta, consumedCut = true))
-      else if (observed.nonEmpty) declare(spark, cmd, approval)
+      else if (observed.nonEmpty) declare(spark, cmd, approval, None, beforeKeyWrite)
       else {
         lazy val unchanged = cmd.refreshPolicy == meta.refreshPolicy && cmd.sourceOptions.isEmpty &&
           !meta.properties.contains(DeltaSourcePolicy.Property) && settingsMatch &&
@@ -352,13 +353,13 @@ private[spark] object MaterializedViewReplacement extends Logging {
                     }
                     MvCatalog
                       .lookupForRelation(spark, cmd.name)
-                      .foreach(MvColumnContract.redeclare(spark, _, cmd.properties, restating = true))
+                      .foreach(MvColumnContract.redeclare(spark, _, cmd.properties, restating = true, beforeWrite = beforeKeyWrite))
                   }
                   false
                 }
             }
           }
-          if (changed) declare(spark, cmd, approval) else None
+          if (changed) declare(spark, cmd, approval, None, beforeKeyWrite) else None
         }
       }
     }
