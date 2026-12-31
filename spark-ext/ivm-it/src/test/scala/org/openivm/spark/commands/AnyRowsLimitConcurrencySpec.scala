@@ -1,9 +1,9 @@
 package org.openivm.spark.commands
 
-import java.util.concurrent.atomic.{AtomicBoolean, AtomicReference}
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.{CountDownLatch, TimeUnit}
 
-import org.openivm.spark.testkit.TestPools
+import org.openivm.spark.testkit.{ParkedCommandBarrier, TestPools}
 
 import scala.concurrent.{Await, Future}
 import scala.concurrent.duration._
@@ -39,35 +39,36 @@ class AnyRowsLimitConcurrencySpec extends AnyRowsLimitFixture("any-rows-limit-co
     val counts = s"SELECT v, COUNT(*) AS n FROM $view GROUP BY v"
     create(child, counts)
     spark.sql(s"UPDATE ${src.ref} SET v = 2")
-    val firstCut = src.version
-    val writer   = spark.newSession()
-    val second   = spark.newSession()
-    val fired    = new AtomicBoolean(false)
-    val key      = s"default.$view"
+    val firstCut     = src.version
+    val writer       = spark.newSession()
+    val second       = spark.newSession()
+    val fired        = new AtomicBoolean(false)
+    val firstVersion = mvDataVersion(view) + 1
+    val barrier      = ParkedCommandBarrier.forObservation(budget)
     TestPools.withPool(2) { implicit ec =>
-      val next = RefreshMutex.withLock(key) {
-        val thread  = new AtomicReference[Thread]()
-        val started = new CountDownLatch(1)
-        val waiting = Future {
-          thread.set(Thread.currentThread())
-          started.countDown()
-          second.sql(s"REFRESH MATERIALIZED VIEW $view").collect()
+      CommandConcurrencyInjection.withAfterRefreshCollect {
+        if (fired.compareAndSet(false, true)) barrier.park()
+      } {
+        val first = Future(refreshMv(view))
+        val next = barrier.use {
+          barrier.awaitEntered() shouldBe true
+          writer.sql(s"UPDATE ${src.ref} SET v = 3").collect()
+          val started = new CountDownLatch(1)
+          val waiting = Future {
+            started.countDown()
+            second.sql(s"REFRESH MATERIALIZED VIEW $view").collect()
+          }
+          started.await(budget.toSeconds, TimeUnit.SECONDS) shouldBe true
+          waiting.isCompleted shouldBe false
+          waiting
         }
-        started.await(budget.toSeconds, TimeUnit.SECONDS) shouldBe true
-        val deadline = budget.fromNow
-        while (!RefreshMutex.hasQueuedThread(key, thread.get()) && !waiting.isCompleted && deadline.hasTimeLeft())
-          Thread.sleep(10L)
-        RefreshMutex.hasQueuedThread(key, thread.get()) shouldBe true
-        CommandConcurrencyInjection.withAfterRefreshCollect {
-          if (fired.compareAndSet(false, true))
-            Await.result(Future(writer.sql(s"UPDATE ${src.ref} SET v = 3").collect()), budget)
-        } { refreshMv(view) }
-        fired.get() shouldBe true
-        check(view, 3, src, firstCut)
-        waiting
+        Await.result(first, budget)
+        Await.result(next, budget)
       }
-      Await.result(next, budget)
     }
+    val firstHeld = backing(view, firstVersion)
+    firstHeld.count() shouldBe 3L
+    firstHeld.exceptAll(src.at(firstCut)).count() shouldBe 0L
     check(view, 3, src, src.version)
     refreshMv(child)
     assertMvCorrect(child, counts)

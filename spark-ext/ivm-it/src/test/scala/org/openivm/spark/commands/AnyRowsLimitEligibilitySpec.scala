@@ -3,25 +3,67 @@ package org.openivm.spark.commands
 import com.fasterxml.jackson.databind.ObjectMapper
 import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.TableIdentifier
-import org.openivm.spark.common.MvCatalog
+import org.openivm.spark.common.{FeatureGate, MvCatalog, RefreshProfileCatalog}
 
 class AnyRowsLimitEligibilitySpec extends AnyRowsLimitFixture("any-rows-limit-eligibility") {
   it("refuses unordered LIMIT by default; explaining an opt-in never opens the source payload") {
-    val src  = new Source("arle_explain")
+    val src  = new Source("arle_explain", cdf = true)
     val view = "arle_explain_mv"
     src.append("(1,NULL,true),(2,2,true)")
     val statement = s"CREATE MATERIALIZED VIEW $view REFRESH POLICY INCREMENTAL STRICT AS ${src.body(src.ref)} LIMIT 1"
     val ordinary  = spark.newSession()
     ordinary.conf.unset(gate)
     intercept[AnalysisException](ordinary.sql(statement).collect()).getMessage should include(TieOrder.LimitCode)
-    val row = src.withoutPayload { sql(s"EXPLAIN $statement").head() }
-    new ObjectMapper().readTree(row.getAs[String]("explain")).path("eligible").asBoolean() shouldBe true
+    val row       = src.withoutPayload { sql(s"EXPLAIN $statement").head() }
+    val explained = new ObjectMapper().readTree(row.getAs[String]("explain"))
+    explained.path("eligible").asBoolean() shouldBe true
+    explained.path(AnyRowsLimit.Step).path("semantics").asText() shouldBe "any_rows"
+    explained.path(AnyRowsLimit.Step).path("refill_rows_read").isNull shouldBe true
     spark.catalog.tableExists(view) shouldBe false
     MvCatalog.lookupReadOnly(spark, TableIdentifier(view)) shouldBe None
   }
 
+  it("distinguishes a measured refill from a metadata-only cut and verifies membership at both versions") {
+    val src  = new Source("arle_evidence")
+    val view = "arle_evidence_mv"
+    val json = new ObjectMapper()
+    def evidence = RefreshProfileCatalog
+      .scanAll(spark)
+      .filter(_.stepName == RefreshEvidence.StepName)
+      .sortBy(_.profileTimestamp.getTime)
+      .map(r => json.readTree(r.detail))
+      .filter(_.path("view").asText().split('.').last == view)
+      .last
+    def verify(at: String): Unit = {
+      val row = sql(s"VERIFY MATERIALIZED VIEW $view AT REFRESH '$at'").head()
+      withClue(row.toString) {
+        row.getAs[String]("status") shouldBe "PASS"
+        row.getAs[String]("tie_handling") shouldBe "any_rows"
+      }
+    }
+    MvCommandHelper.withSessionConf(spark, Map(FeatureGate.ProfileRefreshKey -> "true")) {
+      src.append("(1,1,true),(2,1,true)")
+      create(view, s"${src.body(src.ref)} LIMIT 2")
+      val first = evidence
+      first.path(AnyRowsLimit.Step).path("refill_rows_read").asLong(-1L) should be >= 2L
+      src.append("(3,3,true),(4,4,true),(5,5,true),(6,6,false)")
+      refreshMv(view)
+      val quiet = evidence.path(AnyRowsLimit.Step)
+      quiet.path("refill_rows_read").asLong(-1L) shouldBe 0L
+      quiet.path("held_rows").asLong(-1L) shouldBe 2L
+      spark.sql(s"DELETE FROM ${src.ref} WHERE id <= 2")
+      refreshMv(view)
+      val last   = evidence
+      val refill = last.path(AnyRowsLimit.Step)
+      refill.path("deficit").asLong(-1L) shouldBe 2L
+      refill.path("refill_rows_read").asLong(-1L) should be >= 2L
+      verify(first.path("refresh_id").asText())
+      verify(last.path("refresh_id").asText())
+    }
+  }
+
   it("keeps STRICT guards on each unproved LIMIT shape and never registers a refused view") {
-    val src = new Source("arle_refusals")
+    val src = new Source("arle_refusals", cdf = true)
     src.append("(1,1,true),(2,1,true),(3,8,true)")
     val r = src.ref
     Seq(
@@ -47,7 +89,7 @@ class AnyRowsLimitEligibilitySpec extends AnyRowsLimitFixture("any-rows-limit-el
   }
 
   it("preserves the unlimited bag and the exact winners of an existing totally ordered Top-K") {
-    val src = new Source("arle_controls")
+    val src = new Source("arle_controls", cdf = true)
     src.append("(1,5,true),(2,5,true),(3,NULL,true),(4,2,true)")
     val unlimited = src.body(src.ref)
     val ordered   = s"SELECT id,v,live FROM ${src.ref} ORDER BY v DESC, id, live LIMIT 2"

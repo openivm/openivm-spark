@@ -319,7 +319,10 @@ case class ExplainCreateMaterializedViewCommand(
       val json =
         s"""{"view":${ExplainCreateMaterializedViewCommand.jsonStr(viewName)},""" +
           (if (classification.reason == AnyRowsLimit.Reason) {
-             val limit = AnyRowsLimit.plan(result.frozen).getOrElse(throw new IllegalStateException("Missing bounded LIMIT plan")).limit
+             val limit = AnyRowsLimit
+               .plan(result.frozen)
+               .getOrElse(throw new IllegalStateException("Missing bounded LIMIT plan"))
+               .limit
              s""""any_rows_limit":{"semantics":"any_rows","limit":$limit,"held_rows":null,"deficit":null,"refill_rows_read":null},"""
            } else "") +
           s""""policy":${ExplainCreateMaterializedViewCommand.jsonStr(refreshPolicy.sql)},""" +

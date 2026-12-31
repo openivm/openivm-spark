@@ -685,6 +685,7 @@ private[spark] object RefreshFailureInjection {
   * `org.openivm.spark.testkit.ParkedCommandBarrier`, which enforces both.
   */
 private[spark] object CommandConcurrencyInjection {
+  val sampleStage = new scala.util.DynamicVariable[Option[String => Unit]](None)
 
   @volatile private var beforeCreateBody: () => Unit      = null
   @volatile private var beforeCreateDataWrite: () => Unit = null
@@ -5867,14 +5868,20 @@ case class CreateMaterializedViewCommand(
     // sibling table is what lets a DELETE or UPDATE promote the next-best row
     // without recomputing the full query.
     val anyRows = clocked.exists(_.plan.isInstanceOf[AnyRowsLimit])
-    if (anyRows) require(!spark.sessionState.conf.ignoreMissingFiles && !spark.sessionState.conf.ignoreCorruptFiles,
-      "Bounded LIMIT requires strict file reads")
-    lazy val topKViewSpec = if (anyRows) TopKViewSpec(detected = false, suffixSql = None) else validateTopKViewSpec(
-      spark,
-      extractTopKViewSpec(spark, originalQueryText),
-      sparkInitialLoadSql,
-      analyzed.output.map(_.name)
-    )
+    if (anyRows)
+      require(
+        !spark.sessionState.conf.ignoreMissingFiles && !spark.sessionState.conf.ignoreCorruptFiles,
+        "Bounded LIMIT requires strict file reads"
+      )
+    lazy val topKViewSpec =
+      if (anyRows) TopKViewSpec(detected = false, suffixSql = None)
+      else
+        validateTopKViewSpec(
+          spark,
+          extractTopKViewSpec(spark, originalQueryText),
+          sparkInitialLoadSql,
+          analyzed.output.map(_.name)
+        )
     val publicationHaving =
       publicationHavingPredicate(spark, compiled.refreshType, expressionBridge, analyzed, sparkInitialLoadSql)
     val rawHavingPred: Option[String] = publicationHaving.toOption.flatten
@@ -7052,6 +7059,7 @@ case class CreateMaterializedViewCommand(
     var preparedMetadata  = Option.empty[MvCatalog.PreparedCreate]
     val createClockMicros = EvaluationClock.now()
     var createClock       = EvaluationClock.NotEvaluated
+    var sampleScan        = Option.empty[() => Option[Long]]
     val preparationProof =
       if (protectBeforeLoad)
         interceptLoadEdge(originalQueryText, qualNames, watermarkProps, dataLocation, adoptable = replaced.isEmpty)
@@ -7210,8 +7218,15 @@ case class CreateMaterializedViewCommand(
                     }
                   }
                   require(!rangeGroups || rangeBaseline.nonEmpty, "Could not seed range groups")
-                  val initial = clocked.map(_.plan).collect { case p: AnyRowsLimit => p.initial(spark, snapshots) }
-                    .orElse(rangeBaseline.map(_.rows)).getOrElse(snapshots.initialRows(spark, initialCountPlan))
+                  val initial = clocked
+                    .map(_.plan)
+                    .collect { case p: AnyRowsLimit =>
+                      val (rows, scanned) = p.initial(spark, snapshots)
+                      sampleScan = Some(scanned)
+                      rows
+                    }
+                    .orElse(rangeBaseline.map(_.rows))
+                    .getOrElse(snapshots.initialRows(spark, initialCountPlan))
                   // Apply the refresh transforms to the same pinned inputs on first load, too.
                   val grouped =
                     if (effectiveRefreshType == RefreshTypeCode.FullRefresh && rangeBaseline.isEmpty)
@@ -7459,6 +7474,7 @@ case class CreateMaterializedViewCommand(
             writtenDataTableId = Some(receipt.tableId)
           }
           CommandConcurrencyInjection.maybePauseAfterCreateDataWrite()
+          sampleScan.flatMap(_()).foreach(n => profile.appendStep(AnyRowsLimit.ScanStep, n.toString, 0L))
           verifyWrittenCommit()
           if (replaced.isEmpty && !protectBeforeLoad && recovering.isEmpty) awaitPreparation()
           MvColumnContract.verify(spark, dataLocation, requiredColumns, partitionColumns)
@@ -9839,7 +9855,9 @@ case class RefreshMaterializedViewCommand(
       val forcedFull = meta.refreshPolicy == RefreshPolicy.Full
       val clocked    = meta.properties.contains(ClockedCdf.Property)
       // REFRESH ... FULL initializes a view under any other policy. A FULL view recomputes as its policy always does.
-      val initializingPolicy = (rebuild && !forcedFull && !AnyRowsLimit.recorded(meta)) || rederivedProjection.nonEmpty || policyChange.nonEmpty &&
+      val initializingPolicy = (rebuild && !forcedFull && !AnyRowsLimit.recorded(
+        meta
+      )) || rederivedProjection.nonEmpty || policyChange.nonEmpty &&
         (previous.refreshPolicy == RefreshPolicy.Full || (clocked && !previous.properties.contains(
           ClockedCdf.Property
         )))
@@ -10257,6 +10275,8 @@ case class RefreshMaterializedViewCommand(
           }
         if (propagation.requiresDmlInterception && completed.meta.lastVersion > meta.lastVersion)
           DeltaInputRefresh.publishInterceptCascade(spark, meta, completed)
+        if (AnyRowsLimit.recorded(meta) && completed.meta.lastVersion > meta.lastVersion)
+          CommandConcurrencyInjection.maybePauseBeforeRefreshPublication()
         if (completed.recovered && sourceVersionAdvance.isEmpty && policyChange.isEmpty && !full)
           recoveredPublication = true
         evidenceCapture = Some(completed.inputs)

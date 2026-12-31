@@ -29,7 +29,13 @@ class AnyRowsLimitPathSpec extends AnyRowsLimitFixture("any-rows-limit-path") {
     refreshMv(view)
     verify()
     sql(s"SELECT v FROM $view WHERE v IS NULL").count() shouldBe 1L
-    DeltaLog.forTable(spark, src.path).update().allFiles.toDF().where("deletionVector IS NOT NULL").count() should be > 0L
+    DeltaLog
+      .forTable(spark, src.path)
+      .update()
+      .allFiles
+      .toDF()
+      .where("deletionVector IS NOT NULL")
+      .count() should be > 0L
 
     Seq(
       s"UPDATE ${src.ref} SET v = 17 WHERE id = 3",

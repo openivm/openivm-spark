@@ -22,13 +22,13 @@ abstract class AnyRowsLimitFixture(slug: String) extends IvmParitySpecBase(slug)
     spark.conf.set(gate, "true")
   }
 
-  protected final class Source(name: String, deletionVectors: Boolean = false) {
+  protected final class Source(name: String, deletionVectors: Boolean = false, cdf: Boolean = false) {
     val path = new File(warehouseDir, name).getAbsolutePath
     val ref  = s"delta.`$path`"
     val skip = s"$ref WITH ('changeFeedMode'='log', 'skipChangeCommits'='true')"
     spark.sql(
       s"CREATE TABLE $ref (id INT, v INT, live BOOLEAN) USING DELTA " +
-        s"TBLPROPERTIES ('delta.enableDeletionVectors'='$deletionVectors')"
+        s"TBLPROPERTIES ('delta.enableDeletionVectors'='$deletionVectors','delta.enableChangeDataFeed'='$cdf')"
     )
 
     def append(rows: String): Unit = spark.sql(s"INSERT INTO $ref VALUES $rows").collect()

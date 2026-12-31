@@ -1124,7 +1124,7 @@ private[commands] object DeltaInputRefresh extends Logging {
         val refused = schemaDrift(drift)
         throw inputChange(spark, meta, refused).getOrElse(refused)
     }
-    val program   = DeltaInputs.program(spark, meta.querySql, query, sources, Some(meta))
+    val program = DeltaInputs.program(spark, meta.querySql, query, sources, Some(meta))
     if (program.plan.isInstanceOf[AnyRowsLimit]) requireStrictReads()
     val target    = DeltaLog.forTable(spark, new Path(meta.location))
     val snapshot  = target.update()
@@ -1300,7 +1300,8 @@ private[commands] object DeltaInputRefresh extends Logging {
       }
     }
     val unprovenRows = unprovenTarget || changedRows.nonEmpty || unreadableCut.nonEmpty
-    val exactOutput  = program.plan.isInstanceOf[AnyRowsLimit] || exact.nonEmpty || windowSources.nonEmpty || unprovenRows && exactText
+    val exactOutput =
+      program.plan.isInstanceOf[AnyRowsLimit] || exact.nonEmpty || windowSources.nonEmpty || unprovenRows && exactText
     lazy val checkChild = LatestDistinctSnapshot.textOutput(program.plan) &&
       RefreshPolicyTransition.consumers(spark, meta, inventory).nonEmpty
     lazy val checkWinner: Option[CdfCreateSnapshots.Captured => Unit] =
@@ -1656,20 +1657,22 @@ private[commands] object DeltaInputRefresh extends Logging {
         }
     def fullRecompute(cut: DeltaInputs.Cut): ClockedCdf.Update = {
       ClockWindow.requireProbesWithinLimit(meta.name, program.plan)
-      val rows = program.plan match {
+      val (rows, scanned) = program.plan match {
         case p: AnyRowsLimit => p.initial(spark, cut.pinned)
-        case plan => cut.pinned.initialRows(spark, plan.frozen)
+        case plan            => cut.pinned.initialRows(spark, plan.frozen) -> (() => Option.empty[Long])
       }
       ClockedCdf.Update(
         Reset,
-        () =>
+        () => {
           rows.write
             .format("delta")
             .mode("overwrite")
             .option("replaceWhere", "true")
             .option("partitionOverwriteMode", "static")
-            .option("userMetadata", DeltaCommitClassifier.FullRecomputeCdfCommit)
+            .option("userMetadata", DeltaCommitClassifier.tagged(spark, DeltaCommitClassifier.FullRecomputeCdfCommit))
             .save(meta.location)
+          scanned().foreach(n => profile.appendStep(AnyRowsLimit.ScanStep, n.toString, 0L))
+        }
       )
     }
     val costFull = RefreshCostGuard.configured(spark) && !cut.preserveTarget && !cut.overwrite && !netZero &&

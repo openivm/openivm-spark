@@ -45,7 +45,7 @@ object RefreshEvidence extends Logging {
   val Format           = 1
 
   /** The profile steps whose details the evidence carries, which a profile keeps even when it records no others. */
-  private[commands] val CarriedSteps: Set[String] = Set(MaintainedReads.Step, AnyRowsLimit.Step)
+  private[commands] val CarriedSteps: Set[String] = Set(MaintainedReads.Step, AnyRowsLimit.Step, AnyRowsLimit.ScanStep)
 
   /** Rows were written from one captured snapshot of every source. */
   val SnapshotBound = "snapshot_bound"
@@ -583,11 +583,14 @@ object RefreshEvidence extends Logging {
     }
     if (AnyRowsLimit.recorded(meta)) {
       val sample = profile.details(AnyRowsLimit.Step).lastOption.map(s => json.readTree(s)).getOrElse {
-        val n = meta.properties(AnyRowsLimit.Property).toInt
-        val held = StatementClockProjection.previousRows(spark, meta).count()
+        val n     = meta.properties(AnyRowsLimit.Property).toInt
+        val held  = StatementClockProjection.previousRows(spark, meta).count()
         val value = json.createObjectNode().put("semantics", "any_rows").put("limit", n).put("held_rows", held)
-        if (operation == "create") { value.put("deficit", n); value.putNull("refill_rows_read") }
-        else if (outcome == "noop_fast_exit" || outcome == "no_pending_deltas") {
+        val scan  = profile.details(AnyRowsLimit.ScanStep).lastOption
+        if (operation == "create" || scan.isDefined) {
+          value.put("deficit", n);
+          scan.fold(value.putNull("refill_rows_read"))(s => value.put("refill_rows_read", s.toLong))
+        } else if (outcome == "noop_fast_exit" || outcome == "no_pending_deltas") {
           value.put("deficit", n - held); value.put("refill_rows_read", 0L)
         } else { value.putNull("deficit"); value.putNull("refill_rows_read") }
         value
