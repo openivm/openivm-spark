@@ -300,7 +300,7 @@ private[commands] object HiddenMvTarget {
     if (!HiddenMvRetirement.permitsRetired(effective)) HiddenMvRetirement.requireLive(spark, effective.pair)
     Seq(target.name, MvCommandHelper.dataTableId(target.name)).foreach { name =>
       require(
-        !MvCatalog.relationExists(spark, MvCommandHelper.sqlIdent(name)),
+        !MvCatalog.relationExists(spark, name.quotedString),
         "Hidden materialized view name has a public registration"
       )
     }

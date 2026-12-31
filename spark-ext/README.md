@@ -109,6 +109,8 @@ exact snapshot rebinding; they never substitute a live table for the pinned inpu
 Automatic refresh keeps the owner locks across both members but publishes the
 child before entering the parent's state mutation. Synchronous state capture
 never runs inside that mutation; the parent then consumes the journaled child cut.
+Catalog probes use logical identifiers, not hidden `delta` path execution SQL.
+Private generation checks retain the reserved Delta identity and pair ownership.
 
 Dropping a published parent retires its child first. Managed discovery lives
 outside the final table directory; unmanaged retirement retains an authenticated

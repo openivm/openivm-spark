@@ -73,6 +73,7 @@ object FabricLakehouseCatalog {
 
   private final class Aliasing(delegate: ExternalCatalog) extends InvocationHandler {
     @volatile var deltaPathsAreTables = false
+    @volatile var rejectDeltaPaths    = false
     val internal                      = new ConcurrentHashMap[String, String]()
     val managed                       = ConcurrentHashMap.newKeySet[String]()
     val refused                       = new AtomicLong()
@@ -144,12 +145,16 @@ object FabricLakehouseCatalog {
 
     override def invoke(proxy: AnyRef, method: Method, args: Array[AnyRef]): AnyRef = {
       if (
-        deltaPathsAreTables && method.getName == "tableExists" && directLookup &&
+        (deltaPathsAreTables || rejectDeltaPaths) && method.getName == "tableExists" && directLookup &&
         Option(args).exists(values =>
           values.length == 2 && values(0) == "delta" &&
             values(1).isInstanceOf[String] && new Path(values(1).toString).isAbsolute
         )
-      ) return java.lang.Boolean.TRUE
+      ) {
+        if (rejectDeltaPaths)
+          throw new InvalidSchemaException("Missing namespace parts in non-system context: delta")
+        return java.lang.Boolean.TRUE
+      }
       Option(args).flatMap(_.headOption).flatMap(spelled).filter(_ => directLookup).foreach { name =>
         throw (
           // A database lookup fails decoding the name (Fabric run 17), a lookup in a database parsing it (#430).
@@ -186,6 +191,9 @@ object FabricLakehouseCatalog {
 
   def reportDeltaPathsAsTables(spark: SparkSession): Unit =
     aliasing(spark).deltaPathsAreTables = true
+
+  def rejectDeltaPathLookups(spark: SparkSession): Unit =
+    aliasing(spark).rejectDeltaPaths = true
 
   /** Keeps `schema`'s entries under `internal` from now on, and refuses a direct lookup by `schema`. */
   def alias(spark: SparkSession, schema: String, internal: String): Unit =

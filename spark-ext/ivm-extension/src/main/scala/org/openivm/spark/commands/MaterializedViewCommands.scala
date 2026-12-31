@@ -3068,7 +3068,7 @@ private[commands] object MvCommandHelper {
     }
   }
 
-  /** Backtick-quoted SQL identifier, including optional catalog and database. */
+  /** Execution SQL can address a hidden Delta path; use the identifier's quotedString for catalog probes. */
   def sqlIdent(id: TableIdentifier): String = {
     val parts = id.catalog.toSeq ++ id.database.toSeq ++ Seq(id.table)
     HiddenMvTarget.sql(id).getOrElse(parts.map(p => s"`${p.replace("`", "``")}`").mkString("."))
@@ -5013,7 +5013,7 @@ case class CreateMaterializedViewCommand(
         full = refreshExisting.contains(true),
         declaration = Some(this)
       ).run(spark)
-    if (refreshExisting.isDefined && MvCatalog.relationExists(spark, MvCommandHelper.sqlIdent(name)))
+    if (refreshExisting.isDefined && MvCatalog.relationExists(spark, name.quotedString))
       throw new IllegalStateException(s"CREATE OR REFRESH refuses unowned relation $name")
     if (orReplace) {
       requireDistinctFeedsBeforeCatalog(spark)
@@ -5651,7 +5651,7 @@ case class CreateMaterializedViewCommand(
       ClockWindow.clocked(analyzed)
     ) {
       def eligible: Boolean =
-        !MvCatalog.relationExists(spark, sqlIdent(name)) &&
+        !MvCatalog.relationExists(spark, name.quotedString) &&
           (catalogPreservesColumnCase(spark, name) || analyzed.output
             .forall(a => a.name == a.name.toLowerCase(java.util.Locale.ROOT))) &&
           clockedCdf.forall(_.plan.isInstanceOf[ClockWindow.Recompute]) &&
@@ -8616,7 +8616,7 @@ case class RefreshMaterializedViewCommand(
         if (missing) {
           if (expectedTableId.isDefined)
             throw new IllegalStateException(s"Pinned materialized view ${sqlIdent(name)} is absent")
-          if (MvCatalog.relationExists(spark, sqlIdent(name)))
+          if (MvCatalog.relationExists(spark, name.quotedString))
             throw new IllegalStateException(s"Relation ${sqlIdent(name)} exists but is not a managed materialized view")
           absent = true
           Seq(Row("absent", expectedQueryHash.get, sqlIdent(name), null, null, null, null))
@@ -23012,7 +23012,8 @@ private[spark] object MaterializedViewLifecycle extends org.apache.spark.interna
     def absent(path: Path): Boolean = !path.getFileSystem(spark.sessionState.newHadoopConf()).exists(path)
     MvCatalog.lookupStored(spark, name).isEmpty &&
     Seq(name, MvCatalog.qualifiedName(spark, name)).distinct.forall { id =>
-      !MvCatalog.relationExists(spark, sqlIdent(id)) && !MvCatalog.relationExists(spark, sqlIdent(dataTableId(id)))
+      !MvCatalog.relationExists(spark, id.quotedString) &&
+      !MvCatalog.relationExists(spark, dataTableId(id).quotedString)
     } && absent(data) && absent(viewDeltaDirectory(spark, name))
   }
 
@@ -23132,7 +23133,7 @@ private[spark] object MaterializedViewLifecycle extends org.apache.spark.interna
     import MvCommandHelper._
     val location                           = new Path(meta.location)
     val relation                           = if (meta.usesBackingDataTable) dataTableId(name) else name
-    def held(id: TableIdentifier): Boolean = MvCatalog.relationExists(spark, sqlIdent(id))
+    def held(id: TableIdentifier): Boolean = MvCatalog.relationExists(spark, id.quotedString)
     def wrapperOnly: Boolean = !meta.usesBackingDataTable || !held(name) ||
       Try {
         val existing = SessionCatalogLookup.getTableMetadata(spark, name)
@@ -23231,7 +23232,7 @@ private[spark] object MaterializedViewLifecycle extends org.apache.spark.interna
     val dataPresent = snapshot.version >= 0L
     val dataOwned = dataPresent &&
       snapshot.metadata.configuration.get(CreateRecoveryWatermarksMarker).exists(_.equalsIgnoreCase("true"))
-    val ident = sqlIdent(name)
+    val ident = name.quotedString
     // A named Delta V2 table resolution proves table presence and supplies the
     // same properties as SHOW TBLPROPERTIES. For a public view, inspect both
     // its own descriptor and the underlying Delta relation from the same plan.
@@ -23339,7 +23340,7 @@ private[spark] object MaterializedViewLifecycle extends org.apache.spark.interna
     // the schema an upstream's dependency key spells in that lookup, and answers under the name SQL resolves (#430).
     def registered(id: TableIdentifier): Boolean =
       if (id.catalog.forall(_.equalsIgnoreCase("spark_catalog"))) SessionCatalogLookup.tableExists(spark, id)
-      else MvCatalog.relationExists(spark, sqlIdent(id))
+      else MvCatalog.relationExists(spark, id.quotedString)
     val public = MvCatalog.qualifiedName(spark, name)
     !meta.properties.contains(MaterializedViewReplacement.JournalKey) && !registered(public) &&
     (!meta.usesBackingDataTable || !registered(dataTableId(public))) &&
@@ -23483,7 +23484,8 @@ private[spark] object MaterializedViewLifecycle extends org.apache.spark.interna
       // An interrupted swap can leave an intact old Delta log at the registered path.
       if (
         StreamingDependencyWitness
-          .configured(spark) && MvCatalog.relationExists(spark, MvCommandHelper.sqlIdent(name)) &&
+          .configured(spark) && !HiddenMvTarget.owns(spark, name, meta) &&
+        MvCatalog.relationExists(spark, name.quotedString) &&
         !liveOwnership(spark, name, meta).publicOwned
       )
         throw new IllegalStateException(
@@ -24090,7 +24092,7 @@ case class DropMaterializedViewCommand(
               OpenIvmStateSync.retryDropBackup(spark)
             case None =>
               // A table or view that isn't a materialized view needs its own DROP.
-              if (Try(MvCatalog.relationExists(spark, sqlIdent(name))).getOrElse(false))
+              if (Try(MvCatalog.relationExists(spark, name.quotedString)).getOrElse(false))
                 throw new AnalysisException(
                   "_LEGACY_ERROR_TEMP_2273",
                   Map(

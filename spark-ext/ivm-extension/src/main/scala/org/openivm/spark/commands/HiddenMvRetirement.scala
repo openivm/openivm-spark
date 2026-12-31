@@ -202,8 +202,8 @@ private[commands] object HiddenMvRetirement {
     require(
       HiddenMvNames.read(spark, pair).isEmpty &&
         MvCatalog.lookupStored(spark, name).isEmpty &&
-        !MvCatalog.relationExists(spark, MvCommandHelper.sqlIdent(name)) &&
-        !MvCatalog.relationExists(spark, MvCommandHelper.sqlIdent(MvCommandHelper.dataTableId(name))) &&
+        !MvCatalog.relationExists(spark, name.quotedString) &&
+        !MvCatalog.relationExists(spark, MvCommandHelper.dataTableId(name).quotedString) &&
         ReservedCreate.emptyParentTarget(spark, pair) &&
         ReservedCreate.emptyTarget(spark, new Path(pair.child.path)),
       "Hidden pair has started member execution; retry its original declaration before DROP"

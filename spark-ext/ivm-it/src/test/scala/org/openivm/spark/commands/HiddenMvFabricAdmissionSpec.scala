@@ -23,6 +23,7 @@ class HiddenMvFabricAdmissionSpec extends IvmParitySpecBase("hidden-mv-fabric-ad
 
   it("automatically maintains a clock-free core through Fabric dbo source aliases") {
     FabricLakehouseCatalog.schema(spark, "dbo", Some(tables))
+    FabricLakehouseCatalog.rejectDeltaPathLookups(spark)
     val left   = "dbo.hmfa_left"
     val right  = "dbo.hmfa_right"
     val parent = TableIdentifier("hmfa_parent", Some("dbo"))
@@ -72,5 +73,8 @@ class HiddenMvFabricAdmissionSpec extends IvmParitySpecBase("hidden-mv-fabric-ad
     assertMvCorrect(parent.unquotedString, body.replace("current_timestamp()", s"TIMESTAMP '${second.toString}'"))
     assert(HiddenMvAdmission.automatic(MvCatalog.lookup(spark, parent).get))
     assert(spark.sql(s"VERIFY MATERIALIZED VIEW ${parent.unquotedString}").head().getAs[String]("status") == "PASS")
+    val pair = HiddenMvRetirement.target(spark, MvCatalog.lookup(spark, parent).get).pair
+    sql(s"DROP MATERIALIZED VIEW ${parent.unquotedString}")
+    HiddenMvRetirement.requireRetired(spark, pair)
   }
 }
