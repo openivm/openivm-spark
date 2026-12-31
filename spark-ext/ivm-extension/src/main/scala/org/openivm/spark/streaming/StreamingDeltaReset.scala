@@ -244,7 +244,9 @@ final class StreamingDeltaResetSink extends StreamSinkProvider {
           val tracked =
             if (owner.isEmpty) tag else tag.map(_.copy(ownership = Some(StreamingSinkProof.track(append, batchId))))
           StreamingDeltaReset.beforeBatchWriteForTesting(batchId)
-          tracked.fold(append)(value => native(Some(value.encode))).addBatch(batchId, data)
+          StreamLogReplay.duringAppend(append.path) {
+            tracked.fold(append)(value => native(Some(value.encode))).addBatch(batchId, data)
+          }
           StreamingDeltaReset.requireContinuous(append, batchId)
         } else if (owner.isEmpty || replacements != owner.toSeq)
           StreamingTableErrors.invalid("Unmatched Delta source reset")
