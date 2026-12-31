@@ -65,17 +65,40 @@ class ManagedWrapperRedefinitionSpec extends SourceHistoryLossScenarios("managed
     assertMvCorrect(direct, next)
   }
 
-  it("preserves an ordinary Delta table and names guarded sibling adoption") {
+  it("replaces the rows of a plain Delta table in one commit and resumes maintenance") {
     val db = "mwr_plain"
     FabricLakehouseCatalog.schema(spark, db, Some(s"$warehouseDir/mwr_plain_house/Tables"))
-    val dest = s"$db.existing"
-    sql(s"CREATE TABLE $dest (id INT) USING DELTA")
-    sql(s"INSERT INTO $dest VALUES (1),(1)")
-    val before  = spark.sql(s"DESCRIBE HISTORY $dest LIMIT 1").head().getAs[Long]("version")
-    val refusal = intercept[Exception](create(dest, "AUTO", "SELECT 9 AS id", orReplace = true))
-    refusal.getMessage should include("openivm.publish.takeover")
-    spark.sql(s"DESCRIBE HISTORY $dest LIMIT 1").head().getAs[Long]("version") shouldBe before
-    assertMvCorrect(dest, "SELECT * FROM VALUES (1),(1) AS t(id)")
+    sql(s"CREATE TABLE $db.src (id INT) USING DELTA")
+    sql(s"INSERT INTO $db.src VALUES (7),(7),(8)")
+    val body = s"SELECT id FROM $db.src WHERE id = 7"
+    Seq("prepared", "installed", "returned").foreach { phase =>
+      val dest = s"$db.result_$phase"
+      sql(s"CREATE TABLE $dest (id INT) USING DELTA")
+      sql(s"INSERT INTO $dest VALUES (1),(1)")
+      def version         = spark.sql(s"DESCRIBE HISTORY $dest LIMIT 1").head().getAs[Long]("version")
+      val before          = version
+      def replace(): Unit = create(dest, "AUTO", body, orReplace = true)
+      if (phase == "returned") replace()
+      else {
+        intercept[SimulatedReplaceCrash] {
+          if (phase == "prepared")
+            CommandConcurrencyInjection.withBeforeReplacePublication(throw new SimulatedReplaceCrash)(replace())
+          else
+            CommandConcurrencyInjection
+              .withReplaceSwapPoint(done => if (!done) throw new SimulatedReplaceCrash)(replace())
+        }
+        assertMvCorrect(dest, if (phase == "prepared") "SELECT * FROM VALUES (1),(1) AS t(id)" else body)
+        OpenIvmRocksDBRegistry.closeAll()
+        OpenIvmStateSync.resetForTesting()
+        spark.conf.set(FeatureGate.StatePathKey, new File(warehouseDir, s"restart-plain-$phase").getAbsolutePath)
+        replace()
+      }
+      version shouldBe before + 1
+      assertMvCorrect(dest, body)
+      sql(s"INSERT INTO $db.src VALUES (7)")
+      refresh(dest)._1 shouldBe "incremental_executed"
+      assertMvCorrect(dest, body)
+    }
   }
 
   it("publishes a new wrapper schema without exposing an incompatible backing generation at any recovery step") {

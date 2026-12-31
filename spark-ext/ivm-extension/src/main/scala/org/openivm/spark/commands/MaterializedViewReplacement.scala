@@ -80,6 +80,7 @@ private[spark] object MaterializedViewReplacement extends Logging {
     */
   val RetireKey: String = "_ivm_replace_retire_v1"
 
+  private val PlainIngress = "_ivm_replace_plain_ingress"
   private val ManagedBase  = "_ivm_replace_managed_base_version"
   private val ManagedToken = "_ivm_replace_managed_token"
 
@@ -110,7 +111,8 @@ private[spark] object MaterializedViewReplacement extends Logging {
       next: MvMetadata,
       base: Long,
       token: String,
-      publicView: Option[SavedView]
+      publicView: Option[SavedView],
+      plainIngress: Boolean
   ): MvMetadata = {
     val path = before.previous.get._1
     require(
@@ -127,7 +129,12 @@ private[spark] object MaterializedViewReplacement extends Logging {
         head.protocol == staged.protocol && head.domainMetadata == staged.domainMetadata,
       "Replacement target changed or has incompatible Delta features; existing table is unchanged"
     )
-    StreamingDependencyWitness.requireNativeGeneration(spark, path, head.metadata.id)
+    if (plainIngress)
+      require(
+        plainTarget(spark, before.name) == PlainTarget(path, head.metadata.id, base),
+        "Plain target changed before publication"
+      )
+    else StreamingDependencyWitness.requireNativeGeneration(spark, path, head.metadata.id)
     StreamingDependencyWitness.requireNativeGeneration(spark, next.location, staged.metadata.id)
     val wrapper = before.view
       .map { oldView =>
@@ -150,13 +157,12 @@ private[spark] object MaterializedViewReplacement extends Logging {
       }
       .getOrElse(Map.empty[String, String])
     val expected = CreateCommitReceipt.read(spark, next.location, token)
+    val edges =
+      if (plainIngress) Map(PlainIngress -> "true")
+      else ReaderReplacement.journal(spark, MvCatalog.lookupStored(spark, next.name).get, before.previous.get._2)
     val pending = next.copy(
       location = path,
-      properties = next.properties ++ wrapper ++ ReaderReplacement.journal(
-        spark,
-        MvCatalog.lookupStored(spark, next.name).get,
-        before.previous.get._2
-      ) ++ Map(
+      properties = next.properties ++ wrapper ++ edges ++ Map(
         JournalKey     -> encode(before),
         ManagedBase    -> base.toString,
         ManagedToken   -> token,
@@ -246,7 +252,9 @@ private[spark] object MaterializedViewReplacement extends Logging {
         installed.metadata.configuration.get(CreateCommitReceipt.TokenKey).contains(token),
       "Managed replacement target changed; not overwriting it"
     )
-    StreamingDependencyWitness.installReplacement(spark, destination, previous, stage, next)
+    if (pending.properties.contains(PlainIngress))
+      StreamingDependencyWitness.installPlainTarget(spark, destination, stage, next)
+    else StreamingDependencyWitness.installReplacement(spark, destination, previous, stage, next)
     ReaderReplacement.moveEdges(spark, pending, previous)
     spark.catalog.refreshTable(sqlIdent(journal.tables.head._1))
     journal.view.foreach { saved =>
@@ -283,6 +291,7 @@ private[spark] object MaterializedViewReplacement extends Logging {
         pending.properties -- Seq(
           JournalKey,
           ManagedBase,
+          PlainIngress,
           ManagedToken,
           ManagedCommits,
           ManagedPinned,
@@ -302,7 +311,52 @@ private[spark] object MaterializedViewReplacement extends Logging {
 
   private val GroupedWindowInputKey = "_ivm_grouped_window_input_v1"
 
-  final case class Intent(suffix: String)
+  final case class PlainTarget(path: String, id: String, version: Long)
+
+  final case class Intent(suffix: String, plainTarget: Option[PlainTarget] = None)
+
+  def plainTarget(spark: SparkSession, name: TableIdentifier): PlainTarget = {
+    val qualified = plain(MvCatalog.qualifiedName(spark, name))
+    val table     = SessionCatalogLookup.getTableMetadata(spark, qualified)
+    val log = DeltaTableVersion
+      .registeredDeltaLogOption(spark, sqlIdent(qualified))
+      .getOrElse(
+        throw new IllegalStateException(s"Expected a registered Delta table at ${sqlIdent(name)}")
+      )
+    val head = log.update()
+    val path = normalizeDeltaPath(log.dataPath)
+    val dest = LakehouseRoots
+      .managedTablesRoot(spark, qualified.database)
+      .fold(spark.sessionState.catalog.defaultTablePath(qualified).toString)(_ => mvLocation(spark, qualified))
+    require(
+      table.tableType == CatalogTableType.MANAGED && samePath(spark, path, dest) &&
+        samePath(spark, path, table.location.toString) && !DeltaSourcePolicy.isManaged(spark, path, head.metadata.id) &&
+        !head.metadata.configuration.keys.exists(k => k.startsWith("openivm.") || k.startsWith("_ivm_")) &&
+        !StreamingDependencyWitness.witnessed(spark, path) && MvCatalog.lookupStored(spark, qualified).isEmpty,
+      s"${sqlIdent(name)} is not an unowned managed Delta table at its canonical location; use a separate MV name"
+    )
+    CreatePublicationLedger.requireUnpublished(spark, path, head.metadata.id)
+    MvCatalog.list(spark).foreach { other =>
+      if (
+        other.sourceTables
+          .exists(src => readDeltaPaths(spark.table(src).queryExecution.analyzed).forall(_.contains(path)))
+      )
+        reject(
+          name,
+          s"unbound reader ${sqlIdent(other.name)}: keep the existing source and CREATE the replacement under a separate name"
+        )
+    }
+    org.openivm.spark.common.StreamingDependencyCatalog.targetPaths(spark).foreach { case (identity, _) =>
+      val target   = org.openivm.spark.common.StreamingDependencyCatalog.lookup(spark, identity).get
+      val manifest = org.openivm.spark.streaming.StreamingTableMetadata.readOwnedManifest(spark, target.name)
+      if ((manifest.sourcePaths ++ manifest.lookupVersions.keys).exists(samePath(spark, _, path)))
+        reject(
+          name,
+          s"streaming reader ${target.name.mkString(".")}: keep its checkpoint and CREATE the replacement under a separate name"
+        )
+    }
+    PlainTarget(path, head.metadata.id, head.version)
+  }
 
   object Intent {
     def fresh(): Intent = Intent("__ivm_r" + UUID.randomUUID().toString.replace("-", "").take(8))
@@ -355,12 +409,10 @@ private[spark] object MaterializedViewReplacement extends Logging {
                 .configuration
                 .contains(CreateRecoveryWatermarksMarker)
             ) {
-              val reason = s"$dest already exists as a Delta table; it was not changed. To retain its rows and identity, fence its writers, " +
-                s"record DESCRIBE DETAIL $dest and DESCRIBE HISTORY $dest LIMIT 1, then CREATE MATERIALIZED VIEW IF NOT EXISTS " +
-                s"under a new sibling name with 'openivm.publish.table' = '${cmd.name.table.replace("'", "''")}' and " +
-                "'openivm.publish.takeover' = '<table-uuid>@<version>' using a query with identical rows and schema. " +
-                "Only a verified local managed destination is eligible; otherwise keep the table and use a separate MV name."
-              throw new AnalysisException("_LEGACY_ERROR_TEMP_2273", Map("message" -> reason))
+              val baseline = plainTarget(spark, cmd.name)
+              return cmd
+                .copy(orReplace = false, replacing = Some(Intent.fresh().copy(plainTarget = Some(baseline))))
+                .run(spark)
             }
         }
         LostViewState.leftover(spark, cmd.name).foreach { left =>

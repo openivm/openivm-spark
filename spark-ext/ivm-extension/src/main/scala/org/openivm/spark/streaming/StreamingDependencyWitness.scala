@@ -178,6 +178,13 @@ private[spark] object StreamingDependencyWitness extends Logging {
         require(fs.rename(live, archived), s"Cannot archive dependency witnesses at '$path'")
       }
       require(fs.exists(new Path(archived, owner(oldId))), s"Missing retired generation witness at '$path'")
+      installPlainTarget(spark, path, stage, id)
+    }
+
+  def installPlainTarget(spark: SparkSession, path: String, stage: String, id: String): Unit =
+    if (configured(spark)) {
+      val live   = directory(path)
+      val fs     = live.getFileSystem(spark.sessionState.newHadoopConf())
       val staged = receipt(spark, "create", StreamingTableMetadata.normalizePath(spark, stage))
       val dest   = receipt(spark, "create", StreamingTableMetadata.normalizePath(spark, path))
       val digest = StreamingTableMetadata.readText(staged.getFileSystem(spark.sessionState.newHadoopConf()), staged)
