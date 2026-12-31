@@ -4962,7 +4962,10 @@ case class CreateMaterializedViewCommand(
   private def createStatement(spark: SparkSession): Seq[Row] = {
     HiddenMvParent.requireProperties(properties)
     HiddenMvTarget.requireProperties(name, properties)
-    HiddenMvTarget.requireAccess(spark, name)
+    val replacingPair = (orReplace || replacing.isDefined) && MvCatalog.lookupForRelation(spark, name).exists { meta =>
+      meta.properties.contains(HiddenMvParent.PairKey) && !meta.properties.contains(HiddenMvTarget.OwnerKey)
+    }
+    if (!replacingPair) HiddenMvTarget.requireAccess(spark, name)
     LakehouseRoots.bind(spark, name, "Materialized view")
     OpenIvmStateSync.checkWriter(spark)
     // A statement may name a view the way a managed lakehouse reports it; act on the name its row was published with.

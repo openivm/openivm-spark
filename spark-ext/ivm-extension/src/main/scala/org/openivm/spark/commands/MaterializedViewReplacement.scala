@@ -688,6 +688,28 @@ private[spark] object MaterializedViewReplacement extends Logging {
     )
   }
 
+  def authorizesStagedCoreReplacement(
+      spark: SparkSession,
+      target: HiddenMvTarget.Target,
+      oldCore: MvMetadata
+  ): Boolean =
+    oldCore.properties.get(HiddenMvTarget.OwnerKey).contains(target.owner.unquotedString) &&
+      oldCore.properties.get(HiddenMvTarget.PairKey).exists { oldPair =>
+        MvCatalog.lookupStored(spark, target.owner).flatMap(_.properties.get(JournalKey)).exists { encoded =>
+          val journal = decode(encoded)
+          journal.name == target.owner &&
+          journal.retiringPair.exists(generation =>
+            generation.owner == target.owner && generation.name == target.name &&
+              generation.pair.token == oldPair && generation.childIdentity == MvCatalog.mvIdentity(oldCore)
+          ) &&
+          journal.stagedPair.exists(generation =>
+            generation.owner == target.owner && generation.name == target.name &&
+              generation.pair.token == target.pair.token && generation.pair.child.path == target.pair.child.path &&
+              generation.pair.child.tableId == target.pair.child.tableId
+          )
+        }
+      }
+
   def recordStagedPair(spark: SparkSession, journal: Journal, target: HiddenMvTarget.Target): Journal = {
     val generation =
       PairGeneration(

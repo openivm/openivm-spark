@@ -78,14 +78,19 @@ private[commands] object HiddenMvTarget {
       automaticRefresh: Boolean = false
   ): Unit =
     MvCatalog.lookupForRelation(spark, name).foreach { meta =>
+      val replacingCore = !retiring && !automaticRefresh &&
+        active(name).exists(target => MaterializedViewReplacement.authorizesStagedCoreReplacement(spark, target, meta))
       if (meta.properties.contains(OwnerKey))
-        require(bound(spark, name, meta), "HIDDEN_MATERIALIZED_VIEW: operate on the owning materialized view")
+        require(
+          bound(spark, name, meta) || replacingCore,
+          "HIDDEN_MATERIALIZED_VIEW: operate on the owning materialized view"
+        )
       meta.properties.get(HiddenMvParent.PairKey).foreach { pair =>
         if (retiring) HiddenMvRetirement.target(spark, meta)
         else
           require(
             HiddenMvParent.active(name).exists(_.target.pair.token == pair) ||
-              (automaticRefresh && HiddenMvAdmission.automatic(meta)),
+              (automaticRefresh && HiddenMvAdmission.automatic(meta)) || replacingCore,
             "HIDDEN_MATERIALIZED_VIEW_PAIR: lifecycle operation requires the owning pair protocol"
           )
       }

@@ -132,6 +132,7 @@ class HiddenMvAutomaticAdmissionSpec extends IvmParitySpecBase("hidden-mv-auto-a
   }
 
   it("atomically replaces an admitted pair and reports both generations") {
+    spark.conf.set(FeatureGate.HiddenMvAutoAdmissionEnabledKey, "true")
     val left  = "hmaa_repl_left"
     val right = "hmaa_repl_right"
     val view  = TableIdentifier("hmaa_repl_parent", Some("default"))
