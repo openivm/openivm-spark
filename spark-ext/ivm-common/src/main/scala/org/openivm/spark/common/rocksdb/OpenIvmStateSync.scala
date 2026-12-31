@@ -2925,18 +2925,36 @@ object OpenIvmStateSync {
     var carriedFiles               = Map.empty[String, OpenIvmIncrementalSnapshot.Listed]
     var retainedCapture            = false
     var excluded                   = Set.empty[String]
-    def canExclude(): Boolean =
-      if (!OpenIvmStateBarrier.publicationCutsEnabled(spark)) false
-      else
-        priorCut.exists { cut =>
-          val available = cut.directory.exists(_.isDirectory) ||
-            (incremental && confirmed.exists(_.generation == cut.generation))
-          val metadata = cut.stores.iterator.flatMap { case (store, record) => record.metadata.map(store -> _) }.toMap
-          available && OpenIvmStateBarrier.excludedStores(spark, cut.mutationGeneration, metadata).exists { paths =>
-            excluded = paths
-            true
+    var reportedWaiting            = Set.empty[String]
+    val priorMetadata = priorCut.toSeq
+      .flatMap(_.stores.iterator.flatMap { case (store, record) =>
+        record.metadata.map(store -> _)
+      })
+      .toMap
+    def canExclude(): Boolean = {
+      val allowed =
+        if (!OpenIvmStateBarrier.publicationCutsEnabled(spark)) false
+        else
+          priorCut.exists { cut =>
+            val available = cut.directory.exists(_.isDirectory) ||
+              (incremental && confirmed.exists(_.generation == cut.generation))
+            available && OpenIvmStateBarrier.excludedStores(spark, cut.mutationGeneration, priorMetadata).exists {
+              paths =>
+                excluded = paths
+                true
+            }
           }
+      if (!allowed) {
+        val waiting = OpenIvmStateBarrier.activeStores(spark)
+        if (waiting != reportedWaiting) {
+          reportedWaiting = waiting
+          log.info(
+            s"openivm state-sync: cut=$generation waiting_mutation_stores=${waiting.toSeq.sorted.mkString(",")}"
+          )
         }
+      }
+      allowed
+    }
     try {
       val captureHook = beforeCaptureHookForTesting
       if (captureHook != null) captureHook()

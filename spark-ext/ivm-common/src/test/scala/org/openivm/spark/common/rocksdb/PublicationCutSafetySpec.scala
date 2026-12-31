@@ -3,6 +3,7 @@ package org.openivm.spark.common.rocksdb
 import org.openivm.spark.common.{FeatureGate, OpenIvmStatePaths}
 
 import java.io.IOException
+import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.{CountDownLatch, Executors, TimeUnit}
 import scala.concurrent.duration._
 import scala.concurrent.{Await, ExecutionContext, Future}
@@ -14,6 +15,7 @@ abstract class PublicationCutSafetyScenarios(incremental: Boolean) extends Incre
       newStore: Boolean = false,
       enabled: Boolean = true,
       baseline: Boolean = true,
+      interruptWait: Boolean = false,
       failure: Option[String] = None
   ): Unit = {
     val remote = newDir("cut-safety")
@@ -65,7 +67,12 @@ abstract class PublicationCutSafetyScenarios(incremental: Boolean) extends Incre
         read(spark, restored, "a") shouldBe Map("value" -> "old")
         read(spark, restored, "b") shouldBe Map("value" -> (if (failure.contains("after_commit")) "fast" else "old"))
       }
-      val publish = Future(OpenIvmStateSync.backupNow(spark))
+      val publishingThread = new AtomicReference[Thread]()
+      val publish = Future {
+        publishingThread.set(Thread.currentThread())
+        try OpenIvmStateSync.backupNow(spark)
+        catch { case error: InterruptedException => throw new IOException("publication interrupted", error) }
+      }
       try {
         if (shared || dependency || !enabled || !baseline) {
           val deadline = System.nanoTime() + 10.seconds.toNanos
@@ -75,6 +82,11 @@ abstract class PublicationCutSafetyScenarios(incremental: Boolean) extends Incre
           ) Thread.sleep(10L)
           OpenIvmStateBarrier.captureQueuedForTesting(root) shouldBe true
           publish.isCompleted shouldBe false
+          if (interruptWait)
+            OpenIvmStateBarrier.withMutation(spark) {
+              publishingThread.get().interrupt()
+              intercept[IOException](Await.result(publish, 5.seconds)).getCause shouldBe a[InterruptedException]
+            }
         } else {
           Await.result(publish, 20.seconds)
           slow.isCompleted shouldBe false
@@ -85,7 +97,9 @@ abstract class PublicationCutSafetyScenarios(incremental: Boolean) extends Incre
       } finally {
         release.countDown()
         Await.result(slow, 30.seconds)
-        Await.result(publish, 30.seconds)
+        if (interruptWait)
+          intercept[IOException](Await.result(publish, 30.seconds)).getCause shouldBe a[InterruptedException]
+        else Await.result(publish, 30.seconds)
       }
     } finally {
       release.countDown()
@@ -98,6 +112,9 @@ abstract class PublicationCutSafetyScenarios(incremental: Boolean) extends Incre
   it("omits a newly created in-flight shard from the committed cut") { exercise(newStore = true) }
   it("retains the whole-mutation barrier when publication cuts are disabled") { exercise(enabled = false) }
   it("waits when no committed baseline exists") { exercise(baseline = false) }
+  it("interrupts a waiting cut without reacquiring a root held by another mutation") {
+    exercise(baseline = false, interruptWait = true)
+  }
   Seq("capture", "pack", "upload", "commit", "after_commit").foreach { phase =>
     it(s"retains a coherent committed cut after a failure at $phase") { exercise(failure = Some(phase)) }
   }

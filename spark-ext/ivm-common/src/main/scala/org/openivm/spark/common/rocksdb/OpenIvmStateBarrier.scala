@@ -1077,6 +1077,7 @@ private[openivm] object OpenIvmStateBarrier {
       state.awaitReplacements()
       lock.lockInterruptibly()
     }
+    var locked = true
     try {
       if (!reentrant) {
         state.waitingCuts.incrementAndGet()
@@ -1086,12 +1087,14 @@ private[openivm] object OpenIvmStateBarrier {
             (state.hasActiveScopes && !(publication && canExclude()))
           ) {
             lock.unlock()
-            try Thread.sleep(10L)
-            finally lock.lock()
+            locked = false
+            Thread.sleep(10L)
+            lock.lockInterruptibly()
+            locked = true
           }
         finally state.waitingCuts.decrementAndGet()
       }
       body
-    } finally lock.unlock()
+    } finally if (locked) lock.unlock()
   }
 }
