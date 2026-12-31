@@ -14104,7 +14104,9 @@ case class RefreshMaterializedViewCommand(
           } match {
             case Some(filter) if slice.clock.nonEmpty =>
               profile.timeStep("clocked_slice_carry") {
-                overwriteKeySlice(slice.withClock(spark, current, filter), "true")
+                // withClock includes the retained rows and every changed group. The new
+                // timestamp reaches every row, so Delta can derive both images from file actions.
+                overwriteKeySlice(slice.withClock(spark, current, filter), "true", coveredTarget = Some(current))
               }
               true
             case Some("false") =>
