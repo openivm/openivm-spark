@@ -14,6 +14,7 @@ import org.apache.spark.unsafe.types.UTF8String
 import org.openivm.spark.common.rocksdb.{
   OpenIvmRocksDB,
   OpenIvmRocksDBBatchOps,
+  OpenIvmRocksDBConf,
   OpenIvmRocksDBRegistry,
   OpenIvmStateBarrier,
   OpenIvmStateSync,
@@ -579,12 +580,15 @@ private[common] object RocksDbMvCatalogBackend extends MvCatalogBackend {
   private def openPerMvDb(spark: SparkSession, serializedName: String): OpenIvmRocksDB =
     OpenIvmRocksDBRegistry.getOrOpen(spark, perMvDbPath(spark, serializedName), PerMvColumnFamilies)
 
-  private def openSourceDependencyDb(spark: SparkSession, sourceTable: String): OpenIvmRocksDB =
-    OpenIvmRocksDBRegistry.getOrOpen(
+  private def withSourceDependencyDb[A](spark: SparkSession, sourceTable: String)(
+      body: OpenIvmRocksDB => A
+  ): A =
+    OpenIvmRocksDBRegistry.withSerializedOperation(
       spark,
       OpenIvmStatePaths.sourceDependencyDbPath(spark, sourceTable),
-      SourceDependencyColumnFamilies
-    )
+      SourceDependencyColumnFamilies,
+      OpenIvmRocksDBConf.fromSpark(spark).lockTimeoutMs
+    )(body)
 
   private def openExistingPerMvDbAt(spark: SparkSession, path: String): Option[OpenIvmRocksDB] = {
     val canonicalPath = canonicalLocalPath(path)
@@ -766,7 +770,10 @@ private[common] object RocksDbMvCatalogBackend extends MvCatalogBackend {
         .distinct
         .sorted
       // Another command can create the shard and write its load edge after the check above.
-      if (names.nonEmpty) putDependents(openSourceDependencyDb(spark, sourceTable), names)
+      if (names.nonEmpty) {
+        ReverseIndexWriteInjection.beforeWrite()
+        withSourceDependencyDb(spark, sourceTable)(db => putDependents(db, names))
+      }
       names
     }
   }
@@ -869,13 +876,24 @@ private[common] object RocksDbMvCatalogBackend extends MvCatalogBackend {
       val legacy =
         if (OpenIvmStatePaths.isExistingDb(OpenIvmStatePaths.sourceDependencyDbPath(spark, sourceTable))) Seq.empty
         else list(spark).filter(_.sourceTables.contains(sourceTable)).map(meta => serializeName(meta.name))
-      putDependents(openSourceDependencyDb(spark, sourceTable), legacy :+ serializedName, Some(serializedName -> proof))
+      ReverseIndexWriteInjection.beforeWrite()
+      withSourceDependencyDb(spark, sourceTable) { db =>
+        putDependents(db, legacy :+ serializedName, Some(serializedName -> proof))
+      }
     }
   }
 
   private def dependency(spark: SparkSession, source: String, reader: String): Option[String] =
     if (!OpenIvmStatePaths.isExistingDb(OpenIvmStatePaths.sourceDependencyDbPath(spark, source))) None
-    else getUtf8(openSourceDependencyDb(spark, source), DependentMvsCf, dependentMvKey(reader))
+    else
+      OpenIvmRocksDBRegistry
+        .read(
+          spark,
+          OpenIvmStatePaths.sourceDependencyDbPath(spark, source),
+          Set(DependentMvsCf),
+          Some(s"dependent-mv-edge:$reader")
+        )(_.get(DependentMvsCf, dependentMvKey(reader)).map(RocksDBCodec.fromUtf8))
+        .flatten
 
   def protectsLoad(spark: SparkSession, name: TableIdentifier, sources: Seq[String], proof: String): Boolean =
     proof.nonEmpty && sources.forall(source => dependency(spark, source, serializeName(name)).contains(proof))
@@ -885,9 +903,8 @@ private[common] object RocksDbMvCatalogBackend extends MvCatalogBackend {
     val live   = lookup(spark, name).toSeq.flatMap(_.sourceTables).toSet
     sources.distinct.filterNot(live).foreach { source =>
       if (OpenIvmStatePaths.isExistingDb(OpenIvmStatePaths.sourceDependencyDbPath(spark, source))) {
-        val db = openSourceDependencyDb(spark, source)
         ReverseIndexWriteInjection.beforeWrite()
-        retire(db, reader, proof, keep = false)
+        withSourceDependencyDb(spark, source)(db => retire(db, reader, proof, keep = false))
       }
     }
   }
@@ -903,7 +920,6 @@ private[common] object RocksDbMvCatalogBackend extends MvCatalogBackend {
       serializedNames: Seq[String],
       preparation: Option[(String, String)] = None
   ): Unit = {
-    ReverseIndexWriteInjection.beforeWrite()
     db.withSession {
       val missing = serializedNames.distinct.filter(name =>
         !preparation.exists(_._1 == name) && db.get(DependentMvsCf, dependentMvKey(name)).isEmpty
@@ -936,57 +952,69 @@ private[common] object RocksDbMvCatalogBackend extends MvCatalogBackend {
   ): Option[Map[String, Option[ChangeWatermark.TxnTs]]] =
     if (!OpenIvmStatePaths.isExistingDb(OpenIvmStatePaths.sourceDependencyDbPath(spark, source))) Some(Map.empty)
     else {
-      val db = openSourceDependencyDb(spark, source)
-      collectPrefix(db, DependentMvsCf, EmptyBytes).foldLeft(
-        Option(Map.empty[String, Option[ChangeWatermark.TxnTs]])
-      ) { case (readers, (key, value)) =>
-        val reader = RocksDBCodec.fromUtf8(key)
-        val edge   = RocksDBCodec.fromUtf8(value)
-        readers.flatMap { found =>
-          def classify(load: Option[InterceptLoadEdge.Load]) =
-            Try(
-              readPublishedMetadataAtPath(
-                spark,
-                perMvDbPath(spark, reader),
-                Some(OpenIvmRocksDBRegistry.HousekeepingPatienceMs)
-              )
-            ).toOption
-              .flatMap { registration =>
-                registration.filter(meta =>
-                  meta.sourceTables.contains(source) && meta.refreshPolicy != RefreshPolicy.Full &&
-                    !meta.properties.contains(DeltaSourcePolicy.Property)
-                ) match {
-                  case Some(meta) =>
-                    Some(
-                      found + (reader -> meta.changeWatermarks.get(source).collect { case cut: ChangeWatermark.TxnTs =>
-                        cut
-                      })
-                    )
-                  case None =>
-                    load match {
-                      case Some(lost)
-                          if registration.isEmpty && lost.adoptable && recoverable(spark, reader, lost, edge) =>
-                        None
-                      case Some(_) =>
-                        LoadEdgeRetirementInjection.beforeRetire(reader)
-                        if (retire(db, reader, edge, keep = registration.exists(_.sourceTables.contains(source))))
-                          Some(found)
-                        else None
-                      case None => Some(found)
-                    }
+      OpenIvmRocksDBRegistry
+        .read(
+          spark,
+          OpenIvmStatePaths.sourceDependencyDbPath(spark, source),
+          Set(DependentMvsCf),
+          Some("dependent-mvs")
+        )(_.scan(DependentMvsCf, EmptyBytes))
+        .getOrElse(Vector.empty)
+        .foldLeft(
+          Option(Map.empty[String, Option[ChangeWatermark.TxnTs]])
+        ) { case (readers, (key, value)) =>
+          val reader = RocksDBCodec.fromUtf8(key)
+          val edge   = RocksDBCodec.fromUtf8(value)
+          readers.flatMap { found =>
+            def classify(load: Option[InterceptLoadEdge.Load]) =
+              Try(
+                readPublishedMetadataAtPath(
+                  spark,
+                  perMvDbPath(spark, reader),
+                  Some(OpenIvmRocksDBRegistry.HousekeepingPatienceMs)
+                )
+              ).toOption
+                .flatMap { registration =>
+                  registration.filter(meta =>
+                    meta.sourceTables.contains(source) && meta.refreshPolicy != RefreshPolicy.Full &&
+                      !meta.properties.contains(DeltaSourcePolicy.Property)
+                  ) match {
+                    case Some(meta) =>
+                      Some(
+                        found + (reader -> meta.changeWatermarks.get(source).collect {
+                          case cut: ChangeWatermark.TxnTs =>
+                            cut
+                        })
+                      )
+                    case None =>
+                      load match {
+                        case Some(lost)
+                            if registration.isEmpty && lost.adoptable && recoverable(spark, reader, lost, edge) =>
+                          None
+                        case Some(_) =>
+                          LoadEdgeRetirementInjection.beforeRetire(reader)
+                          if (
+                            withSourceDependencyDb(spark, source)(db =>
+                              retire(db, reader, edge, keep = registration.exists(_.sourceTables.contains(source)))
+                            )
+                          )
+                            Some(found)
+                          else None
+                        case None => Some(found)
+                      }
+                  }
                 }
-              }
-          InterceptLoadEdge.decode(edge) match {
-            // A command registers before it releases its load, so a held lease means a running load.
-            case Some(load) =>
-              CreateLoadLease.tryHold(spark, load.loadId).flatMap { hold =>
-                try classify(Some(load))
-                finally hold.release()
-              }
-            case None => classify(None)
+            InterceptLoadEdge.decode(edge) match {
+              // A command registers before it releases its load, so a held lease means a running load.
+              case Some(load) =>
+                CreateLoadLease.tryHold(spark, load.loadId).flatMap { hold =>
+                  try classify(Some(load))
+                  finally hold.release()
+                }
+              case None => classify(None)
+            }
           }
         }
-      }
     }
 
   /** Whether a retry could adopt `load`: every source still carries `edge` and its Delta table committed. */
@@ -999,7 +1027,7 @@ private[common] object RocksDbMvCatalogBackend extends MvCatalogBackend {
     val reader = serializeName(name)
     sources.distinct.sorted.foreach { source =>
       if (OpenIvmStatePaths.isExistingDb(OpenIvmStatePaths.sourceDependencyDbPath(spark, source)))
-        retire(openSourceDependencyDb(spark, source), reader, proof, keep = true)
+        withSourceDependencyDb(spark, source)(db => retire(db, reader, proof, keep = true))
     }
   }
 
@@ -1033,7 +1061,8 @@ private[common] object RocksDbMvCatalogBackend extends MvCatalogBackend {
     // them against authoritative per-MV metadata, so an interrupted update
     // can leave a harmless extra entry but cannot hide a real dependency.
     newSources.toSeq.sorted.foreach { sourceTable =>
-      putDependents(openSourceDependencyDb(spark, sourceTable), Seq(serializedName))
+      ReverseIndexWriteInjection.beforeWrite()
+      withSourceDependencyDb(spark, sourceTable)(db => putDependents(db, Seq(serializedName)))
     }
 
     perMvDb.withSession {
@@ -1054,9 +1083,10 @@ private[common] object RocksDbMvCatalogBackend extends MvCatalogBackend {
     removed.foreach { sourceTable =>
       val path = OpenIvmStatePaths.sourceDependencyDbPath(spark, sourceTable)
       if (OpenIvmStatePaths.isExistingDb(path)) {
-        val db = openSourceDependencyDb(spark, sourceTable)
-        db.withBatch { batch =>
-          OpenIvmRocksDBBatchOps.delete(db, batch, DependentMvsCf, dependentMvKey(serializedName))
+        withSourceDependencyDb(spark, sourceTable) { db =>
+          db.withBatch { batch =>
+            OpenIvmRocksDBBatchOps.delete(db, batch, DependentMvsCf, dependentMvKey(serializedName))
+          }
         }
       }
     }
@@ -1266,7 +1296,7 @@ private[common] object RocksDbMvCatalogBackend extends MvCatalogBackend {
 
     ReverseIndexWriteInjection.beforeWrite()
     entries.foreach { case (source, entry) =>
-      retire(openSourceDependencyDb(spark, source), serializedName, entry, keep = false)
+      withSourceDependencyDb(spark, source)(db => retire(db, serializedName, entry, keep = false))
     }
   }
 

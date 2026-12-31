@@ -115,6 +115,30 @@ object OpenIvmRocksDBRegistry {
       }
     }
 
+    def withSerializedOperation[A](
+        spark: SparkSession,
+        appId: String,
+        requestedColumnFamilies: Set[String],
+        waitMs: Long
+    )(body: OpenIvmRocksDB => A): A = {
+      val timeoutMs = math.max(0L, waitMs)
+      val acquired =
+        try lock.tryLock(timeoutMs, TimeUnit.MILLISECONDS)
+        catch {
+          case interrupted: InterruptedException =>
+            Thread.currentThread().interrupt()
+            throw OpenIvmStateLockedException.operationTimeout(canonicalPath, timeoutMs, interrupted)
+        }
+      if (!acquired)
+        throw OpenIvmStateLockedException.operationTimeout(
+          canonicalPath,
+          timeoutMs,
+          new java.util.concurrent.TimeoutException(s"timed out after $timeoutMs ms")
+        )
+      try body(getOrOpen(spark, appId, requestedColumnFamilies))
+      finally lock.unlock()
+    }
+
     def checkpoint(
         spark: SparkSession,
         destination: java.nio.file.Path,
@@ -430,6 +454,47 @@ object OpenIvmRocksDBRegistry {
       OpenIvmStateBarrier.withDbMutation(dbPath) {
         getOrOpenAfterRestore(spark, dbPath, columnFamilies)
       }
+  }
+
+  private[common] def withSerializedOperation[A](
+      spark: SparkSession,
+      dbPath: String,
+      columnFamilies: Seq[String],
+      waitMs: Long
+  )(body: OpenIvmRocksDB => A): A = {
+    installShutdownHookIfNeeded(spark)
+    OpenIvmStateSync.maybeRestore(spark)
+    val appId         = spark.sparkContext.applicationId
+    val canonicalPath = canonicalLocalPath(dbPath)
+    val requestedColumnFamilies =
+      Set(OpenIvmRocksDB.DefaultColumnFamilyName) ++ columnFamilies.filterNot(
+        _ == OpenIvmRocksDB.DefaultColumnFamilyName
+      )
+    registerSparkListenerIfNeeded(spark, appId)
+    def underBarrier(): A = {
+      var attempts = 0
+      while (true) {
+        val slot = slotFor(canonicalPath)
+        afterSlotSelectionHookForTesting(canonicalPath)
+        try return slot.withSerializedOperation(spark, appId, requestedColumnFamilies, waitMs)(body)
+        catch {
+          case SlotRetiredSignal =>
+            evictIfRetired(canonicalPath, slot)
+            attempts += 1
+            if (attempts >= MaxSlotRetries)
+              throw new IllegalStateException(
+                s"openivm-rocksdb registry could not obtain a live slot for $canonicalPath " +
+                  s"after $MaxSlotRetries retries (persistent prune/get race)"
+              )
+            OpenIvmMetrics.increment("rocksdb.registry.get_or_open.slot_retired_retry")
+        }
+      }
+      throw new IllegalStateException("unreachable")
+    }
+    if (new java.io.File(canonicalPath, "CURRENT").isFile)
+      OpenIvmStateBarrier.withDbOperation(canonicalPath)(underBarrier())
+    else
+      OpenIvmStateBarrier.withDbMutation(canonicalPath)(underBarrier())
   }
 
   private def getOrOpenAfterRestore(

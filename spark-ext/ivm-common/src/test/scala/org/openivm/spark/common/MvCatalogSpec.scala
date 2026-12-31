@@ -4,7 +4,13 @@ import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.parser.CatalystSqlParser
 import org.apache.spark.sql.types._
-import org.openivm.spark.common.rocksdb.{OpenIvmMetadataSnapshot, OpenIvmRocksDBRegistry, RocksDBCodec}
+import org.openivm.spark.common.rocksdb.{
+  OpenIvmMetadataSnapshot,
+  OpenIvmRocksDBConf,
+  OpenIvmRocksDBRegistry,
+  OpenIvmStateLockedException,
+  RocksDBCodec
+}
 import org.scalatest.BeforeAndAfterAll
 import org.scalatest.BeforeAndAfterEach
 import org.scalatest.funspec.AnyFunSpec
@@ -14,11 +20,11 @@ import java.io.File
 import java.nio.file.{Files, Paths}
 import java.sql.Timestamp
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger}
-import java.util.concurrent.CyclicBarrier
+import java.util.concurrent.{CountDownLatch, CyclicBarrier, Executors, TimeUnit}
 import java.util.UUID
 import java.util.Base64
 import scala.concurrent.duration._
-import scala.concurrent.{Await, ExecutionContext, Future}
+import scala.concurrent.{Await, ExecutionContext, ExecutionContextExecutorService, Future}
 
 class MvCatalogSpec extends AnyFunSpec with BeforeAndAfterAll with BeforeAndAfterEach with Matchers {
 
@@ -87,6 +93,167 @@ class MvCatalogSpec extends AnyFunSpec with BeforeAndAfterAll with BeforeAndAfte
       createdAt = new Timestamp(1700000000000L),
       properties = Map("owner" -> "alice", "tier" -> "gold")
     )
+
+  private def withTestExecutionContext[A](threadCount: Int)(body: ExecutionContextExecutorService => A): A = {
+    val executor = ExecutionContext.fromExecutorService(Executors.newFixedThreadPool(threadCount))
+    try body(executor)
+    finally {
+      executor.shutdown()
+      try {
+        if (!executor.awaitTermination(5, TimeUnit.SECONDS)) {
+          executor.shutdownNow()
+          executor.awaitTermination(5, TimeUnit.SECONDS) shouldBe true
+        }
+      } catch {
+        case interrupted: InterruptedException =>
+          executor.shutdownNow()
+          Thread.currentThread().interrupt()
+          throw interrupted
+      }
+    }
+  }
+
+  it("serializes same-app CREATEs sharing a dependency index and bounds lock waits") {
+    withTestExecutionContext(4) { executorContext =>
+      implicit val executionContext: ExecutionContext = executorContext
+
+      Seq("create-create", "create-refresh", "refresh-refresh").foreach { shape =>
+        val key      = shape.replace('-', '_')
+        val source   = s"concurrent_$key"
+        val existing = sampleMeta(s"${key}_existing", Seq(source))
+        MvCatalog.upsert(spark, existing)
+        val path    = OpenIvmStatePaths.sourceDependencyDbPath(spark, source)
+        val entered = new CountDownLatch(1)
+        val release = new CountDownLatch(1)
+        val holder = Future {
+          OpenIvmRocksDBRegistry.withSerializedOperation(
+            spark,
+            path,
+            OpenIvmStatePaths.SourceDependencyColumnFamilies,
+            1000L
+          ) { _ =>
+            entered.countDown()
+            if (!release.await(10, TimeUnit.SECONDS)) throw new AssertionError("dependency-index holder timed out")
+          }
+        }
+
+        try {
+          entered.await(5, TimeUnit.SECONDS) shouldBe true
+
+          val timeout = Future {
+            OpenIvmRocksDBRegistry.withSerializedOperation(
+              spark,
+              path,
+              OpenIvmStatePaths.SourceDependencyColumnFamilies,
+              25L
+            )(_ => ())
+          }
+          val timeoutError = intercept[OpenIvmStateLockedException](Await.result(timeout, 5.seconds))
+          timeoutError.condition shouldBe OpenIvmStateLockedException.Busy
+          timeoutError.retryable shouldBe true
+
+          val first   = sampleMeta(s"${key}_first", Seq(source))
+          val second  = sampleMeta(s"${key}_second", Seq(source))
+          val start   = new CyclicBarrier(3)
+          val started = new CountDownLatch(2)
+          def create(meta: MvMetadata): Future[Unit] = Future {
+            start.await(5, TimeUnit.SECONDS)
+            started.countDown()
+            MvCatalog.prepareCreateAsync(spark, meta.name, meta.sourceTables).await()
+            MvCatalog.upsert(spark, meta)
+          }
+          def refresh(): Future[Unit] = Future {
+            start.await(5, TimeUnit.SECONDS)
+            started.countDown()
+            MvCatalog.viewsForSource(spark, source).map(_.name) should contain(existing.name)
+          }
+          val operations = shape match {
+            case "create-create"  => Seq(create(first), create(second))
+            case "create-refresh" => Seq(create(first), refresh())
+            case _                => Seq(refresh(), refresh())
+          }
+          start.await(5, TimeUnit.SECONDS)
+          started.await(5, TimeUnit.SECONDS) shouldBe true
+          release.countDown()
+          Await.result(Future.sequence(operations), 30.seconds)
+
+          val expected = shape match {
+            case "create-create"  => Set(existing.name, first.name, second.name)
+            case "create-refresh" => Set(existing.name, first.name)
+            case _                => Set(existing.name)
+          }
+          MvCatalog.viewsForSource(spark, source).map(_.name).toSet shouldBe expected
+        } finally {
+          release.countDown()
+          Await.result(holder, 10.seconds)
+        }
+      }
+    }
+  }
+
+  it("bounds a CREATE dependency-index timeout without publishing partial edges and permits retry") {
+    val source   = "catalog_timeout_source"
+    val existing = sampleMeta("catalog_timeout_existing", Seq(source))
+    val pending  = sampleMeta("catalog_timeout_pending", Seq(source))
+    MvCatalog.upsert(spark, existing)
+
+    val testSpark = spark.newSession()
+    testSpark.conf.set(OpenIvmRocksDBConf.LockTimeoutKey, "25ms")
+    val path = OpenIvmStatePaths.sourceDependencyDbPath(testSpark, source)
+
+    withTestExecutionContext(3) { executorContext =>
+      implicit val executionContext: ExecutionContext = executorContext
+      val entered                                     = new CountDownLatch(1)
+      val release                                     = new CountDownLatch(1)
+      val holder = Future {
+        OpenIvmRocksDBRegistry.withSerializedOperation(
+          testSpark,
+          path,
+          OpenIvmStatePaths.SourceDependencyColumnFamilies,
+          1000L
+        ) { _ =>
+          entered.countDown()
+          if (!release.await(10, TimeUnit.SECONDS)) throw new AssertionError("dependency-index holder timed out")
+        }
+      }
+
+      try {
+        entered.await(5, TimeUnit.SECONDS) shouldBe true
+        val create = Future {
+          MvCatalog.prepareCreateAsync(testSpark, pending.name, pending.sourceTables).await()
+          ()
+        }
+        val timeoutError = intercept[OpenIvmStateLockedException](Await.result(create, 5.seconds))
+        timeoutError.condition shouldBe OpenIvmStateLockedException.Busy
+        timeoutError.retryable shouldBe true
+        RocksDbMvCatalogBackend.indexedDependents(testSpark, source).toSet shouldBe Set(
+          RocksDbMvCatalogBackend.serializeName(existing.name)
+        )
+
+        release.countDown()
+        Await.result(holder, 10.seconds)
+        MvCatalog.prepareCreateAsync(testSpark, pending.name, pending.sourceTables).await()
+        MvCatalog.upsert(testSpark, pending)
+        RocksDbMvCatalogBackend.indexedDependents(testSpark, source).toSet shouldBe Set(
+          RocksDbMvCatalogBackend.serializeName(existing.name),
+          RocksDbMvCatalogBackend.serializeName(pending.name)
+        )
+
+        val nested = sampleMeta("catalog_timeout_nested", Seq(source))
+        val proof  = "nested-mutation-proof"
+        OpenIvmRocksDBRegistry.withSerializedOperation(
+          testSpark,
+          path,
+          OpenIvmStatePaths.SourceDependencyColumnFamilies,
+          1000L
+        ) { _ => MvCatalog.protectLoad(testSpark, nested.name, Seq(source), proof) }
+        MvCatalog.protectsLoad(testSpark, nested.name, Seq(source), proof) shouldBe true
+      } finally {
+        release.countDown()
+        Await.result(holder, 10.seconds)
+      }
+    }
+  }
 
   it("atomically advances the MV version and retains monotonic CDF watermarks") {
     val entry = sampleMeta("atomic_cdf", Seq("atomic_source"))
