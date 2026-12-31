@@ -195,7 +195,7 @@ object DeltaInputPlan {
         s"Delta input ${input.name} changed physical identity"
       )
       def hashed(schema: StructType) =
-        if (whole) schema else SourceColumns.withoutComments(SourceColumns.readOnly(schema, input.read))
+        SourceColumns.withIdentityOnly(if (whole) schema else SourceColumns.readOnly(schema, input.read))
       val identity = identities.getOrElse(input.name, Identity.of(snapshot, input.read))
       entry.put("name", input.name)
       entry.put("role", input.role)
