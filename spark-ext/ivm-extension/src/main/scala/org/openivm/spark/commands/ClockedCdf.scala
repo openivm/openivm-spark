@@ -591,15 +591,19 @@ private[commands] object ClockedCdf {
           batches.filterNot(batch => unread.contains(batch.baseTable)),
           batch => {
             val source = inputs(batch.baseTable)
-            // For a locked upstream MV we have its Delta log and the exact version.
-            // Read the underlying change DataFrame directly instead of decoding every
-            // text column to JVM rows in a separate probe and then reading it again.
-            val conf = spark.sessionState.conf
-            val direct = !conf.ignoreMissingFiles && !conf.ignoreCorruptFiles &&
-              !collected.contains(source.name) && !aged.contains(batch) &&
-              locked.get(source.name).exists(s => !LogInputs.isLogInput(s.log))
+            // Keep the Catalyst bytes for collected feeds too. They still use the
+            // collected relation's range, identity, schema and scan-time file checks.
+            val conf     = spark.sessionState.conf
+            val captured = collected.contains(source.name)
+            val direct = !conf.ignoreMissingFiles && !conf.ignoreCorruptFiles && !aged.contains(batch) &&
+              (captured || locked.get(source.name).exists(s => !LogInputs.isLogInput(s.log)))
             val exact = plan.byteExactOrder || plan.textWindow(source)
-            if (direct && !exact) profile.appendStep("clocked_locked_change_feed", "", 0L)
+            if (direct && !exact)
+              profile.appendStep(
+                if (captured) "clocked_collected_change_feed" else "clocked_locked_change_feed",
+                "",
+                0L
+              )
             def read(byteExact: Boolean): DataFrame =
               readChanges(
                 spark,
@@ -746,7 +750,7 @@ private[commands] object ClockedCdf {
       )
     val raw =
       if (staged.nonEmpty) staged.get.physical(source, byteExact)
-      else if (byteExact) {
+      else if (byteExact && collected.isEmpty) {
         // DeltaCDFRelation converts strings to JVM Rows. Use its underlying
         // change DataFrame directly so malformed UTF-8 cannot move a key.
         val conf = spark.sessionState.conf
@@ -793,7 +797,7 @@ private[commands] object ClockedCdf {
               s"${source.dataPath} (id=${source.tableId}, version=${source.version}), collected " +
               s"${end.deltaLog.dataPath} (id=${end.metadata.id}, version=${end.version})"
           )
-          CollectedChangeFeed.read(spark, source.name, batch.startVersionExclusive + 1L, end)
+          CollectedChangeFeed.read(spark, source.name, batch.startVersionExclusive + 1L, end, byteExact = byteExact)
         }
     val rows = MvProjectionSource.project(raw, projected, metadata, names)
     if (projected == source.schema) rows
