@@ -1,6 +1,9 @@
 package org.openivm.spark.commands
 
+import java.io.File
+
 import org.apache.spark.sql.delta.DeltaLog
+import org.openivm.spark.common.FeatureGate
 
 class AnyRowsLimitPathSpec extends AnyRowsLimitFixture("any-rows-limit-path") {
   it("maintains projected occurrences, not distinct values, through deletes, filter changes, shrink and regrowth") {
@@ -89,6 +92,30 @@ class AnyRowsLimitPathSpec extends AnyRowsLimitFixture("any-rows-limit-path") {
     src.append("(5,18,true,'new'),(6,18,true,NULL)")
     refreshMv(view)
     check(view, 1000, src, src.version)
+  }
+
+  it("honors the listed folder, re-seeds at its last reset and feeds the actual sample to an intercept child") {
+    val db = "arl_listing"
+    spark.sql(s"CREATE DATABASE $db LOCATION '${new File(warehouseDir, db).toURI}'")
+    val src   = new Source(s"$db/orders")
+    val view  = "arl_listed_mv"
+    val child = "arl_listed_counts"
+    src.append("(1,1,true),(2,1,true),(3,0,false)")
+    MvCommandHelper.withSessionConf(spark, Map(FeatureGate.ChangeFeedModeKey -> "intercept")) {
+      MvCommandHelper.withSessionConf(spark, Map(FeatureGate.DeltaInputsSkipChangeCommitsDatabasesKey -> db)) {
+        create(view, s"${src.body(src.ref)} LIMIT 3")
+      }
+      val counts = s"SELECT v, COUNT(*) AS n FROM $view GROUP BY v"
+      create(child, counts)
+      spark.sql(s"INSERT OVERWRITE TABLE ${src.ref} VALUES (10,4,true),(11,4,true)")
+      spark.sql(s"UPDATE ${src.ref} SET v = 99 WHERE id = 10")
+      src.append("(12,7,true)")
+      refreshMv(view)
+      frontier(view) shouldBe src.version
+      assertSample(view, 3, sql("SELECT v FROM VALUES (4),(4),(7) AS t(v)"))
+      refreshMv(child)
+      assertMvCorrect(child, counts)
+    }
   }
 
   it("fills vacancies only from accepted history, then skips changed files without opening them") {
