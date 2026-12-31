@@ -178,7 +178,10 @@ object DeltaTableVersion {
 
   private def sessionCatalogDeltaLog(spark: SparkSession, tableRef: String): Option[DeltaLog] =
     try {
-      val log = DeltaLog.forTable(spark, CatalystSqlParser.parseTableIdentifier(tableRef))
+      val id = CatalystSqlParser.parseTableIdentifier(tableRef)
+      // Delta reads the entry of an identifier itself, in three metastore calls.
+      val log =
+        SessionCatalogLookup.registered(spark, id).fold(DeltaLog.forTable(spark, id))(DeltaLog.forTable(spark, _))
       if (log.tableExists) Some(log) else None
     } catch { case NonFatal(_) => None }
 
@@ -200,7 +203,7 @@ object DeltaTableVersion {
       }
       table
         .filterNot(_ => catalog.isTempView(parts))
-        .map(catalog.getTableMetadata)
+        .map(SessionCatalogLookup.catalogEntry(spark, _))
         .filter(_.tableType != CatalogTableType.VIEW)
     } catch { case NonFatal(_) => None }
 
@@ -313,7 +316,7 @@ object DeltaTableVersion {
       atLeast: Int = 1
   ): Seq[CatalogTable] =
     ids.groupBy(_.database).values.toSeq.filter(_.size >= atLeast).flatMap { batch =>
-      try spark.sessionState.catalog.getTablesByName(batch)
+      try SessionCatalogLookup.registeredAmong(spark, batch)
       catch { case NonFatal(_) => Nil }
     }
 
