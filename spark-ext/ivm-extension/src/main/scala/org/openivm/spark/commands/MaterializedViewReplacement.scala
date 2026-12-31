@@ -80,9 +80,9 @@ private[spark] object MaterializedViewReplacement extends Logging {
     */
   val RetireKey: String = "_ivm_replace_retire_v1"
 
-  private val PlainIngress = "_ivm_replace_plain_ingress"
-  private val ManagedBase  = "_ivm_replace_managed_base_version"
-  private val ManagedToken = "_ivm_replace_managed_token"
+  private val PlainIngress      = "_ivm_replace_plain_ingress"
+  private val ManagedBase       = "_ivm_replace_managed_base_version"
+  private val ManagedReceiptKey = "_ivm_replace_managed_receipt"
 
   private val ManagedCommits = "_ivm_replace_managed_commits"
 
@@ -203,12 +203,12 @@ private[spark] object MaterializedViewReplacement extends Logging {
       next.copy(
         location = dest,
         properties = next.properties ++ edges ++ Map(
-          JournalKey     -> encode(before.copy(view = Some(view))),
-          KindManaged    -> managed.toString,
-          KindWitness    -> StreamingDependencyWitness.configured(spark).toString,
+          JournalKey        -> encode(before.copy(view = Some(view))),
+          KindManaged       -> managed.toString,
+          KindWitness       -> StreamingDependencyWitness.configured(spark).toString,
           KindQuarantine -> quarantine,
-          ManagedBase    -> base.toString,
-          ManagedToken   -> token,
+          ManagedBase       -> base.toString,
+          ManagedReceiptKey -> token,
           ManagedCommits -> receipt.commits.mkString(",")
         )
       )
@@ -281,7 +281,7 @@ private[spark] object MaterializedViewReplacement extends Logging {
     CommandConcurrencyInjection.kindPoint("prepared")
     if (!fs.exists(dest)) {
       require(!SessionCatalogLookup.tableExists(spark, backing), s"Backing ${sqlIdent(backing)} was claimed")
-      CreateCommitReceipt.verify(spark, stage.toString, props(ManagedToken), receipt)
+      CreateCommitReceipt.verify(spark, stage.toString, props(ManagedReceiptKey), receipt)
       StreamingDependencyWitness.requireNativeGeneration(spark, stage.toString, id)
       fs.mkdirs(dest.getParent)
       org.apache.hadoop.fs.FileContext
@@ -290,7 +290,7 @@ private[spark] object MaterializedViewReplacement extends Logging {
       DeltaLog.invalidateCache(spark, dest)
     }
     CommandConcurrencyInjection.kindPoint("promoted")
-    CreateCommitReceipt.verify(spark, pending.location, props(ManagedToken), receipt)
+    CreateCommitReceipt.verify(spark, pending.location, props(ManagedReceiptKey), receipt)
     StreamingDependencyWitness.requireNativeGeneration(spark, pending.location, id)
     StreamingDependencyWitness.installPlainTarget(spark, pending.location, stage.toString, id)
     spark.sql(createCatalogRegistrationSql(backing, pending.location))
@@ -362,7 +362,7 @@ private[spark] object MaterializedViewReplacement extends Logging {
         KindWitness,
         KindQuarantine,
         ManagedBase,
-        ManagedToken,
+        ManagedReceiptKey,
         ManagedCommits,
         PlainIngress,
         ReaderReplacement.OldEdges,
@@ -438,9 +438,9 @@ private[spark] object MaterializedViewReplacement extends Logging {
     val pending = next.copy(
       location = path,
       properties = (next.properties - PlainIngress) ++ wrapper ++ edges ++ Map(
-        JournalKey     -> encode(before),
-        ManagedBase    -> base.toString,
-        ManagedToken   -> token,
+        JournalKey        -> encode(before),
+        ManagedBase       -> base.toString,
+        ManagedReceiptKey -> token,
         ManagedCommits -> expected.commits.mkString(",")
       )
     )
@@ -459,7 +459,7 @@ private[spark] object MaterializedViewReplacement extends Logging {
     )
     val next  = pending.properties(MvMetadata.TargetDeltaTableIdKey)
     val base  = pending.properties(ManagedBase).toLong
-    val token = pending.properties(ManagedToken)
+    val token = pending.properties(ManagedReceiptKey)
     require(
       journal.view.isDefined == pending.usesBackingDataTable &&
         journal.tables == Seq(
@@ -572,7 +572,7 @@ private[spark] object MaterializedViewReplacement extends Logging {
           JournalKey,
           ManagedBase,
           PlainIngress,
-          ManagedToken,
+          ManagedReceiptKey,
           ManagedCommits,
           ManagedPinned,
           ManagedFinal,
