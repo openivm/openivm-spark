@@ -4962,9 +4962,10 @@ case class CreateMaterializedViewCommand(
   private def createStatement(spark: SparkSession): Seq[Row] = {
     HiddenMvParent.requireProperties(properties)
     HiddenMvTarget.requireProperties(name, properties)
-    val replacingPair = (orReplace || replacing.isDefined) && MvCatalog.lookupForRelation(spark, name).exists { meta =>
-      meta.properties.contains(HiddenMvParent.PairKey) && !meta.properties.contains(HiddenMvTarget.OwnerKey)
-    }
+    val replacingPair = (orReplace || replacing.isDefined) && FeatureGate.hiddenMvAutoAdmissionEnabled(spark) &&
+      MvCatalog.lookupForRelation(spark, name).exists { meta =>
+        HiddenMvAdmission.automatic(meta) && !meta.properties.contains(HiddenMvTarget.OwnerKey)
+      }
     if (!replacingPair) HiddenMvTarget.requireAccess(spark, name)
     LakehouseRoots.bind(spark, name, "Materialized view")
     OpenIvmStateSync.checkWriter(spark)
