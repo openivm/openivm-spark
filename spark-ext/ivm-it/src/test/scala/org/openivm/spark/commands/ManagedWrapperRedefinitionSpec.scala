@@ -101,26 +101,31 @@ class ManagedWrapperRedefinitionSpec extends SourceHistoryLossScenarios("managed
     }
   }
 
-  it("fails an already planned managed table read as a whole when a kind swap detaches its files") {
+  it("keeps an already planned lenient scan exact when a kind-changing replacement is refused") {
     val db = "mwr_preplanned"
     FabricLakehouseCatalog.schema(spark, db, Some(s"$warehouseDir/mwr_preplanned_house/Tables"))
+    val source = s"$db.src"
+    val view   = s"$db.plain"
+    sql(s"CREATE TABLE $source (id INT) USING DELTA")
+    sql(s"INSERT INTO $source VALUES (11),(11),(17)")
+    create(view, "AUTO", s"SELECT id FROM $source")
     for (skip <- Seq(false, true)) {
-      val table = s"$db.source_$skip"
-      sql(s"CREATE TABLE $table (id INT) USING DELTA")
-      sql(s"INSERT INTO $table VALUES (11),(11),(17)")
       org.apache.spark.sql.openivm.SparkSessionAccess.withIsolatedSession(spark) { reader =>
         reader.conf.set("spark.sql.files.ignoreMissingFiles", skip)
-        val plan = reader.sql(s"SELECT id FROM $table").queryExecution.executedPlan.execute()
-        require(plan.getNumPartitions > 0)
-        sql(s"DROP TABLE $table")
-        val failure = intercept[Exception](plan.collect())
-        val causes = Iterator.iterate[Throwable](failure)(_.getCause).takeWhile(_ != null).toVector
-        withClue(causes.map(_.toString)) {
-          causes.exists(e => e.isInstanceOf[java.io.FileNotFoundException] ||
-            Option(e.getMessage).exists(_.contains("FILE_NOT_EXIST"))) shouldBe true
-        }
+        val scan = reader.sql(s"SELECT id FROM $view").queryExecution.executedPlan.execute()
+        require(scan.getNumPartitions > 0)
+        intercept[Exception](
+          create(
+            view,
+            "AUTO",
+            s"SELECT id, COUNT(*) AS n FROM $source GROUP BY id HAVING COUNT(*) > 1",
+            orReplace = true
+          )
+        ).getMessage should include("without a wrapper")
+        scan.collect().map(_.getInt(0)).toList.sorted shouldBe List(11, 11, 17)
       }
     }
+    assertMvCorrect(view, s"SELECT id FROM $source")
   }
 
   it("publishes a new wrapper schema without exposing an incompatible backing generation at any recovery step") {

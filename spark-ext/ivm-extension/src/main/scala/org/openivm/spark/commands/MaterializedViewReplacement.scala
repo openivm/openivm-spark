@@ -105,6 +105,11 @@ private[spark] object MaterializedViewReplacement extends Logging {
     refs.head.map(s => s"`${s.replace("`", "``")}`").mkString(".")
   }
 
+  private def compatibleProtocol(old: Snapshot, staged: Snapshot, plain: Boolean): Boolean =
+    old.protocol == staged.protocol || (plain && old.protocol.minReaderVersion == 1 &&
+      Set(2, 4)(old.protocol.minWriterVersion) &&
+      old.protocol.canUpgradeTo(old.protocol.merge(staged.protocol)))
+
   def prepareManaged(
       spark: SparkSession,
       before: Journal,
@@ -126,8 +131,11 @@ private[spark] object MaterializedViewReplacement extends Logging {
     require(
       head.version == base && before.previous.exists(_._2 == head.metadata.id) &&
         staged.metadata.id == next.properties(MvMetadata.TargetDeltaTableIdKey) &&
-        head.protocol == staged.protocol && head.domainMetadata == staged.domainMetadata,
-      "Replacement target changed or has incompatible Delta features; existing table is unchanged"
+        compatibleProtocol(head, staged, plainIngress) && head.domainMetadata == staged.domainMetadata,
+      s"Replacement target changed or has incompatible Delta features; existing table is unchanged: " +
+        s"versions ${head.version}/$base, protocols ${head.protocol}/${staged.protocol}, " +
+        s"domain match ${head.domainMetadata == staged.domainMetadata}, identities match " +
+        s"${before.previous.exists(_._2 == head.metadata.id)}/${staged.metadata.id == next.properties(MvMetadata.TargetDeltaTableIdKey)}"
     )
     if (plainIngress)
       require(
@@ -162,7 +170,7 @@ private[spark] object MaterializedViewReplacement extends Logging {
       else ReaderReplacement.journal(spark, MvCatalog.lookupStored(spark, next.name).get, before.previous.get._2)
     val pending = next.copy(
       location = path,
-      properties = next.properties ++ wrapper ++ edges ++ Map(
+      properties = (next.properties - PlainIngress) ++ wrapper ++ edges ++ Map(
         JournalKey     -> encode(before),
         ManagedBase    -> base.toString,
         ManagedToken   -> token,
@@ -217,7 +225,7 @@ private[spark] object MaterializedViewReplacement extends Logging {
       require(staged.version == commits.size - 1L && staged.metadata.id == next, "Staged managed replacement changed")
       CommandConcurrencyInjection.maybeBeforeReplacePublication()
       require(
-        head.protocol == staged.protocol &&
+        compatibleProtocol(head, staged, pending.properties.contains(PlainIngress)) &&
           head.domainMetadata == staged.domainMetadata,
         "Managed replacement requires compatible Delta table features and layout"
       )
@@ -237,6 +245,11 @@ private[spark] object MaterializedViewReplacement extends Logging {
       val rows = spark.read.format("delta").option("versionAsOf", staged.version).load(stage)
       log.withNewTransaction(None, Some(head)) { txn =>
         txn.updateMetadata(staged.metadata)
+        if (head.protocol != staged.protocol) {
+          val merged = txn.protocol.merge(head.protocol, staged.protocol)
+          require(head.protocol.canUpgradeTo(merged), "Replacement would discard a required Delta feature")
+          txn.updateProtocol(merged)
+        }
         val removed = txn.filterFiles().map(_.remove)
         val added   = txn.writeFiles(rows)
         txn.commit(
@@ -337,13 +350,17 @@ private[spark] object MaterializedViewReplacement extends Logging {
     )
     CreatePublicationLedger.requireUnpublished(spark, path, head.metadata.id)
     MvCatalog.list(spark).foreach { other =>
+      require(
+        !PublishedTable.intendsDestination(other, path),
+        s"${sqlIdent(name)} is the publication destination of ${sqlIdent(other.name)}; keep it and use a separate MV name"
+      )
       if (
         other.sourceTables
           .exists(src => readDeltaPaths(spark.table(src).queryExecution.analyzed).forall(_.contains(path)))
       )
         reject(
           name,
-          s"unbound reader ${sqlIdent(other.name)}: keep the existing source and CREATE the replacement under a separate name"
+          s"unbound reader ${sqlIdent(other.name)}: CREATE under a separate name. To reuse this name, preserve retained history, DROP MATERIALIZED VIEW ${sqlIdent(other.name)}, then retry and recreate that reader"
         )
     }
     org.openivm.spark.common.StreamingDependencyCatalog.targetPaths(spark).foreach { case (identity, _) =>
@@ -352,7 +369,8 @@ private[spark] object MaterializedViewReplacement extends Logging {
       if ((manifest.sourcePaths ++ manifest.lookupVersions.keys).exists(samePath(spark, _, path)))
         reject(
           name,
-          s"streaming reader ${target.name.mkString(".")}: keep its checkpoint and CREATE the replacement under a separate name"
+          s"streaming reader ${target.name.mkString(".")}: CREATE under a separate name to keep its checkpoint. To reuse this name, preserve history, DROP STREAMING TABLE ${org.openivm.spark.streaming.StreamingTableMetadata
+              .quoteMultipart(target.name)}, retry and recreate the reader"
         )
     }
     PlainTarget(path, head.metadata.id, head.version)

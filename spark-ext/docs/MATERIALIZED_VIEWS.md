@@ -2563,12 +2563,21 @@ readers. For a direct-to-wrapper or intercept rebuild, drop and recreate the
 target and rebuild its descendants. A drop can cascade; do not use it if
 inputs cannot reconstruct the rows you need.
 
-A plain Delta table is not an MV. OR REPLACE leaves its rows, location, and
-identity untouched. For loss-free takeover use a separately named publisher
-with `openivm.publish.table` and `openivm.publish.takeover` as described
-above: fence writers, capture its UUID/version, and first prove schema and
-duplicate-sensitive row parity. A changed query is not permission to replace
-an unrelated table.
+`CREATE OR REPLACE` over an unowned managed Delta table can install a direct MV
+at the same location. This deliberately replaces the table's rows and schema;
+it does not require them to match the query. The existing Delta UUID and
+version are fenced before a private load is published in a single commit.
+The name remains readable throughout, and the next OpenIVM statement can
+finish a journaled publication after an interruption. This is not loss-free
+adoption: to retain the existing rows and identity, use the separately named
+publisher and guarded `CREATE ... IF NOT EXISTS` takeover described above.
+
+Do not emulate a managed kind change with `RENAME TABLE` or `DROP TABLE`
+while other sessions are reading. An in-flight scan may have already resolved
+the old Parquet files. It can fail with a file-not-found error rather than a
+missing-relation error, or, with `spark.sql.files.ignoreMissingFiles=true`,
+**succeed with missing rows**. Stage under another name and move readers
+before retiring the original.
 
 For an external view with no readers the new definition is built completely
 at fresh physical paths, so it gets a new location and Delta table identity.

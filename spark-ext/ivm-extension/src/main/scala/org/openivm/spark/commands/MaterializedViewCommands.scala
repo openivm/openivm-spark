@@ -7896,7 +7896,7 @@ case class CreateMaterializedViewCommand(
             writtenDataTableId.exists(id => deltaIdentityAt(spark, dataLocation).flatMap(_._1).contains(id))
           ) {
             val stage = new Path(dataLocation)
-            val fs = stage.getFileSystem(spark.sessionState.newHadoopConf())
+            val fs    = stage.getFileSystem(spark.sessionState.newHadoopConf())
             if (!fs.delete(stage, true) && fs.exists(stage))
               t.addSuppressed(new java.io.IOException(s"Could not remove private replacement stage $stage"))
             discardIfRolledBack()
