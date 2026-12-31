@@ -11,7 +11,8 @@ case class BeginOpenIvmInsightsRequestCommand(
     runId: String,
     dbtNodeId: String,
     materialization: Option[String] = None,
-    targetRelation: Option[String] = None
+    targetRelation: Option[String] = None,
+    detached: Boolean = false
 ) extends LeafRunnableCommand {
 
   override def run(spark: SparkSession): Seq[Row] = {
@@ -21,10 +22,19 @@ case class BeginOpenIvmInsightsRequestCommand(
       runId,
       dbtNodeId,
       materialization,
-      targetRelation
+      targetRelation,
+      detached
     )
     Seq.empty
   }
+}
+
+case class ScopedInsightsStatementCommand(requestId: String, statement: String, override val output: Seq[Attribute])
+    extends LeafRunnableCommand {
+  override def run(spark: SparkSession): Seq[Row] =
+    OpenIvmInsightsBroker.withStatement(spark, requestId) {
+      spark.sql(statement).collect().toIndexedSeq
+    }
 }
 
 case class EndOpenIvmInsightsRequestCommand(

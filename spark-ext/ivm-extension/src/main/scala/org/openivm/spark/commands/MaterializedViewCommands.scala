@@ -4917,7 +4917,8 @@ case class CreateMaterializedViewCommand(
     replacing: Option[MaterializedViewReplacement.Intent] = None,
     sourceOptions: Seq[DeltaSourcePolicy.Declaration] = Nil,
     statementHash: String = "",
-    inputDefaults: Boolean = true
+    inputDefaults: Boolean = true,
+    refreshExisting: Option[Boolean] = None
 ) extends LeafRunnableCommand {
 
   override def run(spark: SparkSession): Seq[Row] =
@@ -4945,7 +4946,9 @@ case class CreateMaterializedViewCommand(
         try DeltaInputs.implicitDeclarations(spark, this)
         catch {
           case error: AnalysisException
-              if !orReplace && SparkCommandCompat.errorCondition(error).exists(_.startsWith("UNRESOLVED_COLUMN")) =>
+              if !orReplace && refreshExisting.isEmpty && SparkCommandCompat
+                .errorCondition(error)
+                .exists(_.startsWith("UNRESOLVED_COLUMN")) =>
             // Discovery can see only the old columns while an upstream replacement is unpublished.
             // Report through the recorded CREATE guard; never proceed without resolved input policies.
             return runStatement(spark, None, None, Some(error))
@@ -4962,11 +4965,20 @@ case class CreateMaterializedViewCommand(
         val normalized = key.toLowerCase(java.util.Locale.ROOT)
         normalized.startsWith(MvMetadata.WatermarkKeyPrefix) ||
         normalized == MvCommandHelper.CreateRecoveryWatermarksMarker ||
-        normalized == MvCommandHelper.InterceptLoadKey
+        normalized == MaterializedViewReplacement.InputBindings || normalized == MvCommandHelper.InterceptLoadKey
       },
       "Reserved CREATE watermark property"
     )
     // OR REPLACE initializes the catalog in its replacement probes, before any CREATE lifecycle starts.
+    if (refreshExisting.isDefined && MvCatalog.lookupReadOnly(spark, name).isDefined)
+      return RefreshMaterializedViewCommand(
+        name,
+        statementHash = statementHash,
+        full = refreshExisting.contains(true),
+        declaration = Some(this)
+      ).run(spark)
+    if (refreshExisting.isDefined && MvCatalog.relationExists(spark, MvCommandHelper.sqlIdent(name)))
+      throw new IllegalStateException(s"CREATE OR REFRESH refuses unowned relation $name")
     if (orReplace) {
       requireDistinctFeedsBeforeCatalog(spark)
       MaterializedViewReplacement.run(spark, this)
@@ -5025,7 +5037,7 @@ case class CreateMaterializedViewCommand(
   private def runStatement(
       spark: SparkSession,
       approval: Option[String],
-      restated: Option[MvMetadata],
+      restated: Option[MaterializedViewReplacement.Restatement],
       discoveryError: Option[AnalysisException] = None
   ): Seq[Row] = {
     import MvCommandHelper._
@@ -5288,7 +5300,11 @@ case class CreateMaterializedViewCommand(
     * on it: the same registration, with no interrupted replacement to recover, no Delta input policy and no scope
     * approval to validate. A registration whose relations are gone refuses as the guard refuses it.
     */
-  private def restatedView(spark: SparkSession, profile: RefreshProfile, restated: MvMetadata): Option[MvMetadata] =
+  private def restatedView(
+      spark: SparkSession,
+      profile: RefreshProfile,
+      restated: MaterializedViewReplacement.Restatement
+  ): Option[MvMetadata] =
     if (
       !ifNotExists || orReplace || replacing.nonEmpty || sourceOptions.nonEmpty || DeltaInputPlan.required(spark) ||
       (FeatureGate.extendedStatsDisabledOnExistingViews(spark) && FeatureGate.extendedStatsStampable(spark)) ||
@@ -5296,14 +5312,33 @@ case class CreateMaterializedViewCommand(
     ) None
     else
       profile.timeObservedStep("create_guard_restated") {
-        ensureSystemTables(spark, ChangePropagationFactory.forSession(spark).requiresDmlInterception)
-        MvCatalog
-          .lookupForRelation(spark, name)
-          .filter { live =>
-            live == restated && !live.properties.contains(MaterializedViewReplacement.JournalKey) &&
-            !live.properties.contains(DeltaSourcePolicy.Property)
+        val hash = properties.get(MaterializedViewLifecycle.QueryHashKey)
+        if (hash.nonEmpty && !FeatureGate.stateSyncAsyncEnabled(spark)) {
+          Try {
+            ShowRefreshEligibilityCommand(name, hash.get).evaluate[Option[MvMetadata]](spark, Some(restated.meta))(
+              (_, _) => None,
+              (live, _, _) =>
+                Some(live).filter(m =>
+                  m == restated.meta &&
+                    !m.properties.contains(MaterializedViewReplacement.JournalKey) && !m.properties.contains(
+                      DeltaSourcePolicy.Property
+                    )
+                )
+            )
+          }.toOption.flatten.map { meta =>
+            if (restated.consumedCut) profile.appendStep("create_guard_eligible_cut", "", 0L)
+            meta
           }
-          .map(MaterializedViewLifecycle.requireAttached(spark, name, _))
+        } else {
+          ensureSystemTables(spark, ChangePropagationFactory.forSession(spark).requiresDmlInterception)
+          MvCatalog
+            .lookupForRelation(spark, name)
+            .filter { live =>
+              live == restated.meta && !live.properties.contains(MaterializedViewReplacement.JournalKey) &&
+              !live.properties.contains(DeltaSourcePolicy.Property)
+            }
+            .map(MaterializedViewLifecycle.requireAttached(spark, name, _))
+        }
       }
 
   private def ensureSystemTables(spark: SparkSession, interception: Boolean): Unit = {
@@ -5355,9 +5390,12 @@ case class CreateMaterializedViewCommand(
 
     // Existence guard
     val replaced = profile.timeStep("create_catalog_lookup") {
-      MaterializedViewReplacement
-        .recoverHeld(spark, name, MvCatalog.lookupForRelation(spark, name))
-        .map(MaterializedViewLifecycle.requireAttached(spark, name, _))
+      val found = MvCatalog.lookupForRelation(spark, name)
+      val live = if (refreshExisting.isDefined) {
+        MaterializedViewReplacement.requireNoPendingSwap(spark, name, found)
+        found
+      } else MaterializedViewReplacement.recoverHeld(spark, name, found)
+      live.map(MaterializedViewLifecycle.requireAttached(spark, name, _))
     } match {
       case Some(meta) if replacing.isDefined =>
         if (
@@ -6631,7 +6669,12 @@ case class CreateMaterializedViewCommand(
                     ).toOption.filter(InterceptCut.covers(spark, _, tracked))
                   propagation.currentWatermarks(spark, tracked)
                 }
-            MvMetadata.changeWatermarkProperties(watermarks) ++ pinnedWatermarks ++ load ++ settings
+            val bindings = refreshExisting.toSeq.map { _ =>
+              val cut =
+                CdfCreateSnapshots.capture(spark, qualNames, qualSchemas, pinBinding.resolvedPins, physicalInitialPlan)
+              MaterializedViewReplacement.InputBindings -> cut.properties(CdfCreateSnapshots.Property)
+            }
+            MvMetadata.changeWatermarkProperties(watermarks) ++ pinnedWatermarks ++ load ++ settings ++ bindings
           }
       }
     }
@@ -7605,7 +7648,13 @@ case class CreateMaterializedViewCommand(
               properties = committed ++ Map(MvMetadata.TargetDeltaTableIdKey -> writtenDataTableId.get) ++
                 clockWindowRows ++ EvaluationClock.recorded(createClock) ++
                 (if (reusedDeltaPath) None
-                 else Some(MaterializedViewReplacement.RestatementSettingsKey -> FullSourceSnapshot.settings(spark))) ++
+                 else
+                   Some(
+                     MaterializedViewReplacement.RestatementSettingsKey -> FullSourceSnapshot.settings(
+                       spark,
+                       plans = Seq(analyzed)
+                     )
+                   )) ++
                 Some(RecomputeDiff.LoadMsProperty -> dataWriteMs.toString).filterNot(_ => reusedDeltaPath) ++
                 rangeBaseline.map(r => RangeAggregateState.Property -> r.stamp) ++
                 initialSet
@@ -7963,13 +8012,21 @@ case class ShowRefreshEligibilityCommand(name: TableIdentifier, expectedQueryHas
   override def run(spark: SparkSession): Seq[Row] = LakehouseRoots.command(spark, dryRun = true)(probe(spark))
 
   private def probe(spark: SparkSession): Seq[Row] = {
-    import MvCommandHelper._
     LakehouseRoots.bind(spark, name, "Materialized view")
-    val target = sqlIdent(name)
-    def decline(reason: String, policy: String): Seq[Row] =
-      Seq(Row("lifecycle_required", expectedQueryHash, target, null, reason, policy))
+    val target = MvCommandHelper.sqlIdent(name)
+    evaluate(spark, MvCatalog.lookupReadOnly(spark, name))(
+      (reason, policy) => Seq(Row("lifecycle_required", expectedQueryHash, target, null, reason, policy)),
+      (_, id, policy) => Seq(Row("eligible", expectedQueryHash, target, id, null, policy))
+    )
+  }
 
-    val lockKeys = mvLockKeys(spark, name, MvCatalog.lookupReadOnly(spark, name))
+  private[commands] def evaluate[A](spark: SparkSession, observed: Option[MvMetadata])(
+      decline: (String, String) => A,
+      eligible: (MvMetadata, String, String) => A
+  ): A = {
+    import MvCommandHelper._
+    val target   = sqlIdent(name)
+    val lockKeys = mvLockKeys(spark, name, observed)
     RefreshMutex.withLocks(lockKeys, Seq.empty) {
       MvCatalog.lookupReadOnly(spark, name) match {
         case None =>
@@ -8030,7 +8087,7 @@ case class ShowRefreshEligibilityCommand(name: TableIdentifier, expectedQueryHas
             }
           ) decline(RecordedProjection.Reason, policy)
           else if (FeatureGate.stateSyncAsyncEnabled(spark)) decline("async_unsupported", policy)
-          else Seq(Row("eligible", expectedQueryHash, target, tableId, null, policy))
+          else eligible(meta, tableId, policy)
       }
     }
   }
@@ -8129,7 +8186,8 @@ case class RefreshMaterializedViewCommand(
     // RESUME INPUTS FROM CURRENT SNAPSHOT: rebuild the view from its Delta inputs' current snapshots under any policy.
     resumeInputs: Boolean = false,
     // ALTER tries an ordinary refresh before its rebuild. Both attempts require retained input history.
-    explicitResume: Boolean = false
+    explicitResume: Boolean = false,
+    declaration: Option[CreateMaterializedViewCommand] = None
 ) extends LeafRunnableCommand {
 
   require(expectedTableId.isEmpty || expectedQueryHash.isDefined, "A table ID pin requires an expected query hash")
@@ -8238,7 +8296,8 @@ case class RefreshMaterializedViewCommand(
       try discovery.verifyingOnce(MvCatalog.lookupForRelation(spark, name))
       catch { case failure: IllegalStateException => throw RestoredGeneration.releasable(spark, name, failure) }
     foundMeta.foreach(EvaluationClock.requireForward)
-    val initialMeta = MaterializedViewReplacement.recoverInterrupted(spark, name, foundMeta)
+    val initialMeta =
+      if (declaration.isDefined) foundMeta else MaterializedViewReplacement.recoverInterrupted(spark, name, foundMeta)
     initialMeta.foreach(EvaluationClock.requireForward)
     initialMeta match {
       case Some(meta) if metaName(meta.name) != metaName(name) =>
@@ -8319,6 +8378,11 @@ case class RefreshMaterializedViewCommand(
         val currentMeta = MvCatalog.lookupForRelation(spark, name)
         if (currentMeta.exists(meta => !viewLockKeys.contains(metaName(meta.name))))
           throw new IllegalStateException(s"Materialized view ${sqlIdent(name)} changed while acquiring locks")
+        declaration.foreach { cmd =>
+          val live =
+            currentMeta.getOrElse(throw new IllegalStateException(s"CREATE OR REFRESH lost registration $name"))
+          MaterializedViewReplacement.requireEquivalent(spark, cmd, live)
+        }
         currentMeta.foreach(MaterializedViewLifecycle.requireAttached(spark, name, _))
         if (expectedQueryHash.isEmpty && sourceVersionAdvance.isEmpty && policyChange.isEmpty) {
           // The direct map includes both the lock keys and the physical identities they protect.

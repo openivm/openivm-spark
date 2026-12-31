@@ -57,7 +57,14 @@ For an exact restatement, a matching live source fingerprint also rules out a
 source-type rebuild. An outer SELECT with explicit non-CDF aliases does not
 need a separate query analysis to identify its output names. A caller's query
 hash alone never establishes that a declaration matches.
-REFRESH remains responsible for input changes.
+
+With synchronous state publication, a hash-bearing declaration over ordinary
+CDF tables can skip history reconciliation when each live Delta identity still
+matches and each input is exactly at the version the view has consumed. The
+guard uses the same live ownership, table ID and query-hash checks as
+`SHOW OPENIVM REFRESH ELIGIBILITY`. Managed inputs, pending input changes and
+missing evidence retain normal declaration validation. REFRESH remains
+responsible for input changes.
 
 ## Per-view refresh policy
 
@@ -2270,6 +2277,16 @@ before writing it, and name the column to alias. A view can't output
 adds to a read of a change data feed: EXPLAIN and CREATE refuse it with
 `MATERIALIZED_VIEW_RESERVED_COLUMN_NAME`.
 
+### CREATE OR REFRESH
+
+`CREATE OR REFRESH MATERIALIZED VIEW name [clauses] [FULL] AS query` creates
+an absent view or refreshes a proven, equivalent OpenIVM registration. Put
+`FULL` immediately before `AS` for a one-shot `REFRESH MATERIALIZED VIEW name
+FULL`; it does not change the stored refresh policy. Even with no pending
+input, the full request rebuilds in place. Plain tables, substituted views,
+unproven physical inputs and changed definitions are refused, not replaced.
+This is not a migration or takeover command. `IF NOT EXISTS` is not allowed.
+
 ### CREATE OR REPLACE
 
 `CREATE OR REPLACE MATERIALIZED VIEW` declares the complete desired state of a
@@ -2919,9 +2936,12 @@ input identities and versions, query, clock and subscription state. Reused or
 recovered loads do not establish it.
 
 For a direct DOUBLE-valued `SUM` or `AVG`, the proof bounds summation roundoff
-by the group's non-null count and sum of absolute inputs. It follows aliases
-and values passed through windows or left-side lookups when the group keys
-remain visible. It does not relax comparisons of ranks, computed expressions,
+by the group's non-null count and sum of absolute inputs. The rounding evidence
+and expected public row come from the same evaluation: pruning a sibling
+`COUNT(DISTINCT ...)` could otherwise change the order of addition. When a
+projection or lookup hides the full group key, a visible key can supply
+evidence only if it identifies one replay row. Ambiguous keys compare exactly.
+The proof does not relax comparisons of ranks, computed expressions,
 row multiplicity, or other columns. Changes inside the bound cannot be
 distinguished from rounding by the sum alone.
 

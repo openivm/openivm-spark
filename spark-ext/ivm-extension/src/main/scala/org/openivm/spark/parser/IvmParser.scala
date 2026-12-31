@@ -170,15 +170,15 @@ private object IvmParser {
    */
   val IvmKeyword: Pattern = Pattern.compile(
     "\\A(?:" +
-      "explain\\s+create\\s+(?:or\\s+replace\\s+)?materialized\\s+view|" +
-      "show\\s+refresh\\s+sql\\s+for\\s+create\\s+(?:or\\s+replace\\s+)?materialized\\s+view|" +
-      "create\\s+or\\s+replace\\s+materialized\\s+view|" +
+      "explain\\s+create\\s+(?:or\\s+(?:replace|refresh)\\s+)?materialized\\s+view|" +
+      "show\\s+refresh\\s+sql\\s+for\\s+create\\s+(?:or\\s+(?:replace|refresh)\\s+)?materialized\\s+view|" +
+      "create\\s+or\\s+(?:replace|refresh)\\s+materialized\\s+view|" +
       "(?:create|refresh|alter|drop|verify)\\s+materialized\\s+view|" +
       "show\\s+openivm\\s+refresh\\s+profile|" +
       "show\\s+openivm\\s+refresh\\s+eligibility|" +
       "show\\s+openivm\\s+query\\s+log|" +
       "show\\s+openivm\\s+insights|" +
-      "openivm\\s+insights\\s+(?:begin|end|annotate|release)" +
+      "openivm\\s+insights\\s+(?:begin|end|annotate|release|for)" +
       ")\\b",
     Pattern.CASE_INSENSITIVE
   )

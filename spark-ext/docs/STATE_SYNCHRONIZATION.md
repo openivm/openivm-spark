@@ -311,6 +311,24 @@ Clock changes can affect compaction locality. Recovery uses the complete
 segment IDs, source versions, parent links and digests independently of
 clock order.
 
+**Driver native memory (opt-in).** By default, stores retain RocksDB's
+legacy per-store options. On a memory-constrained driver, set the startup
+JVM option `-Dopenivm.rocksdb.memory.maxBytes=128m` (minimum `16m`). This
+shares a 128 MiB cache, including index and filter blocks, across writable
+and read-only stores in the JVM. A shared write-buffer manager charges
+memtables to that cache and triggers flushing at one quarter of its budget
+(32 MiB with the recommended setting). This is not a session-level Spark SQL
+setting; size the budget against available native headroom, not driver heap.
+
+In a local 854-store fixture, the 128 MiB option cut after-read memtable
+usage from about 3.6 GB to 36 MB and increased median elapsed time by
+22–23% across Spark 3.5 and 4.1. Larger tested budgets did not improve the
+median. These are fixture results, not production refresh timings or a
+process RSS limit: pinned blocks, in-flight writes, RocksDB handles and JVM
+memory still need headroom. With the budget enabled, retained payload point
+reads do not fill the shared cache and new retained-block SSTs use a
+whole-key Bloom filter. Existing key encoding and files do not need a rebuild.
+
 Publication takes a RocksDB checkpoint and never requests compaction.
 RocksDB schedules automatic compaction per column family. Separately, the
 OpenIVM maintenance loop checks registered databases every 60 seconds by
@@ -579,6 +597,17 @@ request whose change a running publication already captured waits only for that
 publication, and any other request for the next one. Disable this with
 `spark.openivm.stateSync.checkpoint.enabled=false`, which publishes a fresh
 generation for every synchronous request batch.
+
+Owned REFRESH admission holds the root barrier for the remainder of a command
+only after a recovery-state mutation. Read-only scopes and writes confined to
+the diagnostic `refresh_profile` and `refresh_sql_log` stores hold it during
+their operation, not during the command's later computation. A publication can
+therefore cover completed work while another command is still doing read-only
+work. Once a command has changed recovery state, subsequent reads or diagnostic
+writes do not release its barrier: capture still waits for its complete epoch.
+Replacement windows and covering-generation checks are unchanged. This does
+not remove waits behind a slow command that has already changed recovery state,
+or change V2/V3 archive selection and reader compatibility.
 
 The driver counts state changes as they happen: a write to a RocksDB store, the
 creation or deletion of a store, and any other change made under the state
