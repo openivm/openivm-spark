@@ -21,7 +21,7 @@ class RetainedInputInterceptWriteGuardSpec
       .getTableMetadata(spark.sessionState.sqlParser.parseTableIdentifier("riiwg_source"))
       .location
     val log = DeltaLog.forTable(spark, new Path(location))
-    spark.conf.set(RetainedInputWriteGuard.EnabledKey, "true")
+    spark.conf.set(RetainedInputWriteGuard.EnabledSetting, "true")
     try {
       val before  = log.update().version
       val failure = intercept[Exception](sql("DELETE FROM riiwg_source").collect())
@@ -36,6 +36,6 @@ class RetainedInputInterceptWriteGuardSpec
       refreshMv("riiwg_exact_mv")
       assertMvCorrect("riiwg_skip_mv", "SELECT * FROM VALUES (1, 10), (2, 20), (3, 30) AS expected(k, v)")
       assertMvCorrect("riiwg_exact_mv", "SELECT * FROM riiwg_source")
-    } finally spark.conf.unset(RetainedInputWriteGuard.EnabledKey)
+    } finally spark.conf.unset(RetainedInputWriteGuard.EnabledSetting)
   }
 }
