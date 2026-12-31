@@ -114,7 +114,7 @@ case class ExplainCreateMaterializedViewCommand(
             report.put("parent_view", viewName)
             report.put("hidden_core_sql_sha256", org.openivm.spark.common.RewriteLineage.sha256Utf8(split.coreSql))
             report.putArray("parts").add("parent_view").add("hidden_core")
-            s"\"hidden_pair_candidate\":${ExplainCreateMaterializedViewCommand.mapper.writeValueAsString(report)},"
+            s""""hidden_pair_candidate":${ExplainCreateMaterializedViewCommand.mapper.writeValueAsString(report)},"""
           }
         else ""
 
