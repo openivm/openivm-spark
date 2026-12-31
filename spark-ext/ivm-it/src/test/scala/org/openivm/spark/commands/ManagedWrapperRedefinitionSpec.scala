@@ -25,6 +25,13 @@ class ManagedWrapperRedefinitionSpec extends SourceHistoryLossScenarios("managed
     sql(s"INSERT INTO $db.src VALUES (1)")
     refresh(view)
     assertMvCorrect(view, next)
+    val projected = s"SELECT id FROM $db.src WHERE id = 2"
+    create(view, "AUTO", projected, orReplace = true)
+    meta(view).usesBackingDataTable shouldBe true
+    assertMvCorrect(view, projected)
+    sql(s"INSERT INTO $db.src VALUES (2)")
+    refresh(view)._1 shouldBe "incremental_executed"
+    assertMvCorrect(view, projected)
   }
 
   it("keeps the existing public kind when FULL and AUTO would choose different kinds at creation") {
@@ -46,7 +53,8 @@ class ManagedWrapperRedefinitionSpec extends SourceHistoryLossScenarios("managed
       refresh(view)
       assertMvCorrect(view, next)
     }
-    val direct  = s"$db.result_false"
+    val direct = s"$db.result_false"
+    refresh(direct)
     val version = backingVersion(direct)
     val error = intercept[Exception](
       create(direct, "AUTO", s"SELECT id, COUNT(*) AS n FROM $db.src GROUP BY id HAVING COUNT(*) > 1", orReplace = true)
