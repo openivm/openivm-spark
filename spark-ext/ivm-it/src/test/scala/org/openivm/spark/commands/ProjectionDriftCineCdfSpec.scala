@@ -285,6 +285,8 @@ class ProjectionDriftCineCdfSpec extends IvmParitySpecBase("projection-drift-cin
     val kept    = backingVersion("pdc_c_strict")
     cine("pdc_c_strict", changed, digest = "fedcba9876543210fedcba9876543210")
     backingVersion("pdc_c_strict") shouldBe kept
+    sql(s"CREATE MATERIALIZED VIEW IF NOT EXISTS pdc_c_strict REFRESH POLICY $strict AS $changed")
+    backingVersion("pdc_c_strict") shouldBe kept
     intercept[AnalysisException](refresh("pdc_c_strict")).getMessage should include(RecordedProjection.ErrorClass)
     backingVersion("pdc_c_strict") shouldBe kept
 
