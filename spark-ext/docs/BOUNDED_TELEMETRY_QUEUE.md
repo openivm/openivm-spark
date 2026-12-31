@@ -22,6 +22,7 @@ is read once from that configuration and Hadoop `Configuration`.
 | `spark.openivm.telemetry.queue.localUri` | Unset | Explicit local destination: a local path or `file:` URI. |
 | `spark.openivm.telemetry.queue.oneLakeUri` | Unset | Explicit OneLake destination: an `abfss:` URI. |
 | `spark.openivm.telemetry.queue.capacity` | `1024` | Maximum queued records; must be positive. |
+| `spark.openivm.telemetry.queue.batchRecords` | `1` | Maximum records dequeued for one JSONL object (1–128). Use `64` to batch an existing backlog on high-latency sinks. |
 | `spark.openivm.telemetry.queue.maxChars` | `262144` | Maximum UTF-16 characters per record; must be positive. |
 
 When enabled, specify either the legacy URI alone, or one or both explicit
@@ -65,6 +66,15 @@ published counts records published to all destinations, and global export
 failures counts records for which any destination failed. Per-destination
 accepted, published, dropped, export failures and manifest failures are exposed
 in health and fixed-name plugin gauges. Worker failures are counted separately.
+
+Batching is opt-in: the default still writes one record per object. With
+`batchRecords` above one, read every JSON line, not one JSON object per file.
+The worker takes only records already queued, and starts a new object rather
+than adding another record past the one-million-character batching budget.
+A single accepted record is never split. The worker writes each object once
+per sink; counts and drain barriers still refer to **records**, not files.
+A failed batch counts each affected record against that destination. Batching
+does not enlarge the admission queue or make a producer wait for sink I/O.
 
 After draining, each destination attempts a `*-manifest.json` with UTC times,
 aggregate and per-destination counters. Each manifest is a snapshot: its

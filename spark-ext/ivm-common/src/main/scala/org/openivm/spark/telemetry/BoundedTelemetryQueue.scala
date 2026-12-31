@@ -20,11 +20,12 @@ final class BoundedTelemetryQueue private[telemetry] (
     maxChars: Int,
     writer: BoundedTelemetryQueue.Writer,
     private[telemetry] val destination: Option[BoundedTelemetryQueue.Destination] = None,
-    extraDestinations: Seq[(BoundedTelemetryQueue.Writer, BoundedTelemetryQueue.Destination)] = Seq.empty
+    extraDestinations: Seq[(BoundedTelemetryQueue.Writer, BoundedTelemetryQueue.Destination)] = Seq.empty,
+    batchRecords: Int = 1
 ) extends SpanSink {
   import BoundedTelemetryQueue._
 
-  require(capacity > 0 && maxChars > 0)
+  require(capacity > 0 && maxChars > 0 && batchRecords > 0 && batchRecords <= MaxBatchRecords)
   private val queue            = new ConcurrentLinkedQueue[String]()
   private val permits          = new Semaphore(capacity)
   private val gate             = new ReentrantLock()
@@ -135,27 +136,46 @@ final class BoundedTelemetryQueue private[telemetry] (
         val line = queue.poll()
         if (line == null) Thread.sleep(25L)
         else {
-          permits.release()
-          val rendered =
+          val payload = new java.lang.StringBuilder()
+          var valid   = 0
+          var taken   = 0
+          var next    = line
+          while (next != null) {
+            permits.release()
+            taken += 1
             try {
-              val raw  = if (line.startsWith(LogPrefix)) line.substring(LogPrefix.length) else line
+              val raw  = if (next.startsWith(LogPrefix)) next.substring(LogPrefix.length) else next
               val node = json.readTree(raw)
               if (node == null || !node.isObject) throw new IllegalArgumentException("expected a JSON object")
-              Some(json.writeValueAsString(node) + "\n")
-            } catch { case NonFatal(_) => None }
-          var allPublished = rendered.nonEmpty
-          sinks.foreach { sink =>
-            try {
-              sink.writer.record(rendered.getOrElse(throw new IllegalArgumentException("invalid JSON object")))
-              sink.published.incrementAndGet()
+              payload.append(json.writeValueAsString(node)).append('\n')
+              valid += 1
             } catch {
-              case NonFatal(_) =>
-                sink.failures.incrementAndGet()
-                allPublished = false
+              case NonFatal(_) => ()
+            }
+            // Only the worker dequeues. Do not wait to fill a batch or add another large record.
+            val head = if (taken < batchRecords) queue.peek() else null
+            next =
+              if (head != null && payload.length.toLong + head.length + 1L <= MaxBatchChars) queue.poll()
+              else null
+          }
+          val invalid      = taken - valid
+          val body         = payload.toString
+          var allPublished = true
+          sinks.foreach { sink =>
+            sink.failures.addAndGet(invalid.toLong)
+            if (valid > 0) {
+              try {
+                sink.writer.record(body)
+                sink.published.addAndGet(valid.toLong)
+              } catch {
+                case NonFatal(_) =>
+                  sink.failures.addAndGet(valid.toLong)
+                  allPublished = false
+              }
             }
           }
-          if (allPublished) published.incrementAndGet()
-          else failures.incrementAndGet()
+          if (allPublished) published.addAndGet(valid.toLong)
+          failures.addAndGet(if (allPublished) invalid.toLong else taken.toLong)
         }
       }
     } catch {
@@ -210,13 +230,16 @@ final class BoundedTelemetryQueue private[telemetry] (
 }
 
 object BoundedTelemetryQueue {
-  val EnabledKey        = "spark.openivm.telemetry.queue.enabled"
-  val UriKey            = "spark.openivm.telemetry.queue.uri"
-  val LocalUriKey       = "spark.openivm.telemetry.queue.localUri"
-  val OneLakeUriKey     = "spark.openivm.telemetry.queue.oneLakeUri"
-  val CapacityKey       = "spark.openivm.telemetry.queue.capacity"
-  val MaxCharsKey       = "spark.openivm.telemetry.queue.maxChars"
-  private val LogPrefix = "OPENIVM_EXECUTION_SPAN "
+  val EnabledKey              = "spark.openivm.telemetry.queue.enabled"
+  val UriKey                  = "spark.openivm.telemetry.queue.uri"
+  val LocalUriKey             = "spark.openivm.telemetry.queue.localUri"
+  val OneLakeUriKey           = "spark.openivm.telemetry.queue.oneLakeUri"
+  val BatchRecordsKey         = "spark.openivm.telemetry.queue.batchRecords"
+  private val MaxBatchRecords = 128
+  private val MaxBatchChars   = 1024 * 1024
+  val CapacityKey             = "spark.openivm.telemetry.queue.capacity"
+  val MaxCharsKey             = "spark.openivm.telemetry.queue.maxChars"
+  private val LogPrefix       = "OPENIVM_EXECUTION_SPAN "
 
   final case class Health(
       accepted: Long,
@@ -316,7 +339,8 @@ object BoundedTelemetryQueue {
           maxChars,
           configured.head._1,
           Some(configured.head._2),
-          configured.tail
+          configured.tail,
+          conf.getInt(BatchRecordsKey, 1)
         )
       )
     }

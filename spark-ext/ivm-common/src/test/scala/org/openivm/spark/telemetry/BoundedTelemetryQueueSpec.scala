@@ -133,6 +133,36 @@ class BoundedTelemetryQueueSpec extends AnyFunSpec with Matchers {
       }
     }
 
+    it("batches the available backlog in order and accounts for malformed records separately") {
+      val entered = new CountDownLatch(1)
+      val release = new CountDownLatch(1)
+      val objects = new java.util.concurrent.CopyOnWriteArrayList[String]()
+      val writer = new BoundedTelemetryQueue.Writer {
+        override def record(lines: String): Unit = {
+          objects.add(lines)
+          entered.countDown()
+          release.await()
+        }
+        override def manifest(value: String): Unit = ()
+      }
+      val q = new BoundedTelemetryQueue(8, 100, writer, batchRecords = 3)
+      try {
+        q.offer("""{"id":0}""") shouldBe true
+        entered.await(10, TimeUnit.SECONDS) shouldBe true
+        Seq("""{"id":1}""", "invalid", """{"id":2}""", """{"id":3}""").foreach(line => q.offer(line) shouldBe true)
+        q.awaitDrain(1) shouldBe false
+      } finally release.countDown()
+      q.shutdown(10000) shouldBe true
+      objects.size() shouldBe 3
+      (0 until objects.size()).map(i =>
+        objects.get(i).trim.split("\\n").map(s => json.readTree(s).get("id").asInt()).toSeq
+      ) shouldBe
+        Seq(Seq(0), Seq(1, 2), Seq(3))
+      q.health.published shouldBe 4L
+      q.health.exportFailures shouldBe 1L
+      q.health.destinations("local").exportFailures shouldBe 1L
+    }
+
     it("counts malformed JSON and a failed manifest without exposing exception content") {
       val writer = new BoundedTelemetryQueue.Writer {
         override def record(line: String): Unit    = fail("invalid JSON was published")
