@@ -5,14 +5,14 @@ import org.openivm.spark.parity.base.IvmParitySpecBase
 
 /** Stored rows keep the session settings they were computed under, such as the time zone
   * of `CAST(ts AS DATE)`. STRICT refuses to merge them with rows computed under other
-  * settings, and a non-STRICT refresh rebuilds a view that reads the time zone instead.
+  * settings, and a non-STRICT refresh rebuilds the view instead.
   * Every name uses the `sss_` prefix.
   */
 abstract class StrictSessionSettingsScenarios extends IvmParitySpecBase("strict-session-settings") {
   self: org.openivm.spark.parity.base.IvmParityMode =>
 
   override protected def extraSparkConf: Map[String, String] =
-    Map(FeatureGate.StateSyncAsyncEnabledKey -> "false")
+    Map(FeatureGate.StateSyncAsyncEnabledKey -> "false", FeatureGate.RuntimeEmptyDeltaSkipEnabledKey -> "true")
 
   private val strict = "REFRESH POLICY INCREMENTAL STRICT"
 
@@ -86,6 +86,86 @@ abstract class StrictSessionSettingsScenarios extends IvmParitySpecBase("strict-
         refreshMv(view)
         withClue(view) { assertMvCorrect(view, body) }
       }
+    }
+  }
+
+  it("guards quiet and pending null sizes, then resumes incremental refresh after a new baseline") {
+    val size = "spark.sql.legacy.sizeOfNull"
+    val ansi = "spark.sql.ansi.enabled"
+    val hash = "0123456789abcdef0123456789abcdef"
+    val body = "SELECT id, size(split(tokens, ',')) AS n FROM sss_tokens"
+    val quiet = "sss_quiet"
+    val pending = "sss_pending"
+    val locked = "sss_strict"
+    val views = Seq(quiet, pending, locked)
+    def create(view: String): Unit = {
+      val policy = if (view == locked) strict else "REFRESH POLICY AUTO"
+      sql(s"""CREATE MATERIALIZED VIEW IF NOT EXISTS $view
+             |TBLPROPERTIES ('dbt.fabricspark.materialized_view.query_hash'='$hash') $policy AS $body""".stripMargin)
+    }
+    def refresh(view: String) = sql(s"REFRESH MATERIALIZED VIEW $view EXPECT QUERY HASH '$hash' IF EXISTS").head()
+    def cut = {
+      val meta = MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(locked)).get
+      (mvDataVersion(locked), meta, CdfWatermarkCatalog.getAll(spark, locked, meta.sourceTables),
+        StagingCatalog.collectFor(spark, locked, meta.sourceTables, meta.sourceWatermarks))
+    }
+    def refuse(): Unit = {
+      val before = cut
+      intercept[WindowPartitionKeys.Unproven](refresh(locked)).getMessage should include(size)
+      cut shouldBe before
+    }
+    def rebuild(view: String): Unit = {
+      val receipt = refresh(view)
+      receipt.getAs[String]("reason") shouldBe "sql_settings_changed"
+      receipt.getAs[String]("outcome") shouldBe "full_refresh_executed"
+      assertMvCorrect(view, body)
+      val version = mvDataVersion(view)
+      refresh(view).getAs[String]("outcome") shouldBe "no_pending_deltas"
+      mvDataVersion(view) shouldBe version
+    }
+    MvCommandHelper.withSessionConf(spark, Map(ansi -> "false", size -> "true")) {
+      sql("CREATE TABLE sss_tokens (id INT, tokens STRING) USING DELTA")
+      sql("INSERT INTO sss_tokens VALUES (1,NULL),(2,'a,b')")
+      views.foreach(create)
+      MvCommandHelper.withSessionConf(spark, Map(size -> "false")) {
+        views.foreach(create)
+        refuse()
+        rebuild(quiet)
+        sql("INSERT INTO sss_tokens VALUES (3,NULL)")
+        refuse()
+        rebuild(pending)
+        sql(s"REFRESH MATERIALIZED VIEW $locked FULL")
+        assertMvCorrect(locked, body)
+        sql("INSERT INTO sss_tokens VALUES (4,NULL)")
+        views.foreach { view =>
+          refresh(view).getAs[String]("outcome") shouldBe "incremental_executed"
+          assertMvCorrect(view, body)
+        }
+      }
+      MvCommandHelper.withSessionConf(spark, Map(ansi -> "true")) {
+        rebuild(quiet)
+      }
+      rebuild(quiet)
+    }
+  }
+
+  itCdf("does not acknowledge metadata-only or cancelling input changes across SQL settings") {
+    val size = "spark.sql.legacy.sizeOfNull"
+    val body = "SELECT id, size(split(s, ',')) AS n FROM sss_cancel"
+    val view = "sss_cancel_mv"
+    MvCommandHelper.withSessionConf(spark, Map("spark.sql.ansi.enabled" -> "false", size -> "true")) {
+      sql("CREATE TABLE sss_cancel (id INT, s STRING) USING DELTA")
+      sql("INSERT INTO sss_cancel VALUES (1,NULL)")
+      sql(s"CREATE MATERIALIZED VIEW $view REFRESH POLICY INCREMENTAL AS $body")
+      sql("ALTER TABLE sss_cancel SET TBLPROPERTIES ('sss.marker'='metadata')")
+      MvCommandHelper.withSessionConf(spark, Map(size -> "false")) {
+        refreshMv(view)
+        assertMvCorrect(view, body)
+        sql("INSERT INTO sss_cancel VALUES (2,'x')")
+        sql("DELETE FROM sss_cancel WHERE id=2")
+      }
+      refreshMv(view)
+      assertMvCorrect(view, body)
     }
   }
 
