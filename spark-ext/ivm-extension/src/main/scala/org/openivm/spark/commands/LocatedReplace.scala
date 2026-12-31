@@ -5,7 +5,7 @@ import org.apache.spark.sql.{DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.expressions.Literal.TrueLiteral
 import org.apache.spark.sql.catalyst.util.CharVarcharUtils
 import org.apache.spark.sql.delta.{DeltaLog, DeltaOperations, Snapshot}
-import org.apache.spark.sql.delta.actions.AddFile
+import org.apache.spark.sql.delta.actions.{AddFile, RemoveFile}
 import org.apache.spark.sql.delta.commands.{
   DeletionVectorBitmapGenerator,
   DeletionVectorUtils,
@@ -35,6 +35,12 @@ private[commands] object LocatedReplace {
   private val MaxFiles = 10000L
 
   private final case class TargetMarker(appId: String, version: Long)
+  final case class IndexedCommitReceipt(
+      tableId: String,
+      committedVersion: Long,
+      removedPhysicalPaths: Set[String],
+      addedFiles: Seq[AddFile]
+  )
 
   // Only refresh-owned markers for the next target version are safe on the direct writer. It must register the same
   // SetTransaction action as Delta's normal writer so the outer refresh fence can prove this commit.
@@ -217,7 +223,7 @@ private[commands] object LocatedReplace {
       rows: DataFrame,
       writers: Int,
       physicalRows: Map[String, Long]
-  ): Option[(Int, Seq[AddFile])] = {
+  ): Option[IndexedCommitReceipt] = {
     val spark  = rows.sparkSession
     val marker = targetMarker(spark, head).getOrElse(return None)
     val touched = log.withNewTransaction(None) { txn =>
@@ -229,7 +235,7 @@ private[commands] object LocatedReplace {
         DeltaLog.assertRemovable(txn.snapshot)
         txn.readWholeTable()
         txn.trackFilesRead(files)
-        retireWithCounts(spark, log, txn, files, removed, physicalRows).map { case (retired, deleted, count) =>
+        retireWithCounts(spark, log, txn, files, removed, physicalRows).flatMap { case (retired, deleted, count) =>
           val kind = CDCReader.CDC_TYPE_COLUMN_NAME
           val output =
             if (count == 0) rows
@@ -238,32 +244,38 @@ private[commands] object LocatedReplace {
                 rows.withColumn(kind, explode(array(lit(null).cast("string"), lit(CDCReader.CDC_TYPE_INSERT))))
               this.rows(removed).withColumn(kind, lit(CDCReader.CDC_TYPE_DELETE_STRING)).unionByName(inserted)
             }
-          val written  = txn.writeFiles(output.coalesce(writers))
-          val added    = written.collect { case f: AddFile => f }
-          val inserted = added.map(_.numLogicalRecords.getOrElse(0L)).sum
-          val metrics = Map(
-            "operationNumSourceRows" -> inserted,
-            "numSourceRows"          -> inserted,
-            "numTargetRowsInserted"  -> inserted,
-            "numTargetRowsUpdated"   -> 0L,
-            "numTargetRowsDeleted"   -> deleted
-          ).map { case (name, value) =>
-            val metric = SQLMetrics.createMetric(spark.sparkContext, name)
-            metric.set(value)
-            name -> metric
+          val written = txn.writeFiles(output.coalesce(writers))
+          val added   = written.collect { case f: AddFile => f }
+          val actions = retired ++ written
+          if (actions.isEmpty) None
+          else {
+            val inserted = added.map(_.numLogicalRecords.getOrElse(0L)).sum
+            val metrics = Map(
+              "operationNumSourceRows" -> inserted,
+              "numSourceRows"          -> inserted,
+              "numTargetRowsInserted"  -> inserted,
+              "numTargetRowsUpdated"   -> 0L,
+              "numTargetRowsDeleted"   -> deleted
+            ).map { case (name, value) =>
+              val metric = SQLMetrics.createMetric(spark.sparkContext, name)
+              metric.set(value)
+              name -> metric
+            }
+            txn.registerSQLMetrics(spark, metrics)
+            val operation = DeltaOperations.Merge(
+              None,
+              None,
+              None,
+              None,
+              Seq(DeltaOperations.MergePredicate(None, "delete")),
+              Seq(DeltaOperations.MergePredicate(None, "insert")),
+              Nil
+            )
+            val committedVersion      = txn.commit(actions, operation)
+            val transactionAddedPaths = actions.collect { case file: AddFile => file.path }.toSet
+            val removedPaths = actions.collect { case file: RemoveFile => file.path }.toSet -- transactionAddedPaths
+            Some(IndexedCommitReceipt(head.metadata.id, committedVersion, removedPaths, added))
           }
-          txn.registerSQLMetrics(spark, metrics)
-          val operation = DeltaOperations.Merge(
-            None,
-            None,
-            None,
-            None,
-            Seq(DeltaOperations.MergePredicate(None, "delete")),
-            Seq(DeltaOperations.MergePredicate(None, "insert")),
-            Nil
-          )
-          txn.commitIfNeeded(retired ++ written, operation)
-          count -> added
         }
       }
     }

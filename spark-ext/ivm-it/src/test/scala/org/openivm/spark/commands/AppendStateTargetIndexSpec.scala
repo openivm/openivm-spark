@@ -5,6 +5,7 @@ import org.apache.hadoop.fs.Path
 import org.apache.spark.OpenIvmCostCountBus
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.scheduler.{SparkListener, SparkListenerTaskEnd}
+import org.apache.spark.sql.Row
 import org.apache.spark.sql.delta.DeltaLog
 import org.openivm.spark.common.{AppendStateTargetIndexStore, FeatureGate}
 import org.openivm.spark.common.rocksdb.OpenIvmRocksDBRegistry
@@ -142,6 +143,59 @@ class AppendStateTargetIndexSpec extends IvmParitySpecBase("append-state-target-
       assertMvCorrect(mainView, expected)
       assertMvCorrect(fastView, expected)
     }
+  }
+
+  it("refuses to publish an index manifest past the located write commit") {
+    val source = "apti_version_fence_src"
+    val view   = "apti_version_fence_mv"
+    val definition =
+      s"SELECT k,COUNT(*) AS n,MAX(v) AS v FROM $source $options GROUP BY k"
+    sql(
+      s"CREATE TABLE $source USING DELTA AS SELECT CAST(id AS BIGINT) AS k, CAST(id AS BIGINT) AS v " +
+        "FROM range(4)"
+    ).collect()
+    create(view, definition)
+    val location = mvDataLocation(view)
+    val schema   = spark.sql(definition.replace(options, "")).schema
+    val log      = DeltaLog.forTable(spark, new Path(location))
+    val head     = log.update()
+    val viewKey  = MvCommandHelper.metaName(TableIdentifier(view, None))
+    AppendStateTargetIndex.seedForMaintenance(spark, viewKey, location, head, schema, Seq("k")) shouldBe true
+
+    def row(k: Long, v: Long) =
+      spark.createDataFrame(spark.sparkContext.parallelize(Seq(Row(k, 1L, v)), 1), schema)
+    val changed = AppendStateTargetIndex.changedKeys(row(99L, 999L), Seq("k")).get
+    val token   = AppendStateTargetIndex.lookupTokenAt(spark, viewKey, location, head, schema, Seq("k"), changed).get
+    val originalPaths = head.allFiles.collect().map(_.path).toSet
+
+    row(99L, 999L).write.format("delta").mode("append").save(location)
+    val indexedCommit = log.update()
+    val indexedFiles  = indexedCommit.allFiles.collect().filterNot(file => originalPaths.contains(file.path)).toSeq
+    indexedFiles should not be empty
+    val receipt = LocatedReplace.IndexedCommitReceipt(
+      head.metadata.id,
+      indexedCommit.version,
+      Set.empty,
+      indexedFiles
+    )
+    row(1000L, 1000L).write.format("delta").mode("append").save(location)
+    val latest = log.update()
+    latest.version shouldBe head.version + 2L
+
+    AppendStateTargetIndex.update(
+      spark,
+      viewKey,
+      location,
+      head,
+      latest,
+      schema,
+      Seq("k"),
+      changed,
+      token,
+      receipt
+    ) shouldBe false
+    AppendStateTargetIndex.isReadyAt(spark, viewKey, head, schema, Seq("k")) shouldBe true
+    AppendStateTargetIndex.isReadyAt(spark, viewKey, latest, schema, Seq("k")) shouldBe false
   }
 
   it("falls back to the unchanged merge for dense touches without extra target work") {
