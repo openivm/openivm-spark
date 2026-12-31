@@ -114,7 +114,7 @@ object DeltaSourceChanges {
         (
           s"Delta input $input ($path)",
           s"materialized view $view stopped before writing or moving a cursor",
-          s"ALTER MATERIALIZED VIEW $view RESUME INPUTS FROM CURRENT SNAPSHOT, if its stored query still analyzes"
+          s"DROP MATERIALIZED VIEW $view and CREATE it again"
         )
       case None =>
         (
@@ -131,9 +131,13 @@ object DeltaSourceChanges {
       subscription: Option[(String, String)]
   ): String = {
     val (subject, stop, remedy) = stopping(path, subscription)
+    val recovery = subscription.fold(s"$remedy to adopt the new table contract.") { case (view, _) =>
+      s"If its stored query still analyzes, try ALTER MATERIALIZED VIEW $view RESUME INPUTS FROM CURRENT SNAPSHOT " +
+        s"to adopt the new table contract. If RESUME refuses, verify retained rows are backed up before you $remedy."
+    }
     s"Delta metadata changed at version $version of $subject: ${changes.mkString("; ")}. This can change the rows " +
       s"read, so $stop. Retention, checkpoint, statistics, auto-optimize, file-size, V-Order and deletion vector " +
-      s"properties, and CHECK constraints, do not stop a subscription. $remedy to adopt the new table contract."
+      s"properties, and CHECK constraints, do not stop a subscription. $recovery"
   }
 
   private def replacementMessage(
@@ -143,11 +147,8 @@ object DeltaSourceChanges {
       changes: Seq[String],
       subscription: Option[(String, String)]
   ): String = {
-    val (subject, stop, fallback) = stopping(path, subscription)
-    val remedy = subscription.fold(fallback) { case (view, _) =>
-      s"DROP MATERIALIZED VIEW $view and CREATE it again"
-    }
-    val by = if (operation.isEmpty) "" else s" by $operation"
+    val (subject, stop, remedy) = stopping(path, subscription)
+    val by                      = if (operation.isEmpty) "" else s" by $operation"
     s"$subject was replaced at version $version$by, and the new table changed columns its reader reads: " +
       s"${changes.mkString("; ")}. A replacement resets an input only while each column its reader reads keeps its " +
       s"name and type, so $stop. $remedy to read the new table."
@@ -390,18 +391,22 @@ object DeltaSourceChanges {
           (comparable || InlineDeletionVectors.overflows(log, removed, change.added, limit, change.restores))
         }
         val replays = replayed.map { change =>
-          InlineDeletionVectors.stamped(spark, log, change.version, readFiles(log, snapshot, change))
+          val version = change.version
+          val at      = if (beforeMapping(version)) log.getSnapshotAt(version) else snapshot
+          val rows    = InlineDeletionVectors.stamped(spark, log, version, readFiles(log, at, change))
+          if (beforeMapping(version))
+            rows.select((projected(rows, at.schema, version, version) ++ FeedColumns.map(col)): _*)
+          else rows
         }
-        val rows = (ranges(fed.map(_.version))
+        val (legacy, mapped) = fed.map(_.version).partition(beforeMapping)
+        val rows = ((ranges(legacy) ++ ranges(mapped))
           .map { case (first, last) =>
-            // Under column mapping Delta reads a range with the schema it ends at, which an unread column added,
-            // renamed or dropped later in the interval no longer matches (#320). Read such a range with that schema.
+            // The current mapped snapshot cannot decode a legacy CDF range using its new physical names.
             val own     = schemaAt(last)
             lazy val at = if (sameColumns(own)) snapshot else log.getSnapshotAt(last)
-            // Ordinary subscriptions, retained appends and intercept stages must match earlier DeltaCDFRelation images.
             val frame =
               try {
-                if (byteExact)
+                if (byteExact || beforeMapping(last))
                   CollectedChangeFeed.changes(spark, at, first, last, at.schema.fieldNames.toSeq ++ FeedColumns)
                 else if (collected)
                   CollectedChangeFeed.read(spark, log.dataPath.toString, first, log.getSnapshotAt(last))
@@ -440,6 +445,13 @@ object DeltaSourceChanges {
       } else changes.map(readFiles(log, snapshot, _)).reduce(_.union(_))
     }
 
+    private lazy val mappingActivation: Option[(Long, Metadata)] =
+      if (baseMetadata.columnMappingMode == NoMapping && snapshot.metadata.columnMappingMode != NoMapping)
+        metadataChanges.find(_._2.columnMappingMode != NoMapping)
+      else None
+
+    private def beforeMapping(version: Long): Boolean = mappingActivation.exists { case (at, _) => version < at }
+
     // The schema the accepted commits up to `version` wrote with.
     private def schemaAt(version: Long): StructType =
       metadataChanges.takeWhile(_._1 <= version).lastOption.fold(baseMetadata)(_._2).schema
@@ -460,16 +472,26 @@ object DeltaSourceChanges {
         def unreadable(detail: String): Nothing =
           throw new ReadContractChange(log.dataPath.toString, last, Seq(s"change data of [$first,$last] $detail"))
         snapshot.schema.fields.toSeq.map { field =>
+          val isRead = readColumns.forall(_.contains(field.name))
           val counterpart =
             if (!mapped) own.fields.find(_.name == field.name)
-            else
-              mappingIdentity(field).flatMap(id => own.fields.find(mappingIdentity(_).contains(id))).orElse {
-                if (mappingIdentity(field).isEmpty)
-                  unreadable(s"cannot map column `${field.name}` by column-mapping identity")
-                None
+            else {
+              val id = mappingIdentity(field).getOrElse(
+                unreadable(s"cannot map column `${field.name}` by column-mapping identity")
+              )
+              if (beforeMapping(last)) {
+                mappingActivation.flatMap { case (_, activated) =>
+                  activated.schema.fields
+                    .find(mappingIdentity(_).contains(id))
+                    .flatMap(f => own.fields.find(_.name == f.name))
+                }
+              } else {
+                own.fields.find(mappingIdentity(_).contains(id))
               }
-          def isRead = readColumns.forall(_.contains(field.name))
+            }
           counterpart match {
+            case None if beforeMapping(last) && isRead =>
+              unreadable(s"cannot bind read column `${field.name}` before column mapping was enabled")
             case None => lit(null).cast(field.dataType).as(field.name)
             case Some(source) if !available(source.name) =>
               unreadable(s"lacks column `${source.name}` of its schema")
