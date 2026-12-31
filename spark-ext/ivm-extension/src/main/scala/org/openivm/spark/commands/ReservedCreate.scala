@@ -116,7 +116,8 @@ private[commands] object ReservedCreate {
       clusters: Seq[String],
       required: Set[String],
       binding: String,
-      witnessBinding: String
+      witnessBinding: String,
+      proof: Option[CreateRecoveryProof]
   ): DataFrame = {
     val log  = DeltaLog.forTable(spark, new Path(path))
     val base = log.update()
@@ -134,6 +135,12 @@ private[commands] object ReservedCreate {
     )
     val session = spark
     val txn = new OptimisticTransaction(log, None, base) {
+      override protected def prepareCommit(actions: Seq[Action], op: DeltaOperations.Operation): Seq[Action] = {
+        val prepared = super.prepareCommit(actions, op)
+        proof.foreach(_.stage(this, prepared, token))
+        prepared
+      }
+
       override def updateMetadata(proposedNewMetadata: Metadata, ignoreDefaultProperties: Boolean): Unit = {
         val schema = StructType(
           proposedNewMetadata.schema.fields.map(f => if (required(f.name)) f.copy(nullable = false) else f)

@@ -23,6 +23,7 @@ import org.apache.spark.sql.delta.actions.{
 import org.apache.spark.sql.types.{DataType, StructType}
 import org.openivm.spark.analyzer.{DeltaWriteTransactions, SourceChangeLedger}
 import org.openivm.spark.common._
+import org.openivm.spark.common.rocksdb.OpenIvmStateSync
 
 import scala.jdk.CollectionConverters._
 import scala.util.control.NonFatal
@@ -56,7 +57,7 @@ private[commands] object DeltaInputRefresh extends Logging {
     *
     * @param reason refresh decision reason
     */
-  final class UnprovenTarget(val reason: String, message: String)
+  sealed class UnprovenTarget(val reason: String, message: String)
       extends IllegalStateException(s"$TargetUnproven: $message")
 
   final case class Result(
@@ -231,9 +232,7 @@ private[commands] object DeltaInputRefresh extends Logging {
           DeltaSourceChanges.writeOnlyUpgrade(state.protocol, head.protocol) &&
           scala.util.Try(RefreshCommitEvidence.restorable(spark, state, head)).getOrElse(false)
         }
-    if (read)
-      s"DROP MATERIALIZED VIEW $view, which also drops the views and streaming tables that read it, and CREATE " +
-        "them again"
+    if (read) RefreshPolicyTransition.wedgedRecovery(spark, view, meta)
     else if (restorable)
       s"RESTORE TABLE delta.`${meta.location}` TO VERSION AS OF ${meta.lastVersion} keeps the view incremental, " +
         s"or DROP MATERIALIZED VIEW $view and CREATE it again"
@@ -583,7 +582,8 @@ private[commands] object DeltaInputRefresh extends Logging {
     * exactly.
     */
   private[commands] def restoresStopped(spark: SparkSession, meta: MvMetadata, head: Snapshot): Boolean =
-    (retainsChain(meta) || skipsChangeCommits(meta) && !writtenIntent(meta, head)) &&
+    !SubscriptionSchemaChange.committed(meta, head) &&
+      (retainsChain(meta) || skipsChangeCommits(meta) && !writtenIntent(meta, head)) &&
       RetainedDeltaRows.pending(spark, metaName(meta.name)).isEmpty
 
   // Whether a commit of `head`'s table after the recorded version of `meta` carries a refresh's intent. A log that
@@ -850,7 +850,7 @@ private[commands] object DeltaInputRefresh extends Logging {
     idle && prior == next
   }
 
-  private def result(
+  private[commands] def result(
       meta: MvMetadata,
       cut: CdfCreateSnapshots.Captured,
       version: Long,
@@ -931,8 +931,8 @@ private[commands] object DeltaInputRefresh extends Logging {
     Some(ReviewedCut(pinned, DeltaInputs.checkResets(spark, meta, query, pinned, positions, winner, profile, resume)))
   }
 
-  /** Refreshes a view with a Delta subscription. `schemaDrift` reports a changed or widened read of its inputs, which
-    * only DROP and CREATE can adopt: CREATE OR REPLACE cannot redefine a subscription.
+  /** Refreshes a view with a Delta subscription. `schemaDrift` reports a changed or widened input read and, for an
+    * eligible subscription, the cut-specific approval needed to adopt it.
     */
   def run(
       spark: SparkSession,
@@ -944,7 +944,7 @@ private[commands] object DeltaInputRefresh extends Logging {
       requireStrictReads: () => Unit,
       recordFingerprint: (TableIdentifier, String, String, Map[String, String]) => Unit,
       staging: AgedCdf,
-      schemaDrift: SourceFingerprint.Verdict => Throwable,
+      schemaDrift: (SourceFingerprint.Verdict, Option[String]) => Throwable,
       reviewed: Option[ReviewedCut],
       resume: Boolean = false,
       fullSample: Boolean = false
@@ -967,11 +967,17 @@ private[commands] object DeltaInputRefresh extends Logging {
       )
     catch {
       case change: DeltaSourceChanges.ReadContractChange if change.subscription.isEmpty =>
-        throw input(spark, meta, change.path).fold(change)(change.named(metaName(meta.name), _))
+        throw input(spark, meta, change.path).fold(change)(
+          change.named(metaName(meta.name), _, MaterializedDropPolicy.warning(spark, meta))
+        )
       case replaced: DeltaSourceChanges.IncompatibleReplacement if replaced.subscription.isEmpty =>
-        throw input(spark, meta, replaced.path).fold(replaced)(replaced.named(metaName(meta.name), _))
+        throw input(spark, meta, replaced.path).fold(replaced)(
+          replaced.named(metaName(meta.name), _, MaterializedDropPolicy.warning(spark, meta))
+        )
       case recreated: DeltaSourceChanges.RecreatedTable if recreated.subscription.isEmpty =>
-        throw input(spark, meta, recreated.path).fold(recreated)(recreated.named(metaName(meta.name), _))
+        throw input(spark, meta, recreated.path).fold(recreated)(
+          recreated.named(metaName(meta.name), _, MaterializedDropPolicy.warning(spark, meta))
+        )
     }
 
   // The input of `meta` that reads the Delta table at `path`.
@@ -1026,9 +1032,9 @@ private[commands] object DeltaInputRefresh extends Logging {
             )
         } match {
           case scala.util.Failure(replaced: DeltaSourceChanges.IncompatibleReplacement) =>
-            Some(replaced.named(metaName(meta.name), name))
+            Some(replaced.named(metaName(meta.name), name, MaterializedDropPolicy.warning(spark, meta)))
           case scala.util.Failure(changed: DeltaSourceChanges.ReadContractChange) if diagnoseRead =>
-            Some(changed.named(metaName(meta.name), name))
+            Some(changed.named(metaName(meta.name), name, MaterializedDropPolicy.warning(spark, meta)))
           case _ => None
         }
       }
@@ -1047,7 +1053,11 @@ private[commands] object DeltaInputRefresh extends Logging {
 
   // A protocol upgrade can precede the widening. Report the metadata commit that changed the read field,
   // not the first protocol change or the version of a later append.
-  def changedFields(spark: SparkSession, meta: MvMetadata): Seq[SchemaChange] = {
+  def changedFields(
+      spark: SparkSession,
+      meta: MvMetadata,
+      expandedRead: Option[Map[String, Set[String]]] = None
+  ): Seq[SchemaChange] = {
     def fields(before: StructType, after: StructType, prefix: String): Vector[FieldChange] = {
       val old = before.fields.map(f => f.name -> f.dataType).toMap
       val now = after.fields.map(f => f.name -> f.dataType).toMap
@@ -1061,7 +1071,7 @@ private[commands] object DeltaInputRefresh extends Logging {
         }
       }
     }
-    val read = SourceReadColumns.recorded(meta).map(_.read).getOrElse(Map.empty)
+    val read = expandedRead.orElse(SourceReadColumns.recorded(meta).map(_.read)).getOrElse(Map.empty)
     json.readTree(meta.properties(Property)).get("sources").elements().asScala.toVector.flatMap { node =>
       val name                   = node.path("name").asText()
       val start                  = node.path("version").asLong(-1L)
@@ -1104,7 +1114,7 @@ private[commands] object DeltaInputRefresh extends Logging {
       requireStrictReads: () => Unit,
       recordFingerprint: (TableIdentifier, String, String, Map[String, String]) => Unit,
       staging: AgedCdf,
-      schemaDrift: SourceFingerprint.Verdict => Throwable,
+      schemaDrift: (SourceFingerprint.Verdict, Option[String]) => Throwable,
       reviewed: Option[ReviewedCut],
       resume: Boolean,
       fullSample: Boolean
@@ -1121,8 +1131,27 @@ private[commands] object DeltaInputRefresh extends Logging {
         if (fingerprint != meta.sourceSchemaFingerprint || properties.nonEmpty)
           recordFingerprint(meta.name, meta.sourceSchemaFingerprint, fingerprint, properties)
       case drift =>
-        val refused = schemaDrift(drift)
-        throw inputChange(spark, meta, refused).getOrElse(refused)
+        def refuse(hint: Option[String]): Nothing = {
+          val refused = schemaDrift(drift, hint)
+          throw inputChange(spark, meta, refused).getOrElse(refused)
+        }
+        drift match {
+          case _: SourceFingerprint.Changed | _: SourceFingerprint.Widened
+              if !resume && reviewed.isEmpty && upstream.isEmpty &&
+                skipsChangeCommits(meta) && SubscriptionSchemaChange.supported(query) =>
+            return SubscriptionSchemaChange.adopt(
+              spark,
+              meta,
+              query,
+              schemas,
+              profile,
+              expectedScope,
+              requireStrictReads,
+              inventory,
+              refuse
+            )
+          case _ => refuse(None)
+        }
     }
     val program = DeltaInputs.program(spark, meta.querySql, query, sources, Some(meta))
     if (program.plan.isInstanceOf[AnyRowsLimit]) requireStrictReads()
@@ -1453,19 +1482,17 @@ private[commands] object DeltaInputRefresh extends Logging {
           if (ownStopped) throw stoppedRefresh(view, meta, base, s"$StateLag ($detail)", refusal)
           val recovery = refusal match {
             case Some(reason) =>
-              s"AUTO cannot rebuild it because $reason; DROP MATERIALIZED VIEW $view and CREATE it again"
+              s"AUTO cannot rebuild it because $reason; ${RefreshPolicyTransition.wedgedRecovery(spark, view, meta)}"
             case None =>
               val compensation = if (skipping) ", compensating for skipped commits" else ""
-              s"ALTER MATERIALIZED VIEW $view SET REFRESH POLICY AUTO lets the next refresh rebuild it once from its " +
-                s"inputs' current snapshots$compensation, and ALTER MATERIALIZED VIEW $view SET REFRESH POLICY " +
-                s"${meta.refreshPolicy.sql} after that refresh restores its policy; DROP MATERIALIZED VIEW $view and " +
-                s"CREATE it again also keeps ${meta.refreshPolicy.sql}"
+              s"${OpenIvmInputRebaselineRequiredException.remedy(view)} rebuilds it once$compensation without changing " +
+                s"its ${meta.refreshPolicy.sql} policy"
           }
           throw new UnprovenTarget(
             StateLag,
             s"${meta.refreshPolicy.sql} refuses a full refresh of $view: $StateLag ($detail). $recovery. " +
               "No source cursor or target rows were advanced."
-          )
+          ) with InputRebaselineRequired
         }
         if (meta.refreshPolicy == RefreshPolicy.Auto && !resume && skipping)
           rebuildRefusal.foreach(reason =>
@@ -1724,7 +1751,7 @@ private[commands] object DeltaInputRefresh extends Logging {
             val interval = cut.intervals.find(_.baseTable == missing.source)
             val recovery =
               if (missing.raced)
-                Left("history disappeared during refresh; retry under AUTO to recover from the current snapshots")
+                Left("history disappeared during refresh")
               else if (meta.refreshPolicy == RefreshPolicy.Auto)
                 DeltaInputs.rebuildAfterUnavailablePrior(
                   spark,
@@ -1818,11 +1845,10 @@ private[commands] object DeltaInputRefresh extends Logging {
         }
         CommandConcurrencyInjection.maybePauseBeforeRefreshFinalize()
         val after = target.update()
-        require(
-          after.metadata.id == tableId && (after.version == base ||
-            provesTargetInterval(target, base, after.version, Some(txn))),
-          "Delta subscription write has no unique transaction proof"
-        )
+        val proven = after.metadata.id == tableId && (after.version == base ||
+          provesTargetInterval(target, base, after.version, Some(txn)))
+        if (!proven) OpenIvmStateSync.checkWriterAfterWriteFailure(spark)
+        require(proven, "Delta subscription write has no unique transaction proof")
         cut.pinned.verify(spark)
         val (outcome, reason) =
           if (cut.recoveryReason.exists(Set(StateLag, Resumed, RefreshCostGuard.Reason))) Full -> cut.recoveryReason

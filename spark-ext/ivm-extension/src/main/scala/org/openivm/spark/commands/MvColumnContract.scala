@@ -552,7 +552,8 @@ private[commands] object MvColumnContract {
       spark: SparkSession,
       meta: MvMetadata,
       properties: Map[String, String],
-      restating: Boolean = false
+      restating: Boolean = false,
+      beforeWrite: () => Unit = () => ()
   ): Unit = {
     val wanted  = properties.get(UniqueKeyProperty)
     val checked = meta.properties.contains(VerifiedUniqueKey)
@@ -572,6 +573,7 @@ private[commands] object MvColumnContract {
       key
     }
     val kept = meta.properties - UniqueKeyProperty - VerifiedUniqueKey
+    beforeWrite()
     MvCatalog.updateProperties(spark, meta.name, kept ++ wanted.map(UniqueKeyProperty -> _) ++ verifiedProperties(key))
     // SHOW TBLPROPERTIES of a view over a backing table lists the key, as it does after CREATE. A view that is its own
     // Delta table would need a commit there, which its readers would have to acknowledge, so only OpenIVM's catalog

@@ -235,6 +235,13 @@ object DeltaInputPlan {
     val free = placed(None, destination = false)
     val digest =
       if (earlierBuildForTesting) placed(Some(binding.localRoot), destination = true)
+      // A reversible V3 root keeps the old reader's identity from admission; changing it on export would
+      // invalidate dependencies. Current readers also persist the portable equivalent in the same cut.
+      else if (
+        kind == "mv" && recorded.isEmpty && binding.destination.isDefined &&
+        FeatureGate.stateSyncIncrementalEnabled(spark) && !FeatureGate.stateSyncIncrementalOneWay(spark)
+      )
+        placed(Some(binding.localRoot), destination = true)
       else
         recorded
           .filter { earlier =>
@@ -314,7 +321,8 @@ object DeltaInputPlan {
       query: LogicalPlan,
       cut: CdfCreateSnapshots.Captured,
       rules: Map[String, DeltaInputs.Rule],
-      registered: Option[Map[String, String]] = None
+      registered: Option[Map[String, String]] = None,
+      unpublishedCreateId: Option[String] = None
   ): Scope = {
     val views = RefreshEvidence
       .viewDefinitions(query)
@@ -341,9 +349,23 @@ object DeltaInputPlan {
     val clockPlan = if (registered.isEmpty) query else DeltaInputs.expanded(query)
     val settings  = ClockedCdf.settings(spark, sql, clockPlan, query, registered)
     registered.foreach(settings.previous)
-    val targetId = MvCatalog
-      .lookupReadOnly(spark, name)
-      .flatMap(_.properties.get(MvMetadata.TargetDeltaTableIdKey))
+    // A prepared CREATE may have a per-view directory without a published metadata row. Only use
+    // the supplied generation when the caller proved the original load under the CREATE lock.
+    val targetId = unpublishedCreateId
+      .map { id =>
+        require(
+          registered.flatMap(_.get(MvMetadata.TargetDeltaTableIdKey)).contains(id) && MvCatalog
+            .lookup(spark, name)
+            .isEmpty,
+          "Bounded CREATE recovery target changed"
+        )
+        id
+      }
+      .orElse(
+        MvCatalog
+          .lookupReadOnly(spark, name)
+          .flatMap(_.properties.get(MvMetadata.TargetDeltaTableIdKey))
+      )
       .orElse(registered.flatMap(_.get(MvMetadata.TargetDeltaTableIdKey)))
     val kept     = registered.flatMap(_.get(ReplacedProperty)).fold(Map.empty[String, Identity])(Identity.decode)
     val recorded = registered.flatMap(properties => Try(DeltaInputs.definition(properties)).toOption)

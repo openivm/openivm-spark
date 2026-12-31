@@ -41,6 +41,9 @@ private[spark] object DeltaWriteTransactions {
   def asAnotherWriter[A](body: => A): A =
     TransactionExecutionObserver.withObserver(NoOpTransactionExecutionObserver)(body)
 
+  def preparing[A](prepare: OptimisticTransaction => OptimisticTransaction)(body: => A): A =
+    TransactionExecutionObserver.withObserver(new Recorder(TransactionExecutionObserver.getObserver, prepare))(body)
+
   def fenced[A](expected: Snapshot, canAdvance: Snapshot => Boolean = _ => false)(body: => A): A = {
     val previous = TransactionExecutionObserver.getObserver
     val observer = new Recorder(

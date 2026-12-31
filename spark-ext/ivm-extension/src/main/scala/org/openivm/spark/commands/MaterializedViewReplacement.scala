@@ -80,9 +80,578 @@ private[spark] object MaterializedViewReplacement extends Logging {
     */
   val RetireKey: String = "_ivm_replace_retire_v1"
 
+  private val PlainIngress = "_ivm_replace_plain_ingress"
+  private val ManagedBase  = "_ivm_replace_managed_base_version"
+  private val ManagedToken = "_ivm_replace_managed_token"
+
+  private val ManagedCommits = "_ivm_replace_managed_commits"
+
+  private val ManagedPinned = "_ivm_replace_pinned_view"
+  private val ManagedFinal  = "_ivm_replace_final_view"
+
+  /** Fabric expands a generated wrapper's backing name at CREATE, but persists ALTER VIEW text verbatim.
+    * Reuse the registered reference: a two-part name inside the stored definition can be unreadable in a new session.
+    */
+  def managedBackingReference(spark: SparkSession, name: TableIdentifier): String = {
+    val public = SessionCatalogLookup.getTableMetadata(spark, name)
+    val plan   = org.apache.spark.sql.catalyst.parser.CatalystSqlParser.parsePlan(public.viewText.get)
+    val refs = plan.collectWithSubqueries { case r: org.apache.spark.sql.catalyst.analysis.UnresolvedRelation =>
+      r.multipartIdentifier
+    }
+    require(
+      refs.size == 1 && refs.head.last.equalsIgnoreCase(dataTableId(name).table),
+      "Unrecognized wrapper backing reference"
+    )
+    refs.head.map(s => s"`${s.replace("`", "``")}`").mkString(".")
+  }
+
+  private def compatibleProtocol(old: Snapshot, staged: Snapshot, plain: Boolean): Boolean =
+    old.protocol == staged.protocol || (plain && old.protocol.canUpgradeTo(
+      staged.protocol
+    )) || (plain && old.protocol.minReaderVersion == 1 &&
+      Set(2, 4)(old.protocol.minWriterVersion) &&
+      old.protocol.canUpgradeTo(old.protocol.merge(staged.protocol)))
+
+  val SignedKindSource = "_ivm_replace_signed_source:"
+  val KindPublic       = "_ivm_replace_public_wrapper"
+
+  def isKindWrapper(view: View): Boolean =
+    !view.isTempView && view.desc.properties.get(KindPublic).contains("true") && {
+      val spark = SparkSession.active
+      val meta = MvCatalog
+        .lookupRelation(spark, view.desc.identifier)
+        .getOrElse(throw new IllegalStateException(s"Cannot authenticate published wrapper ${view.desc.identifier}"))
+      require(
+        meta.properties.get(KindPublic).contains("true") && meta.usesBackingDataTable &&
+          mvBackingIdentity(spark, meta).exists { case (path, id) =>
+            meta.properties.get(MvMetadata.TargetDeltaTableIdKey).contains(id) && analyzedDeltaPaths(view.child) == Set(
+              path
+            )
+          },
+        s"Unverified published wrapper ${view.desc.identifier}"
+      )
+      true
+    }
+
+  private val KindWitness    = "_ivm_replace_kind_witness"
+  private val KindQuarantine = "_ivm_replace_kind_quarantine"
+  private val KindManaged    = "_ivm_replace_kind_managed"
+
+  def prepareKind(
+      spark: SparkSession,
+      before: Journal,
+      next: MvMetadata,
+      base: Long,
+      token: String,
+      view: SavedView,
+      plainIngress: Boolean
+  ): Unit = {
+    val name             = before.name
+    val (oldPath, oldId) = before.previous.get
+    val backing          = dataTableId(name)
+    val dest             = mvLocation(spark, backing)
+    val stage            = next.location
+    val fs               = new Path(dest).getFileSystem(spark.sessionState.newHadoopConf())
+    require(
+      before.tables == Seq(name -> oldPath) && before.view.isEmpty && before.newPaths == Seq(stage) &&
+        view.ident == name && next.usesBackingDataTable,
+      "Unexpected table-to-view layout"
+    )
+    require(
+      !SessionCatalogLookup.tableExists(spark, backing) && !fs.exists(new Path(dest)),
+      s"Backing ${sqlIdent(backing)} or $dest is occupied; keep it and CREATE the MV under a separate name"
+    )
+    require(
+      new Path(stage).getFileSystem(spark.sessionState.newHadoopConf()).getUri == fs.getUri,
+      "Cannot atomically promote the verified backing across filesystems; CREATE under a separate name"
+    )
+    val old    = DeltaTableVersion.requireSnapshot(spark, oldPath)
+    val staged = DeltaTableVersion.requireSnapshot(spark, stage)
+    require(
+      old.metadata.id == oldId && old.version == base && staged.version == next.lastVersion &&
+        (old.protocol == staged.protocol || (plainIngress && old.protocol
+          .canUpgradeTo(staged.protocol))) && old.domainMetadata == staged.domainMetadata,
+      s"Incompatible Delta protocol ${old.protocol}/${staged.protocol}, layout or changed target (${old.version}/$base, ${staged.version}/${next.lastVersion}); keep it and CREATE under a separate name"
+    )
+    validateCatalogRegistration(spark, name, oldPath, requireExists = true, expectedTableId = Some(oldId))
+    val managed    = SessionCatalogLookup.getTableMetadata(spark, name).tableType == CatalogTableType.MANAGED
+    val quarantine = "__ivm_retired_" + UUID.randomUUID().toString.replace("-", "")
+    val q          = name.copy(table = quarantine)
+    require(
+      !SessionCatalogLookup.tableExists(spark, q) && !fs.exists(new Path(new Path(oldPath).getParent, quarantine)),
+      s"Quarantine ${sqlIdent(q)} is occupied"
+    )
+    val edges = if (plainIngress) {
+      require(plainTarget(spark, name) == PlainTarget(oldPath, oldId, base), "Plain target changed")
+      Map(PlainIngress -> "true")
+    } else {
+      StreamingDependencyWitness.requireNativeGeneration(spark, oldPath, oldId)
+      val prior = ReaderReplacement.journal(spark, MvCatalog.lookupStored(spark, next.name).get, oldId)
+      prior ++ Map(
+        ReaderReplacement.FormerPath -> deltaDataPath(spark.sessionState.newHadoopConf(), oldPath),
+        ReaderReplacement.FormerIds  -> prior(ReaderReplacement.Ancestors)
+      )
+    }
+    val receipt = CreateCommitReceipt.read(spark, stage, token)
+    require(
+      receipt.tableId == next.properties(MvMetadata.TargetDeltaTableIdKey) && receipt.tableId != oldId,
+      "Unexpected staged Delta generation"
+    )
+    StreamingDependencyWitness.requireNativeGeneration(spark, stage, receipt.tableId)
+    MvCatalog.upsert(
+      spark,
+      next.copy(
+        location = dest,
+        properties = next.properties ++ edges ++ Map(
+          JournalKey     -> encode(before.copy(view = Some(view))),
+          KindManaged    -> managed.toString,
+          KindWitness    -> StreamingDependencyWitness.configured(spark).toString,
+          KindQuarantine -> quarantine,
+          ManagedBase    -> base.toString,
+          ManagedToken   -> token,
+          ManagedCommits -> receipt.commits.mkString(",")
+        )
+      )
+    )
+  }
+
+  def installKind(spark: SparkSession, pending: MvMetadata): MvMetadata = {
+    val props            = pending.properties
+    val journal          = decode(props(JournalKey))
+    val public           = journal.name
+    val backing          = dataTableId(public)
+    val (oldPath, oldId) = journal.previous.get
+    val base             = props(ManagedBase).toLong
+    val id               = props(MvMetadata.TargetDeltaTableIdKey)
+    val receipt          = CreateCommitReceipt(id, props(ManagedCommits).split(",").toVector)
+    val stage            = new Path(journal.newPaths.head)
+    val dest             = new Path(pending.location)
+    val q                = public.copy(table = props(KindQuarantine))
+    val view             = journal.view.get
+    val conf             = spark.sessionState.newHadoopConf()
+    val fs               = dest.getFileSystem(conf)
+    val managed          = props(KindManaged).toBoolean
+    require(
+      props(KindWitness).toBoolean == StreamingDependencyWitness.configured(spark),
+      "Restore the original witness configuration before resuming this replacement"
+    )
+    val qPath      = if (managed) new Path(new Path(oldPath).getParent, q.table).toString else oldPath
+    val qName      = sqlIdent(q)
+    val publicName = sqlIdent(public)
+    require(
+      q.table.matches("__ivm_retired_[0-9a-f]{32}") && public == view.ident && pending.usesBackingDataTable &&
+        journal.newPaths.size == 1 && journal.tables == Seq(public -> oldPath) && receipt.tableId != oldId &&
+        samePath(spark, stage.getParent.toString, new Path(LakehouseRoots.workRoot(spark), "_ivm/replace").toString) &&
+        samePath(
+          spark,
+          pending.location,
+          mvLocation(spark, backing)
+        ) && pending.lastVersion == receipt.commits.size - 1L,
+      "Invalid table-to-view replacement journal"
+    )
+    def checkpoint(): Unit = {
+      val sync = org.openivm.spark.common.rocksdb.OpenIvmStateSync
+      if (sync.publicationBinding(spark).destination.nonEmpty)
+        require(sync.publishWithinCommand(spark, 900000L), "Cannot checkpoint table-to-view replacement")
+    }
+    val identity = org.openivm.spark.common.StreamingDependencyCatalog.materializedIdentity(metaName(pending.name))
+    def verifyOld(table: TableIdentifier, path: String): Unit = {
+      DeltaLog.invalidateCache(spark, new Path(path))
+      val head = DeltaTableVersion.requireSnapshot(spark, path)
+      require(
+        head.metadata.id == oldId && head.version == base &&
+          (SessionCatalogLookup.getTableMetadata(spark, table).tableType == CatalogTableType.MANAGED) == managed,
+        s"Unverified table ${sqlIdent(table)}; quarantine $qName must be preserved"
+      )
+      validateCatalogRegistration(spark, table, path, requireExists = true, expectedTableId = Some(oldId))
+      if (!props.contains(PlainIngress)) {
+        if (table != q || !StreamingDependencyWitness.hasMovedGeneration(spark, identity, oldPath, oldId))
+          StreamingDependencyWitness.requireNativeGeneration(spark, path, oldId)
+      } else require(!StreamingDependencyWitness.witnessed(spark, path), s"Unexpected owner at $path; preserve $qName")
+    }
+    def verifyQuarantine(): Unit = try verifyOld(q, qPath)
+    catch {
+      case NonFatal(e) =>
+        throw new IllegalStateException(
+          s"Unverified quarantine $qName at $qPath; journal retained. Preserve it and reconcile its catalog and Delta identity before retrying $publicName",
+          e
+        )
+    }
+    checkpoint()
+    CommandConcurrencyInjection.kindPoint("prepared")
+    if (!fs.exists(dest)) {
+      require(!SessionCatalogLookup.tableExists(spark, backing), s"Backing ${sqlIdent(backing)} was claimed")
+      CreateCommitReceipt.verify(spark, stage.toString, props(ManagedToken), receipt)
+      StreamingDependencyWitness.requireNativeGeneration(spark, stage.toString, id)
+      fs.mkdirs(dest.getParent)
+      org.apache.hadoop.fs.FileContext
+        .getFileContext(fs.getUri, conf)
+        .rename(fs.makeQualified(stage), fs.makeQualified(dest), org.apache.hadoop.fs.Options.Rename.NONE)
+      DeltaLog.invalidateCache(spark, dest)
+    }
+    CommandConcurrencyInjection.kindPoint("promoted")
+    CreateCommitReceipt.verify(spark, pending.location, props(ManagedToken), receipt)
+    StreamingDependencyWitness.requireNativeGeneration(spark, pending.location, id)
+    StreamingDependencyWitness.installPlainTarget(spark, pending.location, stage.toString, id)
+    spark.sql(createCatalogRegistrationSql(backing, pending.location))
+    validateCatalogRegistration(spark, backing, pending.location, requireExists = true, expectedTableId = Some(id))
+    spark.sql(view.text).queryExecution.assertAnalyzed()
+    CommandConcurrencyInjection.kindPoint("backed")
+    def registered(table: TableIdentifier) = SessionCatalogLookup.tableMetadata(spark, table)
+    def installedWrapper(desc: CatalogTable): Boolean =
+      matches(desc, view) || (
+        desc.tableType == CatalogTableType.VIEW && desc.viewOriginalText.contains(view.text) &&
+          savedProperties(desc) == view.properties && desc.properties.get("xCatalogTableType").contains("VIEW") &&
+          desc.properties.contains("xCatalogMetadataVersion") && {
+            // Fabric preserves the submitted query and qualifies its backing name in the effective query.
+            val from = " FROM " + sqlIdent(backing)
+            val at   = view.text.indexOf(from)
+            at >= 0 && at == view.text.lastIndexOf(from) && {
+              val resolved = managedBackingReference(spark, public)
+              val expanded = view.text.patch(at, " FROM " + resolved, from.length)
+              desc.viewText.contains(expanded) &&
+              readDeltaPaths(spark.sql(expanded).queryExecution.analyzed).exists(paths =>
+                paths.size == 1 && samePath(spark, paths.head, pending.location)
+              )
+            }
+          }
+      )
+    if (registered(q).isEmpty && !registered(public).exists(installedWrapper)) {
+      if (props.contains(PlainIngress))
+        require(
+          plainTarget(spark, public, Some(pending)) == PlainTarget(oldPath, oldId, base),
+          s"Plain target changed before quarantine $qName"
+        )
+      else guardStreamingPath(spark, public, oldPath)
+      verifyOld(public, oldPath)
+      spark.sql(s"ALTER TABLE $publicName RENAME TO $qName")
+    }
+    if (registered(q).nonEmpty) verifyQuarantine()
+    else
+      require(registered(public).exists(installedWrapper), s"Missing authenticated quarantine $qName; preserve journal")
+    CommandConcurrencyInjection.kindPoint("renamed")
+    if (registered(public).isEmpty) spark.sql(view.ddl(public))
+    require(registered(public).exists(installedWrapper), s"Unexpected public relation $publicName; preserve $qName")
+    CommandConcurrencyInjection.kindPoint("wrapped")
+    if (registered(q).nonEmpty) {
+      verifyQuarantine()
+      if (!props.contains(PlainIngress))
+        StreamingDependencyWitness.preserveQuarantinedChildren(
+          spark,
+          identity,
+          oldPath,
+          qPath,
+          oldId,
+          props(ReaderReplacement.FormerIds).split(",").toSeq
+        )
+      CommandConcurrencyInjection.kindPoint("archived")
+      verifyQuarantine()
+      spark.sql(s"DROP TABLE $qName")
+    }
+    if (!props.contains(PlainIngress) && StreamingDependencyWitness.configured(spark))
+      require(
+        StreamingDependencyWitness.hasMovedGeneration(spark, identity, oldPath, oldId),
+        s"Quarantine $qName lost its native ownership proof; preserve journal"
+      )
+    CommandConcurrencyInjection.kindPoint("retired")
+    ReaderReplacement.moveEdges(spark, pending, oldId)
+    val cleared = pending.copy(properties =
+      props -- Seq(
+        JournalKey,
+        KindManaged,
+        KindWitness,
+        KindQuarantine,
+        ManagedBase,
+        ManagedToken,
+        ManagedCommits,
+        PlainIngress,
+        ReaderReplacement.OldEdges,
+        ReaderReplacement.OldOwner
+      )
+    )
+    OpenIvmStateBarrier.withMutation(spark) {
+      CdfWatermarkCatalog.removeForView(spark, metaName(pending.name))
+      CreatePublicationLedger.record(spark, pending.location, id)
+      MvCatalog.upsert(spark, cleared)
+    }
+    cleared
+  }
+
+  def prepareManaged(
+      spark: SparkSession,
+      before: Journal,
+      next: MvMetadata,
+      base: Long,
+      token: String,
+      publicView: Option[SavedView],
+      plainIngress: Boolean
+  ): MvMetadata = {
+    val path = before.previous.get._1
+    require(
+      next.usesBackingDataTable == before.view.nonEmpty && publicView.map(_.ident) == before.view.map(_.ident) &&
+        before.tables == Seq((if (next.usesBackingDataTable) dataTableId(before.name) else before.name) -> path) &&
+        before.newPaths == Seq(next.location),
+      "Changed managed replacement layout"
+    )
+    val staged = DeltaTableVersion.requireSnapshot(spark, next.location)
+    val head   = DeltaTableVersion.requireSnapshot(spark, path)
+    require(
+      head.version == base && before.previous.exists(_._2 == head.metadata.id) &&
+        staged.metadata.id == next.properties(MvMetadata.TargetDeltaTableIdKey) &&
+        compatibleProtocol(head, staged, plainIngress) && head.domainMetadata == staged.domainMetadata,
+      s"Replacement target changed or has incompatible Delta features; existing table is unchanged: " +
+        s"versions ${head.version}/$base, protocols ${head.protocol}/${staged.protocol}, " +
+        s"domain match ${head.domainMetadata == staged.domainMetadata}, identities match " +
+        s"${before.previous.exists(_._2 == head.metadata.id)}/${staged.metadata.id == next.properties(MvMetadata.TargetDeltaTableIdKey)}"
+    )
+    if (plainIngress)
+      require(
+        plainTarget(spark, before.name) == PlainTarget(path, head.metadata.id, base),
+        "Plain target changed before publication"
+      )
+    else StreamingDependencyWitness.requireNativeGeneration(spark, path, head.metadata.id)
+    StreamingDependencyWitness.requireNativeGeneration(spark, next.location, staged.metadata.id)
+    val wrapper = before.view
+      .map { oldView =>
+        val old = MvCatalog.lookupStored(spark, next.name).get
+        require(
+          matches(SessionCatalogLookup.getTableMetadata(spark, before.name), oldView),
+          "Wrapper changed before replacement"
+        )
+        val schema = spark.table(sqlIdent(before.name)).schema
+        val pinned = RefreshPolicyTransition.viewSql(
+          spark,
+          before.name,
+          old,
+          schema,
+          Some(base),
+          Some(managedBackingReference(spark, before.name))
+        )
+        spark.sql(pinned).queryExecution.assertAnalyzed()
+        Map(ManagedPinned -> pinned, ManagedFinal -> encode(before.copy(view = publicView)))
+      }
+      .getOrElse(Map.empty[String, String])
+    val expected = CreateCommitReceipt.read(spark, next.location, token)
+    val edges =
+      if (plainIngress) Map(PlainIngress -> "true")
+      else ReaderReplacement.journal(spark, MvCatalog.lookupStored(spark, next.name).get, before.previous.get._2)
+    val pending = next.copy(
+      location = path,
+      properties = (next.properties - PlainIngress) ++ wrapper ++ edges ++ Map(
+        JournalKey     -> encode(before),
+        ManagedBase    -> base.toString,
+        ManagedToken   -> token,
+        ManagedCommits -> expected.commits.mkString(",")
+      )
+    )
+    MvCatalog.upsert(spark, pending)
+    pending
+  }
+
+  def installManaged(spark: SparkSession, pending: MvMetadata): MvMetadata = {
+    val journal                 = decode(pending.properties(JournalKey))
+    val (destination, previous) = journal.previous.get
+    val stage                   = journal.newPaths.head
+    val stages                  = new Path(LakehouseRoots.workRoot(spark), "_ivm/replace")
+    require(
+      samePath(spark, new Path(stage).getParent.toString, stages.toString),
+      "Invalid replacement staging directory"
+    )
+    val next  = pending.properties(MvMetadata.TargetDeltaTableIdKey)
+    val base  = pending.properties(ManagedBase).toLong
+    val token = pending.properties(ManagedToken)
+    require(
+      journal.view.isDefined == pending.usesBackingDataTable &&
+        journal.tables == Seq(
+          (if (pending.usesBackingDataTable) dataTableId(journal.name) else journal.name) -> destination
+        ) &&
+        journal.newPaths.size == 1 && destination == pending.location && !samePath(spark, stage, destination) &&
+        next != previous && pending.lastVersion == base + 1,
+      "Invalid in-place replacement journal"
+    )
+    // The intent and source cut must survive losing the driver's local state, not just the running JVM.
+    val binding = org.openivm.spark.common.rocksdb.OpenIvmStateSync.publicationBinding(spark)
+    if (binding.destination.nonEmpty)
+      require(
+        org.openivm.spark.common.rocksdb.OpenIvmStateSync.publishWithinCommand(spark, 900000L),
+        "Cannot checkpoint in-place replacement before changing the managed table"
+      )
+    val log  = DeltaLog.forTable(spark, new Path(destination))
+    val head = log.update()
+    validateCatalogRegistration(
+      spark,
+      journal.tables.head._1,
+      destination,
+      requireExists = true,
+      expectedTableId = Some(head.metadata.id)
+    )
+    if (head.version == base && head.metadata.id == previous) {
+      val staged  = DeltaTableVersion.requireSnapshot(spark, stage)
+      val commits = pending.properties(ManagedCommits).split(",").toVector
+      CreateCommitReceipt.verify(spark, stage, token, CreateCommitReceipt(next, commits))
+      require(staged.version == commits.size - 1L && staged.metadata.id == next, "Staged managed replacement changed")
+      CommandConcurrencyInjection.maybeBeforeReplacePublication()
+      require(
+        compatibleProtocol(head, staged, pending.properties.contains(PlainIngress)) &&
+          head.domainMetadata == staged.domainMetadata,
+        "Managed replacement requires compatible Delta table features and layout"
+      )
+      journal.view.foreach { saved =>
+        val pinned  = saved.copy(text = pending.properties(ManagedPinned))
+        val current = SessionCatalogLookup.getTableMetadata(spark, journal.name)
+        if (!matches(current, pinned)) {
+          require(matches(current, saved), "Cannot pin a different public view")
+          spark.sql(s"ALTER VIEW ${sqlIdent(journal.name)} AS ${pinned.text}")
+          require(
+            matches(SessionCatalogLookup.getTableMetadata(spark, journal.name), pinned),
+            "Wrapper pin not confirmed"
+          )
+        }
+        CommandConcurrencyInjection.afterReplaceWrapperPin()
+      }
+      val rows = spark.read.format("delta").option("versionAsOf", staged.version).load(stage)
+      log.withNewTransaction(None, Some(head)) { txn =>
+        txn.updateMetadata(staged.metadata)
+        if (head.protocol != staged.protocol) {
+          val merged = txn.protocol.merge(head.protocol, staged.protocol)
+          require(head.protocol.canUpgradeTo(merged), "Replacement would discard a required Delta feature")
+          txn.updateProtocol(merged)
+        }
+        val removed = txn.filterFiles().map(_.remove)
+        val added   = txn.writeFiles(rows)
+        txn.commit(
+          removed ++ added,
+          org.apache.spark.sql.delta.DeltaOperations.Write(org.apache.spark.sql.SaveMode.Overwrite)
+        )
+      }
+      CommandConcurrencyInjection.replaceSwapPoint(published = false)
+    }
+    val installed = log.update()
+    require(
+      installed.version == base + 1 && installed.metadata.id == next &&
+        installed.metadata.configuration.get(CreateCommitReceipt.TokenKey).contains(token),
+      "Managed replacement target changed; not overwriting it"
+    )
+    if (pending.properties.contains(PlainIngress))
+      StreamingDependencyWitness.installPlainTarget(spark, destination, stage, next)
+    else StreamingDependencyWitness.installReplacement(spark, destination, previous, stage, next)
+    ReaderReplacement.moveEdges(spark, pending, previous)
+    spark.catalog.refreshTable(sqlIdent(journal.tables.head._1))
+    journal.view.foreach { saved =>
+      val descriptor = decode(pending.properties(ManagedFinal))
+      require(descriptor.copy(view = journal.view) == journal, "Unrelated wrapper publication journal")
+      val desired = descriptor.view.get
+      require(desired.ident == saved.ident, "Replacement wrapper changed name")
+      val name    = sqlIdent(journal.name)
+      def current = SessionCatalogLookup.getTableMetadata(spark, journal.name)
+      val pinned  = saved.copy(text = pending.properties(ManagedPinned))
+      if (!current.viewText.contains(desired.text)) {
+        require(matches(current, pinned), s"Cannot unpin a different public view $name")
+        spark.sql(s"ALTER VIEW $name AS ${desired.text}")
+      }
+      val props   = savedProperties(current)
+      val removed = saved.properties.filter { case (key, _) => desired.properties.contains(key) }
+      require(
+        current.tableType == CatalogTableType.VIEW &&
+          Set(saved.properties, removed, desired.properties).contains(props),
+        s"Unrecognized properties of replacement wrapper $name"
+      )
+      val remove = props.keySet -- desired.properties.keySet
+      val set    = desired.properties.filterNot { case (k, v) => props.get(k).contains(v) }
+      if (remove.nonEmpty) {
+        val keys = remove.toSeq.sorted.map(k => "'" + k.replace("'", "\\'") + "'").mkString(", ")
+        spark.sql(s"ALTER VIEW $name UNSET TBLPROPERTIES IF EXISTS ($keys)")
+      }
+      if (set.nonEmpty) spark.sql(s"ALTER VIEW $name SET TBLPROPERTIES (${renderTableProperties(set).mkString(", ")})")
+      require(matches(current, desired), s"Replacement wrapper $name not confirmed")
+    }
+    CommandConcurrencyInjection.maybeAfterReplaceRegistration()
+    val cleared =
+      pending.copy(properties =
+        pending.properties -- Seq(
+          JournalKey,
+          ManagedBase,
+          PlainIngress,
+          ManagedToken,
+          ManagedCommits,
+          ManagedPinned,
+          ManagedFinal,
+          ReaderReplacement.OldEdges,
+          ReaderReplacement.OldOwner
+        )
+      )
+    OpenIvmStateBarrier.withMutation(spark) {
+      CdfWatermarkCatalog.removeForView(spark, metaName(pending.name))
+      CreatePublicationLedger.record(spark, destination, next)
+      MvCatalog.upsert(spark, cleared)
+    }
+    if (deltaIdentityAt(spark, stage).flatMap(_._1).contains(next)) deletePath(spark, stage)
+    cleared
+  }
+
   private val GroupedWindowInputKey = "_ivm_grouped_window_input_v1"
 
-  final case class Intent(suffix: String)
+  final case class PlainTarget(path: String, id: String, version: Long)
+
+  final case class Intent(suffix: String, plainTarget: Option[PlainTarget] = None)
+
+  def plainTarget(spark: SparkSession, name: TableIdentifier): PlainTarget = plainTarget(spark, name, None)
+
+  private def plainTarget(
+      spark: SparkSession,
+      name: TableIdentifier,
+      expectedPending: Option[MvMetadata]
+  ): PlainTarget = {
+    val qualified = plain(MvCatalog.qualifiedName(spark, name))
+    val table     = SessionCatalogLookup.getTableMetadata(spark, qualified)
+    val log = DeltaTableVersion
+      .registeredDeltaLogOption(spark, sqlIdent(qualified))
+      .getOrElse(
+        throw new IllegalStateException(s"Expected a registered Delta table at ${sqlIdent(name)}")
+      )
+    val head = log.update()
+    val path = normalizeDeltaPath(log.dataPath)
+    val dest = LakehouseRoots
+      .managedTablesRoot(spark, qualified.database)
+      .fold(spark.sessionState.catalog.defaultTablePath(qualified).toString)(_ => mvLocation(spark, qualified))
+    require(
+      table.tableType == CatalogTableType.MANAGED && samePath(spark, path, dest) &&
+        samePath(spark, path, table.location.toString) && !DeltaSourcePolicy.isManaged(spark, path, head.metadata.id) &&
+        !head.metadata.configuration.keys.exists(k => k.startsWith("openivm.") || k.startsWith("_ivm_")) &&
+        !StreamingDependencyWitness.witnessed(spark, path) && MvCatalog
+          .lookupStored(spark, qualified) == expectedPending,
+      s"${sqlIdent(name)} is not an unowned managed Delta table at its canonical location; use a separate MV name"
+    )
+    CreatePublicationLedger.requireUnpublished(spark, path, head.metadata.id)
+    MvCatalog.list(spark).foreach { other =>
+      require(
+        !PublishedTable.intendsDestination(other, path),
+        s"${sqlIdent(name)} is the publication destination of ${sqlIdent(other.name)}; keep it and use a separate MV name"
+      )
+      if (
+        other.sourceTables
+          .exists(src => readDeltaPaths(spark.table(src).queryExecution.analyzed).forall(_.contains(path)))
+      )
+        reject(
+          name,
+          s"unbound reader ${sqlIdent(other.name)}: CREATE under a separate name. To reuse this name, preserve retained history, DROP MATERIALIZED VIEW ${sqlIdent(other.name)}, then retry and recreate that reader"
+        )
+    }
+    guardStreamingPath(spark, qualified, path)
+    PlainTarget(path, head.metadata.id, head.version)
+  }
+
+  private def guardStreamingPath(spark: SparkSession, name: TableIdentifier, path: String): Unit =
+    org.openivm.spark.common.StreamingDependencyCatalog.targetPaths(spark).foreach { case (identity, _) =>
+      val target   = org.openivm.spark.common.StreamingDependencyCatalog.lookup(spark, identity).get
+      val manifest = org.openivm.spark.streaming.StreamingTableMetadata.readOwnedManifest(spark, target.name)
+      if ((manifest.sourcePaths ++ manifest.lookupVersions.keys).exists(samePath(spark, _, path)))
+        reject(
+          name,
+          s"streaming reader ${target.name.mkString(".")}: CREATE under a separate name to keep its checkpoint. To reuse this name, preserve history, DROP STREAMING TABLE ${org.openivm.spark.streaming.StreamingTableMetadata
+              .quoteMultipart(target.name)}, retry and recreate the reader"
+        )
+    }
 
   object Intent {
     def fresh(): Intent = Intent("__ivm_r" + UUID.randomUUID().toString.replace("-", "").take(8))
@@ -117,6 +686,30 @@ private[spark] object MaterializedViewReplacement extends Logging {
     MvCatalog.ensureTables(spark)
     recoverInterrupted(spark, cmd.name, MvCatalog.lookupForRelation(spark, cmd.name)) match {
       case None =>
+        SessionCatalogLookup.tableMetadata(spark, cmd.name).filterNot(_.tableType == CatalogTableType.VIEW).foreach {
+          target =>
+            val dest = sqlIdent(cmd.name)
+            if (!target.provider.exists(_.equalsIgnoreCase("delta")))
+              throw new AnalysisException(
+                "_LEGACY_ERROR_TEMP_2273",
+                Map(
+                  "message" ->
+                    s"$dest is not a Delta materialized view. Keep the existing table and CREATE MATERIALIZED VIEW under a new name."
+                )
+              )
+            if (
+              !DeltaTableVersion
+                .requireSnapshot(spark, target.location.toString)
+                .metadata
+                .configuration
+                .contains(CreateRecoveryWatermarksMarker)
+            ) {
+              val baseline = plainTarget(spark, cmd.name)
+              return cmd
+                .copy(orReplace = false, replacing = Some(Intent.fresh().copy(plainTarget = Some(baseline))))
+                .run(spark)
+            }
+        }
         LostViewState.leftover(spark, cmd.name).foreach { left =>
           DeltaInputs.requireListedInputs(spark, cmd)
           if (StreamingDependencyWitness.configured(spark)) {
@@ -149,11 +742,19 @@ private[spark] object MaterializedViewReplacement extends Logging {
             case Some(live) if PublishedTable.pendingHandoff(spark, live) =>
               if (cmd.refreshPolicy != live.refreshPolicy || !sameDefinition(spark, cmd, live))
                 reject(cmd.name, "retry the pending publisher handoff before replacing its definition")
+              if (!atConsumedCut(spark, cmd, live, spark.sql(cmd.originalQueryText).queryExecution.analyzed))
+                reject(
+                  cmd.name,
+                  "complete the pending publisher handoff with the original CREATE MATERIALIZED VIEW IF NOT EXISTS, then retry CREATE OR REPLACE to refresh"
+                )
               Some(cmd.copy(orReplace = false, ifNotExists = true))
             case Some(live) if cmd.sourceOptions.nonEmpty || live.properties.contains(DeltaSourcePolicy.Property) =>
               if (cmd.refreshPolicy != live.refreshPolicy || !sameDefinition(spark, cmd, live))
-                reject(cmd.name, "a Delta subscription requires an explicit lifecycle change")
-              Some(cmd.copy(orReplace = false, ifNotExists = true))
+                reject(
+                  cmd.name,
+                  s"a Delta subscription requires an explicit lifecycle change. ${MaterializedDropPolicy.warning(spark, live)}"
+                )
+              Some(cmd.copy(orReplace = false, refreshExisting = Some(false)))
             case Some(live)
                 if sameDefinition(spark, cmd, live, declaring = true, recomputable = true) &&
                   changedOwnTable(spark, live).isEmpty && RefreshPolicyTransition.wedgedPin(spark, live).isEmpty &&
@@ -184,40 +785,11 @@ private[spark] object MaterializedViewReplacement extends Logging {
                       )
                   )
                   DeltaInputPlan.within(target) {
-                    // Each refresh of a view whose sources lost change rows it has not consumed, or whose stored rows
-                    // or recorded projection an earlier build left apart from its definition, can only recompute it,
-                    // which INCREMENTAL STRICT refuses. AUTO recomputes it in place, keeping its table, its names and
-                    // the views that read it, before the statement's policy applies again (#363, #413, #419).
-                    val recompute = cmd.refreshPolicy != RefreshPolicy.Full && (lostHistory(spark, live).nonEmpty ||
-                      RecordedProjection.rederived(spark, cmd.name, live).nonEmpty ||
-                      ExactTextCdf.storedRowsChanged(spark, live))
-                    // So is a key it declares that the rows the view will hold repeat: the definition's when it is
-                    // recomputed or recovered, or when its new policy rebuilds it, as a switch to or from FULL does.
-                    MvColumnContract.requireDeclarable(
-                      spark,
-                      live,
-                      cmd.properties,
-                      recompute || unacknowledged(spark, live) || RefreshPolicyTransition.rebuilds(
-                        live,
-                        cmd.refreshPolicy
-                      )
-                    )
-                    if (recompute) {
-                      // A recompute that fails, or a policy the view then refuses, fails the statement and leaves the
-                      // view under the policy it had (#453).
-                      try {
-                        AlterMaterializedViewSetRefreshPolicyCommand(cmd.name, RefreshPolicy.Auto).run(spark)
-                        RefreshMaterializedViewCommand(cmd.name).run(spark)
-                        AlterMaterializedViewSetRefreshPolicyCommand(cmd.name, cmd.refreshPolicy).run(spark)
-                      } catch {
-                        case failure: Throwable if NonFatal(failure) || failure.isInstanceOf[InterruptedException] =>
-                          RefreshPolicyTransition.restorePolicy(spark, cmd.name, live, failure)
-                          throw failure
-                      }
-                    } else AlterMaterializedViewSetRefreshPolicyCommand(cmd.name, cmd.refreshPolicy).run(spark)
-                    // A refresh that stopped after writing leaves the view stale until a refresh recovers it (#348).
-                    if (MvCatalog.lookupForRelation(spark, cmd.name).exists(unacknowledged(spark, _)))
-                      RefreshMaterializedViewCommand(cmd.name).run(spark)
+                    MvColumnContract.requireDeclarable(spark, live, cmd.properties, refreshed = true)
+                    // Catch up under the current policy; explicit FULL is required to repair a STRICT refusal.
+                    RefreshMaterializedViewCommand(cmd.name).run(spark)
+                    if (cmd.refreshPolicy != live.refreshPolicy)
+                      AlterMaterializedViewSetRefreshPolicyCommand(cmd.name, cmd.refreshPolicy).run(spark)
                     // Declaring a unique key checks the rows the view holds rather than rebuilding it.
                     MvCatalog
                       .lookupForRelation(spark, cmd.name)
@@ -250,7 +822,9 @@ private[spark] object MaterializedViewReplacement extends Logging {
       spark: SparkSession,
       cmd: CreateMaterializedViewCommand,
       approval: Option[String],
-      observed: Option[MvMetadata] = None
+      observed: Option[MvMetadata],
+      beforeKeyWrite: () => Unit,
+      recordRefresh: MaterializedViewCommandResult => Unit = _ => ()
   ): Option[Restatement] = {
     // An older engine stored a key without checking it, so restating that key checks it too.
     def stated(meta: MvMetadata): Boolean = {
@@ -266,19 +840,24 @@ private[spark] object MaterializedViewReplacement extends Logging {
         FullSourceSnapshot.restatementSettingsMatch(spark, recorded, plans = recordedQuery.toSeq)
       }
       val guarded = cmd.properties.get(MaterializedViewLifecycle.QueryHashKey).exists(_.nonEmpty) &&
-        !FeatureGate.stateSyncAsyncEnabled(spark) && ChangeFeedMode.fromSession(spark) == ChangeFeedMode.Cdf &&
+        ChangeFeedMode.fromSession(spark) == ChangeFeedMode.Cdf &&
         approval.isEmpty && !DeltaInputPlan.required(spark)
       if (
         guarded && !stated(meta) && cmd.sourceOptions.isEmpty && cmd.refreshPolicy == meta.refreshPolicy &&
         !meta.properties.contains(JournalKey) && !meta.properties.contains(DeltaSourcePolicy.Property) &&
         meta.timeTravelPins.isEmpty && Try(
-          sameStatement(spark, cmd, meta, declaring = true) && settingsMatch &&
-            recordedQuery.exists(plan => atConsumedCut(spark, cmd, meta, plan)) &&
-            RecordedProjection.rederived(spark, cmd.name, meta, RecordedProjection.journaled(spark, meta)).isEmpty
+          sameStatement(spark, cmd, meta, declaring = true) &&
+            ((readMvDependencyMap(meta.properties).exists(_.isEmpty) &&
+              !StreamingDependencyWitness.storedSources(meta).exists(_.nonEmpty) &&
+              !meta.properties.contains(MvMetadata.SourceVersionAdvancePreMvVersionKey) &&
+              BoundRestatement.matches(spark, cmd, meta)) ||
+              (!FeatureGate.stateSyncAsyncEnabled(spark) && settingsMatch && recordedQuery
+                .exists(plan => atConsumedCut(spark, cmd, meta, plan)) &&
+                RecordedProjection.rederived(spark, cmd.name, meta, RecordedProjection.journaled(spark, meta)).isEmpty))
         ).getOrElse(false)
       )
         Some(Restatement(meta, consumedCut = true))
-      else if (observed.nonEmpty) declare(spark, cmd, approval)
+      else if (observed.nonEmpty) declare(spark, cmd, approval, None, beforeKeyWrite, recordRefresh)
       else {
         lazy val unchanged = cmd.refreshPolicy == meta.refreshPolicy && cmd.sourceOptions.isEmpty &&
           !meta.properties.contains(DeltaSourcePolicy.Property) &&
@@ -315,8 +894,10 @@ private[spark] object MaterializedViewReplacement extends Logging {
                   if (approval.nonEmpty || DeltaInputPlan.required(spark))
                     DeltaInputPlan.validate(spark, approval, DeltaInputPlan.inspect(spark, cmd))
                   DeltaInputPlan.within(DeltaInputPlan.mvKey(spark, cmd.name)) {
-                    val view    = sqlIdent(cmd.name)
-                    val rebuild = found.collect { case Right(refresh) => refresh }
+                    val view = sqlIdent(cmd.name)
+                    val rebuild = found.collect { case Right(refresh) =>
+                      refresh.copy(onCompleted = Some(recordRefresh))
+                    }
                     found.collect { case Left(rederived) => rederived }.foreach { rederived =>
                       val remedy = RefreshPolicyTransition.wedgedRecovery(spark, view, live) +
                         ": after the DROP, the next CREATE MATERIALIZED VIEW IF NOT EXISTS creates it with this build's " +
@@ -344,17 +925,22 @@ private[spark] object MaterializedViewReplacement extends Logging {
                             s"reason='${refresh.reconciled.getOrElse("")}' sources='${sources.mkString(",")}'"
                         )
                       // A refresh that stopped after writing leaves the view stale until a refresh recovers it (#348).
-                      case None => if (recovering) RefreshMaterializedViewCommand(cmd.name).run(spark)
+                      case None =>
+                        if (recovering)
+                          RefreshMaterializedViewCommand(cmd.name, onCompleted = Some(recordRefresh)).run(spark)
                     }
                     MvCatalog
                       .lookupForRelation(spark, cmd.name)
-                      .foreach(MvColumnContract.redeclare(spark, _, cmd.properties, restating = true))
+                      .foreach(
+                        MvColumnContract
+                          .redeclare(spark, _, cmd.properties, restating = true, beforeWrite = beforeKeyWrite)
+                      )
                   }
                   false
                 }
             }
           }
-          if (changed) declare(spark, cmd, approval) else None
+          if (changed) declare(spark, cmd, approval, None, beforeKeyWrite, recordRefresh) else None
         }
       }
     }
@@ -517,7 +1103,14 @@ private[spark] object MaterializedViewReplacement extends Logging {
   }
 
   /** Admits a redefinition of `meta`, rejecting every view whose state the swap cannot restore. */
-  def admit(spark: SparkSession, name: TableIdentifier, meta: MvMetadata, lockedPath: Option[String]): MvMetadata = {
+  def admit(
+      spark: SparkSession,
+      name: TableIdentifier,
+      meta: MvMetadata,
+      lockedPath: Option[String],
+      query: String,
+      readerRebuild: Boolean
+  ): MvMetadata = {
     // A view that cannot refresh either names in its refusal what recovers it: one whose interrupted refresh policy
     // change can never finish (#344), and one whose own table changed its columns.
     lazy val recovery = RefreshPolicyTransition.wedgedPin(spark, meta) match {
@@ -530,7 +1123,8 @@ private[spark] object MaterializedViewReplacement extends Logging {
             s"recorded: ${DeltaInputRefresh.recovery(spark, sqlIdent(name), meta, head)}"
         }
     }
-    refusal(spark, name, meta, Some(lockedPath)).foreach(reason => reject(name, reason + recovery))
+    refusal(spark, name, meta, Some(lockedPath), changedQuery = readerRebuild || !sameQueryText(query, meta.querySql))
+      .foreach(reason => reject(name, reason + recovery))
     meta
   }
 
@@ -542,7 +1136,8 @@ private[spark] object MaterializedViewReplacement extends Logging {
       spark: SparkSession,
       name: TableIdentifier,
       meta: MvMetadata,
-      locked: Option[Option[String]] = None
+      locked: Option[Option[String]] = None,
+      changedQuery: Boolean = false
   ): Option[String] = {
     def check(ok: => Boolean, reason: => String): Option[String] =
       if (
@@ -550,12 +1145,13 @@ private[spark] object MaterializedViewReplacement extends Logging {
         catch { case NonFatal(_) => false }
       ) None
       else Some(reason)
-    val props      = meta.properties
-    val registered = if (meta.usesBackingDataTable) dataTableId(name) else name
+    val props        = meta.properties
+    val registered   = if (meta.usesBackingDataTable) dataTableId(name) else name
+    lazy val managed = LakehouseRoots.managedTablesRoot(spark, name.database).nonEmpty
     check(!props.contains(JournalKey), "an earlier replacement has not been recovered")
       .orElse(
         check(
-          LakehouseRoots.managedTablesRoot(spark, name.database).isEmpty,
+          !managed || changedQuery,
           if (LakehouseRoots.explicitManagedTablesRoot(spark).nonEmpty) "spark.openivm.managedTablesRoot is set"
           else "its database is a lakehouse that manages table locations"
         )
@@ -585,10 +1181,39 @@ private[spark] object MaterializedViewReplacement extends Logging {
           "its data moved while the replacement acquired its locks"
         )
       )
-      .orElse(check(!readBy(spark, meta), "other materialized views or streaming tables read it"))
+      .orElse {
+        if (!changedQuery) check(!readBy(spark, meta), "other materialized views or streaming tables read it")
+        else {
+          val others = StreamingTableManager
+            .resolveMaterializedCascadeDescendants(spark, meta)
+            .filterNot(_.kind == "materialized")
+          if (others.nonEmpty)
+            Some(
+              "streaming readers still bind the old generation: " + others
+                .map(_.name.mkString("."))
+                .sorted
+                .mkString(", ") +
+                s"; keep ${sqlIdent(name)} and its checkpoints, CREATE the replacement under a new name and migrate readers. " +
+                "To reuse the original name, preserve retained history and definitions, run " +
+                others
+                  .map(t => "DROP STREAMING TABLE " + t.name.map(p => s"`${p.replace("`", "``")}`").mkString("."))
+                  .sorted
+                  .mkString(", ") +
+                ", retry the replacement, then recreate the affected readers from retained inputs"
+            )
+          else
+            reader(spark, meta, unboundOnly = true).map { child =>
+              s"${sqlIdent(child.name)} has no verified source-generation binding; keep it and CREATE the replacement under a new name. " +
+                s"To reuse ${sqlIdent(name)}, preserve retained history and dependent definitions, DROP MATERIALIZED VIEW ${sqlIdent(child.name)}, " +
+                "retry the replacement and recreate that reader and its descendants"
+            }
+        }
+      }
       .orElse(
         check(
-          SessionCatalogLookup.getTableMetadata(spark, registered).tableType == CatalogTableType.EXTERNAL &&
+          (managed || SessionCatalogLookup
+            .getTableMetadata(spark, registered)
+            .tableType == CatalogTableType.EXTERNAL) &&
             registrationResolvesTo(spark, registered, meta.location),
           "its catalog registration is not an external table at its data location"
         )
@@ -597,14 +1222,16 @@ private[spark] object MaterializedViewReplacement extends Logging {
 
   /** Whether a materialized view or a streaming table reads `meta`'s Delta table. */
   private[commands] def readBy(spark: SparkSession, meta: MvMetadata): Boolean =
-    StreamingTableManager.resolveMaterializedCascadeDescendants(spark, meta).nonEmpty || hasReader(spark, meta)
+    StreamingTableManager.resolveMaterializedCascadeDescendants(spark, meta).nonEmpty || reader(spark, meta).nonEmpty
 
-  /** Whether another view reads `meta`'s Delta table: through an entry of its direct dependency map, or through
-    * what any of its sources resolves to now, which follows catalog aliases and SQL views repointed after that view
-    * was created. A source that no longer resolves, or reads a V2 relation that is not a Delta table, counts as a
-    * reader.
+  /** A view that reads `meta`'s Delta table through a recorded dependency or its live sources. An unresolved
+    * source, or a V2 relation that is not a Delta table, conservatively counts as a reader.
     */
-  private def hasReader(spark: SparkSession, meta: MvMetadata): Boolean = {
+  private def reader(
+      spark: SparkSession,
+      meta: MvMetadata,
+      unboundOnly: Boolean = false
+  ): Option[MvMetadata] = {
     val key = metaName(meta.name)
     val identity @ (path, _) =
       mvBackingIdentity(spark, meta).getOrElse(throw new IllegalStateException(s"$key has no data"))
@@ -615,10 +1242,12 @@ private[spark] object MaterializedViewReplacement extends Logging {
         source.split('.').last.equalsIgnoreCase(meta.name.table) ||
           readDeltaPaths(spark.table(source).queryExecution.analyzed).forall(_.contains(path))
       )
-    MvCatalog.list(spark).exists { other =>
-      metaName(other.name) != key && (readMvDependencyMap(other.properties).toOption.exists(
-        _.exists(d => d.key == key || (d.deltaLogDataPath, d.deltaTableMetadataId) == identity)
-      ) || other.sourceTables.exists(readsNow))
+    MvCatalog.list(spark).find { other =>
+      val deps  = readMvDependencyMap(other.properties).toOption.toSeq.flatten
+      val bound = deps.exists(d => d.key == key && (d.deltaLogDataPath, d.deltaTableMetadataId) == identity)
+      metaName(other.name) != key && (!unboundOnly || !bound) &&
+      (deps.exists(d => d.key == key || (d.deltaLogDataPath, d.deltaTableMetadataId) == identity) ||
+        other.sourceTables.exists(readsNow))
     }
   }
 
@@ -824,7 +1453,11 @@ private[spark] object MaterializedViewReplacement extends Logging {
   def pendingPaths(meta: MvMetadata): Seq[String] =
     meta.properties.get(JournalKey).toSeq.flatMap { text =>
       val journal = decode(text)
-      (meta.location +: journal.newPaths) ++ journal.previous.map(_._1)
+      val quarantine = for {
+        (path, _) <- journal.previous
+        name      <- meta.properties.get(KindQuarantine) if meta.properties.get(KindManaged).contains("true")
+      } yield new Path(new Path(path).getParent, name).toString
+      (meta.location +: journal.newPaths) ++ journal.previous.map(_._1) ++ quarantine
     }
 
   /** Views undergoing replacement that `plan` reads. */
@@ -921,6 +1554,8 @@ private[spark] object MaterializedViewReplacement extends Logging {
     }
 
   private def restoreJournal(spark: SparkSession, meta: MvMetadata): MvMetadata = {
+    if (meta.properties.contains(KindQuarantine)) return installKind(spark, meta)
+    if (meta.properties.contains(ManagedBase)) return installManaged(spark, meta)
     val journal   = decode(meta.properties(JournalKey))
     val fenced    = journal.previous.nonEmpty
     val committed = fenced && journal.newPaths.isEmpty
@@ -1424,8 +2059,15 @@ private[spark] object MaterializedViewReplacement extends Logging {
 
   private def plain(id: TableIdentifier): TableIdentifier = TableIdentifier(id.table, id.database)
 
-  private def savedProperties(desc: CatalogTable): Map[String, String] =
-    desc.properties.filterNot { case (key, _) => key.startsWith("view.") || key == "transient_lastDdlTime" }
+  private def savedProperties(desc: CatalogTable): Map[String, String] = {
+    // Fabric supplies these read-only metastore attributes; even an ALTER VIEW AS changes its eTag and timestamp.
+    val fabric =
+      desc.properties.get("xCatalogTableType").contains("VIEW") && desc.properties.contains("xCatalogMetadataVersion")
+    desc.properties.filterNot { case (key, _) =>
+      key.startsWith("view.") || key == "transient_lastDdlTime" ||
+      (fabric && Set("eTag", "lastModifiedTime", "xCatalogTableType", "xCatalogMetadataVersion")(key))
+    }
+  }
 
   private def samePath(spark: SparkSession, a: String, b: String): Boolean = {
     val conf = spark.sessionState.newHadoopConf()

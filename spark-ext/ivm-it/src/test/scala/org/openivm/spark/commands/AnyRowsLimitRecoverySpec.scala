@@ -30,7 +30,8 @@ class AnyRowsLimitRecoverySpec extends AnyRowsLimitFixture("any-rows-limit-recov
     DeltaLog.clearCache()
     startSpark(extraSparkConf)
     spark.conf.set(gate, "true")
-    val proof  = new Path(path, "_openivm-direct-create-v1")
+    val token  = snapshot.metadata.configuration(CreateCommitReceipt.TokenKey)
+    val proof  = CreateRecoveryProof.stagedPath(spark, path.toString, token, snapshot.version)
     val hidden = new Path(saved.getParent, view + "-saved-proof")
     fs.rename(proof, hidden) shouldBe true
     try intercept[Exception](run(body))

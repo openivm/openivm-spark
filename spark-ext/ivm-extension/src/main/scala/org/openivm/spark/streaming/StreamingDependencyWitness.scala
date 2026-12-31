@@ -155,6 +155,111 @@ private[spark] object StreamingDependencyWitness extends Logging {
       mark(marker.getFileSystem(spark.sessionState.newHadoopConf()), marker)
     }
 
+  private def retiredDirectory(path: String, deltaId: String): Path =
+    new Path(path, "_openivm-retired-children-" + sha256(deltaId))
+
+  def requireNativeGeneration(spark: SparkSession, path: String, deltaId: String): Unit = if (configured(spark)) {
+    val marker = new Path(directory(path), owner(deltaId))
+    val fs     = marker.getFileSystem(spark.sessionState.newHadoopConf())
+    require(
+      fs.exists(marker) && fs.getFileStatus(marker).isFile && fs.getFileStatus(marker).getLen == 0L,
+      s"Cannot replace '$path' without its native generation witness"
+    )
+  }
+
+  /** Keep old incoming-edge proofs until those readers are dropped. New children register only in the live directory. */
+  def installReplacement(spark: SparkSession, path: String, oldId: String, stage: String, id: String): Unit =
+    if (configured(spark)) {
+      val live     = directory(path)
+      val fs       = live.getFileSystem(spark.sessionState.newHadoopConf())
+      val archived = retiredDirectory(path, oldId)
+      if (!fs.exists(archived)) {
+        requireNativeGeneration(spark, path, oldId)
+        require(fs.rename(live, archived), s"Cannot archive dependency witnesses at '$path'")
+      }
+      require(fs.exists(new Path(archived, owner(oldId))), s"Missing retired generation witness at '$path'")
+      installPlainTarget(spark, path, stage, id)
+    }
+
+  def installPlainTarget(spark: SparkSession, path: String, stage: String, id: String): Unit =
+    if (configured(spark)) {
+      val live   = directory(path)
+      val fs     = live.getFileSystem(spark.sessionState.newHadoopConf())
+      val staged = receipt(spark, "create", StreamingTableMetadata.normalizePath(spark, stage))
+      val dest   = receipt(spark, "create", StreamingTableMetadata.normalizePath(spark, path))
+      val digest = StreamingTableMetadata.readText(staged.getFileSystem(spark.sessionState.newHadoopConf()), staged)
+      require(digest.matches("[0-9a-f]{64}"), "Invalid staged CREATE receipt")
+      if (!fs.exists(new Path(live, owner(id)))) {
+        requireNativeGeneration(spark, stage, id)
+        require(!fs.exists(live), s"Unexpected replacement dependency witnesses at '$path'")
+        initialize(spark, path, id)
+      }
+      requireNativeGeneration(spark, path, id)
+      if (!matches(spark, dest, digest)) writeReceipt(spark, dest, digest)
+    }
+
+  private def movedDirectory(spark: SparkSession, identity: String, path: String, id: String): Path =
+    receipt(spark, "mv-replaced-children", s"$identity\n${StreamingTableMetadata.normalizePath(spark, path)}\n$id")
+
+  private def provenDirectory(spark: SparkSession, dir: Path, id: String): Boolean = {
+    val marker = new Path(dir, owner(id))
+    val fs     = marker.getFileSystem(spark.sessionState.newHadoopConf())
+    fs.exists(marker) && fs.getFileStatus(marker).isFile && fs.getFileStatus(marker).getLen == 0L
+  }
+
+  def hasMovedGeneration(spark: SparkSession, identity: String, original: String, id: String): Boolean =
+    provenDirectory(spark, movedDirectory(spark, identity, original, id), id)
+
+  /** Move the actual native owner and child markers together; no catalog row can recreate these proofs. */
+  def preserveQuarantinedChildren(
+      spark: SparkSession,
+      identity: String,
+      original: String,
+      quarantine: String,
+      id: String,
+      ancestors: Seq[String]
+  ): Unit = if (configured(spark)) {
+    val conf = spark.sessionState.newHadoopConf()
+    def move(source: Path, generation: String, required: Boolean): Unit = {
+      val dest = movedDirectory(spark, identity, original, generation)
+      val fs   = source.getFileSystem(conf)
+      if (fs.exists(source)) {
+        require(provenDirectory(spark, source, generation), s"Unverified native dependency markers at $source")
+        fs.mkdirs(dest.getParent)
+        org.apache.hadoop.fs.FileContext
+          .getFileContext(fs.getUri, conf)
+          .rename(fs.makeQualified(source), fs.makeQualified(dest), org.apache.hadoop.fs.Options.Rename.NONE)
+      }
+      if (required || fs.exists(dest))
+        require(provenDirectory(spark, dest, generation), s"Missing dependency proof at $dest")
+    }
+    ancestors.filterNot(_ == id).foreach(g => move(retiredDirectory(quarantine, g), g, required = false))
+    move(directory(quarantine), id, required = true)
+  }
+
+  private def archivedEdge(spark: SparkSession, source: StreamingDependencySource, marker: String): Option[Path] = {
+    if (
+      configured(spark) && source.parentIdentity.startsWith("materialized:") && hasMovedGeneration(
+        spark,
+        source.parentIdentity,
+        source.parentPath,
+        source.parentDeltaTableId
+      )
+    )
+      return Some(
+        new Path(movedDirectory(spark, source.parentIdentity, source.parentPath, source.parentDeltaTableId), marker)
+      )
+    val dir = retiredDirectory(source.parentPath, source.parentDeltaTableId)
+    val fs  = dir.getFileSystem(spark.sessionState.newHadoopConf())
+    Option(dir)
+      .filter(_ =>
+        source.parentIdentity.startsWith("materialized:") &&
+          fs.exists(new Path(dir, owner(source.parentDeltaTableId))) &&
+          DeltaLog.forTable(spark, new Path(source.parentPath)).update().metadata.id != source.parentDeltaTableId
+      )
+      .map(new Path(_, marker))
+  }
+
   private def receipt(spark: SparkSession, kind: String, identity: String): Path = {
     val index = StreamingTableMetadata.resetIndexPath(spark, identity)
     new Path(index.getParent, s"$kind-${index.getName}")
@@ -645,6 +750,14 @@ private[spark] object StreamingDependencyWitness extends Logging {
   ): Unit = {
     val parentIdentity = source.parentIdentity
     val path           = new Path(source.parentPath)
+    archivedEdge(spark, source, childMarker).foreach { ref =>
+      val fs = ref.getFileSystem(spark.sessionState.newHadoopConf())
+      if (fs.exists(ref)) {
+        require(fs.getFileStatus(ref).isFile && fs.getFileStatus(ref).getLen == 0L, "Invalid retired child marker")
+        if (remove) retireMarker(fs, ref, childIdentity)
+      }
+      return
+    }
     if (!path.getFileSystem(spark.sessionState.newHadoopConf()).exists(path)) return
     val dir         = directory(source.parentPath)
     val fs          = dir.getFileSystem(spark.sessionState.newHadoopConf())
@@ -918,12 +1031,14 @@ private[spark] object StreamingDependencyWitness extends Logging {
   private def verifyIncoming(spark: SparkSession, target: StreamingTableCascadeTarget): Unit = {
     val marker = child(target.identity, target.tableId, target.deltaTableId)
     target.dependencySources.filterNot(orphanedParent(spark, _)).foreach { source =>
-      requireParent(spark, source)
-      val snapshot = DeltaLog.forTable(spark, new Path(source.parentPath)).update()
-      if (snapshot.version < 0L || snapshot.metadata.id != source.parentDeltaTableId)
-        StreamingTableErrors.invalid(s"Changed parent generation '${source.parentIdentity}' before retirement")
-      val ref = new Path(directory(source.parentPath), marker)
-      val fs  = ref.getFileSystem(spark.sessionState.newHadoopConf())
+      val ref = archivedEdge(spark, source, marker).getOrElse {
+        requireParent(spark, source)
+        val snapshot = DeltaLog.forTable(spark, new Path(source.parentPath)).update()
+        if (snapshot.version < 0L || snapshot.metadata.id != source.parentDeltaTableId)
+          StreamingTableErrors.invalid(s"Changed parent generation '${source.parentIdentity}' before retirement")
+        new Path(directory(source.parentPath), marker)
+      }
+      val fs = ref.getFileSystem(spark.sessionState.newHadoopConf())
       if (!fs.exists(ref) || !fs.getFileStatus(ref).isFile || fs.getFileStatus(ref).getLen != 0L)
         StreamingTableErrors.invalid(s"Missing child marker before retirement of '${target.identity}'")
     }

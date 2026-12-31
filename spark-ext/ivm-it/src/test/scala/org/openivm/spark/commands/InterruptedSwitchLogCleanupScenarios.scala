@@ -208,7 +208,7 @@ abstract class InterruptedSwitchLogCleanupScenarios extends IvmParitySpecBase("i
       "DROP MATERIALIZED VIEW",
       "CREATE both again"
     )
-    sql("DROP MATERIALIZED VIEW iswl_r")
+    sql("DROP MATERIALIZED VIEW iswl_r CASCADE")
     dropped("iswl_r", location)
     spark.catalog.tableExists("iswl_r_dep") shouldBe false
     create("iswl_r", having("iswl_r_src"))

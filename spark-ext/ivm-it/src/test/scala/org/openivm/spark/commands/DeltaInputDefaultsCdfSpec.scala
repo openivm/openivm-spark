@@ -256,8 +256,9 @@ class DeltaInputDefaultsCdfSpec extends IvmParitySpecBase("delta-input-defaults"
     sql(s"CREATE OR REPLACE MATERIALIZED VIEW did_kept_mv $body")
     inputs("did_kept_mv") shouldBe Map("did_feed" -> ("cdf" -> true))
     spark.sql("UPDATE did_src.did_feed SET v = 11 WHERE id = 1")
-    refreshMv("did_kept_mv")
-    assertMvCorrect("did_kept_mv", "SELECT * FROM VALUES (1, 10), (2, 20) AS t(id, v)")
+    spark.sql("INSERT INTO did_src.did_feed VALUES (3, 30)")
+    sql(s"CREATE OR REPLACE MATERIALIZED VIEW did_kept_mv $body")
+    assertMvCorrect("did_kept_mv", "SELECT * FROM VALUES (1, 10), (2, 20), (3, 30) AS t(id, v)")
 
     sql(s"CREATE MATERIALIZED VIEW did_moved_mv $body")
     usual("did_moved_mv")

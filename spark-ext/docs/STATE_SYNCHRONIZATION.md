@@ -16,9 +16,11 @@ before a pass receive its outcome. Later requests require a follow-up pass;
 covered failures propagate and a later explicit request can retry. Fair pass
 admission prevents asynchronous work overtaking waiting synchronous requests.
 
-A local capture barrier drains in-flight state mutations and checkpoints
-each RocksDB shard, including its OpenIVM transaction manifests, as one
-coherent generation. Packing and upload run after the barrier is released,
+A local capture barrier checkpoints RocksDB shards, including their OpenIVM
+transaction manifests, as one coherent generation. Independent in-flight
+shards can retain their prior committed state; mutations without a proven
+independent cut are drained first (see [publication cuts](#publication-cuts)).
+Packing and upload run after the barrier is released,
 so later mutations can proceed. A generation under
 `.openivm-state-sync/snapshots/<generation>/` contains a `writer` marker
 with the writer lease's token and one of two payloads.
@@ -30,6 +32,11 @@ with the writer lease's token and one of two payloads.
 No synchronous request succeeds before uploads close, validation succeeds
 and the writer publishes the commit. The format does not change when a
 command waits for publication.
+
+With state sync configured, `CREATE MATERIALIZED VIEW IF NOT EXISTS` waits for
+publication if it changes the registered unique key, even in asynchronous mode.
+A fresh driver therefore restores the key the statement accepted. Restating an
+already verified key does not itself require a new publication.
 
 [Streaming table](STREAMING_TABLES.md) dependency reads restore state before
 checking for a local catalog. With `spark.openivm.stateSync.async.enabled=false`
@@ -185,6 +192,18 @@ publishes V2 again, so that a build without V3 can read the root, unless the
 root holds V3-only state or outgrows V2. Its driver log then says why it still
 publishes V3. See
 [Rolling back to a build without V3](#rolling-back-to-a-build-without-v3).
+
+For synchronous deployments with many `skipChangeCommits` subscriptions, use
+`spark.openivm.stateSync.async.enabled=false` and opt into
+`spark.openivm.stateSync.incremental.enabled=true` at startup **after every
+reader of the root supports V3**. One changed view then publishes changed
+objects and references unchanged siblings instead of uploading the entire V2
+ZIP. Check `uploaded_bytes`, not `archive_bytes` (the V3 root manifest size),
+and verify the retained inputs on a cold restore before rollout. Keep the
+single-writer lease enabled. Leave `spark.openivm.stateSync.incremental.oneWay.enabled`
+off to preserve the option of [publishing a V2 generation before downgrading](#rolling-back-to-a-build-without-v3);
+an over-limit root cannot downgrade. This deployment choice does not change
+the engine default.
 
 V3-only state is retained input in the `retained_blocks` column family. A new
 segment goes there only after you commit to V3 with
@@ -474,8 +493,11 @@ the strength of the small-root or entry-count-overflow evidence alone.
 
 ### Rolling back to a build without V3
 
-A build without V3 can take over a root again once the root's newest
-generation is V2. Publish that generation with the build that has V3:
+A V2 marker proves archive readability, not application compatibility. A
+pre-V3 reader also requires a subscription bound to its absolute state path
+and remote URI. Views newly subscribed under reversible V3 keep that binding
+alongside the portable identity used by current readers. Do not assume a
+portable-only subscription created before this change can be downgraded.
 
 1. Pause every writer of the root, and note the newest file under
    `.openivm-state-sync/commits/`. Unless you set
@@ -484,9 +506,11 @@ generation is V2. Publish that generation with the build that has V3:
 2. Start one application with the same state path and remote URI, and with
    `spark.openivm.stateSync.incremental.enabled=false` and
    `spark.openivm.stateSync.async.enabled=false` at Spark startup.
-3. Restore, then publish once. On a new driver, a publication without a
-   restore returns without publishing. Run a command that changes state, which
-   does both, or call `maybeRestore(spark)` and then `backupNow(spark)` on
+3. Restore and refresh each subscribed view before handing off the root.
+   A skipping input maintained from snapshot plus compensation must export
+   the accepted rows as a legacy retained chain. Merely packing the same files
+   into V2 does not do that. Do not hand off if any refresh refuses. For a root
+   without subscribed views, call `maybeRestore(spark)` and then `backupNow(spark)` on
    `org.openivm.spark.common.rocksdb.OpenIvmStateSync` from Scala, or on
    `spark._jvm.org.openivm.spark.common.rocksdb.OpenIvmStateSync` with
    `spark._jsparkSession` from Python.
@@ -670,18 +694,14 @@ publication, and any other request for the next one. Disable this with
 `spark.openivm.stateSync.checkpoint.enabled=false`, which publishes a fresh
 generation for every synchronous request batch.
 
-Owned REFRESH admission holds the root barrier for the remainder of a command
-only after a recovery-state mutation. Read-only scopes and writes confined to
-the diagnostic `refresh_profile` and `refresh_sql_log` stores hold it during
-their operation, not during the command's later computation. A publication can
-therefore cover completed work while another command is still doing read-only
-work. Once a command has changed recovery state, subsequent reads or diagnostic
-writes do not release its barrier: capture still waits for its complete epoch.
-Replacement windows and covering-generation checks are unchanged. This does
-not remove waits behind a slow command that has already changed recovery state,
-or change V2/V3 archive selection and reader compatibility.
+Owned REFRESH admission tracks recovery-state writes through the command's
+complete epoch. Read-only scopes and writes confined to the diagnostic
+`refresh_profile` and `refresh_sql_log` stores hold the barrier during their
+operation, not during the command's later computation. Store-only writes can
+use the independent publication cuts below; arbitrary root writes retain the
+whole-epoch barrier.
 
-The driver counts state changes as they happen: a write to a RocksDB store, the
+The driver counts completed mutation epochs: a write to a RocksDB store, the
 creation or deletion of a store, and any other change made under the state
 barrier. Writes that change nothing, such as an empty batch, are not counted.
 A clock-independent view over Delta inputs keeps its recorded evaluation clock
@@ -727,6 +747,43 @@ V3 counts only the evidence captured by a trusted generation. If collection
 finds a missing object and the full repair fails, that evidence stays pending
 for the next command or the application-end drain. Evidence written after
 capture also stays pending, even when the publication succeeds.
+
+### Publication cuts
+
+`spark.openivm.stateSync.publicationCuts.enabled=true` (the default) lets a
+completed REFRESH publish without waiting for an unrelated admitted REFRESH
+that has already written its own RocksDB shards. This requires covered
+acknowledgment and the single-process RocksDB catalog. Guarded SQL keeps its
+existing barrier. Set the key to `false` to restore whole-mutation waiting;
+the V2/V3 formats, default format and reader compatibility are unchanged.
+
+The capture barrier freezes store operations while it selects a cut. It records
+all stores written by every unfinished command, and carries those stores' prior
+committed contents into the new generation, never their partial live contents.
+A command spanning several shards excludes all of them together. A newly
+created unfinished shard that was absent at the prior cut remains absent.
+Completed writes are captured together and their coverage is acknowledged only
+after the generation commits under the existing writer-lease fence.
+
+Exclusion is conservative: a completed mutation that wrote or read an active
+shard forces a wait. Catalog enumeration can prove a narrower dependency:
+the exact metadata it returned must equal the prior committed metadata. This
+allows metadata readers past a watermark-only mutation, but never past a changed
+metadata projection. Unknown root writes, replacement windows, missing baseline
+proof and overlapping mutations keep the original barrier.
+
+V2 retains one immutable local capture per active backup destination and copies
+excluded shards from it. V3 reuses the committed inventory's objects. Only a
+successfully committed local capture becomes the next baseline; an interrupted
+capture or upload cannot replace it. A fresh driver first establishes a full
+committed baseline. The previous retained capture is removed on replacement or
+application stop; crash recovery still uses only the remote committed generation.
+
+The publication-cut log identifies the active store paths considered for
+exclusion and the paths actually carried forward. `spark.backup.barrier_wait`
+measures any remaining conservative wait; `spark.backup.capture` includes
+constructing the coherent cut. A no-op or net-zero REFRESH does not wait for an
+unrelated admitted store mutation solely because that mutation is in flight.
 
 Buffered phase timings are local to the state directory (`_openivm/refresh_profile/local_phases`).
 V2, V3 and guarded SQL publications do not capture them. A cold restore keeps the
@@ -897,7 +954,7 @@ names the `holder`.
 | `OPENIVM_STATE_SYNC_STALE_STATE` | `40001` | Another application published a newer generation after this one restored the root. Writing would roll it back, so OpenIVM refused. | Restart the application so that it restores the newest generation, then rerun the command. |
 | `OPENIVM_STATE_SYNC_STALE_LOCAL_STATE` | `55000` | Restore found this application's local state older than the root's newest generation, as when another application published while this driver kept its `spark.openivm.statePath`, or incomplete. It refused to use it, and nothing was changed. | Delete the local state directory the message names, or move it aside, then restart the application with the same `spark.openivm.statePath`. |
 | `OPENIVM_STATE_SYNC_UNPROVEN_STORE` | `55000` | Restore found a store in the root's newest generation whose commits this build cannot prove, as when a writer that is neither this build nor a release before native heads committed to it, or it is damaged. Nothing was restored or changed. | Restore the root from a copy this build published, or set `spark.openivm.stateSync.uri` to an empty directory in the same lakehouse and DROP and CREATE the views and streaming tables again. |
-| `OPENIVM_STATE_SYNC_WRITER_LEASE_LOST` | `40001` | This application lost the lease, for example after a pause longer than the TTL, and another application took it over. Its publication was refused. | Restart the application and rerun the command. A refresh that was not published is recovered as after a lost driver. |
+| `OPENIVM_STATE_SYNC_WRITER_LEASE_LOST` | `40001` | This application lost the lease, for example after a pause longer than the TTL, and another application took it over. Its publication was refused. A Delta-subscription refresh also reports this retryable error when its post-write transaction proof fails and the persisted lease confirms ownership loss; a proof anomaly while it still holds the lease remains non-retryable. | Restart the application and rerun the command. A refresh that was not published is recovered as after a lost driver. |
 | `OPENIVM_STATE_SYNC_WRITER_LEASE_UNSUPPORTED` | `0A000` | The root's filesystem cannot create a file only if it is absent. | Use `abfss://`, `hdfs://` or a local path, or disable the lease if only one application ever writes the root. |
 | `OPENIVM_STATE_SYNC_UNSUPPORTED_FORMAT` | `0A000` | The root's newest generation, or the first upload restore would adopt, is in a newer state format than this build reads. Nothing was restored or changed. | Run a build that reads that format. A root never returns to an older format. |
 

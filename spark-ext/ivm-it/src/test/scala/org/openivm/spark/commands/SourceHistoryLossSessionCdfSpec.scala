@@ -17,7 +17,15 @@ class SourceHistoryLossSessionCdfSpec extends SourceHistoryLossScenarios("source
     ExactTextCdf.forgetProofsForTesting()
     views.foreach { case (view, query, policy) =>
       withClue(s"$view: ") {
-        create(view, policy, query, orReplace = true)
+        if (policy == "AUTO") create(view, policy, query, orReplace = true)
+        else {
+          val before = backingVersion(view)
+          intercept[Exception](create(view, policy, query, orReplace = true)).getMessage should include(
+            "cdf_change_data_unavailable"
+          )
+          backingVersion(view) shouldBe before
+          sql(s"REFRESH MATERIALIZED VIEW $view FULL")
+        }
         assertMvCorrect(view, query)
       }
     }

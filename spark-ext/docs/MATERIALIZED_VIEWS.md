@@ -309,7 +309,9 @@ and an `INCREMENTAL STRICT` refusal names `policy_layout_unavailable` or
 If required history is already missing, an `AUTO` or `INCREMENTAL` view
 recomputes from the current source snapshots and re-baselines the source, with outcome
 `full_refresh_executed` and reason `cdf_rebaseline`; later refreshes are
-incremental again. `INCREMENTAL STRICT` refuses without writing; see
+incremental again. `INCREMENTAL STRICT` refuses missing CDF history without
+writing (`OPENIVM_INPUT_REBASELINE_REQUIRED`, SQLSTATE `55000`). Use
+`REFRESH MATERIALIZED VIEW ... FULL` to rebuild once and keep the policy. See
 [Opt-in STRICT correctness repair](#opt-in-strict-correctness-repair).
 Log cleanup can remove the commit of the source version a view consumed
 while it keeps every later commit. A view that reads the source's rows at
@@ -322,7 +324,7 @@ remaining checkpoint rebuilds; their change rows are then read from the
 collected snapshot, as after `delta.deletedFileRetentionDuration`.
 If `VACUUM` removes a required file while the aged feed is being staged,
 the attempt fails without changing the view or consuming the range under
-either policy. Retry under `AUTO` to recover. Once staged, the change rows
+either policy. Use `REFRESH MATERIALIZED VIEW ... FULL` to recover. Once staged, the change rows
 do not depend on the original files.
 
 A view a `STRING` input feeds also proves that the rows it stores are the rows
@@ -1381,11 +1383,9 @@ new baseline; it does not claim the missing signed interval was consumed,
 and the next new change remains incremental. `STRICT`, ineligible `AUTO`
 cases, or unreadable captured snapshots fail with an actionable view, input
 and version-range error without advancing target rows or source cursors.
-Under a policy other than `AUTO`, the error also names
-`ALTER MATERIALIZED VIEW ... SET REFRESH POLICY AUTO`, so the next refresh
-can attempt that recovery once. A subscription returns to its earlier policy
-after that refresh (see
-[Policy switches of a subscription](#policy-switches-of-a-subscription)).
+For an exact subscription, `OPENIVM_INPUT_REBASELINE_REQUIRED` (SQLSTATE
+`55000`) names `ALTER MATERIALIZED VIEW ... RESUME INPUTS FROM CURRENT SNAPSHOT`.
+This rebuilds once from current snapshots without changing the refresh policy.
 
 For a `cdf` input, an accepted interval older than the input's
 `delta.deletedFileRetentionDuration` stays incremental if its required
@@ -1903,8 +1903,9 @@ protocol stops the refresh before it writes. A whole-table replacement may
 change all but the columns the
 view reads (see above). Column comments, and columns the view does not read,
 are not part of this contract. The error names the view, the input, the version and
-each change, and leaves the view and its cursors as they were. To read the new
-contract, run `DROP MATERIALIZED VIEW` and `CREATE` the view again. For a
+each change, and leaves the view and its cursors as they were. Except for the
+approved subscription change below, a new contract needs `DROP MATERIALIZED VIEW`
+and `CREATE`. For a
 renamed input column, `DeltaSourceChanges.ReadContractChange` reports the first
 incompatible Delta version and both names by column-mapping identity, even after
 later appends. When Delta history is available, `INCOMPATIBLE_VIEW_SCHEMA_CHANGE`
@@ -1912,6 +1913,49 @@ identifies the input, version and old and new types of changed fields, including
 nested struct fields. A reset approval cannot rewrite the stored query. Preserve any
 history retained only in the view before recreating it: a new subscription
 starts from the current source, not from the view's retained rows.
+
+**Adopt a compatible change without discarding retained rows (#690).** For an
+unfiltered projection such as `SELECT k, v FROM events` over one skip-listed
+Delta input, a schema-evolving append can widen `SMALLINT` to `INT` or `INT`
+to `BIGINT` where Delta supports it, or append nullable fields to a projected
+struct. A `UNION ALL` of projections and a partitioned `ROW_NUMBER` ranker
+with a `STRUCT(*)` tie-breaker can also adopt one changing input. The ranker
+can absorb a new nullable column at the end of the row it orders by. Every
+input must be skip-listed. Static predicates and clock lookbacks can stay in
+these two shapes. All refresh policies still refuse by default. Review the view, input,
+field types and Delta versions in `INCOMPATIBLE_VIEW_SCHEMA_CHANGE`. Only for
+the reviewed cut, use the digest in that refusal, in the same Spark session as
+the refresh:
+
+```sql
+SET spark.openivm.deltaInputs.skipChangeCommits.acceptSchemaChange=<64-hex-digest>;
+REFRESH MATERIALIZED VIEW events_mv;
+RESET spark.openivm.deltaInputs.skipChangeCommits.acceptSchemaChange;
+```
+
+Clear the setting even on failure. Another commit to **any** input invalidates
+the approval. A reset approval cannot substitute for it. The intervals must
+contain only appends and compatible metadata changes. A rename, removal,
+replacement, correction, narrowing, mapped column, join or aggregate is not
+eligible. Use a plain, unpartitioned and unclustered target
+without downstream incremental views, constraints or row tracking. The prior
+source cut and complete intervening log must still be available.
+
+The refresh migrates **accepted rows**, not the current source snapshots.
+Allow space for one rewrite of the target and retained state. A direct
+projection keeps those rows in its target. A union or ranker must still have
+its per-input history: a retained copy or a readable prior snapshot plus its
+recorded compensation. The engine checks that those bags reproduce the old
+result at its recorded clock. A target-only history is insufficient here.
+
+One Delta commit preserves the table ID and installs the new schema. New
+nullable fields on old rows are `NULL`. Only net changes appear in the target
+change feed: inserts for a direct append, or, for example, a delete and an
+insert for a changed winner. Check
+`sources[].accepted_schema_change` on the adopting refresh. After a stop
+between the Delta commit and catalog publication, retry ordinary `REFRESH`:
+the recorded receipt and transaction prove the cut, so the retry publishes
+that cut without writing its rows twice. Do not drop the view to retry.
 
 A view reads the source columns its result depends on, as Spark's column
 pruning keeps them. A column that a `SELECT *` in a CTE or a subquery brings in
@@ -1941,7 +1985,7 @@ evolves the schema, whether or not the input maps its columns. Delta's change
 feed reader refuses a range across it, so refresh reads that range the same
 way, each part with its own schema, also across the commit that enables type
 widening: a view that does not read the widened column stays incremental.
-`AUTO` and `INCREMENTAL` rebuild a view that reads it on its next refresh, as
+Outside a subscription, `AUTO` and `INCREMENTAL` rebuild a view that reads it on its next refresh, as
 `REFRESH ... FULL` does below, with reason `source_schema_changed`. Under
 `INCREMENTAL STRICT` such a view fails with `INCOMPATIBLE_VIEW_SCHEMA_CHANGE`
 before it writes, keeps its rows, and names
@@ -1987,7 +2031,7 @@ snapshots, with the same eligibility as the history rebuild above, and never
 reads the commits made while the feed was off. It reports
 `outcome=correctness_repair_executed` and `reason=delta_input_history_rebuilt`.
 `INCREMENTAL STRICT` and `INCREMENTAL` refuse and name `ALTER MATERIALIZED VIEW
-... SET REFRESH POLICY AUTO`. A `log` input reads each commit's added and
+... RESUME INPUTS FROM CURRENT SNAPSHOT`. A `log` input reads each commit's added and
 removed files, never its change feed, so a commit that only turns the feed on
 or off, with any writer protocol upgrade Delta makes for it, is maintenance.
 Its views stay incremental under every policy, `INCREMENTAL STRICT` included,
@@ -2059,6 +2103,46 @@ A digest cannot authorize a disconnected history (drop/recreate), missing
 proof or an incompatible schema. Restore the history or explicitly drop
 and recreate the view to subscribe anew.
 
+**Refuse destructive producer writes before commit.** The separate, default-off
+writer guard runs in producer sessions using the OpenIVM extension and the same
+OpenIVM catalog/state root as their consumers:
+
+```sql
+SET spark.openivm.deltaInputs.writeGuard.enabled=true;
+```
+
+It reads persisted skipping subscriptions, not the producer's current skip list.
+Every name or path resolving to the same physical Delta table receives the same
+protection. SQL, DataFrame batch writes, and native Delta streaming sinks are
+checked against their actual Delta transaction before commit. The guard refuses
+emptying or unconditional DELETE, TRUNCATE, overwrite writes (including partition
+overwrites and streaming complete mode), and REPLACE/CREATE OR REPLACE. It also
+refuses dropped columns and changes to existing types, including nested structs,
+arrays and maps. Appends, partial deletes/updates, maintenance and additive
+schema changes remain allowed. Enable the guard in every producer; it cannot
+protect writes from other applications that have not enabled it.
+
+The typed `OPENIVM_RETAINED_INPUT_WRITE_REFUSED` condition (SQLSTATE `55000`)
+names dependent views and exposes `operation`, `schemaChanges`, `definitionHash`
+and `approval`. After reviewing the proposed reset, copy its approval into the
+same producer session and retry the same write:
+
+```sql
+SET spark.openivm.deltaInputs.writeGuard.approvedReset=<table-id>:<definition-hash>;
+-- Retry the reviewed overwrite or replacement.
+RESET spark.openivm.deltaInputs.writeGuard.approvedReset;
+```
+
+Approval binds the physical table, current table ID/version, operation parameters,
+schema, partition columns and table properties. It is consumed once at the commit
+attempt, including an attempt that subsequently fails; another table, changed
+definition or advanced source needs a fresh approval. DELETE cannot be approved:
+use an empty overwrite, so the reader sees a reset rather than a skipped delete.
+Producer approval never changes a view's accepted rows, source cursor, policy or
+consumer reset approval. Keep `skipChangeCommits.onReset=fail` in consumers when
+accepted-row loss must be refused; explicit RESUME INPUTS FROM CURRENT SNAPSHOT
+and the existing read-contract checks remain separate.
+
 On retry, only the exact committed target transaction can publish a prepared
 input cut. If only target maintenance ran, refresh collects again from the
 committed input history, even if a previous retry already discarded some
@@ -2080,12 +2164,10 @@ later changes stay incremental. If that refresh stops after its commit, the next
 refresh publishes the rebuild without writing again; if it stops before, the
 next refresh rebuilds again. `INCREMENTAL STRICT` and `INCREMENTAL` refuse with
 `state_lag` before advancing any cursor or target row. The error names the first
-unproven version and the recovery: `ALTER MATERIALIZED VIEW ... SET REFRESH
-POLICY AUTO`, whose next refresh rebuilds the view and after which `SET REFRESH
-POLICY` restores the earlier policy, or `DROP MATERIALIZED VIEW` and `CREATE`
-when a rebuild cannot reproduce the subscription, for example with a managed
-input. `ALTER MATERIALIZED VIEW ... RESUME INPUTS FROM CURRENT SNAPSHOT`
-rebuilds it once under its own policy. While the change feed
+unproven version. For `OPENIVM_INPUT_REBASELINE_REQUIRED` (SQLSTATE `55000`),
+`ALTER MATERIALIZED VIEW ... RESUME INPUTS FROM CURRENT SNAPSHOT` rebuilds
+once under the existing policy. If the subscription cannot be reproduced,
+the error names `DROP MATERIALIZED VIEW` and `CREATE` instead. While the change feed
 of the view's own table is disabled, refresh refuses under every policy because
 consumers read that feed. Enable it again; the next refresh treats the disabled
 range as `state_lag`. A change of the table's columns, such as `ALTER TABLE ...
@@ -2102,8 +2184,8 @@ under each of them a refresh reads the same changes of the same inputs and
 proves its inputs and its own table, and only `AUTO` rebuilds the view when that
 proof fails. So a switch to `AUTO` is always accepted, and a switch to
 `INCREMENTAL` or `INCREMENTAL STRICT` needs the view's own Delta table to hold
-the rows its last refresh recorded. After a `state_lag` refusal, set `AUTO`,
-refresh once so it rebuilds the view, then set the earlier policy again.
+the rows its last refresh recorded. After a `state_lag` refusal, use `RESUME INPUTS
+FROM CURRENT SNAPSHOT` to rebuild without switching policies.
 `INCREMENTAL STRICT` also refuses a definition it refuses at CREATE, such as one
 whose rows depend on how ties are broken.
 
@@ -2117,7 +2199,8 @@ reports `outcome=subscription_change_rejected` with the reason in parentheses.
   options.
 - `REFRESH ... FULL` (`refresh_full`), which would recompute it from its inputs'
   snapshots without reading their changes the same way. `DROP` the view and
-  `CREATE` it again, a `DROP` that also drops the views that read it.
+  `CREATE` it again. With readers this requires explicit `CASCADE` or dropping
+  leaves first. Both discard retained history.
 - `SET REFRESH POLICY INCREMENTAL` or `INCREMENTAL STRICT` while its own table
   holds history its last refresh did not record (`state_lag` or
   `target_history_unavailable`).
@@ -2318,6 +2401,25 @@ commits removed. A restating `CREATE MATERIALIZED VIEW IF NOT EXISTS` runs that
 statement for such a view where it keeps every row exactly, so dbt's next run
 resumes it. A foreign commit keeps its `state_lag` refusal.
 
+`CREATE MATERIALIZED VIEW IF NOT EXISTS` returns one typed result row:
+`refresh_id STRING`, `outcome STRING NOT NULL`, and `reason STRING`. When it
+resumes or rebuilds an existing view, these are the inner refresh's actual ID,
+outcome (for example `full_refresh_executed`) and reason. CREATE telemetry also
+reports that outcome. An unchanged no-op reports `create_already_exists` with
+null ID and reason. Result rows work with telemetry disabled; policies and
+resumption behavior are unchanged.
+
+An identical CDF-mode CREATE can also finish an initial load after a driver dies
+between its Delta commit and catalog publication. Before committing, OpenIVM
+durably records the declaration and execution settings, table identity, source
+cut, transaction identity, planned actions, and preceding commit hashes. A cold
+retry verifies that evidence and keeps the original rows, Delta ID and version,
+and input frontier; it does not rerun the query to choose another result. Missing
+or different evidence, a different declaration, or a changed target fails closed
+with `OPENIVM_CREATE_NOT_ADOPTED`. A client query hash alone never replaces this
+proof. Older interrupted loads without the precommit proof retain their existing
+recovery restrictions.
+
 In DML-intercept mode with the RocksDB catalog, or with the Delta catalog and
 state synchronization, the binding of an `INCREMENTAL STRICT` refresh also
 covers the staging records its view has consumed. A refresh publishes the
@@ -2458,7 +2560,7 @@ that version's files, a read refuses with `[OPENIVM_PINNED_VERSION_REMOVED]`
 before it scans a file. Every later refresh of the view, or of a view that reads
 it, refuses with the same condition, since neither its committed result nor its
 layout can be restored. The refusals of the view's own reads and refreshes name
-`DROP` and `CREATE`, and that `DROP` also drops the views and streaming tables
+`DROP` and `CREATE`, and that `DROP ... CASCADE` also drops the views and streaming tables
 that read it. A refresh with `spark.openivm.refresh.strictRepair.enabled`
 refuses the same way: that
 setting repairs lost source history, not the view's own table. `VACUUM` at its
@@ -2513,30 +2615,17 @@ This is not a migration or takeover command. `IF NOT EXISTS` is not allowed.
 view, so an omitted policy clause means `AUTO`. It cannot be combined with
 `IF NOT EXISTS`. If the view does not exist, it behaves exactly like `CREATE`.
 
-If the view exists with the same definition, only its refresh policy changes, in
-place, through the same path as `ALTER ... SET REFRESH POLICY`. The Delta table
-and its identity are kept. Restating the current policy commits nothing while
-the view's recorded state acknowledges every commit to its Delta table.
-Otherwise, as after a refresh that stopped after writing, the restatement
-refreshes the view as the next `REFRESH` would: `AUTO` restores or recomputes
-it, and `INCREMENTAL STRICT` restores it or refuses with that refresh's error.
-When each refresh could only recompute the view or, under `INCREMENTAL STRICT`,
-refuse, the restatement first recomputes it in place under `AUTO`, keeping its
-Delta table, its names and the views that read it, and then applies the
-statement's policy, so the restatement recovers it under every policy,
-also in a lakehouse schema. When that recompute fails, as a cast under ANSI
-mode or a `CHECK` constraint on the view's own Delta table can make it, or the
-view refuses the statement's policy, the statement raises that error and the
-view keeps the policy it had (#453). In Delta CDF mode that is a view whose source no
-longer holds change rows it has not consumed, because `VACUUM` or log cleanup
-removed them or its change feed was turned off (`cdf_change_data_unavailable`),
-that records no watermark for a source (`cdf_watermark_missing`), or whose
-source was overwritten since it last read it (`source_replaced`) (#413, #419),
-and in either mode a view whose stored rows or recorded projection an earlier
-build left apart from its definition (#363). A view that reads the recomputed
-view then refreshes exactly or, under `INCREMENTAL STRICT`, refuses without
-writing until its own same-definition `CREATE OR REPLACE` recomputes it in
-place too. A recompute that changes the columns of a backing table keeps
+If the view exists with the same definition, the statement first runs the
+refresh its **current** policy permits. Pending inserts are applied to the view
+and its publication. A downstream reader sees those changes on its next
+refresh. A Delta subscription advances its accepted inputs incrementally and
+keeps rows retained under `skipChangeCommits`; it does not replace them with
+the source's current snapshot. A current view can report no pending work.
+Only after that refresh succeeds does the statement apply its requested policy.
+Under `INCREMENTAL STRICT`, a refusal is returned without switching to `AUTO`
+or advancing rows or cursors. When that refusal names `REFRESH MATERIALIZED VIEW
+... FULL`, that explicit statement is the in-place rebuild, not an ordinary
+restatement. A recompute that changes the columns of a backing table keeps
 its partition columns, clustering, `NOT NULL` columns and `CHECK` constraints
 (#451). Where this build's projection lacks a column that layout names, the view
 is instead rebuilt through the redefinition, decided before anything changes,
@@ -2576,7 +2665,63 @@ a column comment, keep the restatement in place. A view that cannot be
 redefined, such as one another view reads, refuses with the recovery a refresh
 names.
 
-Any other definition is a redefinition. The new definition is built completely
+Any other definition is a redefinition. In Delta CDF mode, a changed query for a
+view can be installed at the same location when the old and new definitions
+can preserve the public relation kind. A public SQL view stays a view even if the new query would normally create a direct table. A direct table stays direct when the physical rows, types and column names are exactly the public result, even under `FULL`. A direct table cannot hide maintenance columns, apply a read-time HAVING filter or Top-K limit, or publish remapped output names.
+OpenIVM uses this path when a lakehouse manages the table location or a
+materialized view reads the old generation. It stages the new rows privately,
+journals their source versions and the exact Delta commits, then replaces the
+live schema and rows in one Delta commit without dropping the name. A plain
+reader sees either generation, not a missing table. For a public SQL view,
+OpenIVM first pins its projection (including HAVING and Top-K) to the old
+backing version with `ALTER VIEW AS`. It installs the new backing schema and
+data while that pin remains readable, then publishes the new projection over
+the live backing table with `ALTER VIEW AS`. Neither name is dropped. Retrying the statement
+after an interruption finishes installation from the journal. A dependent view
+bound to the retired generation refuses refresh without advancing. If its stored
+query still resolves and the new binding is verified, restate the reader's own
+`CREATE OR REPLACE MATERIALIZED VIEW` to retain its name and history. If a used
+column was removed, save its dependent definitions and retained history before
+dropping and recreating it with corrected SQL.
+
+When intercept staging, a streaming checkpoint, or an unverified reader still
+belongs to the old generation, keep the target and create the replacement
+under a new name. To reuse the name, first preserve history and dependent
+definitions. For a
+streaming reader run the named `DROP STREAMING TABLE`, or for an unbound MV
+run the named `DROP MATERIALIZED VIEW`, then retry and recreate the affected
+readers. For an intercept rebuild, drop and recreate the target and rebuild
+its descendants. A drop can cascade; do not use it if
+inputs cannot reconstruct the rows you need.
+
+`CREATE OR REPLACE` over an unowned managed Delta table can install a direct MV
+at the same location. This deliberately replaces the table's rows and schema;
+it does not require them to match the query. The existing Delta UUID and
+version are fenced before a private load is published in a single commit.
+The name remains readable throughout, and the next OpenIVM statement can
+finish a journaled publication after an interruption. This is not loss-free
+adoption: to retain the existing rows and identity, use the separately named
+publisher and guarded `CREATE ... IF NOT EXISTS` takeover described above.
+
+If the new definition needs a wrapper, a single `CREATE OR REPLACE` can change
+an owned direct MV or an unowned managed Delta table into a SQL view. OpenIVM
+checkpoints the source cut and exact Delta generation, prepares and verifies the
+new backing, then renames the old table to a private quarantine. It verifies
+the quarantined UUID and version before creating the wrapper or retiring the
+old table. External DDL that concurrently rebinds these names is unsupported,
+as for `DROP MATERIALIZED VIEW`. On an identity mismatch, preserve the exact
+quarantine named in the error; do not drop it to force a retry. The new
+backing has its own Delta UUID and history. Preserve any history you need
+from the old managed table before replacing it.
+
+During staging, readers still see the old result. Between rename and wrapper
+creation the public name can be missing; after a driver stop, retry an OpenIVM
+statement on that name to complete the swap. A default Spark reader returns
+the complete old or new result, or fails the whole read with a missing relation
+or file. A reader setting `spark.sql.files.ignoreMissingFiles=true` opts into
+skipping missing files and may see partial or empty results.
+
+For an external view with no readers the new definition is built completely
 at fresh physical paths, so it gets a new location and Delta table identity.
 Plain Spark readers (including `CREATE TABLE AS SELECT`) continue to see the
 old view while the replacement is prepared. The swap removes the old names,
@@ -2608,18 +2753,18 @@ consumed, as `DROP` does, so the new definition reads every source from the
 snapshot its initial load used, even after a source was dropped and re-created
 and its versions restarted.
 
-A redefinition is rejected, before anything is touched, when other materialized
-views or streaming tables read the view, under its name or through another
+A redefinition is rejected, before anything is touched, when streaming tables or materialized
+views without a verified generation binding read the view, under its name or through another
 catalog name or SQL view that resolves to its Delta table, either now or when
 that reader was created, when either definition pins source
 snapshots or keeps grouped-window state, when a source-version advance, policy
 switch or pin repair is pending, when the new definition reads the view itself,
 when OpenIVM does not own the view's catalog registration, or when
-`spark.openivm.managedTablesRoot` is set. Use `ALTER ... SET REFRESH POLICY` or
+a managed table location requires a layout the in-place installation cannot preserve. Use `ALTER ... SET REFRESH POLICY` or
 `DROP` followed by `CREATE` for those views. A switch whose pinned version no
 `RESTORE` returns to can never finish, so it rejects no redefinition, which
 rebuilds the view; a rejection for another reason, such as views that read it,
-names `DROP`, which also drops them, and `CREATE`. A
+names `DROP ... CASCADE`, which also drops them, and `CREATE`. A
 `CREATE MATERIALIZED VIEW` whose
 sources resolve to the view's Delta table, under any name, waits for a running
 redefinition and fails if that redefinition retired the table, and a
@@ -4051,19 +4196,31 @@ VERIFY MATERIALIZED VIEW sales_summary;
 [`VERIFY MATERIALIZED VIEW`](VERIFY_MATERIALIZED_VIEW.md) is read-only and
 returns `PASS`, `FAIL` or `UNAVAILABLE` with a reason.
 
-`DROP MATERIALIZED VIEW` cascades to all dependent materialized views and
-streaming tables, leaves first.
-`IF EXISTS` ignores a missing root; it does not disable the cascade. A
-successful DROP returns one row per dependent (`dropped_dependent`, `kind`)
+`DROP MATERIALIZED VIEW [IF EXISTS] name [RESTRICT | CASCADE]` defaults to
+`RESTRICT`. A root with dependent materialized views or streaming tables
+raises `OPENIVM_DROP_RESTRICTED` before any reader is removed or stopped.
+`IF EXISTS` ignores a missing root only. `CASCADE` explicitly removes the
+readers, leaves first. A successful DROP returns one row per dependent (`dropped_dependent`, `kind`)
 in removal order, not a row for the requested view. `dropped_dependent` is
 fully qualified (for example, `spark_catalog.sales.daily`). A leaf or a
 missing `IF EXISTS` target returns no rows. An MV-only cascade also logs a
 single `WARN` listing the same qualified names in the same order.
 
-When selectively rebuilding an upstream dbt model `p`, use `dbt run --select p+`.
-The trailing `+` selects its descendants so dbt re-creates them after `p`.
-`dbt-fabricspark` ignores the DROP result rows, so `dbt run --select p` alone
-can leave the dependent views missing after a rebuild.
+Before upgrading a job that intentionally removes a whole graph, change the
+statement to `DROP MATERIALIZED VIEW IF EXISTS p CASCADE` or drop leaves first.
+For an unmodified legacy client, `SET spark.openivm.dropMaterializedView.defaultBehavior=CASCADE`
+restores the old default for that session. Explicit `RESTRICT` still wins.
+`RESET spark.openivm.dropMaterializedView.defaultBehavior` after the migration.
+
+**Destructive recovery:** save the definitions and back up accepted rows for
+the root and every named dependent first. DROP discards their retained-only
+history; rebuilding from today's source snapshots cannot recover those rows.
+Prefer an approved in-place adoption where possible. Only after reviewing the
+loss, stop writers, drop explicitly with `CASCADE`, then recreate the root
+first and the dependents in reverse removal order. Verify each accepted bag
+and cursor before resuming writers. For dbt, `dbt run --select p+` selects the
+whole graph after an intentional wipe. `dbt-fabricspark` ignores DROP result
+rows. Running just `p` cannot restore missing descendants or retained history.
 
 Remove a materialized view with `DROP MATERIALIZED VIEW`, not with `DROP VIEW`
 and `DROP TABLE` of its public view and backing table. Those leave its
@@ -4071,7 +4228,7 @@ registration, so `CREATE`, `CREATE OR REPLACE`, `REFRESH`,
 `ALTER ... SET REFRESH POLICY`, `SHOW OPENIVM REFRESH ELIGIBILITY` and the
 refresh of a view that reads it refuse with `[OPENIVM_ORPHANED_REGISTRATION]`
 before they change anything. The refusal names `DROP MATERIALIZED VIEW`, which
-releases the registration together with the views that read it. A bare-name
+requires `CASCADE` to release the registration together with its readers. A bare-name
 `CREATE` refuses the same way rather than register the view a second time.
 A view created under a bare name records no database, so a view that reads it
 looks for it in the database its own query read it from, and a statement that
