@@ -47,6 +47,33 @@ class ManagedReaderRestatementCdfSpec extends SourceHistoryLossScenarios("manage
       }
   }
 
+  it("rebinds a reader across a table-to-wrapper promotion without trusting a reused former path") {
+    val db = "mrs_kind"
+    FabricLakehouseCatalog.schema(spark, db, Some(s"$warehouseDir/${db}_house/Tables"))
+    val (base, parent, reader) = (s"$db.src", s"$db.parent", s"$db.reader")
+    sql(s"CREATE TABLE $base (id INT) USING DELTA")
+    sql(s"INSERT INTO $base VALUES (1),(1),(2)")
+    create(parent, "AUTO", s"SELECT id FROM $base")
+    val former = meta(parent).location
+    val body   = s"SELECT id FROM $parent"
+    create(reader, "AUTO", body)
+    val old = meta(reader)
+    create(parent, "AUTO", s"SELECT id, COUNT(*) AS n FROM $base GROUP BY id HAVING COUNT(*) > 1", orReplace = true)
+    sql(s"CREATE TABLE delta.`$former` USING DELTA AS SELECT 99 AS id")
+    intercept[SourceIdentityRebindingException](refresh(reader)).getMessage should include("CREATE OR REPLACE")
+    create(reader, "AUTO", body, orReplace = true)
+    meta(reader).refreshType shouldBe old.refreshType
+    meta(reader).location shouldBe old.location
+    assertMvCorrect(reader, body)
+    assertMvCorrect(s"delta.`$former`", "SELECT 99 AS id")
+    sql(s"INSERT INTO $base VALUES (2),(3)")
+    refresh(parent)
+    refresh(reader)
+    assertMvCorrect(reader, body)
+    sql(s"DROP MATERIALIZED VIEW $reader")
+    sql(s"DROP MATERIALIZED VIEW $parent")
+  }
+
   it("names DROP and CREATE only when the stored reader query can no longer resolve") {
     val db = "mrs_removed"
     FabricLakehouseCatalog.schema(spark, db, Some(s"$warehouseDir/${db}_house/Tables"))
