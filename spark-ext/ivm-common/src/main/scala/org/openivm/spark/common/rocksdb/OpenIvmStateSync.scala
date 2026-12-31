@@ -1146,6 +1146,8 @@ object OpenIvmStateSync {
   }
 
   private def guardedBinding(spark: SparkSession): Option[GuardedBinding] = guardedUri(spark).map { uri =>
+    require(!FeatureGate.stateSyncDiagnosticHistory(spark) && !FeatureGate.stateSyncDiagnosticRehydrate(spark),
+      "openivm state-sync: diagnostic history is not supported by guarded SQL")
     checkGuardedSettings(spark)
     val binding = guardedBindings
       .synchronized(Option(guardedBindings.get(spark.sparkContext)))
@@ -2512,6 +2514,16 @@ object OpenIvmStateSync {
     val unpublished = if (firstPublication) pendingSnapshot(fs, remoteRoot) else None
     val restorable  = committed.orElse(unpublished)
     val generation  = restorable.map(_.root.getName)
+    val history = restorable.flatMap(_.archive).flatMap(_.history)
+    val split = FeatureGate.stateSyncDiagnosticHistory(spark)
+    val rehydrate = FeatureGate.stateSyncDiagnosticRehydrate(spark)
+    require(!(split && rehydrate), "openivm state-sync: enable diagnostic history or request rehydration, not both")
+    if (history.nonEmpty && !split && !rehydrate)
+      throw new java.io.IOException("openivm state-sync: V4 diagnostic history requires explicit enablement or cold rehydration")
+    if (history.nonEmpty && rehydrate && files.nonEmpty)
+      throw new java.io.IOException("openivm state-sync: rehydration requires a fresh empty local root")
+    val control = new Path(remoteRoot, ".openivm-state-sync")
+    restorable.foreach(snapshot => DiagnosticHistoryTransport.bind(spark, fs, control, snapshot.root, history))
     val stores      = scala.collection.mutable.Set.empty[String]
     var restored    = Option.empty[OpenIvmIncrementalSnapshot.Inventory]
     def read(destination: File, full: Boolean, localState: Boolean): Boolean =
@@ -2541,6 +2553,10 @@ object OpenIvmStateSync {
         try
           installSnapshot(local) { staged =>
             read(staged, full = true, localState = false)
+            if (history.nonEmpty && rehydrate) {
+              DiagnosticHistoryTransport.rehydrate(spark, staged, fs, control, generation)
+              restored = None
+            }
             stores.toVector.sorted.foreach { store =>
               OpenIvmSnapshotArchive.checkInterrupted()
               try {
@@ -2725,7 +2741,8 @@ object OpenIvmStateSync {
       objects: Option[OpenIvmSnapshotObjects.Writer],
       contents: Option[OpenIvmIncrementalSnapshot.Inventory] = None,
       stores: Map[String, StoreRecord] = Map.empty,
-      tables: Map[String, String] = Map.empty
+      tables: Map[String, String] = Map.empty,
+      history: Option[String] = None
   )
 
   /** What an object listing found: every V3 object, and those no retained generation and no newer snapshot references,
@@ -2846,7 +2863,10 @@ object OpenIvmStateSync {
     val priorCut = state.committedCut.filter(c =>
       committed.contains(c.generation) && lineage(OpenIvmStateBarrier.root(spark), uri).flatten.contains(c.generation)
     )
-    withPackedSnapshot(spark, local, generation, trace, Some(state), Some(objects), incremental, confirmed, priorCut) {
+    val prepareHistory: Option[File => String] = if (FeatureGate.stateSyncDiagnosticHistory(spark))
+      Some(capture => DiagnosticHistoryTransport.pack(spark, capture, fs, controlRoot, remoteRoot, generation, committed.lastOption))
+    else None
+    withPackedSnapshot(spark, local, generation, trace, Some(state), Some(objects), incremental, confirmed, priorCut, prepareHistory) {
       (archive, packed, onCommitted) =>
         try {
           publishSnapshot(
@@ -2865,11 +2885,12 @@ object OpenIvmStateSync {
             namedUnder,
             publishStarted
           )
-          val trusted = packed.contents.isEmpty ||
+          val trustedCore = packed.contents.isEmpty ||
             confirmedGeneration(OpenIvmStateBarrier.root(spark), uri).exists(c =>
               c.generation == generation && c.trusted
             )
-          if (packed.contents.isDefined && trusted)
+          val trusted = trustedCore && packed.history.forall(_ => DiagnosticHistoryTransport.trusted(spark))
+          if ((packed.contents.isDefined || packed.history.nonEmpty) && trusted)
             OpenIvmStateBarrier.publishedEvidence(spark, packed.evidenceGeneration)
           publication = Some(
             SnapshotPublication(
@@ -2878,7 +2899,7 @@ object OpenIvmStateSync {
               packed.checksum,
               packed.archiveBytes,
               trusted = trusted,
-              objectDestination = packed.contents.map(_ => destination)
+              objectDestination = if (packed.contents.nonEmpty || packed.history.nonEmpty) Some(destination) else None
             )
           )
         } finally {
@@ -2903,7 +2924,8 @@ object OpenIvmStateSync {
       objects: Option[OpenIvmSnapshotObjects.Writer],
       incremental: Boolean,
       confirmed: Option[Confirmed] = None,
-      priorCut: Option[CommittedCut] = None
+      priorCut: Option[CommittedCut] = None,
+      prepareHistory: Option[File => String] = None
   )(
       consume: (File, PackedArchive, () => Unit) => Unit
   ): Unit = {
@@ -2995,8 +3017,11 @@ object OpenIvmStateSync {
             // generation's files: it is neither checkpointed nor read.
             val tracked   = incremental && objects.isDefined && storeReuseEnabled(spark)
             val carryFrom = confirmed.filter(_ => tracked)
+            def projectStore(db: java.nio.file.Path): Boolean = prepareHistory.isDefined &&
+              Set("refresh_profile/rocksdb", "refresh_sql_log/rocksdb")(statePath(db))
             val clean = carryFrom.fold(Set.empty[java.nio.file.Path]) { base =>
               included
+                .filterNot(projectStore)
                 .filter(db => base.stores.get(statePath(db)).flatMap(_.state).exists(storeUnchanged(db, _)))
                 .toSet
             }
@@ -3113,6 +3138,7 @@ object OpenIvmStateSync {
       }
 
       val packed = trace.measure("spark.backup.pack_hash", "durability") {
+        val history = prepareHistory.map(_(capture))
         val files     = backupFiles(capture)
         val inventory = OpenIvmSnapshotArchive.inventory(files)
         trace.markCapturedInventory(files.size, Some(inventory.bytes))
@@ -3216,7 +3242,7 @@ object OpenIvmStateSync {
                 packIncremental()
             }
         trace.markArchive(result.archiveBytes, result.objects)
-        result
+        result.copy(history = history)
       }
       val onCommitted = () => {
         published = true
@@ -3234,7 +3260,7 @@ object OpenIvmStateSync {
           }
         else backup.foreach(_.discardCommittedCut())
         // V3 collection can still invalidate this generation before publishOnce returns.
-        if (packed.contents.isEmpty) OpenIvmStateBarrier.publishedEvidence(spark, packed.evidenceGeneration)
+        if (packed.contents.isEmpty && packed.history.isEmpty) OpenIvmStateBarrier.publishedEvidence(spark, packed.evidenceGeneration)
         lastPublicationNanos.put(canonicalLocalRoot(spark), System.nanoTime() - publicationStarted)
         coveredLegacyDrop.foreach { case (state, ticket) => legacyDrops.remove(state, ticket) }
         coveredGuardedDrop.foreach { case (state, ticket) => state.pendingDrop.compareAndSet(ticket, null) }
@@ -3312,7 +3338,8 @@ object OpenIvmStateSync {
     val incremental  = packed.objects.isDefined
     val archiveBytes = packed.archiveBytes
     val checksum     = packed.checksum
-    val version      = if (incremental) "V3" else "V2"
+    val coreVersion  = if (incremental) "V3" else "V2"
+    val version      = if (packed.history.nonEmpty) "V4" else coreVersion
     val remoteArchive =
       new Path(remoteRoot, if (incremental) OpenIvmIncrementalSnapshot.ManifestName else "snapshot.zip")
     val copyHook = copyLocalFileHookForTesting
@@ -3332,7 +3359,8 @@ object OpenIvmStateSync {
     val pendingCommit = new Path(commitRoot, s".$generation.pending")
     val committed     = new Path(commitRoot, s"$generation.commit")
     trace.measure("spark.backup.commit", "durability") {
-      val record = s"OPENIVM_STATE_SNAPSHOT_$version\n$generation\n$archiveBytes\n$checksum\n"
+      val suffix = packed.history.fold("")(history => s"$coreVersion\n$history\n")
+      val record = s"OPENIVM_STATE_SNAPSHOT_$version\n$generation\n$archiveBytes\n$checksum\n$suffix"
         .getBytes(StandardCharsets.UTF_8)
       val output = fs.create(pendingCommit, false)
       try output.write(record)
@@ -3383,6 +3411,10 @@ object OpenIvmStateSync {
       writer.foreach(lease => namedUnder.fold(lease.afterCommit(generation))(lease.afterCommit(generation, _)))
       packed.objects.foreach(_.committed())
     }
+    DiagnosticHistoryTransport.bind(spark, fs, controlRoot, remoteRoot, packed.history)
+    packed.history.foreach(_ => Option(collectionMarks.get(controlRoot.toString)).foreach { marks =>
+      DiagnosticHistoryTransport.references(spark).foreach(r => marks.remove(r.name))
+    })
     onCommitted()
     longestPublicationMs.accumulateAndGet(
       (System.nanoTime() - publishStarted) / 1000000L,
@@ -3670,6 +3702,7 @@ object OpenIvmStateSync {
         if confirmedGenerations.replace(key, confirmed, confirmed.copy(trusted = false))
       } log.warn(s"openivm state-sync: generation ${confirmed.generation} at $controlRoot $reason")
     if (!fs.exists(objectsRoot)) {
+      DiagnosticHistoryTransport.distrust(fs.makeQualified(controlRoot).toString, Set.empty)
       distrust("references objects, but no object is left")(_.inventory.objects.nonEmpty)
       return Collected(0L, 0L, None)
     }
@@ -3686,9 +3719,11 @@ object OpenIvmStateSync {
     val commitTimes = retained.flatMap { generation =>
       try {
         val commit = fs.getFileStatus(new Path(new Path(controlRoot, "commits"), s"$generation.commit"))
-        readCommitRecord(fs, commit, generation)
-          .filter(_.incremental)
-          .foreach(proof => keep(new Path(snapshotsRoot, generation), proof.digest))
+        val snapshot = new Path(snapshotsRoot, generation)
+        readCommitRecord(fs, commit, generation).foreach { proof =>
+          if (proof.incremental) keep(snapshot, proof.digest)
+          proof.history.foreach(digest => keep(new Path(snapshot, "history"), digest))
+        }
         Some(commit.getModificationTime)
       } catch {
         case error: java.io.IOException if !error.isInstanceOf[java.io.InterruptedIOException] =>
@@ -3709,13 +3744,15 @@ object OpenIvmStateSync {
       .map(_.getPath)
       .filter(snapshot => !retained.contains(snapshot.getName) && retained.headOption.forall(snapshot.getName > _))
       .foreach { snapshot =>
-        val manifest = new Path(snapshot, OpenIvmIncrementalSnapshot.ManifestName)
+        Seq(snapshot, new Path(snapshot,"history")).foreach { root =>
+        val manifest = new Path(root, OpenIvmIncrementalSnapshot.ManifestName)
         if (fs.exists(manifest)) {
           val input = fs.open(manifest)
           val bytes =
             try input.readNBytes(OpenIvmIncrementalSnapshot.RootBytes + 1)
             finally input.close()
-          keep(snapshot, OpenIvmSnapshotObjects.sha256(bytes))
+          keep(root, OpenIvmSnapshotObjects.sha256(bytes))
+        }
         }
       }
     // A page that cannot be read leaves the live set unknown: nothing is marked or deleted. A lost page of an older
@@ -3901,14 +3938,14 @@ object OpenIvmStateSync {
       hook: StateSyncRequestReceipt => Unit
   ): Unit = stateSyncRequestReceiptHookForTesting = hook
 
-  private final case class SnapshotProof(bytes: Long, digest: String, incremental: Boolean)
+  private final case class SnapshotProof(bytes: Long, digest: String, incremental: Boolean, history: Option[String] = None)
   private final case class CommittedSnapshot(root: Path, archive: Option[SnapshotProof])
 
   private val PendingRecord = """\.([0-9]{19}-[0-9a-f-]{36})\.pending""".r
 
   // The first line of a completion record names the state format of its generation. Every change to what a
   // generation stores raises it, so a build refuses a newer format by name instead of reading it as damage.
-  private val NewestStateFormat = 3
+  private val NewestStateFormat = 4
   private val FormatHeader      = """OPENIVM_STATE_SNAPSHOT_V([1-9][0-9]{0,8})""".r
 
   /** Reads a completion record, V1 (loose files), V2 (ZIP proof) or V3 (root manifest proof). */
@@ -3932,11 +3969,13 @@ object OpenIvmStateSync {
     if (record == s"OPENIVM_STATE_SNAPSHOT_V1\n$generation\n") None
     else {
       val lines       = record.split("\\n", -1)
-      val incremental = lines.headOption.contains("OPENIVM_STATE_SNAPSHOT_V3")
+      val split = lines.headOption.contains("OPENIVM_STATE_SNAPSHOT_V4")
+      val incremental = if (split) lines.lift(4).contains("V3") else lines.headOption.contains("OPENIVM_STATE_SNAPSHOT_V3")
       if (
-        lines.length != 5 || (!incremental && lines(0) != "OPENIVM_STATE_SNAPSHOT_V2") ||
+        (if (split) lines.length != 7 || !Set("V2","V3")(lines(4)) || !lines(5).matches("[0-9a-f]{64}")
+          else lines.length != 5 || (!incremental && lines(0) != "OPENIVM_STATE_SNAPSHOT_V2")) ||
         lines(1) != generation || !lines(2).matches("[0-9]{1,12}") ||
-        !lines(3).matches("[0-9a-f]{64}") || lines(4).nonEmpty
+        !lines(3).matches("[0-9a-f]{64}") || lines.last.nonEmpty
       )
         throw new java.io.IOException(s"openivm state-sync: invalid snapshot commit ${status.getPath}")
       val length = lines(2).toLong
@@ -3947,7 +3986,7 @@ object OpenIvmStateSync {
         length != OpenIvmIncrementalSnapshot.LegacyRootBytes
       )
         throw new java.io.IOException("openivm state-sync: invalid V3 manifest length")
-      Some(SnapshotProof(length, lines(3), incremental))
+      Some(SnapshotProof(length, lines(3), incremental, if (split) Some(lines(5)) else None))
     }
   }
 

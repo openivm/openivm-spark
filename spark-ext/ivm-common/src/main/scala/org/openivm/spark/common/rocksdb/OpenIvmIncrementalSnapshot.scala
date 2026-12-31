@@ -353,6 +353,12 @@ private[rocksdb] object OpenIvmIncrementalSnapshot {
     check(missing.isEmpty, "missing history entry")
   }
 
+  /** Verified directory and block-index metadata, not proof that any deferred payload still exists. */
+  def historyIndex(fs: FileSystem, control: Path, snapshot: Path, digest: String, scratch: File): Inventory =
+    readInventory(fs, control, snapshot, digest, scratch, full = false, collect = true, verifyExcluded = false)(
+      _ => false
+    ).getOrElse(throw new IOException("openivm state-sync: history index exceeds the supported metadata limit"))
+
   private def readInventory(
       fs: FileSystem,
       control: Path,
@@ -375,20 +381,22 @@ private[rocksdb] object OpenIvmIncrementalSnapshot {
     val objects     = mutable.HashSet.empty[Ref]
 
     def get(ref: Ref): Array[Byte] = verified(fs, ref.path(control), ref)
-    def readFile(ref: Ref, length: Long, out: OutputStream, nested: mutable.ArrayBuffer[Ref]): Unit = {
+    def readFile(ref: Ref, length: Long, out: OutputStream, nested: mutable.ArrayBuffer[Ref], payload: Boolean): Unit = {
       if (length <= BlockBytes) {
         check(ref.length <= length, "block length")
-        val data  = get(ref)
-        val block = if (ref.length == length) data else inflate(data, length.toInt)
-        check(block.length == length, "block expansion")
-        out.write(block)
+        if (payload) {
+          val data  = get(ref)
+          val block = if (ref.length == length) data else inflate(data, length.toInt)
+          check(block.length == length, "block expansion")
+          out.write(block)
+        }
       } else {
         check(ref.length <= Fanout * RefBytes, "file index size")
         val in = new DataInputStream(new ByteArrayInputStream(get(ref)))
         fileParts(length) { n =>
           val child = readRef(in)
           nested += child
-          readFile(child, n, out, nested)
+          readFile(child, n, out, nested, payload)
         }
         check(in.read() == -1, "trailing block references")
       }
@@ -432,10 +440,10 @@ private[rocksdb] object OpenIvmIncrementalSnapshot {
               if (collect) objects.synchronized { listedFiles(name) = Listed(length, Inline(data)) }
             } else {
               val fileRef = readRef(in)
-              if (selected || verifyExcluded) transfers.submit {
+              if (selected || verifyExcluded || collect) transfers.submit {
                 val out    = output()
                 val nested = mutable.ArrayBuffer.empty[Ref]
-                try readFile(fileRef, length, out, nested)
+                try readFile(fileRef, length, out, nested, selected || verifyExcluded)
                 finally out.close()
                 if (collect) objects.synchronized {
                   listedFiles(name) = Listed(length, Stored(fileRef, nested.toVector))

@@ -1,7 +1,14 @@
 package org.openivm.spark.common
 
 import org.apache.spark.sql.SparkSession
-import org.openivm.spark.common.rocksdb.{OpenIvmRocksDB, OpenIvmRocksDBBatchOps, OpenIvmRocksDBRegistry, RocksDBCodec}
+import org.openivm.spark.common.rocksdb.{
+  DiagnosticHistoryProjection,
+  DiagnosticHistoryTransport,
+  OpenIvmRocksDB,
+  OpenIvmRocksDBBatchOps,
+  OpenIvmRocksDBRegistry,
+  RocksDBCodec
+}
 
 import java.io.File
 import java.nio.file.{Path, Paths}
@@ -260,12 +267,13 @@ object RefreshSqlLogCatalog {
       maxBytes: Long
   ): Vector[ExportRow] = {
     val out   = scala.collection.mutable.ArrayBuffer.empty[ExportRow]
+    val expand = DiagnosticHistoryProjection.reader(DiagnosticHistoryTransport.readSegment(spark, _))
     var bytes = 0L
     // Capture already bounds each request's rows, so its committed rows are read whole.
     committedRows(spark, ExportCfName, exportPrefix(applicationId, requestId)).foreach { case (key, value) =>
       if (out.size >= maxRows) throw QueryLogExport.SnapshotLimit
       val keyParts   = RocksDBCodec.splitComposite(key, maxParts = 4)
-      val valueParts = RocksDBCodec.splitComposite(value, maxParts = 2)
+      val valueParts = RocksDBCodec.splitComposite(expand(value), maxParts = 2)
       require(keyParts.length == 4 && valueParts.length == 2, "Malformed query-log export index row")
       val row = decodeRow(valueParts(0), valueParts(1))
       bytes += QueryLogExport.rowBytes(row)
@@ -297,8 +305,9 @@ object RefreshSqlLogCatalog {
     */
   def scanAll(spark: SparkSession): Seq[RefreshSqlLogRow] = {
     val out = scala.collection.mutable.LinkedHashMap.empty[(Long, String, Int, Int, String), RefreshSqlLogRow]
+    val expand = DiagnosticHistoryProjection.reader(DiagnosticHistoryTransport.readSegment(spark, _))
     committedRows(spark, CfName, Array.emptyByteArray).foreach { case (key, value) =>
-      val row = decodeRow(key, value)
+      val row = decodeRow(key, expand(value))
       // A replay of a legacy key may coexist with its category-qualified replacement.
       // The legacy key sorts first, so the replacement wins without duplicating SHOW rows.
       out.update((tsToMicros(row.profileTimestamp), row.refreshId, row.stmtOrder, row.attemptIdx, row.category), row)

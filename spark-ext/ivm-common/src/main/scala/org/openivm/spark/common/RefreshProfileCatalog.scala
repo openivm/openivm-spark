@@ -3,6 +3,8 @@ package org.openivm.spark.common
 import com.fasterxml.jackson.databind.ObjectMapper
 import org.apache.spark.sql.SparkSession
 import org.openivm.spark.common.rocksdb.{
+  DiagnosticHistoryProjection,
+  DiagnosticHistoryTransport,
   OpenIvmRocksDB,
   OpenIvmRocksDBBatchOps,
   OpenIvmRocksDBRegistry,
@@ -64,7 +66,7 @@ object RefreshProfileCatalog {
   val EvidenceStep: String = "refresh_evidence"
 
   // Marks a store whose earlier evidence is indexed by view. No view name is a NUL byte.
-  private val IndexedKey = Array[Byte](0)
+  private[common] val IndexedKey = Array[Byte](0)
 
   private val json = new ObjectMapper()
 
@@ -218,7 +220,7 @@ object RefreshProfileCatalog {
     */
   private def expire(spark: SparkSession, db: OpenIvmRocksDB): Unit =
     expireRows(spark, db, dbPath(spark)) {
-      if (db.get(LatestEvidenceCfName, IndexedKey).isEmpty) indexEarlierEvidence(db)
+      if (db.get(LatestEvidenceCfName, IndexedKey).isEmpty) indexEarlierEvidence(spark, db)
     }
 
   private def expireRows(spark: SparkSession, db: OpenIvmRocksDB, store: String)(before: => Unit): Unit = {
@@ -235,22 +237,36 @@ object RefreshProfileCatalog {
 
   // Keeps the newest evidence row of each view that has no latest evidence yet. Those rows are synced, unlike the
   // profile writes: no expiry may remove a row they replace before they are durable. A lost marker only repeats this.
-  private def indexEarlierEvidence(db: OpenIvmRocksDB): Unit = {
-    val newest = db.reader
-      .scan(CfName, Array.emptyByteArray)
-      .iterator
-      .map { case (key, value) => decodeRow(key, value) }
-      .flatMap(row => evidenceView(row).map(_ -> row))
-      .toVector
-      .groupBy(_._1)
-      .collect {
-        case (view, rows) if db.get(LatestEvidenceCfName, latestKey(view)).isEmpty => view -> rows.map(_._2).max(order)
+  private[common] def earlierEvidence(
+      scan: ((Array[Byte], Array[Byte]) => Unit) => Unit,
+      hasLatest: Array[Byte] => Boolean
+  ): Vector[(Array[Byte], Array[Byte])] = {
+    val newest = scala.collection.mutable.Map.empty[String, RefreshProfileRow]
+    scan { (key, value) =>
+      val row = decodeRow(key, value)
+      evidenceView(row).foreach { view =>
+        if (newest.get(view).forall(order.lt(_, row))) newest.update(view, row)
       }
+    }
+    newest.iterator.collect {
+      case (view, row) if !hasLatest(latestKey(view)) => latestKey(view) -> encodeLatest(row)
+    }.toVector
+  }
+
+  private def historyReader(spark: SparkSession): Array[Byte] => Array[Byte] =
+    DiagnosticHistoryProjection.reader(DiagnosticHistoryTransport.readSegment(spark, _))
+
+  private def indexEarlierEvidence(spark: SparkSession, db: OpenIvmRocksDB): Unit = {
+    val expand = historyReader(spark)
+    val newest = earlierEvidence(
+      visit => db.reader.scan(CfName, Array.emptyByteArray).foreach { case (key, value) => visit(key, expand(value)) },
+      key => db.get(LatestEvidenceCfName, key).nonEmpty
+    )
     if (newest.isEmpty) db.appendUnsynced(LatestEvidenceCfName, Seq(IndexedKey -> Array.emptyByteArray))
     else {
       db.withBatch { batch =>
-        newest.foreach { case (view, row) =>
-          OpenIvmRocksDBBatchOps.put(db, batch, LatestEvidenceCfName, latestKey(view), encodeLatest(row))
+        newest.foreach { case (key, value) =>
+          OpenIvmRocksDBBatchOps.put(db, batch, LatestEvidenceCfName, key, value)
         }
         OpenIvmRocksDBBatchOps.put(db, batch, LatestEvidenceCfName, IndexedKey, Array.emptyByteArray)
       }
@@ -265,7 +281,8 @@ object RefreshProfileCatalog {
   def scanAll(spark: SparkSession): Seq[RefreshProfileRow] = {
     val durable = OpenIvmRocksDBRegistry
       .read(spark, dbPath(spark), ColumnFamilies.toSet, cacheKey = None) { reader =>
-        val rows = reader.scan(CfName, Array.emptyByteArray).map { case (key, value) => decodeRow(key, value) }
+        val expand = historyReader(spark)
+        val rows = reader.scan(CfName, Array.emptyByteArray).map { case (key, value) => decodeRow(key, expand(value)) }
         val kept = rows.iterator.map(rowId).toSet
         rows ++ latestRows(reader).filterNot(row => kept(rowId(row)))
       }
@@ -282,10 +299,11 @@ object RefreshProfileCatalog {
   def evidence(spark: SparkSession, view: String): Seq[RefreshProfileRow] =
     OpenIvmRocksDBRegistry
       .read(spark, dbPath(spark), ColumnFamilies.toSet, cacheKey = None) { reader =>
+        val expand = historyReader(spark)
         val rows = reader
           .scan(CfName, Array.emptyByteArray)
           .iterator
-          .map { case (key, value) => decodeRow(key, value) }
+          .map { case (key, value) => decodeRow(key, expand(value)) }
           .filter(row => evidenceView(row).contains(view))
           .toVector
         val kept = rows.iterator.map(rowId).toSet
@@ -310,7 +328,7 @@ object RefreshProfileCatalog {
   def forgetView(spark: SparkSession, view: String): Unit =
     if (new File(dbPath(spark), "CURRENT").isFile)
       withStore(spark) { db =>
-        if (db.get(LatestEvidenceCfName, IndexedKey).isEmpty) indexEarlierEvidence(db)
+        if (db.get(LatestEvidenceCfName, IndexedKey).isEmpty) indexEarlierEvidence(spark, db)
         if (db.get(LatestEvidenceCfName, latestKey(view)).nonEmpty) {
           db.withBatch(batch => OpenIvmRocksDBBatchOps.delete(db, batch, LatestEvidenceCfName, latestKey(view)))
           ()

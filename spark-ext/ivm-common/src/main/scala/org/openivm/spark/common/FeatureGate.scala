@@ -59,6 +59,8 @@ object FeatureGate {
     * V3-only state (see [[StateSyncIncrementalOneWayKey]]) and fits V2, so a build without V3 can read it.
     */
   val StateSyncIncrementalEnabledKey: String = "spark.openivm.stateSync.incremental.enabled"
+  val StateSyncDiagnosticHistoryKey: String = "spark.openivm.stateSync.diagnosticHistory.enabled"
+  val StateSyncDiagnosticRehydrateKey: String = "spark.openivm.stateSync.diagnosticHistory.rehydrate"
 
   /** The operator's commitment to V3 (default `false`). Once a V3 generation is committed, new retained-input
     * segments use the `retained_blocks` column family, which only V3 publishes and only a build with V3 reads. Until
@@ -843,6 +845,12 @@ object FeatureGate {
 
   def stateSyncIncrementalEnabled(spark: SparkSession): Boolean =
     SparkSessionAccess.contextConfBoolean(spark, StateSyncIncrementalEnabledKey, default = false)
+
+  def stateSyncDiagnosticHistory(spark: SparkSession): Boolean =
+    SparkSessionAccess.contextConfBoolean(spark, StateSyncDiagnosticHistoryKey, default = false)
+
+  def stateSyncDiagnosticRehydrate(spark: SparkSession): Boolean =
+    SparkSessionAccess.contextConfBoolean(spark, StateSyncDiagnosticRehydrateKey, default = false)
 
   /** Whether the application started with [[StateSyncIncrementalEnabledKey]] set to `false`, not merely unset. */
   def stateSyncIncrementalDisabled(spark: SparkSession): Boolean =
