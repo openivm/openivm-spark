@@ -5,12 +5,14 @@ import java.nio.file.Files
 
 import scala.collection.mutable
 
+import com.google.common.io.Closer
 import org.apache.spark.{SparkEnv, TaskContext}
-import org.apache.spark.serializer.{DeserializationStream, SerializationStream}
+import org.apache.spark.serializer.SerializationStream
 import org.apache.spark.sql.catalyst.expressions.UnsafeRow
 import org.apache.spark.sql.execution.UnsafeRowSerializer
 import org.apache.spark.sql.execution.metric.SQLMetric
 import org.apache.spark.storage.BlockId
+import org.apache.spark.util.Utils
 
 /** A window frame may replay a completed partition several times or stop reading it early. Spark's sorter opens a
   * reader for every spill run for each iterator. The input is already sorted: appending to one local block lets each
@@ -18,15 +20,15 @@ import org.apache.spark.storage.BlockId
   */
 private[window] final class RepairRowStore(fields: Int, rowLimit: Int, byteLimit: Long, metric: SQLMetric)
     extends RepairRowStoreBase {
-  private val env        = SparkEnv.get
-  private val task       = TaskContext.get()
-  private val codec      = new UnsafeRowSerializer(fields).newInstance()
-  private val small      = mutable.ArrayBuffer.empty[UnsafeRow]
-  private val readers    = mutable.Set.empty[DeserializationStream]
-  private var used       = 0L
-  private var count      = 0
-  private var file: File = _
-  private var id: BlockId = _
+  private val env                         = SparkEnv.get
+  private val task                        = TaskContext.get()
+  private val codec                       = new UnsafeRowSerializer(fields).newInstance()
+  private val small                       = mutable.ArrayBuffer.empty[UnsafeRow]
+  private var streams: Closer             = _
+  private var used                        = 0L
+  private var count                       = 0
+  private var file: File                  = _
+  private var id: BlockId                 = _
   private var writer: SerializationStream = _
   task.addTaskCompletionListener[Unit](_ => clear())
 
@@ -42,7 +44,9 @@ private[window] final class RepairRowStore(fields: Int, rowLimit: Int, byteLimit
         val block = env.blockManager.diskBlockManager.createTempLocalBlock()
         id = block._1
         file = block._2
-        writer = codec.serializeStream(env.serializerManager.wrapStream(id, new FileOutputStream(file)))
+        streams = Closer.create()
+        val raw = streams.register(new FileOutputStream(file))
+        writer = codec.serializeStream(env.serializerManager.wrapStream(id, raw))
         small.foreach(r => writer.writeValue(r))
         small.clear()
         task.taskMetrics().incMemoryBytesSpilled(used)
@@ -53,8 +57,9 @@ private[window] final class RepairRowStore(fields: Int, rowLimit: Int, byteLimit
   }
 
   private def finishWrite(): Unit = if (writer != null) {
-    writer.close()
+    val out = writer
     writer = null
+    out.close()
     val bytes = file.length()
     metric += bytes
     task.taskMetrics().incDiskBytesSpilled(bytes)
@@ -66,19 +71,15 @@ private[window] final class RepairRowStore(fields: Int, rowLimit: Int, byteLimit
     else if (file == null) small.iterator.drop(startIndex)
     else {
       finishWrite()
-      val in = codec.deserializeStream(env.serializerManager.wrapStream(id, new FileInputStream(file)))
-      readers += in
+      val raw = streams.register(new FileInputStream(file))
+      val in  = streams.register(codec.deserializeStream(env.serializerManager.wrapStream(id, raw)))
       val result = new Iterator[UnsafeRow] {
-        private var left = RepairRowStore.this.count
+        private var left              = RepairRowStore.this.count
         override def hasNext: Boolean = left > 0
         override def next(): UnsafeRow = {
           if (!hasNext) throw new NoSuchElementException
           val row = in.readValue[UnsafeRow]()
           left -= 1
-          if (left == 0) {
-            in.close()
-            readers -= in
-          }
           row
         }
       }
@@ -87,16 +88,15 @@ private[window] final class RepairRowStore(fields: Int, rowLimit: Int, byteLimit
   }
 
   override def clear(): Unit = {
-    try {
-      finishWrite()
-      readers.foreach(_.close())
-    } finally {
-      readers.clear()
-      if (file != null) Files.deleteIfExists(file.toPath)
+    if (file != null) {
+      Utils.tryWithSafeFinally(finishWrite()) {
+        Utils.tryWithSafeFinally(streams.close())(Files.deleteIfExists(file.toPath))
+      }
+      streams = null
       file = null
-      small.clear()
-      used = 0L
-      count = 0
     }
+    small.clear()
+    used = 0L
+    count = 0
   }
 }

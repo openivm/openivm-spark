@@ -7,5 +7,5 @@ private[window] abstract class RepairRowStoreBase extends ExternalAppendOnlyUnsa
 
 private[window] trait RepairWindowCompat extends WindowExecBase {
   protected def samePartition: (UnsafeRow, UnsafeRow) => Boolean = _ == _
-  protected def maxBufferBytes: Long = RepairWindowExec.MaxBufferBytes
+  protected def maxBufferBytes: Long                             = RepairWindowExec.MaxBufferBytes
 }

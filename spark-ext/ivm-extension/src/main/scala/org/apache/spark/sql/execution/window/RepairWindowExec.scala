@@ -40,13 +40,16 @@ case class RepairWindowExec(
       new Iterator[InternalRow] {
         private var current = Iterator.empty: Iterator[UnsafeRow]
         private var pos     = 0
-        override def hasNext: Boolean = current.hasNext || source.hasNext
+        override def hasNext: Boolean = {
+          val available = current.hasNext || source.hasNext
+          if (!available && !store.isEmpty) store.clear()
+          available
+        }
         override def next(): InternalRow = {
           if (!current.hasNext) {
             store.clear()
             val owner = key(source.head).copy()
-            do store.add(source.next())
-            while (source.hasNext && same(owner, key(source.head)))
+            do store.add(source.next()) while (source.hasNext && same(owner, key(source.head)))
             frames.foreach(_.prepare(store))
             current = store.generateIterator()
             pos = 0

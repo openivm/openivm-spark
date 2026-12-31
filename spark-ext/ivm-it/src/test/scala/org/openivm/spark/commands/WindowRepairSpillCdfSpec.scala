@@ -13,8 +13,8 @@ import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 class WindowRepairSpillCdfSpec extends IvmParitySpecBase("window-repair-spill") with CdfMode {
   override protected def extraSparkConf: Map[String, String] = Map(
     FeatureGate.StateSyncAsyncEnabledKey -> "false",
-    "spark.sql.adaptive.enabled" -> "false",
-    "spark.io.encryption.enabled" -> "true"
+    "spark.sql.adaptive.enabled"         -> "false",
+    "spark.io.encryption.enabled"        -> "true"
   )
   private val hash = "0123456789abcdef0123456789abcdef"
 
@@ -50,8 +50,13 @@ class WindowRepairSpillCdfSpec extends IvmParitySpecBase("window-repair-spill") 
       spilled.get() should be > 0L
     } finally spark.sparkContext.removeSparkListener(tasks)
     assertMvCorrect("wrs_mv", query)
-    spark.read.format("delta").option("readChangeFeed", "true").option("startingVersion", prior + 1)
-      .load(mvDataLocation("wrs_mv")).where("k=2").count() shouldBe 0L
+    spark.read
+      .format("delta")
+      .option("readChangeFeed", "true")
+      .option("startingVersion", prior + 1)
+      .load(mvDataLocation("wrs_mv"))
+      .where("k=2")
+      .count() shouldBe 0L
   }
 
   it("bounds replay for a null owner across simultaneous nullable frames, only inside a repair") {
@@ -66,7 +71,7 @@ class WindowRepairSpillCdfSpec extends IvmParitySpecBase("window-repair-spill") 
     val baseline = spark.createDataFrame(expected.collect().toList.asJava, expected.schema)
     WindowRepairPlanning.scoped(spark, ranked = true) {
       val changed = spark.sql(query)
-      val nodes = changed.queryExecution.executedPlan.collect { case r: RepairWindowExec => r }
+      val nodes   = changed.queryExecution.executedPlan.collect { case r: RepairWindowExec => r }
       nodes should have size 1
       val output = spark.createDataFrame(changed.collect().toList.asJava, changed.schema)
       nodes.head.metrics("spillSize").value should be > 0L
