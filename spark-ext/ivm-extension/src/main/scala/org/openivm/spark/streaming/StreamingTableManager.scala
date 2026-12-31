@@ -1982,12 +1982,13 @@ object StreamingTableManager {
   private[spark] def resolveMaterializedCascadePlan(
       spark: SparkSession,
       meta: MvMetadata,
-      observed: MaterializedCascadeSources.Observed = MaterializedCascadeSources.Observed.Empty
+      observed: MaterializedCascadeSources.Observed = MaterializedCascadeSources.Observed.Empty,
+      restrict: Boolean = false
   ): CascadePlan = {
     val root = materializedNode(spark, meta)
     val recovering = targetAbsent(spark, root.target) &&
       StreamingDropRecovery.materializedRootArchive(spark, root.target).nonEmpty
-    resolveCascadePlan(spark, root.copy(unlinked = recovering), forDrop = true, observed)
+    resolveCascadePlan(spark, root.copy(unlinked = recovering), forDrop = true, observed, restrict)
   }
 
   private final case class CascadeNode(
@@ -2081,7 +2082,8 @@ object StreamingTableManager {
       spark: SparkSession,
       root: CascadeNode,
       forDrop: Boolean,
-      observed: MaterializedCascadeSources.Observed = MaterializedCascadeSources.Observed.Empty
+      observed: MaterializedCascadeSources.Observed = MaterializedCascadeSources.Observed.Empty,
+      restrict: Boolean = false
   ): CascadePlan = {
     val visiting = mutable.Set.empty[String]
     val visited  = mutable.Set.empty[String]
@@ -2094,7 +2096,8 @@ object StreamingTableManager {
       if (!visiting.add(parent.target.identity))
         StreamingTableErrors.invalid(s"Managed dependency graph contains a cycle at '${parent.target.identity}'")
       parent.drop.foreach(drop => parked += preflightDrop(spark, drop, root.target.identity, cause))
-      directCascadeChildren(spark, parent, sources, forDrop).foreach { child =>
+      // RESTRICT inventories live streams without requiring a checkpoint archive for a drop it will refuse.
+      directCascadeChildren(spark, parent, sources, forDrop && !restrict).foreach { child =>
         val byParent = parents.getOrElseUpdate(child.target.identity, mutable.Map.empty)
         byParent.get(parent.target.identity).foreach { existing =>
           if (existing != parent.target)
@@ -2114,7 +2117,8 @@ object StreamingTableManager {
     }
 
     visit(root, None)
-    checkCascadeArchives(spark, Some(root.target), ordered.toSeq, parked = parked.toSeq)
+    if (!restrict || ordered.isEmpty)
+      checkCascadeArchives(spark, Some(root.target), ordered.toSeq, parked = parked.toSeq)
     val plan = CascadePlan(
       root.target,
       ordered.toSeq,
@@ -2122,7 +2126,7 @@ object StreamingTableManager {
         identity -> byParent.values.toSeq.sortBy(_.identity)
       }.toMap
     )(sources.observations(root.target +: ordered.toSeq))
-    if (forDrop) plan.descendants.filter(_.kind == "materialized").foreach { target =>
+    if (forDrop && !restrict) plan.descendants.filter(_.kind == "materialized").foreach { target =>
       StreamingDropRecovery.materializedArchive(spark, target, plan.parentsByIdentity(target.identity))
     }
     plan
@@ -2771,7 +2775,8 @@ object StreamingTableManager {
           meta,
           context.operationId,
           Some(ownership),
-          onCatalogRemoved
+          onCatalogRemoved,
+          cascadeRoot = Some(context.rootTarget)
         )
         CascadeDropResult(archiveLocation = archived, runtime = None)
 

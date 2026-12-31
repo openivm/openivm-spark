@@ -10,7 +10,7 @@ import org.apache.logging.log4j.core.config.Property
 import org.apache.logging.log4j.core.layout.PatternLayout
 import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.TableIdentifier
-import org.openivm.spark.commands.DropMaterializedViewCommand
+import org.openivm.spark.commands.{DropMaterializedViewCommand, OpenIvmCascadeDroppedException}
 import org.openivm.spark.common.{FeatureGate, MvCatalog}
 import org.openivm.spark.parity.base.{CdfMode, InterceptMode, IvmParityMode, IvmParitySpecBase}
 import org.scalatest.LoneElement._
@@ -66,9 +66,28 @@ abstract class MaterializedDropCascadeScenarios extends IvmParitySpecBase("mv-dr
         }
       }
 
-      drop(s"DROP MATERIALIZED VIEW $db.p", Seq("c"))
+      def restrict(statement: String, dependents: String*): Unit = {
+        val refusal = intercept[AnalysisException](sql(statement).collect()).getMessage
+        Seq("OPENIVM_DROP_RESTRICTED", "retained-only history", "CASCADE", "root first").foreach(part =>
+          refusal should include(part)
+        )
+        dependents.foreach(t => refusal should include(s"$db.$t"))
+        assertMvCorrect(s"$db.c", child)
+      }
+      restrict(s"DROP MATERIALIZED VIEW $db.p", "c")
+      drop(s"DROP MATERIALIZED VIEW $db.p CASCADE", Seq("c"))
+      def guardedRefresh(table: String) = sql(
+        s"REFRESH MATERIALIZED VIEW $db.$table EXPECT QUERY HASH '0123456789abcdef0123456789abcdef' IF EXISTS"
+      ).head()
+      def removed() = intercept[OpenIvmCascadeDroppedException](guardedRefresh("c"))
+      val receipt   = removed()
+      receipt.root should include(s"$db.p")
+      receipt.condition shouldBe "OPENIVM_CASCADE_DROPPED"
+      intercept[AnalysisException](sql(s"REFRESH MATERIALIZED VIEW $db.c").collect()).getSqlState shouldBe "42P01"
+      guardedRefresh("never").getAs[String]("status") shouldBe "absent"
       val changed = s"SELECT k, SUM(v) AS s, COUNT(*) AS n, MAX(v) AS mx FROM $db.src GROUP BY k"
       sql(s"CREATE MATERIALIZED VIEW $db.p AS $changed")
+      removed().operationId shouldBe receipt.operationId
       sql(s"CREATE MATERIALIZED VIEW IF NOT EXISTS $db.c AS $child")
       sql(s"INSERT INTO $db.src VALUES (1, 1), (3, 30)")
       sql(s"REFRESH MATERIALIZED VIEW $db.p")
@@ -77,7 +96,9 @@ abstract class MaterializedDropCascadeScenarios extends IvmParitySpecBase("mv-dr
       assertMvCorrect(s"$db.c", s"SELECT k, s FROM ($changed) p WHERE s > 0")
 
       sql(s"CREATE MATERIALIZED VIEW $db.d AS SELECT k FROM $db.c")
-      val guarded  = s"DROP MATERIALIZED VIEW IF EXISTS $db.p"
+      val guarded = s"DROP MATERIALIZED VIEW IF EXISTS $db.p"
+      restrict(guarded, "c", "d")
+      spark.conf.set(FeatureGate.DropDefaultBehaviorKey, "cascade")
       val warnings = List.newBuilder[String]
       val logger   = LoggerContext.getContext(false).getLogger(classOf[DropMaterializedViewCommand].getName)
       val capture = new AbstractAppender(db, null, PatternLayout.createDefaultLayout(), false, Property.EMPTY_ARRAY) {
@@ -87,9 +108,11 @@ abstract class MaterializedDropCascadeScenarios extends IvmParitySpecBase("mv-dr
       capture.start()
       logger.addAppender(capture)
       try {
+        restrict(s"$guarded RESTRICT", "c", "d")
         drop(guarded, Seq("d", "c"))
         sql(guarded).collect() shouldBe empty
       } finally {
+        spark.conf.unset(FeatureGate.DropDefaultBehaviorKey)
         logger.removeAppender(capture)
         capture.stop()
       }
@@ -109,9 +132,12 @@ abstract class MaterializedDropCascadeScenarios extends IvmParitySpecBase("mv-dr
       sql(s"CREATE MATERIALIZED VIEW $db.c AS SELECT id FROM $db.p")
       val id     = sql(s"CREATE STREAMING TABLE $db.s AS SELECT id FROM STREAM $db.c").head().getAs[String]("query_id")
       val writer = Option(spark.streams.get(id)).getOrElse(fail("No streaming writer"))
-      val drop   = s"DROP MATERIALIZED VIEW IF EXISTS $db.p"
+      val drop   = s"DROP MATERIALIZED VIEW IF EXISTS $db.p CASCADE"
       try {
         writer.processAllAvailable()
+        val restricted = intercept[AnalysisException](sql(s"DROP MATERIALIZED VIEW $db.p")).getMessage
+        restricted should (include("OPENIVM_DROP_RESTRICTED") and include(s"$db.s"))
+        writer.isActive shouldBe true
         val failure = intercept[AnalysisException](sql(drop).collect())
         Seq(s"$db.p", s"spark_catalog.$db.c", s"spark_catalog.$db.s", archive, "required by streaming table").foreach {
           part =>

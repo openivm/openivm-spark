@@ -200,7 +200,7 @@ class StreamingRetiredSubtreeSpec extends StreamingDependencySpecBase("streaming
         sql(s"CREATE MATERIALIZED VIEW $leaf AS SELECT id FROM $db.m").collect()
         StreamingDependencyCatalog.materializedIdentity(leaf)
       }
-      val drop = s"DROP MATERIALIZED VIEW $db.m"
+      val drop = s"DROP MATERIALIZED VIEW $db.m CASCADE"
       // A streaming leaf first commits the pre-move snapshot; fail the publication after the DROP.
       failPublication(drop, onCommit = if (kind == "stream") 2 else 1)
       spark.catalog.tableExists(leaf) shouldBe false

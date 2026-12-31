@@ -105,7 +105,9 @@ class RestatementFastPathCdfSpec extends IvmParitySpecBase("restatement-fast-pat
       refreshPolicy = live.refreshPolicy
     )
     val stale = live.copy(querySql = summed("rfp_observed_removed_src"))
-    MaterializedViewReplacement.declare(spark, cmd, None, Some(stale)).map(_.meta) shouldBe Some(live)
+    MaterializedViewReplacement
+      .declare(spark, cmd, None, Some(stale), () => fail("read-only restatement attempted a key write"))
+      .map(_.meta) shouldBe Some(live)
     registered(view) shouldBe live
     assertMvCorrect(view, query)
     sql("INSERT INTO rfp_observed_src VALUES ('b', 4)")

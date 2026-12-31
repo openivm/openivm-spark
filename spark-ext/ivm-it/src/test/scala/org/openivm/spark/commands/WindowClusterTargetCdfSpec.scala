@@ -143,11 +143,11 @@ class WindowClusterTargetCdfSpec extends IvmParitySpecBase("window-cluster-targe
          |JOIN ${prefix}_owner o ON f.k = o.k LEFT JOIN ${prefix}_match t ON o.h = t.h
          |LEFT JOIN ${prefix}_member m ON COALESCE(t.m,-1) = m.h""".stripMargin
     val shapes = Seq(
-      "window" -> s"""SELECT f.k, f.ts, COALESCE(m.v, 1) AS v FROM ($ranked) f
+      "window" -> s"""SELECT f.k, f.ts AS path, COALESCE(m.v, 1) AS v FROM ($ranked) f
                      |JOIN ${prefix}_owner o ON f.k = o.k LEFT JOIN ${prefix}_member m ON COALESCE(o.h,-1) = m.h""".stripMargin,
       "left_join" -> lookup("owner")
     )
-    val queries = if (vectors) Seq("left_join" -> lookup("owner"), "path" -> lookup("path")) else shapes
+    val queries = if (vectors) shapes :+ ("path" -> lookup("path")) else shapes
     queries.foreach { case (kind, body) =>
       sql(
         s"CREATE MATERIALIZED VIEW ${prefix}_$kind TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}'='$hash') " +
@@ -155,22 +155,7 @@ class WindowClusterTargetCdfSpec extends IvmParitySpecBase("window-cluster-targe
       )
     }
     sql(s"INSERT INTO ${prefix}_member VALUES (5,50),(5,50)")
-    queries.foreach { case (kind, body) =>
-      val view   = s"${prefix}_$kind"
-      val path   = mvDataLocation(view)
-      val before = mvDataVersion(view)
-      val head   = DeltaLog.forTable(spark, new Path(path)).update()
-      DeletionVectorUtils.deletionVectorsWritable(head) shouldBe vectors
-      if (kind == "path") head.metadata.schema.fieldNames.toSeq should contain("path")
-      val receipt = sql(s"REFRESH MATERIALIZED VIEW $view EXPECT QUERY HASH '$hash' IF EXISTS").head()
-      val steps =
-        RefreshProfileCatalog.scanAll(spark).filter(_.refreshId == receipt.getAs[String]("refresh_id")).map(_.stepName)
-      if (kind == "path") {
-        steps should contain("left_join_slice_merge")
-        steps should not contain "left_join_located_replace"
-      } else steps should contain(s"${kind}_located_replace")
-      mvDataVersion(view) shouldBe before + 1L
-      assertMvCorrect(view, body)
+    def assertChanges(path: String, before: Long): Unit = {
       val feed =
         spark.read.format("delta").option("readChangeFeed", "true").option("startingVersion", before + 1L).load(path)
       val old                           = spark.read.format("delta").option("versionAsOf", before).load(path)
@@ -181,5 +166,46 @@ class WindowClusterTargetCdfSpec extends IvmParitySpecBase("window-cluster-targe
       a.exceptAll(b).count() shouldBe 0L
       b.exceptAll(a).count() shouldBe 0L
     }
+    queries.foreach { case (kind, body) =>
+      val view   = s"${prefix}_$kind"
+      val path   = mvDataLocation(view)
+      val before = mvDataVersion(view)
+      val head   = DeltaLog.forTable(spark, new Path(path)).update()
+      DeletionVectorUtils.deletionVectorsWritable(head) shouldBe vectors
+      val receipt = sql(s"REFRESH MATERIALIZED VIEW $view EXPECT QUERY HASH '$hash' IF EXISTS").head()
+      val steps =
+        RefreshProfileCatalog.scanAll(spark).filter(_.refreshId == receipt.getAs[String]("refresh_id")).map(_.stepName)
+      val repair = if (kind == "path") "left_join" else kind
+      steps should contain(s"${repair}_located_replace")
+      if (vectors && kind != "left_join") {
+        head.metadata.schema.fieldNames.toSeq should contain("path")
+        DeltaLog
+          .forTable(spark, new Path(path))
+          .update()
+          .allFiles
+          .collect()
+          .forall(_.deletionVector == null) shouldBe true
+      }
+      mvDataVersion(view) shouldBe before + 1L
+      assertMvCorrect(view, body)
+      assertChanges(path, before)
+    }
+    val view   = s"${prefix}_window"
+    val before = mvDataVersion(view)
+    sql(s"INSERT INTO ${prefix}_input VALUES (1,12),(1,13),(2,19)")
+    val id =
+      sql(s"REFRESH MATERIALIZED VIEW $view EXPECT QUERY HASH '$hash' IF EXISTS").head().getAs[String]("refresh_id")
+    val steps = RefreshProfileCatalog.scanAll(spark).filter(_.refreshId == id).map(_.stepName)
+    steps should contain("window_appended_winners")
+    steps should not contain "generate_refresh_sql.compile"
+    assertMvCorrect(view, shapes.head._2)
+    assertChanges(mvDataLocation(view), before)
+
+    // A missing partition has no stored row proving membership or carrying its lookup payload.
+    sql(s"INSERT INTO ${prefix}_input VALUES (1,14),(3,30)")
+    val fallback      = sql(s"REFRESH MATERIALIZED VIEW $view EXPECT QUERY HASH '$hash' IF EXISTS").head()
+    val fallbackSteps = RefreshProfileCatalog.scanAll(spark).filter(_.refreshId == fallback.getAs[String]("refresh_id"))
+    fallbackSteps.map(_.stepName) should contain("window_selected_rows_stage")
+    assertMvCorrect(view, shapes.head._2)
   }
 }
