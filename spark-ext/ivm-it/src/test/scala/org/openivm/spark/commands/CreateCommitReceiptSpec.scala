@@ -34,7 +34,8 @@ class CreateCommitReceiptSpec extends IvmParitySpecBase("create-commit-receipt")
   it("carries a CTAS proof through clustering but never through an intervening append") {
     sql("CREATE TABLE ccr_events (k INT, v INT) USING DELTA")
     sql("INSERT INTO ccr_events VALUES (1, 2), (2, 1)")
-    sql("CREATE MATERIALIZED VIEW ccr_ranked CLUSTER BY (k) AS SELECT k, v FROM ccr_events")
+    // Delta on Spark 3.5 requires two dimensions for Hilbert clustering during OPTIMIZE.
+    sql("CREATE MATERIALIZED VIEW ccr_ranked CLUSTER BY (k, v) AS SELECT k, v FROM ccr_events")
     val path    = mvDataLocation("ccr_ranked")
     val log     = DeltaLog.forTable(spark, new Path(path))
     val token   = log.update().metadata.configuration(CreateCommitReceipt.TokenKey)
