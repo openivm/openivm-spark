@@ -113,6 +113,13 @@ object FeatureGate {
   val StateSyncAsyncRetryMaxBackoffKey: String     = "spark.openivm.stateSync.async.retry.maxBackoff"
   val StateSyncAsyncRetryMaxBackoffDefault: String = "30s"
 
+  /** How long an asynchronous backup waits for a moment when no command holds the state before it queues for one.
+    * Every command that starts or finishes while it is queued waits for the longest one running, so a pass that
+    * queued at once would keep concurrent refreshes from overlapping. `0` queues at once.
+    */
+  val StateSyncAsyncMaxCaptureDelayKey: String     = "spark.openivm.stateSync.async.maxCaptureDelay"
+  val StateSyncAsyncMaxCaptureDelayDefault: String = "5min"
+
   /** How long application end and JVM shutdown wait for pending asynchronous publications,
     * retrying failed passes, before RocksDB closes.
     */
@@ -880,6 +887,11 @@ object FeatureGate {
   def stateSyncAsyncRetryMaxBackoffMs(spark: SparkSession): Long =
     JavaUtils.timeStringAsMs(
       sessionConf(spark, StateSyncAsyncRetryMaxBackoffKey).getOrElse(StateSyncAsyncRetryMaxBackoffDefault)
+    )
+
+  def stateSyncAsyncMaxCaptureDelayMs(spark: SparkSession): Long =
+    JavaUtils.timeStringAsMs(
+      sessionConf(spark, StateSyncAsyncMaxCaptureDelayKey).getOrElse(StateSyncAsyncMaxCaptureDelayDefault)
     )
 
   def stateSyncDrainTimeoutMs(spark: SparkSession): Long =

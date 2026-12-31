@@ -667,6 +667,7 @@ object OpenIvmStateSync {
       mode: String,
       val publicationId: String
   ) {
+    val asynchronous: Boolean  = mode == "asynchronous"
     val enabled: Boolean       = requests.exists(_.captureTelemetry)
     private val startedAtNanos = if (enabled) System.nanoTime() else 0L
     private val startedAtUtc   = if (enabled) Instant.now().toString else ""
@@ -2730,6 +2731,8 @@ object OpenIvmStateSync {
     val local = localRoot(spark)
     if (!local.exists()) return None
     maybeRestore(spark)
+    // Read before anything is created remotely, and only where it applies: a value that does not parse fails here.
+    val captureDelayMs = if (trace.asynchronous) FeatureGate.stateSyncAsyncMaxCaptureDelayMs(spark) else 0L
     val writer = writerLeaseFor(spark, uri, acquire = trace.requests.isEmpty || trace.requests.exists(_.acquiresWriter))
     // The tenure that names this generation, taken before anything is listed: only it may commit the generation.
     val publishStarted = System.nanoTime()
@@ -2791,7 +2794,14 @@ object OpenIvmStateSync {
     // A root that uses V3 keeps it, unless this application was started to take it back to V2.
     val incremental = FeatureGate.stateSyncIncrementalEnabled(spark) ||
       (incrementalSnapshotCommitted(spark, uri) && !FeatureGate.stateSyncIncrementalDisabled(spark))
-    withPackedSnapshot(spark, local, generation, trace, Some(state), Some(objects), incremental, confirmed) {
+    // An asynchronous pass lets running commands overlap, until it has waited long enough, a synchronous publication
+    // needs the locks this pass holds, or the application ends.
+    val patientUntil    = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(captureDelayMs)
+    val destinationHeld = destinationLock(uri)
+    val patient = () =>
+      trace.asynchronous && patientUntil - System.nanoTime() > 0L && !state.draining && !state.stopped &&
+        !state.passLock.hasQueuedThreads && !destinationHeld.hasQueuedThreads
+    withPackedSnapshot(spark, local, generation, trace, Some(state), Some(objects), incremental, confirmed, patient) {
       (archive, packed, onCommitted) =>
         try {
           publishSnapshot(
@@ -2847,7 +2857,8 @@ object OpenIvmStateSync {
       backup: Option[BackupState],
       objects: Option[OpenIvmSnapshotObjects.Writer],
       incremental: Boolean,
-      confirmed: Option[Confirmed] = None
+      confirmed: Option[Confirmed] = None,
+      patient: () => Boolean = () => false
   )(
       consume: (File, PackedArchive, () => Unit) => Unit
   ): Unit = {
@@ -2873,7 +2884,7 @@ object OpenIvmStateSync {
       val barrierStarted  = trace.beginPhase("spark.backup.barrier_wait", "wait")
       var barrierAcquired = false
       try {
-        OpenIvmStateBarrier.withCapture(spark, publication = true) {
+        OpenIvmStateBarrier.withCapture(spark, publication = true, patient) {
           trace.endPhase(barrierStarted, "success")
           barrierAcquired = true
           // Its duration estimates a session-end publication's, which no writer delays.
