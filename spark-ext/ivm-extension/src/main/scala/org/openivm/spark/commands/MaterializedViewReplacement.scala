@@ -619,9 +619,9 @@ private[spark] object MaterializedViewReplacement extends Logging {
                   if (approval.nonEmpty || DeltaInputPlan.required(spark))
                     DeltaInputPlan.validate(spark, approval, DeltaInputPlan.inspect(spark, cmd))
                   DeltaInputPlan.within(DeltaInputPlan.mvKey(spark, cmd.name)) {
-                    val view    = sqlIdent(cmd.name)
-                    val rebuild = found.collect {
-                      case Right(refresh) => refresh.copy(onCompleted = Some(recordRefresh))
+                    val view = sqlIdent(cmd.name)
+                    val rebuild = found.collect { case Right(refresh) =>
+                      refresh.copy(onCompleted = Some(recordRefresh))
                     }
                     found.collect { case Left(rederived) => rederived }.foreach { rederived =>
                       val remedy = RefreshPolicyTransition.wedgedRecovery(spark, view, live) +

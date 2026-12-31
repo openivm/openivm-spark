@@ -5358,7 +5358,8 @@ case class CreateMaterializedViewCommand(
             reconciledRefresh.foreach { result =>
               profile.appendStep(
                 "create_reconciled_refresh",
-                s"refresh_id=${result.refreshId.getOrElse("")};outcome=${result.outcome};reason=${result.reason.getOrElse("")}",
+                s"refresh_id=${result.refreshId.getOrElse("")};outcome=${result.outcome};reason=${result.reason
+                    .getOrElse("")}",
                 0L
               )
             }

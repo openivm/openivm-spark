@@ -2073,6 +2073,46 @@ A digest cannot authorize a disconnected history (drop/recreate), missing
 proof or an incompatible schema. Restore the history or explicitly drop
 and recreate the view to subscribe anew.
 
+**Refuse destructive producer writes before commit.** The separate, default-off
+writer guard runs in producer sessions using the OpenIVM extension and the same
+OpenIVM catalog/state root as their consumers:
+
+```sql
+SET spark.openivm.deltaInputs.writeGuard.enabled=true;
+```
+
+It reads persisted skipping subscriptions, not the producer's current skip list.
+Every name or path resolving to the same physical Delta table receives the same
+protection. SQL, DataFrame batch writes, and native Delta streaming sinks are
+checked against their actual Delta transaction before commit. The guard refuses
+emptying or unconditional DELETE, TRUNCATE, overwrite writes (including partition
+overwrites and streaming complete mode), and REPLACE/CREATE OR REPLACE. It also
+refuses dropped columns and changes to existing types, including nested structs,
+arrays and maps. Appends, partial deletes/updates, maintenance and additive
+schema changes remain allowed. Enable the guard in every producer; it cannot
+protect writes from other applications that have not enabled it.
+
+The typed `OPENIVM_RETAINED_INPUT_WRITE_REFUSED` condition (SQLSTATE `55000`)
+names dependent views and exposes `operation`, `schemaChanges`, `definitionHash`
+and `approval`. After reviewing the proposed reset, copy its approval into the
+same producer session and retry the same write:
+
+```sql
+SET spark.openivm.deltaInputs.writeGuard.approvedReset=<table-id>:<definition-hash>;
+-- Retry the reviewed overwrite or replacement.
+RESET spark.openivm.deltaInputs.writeGuard.approvedReset;
+```
+
+Approval binds the physical table, current table ID/version, operation parameters,
+schema, partition columns and table properties. It is consumed once at the commit
+attempt, including an attempt that subsequently fails; another table, changed
+definition or advanced source needs a fresh approval. DELETE cannot be approved:
+use an empty overwrite, so the reader sees a reset rather than a skipped delete.
+Producer approval never changes a view's accepted rows, source cursor, policy or
+consumer reset approval. Keep `skipChangeCommits.onReset=fail` in consumers when
+accepted-row loss must be refused; explicit RESUME INPUTS FROM CURRENT SNAPSHOT
+and the existing read-contract checks remain separate.
+
 On retry, only the exact committed target transaction can publish a prepared
 input cut. If only target maintenance ran, refresh collects again from the
 committed input history, even if a previous retry already discarded some
@@ -2330,6 +2370,14 @@ than `DROP` and `CREATE`, which would lose the rows that its inputs' skipped
 commits removed. A restating `CREATE MATERIALIZED VIEW IF NOT EXISTS` runs that
 statement for such a view where it keeps every row exactly, so dbt's next run
 resumes it. A foreign commit keeps its `state_lag` refusal.
+
+`CREATE MATERIALIZED VIEW IF NOT EXISTS` returns one typed result row:
+`refresh_id STRING`, `outcome STRING NOT NULL`, and `reason STRING`. When it
+resumes or rebuilds an existing view, these are the inner refresh's actual ID,
+outcome (for example `full_refresh_executed`) and reason. CREATE telemetry also
+reports that outcome. An unchanged no-op reports `create_already_exists` with
+null ID and reason. Result rows work with telemetry disabled; policies and
+resumption behavior are unchanged.
 
 In DML-intercept mode with the RocksDB catalog, or with the Delta catalog and
 state synchronization, the binding of an `INCREMENTAL STRICT` refresh also

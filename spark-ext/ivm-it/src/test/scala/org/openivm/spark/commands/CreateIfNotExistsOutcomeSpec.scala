@@ -12,7 +12,7 @@ import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 class CreateIfNotExistsOutcomeSpec extends IvmParitySpecBase("create-if-not-exists-outcome") with CdfMode {
   override protected def extraSparkConf: Map[String, String] = Map(
     FeatureGate.StateSyncAsyncEnabledKey -> "false",
-    FeatureGate.ProfileRefreshKey       -> "true",
+    FeatureGate.ProfileRefreshKey        -> "true",
     "spark.sql.session.timeZone"         -> "UTC"
   )
 
