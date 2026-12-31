@@ -23760,7 +23760,7 @@ case class DropMaterializedViewCommand(
           }
         }
       val preflight = (if (retired.isDefined) None else lookupRoot()).map { meta =>
-        val plan = StreamingTableManager.resolveMaterializedCascadePlan(spark, meta)
+        val plan = StreamingTableManager.resolveMaterializedCascadePlan(spark, meta, restrict = !allowCascade)
         planned = Some(plan)
         (meta, plan, MvCatalog.mvIdentity(meta), mvBackingIdentity(spark, meta))
       }
@@ -23839,7 +23839,12 @@ case class DropMaterializedViewCommand(
                   "_LEGACY_ERROR_TEMP_2273",
                   Map("message" -> s"Materialized view '$viewName' changed during DROP admission")
                 )
-              val plan = StreamingTableManager.resolveMaterializedCascadePlan(spark, meta, plannedPlan.observed)
+              val plan = StreamingTableManager.resolveMaterializedCascadePlan(
+                spark,
+                meta,
+                plannedPlan.observed,
+                restrict = !allowCascade
+              )
               // A concurrent DROP can already have dropped planned dependents, with theirs. This DROP holds the guards
               // of every planned one, so it drops those left. A dependent it did not plan, or one changed, refuses.
               if (

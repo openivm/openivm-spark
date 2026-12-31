@@ -229,7 +229,7 @@ class StreamingDependencyRecoverySpec extends StreamingDependencySpecBase("strea
       MvCatalog.lookupStored(spark, child) shouldBe Some(stale)
       assertMvCorrect("sdr_lost_parent", "SELECT 1 AS id")
       fs.rename(saved, proof) shouldBe true
-      sql("DROP MATERIALIZED VIEW sdr_lost_parent").collect()
+      sql("DROP MATERIALIZED VIEW sdr_lost_parent CASCADE").collect()
       restore()
       MvCatalog.lookupStored(spark, child) shouldBe empty
       MvCatalog.lookupStored(spark, TableIdentifier("sdr_lost_parent")) shouldBe empty
@@ -271,6 +271,11 @@ class StreamingDependencyRecoverySpec extends StreamingDependencySpecBase("strea
       MaterializedDropProofs.targets(warehouseDir) shouldBe empty
       restore()
       keys.foreach(k => MvCatalog.lookupStored(spark, k) shouldBe empty)
+      def guarded(view: String) =
+        sql(s"REFRESH MATERIALIZED VIEW $view EXPECT QUERY HASH '0123456789abcdef0123456789abcdef' IF EXISTS").head()
+      guarded("sdr_tree_other.sdr_tree_d").getString(0) shouldBe "absent"
+      val removed = intercept[org.openivm.spark.commands.OpenIvmCascadeDroppedException](guarded("default.sdr_tree_d"))
+      removed.root should include("sdr_tree_p")
     } finally spark.conf.set(archive, original)
   }
 

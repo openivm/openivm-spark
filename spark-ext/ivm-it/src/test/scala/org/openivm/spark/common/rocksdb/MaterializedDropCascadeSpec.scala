@@ -135,6 +135,9 @@ abstract class MaterializedDropCascadeScenarios extends IvmParitySpecBase("mv-dr
       val drop   = s"DROP MATERIALIZED VIEW IF EXISTS $db.p CASCADE"
       try {
         writer.processAllAvailable()
+        val restricted = intercept[AnalysisException](sql(s"DROP MATERIALIZED VIEW $db.p")).getMessage
+        restricted should (include("OPENIVM_DROP_RESTRICTED") and include(s"$db.s"))
+        writer.isActive shouldBe true
         val failure = intercept[AnalysisException](sql(drop).collect())
         Seq(s"$db.p", s"spark_catalog.$db.c", s"spark_catalog.$db.s", archive, "required by streaming table").foreach {
           part =>

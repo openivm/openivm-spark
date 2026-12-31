@@ -1439,7 +1439,7 @@ private[commands] object DeltaInputRefresh extends Logging {
           if (ownStopped) throw stoppedRefresh(view, meta, base, s"$StateLag ($detail)", refusal)
           val recovery = refusal match {
             case Some(reason) =>
-              s"AUTO cannot rebuild it because $reason; DROP MATERIALIZED VIEW $view and CREATE it again"
+              s"AUTO cannot rebuild it because $reason; ${RefreshPolicyTransition.wedgedRecovery(spark, view, meta)}"
             case None =>
               val compensation = if (skipping) ", compensating for skipped commits" else ""
               s"ALTER MATERIALIZED VIEW $view SET REFRESH POLICY AUTO lets the next refresh rebuild it once from its " +

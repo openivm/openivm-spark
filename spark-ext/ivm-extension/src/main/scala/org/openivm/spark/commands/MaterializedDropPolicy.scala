@@ -2,10 +2,19 @@ package org.openivm.spark.commands
 
 import java.util.Locale
 
+import com.fasterxml.jackson.databind.ObjectMapper
 import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.{AnalysisException, SparkSession}
 import org.apache.spark.sql.catalyst.TableIdentifier
-import org.openivm.spark.common.{FeatureGate, LakehouseRoots, MvMetadata, RewriteLineage, StreamingDependencyCatalog}
+import org.openivm.spark.common.{
+  FeatureGate,
+  LakehouseRoots,
+  MvMetadata,
+  MvCatalog,
+  RewriteLineage,
+  SessionCatalogLookup,
+  StreamingDependencyCatalog
+}
 import org.openivm.spark.streaming.{StreamingTableCascadeTarget, StreamingTableManager, StreamingTableMetadata}
 
 import scala.util.control.NonFatal
@@ -32,7 +41,8 @@ private[spark] object MaterializedDropPolicy {
     targets.map(t => StreamingTableMetadata.qualifiedNameParts(spark, t.name).mkString("."))
 
   private def warning(view: String, readers: Seq[String]): String = {
-    val loss = "DROP discards retained-only history; recreating from current snapshots cannot recover it. "
+    val loss =
+      "DROP discards retained-only history of the root and all removed dependents; recreating from current snapshots cannot recover it. "
     if (readers.isEmpty) loss + "Back up accepted rows before rebuilding."
     else
       s"Dependents: ${readers.mkString(", ")}. " + loss +
@@ -55,7 +65,11 @@ private[spark] object MaterializedDropPolicy {
   // Recovery advice must not replace the original typed refusal if part of the graph is already unavailable.
   def warning(spark: SparkSession, meta: MvMetadata): String = {
     val view = MvCommandHelper.sqlIdent(meta.name)
-    try warning(view, names(spark, StreamingTableManager.resolveMaterializedCascadeDescendants(spark, meta)))
+    try
+      warning(
+        view,
+        names(spark, StreamingTableManager.resolveMaterializedCascadePlan(spark, meta, restrict = true).descendants)
+      )
     catch {
       case NonFatal(error) =>
         val root     = StreamingDependencyCatalog.materializedIdentity(MvCommandHelper.metaName(meta.name))
@@ -68,22 +82,31 @@ private[spark] object MaterializedDropPolicy {
 
   // Names outlive both the child's data and its per-view catalog. This is diagnostic evidence only, never
   // authority to retire a generation. Live registrations and relations take precedence over a receipt.
-  private def receipt(spark: SparkSession, name: TableIdentifier): Path =
+  private val mapper = new ObjectMapper()
+  private def receipt(spark: SparkSession, name: TableIdentifier): Path = {
+    val qualified = MvCatalog.qualifiedName(spark, name)
+    val canonical =
+      if (qualified.catalog.getOrElse(spark.catalog.currentCatalog()).equalsIgnoreCase("spark_catalog"))
+        qualified.database
+          .flatMap(SessionCatalogLookup.databaseName(spark, _))
+          .map(db => qualified.copy(database = Some(db)))
+          .getOrElse(qualified)
+      else qualified
     new Path(
       new Path(LakehouseRoots.workRoot(spark), "_openivm-cascade-drops-v1"),
-      RewriteLineage.sha256Utf8(DeltaInputPlan.mvKey(spark, name))
+      RewriteLineage.sha256Utf8(DeltaInputPlan.mvKey(spark, canonical))
     )
+  }
 
   def retire(spark: SparkSession, name: TableIdentifier, root: Option[String], operationId: String): Unit = {
     val path = receipt(spark, name)
     val fs   = path.getFileSystem(spark.sessionState.newHadoopConf())
     root match {
       case Some(parent) =>
-        val out = fs.create(path, true)
-        try {
-          out.writeUTF(parent)
-          out.writeUTF(operationId)
-        } finally out.close()
+        val bytes =
+          mapper.writeValueAsBytes(mapper.createObjectNode().put("root", parent).put("operation_id", operationId))
+        if (fs.exists(path)) StreamingTableMetadata.writeReplacingAtomically(spark, path, bytes)
+        else StreamingTableMetadata.writeNewAtomically(fs, path, bytes)
       case None =>
         if (fs.exists(path) && !fs.delete(path, false))
           throw new java.io.IOException(s"Cannot clear cascade receipt $path")
@@ -95,8 +118,13 @@ private[spark] object MaterializedDropPolicy {
     val fs   = path.getFileSystem(spark.sessionState.newHadoopConf())
     if (fs.exists(path)) {
       val in = fs.open(path)
-      try throw new OpenIvmCascadeDroppedException(MvCommandHelper.sqlIdent(name), in.readUTF(), in.readUTF())
-      finally in.close()
+      val record =
+        try mapper.readTree(in)
+        finally in.close()
+      val root        = record.path("root").asText("")
+      val operationId = record.path("operation_id").asText("")
+      if (root.isEmpty || operationId.isEmpty) throw new java.io.IOException(s"Invalid cascade receipt $path")
+      throw new OpenIvmCascadeDroppedException(MvCommandHelper.sqlIdent(name), root, operationId)
     }
   }
 }
