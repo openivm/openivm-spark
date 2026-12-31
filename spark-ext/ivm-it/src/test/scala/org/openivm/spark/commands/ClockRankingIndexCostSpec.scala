@@ -24,7 +24,7 @@ import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanExec, QueryStag
 import org.apache.spark.sql.execution.columnar.InMemoryTableScanExec
 import org.apache.spark.sql.execution.exchange.ReusedExchangeExec
 import org.apache.spark.sql.execution.ui.SparkListenerSQLExecutionEnd
-import org.openivm.spark.common.{AppendStateTargetIndexStore, FeatureGate, RefreshProfileCatalog}
+import org.openivm.spark.common.{AppendStateTargetIndexStore, FeatureGate, MvCatalog, RefreshProfileCatalog}
 import org.openivm.spark.common.rocksdb.{
   OpenIvmRocksDBRegistry,
   OpenIvmRocksDBTelemetry,
@@ -284,20 +284,23 @@ class ClockRankingIndexCostSpec extends IvmParitySpecBase("clock-ranking-index-c
     val seedTelemetry  = OpenIvmRocksDBTelemetry.start()
     var seedOperations = Seq.empty[OpenIvmRocksDBTelemetrySummary]
     try
-      if (seeded && views.contains(indexed))
+      if (seeded && views.contains(indexed)) {
+        val identifier = TableIdentifier(indexed, None)
+        val before     = MvCatalog.lookup(spark, identifier).get
+        val version    = mvDataVersion(indexed)
+        val maintenance =
+          s"ALTER MATERIALIZED VIEW $indexed REBUILD APPEND STATE INDEX FOR KEYS (k) ORDER BY event_date"
         measure(0, "seed", indexed) {
-          val location = mvDataLocation(indexed)
-          AppendStateTargetIndex.loadOrSeed(
-            spark,
-            MvCommandHelper.metaName(TableIdentifier(indexed, None)),
-            location,
-            DeltaLog.forTable(spark, location).update(),
-            sql(oracle(0)).schema,
-            Seq("k"),
-            Some("event_date")
-          ) shouldBe true
-          OpenIvmStateSync.backupNow(spark)
+          sql(maintenance).collect()
         }
+        val name       = MvCommandHelper.metaName(identifier)
+        val manifest   = AppendStateTargetIndexStore.manifest(spark, name).get.toVector
+        val readyReads = measure(0, "seed_ready", indexed) { sql(maintenance).collect() }
+        readyReads shouldBe (0L -> 0L)
+        AppendStateTargetIndexStore.manifest(spark, name).get.toVector shouldBe manifest
+        MvCatalog.lookup(spark, identifier).get shouldBe before
+        mvDataVersion(indexed) shouldBe version
+      }
     finally seedOperations = seedTelemetry.finish()
     def refresh(day: Int, phase: String): Seq[(Long, Long)] = views.map { view =>
       val read = measure(day, phase, view, cold = application == "cold") {

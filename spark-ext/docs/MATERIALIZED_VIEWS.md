@@ -1215,9 +1215,12 @@ shapes and unproven prior rows retain the existing exact repair path.
 
 The cache is rebuildable, not accepted-input history. Clock repairs use an
 already complete cache; an absent or invalidated cache keeps the existing repair
-path without adding a whole-target seed. Eligible append maintenance can seed
-or rebuild it, which can read the whole target. A compatible cold reopen does
-not require a reseed. Its table identity, version, schema, key and ordered
+path without adding a whole-target seed. Seed or rebuild it separately with
+`ALTER MATERIALIZED VIEW ... REBUILD APPEND STATE INDEX FOR KEYS (...) ORDER BY event_date`.
+This resumable maintenance can read the whole target, but does not advance
+source or clock progress. A matching ready index is not scanned again, and
+configured state sync must publish the seed before maintenance reports success.
+A compatible cold reopen does not require a reseed. Its table identity, version, schema, key and ordered
 column must match before cached rows can be used. Target lookup does not promise
 bounded source reads: finding surviving runner-ups can still scan accepted
 inputs. These optimizations neither discard input history nor change skip
