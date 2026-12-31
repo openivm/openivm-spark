@@ -149,7 +149,7 @@ abstract class StateSyncPublicationCutScenarios(incremental: Boolean)
     }
     try {
       parked.await(30, TimeUnit.SECONDS) shouldBe true
-      val fast = Future { refreshMv(s"${prefix}_fast") }
+      val fast = Future { OpenIvmStateSync.backupNow(spark) }
       try {
         Await.result(fast, 30.seconds)
         slow.isCompleted shouldBe false
