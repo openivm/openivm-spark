@@ -3326,6 +3326,7 @@ private[commands] object MvCommandHelper {
     val metadata = DeltaLog.forTable(spark, path).update().metadata
     if (metadata.id != expectedId || !metadata.configuration.get(CreateRecoveryWatermarksMarker).contains(marker))
       throw new IllegalStateException(s"${state.capitalize} CREATE data at $location changed; refusing to remove it")
+    CreateRecoveryProof.retire(spark, location, expectedId)
     if (!path.getFileSystem(spark.sessionState.newHadoopConf()).delete(path, true))
       throw new java.io.IOException(s"Could not remove $state CREATE data at $location")
     DeltaLog.invalidateCache(spark, path)
@@ -6621,10 +6622,28 @@ case class CreateMaterializedViewCommand(
         Some(DeltaTableVersion.requireSnapshot(spark, dataLocation))
       else None
     val reservedTarget = candidateLoad.exists(_.metadata.configuration.contains(ReservedCreate.Key))
-    // An explicit changed declaration can discard its unclaimed, uncertified load; IF NOT EXISTS only adopts it.
+    // A changed declaration needs explicit CREATE; an unchanged declaration may rebuild its own stale inputs.
     val reclaimedLoad = !ifNotExists && candidateLoad.nonEmpty && !reservedTarget &&
       reclaimInterruptedCreate(spark, name, dataIdent, dataLocation, Some(retryCreateBinding))
-    val existingLoad = if (reclaimedLoad) None else candidateLoad
+    def discardChangedInputs(): Boolean =
+      discardStaleLoad(spark, name, dataIdent, dataLocation, qualNames, fingerprint).exists { change =>
+        profile.appendStep("create_rebuild_stale_load", change.detail, 0L)
+        logWarning(
+          s"[openivm] CREATE of ${sqlIdent(name)} rebuilds the load an interrupted CREATE left at $dataLocation: " +
+            s"${change.describe} (reason=${CreateLoadInputs.Reason})"
+        )
+        true
+      }
+    val discardedStaleLoad = !reclaimedLoad && !reservedTarget && sourceRules.isEmpty && candidateLoad.exists {
+      target =>
+        val load = target.metadata.configuration
+        CreateLoadInputs.changed(spark, load, qualNames, fingerprint).nonEmpty && {
+          if (ifNotExists && load.contains(CreateRecoveryProof.PrecommitProperty))
+            reservationProof.verifyDeclaration(target)
+          discardChangedInputs()
+        }
+    }
+    val existingLoad = if (reclaimedLoad || discardedStaleLoad) None else candidateLoad
     val stagedRecovery = existingLoad
       .filter { target =>
         !reservationProof.recorded && target.metadata.configuration.contains(CreateRecoveryProof.PrecommitProperty)
@@ -6654,14 +6673,8 @@ case class CreateMaterializedViewCommand(
         reservationProof.reservation(scope.digest)
       )
     }
-    if (!replacingTarget && !reservedTarget && stagedRecovery.isEmpty)
-      discardStaleLoad(spark, name, dataIdent, dataLocation, qualNames, fingerprint).foreach { change =>
-        profile.appendStep("create_rebuild_stale_load", change.detail, 0L)
-        logWarning(
-          s"[openivm] CREATE of ${sqlIdent(name)} rebuilds the load an interrupted CREATE left at $dataLocation: " +
-            s"${change.describe} (reason=${CreateLoadInputs.Reason})"
-        )
-      }
+    if (!replacingTarget && !reservedTarget && stagedRecovery.isEmpty && !discardedStaleLoad)
+      discardChangedInputs()
     // The binding this declaration would certify if it reused the load: the same name, query, definition
     // identity and parents that publication binds. Another declaration cannot adopt the load.
     if (!replacingTarget && !reservedTarget && stagedRecovery.isEmpty)
@@ -23952,6 +23965,8 @@ private[spark] object MaterializedViewLifecycle extends org.apache.spark.interna
         val generation =
           if (replacedBacking) meta.properties.get(MvMetadata.TargetDeltaTableIdKey) else ownership.dataTableId
         generation.foreach(recordDeletion(spark, meta, _))
+        if (ownership.dataOwned)
+          ownership.dataTableId.foreach(CreateRecoveryProof.retire(spark, meta.location, _))
         fs.delete(hadoopPath, /* recursive = */ true)
         awaitOwnedPathAbsent(fs, hadoopPath)
       }
