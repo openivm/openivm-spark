@@ -2744,14 +2744,17 @@ object OpenIvmStateSync {
       complete: Boolean,
       stores: Map[String, StoreRecord]
   ): Unit = {
-    val backup   = backupStateFor(effectiveStateSyncKey(spark, uri))
-    val previous = backup.committedCut
+    val qualifiedUri = qualifyStateSyncUri(spark, uri)
+    val backup       = backupStateFor(effectiveStateSyncKey(spark, qualifiedUri))
+    val previous     = backup.committedCut
     val next =
       if (!OpenIvmStateBarrier.publicationCutsEnabled(spark) || !complete) None
       else
         generation.flatMap { name =>
           val mutationGeneration = OpenIvmStateBarrier.currentMutationGeneration(spark)
-          if (incremental && confirmedGeneration(OpenIvmStateBarrier.root(spark), uri).exists(_.generation == name))
+          if (
+            incremental && confirmedGeneration(OpenIvmStateBarrier.root(spark), qualifiedUri).exists(_.generation == name)
+          )
             Some(CommittedCut(name, mutationGeneration, stores, None))
           else if (!incremental)
             try Some(CommittedCut(name, mutationGeneration, stores, Some(retainRestoredCut(localRoot(spark)))))
