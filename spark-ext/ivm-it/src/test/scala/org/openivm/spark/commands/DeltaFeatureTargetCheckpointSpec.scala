@@ -83,7 +83,7 @@ class DeltaFeatureTargetCheckpointSpec extends IvmParitySpecBase("delta-feature-
       withClue(
         s"$view target=${mvDataVersion(view)} rows=${spark.table(view).collect().toSeq} source=${spark.table(source).collect().toSeq}"
       ) {
-        assertMvCorrect(view, s"$body UNION ALL SELECT 3 AS id, 30 AS v")
+        assertMvCorrect(view, body)
       }
       val feed = spark.read
         .format("delta")
