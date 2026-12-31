@@ -142,7 +142,7 @@ class ColdCreateProofSpec extends AnyFunSpec with Matchers {
         spark.sql(s"ALTER TABLE $unrelated ADD COLUMNS (extra STRING)").collect()
         if (spark.version.startsWith("4.1.")) {
           val setting = "spark.sql.collation.allowInMapKeys"
-          spark.conf.getAll.get(setting) shouldBe Some("false")
+          spark.conf.get(setting) shouldBe "false"
           spark.conf.set(setting, "true")
           intercept[OpenIvmCreateNotAdoptedException] {
             spark.sql(declaration(root, hash, backed)).collect()
