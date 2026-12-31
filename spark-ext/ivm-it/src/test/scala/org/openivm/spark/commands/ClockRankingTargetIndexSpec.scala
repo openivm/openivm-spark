@@ -77,10 +77,13 @@ class ClockRankingTargetIndexSpec extends IvmParitySpecBase("clock-ranking-targe
     }
   }
 
-  private def seedIndex(view: String): Unit =
-    sql(s"ALTER MATERIALIZED VIEW $view REBUILD APPEND STATE INDEX FOR KEYS (k) ORDER BY event_date").collect()
+  private def seedIndex(view: String, keys: Seq[String] = Seq("k")): Unit =
+    sql(
+      s"ALTER MATERIALIZED VIEW $view REBUILD APPEND STATE INDEX FOR KEYS (${keys.mkString(",")}) ORDER BY event_date"
+    )
+      .collect()
 
-  private def assertIndexAdvanced(view: String, definition: String): Unit = {
+  private def assertIndexAdvanced(view: String, definition: String, keys: Seq[String] = Seq("k")): Unit = {
     val location = mvDataLocation(view)
     val head     = DeltaLog.forTable(spark, location).update()
     AppendStateTargetIndex
@@ -90,7 +93,7 @@ class ClockRankingTargetIndexSpec extends IvmParitySpecBase("clock-ranking-targe
         location,
         head,
         sql(expected(definition, 0)).schema,
-        Seq("k"),
+        keys,
         Seq.empty,
         Some("event_date")
       )
@@ -135,6 +138,28 @@ class ClockRankingTargetIndexSpec extends IvmParitySpecBase("clock-ranking-targe
     AppendStateTargetIndexStore
       .manifest(spark, MvCommandHelper.metaName(TableIdentifier(view, None)))
       .isEmpty shouldBe true
+  }
+
+  it("reuses changed composite keys with reordered outputs, NULLs and new partitions") {
+    val name = "crti_composite_src"
+    val view = "crti_composite_mv"
+    sql(
+      s"CREATE TABLE $name USING DELTA AS SELECT CAST(id%2 AS INT) AS g, CAST(id AS STRING) AS k," +
+        "id, DATE '2026-11-15' AS event_date FROM range(128)"
+    ).collect()
+    val definition =
+      s"SELECT k,id,g,event_date FROM (SELECT *, ROW_NUMBER() OVER " +
+        s"(PARTITION BY g,k ORDER BY id DESC, struct(*)) AS rn FROM $name $options " +
+        "WHERE event_date >= date_sub(current_date(),90)) r WHERE rn=1"
+    create(view, definition)
+    seedIndex(view, Seq("g", "k"))
+    sql(
+      s"INSERT INTO $name VALUES (1,'1',1000,DATE '2026-11-15')," +
+        "(NULL,'x',1001,DATE '2026-11-15'),(0,NULL,1002,DATE '2026-11-15')," +
+        "(NULL,NULL,1003,DATE '2026-11-15')"
+    ).collect()
+    refresh(view, definition, 0)
+    assertIndexAdvanced(view, definition, Seq("g", "k"))
   }
 
   it("seeds through SQL without consuming pending input or advancing the clock") {

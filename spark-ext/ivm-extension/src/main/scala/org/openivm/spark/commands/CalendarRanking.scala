@@ -2,6 +2,7 @@ package org.openivm.spark.commands
 
 import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.{DataFrame, SparkSession}
+import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{
   Alias,
   Attribute,
@@ -9,7 +10,8 @@ import org.apache.spark.sql.catalyst.expressions.{
   Expression,
   Literal,
   PredicateHelper,
-  SubqueryExpression
+  SubqueryExpression,
+  UnsafeRow
 }
 import org.apache.spark.sql.catalyst.optimizer.InlineCTE
 import org.apache.spark.sql.catalyst.plans.logical.{Filter, LogicalPlan, Project, SubqueryAlias, Window}
@@ -160,7 +162,23 @@ private[commands] object CalendarRanking extends PredicateHelper {
           updateKeys(input, keys)
         }
 
-    private def writeIndexed(input: Inputs, head: Snapshot, keys: DataFrame)(fresh: => DataFrame): Boolean = {
+    private def collectedKeys(input: Inputs, schema: StructType, changed: Seq[Array[Byte]]): DataFrame = {
+      val keySchema = StructType(names.map(name => schema(name)))
+      val rows: Seq[InternalRow] = changed.map { bytes =>
+        val row = new UnsafeRow(names.size)
+        row.pointTo(bytes, bytes.length)
+        row
+      }
+      val spark      = input.spark
+      val partitions = rows.size.min(spark.sparkContext.defaultParallelism).max(1)
+      val frame =
+        StreamingDatasetAccess.fromInternalRows(spark, spark.sparkContext.parallelize(rows, partitions), keySchema)
+      val conf   = spark.sessionState.conf
+      val budget = BroadcastBoundedSides.budget(conf, Some(conf.autoBroadcastJoinThreshold))
+      WindowPartitionKeys.measuredKeys(frame, rows.size.toLong, changed.iterator.map(_.length.toLong).sum, budget)
+    }
+
+    private def writeIndexed(input: Inputs, head: Snapshot, keys: DataFrame)(fresh: DataFrame => DataFrame): Boolean = {
       val schema = input.profile.timeStep("calendar_index_schema")(indexSchema(input, head)).getOrElse(return false)
       val spark  = input.spark
       val view   = MvCommandHelper.metaName(input.meta.name)
@@ -188,41 +206,45 @@ private[commands] object CalendarRanking extends PredicateHelper {
         .getOrElse(return false)
       val stored =
         input.profile.timeStep("calendar_index_frame")(AppendStateTargetIndex.frame(spark, schema, lookup.entries))
-      val log       = DeltaLog.forTable(spark, new Path(input.meta.location))
-      var committed = false
+      val stagedKeys = collectedKeys(input, schema, changed)
+      val log        = DeltaLog.forTable(spark, new Path(input.meta.location))
+      var committed  = false
       input.profile.timeStep("calendar_index_publish") {
-        publish(head, fresh, stored.drop(AppendStateTargetIndex.FileColumn, AppendStateTargetIndex.PositionColumn)) {
-          rows =>
-            val writers = rows.rdd.getNumPartitions.min(spark.sparkContext.defaultParallelism).max(1)
-            val published = input.profile.timeStep("calendar_index_commit") {
-              LocatedReplace.commitIndexed(
-                log,
+        publish(
+          head,
+          fresh(stagedKeys),
+          stored.drop(AppendStateTargetIndex.FileColumn, AppendStateTargetIndex.PositionColumn)
+        ) { rows =>
+          val writers = rows.rdd.getNumPartitions.min(spark.sparkContext.defaultParallelism).max(1)
+          val published = input.profile.timeStep("calendar_index_commit") {
+            LocatedReplace.commitIndexed(
+              log,
+              head,
+              stored,
+              rows,
+              writers,
+              AppendStateTargetIndex.fileCounts(spark, view)
+            )
+          }
+          published.foreach { case (_, files) =>
+            val next = log.update()
+            val advanced = input.profile.timeStep("calendar_index_advance") {
+              AppendStateTargetIndex.update(
+                spark,
+                view,
+                input.meta.location,
                 head,
-                stored,
-                rows,
-                writers,
-                AppendStateTargetIndex.fileCounts(spark, view)
+                next,
+                schema,
+                names,
+                changed,
+                lookup,
+                files
               )
             }
-            published.foreach { case (_, files) =>
-              val next = log.update()
-              val advanced = input.profile.timeStep("calendar_index_advance") {
-                AppendStateTargetIndex.update(
-                  spark,
-                  view,
-                  input.meta.location,
-                  head,
-                  next,
-                  schema,
-                  names,
-                  changed,
-                  lookup,
-                  files
-                )
-              }
-              if (!advanced) AppendStateTargetIndexStore.clear(spark, view)
-              committed = true
-            }
+            if (!advanced) AppendStateTargetIndexStore.clear(spark, view)
+            committed = true
+          }
         }
       }
       committed
@@ -298,8 +320,8 @@ private[commands] object CalendarRanking extends PredicateHelper {
                 }
               case Some(head) =>
                 if (
-                  !writeIndexed(input, head, affected) {
-                    StreamingDatasetAccess.ofRows(input.spark, scoped(affected).get)
+                  !writeIndexed(input, head, affected) { keys =>
+                    StreamingDatasetAccess.ofRows(input.spark, scoped(keys).get)
                   }
                 ) {
                   val slice = ClockedCdf.KeySlice(
