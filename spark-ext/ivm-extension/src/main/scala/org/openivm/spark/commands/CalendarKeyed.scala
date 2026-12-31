@@ -731,8 +731,10 @@ private[commands] object CalendarKeyed extends PredicateHelper {
                 CompactCdfWrite.forLookupKeys(keys).getOrElse(keys)
               else keys
             }
-            input.replaceKeys(probe, _ => rows, projected, keepDistinct = grid.isDefined || expanded) { staged =>
-              UnionRepairKeys.restrict(rows, staged)
+            org.apache.spark.sql.execution.window.WindowRepairPlanning.scoped(spark, ranked) {
+              input.replaceKeys(probe, _ => rows, projected, keepDistinct = grid.isDefined || expanded) { staged =>
+                UnionRepairKeys.restrict(rows, staged)
+              }
             }
           } { o =>
             val moved = groupDelta(sources, sourceOf).exists {
