@@ -298,7 +298,25 @@ private[spark] object MaterializedViewReplacement extends Logging {
     spark.sql(view.text).queryExecution.assertAnalyzed()
     CommandConcurrencyInjection.kindPoint("backed")
     def registered(table: TableIdentifier) = SessionCatalogLookup.tableMetadata(spark, table)
-    if (registered(q).isEmpty && !registered(public).exists(matches(_, view))) {
+    def installedWrapper(desc: CatalogTable): Boolean =
+      matches(desc, view) || (
+        desc.tableType == CatalogTableType.VIEW && desc.viewOriginalText.contains(view.text) &&
+          savedProperties(desc) == view.properties && desc.properties.get("xCatalogTableType").contains("VIEW") &&
+          desc.properties.contains("xCatalogMetadataVersion") && {
+            // Fabric preserves the submitted query and qualifies its backing name in the effective query.
+            val from = " FROM " + sqlIdent(backing)
+            val at   = view.text.indexOf(from)
+            at >= 0 && at == view.text.lastIndexOf(from) && {
+              val resolved = managedBackingReference(spark, public)
+              val expanded = view.text.patch(at, " FROM " + resolved, from.length)
+              desc.viewText.contains(expanded) &&
+              readDeltaPaths(spark.sql(expanded).queryExecution.analyzed).exists(paths =>
+                paths.size == 1 && samePath(spark, paths.head, pending.location)
+              )
+            }
+          }
+      )
+    if (registered(q).isEmpty && !registered(public).exists(installedWrapper)) {
       if (props.contains(PlainIngress))
         require(
           plainTarget(spark, public, Some(pending)) == PlainTarget(oldPath, oldId, base),
@@ -310,10 +328,10 @@ private[spark] object MaterializedViewReplacement extends Logging {
     }
     if (registered(q).nonEmpty) verifyQuarantine()
     else
-      require(registered(public).exists(matches(_, view)), s"Missing authenticated quarantine $qName; preserve journal")
+      require(registered(public).exists(installedWrapper), s"Missing authenticated quarantine $qName; preserve journal")
     CommandConcurrencyInjection.kindPoint("renamed")
     if (registered(public).isEmpty) spark.sql(view.ddl(public))
-    require(registered(public).exists(matches(_, view)), s"Unexpected public relation $publicName; preserve $qName")
+    require(registered(public).exists(installedWrapper), s"Unexpected public relation $publicName; preserve $qName")
     CommandConcurrencyInjection.kindPoint("wrapped")
     if (registered(q).nonEmpty) {
       verifyQuarantine()
