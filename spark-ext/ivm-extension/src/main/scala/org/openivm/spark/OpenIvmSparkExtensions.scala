@@ -45,7 +45,6 @@ class OpenIvmSparkExtensions extends (SparkSessionExtensions => Unit) {
     ext.injectResolutionRule(_ => analyzer.ResolvePathInputs)
     // Only a dry run resolves the stand-ins of views it was only asked to explain (#356).
     ext.injectResolutionRule(session => new commands.ResolveDryRunStandIns(session))
-    ext.injectPostHocResolutionRule(session => new analyzer.RetainedInputWriteGuard(session))
     ext.injectResolutionRule { session =>
       if (ChangePropagationFactory.forSession(session).requiresDmlInterception)
         new analyzer.IvmDmlInterceptorRule(session)
