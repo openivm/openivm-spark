@@ -566,7 +566,7 @@ section 10.8.1 of the concurrency chapter.
 
 ### Measure lock contention
 
-Enable refresh profiling before you create or refresh materialized views:
+Enable refresh profiling in the issuing session before you create or refresh materialized views:
 
 ```sql
 SET spark.openivm.profile.refresh=true;

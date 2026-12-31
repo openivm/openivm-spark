@@ -172,6 +172,23 @@ class ClockWindowMaintainedAggregatesSpec extends IvmParitySpecBase("clock-windo
     )
   }
 
+  it("replays duplicate and null STACK outputs on both change images below a maintained aggregate") {
+    val input = "cwma_stack_input"
+    val view  = "cwma_stack_v"
+    sql(s"CREATE TABLE $input (id INT, a INT, b INT) USING DELTA")
+    sql(s"INSERT INTO $input VALUES (1, 4, 4), (2, 7, NULL), (3, NULL, NULL)")
+    val query = s"""WITH counts AS (
+                   |  SELECT val, COUNT(*) AS n FROM $input LATERAL VIEW STACK(2, a, b) s AS val GROUP BY val
+                   |)
+                   |SELECT val, n, current_timestamp() AS as_of FROM counts""".stripMargin
+    created(view, query)
+    outcomes(refreshed(view, query, days(1))) shouldBe Map(input -> "rebuilt:no_state")
+    sql(s"UPDATE $input SET b = 7 WHERE id = 1")
+    sql(s"DELETE FROM $input WHERE id = 3")
+    outcomes(refreshed(view, query, days(2))) shouldBe Map(input -> "updated")
+    outcomes(refreshed(view, query, days(3))) shouldBe Map(input -> "reused")
+  }
+
   private def explain(view: String, query: String): JsonNode =
     json.readTree(EvaluationClock.withFixedClock(T0) {
       sql(s"EXPLAIN CREATE MATERIALIZED VIEW $view REFRESH POLICY INCREMENTAL STRICT AS $query").head().getString(0)
@@ -307,6 +324,45 @@ class ClockWindowMaintainedAggregatesSpec extends IvmParitySpecBase("clock-windo
       outcomes(refreshed(view, query, days(5))) shouldBe Map(left -> "reused", right -> "updated")
       sql(s"INSERT INTO $left VALUES (NULL), (NULL)")
       outcomes(refreshed(view, query, days(6))) shouldBe Map(left -> "updated", right -> "reused")
+    }
+  }
+
+  it("maintains scalar union extrema through empty branches, independent changes and clock-only refreshes") {
+    Seq("MIN" -> 1, "MAX" -> 9).foreach { case (aggregate, extremum) =>
+      val prefix = s"cwma_union_${aggregate.toLowerCase}"
+      val left   = s"${prefix}_l"
+      val right  = s"${prefix}_r"
+      val view   = s"${prefix}_v"
+      Seq(left, right).foreach(table => sql(s"CREATE TABLE $table (v INT) USING DELTA"))
+      sql(s"INSERT INTO $right VALUES (NULL), (NULL)")
+      val query = s"""WITH parameters AS (SELECT current_timestamp() AS as_of)
+                     |SELECT c.extremum, p.as_of FROM (
+                     |  SELECT $aggregate(v) AS extremum FROM (SELECT v FROM $left UNION ALL SELECT v FROM $right) u
+                     |) c CROSS JOIN parameters p""".stripMargin
+      created(view, query)
+      val first = refreshed(view, query, days(1))
+      inputs(first.path("clock_window"), "lookups") shouldBe empty
+      inputs(first.path("clock_window"), "maintained") shouldBe Set(left, right)
+      outcomes(first) shouldBe Map(left -> "rebuilt:no_state", right -> "rebuilt:no_state")
+      outcomes(refreshed(view, query, days(2))) shouldBe Map(left -> "reused", right -> "reused")
+      sql(s"INSERT INTO $left VALUES (2), (7), (NULL)")
+      outcomes(refreshed(view, query, days(3))) shouldBe Map(left -> "updated", right -> "reused")
+      sql(s"UPDATE $left SET v = 4 WHERE v IS NULL")
+      outcomes(refreshed(view, query, days(4))) shouldBe Map(left -> "updated", right -> "reused")
+      sql(s"INSERT INTO $right VALUES (1), (9)")
+      outcomes(refreshed(view, query, days(5))) shouldBe Map(left -> "reused", right -> "updated")
+      intercept[AnalysisException](
+        create(s"${prefix}_sum", query.replace(s"$aggregate(v)", "SUM(v)"))
+      ).getMessage should include("CLOCK_WINDOW_LOOKUP_TOO_LARGE")
+      sql(s"DELETE FROM $right WHERE v = $extremum")
+      outcomes(refreshed(view, query, days(6))) shouldBe Map(left -> "reused", right -> "rebuilt:extremum_deleted")
+      sql(s"DELETE FROM $left")
+      refreshed(view, query, days(7))
+      sql(s"DELETE FROM $right WHERE v IS NOT NULL")
+      refreshed(view, query, days(8))
+      sql(s"DELETE FROM $right")
+      refreshed(view, query, days(9))
+      outcomes(refreshed(view, query, days(10))) shouldBe Map(left -> "reused", right -> "reused")
     }
   }
 

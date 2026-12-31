@@ -11,6 +11,7 @@ import org.apache.spark.sql.catalyst.expressions.{
   Expression,
   GreaterThan,
   GreaterThanOrEqual,
+  IsNull,
   LessThan,
   LessThanOrEqual,
   Literal,
@@ -22,7 +23,7 @@ import org.apache.spark.sql.catalyst.optimizer.InlineCTE
 import org.apache.spark.sql.catalyst.plans.logical.{Filter, LogicalPlan, Project, SubqueryAlias, Union}
 import org.apache.spark.sql.catalyst.util.DateTimeUtils
 import org.apache.spark.sql.functions.{col, lit}
-import org.apache.spark.sql.types.{ArrayType, DataType, DateType, MapType, StringType, StructType}
+import org.apache.spark.sql.types.{ArrayType, DataType, DateType, MapType, StringType, StructType, TimestampType}
 import org.openivm.spark.common.RefreshTypeCode
 
 import java.time.{Instant, ZoneId}
@@ -179,16 +180,76 @@ private[commands] object CalendarProjection extends PredicateHelper {
       }
     }
 
+    def writeSigned(input: Inputs, signed: DataFrame): Unit = {
+      val partitions = input.calendarFeedTarget.toSeq.flatMap(_.metadata.partitionColumns)
+      val columns = query.output
+        .filter(a =>
+          CdfNetChangeGrouping.lossless(a.dataType) &&
+            (partitions.contains(a.name) || a.dataType == DateType || a.dataType == TimestampType)
+        )
+        .map(_.name)
+      NetProjection.write(
+        NetProjection.consolidated(signed),
+        input.target,
+        input.meta.location,
+        input.meta.lastVersion
+      ) { (rows, _) =>
+        if (columns.isEmpty) None
+        else
+          WindowActiveKeys.literalPredicate(
+            rows.select(columns.map(n => col(DistinctPresence.quote(n))): _*).distinct(),
+            columns,
+            maxRows = 64,
+            maxBytes = 16384
+          )
+      }
+    }
+
+    private def canExpire(input: Inputs): Boolean = {
+      val previous = day(input.previous)
+      !(
+        static || previous >= today || slice.nonEmpty || !input.regional || !input.rowsProven ||
+          (!input.insertOnly && input.batches.nonEmpty) || input.originalTables.nonEmpty || input.reconcileOwners ||
+          input.agedPrior.nonEmpty || input.checkOutput || input.meta.sourceTables.size != 1 ||
+          !input.policies.get(input.meta.sourceTables.head).exists(_.skip) || query.exists(_.isInstanceOf[Union])
+      )
+    }
+
+    // The view exposes CAST(day AS INT), not the source STRING. Lexical order and equality survive
+    // that cast only on a proven fixed-width digit domain. At an insert-only cut the old predicate
+    // over accepted inputs covers both the prior winners and every row eligible under the new floor.
+    def numericExpiry(input: Inputs): Option[(String, Int, DataFrame)] = {
+      if (!canExpire(input)) return None
+      val terms = query.collect { case f: Filter => splitConjunctivePredicates(f.condition).filter(dated) }.flatten
+      (query, terms) match {
+        case (Project(Seq(a @ Alias(key: Attribute, _)), _), Seq(GreaterThanOrEqual(date: Attribute, bound)))
+            if key.semanticEquals(date) && key.dataType == StringType && bound.dataType == StringType =>
+          def threshold(d: Int): Option[Int] = Some(onDay(bound, d))
+            .filter(_.foldable)
+            .flatMap(e => Try(e.eval()).toOption.flatMap(Option(_)))
+            .map(_.toString)
+            .filter(_.matches("[0-9]{8}"))
+            .map(_.toInt)
+          val name = DistinctPresence.quote(a.name)
+          for {
+            old  <- threshold(day(input.previous))
+            next <- threshold(today) if next >= old
+            feed <- projectedFeed(input, frozen)
+            domain = query.transformDown {
+              case f: Filter if dated(f.condition) =>
+                f.copy(condition = Or(IsNull(date), bind(f.condition, input.previous)))
+            }
+            prior = input.pinned.initialRows(input.spark, domain)
+            if prior.where(s"$name IS NULL OR length($name) <> 8 OR $name RLIKE '[^0-9]'").isEmpty
+          } yield (a.name, next, feed)
+        case _ => None
+      }
+    }
+
     // A rising lower bound only removes old rows. If the predicate's DATE survives the projection unchanged,
     // the committed target itself supplies every expired occurrence, including duplicates and skipped deletes.
     def expiring(input: Inputs): Option[(String, Int, DataFrame)] = {
-      val previous = day(input.previous)
-      if (
-        static || previous >= today || slice.nonEmpty || !input.regional || !input.rowsProven ||
-        (!input.insertOnly && input.batches.nonEmpty) || input.originalTables.nonEmpty || input.reconcileOwners ||
-        input.agedPrior.nonEmpty || input.checkOutput || input.meta.sourceTables.size != 1 ||
-        !input.policies.get(input.meta.sourceTables.head).exists(_.skip) || query.exists(_.isInstanceOf[Union])
-      ) return None
+      if (!canExpire(input)) return None
       for {
         floor <- forwardFloor(input.previous)
         (date, next) = floor
@@ -232,12 +293,7 @@ private[commands] object CalendarProjection extends PredicateHelper {
               .where(s"${DistinctPresence.quote(key)} < ${Literal(next, DateType).sql}")
               .select(query.output.map(a => col(DistinctPresence.quote(a.name))): _*)
               .withColumn(SignColumn, lit(-1))
-            NetProjection.write(
-              NetProjection.consolidated(feed.unionByName(expired)),
-              input.target,
-              input.meta.location,
-              input.meta.lastVersion
-            )((_, _) => None)
+            writeSigned(input, feed.unionByName(expired))
           }
         )
       }
@@ -263,13 +319,7 @@ private[commands] object CalendarProjection extends PredicateHelper {
       else
         Update(
           "calendar_projection_net",
-          () =>
-            NetProjection.write(
-              NetProjection.consolidated(signed),
-              input.target,
-              input.meta.location,
-              input.meta.lastVersion
-            )((_, _) => None)
+          () => writeSigned(input, signed)
         )
     }
   }

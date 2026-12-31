@@ -169,7 +169,10 @@ object OpenIvmRocksDB {
     }
   }
 
-  /** Upgrade only the private copy, before the restore becomes visible to readers. */
+  /** Native MANIFEST, CURRENT and table checksums are independent of OpenIVM's transaction witnesses. */
+  private[rocksdb] def validateRestoredStore(path: Path): Unit =
+    readOnly(path, None)((db, _) => db.verifyChecksum())
+
   /** Seals a restored store's newest commit with its lineage. Returns whether it wrote the store. */
   private[rocksdb] def sealRestoredStore(
       root: Path,
@@ -248,6 +251,7 @@ object OpenIvmRocksDB {
     }
 
     def verify(path: Path): Boolean = readOnly(path, checkpoint) { (db, families) =>
+      db.verifyChecksum()
       val internal = families.getOrElse(InternalTxnColumnFamilyName, throw new IOException(Incomplete))
       if (hasRows(db, internal, skipHead = true)) false
       else {
@@ -491,8 +495,11 @@ object OpenIvmRocksDB {
       // RocksJava drops this listing's status: while the owner replaces or deletes the MANIFEST that CURRENT names, it
       // lists no family instead of failing. Every store has the default family, so a listing without it is that race,
       // which a later read outlasts, as it does the RocksDBException the open fails with on older RocksJava.
-      if (!existing.contains(DefaultColumnFamilyName))
+      if (!existing.contains(DefaultColumnFamilyName)) {
+        // listColumnFamilies loses its native status. Opening the default family alone recovers it.
+        RocksDB.openReadOnly(listOptions, path).close()
         throw new RocksDBException(s"RocksDB listed no column family of $path, whose MANIFEST is missing or replaced")
+      }
       val opened =
         (DefaultColumnFamilyName +: InternalTxnColumnFamilyName +: families.toSeq.sorted).distinct
           .filter(existing.contains)

@@ -144,6 +144,12 @@ private[spark] object MaterializedViewReplacement extends Logging {
               RefreshPolicyTransition.releaseJournal(spark, held)
             } match {
             case None => Some(cmd.copy(orReplace = false))
+            case Some(live) if PublishedTable.changesDestination(live, cmd.properties) =>
+              reject(cmd.name, "a publisher must retain its declared destination and takeover guard")
+            case Some(live) if PublishedTable.pendingHandoff(spark, live) =>
+              if (cmd.refreshPolicy != live.refreshPolicy || !sameDefinition(spark, cmd, live))
+                reject(cmd.name, "retry the pending publisher handoff before replacing its definition")
+              Some(cmd.copy(orReplace = false, ifNotExists = true))
             case Some(live) if cmd.sourceOptions.nonEmpty || live.properties.contains(DeltaSourcePolicy.Property) =>
               if (cmd.refreshPolicy != live.refreshPolicy || !sameDefinition(spark, cmd, live))
                 reject(cmd.name, "a Delta subscription requires an explicit lifecycle change")
@@ -243,7 +249,8 @@ private[spark] object MaterializedViewReplacement extends Logging {
   def declare(
       spark: SparkSession,
       cmd: CreateMaterializedViewCommand,
-      approval: Option[String]
+      approval: Option[String],
+      observed: Option[MvMetadata] = None
   ): Option[Restatement] = {
     // An older engine stored a key without checking it, so restating that key checks it too.
     def stated(meta: MvMetadata): Boolean = {
@@ -251,12 +258,12 @@ private[spark] object MaterializedViewReplacement extends Logging {
       key != meta.properties.get(MvColumnContract.UniqueKeyProperty) ||
       key.nonEmpty && !meta.properties.contains(MvColumnContract.VerifiedUniqueKey)
     }
-    Try(MvCatalog.lookupReadOnly(spark, cmd.name)).toOption.flatten.flatMap { meta =>
+    observed.orElse(Try(MvCatalog.lookupReadOnly(spark, cmd.name)).toOption.flatten).flatMap { meta =>
       // Check the definition first so this analysis can reuse the current statement's body plan.
       lazy val recordedQuery =
         meta.properties.get(RestatementSettingsKey).map(_ => StatementSnapshots.analyzed(spark, cmd.originalQueryText))
       lazy val settingsMatch = meta.properties.get(RestatementSettingsKey).exists { recorded =>
-        FullSourceSnapshot.settingsCandidates(spark, plans = recordedQuery.toSeq).contains(recorded)
+        FullSourceSnapshot.restatementSettingsMatch(spark, recorded, plans = recordedQuery.toSeq)
       }
       val guarded = cmd.properties.get(MaterializedViewLifecycle.QueryHashKey).exists(_.nonEmpty) &&
         !FeatureGate.stateSyncAsyncEnabled(spark) && ChangeFeedMode.fromSession(spark) == ChangeFeedMode.Cdf &&
@@ -271,6 +278,7 @@ private[spark] object MaterializedViewReplacement extends Logging {
         ).getOrElse(false)
       )
         Some(Restatement(meta, consumedCut = true))
+      else if (observed.nonEmpty) declare(spark, cmd, approval)
       else {
         lazy val unchanged = cmd.refreshPolicy == meta.refreshPolicy && cmd.sourceOptions.isEmpty &&
           !meta.properties.contains(DeltaSourcePolicy.Property) &&
@@ -352,6 +360,11 @@ private[spark] object MaterializedViewReplacement extends Logging {
     }
   }
 
+  /** For an ordinary CDF view exactly at its consumed cut, there is no pending change history to reconcile.
+    * Resolve the actual SQL (including session-local names and functions), but use its resolved input logs
+    * rather than scanning the MV catalog or resolving each source again. Managed inputs retain their own
+    * generation and replacement checks on the ordinary path.
+    */
   private def atConsumedCut(
       spark: SparkSession,
       cmd: CreateMaterializedViewCommand,
@@ -855,6 +868,13 @@ private[spark] object MaterializedViewReplacement extends Logging {
     found.orElse(storedJournal(spark, name)).filter(_.properties.contains(JournalKey)) match {
       case None => found
       case Some(meta) =>
+        val creationNamespace = MvCreationNamespace.resolve(spark, meta)
+        creationNamespace.filterNot(_.isCurrent(spark)).foreach { context =>
+          return org.apache.spark.sql.openivm.SparkSessionAccess.withIsolatedSession(spark) { isolated =>
+            context.applyTo(isolated, meta.name.toString)
+            recoverInterrupted(isolated, name, found)
+          }
+        }
         RefreshMutex.withLocks(mvLockKeys(spark, name, Some(meta))) {
           MvCatalog.lookupStored(spark, meta.name).map(recoverHeld(spark, _))
         }
@@ -1028,7 +1048,7 @@ private[spark] object MaterializedViewReplacement extends Logging {
   /** Whether `cmd` states `meta`'s definition: the same query tokens, public names, provider, layout and user
     * properties, among them a recorded query hash. With `declaring`, the unique key it declares may differ.
     */
-  private def sameStatement(
+  private[commands] def sameStatement(
       spark: SparkSession,
       cmd: CreateMaterializedViewCommand,
       meta: MvMetadata,
@@ -1062,6 +1082,13 @@ private[spark] object MaterializedViewReplacement extends Logging {
   val InputBindings = "_ivm_create_or_refresh_sources"
 
   def requireEquivalent(spark: SparkSession, cmd: CreateMaterializedViewCommand, meta: MvMetadata): Unit = {
+    val creationNamespace = MvCreationNamespace.resolve(spark, meta)
+    creationNamespace.filterNot(_.isCurrent(spark)).foreach { context =>
+      return org.apache.spark.sql.openivm.SparkSessionAccess.withIsolatedSession(spark) { isolated =>
+        context.applyTo(isolated, meta.name.toString)
+        requireEquivalent(isolated, cmd, meta)
+      }
+    }
     def check(ok: Boolean, reason: String): Unit =
       if (!ok) throw new IllegalStateException(s"CREATE OR REFRESH refused ${sqlIdent(cmd.name)}: $reason")
     check(!meta.properties.contains(JournalKey), "replacement pending")

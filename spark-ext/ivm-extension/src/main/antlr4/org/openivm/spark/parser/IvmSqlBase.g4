@@ -4,7 +4,8 @@
  * Adds these productions to Spark's surface SQL:
  *
  *   CREATE [OR REPLACE] MATERIALIZED VIEW <multipart_identifier>
- *     [USING <provider>] [<table_clauses>] [CLUSTER BY (<cols>)] [REFRESH POLICY <policy>] AS <query>
+ *     [USING <provider>] [<table_clauses>] [CLUSTER BY (<cols>)] [REFRESH POLICY <policy>]
+ *     [VALIDATE ONLY] AS <query>
  *
  *   CREATE OR REFRESH MATERIALIZED VIEW <multipart_identifier> [<table_clauses>] [FULL] AS <query>
  *
@@ -113,7 +114,12 @@ createMaterializedView
       clusterByClause?
       refreshPolicyClause?
       fullRecompute=FULL?
+      validationOnlyClause?
       AS queryBody
+    ;
+
+validationOnlyClause
+    : VALIDATE ONLY
     ;
 
 refreshPolicyClause
@@ -283,7 +289,7 @@ nonReserved
     | DETACHED | INSIGHTS | BEGIN | REQUEST | RUN | NODE | AFTER | LIMIT | END | STATUS | SUCCEEDED | FAILED | RELEASE
     | MATERIALIZATION | TARGET | ERROR_CLASS | ERROR_CODE | ANNOTATE | HASH | OLD | NEW | POLICY | DECISION | REASON
     | ELIGIBILITY | ID | SET | AUTO | FULL | INCREMENTAL | STRICT | OR | REPLACE | VERIFY | AT
-    | RESUME | INPUTS | FROM | CURRENT | SNAPSHOT
+    | RESUME | INPUTS | FROM | CURRENT | SNAPSHOT | VALIDATE | ONLY
     ;
 
 CREATE        : [Cc][Rr][Ee][Aa][Tt][Ee];
@@ -303,6 +309,8 @@ SOURCE        : [Ss][Oo][Uu][Rr][Cc][Ee];
 VERSIONS      : [Vv][Ee][Rr][Ss][Ii][Oo][Nn][Ss];
 DROP          : [Dd][Rr][Oo][Pp];
 VERIFY        : [Vv][Ee][Rr][Ii][Ff][Yy];
+VALIDATE      : [Vv][Aa][Ll][Ii][Dd][Aa][Tt][Ee];
+ONLY          : [Oo][Nn][Ll][Yy];
 AT            : [Aa][Tt];
 IF            : [Ii][Ff];
 NOT           : [Nn][Oo][Tt];

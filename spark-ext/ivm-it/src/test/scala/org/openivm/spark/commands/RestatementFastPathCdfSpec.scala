@@ -88,6 +88,31 @@ class RestatementFastPathCdfSpec extends IvmParitySpecBase("restatement-fast-pat
     } finally spark.conf.set(key, saved)
   }
 
+  it("rechecks the live registration when an observed definition no longer resolves") {
+    sql("CREATE TABLE rfp_observed_src (k STRING, v INT) USING DELTA")
+    sql("INSERT INTO rfp_observed_src VALUES ('a', 1), ('a', 2), ('b', 3)")
+    val query = summed("rfp_observed_src")
+    val view  = "rfp_observed"
+    restate(view, query)
+    val live = registered(view)
+    val cmd = CreateMaterializedViewCommand(
+      name = live.name,
+      query = spark.sessionState.sqlParser.parsePlan(query),
+      properties = Map(MaterializedViewLifecycle.QueryHashKey -> hash, MvColumnContract.UniqueKeyProperty -> keyed),
+      ifNotExists = true,
+      provider = None,
+      originalQueryText = query,
+      refreshPolicy = live.refreshPolicy
+    )
+    val stale = live.copy(querySql = summed("rfp_observed_removed_src"))
+    MaterializedViewReplacement.declare(spark, cmd, None, Some(stale)).map(_.meta) shouldBe Some(live)
+    registered(view) shouldBe live
+    assertMvCorrect(view, query)
+    sql("INSERT INTO rfp_observed_src VALUES ('b', 4)")
+    refreshMv(view)
+    assertMvCorrect(view, query)
+  }
+
   it("takes the full restatement path after a read column changes type") {
     sql("CREATE TABLE rfp_type_src (k STRING, v INT) USING DELTA")
     sql("INSERT INTO rfp_type_src VALUES ('a', 1)")
@@ -111,7 +136,7 @@ class RestatementFastPathCdfSpec extends IvmParitySpecBase("restatement-fast-pat
     refreshMv("rfp_quiet")
     val (_, createdLogs)   = DeltaLogListings.counted(declare())
     val (_, refreshedLogs) = DeltaLogListings.counted(refreshMv("rfp_quiet"))
-    createdLogs("rfp_quiet") should be <= 7
+    createdLogs("rfp_quiet") should be <= 4
     refreshedLogs("rfp_quiet") should be <= 11
     sql("INSERT INTO rfp_quiet_src VALUES (2)")
     refreshMv("rfp_quiet")

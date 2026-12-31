@@ -4,7 +4,7 @@ import com.fasterxml.jackson.databind.ObjectMapper
 import org.apache.spark.sql.SparkSessionExtensions
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.catalyst.rules.Rule
-import org.openivm.spark.common.{FeatureGate, RefreshProfileCatalog}
+import org.openivm.spark.common.{DeltaCommitClassifier, FeatureGate, RefreshProfileCatalog}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 class ScdSliceWriteCdfSpec extends IvmParitySpecBase("scd-slice-write") with CdfMode {
@@ -65,34 +65,46 @@ class ScdSliceWriteCdfSpec extends IvmParitySpecBase("scd-slice-write") with Cdf
     }
   }
 
-  it("propagates an upstream calendar MERGE through a STRICT cascade without a source append") {
-    val start      = java.time.Instant.parse("2026-03-10T10:30:00Z")
-    val end        = start.plusSeconds(86400)
-    val src        = "scds_roll_events"
-    val upstream   = "scds_roll_interval"
-    val downstream = "scds_roll_visible"
-    sql(s"CREATE TABLE $src (id INT, stamp TIMESTAMP) USING DELTA")
-    sql(s"""INSERT INTO $src VALUES (1,TIMESTAMP '2026-03-09 08:00:00'),
-               |(2,TIMESTAMP '2026-03-10 08:00:00'),(3,TIMESTAMP '2026-03-11 08:00:00')""".stripMargin)
-    val query = s"SELECT id, stamp FROM $src WHERE CAST(stamp AS DATE) >= date_sub(current_date(), 1) " +
-      "AND CAST(stamp AS DATE) <= current_date()"
-    val downstreamQuery = s"SELECT id, stamp FROM $upstream WHERE id <> 2"
-    EvaluationClock.withFixedClock(start) {
-      sql(s"CREATE MATERIALIZED VIEW $upstream REFRESH POLICY INCREMENTAL STRICT AS $query")
-      sql(s"CREATE MATERIALIZED VIEW $downstream REFRESH POLICY INCREMENTAL STRICT AS $downstreamQuery")
+  Seq("TIMESTAMP", "STRING").foreach { stampType =>
+    it(s"propagates an upstream $stampType calendar write through a STRICT cascade without a source append") {
+      val start      = java.time.Instant.parse("2026-03-10T10:30:00Z")
+      val end        = start.plusSeconds(86400)
+      val prefix     = s"scds_roll_${stampType.toLowerCase(java.util.Locale.ROOT)}"
+      val src        = s"${prefix}_events"
+      val upstream   = s"${prefix}_interval"
+      val downstream = s"${prefix}_visible"
+      sql(s"CREATE TABLE $src (id INT, stamp TIMESTAMP) USING DELTA")
+      sql(s"""INSERT INTO $src VALUES (1,TIMESTAMP '2026-03-09 08:00:00'),
+                 |(2,TIMESTAMP '2026-03-10 08:00:00'),(3,TIMESTAMP '2026-03-11 08:00:00')""".stripMargin)
+      val projection = if (stampType == "TIMESTAMP") "stamp" else "CAST(stamp AS STRING) AS stamp"
+      val query = s"SELECT id, $projection FROM $src " +
+        "WHERE CAST(stamp AS DATE) >= date_sub(current_date(), 1) AND CAST(stamp AS DATE) <= current_date()"
+      val downstreamQuery = s"SELECT id, stamp FROM $upstream WHERE id <> 2"
+      EvaluationClock.withFixedClock(start) {
+        sql(s"CREATE MATERIALIZED VIEW $upstream REFRESH POLICY INCREMENTAL STRICT AS $query")
+        sql(s"CREATE MATERIALIZED VIEW $downstream REFRESH POLICY INCREMENTAL STRICT AS $downstreamQuery")
+      }
+      val sourceVersion = DeltaCommitClassifier.latestVersion(spark, src)
+      ScdSlicePlanningProbe.sawBoundedMerge = false
+      EvaluationClock.withFixedClock(end) {
+        refreshMv(upstream)
+        if (stampType == "TIMESTAMP") {
+          val commit = sql(s"DESCRIBE HISTORY delta.`${mvDataLocation(upstream)}` LIMIT 1").head()
+          commit.getAs[String]("operation") shouldBe "WRITE"
+          val parameters = commit.getAs[Map[String, String]]("operationParameters")
+          parameters("mode") shouldBe "Overwrite"
+          parameters.get("predicate").exists(_.nonEmpty) shouldBe true
+          DeltaCommitClassifier.marker(commit.getAs[String]("userMetadata")) shouldBe
+            DeltaCommitClassifier.WindowCdfCommit
+        } else ScdSlicePlanningProbe.sawBoundedMerge shouldBe true
+        refreshMv(downstream)
+      }
+      val expected = query.replace("current_date()", "DATE '2026-03-11'")
+      assertMvCorrect(upstream, expected)
+      assertMvCorrect(downstream, s"SELECT * FROM ($expected) moved WHERE id <> 2")
+      DeltaCommitClassifier.latestVersion(spark, src) shouldBe sourceVersion
+      spark.conf.get("spark.sql.constraintPropagation.enabled") shouldBe "true"
     }
-    val sourceVersion = org.openivm.spark.common.DeltaCommitClassifier.latestVersion(spark, src)
-    ScdSlicePlanningProbe.sawBoundedMerge = false
-    EvaluationClock.withFixedClock(end) {
-      refreshMv(upstream)
-      ScdSlicePlanningProbe.sawBoundedMerge shouldBe true
-      refreshMv(downstream)
-    }
-    val expected = query.replace("current_date()", "DATE '2026-03-11'")
-    assertMvCorrect(upstream, expected)
-    assertMvCorrect(downstream, s"SELECT * FROM ($expected) moved WHERE id <> 2")
-    org.openivm.spark.common.DeltaCommitClassifier.latestVersion(spark, src) shouldBe sourceVersion
-    spark.conf.get("spark.sql.constraintPropagation.enabled") shouldBe "true"
   }
 }
 

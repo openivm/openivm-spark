@@ -299,6 +299,21 @@ class DeltaSourceChangesSpec extends AnyFunSpec with BeforeAndAfterAll with Matc
       assertChanges(changes, "(6,'tail','insert',7L)")
     }
 
+    it("reads only the new-partition overwrites as appends in both feeds") {
+      val table = create("new_partition", cdf = true, partitioned = true)
+      spark.sql(s"INSERT INTO $table VALUES (1,'kept')")
+      spark.sql("SELECT 2 AS id, 'dynamic' AS v").writeTo(table).overwritePartitions()
+      spark.sql(s"INSERT OVERWRITE TABLE $table PARTITION (id = 3) SELECT 'static'")
+      spark.sql(s"INSERT OVERWRITE TABLE $table PARTITION (id = 1) SELECT 'ignored'")
+      Seq("log", "cdf").foreach { mode =>
+        val changes = plan(table, 1, 4, mode, skip = true)
+        changes.accepted shouldBe Vector(2L -> 3L)
+        changes.skipped shouldBe Vector(4L -> 4L)
+        changes.overwrites shouldBe empty
+        assertChanges(changes, "(2,'dynamic','insert',2L),(3,'static','insert',3L)")
+      }
+    }
+
     it("does not reset on dynamic or predicate replacement, a one-partition UPDATE, or a last-partition DELETE") {
       val table = create("scoped", partitioned = true)
       spark.sql(s"INSERT INTO $table VALUES (1,'first'),(2,'second')")

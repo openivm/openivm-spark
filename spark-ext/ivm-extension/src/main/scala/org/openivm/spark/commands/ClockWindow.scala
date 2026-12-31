@@ -1159,18 +1159,25 @@ private[commands] object ClockWindow extends PredicateHelper {
     private def slideProjection(input: ClockedCdf.Inputs): Boolean = {
       if (
         !input.regional || !input.rowsProven || input.checkOutput || input.originalTables.nonEmpty ||
-        input.reconcileOwners || input.agedPrior.nonEmpty || input.batches.size != 1 ||
+        input.reconcileOwners || input.agedPrior.nonEmpty ||
+        input.batches.map(_.baseTable).distinct.size != input.batches.size ||
         input.policies.values.exists(_.mode != "log")
       ) return false
       val projection = slidingProjection.getOrElse(return false)
-      val batch      = input.batches.head
       if (
-        !batch.hasBaseline || !input.pinned.sources.exists(s =>
-          s.name == batch.baseTable && s.version == batch.endVersionInclusive
+        input.batches.exists(batch =>
+          !batch.hasBaseline || !input.pinned.sources
+            .exists(s => s.name == batch.baseTable && s.version == batch.endVersionInclusive)
         ) || DeltaTableVersion.requireLatest(spark, input.meta.location) != input.meta.lastVersion
       ) return false
-      val changes = ClockDelta.changeRows(input, batch).toOption.flatten.getOrElse(return false)
-      val signed  = projection.signedChanges(input.copy(read = _ => changes)).getOrElse(return false)
+      val changes = input.batches.map(b => b.baseTable -> ClockDelta.changeRows(input, b))
+      if (changes.exists(_._2.isLeft)) return false
+      val feeds = changes.flatMap { case (name, rows) => rows.toOption.flatten.map(name -> _) }.toMap
+      val active = input.copy(
+        batches = input.batches.filter(b => feeds.contains(b.baseTable)),
+        read = b => feeds(b.baseTable)
+      )
+      val signed = projection.signedChanges(active).getOrElse(return false)
       // The recompute family doesn't require historic change files. Finish reading them before the first write:
       // if an image is unavailable the existing pinned comparison remains valid.
       val staged = signed.persist()
@@ -1186,12 +1193,7 @@ private[commands] object ClockWindow extends PredicateHelper {
               )
               return false
           }
-        NetProjection.write(
-          NetProjection.consolidated(staged),
-          input.target,
-          input.meta.location,
-          input.meta.lastVersion
-        )((_, _) => None)
+        projection.writeSigned(input, staged)
         input.profile.appendStep("clock_window_signed_projection", s"signed_rows=$count", 0L)
         true
       } finally staged.unpersist()
@@ -1246,10 +1248,25 @@ private[commands] object ClockWindow extends PredicateHelper {
         _.sites.exists(s => s.spine && s.compared.isEmpty && s.slice.isEmpty && s.below.isEmpty)
       )
       val projection =
-        if (hidden && sources.size == 1 && analyzed.output.forall(a => CdfNetChangeGrouping.supports(a.dataType)))
+        if (hidden && analyzed.output.forall(a => CdfNetChangeGrouping.supports(a.dataType)))
           CalendarProjection.plan(spark, analyzed, sources, now, precise = true)
         else None
       freeze(spark, admission.plan, micros).map(Recompute(spark, admission, _, micros, projection))
+    }
+
+  private[commands] def clockOnlyRegion(
+      spark: SparkSession,
+      analyzed: LogicalPlan,
+      sources: Seq[String],
+      from: Long,
+      to: Long
+  ): Option[ClockDelta.Region] =
+    WindowRefreshSources.resolve(spark, sources).flatMap { sourceOf =>
+      val inlined = InlineCTE(alwaysInline = true)(analyzed)
+      ClockDelta
+        .analyze(inlined, sourceOf, clockConstants(inlined, nullExtended = false))
+        .toOption
+        .flatMap(ClockDelta.clockOnlyRegion(spark, _, from, to).toOption)
     }
 
   /** The output columns of `plan` that hold one clock value in every row, with that value. Each is defined by a

@@ -217,6 +217,34 @@ class DeltaInputSubscriptionSpec extends IvmParitySpecBase("delta-input-subscrip
     } finally saved.fold(spark.conf.unset(key))(spark.conf.set(key, _))
   }
 
+  it("keeps add-only partition overwrites on a listed input but skips the entire mixed write") {
+    val raw  = "dsu_partition_db.events"
+    val view = "dsu_partition_mv"
+    spark.sql("CREATE DATABASE IF NOT EXISTS dsu_partition_db")
+    spark.sql(s"CREATE TABLE $raw (id INT, p INT) USING DELTA PARTITIONED BY (p)")
+    spark.sql(s"INSERT INTO $raw VALUES (1,1),(2,2)")
+    MvCommandHelper.withSessionConf(
+      spark,
+      Map(FeatureGate.DeltaInputsSkipChangeCommitsDatabasesKey -> "dsu_partition_db")
+    ) {
+      create(view, s"SELECT id, p FROM $raw")
+    }
+    spark.sql(s"DELETE FROM $raw WHERE p = 1")
+    guarded(view)
+    spark.sql("SELECT * FROM VALUES (3,3),(3,3),(4,3) AS t(id,p)").writeTo(raw).overwritePartitions()
+    guarded(view).getString(5) shouldBe "incremental_executed"
+    assertMvCorrect(view, "SELECT * FROM VALUES (1,1),(2,2),(3,3),(3,3),(4,3) AS t(id,p)")
+    MvCommandHelper.withSessionConf(spark, Map(FeatureGate.SkipOnResetKey -> "fail")) {
+      spark.sql(s"INSERT OVERWRITE TABLE $raw PARTITION (p = 4) SELECT 5")
+      guarded(view).getString(5) shouldBe "incremental_executed"
+      spark.sql("SELECT * FROM VALUES (20,2),(60,6) AS t(id,p)").writeTo(raw).overwritePartitions()
+      guarded(view).getString(6) shouldBe "skip_change_commits"
+      spark.sql(s"INSERT INTO $raw VALUES (7,7)")
+      guarded(view).getString(5) shouldBe "incremental_executed"
+      assertMvCorrect(view, "SELECT * FROM VALUES (1,1),(2,2),(3,3),(3,3),(4,3),(5,4),(7,7) AS t(id,p)")
+    }
+  }
+
   it("replays a whole partitioned reload once or refuses before publishing a skipping cut") {
     val raw = "dsu_reload_source"
     spark.sql(

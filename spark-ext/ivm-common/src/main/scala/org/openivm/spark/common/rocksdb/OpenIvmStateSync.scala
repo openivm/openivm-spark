@@ -7,6 +7,7 @@ import org.apache.spark.sql.openivm.SparkSessionAccess
 import org.openivm.spark.common.{
   FeatureGate,
   MvMetadata,
+  RefreshProfileCatalog,
   OpenIvmStatePaths,
   StatementSnapshots,
   RefreshSqlLogAsyncFlusher,
@@ -651,16 +652,17 @@ object OpenIvmStateSync {
   private val restoreStates = new ConcurrentHashMap[String, CompletableFuture[Unit]]()
   private val backupStates  = new ConcurrentHashMap[String, BackupState]()
   private val legacyDrops   = new ConcurrentHashMap[BackupState, LegacyDrop]()
-  @volatile private var backupPassHookForTesting: (String, SparkSession, String) => Unit = null
-  @volatile private var stateSyncKeyHookForTesting: (SparkSession, String) => String     = null
-  @volatile private var stateSyncUriHookForTesting: SparkSession => Option[String]       = null
-  @volatile private var beforeLocalFileCopyHookForTesting: File => Unit                  = null
-  @volatile private var beforeCaptureHookForTesting: () => Unit                          = null
-  @volatile private var afterCandidatePublicationHookForTesting: () => Unit              = null
-  @volatile private var copyLocalFileHookForTesting: (FileSystem, File, Path) => Unit    = null
-  @volatile private var beforeSnapshotCommitHookForTesting: () => Unit                   = null
-  @volatile private var afterSnapshotCommitHookForTesting: () => Unit                    = null
-  @volatile private var beforeWriterAcquireHookForTesting: () => Unit                    = null
+  @volatile private var backupPassHookForTesting: (String, SparkSession, String) => Unit       = null
+  @volatile private var stateSyncKeyHookForTesting: (SparkSession, String) => String           = null
+  @volatile private var stateSyncUriHookForTesting: SparkSession => Option[String]             = null
+  @volatile private[rocksdb] var beforeRestoreValidationForTesting: java.nio.file.Path => Unit = null
+  @volatile private var beforeLocalFileCopyHookForTesting: File => Unit                        = null
+  @volatile private var beforeCaptureHookForTesting: () => Unit                                = null
+  @volatile private var afterCandidatePublicationHookForTesting: () => Unit                    = null
+  @volatile private var copyLocalFileHookForTesting: (FileSystem, File, Path) => Unit          = null
+  @volatile private var beforeSnapshotCommitHookForTesting: () => Unit                         = null
+  @volatile private var afterSnapshotCommitHookForTesting: () => Unit                          = null
+  @volatile private var beforeWriterAcquireHookForTesting: () => Unit                          = null
 
   private final class BackupPassTrace(
       val requests: Seq[BackupRequest],
@@ -2443,6 +2445,29 @@ object OpenIvmStateSync {
     }
   }
 
+  /** A bad profile loses diagnostic history, not the recovery cut. Only move private, unpublished restore bytes. */
+  private def validateRestoredStore(staged: File, store: String): Boolean = {
+    val path = staged.toPath.resolve(store)
+    try {
+      val hook = beforeRestoreValidationForTesting
+      if (hook != null) hook(path)
+      OpenIvmRocksDB.validateRestoredStore(path)
+      true
+    } catch {
+      case error: java.io.IOException
+          if store == "refresh_profile/rocksdb" && !Thread.currentThread().isInterrupted &&
+            !error.isInstanceOf[java.io.InterruptedIOException] =>
+        val quarantine = Files.createTempDirectory(staged.getParentFile.toPath, ".openivm-profile-quarantine-")
+        Files.move(path, quarantine.resolve("rocksdb"), java.nio.file.StandardCopyOption.ATOMIC_MOVE)
+        log.warn(
+          s"OpenIVM quarantined unreadable refresh profile at $quarantine. Prior diagnostic evidence is " +
+            "unavailable; new commands will rebuild the profile.",
+          error
+        )
+        false
+    }
+  }
+
   private def restoreNow(spark: SparkSession, uri: String): Unit = {
     val local      = localRoot(spark)
     val hconf      = spark.sessionState.newHadoopConf()
@@ -2456,7 +2481,7 @@ object OpenIvmStateSync {
     }
 
     val committed = latestCommit(fs, remoteRoot)
-    val files     = if (Files.notExists(local.toPath)) Seq.empty else listLocalFiles(local)
+    val files     = if (Files.notExists(local.toPath)) Seq.empty else listLocalFiles(local, skipLocalPhases = true)
     // A commit directory with no commit, no legacy files and no local state is what a driver lost
     // during the first publication leaves. Adopt that generation only if its archive was fully
     // uploaded and recorded; a partial upload was never published and is ignored, as beside a commit.
@@ -2495,10 +2520,16 @@ object OpenIvmStateSync {
         try
           installSnapshot(local) { staged =>
             read(staged, full = true, localState = false)
-            stores.foreach { store =>
+            stores.toVector.sorted.foreach { store =>
               OpenIvmSnapshotArchive.checkInterrupted()
               try {
-                if (OpenIvmRocksDB.sealRestoredStore(staged.toPath, store, generation, pending = unpublished.isDefined))
+                if (!validateRestoredStore(staged, store)) {
+                  stores -= store
+                  // Never carry forward a quarantined store's objects from a confirmed V3 inventory.
+                  restored = None
+                } else if (
+                  OpenIvmRocksDB.sealRestoredStore(staged.toPath, store, generation, pending = unpublished.isDefined)
+                )
                   resealed += store
               } catch {
                 // A published store that cannot be sealed stays unsealed on every restore: refuse typed.
@@ -3336,6 +3367,17 @@ object OpenIvmStateSync {
           extractPackedArchive(receipt.bytes -> receipt.sha256, staged)(archive =>
             store.copyExactArchive(receipt, archive)
           )
+          listLocalFiles(staged).iterator
+            .map(f => staged.toPath.relativize(f.toPath).iterator().asScala.mkString("/"))
+            .collect { case StoreFile(db, _) => db }
+            .toSet[String]
+            .toVector
+            .sorted
+            .foreach { db =>
+              OpenIvmSnapshotArchive.checkInterrupted()
+              validateRestoredStore(staged, db)
+              ()
+            }
         }
         receipt.generation
       }
@@ -3665,7 +3707,7 @@ object OpenIvmStateSync {
   }
 
   private[rocksdb] def backupFiles(local: File): Seq[File] =
-    listLocalFiles(local)
+    listLocalFiles(local, skipLocalPhases = true)
       .filterNot(file => isTransientRocksDbFile(file.getName))
       .sortBy(_.getAbsolutePath)
 
@@ -3942,6 +3984,7 @@ object OpenIvmStateSync {
     backupPassHookForTesting = null
     stateSyncKeyHookForTesting = null
     stateSyncUriHookForTesting = null
+    beforeRestoreValidationForTesting = null
     beforeLocalFileCopyHookForTesting = null
     beforeCaptureHookForTesting = null
     afterCandidatePublicationHookForTesting = null
@@ -3999,15 +4042,16 @@ object OpenIvmStateSync {
     if (c.startsWith(r + "/")) c.substring(r.length + 1) else child.getName
   }
 
-  private def listLocalFiles(dir: File): Seq[File] = {
-    val out = scala.collection.mutable.ArrayBuffer.empty[File]
+  private def listLocalFiles(dir: File, skipLocalPhases: Boolean = false): Seq[File] = {
+    val phases = new File(dir, RefreshProfileCatalog.LocalPhases)
+    val out    = scala.collection.mutable.ArrayBuffer.empty[File]
     def walk(f: File): Unit =
       if (Files.isSymbolicLink(f.toPath))
         throw new java.io.IOException("openivm state-sync: symbolic state path")
       else if (f.isDirectory) {
         val children = f.listFiles()
         if (children == null) throw new java.io.IOException("openivm state-sync: cannot enumerate state directory")
-        children.foreach(walk)
+        children.foreach(child => if (!skipLocalPhases || child != phases) walk(child))
       } else out += f
     walk(dir)
     out.toSeq

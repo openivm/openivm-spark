@@ -274,6 +274,8 @@ object MvMetadata {
   val DefinitionIdentityKey: String   = "_ivm_definition_identity"
   val TargetDeltaTableIdKey: String   = "_ivm_target_delta_table_id"
   private[common] val InputCatalogKey = "_ivm_delta_input_target_catalog"
+  val CreationCatalogKey: String      = "_ivm_creation_catalog"
+  val CreationNamespaceKey: String    = "_ivm_creation_namespace"
 
   /** Refresh-profile id of the CREATE that published this incarnation of the view. */
   val CreateRefreshIdKey: String = "_ivm_create_refresh_id"
