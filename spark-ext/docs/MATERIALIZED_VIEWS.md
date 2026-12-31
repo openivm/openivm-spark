@@ -2388,8 +2388,16 @@ An identical CDF-mode CREATE can also finish an initial load after a driver dies
 between its Delta commit and catalog publication. Before committing, OpenIVM
 durably records the declaration and execution settings, table identity, source
 cut, transaction identity, planned actions, and preceding commit hashes. A cold
-retry verifies that evidence and keeps the original rows, Delta ID and version,
+retry of a non-reserved or already-certified load verifies that evidence and
+keeps the original rows, Delta ID and version,
 and input frontier; it does not rerun the query to choose another result.
+
+Uncertified reserved skip-listed first loads retain their separate recovery contract: the
+original declaration must prove its reservation intent, generation and complete
+file inventory before rebuilding its own unpublished, unclaimed load. The
+general staged proof does not authorize adopting those rows before certification.
+After certification, adoption also requires the reserved generation's native
+ownership witness; missing or partial final proofs never authorize a rebuild.
 
 For ordinary inputs that were replaced or redefined, the existing stale-load
 rebuild remains available: a separate precommit receipt must prove the same
