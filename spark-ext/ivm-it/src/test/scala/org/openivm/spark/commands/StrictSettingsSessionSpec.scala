@@ -38,14 +38,16 @@ class StrictSettingsSessionSpec extends IvmParitySpecBase("strict-settings-sessi
       message should not include "baseline matches with"
     }
     val ansi = spark.conf.get("spark.sql.ansi.enabled").toBoolean
-    MvCommandHelper.withSessionConf(spark, Map("spark.sql.ansi.enabled" -> (!ansi).toString)) {
-      intercept[WindowPartitionKeys.Unproven](refresh("sss_dim")).getMessage should
-        include("the baseline matches with a different spark.sql.ansi.enabled")
+    MvCommandHelper.withSessionConf(spark, Map(FeatureGate.ProjectionCandidateLimitSparkKey -> "7")) {
+      MvCommandHelper.withSessionConf(spark, Map("spark.sql.ansi.enabled" -> (!ansi).toString)) {
+        intercept[WindowPartitionKeys.Unproven](refresh("sss_dim")).getMessage should
+          include("the baseline matches with a different spark.sql.ansi.enabled")
+      }
+      mvDataVersion("sss_dim") shouldBe start
+      val row = refresh("sss_dim")
+      row.getAs[String]("outcome") shouldBe "incremental_executed"
+      row.getAs[String]("reason") shouldBe "window_partition_keys"
     }
-    mvDataVersion("sss_dim") shouldBe start
-    val row = refresh("sss_dim")
-    row.getAs[String]("outcome") shouldBe "incremental_executed"
-    row.getAs[String]("reason") shouldBe "window_partition_keys"
   }
 
   private val style = "spark.sql.binaryOutputStyle"

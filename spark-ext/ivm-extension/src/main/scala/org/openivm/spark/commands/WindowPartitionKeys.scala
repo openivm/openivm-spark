@@ -113,8 +113,10 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     ignoreStyle <- Seq(false, true)
   } yield SettingsScope(excluded, ignoreStyle)
 
-  private def effectiveInput(spark: SparkSession, ignored: Set[String]): Map[String, String] =
-    SqlSettingsDigestInput.registrations(spark, SqlSettingsDigestInput.effective(spark, ignored)).head
+  private def effectiveInput(spark: SparkSession, ignored: Set[String]): Map[String, String] = {
+    val input = SqlSettingsDigestInput.effective(spark, ignored + FeatureGate.ProjectionCandidateLimitSparkKey)
+    SqlSettingsDigestInput.registrations(spark, input).head
+  }
 
   // Spark reads spark.sql.binaryOutputStyle where it renders bytes as text (casts, pretty
   // strings, CSV/XML generators) or parses text into bytes (CSV/XML readers). Writes store raw

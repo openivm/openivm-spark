@@ -761,8 +761,10 @@ The check is conservative. Apart from placement and catalog options below,
 the incremental digest excludes execution tuning (`spark.sql.adaptive.*`,
 `spark.sql.autoBroadcastJoinThreshold`, `spark.sql.optimizer.runtime*`),
 `spark.sql.shuffle.partitions` and `spark.sql.files.{openCostInBytes,
-maxPartitionBytes,minPartitionNum,maxPartitionNum}`. A refresh-only projection
-limit uses the inherited value. The initial load and repair plans must both
+maxPartitionBytes,minPartitionNum,maxPartitionNum}`. It also omits
+`spark.sql.optimizer.expressionProjectionCandidateLimit`: Spark uses it to
+bound alias candidates for output ordering and partitioning, not to compute
+row values. For query-specific exclusions, the initial load and repair plans must both
 prove a setting irrelevant to omit it. Byte operations that never format
 binary data can ignore `spark.sql.binaryOutputStyle`. Simple columns, literals
 other than timestamps, zone-independent casts and basic aggregates can ignore
