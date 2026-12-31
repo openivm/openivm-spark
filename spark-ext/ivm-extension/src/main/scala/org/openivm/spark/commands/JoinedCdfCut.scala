@@ -26,13 +26,11 @@ private[commands] final class JoinedCdfCut(spark: SparkSession, val snapshots: M
 
   private lazy val scans = sources.values.groupBy(_.dataPath).map { case (path, inputs) =>
     require(inputs.map(s => s.tableId -> s.version).toSet.size == 1, "Conflicting joined CDF source cuts")
-    // This is the exact immutable snapshot that bounded collection. A later head belongs to the next refresh.
-    val source   = inputs.head
-    val snapshot = snapshots(source.name)
-    val leaf     = LogicalRelation(snapshot.deltaLog.createRelation(Nil, Some(snapshot), None, true))
-    val rows     = StreamingDatasetAccess.ofRows(spark, leaf)
-    CdfCreateSnapshots.verifyRead(rows, source.name, path, source.tableId, source.version)
-    path -> (source, leaf)
+    val source = inputs.head
+    val plan   = CdfCreateSnapshots.readSnapshot(spark, source).queryExecution.analyzed
+    val leaves = plan.collect { case r: LogicalRelation => r }
+    require(leaves.size == 1, s"Expected a single Delta scan for '${source.name}'")
+    path -> (source, leaves.head)
   }
 
   def bind(plan: LogicalPlan): LogicalPlan =
