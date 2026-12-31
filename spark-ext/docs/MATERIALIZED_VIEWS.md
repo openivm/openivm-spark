@@ -211,8 +211,7 @@ schema change. A `REFRESH` of such a view never recomputes it: a refresh that
 only a rebuild can complete fails before it writes, with a typed reason, and
 names `REFRESH MATERIALIZED VIEW <name> FULL` when that rebuilds it in place.
 The view recomputes only at these points of its lifecycle: its `CREATE`,
-`REFRESH ... FULL`, a switch of its policy that rebuilds it, a same-SQL
-`CREATE OR REPLACE MATERIALIZED VIEW`, and a
+`REFRESH ... FULL`, a switch of its policy that rebuilds it, and a
 `CREATE MATERIALIZED VIEW IF NOT EXISTS` that restates it with the same text,
 layout, properties and policy. That statement runs the
 `REFRESH ... FULL` once, under the view's locks, when each refresh would refuse
@@ -349,18 +348,17 @@ earlier build wrote differently, such as a DECIMAL `AVG` derived in DOUBLE
 quotients typed differently from Spark (#353), fail that proof. An `AUTO` or
 `INCREMENTAL` view then recomputes, with outcome `full_refresh_executed` and
 reason `cdf_rebaseline`. `INCREMENTAL STRICT` refuses before writing with
-`MATERIALIZED_VIEW_REQUIRES_RECOMPUTE`, and `SET REFRESH POLICY AUTO`,
-`SET REFRESH POLICY FULL` followed by `SET REFRESH POLICY INCREMENTAL STRICT`,
-a same-SQL `CREATE OR REPLACE MATERIALIZED VIEW`, or `DROP` and `CREATE`
-recovers it (#363). A same-SQL `CREATE OR REPLACE` makes the same proof without
-writing and recomputes a view that fails it in place under every policy,
-keeping its Delta table and the views that read it, also in a lakehouse schema.
+`MATERIALIZED_VIEW_REQUIRES_RECOMPUTE`. Use the explicit `REFRESH ... FULL`
+remedy when available, switch to `AUTO` before refreshing, or `DROP` and `CREATE`
+(#363). A same-SQL `CREATE OR REPLACE` follows the current refresh policy:
+under `INCREMENTAL STRICT` it reports the same refusal without applying a
+requested policy change.
 A refresh that already lacks a source's pending change rows recomputes without
 the proof, and a proof that cannot read the recorded versions because `VACUUM`
 removed their files counts as such lost history, `cdf_change_data_unavailable`:
 `AUTO` and `INCREMENTAL` recompute, `INCREMENTAL STRICT` refuses and names
-`REFRESH MATERIALIZED VIEW <name> FULL`, and that statement or a same-SQL
-`CREATE OR REPLACE` recomputes the view in place (#413, #419). A view an
+`REFRESH MATERIALIZED VIEW <name> FULL`, which recomputes the view in place
+(#413, #419). A view an
 earlier build created with
 a DECIMAL `AVG` derived in DOUBLE (#343), a further `AVG` of the same
 argument derived in DOUBLE (#496) or a function of a DECIMAL `AVG`, such as
@@ -377,8 +375,8 @@ partition columns, clustering, `NOT NULL` columns and `CHECK` constraints, so
 dbt's `CREATE IF NOT EXISTS` and `REFRESH` recover it (#451). A switch to or
 from `FULL` keeps that layout too. `INCREMENTAL STRICT` refuses with the same
 error and names `REFRESH MATERIALIZED VIEW <name> FULL`, which rebuilds it in
-place and keeps its policy, as a same-SQL `CREATE OR REPLACE MATERIALIZED VIEW`
-does. A `CREATE MATERIALIZED VIEW IF NOT EXISTS` that restates such an
+place and keeps its policy. A same-SQL `CREATE OR REPLACE MATERIALIZED VIEW`
+reports the same STRICT refusal. A `CREATE MATERIALIZED VIEW IF NOT EXISTS` that restates such an
 `INCREMENTAL STRICT` view runs that refresh once under
 the view's locks, so the run's `REFRESH` is incremental again and the views
 that read it keep refreshing exactly. After a driver stopped such a rebuild
@@ -394,9 +392,8 @@ synchronizes its state asynchronously. Any other recompute
 replays the CREATE projection the view recorded, so rows an earlier build
 derived with other DECIMAL arithmetic at Spark's column types (#353, #375,
 #350, #364, #388, #398, #427) recompute again in each new session until
-`SET REFRESH POLICY FULL` followed by an incremental policy, a same-SQL
-`CREATE OR REPLACE`, or `DROP` and `CREATE` compiles the view with this
-build. A Delta subscription rebuilds such rows under `AUTO` and refuses them
+`SET REFRESH POLICY FULL` followed by an incremental policy, an explicit
+rebuild, or `DROP` and `CREATE` compiles the view with this build. A Delta subscription rebuilds such rows under `AUTO` and refuses them
 otherwise, as rows it cannot prove. After `SET REFRESH POLICY AUTO` and that
 rebuild, `SET REFRESH POLICY` restores its earlier policy (see
 [Policy switches of a subscription](#policy-switches-of-a-subscription)), and
@@ -2230,8 +2227,7 @@ off.
 policy and the views that read it, and the refusal names it. A
 `CREATE IF NOT EXISTS` that restates the view runs it
 once, with reason `cdf_rebaseline` and each source's code below in a
-`cdf_rebaseline` step of its refresh profile. Or recreate
-the view (a `CREATE OR REPLACE` with the same definition rebuilds it), switch it to
+`cdf_rebaseline` step of its refresh profile. Or recreate the view, switch it to
 `REFRESH POLICY INCREMENTAL`, or set
 `spark.openivm.refresh.strictRepair.enabled=true` (session or Spark
 configuration, default `false`) to allow it when the only cause is one of:

@@ -303,7 +303,9 @@ class StrictGroupedCdfSpec extends IvmParitySpecBase("strict-grouped") with CdfM
       metadata(view).lastVersion shouldBe written.lastVersion
 
       val unchanged = metadata(view)
-      sql(s"CREATE OR REPLACE MATERIALIZED VIEW $view $strict AS $body")
+      intercept[WindowPartitionKeys.Unproven] {
+        sql(s"CREATE OR REPLACE MATERIALIZED VIEW $view $strict AS $body")
+      }.getMessage should include("spark.sql.session.timeZone")
       metadata(view) shouldBe unchanged
       state(view) shouldBe before
       sql(s"ALTER MATERIALIZED VIEW $view SET REFRESH POLICY FULL")

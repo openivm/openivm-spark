@@ -12,7 +12,7 @@ import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
   * same-SQL CREATE OR REPLACE kept such views stale, and any other view too, such as a ROW_NUMBER window or a view
   * grouped by a number, which INCREMENTAL STRICT then refused on every refresh. Each view now rebuilds under AUTO from
   * current snapshots, as for lost history, INCREMENTAL STRICT refuses that recompute with cdf_change_data_unavailable
-  * before any write, and a same-SQL CREATE OR REPLACE rebuilds it under either policy, after which it refreshes
+  * before any write, and an explicit FULL rebuilds it under STRICT, after which it refreshes
   * incrementally, also from a new driver.
   */
 abstract class SourceHistoryLossScenarios(slug: String)
@@ -97,7 +97,7 @@ abstract class SourceHistoryLossScenarios(slug: String)
   }
 
   /** INCREMENTAL STRICT refuses the recompute lost history needs before any write and names REFRESH ... FULL, and a
-    * same-SQL CREATE OR REPLACE rebuilds the view too.
+    * same-SQL CREATE OR REPLACE preserves the refusal.
     */
   private def refusesThenRebuilds(view: String, query: String): Unit = {
     val version = backingVersion(view)
@@ -115,7 +115,7 @@ abstract class SourceHistoryLossScenarios(slug: String)
   }
 
   /** The first refresh after the loss: AUTO rebuilds the view from current snapshots, and INCREMENTAL STRICT refuses
-    * until a same-SQL CREATE OR REPLACE rebuilds it.
+    * until an explicit FULL rebuilds it.
     */
   protected def recovers(views: Seq[(String, String, String)]): Unit =
     views.foreach { case (view, query, policy) =>
