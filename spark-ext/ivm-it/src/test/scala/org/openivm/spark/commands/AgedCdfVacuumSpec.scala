@@ -162,7 +162,10 @@ class AgedCdfVacuumSpec extends IvmParitySpecBase("aged-cdf-vacuum") with CdfMod
       } else refresh() shouldBe (if (local) "correctness_repair_executed" -> "delta_input_history_rebuilt"
                           else "full_refresh_executed"             -> "cdf_rebaseline")
       assertMvCorrect(mv, query)
-      progress._3(s"default.$table") shouldBe DeltaTableVersion.latest(spark, table)
+      val latest = DeltaTableVersion.latest(spark, table)
+      if (strict && !local)
+        progress._2.changeWatermarks(s"default.$table") shouldBe org.openivm.spark.common.ChangeWatermark.DeltaVersion(latest)
+      else progress._3(s"default.$table") shouldBe latest
     }
   }
 
