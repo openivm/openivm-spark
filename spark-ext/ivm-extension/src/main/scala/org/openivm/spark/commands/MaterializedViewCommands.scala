@@ -6461,6 +6461,16 @@ case class CreateMaterializedViewCommand(
     val skipCreate =
       !replacingTarget && archived.isEmpty && recovery.isEmpty && sourceRules.values.exists(_.policy.skip) &&
         LakehouseRoots.managedTablesRoot(spark, dataIdent.database).isEmpty
+    if (
+      !replacingTarget && archived.isEmpty && recovery.isEmpty &&
+      !DeltaTable.isDeltaTable(spark, dataLocation) && CreateRecoveryProof.hasAttempt(spark, dataLocation)
+    )
+      throw new org.openivm.spark.common.OpenIvmCreateNotAdoptedException(
+        sqlIdent(name),
+        dataLocation,
+        "proof",
+        s"Missing the committed Delta history for the original CREATE attempt at $dataLocation; keeping its files"
+      )
     // A missing Delta log cannot identify files left at a skipped-input target.
     if (skipCreate) {
       val path = new Path(dataLocation)

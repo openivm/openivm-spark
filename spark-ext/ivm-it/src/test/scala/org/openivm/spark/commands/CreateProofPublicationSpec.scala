@@ -118,8 +118,11 @@ private[commands] object CreateProofPublication {
   }
 
   def source(root: Path): String = s"delta.`${root.resolve("source")}`"
-  def declaration(root: Path): String =
-    s"CREATE MATERIALIZED VIEW IF NOT EXISTS $view REFRESH POLICY INCREMENTAL STRICT AS SELECT v FROM ${source(root)}"
+  def declaration(root: Path, skipping: Boolean = false): String = {
+    val options = if (skipping) " WITH ('changeFeedMode'='log', 'skipChangeCommits'='true')" else ""
+    s"CREATE MATERIALIZED VIEW IF NOT EXISTS $view REFRESH POLICY INCREMENTAL STRICT AS " +
+      s"SELECT v FROM ${source(root)}$options"
+  }
 
   def start(root: Path, epoch: Int): SparkSession = {
     val spark = ColdCreateProof.start(root, epoch)
@@ -129,9 +132,10 @@ private[commands] object CreateProofPublication {
   }
 
   def main(args: Array[String]): Unit = {
-    val root  = Paths.get(args(0))
-    val phase = args(1)
-    val spark = start(root, 0)
+    val root     = Paths.get(args(0))
+    val phase    = args(1)
+    val skipping = args(2).toBoolean
+    val spark    = start(root, 0)
     spark
       .sql(
         s"CREATE TABLE ${source(root)} (v INT) USING DELTA " +
@@ -169,7 +173,7 @@ private[commands] object CreateProofPublication {
         if (path.getName == finalName && ((phase == "before" && !promoted) || (phase == "after" && promoted)))
           halt()
       } {
-        spark.sql(declaration(root)).collect()
+        spark.sql(declaration(root, skipping)).collect()
       }
     }
     throw new IllegalStateException(s"Publication loss point $phase was not reached")
@@ -308,8 +312,8 @@ class CreateProofPublicationSpec extends AnyFunSpec with Matchers {
     }
   }
 
-  private def cold(phase: String)(body: (SparkSession, Path, Seq[String]) => Unit): Unit = {
-    val directory = root(phase)
+  private def cold(phase: String, skipping: Boolean)(body: (SparkSession, Path, Seq[String]) => Unit): Unit = {
+    val directory = root(s"$phase-skipping-$skipping")
     val modules = ManagementFactory.getRuntimeMXBean.getInputArguments.asScala
       .filter(arg => arg.startsWith("--add-opens=") || arg.startsWith("--add-exports="))
     val options = sys.props.toSeq.collect { case (key, value) if key.startsWith("spark.") => s"-D$key=$value" }
@@ -321,7 +325,8 @@ class CreateProofPublicationSpec extends AnyFunSpec with Matchers {
         sys.props("java.class.path"),
         "org.openivm.spark.commands.CreateProofPublication",
         directory.toString,
-        phase
+        phase,
+        skipping.toString
       )): _*
     )
       .redirectErrorStream(true)
@@ -357,9 +362,12 @@ class CreateProofPublicationSpec extends AnyFunSpec with Matchers {
       directory: Path,
       location: String,
       finalPath: HadoopPath,
-      complete: Array[Byte]
+      complete: Array[Byte],
+      skipping: Boolean
   ): Unit = {
-    val original    = DeltaTableVersion.requireSnapshot(spark, location)
+    val original = DeltaTableVersion.requireSnapshot(spark, location)
+    original.metadata.configuration.contains(ReservedCreate.Key) shouldBe skipping
+    val statement   = declaration(directory, skipping)
     val token       = original.metadata.configuration(CreateCommitReceipt.TokenKey)
     val staged      = CreateRecoveryProof.stagedPath(spark, location, token, original.version)
     val stagedBytes = read(spark, staged)
@@ -373,7 +381,7 @@ class CreateProofPublicationSpec extends AnyFunSpec with Matchers {
       sameBag(spark.read.format("delta").load(location).select("v"), expected(spark))
     }
     def refuse(): Unit = {
-      intercept[OpenIvmCreateNotAdoptedException](spark.sql(declaration(directory)).collect())
+      intercept[OpenIvmCreateNotAdoptedException](spark.sql(statement).collect())
       unchanged()
       read(spark, finalPath).toSeq shouldBe partial.toSeq
     }
@@ -390,7 +398,7 @@ class CreateProofPublicationSpec extends AnyFunSpec with Matchers {
     for (invalid <- Seq(complete.updated(0, (complete(0) ^ 1).toByte), complete :+ 0.toByte)) {
       replace(spark, finalPath, invalid)
       try {
-        intercept[OpenIvmCreateNotAdoptedException](spark.sql(declaration(directory)).collect())
+        intercept[OpenIvmCreateNotAdoptedException](spark.sql(statement).collect())
         read(spark, finalPath).toSeq shouldBe invalid.toSeq
         read(spark, staged).toSeq shouldBe stagedBytes.toSeq
         unchanged()
@@ -401,7 +409,7 @@ class CreateProofPublicationSpec extends AnyFunSpec with Matchers {
     val sentinel = new HadoopPath(finalPath, "unrelated-child")
     replace(spark, sentinel, stagedBytes)
     try {
-      intercept[OpenIvmCreateNotAdoptedException](spark.sql(declaration(directory)).collect())
+      intercept[OpenIvmCreateNotAdoptedException](spark.sql(statement).collect())
       fs.getFileStatus(finalPath).isDirectory shouldBe true
       read(spark, sentinel).toSeq shouldBe stagedBytes.toSeq
       read(spark, staged).toSeq shouldBe stagedBytes.toSeq
@@ -432,7 +440,6 @@ class CreateProofPublicationSpec extends AnyFunSpec with Matchers {
       replace(spark, logFile, commit)
       DeltaLog.invalidateCache(spark, new HadoopPath(location))
     }
-    original.metadata.configuration.contains(ReservedCreate.Key) shouldBe true
     val unmarked = new String(commit, UTF_8).linesIterator
       .map { line =>
         val action        = json.readTree(line)
@@ -452,7 +459,7 @@ class CreateProofPublicationSpec extends AnyFunSpec with Matchers {
       try {
         val legacy = DeltaTableVersion.requireSnapshot(spark, location)
         legacy.metadata.configuration.contains(CreateRecoveryProof.PrecommitProperty) shouldBe false
-        val error = intercept[OpenIvmCreateNotAdoptedException](spark.sql(declaration(directory)).collect())
+        val error = intercept[OpenIvmCreateNotAdoptedException](spark.sql(statement).collect())
         error.getMessage should include("Missing a complete original CREATE proof")
         val after = DeltaTableVersion.requireSnapshot(spark, location)
         (after.metadata.id, after.version, after.metadata.configuration) shouldBe
@@ -471,7 +478,7 @@ class CreateProofPublicationSpec extends AnyFunSpec with Matchers {
     fs.rename(logFile, hiddenCommit) shouldBe true
     try {
       intercept[CreateCommitReceipt.Unverified](CreateCommitReceipt.read(spark, location, token))
-      intercept[Exception](spark.sql(declaration(directory)).collect())
+      intercept[Exception](spark.sql(statement).collect())
       MvCatalog.lookup(spark, name) shouldBe None
       read(spark, finalPath).toSeq shouldBe partial.toSeq
       fs.exists(logFile) shouldBe false
@@ -483,9 +490,17 @@ class CreateProofPublicationSpec extends AnyFunSpec with Matchers {
     read(spark, staged).toSeq shouldBe stagedBytes.toSeq
   }
 
-  for ((phase, partialLength) <- Seq("open" -> None, "write" -> Some(0), "before" -> Some(31), "after" -> None)) {
-    it(s"cold-adopts only the original duplicate bag and cut after $phase loss (old final prefix=$partialLength)") {
-      cold(phase) { (spark, directory, barrier) =>
+  for (
+    (phase, partialLength, skipping) <- Seq(
+      ("open", None, false),
+      ("write", Some(0), false),
+      ("before", Some(31), false),
+      ("before", Some(31), true),
+      ("after", None, false)
+    )
+  ) {
+    it(s"cold-adopts the original bag and cut after $phase loss (final prefix=$partialLength, skipping=$skipping)") {
+      cold(phase, skipping) { (spark, directory, barrier) =>
         val location  = barrier(0)
         val tableId   = barrier(1)
         val version   = barrier(2).toLong
@@ -512,8 +527,8 @@ class CreateProofPublicationSpec extends AnyFunSpec with Matchers {
         spark.sql(s"INSERT INTO ${source(directory)} VALUES (9)").collect()
         DeltaTableVersion.requireSnapshot(spark, directory.resolve("source").toString).version should be > cut
         withoutSourceFiles(spark, directory) {
-          if (phase == "before") invalidEvidence(spark, directory, location, finalPath, complete)
-          spark.sql(declaration(directory)).collect()
+          if (phase == "before") invalidEvidence(spark, directory, location, finalPath, complete, skipping)
+          spark.sql(declaration(directory, skipping)).collect()
           val after = DeltaTableVersion.requireSnapshot(spark, location)
           (after.metadata.id, after.version, after.metadata.configuration) shouldBe
             ((tableId, version, before.metadata.configuration))
