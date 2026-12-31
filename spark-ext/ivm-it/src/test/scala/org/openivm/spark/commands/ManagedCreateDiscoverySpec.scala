@@ -12,7 +12,6 @@ import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 object ManagedCreateDiscoveryDisk {
   @volatile var opaqueStore             = false
   @volatile var onMkdir: Path => Unit   = (_: Path) => ()
-  @volatile var onRename: Path => Unit  = (_: Path) => ()
   @volatile var onMissing: Path => Unit = (_: Path) => ()
   @volatile var onLog: Path => Unit     = (_: Path) => ()
 }
@@ -28,11 +27,6 @@ class ManagedCreateDiscoveryDisk extends LocalFileSystem {
     val result = super.mkdirs(path)
     ManagedCreateDiscoveryDisk.onMkdir(path)
     result
-  }
-  override def rename(src: Path, dst: Path): Boolean = {
-    val renamed = super.rename(src, dst)
-    if (renamed) ManagedCreateDiscoveryDisk.onRename(dst)
-    renamed
   }
   override def listStatus(path: Path): Array[FileStatus] = {
     if (path.getName == "_delta_log") ManagedCreateDiscoveryDisk.onLog(path)

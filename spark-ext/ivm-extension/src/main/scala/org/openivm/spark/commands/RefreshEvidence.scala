@@ -528,26 +528,6 @@ object RefreshEvidence extends Logging {
     node.put("mv_path", meta.location)
     identity(spark, meta.location)._2.fold(node.putNull("mv_table_id"))(node.put("mv_table_id", _))
     node.put("mv_version", meta.lastVersion)
-    if (meta.properties.contains(HiddenMvParent.PairKey)) {
-      val target = HiddenMvRetirement.target(spark, meta)
-      val core = MvCatalog.lookupStored(spark, target.name).getOrElse {
-        throw new IllegalStateException(
-          s"Missing hidden core ${target.name.unquotedString} while recording refresh evidence"
-        )
-      }
-      val pair = node.putObject("hidden_pair")
-      pair.put("parent_name", meta.name.unquotedString)
-      pair.put("parent_path", meta.location)
-      pair.put("parent_table_id", meta.properties(MvMetadata.TargetDeltaTableIdKey))
-      pair.put("parent_version", meta.lastVersion)
-      pair.put("core_name", target.name.unquotedString)
-      pair.put("core_path", core.location)
-      pair.put("core_table_id", core.properties(MvMetadata.TargetDeltaTableIdKey))
-      pair.put("core_version", core.lastVersion)
-      meta.properties.get(ReservedCreate.ConsumedKey).foreach { token =>
-        pair.put("consumed_core_version", ReservedCreate.recoverConsumption(spark, target.pair, token).childVersion)
-      }
-    }
     val (filter, suffix) = RefreshPolicyTransition.wrapper(meta)
     filter.fold(node.putNull("public_filter"))(node.put("public_filter", _))
     suffix.fold(node.putNull("public_suffix"))(node.put("public_suffix", _))

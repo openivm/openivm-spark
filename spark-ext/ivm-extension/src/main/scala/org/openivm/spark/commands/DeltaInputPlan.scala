@@ -148,12 +148,6 @@ object DeltaInputPlan {
     if (spark.sessionState.conf.caseSensitiveAnalysis) key else key.toLowerCase(Locale.ROOT)
   }
 
-  private def registration(spark: SparkSession, name: TableIdentifier): Option[MvMetadata] =
-    if (HiddenMvTarget.active(name).nonEmpty || HiddenMvTarget.owner(name).nonEmpty) {
-      HiddenMvTarget.requireAccess(spark, name)
-      MvCatalog.lookupForRelation(spark, name)
-    } else MvCatalog.lookupReadOnly(spark, name)
-
   // A view's scope, and a streaming table's read scope, hash only the input columns they read, without comments; a view
   // scope recorded before that, and a streaming table's admission scope, hash the whole schemas (`whole`). An input in
   // `identities` keeps the physical identity recorded there. A scope hashes where the driver keeps its local state only
@@ -354,7 +348,8 @@ object DeltaInputPlan {
     val clockPlan = if (registered.isEmpty) query else DeltaInputs.expanded(query)
     val settings  = ClockedCdf.settings(spark, sql, clockPlan, query, registered)
     registered.foreach(settings.previous)
-    val targetId = registration(spark, name)
+    val targetId = MvCatalog
+      .lookupReadOnly(spark, name)
       .flatMap(_.properties.get(MvMetadata.TargetDeltaTableIdKey))
       .orElse(registered.flatMap(_.get(MvMetadata.TargetDeltaTableIdKey)))
     val kept     = registered.flatMap(_.get(ReplacedProperty)).fold(Map.empty[String, Identity])(Identity.decode)
@@ -475,7 +470,7 @@ object DeltaInputPlan {
             c.originalQueryText,
             spark.sql(c.originalQueryText).queryExecution.analyzed,
             c.refreshPolicy,
-            registration(spark, c.name).map(_.properties)
+            MvCatalog.lookupReadOnly(spark, c.name).map(_.properties)
           )
       } else {
         val declared = options
@@ -663,80 +658,6 @@ object DeltaInputPlan {
     override def initialValue(): Option[String] = None
   }
 
-  private[commands] def withHiddenCore[A](
-      spark: SparkSession,
-      expectedParent: Option[String],
-      parent: Scope,
-      child: Scope,
-      name: TableIdentifier
-  )(body: String => A): A = {
-    val target = HiddenMvTarget.active(name).getOrElse {
-      throw new IllegalStateException("Hidden core approval requires its reserved target")
-    }
-    require(
-      parent.report.get("kind").asText() == "mv" && child.report.get("kind").asText() == "mv" &&
-        parent.report.get("target").asText() == mvKey(spark, target.owner) &&
-        child.report.get("target").asText() == mvKey(spark, target.name) &&
-        parent.targetId.forall(_ == target.pair.parent.tableId) &&
-        child.targetId.forall(_ == target.pair.child.tableId),
-      "Hidden core approval changed the reserved pair"
-    )
-    verifyHiddenCoreInputs(spark, expectedParent, parent, child)
-    val id   = UUID.randomUUID().toString
-    val hash = sha256Utf8(s"hidden-core:${target.pair.token}:${child.digest}:$id")
-    sessions.synchronized {
-      val state = session(spark)
-      require(
-        !state.tickets.valuesIterator.exists(_.permit.target == child.report.get("target").asText()),
-        "Hidden core target already has a reserved dispatch"
-      )
-      state.tickets.update(
-        id,
-        new Ticket(
-          id,
-          Permit(
-            child.report.get("target").asText(),
-            child.targetId,
-            hash,
-            child.digest,
-            child.pins,
-            child.reads,
-            System.nanoTime()
-          )
-        )
-      )
-    }
-    try body(hash)
-    finally release(spark, id)
-  }
-
-  private[commands] def verifyHiddenCoreInputs(
-      spark: SparkSession,
-      expectedParent: Option[String],
-      parent: Scope,
-      child: Scope
-  ): Unit = {
-    validateScope(spark, expectedParent, Some(parent))
-    parent.verifyRoots(spark)
-    child.verifyRoots(spark)
-    require(
-      parent.pins == child.pins && parent.reads == child.reads,
-      "Hidden core input cut or file-read settings changed"
-    )
-    def sources(plan: Scope): Vector[ObjectNode] =
-      plan.report
-        .get("sources")
-        .elements()
-        .asScala
-        .map { source =>
-          val node = source.deepCopy[ObjectNode]()
-          node.remove("state_path")
-          node
-        }
-        .toVector
-    require(sources(parent) == sources(child), "Hidden core input policies or retained reads changed")
-  }
-
   /** Runs `body`, statements an approved statement runs on its own `target`, under the approval that statement
     * validated: an unchanged CREATE OR REPLACE switches the view's policy and may recover its refresh, and an IF NOT
     * EXISTS that declares a unique key may recover it.
@@ -839,7 +760,8 @@ object DeltaInputPlan {
       )
     }
     val settings = ClockedCdf.settings(spark, sql, query, query, None)
-    val targetId = registration(spark, name)
+    val targetId = MvCatalog
+      .lookupReadOnly(spark, name)
       .flatMap(_.properties.get(MvMetadata.TargetDeltaTableIdKey))
       .orElse(registered.flatMap(_.get(MvMetadata.TargetDeltaTableIdKey)))
     Some(
@@ -909,10 +831,6 @@ object DeltaInputPlan {
 
   private[spark] def validate(spark: SparkSession, expected: Option[String], actual: Option[Scope]): Unit = {
     if (actual.exists(scope => validated.get.contains(scope.report.get("target").asText()))) return
-    validateScope(spark, expected, actual)
-  }
-
-  private def validateScope(spark: SparkSession, expected: Option[String], actual: Option[Scope]): Unit = {
     if (actual.nonEmpty) requireApproval(spark, expected)
     expected.foreach { handle =>
       val ticket = sessions

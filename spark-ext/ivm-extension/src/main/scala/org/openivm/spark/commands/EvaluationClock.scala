@@ -39,26 +39,12 @@ private[spark] object EvaluationClock {
   val MaxAgeKey                                     = "spark.openivm.evaluationClock.maxAgeSeconds"
   val LastBound                                     = "_ivm_last_bound_clock_micros"
   private val statementPin                          = new ThreadLocal[Instant]
-  private val replayPin                             = new ThreadLocal[Instant]
 
   def pinned: Option[Instant] = Option(statementPin.get())
 
-  private[commands] def replaying[A](micros: Long)(body: => A): A = {
-    val previous       = pinned
-    val previousReplay = Option(replayPin.get())
-    val at             = DateTimeUtils.microsToInstant(micros)
-    replayPin.set(at)
-    statementPin.set(at)
-    try body
-    finally {
-      previous.fold(statementPin.remove())(statementPin.set)
-      previousReplay.fold(replayPin.remove())(replayPin.set)
-    }
-  }
-
   def scoped[A](spark: SparkSession)(body: => A): A = {
     val previous = pinned
-    val pin = Option(replayPin.get()).orElse(spark.conf.getOption(InstantKey).map { value =>
+    val pin = spark.conf.getOption(InstantKey).map { value =>
       val at = Try(Instant.parse(value))
         .getOrElse(
           throw new IllegalArgumentException(s"$InstantKey requires an ISO-8601 instant, got '$value'")
@@ -80,7 +66,7 @@ private[spark] object EvaluationClock {
         .getOrElse(
           throw new IllegalArgumentException(s"$InstantKey=$at is outside the supported timestamp range")
         )
-    })
+    }
     pin.fold(statementPin.remove())(statementPin.set)
     try body
     finally previous.fold(statementPin.remove())(statementPin.set)

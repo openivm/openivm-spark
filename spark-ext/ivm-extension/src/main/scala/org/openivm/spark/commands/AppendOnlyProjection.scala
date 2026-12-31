@@ -36,7 +36,6 @@ import org.apache.spark.sql.openivm.StreamingDatasetAccess
 import org.openivm.spark.common.{
   ChangeBatch,
   MvProjectionSource,
-  SessionCatalogLookup,
   StagingChangeBatch,
   StagingDelta,
   StagingDeltaView,
@@ -518,8 +517,7 @@ private[commands] object AppendOnlyProjection {
       spark: SparkSession,
       sql: String,
       sources: Map[String, DataFrame],
-      snapshotAliases: Map[String, String] = Map.empty,
-      exact: Boolean = false
+      snapshotAliases: Map[String, String] = Map.empty
   ): Option[LogicalPlan] = try {
     val parser    = spark.sessionState.sqlParser
     val collected = snapshotAliases.nonEmpty
@@ -529,14 +527,7 @@ private[commands] object AppendOnlyProjection {
     val plans = inputs.map { case (name, relation) =>
       parser.parseMultipartIdentifier(name) -> relation.queryExecution.analyzed
     }.toMap
-    def sessionKey(parts: Seq[String]): Option[(String, String)] =
-      SessionCatalogLookup.sessionIdentifier(spark, parts).flatMap { id =>
-        SessionCatalogLookup
-          .databaseName(spark, id.database.getOrElse(spark.catalog.currentDatabase))
-          .map(_ -> id.table)
-      }
-    lazy val sessionPlans = plans.toSeq.flatMap { case (parts, plan) => sessionKey(parts).map(_ -> plan) }
-    val rebound           = scala.collection.mutable.Set.empty[Seq[String]]
+    val rebound = scala.collection.mutable.Set.empty[Seq[String]]
     def bind(plan: LogicalPlan, scope: Set[String]): LogicalPlan = plan match {
       case withCtes: UnresolvedWith =>
         var ctes = scope
@@ -553,45 +544,19 @@ private[commands] object AppendOnlyProjection {
         definitions.copy(child = bind(withCtes.child, ctes))
       case relation: UnresolvedRelation if relation.options.isEmpty && !relation.isStreaming =>
         val name = relation.multipartIdentifier
-        if (name.size == 1 && ((!collected && !exact) || scope.exists(spark.sessionState.conf.resolver(_, name.head))))
-          relation
+        if (name.size == 1 && (!collected || scope.exists(spark.sessionState.conf.resolver(_, name.head)))) relation
         else
-          plans.get(name).orElse {
-            if (!exact) None
-            else {
-              val resolver = spark.sessionState.conf.resolver
-              val matching = plans.iterator.collect {
-                case (parts, source)
-                    if parts.size >= name.size &&
-                      parts.takeRight(name.size).zip(name).forall { case (a, b) => resolver(a, b) } =>
-                  source
-              }.toSeq
-              val candidates =
-                if (matching.nonEmpty) matching
-                else {
-                  // Fabric journals internal database names while SQL spells schema aliases. Resolve names only;
-                  // execution still reads the supplied snapshots, never a replacement live catalog relation.
-                  sessionKey(name).toSeq.flatMap { case (database, table) =>
-                    sessionPlans.collect {
-                      case ((knownDatabase, knownTable), source)
-                          if resolver(database, knownDatabase) && resolver(table, knownTable) =>
-                        source
-                    }
-                  }
-                }
-              if (candidates.size == 1) candidates.headOption else None
-            }
-          } match {
+          plans.get(name) match {
             case Some(source) =>
               rebound += name
               SubqueryAlias(AliasIdentifier(name.last, name.dropRight(1)), source)
             case None =>
-              require(!collected && !exact, "Uncollected window input")
+              require(!collected, "Uncollected window input")
               relation
           }
       case other =>
         require(
-          (!collected && !exact) || (!other.isInstanceOf[UnresolvedRelation] &&
+          !collected || (!other.isInstanceOf[UnresolvedRelation] &&
             !other.expressions.exists(SubqueryExpression.hasSubquery)),
           "Unsupported collected window input"
         )
