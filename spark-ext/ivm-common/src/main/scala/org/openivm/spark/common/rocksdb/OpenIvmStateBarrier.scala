@@ -1032,12 +1032,19 @@ private[openivm] object OpenIvmStateBarrier {
     forRoot(path.toFile.getCanonicalFile.toPath).lock.hasQueuedThreads ||
       forRoot(path.toFile.getCanonicalFile.toPath).waitingCuts.get() > 0
 
+  private[rocksdb] def exclusionDecision(
+      spark: SparkSession,
+      since: Long,
+      metadata: Map[String, Option[MvMetadata]]
+  ): Either[String, Set[String]] =
+    forRoot(root(spark)).exclusionDecision(since, metadata)
+
   private[rocksdb] def excludedStores(
       spark: SparkSession,
       since: Long,
       metadata: Map[String, Option[MvMetadata]]
   ): Option[Set[String]] =
-    forRoot(root(spark)).excludedStores(since, metadata)
+    exclusionDecision(spark, since, metadata).toOption
 
   private[rocksdb] def committedCut(spark: SparkSession, generation: Long): Unit =
     forRoot(root(spark)).committedCut(generation)
