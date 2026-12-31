@@ -838,7 +838,8 @@ object DeltaSourceChanges {
     "domainMetadata",
     "timestampNtz",
     "typeWidening",
-    "variantType"
+    "variantType",
+    "collations"
   )
 
   private def readNeutral(key: String): Boolean = {
@@ -926,8 +927,8 @@ object DeltaSourceChanges {
   private def protocolChanges(before: Protocol, after: Protocol): Vector[String] = {
     def show(p: Protocol) =
       (Seq(p.minReaderVersion.toString, p.minWriterVersion.toString) ++
-        p.readerFeatures.toSeq.map(_.toVector.map(_.name).sorted.mkString("reader=[", ",", "]")) ++
-        p.writerFeatures.toSeq.map(_.toVector.map(_.name).sorted.mkString("writer=[", ",", "]")))
+        p.readerFeatures.toSeq.map(_.toVector.sorted.mkString("reader=[", ",", "]")) ++
+        p.writerFeatures.toSeq.map(_.toVector.sorted.mkString("writer=[", ",", "]")))
         .mkString("(", ",", ")")
     if (before == after || readNeutralUpgrade(before, after)) Vector.empty
     else Vector(s"protocol: ${show(before)} -> ${show(after)}")

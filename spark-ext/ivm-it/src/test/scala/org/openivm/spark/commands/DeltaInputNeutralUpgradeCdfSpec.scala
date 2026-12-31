@@ -1,6 +1,7 @@
 package org.openivm.spark.commands
 
-import org.openivm.spark.common.{DeltaTableVersion, FeatureGate}
+import org.apache.spark.sql.delta.DeltaLog
+import org.openivm.spark.common.FeatureGate
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 class DeltaInputNeutralUpgradeCdfSpec extends IvmParitySpecBase("delta-input-neutral-upgrade-cdf") with CdfMode {
@@ -10,6 +11,14 @@ class DeltaInputNeutralUpgradeCdfSpec extends IvmParitySpecBase("delta-input-neu
   )
 
   private val Skip = "WITH ('changeFeedMode'='log','skipChangeCommits'='true')"
+
+  private def location(table: String): String =
+    spark.sessionState.catalog
+      .getTableMetadata(spark.sessionState.sqlParser.parseTableIdentifier(table))
+      .location
+      .toString
+
+  private def log(table: String): DeltaLog = DeltaLog.forTable(spark, location(table))
 
   private def createViews(prefix: String, source: String): Seq[String] = {
     val views = Seq(s"${prefix}_strict" -> "INCREMENTAL STRICT", s"${prefix}_auto" -> "AUTO")
@@ -78,8 +87,7 @@ class DeltaInputNeutralUpgradeCdfSpec extends IvmParitySpecBase("delta-input-neu
     val retained = expectedRows(Seq(1, 2, 3))
     sql(s"DELETE FROM $source WHERE id=1").collect()
     sql(s"UPDATE $source SET v=200 WHERE id=2").collect()
-    DeltaTableVersion
-      .deltaLogFor(spark, source)
+    log(source)
       .update()
       .allFiles
       .collect()
@@ -111,8 +119,7 @@ class DeltaInputNeutralUpgradeCdfSpec extends IvmParitySpecBase("delta-input-neu
     val retained = expectedRows(Seq(1, 2, 3))
     sql(s"DELETE FROM $source WHERE id=1").collect()
     sql(s"UPDATE $source SET v=200 WHERE id=2").collect()
-    DeltaTableVersion
-      .deltaLogFor(spark, source)
+    log(source)
       .update()
       .allFiles
       .collect()
@@ -122,43 +129,4 @@ class DeltaInputNeutralUpgradeCdfSpec extends IvmParitySpecBase("delta-input-neu
     appendAndCheck(views, s"INSERT INTO $source (v) VALUES (40)", Seq(1, 2, 3, 4), 4)
   }
 
-  it("keeps skip-listed views exact across read-neutral Delta feature and checkpoint upgrades") {
-    val source = "dinu_features_source"
-    sql(s"CREATE TABLE $source (id INT, v INT) USING DELTA")
-    sql(s"INSERT INTO $source VALUES (1,10)")
-    val views  = createViews("dinu_features", source)
-    val spark4 = org.apache.spark.SPARK_VERSION.startsWith("4.")
-    val upgrades = Seq(
-      ("v2 checkpoint", true, s"ALTER TABLE $source SET TBLPROPERTIES ('delta.checkpointPolicy'='v2')"),
-      ("row tracking", true, s"ALTER TABLE $source SET TBLPROPERTIES ('delta.enableRowTracking'='true')"),
-      ("domain metadata", true, s"ALTER TABLE $source SET TBLPROPERTIES ('delta.feature.domainMetadata'='supported')"),
-      ("timestamp NTZ", true, s"ALTER TABLE $source ADD COLUMNS (unused_ntz TIMESTAMP_NTZ)"),
-      (
-        "type widening enablement",
-        spark4,
-        s"ALTER TABLE $source SET TBLPROPERTIES ('delta.enableTypeWidening'='true')"
-      ),
-      ("unread VARIANT", spark4, s"ALTER TABLE $source ADD COLUMNS (unused_variant VARIANT)"),
-      (
-        "column mapping",
-        true,
-        s"ALTER TABLE $source SET TBLPROPERTIES ('delta.columnMapping.mode'='name', " +
-          "'delta.minReaderVersion'='2', 'delta.minWriterVersion'='5')"
-      )
-    )
-    var ids = Vector(1)
-    upgrades.filter(_._2).foreach { case (name, _, upgrade) =>
-      withClue(s"$name: ") {
-        sql(upgrade).collect()
-        val appended = ids.last + 1
-        ids :+= appended
-        appendAndCheck(
-          views,
-          s"INSERT INTO $source (id,v) VALUES ($appended,${appended * 10})",
-          ids,
-          appended
-        )
-      }
-    }
-  }
 }

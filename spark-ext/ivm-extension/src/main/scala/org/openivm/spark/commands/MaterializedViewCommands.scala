@@ -9926,8 +9926,9 @@ case class RefreshMaterializedViewCommand(
             "colName"     -> column,
             "expectedNum" -> expected,
             "actualCols"  -> actual,
-            "suggestion"  -> s"ALTER MATERIALIZED VIEW ${sqlIdent(name)} RESUME INPUTS FROM CURRENT SNAPSHOT, " +
-              "if its stored query still analyzes"
+            "suggestion" ->
+              (s"ALTER MATERIALIZED VIEW ${sqlIdent(name)} RESUME INPUTS FROM CURRENT SNAPSHOT, " +
+                "if its stored query still analyzes")
           )
         )
       }

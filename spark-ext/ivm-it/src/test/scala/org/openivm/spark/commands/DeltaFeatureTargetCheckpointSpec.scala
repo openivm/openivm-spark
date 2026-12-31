@@ -1,0 +1,99 @@
+package org.openivm.spark.commands
+
+import java.io.File
+
+import org.apache.spark.sql.DataFrame
+import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
+
+import scala.util.Try
+
+class DeltaFeatureTargetCheckpointSpec extends IvmParitySpecBase("delta-feature-target-checkpoint") with CdfMode {
+  override protected def extraSparkConf: Map[String, String] = Map(
+    "spark.openivm.deltaInputs.skipChangeCommits.databases" -> "dft_raw",
+    "spark.openivm.stateSync.uri"                           -> new File(warehouseDir, "state-sync").toURI.toString,
+    "spark.openivm.stateSync.async.enabled"                 -> "false",
+    "spark.databricks.delta.stats.collect"                  -> "true",
+    "spark.sql.catalogImplementation"                       -> "hive",
+    "spark.hadoop.javax.jdo.option.ConnectionURL" -> s"jdbc:derby:;databaseName=$warehouseDir/metastore;create=true"
+  )
+
+  private def compare(actual: DataFrame, expected: DataFrame): String = {
+    val extra   = actual.exceptAll(expected).collect().toSeq
+    val missing = expected.exceptAll(actual).collect().toSeq
+    if (extra.isEmpty && missing.isEmpty) "exact" else s"extra=$extra missing=$missing"
+  }
+
+  private def verify(view: String, create: String, expectedSql: String, restart: Boolean): Unit = {
+    val path  = mvDataLocation(view)
+    val start = mvDataVersion(view)
+    if (restart) restartSpark(extraSparkConf)
+    val restate  = Try(sql(create).collect().toSeq)
+    val refresh  = restate.flatMap(_ => Try(sql(s"REFRESH MATERIALIZED VIEW $view").collect().toSeq))
+    val end      = mvDataVersion(view)
+    val expected = sql(expectedSql)
+    val cols     = expected.columns.toSeq
+    val before   = spark.read.format("delta").option("versionAsOf", start).load(path).selectExpr(cols: _*)
+    val bag      = compare(spark.table(view).selectExpr(cols: _*), expected)
+    val signed =
+      if (end == start) compare(before, expected)
+      else {
+        val feed = spark.read
+          .format("delta")
+          .option("readChangeFeed", "true")
+          .option("startingVersion", start + 1)
+          .option("endingVersion", end)
+          .load(path)
+        def image(kinds: String): DataFrame = feed.where(s"_change_type IN ($kinds)").selectExpr(cols: _*)
+        compare(before.union(image("'insert','update_postimage'")), expected.union(image("'delete','update_preimage'")))
+      }
+    withClue(s"$view restated=${restate.isSuccess} refresh=$refresh target=$start->$end bag=$bag signed-CDF=$signed") {
+      refresh.isSuccess shouldBe true
+      end shouldBe start
+      bag shouldBe "exact"
+      signed shouldBe "exact"
+    }
+  }
+
+  it("keeps target checkpoint-policy changes maintenance-only on strict and auto views") {
+    sql("CREATE DATABASE IF NOT EXISTS dft_raw").collect()
+    val source = "dft_raw.checkpoint"
+    sql(s"CREATE TABLE $source (id BIGINT, v INT) USING DELTA").collect()
+    sql(s"INSERT INTO $source VALUES (1,10),(2,20)").collect()
+    val body = s"SELECT id, v FROM $source WITH ('changeFeedMode'='log','skipChangeCommits'='true')"
+    val views = Seq("strict" -> " REFRESH POLICY INCREMENTAL STRICT", "auto" -> "").map { case (name, policy) =>
+      val view   = s"dft_checkpoint_$name"
+      val create = s"CREATE MATERIALIZED VIEW IF NOT EXISTS $view$policy AS $body"
+      sql(create).collect()
+      assertMvCorrect(view, body)
+      view -> create
+    }
+
+    views.foreach { case (view, _) =>
+      sql(s"ALTER TABLE $view SET TBLPROPERTIES ('delta.checkpointPolicy'='v2')").collect()
+    }
+    views.zipWithIndex.foreach { case ((view, create), i) =>
+      verify(view, create, body, restart = i == 0)
+    }
+
+    val before = views.map { case (view, _) => view -> mvDataVersion(view) }.toMap
+    sql(s"INSERT INTO $source VALUES (3,30)").collect()
+    views.foreach { case (view, _) =>
+      refreshMv(view)
+      assertMvCorrect(view, s"$body UNION ALL SELECT 3 AS id, 30 AS v")
+      val feed = spark.read
+        .format("delta")
+        .option("readChangeFeed", "true")
+        .option("startingVersion", before(view) + 1)
+        .option("endingVersion", mvDataVersion(view))
+        .load(mvDataLocation(view))
+      val actual = feed.selectExpr(
+        "id",
+        "v",
+        "CASE WHEN _change_type IN ('delete','update_preimage') THEN -1 ELSE 1 END AS sign"
+      )
+      val expected = sql("SELECT 3L AS id, 30 AS v, 1 AS sign")
+      actual.exceptAll(expected).count() shouldBe 0L
+      expected.exceptAll(actual).count() shouldBe 0L
+    }
+  }
+}
