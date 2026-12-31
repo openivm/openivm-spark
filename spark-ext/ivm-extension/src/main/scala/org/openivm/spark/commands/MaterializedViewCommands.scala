@@ -7895,7 +7895,10 @@ case class CreateMaterializedViewCommand(
             !publicationCommitted && MvCatalog.lookupStored(spark, name).isEmpty &&
             writtenDataTableId.exists(id => deltaIdentityAt(spark, dataLocation).flatMap(_._1).contains(id))
           ) {
-            deletePath(spark, dataLocation)
+            val stage = new Path(dataLocation)
+            val fs = stage.getFileSystem(spark.sessionState.newHadoopConf())
+            if (!fs.delete(stage, true) && fs.exists(stage))
+              t.addSuppressed(new java.io.IOException(s"Could not remove private replacement stage $stage"))
             discardIfRolledBack()
           }
         } else if (replaced.isDefined) {

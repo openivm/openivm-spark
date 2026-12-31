@@ -101,6 +101,28 @@ class ManagedWrapperRedefinitionSpec extends SourceHistoryLossScenarios("managed
     }
   }
 
+  it("fails an already planned managed table read as a whole when a kind swap detaches its files") {
+    val db = "mwr_preplanned"
+    FabricLakehouseCatalog.schema(spark, db, Some(s"$warehouseDir/mwr_preplanned_house/Tables"))
+    for (skip <- Seq(false, true)) {
+      val table = s"$db.source_$skip"
+      sql(s"CREATE TABLE $table (id INT) USING DELTA")
+      sql(s"INSERT INTO $table VALUES (11),(11),(17)")
+      org.apache.spark.sql.openivm.SparkSessionAccess.withIsolatedSession(spark) { reader =>
+        reader.conf.set("spark.sql.files.ignoreMissingFiles", skip)
+        val plan = reader.sql(s"SELECT id FROM $table").queryExecution.executedPlan.execute()
+        require(plan.getNumPartitions > 0)
+        sql(s"DROP TABLE $table")
+        val failure = intercept[Exception](plan.collect())
+        val causes = Iterator.iterate[Throwable](failure)(_.getCause).takeWhile(_ != null).toVector
+        withClue(causes.map(_.toString)) {
+          causes.exists(e => e.isInstanceOf[java.io.FileNotFoundException] ||
+            Option(e.getMessage).exists(_.contains("FILE_NOT_EXIST"))) shouldBe true
+        }
+      }
+    }
+  }
+
   it("publishes a new wrapper schema without exposing an incompatible backing generation at any recovery step") {
     val db = "mwr_redefinition"
     FabricLakehouseCatalog.schema(spark, db, Some(s"$warehouseDir/mwr_house/Tables"))
