@@ -576,7 +576,9 @@ private[commands] object AppendState extends Logging {
 
   /** Replace only touched rows of an unpartitioned target whose complete key index is valid at its current version. */
   private def tryIndexedMerge(input: Inputs, shape: Kept, rows: DataFrame): Boolean = {
-    val spark  = input.spark
+    val spark = input.spark
+    val view  = MvCommandHelper.metaName(input.meta.name)
+    if (AppendStateTargetIndexStore.manifest(spark, view).isEmpty) return false
     val log    = DeltaLog.forTable(spark, new Path(input.meta.location))
     val head   = log.update()
     val schema = rows.schema
@@ -586,9 +588,8 @@ private[commands] object AppendState extends Logging {
       return false
     if (!IndexedLocatedReplace.canLocate(spark, head, 0L, allowDistributed = true, schema.fieldNames.toSeq))
       return false
-    val view       = MvCommandHelper.metaName(input.meta.name)
-    val targetRows = AppendStateTargetIndex.targetLogicalRows(head).getOrElse(return false)
     if (!AppendStateTargetIndex.isReadyAt(spark, view, head, schema, shape.keys)) return false
+    val targetRows = AppendStateTargetIndex.targetLogicalRows(head).getOrElse(return false)
     val touched = AppendStateTargetIndex.changedKeys(rows, shape.keys).getOrElse(return false)
     if (touched.isEmpty) return true
     if (!AppendStateTargetIndex.belowTouchLimit(targetRows, touched.size.toLong)) return false
