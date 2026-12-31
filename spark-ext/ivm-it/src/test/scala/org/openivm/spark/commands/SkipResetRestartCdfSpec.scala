@@ -24,8 +24,8 @@ private[commands] object SkipResetRestart {
       .getOrElse(throw error)
 
   def main(args: Array[String]): Unit = {
-    val root  = Paths.get(args(0))
-    val spark = RetypeStopRestart.start(root, 0)
+    val root      = Paths.get(args(0))
+    val spark     = RetypeStopRestart.start(root, 0)
     val stopWrite = args.lift(1)
     spark.sql(s"CREATE TABLE $Source (k INT, v INT) USING DELTA")
     spark.sql(s"INSERT INTO $Source VALUES (1, 10), (2, 20)")
@@ -52,12 +52,14 @@ private[commands] object SkipResetRestart {
         def halt(): Unit = Runtime.getRuntime.halt(73)
         spark.conf.set(FeatureGate.SkipAcceptResetKey, reset.acceptance)
         def approved(): Unit =
-          spark.sql(s"REFRESH MATERIALIZED VIEW $View EXPECT QUERY HASH '${RetypeStopRestart.Hash}' IF EXISTS").collect()
+          spark
+            .sql(s"REFRESH MATERIALIZED VIEW $View EXPECT QUERY HASH '${RetypeStopRestart.Hash}' IF EXISTS")
+            .collect()
         stopWrite match {
-          case Some("finalize")    => CommandConcurrencyInjection.withBeforeRefreshFinalize(halt())(approved())
-          case Some("retirement")  => CommandConcurrencyInjection.withAfterRetainedRetire(halt())(approved())
-          case None                => halt()
-          case Some(other)         => throw new IllegalArgumentException(other)
+          case Some("finalize")   => CommandConcurrencyInjection.withBeforeRefreshFinalize(halt())(approved())
+          case Some("retirement") => CommandConcurrencyInjection.withAfterRetainedRetire(halt())(approved())
+          case None               => halt()
+          case Some(other)        => throw new IllegalArgumentException(other)
         }
     }
   }
@@ -83,7 +85,9 @@ class SkipResetRestartCdfSpec extends RetypeStopRestartScenarios(backing = true)
         spark.sql(s"INSERT INTO $Source VALUES (5,50),(5,50)")
         spark.conf.set(FeatureGate.SkipOnResetKey, "fail")
         def guarded(): Unit =
-          spark.sql(s"REFRESH MATERIALIZED VIEW $View EXPECT QUERY HASH '${RetypeStopRestart.Hash}' IF EXISTS").collect()
+          spark
+            .sql(s"REFRESH MATERIALIZED VIEW $View EXPECT QUERY HASH '${RetypeStopRestart.Hash}' IF EXISTS")
+            .collect()
         guarded()
         val after = "(3,30),(3,30),(5,50),(5,50)"
         correct(View, after)

@@ -2461,17 +2461,17 @@ private[commands] object DeltaInputs extends Logging {
           Try(
             skipGapPlan(log, old.rule.policy.mode) { mode =>
               DeltaSourceChanges.plan(
-              log,
-              old.source.tableId,
-              old.source.version,
-              source.version,
-              mode,
-              skip = true,
-              managed = false,
-              old.rule.read,
-              verify = false,
-              allowMissingSkipBaseline = resume && mode == old.rule.policy.mode
-            )
+                log,
+                old.source.tableId,
+                old.source.version,
+                source.version,
+                mode,
+                skip = true,
+                managed = false,
+                old.rule.read,
+                verify = false,
+                allowMissingSkipBaseline = resume && mode == old.rule.policy.mode
+              )
             }
           )
         )
@@ -2485,7 +2485,7 @@ private[commands] object DeltaInputs extends Logging {
               s"changes at versions ${skipped.mkString(", ")} are unreadable. Restore the missing Delta files and " +
               "retry. No source cursor or target rows were advanced."
           )
-        val accepted            = plan.accepted.map { case (from, to) => to - from + 1L }.sum
+        val accepted = plan.accepted.map { case (from, to) => to - from + 1L }.sum
         (Some(readable), skipped, skipped.size.toLong, accepted, false)
       case Some(Failure(failure)) if resume && CdfChangeAvailability.isChangeDataUnavailable(failure) =>
         val expected = (old.source.version + 1L to source.version).toVector

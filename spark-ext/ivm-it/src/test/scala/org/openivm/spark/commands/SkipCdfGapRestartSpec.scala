@@ -25,10 +25,12 @@ private[commands] object SkipCdfGapRestart {
 
   def create(spark: SparkSession, name: String): Unit = {
     val policy = if (name == Auto) "" else "REFRESH POLICY INCREMENTAL STRICT"
-    spark.sql(
-      s"CREATE MATERIALIZED VIEW IF NOT EXISTS $name $policy AS " +
-        s"SELECT d.label, SUM(s.v) AS total FROM $Source s JOIN $Dim d ON s.k=d.k GROUP BY d.label"
-    ).collect()
+    spark
+      .sql(
+        s"CREATE MATERIALIZED VIEW IF NOT EXISTS $name $policy AS " +
+          s"SELECT d.label, SUM(s.v) AS total FROM $Source s JOIN $Dim d ON s.k=d.k GROUP BY d.label"
+      )
+      .collect()
   }
 
   def main(args: Array[String]): Unit = {
@@ -92,10 +94,16 @@ class SkipCdfGapRestartSpec extends RetypeStopRestartScenarios(backing = true) {
         val meta = MvCatalog.lookup(spark, TableIdentifier(name)).get
         meta.refreshPolicy.sql shouldBe (if (name == Strict) "INCREMENTAL STRICT" else "AUTO")
         same(spark.table(name), expected(40))
-        val feed = spark.read.format("delta").option("readChangeFeed", "true").option("startingVersion", 1L)
+        val feed = spark.read
+          .format("delta")
+          .option("readChangeFeed", "true")
+          .option("startingVersion", 1L)
           .load(meta.location)
         def images(types: String) = feed.where(s"_change_type IN ($types)").select("label", "total")
-        same(expected(10).union(images("'insert','update_postimage'")), expected(40).union(images("'delete','update_preimage'")))
+        same(
+          expected(10).union(images("'insert','update_postimage'")),
+          expected(40).union(images("'delete','update_preimage'"))
+        )
       }
       spark.sql(s"INSERT INTO $Source VALUES (4,1,5),(4,1,5)")
       Views.foreach { name =>
