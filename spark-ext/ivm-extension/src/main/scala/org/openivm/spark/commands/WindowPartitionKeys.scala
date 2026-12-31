@@ -5009,7 +5009,13 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         else
           LocatedReplace
             .locate(stored, head, fresh.size, allowDistributed = compactRepair, wholeKeys = true)
-            .map(rows => planner.stage(UnionRepairKeys.restrict(rows, keys), s"${kind}_stored_rows"))
+            .map(rows =>
+              planner.stage(
+                UnionRepairKeys.restrict(rows, keys),
+                s"${kind}_stored_rows",
+                measure = fresh.singleWriter && added.isEmpty
+              )
+            )
       val (current, prior) = ordinal.flatMap(_.suffix(keys, fresh.rows, stored)) match {
         case Some((tail, numbered, offset)) =>
           val staged = planner.stage(numbered, "window_ordinal_suffix", forWrite = true)
@@ -5061,7 +5067,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
           lookupInserts && added.isEmpty && current.singleWriter && current.size > 0 && fields.size > 1 &&
           head.sizeInBytes <= spark.sessionState.conf.filesOpenCostInBytes
         )
-          Some(planner.stage(prior, s"${kind}_prior"))
+          Some(planner.stage(prior, s"${kind}_prior", measure = true))
         else None
       val appendOnly = checked.exists(_.size == 0L)
       val diff =
@@ -5070,7 +5076,11 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
           val held = checked.fold(prior)(_.rows)
           // An owner whose stored rows only gain the added ones keeps them.
           val expected = added.fold(held)(rows => held.unionByName(UnionRepairKeys.restrict(rows, keys)))
-          WindowActiveKeys.changedKeys(current.rows, expected, fields)
+          val compact = current.singleWriter && added.isEmpty && current.bytes.exists { bytes =>
+            checked.orElse(located).flatMap(_.bytes).exists(_ < keyBudget(conf) - bytes)
+          }
+          if (compact) profile.appendStep(s"${kind}_compact_diff", "", 0L)
+          WindowActiveKeys.changedKeys(current.rows, expected, fields, compact)
         }
       val Staged(changed, size, _, _) = planner.stage(diff, s"${kind}_changed_keys", changedKeys = true)
       val retained = planner.extrema

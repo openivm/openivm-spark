@@ -126,6 +126,20 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
     }
   }
 
+  it("compares small window images without exchanges and keeps duplicate, NULL and signed zero changes") {
+    val session = spark.newSession()
+    session.conf.set("spark.sql.adaptive.enabled", "false")
+    session.conf.set("spark.sql.shuffle.partitions", "4")
+    val rows = session
+      .range(0L, 8L, 1L, 4)
+      .selectExpr("IF(id = 7, NULL, id % 3) AS k", "CAST(0 AS DOUBLE) AS v")
+    val before  = rows.union(rows.where("k = 1"))
+    val after   = rows.where("k IS NOT NULL").selectExpr("k", "IF(k = 2, -0.0D, v) AS v")
+    val changed = WindowActiveKeys.changedKeys(after, before, Seq("k"), compact = true)
+    changed.collect().map(_.get(0)).toSeq should contain theSameElementsAs Seq[Any](null, 1L, 2L)
+    changed.queryExecution.executedPlan.toString should not include "Exchange"
+  }
+
   it("preserves exact statistics for small staged keys without estimating a truncated measurement") {
     val input = spark.range(5).selectExpr("CAST(id AS INT) k")
     val keys = org.apache.spark.sql.openivm.StreamingDatasetAccess.fromInternalRows(
