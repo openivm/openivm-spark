@@ -669,6 +669,8 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     }
   }
 
+  private val BytesPerKey = 256L
+
   // Return complete tiny keys with the count, never a second collect job or a truncated domain.
   // Divide both caps across partitions before any task sends its reply to the driver.
   private[commands] def stagedSize(data: RDD[InternalRow], budget: Long): (Long, Long) = {
@@ -679,11 +681,13 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
   private[commands] def stagedKeys(
       data: RDD[InternalRow],
       budget: Long,
-      keepKeys: Boolean
+      keepKeys: Boolean,
+      localRoom: Long = 0L
   ): (Long, Long, Vector[UnsafeRow]) = {
-    val partitions                   = data.getNumPartitions.max(1)
-    val maxRows                      = if (keepKeys) 256 / partitions else 0
-    val maxBytes                     = 65536L / partitions
+    val partitions = data.getNumPartitions.max(1)
+    // Keep the existing row-to-byte cap even for tiny key values.
+    val maxBytes                     = math.max(65536L, math.min(localRoom, budget)) / partitions
+    val maxRows                      = if (keepKeys) maxBytes / BytesPerKey else 0L
     def plus(a: Long, b: Long): Long = if (a > budget - b) budget else a + b
     if (budget <= 0) (data.count(), 0L, Vector.empty)
     else
@@ -1155,8 +1159,19 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       before.bind(spark, query, (leaf, s) => byId(s.name -> leaf.output.head.exprId) = leaf, pinSmallInputs = true)
       byId
     }
-    private lazy val executionSession   = spark.emptyDataFrame.queryExecution.sparkSession
-    private val broadcastBudget         = BroadcastBoundedSides.budget(spark.sessionState.conf)
+    private lazy val executionSession = spark.emptyDataFrame.queryExecution.sparkSession
+    private val broadcastBudget       = BroadcastBoundedSides.budget(spark.sessionState.conf)
+    // On a single JVM, share one small-file budget across this refresh's local key relations.
+    // A non-local exchange retains the existing tiny per-stage reply cap.
+    private var localKeyRoom = {
+      val cap = math.min(keyBudget(spark.sessionState.conf), broadcastBudget)
+      if (!spark.sparkContext.isLocal || cap <= 0L) 0L
+      else {
+        // Leave headroom for task envelopes, accumulator updates and serialization.
+        val resultLimit = spark.sparkContext.getConf.getSizeAsBytes("spark.driver.maxResultSize", "1g")
+        if (resultLimit == 0L) cap else math.min(cap, resultLimit / 2L)
+      }
+    }
     private val cached                  = mutable.ArrayBuffer.empty[RDD[_]]
     private val shared                  = mutable.Map.empty[LogicalPlan, LogicalPlan]
     private def rows(plan: LogicalPlan) = StreamingDatasetAccess.ofRows(spark, filterProbes(plan))
@@ -1213,12 +1228,14 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
           if (forWrite || measure) Long.MaxValue
           else if (forKeys) math.max(small, broadcastBudget)
           else broadcastBudget
-        val (size, bytes, keys) = stagedKeys(data, budget, (forKeys || changedKeys) && broadcastBudget > 0L)
+        val keep                = (forKeys || changedKeys) && broadcastBudget > 0L
+        val (size, bytes, keys) = stagedKeys(data, budget, keep, if (local) localKeyRoom else 0L)
         profile.appendStep(s"${name}_stage", s"rows=$size", (System.nanoTime() - start) / 1000000L)
         val result = StreamingDatasetAccess.fromInternalRows(spark, data, frame.schema)
         val relation =
           if (forKeys && bytes >= small) unmeasuredKeys(result, size)
           else if (size > 0L && keys.size == size && bytes < broadcastBudget && bytes < small) {
+            if (local) localKeyRoom = math.max(0L, localKeyRoom - math.max(bytes, size * BytesPerKey))
             val localKeys = LocalRelation(result.queryExecution.analyzed.output, keys)
             localKeys.setTagValue(BroadcastBoundedSides.MeasuredDomain, small)
             StreamingDatasetAccess.ofRows(spark, localKeys)

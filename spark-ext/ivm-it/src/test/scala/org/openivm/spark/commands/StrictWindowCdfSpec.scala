@@ -170,6 +170,14 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
     WindowPartitionKeys.stagedKeys(input, bytes, keepKeys = true)._3 shouldBe empty
     val skew = session.range(0, 300, 1, 2).where("id < 151").queryExecution.toRdd
     WindowPartitionKeys.stagedKeys(skew, 1048576L, keepKeys = true)._3 shouldBe empty
+    val room                 = 1048576L
+    val (count, _, retained) = WindowPartitionKeys.stagedKeys(skew, room, keepKeys = true, localRoom = room)
+    count shouldBe 151L
+    retained.map(_.getLong(0)).sorted shouldBe (0L until 151L)
+    WindowPartitionKeys.stagedKeys(skew, room, keepKeys = false, localRoom = room)._3 shouldBe empty
+    WindowPartitionKeys.stagedKeys(skew, room, keepKeys = true, localRoom = 65536L)._3 shouldBe empty
+    val wide = session.range(4).selectExpr("repeat('x', 40000) as k").queryExecution.toRdd
+    WindowPartitionKeys.stagedKeys(wide, room, keepKeys = true, localRoom = 131072L)._3 shouldBe empty
     val local = StreamingDatasetAccess.ofRows(session, LocalRelation(keys.queryExecution.analyzed.output, rows))
     val probe = session.range(0, 10, 1, 2).selectExpr("id AS k").join(local, Seq("k"), "left_semi")
     val sc    = session.sparkContext
