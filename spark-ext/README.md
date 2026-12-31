@@ -104,6 +104,8 @@ A clock-free-core pair reserves both Delta identities and uses one durable sourc
 and clock cut. Its parent commit records the exact child version consumed;
 recovery and read-only verification never substitute the latest child version.
 The child is private and cannot be operated on independently.
+Fabric schema aliases are matched to the recorded internal source names during
+exact snapshot rebinding; they never substitute a live table for the pinned input.
 
 Dropping a published parent retires its child first. Managed discovery lives
 outside the final table directory; unmanaged retirement retains an authenticated

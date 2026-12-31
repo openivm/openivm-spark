@@ -36,6 +36,7 @@ import org.apache.spark.sql.openivm.StreamingDatasetAccess
 import org.openivm.spark.common.{
   ChangeBatch,
   MvProjectionSource,
+  SessionCatalogLookup,
   StagingChangeBatch,
   StagingDelta,
   StagingDeltaView,
@@ -528,7 +529,14 @@ private[commands] object AppendOnlyProjection {
     val plans = inputs.map { case (name, relation) =>
       parser.parseMultipartIdentifier(name) -> relation.queryExecution.analyzed
     }.toMap
-    val rebound = scala.collection.mutable.Set.empty[Seq[String]]
+    def sessionKey(parts: Seq[String]): Option[(String, String)] =
+      SessionCatalogLookup.sessionIdentifier(spark, parts).flatMap { id =>
+        SessionCatalogLookup
+          .databaseName(spark, id.database.getOrElse(spark.catalog.currentDatabase))
+          .map(_ -> id.table)
+      }
+    lazy val sessionPlans = plans.toSeq.flatMap { case (parts, plan) => sessionKey(parts).map(_ -> plan) }
+    val rebound           = scala.collection.mutable.Set.empty[Seq[String]]
     def bind(plan: LogicalPlan, scope: Set[String]): LogicalPlan = plan match {
       case withCtes: UnresolvedWith =>
         var ctes = scope
@@ -558,7 +566,20 @@ private[commands] object AppendOnlyProjection {
                       parts.takeRight(name.size).zip(name).forall { case (a, b) => resolver(a, b) } =>
                   source
               }.toSeq
-              if (matching.size == 1) matching.headOption else None
+              val candidates =
+                if (matching.nonEmpty) matching
+                else {
+                  // Fabric journals internal database names while SQL spells schema aliases. Resolve names only;
+                  // execution still reads the supplied snapshots, never a replacement live catalog relation.
+                  sessionKey(name).toSeq.flatMap { case (database, table) =>
+                    sessionPlans.collect {
+                      case ((knownDatabase, knownTable), source)
+                          if resolver(database, knownDatabase) && resolver(table, knownTable) =>
+                        source
+                    }
+                  }
+                }
+              if (candidates.size == 1) candidates.headOption else None
             }
           } match {
             case Some(source) =>

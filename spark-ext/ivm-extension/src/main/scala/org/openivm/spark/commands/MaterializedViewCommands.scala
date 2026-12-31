@@ -8620,8 +8620,8 @@ case class RefreshMaterializedViewCommand(
             throw new IllegalStateException(s"Relation ${sqlIdent(name)} exists but is not a managed materialized view")
           absent = true
           Seq(Row("absent", expectedQueryHash.get, sqlIdent(name), null, null, null, null))
-        } else
-          OpenIvmStateBarrier.withMeasuredMutation(spark)(RefreshProfile.recordActiveStateBarrier) {
+        } else {
+          def validateLockedInputs(startSpan: Boolean): Map[DirectMvDependency, Long] = {
             if (expectedQueryHash.isDefined) {
               if (FeatureGate.stateSyncAsyncEnabled(spark))
                 throw new IllegalStateException(
@@ -8632,7 +8632,7 @@ case class RefreshMaterializedViewCommand(
                 throw new IllegalStateException(
                   s"Materialized view ${sqlIdent(name)} dependencies changed while acquiring locks"
                 )
-              OpenIvmExecutionSpan.start(spark, viewMeta, "refresh")
+              if (startSpan) OpenIvmExecutionSpan.start(spark, viewMeta, "refresh")
             }
             // Under the acquired upstream locks, re-verify each upstream MV still has
             // the exact physical Delta identity the map recorded at CREATE; a rebind,
@@ -8644,51 +8644,77 @@ case class RefreshMaterializedViewCommand(
               currentMeta.toSeq.flatMap(_.sourceTables)
             )
             currentMeta.foreach(meta => requireReadableStreamingSources(spark, viewMeta, meta.sourceTables))
-            val lockAcqMs = (System.nanoTime() - lockT0) / 1000000L
-            OpenIvmMetrics.RefreshInflight.incrementAndGet()
-            try {
-              DriverHeavyOperationAdmission.withPermit(spark, "refresh") {
-                org.apache.spark.sql.openivm.SparkSessionAccess.withIsolatedSession(spark) { cloned =>
-                  val baselineSources = currentMeta
-                    .filter(m =>
-                      policyChange.nonEmpty && m.refreshPolicy == RefreshPolicy.Full &&
-                        policyChange != Some(RefreshPolicy.Full) && ChangePropagationFactory
-                          .forSession(cloned)
-                          .requiresDmlInterception
-                    )
-                    .toSeq
-                    .flatMap(_.sourceTables)
-                  org.openivm.spark.analyzer.PolicyBaselineLocks.withLocks(baselineSources) {
-                    var recordedFingerprint = Option.empty[(TableIdentifier, String, String, Map[String, String])]
-                    val refreshed = DeltaWriteTransactions.recording { targetWrites =>
-                      runUnderLock(
-                        cloned,
-                        currentMeta,
-                        lockAcqMs,
-                        id => targetTableId = Some(id),
-                        (id, outcome, reason) => completedRefresh = Some((id, outcome, reason)),
-                        (stored, from, to, properties) => recordedFingerprint = Some((stored, from, to, properties)),
-                        spark,
-                        upstreamMvDeps,
-                        upstreamCuts,
-                        approval,
-                        targetWrites
+            upstreamCuts
+          }
+          def refreshParent(): Seq[Row] =
+            OpenIvmStateBarrier.withMeasuredMutation(spark)(RefreshProfile.recordActiveStateBarrier) {
+              val upstreamCuts = validateLockedInputs(startSpan = true)
+              val lockAcqMs    = (System.nanoTime() - lockT0) / 1000000L
+              OpenIvmMetrics.RefreshInflight.incrementAndGet()
+              try {
+                DriverHeavyOperationAdmission.withPermit(spark, "refresh") {
+                  org.apache.spark.sql.openivm.SparkSessionAccess.withIsolatedSession(spark) { cloned =>
+                    val baselineSources = currentMeta
+                      .filter(m =>
+                        policyChange.nonEmpty && m.refreshPolicy == RefreshPolicy.Full &&
+                          policyChange != Some(RefreshPolicy.Full) && ChangePropagationFactory
+                            .forSession(cloned)
+                            .requiresDmlInterception
                       )
+                      .toSeq
+                      .flatMap(_.sourceTables)
+                    org.openivm.spark.analyzer.PolicyBaselineLocks.withLocks(baselineSources) {
+                      var recordedFingerprint = Option.empty[(TableIdentifier, String, String, Map[String, String])]
+                      val refreshed = DeltaWriteTransactions.recording { targetWrites =>
+                        runUnderLock(
+                          cloned,
+                          currentMeta,
+                          lockAcqMs,
+                          id => targetTableId = Some(id),
+                          (id, outcome, reason) => completedRefresh = Some((id, outcome, reason)),
+                          (stored, from, to, properties) => recordedFingerprint = Some((stored, from, to, properties)),
+                          spark,
+                          upstreamMvDeps,
+                          upstreamCuts,
+                          approval,
+                          targetWrites
+                        )
+                      }
+                      // Only a completed refresh re-records a fingerprint, with the source columns it covers.
+                      recordedFingerprint.foreach { case (stored, from, to, properties) =>
+                        MvCatalog.replaceSchemaFingerprint(cloned, stored, from, to, properties)
+                      }
+                      // A view created before gets its extended statistics turned off once, after a refresh completed.
+                      MvCatalog
+                        .lookupForRelation(cloned, name)
+                        .foreach(view => ViewExtendedStats.stamp(cloned, view))
+                      refreshed
                     }
-                    // Only a completed refresh re-records a fingerprint, with the source columns it covers.
-                    recordedFingerprint.foreach { case (stored, from, to, properties) =>
-                      MvCatalog.replaceSchemaFingerprint(cloned, stored, from, to, properties)
-                    }
-                    // A view created before gets its extended statistics turned off once, after a refresh completed.
-                    MvCatalog
-                      .lookupForRelation(cloned, name)
-                      .foreach(view => ViewExtendedStats.stamp(cloned, view))
-                    refreshed
                   }
                 }
+              } finally OpenIvmMetrics.RefreshInflight.decrementAndGet()
+            }
+          currentMeta.filter(meta => HiddenMvAdmission.automatic(meta) && HiddenMvParent.active(name).isEmpty) match {
+            case Some(meta) =>
+              validateLockedInputs(startSpan = false)
+              guardedRefreshTarget(spark, meta, id => targetTableId = Some(id))
+              val target     = registeredRefreshTarget(spark, meta)
+              val plainScope = validatePlainRefreshScope(spark, meta, approval)
+              require(
+                ordinaryPairRefresh && !meta.properties.contains(DeltaSourcePolicy.Property) &&
+                  ChangePropagationFactory.forSession(spark).mode == ChangeFeedMode.Cdf &&
+                  (meta.refreshPolicy == RefreshPolicy.IncrementalStrict ||
+                    meta.refreshPolicy == RefreshPolicy.Incremental),
+                "Automatic hidden pair requires ordinary CDF refresh under its incremental policy"
+              )
+              // Child publication must leave its own mutation before capture; the owner locks stay held throughout.
+              HiddenMvAdmission.refresh(spark, meta, target, plainScope, approval) {
+                HiddenMvParent.active(name).foreach(_.restoreRegistration(spark, meta))
+                refreshParent()
               }
-            } finally OpenIvmMetrics.RefreshInflight.decrementAndGet()
+            case None => refreshParent()
           }
+        }
       }
       if (absent) {
         commandCompleted = true
@@ -9355,35 +9381,6 @@ case class RefreshMaterializedViewCommand(
   ): Seq[Row] = {
     import MvCommandHelper._
     import org.openivm.spark.compiler.LptsSparkDialect
-
-    lockedMeta.filter(meta => HiddenMvAdmission.automatic(meta) && HiddenMvParent.active(name).isEmpty).foreach {
-      meta =>
-        guardedRefreshTarget(spark, meta, recordTargetId)
-        val target     = registeredRefreshTarget(spark, meta)
-        val plainScope = validatePlainRefreshScope(spark, meta, approval)
-        require(
-          ordinaryPairRefresh && !meta.properties.contains(DeltaSourcePolicy.Property) &&
-            ChangePropagationFactory.forSession(spark).mode == ChangeFeedMode.Cdf &&
-            (meta.refreshPolicy == RefreshPolicy.IncrementalStrict || meta.refreshPolicy == RefreshPolicy.Incremental),
-          "Automatic hidden pair requires ordinary CDF refresh under its incremental policy"
-        )
-        return HiddenMvAdmission.refresh(spark, meta, target, plainScope, approval) {
-          HiddenMvParent.active(name).foreach(_.restoreRegistration(spark, meta))
-          runUnderLock(
-            spark,
-            Some(meta),
-            lockAcqMs,
-            recordTargetId,
-            recordOutcome,
-            recordFingerprint,
-            compilerSession,
-            lockedUpstreams,
-            upstreamCuts,
-            approval,
-            targetWrites
-          )
-        }
-    }
 
     // Refresh-scoped AQE broadcast cap.
     //
