@@ -106,7 +106,9 @@ private[spark] object MaterializedViewReplacement extends Logging {
   }
 
   private def compatibleProtocol(old: Snapshot, staged: Snapshot, plain: Boolean): Boolean =
-    old.protocol == staged.protocol || (plain && old.protocol.minReaderVersion == 1 &&
+    old.protocol == staged.protocol || (plain && old.protocol.canUpgradeTo(
+      staged.protocol
+    )) || (plain && old.protocol.minReaderVersion == 1 &&
       Set(2, 4)(old.protocol.minWriterVersion) &&
       old.protocol.canUpgradeTo(old.protocol.merge(staged.protocol)))
 

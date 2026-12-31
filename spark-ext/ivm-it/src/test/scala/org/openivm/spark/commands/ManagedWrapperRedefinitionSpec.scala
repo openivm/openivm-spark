@@ -122,7 +122,7 @@ class ManagedWrapperRedefinitionSpec extends SourceHistoryLossScenarios("managed
             orReplace = true
           )
         ).getMessage should include("without a wrapper")
-        scan.collect().map(_.getInt(0)).toList.sorted shouldBe List(11, 11, 17)
+        scan.map(_.getInt(0)).collect().toList.sorted shouldBe List(11, 11, 17)
       }
     }
     assertMvCorrect(view, s"SELECT id FROM $source")
