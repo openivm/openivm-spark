@@ -534,9 +534,9 @@ private[spark] object MaterializedViewReplacement extends Logging {
       .foreach { reason =>
         val diagnostic =
           if (reason == "other materialized views or streaming tables read it") {
-            val stored = MvCatalog.lookupStored(spark, name)
+            val stored  = MvCatalog.lookupStored(spark, name)
             val journal = stored.flatMap(_.properties.get(JournalKey)).flatMap(text => Try(decode(text)).toOption)
-            val target = Try(HiddenMvRetirement.target(spark, checked)).toOption
+            val target  = Try(HiddenMvRetirement.target(spark, checked)).toOption
             s" [diagnostic allow=$allowPairReplacement checkedPair=${checked.properties.get(HiddenMvParent.PairKey)} " +
               s"checkedOwner=${checked.properties.get(HiddenMvTarget.OwnerKey)} target=$target " +
               s"storedPair=${stored.flatMap(_.properties.get(HiddenMvParent.PairKey))} " +
@@ -652,12 +652,15 @@ private[spark] object MaterializedViewReplacement extends Logging {
       name: TableIdentifier,
       pair: ReservedCreate.Pair
   ): Option[PairCoreReadIdentity] =
-    MvCatalog.lookupStored(spark, name).filter { core =>
-      core.properties.get(HiddenMvTarget.OwnerKey).contains(owner.unquotedString) &&
-      core.properties.get(HiddenMvTarget.PairKey).contains(pair.token) &&
-      StreamingTableMetadata.normalizePath(spark, core.location) == pair.child.path &&
-      core.properties.get(MvMetadata.TargetDeltaTableIdKey).contains(pair.child.tableId)
-    }.map(core => PairCoreReadIdentity(owner, name, pair.token, pair.child.path, pair.child.tableId))
+    MvCatalog
+      .lookupStored(spark, name)
+      .filter { core =>
+        core.properties.get(HiddenMvTarget.OwnerKey).contains(owner.unquotedString) &&
+        core.properties.get(HiddenMvTarget.PairKey).contains(pair.token) &&
+        StreamingTableMetadata.normalizePath(spark, core.location) == pair.child.path &&
+        core.properties.get(MvMetadata.TargetDeltaTableIdKey).contains(pair.child.tableId)
+      }
+      .map(core => PairCoreReadIdentity(owner, name, pair.token, pair.child.path, pair.child.tableId))
 
   private[commands] def readByWithoutPairCore(spark: SparkSession, meta: MvMetadata): Boolean = {
     val target   = HiddenMvRetirement.target(spark, meta)
