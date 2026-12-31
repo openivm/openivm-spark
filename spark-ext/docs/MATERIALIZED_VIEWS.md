@@ -1184,13 +1184,6 @@ reading its data rows. An input with `skipChangeCommits` represents accepted
 history, not necessarily the physical rows at its current version. A recompute
 may pick different rows; a dependent view sees the actual published rows.
 
-On first CREATE, the engine writes the sample privately. It moves the Delta
-table and its recovery proof to the final location in one no-overwrite directory
-rename. This requires a filesystem with atomic directory rename (local, HDFS,
-or hierarchically namespaced ABFS). If the driver stops after the move, retrying
-the same declaration adopts those rows at the original input cut; it does not
-run the unordered LIMIT again. A missing or mismatched proof is refused.
-
 The bounded path accepts a literal nonnegative top-level limit over one Delta
 input, row-local deterministic projections and filters, and supported scalar
 output columns. It does not opt nested limits, `OFFSET`, windows, or an ordered

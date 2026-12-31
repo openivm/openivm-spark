@@ -39,30 +39,13 @@ private[commands] final class CreateRecoveryProof(
   private val fs   = path.getFileSystem(spark.sessionState.newHadoopConf())
 
   private def digest(target: Snapshot, views: String): Array[Byte] = {
-    val sample = target.metadata.configuration.contains(AnyRowsLimit.Property)
-    val declaration =
-      if (!sample) views
-      else {
-        val token   = target.metadata.configuration(CreateCommitReceipt.TokenKey)
-        val receipt = CreateCommitReceipt.read(spark, target.deltaLog.dataPath.toString, token)
-        require(receipt.tableId == target.metadata.id && receipt.commits.size.toLong == target.version + 1)
-        CreateRecoveryProof.json.writeValueAsString(Array(views, receipt.commits.mkString(":")))
-      }
     definitionDigest(
-      if (sample) fs.makeQualified(new Path(location)).toString else target.deltaLog.dataPath.toString,
+      target.deltaLog.dataPath.toString,
       target.metadata.id,
       target.version,
       target.metadata.configuration,
-      declaration
+      views
     )
-  }
-
-  // Promote the committed sample and this declaration/commit-chain proof in the same no-overwrite rename.
-  def recordStagedSample(target: Snapshot): Unit = {
-    require(target.metadata.configuration.contains(AnyRowsLimit.Property))
-    val views =
-      RefreshEvidence.viewDefinitions(plan).getOrElse(throw new IllegalStateException("Unverifiable bounded CREATE"))
-    CreateRecoveryProof.write(spark, new Path(target.deltaLog.dataPath, path.getName), digest(target, views))
   }
 
   def reservation(scope: String): String = {
