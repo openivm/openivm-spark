@@ -88,9 +88,9 @@ class DeltaInputNeutralUpgradeCdfSpec extends IvmParitySpecBase("delta-input-neu
   ): Unit = {
     val before = identityHighWaterMark(source)
     advanceIdentityHighWaterMark(source, appendedId.toLong)
-    appendAndCheck(views, insert, ids, appendedId)
     identityHighWaterMark(source) shouldBe appendedId.toLong
     identityHighWaterMark(source) should be > before
+    appendAndCheck(views, insert, ids, appendedId)
   }
 
   private def appendAndCheck(
