@@ -22,6 +22,19 @@ class ZlibCriticalRegionSpec extends IvmParitySpecBase("zlib-critical-region") w
 
   private def collections: Long = ManagementFactory.getGarbageCollectorMXBeans.asScala.map(_.getCollectionCount).sum
 
+  private def engineZlibWait(stack: Seq[String]): Boolean = {
+    val (callee, engine) = stack.span { f =>
+      !f.startsWith("org.openivm.spark.common.RetainedDeltaRows") &&
+      !f.startsWith("org.openivm.spark.common.rocksdb.OpenIvmSnapshotArchive")
+    }
+    // Spark 3.5 opens a .class resource, then copies it after ClassLoader has returned. That inflater
+    // belongs to the closure cleaner, not to the retained-row operation that submitted the Spark job.
+    engine.nonEmpty && callee.exists(_.startsWith("java.util.zip.")) && !callee.exists { f =>
+      f.startsWith("java.lang.ClassLoader.") || f.startsWith("jdk.internal.loader.") ||
+      f == "org.apache.spark.util.ClosureCleaner$.getClassReader"
+    }
+  }
+
   // The collections `body` caused, and the stacks of those that waited on zlib called by the engine.
   private def zlibWaits(body: => Unit): (Long, Seq[String]) = {
     val recording = new Recording()
@@ -54,20 +67,24 @@ class ZlibCriticalRegionSpec extends IvmParitySpecBase("zlib-critical-region") w
         Option(event.getStackTrace)
           .map(_.getFrames.asScala.toList.map(f => s"${f.getMethod.getType.getName}.${f.getMethod.getName}"))
       }
-      // Only the engine's two zlib paths count. A class or native library loaded from a jar inflates through the
-      // JDK's ZipFile, whichever code asked for it.
-      def site(frame: String) =
-        frame.startsWith("org.openivm.spark.common.RetainedDeltaRows") ||
-          frame.startsWith("org.openivm.spark.common.rocksdb.OpenIvmSnapshotArchive")
-      def loading(stack: Seq[String]) =
-        stack.exists(f => f.startsWith("java.lang.ClassLoader.") || f.startsWith("jdk.internal.loader."))
-      caused -> stacks
-        .filter(s => s.exists(_.startsWith("java.util.zip.")) && s.exists(site) && !loading(s))
-        .map(_.take(6).mkString(" < "))
+      caused -> stacks.filter(engineZlibWait).distinct.map(_.mkString(" < "))
     } finally {
       recording.close()
       Files.deleteIfExists(file)
     }
+  }
+
+  it("attributes an inflater wait to the code reading the compressed bytes") {
+    val inflate = List("java.util.zip.Inflater.inflateBytesBytes", "java.util.zip.InflaterInputStream.read")
+    val resource = List(
+      "org.apache.spark.util.Utils$.$anonfun$copyStream$1",
+      "org.apache.spark.util.ClosureCleaner$.getClassReader"
+    )
+    val rows = "org.openivm.spark.common.RetainedDeltaRows$"
+    engineZlibWait(inflate ++ resource :+ s"$rows.append") shouldBe false
+    val heapDecode = inflate ++ List("java.io.DataInputStream.readFully", s"$rows.decode")
+    engineZlibWait(heapDecode) shouldBe true
+    engineZlibWait(heapDecode ++ resource) shouldBe true
   }
 
   it("packs a state archive without pinning its blocks") {
