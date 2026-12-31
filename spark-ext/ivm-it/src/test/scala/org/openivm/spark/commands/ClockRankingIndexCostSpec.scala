@@ -165,13 +165,33 @@ class ClockRankingIndexCostSpec extends IvmParitySpecBase("clock-ranking-index-c
       "app_start_ms\tfirst_refresh_total_ms\tapplication_id\n"
     Files.write(report, header.getBytes(StandardCharsets.UTF_8))
     Files.write(trace, Array.emptyByteArray)
-    def measure(day: Int, phase: String, view: String, creating: Boolean = false, appStartMs: Long = 0L)(
+    var epoch = 0
+    def coldStart(view: String): Long = {
+      val name        = MvCommandHelper.metaName(TableIdentifier(view, None))
+      val before      = AppendStateTargetIndexStore.manifest(spark, name).map(_.toVector)
+      val previousApp = spark.sparkContext.applicationId
+      OpenIvmStateSync.backupNow(spark)
+      stopSpark()
+      OpenIvmRocksDBRegistry.closeAll()
+      epoch += 1
+      val nextRoot = driverState(epoch)
+      Files.exists(Paths.get(nextRoot)) shouldBe false
+      val started = System.nanoTime()
+      startSpark(extraSparkConf + (FeatureGate.StatePathKey -> nextRoot))
+      OpenIvmStateSync.maybeRestore(spark)
+      spark.sparkContext.applicationId should not be previousApp
+      OpenIvmStateSync.publicationBinding(spark).localRoot should startWith(new java.io.File(nextRoot).getCanonicalPath)
+      AppendStateTargetIndexStore.manifest(spark, name).map(_.toVector) shouldBe before
+      (System.nanoTime() - started) / 1000000L
+    }
+    def measure(day: Int, phase: String, view: String, creating: Boolean = false, cold: Boolean = false)(
         body: => Unit
     ): (Long, Long) = {
-      val previous = if (creating) None else Some(DeltaLog.forTable(spark, mvDataLocation(view)).update())
-      val old      = previous.toSeq.flatMap(_.allFiles.collect().map(_.path)).toSet
-      val reads    = new Reads(source, previous.map(_.deltaLog.dataPath.toUri.getPath.stripSuffix("/")))
-      val sc       = spark.sparkContext
+      val previous   = if (creating) None else Some(DeltaLog.forTable(spark, mvDataLocation(view)).update())
+      val old        = previous.toSeq.flatMap(_.allFiles.collect().map(_.path)).toSet
+      val appStartMs = if (cold) coldStart(view) else 0L
+      val reads      = new Reads(source, previous.map(_.deltaLog.dataPath.toUri.getPath.stripSuffix("/")))
+      val sc         = spark.sparkContext
       OpenIvmCostCountBus.drain(sc)
       sc.addSparkListener(reads)
       val startedAt = System.currentTimeMillis()
@@ -275,29 +295,8 @@ class ClockRankingIndexCostSpec extends IvmParitySpecBase("clock-ranking-index-c
           OpenIvmStateSync.backupNow(spark)
         }
     finally seedOperations = seedTelemetry.finish()
-    var epoch = 0
-    def coldStart(view: String): Long = {
-      val name        = MvCommandHelper.metaName(TableIdentifier(view, None))
-      val before      = AppendStateTargetIndexStore.manifest(spark, name).map(_.toVector)
-      val previousApp = spark.sparkContext.applicationId
-      OpenIvmStateSync.backupNow(spark)
-      stopSpark()
-      OpenIvmRocksDBRegistry.closeAll()
-      epoch += 1
-      val nextRoot = driverState(epoch)
-      Files.exists(Paths.get(nextRoot)) shouldBe false
-      val started = System.nanoTime()
-      startSpark(extraSparkConf + (FeatureGate.StatePathKey -> nextRoot))
-      OpenIvmStateSync.maybeRestore(spark)
-      val elapsed = (System.nanoTime() - started) / 1000000L
-      spark.sparkContext.applicationId should not be previousApp
-      OpenIvmStateSync.publicationBinding(spark).localRoot should startWith(new java.io.File(nextRoot).getCanonicalPath)
-      AppendStateTargetIndexStore.manifest(spark, name).map(_.toVector) shouldBe before
-      elapsed
-    }
     def refresh(day: Int, phase: String): Seq[(Long, Long)] = views.map { view =>
-      val appStartMs = if (application == "cold") coldStart(view) else 0L
-      val read = measure(day, phase, view, appStartMs = appStartMs) {
+      val read = measure(day, phase, view, cold = application == "cold") {
         MvCommandHelper.withSessionConf(spark, Map(FeatureGate.AppendStateEnabledKey -> (view == indexed).toString)) {
           at(day) { sql(s"REFRESH MATERIALIZED VIEW $view EXPECT QUERY HASH '$hash' IF EXISTS").collect() }
         }
