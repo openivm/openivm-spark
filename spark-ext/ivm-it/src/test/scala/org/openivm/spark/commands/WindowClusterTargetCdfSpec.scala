@@ -1,8 +1,11 @@
 package org.openivm.spark.commands
 
+import org.apache.hadoop.fs.Path
 import org.apache.spark.OpenIvmCostCountBus
 import org.apache.spark.scheduler.{SparkListener, SparkListenerTaskEnd}
 import org.apache.spark.sql.DataFrame
+import org.apache.spark.sql.delta.DeltaLog
+import org.apache.spark.sql.delta.commands.DeletionVectorUtils
 import org.openivm.spark.common.{FeatureGate, RefreshProfileCatalog}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
@@ -34,9 +37,9 @@ class WindowClusterTargetCdfSpec extends IvmParitySpecBase("window-cluster-targe
     "spark.executorEnv.SPARK_SQL_TESTING" -> "1"
   )
 
-  override def afterAll(): Unit = {
+  override protected def stopSpark(): Unit = {
     val app = Option(spark).map(_.sparkContext.applicationId)
-    try super.afterAll()
+    try super.stopSpark()
     finally app.foreach(id => deleteDir(new File("work", id)))
   }
 
@@ -109,6 +112,74 @@ class WindowClusterTargetCdfSpec extends IvmParitySpecBase("window-cluster-targe
     withClue(s"refresh records=$read ms=$ms; CTAS records=$ctasRead ms=$ctasMs; steps=$steps: ") {
       steps should contain("window_located_replace")
       read should be < ctasRead * 3
+    }
+  }
+
+  it("publishes a mixed-file left repair with a path column and deletion vectors") {
+    mixedFile(vectors = true)
+  }
+
+  it("publishes mixed-file repairs and their exact changes on executors without deletion vectors") {
+    restartSpark(extraSparkConf.updated(FeatureGate.DeltaEnableDeletionVectorsKey, "false"))
+    mixedFile(vectors = false)
+  }
+
+  private def mixedFile(vectors: Boolean): Unit = {
+    val prefix = if (vectors) "wct_dv" else "wct_plain"
+    val hash   = "0123456789abcdef0123456789abcdef"
+    sql(s"CREATE TABLE ${prefix}_input (k INT, ts INT) USING DELTA")
+    sql(s"CREATE TABLE ${prefix}_owner (k INT, h INT) USING DELTA")
+    sql(s"CREATE TABLE ${prefix}_member (h INT, v INT) USING DELTA")
+    sql(s"INSERT INTO ${prefix}_input VALUES (1,10),(1,11),(2,20)")
+    sql(s"INSERT INTO ${prefix}_owner VALUES (1,5),(2,6)")
+    sql(s"INSERT INTO ${prefix}_member VALUES (6,60)")
+    sql(s"CREATE TABLE ${prefix}_match (h INT, m INT) USING DELTA")
+    sql(s"INSERT INTO ${prefix}_match VALUES (5,5),(6,6)")
+    val ranked = s"""SELECT k, ts FROM (SELECT e.k, e.ts, ROW_NUMBER() OVER
+                   |(PARTITION BY e.k ORDER BY e.ts DESC) AS rn
+                   |FROM ${prefix}_input e JOIN ${prefix}_owner o ON e.k = o.k) r WHERE rn = 1""".stripMargin
+    def lookup(alias: String) =
+      s"""SELECT f.ts, o.k AS $alias, COALESCE(m.v, 1) AS v FROM ${prefix}_input f
+         |JOIN ${prefix}_owner o ON f.k = o.k LEFT JOIN ${prefix}_match t ON o.h = t.h
+         |LEFT JOIN ${prefix}_member m ON COALESCE(t.m,-1) = m.h""".stripMargin
+    val shapes = Seq(
+      "window" -> s"""SELECT f.k, f.ts, COALESCE(m.v, 1) AS v FROM ($ranked) f
+                     |JOIN ${prefix}_owner o ON f.k = o.k LEFT JOIN ${prefix}_member m ON COALESCE(o.h,-1) = m.h""".stripMargin,
+      "left_join" -> lookup("owner")
+    )
+    val queries = if (vectors) Seq("left_join" -> lookup("owner"), "path" -> lookup("path")) else shapes
+    queries.foreach { case (kind, body) =>
+      sql(
+        s"CREATE MATERIALIZED VIEW ${prefix}_$kind TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}'='$hash') " +
+          s"REFRESH POLICY INCREMENTAL STRICT AS $body"
+      )
+    }
+    sql(s"INSERT INTO ${prefix}_member VALUES (5,50),(5,50)")
+    queries.foreach { case (kind, body) =>
+      val view   = s"${prefix}_$kind"
+      val path   = mvDataLocation(view)
+      val before = mvDataVersion(view)
+      val head   = DeltaLog.forTable(spark, new Path(path)).update()
+      DeletionVectorUtils.deletionVectorsWritable(head) shouldBe vectors
+      if (kind == "path") head.metadata.schema.fieldNames.toSeq should contain("path")
+      val receipt = sql(s"REFRESH MATERIALIZED VIEW $view EXPECT QUERY HASH '$hash' IF EXISTS").head()
+      val steps =
+        RefreshProfileCatalog.scanAll(spark).filter(_.refreshId == receipt.getAs[String]("refresh_id")).map(_.stepName)
+      if (kind == "path") {
+        steps should contain("left_join_slice_merge")
+        steps should not contain "left_join_located_replace"
+      } else steps should contain(s"${kind}_located_replace")
+      mvDataVersion(view) shouldBe before + 1L
+      assertMvCorrect(view, body)
+      val feed =
+        spark.read.format("delta").option("readChangeFeed", "true").option("startingVersion", before + 1L).load(path)
+      val old                           = spark.read.format("delta").option("versionAsOf", before).load(path)
+      val now                           = spark.read.format("delta").load(path)
+      def images(op: String): DataFrame = feed.where(s"_change_type = '$op'").selectExpr(old.columns.toSeq: _*)
+      val a                             = old.unionAll(images("insert"))
+      val b                             = now.unionAll(images("delete"))
+      a.exceptAll(b).count() shouldBe 0L
+      b.exceptAll(a).count() shouldBe 0L
     }
   }
 }

@@ -59,7 +59,12 @@ moving lower date bound expires old days, refresh can replace those days
 in one Delta write (`calendar_window_new_day`). If the day already has rows,
 the existing key repair still applies. Relational repairs can broadcast their
 staged keys for exact source and prior-target probes when the built key table
-fits the broadcast budget. For ordinary source CDF and direct Delta subscriptions,
+fits the broadcast budget. Tiny key domains can return with the staging count
+(at most 256 rows and 64 KiB divided across partitions), avoiding a second
+collection job. For a large lookup filtered by those keys, Spark can also
+build the outer join from the matches. The actual hash table must still fit
+the budget, even for a single key with many matches. Independent lookup change sets can share one Spark action in
+batches of up to four inputs. For ordinary source CDF and direct Delta subscriptions,
 the repair publishes only the difference between the old and new output bags:
 unchanged ranks produce no change-feed events, and duplicate changes retain
 their multiplicity. Replacement change files are written only when identical
@@ -73,7 +78,12 @@ On both local and distributed Spark, eligible unpartitioned window repairs
 can reuse the old rows read during key repair. Deletion vectors use row
 positions to avoid rereading data files. Without deletion vectors, repairs
 that delete complete keys can retire fully removed files and reread only
-touched files that still contain live rows.
+touched files that still contain live rows. This includes distributed
+window and left-join repairs when the target snapshot and measured output
+fit the smaller of the file-open and scan-partition byte budgets and Delta
+collects file row counts. Small distributed left-join repairs can also use
+row positions on deletion-vector targets when Delta supports persistent
+merge vectors and metadata row indexes.
 Survivors are rewritten as data, not as changes. A bounded replacement and
 its change feed are still published in one Delta commit; larger or unsupported
 rewrites keep using Delta MERGE.

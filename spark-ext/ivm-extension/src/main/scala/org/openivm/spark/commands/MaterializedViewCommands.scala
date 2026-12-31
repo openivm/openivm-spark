@@ -5107,17 +5107,7 @@ case class CreateMaterializedViewCommand(
       }
 
     try {
-      // Record the user-supplied CREATE-MV body up front. Not executed by us
-      // (stmt_order = -1, duration = -1) but invaluable for the benchmarker
-      // because it's the verbatim user query.
-      sqlLog.record(
-        category = "original_query",
-        stmtOrder = -1,
-        attemptIdx = 0,
-        stmtKind = "select",
-        sql = originalQueryText,
-        durationMs = -1L
-      )
+      sqlLog.recordOriginal(originalQueryText)
       // Refuse inside the recorded lifecycle so the failed CREATE still exports its original query.
       requireDistinctFeedsBeforeCatalog(spark)
       lazy val createLockKeys = (mvLockKeys(spark, name, MvCatalog.lookup(spark, name)) :+ metaName(name)).distinct
@@ -5721,7 +5711,7 @@ case class CreateMaterializedViewCommand(
               val globalStrict =
                 refreshPolicy == RefreshPolicy.IncrementalStrict && Incrementalization.hasUnpartitionedWindow(analyzed)
               if (skipped.nonEmpty && !globalStrict)
-                throw new DeltaInputs.SkipPlanRequired(skipped, "no signed Delta input plan")
+                throw DeltaInputs.skipRefusal(spark, analyzed, qualNames, skipped, properties)
               val finding = Incrementalization.noInputPlan(analyzed, qualNames)
               throw Incrementalization.refusal(sqlIdent(name), refreshPolicy, finding.code, Seq(finding))
           }
@@ -9912,8 +9902,20 @@ case class RefreshMaterializedViewCommand(
         emitEnd("schema_drift", meta.refreshTypeName, pendingDeltasForFailure)
         val (column, expected, actual) = verdict match {
           case SourceFingerprint.Widened(source, read, now) =>
-            (source, read.toSeq.sorted.mkString("[", ", ", "]"), now.toSeq.sorted.mkString("[", ", ", "]"))
-          case SourceFingerprint.Changed(fresh) => ("source schema fingerprint", meta.sourceSchemaFingerprint, fresh)
+            (source, read.size.toString, s"${now.size}: ${now.toSeq.sorted.mkString(", ")}")
+          case SourceFingerprint.Changed(_) =>
+            val changes = DeltaInputRefresh.changedFields(spark, meta)
+            changes.headOption match {
+              case Some(change) =>
+                val first  = change.fields.head
+                val key    = s"${change.input}.${first.path}"
+                val detail = changes.map(_.detail).mkString("; ")
+                first.before match {
+                  case Some(tpe) => (s"$key of type $tpe", "1", s"0 with the recorded type. $detail")
+                  case None      => (key, "0", s"1. $detail")
+                }
+              case None => ("the recorded input projection", "1", "no matching schema")
+            }
           case current: SourceFingerprint.Current =>
             throw new IllegalStateException(s"Unchanged Delta inputs reported as drift: $current")
         }
@@ -10216,6 +10218,7 @@ case class RefreshMaterializedViewCommand(
         )
         val query = evidenceQuery.getOrElse(DeltaInputRefresh.analyzed(spark, meta))
         evidenceQuery = Some(query)
+        sqlLog.recordOriginal(meta.querySql)
         val completed =
           try
             DeltaInputRefresh.run(
@@ -12290,19 +12293,7 @@ case class RefreshMaterializedViewCommand(
         }
       }
 
-      // Once we know we'll be doing real work, record the user-supplied CREATE-MV
-      // body as the leading row of this refresh's query log. Not executed by us
-      // (stmt_order = -1, duration_ms = -1) but invaluable for the benchmarker
-      // because it pins "what the user asked for" alongside "what we actually ran"
-      // in a single refresh-id folder.
-      sqlLog.record(
-        category = "original_query",
-        stmtOrder = -1,
-        attemptIdx = 0,
-        stmtKind = "select",
-        sql = meta.querySql,
-        durationMs = -1L
-      )
+      sqlLog.recordOriginal(meta.querySql)
 
       logInfo(
         s"[openivm-mv] refresh view='${sqlIdent(name)}' refresh_type='${meta.refreshTypeName}' " +

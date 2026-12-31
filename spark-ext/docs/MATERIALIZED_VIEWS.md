@@ -192,6 +192,13 @@ so that the integer cast preserves ordering and cannot merge partitions.
 An unproven domain, multiple incoming days or an existing winner on the new
 day leaves the refresh on key repair. No source history is discarded.
 
+For a direct STRING day partition and an insert-only log feed, the
+`calendar_partition_proof` step means the captured file list proved both the
+day format and that the append supplied every file for that day. The ranking
+then reads those files at the captured version. A retained or compensated
+input, an incomplete file list, or a day with earlier files still requires
+the row checks above. The target write and its recovery marker are unchanged.
+
 The `refresh_cost_guard` profile step records the path and byte estimates.
 Changed inputs and lookup key widths approximate domains. The model prices
 one target file per domain, survivor copies without deletion vectors, and each
@@ -1458,7 +1465,10 @@ options that the view recorded. `CREATE OR REPLACE` with another definition
 takes the current defaults, as a new view does; when they declare options it
 refuses like written options do, so DROP and CREATE the view. If a source must skip changes but its definition cannot be maintained over accepted
 inputs, CREATE refuses with `OPENIVM_SKIP_PLAN_REQUIRED`, naming the affected
-inputs. It never substitutes the physical change feed. A registered skipping
+inputs. For an oversized clock lookup, the refusal includes `CLOCK_WINDOW_LOOKUP_TOO_LARGE`,
+its size, the limit and the per-view setting. `EXPLAIN CREATE` reports the same
+blocker and `clock_window.lookups[].not_maintained_because` under the actual
+skip policy. It never substitutes the physical change feed. A registered skipping
 view whose signed plan can no longer be constructed also refuses; this does
 not retrofit skip policies onto registrations created by older versions.
 
@@ -1806,9 +1816,10 @@ replacement that drops or retypes a column the view reads fails with
 `DeltaSourceChanges.IncompatibleReplacement`, which names the input, the
 version, the operation and each such column. A table dropped and created again
 fails with `DeltaSourceChanges.RecreatedTable`, which names the table ID the
-view last read: no commit connects the two tables. Both leave the view and its
-cursors as they were; DROP and CREATE the view to read the new table. State lag
-on the view's own table is described below.
+view last read: no commit connects the two tables. This also applies when a
+shortcut points to another table whose latest version is below the saved cursor.
+Both leave the view and its cursors as they were; DROP and CREATE the view to
+read the new table. State lag on the view's own table is described below.
 
 A whole-table replacement does not rebuild the view while the rows the view
 last read from that input are still readable. The refresh reads the
@@ -1863,7 +1874,14 @@ change all but the columns the
 view reads (see above). Column comments, and columns the view does not read,
 are not part of this contract. The error names the view, the input, the version and
 each change, and leaves the view and its cursors as they were. To read the new
-contract, run `DROP MATERIALIZED VIEW` and `CREATE` the view again.
+contract, run `DROP MATERIALIZED VIEW` and `CREATE` the view again. For a
+renamed input column, `DeltaSourceChanges.ReadContractChange` reports the first
+incompatible Delta version and both names by column-mapping identity, even after
+later appends. When Delta history is available, `INCOMPATIBLE_VIEW_SCHEMA_CHANGE`
+identifies the input, version and old and new types of changed fields, including
+nested struct fields. A reset approval cannot rewrite the stored query. Preserve any
+history retained only in the view before recreating it: a new subscription
+starts from the current source, not from the view's retained rows.
 
 A view reads the source columns its result depends on, as Spark's column
 pruning keeps them. A column that a `SELECT *` in a CTE or a subquery brings in
