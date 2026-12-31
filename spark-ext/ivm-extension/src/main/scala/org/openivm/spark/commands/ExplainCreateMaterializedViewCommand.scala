@@ -129,6 +129,7 @@ case class ExplainCreateMaterializedViewCommand(
       val windowed = classification.refreshType == RefreshTypeCode.ClockWindowRecompute
       val determinism = Incrementalization
         .determinism(spark, result.analyzed, MvDeterminism.varyingExpressions(result.frozen), tieMemo)
+        .filterNot(f => classification.reason == AnyRowsLimit.Reason && f.code == TieOrder.LimitCode)
         // A clock-window view binds every clock to the instant of each refresh, so only its clock reasons go.
         .filterNot(f => f.clock && (recompute.exists(_.clock) || windowed))
       // The same refusals CREATE applies under this policy, most specific first: non-Delta inputs refuse every
@@ -259,7 +260,7 @@ case class ExplainCreateMaterializedViewCommand(
       val warnings     = determinism.filterNot(refused.contains)
       val eligible     = blockers.isEmpty
       val tieCodes     = Set(TieOrder.WindowCode, TieOrder.AggregateCode, TieOrder.LimitCode)
-      val tieDependent = determinism.exists(f => tieCodes(f.code))
+      val tieDependent = classification.reason == AnyRowsLimit.Reason || determinism.exists(f => tieCodes(f.code))
 
       if (!validationOnly)
         OpenIvmInsightEvents.classification(
@@ -317,6 +318,10 @@ case class ExplainCreateMaterializedViewCommand(
 
       val json =
         s"""{"view":${ExplainCreateMaterializedViewCommand.jsonStr(viewName)},""" +
+          (if (classification.reason == AnyRowsLimit.Reason) {
+             val limit = AnyRowsLimit.plan(result.frozen).getOrElse(throw new IllegalStateException("Missing bounded LIMIT plan")).limit
+             s""""any_rows_limit":{"semantics":"any_rows","limit":$limit,"held_rows":null,"deficit":null,"refill_rows_read":null},"""
+           } else "") +
           s""""policy":${ExplainCreateMaterializedViewCommand.jsonStr(refreshPolicy.sql)},""" +
           s""""eligible":$eligible,""" +
           s""""tie_dependent":$tieDependent,""" +

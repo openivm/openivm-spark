@@ -575,7 +575,7 @@ private[commands] object RefreshPolicyTransition {
         s"Cannot advance the source versions of $view: it reads relation-local Delta inputs, which pin no VERSION AS " +
           s"OF snapshot, and its cursors on them advance only through REFRESH MATERIALIZED VIEW $view."
       )
-    else if (full)
+    else if (full && !AnyRowsLimit.recorded(meta))
       refusal(
         "refresh_full",
         s"REFRESH MATERIALIZED VIEW $view FULL cannot recompute $view: it reads relation-local Delta inputs, and a " +

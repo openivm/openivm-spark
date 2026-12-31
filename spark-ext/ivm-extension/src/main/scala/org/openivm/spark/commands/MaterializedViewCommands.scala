@@ -5866,7 +5866,10 @@ case class CreateMaterializedViewCommand(
     // that applies ORDER BY/LIMIT/OFFSET. Keeping rows outside the current K in the
     // sibling table is what lets a DELETE or UPDATE promote the next-best row
     // without recomputing the full query.
-    lazy val topKViewSpec = validateTopKViewSpec(
+    val anyRows = clocked.exists(_.plan.isInstanceOf[AnyRowsLimit])
+    if (anyRows) require(!spark.sessionState.conf.ignoreMissingFiles && !spark.sessionState.conf.ignoreCorruptFiles,
+      "Bounded LIMIT requires strict file reads")
+    lazy val topKViewSpec = if (anyRows) TopKViewSpec(detected = false, suffixSql = None) else validateTopKViewSpec(
       spark,
       extractTopKViewSpec(spark, originalQueryText),
       sparkInitialLoadSql,
@@ -6047,6 +6050,7 @@ case class CreateMaterializedViewCommand(
             MvDeterminism.varyingExpressions(clocked.fold(analyzed)(_.plan.frozen)),
             tieMemo
           )
+          .filterNot(f => anyRows && f.code == TieOrder.LimitCode)
           // A clock-window view binds every clock to the instant of each refresh, so only its clock reasons go.
           .filterNot(f =>
             f.clock && (recompute.exists(_.clock) || classification.refreshType == RefreshTypeCode.ClockWindowRecompute)
@@ -6105,7 +6109,7 @@ case class CreateMaterializedViewCommand(
     val tieProps =
       if (!Incrementalization.checksDeterminism) Map.empty[String, String]
       else
-        (if (refreshPolicy == RefreshPolicy.IncrementalStrict) Some(false)
+        (if (refreshPolicy == RefreshPolicy.IncrementalStrict) Some(anyRows)
          else Try(TieOrder.findings(spark, analyzed, tieMemo).nonEmpty).toOption)
           .map(tied => TieOrder.DependentKey -> tied.toString)
           .toMap
@@ -6654,6 +6658,7 @@ case class CreateMaterializedViewCommand(
                   scope,
                   clocked.map(_.now),
                   snapshotInputs = clocked.exists(_.plan.isInstanceOf[ClockWindow.Recompute]),
+                  sample = anyRows,
                   decoded = clocked.flatMap(program => LatestDistinctSnapshot.textSource(program.plan)),
                   beforeCapture = () => retained.beforeCapture()
                 )
@@ -7205,7 +7210,8 @@ case class CreateMaterializedViewCommand(
                     }
                   }
                   require(!rangeGroups || rangeBaseline.nonEmpty, "Could not seed range groups")
-                  val initial = rangeBaseline.map(_.rows).getOrElse(snapshots.initialRows(spark, initialCountPlan))
+                  val initial = clocked.map(_.plan).collect { case p: AnyRowsLimit => p.initial(spark, snapshots) }
+                    .orElse(rangeBaseline.map(_.rows)).getOrElse(snapshots.initialRows(spark, initialCountPlan))
                   // Apply the refresh transforms to the same pinned inputs on first load, too.
                   val grouped =
                     if (effectiveRefreshType == RefreshTypeCode.FullRefresh && rangeBaseline.isEmpty)
@@ -9833,7 +9839,7 @@ case class RefreshMaterializedViewCommand(
       val forcedFull = meta.refreshPolicy == RefreshPolicy.Full
       val clocked    = meta.properties.contains(ClockedCdf.Property)
       // REFRESH ... FULL initializes a view under any other policy. A FULL view recomputes as its policy always does.
-      val initializingPolicy = (rebuild && !forcedFull) || rederivedProjection.nonEmpty || policyChange.nonEmpty &&
+      val initializingPolicy = (rebuild && !forcedFull && !AnyRowsLimit.recorded(meta)) || rederivedProjection.nonEmpty || policyChange.nonEmpty &&
         (previous.refreshPolicy == RefreshPolicy.Full || (clocked && !previous.properties.contains(
           ClockedCdf.Property
         )))
@@ -10233,7 +10239,8 @@ case class RefreshMaterializedViewCommand(
               staging,
               subscriptionDrift,
               reviewedCut,
-              resumeInputs
+              resumeInputs,
+              fullSample = full && AnyRowsLimit.recorded(meta)
             )
           catch {
             case refused: DeltaInputRefresh.UnprovenTarget =>

@@ -45,7 +45,7 @@ object RefreshEvidence extends Logging {
   val Format           = 1
 
   /** The profile steps whose details the evidence carries, which a profile keeps even when it records no others. */
-  private[commands] val CarriedSteps: Set[String] = Set(MaintainedReads.Step)
+  private[commands] val CarriedSteps: Set[String] = Set(MaintainedReads.Step, AnyRowsLimit.Step)
 
   /** Rows were written from one captured snapshot of every source. */
   val SnapshotBound = "snapshot_bound"
@@ -580,6 +580,19 @@ object RefreshEvidence extends Logging {
           entry.put("tracked", source.tracked)
           entry.put("binding", source.binding)
         }
+    }
+    if (AnyRowsLimit.recorded(meta)) {
+      val sample = profile.details(AnyRowsLimit.Step).lastOption.map(s => json.readTree(s)).getOrElse {
+        val n = meta.properties(AnyRowsLimit.Property).toInt
+        val held = StatementClockProjection.previousRows(spark, meta).count()
+        val value = json.createObjectNode().put("semantics", "any_rows").put("limit", n).put("held_rows", held)
+        if (operation == "create") { value.put("deficit", n); value.putNull("refill_rows_read") }
+        else if (outcome == "noop_fast_exit" || outcome == "no_pending_deltas") {
+          value.put("deficit", n - held); value.put("refill_rows_read", 0L)
+        } else { value.putNull("deficit"); value.putNull("refill_rows_read") }
+        value
+      }
+      node.set[JsonNode](AnyRowsLimit.Step, sample)
     }
     // A clock-window recompute records its bounds and each lookup's size, flagging one that outgrew its limit.
     ClockWindow.recorded(meta.properties).foreach(window => node.set[JsonNode]("clock_window", window))
