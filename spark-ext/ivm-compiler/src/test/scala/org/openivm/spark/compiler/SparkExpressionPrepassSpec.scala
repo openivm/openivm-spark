@@ -571,8 +571,8 @@ class SparkExpressionPrepassSpec extends AnyFlatSpec with Matchers {
         (
           "(SELECT w AS c FROM dwb_src WHERE id = 1 UNION SELECT w AS c FROM dwb_src WHERE id = 2) " +
             s"UNION ALL SELECT i AS c $third",
-          "(SELECT w AS c FROM dwb_src WHERE id = 1 UNION SELECT w AS c FROM dwb_src WHERE id = 2) " +
-            s"UNION ALL SELECT i AS c $third",
+          "(SELECT CAST(`c` AS DECIMAL(38,28)) AS `c` FROM (SELECT w AS c FROM dwb_src WHERE id = 1 " +
+            s"UNION SELECT w AS c FROM dwb_src WHERE id = 2) AS openivm_distinct_arm) UNION ALL SELECT i AS c $third",
           "(SELECT w AS c FROM dwb_src WHERE id = 1 UNION SELECT w AS c FROM dwb_src WHERE id = 2) " +
             s"UNION ALL SELECT CAST(i AS DECIMAL(38,30)) AS c $third"
         ),
