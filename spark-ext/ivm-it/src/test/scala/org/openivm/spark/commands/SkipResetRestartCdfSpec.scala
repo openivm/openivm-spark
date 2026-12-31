@@ -55,7 +55,7 @@ private[commands] object SkipResetRestart {
           spark.sql(s"REFRESH MATERIALIZED VIEW $View EXPECT QUERY HASH '${RetypeStopRestart.Hash}' IF EXISTS").collect()
         stopWrite match {
           case Some("finalize")    => CommandConcurrencyInjection.withBeforeRefreshFinalize(halt())(approved())
-          case Some("publication") => CommandConcurrencyInjection.withBeforeRefreshPublication(halt())(approved())
+          case Some("retirement")  => CommandConcurrencyInjection.withAfterRetainedRetire(halt())(approved())
           case None                => halt()
           case Some(other)         => throw new IllegalArgumentException(other)
         }
@@ -66,7 +66,7 @@ private[commands] object SkipResetRestart {
 class SkipResetRestartCdfSpec extends RetypeStopRestartScenarios(backing = true) {
   import SkipResetRestart._
 
-  Seq("finalize", "publication").foreach { step =>
+  Seq("finalize", "retirement").foreach { step =>
     it(s"publishes an approved reset after driver loss before $step without approving a later reset") {
       val root = Files.createTempDirectory(Paths.get("target").toAbsolutePath, "sr716-")
       stopDriver(root, "org.openivm.spark.commands.SkipResetRestart", step)
