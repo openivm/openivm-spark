@@ -6588,12 +6588,15 @@ case class CreateMaterializedViewCommand(
       }
       .map(reservationProof.verifyStaged)
     val reservedTarget = existingLoad.exists(_.metadata.configuration.contains(ReservedCreate.Key))
-    if (skipCreate && existingLoad.nonEmpty && !reservedTarget && !reservationProof.recorded && stagedRecovery.isEmpty)
+    if (
+      existingLoad.nonEmpty && !reservationProof.recorded && stagedRecovery.isEmpty &&
+      ((skipCreate && !reservedTarget) || reservationProof.incomplete)
+    )
       throw new org.openivm.spark.common.OpenIvmCreateNotAdoptedException(
         sqlIdent(name),
         dataLocation,
         "proof",
-        s"Missing the original CREATE proof for the Delta data at $dataLocation; keeping the unreserved generation"
+        s"Missing a complete original CREATE proof for the Delta data at $dataLocation; keeping the existing generation"
       )
     if (reservedTarget && !reservationProof.recorded && stagedRecovery.isEmpty) {
       require(skipCreate && ifNotExists, "Only the original CREATE IF NOT EXISTS can rebuild reserved data")
@@ -10150,8 +10153,9 @@ case class RefreshMaterializedViewCommand(
             "actualCols"  -> actual,
             "suggestion" -> approvalHint
               .getOrElse(
-                "DROP and recreate the materialized view; CREATE OR REPLACE cannot redefine one with " +
-                  "a Delta subscription"
+                s"If the stored query still analyzes, run ALTER MATERIALIZED VIEW ${sqlIdent(name)} " +
+                  "RESUME INPUTS FROM CURRENT SNAPSHOT. Otherwise DROP and recreate the materialized view; " +
+                  "CREATE OR REPLACE cannot redefine one with a Delta subscription"
               )
               .concat(". " + MaterializedDropPolicy.warning(spark, meta))
           )

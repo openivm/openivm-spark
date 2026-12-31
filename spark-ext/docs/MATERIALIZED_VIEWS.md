@@ -623,7 +623,7 @@ difference between public snapshots instead of the backing table's change feed.
 A consumer may span several switches, including a round trip through `FULL`.
 Spark checks the intervening commits, not just the endpoint schemas. Hidden
 columns may disappear and return, but a changed public binding, table identity
-or protocol stops the refresh.
+or contract-changing protocol upgrade stops the refresh.
 
 Spark matches every lossless output field, including derived and nullable
 fields, against all current arms **before** `DISTINCT`. `FLOAT` and `DOUBLE`
@@ -1887,18 +1887,24 @@ decides only whether later deletes and updates write deletion vectors. A
 subscription stays incremental across them, whether they change alone or in a
 `dataChange=false` `OPTIMIZE`. So does a `CHECK` constraint, which binds only
 the rows later writes add, with the protocol upgrade that adds support for it or
-for column defaults. Any other `delta.*` change, such as column mapping, and any
-change to a column the view reads, to partitioning or to the rest of the
-protocol stops the refresh before it writes. A whole-table replacement may
-change all but the columns the
-view reads (see above). Column comments, and columns the view does not read,
-are not part of this contract. The error names the view, the input, the version and
-each change, and leaves the view and its cursors as they were. Except for the
-approved subscription change below, a new contract needs `DROP MATERIALIZED VIEW`
-and `CREATE`. For a
-renamed input column, `DeltaSourceChanges.ReadContractChange` reports the first
-incompatible Delta version and both names by column-mapping identity, even after
-later appends. When Delta history is available, `INCOMPATIBLE_VIEW_SCHEMA_CHANGE`
+for column defaults. Read-neutral checkpoint policy and V2 checkpoint,
+deletion-vector, row-tracking, domain-metadata, timestamp-NTZ, type-widening,
+and variant-type upgrades also keep a subscription incremental when the view's
+read columns and their logical types are unchanged. Enabling name-mode column
+mapping adopts its physical identities when logical names and types are unchanged.
+Any other `delta.*` change, any change to a column the view reads, a partitioning
+change or an unknown protocol feature stops the refresh before it writes. A
+whole-table replacement may change all but the columns the view reads (see
+above). Column comments and columns the view does not read are not part of this
+contract. The error names the view, the input, the version and each change, and
+leaves the view and its cursors as they were. The approved subscription change
+below can adopt certain changes without rebuilding. Otherwise, if the stored
+query still analyzes, `ALTER MATERIALIZED VIEW <view> RESUME INPUTS FROM CURRENT
+SNAPSHOT` rebuilds from the current inputs. It does not preserve rows retained
+only in the view. If the query must change, drop and recreate the view.
+For a renamed input column, `DeltaSourceChanges.ReadContractChange` reports the
+first incompatible Delta version and both names by column-mapping identity, even
+after later appends. When Delta history is available, `INCOMPATIBLE_VIEW_SCHEMA_CHANGE`
 identifies the input, version and old and new types of changed fields, including
 nested struct fields. A reset approval cannot rewrite the stored query. Preserve any
 history retained only in the view before recreating it: a new subscription
@@ -1954,9 +1960,10 @@ renaming or dropping it keeps the view incremental. A column that reaches the
 view's output, a `DISTINCT`, `INTERSECT`, `EXCEPT` or `UNION` without `ALL`, a
 filter or a join condition is read. A refresh whose query would read a column
 the view did not read when it was created fails with
-`INCOMPATIBLE_VIEW_SCHEMA_CHANGE`; for a view with a relation-local input it
-names `DROP` and `CREATE`, because `CREATE OR REPLACE` cannot redefine a
-subscription. Engines before this rule recorded every column a `SELECT *`
+`INCOMPATIBLE_VIEW_SCHEMA_CHANGE`; when the stored query must be redefined,
+preserve rows retained only in the view before replacing its subscription. A
+read-contract refusal names `ALTER MATERIALIZED VIEW <view> RESUME INPUTS FROM
+CURRENT SNAPSHOT` whenever the stored query still analyzes. Engines before this rule recorded every column a `SELECT *`
 brought in. A refresh narrows such a record once it proves the columns the view
 reads unchanged since the view last recorded its fingerprint. A relation-local
 subscription keeps the record as its identity, so renaming or dropping one of
@@ -2152,8 +2159,9 @@ log proves that the rows and the table contract are unchanged: row-preserving
 above and column comments, or a `RESTORE` back to the recorded version that
 only such maintenance follows. Any other history since the last refresh is
 `state_lag`. Examples are a `RESTORE` to another version, another writer's
-commit, a change feed turned off and on again, any other `delta.*` or protocol
-change, and history that cannot be read in full. Under `AUTO` the refresh then
+commit, a change feed turned off and on again, a read-contract-changing
+`delta.*` property or unknown protocol feature, and history that cannot be read
+in full. Under `AUTO` the refresh then
 rebuilds the view once from its inputs' captured snapshots, with the same
 eligibility as the history rebuild above, and records those versions as the new
 baseline. It reports `outcome=full_refresh_executed` and `reason=state_lag`, and
@@ -2416,6 +2424,11 @@ or different evidence, a different declaration, or a changed target fails closed
 with `OPENIVM_CREATE_NOT_ADOPTED`. A client query hash alone never replaces this
 proof. Older interrupted loads without the precommit proof retain their existing
 recovery restrictions.
+
+Initial-load proofs are published through a no-replace atomic rename. Abandoned
+temporary files or partial final proofs never authorize recovery: an incomplete
+final proof can fall back only to the exact matching durable precommit evidence.
+A complete mismatched final proof still refuses.
 
 In DML-intercept mode with the RocksDB catalog, or with the Delta catalog and
 state synchronization, the binding of an `INCREMENTAL STRICT` refresh also

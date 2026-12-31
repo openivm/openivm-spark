@@ -4,7 +4,7 @@ import com.fasterxml.jackson.databind.ObjectMapper
 import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.{Column, DataFrame, Row, SparkSession}
 import org.apache.spark.sql.catalyst.expressions.Cast
-import org.apache.spark.sql.delta.{DeltaColumnMapping, DeltaLog, NoMapping, Snapshot}
+import org.apache.spark.sql.delta.{DeltaColumnMapping, DeltaLog, NoMapping, RowId, Snapshot}
 import org.apache.spark.sql.delta.actions.{
   Action,
   AddCDCFile,
@@ -114,13 +114,13 @@ object DeltaSourceChanges {
         (
           s"Delta input $input ($path)",
           s"materialized view $view stopped before writing or moving a cursor",
-          s"DROP MATERIALIZED VIEW $view and CREATE it again"
+          s"ALTER MATERIALIZED VIEW $view RESUME INPUTS FROM CURRENT SNAPSHOT, if its stored query still analyzes"
         )
       case None =>
         (
           s"Delta table $path",
           "its subscriptions stop before reading past it",
-          "Recreate the materialized view or streaming table that reads it"
+          "rebuild the materialized view or streaming table from a compatible schema"
         )
     }
 
@@ -799,9 +799,8 @@ object DeltaSourceChanges {
 
   private[spark] val AdaptiveFileSize = "delta.targetFileSize.adaptive"
 
-  // Each only governs how long history is kept, how checkpoints and statistics are written or used, how new files are sized
-  // and laid out, or whether later DML marks deleted rows with deletion vectors instead of rewriting their files.
-  // None changes the rows of any version or how their files are decoded: a file keeps the vector it was written with.
+  // Each governs retention, checkpoint/statistics layout, future write behavior, or file layout. None changes the
+  // values in a version; a file continues to decode under the same logical schema.
   private[spark] val ReadNeutralProperties: Set[String] = Set(
     "delta.logRetentionDuration",
     "delta.deletedFileRetentionDuration",
@@ -824,10 +823,36 @@ object DeltaSourceChanges {
     "delta.tuneFileSizesForRewrites",
     AdaptiveFileSize,
     "delta.parquet.vorder.enabled",
-    "delta.enableDeletionVectors"
+    "delta.enableDeletionVectors",
+    "delta.checkpointPolicy",
+    "delta.enableTypeWidening",
+    "delta.enableRowTracking",
+    "delta.columnMapping.mode"
   ).map(_.toLowerCase(Locale.ROOT))
 
-  private def readNeutral(key: String): Boolean = ReadNeutralProperties(key.toLowerCase(Locale.ROOT))
+  // These features change file/log representation or permit future writes; the row values read from each Delta
+  // version remain unchanged. Unknown features stay fail-closed.
+  private val WriteOnlyFeatures = Set("allowColumnDefaults", "checkConstraints")
+  private val ReadNeutralFeatures = Set(
+    "columnMapping",
+    "deletionVectors",
+    "v2Checkpoint",
+    "rowTracking",
+    "domainMetadata",
+    "timestampNtz",
+    "typeWidening",
+    "variantType",
+    "collations"
+  )
+
+  private def readNeutral(key: String): Boolean = {
+    val lower   = key.toLowerCase(Locale.ROOT)
+    val feature = key.drop("delta.feature.".length)
+    ReadNeutralProperties(lower) ||
+    (lower.startsWith("delta.feature.") && (ReadNeutralFeatures ++ WriteOnlyFeatures).exists(
+      _.equalsIgnoreCase(feature)
+    ))
+  }
 
   /** Every difference that can change the rows read, in a stable order. Empty when only read-neutral or
     * non-Delta properties, CHECK constraints, which bind only the rows later writes add, or column comments differ.
@@ -843,7 +868,17 @@ object DeltaSourceChanges {
       lower.startsWith("delta.") && !lower.startsWith("delta.constraints.") && !readNeutral(key) &&
       !(readColumns.nonEmpty && lower == MaxColumnId)
     }
-    def columns(m: Metadata)       = SourceColumns.readOnly(SourceColumns.withoutComments(m.schema), readColumns)
+    val adoptingMapping =
+      !SourceColumns.hasColumnMappingIdentity(before.schema) &&
+        SourceColumns.hasColumnMappingIdentity(after.schema) &&
+        SourceColumns.readOnly(SourceColumns.withoutFieldMetadata(before.schema), readColumns) ==
+        SourceColumns.readOnly(SourceColumns.withoutFieldMetadata(after.schema), readColumns)
+    def columns(m: Metadata) = {
+      val schema =
+        if (adoptingMapping) SourceColumns.withoutFieldMetadata(m.schema)
+        else SourceColumns.withIdentityOnly(m.schema)
+      SourceColumns.readOnly(schema, readColumns)
+    }
     def quoted(names: Seq[String]) = names.map(name => s"`$name`").mkString(", ")
     val identity =
       if (before.id == after.id && before.format == after.format) Vector.empty
@@ -882,26 +917,23 @@ object DeltaSourceChanges {
     identity ++ schema ++ partitions ++ properties
   }
 
-  // Support for column defaults and CHECK constraints binds only later writes and changes no existing row. Never infer
-  // safety from an unchanged reader version alone (e.g. row tracking also affects writes).
-  private val WriteOnlyFeatures = Set("allowColumnDefaults", "checkConstraints")
-
-  /** Whether `after` reads every row as `before` does: it keeps the reader version and features and every feature
-    * `before` supports, and adds at most support for later writes.
+  /** Whether `after` reads every row as `before` does and adds only known read-neutral or write-only features.
     */
-  private[spark] def writeOnlyUpgrade(before: Protocol, after: Protocol): Boolean = {
+  private[spark] def readNeutralUpgrade(before: Protocol, after: Protocol): Boolean = {
     def supported(protocol: Protocol): Set[String] = protocol.implicitlyAndExplicitlySupportedFeatures.map(_.name)
     val added                                      = supported(after) -- supported(before)
-    before.minReaderVersion == after.minReaderVersion && before.readerFeatures == after.readerFeatures &&
+    before.minReaderVersion <= after.minReaderVersion && after.minReaderVersion <= 3 &&
     before.minWriterVersion <= after.minWriterVersion && supported(before).subsetOf(supported(after)) &&
-    added.subsetOf(WriteOnlyFeatures)
+    added.subsetOf(ReadNeutralFeatures ++ WriteOnlyFeatures)
   }
 
   private def protocolChanges(before: Protocol, after: Protocol): Vector[String] = {
     def show(p: Protocol) =
       (Seq(p.minReaderVersion.toString, p.minWriterVersion.toString) ++
-        p.writerFeatures.toSeq.map(_.toVector.sorted.mkString("[", ",", "]"))).mkString("(", ",", ")")
-    if (before == after || writeOnlyUpgrade(before, after)) Vector.empty
+        p.readerFeatures.toSeq.map(_.toVector.sorted.mkString("reader=[", ",", "]")) ++
+        p.writerFeatures.toSeq.map(_.toVector.sorted.mkString("writer=[", ",", "]")))
+        .mkString("(", ",", ")")
+    if (before == after || readNeutralUpgrade(before, after)) Vector.empty
     else Vector(s"protocol: ${show(before)} -> ${show(after)}")
   }
 
@@ -1031,7 +1063,7 @@ object DeltaSourceChanges {
         actions.count(_.isInstanceOf[Protocol]) <= 1 && actions.forall {
           case _: CommitInfo => true
           case m: Metadata   => withoutChecks(base) == withoutChecks(m)
-          case p: Protocol   => priorProtocol.exists(writeOnlyUpgrade(_, p))
+          case p: Protocol   => priorProtocol.exists(readNeutralUpgrade(_, p))
           case _             => false
         }
       case Seq("SET TBLPROPERTIES" | "UNSET TBLPROPERTIES") =>
@@ -1101,6 +1133,8 @@ object DeltaSourceChanges {
     }
     actions.foreach {
       case _: Metadata | _: Protocol | _: AddFile | _: RemoveFile | _: AddCDCFile | _: SetTransaction | _: CommitInfo =>
+        ()
+      case domain: DomainMetadata if domain.domain == RowId.RowTrackingMetadataDomain(0L).toDomainMetadata.domain =>
         ()
       case _ => throw new IllegalStateException(s"Unsupported Delta log action at $version")
     }

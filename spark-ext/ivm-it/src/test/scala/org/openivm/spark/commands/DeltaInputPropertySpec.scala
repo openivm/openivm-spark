@@ -158,24 +158,13 @@ class DeltaInputPropertySpec extends IvmParitySpecBase("delta-input-property") w
     assertMvCorrect(mv, query)
   }
 
-  it("refuses a column mapping change, naming the view, input and property, until the view is recreated") {
-    val p  = "dip_mapped"
-    val mv = s"${p}_mv"
+  it("adopts column mapping without stopping its Delta input") {
+    val p = "dip_mapped"
     subscribe(p, "cdf")
     sql(s"UPDATE ${p}_lookup SET tag = 'C' WHERE id = 'x'")
     sql(s"""ALTER TABLE ${p}_lookup SET TBLPROPERTIES ('delta.columnMapping.mode'='name',
            |'delta.minReaderVersion'='2', 'delta.minWriterVersion'='5')""".stripMargin)
-    val before = (mvDataVersion(mv), meta(mv), cursors(mv))
-    (1 to 2).foreach { _ =>
-      val error = intercept[IllegalArgumentException](guarded(mv)).getMessage
-      error should include(s"Delta input default.${p}_lookup")
-      error should include("delta.columnMapping.mode: unset -> name")
-      error should include(s"DROP MATERIALIZED VIEW ${MvCommandHelper.metaName(meta(mv).name)} and CREATE it again")
-      (mvDataVersion(mv), meta(mv), cursors(mv)) shouldBe before
-    }
-    sql(s"DROP MATERIALIZED VIEW $mv").collect()
-    createView(p, "cdf", "")
-    assertMvCorrect(mv, query(p))
+    assertIncremental(p)
     sql(s"UPDATE ${p}_lookup SET tag = 'D' WHERE id = 'y'")
     sql(s"INSERT INTO ${p}_driver VALUES (3, 3, 'y')")
     assertIncremental(p)
