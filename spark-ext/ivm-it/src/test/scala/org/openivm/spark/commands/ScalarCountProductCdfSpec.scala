@@ -43,6 +43,7 @@ class ScalarCountProductCdfSpec extends IvmParitySpecBase("scalar-count-product"
     check()
     val steps = RefreshProfileCatalog.scanAll(spark).filter(_.viewName.endsWith(view))
     steps.count(_.stepName == "scalar_count_product") shouldBe 4
+    steps.exists(_.stepName == "terminal_file_replacement") shouldBe true
     steps.exists(_.stepName == "change_images_netted") shouldBe false
 
     def accepts(left: String, outer: String): Boolean = {
