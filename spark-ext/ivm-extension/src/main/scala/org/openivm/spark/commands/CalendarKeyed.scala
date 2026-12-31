@@ -685,7 +685,7 @@ private[commands] object CalendarKeyed extends PredicateHelper {
             CompactCdfWrite.publishClock(rows, input.meta)
           },
           // A propagated input stamp can change another output column.
-          uniformClock = if (forwarded.isDefined) None else Some(column)
+          uniformClock = if (forwarded.isDefined) None else Some(ForwardedClock.Stamp(column, Some(micros)))
         )
       }
       for {

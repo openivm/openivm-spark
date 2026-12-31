@@ -232,7 +232,7 @@ private[commands] object ClockedCdf {
   final case class Update(
       step: String,
       write: () => Unit,
-      uniformClock: Option[String] = None,
+      uniformClock: Option[ForwardedClock.Stamp] = None,
       textWindow: Option[ExactTextCdf.ClockedWindow] = None,
       // Once `write` ran, the rows it rewrote outside the region it could not prove, removed and appended (#597).
       repaired: () => Option[(Long, Long)] = () => None,

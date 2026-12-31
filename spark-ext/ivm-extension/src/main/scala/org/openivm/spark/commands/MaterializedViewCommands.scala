@@ -12140,7 +12140,7 @@ case class RefreshMaterializedViewCommand(
       var fullSourceSnapshot       = Option.empty[FullSourceSnapshot.Snapshot]
       var calendarRefreshWitness   = Option.empty[(AppendOnlyProjection.DateSnapshot, Long, String)]
       var statementClock           = Option.empty[StatementClockProjection.Proof]
-      var rewrittenClock           = Option.empty[String]
+      var rewrittenClock           = Option.empty[ForwardedClock.Stamp]
       var clockedTextWindow        = Option.empty[ExactTextCdf.ClockedWindow]
       var clockWindowState         = Option.empty[String]
       var calendarSet              = Option.empty[RollingSetAppend.Plan]
@@ -13650,7 +13650,7 @@ case class RefreshMaterializedViewCommand(
                               else None
                             rewrittenClock = statementClock
                               .filter(p => reused.nonEmpty && changeBatches.isEmpty && p.day.isEmpty)
-                              .map(_.column)
+                              .map(p => ForwardedClock.Stamp(p.column))
                             if (reused.isDefined)
                               profile.appendStep(
                                 if (changeBatches.isEmpty) "full_refresh_clock_projection"
