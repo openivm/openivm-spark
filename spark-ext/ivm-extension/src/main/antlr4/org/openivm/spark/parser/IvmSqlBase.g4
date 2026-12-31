@@ -4,7 +4,10 @@
  * Adds these productions to Spark's surface SQL:
  *
  *   CREATE [OR REPLACE] MATERIALIZED VIEW <multipart_identifier>
- *     [USING <provider>] [<table_clauses>] [CLUSTER BY (<cols>)] [REFRESH POLICY <policy>] AS <query>
+ *     [USING <provider>] [<table_clauses>] [CLUSTER BY (<cols>)] [REFRESH POLICY <policy>]
+ *     [VALIDATE ONLY] AS <query>
+ *
+ *   CREATE OR REFRESH MATERIALIZED VIEW <multipart_identifier> [<table_clauses>] [FULL] AS <query>
  *
  *   REFRESH MATERIALIZED VIEW <multipart_identifier>
  *     [EXPECT QUERY HASH '<32-hex>' [EXPECT TABLE ID '<uuid>'] IF EXISTS]
@@ -90,6 +93,7 @@ ivmStatement
       | showOpenivmRefreshProfile
       | showOpenivmQueryLog
       | beginOpenivmInsightsRequest
+      | scopedInsightsStatement
       | showOpenivmInsights
       | endOpenivmInsightsRequest
       | annotateOpenivmMvQueryHash
@@ -103,13 +107,19 @@ ivmStatement
     ;
 
 createMaterializedView
-    : CREATE (OR REPLACE)? MATERIALIZED VIEW (IF NOT EXISTS)? multipartIdentifier
+    : CREATE (OR (REPLACE | refreshing=REFRESH))? MATERIALIZED VIEW (IF NOT EXISTS)? multipartIdentifier
       (USING tableProvider=identifier)?
       (TBLPROPERTIES tableProperties)?
       partitionedClause?
       clusterByClause?
       refreshPolicyClause?
+      fullRecompute=FULL?
+      validationOnlyClause?
       AS queryBody
+    ;
+
+validationOnlyClause
+    : VALIDATE ONLY
     ;
 
 refreshPolicyClause
@@ -176,7 +186,17 @@ showOpenivmQueryLog
 
 beginOpenivmInsightsRequest
     : OPENIVM INSIGHTS BEGIN REQUEST requestId=STRING RUN runId=STRING NODE dbtNodeId=STRING
-      (MATERIALIZATION materialization=STRING TARGET targetRelation=STRING)?
+      (MATERIALIZATION materialization=STRING TARGET targetRelation=STRING)? DETACHED?
+    ;
+
+scopedInsightsStatement
+    : OPENIVM INSIGHTS FOR REQUEST requestId=STRING managedInsightsStatement
+    ;
+
+managedInsightsStatement
+    : createMaterializedView | refreshMaterializedView | dropMaterializedView
+    | verifyMaterializedView | showOpenivmRefreshEligibility | setMaterializedViewRefreshPolicy
+    | advanceMaterializedViewSourceVersions | resumeMaterializedViewInputs
     ;
 
 showOpenivmInsights
@@ -266,10 +286,10 @@ nonReserved
     | AS  | BY  | DROP   | REFRESH | SHOW | OPENIVM | PROFILE
     | QUERY | EXPECT | LOG | EXPLAIN | CLUSTER | SQL | FOR | ALTER | ADVANCE
     | SOURCE | VERSIONS | STREAMING | TABLE | TABLES | LOCATION | OPTIONS | IN | STOP | LIKE
-    | INSIGHTS | BEGIN | REQUEST | RUN | NODE | AFTER | LIMIT | END | STATUS | SUCCEEDED | FAILED | RELEASE
+    | DETACHED | INSIGHTS | BEGIN | REQUEST | RUN | NODE | AFTER | LIMIT | END | STATUS | SUCCEEDED | FAILED | RELEASE
     | MATERIALIZATION | TARGET | ERROR_CLASS | ERROR_CODE | ANNOTATE | HASH | OLD | NEW | POLICY | DECISION | REASON
     | ELIGIBILITY | ID | SET | AUTO | FULL | INCREMENTAL | STRICT | OR | REPLACE | VERIFY | AT
-    | RESUME | INPUTS | FROM | CURRENT | SNAPSHOT
+    | RESUME | INPUTS | FROM | CURRENT | SNAPSHOT | VALIDATE | ONLY
     ;
 
 CREATE        : [Cc][Rr][Ee][Aa][Tt][Ee];
@@ -289,6 +309,8 @@ SOURCE        : [Ss][Oo][Uu][Rr][Cc][Ee];
 VERSIONS      : [Vv][Ee][Rr][Ss][Ii][Oo][Nn][Ss];
 DROP          : [Dd][Rr][Oo][Pp];
 VERIFY        : [Vv][Ee][Rr][Ii][Ff][Yy];
+VALIDATE      : [Vv][Aa][Ll][Ii][Dd][Aa][Tt][Ee];
+ONLY          : [Oo][Nn][Ll][Yy];
 AT            : [Aa][Tt];
 IF            : [Ii][Ff];
 NOT           : [Nn][Oo][Tt];
@@ -318,6 +340,7 @@ LOCATION      : [Ll][Oo][Cc][Aa][Tt][Ii][Oo][Nn];
 OPTIONS       : [Oo][Pp][Tt][Ii][Oo][Nn][Ss];
 IN            : [Ii][Nn];
 STOP          : [Ss][Tt][Oo][Pp];
+DETACHED      : [Dd][Ee][Tt][Aa][Cc][Hh][Ee][Dd];
 INSIGHTS      : [Ii][Nn][Ss][Ii][Gg][Hh][Tt][Ss];
 BEGIN         : [Bb][Ee][Gg][Ii][Nn];
 REQUEST       : [Rr][Ee][Qq][Uu][Ee][Ss][Tt];

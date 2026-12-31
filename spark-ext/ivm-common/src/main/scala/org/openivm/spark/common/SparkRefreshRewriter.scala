@@ -3524,7 +3524,7 @@ object SparkRefreshRewriter {
     var i    = 0
     while (i < sql.length) {
       if (startsWithSqlKeyword(sql, i, "full_source")) {
-        val bodyOpen = fullSourceCteBodyOpen(sql, i + "full_source".length)
+        val bodyOpen = cteBodyOpen(sql, i + "full_source".length)
         bodyOpen match {
           case Some(openIdx) =>
             val closeIdx = findMatchingCloseParen(sql, openIdx)
@@ -3552,7 +3552,7 @@ object SparkRefreshRewriter {
     }
   }
 
-  private def fullSourceCteBodyOpen(sql: String, from: Int): Option[Int] = {
+  private[spark] def cteBodyOpen(sql: String, from: Int): Option[Int] = {
     var i = skipWhitespace(sql, from)
     if (i < sql.length && sql.charAt(i) == '(') {
       val colsClose = findMatchingCloseParen(sql, i)

@@ -1,7 +1,7 @@
 # Request-scoped SQL log export (JVM API v1)
 
 Enable `spark.openivm.queryLog.enabled=true` in **SparkContext startup
-configuration**. `spark.openivm.profile.refresh` can remain false. This exports
+configuration**. The session-level `spark.openivm.profile.refresh` can remain false. This exports
 the existing OpenIVM CREATE/REFRESH logger, not universal Spark SQL interception
 or every DataFrame operation.
 
@@ -69,6 +69,11 @@ Only known SQL submission call sites are `submitted_sql` (including failed
 attempts; this label does **not** assert statement success). Source-delta
 reconstructions, synthetic cascade/cleanup representations, and unknown
 categories are `diagnostic`, regardless of their SQL-looking text.
+
+A Delta subscription refresh records its stored view definition once as
+`original_query`, including when it skips a change commit (`noop_fast_exit`)
+or has `no_pending_deltas`. Its statement order and duration are both `-1`:
+the definition is not a submitted statement.
 
 Accept only `status=complete`, `capture_complete=true`, `sql_succeeded=true`,
 and `failure=null`. A successful **zero-row** invocation additionally requires

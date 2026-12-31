@@ -224,7 +224,7 @@ private[commands] object DeltaInputs extends Logging {
   private[commands] def floorReport(projection: Option[RetainedProjection]): Option[ObjectNode] =
     projection.flatMap(_.floor).map(floorReport)
 
-  private def occurrences(query: LogicalPlan): Seq[(String, LogicalPlan)] = {
+  private[commands] def occurrences(query: LogicalPlan): Seq[(String, LogicalPlan)] = {
     def visit(plan: LogicalPlan): Seq[(String, LogicalPlan)] = plan match {
       case _: LogicalRelation | _: DataSourceV2Relation =>
         WindowRefreshSources.identifier(plan).map(id => MvCommandHelper.metaName(id) -> plan).toSeq
@@ -575,7 +575,8 @@ private[commands] object DeltaInputs extends Logging {
     def existing =
       try MvCatalog.lookupReadOnly(spark, create.name)
       catch { case error: IllegalStateException if incompleteRegistration(error) => None }
-    if (create.orReplace) existing.filter(MaterializedViewReplacement.sameDefinition(spark, create, _))
+    if (create.refreshExisting.isDefined) existing
+    else if (create.orReplace) existing.filter(MaterializedViewReplacement.sameDefinition(spark, create, _))
     else if (create.ifNotExists) existing
     else None
   }
@@ -712,7 +713,8 @@ private[commands] object DeltaInputs extends Logging {
       queryText: String,
       policy: RefreshPolicy,
       existing: Option[MvMetadata],
-      properties: Map[String, String] = Map.empty
+      properties: Map[String, String] = Map.empty,
+      explaining: Boolean = false
   ): Seq[Declaration] = {
     val recorded = existing.map(recordedPolicies)
     val listing  = FeatureGate.deltaInputsSkipChangeCommitsDatabases(spark).nonEmpty
@@ -764,9 +766,13 @@ private[commands] object DeltaInputs extends Logging {
       def servable = signedProgramServes(spark, sql, query, inputs.map(_._1), properties)
       val skipped  = unmanaged.collect { case (name, _, _, _, chosen) if chosen.skip => name }
       val live     = Try(requireLiveInputs(query)).isSuccess
-      if (skipped.nonEmpty && (!live || !declared || (recorded.isEmpty && !servable))) {
+      // EXPLAIN needs the real skipping declarations to report the rejected clock plan, never an exact substitute.
+      val dryClock = explaining && FeatureGate.clockWindowEnabled(spark) && ClockWindow.clocked(query)
+      if (skipped.nonEmpty && (!live || !declared || (recorded.isEmpty && !dryClock && !servable))) {
         refusals.headOption.foreach(refused => throw refused)
-        throw new SkipPlanRequired(skipped, if (!live) "time-travel input" else "no signed Delta input plan")
+        if (!live || !declared)
+          throw new SkipPlanRequired(skipped, if (!live) "time-travel input" else "no signed Delta input plan")
+        throw skipRefusal(spark, query, inputs.map(_._1), skipped, properties)
       }
       if (!live || !declared || (recorded.isEmpty && skipped.isEmpty && !servable)) Nil
       else {
@@ -856,6 +862,36 @@ private[commands] object DeltaInputs extends Logging {
           _.policy.skip
         ))
       }.getOrElse(false)
+
+  def rejectedClock(
+      spark: SparkSession,
+      query: LogicalPlan,
+      inputs: Seq[String],
+      properties: Map[String, String]
+  ): Option[Either[ClockWindow.Refusal, ClockWindow.Admission]] =
+    if (!FeatureGate.clockWindowEnabled(spark) || !ClockWindow.clocked(query)) None
+    else
+      Some(
+        ClockWindow.admit(
+          spark,
+          expanded(query),
+          inputs,
+          refuseOversized = false,
+          properties = properties,
+          maintain = FeatureGate.clockWindowMaintainedReadsEnabled(spark)
+        )
+      ).filter(ClockWindow.refusal(_).isDefined)
+
+  def skipRefusal(
+      spark: SparkSession,
+      query: LogicalPlan,
+      inputs: Seq[String],
+      skipped: Seq[String],
+      properties: Map[String, String]
+  ): SkipPlanRequired = {
+    val why = rejectedClock(spark, query, inputs, properties).flatMap(ClockWindow.refusal)
+    new SkipPlanRequired(skipped, why.fold("no signed Delta input plan")(_.message))
+  }
 
   final class SkipPlanRequired(inputs: Seq[String], reason: String)
       extends IllegalStateException(
@@ -1666,14 +1702,17 @@ private[commands] object DeltaInputs extends Logging {
       val start    = entry.path("version").asLong(-1L)
       val name     = entry.path("name").asText()
       val recorded = entry.path("table_id").asText()
-      cut.sources.find(s => s.name == name && start >= 0L && start <= s.version).foreach { s =>
+      cut.sources.find(s => s.name == name && start >= 0L).foreach { s =>
         val log = cut.verifiedLog(spark, s)
-        // A table dropped and created again has the version the view last read under another table ID.
-        if (recorded != s.tableId)
-          scala.util.Try(log.getSnapshotAt(start).metadata.id).toOption.filter(_ != recorded).foreach { found =>
-            val recreated = new DeltaSourceChanges.RecreatedTable(s.dataPath, start, recorded, found)
+        // A replacement must follow the recorded version. A different ID at a shorter head cannot connect to it.
+        if (recorded != s.tableId) {
+          val at = math.min(start, s.version)
+          val id = if (at == s.version) Some(s.tableId) else Try(log.getSnapshotAt(at).metadata.id).toOption
+          id.filterNot(_ == recorded).foreach { found =>
+            val recreated = new DeltaSourceChanges.RecreatedTable(s.dataPath, at, recorded, found)
             throw view.fold(recreated)(recreated.named(_, name))
           }
+        }
         val read = rules.get(name).flatMap(_.read)
         val cdf  = !rules.get(name).exists(_.policy.mode == "log")
         if (start < s.version)
@@ -1902,6 +1941,177 @@ private[commands] object DeltaInputs extends Logging {
       diff.put("inserted_rows", inserted)
       ()
     }
+  }
+
+  // A restart keeps the reset snapshot and the accepted tail, not the physical snapshot after skipped changes.
+  private def skippingDifference(
+      spark: SparkSession,
+      p: Point,
+      to: Source,
+      change: DeltaSourceChanges.Plan,
+      retained: Option[() => DataFrame],
+      feed: => DataFrame
+  ): (String, DataFrame, DataFrame, Seq[String]) = {
+    val projection = p.rule.projection.get
+    val reset      = change.overwrites.last.version
+    val seed       = projection.select(CdfCreateSnapshots.readSnapshot(spark, to.copy(version = reset)))
+    val rows =
+      if (change.accepted.lastOption.exists(_._2 > reset))
+        seed.unionByName(projection.select(acceptedInserts(feed)))
+      else seed
+    val earlier = retained.fold(
+      projection.restore(projection.select(CdfCreateSnapshots.readSnapshot(spark, p.source)), p.source.schema)
+    )(_())
+    (if (p.snapshot) "snapshot" else "retained", earlier, projection.restore(rows, p.source.schema), projection.columns)
+  }
+
+  final case class ResetCheck(plans: Map[String, DeltaSourceChanges.Plan], approvals: Map[String, ObjectNode]) {
+    def audit(encoded: String): String = if (approvals.isEmpty) encoded
+    else {
+      val state = readCut(encoded)
+      state.get("sources").elements().asScala.foreach { entry =>
+        approvals.get(entry.get("name").asText()).foreach { receipt =>
+          require(
+            entry.get("version").asLong() == receipt.get("to_version").asLong() && entry.get("table_id") == receipt
+              .get("to_table_id"),
+            "Reset approval does not match the published cut"
+          )
+          entry.asInstanceOf[ObjectNode].set[JsonNode]("accepted_reset", receipt)
+        }
+      }
+      cutJson.writeValueAsString(state)
+    }
+  }
+
+  // Check the pinned vector before recovery, reclamation or a retained-state write. Never turn a failed proof into
+  // permission to reset. Reuse these plans when collecting the ordinary incremental interval.
+  def checkResets(
+      spark: SparkSession,
+      meta: MvMetadata,
+      query: LogicalPlan,
+      pinned: Captured,
+      positions: Map[String, Long],
+      winner: Option[String],
+      profile: RefreshProfile,
+      resume: Boolean
+  ): ResetCheck = {
+    val accept = spark.conf.getOption(FeatureGate.SkipAcceptResetKey).toSeq.flatMap(_.split(",")).map(_.trim).toSet
+    spark.conf.get(FeatureGate.SkipOnResetKey, "apply").trim.toLowerCase(java.util.Locale.ROOT) match {
+      case "apply" if accept.isEmpty => return ResetCheck(Map.empty, Map.empty)
+      case "fail"                    =>
+      case _ =>
+        throw new IllegalArgumentException(
+          s"${FeatureGate.SkipOnResetKey} must be apply or fail; " +
+            s"${FeatureGate.SkipAcceptResetKey} requires fail"
+        )
+    }
+    val view      = MvCommandHelper.metaName(meta.name)
+    val entries   = readCut(meta.properties(Property)).get("sources").elements().asScala.toVector
+    val ids       = recordedIds(entries)
+    val rules     = rulesFor(query, entries, recordedReads(meta, query))
+    val plans     = Map.newBuilder[String, DeltaSourceChanges.Plan]
+    val approvals = Map.newBuilder[String, ObjectNode]
+    pinned.sources.filter(s => rules(s.name).policy.skip).foreach { to =>
+      val name = to.name
+      val from = to.copy(tableId = ids(name), version = positions(name))
+      val rule = rules(name)
+      val log  = pinned.verifiedLog(spark, to)
+      if (
+        from.tableId != to.tableId && (from.version >= to.version ||
+          !DeltaSourceChanges.replacedFrom(from.tableId, from.version, StatementSnapshots.at(log, to.version)))
+      )
+        throw new DeltaSourceChanges.RecreatedTable(
+          to.dataPath,
+          math.min(from.version, to.version),
+          from.tableId,
+          to.tableId
+        )
+          .named(view, name)
+      require(from.version <= to.version, s"Delta input $name moved backwards")
+      if (from.version < to.version) {
+        val ambiguous = Vector.newBuilder[Long]
+        val change = DeltaSourceChanges.plan(
+          log,
+          from.tableId,
+          from.version,
+          to.version,
+          rule.policy.mode,
+          skip = true,
+          managed = rule.managed,
+          readColumns = rule.read,
+          allowMissingSkipBaseline = resume,
+          reviewAmbiguous = version => { ambiguous += version; () }
+        )
+        val unproved = ambiguous.result()
+        plans += name -> change
+        change.overwrites.lastOption.foreach { reset =>
+          val entry = entries.find(_.get("name").asText() == name).get
+          val prior = point(spark, view, from, entry, rule, winner, provenExact = false)
+          val (_, before, after, columns) = skippingDifference(
+            spark,
+            prior,
+            to,
+            change,
+            prior.retained(spark, view).map(_._2),
+            MvProjectionSource.project(
+              change.read(spark, byteExact = true, collected = change.agedFeed),
+              from.schema,
+              Seq("_change_type"),
+              MvProjectionSource.outputNames(spark, name)
+            )
+          )
+          def comparable(rows: DataFrame): DataFrame =
+            FloatingPointBits.comparable(rows.select(columns.map(c => col(quote(c))): _*))
+          val deleted = comparable(before).exceptAll(comparable(after)).count()
+          if (deleted > 0L || unproved.nonEmpty) {
+            val receipt = json.createObjectNode()
+            receipt.put("view", view)
+            receipt.put("name", name)
+            receipt.put("change_capture_reason", if (reset.replacement) "input_replaced" else "whole_source_overwrite")
+            receipt.put("operation", reset.operation)
+            receipt.put("reset_version", reset.version)
+            receipt.put("from_table_id", from.tableId)
+            receipt.put("from_version", from.version)
+            receipt.put("to_table_id", to.tableId)
+            receipt.put("to_version", to.version)
+            receipt.put("deleted_rows", deleted)
+            if (unproved.nonEmpty) {
+              val versions = receipt.putArray("ambiguous_overwrites")
+              unproved.foreach(versions.add)
+            }
+            val token = sha256Utf8(
+              json.writeValueAsString(
+                Seq(
+                  meta.properties(MvMetadata.TargetDeltaTableIdKey),
+                  sha256Utf8(meta.properties(Property)),
+                  to.dataPath,
+                  receipt.toString
+                ).asJava
+              )
+            )
+            receipt.put("acceptance", token)
+            if (!accept(token)) {
+              profile.recordNow("delta_input_reset_refused", receipt.toString)
+              throw new DeltaSourceChanges.DestructiveReset(
+                view,
+                name,
+                reset.operation,
+                reset.version,
+                from.tableId,
+                from.version,
+                to.tableId,
+                to.version,
+                deleted,
+                token,
+                unproved
+              )
+            }
+            approvals += name -> receipt
+          }
+        }
+      }
+    }
+    ResetCheck(plans.result(), approvals.result())
   }
 
   /** The columns of an input its view compares rows on: a skipping input's retained columns, or the columns an exact
@@ -2546,6 +2756,7 @@ private[commands] object DeltaInputs extends Logging {
       provenExact: Boolean = false,
       exactText: Boolean = false,
       staging: Option[AgedCdf] = None,
+      checked: Map[String, DeltaSourceChanges.Plan] = Map.empty,
       resume: Boolean = false
   ): Cut = {
     val plan     = program.plan
@@ -2733,16 +2944,19 @@ private[commands] object DeltaInputs extends Logging {
           val policy = p.rule.policy
           val change =
             try {
-              DeltaSourceChanges.plan(
-                logs(b.baseTable),
-                p.source.tableId,
-                b.startVersionExclusive,
-                b.endVersionInclusive,
-                policy.mode,
-                policy.skip,
-                p.rule.managed,
-                p.rule.read,
-                allowMissingSkipBaseline = resume
+              checked.getOrElse(
+                b.baseTable,
+                DeltaSourceChanges.plan(
+                  logs(b.baseTable),
+                  p.source.tableId,
+                  b.startVersionExclusive,
+                  b.endVersionInclusive,
+                  policy.mode,
+                  policy.skip,
+                  p.rule.managed,
+                  p.rule.read,
+                  allowMissingSkipBaseline = resume
+                )
               )
             } catch {
               // Never read across it: commits made while the feed was off have no change data.
@@ -2903,29 +3117,11 @@ private[commands] object DeltaInputs extends Logging {
     }
     // Each replaced input's difference, read once: its rows are the input's feed, counted for its evidence.
     val replacements = replaced.toSeq.sorted.map { name =>
-      val p     = old(name)
-      val to    = now(name)
-      val reset = changes(name).overwrites.last.version
+      val p  = old(name)
+      val to = now(name)
       val (prior, before, after, columns) =
-        if (p.rule.policy.skip) {
-          // What a restart at the replacement retains: its snapshot and the appends accepted after it.
-          val projection = p.rule.projection.get
-          val appends    = changes(name).accepted.lastOption.map(_._2).filter(_ > reset)
-          val rows = (projection.select(CdfCreateSnapshots.readSnapshot(spark, to.copy(version = reset))) +:
-            appends.toSeq.map(_ => projection.select(acceptedInserts(feeds(name))))).reduce(_.unionByName(_))
-          // A snapshot input without compensation accepted exactly its earlier snapshot.
-          val earlier = retained
-            .get(name)
-            .fold(
-              projection.restore(projection.select(CdfCreateSnapshots.readSnapshot(spark, p.source)), p.source.schema)
-            )(_())
-          (
-            if (p.snapshot) "snapshot" else "retained",
-            earlier,
-            projection.restore(rows, p.source.schema),
-            projection.columns
-          )
-        } else
+        if (p.rule.policy.skip) skippingDifference(spark, p, to, changes(name), retained.get(name), feeds(name))
+        else
           (
             "snapshot",
             CdfCreateSnapshots.readSnapshot(spark, p.source),

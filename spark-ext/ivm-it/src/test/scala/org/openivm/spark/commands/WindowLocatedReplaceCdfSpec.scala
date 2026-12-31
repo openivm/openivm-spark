@@ -1,8 +1,11 @@
 package org.openivm.spark.commands
 
+import org.apache.hadoop.fs.Path
 import org.apache.spark.OpenIvmCostCountBus
-import org.apache.spark.scheduler.{SparkListener, SparkListenerTaskEnd}
+import org.apache.spark.scheduler.{SparkListener, SparkListenerJobStart, SparkListenerTaskEnd}
 import org.apache.spark.sql.DataFrame
+import org.apache.spark.sql.delta.DeltaLog
+import org.apache.spark.sql.delta.commands.DeletionVectorUtils
 import org.openivm.spark.common.{FeatureGate, RefreshProfileCatalog}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
@@ -26,7 +29,14 @@ class WindowLocatedReplaceCdfSpec extends IvmParitySpecBase("window-located-repl
 
   private val hash = "0123456789abcdef0123456789abcdef"
 
-  private final class Refreshed(val steps: Map[String, String], val read: Long, val before: Long, val after: Long) {
+  private final class Refreshed(
+      val steps: Map[String, String],
+      val read: Long,
+      val jobs: Long,
+      val before: Long,
+      val after: Long,
+      val cost: String
+  ) {
     def located: Boolean = steps.contains("window_located_replace")
   }
 
@@ -69,30 +79,45 @@ class WindowLocatedReplaceCdfSpec extends IvmParitySpecBase("window-located-repl
 
   private def bagDiff(a: DataFrame, b: DataFrame): Long = a.exceptAll(b).count() + b.exceptAll(a).count()
 
-  /** Refreshes the view and the view that reads its feed. Checks both against a recompute, and the feed against the rows
-    * before and after.
-    */
-  private def refresh(p: String, kind: String): Refreshed = {
-    val (view, body) = (s"${p}_$kind", if (kind == "ranked") ranked(p) else latest(p))
-    val before       = mvDataVersion(view)
-    val read         = new AtomicLong()
+  private def measured[A](run: => A): (A, Long, Long, Long) = {
+    val read = new AtomicLong()
+    val jobs = new AtomicLong()
     val tasks = new SparkListener {
+      override def onJobStart(start: SparkListenerJobStart): Unit = { jobs.incrementAndGet(); () }
       override def onTaskEnd(end: SparkListenerTaskEnd): Unit =
         Option(end.taskMetrics).foreach(m => read.addAndGet(m.inputMetrics.recordsRead))
     }
     val sc = spark.sparkContext
     OpenIvmCostCountBus.drain(sc)
     sc.addSparkListener(tasks)
-    val receipt =
-      try {
-        val row = sql(s"REFRESH MATERIALIZED VIEW $view EXPECT QUERY HASH '$hash' IF EXISTS").head()
-        OpenIvmCostCountBus.drain(sc)
-        row
-      } finally sc.removeSparkListener(tasks)
+    val start = System.nanoTime()
+    try {
+      val value = run
+      OpenIvmCostCountBus.drain(sc)
+      (value, read.get(), jobs.get(), (System.nanoTime() - start) / 1000000L)
+    } finally sc.removeSparkListener(tasks)
+  }
+
+  /** Refreshes the view and the view that reads its feed. Checks both against a recompute, and the feed against the rows
+    * before and after.
+    */
+  private def refresh(p: String, kind: String, changedKeys: Option[String] = None): Refreshed = {
+    val (view, body) = (s"${p}_$kind", if (kind == "ranked") ranked(p) else latest(p))
+    val before       = mvDataVersion(view)
+    val (receipt, read, jobs, elapsed) = measured {
+      sql(s"REFRESH MATERIALIZED VIEW $view EXPECT QUERY HASH '$hash' IF EXISTS").head()
+    }
+    val (full, ctasRead, ctasMs) = changedKeys match {
+      case Some(_) =>
+        val full                = s"${view}_full"
+        val (_, records, _, ms) = measured(sql(s"CREATE TABLE $full USING DELTA AS $body").collect())
+        (spark.table(full), records, ms)
+      case None => (sql(body), 0L, 0L)
+    }
     Set("incremental_executed", "no_pending_deltas") should contain(receipt.getAs[String]("outcome"))
     val after = mvDataVersion(view)
     after should be <= before + 1
-    withClue("recompute: ")(bagDiff(spark.table(view), sql(body)) shouldBe 0L)
+    withClue("recompute: ")(bagDiff(spark.table(view), full) shouldBe 0L)
     if (after > before) {
       val columns                             = spark.table(view).columns.map(c => s"`$c`").toSeq
       val path                                = mvDataLocation(view)
@@ -107,6 +132,10 @@ class WindowLocatedReplaceCdfSpec extends IvmParitySpecBase("window-located-repl
           pick(rows(after)).unionAll(side("delete", "update_preimage"))
         ) shouldBe 0L
       }
+      changedKeys.foreach { predicate =>
+        bagDiff(pick(rows(before)).where(predicate), side("delete", "update_preimage")) shouldBe 0L
+        bagDiff(full.where(predicate), side("insert", "update_postimage")) shouldBe 0L
+      }
     }
     sql(s"REFRESH MATERIALIZED VIEW ${view}_places")
     withClue("downstream: ")(bagDiff(spark.table(s"${view}_places"), sql(places(p, kind))) shouldBe 0L)
@@ -115,7 +144,14 @@ class WindowLocatedReplaceCdfSpec extends IvmParitySpecBase("window-located-repl
       .filter(_.refreshId == receipt.getAs[String]("refresh_id"))
       .map(s => s.stepName -> s.detail)
       .toMap
-    new Refreshed(steps, read.get(), before, after)
+    new Refreshed(
+      steps,
+      read,
+      jobs,
+      before,
+      after,
+      s"refresh=$read records/$jobs jobs/$elapsed ms; CTAS=$ctasRead records/$ctasMs ms"
+    )
   }
 
   it("reads the source and the view once each") {
@@ -139,13 +175,37 @@ class WindowLocatedReplaceCdfSpec extends IvmParitySpecBase("window-located-repl
     }
   }
 
-  it("leaves a view that writes no deletion vectors to the MERGE") {
-    create("wlp", 3000)
-    sql("INSERT INTO wlp_registry SELECT 900000 + id, concat('k', id), 3, ' New ', 5000, 'r00' FROM range(2500)")
+  it("reuses located deletes while rewriting mixed files without deletion vectors") {
+    val keys    = 20000
+    val enable  = "spark.openivm.delta.enableDeletionVectors"
     val vectors = "spark.databricks.delta.merge.deletionVectors.persistent"
-    spark.conf.set(vectors, "false")
-    try Seq("ranked", "latest").foreach(kind => refresh("wlp", kind).located shouldBe false)
-    finally spark.conf.unset(vectors)
+    restartSpark(extraSparkConf ++ Map(enable -> "false", vectors -> "false"))
+    create("wlp", keys)
+    sql(
+      "INSERT INTO wlp_registry SELECT 900000 + id, IF(id=5,NULL,concat('k',id*4)), 3, ' New ', 5000, 'r00' FROM range(1800)"
+    )
+    try
+      Seq("ranked", "latest").foreach { kind =>
+        val path = mvDataLocation(s"wlp_$kind")
+        val head = DeltaLog.forTable(spark, new Path(path)).update()
+        DeletionVectorUtils.deletionVectorsWritable(head) shouldBe false
+        val done = refresh(
+          "wlp",
+          kind,
+          Some("k IS NULL OR (substring(k,2) % 4 = 0 AND CAST(substring(k,2) AS INT) < 7200 AND k <> 'k20')")
+        )
+        withClue(s"$kind ${done.cost}: ") {
+          done.after shouldBe done.before + 1L
+          done.located shouldBe (kind == "ranked")
+          if (kind == "ranked") {
+            done.steps.keySet should contain("window_single_file_count")
+            done.jobs should be < (if (spark.version.startsWith("3.")) 25L else 19L)
+            val metrics = sql(s"DESCRIBE HISTORY delta.`$path`").head().getAs[Map[String, String]]("operationMetrics")
+            metrics("numTargetRowsCopied").toLong should be > 0L
+          }
+        }
+      }
+    finally restartSpark(extraSparkConf)
   }
 
   it("matches a recompute over random batches of several commits, and so does a view that reads the feed") {

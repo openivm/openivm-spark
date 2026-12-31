@@ -141,6 +141,32 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
     WindowPartitionKeys.measuredKeys(keys, 5L, 0L, 0L) should be theSameInstanceAs keys
   }
 
+  it("uses the complete staged key reply without launching a second job to collect it") {
+    import org.apache.spark.sql.catalyst.plans.logical.LocalRelation
+    import org.apache.spark.sql.openivm.StreamingDatasetAccess
+    import org.openivm.spark.optimizer.BroadcastBoundedSides
+    val session = spark.newSession()
+    session.conf.set("spark.sql.adaptive.enabled", "false")
+    session.conf.set("spark.sql.autoBroadcastJoinThreshold", "-1")
+    session.conf.set(BroadcastBoundedSides.BudgetKey, "10485760")
+    val keys             = session.range(0, 6, 1, 2).selectExpr("id % 3 AS k")
+    val input            = keys.queryExecution.toRdd.map(_.copy())
+    val (_, bytes, rows) = WindowPartitionKeys.stagedKeys(input, 1024L, keepKeys = true)
+    rows.size shouldBe 6
+    WindowPartitionKeys.stagedKeys(input, bytes, keepKeys = true)._3 shouldBe empty
+    val skew = session.range(0, 300, 1, 2).where("id < 151").queryExecution.toRdd
+    WindowPartitionKeys.stagedKeys(skew, 1048576L, keepKeys = true)._3 shouldBe empty
+    val local = StreamingDatasetAccess.ofRows(session, LocalRelation(keys.queryExecution.analyzed.output, rows))
+    val probe = session.range(0, 10, 1, 2).selectExpr("id AS k").join(local, Seq("k"), "left_semi")
+    val sc    = session.sparkContext
+    val group = "tiny-staged-build"
+    sc.setJobGroup(group, group)
+    try probe.collect().map(_.getLong(0)).sorted.toList shouldBe List(0L, 1L, 2L)
+    finally sc.clearJobGroup()
+    OpenIvmCostCountBus.drain(sc)
+    sc.statusTracker.getJobIdsForGroup(group).length shouldBe 1
+  }
+
   it("ships the built hash table only if it fits the execution-time budget") {
     import org.apache.spark.sql.execution.joins.BudgetedHashJoinExec
     import org.openivm.spark.optimizer.BroadcastBoundedSides

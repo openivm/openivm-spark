@@ -15,7 +15,7 @@ a dedicated RocksDB catalog and exposes it through SQL.
 - That means DuckDB compiles refresh SQL and returns without running the refresh program.
 - Spark executes the rewritten SQL itself.
 - Therefore the DuckDB `openivm_refresh_profile` table is not the place to look for Spark refresh runtime.
-- Set `spark.openivm.profile.refresh=true` to capture Spark CREATE and REFRESH steps.
+- Set `spark.openivm.profile.refresh=true` in the issuing session to capture Spark CREATE and REFRESH steps.
 - Query Spark profiles with `SHOW OPENIVM REFRESH PROFILE`.
 - Spark profiles include aggregated `rocksdb_operation` contention rows.
 - Spark profiles include one `query_span` row with start/end epoch milliseconds,

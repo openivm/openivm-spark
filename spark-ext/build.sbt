@@ -32,6 +32,7 @@ ThisBuild / Test / testOptions += Tests.Argument(TestFrameworks.ScalaTest, "-oDF
 
 // Cap parallel forked JVMs. Override with `-Dopenivm.test.forks=N`.
 Global / concurrentRestrictions := Seq(
+  Tags.exclusiveGroup(freshDriverTag),
   Tags.limit(Tags.ForkedTestGroup, sys.props.getOrElse("openivm.test.forks", "32").toInt)
 )
 

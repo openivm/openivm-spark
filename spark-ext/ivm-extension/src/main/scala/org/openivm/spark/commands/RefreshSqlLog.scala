@@ -50,6 +50,16 @@ final class RefreshSqlLog private (
 
   def isActive: Boolean = active
 
+  private[commands] def recordOriginal(query: String): Unit =
+    record(
+      category = "original_query",
+      stmtOrder = -1,
+      attemptIdx = 0,
+      stmtKind = "select",
+      sql = query,
+      durationMs = -1L
+    )
+
   private[commands] def recordExecutedStatement(sql: String, timing: Option[(String, Long)] = None): Unit =
     if (privateCapture.isDefined) privateCapture.get.record(sql, timing)
 

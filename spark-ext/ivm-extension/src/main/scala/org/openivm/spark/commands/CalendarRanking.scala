@@ -4,6 +4,7 @@ import org.apache.spark.sql.{DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.expressions.{
   Alias,
   Attribute,
+  Cast,
   CurrentDate,
   Expression,
   Literal,
@@ -12,9 +13,11 @@ import org.apache.spark.sql.catalyst.expressions.{
 }
 import org.apache.spark.sql.catalyst.optimizer.InlineCTE
 import org.apache.spark.sql.catalyst.plans.logical.{Filter, LogicalPlan, Project, SubqueryAlias, Window}
+import org.apache.spark.sql.catalyst.plans.logical.statsEstimation.EstimationUtils
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
-import org.apache.spark.sql.types.DateType
+import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.types.{DateType, IntegerType, StringType}
 import org.openivm.spark.common.{DeltaCommitClassifier, RefreshTypeCode}
 import org.openivm.spark.analyzer.{DeltaWriteTransactions, WindowChangeFiles}
 import org.openivm.spark.optimizer.BroadcastBoundedSides
@@ -28,6 +31,8 @@ import scala.util.Try
   */
 private[commands] object CalendarRanking extends PredicateHelper {
   import ClockedCdf.{Inputs, Plan, Update}
+
+  val Reason = "calendar_window_partitions"
 
   def publish(head: org.apache.spark.sql.delta.Snapshot, rows: DataFrame, prior: DataFrame)(
       write: DataFrame => Unit
@@ -78,7 +83,27 @@ private[commands] object CalendarRanking extends PredicateHelper {
     val pinned = root.transformDown {
       case f: Filter if dated(f.condition) => f.copy(condition = lower.freeze(f.condition))
     }
-    Ranked(pinned, keys.map(_.name), lower, upper)
+    // Only a direct integer cast of a partition attribute can use the text-domain proof.
+    val numeric = root match {
+      case p: Project =>
+        p.projectList
+          .flatMap {
+            case a @ Alias(c: Cast, _) if c.dataType == IntegerType =>
+              c.child match {
+                case key: Attribute if key.dataType == StringType =>
+                  val original = WindowActiveKeys.toWindow(window, p.child, key.exprId)
+                  window.partitionSpec.collectFirst {
+                    case k: Attribute if original.contains(k.exprId) => Alias(k, a.name)()
+                  }
+                case _ => None
+              }
+            case _ => None
+          }
+          .headOption
+          .flatMap(k => CalendarProjection.plan(spark, Project(Seq(k), window.child), sources, now))
+      case _ => None
+    }
+    Ranked(pinned, keys.map(_.name), lower, upper, numeric)
   }.toOption
 
   def winnersSurvive(plan: Plan, input: Inputs): Boolean = plan match {
@@ -97,46 +122,92 @@ private[commands] object CalendarRanking extends PredicateHelper {
       frozen: LogicalPlan,
       names: Seq[String],
       lower: CalendarProjection.Projection,
-      upper: Seq[CalendarProjection.Projection]
+      upper: Seq[CalendarProjection.Projection],
+      numeric: Option[CalendarProjection.Projection]
   ) extends Plan {
-    val reason                                         = "calendar_window_partitions"
+    val reason                                         = Reason
     val refreshType                                    = RefreshTypeCode.WindowPartition
     val refreshTypeName                                = "WINDOW_PARTITION"
     override def unchanged(previous: Instant): Boolean = lower.unchanged(previous)
 
     def changes(input: Inputs): Option[Update] = newDay(input).orElse(keyChanges(input))
 
-    // A rising DATE floor removes entire ranking partitions. A single new day absent from the target has no
+    // A rising daily floor removes entire ranking partitions. A single new day absent from the target has no
     // retained winners to re-rank; replace the two regions in one transaction, without enumerating expired keys.
     private def newDay(input: Inputs): Option[Update] = {
       if (
         upper.nonEmpty || input.batches.size != 1 ||
         !input.spark.sessionState.conf.getConf(DeltaSQLConf.REPLACEWHERE_DATACOLUMNS_ENABLED)
       ) return None
-      lower.expiring(input).flatMap { case (name, floor, feed) =>
+      val expiry = lower
+        .expiring(input)
+        .map { case (name, floor, feed) => (CalendarProjection.RankingExpiry(name, floor, feed, None), DateType) }
+        .orElse(numeric.flatMap(_.numericExpiry(input)).map(_ -> IntegerType))
+      expiry.flatMap { case (probe, kind) =>
+        val name  = probe.name
+        val floor = probe.floor
         val key   = DistinctPresence.quote(name)
-        val dates = feed.selectExpr(s"datediff($key, DATE '1970-01-01')").distinct().take(2)
-        if (dates.length != 1 || dates.head.isNullAt(0)) None
-        else {
-          val day   = Literal(dates.head.getInt(0), DateType).sql
-          val fresh = s"$key = $day"
-          val old   = StatementClockProjection.previousRows(input.spark, input.meta)
-          if (!old.where(fresh).isEmpty) None
+        val proof = probe.appended.orElse {
+          // A global aggregate needs one final task, not a shuffle partition per possible date.
+          // Distinct would also count a null as a second day, so require every row to have a date.
+          val dates = probe.feed
+            .selectExpr(
+              if (kind == DateType) s"datediff($key, DATE '1970-01-01') AS day" else s"CAST($key AS INT) AS day"
+            )
+            .selectExpr("min(day)", "max(day)", "count(day)", "count(*)")
+            .head()
+          if (dates.isNullAt(0) || dates.getInt(0) != dates.getInt(1) || dates.getLong(2) != dates.getLong(3)) None
+          else
+            Some(
+              CalendarProjection.DaySlice(
+                dates.getInt(0),
+                BigInt(dates.getLong(3)) * EstimationUtils.getSizePerRow(frozen.output),
+                input.pinned
+              )
+            )
+        }
+        proof.flatMap { candidate =>
+          val day        = Literal(candidate.value, kind).sql
+          val fresh      = s"$key = $day"
+          lazy val prior = StatementClockProjection.previousRows(input.spark, input.meta).where(fresh)
+          // No candidate files proves absence without planning a vector scan of the entire target.
+          val absent = probe.appended.nonEmpty || input.calendarFeedTarget.exists { head =>
+            head.version == input.meta.lastVersion && (prior.queryExecution.analyzed match {
+              case Filter(condition, _) => head.filesForScan(Seq(condition)).files.isEmpty
+              case _                    => false
+            })
+          }
+          if (probe.appended.nonEmpty) input.profile.appendStep("calendar_partition_proof", "source=log", 0L)
+          if (!absent && !prior.isEmpty) None
           else
             Some(
               Update(
                 "calendar_window_new_day",
                 () =>
                   MvCommandHelper.withBoundedWritePlanning(input.spark) {
-                    val rows = input.pinned.initialRows(input.spark, frozen).where(fresh)
-                    val cdf  = DeltaSQLConf.REPLACEWHERE_DATACOLUMNS_WITH_CDF_ENABLED.key
-                    MvCommandHelper.withSessionConf(input.spark, Map(cdf -> "true")) {
-                      WriteSizing
-                        .sized(rows, rows.queryExecution.optimizedPlan.stats.sizeInBytes, computed = false)
-                        .write
+                    val rows   = candidate.cut.initialRows(input.spark, frozen).where(fresh)
+                    val bytes  = candidate.bytes
+                    val output = WriteSizing.sized(rows, bytes, computed = false)
+                    val sizing = if (output eq rows) WriteSizing.sliceConf(input.spark) else Map.empty[String, String]
+                    // replaceWhere also shuffles the touched file names, even for a one-file delete.
+                    // Include the target in the estimate before reducing parallelism for the Delta command.
+                    val conf = input.spark.sessionState.conf
+                    val budget =
+                      math.min(conf.filesMaxPartitionBytes, conf.getConf(SQLConf.ADVISORY_PARTITION_SIZE_IN_BYTES))
+                    val small =
+                      conf.numShufflePartitions > 1 && bytes <= budget && input.calendarFeedTarget.exists { head =>
+                        !head.metadata.partitionColumns.contains(name) && bytes + head.sizeInBytes <= budget
+                      }
+                    val settings =
+                      if (small)
+                        sizing.updated(SQLConf.SHUFFLE_PARTITIONS.key, "1")
+                      else sizing
+                    val cdf = DeltaSQLConf.REPLACEWHERE_DATACOLUMNS_WITH_CDF_ENABLED.key
+                    MvCommandHelper.withSessionConf(input.spark, settings.updated(cdf, "true")) {
+                      output.write
                         .format("delta")
                         .mode("overwrite")
-                        .option("replaceWhere", s"$key < ${Literal(floor, DateType).sql} OR $fresh")
+                        .option("replaceWhere", s"$key < ${Literal(floor, kind).sql} OR $fresh")
                         .option("partitionOverwriteMode", "static")
                         .option(
                           "userMetadata",

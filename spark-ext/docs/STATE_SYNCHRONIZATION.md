@@ -79,6 +79,17 @@ safe ZIP entries/CRC in an isolated local staging directory before atomically
 publishing local state. Corrupt committed snapshots fail closed, without falling
 back to older or empty state. Incomplete generations are ignored.
 
+After verifying the archive, cold restore opens each native RocksDB store and
+checks its table checksums before installing the local root. This includes
+stores with no OpenIVM transaction manifest. If only `refresh_profile/rocksdb`
+fails native validation, restore moves that private copy to a sibling
+`.openivm-profile-quarantine-*` directory and logs its location. The original
+published archive is unchanged. Historical diagnostics, including the latest
+refresh evidence, are unavailable until new commands record evidence. The
+authoritative MV, staging and dependency stores never take this fallback.
+A committed reader that receives native corruption reports
+`OPENIVM_STATE_CORRUPT`, not a retryable writer conflict.
+
 On first use of `spark.openivm.stateSync.uri`, an empty local root restores
 the latest committed snapshot. Without the setting, the first command that names
 a view or streaming table in a lakehouse binds the application to that
@@ -282,8 +293,14 @@ reads, checks and uploads only what changed since. When publication checks an
 object it keeps, a bounded cache can skip the read-back when a strong storage
 ETag matches the previous confirmed publication for that destination. An
 absent, weak, changed or evicted version requires verification of the bytes.
-A filename or timestamp cannot establish identity. If rename does not preserve
-a strong ETag, publication also verifies the bytes it installs. A cold restore checks
+A filename or timestamp cannot establish identity. Publication verifies the
+length and full bytes of every new object, even with a strong ETag. In a new
+generation's private namespace, it creates the final object name once without
+overwriting or renaming it. Failed or partial uploads remain unreferenced;
+no manifest is exposed until all transfers finish and verify. Legacy shared
+object names retain their staged-rename installation. Commit-record publication,
+writer fencing, synchronous coverage, and object-collection grace are unchanged.
+A cold restore checks
 available local space, verifies all objects and totals, and installs the
 staged tree only after verification. A warm check currently also reads all
 objects. Provision the driver for the full live state, capture files,
@@ -310,6 +327,36 @@ to keep adjacent appends close together. Existing UUIDv4 IDs remain valid.
 Clock changes can affect compaction locality. Recovery uses the complete
 segment IDs, source versions, parent links and digests independently of
 clock order.
+
+**Driver native memory (opt-in).** By default, RocksDB keeps its existing per-store
+cache and write-buffer behavior. To bound native cache and memtable allocations
+across writable and read-only stores in one driver JVM, set the startup option
+`-Dopenivm.rocksdb.memory.maxBytes=512m` (recommended starting value; minimum
+`16m`). This is a driver JVM option, not a Spark SQL setting. When enabled, all
+stores share a total budget: the write-buffer manager receives the lesser of
+one quarter of the budget and 32 MiB; the shared block cache receives the
+remainder, including index and filter blocks. Cgroup v1/v2 detection and
+physical-memory-derived defaults are not used; the budget is enabled only when
+the option is present. Native owners live for the JVM lifetime, so closing one
+store cannot invalidate another or a later reopen.
+
+A local 854-store fixture found that a 128 MiB budget cut after-read memtable
+usage from about 3.6 GB to 36 MB, while increasing median elapsed time by
+22–23%; larger budgets did not improve that fixture's median. A previous
+40-view publication-cost A/B measured a small-change cycle at 152.5 s / 156.5 s
+for a 512 MiB budget with 32 MiB write-buffer cap, versus 137.4 s / 145.4 s
+unbounded on Spark 4.1 / 3.5. A 2 GiB budget measured 165.4 s / 131.5 s.
+The latest memory-derived-budget A/B measured 118.7 s bounded versus 135.4 s
+unbounded on Spark 3.5, and 208.8 s versus 124.9 s on Spark 4.1; these were
+single runs, and the Spark 4.1 remote output bytes differed (9.68 GB versus
+7.53 GB), so the comparison is not controlled. Because that run exceeded the
+5% regression threshold on Spark 4.1, the bound remains opt-in. The harness did
+not capture RocksDB stall/compaction counters or peak native memory. The cap
+bounds shared cache/write-buffer allocations, not total process RSS: per-store
+structures, pinned blocks, in-flight writes, handles and JVM memory still need
+headroom. With the budget enabled, retained payload point reads do not fill
+the shared cache and new retained-block SSTs use a whole-key Bloom filter.
+Existing key encoding and files do not need a rebuild.
 
 Publication takes a RocksDB checkpoint and never requests compaction.
 RocksDB schedules automatic compaction per column family. Separately, the
@@ -381,6 +428,49 @@ when the publication listed the destination's objects, `listed_objects`,
 every object the destination holds, and those that no retained generation and
 no newer snapshot references, before that publication's deletes. The driver
 log records each listing's numbers too.
+
+### Wider V3 rollout gate
+
+[Issue #594](https://github.com/openivm/openivm-spark/issues/594) remains the
+release gate for wider or unattended V3 deployment. V3 is not the default,
+and neither a local passing suite nor automatic V2 overflow is rollout
+approval. Overflow already selects V3 for that capture; do not remove its
+large-state support or change existing roots' formats to implement this gate.
+
+Before expanding deployment, retain evidence for the exact integrated revision
+on Spark 3.5 and 4.1:
+
+- First capture, idle reuse, small changes and fresh compaction: elapsed phase
+  times, store opens, SST bytes read, status calls, uploaded bytes and full
+  read-back bytes. Compare compression choices on identical checkpoints, with
+  strong storage versions and without them. Summed worker I/O time is not
+  elapsed caller time.
+- Cold and warm restore: exact keys/values and no extras, peak local disk and
+  memory, and first publication after restore. Include natural file-count
+  overflow; limit-injection tests do not establish a measured 64-GiB transfer.
+- Interrupted retained appends and two interleaved inputs: capture before seal,
+  recovered exactness, physical dead bytes after reclaim, and unchanged live
+  bytes rewritten while retiring only one input. Logical key deletion alone
+  does not prove physical reclamation.
+- Repeated resets and floor moves: local live bytes and remote live/unreferenced
+  bytes through collection grace, retained generations and reader grace,
+  delayed deletes after writer takeover, missing pages/blocks, destination
+  rewind and failed/partial listings. Preserve refusal and trust-expiry checks.
+- Reader compatibility and replacement drivers: reversible snapshots versus
+  one-way retained writes, explicit opt-in and overflow, and a commit racing
+  restore/lease acquisition. A dirty stale root must refuse; any retry requires
+  proof the local root is unchanged. A transient-download retry is not evidence
+  for this race.
+
+The release owner must record supported reader versions, acceptable caller
+latency, physical retained/remote growth bounds, and driver headroom for the
+deployment's workload. Missing measurements or unmet bounds keep the rollout
+hold in place; they are not waived by a performance fix. Current bounded
+transfer concurrency, caches and per-pass GC deletion limits do not themselves
+bound the entire live state or all physically retained bytes. Completing the
+evidence matrix and accepting those operational limits is separate from
+merging code. Do not mark this gate complete or enable the one-way format on
+the strength of the small-root or entry-count-overflow evidence alone.
 
 ### Rolling back to a build without V3
 
@@ -580,14 +670,32 @@ publication, and any other request for the next one. Disable this with
 `spark.openivm.stateSync.checkpoint.enabled=false`, which publishes a fresh
 generation for every synchronous request batch.
 
+Owned REFRESH admission holds the root barrier for the remainder of a command
+only after a recovery-state mutation. Read-only scopes and writes confined to
+the diagnostic `refresh_profile` and `refresh_sql_log` stores hold it during
+their operation, not during the command's later computation. A publication can
+therefore cover completed work while another command is still doing read-only
+work. Once a command has changed recovery state, subsequent reads or diagnostic
+writes do not release its barrier: capture still waits for its complete epoch.
+Replacement windows and covering-generation checks are unchanged. This does
+not remove waits behind a slow command that has already changed recovery state,
+or change V2/V3 archive selection and reader compatibility.
+
 The driver counts state changes as they happen: a write to a RocksDB store, the
 creation or deletion of a store, and any other change made under the state
 barrier. Writes that change nothing, such as an empty batch, are not counted.
 A clock-independent view over Delta inputs keeps its recorded evaluation clock
 when REFRESH proves the identical source cut, target version and metadata, with
 no pending recovery, cursor repair or input resume. It skips that redundant
-catalog write and can reuse covered acknowledgment. All source, target and scope
-checks still run. Clock-dependent definitions, changed input cuts (including
+catalog write and can reuse covered acknowledgment, including an older exact
+CDF cut whose maintenance advance predates the byte-exact decoder marker. Its
+idle exit preserves that legacy cut rather than rewriting only its clock.
+An idle subscription also keeps the last committed interval report (start
+version and accepted/skipped/maintenance ranges), instead of publishing a
+second generation just to replace that report with an empty interval. Every
+input identity, version, retained proof, nonzero compensation count and other
+metadata field must still match; the original report is retained, not discarded.
+All source, target and scope checks still run. Clock-dependent definitions, changed input cuts (including
 maintenance or skipped commits), and recovery still finalize and publish their
 state; a no-write target alone never grants a publication exemption.
 A maintenance pass that compacts a store or retires its old commit manifests is
@@ -620,6 +728,14 @@ finds a missing object and the full repair fails, that evidence stays pending
 for the next command or the application-end drain. Evidence written after
 capture also stays pending, even when the publication succeeds.
 
+Buffered phase timings are local to the state directory (`_openivm/refresh_profile/local_phases`).
+V2, V3 and guarded SQL publications do not capture them. A cold restore keeps the
+`refresh_evidence` receipts needed by `VERIFY`, including `AT REFRESH`, but not
+new timing rows from the previous driver. Export phase history before recycling
+the local state directory if it must survive. Earlier mixed-format stores stay
+readable; their old phase rows age out under the configured retention.
+
+Set `spark.openivm.profile.refresh` in the issuing session to override its startup default for subsequent commands.
 With `spark.openivm.profile.refresh=true`, `SHOW OPENIVM REFRESH PROFILE` records
 monotonic intervals for adoption (`unpublished_refresh_adoption`), state-lag
 validation (`state_lag_check`), mutation admission (`state_barrier_wait`), and

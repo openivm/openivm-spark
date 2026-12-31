@@ -153,12 +153,15 @@ class GuardedSqlPersistenceSpec extends AnyFunSpec with Matchers {
     val root = Files.createTempDirectory(Paths.get("target").toAbsolutePath, "guarded-sql-")
     Files.write(Files.createDirectory(root.resolve("archive")).resolve("format"), Seq("guarded-v1").asJava, UTF_8)
     val java = Paths.get(System.getProperty("java.home"), "bin", "java").toString
-    val modules = ManagementFactory.getRuntimeMXBean.getInputArguments.asScala
-      .filter(arg => arg.startsWith("--add-opens=") || arg.startsWith("--add-exports="))
+    val inherited = ManagementFactory.getRuntimeMXBean.getInputArguments.asScala
+      .filter(arg => arg.startsWith("--add-opens=") || arg.startsWith("--add-exports=") || arg.startsWith("-Dspark."))
+    val forks = sys.props.getOrElse("openivm.test.forks", "32").toInt
+    // Each phase boots another Spark driver while the configured suite forks contend for the same host.
+    val phaseTimeoutSeconds = 150L * math.max(1L, (forks.toLong + 7L) / 8L)
     for (phase <- Seq("prepare", "restore", "stream", "stream-restore")) {
       val log = root.resolve(s"$phase.log")
       val process = new ProcessBuilder(
-        (Seq(java, "-Xmx2g") ++ modules ++ Seq(
+        (Seq(java, "-Xmx2g") ++ inherited ++ Seq(
           "-cp",
           System.getProperty("java.class.path"),
           "org.openivm.spark.common.rocksdb.GuardedSqlPersistenceProbe",
@@ -167,8 +170,8 @@ class GuardedSqlPersistenceSpec extends AnyFunSpec with Matchers {
         )): _*
       ).redirectErrorStream(true).redirectOutput(log.toFile).start()
       try {
-        withClue(s"$phase failed; see $log: ") {
-          process.waitFor(150, TimeUnit.SECONDS) shouldBe true
+        withClue(s"$phase failed (deadline ${phaseTimeoutSeconds}s at $forks forks); see $log: ") {
+          process.waitFor(phaseTimeoutSeconds, TimeUnit.SECONDS) shouldBe true
           process.exitValue() shouldBe 0
         }
       } finally if (process.isAlive) process.destroyForcibly()

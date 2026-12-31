@@ -5,7 +5,6 @@ import org.rocksdb.{
   Checkpoint,
   ColumnFamilyDescriptor,
   ColumnFamilyHandle,
-  ColumnFamilyOptions,
   CompactRangeOptions,
   DBOptions,
   FlushOptions,
@@ -170,7 +169,10 @@ object OpenIvmRocksDB {
     }
   }
 
-  /** Upgrade only the private copy, before the restore becomes visible to readers. */
+  /** Native MANIFEST, CURRENT and table checksums are independent of OpenIVM's transaction witnesses. */
+  private[rocksdb] def validateRestoredStore(path: Path): Unit =
+    readOnly(path, None)((db, _) => db.verifyChecksum())
+
   /** Seals a restored store's newest commit with its lineage. Returns whether it wrote the store. */
   private[rocksdb] def sealRestoredStore(
       root: Path,
@@ -249,6 +251,7 @@ object OpenIvmRocksDB {
     }
 
     def verify(path: Path): Boolean = readOnly(path, checkpoint) { (db, families) =>
+      db.verifyChecksum()
       val internal = families.getOrElse(InternalTxnColumnFamilyName, throw new IOException(Incomplete))
       if (hasRows(db, internal, skipHead = true)) false
       else {
@@ -279,30 +282,33 @@ object OpenIvmRocksDB {
   private def readOnly[A](path: Path, checkpoint: Option[Path])(
       inspect: (RocksDB, Map[String, ColumnFamilyHandle]) => A
   ): A = {
-    val options       = new Options()
-    val familyOptions = new ColumnFamilyOptions()
-    val handles       = new java.util.ArrayList[ColumnFamilyHandle]()
-    var db: RocksDB   = null
+    val listOptions = new Options()
+    val handles     = new java.util.ArrayList[ColumnFamilyHandle]()
+    var db: RocksDB = null
     try {
-      val families = RocksDB.listColumnFamilies(options, path.toString)
+      val families = RocksDB.listColumnFamilies(listOptions, path.toString)
       if (families.isEmpty) throw new IOException(Incomplete)
       val names = families.asScala.map(RocksDBCodec.fromUtf8)
       checkpoint.foreach { published =>
-        val required = RocksDB.listColumnFamilies(options, published.toString)
+        val required = RocksDB.listColumnFamilies(listOptions, published.toString)
         if (required.isEmpty) throw new IOException("openivm state-sync: invalid committed RocksDB manifest")
         if (!required.asScala.forall(name => names.contains(RocksDBCodec.fromUtf8(name))))
           throw new IOException(Incomplete)
       }
-      val descriptors = families.asScala.map(name => new ColumnFamilyDescriptor(name, familyOptions))
-      db = RocksDB.openReadOnly(path.toString, descriptors.asJava, handles)
+      db = OpenIvmRocksDBMemory.withDescriptors(names.toVector, shareLegacyOptions = true) { descriptors =>
+        if (OpenIvmRocksDBMemory.enabled) {
+          val options = OpenIvmRocksDBMemory.dbOptions()
+          try RocksDB.openReadOnly(options, path.toString, descriptors.asJava, handles)
+          finally options.close()
+        } else RocksDB.openReadOnly(path.toString, descriptors.asJava, handles)
+      }
       inspect(db, names.zip(handles.asScala).toMap)
     } catch {
       case error: RocksDBException => throw new IOException(Incomplete, error)
     } finally {
       handles.asScala.foreach(closeQuietly)
       closeQuietly(db)
-      familyOptions.close()
-      options.close()
+      listOptions.close()
     }
   }
 
@@ -438,12 +444,13 @@ object OpenIvmRocksDB {
 
   private final class SnapshotReader(db: RocksDB, families: Map[String, ColumnFamilyHandle]) extends StateReader {
     override def get(columnFamily: String, key: Array[Byte]): Option[Array[Byte]] =
-      families.get(columnFamily).flatMap(handle => Option(db.get(handle, key)))
+      families.get(columnFamily).flatMap(handle => Option(OpenIvmRocksDBMemory.get(db, columnFamily, handle, key)))
 
     override def multiGet(columnFamily: String, keys: Seq[Array[Byte]]): Seq[Option[Array[Byte]]] =
       families.get(columnFamily) match {
         case Some(handle) if keys.nonEmpty =>
-          db.multiGetAsList(java.util.Collections.nCopies(keys.size, handle), keys.map(_.clone()).asJava)
+          OpenIvmRocksDBMemory
+            .multiGet(db, columnFamily, java.util.Collections.nCopies(keys.size, handle), keys.map(_.clone()).asJava)
             .asScala
             .map(Option(_))
             .toVector
@@ -478,28 +485,27 @@ object OpenIvmRocksDB {
     val dir             = Paths.get(path)
     def absent: Boolean = !Files.isRegularFile(dir.resolve("CURRENT"))
     if (absent) return CommittedRead.Absent
-    val committed     = committedTransactions(dir.resolve("openivm-manifests"))
-    val listOptions   = new Options()
-    val options       = new DBOptions().setMaxOpenFiles(SnapshotMaxOpenFiles)
-    val familyOptions = new ColumnFamilyOptions()
-    val handles       = new java.util.ArrayList[ColumnFamilyHandle]()
-    var db: RocksDB   = null
+    val committed   = committedTransactions(dir.resolve("openivm-manifests"))
+    val listOptions = new Options()
+    val options     = OpenIvmRocksDBMemory.dbOptions().setMaxOpenFiles(SnapshotMaxOpenFiles)
+    val handles     = new java.util.ArrayList[ColumnFamilyHandle]()
+    var db: RocksDB = null
     try {
       val existing = RocksDB.listColumnFamilies(listOptions, path).asScala.map(RocksDBCodec.fromUtf8).toSet
       // RocksJava drops this listing's status: while the owner replaces or deletes the MANIFEST that CURRENT names, it
       // lists no family instead of failing. Every store has the default family, so a listing without it is that race,
       // which a later read outlasts, as it does the RocksDBException the open fails with on older RocksJava.
-      if (!existing.contains(DefaultColumnFamilyName))
+      if (!existing.contains(DefaultColumnFamilyName)) {
+        // listColumnFamilies loses its native status. Opening the default family alone recovers it.
+        RocksDB.openReadOnly(listOptions, path).close()
         throw new RocksDBException(s"RocksDB listed no column family of $path, whose MANIFEST is missing or replaced")
+      }
       val opened =
         (DefaultColumnFamilyName +: InternalTxnColumnFamilyName +: families.toSeq.sorted).distinct
           .filter(existing.contains)
-      db = RocksDB.openReadOnly(
-        options,
-        path,
-        opened.map(name => new ColumnFamilyDescriptor(RocksDBCodec.utf8(name), familyOptions)).asJava,
-        handles
-      )
+      db = OpenIvmRocksDBMemory.withDescriptors(opened, shareLegacyOptions = true) { descriptors =>
+        RocksDB.openReadOnly(options, path, descriptors.asJava, handles)
+      }
       val byName = opened.zip(handles.asScala).toMap
       val inFlight =
         byName.get(InternalTxnColumnFamilyName).fold(Set.empty[String])(uncommitted(db, _, committed, families))
@@ -510,7 +516,6 @@ object OpenIvmRocksDB {
     } finally {
       handles.asScala.foreach(closeQuietly)
       closeQuietly(db)
-      familyOptions.close()
       options.close()
       listOptions.close()
     }
@@ -1335,14 +1340,12 @@ final class OpenIvmRocksDB(
     val creates = !Files.exists(dbDir.resolve("CURRENT")) ||
       declaredColumnFamilies.exists(name => !existingColumnFamilies.contains(name))
     val allColumnFamilies = (existingColumnFamilies ++ declaredColumnFamilies).distinct
-    val descriptors = allColumnFamilies.map { name =>
-      new ColumnFamilyDescriptor(RocksDBCodec.utf8(name), new ColumnFamilyOptions())
-    }
-    val handles = new java.util.ArrayList[ColumnFamilyHandle]()
+    val handles           = new java.util.ArrayList[ColumnFamilyHandle]()
     // RocksDB reserves 1.1 times the 64 MiB write buffer for each WAL and 4 MiB for each MANIFEST it writes, and an
     // open store keeps both, about 74 MiB for a few KiB of state. Writing without the reservation changes no byte and
     // no sync. Each open also starts a new info log, of which RocksDB keeps 1,000 by default.
-    val options = new DBOptions()
+    val options = OpenIvmRocksDBMemory
+      .dbOptions()
       .setCreateIfMissing(true)
       .setCreateMissingColumnFamilies(true)
       .setAtomicFlush(true)
@@ -1350,7 +1353,7 @@ final class OpenIvmRocksDB(
       .setKeepLogFileNum(InfoLogFiles)
     var openedDb: RocksDB = null
     try {
-      openedDb = openNative(options, descriptors, handles)
+      openedDb = OpenIvmRocksDBMemory.withDescriptors(allColumnFamilies)(openNative(options, _, handles))
       if (creates) OpenIvmStateBarrier.recordWrite(normalizedDbPath)
       dbHandle = openedDb
       columnFamilyHandles = allColumnFamilies.zip(handles.asScala).toMap
@@ -1387,7 +1390,6 @@ final class OpenIvmRocksDB(
         versionValue = 0L
         throw t
     } finally {
-      descriptors.foreach(descriptor => closeQuietly(descriptor.getOptions))
       options.close()
     }
   }
@@ -1650,7 +1652,7 @@ final class OpenIvmRocksDB(
   private[common] def ensureColumnFamilyInBatch(name: String): Unit = {
     require(activeBatchStats.get() != null, "Column family creation requires a write batch")
     if (!columnFamilyHandles.contains(name)) {
-      val options = new ColumnFamilyOptions()
+      val options = OpenIvmRocksDBMemory.familyOptions(name)
       try {
         val handle = dbHandle.createColumnFamily(new ColumnFamilyDescriptor(RocksDBCodec.utf8(name), options))
         columnFamilyHandles += name -> handle
@@ -1864,11 +1866,19 @@ final class OpenIvmRocksDB(
     } finally writeMutex.unlock()
   }
 
-  def get(columnFamily: String, key: Array[Byte]): Option[Array[Byte]] = withNativeHandle("get") {
-    val value = Option(dbHandle.get(cf(columnFamily), key))
-    value.foreach(bytes => OpenIvmMetrics.recordColumnFamilyRead(columnFamily, key.length.toLong + bytes.length.toLong))
-    value
-  }
+  def get(columnFamily: String, key: Array[Byte]): Option[Array[Byte]] = readKey(columnFamily, key, fillCache = true)
+
+  private[common] def getUncached(columnFamily: String, key: Array[Byte]): Option[Array[Byte]] =
+    readKey(columnFamily, key, fillCache = false)
+
+  private def readKey(columnFamily: String, key: Array[Byte], fillCache: Boolean): Option[Array[Byte]] =
+    withNativeHandle("get") {
+      val value = Option(OpenIvmRocksDBMemory.get(dbHandle, columnFamily, cf(columnFamily), key, fillCache))
+      value.foreach(bytes =>
+        OpenIvmMetrics.recordColumnFamilyRead(columnFamily, key.length.toLong + bytes.length.toLong)
+      )
+      value
+    }
 
   /** Whether any key lies in `[from, until)`, read without its value. A family the store lacks holds none. */
   private[common] def anyKeyInRange(columnFamily: String, from: Array[Byte], until: Array[Byte]): Boolean =
@@ -1891,8 +1901,8 @@ final class OpenIvmRocksDB(
     if (keys.isEmpty) return Seq.empty
     withNativeHandle("multi_get") {
       val handles = java.util.Collections.nCopies(keys.size, cf(columnFamily))
-      dbHandle
-        .multiGetAsList(handles, keys.map(_.clone()).asJava)
+      OpenIvmRocksDBMemory
+        .multiGet(dbHandle, columnFamily, handles, keys.map(_.clone()).asJava)
         .asScala
         .map { value =>
           Option(value).foreach(bytes => OpenIvmMetrics.recordColumnFamilyRead(columnFamily, bytes.length.toLong))
@@ -1988,6 +1998,9 @@ final class OpenIvmRocksDB(
   def currentVersion: Long = withNativeHandle("current_version") {
     versionValue
   }
+
+  private[rocksdb] def memtableBytes: Long =
+    withNativeHandle("memtable_bytes")(dbHandle.getAggregatedLongProperty("rocksdb.size-all-mem-tables"))
 
   def load(): Long = withNativeHandle("load") {
     versionValue

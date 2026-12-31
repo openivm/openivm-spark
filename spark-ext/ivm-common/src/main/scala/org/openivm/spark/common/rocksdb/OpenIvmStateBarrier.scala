@@ -136,9 +136,9 @@ private[openivm] object OpenIvmStateBarrier {
 
   /** An owned refresh admission. Admission waits out captures that are already
     * queued (as a barrier read would) but then holds nothing. The ticket takes
-    * the root read barrier only when its thread first mutates state under the
-    * root, and keeps that hold until the ticket closes, so a capture observes
-    * either every state write of the refresh or none of them. Until then the
+    * the root read barrier only when its thread first mutates recovery state
+    * under the root, and keeps that hold until the ticket closes, so a capture
+    * observes either every recovery-state write of the refresh or none of them. Until then the
     * ticket is not an active mutation, so captures requested by other views are
     * neither delayed by nor waiting for it.
     *
@@ -347,7 +347,7 @@ private[openivm] object OpenIvmStateBarrier {
 
   private def withRootMutation[A](state: RootState, diagnostic: Boolean, durable: Boolean)(body: => A): A = {
     val ticket = ticketFor(state)
-    if (ticket == null) withRead(state)(withMutationTracking(state, diagnostic, durable)(body))
+    if (ticket == null || diagnostic) withRead(state)(withMutationTracking(state, diagnostic, durable)(body))
     else {
       markDirty(ticket)
       withMutationTracking(state, diagnostic, durable)(body)
@@ -366,7 +366,8 @@ private[openivm] object OpenIvmStateBarrier {
       state.trackingEnabled = state.trackingEnabled || trackingEnabled(spark)
       val observer = writeObserverForTesting
       if (writer && observer != null && state.trackingEnabled) observer(state.path.toString, true)
-      withRootMutation(state, diagnostic = false, durable = writer)(body)
+      if (writer) withRootMutation(state, diagnostic = false, durable = true)(body)
+      else withRead(state)(body)
     } else body
 
   /** [[withMutation]] for a body whose every state change is a write to a RocksDB store under the root. Those writes
@@ -417,7 +418,11 @@ private[openivm] object OpenIvmStateBarrier {
   }
 
   // Stores whose rows are read only to report on past commands, never to maintain or recover a view.
-  private val DiagnosticStores = Set("refresh_profile/rocksdb", "refresh_sql_log/rocksdb")
+  private val DiagnosticStores = Set(
+    "refresh_profile/rocksdb",
+    "refresh_sql_log/rocksdb",
+    org.openivm.spark.common.RefreshProfileCatalog.LocalPhases
+  )
 
   private def diagnosticStore(state: RootState, dbPath: String): Boolean = {
     val path = Paths.get(dbPath).toAbsolutePath.normalize()

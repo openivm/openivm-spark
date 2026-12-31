@@ -1,6 +1,5 @@
 package org.openivm.spark.commands
 
-import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.{AnalysisException, SparkSession}
 import org.apache.spark.sql.catalyst.{FunctionIdentifier, TableIdentifier}
 import org.apache.spark.sql.catalyst.analysis.{
@@ -15,8 +14,8 @@ import org.apache.spark.sql.catalyst.expressions.Attribute
 import org.apache.spark.sql.catalyst.plans.logical.{LocalRelation, LogicalPlan, SubqueryAlias, View}
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.connector.catalog.{FunctionCatalog, Identifier}
-import org.apache.spark.sql.delta.DeltaLog
 import org.apache.spark.sql.execution.datasources.LogicalRelation
+import org.apache.spark.sql.sources.{BaseRelation, TableScan}
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.types.StructType
 import org.openivm.spark.common._
@@ -43,12 +42,12 @@ import scala.util.Try
  * resolve the view's name to.
  *
  * A dry run never creates or drops anything in a user's catalog (#356). A
- * stand-in is an empty Delta table at a scratch path of this driver, outside
- * every database, and only a dry run's analysis reads it: [[ResolveDryRunStandIns]]
- * resolves a name the catalog does not have to it, under a catalog identity with
- * that name, so [[MvCommandHelper.collectSourceSchemas]] sees the upstream view as
- * a named Delta source. A temp view would not do: it is inlined during analysis
- * and never surfaces as a named source. A name the catalog has is read as it is.
+ * stand-in is an in-memory, schema-only Delta-shaped relation. Only a dry run's
+ * analysis resolves the missing name to it, so
+ * [[MvCommandHelper.collectSourceSchemas]] sees the upstream view as a named
+ * Delta source without creating a table, state, or file. A temp view would not
+ * do: it is inlined during analysis and never surfaces as a named source. A name
+ * the catalog has is read as it is.
  */
 object DryRunMvRegistry {
   private val StubProperty = "openivm.dryRun.stub"
@@ -56,19 +55,13 @@ object DryRunMvRegistry {
   /** Unique keys EXPLAIN derived for each stub, by the token its table properties carry. */
   private val derivedKeys = new java.util.concurrent.ConcurrentHashMap[String, Seq[Seq[String]]]()
 
-  private final case class StandIn(identifier: TableIdentifier, path: String)
+  private final case class StandIn(identifier: TableIdentifier, schema: StructType, token: String)
 
   /** Stand-ins by the lower-cased catalog, database and table name they answer to. */
   private val standIns = new java.util.concurrent.ConcurrentHashMap[String, StandIn]()
 
   // How many dry runs this thread is inside: only their analysis resolves stand-ins.
   private val dryRuns = new ThreadLocal[Integer] { override def initialValue(): Integer = 0 }
-
-  private lazy val scratch: java.io.File = {
-    val dir = java.nio.file.Files.createTempDirectory("openivm-dry-run-").toFile
-    sys.addShutdownHook(org.apache.commons.io.FileUtils.deleteQuietly(dir))
-    dir
-  }
 
   /** Runs `body` as a dry run, whose analysis reads the stand-ins registered so far. */
   def dryRun[A](body: => A): A = {
@@ -110,14 +103,8 @@ object DryRunMvRegistry {
       if (!MvCatalog.relationExists(spark, MvCommandHelper.sqlIdent(name)))
         key(spark, name.catalog.toSeq ++ name.database.toSeq :+ name.table).foreach { case (standIn, identifier) =>
           val token = java.util.UUID.randomUUID().toString
-          val path  = new java.io.File(scratch, token).toURI.toString
-          // A Delta table, like the view it stands in for, so any dry run reads it as it reads a view.
-          spark.sql(
-            s"CREATE TABLE delta.`${path.replace("`", "``")}` (${schema.toDDL}) USING DELTA " +
-              s"TBLPROPERTIES ('delta.enableChangeDataFeed' = 'true', '$StubProperty' = '$token')"
-          )
           derivedKeys.put(token, keys)
-          standIns.put(standIn, StandIn(identifier, path))
+          standIns.put(standIn, StandIn(identifier, schema, token))
         }
     catch {
       case _: Throwable => ()
@@ -128,26 +115,28 @@ object DryRunMvRegistry {
   private[commands] def standIn(spark: SparkSession, parts: Seq[String]): Option[LogicalPlan] =
     if (!active) None
     else
-      key(spark, parts).flatMap { case (name, _) => Option(standIns.get(name)) }.flatMap { standIn =>
-        Try {
-          val log      = DeltaLog.forTable(spark, new Path(standIn.path))
-          val snapshot = log.update()
-          val table = CatalogTable(
-            identifier = standIn.identifier,
-            tableType = CatalogTableType.EXTERNAL,
-            storage = CatalogStorageFormat.empty.copy(locationUri = Some(new java.net.URI(standIn.path))),
-            schema = snapshot.schema,
-            provider = Some("delta"),
-            properties = snapshot.metadata.configuration
-          )
-          LogicalRelation(log.createRelation(Nil, Some(snapshot), Some(table), false)).copy(catalogTable = Some(table))
-        }.toOption
+      key(spark, parts).flatMap { case (name, _) => Option(standIns.get(name)) }.map { standIn =>
+        val table = CatalogTable(
+          identifier = standIn.identifier,
+          tableType = CatalogTableType.EXTERNAL,
+          storage = CatalogStorageFormat.empty,
+          schema = standIn.schema,
+          provider = Some("delta"),
+          properties = Map("delta.enableChangeDataFeed" -> "true", StubProperty -> standIn.token)
+        )
+        val relation = new BaseRelation with TableScan {
+          override val sqlContext: org.apache.spark.sql.SQLContext = spark.sqlContext
+          override def schema: StructType                          = standIn.schema
+          override def buildScan(): org.apache.spark.rdd.RDD[org.apache.spark.sql.Row] =
+            spark.sparkContext.emptyRDD[org.apache.spark.sql.Row]
+        }
+        LogicalRelation(relation).copy(catalogTable = Some(table))
       }
 
   /** Forgets the stand-in registered for `name`, which CREATE is about to give a relation. */
   private[commands] def forget(spark: SparkSession, name: TableIdentifier): Unit =
     key(spark, name.catalog.toSeq ++ name.database.toSeq :+ name.table).foreach { case (standIn, _) =>
-      standIns.remove(standIn)
+      Option(standIns.remove(standIn)).foreach(stub => derivedKeys.remove(stub.token))
     }
 
   /** The unique keys EXPLAIN derived for the stub with these table properties. */
@@ -333,7 +322,8 @@ object MvDryCompile {
           Seq.empty,
           outputSchema,
           analyzed,
-          analyzed
+          analyzed,
+          clockWindow = DeltaInputs.rejectedClock(spark, analyzed, qualNames, properties)
         )
       case _ =>
     }

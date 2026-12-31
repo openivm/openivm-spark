@@ -16,7 +16,7 @@ import org.apache.spark.sql.catalyst.parser.ParserInterface
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.types.DataType
 import org.apache.spark.sql.types.StructType
-import org.openivm.spark.common.FeatureGate
+import org.openivm.spark.common.{FeatureGate, MvCatalog}
 import org.openivm.spark.parser.gen.IvmSqlBaseLexer
 import org.openivm.spark.parser.gen.IvmSqlBaseParser
 
@@ -148,6 +148,25 @@ class IvmParser(session: SparkSession, override protected val delegate: ParserIn
       case Some(errorMsg) =>
         throw SparkParserCompat.parseException(sqlText, errorMsg)
       case None =>
+        val create                = tree.createMaterializedView()
+        val sessionValidateOnly   = FeatureGate.validateOnly(session)
+        val statementValidateOnly = create != null && create.validationOnlyClause() != null
+        if (sessionValidateOnly && create != null && !statementValidateOnly)
+          throw SparkParserCompat.parseException(
+            sqlText,
+            s"${FeatureGate.ValidateOnlyKey}=true requires VALIDATE ONLY on each CREATE MATERIALIZED VIEW statement; " +
+              "unmarked CREATE is refused to prevent concurrent real work from being swallowed"
+          )
+        if (statementValidateOnly && !sessionValidateOnly)
+          throw SparkParserCompat.parseException(
+            sqlText,
+            s"VALIDATE ONLY requires ${FeatureGate.ValidateOnlyKey}=true"
+          )
+        if (statementValidateOnly && MvCatalog.listReadOnly(session).nonEmpty)
+          throw SparkParserCompat.parseException(
+            sqlText,
+            s"${FeatureGate.ValidateOnlyKey} requires a dedicated SparkSession with no registered materialized views"
+          )
         IvmAstBuilder.buildPlan(session, delegate, sqlText, tree)
     }
   }
@@ -170,15 +189,15 @@ private object IvmParser {
    */
   val IvmKeyword: Pattern = Pattern.compile(
     "\\A(?:" +
-      "explain\\s+create\\s+(?:or\\s+replace\\s+)?materialized\\s+view|" +
-      "show\\s+refresh\\s+sql\\s+for\\s+create\\s+(?:or\\s+replace\\s+)?materialized\\s+view|" +
-      "create\\s+or\\s+replace\\s+materialized\\s+view|" +
+      "explain\\s+create\\s+(?:or\\s+(?:replace|refresh)\\s+)?materialized\\s+view|" +
+      "show\\s+refresh\\s+sql\\s+for\\s+create\\s+(?:or\\s+(?:replace|refresh)\\s+)?materialized\\s+view|" +
+      "create\\s+or\\s+(?:replace|refresh)\\s+materialized\\s+view|" +
       "(?:create|refresh|alter|drop|verify)\\s+materialized\\s+view|" +
       "show\\s+openivm\\s+refresh\\s+profile|" +
       "show\\s+openivm\\s+refresh\\s+eligibility|" +
       "show\\s+openivm\\s+query\\s+log|" +
       "show\\s+openivm\\s+insights|" +
-      "openivm\\s+insights\\s+(?:begin|end|annotate|release)" +
+      "openivm\\s+insights\\s+(?:begin|end|annotate|release|for)" +
       ")\\b",
     Pattern.CASE_INSENSITIVE
   )

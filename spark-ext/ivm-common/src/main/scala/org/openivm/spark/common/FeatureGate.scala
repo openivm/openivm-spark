@@ -394,6 +394,8 @@ object FeatureGate {
     */
   val FreshSnapshotOnExpiredSkipKey: String            = "spark.openivm.deltaInputs.freshSnapshotOnExpiredSkip.enabled"
   val DeltaInputsSkipChangeCommitsDatabasesKey: String = "spark.openivm.deltaInputs.skipChangeCommits.databases"
+  val SkipOnResetKey: String                           = "spark.openivm.deltaInputs.skipChangeCommits.onReset"
+  val SkipAcceptResetKey: String                       = "spark.openivm.deltaInputs.skipChangeCommits.acceptReset"
 
   /** Capture a Spark `EXPLAIN FORMATTED` physical plan per executed refresh
     * statement, recorded alongside the SQL in the query log. Default OFF so it
@@ -698,13 +700,12 @@ object FeatureGate {
     */
   val AllowNonDeterministicKey: String = "spark.openivm.create.allowNonDeterministic"
 
-  /** Let `EXPLAIN CREATE MATERIALIZED VIEW` and `SHOW REFRESH SQL FOR CREATE MATERIALIZED VIEW` register an empty
-    * stand-in for the view they compile, so a later dry run can read a view that was only explained, as a dbt DAG
-    * checked in dependency order does. A stand-in is an empty Delta table at a scratch path of the driver, outside
-    * every database, and only a dry run resolves the view's name to it, while the catalog has nothing by that name.
-    * A dry run never creates or drops anything in the catalog either way. Default OFF. Read from the session conf.
+  /** Let `EXPLAIN CREATE MATERIALIZED VIEW` and `SHOW REFRESH SQL FOR CREATE MATERIALIZED VIEW` register an
+    * in-memory schema-only stand-in so later dry runs can resolve an upstream view in a dbt DAG. The stand-in is
+    * visible only to dry-run analysis and writes no table, state, or file. Default OFF. Read from the session conf.
     */
   val ExplainStandInsKey: String = "spark.openivm.explain.standIns"
+  val ValidateOnlyKey: String    = "spark.openivm.validateOnly"
 
   /** Whether CREATE may maintain a view that reads the clock as CLOCK_WINDOW_RECOMPUTE when no exact clocked strategy
     * accepts it. When false, such a view gets the verdict it had without that strategy; views already created with it
@@ -1038,7 +1039,7 @@ object FeatureGate {
     boolConf(spark.sparkContext.getConf, FuseScratchCascadeCacheEnabledKey, default = false)
 
   def profileRefreshEnabled(spark: SparkSession): Boolean =
-    boolConf(spark.sparkContext.getConf, ProfileRefreshKey, default = false)
+    spark.conf.getOption(ProfileRefreshKey).fold(profileRefreshEnabled(spark.sparkContext.getConf))(_.trim.toBoolean)
 
   def profileRefreshEnabled(conf: SparkConf): Boolean =
     boolConf(conf, ProfileRefreshKey, default = false)
@@ -1316,11 +1317,18 @@ object FeatureGate {
       .orElse(spark.sparkContext.getConf.getOption(AllowNonDeterministicKey))
       .exists(_.trim.equalsIgnoreCase("true"))
 
-  def explainStandIns(spark: SparkSession): Boolean =
+  def validateOnly(spark: SparkSession): Boolean =
     spark.conf
-      .getOption(ExplainStandInsKey)
-      .orElse(spark.sparkContext.getConf.getOption(ExplainStandInsKey))
+      .getOption(ValidateOnlyKey)
+      .orElse(spark.sparkContext.getConf.getOption(ValidateOnlyKey))
       .exists(_.trim.equalsIgnoreCase("true"))
+
+  def explainStandIns(spark: SparkSession): Boolean =
+    validateOnly(spark) ||
+      spark.conf
+        .getOption(ExplainStandInsKey)
+        .orElse(spark.sparkContext.getConf.getOption(ExplainStandInsKey))
+        .exists(_.trim.equalsIgnoreCase("true"))
 
   def clockWindowEnabled(spark: SparkSession): Boolean =
     spark.conf

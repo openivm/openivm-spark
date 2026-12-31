@@ -95,6 +95,10 @@ private[spark] object CdfCreateSnapshots {
       tracked: Boolean
   )
 
+  private[commands] def snapshotTempViewName(source: Source): String =
+    "openivm_source_snapshot_" +
+      MaintenanceBuild.sha256(Seq(path(source.dataPath), source.tableId, source.version.toString)).take(32)
+
   /** A snapshot of `source` that lacks a column the plan reads, or types it otherwise than the cut captured, as after
     * that column was retyped, renamed or dropped since the snapshot.
     */
@@ -126,6 +130,8 @@ private[spark] object CdfCreateSnapshots {
     /** This cut with the input `name` read as `rows` and every other input read as before. */
     private[commands] def withInput(name: String, rows: () => DataFrame): Captured =
       new Captured(sources, locked, emptySources - name, retained + (name -> rows), previous, paths)
+
+    private[commands] def readsOnlySnapshots: Boolean = retained.isEmpty
 
     private[commands] def hasLogicalInputs: Boolean = previous.nonEmpty
 
