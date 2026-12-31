@@ -3617,12 +3617,14 @@ the command waits for whole-engine publication before returning successfully.
 
 With filesystem V2 state sync, the optional index has its own RocksDB store.
 Its checkpoint is referenced by the V2 ZIP and backed by immutable objects
-under `.openivm-state-sync/append-index-objects-v1` at the same destination.
+under `.openivm-state-sync/append-index-objects-v2/<generation>/<sha256>`.
 Back up and restore the entire state-sync root, not just `snapshot.zip`.
 A fresh restore verifies the referenced bytes before installing local state;
 a missing or invalid object fails the restore. Do not delete objects manually:
-multiple retained generations may refer to the same bytes. The prototype
-retains these objects rather than collecting them. Guarded SQL publication
+multiple retained generations may refer to the same bytes. Each publication
+can reuse objects from its immediate predecessor. Retirement uses the verified
+inventories in retained V2 archives and the state-sync deletion policy, grace
+period and per-publication budget. Guarded SQL publication
 still embeds the complete checkpoint in its archive.
 
 ## Refresh file sizing

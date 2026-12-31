@@ -6,7 +6,6 @@ import java.io.{
   DataInputStream,
   DataOutputStream,
   File,
-  FileNotFoundException,
   IOException,
   InputStream,
   OutputStream
@@ -23,7 +22,8 @@ import scala.jdk.CollectionConverters._
 /** V2 ZIP transport for a captured append-index. The caller owns the immutable capture and discards a failed stage. */
 object AppendIndexSidecars {
   private val Descriptor = ".openivm-append-index-sidecars"
-  private val Version    = 1
+  private val Version    = 2
+  val ObjectsDirectory   = "append-index-objects-v2"
   private val MaxListing = 32L * 1024 * 1024
   private val Inline     = 1024
   private val View       = "(?:[A-Za-z0-9_-]{1,255}|sha256\\.[0-9a-f]{64})".r.pattern
@@ -57,9 +57,11 @@ object AppendIndexSidecars {
       throw new OpenIvmSnapshotArchive.ArchiveTooLarge
 
   private final case class Scope(fs: FileSystem, root: Path) {
-    def path(digest: String): Path = new Path(root, s"append-index-objects-v1/${digest.take(2)}/$digest")
+    def path(ref: Ref): Path = new Path(root, s"$ObjectsDirectory/${ref.name}")
   }
-  private final case class Ref(length: Long, digest: String)
+  private final case class Ref(length: Long, digest: String, generation: String) {
+    def name: String = s"$generation/$digest"
+  }
   private final case class TableId(
       scope: Scope,
       name: String,
@@ -71,8 +73,8 @@ object AppendIndexSidecars {
 
   // Bounded receipts assume the dedicated immutable namespace is not externally deleted or modified. Only RocksDB
   // immutable, numbered table/blob files reuse a local identity. Copied checkpoints fall back to hashing the file.
-  private val tables  = mutable.LinkedHashMap.empty[TableId, Ref]
-  private val objects = mutable.LinkedHashMap.empty[(Scope, Ref), Unit]
+  private val tables      = mutable.LinkedHashMap.empty[TableId, String]
+  private val inventories = mutable.LinkedHashMap.empty[Scope, (String, Map[String, Ref])]
 
   private def remember[K, V](cache: mutable.LinkedHashMap[K, V], key: K, value: V): Unit = synchronized {
     cache.remove(key)
@@ -104,53 +106,74 @@ object AppendIndexSidecars {
   }
 
   private def verify(scope: Scope, ref: Ref, out: Option[OutputStream]): Unit = {
-    val in = scope.fs.open(scope.path(ref.digest))
+    val in = scope.fs.open(scope.path(ref))
     try transfer(in, out, ref)
     finally in.close()
   }
 
-  private def publish(scope: Scope, path: LocalPath, name: String, attrs: BasicFileAttributes): Ref = {
+  private def publish(
+      scope: Scope,
+      path: LocalPath,
+      name: String,
+      attrs: BasicFileAttributes,
+      generation: String,
+      previous: Map[String, Ref],
+      current: mutable.Map[String, Ref]
+  ): Ref = {
     val identity = tableId(scope, name, attrs)
-    identity.flatMap(key => synchronized(tables.get(key))).getOrElse {
-      val ref = Ref(attrs.size(), OpenIvmSnapshotArchive.sha256(path.toFile))
-      if (!synchronized(objects.contains(scope -> ref))) {
-        val target = scope.path(ref.digest)
-        val found =
-          try Some(scope.fs.open(target))
-          catch { case _: FileNotFoundException => None }
-        found match {
-          case Some(in) =>
-            try transfer(in, None, ref)
-            finally in.close()
-          case None =>
-            // No overwrite or retry after an ambiguous create/close. A partial orphan is never referenced or repaired.
-            val out = scope.fs.create(target, false)
-            try {
-              val in = Files.newInputStream(path)
-              try transfer(in, Some(out), ref)
-              finally in.close()
-            } finally out.close()
-            verify(scope, ref, None)
-        }
-        remember(objects, scope -> ref, ())
-      }
-      identity.foreach(key => remember(tables, key, ref))
-      ref
+    val digest = identity.flatMap(key => synchronized(tables.get(key))).getOrElse {
+      val value = OpenIvmSnapshotArchive.sha256(path.toFile)
+      identity.foreach(key => remember(tables, key, value))
+      value
     }
+    current.getOrElseUpdate(
+      digest,
+      previous
+        .get(digest)
+        .filter(_.length == attrs.size())
+        .getOrElse {
+          val ref = Ref(attrs.size(), digest, generation)
+          val out = scope.fs.create(scope.path(ref), false)
+          try {
+            val in = Files.newInputStream(path)
+            try transfer(in, Some(out), ref)
+            finally in.close()
+          } finally out.close()
+          verify(scope, ref, None)
+          ref
+        }
+    )
   }
 
-  def pack(fs: FileSystem, control: Path, capture: File, files: Seq[File]): Seq[File] = {
+  private def receipt(scope: Scope, generation: String, refs: Map[String, Ref]): Unit = synchronized {
+    inventories.remove(scope)
+    inventories.put(scope, generation -> refs)
+    if (inventories.size > 16) inventories.remove(inventories.head._1)
+    ()
+  }
+
+  def pack(
+      fs: FileSystem,
+      control: Path,
+      capture: File,
+      files: Seq[File],
+      generation: String,
+      parent: Option[String]
+  ): (Seq[File], () => Unit) = {
     val root                = capture.toPath
     val named               = files.map(file => logical(root, file.toPath) -> file)
     val (indexes, ordinary) = named.partition(e => index(e._1))
     if (named.exists(e => descriptor(e._1))) invalid("reserved descriptor in capture")
-    if (indexes.isEmpty) return files
+    if (indexes.isEmpty) return files -> (() => ())
     if (named.iterator.map(_._1).toSet.size != files.size) invalid("duplicate capture entry")
     val original = OpenIvmSnapshotArchive.inventory(files)
     budget(original.files, original.bytes)
     val rawBytes = ordinary.iterator.map(_._2.length()).sum
     val listing  = root.resolve(Descriptor)
     val scope    = Scope(fs, fs.makeQualified(control))
+    val previous = synchronized(inventories.get(scope).collect { case (id, refs) if parent.contains(id) => refs })
+      .getOrElse(Map.empty[String, Ref])
+    val current  = mutable.Map.empty[String, Ref]
     val realRoot = root.toRealPath()
     val out = new DataOutputStream(
       new BufferedOutputStream(Files.newOutputStream(listing, StandardOpenOption.CREATE_NEW))
@@ -176,22 +199,35 @@ object AppendIndexSidecars {
             if (in.read() != -1) invalid("capture changed")
           } finally in.close()
           out.write(bytes)
-        } else out.writeUTF(publish(scope, path, name, attrs).digest)
+        } else {
+          val ref = publish(scope, path, name, attrs, generation, previous, current)
+          out.writeUTF(ref.generation)
+          out.writeUTF(ref.digest)
+        }
         if (out.size() > MaxListing) throw new OpenIvmSnapshotArchive.ArchiveTooLarge
       }
     } finally out.close()
     budget(ordinary.size + 1L, rawBytes + Files.size(listing))
-    ordinary.map(_._2) :+ listing.toFile
+    (ordinary.map(_._2) :+ listing.toFile) -> (() => receipt(scope, generation, current.toMap))
   }
 
-  def restore(fs: FileSystem, control: Path, staged: File, include: String => Boolean): Unit = {
+  def restore(
+      fs: FileSystem,
+      control: Path,
+      staged: File,
+      generation: String,
+      include: String => Boolean,
+      reference: String => Unit = _ => (),
+      rememberVerified: Boolean = true
+  ): Unit = {
     val root    = staged.toPath
     val listing = root.resolve(Descriptor)
     if (Files.notExists(listing, LinkOption.NOFOLLOW_LINKS)) return
     if (!Files.isRegularFile(listing, LinkOption.NOFOLLOW_LINKS) || Files.size(listing) > MaxListing)
       invalid("invalid descriptor")
-    val scope = Scope(fs, fs.makeQualified(control))
-    val in    = new DataInputStream(new BufferedInputStream(Files.newInputStream(listing)))
+    val scope    = Scope(fs, fs.makeQualified(control))
+    val verified = mutable.Map.empty[String, Ref]
+    val in       = new DataInputStream(new BufferedInputStream(Files.newInputStream(listing)))
     try {
       if (in.readInt() != Version) invalid("unknown descriptor version")
       val ordinary = in.readInt()
@@ -240,9 +276,14 @@ object AppendIndexSidecars {
         val ref =
           if (inline.isDefined) None
           else {
+            val owner = in.readUTF()
+            if (!OpenIvmSnapshotObjects.Namespace.pattern.matcher(owner).matches() || owner > generation)
+              invalid("invalid object generation")
             val digest = in.readUTF()
             if (!Hex.matcher(digest).matches()) invalid("invalid object digest")
-            Some(Ref(length, digest))
+            val value = Ref(length, digest, owner)
+            reference(value.name)
+            Some(value)
           }
         if (include(name)) {
           val path = root.resolve(name)
@@ -253,9 +294,9 @@ object AppendIndexSidecars {
             ref.foreach(value => verify(scope, value, Some(out)))
           } finally out.close()
           ref.foreach { value =>
-            remember(objects, scope -> value, ())
+            verified.put(value.digest, value)
             val attrs = Files.readAttributes(path, classOf[BasicFileAttributes], LinkOption.NOFOLLOW_LINKS)
-            tableId(scope, name, attrs).foreach(key => remember(tables, key, value))
+            tableId(scope, name, attrs).foreach(key => remember(tables, key, value.digest))
           }
         }
         i += 1
@@ -263,5 +304,6 @@ object AppendIndexSidecars {
       if (in.read() != -1) invalid("trailing descriptor bytes")
     } finally in.close()
     Files.delete(listing)
+    if (rememberVerified) receipt(scope, generation, verified.toMap)
   }
 }

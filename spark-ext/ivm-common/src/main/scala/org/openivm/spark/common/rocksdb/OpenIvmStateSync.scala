@@ -2640,7 +2640,8 @@ object OpenIvmStateSync {
           local,
           name => AppendIndexSidecars.descriptor(name) || include(name)
         )(archive => fs.copyToLocalFile(false, remote, new Path(archive.getAbsolutePath), true))
-        AppendIndexSidecars.restore(fs, new Path(remoteRoot, ".openivm-state-sync"), local, include)
+        AppendIndexSidecars
+          .restore(fs, new Path(remoteRoot, ".openivm-state-sync"), local, snapshotRoot.getName, include)
       }
       return true
     }
@@ -2677,7 +2678,8 @@ object OpenIvmStateSync {
       objects: Option[OpenIvmSnapshotObjects.Writer],
       contents: Option[OpenIvmIncrementalSnapshot.Inventory] = None,
       stores: Map[String, StoreRecord] = Map.empty,
-      tables: Map[String, String] = Map.empty
+      tables: Map[String, String] = Map.empty,
+      sidecarsCommitted: () => Unit = () => ()
   )
 
   /** What an object listing found: every V3 object, and those no retained generation and no newer snapshot references,
@@ -2751,6 +2753,9 @@ object OpenIvmStateSync {
     if (Option(collectionTenures.put(destination, namedUnder)).exists(_ != namedUnder)) {
       collectionMarks.remove(destination)
       objectListings.remove(destination)
+      val sidecars = new Path(controlRoot, AppendIndexSidecars.ObjectsDirectory).toString
+      collectionMarks.remove(sidecars)
+      objectListings.remove(sidecars)
     }
     writer.foreach { lease =>
       val root = OpenIvmStateBarrier.root(spark)
@@ -2804,7 +2809,8 @@ object OpenIvmStateSync {
       Some(objects),
       incremental,
       confirmed,
-      Some(fs -> controlRoot)
+      Some(fs -> controlRoot),
+      lineage(OpenIvmStateBarrier.root(spark), uri).flatten.filter(committed.sorted.lastOption.contains)
     ) { (archive, packed, onCommitted) =>
       try {
         publishSnapshot(
@@ -2859,7 +2865,8 @@ object OpenIvmStateSync {
       objects: Option[OpenIvmSnapshotObjects.Writer],
       incremental: Boolean,
       confirmed: Option[Confirmed] = None,
-      sidecarDestination: Option[(FileSystem, Path)] = None
+      sidecarDestination: Option[(FileSystem, Path)] = None,
+      sidecarParent: Option[String] = None
   )(
       consume: (File, PackedArchive, () => Unit) => Unit
   ): Unit = {
@@ -3077,14 +3084,22 @@ object OpenIvmStateSync {
             packIncremental()
           } else
             try {
-              val archiveFiles = sidecarDestination.fold(files) { case (fs, control) =>
-                AppendIndexSidecars.pack(fs, control, capture, files)
+              val (archiveFiles, committed) = sidecarDestination.fold(files -> (() => ())) { case (fs, control) =>
+                AppendIndexSidecars.pack(fs, control, capture, files, generation, sidecarParent)
               }
               val archiveInventory =
                 if (archiveFiles eq files) inventory else OpenIvmSnapshotArchive.inventory(archiveFiles)
               val checksum =
                 OpenIvmSnapshotArchive.pack(capture, archiveFiles, archive, beforeCopy, Some(archiveInventory))
-              PackedArchive(checksum, archive.length(), capturedMutationGeneration, capturedEvidence, inventory, None)
+              PackedArchive(
+                checksum,
+                archive.length(),
+                capturedMutationGeneration,
+                capturedEvidence,
+                inventory,
+                None,
+                sidecarsCommitted = committed
+              )
             } catch {
               // Even when the expanded inventory fits, incompressible bytes plus ZIP framing can cross the cap.
               case _: OpenIvmSnapshotArchive.ArchiveTooLarge if objects.isDefined =>
@@ -3097,6 +3112,7 @@ object OpenIvmStateSync {
       }
       val onCommitted = () => {
         published = true
+        packed.sidecarsCommitted()
         // V3 collection can still invalidate this generation before publishOnce returns.
         if (packed.contents.isEmpty) OpenIvmStateBarrier.publishedEvidence(spark, packed.evidenceGeneration)
         lastPublicationNanos.put(canonicalLocalRoot(spark), System.nanoTime() - publicationStarted)
@@ -3414,8 +3430,25 @@ object OpenIvmStateSync {
         }
       }
       val collected = collectObjects(fs, controlRoot, retained, writer, graceMs, confirmedKey, deleteObjects)
+      val remaining =
+        (maxObjectDeletesForTesting.getOrElse(MaxObjectDeletesPerPublish).toLong - collected.objects).toInt
+      val sidecars = collectObjects(
+        fs,
+        controlRoot,
+        committed.filterNot(expired.contains),
+        writer,
+        graceMs,
+        None,
+        deleteObjects,
+        sidecarBudget = Some(remaining)
+      )
       deletedPaths += collected.objects + collected.directories
-      PruneResult(deletedPaths, None, collected.objects, collected.census)
+      PruneResult(
+        deletedPaths + sidecars.objects + sidecars.directories,
+        None,
+        collected.objects + sidecars.objects,
+        collected.census
+      )
     } catch {
       case NonFatal(error) =>
         log.warn(s"openivm state-sync: cannot prune old snapshot generations: $error")
@@ -3496,10 +3529,12 @@ object OpenIvmStateSync {
       writer: Option[StateSyncWriterLease],
       graceMs: Long,
       confirmedKey: Option[String],
-      deleteObjects: Boolean
+      deleteObjects: Boolean,
+      sidecarBudget: Option[Int] = None
   ): Collected = {
-    val objectsRoot = new Path(controlRoot, "objects-v3")
-    val destination = controlRoot.toString
+    val sidecars    = sidecarBudget.isDefined
+    val objectsRoot = new Path(controlRoot, if (sidecars) AppendIndexSidecars.ObjectsDirectory else "objects-v3")
+    val destination = if (sidecars) objectsRoot.toString else controlRoot.toString
     val now         = collectionTime()
     val marks       = collectionMarks.computeIfAbsent(destination, _ => new ConcurrentHashMap[String, java.lang.Long]())
     val listing     = !listingCurrent(destination, now)
@@ -3520,6 +3555,7 @@ object OpenIvmStateSync {
         if confirmedGenerations.replace(key, confirmed, confirmed.copy(trusted = false))
       } log.warn(s"openivm state-sync: generation ${confirmed.generation} at $controlRoot $reason")
     if (!fs.exists(objectsRoot)) {
+      if (sidecars) objectListings.put(destination, now)
       distrust("references objects, but no object is left")(_.inventory.objects.nonEmpty)
       return Collected(0L, 0L, None)
     }
@@ -3536,9 +3572,30 @@ object OpenIvmStateSync {
     val commitTimes = retained.flatMap { generation =>
       try {
         val commit = fs.getFileStatus(new Path(new Path(controlRoot, "commits"), s"$generation.commit"))
-        readCommitRecord(fs, commit, generation)
-          .filter(_.incremental)
-          .foreach(proof => keep(new Path(snapshotsRoot, generation), proof.digest))
+        readCommitRecord(fs, commit, generation).foreach { proof =>
+          val snapshot = new Path(snapshotsRoot, generation)
+          if (!sidecars && proof.incremental) keep(snapshot, proof.digest)
+          else if (sidecars && !proof.incremental) {
+            val staged = Files.createTempDirectory("openivm-sidecar-inventory-")
+            try {
+              val zip = new Path(snapshot, "snapshot.zip")
+              if (fs.getFileStatus(zip).getLen != proof.bytes)
+                throw new java.io.IOException("invalid V2 inventory archive length")
+              extractPackedArchive(proof.bytes -> proof.digest, staged.toFile, AppendIndexSidecars.descriptor) {
+                archive => fs.copyToLocalFile(false, zip, new Path(archive.getAbsolutePath), true)
+              }
+              AppendIndexSidecars.restore(
+                fs,
+                controlRoot,
+                staged.toFile,
+                generation,
+                _ => false,
+                name => { live += name; () },
+                rememberVerified = false
+              )
+            } finally org.apache.commons.io.FileUtils.deleteDirectory(staged.toFile)
+          }
+        }
         Some(commit.getModificationTime)
       } catch {
         case error: java.io.IOException if !error.isInstanceOf[java.io.InterruptedIOException] =>
@@ -3560,6 +3617,10 @@ object OpenIvmStateSync {
       .filter(snapshot => !retained.contains(snapshot.getName) && retained.headOption.forall(snapshot.getName > _))
       .foreach { snapshot =>
         val manifest = new Path(snapshot, OpenIvmIncrementalSnapshot.ManifestName)
+        if (sidecars)
+          throw new java.io.IOException(
+            "openivm state-sync: deferring sidecar retirement while a newer snapshot is pending"
+          )
         if (fs.exists(manifest)) {
           val input = fs.open(manifest)
           val bytes =
@@ -3636,7 +3697,7 @@ object OpenIvmStateSync {
       .filter(deletable)
       .toVector
       .sorted
-      .take(maxObjectDeletesForTesting.getOrElse(MaxObjectDeletesPerPublish))
+      .take(sidecarBudget.getOrElse(maxObjectDeletesForTesting.getOrElse(MaxObjectDeletesPerPublish)))
     var deleted = 0L
     due.grouped(DeleteBatch).foreach { batch =>
       writer.foreach(_.beforeDelete())

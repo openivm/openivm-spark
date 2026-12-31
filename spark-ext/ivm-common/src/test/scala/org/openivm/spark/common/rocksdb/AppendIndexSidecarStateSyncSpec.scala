@@ -42,7 +42,7 @@ class AppendIndexSidecarStateSyncSpec extends IncrementalStateSyncFixtures {
   }
 
   private def objectFiles(remote: File): Set[Path] = {
-    val files = Files.walk(control(remote).toPath.resolve("append-index-objects-v1"))
+    val files = Files.walk(control(remote).toPath.resolve(AppendIndexSidecars.ObjectsDirectory))
     try files.iterator().asScala.filter(p => Files.isRegularFile(p) && !p.getFileName.toString.startsWith(".")).toSet
     finally files.close()
   }
@@ -85,6 +85,38 @@ class AppendIndexSidecarStateSyncSpec extends IncrementalStateSyncFixtures {
     newApplication(spark)
     assertReady(spark)
     read(spark, root, "ordinary") shouldBe Map("generation" -> "second")
+  }
+
+  it("retires an abandoned generation's copy without deleting the retained copy of the same digest") {
+    val remote = newDir("sidecar-retirement")
+    val spark  = seeded(remote)
+    OpenIvmStateSync.backupNow(spark)
+    val live = objectFiles(remote).maxBy(Files.size(_))
+    val orphan = live.getParent.getParent
+      .resolve("0000000000000000001-00000000-0000-4000-8000-000000000001")
+      .resolve(live.getFileName)
+    Files.createDirectories(orphan.getParent)
+    Files.copy(live, orphan)
+    val controlPath = new HadoopPath(control(remote).toURI)
+    val fs          = controlPath.getFileSystem(spark.sparkContext.hadoopConfiguration)
+    var now         = System.currentTimeMillis()
+    OpenIvmStateSync.setCollectionClockForTesting(() => now)
+    OpenIvmStateSync.setObjectListingMsForTesting(Some(0L))
+    def collect(): Unit =
+      OpenIvmStateSync.pruneGenerations(fs, controlPath, 2, None, 60000L, deleteObjects = true).failure shouldBe None
+    try {
+      collect()
+      Files.exists(orphan) shouldBe true
+      now += 60001L
+      collect()
+      Files.exists(orphan) shouldBe false
+      Files.exists(live) shouldBe true
+      newApplication(spark)
+      assertReady(spark)
+    } finally {
+      OpenIvmStateSync.setCollectionClockForTesting(null)
+      OpenIvmStateSync.setObjectListingMsForTesting(None)
+    }
   }
 
   Seq("missing", "wrong-content").foreach { fault =>
