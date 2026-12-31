@@ -51,6 +51,7 @@ private[rocksdb] object CdfFinalizationCrashProbe {
       .config("spark.ui.enabled", "false")
       .config("spark.plugins", "org.openivm.spark.plugin.metrics.OpenIvmMetricsPlugin")
       .config("spark.openivm.telemetry.queue.enabled", "true")
+      .config("spark.openivm.telemetry.queue.batchRecords", "64")
       .config("spark.openivm.telemetry.queue.localUri", root.resolve("phase-events").toUri.toString)
       .config("spark.driver.host", "localhost")
       .config("spark.driver.bindAddress", "127.0.0.1")
@@ -150,7 +151,8 @@ private[rocksdb] object CdfFinalizationCrashProbe {
                   .iterator()
                   .asScala
                   .filter(_.getFileName.toString.endsWith(".jsonl"))
-                  .map(path => mapper.readTree(path.toFile))
+                  .flatMap(lines)
+                  .map(line => mapper.readTree(line))
                   .toVector
               } finally paths.close()
             val starts = events.filter(event =>

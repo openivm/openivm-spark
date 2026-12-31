@@ -135,48 +135,7 @@ final class BoundedTelemetryQueue private[telemetry] (
       while (accepting.get() || !queue.isEmpty) {
         val line = queue.poll()
         if (line == null) Thread.sleep(25L)
-        else {
-          val payload = new java.lang.StringBuilder()
-          var valid   = 0
-          var taken   = 0
-          var next    = line
-          while (next != null) {
-            permits.release()
-            taken += 1
-            try {
-              val raw  = if (next.startsWith(LogPrefix)) next.substring(LogPrefix.length) else next
-              val node = json.readTree(raw)
-              if (node == null || !node.isObject) throw new IllegalArgumentException("expected a JSON object")
-              payload.append(json.writeValueAsString(node)).append('\n')
-              valid += 1
-            } catch {
-              case NonFatal(_) => ()
-            }
-            // Only the worker dequeues. Do not wait to fill a batch or add another large record.
-            val head = if (taken < batchRecords) queue.peek() else null
-            next =
-              if (head != null && payload.length.toLong + head.length + 1L <= MaxBatchChars) queue.poll()
-              else null
-          }
-          val invalid      = taken - valid
-          val body         = payload.toString
-          var allPublished = true
-          sinks.foreach { sink =>
-            sink.failures.addAndGet(invalid.toLong)
-            if (valid > 0) {
-              try {
-                sink.writer.record(body)
-                sink.published.addAndGet(valid.toLong)
-              } catch {
-                case NonFatal(_) =>
-                  sink.failures.addAndGet(valid.toLong)
-                  allPublished = false
-              }
-            }
-          }
-          if (allPublished) published.addAndGet(valid.toLong)
-          failures.addAndGet(if (allPublished) invalid.toLong else taken.toLong)
-        }
+        else drainBatch(line)
       }
     } catch {
       case NonFatal(_) =>
@@ -198,6 +157,66 @@ final class BoundedTelemetryQueue private[telemetry] (
         }
       }
     }
+  }
+
+  private def drainBatch(first: String): Unit = {
+    val payload = new java.lang.StringBuilder()
+    var bytes   = 0L
+    var valid   = 0
+    var invalid = 0
+    def flush(): Unit = {
+      val body         = payload.toString
+      var allPublished = true
+      sinks.foreach { sink =>
+        sink.failures.addAndGet(invalid.toLong)
+        if (valid > 0) {
+          try {
+            sink.writer.record(body)
+            sink.published.addAndGet(valid.toLong)
+          } catch {
+            case NonFatal(_) =>
+              sink.failures.addAndGet(valid.toLong)
+              allPublished = false
+          }
+        }
+      }
+      if (allPublished) published.addAndGet(valid.toLong)
+      failures.addAndGet(if (allPublished) invalid.toLong else valid.toLong + invalid)
+      payload.setLength(0)
+      bytes = 0L
+      valid = 0
+      invalid = 0
+    }
+
+    var taken = 0
+    var next  = first
+    while (next != null) {
+      permits.release()
+      val encoded =
+        try {
+          val raw  = if (next.startsWith(LogPrefix)) next.substring(LogPrefix.length) else next
+          val node = json.readTree(raw)
+          if (node == null || !node.isObject) throw new IllegalArgumentException("expected a JSON object")
+          Some(json.writeValueAsString(node))
+        } catch {
+          case NonFatal(_) => None
+        }
+      encoded match {
+        case Some(text) =>
+          val size = text.getBytes(StandardCharsets.UTF_8).length.toLong + 1
+          if (batchRecords > 1 && size > MaxBatchBytes) invalid += 1
+          else {
+            if (valid > 0 && bytes + size > MaxBatchBytes) flush()
+            payload.append(text).append('\n')
+            bytes += size
+            valid += 1
+          }
+        case None => invalid += 1
+      }
+      taken += 1
+      next = if (taken < batchRecords && bytes < MaxBatchBytes) queue.poll() else null
+    }
+    flush()
   }
 
   private def manifestJson(): String = {
@@ -230,16 +249,17 @@ final class BoundedTelemetryQueue private[telemetry] (
 }
 
 object BoundedTelemetryQueue {
-  val EnabledKey              = "spark.openivm.telemetry.queue.enabled"
-  val UriKey                  = "spark.openivm.telemetry.queue.uri"
-  val LocalUriKey             = "spark.openivm.telemetry.queue.localUri"
-  val OneLakeUriKey           = "spark.openivm.telemetry.queue.oneLakeUri"
-  val BatchRecordsKey         = "spark.openivm.telemetry.queue.batchRecords"
-  private val MaxBatchRecords = 128
-  private val MaxBatchChars   = 1024 * 1024
-  val CapacityKey             = "spark.openivm.telemetry.queue.capacity"
-  val MaxCharsKey             = "spark.openivm.telemetry.queue.maxChars"
-  private val LogPrefix       = "OPENIVM_EXECUTION_SPAN "
+  val EnabledKey                  = "spark.openivm.telemetry.queue.enabled"
+  val UriKey                      = "spark.openivm.telemetry.queue.uri"
+  val LocalUriKey                 = "spark.openivm.telemetry.queue.localUri"
+  val OneLakeUriKey               = "spark.openivm.telemetry.queue.oneLakeUri"
+  val BatchRecordsKey             = "spark.openivm.telemetry.queue.batchRecords"
+  private val DefaultBatchRecords = 64
+  private val MaxBatchRecords     = 128
+  private val MaxBatchBytes       = 1024 * 1023
+  val CapacityKey                 = "spark.openivm.telemetry.queue.capacity"
+  val MaxCharsKey                 = "spark.openivm.telemetry.queue.maxChars"
+  private val LogPrefix           = "OPENIVM_EXECUTION_SPAN "
 
   final case class Health(
       accepted: Long,
@@ -340,7 +360,7 @@ object BoundedTelemetryQueue {
           configured.head._1,
           Some(configured.head._2),
           configured.tail,
-          conf.getInt(BatchRecordsKey, 1)
+          conf.getInt(BatchRecordsKey, DefaultBatchRecords)
         )
       )
     }

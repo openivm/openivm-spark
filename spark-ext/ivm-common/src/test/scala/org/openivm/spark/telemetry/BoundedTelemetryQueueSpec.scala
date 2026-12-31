@@ -163,6 +163,36 @@ class BoundedTelemetryQueueSpec extends AnyFunSpec with Matchers {
       q.health.destinations("local").exportFailures shouldBe 1L
     }
 
+    it("splits a backlog by serialized UTF-8 bytes including line delimiters") {
+      val entered = new CountDownLatch(1)
+      val release = new CountDownLatch(1)
+      val objects = new java.util.concurrent.CopyOnWriteArrayList[String]()
+      val writer = new BoundedTelemetryQueue.Writer {
+        override def record(body: String): Unit = {
+          objects.add(body)
+          entered.countDown()
+          release.await()
+        }
+        override def manifest(value: String): Unit = ()
+      }
+      val q     = new BoundedTelemetryQueue(8, 1200000, writer, batchRecords = 64)
+      val large = """{"v":"""" + ("\u754c" * 174760) + """"}"""
+      try {
+        q.offer("{}") shouldBe true
+        entered.await(10, TimeUnit.SECONDS) shouldBe true
+        val oversized = """{"v":"""" + ("\u754c" * 350000) + """"}"""
+        Seq(large, oversized, large, "{}").foreach(line => q.offer(line) shouldBe true)
+      } finally release.countDown()
+      q.shutdown(10000) shouldBe true
+      val bodies = (0 until objects.size()).map(objects.get)
+      bodies.map(_.getBytes(StandardCharsets.UTF_8).length).forall(_ <= 1048576) shouldBe true
+      bodies.map(_.count(_ == '\n')) shouldBe Seq(1, 1, 2)
+      bodies.flatMap(_.split("\\n").toSeq) shouldBe Seq("{}", large, large, "{}")
+      q.health.published shouldBe 4L
+      q.health.exportFailures shouldBe 1L
+      q.health.destinations("local").exportFailures shouldBe 1L
+    }
+
     it("counts malformed JSON and a failed manifest without exposing exception content") {
       val writer = new BoundedTelemetryQueue.Writer {
         override def record(line: String): Unit    = fail("invalid JSON was published")

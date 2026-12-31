@@ -22,7 +22,7 @@ is read once from that configuration and Hadoop `Configuration`.
 | `spark.openivm.telemetry.queue.localUri` | Unset | Explicit local destination: a local path or `file:` URI. |
 | `spark.openivm.telemetry.queue.oneLakeUri` | Unset | Explicit OneLake destination: an `abfss:` URI. |
 | `spark.openivm.telemetry.queue.capacity` | `1024` | Maximum queued records; must be positive. |
-| `spark.openivm.telemetry.queue.batchRecords` | `1` | Maximum records dequeued for one JSONL object (1–128). Use `64` to batch an existing backlog on high-latency sinks. |
+| `spark.openivm.telemetry.queue.batchRecords` | `64` | Maximum records dequeued for one JSONL object (1–128). Set `1` for consumers requiring one record per object. |
 | `spark.openivm.telemetry.queue.maxChars` | `262144` | Maximum UTF-16 characters per record; must be positive. |
 
 When enabled, specify either the legacy URI alone, or one or both explicit
@@ -67,11 +67,14 @@ failures counts records for which any destination failed. Per-destination
 accepted, published, dropped, export failures and manifest failures are exposed
 in health and fixed-name plugin gauges. Worker failures are counted separately.
 
-Batching is opt-in: the default still writes one record per object. With
-`batchRecords` above one, read every JSON line, not one JSON object per file.
-The worker takes only records already queued, and starts a new object rather
-than adding another record past the one-million-character batching budget.
-A single accepted record is never split. The worker writes each object once
+When the queue is enabled, read every JSON line, not one JSON object per file.
+The worker takes only records already queued. It starts a new object before
+adding a record would exceed 1023 KiB of serialized UTF-8, including line feeds
+(1 KiB below the benchmark reader's 1 MiB object limit).
+A single record is never split. In batched mode a single encoded line over this
+budget (possible with a larger `maxChars`) counts as an export failure for each
+destination; other lines are still written. Explicit `batchRecords=1` retains
+the legacy single-record size behavior. The worker writes each object once
 per sink; counts and drain barriers still refer to **records**, not files.
 A failed batch counts each affected record against that destination. Batching
 does not enlarge the admission queue or make a producer wait for sink I/O.
