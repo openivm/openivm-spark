@@ -2,12 +2,13 @@ package org.openivm.spark.commands
 
 import java.io.File
 
-import com.fasterxml.jackson.databind.ObjectMapper
+import com.fasterxml.jackson.databind.{JsonNode, ObjectMapper}
 import org.apache.spark.sql.Row
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.delta.DeltaLog
 import org.openivm.spark.common.{DeltaTableVersion, FeatureGate, MvCatalog, RefreshPolicy, RefreshProfileCatalog}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
+import org.openivm.spark.telemetry.OpenIvmTelemetryContract
 
 class CreateIfNotExistsOutcomeSpec extends IvmParitySpecBase("create-if-not-exists-outcome") with CdfMode {
   override protected def extraSparkConf: Map[String, String] = Map(
@@ -27,6 +28,31 @@ class CreateIfNotExistsOutcomeSpec extends IvmParitySpecBase("create-if-not-exis
         s"TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}'='$hash') " +
         s"REFRESH POLICY INCREMENTAL STRICT AS $query"
     ).head()
+
+  private def createWithTelemetry(view: String, query: String, request: String): (Row, Seq[JsonNode]) = {
+    val root = new File(warehouseDir, s"telemetry-$request")
+    val properties = Map(
+      OpenIvmTelemetryContract.CampaignIdProperty  -> "cine-outcomes",
+      OpenIvmTelemetryContract.RequestIdProperty   -> request,
+      OpenIvmTelemetryContract.CorrelationProperty -> request,
+      OpenIvmTelemetryContract.DbtNodeIdProperty   -> s"model.$view",
+      OpenIvmTelemetryContract.PhaseProperty       -> "full"
+    )
+    val sc       = spark.sparkContext
+    val previous = properties.keys.map(name => name -> sc.getLocalProperty(name)).toMap
+    val result =
+      try {
+        properties.foreach { case (name, value) => sc.setLocalProperty(name, value) }
+        MvCommandHelper.withSessionConf(spark, Map(FeatureGate.TelemetryUriKey -> root.toURI.toString)) {
+          create(view, query)
+        }
+      } finally previous.foreach { case (name, value) => sc.setLocalProperty(name, value) }
+    val completed = new File(new File(root, "completed"), "v1")
+    val spans = Option(completed.listFiles()).toSeq.flatten
+      .filter(file => file.isFile && file.getName.endsWith(".json"))
+      .map(file => json.readTree(file))
+    result -> spans
+  }
 
   private def expireUnreadCommit(source: String, consumed: Long): Unit = {
     val snapshot  = DeltaTableVersion.requireSnapshot(spark, source)
@@ -66,7 +92,7 @@ class CreateIfNotExistsOutcomeSpec extends IvmParitySpecBase("create-if-not-exis
       mvDataVersion(view) shouldBe version
 
       RefreshProfileCatalog.removeAll(spark)
-      val result = create(view, query)
+      val (result, exported) = createWithTelemetry(view, query, s"$view-rebuilt")
       result.getAs[String]("outcome") shouldBe "full_refresh_executed"
       val id     = result.getAs[String]("refresh_id")
       val reason = result.getAs[String]("reason")
@@ -74,6 +100,19 @@ class CreateIfNotExistsOutcomeSpec extends IvmParitySpecBase("create-if-not-exis
       id should not include "_create_mv_"
       reason should not be null
       reason should not be empty
+      val createSpans = exported.filter(_.path("operation").asText() == "create")
+      createSpans should have size 1
+      val createSpan = createSpans.head
+      createSpan.path("outcome").asText() shouldBe "full_refresh_executed"
+      createSpan.path("reconciled_refresh_id").asText() shouldBe id
+      OpenIvmTelemetryContract.W6RequiredSuccessFields.foreach { field =>
+        withClue(s"$field: ") { createSpan.hasNonNull(field) shouldBe true }
+      }
+      createSpan.path("source_versions").size() should be > 0
+      val refreshSpans = exported.filter(_.path("operation").asText() == "refresh")
+      refreshSpans should have size 1
+      refreshSpans.head.path("outcome").asText() shouldBe "full_refresh_executed"
+      refreshSpans.head.has("reconciled_refresh_id") shouldBe false
       val evidence = json.readTree(RefreshEvidence.evidence(spark, view, id))
       evidence.path("operation").asText() shouldBe "refresh"
       evidence.path("refresh_id").asText() shouldBe id
@@ -100,12 +139,16 @@ class CreateIfNotExistsOutcomeSpec extends IvmParitySpecBase("create-if-not-exis
       meta(view).refreshPolicy shouldBe RefreshPolicy.IncrementalStrict
       assertMvCorrect(view, oracle)
 
-      val resumed = meta(view)
-      val rebuilt = mvDataVersion(view)
-      val noOp    = create(view, query)
+      val resumed           = meta(view)
+      val rebuilt           = mvDataVersion(view)
+      val (noOp, noOpSpans) = createWithTelemetry(view, query, s"$view-noop")
       noOp.getAs[String]("outcome") shouldBe "create_already_exists"
       noOp.getAs[String]("refresh_id") shouldBe null
       noOp.getAs[String]("reason") shouldBe null
+      noOpSpans should have size 1
+      noOpSpans.head.path("operation").asText() shouldBe "create"
+      noOpSpans.head.path("outcome").asText() shouldBe "create_already_exists"
+      noOpSpans.head.has("reconciled_refresh_id") shouldBe false
       meta(view).changeWatermarks shouldBe resumed.changeWatermarks
       meta(view).refreshPolicy shouldBe RefreshPolicy.IncrementalStrict
       mvDataVersion(view) shouldBe rebuilt

@@ -5305,21 +5305,27 @@ case class CreateMaterializedViewCommand(
         }
         // A restatement of the view exactly as it is registered, which IF NOT EXISTS leaves as it is, needs none of the
         // discovery, locks and analyses a CREATE that writes takes (#545).
+        val createSpan = OpenIvmExecutionSpan.captureCurrent()
         val restated =
           if (observed.isEmpty) None
           else
-            MaterializedViewReplacement.declare(
-              spark,
-              this,
-              approval,
-              observed,
-              () => {
-                publication.binding = Some(OpenIvmStateSync.publicationBinding(spark))
-                publication.metadataPublicationAttempted = true
-                keyWriteAttempted = true
-              },
-              result => reconciledRefresh = Some(result)
-            )
+            OpenIvmExecutionSpan.withCaptured(createSpan) {
+              MaterializedViewReplacement.declare(
+                spark,
+                this,
+                approval,
+                observed,
+                () => {
+                  publication.binding = Some(OpenIvmStateSync.publicationBinding(spark))
+                  publication.metadataPublicationAttempted = true
+                  keyWriteAttempted = true
+                },
+                result => {
+                  reconciledRefresh = Some(result)
+                  result.refreshId.foreach(id => createSpan.foreach(_.recordReconciledRefresh(id)))
+                }
+              )
+            }
         val unchanged =
           restated.filter(_ => publication.previousFailure.isEmpty).flatMap(restatedView(spark, profile, _))
         pendingCreateOutcome = Some(unchanged.fold(locked(publication))(alreadyExists(spark, _, profile)))
@@ -6588,16 +6594,42 @@ case class CreateMaterializedViewCommand(
         }
     lazy val reservationProof =
       new CreateRecoveryProof(spark, this, analyzed, fingerprint, dataLocation, usesBackingDataTable)
-    val existingLoad =
+    def retryCreateBinding(load: Map[String, String]): String = {
+      val definition = load.get(DeltaSourcePolicy.Property).map(_ => DeltaInputs.definition(load))
+      val declared = MvMetadata(
+        name = name,
+        querySql = originalQueryText,
+        refreshType = effectiveRefreshType,
+        refreshTypeName = effectiveRefreshTypeName,
+        lastVersion = -1L,
+        sourceTables = qualNames,
+        sourceSchemaFingerprint = fingerprint,
+        location = dataLocation,
+        createdAt = new Timestamp(0L),
+        properties = properties.filter(_._1 == MvMetadata.DefinitionIdentityKey) ++
+          definition.map(MvMetadata.DefinitionIdentityKey -> _) ++ MvCreationNamespace.properties(spark)
+      )
+      materializedCreateBinding(
+        name,
+        originalQueryText,
+        MvCatalog.mvIdentity(declared),
+        StreamingDependencyWitness.sourceProperties(managedParents)(StreamingDependencyWitness.SourcesKey)
+      )
+    }
+    val candidateLoad =
       if (!replacingTarget && archived.isEmpty && recovery.isEmpty && DeltaTable.isDeltaTable(spark, dataLocation))
         Some(DeltaTableVersion.requireSnapshot(spark, dataLocation))
       else None
+    val reservedTarget = candidateLoad.exists(_.metadata.configuration.contains(ReservedCreate.Key))
+    // An explicit changed declaration can discard its unclaimed, uncertified load; IF NOT EXISTS only adopts it.
+    val reclaimedLoad = !ifNotExists && candidateLoad.nonEmpty && !reservedTarget &&
+      reclaimInterruptedCreate(spark, name, dataIdent, dataLocation, Some(retryCreateBinding))
+    val existingLoad = if (reclaimedLoad) None else candidateLoad
     val stagedRecovery = existingLoad
       .filter { target =>
         !reservationProof.recorded && target.metadata.configuration.contains(CreateRecoveryProof.PrecommitProperty)
       }
       .map(reservationProof.verifyStaged)
-    val reservedTarget = existingLoad.exists(_.metadata.configuration.contains(ReservedCreate.Key))
     if (
       existingLoad.nonEmpty && !reservationProof.recorded && stagedRecovery.isEmpty &&
       ((skipCreate && !reservedTarget) || reservationProof.incomplete)
@@ -6638,28 +6670,7 @@ case class CreateMaterializedViewCommand(
         name,
         dataIdent,
         dataLocation,
-        Some { load =>
-          val definition = load.get(DeltaSourcePolicy.Property).map(_ => DeltaInputs.definition(load))
-          val declared = MvMetadata(
-            name = name,
-            querySql = originalQueryText,
-            refreshType = effectiveRefreshType,
-            refreshTypeName = effectiveRefreshTypeName,
-            lastVersion = -1L,
-            sourceTables = qualNames,
-            sourceSchemaFingerprint = fingerprint,
-            location = dataLocation,
-            createdAt = new Timestamp(0L),
-            properties = properties.filter(_._1 == MvMetadata.DefinitionIdentityKey) ++
-              definition.map(MvMetadata.DefinitionIdentityKey -> _) ++ MvCreationNamespace.properties(spark)
-          )
-          materializedCreateBinding(
-            name,
-            originalQueryText,
-            MvCatalog.mvIdentity(declared),
-            StreamingDependencyWitness.sourceProperties(managedParents)(StreamingDependencyWitness.SourcesKey)
-          )
-        }
+        Some(retryCreateBinding)
       )
     val recoveredLoad =
       recoverCreateWatermarkProperties(spark, dataLocation, Some(name -> dataIdent)).map(reusableLoad)

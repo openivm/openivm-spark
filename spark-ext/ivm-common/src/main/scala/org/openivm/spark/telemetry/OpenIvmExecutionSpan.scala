@@ -86,6 +86,7 @@ final class OpenIvmExecutionSpan private[telemetry] (
   private var rocksDbBackupMs                  = Option.empty[Long]
   private var sourceVersions                   = Map.empty[String, OpenIvmTelemetryContract.SourceVersion]
   private var pendingDeltaCount                = 0L
+  private var reconciledRefreshId              = Option.empty[String]
   private var completedAtEpochMs               = Option.empty[Long]
   private var completedAtNanos                 = Option.empty[Long]
   private var outcome                          = Option.empty[String]
@@ -340,6 +341,13 @@ final class OpenIvmExecutionSpan private[telemetry] (
       }
     }
 
+  def recordReconciledRefresh(refreshId: String): Unit =
+    recordBeforeEmit {
+      if (operation != "create")
+        throw new OpenIvmTelemetryExportException("Only CREATE telemetry can carry a reconciled REFRESH identity")
+      reconciledRefreshId = Some(OpenIvmTelemetryContract.validatedReconciledRefreshId(refreshId))
+    }
+
   def recordRefreshClassification(
       compileRefreshType: Option[String] = None,
       effectiveRefreshType: Option[String] = None,
@@ -517,6 +525,8 @@ final class OpenIvmExecutionSpan private[telemetry] (
     refreshClassification.refreshReason.foreach(fields.put("refresh_reason", _))
     timeTravelPinStatus.foreach(fields.put("time_travel_pin_status", _))
     timeTravelPinReason.foreach(fields.put("time_travel_pin_reason", _))
+    if (OpenIvmTelemetryContract.RefreshSuccessOutcomes.contains(finalOutcome))
+      reconciledRefreshId.foreach(fields.put("reconciled_refresh_id", _))
 
     if (exporting) {
       val versions = new java.util.ArrayList[java.util.Map[String, AnyRef]]()
