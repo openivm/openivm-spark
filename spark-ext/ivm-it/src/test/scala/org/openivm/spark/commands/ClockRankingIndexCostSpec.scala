@@ -24,11 +24,12 @@ import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanExec, QueryStag
 import org.apache.spark.sql.execution.columnar.InMemoryTableScanExec
 import org.apache.spark.sql.execution.exchange.ReusedExchangeExec
 import org.apache.spark.sql.execution.ui.SparkListenerSQLExecutionEnd
-import org.openivm.spark.common.{FeatureGate, RefreshProfileCatalog}
+import org.openivm.spark.common.{AppendStateTargetIndexStore, FeatureGate, RefreshProfileCatalog}
 import org.openivm.spark.common.rocksdb.{
   OpenIvmRocksDBRegistry,
   OpenIvmRocksDBTelemetry,
-  OpenIvmRocksDBTelemetrySummary
+  OpenIvmRocksDBTelemetrySummary,
+  OpenIvmStateSync
 }
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
@@ -36,6 +37,11 @@ import scala.util.Try
 import scala.collection.mutable
 
 class ClockRankingIndexCostSpec extends IvmParitySpecBase("clock-ranking-index-cost") with CdfMode {
+  private val arm                             = sys.env.getOrElse("OPENIVM_CLOCK_INDEX_COST_ARM", "paired")
+  private val indexState                      = sys.env.getOrElse("OPENIVM_CLOCK_INDEX_COST_STATE", "seeded")
+  private val application                     = sys.env.getOrElse("OPENIVM_CLOCK_INDEX_COST_APP", "warm")
+  private def driverState(epoch: Int): String = s"$warehouseDir/driver-$epoch"
+
   override protected def sparkMaster: String = "local[2]"
   override protected def extraSparkConf: Map[String, String] = Map(
     FeatureGate.ProfileRefreshKey                             -> "true",
@@ -45,7 +51,13 @@ class ClockRankingIndexCostSpec extends IvmParitySpecBase("clock-ranking-index-c
     "spark.databricks.delta.stats.collect"                    -> "true",
     "spark.databricks.delta.merge.deletionVectors.persistent" -> "true",
     "spark.openivm.delta.enableDeletionVectors"               -> "true",
-    "spark.sql.session.timeZone"                              -> "UTC"
+    "spark.sql.session.timeZone"                              -> "UTC",
+    "spark.sql.catalogImplementation"                         -> "hive",
+    "spark.hadoop.javax.jdo.option.ConnectionURL" ->
+      s"jdbc:derby:;databaseName=$warehouseDir/metastore;create=true",
+    FeatureGate.StatePathKey                  -> driverState(0),
+    FeatureGate.StateSyncUriKey               -> Paths.get(warehouseDir, "published-state").toUri.toString,
+    FeatureGate.StateSyncRetainGenerationsKey -> "2"
   )
 
   private val anchor = Instant.parse("2026-11-15T12:00:00Z")
@@ -115,11 +127,19 @@ class ClockRankingIndexCostSpec extends IvmParitySpecBase("clock-ranking-index-c
       }
   }
 
-  it("reduces target SQL scans and total input over twelve clock cuts without target maintenance") {
+  it("measures exact clock and append refreshes with independently selected cache and application states") {
     val days = sys.env.get("OPENIVM_CLOCK_INDEX_COST_DAYS").map(_.toInt).getOrElse(12)
     require(days >= 1 && days <= 12)
+    require(Set("paired", "baseline", "index")(arm))
+    require(Set("seeded", "unseeded")(indexState))
+    require(Set("warm", "cold")(application))
     val source = "cric_source"
-    val views  = Seq("cric_baseline", "cric_index")
+    val views = arm match {
+      case "baseline" => Seq("cric_baseline")
+      case "index"    => Seq("cric_index")
+      case _          => Seq("cric_baseline", "cric_index")
+    }
+    val seeded = indexState == "seeded"
     val query = s"SELECT k,id,event_date FROM (SELECT *, ROW_NUMBER() OVER " +
       s"(PARTITION BY k ORDER BY id DESC,struct(*)) AS rn FROM $source $policy " +
       "WHERE event_date >= date_sub(current_date(),90)) r WHERE rn=1"
@@ -135,15 +155,19 @@ class ClockRankingIndexCostSpec extends IvmParitySpecBase("clock-ranking-index-c
         "CASE WHEN id < 120000 THEN DATE '2026-08-16' " +
         "ELSE date_add(DATE '2026-08-17',CAST((id-120000)%91 AS INT)) END AS event_date FROM range(1320000)"
     ).collect()
-    val report = Paths.get(s"target/clock-ranking-index-cost-${spark.version}.tsv")
-    val trace  = Paths.get(s"target/clock-ranking-index-stages-${spark.version}.jsonl")
+    val scenario = s"${spark.version}-$arm-$indexState-$application"
+    val report   = Paths.get(s"target/clock-ranking-index-cost-$scenario.tsv")
+    val trace    = Paths.get(s"target/clock-ranking-index-stages-$scenario.jsonl")
     Files.createDirectories(report.getParent)
     val header = "day\tphase\tview\ttarget_sql_scan_rows\ttarget_sql_scan_files\ttarget_sql_scan_file_bytes\t" +
       "source_sql_scan_rows\tsource_sql_scan_files\tsource_sql_scan_file_bytes\ttask_input_rows\ttask_input_bytes\t" +
-      "new_target_rows\tnew_target_files\tnew_target_bytes\tcdf_bytes\tdv_descriptor_bytes\twall_ms\n"
+      "new_target_rows\tnew_target_files\tnew_target_bytes\tcdf_bytes\tdv_descriptor_bytes\twall_ms\t" +
+      "app_start_ms\tfirst_refresh_total_ms\tapplication_id\n"
     Files.write(report, header.getBytes(StandardCharsets.UTF_8))
     Files.write(trace, Array.emptyByteArray)
-    def measure(day: Int, phase: String, view: String, creating: Boolean = false)(body: => Unit): (Long, Long) = {
+    def measure(day: Int, phase: String, view: String, creating: Boolean = false, appStartMs: Long = 0L)(
+        body: => Unit
+    ): (Long, Long) = {
       val previous = if (creating) None else Some(DeltaLog.forTable(spark, mvDataLocation(view)).update())
       val old      = previous.toSeq.flatMap(_.allFiles.collect().map(_.path)).toSet
       val reads    = new Reads(source, previous.map(_.deltaLog.dataPath.toUri.getPath.stripSuffix("/")))
@@ -180,6 +204,9 @@ class ClockRankingIndexCostSpec extends IvmParitySpecBase("clock-ranking-index-c
           .put("jvm_gc_ms", gc)
           .put("phase_start_ms", startedAt)
           .put("phase_end_ms", endedAt)
+          .put("application_id", sc.applicationId)
+          .put("index_state", indexState)
+          .put("application_state", application)
         reads.stageTimes.get(id -> attempt).foreach { case (submitted, completed) =>
           submitted.foreach(value => node.put("stage_submission_ms", value))
           completed.foreach(value => node.put("stage_completion_ms", value))
@@ -211,7 +238,7 @@ class ClockRankingIndexCostSpec extends IvmParitySpecBase("clock-ranking-index-c
             cdfBytes,
             dvBytes,
             wall
-          )).map(_.toString)
+          )).map(_.toString) ++ Seq(appStartMs.toString, (wall + appStartMs).toString, sc.applicationId)
       Files.write(
         report,
         (columns.mkString("\t") + "\n").getBytes(StandardCharsets.UTF_8),
@@ -229,41 +256,82 @@ class ClockRankingIndexCostSpec extends IvmParitySpecBase("clock-ranking-index-c
         }
       }
     }
-    val indexed        = views.last
+    val indexed        = "cric_index"
     val seedTelemetry  = OpenIvmRocksDBTelemetry.start()
     var seedOperations = Seq.empty[OpenIvmRocksDBTelemetrySummary]
     try
-      measure(0, "seed", indexed) {
-        val location = mvDataLocation(indexed)
-        AppendStateTargetIndex.loadOrSeed(
-          spark,
-          MvCommandHelper.metaName(TableIdentifier(indexed, None)),
-          location,
-          DeltaLog.forTable(spark, location).update(),
-          sql(oracle(0)).schema,
-          Seq("k"),
-          Some("event_date")
-        ) shouldBe true
-      }
+      if (seeded && views.contains(indexed))
+        measure(0, "seed", indexed) {
+          val location = mvDataLocation(indexed)
+          AppendStateTargetIndex.loadOrSeed(
+            spark,
+            MvCommandHelper.metaName(TableIdentifier(indexed, None)),
+            location,
+            DeltaLog.forTable(spark, location).update(),
+            sql(oracle(0)).schema,
+            Seq("k"),
+            Some("event_date")
+          ) shouldBe true
+          OpenIvmStateSync.backupNow(spark)
+        }
     finally seedOperations = seedTelemetry.finish()
-    def refresh(day: Int, phase: String): Seq[(Long, Long)] = views.zipWithIndex.map { case (view, index) =>
-      val read = measure(day, phase, view) {
-        MvCommandHelper.withSessionConf(spark, Map(FeatureGate.AppendStateEnabledKey -> (index == 1).toString)) {
+    var epoch = 0
+    def coldStart(view: String): Long = {
+      val name        = MvCommandHelper.metaName(TableIdentifier(view, None))
+      val before      = AppendStateTargetIndexStore.manifest(spark, name).map(_.toVector)
+      val previousApp = spark.sparkContext.applicationId
+      OpenIvmStateSync.backupNow(spark)
+      stopSpark()
+      OpenIvmRocksDBRegistry.closeAll()
+      epoch += 1
+      val nextRoot = driverState(epoch)
+      Files.exists(Paths.get(nextRoot)) shouldBe false
+      val started = System.nanoTime()
+      startSpark(extraSparkConf + (FeatureGate.StatePathKey -> nextRoot))
+      OpenIvmStateSync.maybeRestore(spark)
+      val elapsed = (System.nanoTime() - started) / 1000000L
+      spark.sparkContext.applicationId should not be previousApp
+      OpenIvmStateSync.publicationBinding(spark).localRoot should startWith(new java.io.File(nextRoot).getCanonicalPath)
+      AppendStateTargetIndexStore.manifest(spark, name).map(_.toVector) shouldBe before
+      elapsed
+    }
+    def refresh(day: Int, phase: String): Seq[(Long, Long)] = views.map { view =>
+      val appStartMs = if (application == "cold") coldStart(view) else 0L
+      val read = measure(day, phase, view, appStartMs = appStartMs) {
+        MvCommandHelper.withSessionConf(spark, Map(FeatureGate.AppendStateEnabledKey -> (view == indexed).toString)) {
           at(day) { sql(s"REFRESH MATERIALIZED VIEW $view EXPECT QUERY HASH '$hash' IF EXISTS").collect() }
         }
       }
       assertMvCorrect(view, oracle(day))
+      if (view == indexed) {
+        val name = MvCommandHelper.metaName(TableIdentifier(view, None))
+        if (seeded) {
+          val location = mvDataLocation(view)
+          AppendStateTargetIndex
+            .lookupAt(
+              spark,
+              name,
+              location,
+              DeltaLog.forTable(spark, location).update(),
+              sql(oracle(day)).schema,
+              Seq("k"),
+              Seq.empty
+            )
+            .isDefined shouldBe true
+        } else AppendStateTargetIndexStore.manifest(spark, name) shouldBe None
+      }
       read
     }
     (0 to days).foreach { day =>
       if (day > 0) {
         if (day == 6) OpenIvmRocksDBRegistry.closeAll()
         val rows = refresh(day, "clock")
-        withClue(s"day=$day baseline=${rows.head} indexed=${rows.last}; report=$report: ") {
-          rows.head._1 should be > 0L
-          rows.last._1 should be < rows.head._1 / 4L
-          rows.last._2 should be < rows.head._2 / 2L
-        }
+        if (arm == "paired" && seeded)
+          withClue(s"day=$day baseline=${rows.head} indexed=${rows.last}; report=$report: ") {
+            rows.head._1 should be > 0L
+            rows.last._1 should be < rows.head._1 / 4L
+            rows.last._2 should be < rows.head._2 / 2L
+          }
       }
       sql(
         s"INSERT INTO $source SELECT CASE WHEN id < 20000 THEN id ELSE ${1200000 + day * 20000}+id-20000 END AS k," +
@@ -271,11 +339,12 @@ class ClockRankingIndexCostSpec extends IvmParitySpecBase("clock-ranking-index-c
           "FROM range(40000)"
       ).collect()
       val rows = refresh(day, "append")
-      withClue(s"day=$day append baseline=${rows.head} indexed=${rows.last}; report=$report: ") {
-        rows.head._1 should be > 0L
-        rows.last._1 should be < rows.head._1 / 4L
-        rows.last._2 should be < rows.head._2 / 2L
-      }
+      if (arm == "paired" && seeded)
+        withClue(s"day=$day append baseline=${rows.head} indexed=${rows.last}; report=$report: ") {
+          rows.head._1 should be > 0L
+          rows.last._1 should be < rows.head._1 / 4L
+          rows.last._2 should be < rows.head._2 / 2L
+        }
     }
     val json = new ObjectMapper()
     val seedProfiles = seedOperations.map { summary =>
@@ -307,7 +376,7 @@ class ClockRankingIndexCostSpec extends IvmParitySpecBase("clock-ranking-index-c
         .toString
     }
     Files.write(
-      Paths.get(s"target/clock-ranking-index-profile-${spark.version}.jsonl"),
+      Paths.get(s"target/clock-ranking-index-profile-$scenario.jsonl"),
       ((seedProfiles ++ profiles).mkString("\n") + "\n").getBytes(StandardCharsets.UTF_8)
     )
   }
