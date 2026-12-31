@@ -2402,6 +2402,8 @@ Initial-load proofs are published through a no-replace atomic rename. Abandoned
 temporary files or partial final proofs never authorize recovery: an incomplete
 final proof can fall back only to the exact matching durable precommit evidence.
 A complete mismatched final proof still refuses.
+If a recorded CREATE attempt has lost its Delta history, its surviving files are
+kept and the retry refuses rather than treating them as an uncommitted load.
 
 In DML-intercept mode with the RocksDB catalog, or with the Delta catalog and
 state synchronization, the binding of an `INCREMENTAL STRICT` refresh also

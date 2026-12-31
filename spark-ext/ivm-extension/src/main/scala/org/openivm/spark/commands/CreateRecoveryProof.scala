@@ -36,7 +36,7 @@ private[commands] final class CreateRecoveryProof(
     location: String,
     backed: Boolean
 ) {
-  private val path = new Path(location, if (backed) "_openivm-backed-create-v1" else "_openivm-direct-create-v1")
+  private val path = CreateRecoveryProof.finalPath(location, backed)
   private val fs   = path.getFileSystem(spark.sessionState.newHadoopConf())
 
   private def settings: String =
@@ -294,10 +294,28 @@ private[commands] object CreateRecoveryProof {
     finally publicationHook = previous
   }
 
+  private def finalPath(location: String, backed: Boolean): Path =
+    new Path(location, if (backed) "_openivm-backed-create-v1" else "_openivm-direct-create-v1")
+
+  private def stagedRoot(spark: SparkSession, location: String): Path = {
+    val target = RewriteLineage.sha256Utf8(StreamingTableMetadata.normalizePath(spark, location))
+    new Path(LakehouseRoots.workRoot(spark), s"_ivm/create-proofs/$target")
+  }
+
+  def hasAttempt(spark: SparkSession, location: String): Boolean = {
+    val conf   = spark.sessionState.newHadoopConf()
+    val path   = new Path(location)
+    val fs     = path.getFileSystem(conf)
+    val staged = stagedRoot(spark, location)
+    fs.exists(path) && (
+      Seq(false, true).exists(backed => fs.exists(finalPath(location, backed))) ||
+        (staged.getFileSystem(conf).exists(staged) && fs.listFiles(path, true).hasNext)
+    )
+  }
+
   private[commands] def stagedPath(spark: SparkSession, location: String, token: String, version: Long): Path = {
     require(java.util.UUID.fromString(token).toString == token, "Invalid CREATE write token")
-    val target = RewriteLineage.sha256Utf8(StreamingTableMetadata.normalizePath(spark, location))
-    new Path(LakehouseRoots.workRoot(spark), f"_ivm/create-proofs/$target/$token/$version%020d")
+    new Path(stagedRoot(spark, location), f"$token/$version%020d")
   }
 
   private def actionDigest(actions: Seq[Action]): String = {
