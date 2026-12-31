@@ -474,6 +474,45 @@ class OpenIvmExecutionSpanSpec extends AnyFunSpec with Matchers with BeforeAndAf
       payload.path("correlation_id").asText() shouldBe identity.correlationId
       payload.has("rocksdb_flush_ms") shouldBe false
       payload.has("rocksdb_flush_failed_count") shouldBe false
+      payload.has("reconciled_refresh_id") shouldBe false
+    }
+
+    it("records nested REFRESH provenance only on the captured successful CREATE span") {
+      val identity = OpenIvmTelemetryContract.ExecutionIdentity(
+        campaignId = "cine-campaign",
+        requestId = "cine-request",
+        correlationId = "cine-correlation",
+        dbtNodeId = "model.cine",
+        materializedView = "default.cine",
+        operation = "create",
+        phase = "full"
+      )
+      Seq("full_refresh_executed", "create_failed").foreach { outcome =>
+        val publisher = new CapturingPublisher()
+        val create    = OpenIvmExecutionSpan.startForTesting(identity, publisher)
+        OpenIvmExecutionSpan.withCaptured(Some(create)) {
+          val refresh = OpenIvmExecutionSpan.startForTesting(identity.copy(operation = "refresh"), publisher)
+          intercept[OpenIvmTelemetryExportException] {
+            refresh.recordReconciledRefresh("default.cine_123")
+          }
+          intercept[OpenIvmTelemetryExportException] {
+            create.recordReconciledRefresh("default.cine_create_mv_123")
+          }
+          create.recordReconciledRefresh("default.cine_123")
+          OpenIvmExecutionSpan.finishActive("full_refresh_executed", "driver-refresh")
+        }
+        OpenIvmExecutionSpan.captureCurrent() shouldBe Some(create)
+        OpenIvmExecutionSpan.finishActive(outcome, "driver-create")
+        publisher.payloads should have size 2
+        publisher.payloads.head.path("operation").asText() shouldBe "refresh"
+        publisher.payloads.head.has("reconciled_refresh_id") shouldBe false
+        val payload = publisher.payloads.last
+        payload.path("operation").asText() shouldBe "create"
+        payload.path("outcome").asText() shouldBe outcome
+        if (outcome == "full_refresh_executed")
+          payload.path("reconciled_refresh_id").asText() shouldBe "default.cine_123"
+        else payload.has("reconciled_refresh_id") shouldBe false
+      }
     }
 
     it("exports the complete versioned schema with refresh classification and source versions") {
@@ -529,6 +568,7 @@ class OpenIvmExecutionSpanSpec extends AnyFunSpec with Matchers with BeforeAndAf
       payload.path("materialized_view").asText() shouldBe identity.materializedView
       payload.path("operation").asText() shouldBe identity.operation
       payload.path("phase").asText() shouldBe identity.phase
+      payload.has("reconciled_refresh_id") shouldBe false
       payload.path("compile_refresh_type").asText() shouldBe "AGGREGATE_GROUP"
       payload.path("effective_refresh_type").asText() shouldBe "AGGREGATE_GROUP"
       payload.path("refresh_reason").asText() shouldBe "kept"

@@ -3,7 +3,7 @@ package org.openivm.spark.common.rocksdb
 import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.delta.DeltaLog
 import org.openivm.spark.commands.CommandConcurrencyInjection
-import org.openivm.spark.common.FeatureGate
+import org.openivm.spark.common.{DeltaTableVersion, FeatureGate, LakehouseRoots, OpenIvmCreateNotAdoptedException}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 import org.openivm.spark.streaming.StreamingTableMetadata
 
@@ -15,13 +15,16 @@ class InterruptedCreateReclaimSpec extends IvmParitySpecBase("interrupted-create
     FeatureGate.StateSyncAsyncEnabledKey -> "false"
   )
 
-  private val unproven = "Missing the original CREATE proof"
-
   private def original(source: String) = s"SELECT k, COUNT(*) AS n, SUM(v) AS s FROM $source GROUP BY k"
   private def changed(source: String)  = s"SELECT k, COUNT(*) AS n, SUM(v) AS s FROM $source WHERE v > 15 GROUP BY k"
 
-  private def create(view: String, query: String, replace: Boolean = false): String =
-    s"CREATE ${if (replace) "OR REPLACE " else ""}MATERIALIZED VIEW $view AS $query"
+  private def create(
+      view: String,
+      query: String,
+      replace: Boolean = false,
+      ifNotExists: Boolean = false
+  ): String =
+    s"CREATE ${if (replace) "OR REPLACE " else ""}MATERIALIZED VIEW ${if (ifNotExists) "IF NOT EXISTS " else ""}$view AS $query"
 
   private def causes(error: Throwable): List[Throwable] =
     Iterator.iterate(error)(_.getCause).takeWhile(_ != null).toList
@@ -34,9 +37,27 @@ class InterruptedCreateReclaimSpec extends IvmParitySpecBase("interrupted-create
 
   private def deltaId(data: Path): String = DeltaLog.forTable(spark, data).update().metadata.id
 
+  private def assertLoadCorrect(data: Path, query: String): Unit = {
+    val expected = spark.sql(query)
+    val actual   = spark.read.format("delta").load(data.toString).selectExpr(expected.columns: _*)
+    actual.exceptAll(expected).count() shouldBe 0L
+    expected.exceptAll(actual).count() shouldBe 0L
+  }
+
+  private def removeStagedProof(data: Path): Unit = {
+    val snapshot = DeltaLog.forTable(spark, data).update()
+    val token    = snapshot.metadata.configuration("openivm.create.writeToken")
+    val staged =
+      new Path(LakehouseRoots.workRoot(spark), f"_ivm/create-proofs/*/$token/${snapshot.version}%020d")
+    val fs      = staged.getFileSystem(spark.sessionState.newHadoopConf())
+    val markers = fs.globStatus(staged)
+    markers should have size 1
+    fs.delete(markers.head.getPath, false) shouldBe true
+  }
+
   /** Leaves the load and receipt of a driver lost right after the CTAS data write or, with `sealing`, after
     * certification while sealing the CREATE receipt. Either way the published state predates the registration and
-    * the CREATE proof, and the next driver restores it into an empty local root.
+    * the final CREATE proof, and the next driver restores it into an empty local root. The precommit proof survives.
     */
   private def interruptCreate(view: String, query: String, sealing: Boolean = false): Path = {
     val warehouse = new Path(spark.conf.get("spark.sql.warehouse.dir"))
@@ -74,6 +95,11 @@ class InterruptedCreateReclaimSpec extends IvmParitySpecBase("interrupted-create
       val view = s"icr_changed_${replace}_mv"
       val data = interruptCreate(view, original(src))
       val load = deltaId(data)
+      intercept[OpenIvmCreateNotAdoptedException] {
+        sql(create(view, changed(src), ifNotExists = true)).collect()
+      }.mismatch shouldBe "staged_proof"
+      deltaId(data) shouldBe load
+      assertLoadCorrect(data, original(src))
       sql(create(view, changed(src), replace)).collect()
       deltaId(data) should not be load
       assertMvCorrect(view, changed(src))
@@ -98,11 +124,33 @@ class InterruptedCreateReclaimSpec extends IvmParitySpecBase("interrupted-create
     val view = "icr_same_mv"
     val data = interruptCreate(view, original(src))
     val load = deltaId(data)
-    intercept[IllegalStateException](sql(create(view, original(src))).collect()).getMessage should include(unproven)
+    removeStagedProof(data)
+    Seq(false, true).foreach { ifNotExists =>
+      intercept[OpenIvmCreateNotAdoptedException] {
+        sql(create(view, original(src), ifNotExists = ifNotExists)).collect()
+      }.mismatch shouldBe "staged_proof"
+    }
     deltaId(data) shouldBe load
+    assertLoadCorrect(data, original(src))
     sql(s"DROP MATERIALIZED VIEW IF EXISTS $view").collect()
     sql(create(view, original(src))).collect()
     deltaId(data) should not be load
+    assertMvCorrect(view, original(src))
+  }
+
+  it("adopts a proven interrupted load with its original source cut instead of rebuilding it") {
+    val src    = source("icr_proven_src")
+    val view   = "icr_proven_mv"
+    val cut    = DeltaTableVersion.requireLatest(spark, src)
+    val data   = interruptCreate(view, original(src))
+    val before = DeltaLog.forTable(spark, data).update()
+    sql(s"INSERT INTO $src VALUES (2, 40), (4, 50)")
+    sql(create(view, original(src), ifNotExists = true)).collect()
+    val adopted = DeltaLog.forTable(spark, data).update()
+    adopted.metadata.id shouldBe before.metadata.id
+    adopted.version shouldBe before.version
+    assertMvCorrect(view, original(s"$src VERSION AS OF $cut"))
+    refreshMv(view)
     assertMvCorrect(view, original(src))
   }
 
@@ -112,10 +160,12 @@ class InterruptedCreateReclaimSpec extends IvmParitySpecBase("interrupted-create
     val data = interruptCreate(view, original(src))
     val load = deltaId(data)
     spark.sql(s"CREATE TABLE icr_claimed_alias USING DELTA LOCATION '$data'")
-    intercept[IllegalStateException](sql(create(view, changed(src))).collect()).getMessage should include(unproven)
+    intercept[OpenIvmCreateNotAdoptedException] {
+      sql(create(view, changed(src))).collect()
+    }.mismatch shouldBe "staged_proof"
     sql(s"DROP MATERIALIZED VIEW IF EXISTS $view").collect()
     deltaId(data) shouldBe load
-    spark.table("icr_claimed_alias").count() shouldBe 3L
+    assertMvCorrect("icr_claimed_alias", original(src))
   }
 
   it("keeps an interrupted load that already reached certification") {
@@ -125,8 +175,11 @@ class InterruptedCreateReclaimSpec extends IvmParitySpecBase("interrupted-create
     val load = deltaId(data)
     val fs   = data.getFileSystem(spark.sessionState.newHadoopConf())
     fs.listStatus(new Path(data, "_openivm-streaming-children-v1")) should not be empty
-    intercept[IllegalStateException](sql(create(view, changed(src))).collect()).getMessage should include(unproven)
+    intercept[OpenIvmCreateNotAdoptedException] {
+      sql(create(view, changed(src))).collect()
+    }.mismatch shouldBe "staged_proof"
     sql(s"DROP MATERIALIZED VIEW IF EXISTS $view").collect()
     deltaId(data) shouldBe load
+    assertLoadCorrect(data, original(src))
   }
 }

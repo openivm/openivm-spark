@@ -2418,8 +2418,8 @@ between its Delta commit and catalog publication. Before committing, OpenIVM
 durably records the declaration and execution settings, table identity, source
 cut, transaction identity, planned actions, and preceding commit hashes. A cold
 retry verifies that evidence and keeps the original rows, Delta ID and version,
-and input frontier; it does not rerun the query to choose another result. Missing
-or different evidence, a different declaration, or a changed target fails closed
+and input frontier; it does not rerun the query to choose another result. Adoption with
+missing or different evidence, a different declaration, or a changed target fails closed
 with `OPENIVM_CREATE_NOT_ADOPTED`. A client query hash alone never replaces this
 proof. Older interrupted loads without the precommit proof retain their existing
 recovery restrictions.
@@ -2430,6 +2430,15 @@ final proof can fall back only to the exact matching durable precommit evidence.
 A complete mismatched final proof still refuses.
 If a recorded CREATE attempt has lost its Delta history, its surviving files are
 kept and the retry refuses rather than treating them as an uncommitted load.
+
+State synchronization's existing reclamation rules remain separate: a plain
+`CREATE` or `CREATE OR REPLACE` with a changed declaration can discard an
+unclaimed interrupted load that never reached certification and build afresh.
+With precommit evidence, `CREATE IF NOT EXISTS` does not authorize that
+changed-declaration rebuild.
+Another relation's claim or completed certification keeps the old load, as does
+a matching declaration without its required adoption evidence; `DROP IF EXISTS`
+can reclaim only the still-unclaimed, uncertified load.
 
 In DML-intercept mode with the RocksDB catalog, or with the Delta catalog and
 state synchronization, the binding of an `INCREMENTAL STRICT` refresh also

@@ -23,6 +23,16 @@ short-circuit outcome. The schema's
 `x-openivm-w6-required-success-fields` annotation is the ingestion-required
 field set for every accepted outcome. `create_already_exists` is valid only
 when `operation=create`; the schema's operation/outcome map is authoritative.
+When `CREATE MATERIALIZED VIEW IF NOT EXISTS` reconciles by running a nested
+REFRESH, its CREATE span reports that REFRESH's success outcome and includes
+`reconciled_refresh_id`, the inner REFRESH identity (never the outer
+`_create_mv_` identity). A CREATE with a REFRESH outcome is not reusable without
+this provenance. The field is forbidden on ordinary CREATE outcomes and on
+REFRESH spans. It is omitted when the enclosing CREATE fails.
+Legacy ordinary CREATE and REFRESH successes remain reusable without the field.
+Reconciled CREATE reuse still requires matching execution identity,
+classification, the exact source-version ranges, and pending-delta count;
+a later `create_already_exists` replay need not invent a nested REFRESH identity.
 Reusable successes require a nonempty `source_versions` array that is unique
 and ascending by lower-cased canonical relation key. The internal duration may
 differ from the timestamp interval by at most 5 ms.
