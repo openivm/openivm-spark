@@ -12047,9 +12047,9 @@ case class RefreshMaterializedViewCommand(
           emitEnd("incremental_strict_rejected", meta.refreshTypeName, changeBatches.size)
         throw new IllegalStateException(
           s"cdf_rebaseline: $input disappeared during refresh of ${sqlIdent(name)}. No rows or cursors advanced; " +
-            "retry under AUTO to recover from current snapshots.",
+            s"recompute once with REFRESH MATERIALIZED VIEW ${sqlIdent(name)} FULL without changing the refresh policy.",
           error
-        )
+        ) with InputRebaselineRequired
       }
       // A file that disappears after admission must fail this attempt, not turn
       // the same stale cut into a recompute or a partially applied refresh.
@@ -13381,7 +13381,8 @@ case class RefreshMaterializedViewCommand(
                 "refresh couldn't trace a change to that lookup to the rows it moves " +
                 s"(${Incrementalization.ComputedLookupIssue})). Compute that column in a materialized view that this " +
                 "one reads, or use REFRESH POLICY AUTO, which recomputes the view"
-            else if (sources.isEmpty && reason != "replacement_or_unavailable_classifier") ""
+            else if (sources.isEmpty && reason != "replacement_or_unavailable_classifier" && reason != "cdf_rebaseline")
+              ""
             else {
               // REFRESH ... FULL recomputes the view in place whatever the cause, and keeps its policy and the views
               // that read it.
@@ -13405,6 +13406,8 @@ case class RefreshMaterializedViewCommand(
               "_LEGACY_ERROR_TEMP_2273",
               Map("message" -> s"${CdfCreateSnapshots.SourceReplacedErrorClass}: $refusal")
             )
+          if (reason == "cdf_rebaseline")
+            throw new IllegalStateException(refusal) with InputRebaselineRequired
           throw new IllegalStateException(refusal)
         }
         if (reason == "replacement_or_unavailable_classifier")
