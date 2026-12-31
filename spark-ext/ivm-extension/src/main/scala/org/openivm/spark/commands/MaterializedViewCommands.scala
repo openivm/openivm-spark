@@ -11774,11 +11774,27 @@ case class RefreshMaterializedViewCommand(
             version
           }
 
-      // A quiet source cut does not prove that retained dates still represent the defining query.
-      lazy val settingsDrift = WindowPartitionKeys.driftedSettings(spark, meta.properties, scopeQuery)
-      lazy val zoneRowsChanged = !clocked && preparedSourceAdvance.isEmpty &&
-        settingsDrift.nonEmpty && WindowPartitionKeys.readsSessionZone(scopeQuery)
-      lazy val sqlSettingsChanged = meta.refreshPolicy != RefreshPolicy.IncrementalStrict && zoneRowsChanged
+      // Neither a quiet source nor cancelling input images prove that retained rows still represent
+      // the defining query. Decide before any of those exits can acknowledge a cut.
+      val lenientCdf = lenientFileReads && propagation.mode == ChangeFeedMode.Cdf
+      // An idle CDF check reads no input files. Cursor repairs and nonempty cuts still require strict reads.
+      lazy val settingsDrift = WindowPartitionKeys.driftedSettings(
+        spark,
+        meta.properties,
+        scopeQuery,
+        idleCdf = lenientCdf && preparedSourceAdvance.isEmpty &&
+          changeBatches.isEmpty && stateLag.isEmpty && !clocked
+      )
+      val checksBaseline = !initializingPolicy && !forcedFull && !clocked &&
+        meta.refreshType != RefreshTypeCode.FullRefresh && meta.refreshType != RefreshTypeCode.Static &&
+        meta.refreshType != RefreshTypeCode.ClockWindowRecompute
+      val sqlSettingsChanged = checksBaseline &&
+        (!WindowPartitionKeys.SettingsKeys.exists(meta.properties.contains) || settingsDrift.nonEmpty)
+      if (sqlSettingsChanged && lenientCdf) refuseLenientFileReads()
+      if (
+        sqlSettingsChanged && (meta.refreshPolicy == RefreshPolicy.IncrementalStrict || preparedSourceAdvance.nonEmpty)
+      )
+        checkSqlSettings(WindowPartitionKeys.requireSettings(spark, meta, scopeQuery))
 
       // Defensive backstop: the cheap existence probe above and the full collect
       // can diverge if another refresh consumes the same rows before we collect.
@@ -11788,8 +11804,6 @@ case class RefreshMaterializedViewCommand(
         stateLag.isEmpty && !staticSettingsChanged && !clocked && storedRowsChanged.isEmpty &&
         meta.refreshType != RefreshTypeCode.ClockWindowRecompute && !sqlSettingsChanged
       ) {
-        if (meta.refreshPolicy == RefreshPolicy.IncrementalStrict && zoneRowsChanged)
-          checkSqlSettings(WindowPartitionKeys.requireSettings(spark, meta, scopeQuery))
         // No source-consuming mutation, but the frozen deltas are still consumed
         // here: gate on pinned identity first so a rebound pinned MV never reports
         // a clean no-op or consumes frozen state.
@@ -11835,7 +11849,6 @@ case class RefreshMaterializedViewCommand(
       }
 
       // A keyed plan also stores a clock. Allow only an empty cut to reach its validated Unchanged exit.
-      val lenientCdf = lenientFileReads && propagation.mode == ChangeFeedMode.Cdf
       if (lenientCdf && (!clocked || initializingPolicy || forcedFull || stateLag.nonEmpty || changeBatches.nonEmpty))
         refuseLenientFileReads()
 
@@ -12210,7 +12223,7 @@ case class RefreshMaterializedViewCommand(
           }
         }
       val sourcesOnlyConsume =
-        !initializingPolicy && !forcedFull && stateLag.isEmpty && layoutBatches.isEmpty && wrapperResets.isEmpty &&
+        !initializingPolicy && !forcedFull && !sqlSettingsChanged && stateLag.isEmpty && layoutBatches.isEmpty && wrapperResets.isEmpty &&
           meta.refreshType != RefreshTypeCode.FullRefresh &&
           cdfChangeBatches.size == changeBatches.size &&
           cdfChangeBatches.nonEmpty

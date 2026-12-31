@@ -150,10 +150,16 @@ private[commands] object FullSourceSnapshot {
   def clockSettings(
       spark: SparkSession,
       clockPlan: LogicalPlan,
-      scopePlan: LogicalPlan
+      scopePlan: LogicalPlan,
+      legacy: Boolean
   ): Iterator[(String, String, Boolean)] = {
-    val conf                        = spark.sessionState.conf
-    val raw                         = SqlSettingsDigestInput(spark, ignoredBy(spark, Seq(clockPlan, scopePlan)))
+    val conf    = spark.sessionState.conf
+    val ignored = ignoredBy(spark, Seq(clockPlan, scopePlan))
+    val raw =
+      if (legacy) SqlSettingsDigestInput(spark, ignored)
+      else SqlSettingsDigestInput.effective(spark, ignored)
+    val version                     = if (legacy) spark.version else s"${spark.version}:effective"
+    val flags                       = if (legacy) readFlags else Vector("false", "true")
     val corrupt                     = "spark.sql.files.ignoreCorruptFiles"
     val missing                     = "spark.sql.files.ignoreMissingFiles"
     val lenient                     = conf.ignoreCorruptFiles || conf.ignoreMissingFiles
@@ -164,8 +170,8 @@ private[commands] object FullSourceSnapshot {
       if (lenient) Iterator.empty
       else
         for {
-          c <- readFlags.iterator
-          m <- readFlags.iterator
+          c <- flags.iterator
+          m <- flags.iterator
           input = reads(c, m)
           if input != live && input != raw
         } yield input -> (c.toBoolean || m.toBoolean)
@@ -178,7 +184,7 @@ private[commands] object FullSourceSnapshot {
       }
       .map { case (input, wasLenient) =>
         def digest(ignoreStyle: Boolean) =
-          settingsDigest(spark.version, input, ignoreStyle, ignorePartitionSizing = false)
+          settingsDigest(version, input, ignoreStyle, ignorePartitionSizing = false)
         val clock = digest(ignoreClockStyle)
         (clock, if (ignoreScopeStyle == ignoreClockStyle) clock else digest(ignoreScopeStyle), wasLenient)
       }

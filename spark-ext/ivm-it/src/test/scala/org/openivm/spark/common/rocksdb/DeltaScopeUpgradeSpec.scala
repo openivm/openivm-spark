@@ -7,7 +7,7 @@ import java.util.concurrent.TimeUnit
 
 import org.apache.spark.sql.SparkSession
 import org.openivm.spark.OpenIvmSparkExtensions
-import org.openivm.spark.common.{FeatureGate, MvCatalog, MvMetadata}
+import org.openivm.spark.common.{FeatureGate, MvCatalog, MvMetadata, OpenIvmInputSignatureException}
 import org.scalatest.funspec.AnyFunSpec
 import org.scalatest.matchers.should.Matchers
 
@@ -125,8 +125,8 @@ class DeltaScopeUpgradeSpec extends AnyFunSpec with Matchers {
         val before    = identity
         val statement = create(input, mode, policy)
         spark.sql(statement).collect()
-        intercept[IllegalArgumentException](spark.sql(statement + " WHERE id > 1").collect()).getMessage should
-          include("Clocked CDF query or SQL settings changed")
+        intercept[OpenIvmInputSignatureException](spark.sql(statement + " WHERE id > 1").collect()).getMessage should
+          include("subscription query changed")
         identity shouldBe before
       }
       (3 to 5).foreach { value =>
@@ -153,10 +153,11 @@ class DeltaScopeUpgradeSpec extends AnyFunSpec with Matchers {
       val name       = spark.sessionState.sqlParser.parseTableIdentifier(view("dsu_cdf", "INCREMENTAL STRICT"))
       val subscribed = MvCatalog.lookup(spark, name).get
       spark.sql("ALTER TABLE dsu_cdf SET TBLPROPERTIES ('delta.enableChangeDataFeed'='false')").collect()
-      val refusal = intercept[IllegalArgumentException] {
+      val refusal = intercept[IllegalStateException] {
         spark.sql(create("dsu_cdf", "cdf", "INCREMENTAL STRICT")).collect()
       }
-      refusal.getMessage should include("Delta change data feed is not enabled for default.dsu_cdf")
+      refusal.getMessage should include("change data feed of Delta input default.dsu_cdf")
+      refusal.getMessage should include("SET TBLPROPERTIES ('delta.enableChangeDataFeed' = 'true')")
       MvCatalog.lookup(spark, name) shouldBe Some(subscribed)
     } finally spark.stop()
   }

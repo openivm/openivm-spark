@@ -1,10 +1,10 @@
 package org.openivm.spark.common.rocksdb
 
-import org.apache.hadoop.fs.{Path => HadoopPath}
+import org.apache.hadoop.fs.{FileSystem, Path => HadoopPath}
 import org.openivm.spark.common.FeatureGate
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
-import java.io.{File, IOException}
+import java.io.{File, FileNotFoundException, IOException}
 import java.nio.charset.StandardCharsets.UTF_8
 import java.nio.file.attribute.FileTime
 import java.nio.file.{Files, Path}
@@ -72,6 +72,18 @@ class IncrementalStateSyncSpec extends IvmParitySpecBase("incremental-state-sync
     OpenIvmStateSync.setBeforeSnapshotCommitHookForTesting(() => throw error)
     try intercept[IOException](OpenIvmStateSync.backupNow(spark)) shouldBe error
     finally OpenIvmStateSync.setBeforeSnapshotCommitHookForTesting(null)
+  }
+
+  private def advanceRetentionFloor(fs: FileSystem, pending: Path, selected: String): String = {
+    val generation = pending.getFileName.toString.stripPrefix(".").stripSuffix(".pending")
+    val source     = new HadoopPath(pending.toUri)
+    val commit     = new HadoopPath(pending.getParent.resolve(s"$generation.commit").toUri)
+    fs.rename(source, commit) shouldBe true
+    val result =
+      OpenIvmStateSync.pruneGenerations(fs, new HadoopPath(control.toUri), 1, None, 0L, deleteObjects = false)
+    result.failure shouldBe empty
+    Files.exists(control.resolve("snapshots").resolve(selected)) shouldBe false
+    records(".commit").last.getFileName.toString.stripSuffix(".commit")
   }
 
   it("reuses unchanged data across pruning and omits deleted files on cold restore") {
@@ -245,6 +257,87 @@ class IncrementalStateSyncSpec extends IvmParitySpecBase("incremental-state-sync
     reset()
     OpenIvmStateSync.maybeRestore(spark)
     Files.readAllBytes(file) shouldBe Array[Byte](2)
+  }
+
+  it("reselects the latest V3 generation when pruning removes its manifest after selection") {
+    freshRoot()
+    val first = Files.write(local.resolve("first"), Array[Byte](1))
+    OpenIvmStateSync.backupNow(spark)
+    val selectedGeneration = records(".commit").last.getFileName.toString.stripSuffix(".commit")
+    Files.write(local.resolve("newer"), Array[Byte](2))
+    interruptCommit()
+    records(".pending") should have size 1
+    reset()
+
+    var opened                                 = Vector.empty[String]
+    var successor                              = Option.empty[String]
+    var hook: (FileSystem, HadoopPath) => Unit = null
+    hook = (fs, selectedSnapshot) => {
+      opened :+= selectedSnapshot.getName
+      if (selectedSnapshot.getName == selectedGeneration && successor.isEmpty) {
+        OpenIvmIncrementalSnapshot.setBeforeRootOpenHookForTesting(null)
+        try successor = Some(advanceRetentionFloor(fs, records(".pending").last, selectedGeneration))
+        finally OpenIvmIncrementalSnapshot.setBeforeRootOpenHookForTesting(hook)
+      }
+    }
+    OpenIvmIncrementalSnapshot.setBeforeRootOpenHookForTesting(hook)
+    try OpenIvmStateSync.maybeRestore(spark)
+    finally OpenIvmIncrementalSnapshot.setBeforeRootOpenHookForTesting(null)
+
+    val latestGeneration = successor.getOrElse(fail("the test did not advance the retention floor"))
+    opened shouldBe Vector(selectedGeneration, latestGeneration)
+    records(".commit").map(_.getFileName.toString.stripSuffix(".commit")) shouldBe Vector(latestGeneration)
+    Files.readAllBytes(first) shouldBe Array[Byte](1)
+    Files.readAllBytes(local.resolve("newer")) shouldBe Array[Byte](2)
+  }
+
+  it("fails closed when a manifest is missing for a still-committed generation") {
+    freshRoot()
+    Files.write(local.resolve("published"), Array[Byte](3))
+    OpenIvmStateSync.backupNow(spark)
+    val manifest = snapshot(records(".commit").last).resolve("manifest.v3")
+    reset()
+    Files.delete(manifest)
+
+    val error = intercept[IOException](OpenIvmStateSync.maybeRestore(spark))
+    error.isInstanceOf[FileNotFoundException] shouldBe false
+    error.getMessage should include("committed generation")
+    Files.exists(local.resolve("published")) shouldBe false
+  }
+
+  it("returns a retryable stale-state error when pruning defeats bounded reselection") {
+    freshRoot()
+    val state = local.resolve("state")
+    Files.write(state, Array[Byte](0))
+    OpenIvmStateSync.backupNow(spark)
+    (1 to 4).foreach { version =>
+      Files.write(state, Array[Byte](version.toByte))
+      interruptCommit()
+    }
+    records(".pending") should have size 4
+    reset()
+
+    var opened                                 = Vector.empty[String]
+    var hook: (FileSystem, HadoopPath) => Unit = null
+    hook = (fs, selectedSnapshot) => {
+      val selectedGeneration = selectedSnapshot.getName
+      opened :+= selectedGeneration
+      val pending = records(".pending").head
+      OpenIvmIncrementalSnapshot.setBeforeRootOpenHookForTesting(null)
+      try advanceRetentionFloor(fs, pending, selectedGeneration)
+      finally OpenIvmIncrementalSnapshot.setBeforeRootOpenHookForTesting(hook)
+    }
+    OpenIvmIncrementalSnapshot.setBeforeRootOpenHookForTesting(hook)
+    try {
+      val error = intercept[StateSyncWriterException](OpenIvmStateSync.maybeRestore(spark))
+      error.errorClass shouldBe StateSyncWriterException.StaleState
+      error.sqlState shouldBe "40001"
+      error.retryable shouldBe true
+    } finally OpenIvmIncrementalSnapshot.setBeforeRootOpenHookForTesting(null)
+
+    opened should have size 4
+    opened.distinct should have size 4
+    Files.exists(local.resolve("state")) shouldBe false
   }
 }
 

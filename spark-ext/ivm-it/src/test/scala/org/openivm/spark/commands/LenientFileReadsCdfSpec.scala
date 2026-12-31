@@ -278,6 +278,13 @@ class LenientFileReadsCdfSpec extends IvmParitySpecBase("lenient-file-reads") wi
             else attempt(view.refresh) shouldBe ((None, Some("no_pending_deltas")))
           }
         }
+        val strict = all.find(_.name == "lfr_ctl_strict_sums").get
+        val ansi   = "spark.sql.ansi.enabled"
+        val before = meta(strict.name)
+        MvCommandHelper.withSessionConf(spark, Map(ansi -> (!spark.sessionState.conf.ansiEnabled).toString)) {
+          refused(strict.refresh, strict.policy)
+          meta(strict.name) shouldBe before
+        }
         sql(s"REFRESH MATERIALIZED VIEW lfr_ctl_absent EXPECT QUERY HASH '$Hash' IF EXISTS")
           .head()
           .getString(0) shouldBe "absent"

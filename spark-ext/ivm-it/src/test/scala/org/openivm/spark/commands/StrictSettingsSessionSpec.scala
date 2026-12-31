@@ -86,6 +86,34 @@ class StrictSettingsSessionSpec extends IvmParitySpecBase("strict-settings-sessi
 
   private def plan(query: String) = spark.sql(query).queryExecution.analyzed
 
+  it("compares effective parser, time and internal SQL defaults and retains unregistered SQL options") {
+    val query    = "SELECT k, size(split(v, ',')) AS n FROM sss_raw"
+    val stored   = baseline(query, query)
+    val conf     = spark.sessionState.conf
+    val internal = "spark.sql.parser.escapedStringLiterals"
+    val size     = "spark.sql.legacy.sizeOfNull"
+    val time     = "spark.sql.legacy.timeParserPolicy"
+    def matches  = WindowPartitionKeys.matchesSettings(spark, stored, plan(query))
+    val defaults = Seq(internal, size, time).map(k => k -> conf.getConfString(k)).toMap
+    MvCommandHelper.withSessionConf(
+      spark,
+      defaults.updated(internal, defaults(internal).toUpperCase(java.util.Locale.ROOT))
+    ) {
+      matches shouldBe true
+    }
+    Seq(
+      internal                               -> (!defaults(internal).toBoolean).toString,
+      size                                   -> (!defaults(size).toBoolean).toString,
+      time                                   -> (if (defaults(time) == "LEGACY") "CORRECTED" else "LEGACY"),
+      "spark.sql.openivm.test.unknownOption" -> "changed"
+    ).foreach { case (key, value) =>
+      withClue(key) {
+        MvCommandHelper.withSessionConf(spark, Map(key -> value)) { matches shouldBe false }
+        matches shouldBe true
+      }
+    }
+  }
+
   private def baseline(initial: String, repair: String) =
     WindowPartitionKeys
       .baselineSettings(
