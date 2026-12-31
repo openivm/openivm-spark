@@ -463,7 +463,7 @@ private[commands] object RefreshPolicyTransition {
   def wrapper(meta: MvMetadata): (Option[String], Option[String]) =
     (meta.properties.get("_ivm_having_pred"), meta.backingViewSuffix)
 
-  private def viewSql(
+  private[commands] def viewSql(
       spark: SparkSession,
       name: TableIdentifier,
       meta: MvMetadata,

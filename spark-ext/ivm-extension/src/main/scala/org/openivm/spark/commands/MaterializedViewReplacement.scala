@@ -85,10 +85,21 @@ private[spark] object MaterializedViewReplacement extends Logging {
 
   private val ManagedCommits = "_ivm_replace_managed_commits"
 
-  def prepareManaged(spark: SparkSession, before: Journal, next: MvMetadata, base: Long, token: String): MvMetadata = {
+  private val ManagedPinned = "_ivm_replace_pinned_view"
+  private val ManagedFinal  = "_ivm_replace_final_view"
+
+  def prepareManaged(
+      spark: SparkSession,
+      before: Journal,
+      next: MvMetadata,
+      base: Long,
+      token: String,
+      publicView: Option[SavedView]
+  ): MvMetadata = {
     val path = before.previous.get._1
     require(
-      !next.usesBackingDataTable && before.tables == Seq(before.name -> path) &&
+      next.usesBackingDataTable == before.view.nonEmpty && publicView.map(_.ident) == before.view.map(_.ident) &&
+        before.tables == Seq((if (next.usesBackingDataTable) dataTableId(before.name) else before.name) -> path) &&
         before.newPaths == Seq(next.location),
       "Changed managed replacement layout"
     )
@@ -102,10 +113,23 @@ private[spark] object MaterializedViewReplacement extends Logging {
     )
     StreamingDependencyWitness.requireNativeGeneration(spark, path, head.metadata.id)
     StreamingDependencyWitness.requireNativeGeneration(spark, next.location, staged.metadata.id)
+    val wrapper = before.view
+      .map { oldView =>
+        val old = MvCatalog.lookupStored(spark, next.name).get
+        require(
+          matches(SessionCatalogLookup.getTableMetadata(spark, before.name), oldView),
+          "Wrapper changed before replacement"
+        )
+        val schema = spark.table(sqlIdent(before.name)).schema
+        val pinned = RefreshPolicyTransition.viewSql(spark, before.name, old, schema, Some(base))
+        spark.sql(pinned).queryExecution.assertAnalyzed()
+        Map(ManagedPinned -> pinned, ManagedFinal -> encode(before.copy(view = publicView)))
+      }
+      .getOrElse(Map.empty[String, String])
     val expected = CreateCommitReceipt.read(spark, next.location, token)
     val pending = next.copy(
       location = path,
-      properties = next.properties ++ Map(
+      properties = next.properties ++ wrapper ++ Map(
         JournalKey     -> encode(before),
         ManagedBase    -> base.toString,
         ManagedToken   -> token,
@@ -129,7 +153,10 @@ private[spark] object MaterializedViewReplacement extends Logging {
     val base  = pending.properties(ManagedBase).toLong
     val token = pending.properties(ManagedToken)
     require(
-      journal.tables == Seq(journal.name -> destination) && journal.view.isEmpty &&
+      journal.view.isDefined == pending.usesBackingDataTable &&
+        journal.tables == Seq(
+          (if (pending.usesBackingDataTable) dataTableId(journal.name) else journal.name) -> destination
+        ) &&
         journal.newPaths.size == 1 && destination == pending.location && !samePath(spark, stage, destination) &&
         next != previous && pending.lastVersion == base + 1,
       "Invalid in-place replacement journal"
@@ -145,7 +172,7 @@ private[spark] object MaterializedViewReplacement extends Logging {
     val head = log.update()
     validateCatalogRegistration(
       spark,
-      journal.name,
+      journal.tables.head._1,
       destination,
       requireExists = true,
       expectedTableId = Some(head.metadata.id)
@@ -161,6 +188,19 @@ private[spark] object MaterializedViewReplacement extends Logging {
           head.domainMetadata == staged.domainMetadata,
         "Managed replacement requires compatible Delta table features and layout"
       )
+      journal.view.foreach { saved =>
+        val pinned  = saved.copy(text = pending.properties(ManagedPinned))
+        val current = SessionCatalogLookup.getTableMetadata(spark, journal.name)
+        if (!matches(current, pinned)) {
+          require(matches(current, saved), "Cannot pin a different public view")
+          spark.sql(s"ALTER VIEW ${sqlIdent(journal.name)} AS ${pinned.text}")
+          require(
+            matches(SessionCatalogLookup.getTableMetadata(spark, journal.name), pinned),
+            "Wrapper pin not confirmed"
+          )
+        }
+        CommandConcurrencyInjection.afterReplaceWrapperPin()
+      }
       val rows = spark.read.format("delta").option("versionAsOf", staged.version).load(stage)
       log.withNewTransaction(None, Some(head)) { txn =>
         txn.updateMetadata(staged.metadata)
@@ -180,10 +220,40 @@ private[spark] object MaterializedViewReplacement extends Logging {
       "Managed replacement target changed; not overwriting it"
     )
     StreamingDependencyWitness.installReplacement(spark, destination, previous, stage, next)
-    spark.catalog.refreshTable(sqlIdent(journal.name))
+    spark.catalog.refreshTable(sqlIdent(journal.tables.head._1))
+    journal.view.foreach { saved =>
+      val descriptor = decode(pending.properties(ManagedFinal))
+      require(descriptor.copy(view = journal.view) == journal, "Unrelated wrapper publication journal")
+      val desired = descriptor.view.get
+      require(desired.ident == saved.ident, "Replacement wrapper changed name")
+      val name    = sqlIdent(journal.name)
+      def current = SessionCatalogLookup.getTableMetadata(spark, journal.name)
+      val pinned  = saved.copy(text = pending.properties(ManagedPinned))
+      if (!current.viewText.contains(desired.text)) {
+        require(matches(current, pinned), s"Cannot unpin a different public view $name")
+        spark.sql(s"ALTER VIEW $name AS ${desired.text}")
+      }
+      val props   = savedProperties(current)
+      val removed = saved.properties.filter { case (key, _) => desired.properties.contains(key) }
+      require(
+        current.tableType == CatalogTableType.VIEW &&
+          Set(saved.properties, removed, desired.properties).contains(props),
+        s"Unrecognized properties of replacement wrapper $name"
+      )
+      val remove = props.keySet -- desired.properties.keySet
+      val set    = desired.properties.filterNot { case (k, v) => props.get(k).contains(v) }
+      if (remove.nonEmpty) {
+        val keys = remove.toSeq.sorted.map(k => "'" + k.replace("'", "\\'") + "'").mkString(", ")
+        spark.sql(s"ALTER VIEW $name UNSET TBLPROPERTIES IF EXISTS ($keys)")
+      }
+      if (set.nonEmpty) spark.sql(s"ALTER VIEW $name SET TBLPROPERTIES (${renderTableProperties(set).mkString(", ")})")
+      require(matches(current, desired), s"Replacement wrapper $name not confirmed")
+    }
     CommandConcurrencyInjection.maybeAfterReplaceRegistration()
     val cleared =
-      pending.copy(properties = pending.properties -- Seq(JournalKey, ManagedBase, ManagedToken, ManagedCommits))
+      pending.copy(properties =
+        pending.properties -- Seq(JournalKey, ManagedBase, ManagedToken, ManagedCommits, ManagedPinned, ManagedFinal)
+      )
     OpenIvmStateBarrier.withMutation(spark) {
       CdfWatermarkCatalog.removeForView(spark, metaName(pending.name))
       CreatePublicationLedger.record(spark, destination, next)
@@ -678,7 +748,7 @@ private[spark] object MaterializedViewReplacement extends Logging {
     check(!props.contains(JournalKey), "an earlier replacement has not been recovered")
       .orElse(
         check(
-          !managed || changedQuery && !meta.usesBackingDataTable,
+          !managed || changedQuery,
           if (LakehouseRoots.explicitManagedTablesRoot(spark).nonEmpty) "spark.openivm.managedTablesRoot is set"
           else "its database is a lakehouse that manages table locations"
         )
@@ -714,7 +784,9 @@ private[spark] object MaterializedViewReplacement extends Logging {
           else
             StreamingTableManager.resolveMaterializedCascadeDescendants(spark, meta).forall(_.kind == "materialized") &&
             !hasReader(spark, meta, unboundOnly = true),
-          "other materialized views or streaming tables read it"
+          if (!changedQuery) "other materialized views or streaming tables read it"
+          else
+            "a streaming or unbound reader cannot prove its source generation; explicitly retire the affected readers, replace the view, and recreate those readers"
         )
       )
       .orElse(

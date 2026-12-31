@@ -958,6 +958,15 @@ private[spark] object CommandConcurrencyInjection {
     if (hook != null) hook()
   }
 
+  private val wrapperPinned = new ThreadLocal[() => Unit]
+  def withAfterReplaceWrapperPin[A](hook: => Unit)(body: => A): A = {
+    val previous = wrapperPinned.get()
+    wrapperPinned.set(() => hook)
+    try body
+    finally wrapperPinned.set(previous)
+  }
+  def afterReplaceWrapperPin(): Unit = Option(wrapperPinned.get()).foreach(_())
+
   @volatile private var afterReplaceRegistration: () => Unit = null
 
   /** Fires after a committed replacement registered its names and sealed their generation, before the swap
@@ -6327,14 +6336,18 @@ case class CreateMaterializedViewCommand(
     // registration and the identity probe all address exactly one physical
     // Delta table. Identical to `location` whenever the MV owns its own data
     // table (`dataIdent == name`), which is every non-backing-table layout.
-    if (
-      inPlace && (usesBackingDataTable || replaced.exists(
-        _.usesBackingDataTable
-      ) || propagation.mode != ChangeFeedMode.Cdf)
-    )
-      MaterializedViewReplacement.reject(name, "its changed definition requires a backing view or intercepted inputs")
+    if (inPlace && propagation.mode != ChangeFeedMode.Cdf)
+      MaterializedViewReplacement.reject(
+        name,
+        "intercept mode cannot reset staged inputs in place; explicitly drop and recreate the view and its affected readers"
+      )
+    if (inPlace && replaced.exists(_.usesBackingDataTable != usesBackingDataTable))
+      MaterializedViewReplacement.reject(
+        name,
+        "the public name must change between TABLE and VIEW; explicitly drop and recreate the view and its affected readers"
+      )
     val dataLocation: String =
-      if (dataIdent == name) location else mvLocation(spark, replacementIdent(dataIdent))
+      if (inPlace || dataIdent == name) location else mvLocation(spark, replacementIdent(dataIdent))
     if (recovery.isDefined) {
       val fresh = new Path(dataLocation)
       require(
@@ -7747,7 +7760,8 @@ case class CreateMaterializedViewCommand(
                   journal,
                   publishedMeta,
                   managedBase.get,
-                  createWriteToken
+                  createWriteToken,
+                  publicView
                 )
                 publicationCommitted = true
               case Some(journal) =>

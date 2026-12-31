@@ -2547,16 +2547,22 @@ redefined, such as one another view reads, refuses with the recovery a refresh
 names.
 
 Any other definition is a redefinition. In Delta CDF mode, a changed query for a
-view stored directly as a Delta table can be installed at the same location.
+view can be installed at the same location when the old and new definitions
+both use a direct Delta table, or both use a public SQL view over a backing
+Delta table.
 OpenIVM uses this path when a lakehouse manages the table location or a
 materialized view reads the old generation. It stages the new rows privately,
 journals their source versions and the exact Delta commits, then replaces the
 live schema and rows in one Delta commit without dropping the name. A plain
-reader sees either generation, not a missing table. Retrying the statement
+reader sees either generation, not a missing table. For a public SQL view,
+OpenIVM first pins its projection (including HAVING and Top-K) to the old
+backing version with `ALTER VIEW AS`. It installs the new backing schema and
+data while that pin remains readable, then publishes the new projection over
+the live backing table with `ALTER VIEW AS`. Neither name is dropped. Retrying the statement
 after an interruption finishes installation from the journal. A dependent view
 bound to the retired generation refuses refresh without advancing. Drop and
 re-create that reader against the new definition, adjusting its query if the
-columns it used changed. Replacements requiring a public SQL wrapper, an
+columns it used changed. Replacements changing the public relation between TABLE and VIEW, an
 intercept-mode rebuild, or unverified dependency retirement still refuse.
 
 For an external view with no readers the new definition is built completely
