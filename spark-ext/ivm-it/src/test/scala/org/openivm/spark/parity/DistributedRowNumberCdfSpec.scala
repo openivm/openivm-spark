@@ -142,7 +142,11 @@ class DistributedRowNumberCdfSpec extends IvmParitySpecBase("distributed-row-num
     OpenIvmCostCountBus.drain(spark.sparkContext)
     val ended = finals.values().toArray(new Array[SparkPlanInfo](0)).toSeq.flatMap(nodes)
     ended.exists(_.nodeName == DistributedRowNumberExec.NodeName) shouldBe true
-    val windows = plans.toArray(new Array[SparkPlanInfo](0)).toSeq.flatMap(nodes).filter(_.nodeName == "Window")
+    val windows = plans
+      .toArray(new Array[SparkPlanInfo](0))
+      .toSeq
+      .flatMap(nodes)
+      .filter(n => Set("Window", "RepairWindow")(n.nodeName))
     windows.flatMap(exchangeBelow).map(_.simpleString).filter(_.contains("SinglePartition")) shouldBe empty
   }
 

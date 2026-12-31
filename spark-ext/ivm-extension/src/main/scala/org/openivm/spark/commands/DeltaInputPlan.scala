@@ -58,8 +58,8 @@ object DeltaInputPlan {
     def of(snapshot: Snapshot, read: Option[Set[String]]): Identity =
       Identity(
         snapshot.metadata.id,
-        sha256Utf8(SourceColumns.withoutComments(SourceColumns.readOnly(snapshot.metadata.schema, read)).json),
-        sha256Utf8(snapshot.metadata.schema.json),
+        sha256Utf8(SourceColumns.withIdentityOnly(SourceColumns.readOnly(snapshot.metadata.schema, read)).json),
+        sha256Utf8(SourceColumns.withIdentityOnly(snapshot.metadata.schema).json),
         sha256Utf8(snapshot.protocol.json),
         sha256Utf8(json.writeValueAsString(snapshot.metadata.partitionColumns.toArray))
       )
@@ -195,7 +195,7 @@ object DeltaInputPlan {
         s"Delta input ${input.name} changed physical identity"
       )
       def hashed(schema: StructType) =
-        if (whole) schema else SourceColumns.withoutComments(SourceColumns.readOnly(schema, input.read))
+        SourceColumns.withIdentityOnly(if (whole) schema else SourceColumns.readOnly(schema, input.read))
       val identity = identities.getOrElse(input.name, Identity.of(snapshot, input.read))
       entry.put("name", input.name)
       entry.put("role", input.role)

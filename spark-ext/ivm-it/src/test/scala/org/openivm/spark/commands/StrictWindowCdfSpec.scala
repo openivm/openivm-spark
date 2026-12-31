@@ -92,7 +92,7 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
     // Netting an input's change images (#544) sums over a window of those images alone, not over a ranking's input.
     def windowRows(n: SparkPlanInfo): Vector[Long] = {
       val below   = n.children.toVector.flatMap(windowRows)
-      val ranking = n.nodeName == "Window" || n.nodeName == DistributedRowNumberExec.NodeName
+      val ranking = Set("Window", "RepairWindow", DistributedRowNumberExec.NodeName)(n.nodeName)
       if (!ranking || n.simpleString.contains(" AS openivm_image_net_")) below
       else {
         n.children.size shouldBe 1
