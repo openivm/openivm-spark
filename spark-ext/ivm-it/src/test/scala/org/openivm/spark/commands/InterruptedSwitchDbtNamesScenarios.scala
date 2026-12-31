@@ -231,7 +231,9 @@ abstract class InterruptedSwitchDbtNamesScenarios extends IvmParitySpecBase("int
     val schema      = schemas("i").last
     val (view, src) = (schema.view("isd_i"), schema.view("isd_i_src"))
     val files       = wedge(view, src, dependent = true)
-    sql(s"DROP MATERIALIZED VIEW ${schema.internal.get}.isd_i")
+    val drop        = s"DROP MATERIALIZED VIEW ${schema.internal.get}.isd_i"
+    refuses(drop, "OPENIVM_DROP_RESTRICTED", "isd_i_dep")
+    sql(s"$drop CASCADE")
     dropped(schema, "isd_i", files)
     create(view, having(src))
     switch(view)
