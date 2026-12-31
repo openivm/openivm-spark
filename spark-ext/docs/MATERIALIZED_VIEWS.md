@@ -1881,6 +1881,11 @@ SNAPSHOT` rebuilds from the current inputs. It does not preserve rows retained
 only in the view. A whole-table replacement that changes the name or type of a
 column the view reads also refuses `RESUME INPUTS`. Back up any retained-only
 rows, then drop and recreate the view. If the query must change, drop and recreate it.
+
+The view's own Delta target has a stricter rule: switching its checkpoint policy
+to V2 is maintenance when the protocol adds no other reader feature. A different
+new reader feature is not proven maintenance, even in the same commit.
+
 For a renamed input column, `DeltaSourceChanges.ReadContractChange` reports the
 first incompatible Delta version and both names by column-mapping identity, even
 after later appends. When Delta history is available, `INCOMPATIBLE_VIEW_SCHEMA_CHANGE`

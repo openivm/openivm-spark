@@ -134,7 +134,8 @@ private[commands] object DeltaInputRefresh extends Logging {
       configuration = metadata.configuration.filter { case (key, _) =>
         val k     = key.toLowerCase(java.util.Locale.ROOT)
         val delta = k.startsWith("delta.") && !k.startsWith("delta.constraints.")
-        (delta && !DeltaSourceChanges.ReadNeutralProperties(k)) || k.startsWith("_ivm_") ||
+        (delta && k != DeltaSourceChanges.CheckpointPolicy && !DeltaSourceChanges.ReadNeutralProperties(k)) ||
+        k.startsWith("_ivm_") ||
         k.startsWith("openivm.") || k.startsWith("spark.") || k == MaterializedViewLifecycle.QueryHashKey
       }
     )
@@ -156,7 +157,8 @@ private[commands] object DeltaInputRefresh extends Logging {
     }
 
   def compatibleTarget(before: Snapshot, after: Snapshot): Boolean =
-    sameTarget(before.metadata, after.metadata) && DeltaSourceChanges.writeOnlyUpgrade(before.protocol, after.protocol)
+    sameTarget(before.metadata, after.metadata) &&
+      DeltaSourceChanges.targetMaintenanceUpgrade(before.protocol, after.protocol)
 
   def provesMaintenance(log: DeltaLog, start: Long, head: Snapshot): Boolean = {
     if (start < 0L || start > head.version) return false
@@ -229,7 +231,7 @@ private[commands] object DeltaInputRefresh extends Logging {
         .flatten
         .exists { state =>
           holds(state.metadata.schema) && state.metadata.columnMappingMode == head.metadata.columnMappingMode &&
-          DeltaSourceChanges.writeOnlyUpgrade(state.protocol, head.protocol) &&
+          DeltaSourceChanges.targetMaintenanceUpgrade(state.protocol, head.protocol) &&
           scala.util.Try(RefreshCommitEvidence.restorable(spark, state, head)).getOrElse(false)
         }
     if (read) RefreshPolicyTransition.wedgedRecovery(spark, view, meta)
@@ -491,14 +493,14 @@ private[commands] object DeltaInputRefresh extends Logging {
       val operations = actions.collect { case info: CommitInfo => info.operation }
       val seal       = DeltaCommitClassifier.isRefreshSeal(actions)
       // A commit of metadata and protocol alone changes no row while its metadata keeps the target contract and its
-      // protocol only adds support for later writes.
+      // protocol only adds support for later writes or V2 checkpoints.
       def metadataOnly(): Boolean = {
         val metadata = actions.collect { case m: Metadata => m }
         val upgrades = actions.collect { case p: Protocol => p }
         val compatible = baseline.exists { base =>
           actions.size == 1 + metadata.size + upgrades.size && actions.size > 1 &&
           metadata.size <= 1 && metadata.forall(m => sameTarget(base.metadata, m)) &&
-          upgrades.size <= 1 && upgrades.forall(p => protocol.exists(DeltaSourceChanges.writeOnlyUpgrade(_, p)))
+          upgrades.size <= 1 && upgrades.forall(p => protocol.exists(DeltaSourceChanges.targetMaintenanceUpgrade(_, p)))
         }
         protocol = upgrades.headOption.orElse(protocol)
         compatible

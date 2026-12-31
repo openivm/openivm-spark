@@ -801,6 +801,7 @@ object DeltaSourceChanges {
   }
 
   private[spark] val AdaptiveFileSize = "delta.targetFileSize.adaptive"
+  private[spark] val CheckpointPolicy = "delta.checkpointpolicy"
 
   // Each governs retention, checkpoint/statistics layout, future write behavior, or file layout. None changes the
   // values in a version; a file continues to decode under the same logical schema.
@@ -830,7 +831,7 @@ object DeltaSourceChanges {
   ).map(_.toLowerCase(Locale.ROOT))
 
   private val SourceOnlyNeutralProperties = Set(
-    "delta.checkpointPolicy",
+    CheckpointPolicy,
     "delta.enableTypeWidening",
     "delta.enableRowTracking",
     "delta.columnMapping.mode"
@@ -929,6 +930,20 @@ object DeltaSourceChanges {
     before.minReaderVersion == after.minReaderVersion && before.readerFeatures == after.readerFeatures &&
       before.minWriterVersion <= after.minWriterVersion && supported(before).subsetOf(supported(after)) &&
       (supported(after) -- supported(before)).subsetOf(WriteOnlyFeatures)
+
+  // V2 checkpoints change the log format, not the owned target's rows or data-file contract.
+  private[spark] def targetMaintenanceUpgrade(before: Protocol, after: Protocol): Boolean =
+    writeOnlyUpgrade(before, after) || {
+      val was     = supported(before)
+      val now     = supported(after)
+      val added   = now -- was
+      val readers = after.readerFeatures.getOrElse(Set.empty[String])
+      before.minReaderVersion <= after.minReaderVersion &&
+      after.minReaderVersion == 3 && before.minWriterVersion <= after.minWriterVersion &&
+      before.readerFeatures.forall(_.subsetOf(readers)) &&
+      (readers -- was) == Set("v2Checkpoint") &&
+      was.subsetOf(now) && added.subsetOf(WriteOnlyFeatures + "v2Checkpoint")
+    }
 
   /** Whether `after` reads every row as `before` does and adds only known read-neutral or write-only features.
     */
