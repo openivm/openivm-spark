@@ -237,7 +237,9 @@ abstract class RefreshPolicyReplaceScenarios extends IvmParitySpecBase("refresh-
     metadata(up).refreshPolicy shouldBe RefreshPolicy.Incremental
     val (before, downstream) = (metadata(up), metadata(down))
     val failure              = intercept[Exception](replace(up, "REFRESH POLICY INCREMENTAL", s"$upBody AND k > 1"))
-    causes(failure).map(_.getMessage).mkString("\n") should include("read it")
+    causes(failure).map(_.getMessage).mkString("\n") should include(
+      "its changed definition requires a backing view or intercepted inputs"
+    )
     metadata(up) shouldBe before
     metadata(down) shouldBe downstream
     sql(s"INSERT INTO $source VALUES (4, 6, 'd')")

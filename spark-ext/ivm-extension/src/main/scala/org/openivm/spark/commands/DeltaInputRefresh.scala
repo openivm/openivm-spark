@@ -23,6 +23,7 @@ import org.apache.spark.sql.delta.actions.{
 import org.apache.spark.sql.types.{DataType, StructType}
 import org.openivm.spark.analyzer.{DeltaWriteTransactions, SourceChangeLedger}
 import org.openivm.spark.common._
+import org.openivm.spark.common.rocksdb.OpenIvmStateSync
 
 import scala.jdk.CollectionConverters._
 import scala.util.control.NonFatal
@@ -1835,11 +1836,10 @@ private[commands] object DeltaInputRefresh extends Logging {
         }
         CommandConcurrencyInjection.maybePauseBeforeRefreshFinalize()
         val after = target.update()
-        require(
-          after.metadata.id == tableId && (after.version == base ||
-            provesTargetInterval(target, base, after.version, Some(txn))),
-          "Delta subscription write has no unique transaction proof"
-        )
+        val proven = after.metadata.id == tableId && (after.version == base ||
+          provesTargetInterval(target, base, after.version, Some(txn)))
+        if (!proven) OpenIvmStateSync.checkWriterAfterWriteFailure(spark)
+        require(proven, "Delta subscription write has no unique transaction proof")
         cut.pinned.verify(spark)
         val (outcome, reason) =
           if (cut.recoveryReason.exists(Set(StateLag, Resumed, RefreshCostGuard.Reason))) Full -> cut.recoveryReason

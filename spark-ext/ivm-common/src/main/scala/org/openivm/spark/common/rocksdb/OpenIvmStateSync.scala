@@ -3892,6 +3892,10 @@ object OpenIvmStateSync {
     if (!writerLeaseApplies(spark)) None
     else writerBindingOf(spark).map(_.lease).filter(_.held).map(_.tenure)
 
+  /** A target proof failure is retryable only when the persisted lease no longer belongs to this writer's tenure. */
+  private[openivm] def checkWriterAfterWriteFailure(spark: SparkSession): Unit =
+    if (writerLeaseApplies(spark)) writerBindingOf(spark).foreach(_.lease.checkAfterWriteFailure())
+
   private def writerBindingOf(spark: SparkSession): Option[WriterBinding] =
     stateSyncUri(spark).flatMap { uri =>
       Option(writerBindings.get(s"${spark.sparkContext.applicationId}|$uri|${OpenIvmStateBarrier.root(spark)}"))

@@ -358,6 +358,23 @@ private[rocksdb] final class StateSyncWriterLease(
   def takenOver(outcome: String): Option[StateSyncWriterException] =
     synchronized(lostToHolder.map(_ => lost(lostReason.getOrElse("another application took it over"), outcome)))
 
+  /** Diagnoses a failed target proof without renewing or retaking the lease, even if background renewal already
+    * noticed the loss. Read the current holder rather than reporting a cached takeover.
+    */
+  def checkAfterWriteFailure(): Unit = synchronized {
+    if (lastTenure != 0L) {
+      val newest = newestRecord()
+      if (!newest.exists(r => r.owner == owner.id && r.tenure == lastTenure && r.held))
+        throw StateSyncWriterException.leaseLost(
+          root,
+          lastTenure,
+          "its writer lease record changed before the target write could be proven",
+          newest.filter(_.held).map(_.holder),
+          "Its state was not published."
+        )
+    }
+  }
+
   /** Logs a lease that ended while it was renewed in the background; the next write reports or retakes it. */
   def reportLoss(): Unit = {
     val reason = lostReason.getOrElse("it ended")
