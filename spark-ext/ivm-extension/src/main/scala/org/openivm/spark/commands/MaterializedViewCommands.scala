@@ -6264,9 +6264,12 @@ case class CreateMaterializedViewCommand(
       } && !catalogPreservesColumnCase(spark, name)
     // A policy switch may add hidden maintenance columns. Keep the public schema
     // stable across switches without a second materialization or a new Delta ID.
+    val needsWrapper = isHavingViewIncremental || topKViewSuffix.nonEmpty || requiresPublicProjection ||
+      requiresCasePreservingView || publicOutputs.nonEmpty
+    // FULL normally reserves a wrapper for later policy switches, but does not need one to expose an exact table.
+    // For an in-place replacement the existing public object's kind is part of its contract with readers.
     val usesBackingDataTable =
-      forceFull || isHavingViewIncremental || topKViewSuffix.nonEmpty || requiresPublicProjection ||
-        requiresCasePreservingView || publicOutputs.nonEmpty
+      if (inPlace) replaced.exists(_.usesBackingDataTable) || needsWrapper else forceFull || needsWrapper
     // The backing table stores each output under the name the initial load gives it. An output name the compiled
     // program respelled without a mapping isn't there, so the view is refused before anything is written.
     if (usesBackingDataTable) MvCommandHelper.requireStoredOutputs(name, analyzed.output, physicalOutput, publicOutputs)
@@ -6349,12 +6352,16 @@ case class CreateMaterializedViewCommand(
     if (inPlace && propagation.mode != ChangeFeedMode.Cdf)
       MaterializedViewReplacement.reject(
         name,
-        "intercept mode cannot reset staged inputs in place; explicitly drop and recreate the view and its affected readers"
+        s"intercept mode cannot transfer staged input cursors to a new generation of ${sqlIdent(name)}; " +
+          "CREATE MATERIALIZED VIEW under a separate name and migrate readers to its independent staging cut. " +
+          s"To reuse this name, preserve retained history, DROP MATERIALIZED VIEW ${sqlIdent(name)}, then CREATE it and its dependent definitions again"
       )
     if (inPlace && replaced.exists(_.usesBackingDataTable != usesBackingDataTable))
       MaterializedViewReplacement.reject(
         name,
-        "the public name must change between TABLE and VIEW; explicitly drop and recreate the view and its affected readers"
+        s"the direct table ${sqlIdent(name)} cannot expose this definition without a wrapper for its public projection, filter or limit; " +
+          "CREATE MATERIALIZED VIEW under a new name and migrate its readers. To reuse this name, preserve any retained history, " +
+          s"DROP MATERIALIZED VIEW ${sqlIdent(name)}, then CREATE it with the new query and recreate its dependent definitions"
       )
     val dataLocation: String =
       if (inPlace || dataIdent == name) location else mvLocation(spark, replacementIdent(dataIdent))

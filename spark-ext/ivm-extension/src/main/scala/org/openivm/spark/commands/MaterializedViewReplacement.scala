@@ -337,6 +337,30 @@ private[spark] object MaterializedViewReplacement extends Logging {
     MvCatalog.ensureTables(spark)
     recoverInterrupted(spark, cmd.name, MvCatalog.lookupForRelation(spark, cmd.name)) match {
       case None =>
+        SessionCatalogLookup
+          .tableMetadata(spark, cmd.name)
+          .filter { target =>
+            target.tableType != CatalogTableType.VIEW && target.provider.exists(_.equalsIgnoreCase("delta")) &&
+            !DeltaTableVersion
+              .requireSnapshot(spark, target.location.toString)
+              .metadata
+              .configuration
+              .contains(CreateRecoveryWatermarksMarker)
+          }
+          .foreach { _ =>
+            val dest = sqlIdent(cmd.name)
+            throw new AnalysisException(
+              "_LEGACY_ERROR_TEMP_2273",
+              Map(
+                "message" ->
+                  s"$dest already exists as a Delta table; it was not changed. To retain its rows and identity, fence its writers, " +
+                  s"record DESCRIBE DETAIL $dest and DESCRIBE HISTORY $dest LIMIT 1, then CREATE MATERIALIZED VIEW IF NOT EXISTS " +
+                  s"under a new sibling name with 'openivm.publish.table' = '${cmd.name.table.replace("'", "''")}' and " +
+                  "'openivm.publish.takeover' = '<table-uuid>@<version>' using a query with identical rows and schema. " +
+                  "Only a verified local managed destination is eligible; otherwise keep the table and use a separate MV name."
+              )
+            )
+          }
         LostViewState.leftover(spark, cmd.name).foreach { left =>
           DeltaInputs.requireListedInputs(spark, cmd)
           if (StreamingDependencyWitness.configured(spark)) {
@@ -804,12 +828,19 @@ private[spark] object MaterializedViewReplacement extends Logging {
                 .map(_.name.mkString("."))
                 .sorted
                 .mkString(", ") +
-                "; explicitly drop and recreate those streaming tables from retained source history before resuming"
+                s"; keep ${sqlIdent(name)} and its checkpoints, CREATE the replacement under a new name and migrate readers. " +
+                "To reuse the original name, preserve retained history and definitions, run " +
+                others
+                  .map(t => "DROP STREAMING TABLE " + t.name.map(p => s"`${p.replace("`", "``")}`").mkString("."))
+                  .sorted
+                  .mkString(", ") +
+                ", retry the replacement, then recreate the affected readers from retained inputs"
             )
           else
             reader(spark, meta, unboundOnly = true).map { child =>
-              s"${sqlIdent(child.name)} has no verified source-generation binding; explicitly drop that reader " +
-                "and account for its descendants, replace the source, then recreate the reader and its descendants"
+              s"${sqlIdent(child.name)} has no verified source-generation binding; keep it and CREATE the replacement under a new name. " +
+                s"To reuse ${sqlIdent(name)}, preserve retained history and dependent definitions, DROP MATERIALIZED VIEW ${sqlIdent(child.name)}, " +
+                "retry the replacement and recreate that reader and its descendants"
             }
         }
       }

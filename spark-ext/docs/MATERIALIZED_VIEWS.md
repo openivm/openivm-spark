@@ -2535,8 +2535,7 @@ names.
 
 Any other definition is a redefinition. In Delta CDF mode, a changed query for a
 view can be installed at the same location when the old and new definitions
-both use a direct Delta table, or both use a public SQL view over a backing
-Delta table.
+can preserve the public relation kind. A public SQL view stays a view even if the new query would normally create a direct table. A direct table stays direct when the physical rows, types and column names are exactly the public result, even under `FULL`. A direct table cannot hide maintenance columns, apply a read-time HAVING filter or Top-K limit, or publish remapped output names.
 OpenIVM uses this path when a lakehouse manages the table location or a
 materialized view reads the old generation. It stages the new rows privately,
 journals their source versions and the exact Delta commits, then replaces the
@@ -2547,10 +2546,29 @@ backing version with `ALTER VIEW AS`. It installs the new backing schema and
 data while that pin remains readable, then publishes the new projection over
 the live backing table with `ALTER VIEW AS`. Neither name is dropped. Retrying the statement
 after an interruption finishes installation from the journal. A dependent view
-bound to the retired generation refuses refresh without advancing. Drop and
-re-create that reader against the new definition, adjusting its query if the
-columns it used changed. Replacements changing the public relation between TABLE and VIEW, an
-intercept-mode rebuild, or unverified dependency retirement still refuse.
+bound to the retired generation refuses refresh without advancing. If its stored
+query still resolves and the new binding is verified, restate the reader's own
+`CREATE OR REPLACE MATERIALIZED VIEW` to retain its name and history. If a used
+column was removed, save its dependent definitions and retained history before
+dropping and recreating it with corrected SQL.
+
+When a direct target genuinely needs a wrapper, keep the existing target and
+create the replacement under a new name, then migrate readers. The same
+non-destructive alternative applies when intercept staging, a streaming
+checkpoint, or an unverified reader still belongs to the old generation. To
+reuse the name, first preserve history and dependent definitions. For a
+streaming reader run the named `DROP STREAMING TABLE`, or for an unbound MV
+run the named `DROP MATERIALIZED VIEW`, then retry and recreate the affected
+readers. For a direct-to-wrapper or intercept rebuild, drop and recreate the
+target and rebuild its descendants. A drop can cascade; do not use it if
+inputs cannot reconstruct the rows you need.
+
+A plain Delta table is not an MV. OR REPLACE leaves its rows, location, and
+identity untouched. For loss-free takeover use a separately named publisher
+with `openivm.publish.table` and `openivm.publish.takeover` as described
+above: fence writers, capture its UUID/version, and first prove schema and
+duplicate-sensitive row parity. A changed query is not permission to replace
+an unrelated table.
 
 For an external view with no readers the new definition is built completely
 at fresh physical paths, so it gets a new location and Delta table identity.

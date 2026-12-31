@@ -27,23 +27,47 @@ class ManagedWrapperRedefinitionSpec extends SourceHistoryLossScenarios("managed
     assertMvCorrect(view, next)
   }
 
-  it("refuses a TABLE to VIEW or VIEW to TABLE transition before touching its rows") {
+  it("keeps the existing public kind when FULL and AUTO would choose different kinds at creation") {
     val db = "mwr_transition"
     FabricLakehouseCatalog.schema(spark, db, Some(s"$warehouseDir/mwr_transition_house/Tables"))
     sql(s"CREATE TABLE $db.src (id INT) USING DELTA")
     sql(s"INSERT INTO $db.src VALUES (1), (2), (2)")
     val old  = s"SELECT id FROM $db.src"
     val next = s"SELECT id FROM $db.src WHERE id = 2"
-    Seq(("AUTO", "FULL", "table"), ("FULL", "AUTO", "wrapper")).foreach { case (from, to, suffix) =>
-      val view = s"$db.result_$suffix"
+    Seq(("AUTO", "FULL", false), ("FULL", "AUTO", true)).foreach { case (from, to, wrapped) =>
+      val view = s"$db.result_$wrapped"
       create(view, from, old)
-      val version = backingVersion(view)
-      val message = intercept[Exception](create(view, to, next, orReplace = true)).getMessage
-      message should include("TABLE and VIEW")
-      message should include("recreate")
-      backingVersion(view) shouldBe version
-      assertMvCorrect(view, old)
+      val location = meta(view).location
+      create(view, to, next, orReplace = true)
+      meta(view).usesBackingDataTable shouldBe wrapped
+      meta(view).location shouldBe location
+      assertMvCorrect(view, next)
+      sql(s"INSERT INTO $db.src VALUES (2)")
+      refresh(view)
+      assertMvCorrect(view, next)
     }
+    val direct  = s"$db.result_false"
+    val version = backingVersion(direct)
+    val error = intercept[Exception](
+      create(direct, "AUTO", s"SELECT id, COUNT(*) AS n FROM $db.src GROUP BY id HAVING COUNT(*) > 1", orReplace = true)
+    )
+    error.getMessage should include("without a wrapper")
+    error.getMessage should include("DROP MATERIALIZED VIEW")
+    backingVersion(direct) shouldBe version
+    assertMvCorrect(direct, next)
+  }
+
+  it("preserves an ordinary Delta table and names guarded sibling adoption") {
+    val db = "mwr_plain"
+    FabricLakehouseCatalog.schema(spark, db, Some(s"$warehouseDir/mwr_plain_house/Tables"))
+    val dest = s"$db.existing"
+    sql(s"CREATE TABLE $dest (id INT) USING DELTA")
+    sql(s"INSERT INTO $dest VALUES (1),(1)")
+    val before  = spark.sql(s"DESCRIBE HISTORY $dest LIMIT 1").head().getAs[Long]("version")
+    val refusal = intercept[Exception](create(dest, "AUTO", "SELECT 9 AS id", orReplace = true))
+    refusal.getMessage should include("openivm.publish.takeover")
+    spark.sql(s"DESCRIBE HISTORY $dest LIMIT 1").head().getAs[Long]("version") shouldBe before
+    assertMvCorrect(dest, "SELECT * FROM VALUES (1),(1) AS t(id)")
   }
 
   it("publishes a new wrapper schema without exposing an incompatible backing generation at any recovery step") {
