@@ -108,7 +108,7 @@ class DeltaInputColumnDriftSpec extends IvmParitySpecBase("delta-input-column-dr
       error.subscription shouldBe Some(view -> source)
       error.version shouldBe version
       error.changes shouldBe Seq("schema: renamed `v` -> `payload`")
-      error.getMessage should (include(s"DROP MATERIALIZED VIEW $view") and include("CREATE it again"))
+      error.getMessage should include(s"ALTER MATERIALIZED VIEW $view RESUME INPUTS FROM CURRENT SNAPSHOT")
       state shouldBe before
       assertMvCorrect(view, "SELECT * FROM VALUES (1,'kept'), (2,NULL) AS t(k,v)")
     }

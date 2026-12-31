@@ -405,7 +405,7 @@ class SourceChangeCineCdfSpec extends IvmParitySpecBase("source-change-cine") wi
     rebuilds("scc_c") shouldBe empty
   }
 
-  it("leaves Delta subscriptions their typed DROP and CREATE remedy, and CREATE IF NOT EXISTS writes nothing") {
+  it("leaves Delta subscriptions their typed snapshot-resume remedy, and CREATE IF NOT EXISTS writes nothing") {
     sql("CREATE TABLE scc_s_bronze (k STRING, v INT, o STRING) USING DELTA")
     sql("INSERT INTO scc_s_bronze VALUES ('a', 1, 'x'), ('b', 2, 'y')")
     sql("CREATE TABLE scc_s_lkp (o STRING, tag STRING) USING DELTA")
@@ -419,10 +419,10 @@ class SourceChangeCineCdfSpec extends IvmParitySpecBase("source-change-cine") wi
       withClue(s"$view: ") {
         val kept = backingVersion(view)
         intercept[DeltaSourceChanges.ReadContractChange](cine(view, query, policy)).getMessage should
-          include(s"DROP MATERIALIZED VIEW $view and CREATE it again")
+          include(s"ALTER MATERIALIZED VIEW $view RESUME INPUTS FROM CURRENT SNAPSHOT")
         val refused = intercept[AnalysisException](refresh(view)).getMessage
         refused should include("INCOMPATIBLE_VIEW_SCHEMA_CHANGE")
-        refused should include("DROP and recreate")
+        refused should include("RESUME INPUTS FROM CURRENT SNAPSHOT")
         intercept[AnalysisException](sql(s"REFRESH MATERIALIZED VIEW $view FULL").collect()).getMessage should
           include("MATERIALIZED_VIEW_SUBSCRIPTION_CHANGE_REFUSED")
         backingVersion(view) shouldBe kept

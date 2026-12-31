@@ -155,7 +155,10 @@ private[commands] object DeltaInputRefresh extends Logging {
     }
 
   def compatibleTarget(before: Snapshot, after: Snapshot): Boolean =
-    sameTarget(before.metadata, after.metadata) && DeltaSourceChanges.writeOnlyUpgrade(before.protocol, after.protocol)
+    sameTarget(before.metadata, after.metadata) && DeltaSourceChanges.readNeutralUpgrade(
+      before.protocol,
+      after.protocol
+    )
 
   def provesMaintenance(log: DeltaLog, start: Long, head: Snapshot): Boolean = {
     if (start < 0L || start > head.version) return false
@@ -228,7 +231,7 @@ private[commands] object DeltaInputRefresh extends Logging {
         .flatten
         .exists { state =>
           holds(state.metadata.schema) && state.metadata.columnMappingMode == head.metadata.columnMappingMode &&
-          DeltaSourceChanges.writeOnlyUpgrade(state.protocol, head.protocol) &&
+          DeltaSourceChanges.readNeutralUpgrade(state.protocol, head.protocol) &&
           scala.util.Try(RefreshCommitEvidence.restorable(spark, state, head)).getOrElse(false)
         }
     if (read)
@@ -499,7 +502,7 @@ private[commands] object DeltaInputRefresh extends Logging {
         val compatible = baseline.exists { base =>
           actions.size == 1 + metadata.size + upgrades.size && actions.size > 1 &&
           metadata.size <= 1 && metadata.forall(m => sameTarget(base.metadata, m)) &&
-          upgrades.size <= 1 && upgrades.forall(p => protocol.exists(DeltaSourceChanges.writeOnlyUpgrade(_, p)))
+          upgrades.size <= 1 && upgrades.forall(p => protocol.exists(DeltaSourceChanges.readNeutralUpgrade(_, p)))
         }
         protocol = upgrades.headOption.orElse(protocol)
         compatible

@@ -30,6 +30,12 @@ object SourceColumns {
     */
   def withIdentityOnly(schema: StructType): StructType = identityOnly(schema).asInstanceOf[StructType]
 
+  /** `schema` with only logical names, types, and nullability; all field metadata is ignored. */
+  def withoutFieldMetadata(schema: StructType): StructType = logicalOnly(schema).asInstanceOf[StructType]
+
+  /** Whether any nested field carries a column-mapping identity. */
+  def hasColumnMappingIdentity(schema: StructType): Boolean = containsIdentity(schema)
+
   private def identityOnly(dataType: DataType): DataType = dataType match {
     case struct: StructType =>
       StructType(struct.fields.map { field =>
@@ -41,6 +47,26 @@ object SourceColumns {
     case array: ArrayType => array.copy(elementType = identityOnly(array.elementType))
     case map: MapType     => map.copy(keyType = identityOnly(map.keyType), valueType = identityOnly(map.valueType))
     case other            => other
+  }
+
+  private def logicalOnly(dataType: DataType): DataType = dataType match {
+    case struct: StructType =>
+      StructType(struct.fields.map { field =>
+        field.copy(dataType = logicalOnly(field.dataType), metadata = Metadata.empty)
+      })
+    case array: ArrayType => array.copy(elementType = logicalOnly(array.elementType))
+    case map: MapType     => map.copy(keyType = logicalOnly(map.keyType), valueType = logicalOnly(map.valueType))
+    case other            => other
+  }
+
+  private def containsIdentity(dataType: DataType): Boolean = dataType match {
+    case struct: StructType =>
+      struct.fields.exists { field =>
+        IdentityKeys.exists(field.metadata.contains) || containsIdentity(field.dataType)
+      }
+    case array: ArrayType => containsIdentity(array.elementType)
+    case map: MapType     => containsIdentity(map.keyType) || containsIdentity(map.valueType)
+    case _                => false
   }
 
   private def strip(dataType: DataType): DataType = dataType match {

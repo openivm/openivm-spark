@@ -9926,8 +9926,8 @@ case class RefreshMaterializedViewCommand(
             "colName"     -> column,
             "expectedNum" -> expected,
             "actualCols"  -> actual,
-            "suggestion" -> ("DROP and recreate the materialized view; CREATE OR REPLACE cannot redefine one with " +
-              "a Delta subscription")
+            "suggestion"  -> s"ALTER MATERIALIZED VIEW ${sqlIdent(name)} RESUME INPUTS FROM CURRENT SNAPSHOT, " +
+              "if its stored query still analyzes"
           )
         )
       }
