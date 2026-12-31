@@ -167,6 +167,9 @@ class CalendarNewDayCdfSpec extends IvmParitySpecBase("calendar-new-day") with C
         at(3)(refreshMv(mv))
         OpenIvmCostCountBus.drain(sc)
       } finally sc.removeSparkListener(listener)
+      RefreshProfileCatalog.scanAll(spark).filter(_.viewName.endsWith(mv)).map(_.stepName) should contain(
+        "calendar_partition_proof"
+      )
       tasks.get() should be < 80L
       assertMvCorrect(mv, textQuery(src, "DATE '2026-03-03'"))
       val feed = spark.read
@@ -193,6 +196,30 @@ class CalendarNewDayCdfSpec extends IvmParitySpecBase("calendar-new-day") with C
         .exists(r => r.viewName.endsWith(mv) && r.stepName == CalendarRanking.Reason) shouldBe true
       assertMvCorrect(mv, textQuery(src, "DATE '2026-03-04'"))
     }
+  }
+
+  it("keeps an earlier winner when its day has another file or a skipped deletion") {
+    val src   = "cnd_prior_input"
+    val mv    = "cnd_prior_winner"
+    val input = s"$src WITH ('changeFeedMode'='log','skipChangeCommits'='true')"
+    def at[A](day: Int)(f: => A): A =
+      EvaluationClock.withFixedClock(Instant.parse(f"2026-03-$day%02dT00:00:00Z"))(f)
+    sql(s"CREATE TABLE $src(d STRING,k BIGINT,v BIGINT) USING DELTA PARTITIONED BY (d)")
+    sql(s"INSERT INTO $src VALUES ('20260301',0,1),('20260303',1,20),('20260304',2,30)")
+    at(2) {
+      sql(s"CREATE MATERIALIZED VIEW $mv REFRESH POLICY INCREMENTAL STRICT AS ${textQuery(input, "current_date()")}")
+    }
+    sql(s"INSERT INTO $src VALUES ('20260303',1,10)")
+    at(3)(refreshMv(mv))
+    val expected = "SELECT * FROM VALUES (1L,20L,20260303),(2L,30L,20260304) AS t(k,v,day_key)"
+    assertMvCorrect(mv, expected)
+    sql(s"DELETE FROM $src WHERE d='20260304'")
+    sql(s"INSERT INTO $src VALUES ('20260304',2,5)")
+    at(4)(refreshMv(mv))
+    assertMvCorrect(mv, expected)
+    val steps = RefreshProfileCatalog.scanAll(spark).filter(_.viewName.endsWith(mv)).map(_.stepName)
+    steps should not contain "calendar_partition_proof"
+    steps should not contain "calendar_window_new_day"
   }
 
   Seq("nondigit" -> "'2026030x'", "length" -> "'202603012'", "null" -> "NULL").foreach { case (label, invalid) =>
