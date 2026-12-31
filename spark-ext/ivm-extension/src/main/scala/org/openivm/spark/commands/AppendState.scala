@@ -589,14 +589,14 @@ private[commands] object AppendState extends Logging {
     if (!IndexedLocatedReplace.canLocate(spark, head, 0L, allowDistributed = true, schema.fieldNames.toSeq))
       return false
     if (!AppendStateTargetIndex.isReadyAt(spark, view, head, schema, shape.keys)) return false
-    val targetRows = AppendStateTargetIndex.targetLogicalRows(head).getOrElse(return false)
-    val touched = AppendStateTargetIndex.changedKeys(rows, shape.keys).getOrElse(return false)
+    val files      = head.allFiles.collect().toVector
+    val targetRows = AppendStateTargetIndex.targetLogicalRows(files).getOrElse(return false)
+    val touched    = AppendStateTargetIndex.changedKeys(rows, shape.keys).getOrElse(return false)
     if (touched.isEmpty) return true
     if (!AppendStateTargetIndex.belowTouchLimit(targetRows, touched.size.toLong)) return false
 
-    val source   = s"openivm_append_source_${UUID.randomUUID().toString.replace("-", "_")}"
-    val target   = s"openivm_append_index_${UUID.randomUUID().toString.replace("-", "_")}"
-    val keysView = s"openivm_append_keys_${UUID.randomUUID().toString.replace("-", "_")}"
+    val source = s"openivm_append_source_${UUID.randomUUID().toString.replace("-", "_")}"
+    val target = s"openivm_append_index_${UUID.randomUUID().toString.replace("-", "_")}"
     val lookupToken = AppendStateTargetIndex
       .lookupTokenAt(spark, view, input.meta.location, head, schema, shape.keys, touched)
       .getOrElse(return false)
@@ -644,23 +644,16 @@ private[commands] object AppendState extends Logging {
       )
       val writeRows = candidate.select(columns.map(c => col(quote(c))): _*).persist(StorageLevel.MEMORY_AND_DISK)
       try {
-        if (writeRows.take(1).isEmpty) {
-          return true
-        }
-        val changedOption = AppendStateTargetIndex.changedKeys(writeRows, shape.keys)
-        val changed       = changedOption.getOrElse(return false)
-        val keyColumns    = shape.keys.map(k => col(quote(k))).toArray
-        writeRows.select(keyColumns.toSeq: _*).distinct().createOrReplaceTempView(keysView)
-        val removed = spark.sql(
-          s"SELECT ${columns.map(c => s"t.${quote(c)} AS ${quote(c)}").mkString(", ")}, " +
-            s"t.${quote(AppendStateTargetIndex.FileColumn)}, t.${quote(AppendStateTargetIndex.PositionColumn)} " +
-            s"FROM ${quote(target)} AS t INNER JOIN ${quote(keysView)} AS k ON " +
-            shape.keys.map(k => s"${column("t", k)} <=> ${column("k", k)}").mkString(" AND ")
-        )
+        val changed = AppendStateTargetIndex.changedKeys(writeRows, shape.keys).getOrElse(return false)
+        if (changed.isEmpty) return true
+        val changedSet = changed.iterator.map(_.toVector).toSet
+        val removed =
+          AppendStateTargetIndex.frame(spark, schema, lookupToken.entries.filter(e => changedSet(e.key.toVector)))
         val writers = writeRows.rdd.getNumPartitions.min(spark.sparkContext.defaultParallelism).max(1)
         IndexedLocatedReplace.commitIndexed(
           log,
           head,
+          files,
           removed,
           writeRows,
           writers,
@@ -687,7 +680,6 @@ private[commands] object AppendState extends Logging {
         }
       } finally writeRows.unpersist()
     } finally {
-      spark.catalog.dropTempView(keysView)
       spark.catalog.dropTempView(target)
       spark.catalog.dropTempView(source)
     }

@@ -75,6 +75,7 @@ private[commands] object IndexedLocatedReplace {
   def commitIndexed(
       log: DeltaLog,
       head: Snapshot,
+      files: Seq[AddFile],
       removed: DataFrame,
       rows: DataFrame,
       writers: Int,
@@ -87,7 +88,6 @@ private[commands] object IndexedLocatedReplace {
       else if (marker.exists(m => txn.snapshot.transactions.get(m.appId).exists(_ >= m.version))) None
       else {
         marker.foreach(m => txn.updateSetTransaction(m.appId, m.version, None))
-        val files = txn.snapshot.allFiles.collect().toSeq
         DeltaLog.assertRemovable(txn.snapshot)
         txn.readWholeTable()
         txn.trackFilesRead(files)

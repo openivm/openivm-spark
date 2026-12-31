@@ -4,11 +4,15 @@ import java.io.{ByteArrayInputStream, ByteArrayOutputStream, DataInputStream, Da
 import java.nio.ByteBuffer
 import java.util.Arrays
 
+import scala.reflect.ClassTag
+
 import org.apache.hadoop.fs.Path
+import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.{DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{GenericInternalRow, UnsafeProjection, UnsafeRow}
 import org.apache.spark.sql.delta.{DeltaLog, Snapshot}
+import org.apache.spark.sql.delta.actions.AddFile
 import org.apache.spark.sql.functions.{col, floor, lit}
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
 import org.apache.spark.storage.StorageLevel
@@ -228,15 +232,15 @@ private[commands] object AppendStateTargetIndex {
     orderedPair(entry.key, row, schema, column)
   }
 
-  def targetLogicalRows(head: Snapshot): Option[Long] =
-    head.allFiles.collect().foldLeft(Option(0L)) { (total, file) =>
+  def targetLogicalRows(files: Seq[AddFile]): Option[Long] =
+    files.foldLeft(Option(0L)) { (total, file) =>
       for {
         current <- total; count <- file.numLogicalRecords if count >= 0L && Long.MaxValue - current >= count
       } yield current + count
     }
 
   def belowTouchLimit(head: Snapshot, touchedKeys: Long): Boolean =
-    targetLogicalRows(head).exists(belowTouchLimit(_, touchedKeys))
+    targetLogicalRows(head.allFiles.collect().toVector).exists(belowTouchLimit(_, touchedKeys))
 
   def belowTouchLimit(targetRows: Long, touchedKeys: Long): Boolean =
     touchedKeys >= 0L && targetRows > 0L &&
@@ -463,6 +467,34 @@ private[commands] object AppendStateTargetIndex {
     else Some(orderedKeys.zip(values).map { case (key, value) => decode(key, value.get) }.toVector)
   }
 
+  // Inline small partition results in one Spark job. An oversized partition is drained individually from the
+  // persisted pages, as with toLocalIterator, without rereading its Delta input or collecting the entire RDD.
+  private def withBatchPages[A: ClassTag, B](pages: RDD[A])(bytes: A => Long)(consume: Iterator[A] => B): B = {
+    pages.persist(StorageLevel.MEMORY_AND_DISK)
+    try {
+      val budget = MaxRangeBytes / math.max(1, pages.getNumPartitions)
+      val first = pages.context.runJob(
+        pages,
+        (it: Iterator[A]) => {
+          val kept = Vector.newBuilder[A]
+          var used = 0L
+          while (it.hasNext && used <= budget) {
+            val page = it.next()
+            used += bytes(page)
+            if (used <= budget) kept += page
+          }
+          if (used <= budget) Some(kept.result()) else None
+        }
+      )
+      consume(first.indices.iterator.flatMap { part =>
+        first(part) match {
+          case Some(items) => items.iterator
+          case None        => pages.context.runJob(pages, (it: Iterator[A]) => it.toArray, Seq(part)).head.iterator
+        }
+      })
+    } finally pages.unpersist(blocking = false)
+  }
+
   def changedKeys(rows: DataFrame, keys: Seq[String]): Option[Vector[Array[Byte]]] =
     indices(rows.schema, keys).flatMap { keyIndices =>
       val rowSchema = rows.schema
@@ -486,12 +518,14 @@ private[commands] object AppendStateTargetIndex {
             page.result()
           }
         }
-      }.toLocalIterator
-      val seen = mutable.LinkedHashMap.empty[Vector[Byte], Array[Byte]]
-      while (pages.hasNext && seen.size <= MaxKeys) {
-        pages.next().foreach(key => seen.getOrElseUpdate(key.toVector, key))
       }
-      if (pages.hasNext || seen.size > MaxKeys) None else Some(seen.values.toVector)
+      withBatchPages(pages)(page => page.iterator.map(_.length.toLong).sum) { it =>
+        val seen = mutable.LinkedHashMap.empty[Vector[Byte], Array[Byte]]
+        while (it.hasNext && seen.size <= MaxKeys) {
+          it.next().foreach(key => seen.getOrElseUpdate(key.toVector, key))
+        }
+        if (it.hasNext || seen.size > MaxKeys) None else Some(seen.values.toVector)
+      }
     }
 
   def fileCounts(spark: SparkSession, view: String): Map[String, Long] =
@@ -644,12 +678,17 @@ private[commands] object AppendStateTargetIndex {
               UpdatePage(sortedEntries, sortedOrdered)
             }
           }
-        }.toLocalIterator
+        }
         val values = Vector.newBuilder[(Array[Byte], Array[Byte])]
-        while (pages.hasNext) {
-          val page = pages.next()
-          values ++= page.entries
-          orderedPutsBuilder ++= page.orderedEntries
+        withBatchPages(pages)(page =>
+          (page.entries.iterator ++ page.orderedEntries.iterator).map { case (k, v) =>
+            k.length.toLong + v.length
+          }.sum
+        ) { it =>
+          it.foreach { page =>
+            values ++= page.entries
+            orderedPutsBuilder ++= page.orderedEntries
+          }
         }
         val result     = values.result()
         val changedSet = changed.iterator.map(_.toVector).toSet
