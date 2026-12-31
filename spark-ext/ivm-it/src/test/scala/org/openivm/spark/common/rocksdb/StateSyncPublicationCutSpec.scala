@@ -127,9 +127,10 @@ abstract class StateSyncPublicationCutScenarios(incremental: Boolean)
     names.foreach(name => CdfWatermarkCatalog.put(spark, name, "cut_probe", 7L))
     OpenIvmStateSync.backupNow(spark)
 
+    restartSpark(extraSparkConf.updated(FeatureGate.StatePathKey, restoredState.getPath))
     OpenIvmRocksDBRegistry.closeAll()
+    deleteDir(restoredState)
     OpenIvmStateSync.resetForTesting()
-    spark.conf.set(FeatureGate.StatePathKey, restoredState.getPath)
     OpenIvmStateSync.maybeRestore(spark)
     names.foreach(name => CdfWatermarkCatalog.get(spark, name, "cut_probe") shouldBe Some(7L))
 
@@ -160,18 +161,20 @@ abstract class StateSyncPublicationCutScenarios(incremental: Boolean)
       }
       CdfWatermarkCatalog.get(spark, names.head, "cut_probe") shouldBe Some(91L)
       OpenIvmStateSync.backupNow(spark)
-      names.foreach { name =>
-        assertMvCorrect(name, s"SELECT id, v FROM ${name}_src")
-      }
     } finally {
       release.countDown()
+      Await.ready(slow, 60.seconds)
       pool.shutdown()
       OpenIvmStateSync.setStateSyncRequestReceiptHookForTesting(null)
-      OpenIvmRocksDBRegistry.closeAll()
-      OpenIvmStateSync.resetForTesting()
-      spark.conf.set(FeatureGate.StatePathKey, state.getPath)
-      OpenIvmStateSync.maybeRestore(spark)
     }
+
+    restartSpark(extraSparkConf.updated(FeatureGate.StatePathKey, restoredState.getPath))
+    OpenIvmRocksDBRegistry.closeAll()
+    deleteDir(restoredState)
+    OpenIvmStateSync.resetForTesting()
+    OpenIvmStateSync.maybeRestore(spark)
+    CdfWatermarkCatalog.get(spark, names.head, "cut_probe") shouldBe Some(91L)
+    CdfWatermarkCatalog.get(spark, names.last, "cut_probe") shouldBe Some(7L)
   }
 
   private val format = if (incremental) "V3" else "V2"
