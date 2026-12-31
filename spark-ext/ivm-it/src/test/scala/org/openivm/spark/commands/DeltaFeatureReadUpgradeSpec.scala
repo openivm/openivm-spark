@@ -133,7 +133,11 @@ class DeltaFeatureReadUpgradeSpec extends IvmParitySpecBase("delta-feature-read-
   }
 
   it("keeps column-mapping enablement exact") {
-    upgrade("mapping", "SET TBLPROPERTIES ('delta.columnMapping.mode'='name')")
+    val mappingUpgrade =
+      if (spark.version.startsWith("3.5"))
+        "SET TBLPROPERTIES ('delta.columnMapping.mode'='name', 'delta.minReaderVersion'='2', 'delta.minWriterVersion'='5')"
+      else "SET TBLPROPERTIES ('delta.columnMapping.mode'='name')"
+    upgrade("mapping", mappingUpgrade)
   }
 
   it("keeps an unread collation addition exact") {
