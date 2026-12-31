@@ -187,7 +187,7 @@ abstract class OrphanedRegistrationScenarios extends IvmParitySpecBase("orphaned
     refuses("REFRESH MATERIALIZED VIEW orb", "orb")
     unchanged("orb", left)
     refuses("REFRESH MATERIALIZED VIEW orb_dn", "orb")
-    sql("DROP MATERIALIZED VIEW orb")
+    sql("DROP MATERIALIZED VIEW orb CASCADE")
     spark.catalog.tableExists("orb_dn") shouldBe false
     rows("orb") shouldBe empty
     rows("orb_dn") shouldBe empty
