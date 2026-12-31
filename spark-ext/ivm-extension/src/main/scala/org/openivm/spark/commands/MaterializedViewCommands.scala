@@ -6596,7 +6596,7 @@ case class CreateMaterializedViewCommand(
       else None
     val stagedRecovery = existingLoad
       .filter { target =>
-        !reservationProof.recorded && target.metadata.configuration.contains(CreateRecoveryProof.StagedKey)
+        !reservationProof.recorded && target.metadata.configuration.contains(CreateRecoveryProof.PrecommitProperty)
       }
       .map(reservationProof.verifyStaged)
     val unpublishedSampleId = existingLoad.filter(_ => anyRows).map { target =>
@@ -7027,7 +7027,7 @@ case class CreateMaterializedViewCommand(
         !replacingTarget && propagation.mode == ChangeFeedMode.Cdf &&
         RefreshEvidence.viewDefinitions(analyzed).isDefined
       )
-        Map(CreateRecoveryProof.RequiredKey -> "true", CreateRecoveryProof.StagedKey -> "true")
+        Map(CreateRecoveryProof.RequiredProperty -> "true", CreateRecoveryProof.PrecommitProperty -> "true")
       else Map.empty[String, String]
     val nonce = if (StreamingDependencyWitness.configured(spark)) Some(UUID.randomUUID().toString) else None
     val createBinding =

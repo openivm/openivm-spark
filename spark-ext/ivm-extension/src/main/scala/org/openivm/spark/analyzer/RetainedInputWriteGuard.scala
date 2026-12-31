@@ -50,13 +50,13 @@ private[spark] class RetainedInputWriteGuard(session: SparkSession) extends Rule
 }
 
 private[spark] object RetainedInputWriteGuard {
-  val EnabledKey                      = "spark.openivm.deltaInputs.writeGuard.enabled"
-  val ApprovalKey                     = "spark.openivm.deltaInputs.writeGuard.approvedReset"
+  val EnabledSetting                  = "spark.openivm.deltaInputs.writeGuard.enabled"
+  val ApprovalSetting                 = "spark.openivm.deltaInputs.writeGuard.approvedReset"
   val executing: ThreadLocal[Boolean] = ThreadLocal.withInitial(() => false)
   private val json                    = new ObjectMapper()
 
   def enabled(spark: SparkSession): Boolean =
-    FeatureGate.enabled(spark) && spark.conf.get(EnabledKey, "false").toBoolean
+    FeatureGate.enabled(spark) && spark.conf.get(EnabledSetting, "false").toBoolean
 
   def run[A](spark: SparkSession)(body: => A): A =
     if (!enabled(spark) || executing.get()) body
@@ -183,8 +183,8 @@ private[spark] object RetainedInputWriteGuard {
       val approval = s"${txn.snapshot.metadata.id}:$hash"
       // DELETE is not a reader-side reset. Use an approved empty overwrite instead, so #684 sees the reset.
       val approved = !emptyDelete && spark.conf.synchronized {
-        if (spark.conf.getOption(ApprovalKey).contains(approval)) {
-          spark.conf.unset(ApprovalKey)
+        if (spark.conf.getOption(ApprovalSetting).contains(approval)) {
+          spark.conf.unset(ApprovalSetting)
           true
         } else false
       }
