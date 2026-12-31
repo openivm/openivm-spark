@@ -14,7 +14,8 @@ class PostCommitWriterLeaseSpec extends IvmParitySpecBase("post-commit-writer-le
   override protected def extraSparkConf: Map[String, String] = Map(
     FeatureGate.StateSyncUriKey ->
       new File(warehouseDir, "writer-lease-default").getAbsoluteFile.toURI.toString,
-    FeatureGate.StateSyncAsyncEnabledKey -> "false"
+    FeatureGate.StateSyncAsyncEnabledKey    -> "false",
+    FeatureGate.StateSyncWriterLeaseWaitKey -> "0"
   )
 
   private def markers(root: Path): Seq[String] = {
@@ -34,7 +35,10 @@ class PostCommitWriterLeaseSpec extends IvmParitySpecBase("post-commit-writer-le
       val mv = s"pcwl_$slug"
       sql(s"CREATE TABLE ${mv}_src (id INT) USING DELTA")
       sql(s"INSERT INTO ${mv}_src VALUES (1)")
-      sql(s"CREATE MATERIALIZED VIEW $mv AS SELECT id FROM ${mv}_src").collect()
+      sql(
+        s"CREATE MATERIALIZED VIEW $mv AS SELECT id FROM ${mv}_src " +
+          "WITH ('changeFeedMode'='log','skipChangeCommits'='true')"
+      ).collect()
       sql(s"INSERT INTO ${mv}_src VALUES (2)")
       body(root, mv, OpenIvmStateSync.writerLeaseForTesting(spark).get)
     } finally {
@@ -50,12 +54,12 @@ class PostCommitWriterLeaseSpec extends IvmParitySpecBase("post-commit-writer-le
       CommandConcurrencyInjection.withBeforeRefreshFinalize {
         mvDataVersion(mv) should be > before.lastVersion
         assertMvCorrect(mv, s"SELECT id FROM ${mv}_src")
-        takeover
         // An independent target commit has no transaction proof belonging to the suspended refresh.
         spark
           .newSession()
           .sql(s"ALTER TABLE delta.`${before.location}` SET TBLPROPERTIES ('test.marker'='peer')")
           .collect()
+        takeover
       }(refreshMv(mv))
     }
     MvCatalog.lookup(spark, TableIdentifier(mv)).get shouldBe before
