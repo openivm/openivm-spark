@@ -364,6 +364,23 @@ class IvmParserSpec extends AnyFunSpec with Matchers with BeforeAndAfterAll {
       full.properties shouldBe Map("k" -> "v")
     }
 
+    it("distinguishes one-shot FULL from REFRESH POLICY FULL and rejects invalid combinations") {
+      val parser = spark.sessionState.sqlParser
+      val ddl    = "CREATE OR REFRESH MATERIALIZED VIEW"
+      def parse(tail: String) =
+        parser.parsePlan(s"$ddl v $tail AS SELECT 1").asInstanceOf[CreateMaterializedViewCommand]
+      parse("REFRESH POLICY FULL").refreshExisting shouldBe Some(false)
+      parse("REFRESH POLICY INCREMENTAL STRICT FULL").refreshExisting shouldBe Some(true)
+      Seq(
+        s"$ddl IF NOT EXISTS v AS SELECT 1",
+        "CREATE MATERIALIZED VIEW v FULL AS SELECT 1",
+        s"EXPLAIN $ddl v FULL AS SELECT 1",
+        s"SHOW REFRESH SQL FOR $ddl v AS SELECT 1"
+      ).foreach { statement =>
+        intercept[ParseException](parser.parsePlan(statement))
+      }
+    }
+
     it("rejects OR REPLACE with IF NOT EXISTS and in dry runs") {
       Seq(
         "CREATE OR REPLACE MATERIALIZED VIEW IF NOT EXISTS v AS SELECT 1",

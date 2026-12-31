@@ -12,7 +12,7 @@ import org.apache.spark.internal.Logging
 import org.apache.spark.sql.{AnalysisException, Row, SparkSession}
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.catalog.{CatalogTable, CatalogTableType}
-import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
+import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, View}
 import org.apache.spark.sql.delta.{DeltaLog, Snapshot}
 import org.openivm.spark.common.{
   BatchVerdict,
@@ -70,7 +70,9 @@ private[spark] object MaterializedViewReplacement extends Logging {
   import MvCommandHelper._
 
   val RestatementSettingsKey = "_ivm_restatement_settings"
-  val JournalKey: String     = "_ivm_replace_journal_v1"
+
+  final case class Restatement(meta: MvMetadata, consumedCut: Boolean)
+  val JournalKey: String = "_ivm_replace_journal_v1"
 
   /** Data of generations that replacements of the view retired and that is not deleted yet, as each path's Delta
     * table ID. The replacement's metadata row publishes it, so neither a failed delete nor a stop after publication
@@ -142,6 +144,12 @@ private[spark] object MaterializedViewReplacement extends Logging {
               RefreshPolicyTransition.releaseJournal(spark, held)
             } match {
             case None => Some(cmd.copy(orReplace = false))
+            case Some(live) if PublishedTable.changesDestination(live, cmd.properties) =>
+              reject(cmd.name, "a publisher must retain its declared destination and takeover guard")
+            case Some(live) if PublishedTable.pendingHandoff(spark, live) =>
+              if (cmd.refreshPolicy != live.refreshPolicy || !sameDefinition(spark, cmd, live))
+                reject(cmd.name, "retry the pending publisher handoff before replacing its definition")
+              Some(cmd.copy(orReplace = false, ifNotExists = true))
             case Some(live) if cmd.sourceOptions.nonEmpty || live.properties.contains(DeltaSourcePolicy.Property) =>
               if (cmd.refreshPolicy != live.refreshPolicy || !sameDefinition(spark, cmd, live))
                 reject(cmd.name, "a Delta subscription requires an explicit lifecycle change")
@@ -238,89 +246,167 @@ private[spark] object MaterializedViewReplacement extends Logging {
     * names, and keeps its policy and the views that read it. A view no refresh can rebuild in place is refused before
     * anything changes, naming the DROP after which the next CREATE creates it.
     */
-  def declare(spark: SparkSession, cmd: CreateMaterializedViewCommand, approval: Option[String]): Option[MvMetadata] = {
+  def declare(
+      spark: SparkSession,
+      cmd: CreateMaterializedViewCommand,
+      approval: Option[String],
+      observed: Option[MvMetadata] = None
+  ): Option[Restatement] = {
     // An older engine stored a key without checking it, so restating that key checks it too.
     def stated(meta: MvMetadata): Boolean = {
       val key = cmd.properties.get(MvColumnContract.UniqueKeyProperty)
       key != meta.properties.get(MvColumnContract.UniqueKeyProperty) ||
       key.nonEmpty && !meta.properties.contains(MvColumnContract.VerifiedUniqueKey)
     }
-    Try(MvCatalog.lookupReadOnly(spark, cmd.name)).toOption.flatten.flatMap { meta =>
-      lazy val unchanged = cmd.refreshPolicy == meta.refreshPolicy && cmd.sourceOptions.isEmpty &&
-        !meta.properties.contains(DeltaSourcePolicy.Property) &&
-        meta.properties.get(RestatementSettingsKey).exists(FullSourceSnapshot.settingsCandidates(spark).contains) &&
-        sameDefinition(spark, cmd, meta, declaring = true, recomputable = true)
-      // sameDefinition checked the live source types of this exact SQL. A different stored body (including an
-      // output-name rewrite), a changed definition, and every under-lock recheck still run the retyping probe.
+    observed.orElse(Try(MvCatalog.lookupReadOnly(spark, cmd.name)).toOption.flatten).flatMap { meta =>
+      // Check the definition first so this analysis can reuse the current statement's body plan.
+      lazy val recordedQuery =
+        meta.properties.get(RestatementSettingsKey).map(_ => StatementSnapshots.analyzed(spark, cmd.originalQueryText))
+      lazy val settingsMatch = meta.properties.get(RestatementSettingsKey).exists { recorded =>
+        FullSourceSnapshot.restatementSettingsMatch(spark, recorded, plans = recordedQuery.toSeq)
+      }
+      val guarded = cmd.properties.get(MaterializedViewLifecycle.QueryHashKey).exists(_.nonEmpty) &&
+        !FeatureGate.stateSyncAsyncEnabled(spark) && ChangeFeedMode.fromSession(spark) == ChangeFeedMode.Cdf &&
+        approval.isEmpty && !DeltaInputPlan.required(spark)
       if (
-        !stated(meta) && reconciliation(spark, cmd, meta, cmd.originalQueryText == meta.querySql && unchanged).isEmpty
+        guarded && !stated(meta) && cmd.sourceOptions.isEmpty && cmd.refreshPolicy == meta.refreshPolicy &&
+        !meta.properties.contains(JournalKey) && !meta.properties.contains(DeltaSourcePolicy.Property) &&
+        meta.timeTravelPins.isEmpty && Try(
+          sameStatement(spark, cmd, meta, declaring = true) && settingsMatch &&
+            recordedQuery.exists(plan => atConsumedCut(spark, cmd, meta, plan)) &&
+            RecordedProjection.rederived(spark, cmd.name, meta, RecordedProjection.journaled(spark, meta)).isEmpty
+        ).getOrElse(false)
       )
-        Some(meta).filter(_ => unchanged)
+        Some(Restatement(meta, consumedCut = true))
+      else if (observed.nonEmpty) declare(spark, cmd, approval)
       else {
-        val upstream = Try(resolveUpstreamMvDependencyLockKeys(spark, cmd.name)._1)
-        val viewKeys = mvLockKeys(spark, cmd.name, Some(meta))
-        val changed = RefreshMutex.withLocks(upstream.getOrElse(Nil), viewKeys) {
-          MvCatalog
-            .lookupForRelation(spark, cmd.name)
-            .map(live => live -> reconciliation(spark, cmd, live))
-            .filter { case (live, found) =>
-              found.nonEmpty || stated(live) && sameDefinition(spark, cmd, live, declaring = true)
-            } match {
-            case None                => false
-            case Some((live, found)) =>
-              // As in run: a failed resolution fails closed, and lock keys that changed start over.
-              val held = upstream.get
-              if (
-                resolveUpstreamMvDependencyLockKeys(spark, cmd.name)._1 != held ||
-                mvLockKeys(spark, cmd.name, Some(live)) != viewKeys
-              ) true
-              else {
-                // Only a CREATE IF NOT EXISTS is refused here: a CREATE OR REPLACE of a view with a Delta subscription
-                // runs as one only when it states the key the view declares.
-                MvColumnContract.requireKeyKept(spark, live, cmd.properties, restating = true)
-                if (approval.nonEmpty || DeltaInputPlan.required(spark))
-                  DeltaInputPlan.validate(spark, approval, DeltaInputPlan.inspect(spark, cmd))
-                DeltaInputPlan.within(DeltaInputPlan.mvKey(spark, cmd.name)) {
-                  val view    = sqlIdent(cmd.name)
-                  val rebuild = found.collect { case Right(refresh) => refresh }
-                  found.collect { case Left(rederived) => rederived }.foreach { rederived =>
-                    val remedy = RefreshPolicyTransition.wedgedRecovery(spark, view, live) +
-                      ": after the DROP, the next CREATE MATERIALIZED VIEW IF NOT EXISTS creates it with this build's " +
-                      "projection"
-                    throw RecordedProjection.refusal(view, strict = false, rederived.earlier, Some(remedy))
-                  }
-                  val recovering = unacknowledged(spark, live)
-                  MvColumnContract.requireDeclarable(spark, live, cmd.properties, recovering || rebuild.nonEmpty)
-                  // The rebuild journals and publishes as REFRESH ... FULL does, records its reason, and recovers a
-                  // refresh that stopped after writing.
-                  rebuild match {
-                    case Some(refresh) =>
-                      // A resumption refreshes as REFRESH does where that refresh can, as RESUME INPUTS does.
-                      if (refresh.resumeInputs)
-                        ResumeMaterializedViewInputsCommand.resuming(
-                          spark,
-                          refresh,
-                          allowRebaseline = live.properties.contains(DeltaSourcePolicy.Property) &&
-                            DeltaInputs.canImplicitlyRebaseline(spark, live)
+        lazy val unchanged = cmd.refreshPolicy == meta.refreshPolicy && cmd.sourceOptions.isEmpty &&
+          !meta.properties.contains(DeltaSourcePolicy.Property) &&
+          sameDefinition(spark, cmd, meta, declaring = true, recomputable = true, analyzedPlan = recordedQuery) &&
+          settingsMatch
+        // sameDefinition checked the live source types of this exact SQL. A different stored body (including an
+        // output-name rewrite), a changed definition, and every under-lock recheck still run the retyping probe.
+        if (
+          !stated(meta) && reconciliation(spark, cmd, meta, cmd.originalQueryText == meta.querySql && unchanged).isEmpty
+        )
+          Some(Restatement(meta, consumedCut = false)).filter(_ => unchanged)
+        else {
+          val upstream = Try(resolveUpstreamMvDependencyLockKeys(spark, cmd.name)._1)
+          val viewKeys = mvLockKeys(spark, cmd.name, Some(meta))
+          val changed = RefreshMutex.withLocks(upstream.getOrElse(Nil), viewKeys) {
+            MvCatalog
+              .lookupForRelation(spark, cmd.name)
+              .map(live => live -> reconciliation(spark, cmd, live))
+              .filter { case (live, found) =>
+                found.nonEmpty || stated(live) && sameDefinition(spark, cmd, live, declaring = true)
+              } match {
+              case None                => false
+              case Some((live, found)) =>
+                // As in run: a failed resolution fails closed, and lock keys that changed start over.
+                val held = upstream.get
+                if (
+                  resolveUpstreamMvDependencyLockKeys(spark, cmd.name)._1 != held ||
+                  mvLockKeys(spark, cmd.name, Some(live)) != viewKeys
+                ) true
+                else {
+                  // Only a CREATE IF NOT EXISTS is refused here: a CREATE OR REPLACE of a view with a Delta subscription
+                  // runs as one only when it states the key the view declares.
+                  MvColumnContract.requireKeyKept(spark, live, cmd.properties, restating = true)
+                  if (approval.nonEmpty || DeltaInputPlan.required(spark))
+                    DeltaInputPlan.validate(spark, approval, DeltaInputPlan.inspect(spark, cmd))
+                  DeltaInputPlan.within(DeltaInputPlan.mvKey(spark, cmd.name)) {
+                    val view    = sqlIdent(cmd.name)
+                    val rebuild = found.collect { case Right(refresh) => refresh }
+                    found.collect { case Left(rederived) => rederived }.foreach { rederived =>
+                      val remedy = RefreshPolicyTransition.wedgedRecovery(spark, view, live) +
+                        ": after the DROP, the next CREATE MATERIALIZED VIEW IF NOT EXISTS creates it with this build's " +
+                        "projection"
+                      throw RecordedProjection.refusal(view, strict = false, rederived.earlier, Some(remedy))
+                    }
+                    val recovering = unacknowledged(spark, live)
+                    MvColumnContract.requireDeclarable(spark, live, cmd.properties, recovering || rebuild.nonEmpty)
+                    // The rebuild journals and publishes as REFRESH ... FULL does, records its reason, and recovers a
+                    // refresh that stopped after writing.
+                    rebuild match {
+                      case Some(refresh) =>
+                        // A resumption refreshes as REFRESH does where that refresh can, as RESUME INPUTS does.
+                        if (refresh.resumeInputs)
+                          ResumeMaterializedViewInputsCommand.resuming(
+                            spark,
+                            refresh,
+                            allowRebaseline = live.properties.contains(DeltaSourcePolicy.Property) &&
+                              DeltaInputs.canImplicitlyRebaseline(spark, live)
+                          )
+                        else refresh.run(spark)
+                        val sources = refresh.rebaselined.toSeq.sorted.map { case (source, why) => s"$source=$why" }
+                        logWarning(
+                          s"[openivm-mv] create_if_not_exists view='$view' outcome='reconciled' " +
+                            s"reason='${refresh.reconciled.getOrElse("")}' sources='${sources.mkString(",")}'"
                         )
-                      else refresh.run(spark)
-                      val sources = refresh.rebaselined.toSeq.sorted.map { case (source, why) => s"$source=$why" }
-                      logWarning(
-                        s"[openivm-mv] create_if_not_exists view='$view' outcome='reconciled' " +
-                          s"reason='${refresh.reconciled.getOrElse("")}' sources='${sources.mkString(",")}'"
-                      )
-                    // A refresh that stopped after writing leaves the view stale until a refresh recovers it (#348).
-                    case None => if (recovering) RefreshMaterializedViewCommand(cmd.name).run(spark)
+                      // A refresh that stopped after writing leaves the view stale until a refresh recovers it (#348).
+                      case None => if (recovering) RefreshMaterializedViewCommand(cmd.name).run(spark)
+                    }
+                    MvCatalog
+                      .lookupForRelation(spark, cmd.name)
+                      .foreach(MvColumnContract.redeclare(spark, _, cmd.properties, restating = true))
                   }
-                  MvCatalog
-                    .lookupForRelation(spark, cmd.name)
-                    .foreach(MvColumnContract.redeclare(spark, _, cmd.properties, restating = true))
+                  false
                 }
-                false
-              }
+            }
           }
+          if (changed) declare(spark, cmd, approval) else None
         }
-        if (changed) declare(spark, cmd, approval) else None
+      }
+    }
+  }
+
+  /** For an ordinary CDF view exactly at its consumed cut, there is no pending change history to reconcile.
+    * Resolve the actual SQL (including session-local names and functions), but use its resolved input logs
+    * rather than scanning the MV catalog or resolving each source again. Managed inputs retain their own
+    * generation and replacement checks on the ordinary path.
+    */
+  private def atConsumedCut(
+      spark: SparkSession,
+      cmd: CreateMaterializedViewCommand,
+      meta: MvMetadata,
+      queryPlan: LogicalPlan
+  ): Boolean = {
+    val recorded = meta.properties.get(CdfCreateSnapshots.Property).toSeq.flatMap(CdfCreateSnapshots.decode)
+    if (
+      recorded.isEmpty || recorded.exists(!_.tracked) || recorded.map(_.name).sorted != meta.sourceTables.sorted ||
+      StreamingDependencyWitness.storedSources(meta).exists(_.nonEmpty) ||
+      !readMvDependencyMap(meta.properties).exists(_.isEmpty) ||
+      meta.properties.contains(MvMetadata.SourceVersionAdvancePreMvVersionKey)
+    ) return false
+    val target = StatementSnapshots.latest(DeltaLog.forTable(spark, new Path(meta.location)))
+    if (
+      target.version != meta.lastVersion ||
+      !meta.properties.get(MvMetadata.TargetDeltaTableIdKey).contains(target.metadata.id)
+    ) return false
+    def visible(name: String) = !name.startsWith("openivm_")
+    val publicSchema =
+      if (meta.usesBackingDataTable) StatementSnapshots.table(spark, sqlIdent(cmd.name)).schema else target.schema
+    val expected = publicSchema.fields.toSeq.filter(f => visible(f.name)).map(f => f.name -> f.dataType)
+    val output   = queryPlan.output.map(a => a.name -> a.dataType)
+    if (output != expected || queryPlan.collectWithSubqueries { case v: View => v }.nonEmpty) return false
+    val (names, schemas, _, _) = collectSourceSchemas(queryPlan)
+    if (
+      names.sorted != meta.sourceTables.sorted || !SourceReadColumns.recorded(meta).exists { columns =>
+        MvCatalog.schemaFingerprint(schemas, Map.empty, columns.read) == meta.sourceSchemaFingerprint
+      }
+    ) return false
+    val inputs = DeltaInputs.occurrences(queryPlan)
+    inputs.map(_._1).distinct.sorted == names.sorted && inputs.forall { case (name, scan) =>
+      (recorded.find(_.name == name), relationDeltaLogs(scan)) match {
+        case (Some(entry), Seq(Some(log))) =>
+          val snapshot = StatementSnapshots.latest(log)
+          normalizeDeltaPath(log.dataPath) == normalizeDeltaPath(new Path(entry.dataPath)) &&
+          snapshot.metadata.id == entry.tableId && !snapshot.metadata.configuration.contains(
+            CreateRecoveryWatermarksMarker
+          ) &&
+          snapshot.metadata.configuration.get("delta.enableChangeDataFeed").exists(_.equalsIgnoreCase("true")) &&
+          meta.changeWatermarks.get(name).contains(ChangeWatermark.DeltaVersion(snapshot.version))
+        case _ => false
       }
     }
   }
@@ -782,6 +868,13 @@ private[spark] object MaterializedViewReplacement extends Logging {
     found.orElse(storedJournal(spark, name)).filter(_.properties.contains(JournalKey)) match {
       case None => found
       case Some(meta) =>
+        val creationNamespace = MvCreationNamespace.resolve(spark, meta)
+        creationNamespace.filterNot(_.isCurrent(spark)).foreach { context =>
+          return org.apache.spark.sql.openivm.SparkSessionAccess.withIsolatedSession(spark) { isolated =>
+            context.applyTo(isolated, meta.name.toString)
+            recoverInterrupted(isolated, name, found)
+          }
+        }
         RefreshMutex.withLocks(mvLockKeys(spark, name, Some(meta))) {
           MvCatalog.lookupStored(spark, meta.name).map(recoverHeld(spark, _))
         }
@@ -796,6 +889,12 @@ private[spark] object MaterializedViewReplacement extends Logging {
       case Some(meta) if meta.properties.contains(JournalKey) => Some(restore(spark, meta))
       case _                                                  => found
     }
+
+  def requireNoPendingSwap(spark: SparkSession, name: TableIdentifier, found: Option[MvMetadata]): Unit =
+    require(
+      !found.orElse(storedJournal(spark, name)).exists(_.properties.contains(JournalKey)),
+      s"CREATE OR REFRESH refused ${sqlIdent(name)}: replacement pending"
+    )
 
   private def storedJournal(spark: SparkSession, name: TableIdentifier): Option[MvMetadata] = {
     val qualified = plain(MvCatalog.qualifiedName(spark, name))
@@ -949,7 +1048,7 @@ private[spark] object MaterializedViewReplacement extends Logging {
   /** Whether `cmd` states `meta`'s definition: the same query tokens, public names, provider, layout and user
     * properties, among them a recorded query hash. With `declaring`, the unique key it declares may differ.
     */
-  private def sameStatement(
+  private[commands] def sameStatement(
       spark: SparkSession,
       cmd: CreateMaterializedViewCommand,
       meta: MvMetadata,
@@ -980,6 +1079,82 @@ private[spark] object MaterializedViewReplacement extends Logging {
     cmd.partitionColumns.map(names.physical) == target.metadata.partitionColumns
   }
 
+  val InputBindings = "_ivm_create_or_refresh_sources"
+
+  def requireEquivalent(spark: SparkSession, cmd: CreateMaterializedViewCommand, meta: MvMetadata): Unit = {
+    val creationNamespace = MvCreationNamespace.resolve(spark, meta)
+    creationNamespace.filterNot(_.isCurrent(spark)).foreach { context =>
+      return org.apache.spark.sql.openivm.SparkSessionAccess.withIsolatedSession(spark) { isolated =>
+        context.applyTo(isolated, meta.name.toString)
+        requireEquivalent(isolated, cmd, meta)
+      }
+    }
+    def check(ok: Boolean, reason: String): Unit =
+      if (!ok) throw new IllegalStateException(s"CREATE OR REFRESH refused ${sqlIdent(cmd.name)}: $reason")
+    check(!meta.properties.contains(JournalKey), "replacement pending")
+    val owner            = MaterializedViewLifecycle.liveOwnership(spark, cmd.name, meta, reuseResolution = true)
+    val recordedSettings = meta.properties.get(RestatementSettingsKey)
+    // A fresh session may not yet have registered settings that analysis of this persisted query registers lazily.
+    val recordedQuery = recordedSettings.map(_ => spark.sql(meta.querySql).queryExecution.analyzed)
+    check(
+      recordedSettings.exists { recorded =>
+        FullSourceSnapshot.settingsCandidates(spark, plans = recordedQuery.toSeq).contains(recorded)
+      },
+      "query analysis settings are unproven"
+    )
+    check(
+      owner.owned && owner.dataTableId.exists(meta.properties.get(MvMetadata.TargetDeltaTableIdKey).contains),
+      "target ownership or Delta identity is unproven"
+    )
+    meta.properties.get(MaterializedViewLifecycle.QueryHashKey).foreach { hash =>
+      check(MaterializedViewLifecycle.liveQueryHash(spark, cmd.name, owner).contains(hash), "public query hash differs")
+    }
+    if (meta.usesBackingDataTable) {
+      validateCatalogRegistration(
+        spark,
+        dataTableId(cmd.name),
+        meta.location,
+        requireExists = true,
+        expectedTableId = owner.dataTableId
+      )
+      val public =
+        org.openivm.spark.common.MvProjectionSource.projection(spark.table(sqlIdent(cmd.name)).queryExecution.analyzed)
+      check(
+        public.exists(v => PublicProjectionLayout.verdict(spark, v, meta) == PublicProjectionLayout.Generated),
+        "public projection ownership is unproven"
+      )
+    }
+    check(
+      cmd.refreshPolicy == meta.refreshPolicy && sameDefinition(spark, cmd, meta, recomputable = true),
+      "definition, policy, layout, keys or properties differ"
+    )
+    val analyzed                 = recordedQuery.getOrElse(spark.sql(cmd.originalQueryText).queryExecution.analyzed)
+    val (sources, schemas, _, _) = collectSourceSchemas(analyzed)
+    val saved = meta.properties.get(CdfCreateSnapshots.Property).orElse(meta.properties.get(InputBindings))
+    check(saved.isDefined, "no recorded physical input identities")
+    CdfCreateSnapshots.recorded(spark, CdfCreateSnapshots.decode(saved.get), sources, schemas, analyzed)
+    check(cmd.sourceOptions.nonEmpty == meta.properties.contains(DeltaSourcePolicy.Property), "subscription differs")
+    if (cmd.sourceOptions.nonEmpty) {
+      val rules = DeltaInputs.resolve(
+        spark,
+        analyzed,
+        cmd.sourceOptions,
+        sources,
+        Some(cmd.name),
+        DeltaInputs.recordedPolicies(meta),
+        defines = false
+      )
+      val cut = CdfCreateSnapshots.capture(spark, sources, schemas, Nil, analyzed)
+      val scope =
+        DeltaInputPlan.batch(spark, meta.name, cmd.originalQueryText, analyzed, cut, rules, Some(meta.properties))
+      check(
+        scope.digest == DeltaInputs.definition(meta.properties) &&
+          meta.properties.get(MvMetadata.DefinitionIdentityKey).contains(scope.digest),
+        "subscription contract differs"
+      )
+    }
+  }
+
   /** Whether `cmd` restates `meta`'s definition. With `declaring`, the unique key it declares may differ: that path
     * applies it to the view as it is (see [[MvColumnContract.redeclare]]). With `recomputable`, stored rows or a
     * recorded projection that an earlier build left apart from the definition do not make it another one: that path
@@ -990,10 +1165,11 @@ private[spark] object MaterializedViewReplacement extends Logging {
       cmd: CreateMaterializedViewCommand,
       meta: MvMetadata,
       declaring: Boolean = false,
-      recomputable: Boolean = false
+      recomputable: Boolean = false,
+      analyzedPlan: => Option[LogicalPlan] = None
   ): Boolean =
     try {
-      lazy val analyzed = spark.sql(cmd.originalQueryText).queryExecution.analyzed
+      lazy val analyzed = analyzedPlan.getOrElse(spark.sql(cmd.originalQueryText).queryExecution.analyzed)
       lazy val sources  = collectSourceSchemas(analyzed)
       lazy val upstream = computeUpstreamMvByQual(spark, sources._1).map { case (q, m) => q -> MvCatalog.mvIdentity(m) }
       def visible(name: String) = !name.startsWith("openivm_")

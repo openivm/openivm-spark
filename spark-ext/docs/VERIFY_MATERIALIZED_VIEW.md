@@ -18,8 +18,8 @@ versions. An error while reading the rows it compares fails the statement.
 
 ## Before you verify
 
-- Refresh with `spark.openivm.profile.refresh=true` or
-  `spark.openivm.queryLog.enabled=true`, set when the application starts. Each
+- Enable `spark.openivm.profile.refresh=true` in the session before refreshing, or set
+  `spark.openivm.queryLog.enabled=true` when the application starts. Each
   successful CREATE and REFRESH then records a `refresh_evidence` row (see
   [Guarded refresh](GUARDED_REFRESH.md)). Both settings record the same row; with
   the query log alone it is the only row `SHOW OPENIVM REFRESH PROFILE` lists for

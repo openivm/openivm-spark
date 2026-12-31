@@ -2,7 +2,7 @@ package org.openivm.spark.commands
 
 import org.apache.spark.sql.{DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.expressions._
-import org.apache.spark.sql.catalyst.expressions.aggregate.{Count, Max, Min}
+import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, Count, Max, Min, Sum}
 import org.apache.spark.sql.catalyst.plans.{Cross, ExistenceJoin, Inner, LeftAnti, LeftOuter, LeftSemi, RightOuter}
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.util.DateTimeUtils
@@ -121,7 +121,8 @@ private[commands] object ClockDelta extends PredicateHelper {
       reads: Seq[Read],
       pairs: Seq[(Set[String], Set[String])],
       lookups: Seq[Lookup] = Nil,
-      sourceOf: LogicalPlan => Option[String] = _ => None
+      sourceOf: LogicalPlan => Option[String] = _ => None,
+      prefixWindow: Boolean = false
   )
 
   /** A condition over the view's output columns. `sql` renders it over the MERGE target `v` when it is a range of a
@@ -196,11 +197,12 @@ private[commands] object ClockDelta extends PredicateHelper {
       constants: Map[ExprId, Expression]
   ): Either[String, Shape] =
     Try {
-      val sites   = mutable.ArrayBuffer.empty[Site]
-      val reads   = mutable.ArrayBuffer.empty[Read]
-      val pairs   = mutable.ArrayBuffer.empty[(Set[String], Set[String])]
-      val lookups = mutable.ArrayBuffer.empty[Lookup]
-      val outputs = plan.output.map(_.exprId).toSet
+      val sites        = mutable.ArrayBuffer.empty[Site]
+      val reads        = mutable.ArrayBuffer.empty[Read]
+      val pairs        = mutable.ArrayBuffer.empty[(Set[String], Set[String])]
+      val lookups      = mutable.ArrayBuffer.empty[Lookup]
+      val outputs      = plan.output.map(_.exprId).toSet
+      var prefixWindow = false
 
       def bind(e: Expression): Expression =
         e.transform { case a: Attribute if constants.contains(a.exprId) => constants(a.exprId) }
@@ -321,6 +323,53 @@ private[commands] object ClockDelta extends PredicateHelper {
             slice <- sliceOf(g.generatorOutput.head, lineage)
           } yield Site(stop, "day sequence", spine = true, None, fact = false, slice = Some(Le -> slice))
         case _ => None
+      }
+
+      def prefixCeiling(w: Window, lineage: Lineage): Boolean = {
+        val key = w.orderSpec.headOption.collect {
+          case order if order.direction == Ascending && order.child.isInstanceOf[Attribute] =>
+            order.child.asInstanceOf[Attribute]
+        }
+        val aggregates = w.windowExpressions.forall {
+          case Alias(WindowExpression(a: AggregateExpression, spec: WindowSpecDefinition), _) =>
+            val supported = a.aggregateFunction match {
+              case _: Count | _: Min | _: Max => true
+              case sum: Sum =>
+                Set[DataType](ByteType, ShortType, IntegerType, LongType).contains(sum.child.dataType)
+              case _ => false
+            }
+            supported && (spec.frameSpecification match {
+              case SpecifiedWindowFrame(_, UnboundedPreceding, CurrentRow) => true
+              case _                                                       => false
+            })
+          case _ => false
+        }
+        key.exists { column =>
+          aggregates && w.orderSpec.size == 1 && column.dataType == DateType &&
+          sliceOf(column, lineage).exists(_.strict) &&
+          !w.child.exists(node => node.isInstanceOf[Window] || node.isInstanceOf[Union]) &&
+          analyze(w.child, sourceOf, constants).toOption.exists { child =>
+            child.sites.size == 1 && child.sites.forall { site =>
+              site.spine && (site.compared match {
+                case Some((Le | Lt, a: Attribute)) => site.fact && a.exprId == column.exprId
+                case _ =>
+                  site.place == "day sequence" && site.slice.exists { case (op, slice) =>
+                    op == Le && slice.outputs.exists { case (out, _, strict) =>
+                      out.exprId == column.exprId && strict
+                    } &&
+                    w.child.exists {
+                      case g: Generate if g.generatorOutput.exists(_.exprId == slice.key.exprId) =>
+                        g.generator match {
+                          case Explode(s: Sequence) => s.stepOpt.nonEmpty && isValue(bind(s.stop))
+                          case _                    => false
+                        }
+                      case _ => false
+                    }
+                  }
+              })
+            }
+          }
+        }
       }
 
       // The clock values of `e`, an expression of a node at `place` over `side` that decides no row by itself, such as
@@ -554,6 +603,9 @@ private[commands] object ClockDelta extends PredicateHelper {
               w.partitionSpec
                 .collect { case a: Attribute if w.child.outputSet.contains(a) => a }
                 .flatMap(sliceOf(_, lineage)) match {
+                case Seq() if prefixCeiling(w, lineage) =>
+                  prefixWindow = true
+                  visit(w.child, spine = true, fact = false, lineage.within(w.child.outputSet), down)
                 case Seq() =>
                   w.expressions.foreach(walkValues(_, w.nodeName, spine = false, Lineage.Empty, AttributeSet.empty))
                   visit(w.child, spine = false, fact = false, Lineage.Empty, Map.empty)
@@ -577,7 +629,7 @@ private[commands] object ClockDelta extends PredicateHelper {
         Lineage(plan.output.map(a => a.exprId -> a).toMap, Nil),
         plan.output.map(a => a.exprId -> (a: Expression)).toMap
       )
-      Shape(plan.output, sites.toVector, reads.toVector, pairs.toVector, lookups.toVector, sourceOf)
+      Shape(plan.output, sites.toVector, reads.toVector, pairs.toVector, lookups.toVector, sourceOf, prefixWindow)
     }.toEither.left.map(failure => s"the plan could not be analyzed (${failure.getClass.getSimpleName})")
 
   /** `value` at `micros` in `zone`, as Catalyst holds it. */
@@ -1063,7 +1115,22 @@ private[commands] object ClockDelta extends PredicateHelper {
       from: Long,
       to: Long,
       input: ClockedCdf.Inputs
+  ): Either[String, Region] = region(spark, shape, from, to, Some(input))
+
+  /** Output-only bounds for a caller that has proved all source rows unchanged. */
+  def clockOnlyRegion(spark: SparkSession, shape: Shape, from: Long, to: Long): Either[String, Region] =
+    region(spark, shape, from, to, None)
+
+  private def region(
+      spark: SparkSession,
+      shape: Shape,
+      from: Long,
+      to: Long,
+      input: Option[ClockedCdf.Inputs]
   ): Either[String, Region] = {
+    val sourceChanges = input.toSeq.flatMap(_.batches)
+    if (shape.prefixWindow && sourceChanges.nonEmpty)
+      return scala.util.Left("a cumulative prefix input changed")
     val zone       = spark.sessionState.conf.sessionLocalTimeZone
     val stored     = mutable.ArrayBuffer.empty[Piece]
     val recomputed = mutable.ArrayBuffer.empty[Piece]
@@ -1105,7 +1172,8 @@ private[commands] object ClockDelta extends PredicateHelper {
                 recomputed += piece
               }
             case (None, None, Some(probe)) =>
-              probed(spark, input, probe, v0, v1, dataType, zone, from, to) match {
+              val pinned = input.getOrElse(return scala.util.Left("the clock region needs an input probe"))
+              probed(spark, pinned, probe, v0, v1, dataType, zone, from, to) match {
                 case scala.util.Left(reason) => return scala.util.Left(s"$reason in a ${site.place}")
                 case scala.util.Right(pieces) =>
                   stored ++= pieces
@@ -1117,25 +1185,32 @@ private[commands] object ClockDelta extends PredicateHelper {
         case _ => return scala.util.Left(s"a clock value in a ${site.place} cannot be evaluated")
       }
     }
-    val changed = input.batches.map(_.baseTable).distinct
+    val changed = sourceChanges.map(_.baseTable).distinct
     val names   = changed.toSet
     if (shape.pairs.exists { case (left, right) => (left & names).nonEmpty && (right & names).nonEmpty })
       return scala.util.Left("two changed inputs are joined to each other")
     val preferred = shape.sites.flatMap(_.compared).collect { case (_, a: Attribute) => a.exprId }
-    val batches   = input.batches.iterator
+    val batches   = sourceChanges.iterator
     while (batches.hasNext) {
-      val batch = batches.next()
-      val name  = batch.baseTable
-      val reads = shape.reads.filter(_.input == name)
-      if (reads.isEmpty) return scala.util.Left(s"$name changed and is read off the row-local spine")
-      else if (reads.exists(!_.spine))
-        lookupChanges(spark, shape, input, name, from, to) match {
+      val active = input.getOrElse(return scala.util.Left("source changes have no pinned input"))
+      val batch  = batches.next()
+      val name   = batch.baseTable
+      val reads  = shape.reads.filter(_.input == name)
+      if (reads.isEmpty || reads.exists(!_.spine)) {
+        val nonempty = changeRows(active, batch) match {
           case scala.util.Left(reason) => return scala.util.Left(reason)
-          case scala.util.Right(pieces) =>
-            stored ++= pieces
-            recomputed ++= pieces
+          case scala.util.Right(rows)  => rows.exists(!_.isEmpty)
         }
-      else {
+        if (nonempty) {
+          if (reads.isEmpty) return scala.util.Left(s"$name changed and is read off the row-local spine")
+          lookupChanges(spark, shape, active, name, from, to) match {
+            case scala.util.Left(reason) => return scala.util.Left(reason)
+            case scala.util.Right(pieces) =>
+              stored ++= pieces
+              recomputed ++= pieces
+          }
+        }
+      } else {
         val local = reads.filter(_.sliced.isEmpty)
         val anchors = (preferred ++ shape.output.map(_.exprId)).distinct.flatMap { id =>
           shape.output.find(_.exprId == id).filter { column =>
@@ -1146,12 +1221,12 @@ private[commands] object ClockDelta extends PredicateHelper {
         }
         if (local.nonEmpty && anchors.isEmpty)
           return scala.util.Left(s"no column of the view takes its value from $name")
-        changeRows(input, batch) match {
+        changeRows(active, batch) match {
           case scala.util.Left(reason) => return scala.util.Left(reason)
           case scala.util.Right(None)  => ()
           case scala.util.Right(Some(rows)) =>
             reads.flatMap(_.sliced).distinct.foreach { sliced =>
-              changedSlices(spark, shape, input, sliced, name, rows, from, to) match {
+              changedSlices(spark, shape, active, sliced, name, rows, from, to) match {
                 case scala.util.Left(reason) => return scala.util.Left(reason)
                 case scala.util.Right(pieces) =>
                   stored ++= pieces
@@ -1179,9 +1254,10 @@ private[commands] object ClockDelta extends PredicateHelper {
       Region(
         shape.output,
         stored.toVector,
-        recomputed.toVector,
+        // Prefix rows need all preceding rows, even when only a suffix of the output is published.
+        recomputed.toVector.map(piece => if (shape.prefixWindow) piece.copy(slices = Nil) else piece),
         s"moved_values=$moved;changed_inputs=${changed.size};stored_ranges=${stored.size};" +
-          s"recomputed_ranges=${recomputed.size}"
+          s"recomputed_ranges=${recomputed.size};prefix_window=${shape.prefixWindow}"
       )
     )
   }
@@ -1270,6 +1346,9 @@ private[commands] object ClockDelta extends PredicateHelper {
     if (pushed eq plan) rows                          -> None
     else StreamingDatasetAccess.ofRows(spark, pushed) -> Some(fed.mkString(";"))
   }
+
+  def regionRows(spark: SparkSession, rows: DataFrame, region: Region, stored: Boolean): DataFrame =
+    restrict(spark, rows, region.output, if (stored) region.stored else region.recomputed, byName = stored)
 
   /** `rows` restricted to `pieces`, conditions over `output`, whose columns `rows` holds by position, or by name with
     * `byName`.

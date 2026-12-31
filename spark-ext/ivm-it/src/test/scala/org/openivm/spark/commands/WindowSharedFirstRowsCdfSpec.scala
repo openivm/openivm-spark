@@ -72,6 +72,7 @@ class WindowSharedFirstRowsCdfSpec extends IvmParitySpecBase("window-shared-firs
     val steps = RefreshProfileCatalog
       .scanAll(spark)
       .filter(s => s.refreshId == receipt.getAs[String]("refresh_id") && s.stepName.startsWith("window"))
+      .sortBy(_.stepOrder)
       .map(s => s.stepName -> s.detail)
     steps -> read.get()
   }
@@ -97,6 +98,10 @@ class WindowSharedFirstRowsCdfSpec extends IvmParitySpecBase("window-shared-firs
     val (quiet, read) = refresh("quiet_view", query)
     withClue(s"read=$read $quiet: ") {
       quiet.count(_._1 == "window_touched_rows_stage") shouldBe 1
+      val probes =
+        quiet.map(_._1).dropWhile(_ != "window_input_changes_stage").takeWhile(_ != "window_touched_rows_stage")
+      probes.headOption shouldBe Some("window_input_changes_stage")
+      probes.count(_ == "window_domain_stage") shouldBe 0
       scope(quiet) shouldBe Some("scope=affected_partitions;changed_keys=0;selected_rows=0")
       read should be < accounts * 2
     }

@@ -13,7 +13,14 @@ import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{Attribute, BindReferences, Expression, UnsafeProjection, UnsafeRow}
 import org.apache.spark.sql.catalyst.optimizer.{BuildLeft, BuildRight, BuildSide}
 import org.apache.spark.sql.catalyst.plans.{Inner, JoinType, LeftSemi}
-import org.apache.spark.sql.execution.{BinaryExecNode, LeafExecNode, RDDScanExec, SparkPlan, SQLExecution}
+import org.apache.spark.sql.execution.{
+  BinaryExecNode,
+  LeafExecNode,
+  LocalTableScanExec,
+  RDDScanExec,
+  SparkPlan,
+  SQLExecution
+}
 import org.apache.spark.sql.execution.exchange.EnsureRequirements
 import org.apache.spark.sql.execution.metric.{SQLMetric, SQLMetrics}
 import org.apache.spark.util.{ThreadUtils, Utils}
@@ -65,7 +72,15 @@ case class BudgetedHashJoinExec(
   @transient private lazy val measuredBuild: JFuture[Option[Broadcast[HashedRelation]]] = {
     val limit = budget
     SQLExecution.withThreadLocalCaptured(session, BudgetedHashJoinExec.measuring) {
-      collect(buildRows, limit).flatMap(ship(_, buildKeys, build.output, limit))
+      // A staged domain already returned its rows to the driver during measurement.
+      // Keep both the raw-byte guard and the final built/serialized table checks.
+      val measured = build match {
+        case local: LocalTableScanExec if local.rows.size <= 256 && local.rows.forall(_.isInstanceOf[UnsafeRow]) =>
+          val bytes = local.rows.iterator.map(r => math.max(16L, r.asInstanceOf[UnsafeRow].getSizeInBytes.toLong)).sum
+          if (bytes <= limit) Some(Measured(local.rows.toArray, bytes)) else None
+        case _ => collect(buildRows, limit)
+      }
+      measured.flatMap(ship(_, buildKeys, build.output, limit))
     }
   }
 

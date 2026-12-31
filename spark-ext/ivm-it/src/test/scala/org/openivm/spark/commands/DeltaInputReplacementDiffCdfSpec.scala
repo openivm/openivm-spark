@@ -4,7 +4,7 @@ import com.fasterxml.jackson.databind.{JsonNode, ObjectMapper}
 import org.apache.spark.sql.Row
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.delta.DeltaLog
-import org.openivm.spark.common.{DeltaSourceChanges, FeatureGate}
+import org.openivm.spark.common.{CdfWatermarkCatalog, DeltaSourceChanges, FeatureGate, MvCatalog, RefreshProfileCatalog}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 import java.io.File
@@ -79,7 +79,7 @@ class DeltaInputReplacementDiffCdfSpec extends IvmParitySpecBase("delta-input-re
     * no metadata, so the table keeps its ID.
     */
   private def replaceKeepingId(table: String, rows: String): Unit = {
-    val stage = s"${table}_stage"
+    val stage = s"${table}_stage_${log(table).update().version}"
     spark.sql(s"CREATE TABLE $stage USING DELTA AS SELECT * FROM VALUES $rows AS t(k, v)")
     val (from, to) = (new File(new URI(location(stage))), new File(new URI(location(table))))
     val now        = System.currentTimeMillis()
@@ -148,6 +148,122 @@ class DeltaInputReplacementDiffCdfSpec extends IvmParitySpecBase("delta-input-re
       input(mv, row).get("snapshot_diff").get("prior").asText() shouldBe "retained"
     }
     assertMvCorrect(mv, "SELECT * FROM VALUES (2, 20), (4, 40), (5, 50) AS t(k, v)")
+  }
+
+  private def refused(mv: String): DeltaSourceChanges.DestructiveReset = {
+    def state = {
+      val meta = MvCatalog.lookup(spark, TableIdentifier(mv)).get
+      (
+        meta,
+        mvDataVersion(mv),
+        CdfWatermarkCatalog.getAll(spark, MvCommandHelper.metaName(meta.name), meta.sourceTables)
+      )
+    }
+    val before = state
+    val error  = intercept[Exception](refresh(mv))
+    state shouldBe before
+    Iterator
+      .iterate[Throwable](error)(_.getCause)
+      .takeWhile(_ != null)
+      .collectFirst { case reset: DeltaSourceChanges.DestructiveReset => reset }
+      .getOrElse(throw error)
+  }
+
+  it("guards a listed input's accepted bag and authorizes only the exact refused cut") {
+    val (src, mv) = ("rdf_guarded.src", "rdf_guarded_mv")
+    spark.sql("CREATE DATABASE IF NOT EXISTS rdf_guarded")
+    source(src, "(1, 10), (1, 10), (2, 20), (3, 30)")
+    MvCommandHelper.withSessionConf(
+      spark,
+      Map(FeatureGate.RetainedCopyEnabledKey -> "true", FeatureGate.SkipOnResetKey -> "fail")
+    ) {
+      MvCommandHelper.withSessionConf(
+        spark,
+        Map(FeatureGate.DeltaInputsSkipChangeCommitsDatabasesKey -> "rdf_guarded")
+      ) {
+        create(mv, s"SELECT k, v FROM $src")
+      }
+      spark.sql(s"DELETE FROM $src WHERE k = 1")
+      spark.sql(s"UPDATE $src SET v = 31 WHERE k = 3")
+      spark.sql(s"INSERT INTO $src VALUES (4, 40)")
+      refresh(mv)
+      spark.sql(s"OPTIMIZE $src").collect()
+      spark.sql(s"VACUUM $src RETAIN 168 HOURS").collect()
+      refresh(mv)
+      val original = "SELECT * FROM VALUES (1, 10), (1, 10), (2, 20), (3, 30), (4, 40) AS t(k,v)"
+      assertMvCorrect(mv, original)
+      replace(src, "(1, 10), (3, 30), (5, 50)")
+      spark.sql(s"DELETE FROM $src WHERE k = 3")
+      spark.sql(s"INSERT INTO $src VALUES (4, 40)")
+      val first = refused(mv)
+      first.input should endWith(src)
+      first.deletedRows shouldBe 2L
+      first.operation should include("REPLACE")
+      first.fromTableId should not be first.toTableId
+      val evidence = RefreshProfileCatalog.scanAll(spark).filter(_.stepName == "delta_input_reset_refused").last
+      val detail   = json.readTree(evidence.detail)
+      detail.get("change_capture_reason").asText() shouldBe "input_replaced"
+      detail.get("acceptance").asText() shouldBe first.acceptance
+      assertMvCorrect(mv, original)
+      spark.sql(s"INSERT INTO $src VALUES (2, 20)")
+      val second = MvCommandHelper.withSessionConf(spark, Map(FeatureGate.SkipAcceptResetKey -> first.acceptance)) {
+        refused(mv)
+      }
+      second.deletedRows shouldBe 1L
+      second.toVersion shouldBe first.toVersion + 1L
+      MvCommandHelper.withSessionConf(spark, Map(FeatureGate.SkipAcceptResetKey -> second.acceptance)) {
+        val accepted = refresh(mv)
+        outcome(accepted)._1 shouldBe "incremental_executed"
+        input(mv, accepted).get("accepted_reset").get("acceptance").asText() shouldBe second.acceptance
+        spark.sql(s"INSERT INTO $src VALUES (6, 60)")
+        outcome(refresh(mv))._1 shouldBe "incremental_executed"
+        replace(src, "(7, 70)")
+        refused(mv).deletedRows shouldBe 6L
+      }
+      assertMvCorrect(mv, "SELECT * FROM VALUES (1, 10), (3, 30), (5, 50), (4, 40), (2, 20), (6, 60) AS t(k,v)")
+    }
+  }
+
+  it("checks same-ID replacement through a catalog alias and allows a lossless reload") {
+    val (src, alias, mv) = ("rdf_physical", "rdf_alias", "rdf_alias_mv")
+    source(src, "(1, 10), (2, 20)")
+    spark.sql(s"CREATE TABLE $alias USING DELTA LOCATION '${location(src)}'")
+    create(mv, s"SELECT k, v FROM $alias $skip", "AUTO")
+    MvCommandHelper.withSessionConf(spark, Map(FeatureGate.SkipOnResetKey -> "fail")) {
+      spark.sql(s"DELETE FROM $src WHERE k = 1")
+      refresh(mv)
+      replaceKeepingId(src, "(2, 20)")
+      val error = refused(mv)
+      error.input should endWith(alias)
+      error.fromTableId shouldBe error.toTableId
+      error.deletedRows shouldBe 1L
+      assertMvCorrect(mv, "SELECT * FROM VALUES (1, 10), (2, 20) AS t(k,v)")
+      replaceKeepingId(src, "(1, 10), (2, 20), (3, 30)")
+      refresh(mv)
+      assertMvCorrect(mv, s"SELECT * FROM $src")
+    }
+  }
+
+  it("checks whole-source overwrites even on the rebuild path but not a scoped overwrite") {
+    val (src, mv) = ("rdf_overwrite", "rdf_overwrite_mv")
+    source(src, "(1, 10), (2, 20)")
+    create(mv, s"SELECT k, v FROM $src $skip")
+    MvCommandHelper.withSessionConf(
+      spark,
+      Map(FeatureGate.SkipOnResetKey -> "fail", FeatureGate.ReplacementDiffEnabledKey -> "false")
+    ) {
+      spark.sql(s"INSERT INTO $src REPLACE WHERE k = 2 SELECT 2, 25")
+      refresh(mv)
+      spark.sql(s"INSERT OVERWRITE TABLE $src VALUES (1, 10), (2, 25)")
+      val error = refused(mv)
+      error.fromTableId shouldBe error.toTableId
+      error.deletedRows shouldBe 1L
+      assertMvCorrect(mv, "SELECT * FROM VALUES (1, 10), (2, 20) AS t(k,v)")
+      MvCommandHelper.withSessionConf(spark, Map(FeatureGate.SkipAcceptResetKey -> error.acceptance)) {
+        input(mv, refresh(mv)).get("accepted_reset").get("operation").asText() shouldBe "WRITE"
+      }
+      assertMvCorrect(mv, s"SELECT * FROM $src")
+    }
   }
 
   it("diffs a cdf input replaced with its change data feed under AUTO, then reads its feed again") {

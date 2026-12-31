@@ -57,14 +57,15 @@ private[commands] object RetypeStopRestart {
         "SELECT id, g FROM default.rsr_o_rows"
       )
 
-  def start(root: Path, epoch: Int): SparkSession = {
+  def start(root: Path, epoch: Int, extraExtensions: Seq[String] = Nil): SparkSession = {
     val builder = SparkSession
       .builder()
       .master("local[2]")
       .appName("retype-stop-restart")
       .config(
         "spark.sql.extensions",
-        "io.delta.sql.DeltaSparkSessionExtension,org.openivm.spark.OpenIvmSparkExtensions"
+        (Seq("io.delta.sql.DeltaSparkSessionExtension", "org.openivm.spark.OpenIvmSparkExtensions") ++
+          extraExtensions).mkString(",")
       )
       .config("spark.sql.catalog.spark_catalog", "org.apache.spark.sql.delta.catalog.DeltaCatalog")
       .config("spark.sql.catalogImplementation", "hive")
@@ -143,9 +144,7 @@ private[commands] object RetypeStopRestart {
 abstract class RetypeStopRestartScenarios(backing: Boolean) extends AnyFunSpec with Matchers {
   import RetypeStopRestart._
 
-  /** Runs the stopped application of `step` in another JVM, then this one on its published state. */
-  protected def stoppedAt(step: String): Unit = {
-    val root = Files.createTempDirectory(Paths.get("target").toAbsolutePath, "rsr-")
+  protected def stopDriver(root: Path, driver: String, args: String*): Unit = {
     val modules = ManagementFactory.getRuntimeMXBean.getInputArguments.asScala
       .filter(arg => arg.startsWith("--add-opens=") || arg.startsWith("--add-exports="))
     // The stopped application runs with this one's Spark settings, so both record the views' SQL settings alike.
@@ -156,18 +155,22 @@ abstract class RetypeStopRestartScenarios(backing: Boolean) extends AnyFunSpec w
       (Seq(javaBin, "-Xmx2g") ++ modules ++ settings ++ Seq(
         "-cp",
         System.getProperty("java.class.path"),
-        "org.openivm.spark.commands.RetypeStopRestart",
-        root.toString,
-        if (backing) "backing" else "own",
-        step
-      )): _*
+        driver,
+        root.toString
+      ) ++ args): _*
     ).redirectErrorStream(true).redirectOutput(log.toFile).start()
     try
-      withClue(s"driver stopped at $step, see $log: ") {
+      withClue(s"driver stopped at $args, see $log: ") {
         process.waitFor(300, TimeUnit.SECONDS) shouldBe true
         process.exitValue() shouldBe 73
       }
     finally if (process.isAlive) process.destroyForcibly()
+  }
+
+  /** Runs the stopped application of `step` in another JVM, then this one on its published state. */
+  protected def stoppedAt(step: String): Unit = {
+    val root = Files.createTempDirectory(Paths.get("target").toAbsolutePath, "rsr-")
+    stopDriver(root, "org.openivm.spark.commands.RetypeStopRestart", if (backing) "backing" else "own", step)
     StateSyncWriterLeaseSpec.awaitExpiry(root.resolve("sync"))
     val spark                       = start(root, 1)
     val s                           = subject(backing)

@@ -7,7 +7,7 @@ import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.openivm.OpenIvmListenerQueue
 import org.openivm.spark.common.FeatureGate
 import org.openivm.spark.telemetry.metrics.OpenIvmMetrics
-import org.rocksdb.RocksDBException
+import org.rocksdb.{RocksDBException, Status}
 import org.slf4j.LoggerFactory
 
 import java.io.{File, IOException}
@@ -557,6 +557,8 @@ object OpenIvmRocksDBRegistry {
                 }
               } catch {
                 // The owner may delete a file the snapshot is opening: compaction, log rollover or a DROP.
+                case error: RocksDBException if Option(error.getStatus).exists(_.getCode == Status.Code.Corruption) =>
+                  throw new OpenIvmStateCorruptException(canonicalPath, error)
                 case error: RocksDBException => failure = Some(error)
                 case error: IOException      => failure = Some(error)
               }

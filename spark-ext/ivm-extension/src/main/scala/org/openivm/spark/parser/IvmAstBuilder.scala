@@ -22,6 +22,7 @@ import org.openivm.spark.commands.ShowRefreshEligibilityCommand
 import org.openivm.spark.commands.ShowStreamingTablesCommand
 import org.openivm.spark.commands.StopStreamingTableCommand
 import org.openivm.spark.commands.VerifyMaterializedViewCommand
+import org.openivm.spark.commands.ScopedInsightsStatementCommand
 import org.openivm.spark.commands.BeginOpenIvmInsightsRequestCommand
 import org.openivm.spark.commands.AnnotateOpenIvmMvQueryHashCommand
 import org.openivm.spark.commands.EndOpenIvmInsightsRequestCommand
@@ -55,12 +56,23 @@ private[parser] class IvmAstBuilder(session: SparkSession, delegate: ParserInter
 
   override def visitCreateMaterializedView(
       ctx: IvmSqlBaseParser.CreateMaterializedViewContext
-  ): AnyRef = buildCreateCommand(ctx)
+  ): AnyRef =
+    if (ctx.validationOnlyClause() != null) buildExplainCommand(ctx, validationOnly = true)
+    else buildCreateCommand(ctx)
 
   override def visitExplainCreateMaterializedView(
       ctx: IvmSqlBaseParser.ExplainCreateMaterializedViewContext
   ): AnyRef = {
     val create = ctx.createMaterializedView()
+    if (create.validationOnlyClause() != null) parseError("VALIDATE ONLY cannot be combined with EXPLAIN")
+    buildExplainCommand(create, validationOnly = false)
+  }
+
+  private def buildExplainCommand(
+      create: IvmSqlBaseParser.CreateMaterializedViewContext,
+      validationOnly: Boolean
+  ): ExplainCreateMaterializedViewCommand = {
+    rejectRefreshDryRun(create)
     if (create.REPLACE() != null) parseError("OR REPLACE is not supported in materialized view dry runs")
     // Strip relation-local Delta options exactly as CREATE does, so both classify the same query.
     val (queryText, sourceOptions) = StreamingQuerySql.batch(extractQueryBody(create.queryBody()), delegate)
@@ -71,7 +83,8 @@ private[parser] class IvmAstBuilder(session: SparkSession, delegate: ParserInter
       createPolicy(create),
       sourceOptions,
       properties =
-        if (create.tableProperties() != null) buildProperties(create.tableProperties()) else Map.empty[String, String]
+        if (create.tableProperties() != null) buildProperties(create.tableProperties()) else Map.empty[String, String],
+      validationOnly = validationOnly
     )
   }
 
@@ -79,6 +92,7 @@ private[parser] class IvmAstBuilder(session: SparkSession, delegate: ParserInter
       ctx: IvmSqlBaseParser.ShowRefreshSqlContext
   ): AnyRef = {
     val create = ctx.createMaterializedView()
+    if (create.validationOnlyClause() != null) parseError("VALIDATE ONLY cannot be combined with SHOW REFRESH SQL")
     rejectDryRunPolicy(create)
     ShowMaterializedViewRefreshSqlCommand(
       toTableIdentifier(create.multipartIdentifier()),
@@ -87,7 +101,12 @@ private[parser] class IvmAstBuilder(session: SparkSession, delegate: ParserInter
     )
   }
 
+  private def rejectRefreshDryRun(ctx: IvmSqlBaseParser.CreateMaterializedViewContext): Unit =
+    if (ctx.refreshing != null || ctx.fullRecompute != null)
+      parseError("One-shot refresh is not supported in materialized view dry runs")
+
   private def rejectDryRunPolicy(ctx: IvmSqlBaseParser.CreateMaterializedViewContext): Unit = {
+    rejectRefreshDryRun(ctx)
     if (ctx.REPLACE() != null) parseError("OR REPLACE is not supported in materialized view dry runs")
     if (ctx.refreshPolicyClause() != null) parseError("REFRESH POLICY is not supported in materialized view dry runs")
   }
@@ -219,8 +238,21 @@ private[parser] class IvmAstBuilder(session: SparkSession, delegate: ParserInter
       StreamingQuerySql.parseStringLiteral(ctx.runId.getText, sqlText),
       StreamingQuerySql.parseStringLiteral(ctx.dbtNodeId.getText, sqlText),
       Option(ctx.materialization).map(token => StreamingQuerySql.parseStringLiteral(token.getText, sqlText)),
-      Option(ctx.targetRelation).map(token => StreamingQuerySql.parseStringLiteral(token.getText, sqlText))
+      Option(ctx.targetRelation).map(token => StreamingQuerySql.parseStringLiteral(token.getText, sqlText)),
+      detached = ctx.DETACHED() != null
     )
+
+  override def visitScopedInsightsStatement(ctx: IvmSqlBaseParser.ScopedInsightsStatementContext): AnyRef = {
+    val command = ctx.managedInsightsStatement()
+    val text =
+      command.start.getInputStream.getText(new Interval(command.start.getStartIndex, command.stop.getStopIndex))
+    val plan = new IvmParser(session, delegate).parsePlan(text)
+    ScopedInsightsStatementCommand(
+      StreamingQuerySql.parseStringLiteral(ctx.requestId.getText, sqlText),
+      text,
+      plan.output
+    )
+  }
 
   override def visitShowOpenivmInsights(
       ctx: IvmSqlBaseParser.ShowOpenivmInsightsContext
@@ -366,6 +398,8 @@ private[parser] class IvmAstBuilder(session: SparkSession, delegate: ParserInter
   ): CreateMaterializedViewCommand = {
     val name        = toTableIdentifier(ctx.multipartIdentifier())
     val ifNotExists = ctx.IF() != null
+    if (ctx.fullRecompute != null && ctx.refreshing == null) parseError("FULL before AS requires CREATE OR REFRESH")
+    if (ctx.refreshing != null && ifNotExists) parseError("CREATE OR REFRESH cannot be combined with IF NOT EXISTS")
     if (ctx.REPLACE() != null && ifNotExists)
       parseError("CREATE OR REPLACE MATERIALIZED VIEW cannot be combined with IF NOT EXISTS")
     val provider =
@@ -387,6 +421,7 @@ private[parser] class IvmAstBuilder(session: SparkSession, delegate: ParserInter
         Option(ctx.partitionedClause()).toSeq.flatMap(_.multipartIdentifier().asScala.map(multipartColumnName)),
       refreshPolicy = createPolicy(ctx),
       orReplace = ctx.REPLACE() != null,
+      refreshExisting = Option(ctx.refreshing).map(_ => ctx.fullRecompute != null),
       sourceOptions = sourceOptions,
       statementHash = RewriteLineage.sha256Utf8(sqlText)
     )

@@ -5,6 +5,7 @@ import java.nio.file.{Files, Paths}
 
 import com.fasterxml.jackson.databind.ObjectMapper
 import org.apache.hadoop.fs.Path
+import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.delta.DeltaLog
 import org.openivm.spark.common.{
@@ -19,6 +20,38 @@ import org.openivm.spark.common.{
 }
 import org.openivm.spark.common.rocksdb.{OpenIvmRocksDBRegistry, RocksDBCodec}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
+import org.scalatest.matchers.should.Matchers
+
+private[spark] object LatestDistinctOutputCdfSpec extends Matchers {
+  def maintainLegacy(spark: SparkSession, view: String, command: String): MvMetadata = {
+    MvCommandHelper.withSessionConf(spark, Map("spark.databricks.delta.vacuum.logging.enabled" -> "true")) {
+      spark.sql(command).collect()
+    }
+    legacyExact(spark, view)
+  }
+
+  /** Records the exact cut an engine without the byte-exact marker committed at the source head. */
+  def legacyExact(spark: SparkSession, view: String): MvMetadata = {
+    val id      = TableIdentifier(view)
+    val created = MvCatalog.lookup(spark, id).get
+    val source  = created.sourceTables.head
+    val query   = spark.sql(created.querySql).queryExecution.analyzed
+    val schemas = MvCommandHelper.collectSourceSchemas(query)._2
+    val end     = CdfCreateSnapshots.capture(spark, created.sourceTables, schemas, Nil, query)
+    val program = DeltaInputs.program(spark, created.querySql, query, created.sourceTables, Some(created))
+    val target  = DeltaLog.forTable(spark, new Path(created.location)).update()
+    val cut     = DeltaInputs.collect(spark, created, query, end, None, program, target)
+    val version = end.versions(source)
+    val entry   = new ObjectMapper().readTree(cut.encoded).get("sources").get(0)
+    entry.has("latest_distinct_cdf_decoder") shouldBe false
+    entry.get("version").asLong() should be > entry.get("baseline_version").asLong()
+    DeltaInputs.unmarkedExact(cut.encoded, Some(source)) shouldBe true
+    val cursor = MvMetadata.changeWatermarkProperties(Map(source -> ChangeWatermark.DeltaVersion(version)))
+    MvCatalog.updateProperties(spark, id, created.properties.updated(DeltaSourcePolicy.Property, cut.encoded) ++ cursor)
+    CdfWatermarkCatalog.putAll(spark, view, Map(source -> version))
+    MvCatalog.lookup(spark, id).get
+  }
+}
 
 class LatestDistinctOutputCdfSpec extends IvmParitySpecBase("latest-distinct-output") with CdfMode {
   override protected def extraSparkConf: Map[String, String] = Map(
@@ -65,26 +98,7 @@ class LatestDistinctOutputCdfSpec extends IvmParitySpecBase("latest-distinct-out
     Option(entry.get("sources").get(0).get("latest_distinct_cdf_decoder")).map(_.asText())
   }
 
-  /** Records the exact cut an engine without the byte-exact marker committed at the source head. */
-  private def legacyExact(view: String): MvMetadata = {
-    val id      = TableIdentifier(view)
-    val created = MvCatalog.lookup(spark, id).get
-    val source  = created.sourceTables.head
-    val query   = sql(created.querySql).queryExecution.analyzed
-    val schemas = MvCommandHelper.collectSourceSchemas(query)._2
-    val end     = CdfCreateSnapshots.capture(spark, created.sourceTables, schemas, Nil, query)
-    val program = DeltaInputs.program(spark, created.querySql, query, created.sourceTables, Some(created))
-    val target  = DeltaLog.forTable(spark, new Path(created.location)).update()
-    val cut     = DeltaInputs.collect(spark, created, query, end, None, program, target)
-    val version = end.versions(source)
-    val entry   = json.readTree(cut.encoded).get("sources").get(0)
-    entry.has("latest_distinct_cdf_decoder") shouldBe false
-    entry.get("version").asLong() should be > entry.get("baseline_version").asLong()
-    val cursor = MvMetadata.changeWatermarkProperties(Map(source -> ChangeWatermark.DeltaVersion(version)))
-    MvCatalog.updateProperties(spark, id, created.properties.updated(DeltaSourcePolicy.Property, cut.encoded) ++ cursor)
-    CdfWatermarkCatalog.putAll(spark, view, Map(source -> version))
-    MvCatalog.lookup(spark, id).get
-  }
+  private def legacyExact(view: String): MvMetadata = LatestDistinctOutputCdfSpec.legacyExact(spark, view)
 
   private def exact(src: String): String = s"default.$src WITH ('changeFeedMode'='cdf','skipChangeCommits'='false')"
 

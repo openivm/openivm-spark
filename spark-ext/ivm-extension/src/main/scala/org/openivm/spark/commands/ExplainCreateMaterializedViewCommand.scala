@@ -21,6 +21,8 @@ import org.openivm.spark.common.{
 }
 
 import java.util.UUID
+
+import org.slf4j.LoggerFactory
 import scala.util.Try
 
 /**
@@ -46,13 +48,18 @@ case class ExplainCreateMaterializedViewCommand(
     refreshPolicy: RefreshPolicy = RefreshPolicy.Auto,
     sourceOptions: Seq[DeltaSourcePolicy.Declaration] = Nil,
     properties: Map[String, String] = Map.empty,
-    inputDefaults: Boolean = true
+    inputDefaults: Boolean = true,
+    validationOnly: Boolean = false
 ) extends LeafRunnableCommand {
 
-  override val output: Seq[Attribute] = Seq(
-    AttributeReference("explain", StringType, nullable = false)(),
-    AttributeReference("plan", StringType, nullable = false)()
-  )
+  override val output: Seq[Attribute] = {
+    val verdict = Seq(
+      AttributeReference("explain", StringType, nullable = false)(),
+      AttributeReference("plan", StringType, nullable = false)()
+    )
+    if (validationOnly) verdict :+ AttributeReference("validation_status", StringType, nullable = false)()
+    else verdict
+  }
 
   // Only a dry run reads the stand-ins of views that were only explained.
   override def run(spark: SparkSession): Seq[Row] =
@@ -71,7 +78,9 @@ case class ExplainCreateMaterializedViewCommand(
     // below classifies a defaulted input exactly as a written one. `delta_inputs` reports a default CREATE would refuse.
     if (sourceOptions.isEmpty && inputDefaults) {
       val declared =
-        Try(DeltaInputs.implicitDeclarations(spark, name, queryText, refreshPolicy, None, properties)).recover {
+        Try(
+          DeltaInputs.implicitDeclarations(spark, name, queryText, refreshPolicy, None, properties, explaining = true)
+        ).recover {
           case error: DeltaInputs.SkipPlanRequired => throw error
           case scala.util.control.NonFatal(_)      => Nil
         }.get
@@ -80,15 +89,20 @@ case class ExplainCreateMaterializedViewCommand(
     // As CREATE does, keep the usual path for exact pins that relation-local inputs cannot serve.
     if (DeltaInputs.pinsKeepUsualPath(spark, name, queryText, refreshPolicy, sourceOptions, properties))
       return copy(sourceOptions = Nil, inputDefaults = false).run(spark)
+    if (validationOnly)
+      ExplainCreateMaterializedViewCommand.logger.warn(
+        s"[openivm] validated only: no table created view='${MvCommandHelper.metaName(name)}'"
+      )
     val operationId = s"preflight-${UUID.randomUUID()}"
     val viewName    = MvCommandHelper.metaName(name)
     val startedAt   = System.nanoTime()
-    OpenIvmInsightEvents.operationStarted(
-      spark,
-      operationId,
-      viewName,
-      org.openivm.spark.insights.OpenIvmInsightsContract.Operation.Preflight
-    )
+    if (!validationOnly)
+      OpenIvmInsightEvents.operationStarted(
+        spark,
+        operationId,
+        viewName,
+        org.openivm.spark.insights.OpenIvmInsightsContract.Operation.Preflight
+      )
     try {
       val result =
         MvDryCompile.dryCompile(spark, name, queryText, clusterColumns, refreshPolicy, sourceOptions, properties)
@@ -237,25 +251,28 @@ case class ExplainCreateMaterializedViewCommand(
         untracedWindows ++ untracedGroups
       val maintained = refreshPolicy == RefreshPolicy.Incremental || refreshPolicy == RefreshPolicy.IncrementalStrict
       // As CREATE does, a refused definition that reads the clock also says why CLOCK_WINDOW_RECOMPUTE cannot bound it.
+      val rejectedInput = classification.reason == MvDryCompile.NoSignedInputPlanReason
       val blockers =
-        if (listed.isEmpty || !maintained || windowed) listed
-        else ClockWindow.withFinding(listed, result.clockWindow.flatMap(ClockWindow.refusal))
+        if (rejectedInput || (listed.nonEmpty && maintained && !windowed))
+          ClockWindow.withFinding(listed, result.clockWindow.flatMap(ClockWindow.refusal))
+        else listed
       val warnings     = determinism.filterNot(refused.contains)
       val eligible     = blockers.isEmpty
       val tieCodes     = Set(TieOrder.WindowCode, TieOrder.AggregateCode, TieOrder.LimitCode)
       val tieDependent = determinism.exists(f => tieCodes(f.code))
 
-      OpenIvmInsightEvents.classification(
-        spark = spark,
-        operationId = operationId,
-        materializedView = viewName,
-        operation = org.openivm.spark.insights.OpenIvmInsightsContract.Operation.Preflight,
-        compileRefreshType = classification.compileRefreshTypeName,
-        effectiveRefreshType = classification.refreshTypeName,
-        reason = classification.reason,
-        emitsCascadeViewDelta = classification.emitsCascadeViewDelta,
-        upstreamSnapshotTrigger = classification.upstreamSnapshotTrigger
-      )
+      if (!validationOnly)
+        OpenIvmInsightEvents.classification(
+          spark = spark,
+          operationId = operationId,
+          materializedView = viewName,
+          operation = org.openivm.spark.insights.OpenIvmInsightsContract.Operation.Preflight,
+          compileRefreshType = classification.compileRefreshTypeName,
+          effectiveRefreshType = classification.refreshTypeName,
+          reason = classification.reason,
+          emitsCascadeViewDelta = classification.emitsCascadeViewDelta,
+          upstreamSnapshotTrigger = classification.upstreamSnapshotTrigger
+        )
 
       // Register the empty schema-only stand-in so downstream dry compiles resolve. It has the public schema, so the
       // declared key goes by the names readers see.
@@ -341,27 +358,31 @@ case class ExplainCreateMaterializedViewCommand(
           s""""cascade_capability":${ExplainCreateMaterializedViewCommand
               .jsonStr(if (classification.emitsCascadeViewDelta) "view_delta" else "snapshot_or_terminal")}}"""
 
-      OpenIvmInsightEvents.operationFinished(
-        spark,
-        operationId,
-        viewName,
-        org.openivm.spark.insights.OpenIvmInsightsContract.Operation.Preflight,
-        outcome = "preflight_completed",
-        durationMs = (System.nanoTime() - startedAt) / 1000000L,
-        failed = false
-      )
-      Seq(Row(json, Incrementalization.explainText(blockers, warnings)))
-    } catch {
-      case error: Throwable =>
+      if (!validationOnly)
         OpenIvmInsightEvents.operationFinished(
           spark,
           operationId,
           viewName,
           org.openivm.spark.insights.OpenIvmInsightsContract.Operation.Preflight,
-          outcome = "preflight_failed",
+          outcome = "preflight_completed",
           durationMs = (System.nanoTime() - startedAt) / 1000000L,
-          failed = true
+          failed = false
         )
+      val plan = Incrementalization.explainText(blockers, warnings)
+      if (validationOnly) Seq(Row(json, plan, "validated only: no table created"))
+      else Seq(Row(json, plan))
+    } catch {
+      case error: Throwable =>
+        if (!validationOnly)
+          OpenIvmInsightEvents.operationFinished(
+            spark,
+            operationId,
+            viewName,
+            org.openivm.spark.insights.OpenIvmInsightsContract.Operation.Preflight,
+            outcome = "preflight_failed",
+            durationMs = (System.nanoTime() - startedAt) / 1000000L,
+            failed = true
+          )
         throw error
     }
   }
@@ -369,6 +390,7 @@ case class ExplainCreateMaterializedViewCommand(
 
 object ExplainCreateMaterializedViewCommand {
 
+  private[commands] val logger = LoggerFactory.getLogger(classOf[ExplainCreateMaterializedViewCommand])
   private[commands] val mapper = new com.fasterxml.jackson.databind.ObjectMapper()
 
   /** Minimal JSON string encoder (escapes `"` `\` and control chars). Avoids a

@@ -326,7 +326,7 @@ final class RefreshProfile private (
       if (buffer.nonEmpty) {
         val rows = buffer.toVector
         buffer.clear()
-        try RefreshProfileCatalog.record(spark, rows)
+        try RefreshProfileCatalog.recordPhases(spark, rows)
         catch {
           case t: Throwable =>
             // Telemetry must never fail the refresh — log the error and move on.
