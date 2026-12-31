@@ -136,4 +136,17 @@ object OpenIvmStateLockedException {
   private def decode(segment: String): Option[String] =
     Try(RocksDBCodec.fromUtf8(Base64.getUrlDecoder.decode(segment))).toOption
       .filter(name => name.nonEmpty && RocksDBCodec.safePathSegment(name) == segment)
+
+  private[rocksdb] def operationTimeout(path: String, waitedMs: Long, cause: Throwable): OpenIvmStateLockedException = {
+    val (owner, view) = describe(path)
+    new OpenIvmStateLockedException(
+      Busy,
+      owner,
+      view,
+      path,
+      s"[$Busy] A same-application operation on the state of $owner did not acquire the store lock within " +
+        s"$waitedMs ms ($path). Retry the statement.",
+      cause
+    )
+  }
 }

@@ -4,7 +4,13 @@ import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.parser.CatalystSqlParser
 import org.apache.spark.sql.types._
-import org.openivm.spark.common.rocksdb.{OpenIvmMetadataSnapshot, OpenIvmRocksDBRegistry, RocksDBCodec}
+import org.openivm.spark.common.rocksdb.{
+  OpenIvmMetadataSnapshot,
+  OpenIvmRocksDBConf,
+  OpenIvmRocksDBRegistry,
+  OpenIvmStateLockedException,
+  RocksDBCodec
+}
 import org.scalatest.BeforeAndAfterAll
 import org.scalatest.BeforeAndAfterEach
 import org.scalatest.funspec.AnyFunSpec
@@ -14,7 +20,7 @@ import java.io.File
 import java.nio.file.{Files, Paths}
 import java.sql.Timestamp
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger}
-import java.util.concurrent.CyclicBarrier
+import java.util.concurrent.{CountDownLatch, CyclicBarrier, TimeUnit}
 import java.util.UUID
 import java.util.Base64
 import scala.concurrent.duration._
@@ -87,6 +93,77 @@ class MvCatalogSpec extends AnyFunSpec with BeforeAndAfterAll with BeforeAndAfte
       createdAt = new Timestamp(1700000000000L),
       properties = Map("owner" -> "alice", "tier" -> "gold")
     )
+
+  it("serializes same-app CREATEs sharing a dependency index and bounds lock waits") {
+    implicit val executionContext: ExecutionContext = ExecutionContext.global
+
+    Seq("create-create", "create-refresh", "refresh-refresh").foreach { shape =>
+      val source   = s"concurrent_${shape.replace('-', '_')}"
+      val existing = sampleMeta(s"${shape}_existing", Seq(source))
+      MvCatalog.upsert(spark, existing)
+      val path    = OpenIvmStatePaths.sourceDependencyDbPath(spark, source)
+      val entered = new CountDownLatch(1)
+      val release = new CountDownLatch(1)
+      val holder = Future {
+        OpenIvmRocksDBRegistry.withSerializedOperation(
+          spark,
+          path,
+          OpenIvmStatePaths.SourceDependencyColumnFamilies,
+          1000L
+        ) { _ =>
+          entered.countDown()
+          if (!release.await(10, TimeUnit.SECONDS)) throw new AssertionError("dependency-index holder timed out")
+        }
+      }
+      entered.await(5, TimeUnit.SECONDS) shouldBe true
+
+      val timeout = Future {
+        OpenIvmRocksDBRegistry.withSerializedOperation(
+          spark,
+          path,
+          OpenIvmStatePaths.SourceDependencyColumnFamilies,
+          25L
+        )(_ => ())
+      }
+      val timeoutError = intercept[OpenIvmStateLockedException](Await.result(timeout, 5.seconds))
+      timeoutError.condition shouldBe OpenIvmStateLockedException.Busy
+      timeoutError.retryable shouldBe true
+
+      val first   = sampleMeta(s"${shape}_first", Seq(source))
+      val second  = sampleMeta(s"${shape}_second", Seq(source))
+      val start   = new CyclicBarrier(3)
+      val started = new CountDownLatch(2)
+      def create(meta: MvMetadata): Future[Unit] = Future {
+        start.await()
+        started.countDown()
+        MvCatalog.prepareCreateAsync(spark, meta.name, meta.sourceTables).await()
+        MvCatalog.upsert(spark, meta)
+      }
+      def refresh(): Future[Unit] = Future {
+        start.await()
+        started.countDown()
+        MvCatalog.viewsForSource(spark, source).map(_.name) should contain(existing.name)
+      }
+      val operations = shape match {
+        case "create-create"  => Seq(create(first), create(second))
+        case "create-refresh" => Seq(create(first), refresh())
+        case _                => Seq(refresh(), refresh())
+      }
+      start.await()
+      started.await(5, TimeUnit.SECONDS) shouldBe true
+      release.countDown()
+      try Await.result(Future.sequence(operations), 30.seconds)
+      finally release.countDown()
+      Await.result(holder, 30.seconds)
+
+      val expected = shape match {
+        case "create-create"  => Set(existing.name, first.name, second.name)
+        case "create-refresh" => Set(existing.name, first.name)
+        case _                => Set(existing.name)
+      }
+      MvCatalog.viewsForSource(spark, source).map(_.name).toSet shouldBe expected
+    }
+  }
 
   it("atomically advances the MV version and retains monotonic CDF watermarks") {
     val entry = sampleMeta("atomic_cdf", Seq("atomic_source"))
