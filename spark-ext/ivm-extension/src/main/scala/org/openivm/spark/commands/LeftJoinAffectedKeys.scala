@@ -164,7 +164,8 @@ private[commands] object LeftJoinAffectedKeys extends PredicateHelper with Loggi
       analyzed: => LogicalPlan,
       sources: Seq[String],
       active: Set[String],
-      compiled: SparkRefreshRewriter.LeftJoinRepairSource
+      compiled: SparkRefreshRewriter.LeftJoinRepairSource,
+      snapshotViewNames: Map[String, Set[String]] = Map.empty
   ): Option[String] = try {
     val parser   = spark.sessionState.sqlParser
     val resolver = spark.sessionState.conf.resolver
@@ -227,8 +228,9 @@ private[commands] object LeftJoinAffectedKeys extends PredicateHelper with Loggi
     val lineage    = compiled.lineage.getOrElse(return None)
     val compiledId = parser.parseTableIdentifier(lineage.relation)
     val sameBase   = resolver(compiledId.table, baseId.table) && compiledId.database == baseId.database
-    val pinnedBase =
-      compiledId.database.isEmpty && resolver(compiledId.table, s"openivm_source_snapshot_${baseId.table}")
+    val pinnedBase = compiledId.database.isEmpty && snapshotViewNames
+      .get(base.source)
+      .exists(_.exists(alias => resolver(compiledId.table, alias)))
     if (!sameBase && !pinnedBase) return None
     val key = parser.parseExpression(lineage.column) match {
       case attr: UnresolvedAttribute if attr.nameParts.size == 1 => attr.nameParts.head
