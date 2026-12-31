@@ -129,6 +129,18 @@ class StrictSettingsSessionSpec extends IvmParitySpecBase("strict-settings-sessi
       .get
       ._2
 
+  it("requires the original values when a new upstream filter invalidates a setting exclusion") {
+    val columns = "SELECT k, v FROM sss_raw"
+    val wrapped = "SELECT k, v FROM sss_raw WHERE size(split(v, ',')) > 0"
+    val stored  = baseline(columns, columns)
+    val size    = "spark.sql.legacy.sizeOfNull"
+    WindowPartitionKeys.matchesSettings(spark, stored, plan(wrapped)) shouldBe true
+    MvCommandHelper.withSessionConf(spark, Map(size -> (!spark.conf.get(size).toBoolean).toString)) {
+      WindowPartitionKeys.matchesSettings(spark, stored, plan(columns)) shouldBe true
+      WindowPartitionKeys.matchesSettings(spark, stored, plan(wrapped)) shouldBe false
+    }
+  }
+
   it("accepts a fetched binary style when no plan renders bytes as text") {
     // A Thrift fetch can set the style. Hashes, hex and stored bytes never format them.
     val initial =

@@ -773,6 +773,10 @@ other than timestamps, zone-independent casts and basic aggregates can ignore
 and `spark.sql.legacy.sizeOfNull`: it parses no string value, converts no
 external date and evaluates no size expression.
 
+A refresh rechecks those exclusions against the current plan. If an upstream
+policy switch adds a filter, for example, the old proof may no longer apply.
+In that case a second digest must match even the previously excluded values.
+
 The shared settings input also leaves out
 `spark.sql.warehouse.dir`, which only places tables a statement creates, and
 the options `spark.sql.catalog.<name>.<option>` of a registered catalog whose
