@@ -14305,10 +14305,11 @@ case class RefreshMaterializedViewCommand(
             NetProjection.withoutCancelledImages(rows, columns)
           }
         else rows
-      def keyRows(source: String): () => DataFrame = {
-        val rows = netImages(source)(changedRows(source))
-        () => rows
-      }
+      def keyRows(source: String): DataFrame = netImages(source)(changedRows(source))
+      def keyFeeds = changedInputs.keysIterator.map { source =>
+        val rows = keyRows(source)
+        source -> (() => rows)
+      }.toMap
       // Netting reads every change row before it can drop one, and each statement or probe that reads the registered
       // view would net the whole feed again. The view reads one staged copy instead, which its first reader fills (#600).
       // Staging plans the whole feed, so a refresh that may still repair the changed keys alone waits for that decision:
@@ -14678,7 +14679,7 @@ case class RefreshMaterializedViewCommand(
 
       // A layout boundary needs the registered public snapshot diff, not the physical CDF.
       if (layoutBatches.isEmpty && (strictDistinctUnion || compositeLookup)) {
-        val feeds = changedInputs.keysIterator.map(s => s -> keyRows(s)).toMap
+        val feeds = keyFeeds
         return try applyScopedKeys(sqlIdent(if (meta.usesBackingDataTable) dataTableId(name) else name), feeds)
         catch { case instead: RecomputeInstead => executeFull(instead.reason) }
       }
@@ -14806,7 +14807,7 @@ case class RefreshMaterializedViewCommand(
           case Left(reason) => profile.appendStep(strategy + "_rejected", reason, 0L)
           // A filter on the result need not constrain the input to a window or aggregate.
           case Right((keys, _)) if (strictWindow && grid.isEmpty) || (groupedLookup && strictGroup) =>
-            val feeds = changedInputs.keysIterator.map(s => s -> keyRows(s)).toMap
+            val feeds = keyFeeds
             val owner = if (strategy == "joined_window_keys") keys.columns.toSet else Set.empty[String]
             return applyScopedKeys(groupTarget, feeds, Some(strategy), owner)
           case Right((keys, candidate)) =>
