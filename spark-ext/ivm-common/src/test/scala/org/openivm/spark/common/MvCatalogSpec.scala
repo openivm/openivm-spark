@@ -6,7 +6,6 @@ import org.apache.spark.sql.catalyst.parser.CatalystSqlParser
 import org.apache.spark.sql.types._
 import org.openivm.spark.common.rocksdb.{
   OpenIvmMetadataSnapshot,
-  OpenIvmRocksDBConf,
   OpenIvmRocksDBRegistry,
   OpenIvmStateLockedException,
   RocksDBCodec
