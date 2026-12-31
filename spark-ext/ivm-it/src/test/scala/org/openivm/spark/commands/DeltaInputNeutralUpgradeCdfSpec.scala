@@ -39,7 +39,9 @@ class DeltaInputNeutralUpgradeCdfSpec extends IvmParitySpecBase("delta-input-neu
       .addColumn("v", IntegerType)
       .property("delta.enableChangeDataFeed", "true")
       .execute()
-    val transaction = log(table).startTransaction()
+    val catalogTable =
+      spark.sessionState.catalog.getTableMetadata(spark.sessionState.sqlParser.parseTableIdentifier(table))
+    val transaction = log(table).startTransaction(Some(catalogTable))
     transaction.updateProtocol(Protocol(1, 6))
     transaction.commit(Nil, DeltaOperations.ManualUpdate)
     val snapshot = log(table).update()
