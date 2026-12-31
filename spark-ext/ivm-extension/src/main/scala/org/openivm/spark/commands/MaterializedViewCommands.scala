@@ -15350,6 +15350,19 @@ case class RefreshMaterializedViewCommand(
         }
       }
 
+      if (
+        partitionedWindow && requireCommittedCut && meta.queryHasJoin && !meta.usesBackingDataTable &&
+        !filteredBackingCascade && !staticSettingsChanged && !replaceBatch && wrapperResets.isEmpty &&
+        resolvedCdf.isEmpty && agedFeeds.isEmpty && meta.lastVersion >= 0L && cdfAppendAllowed &&
+        changeBatches.size == 1 && cdfChangeBatches.size == 1 && cdfChangeBatches.head.hasBaseline &&
+        cdfBatchVerdicts.get(cdfChangeBatches.head.baseTable).contains(BatchVerdict.InsertOnly) &&
+        strictWindow && !strictLookup && inputCut.keySet == meta.sourceTables.toSet &&
+        WindowPartitionKeys.joinedWinner(spark, signedPlan, meta.sourceTables, cdfChangeBatches.head.baseTable)
+      ) {
+        val source = cdfChangeBatches.head.baseTable
+        return applyScopedKeys(sqlIdent(name), Map(source -> keyRows(source)))
+      }
+
       // The program of a LEFT JOIN view that stores its preserved key replaces the rows of the affected keys, and the
       // key-scoped refresh below takes its place without running a statement of it. Start that refresh here from the
       // same verified cut, before the program is compiled, rewritten and dropped. A view that a check of the compiled

@@ -149,10 +149,15 @@ class LeftJoinStagedKeysCdfSpec extends IvmParitySpecBase("left-join-staged-keys
     sql("DELETE FROM ljk_matches WHERE account = 3")
     sql("UPDATE ljk_households SET hkey = 999 WHERE household = 5")
     val changed = refresh()
-    changed.domains.flatMap(lookups(_, "ljk_matches")) should contain(true)
+    changed.domains.count(reads(_, "ljk_matches")) shouldBe 1
+    changed.domains.exists(_.exists {
+      case Join(scan, _, LeftSemi, _, _) => reads(scan, "ljk_matches")
+      case _                             => false
+    }) shouldBe true
     changed.shuffled should be < 20000L
     changed.nets shouldBe Seq("nets=2;empty=0")
-    changed.selected.map(lookups(_, "ljk_matches")) shouldBe Seq(Seq(true))
+    changed.steps.keySet should contain("left_join_reused_matches")
+    changed.selected.exists(reads(_, "ljk_matches")) shouldBe false
     changed.selected.map(lookups(_, "ljk_households")) shouldBe Seq(Seq(true))
 
     // The default member selects every owner without a match. Facts and registry rows move and leave as well.
