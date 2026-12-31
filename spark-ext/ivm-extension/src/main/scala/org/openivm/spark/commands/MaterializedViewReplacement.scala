@@ -536,7 +536,7 @@ private[spark] object MaterializedViewReplacement extends Logging {
           if (reason == "other materialized views or streaming tables read it") {
             val stored  = MvCatalog.lookupStored(spark, name)
             val journal = stored.flatMap(_.properties.get(JournalKey)).flatMap(text => Try(decode(text)).toOption)
-            val target     = Try(HiddenMvRetirement.target(spark, checked)).toOption
+            val target  = Try(HiddenMvRetirement.target(spark, checked)).toOption
             val pairReader =
               Try(readByWithoutPairCore(spark, MvCatalog.lookupStored(spark, name).getOrElse(checked)))
                 .fold(_.toString, _.toString)
