@@ -2423,7 +2423,7 @@ object OpenIvmStateSync {
             collectInventory = false,
             _ => ()
           ) {
-            case StoreFile(store, _) if store.startsWith("mvs/") =>
+            case StoreFile(store, _) if store.startsWith("mvs/") && !store.endsWith("/append-index/rocksdb") =>
               stores += store
               true
             case _ => false
@@ -2547,9 +2547,10 @@ object OpenIvmStateSync {
       // a registration deleted by a later generation; its native head distinguishes them.
       val proof = Files.createTempDirectory(local.getParentFile.toPath, ".openivm-state-check-")
       try {
-        val hasBaseline     = read(proof.toFile, full = false, localState = live.nonEmpty)
-        val (views, others) = (live ++ stores).partition(_.startsWith("mvs/"))
-        val required        = scala.collection.mutable.Map.empty[String, Set[String]]
+        val hasBaseline = read(proof.toFile, full = false, localState = live.nonEmpty)
+        val (views, others) =
+          (live ++ stores).partition(s => s.startsWith("mvs/") && !s.endsWith("/append-index/rocksdb"))
+        val required = scala.collection.mutable.Map.empty[String, Set[String]]
         def missingEdge(): Nothing =
           throw new java.io.IOException("openivm state-sync: incomplete local state for an MV dependency")
         // Edges precede the registration. Extra entries from an interrupted CREATE are
@@ -2634,9 +2635,12 @@ object OpenIvmStateSync {
         val remote = new Path(snapshotRoot, "snapshot.zip")
         if (fs.getFileStatus(remote).getLen != info.bytes)
           throw new java.io.IOException("openivm state-sync: archive length mismatch")
-        extractPackedArchive(info.bytes -> info.digest, local, include)(archive =>
-          fs.copyToLocalFile(false, remote, new Path(archive.getAbsolutePath), true)
-        )
+        extractPackedArchive(
+          info.bytes -> info.digest,
+          local,
+          name => AppendIndexSidecars.descriptor(name) || include(name)
+        )(archive => fs.copyToLocalFile(false, remote, new Path(archive.getAbsolutePath), true))
+        AppendIndexSidecars.restore(fs, new Path(remoteRoot, ".openivm-state-sync"), local, include)
       }
       return true
     }
@@ -2791,50 +2795,57 @@ object OpenIvmStateSync {
     // A root that uses V3 keeps it, unless this application was started to take it back to V2.
     val incremental = FeatureGate.stateSyncIncrementalEnabled(spark) ||
       (incrementalSnapshotCommitted(spark, uri) && !FeatureGate.stateSyncIncrementalDisabled(spark))
-    withPackedSnapshot(spark, local, generation, trace, Some(state), Some(objects), incremental, confirmed) {
-      (archive, packed, onCommitted) =>
-        try {
-          publishSnapshot(
-            spark,
-            uri,
-            fs,
-            controlRoot,
-            commitRoot,
-            remoteRoot,
+    withPackedSnapshot(
+      spark,
+      local,
+      generation,
+      trace,
+      Some(state),
+      Some(objects),
+      incremental,
+      confirmed,
+      Some(fs -> controlRoot)
+    ) { (archive, packed, onCommitted) =>
+      try {
+        publishSnapshot(
+          spark,
+          uri,
+          fs,
+          controlRoot,
+          commitRoot,
+          remoteRoot,
+          generation,
+          archive,
+          packed,
+          trace,
+          onCommitted,
+          writer,
+          namedUnder,
+          publishStarted
+        )
+        val trusted = packed.contents.isEmpty ||
+          confirmedGeneration(OpenIvmStateBarrier.root(spark), uri).exists(c => c.generation == generation && c.trusted)
+        if (packed.contents.isDefined && trusted)
+          OpenIvmStateBarrier.publishedEvidence(spark, packed.evidenceGeneration)
+        publication = Some(
+          SnapshotPublication(
             generation,
-            archive,
-            packed,
-            trace,
-            onCommitted,
-            writer,
-            namedUnder,
-            publishStarted
+            packed.mutationGeneration,
+            packed.checksum,
+            packed.archiveBytes,
+            trusted = trusted,
+            objectDestination = packed.contents.map(_ => destination)
           )
-          val trusted = packed.contents.isEmpty ||
-            confirmedGeneration(OpenIvmStateBarrier.root(spark), uri).exists(c =>
-              c.generation == generation && c.trusted
-            )
-          if (packed.contents.isDefined && trusted)
-            OpenIvmStateBarrier.publishedEvidence(spark, packed.evidenceGeneration)
-          publication = Some(
-            SnapshotPublication(
-              generation,
-              packed.mutationGeneration,
-              packed.checksum,
-              packed.archiveBytes,
-              trusted = trusted,
-              objectDestination = packed.contents.map(_ => destination)
-            )
-          )
-        } finally {
-          // Collection needs all object references during the pass, even if none can be cached afterwards.
-          if (packed.contents.exists(!_.cacheable)) {
-            val key = lineageKey(OpenIvmStateBarrier.root(spark), uri)
-            Option(confirmedGenerations.get(key))
-              .filter(_.generation == generation)
-              .foreach(c => confirmedGenerations.remove(key, c))
-          }
+        )
+      } finally {
+        // Collection needs all object references during the pass, even if none can be cached afterwards.
+        if (packed.contents.exists(!_.cacheable)) {
+          val key = lineageKey(OpenIvmStateBarrier.root(spark), uri)
+          Option(confirmedGenerations.get(key))
+            .filter(_.generation == generation)
+            .foreach(c => confirmedGenerations.remove(key, c))
         }
+      }
     }
     publication
   }
@@ -2847,7 +2858,8 @@ object OpenIvmStateSync {
       backup: Option[BackupState],
       objects: Option[OpenIvmSnapshotObjects.Writer],
       incremental: Boolean,
-      confirmed: Option[Confirmed] = None
+      confirmed: Option[Confirmed] = None,
+      sidecarDestination: Option[(FileSystem, Path)] = None
   )(
       consume: (File, PackedArchive, () => Unit) => Unit
   ): Unit = {
@@ -3065,7 +3077,13 @@ object OpenIvmStateSync {
             packIncremental()
           } else
             try {
-              val checksum = OpenIvmSnapshotArchive.pack(capture, files, archive, beforeCopy, Some(inventory))
+              val archiveFiles = sidecarDestination.fold(files) { case (fs, control) =>
+                AppendIndexSidecars.pack(fs, control, capture, files)
+              }
+              val archiveInventory =
+                if (archiveFiles eq files) inventory else OpenIvmSnapshotArchive.inventory(archiveFiles)
+              val checksum =
+                OpenIvmSnapshotArchive.pack(capture, archiveFiles, archive, beforeCopy, Some(archiveInventory))
               PackedArchive(checksum, archive.length(), capturedMutationGeneration, capturedEvidence, inventory, None)
             } catch {
               // Even when the expanded inventory fits, incompressible bytes plus ZIP framing can cross the cap.

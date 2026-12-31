@@ -24,7 +24,7 @@ private[spark] object AppendStateTargetIndexStore {
   private def open(spark: SparkSession, view: String) =
     OpenIvmRocksDBRegistry.getOrOpen(
       spark,
-      RetainedDeltaRows.statePath(spark, view),
+      OpenIvmStatePaths.appendIndexDbPath(spark, view),
       OpenIvmStatePaths.PerMvColumnFamilies
     )
 
@@ -33,11 +33,14 @@ private[spark] object AppendStateTargetIndexStore {
   private def seedPageKey(pageId: Vector[Byte]): Array[Byte] = (SeedPagePrefix ++ pageId).toArray
 
   def withMaintenanceLock[A](spark: SparkSession, view: String)(body: => A): A = {
-    val path = RetainedDeltaRows.statePath(spark, view)
+    val path = OpenIvmStatePaths.appendIndexDbPath(spark, view)
     maintenanceLocks.computeIfAbsent(path, _ => new Object).synchronized(body)
   }
 
-  def manifest(spark: SparkSession, view: String): Option[Array[Byte]] = open(spark, view).get(Family, Manifest)
+  def manifest(spark: SparkSession, view: String): Option[Array[Byte]] =
+    if (OpenIvmStatePaths.isExistingDb(OpenIvmStatePaths.appendIndexDbPath(spark, view)))
+      open(spark, view).get(Family, Manifest)
+    else None
 
   def lookup(spark: SparkSession, view: String, keys: Seq[Array[Byte]]): Seq[Option[Array[Byte]]] =
     if (keys.isEmpty) Seq.empty else open(spark, view).multiGet(Family, keys.map(entryKey))

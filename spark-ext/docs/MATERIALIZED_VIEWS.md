@@ -3615,6 +3615,16 @@ index is idempotent; an interrupted seed resumes only against the same target
 identity, version, schema and key fence. With state synchronization configured,
 the command waits for whole-engine publication before returning successfully.
 
+With filesystem V2 state sync, the optional index has its own RocksDB store.
+Its checkpoint is referenced by the V2 ZIP and backed by immutable objects
+under `.openivm-state-sync/append-index-objects-v1` at the same destination.
+Back up and restore the entire state-sync root, not just `snapshot.zip`.
+A fresh restore verifies the referenced bytes before installing local state;
+a missing or invalid object fails the restore. Do not delete objects manually:
+multiple retained generations may refer to the same bytes. The prototype
+retains these objects rather than collecting them. Guarded SQL publication
+still embeds the complete checkpoint in its archive.
+
 ## Refresh file sizing
 
 When a driver has no Delta auto-compaction counts for a view, refresh seeds

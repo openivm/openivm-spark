@@ -1244,6 +1244,12 @@ private[common] object RocksDbMvCatalogBackend extends MvCatalogBackend {
       }
     }
 
+  def removeAppendIndex(spark: SparkSession, name: TableIdentifier): Unit = {
+    val index = OpenIvmStatePaths.appendIndexDbPath(spark, serializeName(name))
+    if (OpenIvmStatePaths.isExistingDb(index))
+      OpenIvmRocksDBRegistry.closeAndDelete(index)(canonical => deleteRecursively(Paths.get(canonical)))
+  }
+
   def remove(spark: SparkSession, name: TableIdentifier): Unit = {
     val serializedName = serializeName(name)
     val candidatePath  = perMvDbPath(spark, serializedName)
@@ -2181,6 +2187,7 @@ object MvCatalog {
     OpenIvmStateBarrier.withMutation(spark) { removeUnderBarrier(spark, name) }
 
   private def removeUnderBarrier(spark: SparkSession, name: TableIdentifier): Unit = {
+    RocksDbMvCatalogBackend.removeAppendIndex(spark, name)
     if (FeatureGate.deltaCatalogEnabled(spark)) {
       val viewName = name.database.fold(name.table)(db => s"$db.${name.table}")
       StagingCatalog.consumptionLifecycleLock(spark, viewName).synchronized {

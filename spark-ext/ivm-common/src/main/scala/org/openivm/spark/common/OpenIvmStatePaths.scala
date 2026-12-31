@@ -41,6 +41,13 @@ private[common] object OpenIvmStatePaths {
   def perMvDbPath(spark: SparkSession, serializedName: String): String =
     mvsRoot(spark).resolve(RocksDBCodec.safePathSegment(serializedName)).resolve("rocksdb").toString
 
+  def appendIndexDbPath(spark: SparkSession, serializedName: String): String = {
+    val path =
+      mvsRoot(spark).resolve(RocksDBCodec.safePathSegment(serializedName)).resolve("append-index").resolve("rocksdb")
+    require(path.toFile.getCanonicalPath == path.toString, "Non-canonical or symbolic append index path")
+    path.toString
+  }
+
   def baseTableDbPath(spark: SparkSession, baseTable: String): String =
     tablesRoot(spark).resolve(RocksDBCodec.safePathSegment(baseTable)).resolve("rocksdb").toString
 
