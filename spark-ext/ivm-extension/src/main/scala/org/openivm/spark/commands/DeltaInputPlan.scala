@@ -235,6 +235,8 @@ object DeltaInputPlan {
     val free = placed(None, destination = false)
     val digest =
       if (earlierBuildForTesting) placed(Some(binding.localRoot), destination = true)
+      else if (kind == "mv" && recorded.isEmpty && binding.destination.isDefined && FeatureGate.stateSyncIncrementalEnabled(spark))
+        placed(Some(binding.localRoot), destination = true)
       else
         recorded
           .filter { earlier =>

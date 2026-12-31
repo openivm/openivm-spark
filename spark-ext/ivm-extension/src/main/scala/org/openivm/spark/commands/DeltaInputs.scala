@@ -1591,7 +1591,7 @@ private[commands] object DeltaInputs extends Logging {
     state.putNull("previous_clock_micros")
     val entries = state.putArray("sources")
     points.foreach(p => entries.add(p.entry(view, p.source.version, None, fed = !snapshotInputs)))
-    Map(Property -> cutJson.writeValueAsString(state))
+    Map(Property -> cutJson.writeValueAsString(state)) ++ scope.replaced
   }
 
   private def readCut(encoded: String): JsonNode = {
