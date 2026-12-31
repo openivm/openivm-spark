@@ -215,7 +215,7 @@ class StrictDistinctUnionCdfSpec extends IvmParitySpecBase("strict-distinct-unio
     MvCatalog.lookup(spark, id).get.changeWatermarks shouldBe meta.changeWatermarks
   }
 
-  it("permits opt-in repair only after a proved overwrite, not a gap in a UNION feed") {
+  it("applies a covered overwrite incrementally but rejects a gap in a UNION feed") {
     sql("CREATE TABLE sdu_changes (k STRING) USING DELTA")
     sql("INSERT INTO sdu_changes VALUES ('blue')")
     val query = """WITH u AS (SELECT k FROM sdu_changes UNION ALL SELECT UPPER(k) AS k FROM sdu_changes),
@@ -225,7 +225,7 @@ class StrictDistinctUnionCdfSpec extends IvmParitySpecBase("strict-distinct-unio
     spark.conf.set(FeatureGate.StrictRepairEnabledKey, "true")
     try {
       sql("INSERT OVERWRITE TABLE sdu_changes VALUES ('yellow')")
-      guarded(view).getAs[String]("reason") shouldBe "strict_repair:source_replaced"
+      guarded(view).getAs[String]("outcome") shouldBe "incremental_executed"
       assertMvCorrect(view, query)
       val version = mvDataVersion(view)
       sql("ALTER TABLE sdu_changes SET TBLPROPERTIES ('delta.enableChangeDataFeed'='false')")
