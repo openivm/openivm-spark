@@ -737,11 +737,13 @@ change is not lost.
 **Settings a view records.** For incremental rows, OpenIVM enumerates Spark's
 SQLConf registry, including internal entries, and reads each `spark.sql.*`
 entry through its typed getter and string converter. This resolves defaults
-and fallback values, unlike the public display list. Explicit session keys
-not in the registry also count. This includes ANSI mode, parser behavior,
+and fallback values, unlike the public display list. An internal entry at its
+declared default is represented by absence, even after lazy registration or
+an explicit `SET` to that default. Explicit session keys not in the registry
+also count. This includes ANSI mode, parser behavior,
 legacy time policy, reader options and new SQL flags without maintaining a
-list of semantic switches. Only the digest and Spark version are persisted,
-not the settings themselves. Earlier digests are checked against the earlier
+list of semantic switches. The digest records the Spark version and which
+exclusions were proved, not the settings themselves. Earlier digests are checked against the earlier
 representation on the same runtime.
 
 The check is conservative. Apart from placement and catalog options below,
