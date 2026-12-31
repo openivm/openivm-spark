@@ -276,8 +276,9 @@ private[spark] object MaterializedViewReplacement extends Logging {
         Some(Restatement(meta, consumedCut = true))
       else {
         lazy val unchanged = cmd.refreshPolicy == meta.refreshPolicy && cmd.sourceOptions.isEmpty &&
-          !meta.properties.contains(DeltaSourcePolicy.Property) && settingsMatch &&
-          sameDefinition(spark, cmd, meta, declaring = true, recomputable = true, analyzedPlan = recordedQuery)
+          !meta.properties.contains(DeltaSourcePolicy.Property) &&
+          sameDefinition(spark, cmd, meta, declaring = true, recomputable = true, analyzedPlan = recordedQuery) &&
+          settingsMatch
         // sameDefinition checked the live source types of this exact SQL. A different stored body (including an
         // output-name rewrite), a changed definition, and every under-lock recheck still run the retyping probe.
         if (
@@ -1141,7 +1142,7 @@ private[spark] object MaterializedViewReplacement extends Logging {
       meta: MvMetadata,
       declaring: Boolean = false,
       recomputable: Boolean = false,
-      analyzedPlan: Option[LogicalPlan] = None
+      analyzedPlan: => Option[LogicalPlan] = None
   ): Boolean =
     try {
       lazy val analyzed = analyzedPlan.getOrElse(spark.sql(cmd.originalQueryText).queryExecution.analyzed)
