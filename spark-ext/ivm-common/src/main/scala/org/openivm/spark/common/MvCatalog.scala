@@ -888,7 +888,7 @@ private[common] object RocksDbMvCatalogBackend extends MvCatalogBackend {
           OpenIvmStatePaths.sourceDependencyDbPath(spark, source),
           Set(DependentMvsCf),
           Some("dependent-mvs")
-        )(_.get(DependentMvsCf, dependentMvKey(reader)))
+        )(_.get(DependentMvsCf, dependentMvKey(reader)).map(RocksDBCodec.fromUtf8))
         .flatten
 
   def protectsLoad(spark: SparkSession, name: TableIdentifier, sources: Seq[String], proof: String): Boolean =
