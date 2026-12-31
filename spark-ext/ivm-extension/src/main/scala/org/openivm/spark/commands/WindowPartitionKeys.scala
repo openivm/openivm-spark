@@ -33,6 +33,8 @@ import org.apache.spark.sql.catalyst.plans.{
 }
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.trees.TreeNodeTag
+import org.apache.spark.sql.delta.commands.DeletionVectorUtils
+import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.execution.{LogicalRDD, SQLExecution}
 import org.apache.spark.sql.functions.{max, min}
 import org.apache.spark.sql.internal.SQLConf
@@ -586,25 +588,46 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     }
   }
 
-  private[commands] def stagedSize(data: RDD[InternalRow], budget: Long): (Long, Long) =
-    if (budget <= 0) data.count() -> 0L
+  // Return complete tiny keys with the count, never a second collect job or a truncated domain.
+  // Divide both caps across partitions before any task sends its reply to the driver.
+  private[commands] def stagedSize(data: RDD[InternalRow], budget: Long): (Long, Long) = {
+    val (size, bytes, _) = stagedKeys(data, budget, keepKeys = false)
+    size -> bytes
+  }
+
+  private[commands] def stagedKeys(
+      data: RDD[InternalRow],
+      budget: Long,
+      keepKeys: Boolean
+  ): (Long, Long, Vector[UnsafeRow]) = {
+    val partitions                   = data.getNumPartitions.max(1)
+    val maxRows                      = if (keepKeys) 256 / partitions else 0
+    val maxBytes                     = 65536L / partitions
+    def plus(a: Long, b: Long): Long = if (a > budget - b) budget else a + b
+    if (budget <= 0) (data.count(), 0L, Vector.empty)
     else
       data
         .mapPartitions { rows =>
           var n     = 0L
           var total = 0L
+          val keys  = Vector.newBuilder[UnsafeRow]
           rows.foreach { row =>
             n += 1
             if (total < budget) row match {
               case r: UnsafeRow =>
-                val added = r.getSizeInBytes.toLong
-                total = if (total > budget - added) budget else total + added
+                total = plus(total, r.getSizeInBytes.toLong)
+                if (n <= maxRows && total <= maxBytes && total < budget) keys += r.copy()
               case _ => total = budget
             }
           }
-          Iterator.single(n -> total)
+          val saved = if (n <= maxRows && total <= maxBytes && total < budget) keys.result() else Vector.empty
+          Iterator.single((n, total, saved))
         }
-        .fold(0L -> 0L)((a, b) => (a._1 + b._1) -> (if (a._2 > budget - b._2) budget else a._2 + b._2))
+        .fold((0L, 0L, Vector.empty[UnsafeRow])) { case ((n, a, x), (m, b, y)) =>
+          val total = plus(a, b)
+          (n + m, total, if (total < budget && n == x.size && m == y.size) x ++ y else Vector.empty)
+        }
+  }
 
   private val KeyCount = TreeNodeTag[Long]("openivm.window.keyCount")
 
@@ -645,6 +668,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
 
   // A computed key can grow after staging. Only a simple subset or rename preserves the measured bound.
   private def measuredDomain(keys: LogicalPlan): Boolean = keys match {
+    case leaf: LocalRelation if leaf.getTagValue(BroadcastBoundedSides.MeasuredDomain).isDefined => true
     case leaf: LogicalRDD if leaf.getTagValue(BroadcastBoundedSides.MeasuredDomain).isDefined =>
       true
     case Project(fields, child) =>
@@ -1021,6 +1045,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       before.bind(spark, query, (leaf, s) => byId(s.name -> leaf.output.head.exprId) = leaf, pinSmallInputs = true)
       byId
     }
+    private lazy val executionSession   = spark.emptyDataFrame.queryExecution.sparkSession
     private val broadcastBudget         = BroadcastBoundedSides.budget(spark.sessionState.conf)
     private val cached                  = mutable.ArrayBuffer.empty[RDD[_]]
     private val shared                  = mutable.Map.empty[LogicalPlan, LogicalPlan]
@@ -1057,7 +1082,8 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         name: String,
         forWrite: Boolean = false,
         forKeys: Boolean = false,
-        measure: Boolean = false
+        measure: Boolean = false,
+        changedKeys: Boolean = false
     ): Staged = {
       // A dry run reads no rows: what it would stage stays an unread relation of the same columns.
       if (dry) return Staged(unread(spark, frame.schema), 1L, singleWriter = false)
@@ -1077,12 +1103,16 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
           if (forWrite || measure) Long.MaxValue
           else if (forKeys) math.max(small, broadcastBudget)
           else broadcastBudget
-        val (size, bytes) = stagedSize(data, budget)
+        val (size, bytes, keys) = stagedKeys(data, budget, (forKeys || changedKeys) && broadcastBudget > 0L)
         profile.appendStep(s"${name}_stage", s"rows=$size", (System.nanoTime() - start) / 1000000L)
         val result = StreamingDatasetAccess.fromInternalRows(spark, data, frame.schema)
         val relation =
           if (forKeys && bytes >= small) unmeasuredKeys(result, size)
-          else if (forKeys) measuredKeys(result, size, bytes, small)
+          else if (size > 0L && keys.size == size && bytes < broadcastBudget && bytes < small) {
+            val localKeys = LocalRelation(result.queryExecution.analyzed.output, keys)
+            localKeys.setTagValue(BroadcastBoundedSides.MeasuredDomain, small)
+            StreamingDatasetAccess.ofRows(spark, localKeys)
+          } else if (forKeys) measuredKeys(result, size, bytes, small)
           else if (size > 0 && bytes > 0 && bytes < broadcastBudget)
             sized(result, Statistics(sizeInBytes = bytes, rowCount = Some(size)))
           else result
@@ -1124,29 +1154,56 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     // A republished lookup nets to no image, which only its shuffle can tell, and AQE submits the scans of
     // an owner arm together with the keys that would have emptied it. One job finds the nets of a domain that
     // hold a row, so that Catalyst drops an empty one with every read that depends on it before any is submitted.
-    private val netImages = mutable.Map.empty[Int, Option[Boolean]]
+    private val MaxDomainInputs = 4
+    private val netImages       = mutable.Map.empty[Int, Option[Statistics]]
+    private def measureNets(
+        lookups: Seq[RDD[InternalRow]],
+        driving: Option[RDD[(Int, Long, Long, Long)]]
+    ): (Long, Long, Long) = {
+      val start = System.nanoTime()
+      val counts = lookups.map { rdd =>
+        val id = rdd.id
+        cached += rdd.persist(StorageLevel.MEMORY_AND_DISK)
+        rdd.mapPartitions { rows =>
+          var (n, size) = (0L, 0L)
+          rows.foreach { row =>
+            n += 1
+            size += row.asInstanceOf[UnsafeRow].getSizeInBytes
+          }
+          Iterator.single((id, n, size, 0L))
+        }
+      }
+      val measured                = spark.sparkContext.union(driving.toSeq ++ counts).collect().groupBy(_._1)
+      val totals                  = measured.getOrElse(-1, Array.empty[(Int, Long, Long, Long)])
+      val (count, bytes, removed) = (totals.map(_._2).sum, totals.map(_._3).sum, totals.map(_._4).sum)
+      if (lookups.nonEmpty) {
+        lookups.foreach { rdd =>
+          val parts = measured.getOrElse(rdd.id, Array.empty[(Int, Long, Long, Long)])
+          val n     = parts.map(_._2).sum
+          netImages(rdd.id) = Some(Statistics(parts.map(_._3).sum, Some(n)))
+        }
+        val empty = lookups.count(rdd => netImages(rdd.id).exists(_.rowCount.contains(BigInt(0))))
+        profile.appendStep(
+          s"${kind}_lookup_net_count",
+          s"nets=${lookups.size};empty=$empty",
+          if (driving.isDefined) 0L else (System.nanoTime() - start) / 1000000L
+        )
+      }
+      (count, bytes, removed)
+    }
+
     private def withoutEmptyNets(plan: LogicalPlan): LogicalPlan = {
       val read    = plan.collect { case leaf: LogicalRDD if netImages.contains(leaf.rdd.id) => leaf.rdd }
       val pending = read.filter(rdd => netImages(rdd.id).isEmpty).map(rdd => rdd.id -> rdd).toMap.values.toSeq
       // If staging only reads the net itself, its own count already prunes an empty domain. There is no
       // independent owner scan for a separate emptiness job to save.
       if (pending.size == 1 && plan.collectLeaves().size == 1) return plan
-      if (pending.nonEmpty) {
-        val start = System.nanoTime()
-        val marks = pending.map { rdd =>
-          val id = rdd.id
-          rdd.mapPartitions(rows => if (rows.hasNext) Iterator.single(id) else Iterator.empty)
-        }
-        val filled = spark.sparkContext.union(marks).collect().toSet
-        pending.foreach(rdd => netImages(rdd.id) = Some(filled(rdd.id)))
-        profile.appendStep(
-          s"${kind}_lookup_net_count",
-          s"nets=${pending.size};empty=${pending.count(rdd => !filled(rdd.id))}",
-          (System.nanoTime() - start) / 1000000L
-        )
-      }
+      pending.grouped(MaxDomainInputs).foreach(group => measureNets(group, None))
       plan.transformDown {
-        case leaf: LogicalRDD if netImages.get(leaf.rdd.id).exists(_.contains(false)) => LocalRelation(leaf.output)
+        case leaf: LogicalRDD if netImages.contains(leaf.rdd.id) =>
+          val stats = netImages(leaf.rdd.id)
+          if (stats.exists(_.rowCount.contains(BigInt(0)))) LocalRelation(leaf.output)
+          else leaf.copy()(executionSession, stats, None)
       }
     }
 
@@ -1573,19 +1630,25 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       val net   = netRows(signedImages(changes, schema), schema).persist(StorageLevel.MEMORY_AND_DISK)
       cached += net
       netted += name
-      val (count, bytes, removed) = net
-        .mapPartitions { rows =>
-          var (n, size, gone) = (0L, 0L, 0L)
-          rows.foreach { case (row, weight) =>
-            size += math.abs(weight) * row.asInstanceOf[UnsafeRow].getSizeInBytes
-            if (weight > 0L) n += weight else gone -= weight
-          }
-          Iterator.single((n, size, gone))
+      // A driving insert probe and the independent lookup domains can share one Spark action.
+      // Bound the fan-out; leave further feeds demand-driven, including the usual empty-net pruning.
+      val lookups = feeds.keysIterator.filterNot(_ == name).toList.sorted.take(MaxDomainInputs - 1).flatMap { source =>
+        keyFeed(source).map(_.queryExecution.analyzed).collect {
+          case leaf: LogicalRDD if netImages.get(leaf.rdd.id).contains(None) => leaf.rdd
         }
-        .fold((0L, 0L, 0L)) { case ((a, b, c), (x, y, z)) => (a + x, b + y, c + z) }
+      }
+      val driving = net.mapPartitions { rows =>
+        var (n, size, gone) = (0L, 0L, 0L)
+        rows.foreach { case (row, weight) =>
+          size += math.abs(weight) * row.asInstanceOf[UnsafeRow].getSizeInBytes
+          if (weight > 0L) n += weight else gone -= weight
+        }
+        Iterator.single((-1, n, size, gone))
+      }
+      val (count, bytes, removed) = measureNets(lookups, Some(driving))
       profile.appendStep(
         s"${kind}_added_input",
-        s"rows=$count;removed=$removed",
+        s"rows=$count;removed=$removed;co_staged=${lookups.size}",
         (System.nanoTime() - start) / 1000000L
       )
       def frame(rows: RDD[InternalRow]) = StreamingDatasetAccess.fromInternalRows(spark, rows, schema)
@@ -2060,7 +2123,14 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
           // missing-owner proof. Keep only the winner-independent prefixes here.
           else if (j.joinType == LeftOuter && l.exists(_.isInstanceOf[Window])) None
           else if (condition.forall(safeProbe))
-            below(l, (needed ++ j.references).intersect(l.outputSet)).map(input => j.copy(left = input))
+            below(l, (needed ++ j.references).intersect(l.outputSet)).map { input =>
+              // A later lookup can read a null-extended value. Restrict by the preserved
+              // witnesses' own keys, never by the later change that would hide other matches.
+              val lookup =
+                if (j.joinType == LeftOuter && broadcastable(input) && anchored(j)) byStagedKeys(j, input, link(j), r)
+                else r
+              j.copy(left = input, right = lookup)
+            }
           else None
         case u: Union if lookups && !u.byName && !u.allowMissingCol =>
           val positions = u.output.indices.filter(i => needed.contains(u.output(i)))
@@ -2422,7 +2492,8 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
           val keys     = sharedTotal(j, pair, input).fold(input) { case (zero, _) => Filter(Not(zero), input) }
           val ordinary = indices.indices.filter(i => pair.ordinary(indices(i))).toSet
           val keysOnce =
-            if (
+            if (broadcastBudget > 0L && !broadcastable(keys) && keys.exists(_.isInstanceOf[Window])) share(keys)
+            else if (
               j.left.exists(_.isInstanceOf[Window]) && keys.exists {
                 case _: Join | _: Window | _: Aggregate => true
                 case _                                  => false
@@ -4796,12 +4867,20 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         profile.appendStep(s"${kind}_execution_scope", "scope=affected_partitions;changed_keys=0;selected_rows=0", 0L)
         return
       }
+      // A small target and a measured repair fit one writer even when the scan ran on executors.
+      val conf          = spark.sessionState.conf
+      val compactWindow = window && !DeletionVectorUtils.deletionVectorsWritable(head)
+      val compactRepair =
+        !spark.sparkContext.isLocal && (compactWindow || meta.refreshType == RefreshTypeCode.SimpleProjection) &&
+          conf.getConf(DeltaSQLConf.DELTA_COLLECT_STATS) &&
+          fresh.bytes.exists(_ < keyBudget(conf)) &&
+          head.checksumOpt.fold(head.sizeInBytes)(_.tableSizeBytes) <= keyBudget(conf)
       // Read the stored rows of the owners once, with their positions: their comparison and their removal both use them.
       val located =
         if (ordinal.nonEmpty || planner.extrema.nonEmpty || !keys.columns.forall(writeFields.contains)) None
         else
           LocatedReplace
-            .locate(stored, head, fresh.size, wholeKeys = true)
+            .locate(stored, head, fresh.size, allowDistributed = compactRepair, wholeKeys = true)
             .map(rows => planner.stage(UnionRepairKeys.restrict(rows, keys), s"${kind}_stored_rows"))
       val (current, prior) = ordinal.flatMap(_.suffix(keys, fresh.rows, stored)) match {
         case Some((tail, numbered, offset)) =>
@@ -4865,7 +4944,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
           val expected = added.fold(held)(rows => held.unionByName(UnionRepairKeys.restrict(rows, keys)))
           WindowActiveKeys.changedKeys(current.rows, expected, fields)
         }
-      val Staged(changed, size, _, _) = planner.stage(diff, s"${kind}_changed_keys")
+      val Staged(changed, size, _, _) = planner.stage(diff, s"${kind}_changed_keys", changedKeys = true)
       val retained = planner.extrema
         .map { extrema =>
           prove(ordinal.isEmpty, "A global ordinal cannot move independently of extrema")
@@ -4880,7 +4959,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       // A changed key outside the owners would have stored rows that were not read.
       def replaceLocated(rows: DataFrame): Boolean = located.exists { held =>
         UnionRepairKeys.restrict(changed, keys, exclude = true).isEmpty && {
-          val writers = if (current.singleWriter) 1 else current.rows.rdd.getNumPartitions.max(1)
+          val writers = if (current.singleWriter || compactRepair) 1 else current.rows.rdd.getNumPartitions.max(1)
           val files =
             LocatedReplace.commit(log, head, UnionRepairKeys.restrict(held.rows, changed), rows, writers, Some(changed))
           files.foreach(n => profile.appendStep(s"${kind}_located_replace", s"files=$n;writers=$writers", 0L))
