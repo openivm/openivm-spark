@@ -598,7 +598,8 @@ private[commands] object AppendStateTargetIndex {
       values(schema.length + 1) = entry.position
       projection(new GenericInternalRow(values)).copy()
     }
-    val partitions = math.min(math.max(1, rows.size), spark.sparkContext.defaultParallelism)
+    val bytes      = rows.iterator.map(_.getSizeInBytes.toLong).sum
+    val partitions = math.min(1L + bytes / MaxSeedPageBytes, spark.sparkContext.defaultParallelism.toLong).toInt
     StreamingDatasetAccess.fromInternalRows(spark, spark.sparkContext.parallelize(rows, partitions), output)
   }
 
@@ -635,6 +636,7 @@ private[commands] object AppendStateTargetIndex {
       !AppendStateTargetIndexStore.manifest(spark, view).exists(Arrays.equals(_, expected))
     )
       return false
+    val changedSet         = changed.iterator.map(_.toVector).toSet
     val orderedPutsBuilder = Vector.newBuilder[(Array[Byte], Array[Byte])]
     val puts =
       if (receipt.addedFiles.isEmpty) Vector.empty
@@ -690,8 +692,7 @@ private[commands] object AppendStateTargetIndex {
             orderedPutsBuilder ++= page.orderedEntries
           }
         }
-        val result     = values.result()
-        val changedSet = changed.iterator.map(_.toVector).toSet
+        val result = values.result()
         if (result.exists { case (key, _) => !changedSet.contains(key.toVector) }) return false
         result
       }
@@ -703,7 +704,6 @@ private[commands] object AppendStateTargetIndex {
       file -> (entries.map(_.position).max + 1L)
     }
     if (!addedPaths.subsetOf(newCounts.keySet)) return false
-    val changedSet = changed.iterator.map(_.toVector).toSet
     val orderedDeletes = effective.toVector.flatMap { column =>
       lookupToken.entries.iterator
         .filter(entry => changedSet.contains(entry.key.toVector))

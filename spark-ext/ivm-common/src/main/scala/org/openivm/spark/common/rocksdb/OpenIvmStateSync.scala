@@ -3554,7 +3554,9 @@ object OpenIvmStateSync {
       deleteObjects: Boolean,
       sidecarBudget: Option[Int] = None
   ): Collected = {
-    val sidecars    = sidecarBudget.isDefined
+    val sidecars = sidecarBudget.isDefined
+    // Index uploads use final generation-qualified names, never staged objects.
+    if (sidecars && !deleteObjects) return Collected(0L, 0L, None)
     val objectsRoot = new Path(controlRoot, if (sidecars) AppendIndexSidecars.ObjectsDirectory else "objects-v3")
     val destination = if (sidecars) objectsRoot.toString else controlRoot.toString
     val now         = collectionTime()

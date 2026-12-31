@@ -90,6 +90,9 @@ class AppendIndexSidecarStateSyncSpec extends IncrementalStateSyncFixtures {
   it("carries the published index through physical compaction but not a logical index edit") {
     val remote = newDir("sidecar-compaction")
     val spark  = seeded(remote)
+    OpenIvmStateSync.backupNow(spark)
+    newApplication(spark)
+    assertReady(spark)
     val path   = OpenIvmStatePaths.appendIndexDbPath(spark, view)
     val db     = OpenIvmRocksDBRegistry.getOrOpen(spark, path, OpenIvmStatePaths.PerMvColumnFamilies)
     val key    = RocksDBCodec.utf8("sidecar-logical-edit")
@@ -99,9 +102,11 @@ class AppendIndexSidecarStateSyncSpec extends IncrementalStateSyncFixtures {
     }
     def ssts = new File(path).list().filter(_.endsWith(".sst")).toSet
     put("before")
+    AppendStateTargetIndexStore.update(spark, view, keys, keys.zip(values), Seq.empty, counts, manifest)
     OpenIvmStateSync.backupNow(spark)
     val before   = objectFiles(remote)
     val physical = ssts
+    db.cleanup(db.conf.minVersionsToRetain)
     db.compactSmallTables(0, Long.MaxValue / 1024) shouldBe true
     ssts should not equal physical
     write(spark, "ordinary", Map("generation" -> "second"))

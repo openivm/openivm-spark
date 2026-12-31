@@ -138,6 +138,7 @@ private[spark] object AppendStateTargetIndexStore {
       }
       db.withBatch { batch => OpenIvmRocksDBBatchOps.put(db, batch, Family, Manifest, manifest) }
     }
+    db.cleanup(db.conf.minVersionsToRetain)
     ()
   }
 
@@ -212,6 +213,9 @@ private[spark] object AppendStateTargetIndexStore {
         }
         OpenIvmRocksDBBatchOps.delete(db, batch, Family, SeedIntent)
       }
+      // Retire superseded commit manifests before publication. Otherwise background maintenance changes
+      // the checkpoint fence after publication and the next unrelated refresh ships compacted tables.
+      db.cleanup(db.conf.minVersionsToRetain)
       ()
     }
 

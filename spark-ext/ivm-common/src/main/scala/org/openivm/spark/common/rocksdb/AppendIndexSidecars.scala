@@ -23,10 +23,10 @@ import scala.jdk.CollectionConverters._
 /** V2 ZIP transport for a captured append-index. The caller owns the immutable capture and discards a failed stage. */
 object AppendIndexSidecars {
   private val Descriptor = ".openivm-append-index-sidecars"
-  private val Version    = 2
+  private val Version    = 3
   val ObjectsDirectory   = "append-index-objects-v2"
   private val MaxListing = 32L * 1024 * 1024
-  private val Inline     = 1024
+  private val Inline     = 8192
   private val View       = "(?:[A-Za-z0-9_-]{1,255}|sha256\\.[0-9a-f]{64})".r.pattern
   private val Table      = "[0-9]+\\.(?:sst|blob)".r.pattern
   private val Hex        = "[0-9a-f]{64}".r.pattern

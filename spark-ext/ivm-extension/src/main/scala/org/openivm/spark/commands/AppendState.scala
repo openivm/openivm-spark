@@ -591,98 +591,106 @@ private[commands] object AppendState extends Logging {
     if (!AppendStateTargetIndex.isReadyAt(spark, view, head, schema, shape.keys)) return false
     val files      = head.allFiles.collect().toVector
     val targetRows = AppendStateTargetIndex.targetLogicalRows(files).getOrElse(return false)
-    val touched    = AppendStateTargetIndex.changedKeys(rows, shape.keys).getOrElse(return false)
-    if (touched.isEmpty) return true
-    if (!AppendStateTargetIndex.belowTouchLimit(targetRows, touched.size.toLong)) return false
-
-    val source = s"openivm_append_source_${UUID.randomUUID().toString.replace("-", "_")}"
-    val target = s"openivm_append_index_${UUID.randomUUID().toString.replace("-", "_")}"
-    val lookupToken = AppendStateTargetIndex
-      .lookupTokenAt(spark, view, input.meta.location, head, schema, shape.keys, touched)
-      .getOrElse(return false)
-    val stored = AppendStateTargetIndex.frame(spark, schema, lookupToken.entries)
-    rows.createOrReplaceTempView(source)
-    stored.createOrReplaceTempView(target)
+    // Key extraction and the join must share the same per-key append result.
+    val cache = rows.storageLevel == StorageLevel.NONE
+    if (cache) rows.persist(StorageLevel.MEMORY_AND_DISK)
     try {
-      val on      = shape.keys.map(k => s"${column("t", k)} <=> ${column("s", k)}").mkString(" AND ")
-      val columns = schema.fieldNames.toSeq
-      val projected = shape match {
-        case _: Ranked => columns.map(c => s"${column("s", c)} AS ${quote(c)}")
-        case grouped: Grouped =>
-          val measures = grouped.measures.toMap
-          columns.map { c =>
-            val value = measures.get(c) match {
-              case Some(GroupKey) => column("s", c)
-              case Some(measure) =>
-                s"CASE WHEN t.${quote(AppendStateTargetIndex.FileColumn)} IS NULL THEN " +
-                  s"${column("s", c)} ELSE ${combined(c, measure)} END"
-              case None => column("s", c)
-            }
-            s"$value AS ${quote(c)}"
-          }
-      }
-      val rowFilter = shape match {
-        case ranked: Ranked =>
-          s"WHERE t.${quote(AppendStateTargetIndex.FileColumn)} IS NULL OR (${ranksBefore(ranked.order)})"
-        case grouped: Grouped =>
-          val changes = grouped.measures.collect { case (name, measure) if measure != GroupKey => name -> measure }
-          if (changes.isEmpty) s"WHERE t.${quote(AppendStateTargetIndex.FileColumn)} IS NULL"
-          else {
-            val unchanged = changes
-              .map { case (name, measure) =>
-                s"(${combined(name, measure)}) <=> ${column("t", name)}"
-              }
-              .mkString(" AND ")
-            s"WHERE t.${quote(AppendStateTargetIndex.FileColumn)} IS NULL OR NOT ($unchanged)"
-          }
-      }
-      val candidate = spark.sql(
-        s"SELECT ${projected.mkString(", ")}, " +
-          s"t.${quote(AppendStateTargetIndex.FileColumn)} AS ${quote(AppendStateTargetIndex.FileColumn)}, " +
-          s"t.${quote(AppendStateTargetIndex.PositionColumn)} AS ${quote(AppendStateTargetIndex.PositionColumn)} " +
-          s"FROM ${quote(source)} AS s LEFT JOIN ${quote(target)} AS t ON $on $rowFilter"
-      )
-      val writeRows = candidate.select(columns.map(c => col(quote(c))): _*).persist(StorageLevel.MEMORY_AND_DISK)
+      val touched = AppendStateTargetIndex.changedKeys(rows, shape.keys).getOrElse(return false)
+      if (touched.isEmpty) return true
+      if (!AppendStateTargetIndex.belowTouchLimit(targetRows, touched.size.toLong)) return false
+
+      val source = s"openivm_append_source_${UUID.randomUUID().toString.replace("-", "_")}"
+      val target = s"openivm_append_index_${UUID.randomUUID().toString.replace("-", "_")}"
+      val lookupToken = AppendStateTargetIndex
+        .lookupTokenAt(spark, view, input.meta.location, head, schema, shape.keys, touched)
+        .getOrElse(return false)
+      val stored = AppendStateTargetIndex.frame(spark, schema, lookupToken.entries)
+      rows.createOrReplaceTempView(source)
+      val storedBytes = lookupToken.entries.iterator.map(e => e.row.length.toLong + 3L * e.file.length + 32L).sum
+      val small       = storedBytes <= spark.sessionState.conf.autoBroadcastJoinThreshold
+      val lookup      = if (small) org.apache.spark.sql.functions.broadcast(stored) else stored
+      lookup.createOrReplaceTempView(target)
       try {
-        val changed = AppendStateTargetIndex.changedKeys(writeRows, shape.keys).getOrElse(return false)
-        if (changed.isEmpty) return true
-        val changedSet = changed.iterator.map(_.toVector).toSet
-        val removed =
-          AppendStateTargetIndex.frame(spark, schema, lookupToken.entries.filter(e => changedSet(e.key.toVector)))
-        val writers = writeRows.rdd.getNumPartitions.min(spark.sparkContext.defaultParallelism).max(1)
-        IndexedLocatedReplace.commitIndexed(
-          log,
-          head,
-          files,
-          removed,
-          writeRows,
-          writers,
-          AppendStateTargetIndex.fileCounts(spark, view)
-        ) match {
-          case None => false
-          case Some(receipt) =>
-            val next = log.update()
-            val indexed = AppendStateTargetIndex.update(
-              spark,
-              view,
-              input.meta.location,
-              head,
-              next,
-              schema,
-              shape.keys,
-              changed,
-              lookupToken,
-              receipt
-            )
-            if (!indexed && (next.version != head.version || receipt.addedFiles.nonEmpty))
-              AppendStateTargetIndexStore.clear(spark, view)
-            true
+        val on      = shape.keys.map(k => s"${column("t", k)} <=> ${column("s", k)}").mkString(" AND ")
+        val columns = schema.fieldNames.toSeq
+        val projected = shape match {
+          case _: Ranked => columns.map(c => s"${column("s", c)} AS ${quote(c)}")
+          case grouped: Grouped =>
+            val measures = grouped.measures.toMap
+            columns.map { c =>
+              val value = measures.get(c) match {
+                case Some(GroupKey) => column("s", c)
+                case Some(measure) =>
+                  s"CASE WHEN t.${quote(AppendStateTargetIndex.FileColumn)} IS NULL THEN " +
+                    s"${column("s", c)} ELSE ${combined(c, measure)} END"
+                case None => column("s", c)
+              }
+              s"$value AS ${quote(c)}"
+            }
         }
-      } finally writeRows.unpersist()
-    } finally {
-      spark.catalog.dropTempView(target)
-      spark.catalog.dropTempView(source)
-    }
+        val rowFilter = shape match {
+          case ranked: Ranked =>
+            s"WHERE t.${quote(AppendStateTargetIndex.FileColumn)} IS NULL OR (${ranksBefore(ranked.order)})"
+          case grouped: Grouped =>
+            val changes = grouped.measures.collect { case (name, measure) if measure != GroupKey => name -> measure }
+            if (changes.isEmpty) s"WHERE t.${quote(AppendStateTargetIndex.FileColumn)} IS NULL"
+            else {
+              val unchanged = changes
+                .map { case (name, measure) =>
+                  s"(${combined(name, measure)}) <=> ${column("t", name)}"
+                }
+                .mkString(" AND ")
+              s"WHERE t.${quote(AppendStateTargetIndex.FileColumn)} IS NULL OR NOT ($unchanged)"
+            }
+        }
+        val candidate = spark.sql(
+          s"SELECT ${projected.mkString(", ")}, " +
+            s"t.${quote(AppendStateTargetIndex.FileColumn)} AS ${quote(AppendStateTargetIndex.FileColumn)}, " +
+            s"t.${quote(AppendStateTargetIndex.PositionColumn)} AS ${quote(AppendStateTargetIndex.PositionColumn)} " +
+            s"FROM ${quote(source)} AS s LEFT JOIN ${quote(target)} AS t ON $on $rowFilter"
+        )
+        val writeRows = candidate.select(columns.map(c => col(quote(c))): _*).persist(StorageLevel.MEMORY_AND_DISK)
+        try {
+          val changed = AppendStateTargetIndex.changedKeys(writeRows, shape.keys).getOrElse(return false)
+          if (changed.isEmpty) return true
+          val changedSet = changed.iterator.map(_.toVector).toSet
+          val removed =
+            AppendStateTargetIndex.frame(spark, schema, lookupToken.entries.filter(e => changedSet(e.key.toVector)))
+          val writers = writeRows.rdd.getNumPartitions.min(spark.sparkContext.defaultParallelism).max(1)
+          IndexedLocatedReplace.commitIndexed(
+            log,
+            head,
+            files,
+            removed,
+            writeRows,
+            writers,
+            AppendStateTargetIndex.fileCounts(spark, view)
+          ) match {
+            case None => false
+            case Some(receipt) =>
+              val next = log.update()
+              val indexed = AppendStateTargetIndex.update(
+                spark,
+                view,
+                input.meta.location,
+                head,
+                next,
+                schema,
+                shape.keys,
+                changed,
+                lookupToken,
+                receipt
+              )
+              if (!indexed && (next.version != head.version || receipt.addedFiles.nonEmpty))
+                AppendStateTargetIndexStore.clear(spark, view)
+              true
+          }
+        } finally writeRows.unpersist()
+      } finally {
+        spark.catalog.dropTempView(target)
+        spark.catalog.dropTempView(source)
+      }
+    } finally if (cache) rows.unpersist()
   }
 
   /** One MERGE of the appended rows' result, `rows`, into the view: a new key is inserted, and a stored key keeps its
