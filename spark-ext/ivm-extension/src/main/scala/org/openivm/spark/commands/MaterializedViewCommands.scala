@@ -14306,10 +14306,6 @@ case class RefreshMaterializedViewCommand(
           }
         else rows
       def keyRows(source: String): DataFrame = netImages(source)(changedRows(source))
-      def keyFeeds = changedInputs.keysIterator.map { source =>
-        val rows = keyRows(source)
-        source -> (() => rows)
-      }.toMap
       // Netting reads every change row before it can drop one, and each statement or probe that reads the registered
       // view would net the whole feed again. The view reads one staged copy instead, which its first reader fills (#600).
       // Staging plans the whole feed, so a refresh that may still repair the changed keys alone waits for that decision:
@@ -14552,7 +14548,7 @@ case class RefreshMaterializedViewCommand(
         strictLookup && changeBatches.exists(b => nullableInputs.get(b.baseTable).exists(_ > 1)) && keyedLookupRows
       def applyScopedKeys(
           target: String,
-          feeds: Map[String, () => DataFrame],
+          feeds: Map[String, DataFrame],
           strategy: Option[String] = None,
           joinedOwner: Set[String] = Set.empty
       ): Seq[Row] = {
@@ -14679,7 +14675,7 @@ case class RefreshMaterializedViewCommand(
 
       // A layout boundary needs the registered public snapshot diff, not the physical CDF.
       if (layoutBatches.isEmpty && (strictDistinctUnion || compositeLookup)) {
-        val feeds = keyFeeds
+        val feeds = changedInputs.keysIterator.map(s => s -> keyRows(s)).toMap
         return try applyScopedKeys(sqlIdent(if (meta.usesBackingDataTable) dataTableId(name) else name), feeds)
         catch { case instead: RecomputeInstead => executeFull(instead.reason) }
       }
@@ -14807,7 +14803,7 @@ case class RefreshMaterializedViewCommand(
           case Left(reason) => profile.appendStep(strategy + "_rejected", reason, 0L)
           // A filter on the result need not constrain the input to a window or aggregate.
           case Right((keys, _)) if (strictWindow && grid.isEmpty) || (groupedLookup && strictGroup) =>
-            val feeds = keyFeeds
+            val feeds = changedInputs.keysIterator.map(s => s -> keyRows(s)).toMap
             val owner = if (strategy == "joined_window_keys") keys.columns.toSet else Set.empty[String]
             return applyScopedKeys(groupTarget, feeds, Some(strategy), owner)
           case Right((keys, candidate)) =>
@@ -15213,7 +15209,7 @@ case class RefreshMaterializedViewCommand(
       )
         return applyScopedKeys(
           sqlIdent(dataTableId(name)),
-          changedInputs.keysIterator.map(s => s -> (() => changedRows(s))).toMap
+          changedInputs.keysIterator.map(s => s -> changedRows(s)).toMap
         )
 
       // -----------------------------------------------------------------------
@@ -15581,7 +15577,7 @@ case class RefreshMaterializedViewCommand(
             registeredCdfDeltaViews
               .get(b)
               .filter(v => tempViewShortNames.count(short => v.name.equalsIgnoreCase(s"openivm_delta_$short")) == 1)
-              .map(v => s -> (() => spark.table(quoteCol(v.name))))
+              .map(v => s -> spark.table(quoteCol(v.name)))
           }
           if (strictDistinctUnion) return applyScopedKeys(sqlIdent(name), registeredFeeds)
 

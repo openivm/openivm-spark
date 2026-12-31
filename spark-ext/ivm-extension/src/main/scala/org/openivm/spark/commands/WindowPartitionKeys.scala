@@ -726,6 +726,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       refreshType: Int,
       rawChanges: Map[String, () => DataFrame] = Map.empty,
       strictLookup: Boolean = false,
+      appendWinner: Boolean = false,
       profile: RefreshProfile = RefreshProfile.NoOp,
       joinedOwner: Set[String] = Set.empty,
       dry: Boolean = false,
@@ -4130,6 +4131,94 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       }
     }
 
+    // An existing winner proves membership in the unchanged inner join. If nothing above the
+    // rank depends on its order except the projected order itself, each lookup row (including
+    // duplicates and null extensions) survives with just that value replaced.
+    def appendedWinners(stored: DataFrame, located: => Option[DataFrame]): Option[(DataFrame, DataFrame, DataFrame)] = {
+      if (!appendWinner || dry || extrema.nonEmpty || broadcastBudget <= 0L || feeds.size != 1) return None
+      val (name, feedRows) = feeds.head
+      def strip(n: LogicalPlan): LogicalPlan = n match {
+        case _ if sources.containsKey(n)                                        => n
+        case a: SubqueryAlias                                                   => strip(a.child)
+        case Project(fields, child) if fields.forall(_.isInstanceOf[Attribute]) => strip(child)
+        case _                                                                  => n
+      }
+      def fixed(n: LogicalPlan): Boolean = Option(sources.get(strip(n))).exists(_ != name)
+      def above(n: LogicalPlan, order: Attribute, ranked: Window): Boolean = strip(n) match {
+        case Join(l, r, Inner | LeftOuter, Some(on), _) if fixed(r) && !on.references.contains(order) =>
+          above(l, order, ranked)
+        case Filter(test, child) if strip(child) eq ranked =>
+          WindowRankOne.oneRankAttribute(test).exists(_.semanticEquals(ranked.windowExpressions.head.toAttribute))
+        case _ => false
+      }
+      def direct(e: NamedExpression): Expression = e match {
+        case a: Alias => a.child
+        case other    => other
+      }
+      def local(frame: DataFrame, label: String): Option[LocalRelation] =
+        stage(frame, label, changedKeys = true).rows.queryExecution.analyzed match {
+          case l: LocalRelation => Some(l)
+          case _                => None
+        }
+      for {
+        project <- Option(root).collect { case p: Project if stableInput(p) => p }
+        w       <- root.collect { case w: Window => w } match { case Seq(w) => Some(w); case _ => None }
+        if w.windowExpressions.size == 1 && w.windowExpressions.head.exists(_.isInstanceOf[RowNumber])
+        key <- w.partitionSpec match { case Seq(k: Attribute) if k.dataType == IntegerType => Some(k); case _ => None }
+        order <- w.orderSpec match {
+          case Seq(o) if o.direction == Descending && o.nullOrdering == NullsLast =>
+            Option(o.child).collect { case a: Attribute if a.dataType == IntegerType => a }
+          case _ => None
+        }
+        if !key.semanticEquals(order) && above(project.child, order, w)
+        j <- Option(strip(w.child)).collect { case j: Join if j.joinType == Inner && fixed(j.right) => j }
+        if sources.get(strip(j.left)) == name && strip(j.left).outputSet.contains(order)
+        if j.condition.exists {
+          case EqualTo(a: Attribute, b: Attribute) =>
+            (a.semanticEquals(key) && j.right.outputSet.contains(b)) ||
+            (b.semanticEquals(key) && j.right.outputSet.contains(a))
+          case _ => false
+        }
+        if strip(j.left).outputSet.contains(key) && root.collect { case n if sources.get(n) == name => n }.size == 1
+        fields = project.projectList.map(direct)
+        ki     = fields.indexWhere(_.semanticEquals(key))
+        oi     = fields.indexWhere(_.semanticEquals(order))
+        if ki >= 0 && oi >= 0 && fields.zipWithIndex.forall { case (e, i) =>
+          i == oi || e.references.intersect(w.outputSet).forall(_.semanticEquals(key))
+        }
+        if project.output.map(a => a.name -> a.dataType) == stored.schema.fields.toSeq.map(f => f.name -> f.dataType)
+        if Set(key.name, order.name).size == 2 && Seq(key, order).forall(a =>
+          feedRows.schema.fields.count(f => f.name == a.name && f.dataType == a.dataType) == 1
+        )
+        positions <- located
+        _ = validateRoot
+        arrivals <- local(
+          feedRows.select(Seq(key, order).map(a => feedRows.col(DistinctPresence.quote(a.name))): _*),
+          "window_arrivals"
+        )
+        if arrivals.data.forall(r => !r.anyNull)
+        best = arrivals.data.groupBy(_.getInt(0)).map { case (k, rs) => k -> rs.map(_.getInt(1)).max }
+        old <- local(positions, "window_winners")
+        groups = old.data.filterNot(_.isNullAt(ki)).groupBy(_.getInt(ki))
+        if best.keys.forall(k => groups.get(k).exists(_.forall(r => !r.isNullAt(oi))))
+      } yield {
+        val changed       = best.filter { case (k, v) => v > groups(k).head.getInt(oi) }
+        val removed       = changed.keysIterator.flatMap(groups).toVector
+        val projectStored = UnsafeProjection.create(old.output.take(stored.schema.size), old.output)
+        val updated = removed.map { row =>
+          val result = projectStored(row).copy()
+          result.setInt(oi, changed(row.getInt(ki)))
+          result
+        }
+        val keys = changed.keysIterator.map(k => InternalRow(k)).toVector
+        (
+          rows(LocalRelation(Seq(old.output(ki)), keys)),
+          rows(LocalRelation(old.output.take(stored.schema.size), updated)),
+          rows(LocalRelation(old.output, removed))
+        )
+      }
+    }
+
     // A constant leading member plus one rank-one dedupe over a single
     // changing table. Multiplicity alone cannot change any displayed rank.
     def sameRankMembers(): Boolean = {
@@ -4617,7 +4706,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       schemas: Map[String, StructType],
       locked: Map[String, CdfChangePropagation.ResolvedSource],
       batches: Map[String, CdfChangeBatch],
-      feeds: Map[String, () => DataFrame],
+      feeds: Map[String, DataFrame],
       layouts: Map[String, RefreshPolicyTransition.LayoutBatch],
       lookupInserts: Boolean,
       profile: RefreshProfile,
@@ -4634,7 +4723,6 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     lazy val read  = SourceReadColumns.of(analyzed)
     val offsets    = CdfWatermarkCatalog.getAll(spark, view, meta.sourceTables)
     val retracting = mutable.Set.empty[String]
-    val directLogs = DeltaTableVersion.deltaLogOptions(spark, capture.sources.map(_.name).filterNot(locked.contains))
     val starts = capture.sources.map { s =>
       val saved = meta.changeWatermarks.get(s.name).collect { case ChangeWatermark.DeltaVersion(v) => v }
       val start = saved.getOrElse(throw new Unproven("Missing window input watermark"))
@@ -4648,7 +4736,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       val log = locked
         .get(s.name)
         .map(_.log)
-        .orElse(directLogs.get(s.name))
+        .orElse(DeltaTableVersion.deltaLogOption(spark, s.name))
         .getOrElse(throw new Unproven("Missing Delta window input"))
       val layout = layouts.get(s.name).flatMap(_.projectedVersion).map { version =>
         val names = MvProjectionSource.outputNames(spark, s.name)
@@ -4701,7 +4789,6 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       meta.refreshType == RefreshTypeCode.SimpleProjection && meta.refreshPolicy == RefreshPolicy.IncrementalStrict
     val signedLookup = strictLookup && !spark.sessionState.conf.ignoreMissingFiles &&
       !spark.sessionState.conf.ignoreCorruptFiles
-    // Resolve ordinary feeds only where consumed: a byte-exact read replaces them for text keys.
     val signed = cut.sources.flatMap { source =>
       batches.get(source.name).map { batch =>
         val multiple = union && batch.endVersionInclusive - batch.startVersionExclusive > 1L
@@ -4711,11 +4798,11 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
           .readChanges(spark, source, projected(source), batch, locked, byteExact = true, staged = aged.get(batch))
         val rows: (DataFrame, Option[() => DataFrame]) =
           // A registered layout diff already contains only endpoint images.
-          if (layouts.contains(source.name)) (feeds(source.name)(), None)
+          if (layouts.contains(source.name)) (feeds(source.name), None)
           else if (multiple) (netUnionImages(changes, source.schema), None)
           else if (containsText(source.schema)) (netted(source, changes), Some(() => changes))
-          else if (signedLookup) (feeds(source.name)(), Some(() => changes))
-          else (feeds(source.name)(), None)
+          else if (signedLookup) (feeds(source.name), Some(() => changes))
+          else (feeds(source.name), None)
         source.name -> rows
       }
     }.toMap
@@ -4728,6 +4815,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       meta.refreshType,
       rawChanges = signed.collect { case (name, (_, Some(read))) => name -> read },
       strictLookup = strictLookup,
+      appendWinner = feeds.size == 1 && retracting.isEmpty && layouts.isEmpty && aged.isEmpty && joinedOwner.isEmpty,
       profile = profile,
       joinedOwner =
         if (ordinal.isEmpty && meta.refreshType == RefreshTypeCode.WindowPartition) joinedOwner else Set.empty,
@@ -4790,16 +4878,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     val window = meta.refreshType == RefreshTypeCode.WindowPartition
     val kind   = planner.kind
     try {
-      val stored =
-        if (
-          spark.sparkContext.isLocal || spark.sessionState.conf.ignoreMissingFiles || spark.sessionState.conf.ignoreCorruptFiles
-        )
-          LocatedReplace.read(spark, meta.location, head)
-        else {
-          val pinned = RefreshStartHeads.read(spark, head)
-          CdfCreateSnapshots.verifyRead(pinned, target, meta.location, head.metadata.id, head.version)
-          pinned
-        }
+      val stored = LocatedReplace.read(spark, meta.location, head)
       def verifyTarget(): Unit = {
         planner.cut.verify(spark)
         require(
@@ -4844,6 +4923,42 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
           )
           return
         case None => ()
+      }
+      if (
+        window && ordinal.isEmpty && !spark.sparkContext.isLocal &&
+        spark.sessionState.conf.getConf(DeltaSQLConf.DELTA_COLLECT_STATS) &&
+        head.checksumOpt.fold(head.sizeInBytes)(_.tableSizeBytes) <= keyBudget(spark.sessionState.conf)
+      ) {
+        val copy = !spark.sessionState.conf.getConf(DeltaSQLConf.MERGE_USE_PERSISTENT_DELETION_VECTORS)
+        val repair = planner.appendedWinners(
+          stored,
+          LocatedReplace.locate(stored, head, 256L, allowDistributed = true, wholeKeys = true, compactCopy = copy)
+        )
+        repair match {
+          case Some((changed, updated, held)) =>
+            verifyTarget()
+            val count = changed.queryExecution.analyzed.asInstanceOf[LocalRelation].data.size
+            if (count > 0)
+              replace(
+                changed,
+                updated,
+                true,
+                false,
+                rows => {
+                  val files = LocatedReplace.commit(log, head, held, rows, 1, Some(changed))
+                  files.foreach(n => profile.appendStep("window_located_replace", s"files=$n;writers=1", 0L))
+                  files.nonEmpty
+                }
+              )
+            profile.appendStep("window_appended_winners", s"changed_keys=$count", 0L)
+            profile.appendStep(
+              "window_execution_scope",
+              s"scope=affected_partitions;changed_keys=$count;selected_rows=${updated.queryExecution.analyzed.asInstanceOf[LocalRelation].data.size}",
+              0L
+            )
+            return
+          case None => ()
+        }
       }
       val Slice(keys, scoped, writeFields, marker) =
         planner.scoped(table.schema, leadingOwner(ordinal, groupedOwner), emptyOrdinal)

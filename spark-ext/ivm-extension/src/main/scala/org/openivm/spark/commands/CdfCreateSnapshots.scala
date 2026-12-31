@@ -252,29 +252,26 @@ private[spark] object CdfCreateSnapshots {
         }
         source.name -> withUnread(raw, source)
       }.toMap
-      // A physical relation pins raw columns by name. Resolve public output names only for
-      // a public view or when schema drift needs the projection check, even on an unused input.
       val frames = sources.map { source =>
         val raw = raws(source.name)
         val schemaChanged = source.schema.fields.exists { field =>
           val matches = raw.schema.fields.filter(_.name.equalsIgnoreCase(field.name))
           matches.length != 1 || matches.head.dataType != field.dataType
         }
-        lazy val projection = resolved.get(source.name).orElse(locked.get(source.name).map(_.rows)) match {
+        val projection = resolved.get(source.name).orElse(locked.get(source.name).map(_.rows)) match {
           case Some(relation) => MvProjectionSource.projection(relation.queryExecution.analyzed)
           case None           => MvProjectionSource.projectionView(spark, source.name)
         }
         if (schemaChanged && projection.isEmpty) throw new SchemaChanged(source.name)
-        lazy val frame = MvProjectionSource.project(
+        source.name -> MvProjectionSource.project(
           raw,
           source.schema,
           names = projection.fold(PublicOutputNames.Empty)(view => PublicOutputNames.of(view.desc.properties))
         )
-        source.name -> (() => frame)
       }.toMap
       val used = scala.collection.mutable.Set.empty[String]
       def replace(original: LogicalPlan, source: Source): LogicalPlan = {
-        val replacement = frames(source.name)().queryExecution.analyzed
+        val replacement = frames(source.name).queryExecution.analyzed
         require(original.output.size == replacement.output.size, s"CREATE source '${source.name}' schema changed")
         val columns = replacement.output.zip(original.output).map { case (read, expected) =>
           require(read.dataType == expected.dataType, s"CREATE source '${source.name}' schema changed")

@@ -186,6 +186,15 @@ class WindowClusterTargetCdfSpec extends IvmParitySpecBase("window-cluster-targe
       val b                             = now.unionAll(images("delete"))
       a.exceptAll(b).count() shouldBe 0L
       b.exceptAll(a).count() shouldBe 0L
+      if (kind == "window") {
+        sql(s"INSERT INTO ${prefix}_input VALUES (1,12),(1,13),(2,19)")
+        val id =
+          sql(s"REFRESH MATERIALIZED VIEW $view EXPECT QUERY HASH '$hash' IF EXISTS").head().getAs[String]("refresh_id")
+        RefreshProfileCatalog.scanAll(spark).filter(_.refreshId == id).map(_.stepName) should contain(
+          "window_appended_winners"
+        )
+        assertMvCorrect(view, body)
+      }
     }
   }
 }
