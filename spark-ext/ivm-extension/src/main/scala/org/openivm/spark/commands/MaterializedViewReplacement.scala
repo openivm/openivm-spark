@@ -83,6 +83,8 @@ private[spark] object MaterializedViewReplacement extends Logging {
   private val ManagedBase  = "_ivm_replace_managed_base_version"
   private val ManagedToken = "_ivm_replace_managed_token"
 
+  private val ManagedCommits = "_ivm_replace_managed_commits"
+
   def prepareManaged(spark: SparkSession, before: Journal, next: MvMetadata, base: Long, token: String): MvMetadata = {
     val path = before.previous.get._1
     require(
@@ -98,12 +100,16 @@ private[spark] object MaterializedViewReplacement extends Logging {
         head.protocol == staged.protocol && head.domainMetadata == staged.domainMetadata,
       "Replacement target changed or has incompatible Delta features; existing table is unchanged"
     )
+    StreamingDependencyWitness.requireNativeGeneration(spark, path, head.metadata.id)
+    StreamingDependencyWitness.requireNativeGeneration(spark, next.location, staged.metadata.id)
+    val expected = CreateCommitReceipt.read(spark, next.location, token)
     val pending = next.copy(
       location = path,
       properties = next.properties ++ Map(
-        JournalKey   -> encode(before),
-        ManagedBase  -> base.toString,
-        ManagedToken -> token
+        JournalKey     -> encode(before),
+        ManagedBase    -> base.toString,
+        ManagedToken   -> token,
+        ManagedCommits -> expected.commits.mkString(",")
       )
     )
     MvCatalog.upsert(spark, pending)
@@ -146,8 +152,10 @@ private[spark] object MaterializedViewReplacement extends Logging {
     )
     if (head.version == base && head.metadata.id == previous) {
       val staged  = DeltaTableVersion.requireSnapshot(spark, stage)
-      val receipt = CreateCommitReceipt.read(spark, stage, token)
-      require(receipt.tableId == next && staged.metadata.id == next, "Staged managed replacement changed")
+      val commits = pending.properties(ManagedCommits).split(",").toVector
+      CreateCommitReceipt.verify(spark, stage, token, CreateCommitReceipt(next, commits))
+      require(staged.version == commits.size - 1L && staged.metadata.id == next, "Staged managed replacement changed")
+      CommandConcurrencyInjection.maybeBeforeReplacePublication()
       require(
         head.protocol == staged.protocol &&
           head.domainMetadata == staged.domainMetadata,
@@ -171,9 +179,11 @@ private[spark] object MaterializedViewReplacement extends Logging {
         installed.metadata.configuration.get(CreateCommitReceipt.TokenKey).contains(token),
       "Managed replacement target changed; not overwriting it"
     )
+    StreamingDependencyWitness.installReplacement(spark, destination, previous, stage, next)
     spark.catalog.refreshTable(sqlIdent(journal.name))
     CommandConcurrencyInjection.maybeAfterReplaceRegistration()
-    val cleared = pending.copy(properties = pending.properties -- Seq(JournalKey, ManagedBase, ManagedToken))
+    val cleared =
+      pending.copy(properties = pending.properties -- Seq(JournalKey, ManagedBase, ManagedToken, ManagedCommits))
     OpenIvmStateBarrier.withMutation(spark) {
       CdfWatermarkCatalog.removeForView(spark, metaName(pending.name))
       CreatePublicationLedger.record(spark, destination, next)

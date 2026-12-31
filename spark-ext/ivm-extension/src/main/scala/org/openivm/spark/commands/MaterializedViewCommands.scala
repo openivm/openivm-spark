@@ -6337,7 +6337,11 @@ case class CreateMaterializedViewCommand(
     // registration and the identity probe all address exactly one physical
     // Delta table. Identical to `location` whenever the MV owns its own data
     // table (`dataIdent == name`), which is every non-backing-table layout.
-    if (inPlace && (usesBackingDataTable || propagation.mode != ChangeFeedMode.Cdf))
+    if (
+      inPlace && (usesBackingDataTable || replaced.exists(
+        _.usesBackingDataTable
+      ) || propagation.mode != ChangeFeedMode.Cdf)
+    )
       MaterializedViewReplacement.reject(name, "its changed definition requires a backing view or intercepted inputs")
     val dataLocation: String =
       if (dataIdent == name) location else mvLocation(spark, replacementIdent(dataIdent))
@@ -7653,7 +7657,7 @@ case class CreateMaterializedViewCommand(
             startPreparation()
             awaitPreparation()
           }
-          CommandConcurrencyInjection.maybeBeforeReplacePublication()
+          if (!inPlace) CommandConcurrencyInjection.maybeBeforeReplacePublication()
           journal
         }
         val published = profile.timeStep("create_mv_publish_metadata", s"sources=${meta.sourceTables.size}") {

@@ -3,6 +3,7 @@ package org.openivm.spark.commands
 import java.io.File
 
 import org.openivm.spark.common.FeatureGate
+import org.openivm.spark.common.rocksdb.{OpenIvmRocksDBRegistry, OpenIvmStateSync}
 
 class ManagedRedefinitionCdfSpec extends SourceHistoryLossScenarios("managed-redefinition") {
   override protected def extraSparkConf: Map[String, String] =
@@ -28,6 +29,9 @@ class ManagedRedefinitionCdfSpec extends SourceHistoryLossScenarios("managed-red
     val version = backingVersion(view)
     create(view, "AUTO", body, orReplace = true)
     backingVersion(view) shouldBe version
+    val revised = s"SELECT id FROM $db.new_input WHERE id = 3"
+    create(view, "AUTO", revised, orReplace = true)
+    assertMvCorrect(view, revised)
   }
 
   it("keeps the name readable across a stopped replacement and recovers the statement on retry") {
@@ -55,6 +59,9 @@ class ManagedRedefinitionCdfSpec extends SourceHistoryLossScenarios("managed-red
         }
       }
       assertMvCorrect(view, if (step == "prepared") before else after)
+      OpenIvmRocksDBRegistry.closeAll()
+      OpenIvmStateSync.resetForTesting()
+      spark.conf.set(FeatureGate.StatePathKey, new File(warehouseDir, s"restart-$step").getAbsolutePath)
       replace()
       assertMvCorrect(view, after)
     }
@@ -84,6 +91,10 @@ class ManagedRedefinitionCdfSpec extends SourceHistoryLossScenarios("managed-red
           error.getMessage should include("CREATE")
           backingVersion(reader) shouldBe cut
           assertMvCorrect(reader, s"SELECT v FROM $db.input")
+          sql(s"DROP MATERIALIZED VIEW $reader")
+          val repaired = s"SELECT id FROM $parent"
+          create(reader, if (suffix == "auto") "AUTO" else "INCREMENTAL STRICT", repaired)
+          assertMvCorrect(reader, repaired)
         }
     }
   }
