@@ -58,8 +58,6 @@ object OpenIvmTelemetryContract {
     )
   ).flatten.distinct
 
-  val CreateSuccessOutcomes: Set[String] = Set("create_executed", "create_already_exists")
-
   val RefreshSuccessOutcomes: Set[String] = Set(
     "source_versions_already_applied",
     "no_pending_deltas",
@@ -70,6 +68,9 @@ object OpenIvmTelemetryContract {
     "committed_with_cleanup_warning",
     "correctness_repair_executed"
   )
+
+  val CreateSuccessOutcomes: Set[String] =
+    Set("create_executed", "create_already_exists") ++ RefreshSuccessOutcomes
 
   val ReusableSuccessOutcomes: Set[String] = CreateSuccessOutcomes ++ RefreshSuccessOutcomes
 

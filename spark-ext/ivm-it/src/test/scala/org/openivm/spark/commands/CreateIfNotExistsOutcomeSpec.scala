@@ -1,0 +1,141 @@
+package org.openivm.spark.commands
+
+import java.io.File
+
+import com.fasterxml.jackson.databind.ObjectMapper
+import org.apache.spark.sql.Row
+import org.apache.spark.sql.catalyst.TableIdentifier
+import org.apache.spark.sql.delta.DeltaLog
+import org.openivm.spark.common.{DeltaTableVersion, FeatureGate, MvCatalog, RefreshPolicy, RefreshProfileCatalog}
+import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
+
+class CreateIfNotExistsOutcomeSpec extends IvmParitySpecBase("create-if-not-exists-outcome") with CdfMode {
+  override protected def extraSparkConf: Map[String, String] = Map(
+    FeatureGate.StateSyncAsyncEnabledKey -> "false",
+    FeatureGate.ProfileRefreshKey       -> "true",
+    "spark.sql.session.timeZone"         -> "UTC"
+  )
+
+  private val hash = "0123456789abcdef0123456789abcdef"
+  private val json = new ObjectMapper()
+
+  private def meta(view: String) = MvCatalog.lookup(spark, TableIdentifier(view)).get
+
+  private def create(view: String, query: String): Row =
+    sql(
+      s"CREATE MATERIALIZED VIEW IF NOT EXISTS $view " +
+        s"TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}'='$hash') " +
+        s"REFRESH POLICY INCREMENTAL STRICT AS $query"
+    ).head()
+
+  private def expireUnreadCommit(source: String, consumed: Long): Unit = {
+    val snapshot  = DeltaTableVersion.requireSnapshot(spark, source)
+    val directory = new File(snapshot.deltaLog.logPath.toUri)
+    snapshot.version should be > (consumed + 1L)
+    directory.listFiles().exists(_.getName.startsWith(f"${snapshot.version}%020d.checkpoint")) shouldBe true
+    new File(directory, f"${consumed + 1L}%020d.json").delete() shouldBe true
+    DeltaLog.clearCache()
+    DeltaTableVersion.requireLatest(spark, source) shouldBe snapshot.version
+  }
+
+  for (shape <- Seq("log_window", "cdf_aggregate")) {
+    it(s"reports the inner rebuild of a strict $shape restatement and leaves the next restatement a no-op") {
+      val source = s"cineo_${shape}_source"
+      val view   = s"cineo_${shape}_view"
+      sql(
+        s"CREATE TABLE $source (k INT, v INT) USING DELTA TBLPROPERTIES ('delta.checkpointInterval'='1')"
+      )
+      sql(s"INSERT INTO $source VALUES (1,10), (2,20)")
+      val oracle =
+        if (shape == "log_window")
+          s"SELECT k, v, SUM(v) OVER (PARTITION BY k ORDER BY v ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS s FROM $source"
+        else s"SELECT k, SUM(v) AS s, COUNT(*) AS n FROM $source GROUP BY k"
+      val query =
+        if (shape == "log_window")
+          oracle.replace(source, s"$source WITH ('changeFeedMode'='log','skipChangeCommits'='false')")
+        else oracle
+      create(view, query).getAs[String]("outcome") shouldBe "create_executed"
+      val consumed = DeltaTableVersion.requireLatest(spark, source)
+      val before   = meta(view)
+      val version  = mvDataVersion(view)
+      sql(s"INSERT INTO $source VALUES (1,30)")
+      sql(s"INSERT INTO $source VALUES (2,40)")
+      expireUnreadCommit(source, consumed)
+      intercept[Exception](refreshMv(view))
+      meta(view).changeWatermarks shouldBe before.changeWatermarks
+      mvDataVersion(view) shouldBe version
+
+      RefreshProfileCatalog.removeAll(spark)
+      val result = create(view, query)
+      result.getAs[String]("outcome") shouldBe "full_refresh_executed"
+      val id     = result.getAs[String]("refresh_id")
+      val reason = result.getAs[String]("reason")
+      id should not be null
+      id should not include "_create_mv_"
+      reason should not be null
+      reason should not be empty
+      val evidence = json.readTree(RefreshEvidence.evidence(spark, view, id))
+      evidence.path("operation").asText() shouldBe "refresh"
+      evidence.path("refresh_id").asText() shouldBe id
+      evidence.path("outcome").asText() shouldBe result.getAs[String]("outcome")
+      evidence.path("reason").asText() shouldBe reason
+      val spans = sql("SHOW OPENIVM REFRESH PROFILE")
+        .collect()
+        .filter(row => row.getAs[String]("view_name").endsWith(view))
+      spans
+        .filter(row => row.getAs[String]("refresh_id") == id && row.getAs[String]("step_name") == "query_span")
+        .map(_.getAs[String]("detail").split(';').last)
+        .toSeq shouldBe Seq("outcome=full_refresh_executed")
+      spans
+        .filter(row =>
+          row.getAs[String]("refresh_id").contains("_create_mv_") && row.getAs[String]("step_name") == "query_span"
+        )
+        .map(_.getAs[String]("detail").split(';').last)
+        .toSeq shouldBe Seq("outcome=full_refresh_executed")
+      spans
+        .filter(_.getAs[String]("step_name") == "create_reconciled_refresh")
+        .map(_.getAs[String]("detail"))
+        .toSeq shouldBe Seq(s"refresh_id=$id;outcome=full_refresh_executed;reason=$reason")
+      mvDataVersion(view) should be > version
+      meta(view).refreshPolicy shouldBe RefreshPolicy.IncrementalStrict
+      assertMvCorrect(view, oracle)
+
+      val resumed = meta(view)
+      val rebuilt = mvDataVersion(view)
+      val noOp    = create(view, query)
+      noOp.getAs[String]("outcome") shouldBe "create_already_exists"
+      noOp.getAs[String]("refresh_id") shouldBe null
+      noOp.getAs[String]("reason") shouldBe null
+      meta(view).changeWatermarks shouldBe resumed.changeWatermarks
+      meta(view).refreshPolicy shouldBe RefreshPolicy.IncrementalStrict
+      mvDataVersion(view) shouldBe rebuilt
+      val refreshed = sql(s"REFRESH MATERIALIZED VIEW $view EXPECT QUERY HASH '$hash' IF EXISTS").head()
+      refreshed.getAs[String]("outcome") shouldBe "no_pending_deltas"
+      mvDataVersion(view) shouldBe rebuilt
+      assertMvCorrect(view, oracle)
+    }
+  }
+
+  it("keeps an ordinary restatement a no-op with pending input rows and telemetry disabled") {
+    val source = "cineo_pending_source"
+    val view   = "cineo_pending_view"
+    sql(s"CREATE TABLE $source (k INT, v INT) USING DELTA")
+    sql(s"INSERT INTO $source VALUES (1,10)")
+    val query = s"SELECT k, SUM(v) AS s, COUNT(*) AS n FROM $source GROUP BY k"
+    create(view, query)
+    val before  = meta(view)
+    val version = mvDataVersion(view)
+    sql(s"INSERT INTO $source VALUES (1,20)")
+    val result = MvCommandHelper.withSessionConf(spark, Map(FeatureGate.ProfileRefreshKey -> "false")) {
+      create(view, query)
+    }
+    result.getAs[String]("outcome") shouldBe "create_already_exists"
+    result.getAs[String]("refresh_id") shouldBe null
+    result.getAs[String]("reason") shouldBe null
+    meta(view).changeWatermarks shouldBe before.changeWatermarks
+    mvDataVersion(view) shouldBe version
+    assertMvCorrect(view, "SELECT 1 AS k, CAST(10 AS BIGINT) AS s, CAST(1 AS BIGINT) AS n")
+    refreshMv(view)
+    assertMvCorrect(view, query)
+  }
+}

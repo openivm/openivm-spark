@@ -28,7 +28,15 @@
   "x-openivm-operation-success-outcomes": {
     "create": [
       "create_executed",
-      "create_already_exists"
+      "create_already_exists",
+      "source_versions_already_applied",
+      "no_pending_deltas",
+      "noop_fast_exit",
+      "full_refresh_executed",
+      "runtime_empty_delta_skip",
+      "incremental_executed",
+      "committed_with_cleanup_warning",
+      "correctness_repair_executed"
     ],
     "refresh": [
       "source_versions_already_applied",

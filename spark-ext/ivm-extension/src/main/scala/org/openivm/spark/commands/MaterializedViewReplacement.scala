@@ -548,7 +548,8 @@ private[spark] object MaterializedViewReplacement extends Logging {
       cmd: CreateMaterializedViewCommand,
       approval: Option[String],
       observed: Option[MvMetadata],
-      beforeKeyWrite: () => Unit
+      beforeKeyWrite: () => Unit,
+      recordRefresh: MaterializedViewCommandResult => Unit = _ => ()
   ): Option[Restatement] = {
     // An older engine stored a key without checking it, so restating that key checks it too.
     def stated(meta: MvMetadata): Boolean = {
@@ -581,7 +582,7 @@ private[spark] object MaterializedViewReplacement extends Logging {
         ).getOrElse(false)
       )
         Some(Restatement(meta, consumedCut = true))
-      else if (observed.nonEmpty) declare(spark, cmd, approval, None, beforeKeyWrite)
+      else if (observed.nonEmpty) declare(spark, cmd, approval, None, beforeKeyWrite, recordRefresh)
       else {
         lazy val unchanged = cmd.refreshPolicy == meta.refreshPolicy && cmd.sourceOptions.isEmpty &&
           !meta.properties.contains(DeltaSourcePolicy.Property) &&
@@ -619,7 +620,9 @@ private[spark] object MaterializedViewReplacement extends Logging {
                     DeltaInputPlan.validate(spark, approval, DeltaInputPlan.inspect(spark, cmd))
                   DeltaInputPlan.within(DeltaInputPlan.mvKey(spark, cmd.name)) {
                     val view    = sqlIdent(cmd.name)
-                    val rebuild = found.collect { case Right(refresh) => refresh }
+                    val rebuild = found.collect {
+                      case Right(refresh) => refresh.copy(onCompleted = Some(recordRefresh))
+                    }
                     found.collect { case Left(rederived) => rederived }.foreach { rederived =>
                       val remedy = RefreshPolicyTransition.wedgedRecovery(spark, view, live) +
                         ": after the DROP, the next CREATE MATERIALIZED VIEW IF NOT EXISTS creates it with this build's " +
@@ -647,7 +650,9 @@ private[spark] object MaterializedViewReplacement extends Logging {
                             s"reason='${refresh.reconciled.getOrElse("")}' sources='${sources.mkString(",")}'"
                         )
                       // A refresh that stopped after writing leaves the view stale until a refresh recovers it (#348).
-                      case None => if (recovering) RefreshMaterializedViewCommand(cmd.name).run(spark)
+                      case None =>
+                        if (recovering)
+                          RefreshMaterializedViewCommand(cmd.name, onCompleted = Some(recordRefresh)).run(spark)
                     }
                     MvCatalog
                       .lookupForRelation(spark, cmd.name)
@@ -660,7 +665,7 @@ private[spark] object MaterializedViewReplacement extends Logging {
                 }
             }
           }
-          if (changed) declare(spark, cmd, approval, None, beforeKeyWrite) else None
+          if (changed) declare(spark, cmd, approval, None, beforeKeyWrite, recordRefresh) else None
         }
       }
     }

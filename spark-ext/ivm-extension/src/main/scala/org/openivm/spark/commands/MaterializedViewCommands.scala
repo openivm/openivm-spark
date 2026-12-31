@@ -4948,6 +4948,9 @@ case class CreateMaterializedViewCommand(
     refreshExisting: Option[Boolean] = None
 ) extends LeafRunnableCommand {
 
+  override val output: Seq[Attribute] =
+    if (ifNotExists) MaterializedViewCommandResult.output else Seq.empty
+
   override def run(spark: SparkSession): Seq[Row] =
     EvaluationClock.scoped(spark) {
       LakehouseRoots.command(spark)(StatementSnapshots.scanningLatest(LogInputs.scoped(statement(spark))))
@@ -5023,6 +5026,7 @@ case class CreateMaterializedViewCommand(
     if (orReplace) {
       requireDistinctFeedsBeforeCatalog(spark)
       MaterializedViewReplacement.run(spark, this)
+      Seq.empty[Row]
     } else
       DeltaInputPlan.withApproval(spark, statementHash, DeltaInputPlan.mvKey(spark, name)) { approval =>
         if (sourceOptions.nonEmpty) DeltaInputPlan.requireApproval(spark, approval)
@@ -5098,6 +5102,7 @@ case class CreateMaterializedViewCommand(
     var createFinalizationAttempted = false
     var createTelemetryFinished     = false
     var pendingCreateOutcome        = Option.empty[String]
+    var reconciledRefresh           = Option.empty[MaterializedViewCommandResult]
     var keyWriteAttempted           = false
     var createInsightClassification =
       Option.empty[OpenIvmMaterializedViewInsightEvents.Classification]
@@ -5303,12 +5308,22 @@ case class CreateMaterializedViewCommand(
                 publication.binding = Some(OpenIvmStateSync.publicationBinding(spark))
                 publication.metadataPublicationAttempted = true
                 keyWriteAttempted = true
-              }
+              },
+              result => reconciledRefresh = Some(result)
             )
         val unchanged =
           restated.filter(_ => publication.previousFailure.isEmpty).flatMap(restatedView(spark, profile, _))
         pendingCreateOutcome = Some(unchanged.fold(locked(publication))(alreadyExists(spark, _, profile)))
-        Seq.empty[org.apache.spark.sql.Row]
+        if (ifNotExists) {
+          val result = reconciledRefresh.getOrElse(
+            MaterializedViewCommandResult(
+              pendingCreateOutcome.filter(_ == "create_executed").map(_ => profile.refreshId),
+              pendingCreateOutcome.get,
+              None
+            )
+          )
+          Seq(result.row)
+        } else Seq.empty[org.apache.spark.sql.Row]
       } { publication =>
         try {
           pendingCreateOutcome.foreach { outcome =>
@@ -5339,7 +5354,14 @@ case class CreateMaterializedViewCommand(
                 refreshId = profile.refreshId,
                 rebuild = false
               )
-            createOutcome = outcome
+            createOutcome = reconciledRefresh.fold(outcome)(_.outcome)
+            reconciledRefresh.foreach { result =>
+              profile.appendStep(
+                "create_reconciled_refresh",
+                s"refresh_id=${result.refreshId.getOrElse("")};outcome=${result.outcome};reason=${result.reason.getOrElse("")}",
+                0L
+              )
+            }
             if (outcome == "create_executed")
               createInsightClassification.foreach { classification =>
                 OpenIvmMaterializedViewInsightEvents.createCompleted(
@@ -8354,7 +8376,8 @@ case class RefreshMaterializedViewCommand(
     resumeInputs: Boolean = false,
     // ALTER tries an ordinary refresh before its rebuild. Both attempts require retained input history.
     explicitResume: Boolean = false,
-    declaration: Option[CreateMaterializedViewCommand] = None
+    declaration: Option[CreateMaterializedViewCommand] = None,
+    onCompleted: Option[MaterializedViewCommandResult => Unit] = None
 ) extends LeafRunnableCommand {
 
   require(expectedTableId.isEmpty || expectedQueryHash.isDefined, "A table ID pin requires an expected query hash")
@@ -8790,6 +8813,11 @@ case class RefreshMaterializedViewCommand(
         )
       }
       commandCompleted = true
+      onCompleted.foreach { observe =>
+        val (refreshId, outcome, reason) =
+          completedRefresh.getOrElse(throw new IllegalStateException("Missing completed refresh proof"))
+        observe(MaterializedViewCommandResult(Some(refreshId), outcome, reason))
+      }
       expectedQueryHash match {
         case None => rows
         case Some(hash) =>
