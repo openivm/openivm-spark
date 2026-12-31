@@ -211,43 +211,34 @@ final class RefreshProfile private (
     }
   }
 
-  /** REFRESH persists its profile immediately after gathering evidence, before publishing
-    * the state. Include the evidence in that write so we open the transient store only once.
-    * CREATE publishes earlier, and a query-log-only collector never flushes profile rows.
-    */
-  private[commands] def recordEvidence(detail: String): Unit =
-    recordReceipt(
-      RefreshProfileCatalog.EvidenceStep,
-      detail,
-      bufferWithProfile = active && mode == RefreshProfile.Mode.Refresh
-    )
-
-  // A refused reset raises an exception before publication. Its acceptance token must be readable immediately.
-  private[commands] def recordNow(stepName: String, detail: String): Unit =
-    recordReceipt(stepName, detail, bufferWithProfile = false)
-
-  private def recordReceipt(stepName: String, detail: String, bufferWithProfile: Boolean): Unit =
-    if (evidence) {
-      val row = RefreshProfileRow(
-        refreshId,
-        viewName,
-        new Timestamp(System.currentTimeMillis()),
-        stepOrder.getAndIncrement(),
-        stepName,
-        0L,
-        detail
-      )
-      if (bufferWithProfile) buffer += row
-      else
-        try RefreshProfileCatalog.record(spark, Seq(row))
-        catch { case NonFatal(error) => RefreshPerfBridge.logProfileFailure(refreshId, viewName, error) }
-    }
-
   /** Append a row with an explicitly-measured duration. Use for marker-style
     * events (e.g. `total_refresh` at end of lifecycle) or where the duration
     * is computed by an outer scope (e.g. lock-acquisition time measured
     * outside the lock body).
     */
+  /** Persist one step row now, ahead of the buffered rows, so state the command publishes before
+    * its profile is flushed already contains it. Like the buffered rows, a write that fails, for
+    * example while another application writes the profile, only logs a warning.
+    */
+  private[commands] def recordNow(stepName: String, detail: String): Unit =
+    if (evidence)
+      try
+        RefreshProfileCatalog.record(
+          spark,
+          Seq(
+            RefreshProfileRow(
+              refreshId,
+              viewName,
+              new Timestamp(System.currentTimeMillis()),
+              stepOrder.getAndIncrement(),
+              stepName,
+              0L,
+              detail
+            )
+          )
+        )
+      catch { case NonFatal(error) => RefreshPerfBridge.logProfileFailure(refreshId, viewName, error) }
+
   def appendStep(stepName: String, detail: String, durationMs: Long): Unit = {
     appendStepInternal(stepName, detail, durationMs, succeeded = true)
   }
