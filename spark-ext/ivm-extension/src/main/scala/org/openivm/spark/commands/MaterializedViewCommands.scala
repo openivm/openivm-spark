@@ -5304,12 +5304,13 @@ case class CreateMaterializedViewCommand(
               throw new java.io.IOException("CREATE publication has no verified retry binding")
             })
             if (
-              retry.isDefined || keyWriteAttempted || outcome != "create_already_exists" || OpenIvmStateSync.guardedSqlEnabled(
-                spark
-              ) || properties.contains(PublishedTable.Table)
+              retry.isDefined || keyWriteAttempted || outcome != "create_already_exists" || OpenIvmStateSync
+                .guardedSqlEnabled(
+                  spark
+                ) || properties.contains(PublishedTable.Table)
             ) {
               if (retry.isDefined || keyWriteAttempted || !FeatureGate.stateSyncAsyncEnabled(spark)) {
-                val binding = OpenIvmStateSync.publicationBinding(spark)
+                val binding = publication.binding.getOrElse(OpenIvmStateSync.publicationBinding(spark))
                 if (retry.exists(_ != binding))
                   throw new java.io.IOException(
                     "CREATE publication retry binding does not match the failed publication"

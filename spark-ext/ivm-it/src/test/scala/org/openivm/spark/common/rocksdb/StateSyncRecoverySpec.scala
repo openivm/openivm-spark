@@ -507,7 +507,7 @@ class StateSyncDirectCreateSpec extends StateSyncLostCreateSpec("state-sync-dire
       sql(s"""CREATE MATERIALIZED VIEW IF NOT EXISTS $view
              |TBLPROPERTIES ('openivm.contract.uniqueKey'='$key')
              |REFRESH POLICY INCREMENTAL STRICT AS $query""".stripMargin).collect()
-    def key = MvCatalog.lookup(spark, TableIdentifier(view)).get.properties("openivm.contract.uniqueKey")
+    def key     = MvCatalog.lookup(spark, TableIdentifier(view)).get.properties("openivm.contract.uniqueKey")
     def commits = new File(remote, ".openivm-state-sync/commits").list().filter(_.endsWith(".commit")).toSet
 
     sql(s"CREATE TABLE $source (id INT, v INT) USING DELTA")

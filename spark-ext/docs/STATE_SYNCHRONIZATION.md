@@ -31,6 +31,11 @@ No synchronous request succeeds before uploads close, validation succeeds
 and the writer publishes the commit. The format does not change when a
 command waits for publication.
 
+With state sync configured, `CREATE MATERIALIZED VIEW IF NOT EXISTS` waits for
+publication if it changes the registered unique key, even in asynchronous mode.
+A fresh driver therefore restores the key the statement accepted. Restating an
+already verified key does not itself require a new publication.
+
 [Streaming table](STREAMING_TABLES.md) dependency reads restore state before
 checking for a local catalog. With `spark.openivm.stateSync.async.enabled=false`
 or guarded SQL persistence, the target and reverse edges must be published

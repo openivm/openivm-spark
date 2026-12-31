@@ -353,7 +353,10 @@ private[spark] object MaterializedViewReplacement extends Logging {
                     }
                     MvCatalog
                       .lookupForRelation(spark, cmd.name)
-                      .foreach(MvColumnContract.redeclare(spark, _, cmd.properties, restating = true, beforeWrite = beforeKeyWrite))
+                      .foreach(
+                        MvColumnContract
+                          .redeclare(spark, _, cmd.properties, restating = true, beforeWrite = beforeKeyWrite)
+                      )
                   }
                   false
                 }
