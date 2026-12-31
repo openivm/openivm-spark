@@ -169,7 +169,7 @@ private[commands] object MvDefinitionEligibility {
         )
     val listed = Incrementalization.inputs(result.analyzed) ++ refused ++ recompute ++ unscopedWindows ++
       untracedWindows ++ untracedGroups
-    val maintained = refreshPolicy == RefreshPolicy.Incremental || refreshPolicy == RefreshPolicy.IncrementalStrict
+    val maintained    = refreshPolicy == RefreshPolicy.Incremental || refreshPolicy == RefreshPolicy.IncrementalStrict
     val rejectedInput = classification.reason == MvDryCompile.NoSignedInputPlanReason
     val blockers =
       if (rejectedInput || (listed.nonEmpty && maintained && !windowed))

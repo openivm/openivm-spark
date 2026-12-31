@@ -711,7 +711,7 @@ private[spark] object MaterializedViewReplacement extends Logging {
     val props = meta.properties
     val pairReplacement =
       allowPairReplacement && props.contains(HiddenMvParent.PairKey) && !props.contains(HiddenMvTarget.OwnerKey)
-    val registered = if (meta.usesBackingDataTable) dataTableId(name) else name
+    val registered   = if (meta.usesBackingDataTable) dataTableId(name) else name
     lazy val managed = LakehouseRoots.managedTablesRoot(spark, name.database).nonEmpty
     check(!props.contains(JournalKey), "an earlier replacement has not been recovered")
       .orElse(check(!props.contains(RetirePairKey), "an earlier hidden pair is still being retired"))
