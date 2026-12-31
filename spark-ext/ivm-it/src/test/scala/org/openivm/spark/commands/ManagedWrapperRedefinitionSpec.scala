@@ -55,14 +55,11 @@ class ManagedWrapperRedefinitionSpec extends SourceHistoryLossScenarios("managed
     }
     val direct = s"$db.result_false"
     refresh(direct)
-    val version = backingVersion(direct)
-    val error = intercept[Exception](
-      create(direct, "AUTO", s"SELECT id, COUNT(*) AS n FROM $db.src GROUP BY id HAVING COUNT(*) > 1", orReplace = true)
-    )
-    error.getMessage should include("without a wrapper")
-    error.getMessage should include("DROP MATERIALIZED VIEW")
-    backingVersion(direct) shouldBe version
-    assertMvCorrect(direct, next)
+    val grouped = s"SELECT id, COUNT(*) AS n FROM $db.src GROUP BY id HAVING COUNT(*) > 1"
+    create(direct, "AUTO", grouped, orReplace = true)
+    meta(direct).usesBackingDataTable shouldBe true
+    assertMvCorrect(direct, grouped)
+
   }
 
   it("replaces the rows of a plain Delta table in one commit and resumes maintenance") {
@@ -101,31 +98,111 @@ class ManagedWrapperRedefinitionSpec extends SourceHistoryLossScenarios("managed
     }
   }
 
-  it("keeps an already planned lenient scan exact when a kind-changing replacement is refused") {
-    val db = "mwr_preplanned"
-    FabricLakehouseCatalog.schema(spark, db, Some(s"$warehouseDir/mwr_preplanned_house/Tables"))
-    val source = s"$db.src"
-    val view   = s"$db.plain"
-    sql(s"CREATE TABLE $source (id INT) USING DELTA")
-    sql(s"INSERT INTO $source VALUES (11),(11),(17)")
-    create(view, "AUTO", s"SELECT id FROM $source")
+  it("recovers a table-to-view cutover from every journaled step on a fresh state directory") {
+    val db = "mwr_kind"
+    FabricLakehouseCatalog.schema(spark, db, Some(s"$warehouseDir/mwr_kind_house/Tables"))
+    sql(s"CREATE TABLE $db.src (id INT) USING DELTA")
+    sql(s"INSERT INTO $db.src VALUES (11),(11),(17)")
+    val body = s"SELECT id, COUNT(*) AS n FROM $db.src GROUP BY id HAVING COUNT(*) > 1"
+    for (
+      (phase, index) <- Seq("prepared", "promoted", "backed", "renamed", "wrapped", "archived", "retired").zipWithIndex
+    ) {
+      val view  = s"$db.result_$phase"
+      val plain = index % 2 == 0
+      val old   = if (plain) "SELECT * FROM VALUES (1),(1) AS t(id)" else s"SELECT id FROM $db.src"
+      if (plain) {
+        sql(s"CREATE TABLE $view (id INT) USING DELTA")
+        sql(s"INSERT INTO $view VALUES (1),(1)")
+      } else create(view, "AUTO", old)
+      assertMvCorrect(view, old)
+      def replace(): Unit = create(view, "AUTO", body, orReplace = true)
+      intercept[SimulatedReplaceCrash] {
+        CommandConcurrencyInjection.withKindCutover(at => if (at == phase) throw new SimulatedReplaceCrash)(replace())
+      }
+      phase match {
+        case "renamed"                          => spark.catalog.tableExists(view) shouldBe false
+        case "wrapped" | "archived" | "retired" => assertMvCorrect(view, body)
+        case _                                  => assertMvCorrect(view, old)
+      }
+      val cut = spark.sql(s"DESCRIBE HISTORY $db.src LIMIT 1").head().getAs[Long]("version")
+      if (phase == "renamed") sql(s"INSERT INTO $db.src VALUES (99),(99)")
+      OpenIvmRocksDBRegistry.closeAll()
+      OpenIvmStateSync.resetForTesting()
+      spark.conf.set(FeatureGate.StatePathKey, new File(warehouseDir, s"restart-kind-$phase").getAbsolutePath)
+      if (phase == "renamed") {
+        val name = spark.sessionState.sqlParser.parseTableIdentifier(view)
+        MaterializedViewReplacement.recoverInterrupted(spark, name, None).isDefined shouldBe true
+        assertMvCorrect(view, body.replace(s"$db.src", s"$db.src VERSION AS OF $cut"))
+      }
+      replace()
+      assertMvCorrect(view, body)
+      sql(s"INSERT INTO $db.src VALUES (17)")
+      refresh(view)
+      assertMvCorrect(view, body)
+    }
+  }
+
+  it("retains and names a quarantine whose catalog entry changed while the driver was down") {
+    val db = "mwr_collision"
+    FabricLakehouseCatalog.schema(spark, db, Some(s"$warehouseDir/mwr_collision_house/Tables"))
+    val view = s"$db.result"
+    sql(s"CREATE TABLE $db.src (id INT) USING DELTA")
+    sql(s"INSERT INTO $db.src VALUES (7),(7)")
+    sql(s"CREATE TABLE $view (id INT) USING DELTA")
+    sql(s"INSERT INTO $view VALUES (1),(1)")
+    def replace(): Unit =
+      create(view, "AUTO", s"SELECT id, COUNT(*) AS n FROM $db.src GROUP BY id HAVING COUNT(*) > 1", orReplace = true)
+    intercept[SimulatedReplaceCrash] {
+      CommandConcurrencyInjection.withKindCutover(at => if (at == "renamed") throw new SimulatedReplaceCrash)(replace())
+    }
+    val names =
+      sql(s"SHOW TABLES IN $db").collect().map(_.getAs[String]("tableName")).filter(_.startsWith("__ivm_retired_"))
+    names.length shouldBe 1
+    val q = s"$db.${names.head}"
+    assertMvCorrect(q, "SELECT * FROM VALUES (1),(1) AS t(id)")
+    sql(s"ALTER TABLE $q RENAME TO $db.saved")
+    sql(s"CREATE TABLE $q USING DELTA AS SELECT 99 AS id")
+    intercept[Exception](replace()).getMessage should include(names.head)
+    assertMvCorrect(q, "SELECT 99 AS id")
+    spark.catalog.tableExists(view) shouldBe false
+    sql(s"ALTER TABLE $q RENAME TO $db.foreign_saved")
+    sql(s"ALTER TABLE $db.saved RENAME TO $q")
+    replace()
+    assertMvCorrect(view, s"SELECT id, COUNT(*) AS n FROM $db.src GROUP BY id")
+    assertMvCorrect(s"$db.foreign_saved", "SELECT 99 AS id")
+  }
+
+  it("never returns partial rows from a default preplanned scan during table-to-view replacement") {
+    val db = "mwr_planned"
+    FabricLakehouseCatalog.schema(spark, db, Some(s"$warehouseDir/mwr_planned_house/Tables"))
+    sql(s"CREATE TABLE $db.src (id INT) USING DELTA")
+    sql(s"INSERT INTO $db.src VALUES (11),(11),(17)")
     for (skip <- Seq(false, true)) {
+      val view = s"$db.plain_$skip"
+      create(view, "AUTO", s"SELECT id FROM $db.src")
       org.apache.spark.sql.openivm.SparkSessionAccess.withIsolatedSession(spark) { reader =>
         reader.conf.set("spark.sql.files.ignoreMissingFiles", skip)
         val scan = reader.sql(s"SELECT id FROM $view").queryExecution.executedPlan.execute()
         require(scan.getNumPartitions > 0)
-        intercept[Exception](
-          create(
-            view,
-            "AUTO",
-            s"SELECT id, COUNT(*) AS n FROM $source GROUP BY id HAVING COUNT(*) > 1",
-            orReplace = true
+        val body = s"SELECT id + 100 AS id, COUNT(*) AS n FROM $db.src GROUP BY id HAVING COUNT(*) > 1"
+        create(view, "AUTO", body, orReplace = true)
+        val result = scala.util.Try(scan.map(_.getInt(0)).collect().sorted.toList)
+        if (!skip)
+          result.fold(
+            e => {
+              val errors = Iterator.iterate[Throwable](e)(_.getCause).takeWhile(_ != null).map(_.toString).mkString(" ")
+              assert(
+                errors.contains("FILE_NOT_EXIST") || errors.contains("FileNotFoundException") || errors.contains(
+                  "FAILED_READ_FILE.FILE_NOT_EXIST"
+                ),
+                errors
+              )
+            },
+            rows => assert(Set(List(11, 11, 17), List(111))(rows))
           )
-        ).getMessage should include("without a wrapper")
-        scan.map(_.getInt(0)).collect().toList.sorted shouldBe List(11, 11, 17)
+        assertMvCorrect(view, body)
       }
     }
-    assertMvCorrect(view, s"SELECT id FROM $source")
   }
 
   it("publishes a new wrapper schema without exposing an incompatible backing generation at any recovery step") {

@@ -198,7 +198,57 @@ private[spark] object StreamingDependencyWitness extends Logging {
       if (!matches(spark, dest, digest)) writeReceipt(spark, dest, digest)
     }
 
+  private def movedDirectory(spark: SparkSession, identity: String, path: String, id: String): Path =
+    receipt(spark, "mv-replaced-children", s"$identity\n${StreamingTableMetadata.normalizePath(spark, path)}\n$id")
+
+  private def provenDirectory(spark: SparkSession, dir: Path, id: String): Boolean = {
+    val marker = new Path(dir, owner(id))
+    val fs     = marker.getFileSystem(spark.sessionState.newHadoopConf())
+    fs.exists(marker) && fs.getFileStatus(marker).isFile && fs.getFileStatus(marker).getLen == 0L
+  }
+
+  def hasMovedGeneration(spark: SparkSession, identity: String, original: String, id: String): Boolean =
+    provenDirectory(spark, movedDirectory(spark, identity, original, id), id)
+
+  /** Move the actual native owner and child markers together; no catalog row can recreate these proofs. */
+  def preserveQuarantinedChildren(
+      spark: SparkSession,
+      identity: String,
+      original: String,
+      quarantine: String,
+      id: String,
+      ancestors: Seq[String]
+  ): Unit = if (configured(spark)) {
+    val conf = spark.sessionState.newHadoopConf()
+    def move(source: Path, generation: String, required: Boolean): Unit = {
+      val dest = movedDirectory(spark, identity, original, generation)
+      val fs   = source.getFileSystem(conf)
+      if (fs.exists(source)) {
+        require(provenDirectory(spark, source, generation), s"Unverified native dependency markers at $source")
+        fs.mkdirs(dest.getParent)
+        org.apache.hadoop.fs.FileContext
+          .getFileContext(fs.getUri, conf)
+          .rename(fs.makeQualified(source), fs.makeQualified(dest), org.apache.hadoop.fs.Options.Rename.NONE)
+      }
+      if (required || fs.exists(dest))
+        require(provenDirectory(spark, dest, generation), s"Missing dependency proof at $dest")
+    }
+    ancestors.filterNot(_ == id).foreach(g => move(retiredDirectory(quarantine, g), g, required = false))
+    move(directory(quarantine), id, required = true)
+  }
+
   private def archivedEdge(spark: SparkSession, source: StreamingDependencySource, marker: String): Option[Path] = {
+    if (
+      configured(spark) && source.parentIdentity.startsWith("materialized:") && hasMovedGeneration(
+        spark,
+        source.parentIdentity,
+        source.parentPath,
+        source.parentDeltaTableId
+      )
+    )
+      return Some(
+        new Path(movedDirectory(spark, source.parentIdentity, source.parentPath, source.parentDeltaTableId), marker)
+      )
     val dir = retiredDirectory(source.parentPath, source.parentDeltaTableId)
     val fs  = dir.getFileSystem(spark.sessionState.newHadoopConf())
     Option(dir)
@@ -700,7 +750,6 @@ private[spark] object StreamingDependencyWitness extends Logging {
   ): Unit = {
     val parentIdentity = source.parentIdentity
     val path           = new Path(source.parentPath)
-    if (!path.getFileSystem(spark.sessionState.newHadoopConf()).exists(path)) return
     archivedEdge(spark, source, childMarker).foreach { ref =>
       val fs = ref.getFileSystem(spark.sessionState.newHadoopConf())
       if (fs.exists(ref)) {
@@ -709,6 +758,7 @@ private[spark] object StreamingDependencyWitness extends Logging {
       }
       return
     }
+    if (!path.getFileSystem(spark.sessionState.newHadoopConf()).exists(path)) return
     val dir         = directory(source.parentPath)
     val fs          = dir.getFileSystem(spark.sessionState.newHadoopConf())
     val ownerMarker = new Path(dir, owner(source.parentDeltaTableId))

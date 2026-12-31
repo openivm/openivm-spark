@@ -11,10 +11,12 @@ import scala.util.Try
 private[commands] object ReaderReplacement {
   import MvCommandHelper._
 
-  val Ancestors = "_ivm_replaced_delta_generations"
-  val OldEdges  = "_ivm_reader_replace_old_edges"
-  val OldOwner  = "_ivm_reader_replace_old_owner"
-  val reserved  = Set(Ancestors, OldEdges, OldOwner)
+  val Ancestors  = "_ivm_replaced_delta_generations"
+  val OldEdges   = "_ivm_reader_replace_old_edges"
+  val OldOwner   = "_ivm_reader_replace_old_owner"
+  val FormerPath = "_ivm_replaced_former_path"
+  val FormerIds  = "_ivm_replaced_former_ids"
+  val reserved   = Set(Ancestors, OldEdges, OldOwner, FormerPath, FormerIds)
 
   def journal(spark: SparkSession, old: MvMetadata, previous: String): Map[String, String] = {
     val ancestors = old.properties.get(Ancestors).toSeq.flatMap(_.split(",")) :+ previous
@@ -24,7 +26,8 @@ private[commands] object ReaderReplacement {
       )
         Map(OldEdges -> old.properties(StreamingDependencyWitness.SourcesKey), OldOwner -> MvCatalog.mvIdentity(old))
       else Map.empty[String, String]
-    edges + (Ancestors -> ancestors.distinct.mkString(","))
+    old.properties.filter { case (k, _) => Set(FormerPath, FormerIds)(k) } ++ edges + (Ancestors -> ancestors.distinct
+      .mkString(","))
   }
 
   def moveEdges(spark: SparkSession, pending: MvMetadata, previous: String): Unit =
@@ -42,10 +45,14 @@ private[commands] object ReaderReplacement {
       StreamingDependencyWitness.retireMaterializedEdges(spark, before)
     }
 
-  def succeeded(parent: MvMetadata, dep: DirectMvDependency, path: String, id: String): Boolean =
-    path == dep.deltaLogDataPath && parent.properties.get(MvMetadata.TargetDeltaTableIdKey).contains(id) &&
-      parent.properties.get(Ancestors).exists(_.split(",").contains(dep.deltaTableMetadataId)) &&
-      !parent.properties.contains(MaterializedViewReplacement.JournalKey)
+  def succeeded(parent: MvMetadata, dep: DirectMvDependency, path: String, id: String): Boolean = {
+    val former       = parent.properties.get(FormerIds).exists(_.split(",").contains(dep.deltaTableMetadataId))
+    val expectedPath = if (former) parent.properties.get(FormerPath) else Some(path)
+    expectedPath
+      .contains(dep.deltaLogDataPath) && parent.properties.get(MvMetadata.TargetDeltaTableIdKey).contains(id) &&
+    parent.properties.get(Ancestors).exists(_.split(",").contains(dep.deltaTableMetadataId)) &&
+    !parent.properties.contains(MaterializedViewReplacement.JournalKey)
+  }
 
   private def inputs(spark: SparkSession, reader: MvMetadata, plan: LogicalPlan): Boolean = {
     val deps = upstreamMvDependencyLockKeys(spark, reader.name, Some(reader))._2
@@ -60,11 +67,11 @@ private[commands] object ReaderReplacement {
       val key        = spark.sessionState.sqlParser.parseTableIdentifier(dep.key)
       val parent     = MvCatalog.lookup(spark, key).get
       val (path, id) = mvBackingIdentity(spark, parent).get
-      require(path == dep.deltaLogDataPath && MaterializedViewLifecycle.liveOwnership(spark, key, parent).owned)
-      if (id == dep.deltaTableMetadataId) None
+      require(MaterializedViewLifecycle.liveOwnership(spark, key, parent).owned)
+      if (id == dep.deltaTableMetadataId && path == dep.deltaLogDataPath) None
       else {
         require(succeeded(parent, dep, path, id))
-        Some((path, dep.deltaTableMetadataId) -> id)
+        Some((dep.deltaLogDataPath, dep.deltaTableMetadataId) -> (path, id))
       }
     }.toMap
     if (changed.isEmpty) return false
@@ -76,8 +83,14 @@ private[commands] object ReaderReplacement {
         before.isEmpty || before.size != after.size || !before.forall { old =>
           val path = deltaDataPath(spark.sessionState.newHadoopConf(), old.parentPath)
           live.get(old.parentIdentity).exists { now =>
-            now == old || (changed.get(path -> old.parentDeltaTableId).contains(now.parentDeltaTableId) &&
-              old.copy(parentDeltaTableId = now.parentDeltaTableId, parentTableId = now.parentTableId) == now)
+            now == old || (changed
+              .get(path -> old.parentDeltaTableId)
+              .contains(deltaDataPath(spark.sessionState.newHadoopConf(), now.parentPath) -> now.parentDeltaTableId) &&
+              old.copy(
+                parentPath = now.parentPath,
+                parentDeltaTableId = now.parentDeltaTableId,
+                parentTableId = now.parentTableId
+              ) == now)
           }
         }
       ) return false
@@ -90,7 +103,7 @@ private[commands] object ReaderReplacement {
     CdfCreateSnapshots.recorded(
       spark,
       saved.zip(keys).map { case (s, key) =>
-        s.copy(tableId = changed.getOrElse(key, s.tableId))
+        changed.get(key).fold(s) { case (dest, id) => s.copy(dataPath = dest, tableId = id) }
       },
       names,
       schemas,
