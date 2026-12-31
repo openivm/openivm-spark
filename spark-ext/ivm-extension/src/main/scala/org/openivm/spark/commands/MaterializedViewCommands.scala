@@ -12162,7 +12162,29 @@ case class RefreshMaterializedViewCommand(
               else
                 try
                   profile.timeObservedStep("cdf_commit_classify", s"source=$source") {
-                    classifyCommits(source, startVersion)
+                    val raw = classifyCommits(source, startVersion)
+                    if (
+                      raw == BatchVerdict.Replace && meta.refreshPolicy == RefreshPolicy.IncrementalStrict &&
+                      readsCdf && stateLag.isEmpty && !upstreamBySource.contains(source) &&
+                      !connectedReplacements
+                        .contains(source) && !DeltaInputs.recordedPolicies(meta).get(source).exists(_.skip) &&
+                      acknowledgedCursors.get(source).contains(startVersion) && batches.size == 1 &&
+                      cdfNeedsAvailability.contains(batches.head)
+                    ) {
+                      feedEnds
+                        .get(source)
+                        .filter { end =>
+                          end.version == batches.head.endVersionInclusive &&
+                          CdfCreateSnapshots.trackedAtCreate(
+                            meta.properties,
+                            source,
+                            end.deltaLog.dataPath.toString,
+                            end.metadata.id,
+                            startVersion
+                          )
+                        }
+                        .fold(raw)(DeltaCommitClassifier.checkedOverwrite(_, startVersion))
+                    } else raw
                   }
                 catch {
                   case _: Throwable =>

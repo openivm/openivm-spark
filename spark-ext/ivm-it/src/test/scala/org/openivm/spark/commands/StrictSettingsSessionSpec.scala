@@ -38,14 +38,16 @@ class StrictSettingsSessionSpec extends IvmParitySpecBase("strict-settings-sessi
       message should not include "baseline matches with"
     }
     val ansi = spark.conf.get("spark.sql.ansi.enabled").toBoolean
-    MvCommandHelper.withSessionConf(spark, Map("spark.sql.ansi.enabled" -> (!ansi).toString)) {
-      intercept[WindowPartitionKeys.Unproven](refresh("sss_dim")).getMessage should
-        include("the baseline matches with a different spark.sql.ansi.enabled")
+    MvCommandHelper.withSessionConf(spark, Map(FeatureGate.ProjectionCandidateLimitSparkKey -> "7")) {
+      MvCommandHelper.withSessionConf(spark, Map("spark.sql.ansi.enabled" -> (!ansi).toString)) {
+        intercept[WindowPartitionKeys.Unproven](refresh("sss_dim")).getMessage should
+          include("the baseline matches with a different spark.sql.ansi.enabled")
+      }
+      mvDataVersion("sss_dim") shouldBe start
+      val row = refresh("sss_dim")
+      row.getAs[String]("outcome") shouldBe "incremental_executed"
+      row.getAs[String]("reason") shouldBe "window_partition_keys"
     }
-    mvDataVersion("sss_dim") shouldBe start
-    val row = refresh("sss_dim")
-    row.getAs[String]("outcome") shouldBe "incremental_executed"
-    row.getAs[String]("reason") shouldBe "window_partition_keys"
   }
 
   private val style = "spark.sql.binaryOutputStyle"
@@ -126,6 +128,18 @@ class StrictSettingsSessionSpec extends IvmParitySpecBase("strict-settings-sessi
       )
       .get
       ._2
+
+  it("requires the original values when a new upstream filter invalidates a setting exclusion") {
+    val columns = "SELECT k, v FROM sss_raw"
+    val wrapped = "SELECT k, v FROM sss_raw WHERE size(split(v, ',')) > 0"
+    val stored  = baseline(columns, columns)
+    val size    = "spark.sql.legacy.sizeOfNull"
+    WindowPartitionKeys.matchesSettings(spark, stored, plan(wrapped)) shouldBe true
+    MvCommandHelper.withSessionConf(spark, Map(size -> (!spark.conf.get(size).toBoolean).toString)) {
+      WindowPartitionKeys.matchesSettings(spark, stored, plan(columns)) shouldBe true
+      WindowPartitionKeys.matchesSettings(spark, stored, plan(wrapped)) shouldBe false
+    }
+  }
 
   it("accepts a fetched binary style when no plan renders bytes as text") {
     // A Thrift fetch can set the style. Hashes, hex and stored bytes never format them.

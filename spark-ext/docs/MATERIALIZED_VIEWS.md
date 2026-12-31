@@ -125,6 +125,14 @@ snapshots. Use `REFRESH MATERIALIZED VIEW dbo.sales_mv_v1 FULL` for an explicit
 rebuild when change history has expired. If the identity, schema or external
 write guard fails, stop and reconcile; never advance the guard blindly.
 
+A downstream `INCREMENTAL STRICT` view can consume a public table's ordinary
+overwrite-mode writes (including `INSERT OVERWRITE`) from a verified Delta
+change feed. A receipt-only publication has no row changes. The public table
+must keep its registered identity and compatible metadata, and its complete
+feed must be readable from the consumer's acknowledged version. This does
+not change `skipChangeCommits` or treat a dropped and recreated table as the
+original source.
+
 **Changed SQL.** For replaceable external MVs, keep the same properties on
 `CREATE OR REPLACE MATERIALIZED VIEW`. Retry that same command if interrupted
 between generation replacement and its publication. For a managed lakehouse, stop the old
@@ -761,8 +769,10 @@ The check is conservative. Apart from placement and catalog options below,
 the incremental digest excludes execution tuning (`spark.sql.adaptive.*`,
 `spark.sql.autoBroadcastJoinThreshold`, `spark.sql.optimizer.runtime*`),
 `spark.sql.shuffle.partitions` and `spark.sql.files.{openCostInBytes,
-maxPartitionBytes,minPartitionNum,maxPartitionNum}`. A refresh-only projection
-limit uses the inherited value. The initial load and repair plans must both
+maxPartitionBytes,minPartitionNum,maxPartitionNum}`. It also omits
+`spark.sql.optimizer.expressionProjectionCandidateLimit`: Spark uses it to
+bound alias candidates for output ordering and partitioning, not to compute
+row values. For query-specific exclusions, the initial load and repair plans must both
 prove a setting irrelevant to omit it. Byte operations that never format
 binary data can ignore `spark.sql.binaryOutputStyle`. Simple columns, literals
 other than timestamps, zone-independent casts and basic aggregates can ignore
@@ -770,6 +780,10 @@ other than timestamps, zone-independent casts and basic aggregates can ignore
 `spark.sql.parser.escapedStringLiterals`, `spark.sql.datetime.java8API.enabled`
 and `spark.sql.legacy.sizeOfNull`: it parses no string value, converts no
 external date and evaluates no size expression.
+
+A refresh rechecks those exclusions against the current plan. If an upstream
+policy switch adds a filter, for example, the old proof may no longer apply.
+In that case a second digest must match even the previously excluded values.
 
 The shared settings input also leaves out
 `spark.sql.warehouse.dir`, which only places tables a statement creates, and
@@ -2290,8 +2304,10 @@ columns the view does not read, and an identical reload reports
 `noop_fast_exit` (#477, #478). The difference needs the rows the view last read:
 when VACUUM or log cleanup removed them, a column the view reads changed its
 type, the view reads a map or a variant, or the source is another materialized
-view, the replacement takes the paths below, as do `INSERT OVERWRITE` and
-`TRUNCATE`. `spark.openivm.deltaInputs.replacementDiff.enabled=false` turns it
+view, the replacement takes the paths below, as does `TRUNCATE`. For `INSERT OVERWRITE`, a
+STRICT reader uses the change feed instead when its acknowledged source ID,
+path, watermark, metadata and complete file range are verified (see
+[Publishing to a plain Delta table](#publishing-to-a-plain-delta-table-and-taking-over-production-data)). `spark.openivm.deltaInputs.replacementDiff.enabled=false` turns it
 off.
 `INCREMENTAL STRICT` normally rejects that recomputation without writing.
 `REFRESH MATERIALIZED VIEW <name> FULL` recomputes it in place and keeps its
