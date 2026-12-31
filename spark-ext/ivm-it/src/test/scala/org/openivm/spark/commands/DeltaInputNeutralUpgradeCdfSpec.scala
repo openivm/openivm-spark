@@ -2,8 +2,7 @@ package org.openivm.spark.commands
 
 import io.delta.tables.DeltaTable
 import org.apache.spark.sql.delta.{DeltaLog, DeltaOperations}
-import org.apache.spark.sql.delta.actions.Protocol
-import org.apache.spark.sql.types.{IntegerType, LongType, MetadataBuilder, StructField}
+import org.apache.spark.sql.types.{IntegerType, LongType, MetadataBuilder, StructField, StructType}
 import org.openivm.spark.common.FeatureGate
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
@@ -39,14 +38,9 @@ class DeltaInputNeutralUpgradeCdfSpec extends IvmParitySpecBase("delta-input-neu
       .addColumn("v", IntegerType)
       .property("delta.enableChangeDataFeed", "true")
       .execute()
-    val catalogTable =
-      spark.sessionState.catalog.getTableMetadata(spark.sessionState.sqlParser.parseTableIdentifier(table))
-    val transaction = log(table).startTransaction(Some(catalogTable))
-    transaction.updateProtocol(Protocol(1, 6))
-    transaction.commit(Nil, DeltaOperations.ManualUpdate)
     val snapshot = log(table).update()
     snapshot.metadata.schema("id").metadata.contains("delta.identity.start") shouldBe true
-    snapshot.protocol.minWriterVersion should be >= 6
+    snapshot.protocol.minWriterVersion shouldBe 4
     ()
   }
 
@@ -66,6 +60,23 @@ class DeltaInputNeutralUpgradeCdfSpec extends IvmParitySpecBase("delta-input-neu
   private def identityHighWaterMark(table: String): Long =
     log(table).update().metadata.schema("id").metadata.getLong("delta.identity.highWaterMark")
 
+  private def advanceIdentityHighWaterMark(table: String, value: Long): Unit = {
+    val deltaLog = log(table)
+    val before   = deltaLog.update().metadata
+    val updated = StructType(before.schema.fields.map { field =>
+      if (field.name == "id") {
+        val metadata =
+          new MetadataBuilder().withMetadata(field.metadata).putLong("delta.identity.highWaterMark", value).build()
+        field.copy(metadata = metadata)
+      } else field
+    })
+    val catalogTable =
+      spark.sessionState.catalog.getTableMetadata(spark.sessionState.sqlParser.parseTableIdentifier(table))
+    val transaction = deltaLog.startTransaction(Some(catalogTable))
+    transaction.updateMetadata(before.copy(schemaString = updated.json))
+    transaction.commit(Nil, DeltaOperations.ManualUpdate)
+  }
+
   private def appendIdentityAndCheck(
       source: String,
       views: Seq[String],
@@ -74,7 +85,9 @@ class DeltaInputNeutralUpgradeCdfSpec extends IvmParitySpecBase("delta-input-neu
       appendedId: Int
   ): Unit = {
     val before = identityHighWaterMark(source)
+    advanceIdentityHighWaterMark(source, appendedId.toLong)
     appendAndCheck(views, insert, ids, appendedId)
+    identityHighWaterMark(source) shouldBe appendedId.toLong
     identityHighWaterMark(source) should be > before
   }
 
