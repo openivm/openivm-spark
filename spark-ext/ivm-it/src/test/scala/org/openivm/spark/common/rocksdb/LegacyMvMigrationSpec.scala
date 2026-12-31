@@ -115,11 +115,11 @@ class LegacyMvMigrationSpec extends IvmParitySpecBase("legacy-mv-migration") wit
     val query = spark.streams.get(id)
     try query.processAllAvailable()
     finally query.stop()
-    sql("DROP MATERIALIZED VIEW lum_q")
+    sql("DROP MATERIALIZED VIEW lum_q CASCADE")
     spark.catalog.tableExists("lum_c") shouldBe false
     assertMvCorrect("lum_e", "SELECT id FROM lum_src")
     assertMvCorrect("lum_stream", "SELECT id FROM lum_src")
-    sql("DROP MATERIALIZED VIEW lum_p")
+    sql("DROP MATERIALIZED VIEW lum_p CASCADE")
     MvCatalog.list(spark) shouldBe empty
     spark.catalog.tableExists("lum_e") shouldBe false
     spark.catalog.tableExists("lum_stream") shouldBe false

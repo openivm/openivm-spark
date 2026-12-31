@@ -263,7 +263,7 @@ class ReplacedGenerationRetireSpec extends AnyFunSpec with Matchers with BeforeA
       freshDriver()
       var dropped = Seq.empty[String]
       val warnings = replacementWarnings {
-        dropped = sql(s"DROP MATERIALIZED VIEW $view").collect().toSeq.map(_.getAs[String]("dropped_dependent"))
+        dropped = sql(s"DROP MATERIALIZED VIEW $view CASCADE").collect().toSeq.map(_.getAs[String]("dropped_dependent"))
       }
       dropped shouldBe Seq("spark_catalog.rgr7.rgr_dep")
       Seq("rgr_view", "rgr_dep").foreach { table =>

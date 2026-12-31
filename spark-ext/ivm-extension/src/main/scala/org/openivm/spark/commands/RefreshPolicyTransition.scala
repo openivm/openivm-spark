@@ -346,19 +346,19 @@ private[commands] object RefreshPolicyTransition {
     * (#379): DROP, which also drops the views and streaming tables that read it, and CREATE.
     */
   def wedgedRecovery(spark: SparkSession, view: String, meta: MvMetadata): String =
-    dropAndCreate(view, readers(spark, meta))
+    dropAndCreate(view, readers(spark, meta)) + ". " + MaterializedDropPolicy.warning(spark, meta)
 
   /** What rebuilds a view that no refresh can rebuild in place: CREATE OR REPLACE, where a replacement accepts the
     * view, otherwise DROP, which also drops the views and streaming tables that read it, and CREATE, naming why the
     * replacement refuses it (#451).
     */
   def redefinitionRecovery(spark: SparkSession, view: String, meta: MvMetadata): String = {
-    val read = readers(spark, meta)
+    val remedy = wedgedRecovery(spark, view, meta)
     scala.util.Try(MaterializedViewReplacement.refusal(spark, meta.name, meta)) match {
       case scala.util.Success(None) =>
-        s"Restate it with CREATE OR REPLACE MATERIALIZED VIEW, or ${dropAndCreate(view, read)}"
-      case scala.util.Success(Some(reason)) => s"CREATE OR REPLACE refuses it, as $reason: ${dropAndCreate(view, read)}"
-      case _                                => dropAndCreate(view, read)
+        s"Restate it with CREATE OR REPLACE MATERIALIZED VIEW, or $remedy"
+      case scala.util.Success(Some(reason)) => s"CREATE OR REPLACE refuses it, as $reason: $remedy"
+      case _                                => remedy
     }
   }
 
@@ -367,7 +367,7 @@ private[commands] object RefreshPolicyTransition {
 
   private[commands] def dropAndCreate(view: String, read: Boolean): String =
     if (read)
-      s"DROP MATERIALIZED VIEW $view, which also drops the views and streaming tables that read it, and CREATE " +
+      s"DROP MATERIALIZED VIEW $view CASCADE, which also drops the views and streaming tables that read it, and CREATE " +
         "them again"
     else s"DROP MATERIALIZED VIEW $view and CREATE it again"
 
@@ -567,7 +567,7 @@ private[commands] object RefreshPolicyTransition {
         "unpublished_refresh",
         s"$view reads relation-local Delta inputs, and its recorded state differs from the witness of its last " +
           "completed refresh, as an interrupted refresh leaves them. Such a view isn't repaired from that witness. " +
-          s"DROP MATERIALIZED VIEW $view and CREATE it again."
+          s"${wedgedRecovery(spark, view, meta)}."
       )
     else if (advance)
       refusal(
@@ -588,7 +588,8 @@ private[commands] object RefreshPolicyTransition {
             "policy_full",
             s"Cannot set REFRESH POLICY FULL on $view: it reads relation-local Delta inputs, and FULL recomputes a view " +
               s"from its inputs' snapshots without reading their changes. Keep its policy; $rebuild. Or DROP " +
-              s"MATERIALIZED VIEW $view and CREATE it again with REFRESH POLICY FULL and no WITH options."
+              s"MATERIALIZED VIEW $view and CREATE it again with REFRESH POLICY FULL and no WITH options. ${MaterializedDropPolicy
+                  .warning(spark, meta)}"
           )
         case RefreshPolicy.Auto => None
         case maintained =>
@@ -603,7 +604,7 @@ private[commands] object RefreshPolicyTransition {
                 s"${lag.liveVersion}, whose rows aren't proven to be those of version ${meta.lastVersion}, which its " +
                 s"last refresh recorded (${lag.reason}), and ${maintained.sql} never rebuilds a view that reads " +
                 s"relation-local Delta inputs. Run ${auto}REFRESH MATERIALIZED VIEW $view, which rebuilds it under " +
-                s"AUTO, and set ${maintained.sql} again. Or DROP MATERIALIZED VIEW $view and CREATE it again."
+                s"AUTO, and set ${maintained.sql} again. Or ${wedgedRecovery(spark, view, meta)}."
             )
           }
       }

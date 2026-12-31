@@ -152,7 +152,10 @@ private[spark] object MaterializedViewReplacement extends Logging {
               Some(cmd.copy(orReplace = false, ifNotExists = true))
             case Some(live) if cmd.sourceOptions.nonEmpty || live.properties.contains(DeltaSourcePolicy.Property) =>
               if (cmd.refreshPolicy != live.refreshPolicy || !sameDefinition(spark, cmd, live))
-                reject(cmd.name, "a Delta subscription requires an explicit lifecycle change")
+                reject(
+                  cmd.name,
+                  s"a Delta subscription requires an explicit lifecycle change. ${MaterializedDropPolicy.warning(spark, live)}"
+                )
               Some(cmd.copy(orReplace = false, ifNotExists = true))
             case Some(live)
                 if sameDefinition(spark, cmd, live, declaring = true, recomputable = true) &&
@@ -250,7 +253,8 @@ private[spark] object MaterializedViewReplacement extends Logging {
       spark: SparkSession,
       cmd: CreateMaterializedViewCommand,
       approval: Option[String],
-      observed: Option[MvMetadata] = None
+      observed: Option[MvMetadata],
+      beforeKeyWrite: () => Unit
   ): Option[Restatement] = {
     // An older engine stored a key without checking it, so restating that key checks it too.
     def stated(meta: MvMetadata): Boolean = {
@@ -266,19 +270,24 @@ private[spark] object MaterializedViewReplacement extends Logging {
         FullSourceSnapshot.restatementSettingsMatch(spark, recorded, plans = recordedQuery.toSeq)
       }
       val guarded = cmd.properties.get(MaterializedViewLifecycle.QueryHashKey).exists(_.nonEmpty) &&
-        !FeatureGate.stateSyncAsyncEnabled(spark) && ChangeFeedMode.fromSession(spark) == ChangeFeedMode.Cdf &&
+        ChangeFeedMode.fromSession(spark) == ChangeFeedMode.Cdf &&
         approval.isEmpty && !DeltaInputPlan.required(spark)
       if (
         guarded && !stated(meta) && cmd.sourceOptions.isEmpty && cmd.refreshPolicy == meta.refreshPolicy &&
         !meta.properties.contains(JournalKey) && !meta.properties.contains(DeltaSourcePolicy.Property) &&
         meta.timeTravelPins.isEmpty && Try(
-          sameStatement(spark, cmd, meta, declaring = true) && settingsMatch &&
-            recordedQuery.exists(plan => atConsumedCut(spark, cmd, meta, plan)) &&
-            RecordedProjection.rederived(spark, cmd.name, meta, RecordedProjection.journaled(spark, meta)).isEmpty
+          sameStatement(spark, cmd, meta, declaring = true) &&
+            ((readMvDependencyMap(meta.properties).exists(_.isEmpty) &&
+              !StreamingDependencyWitness.storedSources(meta).exists(_.nonEmpty) &&
+              !meta.properties.contains(MvMetadata.SourceVersionAdvancePreMvVersionKey) &&
+              BoundRestatement.matches(spark, cmd, meta)) ||
+              (!FeatureGate.stateSyncAsyncEnabled(spark) && settingsMatch && recordedQuery
+                .exists(plan => atConsumedCut(spark, cmd, meta, plan)) &&
+                RecordedProjection.rederived(spark, cmd.name, meta, RecordedProjection.journaled(spark, meta)).isEmpty))
         ).getOrElse(false)
       )
         Some(Restatement(meta, consumedCut = true))
-      else if (observed.nonEmpty) declare(spark, cmd, approval)
+      else if (observed.nonEmpty) declare(spark, cmd, approval, None, beforeKeyWrite)
       else {
         lazy val unchanged = cmd.refreshPolicy == meta.refreshPolicy && cmd.sourceOptions.isEmpty &&
           !meta.properties.contains(DeltaSourcePolicy.Property) &&
@@ -348,13 +357,16 @@ private[spark] object MaterializedViewReplacement extends Logging {
                     }
                     MvCatalog
                       .lookupForRelation(spark, cmd.name)
-                      .foreach(MvColumnContract.redeclare(spark, _, cmd.properties, restating = true))
+                      .foreach(
+                        MvColumnContract
+                          .redeclare(spark, _, cmd.properties, restating = true, beforeWrite = beforeKeyWrite)
+                      )
                   }
                   false
                 }
             }
           }
-          if (changed) declare(spark, cmd, approval) else None
+          if (changed) declare(spark, cmd, approval, None, beforeKeyWrite) else None
         }
       }
     }

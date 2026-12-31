@@ -117,7 +117,7 @@ abstract class DropDependentScanScenarios extends IvmParitySpecBase("drop-depend
     DropScanLogStore.reset()
     DropScanLogStore.guard = guarded("dds_reader")
     try {
-      sql("DROP MATERIALIZED VIEW dds_parent").collect().map(_.getString(0)).toSeq shouldBe
+      sql("DROP MATERIALIZED VIEW dds_parent CASCADE").collect().map(_.getString(0)).toSeq shouldBe
         Seq("spark_catalog.default.dds_reader")
       val listings = DropScanLogStore.all
       val foreign  = listings.filter(_.table.contains(unrelated))
@@ -142,7 +142,7 @@ abstract class DropDependentScanScenarios extends IvmParitySpecBase("drop-depend
     DropScanLogStore.slow = _ == slow
     DropScanLogStore.delayMillis = 1500L
     try
-      sql("DROP MATERIALIZED VIEW dds_slow").collect().map(_.getString(0)).toSeq shouldBe Seq(
+      sql("DROP MATERIALIZED VIEW dds_slow CASCADE").collect().map(_.getString(0)).toSeq shouldBe Seq(
         "spark_catalog.default.dds_slow_reader"
       )
     finally {
@@ -173,7 +173,7 @@ abstract class DropDependentScanScenarios extends IvmParitySpecBase("drop-depend
           result.set(
             try {
               start.await()
-              Right(session.sql(s"DROP MATERIALIZED VIEW $view").collect().map(_.getString(0)).toSeq)
+              Right(session.sql(s"DROP MATERIALIZED VIEW $view CASCADE").collect().map(_.getString(0)).toSeq)
             } catch { case error: Throwable => Left(error) }
           ),
         s"dds-drop-$view"

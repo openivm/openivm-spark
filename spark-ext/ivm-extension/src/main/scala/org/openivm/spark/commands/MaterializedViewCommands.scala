@@ -2870,7 +2870,7 @@ private[commands] object MvCommandHelper {
             s"Materialized view '$viewMeta' cannot read upstream materialized view '${metaName(upstream.name)}': " +
               s"log cleanup or VACUUM removed version $version of its Delta table, which its interrupted refresh " +
               s"policy change journaled, so that change cannot finish. DROP MATERIALIZED VIEW " +
-              s"${sqlIdent(upstream.name)}, which also drops '$viewMeta', and CREATE both again"
+              s"${sqlIdent(upstream.name)} CASCADE, which also drops '$viewMeta', and CREATE both again"
           )
         }
         MvColumnContract.refusedUpstream(spark, s"'$viewMeta'", upstream).foreach(throw _)
@@ -4990,7 +4990,7 @@ case class CreateMaterializedViewCommand(
         val normalized = key.toLowerCase(java.util.Locale.ROOT)
         normalized.startsWith(MvMetadata.WatermarkKeyPrefix) ||
         normalized == MvCommandHelper.CreateRecoveryWatermarksMarker ||
-        normalized == MaterializedViewReplacement.InputBindings || normalized == MvCommandHelper.InterceptLoadKey
+        normalized == BoundRestatement.Property || normalized == MaterializedViewReplacement.InputBindings || normalized == MvCommandHelper.InterceptLoadKey
       },
       "Reserved CREATE watermark property"
     )
@@ -5012,11 +5012,13 @@ case class CreateMaterializedViewCommand(
         if (sourceOptions.nonEmpty) DeltaInputPlan.requireApproval(spark, approval)
         // IF NOT EXISTS that restates an existing view declares the unique key it states on the view as it is, or
         // removes the view's key when it states none, as a run that stops declaring the key restates it (#449).
-        val restated =
-          if (ifNotExists)
-            MaterializedViewReplacement.declare(spark, this, approval, if (warmCandidate) observed else None)
-          else None
-        runStatement(spark, approval, restated)
+        // A concurrent first CREATE is not a warm restatement. Its waiter must take the normal
+        // CREATE data locks even if the other writer publishes while it waits for admission.
+        val existing =
+          if (!ifNotExists) None
+          else
+            (if (warmCandidate) observed else None).orElse(Try(MvCatalog.lookupReadOnly(spark, name)).toOption.flatten)
+        runStatement(spark, approval, existing)
       }
   }
 
@@ -5059,13 +5061,10 @@ case class CreateMaterializedViewCommand(
     else paths
   }
 
-  /** @param restated the registration [[MaterializedViewReplacement.declare]] found this IF NOT EXISTS restating
-    *                 exactly and left as it was
-    */
   private def runStatement(
       spark: SparkSession,
       approval: Option[String],
-      restated: Option[MaterializedViewReplacement.Restatement],
+      observed: Option[MvMetadata],
       discoveryError: Option[AnalysisException] = None
   ): Seq[Row] = {
     import MvCommandHelper._
@@ -5083,6 +5082,7 @@ case class CreateMaterializedViewCommand(
     var createFinalizationAttempted = false
     var createTelemetryFinished     = false
     var pendingCreateOutcome        = Option.empty[String]
+    var keyWriteAttempted           = false
     var createInsightClassification =
       Option.empty[OpenIvmMaterializedViewInsightEvents.Classification]
 
@@ -5248,7 +5248,7 @@ case class CreateMaterializedViewCommand(
                             publication.binding = Some(
                               publication.previousFailure.flatten.getOrElse(OpenIvmStateSync.publicationBinding(spark))
                             )
-                          publication.metadataPublicationAttempted = attempted
+                          publication.metadataPublicationAttempted = attempted || keyWriteAttempted
                         }
                       )
                     )
@@ -5275,6 +5275,20 @@ case class CreateMaterializedViewCommand(
         }
         // A restatement of the view exactly as it is registered, which IF NOT EXISTS leaves as it is, needs none of the
         // discovery, locks and analyses a CREATE that writes takes (#545).
+        val restated =
+          if (observed.isEmpty) None
+          else
+            MaterializedViewReplacement.declare(
+              spark,
+              this,
+              approval,
+              observed,
+              () => {
+                publication.binding = Some(OpenIvmStateSync.publicationBinding(spark))
+                publication.metadataPublicationAttempted = true
+                keyWriteAttempted = true
+              }
+            )
         val unchanged =
           restated.filter(_ => publication.previousFailure.isEmpty).flatMap(restatedView(spark, profile, _))
         pendingCreateOutcome = Some(unchanged.fold(locked(publication))(alreadyExists(spark, _, profile)))
@@ -5286,12 +5300,13 @@ case class CreateMaterializedViewCommand(
               throw new java.io.IOException("CREATE publication has no verified retry binding")
             })
             if (
-              retry.isDefined || outcome != "create_already_exists" || OpenIvmStateSync.guardedSqlEnabled(
-                spark
-              ) || properties.contains(PublishedTable.Table)
+              retry.isDefined || keyWriteAttempted || outcome != "create_already_exists" || OpenIvmStateSync
+                .guardedSqlEnabled(
+                  spark
+                ) || properties.contains(PublishedTable.Table)
             ) {
-              if (retry.isDefined || !FeatureGate.stateSyncAsyncEnabled(spark)) {
-                val binding = OpenIvmStateSync.publicationBinding(spark)
+              if (retry.isDefined || keyWriteAttempted || !FeatureGate.stateSyncAsyncEnabled(spark)) {
+                val binding = publication.binding.getOrElse(OpenIvmStateSync.publicationBinding(spark))
                 if (retry.exists(_ != binding))
                   throw new java.io.IOException(
                     "CREATE publication retry binding does not match the failed publication"
@@ -7710,8 +7725,11 @@ case class CreateMaterializedViewCommand(
                   .filterNot(_ => reusedDeltaPath)
                   .map(snapshot => FullSourceSnapshot.Key -> FullSourceSnapshot.encode(version, snapshot))
             )
+            val boundMeta =
+              if (reusedDeltaPath || recovering.nonEmpty) builtMeta
+              else BoundRestatement.record(spark, this, builtMeta, analyzed)
             val publishedMeta =
-              replaceJournal.fold(builtMeta)(MaterializedViewReplacement.withRetirement(builtMeta, _, replaced.get))
+              replaceJournal.fold(boundMeta)(MaterializedViewReplacement.withRetirement(boundMeta, _, replaced.get))
             if (managedParents.nonEmpty && StreamingDependencyWitness.configured(spark)) {
               pendingEdges = Some(publishedMeta)
               StreamingDependencyWitness.recordMaterialized(spark, publishedMeta)
@@ -8531,6 +8549,7 @@ case class RefreshMaterializedViewCommand(
             throw new IllegalStateException(s"Pinned materialized view ${sqlIdent(name)} is absent")
           if (MvCatalog.relationExists(spark, sqlIdent(name)))
             throw new IllegalStateException(s"Relation ${sqlIdent(name)} exists but is not a managed materialized view")
+          MaterializedDropPolicy.requireNotCascaded(spark, name)
           absent = true
           Seq(Row("absent", expectedQueryHash.get, sqlIdent(name), null, null, null, null))
         } else
@@ -9897,8 +9916,7 @@ case class RefreshMaterializedViewCommand(
           )
         )
       }
-      // CREATE OR REPLACE cannot redefine a view with a Delta subscription: only DROP and CREATE adopt the change.
-      def subscriptionDrift(verdict: SourceFingerprint.Verdict): AnalysisException = {
+      def subscriptionDrift(verdict: SourceFingerprint.Verdict, approvalHint: Option[String]): AnalysisException = {
         emitEnd("schema_drift", meta.refreshTypeName, pendingDeltasForFailure)
         val (column, expected, actual) = verdict match {
           case SourceFingerprint.Widened(source, read, now) =>
@@ -9926,8 +9944,12 @@ case class RefreshMaterializedViewCommand(
             "colName"     -> column,
             "expectedNum" -> expected,
             "actualCols"  -> actual,
-            "suggestion" -> ("DROP and recreate the materialized view; CREATE OR REPLACE cannot redefine one with " +
-              "a Delta subscription")
+            "suggestion" -> approvalHint
+              .getOrElse(
+                "DROP and recreate the materialized view; CREATE OR REPLACE cannot redefine one with " +
+                  "a Delta subscription"
+              )
+              .concat(". " + MaterializedDropPolicy.warning(spark, meta))
           )
         )
       }
@@ -15329,6 +15351,19 @@ case class RefreshMaterializedViewCommand(
           writeRecomputeDiff(current, target)
           recomputeDiffMs = Some((System.nanoTime() - t0) / 1000000L)
         }
+      }
+
+      if (
+        partitionedWindow && requireCommittedCut && meta.queryHasJoin && !meta.usesBackingDataTable &&
+        !filteredBackingCascade && !staticSettingsChanged && !replaceBatch && wrapperResets.isEmpty &&
+        resolvedCdf.isEmpty && agedFeeds.isEmpty && meta.lastVersion >= 0L && cdfAppendAllowed &&
+        changeBatches.size == 1 && cdfChangeBatches.size == 1 && cdfChangeBatches.head.hasBaseline &&
+        cdfBatchVerdicts.get(cdfChangeBatches.head.baseTable).contains(BatchVerdict.InsertOnly) &&
+        strictWindow && !strictLookup && inputCut.keySet == meta.sourceTables.toSet &&
+        WindowPartitionKeys.joinedWinner(spark, signedPlan, meta.sourceTables, cdfChangeBatches.head.baseTable)
+      ) {
+        val source = cdfChangeBatches.head.baseTable
+        return applyScopedKeys(sqlIdent(name), Map(source -> keyRows(source)))
       }
 
       // The program of a LEFT JOIN view that stores its preserved key replaces the rows of the affected keys, and the
@@ -23333,7 +23368,7 @@ private[spark] object MaterializedViewLifecycle extends org.apache.spark.interna
       view,
       s"Materialized view '$reader' reads materialized view $view, which is still registered with OpenIVM, but whose " +
         "public view and backing table no longer exist, for example because DROP VIEW and DROP TABLE removed them " +
-        s"instead of DROP MATERIALIZED VIEW. Nothing was modified. Run DROP MATERIALIZED VIEW $view, which also drops " +
+        s"instead of DROP MATERIALIZED VIEW. Nothing was modified. Run DROP MATERIALIZED VIEW $view CASCADE, which also drops " +
         s"'$reader', and CREATE both again"
     )
   }
@@ -23559,9 +23594,12 @@ private[spark] object MaterializedViewLifecycle extends org.apache.spark.interna
       meta: MvMetadata,
       operationId: String,
       probedOwnership: Option[LiveOwnership] = None,
-      onCatalogRemoved: () => Unit = () => ()
+      onCatalogRemoved: () => Unit = () => (),
+      cascadeRoot: Option[String] = None
   ): Unit =
-    MvCatalog.withLifecycle(spark, name)(dropHeld(spark, name, meta, operationId, probedOwnership, onCatalogRemoved))
+    MvCatalog.withLifecycle(spark, name)(
+      dropHeld(spark, name, meta, operationId, probedOwnership, onCatalogRemoved, cascadeRoot)
+    )
 
   private def dropHeld(
       spark: SparkSession,
@@ -23569,7 +23607,8 @@ private[spark] object MaterializedViewLifecycle extends org.apache.spark.interna
       meta: MvMetadata,
       operationId: String,
       probedOwnership: Option[LiveOwnership],
-      onCatalogRemoved: () => Unit
+      onCatalogRemoved: () => Unit,
+      cascadeRoot: Option[String]
   ): Unit = OpenIvmStateBarrier.withMutation(spark) {
     import MvCommandHelper._
 
@@ -23799,6 +23838,7 @@ private[spark] object MaterializedViewLifecycle extends org.apache.spark.interna
     }
 
     org.openivm.spark.streaming.StreamingDependencyWitness.retireMaterializedEdges(spark, meta)
+    MaterializedDropPolicy.retire(spark, meta.name, cascadeRoot, operationId)
     MvCatalog.removeStored(spark, meta.name)
     forgetDeletion(spark, meta)
     StagingCatalog.retireCompletedRefresh(spark, mvQual)
@@ -23817,7 +23857,8 @@ private[spark] object MaterializedViewLifecycle extends org.apache.spark.interna
 
 case class DropMaterializedViewCommand(
     name: TableIdentifier,
-    ifExists: Boolean
+    ifExists: Boolean,
+    cascade: Option[Boolean] = None
 ) extends LeafRunnableCommand {
 
   override val output: Seq[Attribute] = Seq(
@@ -23835,6 +23876,7 @@ case class DropMaterializedViewCommand(
     // A statement may name a view the way a managed lakehouse reports it; act on the name its row was published with.
     val published = MvCatalog.publishedName(spark, name)
     if (published != name) return copy(name = published).run(spark)
+    val allowCascade                          = cascade.getOrElse(MaterializedDropPolicy.defaultCascade(spark))
     val viewName                              = metaName(name)
     var planned                               = Option.empty[StreamingTableManager.CascadePlan]
     def qualified(parts: Seq[String]): String = StreamingTableMetadata.qualifiedNameParts(spark, parts).mkString(".")
@@ -23935,7 +23977,7 @@ case class DropMaterializedViewCommand(
           }
         }
       val preflight = (if (retired.isDefined) None else lookupRoot()).map { meta =>
-        val plan = StreamingTableManager.resolveMaterializedCascadePlan(spark, meta)
+        val plan = StreamingTableManager.resolveMaterializedCascadePlan(spark, meta, restrict = !allowCascade)
         planned = Some(plan)
         (meta, plan, MvCatalog.mvIdentity(meta), mvBackingIdentity(spark, meta))
       }
@@ -24014,7 +24056,12 @@ case class DropMaterializedViewCommand(
                   "_LEGACY_ERROR_TEMP_2273",
                   Map("message" -> s"Materialized view '$viewName' changed during DROP admission")
                 )
-              val plan = StreamingTableManager.resolveMaterializedCascadePlan(spark, meta, plannedPlan.observed)
+              val plan = StreamingTableManager.resolveMaterializedCascadePlan(
+                spark,
+                meta,
+                plannedPlan.observed,
+                restrict = !allowCascade
+              )
               // A concurrent DROP can already have dropped planned dependents, with theirs. This DROP holds the guards
               // of every planned one, so it drops those left. A dependent it did not plan, or one changed, refuses.
               if (
@@ -24032,6 +24079,7 @@ case class DropMaterializedViewCommand(
                 )
               }
               planned = Some(plan)
+              if (!allowCascade) MaterializedDropPolicy.requireLeaf(spark, name, plan.descendants)
               val cascadeReason = OpenIvmMaterializedViewInsightEvents.dropReason(spark, viewName)
               OpenIvmInsightEvents.decision(
                 spark,
