@@ -253,7 +253,7 @@ private[commands] object DeltaInputs extends Logging {
   }
 
   // The outer SQL does not expose pins in stored views. Binding those scans to a live cursor would change their rows.
-  private def requireLiveInputs(query: LogicalPlan): Unit = {
+  private[commands] def requireLiveInputs(query: LogicalPlan): Unit = {
     val pinned = query.collectWithSubqueries {
       case DeltaTable(index: TahoeLogFileIndex) => index.versionToUse.nonEmpty
       case relation: DataSourceV2Relation =>
@@ -1367,7 +1367,7 @@ private[commands] object DeltaInputs extends Logging {
   }
 
   // `read` holds the input columns the view recorded it reads, which its subscription identity covers.
-  private def rulesFor(
+  private[commands] def rulesFor(
       query: LogicalPlan,
       entries: Seq[JsonNode],
       read: Map[String, Set[String]]
@@ -1651,6 +1651,89 @@ private[commands] object DeltaInputs extends Logging {
 
   def definition(properties: Map[String, String]): String =
     readCut(properties(Property)).get("definition").asText()
+
+  // A union loses branch identity and a ranker loses its non-winners. Migrate their signed input bags, not the
+  // target rows. A compensated snapshot must be read at its recorded version, before the schema-changing append.
+  def adoptionRows(
+      spark: SparkSession,
+      meta: MvMetadata,
+      prior: Captured,
+      rules: Map[String, Rule],
+      clock: Long
+  ): Map[String, DataFrame] = {
+    val view = MvCommandHelper.metaName(meta.name)
+    val entries =
+      readCut(meta.properties(Property)).get("sources").elements().asScala.map(e => e.get("name").asText() -> e).toMap
+    prior.sources.map { source =>
+      val name = source.name
+      val p    = point(spark, view, source, entries(name), rules(name), None, provenExact = false)
+      p.requireCovered(view, clock)
+      val rows = p.retained(spark, view).map(_._2()).getOrElse(CdfCreateSnapshots.readSnapshot(spark, source))
+      name -> rows
+    }.toMap
+  }
+
+  def adoptedInputs(
+      spark: SparkSession,
+      meta: MvMetadata,
+      prior: Captured,
+      cut: Captured,
+      rules: Map[String, Rule],
+      rows: Map[String, DataFrame],
+      receipt: ObjectNode,
+      scope: DeltaInputPlan.Scope,
+      previousMicros: Long
+  ): String = {
+    val view    = MvCommandHelper.metaName(meta.name)
+    val state   = json.createObjectNode().put("definition", scope.digest).put("previous_clock_micros", previousMicros)
+    val entries = state.putArray("sources")
+    val previous =
+      readCut(meta.properties(Property)).get("sources").elements().asScala.map(e => e.get("name").asText() -> e).toMap
+    cut.sources.foreach { source =>
+      val name       = source.name
+      val old        = previous(name)
+      val kind       = old.path("accepted_source").asText()
+      val base       = Point(source, rules(name), source.version, None)
+      val projection = rules(name).projection.get
+      // The new baseline snapshot lacks retained-only rows. Never release a copy's floor by replaying it,
+      // and never forget the clock below which a snapshot's compensation was already pruned.
+      val p = if (SnapshotSources(kind)) {
+        val pruned = Option(old.get("compensation_floor_micros")).map(_.asLong())
+        base.migrated(spark, meta.location, projection.select(rows(name))).copy(pruned = pruned)
+      } else {
+        val kept = projection.copy(floor = projection.floor.map(_.copy(raised = true, counted = None)))
+        base.copy(rule = rules(name).copy(projection = Some(kept))).retain(view, rows(name), source.version)
+      }
+      val entry = p.entry(view, prior.versions(name), None, fed = kind == FedSnapshot)
+      if (name == receipt.get("input").asText()) entry.set[JsonNode]("accepted_schema_change", receipt)
+      entries.add(entry)
+    }
+    cutJson.writeValueAsString(state)
+  }
+
+  // A direct projection holds every accepted input column, including rows its source no longer has.
+  // Seed the new chain from the committed target so a lost publication can recreate it without a source replay.
+  def adoptedProjection(
+      spark: SparkSession,
+      meta: MvMetadata,
+      rule: Rule,
+      source: Source,
+      target: Snapshot,
+      receipt: ObjectNode,
+      scope: DeltaInputPlan.Scope
+  ): String = {
+    val view  = MvCommandHelper.metaName(meta.name)
+    val start = receipt.get("from_version").asLong()
+    val point = Point(source, rule, source.version, None)
+    val rows  = RefreshStartHeads.read(spark, target)
+    val state = json.createObjectNode()
+    state.put("definition", scope.digest)
+    state.putNull("previous_clock_micros")
+    val entry = point.retain(view, rows, source.version).entry(view, start, None)
+    entry.set[JsonNode]("accepted_schema_change", receipt)
+    state.putArray("sources").add(entry)
+    cutJson.writeValueAsString(state)
+  }
 
   def currentScope(spark: SparkSession, meta: MvMetadata, query: LogicalPlan, cut: Captured): DeltaInputPlan.Scope = {
     requireLiveInputs(query)

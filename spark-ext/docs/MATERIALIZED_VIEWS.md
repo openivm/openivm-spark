@@ -1873,8 +1873,9 @@ protocol stops the refresh before it writes. A whole-table replacement may
 change all but the columns the
 view reads (see above). Column comments, and columns the view does not read,
 are not part of this contract. The error names the view, the input, the version and
-each change, and leaves the view and its cursors as they were. To read the new
-contract, run `DROP MATERIALIZED VIEW` and `CREATE` the view again. For a
+each change, and leaves the view and its cursors as they were. Except for the
+approved subscription change below, a new contract needs `DROP MATERIALIZED VIEW`
+and `CREATE`. For a
 renamed input column, `DeltaSourceChanges.ReadContractChange` reports the first
 incompatible Delta version and both names by column-mapping identity, even after
 later appends. When Delta history is available, `INCOMPATIBLE_VIEW_SCHEMA_CHANGE`
@@ -1882,6 +1883,49 @@ identifies the input, version and old and new types of changed fields, including
 nested struct fields. A reset approval cannot rewrite the stored query. Preserve any
 history retained only in the view before recreating it: a new subscription
 starts from the current source, not from the view's retained rows.
+
+**Adopt a compatible change without discarding retained rows (#690).** For an
+unfiltered projection such as `SELECT k, v FROM events` over one skip-listed
+Delta input, a schema-evolving append can widen `SMALLINT` to `INT` or `INT`
+to `BIGINT` where Delta supports it, or append nullable fields to a projected
+struct. A `UNION ALL` of projections and a partitioned `ROW_NUMBER` ranker
+with a `STRUCT(*)` tie-breaker can also adopt one changing input. The ranker
+can absorb a new nullable column at the end of the row it orders by. Every
+input must be skip-listed. Static predicates and clock lookbacks can stay in
+these two shapes. All refresh policies still refuse by default. Review the view, input,
+field types and Delta versions in `INCOMPATIBLE_VIEW_SCHEMA_CHANGE`. Only for
+the reviewed cut, use the digest in that refusal, in the same Spark session as
+the refresh:
+
+```sql
+SET spark.openivm.deltaInputs.skipChangeCommits.acceptSchemaChange=<64-hex-digest>;
+REFRESH MATERIALIZED VIEW events_mv;
+RESET spark.openivm.deltaInputs.skipChangeCommits.acceptSchemaChange;
+```
+
+Clear the setting even on failure. Another commit to **any** input invalidates
+the approval. A reset approval cannot substitute for it. The intervals must
+contain only appends and compatible metadata changes. A rename, removal,
+replacement, correction, narrowing, mapped column, join or aggregate is not
+eligible. Use a plain, unpartitioned and unclustered target
+without downstream incremental views, constraints or row tracking. The prior
+source cut and complete intervening log must still be available.
+
+The refresh migrates **accepted rows**, not the current source snapshots.
+Allow space for one rewrite of the target and retained state. A direct
+projection keeps those rows in its target. A union or ranker must still have
+its per-input history: a retained copy or a readable prior snapshot plus its
+recorded compensation. The engine checks that those bags reproduce the old
+result at its recorded clock. A target-only history is insufficient here.
+
+One Delta commit preserves the table ID and installs the new schema. New
+nullable fields on old rows are `NULL`. Only net changes appear in the target
+change feed: inserts for a direct append, or, for example, a delete and an
+insert for a changed winner. Check
+`sources[].accepted_schema_change` on the adopting refresh. After a stop
+between the Delta commit and catalog publication, retry ordinary `REFRESH`:
+the recorded receipt and transaction prove the cut, so the retry publishes
+that cut without writing its rows twice. Do not drop the view to retry.
 
 A view reads the source columns its result depends on, as Spark's column
 pruning keeps them. A column that a `SELECT *` in a CTE or a subquery brings in
@@ -1911,7 +1955,7 @@ evolves the schema, whether or not the input maps its columns. Delta's change
 feed reader refuses a range across it, so refresh reads that range the same
 way, each part with its own schema, also across the commit that enables type
 widening: a view that does not read the widened column stays incremental.
-`AUTO` and `INCREMENTAL` rebuild a view that reads it on its next refresh, as
+Outside a subscription, `AUTO` and `INCREMENTAL` rebuild a view that reads it on its next refresh, as
 `REFRESH ... FULL` does below, with reason `source_schema_changed`. Under
 `INCREMENTAL STRICT` such a view fails with `INCOMPATIBLE_VIEW_SCHEMA_CHANGE`
 before it writes, keeps its rows, and names
