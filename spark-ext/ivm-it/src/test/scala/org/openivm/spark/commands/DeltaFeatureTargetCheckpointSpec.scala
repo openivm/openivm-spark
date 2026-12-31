@@ -59,10 +59,11 @@ class DeltaFeatureTargetCheckpointSpec extends IvmParitySpecBase("delta-feature-
     val source = "dft_raw.checkpoint"
     sql(s"CREATE TABLE $source (id BIGINT, v INT) USING DELTA").collect()
     sql(s"INSERT INTO $source VALUES (1,10),(2,20)").collect()
-    val body = s"SELECT id, v FROM $source WITH ('changeFeedMode'='log','skipChangeCommits'='true')"
+    val body        = s"SELECT id, v FROM $source"
+    val skippedBody = s"$body WITH ('changeFeedMode'='log','skipChangeCommits'='true')"
     val views = Seq("strict" -> " REFRESH POLICY INCREMENTAL STRICT", "auto" -> "").map { case (name, policy) =>
       val view   = s"dft_checkpoint_$name"
-      val create = s"CREATE MATERIALIZED VIEW IF NOT EXISTS $view$policy AS $body"
+      val create = s"CREATE MATERIALIZED VIEW IF NOT EXISTS $view$policy AS $skippedBody"
       sql(create).collect()
       assertMvCorrect(view, body)
       view -> create

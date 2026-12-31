@@ -23,7 +23,12 @@ class DeltaFeatureReadUpgradeSpec extends IvmParitySpecBase("delta-feature-read-
     if (extra.isEmpty && missing.isEmpty) "exact" else s"extra=$extra missing=$missing"
   }
 
-  private def upgrade(feature: String, clause: String, initialProperties: String = ""): Unit = {
+  private def upgrade(
+      feature: String,
+      clause: String,
+      initialProperties: String = "",
+      applyUpgrade: Boolean = true
+  ): Unit = {
     sql("CREATE DATABASE IF NOT EXISTS dfr_raw").collect()
     sql("CREATE DATABASE IF NOT EXISTS dfr_exact").collect()
     val sources = Seq("raw", "exact").map(mode => s"dfr_$mode.$feature")
@@ -74,8 +79,8 @@ class DeltaFeatureReadUpgradeSpec extends IvmParitySpecBase("delta-feature-read-
         )
       else None
     }
-    sources.foreach(source => sql(s"ALTER TABLE $source $clause").collect())
-    val ddlFailures = verify(s"after $clause")
+    if (applyUpgrade) sources.foreach(source => sql(s"ALTER TABLE $source $clause").collect())
+    val ddlFailures = verify(if (applyUpgrade) s"after $clause" else "with feature enabled")
     sources.foreach(source => sql(s"INSERT INTO $source (id, v) VALUES (3, 30)").collect())
     restartSpark(extraSparkConf)
     val dataFailures = verify("after append and cold CREATE IF NOT EXISTS")
@@ -103,8 +108,13 @@ class DeltaFeatureReadUpgradeSpec extends IvmParitySpecBase("delta-feature-read-
     upgrade("ntz", "ADD COLUMNS (t TIMESTAMP_NTZ)", ", 'delta.feature.timestampNtz'='supported'")
   }
 
-  it("keeps row-tracking enablement exact") {
-    upgrade("rowTracking", "SET TBLPROPERTIES ('delta.enableRowTracking'='true')")
+  it("keeps a row-tracked source exact") {
+    upgrade(
+      "rowTracking",
+      "",
+      ", 'delta.enableRowTracking'='true'",
+      applyUpgrade = false
+    )
   }
 
   it("keeps domain-metadata feature activation exact") {

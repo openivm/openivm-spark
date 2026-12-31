@@ -7,7 +7,9 @@ import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 class DeltaInputNeutralUpgradeCdfSpec extends IvmParitySpecBase("delta-input-neutral-upgrade-cdf") with CdfMode {
   override protected def extraSparkConf: Map[String, String] = Map(
     FeatureGate.StrictRepairEnabledKey                         -> "false",
-    "spark.databricks.delta.delete.deletionVectors.persistent" -> "true"
+    "spark.databricks.delta.delete.deletionVectors.persistent" -> "true",
+    "spark.databricks.delta.update.deletionVectors.persistent" -> "true",
+    "spark.databricks.delta.merge.deletionVectors.persistent"  -> "true"
   )
 
   private val Skip = "WITH ('changeFeedMode'='log','skipChangeCommits'='true')"
@@ -99,7 +101,9 @@ class DeltaInputNeutralUpgradeCdfSpec extends IvmParitySpecBase("delta-input-neu
 
   it("ignores IDENTITY high-water-mark changes across repeated skip-listed appends") {
     val source = "dinu_identity_source"
-    sql(s"CREATE TABLE $source (id BIGINT GENERATED ALWAYS AS IDENTITY, v INT) USING DELTA")
+    sql(
+      s"CREATE TABLE $source (id BIGINT GENERATED ALWAYS AS IDENTITY (START WITH 1 INCREMENT BY 1), v INT) USING DELTA"
+    )
     sql(s"INSERT INTO $source (v) VALUES (10),(20)")
     val views = createViews("dinu_identity", source)
 
@@ -109,7 +113,9 @@ class DeltaInputNeutralUpgradeCdfSpec extends IvmParitySpecBase("delta-input-neu
 
   it("keeps an IDENTITY skip-listed source incremental across DV enablement and skipped DV deletes and updates") {
     val source = "dinu_identity_dv_source"
-    sql(s"CREATE TABLE $source (id BIGINT GENERATED ALWAYS AS IDENTITY, v INT) USING DELTA")
+    sql(
+      s"CREATE TABLE $source (id BIGINT GENERATED ALWAYS AS IDENTITY (START WITH 1 INCREMENT BY 1), v INT) USING DELTA"
+    )
     sql(s"INSERT INTO $source (v) VALUES (10),(20)")
     val views = createViews("dinu_identity_dv", source)
 
