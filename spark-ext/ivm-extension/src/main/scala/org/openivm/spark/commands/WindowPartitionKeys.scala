@@ -36,6 +36,7 @@ import org.apache.spark.sql.catalyst.trees.TreeNodeTag
 import org.apache.spark.sql.delta.commands.DeletionVectorUtils
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.execution.{LogicalRDD, SQLExecution}
+import org.apache.spark.sql.execution.window.WindowRepairPlanning
 import org.apache.spark.sql.functions.{max, min}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
@@ -4907,15 +4908,17 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         if (ordinal.isEmpty && meta.refreshType == RefreshTypeCode.WindowPartition) joinedOwner else Set.empty,
       equalPayloads = () => viewKeepsEqual(spark, meta, analyzed)
     )
-    publish(
-      planner,
-      meta,
-      target,
-      ordinal,
-      profile,
-      lookupInserts = lookupInserts,
-      leadingPredicate = leadingPredicate
-    )(replace)
+    WindowRepairPlanning.scoped(spark, meta.refreshType == RefreshTypeCode.WindowPartition) {
+      publish(
+        planner,
+        meta,
+        target,
+        ordinal,
+        profile,
+        lookupInserts = lookupInserts,
+        leadingPredicate = leadingPredicate
+      )(replace)
+    }
   }
 
   private def publish(

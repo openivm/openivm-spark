@@ -90,6 +90,13 @@ Survivors are rewritten as data, not as changes. A bounded replacement and
 its change feed are still published in one Delta commit; larger or unsupported
 rewrites keep using Delta MERGE.
 
+For partition-key and ordered-partition repairs, `RepairWindow` evaluates
+Spark's window frames over the rows of one sorted key at a time. It keeps
+small groups in memory and spills a larger group to a single local Spark
+block, so `LAG`, `LEAD`, and aggregates can replay it without opening a
+reader per spill run. Shrinking frames ending at `UNBOUNDED FOLLOWING`
+retain Spark's native window operator. No task-concurrency setting is needed.
+
 For a compact distributed `ROW_NUMBER() = 1` repair, an existing partition
 can carry its unchanged lookup rows forward when only its integer descending
 order value advances. The input must be insert-only, the integer partition
