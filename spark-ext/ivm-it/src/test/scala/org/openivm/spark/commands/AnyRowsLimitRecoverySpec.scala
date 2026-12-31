@@ -1,6 +1,53 @@
 package org.openivm.spark.commands
 
+import org.apache.hadoop.fs.Path
+import org.apache.spark.sql.catalyst.TableIdentifier
+import org.apache.spark.sql.delta.DeltaLog
+
 class AnyRowsLimitRecoverySpec extends AnyRowsLimitFixture("any-rows-limit-recovery") {
+  it("adopts only the original committed CREATE sample and frontier after driver loss") {
+    val src  = new Source("arr_lost_create_src")
+    val view = "arr_lost_create_mv"
+    src.append("(1,1,true),(2,2,true),(3,3,true),(4,4,true)")
+    val cut  = src.version
+    val body = s"${src.body(src.ref)} LIMIT 2"
+    def run(query: String): Unit =
+      sql(s"CREATE MATERIALIZED VIEW IF NOT EXISTS $view REFRESH POLICY INCREMENTAL STRICT AS $query").collect()
+    val path     = new Path(MvCommandHelper.mvLocation(spark, TableIdentifier(view)))
+    val fs       = path.getFileSystem(spark.sessionState.newHadoopConf())
+    val saved    = new Path(path.getParent, view + "-saved")
+    def snapshot = DeltaLog.forTable(spark, path).update()
+    var identity = ""
+    final class Lost extends RuntimeException
+    CommandConcurrencyInjection.withAfterCreateDataWrite {
+      identity = snapshot.metadata.id
+      snapshot.version shouldBe 0L
+      fs.rename(path, saved) shouldBe true
+      throw new Lost
+    } { intercept[Lost](run(body)) }
+    stopSpark()
+    fs.rename(saved, path) shouldBe true
+    DeltaLog.clearCache()
+    startSpark(extraSparkConf)
+    spark.conf.set(gate, "true")
+    val proof  = new Path(path, "_openivm-direct-create-v1")
+    val hidden = new Path(saved.getParent, view + "-saved-proof")
+    fs.rename(proof, hidden) shouldBe true
+    try intercept[Exception](run(body))
+    finally fs.rename(hidden, proof) shouldBe true
+    intercept[Exception](run(s"SELECT v FROM ${src.ref} WHERE NOT live LIMIT 2"))
+    snapshot.metadata.id shouldBe identity
+    src.append("(5,5,true)")
+    val original = spark.read.format("delta").option("versionAsOf", 0L).load(path.toString)
+    src.withoutPayload { run(body) }
+    snapshot.metadata.id shouldBe identity
+    snapshot.version shouldBe 0L
+    check(view, 2, src, cut)
+    assertBag(spark.table(view).select("v"), original.select("v"))
+    refreshMv(view)
+    check(view, 2, src, src.version)
+  }
+
   for (point <- Seq("held", "candidate", "commit", "cascade", "full"))
     it(s"retries from the acknowledged bag after stopping at $point") {
       val src   = new Source(s"arr_${point}_src")

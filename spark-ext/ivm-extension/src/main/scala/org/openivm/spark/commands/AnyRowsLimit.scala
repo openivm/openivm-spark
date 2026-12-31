@@ -124,6 +124,26 @@ private[commands] object AnyRowsLimit {
   def enabled(spark: SparkSession): Boolean = spark.conf.get(Enabled, "false").toBoolean
   def recorded(meta: MvMetadata): Boolean   = meta.properties.get(MvMetadata.RefreshReasonKey).contains(Reason)
 
+  def createStage(spark: SparkSession, location: String, tablesRoot: Option[String], token: String): Path = {
+    val dest = new Path(location)
+    val fs   = dest.getFileSystem(spark.sessionState.newHadoopConf())
+    val atomicRename = fs.getScheme match {
+      case "file" | "hdfs" => true
+      // ABFS reports ACL capability precisely when hierarchical namespace is enabled.
+      case "abfs" | "abfss" => fs.hasPathCapability(dest, org.apache.hadoop.fs.CommonPathCapabilities.FS_ACLS)
+      case _                => false
+    }
+    require(atomicRename, "Bounded CREATE requires storage with atomic directory rename")
+    val parent = tablesRoot match {
+      case Some(value) =>
+        val root = new Path(value)
+        require(root.getName == "Tables" && root.getParent != null, "Unrecognized managed bounded CREATE location")
+        new Path(root.getParent, "Files/_ivm-create-staging")
+      case None => new Path(fs.makeQualified(dest).getParent, "_ivm-create-staging")
+    }
+    new Path(parent, token)
+  }
+
   def plan(query: LogicalPlan): Option[AnyRowsLimit] = {
     def local(expr: Expression): Boolean =
       AppendOnlyProjection.rowLocal(expr) && !expr.exists(FullSourceSnapshot.changesWithoutCommit) &&

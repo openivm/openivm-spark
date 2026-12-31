@@ -3,7 +3,7 @@ package org.openivm.spark.commands
 import com.fasterxml.jackson.databind.ObjectMapper
 import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.TableIdentifier
-import org.openivm.spark.common.{FeatureGate, MvCatalog, RefreshProfileCatalog}
+import org.openivm.spark.common.{FeatureGate, MvCatalog, RefreshPolicy, RefreshProfileCatalog}
 
 class AnyRowsLimitEligibilitySpec extends AnyRowsLimitFixture("any-rows-limit-eligibility") {
   it("refuses unordered LIMIT by default; explaining an opt-in never opens the source payload") {
@@ -59,6 +59,26 @@ class AnyRowsLimitEligibilitySpec extends AnyRowsLimitFixture("any-rows-limit-el
       refill.path("refill_rows_read").asLong(-1L) should be >= 2L
       verify(first.path("refresh_id").asText())
       verify(last.path("refresh_id").asText())
+    }
+  }
+
+  it("returns a retained LIMIT 4 view from AUTO to STRICT without losing accepted rows") {
+    val src  = new Source("arle_policy")
+    val view = "arle_policy_mv"
+    src.append("(1,1,true),(2,2,true)")
+    create(view, s"${src.body(src.skip)} LIMIT 4")
+    MvCommandHelper.withSessionConf(spark, Map(gate -> "false")) {
+      sql(s"ALTER MATERIALIZED VIEW $view SET REFRESH POLICY AUTO").collect()
+      spark.sql(s"DELETE FROM ${src.ref} WHERE id = 1")
+      src.append("(3,3,true)")
+      refreshMv(view)
+      assertBag(spark.table(view).select("v"), sql("SELECT v FROM VALUES (1),(2),(3) AS accepted(v)"))
+      sql(s"ALTER MATERIALIZED VIEW $view SET REFRESH POLICY INCREMENTAL STRICT").collect()
+      meta(view).refreshPolicy shouldBe RefreshPolicy.IncrementalStrict
+      src.append("(4,4,true)")
+      refreshMv(view)
+      frontier(view) shouldBe src.version
+      assertBag(spark.table(view).select("v"), sql("SELECT v FROM VALUES (1),(2),(3),(4) AS accepted(v)"))
     }
   }
 
