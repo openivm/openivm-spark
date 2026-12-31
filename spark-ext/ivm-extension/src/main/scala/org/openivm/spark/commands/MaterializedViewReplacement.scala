@@ -633,15 +633,18 @@ private[spark] object MaterializedViewReplacement extends Logging {
       name: TableIdentifier,
       pair: ReservedCreate.Pair
   ): Option[PairCoreReadIdentity] =
-    MvCatalog.lookupStored(spark, name).filter { core =>
-      core.properties.get(HiddenMvTarget.OwnerKey).contains(owner.unquotedString) &&
-      core.properties.get(HiddenMvTarget.PairKey).contains(pair.token) &&
-      StreamingTableMetadata.normalizePath(spark, core.location) == pair.child.path &&
-      core.properties.get(MvMetadata.TargetDeltaTableIdKey).contains(pair.child.tableId)
-    }.map(core => PairCoreReadIdentity(pair.child.path, pair.child.tableId, MvCatalog.mvIdentity(core)))
+    MvCatalog
+      .lookupStored(spark, name)
+      .filter { core =>
+        core.properties.get(HiddenMvTarget.OwnerKey).contains(owner.unquotedString) &&
+        core.properties.get(HiddenMvTarget.PairKey).contains(pair.token) &&
+        StreamingTableMetadata.normalizePath(spark, core.location) == pair.child.path &&
+        core.properties.get(MvMetadata.TargetDeltaTableIdKey).contains(pair.child.tableId)
+      }
+      .map(core => PairCoreReadIdentity(pair.child.path, pair.child.tableId, MvCatalog.mvIdentity(core)))
 
   private[commands] def readByWithoutPairCore(spark: SparkSession, meta: MvMetadata): Boolean = {
-    val target = HiddenMvRetirement.target(spark, meta)
+    val target   = HiddenMvRetirement.target(spark, meta)
     val retiring = pairCoreReadIdentity(spark, target.owner, target.name, target.pair)
     val staged = MvCatalog
       .lookupStored(spark, target.owner)
