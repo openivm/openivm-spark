@@ -626,7 +626,6 @@ private[spark] object MaterializedViewReplacement extends Logging {
     * reader.
     */
   private final case class PairCoreReadIdentity(
-      nameParts: Seq[String],
       path: String,
       deltaTableId: String,
       mvIdentity: String
@@ -646,7 +645,6 @@ private[spark] object MaterializedViewReplacement extends Logging {
           }
           .map { core =>
             PairCoreReadIdentity(
-              target.name.catalog.toSeq ++ target.name.database.toSeq ++ Seq(target.name.table),
               target.pair.child.path,
               target.pair.child.tableId,
               MvCatalog.mvIdentity(core)
@@ -655,7 +653,7 @@ private[spark] object MaterializedViewReplacement extends Logging {
       }
     val cascadeReader = StreamingTableManager.resolveMaterializedCascadeDescendants(spark, meta).exists { reader =>
       !pairCore.exists(core =>
-        reader.kind == "materialized" && reader.name == core.nameParts && reader.dataPath == core.path &&
+        reader.kind == "materialized" && reader.dataPath == core.path &&
           reader.deltaTableId == core.deltaTableId && reader.tableId == core.mvIdentity
       )
     }
