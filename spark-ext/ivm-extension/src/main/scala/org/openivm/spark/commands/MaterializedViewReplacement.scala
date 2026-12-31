@@ -552,7 +552,7 @@ private[spark] object MaterializedViewReplacement extends Logging {
         catch { case NonFatal(_) => false }
       ) None
       else Some(reason)
-    val props      = meta.properties
+    val props = meta.properties
     val pairReplacement =
       allowPairReplacement && props.contains(HiddenMvParent.PairKey) && !props.contains(HiddenMvTarget.OwnerKey)
     val registered = if (meta.usesBackingDataTable) dataTableId(name) else name
@@ -637,18 +637,21 @@ private[spark] object MaterializedViewReplacement extends Logging {
       if (!meta.properties.contains(HiddenMvParent.PairKey) || meta.properties.contains(HiddenMvTarget.OwnerKey)) None
       else {
         val target = HiddenMvRetirement.target(spark, meta)
-        MvCatalog.lookupStored(spark, target.name).filter { core =>
-          target.properties.forall { case (key, value) => core.properties.get(key).contains(value) } &&
-          StreamingTableMetadata.normalizePath(spark, core.location) == target.pair.child.path &&
-          core.properties.get(MvMetadata.TargetDeltaTableIdKey).contains(target.pair.child.tableId)
-        }.map { core =>
-          PairCoreReadIdentity(
-            target.name.catalog.toSeq ++ target.name.database.toSeq ++ Seq(target.name.table),
-            target.pair.child.path,
-            target.pair.child.tableId,
-            MvCatalog.mvIdentity(core)
-          )
-        }
+        MvCatalog
+          .lookupStored(spark, target.name)
+          .filter { core =>
+            target.properties.forall { case (key, value) => core.properties.get(key).contains(value) } &&
+            StreamingTableMetadata.normalizePath(spark, core.location) == target.pair.child.path &&
+            core.properties.get(MvMetadata.TargetDeltaTableIdKey).contains(target.pair.child.tableId)
+          }
+          .map { core =>
+            PairCoreReadIdentity(
+              target.name.catalog.toSeq ++ target.name.database.toSeq ++ Seq(target.name.table),
+              target.pair.child.path,
+              target.pair.child.tableId,
+              MvCatalog.mvIdentity(core)
+            )
+          }
       }
     val cascadeReader = StreamingTableManager.resolveMaterializedCascadeDescendants(spark, meta).exists { reader =>
       !pairCore.exists(core =>
