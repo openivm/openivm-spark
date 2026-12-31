@@ -5311,7 +5311,7 @@ case class CreateMaterializedViewCommand(
         val restated =
           if (observed.isEmpty) None
           else
-            OpenIvmExecutionSpan.withCaptured(createSpan) {
+            OpenIvmExecutionSpan.withReconciledRefresh(createSpan) {
               MaterializedViewReplacement.declare(
                 spark,
                 this,

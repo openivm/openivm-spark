@@ -139,8 +139,12 @@ class CreateIfNotExistsOutcomeSpec extends IvmParitySpecBase("create-if-not-exis
       meta(view).refreshPolicy shouldBe RefreshPolicy.IncrementalStrict
       assertMvCorrect(view, oracle)
 
-      val resumed           = meta(view)
-      val rebuilt           = mvDataVersion(view)
+      val resumed                   = meta(view)
+      val rebuilt                   = mvDataVersion(view)
+      val (replayed, replayedSpans) = createWithTelemetry(view, query, s"$view-rebuilt")
+      replayed.getAs[String]("outcome") shouldBe "create_already_exists"
+      replayedSpans.toSet shouldBe exported.toSet
+      mvDataVersion(view) shouldBe rebuilt
       val (noOp, noOpSpans) = createWithTelemetry(view, query, s"$view-noop")
       noOp.getAs[String]("outcome") shouldBe "create_already_exists"
       noOp.getAs[String]("refresh_id") shouldBe null

@@ -39,7 +39,7 @@ class InterruptedCreateReclaimSpec extends IvmParitySpecBase("interrupted-create
 
   private def assertLoadCorrect(data: Path, query: String): Unit = {
     val expected = spark.sql(query)
-    val actual   = spark.read.format("delta").load(data.toString).selectExpr(expected.columns: _*)
+    val actual   = spark.read.format("delta").load(data.toString).selectExpr(expected.columns.toIndexedSeq: _*)
     actual.exceptAll(expected).count() shouldBe 0L
     expected.exceptAll(actual).count() shouldBe 0L
   }

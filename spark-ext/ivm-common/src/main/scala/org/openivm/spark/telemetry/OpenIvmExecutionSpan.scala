@@ -442,19 +442,19 @@ final class OpenIvmExecutionSpan private[telemetry] (
             )
             lastLogPayload = Some(json)
             Some(
-              OpenIvmExecutionSpan.RenderedPayload(json, configuredExport.map(_ -> json), completedExportReuseAllowed)
+              OpenIvmExecutionSpan.RenderedPayload(
+                json,
+                configuredExport.map(_ -> json),
+                completedExportReuseAllowed,
+                finalOutcome
+              )
             )
           }
         }
       }
 
     payload.foreach { rendered =>
-      rendered.exportPayload.foreach { case (export, exportJson) =>
-        val reused =
-          rendered.completedExportReuseAllowed &&
-            export.publisher.reuseCompleted(export.identity, exportJson)
-        if (!reused) export.publisher.publish(export.identity, exportJson)
-      }
+      OpenIvmExecutionSpan.publishOrDefer(rendered)
       OpenIvmExecutionSpan.logSpan(rendered.logPayload)
       oneLakeSink.foreach { sink =>
         try {
@@ -623,8 +623,44 @@ object OpenIvmExecutionSpan extends Logging {
   private final case class RenderedPayload(
       logPayload: String,
       exportPayload: Option[(ConfiguredTelemetryExport, String)],
-      completedExportReuseAllowed: Boolean
+      completedExportReuseAllowed: Boolean,
+      outcome: String
   )
+
+  private final class ReconciledRefreshExport {
+    private var terminal = Option.empty[RenderedPayload]
+
+    def record(payload: RenderedPayload): Unit = {
+      terminal.foreach { previous =>
+        if (
+          !Set("refresh_failed", "failed_before_end").contains(previous.outcome) ||
+          previous.exportPayload.map(_._1.identity) != payload.exportPayload.map(_._1.identity)
+        )
+          throw new OpenIvmTelemetryExportException(
+            "OpenIVM telemetry reconciliation cannot replace a successful or differently identified REFRESH"
+          )
+      }
+      terminal = Some(payload)
+    }
+
+    def publish(): Unit = terminal.foreach(publishExport)
+  }
+
+  private def publishExport(rendered: RenderedPayload): Unit =
+    rendered.exportPayload.foreach { case (export, exportJson) =>
+      val reused =
+        rendered.completedExportReuseAllowed &&
+          export.publisher.reuseCompleted(export.identity, exportJson)
+      if (!reused) export.publisher.publish(export.identity, exportJson)
+    }
+
+  private def publishOrDefer(rendered: RenderedPayload): Unit =
+    rendered.exportPayload.foreach { case (export, _) =>
+      Option(reconciledRefreshExport.get()).filter(_ => export.identity.operation == "refresh") match {
+        case Some(deferred) => deferred.record(rendered)
+        case None           => publishExport(rendered)
+      }
+    }
 
   private[spark] final case class StateSyncParentContext(
       requestId: Option[String],
@@ -1072,6 +1108,7 @@ object OpenIvmExecutionSpan extends Logging {
   @volatile private var stateSyncSerializationHookForTesting: () => Unit           = null
   private val current                  = new ThreadLocal[OpenIvmExecutionSpan]()
   private val pending                  = new ThreadLocal[PendingDurations]()
+  private val reconciledRefreshExport  = new ThreadLocal[ReconciledRefreshExport]()
   private val RequestIdKeys            = Seq("openivm.request_id", "request_id", "requestId")
   private val DbtNodeIdKeys            = Seq("openivm.node_id", "spark.jobGroup.id")
   private val PendingTtlNanos          = TimeUnit.SECONDS.toNanos(30L)
@@ -1292,6 +1329,27 @@ object OpenIvmExecutionSpan extends Logging {
         )
       )
 
+  /** A CINE resumption may refuse its first REFRESH and retry as a rebuild. Only its final attempt is a completed
+    * export; intermediate attempts remain in the diagnostic log without occupying the request's immutable path.
+    */
+  def withReconciledRefresh[A](captured: Option[OpenIvmExecutionSpan])(body: => A): A = {
+    if (!captured.exists(_.operation == "create"))
+      throw new OpenIvmTelemetryExportException("REFRESH reconciliation requires a captured CREATE span")
+    withCaptured(captured) {
+      val previous = Option(reconciledRefreshExport.get())
+      val deferred = new ReconciledRefreshExport
+      reconciledRefreshExport.set(deferred)
+      try body
+      finally {
+        previous match {
+          case Some(value) => reconciledRefreshExport.set(value)
+          case None        => reconciledRefreshExport.remove()
+        }
+        deferred.publish()
+      }
+    }
+  }
+
   def withCaptured[A](captured: Option[OpenIvmExecutionSpan])(body: => A): A = {
     val previous = Option(current.get())
     captured match {
@@ -1360,6 +1418,7 @@ object OpenIvmExecutionSpan extends Logging {
   private[telemetry] def resetForTesting(): Unit = {
     current.remove()
     pending.remove()
+    reconciledRefreshExport.remove()
     resetStateSyncForTesting()
   }
 
