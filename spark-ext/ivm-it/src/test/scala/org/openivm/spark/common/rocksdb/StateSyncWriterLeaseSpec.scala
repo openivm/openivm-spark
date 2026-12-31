@@ -150,6 +150,22 @@ class StateSyncWriterLeaseSpec extends IvmParitySpecBase("state-sync-writer-leas
     }
   }
 
+  private def publishSuccessor(root: Path, incremental: Boolean): String = {
+    val control  = root.resolve(".openivm-state-sync")
+    val newest   = commits(root).last.stripSuffix(".commit")
+    val next     = f"${newest.takeWhile(_ != '-').toLong + 1000L}%019d-${UUID.randomUUID()}"
+    val snapshot = Files.createDirectories(control.resolve("snapshots").resolve(next))
+    val name     = if (incremental) OpenIvmIncrementalSnapshot.ManifestName else "snapshot.zip"
+    Files.copy(
+      control.resolve("snapshots").resolve(newest).resolve(name),
+      snapshot.resolve(name),
+      StandardCopyOption.COPY_ATTRIBUTES
+    )
+    val record = new String(Files.readAllBytes(control.resolve("commits").resolve(s"$newest.commit")), UTF_8)
+    Files.write(control.resolve("commits").resolve(s"$next.commit"), record.replace(newest, next).getBytes(UTF_8))
+    next
+  }
+
   private def newestRecord(root: Path): StateSyncWriterLease.Record = {
     val store    = new StateSyncWriterLease.LocalStore(root.resolve(".openivm-state-sync").resolve("writer"))
     val sequence = store.sequences().max
@@ -350,30 +366,51 @@ class StateSyncWriterLeaseSpec extends IvmParitySpecBase("state-sync-writer-leas
     }
   }
 
-  it("refuses a writer whose state is older than a generation another application published") {
-    withRoot("stale") { root =>
-      sql("CREATE TABLE wl_stale_src (id INT) USING DELTA")
-      sql("INSERT INTO wl_stale_src VALUES (1)")
-      sql("CREATE MATERIALIZED VIEW wl_stale_mv AS SELECT id FROM wl_stale_src").collect()
-      OpenIvmStateSync.releaseWriterLeases(None)
-      // Another application takes the released root and publishes a newer generation.
-      val control  = root.resolve(".openivm-state-sync")
-      val newest   = commits(root).last.stripSuffix(".commit")
-      val next     = f"${newest.takeWhile(_ != '-').toLong + 1000L}%019d-${UUID.randomUUID()}"
-      val snapshot = Files.createDirectories(control.resolve("snapshots").resolve(next))
-      Files.copy(
-        control.resolve("snapshots").resolve(newest).resolve("snapshot.zip"),
-        snapshot.resolve("snapshot.zip"),
-        StandardCopyOption.COPY_ATTRIBUTES
-      )
-      val record = new String(Files.readAllBytes(control.resolve("commits").resolve(s"$newest.commit")), UTF_8)
-      Files.write(control.resolve("commits").resolve(s"$next.commit"), record.replace(newest, next).getBytes(UTF_8))
+  it("repeats the stale refusal after a shared root advances under V2 and V3") {
+    Seq(false, true).foreach { incremental =>
+      val format   = if (incremental) "v3" else "v2"
+      val key      = FeatureGate.StateSyncIncrementalEnabledKey
+      val previous = spark.conf.getOption(key)
+      if (incremental) spark.conf.set(key, "true") else spark.conf.unset(key)
+      try {
+        withRoot(s"stale-$format") { root =>
+          val source = s"wl_stale_${format}_src"
+          val view   = s"wl_stale_${format}_mv"
+          sql(s"CREATE TABLE $source (id INT) USING DELTA")
+          sql(s"INSERT INTO $source VALUES (1)")
+          sql(s"CREATE MATERIALIZED VIEW $view AS SELECT id FROM $source").collect()
+          val restored = commits(root).last.stripSuffix(".commit")
+          OpenIvmStateSync.releaseWriterLeases(None)
+          val next       = publishSuccessor(root, incremental)
+          val objectName = if (incremental) OpenIvmIncrementalSnapshot.ManifestName else "snapshot.zip"
+          Files.isRegularFile(
+            root.resolve(".openivm-state-sync").resolve("snapshots").resolve(next).resolve(objectName)
+          ) shouldBe true
 
-      val refused = refusal(sql("INSERT INTO wl_stale_src VALUES (2)").collect())
-      refused.errorClass shouldBe StaleState
-      refused.getMessage should include(next)
-      refused.getMessage should include(newest)
-      spark.table("wl_stale_src").count() shouldBe 1L
+          val statement = s"INSERT INTO $source VALUES (2)"
+          val first     = refusal(sql(statement).collect())
+          first.errorClass shouldBe StaleState
+          first.sqlState shouldBe "40001"
+          first.retryable shouldBe true
+          first.getMessage should include(next)
+          first.getMessage should include(restored)
+          commits(root).last shouldBe s"$next.commit"
+          spark.table(source).count() shouldBe 1L
+
+          val retry = refusal(sql(statement).collect())
+          retry.errorClass shouldBe StaleState
+          retry.sqlState shouldBe "40001"
+          retry.retryable shouldBe true
+          retry.getMessage should include(next)
+          commits(root).last shouldBe s"$next.commit"
+          spark.table(source).count() shouldBe 1L
+        }
+      } finally {
+        previous match {
+          case Some(value) => spark.conf.set(key, value)
+          case None        => spark.conf.unset(key)
+        }
+      }
     }
   }
 
