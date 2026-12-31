@@ -536,12 +536,13 @@ private[spark] object MaterializedViewReplacement extends Logging {
           if (reason == "other materialized views or streaming tables read it") {
             val stored  = MvCatalog.lookupStored(spark, name)
             val journal = stored.flatMap(_.properties.get(JournalKey)).flatMap(text => Try(decode(text)).toOption)
-            val target  = Try(HiddenMvRetirement.target(spark, checked)).toOption
+            val target     = Try(HiddenMvRetirement.target(spark, checked)).toOption
+            val pairReader = Try(readByWithoutPairCore(spark, checked)).fold(_.toString, _.toString)
             s" [diagnostic allow=$allowPairReplacement checkedPair=${checked.properties.get(HiddenMvParent.PairKey)} " +
               s"checkedOwner=${checked.properties.get(HiddenMvTarget.OwnerKey)} target=$target " +
               s"storedPair=${stored.flatMap(_.properties.get(HiddenMvParent.PairKey))} " +
               s"retiring=${journal.flatMap(_.retiringPair)} staged=${journal.flatMap(_.stagedPair)} " +
-              s"pairReader=${Try(readByWithoutPairCore(spark, checked)).toOption}]"
+              s"pairReader=$pairReader]"
           } else ""
         reject(name, reason + recovery + diagnostic)
       }
