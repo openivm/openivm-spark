@@ -1,6 +1,8 @@
 package org.openivm.spark.commands
 
 import java.io.File
+import java.net.URI
+import java.nio.file.{Files, Paths}
 
 import org.openivm.spark.common.{
   CdfWatermarkCatalog,
@@ -8,6 +10,7 @@ import org.openivm.spark.common.{
   DeltaCommitClassifier,
   FeatureGate,
   MvCatalog,
+  OpenIvmInputRebaselineRequiredException,
   RetainedDeltaRows
 }
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
@@ -93,6 +96,9 @@ class InputChangeFeedToggleSpec extends IvmParitySpecBase("input-change-feed-tog
     }
 
     def correct(): Unit = assertMvCorrect(mv, query)
+
+    def correctSkipped(): Unit =
+      assertMvCorrect(mv, query.replace(lkp, "(SELECT * FROM VALUES ('x','X'), ('y','Y'), ('z','Z') AS t(id,tag))"))
 
     /** The catalog, cursors and retained state describe the view's table and its inputs' current versions. */
     def consistent(): Unit = {
@@ -208,17 +214,29 @@ class InputChangeFeedToggleSpec extends IvmParitySpecBase("input-change-feed-tog
     view.consistent()
   }
 
-  it("refuses to rebuild a skipping subscription after a change feed gap and names DROP and CREATE") {
-    val view = new Lookup("gap_skip", skip = true)
+  it("rebuilds a skipping subscription across a feed toggle without accepting an update inside the gap") {
+    val view  = new Lookup("gap_skip", skip = true)
+    val files = spark.table(view.lkp).inputFiles.toSet
     view.feed(view.lkp, enabled = false)
     view.gapWrites()
     view.feed(view.lkp, enabled = true)
     view.change(1)
-    val before = view.progress()
-    val error  = messages(intercept[Exception](view.refresh()))
-    // Re-cutting the skipping input would read the gap's commits, whose table contract the feed change altered.
-    error should include("delta.enableChangeDataFeed")
-    error should include("DROP MATERIALIZED VIEW")
-    view.progress() shouldBe before
+    val retired = Paths.get(new URI((files -- spark.table(view.lkp).inputFiles).head))
+    val saved   = retired.resolveSibling(retired.getFileName.toString + ".saved")
+    val before  = view.progress()
+    Files.move(retired, saved)
+    try {
+      val refusal = intercept[OpenIvmInputRebaselineRequiredException] {
+        sql(s"ALTER MATERIALIZED VIEW ${view.mv} RESUME INPUTS FROM CURRENT SNAPSHOT")
+      }
+      refusal.getMessage should include("Restore the missing Delta")
+      view.progress() shouldBe before
+    } finally Files.move(saved, retired)
+    view.refresh() shouldBe rebuilt
+    view.correctSkipped()
+    view.consistent()
+    view.change(2)
+    view.refresh()._1 shouldBe "incremental_executed"
+    view.correctSkipped()
   }
 }

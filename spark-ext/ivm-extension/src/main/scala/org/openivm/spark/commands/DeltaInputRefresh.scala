@@ -1204,9 +1204,6 @@ private[commands] object DeltaInputRefresh extends Logging {
     val scope    = DeltaInputs.currentScope(spark, meta, query, pinned)
     DeltaInputPlan.validate(spark, expectedScope, Some(scope))
     val winner = LatestDistinctSnapshot.textSource(program.plan)
-    val checked = reviewed
-      .map(_.checked)
-      .getOrElse(DeltaInputs.checkResets(spark, meta, query, pinned, positions, winner, profile, resume))
     // An older engine could advance an exact cursor without decoding a change row. Such a cut
     // is used only after the stored target matches the query at that cut, read byte-exactly.
     val legacyExact   = DeltaInputs.unmarkedExact(meta.properties(Property), winner)
@@ -1427,6 +1424,11 @@ private[commands] object DeltaInputRefresh extends Logging {
           superseded.nonEmpty
         case _ => unprovenRows
       }
+    // A proven write above publishes only its sealed cut, not the later source head. Check consent for new work
+    // before any rebuild or reclamation, from the cursor that is actually being advanced.
+    val checked = reviewed
+      .map(_.checked)
+      .getOrElse(DeltaInputs.checkResets(spark, meta, query, pinned, positions, winner, profile, resume))
     val previousMicros = if (EvaluationClock.dependsOn(query)) Some(DateTimeUtils.instantToMicros(previous)) else None
     // History the view's own table cannot prove leaves no baseline to extend. Only AUTO and RESUME INPUTS may rebuild it.
     // When this view's own refreshes wrote every commit that changed its table since its recorded version, as when
@@ -1688,7 +1690,7 @@ private[commands] object DeltaInputRefresh extends Logging {
             .mode("overwrite")
             .option("replaceWhere", "true")
             .option("partitionOverwriteMode", "static")
-            .option("userMetadata", DeltaCommitClassifier.FullRecomputeCdfCommit)
+            .option("userMetadata", DeltaCommitClassifier.tagged(spark, DeltaCommitClassifier.FullRecomputeCdfCommit))
             .save(meta.location)
       )
     }

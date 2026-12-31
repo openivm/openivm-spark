@@ -153,10 +153,11 @@ class DeltaScopeUpgradeSpec extends AnyFunSpec with Matchers {
       val name       = spark.sessionState.sqlParser.parseTableIdentifier(view("dsu_cdf", "INCREMENTAL STRICT"))
       val subscribed = MvCatalog.lookup(spark, name).get
       spark.sql("ALTER TABLE dsu_cdf SET TBLPROPERTIES ('delta.enableChangeDataFeed'='false')").collect()
-      val refusal = intercept[IllegalArgumentException] {
+      val refusal = intercept[IllegalStateException] {
         spark.sql(create("dsu_cdf", "cdf", "INCREMENTAL STRICT")).collect()
       }
-      refusal.getMessage should include("Delta change data feed is not enabled for default.dsu_cdf")
+      refusal.getMessage should include("change data feed of Delta input default.dsu_cdf")
+      refusal.getMessage should include("SET TBLPROPERTIES ('delta.enableChangeDataFeed' = 'true')")
       MvCatalog.lookup(spark, name) shouldBe Some(subscribed)
     } finally spark.stop()
   }
