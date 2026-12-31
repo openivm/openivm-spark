@@ -4,7 +4,7 @@ import java.time.Instant
 import java.util.concurrent.{Callable, CountDownLatch, FutureTask, TimeUnit}
 
 import org.apache.spark.sql.catalyst.TableIdentifier
-import org.openivm.spark.common.{FeatureGate, MvCatalog, MvMetadata, RefreshTypeCode, RewriteLineage}
+import org.openivm.spark.common.{FeatureGate, MvCatalog, MvMetadata, RefreshProfileCatalog, RefreshTypeCode, RewriteLineage}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 class HiddenMvAutomaticAdmissionSpec extends IvmParitySpecBase("hidden-mv-auto-admission") with CdfMode {
