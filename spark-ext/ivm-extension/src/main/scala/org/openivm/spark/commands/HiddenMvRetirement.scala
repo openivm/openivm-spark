@@ -204,7 +204,8 @@ private[commands] object HiddenMvRetirement {
         MvCatalog.lookupStored(spark, name).isEmpty &&
         !MvCatalog.relationExists(spark, MvCommandHelper.sqlIdent(name)) &&
         !MvCatalog.relationExists(spark, MvCommandHelper.sqlIdent(MvCommandHelper.dataTableId(name))) &&
-        Seq(pair.parent, pair.child).forall(member => ReservedCreate.emptyTarget(spark, new Path(member.path))),
+        ReservedCreate.emptyParentTarget(spark, pair) &&
+        ReservedCreate.emptyTarget(spark, new Path(pair.child.path)),
       "Hidden pair has started member execution; retry its original declaration before DROP"
     )
   }
@@ -241,6 +242,8 @@ private[commands] object HiddenMvRetirement {
       RefreshMutex.withLock("hidden-pair:" + reserved.token) {
         val fields = read(spark, reserved).getOrElse {
           requireUnexecuted(spark, reserved, name)
+          ReservedCreate.retainRetirementDiscovery(spark, reserved, name.database)
+          step("discovery-retained")
           val marker = path(spark, reserved)
           val value = Vector(
             "reserved-v1",
@@ -270,6 +273,8 @@ private[commands] object HiddenMvRetirement {
           step("journal")
           removeEmptyMember(spark, reserved.child)
           step("child")
+          ReservedCreate.releaseEmptyParentDiscovery(spark, reserved, name.database)
+          step("parent-discovery")
           removeEmptyMember(spark, reserved.parent)
           step("parent")
         }

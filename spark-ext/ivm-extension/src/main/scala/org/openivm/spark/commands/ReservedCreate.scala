@@ -406,6 +406,26 @@ private[commands] object ReservedCreate {
         )
       }
 
+  def releaseEmptyParentDiscovery(spark: SparkSession, pair: Pair, database: Option[String]): Unit =
+    if (managedStagingRoot(spark, database, pair.parent.path).isEmpty)
+      RefreshMutex.withLock("hidden-pair:" + pair.parent.path) {
+        require(
+          emptyParentTarget(spark, pair) &&
+            loadDiscoveryAt(spark, pair.parent.path, retirementDiscoveryPath(spark, pair.parent.path)).contains(pair),
+          "Empty parent retirement requires authenticated retained discovery"
+        )
+        val path = new Path(pair.parent.path, PairIntent)
+        val fs   = path.getFileSystem(spark.sessionState.newHadoopConf())
+        if (fs.exists(path)) {
+          require(
+            loadDiscoveryAt(spark, pair.parent.path, path).contains(pair),
+            "Unmanaged CREATE discovery belongs to another generation"
+          )
+          if (!fs.delete(path, false))
+            throw new java.io.IOException(s"Cannot retire empty parent discovery at $path")
+        }
+      }
+
   def releaseRetirementDiscovery(spark: SparkSession, pair: Pair, database: Option[String]): Unit = {
     releaseManagedDiscovery(spark, pair, database)
     if (managedStagingRoot(spark, database, pair.parent.path).isEmpty)

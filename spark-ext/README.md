@@ -114,9 +114,11 @@ DROP after an interrupted retirement.
 Paired `CREATE OR REPLACE` is refused without changing either member; explicitly
 drop the parent before redefining it. Once an unpublished pair has bound its
 member names, DROP is also refused: retry the original CREATE to finish its
-pinned publication first. Only managed reservations that have not started member
-execution can be rolled back directly by DROP. Ordinary single-view registrations
-retain their existing behavior.
+pinned publication first. Managed and unmanaged reservations that have not started
+member execution can be rolled back directly by DROP. An unmanaged reservation
+retains authenticated external discovery before removing its original parent
+marker; foreign files in either member still refuse retirement. Ordinary
+single-view registrations retain their existing behavior.
 
 ## License
 
