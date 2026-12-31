@@ -4422,7 +4422,8 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
 
   /** The rows whose count the changes move, by their bytes, each with the difference. */
   private def netRows(signed: DataFrame, schema: StructType): RDD[(InternalRow, Long)] =
-    signed.queryExecution.toRdd
+    org.apache.spark.sql.openivm.SparkSessionAccess
+      .internalRows(signed)
       .mapPartitions { rows =>
         val image = UnsafeProjection.create(schema)
         rows.map(row => (image(row).copy(): InternalRow) -> row.getLong(schema.size))
@@ -4434,7 +4435,8 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     val schema = current.schema
     val fields = schema.fieldNames.toSeq.map(DistinctPresence.quote)
     val signed = current.selectExpr(fields :+ "1L": _*).union(prior.selectExpr(fields :+ "-1L": _*))
-    val counts = signed.queryExecution.toRdd
+    val counts = org.apache.spark.sql.openivm.SparkSessionAccess
+      .internalRows(signed)
       .mapPartitions { rows =>
         val image = UnsafeProjection.create(schema)
         rows.map { row =>

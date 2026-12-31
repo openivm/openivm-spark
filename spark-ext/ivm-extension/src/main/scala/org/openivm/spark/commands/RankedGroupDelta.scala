@@ -60,7 +60,10 @@ private[commands] final case class RankedGroupDelta(
     val staged                   = scala.collection.mutable.ArrayBuffer.empty[RDD[InternalRow]]
     def frame(node: LogicalPlan) = StreamingDatasetAccess.ofRows(spark, node)
     def stage(rows: DataFrame): (DataFrame, Long, Long) = {
-      val data = rows.queryExecution.toRdd.map(_.copy()).persist(StorageLevel.MEMORY_AND_DISK)
+      val data = org.apache.spark.sql.openivm.SparkSessionAccess
+        .internalRows(rows)
+        .map(_.copy())
+        .persist(StorageLevel.MEMORY_AND_DISK)
       staged += data
       val (count, bytes) = data
         .mapPartitions { part =>

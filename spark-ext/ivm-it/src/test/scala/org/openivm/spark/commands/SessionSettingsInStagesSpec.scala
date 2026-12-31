@@ -1,0 +1,45 @@
+package org.openivm.spark.commands
+
+import org.apache.spark.sql.DataFrame
+import org.apache.spark.sql.catalyst.expressions.{Alias, Literal, XxHash64}
+import org.apache.spark.sql.catalyst.expressions.aggregate.BloomFilterAggregate
+import org.apache.spark.sql.catalyst.plans.logical.Aggregate
+import org.apache.spark.sql.openivm.{SparkSessionAccess, StreamingDatasetAccess}
+import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
+
+/** Rows the engine reads from a plan's RDD are computed under the session's SQL settings in every stage. */
+class SessionSettingsInStagesSpec extends IvmParitySpecBase("session-settings-in-stages") with CdfMode {
+
+  private val limit    = "spark.sql.optimizer.runtime.bloomFilter.maxNumBits"
+  private val adaptive = "spark.sql.adaptive.enabled"
+
+  // A filter whose partial and final aggregation run in two stages, and whose size its tasks cap by `limit`.
+  private def filter: DataFrame = {
+    val keys  = spark.range(0, 5000, 1, 4).selectExpr("id AS k").queryExecution.analyzed
+    val bloom = new BloomFilterAggregate(new XxHash64(keys.output), Literal(5000L), Literal(65536L))
+    StreamingDatasetAccess.ofRows(spark, Aggregate(Nil, Seq(Alias(bloom.toAggregateExpression(), "f")()), keys))
+  }
+
+  private def under(settings: (String, String)*)(body: => Unit): Unit = {
+    val saved = settings.map { case (key, _) => key -> spark.conf.getOption(key) }
+    settings.foreach { case (key, value) => spark.conf.set(key, value) }
+    try body
+    finally saved.foreach { case (key, value) => value.fold(spark.conf.unset(key))(spark.conf.set(key, _)) }
+  }
+
+  Seq("true", "false").foreach { aqe =>
+    it(s"merges a filter's two stages under a session that changes its size limit (adaptive $aqe)") {
+      under(limit -> "1024", adaptive -> aqe) {
+        SparkSessionAccess
+          .withSessionSettings(spark)(filter.queryExecution.toRdd.map(_.copy()).collect())
+          .length shouldBe 1
+      }
+    }
+  }
+
+  it("runs the stages adaptive execution starts for kept rows under the session's size limit") {
+    under(limit -> "1024", adaptive -> "true") {
+      SparkSessionAccess.internalRows(filter).map(_.copy()).collect().length shouldBe 1
+    }
+  }
+}

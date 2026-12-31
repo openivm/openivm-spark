@@ -460,7 +460,10 @@ private[spark] object RetainedDeltaRows {
         OpenIvmStateSync.incrementalSnapshotCommitted(rows.sparkSession)
       ) OrderedBlocks
       else Legacy
-    val blocks = rows.queryExecution.toRdd.mapPartitions(encode(_, schema)).persist(StorageLevel.DISK_ONLY)
+    val blocks = org.apache.spark.sql.openivm.SparkSessionAccess
+      .internalRows(rows)
+      .mapPartitions(encode(_, schema))
+      .persist(StorageLevel.DISK_ONLY)
     val id     = segmentId()
     val marker = stage ++ RocksDBCodec.utf8(id)
     val hash   = MessageDigest.getInstance("SHA-256")

@@ -11,7 +11,9 @@
 package org.apache.spark.sql.openivm
 
 import org.apache.spark.SparkConf
-import org.apache.spark.sql.SparkSession
+import org.apache.spark.rdd.RDD
+import org.apache.spark.sql.{DataFrame, SparkSession}
+import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.catalog.CatalogTable
 import org.apache.spark.sql.connector.catalog.{Table, V1Table}
 import org.openivm.spark.common.FeatureGate
@@ -40,6 +42,22 @@ object SparkSessionAccess {
   def contextConf(spark: SparkSession): SparkConf = spark.sparkContext.conf
 
   private val lineages = java.util.Collections.synchronizedMap(new java.util.WeakHashMap[SparkSession, AnyRef]())
+
+  /** Runs `body` with the session's SQL settings in force in the tasks of every job it starts.
+    *
+    * A SQL execution hands its session's settings to its tasks. A job started outside one, as an action on the RDD of
+    * a plan is, leaves the tasks of every stage but the last with Spark's defaults, while the last stage sees the
+    * session's. An expression that reads a setting in its tasks, as a runtime bloom filter reads its size limits,
+    * then disagrees with itself between two stages of one query wherever the session changes that setting.
+    */
+  def withSessionSettings[A](spark: SparkSession)(body: => A): A =
+    SparkSessionCloneCompatibility.withSqlConfPropagated(spark)(body)
+
+  /** The rows `rows` computes, for a caller that keeps them or reads them later. Adaptive execution runs every stage
+    * but the last while the plan is turned into an RDD, so those run under [[withSessionSettings]] here.
+    */
+  def internalRows(rows: DataFrame): RDD[InternalRow] =
+    withSessionSettings(rows.sparkSession)(rows.queryExecution.toRdd)
 
   /** A token that a session shares with the clones [[cloneSession]] makes of it, which copy its settings and so see
     * the same catalogs. A cache that holds for a session's settings can be kept per lineage.

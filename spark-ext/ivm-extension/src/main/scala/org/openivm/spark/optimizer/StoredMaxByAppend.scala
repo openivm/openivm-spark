@@ -145,7 +145,8 @@ private[optimizer] object StoredMaxByAppend {
       )
       val tag     = Alias(bind(action, nullable), "__openivm_action")()
       val checked = StreamingDatasetAccess.ofRows(spark, Project(row ++ Seq(include, tag), outer))
-      val cache = checked.queryExecution.toRdd
+      val cache = org.apache.spark.sql.openivm.SparkSessionAccess
+        .internalRows(checked)
         .map(_.copy())
         .setName("openivm_checked_winners")
         .persist(org.apache.spark.storage.StorageLevel.MEMORY_AND_DISK)

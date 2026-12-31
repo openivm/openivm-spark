@@ -337,7 +337,9 @@ private[commands] object CalendarHistory extends PredicateHelper {
     val limit  = math.min(Int.MaxValue - 1L, budget / width / uses).toInt
     if (limit <= 0) return tree
 
-    val rows = calendar.queryExecution.toRdd.map(_.copy()).take(limit + 1)
+    val rows = org.apache.spark.sql.openivm.SparkSessionAccess.withSessionSettings(calendar.sparkSession) {
+      calendar.queryExecution.toRdd.map(_.copy()).take(limit + 1)
+    }
     if (rows.length > limit) tree
     else
       tree.copy(cteDefs = tree.cteDefs.map {

@@ -254,7 +254,10 @@ private[commands] object LocatedReplace {
     // The left-semi join only removes rows of this pinned snapshot. When it has one file there is no file
     // grouping to shuffle, and an empty match must still leave the commit append-only.
     val matched = if (files.size == 1) {
-      val count = RefreshProfile.timeActiveStep("window_single_file_count")(removed.queryExecution.toRdd.count())
+      val count = RefreshProfile.timeActiveStep("window_single_file_count") {
+        org.apache.spark.sql.openivm.SparkSessionAccess
+          .withSessionSettings(removed.sparkSession)(removed.queryExecution.toRdd.count())
+      }
       if (count == 0L) Nil else Seq(files.headOption.filter(_.numPhysicalRecords.exists(_ >= count)).map(_ -> count))
     } else {
       val byName = DMLWithDeletionVectorsHelper.generateCandidateFileMap(log.dataPath, files)

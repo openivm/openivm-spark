@@ -1699,7 +1699,9 @@ private[commands] object MvCommandHelper {
     import org.apache.spark.sql.catalyst.plans.logical.LocalRelation
     val name   = s"global_temp.`${view.replace("`", "``")}`"
     val cached = spark.table(name)
-    val rows   = cached.queryExecution.toRdd.map(_.copy()).collect()
+    val rows   = org.apache.spark.sql.openivm.SparkSessionAccess.withSessionSettings(spark) {
+      cached.queryExecution.toRdd.map(_.copy()).collect()
+    }
     val bytes = rows.iterator.map {
       case row: UnsafeRow => row.getSizeInBytes.toLong
       case _              => LocalScratchBytes
@@ -19189,7 +19191,9 @@ case class RefreshMaterializedViewCommand(
                     val replaced = !append && held.exists { stored =>
                       val rows = winners.select(input.columns.map(c => col(quoteCol(c))): _*)
                       stored.matches(keys, rows) && replaceLocated(idx) {
-                        val bytes = rows.queryExecution.toRdd.map(WindowRankOne.rowBytes).fold(0L)(_ + _)
+                        val bytes = org.apache.spark.sql.openivm.SparkSessionAccess.withSessionSettings(spark) {
+                          rows.queryExecution.toRdd.map(WindowRankOne.rowBytes).fold(0L)(_ + _)
+                        }
                         stored.replace(UnionRepairKeys.restrict(stored.located, keys), rows, bytes)
                       }
                     }
