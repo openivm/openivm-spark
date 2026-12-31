@@ -57,6 +57,13 @@ no rows, such as `OPTIMIZE`, and a `RESTORE` back to that version keep its rows,
 so VERIFY still checks it. `AT REFRESH` checks the named refresh at the version
 it committed, whatever followed.
 
+For a view with a hidden clock-free core, VERIFY also compares the exact child
+snapshot named by that parent commit with the core query at its journaled source
+cut. It checks that the cut and clock agree with the parent refresh evidence.
+Later child commits are never used, even when checking the latest parent.
+The command does not expose the child as a relation or grant access to mutate
+either member of the pair.
+
 ## Output
 
 | column | type | meaning |
@@ -73,6 +80,9 @@ it committed, whatever followed.
 | `tie_handling` | STRING | `exact` or `tie_aware` |
 | `reason` | STRING | why the view failed or could not be verified; NULL on `PASS` |
 | `message` | STRING | an explanation, and the tie count of a `tie_aware` `PASS` |
+| `hidden_core` | STRING | hidden core view name, set on `PASS` for a paired view |
+| `hidden_core_table_id` | STRING | Delta table ID of the verified hidden core |
+| `hidden_core_version` | BIGINT | exact hidden core version consumed by the verified parent commit |
 
 `schema_equal` is set once VERIFY compared the query's and the view's schemas,
 and NULL when it stopped before. `missing_rows`, `extra_rows` and
@@ -137,6 +147,8 @@ depend on how other orderings break ties.
 |---|---|---|
 | `ROWS_DIFFER` | `FAIL` | the counts are not both 0 |
 | `SCHEMA_MISMATCH` | `FAIL` | `schema_equal` is false |
+| `HIDDEN_CHILD_ROWS_DIFFER` | `FAIL` | the hidden child snapshot differs from the core query at its journaled input cut; `message` describes the child mismatch |
+| `HIDDEN_PAIR_EVIDENCE_MISMATCH` | `UNAVAILABLE` | the parent version, child lineage, clock, or source cut cannot be reconciled |
 | `REFRESH_EVIDENCE_NOT_FOUND` | `UNAVAILABLE` | no evidence for that refresh, or the latest refresh recorded none |
 | `REFRESH_EVIDENCE_EXPIRED` | `UNAVAILABLE` | with `AT REFRESH`, the refresh ran before `spark.openivm.profile.retention` and was not the view's latest, so the refresh profile dropped its evidence |
 | `REFRESH_EVIDENCE_UNSUPPORTED` | `UNAVAILABLE` | evidence of an unknown format, or more than one row for the refresh |
