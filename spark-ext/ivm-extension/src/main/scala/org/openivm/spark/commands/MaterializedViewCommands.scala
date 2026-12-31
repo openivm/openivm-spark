@@ -14305,7 +14305,10 @@ case class RefreshMaterializedViewCommand(
             NetProjection.withoutCancelledImages(rows, columns)
           }
         else rows
-      def keyRows(source: String): DataFrame = netImages(source)(changedRows(source))
+      def keyRows(source: String): () => DataFrame = {
+        val rows = netImages(source)(changedRows(source))
+        () => rows
+      }
       // Netting reads every change row before it can drop one, and each statement or probe that reads the registered
       // view would net the whole feed again. The view reads one staged copy instead, which its first reader fills (#600).
       // Staging plans the whole feed, so a refresh that may still repair the changed keys alone waits for that decision:
@@ -14548,7 +14551,7 @@ case class RefreshMaterializedViewCommand(
         strictLookup && changeBatches.exists(b => nullableInputs.get(b.baseTable).exists(_ > 1)) && keyedLookupRows
       def applyScopedKeys(
           target: String,
-          feeds: Map[String, DataFrame],
+          feeds: Map[String, () => DataFrame],
           strategy: Option[String] = None,
           joinedOwner: Set[String] = Set.empty
       ): Seq[Row] = {
@@ -15209,7 +15212,7 @@ case class RefreshMaterializedViewCommand(
       )
         return applyScopedKeys(
           sqlIdent(dataTableId(name)),
-          changedInputs.keysIterator.map(s => s -> changedRows(s)).toMap
+          changedInputs.keysIterator.map(s => s -> (() => changedRows(s))).toMap
         )
 
       // -----------------------------------------------------------------------
@@ -15577,7 +15580,7 @@ case class RefreshMaterializedViewCommand(
             registeredCdfDeltaViews
               .get(b)
               .filter(v => tempViewShortNames.count(short => v.name.equalsIgnoreCase(s"openivm_delta_$short")) == 1)
-              .map(v => s -> spark.table(quoteCol(v.name)))
+              .map(v => s -> (() => spark.table(quoteCol(v.name))))
           }
           if (strictDistinctUnion) return applyScopedKeys(sqlIdent(name), registeredFeeds)
 

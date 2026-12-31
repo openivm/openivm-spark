@@ -4617,7 +4617,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       schemas: Map[String, StructType],
       locked: Map[String, CdfChangePropagation.ResolvedSource],
       batches: Map[String, CdfChangeBatch],
-      feeds: Map[String, DataFrame],
+      feeds: Map[String, () => DataFrame],
       layouts: Map[String, RefreshPolicyTransition.LayoutBatch],
       lookupInserts: Boolean,
       profile: RefreshProfile,
@@ -4634,6 +4634,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     lazy val read  = SourceReadColumns.of(analyzed)
     val offsets    = CdfWatermarkCatalog.getAll(spark, view, meta.sourceTables)
     val retracting = mutable.Set.empty[String]
+    val directLogs = DeltaTableVersion.deltaLogOptions(spark, capture.sources.map(_.name).filterNot(locked.contains))
     val starts = capture.sources.map { s =>
       val saved = meta.changeWatermarks.get(s.name).collect { case ChangeWatermark.DeltaVersion(v) => v }
       val start = saved.getOrElse(throw new Unproven("Missing window input watermark"))
@@ -4647,7 +4648,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       val log = locked
         .get(s.name)
         .map(_.log)
-        .orElse(DeltaTableVersion.deltaLogOption(spark, s.name))
+        .orElse(directLogs.get(s.name))
         .getOrElse(throw new Unproven("Missing Delta window input"))
       val layout = layouts.get(s.name).flatMap(_.projectedVersion).map { version =>
         val names = MvProjectionSource.outputNames(spark, s.name)
@@ -4700,6 +4701,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       meta.refreshType == RefreshTypeCode.SimpleProjection && meta.refreshPolicy == RefreshPolicy.IncrementalStrict
     val signedLookup = strictLookup && !spark.sessionState.conf.ignoreMissingFiles &&
       !spark.sessionState.conf.ignoreCorruptFiles
+    // Resolve ordinary feeds only where consumed: a byte-exact read replaces them for text keys.
     val signed = cut.sources.flatMap { source =>
       batches.get(source.name).map { batch =>
         val multiple = union && batch.endVersionInclusive - batch.startVersionExclusive > 1L
@@ -4709,11 +4711,11 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
           .readChanges(spark, source, projected(source), batch, locked, byteExact = true, staged = aged.get(batch))
         val rows: (DataFrame, Option[() => DataFrame]) =
           // A registered layout diff already contains only endpoint images.
-          if (layouts.contains(source.name)) (feeds(source.name), None)
+          if (layouts.contains(source.name)) (feeds(source.name)(), None)
           else if (multiple) (netUnionImages(changes, source.schema), None)
           else if (containsText(source.schema)) (netted(source, changes), Some(() => changes))
-          else if (signedLookup) (feeds(source.name), Some(() => changes))
-          else (feeds(source.name), None)
+          else if (signedLookup) (feeds(source.name)(), Some(() => changes))
+          else (feeds(source.name)(), None)
         source.name -> rows
       }
     }.toMap
@@ -4788,7 +4790,16 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     val window = meta.refreshType == RefreshTypeCode.WindowPartition
     val kind   = planner.kind
     try {
-      val stored = LocatedReplace.read(spark, meta.location, head)
+      val stored =
+        if (
+          spark.sparkContext.isLocal || spark.sessionState.conf.ignoreMissingFiles || spark.sessionState.conf.ignoreCorruptFiles
+        )
+          LocatedReplace.read(spark, meta.location, head)
+        else {
+          val pinned = RefreshStartHeads.read(spark, head)
+          CdfCreateSnapshots.verifyRead(pinned, target, meta.location, head.metadata.id, head.version)
+          pinned
+        }
       def verifyTarget(): Unit = {
         planner.cut.verify(spark)
         require(
