@@ -16,9 +16,11 @@ before a pass receive its outcome. Later requests require a follow-up pass;
 covered failures propagate and a later explicit request can retry. Fair pass
 admission prevents asynchronous work overtaking waiting synchronous requests.
 
-A local capture barrier drains in-flight state mutations and checkpoints
-each RocksDB shard, including its OpenIVM transaction manifests, as one
-coherent generation. Packing and upload run after the barrier is released,
+A local capture barrier checkpoints RocksDB shards, including their OpenIVM
+transaction manifests, as one coherent generation. Independent in-flight
+shards can retain their prior committed state; mutations without a proven
+independent cut are drained first (see [publication cuts](#publication-cuts)).
+Packing and upload run after the barrier is released,
 so later mutations can proceed. A generation under
 `.openivm-state-sync/snapshots/<generation>/` contains a `writer` marker
 with the writer lease's token and one of two payloads.
@@ -687,18 +689,14 @@ publication, and any other request for the next one. Disable this with
 `spark.openivm.stateSync.checkpoint.enabled=false`, which publishes a fresh
 generation for every synchronous request batch.
 
-Owned REFRESH admission holds the root barrier for the remainder of a command
-only after a recovery-state mutation. Read-only scopes and writes confined to
-the diagnostic `refresh_profile` and `refresh_sql_log` stores hold it during
-their operation, not during the command's later computation. A publication can
-therefore cover completed work while another command is still doing read-only
-work. Once a command has changed recovery state, subsequent reads or diagnostic
-writes do not release its barrier: capture still waits for its complete epoch.
-Replacement windows and covering-generation checks are unchanged. This does
-not remove waits behind a slow command that has already changed recovery state,
-or change V2/V3 archive selection and reader compatibility.
+Owned REFRESH admission tracks recovery-state writes through the command's
+complete epoch. Read-only scopes and writes confined to the diagnostic
+`refresh_profile` and `refresh_sql_log` stores hold the barrier during their
+operation, not during the command's later computation. Store-only writes can
+use the independent publication cuts below; arbitrary root writes retain the
+whole-epoch barrier.
 
-The driver counts state changes as they happen: a write to a RocksDB store, the
+The driver counts completed mutation epochs: a write to a RocksDB store, the
 creation or deletion of a store, and any other change made under the state
 barrier. Writes that change nothing, such as an empty batch, are not counted.
 A clock-independent view over Delta inputs keeps its recorded evaluation clock
@@ -744,6 +742,43 @@ V3 counts only the evidence captured by a trusted generation. If collection
 finds a missing object and the full repair fails, that evidence stays pending
 for the next command or the application-end drain. Evidence written after
 capture also stays pending, even when the publication succeeds.
+
+### Publication cuts
+
+`spark.openivm.stateSync.publicationCuts.enabled=true` (the default) lets a
+completed REFRESH publish without waiting for an unrelated admitted REFRESH
+that has already written its own RocksDB shards. This requires covered
+acknowledgment and the single-process RocksDB catalog. Guarded SQL keeps its
+existing barrier. Set the key to `false` to restore whole-mutation waiting;
+the V2/V3 formats, default format and reader compatibility are unchanged.
+
+The capture barrier freezes store operations while it selects a cut. It records
+all stores written by every unfinished command, and carries those stores' prior
+committed contents into the new generation, never their partial live contents.
+A command spanning several shards excludes all of them together. A newly
+created unfinished shard that was absent at the prior cut remains absent.
+Completed writes are captured together and their coverage is acknowledged only
+after the generation commits under the existing writer-lease fence.
+
+Exclusion is conservative: a completed mutation that wrote or read an active
+shard forces a wait. Catalog enumeration can prove a narrower dependency:
+the exact metadata it returned must equal the prior committed metadata. This
+allows metadata readers past a watermark-only mutation, but never past a changed
+metadata projection. Unknown root writes, replacement windows, missing baseline
+proof and overlapping mutations keep the original barrier.
+
+V2 retains one immutable local capture per active backup destination and copies
+excluded shards from it. V3 reuses the committed inventory's objects. Only a
+successfully committed local capture becomes the next baseline; an interrupted
+capture or upload cannot replace it. A fresh driver first establishes a full
+committed baseline. The previous retained capture is removed on replacement or
+application stop; crash recovery still uses only the remote committed generation.
+
+The publication-cut log identifies the active store paths considered for
+exclusion and the paths actually carried forward. `spark.backup.barrier_wait`
+measures any remaining conservative wait; `spark.backup.capture` includes
+constructing the coherent cut. A no-op or net-zero REFRESH does not wait for an
+unrelated admitted store mutation solely because that mutation is in flight.
 
 Buffered phase timings are local to the state directory (`_openivm/refresh_profile/local_phases`).
 V2, V3 and guarded SQL publications do not capture them. A cold restore keeps the
