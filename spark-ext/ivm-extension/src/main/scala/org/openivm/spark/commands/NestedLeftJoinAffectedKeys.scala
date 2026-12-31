@@ -471,14 +471,16 @@ private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with
     }.toSet
     val outputKeys =
       if (!hasHiddenKey) plan.output
-      else if (isCdf && directFact.isEmpty && observed.tail.exists(active)) hidden ++ plan.output
+      // A pinned fact still exposes its equality key even when the native
+      // scope is a row hash. Fact-only changes retain the signed bag path.
+      else if (isCdf && observed.tail.exists(active)) hidden ++ plan.output
       else hidden
     val (targetKey, baseKey) = outputKeys.iterator
       .flatMap { output =>
         baseAttribute(plan, output)
           .filter { a =>
-            val group = hasHiddenKey && (hidden.contains(output) || projectedGroup || innerKeys(a.exprId) ||
-              laterKeys(a.exprId))
+            val group = hasHiddenKey && (hidden.contains(output) ||
+              (directFact.isEmpty && (projectedGroup || innerKeys(a.exprId) || laterKeys(a.exprId))))
             val isKey =
               if (rowIdentity) hidden.contains(output)
               else group || compactBase || joinKeys(a.exprId) || physicalKey.exists(resolver(_, a.name))
