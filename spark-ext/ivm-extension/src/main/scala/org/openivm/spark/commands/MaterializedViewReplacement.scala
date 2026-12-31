@@ -88,6 +88,22 @@ private[spark] object MaterializedViewReplacement extends Logging {
   private val ManagedPinned = "_ivm_replace_pinned_view"
   private val ManagedFinal  = "_ivm_replace_final_view"
 
+  /** Fabric expands a generated wrapper's backing name at CREATE, but persists ALTER VIEW text verbatim.
+    * Reuse the registered reference: a two-part name inside the stored definition can be unreadable in a new session.
+    */
+  def managedBackingReference(spark: SparkSession, name: TableIdentifier): String = {
+    val public = SessionCatalogLookup.getTableMetadata(spark, name)
+    val plan   = org.apache.spark.sql.catalyst.parser.CatalystSqlParser.parsePlan(public.viewText.get)
+    val refs = plan.collectWithSubqueries { case r: org.apache.spark.sql.catalyst.analysis.UnresolvedRelation =>
+      r.multipartIdentifier
+    }
+    require(
+      refs.size == 1 && refs.head.last.equalsIgnoreCase(dataTableId(name).table),
+      "Unrecognized wrapper backing reference"
+    )
+    refs.head.map(s => s"`${s.replace("`", "``")}`").mkString(".")
+  }
+
   def prepareManaged(
       spark: SparkSession,
       before: Journal,
@@ -121,7 +137,14 @@ private[spark] object MaterializedViewReplacement extends Logging {
           "Wrapper changed before replacement"
         )
         val schema = spark.table(sqlIdent(before.name)).schema
-        val pinned = RefreshPolicyTransition.viewSql(spark, before.name, old, schema, Some(base))
+        val pinned = RefreshPolicyTransition.viewSql(
+          spark,
+          before.name,
+          old,
+          schema,
+          Some(base),
+          Some(managedBackingReference(spark, before.name))
+        )
         spark.sql(pinned).queryExecution.assertAnalyzed()
         Map(ManagedPinned -> pinned, ManagedFinal -> encode(before.copy(view = publicView)))
       }
@@ -1633,8 +1656,15 @@ private[spark] object MaterializedViewReplacement extends Logging {
 
   private def plain(id: TableIdentifier): TableIdentifier = TableIdentifier(id.table, id.database)
 
-  private def savedProperties(desc: CatalogTable): Map[String, String] =
-    desc.properties.filterNot { case (key, _) => key.startsWith("view.") || key == "transient_lastDdlTime" }
+  private def savedProperties(desc: CatalogTable): Map[String, String] = {
+    // Fabric supplies these read-only metastore attributes; even an ALTER VIEW AS changes its eTag and timestamp.
+    val fabric =
+      desc.properties.get("xCatalogTableType").contains("VIEW") && desc.properties.contains("xCatalogMetadataVersion")
+    desc.properties.filterNot { case (key, _) =>
+      key.startsWith("view.") || key == "transient_lastDdlTime" ||
+      (fabric && Set("eTag", "lastModifiedTime", "xCatalogTableType", "xCatalogMetadataVersion")(key))
+    }
+  }
 
   private def samePath(spark: SparkSession, a: String, b: String): Boolean = {
     val conf = spark.sessionState.newHadoopConf()

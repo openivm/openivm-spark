@@ -7608,7 +7608,9 @@ case class CreateMaterializedViewCommand(
           Some(
             MaterializedViewReplacement.SavedView(
               TableIdentifier(name.table, Some(name.database.getOrElse(spark.catalog.currentDatabase))),
-              select(sqlIdent(dataIdent)),
+              select(
+                if (inPlace) MaterializedViewReplacement.managedBackingReference(spark, name) else sqlIdent(dataIdent)
+              ),
               publicViewProperties,
               Seq(spark.catalog.currentDatabase)
             )

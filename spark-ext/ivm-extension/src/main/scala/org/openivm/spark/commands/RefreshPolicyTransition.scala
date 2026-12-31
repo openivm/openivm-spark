@@ -468,9 +468,10 @@ private[commands] object RefreshPolicyTransition {
       name: TableIdentifier,
       meta: MvMetadata,
       schema: StructType,
-      version: Option[Long]
+      version: Option[Long],
+      backingReference: Option[String] = None
   ): String = {
-    val backing = sqlIdent(dataTableId(MvCatalog.qualifiedName(spark, name)))
+    val backing = backingReference.getOrElse(sqlIdent(dataTableId(MvCatalog.qualifiedName(spark, name))))
     val reader  = spark.read.format("delta")
     val data    = version.fold(reader)(v => reader.option("versionAsOf", v.toString)).load(meta.location).schema
     val names   = PublicOutputNames.of(meta.properties)
