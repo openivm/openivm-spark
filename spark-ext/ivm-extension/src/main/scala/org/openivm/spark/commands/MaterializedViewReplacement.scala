@@ -80,8 +80,8 @@ private[spark] object MaterializedViewReplacement extends Logging {
     */
   val RetireKey: String = "_ivm_replace_retire_v1"
 
-  private val ManagedBase  = "_ivm_replace_managed_base_version"
-  private val ManagedToken = "_ivm_replace_managed_token"
+  private val ManagedBase       = "_ivm_replace_managed_base_version"
+  private val ManagedReceiptKey = "_ivm_replace_managed_receipt"
 
   private val ManagedCommits = "_ivm_replace_managed_commits"
 
@@ -106,10 +106,10 @@ private[spark] object MaterializedViewReplacement extends Logging {
     val pending = next.copy(
       location = path,
       properties = next.properties ++ Map(
-        JournalKey     -> encode(before),
-        ManagedBase    -> base.toString,
-        ManagedToken   -> token,
-        ManagedCommits -> expected.commits.mkString(",")
+        JournalKey        -> encode(before),
+        ManagedBase       -> base.toString,
+        ManagedReceiptKey -> token,
+        ManagedCommits    -> expected.commits.mkString(",")
       )
     )
     MvCatalog.upsert(spark, pending)
@@ -127,7 +127,7 @@ private[spark] object MaterializedViewReplacement extends Logging {
     )
     val next  = pending.properties(MvMetadata.TargetDeltaTableIdKey)
     val base  = pending.properties(ManagedBase).toLong
-    val token = pending.properties(ManagedToken)
+    val token = pending.properties(ManagedReceiptKey)
     require(
       journal.tables == Seq(journal.name -> destination) && journal.view.isEmpty &&
         journal.newPaths.size == 1 && destination == pending.location && !samePath(spark, stage, destination) &&
@@ -183,7 +183,7 @@ private[spark] object MaterializedViewReplacement extends Logging {
     spark.catalog.refreshTable(sqlIdent(journal.name))
     CommandConcurrencyInjection.maybeAfterReplaceRegistration()
     val cleared =
-      pending.copy(properties = pending.properties -- Seq(JournalKey, ManagedBase, ManagedToken, ManagedCommits))
+      pending.copy(properties = pending.properties -- Seq(JournalKey, ManagedBase, ManagedReceiptKey, ManagedCommits))
     OpenIvmStateBarrier.withMutation(spark) {
       CdfWatermarkCatalog.removeForView(spark, metaName(pending.name))
       CreatePublicationLedger.record(spark, destination, next)
