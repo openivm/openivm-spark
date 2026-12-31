@@ -181,7 +181,7 @@ class StoredRowsChangedCdfSpec extends IvmParitySpecBase("stored-rows-changed") 
     val before  = (backingVersion(strict), meta(strict))
     val refused = intercept[DeltaInputRefresh.UnprovenTarget](refreshMv(strict))
     refused.getMessage should include("historical CDF text cut")
-    refused.getMessage should include("SET REFRESH POLICY AUTO")
+    refused.getMessage should include("RESUME INPUTS FROM CURRENT SNAPSHOT")
     (backingVersion(strict), meta(strict)) shouldBe before
 
     sql(s"INSERT INTO $src VALUES (6, 'a', 0.5555555555)")

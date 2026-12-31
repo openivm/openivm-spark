@@ -309,7 +309,9 @@ and an `INCREMENTAL STRICT` refusal names `policy_layout_unavailable` or
 If required history is already missing, an `AUTO` or `INCREMENTAL` view
 recomputes from the current source snapshots and re-baselines the source, with outcome
 `full_refresh_executed` and reason `cdf_rebaseline`; later refreshes are
-incremental again. `INCREMENTAL STRICT` refuses without writing; see
+incremental again. `INCREMENTAL STRICT` refuses missing CDF history without
+writing (`OPENIVM_INPUT_REBASELINE_REQUIRED`, SQLSTATE `55000`). Use
+`REFRESH MATERIALIZED VIEW ... FULL` to rebuild once and keep the policy. See
 [Opt-in STRICT correctness repair](#opt-in-strict-correctness-repair).
 Log cleanup can remove the commit of the source version a view consumed
 while it keeps every later commit. A view that reads the source's rows at
@@ -322,7 +324,7 @@ remaining checkpoint rebuilds; their change rows are then read from the
 collected snapshot, as after `delta.deletedFileRetentionDuration`.
 If `VACUUM` removes a required file while the aged feed is being staged,
 the attempt fails without changing the view or consuming the range under
-either policy. Retry under `AUTO` to recover. Once staged, the change rows
+either policy. Use `REFRESH MATERIALIZED VIEW ... FULL` to recover. Once staged, the change rows
 do not depend on the original files.
 
 A view a `STRING` input feeds also proves that the rows it stores are the rows
@@ -1351,11 +1353,9 @@ new baseline; it does not claim the missing signed interval was consumed,
 and the next new change remains incremental. `STRICT`, ineligible `AUTO`
 cases, or unreadable captured snapshots fail with an actionable view, input
 and version-range error without advancing target rows or source cursors.
-Under a policy other than `AUTO`, the error also names
-`ALTER MATERIALIZED VIEW ... SET REFRESH POLICY AUTO`, so the next refresh
-can attempt that recovery once. A subscription returns to its earlier policy
-after that refresh (see
-[Policy switches of a subscription](#policy-switches-of-a-subscription)).
+For an exact subscription, `OPENIVM_INPUT_REBASELINE_REQUIRED` (SQLSTATE
+`55000`) names `ALTER MATERIALIZED VIEW ... RESUME INPUTS FROM CURRENT SNAPSHOT`.
+This rebuilds once from current snapshots without changing the refresh policy.
 
 For a `cdf` input, an accepted interval older than the input's
 `delta.deletedFileRetentionDuration` stays incremental if its required
@@ -1957,7 +1957,7 @@ snapshots, with the same eligibility as the history rebuild above, and never
 reads the commits made while the feed was off. It reports
 `outcome=correctness_repair_executed` and `reason=delta_input_history_rebuilt`.
 `INCREMENTAL STRICT` and `INCREMENTAL` refuse and name `ALTER MATERIALIZED VIEW
-... SET REFRESH POLICY AUTO`. A `log` input reads each commit's added and
+... RESUME INPUTS FROM CURRENT SNAPSHOT`. A `log` input reads each commit's added and
 removed files, never its change feed, so a commit that only turns the feed on
 or off, with any writer protocol upgrade Delta makes for it, is maintenance.
 Its views stay incremental under every policy, `INCREMENTAL STRICT` included,
@@ -2050,12 +2050,10 @@ later changes stay incremental. If that refresh stops after its commit, the next
 refresh publishes the rebuild without writing again; if it stops before, the
 next refresh rebuilds again. `INCREMENTAL STRICT` and `INCREMENTAL` refuse with
 `state_lag` before advancing any cursor or target row. The error names the first
-unproven version and the recovery: `ALTER MATERIALIZED VIEW ... SET REFRESH
-POLICY AUTO`, whose next refresh rebuilds the view and after which `SET REFRESH
-POLICY` restores the earlier policy, or `DROP MATERIALIZED VIEW` and `CREATE`
-when a rebuild cannot reproduce the subscription, for example with a managed
-input. `ALTER MATERIALIZED VIEW ... RESUME INPUTS FROM CURRENT SNAPSHOT`
-rebuilds it once under its own policy. While the change feed
+unproven version. For `OPENIVM_INPUT_REBASELINE_REQUIRED` (SQLSTATE `55000`),
+`ALTER MATERIALIZED VIEW ... RESUME INPUTS FROM CURRENT SNAPSHOT` rebuilds
+once under the existing policy. If the subscription cannot be reproduced,
+the error names `DROP MATERIALIZED VIEW` and `CREATE` instead. While the change feed
 of the view's own table is disabled, refresh refuses under every policy because
 consumers read that feed. Enable it again; the next refresh treats the disabled
 range as `state_lag`. A change of the table's columns, such as `ALTER TABLE ...
@@ -2072,8 +2070,8 @@ under each of them a refresh reads the same changes of the same inputs and
 proves its inputs and its own table, and only `AUTO` rebuilds the view when that
 proof fails. So a switch to `AUTO` is always accepted, and a switch to
 `INCREMENTAL` or `INCREMENTAL STRICT` needs the view's own Delta table to hold
-the rows its last refresh recorded. After a `state_lag` refusal, set `AUTO`,
-refresh once so it rebuilds the view, then set the earlier policy again.
+the rows its last refresh recorded. After a `state_lag` refusal, use `RESUME INPUTS
+FROM CURRENT SNAPSHOT` to rebuild without switching policies.
 `INCREMENTAL STRICT` also refuses a definition it refuses at CREATE, such as one
 whose rows depend on how ties are broken.
 

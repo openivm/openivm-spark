@@ -141,8 +141,7 @@ class DeltaInputTargetContinuitySpec extends IvmParitySpecBase("delta-input-targ
     val error  = intercept[IllegalStateException](view.refresh())
     error.getMessage should include("state_lag")
     error.getMessage should include(cause)
-    error.getMessage should include(s"ALTER MATERIALIZED VIEW ${view.mv} SET REFRESH POLICY AUTO")
-    error.getMessage should include(s"SET REFRESH POLICY $policy after that refresh restores its policy")
+    error.getMessage should include(s"ALTER MATERIALIZED VIEW ${view.mv} RESUME INPUTS FROM CURRENT SNAPSHOT")
     view.progress() shouldBe before
     val full = intercept[AnalysisException](sql(s"ALTER MATERIALIZED VIEW ${view.mv} SET REFRESH POLICY FULL"))
     full.getMessage should include(RefreshPolicyTransition.SubscriptionErrorClass)
@@ -188,10 +187,22 @@ class DeltaInputTargetContinuitySpec extends IvmParitySpecBase("delta-input-targ
     }
   }
 
-  it("refuses a STRICT view after a RESTORE of its own table until SET REFRESH POLICY AUTO rebuilds it, then returns") {
+  it("resumes a STRICT view after a RESTORE of its own table without changing policy") {
     val view = new Lookup("restore_strict", "REFRESH POLICY INCREMENTAL STRICT")
     view.restorePrevious()
-    refusedUntilAuto(view, "RESTORE", "INCREMENTAL STRICT")
+    view.change(1)
+    val before = view.progress()
+    val error = intercept[DeltaInputRefresh.UnprovenTarget](view.refresh())
+    val typed = error.asInstanceOf[org.apache.spark.SparkThrowable]
+    SparkCommandCompat.errorCondition(typed) shouldBe Some("OPENIVM_INPUT_REBASELINE_REQUIRED")
+    typed.getSqlState shouldBe "55000"
+    val remedy = s"ALTER MATERIALIZED VIEW ${view.mv} RESUME INPUTS FROM CURRENT SNAPSHOT"
+    error.getMessage should (include("state_lag") and include("RESTORE") and include(remedy))
+    view.progress() shouldBe before
+    sql(remedy)
+    policyOf(view) shouldBe RefreshPolicy.IncrementalStrict
+    view.correct()
+    view.consistent()
   }
 
   it("rebuilds AUTO views once after the change feed of their own table was turned off and on") {
