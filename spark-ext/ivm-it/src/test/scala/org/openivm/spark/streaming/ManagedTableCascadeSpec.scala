@@ -44,7 +44,9 @@ class LocalDependencyCascadeSpec extends AnyFunSpec with StreamingSqlTestSupport
         spark.catalog.tableExists(s"$db.z") shouldBe false
         assertFramesBagEqual(spark.table(p), spark.sql("SELECT 2 AS id"))
       } else
-        spark.sql(if (operation == "direct") s"DROP MATERIALIZED VIEW $db.m" else s"DROP STREAMING TABLE $p").collect()
+        spark
+          .sql(if (operation == "direct") s"DROP MATERIALIZED VIEW $db.m CASCADE" else s"DROP STREAMING TABLE $p")
+          .collect()
       MvCatalog.lookupStored(spark, name) shouldBe empty
       MvCatalog.lookupStored(spark, child.name) shouldBe empty
       spark.catalog.tableExists(s"$db.n") shouldBe false
@@ -112,7 +114,7 @@ class LocalDependencyCascadeSpec extends AnyFunSpec with StreamingSqlTestSupport
       spark.sql(s"CREATE TABLE ${source}_alias USING DELTA LOCATION '$path'").collect()
       spark.sql(s"CREATE MATERIALIZED VIEW $child AS SELECT id FROM ${source}_alias").collect()
     }
-    spark.sql("DROP MATERIALIZED VIEW local_alias_a").collect()
+    spark.sql("DROP MATERIALIZED VIEW local_alias_a CASCADE").collect()
     Seq("local_alias_b", "local_alias_c", "local_alias_d").foreach(name =>
       spark.catalog.tableExists(name) shouldBe false
     )
@@ -237,7 +239,7 @@ class ManagedTableCascadeSpec extends AnyFunSpec with StreamingSqlTestSupport {
         )
         .collect()
 
-      spark.sql("DROP MATERIALIZED VIEW managed_mv_chain_a").collect()
+      spark.sql("DROP MATERIALIZED VIEW managed_mv_chain_a CASCADE").collect()
 
       Seq("managed_mv_chain_a", "managed_mv_chain_b", "managed_mv_chain_c").foreach { name =>
         spark.catalog.tableExists(name) shouldBe false
@@ -274,7 +276,7 @@ class ManagedTableCascadeSpec extends AnyFunSpec with StreamingSqlTestSupport {
         )
         .collect()
 
-      spark.sql("DROP MATERIALIZED VIEW managed_mv_diamond_a").collect()
+      spark.sql("DROP MATERIALIZED VIEW managed_mv_diamond_a CASCADE").collect()
 
       Seq(
         "managed_mv_diamond_a",
@@ -383,7 +385,7 @@ class ManagedTableCascadeSpec extends AnyFunSpec with StreamingSqlTestSupport {
         .collect()
 
       val refused = intercept[org.apache.spark.sql.AnalysisException] {
-        spark.sql("DROP MATERIALIZED VIEW managed_mv_replacement_parent").collect()
+        spark.sql("DROP MATERIALIZED VIEW managed_mv_replacement_parent CASCADE").collect()
       }
       refused.getMessage should include("managed_mv_replacement_child")
       MvCatalog.lookup(spark, parentId) shouldBe None
@@ -467,7 +469,7 @@ class ManagedTableCascadeSpec extends AnyFunSpec with StreamingSqlTestSupport {
       )
       process(child)
 
-      spark.sql("DROP MATERIALIZED VIEW managed_mv_stream_parent").collect()
+      spark.sql("DROP MATERIALIZED VIEW managed_mv_stream_parent CASCADE").collect()
 
       spark.catalog.tableExists("managed_mv_stream_parent") shouldBe false
       spark.catalog.tableExists("managed_mv_stream_child") shouldBe false
@@ -537,7 +539,7 @@ class ManagedTableCascadeSpec extends AnyFunSpec with StreamingSqlTestSupport {
       StreamingDependencyCatalog.removeTargetRecordForTesting(spark, childIdentity)
 
       an[org.apache.spark.sql.AnalysisException] should be thrownBy {
-        spark.sql("DROP MATERIALIZED VIEW managed_mv_corrupt_parent").collect()
+        spark.sql("DROP MATERIALIZED VIEW managed_mv_corrupt_parent CASCADE").collect()
       }
 
       spark.catalog.tableExists("managed_mv_corrupt_parent") shouldBe true

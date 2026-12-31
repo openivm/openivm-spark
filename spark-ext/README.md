@@ -83,10 +83,22 @@ window and left-join repairs when the target snapshot and measured output
 fit the smaller of the file-open and scan-partition byte budgets and Delta
 collects file row counts. Small distributed left-join repairs can also use
 row positions on deletion-vector targets when Delta supports persistent
-merge vectors and metadata row indexes.
+merge vectors and metadata row indexes. When persistent merge vectors are
+disabled, a compact whole-key repair can use copy-on-write on a vector-capable
+table only if no active file has a deletion vector.
 Survivors are rewritten as data, not as changes. A bounded replacement and
 its change feed are still published in one Delta commit; larger or unsupported
 rewrites keep using Delta MERGE.
+
+For a compact distributed `ROW_NUMBER() = 1` repair, an existing partition
+can carry its unchanged lookup rows forward when only its integer descending
+order value advances. The input must be insert-only, the integer partition
+key and order must both be exposed, and no other output or later join may
+depend on the winner's other fields. Missing partitions, null comparisons or
+incomplete bounded replies retain the ordinary partition repair.
+During strict left-join discovery, a large integer lookup restricted by all
+keys of a small, unchanged preserved input can supply the same join's
+current matches during repair. A changed key subset alone is not sufficient.
 
 For strict incremental projections with a single left join on a published
 equality key, a change to only the lookup table can identify affected keys

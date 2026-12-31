@@ -1,7 +1,15 @@
 package org.openivm.spark.common.rocksdb
 
 import org.openivm.spark.commands.CommandConcurrencyInjection
-import org.openivm.spark.common.{FeatureGate, OpenIvmStatePaths, RefreshProfileCatalog, RefreshProfileRow}
+import org.apache.spark.sql.catalyst.TableIdentifier
+import org.openivm.spark.common.{
+  CdfWatermarkCatalog,
+  FeatureGate,
+  MvCatalog,
+  OpenIvmStatePaths,
+  RefreshProfileCatalog,
+  RefreshProfileRow
+}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 import java.io.File
@@ -53,8 +61,15 @@ class StateSyncReadAdmissionSpec extends IvmParitySpecBase("state-sync-read-admi
       Seq(RefreshProfileRow(prefix, prefix, new Timestamp(System.currentTimeMillis()), 0, "admission", 0L, "probe"))
     )
 
-  private def exercise(prefix: String, durable: Boolean)(beforePause: => Unit): Unit = {
+  private def exercise(prefix: String, durable: Boolean, fastMode: String = "changed")(beforePause: => Unit): Unit = {
     create(prefix)
+    if (fastMode != "changed") {
+      refreshMv(s"${prefix}_fast")
+      if (fastMode == "net_zero") {
+        sql(s"INSERT INTO ${prefix}_fast_src VALUES (3, 30)")
+        sql(s"DELETE FROM ${prefix}_fast_src WHERE id = 3")
+      }
+    }
     receipts.clear()
     val parked                        = new CountDownLatch(1)
     val release                       = new CountDownLatch(1)
@@ -139,6 +154,19 @@ class StateSyncReadAdmissionSpec extends IvmParitySpecBase("state-sync-read-admi
         ()
       }
       diagnostic("ssra_dirty")
+    }
+  }
+
+  Seq("changed", "noop", "net_zero").foreach { mode =>
+    it(s"acknowledges $mode refreshes while an unrelated refresh has written its watermark shard") {
+      val prefix     = s"ssra_cut_$mode"
+      var registered = ""
+      exercise(prefix, durable = false, fastMode = mode) {
+        val name = MvCatalog.lookup(spark, TableIdentifier(s"${prefix}_slow")).get.name
+        registered = name.database.fold(name.identifier)(db => s"$db.${name.identifier}")
+        CdfWatermarkCatalog.put(spark, registered, "cut_probe", 91L)
+      }
+      CdfWatermarkCatalog.get(spark, registered, "cut_probe") shouldBe Some(91L)
     }
   }
 }

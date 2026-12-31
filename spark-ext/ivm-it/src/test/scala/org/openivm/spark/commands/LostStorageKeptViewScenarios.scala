@@ -117,7 +117,9 @@ abstract class LostStorageKeptViewScenarios extends IvmParitySpecBase("lost-stor
   it("releases a view whose backing table went with its storage while its public view remains, and its readers") {
     build("default.lsp_b", "default.lsp_b_big")
     val original = lose("default.lsp_b_sum", backing = true)
-    dropped(sql("DROP MATERIALIZED VIEW default.lsp_b_sum").collect()) shouldBe Seq("materialized" -> "lsp_b_big")
+    dropped(sql("DROP MATERIALIZED VIEW default.lsp_b_sum CASCADE").collect()) shouldBe Seq(
+      "materialized" -> "lsp_b_big"
+    )
     Seq("lsp_b_sum", "lsp_b_big").foreach { view =>
       withClue(view) {
         registered(s"default.$view") shouldBe false
@@ -214,7 +216,7 @@ abstract class LostStorageKeptViewScenarios extends IvmParitySpecBase("lost-stor
     build("default.lsp_h", "default.lsp_h_big")
     val original = lose("default.lsp_h_sum", backing = true)
     val remedy =
-      "Run DROP MATERIALIZED VIEW `default`.`lsp_h_sum`, which also drops the views and streaming tables that read " +
+      "Run DROP MATERIALIZED VIEW `default`.`lsp_h_sum` CASCADE, which also drops the views and streaming tables that read " +
         "it, and CREATE them again"
     val own = intercept[IllegalStateException](refreshMv("default.lsp_h_sum")).getMessage
     own should include(s"no Delta table is at ${original.location}")
@@ -223,7 +225,9 @@ abstract class LostStorageKeptViewScenarios extends IvmParitySpecBase("lost-stor
     reader should include("cannot read upstream materialized view `default`.`lsp_h_sum`")
     reader should endWith(remedy)
     rows("default.lsp_h_sum") shouldBe Seq(original)
-    dropped(sql("DROP MATERIALIZED VIEW default.lsp_h_sum").collect()) shouldBe Seq("materialized" -> "lsp_h_big")
+    dropped(sql("DROP MATERIALIZED VIEW default.lsp_h_sum CASCADE").collect()) shouldBe Seq(
+      "materialized" -> "lsp_h_big"
+    )
     create("default.lsp_h", "default.lsp_h_big")
     exact("default.lsp_h", "default.lsp_h_big")
   }

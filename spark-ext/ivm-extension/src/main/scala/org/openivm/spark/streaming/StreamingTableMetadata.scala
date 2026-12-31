@@ -2693,7 +2693,7 @@ object StreamingTableMetadata {
     }
   }
 
-  private[streaming] def writeReplacingAtomically(spark: SparkSession, path: Path, bytes: Array[Byte]): Unit = {
+  private[spark] def writeReplacingAtomically(spark: SparkSession, path: Path, bytes: Array[Byte]): Unit = {
     val parent = path.getParent
     if (parent == null)
       StreamingTableErrors.invalid(s"Cannot replace metadata without a parent directory: $path")

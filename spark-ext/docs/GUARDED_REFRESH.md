@@ -12,7 +12,12 @@ The 32-character MD5 is the existing
 from its exact UTF-8 compiled SQL. Under the refresh locks, OpenIVM checks the
 stored and live properties and validates the live target ownership before
 running the ordinary refresh. A mismatch or invalid target fails; only a name
-with neither a registered MV nor a live relation returns `absent`.
+with neither a registered MV nor a live relation can return `absent`.
+A dependent removed by a managed cascade instead raises `OPENIVM_CASCADE_DROPPED`
+with the root and operation ID, even after the root is recreated. Recreate the
+missing models root first. The receipt lives under `_openivm-cascade-drops-v1` in the OpenIVM work root, outside the dropped data. A live registration takes precedence; directly dropping the rebuilt model clears its old receipt. Ordinary unguarded refresh still fails with
+`TABLE_OR_VIEW_NOT_FOUND` (42P01). Treat `absent` as a request to create, never
+as a successful refresh: older engines did not record cascade removals.
 Guarded refresh also requires the physical Delta table ID recorded by CREATE;
 legacy MVs without this identity fail closed and remain usable through the
 ordinary refresh path. An ordinary refresh of an MV that records this ID fails
@@ -182,7 +187,7 @@ accepts, and no other view or streaming table reads the view: `VACUUM` deletes
 the files a later `OPTIMIZE` retired, `RESTORE` never downgrades a protocol,
 cannot undo column mapping such as `delta.columnMapping.mode` set to `name`,
 and leaves readers unable to read the view's change feed across the change.
-For a view with readers it names `DROP MATERIALIZED VIEW`, which also drops
+For a view with readers it names `DROP MATERIALIZED VIEW ... CASCADE`, which also drops
 them, and `CREATE`. A `CREATE OR REPLACE` that restates the definition also
 rebuilds a view without readers; one with readers refuses before it writes and
 names the same recovery. For a view without a backing table,

@@ -229,7 +229,7 @@ class StreamingDependencyRecoverySpec extends StreamingDependencySpecBase("strea
       MvCatalog.lookupStored(spark, child) shouldBe Some(stale)
       assertMvCorrect("sdr_lost_parent", "SELECT 1 AS id")
       fs.rename(saved, proof) shouldBe true
-      sql("DROP MATERIALIZED VIEW sdr_lost_parent").collect()
+      sql("DROP MATERIALIZED VIEW sdr_lost_parent CASCADE").collect()
       restore()
       MvCatalog.lookupStored(spark, child) shouldBe empty
       MvCatalog.lookupStored(spark, TableIdentifier("sdr_lost_parent")) shouldBe empty
@@ -247,7 +247,7 @@ class StreamingDependencyRecoverySpec extends StreamingDependencySpecBase("strea
       sql("CREATE MATERIALIZED VIEW sdr_tree_d AS SELECT id FROM sdr_tree_c")
       val keys = Seq("sdr_tree_p", "sdr_tree_c", "sdr_tree_d").map(n => TableIdentifier(n))
       OpenIvmStateSync.backupNow(spark)
-      val drop = "DROP MATERIALIZED VIEW IF EXISTS default.sdr_tree_p"
+      val drop = "DROP MATERIALIZED VIEW IF EXISTS default.sdr_tree_p CASCADE"
       failPublication(drop)
       MaterializedDropProofs.targets(warehouseDir) shouldBe keys.map(_.table).toSet
       keys.foreach(k => spark.catalog.tableExists(k.table) shouldBe false)
@@ -271,6 +271,11 @@ class StreamingDependencyRecoverySpec extends StreamingDependencySpecBase("strea
       MaterializedDropProofs.targets(warehouseDir) shouldBe empty
       restore()
       keys.foreach(k => MvCatalog.lookupStored(spark, k) shouldBe empty)
+      def guarded(view: String) =
+        sql(s"REFRESH MATERIALIZED VIEW $view EXPECT QUERY HASH '0123456789abcdef0123456789abcdef' IF EXISTS").head()
+      guarded("sdr_tree_other.sdr_tree_d").getString(0) shouldBe "absent"
+      val removed = intercept[org.openivm.spark.commands.OpenIvmCascadeDroppedException](guarded("default.sdr_tree_d"))
+      removed.root should include("sdr_tree_p")
     } finally spark.conf.set(archive, original)
   }
 
@@ -283,7 +288,7 @@ class StreamingDependencyRecoverySpec extends StreamingDependencySpecBase("strea
       val original = MvCatalog.lookupStored(spark, key).get
       runStream(s"CREATE STREAMING TABLE ${name}_child AS SELECT id FROM STREAM $name")
       val child = target(s"${name}_child")
-      failPublication(s"DROP MATERIALIZED VIEW default.$name", onCommit = 2)
+      failPublication(s"DROP MATERIALIZED VIEW default.$name CASCADE", onCommit = 2)
       restore()
       MvCatalog.lookupStored(spark, key) shouldBe Some(original)
       StreamingDependencyCatalog.lookup(spark, child.identity) should not be empty
@@ -298,7 +303,7 @@ class StreamingDependencyRecoverySpec extends StreamingDependencySpecBase("strea
         sql(s"DROP TABLE $name")
       }
       val retry = if (qualified) s"default.$name" else s"IF EXISTS $name"
-      sql(s"DROP MATERIALIZED VIEW $retry")
+      sql(s"DROP MATERIALIZED VIEW $retry CASCADE")
       restore()
       MvCatalog.lookupStored(spark, key) shouldBe empty
       StreamingDependencyCatalog.lookup(spark, child.identity) shouldBe empty
