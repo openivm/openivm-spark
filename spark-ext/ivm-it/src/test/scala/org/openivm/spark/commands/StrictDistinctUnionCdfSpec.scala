@@ -224,7 +224,8 @@ class StrictDistinctUnionCdfSpec extends IvmParitySpecBase("strict-distinct-unio
     sql(s"CREATE MATERIALIZED VIEW $view $strict AS $query")
     spark.conf.set(FeatureGate.StrictRepairEnabledKey, "true")
     try {
-      sql("INSERT OVERWRITE TABLE sdu_changes VALUES ('yellow')")
+      sql("TRUNCATE TABLE sdu_changes")
+      sql("INSERT INTO sdu_changes VALUES ('yellow')")
       guarded(view).getAs[String]("reason") shouldBe "strict_repair:source_replaced"
       assertMvCorrect(view, query)
       val version = mvDataVersion(view)

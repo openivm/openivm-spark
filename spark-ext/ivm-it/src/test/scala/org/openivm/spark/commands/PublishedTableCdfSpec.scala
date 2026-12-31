@@ -21,6 +21,47 @@ class PublishedTableCdfSpec extends IvmParitySpecBase("published-table") with Cd
   private def adopt(name: String, table: String, query: String): String =
     publish(name, table, query, s",'openivm.publish.takeover'='${guard(table)}'")
 
+  it("applies a stable publication feed and full-table WRITE to a STRICT grouped reader") {
+    val src       = "pub727_events"
+    val out       = "pub727_days"
+    val publisher = "pub727_publisher"
+    val reader    = "pub727_reader"
+    val cdf       = "TBLPROPERTIES ('delta.enableChangeDataFeed'='true')"
+    sql(s"CREATE TABLE $src (day DATE, v INT) USING DELTA $cdf")
+    sql(s"INSERT INTO $src VALUES (DATE '2024-01-01', 2), (DATE '2024-01-01', 2)")
+    val projected = s"SELECT day, v FROM $src"
+    sql(s"CREATE TABLE $out USING DELTA $cdf AS $projected")
+    sql(adopt(publisher, out, projected))
+    val body = s"SELECT day, SUM(v) AS total FROM $out GROUP BY day"
+    sql(s"CREATE MATERIALIZED VIEW $reader REFRESH POLICY INCREMENTAL STRICT AS $body")
+    def consume(): Unit = {
+      refreshMv(reader)
+      assertMvCorrect(reader, body)
+    }
+    val baseline = mvDataVersion(reader)
+    refreshMv(publisher)
+    consume()
+    mvDataVersion(reader) shouldBe baseline
+    Seq(
+      s"INSERT INTO $src VALUES (DATE '2024-01-02', 4)",
+      s"UPDATE $src SET v=7 WHERE day=DATE '2024-01-01'",
+      s"DELETE FROM $src WHERE day=DATE '2024-01-02'"
+    ).foreach { statement =>
+      sql(statement)
+      refreshMv(publisher)
+      consume()
+    }
+    sql(s"DROP MATERIALIZED VIEW $publisher")
+    sql(s"INSERT OVERWRITE TABLE $out VALUES (DATE '2024-01-03', 6), (DATE '2024-01-03', 6)")
+    consume()
+    val version = mvDataVersion(reader)
+    sql(s"DROP TABLE $out")
+    sql(s"CREATE TABLE $out (day DATE, v INT) USING DELTA $cdf")
+    intercept[Exception](refreshMv(reader)).getMessage should include("INCREMENTAL STRICT")
+    mvDataVersion(reader) shouldBe version
+    assertMvCorrect(reader, "SELECT DATE '2024-01-03' AS day, 12L AS total")
+  }
+
   it("#564 projects public rows, advances an idle receipt without files, and only appends the new rows") {
     sql("CREATE TABLE pub564_src(k INT,v STRING) USING DELTA")
     sql("INSERT INTO pub564_src VALUES (1,'a'),(2,NULL)")

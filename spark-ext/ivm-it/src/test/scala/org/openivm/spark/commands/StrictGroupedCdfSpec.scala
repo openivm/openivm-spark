@@ -351,14 +351,15 @@ class StrictGroupedCdfSpec extends IvmParitySpecBase("strict-grouped") with CdfM
     state(view) shouldBe before
   }
 
-  it("allows opt-in repair for a verified overwrite but not for a change feed gap") {
+  it("allows opt-in repair for a truncate but not for a change feed gap") {
     seed("sg_gap", "sg_gap")
     val body = query("sg_gap")
     val view = "sg_guard"
     sql(s"CREATE MATERIALIZED VIEW $view $strict AS $body")
     spark.conf.set(FeatureGate.StrictRepairEnabledKey, "true")
     try {
-      sql("INSERT OVERWRITE TABLE sg_gap_codes VALUES ('k4')")
+      sql("TRUNCATE TABLE sg_gap_codes")
+      sql("INSERT INTO sg_gap_codes VALUES ('k4')")
       val reset = guarded(view)
       reset.getAs[String]("outcome") shouldBe "correctness_repair_executed"
       reset.getAs[String]("reason") shouldBe "strict_repair:source_replaced"
