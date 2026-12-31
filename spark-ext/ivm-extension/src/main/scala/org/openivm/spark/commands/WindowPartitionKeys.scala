@@ -82,10 +82,15 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
   val IncrementalSettingsKey = "_ivm_incremental_sql_settings"
   val SettingsKeys           = Seq(SettingsKey, IncrementalSettingsKey, WindowSettingsKey)
 
+  private val ZoneKey = "spark.sql.session.timeZone"
+  private val ProjectionOnly = Set(
+    "spark.sql.parser.escapedStringLiterals",
+    "spark.sql.datetime.java8API.enabled",
+    "spark.sql.legacy.sizeOfNull"
+  )
+
   // Spark 4.1 registers a public default lazily, even during SHOW REFRESH SQL.
   // Write the effective value; also recognize older cuts captured before registration.
-  private val ZoneKey = "spark.sql.session.timeZone"
-
   private def settingsInputs(spark: SparkSession, query: Option[LogicalPlan] = None): Iterator[Map[String, String]] = {
     val ignored   = query.fold(Set.empty[String])(plan => SqlSettingsDigestInput.unusedCatalogOptions(spark, Seq(plan)))
     val effective = SqlSettingsDigestInput.effective(spark, ignored)
@@ -159,12 +164,26 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       def matches(candidate: Map[String, String]) =
         baseline == digest(spark, candidate, ignoreBinaryStyle = false) ||
           (baseline == digest(spark, candidate, ignoreBinaryStyle = true) && !formatsBinary(query))
-      matches(input) || (matches(input - ZoneKey) && independentOfZone(query))
+      matches(input) || (matches(input - ZoneKey) && independentOfZone(query)) ||
+      (matches(input - ZoneKey -- ProjectionOnly) && directColumns(query))
     }
 
   /** Recorded settings keys that this session does not reproduce. */
   def driftedSettings(spark: SparkSession, properties: Map[String, String], query: => LogicalPlan): Set[String] =
     SettingsKeys.filter(key => properties.get(key).exists(saved => !matchesSettings(spark, saved, query))).toSet
+
+  // Projecting Delta columns reads no string literals, calls no size function and does not convert
+  // a date through the external Java Row API. Restrict the exemption to a single bare input.
+  private def directColumns(plan: LogicalPlan): Boolean = plan match {
+    case Project(columns, child) =>
+      columns.forall {
+        case _: Attribute | Alias(_: Attribute, _) => true
+        case _                                     => false
+      } && directColumns(child)
+    case alias: SubqueryAlias                                          => directColumns(alias.child)
+    case _: org.apache.spark.sql.execution.datasources.LogicalRelation => true
+    case _                                                             => false
+  }
 
   // Only exempt the zone for a closed set of expressions on both plans. In particular a parsed
   // TIMESTAMP literal already embeds the zone, without a TimeZoneAwareExpression in the plan.
@@ -200,12 +219,15 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       }
       // A refresh judges the style on its own plan. Keep it whenever either plan
       // renders binary values as text, so the full digest still matches.
-      val input      = settingsInputs(spark, Some(query)).next()
-      val ignoreZone = independentOfZone(query) && repairQuery.forall(independentOfZone)
+      val input = settingsInputs(spark, Some(query)).next()
+      val scoped =
+        if (directColumns(query) && repairQuery.forall(directColumns)) input - ZoneKey -- ProjectionOnly
+        else if (independentOfZone(query) && repairQuery.forall(independentOfZone)) input - ZoneKey
+        else input
       Some(
         key -> digest(
           spark,
-          if (ignoreZone) input - ZoneKey else input,
+          scoped,
           !formatsBinary(query) && !repairQuery.exists(formatsBinary)
         )
       )
@@ -4615,7 +4637,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
 
   private def settingsDifference(spark: SparkSession, baseline: String): Seq[String] =
     settingsInputs(spark)
-      .flatMap(input => Iterator(input, input - ZoneKey))
+      .flatMap(input => Iterator(input, input - ZoneKey, input - ZoneKey -- ProjectionOnly))
       .flatMap { input =>
         def hit(candidate: Map[String, String]) =
           Seq(false, true).exists(ignore => digest(spark, candidate, ignore) == baseline)

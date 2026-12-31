@@ -10,15 +10,21 @@ import scala.jdk.CollectionConverters._
   */
 object SqlConfAccess {
   def effective(conf: SQLConf): Map[String, String] = {
-    def value[T](entry: ConfigEntry[T]): Option[(String, String)] =
-      Option(entry.stringConverter(conf.getConf(entry))).map(entry.key -> _)
+    // Internal flags can register lazily (Spark 4.1's collation switches). Encode their
+    // declared default by absence, whether or not the caller explicitly set it.
+    def value[T](entry: ConfigEntry[T]): Option[(String, String)] = {
+      val current = conf.getConf(entry)
+      if (!entry.isPublic && entry.defaultValue.contains(current)) None
+      else Option(entry.stringConverter(current)).map(entry.key -> _)
+    }
 
-    SQLConf
+    val entries = SQLConf
       .getConfigEntries()
       .asScala
       .iterator
       .filter(_.key.startsWith("spark.sql."))
-      .flatMap(entry => value(entry))
-      .toMap
+      .toVector
+    val explicit = conf.getAllConfs -- entries.map(_.key)
+    explicit ++ entries.iterator.flatMap(entry => value(entry))
   }
 }

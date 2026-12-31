@@ -77,7 +77,7 @@ private[spark] object SqlSettingsDigestInput {
         inherited.get(key).fold(copy.unsetConf(key))(copy.setConfString(key, _))
         copy
       }
-    (inherited ++ SqlConfAccess.effective(settings)) -- ignored - Placement
+    SqlConfAccess.effective(settings) -- ignored - Placement - FeatureGate.TextScanGuardScopeKey
   }
 
   /** The settings of `spark`, with the projection-candidate cap a REFRESH clone injected replaced by the
