@@ -581,6 +581,7 @@ private[commands] object AppendStateTargetIndex {
       files: Seq[org.apache.spark.sql.delta.actions.AddFile],
       orderedColumn: Option[String] = None
   ): Boolean = {
+    if (newHead.metadata.id != head.metadata.id || newHead.version != head.version + 1L) return false
     val log   = DeltaLog.forTable(spark, new Path(location))
     val fresh = log.update()
     if (fresh.version != newHead.version || fresh.metadata.id != newHead.metadata.id) return false
