@@ -1,7 +1,8 @@
 package org.openivm.spark.commands
 
 import io.delta.tables.DeltaTable
-import org.apache.spark.sql.delta.DeltaLog
+import org.apache.spark.sql.delta.{DeltaLog, DeltaOperations}
+import org.apache.spark.sql.delta.actions.Protocol
 import org.apache.spark.sql.types.{IntegerType, LongType, MetadataBuilder, StructField}
 import org.openivm.spark.common.FeatureGate
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
@@ -38,6 +39,9 @@ class DeltaInputNeutralUpgradeCdfSpec extends IvmParitySpecBase("delta-input-neu
       .addColumn("v", IntegerType)
       .property("delta.enableChangeDataFeed", "true")
       .execute()
+    val transaction = log(table).startTransaction()
+    transaction.updateProtocol(Protocol(1, 6))
+    transaction.commit(Nil, DeltaOperations.ManualUpdate)
     val snapshot = log(table).update()
     snapshot.metadata.schema("id").metadata.contains("delta.identity.start") shouldBe true
     snapshot.protocol.minWriterVersion should be >= 6
