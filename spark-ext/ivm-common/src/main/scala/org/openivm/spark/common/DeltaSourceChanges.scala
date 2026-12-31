@@ -47,10 +47,11 @@ object DeltaSourceChanges {
       val path: String,
       val version: Long,
       val changes: Seq[String],
-      val subscription: Option[(String, String)] = None
-  ) extends IllegalArgumentException(contractMessage(path, version, changes, subscription)) {
-    private[spark] def named(view: String, input: String): ReadContractChange =
-      new ReadContractChange(path, version, changes, Some(view -> input))
+      val subscription: Option[(String, String)] = None,
+      advice: String = ""
+  ) extends IllegalArgumentException(contractMessage(path, version, changes, subscription) + advice) {
+    private[spark] def named(view: String, input: String, warning: String): ReadContractChange =
+      new ReadContractChange(path, version, changes, Some(view -> input), " " + warning)
   }
 
   /** A whole-table replacement, such as REPLACE TABLE, dropped or retyped a column that an input's reader reads, so
@@ -61,10 +62,11 @@ object DeltaSourceChanges {
       val version: Long,
       val operation: String,
       val changes: Seq[String],
-      val subscription: Option[(String, String)] = None
-  ) extends IllegalArgumentException(replacementMessage(path, version, operation, changes, subscription)) {
-    private[spark] def named(view: String, input: String): IncompatibleReplacement =
-      new IncompatibleReplacement(path, version, operation, changes, Some(view -> input))
+      val subscription: Option[(String, String)] = None,
+      advice: String = ""
+  ) extends IllegalArgumentException(replacementMessage(path, version, operation, changes, subscription) + advice) {
+    private[spark] def named(view: String, input: String, warning: String): IncompatibleReplacement =
+      new IncompatibleReplacement(path, version, operation, changes, Some(view -> input), " " + warning)
   }
 
   /** A skipping input would lose accepted rows, or an untagged partition overwrite needs explicit reset intent. */
@@ -99,10 +101,11 @@ object DeltaSourceChanges {
       val version: Long,
       val recorded: String,
       val found: String,
-      val subscription: Option[(String, String)] = None
-  ) extends IllegalArgumentException(recreatedMessage(path, version, recorded, found, subscription)) {
-    private[spark] def named(view: String, input: String): RecreatedTable =
-      new RecreatedTable(path, version, recorded, found, Some(view -> input))
+      val subscription: Option[(String, String)] = None,
+      advice: String = ""
+  ) extends IllegalArgumentException(recreatedMessage(path, version, recorded, found, subscription) + advice) {
+    private[spark] def named(view: String, input: String, warning: String): RecreatedTable =
+      new RecreatedTable(path, version, recorded, found, Some(view -> input), " " + warning)
   }
 
   private def stopping(path: String, subscription: Option[(String, String)]): (String, String, String) =
@@ -1192,7 +1195,7 @@ object DeltaSourceChanges {
       }
     }
 
-  private def parameters(info: CommitInfo): Map[String, String] = {
+  private[spark] def parameters(info: CommitInfo): Map[String, String] = {
     val parameters = Option(info.operationParameters).getOrElse(Map.empty[String, String])
     val values = parameters.map { case (key, value) =>
       val trimmed = value.trim

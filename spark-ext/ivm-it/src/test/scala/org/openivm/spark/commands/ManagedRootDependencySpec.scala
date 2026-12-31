@@ -200,7 +200,7 @@ abstract class ManagedRootDependencySpec(slug: String, prefix: String, root: Str
     val child  = s"${prefix}_drop_rollup"
     totals(src, Seq(parent))
     strict(child, rollup(parent))
-    sql(s"DROP MATERIALIZED VIEW $parent")
+    sql(s"DROP MATERIALIZED VIEW $parent CASCADE")
     Seq(parent, child).filter(spark.catalog.tableExists) shouldBe empty
   }
 }

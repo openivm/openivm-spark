@@ -197,7 +197,7 @@ class StateSyncRecoverySpec extends IvmParitySpecBase("state-sync-recovery") wit
     Seq(older, newer).foreach(v => sql(s"CREATE MATERIALIZED VIEW ${v}_child AS SELECT id FROM $v"))
     def cascade(view: String): Set[String] = Set(view, s"${view}_child")
     val error                              = new IOException("injected later publication failure")
-    failBeforeCommit(error) { expectFailure(error) { sql(s"DROP MATERIALIZED VIEW $older").collect() } }
+    failBeforeCommit(error) { expectFailure(error) { sql(s"DROP MATERIALIZED VIEW $older CASCADE").collect() } }
 
     val uploaded = new CountDownLatch(1)
     val release  = new CountDownLatch(1)
@@ -214,7 +214,7 @@ class StateSyncRecoverySpec extends IvmParitySpecBase("state-sync-recovery") wit
       uploaded.await(30, TimeUnit.SECONDS) shouldBe true
       spark.conf.set(FeatureGate.StateSyncAsyncEnabledKey, "true")
       try {
-        sql(s"DROP MATERIALIZED VIEW $newer").collect()
+        sql(s"DROP MATERIALIZED VIEW $newer CASCADE").collect()
         MaterializedDropProofs.targets(warehouseDir) shouldBe (cascade(older) ++ cascade(newer))
       } finally {
         spark.conf.set(FeatureGate.StateSyncAsyncEnabledKey, "false")
@@ -499,6 +499,37 @@ abstract class StateSyncLostPublicationSpec(slug: String) extends IvmParitySpecB
 }
 
 class StateSyncDirectCreateSpec extends StateSyncLostCreateSpec("state-sync-direct-create") {
+  it("restores a redeclared compound key before the cold driver's first write") {
+    val source = "default.sdc_compound_src"
+    val view   = "sdc_compound_mv"
+    val query  = s"SELECT id, v FROM $source"
+    def declare(key: String): Unit =
+      sql(s"""CREATE MATERIALIZED VIEW IF NOT EXISTS $view
+             |TBLPROPERTIES ('openivm.contract.uniqueKey'='$key')
+             |REFRESH POLICY INCREMENTAL STRICT AS $query""".stripMargin).collect()
+    def key     = MvCatalog.lookup(spark, TableIdentifier(view)).get.properties("openivm.contract.uniqueKey")
+    def commits = new File(remote, ".openivm-state-sync/commits").list().filter(_.endsWith(".commit")).toSet
+
+    sql(s"CREATE TABLE $source (id INT, v INT) USING DELTA")
+    sql(s"INSERT INTO $source VALUES (1,10),(2,20)")
+    val single   = """["id"]"""
+    val compound = """["id","v"]"""
+    declare(single)
+    key shouldBe single
+    val initial = commits
+    declare(compound)
+    key shouldBe compound
+    val widened = commits
+    (widened -- initial) should not be empty
+    declare(compound)
+    commits shouldBe widened
+    coldStart()
+    key shouldBe compound
+    sql(s"INSERT INTO $source VALUES (1,11),(1,12),(2,21)")
+    refreshMv(view)
+    assertMvCorrect(view, query)
+  }
+
   it("does not publish direct CREATE rows under another definition after losing the first publication") {
     val source               = "default.sdc_source"
     val all                  = s"SELECT k FROM $source"

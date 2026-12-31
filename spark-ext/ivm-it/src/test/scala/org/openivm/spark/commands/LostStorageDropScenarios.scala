@@ -136,7 +136,7 @@ abstract class LostStorageDropScenarios extends IvmParitySpecBase("lost-storage-
     build("default.lsd_b", "default.lsd_b_big", "default.lsd_b_top")
     lose("default.lsd_b_sum")
     refuses("REFRESH MATERIALIZED VIEW default.lsd_b_big", "default.lsd_b_sum")
-    dropped(sql("DROP MATERIALIZED VIEW default.lsd_b_sum").collect()).sorted shouldBe
+    dropped(sql("DROP MATERIALIZED VIEW default.lsd_b_sum CASCADE").collect()).sorted shouldBe
       Seq("materialized" -> "lsd_b_big", "materialized" -> "lsd_b_top")
     Seq("lsd_b_sum", "lsd_b_big", "lsd_b_top").foreach { view =>
       withClue(view) {
@@ -173,7 +173,7 @@ abstract class LostStorageDropScenarios extends IvmParitySpecBase("lost-storage-
     val original = row("lsd_d_mv")
     sql("DROP TABLE lsd_d_mv")
     delete(original.location)
-    dropped(sql("DROP MATERIALIZED VIEW lsd_d_mv").collect()) shouldBe Seq("streaming" -> "lsd_d_st")
+    dropped(sql("DROP MATERIALIZED VIEW lsd_d_mv CASCADE").collect()) shouldBe Seq("streaming" -> "lsd_d_st")
     spark.catalog.tableExists("lsd_d_st") shouldBe false
     StreamingDependencyCatalog.lookup(spark, child.identity) shouldBe empty
     rows("lsd_d_mv") shouldBe empty
@@ -186,7 +186,9 @@ abstract class LostStorageDropScenarios extends IvmParitySpecBase("lost-storage-
   it("retires a view that reads another, dropped outside OpenIVM, with the DROP of the view it reads") {
     build("default.lsd_e", "default.lsd_e_big")
     val reader = lose("default.lsd_e_big")
-    dropped(sql("DROP MATERIALIZED VIEW default.lsd_e_sum").collect()) shouldBe Seq("materialized" -> "lsd_e_big")
+    dropped(sql("DROP MATERIALIZED VIEW default.lsd_e_sum CASCADE").collect()) shouldBe Seq(
+      "materialized" -> "lsd_e_big"
+    )
     rows("default.lsd_e_sum") shouldBe empty
     rows("default.lsd_e_big") shouldBe empty
     retired(reader) shouldBe true

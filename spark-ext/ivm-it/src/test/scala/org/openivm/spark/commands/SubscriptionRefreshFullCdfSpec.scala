@@ -109,8 +109,11 @@ class SubscriptionRefreshFullCdfSpec extends IvmParitySpecBase("subscription-ref
     source(src)
     create(mv, sums(src, Log))
     create(reader, reads, "AUTO")
-    refusesFull(mv, s"$mv`, which also drops the views and streaming tables that read it, and CREATE them again")
-    sql(s"DROP MATERIALIZED VIEW $mv")
+    refusesFull(
+      mv,
+      s"$mv` CASCADE, which also drops the views and streaming tables that read it, and CREATE them again"
+    )
+    sql(s"DROP MATERIALIZED VIEW $mv CASCADE")
     spark.catalog.tableExists(reader) shouldBe false
     create(mv, sums(src, Log))
     create(reader, reads, "AUTO")
