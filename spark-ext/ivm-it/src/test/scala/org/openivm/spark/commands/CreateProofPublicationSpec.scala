@@ -221,6 +221,23 @@ class CreateProofPublicationSpec extends AnyFunSpec with Matchers {
     finally out.close()
   }
 
+  private def preservingFailure[A](body: => A)(restore: => Unit): A = {
+    var failure: Throwable = null
+    try body
+    catch {
+      case error: Throwable =>
+        failure = error
+        throw error
+    } finally {
+      try restore
+      catch {
+        case restoreError: Throwable =>
+          if (failure == null) throw restoreError
+          else failure.addSuppressed(restoreError)
+      }
+    }
+  }
+
   private def entries(spark: SparkSession, directory: Path): Set[String] =
     new HadoopPath(directory.toString)
       .getFileSystem(spark.sessionState.newHadoopConf())
@@ -353,8 +370,9 @@ class CreateProofPublicationSpec extends AnyFunSpec with Matchers {
     }
     parked should not be empty
     parked.foreach { case (file, hidden) => fs.rename(file, hidden) shouldBe true }
-    try body
-    finally parked.foreach { case (file, hidden) => fs.rename(hidden, file) shouldBe true }
+    preservingFailure(body) {
+      parked.foreach { case (file, hidden) => fs.rename(hidden, file) shouldBe true }
+    }
   }
 
   private def invalidEvidence(
@@ -387,34 +405,38 @@ class CreateProofPublicationSpec extends AnyFunSpec with Matchers {
     }
     val hidden = new HadoopPath(staged.getParent, "withheld-cpp717-proof")
     fs.rename(staged, hidden) shouldBe true
-    try refuse()
-    finally fs.rename(hidden, staged) shouldBe true
+    preservingFailure(refuse()) {
+      fs.rename(hidden, staged) shouldBe true
+    }
     val differentStaged = stagedBytes.updated(0, (stagedBytes(0) ^ 1).toByte)
     for (invalid <- Seq(stagedBytes.take(0), stagedBytes.take(63), differentStaged, stagedBytes :+ 0.toByte)) {
       replace(spark, staged, invalid)
-      try refuse()
-      finally replace(spark, staged, stagedBytes)
+      preservingFailure(refuse()) {
+        replace(spark, staged, stagedBytes)
+      }
     }
     for (invalid <- Seq(complete.updated(0, (complete(0) ^ 1).toByte), complete :+ 0.toByte)) {
       replace(spark, finalPath, invalid)
-      try {
+      preservingFailure {
         intercept[OpenIvmCreateNotAdoptedException](spark.sql(statement).collect())
         read(spark, finalPath).toSeq shouldBe invalid.toSeq
         read(spark, staged).toSeq shouldBe stagedBytes.toSeq
         unchanged()
-      } finally replace(spark, finalPath, partial)
+      } {
+        replace(spark, finalPath, partial)
+      }
     }
     fs.delete(finalPath, false) shouldBe true
     fs.mkdirs(finalPath) shouldBe true
     val sentinel = new HadoopPath(finalPath, "unrelated-child")
     replace(spark, sentinel, stagedBytes)
-    try {
+    preservingFailure {
       intercept[OpenIvmCreateNotAdoptedException](spark.sql(statement).collect())
       fs.getFileStatus(finalPath).isDirectory shouldBe true
       read(spark, sentinel).toSeq shouldBe stagedBytes.toSeq
       read(spark, staged).toSeq shouldBe stagedBytes.toSeq
       unchanged()
-    } finally {
+    } {
       fs.delete(finalPath, true) shouldBe true
       replace(spark, finalPath, partial)
     }
@@ -435,8 +457,7 @@ class CreateProofPublicationSpec extends AnyFunSpec with Matchers {
     changed.toSeq should not be commit.toSeq
     replace(spark, logFile, changed)
     DeltaLog.invalidateCache(spark, new HadoopPath(location))
-    try refuse()
-    finally {
+    preservingFailure(refuse()) {
       replace(spark, logFile, commit)
       DeltaLog.invalidateCache(spark, new HadoopPath(location))
     }
@@ -451,12 +472,16 @@ class CreateProofPublicationSpec extends AnyFunSpec with Matchers {
       }
       .mkString("", "\n", "\n")
       .getBytes(UTF_8)
+    val checksum       = new HadoopPath(logFile.getParent, f"${original.version}%020d.crc")
+    val hiddenChecksum = new HadoopPath(logFile.getParent, "withheld-cpp717-checksum")
+    val checksumBytes  = if (fs.exists(checksum)) Some(read(spark, checksum)) else None
     for (length <- Seq(0, partial.length)) {
       val prefix = complete.take(length)
       replace(spark, finalPath, prefix)
-      replace(spark, logFile, unmarked)
-      DeltaLog.invalidateCache(spark, new HadoopPath(location))
-      try {
+      checksumBytes.foreach(_ => fs.rename(checksum, hiddenChecksum) shouldBe true)
+      preservingFailure {
+        replace(spark, logFile, unmarked)
+        DeltaLog.invalidateCache(spark, new HadoopPath(location))
         val legacy = DeltaTableVersion.requireSnapshot(spark, location)
         legacy.metadata.configuration.contains(CreateRecoveryProof.PrecommitProperty) shouldBe false
         val error = intercept[OpenIvmCreateNotAdoptedException](spark.sql(statement).collect())
@@ -468,26 +493,39 @@ class CreateProofPublicationSpec extends AnyFunSpec with Matchers {
         read(spark, finalPath).toSeq shouldBe prefix.toSeq
         read(spark, staged).toSeq shouldBe stagedBytes.toSeq
         sameBag(spark.read.format("delta").load(location).select("v"), expected(spark))
-      } finally {
+      } {
         replace(spark, logFile, commit)
         replace(spark, finalPath, partial)
+        checksumBytes.foreach { bytes =>
+          fs.rename(hiddenChecksum, checksum) shouldBe true
+          read(spark, checksum).toSeq shouldBe bytes.toSeq
+        }
         DeltaLog.invalidateCache(spark, new HadoopPath(location))
       }
     }
     val hiddenCommit = new HadoopPath(logFile.getParent, "withheld-cpp717-commit")
-    fs.rename(logFile, hiddenCommit) shouldBe true
-    try {
-      intercept[CreateCommitReceipt.Unverified](CreateCommitReceipt.read(spark, location, token))
-      intercept[Exception](spark.sql(statement).collect())
-      MvCatalog.lookup(spark, name) shouldBe None
-      read(spark, finalPath).toSeq shouldBe partial.toSeq
-      fs.exists(logFile) shouldBe false
-    } finally {
-      fs.rename(hiddenCommit, logFile) shouldBe true
-      DeltaLog.invalidateCache(spark, new HadoopPath(location))
+    for (hasFinal <- Seq(true, false)) {
+      withClue(s"missing original commit, partial final present=$hasFinal: ") {
+        if (!hasFinal) fs.delete(finalPath, false) shouldBe true
+        fs.rename(logFile, hiddenCommit) shouldBe true
+        preservingFailure {
+          intercept[CreateCommitReceipt.Unverified](CreateCommitReceipt.read(spark, location, token))
+          intercept[OpenIvmCreateNotAdoptedException](spark.sql(statement).collect())
+          MvCatalog.lookup(spark, name) shouldBe None
+          if (hasFinal) read(spark, finalPath).toSeq shouldBe partial.toSeq
+          else fs.exists(finalPath) shouldBe false
+          read(spark, staged).toSeq shouldBe stagedBytes.toSeq
+          read(spark, hiddenCommit).toSeq shouldBe commit.toSeq
+          fs.exists(logFile) shouldBe false
+        } {
+          fs.rename(hiddenCommit, logFile) shouldBe true
+          DeltaLog.invalidateCache(spark, new HadoopPath(location))
+        }
+        unchanged()
+        read(spark, staged).toSeq shouldBe stagedBytes.toSeq
+      }
     }
-    unchanged()
-    read(spark, staged).toSeq shouldBe stagedBytes.toSeq
+    replace(spark, finalPath, partial)
   }
 
   for (
