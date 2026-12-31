@@ -7,13 +7,14 @@ import java.nio.file.{Files, Path, Paths}
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 
+import com.fasterxml.jackson.databind.ObjectMapper
+import com.fasterxml.jackson.databind.node.ObjectNode
 import org.apache.hadoop.fs.{FSDataOutputStream, LocalFileSystem, Path => HadoopPath}
 import org.apache.hadoop.fs.permission.FsPermission
 import org.apache.hadoop.util.Progressable
 import org.apache.spark.sql.{DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.delta.DeltaLog
-import org.apache.spark.sql.delta.actions.{Action, CommitInfo, Metadata}
 import org.openivm.spark.common.{
   ChangeWatermark,
   DeltaTableVersion,
@@ -60,7 +61,9 @@ final class CreateProofPublicationLocalFs extends LocalFileSystem {
               fault.written += accepted
             }
             if (fault.boundary.contains(fault.written)) {
-              stream.hflush()
+              // LocalFileSystem's checksum stream retains partial checksum chunks across hflush.
+              stream.close()
+              require(Files.size(actual) == fault.written.toLong, "Injected proof prefix was not persisted")
               fault.trip("write")
             }
           }
@@ -409,12 +412,15 @@ class CreateProofPublicationSpec extends AnyFunSpec with Matchers {
     }
     val logFile = new HadoopPath(original.deltaLog.logPath, f"${original.version}%020d.json")
     val commit  = read(spark, logFile)
+    val json    = new ObjectMapper()
     val changed = new String(commit, UTF_8).linesIterator
       .map { line =>
-        Action.fromJson(line) match {
-          case info: CommitInfo => info.copy(txnId = Some(UUID.randomUUID().toString)).json
-          case _                => line
-        }
+        val action = json.readTree(line)
+        val info   = action.path("commitInfo")
+        if (info.isObject) {
+          info.asInstanceOf[ObjectNode].put("txnId", UUID.randomUUID().toString)
+          json.writeValueAsString(action)
+        } else line
       }
       .mkString("", "\n", "\n")
       .getBytes(UTF_8)
@@ -429,11 +435,12 @@ class CreateProofPublicationSpec extends AnyFunSpec with Matchers {
     original.metadata.configuration.contains(ReservedCreate.Key) shouldBe true
     val unmarked = new String(commit, UTF_8).linesIterator
       .map { line =>
-        Action.fromJson(line) match {
-          case metadata: Metadata =>
-            metadata.copy(configuration = metadata.configuration - CreateRecoveryProof.PrecommitProperty).json
-          case _ => line
-        }
+        val action        = json.readTree(line)
+        val configuration = action.path("metaData").path("configuration")
+        if (configuration.isObject) {
+          configuration.asInstanceOf[ObjectNode].remove(CreateRecoveryProof.PrecommitProperty)
+          json.writeValueAsString(action)
+        } else line
       }
       .mkString("", "\n", "\n")
       .getBytes(UTF_8)
