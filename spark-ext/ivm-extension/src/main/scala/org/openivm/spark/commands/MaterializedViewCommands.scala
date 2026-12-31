@@ -5409,7 +5409,8 @@ case class CreateMaterializedViewCommand(
       archived: Option[RestoredGeneration.Registration],
       approval: Option[String],
       recordInsightClassification: OpenIvmMaterializedViewInsightEvents.Classification => Unit,
-      metadataPublicationAttempted: Boolean => Unit
+      metadataPublicationAttempted: Boolean => Unit,
+      preparedReplacement: Option[MaterializedViewReplacement.Journal] = None
   ): String = {
     import MvCommandHelper._
 
@@ -5427,12 +5428,18 @@ case class CreateMaterializedViewCommand(
     // Existence guard
     val replaced = profile.timeStep("create_catalog_lookup") {
       val found = MvCatalog.lookupForRelation(spark, name)
-      val live = if (refreshExisting.isDefined) {
-        MaterializedViewReplacement.requireNoPendingSwap(spark, name, found)
-        found
-      } else MaterializedViewReplacement.recoverHeld(spark, name, found)
-      live.foreach(meta => HiddenMvParent.activeCreate(name).foreach(_.restoreRegistration(spark, meta)))
-      live.map(MaterializedViewLifecycle.requireAttached(spark, name, _))
+      val live = preparedReplacement match {
+        case Some(_) => found
+        case None if refreshExisting.isDefined =>
+          MaterializedViewReplacement.requireNoPendingSwap(spark, name, found)
+          found
+        case None => MaterializedViewReplacement.recoverHeld(spark, name, found)
+      }
+      if (preparedReplacement.isEmpty)
+        live.foreach(meta => HiddenMvParent.activeCreate(name).foreach(_.restoreRegistration(spark, meta)))
+      live.map { meta =>
+        if (preparedReplacement.isDefined) meta else MaterializedViewLifecycle.requireAttached(spark, name, meta)
+      }
     } match {
       case Some(meta) if replacing.isDefined =>
         if (
@@ -5440,7 +5447,18 @@ case class CreateMaterializedViewCommand(
           (managedParents.nonEmpty || StreamingDependencyWitness.materializedSources(spark, meta).nonEmpty)
         )
           MaterializedViewReplacement.reject(name, "a witnessed child of a managed parent requires explicit DROP")
-        Some(MaterializedViewReplacement.admit(spark, name, meta, lockedReplacedPath))
+        val allowPairReplacement = preparedReplacement.nonEmpty ||
+          (HiddenMvAdmission.automatic(meta) && FeatureGate.hiddenMvAutoAdmissionEnabled(spark))
+        Some(
+          MaterializedViewReplacement.admit(
+            spark,
+            name,
+            meta,
+            lockedReplacedPath,
+            allowPairReplacement = allowPairReplacement,
+            prepared = preparedReplacement
+          )
+        )
       case Some(meta) if ifNotExists =>
         if (sourceOptions.nonEmpty || meta.properties.contains(DeltaSourcePolicy.Property)) {
           require(
@@ -5568,8 +5586,6 @@ case class CreateMaterializedViewCommand(
     lazy val clockedCdf = ClockedCdf.admit(spark, refreshPolicy, originalQueryText, analyzed, qualNames, properties)
     if (sourceOptions.isEmpty && refreshPolicy != RefreshPolicy.Full)
       requireDistinctCdfSourceNames(spark, qualNames, usesCompiler = clockedCdf.isEmpty)
-    CdfWatermarkCatalog.ensureTables(spark)
-
     // A fresh CREATE (the view did not exist above) deterministically FORCE-clears
     // any stale pinned-operation guard for this name (the explicit DROP+recreate
     // recovery), regardless of a prior op's token.
@@ -5640,18 +5656,21 @@ case class CreateMaterializedViewCommand(
       else None
     if (sourceRules.isEmpty && DeltaInputPlan.required(spark)) DeltaInputPlan.validate(spark, approval, plainScope)
 
-    if (
+    val replacingPair = replacing.isDefined && replaced.exists(_.properties.contains(HiddenMvParent.PairKey))
+    val admissionShape =
       HiddenMvTarget.active(name).isEmpty && HiddenMvParent.activeCreate(name).isEmpty &&
-      replacing.isEmpty && replaced.isEmpty && archived.isEmpty && managedParents.isEmpty &&
-      expectedUpstreamMvLockKeys.isEmpty && sourceRules.isEmpty && pinBinding.resolvedPins.isEmpty &&
-      publicOutputs.isEmpty && logInputs.isEmpty && qualNames.nonEmpty &&
-      propagation.mode == ChangeFeedMode.Cdf && FeatureGate.clockWindowEnabled(spark) &&
-      FeatureGate.hiddenMvAutoAdmissionEnabled(spark) &&
-      (refreshPolicy == RefreshPolicy.IncrementalStrict || refreshPolicy == RefreshPolicy.Incremental) &&
-      ClockWindow.clocked(analyzed)
-    ) {
+        (replacingPair || (replacing.isEmpty && replaced.isEmpty)) && archived.isEmpty && managedParents.isEmpty &&
+        expectedUpstreamMvLockKeys.isEmpty && sourceRules.isEmpty && pinBinding.resolvedPins.isEmpty &&
+        publicOutputs.isEmpty && logInputs.isEmpty && qualNames.nonEmpty &&
+        propagation.mode == ChangeFeedMode.Cdf && FeatureGate.clockWindowEnabled(spark) &&
+        FeatureGate.hiddenMvAutoAdmissionEnabled(spark) &&
+        (refreshPolicy == RefreshPolicy.IncrementalStrict || refreshPolicy == RefreshPolicy.Incremental) &&
+        ClockWindow.clocked(analyzed)
+    if (replacingPair && !admissionShape)
+      MaterializedViewReplacement.reject(name, "the replacement is not eligible for automatic hidden-core admission")
+    if (admissionShape) {
       def eligible: Boolean =
-        !MvCatalog.relationExists(spark, name.quotedString) &&
+        (!MvCatalog.relationExists(spark, name.quotedString) || replacingPair) &&
           (catalogPreservesColumnCase(spark, name) || analyzed.output
             .forall(a => a.name == a.name.toLowerCase(java.util.Locale.ROOT))) &&
           clockedCdf.forall(_.plan.isInstanceOf[ClockWindow.Recompute]) &&
@@ -5665,8 +5684,36 @@ case class CreateMaterializedViewCommand(
               maintain = FeatureGate.clockWindowMaintainedReadsEnabled(spark)
             )
             .exists(a => a.lookups.nonEmpty && a.bounds.isEmpty && a.probes.isEmpty && a.maintained.isEmpty)
-      HiddenMvAdmission
-        .create(spark, name, originalQueryText, analyzed, plainScope, approval, eligible) {
+      val admitted = eligible
+      if (replacingPair && !admitted)
+        MaterializedViewReplacement.reject(name, "the replacement is not eligible for automatic hidden-core admission")
+      val stagedParentPath =
+        if (replacingPair)
+          Some(mvLocation(spark, name.copy(table = name.table + replacing.get.suffix)))
+        else None
+      val replacementJournal =
+        if (replacingPair)
+          Some(
+            MaterializedViewReplacement.preparePairReplacement(
+              spark,
+              name,
+              replaced.get,
+              stagedParentPath.toSeq
+            )
+          )
+        else None
+      val admittedPair = HiddenMvAdmission
+        .create(
+          spark,
+          name,
+          originalQueryText,
+          analyzed,
+          plainScope,
+          approval,
+          admitted,
+          parentPathOverride = stagedParentPath,
+          replacement = replacementJournal
+        ) { prepared =>
           runCreate(
             spark,
             retry,
@@ -5680,11 +5727,16 @@ case class CreateMaterializedViewCommand(
             archived,
             approval,
             recordInsightClassification,
-            metadataPublicationAttempted
+            metadataPublicationAttempted,
+            prepared
           )
         }
-        .foreach(outcome => return outcome)
+      admittedPair.foreach(outcome => return outcome)
+      if (replacingPair)
+        MaterializedViewReplacement.reject(name, "the replacement could not reserve a complete hidden pair")
     }
+
+    CdfWatermarkCatalog.ensureTables(spark)
 
     // Snapshot-pin telemetry contract.  Derived from the USER's body plus this
     // view's tracked sources — never from compiled text, whose delta statements
@@ -7722,7 +7774,18 @@ case class CreateMaterializedViewCommand(
         val replaceJournal = replaced.map { old =>
           // Open before the journal: no publication may capture the root until the swap commits or rolls back.
           replacementWindow = Some(OpenIvmStateBarrier.openReplacement(spark))
-          val journal = MaterializedViewReplacement.prepare(spark, name, old, Seq(location, dataLocation).distinct)
+          val journal = preparedReplacement.getOrElse {
+            require(
+              !old.properties.contains(HiddenMvParent.PairKey),
+              "Paired replacement must prepare its journal before staging either member"
+            )
+            MaterializedViewReplacement.prepare(spark, name, old, Seq(location, dataLocation).distinct)
+          }
+          require(
+            journal.newPaths.exists(path => normalizeDeltaPath(new Path(path)) == normalizeDeltaPath(new Path(location))) &&
+              (old.properties.contains(HiddenMvParent.PairKey) == journal.retiringPair.isDefined),
+            "Replacement journal does not describe the staged generation"
+          )
           // A replacement that protects no load prepares at the swap, retaining the same
           // first-shard legacy dependency discovery as a fresh CREATE.
           if (!protectBeforeLoad) {

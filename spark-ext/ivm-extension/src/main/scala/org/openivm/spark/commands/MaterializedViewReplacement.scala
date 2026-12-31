@@ -79,6 +79,7 @@ private[spark] object MaterializedViewReplacement extends Logging {
     * loses it: the next replacement or DROP of the view deletes that data first.
     */
   val RetireKey: String = "_ivm_replace_retire_v1"
+  val RetirePairKey: String = "_ivm_replace_retire_pair_v1"
 
   private val GroupedWindowInputKey = "_ivm_grouped_window_input_v1"
 
@@ -102,6 +103,14 @@ private[spark] object MaterializedViewReplacement extends Logging {
     }
   }
 
+  final case class PairGeneration(
+      owner: TableIdentifier,
+      name: TableIdentifier,
+      pair: ReservedCreate.Pair,
+      ownerIdentity: String,
+      childIdentity: String
+  )
+
   /** In a fenced swap `previous` binds the old path and Delta id. Before commit `newPaths` holds
     * staged data to discard; the committed journal has no staged paths. Legacy journals have no fence.
     */
@@ -110,7 +119,9 @@ private[spark] object MaterializedViewReplacement extends Logging {
       newPaths: Seq[String],
       tables: Seq[(TableIdentifier, String)],
       view: Option[SavedView],
-      previous: Option[(String, String)] = None
+      previous: Option[(String, String)] = None,
+      retiringPair: Option[PairGeneration] = None,
+      stagedPair: Option[PairGeneration] = None
   )
 
   def run(spark: SparkSession, cmd: CreateMaterializedViewCommand): Seq[Row] = {
@@ -495,7 +506,14 @@ private[spark] object MaterializedViewReplacement extends Logging {
   }
 
   /** Admits a redefinition of `meta`, rejecting every view whose state the swap cannot restore. */
-  def admit(spark: SparkSession, name: TableIdentifier, meta: MvMetadata, lockedPath: Option[String]): MvMetadata = {
+  def admit(
+      spark: SparkSession,
+      name: TableIdentifier,
+      meta: MvMetadata,
+      lockedPath: Option[String],
+      allowPairReplacement: Boolean = false,
+      prepared: Option[Journal] = None
+  ): MvMetadata = {
     // A view that cannot refresh either names in its refusal what recovers it: one whose interrupted refresh policy
     // change can never finish (#344), and one whose own table changed its columns.
     lazy val recovery = RefreshPolicyTransition.wedgedPin(spark, meta) match {
@@ -508,7 +526,12 @@ private[spark] object MaterializedViewReplacement extends Logging {
             s"recorded: ${DeltaInputRefresh.recovery(spark, sqlIdent(name), meta, head)}"
         }
     }
-    refusal(spark, name, meta, Some(lockedPath)).foreach(reason => reject(name, reason + recovery))
+    val checked = prepared.fold(meta) { journal =>
+      require(meta.properties.get(JournalKey).exists(text => decode(text) == journal), "Replacement journal changed")
+      meta.copy(properties = meta.properties - JournalKey)
+    }
+    refusal(spark, name, checked, Some(lockedPath), allowPairReplacement)
+      .foreach(reason => reject(name, reason + recovery))
     meta
   }
 
@@ -520,7 +543,8 @@ private[spark] object MaterializedViewReplacement extends Logging {
       spark: SparkSession,
       name: TableIdentifier,
       meta: MvMetadata,
-      locked: Option[Option[String]] = None
+      locked: Option[Option[String]] = None,
+      allowPairReplacement: Boolean = false
   ): Option[String] = {
     def check(ok: => Boolean, reason: => String): Option[String] =
       if (
@@ -531,9 +555,12 @@ private[spark] object MaterializedViewReplacement extends Logging {
     val props      = meta.properties
     val registered = if (meta.usesBackingDataTable) dataTableId(name) else name
     check(!props.contains(JournalKey), "an earlier replacement has not been recovered")
+      .orElse(check(!props.contains(RetirePairKey), "an earlier hidden pair is still being retired"))
       .orElse(
         check(
-          !props.contains(HiddenMvParent.PairKey) && !props.contains(HiddenMvTarget.OwnerKey),
+          (!props.contains(HiddenMvParent.PairKey) && !props.contains(HiddenMvTarget.OwnerKey)) ||
+            (allowPairReplacement && props.contains(HiddenMvParent.PairKey) &&
+              !props.contains(HiddenMvTarget.OwnerKey)),
           "it belongs to a hidden materialized-view pair; explicitly DROP its parent before redefining it"
         )
       )
@@ -607,7 +634,13 @@ private[spark] object MaterializedViewReplacement extends Logging {
   }
 
   /** Keep the published name and its backing table intact while the swap is prepared. */
-  def prepare(spark: SparkSession, name: TableIdentifier, old: MvMetadata, newPaths: Seq[String]): Journal = {
+  def prepare(
+      spark: SparkSession,
+      name: TableIdentifier,
+      old: MvMetadata,
+      newPaths: Seq[String],
+      retiringPair: Option[PairGeneration] = None
+  ): Journal = {
     val qualified = plain(MvCatalog.qualifiedName(spark, name))
     val table     = if (old.usesBackingDataTable) dataTableId(qualified) else qualified
     val oldId = mvBackingIdentity(spark, old)
@@ -623,9 +656,62 @@ private[spark] object MaterializedViewReplacement extends Logging {
           throw new IllegalStateException(s"${sqlIdent(name)} is not the public view of its materialized view")
         Some(SavedView(qualified, desc.viewText.get, savedProperties(desc), desc.viewCatalogAndNamespace))
       }
-    val journal = Journal(qualified, newPaths, Seq(table -> old.location), view, Some(old.location -> oldId))
+    val journal = Journal(
+      qualified,
+      newPaths,
+      Seq(table -> old.location),
+      view,
+      Some(old.location -> oldId),
+      retiringPair = retiringPair
+    )
     MvCatalog.upsert(spark, old.copy(properties = old.properties + (JournalKey -> encode(journal))))
     journal
+  }
+
+  def preparePairReplacement(
+      spark: SparkSession,
+      name: TableIdentifier,
+      old: MvMetadata,
+      newPaths: Seq[String]
+  ): Journal = {
+    require(old.properties.contains(HiddenMvParent.PairKey) && !old.properties.contains(HiddenMvTarget.OwnerKey))
+    val target = HiddenMvRetirement.target(spark, old)
+    val childIdentity = MvCatalog.lookupStored(spark, target.name).map(MvCatalog.mvIdentity).getOrElse {
+      throw new IllegalStateException(s"Missing hidden child ${sqlIdent(target.name)} during replacement admission")
+    }
+    prepare(
+      spark,
+      name,
+      old,
+      newPaths,
+      Some(PairGeneration(old.name, target.name, target.pair, MvCatalog.mvIdentity(old), childIdentity))
+    )
+  }
+
+  def recordStagedPair(spark: SparkSession, journal: Journal, target: HiddenMvTarget.Target): Journal = {
+    val generation =
+      PairGeneration(target.owner, target.name, target.pair, "staged:" + target.pair.token, "staged:" + target.pair.token)
+    val current = MvCatalog.lookupStored(spark, journal.name).getOrElse {
+      throw new IllegalStateException(s"Missing replacement journal for ${sqlIdent(journal.name)}")
+    }
+    val saved = current.properties.get(JournalKey).map(decode).getOrElse {
+      throw new IllegalStateException(s"Missing replacement journal for ${sqlIdent(journal.name)}")
+    }
+    require(
+      saved.retiringPair == journal.retiringPair && saved.name == journal.name &&
+        target.owner == journal.name,
+      "Replacement journal changed"
+    )
+    saved.stagedPair match {
+      case Some(existing) =>
+        require(existing == generation, "Replacement staged a different hidden pair")
+        saved
+      case None =>
+        val pairPaths = Seq(target.pair.parent.path, target.pair.child.path)
+        val updated = saved.copy(newPaths = (saved.newPaths ++ pairPaths).distinct, stagedPair = Some(generation))
+        MvCatalog.upsert(spark, current.copy(properties = current.properties.updated(JournalKey, encode(updated))))
+        updated
+    }
   }
 
   /** The catalog row is the commit point. Neither the backing name nor the public
@@ -651,16 +737,36 @@ private[spark] object MaterializedViewReplacement extends Logging {
     )
     val targetId = meta.properties(MvMetadata.TargetDeltaTableIdKey)
     require(
-      before.newPaths.contains(meta.location) && targetId != oldId &&
+      before.newPaths.exists(samePath(spark, _, meta.location)) && targetId != oldId &&
         deltaIdentityAt(spark, meta.location).flatMap(_._1).contains(targetId),
       "Staged replacement changed before publication"
     )
+    before.retiringPair.foreach { _ =>
+      val staged = before.stagedPair.getOrElse {
+        throw new IllegalStateException("Paired replacement has no journaled staged pair")
+      }
+      require(
+        !meta.usesBackingDataTable && meta.properties.get(HiddenMvParent.PairKey).contains(staged.pair.token) &&
+          meta.properties.get(HiddenMvParent.ChildKey).contains(staged.name.unquotedString) &&
+          meta.properties.get(HiddenMvParent.ChildPathKey).contains(staged.pair.child.path) &&
+          targetId == staged.pair.parent.tableId && samePath(spark, meta.location, staged.pair.parent.path),
+        "Staged hidden pair changed before publication"
+      )
+    }
     validateCatalogRegistration(spark, oldTable, oldPath, requireExists = true, expectedTableId = Some(oldId))
     val table = if (meta.usesBackingDataTable) dataTableId(before.name) else before.name
     require(view.isDefined == meta.usesBackingDataTable, "Incomplete replacement view")
     if (table != oldTable && table != before.name && SessionCatalogLookup.tableExists(spark, table))
       reject(before.name, s"${sqlIdent(table)} already exists")
-    val after   = Journal(before.name, Nil, Seq(table -> meta.location), view, before.previous)
+    val after = Journal(
+      before.name,
+      Nil,
+      Seq(table -> meta.location),
+      view,
+      before.previous,
+      before.retiringPair,
+      before.stagedPair
+    )
     val pending = meta.copy(properties = meta.properties.updated(JournalKey, encode(after)))
     before.view.foreach { saved =>
       val current = SessionCatalogLookup.getTableMetadata(spark, saved.ident)
@@ -702,8 +808,13 @@ private[spark] object MaterializedViewReplacement extends Logging {
     */
   def withRetirement(published: MvMetadata, journal: Journal, old: MvMetadata): MvMetadata = {
     val due = retirements(old) ++ journal.previous.filter(_._1 == old.location)
-    if (due.isEmpty) published
-    else published.copy(properties = published.properties + (RetireKey -> encodeRetirements(due)))
+    val properties =
+      if (due.isEmpty) published.properties else published.properties + (RetireKey -> encodeRetirements(due))
+    val withPair = journal.retiringPair.fold(properties) { pair =>
+      require(!properties.contains(RetirePairKey), "An earlier hidden pair retirement is still pending")
+      properties.updated(RetirePairKey, encodePairGeneration(pair))
+    }
+    published.copy(properties = withPair)
   }
 
   /** Deletes the data the published replacement of `name` retired and keeps in the view's row what it could not
@@ -737,6 +848,25 @@ private[spark] object MaterializedViewReplacement extends Logging {
     catch {
       case NonFatal(error) =>
         logWarning(s"[openivm] replaced ${sqlIdent(name)}; its replaced data is retired later: $error")
+    }
+
+  private def retirePair(spark: SparkSession, name: TableIdentifier): Unit =
+    MvCatalog.lookupStored(spark, name).foreach { live =>
+      live.properties.get(RetirePairKey).foreach { encoded =>
+        val generation = decodePairGeneration(encoded)
+        try {
+          HiddenMvRetirement.retireReplacedPair(spark, generation, live)
+          OpenIvmStateBarrier.withMutation(spark) {
+            MvCatalog.lookupStored(spark, live.name).foreach { current =>
+              require(current.properties.get(RetirePairKey).contains(encoded), "Retired hidden pair changed")
+              MvCatalog.upsert(spark, current.copy(properties = current.properties - RetirePairKey))
+            }
+          }
+        } catch {
+          case NonFatal(error) =>
+            logWarning(s"[openivm] replaced ${sqlIdent(name)}, but hidden-pair retirement remains journaled: $error")
+        }
+      }
     }
 
   /** Deletes the retired data `live`'s row records, except at `keep`.
@@ -859,12 +989,17 @@ private[spark] object MaterializedViewReplacement extends Logging {
 
   /** Restores a journaled view for a caller that already holds its locks. */
   def recoverHeld(spark: SparkSession, meta: MvMetadata): MvMetadata =
-    if (meta.properties.contains(JournalKey)) restore(spark, meta) else meta
+    if (meta.properties.contains(JournalKey)) restore(spark, meta)
+    else {
+      retirePair(spark, meta.name)
+      MvCatalog.lookupStored(spark, meta.name).getOrElse(meta)
+    }
 
   def recoverHeld(spark: SparkSession, name: TableIdentifier, found: Option[MvMetadata]): Option[MvMetadata] =
     found.orElse(storedJournal(spark, name)) match {
       case Some(meta) if meta.properties.contains(JournalKey) => Some(restore(spark, meta))
-      case _                                                  => found
+      case Some(meta)                                          => Some(recoverHeld(spark, meta))
+      case None                                                => found
     }
 
   def requireNoPendingSwap(spark: SparkSession, name: TableIdentifier, found: Option[MvMetadata]): Unit =
@@ -916,6 +1051,7 @@ private[spark] object MaterializedViewReplacement extends Logging {
       )
     }
     val newPaths = journal.newPaths.filterNot(samePath(spark, _, meta.location))
+    if (!committed) journal.stagedPair.foreach(HiddenMvRetirement.discardStagedReplacement(spark, _))
     def describe(id: TableIdentifier): Option[CatalogTable] = SessionCatalogLookup.tableMetadata(spark, id)
     CommandLocalState.withDmlBypass {
       val registrations = journal.name +: journal.tables.map(_._1)
@@ -983,6 +1119,7 @@ private[spark] object MaterializedViewReplacement extends Logging {
       MvCatalog.upsert(spark, restored)
     }
     if (retired.nonEmpty) retire(spark, meta.name, keep)
+    retirePair(spark, meta.name)
     restored
   }
 
@@ -1414,12 +1551,68 @@ private[spark] object MaterializedViewReplacement extends Logging {
 
   private def putIdent(node: ObjectNode, id: TableIdentifier): Unit = {
     id.database.foreach(node.put("database", _))
+    id.catalog.foreach(node.put("catalog", _))
     node.put("table", id.table)
     ()
   }
 
   private def ident(node: JsonNode): TableIdentifier =
-    TableIdentifier(node.get("table").asText(), Option(node.get("database")).map(_.asText()))
+    TableIdentifier(
+      node.get("table").asText(),
+      Option(node.get("database")).map(_.asText()),
+      Option(node.get("catalog")).map(_.asText())
+    )
+
+  private def putMember(node: ObjectNode, member: ReservedCreate.Member): Unit = {
+    node.put("path", member.path)
+    node.put("tableId", member.tableId)
+    node.put("writeToken", member.writeToken)
+  }
+
+  private def member(node: JsonNode): ReservedCreate.Member =
+    ReservedCreate.Member(node.get("path").asText(), node.get("tableId").asText(), node.get("writeToken").asText())
+
+  private def putPair(node: ObjectNode, pair: ReservedCreate.Pair): Unit = {
+    node.put("token", pair.token)
+    node.put("binding", pair.binding)
+    putMember(node.putObject("parent"), pair.parent)
+    putMember(node.putObject("child"), pair.child)
+  }
+
+  private def pair(node: JsonNode): ReservedCreate.Pair =
+    ReservedCreate.Pair(
+      node.get("token").asText(),
+      node.get("binding").asText(),
+      member(node.get("parent")),
+      member(node.get("child"))
+    )
+
+  private def putPairGeneration(node: ObjectNode, generation: PairGeneration): Unit = {
+    putIdent(node.putObject("owner"), generation.owner)
+    putIdent(node.putObject("name"), generation.name)
+    node.put("ownerIdentity", generation.ownerIdentity)
+    node.put("childIdentity", generation.childIdentity)
+    putPair(node.putObject("pair"), generation.pair)
+  }
+
+  private def pairGeneration(node: JsonNode): PairGeneration = {
+    val value = pair(node.get("pair"))
+    PairGeneration(
+      ident(node.get("owner")),
+      ident(node.get("name")),
+      value,
+      node.get("ownerIdentity").asText(),
+      Option(node.get("childIdentity")).map(_.asText()).getOrElse("staged:" + value.token)
+    )
+  }
+
+  private def encodePairGeneration(generation: PairGeneration): String = {
+    val root = mapper.createObjectNode()
+    putPairGeneration(root, generation)
+    mapper.writeValueAsString(root)
+  }
+
+  private def decodePairGeneration(text: String): PairGeneration = pairGeneration(mapper.readTree(text))
 
   private def encode(journal: Journal): String = {
     val root = mapper.createObjectNode()
@@ -1446,6 +1639,8 @@ private[spark] object MaterializedViewReplacement extends Logging {
       val namespace = node.putArray("namespace")
       saved.namespace.foreach(namespace.add)
     }
+    journal.retiringPair.foreach(pair => putPairGeneration(root.putObject("retiringPair"), pair))
+    journal.stagedPair.foreach(pair => putPairGeneration(root.putObject("stagedPair"), pair))
     mapper.writeValueAsString(root)
   }
 
@@ -1465,7 +1660,9 @@ private[spark] object MaterializedViewReplacement extends Logging {
           strings(node.get("namespace"))
         )
       },
-      Option(root.get("previous")).map(node => node.get("location").asText() -> node.get("id").asText())
+      Option(root.get("previous")).map(node => node.get("location").asText() -> node.get("id").asText()),
+      Option(root.get("retiringPair")).map(pairGeneration),
+      Option(root.get("stagedPair")).map(pairGeneration)
     )
   }
 }

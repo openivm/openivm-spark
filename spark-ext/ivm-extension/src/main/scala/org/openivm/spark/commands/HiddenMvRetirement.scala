@@ -5,7 +5,14 @@ import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.delta.DeltaLog
-import org.openivm.spark.common.{LakehouseRoots, LifecycleDeadline, LifecycleDeadlineContext, MvCatalog, MvMetadata}
+import org.openivm.spark.common.{
+  LakehouseRoots,
+  LifecycleDeadline,
+  LifecycleDeadlineContext,
+  MvCatalog,
+  MvMetadata,
+  SessionCatalogLookup
+}
 import org.openivm.spark.streaming.{StreamingLifecycleSettings, StreamingTableMetadata}
 
 /** Retires the child first, retaining the parent row as the recovery anchor until both member cleanups finish. */
@@ -95,6 +102,120 @@ private[commands] object HiddenMvRetirement {
         head.metadata.configuration.get(ReservedCreate.PairKey).contains(target.pair.token)),
       "Hidden child was replaced before retirement"
     )
+  }
+
+  private def memberMatches(
+      spark: SparkSession,
+      member: ReservedCreate.Member,
+      pair: ReservedCreate.Pair,
+      reserved: Boolean
+  ): Boolean = {
+    val path = new Path(member.path)
+    val log  = DeltaLog.forTable(spark, path)
+    val head = log.update()
+    if (head.version < 0L) {
+      reserved || ReservedCreate.emptyTarget(spark, path)
+    } else
+      reserved && head.metadata.id == member.tableId &&
+        head.metadata.configuration.get(ReservedCreate.PairKey).contains(pair.token)
+  }
+
+  /** Removes an unpublished replacement pair while its owning replacement journal remains the recovery anchor. */
+  def discardStagedReplacement(spark: SparkSession, generation: MaterializedViewReplacement.PairGeneration): Unit = {
+    val pair   = generation.pair
+    val target = HiddenMvTarget.Target(generation.owner, generation.name, pair)
+    val reserved = ReservedCreate.pairReservationMatches(spark, pair)
+    require(
+      memberMatches(spark, pair.parent, pair, reserved) && memberMatches(spark, pair.child, pair, reserved),
+      "Staged hidden pair changed its reserved identities"
+    )
+    val child = MvCatalog.lookupStored(spark, target.name)
+    child.foreach(validateChild(spark, target, _))
+    child match {
+      case Some(meta) =>
+        withChild(spark, target, pair.token) {
+          MaterializedViewLifecycle.dropOne(spark, target.name, meta, pair.token)
+        }
+      case None =>
+        require(
+          !SessionCatalogLookup.tableExists(spark, target.name),
+          "Unpublished hidden child has an unjournaled catalog registration"
+        )
+    }
+    require(
+      MvCatalog.lookupStored(spark, target.name).isEmpty && absent(spark, pair.child.path),
+      "Staged hidden child cleanup is incomplete"
+    )
+    ReservedCreate.releaseManagedDiscovery(spark, pair, generation.owner.database)
+  }
+
+  private def beginReplacement(
+      spark: SparkSession,
+      target: HiddenMvTarget.Target,
+      generation: MaterializedViewReplacement.PairGeneration
+  ): Unit = {
+    val saved = read(spark, target.pair)
+    val child = MvCatalog.lookupStored(spark, target.name)
+    child.foreach(validateChild(spark, target, _))
+    val childIdentity = child.map(MvCatalog.mvIdentity).orElse(saved.map(_(3))).getOrElse(generation.childIdentity)
+    require(childIdentity == generation.childIdentity, "Replaced hidden child identity changed")
+    val fields = Vector(
+      "retired-v1",
+      target.pair.token,
+      generation.ownerIdentity,
+      childIdentity,
+      target.owner.quotedString,
+      target.name.quotedString,
+      target.pair.parent.tableId,
+      target.pair.child.tableId
+    )
+    ReservedCreate.retainRetirementDiscovery(spark, target.pair, target.owner.database)
+    if (saved.isEmpty) {
+      val marker = path(spark, target.pair)
+      StreamingTableMetadata.writeNewAtomically(
+        marker.getFileSystem(spark.sessionState.newHadoopConf()),
+        marker,
+        json.writeValueAsBytes(fields.toArray)
+      )
+    }
+    require(read(spark, target.pair).contains(fields), "Replaced hidden pair retirement changed generation")
+  }
+
+  /** Retires the old child after the replacement metadata has committed and generic parent data cleanup has run. */
+  def retireReplacedPair(
+      spark: SparkSession,
+      generation: MaterializedViewReplacement.PairGeneration,
+      currentOwner: MvMetadata
+  ): Unit = {
+    val target = HiddenMvTarget.Target(generation.owner, generation.name, generation.pair)
+    require(
+      MvCatalog.qualifiedName(spark, currentOwner.name) == MvCatalog.qualifiedName(spark, target.owner) &&
+        MvCatalog.mvIdentity(currentOwner) != generation.ownerIdentity &&
+        MvCommandHelper.mvLockKeys(spark, target.owner, None).exists(RefreshMutex.writeHeldByCurrentThread),
+      "Replaced hidden pair retirement requires the committed owner lock"
+    )
+    ReservedCreate.recoverPair(
+      spark,
+      target.pair.token,
+      target.pair.binding,
+      target.pair.parent.path,
+      target.pair.child.path
+    )
+    RefreshMutex.withLock("hidden-pair:" + target.pair.token) {
+      beginReplacement(spark, target, generation)
+      withChild(spark, target, target.pair.token) {
+        MvCatalog.lookupStored(spark, target.name).foreach { child =>
+          MaterializedViewLifecycle.dropOne(spark, target.name, child, target.pair.token)
+        }
+      }
+      require(
+        MvCatalog.lookupStored(spark, target.name).isEmpty && absent(spark, target.pair.parent.path) &&
+          absent(spark, target.pair.child.path),
+        "Replaced hidden pair retirement is incomplete"
+      )
+      requireRetired(spark, target.pair)
+      ReservedCreate.releaseRetirementDiscovery(spark, target.pair, target.owner.database)
+    }
   }
 
   private def begin(spark: SparkSession, target: HiddenMvTarget.Target, parent: MvMetadata): Unit = {

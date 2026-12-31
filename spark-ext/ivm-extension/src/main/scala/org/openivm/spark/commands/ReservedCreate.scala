@@ -335,7 +335,13 @@ private[commands] object ReservedCreate {
   /** Reserves both physical identities before either member writes. The caller must journal the returned token;
     * recovery loads that reservation instead of allocating a new child for an already written parent.
     */
-  def reservePair(spark: SparkSession, binding: String, parentPath: String, childPath: String): Pair = {
+  def reservePair(
+      spark: SparkSession,
+      binding: String,
+      parentPath: String,
+      childPath: String,
+      beforePersist: Pair => Unit = _ => ()
+  ): Pair = {
     def member(path: String): Member =
       Member(StreamingTableMetadata.normalizePath(spark, path), UUID.randomUUID().toString, UUID.randomUUID().toString)
     val pair  = Pair(UUID.randomUUID().toString, binding, member(parentPath), member(childPath))
@@ -344,9 +350,20 @@ private[commands] object ReservedCreate {
       val log = DeltaLog.forTable(spark, new Path(member.path))
       require(log.update().version == -1L && emptyTarget(spark, log.dataPath), "CREATE pair requires empty targets")
     }
+    beforePersist(pair)
     val path = pairPath(spark, pair.token)
     StreamingTableMetadata.writeNewAtomically(path.getFileSystem(spark.sessionState.newHadoopConf()), path, bytes)
     pair
+  }
+
+  def pairReservationMatches(spark: SparkSession, pair: Pair): Boolean = {
+    val path = pairPath(spark, pair.token)
+    val fs   = path.getFileSystem(spark.sessionState.newHadoopConf())
+    if (!fs.exists(path)) false
+    else {
+      require(matches(spark, path, pairBytes(spark, pair)), "CREATE pair reservation changed")
+      true
+    }
   }
 
   def recoverPair(
@@ -475,18 +492,23 @@ private[commands] object ReservedCreate {
       binding: String,
       parentPath: String,
       childPath: String,
-      managedRoot: Option[Path] = None
+      managedRoot: Option[Path] = None,
+      beforePersist: Pair => Unit = _ => ()
   ): Pair =
     RefreshMutex.withLock("hidden-pair:" + StreamingTableMetadata.normalizePath(spark, parentPath)) {
-      discoverPair(spark, binding, parentPath, childPath, managedRoot).getOrElse {
-        val pair = reservePair(spark, binding, parentPath, childPath)
-        val path = discoveryPath(spark, pair.parent.path, managedRoot)
-        StreamingTableMetadata.writeNewAtomically(
-          path.getFileSystem(spark.sessionState.newHadoopConf()),
-          path,
-          pairBytes(spark, pair)
-        )
-        pair
+      discoverPair(spark, binding, parentPath, childPath, managedRoot) match {
+        case Some(pair) =>
+          beforePersist(pair)
+          pair
+        case None =>
+          val pair = reservePair(spark, binding, parentPath, childPath, beforePersist)
+          val path = discoveryPath(spark, pair.parent.path, managedRoot)
+          StreamingTableMetadata.writeNewAtomically(
+            path.getFileSystem(spark.sessionState.newHadoopConf()),
+            path,
+            pairBytes(spark, pair)
+          )
+          pair
       }
     }
 

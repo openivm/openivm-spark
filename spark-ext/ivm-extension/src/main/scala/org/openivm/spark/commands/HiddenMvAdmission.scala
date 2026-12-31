@@ -66,9 +66,11 @@ private[commands] object HiddenMvAdmission {
       analyzed: LogicalPlan,
       parentScope: Option[DeltaInputPlan.Scope],
       approval: Option[String],
-      eligible: => Boolean
-  )(publish: => A): Option[A] = {
-    val parentPath = MvCommandHelper.mvLocation(spark, name)
+      eligible: => Boolean,
+      parentPathOverride: Option[String] = None,
+      replacement: Option[MaterializedViewReplacement.Journal] = None
+  )(publish: Option[MaterializedViewReplacement.Journal] => A): Option[A] = {
+    val parentPath = parentPathOverride.getOrElse(MvCommandHelper.mvLocation(spark, name))
     val root       = ReservedCreate.managedStagingRoot(spark, name.database, parentPath)
     val identity   = StreamingTableMetadata.normalizePath(spark, parentPath)
     val suffix     = RewriteLineage.sha256Utf8(identity + binding(sql))
@@ -99,12 +101,28 @@ private[commands] object HiddenMvAdmission {
       val childScope = scope(spark, child, program, parentScope, None)
       preflight(spark, parentScope, childScope, approval)
       val journal = saved.getOrElse(input(key, -1L, -1L, cut))
-      val pair =
-        prior.getOrElse(ReservedCreate.reserveDiscoverablePair(spark, binding(sql), parentPath, childPath, root))
-      // No member can write until the discoverable pair has its first journal.
+      var stagedReplacement = replacement
+      def recordStaged(pair: ReservedCreate.Pair): Unit = {
+        val target = HiddenMvTarget.Target(name, child, pair, inputOperation = Some(key))
+        stagedReplacement = stagedReplacement.map(MaterializedViewReplacement.recordStagedPair(spark, _, target))
+      }
+      val pair = prior.getOrElse(
+        ReservedCreate.reserveDiscoverablePair(
+          spark,
+          binding(sql),
+          parentPath,
+          childPath,
+          root,
+          recordStaged
+        )
+      )
+      if (prior.nonEmpty) recordStaged(pair)
+      // No member can write until both the discoverable pair and its replacement journal are durable.
       ReservedCreate.recordInput(spark, pair, journal)
       val target = HiddenMvTarget.Target(name, child, pair, inputOperation = Some(key))
-      execute(spark, target, journal, sql, program, parentScope, childScope, approval)(publish)
+      execute(spark, target, journal, sql, program, parentScope, childScope, approval) {
+        publish(stagedReplacement)
+      }
     }
   }
 
