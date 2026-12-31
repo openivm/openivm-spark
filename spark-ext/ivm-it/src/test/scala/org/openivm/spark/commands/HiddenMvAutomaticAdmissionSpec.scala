@@ -13,6 +13,7 @@ import org.openivm.spark.common.{
   RewriteLineage
 }
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
+import org.openivm.spark.streaming.StreamingTableManager
 
 class HiddenMvAutomaticAdmissionSpec extends IvmParitySpecBase("hidden-mv-auto-admission") with CdfMode {
   override protected def extraSparkConf: Map[String, String] =
@@ -165,6 +166,17 @@ class HiddenMvAutomaticAdmissionSpec extends IvmParitySpecBase("hidden-mv-auto-a
     EvaluationClock.withFixedClock(first)(sql(statement(replace = false, oldBody)))
     val oldMeta = MvCatalog.lookupStored(spark, view).get
     val oldPair = HiddenMvRetirement.target(spark, oldMeta).pair
+    val cascadeReaders = StreamingTableManager.resolveMaterializedCascadeDescendants(spark, oldMeta).map { reader =>
+      s"${reader.kind}:${reader.name.mkString(".")}:${reader.dataPath}:${reader.deltaTableId}:${reader.tableId}"
+    }
+    val catalogViews = MvCatalog.list(spark).map { meta =>
+      s"${meta.name.unquotedString}:${meta.location}:${meta.properties.get(HiddenMvTarget.OwnerKey)}:" +
+        s"${meta.properties.get(HiddenMvTarget.PairKey)}:${MvCatalog.mvIdentity(meta)}:${meta.sourceTables.mkString(",")}"
+    }
+    assert(
+      !MaterializedViewReplacement.readByWithoutPairCore(spark, oldMeta),
+      s"Pair replacement counted its own core as an external reader; cascade=$cascadeReaders catalog=$catalogViews"
+    )
     EvaluationClock.withFixedClock(second)(sql(statement(replace = true, newBody)))
 
     val replaced = MvCatalog.lookupStored(spark, view).get

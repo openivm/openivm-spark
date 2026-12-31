@@ -631,7 +631,7 @@ private[spark] object MaterializedViewReplacement extends Logging {
       mvIdentity: String
   )
 
-  private def readByWithoutPairCore(spark: SparkSession, meta: MvMetadata): Boolean = {
+  private[commands] def readByWithoutPairCore(spark: SparkSession, meta: MvMetadata): Boolean = {
     val pairCore =
       if (!meta.properties.contains(HiddenMvParent.PairKey) || meta.properties.contains(HiddenMvTarget.OwnerKey)) None
       else {
