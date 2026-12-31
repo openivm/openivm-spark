@@ -177,6 +177,34 @@ class OpenIvmIncrementalSnapshotSpec extends AnyFunSpec with Matchers {
     }
   }
 
+  it("reads requested immutable history without fetching unrelated payloads or weakening a V3 restore") {
+    fixture { f =>
+      val random = new java.util.Random(698L)
+      def bytes(size: Int): Array[Byte] = {
+        val data = new Array[Byte](size)
+        random.nextBytes(data)
+        data
+      }
+      val wanted = bytes(20000)
+      val other  = bytes(31000)
+      f.write("wanted", wanted)
+      f.write("other", other)
+      val writer   = f.publish("history")
+      val snapshot = new RemotePath(f.dir.resolve("history").toUri)
+      val digest   = OpenIvmSnapshotArchive.sha256(f.dir.resolve("history").resolve(ManifestName).toFile)
+      val gone     = writer.references.find(_.digest == sha256(other)).get
+      fs.delete(gone.path(f.control), false) shouldBe true
+      def history(target: String, name: String): Unit =
+        extractHistory(fs, f.control, snapshot, digest, f.dir.resolve(target).toFile, Set(name))
+      history("selected", "wanted")
+      Files.readAllBytes(f.dir.resolve("selected/wanted")).toSeq shouldBe wanted.toSeq
+      Files.exists(f.dir.resolve("selected/other")) shouldBe false
+      intercept[IOException](history("unavailable", "other"))
+      intercept[IOException](history("absent", "never-published"))
+      intercept[IOException](f.restore("history", _ == "wanted"))
+    }
+  }
+
   it("compresses redundant payloads and enforces the declared expansion before accepting a block") {
     fixture { f =>
       val bytes = Array.fill[Byte](200000)(7)

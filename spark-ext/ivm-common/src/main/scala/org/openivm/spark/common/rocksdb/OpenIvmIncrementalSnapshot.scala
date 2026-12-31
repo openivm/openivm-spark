@@ -330,6 +330,38 @@ private[rocksdb] object OpenIvmIncrementalSnapshot {
       local: File,
       full: Boolean,
       collect: Boolean
+  )(include: String => Boolean): Option[Inventory] =
+    readInventory(fs, control, snapshot, digest, local, full, collect, verifyExcluded = true)(include)
+
+  /** Read from a separate immutable history inventory. An ordinary V3 restore, even a selective proof, still verifies
+    * all payloads. This path returns neither a trust receipt for an unrequested payload nor a partial reuse index.
+    * The caller supplies a private staging directory and installs it only after this call succeeds.
+    */
+  def extractHistory(
+      fs: FileSystem,
+      control: Path,
+      snapshot: Path,
+      digest: String,
+      local: File,
+      names: Set[String]
+  ): Unit = {
+    names.foreach(OpenIvmSnapshotArchive.safeName)
+    val missing = mutable.HashSet.empty[String] ++ names
+    readInventory(fs, control, snapshot, digest, local, full = false, collect = false, verifyExcluded = false) { name =>
+      missing.remove(name)
+    }
+    check(missing.isEmpty, "missing history entry")
+  }
+
+  private def readInventory(
+      fs: FileSystem,
+      control: Path,
+      snapshot: Path,
+      digest: String,
+      local: File,
+      full: Boolean,
+      collect: Boolean,
+      verifyExcluded: Boolean
   )(include: String => Boolean): Option[Inventory] = {
     val root  = readRoot(fs, snapshot, digest)
     var files = root.readLong()
@@ -400,7 +432,7 @@ private[rocksdb] object OpenIvmIncrementalSnapshot {
               if (collect) objects.synchronized { listedFiles(name) = Listed(length, Inline(data)) }
             } else {
               val fileRef = readRef(in)
-              transfers.submit {
+              if (selected || verifyExcluded) transfers.submit {
                 val out    = output()
                 val nested = mutable.ArrayBuffer.empty[Ref]
                 try readFile(fileRef, length, out, nested)
