@@ -9,6 +9,7 @@ import org.openivm.spark.common.{
   ChangeFeedMode,
   ChangePropagationFactory,
   DeltaSourcePolicy,
+  FeatureGate,
   LakehouseRoots,
   LogInputs,
   PublicOutputNames,
@@ -106,6 +107,16 @@ case class ExplainCreateMaterializedViewCommand(
       val eligible     = blockers.isEmpty
       val tieDependent = verdict.tieDependent
       val windowed     = classification.refreshType == RefreshTypeCode.ClockWindowRecompute
+      val hiddenPairCandidate =
+        if (windowed && FeatureGate.hiddenMvAutoAdmissionEnabled(spark))
+          HiddenMvDefinition.admit(spark, name, queryText, result.analyzed, sourceOptions).fold("") { split =>
+            val report = ExplainCreateMaterializedViewCommand.mapper.createObjectNode()
+            report.put("parent_view", viewName)
+            report.put("hidden_core_sql_sha256", org.openivm.spark.common.RewriteLineage.sha256Utf8(split.coreSql))
+            report.putArray("parts").add("parent_view").add("hidden_core")
+            s"\"hidden_pair_candidate\":${ExplainCreateMaterializedViewCommand.mapper.writeValueAsString(report)},"
+          }
+        else ""
 
       OpenIvmInsightEvents.classification(
         spark = spark,
@@ -171,6 +182,7 @@ case class ExplainCreateMaterializedViewCommand(
           s""""refresh_type_name":${ExplainCreateMaterializedViewCommand.jsonStr(classification.refreshTypeName)},""" +
           s""""reason":${ExplainCreateMaterializedViewCommand.jsonStr(classification.reason)},""" +
           clockWindow +
+          hiddenPairCandidate +
           s""""source_tables":${ExplainCreateMaterializedViewCommand.jsonStrArray(result.sourceTables)},""" +
           // As CREATE does, CDF mode reads an unmaintained Delta input without a change data feed from its log.
           s""""log_inputs":${LogInputs.encode(

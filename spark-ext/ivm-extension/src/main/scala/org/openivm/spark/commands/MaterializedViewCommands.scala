@@ -7782,7 +7782,9 @@ case class CreateMaterializedViewCommand(
             MaterializedViewReplacement.prepare(spark, name, old, Seq(location, dataLocation).distinct)
           }
           require(
-            journal.newPaths.exists(path => normalizeDeltaPath(new Path(path)) == normalizeDeltaPath(new Path(location))) &&
+            journal.newPaths.exists(path =>
+              normalizeDeltaPath(new Path(path)) == normalizeDeltaPath(new Path(location))
+            ) &&
               (old.properties.contains(HiddenMvParent.PairKey) == journal.retiringPair.isDefined),
             "Replacement journal does not describe the staged generation"
           )

@@ -100,7 +100,7 @@ private[commands] object HiddenMvAdmission {
     split.map { program =>
       val childScope = scope(spark, child, program, parentScope, None)
       preflight(spark, parentScope, childScope, approval)
-      val journal = saved.getOrElse(input(key, -1L, -1L, cut))
+      val journal           = saved.getOrElse(input(key, -1L, -1L, cut))
       var stagedReplacement = replacement
       def recordStaged(pair: ReservedCreate.Pair): Unit = {
         val target = HiddenMvTarget.Target(name, child, pair, inputOperation = Some(key))

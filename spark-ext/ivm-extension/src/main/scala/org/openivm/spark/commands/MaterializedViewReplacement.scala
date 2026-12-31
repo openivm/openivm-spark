@@ -78,7 +78,7 @@ private[spark] object MaterializedViewReplacement extends Logging {
     * table ID. The replacement's metadata row publishes it, so neither a failed delete nor a stop after publication
     * loses it: the next replacement or DROP of the view deletes that data first.
     */
-  val RetireKey: String = "_ivm_replace_retire_v1"
+  val RetireKey: String     = "_ivm_replace_retire_v1"
   val RetirePairKey: String = "_ivm_replace_retire_pair_v1"
 
   private val GroupedWindowInputKey = "_ivm_grouped_window_input_v1"
@@ -690,7 +690,13 @@ private[spark] object MaterializedViewReplacement extends Logging {
 
   def recordStagedPair(spark: SparkSession, journal: Journal, target: HiddenMvTarget.Target): Journal = {
     val generation =
-      PairGeneration(target.owner, target.name, target.pair, "staged:" + target.pair.token, "staged:" + target.pair.token)
+      PairGeneration(
+        target.owner,
+        target.name,
+        target.pair,
+        "staged:" + target.pair.token,
+        "staged:" + target.pair.token
+      )
     val current = MvCatalog.lookupStored(spark, journal.name).getOrElse {
       throw new IllegalStateException(s"Missing replacement journal for ${sqlIdent(journal.name)}")
     }
@@ -708,7 +714,7 @@ private[spark] object MaterializedViewReplacement extends Logging {
         saved
       case None =>
         val pairPaths = Seq(target.pair.parent.path, target.pair.child.path)
-        val updated = saved.copy(newPaths = (saved.newPaths ++ pairPaths).distinct, stagedPair = Some(generation))
+        val updated   = saved.copy(newPaths = (saved.newPaths ++ pairPaths).distinct, stagedPair = Some(generation))
         MvCatalog.upsert(spark, current.copy(properties = current.properties.updated(JournalKey, encode(updated))))
         updated
     }
@@ -998,8 +1004,8 @@ private[spark] object MaterializedViewReplacement extends Logging {
   def recoverHeld(spark: SparkSession, name: TableIdentifier, found: Option[MvMetadata]): Option[MvMetadata] =
     found.orElse(storedJournal(spark, name)) match {
       case Some(meta) if meta.properties.contains(JournalKey) => Some(restore(spark, meta))
-      case Some(meta)                                          => Some(recoverHeld(spark, meta))
-      case None                                                => found
+      case Some(meta)                                         => Some(recoverHeld(spark, meta))
+      case None                                               => found
     }
 
   def requireNoPendingSwap(spark: SparkSession, name: TableIdentifier, found: Option[MvMetadata]): Unit =

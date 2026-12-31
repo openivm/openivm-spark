@@ -117,13 +117,13 @@ private[commands] object HiddenMvRetirement {
       reserved || ReservedCreate.emptyTarget(spark, path)
     } else
       reserved && head.metadata.id == member.tableId &&
-        head.metadata.configuration.get(ReservedCreate.PairKey).contains(pair.token)
+      head.metadata.configuration.get(ReservedCreate.PairKey).contains(pair.token)
   }
 
   /** Removes an unpublished replacement pair while its owning replacement journal remains the recovery anchor. */
   def discardStagedReplacement(spark: SparkSession, generation: MaterializedViewReplacement.PairGeneration): Unit = {
-    val pair   = generation.pair
-    val target = HiddenMvTarget.Target(generation.owner, generation.name, pair)
+    val pair     = generation.pair
+    val target   = HiddenMvTarget.Target(generation.owner, generation.name, pair)
     val reserved = ReservedCreate.pairReservationMatches(spark, pair)
     require(
       memberMatches(spark, pair.parent, pair, reserved) && memberMatches(spark, pair.child, pair, reserved),

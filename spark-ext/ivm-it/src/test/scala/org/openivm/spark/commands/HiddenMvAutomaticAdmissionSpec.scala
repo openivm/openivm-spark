@@ -131,6 +131,67 @@ class HiddenMvAutomaticAdmissionSpec extends IvmParitySpecBase("hidden-mv-auto-a
     assert(metadata.lastVersion == version + 2L)
   }
 
+  it("atomically replaces an admitted pair and reports both generations") {
+    val left  = "hmaa_repl_left"
+    val right = "hmaa_repl_right"
+    val view  = TableIdentifier("hmaa_repl_parent", Some("default"))
+    val oldBody =
+      s"WITH core AS (SELECT l.id, l.amount + r.adjustment AS total FROM $left l JOIN $right r ON l.id = r.id) " +
+        "SELECT total, current_timestamp() AS tick FROM core"
+    val newBody = oldBody.replace("l.amount + r.adjustment", "l.amount + r.adjustment + 100")
+    def statement(replace: Boolean, query: String): String = {
+      val verb = if (replace) "CREATE OR REPLACE" else "CREATE"
+      val hash = RewriteLineage.sha256Utf8(query)
+      s"$verb MATERIALIZED VIEW ${view.unquotedString} " +
+        s"TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}'='$hash') " +
+        s"REFRESH POLICY INCREMENTAL STRICT AS $query"
+    }
+    sql(s"CREATE TABLE $left (id INT, amount BIGINT) USING DELTA TBLPROPERTIES ('delta.enableChangeDataFeed'='true')")
+    sql(
+      s"CREATE TABLE $right (id INT, adjustment BIGINT) USING DELTA TBLPROPERTIES ('delta.enableChangeDataFeed'='true')"
+    )
+    sql(s"INSERT INTO $left VALUES (1, 10), (2, 20)")
+    sql(s"INSERT INTO $right VALUES (1, 1), (2, 2)")
+    val first  = Instant.parse("2025-01-01T00:00:00Z")
+    val second = Instant.parse("2025-01-02T00:00:00Z")
+    EvaluationClock.withFixedClock(first)(sql(statement(replace = false, oldBody)))
+    val oldMeta = MvCatalog.lookupStored(spark, view).get
+    val oldPair = HiddenMvRetirement.target(spark, oldMeta).pair
+    EvaluationClock.withFixedClock(second)(sql(statement(replace = true, newBody)))
+
+    val replaced = MvCatalog.lookupStored(spark, view).get
+    val pair     = HiddenMvRetirement.target(spark, replaced)
+    assert(replaced.properties(HiddenMvParent.PairKey) != oldPair.token)
+    assert(pair.pair.parent.path != oldPair.parent.path && pair.pair.child.path != oldPair.child.path)
+    assertMvCorrect(view.unquotedString, newBody.replace("current_timestamp()", s"TIMESTAMP '${second.toString}'"))
+
+    val verified = sql(s"VERIFY MATERIALIZED VIEW ${view.unquotedString}").head()
+    assert(verified.getAs[String]("status") == "PASS", verified.toString)
+    assert(verified.getAs[String]("hidden_core") == pair.name.unquotedString, verified.toString)
+    assert(verified.getAs[String]("hidden_core_table_id") == pair.pair.child.tableId, verified.toString)
+    val evidence = RefreshProfileCatalog
+      .evidence(spark, MvCommandHelper.metaName(view))
+      .find(_.refreshId == verified.getAs[String]("refresh_id"))
+      .get
+    val hiddenPair = new com.fasterxml.jackson.databind.ObjectMapper().readTree(evidence.detail).get("hidden_pair")
+    assert(hiddenPair.get("parent_path").asText() == pair.pair.parent.path)
+    assert(hiddenPair.get("parent_table_id").asText() == pair.pair.parent.tableId)
+    assert(hiddenPair.get("core_path").asText() == pair.pair.child.path)
+    assert(hiddenPair.get("core_table_id").asText() == pair.pair.child.tableId)
+    assert(hiddenPair.get("consumed_core_version").asLong() == verified.getAs[Long]("hidden_core_version"))
+
+    val explained =
+      sql(statement(replace = false, newBody).replace("CREATE MATERIALIZED VIEW", "EXPLAIN CREATE MATERIALIZED VIEW"))
+        .head()
+        .getAs[String]("explain")
+    val candidate = new com.fasterxml.jackson.databind.ObjectMapper().readTree(explained).get("hidden_pair_candidate")
+    assert(candidate.get("parent_view").asText() == MvCommandHelper.metaName(view))
+    assert(candidate.get("parts").size() == 2)
+    assert(candidate.get("parts").get(0).asText() == "parent_view")
+    assert(candidate.get("parts").get(1).asText() == "hidden_core")
+    assert(candidate.get("hidden_core_sql_sha256").asText().matches("[0-9a-f]{64}"))
+  }
+
   it("leaves unclocked CREATE and REFRESH unpaired") {
     sql("CREATE TABLE hmaa_plain (id INT) USING DELTA TBLPROPERTIES ('delta.enableChangeDataFeed'='true')")
     sql("INSERT INTO hmaa_plain VALUES (1)")

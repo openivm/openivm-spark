@@ -80,6 +80,9 @@ either member of the pair.
 | `tie_handling` | STRING | `exact` or `tie_aware` |
 | `reason` | STRING | why the view failed or could not be verified; NULL on `PASS` |
 | `message` | STRING | an explanation, and the tie count of a `tie_aware` `PASS` |
+| `hidden_core` | STRING | hidden core view name, set on `PASS` for a paired view |
+| `hidden_core_table_id` | STRING | Delta table ID of the verified hidden core |
+| `hidden_core_version` | BIGINT | exact hidden core version consumed by the verified parent commit |
 
 `schema_equal` is set once VERIFY compared the query's and the view's schemas,
 and NULL when it stopped before. `missing_rows`, `extra_rows` and

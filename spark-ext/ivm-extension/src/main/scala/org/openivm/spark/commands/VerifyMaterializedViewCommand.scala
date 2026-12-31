@@ -86,8 +86,13 @@ private[commands] object VerifyMaterializedView {
     AttributeReference("extra_rows", LongType, nullable = true)(),
     AttributeReference("tie_handling", StringType, nullable = true)(),
     AttributeReference("reason", StringType, nullable = true)(),
-    AttributeReference("message", StringType, nullable = true)()
+    AttributeReference("message", StringType, nullable = true)(),
+    AttributeReference("hidden_core", StringType, nullable = true)(),
+    AttributeReference("hidden_core_table_id", StringType, nullable = true)(),
+    AttributeReference("hidden_core_version", LongType, nullable = true)()
   )
+
+  private final case class HiddenCoreVerification(name: String, tableId: String, version: Long)
 
   private final case class Result(
       status: String,
@@ -101,7 +106,8 @@ private[commands] object VerifyMaterializedView {
       extra: Option[Long] = None,
       tieHandling: Option[String] = None,
       reason: Option[String] = None,
-      message: Option[String] = None
+      message: Option[String] = None,
+      hiddenCore: Option[HiddenCoreVerification] = None
   ) {
     def refused(code: String, why: String): Result =
       copy(status = Unavailable, reason = Some(code), message = Some(why))
@@ -120,7 +126,10 @@ private[commands] object VerifyMaterializedView {
       extra.map(Long.box).orNull,
       tieHandling.orNull,
       reason.orNull,
-      message.orNull
+      message.orNull,
+      hiddenCore.map(_.name).orNull,
+      hiddenCore.map(_.tableId).orNull,
+      hiddenCore.map(value => Long.box(value.version)).orNull
     )
   }
 
@@ -278,7 +287,7 @@ private[commands] object VerifyMaterializedView {
             else
               replayable(pairedRows(spark, meta, row, replay, current)) match {
                 case Left((code, why)) => recorded.refused(code, why)
-                case Right((expected, child)) =>
+                case Right((expected, child, hiddenCore)) =>
                   val parent = compare(spark, recorded, row, replay, committed)
                   if (parent.status != Pass) parent
                   else if (!sameSchema(spark, expected.schema, child.schema))
@@ -289,7 +298,7 @@ private[commands] object VerifyMaterializedView {
                         parent.refused(UncomparableColumnType, s"Cannot compare hidden child column ${field.name}")
                       case None =>
                         val (missing, extra) = difference(expected, child)
-                        if (missing == 0L && extra == 0L) parent
+                        if (missing == 0L && extra == 0L) parent.copy(hiddenCore = Some(hiddenCore))
                         else
                           parent.failed(
                             HiddenChildRowsDiffer,
@@ -307,7 +316,7 @@ private[commands] object VerifyMaterializedView {
       row: JsonNode,
       replay: RefreshEvidence.Replay,
       current: Boolean
-  ): (DataFrame, DataFrame) = {
+  ): (DataFrame, DataFrame, HiddenCoreVerification) = {
     def prove(condition: Boolean, detail: => String): Unit =
       if (!condition) throw new Unreplayable(HiddenPairEvidenceMismatch, detail)
 
@@ -362,7 +371,11 @@ private[commands] object VerifyMaterializedView {
     val split = ClockFreeCore.split(spark, meta.querySql, replay.query).getOrElse {
       throw new Unreplayable(HiddenPairEvidenceMismatch, "The parent query no longer has its recorded clock-free core")
     }
-    cut.initialRows(spark, split.core) -> HiddenMvTarget.verificationRows(spark, target, consumed.childVersion)
+    (
+      cut.initialRows(spark, split.core),
+      HiddenMvTarget.verificationRows(spark, target, consumed.childVersion),
+      HiddenCoreVerification(target.name.unquotedString, pair.child.tableId, consumed.childVersion)
+    )
   }
 
   /** Why the view's table may no longer hold the rows refresh `refreshId` committed at the version the catalog
