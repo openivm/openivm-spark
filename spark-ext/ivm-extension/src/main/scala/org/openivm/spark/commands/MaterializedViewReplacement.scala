@@ -625,45 +625,52 @@ private[spark] object MaterializedViewReplacement extends Logging {
     * was created. A source that no longer resolves, or reads a V2 relation that is not a Delta table, counts as a
     * reader.
     */
-  private final case class PairCoreReadIdentity(
-      path: String,
-      deltaTableId: String,
-      mvIdentity: String
-  )
+  private final case class PairCoreReadIdentity(path: String, deltaTableId: String, mvIdentity: String)
+
+  private def pairCoreReadIdentity(
+      spark: SparkSession,
+      owner: TableIdentifier,
+      name: TableIdentifier,
+      pair: ReservedCreate.Pair
+  ): Option[PairCoreReadIdentity] =
+    MvCatalog.lookupStored(spark, name).filter { core =>
+      core.properties.get(HiddenMvTarget.OwnerKey).contains(owner.unquotedString) &&
+      core.properties.get(HiddenMvTarget.PairKey).contains(pair.token) &&
+      StreamingTableMetadata.normalizePath(spark, core.location) == pair.child.path &&
+      core.properties.get(MvMetadata.TargetDeltaTableIdKey).contains(pair.child.tableId)
+    }.map(core => PairCoreReadIdentity(pair.child.path, pair.child.tableId, MvCatalog.mvIdentity(core)))
 
   private[commands] def readByWithoutPairCore(spark: SparkSession, meta: MvMetadata): Boolean = {
-    val pairCore =
-      if (!meta.properties.contains(HiddenMvParent.PairKey) || meta.properties.contains(HiddenMvTarget.OwnerKey)) None
-      else {
-        val target = HiddenMvRetirement.target(spark, meta)
-        MvCatalog
-          .lookupStored(spark, target.name)
-          .filter { core =>
-            target.properties.forall { case (key, value) => core.properties.get(key).contains(value) } &&
-            StreamingTableMetadata.normalizePath(spark, core.location) == target.pair.child.path &&
-            core.properties.get(MvMetadata.TargetDeltaTableIdKey).contains(target.pair.child.tableId)
-          }
-          .map { core =>
-            PairCoreReadIdentity(
-              target.pair.child.path,
-              target.pair.child.tableId,
-              MvCatalog.mvIdentity(core)
-            )
-          }
+    val target = HiddenMvRetirement.target(spark, meta)
+    val retiring = pairCoreReadIdentity(spark, target.owner, target.name, target.pair)
+    val staged = MvCatalog
+      .lookupStored(spark, target.owner)
+      .flatMap(_.properties.get(JournalKey))
+      .map(decode)
+      .filter { journal =>
+        journal.name == target.owner &&
+        journal.retiringPair.exists(generation =>
+          generation.owner == target.owner && generation.name == target.name && generation.pair == target.pair &&
+            generation.ownerIdentity == MvCatalog.mvIdentity(meta)
+        )
       }
+      .flatMap(_.stagedPair)
+      .filter(_.owner == target.owner)
+      .flatMap(generation => pairCoreReadIdentity(spark, generation.owner, generation.name, generation.pair))
+    val internalCores = (retiring.toSeq ++ staged.toSeq).distinct
     val cascadeReader = StreamingTableManager.resolveMaterializedCascadeDescendants(spark, meta).exists { reader =>
-      !pairCore.exists(core =>
-        reader.kind == "materialized" && reader.dataPath == core.path &&
-          reader.deltaTableId == core.deltaTableId && reader.tableId == core.mvIdentity
+      !internalCores.exists(core =>
+        reader.kind == "materialized" && reader.dataPath == core.path && reader.deltaTableId == core.deltaTableId &&
+          reader.tableId == core.mvIdentity
       )
     }
-    cascadeReader || hasReader(spark, meta, pairCore.map(_.mvIdentity))
+    cascadeReader || hasReader(spark, meta, internalCores.map(_.mvIdentity).toSet)
   }
 
   private def hasReader(
       spark: SparkSession,
       meta: MvMetadata,
-      excludedMvIdentity: Option[String] = None
+      excludedMvIdentities: Set[String] = Set.empty
   ): Boolean = {
     val key = metaName(meta.name)
     val identity @ (path, _) =
@@ -676,7 +683,7 @@ private[spark] object MaterializedViewReplacement extends Logging {
           readDeltaPaths(spark.table(source).queryExecution.analyzed).forall(_.contains(path))
       )
     MvCatalog.list(spark).exists { other =>
-      !excludedMvIdentity.exists(_ == MvCatalog.mvIdentity(other)) && metaName(other.name) != key &&
+      !excludedMvIdentities.contains(MvCatalog.mvIdentity(other)) && metaName(other.name) != key &&
       (readMvDependencyMap(other.properties).toOption.exists(
         _.exists(d => d.key == key || (d.deltaLogDataPath, d.deltaTableMetadataId) == identity)
       ) || other.sourceTables.exists(readsNow))
