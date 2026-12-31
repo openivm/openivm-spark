@@ -42,7 +42,10 @@ case class RepairWindowExec(
         private var pos     = 0
         override def hasNext: Boolean = {
           val available = current.hasNext || source.hasNext
-          if (!available && !store.isEmpty) store.clear()
+          if (!available && !store.isEmpty) {
+            current = Iterator.empty
+            store.clear()
+          }
           available
         }
         override def next(): InternalRow = {

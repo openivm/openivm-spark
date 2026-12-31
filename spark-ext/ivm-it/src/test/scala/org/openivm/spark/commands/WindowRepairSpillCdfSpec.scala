@@ -39,7 +39,10 @@ class WindowRepairSpillCdfSpec extends IvmParitySpecBase("window-repair-spill") 
     val spilled = new AtomicLong
     val tasks = new SparkListener {
       override def onTaskEnd(e: SparkListenerTaskEnd): Unit =
-        Option(e.taskMetrics).foreach(t => spilled.addAndGet(t.diskBytesSpilled))
+        if (e.taskInfo.successful)
+          e.taskInfo.accumulables.filter(_.name.contains("window bytes spilled")).foreach { metric =>
+            metric.update.foreach(bytes => spilled.addAndGet(bytes.toString.toLong))
+          }
     }
     spark.sparkContext.addSparkListener(tasks)
     try {
