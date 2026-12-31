@@ -2389,7 +2389,14 @@ between its Delta commit and catalog publication. Before committing, OpenIVM
 durably records the declaration and execution settings, table identity, source
 cut, transaction identity, planned actions, and preceding commit hashes. A cold
 retry verifies that evidence and keeps the original rows, Delta ID and version,
-and input frontier; it does not rerun the query to choose another result. Adoption with
+and input frontier; it does not rerun the query to choose another result.
+
+For ordinary inputs that were replaced or redefined, the existing stale-load
+rebuild remains available: a separate precommit receipt must prove the same
+declaration, analysis namespace, settings and committed load before ownership checks can discard
+that unclaimed, uncertified generation. Row changes alone do not trigger this
+rebuild. A changed declaration cannot use this receipt to discard the old load.
+Adoption with
 missing or different evidence, a different declaration, or a changed target fails closed
 with `OPENIVM_CREATE_NOT_ADOPTED`. A client query hash alone never replaces this
 proof. Older interrupted loads without the precommit proof retain their existing
@@ -2401,6 +2408,9 @@ final proof can fall back only to the exact matching durable precommit evidence.
 A complete mismatched final proof still refuses.
 If a recorded CREATE attempt has lost its Delta history, its surviving files are
 kept and the retry refuses rather than treating them as an uncommitted load.
+Retiring a known Delta generation during DROP or replacement also retires its
+CREATE proofs while its identity remains readable. An empty proof directory
+left by that retirement is not evidence of a new interrupted CREATE.
 
 State synchronization's existing reclamation rules remain separate: a plain
 `CREATE` or `CREATE OR REPLACE` with a changed declaration can discard an

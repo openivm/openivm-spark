@@ -1420,6 +1420,7 @@ private[spark] object MaterializedViewReplacement extends Logging {
             deltaIdentityAt(spark, location) match {
               case Some((Some(table), config))
                   if table == id && config.get(CreateRecoveryWatermarksMarker).exists(_.equalsIgnoreCase("true")) =>
+                CreateRecoveryProof.retire(spark, location, id)
                 CommandConcurrencyInjection.maybeBeforeRetiredDataDeletion(location)
                 deletePath(spark, location)
                 Some(!fs.exists(path))

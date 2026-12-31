@@ -116,6 +116,11 @@ private[commands] final class CreateRecoveryProof(
       val marker  = CreateRecoveryProof.stagedPath(spark, location, token, version)
       val bytes   = stagedDigest(txn.metadata, version, token, txn.txnId, previous, actions, views)
       CreateRecoveryProof.write(spark, marker, bytes)
+      CreateRecoveryProof.write(
+        spark,
+        CreateRecoveryProof.stagedPath(spark, location, token, version, declaration = true),
+        stagedDigest(txn.metadata, version, token, txn.txnId, previous, actions, views, bindInputs = false)
+      )
     }
 
   private def stagedDigest(
@@ -126,7 +131,8 @@ private[commands] final class CreateRecoveryProof(
       previous: Vector[String],
       actions: Seq[Action],
       views: String,
-      sqlSettings: String = settings
+      sqlSettings: String = settings,
+      bindInputs: Boolean = true
   ): Array[Byte] = {
     val definition = definitionDigest(
       fs.makeQualified(new Path(location)).toString,
@@ -134,7 +140,8 @@ private[commands] final class CreateRecoveryProof(
       version,
       metadata.configuration,
       views,
-      sqlSettings
+      sqlSettings,
+      bindInputs
     )
     val encoded = CreateRecoveryProof.json.writeValueAsString(
       Array(
@@ -148,7 +155,11 @@ private[commands] final class CreateRecoveryProof(
     RewriteLineage.sha256Utf8(encoded).getBytes(java.nio.charset.StandardCharsets.US_ASCII)
   }
 
-  def verifyStaged(target: Snapshot): CreateCommitReceipt = {
+  def verifyStaged(target: Snapshot): CreateCommitReceipt = verifyStaged(target, bindInputs = true)
+
+  def verifyDeclaration(target: Snapshot): CreateCommitReceipt = verifyStaged(target, bindInputs = false)
+
+  private def verifyStaged(target: Snapshot, bindInputs: Boolean): CreateCommitReceipt = {
     def refuse(message: String): Nothing =
       throw new OpenIvmCreateNotAdoptedException(
         MvCommandHelper.sqlIdent(command.name),
@@ -169,7 +180,8 @@ private[commands] final class CreateRecoveryProof(
     }
     val transactions = actions.collect { case info: CommitInfo => info.txnId }.flatten
     if (transactions.size != 1) refuse("Missing original CREATE transaction")
-    val marker = CreateRecoveryProof.stagedPath(spark, location, token, target.version)
+    val marker =
+      CreateRecoveryProof.stagedPath(spark, location, token, target.version, declaration = !bindInputs)
     val matches = settingsCandidates.exists { sqlSettings =>
       val expected = stagedDigest(
         target.metadata,
@@ -179,12 +191,16 @@ private[commands] final class CreateRecoveryProof(
         receipt.commits.dropRight(1),
         actions,
         views,
-        sqlSettings
+        sqlSettings,
+        bindInputs
       )
       CreateRecoveryProof.matches(spark, marker, expected)
     }
     if (!matches)
-      refuse("Missing original CREATE precommit proof, or its definition, cut or committed load differs")
+      refuse(
+        if (bindInputs) "Missing original CREATE precommit proof, or its definition, cut or committed load differs"
+        else "Missing original CREATE declaration proof, or its declaration or committed load differs"
+      )
     receipt
   }
 
@@ -194,12 +210,15 @@ private[commands] final class CreateRecoveryProof(
       version: Long,
       properties: Map[String, String],
       views: String,
-      sqlSettings: String = settings
+      sqlSettings: String = settings,
+      bindInputs: Boolean = true
   ): Array[Byte] = {
     import CreateRecoveryProof.sorted
     val sync =
       if (StreamingDependencyWitness.configured(spark)) Some(OpenIvmStateSync.publicationBinding(spark))
       else None
+    val declarationProperties =
+      if (bindInputs) command.properties else command.properties ++ MvCreationNamespace.properties(spark)
     val definition = Array(
       Array(
         DeltaInputPlan.mvKey(spark, command.name),
@@ -212,14 +231,14 @@ private[commands] final class CreateRecoveryProof(
         command.originalQueryText,
         command.refreshPolicy.sql,
         command.provider.getOrElse("delta"),
-        fingerprint,
-        views,
+        if (bindInputs) fingerprint else "",
+        if (bindInputs) views else "",
         sqlSettings
       ),
       sorted(command.publicOutputs.properties),
       command.clusterColumns.toArray,
       command.partitionColumns.toArray,
-      sorted(command.properties),
+      sorted(declarationProperties),
       sorted(properties)
     )
     RewriteLineage
@@ -302,20 +321,47 @@ private[commands] object CreateRecoveryProof {
     new Path(LakehouseRoots.workRoot(spark), s"_ivm/create-proofs/$target")
   }
 
+  def retire(spark: SparkSession, location: String, targetId: String): Unit = {
+    val target = DeltaLog.forTable(spark, new Path(location)).update()
+    require(
+      target.version >= 0 && target.metadata.id == targetId,
+      s"CREATE proof retirement target changed at $location"
+    )
+    val finals = Seq(false, true).map(backed => finalPath(location, backed) -> false)
+    val staged = target.metadata.configuration
+      .get(CreateCommitReceipt.TokenKey)
+      .toSeq
+      .map(token => stagedPath(spark, location, token, 0L).getParent -> true)
+    val conf = spark.sessionState.newHadoopConf()
+    (finals ++ staged).foreach { case (path, recursive) =>
+      val fs = path.getFileSystem(conf)
+      if (fs.exists(path) && !fs.delete(path, recursive) && fs.exists(path))
+        throw new java.io.IOException(s"Could not retire CREATE proof at $path")
+    }
+  }
+
   def hasAttempt(spark: SparkSession, location: String): Boolean = {
-    val conf   = spark.sessionState.newHadoopConf()
-    val path   = new Path(location)
-    val fs     = path.getFileSystem(conf)
-    val staged = stagedRoot(spark, location)
+    val conf     = spark.sessionState.newHadoopConf()
+    val path     = new Path(location)
+    val fs       = path.getFileSystem(conf)
+    val staged   = stagedRoot(spark, location)
+    val stagedFs = staged.getFileSystem(conf)
     fs.exists(path) && (
       Seq(false, true).exists(backed => fs.exists(finalPath(location, backed))) ||
-        (staged.getFileSystem(conf).exists(staged) && fs.listFiles(path, true).hasNext)
+        (stagedFs.exists(staged) && stagedFs.listFiles(staged, true).hasNext && fs.listFiles(path, true).hasNext)
     )
   }
 
-  private[commands] def stagedPath(spark: SparkSession, location: String, token: String, version: Long): Path = {
+  private[commands] def stagedPath(
+      spark: SparkSession,
+      location: String,
+      token: String,
+      version: Long,
+      declaration: Boolean = false
+  ): Path = {
     require(java.util.UUID.fromString(token).toString == token, "Invalid CREATE write token")
-    new Path(stagedRoot(spark, location), f"$token/$version%020d")
+    val path = new Path(stagedRoot(spark, location), f"$token/$version%020d")
+    if (declaration) new Path(path.getParent, path.getName + ".declaration") else path
   }
 
   private def actionDigest(actions: Seq[Action]): String = {
