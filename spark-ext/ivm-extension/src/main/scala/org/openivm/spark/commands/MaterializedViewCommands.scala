@@ -17063,7 +17063,10 @@ case class RefreshMaterializedViewCommand(
                             lockedView = input => lockedUpstreamView(input, MvCatalog.lookup(spark, _)),
                             snapshotViewNames = registeredSnapshotViewNames
                           )
-                          .flatMap(r => source.scopedBy(quoteCol(r.baseKey), quoteCol(r.targetKey)).map(r -> _))
+                          .flatMap { r =>
+                            if (r.nativeIdentity) Some(r -> source.body)
+                            else source.scopedBy(quoteCol(r.baseKey), quoteCol(r.targetKey)).map(r -> _)
+                          }
                       repair(publicRepair, physicalProjection = false).orElse {
                         // The compiler can normalize RIGHT to LEFT and expose its repair key
                         // only in the physical projection. Staged consumers still need both signs.
@@ -17100,9 +17103,9 @@ case class RefreshMaterializedViewCommand(
                   if (nested.exists(_._1.compactedLookups))
                     profile.appendStep("left_join_compacted_lookup", "", 0L)
                   nested.flatMap(_._1.probeStep).foreach(step => profile.appendStep(step, "", 0L))
-                  val keys      = simple.getOrElse(s"SELECT openivm_left_key FROM `$probeViewName`")
-                  val targetKey = quoteCol(nested.map { case (r, _) => r.targetKey }.getOrElse("openivm_left_key"))
-                  val current   = nested.map(_._2).getOrElse(source.body)
+                  val keys      = simple.map(_.keys).getOrElse(s"SELECT openivm_left_key FROM `$probeViewName`")
+                  val targetKey = quoteCol(simple.map(_.targetKey).orElse(nested.map(_._1.targetKey)).get)
+                  val current   = simple.map(_.current).orElse(nested.map(_._2)).get
                   val negative  = columns.map(c => s"old.$c").mkString(", ")
                   val stage =
                     s"""CREATE OR REPLACE TABLE $delta USING DELTA AS
@@ -17113,12 +17116,11 @@ case class RefreshMaterializedViewCommand(
                      |UNION ALL
                      |SELECT $select, CAST(1 AS BIGINT) AS openivm_multiplicity
                      |FROM ($current) AS current_rows""".stripMargin
-                  val delete = nested
-                    .map { _ =>
+                  val delete =
+                    if (nested.isDefined || source.lineage.exists(_.column.isEmpty))
                       s"MERGE INTO ${sqlIdent(mergeTargetId)} AS v USING (SELECT DISTINCT $targetKey FROM $delta) AS d " +
                         s"ON v.$targetKey <=> d.$targetKey WHEN MATCHED THEN DELETE"
-                    }
-                    .getOrElse(SparkRefreshRewriter.stripExecutionMarker(rewritten.statements(1)))
+                    else SparkRefreshRewriter.stripExecutionMarker(rewritten.statements(1))
                   val insert = s"INSERT INTO ${sqlIdent(mergeTargetId)} ($select) " +
                     s"SELECT $select FROM $delta WHERE openivm_multiplicity > 0"
                   val atomic =
