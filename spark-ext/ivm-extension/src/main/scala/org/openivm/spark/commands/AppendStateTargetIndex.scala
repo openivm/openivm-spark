@@ -9,8 +9,9 @@ import org.apache.spark.sql.{DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{GenericInternalRow, UnsafeProjection, UnsafeRow}
 import org.apache.spark.sql.delta.{DeltaLog, Snapshot}
-import org.apache.spark.sql.functions.col
+import org.apache.spark.sql.functions.{col, floor, lit}
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
+import org.apache.spark.storage.StorageLevel
 import org.apache.spark.sql.types.{
   DateType,
   LongType,
@@ -33,9 +34,9 @@ private[commands] object AppendStateTargetIndex {
   private val MaxSeedPageBytes          = 8L * 1024L * 1024L
   private val MaxKeys                   = 250000
   private val MaxIndexedTouchedFraction = 0.05d
-  private val MaxAutomaticSeedRows      = 250000L
   private val MaxRangeEntries           = 250000
   private val MaxRangeBytes             = 64L * 1024L * 1024L
+  private val ManifestVersion           = 2
 
   final case class Entry(key: Array[Byte], row: Array[Byte], file: String, position: Long)
   final class LookupToken private[AppendStateTargetIndex] (
@@ -47,16 +48,17 @@ private[commands] object AppendStateTargetIndex {
       private[commands] val entries: Vector[Entry]
   )
   private final case class SeedPage(
+      id: Vector[Byte],
       entries: Vector[(Array[Byte], Array[Byte])],
       orderedEntries: Vector[(Array[Byte], Array[Byte])],
-      fileCounts: Map[String, Long],
-      unique: Boolean
+      fileCounts: Map[String, Long]
   )
   private final case class UpdatePage(
       entries: Vector[(Array[Byte], Array[Byte])],
       orderedEntries: Vector[(Array[Byte], Array[Byte])]
   )
   private final case class ManifestState(
+      view: String,
       tableId: String,
       schemaJson: String,
       keys: Vector[String],
@@ -66,6 +68,9 @@ private[commands] object AppendStateTargetIndex {
   sealed trait OrderedBound
   final case class DateBound(days: Int)         extends OrderedBound
   final case class TimestampBound(micros: Long) extends OrderedBound
+
+  def withMaintenanceLock[A](spark: SparkSession, view: String)(body: => A): A =
+    AppendStateTargetIndexStore.withMaintenanceLock(spark, view)(body)
 
   def compatibleSchema(left: StructType, right: StructType): Boolean =
     left.length == right.length && left.fields.zip(right.fields).forall { case (a, b) =>
@@ -105,6 +110,7 @@ private[commands] object AppendStateTargetIndex {
   }
 
   private def manifest(
+      view: String,
       head: Snapshot,
       schema: StructType,
       keys: Seq[String],
@@ -113,6 +119,8 @@ private[commands] object AppendStateTargetIndex {
     val out  = new ByteArrayOutputStream()
     val data = new DataOutputStream(out)
     try {
+      data.writeInt(ManifestVersion)
+      data.writeUTF(view)
       data.writeUTF(head.metadata.id)
       data.writeLong(head.version)
       data.writeUTF(schema.json)
@@ -128,6 +136,8 @@ private[commands] object AppendStateTargetIndex {
   private def decodeManifest(bytes: Array[Byte]): Option[ManifestState] = {
     val data = new DataInputStream(new ByteArrayInputStream(bytes))
     try {
+      if (data.readInt() != ManifestVersion) return None
+      val view    = data.readUTF()
       val tableId = data.readUTF()
       data.readLong()
       val schemaJson = data.readUTF()
@@ -135,7 +145,7 @@ private[commands] object AppendStateTargetIndex {
       if (keyCount < 0 || keyCount > MaxKeys) return None
       val keys          = Vector.fill(keyCount)(data.readUTF())
       val orderedColumn = if (data.readBoolean()) Some(data.readUTF()) else None
-      if (data.available() == 0) Some(ManifestState(tableId, schemaJson, keys, orderedColumn)) else None
+      if (data.available() == 0) Some(ManifestState(view, tableId, schemaJson, keys, orderedColumn)) else None
     } catch {
       case _: IOException => None
     } finally data.close()
@@ -153,7 +163,9 @@ private[commands] object AppendStateTargetIndex {
     val existing = AppendStateTargetIndexStore
       .manifest(spark, view)
       .flatMap(decodeManifest)
-      .filter(state => state.tableId == head.metadata.id && state.schemaJson == schema.json && state.keys == keys)
+      .filter(state =>
+        state.view == view && state.tableId == head.metadata.id && state.schemaJson == schema.json && state.keys == keys
+      )
     existing match {
       case Some(state) if state.orderedColumn.exists(column => requested.exists(_ != column)) => None
       case Some(state) => Some(requested.orElse(state.orderedColumn))
@@ -230,9 +242,6 @@ private[commands] object AppendStateTargetIndex {
     touchedKeys >= 0L && targetRows > 0L &&
       touchedKeys.toDouble / targetRows.toDouble < MaxIndexedTouchedFraction
 
-  def allowAutomaticSeed(targetRows: Long): Boolean =
-    targetRows >= 0L && targetRows <= MaxAutomaticSeedRows
-
   private final class RowEncoder(schema: StructType) {
     private val projection = UnsafeProjection.create(schema)
 
@@ -265,9 +274,15 @@ private[commands] object AppendStateTargetIndex {
     } finally data.close()
   }
 
-  private def pageUnique(page: Seq[(Array[Byte], Array[Byte])]): Boolean = {
-    val seen = mutable.HashSet.empty[Vector[Byte]]
-    page.forall { case (key, _) => seen.add(key.toVector) }
+  private def seedPageId(file: String, position: Long): Vector[Byte] = {
+    val out  = new ByteArrayOutputStream()
+    val data = new DataOutputStream(out)
+    try {
+      data.writeUTF(file)
+      data.writeLong(position)
+      data.flush()
+      out.toByteArray.toVector
+    } finally data.close()
   }
 
   private def seed(
@@ -282,8 +297,12 @@ private[commands] object AppendStateTargetIndex {
   ): Boolean = {
     val target = LocatedReplace.read(spark, location, head)
     if (!compatibleSchema(target.schema, schema)) return false
+    val current = DeltaLog.forTable(spark, new Path(location)).update()
+    if (current.version != head.version || current.metadata.id != head.metadata.id) return false
     val files = head.allFiles.collect().toSeq
     if (files.exists(f => f.deletionVector != null && f.numPhysicalRecords.isEmpty)) return false
+    val expectedManifest = manifest(view, head, schema, keys, orderedColumn)
+    val completedPages   = AppendStateTargetIndexStore.beginSeed(spark, view, expectedManifest)
     val fileCounts = mutable.Map.empty[String, Long] ++ files.flatMap { file =>
       file.numPhysicalRecords.map(count => new Path(location, file.path).toString -> count)
     }
@@ -291,88 +310,119 @@ private[commands] object AppendStateTargetIndex {
     val readSchema = read.schema
     val fileIndex  = schema.length
     val posIndex   = schema.length + 1
-    val pages = read.queryExecution.toRdd.mapPartitions { rows =>
-      val keyEncoder = new KeyEncoder(readSchema, keyIndices)
-      val rowEncoder = new RowEncoder(schema)
-      val input      = rows.buffered
-      new Iterator[SeedPage] {
-        override def hasNext: Boolean = input.hasNext
+    val orderedRead = read
+      .repartition(col(FileColumn), floor(col(PositionColumn) / lit(SeedPageSize)))
+      .sortWithinPartitions(col(FileColumn), col(PositionColumn))
+    val pages = orderedRead.queryExecution.toRdd
+      .mapPartitions { rows =>
+        val keyEncoder = new KeyEncoder(readSchema, keyIndices)
+        val rowEncoder = new RowEncoder(schema)
+        val input      = rows.buffered
+        new Iterator[SeedPage] {
+          override def hasNext: Boolean = input.hasNext
 
-        override def next(): SeedPage = {
-          if (!hasNext) throw new NoSuchElementException("No more append-state seed pages")
-          val entries        = mutable.ArrayBuffer.empty[(Array[Byte], Array[Byte])]
-          val ordered        = mutable.ArrayBuffer.empty[(Array[Byte], Array[Byte])]
-          val pageFileCounts = mutable.Map.empty[String, Long]
-          var pageBytes      = 0L
-          while (input.hasNext && entries.size < SeedPageSize && pageBytes < MaxSeedPageBytes) {
-            val row     = input.next().copy()
-            val key     = keyEncoder(row)
-            val file    = row.getUTF8String(fileIndex).toString
-            val pos     = row.getLong(posIndex)
-            val encoded = rowEncoder(row, file, pos)
-            entries += key -> encoded
-            pageBytes += key.length.toLong + encoded.length.toLong
-            orderedColumn.foreach { column =>
-              orderedPair(key, row, schema, column).foreach { entry =>
-                ordered += entry
-                pageBytes += entry._1.length.toLong + entry._2.length.toLong
+          override def next(): SeedPage = {
+            if (!hasNext) throw new NoSuchElementException("No more append-state seed pages")
+            val first      = input.next().copy()
+            val pageFile   = first.getUTF8String(fileIndex).toString
+            val pageBucket = first.getLong(posIndex) / SeedPageSize
+            val pageId     = seedPageId(pageFile, first.getLong(posIndex))
+            val entries    = mutable.ArrayBuffer.empty[(Array[Byte], Array[Byte])]
+            val ordered    = mutable.ArrayBuffer.empty[(Array[Byte], Array[Byte])]
+            val pageFiles  = mutable.Map.empty[String, Long]
+            var pageBytes  = 0L
+
+            def add(row: InternalRow): Unit = {
+              val key     = keyEncoder(row)
+              val file    = row.getUTF8String(fileIndex).toString
+              val pos     = row.getLong(posIndex)
+              val encoded = rowEncoder(row, file, pos)
+              entries += key -> encoded
+              pageBytes += key.length.toLong + encoded.length.toLong
+              orderedColumn.foreach { column =>
+                orderedPair(key, row, schema, column).foreach { entry =>
+                  ordered += entry
+                  pageBytes += entry._1.length.toLong + entry._2.length.toLong
+                }
               }
+              pageFiles.update(file, math.max(pageFiles.getOrElse(file, 0L), pos + 1L))
             }
-            pageFileCounts.update(file, math.max(pageFileCounts.getOrElse(file, 0L), pos + 1L))
+
+            add(first)
+            def sameBucket(row: InternalRow): Boolean =
+              row.getUTF8String(fileIndex).toString == pageFile && row.getLong(posIndex) / SeedPageSize == pageBucket
+            while (
+              input.hasNext && entries.size < SeedPageSize && pageBytes < MaxSeedPageBytes && sameBucket(input.head)
+            ) add(input.next().copy())
+            val values = entries.toVector.sortWith((left, right) => Arrays.compareUnsigned(left._1, right._1) < 0)
+            val sortedOrdered =
+              ordered.toVector.sortWith((left, right) => Arrays.compareUnsigned(left._1, right._1) < 0)
+            SeedPage(pageId, values, sortedOrdered, pageFiles.toMap)
           }
-          val values        = entries.toVector.sortWith((left, right) => Arrays.compareUnsigned(left._1, right._1) < 0)
-          val sortedOrdered = ordered.toVector.sortWith((left, right) => Arrays.compareUnsigned(left._1, right._1) < 0)
-          SeedPage(values, sortedOrdered, pageFileCounts.toMap, pageUnique(values))
         }
       }
-    }.toLocalIterator
-    while (pages.hasNext) {
-      val page   = pages.next()
-      val absent = AppendStateTargetIndexStore.lookup(spark, view, page.entries.map(_._1)).forall(_.isEmpty)
-      if (!page.unique || !absent) {
+      .persist(StorageLevel.DISK_ONLY)
+    try {
+      val duplicate = pages
+        .flatMap(_.entries.iterator.map(_._1.toVector))
+        .map(key => key -> 1L)
+        .reduceByKey(_ + _)
+        .filter(_._2 > 1L)
+        .take(1)
+        .nonEmpty
+      if (duplicate) {
         AppendStateTargetIndexStore.clear(spark, view)
         return false
       }
-      AppendStateTargetIndexStore.seedPage(spark, view, page.entries, page.orderedEntries)
-      page.fileCounts.foreach { case (file, count) =>
-        fileCounts.update(file, math.max(fileCounts.getOrElse(file, 0L), count))
+      val pageIterator = pages.toLocalIterator
+      while (pageIterator.hasNext) {
+        val page = pageIterator.next()
+        if (!completedPages.contains(page.id))
+          AppendStateTargetIndexStore.seedPage(spark, view, page.id, page.entries, page.orderedEntries)
+        page.fileCounts.foreach { case (file, count) =>
+          fileCounts.update(file, math.max(fileCounts.getOrElse(file, 0L), count))
+        }
       }
-    }
-    AppendStateTargetIndexStore.finishSeed(spark, view, fileCounts.toMap, manifest(head, schema, keys, orderedColumn))
-    true
+      val latest = DeltaLog.forTable(spark, new Path(location)).update()
+      if (latest.version != head.version || latest.metadata.id != head.metadata.id) {
+        AppendStateTargetIndexStore.clear(spark, view)
+        return false
+      }
+      AppendStateTargetIndexStore.finishSeed(spark, view, fileCounts.toMap, expectedManifest)
+      true
+    } finally pages.unpersist(blocking = false)
   }
 
-  def currentManifestMatches(
+  def isReadyAt(
       spark: SparkSession,
       view: String,
       head: Snapshot,
       schema: StructType,
-      keys: Seq[String]
-  ): Boolean =
-    effectiveOrderedColumn(spark, view, head, schema, keys, None).exists { effective =>
-      val expected = manifest(head, schema, keys, effective)
-      AppendStateTargetIndexStore.manifest(spark, view).exists(Arrays.equals(_, expected))
-    }
+      keys: Seq[String],
+      orderedColumn: Option[String] = None
+  ): Boolean = AppendStateTargetIndexStore.withMaintenanceLock(spark, view) {
+    val effective = effectiveOrderedColumn(spark, view, head, schema, keys, orderedColumn).getOrElse(return false)
+    indices(schema, keys).isDefined &&
+    AppendStateTargetIndexStore
+      .manifest(spark, view)
+      .exists(Arrays.equals(_, manifest(view, head, schema, keys, effective)))
+  }
 
-  def loadOrSeed(
+  /** Build an index only as an explicit maintenance operation; refreshes must use isReadyAt instead. */
+  def seedForMaintenance(
       spark: SparkSession,
       view: String,
       location: String,
       head: Snapshot,
       schema: StructType,
       keys: Seq[String],
-      orderedColumn: Option[String] = None,
-      allowSeed: Boolean = true
-  ): Boolean = {
+      orderedColumn: Option[String] = None
+  ): Boolean = AppendStateTargetIndexStore.withMaintenanceLock(spark, view) {
     val effective = effectiveOrderedColumn(spark, view, head, schema, keys, orderedColumn).getOrElse(return false)
     indices(schema, keys).exists { keyIndices =>
-      val expected = manifest(head, schema, keys, effective)
+      val expected = manifest(view, head, schema, keys, effective)
       if (AppendStateTargetIndexStore.manifest(spark, view).exists(Arrays.equals(_, expected))) true
-      else if (!allowSeed) false
-      else {
-        AppendStateTargetIndexStore.clear(spark, view)
-        seed(spark, view, location, head, schema, keys, keyIndices, effective)
-      }
+      else seed(spark, view, location, head, schema, keys, keyIndices, effective)
     }
   }
 
@@ -387,7 +437,7 @@ private[commands] object AppendStateTargetIndex {
       orderedColumn: String,
       lower: Option[OrderedBound],
       upper: Option[OrderedBound]
-  ): Option[Vector[Entry]] = {
+  ): Option[Vector[Entry]] = AppendStateTargetIndexStore.withMaintenanceLock(spark, view) {
     val current = DeltaLog.forTable(spark, new Path(location)).update()
     if (current.version != head.version || current.metadata.id != head.metadata.id) return None
     val effective = effectiveOrderedColumn(spark, view, head, schema, keys, Some(orderedColumn)).getOrElse(return None)
@@ -396,7 +446,7 @@ private[commands] object AppendStateTargetIndex {
       lower.exists(bound => !boundMatches(schema, orderedColumn, bound)) ||
       upper.exists(bound => !boundMatches(schema, orderedColumn, bound))
     ) return None
-    val expected = manifest(head, schema, keys, effective)
+    val expected = manifest(view, head, schema, keys, effective)
     if (!AppendStateTargetIndexStore.manifest(spark, view).exists(Arrays.equals(_, expected))) return None
     val orderedKeys = AppendStateTargetIndexStore
       .orderedRange(
@@ -457,11 +507,11 @@ private[commands] object AppendStateTargetIndex {
       keys: Seq[String],
       requestedKeys: Seq[Array[Byte]],
       orderedColumn: Option[String] = None
-  ): Option[LookupToken] = {
+  ): Option[LookupToken] = AppendStateTargetIndexStore.withMaintenanceLock(spark, view) {
     val current = DeltaLog.forTable(spark, new Path(location)).update()
     if (current.version != head.version || current.metadata.id != head.metadata.id) return None
     val effective = effectiveOrderedColumn(spark, view, head, schema, keys, orderedColumn).getOrElse(return None)
-    val expected  = manifest(head, schema, keys, effective)
+    val expected  = manifest(view, head, schema, keys, effective)
     if (!AppendStateTargetIndexStore.manifest(spark, view).exists(Arrays.equals(_, expected))) return None
     val values  = AppendStateTargetIndexStore.lookup(spark, view, requestedKeys)
     val entries = requestedKeys.zip(values).collect { case (key, Some(value)) => decode(key, value) }.toVector
@@ -535,7 +585,7 @@ private[commands] object AppendStateTargetIndex {
     val fresh = log.update()
     if (fresh.version != newHead.version || fresh.metadata.id != newHead.metadata.id) return false
     val effective = effectiveOrderedColumn(spark, view, head, schema, keys, orderedColumn).getOrElse(return false)
-    val expected  = manifest(head, schema, keys, effective)
+    val expected  = manifest(view, head, schema, keys, effective)
     if (
       lookupToken.view != view ||
       lookupToken.tableId != head.metadata.id ||
@@ -624,7 +674,7 @@ private[commands] object AppendStateTargetIndex {
       puts,
       removedFiles,
       addedPaths.map(path => path -> newCounts(path)).toMap,
-      manifest(newHead, schema, keys, effective),
+      manifest(view, newHead, schema, keys, effective),
       orderedDeletes,
       orderedPuts
     )

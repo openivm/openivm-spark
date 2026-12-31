@@ -1,6 +1,8 @@
 package org.openivm.spark.common
 
 import java.nio.ByteBuffer
+import java.util.Arrays
+import java.util.concurrent.ConcurrentHashMap
 
 import org.apache.spark.sql.SparkSession
 import org.openivm.spark.common.rocksdb.{OpenIvmRocksDB, OpenIvmRocksDBBatchOps, OpenIvmRocksDBRegistry, RocksDBCodec}
@@ -13,6 +15,9 @@ private[spark] object AppendStateTargetIndexStore {
   private val FileCountPrefix      = RocksDBCodec.utf8("append_state_target_index:v1:file_count:")
   private val OrderedPrefix        = RocksDBCodec.utf8("append_state_target_index:v1:ordered:")
   private val Manifest             = RocksDBCodec.utf8("append_state_target_index:v1:manifest")
+  private val SeedIntent           = RocksDBCodec.utf8("append_state_target_index:v1:seed_intent")
+  private val SeedPagePrefix       = RocksDBCodec.utf8("append_state_target_index:v1:seed_page:")
+  private val maintenanceLocks     = new ConcurrentHashMap[String, Object]()
   private val MutationPageSize     = 8192
   private val MaxMutationPageBytes = 8L * 1024L * 1024L
 
@@ -23,8 +28,14 @@ private[spark] object AppendStateTargetIndexStore {
       OpenIvmStatePaths.PerMvColumnFamilies
     )
 
-  private def entryKey(key: Array[Byte]): Array[Byte] = EntryPrefix ++ key
-  private def fileCountKey(path: String): Array[Byte] = FileCountPrefix ++ RocksDBCodec.utf8(path)
+  private def entryKey(key: Array[Byte]): Array[Byte]        = EntryPrefix ++ key
+  private def fileCountKey(path: String): Array[Byte]        = FileCountPrefix ++ RocksDBCodec.utf8(path)
+  private def seedPageKey(pageId: Vector[Byte]): Array[Byte] = (SeedPagePrefix ++ pageId).toArray
+
+  def withMaintenanceLock[A](spark: SparkSession, view: String)(body: => A): A = {
+    val path = RetainedDeltaRows.statePath(spark, view)
+    maintenanceLocks.computeIfAbsent(path, _ => new Object).synchronized(body)
+  }
 
   def manifest(spark: SparkSession, view: String): Option[Array[Byte]] = open(spark, view).get(Family, Manifest)
 
@@ -53,7 +64,7 @@ private[spark] object AppendStateTargetIndexStore {
     result.toMap
   }
 
-  def clear(spark: SparkSession, view: String): Unit = {
+  def clear(spark: SparkSession, view: String): Unit = withMaintenanceLock(spark, view) {
     val db = open(spark, view)
     db.withBatch { batch =>
       db.foreachPrefix(Family, EntryPrefix) { (key, _) =>
@@ -65,10 +76,31 @@ private[spark] object AppendStateTargetIndexStore {
       db.foreachPrefix(Family, OrderedPrefix) { (key, _) =>
         OpenIvmRocksDBBatchOps.delete(db, batch, Family, key)
       }
+      db.foreachPrefix(Family, SeedPagePrefix) { (key, _) =>
+        OpenIvmRocksDBBatchOps.delete(db, batch, Family, key)
+      }
       OpenIvmRocksDBBatchOps.delete(db, batch, Family, Manifest)
+      OpenIvmRocksDBBatchOps.delete(db, batch, Family, SeedIntent)
     }
     ()
   }
+
+  /** Start or resume a seed fenced to the exact target manifest. Page receipts live beside the index data. */
+  def beginSeed(spark: SparkSession, view: String, expectedManifest: Array[Byte]): Set[Vector[Byte]] =
+    withMaintenanceLock(spark, view) {
+      val db = open(spark, view)
+      db.get(Family, SeedIntent) match {
+        case Some(intent) if Arrays.equals(intent, expectedManifest) =>
+          db.prefixScan(Family, SeedPagePrefix).map { case (key, _) => key.drop(SeedPagePrefix.length).toVector }.toSet
+        case _ =>
+          clear(spark, view)
+          val fresh = open(spark, view)
+          fresh.withBatch { batch =>
+            OpenIvmRocksDBBatchOps.put(fresh, batch, Family, SeedIntent, expectedManifest)
+          }
+          Set.empty
+      }
+    }
 
   /** Apply target-version changes behind an absent manifest and publish only after the staged writes are durable. */
   def update(
@@ -81,7 +113,7 @@ private[spark] object AppendStateTargetIndexStore {
       manifest: Array[Byte],
       orderedDeletes: Seq[Array[Byte]] = Seq.empty,
       orderedPuts: Seq[(Array[Byte], Array[Byte])] = Seq.empty
-  ): Unit = {
+  ): Unit = withMaintenanceLock(spark, view) {
     val db = open(spark, view)
     db.withNativeHandle("append_state_index_update") {
       val hasMutations =
@@ -138,29 +170,46 @@ private[spark] object AppendStateTargetIndexStore {
     }
   }
 
-  /** Append a staged seed page; finishSeed syncs all pages before publishing the manifest. */
+  /** Commit a bounded seed page and its receipt atomically, so resume never trusts a receipt ahead of its rows. */
   def seedPage(
       spark: SparkSession,
       view: String,
+      pageId: Vector[Byte],
       page: Seq[(Array[Byte], Array[Byte])],
       orderedPage: Seq[(Array[Byte], Array[Byte])] = Seq.empty
-  ): Unit = {
+  ): Unit = withMaintenanceLock(spark, view) {
     if (page.isEmpty) return
-    val db   = open(spark, view)
-    val rows = Vector.newBuilder[(Array[Byte], Array[Byte])]
-    page.foreach { case (key, value) => rows += entryKey(key) -> value }
-    orderedPage.foreach { case (key, value) => rows += (OrderedPrefix ++ key) -> value }
-    db.appendStaged(Family, rows.result())
-  }
-
-  def finishSeed(spark: SparkSession, view: String, counts: Map[String, Long], manifest: Array[Byte]): Unit = {
     val db = open(spark, view)
     db.withBatch { batch =>
-      counts.foreach { case (path, count) =>
-        OpenIvmRocksDBBatchOps.put(db, batch, Family, fileCountKey(path), ByteBuffer.allocate(8).putLong(count).array())
+      page.foreach { case (key, value) => OpenIvmRocksDBBatchOps.put(db, batch, Family, entryKey(key), value) }
+      orderedPage.foreach { case (key, value) =>
+        OpenIvmRocksDBBatchOps.put(db, batch, Family, OrderedPrefix ++ key, value)
       }
-      OpenIvmRocksDBBatchOps.put(db, batch, Family, Manifest, manifest)
+      OpenIvmRocksDBBatchOps.put(db, batch, Family, seedPageKey(pageId), Array.emptyByteArray)
     }
-    ()
   }
+
+  def finishSeed(spark: SparkSession, view: String, counts: Map[String, Long], manifest: Array[Byte]): Unit =
+    withMaintenanceLock(spark, view) {
+      val db = open(spark, view)
+      require(db.get(Family, SeedIntent).exists(Arrays.equals(_, manifest)), "Append-state seed fence changed")
+      db.withBatch { batch =>
+        counts.foreach { case (path, count) =>
+          OpenIvmRocksDBBatchOps.put(
+            db,
+            batch,
+            Family,
+            fileCountKey(path),
+            ByteBuffer.allocate(8).putLong(count).array()
+          )
+        }
+        OpenIvmRocksDBBatchOps.put(db, batch, Family, Manifest, manifest)
+        db.prefixScan(Family, SeedPagePrefix).foreach { case (key, _) =>
+          OpenIvmRocksDBBatchOps.delete(db, batch, Family, key)
+        }
+        OpenIvmRocksDBBatchOps.delete(db, batch, Family, SeedIntent)
+      }
+      ()
+    }
+
 }

@@ -13,6 +13,7 @@ import org.openivm.spark.commands.DropStreamingTableCommand
 import org.openivm.spark.commands.ExplainCreateMaterializedViewCommand
 import org.openivm.spark.commands.AdvanceMaterializedViewSourceVersionsCommand
 import org.openivm.spark.commands.RefreshMaterializedViewCommand
+import org.openivm.spark.commands.RebuildAppendStateTargetIndexCommand
 import org.openivm.spark.commands.RefreshMaterializedViewFullCommand
 import org.openivm.spark.commands.ResumeMaterializedViewInputsCommand
 import org.openivm.spark.commands.ShowMaterializedViewRefreshSqlCommand
@@ -116,6 +117,15 @@ private[parser] class IvmAstBuilder(session: SparkSession, delegate: ParserInter
       toTableIdentifier(ctx.multipartIdentifier()),
       refreshPolicy(ctx.refreshPolicyClause()),
       statementHash = RewriteLineage.sha256Utf8(sqlText)
+    )
+
+  override def visitRebuildAppendStateTargetIndex(
+      ctx: IvmSqlBaseParser.RebuildAppendStateTargetIndexContext
+  ): AnyRef =
+    RebuildAppendStateTargetIndexCommand(
+      toTableIdentifier(ctx.multipartIdentifier()),
+      ctx.keyColumns.asScala.map(identifierText).toSeq,
+      Option(ctx.orderedColumn).map(identifierText)
     )
 
   override def visitRefreshMaterializedView(
