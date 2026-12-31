@@ -275,10 +275,9 @@ abstract class RefreshPolicyReplaceScenarios extends IvmParitySpecBase("refresh-
     spark.sql(s"CREATE TABLE $alias USING DELTA LOCATION '${metadata(up).location}'")
     val held         = metadata(up)
     val aliasFailure = intercept[Exception](replace(up, "REFRESH POLICY INCREMENTAL", nextBody))
-    val reason =
-      if (isCdf) "has no verified source-generation binding"
-      else "intercept mode cannot transfer staged input cursors"
-    causes(aliasFailure).map(_.getMessage).mkString("\n") should include(reason)
+    causes(aliasFailure).map(_.getMessage).mkString("\n") should include(
+      s"`$aliased` has no verified source-generation binding"
+    )
     metadata(up) shouldBe held
     sql(s"INSERT INTO $source VALUES (5, 7, 'e')")
     refreshMv(up)
