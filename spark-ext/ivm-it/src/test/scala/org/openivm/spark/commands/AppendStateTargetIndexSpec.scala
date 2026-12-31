@@ -146,19 +146,24 @@ class AppendStateTargetIndexSpec extends IvmParitySpecBase("append-state-target-
   }
 
   it("refuses to publish an index manifest past the located write commit") {
-    val location = new java.io.File(
-      s"target/test-warehouse-apti-fence-${java.util.UUID.randomUUID().toString.take(8)}"
-    ).getAbsolutePath
-    val initial = spark.range(4).selectExpr("CAST(id AS BIGINT) AS k", "CAST(id AS BIGINT) AS v")
-    val schema  = initial.schema
-    initial.write.format("delta").save(location)
-    val log     = DeltaLog.forTable(spark, new Path(location))
-    val head    = log.update()
-    val viewKey = "apti_version_fence"
+    val source = "apti_version_fence_src"
+    val view   = "apti_version_fence_mv"
+    val definition =
+      s"SELECT k,COUNT(*) AS n,MAX(v) AS v FROM $source $options GROUP BY k"
+    sql(
+      s"CREATE TABLE $source USING DELTA AS SELECT CAST(id AS BIGINT) AS k, CAST(id AS BIGINT) AS v " +
+        "FROM range(4)"
+    ).collect()
+    create(view, definition)
+    val location = mvDataLocation(view)
+    val schema   = spark.sql(definition.replace(options, "")).schema
+    val log      = DeltaLog.forTable(spark, new Path(location))
+    val head     = log.update()
+    val viewKey  = MvCommandHelper.metaName(TableIdentifier(view, None))
     AppendStateTargetIndex.seedForMaintenance(spark, viewKey, location, head, schema, Seq("k")) shouldBe true
 
     def row(k: Long, v: Long) =
-      spark.createDataFrame(spark.sparkContext.parallelize(Seq(Row(k, v)), 1), schema)
+      spark.createDataFrame(spark.sparkContext.parallelize(Seq(Row(k, 1L, v)), 1), schema)
     val changed = AppendStateTargetIndex.changedKeys(row(99L, 999L), Seq("k")).get
     val token   = AppendStateTargetIndex.lookupTokenAt(spark, viewKey, location, head, schema, Seq("k"), changed).get
     val originalPaths = head.allFiles.collect().map(_.path).toSet
