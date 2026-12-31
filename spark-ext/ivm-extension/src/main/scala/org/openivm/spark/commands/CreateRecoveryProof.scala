@@ -285,7 +285,8 @@ private[commands] object CreateRecoveryProof {
 
   private def actionDigest(actions: Seq[Action]): String = {
     val canonical = actions.filterNot(_.isInstanceOf[CommitInfo]).map { action =>
-      json.writeValueAsString(json.readValue(action.json, classOf[Object]))
+      // Match Delta's persisted representation, including defaults materialized by its reader.
+      json.writeValueAsString(json.readValue(Action.fromJson(action.json).json, classOf[Object]))
     }
     RewriteLineage.sha256Utf8(json.writeValueAsString(canonical.sorted.toArray))
   }
