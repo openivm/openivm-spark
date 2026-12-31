@@ -2326,6 +2326,27 @@ class SparkRefreshRewriterSpec extends AnyFunSpec with Matchers {
       ) shouldBe empty
     }
 
+    it("fuses a terminal UNION over native CTEs only for distinct, null-safe replacement keys") {
+      val create = """CREATE OR REPLACE TEMPORARY VIEW openivm_affected_m AS
+                     |WITH t1_union (k) AS (SELECT DISTINCT k FROM l UNION ALL SELECT k FROM r)
+                     |SELECT DISTINCT k FROM t1_union""".stripMargin
+      val delete = """MERGE INTO `m` AS openivm_tgt USING openivm_affected_m AS openivm_aff
+                     |ON openivm_aff.k <=> openivm_tgt.k WHEN MATCHED THEN DELETE""".stripMargin
+      val insert = """MERGE INTO delta.`/m` AS v USING (SELECT k FROM kept) AS d ON false
+                     |WHEN NOT MATCHED THEN INSERT (`k`) VALUES (d.`k`)""".stripMargin
+      def fused(keys: String, remove: String) = SparkRefreshRewriter.fuseTerminalUnionApply(
+        Seq(keys, remove, insert, "DROP VIEW IF EXISTS `openivm_affected_m`"),
+        TableIdentifier("m"),
+        "m",
+        "/m",
+        Seq("k")
+      )
+      fused(create, delete).get should include("__openivm_replace_delete")
+      fused(create.replace("DISTINCT k FROM t1", "k FROM t1"), delete) shouldBe empty
+      fused(create, delete.replace("<=>", "=")) shouldBe empty
+      fused(create, delete.replace("WHEN MATCHED", "AND openivm_tgt.k > 0 WHEN MATCHED")) shouldBe empty
+    }
+
     it("fuses a GROUP_RECOMPUTE replacement that reads a backticked native stage") {
       val stage = "openivm_recompute___openivm_mv_6d656d6f7279_6d61696e_6d765f72__13"
       val delta = s"delta.`$viewDeltaPath`"
