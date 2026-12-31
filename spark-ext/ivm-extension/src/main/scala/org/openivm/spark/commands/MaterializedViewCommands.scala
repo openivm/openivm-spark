@@ -7330,7 +7330,10 @@ case class CreateMaterializedViewCommand(
                         writtenDataTableId = deltaIdentityAt(spark, dataLocation).flatMap(_._1)
                       }
                       // The CREATE's own session: the load's write settings reach no other statement.
-                      def loaded = spark.sql(initialQuery).queryExecution.optimizedPlan
+                      // Sizing needs the input scans, not a second optimization of the entire CREATE query.
+                      def loaded =
+                        if (initialQuery == viewBodySql) physicalInitialPlan
+                        else spark.sql(initialQuery).queryExecution.analyzed
                       val sizing = WriteSizing.loadConf(spark, dataTableProps, loaded)
                       val load = MvCommandHelper.withSessionConf(spark, sizing) {
                         if (skipCreate) {
