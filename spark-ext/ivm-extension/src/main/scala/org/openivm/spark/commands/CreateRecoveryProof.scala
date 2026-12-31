@@ -247,7 +247,9 @@ private[commands] final class CreateRecoveryProof(
       if (
         command.properties.exists { case (key, value) =>
           key.equalsIgnoreCase(MaterializedViewLifecycle.QueryHashKey) && value.trim.nonEmpty
-        } && !fs.exists(path) && !target.metadata.configuration.contains(CreateRecoveryProof.RequiredProperty) && !registered &&
+        } && !fs.exists(path) && !target.metadata.configuration.contains(
+          CreateRecoveryProof.RequiredProperty
+        ) && !registered &&
         !MvCatalog.relationExists(spark, MvCommandHelper.sqlIdent(command.name))
       ) return
       refuse(
@@ -276,11 +278,11 @@ private[commands] final class CreateRecoveryProof(
 private[commands] object CreateRecoveryProof {
   import MvCommandHelper._
 
-  val Generation        = "_ivm_wrapper_generation_v1"
-  val RequiredProperty  = "_ivm_create_proof_v1"
-  val PrecommitProperty = "_ivm_create_precommit_v1"
+  val Generation           = "_ivm_wrapper_generation_v1"
+  val RequiredProperty     = "_ivm_create_proof_v1"
+  val PrecommitProperty    = "_ivm_create_precommit_v1"
   private val DigestLength = 64
-  private val json      = new ObjectMapper().configure(SerializationFeature.ORDER_MAP_ENTRIES_BY_KEYS, true)
+  private val json         = new ObjectMapper().configure(SerializationFeature.ORDER_MAP_ENTRIES_BY_KEYS, true)
   private def sorted(props: Map[String, String]) = props.toArray.sorted.flatMap { case (k, v) => Array(k, v) }
 
   @volatile private var publicationHook: (Path, Boolean) => Unit = null
