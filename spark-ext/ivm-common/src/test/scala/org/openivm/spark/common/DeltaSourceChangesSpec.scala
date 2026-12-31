@@ -271,6 +271,8 @@ class DeltaSourceChangesSpec extends AnyFunSpec with BeforeAndAfterAll with Matc
       changes.accepted shouldBe empty
       changes.maintenance shouldBe Vector(2L -> 2L)
       changes.read(spark).isEmpty shouldBe true
+      spark.sql(s"INSERT INTO $mapped VALUES (2,'new'),(2,'new')")
+      assertChanges(plan(mapped, 1, 3), "(2,'new','insert',3L),(2,'new','insert',3L)")
     }
 
     it("ignores compaction, records both full replacements including an empty one, and reads only the pinned tail") {
