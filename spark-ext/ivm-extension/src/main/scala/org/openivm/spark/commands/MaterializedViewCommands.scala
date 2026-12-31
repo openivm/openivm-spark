@@ -5012,7 +5012,13 @@ case class CreateMaterializedViewCommand(
         if (sourceOptions.nonEmpty) DeltaInputPlan.requireApproval(spark, approval)
         // IF NOT EXISTS that restates an existing view declares the unique key it states on the view as it is, or
         // removes the view's key when it states none, as a run that stops declaring the key restates it (#449).
-        runStatement(spark, approval, if (warmCandidate) observed else None)
+        // A concurrent first CREATE is not a warm restatement. Its waiter must take the normal
+        // CREATE data locks even if the other writer publishes while it waits for admission.
+        val existing =
+          if (!ifNotExists) None
+          else
+            (if (warmCandidate) observed else None).orElse(Try(MvCatalog.lookupReadOnly(spark, name)).toOption.flatten)
+        runStatement(spark, approval, existing)
       }
   }
 
@@ -5280,7 +5286,7 @@ case class CreateMaterializedViewCommand(
         // A restatement of the view exactly as it is registered, which IF NOT EXISTS leaves as it is, needs none of the
         // discovery, locks and analyses a CREATE that writes takes (#545).
         val restated =
-          if (!ifNotExists || discoveryError.nonEmpty) None
+          if (observed.isEmpty) None
           else
             MaterializedViewReplacement.declare(
               spark,
