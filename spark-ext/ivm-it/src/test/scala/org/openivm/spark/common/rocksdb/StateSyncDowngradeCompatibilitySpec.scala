@@ -131,7 +131,9 @@ class StateSyncDowngradeCompatibilitySpec extends IvmParitySpecBase("state-sync-
       output should include("invalid snapshot commit")
       commits(remote) shouldBe published
 
-      run(root, "v2", classpath, settings(Some(false)))("INSERT INTO dg.src VALUES (3, 30)" +: refresh: _*)
+      run(root, "v2", classpath, settings(Some(false)))(
+        Seq("DELETE FROM dg.events WHERE id = 2", "INSERT INTO dg.src VALUES (3, 30)") ++ refresh: _*
+      )
       newestFormat(remote) shouldBe "OPENIVM_STATE_SNAPSHOT_V2"
 
       // The earlier build restores the V2 generation, maintains both views, and keeps publishing V2.

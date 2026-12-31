@@ -493,8 +493,11 @@ the strength of the small-root or entry-count-overflow evidence alone.
 
 ### Rolling back to a build without V3
 
-A build without V3 can take over a root again once the root's newest
-generation is V2. Publish that generation with the build that has V3:
+A V2 marker proves archive readability, not application compatibility. A
+pre-V3 reader also requires a subscription bound to its absolute state path
+and remote URI. Views newly subscribed under reversible V3 keep that binding
+alongside the portable identity used by current readers. Do not assume a
+portable-only subscription created before this change can be downgraded.
 
 1. Pause every writer of the root, and note the newest file under
    `.openivm-state-sync/commits/`. Unless you set
@@ -503,9 +506,11 @@ generation is V2. Publish that generation with the build that has V3:
 2. Start one application with the same state path and remote URI, and with
    `spark.openivm.stateSync.incremental.enabled=false` and
    `spark.openivm.stateSync.async.enabled=false` at Spark startup.
-3. Restore, then publish once. On a new driver, a publication without a
-   restore returns without publishing. Run a command that changes state, which
-   does both, or call `maybeRestore(spark)` and then `backupNow(spark)` on
+3. Restore and refresh each subscribed view before handing off the root.
+   A skipping input maintained from snapshot plus compensation must export
+   the accepted rows as a legacy retained chain. Merely packing the same files
+   into V2 does not do that. Do not hand off if any refresh refuses. For a root
+   without subscribed views, call `maybeRestore(spark)` and then `backupNow(spark)` on
    `org.openivm.spark.common.rocksdb.OpenIvmStateSync` from Scala, or on
    `spark._jvm.org.openivm.spark.common.rocksdb.OpenIvmStateSync` with
    `spark._jsparkSession` from Python.
