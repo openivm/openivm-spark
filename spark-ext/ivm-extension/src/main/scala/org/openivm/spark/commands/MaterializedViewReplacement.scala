@@ -337,30 +337,32 @@ private[spark] object MaterializedViewReplacement extends Logging {
     MvCatalog.ensureTables(spark)
     recoverInterrupted(spark, cmd.name, MvCatalog.lookupForRelation(spark, cmd.name)) match {
       case None =>
-        SessionCatalogLookup
-          .tableMetadata(spark, cmd.name)
-          .filter { target =>
-            target.tableType != CatalogTableType.VIEW && target.provider.exists(_.equalsIgnoreCase("delta")) &&
-            !DeltaTableVersion
-              .requireSnapshot(spark, target.location.toString)
-              .metadata
-              .configuration
-              .contains(CreateRecoveryWatermarksMarker)
-          }
-          .foreach { _ =>
+        SessionCatalogLookup.tableMetadata(spark, cmd.name).filterNot(_.tableType == CatalogTableType.VIEW).foreach {
+          target =>
             val dest = sqlIdent(cmd.name)
-            throw new AnalysisException(
-              "_LEGACY_ERROR_TEMP_2273",
-              Map(
-                "message" ->
-                  s"$dest already exists as a Delta table; it was not changed. To retain its rows and identity, fence its writers, " +
-                  s"record DESCRIBE DETAIL $dest and DESCRIBE HISTORY $dest LIMIT 1, then CREATE MATERIALIZED VIEW IF NOT EXISTS " +
-                  s"under a new sibling name with 'openivm.publish.table' = '${cmd.name.table.replace("'", "''")}' and " +
-                  "'openivm.publish.takeover' = '<table-uuid>@<version>' using a query with identical rows and schema. " +
-                  "Only a verified local managed destination is eligible; otherwise keep the table and use a separate MV name."
+            if (!target.provider.exists(_.equalsIgnoreCase("delta")))
+              throw new AnalysisException(
+                "_LEGACY_ERROR_TEMP_2273",
+                Map(
+                  "message" ->
+                    s"$dest is not a Delta materialized view. Keep the existing table and CREATE MATERIALIZED VIEW under a new name."
+                )
               )
-            )
-          }
+            if (
+              !DeltaTableVersion
+                .requireSnapshot(spark, target.location.toString)
+                .metadata
+                .configuration
+                .contains(CreateRecoveryWatermarksMarker)
+            ) {
+              val reason = s"$dest already exists as a Delta table; it was not changed. To retain its rows and identity, fence its writers, " +
+                s"record DESCRIBE DETAIL $dest and DESCRIBE HISTORY $dest LIMIT 1, then CREATE MATERIALIZED VIEW IF NOT EXISTS " +
+                s"under a new sibling name with 'openivm.publish.table' = '${cmd.name.table.replace("'", "''")}' and " +
+                "'openivm.publish.takeover' = '<table-uuid>@<version>' using a query with identical rows and schema. " +
+                "Only a verified local managed destination is eligible; otherwise keep the table and use a separate MV name."
+              throw new AnalysisException("_LEGACY_ERROR_TEMP_2273", Map("message" -> reason))
+            }
+        }
         LostViewState.leftover(spark, cmd.name).foreach { left =>
           DeltaInputs.requireListedInputs(spark, cmd)
           if (StreamingDependencyWitness.configured(spark)) {
