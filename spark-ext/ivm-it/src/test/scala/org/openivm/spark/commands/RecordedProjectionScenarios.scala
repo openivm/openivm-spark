@@ -15,7 +15,7 @@ import scala.util.matching.Regex
   * the types DuckDB gives them (#353, #375), computed sums and differences of different scales a fractional digit
   * short (#388), and summed an AVG of integral values in their own type, which wraps past BIGINT's range (#390). AUTO and INCREMENTAL rebuild the view once with this build's
   * projection and maintain it exactly from then on, INCREMENTAL STRICT refuses before any write and names rebuilds
-  * that work, and a same-SQL CREATE OR REPLACE rebuilds it (#363). Each such view is put in the state the earlier
+  * that work. Same-SQL CREATE OR REPLACE follows the current policy. Each such view is put in the state the earlier
   * build left: its recorded projection, a backing table that stores that projection's rows at its types, and a public
   * view that casts them back.
   */
@@ -211,7 +211,7 @@ abstract class RecordedProjectionScenarios extends IvmParitySpecBase("recorded-p
     }
   }
 
-  it("recomputes in place on a same-SQL CREATE OR REPLACE a view an earlier build recorded, keeps a current one") {
+  it("restates an earlier projection under its current policy and keeps a current one") {
     val src = "rpr_src"
     seed(src)
     val earlier = Seq(
@@ -227,7 +227,23 @@ abstract class RecordedProjectionScenarios extends IvmParitySpecBase("recorded-p
     def state(view: String) = (meta(view).properties(MvMetadata.CreateRefreshIdKey), meta(view).location)
     val before              = views.map { case (view, _, _) => view -> (state(view) -> backingVersion(view)) }.toMap
 
-    views.foreach { case (view, policy, query) => ddl(view, policy, query, orReplace = true) }
+    views.foreach { case (view, policy, query) =>
+      if (policy == "INCREMENTAL STRICT") {
+        val saved    = meta(view)
+        val expected = intercept[AnalysisException](refresh(view))
+        val remedy   = s"REFRESH MATERIALIZED VIEW `$view` FULL"
+        expected.getMessage should include(RecordedProjection.ErrorClass)
+        expected.getMessage should include(remedy)
+        Seq(policy, "AUTO").foreach { requested =>
+          val failure = intercept[AnalysisException](ddl(view, requested, query, orReplace = true))
+          failure.getMessage shouldBe expected.getMessage
+          meta(view) shouldBe saved
+          backingVersion(view) shouldBe before(view)._2
+        }
+        sql(remedy)
+        meta(view).refreshPolicy shouldBe RefreshPolicy.IncrementalStrict
+      } else ddl(view, policy, query, orReplace = true)
+    }
     earlier.foreach { case (view, _, query) =>
       withClue(s"$view: ") {
         state(view) shouldBe before(view)._1
@@ -350,10 +366,10 @@ abstract class RecordedProjectionScenarios extends IvmParitySpecBase("recorded-p
       }
     }
 
-    // AUTO rebuilds a view on its next refresh, and a same-SQL CREATE OR REPLACE rebuilds one under STRICT.
     sql("ALTER MATERIALIZED VIEW rpu_neg SET REFRESH POLICY AUTO")
     refresh("rpu_neg") shouldBe ("full_refresh_executed" -> RecordedProjection.Reason)
-    ddl("rpu_int", "INCREMENTAL STRICT", grouped, orReplace = true)
+    sql("REFRESH MATERIALIZED VIEW rpu_int FULL")
+    meta("rpu_int").refreshPolicy shouldBe RefreshPolicy.IncrementalStrict
     views.foreach { case (view, query, column, _, _) =>
       withClue(s"$view after its rebuild: ") {
         assertMvCorrect(view, query)

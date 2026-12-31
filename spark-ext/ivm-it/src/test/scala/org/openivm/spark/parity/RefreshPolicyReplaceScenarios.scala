@@ -10,7 +10,7 @@ import org.openivm.spark.commands.{
   RefreshMutex,
   SimulatedReplaceCrash
 }
-import org.openivm.spark.common.{FeatureGate, MvCatalog, MvMetadata, RefreshPolicy, RefreshTypeCode}
+import org.openivm.spark.common.{ChangeFeedMode, FeatureGate, MvCatalog, MvMetadata, RefreshPolicy, RefreshTypeCode}
 import org.openivm.spark.parity.base.{IvmParityMode, IvmParitySpecBase}
 
 import scala.concurrent.{Await, Promise}
@@ -219,7 +219,7 @@ abstract class RefreshPolicyReplaceScenarios extends IvmParitySpecBase("refresh-
     metadata(view) shouldBe same
   }
 
-  it("changes the policy of a view read by another view in place but refuses to redefine it") {
+  it("changes policy in place and redefines a direct publisher only for verified CDF readers") {
     val source   = s"rpr_${modeLabel}_chain_src"
     val up       = s"rpr_${modeLabel}_chain_up"
     val down     = s"rpr_${modeLabel}_chain_down"
@@ -227,7 +227,9 @@ abstract class RefreshPolicyReplaceScenarios extends IvmParitySpecBase("refresh-
     val aliased  = s"rpr_${modeLabel}_chain_aliased"
     val upBody   = s"SELECT k, v FROM $source WHERE v > 0"
     val downBody = s"SELECT k, SUM(v) AS total FROM $up GROUP BY k"
-    table(source, "(1, 4, 'a'), (2, 9, 'b')")
+    val redefine = s"$upBody AND k > 1"
+    val isCdf    = changeFeedMode == ChangeFeedMode.Cdf
+    table(source, "(1, 4, 'a'), (2, 9, 'b'), (2, 9, 'b')")
     sql(s"CREATE MATERIALIZED VIEW $up REFRESH POLICY FULL AS $upBody").collect()
     sql(s"CREATE MATERIALIZED VIEW $down AS $downBody").collect()
     val original = identity(up)
@@ -236,17 +238,34 @@ abstract class RefreshPolicyReplaceScenarios extends IvmParitySpecBase("refresh-
     identity(up) shouldBe original
     metadata(up).refreshPolicy shouldBe RefreshPolicy.Incremental
     val (before, downstream) = (metadata(up), metadata(down))
-    val failure              = intercept[Exception](replace(up, "REFRESH POLICY INCREMENTAL", s"$upBody AND k > 1"))
-    causes(failure).map(_.getMessage).mkString("\n") should include(
-      "its changed definition requires a backing view or intercepted inputs"
-    )
-    metadata(up) shouldBe before
-    metadata(down) shouldBe downstream
+    if (isCdf) {
+      val log     = DeltaLog.forTable(spark, new Path(downstream.location))
+      val version = log.update().version
+      replace(up, "REFRESH POLICY INCREMENTAL", redefine)
+      assertMvCorrect(up, redefine)
+      val failure = intercept[Exception](refreshMv(down))
+      causes(failure).map(_.getMessage).mkString("\n") should include(
+        "Restate its own definition with CREATE OR REPLACE"
+      )
+      metadata(down) shouldBe downstream
+      log.update().version shouldBe version
+      replace(down, "", downBody)
+      assertMvCorrect(down, s"SELECT k, SUM(v) AS total FROM ($redefine) u GROUP BY k")
+    } else {
+      val failure = intercept[Exception](replace(up, "REFRESH POLICY INCREMENTAL", redefine))
+      causes(failure).map(_.getMessage).mkString("\n") should include(
+        "intercept mode cannot transfer staged input cursors"
+      )
+      metadata(up) shouldBe before
+      metadata(down) shouldBe downstream
+    }
+    val liveBody = if (isCdf) redefine else upBody
+    val nextBody = s"$liveBody AND v > 5"
     sql(s"INSERT INTO $source VALUES (4, 6, 'd')")
     refreshMv(up)
     refreshMv(down)
-    assertMvCorrect(up, upBody)
-    assertMvCorrect(down, s"SELECT k, SUM(v) AS total FROM ($upBody) u GROUP BY k")
+    assertMvCorrect(up, liveBody)
+    assertMvCorrect(down, s"SELECT k, SUM(v) AS total FROM ($liveBody) u GROUP BY k")
     // A view whose source is later repointed at this view's Delta table reads it too.
     sql(s"DROP MATERIALIZED VIEW $down")
     sql(s"CREATE TABLE $alias (k INT, v INT) USING DELTA")
@@ -255,14 +274,17 @@ abstract class RefreshPolicyReplaceScenarios extends IvmParitySpecBase("refresh-
     sql(s"DROP TABLE $alias")
     spark.sql(s"CREATE TABLE $alias USING DELTA LOCATION '${metadata(up).location}'")
     val held         = metadata(up)
-    val aliasFailure = intercept[Exception](replace(up, "REFRESH POLICY INCREMENTAL", s"$upBody AND k > 1"))
-    causes(aliasFailure).map(_.getMessage).mkString("\n") should include("read it")
+    val aliasFailure = intercept[Exception](replace(up, "REFRESH POLICY INCREMENTAL", nextBody))
+    val reason =
+      if (isCdf) "has no verified source-generation binding"
+      else "intercept mode cannot transfer staged input cursors"
+    causes(aliasFailure).map(_.getMessage).mkString("\n") should include(reason)
     metadata(up) shouldBe held
     sql(s"INSERT INTO $source VALUES (5, 7, 'e')")
     refreshMv(up)
     refreshMv(aliased)
-    assertMvCorrect(up, upBody)
-    assertMvCorrect(aliased, s"SELECT k, v FROM ($upBody) u WHERE k > 1")
+    assertMvCorrect(up, liveBody)
+    assertMvCorrect(aliased, s"SELECT k, v FROM ($liveBody) u WHERE k > 1")
     // A CREATE over this view's Delta table waits for a redefinition admitted before it.
     sql(s"DROP MATERIALIZED VIEW $aliased")
     val late                = s"rpr_${modeLabel}_chain_late"
@@ -274,7 +296,7 @@ abstract class RefreshPolicyReplaceScenarios extends IvmParitySpecBase("refresh-
         paused.countDown()
         resume.await(120, TimeUnit.SECONDS)
         ()
-      }(replace(up, "REFRESH POLICY INCREMENTAL", s"$upBody AND k > 1"))
+      }(replace(up, "REFRESH POLICY INCREMENTAL", nextBody))
     }
     try {
       paused.await(120, TimeUnit.SECONDS) shouldBe true
@@ -287,7 +309,7 @@ abstract class RefreshPolicyReplaceScenarios extends IvmParitySpecBase("refresh-
     Try(Await.result(created.future, 300.seconds)).isFailure shouldBe true
     exists(retired) shouldBe false
     MvCatalog.lookup(spark, id(late)) shouldBe None
-    assertMvCorrect(up, s"$upBody AND k > 1")
+    assertMvCorrect(up, nextBody)
   }
 
   it("makes a CREATE over a view whose redefinition is in flight bind the generation that redefinition leaves") {

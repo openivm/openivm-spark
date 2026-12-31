@@ -863,16 +863,16 @@ object DeltaSourceChanges {
       after: Metadata,
       readColumns: Option[Set[String]] = None
   ): Vector[String] = {
-    def contract(m: Metadata) = m.configuration.filter { case (key, _) =>
-      val lower = key.toLowerCase(Locale.ROOT)
-      lower.startsWith("delta.") && !lower.startsWith("delta.constraints.") && !readNeutral(key) &&
-      !(readColumns.nonEmpty && lower == MaxColumnId)
-    }
     val adoptingMapping =
       !SourceColumns.hasColumnMappingIdentity(before.schema) &&
         SourceColumns.hasColumnMappingIdentity(after.schema) &&
         SourceColumns.readOnly(SourceColumns.withoutFieldMetadata(before.schema), readColumns) ==
         SourceColumns.readOnly(SourceColumns.withoutFieldMetadata(after.schema), readColumns)
+    def contract(m: Metadata) = m.configuration.filter { case (key, _) =>
+      val lower = key.toLowerCase(Locale.ROOT)
+      lower.startsWith("delta.") && !lower.startsWith("delta.constraints.") && !readNeutral(key) &&
+      !((adoptingMapping || readColumns.nonEmpty) && lower == MaxColumnId)
+    }
     def columns(m: Metadata) = {
       val schema =
         if (adoptingMapping) SourceColumns.withoutFieldMetadata(m.schema)
@@ -922,9 +922,14 @@ object DeltaSourceChanges {
   private[spark] def readNeutralUpgrade(before: Protocol, after: Protocol): Boolean = {
     def supported(protocol: Protocol): Set[String] = protocol.implicitlyAndExplicitlySupportedFeatures.map(_.name)
     val added                                      = supported(after) -- supported(before)
+    // Legacy writer v5 implies v4 capabilities even if the table did not enable them.
+    val legacyMapping =
+      before.minReaderVersion == 1 && after.minReaderVersion == 2 && after.minWriterVersion == 5 &&
+        added("columnMapping")
+    val neutral = ReadNeutralFeatures ++ WriteOnlyFeatures
     before.minReaderVersion <= after.minReaderVersion && after.minReaderVersion <= 3 &&
     before.minWriterVersion <= after.minWriterVersion && supported(before).subsetOf(supported(after)) &&
-    added.subsetOf(ReadNeutralFeatures ++ WriteOnlyFeatures)
+    added.subsetOf(if (legacyMapping) neutral ++ Set("changeDataFeed", "generatedColumns") else neutral)
   }
 
   private def protocolChanges(before: Protocol, after: Protocol): Vector[String] = {
