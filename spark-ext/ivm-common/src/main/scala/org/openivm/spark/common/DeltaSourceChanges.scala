@@ -143,8 +143,11 @@ object DeltaSourceChanges {
       changes: Seq[String],
       subscription: Option[(String, String)]
   ): String = {
-    val (subject, stop, remedy) = stopping(path, subscription)
-    val by                      = if (operation.isEmpty) "" else s" by $operation"
+    val (subject, stop, fallback) = stopping(path, subscription)
+    val remedy = subscription.fold(fallback) { case (view, _) =>
+      s"DROP MATERIALIZED VIEW $view and CREATE it again"
+    }
+    val by = if (operation.isEmpty) "" else s" by $operation"
     s"$subject was replaced at version $version$by, and the new table changed columns its reader reads: " +
       s"${changes.mkString("; ")}. A replacement resets an input only while each column its reader reads keeps its " +
       s"name and type, so $stop. $remedy to read the new table."
@@ -823,7 +826,10 @@ object DeltaSourceChanges {
     "delta.tuneFileSizesForRewrites",
     AdaptiveFileSize,
     "delta.parquet.vorder.enabled",
-    "delta.enableDeletionVectors",
+    "delta.enableDeletionVectors"
+  ).map(_.toLowerCase(Locale.ROOT))
+
+  private val SourceOnlyNeutralProperties = Set(
     "delta.checkpointPolicy",
     "delta.enableTypeWidening",
     "delta.enableRowTracking",
@@ -848,7 +854,7 @@ object DeltaSourceChanges {
   private def readNeutral(key: String): Boolean = {
     val lower   = key.toLowerCase(Locale.ROOT)
     val feature = key.drop("delta.feature.".length)
-    ReadNeutralProperties(lower) ||
+    ReadNeutralProperties(lower) || SourceOnlyNeutralProperties(lower) ||
     (lower.startsWith("delta.feature.") && (ReadNeutralFeatures ++ WriteOnlyFeatures).exists(
       _.equalsIgnoreCase(feature)
     ))
@@ -917,11 +923,17 @@ object DeltaSourceChanges {
     identity ++ schema ++ partitions ++ properties
   }
 
+  private def supported(protocol: Protocol): Set[String] = protocol.implicitlyAndExplicitlySupportedFeatures.map(_.name)
+
+  private[spark] def writeOnlyUpgrade(before: Protocol, after: Protocol): Boolean =
+    before.minReaderVersion == after.minReaderVersion && before.readerFeatures == after.readerFeatures &&
+      before.minWriterVersion <= after.minWriterVersion && supported(before).subsetOf(supported(after)) &&
+      (supported(after) -- supported(before)).subsetOf(WriteOnlyFeatures)
+
   /** Whether `after` reads every row as `before` does and adds only known read-neutral or write-only features.
     */
   private[spark] def readNeutralUpgrade(before: Protocol, after: Protocol): Boolean = {
-    def supported(protocol: Protocol): Set[String] = protocol.implicitlyAndExplicitlySupportedFeatures.map(_.name)
-    val added                                      = supported(after) -- supported(before)
+    val added = supported(after) -- supported(before)
     // Legacy writer v5 implies v4 capabilities even if the table did not enable them.
     val legacyMapping =
       before.minReaderVersion == 1 && after.minReaderVersion == 2 && after.minWriterVersion == 5 &&
@@ -1068,7 +1080,7 @@ object DeltaSourceChanges {
         actions.count(_.isInstanceOf[Protocol]) <= 1 && actions.forall {
           case _: CommitInfo => true
           case m: Metadata   => withoutChecks(base) == withoutChecks(m)
-          case p: Protocol   => priorProtocol.exists(readNeutralUpgrade(_, p))
+          case p: Protocol   => priorProtocol.exists(writeOnlyUpgrade(_, p))
           case _             => false
         }
       case Seq("SET TBLPROPERTIES" | "UNSET TBLPROPERTIES") =>
