@@ -9417,22 +9417,23 @@ case class RefreshMaterializedViewCommand(
           totalMs
         )
         profile.completeSpan(outcome, threadName)
-        if (RefreshEvidence.RecordedOutcomes.contains(outcome))
-          RefreshEvidence.recordRefresh(
-            spark,
-            profile,
-            outcome,
-            refreshTypeName,
-            MvCatalog.lookupReadOnly(spark, name),
-            evidenceCapture,
-            evaluationClock,
-            liveRead = outcome == "full_refresh_executed" && evidenceCapture.isEmpty,
-            query = evidenceQuery,
-            reason = decisionReason,
-            stagedCut = evidenceCut
-          )
-        profile.timeStep("profile_persist") {
-          profile.persist()
+        // Publish the evidence before state sync. The remaining rows are local diagnostics.
+        // flushActive writes those together with the command's final timings, even on failure.
+        profile.timeStep("profile_persist", "store=refresh_evidence") {
+          if (RefreshEvidence.RecordedOutcomes.contains(outcome))
+            RefreshEvidence.recordRefresh(
+              spark,
+              profile,
+              outcome,
+              refreshTypeName,
+              MvCatalog.lookupReadOnly(spark, name),
+              evidenceCapture,
+              evaluationClock,
+              liveRead = outcome == "full_refresh_executed" && evidenceCapture.isEmpty,
+              query = evidenceQuery,
+              reason = decisionReason,
+              stagedCut = evidenceCut
+            )
         }
         profile.timeObservedStep("sql_log_handoff") {
           sqlLog.flush()
