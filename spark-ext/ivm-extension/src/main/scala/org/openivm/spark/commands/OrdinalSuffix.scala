@@ -7,6 +7,7 @@ import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression,
 import org.apache.spark.sql.catalyst.optimizer.{CollapseProject, PushProjectionThroughUnion}
 import org.apache.spark.sql.catalyst.plans.logical.{
   Aggregate,
+  Distinct,
   Filter,
   Join,
   LogicalPlan,
@@ -57,7 +58,8 @@ private[commands] final case class OrdinalSuffix(
     descending: Seq[Boolean] = Nil,
     nullsLast: Seq[Boolean] = Nil,
     uniquePrefix: Option[Int] = None,
-    function: OrdinalSuffix.Function = OrdinalSuffix.Number
+    function: OrdinalSuffix.Function = OrdinalSuffix.Number,
+    rankWithinPeers: Boolean = false
 ) {
   import DistinctPresence.quote
   import OrdinalSuffix.{Dense, Neighbor, Number, Ranked}
@@ -94,7 +96,10 @@ private[commands] final case class OrdinalSuffix(
   }
 
   private def numbered(saved: DataFrame, changed: DataFrame, offset: Long): DataFrame = {
-    val sort     = order.zipWithIndex.map { case (k, i) => sorted(col(quote(k)), i) }
+    val sort = order.zipWithIndex.map { case (k, i) =>
+      sorted(col(quote(k)), i)
+    } ++
+      (if (rankWithinPeers) Seq(col(quote(rank)).asc) else Nil)
     val combined = clock.fold(saved)(_.update(saved)).unionByName(changed)
     val suffix   = if (clock.isEmpty) CompactCdfWrite.forRankedSuffix(combined) else combined
     val window   = Ordered.orderBy(sort: _*)
@@ -276,8 +281,13 @@ private[commands] final case class OrdinalSuffix(
           of.orderBy(sorted(key, 0)).select(leading).take(1).headOption.map(row => Option(row.get(0)))
         // The rows of a key hold one dense run of ranks. New rows fill the run their key already has.
         def placed(of: DataFrame): DataFrame = {
-          val run   = counted.select(cells.zipWithIndex.map { case (c, i) => c.as(s"$cell$i") } :+ col(low): _*)
-          val slots = of.withColumn(slot, row_number().over(Ordered.partitionBy(cells: _*).orderBy(cells: _*)))
+          val run = counted.select(cells.zipWithIndex.map { case (c, i) => c.as(s"$cell$i") } :+ col(low): _*)
+          // A hidden sort suffix distinguishes peers of this key. The recomputed rank already carries
+          // their exact one-based position, including opposite-direction and nullable fields.
+          val positions =
+            if (rankWithinPeers) ordinal
+            else row_number().over(Ordered.partitionBy(cells: _*).orderBy(cells: _*))
+          val slots = of.withColumn(slot, positions)
           val same  = order.distinct.zipWithIndex.map { case (k, i) => slots(quote(k)) <=> run(s"$cell$i") }
           val place = (col(low) + col(slot) - 1L).cast(IntegerType).cast(of.schema(rank).dataType)
           slots
@@ -359,12 +369,18 @@ private[commands] object OrdinalSuffix extends PredicateHelper {
   def hiddenKeys(root: LogicalPlan, composite: Boolean, scopedInputs: Boolean, prefix: Option[Prefix]): Seq[Attribute] =
     inspect(root, None, composite, scopedInputs, prefix).flatMap(_.left.toOption).getOrElse(Nil)
 
+  /** A static joined rank can use the order of its retained rows within a visible prefix. */
+  def keyedRank(definition: LogicalPlan): Option[OrdinalSuffix] =
+    inspect(definition, None, composite = true, scopedInputs = false, prefix = Some(Recorded(Nil)), peers = true)
+      .flatMap(_.toOption)
+
   private def inspect(
       definition: LogicalPlan,
       clock: Option[RetainedClock],
       composite: Boolean,
       scopedInputs: Boolean,
-      prefix: Option[Prefix]
+      prefix: Option[Prefix],
+      peers: Boolean = false
   ): Option[Either[Seq[Attribute], OrdinalSuffix]] = scala.util.Try {
     // A REPARTITION, COALESCE or REBALANCE hint only redistributes the rows below it: number the plan without it, as
     // the refresh reads it.
@@ -600,22 +616,64 @@ private[commands] object OrdinalSuffix extends PredicateHelper {
       }
     }))
     val hidden = keys.zip(visibleKey).collect { case (key, shown) if shown.isEmpty => key }
-    if (hidden.nonEmpty) scala.util.Left(hidden)
-    else
+    val visible =
+      if (hidden.isEmpty) visibleKey
+      else
+        visibleKey
+          .zip(keys)
+          .takeWhile { case (attrs, key) =>
+            attrs.nonEmpty && supported(key.dataType, composite = true)
+          }
+          .map(_._1)
+    // A grouped union can supply peer keys. UnionRepairKeys traces the visible prefix through
+    // the grouping expressions and every arm. Keep ungrouped unions on their existing path.
+    def groupedUnions(plan: LogicalPlan): Boolean = plan match {
+      case _: Distinct                                    => true
+      case a: Aggregate if a.groupingExpressions.nonEmpty => true
+      case _: Union                                       => false
+      case other                                          => other.children.forall(groupedUnions)
+    }
+    val localRank = function == Number && hidden.nonEmpty && peers && visible.nonEmpty && nested.isEmpty &&
+      extra.isEmpty && defaultMember.isEmpty && unique.isEmpty &&
+      win.child.exists(_.isInstanceOf[Join]) && groupedUnions(win.child)
+    if (hidden.nonEmpty && !localRank) scala.util.Left(hidden)
+    else {
+      // The repair keys lie in this visible ORDER BY prefix. Each group of rows tied on the
+      // prefix is therefore either wholly retained or wholly reread. The stored global rank
+      // orders the former; the original sort (including hidden fields) orders the latter.
+      val plan =
+        if (!localRank) unnumbered
+        else {
+          // A struct sort can expose a field from below a projection.
+          // Bind peer groups to its lossless alias on the window input.
+          val groups = exposed(win, keys.take(visible.size))._1.map { fields =>
+            win.child.output.find(fields.contains).get
+          }.distinct
+          val ranked = win.windowExpressions.map { expr =>
+            expr
+              .transform { case spec: WindowSpecDefinition =>
+                spec.copy(partitionSpec = groups)
+              }
+              .asInstanceOf[NamedExpression]
+          }
+          branch.transformDown { case n if n eq win => win.copy(windowExpressions = ranked, partitionSpec = groups) }
+        }
       scala.util.Right(
         OrdinalSuffix(
-          visibleKey.map(attrs => root.output.find(attrs.contains).get.name),
+          visible.map(attrs => root.output.find(attrs.contains).get.name),
           visibleRank.head.name,
-          unnumbered,
+          plan,
           clock,
           extra.isDefined || defaultMember.isDefined,
           if (defaultMember.isDefined) 1L else 0L,
           ordering.map(o => (o.direction == Descending) != call.isInstanceOf[Lead]),
           ordering.map(o => (o.nullOrdering == NullsLast) != call.isInstanceOf[Lead]),
           if (neighbor.nonEmpty) Some(ordering.size) else unique,
-          function
+          function,
+          localRank
         )
       )
+    }
   }.toOption
 
   /** The output columns of a widened ordering's unique prefix, as a JSON array, that CREATE proved and recorded for

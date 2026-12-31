@@ -953,13 +953,13 @@ private[commands] object ClockWindow extends PredicateHelper {
     // SELECT DISTINCT is a GROUP BY of every column, and COUNT_IF, BOOL_OR and BOOL_AND are a COUNT, a MAX and a MIN,
     // which a maintained read keeps as state like any other.
     val inlined  = MaintainedReads.normalized(ReplaceDistinctWithAggregate(InlineCTE(alwaysInline = true)(analyzed)))
-    val windowed = mutable.Map.empty[String, Boolean]
-    val proof =
-      new Proof(
-        sourceOf,
-        clockConstants(inlined),
-        input => windowed.getOrElseUpdate(input, windowedView(spark, input, Set.empty))
-      )
+    val windowed = mutable.Map.empty[(String, Set[String]), Boolean]
+    // Resolve alternate lakehouse names against one catalog for this admission.
+    lazy val published = MvCatalog.listReadOnly(spark)
+    // An upstream may occur in several branches. Its ancestry determines the cycle and depth checks.
+    def bounded(input: String, seen: Set[String]): Boolean =
+      windowed.getOrElseUpdate((input, seen), windowedView(spark, input, seen, published, bounded))
+    val proof   = new Proof(sourceOf, clockConstants(inlined), bounded(_, Set.empty))
     val visited = proof.visit(inlined, Nil)
     if (proof.unhandled.nonEmpty)
       return scala.util.Left(
@@ -1038,17 +1038,24 @@ private[commands] object ClockWindow extends PredicateHelper {
   /** Whether `input` is a materialized view whose own clock window bounds every row, directly or through the views it
     * reads. Such a view holds only its window's rows, so reading it whole costs about as much as reading the window.
     */
-  private def windowedView(spark: SparkSession, input: String, seen: Set[String]): Boolean =
+  private def windowedView(
+      spark: SparkSession,
+      input: String,
+      seen: Set[String],
+      published: => Seq[MvMetadata],
+      bounded: (String, Set[String]) => Boolean
+  ): Boolean =
     !seen.contains(input) && seen.size < 4 && Try {
       val parts = input.split('.')
       // A lakehouse reports the view's relation under its internal database, and the view keeps its schema's (#534).
+      val id = TableIdentifier(parts.last, parts.dropRight(1).lastOption)
       MvCatalog
-        .lookupRelation(spark, TableIdentifier(parts.last, parts.dropRight(1).lastOption))
+        .lookupRelation(spark, id, MvCatalog.lookup(spark, _), published)
         .exists { meta =>
           val inlined  = InlineCTE(alwaysInline = true)(spark.sql(meta.querySql).queryExecution.analyzed)
           val sourceOf = WindowRefreshSources.resolve(spark, meta.sourceTables)
           sourceOf.exists { of =>
-            new Proof(of, clockConstants(inlined), windowedView(spark, _, seen + input)).windowed(inlined)
+            new Proof(of, clockConstants(inlined), bounded(_, seen + input)).windowed(inlined)
           }
         }
     }.getOrElse(false)
@@ -1225,8 +1232,10 @@ private[commands] object ClockWindow extends PredicateHelper {
 
     // Without the replay policy of each maintained input, the recompute reads that input whole, as without state.
     private def rows(input: ClockedCdf.Inputs): DataFrame =
-      if (admission.maintained.isEmpty || input.policies.isEmpty) input.pinned.initialRows(input.spark, frozen)
-      else MaintainedReads.rows(input, frozen, admission.maintained, micros)
+      if (admission.maintained.isEmpty || input.policies.isEmpty) {
+        val pinned = input.pinned.bind(input.spark, frozen, (_, _) => (), pinSmallInputs = true)
+        StreamingDatasetAccess.ofRows(input.spark, pinned)
+      } else MaintainedReads.rows(input, frozen, admission.maintained, micros)
   }
 
   def plan(

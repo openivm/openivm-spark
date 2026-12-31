@@ -130,7 +130,11 @@ class CumulativeGridCdfSpec extends IvmParitySpecBase("cumulative-grid") with Cd
     refreshMv("grid_hours")
     check()
     def covered = RefreshProfileCatalog.scanAll(spark).count(_.stepName == "grid_target_covered")
+    def replacements = RefreshProfileCatalog.scanAll(spark).count { step =>
+      step.viewName.endsWith("curve") && step.stepName == "clock_file_replacement"
+    }
     covered shouldBe 0
+    replacements shouldBe 0
     val before = spark.table("curve").collect().toSeq
     val start  = mvDataVersion("curve")
     sql("UPDATE grid_f SET tag=concat(tag,'!')")
@@ -161,6 +165,16 @@ class CumulativeGridCdfSpec extends IvmParitySpecBase("cumulative-grid") with Cd
       .toSeq
     images("delete") should contain theSameElementsAs before
     images("insert") should contain theSameElementsAs spark.table("curve").collect().toSeq
+
+    // A prior partial overwrite can leave deletion vectors, which require
+    // Delta's own write. The next complete grid has a clean file set.
+    val clean = replacements
+    sql("UPDATE grid_f SET tag=concat(tag,'?')")
+    refreshMv("grid_hours")
+    refreshMv("curve")
+    covered shouldBe 2
+    if (spark.version.startsWith("4.")) replacements shouldBe clean + 1
+    assertMvCorrect("curve", query)
 
     // OPTIMIZE preserves the rows but VACUUM may remove the recorded files.
     // The following refresh must use the live target and its ordinary filter.

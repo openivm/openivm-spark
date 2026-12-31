@@ -74,6 +74,8 @@ private[commands] object ClockedCdf {
     // A plan that reads each input only at the version a refresh captures needs no proof that the log rebuilds an
     // earlier one.
     def readsPriorInputs: Boolean = true
+    // A plan that consumes only the net row count can sum the original change signs directly.
+    def readsOnlyCounts: Boolean = false
     def changes(input: Inputs): Option[Result]
   }
 
@@ -509,11 +511,14 @@ private[commands] object ClockedCdf {
       if (keptRows.nonEmpty) profile.appendStep("clocked_rows_kept", s"inputs=${keptRows.size}", 0L)
       // An update of only columns the plan does not read leaves images that cancel, yet each would name a key to
       // repair (#544). Only a range that can take a row out holds such images.
-      val cancelling =
-        if (CdfNetChangeGrouping.valueDetermined(plan.frozen))
-          verified.collect { case (batch, false, true) => batch.baseTable }.toSet
-        else Set.empty[String]
-      if (cancelling.nonEmpty) profile.appendStep("change_images_netted", s"inputs=${cancelling.size}", 0L)
+      lazy val cancelling = {
+        val sources =
+          if (!plan.readsOnlyCounts && CdfNetChangeGrouping.valueDetermined(plan.frozen))
+            verified.collect { case (batch, false, true) => batch.baseTable }.toSet
+          else Set.empty[String]
+        if (sources.nonEmpty) profile.appendStep("change_images_netted", s"inputs=${sources.size}", 0L)
+        sources
+      }
       // Rebind only the before-image files. The signed feed and the published
       // watermark still describe the entire interval collected by the caller.
       val agedNames = aged.keysIterator.map(_.baseTable).toSet
@@ -586,7 +591,15 @@ private[commands] object ClockedCdf {
           batches.filterNot(batch => unread.contains(batch.baseTable)),
           batch => {
             val source = inputs(batch.baseTable)
-            val exact  = plan.byteExactOrder || plan.textWindow(source)
+            // For a locked upstream MV we have its Delta log and the exact version.
+            // Read the underlying change DataFrame directly instead of decoding every
+            // text column to JVM rows in a separate probe and then reading it again.
+            val conf = spark.sessionState.conf
+            val direct = !conf.ignoreMissingFiles && !conf.ignoreCorruptFiles &&
+              !collected.contains(source.name) && !aged.contains(batch) &&
+              locked.get(source.name).exists(s => !LogInputs.isLogInput(s.log))
+            val exact = plan.byteExactOrder || plan.textWindow(source)
+            if (direct && !exact) profile.appendStep("clocked_locked_change_feed", "", 0L)
             def read(byteExact: Boolean): DataFrame =
               readChanges(
                 spark,
@@ -598,12 +611,16 @@ private[commands] object ClockedCdf {
                 collected = collected.get(batch.baseTable),
                 staged = aged.get(batch)
               )
-            val rows = read(exact)
-            // Delta's change feed decodes text that isn't valid UTF-8 into U+FFFD, which would key, bound or hash
-            // other rows, so such a batch is read again byte for byte (#562).
-            val logInput = aged.get(batch).isEmpty && collected.get(batch.baseTable).isEmpty &&
-              LogInputs.logOf(spark, source.dataPath).isDefined
-            val feed = if (exact || !ExactChanges.rereads(spark, logInput, rows)) rows else read(byteExact = true)
+            val feed =
+              if (exact || direct) read(byteExact = true)
+              else {
+                // Delta can decode invalid UTF-8 as U+FFFD. In that case recover the
+                // original bytes before deriving a key, bound, or hash (#562).
+                val rows = read(byteExact = false)
+                val logInput = aged.get(batch).isEmpty && collected.get(batch.baseTable).isEmpty &&
+                  LogInputs.logOf(spark, source.dataPath).isDefined
+                if (ExactChanges.rereads(spark, logInput, rows)) read(byteExact = true) else rows
+              }
             // The same columns as an empty relation let the optimizer drop each join the feed reaches.
             if (keptRows(batch.baseTable))
               StreamingDatasetAccess.ofRows(
@@ -871,7 +888,7 @@ private[commands] object ClockedCdf {
             .plan(spark, query, sources)
             .orElse(if (sourceLocal) None else NullableTupleAnti.plan(spark, query, sources))
             .orElse(LatestDistinctSnapshot.plan(spark, query, sources))
-            .orElse(CalendarKeyed.static(spark, query, sources, instant))
+            .orElse(CalendarKeyed.static(spark, query, sources, instant, sourceLocal))
             .orElse(CalendarAggregate.plan(spark, query, sources, now, static = true))
             .orElse {
               if (!sourceLocal) None
