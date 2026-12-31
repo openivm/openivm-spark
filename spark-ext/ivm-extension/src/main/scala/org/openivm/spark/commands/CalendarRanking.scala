@@ -226,7 +226,7 @@ private[commands] object CalendarRanking extends PredicateHelper {
               AppendStateTargetIndex.fileCounts(spark, view)
             )
           }
-          published.foreach { case (_, files) =>
+          published.foreach { receipt =>
             val next = log.update()
             val advanced = input.profile.timeStep("calendar_index_advance") {
               AppendStateTargetIndex.update(
@@ -239,7 +239,7 @@ private[commands] object CalendarRanking extends PredicateHelper {
                 names,
                 changed,
                 lookup,
-                files
+                receipt
               )
             }
             if (!advanced) AppendStateTargetIndexStore.clear(spark, view)
