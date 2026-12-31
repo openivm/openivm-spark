@@ -9,7 +9,7 @@ import org.apache.spark.sql.catalyst.plans.logical.{LocalRelation, LogicalPlan}
 import org.apache.spark.sql.catalyst.util.DateTimeUtils
 import org.apache.spark.sql.delta.{DeltaLog, Snapshot}
 import org.apache.spark.sql.delta.files.TahoeFileIndex
-import org.apache.spark.sql.execution.FileSourceScanExec
+import org.apache.spark.sql.execution.{FileSourceScanExec, SQLExecution}
 import org.apache.spark.sql.execution.columnar.InMemoryRelation
 import org.apache.spark.sql.functions.{col, expr}
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
@@ -628,15 +628,10 @@ private[commands] object ClockedCdf {
                 LocalRelation(feed.queryExecution.analyzed.output.map(_.newInstance()))
               )
             else if (cancelling(batch.baseTable)) {
-              val netted = NetProjection.withoutCancelledImages(feed, projected(source).fieldNames.toSeq)
-              // Images that all cancel change no row. Beside other changed inputs, read them as a kept input's empty
-              // relation, so a plan keys its repair on the inputs that changed.
-              if (batches.count(b => !unread.contains(b.baseTable)) > 1 && netted.isEmpty)
-                StreamingDatasetAccess.ofRows(
-                  spark,
-                  LocalRelation(feed.queryExecution.analyzed.output.map(_.newInstance()))
-                )
-              else netted
+              val columns = projected(source).fieldNames.toSeq
+              // A single changed input has no other branch to prune, so leave it lazy.
+              if (batches.count(b => !unread.contains(b.baseTable)) > 1) probeImages(feed, columns, profile)
+              else NetProjection.withoutCancelledImages(feed, columns)
             } else feed
           },
           appends.nonEmpty || insertOnly,
@@ -676,6 +671,35 @@ private[commands] object ClockedCdf {
         case u: Update if textWindow =>
           u.copy(textWindow = Some(new ExactTextCdf.ClockedWindow(spark, meta, pinned, state(Property))))
         case other => other
+      }
+    }
+  }
+
+  // The multi-input path probes for an empty net to prune unrelated joins.
+  // If that probe already saw every image within the local key budget, keep
+  // those exact rows, including duplicates and the change type, for the repair.
+  private[commands] def probeImages(feed: DataFrame, columns: Seq[String], profile: RefreshProfile): DataFrame = {
+    val spark  = feed.sparkSession
+    var packed = false
+    val netted = NetProjection.withoutCancelledImages(feed, columns, _ => packed = true)
+    def local(rows: Seq[org.apache.spark.sql.catalyst.InternalRow]): DataFrame =
+      StreamingDatasetAccess.ofRows(
+        spark,
+        LocalRelation(feed.queryExecution.analyzed.output.map(_.newInstance()), rows)
+      )
+    if (!packed) {
+      if (netted.isEmpty) local(Nil) else netted
+    } else {
+      val conf      = spark.sessionState.conf
+      val limit     = math.min(conf.filesOpenCostInBytes, conf.filesMaxPartitionBytes)
+      val execution = netted.queryExecution
+      val (count, _, images) = SQLExecution.withNewExecutionId(execution, Some("clocked_net_probe")) {
+        WindowPartitionKeys.stagedKeys(execution.toRdd, limit, keepKeys = true)
+      }
+      if (images.size != count) netted
+      else {
+        profile.appendStep("clocked_probe_reused", s"rows=$count", 0L)
+        local(images)
       }
     }
   }
