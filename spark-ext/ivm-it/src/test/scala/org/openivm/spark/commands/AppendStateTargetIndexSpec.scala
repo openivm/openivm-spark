@@ -172,7 +172,7 @@ class AppendStateTargetIndexSpec extends IvmParitySpecBase("append-state-target-
     val indexedCommit = log.update()
     val indexedFiles  = indexedCommit.allFiles.collect().filterNot(file => originalPaths.contains(file.path)).toSeq
     indexedFiles should not be empty
-    val receipt = LocatedReplace.IndexedCommitReceipt(
+    val receipt = IndexedLocatedReplace.IndexedCommitReceipt(
       head.metadata.id,
       indexedCommit.version,
       Set.empty,

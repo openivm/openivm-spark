@@ -584,7 +584,8 @@ private[commands] object AppendState extends Logging {
       head.metadata.partitionColumns.nonEmpty || !AppendStateTargetIndex.compatibleSchema(head.metadata.schema, schema)
     )
       return false
-    if (!LocatedReplace.canLocate(spark, head, 0L, allowDistributed = true, schema.fieldNames.toSeq)) return false
+    if (!IndexedLocatedReplace.canLocate(spark, head, 0L, allowDistributed = true, schema.fieldNames.toSeq))
+      return false
     val view       = MvCommandHelper.metaName(input.meta.name)
     val targetRows = AppendStateTargetIndex.targetLogicalRows(head).getOrElse(return false)
     if (!AppendStateTargetIndex.isReadyAt(spark, view, head, schema, shape.keys)) return false
@@ -656,7 +657,7 @@ private[commands] object AppendState extends Logging {
             shape.keys.map(k => s"${column("t", k)} <=> ${column("k", k)}").mkString(" AND ")
         )
         val writers = writeRows.rdd.getNumPartitions.min(spark.sparkContext.defaultParallelism).max(1)
-        LocatedReplace.commitIndexed(
+        IndexedLocatedReplace.commitIndexed(
           log,
           head,
           removed,

@@ -578,7 +578,7 @@ private[commands] object AppendStateTargetIndex {
       keys: Seq[String],
       changed: Seq[Array[Byte]],
       lookupToken: LookupToken,
-      receipt: LocatedReplace.IndexedCommitReceipt,
+      receipt: IndexedLocatedReplace.IndexedCommitReceipt,
       orderedColumn: Option[String] = None
   ): Boolean = {
     if (
