@@ -145,8 +145,9 @@ class AgedCdfVacuumSpec extends IvmParitySpecBase("aged-cdf-vacuum") with CdfMod
       // Cross the admission check, then delete the exact CDC file before Spark opens the scan.
       val raced  = vacuumDuring(table, change, detached = false)(intercept[Exception](refresh()))
       val reason = if (local) "Delta input history is unavailable" else "cdf_rebaseline"
-      val remedy = if (local) s"ALTER MATERIALIZED VIEW $mv RESUME INPUTS FROM CURRENT SNAPSHOT"
-                   else s"REFRESH MATERIALIZED VIEW `$mv` FULL"
+      val remedy =
+        if (local) s"ALTER MATERIALIZED VIEW $mv RESUME INPUTS FROM CURRENT SNAPSHOT"
+        else s"REFRESH MATERIALIZED VIEW `$mv` FULL"
       raced.getMessage should (include(reason) and include(remedy))
       progress shouldBe before
       if (strict) {
@@ -159,12 +160,14 @@ class AgedCdfVacuumSpec extends IvmParitySpecBase("aged-cdf-vacuum") with CdfMod
         refused.getMessage should include(remedy)
         sql(remedy).collect()
         progress._2.refreshPolicy shouldBe org.openivm.spark.common.RefreshPolicy.IncrementalStrict
-      } else refresh() shouldBe (if (local) "correctness_repair_executed" -> "delta_input_history_rebuilt"
-                          else "full_refresh_executed"             -> "cdf_rebaseline")
+      } else
+        refresh() shouldBe (if (local) "correctness_repair_executed" -> "delta_input_history_rebuilt"
+                            else "full_refresh_executed"             -> "cdf_rebaseline")
       assertMvCorrect(mv, query)
       val latest = DeltaTableVersion.latest(spark, table)
       if (strict && !local)
-        progress._2.changeWatermarks(s"default.$table") shouldBe org.openivm.spark.common.ChangeWatermark.DeltaVersion(latest)
+        progress._2.changeWatermarks(s"default.$table") shouldBe org.openivm.spark.common.ChangeWatermark
+          .DeltaVersion(latest)
       else progress._3(s"default.$table") shouldBe latest
     }
   }

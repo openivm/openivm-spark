@@ -13016,7 +13016,8 @@ case class RefreshMaterializedViewCommand(
                 "refresh couldn't trace a change to that lookup to the rows it moves " +
                 s"(${Incrementalization.ComputedLookupIssue})). Compute that column in a materialized view that this " +
                 "one reads, or use REFRESH POLICY AUTO, which recomputes the view"
-            else if (sources.isEmpty && reason != "replacement_or_unavailable_classifier" && reason != "cdf_rebaseline") ""
+            else if (sources.isEmpty && reason != "replacement_or_unavailable_classifier" && reason != "cdf_rebaseline")
+              ""
             else {
               // REFRESH ... FULL recomputes the view in place whatever the cause, and keeps its policy and the views
               // that read it.

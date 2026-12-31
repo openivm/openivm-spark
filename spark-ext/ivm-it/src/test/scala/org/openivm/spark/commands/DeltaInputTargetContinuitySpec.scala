@@ -192,8 +192,8 @@ class DeltaInputTargetContinuitySpec extends IvmParitySpecBase("delta-input-targ
     view.restorePrevious()
     view.change(1)
     val before = view.progress()
-    val error = intercept[DeltaInputRefresh.UnprovenTarget](view.refresh())
-    val typed = error.asInstanceOf[org.apache.spark.SparkThrowable]
+    val error  = intercept[DeltaInputRefresh.UnprovenTarget](view.refresh())
+    val typed  = error.asInstanceOf[org.apache.spark.SparkThrowable]
     SparkCommandCompat.errorCondition(typed) shouldBe Some("OPENIVM_INPUT_REBASELINE_REQUIRED")
     typed.getSqlState shouldBe "55000"
     val remedy = s"ALTER MATERIALIZED VIEW ${view.mv} RESUME INPUTS FROM CURRENT SNAPSHOT"

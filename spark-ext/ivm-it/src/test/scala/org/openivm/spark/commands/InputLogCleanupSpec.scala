@@ -148,8 +148,8 @@ class InputLogCleanupSpec extends IvmParitySpecBase("input-log-cleanup") with Cd
       val table = if (aged == "lookup") lkp else src
       refresh(auto) shouldBe ("correctness_repair_executed" -> "delta_input_history_rebuilt")
       assertMvCorrect(auto, oracle)
-      val before  = progress(strict)
-      val error = intercept[DeltaInputs.MissingDeltaInputHistoryException](refresh(strict))
+      val before = progress(strict)
+      val error  = intercept[DeltaInputs.MissingDeltaInputHistoryException](refresh(strict))
       SparkCommandCompat.errorCondition(error) shouldBe Some("OPENIVM_INPUT_REBASELINE_REQUIRED")
       error.getSqlState shouldBe "55000"
       val remedy = s"ALTER MATERIALIZED VIEW $strict RESUME INPUTS FROM CURRENT SNAPSHOT"

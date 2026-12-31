@@ -2,9 +2,9 @@ package org.openivm.spark.common
 
 /** Keep the exception types used by subscription recovery while exposing one condition to Spark clients. */
 private[spark] trait InputRebaselineRequired extends org.apache.spark.SparkThrowable {
-  def getCondition: String = OpenIvmInputRebaselineRequiredException.Condition
+  def getCondition: String           = OpenIvmInputRebaselineRequiredException.Condition
   override def getErrorClass: String = getCondition
-  override def getSqlState: String = "55000"
+  override def getSqlState: String   = "55000"
 }
 
 /** A view cannot continue from its recorded input cut. The statement names its recovery action.
@@ -12,7 +12,8 @@ private[spark] trait InputRebaselineRequired extends org.apache.spark.SparkThrow
   * @param view the view, as SQL
   */
 final class OpenIvmInputRebaselineRequiredException(val view: String, message: String)
-    extends IllegalStateException(s"[${OpenIvmInputRebaselineRequiredException.Condition}] $message") with InputRebaselineRequired {
+    extends IllegalStateException(s"[${OpenIvmInputRebaselineRequiredException.Condition}] $message")
+    with InputRebaselineRequired {
   def condition: String = OpenIvmInputRebaselineRequiredException.Condition
 }
 

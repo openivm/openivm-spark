@@ -64,7 +64,7 @@ class MissingDeltaInputHistorySpec extends IvmParitySpecBase("missing-delta-inpu
 
   private def resume(mv: String, error: Exception): Unit = {
     val remedy = s"ALTER MATERIALIZED VIEW $mv RESUME INPUTS FROM CURRENT SNAPSHOT"
-    val typed = error.asInstanceOf[org.apache.spark.SparkThrowable]
+    val typed  = error.asInstanceOf[org.apache.spark.SparkThrowable]
     SparkCommandCompat.errorCondition(typed) shouldBe Some("OPENIVM_INPUT_REBASELINE_REQUIRED")
     typed.getSqlState shouldBe "55000"
     error.getMessage should include(remedy)

@@ -56,7 +56,8 @@ private[commands] object DeltaInputs extends Logging {
   }
 
   private[commands] final class MissingDeltaInputHistoryException(message: String, cause: Throwable)
-      extends FileNotFoundException(message) with InputRebaselineRequired {
+      extends FileNotFoundException(message)
+      with InputRebaselineRequired {
     initCause(cause)
   }
 
@@ -130,9 +131,15 @@ private[commands] object DeltaInputs extends Logging {
     case _: CleanedInputHistory | _: ChangeFeedGap => cause.getMessage
     case _ =>
       val files = """[A-Za-z0-9_.-]+\.(?:parquet|bin|json)\b""".r
-      Iterator.iterate(cause)(_.getCause).takeWhile(_ != null).take(32)
+      Iterator
+        .iterate(cause)(_.getCause)
+        .takeWhile(_ != null)
+        .take(32)
         .flatMap(e => Option(e.getMessage).flatMap(files.findFirstIn))
-        .map(name => s"file $name is unavailable").toSeq.headOption.getOrElse("required Delta history is unavailable")
+        .map(name => s"file $name is unavailable")
+        .toSeq
+        .headOption
+        .getOrElse("required Delta history is unavailable")
   }
 
   private final case class MissingHistory(
@@ -2936,7 +2943,8 @@ private[commands] object DeltaInputs extends Logging {
                       s"Delta input baseline snapshot is unavailable for materialized view '$view', " +
                         s"input '${source.name}', mode '${old(source.name).rule.policy.mode}', " +
                         s"version ${source.version}: ${historyDetail(missing)}. " +
-                        s"No source cursor or target rows were advanced. ${OpenIvmInputRebaselineRequiredException.resumeAdvice(view)}",
+                        s"No source cursor or target rows were advanced. ${OpenIvmInputRebaselineRequiredException
+                            .resumeAdvice(view)}",
                       missing
                     ) with InputRebaselineRequired
                 }
