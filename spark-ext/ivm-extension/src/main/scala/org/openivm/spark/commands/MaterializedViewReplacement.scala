@@ -80,6 +80,7 @@ private[spark] object MaterializedViewReplacement extends Logging {
     */
   val RetireKey: String = "_ivm_replace_retire_v1"
 
+  private val PlainIngress = "_ivm_replace_plain_ingress"
   private val ManagedBase  = "_ivm_replace_managed_base_version"
   private val ManagedToken = "_ivm_replace_managed_token"
 
@@ -104,13 +105,21 @@ private[spark] object MaterializedViewReplacement extends Logging {
     refs.head.map(s => s"`${s.replace("`", "``")}`").mkString(".")
   }
 
+  private def compatibleProtocol(old: Snapshot, staged: Snapshot, plain: Boolean): Boolean =
+    old.protocol == staged.protocol || (plain && old.protocol.canUpgradeTo(
+      staged.protocol
+    )) || (plain && old.protocol.minReaderVersion == 1 &&
+      Set(2, 4)(old.protocol.minWriterVersion) &&
+      old.protocol.canUpgradeTo(old.protocol.merge(staged.protocol)))
+
   def prepareManaged(
       spark: SparkSession,
       before: Journal,
       next: MvMetadata,
       base: Long,
       token: String,
-      publicView: Option[SavedView]
+      publicView: Option[SavedView],
+      plainIngress: Boolean
   ): MvMetadata = {
     val path = before.previous.get._1
     require(
@@ -124,10 +133,18 @@ private[spark] object MaterializedViewReplacement extends Logging {
     require(
       head.version == base && before.previous.exists(_._2 == head.metadata.id) &&
         staged.metadata.id == next.properties(MvMetadata.TargetDeltaTableIdKey) &&
-        head.protocol == staged.protocol && head.domainMetadata == staged.domainMetadata,
-      "Replacement target changed or has incompatible Delta features; existing table is unchanged"
+        compatibleProtocol(head, staged, plainIngress) && head.domainMetadata == staged.domainMetadata,
+      s"Replacement target changed or has incompatible Delta features; existing table is unchanged: " +
+        s"versions ${head.version}/$base, protocols ${head.protocol}/${staged.protocol}, " +
+        s"domain match ${head.domainMetadata == staged.domainMetadata}, identities match " +
+        s"${before.previous.exists(_._2 == head.metadata.id)}/${staged.metadata.id == next.properties(MvMetadata.TargetDeltaTableIdKey)}"
     )
-    StreamingDependencyWitness.requireNativeGeneration(spark, path, head.metadata.id)
+    if (plainIngress)
+      require(
+        plainTarget(spark, before.name) == PlainTarget(path, head.metadata.id, base),
+        "Plain target changed before publication"
+      )
+    else StreamingDependencyWitness.requireNativeGeneration(spark, path, head.metadata.id)
     StreamingDependencyWitness.requireNativeGeneration(spark, next.location, staged.metadata.id)
     val wrapper = before.view
       .map { oldView =>
@@ -150,13 +167,12 @@ private[spark] object MaterializedViewReplacement extends Logging {
       }
       .getOrElse(Map.empty[String, String])
     val expected = CreateCommitReceipt.read(spark, next.location, token)
+    val edges =
+      if (plainIngress) Map(PlainIngress -> "true")
+      else ReaderReplacement.journal(spark, MvCatalog.lookupStored(spark, next.name).get, before.previous.get._2)
     val pending = next.copy(
       location = path,
-      properties = next.properties ++ wrapper ++ ReaderReplacement.journal(
-        spark,
-        MvCatalog.lookupStored(spark, next.name).get,
-        before.previous.get._2
-      ) ++ Map(
+      properties = (next.properties - PlainIngress) ++ wrapper ++ edges ++ Map(
         JournalKey     -> encode(before),
         ManagedBase    -> base.toString,
         ManagedToken   -> token,
@@ -211,7 +227,7 @@ private[spark] object MaterializedViewReplacement extends Logging {
       require(staged.version == commits.size - 1L && staged.metadata.id == next, "Staged managed replacement changed")
       CommandConcurrencyInjection.maybeBeforeReplacePublication()
       require(
-        head.protocol == staged.protocol &&
+        compatibleProtocol(head, staged, pending.properties.contains(PlainIngress)) &&
           head.domainMetadata == staged.domainMetadata,
         "Managed replacement requires compatible Delta table features and layout"
       )
@@ -231,6 +247,11 @@ private[spark] object MaterializedViewReplacement extends Logging {
       val rows = spark.read.format("delta").option("versionAsOf", staged.version).load(stage)
       log.withNewTransaction(None, Some(head)) { txn =>
         txn.updateMetadata(staged.metadata)
+        if (head.protocol != staged.protocol) {
+          val merged = txn.protocol.merge(head.protocol, staged.protocol)
+          require(head.protocol.canUpgradeTo(merged), "Replacement would discard a required Delta feature")
+          txn.updateProtocol(merged)
+        }
         val removed = txn.filterFiles().map(_.remove)
         val added   = txn.writeFiles(rows)
         txn.commit(
@@ -246,7 +267,9 @@ private[spark] object MaterializedViewReplacement extends Logging {
         installed.metadata.configuration.get(CreateCommitReceipt.TokenKey).contains(token),
       "Managed replacement target changed; not overwriting it"
     )
-    StreamingDependencyWitness.installReplacement(spark, destination, previous, stage, next)
+    if (pending.properties.contains(PlainIngress))
+      StreamingDependencyWitness.installPlainTarget(spark, destination, stage, next)
+    else StreamingDependencyWitness.installReplacement(spark, destination, previous, stage, next)
     ReaderReplacement.moveEdges(spark, pending, previous)
     spark.catalog.refreshTable(sqlIdent(journal.tables.head._1))
     journal.view.foreach { saved =>
@@ -283,6 +306,7 @@ private[spark] object MaterializedViewReplacement extends Logging {
         pending.properties -- Seq(
           JournalKey,
           ManagedBase,
+          PlainIngress,
           ManagedToken,
           ManagedCommits,
           ManagedPinned,
@@ -302,7 +326,57 @@ private[spark] object MaterializedViewReplacement extends Logging {
 
   private val GroupedWindowInputKey = "_ivm_grouped_window_input_v1"
 
-  final case class Intent(suffix: String)
+  final case class PlainTarget(path: String, id: String, version: Long)
+
+  final case class Intent(suffix: String, plainTarget: Option[PlainTarget] = None)
+
+  def plainTarget(spark: SparkSession, name: TableIdentifier): PlainTarget = {
+    val qualified = plain(MvCatalog.qualifiedName(spark, name))
+    val table     = SessionCatalogLookup.getTableMetadata(spark, qualified)
+    val log = DeltaTableVersion
+      .registeredDeltaLogOption(spark, sqlIdent(qualified))
+      .getOrElse(
+        throw new IllegalStateException(s"Expected a registered Delta table at ${sqlIdent(name)}")
+      )
+    val head = log.update()
+    val path = normalizeDeltaPath(log.dataPath)
+    val dest = LakehouseRoots
+      .managedTablesRoot(spark, qualified.database)
+      .fold(spark.sessionState.catalog.defaultTablePath(qualified).toString)(_ => mvLocation(spark, qualified))
+    require(
+      table.tableType == CatalogTableType.MANAGED && samePath(spark, path, dest) &&
+        samePath(spark, path, table.location.toString) && !DeltaSourcePolicy.isManaged(spark, path, head.metadata.id) &&
+        !head.metadata.configuration.keys.exists(k => k.startsWith("openivm.") || k.startsWith("_ivm_")) &&
+        !StreamingDependencyWitness.witnessed(spark, path) && MvCatalog.lookupStored(spark, qualified).isEmpty,
+      s"${sqlIdent(name)} is not an unowned managed Delta table at its canonical location; use a separate MV name"
+    )
+    CreatePublicationLedger.requireUnpublished(spark, path, head.metadata.id)
+    MvCatalog.list(spark).foreach { other =>
+      require(
+        !PublishedTable.intendsDestination(other, path),
+        s"${sqlIdent(name)} is the publication destination of ${sqlIdent(other.name)}; keep it and use a separate MV name"
+      )
+      if (
+        other.sourceTables
+          .exists(src => readDeltaPaths(spark.table(src).queryExecution.analyzed).forall(_.contains(path)))
+      )
+        reject(
+          name,
+          s"unbound reader ${sqlIdent(other.name)}: CREATE under a separate name. To reuse this name, preserve retained history, DROP MATERIALIZED VIEW ${sqlIdent(other.name)}, then retry and recreate that reader"
+        )
+    }
+    org.openivm.spark.common.StreamingDependencyCatalog.targetPaths(spark).foreach { case (identity, _) =>
+      val target   = org.openivm.spark.common.StreamingDependencyCatalog.lookup(spark, identity).get
+      val manifest = org.openivm.spark.streaming.StreamingTableMetadata.readOwnedManifest(spark, target.name)
+      if ((manifest.sourcePaths ++ manifest.lookupVersions.keys).exists(samePath(spark, _, path)))
+        reject(
+          name,
+          s"streaming reader ${target.name.mkString(".")}: CREATE under a separate name to keep its checkpoint. To reuse this name, preserve history, DROP STREAMING TABLE ${org.openivm.spark.streaming.StreamingTableMetadata
+              .quoteMultipart(target.name)}, retry and recreate the reader"
+        )
+    }
+    PlainTarget(path, head.metadata.id, head.version)
+  }
 
   object Intent {
     def fresh(): Intent = Intent("__ivm_r" + UUID.randomUUID().toString.replace("-", "").take(8))
@@ -337,6 +411,30 @@ private[spark] object MaterializedViewReplacement extends Logging {
     MvCatalog.ensureTables(spark)
     recoverInterrupted(spark, cmd.name, MvCatalog.lookupForRelation(spark, cmd.name)) match {
       case None =>
+        SessionCatalogLookup.tableMetadata(spark, cmd.name).filterNot(_.tableType == CatalogTableType.VIEW).foreach {
+          target =>
+            val dest = sqlIdent(cmd.name)
+            if (!target.provider.exists(_.equalsIgnoreCase("delta")))
+              throw new AnalysisException(
+                "_LEGACY_ERROR_TEMP_2273",
+                Map(
+                  "message" ->
+                    s"$dest is not a Delta materialized view. Keep the existing table and CREATE MATERIALIZED VIEW under a new name."
+                )
+              )
+            if (
+              !DeltaTableVersion
+                .requireSnapshot(spark, target.location.toString)
+                .metadata
+                .configuration
+                .contains(CreateRecoveryWatermarksMarker)
+            ) {
+              val baseline = plainTarget(spark, cmd.name)
+              return cmd
+                .copy(orReplace = false, replacing = Some(Intent.fresh().copy(plainTarget = Some(baseline))))
+                .run(spark)
+            }
+        }
         LostViewState.leftover(spark, cmd.name).foreach { left =>
           DeltaInputs.requireListedInputs(spark, cmd)
           if (StreamingDependencyWitness.configured(spark)) {
@@ -815,12 +913,19 @@ private[spark] object MaterializedViewReplacement extends Logging {
                 .map(_.name.mkString("."))
                 .sorted
                 .mkString(", ") +
-                "; explicitly drop and recreate those streaming tables from retained source history before resuming"
+                s"; keep ${sqlIdent(name)} and its checkpoints, CREATE the replacement under a new name and migrate readers. " +
+                "To reuse the original name, preserve retained history and definitions, run " +
+                others
+                  .map(t => "DROP STREAMING TABLE " + t.name.map(p => s"`${p.replace("`", "``")}`").mkString("."))
+                  .sorted
+                  .mkString(", ") +
+                ", retry the replacement, then recreate the affected readers from retained inputs"
             )
           else
             reader(spark, meta, unboundOnly = true).map { child =>
-              s"${sqlIdent(child.name)} has no verified source-generation binding; explicitly drop that reader " +
-                "and account for its descendants, replace the source, then recreate the reader and its descendants"
+              s"${sqlIdent(child.name)} has no verified source-generation binding; keep it and CREATE the replacement under a new name. " +
+                s"To reuse ${sqlIdent(name)}, preserve retained history and dependent definitions, DROP MATERIALIZED VIEW ${sqlIdent(child.name)}, " +
+                "retry the replacement and recreate that reader and its descendants"
             }
         }
       }
