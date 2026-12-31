@@ -3222,9 +3222,11 @@ private[commands] object DeltaInputs extends Logging {
     def pruning(name: String): (Option[Expression], Option[Long]) =
       if (recomputes) windows.get(name) -> Some(clock - RetainedFloor.MarginMicros)
       else floorWindows.get(name)       -> previousClock.flatMap(RetainedFloor.next(clock, _, wall))
+    val legacyCut = !recomputes && meta.properties.contains(DeltaInputPlan.PortableProperty) &&
+      FeatureGate.stateSyncIncrementalDisabled(spark) && FeatureGate.stateSyncUri(spark).nonEmpty
     // A chain this engine would not have kept becomes a snapshot input that reads the same rows.
     def migrates(p: Point): Boolean =
-      !recomputes && !p.snapshot && p.head.nonEmpty &&
+      !legacyCut && !recomputes && !p.snapshot && p.head.nonEmpty &&
         snapshotInput(spark, recomputes = false, p.rule, p.source.schema, p.rawWinner || winner.contains(p.name))
     // A copy's floor rises only with a clock that keeps moving forward from the view's previous evaluation.
     def raised(p: Point): Option[RetainedFloor] =
@@ -3292,12 +3294,26 @@ private[commands] object DeltaInputs extends Logging {
           advanced(kept, None)
       }
     }
-    val after = current.flatMap(_.retained(spark, view)).toMap
+    val published =
+      if (!legacyCut) current
+      else
+        current.map { p =>
+          if (!p.snapshot) p
+          else {
+            require(
+              !p.held && p.pruned.isEmpty && p.rule.projection.flatMap(_.floor).isEmpty,
+              "Cannot export a view-owned or floor-pruned accepted input for a legacy reader"
+            )
+            val rows = p.retained(spark, view).fold(CdfCreateSnapshots.readSnapshot(spark, p.source))(_._2())
+            p.copy(snapshot = false, compensation = None, since = None).retain(view, rows, p.source.version)
+          }
+        }
+    val after = published.flatMap(_.retained(spark, view)).toMap
     val next  = json.createObjectNode()
     next.put("definition", signature)
     previousClock.fold(next.putNull("previous_clock_micros"))(next.put("previous_clock_micros", _))
     val array = next.putArray("sources")
-    current.foreach { p =>
+    published.foreach { p =>
       val node = p.entry(view, versions(p.name), changes.get(p.name), replacements.get(p.name), fed = !recomputes)
       if (resume && p.rule.policy.skip && p.source.version > versions(p.name)) {
         val change  = changes(p.name)
@@ -3312,7 +3328,7 @@ private[commands] object DeltaInputs extends Logging {
       }
       array.add(node)
     }
-    if (current.exists(_.snapshot)) {
+    if (published.exists(_.snapshot)) {
       // What the view keeps of its skipping inputs outside the synchronized state root.
       val (generations, bytes) = SkippedCompensation.live(spark, meta.location)
       next.putObject("skipped_compensation").put("generations", generations).put("bytes", bytes)

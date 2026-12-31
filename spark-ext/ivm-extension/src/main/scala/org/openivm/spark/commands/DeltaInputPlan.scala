@@ -235,7 +235,12 @@ object DeltaInputPlan {
     val free = placed(None, destination = false)
     val digest =
       if (earlierBuildForTesting) placed(Some(binding.localRoot), destination = true)
-      else if (kind == "mv" && recorded.isEmpty && binding.destination.isDefined && FeatureGate.stateSyncIncrementalEnabled(spark))
+      // A reversible V3 root keeps the old reader's identity from admission; changing it on export would
+      // invalidate dependencies. Current readers also persist the portable equivalent in the same cut.
+      else if (
+        kind == "mv" && recorded.isEmpty && binding.destination.isDefined &&
+        FeatureGate.stateSyncIncrementalEnabled(spark) && !FeatureGate.stateSyncIncrementalOneWay(spark)
+      )
         placed(Some(binding.localRoot), destination = true)
       else
         recorded
