@@ -2483,30 +2483,17 @@ This is not a migration or takeover command. `IF NOT EXISTS` is not allowed.
 view, so an omitted policy clause means `AUTO`. It cannot be combined with
 `IF NOT EXISTS`. If the view does not exist, it behaves exactly like `CREATE`.
 
-If the view exists with the same definition, only its refresh policy changes, in
-place, through the same path as `ALTER ... SET REFRESH POLICY`. The Delta table
-and its identity are kept. Restating the current policy commits nothing while
-the view's recorded state acknowledges every commit to its Delta table.
-Otherwise, as after a refresh that stopped after writing, the restatement
-refreshes the view as the next `REFRESH` would: `AUTO` restores or recomputes
-it, and `INCREMENTAL STRICT` restores it or refuses with that refresh's error.
-When each refresh could only recompute the view or, under `INCREMENTAL STRICT`,
-refuse, the restatement first recomputes it in place under `AUTO`, keeping its
-Delta table, its names and the views that read it, and then applies the
-statement's policy, so the restatement recovers it under every policy,
-also in a lakehouse schema. When that recompute fails, as a cast under ANSI
-mode or a `CHECK` constraint on the view's own Delta table can make it, or the
-view refuses the statement's policy, the statement raises that error and the
-view keeps the policy it had (#453). In Delta CDF mode that is a view whose source no
-longer holds change rows it has not consumed, because `VACUUM` or log cleanup
-removed them or its change feed was turned off (`cdf_change_data_unavailable`),
-that records no watermark for a source (`cdf_watermark_missing`), or whose
-source was overwritten since it last read it (`source_replaced`) (#413, #419),
-and in either mode a view whose stored rows or recorded projection an earlier
-build left apart from its definition (#363). A view that reads the recomputed
-view then refreshes exactly or, under `INCREMENTAL STRICT`, refuses without
-writing until its own same-definition `CREATE OR REPLACE` recomputes it in
-place too. A recompute that changes the columns of a backing table keeps
+If the view exists with the same definition, the statement first runs the
+refresh its **current** policy permits. Pending inserts are applied to the view
+and its publication. A downstream reader sees those changes on its next
+refresh. A Delta subscription advances its accepted inputs incrementally and
+keeps rows retained under `skipChangeCommits`; it does not replace them with
+the source's current snapshot. A current view can report no pending work.
+Only after that refresh succeeds does the statement apply its requested policy.
+Under `INCREMENTAL STRICT`, a refusal is returned without switching to `AUTO`
+or advancing rows or cursors. When that refusal names `REFRESH MATERIALIZED VIEW
+... FULL`, that explicit statement is the in-place rebuild, not an ordinary
+restatement. A recompute that changes the columns of a backing table keeps
 its partition columns, clustering, `NOT NULL` columns and `CHECK` constraints
 (#451). Where this build's projection lacks a column that layout names, the view
 is instead rebuilt through the redefinition, decided before anything changes,

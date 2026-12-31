@@ -2845,6 +2845,12 @@ private[commands] object MvCommandHelper {
               requireAcknowledgedUpstream(spark, viewMeta, meta)
               // The published cut, against which the snapshot actually collected is checked again.
               dep -> meta.lastVersion
+            case Some((path, id)) if ReaderReplacement.succeeded(meta, dep, path, id) =>
+              val reader = MvCatalog.lookupForRelation(spark, view).get
+              throw new SourceIdentityRebindingException(
+                s"Upstream materialized view '${dep.key}' was replaced; '$viewMeta' has not advanced. " +
+                  ReaderReplacement.remedy(spark, reader)
+              )
             case Some((path, id)) =>
               mvDependencyMapFailClosed(
                 viewMeta,
@@ -4999,7 +5005,9 @@ case class CreateMaterializedViewCommand(
         val normalized = key.toLowerCase(java.util.Locale.ROOT)
         normalized.startsWith(MvMetadata.WatermarkKeyPrefix) ||
         normalized == MvCommandHelper.CreateRecoveryWatermarksMarker ||
-        normalized == MaterializedViewReplacement.InputBindings || normalized == MvCommandHelper.InterceptLoadKey
+        ReaderReplacement.reserved(
+          normalized
+        ) || normalized == MaterializedViewReplacement.InputBindings || normalized == MvCommandHelper.InterceptLoadKey
       },
       "Reserved CREATE watermark property"
     )
@@ -5428,6 +5436,7 @@ case class CreateMaterializedViewCommand(
     }
 
     // Existence guard
+    var readerRebuild = false
     val replaced = profile.timeStep("create_catalog_lookup") {
       val found = MvCatalog.lookupForRelation(spark, name)
       val live = if (refreshExisting.isDefined) {
@@ -5437,12 +5446,13 @@ case class CreateMaterializedViewCommand(
       live.map(MaterializedViewLifecycle.requireAttached(spark, name, _))
     } match {
       case Some(meta) if replacing.isDefined =>
+        readerRebuild = ReaderReplacement.admits(spark, this, meta)
         if (
-          StreamingDependencyWitness.configured(spark) &&
+          !readerRebuild && StreamingDependencyWitness.configured(spark) &&
           (managedParents.nonEmpty || StreamingDependencyWitness.materializedSources(spark, meta).nonEmpty)
         )
           MaterializedViewReplacement.reject(name, "a witnessed child of a managed parent requires explicit DROP")
-        Some(MaterializedViewReplacement.admit(spark, name, meta, lockedReplacedPath, originalQueryText))
+        Some(MaterializedViewReplacement.admit(spark, name, meta, lockedReplacedPath, originalQueryText, readerRebuild))
       case Some(meta) if ifNotExists =>
         if (sourceOptions.nonEmpty || meta.properties.contains(DeltaSourcePolicy.Property)) {
           require(
@@ -5804,7 +5814,7 @@ case class CreateMaterializedViewCommand(
       .flatMap(_ => replacing.map(_.suffix))
       .orElse(recovery.map(_ => MaterializedViewReplacement.Intent.fresh().suffix))
     def replacementIdent(id: TableIdentifier) = replaceSuffix.fold(id)(s => id.copy(table = id.table + s))
-    val inPlace = replaced.exists(old =>
+    val inPlace = readerRebuild || replaced.exists(old =>
       LakehouseRoots.managedTablesRoot(spark, name.database).nonEmpty ||
         MaterializedViewReplacement.readBy(spark, old)
     )
@@ -7742,7 +7752,7 @@ case class CreateMaterializedViewCommand(
               replaceJournal
                 .filterNot(_ => inPlace)
                 .fold(builtMeta)(MaterializedViewReplacement.withRetirement(builtMeta, _, replaced.get))
-            if (managedParents.nonEmpty && StreamingDependencyWitness.configured(spark)) {
+            if (!readerRebuild && managedParents.nonEmpty && StreamingDependencyWitness.configured(spark)) {
               pendingEdges = Some(publishedMeta)
               StreamingDependencyWitness.recordMaterialized(spark, publishedMeta)
             }
