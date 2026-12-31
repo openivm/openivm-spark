@@ -266,7 +266,8 @@ private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with
       lookupCut: Option[CdfCreateSnapshots.Captured] = None,
       traceOnly: Boolean = false,
       lockedView: String => Option[MvMetadata] = _ => None,
-      imagesNetted: String => Boolean = _ => false
+      imagesNetted: String => Boolean = _ => false,
+      snapshotViewNames: Map[String, Set[String]] = Map.empty
   ): Option[Repair] = try {
     val parser   = spark.sessionState.sqlParser
     val resolver = spark.sessionState.conf.resolver
@@ -368,9 +369,10 @@ private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with
     if (
       !lineage.forall { key =>
         val compiledBase = parser.parseTableIdentifier(key.relation)
+        val pinnedSnapshot =
+          snapshotViewNames.get(observed.head).exists(_.exists(alias => resolver(compiledBase.table, alias)))
         (resolver(base.table, compiledBase.table) && base.database == compiledBase.database) ||
-        ((isCdf || lookupCut.nonEmpty) && compiledBase.database.isEmpty &&
-          resolver(compiledBase.table, s"openivm_source_snapshot_${base.table}"))
+        ((isCdf || lookupCut.nonEmpty) && compiledBase.database.isEmpty && pinnedSnapshot)
       }
     ) return None
 

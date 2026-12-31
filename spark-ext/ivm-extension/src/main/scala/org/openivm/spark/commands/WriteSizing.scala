@@ -4,6 +4,7 @@ import org.apache.spark.sql.{DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.expressions.{And, Expression, IsNotNull, Literal}
 import org.apache.spark.sql.catalyst.plans.{FullOuter, Inner, LeftOuter, RightOuter}
 import org.apache.spark.sql.catalyst.plans.logical.{
+  CTERelationRef,
   Filter,
   Generate,
   InsertIntoStatement,
@@ -17,7 +18,9 @@ import org.apache.spark.sql.catalyst.plans.logical.{
   Sort,
   SubqueryAlias,
   Union,
-  Window
+  View,
+  Window,
+  WithCTE
 }
 import org.apache.spark.sql.catalyst.plans.logical.statsEstimation.EstimationUtils
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
@@ -164,14 +167,20 @@ private[commands] object WriteSizing {
       if (sizing.isEmpty || large) Map.empty else sizing
     }
 
-  // The bytes of the scans whose rows an optimized `plan` returns, and none below an operator that can drop most of
-  // them or where a scan has no size.
-  private def keptBytes(plan: LogicalPlan): BigInt = plan match {
-    case Filter(condition, child) if conjuncts(condition).forall(_.isInstanceOf[IsNotNull]) => keptBytes(child)
-    case Join(left, right, Inner | LeftOuter | RightOuter | FullOuter, _, _) => keptBytes(left).max(keptBytes(right))
-    case union: Union                                                        => union.children.map(keptBytes).sum
-    case kept @ (_: Project | _: Window | _: Sort | _: SubqueryAlias | _: RepartitionOperation | _: Generate) =>
-      keptBytes(kept.children.head)
+  // Estimate the load from its analyzed scans. Count a CTE once per reference, without expanding its
+  // definition at each use, and keep byte binning where a filter or an aggregate can shrink the result.
+  private def keptBytes(plan: LogicalPlan, ctes: Map[Long, BigInt] = Map.empty): BigInt = plan match {
+    case w: WithCTE =>
+      val sizes = w.cteDefs.foldLeft(ctes) { (known, c) => known.updated(c.id, keptBytes(c.child, known)) }
+      keptBytes(w.plan, sizes)
+    case ref: CTERelationRef => ctes.getOrElse(ref.cteId, BigInt(0))
+    case Filter(condition, child) if conjuncts(condition).forall(_.isInstanceOf[IsNotNull]) => keptBytes(child, ctes)
+    case Join(left, right, Inner | LeftOuter | RightOuter | FullOuter, _, _) =>
+      keptBytes(left, ctes).max(keptBytes(right, ctes))
+    case union: Union => union.children.map(keptBytes(_, ctes)).sum
+    case kept @ (_: Project | _: Window | _: Sort | _: SubqueryAlias | _: RepartitionOperation | _: Generate |
+        _: View) =>
+      keptBytes(kept.children.head, ctes)
     case leaf: LeafNode =>
       val bytes = leaf.stats.sizeInBytes
       if (bytes < leaf.conf.defaultSizeInBytes) bytes else BigInt(0)

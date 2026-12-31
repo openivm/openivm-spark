@@ -327,7 +327,7 @@ class OpenIvmIncrementalSnapshotSpec extends AnyFunSpec with Matchers {
     }
   }
 
-  it("rejects replaced bytes after rename with changed, absent or weak storage versions") {
+  it("rejects replaced legacy bytes after rename with changed, absent or weak storage versions") {
     Seq("replaced", "", "W/weak").foreach { tag =>
       fixture { f =>
         val replaced = new FilterFileSystem(fs) {
@@ -347,8 +347,53 @@ class OpenIvmIncrementalSnapshotSpec extends AnyFunSpec with Matchers {
           }
         }
         intercept[IOException](
-          new Writer(replaced, f.control, namespace(), f.receipts).put(Array[Byte](1, 2, 3))
+          new Writer(replaced, f.control, None, f.receipts).put(Array[Byte](1, 2, 3))
         ).getMessage should include("checksum")
+      }
+    }
+  }
+
+  it("installs generation-private objects without renames and never overwrites an occupied name") {
+    fixture { f =>
+      val remote = new FilterFileSystem(fs) {
+        override def rename(src: RemotePath, dst: RemotePath): Boolean =
+          throw new IOException("unexpected object rename")
+      }
+      val space = namespace()
+      val data  = Array[Byte](1, 2, 3)
+      val first = new Writer(remote, f.control, space, f.receipts)
+      val ref   = first.put(data)
+      first.readBackBytes shouldBe data.length.toLong
+      verified(fs, ref.path(f.control), ref) shouldBe data
+      intercept[IOException](new Writer(remote, f.control, space, new Receipts).put(data))
+      verified(fs, ref.path(f.control), ref) shouldBe data
+    }
+  }
+
+  it("rejects corrupt private uploads with strong, absent and weak storage versions before exposing a manifest") {
+    Seq("strong", "", "W/weak").foreach { tag =>
+      fixture { f =>
+        val remote = new FilterFileSystem(fs) {
+          override def getFileStatus(path: RemotePath): FileStatus = {
+            val status = super.getFileStatus(path)
+            if (path.getName.length == DigestChars) {
+              val out = this.fs.create(path, true)
+              try out.write(new Array[Byte](status.getLen.toInt))
+              finally out.close()
+            }
+            new FileStatus(status) with EtagSource {
+              override def getEtag: String = tag
+            }
+          }
+        }
+        f.write("payload", Array.fill[Byte](10000)(1))
+        val manifest = f.dir.resolve("failed").toFile
+        intercept[IOException] {
+          pack(f.source, f.files.toVector, manifest, new Writer(remote, f.control, namespace(), f.receipts), _ => ())
+        }.getMessage should include("checksum")
+        manifest.exists() shouldBe false
+        f.publish("retry")
+        Files.readAllBytes(f.restore("retry").toPath.resolve("payload")) shouldBe Array.fill[Byte](10000)(1)
       }
     }
   }

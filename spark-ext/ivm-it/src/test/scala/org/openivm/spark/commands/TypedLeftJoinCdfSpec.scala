@@ -251,7 +251,10 @@ class TypedLeftJoinCdfSpec extends IvmParitySpecBase("typed-left-join-cdf") with
       sql("UPDATE mixed_entries_src SET k='e' WHERE k='b'")
       sql("DELETE FROM mixed_prices_src WHERE k='a'")
       val moved = check()
-      moved should contain(if (measured) "left_join_group_replace" else "left_join_typed_keyed_replace")
+      // Only the price lookup changed. Its k and both fact images are in the
+      // measured feeds, so this probe does not scan the fact snapshot.
+      moved should contain("left_join_direct_lookup_keys")
+      moved should contain("left_join_group_replace")
 
       spark.conf.set(cost, "1")
       sql("INSERT INTO mixed_entries_src VALUES ('d',3), ('e',5)")

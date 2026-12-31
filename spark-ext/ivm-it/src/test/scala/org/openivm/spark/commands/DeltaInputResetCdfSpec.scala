@@ -417,6 +417,66 @@ class DeltaInputResetCdfSpec extends IvmParitySpecBase("delta-input-reset") with
     assertMvCorrect(mv, "SELECT * FROM VALUES (3, 30) AS t(k, v)")
   }
 
+  it("requires explicit intent for an untagged full-file partition overwrite and retains its append tail") {
+    val (src, mv) = ("dir_unscoped", "dir_unscoped_mv")
+    source(src, "(1, 10), (2, 20)", "PARTITIONED BY (k)")
+    create(mv, s"SELECT k, v FROM $src $skip")
+    val sourceLog = log(src)
+    val old       = sourceLog.update().allFiles.collect().toSeq.map(_.remove.json)
+    val replacement =
+      sourceLog.startTransaction(None, None).writeFiles(spark.sql("SELECT * FROM VALUES (1, 11), (2, 22) AS t(k,v)"))
+    val write =
+      """{"commitInfo":{"operation":"WRITE","operationParameters":{"mode":"Overwrite","partitionBy":"[\"k\"]"}}}"""
+    val reset = commit(src, (write +: old) ++ replacement.map(_.json))
+    spark.sql(s"INSERT INTO $src VALUES (3, 33)")
+    val before = cursors(mv) -> mvDataVersion(mv)
+    intercept[IllegalArgumentException](guarded(mv)).getMessage should include("Ambiguous partitioned Delta overwrite")
+    MvCommandHelper.withSessionConf(spark, Map(FeatureGate.SkipOnResetKey -> "fail")) {
+      val error = intercept[DeltaSourceChanges.DestructiveReset](guarded(mv))
+      error.ambiguousVersions shouldBe Seq(reset)
+      error.deletedRows shouldBe 2L
+      (cursors(mv) -> mvDataVersion(mv)) shouldBe before
+      assertMvCorrect(mv, "SELECT * FROM VALUES (1, 10), (2, 20) AS t(k,v)")
+      MvCommandHelper.withSessionConf(spark, Map(FeatureGate.SkipAcceptResetKey -> error.acceptance)) {
+        val audit = input(mv, guarded(mv)).get("accepted_reset")
+        audit.get("ambiguous_overwrites").get(0).asLong() shouldBe reset
+      }
+      spark.sql(s"INSERT INTO $src VALUES (4, 44)")
+      refresh(mv)._1 shouldBe Incremental
+      assertMvCorrect(mv, s"SELECT k, v FROM $src")
+    }
+  }
+
+  it("skips an emptying retention delete but cannot authorize a recreated skipping input") {
+    val (src, mv) = ("dir_guard_recreated", "dir_guard_recreated_mv")
+    source(src, "(1, 10)")
+    create(mv, s"SELECT k, v FROM $src $skip")
+    MvCommandHelper.withSessionConf(spark, Map(FeatureGate.SkipOnResetKey -> "fail")) {
+      spark.sql(s"DELETE FROM $src WHERE k <= 10")
+      refresh(mv) shouldBe ("noop_fast_exit" -> "skip_change_commits")
+      val before = cursors(mv) -> mvDataVersion(mv)
+      val old    = tableId(src)
+      spark.sql(s"DROP TABLE $src")
+      spark.sql(s"CREATE TABLE $src USING DELTA AS SELECT 2 AS k, 20 AS v")
+      val current = tableId(src)
+      def refused(version: Long): Unit = {
+        val error = intercept[Exception](guarded(mv))
+        val recreated =
+          causes(error).collectFirst { case e: DeltaSourceChanges.RecreatedTable => e }.getOrElse(throw error)
+        recreated.recorded shouldBe old
+        recreated.found shouldBe current
+        recreated.version shouldBe version
+        recreated.subscription shouldBe Some(mv -> s"default.$src")
+        (cursors(mv) -> mvDataVersion(mv)) shouldBe before
+        assertMvCorrect(mv, "SELECT 1 AS k, 10 AS v")
+      }
+      refused(0L)
+      spark.sql(s"INSERT INTO $src VALUES (3, 30)")
+      spark.sql(s"INSERT INTO $src VALUES (4, 40)")
+      refused(2L)
+    }
+  }
+
   it("refuses an input dropped and created again, naming the table ID it last read") {
     val (src, mv) = ("dir_recreated", "dir_recreated_mv")
     source(src, "(1, 10)")

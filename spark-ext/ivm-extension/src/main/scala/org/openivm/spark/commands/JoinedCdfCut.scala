@@ -24,6 +24,12 @@ private[commands] final class JoinedCdfCut(spark: SparkSession, val snapshots: M
     )
   }
 
+  def snapshotTempViewName(name: String): String =
+    CdfCreateSnapshots.snapshotTempViewName(sources.getOrElse(name, throw new IllegalArgumentException(name)))
+
+  def snapshotTempViewNames: Map[String, String] =
+    sources.keysIterator.map(name => name -> snapshotTempViewName(name)).toMap
+
   private lazy val scans = sources.values.groupBy(_.dataPath).map { case (path, inputs) =>
     require(inputs.map(s => s.tableId -> s.version).toSet.size == 1, "Conflicting joined CDF source cuts")
     val source = inputs.head

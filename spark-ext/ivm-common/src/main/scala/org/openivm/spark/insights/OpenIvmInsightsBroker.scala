@@ -87,12 +87,13 @@ object OpenIvmInsightsBroker {
       val runId: String,
       val dbtNodeId: String,
       val modelContext: Option[ModelContext],
-      val previousProperties: Map[String, Option[String]]
+      val previousProperties: Option[Map[String, Option[String]]]
   ) {
     val events: mutable.ArrayBuffer[EventRecord]         = mutable.ArrayBuffer.empty
     val operationParents: mutable.Map[String, Long]      = mutable.HashMap.empty
     var nextSequence: Long                               = 0L
     var retainedBytes: Long                              = 0L
+    var executing: Boolean                               = false
     var requestStatus: Option[String]                    = None
     var degradation: Option[Degradation]                 = None
     var mvQueryHashDecision: Option[MvQueryHashDecision] = None
@@ -117,25 +118,25 @@ object OpenIvmInsightsBroker {
       dbtNodeId: String,
       materialization: Option[String],
       targetRelation: Option[String]
+  ): Unit = begin(spark, requestId, runId, dbtNodeId, materialization, targetRelation, detached = false)
+
+  def begin(
+      spark: SparkSession,
+      requestId: String,
+      runId: String,
+      dbtNodeId: String,
+      materialization: Option[String],
+      targetRelation: Option[String],
+      detached: Boolean
   ): Unit = {
     requireIdentity("request-id", requestId)
     requireIdentity("run-id", runId)
     requireIdentity("dbt-node-id", dbtNodeId)
     val modelContext = validateModelContext(materialization, targetRelation)
 
-    val context = spark.sparkContext
-    val app     = application(spark)
-    val previous = Map(
-      OpenIvmInsightsContract.RequestIdProperty -> Option(
-        context.getLocalProperty(OpenIvmInsightsContract.RequestIdProperty)
-      ),
-      OpenIvmInsightsContract.RunIdProperty -> Option(
-        context.getLocalProperty(OpenIvmInsightsContract.RunIdProperty)
-      ),
-      OpenIvmInsightsContract.DbtNodeIdProperty -> Option(
-        context.getLocalProperty(OpenIvmInsightsContract.DbtNodeIdProperty)
-      )
-    )
+    val context  = spark.sparkContext
+    val app      = application(spark)
+    val previous = if (detached) None else Some(savedProperties(context))
     val capture = app.synchronized {
       requireCondition(
         !app.captures.contains(requestId),
@@ -154,9 +155,7 @@ object OpenIvmInsightsBroker {
     app.requestMetrics.begin(requestId)
 
     try {
-      context.setLocalProperty(OpenIvmInsightsContract.RequestIdProperty, requestId)
-      context.setLocalProperty(OpenIvmInsightsContract.RunIdProperty, runId)
-      context.setLocalProperty(OpenIvmInsightsContract.DbtNodeIdProperty, dbtNodeId)
+      if (!detached) bind(context, capture)
     } catch {
       case NonFatal(error) =>
         app.synchronized {
@@ -164,7 +163,7 @@ object OpenIvmInsightsBroker {
           ()
         }
         app.requestMetrics.discard(requestId)
-        restoreProperties(context, previous)
+        previous.foreach(restoreProperties(context, _))
         throw error
     }
 
@@ -238,6 +237,11 @@ object OpenIvmInsightsBroker {
       OpenIvmRequestMetricsCollector.awaitListenerDrain(context, ListenerDrainTimeoutMs)
 
     val restoreContext = app.synchronized {
+      requireCondition(
+        !capture.executing,
+        FailureCode.ConfigInvalid,
+        s"request '$requestId' still has a running statement"
+      )
       capture.requestStatus match {
         case Some(existing) if existing != requestedStatus =>
           throw explicit(
@@ -298,10 +302,54 @@ object OpenIvmInsightsBroker {
               terminal = Some(true)
             )
           )
-          context.getLocalProperty(OpenIvmInsightsContract.RequestIdProperty) == requestId
+          capture.previousProperties.nonEmpty && context.getLocalProperty(
+            OpenIvmInsightsContract.RequestIdProperty
+          ) == requestId
       }
     }
-    if (restoreContext) restoreProperties(context, capture.previousProperties)
+    if (restoreContext) capture.previousProperties.foreach(restoreProperties(context, _))
+  }
+
+  private def savedProperties(context: org.apache.spark.SparkContext): Map[String, Option[String]] =
+    Seq(
+      OpenIvmInsightsContract.RequestIdProperty,
+      OpenIvmInsightsContract.RunIdProperty,
+      OpenIvmInsightsContract.DbtNodeIdProperty
+    ).map(key => key -> Option(context.getLocalProperty(key))).toMap
+
+  private def bind(context: org.apache.spark.SparkContext, capture: Capture): Unit = {
+    context.setLocalProperty(OpenIvmInsightsContract.RequestIdProperty, capture.requestId)
+    context.setLocalProperty(OpenIvmInsightsContract.RunIdProperty, capture.runId)
+    context.setLocalProperty(OpenIvmInsightsContract.DbtNodeIdProperty, capture.dbtNodeId)
+  }
+
+  /** Only this statement's JVM invocation owns these properties. BEGIN and END need no thread affinity. */
+  def withStatement[A](spark: SparkSession, requestId: String)(body: => A): A = {
+    requireIdentity("request-id", requestId)
+    val context  = spark.sparkContext
+    val previous = savedProperties(context)
+    val app = Option(Applications.get(context.applicationId)).getOrElse {
+      throw explicit(FailureCode.CaptureMissing, s"no retained insight capture exists for request '$requestId'")
+    }
+    val capture = app.synchronized {
+      val active = app.captures.get(requestId).filter(_.requestStatus.isEmpty).getOrElse {
+        throw explicit(FailureCode.ActiveCaptureRequired, s"request '$requestId' is not active")
+      }
+      requireCondition(
+        active.previousProperties.isEmpty && !active.executing,
+        FailureCode.ConfigInvalid,
+        s"request '$requestId' must be DETACHED and have no running statement"
+      )
+      active.executing = true
+      active
+    }
+    try {
+      bind(context, capture)
+      body
+    } finally {
+      try restoreProperties(context, previous)
+      finally app.synchronized { capture.executing = false }
+    }
   }
 
   def release(spark: SparkSession, requestId: String): Unit = {
@@ -424,7 +472,12 @@ object OpenIvmInsightsBroker {
 
   def currentRequestId(spark: SparkSession): Option[String] =
     if (spark == null) None
-    else Option(spark.sparkContext.getLocalProperty(OpenIvmInsightsContract.RequestIdProperty))
+    else
+      currentCapture(spark)
+        .map(_._2.requestId)
+        .orElse(
+          Option(spark.sparkContext.getLocalProperty(OpenIvmInsightsContract.RequestIdProperty))
+        )
 
   def currentModelContext(spark: SparkSession): Option[ModelContext] =
     currentCapture(spark).flatMap { case (_, capture) => capture.modelContext }

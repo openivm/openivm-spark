@@ -9,15 +9,23 @@ import org.apache.spark.sql.catalyst.expressions.{
   Alias,
   Attribute,
   AttributeSet,
+  CurrentRow,
   Expression,
+  ExprId,
   Literal,
-  SubqueryExpression
+  RowFrame,
+  SpecifiedWindowFrame,
+  SubqueryExpression,
+  UnboundedPreceding,
+  WindowExpression,
+  WindowSpecDefinition
 }
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, Complete, Count, Sum}
 import org.apache.spark.sql.catalyst.optimizer.InlineCTE
 import org.apache.spark.sql.catalyst.plans.logical.{
   Aggregate,
   Distinct,
+  Filter,
   LogicalPlan,
   Project,
   SubqueryAlias,
@@ -194,6 +202,88 @@ private[commands] object RangeAggregateState extends org.apache.spark.internal.L
       val inputs: Vector[Input],
       replacements: java.util.IdentityHashMap[LogicalPlan, (Int, Vector[String])]
   ) {
+    // Restrict only a single, totally ordered prefix sweep. Every output row must retain its
+    // partition identity through row-local operators; no join or aggregate may mix partitions.
+    private def outputKeys: Option[Vector[(String, String)]] = {
+      if (inputs.size != 1 || !inputs.head.edges) return None
+      var partition = Vector.empty[String]
+      var windows   = 0
+      def lineage(node: LogicalPlan): Option[Map[ExprId, String]] =
+        if (replacements.containsKey(node)) {
+          val (index, columns) = replacements.get(node)
+          accept(index == 0 && node.isInstanceOf[Aggregate]) {
+            node.output
+              .zip(columns)
+              .collect {
+                case (a, name) if inputs.head.keys.contains(name) => a.exprId -> name
+              }
+              .toMap
+          }
+        } else
+          node match {
+            case SubqueryAlias(_, child) => lineage(child)
+            case p: Project if p.projectList.forall(_.deterministic) =>
+              lineage(p.child).map { child =>
+                p.projectList.flatMap { e =>
+                  strip(e) match {
+                    case a: Attribute => child.get(a.exprId).map(e.exprId -> _)
+                    case _            => None
+                  }
+                }.toMap
+              }
+            case f: Filter if f.condition.deterministic => lineage(f.child)
+            case w: Window =>
+              windows += 1
+              lineage(w.child).flatMap { child =>
+                def keys(expressions: Seq[Expression]): Vector[String] =
+                  expressions.collect { case a: Attribute => child.get(a.exprId) }.flatten.toVector
+                val parts = keys(w.partitionSpec)
+                val order = keys(w.orderSpec.map(_.child))
+                val prefix = w.windowExpressions.forall(e =>
+                  strip(e) match {
+                    case WindowExpression(
+                          AggregateExpression(Sum(_: Attribute, _), Complete, false, None, _),
+                          WindowSpecDefinition(_, _, SpecifiedWindowFrame(RowFrame, UnboundedPreceding, CurrentRow))
+                        ) =>
+                      e.deterministic
+                    case _ => false
+                  }
+                )
+                accept(
+                  windows == 1 && prefix && parts.nonEmpty && parts.size == w.partitionSpec.size &&
+                    order.size == w.orderSpec.size && (parts ++ order).toSet == inputs.head.keys.toSet
+                ) {
+                  partition = parts.distinct
+                  child
+                }
+              }
+            case _ => None
+          }
+      lineage(original).flatMap { columns =>
+        val exposed = partition.flatMap { key =>
+          original.output.find(a => columns.get(a.exprId).contains(key)).map(a => key -> a.name)
+        }
+        accept(windows == 1 && exposed.size == partition.size)(exposed)
+      }
+    }
+
+    def outputDomain(
+        spark: SparkSession,
+        previous: Vector[DataFrame],
+        states: Vector[DataFrame]
+    ): Option[OutputDomain] =
+      outputKeys.map { columns =>
+        val before = previous.head
+        val after  = states.head
+        // Compare support as well as signed value: a live zero-sum edge can appear or disappear.
+        val changed = after.exceptAll(before).union(before.exceptAll(after))
+        val keys = changed
+          .select(columns.zipWithIndex.map { case ((key, _), i) => col(key).as(s"__ivm_range_key_$i") }: _*)
+          .distinct()
+        val selected = restrict(after, keys, columns.map(_._1))
+        new OutputDomain(keys, columns.map(_._2), finish(spark, Vector(selected)))
+      }
+
     def finish(spark: SparkSession, states: Vector[DataFrame]): DataFrame = {
       val replaced = original.transformDown {
         case p if replacements.containsKey(p) =>
@@ -208,10 +298,27 @@ private[commands] object RangeAggregateState extends org.apache.spark.internal.L
               explicitMetadata = Some(want.metadata)
             )
           }
+
           Project(aligned, rows)
       }
       StreamingDatasetAccess.ofRows(spark, replaced)
     }
+  }
+
+  private def restrict(rows: DataFrame, keys: DataFrame, names: Vector[String]): DataFrame = {
+    def quoted(name: String): String = "`" + name.replace("`", "``") + "`"
+    val condition = names.zipWithIndex
+      .map { case (name, i) => rows(quoted(name)).eqNullSafe(keys(s"__ivm_range_key_$i")) }
+      .reduce(_ && _)
+    rows.join(keys, condition, "left_semi")
+  }
+
+  final class OutputDomain private[RangeAggregateState] (
+      val keys: DataFrame,
+      val columns: Vector[String],
+      val rows: DataFrame
+  ) {
+    def prior(rows: DataFrame): DataFrame = restrict(rows, keys, columns)
   }
 
   def analyze(spark: SparkSession, snapshots: Captured, query: LogicalPlan): Option[Plan] = {
@@ -332,9 +439,12 @@ private[commands] object RangeAggregateState extends org.apache.spark.internal.L
       val rows: DataFrame,
       next: Generation,
       previous: Option[Generation],
-      location: String
+      location: String,
+      domain: () => Option[OutputDomain],
+      val unchangedInputs: Boolean
   ) {
-    def stamp: String = next.encode
+    lazy val outputDomain: Option[OutputDomain] = domain()
+    def stamp: String                           = next.encode
     // A clock-only refresh borrows the published generation. Neither a
     // successful commit nor an abandoned write may retire it.
     private def borrowed = previous.exists(_.id == next.id)
@@ -500,7 +610,15 @@ private[commands] object RangeAggregateState extends org.apache.spark.internal.L
       data.where(col(s"g$i").isNotNull).select(s"g$i.*")
     def finish(data: DataFrame, next: Generation): Prepared = {
       val states = plan.inputs.indices.map(i => extract(data, i)).toVector
-      new Prepared(plan.finish(spark, states), next, old, location)
+      new Prepared(
+        plan.finish(spark, states),
+        next,
+        old,
+        location,
+        () =>
+          prior.flatMap(p => plan.outputDomain(spark, plan.inputs.indices.map(i => extract(p, i)).toVector, states)),
+        prior.nonEmpty && batches.isEmpty
+      )
     }
     // The verified groups remain valid if only a lookup changed or the
     // statement clock advanced. Evaluate the final projection at this tick.

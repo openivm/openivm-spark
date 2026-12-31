@@ -255,8 +255,10 @@ class CreateLoadCompactionSpec extends IvmParitySpecBase("create-load-compaction
       "small_copy"   -> "SELECT k, name FROM names_in"
     )
     def sizing(query: String) =
-      WriteSizing.loadConf(spark, Map.empty, spark.sql(query).queryExecution.optimizedPlan)
+      WriteSizing.loadConf(spark, Map.empty, spark.sql(query).queryExecution.analyzed)
     MvCommandHelper.withSessionConf(spark, settings) {
+      sizing("WITH src AS (SELECT * FROM large_in), copy AS (SELECT * FROM src) SELECT * FROM copy") shouldBe empty
+      sizing("WITH src AS (SELECT * FROM large_in) SELECT k, COUNT(*) FROM src GROUP BY k") should not be empty
       large.foreach { case (view, query) => withClue(s"$view: ")(sizing(query) shouldBe empty) }
       small.foreach { case (view, query) => withClue(s"$view: ")(sizing(query) should not be empty) }
       (large ++ small).foreach { case (view, query) =>

@@ -319,13 +319,17 @@ private[rocksdb] object OpenIvmSnapshotObjects {
         throw new IOException("openivm state-sync: V3 object checksum mismatch at " + path)
 
     private def install(path: Path, ref: Ref, data: Array[Byte]): Option[String] = {
-      val temp      = new Path(path.getParent, "." + UUID.randomUUID().toString + ".pending")
+      // A generation owns its namespace, and no manifest is exposed until every transfer verifies. Creating its
+      // final names once avoids a remote rename per object without making a partial upload a published object.
+      val temp =
+        if (namespace.isDefined) path
+        else new Path(path.getParent, "." + UUID.randomUUID().toString + ".pending")
       var installed = false
       try {
         val output = fs.create(temp, false)
         try output.write(data)
         finally output.close()
-        installed = fs.rename(temp, path)
+        installed = namespace.isDefined || fs.rename(temp, path)
         synchronized { statusCalls += 1 }
         val value = fs.getFileStatus(path)
         if (!value.isFile || value.getLen != ref.length)
@@ -336,7 +340,7 @@ private[rocksdb] object OpenIvmSnapshotObjects {
         synchronized { uploaded += ref.length; created += 1 }
         tag
       } finally
-        if (!installed) {
+        if (!installed && namespace.isEmpty) {
           try fs.delete(temp, false)
           catch { case NonFatal(_) => () }
         }

@@ -599,7 +599,7 @@ object RefreshEvidence extends Logging {
       .details(AppendState.Step)
       .lastOption
       .foreach(detail => node.set[JsonNode]("append_state", json.readTree(detail)))
-    profile.recordEvidence(json.writeValueAsString(node))
+    profile.recordNow(StepName, json.writeValueAsString(node))
   }
 
   /** An unseeded TABLESAMPLE draws a new seed each time Spark parses it and the plan does not say whether a seed was
