@@ -5661,7 +5661,9 @@ case class CreateMaterializedViewCommand(
     if (sourceRules.isEmpty && DeltaInputPlan.required(spark)) DeltaInputPlan.validate(spark, approval, plainScope)
 
     val replacingPair =
-      preparedReplacement.isEmpty && replacing.isDefined && replaced.exists(_.properties.contains(HiddenMvParent.PairKey))
+      preparedReplacement.isEmpty && replacing.isDefined && replaced.exists(
+        _.properties.contains(HiddenMvParent.PairKey)
+      )
     val admissionShape =
       HiddenMvTarget.active(name).isEmpty && HiddenMvParent.activeCreate(name).isEmpty &&
         (replacingPair || (replacing.isEmpty && replaced.isEmpty)) && archived.isEmpty && managedParents.isEmpty &&
