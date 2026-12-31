@@ -172,26 +172,47 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         n
     }.nonEmpty
 
-  def matchesSettings(spark: SparkSession, baseline: String, query: => LogicalPlan): Boolean = {
+  def matchesSettings(
+      spark: SparkSession,
+      baseline: String,
+      query: => LogicalPlan,
+      idleCdf: Boolean = false
+  ): Boolean = {
     val plan    = query
     val ignored = SqlSettingsDigestInput.unusedCatalogOptions(spark, Seq(plan))
+    def matches(input: Map[String, String])(accept: Map[String, String] => Boolean): Boolean =
+      accept(input) || (idleCdf && accept(
+        input
+          .updated("spark.sql.files.ignoreCorruptFiles", "false")
+          .updated("spark.sql.files.ignoreMissingFiles", "false")
+      ))
     scopes.find(scope => baseline.startsWith(scope.prefix(spark) + ":")) match {
       case Some(scope) =>
-        scope.permits(plan) && baseline == scope.digest(spark, effectiveInput(spark, ignored))
+        scope.permits(plan) && matches(effectiveInput(spark, ignored))(values =>
+          baseline == scope.digest(spark, values)
+        )
       case None =>
         // Historical digests always included the zone and used Spark's display representation.
         SqlSettingsDigestInput.registrations(spark, SqlSettingsDigestInput(spark, ignored)).exists { input =>
-          def matches(ignoreStyle: Boolean) =
-            baseline == FullSourceSnapshot
-              .settingsDigest(spark.version, input, ignoreStyle, ignorePartitionSizing = true)
-          matches(false) || (matches(true) && !formatsBinary(plan))
+          matches(input) { values =>
+            def digest(ignoreStyle: Boolean) = FullSourceSnapshot
+              .settingsDigest(spark.version, values, ignoreStyle, ignorePartitionSizing = true)
+            baseline == digest(false) || (baseline == digest(true) && !formatsBinary(plan))
+          }
         }
     }
   }
 
   /** Recorded settings keys that this session does not reproduce. */
-  def driftedSettings(spark: SparkSession, properties: Map[String, String], query: => LogicalPlan): Set[String] =
-    SettingsKeys.filter(key => properties.get(key).exists(saved => !matchesSettings(spark, saved, query))).toSet
+  def driftedSettings(
+      spark: SparkSession,
+      properties: Map[String, String],
+      query: => LogicalPlan,
+      idleCdf: Boolean
+  ): Set[String] =
+    SettingsKeys
+      .filter(key => properties.get(key).exists(saved => !matchesSettings(spark, saved, query, idleCdf)))
+      .toSet
 
   // Projecting Delta columns reads no string literals, calls no size function and does not convert
   // a date through the external Java Row API. Restrict the exemption to a single bare input.

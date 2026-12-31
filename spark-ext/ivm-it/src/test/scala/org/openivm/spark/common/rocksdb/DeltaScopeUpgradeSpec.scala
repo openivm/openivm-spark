@@ -7,7 +7,7 @@ import java.util.concurrent.TimeUnit
 
 import org.apache.spark.sql.SparkSession
 import org.openivm.spark.OpenIvmSparkExtensions
-import org.openivm.spark.common.{FeatureGate, MvCatalog, MvMetadata}
+import org.openivm.spark.common.{FeatureGate, MvCatalog, MvMetadata, OpenIvmInputSignatureException}
 import org.scalatest.funspec.AnyFunSpec
 import org.scalatest.matchers.should.Matchers
 
@@ -125,8 +125,8 @@ class DeltaScopeUpgradeSpec extends AnyFunSpec with Matchers {
         val before    = identity
         val statement = create(input, mode, policy)
         spark.sql(statement).collect()
-        intercept[IllegalArgumentException](spark.sql(statement + " WHERE id > 1").collect()).getMessage should
-          include("Clocked CDF query or SQL settings changed")
+        intercept[OpenIvmInputSignatureException](spark.sql(statement + " WHERE id > 1").collect()).getMessage should
+          include("subscription query changed")
         identity shouldBe before
       }
       (3 to 5).foreach { value =>

@@ -11725,12 +11725,21 @@ case class RefreshMaterializedViewCommand(
 
       // Neither a quiet source nor cancelling input images prove that retained rows still represent
       // the defining query. Decide before any of those exits can acknowledge a cut.
-      lazy val settingsDrift = WindowPartitionKeys.driftedSettings(spark, meta.properties, scopeQuery)
+      val lenientCdf = lenientFileReads && propagation.mode == ChangeFeedMode.Cdf
+      // An idle CDF check reads no input files. Cursor repairs and nonempty cuts still require strict reads.
+      lazy val settingsDrift = WindowPartitionKeys.driftedSettings(
+        spark,
+        meta.properties,
+        scopeQuery,
+        idleCdf = lenientCdf && preparedSourceAdvance.isEmpty &&
+          changeBatches.isEmpty && stateLag.isEmpty && !clocked
+      )
       val checksBaseline = !initializingPolicy && !forcedFull && !clocked &&
         meta.refreshType != RefreshTypeCode.FullRefresh && meta.refreshType != RefreshTypeCode.Static &&
         meta.refreshType != RefreshTypeCode.ClockWindowRecompute
       val sqlSettingsChanged = checksBaseline &&
         (!WindowPartitionKeys.SettingsKeys.exists(meta.properties.contains) || settingsDrift.nonEmpty)
+      if (sqlSettingsChanged && lenientCdf) refuseLenientFileReads()
       if (
         sqlSettingsChanged && (meta.refreshPolicy == RefreshPolicy.IncrementalStrict || preparedSourceAdvance.nonEmpty)
       )
@@ -11789,7 +11798,6 @@ case class RefreshMaterializedViewCommand(
       }
 
       // A keyed plan also stores a clock. Allow only an empty cut to reach its validated Unchanged exit.
-      val lenientCdf = lenientFileReads && propagation.mode == ChangeFeedMode.Cdf
       if (lenientCdf && (!clocked || initializingPolicy || forcedFull || stateLag.nonEmpty || changeBatches.nonEmpty))
         refuseLenientFileReads()
 

@@ -2530,13 +2530,15 @@ object OpenIvmStateSync {
             case _ => false
           }
           stores.toVector.sorted.flatMap { store =>
-            OpenIvmRocksDB.sealRestoredStore(staged, store, Some(commit.root.getName))
-            OpenIvmRocksDB.readCommitted(staged.resolve(store).toString, RocksDbMvCatalogBackend.MetadataFamilies)(
-              RocksDbMvCatalogBackend.readMetadataFrom
-            ) match {
-              case OpenIvmRocksDB.CommittedRead.Read(meta) => meta
-              case _ =>
-                throw new java.io.IOException(s"Cannot read committed MV registration '$store' in ${commit.root}")
+            StateSyncWriterException.readStore(uri, store, Some(commit.root.getName)) {
+              OpenIvmRocksDB.sealRestoredStore(staged, store, Some(commit.root.getName))
+              OpenIvmRocksDB.readCommitted(staged.resolve(store).toString, RocksDbMvCatalogBackend.MetadataFamilies)(
+                RocksDbMvCatalogBackend.readMetadataFrom
+              ) match {
+                case OpenIvmRocksDB.CommittedRead.Read(meta) => meta
+                case _ =>
+                  throw new java.io.IOException(s"Cannot read committed MV registration '$store' in ${commit.root}")
+              }
             }
           }
         } finally deleteStagedTree(staged.toFile)
@@ -2555,7 +2557,8 @@ object OpenIvmStateSync {
     } catch {
       case error: java.io.IOException
           if store == "refresh_profile/rocksdb" && !Thread.currentThread().isInterrupted &&
-            !error.isInstanceOf[java.io.InterruptedIOException] =>
+            !error.isInstanceOf[java.io.InterruptedIOException] &&
+            StateSyncWriterException.nativeFormat(error).isEmpty =>
         val quarantine = Files.createTempDirectory(staged.getParentFile.toPath, ".openivm-profile-quarantine-")
         Files.move(path, quarantine.resolve("rocksdb"), java.nio.file.StandardCopyOption.ATOMIC_MOVE)
         log.warn(
@@ -2659,15 +2662,17 @@ object OpenIvmStateSync {
             stores.toVector.sorted.foreach { store =>
               OpenIvmSnapshotArchive.checkInterrupted()
               try {
-                if (!validateRestoredStore(staged, store)) {
-                  stores -= store
-                  restoreComplete = false
-                  // Never carry forward a quarantined store's objects from a confirmed V3 inventory.
-                  restored = None
-                } else if (
-                  OpenIvmRocksDB.sealRestoredStore(staged.toPath, store, generation, pending = unpublished.isDefined)
-                )
-                  resealed += store
+                StateSyncWriterException.readStore(uri, store, generation) {
+                  if (!validateRestoredStore(staged, store)) {
+                    stores -= store
+                    restoreComplete = false
+                    // Never carry forward a quarantined store's objects from a confirmed V3 inventory.
+                    restored = None
+                  } else if (
+                    OpenIvmRocksDB.sealRestoredStore(staged.toPath, store, generation, pending = unpublished.isDefined)
+                  )
+                    resealed += store
+                }
               } catch {
                 // A published store that cannot be sealed stays unsealed on every restore: refuse typed.
                 case error: java.io.IOException
@@ -2678,6 +2683,7 @@ object OpenIvmStateSync {
             }
           }
         catch {
+          case refused: StateSyncWriterException => throw refused
           case error: java.io.IOException
               if unpublished.isDefined && !error.isInstanceOf[java.io.InterruptedIOException] =>
             throw unverifiablePending(remoteRoot, generation.get, error.getMessage, error)
@@ -2726,29 +2732,32 @@ object OpenIvmStateSync {
         try {
           (views.iterator ++ others.iterator).foreach { store =>
             OpenIvmSnapshotArchive.checkInterrupted()
-            OpenIvmRocksDB.verifyLocalStore(
-              if (stores(store)) Some(proof.resolve(store)) else None,
-              local.toPath,
-              store,
-              generation,
-              hasBaseline,
-              recoverCopy(new File(local, store), proof)
-            ) { read =>
-              if (views(store))
-                RocksDbMvCatalogBackend.registration(read).foreach { case (name, sources) =>
-                  sources.foreach { source =>
-                    val path = OpenIvmStatePaths.sourceDependencyDbPath(spark, source)
-                    required(path) = required.getOrElse(path, Set.empty[String]) + name
+            StateSyncWriterException.readStore(uri, store, generation) {
+              OpenIvmRocksDB.verifyLocalStore(
+                if (stores(store)) Some(proof.resolve(store)) else None,
+                local.toPath,
+                store,
+                generation,
+                hasBaseline,
+                recoverCopy(new File(local, store), proof)
+              ) { read =>
+                if (views(store))
+                  RocksDbMvCatalogBackend.registration(read).foreach { case (name, sources) =>
+                    sources.foreach { source =>
+                      val path = OpenIvmStatePaths.sourceDependencyDbPath(spark, source)
+                      required(path) = required.getOrElse(path, Set.empty[String]) + name
+                    }
                   }
-                }
-              else
-                required.remove(new File(local, store).getPath).foreach { names =>
-                  if (!names.forall(name => RocksDbMvCatalogBackend.hasDependent(read, name))) missingEdge()
-                }
+                else
+                  required.remove(new File(local, store).getPath).foreach { names =>
+                    if (!names.forall(name => RocksDbMvCatalogBackend.hasDependent(read, name))) missingEdge()
+                  }
+              }
             }
           }
           if (required.nonEmpty) missingEdge()
         } catch {
+          case refused: StateSyncWriterException => throw refused
           // Only a fresh restore reconciles this local state with the root, so the refusal names that remedy.
           case error: java.io.IOException if !error.isInstanceOf[java.io.InterruptedIOException] =>
             throw StateSyncWriterException.staleLocalState(uri, local.getPath, generation, error)
@@ -3693,7 +3702,9 @@ object OpenIvmStateSync {
             .sorted
             .foreach { db =>
               OpenIvmSnapshotArchive.checkInterrupted()
-              validateRestoredStore(staged, db)
+              StateSyncWriterException.readStore(store.canonicalRoot, db, Some(receipt.generation.value)) {
+                validateRestoredStore(staged, db)
+              }
               ()
             }
         }

@@ -580,6 +580,20 @@ These rules concern retained incremental rows. Source-free views can prove
 the stored rows unchanged directly. `FULL` snapshots, clocks and explicit
 Delta input subscriptions have their own freshness and recovery checks.
 
+An explicit or database-defaulted Delta subscription signs the query and
+effective SQL settings together with the Spark version, even for an untimed
+aggregate. New signatures use the same typed settings for the clock and the
+input scope: setting a flag explicitly to its effective default is not drift.
+Older records must still reproduce their original digest. Neither a matching
+query nor matching visible settings prove equivalent behavior across Spark
+versions. `CREATE ... IF NOT EXISTS` and `REFRESH` report
+`OPENIVM_INPUT_SIGNATURE_MISMATCH` (`55000`) for a changed query, runtime or
+settings ([#725](https://github.com/openivm/openivm-spark/issues/725)).
+Retry the original query on the same state root with its original runtime
+and settings. If that runtime is unavailable, preserve the root until a
+migration can carry forward the accepted inputs. A new baseline from the
+physical snapshot is a different operation: it includes skipped corrections.
+
 A clock-window refresh that finds a new Delta table at the path of a collected input
 refuses before writing. Reusing the path and version numbers does not make the
 replacement the source of the captured change feed.
