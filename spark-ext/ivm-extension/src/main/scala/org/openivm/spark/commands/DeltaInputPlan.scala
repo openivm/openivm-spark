@@ -58,8 +58,8 @@ object DeltaInputPlan {
     def of(snapshot: Snapshot, read: Option[Set[String]]): Identity =
       Identity(
         snapshot.metadata.id,
-        sha256Utf8(SourceColumns.withoutComments(SourceColumns.readOnly(snapshot.metadata.schema, read)).json),
-        sha256Utf8(snapshot.metadata.schema.json),
+        sha256Utf8(SourceColumns.withIdentityOnly(SourceColumns.readOnly(snapshot.metadata.schema, read)).json),
+        sha256Utf8(SourceColumns.withIdentityOnly(snapshot.metadata.schema).json),
         sha256Utf8(snapshot.protocol.json),
         sha256Utf8(json.writeValueAsString(snapshot.metadata.partitionColumns.toArray))
       )

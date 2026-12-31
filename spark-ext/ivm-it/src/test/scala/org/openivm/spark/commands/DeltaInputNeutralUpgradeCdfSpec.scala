@@ -85,11 +85,17 @@ class DeltaInputNeutralUpgradeCdfSpec extends IvmParitySpecBase("delta-input-neu
       ids: Seq[Int],
       appendedId: Int
   ): Unit = {
-    val before = identityHighWaterMark(source)
+    val beforeVersion     = views.map(view => view -> mvDataVersion(view)).toMap
+    val previousWatermark = identityHighWaterMark(source)
+    sql(insert).collect()
     advanceIdentityHighWaterMark(source, appendedId.toLong)
     identityHighWaterMark(source) shouldBe appendedId.toLong
-    identityHighWaterMark(source) should be > before
-    appendAndCheck(views, insert, ids, appendedId)
+    identityHighWaterMark(source) should be > previousWatermark
+    views.foreach { view =>
+      refreshMv(view)
+      assertMvCorrect(view, expectedRows(ids))
+      assertSignedCdf(view, beforeVersion(view), s"SELECT $appendedId AS id, ${appendedId * 10} AS v, 1 AS sign")
+    }
   }
 
   private def appendAndCheck(
