@@ -3916,18 +3916,6 @@ private[streaming] object StreamingTableRegistry {
     }
   }
 
-  // Spark installs both values on the micro-batch thread. Restrict changes to
-  // a sink registered by this extension, including on a checkpoint restart.
-  def ownsCurrentBatch(sc: SparkContext): Boolean = {
-    val id  = sc.getLocalProperty("sql.streaming.queryId")
-    val run = sc.getLocalProperty("spark.jobGroup.id")
-    id != null && run != null && Option(registries.get(sc)).exists { registry =>
-      Option(registry.queryToTarget.get(id))
-        .flatMap(key => Option(registry.entries.get(key)))
-        .exists(entry => entry.queryId == id && entry.runId == run)
-    }
-  }
-
   def registeredTargets(spark: SparkSession): Seq[StreamingTableTarget] =
     context(spark).entries.values().asScala.toSeq.map(_.target)
 
