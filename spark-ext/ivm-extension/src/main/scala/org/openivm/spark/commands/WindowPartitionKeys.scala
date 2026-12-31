@@ -84,9 +84,13 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
 
   // Spark 4.1 registers a public default lazily, even during SHOW REFRESH SQL.
   // Write the effective value; also recognize older cuts captured before registration.
-  private def settingsInputs(spark: SparkSession, query: Option[LogicalPlan] = None): List[Map[String, String]] = {
-    val ignored = query.fold(Set.empty[String])(plan => SqlSettingsDigestInput.unusedCatalogOptions(spark, Seq(plan)))
-    SqlSettingsDigestInput.registrations(spark, SqlSettingsDigestInput(spark, ignored))
+  private val ZoneKey = "spark.sql.session.timeZone"
+
+  private def settingsInputs(spark: SparkSession, query: Option[LogicalPlan] = None): Iterator[Map[String, String]] = {
+    val ignored   = query.fold(Set.empty[String])(plan => SqlSettingsDigestInput.unusedCatalogOptions(spark, Seq(plan)))
+    val effective = SqlSettingsDigestInput.effective(spark, ignored)
+    Iterator.single(SqlSettingsDigestInput.registrations(spark, effective).head) ++
+      SqlSettingsDigestInput.registrations(spark, SqlSettingsDigestInput(spark, ignored)).iterator
   }
 
   private def digest(spark: SparkSession, input: Map[String, String], ignoreBinaryStyle: Boolean): String =
@@ -152,25 +156,30 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
   // repair plan does not expose. The full digest is always sufficient.
   def matchesSettings(spark: SparkSession, baseline: String, query: => LogicalPlan): Boolean =
     settingsInputs(spark, Some(query)).exists { input =>
-      baseline == digest(spark, input, ignoreBinaryStyle = false) ||
-      (baseline == digest(spark, input, ignoreBinaryStyle = true) && !formatsBinary(query))
+      def matches(candidate: Map[String, String]) =
+        baseline == digest(spark, candidate, ignoreBinaryStyle = false) ||
+          (baseline == digest(spark, candidate, ignoreBinaryStyle = true) && !formatsBinary(query))
+      matches(input) || (matches(input - ZoneKey) && independentOfZone(query))
     }
 
   /** Recorded settings keys that this session does not reproduce. */
   def driftedSettings(spark: SparkSession, properties: Map[String, String], query: => LogicalPlan): Set[String] =
     SettingsKeys.filter(key => properties.get(key).exists(saved => !matchesSettings(spark, saved, query))).toSet
 
-  /** Whether rows can depend on the session time zone, as `CAST(ts AS DATE)` does. */
-  def readsSessionZone(query: LogicalPlan): Boolean =
+  // Only exempt the zone for a closed set of expressions on both plans. In particular a parsed
+  // TIMESTAMP literal already embeds the zone, without a TimeZoneAwareExpression in the plan.
+  private def independentOfZone(query: LogicalPlan): Boolean =
     query
       .collectWithSubqueries { case node =>
-        node.expressions.exists(_.exists {
-          case cast: Cast                 => cast.needsTimeZone
-          case _: TimeZoneAwareExpression => true
-          case _                          => false
+        node.isInstanceOf[LocalRelation] || node.expressions.exists(_.exists {
+          case _: Attribute | _: Alias | _: AggregateExpression | _: Count | _: Sum | _: Average | _: Min | _: Max =>
+            false
+          case literal: Literal => literal.dataType == TimestampType
+          case cast: Cast       => cast.needsTimeZone
+          case _                => true
         })
       }
-      .contains(true)
+      .forall(!_)
 
   def baselineSettings(
       spark: SparkSession,
@@ -191,10 +200,12 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       }
       // A refresh judges the style on its own plan. Keep it whenever either plan
       // renders binary values as text, so the full digest still matches.
+      val input      = settingsInputs(spark, Some(query)).next()
+      val ignoreZone = independentOfZone(query) && repairQuery.forall(independentOfZone)
       Some(
         key -> digest(
           spark,
-          settingsInputs(spark, Some(query)).head,
+          if (ignoreZone) input - ZoneKey else input,
           !formatsBinary(query) && !repairQuery.exists(formatsBinary)
         )
       )
@@ -4603,22 +4614,26 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
   )
 
   private def settingsDifference(spark: SparkSession, baseline: String): Seq[String] =
-    settingsInputs(spark).flatMap { input =>
-      def hit(candidate: Map[String, String]) =
-        Seq(false, true).exists(ignore => digest(spark, candidate, ignore) == baseline)
-      if (digest(spark, input, ignoreBinaryStyle = true) == baseline)
-        Seq("the binary output style excluded, but this refresh plan renders binary values as text")
-      else
-        namedSettings
-          .filter { key =>
-            input.get(key).map(_.toLowerCase(java.util.Locale.ROOT)).exists {
-              case "true"  => hit(input.updated(key, "false"))
-              case "false" => hit(input.updated(key, "true"))
-              case _       => false
+    settingsInputs(spark)
+      .flatMap(input => Iterator(input, input - ZoneKey))
+      .flatMap { input =>
+        def hit(candidate: Map[String, String]) =
+          Seq(false, true).exists(ignore => digest(spark, candidate, ignore) == baseline)
+        if (digest(spark, input, ignoreBinaryStyle = true) == baseline)
+          Seq("the binary output style excluded, but this refresh plan renders binary values as text")
+        else
+          namedSettings
+            .filter { key =>
+              input.get(key).map(_.toLowerCase(java.util.Locale.ROOT)).exists {
+                case "true"  => hit(input.updated(key, "false"))
+                case "false" => hit(input.updated(key, "true"))
+                case _       => false
+              }
             }
-          }
-          .map(key => s"a different $key")
-    }.distinct
+            .map(key => s"a different $key")
+      }
+      .toList
+      .distinct
 
   private[commands] def comparableResult(schema: StructType, keys: Seq[String]): Boolean =
     WindowActiveKeys.comparable(schema, keys) && !schema.exists(f =>

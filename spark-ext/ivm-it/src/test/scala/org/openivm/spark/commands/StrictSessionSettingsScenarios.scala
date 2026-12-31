@@ -90,14 +90,14 @@ abstract class StrictSessionSettingsScenarios extends IvmParitySpecBase("strict-
   }
 
   it("guards quiet and pending null sizes, then resumes incremental refresh after a new baseline") {
-    val size = "spark.sql.legacy.sizeOfNull"
-    val ansi = "spark.sql.ansi.enabled"
-    val hash = "0123456789abcdef0123456789abcdef"
-    val body = "SELECT id, size(split(tokens, ',')) AS n FROM sss_tokens"
-    val quiet = "sss_quiet"
+    val size    = "spark.sql.legacy.sizeOfNull"
+    val ansi    = "spark.sql.ansi.enabled"
+    val hash    = "0123456789abcdef0123456789abcdef"
+    val body    = "SELECT id, size(split(tokens, ',')) AS n FROM sss_tokens"
+    val quiet   = "sss_quiet"
     val pending = "sss_pending"
-    val locked = "sss_strict"
-    val views = Seq(quiet, pending, locked)
+    val locked  = "sss_strict"
+    val views   = Seq(quiet, pending, locked)
     def create(view: String): Unit = {
       val policy = if (view == locked) strict else "REFRESH POLICY AUTO"
       sql(s"""CREATE MATERIALIZED VIEW IF NOT EXISTS $view
@@ -106,8 +106,12 @@ abstract class StrictSessionSettingsScenarios extends IvmParitySpecBase("strict-
     def refresh(view: String) = sql(s"REFRESH MATERIALIZED VIEW $view EXPECT QUERY HASH '$hash' IF EXISTS").head()
     def cut = {
       val meta = MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(locked)).get
-      (mvDataVersion(locked), meta, CdfWatermarkCatalog.getAll(spark, locked, meta.sourceTables),
-        StagingCatalog.collectFor(spark, locked, meta.sourceTables, meta.sourceWatermarks))
+      (
+        mvDataVersion(locked),
+        meta,
+        CdfWatermarkCatalog.getAll(spark, locked, meta.sourceTables),
+        StagingCatalog.collectFor(spark, locked, meta.sourceTables, meta.sourceWatermarks)
+      )
     }
     def refuse(): Unit = {
       val before = cut

@@ -18,6 +18,7 @@ import org.apache.spark.sql.connector.catalog.functions.BoundFunction
 import org.apache.spark.sql.execution.datasources.LogicalRelation
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.internal.openivm.SqlConfAccess
 import org.apache.spark.sql.types.ObjectType
 
 import java.util.Locale
@@ -61,6 +62,23 @@ private[spark] object SqlSettingsDigestInput {
   /** [[complete]] without the warehouse location and the `ignored` keys, which [[unusedCatalogOptions]] names. */
   def apply(spark: SparkSession, ignored: Set[String] = Set.empty): Map[String, String] =
     complete(spark) -- ignored - Placement
+
+  /** Keep unregistered extension options, but use effective values for registered Spark SQL keys.
+    * Read the projection limit as inherited, not as overridden on the isolated refresh session.
+    */
+  def effective(spark: SparkSession, ignored: Set[String]): Map[String, String] = {
+    val inherited = complete(spark)
+    val conf      = spark.sessionState.conf
+    val settings =
+      if (!inherited.contains(FeatureGate.ProjectionCandidateLimitInheritedKey)) conf
+      else {
+        val copy = conf.clone()
+        val key  = FeatureGate.ProjectionCandidateLimitSparkKey
+        inherited.get(key).fold(copy.unsetConf(key))(copy.setConfString(key, _))
+        copy
+      }
+    (inherited ++ SqlConfAccess.effective(settings)) -- ignored - Placement
+  }
 
   /** The settings of `spark`, with the projection-candidate cap a REFRESH clone injected replaced by the
     * state it inherited (see [[limitMarker]]), so a digest taken under the cap equals the one taken without it.

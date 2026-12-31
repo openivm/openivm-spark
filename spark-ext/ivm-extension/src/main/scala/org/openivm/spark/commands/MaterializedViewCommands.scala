@@ -11698,11 +11698,18 @@ case class RefreshMaterializedViewCommand(
             version
           }
 
-      // A quiet source cut does not prove that retained dates still represent the defining query.
+      // Neither a quiet source nor cancelling input images prove that retained rows still represent
+      // the defining query. Decide before any of those exits can acknowledge a cut.
       lazy val settingsDrift = WindowPartitionKeys.driftedSettings(spark, meta.properties, scopeQuery)
-      lazy val zoneRowsChanged = !clocked && preparedSourceAdvance.isEmpty &&
-        settingsDrift.nonEmpty && WindowPartitionKeys.readsSessionZone(scopeQuery)
-      lazy val sqlSettingsChanged = meta.refreshPolicy != RefreshPolicy.IncrementalStrict && zoneRowsChanged
+      val checksBaseline = !initializingPolicy && !forcedFull && !clocked &&
+        meta.refreshType != RefreshTypeCode.FullRefresh && meta.refreshType != RefreshTypeCode.Static &&
+        meta.refreshType != RefreshTypeCode.ClockWindowRecompute
+      val sqlSettingsChanged = checksBaseline &&
+        (!WindowPartitionKeys.SettingsKeys.exists(meta.properties.contains) || settingsDrift.nonEmpty)
+      if (
+        sqlSettingsChanged && (meta.refreshPolicy == RefreshPolicy.IncrementalStrict || preparedSourceAdvance.nonEmpty)
+      )
+        checkSqlSettings(WindowPartitionKeys.requireSettings(spark, meta, scopeQuery))
 
       // Defensive backstop: the cheap existence probe above and the full collect
       // can diverge if another refresh consumes the same rows before we collect.
@@ -11712,8 +11719,6 @@ case class RefreshMaterializedViewCommand(
         stateLag.isEmpty && !staticSettingsChanged && !clocked && storedRowsChanged.isEmpty &&
         meta.refreshType != RefreshTypeCode.ClockWindowRecompute && !sqlSettingsChanged
       ) {
-        if (meta.refreshPolicy == RefreshPolicy.IncrementalStrict && zoneRowsChanged)
-          checkSqlSettings(WindowPartitionKeys.requireSettings(spark, meta, scopeQuery))
         // No source-consuming mutation, but the frozen deltas are still consumed
         // here: gate on pinned identity first so a rebound pinned MV never reports
         // a clean no-op or consumes frozen state.
@@ -12134,7 +12139,7 @@ case class RefreshMaterializedViewCommand(
           }
         }
       val sourcesOnlyConsume =
-        !initializingPolicy && !forcedFull && stateLag.isEmpty && layoutBatches.isEmpty && wrapperResets.isEmpty &&
+        !initializingPolicy && !forcedFull && !sqlSettingsChanged && stateLag.isEmpty && layoutBatches.isEmpty && wrapperResets.isEmpty &&
           meta.refreshType != RefreshTypeCode.FullRefresh &&
           cdfChangeBatches.size == changeBatches.size &&
           cdfChangeBatches.nonEmpty
