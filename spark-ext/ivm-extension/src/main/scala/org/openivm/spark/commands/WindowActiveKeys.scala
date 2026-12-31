@@ -1009,11 +1009,13 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
     // source-preserving sort-merge join probe the entire hot owner group for every insert. Add an ordinary
     // equality with NULL on the insert side: even inserts of a NULL owner then have no target candidates.
     // Only use equal types: a coercing owner comparison can turn a non-NULL value into NULL.
+    // Each array also holds a NULL, so both have one type whether or not their own value can be NULL: an array's
+    // type records that, and Spark 3.5's semi-join runtime filter fails a statement whose two keys differ in type.
     val markerDomain = keys
       .zip(keyCols)
       .collectFirst {
         case (k, c) if targetSchema.fields.exists(f => f.name == k && f.dataType == keySchema(k).dataType) =>
-          s" AND array(v.${quote(k)}) = IF(d.$deleteCol, array(d.$c), NULL)"
+          s" AND array(v.${quote(k)}, NULL) = IF(d.$deleteCol, array(d.$c, NULL), NULL)"
       }
       .getOrElse("")
     // An absent all-NULL marker would match Delta's NULL-padded row but not qualify for insertion.
