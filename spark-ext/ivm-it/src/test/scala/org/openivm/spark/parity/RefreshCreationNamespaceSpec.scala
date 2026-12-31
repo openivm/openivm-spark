@@ -89,10 +89,9 @@ class RefreshCreationNamespaceSpec extends IvmParitySpecBase("refresh-creation-n
       assertMvCorrect(target, "SELECT k, v FROM ns678_restart_in.ns678_restart_source")
     }
 
-    it("refuses an ambiguous legacy definition before changing the materialized view") {
+    it("refreshes an unqualified source for a legacy registration in the active session namespace") {
       val target = "ns678_legacy_out.mv_678_4"
       sql("CREATE DATABASE IF NOT EXISTS ns678_legacy_in")
-      sql("CREATE DATABASE IF NOT EXISTS ns678_legacy_other")
       sql("CREATE DATABASE IF NOT EXISTS ns678_legacy_out")
       sql("USE ns678_legacy_in")
       sql("CREATE TABLE ns678_legacy_source(k INT, v INT) USING DELTA")
@@ -107,13 +106,12 @@ class RefreshCreationNamespaceSpec extends IvmParitySpecBase("refresh-creation-n
         spark,
         meta.copy(properties = meta.properties -- Seq(MvMetadata.CreationCatalogKey, MvMetadata.CreationNamespaceKey))
       )
-      val version = mvDataVersion(target)
       sql("INSERT INTO ns678_legacy_in.ns678_legacy_source VALUES (1, 5)")
-      sql("USE ns678_legacy_other")
-
-      val error = intercept[IllegalStateException](refreshMv(target))
-      error.getMessage should include("legacy registration has no stored creation catalog/namespace")
-      mvDataVersion(target) shouldBe version
+      refreshMv(target)
+      assertMvCorrect(
+        target,
+        "SELECT k, SUM(v) AS total FROM ns678_legacy_in.ns678_legacy_source GROUP BY k"
+      )
     }
 
     it("continues refreshing legacy definitions whose sources are fully qualified") {

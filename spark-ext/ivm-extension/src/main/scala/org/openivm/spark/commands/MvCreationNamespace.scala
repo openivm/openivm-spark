@@ -1,13 +1,8 @@
 package org.openivm.spark.commands
 
 import org.apache.spark.sql.SparkSession
-import org.apache.spark.sql.catalyst.analysis.UnresolvedRelation
-import org.apache.spark.sql.catalyst.expressions.SubqueryExpression
-import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, UnresolvedWith}
 import org.openivm.spark.common.MvMetadata
 
-import java.util.Locale
-import scala.collection.mutable
 import scala.util.control.NonFatal
 
 private[commands] object MvCreationNamespace {
@@ -36,68 +31,17 @@ private[commands] object MvCreationNamespace {
       MvMetadata.CreationNamespaceKey -> spark.catalog.currentDatabase
     )
 
-  /** Legacy definitions are usable only when their SQL has no unqualified table references. */
+  /** Legacy definitions retain their pre-metadata session namespace resolution behavior. */
   def resolve(spark: SparkSession, meta: MvMetadata): Option[Value] = {
     val catalog   = meta.properties.get(MvMetadata.CreationCatalogKey)
     val namespace = meta.properties.get(MvMetadata.CreationNamespaceKey)
     (catalog, namespace) match {
       case (Some(c), Some(n)) if c.nonEmpty && n.nonEmpty => Some(Value(c, n))
-      case (None, None) =>
-        val unresolved =
-          try unqualifiedRelations(spark, meta.querySql)
-          catch {
-            case NonFatal(error) =>
-              throw new IllegalStateException(
-                s"Cannot safely refresh materialized view '${meta.name}': its legacy registration has no stored " +
-                  "creation catalog/namespace, and its definition cannot be checked for unqualified sources",
-                error
-              )
-          }
-        if (unresolved.nonEmpty)
-          throw new IllegalStateException(
-            s"Cannot safely refresh materialized view '${meta.name}': its legacy registration has no stored " +
-              s"creation catalog/namespace and its definition contains unqualified relation(s): " +
-              unresolved.distinct.sorted.mkString(", ")
-          )
-        None
+      case (None, None)                                   => None
       case _ =>
         throw new IllegalStateException(
           s"Cannot safely refresh materialized view '${meta.name}': its stored creation catalog/namespace is incomplete"
         )
     }
-  }
-
-  private def unqualifiedRelations(spark: SparkSession, sql: String): Seq[String] = {
-    val plan    = spark.sessionState.sqlParser.parsePlan(sql)
-    val results = mutable.ArrayBuffer.empty[String]
-
-    def visitExpressions(plan: LogicalPlan, visibleCtes: Set[String]): Unit =
-      plan.expressions.foreach(_.foreach {
-        case subquery: SubqueryExpression => visit(subquery.plan, visibleCtes)
-        case _                            =>
-      })
-
-    def visit(plan: LogicalPlan, visibleCtes: Set[String]): Unit = plan match {
-      case withCtes: UnresolvedWith =>
-        var scope = visibleCtes
-        withCtes.cteRelations.foreach { cte =>
-          visit(cte._2, scope)
-          scope += cte._1.toLowerCase(Locale.ROOT)
-        }
-        visit(withCtes.child, scope)
-      case relation: UnresolvedRelation =>
-        if (relation.multipartIdentifier.size == 1) {
-          val name = relation.multipartIdentifier.head
-          if (!visibleCtes(name.toLowerCase(Locale.ROOT))) results += name
-        }
-        visitExpressions(relation, visibleCtes)
-      case other =>
-        other.children.foreach(visit(_, visibleCtes))
-        other.innerChildren.collect { case child: LogicalPlan => child }.foreach(visit(_, visibleCtes))
-        visitExpressions(other, visibleCtes)
-    }
-
-    visit(plan, Set.empty)
-    results.toVector
   }
 }
