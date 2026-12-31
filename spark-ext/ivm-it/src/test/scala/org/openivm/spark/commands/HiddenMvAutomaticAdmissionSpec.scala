@@ -177,6 +177,14 @@ class HiddenMvAutomaticAdmissionSpec extends IvmParitySpecBase("hidden-mv-auto-a
       !MaterializedViewReplacement.readByWithoutPairCore(spark, oldMeta),
       s"Pair replacement counted its own core as an external reader; cascade=$cascadeReaders catalog=$catalogViews"
     )
+    val refusal = MaterializedViewReplacement.refusal(
+      spark,
+      view,
+      oldMeta,
+      Some(Some(oldPair.parent.path)),
+      allowPairReplacement = true
+    )
+    assert(refusal.isEmpty, s"Eligible pair replacement was refused: $refusal")
     EvaluationClock.withFixedClock(second)(sql(statement(replace = true, newBody)))
 
     val replaced = MvCatalog.lookupStored(spark, view).get
