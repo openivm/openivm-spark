@@ -77,7 +77,7 @@ private[commands] final class CreateRecoveryProof(
     )
   }
 
-  def recorded: Boolean = fs.exists(path)
+  def recorded: Boolean = fs.exists(path) && fs.getFileStatus(path).getLen >= CreateRecoveryProof.DigestLength
 
   def writing[A](writeLocation: String, token: String)(body: => A): A = {
     val target = DeltaLog.forTable(spark, new Path(writeLocation)).dataPath
@@ -110,7 +110,7 @@ private[commands] final class CreateRecoveryProof(
       val version = txn.readVersion + 1
       val marker  = CreateRecoveryProof.stagedPath(spark, location, token, version)
       val bytes   = stagedDigest(txn.metadata, version, token, txn.txnId, previous, actions, views)
-      StreamingTableMetadata.writeNewAtomically(marker.getFileSystem(spark.sessionState.newHadoopConf()), marker, bytes)
+      CreateRecoveryProof.write(spark, marker, bytes)
     }
 
   private def stagedDigest(
@@ -233,7 +233,7 @@ private[commands] final class CreateRecoveryProof(
       throw new OpenIvmCreateNotAdoptedException(MvCommandHelper.sqlIdent(command.name), location, mismatch, message)
     CreateRecoveryProof.requireQueryHash(command, location, target.metadata.configuration)
 
-    if (!fs.exists(path)) {
+    if (!recorded) {
       if (target.metadata.configuration.contains(CreateRecoveryProof.PrecommitProperty)) {
         verifyStaged(target)
         return
@@ -242,7 +242,7 @@ private[commands] final class CreateRecoveryProof(
       if (
         command.properties.exists { case (key, value) =>
           key.equalsIgnoreCase(MaterializedViewLifecycle.QueryHashKey) && value.trim.nonEmpty
-        } && !target.metadata.configuration.contains(CreateRecoveryProof.RequiredProperty) && !registered &&
+        } && !fs.exists(path) && !target.metadata.configuration.contains(CreateRecoveryProof.RequiredProperty) && !registered &&
         !MvCatalog.relationExists(spark, MvCommandHelper.sqlIdent(command.name))
       ) return
       refuse(
@@ -274,8 +274,18 @@ private[commands] object CreateRecoveryProof {
   val Generation        = "_ivm_wrapper_generation_v1"
   val RequiredProperty  = "_ivm_create_proof_v1"
   val PrecommitProperty = "_ivm_create_precommit_v1"
+  private val DigestLength = 64
   private val json      = new ObjectMapper().configure(SerializationFeature.ORDER_MAP_ENTRIES_BY_KEYS, true)
   private def sorted(props: Map[String, String]) = props.toArray.sorted.flatMap { case (k, v) => Array(k, v) }
+
+  @volatile private var publicationHook: (Path, Boolean) => Unit = null
+
+  private[commands] def withPublicationHook[A](hook: (Path, Boolean) => Unit)(body: => A): A = synchronized {
+    val previous = publicationHook
+    publicationHook = hook
+    try body
+    finally publicationHook = previous
+  }
 
   private[commands] def stagedPath(spark: SparkSession, location: String, token: String, version: Long): Path = {
     require(java.util.UUID.fromString(token).toString == token, "Invalid CREATE write token")
@@ -291,10 +301,41 @@ private[commands] object CreateRecoveryProof {
     RewriteLineage.sha256Utf8(json.writeValueAsString(canonical.sorted.toArray))
   }
 
-  private def write(spark: SparkSession, path: Path, bytes: Array[Byte], overwrite: Boolean = false): Unit = {
-    val out = path.getFileSystem(spark.sessionState.newHadoopConf()).create(path, overwrite)
-    try out.write(bytes)
-    finally out.close()
+  private[commands] def write(
+      spark: SparkSession,
+      path: Path,
+      bytes: Array[Byte],
+      overwrite: Boolean = false
+  ): Unit = {
+    val conf   = spark.sessionState.newHadoopConf()
+    val fs     = path.getFileSystem(conf)
+    val parent = path.getParent
+    require(parent != null, s"CREATE proof requires a parent directory: $path")
+    if (!fs.exists(parent) && !fs.mkdirs(parent) && !fs.exists(parent))
+      throw new java.io.IOException(s"Cannot create CREATE proof directory $parent")
+    val temporary = new Path(parent, s".${path.getName}.${java.util.UUID.randomUUID()}.tmp")
+    var published = false
+    try {
+      val out = fs.create(temporary, false)
+      try {
+        out.write(bytes)
+        out.hflush()
+      } finally out.close()
+      val hook = publicationHook
+      if (hook != null) hook(path, false)
+      org.apache.hadoop.fs.FileContext
+        .getFileContext(fs.getUri, conf)
+        .rename(
+          fs.makeQualified(temporary),
+          fs.makeQualified(path),
+          if (overwrite) org.apache.hadoop.fs.Options.Rename.OVERWRITE else org.apache.hadoop.fs.Options.Rename.NONE
+        )
+      published = true
+      if (hook != null) hook(path, true)
+    } finally {
+      if (!published && fs.exists(temporary) && !fs.delete(temporary, false))
+        throw new java.io.IOException(s"Cannot remove unpublished CREATE proof $temporary")
+    }
   }
 
   /** Committed CREATE data whose client query hash differs from the statement's, or that records none for a

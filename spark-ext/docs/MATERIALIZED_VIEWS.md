@@ -2390,6 +2390,11 @@ with `OPENIVM_CREATE_NOT_ADOPTED`. A client query hash alone never replaces this
 proof. Older interrupted loads without the precommit proof retain their existing
 recovery restrictions.
 
+Initial-load proofs are published through a no-replace atomic rename. Abandoned
+temporary files or partial final proofs never authorize recovery: an incomplete
+final proof can fall back only to the exact matching durable precommit evidence.
+A complete mismatched final proof still refuses.
+
 In DML-intercept mode with the RocksDB catalog, or with the Delta catalog and
 state synchronization, the binding of an `INCREMENTAL STRICT` refresh also
 covers the staging records its view has consumed. A refresh publishes the
