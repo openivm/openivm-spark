@@ -10,6 +10,7 @@
  */
 package org.apache.spark.sql.openivm
 
+import org.apache.spark.SparkConf
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.catalog.CatalogTable
 import org.apache.spark.sql.connector.catalog.{Table, V1Table}
@@ -32,6 +33,11 @@ object SparkSessionAccess {
 
   def contextConfBoolean(spark: SparkSession, key: String, default: Boolean): Boolean =
     spark.sparkContext.conf.getBoolean(key, default)
+
+  /** The live SparkContext configuration, for reading only. `SparkContext.getConf` copies every entry on each call,
+    * and a rule or a parser that reads one flag runs many times per statement.
+    */
+  def contextConf(spark: SparkSession): SparkConf = spark.sparkContext.conf
 
   private val lineages = java.util.Collections.synchronizedMap(new java.util.WeakHashMap[SparkSession, AnyRef]())
 
