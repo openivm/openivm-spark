@@ -3256,21 +3256,27 @@ private[commands] object MvCommandHelper {
     def qualified(p: Path): java.net.URI = p.getFileSystem(hconf).makeQualified(p).toUri.normalize()
     require(allowedOwnerIdentity.isDefined == allowedOwnerLocation.isDefined, "Incomplete CREATE owner identity")
     val allowedOwner = for {
-      identity <- allowedOwnerIdentity
+      identity  <- allowedOwnerIdentity
       ownerPath <- allowedOwnerLocation
-      meta <- MvCatalog.lookupForRelation(spark, name)
+      meta      <- MvCatalog.lookupForRelation(spark, name)
       if meta.properties.get(MvMetadata.DefinitionIdentityKey).contains(identity)
       if qualified(new Path(meta.location)) == qualified(new Path(ownerPath))
       registered = if (meta.usesBackingDataTable) dataTableId(name) else name
-      if Try(SessionCatalogLookup.getTableMetadata(spark, registered).storage.locationUri.exists(uri =>
-           qualified(new Path(uri)) == qualified(new Path(ownerPath))
-         )).getOrElse(false)
+      if Try(
+        SessionCatalogLookup
+          .getTableMetadata(spark, registered)
+          .storage
+          .locationUri
+          .exists(uri => qualified(new Path(uri)) == qualified(new Path(ownerPath)))
+      ).getOrElse(false)
     } yield meta
     val allowOwnRegistration = own && (allowedOwnerIdentity.isEmpty || allowedOwner.nonEmpty)
     def isAllowedOwner(meta: MvMetadata): Boolean =
       allowedOwner.exists(owner =>
         meta.name == owner.name && meta.location == owner.location &&
-          meta.properties.get(MvMetadata.DefinitionIdentityKey) == owner.properties.get(MvMetadata.DefinitionIdentityKey)
+          meta.properties.get(MvMetadata.DefinitionIdentityKey) == owner.properties.get(
+            MvMetadata.DefinitionIdentityKey
+          )
       )
     val target = qualified(new Path(location))
     def claims(path: Path): Boolean = {
