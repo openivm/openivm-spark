@@ -144,7 +144,8 @@ class HiddenMvParentSpec extends IvmParitySpecBase("hidden-mv-parent") with CdfM
             parent,
             parentBefore.get,
             Some(pair.parent.path),
-            parentBefore.get.querySql
+            parentBefore.get.querySql,
+            readerRebuild = false
           )
         }
       }
