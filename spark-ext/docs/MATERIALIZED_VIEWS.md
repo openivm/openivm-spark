@@ -1997,8 +1997,11 @@ commits without change data. While the change feed of a `cdf` input is off,
 refresh refuses under every policy and names the input and the `ALTER TABLE
 ... SET TBLPROPERTIES ('delta.enableChangeDataFeed' = 'true')` that turns it on
 again. Once it is on, `AUTO` rebuilds the view once from its inputs' current
-snapshots, with the same eligibility as the history rebuild above, and never
-reads the commits made while the feed was off. It reports
+snapshots, with the same eligibility as the history rebuild above. For a
+skipping CDF input, the rebuild uses its Delta log to classify the interval
+and preserve rows removed by skipped updates and deletes. It does not assume
+the current snapshot is the accepted bag or read CDF across the gap. The
+input stays bound in CDF mode after recovery. The rebuild reports
 `outcome=correctness_repair_executed` and `reason=delta_input_history_rebuilt`.
 `INCREMENTAL STRICT` and `INCREMENTAL` refuse and name `ALTER MATERIALIZED VIEW
 ... RESUME INPUTS FROM CURRENT SNAPSHOT`. A `log` input reads each commit's added and
@@ -2067,7 +2070,11 @@ RESET spark.openivm.deltaInputs.skipChangeCommits.acceptReset;
 
 Each digest binds one view generation, committed input state, input path,
 reset and pinned end. A later source version or another view needs its own
-approval. The committed input cut and that refresh's evidence record
+approval **before** the reset commits. If the driver stops after the approved
+overwrite but before state publication, retry `REFRESH`: a proven target
+transaction publishes its sealed cut before checking later source changes.
+Later appends do not need another reset approval; another destructive reset
+does. The committed input cut and that refresh's evidence record
 `accepted_reset`, including the digest and any `ambiguous_overwrites` versions.
 A digest cannot authorize a disconnected history (drop/recreate), missing
 proof or an incompatible schema. Restore the history or explicitly drop

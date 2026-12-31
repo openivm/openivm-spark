@@ -94,6 +94,9 @@ class InputChangeFeedToggleSpec extends IvmParitySpecBase("input-change-feed-tog
 
     def correct(): Unit = assertMvCorrect(mv, query)
 
+    def correctSkipped(): Unit =
+      assertMvCorrect(mv, query.replace(lkp, "(SELECT * FROM VALUES ('x','X'), ('y','Y'), ('z','Z') AS t(id,tag))"))
+
     /** The catalog, cursors and retained state describe the view's table and its inputs' current versions. */
     def consistent(): Unit = {
       val meta   = MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(mv)).get
@@ -208,17 +211,17 @@ class InputChangeFeedToggleSpec extends IvmParitySpecBase("input-change-feed-tog
     view.consistent()
   }
 
-  it("refuses to rebuild a skipping subscription after a change feed gap and names DROP and CREATE") {
+  it("rebuilds a skipping subscription across a feed toggle without accepting an update inside the gap") {
     val view = new Lookup("gap_skip", skip = true)
     view.feed(view.lkp, enabled = false)
     view.gapWrites()
     view.feed(view.lkp, enabled = true)
     view.change(1)
-    val before = view.progress()
-    val error  = messages(intercept[Exception](view.refresh()))
-    // Re-cutting the skipping input would read the gap's commits, whose table contract the feed change altered.
-    error should include("delta.enableChangeDataFeed")
-    error should include("DROP MATERIALIZED VIEW")
-    view.progress() shouldBe before
+    view.refresh() shouldBe rebuilt
+    view.correctSkipped()
+    view.consistent()
+    view.change(2)
+    view.refresh()._1 shouldBe "incremental_executed"
+    view.correctSkipped()
   }
 }

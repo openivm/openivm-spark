@@ -62,7 +62,15 @@ private[commands] object DeltaInputs extends Logging {
   }
 
   /** The change data feed of a `cdf` input is off, so no refresh can read its changes. */
-  private final class ChangeFeedDisabled(message: String) extends IllegalStateException(message)
+  private[commands] final class ChangeFeedDisabled(message: String) extends IllegalStateException(message)
+
+  private def disabled(log: DeltaLog, source: String, view: Option[String], next: String): ChangeFeedDisabled =
+    new ChangeFeedDisabled(
+      s"The change data feed of Delta input ${PathInputs.display(source)}" +
+        view.fold("")(v => s" of materialized view $v") +
+        s" is disabled, so no refresh can read its changes. After ALTER TABLE delta.`${log.dataPath}` " +
+        s"SET TBLPROPERTIES ('delta.enableChangeDataFeed' = 'true'), $next. No source cursor or target rows were advanced."
+    )
 
   /** The commit at `version` changed an input's change data feed. No change data covers what was written while it
     * was off, so only a rebuild from the inputs' current snapshots can follow it.
@@ -336,7 +344,8 @@ private[commands] object DeltaInputs extends Logging {
         .map(written => if (written.mode == DeltaSourcePolicy.Auto) written.copy(mode = feedMode(cdf)) else written)
         .orElse(recorded.get(name))
         .getOrElse(defaultChoice(managed, cdf, leaves(name).head._2, log, snapshot, listing)._1)
-      require(policy.mode != "cdf" || cdf, s"Delta change data feed is not enabled for ${PathInputs.display(name)}")
+      if (policy.mode == "cdf" && !cdf)
+        throw disabled(log, name, view.map(MvCommandHelper.metaName), "retry the statement")
       val schema = leaves(name).head._2.schema
       require(
         !schema.fieldNames.exists(n =>
@@ -2132,20 +2141,29 @@ private[commands] object DeltaInputs extends Logging {
       require(from.version <= to.version, s"Delta input $name moved backwards")
       if (from.version < to.version) {
         val ambiguous = Vector.newBuilder[Long]
-        val change = DeltaSourceChanges.plan(
+        def plan(mode: String) = DeltaSourceChanges.plan(
           log,
           from.tableId,
           from.version,
           to.version,
-          rule.policy.mode,
+          mode,
           skip = true,
           managed = rule.managed,
           readColumns = rule.read,
-          allowMissingSkipBaseline = resume,
+          allowMissingSkipBaseline = resume && mode == rule.policy.mode,
           reviewAmbiguous = version => { ambiguous += version; () }
         )
+        val (change, feedGap) =
+          try skipGapPlan(log, rule.policy.mode)(plan)
+          catch {
+            case change: DeltaSourceChanges.ReadContractChange
+                if rule.policy.mode == "cdf" && changeFeedToggled(log, change.version) &&
+                  !CdfChangePropagation.logHasCdf(log) =>
+              throw disabled(log, name, Some(view), "retry the refresh")
+          }
         val unproved = ambiguous.result()
-        plans += name -> change
+        // Only normal collection or a re-cut may consume this interval; the log proof here only reviews resets.
+        if (!feedGap) plans += name -> change
         change.overwrites.lastOption.foreach { reset =>
           val entry = entries.find(_.get("name").asText() == name).get
           val prior = point(spark, view, from, entry, rule, winner, provenExact = false)
@@ -2406,6 +2424,18 @@ private[commands] object DeltaInputs extends Logging {
   /** A skipping input re-cut at its current snapshot, and what the re-cut kept of its accepted rows. */
   private final case class Recut(point: Point, kept: Option[ObjectNode])
 
+  // A re-enabled feed cannot describe writes made while it was off. Only the log reader can prove the skipping
+  // interval across a feed toggle; it still validates every commit, including any other read-contract changes.
+  private def skipGapPlan(log: DeltaLog, mode: String)(
+      plan: String => DeltaSourceChanges.Plan
+  ): (DeltaSourceChanges.Plan, Boolean) =
+    try plan(mode) -> false
+    catch {
+      case change: DeltaSourceChanges.ReadContractChange
+          if mode == "cdf" && CdfChangePropagation.logHasCdf(log) && changeFeedToggled(log, change.version) =>
+        plan("log") -> true
+    }
+
   /** The skipping input `old` re-cut at `source`, its current snapshot. Its compensation carries forward, with that of
     * every change commit it skipped since `old` whose files remain, so it reads the rows it accepted without reading a
     * file it appended. A copy of the input becomes such a compensation exactly where the files of every append since it
@@ -2429,23 +2459,32 @@ private[commands] object DeltaInputs extends Logging {
       else
         Some(
           Try(
-            DeltaSourceChanges.plan(
+            skipGapPlan(log, old.rule.policy.mode) { mode =>
+              DeltaSourceChanges.plan(
               log,
               old.source.tableId,
               old.source.version,
               source.version,
-              old.rule.policy.mode,
+              mode,
               skip = true,
               managed = false,
               old.rule.read,
               verify = false,
-              allowMissingSkipBaseline = resume
+              allowMissingSkipBaseline = resume && mode == old.rule.policy.mode
             )
+            }
           )
         )
     val (readable, unread, unreadCount, acceptedCommits, unknownGap) = gap match {
-      case Some(Success(plan)) =>
+      case Some(Success((plan, feedGap))) =>
         val (readable, skipped) = plan.readableSkipped
+        if (feedGap && skipped.nonEmpty)
+          throw new OpenIvmInputRebaselineRequiredException(
+            view,
+            s"Materialized view $view cannot reconstruct input $name across its change feed gap: skipped " +
+              s"changes at versions ${skipped.mkString(", ")} are unreadable. Restore the missing Delta files and " +
+              "retry. No source cursor or target rows were advanced."
+          )
         val accepted            = plan.accepted.map { case (from, to) => to - from + 1L }.sum
         (Some(readable), skipped, skipped.size.toLong, accepted, false)
       case Some(Failure(failure)) if resume && CdfChangeAvailability.isChangeDataUnavailable(failure) =>
@@ -2958,11 +2997,7 @@ private[commands] object DeltaInputs extends Logging {
             case None =>
               OpenIvmInputRebaselineRequiredException.resumeAdvice(view).stripSuffix(".")
           }
-        throw new ChangeFeedDisabled(
-          s"The change data feed of Delta input ${s.name} of materialized view $view is disabled, so no refresh can " +
-            s"read its changes. After ALTER TABLE delta.`${s.dataPath}` SET TBLPROPERTIES " +
-            s"('delta.enableChangeDataFeed' = 'true'), $next. No source cursor or target rows were advanced."
-        )
+        throw disabled(log, s.name, Some(view), next)
       }
       s.name -> log
     }.toMap
