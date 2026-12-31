@@ -2379,6 +2379,17 @@ reports that outcome. An unchanged no-op reports `create_already_exists` with
 null ID and reason. Result rows work with telemetry disabled; policies and
 resumption behavior are unchanged.
 
+An identical CDF-mode CREATE can also finish an initial load after a driver dies
+between its Delta commit and catalog publication. Before committing, OpenIVM
+durably records the declaration and execution settings, table identity, source
+cut, transaction identity, planned actions, and preceding commit hashes. A cold
+retry verifies that evidence and keeps the original rows, Delta ID and version,
+and input frontier; it does not rerun the query to choose another result. Missing
+or different evidence, a different declaration, or a changed target fails closed
+with `OPENIVM_CREATE_NOT_ADOPTED`. A client query hash alone never replaces this
+proof. Older interrupted loads without the precommit proof retain their existing
+recovery restrictions.
+
 In DML-intercept mode with the RocksDB catalog, or with the Delta catalog and
 state synchronization, the binding of an `INCREMENTAL STRICT` refresh also
 covers the staging records its view has consumed. A refresh publishes the

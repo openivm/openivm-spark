@@ -6582,15 +6582,20 @@ case class CreateMaterializedViewCommand(
       if (!replacingTarget && archived.isEmpty && recovery.isEmpty && DeltaTable.isDeltaTable(spark, dataLocation))
         Some(DeltaTableVersion.requireSnapshot(spark, dataLocation))
       else None
+    val stagedRecovery = existingLoad
+      .filter { target =>
+        !reservationProof.recorded && target.metadata.configuration.contains(CreateRecoveryProof.StagedKey)
+      }
+      .map(reservationProof.verifyStaged)
     val reservedTarget = existingLoad.exists(_.metadata.configuration.contains(ReservedCreate.Key))
-    if (skipCreate && existingLoad.nonEmpty && !reservedTarget && !reservationProof.recorded)
+    if (skipCreate && existingLoad.nonEmpty && !reservedTarget && !reservationProof.recorded && stagedRecovery.isEmpty)
       throw new org.openivm.spark.common.OpenIvmCreateNotAdoptedException(
         sqlIdent(name),
         dataLocation,
         "proof",
         s"Missing the original CREATE proof for the Delta data at $dataLocation; keeping the unreserved generation"
       )
-    if (reservedTarget && !reservationProof.recorded) {
+    if (reservedTarget && !reservationProof.recorded && stagedRecovery.isEmpty) {
       require(skipCreate && ifNotExists, "Only the original CREATE IF NOT EXISTS can rebuild reserved data")
       val cut = CdfCreateSnapshots.capture(spark, qualNames, qualSchemas, pinBinding.resolvedPins, physicalInitialPlan)
       val scope = DeltaInputPlan.batch(spark, name, originalQueryText, analyzed, cut, sourceRules)
@@ -6604,7 +6609,7 @@ case class CreateMaterializedViewCommand(
         reservationProof.reservation(scope.digest)
       )
     }
-    if (!replacingTarget && !reservedTarget)
+    if (!replacingTarget && !reservedTarget && stagedRecovery.isEmpty)
       discardStaleLoad(spark, name, dataIdent, dataLocation, qualNames, fingerprint).foreach { change =>
         profile.appendStep("create_rebuild_stale_load", change.detail, 0L)
         logWarning(
@@ -6614,7 +6619,7 @@ case class CreateMaterializedViewCommand(
       }
     // The binding this declaration would certify if it reused the load: the same name, query, definition
     // identity and parents that publication binds. Another declaration cannot adopt the load.
-    if (!replacingTarget && !reservedTarget)
+    if (!replacingTarget && !reservedTarget && stagedRecovery.isEmpty)
       reclaimInterruptedCreate(
         spark,
         name,
@@ -6986,7 +6991,7 @@ case class CreateMaterializedViewCommand(
         !replacingTarget && propagation.mode == ChangeFeedMode.Cdf &&
         RefreshEvidence.viewDefinitions(analyzed).isDefined
       )
-        Map(CreateRecoveryProof.RequiredKey -> "true")
+        Map(CreateRecoveryProof.RequiredKey -> "true", CreateRecoveryProof.StagedKey -> "true")
       else Map.empty[String, String]
     val nonce = if (StreamingDependencyWitness.configured(spark)) Some(UUID.randomUUID().toString) else None
     val createBinding =
@@ -7145,9 +7150,13 @@ case class CreateMaterializedViewCommand(
     // Delta identity of the backing table this operation actually wrote, used
     // to prove the catalog registration resolved to that exact table.
     var writtenDataTableId: Option[String] = None
-    var createReceipt                      = Option.empty[CreateCommitReceipt]
+    var createReceipt                      = stagedRecovery
+    val receiptToken =
+      if (stagedRecovery.isDefined)
+        existingLoad.get.metadata.configuration(CreateCommitReceipt.TokenKey)
+      else createWriteToken
     def verifyWrittenCommit(): Unit =
-      createReceipt.foreach(CreateCommitReceipt.verify(spark, dataLocation, createWriteToken, _))
+      createReceipt.foreach(CreateCommitReceipt.verify(spark, dataLocation, receiptToken, _))
     var provenLoad                              = Option.empty[(String, Long)]
     var createdPublicView: Option[CatalogTable] = None
     var publicationCommitted                    = false
@@ -7445,7 +7454,7 @@ case class CreateMaterializedViewCommand(
                     val deferCompaction =
                       !gridInitialLoad && !clocked.exists(p => CalendarKeyed.projectsClock(p.plan)) &&
                         CreateLoadCompaction.applies(spark, dataTableProps, layoutClause)
-                    def writeData(): DataFrame = {
+                    def performWrite(): DataFrame = {
                       if (!skipCreate) declareSchema.foreach { ddl =>
                         spark.sql(ddl)
                         sqlLog.recordExecutedStatement(ddl)
@@ -7467,7 +7476,8 @@ case class CreateMaterializedViewCommand(
                             effectiveClusterCols.getOrElse(Nil),
                             requiredColumns,
                             reservationProof.reservation(DeltaInputs.definition(watermarkProps)),
-                            createBinding
+                            createBinding,
+                            createProof
                           )
                         } else spark.sql(loadSql)
                       }
@@ -7477,6 +7487,13 @@ case class CreateMaterializedViewCommand(
                         sqlLog.recordExecutedStatement(ddl)
                       }
                       load
+                    }
+                    def writeData(): DataFrame = createProof match {
+                      case Some(proof) if !skipCreate =>
+                        proof.writing(stagedLoad.fold(dataLocation)(_.toString), createWriteToken) {
+                          performWrite()
+                        }
+                      case _ => performWrite()
                     }
                     val dataWriteOutcome =
                       try {
