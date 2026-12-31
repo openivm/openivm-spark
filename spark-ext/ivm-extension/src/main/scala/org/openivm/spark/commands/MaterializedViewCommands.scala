@@ -3248,11 +3248,31 @@ private[commands] object MvCommandHelper {
       dataIdent: TableIdentifier,
       location: String,
       own: Boolean = false,
-      includeNested: Boolean = false
+      includeNested: Boolean = false,
+      allowedOwnerIdentity: Option[String] = None,
+      allowedOwnerLocation: Option[String] = None
   ): Boolean = {
     val hconf                            = spark.sessionState.newHadoopConf()
     def qualified(p: Path): java.net.URI = p.getFileSystem(hconf).makeQualified(p).toUri.normalize()
-    val target                           = qualified(new Path(location))
+    require(allowedOwnerIdentity.isDefined == allowedOwnerLocation.isDefined, "Incomplete CREATE owner identity")
+    val allowedOwner = for {
+      identity <- allowedOwnerIdentity
+      ownerPath <- allowedOwnerLocation
+      meta <- MvCatalog.lookupForRelation(spark, name)
+      if meta.properties.get(MvMetadata.DefinitionIdentityKey).contains(identity)
+      if qualified(new Path(meta.location)) == qualified(new Path(ownerPath))
+      registered = if (meta.usesBackingDataTable) dataTableId(name) else name
+      if Try(SessionCatalogLookup.getTableMetadata(spark, registered).storage.locationUri.exists(uri =>
+           qualified(new Path(uri)) == qualified(new Path(ownerPath))
+         )).getOrElse(false)
+    } yield meta
+    val allowOwnRegistration = own && (allowedOwnerIdentity.isEmpty || allowedOwner.nonEmpty)
+    def isAllowedOwner(meta: MvMetadata): Boolean =
+      allowedOwner.exists(owner =>
+        meta.name == owner.name && meta.location == owner.location &&
+          meta.properties.get(MvMetadata.DefinitionIdentityKey) == owner.properties.get(MvMetadata.DefinitionIdentityKey)
+      )
+    val target = qualified(new Path(location))
     def claims(path: Path): Boolean = {
       val other = qualified(path)
       def ancestor(a: java.net.URI, b: java.net.URI): Boolean =
@@ -3266,7 +3286,7 @@ private[commands] object MvCommandHelper {
     val catalog        = spark.sharedState.externalCatalog
     val ownDatabase    = dataIdent.database.getOrElse(spark.catalog.currentDatabase)
     def isOwn(db: String, table: String) =
-      own && targetCatalog.equalsIgnoreCase(sessionCatalog) &&
+      allowOwnRegistration && targetCatalog.equalsIgnoreCase(sessionCatalog) &&
         db.equalsIgnoreCase(ownDatabase) && table.equalsIgnoreCase(dataIdent.table)
     def hasRegistration = catalog.listDatabases().exists { db =>
       catalog.listTables(db).exists { table =>
@@ -3304,10 +3324,11 @@ private[commands] object MvCommandHelper {
         }
     }
     val claimed =
-      (!(own && name == dataIdent) && MvCatalog.relationExists(spark, name.quotedString)) ||
-        (!own && MvCatalog.relationExists(spark, dataIdent.quotedString)) ||
-        MvCatalog.lookupForRelation(spark, name).isDefined ||
-        MvCatalog.list(spark).exists(m => claims(new Path(m.location))) || hasRegistration ||
+      (MvCatalog.relationExists(spark, name.quotedString) &&
+        !(allowOwnRegistration && name == dataIdent) && allowedOwner.isEmpty) ||
+        (!allowOwnRegistration && MvCatalog.relationExists(spark, dataIdent.quotedString)) ||
+        MvCatalog.lookupForRelation(spark, name).exists(meta => !isAllowedOwner(meta)) ||
+        MvCatalog.list(spark).exists(m => claims(new Path(m.location)) && !isAllowedOwner(m)) || hasRegistration ||
         hasOtherCatalogRegistration
     !claimed
   }
@@ -7471,8 +7492,18 @@ case class CreateMaterializedViewCommand(
                       // The CREATE's own session: the load's write settings reach no other statement.
                       val load = MvCommandHelper.withSessionConf(spark, WriteSizing.loadConf(spark, dataTableProps)) {
                         if (skipCreate) {
+                          val replacingOwner = preparedReplacement.flatMap(_.retiringPair)
                           require(
-                            unclaimedCreateData(spark, name, dataIdent, dataLocation, includeNested = true),
+                            unclaimedCreateData(
+                              spark,
+                              name,
+                              dataIdent,
+                              dataLocation,
+                              own = replacingOwner.nonEmpty,
+                              includeNested = true,
+                              allowedOwnerIdentity = replacingOwner.map(_.ownerIdentity),
+                              allowedOwnerLocation = replacingOwner.map(_.pair.parent.path)
+                            ),
                             "Reserved CREATE location is claimed"
                           )
                           ReservedCreate.write(
