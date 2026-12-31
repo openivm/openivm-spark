@@ -216,17 +216,28 @@ final class RefreshProfile private (
     * CREATE publishes earlier, and a query-log-only collector never flushes profile rows.
     */
   private[commands] def recordEvidence(detail: String): Unit =
+    recordReceipt(
+      RefreshProfileCatalog.EvidenceStep,
+      detail,
+      bufferWithProfile = active && mode == RefreshProfile.Mode.Refresh
+    )
+
+  // A refused reset raises an exception before publication. Its acceptance token must be readable immediately.
+  private[commands] def recordNow(stepName: String, detail: String): Unit =
+    recordReceipt(stepName, detail, bufferWithProfile = false)
+
+  private def recordReceipt(stepName: String, detail: String, bufferWithProfile: Boolean): Unit =
     if (evidence) {
       val row = RefreshProfileRow(
         refreshId,
         viewName,
         new Timestamp(System.currentTimeMillis()),
         stepOrder.getAndIncrement(),
-        RefreshProfileCatalog.EvidenceStep,
+        stepName,
         0L,
         detail
       )
-      if (active && mode == RefreshProfile.Mode.Refresh) buffer += row
+      if (bufferWithProfile) buffer += row
       else
         try RefreshProfileCatalog.record(spark, Seq(row))
         catch { case NonFatal(error) => RefreshPerfBridge.logProfileFailure(refreshId, viewName, error) }
