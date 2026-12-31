@@ -2753,7 +2753,8 @@ object OpenIvmStateSync {
         generation.flatMap { name =>
           val mutationGeneration = OpenIvmStateBarrier.currentMutationGeneration(spark)
           if (
-            incremental && confirmedGeneration(OpenIvmStateBarrier.root(spark), qualifiedUri).exists(_.generation == name)
+            incremental && confirmedGeneration(OpenIvmStateBarrier.root(spark), qualifiedUri)
+              .exists(_.generation == name)
           )
             Some(CommittedCut(name, mutationGeneration, stores, None))
           else if (!incremental)
