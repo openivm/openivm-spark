@@ -67,7 +67,7 @@ class RangeOutputRegionSpec extends IvmParitySpecBase("range-output-region") wit
         if (plan.children.size == 1) rowMetric(plan.children.head) else None
       }
     def register(id: Long, plan: SparkPlanInfo): Unit = {
-      if (plan.nodeName == "Window" && plan.simpleString.contains("active"))
+      if (Set("Window", "RepairWindow")(plan.nodeName) && plan.simpleString.contains("active"))
         plan.children.headOption.flatMap(rowMetric).foreach(metric => observed.add(id -> metric))
       plan.children.foreach(register(id, _))
     }
