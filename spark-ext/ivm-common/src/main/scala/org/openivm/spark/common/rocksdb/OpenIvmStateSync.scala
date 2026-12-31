@@ -649,11 +649,11 @@ object OpenIvmStateSync {
 
   private val MaxPrunedPerPublish = 25
 
-  private val restoreStates = new ConcurrentHashMap[String, CompletableFuture[Unit]]()
+  private val restoreStates  = new ConcurrentHashMap[String, CompletableFuture[Unit]]()
   private val refreshOnRetry = ConcurrentHashMap.newKeySet[String]()
   private val dirtyRestores  = ConcurrentHashMap.newKeySet[String]()
-  private val backupStates  = new ConcurrentHashMap[String, BackupState]()
-  private val legacyDrops   = new ConcurrentHashMap[BackupState, LegacyDrop]()
+  private val backupStates   = new ConcurrentHashMap[String, BackupState]()
+  private val legacyDrops    = new ConcurrentHashMap[BackupState, LegacyDrop]()
   @volatile private var backupPassHookForTesting: (String, SparkSession, String) => Unit       = null
   @volatile private var stateSyncKeyHookForTesting: (SparkSession, String) => String           = null
   @volatile private var stateSyncUriHookForTesting: SparkSession => Option[String]             = null
@@ -1438,8 +1438,7 @@ object OpenIvmStateSync {
                 adoptedUpload(root, uri)
               )
             catch {
-              case refused: StateSyncWriterException
-                  if refused.errorClass == StateSyncWriterException.StaleState =>
+              case refused: StateSyncWriterException if refused.errorClass == StateSyncWriterException.StaleState =>
                 invalidateRestoreAfterStaleRetry(spark)
                 throw refused
             }
@@ -1535,8 +1534,7 @@ object OpenIvmStateSync {
               adoptedUpload(root, uri)
             )
           catch {
-            case refused: StateSyncWriterException
-                if refused.errorClass == StateSyncWriterException.StaleState =>
+            case refused: StateSyncWriterException if refused.errorClass == StateSyncWriterException.StaleState =>
               invalidateRestoreAfterStaleRetry(spark)
               throw refused
           }
@@ -1560,8 +1558,7 @@ object OpenIvmStateSync {
             case failure: Throwable =>
               lease.release()
               failure match {
-                case refused: StateSyncWriterException
-                    if refused.errorClass == StateSyncWriterException.StaleState =>
+                case refused: StateSyncWriterException if refused.errorClass == StateSyncWriterException.StaleState =>
                   invalidateRestoreAfterStaleRetry(spark)
                 case _ => ()
               }

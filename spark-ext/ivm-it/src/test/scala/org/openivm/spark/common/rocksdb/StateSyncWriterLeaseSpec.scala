@@ -67,8 +67,8 @@ class StateSyncWriterLeaseSpec extends IvmParitySpecBase("state-sync-writer-leas
   import StateSyncWriterException._
 
   override protected def extraSparkConf: Map[String, String] = Map(
-    FeatureGate.StateSyncUriKey            -> new File(warehouseDir, "wl-default").getAbsoluteFile.toURI.toString,
-    FeatureGate.StateSyncAsyncEnabledKey   -> "false",
+    FeatureGate.StateSyncUriKey          -> new File(warehouseDir, "wl-default").getAbsoluteFile.toURI.toString,
+    FeatureGate.StateSyncAsyncEnabledKey -> "false",
     FeatureGate.StateSyncIncrementalEnabledKey ->
       Option(System.getenv("OPENIVM_TEST_STATE_SYNC_INCREMENTAL_ENABLED")).getOrElse("false"),
     FeatureGate.StateSyncWriterLeaseTtlKey -> "2s"
@@ -377,10 +377,15 @@ class StateSyncWriterLeaseSpec extends IvmParitySpecBase("state-sync-writer-leas
       sql(s"CREATE TABLE $source (id INT) USING DELTA")
       sql(s"INSERT INTO $source VALUES (1)")
       sql(s"CREATE MATERIALIZED VIEW $view AS SELECT id FROM $source").collect()
-      val restored = commits(root).last.stripSuffix(".commit")
       OpenIvmStateSync.releaseWriterLeases(None)
+      OpenIvmRocksDBRegistry.closeAll()
+      deleteDir(new File(warehouseDir, "_openivm"))
+      OpenIvmStateSync.resetForTesting()
+      OpenIvmStateSync.setStateSyncUriHookForTesting(_ => Some(root.toUri.toString))
+      OpenIvmStateSync.maybeRestore(spark)
+      val restored        = commits(root).last.stripSuffix(".commit")
       val firstGeneration = publishSuccessor(root, incremental)
-      val objectName = if (incremental) OpenIvmIncrementalSnapshot.ManifestName else "snapshot.zip"
+      val objectName      = if (incremental) OpenIvmIncrementalSnapshot.ManifestName else "snapshot.zip"
       Files.isRegularFile(
         root.resolve(".openivm-state-sync").resolve("snapshots").resolve(firstGeneration).resolve(objectName)
       ) shouldBe true
@@ -396,7 +401,7 @@ class StateSyncWriterLeaseSpec extends IvmParitySpecBase("state-sync-writer-leas
       spark.table(source).count() shouldBe 1L
 
       val secondGeneration = new java.util.concurrent.atomic.AtomicReference[String]()
-      val published       = new java.util.concurrent.atomic.AtomicBoolean(false)
+      val published        = new java.util.concurrent.atomic.AtomicBoolean(false)
       OpenIvmStateSync.setBeforeWriterAcquireHookForTesting { () =>
         if (published.compareAndSet(false, true)) secondGeneration.set(publishSuccessor(root, incremental))
         ()
@@ -404,10 +409,10 @@ class StateSyncWriterLeaseSpec extends IvmParitySpecBase("state-sync-writer-leas
       val second =
         try refusal(sql(statement).collect())
         finally OpenIvmStateSync.setBeforeWriterAcquireHookForTesting(null)
-      published.get shouldBe true
       second.errorClass shouldBe StaleState
       second.sqlState shouldBe "40001"
       second.retryable shouldBe true
+      published.get shouldBe true
       second.getMessage should include(secondGeneration.get())
       commits(root).last shouldBe s"${secondGeneration.get()}.commit"
       spark.table(source).count() shouldBe 1L
@@ -429,8 +434,8 @@ class StateSyncWriterLeaseSpec extends IvmParitySpecBase("state-sync-writer-leas
       OpenIvmStateSync.releaseWriterLeases(None)
       // Between this application's check and its takeover, the writer it replaces publishes once more.
       val incremental = FeatureGate.stateSyncIncrementalEnabled(spark)
-      val published = new java.util.concurrent.atomic.AtomicBoolean(false)
-      val next       = new java.util.concurrent.atomic.AtomicReference[String]()
+      val published   = new java.util.concurrent.atomic.AtomicBoolean(false)
+      val next        = new java.util.concurrent.atomic.AtomicReference[String]()
       OpenIvmStateSync.setBeforeWriterAcquireHookForTesting { () =>
         if (published.compareAndSet(false, true)) {
           next.set(publishSuccessor(root, incremental))
