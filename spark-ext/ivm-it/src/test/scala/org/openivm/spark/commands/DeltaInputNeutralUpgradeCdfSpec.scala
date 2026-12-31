@@ -36,6 +36,7 @@ class DeltaInputNeutralUpgradeCdfSpec extends IvmParitySpecBase("delta-input-neu
       .addColumn(StructField("id", LongType, nullable = false, identity))
       .addColumn("v", IntegerType)
       .property("delta.enableChangeDataFeed", "true")
+      .property("delta.feature.identityColumns", "supported")
       .execute()
     val snapshot = log(table).update()
     snapshot.metadata.schema("id").metadata.contains("delta.identity.start") shouldBe true

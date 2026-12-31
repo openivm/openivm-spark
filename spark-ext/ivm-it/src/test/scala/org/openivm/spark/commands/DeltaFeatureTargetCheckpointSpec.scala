@@ -80,7 +80,11 @@ class DeltaFeatureTargetCheckpointSpec extends IvmParitySpecBase("delta-feature-
       if (i == 0) restartSpark(extraSparkConf)
       sql(create).collect()
       sql(s"REFRESH MATERIALIZED VIEW $view").collect()
-      assertMvCorrect(view, s"$body UNION ALL SELECT 3 AS id, 30 AS v")
+      withClue(
+        s"$view target=${mvDataVersion(view)} rows=${spark.table(view).collect().toSeq} source=${spark.table(source).collect().toSeq}"
+      ) {
+        assertMvCorrect(view, s"$body UNION ALL SELECT 3 AS id, 30 AS v")
+      }
       val feed = spark.read
         .format("delta")
         .option("readChangeFeed", "true")
