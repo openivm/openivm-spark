@@ -368,7 +368,7 @@ class StateSyncWriterLeaseSpec extends IvmParitySpecBase("state-sync-writer-leas
     }
   }
 
-  it("repeats the stale refusal after a shared root advances under V2 and V3") {
+  it("restores on retry after a shared root advances and survives a second race under V2 and V3") {
     val incremental = FeatureGate.stateSyncIncrementalEnabled(spark)
     val format      = if (incremental) "v3" else "v2"
     withRoot(s"stale-$format") { root =>
@@ -379,10 +379,10 @@ class StateSyncWriterLeaseSpec extends IvmParitySpecBase("state-sync-writer-leas
       sql(s"CREATE MATERIALIZED VIEW $view AS SELECT id FROM $source").collect()
       val restored = commits(root).last.stripSuffix(".commit")
       OpenIvmStateSync.releaseWriterLeases(None)
-      val next       = publishSuccessor(root, incremental)
+      val firstGeneration = publishSuccessor(root, incremental)
       val objectName = if (incremental) OpenIvmIncrementalSnapshot.ManifestName else "snapshot.zip"
       Files.isRegularFile(
-        root.resolve(".openivm-state-sync").resolve("snapshots").resolve(next).resolve(objectName)
+        root.resolve(".openivm-state-sync").resolve("snapshots").resolve(firstGeneration).resolve(objectName)
       ) shouldBe true
 
       val statement = s"INSERT INTO $source VALUES (2)"
@@ -390,18 +390,34 @@ class StateSyncWriterLeaseSpec extends IvmParitySpecBase("state-sync-writer-leas
       first.errorClass shouldBe StaleState
       first.sqlState shouldBe "40001"
       first.retryable shouldBe true
-      first.getMessage should include(next)
+      first.getMessage should include(firstGeneration)
       first.getMessage should include(restored)
-      commits(root).last shouldBe s"$next.commit"
+      commits(root).last shouldBe s"$firstGeneration.commit"
       spark.table(source).count() shouldBe 1L
 
-      val retry = refusal(sql(statement).collect())
-      retry.errorClass shouldBe StaleState
-      retry.sqlState shouldBe "40001"
-      retry.retryable shouldBe true
-      retry.getMessage should include(next)
-      commits(root).last shouldBe s"$next.commit"
+      val secondGeneration = new java.util.concurrent.atomic.AtomicReference[String]()
+      val published       = new java.util.concurrent.atomic.AtomicBoolean(false)
+      OpenIvmStateSync.setBeforeWriterAcquireHookForTesting { () =>
+        if (published.compareAndSet(false, true)) secondGeneration.set(publishSuccessor(root, incremental))
+        ()
+      }
+      val second =
+        try refusal(sql(statement).collect())
+        finally OpenIvmStateSync.setBeforeWriterAcquireHookForTesting(null)
+      published.get shouldBe true
+      second.errorClass shouldBe StaleState
+      second.sqlState shouldBe "40001"
+      second.retryable shouldBe true
+      second.getMessage should include(secondGeneration.get())
+      commits(root).last shouldBe s"${secondGeneration.get()}.commit"
       spark.table(source).count() shouldBe 1L
+      newestRecord(root).held shouldBe false
+
+      sql(statement).collect()
+      spark.table(source).count() shouldBe 2L
+      refreshMv(view)
+      assertMvCorrect(view, s"SELECT id FROM $source")
+      commits(root).last.stripSuffix(".commit") should be > secondGeneration.get()
     }
   }
 

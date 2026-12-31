@@ -650,6 +650,8 @@ object OpenIvmStateSync {
   private val MaxPrunedPerPublish = 25
 
   private val restoreStates = new ConcurrentHashMap[String, CompletableFuture[Unit]]()
+  private val refreshOnRetry = ConcurrentHashMap.newKeySet[String]()
+  private val dirtyRestores  = ConcurrentHashMap.newKeySet[String]()
   private val backupStates  = new ConcurrentHashMap[String, BackupState]()
   private val legacyDrops   = new ConcurrentHashMap[BackupState, LegacyDrop]()
   @volatile private var backupPassHookForTesting: (String, SparkSession, String) => Unit       = null
@@ -1424,16 +1426,23 @@ object OpenIvmStateSync {
             val namespace = new Path(uri)
             val fs        = namespace.getFileSystem(spark.sessionState.newHadoopConf())
             val committed = committedGenerations(fs, namespace)
-            requireWriterLineage(
-              fs,
-              namespace,
-              uri,
-              lease,
-              lineage(root, uri),
-              committed,
-              writing = false,
-              adoptedUpload(root, uri)
-            )
+            try
+              requireWriterLineage(
+                fs,
+                namespace,
+                uri,
+                lease,
+                lineage(root, uri),
+                committed,
+                writing = false,
+                adoptedUpload(root, uri)
+              )
+            catch {
+              case refused: StateSyncWriterException
+                  if refused.errorClass == StateSyncWriterException.StaleState =>
+                invalidateRestoreAfterStaleRetry(spark)
+                throw refused
+            }
           }
         }
       }
@@ -1514,16 +1523,23 @@ object OpenIvmStateSync {
           val fs        = namespace.getFileSystem(spark.sessionState.newHadoopConf())
           lease.requireAvailable()
           val committed = committedGenerations(fs, namespace)
-          requireWriterLineage(
-            fs,
-            namespace,
-            uri,
-            lease,
-            lineage(root, uri),
-            committed,
-            writing = false,
-            adoptedUpload(root, uri)
-          )
+          try
+            requireWriterLineage(
+              fs,
+              namespace,
+              uri,
+              lease,
+              lineage(root, uri),
+              committed,
+              writing = false,
+              adoptedUpload(root, uri)
+            )
+          catch {
+            case refused: StateSyncWriterException
+                if refused.errorClass == StateSyncWriterException.StaleState =>
+              invalidateRestoreAfterStaleRetry(spark)
+              throw refused
+          }
           val acquireHook = beforeWriterAcquireHookForTesting
           if (acquireHook != null) acquireHook()
           lease.acquire(committed.sorted.lastOption)
@@ -1543,6 +1559,12 @@ object OpenIvmStateSync {
           catch {
             case failure: Throwable =>
               lease.release()
+              failure match {
+                case refused: StateSyncWriterException
+                    if refused.errorClass == StateSyncWriterException.StaleState =>
+                  invalidateRestoreAfterStaleRetry(spark)
+                case _ => ()
+              }
               throw failure
           }
           OpenIvmRocksDBRegistry.installSessionEndHooks(spark)
@@ -1550,6 +1572,7 @@ object OpenIvmStateSync {
         }
       }
     }
+    markRestoreDirty(spark)
     binding
   }
 
@@ -1722,6 +1745,59 @@ object OpenIvmStateSync {
     state
   }
 
+  private def restoreStateKey(spark: SparkSession, uri: String): String =
+    s"${spark.sparkContext.applicationId}|${effectiveStateSyncKey(spark, uri)}"
+
+  private def invalidateRestoreAfterStaleRetry(spark: SparkSession): Unit =
+    configuredStateSyncUri(spark).foreach { uri =>
+      val key = restoreStateKey(spark, uri)
+      if (!dirtyRestores.contains(key)) {
+        val prior = restoreStates.get(key)
+        if (
+          prior != null && prior.isDone && !prior.isCompletedExceptionally &&
+          restoreStates.remove(key, prior)
+        ) refreshOnRetry.add(key)
+      }
+    }
+
+  private def markRestoreDirty(spark: SparkSession): Unit =
+    configuredStateSyncUri(spark).foreach(uri => dirtyRestores.add(restoreStateKey(spark, uri)))
+
+  /** Replaces only a clean application's stale local restore. The old tree is retained until the newest committed
+    * snapshot has been installed, so a failed download leaves the previous local state available for another retry.
+    */
+  private def restoreLatestForRetry(spark: SparkSession, uri: String): Unit = {
+    val local     = localRoot(spark)
+    val localPath = local.toPath
+    val parent    = Files.createDirectories(localPath.getParent)
+    val exists    = Files.exists(localPath, java.nio.file.LinkOption.NOFOLLOW_LINKS)
+    if (exists && !Files.isDirectory(localPath, java.nio.file.LinkOption.NOFOLLOW_LINKS))
+      throw new java.io.IOException(s"openivm state-sync: local state root is not a directory: $localPath")
+
+    OpenIvmRocksDBRegistry.closeAllForSparkContext(spark.sparkContext.applicationId)
+    OpenIvmRocksDBRegistry.installSessionEndHooks(spark)
+    val backup =
+      if (exists) {
+        val path = Files.createTempFile(parent, ".openivm-state-retry-", ".tmp")
+        Files.delete(path)
+        Files.move(localPath, path, java.nio.file.StandardCopyOption.ATOMIC_MOVE)
+        Some(path)
+      } else None
+
+    var restored = false
+    try {
+      restoreNow(spark, uri)
+      restored = true
+    } catch {
+      case error: Throwable =>
+        if (Files.exists(localPath, java.nio.file.LinkOption.NOFOLLOW_LINKS)) deleteStagedTree(local)
+        backup.foreach(path => Files.move(path, localPath, java.nio.file.StandardCopyOption.ATOMIC_MOVE))
+        throw error
+    } finally {
+      if (restored) backup.foreach(path => deleteStagedTree(path.toFile))
+    }
+  }
+
   /** Download the remote state tree into the local `_openivm` dir on the first
     * call per Spark application. A failed restore fails the callers sharing it, and the next call retries it. */
   def maybeRestore(spark: SparkSession): Unit = {
@@ -1736,7 +1812,7 @@ object OpenIvmStateSync {
         return
       )
     OpenIvmStateBarrier.register(spark)
-    val key    = s"${spark.sparkContext.applicationId}|${effectiveStateSyncKey(spark, uri)}"
+    val key    = restoreStateKey(spark, uri)
     val waiter = new CompletableFuture[Unit]()
     val prior  = restoreStates.putIfAbsent(key, waiter)
     if (prior != null) {
@@ -1744,14 +1820,18 @@ object OpenIvmStateSync {
       catch { case error: java.util.concurrent.CompletionException => throw error.getCause }
       return
     }
+    val refresh = refreshOnRetry.remove(key)
 
     try {
       OpenIvmStateBarrier.withCapture(spark) {
-        restoreNow(spark, uri)
+        if (refresh) restoreLatestForRetry(spark, uri)
+        else restoreNow(spark, uri)
+        dirtyRestores.remove(key)
       }
       waiter.complete(())
     } catch {
       case error: Throwable =>
+        if (refresh) refreshOnRetry.add(key)
         restoreStates.remove(key, waiter)
         waiter.completeExceptionally(error)
         throw error
@@ -3995,6 +4075,8 @@ object OpenIvmStateSync {
     OpenIvmExecutionSpan.resetStateSyncForTesting()
     stateSyncRequestReceiptHookForTesting = null
     restoreStates.clear()
+    refreshOnRetry.clear()
+    dirtyRestores.clear()
     backupStates.clear()
     legacyDrops.clear()
     destinationLocks.clear()
