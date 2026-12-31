@@ -57,8 +57,10 @@ class DeltaInputNeutralUpgradeCdfSpec extends IvmParitySpecBase("delta-input-neu
   private def expectedRows(ids: Seq[Int]): String =
     ids.map(id => s"SELECT $id AS id, ${id * 10} AS v").mkString(" UNION ALL ")
 
-  private def identityHighWaterMark(table: String): Long =
-    log(table).update().metadata.schema("id").metadata.getLong("delta.identity.highWaterMark")
+  private def identityHighWaterMark(table: String): Long = {
+    val metadata = log(table).update().metadata.schema("id").metadata
+    if (metadata.contains("delta.identity.highWaterMark")) metadata.getLong("delta.identity.highWaterMark") else 0L
+  }
 
   private def advanceIdentityHighWaterMark(table: String, value: Long): Unit = {
     val deltaLog = log(table)
