@@ -554,6 +554,69 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     Link(pairs.map(_._1), pairs.map(_._2), pairs.indices.filterNot(i => pairs(i)._3).toSet)
   }
 
+  // Admission only chooses the scoped planner. It proves the shape again against its bound leaves
+  // before reusing a stored winner, and repairs the partition normally if a winner is missing.
+  def joinedWinner(spark: SparkSession, plan: LogicalPlan, names: Seq[String], changed: String): Boolean =
+    WindowRefreshSources.resolve(spark, names).exists { resolve =>
+      winnerShape(plan, changed, n => if (n.children.isEmpty) resolve(n) else None).isDefined
+    }
+
+  private def winnerShape(
+      root: LogicalPlan,
+      name: String,
+      source: LogicalPlan => Option[String]
+  ): Option[(Attribute, Attribute, Int, Int)] = {
+    def strip(n: LogicalPlan): LogicalPlan = n match {
+      case _ if source(n).isDefined                                           => n
+      case a: SubqueryAlias                                                   => strip(a.child)
+      case Project(fields, child) if fields.forall(_.isInstanceOf[Attribute]) => strip(child)
+      case _                                                                  => n
+    }
+    def fixed(n: LogicalPlan): Boolean = source(strip(n)).exists(_ != name)
+    def above(n: LogicalPlan, key: Attribute, ranked: Window): Boolean = strip(n) match {
+      case Join(l, r, Inner | LeftOuter, Some(on), _)
+          if fixed(r) && stableInput(n) && on.references.intersect(ranked.outputSet).forall(_.semanticEquals(key)) =>
+        above(l, key, ranked)
+      case Filter(test, child) if strip(child) eq ranked =>
+        WindowRankOne.oneRankAttribute(test).exists(_.semanticEquals(ranked.windowExpressions.head.toAttribute))
+      case _ => false
+    }
+    def direct(e: NamedExpression): Expression = e match {
+      case a: Alias => a.child
+      case other    => other
+    }
+    for {
+      project <- Option(root).collect { case p: Project if stableInput(p) => p }
+      w       <- root.collect { case w: Window => w } match { case Seq(w) => Some(w); case _ => None }
+      if w.windowExpressions.size == 1 && (w.windowExpressions.head match {
+        case Alias(WindowExpression(_: RowNumber, _), _) => true
+        case _                                           => false
+      })
+      key <- w.partitionSpec match { case Seq(k: Attribute) if k.dataType == IntegerType => Some(k); case _ => None }
+      order <- w.orderSpec match {
+        case Seq(o) if o.direction == Descending && o.nullOrdering == NullsLast =>
+          Option(o.child).collect { case a: Attribute if a.dataType == IntegerType => a }
+        case _ => None
+      }
+      if !key.semanticEquals(order) && above(project.child, key, w)
+      j <- Option(strip(w.child)).collect { case j: Join if j.joinType == Inner && fixed(j.right) => j }
+      if source(strip(j.left)).contains(name) && strip(j.left).outputSet.contains(order)
+      if j.condition.exists {
+        case EqualTo(a: Attribute, b: Attribute) =>
+          (a.semanticEquals(key) && j.right.outputSet.contains(b)) ||
+          (b.semanticEquals(key) && j.right.outputSet.contains(a))
+        case _ => false
+      }
+      if strip(j.left).outputSet.contains(key) && root.collect { case n if source(n).contains(name) => n }.size == 1
+      fields = project.projectList.map(direct)
+      ki     = fields.indexWhere(_.semanticEquals(key))
+      oi     = fields.indexWhere(_.semanticEquals(order))
+      if ki >= 0 && oi >= 0 && fields.zipWithIndex.forall { case (e, i) =>
+        i == oi || e.references.intersect(w.outputSet).forall(_.semanticEquals(key))
+      }
+    } yield (key, order, ki, oi)
+  }
+
   private def stableInput(node: LogicalPlan): Boolean =
     node.expressions.forall(e =>
       AppendOnlyProjection.rowLocal(e) &&
@@ -4195,25 +4258,6 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       val budget = BroadcastBoundedSides.budget(spark.sessionState.conf, Some(keyBudget(spark.sessionState.conf)))
       if (!appendWinner || dry || extrema.nonEmpty || budget <= 0L || feeds.size != 1) return None
       val (name, feedRows) = feeds.head
-      def strip(n: LogicalPlan): LogicalPlan = n match {
-        case _ if sources.containsKey(n)                                        => n
-        case a: SubqueryAlias                                                   => strip(a.child)
-        case Project(fields, child) if fields.forall(_.isInstanceOf[Attribute]) => strip(child)
-        case _                                                                  => n
-      }
-      def fixed(n: LogicalPlan): Boolean = Option(sources.get(strip(n))).exists(_ != name)
-      def above(n: LogicalPlan, key: Attribute, ranked: Window): Boolean = strip(n) match {
-        case Join(l, r, Inner | LeftOuter, Some(on), _)
-            if fixed(r) && stableInput(n) && on.references.intersect(ranked.outputSet).forall(_.semanticEquals(key)) =>
-          above(l, key, ranked)
-        case Filter(test, child) if strip(child) eq ranked =>
-          WindowRankOne.oneRankAttribute(test).exists(_.semanticEquals(ranked.windowExpressions.head.toAttribute))
-        case _ => false
-      }
-      def direct(e: NamedExpression): Expression = e match {
-        case a: Alias => a.child
-        case other    => other
-      }
       def local(frame: DataFrame, label: String): Option[LocalRelation] = {
         val execution = frame.queryExecution
         SQLExecution.withNewExecutionId(execution, Some(label)) {
@@ -4222,35 +4266,9 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         }
       }
       for {
-        project <- Option(root).collect { case p: Project if stableInput(p) => p }
-        w       <- root.collect { case w: Window => w } match { case Seq(w) => Some(w); case _ => None }
-        if w.windowExpressions.size == 1 && (w.windowExpressions.head match {
-          case Alias(WindowExpression(_: RowNumber, _), _) => true
-          case _                                           => false
-        })
-        key <- w.partitionSpec match { case Seq(k: Attribute) if k.dataType == IntegerType => Some(k); case _ => None }
-        order <- w.orderSpec match {
-          case Seq(o) if o.direction == Descending && o.nullOrdering == NullsLast =>
-            Option(o.child).collect { case a: Attribute if a.dataType == IntegerType => a }
-          case _ => None
-        }
-        if !key.semanticEquals(order) && above(project.child, key, w)
-        j <- Option(strip(w.child)).collect { case j: Join if j.joinType == Inner && fixed(j.right) => j }
-        if sources.get(strip(j.left)) == name && strip(j.left).outputSet.contains(order)
-        if j.condition.exists {
-          case EqualTo(a: Attribute, b: Attribute) =>
-            (a.semanticEquals(key) && j.right.outputSet.contains(b)) ||
-            (b.semanticEquals(key) && j.right.outputSet.contains(a))
-          case _ => false
-        }
-        if strip(j.left).outputSet.contains(key) && root.collect { case n if sources.get(n) == name => n }.size == 1
-        fields = project.projectList.map(direct)
-        ki     = fields.indexWhere(_.semanticEquals(key))
-        oi     = fields.indexWhere(_.semanticEquals(order))
-        if ki >= 0 && oi >= 0 && fields.zipWithIndex.forall { case (e, i) =>
-          i == oi || e.references.intersect(w.outputSet).forall(_.semanticEquals(key))
-        }
-        if project.output.map(a => a.name -> a.dataType) == stored.schema.fields.toSeq.map(f => f.name -> f.dataType)
+        shape <- winnerShape(root, name, n => Option(sources.get(n)))
+        (key, order, ki, oi) = shape
+        if root.output.map(a => a.name -> a.dataType) == stored.schema.fields.toSeq.map(f => f.name -> f.dataType)
         if Set(key.name, order.name).size == 2 && Seq(key, order).forall(a =>
           feedRows.schema.fields.count(f => f.name.equalsIgnoreCase(a.name)) == 1 &&
             feedRows.schema.fields.exists(f => f.name == a.name && f.dataType == a.dataType)

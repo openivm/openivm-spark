@@ -195,9 +195,9 @@ class WindowClusterTargetCdfSpec extends IvmParitySpecBase("window-cluster-targe
     sql(s"INSERT INTO ${prefix}_input VALUES (1,12),(1,13),(2,19)")
     val id =
       sql(s"REFRESH MATERIALIZED VIEW $view EXPECT QUERY HASH '$hash' IF EXISTS").head().getAs[String]("refresh_id")
-    RefreshProfileCatalog.scanAll(spark).filter(_.refreshId == id).map(_.stepName) should contain(
-      "window_appended_winners"
-    )
+    val steps = RefreshProfileCatalog.scanAll(spark).filter(_.refreshId == id).map(_.stepName)
+    steps should contain("window_appended_winners")
+    steps should not contain "generate_refresh_sql.compile"
     assertMvCorrect(view, shapes.head._2)
     assertChanges(mvDataLocation(view), before)
 
