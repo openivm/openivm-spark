@@ -957,7 +957,7 @@ private[common] object RocksDbMvCatalogBackend extends MvCatalogBackend {
           spark,
           OpenIvmStatePaths.sourceDependencyDbPath(spark, source),
           Set(DependentMvsCf),
-          Some("dependent-mvs")
+          Some("dependent-mv-entries")
         )(_.scan(DependentMvsCf, EmptyBytes))
         .getOrElse(Vector.empty)
         .foldLeft(
