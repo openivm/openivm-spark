@@ -206,10 +206,10 @@ private[spark] object MaterializedViewReplacement extends Logging {
           JournalKey        -> encode(before.copy(view = Some(view))),
           KindManaged       -> managed.toString,
           KindWitness       -> StreamingDependencyWitness.configured(spark).toString,
-          KindQuarantine -> quarantine,
+          KindQuarantine    -> quarantine,
           ManagedBase       -> base.toString,
           ManagedReceiptKey -> token,
-          ManagedCommits -> receipt.commits.mkString(",")
+          ManagedCommits    -> receipt.commits.mkString(",")
         )
       )
     )
@@ -441,7 +441,7 @@ private[spark] object MaterializedViewReplacement extends Logging {
         JournalKey        -> encode(before),
         ManagedBase       -> base.toString,
         ManagedReceiptKey -> token,
-        ManagedCommits -> expected.commits.mkString(",")
+        ManagedCommits    -> expected.commits.mkString(",")
       )
     )
     MvCatalog.upsert(spark, pending)
