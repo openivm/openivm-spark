@@ -36,7 +36,8 @@ private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with
       appendedFacts: Boolean,
       scopedRows: Option[DataFrame],
       membershipJoins: Int,
-      snapshot: Option[(DataFrame, DataFrame)]
+      snapshot: Option[(DataFrame, DataFrame)],
+      nativeIdentity: Boolean = false
   )
 
   /** A LEFT JOIN against a single DISTINCT equality key returns exactly one
@@ -322,15 +323,41 @@ private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with
       }
     }
 
+    // When the public projection exposes no fact key, the restored load can
+    // still carry the compiler's hash from the fact scan to openivm_left_key.
+    val identityColumns =
+      if (physicalProjection && !typedReplacement)
+        lineage.toSeq
+          .flatMap(_.hashInputs)
+          .map(name =>
+            parser.parseExpression(name) match {
+              case a: UnresolvedAttribute if a.nameParts.size == 1 => a.nameParts.head
+              case _                                               => return None
+            }
+          )
+      else Seq.empty
+    val rowIdentity = identityColumns.nonEmpty
+    def matchesIdentity(hash: Murmur3Hash, child: LogicalPlan): Boolean = {
+      def scan(p: LogicalPlan): Boolean = p match {
+        case a: SubqueryAlias => scan(a.child)
+        case _                => sourceOf(p).isDefined
+      }
+      rowIdentity && scan(child) && hash.children.size == identityColumns.size &&
+      hash.children.zip(identityColumns).forall {
+        case (a: Attribute, name) => resolver(a.name, name)
+        case _                    => false
+      }
+    }
     def baseAttribute(node: LogicalPlan, key: Attribute): Option[Attribute] =
-      if (sourceOf(node).isDefined) node.output.find(_.exprId == key.exprId)
+      if (sourceOf(node).isDefined) node.output.find(a => !rowIdentity && a.exprId == key.exprId)
       else
         node match {
           case Project(columns, child) =>
             columns.find(_.exprId == key.exprId).flatMap {
-              case Alias(a: Attribute, _) => baseAttribute(child, a)
-              case a: Attribute           => baseAttribute(child, a)
-              case _                      => None
+              case Alias(a: Attribute, _)                                      => baseAttribute(child, a)
+              case Alias(hash: Murmur3Hash, _) if matchesIdentity(hash, child) => Some(key)
+              case a: Attribute                                                => baseAttribute(child, a)
+              case _                                                           => None
             }
           case join: Join if join.left.outputSet.contains(key) => baseAttribute(join.left, key)
           case join: Join if innerBase(join) && join.right.outputSet.contains(key) =>
@@ -418,8 +445,8 @@ private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with
     // when the public query projects only a hash or a cast of the key.
     val physicalKey =
       if (physicalProjection)
-        lineage.flatMap { key =>
-          parser.parseExpression(key.column) match {
+        lineage.flatMap(_.column).flatMap { column =>
+          parser.parseExpression(column) match {
             case attr: UnresolvedAttribute if attr.nameParts.size == 1 => attr.nameParts.headOption
             case _                                                     => None
           }
@@ -452,7 +479,9 @@ private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with
           .filter { a =>
             val group = hasHiddenKey && (hidden.contains(output) || projectedGroup || innerKeys(a.exprId) ||
               laterKeys(a.exprId))
-            val isKey = group || compactBase || joinKeys(a.exprId) || physicalKey.exists(resolver(_, a.name))
+            val isKey =
+              if (rowIdentity) hidden.contains(output)
+              else group || compactBase || joinKeys(a.exprId) || physicalKey.exists(resolver(_, a.name))
             isKey && CdfNetChangeGrouping.lossless(a.dataType)
           }
           .map(output -> _)
@@ -462,9 +491,14 @@ private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with
       .headOption
       .getOrElse(return None)
     // With an INNER JOIN base the native key can be a column of its lookup.
-    val keySource = plan
-      .collectFirst { case node if sourceOf(node).isDefined && node.outputSet.contains(baseKey) => sourceOf(node).get }
-      .getOrElse(return None)
+    val keySource =
+      if (rowIdentity) observed.head
+      else
+        plan
+          .collectFirst {
+            case node if sourceOf(node).isDefined && node.outputSet.contains(baseKey) => sourceOf(node).get
+          }
+          .getOrElse(return None)
     val lookupKey = keySource != observed.head
     // The plan alone decides whether a change can be traced to the rows it moves.
     if (traceOnly)
@@ -653,6 +687,10 @@ private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with
                   else Seq.empty
                 lookupKeys ++ factKeys
             }
+          case project: Project if rowIdentity && key.exprId == baseKey.exprId =>
+            // Evaluate the original hash over both signed images. Equal hashes
+            // always cause replacement of the entire group, including collisions.
+            if (active(observed.head)) Seq(baseProbe(project, key, observed.head)) else Seq.empty
           case Project(columns, child) =>
             val origin = columns.find(_.exprId == key.exprId).get match {
               case Alias(a: Attribute, _) => a
@@ -737,7 +775,8 @@ private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with
           appendFact,
           scopedRows,
           membershipJoins,
-          snapshot
+          snapshot,
+          nativeIdentity = rowIdentity
         )
       )
     }

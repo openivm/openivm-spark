@@ -38,6 +38,31 @@ class SparkRefreshRewriterSpec extends AnyFunSpec with Matchers {
     ) shouldBe None
   }
 
+  it("rebinds a preserved-row hash probe without changing the stored LEFT JOIN identity") {
+    val path     = "/bench/view_delta"
+    val delta    = s"delta.`$path`"
+    val affected = s"WITH openivm_affected AS (SELECT DISTINCT openivm_left_key FROM $delta)"
+    val create   = s"CREATE OR REPLACE TABLE $delta USING DELTA AS SELECT openivm_left_key FROM changes"
+    val delete = s"""MERGE INTO target AS v USING ($affected SELECT * FROM openivm_affected) AS d
+                    |ON d.openivm_left_key <=> v.openivm_left_key WHEN MATCHED THEN DELETE""".stripMargin
+    def scope(expr: String) = {
+      val insert = s"""MERGE INTO target AS v USING ($affected
+                      |SELECT * FROM (SELECT id AS item, hash(`owner`, id) AS openivm_left_key
+                      |FROM `snapshot` openivm_lj_src INNER JOIN openivm_affected openivm_lj_aff
+                      |ON $expr <=> openivm_lj_aff.openivm_left_key) openivm_lj
+                      |WHERE EXISTS (SELECT 1 FROM openivm_affected _d WHERE _d.openivm_left_key <=> openivm_lj.openivm_left_key)
+                      |) AS d ON false WHEN NOT MATCHED THEN INSERT (item) VALUES (d.item)""".stripMargin
+      SparkRefreshRewriter.leftJoinRepairSource(Seq(create, delete, insert), path).flatMap(_.scopedBy("`id`", "`item`"))
+    }
+    val scoped = scope("hash(openivm_lj_src.`owner`, openivm_lj_src.id)").get
+    scoped should include("hash(`owner`, id) AS openivm_left_key")
+    scoped should include("ON openivm_lj_src.`id` <=> openivm_lj_aff.openivm_left_key")
+    scoped should include("_d.openivm_left_key <=> openivm_lj.`item`")
+    scope("openivm_lj_src.`owner`") shouldBe Some(scoped)
+    scope("hash(openivm_lj_src.id, lookup.name)") shouldBe None
+    scope("hash(openivm_lj_src.id, lower(openivm_lj_src.owner))") shouldBe None
+  }
+
   it("encodes target string keys as exact binary literals and refuses invalid UTF-8") {
     for (key <- Seq("", "quote'key", "back\\slash\\n", "München☃")) {
       val bytes   = key.getBytes(java.nio.charset.StandardCharsets.UTF_8)
