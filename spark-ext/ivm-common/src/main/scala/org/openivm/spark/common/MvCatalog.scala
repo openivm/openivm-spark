@@ -770,7 +770,10 @@ private[common] object RocksDbMvCatalogBackend extends MvCatalogBackend {
         .distinct
         .sorted
       // Another command can create the shard and write its load edge after the check above.
-      if (names.nonEmpty) withSourceDependencyDb(spark, sourceTable)(db => putDependents(db, names))
+      if (names.nonEmpty) {
+        ReverseIndexWriteInjection.beforeWrite()
+        withSourceDependencyDb(spark, sourceTable)(db => putDependents(db, names))
+      }
       names
     }
   }
@@ -873,6 +876,7 @@ private[common] object RocksDbMvCatalogBackend extends MvCatalogBackend {
       val legacy =
         if (OpenIvmStatePaths.isExistingDb(OpenIvmStatePaths.sourceDependencyDbPath(spark, sourceTable))) Seq.empty
         else list(spark).filter(_.sourceTables.contains(sourceTable)).map(meta => serializeName(meta.name))
+      ReverseIndexWriteInjection.beforeWrite()
       withSourceDependencyDb(spark, sourceTable) { db =>
         putDependents(db, legacy :+ serializedName, Some(serializedName -> proof))
       }
@@ -887,7 +891,7 @@ private[common] object RocksDbMvCatalogBackend extends MvCatalogBackend {
           spark,
           OpenIvmStatePaths.sourceDependencyDbPath(spark, source),
           Set(DependentMvsCf),
-          Some("dependent-mvs")
+          Some(s"dependent-mv-edge:$reader")
         )(_.get(DependentMvsCf, dependentMvKey(reader)).map(RocksDBCodec.fromUtf8))
         .flatten
 
@@ -899,10 +903,8 @@ private[common] object RocksDbMvCatalogBackend extends MvCatalogBackend {
     val live   = lookup(spark, name).toSeq.flatMap(_.sourceTables).toSet
     sources.distinct.filterNot(live).foreach { source =>
       if (OpenIvmStatePaths.isExistingDb(OpenIvmStatePaths.sourceDependencyDbPath(spark, source))) {
-        withSourceDependencyDb(spark, source) { db =>
-          ReverseIndexWriteInjection.beforeWrite()
-          retire(db, reader, proof, keep = false)
-        }
+        ReverseIndexWriteInjection.beforeWrite()
+        withSourceDependencyDb(spark, source)(db => retire(db, reader, proof, keep = false))
       }
     }
   }
@@ -918,7 +920,6 @@ private[common] object RocksDbMvCatalogBackend extends MvCatalogBackend {
       serializedNames: Seq[String],
       preparation: Option[(String, String)] = None
   ): Unit = {
-    ReverseIndexWriteInjection.beforeWrite()
     db.withSession {
       val missing = serializedNames.distinct.filter(name =>
         !preparation.exists(_._1 == name) && db.get(DependentMvsCf, dependentMvKey(name)).isEmpty
@@ -1060,6 +1061,7 @@ private[common] object RocksDbMvCatalogBackend extends MvCatalogBackend {
     // them against authoritative per-MV metadata, so an interrupted update
     // can leave a harmless extra entry but cannot hide a real dependency.
     newSources.toSeq.sorted.foreach { sourceTable =>
+      ReverseIndexWriteInjection.beforeWrite()
       withSourceDependencyDb(spark, sourceTable)(db => putDependents(db, Seq(serializedName)))
     }
 

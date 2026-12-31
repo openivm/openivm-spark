@@ -97,8 +97,9 @@ class MvCatalogSpec extends AnyFunSpec with BeforeAndAfterAll with BeforeAndAfte
     implicit val executionContext: ExecutionContext = ExecutionContext.global
 
     Seq("create-create", "create-refresh", "refresh-refresh").foreach { shape =>
-      val source   = s"concurrent_${shape.replace('-', '_')}"
-      val existing = sampleMeta(s"${shape}_existing", Seq(source))
+      val key      = shape.replace('-', '_')
+      val source   = s"concurrent_$key"
+      val existing = sampleMeta(s"${key}_existing", Seq(source))
       MvCatalog.upsert(spark, existing)
       val path    = OpenIvmStatePaths.sourceDependencyDbPath(spark, source)
       val entered = new CountDownLatch(1)
@@ -128,8 +129,8 @@ class MvCatalogSpec extends AnyFunSpec with BeforeAndAfterAll with BeforeAndAfte
       timeoutError.condition shouldBe OpenIvmStateLockedException.Busy
       timeoutError.retryable shouldBe true
 
-      val first   = sampleMeta(s"${shape}_first", Seq(source))
-      val second  = sampleMeta(s"${shape}_second", Seq(source))
+      val first   = sampleMeta(s"${key}_first", Seq(source))
+      val second  = sampleMeta(s"${key}_second", Seq(source))
       val start   = new CyclicBarrier(3)
       val started = new CountDownLatch(2)
       def create(meta: MvMetadata): Future[Unit] = Future {
