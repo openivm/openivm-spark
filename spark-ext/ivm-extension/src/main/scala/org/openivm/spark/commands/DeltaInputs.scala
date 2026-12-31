@@ -713,7 +713,8 @@ private[commands] object DeltaInputs extends Logging {
       queryText: String,
       policy: RefreshPolicy,
       existing: Option[MvMetadata],
-      properties: Map[String, String] = Map.empty
+      properties: Map[String, String] = Map.empty,
+      explaining: Boolean = false
   ): Seq[Declaration] = {
     val recorded = existing.map(recordedPolicies)
     val listing  = FeatureGate.deltaInputsSkipChangeCommitsDatabases(spark).nonEmpty
@@ -765,9 +766,13 @@ private[commands] object DeltaInputs extends Logging {
       def servable = signedProgramServes(spark, sql, query, inputs.map(_._1), properties)
       val skipped  = unmanaged.collect { case (name, _, _, _, chosen) if chosen.skip => name }
       val live     = Try(requireLiveInputs(query)).isSuccess
-      if (skipped.nonEmpty && (!live || !declared || (recorded.isEmpty && !servable))) {
+      // EXPLAIN needs the real skipping declarations to report the rejected clock plan, never an exact substitute.
+      val dryClock = explaining && FeatureGate.clockWindowEnabled(spark) && ClockWindow.clocked(query)
+      if (skipped.nonEmpty && (!live || !declared || (recorded.isEmpty && !dryClock && !servable))) {
         refusals.headOption.foreach(refused => throw refused)
-        throw new SkipPlanRequired(skipped, if (!live) "time-travel input" else "no signed Delta input plan")
+        if (!live || !declared)
+          throw new SkipPlanRequired(skipped, if (!live) "time-travel input" else "no signed Delta input plan")
+        throw skipRefusal(spark, query, inputs.map(_._1), skipped, properties)
       }
       if (!live || !declared || (recorded.isEmpty && skipped.isEmpty && !servable)) Nil
       else {
@@ -857,6 +862,36 @@ private[commands] object DeltaInputs extends Logging {
           _.policy.skip
         ))
       }.getOrElse(false)
+
+  def rejectedClock(
+      spark: SparkSession,
+      query: LogicalPlan,
+      inputs: Seq[String],
+      properties: Map[String, String]
+  ): Option[Either[ClockWindow.Refusal, ClockWindow.Admission]] =
+    if (!FeatureGate.clockWindowEnabled(spark) || !ClockWindow.clocked(query)) None
+    else
+      Some(
+        ClockWindow.admit(
+          spark,
+          expanded(query),
+          inputs,
+          refuseOversized = false,
+          properties = properties,
+          maintain = FeatureGate.clockWindowMaintainedReadsEnabled(spark)
+        )
+      ).filter(ClockWindow.refusal(_).isDefined)
+
+  def skipRefusal(
+      spark: SparkSession,
+      query: LogicalPlan,
+      inputs: Seq[String],
+      skipped: Seq[String],
+      properties: Map[String, String]
+  ): SkipPlanRequired = {
+    val why = rejectedClock(spark, query, inputs, properties).flatMap(ClockWindow.refusal)
+    new SkipPlanRequired(skipped, why.fold("no signed Delta input plan")(_.message))
+  }
 
   final class SkipPlanRequired(inputs: Seq[String], reason: String)
       extends IllegalStateException(
@@ -1667,14 +1702,17 @@ private[commands] object DeltaInputs extends Logging {
       val start    = entry.path("version").asLong(-1L)
       val name     = entry.path("name").asText()
       val recorded = entry.path("table_id").asText()
-      cut.sources.find(s => s.name == name && start >= 0L && start <= s.version).foreach { s =>
+      cut.sources.find(s => s.name == name && start >= 0L).foreach { s =>
         val log = cut.verifiedLog(spark, s)
-        // A table dropped and created again has the version the view last read under another table ID.
-        if (recorded != s.tableId)
-          scala.util.Try(log.getSnapshotAt(start).metadata.id).toOption.filter(_ != recorded).foreach { found =>
-            val recreated = new DeltaSourceChanges.RecreatedTable(s.dataPath, start, recorded, found)
+        // A replacement must follow the recorded version. A different ID at a shorter head cannot connect to it.
+        if (recorded != s.tableId) {
+          val at = math.min(start, s.version)
+          val id = if (at == s.version) Some(s.tableId) else Try(log.getSnapshotAt(at).metadata.id).toOption
+          id.filterNot(_ == recorded).foreach { found =>
+            val recreated = new DeltaSourceChanges.RecreatedTable(s.dataPath, at, recorded, found)
             throw view.fold(recreated)(recreated.named(_, name))
           }
+        }
         val read = rules.get(name).flatMap(_.read)
         val cdf  = !rules.get(name).exists(_.policy.mode == "log")
         if (start < s.version)
@@ -1982,7 +2020,12 @@ private[commands] object DeltaInputs extends Logging {
         from.tableId != to.tableId && (from.version >= to.version ||
           !DeltaSourceChanges.replacedFrom(from.tableId, from.version, StatementSnapshots.at(log, to.version)))
       )
-        throw new DeltaSourceChanges.RecreatedTable(to.dataPath, from.version, from.tableId, to.tableId)
+        throw new DeltaSourceChanges.RecreatedTable(
+          to.dataPath,
+          math.min(from.version, to.version),
+          from.tableId,
+          to.tableId
+        )
           .named(view, name)
       require(from.version <= to.version, s"Delta input $name moved backwards")
       if (from.version < to.version) {

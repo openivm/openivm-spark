@@ -22,9 +22,11 @@ import org.apache.spark.sql.catalyst.expressions.{
 import org.apache.spark.sql.catalyst.optimizer.InlineCTE
 import org.apache.spark.sql.catalyst.plans.logical.{Filter, LogicalPlan, Project, SubqueryAlias, Union}
 import org.apache.spark.sql.catalyst.util.DateTimeUtils
+import org.apache.spark.sql.delta.files.TahoeBatchFileIndex
+import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, LogicalRelation}
 import org.apache.spark.sql.functions.{col, lit}
 import org.apache.spark.sql.types.{ArrayType, DataType, DateType, MapType, StringType, StructType, TimestampType}
-import org.openivm.spark.common.RefreshTypeCode
+import org.openivm.spark.common.{RefreshTypeCode, StatementSnapshots}
 
 import java.time.{Instant, ZoneId}
 import scala.util.Try
@@ -36,6 +38,10 @@ import scala.util.Try
 private[commands] object CalendarProjection extends PredicateHelper {
   import ClockedCdf.{Inputs, Plan, Update}
   import DistinctPresence.SignColumn
+
+  private val MaxDayFiles = 4096
+  final case class DaySlice(value: Int, bytes: BigInt, cut: CdfCreateSnapshots.Captured)
+  final case class RankingExpiry(name: String, floor: Int, feed: DataFrame, appended: Option[DaySlice])
 
   private def dated(e: Expression): Boolean = e.exists(_.isInstanceOf[CurrentDate])
 
@@ -215,10 +221,62 @@ private[commands] object CalendarProjection extends PredicateHelper {
       )
     }
 
+    // When the log feed is a single plain append, its files can prove both the STRING domain and
+    // absence: every current file for that day must be one of those inserts. Retained inputs and
+    // compensation are not described by Delta partition metadata.
+    private def appendedDay(input: Inputs, key: Attribute, floor: Int): Option[DaySlice] = {
+      if (!input.pinned.readsOnlySnapshots || !input.before.readsOnlySnapshots || input.pinned.sources.size != 1)
+        return None
+      val source = input.pinned.sources.head
+      val direct = query.collectLeaves() match {
+        case Seq(l: LogicalRelation) => l.output.exists(_.semanticEquals(key))
+        case _                       => false
+      }
+      if (!direct || !input.policies.get(source.name).exists(_.mode == "log")) return None
+
+      // A union, a difference between rewritten files or a CDF scan is not a plain log append.
+      def batch(plan: LogicalPlan): Option[TahoeBatchFileIndex] = plan match {
+        case p: Project => batch(p.child)
+        case l: LogicalRelation =>
+          l.relation match {
+            case r: HadoopFsRelation => Option(r.location).collect { case t: TahoeBatchFileIndex => t }
+            case _                   => None
+          }
+        case _ => None
+      }
+      for {
+        index <- batch(input.read(input.batches.head).queryExecution.analyzed)
+        files = index.addFiles if files.nonEmpty && files.size <= MaxDayFiles && files.forall(_.deletionVector == null)
+        day <- files.head.partitionValues.get(key.name) if day != null && day.matches("[0-9]{8}") && day.toInt >= floor
+        if files.forall(_.partitionValues.get(key.name).contains(day))
+        if index.deltaLog.dataPath == new org.apache.hadoop.fs.Path(source.dataPath)
+        head = StatementSnapshots.at(index.deltaLog, source.version)
+        if head.metadata.id == source.tableId && head.metadata.partitionColumns == Seq(key.name) &&
+          head.metadata.partitionSchema.fields.head.dataType == StringType &&
+          head.metadata.configuration.getOrElse("delta.columnMapping.mode", "none") == "none" &&
+          head.checksumOpt.forall(_.numFiles <= MaxDayFiles)
+        active = Try(LockedDeltaScan.committedFiles(head, input.spark.sessionState.conf, whole = true)).toOption.flatten
+          .getOrElse(head.allFiles.take(MaxDayFiles + 1).toIndexedSeq)
+        if active.size <= MaxDayFiles && active.forall(
+          _.partitionValues.get(key.name).exists(d => d != null && d.matches("[0-9]{8}"))
+        )
+        fresh = active.filter(_.partitionValues(key.name) == day)
+        if fresh.forall(_.deletionVector == null) && fresh.map(_.path).toSet == files.map(_.path).toSet
+      } yield {
+        // Read the snapshot's own descriptors, not a projected change image. The normal binding
+        // still applies the entire definition, including its filters and ranking tie breakers.
+        val cut = input.pinned.withInput(
+          source.name,
+          () => head.deltaLog.createDataFrame(head, fresh.toList, isStreaming = false)
+        )
+        DaySlice(day.toInt, fresh.iterator.map(f => BigInt(f.size)).sum, cut)
+      }
+    }
+
     // The view exposes CAST(day AS INT), not the source STRING. Lexical order and equality survive
     // that cast only on a proven fixed-width digit domain. At an insert-only cut the old predicate
     // over accepted inputs covers both the prior winners and every row eligible under the new floor.
-    def numericExpiry(input: Inputs): Option[(String, Int, DataFrame)] = {
+    def numericExpiry(input: Inputs): Option[RankingExpiry] = {
       if (!canExpire(input)) return None
       val terms = query.collect { case f: Filter => splitConjunctivePredicates(f.condition).filter(dated) }.flatten
       (query, terms) match {
@@ -235,13 +293,16 @@ private[commands] object CalendarProjection extends PredicateHelper {
             old  <- threshold(day(input.previous))
             next <- threshold(today) if next >= old
             feed <- projectedFeed(input, frozen)
+            appended = input.profile.timeStep("calendar_partition_check")(appendedDay(input, key, next))
             domain = query.transformDown {
               case f: Filter if dated(f.condition) =>
                 f.copy(condition = Or(IsNull(date), bind(f.condition, input.previous)))
             }
-            prior = input.pinned.initialRows(input.spark, domain)
-            if prior.where(s"$name IS NULL OR length($name) <> 8 OR $name RLIKE '[^0-9]'").isEmpty
-          } yield (a.name, next, feed)
+            if appended.nonEmpty || input.pinned
+              .initialRows(input.spark, domain)
+              .where(s"$name IS NULL OR length($name) <> 8 OR $name RLIKE '[^0-9]'")
+              .isEmpty
+          } yield RankingExpiry(a.name, next, feed, appended)
         case _ => None
       }
     }

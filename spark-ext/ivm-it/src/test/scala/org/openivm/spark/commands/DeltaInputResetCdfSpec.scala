@@ -457,14 +457,23 @@ class DeltaInputResetCdfSpec extends IvmParitySpecBase("delta-input-reset") with
       val before = cursors(mv) -> mvDataVersion(mv)
       val old    = tableId(src)
       spark.sql(s"DROP TABLE $src")
-      source(src, "(2, 20)")
-      spark.sql(s"INSERT INTO $src VALUES (3, 30)")
-      val error = intercept[Exception](guarded(mv))
-      withClue(messages(error)) {
-        causes(error).collectFirst { case e: DeltaSourceChanges.RecreatedTable => e.recorded } shouldBe Some(old)
+      spark.sql(s"CREATE TABLE $src USING DELTA AS SELECT 2 AS k, 20 AS v")
+      val current = tableId(src)
+      def refused(version: Long): Unit = {
+        val error = intercept[Exception](guarded(mv))
+        val recreated =
+          causes(error).collectFirst { case e: DeltaSourceChanges.RecreatedTable => e }.getOrElse(throw error)
+        recreated.recorded shouldBe old
+        recreated.found shouldBe current
+        recreated.version shouldBe version
+        recreated.subscription shouldBe Some(mv -> s"default.$src")
+        (cursors(mv) -> mvDataVersion(mv)) shouldBe before
+        assertMvCorrect(mv, "SELECT 1 AS k, 10 AS v")
       }
-      (cursors(mv) -> mvDataVersion(mv)) shouldBe before
-      assertMvCorrect(mv, "SELECT 1 AS k, 10 AS v")
+      refused(0L)
+      spark.sql(s"INSERT INTO $src VALUES (3, 30)")
+      spark.sql(s"INSERT INTO $src VALUES (4, 40)")
+      refused(2L)
     }
   }
 

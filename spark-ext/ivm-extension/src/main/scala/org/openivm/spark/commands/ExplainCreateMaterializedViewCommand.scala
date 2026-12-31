@@ -78,7 +78,9 @@ case class ExplainCreateMaterializedViewCommand(
     // below classifies a defaulted input exactly as a written one. `delta_inputs` reports a default CREATE would refuse.
     if (sourceOptions.isEmpty && inputDefaults) {
       val declared =
-        Try(DeltaInputs.implicitDeclarations(spark, name, queryText, refreshPolicy, None, properties)).recover {
+        Try(
+          DeltaInputs.implicitDeclarations(spark, name, queryText, refreshPolicy, None, properties, explaining = true)
+        ).recover {
           case error: DeltaInputs.SkipPlanRequired => throw error
           case scala.util.control.NonFatal(_)      => Nil
         }.get
@@ -249,9 +251,11 @@ case class ExplainCreateMaterializedViewCommand(
         untracedWindows ++ untracedGroups
       val maintained = refreshPolicy == RefreshPolicy.Incremental || refreshPolicy == RefreshPolicy.IncrementalStrict
       // As CREATE does, a refused definition that reads the clock also says why CLOCK_WINDOW_RECOMPUTE cannot bound it.
+      val rejectedInput = classification.reason == MvDryCompile.NoSignedInputPlanReason
       val blockers =
-        if (listed.isEmpty || !maintained || windowed) listed
-        else ClockWindow.withFinding(listed, result.clockWindow.flatMap(ClockWindow.refusal))
+        if (rejectedInput || (listed.nonEmpty && maintained && !windowed))
+          ClockWindow.withFinding(listed, result.clockWindow.flatMap(ClockWindow.refusal))
+        else listed
       val warnings     = determinism.filterNot(refused.contains)
       val eligible     = blockers.isEmpty
       val tieCodes     = Set(TieOrder.WindowCode, TieOrder.AggregateCode, TieOrder.LimitCode)

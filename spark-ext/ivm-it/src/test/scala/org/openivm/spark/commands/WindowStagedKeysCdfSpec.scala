@@ -2,6 +2,9 @@ package org.openivm.spark.commands
 
 import org.apache.spark.OpenIvmCostCountBus
 import org.apache.spark.scheduler.{SparkListener, SparkListenerTaskEnd}
+import org.apache.spark.sql.execution.QueryExecution
+import org.apache.spark.sql.execution.joins.BudgetedHashJoinExec
+import org.apache.spark.sql.util.QueryExecutionListener
 import org.openivm.spark.common.FeatureGate
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
@@ -30,18 +33,35 @@ class WindowStagedKeysCdfSpec extends IvmParitySpecBase("window-staged-keys") wi
   /** Refreshes the view, compares it with a recompute, and returns how many rows the refresh shuffled. */
   private def refresh(): Long = {
     val shuffled = new java.util.concurrent.atomic.AtomicLong()
-    val tasks = new SparkListener {
+    val bounded  = new java.util.concurrent.atomic.AtomicBoolean()
+    val tasks = new SparkListener with QueryExecutionListener {
+      override def onSuccess(name: String, qe: QueryExecution, durationNs: Long): Unit =
+        if (name == "window_selected_rows") {
+          val shipped = qe.executedPlan.exists {
+            case j: BudgetedHashJoinExec if j.joinType == org.apache.spark.sql.catalyst.plans.LeftOuter =>
+              j.metrics("dataSize").value > 0L && j.metrics("fallback").value == 0L
+            case _ => false
+          }
+          bounded.set(shipped)
+        }
+      override def onFailure(name: String, qe: QueryExecution, error: Exception): Unit = ()
+
       override def onTaskEnd(end: SparkListenerTaskEnd): Unit =
         Option(end.taskMetrics).foreach(m => shuffled.addAndGet(m.shuffleWriteMetrics.recordsWritten))
     }
     OpenIvmCostCountBus.drain(spark.sparkContext)
+    spark.listenerManager.register(tasks)
     spark.sparkContext.addSparkListener(tasks)
     val outcome =
       try {
         val row = sql(s"REFRESH MATERIALIZED VIEW $view EXPECT QUERY HASH '$hash' IF EXISTS").head()
         OpenIvmCostCountBus.drain(spark.sparkContext)
         row.getAs[String]("outcome")
-      } finally spark.sparkContext.removeSparkListener(tasks)
+      } finally {
+        spark.sparkContext.removeSparkListener(tasks)
+        spark.listenerManager.unregister(tasks)
+      }
+    bounded.get() shouldBe true
     outcome shouldBe "incremental_executed"
     assertMvCorrect(view, body)
     shuffled.get()
