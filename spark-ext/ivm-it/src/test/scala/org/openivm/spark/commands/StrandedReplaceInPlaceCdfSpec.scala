@@ -73,21 +73,26 @@ class StrandedReplaceInPlaceCdfSpec extends SourceHistoryLossScenarios("stranded
     val before = views.map { case (view, _, _) => view -> identity(view) }.toMap
     views.foreach { case (view, query, policy) =>
       withClue(s"$view: ") {
-        if (view.endsWith("_rd")) {
-          val version = backingVersion(view)
-          Try(refresh(view)) match {
-            case Success(_) => assertMvCorrect(view, query)
-            case Failure(_) => backingVersion(view) shouldBe version
-          }
-        } else intercept[Exception](refresh(view)).getMessage should include("cdf_change_data_unavailable")
-        create(view, policy, query, orReplace = true)
+        val version = backingVersion(view)
+        Try(refresh(view)) match {
+          case Success(_) => create(view, policy, query, orReplace = true)
+          case Failure(refused) =>
+            if (!view.endsWith("_rd")) refused.getMessage should include("cdf_change_data_unavailable")
+            intercept[Exception](create(view, policy, query, orReplace = true)).getMessage should include(
+              "INCREMENTAL STRICT"
+            )
+            backingVersion(view) shouldBe version
+            sql(s"REFRESH MATERIALIZED VIEW $view FULL")
+        }
         identity(view) shouldBe before(view)
         assertMvCorrect(view, query)
       }
     }
   }
 
-  it("recomputes in place, with CREATE OR REPLACE, stranded views that another view reads") {
+  it(
+    "refuses ordinary STRICT restatement before explicit in-place recovery of stranded views that another view reads"
+  ) {
     sql("CREATE DATABASE srp_db")
     val views = stranded("srp_db", "srd")
     recovered(views)

@@ -61,6 +61,13 @@ abstract class UnrebuildableReplaceScenarios(slug: String, managedRoot: String =
         s"($props'${MaterializedViewLifecycle.QueryHashKey}'='$hash') ${clauses}REFRESH POLICY $policy AS $query"
     )
 
+  private def recoverStrict(view: String)(restate: => Unit): Unit = {
+    val before = state(view)
+    intercept[AnalysisException](restate).getMessage should include(RecordedProjection.ErrorClass)
+    state(view) shouldBe before
+    sql(s"REFRESH MATERIALIZED VIEW $view FULL")
+  }
+
   /** The TBLPROPERTIES entry that declares the unique key `column`. */
   private def declares(column: String) = s"""'${MvColumnContract.UniqueKeyProperty}'='["$column"]', """
 
@@ -163,7 +170,7 @@ abstract class UnrebuildableReplaceScenarios(slug: String, managedRoot: String =
         typedByEarlierBuild(view, negated._1, negated._2)
         storedType(view, "s") should not be typed
         val kept = table(view)
-        ddl(view, props, clauses, query, orReplace = true)
+        recoverStrict(view)(ddl(view, props, clauses, query, orReplace = true))
         rebuilt(view, query, "urt_src", "s", typed, kept)
       }
     }
@@ -182,7 +189,7 @@ abstract class UnrebuildableReplaceScenarios(slug: String, managedRoot: String =
     ageCommits("urh_src")
     sql("VACUUM urh_src RETAIN 0 HOURS")
     val kept = table("urh_mv")
-    ddl("urh_mv", "", "CLUSTER BY (g) ", query, orReplace = true)
+    recoverStrict("urh_mv")(ddl("urh_mv", "", "CLUSTER BY (g) ", query, orReplace = true))
     rebuilt("urh_mv", query, "urh_src", "s", typed, kept)
   }
 
@@ -194,7 +201,7 @@ abstract class UnrebuildableReplaceScenarios(slug: String, managedRoot: String =
     storedType("ura_mv", "openivm_sum_m") shouldBe LongType
     spark.table("ura_mv").schema("m").dataType shouldBe DoubleType
     val kept = table("ura_mv")
-    ddl("ura_mv", "", "CLUSTER BY (g) ", query, orReplace = true)
+    recoverStrict("ura_mv")(ddl("ura_mv", "", "CLUSTER BY (g) ", query, orReplace = true))
     meta("ura_mv").refreshPolicy shouldBe RefreshPolicy.IncrementalStrict
     table("ura_mv") shouldBe kept
     storedType("ura_mv", "openivm_sum_m") shouldBe DoubleType
@@ -213,7 +220,7 @@ abstract class UnrebuildableReplaceScenarios(slug: String, managedRoot: String =
     val typed = storedType("urr_mv", "s").asInstanceOf[DecimalType]
     typedByEarlierBuild("urr_mv", negated._1, negated._2)
     val kept = table("urr_mv")
-    ddl("urr_mv", "", "CLUSTER BY (g) ", query, orReplace = true)
+    recoverStrict("urr_mv")(ddl("urr_mv", "", "CLUSTER BY (g) ", query, orReplace = true))
     rebuilt("urr_mv", query, "urr_src", "s", typed, kept)
     refresh("urr_reader")
     assertMvCorrect("urr_reader", reader)
@@ -393,7 +400,7 @@ abstract class UnrebuildableReplaceScenarios(slug: String, managedRoot: String =
     eligibility("ure_auto") shouldBe ("eligible"             -> None)
     refresh("ure_auto") shouldBe ("full_refresh_executed"    -> RecordedProjection.Reason)
     val kept = table("ure_strict")
-    ddl("ure_strict", "", "CLUSTER BY (g) ", query, orReplace = true)
+    recoverStrict("ure_strict")(ddl("ure_strict", "", "CLUSTER BY (g) ", query, orReplace = true))
     eligibility("ure_strict") shouldBe ("eligible" -> None)
     table("ure_strict") shouldBe kept
     sql("INSERT INTO ure_src VALUES (9, 'a', 1, 3.25, 8)")

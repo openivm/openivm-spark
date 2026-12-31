@@ -974,6 +974,15 @@ private[spark] object CommandConcurrencyInjection {
     if (hook != null) hook()
   }
 
+  private val wrapperPinned = new ThreadLocal[() => Unit]
+  def withAfterReplaceWrapperPin[A](hook: => Unit)(body: => A): A = {
+    val previous = wrapperPinned.get()
+    wrapperPinned.set(() => hook)
+    try body
+    finally wrapperPinned.set(previous)
+  }
+  def afterReplaceWrapperPin(): Unit = Option(wrapperPinned.get()).foreach(_())
+
   @volatile private var afterReplaceRegistration: () => Unit = null
 
   /** Fires after a committed replacement registered its names and sealed their generation, before the swap
@@ -2864,6 +2873,12 @@ private[commands] object MvCommandHelper {
               requireAcknowledgedUpstream(spark, viewMeta, meta)
               // The published cut, against which the snapshot actually collected is checked again.
               dep -> meta.lastVersion
+            case Some((path, id)) if ReaderReplacement.succeeded(meta, dep, path, id) =>
+              val reader = MvCatalog.lookupForRelation(spark, view).get
+              throw new SourceIdentityRebindingException(
+                s"Upstream materialized view '${dep.key}' was replaced; '$viewMeta' has not advanced. " +
+                  ReaderReplacement.remedy(spark, reader)
+              )
             case Some((path, id)) =>
               mvDependencyMapFailClosed(
                 viewMeta,
@@ -5057,7 +5072,8 @@ case class CreateMaterializedViewCommand(
         val normalized = key.toLowerCase(java.util.Locale.ROOT)
         normalized.startsWith(MvMetadata.WatermarkKeyPrefix) ||
         normalized == MvCommandHelper.CreateRecoveryWatermarksMarker ||
-        normalized == BoundRestatement.Property || normalized == MaterializedViewReplacement.InputBindings || normalized == MvCommandHelper.InterceptLoadKey
+        normalized == BoundRestatement.Property || ReaderReplacement.reserved(normalized) ||
+        normalized == MaterializedViewReplacement.InputBindings || normalized == MvCommandHelper.InterceptLoadKey
       },
       "Reserved CREATE watermark property"
     )
@@ -5502,6 +5518,7 @@ case class CreateMaterializedViewCommand(
     }
 
     // Existence guard
+    var readerRebuild = false
     val replaced = profile.timeStep("create_catalog_lookup") {
       val found = MvCatalog.lookupForRelation(spark, name)
       val live = preparedReplacement match {
@@ -5518,8 +5535,9 @@ case class CreateMaterializedViewCommand(
       }
     } match {
       case Some(meta) if replacing.isDefined =>
+        readerRebuild = ReaderReplacement.admits(spark, this, meta)
         if (
-          StreamingDependencyWitness.configured(spark) &&
+          !readerRebuild && StreamingDependencyWitness.configured(spark) &&
           (managedParents.nonEmpty || StreamingDependencyWitness.materializedSources(spark, meta).nonEmpty)
         )
           MaterializedViewReplacement.reject(name, "a witnessed child of a managed parent requires explicit DROP")
@@ -5532,6 +5550,7 @@ case class CreateMaterializedViewCommand(
             meta,
             lockedReplacedPath,
             originalQueryText,
+            readerRebuild = readerRebuild,
             allowPairReplacement = allowPairReplacement,
             prepared = preparedReplacement
           )
@@ -5979,7 +5998,7 @@ case class CreateMaterializedViewCommand(
       .flatMap(_ => replacing.map(_.suffix))
       .orElse(recovery.map(_ => MaterializedViewReplacement.Intent.fresh().suffix))
     def replacementIdent(id: TableIdentifier) = replaceSuffix.fold(id)(s => id.copy(table = id.table + s))
-    val inPlace = replaced.exists(old =>
+    val inPlace = readerRebuild || replaced.exists(old =>
       LakehouseRoots.managedTablesRoot(spark, name.database).nonEmpty ||
         MaterializedViewReplacement.readBy(spark, old)
     )
@@ -6511,14 +6530,18 @@ case class CreateMaterializedViewCommand(
     // registration and the identity probe all address exactly one physical
     // Delta table. Identical to `location` whenever the MV owns its own data
     // table (`dataIdent == name`), which is every non-backing-table layout.
-    if (
-      inPlace && (usesBackingDataTable || replaced.exists(
-        _.usesBackingDataTable
-      ) || propagation.mode != ChangeFeedMode.Cdf)
-    )
-      MaterializedViewReplacement.reject(name, "its changed definition requires a backing view or intercepted inputs")
+    if (inPlace && propagation.mode != ChangeFeedMode.Cdf)
+      MaterializedViewReplacement.reject(
+        name,
+        "intercept mode cannot reset staged inputs in place; explicitly drop and recreate the view and its affected readers"
+      )
+    if (inPlace && replaced.exists(_.usesBackingDataTable != usesBackingDataTable))
+      MaterializedViewReplacement.reject(
+        name,
+        "the public name must change between TABLE and VIEW; explicitly drop and recreate the view and its affected readers"
+      )
     val dataLocation: String =
-      if (dataIdent == name) location else mvLocation(spark, replacementIdent(dataIdent))
+      if (inPlace || dataIdent == name) location else mvLocation(spark, replacementIdent(dataIdent))
     if (recovery.isDefined) {
       val fresh = new Path(dataLocation)
       require(
@@ -7824,7 +7847,9 @@ case class CreateMaterializedViewCommand(
           Some(
             MaterializedViewReplacement.SavedView(
               TableIdentifier(name.table, Some(name.database.getOrElse(spark.catalog.currentDatabase))),
-              select(sqlIdent(dataIdent)),
+              select(
+                if (inPlace) MaterializedViewReplacement.managedBackingReference(spark, name) else sqlIdent(dataIdent)
+              ),
               publicViewProperties,
               Seq(spark.catalog.currentDatabase)
             )
@@ -7985,7 +8010,7 @@ case class CreateMaterializedViewCommand(
               replaceJournal
                 .filterNot(_ => inPlace)
                 .fold(boundMeta)(MaterializedViewReplacement.withRetirement(boundMeta, _, replaced.get))
-            if (managedParents.nonEmpty && StreamingDependencyWitness.configured(spark)) {
+            if (!readerRebuild && managedParents.nonEmpty && StreamingDependencyWitness.configured(spark)) {
               pendingEdges = Some(publishedMeta)
               StreamingDependencyWitness.recordMaterialized(spark, publishedMeta)
             }
@@ -8003,7 +8028,8 @@ case class CreateMaterializedViewCommand(
                   journal,
                   publishedMeta,
                   managedBase.get,
-                  createWriteToken
+                  createWriteToken,
+                  publicView
                 )
                 publicationCommitted = true
               case Some(journal) =>

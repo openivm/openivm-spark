@@ -165,9 +165,16 @@ class OwnTableAddColumnsReplaceCdfSpec extends IvmParitySpecBase("own-table-add-
     views.foreach { case (mv, policy) =>
       refresh(mv)
       def restated(): Unit = {
-        val before = (meta(mv), mvDataVersion(mv))
+        val before  = meta(mv)
+        val version = mvDataVersion(mv)
         create(mv, policy, query, replace = true)
-        (meta(mv), mvDataVersion(mv)) shouldBe before
+        val after = meta(mv)
+        after.location shouldBe before.location
+        after.properties(MvMetadata.TargetDeltaTableIdKey) shouldBe before.properties(MvMetadata.TargetDeltaTableIdKey)
+        after.changeWatermarks shouldBe before.changeWatermarks
+        after.refreshPolicy shouldBe before.refreshPolicy
+        mvDataVersion(mv) shouldBe version
+        assertMvCorrect(mv, query)
       }
       withClue(mv) {
         restated()

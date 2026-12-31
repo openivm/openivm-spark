@@ -87,13 +87,22 @@ class ManagedRedefinitionCdfSpec extends SourceHistoryLossScenarios("managed-red
           val reader = s"${child}_$suffix"
           val cut    = backingVersion(reader)
           val error  = intercept[Exception](refresh(reader))
-          error.getMessage should include("DROP")
-          error.getMessage should include("CREATE")
           backingVersion(reader) shouldBe cut
           assertMvCorrect(reader, s"SELECT v FROM $db.input")
-          sql(s"DROP MATERIALIZED VIEW $reader")
-          val repaired = s"SELECT id FROM $parent"
-          create(reader, if (suffix == "auto") "AUTO" else "INCREMENTAL STRICT", repaired)
+          val policy = if (suffix == "auto") "AUTO" else "INCREMENTAL STRICT"
+          val repaired = if (shape == "removed") {
+            error.getMessage should include("DROP MATERIALIZED VIEW")
+            sql(s"DROP MATERIALIZED VIEW $reader")
+            val corrected = s"SELECT id FROM $parent"
+            create(reader, policy, corrected)
+            corrected
+          } else {
+            error.getMessage should include("CREATE OR REPLACE")
+            error.getMessage should not include "DROP"
+            val unchanged = s"SELECT v FROM $parent"
+            create(reader, policy, unchanged, orReplace = true)
+            unchanged
+          }
           assertMvCorrect(reader, repaired)
         }
     }

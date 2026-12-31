@@ -106,7 +106,11 @@ abstract class SourceHistoryLossScenarios(slug: String)
     refused.getMessage should include("cdf_change_data_unavailable")
     refused.getMessage should include("Recompute it in place with REFRESH MATERIALIZED VIEW")
     backingVersion(view) shouldBe version
-    create(view, "INCREMENTAL STRICT", query, orReplace = true)
+    intercept[Exception](create(view, "INCREMENTAL STRICT", query, orReplace = true)).getMessage should include(
+      "cdf_change_data_unavailable"
+    )
+    backingVersion(view) shouldBe version
+    sql(s"REFRESH MATERIALIZED VIEW $view FULL")
     assertMvCorrect(view, query)
   }
 
