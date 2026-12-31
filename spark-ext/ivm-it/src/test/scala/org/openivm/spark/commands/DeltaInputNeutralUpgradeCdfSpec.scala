@@ -75,8 +75,7 @@ class DeltaInputNeutralUpgradeCdfSpec extends IvmParitySpecBase("delta-input-neu
     val catalogTable =
       spark.sessionState.catalog.getTableMetadata(spark.sessionState.sqlParser.parseTableIdentifier(table))
     val transaction = deltaLog.startTransaction(Some(catalogTable))
-    transaction.updateMetadata(before.copy(schemaString = updated.json))
-    transaction.commit(Nil, DeltaOperations.ManualUpdate)
+    transaction.commit(Seq(before.copy(schemaString = updated.json)), DeltaOperations.ManualUpdate)
   }
 
   private def appendIdentityAndCheck(
