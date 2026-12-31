@@ -1458,7 +1458,10 @@ options that the view recorded. `CREATE OR REPLACE` with another definition
 takes the current defaults, as a new view does; when they declare options it
 refuses like written options do, so DROP and CREATE the view. If a source must skip changes but its definition cannot be maintained over accepted
 inputs, CREATE refuses with `OPENIVM_SKIP_PLAN_REQUIRED`, naming the affected
-inputs. It never substitutes the physical change feed. A registered skipping
+inputs. For an oversized clock lookup, the refusal includes `CLOCK_WINDOW_LOOKUP_TOO_LARGE`,
+its size, the limit and the per-view setting. `EXPLAIN CREATE` reports the same
+blocker and `clock_window.lookups[].not_maintained_because` under the actual
+skip policy. It never substitutes the physical change feed. A registered skipping
 view whose signed plan can no longer be constructed also refuses; this does
 not retrofit skip policies onto registrations created by older versions.
 

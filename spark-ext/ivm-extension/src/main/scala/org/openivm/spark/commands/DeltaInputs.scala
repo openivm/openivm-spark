@@ -713,7 +713,8 @@ private[commands] object DeltaInputs extends Logging {
       queryText: String,
       policy: RefreshPolicy,
       existing: Option[MvMetadata],
-      properties: Map[String, String] = Map.empty
+      properties: Map[String, String] = Map.empty,
+      explaining: Boolean = false
   ): Seq[Declaration] = {
     val recorded = existing.map(recordedPolicies)
     val listing  = FeatureGate.deltaInputsSkipChangeCommitsDatabases(spark).nonEmpty
@@ -765,9 +766,13 @@ private[commands] object DeltaInputs extends Logging {
       def servable = signedProgramServes(spark, sql, query, inputs.map(_._1), properties)
       val skipped  = unmanaged.collect { case (name, _, _, _, chosen) if chosen.skip => name }
       val live     = Try(requireLiveInputs(query)).isSuccess
-      if (skipped.nonEmpty && (!live || !declared || (recorded.isEmpty && !servable))) {
+      // EXPLAIN needs the real skipping declarations to report the rejected clock plan, never an exact substitute.
+      val dryClock = explaining && FeatureGate.clockWindowEnabled(spark) && ClockWindow.clocked(query)
+      if (skipped.nonEmpty && (!live || !declared || (recorded.isEmpty && !dryClock && !servable))) {
         refusals.headOption.foreach(refused => throw refused)
-        throw new SkipPlanRequired(skipped, if (!live) "time-travel input" else "no signed Delta input plan")
+        if (!live || !declared)
+          throw new SkipPlanRequired(skipped, if (!live) "time-travel input" else "no signed Delta input plan")
+        throw skipRefusal(spark, query, inputs.map(_._1), skipped, properties)
       }
       if (!live || !declared || (recorded.isEmpty && skipped.isEmpty && !servable)) Nil
       else {
@@ -857,6 +862,36 @@ private[commands] object DeltaInputs extends Logging {
           _.policy.skip
         ))
       }.getOrElse(false)
+
+  def rejectedClock(
+      spark: SparkSession,
+      query: LogicalPlan,
+      inputs: Seq[String],
+      properties: Map[String, String]
+  ): Option[Either[ClockWindow.Refusal, ClockWindow.Admission]] =
+    if (!FeatureGate.clockWindowEnabled(spark) || !ClockWindow.clocked(query)) None
+    else
+      Some(
+        ClockWindow.admit(
+          spark,
+          expanded(query),
+          inputs,
+          refuseOversized = false,
+          properties = properties,
+          maintain = FeatureGate.clockWindowMaintainedReadsEnabled(spark)
+        )
+      ).filter(ClockWindow.refusal(_).isDefined)
+
+  def skipRefusal(
+      spark: SparkSession,
+      query: LogicalPlan,
+      inputs: Seq[String],
+      skipped: Seq[String],
+      properties: Map[String, String]
+  ): SkipPlanRequired = {
+    val why = rejectedClock(spark, query, inputs, properties).flatMap(ClockWindow.refusal)
+    new SkipPlanRequired(skipped, why.fold("no signed Delta input plan")(_.message))
+  }
 
   final class SkipPlanRequired(inputs: Seq[String], reason: String)
       extends IllegalStateException(
