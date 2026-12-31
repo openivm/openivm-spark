@@ -161,46 +161,53 @@ private[commands] object CalendarRanking extends PredicateHelper {
         }
 
     private def writeIndexed(input: Inputs, head: Snapshot, keys: DataFrame)(fresh: => DataFrame): Boolean = {
-      val schema = indexSchema(input, head).getOrElse(return false)
+      val schema = input.profile.timeStep("calendar_index_schema")(indexSchema(input, head)).getOrElse(return false)
       val spark  = input.spark
       val view   = MvCommandHelper.metaName(input.meta.name)
       // A clock repair must not add a whole-target seed to the ordinary repair it can already execute.
       if (AppendStateTargetIndex.lookupAt(spark, view, input.meta.location, head, schema, names, Seq.empty).isEmpty)
         return false
-      val changed = AppendStateTargetIndex.changedKeys(keys, names).getOrElse(return false)
+      val changed = input.profile
+        .timeStep("calendar_index_keys")(AppendStateTargetIndex.changedKeys(keys, names))
+        .getOrElse(return false)
       if (changed.isEmpty) return true
       if (!AppendStateTargetIndex.belowTouchLimit(head, changed.size.toLong)) return false
-      val lookup = AppendStateTargetIndex
-        .lookupTokenAt(
-          spark,
-          view,
-          input.meta.location,
-          head,
-          schema,
-          names,
-          changed,
-          orderedColumn = None
-        )
+      val lookup = input.profile
+        .timeStep("calendar_index_lookup") {
+          AppendStateTargetIndex.lookupTokenAt(
+            spark,
+            view,
+            input.meta.location,
+            head,
+            schema,
+            names,
+            changed,
+            orderedColumn = None
+          )
+        }
         .getOrElse(return false)
-      val stored    = AppendStateTargetIndex.frame(spark, schema, lookup.entries)
+      val stored =
+        input.profile.timeStep("calendar_index_frame")(AppendStateTargetIndex.frame(spark, schema, lookup.entries))
       val log       = DeltaLog.forTable(spark, new Path(input.meta.location))
       var committed = false
-      publish(head, fresh, stored.drop(AppendStateTargetIndex.FileColumn, AppendStateTargetIndex.PositionColumn)) {
-        rows =>
-          val writers = rows.rdd.getNumPartitions.min(spark.sparkContext.defaultParallelism).max(1)
-          LocatedReplace
-            .commitIndexed(
-              log,
-              head,
-              stored,
-              rows,
-              writers,
-              AppendStateTargetIndex.fileCounts(spark, view)
-            )
-            .foreach { case (_, files) =>
+      input.profile.timeStep("calendar_index_publish") {
+        publish(head, fresh, stored.drop(AppendStateTargetIndex.FileColumn, AppendStateTargetIndex.PositionColumn)) {
+          rows =>
+            val writers = rows.rdd.getNumPartitions.min(spark.sparkContext.defaultParallelism).max(1)
+            val published = input.profile.timeStep("calendar_index_commit") {
+              LocatedReplace.commitIndexed(
+                log,
+                head,
+                stored,
+                rows,
+                writers,
+                AppendStateTargetIndex.fileCounts(spark, view)
+              )
+            }
+            published.foreach { case (_, files) =>
               val next = log.update()
-              if (
-                !AppendStateTargetIndex.update(
+              val advanced = input.profile.timeStep("calendar_index_advance") {
+                AppendStateTargetIndex.update(
                   spark,
                   view,
                   input.meta.location,
@@ -212,9 +219,11 @@ private[commands] object CalendarRanking extends PredicateHelper {
                   lookup,
                   files
                 )
-              ) AppendStateTargetIndexStore.clear(spark, view)
+              }
+              if (!advanced) AppendStateTargetIndexStore.clear(spark, view)
               committed = true
             }
+        }
       }
       committed
     }

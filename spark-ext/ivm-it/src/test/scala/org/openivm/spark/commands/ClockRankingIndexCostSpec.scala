@@ -40,12 +40,14 @@ class ClockRankingIndexCostSpec extends IvmParitySpecBase("clock-ranking-index-c
   private val arm                             = sys.env.getOrElse("OPENIVM_CLOCK_INDEX_COST_ARM", "paired")
   private val indexState                      = sys.env.getOrElse("OPENIVM_CLOCK_INDEX_COST_STATE", "seeded")
   private val application                     = sys.env.getOrElse("OPENIVM_CLOCK_INDEX_COST_APP", "warm")
+  private val stateSync                       = sys.env.getOrElse("OPENIVM_CLOCK_INDEX_COST_SYNC", "v2")
   private def driverState(epoch: Int): String = s"$warehouseDir/driver-$epoch"
 
   override protected def sparkMaster: String = "local[2]"
   override protected def extraSparkConf: Map[String, String] = Map(
     FeatureGate.ProfileRefreshKey                             -> "true",
     FeatureGate.StateSyncAsyncEnabledKey                      -> "false",
+    FeatureGate.StateSyncIncrementalEnabledKey                -> (stateSync == "v3").toString,
     FeatureGate.DeltaAutoCompactKey                           -> "false",
     FeatureGate.AppendStateEnabledKey                         -> "true",
     "spark.databricks.delta.stats.collect"                    -> "true",
@@ -133,6 +135,7 @@ class ClockRankingIndexCostSpec extends IvmParitySpecBase("clock-ranking-index-c
     require(Set("paired", "baseline", "index")(arm))
     require(Set("seeded", "unseeded")(indexState))
     require(Set("warm", "cold")(application))
+    require(Set("v2", "v3")(stateSync))
     val source = "cric_source"
     val views = arm match {
       case "baseline" => Seq("cric_baseline")
@@ -155,7 +158,7 @@ class ClockRankingIndexCostSpec extends IvmParitySpecBase("clock-ranking-index-c
         "CASE WHEN id < 120000 THEN DATE '2026-08-16' " +
         "ELSE date_add(DATE '2026-08-17',CAST((id-120000)%91 AS INT)) END AS event_date FROM range(1320000)"
     ).collect()
-    val scenario = s"${spark.version}-$arm-$indexState-$application"
+    val scenario = s"${spark.version}-$arm-$indexState-$application-$stateSync"
     val report   = Paths.get(s"target/clock-ranking-index-cost-$scenario.tsv")
     val trace    = Paths.get(s"target/clock-ranking-index-stages-$scenario.jsonl")
     Files.createDirectories(report.getParent)
@@ -227,6 +230,7 @@ class ClockRankingIndexCostSpec extends IvmParitySpecBase("clock-ranking-index-c
           .put("application_id", sc.applicationId)
           .put("index_state", indexState)
           .put("application_state", application)
+          .put("state_sync_format", stateSync)
         reads.stageTimes.get(id -> attempt).foreach { case (submitted, completed) =>
           submitted.foreach(value => node.put("stage_submission_ms", value))
           completed.foreach(value => node.put("stage_completion_ms", value))
