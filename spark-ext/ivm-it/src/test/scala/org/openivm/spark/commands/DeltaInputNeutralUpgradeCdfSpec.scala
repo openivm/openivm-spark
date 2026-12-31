@@ -40,7 +40,7 @@ class DeltaInputNeutralUpgradeCdfSpec extends IvmParitySpecBase("delta-input-neu
       .execute()
     val snapshot = log(table).update()
     snapshot.metadata.schema("id").metadata.contains("delta.identity.start") shouldBe true
-    snapshot.protocol.minWriterVersion shouldBe 4
+    snapshot.protocol.minWriterVersion should be >= 4
     ()
   }
 

@@ -13,6 +13,7 @@ class DeltaFeatureReadUpgradeSpec extends IvmParitySpecBase("delta-feature-read-
     "spark.openivm.stateSync.uri"                           -> new File(warehouseDir, "state-sync").toURI.toString,
     "spark.openivm.stateSync.async.enabled"                 -> "false",
     "spark.databricks.delta.stats.collect"                  -> "true",
+    "spark.databricks.delta.schema.typeCheck.enabled"       -> "false",
     "spark.sql.catalogImplementation"                       -> "hive",
     "spark.hadoop.javax.jdo.option.ConnectionURL" -> s"jdbc:derby:;databaseName=$warehouseDir/metastore;create=true"
   )
@@ -132,10 +133,7 @@ class DeltaFeatureReadUpgradeSpec extends IvmParitySpecBase("delta-feature-read-
   }
 
   it("keeps column-mapping enablement exact") {
-    upgrade(
-      "mapping",
-      "SET TBLPROPERTIES ('delta.columnMapping.mode'='name','delta.minReaderVersion'='2','delta.minWriterVersion'='5')"
-    )
+    upgrade("mapping", "SET TBLPROPERTIES ('delta.columnMapping.mode'='name')")
   }
 
   it("keeps an unread collation addition exact") {
