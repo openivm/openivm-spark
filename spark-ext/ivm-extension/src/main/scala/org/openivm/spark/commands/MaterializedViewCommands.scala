@@ -3766,10 +3766,16 @@ private[commands] object MvCommandHelper {
     * A managed lakehouse (Fabric) registers every table folder that holds a `_delta_log`; while that log holds no
     * commit, resolving the name fails and only this read sees the entry. The lakehouse keys its metastore by the
     * namespace name `spark.catalog.getDatabase` reports, which elsewhere is the plain database name.
+    *
+    * That lookup first asks the metastore for a database named exactly as the text it is given, and a lakehouse fails
+    * the statement for a name it does not hold where other metastores answer that there is none. So a session-catalog
+    * database goes there as spelled, and only a name that needs quoting is quoted.
     */
   def registeredCatalogEntry(spark: SparkSession, ident: TableIdentifier): Option[CatalogTable] = {
-    val namespace = (ident.catalog.toSeq ++ ident.database.toSeq).map(part => s"`${part.replace("`", "``")}`")
-    val database  = if (namespace.isEmpty) None else Some(spark.catalog.getDatabase(namespace.mkString(".")).name)
+    def spelled(part: String) = if (part.matches("[A-Za-z0-9_]+")) part else s"`${part.replace("`", "``")}`"
+    val namespace = (ident.catalog.filterNot(_.equalsIgnoreCase("spark_catalog")).toSeq ++ ident.database.toSeq)
+      .map(spelled)
+    val database = if (namespace.isEmpty) None else Some(spark.catalog.getDatabase(namespace.mkString(".")).name)
     SessionCatalogLookup.tableMetadata(spark, TableIdentifier(ident.table, database))
   }
 
