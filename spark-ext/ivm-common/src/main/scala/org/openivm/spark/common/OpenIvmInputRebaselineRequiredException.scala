@@ -1,13 +1,18 @@
 package org.openivm.spark.common
 
-/** A materialized view's skip-listed Delta inputs cannot continue from the cut its state records, and rebuilding the
-  * view from its inputs' current snapshots cannot prove which rows the skipped change commits removed. The statement
-  * refuses before it changes anything and names its recovery action.
+/** Keep the exception types used by subscription recovery while exposing one condition to Spark clients. */
+private[spark] trait InputRebaselineRequired extends org.apache.spark.SparkThrowable {
+  def getCondition: String = OpenIvmInputRebaselineRequiredException.Condition
+  override def getErrorClass: String = getCondition
+  override def getSqlState: String = "55000"
+}
+
+/** A view cannot continue from its recorded input cut. The statement names its recovery action.
   *
   * @param view the view, as SQL
   */
 final class OpenIvmInputRebaselineRequiredException(val view: String, message: String)
-    extends IllegalStateException(s"[${OpenIvmInputRebaselineRequiredException.Condition}] $message") {
+    extends IllegalStateException(s"[${OpenIvmInputRebaselineRequiredException.Condition}] $message") with InputRebaselineRequired {
   def condition: String = OpenIvmInputRebaselineRequiredException.Condition
 }
 
@@ -16,6 +21,9 @@ object OpenIvmInputRebaselineRequiredException {
 
   /** Proof-gated recovery from a current snapshot when it still preserves the accepted input rows. */
   def remedy(view: String): String = s"ALTER MATERIALIZED VIEW $view RESUME INPUTS FROM CURRENT SNAPSHOT"
+
+  def resumeAdvice(view: String): String =
+    s"Use ${remedy(view)} to rebuild once without changing the refresh policy."
 
   /** Starts a new baseline when the missing accepted input history cannot be restored. */
   def rebaselineRemedy(view: String): String =

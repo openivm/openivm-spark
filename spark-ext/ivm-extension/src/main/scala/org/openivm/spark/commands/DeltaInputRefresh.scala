@@ -56,7 +56,7 @@ private[commands] object DeltaInputRefresh extends Logging {
     *
     * @param reason refresh decision reason
     */
-  final class UnprovenTarget(val reason: String, message: String)
+  sealed class UnprovenTarget(val reason: String, message: String)
       extends IllegalStateException(s"$TargetUnproven: $message")
 
   final case class Result(
@@ -1451,16 +1451,14 @@ private[commands] object DeltaInputRefresh extends Logging {
               s"AUTO cannot rebuild it because $reason; DROP MATERIALIZED VIEW $view and CREATE it again"
             case None =>
               val compensation = if (skipping) ", compensating for skipped commits" else ""
-              s"ALTER MATERIALIZED VIEW $view SET REFRESH POLICY AUTO lets the next refresh rebuild it once from its " +
-                s"inputs' current snapshots$compensation, and ALTER MATERIALIZED VIEW $view SET REFRESH POLICY " +
-                s"${meta.refreshPolicy.sql} after that refresh restores its policy; DROP MATERIALIZED VIEW $view and " +
-                s"CREATE it again also keeps ${meta.refreshPolicy.sql}"
+              s"${OpenIvmInputRebaselineRequiredException.remedy(view)} rebuilds it once$compensation without changing " +
+                s"its ${meta.refreshPolicy.sql} policy"
           }
           throw new UnprovenTarget(
             StateLag,
             s"${meta.refreshPolicy.sql} refuses a full refresh of $view: $StateLag ($detail). $recovery. " +
               "No source cursor or target rows were advanced."
-          )
+          ) with InputRebaselineRequired
         }
         if (meta.refreshPolicy == RefreshPolicy.Auto && !resume && skipping)
           rebuildRefusal.foreach(reason =>
@@ -1714,7 +1712,7 @@ private[commands] object DeltaInputRefresh extends Logging {
             val interval = cut.intervals.find(_.baseTable == missing.source)
             val recovery =
               if (missing.raced)
-                Left("history disappeared during refresh; retry under AUTO to recover from the current snapshots")
+                Left("history disappeared during refresh")
               else if (meta.refreshPolicy == RefreshPolicy.Auto)
                 DeltaInputs.rebuildAfterUnavailablePrior(
                   spark,
