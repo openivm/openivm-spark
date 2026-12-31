@@ -1142,9 +1142,9 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         // actual output during the existing count, before any further filtering.
         // A write, or rows that may become one (`measure`), measures all of its bytes on any master, to size its files.
         // A key set measures within its budget on any master, so that a probe can broadcast it (#573).
-        val conf  = spark.sessionState.conf
-        val small = keyBudget(conf)
-        val local = spark.sparkContext.isLocal && conf.numShufflePartitions > 1
+        val conf     = spark.sessionState.conf
+        val small    = keyBudget(conf)
+        val shuffled = conf.numShufflePartitions > 1
         val budget =
           if (forWrite || measure) Long.MaxValue
           else if (forKeys) math.max(small, broadcastBudget)
@@ -1162,7 +1162,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
           else if (size > 0 && bytes > 0 && bytes < broadcastBudget)
             sized(result, Statistics(sizeInBytes = bytes, rowCount = Some(size)))
           else result
-        Staged(relation, size, forWrite && local && bytes < small, Some(bytes).filter(_ => forWrite || measure))
+        Staged(relation, size, forWrite && shuffled && bytes < small, Some(bytes).filter(_ => forWrite || measure))
       }
     }
 
@@ -5008,7 +5008,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         if (ordinal.nonEmpty || planner.extrema.nonEmpty || !keys.columns.forall(writeFields.contains)) None
         else
           LocatedReplace
-            .locate(stored, head, fresh.size, allowDistributed = compactRepair, wholeKeys = true)
+            .locate(stored, head, fresh.size, wholeKeys = true)
             .map(rows => planner.stage(UnionRepairKeys.restrict(rows, keys), s"${kind}_stored_rows"))
       val (current, prior) = ordinal.flatMap(_.suffix(keys, fresh.rows, stored)) match {
         case Some((tail, numbered, offset)) =>

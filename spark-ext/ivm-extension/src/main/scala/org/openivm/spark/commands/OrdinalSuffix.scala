@@ -195,7 +195,7 @@ private[commands] final case class OrdinalSuffix(
     // Clock labels can change even in the prefix. Use the same filter to
     // remove and recompute whole groups, so hash collisions only add work.
     // Avoid joining both the old rows and the new query to the key relation.
-    if (clock.isDefined && input.spark.sparkContext.isLocal) {
+    if (clock.isDefined) {
       val probe = CompactCdfWrite.forLookupKeys(keys).getOrElse(keys)
       input.keyPredicate(probe) match {
         case Some(filter) =>
@@ -213,15 +213,15 @@ private[commands] final case class OrdinalSuffix(
       else keys
     probe.persist()
     try {
-      val local = input.spark.sparkContext.isLocal && (clock.isEmpty || repairGroups.nonEmpty)
+      val scoped = clock.isEmpty || repairGroups.nonEmpty
       lazy val target = {
         val prior = StatementClockProjection.previousRows(input.spark, input.meta)
-        if (local) LockedDeltaScan.pinned(prior, input.meta.lastVersion) else prior
+        if (scoped) LockedDeltaScan.pinned(prior, input.meta.lastVersion) else prior
       }
       // Project the cached distinct result so predicate generation does not
       // re-read the lookup join.
       val scope =
-        if (local) input.keyPredicate(probe.select(probe.columns.toSeq.map(k => col(quote(k))): _*)) else None
+        if (scoped) input.keyPredicate(probe.select(probe.columns.toSeq.map(k => col(quote(k))): _*)) else None
       lazy val old = if (hasConstant) target.where(col(quote(rank)) > fixedRanks) else target
       // A predicate can only name a bounded number of keys. Beyond that, replacing rows
       // key by key costs more than one rewrite once a quarter of the keys changed.

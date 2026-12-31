@@ -53,13 +53,12 @@ private[commands] object LocatedReplace {
       stored: DataFrame,
       head: Snapshot,
       recomputed: Long,
-      allowDistributed: Boolean = false,
       wholeKeys: Boolean = false
   ): Option[DataFrame] = {
     val spark = stored.sparkSession
     val conf  = spark.sessionState.conf
     val names = Set(File, Position, "_metadata", CDCReader.CDC_TYPE_COLUMN_NAME)
-    val eligible = (allowDistributed || spark.sparkContext.isLocal) && recomputed <= MaxRows &&
+    val eligible = recomputed <= MaxRows &&
       head.checksumOpt.fold(head.numOfFiles)(_.numFiles) <= MaxFiles &&
       (useVectors(head, spark) || (wholeKeys && !DeletionVectorUtils.deletionVectorsWritable(head))) &&
       conf.getConf(DeltaSQLConf.DELTA_IDEMPOTENT_DML_TXN_APP_ID).isEmpty &&
@@ -87,7 +86,7 @@ private[commands] object LocatedReplace {
       .option("ignoreCorruptFiles", "false")
       .option("versionAsOf", head.version)
       .load(location)
-    if (spark.sparkContext.isLocal) LockedDeltaScan.pinned(rows, head.version) else rows
+    LockedDeltaScan.pinned(rows, head.version)
   }
 
   /** The stored rows that a refresh read, with their positions, and the version it read them from. */
@@ -123,7 +122,6 @@ private[commands] object LocatedReplace {
       spark: SparkSession,
       location: String,
       recomputed: Long,
-      allowDistributed: Boolean = false,
       wholeKeys: Boolean = false
   )(
       select: DataFrame => DataFrame
@@ -133,9 +131,7 @@ private[commands] object LocatedReplace {
     val selected =
       if (head.version < 0L) None
       else
-        locate(read(spark, location, head), head, recomputed, allowDistributed, wholeKeys).map(all =>
-          all -> select(all)
-        )
+        locate(read(spark, location, head), head, recomputed, wholeKeys).map(all => all -> select(all))
     selected match {
       case Some((all, some)) if all ne some =>
         WindowRankOne.withStagedChanges(some)(rows => use(Some(new Held(log, head, rows))))

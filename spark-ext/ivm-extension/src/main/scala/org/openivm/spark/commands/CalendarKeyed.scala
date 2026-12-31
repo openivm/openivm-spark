@@ -580,10 +580,10 @@ private[commands] object CalendarKeyed extends PredicateHelper {
       // Bound the key probe separately so payload joins keep their parallelism.
       val localLookup =
         // A windowed UNION probes each arm for changed owners and reads it again for the replacement.
-        spark.sparkContext.isLocal && (flag.nonEmpty || ordinal.nonEmpty || groupedLookup || joinedLookup || dateLookups ||
-          (ranked && frozen.isInstanceOf[Union]))
+        flag.nonEmpty || ordinal.nonEmpty || groupedLookup || joinedLookup || dateLookups ||
+          (ranked && frozen.isInstanceOf[Union])
       val reuseLookups =
-        (spark.sparkContext.isLocal && (numberedHistory || ordinal.exists(_.clock.isEmpty))) || frozen.exists {
+        numberedHistory || ordinal.exists(_.clock.isEmpty) || frozen.exists {
           case j: Join => j.joinType.isInstanceOf[ExistenceJoin] || localLookup
           case _       => false
         }
@@ -705,7 +705,7 @@ private[commands] object CalendarKeyed extends PredicateHelper {
             allowTaggedOwners = extrema.nonEmpty,
             filterDistinctImages = filterDistinctImages(frozen, boundaries),
             useCurrentOwner = ordinal.exists(_.clock.isDefined),
-            priorOwner = if (previous == today && spark.sparkContext.isLocal) {
+            priorOwner = if (previous == today) {
               val old = StatementClockProjection.previousRows(spark, input.meta)
               Some(LockedDeltaScan.pinned(old, input.meta.lastVersion).queryExecution.analyzed)
             } else None

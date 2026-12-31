@@ -19104,7 +19104,6 @@ case class RefreshMaterializedViewCommand(
                           spark,
                           meta.location,
                           count.toLong,
-                          allowDistributed = true,
                           wholeKeys = true
                         )(
                           UnionRepairKeys.restrict(_, keys)
