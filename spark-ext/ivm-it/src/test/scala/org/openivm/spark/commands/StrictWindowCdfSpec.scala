@@ -130,11 +130,11 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
     val session = spark.newSession()
     session.conf.set("spark.sql.adaptive.enabled", "false")
     session.conf.set("spark.sql.shuffle.partitions", "4")
-    val rows = session
-      .range(0L, 8L, 1L, 4)
-      .selectExpr("IF(id = 7, NULL, id % 3) AS k", "CAST(0 AS DOUBLE) AS v")
-    val before  = rows.union(rows.where("k = 1"))
-    val after   = rows.where("k IS NOT NULL").selectExpr("k", "IF(k = 2, -0.0D, v) AS v")
+    // Supply signed zeros as stored rows. Spark can fold IF(..., -0.0, 0.0) into one literal.
+    def staged(values: (Option[Long], Double)*) =
+      session.createDataFrame(session.sparkContext.parallelize(values.toList, 4)).toDF("k", "v")
+    val before  = staged(Some(0L) -> 0.0, Some(1L) -> 1.0, Some(1L) -> 1.0, Some(2L) -> 0.0, None -> 0.0)
+    val after   = staged(Some(0L) -> 0.0, Some(1L) -> 1.0, Some(2L) -> -0.0)
     val changed = WindowActiveKeys.changedKeys(after, before, Seq("k"), compact = true)
     changed.collect().map(_.get(0)).toSeq should contain theSameElementsAs Seq[Any](null, 1L, 2L)
     changed.queryExecution.executedPlan.toString should not include "Exchange"
