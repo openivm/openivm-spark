@@ -4,7 +4,7 @@ import com.fasterxml.jackson.databind.ObjectMapper
 import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.{Column, DataFrame, Row, SparkSession}
 import org.apache.spark.sql.catalyst.expressions.Cast
-import org.apache.spark.sql.delta.{DeltaColumnMapping, DeltaLog, NoMapping, Snapshot}
+import org.apache.spark.sql.delta.{DeltaColumnMapping, DeltaLog, NoMapping, RowId, Snapshot}
 import org.apache.spark.sql.delta.actions.{
   Action,
   AddCDCFile,
@@ -1130,6 +1130,8 @@ object DeltaSourceChanges {
     }
     actions.foreach {
       case _: Metadata | _: Protocol | _: AddFile | _: RemoveFile | _: AddCDCFile | _: SetTransaction | _: CommitInfo =>
+        ()
+      case domain: DomainMetadata if domain.domain == RowId.RowTrackingMetadataDomain(0L).toDomainMetadata.domain =>
         ()
       case _ => throw new IllegalStateException(s"Unsupported Delta log action at $version")
     }
