@@ -126,7 +126,7 @@ class StoredRowsChangedCdfSpec extends IvmParitySpecBase("stored-rows-changed") 
     }
   }
 
-  it("recomputes in place on a same-SQL CREATE OR REPLACE a view whose stored rows changed, keeps one that holds") {
+  it("repairs changed stored rows and catches up a healthy view on same-SQL CREATE OR REPLACE") {
     val src     = "srcr_src"
     val changed = Seq("srcr_auto" -> "AUTO", "srcr_strict" -> "INCREMENTAL STRICT")
     val current = "srcr_current" -> "INCREMENTAL STRICT"
@@ -141,16 +141,15 @@ class StoredRowsChangedCdfSpec extends IvmParitySpecBase("stored-rows-changed") 
     def state(view: String) = (meta(view).properties(MvMetadata.CreateRefreshIdKey), meta(view).location)
     val before              = views.map { case (view, _) => view -> (state(view) -> backingVersion(view)) }.toMap
 
-    // Restating the same definition recomputes a changed view in its own table.
     views.foreach { case (view, policy) => create(view, policy, sums(src), orReplace = true) }
-    changed.foreach { case (view, _) =>
+    views.foreach { case (view, _) =>
       withClue(s"$view: ") {
         state(view) shouldBe before(view)._1
         backingVersion(view) should be > before(view)._2
         assertMvCorrect(view, sums(src))
       }
     }
-    (state(current._1) -> backingVersion(current._1)) shouldBe before(current._1)
+    meta(changed.last._1).refreshPolicy shouldBe org.openivm.spark.common.RefreshPolicy.IncrementalStrict
 
     sql(s"INSERT INTO $src VALUES (6, 'a', 0.5555555555)")
     views.foreach { case (view, _) =>

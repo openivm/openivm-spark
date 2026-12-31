@@ -41,7 +41,7 @@ class ManagedReaderRestatementCdfSpec extends SourceHistoryLossScenarios("manage
         val downBody = s"SELECT v FROM $reader"
         create(downstream, "AUTO", downBody, orReplace = true)
         assertMvCorrect(downstream, downBody)
-        sql(s"DROP MATERIALIZED VIEW $parent")
+        sql(s"DROP MATERIALIZED VIEW $parent CASCADE")
         spark.catalog.tableExists(reader) shouldBe false
         spark.catalog.tableExists(downstream) shouldBe false
       }
