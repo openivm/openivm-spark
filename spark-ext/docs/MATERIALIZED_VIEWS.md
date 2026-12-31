@@ -2379,7 +2379,8 @@ resumes it. A foreign commit keeps its `state_lag` refusal.
 `refresh_id STRING`, `outcome STRING NOT NULL`, and `reason STRING`. When it
 resumes or rebuilds an existing view, these are the inner refresh's actual ID,
 outcome (for example `full_refresh_executed`) and reason. CREATE telemetry also
-reports that outcome. An unchanged no-op reports `create_already_exists` with
+reports that outcome and records the inner ID as `reconciled_refresh_id`.
+An unchanged no-op reports `create_already_exists` with
 null ID and reason. Result rows work with telemetry disabled; policies and
 resumption behavior are unchanged.
 

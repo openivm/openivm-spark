@@ -33,6 +33,11 @@ Legacy ordinary CREATE and REFRESH successes remain reusable without the field.
 Reconciled CREATE reuse still requires matching execution identity,
 classification, the exact source-version ranges, and pending-delta count;
 a later `create_already_exists` replay need not invent a nested REFRESH identity.
+During reconciliation, a refused REFRESH may retry as a rebuild. Nested REFRESH
+publication is deferred until reconciliation exits, so only its final attempt
+occupies the completed REFRESH path. Earlier failed attempts remain diagnostic
+log spans. This never overwrites an existing completed object or supersedes a
+successful or differently identified nested attempt.
 Reusable successes require a nonempty `source_versions` array that is unique
 and ascending by lower-cased canonical relation key. The internal duration may
 differ from the timestamp interval by at most 5 ms.
