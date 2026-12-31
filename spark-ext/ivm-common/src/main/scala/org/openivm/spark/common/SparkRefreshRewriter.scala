@@ -1853,18 +1853,26 @@ object SparkRefreshRewriter {
     val affectedName = s"openivm_affected_$view"
     val affectedRef  = s"`${affectedName.replace("`", "``")}`"
     val relation     = s"(?:${quote(affectedName)}|${quote(affectedRef)})"
-    val create       = s"(?is)^CREATE OR REPLACE TEMPORARY VIEW $relation AS\\s+SELECT DISTINCT\\b".r
+    val create       = s"(?is)^CREATE OR REPLACE TEMPORARY VIEW $relation AS\\s+".r
+    val body         = create.findPrefixMatchOf(affected).map(m => affected.substring(m.end)).getOrElse(return None)
+    val legacy       = body.toLowerCase(java.util.Locale.ROOT).endsWith(" openivm_union_delta_keys")
+    // The pinned compiler now names its UNION in a CTE and projects distinct keys after all arms.
+    // A DISTINCT inside just one arm does not prove that the delete keys are distinct.
+    val projected = !legacy && body.regionMatches(true, 0, "WITH", 0, 4) &&
+      parseLeadingCtes(body).exists(_.name.endsWith("_union"))
+    val top = findTopLevelSqlKeyword(body, 0, body.length, "SELECT").getOrElse(return None)
     if (
-      create.findFirstIn(affected).isEmpty ||
-      !affected.trim.toLowerCase(java.util.Locale.ROOT).endsWith(" openivm_union_delta_keys") ||
+      (!legacy && !projected) || """(?i)^SELECT\s+DISTINCT\b""".r.findPrefixOf(body.substring(top)).isEmpty ||
       !s"(?i)^DROP VIEW IF EXISTS $relation$$".r.pattern.matcher(normalized(drop)).matches()
     ) return None
 
     val identifier = """(?:`(?:``|[^`])+`|[A-Za-z_][A-Za-z0-9_]*)"""
     val target     = backtickMvName(targetName)
-    val remove     = s"(?i)^MERGE INTO ${quote(target)} AS v USING $relation AS d ON (.+) WHEN MATCHED THEN DELETE$$".r
+    val (tgt, src) = if (projected) ("openivm_tgt", "openivm_aff") else ("v", "d")
+    val remove =
+      s"(?i)^MERGE INTO ${quote(target)} AS $tgt USING $relation AS $src ON (.+) WHEN MATCHED THEN DELETE$$".r
     val comparison =
-      s"(?i)^(?:\\( )?d\\.($identifier)\\s*(?:<=>|IS NOT DISTINCT FROM)\\s*v\\.($identifier)(?: \\))?$$".r
+      s"(?i)^(?:\\( )?$src\\.($identifier)\\s*(?:<=>|IS NOT DISTINCT FROM)\\s*$tgt\\.($identifier)(?: \\))?$$".r
     val keys = normalized(delete) match {
       case remove(on) =>
         splitTopLevelAnd(on).toVector.map {

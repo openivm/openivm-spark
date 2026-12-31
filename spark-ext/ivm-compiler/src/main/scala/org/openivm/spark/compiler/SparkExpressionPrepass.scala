@@ -169,11 +169,17 @@ private[spark] object SparkExpressionPrepass {
   /** A cast Spark's analysis adds, for the operand it converts: written out around the operand, innermost type first,
     * or, for a constant, as the value Spark computes for it, keeping a set operation branch's column `name`.
     */
-  private final case class ImplicitCast(types: Seq[String], value: Option[String], name: Option[String] = None) {
+  private final case class ImplicitCast(
+      types: Seq[String],
+      value: Option[String],
+      name: Option[String] = None,
+      projection: Option[String] = None
+  ) {
     private def named(text: String): String = name.fold(text)(n => s"$text AS `${n.replace("`", "``")}`")
-    def render(operand: String): String = named(
-      types.foldLeft(operand)((text, dataType) => s"CAST($text AS $dataType)")
-    )
+    def render(operand: String): String = projection match {
+      case Some(columns) => s"SELECT $columns FROM ($operand) AS openivm_distinct_arm"
+      case None          => named(types.foldLeft(operand)((text, dataType) => s"CAST($text AS $dataType)"))
+    }
     def constant: Option[String] = value.map(named)
   }
 
@@ -2319,7 +2325,11 @@ private[spark] object SparkExpressionPrepass {
             cast.constant
               .filter(_ => held.isEmpty)
               .map(value => span -> ((_: String) => value))
-              .orElse(if (cast.types.nonEmpty) Some(span -> ((operand: String) => cast.render(operand))) else None)
+              .orElse(
+                if (cast.types.nonEmpty || cast.projection.nonEmpty)
+                  Some(span -> ((operand: String) => cast.render(operand)))
+                else None
+              )
         }
     }
     // Spark sums the values of an AVG in DOUBLE unless they are DECIMAL. The native compiler keeps an integral
@@ -3034,6 +3044,16 @@ private[spark] object SparkExpressionPrepass {
         branches(distinct.child).map(_.map(branch => branch.copy(grouped = branch.list.indices.toSet)))
       case _ => None
     }
+    // A name generated for an unnamed expression need not agree across Spark and the compiler.
+    def addressable(branch: LogicalPlan, output: Seq[Attribute]): Boolean =
+      output.map(_.name.toLowerCase(Locale.ROOT)).distinct.size == output.size &&
+        branches(branch).flatMap(_.headOption).exists { first =>
+          first.list.size == output.size && first.list.zip(output).forall {
+            case (a: Alias, col)               => a.name == col.name
+            case (a: UnresolvedAttribute, col) => a.nameParts.last == col.name
+            case _                             => false
+          }
+        }
     // Each written branch of `analyzed`, with the casts Spark adds to each of its columns there and above, `after`.
     def unionColumns(
         analyzed: Union,
@@ -3057,6 +3077,25 @@ private[spark] object SparkExpressionPrepass {
               }
               if (own.forall(_.isDefined) && own.exists(_.exists(_.nonEmpty))) (input, own.flatten) else (child, Nil)
             case _ => (child, Nil)
+          }
+          // A UNION DISTINCT nested under UNION ALL deduplicates before Spark widens its result.
+          // Preserve peer multiplicity and let both the changed keys and the replacement use the
+          // final decimal scale. Pushing this cast into either inner arm would merge distinct rows.
+          (input, branch) match {
+            case (Distinct(_: Union), Distinct(_: Union))
+                if own.exists(_.exists(narrows)) && own.flatten.forall(widensDecimal) &&
+                  addressable(branch, input.output) =>
+              for (
+                start <- branch.origin.startIndex; end <- branch.origin.stopIndex if start >= 0 && end < sql.length
+              ) {
+                val select = input.output.zip(own).map { case (field, chain) =>
+                  val name = s"`${field.name.replace("`", "``")}`"
+                  if (chain.isEmpty) name
+                  else chain.foldLeft(name)((c, cast) => s"CAST($c AS ${cast.dataType.sql})") + s" AS $name"
+                }
+                casts.update(Span(start, end + 1), ImplicitCast(Nil, None, projection = Some(select.mkString(", "))))
+              }
+            case _ =>
           }
           val chains = input.output.indices.map(k => own.lift(k).getOrElse(Nil) ++ after.lift(k).getOrElse(Nil))
           (input, branch) match {
