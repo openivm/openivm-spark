@@ -61,6 +61,13 @@ object Settings {
     assembly / artifact                    := Artifact(moduleName.value, "jar", "jar", "assembly")
   )
 
+  // These probes start a fresh Hive/Delta driver per phase. Keep their 240s deadlines independent of shard load.
+  val freshDriverTag = Tags.Tag("fresh-driver")
+  private val freshDriverSuites = Set(
+    "org.openivm.spark.common.rocksdb.InterceptStaleSnapshotCrashSpec",
+    "org.openivm.spark.common.rocksdb.RetainedCreateRegistrationSpec"
+  )
+
   /// Per-class parallel JVM fork for heavy SparkSession tests.
   ///
   /// Each ScalaTest spec runs in its own forked JVM and the JVMs run in
@@ -90,7 +97,7 @@ object Settings {
       val envs     = (Test / envVars).value
       val baseDir  = (Test / baseDirectory).value
       (Test / definedTests).value.map { test =>
-        Group(
+        val group = Group(
           name = test.name,
           tests = Seq(test),
           runPolicy = SubProcess(
@@ -100,6 +107,7 @@ object Settings {
               .withWorkingDirectory(Some(baseDir))
           )
         )
+        if (freshDriverSuites(test.name)) group.withTags(Seq(freshDriverTag -> 1)) else group
       }
     }
   )
