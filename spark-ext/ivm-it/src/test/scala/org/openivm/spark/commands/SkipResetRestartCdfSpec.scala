@@ -2,8 +2,10 @@ package org.openivm.spark.commands
 
 import java.nio.charset.StandardCharsets
 import java.nio.file.{Files, Paths}
+import com.fasterxml.jackson.databind.ObjectMapper
 import org.apache.spark.sql.SparkSession
-import org.openivm.spark.common.{DeltaSourceChanges, FeatureGate}
+import org.apache.spark.sql.catalyst.TableIdentifier
+import org.openivm.spark.common.{DeltaCommitClassifier, DeltaSourceChanges, FeatureGate, MvCatalog}
 import org.openivm.spark.common.rocksdb.StateSyncWriterLeaseSpec
 
 private[commands] object SkipResetRestart {
@@ -25,11 +27,11 @@ private[commands] object SkipResetRestart {
 
   def main(args: Array[String]): Unit = {
     val root      = Paths.get(args(0))
-    val spark     = RetypeStopRestart.start(root, 0)
+    val spark     = RetypeStopRestart.start(root, 0, incrementalSync = args.lift(2).map(_.toBoolean))
     val stopWrite = args.lift(1)
     spark.sql(s"CREATE TABLE $Source (k INT, v INT) USING DELTA")
-    spark.sql(s"INSERT INTO $Source VALUES (1, 10), (2, 20)")
-    stopWrite.foreach(_ => spark.sql(s"INSERT INTO $Source VALUES (1, 10)"))
+    val seed = if (stopWrite.isDefined) "(1,10),(1,10),(2,20)" else "(1,10),(2,20)"
+    spark.sql(s"INSERT INTO $Source VALUES $seed")
     RetypeStopRestart.create(
       spark,
       View,
@@ -68,18 +70,30 @@ private[commands] object SkipResetRestart {
 class SkipResetRestartCdfSpec extends RetypeStopRestartScenarios(backing = true) {
   import SkipResetRestart._
 
-  Seq("finalize", "retirement").foreach { step =>
-    it(s"publishes an approved reset after driver loss before $step without approving a later reset") {
+  Seq("finalize" -> false, "finalize" -> true, "retirement" -> true).foreach { case (step, v3) =>
+    it(s"publishes an approved reset after driver loss at $step with V${if (v3) 3 else 2} state") {
       val root = Files.createTempDirectory(Paths.get("target").toAbsolutePath, "sr716-")
-      stopDriver(root, "org.openivm.spark.commands.SkipResetRestart", step)
+      stopDriver(root, "org.openivm.spark.commands.SkipResetRestart", step, v3.toString)
       StateSyncWriterLeaseSpec.awaitExpiry(root.resolve("sync"))
-      val spark = RetypeStopRestart.start(root, 1)
+      val spark = RetypeStopRestart.start(root, 1, incrementalSync = Some(v3))
       def correct(view: String, values: String): Unit = {
         val actual   = spark.table(view).select("k", "v")
         val expected = spark.sql(s"SELECT * FROM VALUES $values AS t(k,v)")
         (actual.exceptAll(expected).count(), expected.exceptAll(actual).count()) shouldBe ((0L, 0L))
       }
       try {
+        val old  = new String(Files.readAllBytes(root.resolve("receipt")), StandardCharsets.UTF_8)
+        val meta = MvCatalog.lookup(spark, TableIdentifier(View)).get
+        val metadata =
+          spark.sql(s"DESCRIBE HISTORY delta.`${meta.location}` LIMIT 1").head().getAs[String]("userMetadata")
+        DeltaCommitClassifier.marker(metadata) shouldBe DeltaCommitClassifier.FullRecomputeCdfCommit
+        val json   = new ObjectMapper()
+        val intent = DeltaCommitClassifier.refreshEvidence(metadata).flatMap(RefreshCommitEvidence.intentOf).get
+        val cut    = json.readTree(json.readTree(intent).get("cut").asText())
+        val audit  = cut.get("sources").get(0).get("accepted_reset")
+        audit.get("acceptance").asText() shouldBe old
+        audit.get("from_version").asLong() shouldBe 3L
+        audit.get("to_version").asLong() shouldBe 4L
         correct(View, "(3,30),(3,30)")
         correct(View + "_child", "(1,10),(1,10),(2,20)")
         spark.sql(s"INSERT INTO $Source VALUES (5,50),(5,50)")
@@ -93,7 +107,6 @@ class SkipResetRestartCdfSpec extends RetypeStopRestartScenarios(backing = true)
         correct(View, after)
         spark.sql(s"REFRESH MATERIALIZED VIEW ${View}_child")
         correct(View + "_child", after)
-        val old = new String(Files.readAllBytes(root.resolve("receipt")), StandardCharsets.UTF_8)
         spark.conf.set(FeatureGate.SkipAcceptResetKey, old)
         spark.sql(s"INSERT OVERWRITE TABLE $Source VALUES (6,60)")
         val next = refusal(intercept[Exception](guarded()))

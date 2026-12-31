@@ -2154,7 +2154,7 @@ private[commands] object DeltaInputs extends Logging {
           reviewAmbiguous = version => { ambiguous += version; () }
         )
         val (change, feedGap) =
-          try skipGapPlan(log, rule.policy.mode)(plan)
+          try skipGapPlan(log, rule.policy.mode, view, name)(plan)
           catch {
             case change: DeltaSourceChanges.ReadContractChange
                 if rule.policy.mode == "cdf" && changeFeedToggled(log, change.version) &&
@@ -2426,15 +2426,26 @@ private[commands] object DeltaInputs extends Logging {
 
   // A re-enabled feed cannot describe writes made while it was off. Only the log reader can prove the skipping
   // interval across a feed toggle; it still validates every commit, including any other read-contract changes.
-  private def skipGapPlan(log: DeltaLog, mode: String)(
+  private def skipGapPlan(log: DeltaLog, mode: String, view: String, source: String)(
       plan: String => DeltaSourceChanges.Plan
   ): (DeltaSourceChanges.Plan, Boolean) =
     try plan(mode) -> false
     catch {
       case change: DeltaSourceChanges.ReadContractChange
           if mode == "cdf" && CdfChangePropagation.logHasCdf(log) && changeFeedToggled(log, change.version) =>
-        plan("log") -> true
+        try plan("log") -> true
+        catch {
+          case NonFatal(missing) if CdfChangeAvailability.isChangeDataUnavailable(missing) =>
+            throw unprovenFeedGap(view, source, historyDetail(missing))
+        }
     }
+
+  private def unprovenFeedGap(view: String, source: String, why: String): OpenIvmInputRebaselineRequiredException =
+    new OpenIvmInputRebaselineRequiredException(
+      view,
+      s"Materialized view $view cannot reconstruct input $source across its change feed gap: $why. " +
+        "Restore the missing Delta history or retained input state and retry. No source cursor or target rows were advanced."
+    )
 
   /** The skipping input `old` re-cut at `source`, its current snapshot. Its compensation carries forward, with that of
     * every change commit it skipped since `old` whose files remain, so it reads the rows it accepted without reading a
@@ -2459,7 +2470,7 @@ private[commands] object DeltaInputs extends Logging {
       else
         Some(
           Try(
-            skipGapPlan(log, old.rule.policy.mode) { mode =>
+            skipGapPlan(log, old.rule.policy.mode, view, name) { mode =>
               DeltaSourceChanges.plan(
                 log,
                 old.source.tableId,
@@ -2479,12 +2490,7 @@ private[commands] object DeltaInputs extends Logging {
       case Some(Success((plan, feedGap))) =>
         val (readable, skipped) = plan.readableSkipped
         if (feedGap && skipped.nonEmpty)
-          throw new OpenIvmInputRebaselineRequiredException(
-            view,
-            s"Materialized view $view cannot reconstruct input $name across its change feed gap: skipped " +
-              s"changes at versions ${skipped.mkString(", ")} are unreadable. Restore the missing Delta files and " +
-              "retry. No source cursor or target rows were advanced."
-          )
+          throw unprovenFeedGap(view, name, s"skipped changes at versions ${skipped.mkString(", ")} are unreadable")
         val accepted = plan.accepted.map { case (from, to) => to - from + 1L }.sum
         (Some(readable), skipped, skipped.size.toLong, accepted, false)
       case Some(Failure(failure)) if resume && CdfChangeAvailability.isChangeDataUnavailable(failure) =>
@@ -2518,7 +2524,8 @@ private[commands] object DeltaInputs extends Logging {
             s"${OpenIvmInputRebaselineRequiredException.rebaselineRemedy(view)}. ${MaterializedDropPolicy.warning(spark, meta)}"
         )
     def mergedCopy(reason: String, useRetained: Boolean = true): Either[String, Recut] = {
-      if (!resume) Left(reason)
+      if (gap.exists(_.toOption.exists(_._2))) throw unprovenFeedGap(view, name, reason)
+      else if (!resume) Left(reason)
       else {
         val accepted = Try {
           val rows =
@@ -2988,15 +2995,18 @@ private[commands] object DeltaInputs extends Logging {
       ).toOption.exists(_.resetsOnly)
       if (rule.policy.mode == "cdf" && !CdfChangePropagation.logHasCdf(log) && !resetOnly) {
         val next =
-          rebuildRefusal(spark, meta, target, analyzed, captured, program, winner, checkWinner, provenExact) match {
-            case Some(reason) =>
-              s"DROP MATERIALIZED VIEW $view and CREATE it again: a refresh cannot rebuild it because $reason. ${MaterializedDropPolicy
-                  .warning(spark, meta)}"
-            case None if meta.refreshPolicy == RefreshPolicy.Auto =>
-              "the next refresh rebuilds the view once from its inputs' current snapshots"
-            case None =>
-              OpenIvmInputRebaselineRequiredException.resumeAdvice(view).stripSuffix(".")
-          }
+          if (rule.policy.skip)
+            s"retry the refresh or ${OpenIvmInputRebaselineRequiredException.remedy(view)} with readable input history"
+          else
+            rebuildRefusal(spark, meta, target, analyzed, captured, program, winner, checkWinner, provenExact) match {
+              case Some(reason) =>
+                s"DROP MATERIALIZED VIEW $view and CREATE it again: a refresh cannot rebuild it because $reason. ${MaterializedDropPolicy
+                    .warning(spark, meta)}"
+              case None if meta.refreshPolicy == RefreshPolicy.Auto =>
+                "the next refresh rebuilds the view once from its inputs' current snapshots"
+              case None =>
+                OpenIvmInputRebaselineRequiredException.resumeAdvice(view).stripSuffix(".")
+            }
         throw disabled(log, s.name, Some(view), next)
       }
       s.name -> log
