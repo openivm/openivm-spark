@@ -206,7 +206,7 @@ private[commands] object CalendarRanking extends PredicateHelper {
         .getOrElse(return false)
       val stored =
         input.profile.timeStep("calendar_index_frame")(AppendStateTargetIndex.frame(spark, schema, lookup.entries))
-      val stagedKeys = collectedKeys(input, schema, changed)
+      val stagedKeys = collectedKeys(input, keys.schema, changed)
       val log        = DeltaLog.forTable(spark, new Path(input.meta.location))
       var committed  = false
       input.profile.timeStep("calendar_index_publish") {
