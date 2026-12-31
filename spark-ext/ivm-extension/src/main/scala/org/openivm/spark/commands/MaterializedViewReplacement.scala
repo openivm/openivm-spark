@@ -424,14 +424,8 @@ private[spark] object MaterializedViewReplacement extends Logging {
                   )
                   DeltaInputPlan.within(target) {
                     MvColumnContract.requireDeclarable(spark, live, cmd.properties, refreshed = true)
-                    // Preserve same-definition repair for proven drift in ordinary CDF views without temporarily
-                    // changing their policy. Delta subscriptions take their separate policy-preserving path above.
-                    val repair = live.refreshPolicy == RefreshPolicy.IncrementalStrict &&
-                      cmd.refreshPolicy != RefreshPolicy.Full &&
-                      (lostHistory(spark, live).nonEmpty ||
-                        RecordedProjection.rederived(spark, cmd.name, live).nonEmpty ||
-                        ExactTextCdf.storedRowsChanged(spark, live))
-                    RefreshMaterializedViewCommand(cmd.name, full = repair).run(spark)
+                    // Catch up under the current policy; explicit FULL is required to repair a STRICT refusal.
+                    RefreshMaterializedViewCommand(cmd.name).run(spark)
                     if (cmd.refreshPolicy != live.refreshPolicy)
                       AlterMaterializedViewSetRefreshPolicyCommand(cmd.name, cmd.refreshPolicy).run(spark)
                     // Declaring a unique key checks the rows the view holds rather than rebuilding it.

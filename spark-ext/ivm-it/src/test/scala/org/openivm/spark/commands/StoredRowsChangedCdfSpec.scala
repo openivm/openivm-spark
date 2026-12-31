@@ -3,14 +3,14 @@ package org.openivm.spark.commands
 import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.delta.DeltaLog
-import org.openivm.spark.common.{FeatureGate, MvCatalog, MvMetadata}
+import org.openivm.spark.common.{FeatureGate, MvCatalog, MvMetadata, RefreshPolicy}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 /** A view a STRING input feeds proves, on its first refresh in a session, that the rows it stores are the rows its
   * definition gives at the cut its last refresh recorded. Rows an earlier build left, such as DECIMAL sums it rounded
   * to 6 places (#345), fail that proof: AUTO and INCREMENTAL recompute the view once and maintain it from then on, and
   * INCREMENTAL STRICT refuses before any write and names remedies that work (#363). A same-SQL CREATE OR REPLACE
-  * makes the same proof without writing: it rebuilds such a view under every policy and keeps one whose rows hold. A
+  * catches up under the current policy, including the same refusal under STRICT. A
   * Delta subscription rebuilds such rows under AUTO and refuses them otherwise, as rows it cannot prove. DECIMAL
   * products keep Spark's type (#353), so a new session proves them and refreshes incrementally, and products an earlier
   * build rounded recompute once, as the sums do.
@@ -104,7 +104,7 @@ class StoredRowsChangedCdfSpec extends IvmParitySpecBase("stored-rows-changed") 
         refused.getMessage should include("historical CDF text cut")
         refused.getMessage should include("SET REFRESH POLICY AUTO")
         refused.getMessage should include("SET REFRESH POLICY FULL")
-        refused.getMessage should include("CREATE OR REPLACE MATERIALIZED VIEW")
+        refused.getMessage should include(s"REFRESH MATERIALIZED VIEW $view FULL")
         refused.getMessage should include("DROP MATERIALIZED VIEW")
         (backingVersion(view), meta(view)) shouldBe before
       }
@@ -126,7 +126,7 @@ class StoredRowsChangedCdfSpec extends IvmParitySpecBase("stored-rows-changed") 
     }
   }
 
-  it("repairs changed stored rows and catches up a healthy view on same-SQL CREATE OR REPLACE") {
+  it("catches up and repairs under AUTO but requires explicit FULL for STRICT drift on same-SQL replacement") {
     val src     = "srcr_src"
     val changed = Seq("srcr_auto" -> "AUTO", "srcr_strict" -> "INCREMENTAL STRICT")
     val current = "srcr_current" -> "INCREMENTAL STRICT"
@@ -141,7 +141,16 @@ class StoredRowsChangedCdfSpec extends IvmParitySpecBase("stored-rows-changed") 
     def state(view: String) = (meta(view).properties(MvMetadata.CreateRefreshIdKey), meta(view).location)
     val before              = views.map { case (view, _) => view -> (state(view) -> backingVersion(view)) }.toMap
 
-    views.foreach { case (view, policy) => create(view, policy, sums(src), orReplace = true) }
+    val (strict, policy) = changed.last
+    val strictBefore     = (meta(strict), backingVersion(strict))
+    intercept[AnalysisException] {
+      create(strict, policy, sums(src), orReplace = true)
+    }.getMessage should include(RecordedProjection.ErrorClass)
+    (meta(strict), backingVersion(strict)) shouldBe strictBefore
+    sql(s"REFRESH MATERIALIZED VIEW $strict FULL")
+    Seq(changed.head, current).foreach { case (view, currentPolicy) =>
+      create(view, currentPolicy, sums(src), orReplace = true)
+    }
     views.foreach { case (view, _) =>
       withClue(s"$view: ") {
         state(view) shouldBe before(view)._1
@@ -149,7 +158,7 @@ class StoredRowsChangedCdfSpec extends IvmParitySpecBase("stored-rows-changed") 
         assertMvCorrect(view, sums(src))
       }
     }
-    meta(changed.last._1).refreshPolicy shouldBe org.openivm.spark.common.RefreshPolicy.IncrementalStrict
+    meta(strict).refreshPolicy shouldBe RefreshPolicy.IncrementalStrict
 
     sql(s"INSERT INTO $src VALUES (6, 'a', 0.5555555555)")
     views.foreach { case (view, _) =>
