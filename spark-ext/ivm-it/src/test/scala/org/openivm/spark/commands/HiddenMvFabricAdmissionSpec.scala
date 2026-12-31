@@ -64,11 +64,13 @@ class HiddenMvFabricAdmissionSpec extends IvmParitySpecBase("hidden-mv-fabric-ad
     assert(created.refreshType == RefreshTypeCode.ClockWindowRecompute)
     assert(HiddenMvAdmission.automatic(created), "Fabric CREATE bypassed automatic hidden-pair admission")
     assertMvCorrect(parent.unquotedString, body.replace("current_timestamp()", s"TIMESTAMP '${first.toString}'"))
+    assert(spark.sql(s"VERIFY MATERIALIZED VIEW ${parent.unquotedString}").head().getAs[String]("status") == "PASS")
     sql(s"UPDATE $left SET amount=42 WHERE id=1")
     EvaluationClock.withFixedClock(second) {
       sql(s"REFRESH MATERIALIZED VIEW ${parent.unquotedString} EXPECT QUERY HASH '$hash' IF EXISTS")
     }
     assertMvCorrect(parent.unquotedString, body.replace("current_timestamp()", s"TIMESTAMP '${second.toString}'"))
     assert(HiddenMvAdmission.automatic(MvCatalog.lookup(spark, parent).get))
+    assert(spark.sql(s"VERIFY MATERIALIZED VIEW ${parent.unquotedString}").head().getAs[String]("status") == "PASS")
   }
 }
