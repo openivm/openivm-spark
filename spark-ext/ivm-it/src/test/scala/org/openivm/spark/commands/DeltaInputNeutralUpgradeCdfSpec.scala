@@ -1,6 +1,8 @@
 package org.openivm.spark.commands
 
+import io.delta.tables.DeltaTable
 import org.apache.spark.sql.delta.DeltaLog
+import org.apache.spark.sql.types.{IntegerType, LongType, MetadataBuilder, StructField}
 import org.openivm.spark.common.FeatureGate
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
@@ -21,6 +23,22 @@ class DeltaInputNeutralUpgradeCdfSpec extends IvmParitySpecBase("delta-input-neu
       .toString
 
   private def log(table: String): DeltaLog = DeltaLog.forTable(spark, location(table))
+
+  private def createIdentitySource(table: String): Unit = {
+    val identity = new MetadataBuilder()
+      .putLong("delta.identity.start", 1L)
+      .putLong("delta.identity.step", 1L)
+      .putBoolean("delta.identity.allowExplicitInsert", false)
+      .build()
+    DeltaTable
+      .create(spark)
+      .tableName(table)
+      .addColumn(StructField("id", LongType, nullable = false, identity))
+      .addColumn("v", IntegerType)
+      .property("delta.enableChangeDataFeed", "true")
+      .execute()
+    ()
+  }
 
   private def createViews(prefix: String, source: String): Seq[String] = {
     val views = Seq(s"${prefix}_strict" -> "INCREMENTAL STRICT", s"${prefix}_auto" -> "AUTO")
@@ -101,9 +119,7 @@ class DeltaInputNeutralUpgradeCdfSpec extends IvmParitySpecBase("delta-input-neu
 
   it("ignores IDENTITY high-water-mark changes across repeated skip-listed appends") {
     val source = "dinu_identity_source"
-    sql(
-      s"CREATE TABLE $source (id BIGINT GENERATED ALWAYS AS IDENTITY (START WITH 1 INCREMENT BY 1), v INT) USING DELTA"
-    )
+    createIdentitySource(source)
     sql(s"INSERT INTO $source (v) VALUES (10),(20),(30),(40)")
     val views = createViews("dinu_identity", source)
 
@@ -113,9 +129,7 @@ class DeltaInputNeutralUpgradeCdfSpec extends IvmParitySpecBase("delta-input-neu
 
   it("keeps an IDENTITY skip-listed source incremental across DV enablement and skipped DV deletes and updates") {
     val source = "dinu_identity_dv_source"
-    sql(
-      s"CREATE TABLE $source (id BIGINT GENERATED ALWAYS AS IDENTITY (START WITH 1 INCREMENT BY 1), v INT) USING DELTA"
-    )
+    createIdentitySource(source)
     sql(s"INSERT INTO $source (v) VALUES (10),(20),(30),(40)")
     val views = createViews("dinu_identity_dv", source)
 

@@ -55,8 +55,7 @@ class DeltaFeatureTargetCheckpointSpec extends IvmParitySpecBase("delta-feature-
   }
 
   it("keeps target checkpoint-policy changes maintenance-only on strict and auto views") {
-    sql("CREATE DATABASE IF NOT EXISTS dft_raw").collect()
-    val source = "dft_raw.checkpoint"
+    val source = "dft_checkpoint_source"
     sql(s"CREATE TABLE $source (id BIGINT, v INT) USING DELTA").collect()
     sql(s"INSERT INTO $source VALUES (1,10),(2,20)").collect()
     val body = s"SELECT id, v FROM $source"
