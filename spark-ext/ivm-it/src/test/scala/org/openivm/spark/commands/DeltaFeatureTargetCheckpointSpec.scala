@@ -76,8 +76,10 @@ class DeltaFeatureTargetCheckpointSpec extends IvmParitySpecBase("delta-feature-
 
     val before = views.map { case (view, _) => view -> mvDataVersion(view) }.toMap
     sql(s"INSERT INTO $source VALUES (3,30)").collect()
-    views.foreach { case (view, _) =>
-      refreshMv(view)
+    views.zipWithIndex.foreach { case ((view, create), i) =>
+      if (i == 0) restartSpark(extraSparkConf)
+      sql(create).collect()
+      sql(s"REFRESH MATERIALIZED VIEW $view").collect()
       assertMvCorrect(view, s"$body UNION ALL SELECT 3 AS id, 30 AS v")
       val feed = spark.read
         .format("delta")

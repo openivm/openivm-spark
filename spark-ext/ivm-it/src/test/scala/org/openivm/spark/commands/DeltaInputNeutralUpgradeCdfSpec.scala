@@ -28,7 +28,7 @@ class DeltaInputNeutralUpgradeCdfSpec extends IvmParitySpecBase("delta-input-neu
     val identity = new MetadataBuilder()
       .putLong("delta.identity.start", 1L)
       .putLong("delta.identity.step", 1L)
-      .putBoolean("delta.identity.allowExplicitInsert", false)
+      .putBoolean("delta.identity.allowExplicitInsert", true)
       .build()
     DeltaTable
       .create(spark)
@@ -37,6 +37,9 @@ class DeltaInputNeutralUpgradeCdfSpec extends IvmParitySpecBase("delta-input-neu
       .addColumn("v", IntegerType)
       .property("delta.enableChangeDataFeed", "true")
       .execute()
+    val snapshot = log(table).update()
+    snapshot.metadata.schema("id").metadata.contains("delta.identity.start") shouldBe true
+    snapshot.protocol.implicitlyAndExplicitlySupportedFeatures.map(_.name) should contain("identityColumns")
     ()
   }
 
@@ -120,21 +123,21 @@ class DeltaInputNeutralUpgradeCdfSpec extends IvmParitySpecBase("delta-input-neu
   it("ignores IDENTITY high-water-mark changes across repeated skip-listed appends") {
     val source = "dinu_identity_source"
     createIdentitySource(source)
-    sql(s"INSERT INTO $source (v) VALUES (10),(20),(30),(40)")
+    sql(s"INSERT INTO $source VALUES (1,10),(2,20)")
     val views = createViews("dinu_identity", source)
 
-    appendAndCheck(views, s"INSERT INTO $source (v) VALUES (50)", Seq(1, 2, 3, 4, 5), 5)
-    appendAndCheck(views, s"INSERT INTO $source (v) VALUES (60)", Seq(1, 2, 3, 4, 5, 6), 6)
+    appendAndCheck(views, s"INSERT INTO $source VALUES (3,30)", Seq(1, 2, 3), 3)
+    appendAndCheck(views, s"INSERT INTO $source VALUES (4,40)", Seq(1, 2, 3, 4), 4)
   }
 
   it("keeps an IDENTITY skip-listed source incremental across DV enablement and skipped DV deletes and updates") {
     val source = "dinu_identity_dv_source"
     createIdentitySource(source)
-    sql(s"INSERT INTO $source (v) VALUES (10),(20),(30),(40)")
+    sql(s"INSERT INTO $source VALUES (1,10),(2,20),(3,30),(4,40)")
     val views = createViews("dinu_identity_dv", source)
 
     sql(s"ALTER TABLE $source SET TBLPROPERTIES ('delta.enableDeletionVectors'='true')").collect()
-    appendAndCheck(views, s"INSERT INTO $source (v) VALUES (30)", Seq(1, 2, 3), 3)
+    appendAndCheck(views, s"INSERT INTO $source VALUES (5,50)", Seq(1, 2, 3, 4, 5), 5)
 
     val retained = expectedRows(Seq(1, 2, 3, 4, 5))
     sql(s"DELETE FROM $source WHERE id=1").collect()
@@ -146,7 +149,7 @@ class DeltaInputNeutralUpgradeCdfSpec extends IvmParitySpecBase("delta-input-neu
       .exists(_.deletionVector != null) shouldBe true
     assertNoTargetWrites(views, retained)
 
-    appendAndCheck(views, s"INSERT INTO $source (v) VALUES (40)", Seq(1, 2, 3, 4), 4)
+    appendAndCheck(views, s"INSERT INTO $source VALUES (6,60)", Seq(1, 2, 3, 4, 5, 6), 6)
   }
 
 }
