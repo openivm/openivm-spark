@@ -10104,8 +10104,9 @@ case class RefreshMaterializedViewCommand(
             "actualCols"  -> actual,
             "suggestion" -> approvalHint
               .getOrElse(
-                "DROP and recreate the materialized view; CREATE OR REPLACE cannot redefine one with " +
-                  "a Delta subscription"
+                s"If the stored query still analyzes, run ALTER MATERIALIZED VIEW ${sqlIdent(name)} " +
+                  "RESUME INPUTS FROM CURRENT SNAPSHOT. Otherwise DROP and recreate the materialized view; " +
+                  "CREATE OR REPLACE cannot redefine one with a Delta subscription"
               )
               .concat(". " + MaterializedDropPolicy.warning(spark, meta))
           )
