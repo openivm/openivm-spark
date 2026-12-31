@@ -1645,10 +1645,9 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
 
     spark.conf.set(FeatureGate.StrictRepairEnabledKey, "true")
     try {
-      sql("TRUNCATE TABLE sw_spares")
-      sql("INSERT INTO sw_spares VALUES ('new',6,1)")
+      sql("INSERT OVERWRITE sw_spares VALUES ('new',6,1)")
       val reset = sql(s"REFRESH MATERIALIZED VIEW sw_routed EXPECT QUERY HASH '$hash' IF EXISTS").head()
-      reset.getAs[String]("reason") shouldBe "strict_repair:source_replaced"
+      reset.getAs[String]("outcome") shouldBe "incremental_executed"
       assertMvCorrect("sw_routed", q)
       sql("DROP TABLE sw_spares")
       sql("CREATE TABLE sw_spares (code STRING, lane INT, ts INT) USING DELTA")
