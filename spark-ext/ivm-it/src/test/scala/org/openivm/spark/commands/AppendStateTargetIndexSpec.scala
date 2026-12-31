@@ -172,6 +172,12 @@ class AppendStateTargetIndexSpec extends IvmParitySpecBase("append-state-target-
     val indexedCommit = log.update()
     val indexedFiles  = indexedCommit.allFiles.collect().filterNot(file => originalPaths.contains(file.path)).toSeq
     indexedFiles should not be empty
+    val receipt = LocatedReplace.IndexedCommitReceipt(
+      head.metadata.id,
+      indexedCommit.version,
+      Set.empty,
+      indexedFiles
+    )
     row(1000L, 1000L).write.format("delta").mode("append").save(location)
     val latest = log.update()
     latest.version shouldBe head.version + 2L
@@ -186,7 +192,7 @@ class AppendStateTargetIndexSpec extends IvmParitySpecBase("append-state-target-
       Seq("k"),
       changed,
       token,
-      indexedFiles
+      receipt
     ) shouldBe false
     AppendStateTargetIndex.isReadyAt(spark, viewKey, head, schema, Seq("k")) shouldBe true
     AppendStateTargetIndex.isReadyAt(spark, viewKey, latest, schema, Seq("k")) shouldBe false

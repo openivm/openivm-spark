@@ -5,7 +5,7 @@ import org.apache.spark.sql.{DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.expressions.Literal.TrueLiteral
 import org.apache.spark.sql.catalyst.util.CharVarcharUtils
 import org.apache.spark.sql.delta.{DeltaLog, DeltaOperations, Snapshot}
-import org.apache.spark.sql.delta.actions.AddFile
+import org.apache.spark.sql.delta.actions.{AddFile, RemoveFile}
 import org.apache.spark.sql.delta.commands.{
   DeletionVectorBitmapGenerator,
   DeletionVectorUtils,
@@ -35,6 +35,12 @@ private[commands] object LocatedReplace {
   private val MaxFiles = 10000L
 
   private final case class TargetMarker(appId: String, version: Long)
+  final case class IndexedCommitReceipt(
+      tableId: String,
+      committedVersion: Long,
+      removedPhysicalPaths: Set[String],
+      addedFiles: Seq[AddFile]
+  )
 
   // Only refresh-owned markers for the next target version are safe on the direct writer. It must register the same
   // SetTransaction action as Delta's normal writer so the outer refresh fence can prove this commit.
@@ -217,7 +223,7 @@ private[commands] object LocatedReplace {
       rows: DataFrame,
       writers: Int,
       physicalRows: Map[String, Long]
-  ): Option[(Int, Seq[AddFile])] = {
+  ): Option[IndexedCommitReceipt] = {
     val spark  = rows.sparkSession
     val marker = targetMarker(spark, head).getOrElse(return None)
     val touched = log.withNewTransaction(None) { txn =>
@@ -262,8 +268,11 @@ private[commands] object LocatedReplace {
             Seq(DeltaOperations.MergePredicate(None, "insert")),
             Nil
           )
-          txn.commitIfNeeded(retired ++ written, operation)
-          count -> added
+          val actions = retired ++ written
+          txn.commitIfNeeded(actions, operation)
+          val transactionAddedPaths = actions.collect { case file: AddFile => file.path }.toSet
+          val removedPaths = actions.collect { case file: RemoveFile => file.path }.toSet -- transactionAddedPaths
+          IndexedCommitReceipt(head.metadata.id, head.version + 1L, removedPaths, added)
         }
       }
     }

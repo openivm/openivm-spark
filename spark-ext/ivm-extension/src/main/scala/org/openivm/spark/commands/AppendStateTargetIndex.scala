@@ -578,10 +578,15 @@ private[commands] object AppendStateTargetIndex {
       keys: Seq[String],
       changed: Seq[Array[Byte]],
       lookupToken: LookupToken,
-      files: Seq[org.apache.spark.sql.delta.actions.AddFile],
+      receipt: LocatedReplace.IndexedCommitReceipt,
       orderedColumn: Option[String] = None
   ): Boolean = {
-    if (newHead.metadata.id != head.metadata.id || newHead.version != head.version + 1L) return false
+    if (
+      newHead.metadata.id != head.metadata.id ||
+      receipt.tableId != head.metadata.id ||
+      receipt.committedVersion != head.version + 1L ||
+      newHead.version != receipt.committedVersion
+    ) return false
     val log   = DeltaLog.forTable(spark, new Path(location))
     val fresh = log.update()
     if (fresh.version != newHead.version || fresh.metadata.id != newHead.metadata.id) return false
@@ -598,10 +603,10 @@ private[commands] object AppendStateTargetIndex {
       return false
     val orderedPutsBuilder = Vector.newBuilder[(Array[Byte], Array[Byte])]
     val puts =
-      if (files.isEmpty) Vector.empty
+      if (receipt.addedFiles.isEmpty) Vector.empty
       else {
         val table         = LocatedReplace.read(spark, location, newHead)
-        val data          = LockedDeltaScan.subset(table, newHead, files).getOrElse(return false)
+        val data          = LockedDeltaScan.subset(table, newHead, receipt.addedFiles).getOrElse(return false)
         val indexed       = indexedRows(spark, data, schema)
         val keyIndices    = indices(schema, keys).getOrElse(return false)
         val indexedSchema = indexed.schema
@@ -651,12 +656,10 @@ private[commands] object AppendStateTargetIndex {
         if (result.exists { case (key, _) => !changedSet.contains(key.toVector) }) return false
         result
       }
-    if (files.nonEmpty && puts.isEmpty) return false
+    if (receipt.addedFiles.nonEmpty && puts.isEmpty) return false
     val orderedPuts  = orderedPutsBuilder.result()
-    val paths        = newHead.allFiles.collect().map(f => new Path(location, f.path).toString).toSet
-    val oldPaths     = head.allFiles.collect().map(f => new Path(location, f.path).toString).toSet
-    val removedFiles = oldPaths.diff(paths).toVector
-    val addedPaths   = files.map(f => new Path(location, f.path).toString).toSet
+    val removedFiles = receipt.removedPhysicalPaths.iterator.map(path => new Path(location, path).toString).toVector
+    val addedPaths   = receipt.addedFiles.iterator.map(file => new Path(location, file.path).toString).toSet
     val newCounts = puts.map { case (key, value) => decode(key, value) }.groupBy(_.file).map { case (file, entries) =>
       file -> (entries.map(_.position).max + 1L)
     }
@@ -679,6 +682,6 @@ private[commands] object AppendStateTargetIndex {
       orderedDeletes,
       orderedPuts
     )
-    head.version < newHead.version
+    true
   }
 }

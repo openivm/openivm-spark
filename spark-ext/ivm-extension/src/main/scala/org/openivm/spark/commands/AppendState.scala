@@ -665,7 +665,7 @@ private[commands] object AppendState extends Logging {
           AppendStateTargetIndex.fileCounts(spark, view)
         ) match {
           case None => false
-          case Some((_, files)) =>
+          case Some(receipt) =>
             val next = log.update()
             val indexed = AppendStateTargetIndex.update(
               spark,
@@ -677,9 +677,9 @@ private[commands] object AppendState extends Logging {
               shape.keys,
               changed,
               lookupToken,
-              files
+              receipt
             )
-            if (!indexed && (next.version != head.version || files.nonEmpty))
+            if (!indexed && (next.version != head.version || receipt.addedFiles.nonEmpty))
               AppendStateTargetIndexStore.clear(spark, view)
             true
         }
