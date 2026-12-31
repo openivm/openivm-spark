@@ -45,7 +45,7 @@ class RetainedInputStreamingWriteGuardSpec extends IvmParitySpecBase("retained-i
     )
     val log    = DeltaLog.forTable(spark, new Path(location("riswg_complete")))
     val before = log.update().version
-    spark.conf.set(RetainedInputWriteGuard.EnabledKey, "true")
+    spark.conf.set(RetainedInputWriteGuard.EnabledSetting, "true")
     try {
       val stream  = spark.readStream.format("delta").load(location("riswg_feed")).groupBy("k").count()
       val failure = intercept[Exception](write(stream, "riswg_complete", "complete"))
@@ -55,7 +55,7 @@ class RetainedInputStreamingWriteGuardSpec extends IvmParitySpecBase("retained-i
         .exists(_.isInstanceOf[OpenIvmRetainedInputWriteException]) shouldBe true
       log.update().version shouldBe before
       assertMvCorrect("riswg_complete_mv", "SELECT k, count FROM riswg_complete")
-    } finally spark.conf.unset(RetainedInputWriteGuard.EnabledKey)
+    } finally spark.conf.unset(RetainedInputWriteGuard.EnabledSetting)
   }
 
   it("allows a native append sink and keeps the accepted rows exact") {
@@ -67,11 +67,11 @@ class RetainedInputStreamingWriteGuardSpec extends IvmParitySpecBase("retained-i
       "CREATE MATERIALIZED VIEW riswg_append_mv AS SELECT k FROM riswg_append " +
         "WITH ('changeFeedMode'='log', 'skipChangeCommits'='true')"
     )
-    spark.conf.set(RetainedInputWriteGuard.EnabledKey, "true")
+    spark.conf.set(RetainedInputWriteGuard.EnabledSetting, "true")
     try {
       write(spark.readStream.format("delta").load(location("riswg_append_feed")), "riswg_append", "append")
       refreshMv("riswg_append_mv")
       assertMvCorrect("riswg_append_mv", "SELECT * FROM VALUES (1), (2), (3) AS expected(k)")
-    } finally spark.conf.unset(RetainedInputWriteGuard.EnabledKey)
+    } finally spark.conf.unset(RetainedInputWriteGuard.EnabledSetting)
   }
 }

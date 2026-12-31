@@ -43,11 +43,11 @@ class RetainedInputWriteGuardSpec extends IvmParitySpecBase("retained-input-writ
   private def version(name: String): Long = DeltaLog.forTable(spark, new Path(location(name))).update().version
 
   private def guarded[A](body: => A): A = {
-    spark.conf.set(RetainedInputWriteGuard.EnabledKey, "true")
+    spark.conf.set(RetainedInputWriteGuard.EnabledSetting, "true")
     try body
     finally {
-      spark.conf.unset(RetainedInputWriteGuard.EnabledKey)
-      spark.conf.unset(RetainedInputWriteGuard.ApprovalKey)
+      spark.conf.unset(RetainedInputWriteGuard.EnabledSetting)
+      spark.conf.unset(RetainedInputWriteGuard.ApprovalSetting)
     }
   }
 
@@ -125,7 +125,7 @@ class RetainedInputWriteGuardSpec extends IvmParitySpecBase("retained-input-writ
       val denied   = refused(table)(overwrite(table))
       val metadata = MvCatalog.lookup(spark, TableIdentifier("riwg_approved_mv")).get
       val cut      = metadata.properties(DeltaSourcePolicy.Property)
-      spark.conf.set(RetainedInputWriteGuard.ApprovalKey, denied.approval)
+      spark.conf.set(RetainedInputWriteGuard.ApprovalSetting, denied.approval)
       refused(other)(overwrite(other))
       refused(table)(
         spark
@@ -137,7 +137,7 @@ class RetainedInputWriteGuardSpec extends IvmParitySpecBase("retained-input-writ
           .save(location(table))
       )
       overwrite(table)
-      spark.conf.getOption(RetainedInputWriteGuard.ApprovalKey) shouldBe None
+      spark.conf.getOption(RetainedInputWriteGuard.ApprovalSetting) shouldBe None
       refused(table)(overwrite(table))
       MvCatalog
         .lookup(spark, TableIdentifier("riwg_approved_mv"))
@@ -219,7 +219,7 @@ class RetainedInputWriteGuardSpec extends IvmParitySpecBase("retained-input-writ
         spark.sql("SELECT 3 AS k, 30 AS v").write.format("delta").mode("overwrite").save(location(table))
       val failure = refused(table)(overwrite())
       sql(s"INSERT INTO $table VALUES (4, 40)")
-      spark.conf.set(RetainedInputWriteGuard.ApprovalKey, failure.approval)
+      spark.conf.set(RetainedInputWriteGuard.ApprovalSetting, failure.approval)
       refused(table)(overwrite()).definitionHash should not be failure.definitionHash
       refreshMv("riwg_stale_mv")
       assertMvCorrect("riwg_stale_mv", s"SELECT k, v FROM $table")

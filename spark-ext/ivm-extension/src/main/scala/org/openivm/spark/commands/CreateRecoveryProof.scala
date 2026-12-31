@@ -234,7 +234,7 @@ private[commands] final class CreateRecoveryProof(
     CreateRecoveryProof.requireQueryHash(command, location, target.metadata.configuration)
 
     if (!fs.exists(path)) {
-      if (target.metadata.configuration.contains(CreateRecoveryProof.StagedKey)) {
+      if (target.metadata.configuration.contains(CreateRecoveryProof.PrecommitProperty)) {
         verifyStaged(target)
         return
       }
@@ -242,7 +242,7 @@ private[commands] final class CreateRecoveryProof(
       if (
         command.properties.exists { case (key, value) =>
           key.equalsIgnoreCase(MaterializedViewLifecycle.QueryHashKey) && value.trim.nonEmpty
-        } && !target.metadata.configuration.contains(CreateRecoveryProof.RequiredKey) && !registered &&
+        } && !target.metadata.configuration.contains(CreateRecoveryProof.RequiredProperty) && !registered &&
         !MvCatalog.relationExists(spark, MvCommandHelper.sqlIdent(command.name))
       ) return
       refuse(
@@ -271,10 +271,10 @@ private[commands] final class CreateRecoveryProof(
 private[commands] object CreateRecoveryProof {
   import MvCommandHelper._
 
-  val Generation   = "_ivm_wrapper_generation_v1"
-  val RequiredKey  = "_ivm_create_proof_v1"
-  val StagedKey    = "_ivm_create_precommit_v1"
-  private val json = new ObjectMapper().configure(SerializationFeature.ORDER_MAP_ENTRIES_BY_KEYS, true)
+  val Generation        = "_ivm_wrapper_generation_v1"
+  val RequiredProperty  = "_ivm_create_proof_v1"
+  val PrecommitProperty = "_ivm_create_precommit_v1"
+  private val json      = new ObjectMapper().configure(SerializationFeature.ORDER_MAP_ENTRIES_BY_KEYS, true)
   private def sorted(props: Map[String, String]) = props.toArray.sorted.flatMap { case (k, v) => Array(k, v) }
 
   private[commands] def stagedPath(spark: SparkSession, location: String, token: String, version: Long): Path = {
