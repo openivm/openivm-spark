@@ -140,12 +140,12 @@ class OwnTableAddColumnsReplaceCdfSpec extends IvmParitySpecBase("own-table-add-
     val error  = intercept[AnalysisException](create(up, "", query, replace = true))
     withClue(error.getMessage) {
       error.getMessage should include("other materialized views or streaming tables read it")
-      error.getMessage should include(s"DROP MATERIALIZED VIEW `$up`, which also drops the views")
+      error.getMessage should include(s"DROP MATERIALIZED VIEW `$up` CASCADE, which also drops the views")
       error.getMessage should not include "RESTORE TABLE"
       error.getMessage should include("The existing view is unchanged")
     }
     (meta(up), mvDataVersion(up), rows(up)) shouldBe before
-    sql(s"DROP MATERIALIZED VIEW $up")
+    sql(s"DROP MATERIALIZED VIEW $up CASCADE")
     create(up, "", query)
     create(down, "", child)
     rounds(p)(2).foreach(sql)

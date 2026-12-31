@@ -1779,7 +1779,7 @@ private[commands] object DeltaInputs extends Logging {
       state: JsonNode,
       cut: Captured,
       rules: Map[String, Rule],
-      view: Option[String] = None
+      view: Option[MvMetadata] = None
   ): Unit =
     state.get("sources").elements().asScala.foreach { entry =>
       val start    = entry.path("version").asLong(-1L)
@@ -1793,7 +1793,9 @@ private[commands] object DeltaInputs extends Logging {
           val id = if (at == s.version) Some(s.tableId) else Try(log.getSnapshotAt(at).metadata.id).toOption
           id.filterNot(_ == recorded).foreach { found =>
             val recreated = new DeltaSourceChanges.RecreatedTable(s.dataPath, at, recorded, found)
-            throw view.fold(recreated)(recreated.named(_, name))
+            throw view.fold(recreated)(m =>
+              recreated.named(MvCommandHelper.metaName(m.name), name, MaterializedDropPolicy.warning(spark, m))
+            )
           }
         }
         val read = rules.get(name).flatMap(_.read)
@@ -1801,9 +1803,13 @@ private[commands] object DeltaInputs extends Logging {
         if (start < s.version)
           scala.util.Try(DeltaSourceChanges.requireReadContract(log, start, s.version, read, cdf)) match {
             case scala.util.Failure(change: DeltaSourceChanges.ReadContractChange) =>
-              throw view.fold(change)(change.named(_, name))
+              throw view.fold(change)(m =>
+                change.named(MvCommandHelper.metaName(m.name), name, MaterializedDropPolicy.warning(spark, m))
+              )
             case scala.util.Failure(replaced: DeltaSourceChanges.IncompatibleReplacement) =>
-              throw view.fold(replaced)(replaced.named(_, name))
+              throw view.fold(replaced)(m =>
+                replaced.named(MvCommandHelper.metaName(m.name), name, MaterializedDropPolicy.warning(spark, m))
+              )
             case _ => ()
           }
       }
@@ -1815,7 +1821,7 @@ private[commands] object DeltaInputs extends Logging {
   def requireInputsRead(spark: SparkSession, meta: MvMetadata, query: LogicalPlan, cut: Captured): Unit = {
     val state = readCut(meta.properties(Property))
     val rules = rulesFor(query, state.get("sources").elements().asScala.toVector, recordedReads(meta, query))
-    requireReadContracts(spark, state, cut, rules, Some(MvCommandHelper.metaName(meta.name)))
+    requireReadContracts(spark, state, cut, rules, Some(meta))
   }
 
   /** The input columns `meta` recorded its query reads, which its subscription identity covers: those an engine
@@ -2109,7 +2115,7 @@ private[commands] object DeltaInputs extends Logging {
           from.tableId,
           to.tableId
         )
-          .named(view, name)
+          .named(view, name, MaterializedDropPolicy.warning(spark, meta))
       require(from.version <= to.version, s"Delta input $name moved backwards")
       if (from.version < to.version) {
         val ambiguous = Vector.newBuilder[Long]
@@ -2395,6 +2401,7 @@ private[commands] object DeltaInputs extends Logging {
     */
   private def recut(
       spark: SparkSession,
+      meta: MvMetadata,
       view: String,
       location: String,
       old: Point,
@@ -2456,7 +2463,7 @@ private[commands] object DeltaInputs extends Logging {
           view,
           s"Materialized view $view cannot resume its inputs from their current snapshots exactly: $reason. Nothing " +
             s"was modified. No source cursor or target rows were advanced. Restore the missing Delta history and retry, or " +
-            s"${OpenIvmInputRebaselineRequiredException.rebaselineRemedy(view)}."
+            s"${OpenIvmInputRebaselineRequiredException.rebaselineRemedy(view)}. ${MaterializedDropPolicy.warning(spark, meta)}"
         )
     def mergedCopy(reason: String, useRetained: Boolean = true): Either[String, Recut] = {
       if (!resume) Left(reason)
@@ -2625,6 +2632,7 @@ private[commands] object DeltaInputs extends Logging {
                 else
                   recut(
                     spark,
+                    meta,
                     view,
                     meta.location,
                     published(source.name),
@@ -2646,7 +2654,8 @@ private[commands] object DeltaInputs extends Logging {
                       s"${source.version} because the skipped change history is no longer readable: " +
                       s"${Option(failure.getMessage).getOrElse(failure.toString)}. No source cursor or target rows " +
                       s"were advanced. Restore the missing Delta history and retry, or " +
-                      s"${OpenIvmInputRebaselineRequiredException.rebaselineRemedy(view)}."
+                      s"${OpenIvmInputRebaselineRequiredException
+                          .rebaselineRemedy(view)}. ${MaterializedDropPolicy.warning(spark, meta)}"
                   )
               }
             }
@@ -2862,7 +2871,7 @@ private[commands] object DeltaInputs extends Logging {
       else if (recorded == source.tableId) None
       else
         throw new DeltaSourceChanges.RecreatedTable(source.dataPath, start, recorded, source.tableId)
-          .named(view, source.name)
+          .named(view, source.name, MaterializedDropPolicy.warning(spark, meta))
     }
     if (intervals.nonEmpty && entries.exists(_.path("resumed").path("accepted_rows").asText() == "target_state")) {
       throw new OpenIvmInputRebaselineRequiredException(
@@ -2929,7 +2938,8 @@ private[commands] object DeltaInputs extends Logging {
         val next =
           rebuildRefusal(spark, meta, target, analyzed, captured, program, winner, checkWinner, provenExact) match {
             case Some(reason) =>
-              s"DROP MATERIALIZED VIEW $view and CREATE it again: a refresh cannot rebuild it because $reason"
+              s"DROP MATERIALIZED VIEW $view and CREATE it again: a refresh cannot rebuild it because $reason. ${MaterializedDropPolicy
+                  .warning(spark, meta)}"
             case None if meta.refreshPolicy == RefreshPolicy.Auto =>
               "the next refresh rebuilds the view once from its inputs' current snapshots"
             case None =>

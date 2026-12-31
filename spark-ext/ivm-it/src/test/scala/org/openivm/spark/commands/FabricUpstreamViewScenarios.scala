@@ -128,7 +128,7 @@ abstract class FabricUpstreamViewScenarios extends IvmParitySpecBase("fabric-ups
       failure.getMessage should include("DROP MATERIALIZED VIEW")
     }
     mvDataVersion("dbo.fuv_d_big") shouldBe before
-    sql("DROP MATERIALIZED VIEW dbo.fuv_d_sum").collect()
+    sql("DROP MATERIALIZED VIEW dbo.fuv_d_sum CASCADE").collect()
     Seq("fuv_d_big", "fuv_d_big__ivm_data", "fuv_d_sum", "fuv_d_sum__ivm_data").foreach { relation =>
       withClue(relation)(spark.catalog.tableExists(s"dbo.$relation") shouldBe false)
     }

@@ -64,7 +64,8 @@ private[commands] object DefinitionTypes {
       "_LEGACY_ERROR_TEMP_2273",
       Map(
         "message" -> (s"$ErrorClass: A refresh refuses to rebuild $view with its sources' current column types: $why. " +
-          s"DROP MATERIALIZED VIEW $view and CREATE it again, which drops the views that read it. The view keeps its " +
+          s"DROP MATERIALIZED VIEW $view and CREATE it again. With readers, review the dependent list before CASCADE: " +
+          "it discards retained-only history. The view keeps its " +
           "rows and types.")
       )
     )

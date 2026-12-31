@@ -135,7 +135,7 @@ abstract class OrphanedRegistrationScenarios extends IvmParitySpecBase("orphaned
     orphan("default.orr", "orr_src", Some("default.orr_dn"))
     refuses("REFRESH MATERIALIZED VIEW default.orr_dn", "default.orr")
     sql("SELECT * FROM default.orr_dn").collect() should not be empty
-    sql("DROP MATERIALIZED VIEW default.orr")
+    sql("DROP MATERIALIZED VIEW default.orr CASCADE")
     spark.catalog.tableExists("default.orr_dn") shouldBe false
     rows("default.orr") shouldBe empty
     rows("default.orr_dn") shouldBe empty
@@ -150,7 +150,7 @@ abstract class OrphanedRegistrationScenarios extends IvmParitySpecBase("orphaned
     // A lakehouse deletes a managed table's storage with its DROP TABLE (#433).
     val data = new org.apache.hadoop.fs.Path(registered.location)
     data.getFileSystem(spark.sessionState.newHadoopConf()).delete(data, true) shouldBe true
-    sql("DROP MATERIALIZED VIEW default.ors")
+    sql("DROP MATERIALIZED VIEW default.ors CASCADE")
     spark.catalog.tableExists("default.ors_dn") shouldBe false
     rows("default.ors") shouldBe empty
     rows("default.ors_dn") shouldBe empty
@@ -187,7 +187,7 @@ abstract class OrphanedRegistrationScenarios extends IvmParitySpecBase("orphaned
     refuses("REFRESH MATERIALIZED VIEW orb", "orb")
     unchanged("orb", left)
     refuses("REFRESH MATERIALIZED VIEW orb_dn", "orb")
-    sql("DROP MATERIALIZED VIEW orb")
+    sql("DROP MATERIALIZED VIEW orb CASCADE")
     spark.catalog.tableExists("orb_dn") shouldBe false
     rows("orb") shouldBe empty
     rows("orb_dn") shouldBe empty
@@ -228,7 +228,7 @@ abstract class OrphanedRegistrationScenarios extends IvmParitySpecBase("orphaned
     sql("DROP TABLE orh_db.orh__ivm_data")
     refuses("REFRESH MATERIALIZED VIEW orh_dn", "orh")
     refuses("REFRESH MATERIALIZED VIEW orh", "orh")
-    sql("DROP MATERIALIZED VIEW orh")
+    sql("DROP MATERIALIZED VIEW orh CASCADE")
     spark.catalog.tableExists("orh_dn") shouldBe false
     rows("orh") shouldBe empty
     rows("orh_dn") shouldBe empty
@@ -251,7 +251,7 @@ abstract class OrphanedRegistrationScenarios extends IvmParitySpecBase("orphaned
         sql("DROP MATERIALIZED VIEW orf_y.orf")
         rows("orf_y.orf") shouldBe empty
         refuses("REFRESH MATERIALIZED VIEW orf_x.orf_dn", "orf_x.orf")
-        sql("DROP MATERIALIZED VIEW orf_x.orf")
+        sql("DROP MATERIALIZED VIEW orf_x.orf CASCADE")
         spark.catalog.tableExists("orf_x.orf_dn") shouldBe false
         rows("orf_x.orf") shouldBe empty
         rows("orf_x.orf_dn") shouldBe empty
