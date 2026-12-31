@@ -2268,8 +2268,10 @@ columns the view does not read, and an identical reload reports
 `noop_fast_exit` (#477, #478). The difference needs the rows the view last read:
 when VACUUM or log cleanup removed them, a column the view reads changed its
 type, the view reads a map or a variant, or the source is another materialized
-view, the replacement takes the paths below, as do `INSERT OVERWRITE` and
-`TRUNCATE`. `spark.openivm.deltaInputs.replacementDiff.enabled=false` turns it
+view, the replacement takes the paths below, as does `TRUNCATE`. For `INSERT OVERWRITE`, a
+STRICT reader uses the change feed instead when its acknowledged source ID,
+path, watermark, metadata and complete file range are verified (see
+[Publishing to a plain Delta table](#publishing-to-a-plain-delta-table-and-taking-over-production-data)). `spark.openivm.deltaInputs.replacementDiff.enabled=false` turns it
 off.
 `INCREMENTAL STRICT` normally rejects that recomputation without writing.
 `REFRESH MATERIALIZED VIEW <name> FULL` recomputes it in place and keeps its

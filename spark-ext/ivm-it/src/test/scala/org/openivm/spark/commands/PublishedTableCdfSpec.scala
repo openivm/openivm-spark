@@ -62,6 +62,42 @@ class PublishedTableCdfSpec extends IvmParitySpecBase("published-table") with Cd
     assertMvCorrect(reader, "SELECT DATE '2024-01-03' AS day, 12L AS total")
   }
 
+  it("reads the verified overwrite feed for a STRICT projection but refuses a partially covered range") {
+    val src  = "pub727_daily"
+    val mv   = "pub727_projected"
+    val body = s"SELECT day, events FROM $src"
+    val hash = "0123456789abcdef0123456789abcdef"
+    sql(
+      s"CREATE TABLE $src (day DATE, events INT, run_id STRING) USING DELTA " +
+        "TBLPROPERTIES ('delta.enableChangeDataFeed'='true')"
+    )
+    sql(s"INSERT INTO $src SELECT DATE '2024-01-01', 1, 'first' FROM range(2)")
+    sql(
+      s"CREATE MATERIALIZED VIEW $mv TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}'='$hash') " +
+        s"REFRESH POLICY INCREMENTAL STRICT AS $body"
+    )
+    sql(
+      s"INSERT OVERWRITE TABLE $src VALUES (DATE '2024-01-01',1,'second'), " +
+        "(DATE '2024-01-01',1,'second'), (DATE '2024-01-02',2,'second')"
+    )
+    sql(s"REFRESH MATERIALIZED VIEW $mv EXPECT QUERY HASH '$hash' IF EXISTS")
+      .head()
+      .getAs[String]("outcome") shouldBe "incremental_executed"
+    assertMvCorrect(mv, body)
+    val before = mvDataVersion(mv)
+    sql(s"ALTER TABLE $src SET TBLPROPERTIES ('delta.enableChangeDataFeed'='false')")
+    sql(s"INSERT OVERWRITE TABLE $src VALUES (DATE '2024-01-03',3,'third')")
+    sql(s"ALTER TABLE $src SET TBLPROPERTIES ('delta.enableChangeDataFeed'='true')")
+    sql(s"INSERT INTO $src VALUES (DATE '2024-01-04',4,'fourth')")
+    intercept[Exception](refreshMv(mv)).getMessage should include("cdf_change_data_unavailable")
+    mvDataVersion(mv) shouldBe before
+    assertMvCorrect(
+      mv,
+      "SELECT * FROM VALUES (DATE '2024-01-01',1), (DATE '2024-01-01',1), " +
+        "(DATE '2024-01-02',2) AS t(day,events)"
+    )
+  }
+
   it("#564 projects public rows, advances an idle receipt without files, and only appends the new rows") {
     sql("CREATE TABLE pub564_src(k INT,v STRING) USING DELTA")
     sql("INSERT INTO pub564_src VALUES (1,'a'),(2,NULL)")
