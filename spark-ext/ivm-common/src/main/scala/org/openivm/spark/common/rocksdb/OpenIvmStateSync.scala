@@ -178,6 +178,7 @@ object OpenIvmStateSync {
     }
 
   private final class BackupState(val passLock: ReentrantLock = new ReentrantLock(true)) {
+    var indexStates                = Option.empty[(String, Map[String, StoreState])]
     val receipts                   = new OpenIvmSnapshotObjects.Receipts
     val requested                  = new AtomicBoolean(false)
     val running                    = new AtomicBoolean(false)
@@ -2884,6 +2885,8 @@ object OpenIvmStateSync {
     var capturedEvidence           = 0L
     var publicationStarted         = System.nanoTime()
     var requiresV3                 = incremental
+    var unchangedIndexes           = Set.empty[String]
+    var capturedIndexes            = Map.empty[String, StoreState]
     var stores                     = Map.empty[String, StoreRecord]
     var carriedFiles               = Map.empty[String, OpenIvmIncrementalSnapshot.Listed]
     try {
@@ -2925,7 +2928,21 @@ object OpenIvmStateSync {
                 .filter(db => base.stores.get(statePath(db)).flatMap(_.state).exists(storeUnchanged(db, _)))
                 .toSet
             }
-            val dirty = databases.filterNot(clean)
+            val dirty        = databases.filterNot(clean)
+            val trackIndexes = sidecarDestination.nonEmpty && !incremental && storeReuseEnabled(spark)
+            val previousIndexes = backup
+              .flatMap(_.indexStates)
+              .collect {
+                case (id, saved) if sidecarParent.contains(id) => saved
+              }
+              .getOrElse(Map.empty[String, StoreState])
+            if (trackIndexes)
+              unchangedIndexes = dirty.iterator
+                .filter { db =>
+                  previousIndexes.get(statePath(db)).exists(storeUnchanged(db, _))
+                }
+                .map(statePath)
+                .toSet
             val captures = trace.measure("spark.backup.capture.databases", "durability") {
               OpenIvmMetrics.time("state_sync.capture.databases") {
                 OpenIvmStateBarrier.captureDatabases(
@@ -2946,6 +2963,8 @@ object OpenIvmStateSync {
             }
             // A checkpoint has no IDENTITY file, so the live store, unchanged under the barrier, supplies it.
             stores ++= dirty.iterator.zip(captures.iterator).map { case (db, outcome) =>
+              if (trackIndexes && statePath(db).endsWith("/append-index/rocksdb"))
+                capturedIndexes += statePath(db) -> capturedState(db, outcome)
               statePath(db) -> StoreRecord(storeIdentity(db), if (tracked) Some(capturedState(db, outcome)) else None)
             }
             // The local root may have moved to another destination since adopting V3.
@@ -3085,7 +3104,7 @@ object OpenIvmStateSync {
           } else
             try {
               val (archiveFiles, committed) = sidecarDestination.fold(files -> (() => ())) { case (fs, control) =>
-                AppendIndexSidecars.pack(fs, control, capture, files, generation, sidecarParent)
+                AppendIndexSidecars.pack(fs, control, capture, files, generation, sidecarParent, unchangedIndexes)
               }
               val archiveInventory =
                 if (archiveFiles eq files) inventory else OpenIvmSnapshotArchive.inventory(archiveFiles)
@@ -3098,7 +3117,10 @@ object OpenIvmStateSync {
                 capturedEvidence,
                 inventory,
                 None,
-                sidecarsCommitted = committed
+                sidecarsCommitted = () => {
+                  committed()
+                  backup.foreach(_.indexStates = Some(generation -> capturedIndexes))
+                }
               )
             } catch {
               // Even when the expanded inventory fits, incompressible bytes plus ZIP framing can cross the cap.

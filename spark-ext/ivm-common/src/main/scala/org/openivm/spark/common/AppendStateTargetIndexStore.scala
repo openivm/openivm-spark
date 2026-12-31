@@ -85,9 +85,7 @@ private[spark] object AppendStateTargetIndexStore {
       OpenIvmRocksDBBatchOps.delete(db, batch, Family, Manifest)
       OpenIvmRocksDBBatchOps.delete(db, batch, Family, SeedIntent)
     }
-    // Finish seed compaction before publishing its checkpoint. Otherwise an unrelated refresh
-    // can pay to upload replacement SSTs for this logically unchanged index.
-    db.compactRange()
+    ()
   }
 
   /** Start or resume a seed fenced to the exact target manifest. Page receipts live beside the index data. */

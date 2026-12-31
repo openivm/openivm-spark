@@ -3,6 +3,7 @@ package org.openivm.spark.common.rocksdb
 import java.io.{
   BufferedInputStream,
   BufferedOutputStream,
+  ByteArrayOutputStream,
   DataInputStream,
   DataOutputStream,
   File,
@@ -75,6 +76,8 @@ object AppendIndexSidecars {
   // immutable, numbered table/blob files reuse a local identity. Copied checkpoints fall back to hashing the file.
   private val tables      = mutable.LinkedHashMap.empty[TableId, String]
   private val inventories = mutable.LinkedHashMap.empty[Scope, (String, Map[String, Ref])]
+  private final case class Segment(count: Int, expanded: Long, encoded: Array[Byte], refs: Map[String, Ref])
+  private val segments = mutable.LinkedHashMap.empty[Scope, (String, Map[String, Segment])]
 
   private def remember[K, V](cache: mutable.LinkedHashMap[K, V], key: K, value: V): Unit = synchronized {
     cache.remove(key)
@@ -158,7 +161,8 @@ object AppendIndexSidecars {
       capture: File,
       files: Seq[File],
       generation: String,
-      parent: Option[String]
+      parent: Option[String],
+      unchanged: Set[String]
   ): (Seq[File], () => Unit) = {
     val root                = capture.toPath
     val named               = files.map(file => logical(root, file.toPath) -> file)
@@ -173,7 +177,11 @@ object AppendIndexSidecars {
     val scope    = Scope(fs, fs.makeQualified(control))
     val previous = synchronized(inventories.get(scope).collect { case (id, refs) if parent.contains(id) => refs })
       .getOrElse(Map.empty[String, Ref])
-    val current  = mutable.Map.empty[String, Ref]
+    val current = mutable.Map.empty[String, Ref]
+    val carried = synchronized(segments.get(scope).collect { case (id, saved) if parent.contains(id) => saved })
+      .getOrElse(Map.empty[String, Segment])
+      .filter { case (owner, _) => unchanged(owner) }
+    val next     = mutable.Map.empty[String, Segment]
     val realRoot = root.toRealPath()
     val out = new DataOutputStream(
       new BufferedOutputStream(Files.newOutputStream(listing, StandardOpenOption.CREATE_NEW))
@@ -182,33 +190,63 @@ object AppendIndexSidecars {
       out.writeInt(Version)
       out.writeInt(ordinary.size)
       out.writeLong(rawBytes)
-      out.writeInt(indexes.size)
-      indexes.sortBy(_._1).foreach { case (name, file) =>
-        OpenIvmSnapshotArchive.checkInterrupted()
-        validate(name)
-        val path  = file.toPath
-        val attrs = Files.readAttributes(path, classOf[BasicFileAttributes], LinkOption.NOFOLLOW_LINKS)
-        if (!attrs.isRegularFile || path.toRealPath() != realRoot.resolve(name)) invalid("non-regular capture path")
-        out.writeUTF(name)
-        out.writeLong(attrs.size())
-        if (attrs.size() <= Inline) {
-          val bytes = new Array[Byte](attrs.size().toInt)
-          val in    = new DataInputStream(Files.newInputStream(path))
-          try {
-            in.readFully(bytes)
-            if (in.read() != -1) invalid("capture changed")
-          } finally in.close()
-          out.write(bytes)
-        } else {
-          val ref = publish(scope, path, name, attrs, generation, previous, current)
-          out.writeUTF(ref.generation)
-          out.writeUTF(ref.digest)
-        }
-        if (out.size() > MaxListing) throw new OpenIvmSnapshotArchive.ArchiveTooLarge
+      val groups = indexes.groupBy(_._1.split("/", 5).take(4).mkString("/")).toVector.sortBy(_._1)
+      val count  = groups.iterator.map { case (owner, entries) => carried.get(owner).fold(entries.size)(_.count) }.sum
+      val expanded = groups.iterator.map { case (owner, entries) =>
+        carried.get(owner).fold(entries.iterator.map(_._2.length()).sum)(_.expanded)
+      }.sum
+      budget(ordinary.size.toLong + count, rawBytes + expanded)
+      out.writeInt(count)
+      groups.foreach { case (owner, entries) =>
+        val segment = carried.getOrElse(
+          owner, {
+            val encoded = new ByteArrayOutputStream()
+            val part    = new DataOutputStream(encoded)
+            val refs    = mutable.Map.empty[String, Ref]
+            entries.sortBy(_._1).foreach { case (name, file) =>
+              OpenIvmSnapshotArchive.checkInterrupted()
+              validate(name)
+              val path  = file.toPath
+              val attrs = Files.readAttributes(path, classOf[BasicFileAttributes], LinkOption.NOFOLLOW_LINKS)
+              if (!attrs.isRegularFile || path.toRealPath() != realRoot.resolve(name))
+                invalid("non-regular capture path")
+              part.writeUTF(name)
+              part.writeLong(attrs.size())
+              if (attrs.size() <= Inline) {
+                val bytes = new Array[Byte](attrs.size().toInt)
+                val in    = new DataInputStream(Files.newInputStream(path))
+                try {
+                  in.readFully(bytes)
+                  if (in.read() != -1) invalid("capture changed")
+                } finally in.close()
+                part.write(bytes)
+              } else {
+                val ref = publish(scope, path, name, attrs, generation, previous, current)
+                part.writeUTF(ref.generation)
+                part.writeUTF(ref.digest)
+                refs.put(ref.digest, ref)
+              }
+              if (out.size().toLong + part.size() > MaxListing) throw new OpenIvmSnapshotArchive.ArchiveTooLarge
+            }
+            Segment(entries.size, entries.iterator.map(_._2.length()).sum, encoded.toByteArray, refs.toMap)
+          }
+        )
+        if (out.size().toLong + segment.encoded.length > MaxListing) throw new OpenIvmSnapshotArchive.ArchiveTooLarge
+        out.write(segment.encoded)
+        current ++= segment.refs
+        next.put(owner, segment)
       }
     } finally out.close()
     budget(ordinary.size + 1L, rawBytes + Files.size(listing))
-    (ordinary.map(_._2) :+ listing.toFile) -> (() => receipt(scope, generation, current.toMap))
+    (ordinary.map(_._2) :+ listing.toFile) -> (() =>
+      synchronized {
+        receipt(scope, generation, current.toMap)
+        segments.remove(scope)
+        segments.put(scope, generation -> next.toMap)
+        if (segments.size > 4) segments.remove(segments.head._1)
+        ()
+      }
+    )
   }
 
   def restore(

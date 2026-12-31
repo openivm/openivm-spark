@@ -87,6 +87,37 @@ class AppendIndexSidecarStateSyncSpec extends IncrementalStateSyncFixtures {
     read(spark, root, "ordinary") shouldBe Map("generation" -> "second")
   }
 
+  it("carries the published index through physical compaction but not a logical index edit") {
+    val remote = newDir("sidecar-compaction")
+    val spark  = seeded(remote)
+    val path   = OpenIvmStatePaths.appendIndexDbPath(spark, view)
+    val db     = OpenIvmRocksDBRegistry.getOrOpen(spark, path, OpenIvmStatePaths.PerMvColumnFamilies)
+    val key    = RocksDBCodec.utf8("sidecar-logical-edit")
+    val family = RocksDBCodec.fromUtf8(org.rocksdb.RocksDB.DEFAULT_COLUMN_FAMILY)
+    def put(value: String): Unit = db.withBatch { batch =>
+      OpenIvmRocksDBBatchOps.put(db, batch, family, key, RocksDBCodec.utf8(value))
+    }
+    def ssts = new File(path).list().filter(_.endsWith(".sst")).toSet
+    put("before")
+    OpenIvmStateSync.backupNow(spark)
+    val before   = objectFiles(remote)
+    val physical = ssts
+    db.compactSmallTables(0, Long.MaxValue / 1024) shouldBe true
+    ssts should not equal physical
+    write(spark, "ordinary", Map("generation" -> "second"))
+    OpenIvmStateSync.backupNow(spark)
+    objectFiles(remote) shouldBe before
+
+    put("after")
+    OpenIvmStateSync.backupNow(spark)
+    newApplication(spark)
+    assertReady(spark)
+    OpenIvmRocksDBRegistry
+      .getOrOpen(spark, OpenIvmStatePaths.appendIndexDbPath(spark, view), OpenIvmStatePaths.PerMvColumnFamilies)
+      .get(family, key)
+      .map(RocksDBCodec.fromUtf8) shouldBe Some("after")
+  }
+
   it("retires an abandoned generation's copy without deleting the retained copy of the same digest") {
     val remote = newDir("sidecar-retirement")
     val spark  = seeded(remote)
