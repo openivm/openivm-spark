@@ -29,4 +29,62 @@ class ManagedRedefinitionCdfSpec extends SourceHistoryLossScenarios("managed-red
     create(view, "AUTO", body, orReplace = true)
     backingVersion(view) shouldBe version
   }
+
+  it("keeps the name readable across a stopped replacement and recovers the statement on retry") {
+    val db = "mrd_stop"
+    FabricLakehouseCatalog.schema(spark, db, Some(s"$warehouseDir/mrd_stop_house/Tables"))
+    sql(s"CREATE TABLE $db.input (id INT) USING DELTA")
+    sql(s"INSERT INTO $db.input VALUES (1), (2), (2)")
+    val before = s"SELECT id FROM $db.input WHERE id = 1"
+    val after  = s"SELECT id FROM $db.input WHERE id = 2"
+    Seq("prepared", "overwritten", "registered", "published").foreach { step =>
+      val view = s"$db.result_$step"
+      create(view, "AUTO", before)
+      def replace(): Unit = create(view, "AUTO", after, orReplace = true)
+      def stop(): Unit    = throw new SimulatedReplaceCrash
+      intercept[SimulatedReplaceCrash] {
+        step match {
+          case "prepared"   => CommandConcurrencyInjection.withBeforeReplacePublication(stop())(replace())
+          case "registered" => CommandConcurrencyInjection.withAfterReplaceRegistration(stop())(replace())
+          case phase =>
+            CommandConcurrencyInjection.withReplaceSwapPoint(published =>
+              if (published == (phase == "published")) stop()
+            )(
+              replace()
+            )
+        }
+      }
+      assertMvCorrect(view, if (step == "prepared") before else after)
+      replace()
+      assertMvCorrect(view, after)
+    }
+  }
+
+  it("never advances a reader past a replaced source under AUTO or INCREMENTAL STRICT") {
+    val db = "mrd_reader"
+    FabricLakehouseCatalog.schema(spark, db, Some(s"$warehouseDir/mrd_reader_house/Tables"))
+    sql(s"CREATE TABLE $db.input (id INT, v INT) USING DELTA")
+    sql(s"INSERT INTO $db.input VALUES (1, 3), (2, 5), (2, 5)")
+    Seq("kept" -> "id, v + 1 AS v", "removed" -> "id", "retyped" -> "id, CAST(v AS STRING) AS v").foreach {
+      case (shape, columns) =>
+        val parent = s"$db.parent_$shape"
+        val child  = s"$db.child_$shape"
+        create(parent, "AUTO", s"SELECT id, v FROM $db.input")
+        Seq("AUTO" -> "auto", "INCREMENTAL STRICT" -> "strict").foreach { case (policy, suffix) =>
+          create(s"${child}_$suffix", policy, s"SELECT v FROM $parent")
+        }
+        val after = s"SELECT $columns FROM $db.input WHERE id = 2"
+        create(parent, "AUTO", after, orReplace = true)
+        assertMvCorrect(parent, after)
+        Seq("auto", "strict").foreach { suffix =>
+          val reader = s"${child}_$suffix"
+          val cut    = backingVersion(reader)
+          val error  = intercept[Exception](refresh(reader))
+          error.getMessage should include("DROP")
+          error.getMessage should include("CREATE")
+          backingVersion(reader) shouldBe cut
+          assertMvCorrect(reader, s"SELECT v FROM $db.input")
+        }
+    }
+  }
 }

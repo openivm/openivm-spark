@@ -5443,7 +5443,7 @@ case class CreateMaterializedViewCommand(
           (managedParents.nonEmpty || StreamingDependencyWitness.materializedSources(spark, meta).nonEmpty)
         )
           MaterializedViewReplacement.reject(name, "a witnessed child of a managed parent requires explicit DROP")
-        Some(MaterializedViewReplacement.admit(spark, name, meta, lockedReplacedPath))
+        Some(MaterializedViewReplacement.admit(spark, name, meta, lockedReplacedPath, originalQueryText))
       case Some(meta) if ifNotExists =>
         if (sourceOptions.nonEmpty || meta.properties.contains(DeltaSourcePolicy.Property)) {
           require(
@@ -5805,7 +5805,14 @@ case class CreateMaterializedViewCommand(
       .flatMap(_ => replacing.map(_.suffix))
       .orElse(recovery.map(_ => MaterializedViewReplacement.Intent.fresh().suffix))
     def replacementIdent(id: TableIdentifier) = replaceSuffix.fold(id)(s => id.copy(table = id.table + s))
-    val location                              = mvLocation(spark, replacementIdent(name))
+    val inPlace = replaced.exists(old =>
+      LakehouseRoots.managedTablesRoot(spark, name.database).nonEmpty ||
+        MaterializedViewReplacement.readBy(spark, old)
+    )
+    val location =
+      if (inPlace)
+        new Path(LakehouseRoots.workRoot(spark), s"_ivm/replace/${UUID.randomUUID()}").toString
+      else mvLocation(spark, replacementIdent(name))
     lazy val aggregateHavingDataColumns: Option[Set[String]] =
       profile.timeStep("create_classification_inputs") {
         computeAggregateHavingDataColumns(spark, compiled, originalQueryText, sparkInitialLoadSql)
@@ -6330,6 +6337,8 @@ case class CreateMaterializedViewCommand(
     // registration and the identity probe all address exactly one physical
     // Delta table. Identical to `location` whenever the MV owns its own data
     // table (`dataIdent == name`), which is every non-backing-table layout.
+    if (inPlace && (usesBackingDataTable || propagation.mode != ChangeFeedMode.Cdf))
+      MaterializedViewReplacement.reject(name, "its changed definition requires a backing view or intercepted inputs")
     val dataLocation: String =
       if (dataIdent == name) location else mvLocation(spark, replacementIdent(dataIdent))
     if (recovery.isDefined) {
@@ -6932,7 +6941,7 @@ case class CreateMaterializedViewCommand(
       if (tblProps.nonEmpty) s"TBLPROPERTIES (${tblProps.mkString(", ")}) " else ""
     }
     val managedRoot       = LakehouseRoots.managedTablesRoot(spark, dataIdent.database)
-    val managedDataTarget = managedRoot.map(_ => dataIdent)
+    val managedDataTarget = managedRoot.filterNot(_ => inPlace).map(_ => dataIdent)
     // A lakehouse discovers the public name as soon as the first _delta_log directory appears, even
     // if the job is cancelled before version zero. Keep the unnamed CTAS outside Tables until it has
     // a verified commit. Recovery of a previously committed initial load still reads the public path.
@@ -7636,7 +7645,7 @@ case class CreateMaterializedViewCommand(
         val publicationPlan = PublishedTable.prepare(spark, meta, replaced, analyzed.schema, publicOutputs)
         val replaceJournal = replaced.map { old =>
           // Open before the journal: no publication may capture the root until the swap commits or rolls back.
-          replacementWindow = Some(OpenIvmStateBarrier.openReplacement(spark))
+          if (!inPlace) replacementWindow = Some(OpenIvmStateBarrier.openReplacement(spark))
           val journal = MaterializedViewReplacement.prepare(spark, name, old, Seq(location, dataLocation).distinct)
           // A replacement that protects no load prepares at the swap, retaining the same
           // first-shard legacy dependency discovery as a fresh CREATE.
@@ -7651,8 +7660,10 @@ case class CreateMaterializedViewCommand(
           // The committed version is read straight off the Delta log snapshot:
           // a `DeltaTable.history` read would submit a Spark job that has to
           // queue behind the concurrent Delta data writes for a task slot.
-          val target  = DeltaTableVersion.requireSnapshot(spark, dataLocation)
-          val version = target.version
+          val target = DeltaTableVersion.requireSnapshot(spark, dataLocation)
+          val managedBase =
+            replaced.filter(_ => inPlace).map(old => DeltaTableVersion.requireSnapshot(spark, old.location).version)
+          val version = managedBase.fold(target.version)(_ + 1)
           createProof.foreach { _ =>
             if (
               !writtenDataTableId.contains(target.metadata.id) || recovering.orElse(provenLoad).exists(_._2 != version)
@@ -7721,17 +7732,30 @@ case class CreateMaterializedViewCommand(
                   .map(snapshot => FullSourceSnapshot.Key -> FullSourceSnapshot.encode(version, snapshot))
             )
             val publishedMeta =
-              replaceJournal.fold(builtMeta)(MaterializedViewReplacement.withRetirement(builtMeta, _, replaced.get))
+              replaceJournal
+                .filterNot(_ => inPlace)
+                .fold(builtMeta)(MaterializedViewReplacement.withRetirement(builtMeta, _, replaced.get))
             if (managedParents.nonEmpty && StreamingDependencyWitness.configured(spark)) {
               pendingEdges = Some(publishedMeta)
               StreamingDependencyWitness.recordMaterialized(spark, publishedMeta)
             }
             metadataPublicationAttempted(true)
             if (pendingEdges.nonEmpty) StreamingDependencyWitness.beforeMaterializedPublish()
-            CreatePublicationLedger.record(spark, dataLocation, writtenDataTableId.get)
-            publicationRecorded = true
+            if (!inPlace) {
+              CreatePublicationLedger.record(spark, dataLocation, writtenDataTableId.get)
+              publicationRecorded = true
+            }
             replaceJournal match {
               case None => MvCatalog.upsert(spark, publishedMeta)
+              case Some(journal) if inPlace =>
+                MaterializedViewReplacement.prepareManaged(
+                  spark,
+                  journal,
+                  publishedMeta,
+                  managedBase.get,
+                  createWriteToken
+                )
+                publicationCommitted = true
               case Some(journal) =>
                 MaterializedViewReplacement.publish(spark, journal, publishedMeta, publicView)
                 publicationCommitted = true
@@ -7770,7 +7794,12 @@ case class CreateMaterializedViewCommand(
               .remember(published.lastVersion)
           }
         }
-        replaceJournal.foreach { journal =>
+        if (inPlace) {
+          val pending = MvCatalog.lookupStored(spark, name).get
+          MaterializedViewReplacement.installManaged(spark, pending)
+          CommandConcurrencyInjection.replaceSwapPoint(published = true)
+        }
+        replaceJournal.filterNot(_ => inPlace).foreach { journal =>
           registerData()
           registerView()
           recordDirectGeneration()
