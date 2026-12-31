@@ -69,6 +69,8 @@ class StateSyncWriterLeaseSpec extends IvmParitySpecBase("state-sync-writer-leas
   override protected def extraSparkConf: Map[String, String] = Map(
     FeatureGate.StateSyncUriKey            -> new File(warehouseDir, "wl-default").getAbsoluteFile.toURI.toString,
     FeatureGate.StateSyncAsyncEnabledKey   -> "false",
+    FeatureGate.StateSyncIncrementalEnabledKey ->
+      Option(System.getenv("OPENIVM_TEST_STATE_SYNC_INCREMENTAL_ENABLED")).getOrElse("false"),
     FeatureGate.StateSyncWriterLeaseTtlKey -> "2s"
   )
 
@@ -410,20 +412,12 @@ class StateSyncWriterLeaseSpec extends IvmParitySpecBase("state-sync-writer-leas
       sql("CREATE MATERIALIZED VIEW wl_raced_mv AS SELECT id FROM wl_raced_src").collect()
       OpenIvmStateSync.releaseWriterLeases(None)
       // Between this application's check and its takeover, the writer it replaces publishes once more.
-      val control   = root.resolve(".openivm-state-sync")
-      val newest    = commits(root).last.stripSuffix(".commit")
-      val next      = f"${newest.takeWhile(_ != '-').toLong + 1000L}%019d-${UUID.randomUUID()}"
+      val incremental = FeatureGate.stateSyncIncrementalEnabled(spark)
       val published = new java.util.concurrent.atomic.AtomicBoolean(false)
+      val next       = new java.util.concurrent.atomic.AtomicReference[String]()
       OpenIvmStateSync.setBeforeWriterAcquireHookForTesting { () =>
         if (published.compareAndSet(false, true)) {
-          val snapshot = Files.createDirectories(control.resolve("snapshots").resolve(next))
-          Files.copy(
-            control.resolve("snapshots").resolve(newest).resolve("snapshot.zip"),
-            snapshot.resolve("snapshot.zip"),
-            StandardCopyOption.COPY_ATTRIBUTES
-          )
-          val record = new String(Files.readAllBytes(control.resolve("commits").resolve(s"$newest.commit")), UTF_8)
-          Files.write(control.resolve("commits").resolve(s"$next.commit"), record.replace(newest, next).getBytes(UTF_8))
+          next.set(publishSuccessor(root, incremental))
         }
         ()
       }
@@ -432,7 +426,7 @@ class StateSyncWriterLeaseSpec extends IvmParitySpecBase("state-sync-writer-leas
         finally OpenIvmStateSync.setBeforeWriterAcquireHookForTesting(null)
       published.get shouldBe true
       refused.errorClass shouldBe StaleState
-      refused.getMessage should include(next)
+      refused.getMessage should include(next.get())
       newestRecord(root).held shouldBe false
       spark.table("wl_raced_src").count() shouldBe 1L
     }
