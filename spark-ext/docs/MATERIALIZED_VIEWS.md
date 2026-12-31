@@ -2591,7 +2591,20 @@ a column comment, keep the restatement in place. A view that cannot be
 redefined, such as one another view reads, refuses with the recovery a refresh
 names.
 
-Any other definition is a redefinition. The new definition is built completely
+Any other definition is a redefinition. In Delta CDF mode, a changed query for a
+view stored directly as a Delta table can be installed at the same location.
+OpenIVM uses this path when a lakehouse manages the table location or a
+materialized view reads the old generation. It stages the new rows privately,
+journals their source versions and the exact Delta commits, then replaces the
+live schema and rows in one Delta commit without dropping the name. A plain
+reader sees either generation, not a missing table. Retrying the statement
+after an interruption finishes installation from the journal. A dependent view
+bound to the retired generation refuses refresh without advancing. Drop and
+re-create that reader against the new definition, adjusting its query if the
+columns it used changed. Replacements requiring a public SQL wrapper, an
+intercept-mode rebuild, or unverified dependency retirement still refuse.
+
+For an external view with no readers the new definition is built completely
 at fresh physical paths, so it gets a new location and Delta table identity.
 Plain Spark readers (including `CREATE TABLE AS SELECT`) continue to see the
 old view while the replacement is prepared. The swap removes the old names,
@@ -2623,14 +2636,14 @@ consumed, as `DROP` does, so the new definition reads every source from the
 snapshot its initial load used, even after a source was dropped and re-created
 and its versions restarted.
 
-A redefinition is rejected, before anything is touched, when other materialized
-views or streaming tables read the view, under its name or through another
+A redefinition is rejected, before anything is touched, when streaming tables or materialized
+views without a verified generation binding read the view, under its name or through another
 catalog name or SQL view that resolves to its Delta table, either now or when
 that reader was created, when either definition pins source
 snapshots or keeps grouped-window state, when a source-version advance, policy
 switch or pin repair is pending, when the new definition reads the view itself,
 when OpenIVM does not own the view's catalog registration, or when
-`spark.openivm.managedTablesRoot` is set. Use `ALTER ... SET REFRESH POLICY` or
+a managed table location requires a layout the in-place installation cannot preserve. Use `ALTER ... SET REFRESH POLICY` or
 `DROP` followed by `CREATE` for those views. A switch whose pinned version no
 `RESTORE` returns to can never finish, so it rejects no redefinition, which
 rebuilds the view; a rejection for another reason, such as views that read it,
