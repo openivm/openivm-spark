@@ -141,10 +141,12 @@ class InventorySnapshotCdfSpec extends IvmParitySpecBase("inventory-snapshot") w
     CdfWatermarkCatalog.get(spark, mv, source) shouldBe Some(end)
     assertMvCorrect(mv, body.replace("invlatew_events ", s"invlatew_events VERSION AS OF $end "))
 
-    intercept[IllegalStateException](refreshMv(mv)).getMessage should include("INCREMENTAL STRICT")
-    MvCatalog.lookup(spark, id).get shouldBe accepted
-    CdfWatermarkCatalog.get(spark, mv, source) shouldBe Some(end)
-    mvDataVersion(mv) shouldBe accepted.lastVersion
+    refreshMv(mv)
+    val advanced = MvCatalog.lookup(spark, id).get
+    advanced.changeWatermarks(source) shouldBe ChangeWatermark.DeltaVersion(end + 1L)
+    CdfWatermarkCatalog.get(spark, mv, source) shouldBe Some(end + 1L)
+    mvDataVersion(mv) shouldBe advanced.lastVersion
+    assertMvCorrect(mv, body)
   }
 
   it("refuses a change-feed gap that lands after change collection") {
