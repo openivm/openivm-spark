@@ -155,6 +155,17 @@ class WindowClusterTargetCdfSpec extends IvmParitySpecBase("window-cluster-targe
       )
     }
     sql(s"INSERT INTO ${prefix}_member VALUES (5,50),(5,50)")
+    def assertChanges(path: String, before: Long): Unit = {
+      val feed =
+        spark.read.format("delta").option("readChangeFeed", "true").option("startingVersion", before + 1L).load(path)
+      val old                           = spark.read.format("delta").option("versionAsOf", before).load(path)
+      val now                           = spark.read.format("delta").load(path)
+      def images(op: String): DataFrame = feed.where(s"_change_type = '$op'").selectExpr(old.columns.toSeq: _*)
+      val a                             = old.unionAll(images("insert"))
+      val b                             = now.unionAll(images("delete"))
+      a.exceptAll(b).count() shouldBe 0L
+      b.exceptAll(a).count() shouldBe 0L
+    }
     queries.foreach { case (kind, body) =>
       val view   = s"${prefix}_$kind"
       val path   = mvDataLocation(view)
@@ -177,24 +188,24 @@ class WindowClusterTargetCdfSpec extends IvmParitySpecBase("window-cluster-targe
       }
       mvDataVersion(view) shouldBe before + 1L
       assertMvCorrect(view, body)
-      val feed =
-        spark.read.format("delta").option("readChangeFeed", "true").option("startingVersion", before + 1L).load(path)
-      val old                           = spark.read.format("delta").option("versionAsOf", before).load(path)
-      val now                           = spark.read.format("delta").load(path)
-      def images(op: String): DataFrame = feed.where(s"_change_type = '$op'").selectExpr(old.columns.toSeq: _*)
-      val a                             = old.unionAll(images("insert"))
-      val b                             = now.unionAll(images("delete"))
-      a.exceptAll(b).count() shouldBe 0L
-      b.exceptAll(a).count() shouldBe 0L
-      if (kind == "window") {
-        sql(s"INSERT INTO ${prefix}_input VALUES (1,12),(1,13),(2,19)")
-        val id =
-          sql(s"REFRESH MATERIALIZED VIEW $view EXPECT QUERY HASH '$hash' IF EXISTS").head().getAs[String]("refresh_id")
-        RefreshProfileCatalog.scanAll(spark).filter(_.refreshId == id).map(_.stepName) should contain(
-          "window_appended_winners"
-        )
-        assertMvCorrect(view, body)
-      }
+      assertChanges(path, before)
     }
+    val view   = s"${prefix}_window"
+    val before = mvDataVersion(view)
+    sql(s"INSERT INTO ${prefix}_input VALUES (1,12),(1,13),(2,19)")
+    val id =
+      sql(s"REFRESH MATERIALIZED VIEW $view EXPECT QUERY HASH '$hash' IF EXISTS").head().getAs[String]("refresh_id")
+    RefreshProfileCatalog.scanAll(spark).filter(_.refreshId == id).map(_.stepName) should contain(
+      "window_appended_winners"
+    )
+    assertMvCorrect(view, shapes.head._2)
+    assertChanges(mvDataLocation(view), before)
+
+    // A missing partition has no stored row proving membership or carrying its lookup payload.
+    sql(s"INSERT INTO ${prefix}_input VALUES (1,14),(3,30)")
+    val fallback      = sql(s"REFRESH MATERIALIZED VIEW $view EXPECT QUERY HASH '$hash' IF EXISTS").head()
+    val fallbackSteps = RefreshProfileCatalog.scanAll(spark).filter(_.refreshId == fallback.getAs[String]("refresh_id"))
+    fallbackSteps.map(_.stepName) should contain("window_selected_rows_stage")
+    assertMvCorrect(view, shapes.head._2)
   }
 }
