@@ -64,7 +64,9 @@ class KeyedLookupCdfSpec extends IvmParitySpecBase("keyed-lookups") with CdfMode
     val view = "digest_lookup_mv"
     sql("CREATE TABLE fact (id STRING, sub STRING, code INT) USING DELTA")
     sql("CREATE TABLE owner (sub STRING, id INT) USING DELTA")
-    sql("CREATE TABLE mapping (id INT, label STRING) USING DELTA")
+    // The second update crosses the small-log bound. Both aliases of this dimension
+    // must switch to the normal snapshot scan while the other inputs can remain pinned.
+    sql("CREATE TABLE mapping (id INT, label STRING) USING DELTA TBLPROPERTIES ('delta.checkpointInterval'='3')")
     sql("INSERT INTO fact VALUES ('a','S',9),('A','s',8),('a','S',9),(NULL,NULL,3),('held','z',7)")
     sql("INSERT INTO owner VALUES ('s',1),('z',4),(NULL,3)")
     sql("INSERT INTO mapping VALUES (1,'one'),(3,'three'),(4,'four'),(9,'nine')")
