@@ -958,6 +958,15 @@ private[spark] object CommandConcurrencyInjection {
     if (hook != null) hook()
   }
 
+  private val kindCutover = new ThreadLocal[String => Unit]
+  def withKindCutover[A](hook: String => Unit)(body: => A): A = {
+    val previous = kindCutover.get()
+    kindCutover.set(hook)
+    try body
+    finally kindCutover.set(previous)
+  }
+  def kindPoint(phase: String): Unit = Option(kindCutover.get()).foreach(_(phase))
+
   private val wrapperPinned = new ThreadLocal[() => Unit]
   def withAfterReplaceWrapperPin[A](hook: => Unit)(body: => A): A = {
     val previous = wrapperPinned.get()
@@ -3945,7 +3954,7 @@ private[commands] object MvCommandHelper {
     // resolution and becomes a severe metastore bottleneck across concurrent drivers.
     def collectAllSources(plan: LogicalPlan): Seq[(String, String, StructType)] =
       plan match {
-        case view: View if MvProjectionSource.isProjection(view) =>
+        case view: View if MvProjectionSource.isProjection(view) || MaterializedViewReplacement.isKindWrapper(view) =>
           // Keep the public MV alias and schema as the compiler/change-feed
           // source; descending into its backing table loses the query's name
           // and leaks maintenance state into downstream source contracts.
@@ -5004,7 +5013,7 @@ case class CreateMaterializedViewCommand(
       !properties.keys.exists { key =>
         val normalized = key.toLowerCase(java.util.Locale.ROOT)
         normalized.startsWith(MvMetadata.WatermarkKeyPrefix) ||
-        normalized == MvCommandHelper.CreateRecoveryWatermarksMarker ||
+        normalized == MvCommandHelper.CreateRecoveryWatermarksMarker || normalized.startsWith("_ivm_replace_") ||
         normalized == BoundRestatement.Property || ReaderReplacement.reserved(normalized) ||
         normalized == MaterializedViewReplacement.InputBindings || normalized == MvCommandHelper.InterceptLoadKey
       },
@@ -5669,13 +5678,22 @@ case class CreateMaterializedViewCommand(
       if (inputs.nonEmpty) throw Incrementalization.refusal(sqlIdent(name), refreshPolicy, inputs.head.code, inputs)
     }
     // In CDF mode an unmaintained Delta table without a change data feed is read from its Delta log (LogInputs).
+    val signedKindSources = analyzed.collectWithSubqueries {
+      case view: View if !MvProjectionSource.isProjection(view) && MaterializedViewReplacement.isKindWrapper(view) =>
+        val id = view.desc.identifier
+        metaName(id) -> sqlIdent(dataTableId(id))
+    }.toMap
     val logInputs =
       if (refreshPolicy == RefreshPolicy.Full || sourceRules.nonEmpty || propagation.mode != ChangeFeedMode.Cdf) Nil
       else LogInputs.eligible(spark, qualNames)
     val logInputProps = LogInputs.record(spark, logInputs)
     if (refreshPolicy != RefreshPolicy.Full && sourceRules.isEmpty)
       profile.timeStep("create_validate_sources") {
-        propagation.validateSources(spark, qualNames.filterNot(logInputs.contains))
+        // The signed public snapshot diff reads this authenticated backing, not a CDF through the view.
+        propagation.validateSources(
+          spark,
+          qualNames.filterNot(logInputs.contains).map(n => signedKindSources.getOrElse(n, n))
+        )
       }
     // With requireScope, a view whose inputs take no relation-local options needs its Delta inputs approved too (#429).
     if (sourceRules.isEmpty && DeltaInputPlan.required(spark))
@@ -6388,13 +6406,11 @@ case class CreateMaterializedViewCommand(
           "CREATE MATERIALIZED VIEW under a separate name and migrate readers to its independent staging cut. " +
           s"To reuse this name, preserve retained history, DROP MATERIALIZED VIEW ${sqlIdent(name)}, then CREATE it and its dependent definitions again"
       )
-    if (inPlace && replaced.exists(_.usesBackingDataTable) != usesBackingDataTable)
-      MaterializedViewReplacement.reject(
-        name,
-        s"the direct table ${sqlIdent(name)} cannot expose this definition without a wrapper for its public projection, filter or limit; " +
-          "CREATE MATERIALIZED VIEW under a new name and migrate its readers. To reuse this name, preserve any retained history, " +
-          s"DROP MATERIALIZED VIEW ${sqlIdent(name)}, then CREATE it with the new query and recreate its dependent definitions"
-      )
+    val kindChange = inPlace && usesBackingDataTable && !replaced.exists(_.usesBackingDataTable)
+    val kindPublic =
+      if (kindChange || replaced.exists(_.properties.get(MaterializedViewReplacement.KindPublic).contains("true")))
+        Map(MaterializedViewReplacement.KindPublic -> "true")
+      else Map.empty[String, String]
     val dataLocation: String =
       if (inPlace || dataIdent == name) location else mvLocation(spark, replacementIdent(dataIdent))
     if (recovery.isDefined) {
@@ -6986,10 +7002,20 @@ case class CreateMaterializedViewCommand(
     val requiredDataTablePropKeys =
       (requiredDataTableProps.keySet + ReservedCreate.Key + RangeAggregateState.Property)
         .map(_.toLowerCase(java.util.Locale.ROOT))
+    val plainProtocolFloor = plainTarget
+      .filter(_ => kindChange)
+      .toSeq
+      .flatMap { target =>
+        val protocol = DeltaTableVersion.requireSnapshot(spark, target.path).protocol
+        if (protocol.minReaderVersion == 1 && Set(2, 4)(protocol.minWriterVersion))
+          protocol.implicitlySupportedFeatures.map(f => s"delta.feature.${f.name}" -> "supported").toMap
+        else Map.empty[String, String]
+      }
+      .toMap
     val baseTableProps =
       userProps.filterNot { case (key, _) =>
         requiredDataTablePropKeys.contains(key.toLowerCase(java.util.Locale.ROOT))
-      } ++ requiredDataTableProps
+      } ++ plainProtocolFloor ++ requiredDataTableProps
     // The generation is prepared just before the load, after the SQL preview.
     def dataTableProps = baseTableProps ++ rangeBaseline.map(r => RangeAggregateState.Property -> r.stamp)
     def tblPropsClause: String = {
@@ -7640,7 +7666,7 @@ case class CreateMaterializedViewCommand(
               Map(MvProjectionSource.CatalogProperty -> "true")
             else Map.empty[String, String]
           val publicViewProperties =
-            userProps ++ projectionProperties ++ publicOutputs.properties ++ viewGeneration
+            userProps ++ projectionProperties ++ publicOutputs.properties ++ viewGeneration ++ kindPublic
           def select(from: String): String = s"SELECT $colList FROM $from$whereClause$suffixClause"
           // Analyze against the staged path without registering either of the replacement's names.
           if (replacingTarget) spark.sql(select(target)).queryExecution.assertAnalyzed()
@@ -7648,7 +7674,8 @@ case class CreateMaterializedViewCommand(
             MaterializedViewReplacement.SavedView(
               TableIdentifier(name.table, Some(name.database.getOrElse(spark.catalog.currentDatabase))),
               select(
-                if (inPlace) MaterializedViewReplacement.managedBackingReference(spark, name) else sqlIdent(dataIdent)
+                if (inPlace && !kindChange) MaterializedViewReplacement.managedBackingReference(spark, name)
+                else sqlIdent(dataIdent)
               ),
               publicViewProperties,
               Seq(spark.catalog.currentDatabase)
@@ -7701,7 +7728,10 @@ case class CreateMaterializedViewCommand(
           recordDirectGeneration()
         }
         val publicationPlan = PublishedTable.prepare(spark, meta, replaced, analyzed.schema, publicOutputs)
-        val plainJournal = plainTarget.map { t =>
+        val beforeKindOrPlain = plainTarget.map(t => t.path -> t.id).orElse {
+          replaced.filter(_ => kindChange).map(old => old.location -> old.properties(MvMetadata.TargetDeltaTableIdKey))
+        }
+        val plainJournal = beforeKindOrPlain.map { case (path, id) =>
           val q           = MvCatalog.qualifiedName(spark, name)
           val journalName = TableIdentifier(q.table, q.database)
           if (!protectBeforeLoad) {
@@ -7711,9 +7741,9 @@ case class CreateMaterializedViewCommand(
           MaterializedViewReplacement.Journal(
             journalName,
             Seq(dataLocation),
-            Seq(journalName -> t.path),
+            Seq(journalName -> path),
             None,
-            Some(t.path -> t.id)
+            Some(path -> id)
           )
         }
         val replaceJournal = plainJournal.orElse(replaced.map { old =>
@@ -7740,7 +7770,7 @@ case class CreateMaterializedViewCommand(
               .orElse(
                 replaced.filter(_ => inPlace).map(old => DeltaTableVersion.requireSnapshot(spark, old.location).version)
               )
-          val version = managedBase.fold(target.version)(_ + 1)
+          val version = if (kindChange) target.version else managedBase.fold(target.version)(_ + 1)
           createProof.foreach { _ =>
             if (
               !writtenDataTableId.contains(target.metadata.id) || recovering.orElse(provenLoad).exists(_._2 != version)
@@ -7778,7 +7808,9 @@ case class CreateMaterializedViewCommand(
               .flatMap(ExactTextCdf.clockWindowRows(spark, meta, writtenDataTableId.get, version, _))
             val builtMeta = meta.copy(
               lastVersion = version,
-              properties = committed ++ Map(MvMetadata.TargetDeltaTableIdKey -> writtenDataTableId.get) ++
+              properties = committed ++ kindPublic ++ signedKindSources.map { case (source, backing) =>
+                (MaterializedViewReplacement.SignedKindSource + source) -> backing
+              } ++ Map(MvMetadata.TargetDeltaTableIdKey -> writtenDataTableId.get) ++
                 clockWindowRows ++ EvaluationClock.recorded(createClock) ++
                 (if (reusedDeltaPath) None
                  else
@@ -7827,6 +7859,17 @@ case class CreateMaterializedViewCommand(
             }
             replaceJournal match {
               case None => MvCatalog.upsert(spark, publishedMeta)
+              case Some(journal) if kindChange =>
+                MaterializedViewReplacement.prepareKind(
+                  spark,
+                  journal,
+                  publishedMeta,
+                  managedBase.get,
+                  createWriteToken,
+                  publicView.get,
+                  plainTarget.isDefined
+                )
+                publicationCommitted = true
               case Some(journal) if inPlace =>
                 MaterializedViewReplacement.prepareManaged(
                   spark,
@@ -7878,7 +7921,8 @@ case class CreateMaterializedViewCommand(
         }
         if (inPlace) {
           val pending = MvCatalog.lookupStored(spark, name).get
-          MaterializedViewReplacement.installManaged(spark, pending)
+          if (kindChange) MaterializedViewReplacement.installKind(spark, pending)
+          else MaterializedViewReplacement.installManaged(spark, pending)
           CommandConcurrencyInjection.replaceSwapPoint(published = true)
         }
         replaceJournal.filterNot(_ => inPlace).foreach { journal =>
@@ -7909,9 +7953,9 @@ case class CreateMaterializedViewCommand(
         if (t.isInstanceOf[CreateCommitReceipt.Unverified]) {
           // Ownership is uncertain. Rollback must not remove the data now at this path.
           throw t
-        } else if (plainTarget.isDefined) {
+        } else if (plainTarget.isDefined || kindChange) {
           if (
-            !publicationCommitted && MvCatalog.lookupStored(spark, name).isEmpty &&
+            !publicationCommitted && MvCatalog.lookupStored(spark, name) == replaced &&
             writtenDataTableId.exists(id => deltaIdentityAt(spark, dataLocation).flatMap(_._1).contains(id))
           ) {
             val stage = new Path(dataLocation)
@@ -11201,6 +11245,15 @@ case class RefreshMaterializedViewCommand(
       val cdfChangeBatches   = changeBatches.collect { case b: CdfChangeBatch => b }
       lazy val layoutBatches = RefreshPolicyTransition.layoutBoundaries(spark, cdfChangeBatches, allMvsCached)
       lazy val wrapperResets = RefreshPolicyTransition.wrapperResets(spark, cdfChangeBatches, allMvsCached)
+      cdfChangeBatches
+        .filter(b => meta.properties.contains(MaterializedViewReplacement.SignedKindSource + b.baseTable))
+        .foreach { batch =>
+          require(
+            layoutBatches.get(batch.baseTable).exists(_.wrapped.nonEmpty) || wrapperResets.contains(batch.baseTable) ||
+              MvProjectionSource.isProjection(spark, batch.baseTable),
+            s"Cannot prove the signed public wrapper cut for ${batch.baseTable}; no raw backing feed will be used"
+          )
+        }
       // Matching a legacy registration analyzes the source, so a substitute that no longer analyzes is unbound.
       // Source fingerprints keep this binding by stored name, the one CREATE recorded them with.
       lazy val namedUpstreamBySource = meta.sourceTables.iterator.flatMap { source =>

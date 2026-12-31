@@ -2595,15 +2595,14 @@ query still resolves and the new binding is verified, restate the reader's own
 column was removed, save its dependent definitions and retained history before
 dropping and recreating it with corrected SQL.
 
-When a direct target genuinely needs a wrapper, keep the existing target and
-create the replacement under a new name, then migrate readers. The same
-non-destructive alternative applies when intercept staging, a streaming
-checkpoint, or an unverified reader still belongs to the old generation. To
-reuse the name, first preserve history and dependent definitions. For a
+When intercept staging, a streaming checkpoint, or an unverified reader still
+belongs to the old generation, keep the target and create the replacement
+under a new name. To reuse the name, first preserve history and dependent
+definitions. For a
 streaming reader run the named `DROP STREAMING TABLE`, or for an unbound MV
 run the named `DROP MATERIALIZED VIEW`, then retry and recreate the affected
-readers. For a direct-to-wrapper or intercept rebuild, drop and recreate the
-target and rebuild its descendants. A drop can cascade; do not use it if
+readers. For an intercept rebuild, drop and recreate the target and rebuild
+its descendants. A drop can cascade; do not use it if
 inputs cannot reconstruct the rows you need.
 
 `CREATE OR REPLACE` over an unowned managed Delta table can install a direct MV
@@ -2615,12 +2614,23 @@ finish a journaled publication after an interruption. This is not loss-free
 adoption: to retain the existing rows and identity, use the separately named
 publisher and guarded `CREATE ... IF NOT EXISTS` takeover described above.
 
-Do not emulate a managed kind change with `RENAME TABLE` or `DROP TABLE`
-while other sessions are reading. An in-flight scan may have already resolved
-the old Parquet files. It can fail with a file-not-found error rather than a
-missing-relation error, or, with `spark.sql.files.ignoreMissingFiles=true`,
-**succeed with missing rows**. Stage under another name and move readers
-before retiring the original.
+If the new definition needs a wrapper, a single `CREATE OR REPLACE` can change
+an owned direct MV or an unowned managed Delta table into a SQL view. OpenIVM
+checkpoints the source cut and exact Delta generation, prepares and verifies the
+new backing, then renames the old table to a private quarantine. It verifies
+the quarantined UUID and version before creating the wrapper or retiring the
+old table. External DDL that concurrently rebinds these names is unsupported,
+as for `DROP MATERIALIZED VIEW`. On an identity mismatch, preserve the exact
+quarantine named in the error; do not drop it to force a retry. The new
+backing has its own Delta UUID and history. Preserve any history you need
+from the old managed table before replacing it.
+
+During staging, readers still see the old result. Between rename and wrapper
+creation the public name can be missing; after a driver stop, retry an OpenIVM
+statement on that name to complete the swap. A default Spark reader returns
+the complete old or new result, or fails the whole read with a missing relation
+or file. A reader setting `spark.sql.files.ignoreMissingFiles=true` opts into
+skipping missing files and may see partial or empty results.
 
 For an external view with no readers the new definition is built completely
 at fresh physical paths, so it gets a new location and Delta table identity.
