@@ -3769,13 +3769,18 @@ private[commands] object MvCommandHelper {
     *
     * That lookup first asks the metastore for a database named exactly as the text it is given, and a lakehouse fails
     * the statement for a name it does not hold where other metastores answer that there is none. So a session-catalog
-    * database goes there as spelled, and only a name that needs quoting is quoted.
+    * database goes there as spelled first. A lakehouse refuses a schema's own name asked that way, and resolves it
+    * only as SQL does, which the quoted name is left to.
     */
   def registeredCatalogEntry(spark: SparkSession, ident: TableIdentifier): Option[CatalogTable] = {
-    def spelled(part: String) = if (part.matches("[A-Za-z0-9_]+")) part else s"`${part.replace("`", "``")}`"
-    val namespace = (ident.catalog.filterNot(_.equalsIgnoreCase("spark_catalog")).toSeq ++ ident.database.toSeq)
-      .map(spelled)
-    val database = if (namespace.isEmpty) None else Some(spark.catalog.getDatabase(namespace.mkString(".")).name)
+    def quoted(part: String)  = s"`${part.replace("`", "``")}`"
+    def spelled(part: String) = if (part.matches("[A-Za-z0-9_]+")) part else quoted(part)
+    def reported(namespace: Seq[String]): Option[String] =
+      if (namespace.isEmpty) None else Some(spark.catalog.getDatabase(namespace.mkString(".")).name)
+    val elsewhere = ident.catalog.filterNot(_.equalsIgnoreCase("spark_catalog")).toSeq
+    val database =
+      try reported((elsewhere ++ ident.database.toSeq).map(spelled))
+      catch { case NonFatal(_) => reported((ident.catalog.toSeq ++ ident.database.toSeq).map(quoted)) }
     SessionCatalogLookup.tableMetadata(spark, TableIdentifier(ident.table, database))
   }
 
