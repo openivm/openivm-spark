@@ -104,7 +104,7 @@ class StoredRowsChangedCdfSpec extends IvmParitySpecBase("stored-rows-changed") 
         refused.getMessage should include("historical CDF text cut")
         refused.getMessage should include("SET REFRESH POLICY AUTO")
         refused.getMessage should include("SET REFRESH POLICY FULL")
-        refused.getMessage should include(s"REFRESH MATERIALIZED VIEW $view FULL")
+        refused.getMessage should include(s"REFRESH MATERIALIZED VIEW `$view` FULL")
         refused.getMessage should include("DROP MATERIALIZED VIEW")
         (backingVersion(view), meta(view)) shouldBe before
       }
