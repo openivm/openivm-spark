@@ -220,6 +220,17 @@ class KeyedLookupCdfSpec extends IvmParitySpecBase("keyed-lookups") with CdfMode
     sql(s"DELETE FROM $owners WHERE id = 'default' OR revision = 2")
     check()
     checkProfile(view, "keyed_membership_partitions", 6)
+    checkProfile(view, "clocked_slice_empty", 1)
+    checkProfile(view, "clocked_slice_replace", 5)
+
+    if (exclusion.contains("NOT IN")) {
+      // More key hashes than a bounded replacement can hold. The NULL suppresses
+      // all new fallback rows, including keys outside the original change batch.
+      sql(s"INSERT INTO $owners VALUES (NULL,'blocker',1)")
+      sql(s"INSERT INTO $items SELECT CAST(id AS STRING), 11 FROM range(100000)")
+      check()
+      checkProfile(view, "clocked_slice_relational", 1)
+    }
 
     def supports(q: String): Boolean =
       KeyedMembership.plan(spark, spark.sql(q).queryExecution.analyzed, meta.sourceTables).nonEmpty
