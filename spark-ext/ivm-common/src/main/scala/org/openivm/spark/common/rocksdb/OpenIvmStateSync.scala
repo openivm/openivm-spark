@@ -657,7 +657,8 @@ object OpenIvmStateSync {
     }
   }
 
-  private val MaxPrunedPerPublish = 25
+  private val MaxPrunedPerPublish            = 25
+  private val MaxRestoreManifestReselections = 3
 
   private val restoreStates  = new ConcurrentHashMap[String, CompletableFuture[Unit]]()
   private val refreshOnRetry = ConcurrentHashMap.newKeySet[String]()
@@ -2567,6 +2568,39 @@ object OpenIvmStateSync {
   }
 
   private def restoreNow(spark: SparkSession, uri: String): Unit = {
+    val remoteRoot   = new Path(uri)
+    val fs           = remoteRoot.getFileSystem(spark.sessionState.newHadoopConf())
+    var reselections = 0
+    var restored     = false
+    while (!restored) {
+      try {
+        restoreNowOnce(spark, uri)
+        restored = true
+      } catch {
+        case missing: OpenIvmIncrementalSnapshot.MissingManifest =>
+          if (committedGenerations(fs, remoteRoot).contains(missing.generation))
+            throw new java.io.IOException(
+              s"openivm state-sync: committed generation ${missing.generation} is missing its V3 manifest at " +
+                s"${missing.manifest}; refusing to restore",
+              missing
+            )
+
+          val newest = latestCommit(fs, remoteRoot)
+            .map(_.root.getName)
+            .orElse(pendingSnapshot(fs, remoteRoot).map(_.root.getName))
+          reselections += 1
+          if (newest.isEmpty || reselections > MaxRestoreManifestReselections)
+            throw StateSyncWriterException.prunedManifest(uri, missing.generation, newest)
+
+          log.info(
+            s"openivm state-sync: selected V3 generation ${missing.generation} was pruned before its manifest opened; " +
+              s"reselecting ${newest.get}"
+          )
+      }
+    }
+  }
+
+  private def restoreNowOnce(spark: SparkSession, uri: String): Unit = {
     val local      = localRoot(spark)
     val hconf      = spark.sessionState.newHadoopConf()
     val remoteRoot = new Path(uri)
@@ -4273,6 +4307,7 @@ object OpenIvmStateSync {
     stateSyncKeyHookForTesting = null
     stateSyncUriHookForTesting = null
     beforeRestoreValidationForTesting = null
+    OpenIvmIncrementalSnapshot.setBeforeRootOpenHookForTesting(null)
     beforeLocalFileCopyHookForTesting = null
     beforeCaptureHookForTesting = null
     afterCandidatePublicationHookForTesting = null
