@@ -86,6 +86,7 @@ ivmStatement
       | setMaterializedViewRefreshPolicy
       | advanceMaterializedViewSourceVersions
       | resumeMaterializedViewInputs
+      | rebuildAppendStateTargetIndex
       | dropMaterializedView
       | verifyMaterializedView
       | showOpenivmRefreshEligibility
@@ -156,6 +157,12 @@ sourceVersionEntry
 
 resumeMaterializedViewInputs
     : ALTER MATERIALIZED VIEW multipartIdentifier RESUME INPUTS FROM CURRENT SNAPSHOT
+    ;
+
+rebuildAppendStateTargetIndex
+    : ALTER MATERIALIZED VIEW multipartIdentifier REBUILD APPEND STATE INDEX
+      FOR KEYS '(' keyColumns+=identifier (',' keyColumns+=identifier)* ')'
+      (ORDER BY orderedColumn=identifier)?
     ;
 
 dropMaterializedView
@@ -283,7 +290,7 @@ nonReserved
     | DETACHED | INSIGHTS | BEGIN | REQUEST | RUN | NODE | AFTER | LIMIT | END | STATUS | SUCCEEDED | FAILED | RELEASE
     | MATERIALIZATION | TARGET | ERROR_CLASS | ERROR_CODE | ANNOTATE | HASH | OLD | NEW | POLICY | DECISION | REASON
     | ELIGIBILITY | ID | SET | AUTO | FULL | INCREMENTAL | STRICT | OR | REPLACE | VERIFY | AT
-    | RESUME | INPUTS | FROM | CURRENT | SNAPSHOT
+    | RESUME | INPUTS | FROM | CURRENT | SNAPSHOT | REBUILD | APPEND | STATE | INDEX | KEYS | ORDER
     ;
 
 CREATE        : [Cc][Rr][Ee][Aa][Tt][Ee];
@@ -293,6 +300,12 @@ MATERIALIZED  : [Mm][Aa][Tt][Ee][Rr][Ii][Aa][Ll][Ii][Zz][Ee][Dd];
 VIEW          : [Vv][Ii][Ee][Ww];
 REFRESH       : [Rr][Ee][Ff][Rr][Ee][Ss][Hh];
 ALTER         : [Aa][Ll][Tt][Ee][Rr];
+REBUILD       : [Rr][Ee][Bb][Uu][Ii][Ll][Dd];
+APPEND        : [Aa][Pp][Pp][Ee][Nn][Dd];
+STATE         : [Ss][Tt][Aa][Tt][Ee];
+INDEX         : [Ii][Nn][Dd][Ee][Xx];
+KEYS          : [Kk][Ee][Yy][Ss];
+ORDER         : [Oo][Rr][Dd][Ee][Rr];
 SET           : [Ss][Ee][Tt];
 AUTO          : [Aa][Uu][Tt][Oo];
 FULL          : [Ff][Uu][Ll][Ll];

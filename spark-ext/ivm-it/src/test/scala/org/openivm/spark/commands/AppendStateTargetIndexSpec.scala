@@ -114,11 +114,13 @@ class AppendStateTargetIndexSpec extends IvmParitySpecBase("append-state-target-
         coldIndexed.tasks should be <= coldBaseline.tasks
       }
 
-      val expected = definition.replace(options, "")
-      val location = mvDataLocation(fastView)
-      val head     = DeltaLog.forTable(spark, new Path(location)).update()
-      val schema   = spark.sql(expected).schema
-      AppendStateTargetIndex.loadOrSeed(spark, viewKey, location, head, schema, Seq("k")) shouldBe true
+      val expected       = definition.replace(options, "")
+      val maintenanceSql = s"ALTER MATERIALIZED VIEW $fastView REBUILD APPEND STATE INDEX FOR KEYS (k)"
+      sql(maintenanceSql).collect()
+      val manifest = AppendStateTargetIndexStore.manifest(spark, viewKey).map(_.toVector)
+      manifest shouldBe defined
+      sql(maintenanceSql).collect()
+      AppendStateTargetIndexStore.manifest(spark, viewKey).map(_.toVector) shouldBe manifest
       assertMvCorrect(mainView, expected)
       assertMvCorrect(fastView, expected)
 
@@ -201,9 +203,9 @@ class AppendStateTargetIndexSpec extends IvmParitySpecBase("append-state-target-
       .get
     val absentKey = AppendStateTargetIndex.changedKeys(spark.sql("SELECT CAST(9999 AS BIGINT) AS k"), Seq("k")).get
 
-    AppendStateTargetIndexStore.seedPage(spark, viewKey, Seq(Array[Byte](99) -> Array[Byte](1)))
+    AppendStateTargetIndexStore.seedPage(spark, viewKey, Vector[Byte](99), Seq(Array[Byte](99) -> Array[Byte](1)))
     AppendStateTargetIndexStore.manifest(spark, viewKey) shouldBe None
-    AppendStateTargetIndex.loadOrSeed(spark, viewKey, location, head, schema, Seq("k"), Some("d")) shouldBe true
+    AppendStateTargetIndex.seedForMaintenance(spark, viewKey, location, head, schema, Seq("k"), Some("d")) shouldBe true
     val located =
       AppendStateTargetIndex.lookupAt(spark, viewKey, location, head, schema, Seq("k"), lookupKeys, Some("d")).get
     located should have size 2
@@ -233,7 +235,7 @@ class AppendStateTargetIndexSpec extends IvmParitySpecBase("append-state-target-
     indexedKeys(dates) shouldBe expected
 
     val timestampViewKey = s"${viewKey}_timestamp"
-    AppendStateTargetIndex.loadOrSeed(
+    AppendStateTargetIndex.seedForMaintenance(
       spark,
       timestampViewKey,
       location,
@@ -242,7 +244,7 @@ class AppendStateTargetIndexSpec extends IvmParitySpecBase("append-state-target-
       Seq("k"),
       Some("ts")
     ) shouldBe true
-    AppendStateTargetIndex.loadOrSeed(spark, viewKey, location, head, schema, Seq("k")) shouldBe true
+    AppendStateTargetIndex.seedForMaintenance(spark, viewKey, location, head, schema, Seq("k")) shouldBe true
     val dayMicros = 86400000000L
     def timestamps = AppendStateTargetIndex
       .range(
@@ -265,7 +267,7 @@ class AppendStateTargetIndexSpec extends IvmParitySpecBase("append-state-target-
     withGate(true) { shape(refresh(view)) shouldBe "grouped" }
     assertMvCorrect(view, definition.replace(options, ""))
     val next = DeltaLog.forTable(spark, new Path(location)).update()
-    AppendStateTargetIndex.loadOrSeed(spark, viewKey, location, next, schema, Seq("k"), Some("d")) shouldBe true
+    AppendStateTargetIndex.seedForMaintenance(spark, viewKey, location, next, schema, Seq("k"), Some("d")) shouldBe true
     AppendStateTargetIndex
       .lookupAt(spark, viewKey, location, next, schema, Seq("k"), lookupKeys, Some("d"))
       .map(_.size) shouldBe Some(2)
@@ -308,7 +310,7 @@ class AppendStateTargetIndexSpec extends IvmParitySpecBase("append-state-target-
     val initialHead     = DeltaLog.forTable(spark, new Path(initialLocation)).update()
     val initialSchema   = spark.sql(definition.replace(options, "")).schema
     val indexView       = MvCommandHelper.metaName(TableIdentifier(view, None))
-    AppendStateTargetIndex.loadOrSeed(
+    AppendStateTargetIndex.seedForMaintenance(
       spark,
       indexView,
       initialLocation,
@@ -323,7 +325,7 @@ class AppendStateTargetIndexSpec extends IvmParitySpecBase("append-state-target-
     val head     = DeltaLog.forTable(spark, new Path(location)).update()
     val schema   = spark.sql(definition.replace(options, "")).schema
     val fromDay  = LocalDate.parse("2026-01-03").toEpochDay.toInt
-    AppendStateTargetIndex.loadOrSeed(spark, indexView, location, head, schema, Seq("k")) shouldBe true
+    AppendStateTargetIndex.seedForMaintenance(spark, indexView, location, head, schema, Seq("k")) shouldBe true
     val entries = AppendStateTargetIndex
       .range(
         spark,

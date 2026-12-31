@@ -66,6 +66,25 @@ guard uses the same live ownership, table ID and query-hash checks as
 missing evidence retain normal declaration validation. REFRESH remains
 responsible for input changes.
 
+## Append-state target index maintenance
+
+Skip-listed inputs retain their full source history so dependent materialized
+views can preserve rows beyond source retention. Refreshes do not build a cold
+append-state target index: until maintenance has built an index for the exact
+current target snapshot, refresh uses the ordinary incremental path. To build
+or resume the optional index explicitly, name the output key columns and, when
+needed, its ordered column:
+
+```sql
+ALTER MATERIALIZED VIEW sales_summary REBUILD APPEND STATE INDEX FOR KEYS (sale_id) ORDER BY sale_day;
+```
+
+The command indexes only the committed materialized-view snapshot. It does not
+advance source, clock or refresh progress. Repeating it for a matching complete
+index is idempotent; an interrupted seed resumes only against the same target
+identity, version, schema and key fence. With state synchronization configured,
+the command waits for whole-engine publication before returning successfully.
+
 ## Per-view refresh policy
 
 A refresh policy applies to one materialized view, not to its sources or its

@@ -8104,6 +8104,60 @@ case class RefreshMaterializedViewFullCommand(name: TableIdentifier, statementHa
     RefreshMaterializedViewCommand(name, statementHash = statementHash, full = true).run(spark)
 }
 
+/** Explicitly build or resume the per-view append-state target index without advancing refresh progress. */
+case class RebuildAppendStateTargetIndexCommand(
+    name: TableIdentifier,
+    keys: Seq[String],
+    orderedColumn: Option[String]
+) extends LeafRunnableCommand {
+  private val PublicationTimeoutMs = 15L * 60L * 1000L
+
+  override def run(spark: SparkSession): Seq[Row] = LakehouseRoots.command(spark) {
+    LakehouseRoots.bind(spark, name, "Materialized view")
+    OpenIvmStateSync.checkWriter(spark)
+    val published = MvCatalog.publishedName(spark, name)
+    val meta = MvCatalog.lookup(spark, published).getOrElse {
+      throw new IllegalArgumentException(s"Materialized view $published is not registered")
+    }
+    val view = MvCommandHelper.metaName(meta.name)
+    MvCatalog.withLifecycle(spark, meta.name) {
+      AppendStateTargetIndex.withMaintenanceLock(spark, view) {
+        OpenIvmStateSync.checkWriter(spark)
+        val log    = DeltaLog.forTable(spark, new Path(meta.location))
+        val head   = log.update()
+        val schema = spark.sql(meta.querySql).schema
+        val ready = AppendStateTargetIndex.seedForMaintenance(
+          spark,
+          view,
+          meta.location,
+          head,
+          schema,
+          keys,
+          orderedColumn
+        )
+        if (!ready)
+          throw new IllegalStateException(
+            s"Could not build append-state target index for $published at ${head.version}"
+          )
+        val latest = log.update()
+        if (
+          latest.version != head.version || latest.metadata.id != head.metadata.id ||
+          !AppendStateTargetIndex.isReadyAt(spark, view, head, schema, keys, orderedColumn)
+        ) {
+          AppendStateTargetIndexStore.clear(spark, view)
+          throw new IllegalStateException(s"Target changed while building append-state target index for $published")
+        }
+        val stateSyncConfigured = FeatureGate.stateSyncUri(spark).nonEmpty || OpenIvmStateSync.guardedSqlEnabled(spark)
+        if (stateSyncConfigured && !OpenIvmStateSync.publishWithinCommand(spark, PublicationTimeoutMs))
+          throw new java.io.IOException(
+            s"Append-state target index for $published was not published to synchronized state"
+          )
+      }
+    }
+    Seq.empty
+  }
+}
+
 case class AlterMaterializedViewSetRefreshPolicyCommand(
     name: TableIdentifier,
     refreshPolicy: RefreshPolicy,
