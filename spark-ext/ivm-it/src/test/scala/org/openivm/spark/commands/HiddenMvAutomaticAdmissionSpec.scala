@@ -13,7 +13,6 @@ import org.openivm.spark.common.{
   RewriteLineage
 }
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
-import org.openivm.spark.streaming.StreamingTableManager
 
 class HiddenMvAutomaticAdmissionSpec extends IvmParitySpecBase("hidden-mv-auto-admission") with CdfMode {
   override protected def extraSparkConf: Map[String, String] =
