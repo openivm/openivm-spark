@@ -109,7 +109,8 @@ private[commands] object MaintainedReads extends Logging {
       leaf: LogicalPlan,
       keys: Seq[String],
       slice: Option[SlicedReads.Slice] = None,
-      ranked: Option[RankedReads.Ranked] = None
+      ranked: Option[RankedReads.Ranked] = None,
+      windowed: Option[WindowedReads.Windowed] = None
   ) {
     private val output = node.output.map(_.exprId)
 
@@ -124,13 +125,15 @@ private[commands] object MaintainedReads extends Logging {
     def joinedRank: Boolean = node.isInstanceOf[Filter] && slice.nonEmpty
     def shape: String =
       if (joinedRank) "joined_rank"
+      else if (windowed.isDefined) "windowed"
       else if (ranked.isDefined) "ranked"
       else if (slice.isDefined) "sliced"
       else "aggregate"
 
-    def inputs: Seq[String] = slice.fold(Seq(input))(_.reads.map(_.input).distinct)
+    def inputs: Seq[String] =
+      windowed.fold(slice.fold(Seq(input))(_.reads.map(_.input).distinct))(_.reads.map(_._1).distinct)
 
-    def leaves: Seq[LogicalPlan] = slice.fold(Seq(leaf))(_.reads.map(_.leaf))
+    def leaves: Seq[LogicalPlan] = windowed.fold(slice.fold(Seq(leaf))(_.reads.map(_.leaf)))(_.reads.map(_._2))
   }
 
   /** What a view keeps as state: its summaries, the reads they cover, and the inputs whose every whole read they cover.
@@ -310,7 +313,14 @@ private[commands] object MaintainedReads extends Logging {
     else None
   }
 
-  /** The whole read that `plan` passes on row by row, through projections and filters of plain expressions. */
+  // Only built-ins that finish each input row independently can be replayed on separate change images.
+  private[commands] def rowLocal(g: Generate): Boolean = g.generator match {
+    case pos: PosExplode                   => pos.child.dataType.isInstanceOf[ArrayType] && plain(pos)
+    case _: Stack | _: Explode | _: Inline => plain(g.generator)
+    case _                                 => false
+  }
+
+  /** The whole read beneath a chain of deterministic row-local transformations. */
   private def chain(
       plan: LogicalPlan,
       sourceOf: LogicalPlan => Option[String],
@@ -320,6 +330,7 @@ private[commands] object MaintainedReads extends Logging {
       case Some(input) => if (whole.contains(plan)) Some(input -> plan) else None
       case None =>
         plan match {
+          case g: Generate if rowLocal(g)                  => chain(g.child, sourceOf, whole)
           case p: Project if p.projectList.forall(plain)   => chain(p.child, sourceOf, whole)
           case f: Filter if plain(f.condition)             => chain(f.child, sourceOf, whole)
           case s: SubqueryAlias                            => chain(s.child, sourceOf, whole)
@@ -358,6 +369,10 @@ private[commands] object MaintainedReads extends Logging {
             slots(a)
               .flatMap(_ => chain(a.child, sourceOf, candidates))
               .map { case (input, leaf) => Summary(input, a, leaf, a.groupingExpressions.map(render)) }
+              .orElse(slots(a).flatMap(_ => WindowedReads.detect(a.child, sourceOf, candidates)).map { w =>
+                val (input, leaf) = w.reads.head
+                Summary(input, a, leaf, w.window.partitionSpec.map(render), windowed = Some(w))
+              })
               .orElse(SlicedReads.detect(a, sourceOf, candidates).map { slice =>
                 val first = slice.reads.find(r => candidates.contains(r.leaf)).get
                 Summary(first.input, a, first.leaf, a.groupingExpressions.map(render), Some(slice))
@@ -390,9 +405,11 @@ private[commands] object MaintainedReads extends Logging {
       visit(plan)
       // The candidate reads each summary covers. A sliced summary also reads bounded inputs, which stay bounds.
       def reads(s: Summary): Seq[(String, LogicalPlan)] =
-        s.slice.fold(Seq(s.input -> s.leaf))(_.reads.collect {
-          case r if candidates.contains(r.leaf) => r.input -> r.leaf
-        })
+        s.windowed
+          .map(_.reads)
+          .getOrElse(s.slice.fold(Seq(s.input -> s.leaf))(_.reads.collect {
+            case r if candidates.contains(r.leaf) => r.input -> r.leaf
+          }))
       val covered = identities(found.flatMap(reads).map(_._2).toSeq)
       def whollyCovered(input: String): Boolean = whole.forall { case (read, leaf) =>
         read != input || covered.contains(leaf)
@@ -405,9 +422,9 @@ private[commands] object MaintainedReads extends Logging {
       Detection(distinct.values.toVector, identities(keptReads.map(_._2)), keptReads.map(_._1).toSet, covered)
     }
 
-  /** A scalar COUNT(*) or COUNT of one column of a positional UNION ALL is the sum of the branches' counts, even when
-    * every branch is empty. Each branch keeps its own ordinary single-source generation at its own pinned version;
-    * only their one-row results are combined. Never apply this to a distinct union or count.
+  /** Scalar COUNT, MIN and MAX of a positional UNION ALL combine the branches' counts or extrema, even when every
+    * branch is empty. Each branch keeps its own ordinary single-source generation at its own pinned version; only
+    * their one-row results are combined. Never apply this to a distinct union or aggregate.
     */
   def splitUnionCounts(
       plan: LogicalPlan,
@@ -423,8 +440,14 @@ private[commands] object MaintainedReads extends Logging {
       case a: Aggregate if a.groupingExpressions.isEmpty =>
         (a.aggregateExpressions, union(a.child)) match {
           case (Seq(alias @ Alias(ae: AggregateExpression, _)), Some(u)) if supported(ae) =>
-            ae.aggregateFunction match {
-              case Count(Seq(argument)) if argument.isInstanceOf[Attribute] || argument == Literal(1) =>
+            val argument = ae.aggregateFunction match {
+              case Count(Seq(value)) if value.isInstanceOf[Attribute] || value == Literal(1) => Some(value)
+              case Min(value: Attribute)                                                     => Some(value)
+              case Max(value: Attribute)                                                     => Some(value)
+              case _                                                                         => None
+            }
+            argument
+              .map { argument =>
                 val index = argument match {
                   case column: Attribute => u.output.indexWhere(_.exprId == column.exprId)
                   case _                 => -1
@@ -435,15 +458,25 @@ private[commands] object MaintainedReads extends Logging {
                 else {
                   val partials = u.children.map { branch =>
                     val value = if (index >= 0) branch.output(index) else argument
-                    val count = Count(Seq(value)).toAggregateExpression()
-                    Aggregate(Nil, Seq(Alias(count, "partial_count")()), branch)
+                    val measure =
+                      ae.aggregateFunction.withNewChildren(Seq(value)).asInstanceOf[AggregateFunction]
+                    val name = if (measure.isInstanceOf[Count]) "partial_count" else "partial_extremum"
+                    Aggregate(Nil, Seq(Alias(measure.toAggregateExpression(), name)()), branch)
                   }
-                  val counts = u.withNewChildren(partials)
-                  val total  = Coalesce(Seq(Sum(counts.output.head).toAggregateExpression(), Literal(0L)))
-                  Aggregate(Nil, Seq(alias.withNewChildren(Seq(total)).asInstanceOf[Alias]), counts)
+                  val combined = u.withNewChildren(partials)
+                  val total = ae.aggregateFunction match {
+                    case _: Count =>
+                      Coalesce(Seq(Sum(combined.output.head).toAggregateExpression(), Literal(0L)))
+                    case extremum =>
+                      extremum
+                        .withNewChildren(Seq(combined.output.head))
+                        .asInstanceOf[AggregateFunction]
+                        .toAggregateExpression()
+                  }
+                  Aggregate(Nil, Seq(alias.withNewChildren(Seq(total)).asInstanceOf[Alias]), combined)
                 }
-              case _ => a
-            }
+              }
+              .getOrElse(a)
           case _ => a
         }
     }
@@ -609,6 +642,7 @@ private[commands] object MaintainedReads extends Logging {
   // The first operator above a read that a summary does not read through, as `chain` walks it, and why.
   private def why(path: List[Above], sourceOf: LogicalPlan => Option[String], input: String): Option[String] =
     path.dropWhile {
+      case Parent(g: Generate)                                 => rowLocal(g)
       case Parent(p: Project)                                  => p.projectList.forall(plain)
       case Parent(f: Filter)                                   => plain(f.condition)
       case Parent(_: SubqueryAlias)                            => true
@@ -630,11 +664,12 @@ private[commands] object MaintainedReads extends Logging {
               case Nil    => Some(s"a ${j.joinType.sql} JOIN reads it before any aggregate does")
               case others => Some(s"it is joined with ${others.mkString(", ")} before any aggregate reads it")
             }
-          case _: Union    => Some("a UNION combines it with other reads before any aggregate reads it")
-          case _: Expand   => Some("GROUPING SETS, ROLLUP or CUBE reads it before the aggregate does")
-          case _: Generate => Some("a generator such as explode() reads it before any aggregate does")
-          case _: Window   => Some("a window function reads it before any aggregate does")
-          case other       => Some(s"${other.nodeName} reads it before any aggregate does")
+          case _: Union  => Some("a UNION combines it with other reads before any aggregate reads it")
+          case _: Expand => Some("GROUPING SETS, ROLLUP or CUBE reads it before the aggregate does")
+          case g: Generate =>
+            Some(s"the generator ${shown(g.generator)} cannot be replayed independently on each changed row")
+          case _: Window => Some("a window function reads it before any aggregate does")
+          case other     => Some(s"${other.nodeName} reads it before any aggregate does")
         }
     }
 
@@ -697,6 +732,10 @@ private[commands] object MaintainedReads extends Logging {
       val keys = node.putArray("keys")
       s.keys.foreach(key => keys.add(key))
       s.ranked.flatMap(_.slice).foreach(slice => node.put("slice", slice.name))
+      s.windowed.foreach { _ =>
+        val inputs = node.putArray("inputs")
+        s.inputs.foreach(input => inputs.add(input))
+      }
       s.slice.foreach { slice =>
         node.put("slice", slice.column.name)
         val inputs = node.putArray("inputs")
@@ -757,11 +796,16 @@ private[commands] object MaintainedReads extends Logging {
       case (None, Some(ranked)) =>
         (ranked.keys ++ ranked.terms ++ ranked.filters).map(render) ++ ranked.slice.map(_.name).toSeq ++
           signed(inputs.head._1, inputs.head._2)
+      case (None, None) if summary.windowed.nonEmpty =>
+        summary.windowed.get.reads.map(_._1) ++ inputs.flatMap { case (source, policy) =>
+          source.name +: signed(source, policy)
+        }
       case (None, None) => signed(inputs.head._1, inputs.head._2)
     }
     sha(
       Seq(
         summary.shape match {
+          case "windowed"    => "openivm-maintained-read-windowed-v1"
           case "ranked"      => "openivm-maintained-read-ranked-v2"
           case "sliced"      => "openivm-maintained-read-sliced-v2"
           case "joined_rank" => "openivm-maintained-read-joined-rank-v1"
@@ -853,7 +897,7 @@ private[commands] object MaintainedReads extends Logging {
   }
 
   // The first commit of the generation at `path`, which records what the generation was written as.
-  private def firstCommit(spark: SparkSession, path: Path): Option[CommitInfo] =
+  private[commands] def firstCommit(spark: SparkSession, path: Path): Option[CommitInfo] =
     Try(
       DeltaLog
         .forTable(spark, path)
@@ -1291,6 +1335,26 @@ private[commands] object MaintainedReads extends Logging {
                 RankedReads
                   .prepare(input, bound, summary, ranked, inputs.head._1, inputs.head._2, dir, fs, recorded)
                   .map(_._2)
+              case _ if summary.windowed.nonEmpty =>
+                for {
+                  pinned            <- locate(bound, summary)
+                  unbound           <- locate(frozen, summary)
+                  (slotted, values) <- slots(unbound)
+                } yield {
+                  val generation = WindowedReads.prepare(
+                    input,
+                    pinned,
+                    unbound,
+                    summary,
+                    inputs,
+                    dir,
+                    fs,
+                    recorded,
+                    child => rowsOf(spark, partial(unbound, values, child)),
+                    (old, added, removed, save) => merge(spark, unbound, values, old, added, removed, save)
+                  )
+                  aggregate(a => splice(a, slotted, read(spark, generation).get))
+                }
               case _ =>
                 prepare(input, bound, frozen, summary, inputs.head._1, inputs.head._2, dir, fs, recorded, imagesAt)
                   .map { case (_, f) => aggregate(f) }

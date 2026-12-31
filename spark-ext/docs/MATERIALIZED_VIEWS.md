@@ -3142,7 +3142,13 @@ every input is bounded:
   with or without `GROUP BY`, or a `SELECT DISTINCT`, of projections and filters
   of the input that do not read the clock, such as
   `SELECT MAX(CAST(event_ts AS DATE)) FROM usage WHERE event_ts IS NOT NULL` or
-  `SELECT DISTINCT subscription_id, tenant_id FROM tenant_map`. `COUNT_IF`,
+  `SELECT DISTINCT subscription_id, tenant_id FROM tenant_map`. The aggregate
+  can also read through row-local `STACK`, `EXPLODE`, `POSEXPLODE` and `INLINE`
+  generators whose arguments are deterministic, clock-free and contain no
+  subquery (`POSEXPLODE` accepts arrays only: map positions have no stable
+  ordering). Each inserted or removed input contributes all of its generated
+  rows, including duplicates and rows produced by `LATERAL VIEW OUTER`.
+  `COUNT_IF`,
   `BOOL_OR` (`ANY`, `SOME`) and `BOOL_AND` (`EVERY`) count as the `COUNT`, `MAX`
   and `MIN` Spark runs them as. So does `COUNT(DISTINCT ...)` without `FILTER`,
   once split as Spark's optimizer splits it: the state keeps a row per group and
@@ -3152,7 +3158,12 @@ every input is bounded:
   count per branch. Each refresh pins each input independently and adds the
   counts. `COUNT(*)` counts every row, including duplicates and NULL-valued rows;
   `COUNT(column)` excludes NULL values. Empty branches contribute zero. This split
-  does not apply to `COUNT(DISTINCT column)` or `UNION DISTINCT`.
+  does not apply to `COUNT(DISTINCT column)` or `UNION DISTINCT`. A single scalar
+  `MIN(column)` or `MAX(column)` over the same branches similarly combines their
+  independently maintained extrema. Empty or all-null branches contribute NULL;
+  the result is NULL if every branch does. Deleting a saved extremum can rebuild
+  only that branch's summary. This split does not apply to `SUM`, whose partial
+  sums can overflow even when the combined result would fit.
   A grouped inner equijoin of two distinct direct inputs on matching INT or
   BIGINT columns can also use independent state. Each side groups by its join
   key and its own grouping columns (boolean, INT, BIGINT, binary-collated
@@ -3165,6 +3176,18 @@ every input is bounded:
   columns still form groups. All-null timestamps produce NULL extrema. Outer joins, extra join predicates, distinct counts and
   expressions mixing both inputs are not admitted by this split. Losing a
   saved extremum can rebuild just its input's summary.
+  A clock-free window between the read and the aggregate can also keep state
+  (`shape: windowed`). Its input may be a positional `UNION ALL`. The partition
+  keys must be plain columns, and the partition and order keys together must
+  determine the input tuple: peers with the same ordering must be indistinguishable.
+  For example, an interval-history view can compute a preceding `MAX(end_day)`
+  by entity, emit start and end deltas with `STACK`, and sum them by day. The
+  state keeps both the aggregate and a versioned copy of the window input. A
+  change reads the copy's affected partitions, recomputes the window over their
+  before and after rows, and applies the signed difference to the aggregate.
+  Clock-only refreshes reuse the aggregate. An unprovable order stays on the
+  existing path; a missing generation, replaced input or unusable copy requires
+  rebuilding from the pinned input cut. Change-feed and skip policies do not change.
   The state of a
   `DISTINCT` read counts the input rows of each of its rows, so a row leaves
   only with the last input row behind it. An
@@ -3275,11 +3298,31 @@ Range sweeps with maintained additive input groups also compare their final
 result with the stored bag and publish only differing tuples, preserving duplicate
 counts. A quiet result writes no data commit, while its clock and source state can
 still advance. The `recompute_diff` profile step reports shrinking tuples and
-appended copies. This still evaluates the whole final result over the maintained
-groups; it does not yet derive a bounded output domain from changed edges.
-A moved uniform clock column, or an output type the exact diff cannot group,
-keeps the existing whole-result writer. Physically stored ages and moving-spine
-prefix totals still require their existing recomputation.
+appended copies. A single-input prefix sweep that exposes its window partition
+keys through deterministic projections and filters can restrict its final
+evaluation to changed partitions when every clock expression keeps its value.
+The partition and ordering keys must together cover every maintained grouping
+key. Differences of the previous and next groups include both signed totals and
+support counts, so NULL keys, retractions, and live zero-sum edges stay exact.
+The refresh restricts groups before running the window and compares only the
+matching stored output partitions at its verified target version; the
+`range_output_domain` profile step identifies this path. It still reads the
+maintained groups to discover changes; it does not claim bounded physical scans
+of those groups or of an unclustered target.
+
+When the inputs are unchanged but the clock moves, a separately proven
+clock-output region can restrict the final comparison to entering and leaving
+output keys. This path retains the full preceding window input; it does not
+claim boundary-only reads of maintained state. Its `range_output_domain` detail
+starts with `clock_only`. Delta subscriptions keep their accepted-row writer
+rather than directly consuming range groups; skipped source mutations never
+become accepted changes through this optimization.
+
+Joins, hidden partition keys, outer aggregation, other window shapes, or clock
+changes without a proven output region keep the complete final-result comparison. A moved uniform
+clock column, or an output type the exact diff cannot group, keeps the existing
+whole-result writer. Physically stored ages and moving-spine prefix totals still
+require their existing recomputation.
 
 Range publication, including its whole-result writer, skip-listed Delta input
 subscriptions, and writes using the projection target proof register a
@@ -3350,6 +3393,17 @@ can change the validity interval of its predecessor. A change to an input that a
 subscription keys, leaves the region as it is when that side holds the same rows after the change
 as before it.
 
+A cumulative `COUNT`, `MIN`, `MAX` or integral `SUM`, ordered by one exposed DATE
+column through `CURRENT ROW`, can also restrict a clock-only tick to the days its
+upper ceiling reaches. The input must have one proven ceiling: either a filter
+every row satisfies, or a fixed-start daily `SEQUENCE` with an explicit positive
+step and a clock-only stop. The rule refuses UNION branches, following frames,
+nested windows, moving starts and input changes. The final window still sees all
+preceding rows, from maintained summaries where available; only the target
+comparison and publication are bounded. A moving lower bound can change every
+retained cumulative total, even when no source changed, so it keeps the exact
+recompute rather than claiming that only boundary output rows can change.
+
 The refresh recomputes the whole view instead when:
 
 - a moved clock value sits elsewhere: inside an aggregate, a window or a generator without a proven day range, in an age such as `DATEDIFF(current_date(), d)`, or in a column every row holds;
@@ -3372,12 +3426,18 @@ fed a generator of slices, or `clock_window_region_skipped` with the reason.
 Set `spark.openivm.clockWindow.clockDelta.enabled=false` to recompute the whole view at every
 refresh.
 
-A row-local projection can slide even when a filter uses a calendar key the view does not
-expose. For a single changed input, the `clock_window_signed_projection` step counts the
+A row-local projection, including `UNION ALL` branches, can slide even when a filter uses
+a calendar key the view does not expose. This also applies when no input changed, or when
+several independent inputs changed. The `clock_window_signed_projection` step counts the
 accepted change images visible at the old clock plus rows entering or leaving the window
 on the new pinned input. Its `signed_rows` is the number of rows before cancellation, not
 the number of source records scanned. A retained log input still ignores skipped commits.
 Without proven stored rows or readable change images, refresh uses the existing comparison.
+When the signed rows expose a small set of temporal or target partition keys, the write
+restricts the target to those keys rather than scanning the whole view for matching rows.
+Physical read savings depend on file layout: all disjuncts of a boundary predicate need
+usable partition predicates or safe file statistics. In particular, a hidden string month
+key that is not a partition column can still make a scan read the interior of the window.
 For date projections with nested payloads, slice repair prefers an exposed key from a moving
 predicate (such as month) over a static filter key (such as region).
 

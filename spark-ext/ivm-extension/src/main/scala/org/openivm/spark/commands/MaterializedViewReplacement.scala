@@ -544,6 +544,12 @@ private[spark] object MaterializedViewReplacement extends Logging {
     check(!props.contains(JournalKey), "an earlier replacement has not been recovered")
       .orElse(
         check(
+          !props.contains(HiddenMvParent.PairKey) && !props.contains(HiddenMvTarget.OwnerKey),
+          "it belongs to a hidden materialized-view pair; explicitly DROP its parent before redefining it"
+        )
+      )
+      .orElse(
+        check(
           LakehouseRoots.managedTablesRoot(spark, name.database).isEmpty,
           if (LakehouseRoots.explicitManagedTablesRoot(spark).nonEmpty) "spark.openivm.managedTablesRoot is set"
           else "its database is a lakehouse that manages table locations"

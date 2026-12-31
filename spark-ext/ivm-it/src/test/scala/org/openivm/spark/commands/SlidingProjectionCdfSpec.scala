@@ -49,6 +49,68 @@ class SlidingProjectionCdfSpec extends IvmParitySpecBase("sliding-projection") w
     slide("00:30:00", 4)
     sql(s"INSERT INTO $source SELECT * FROM $source WHERE id=2")
     slide("01:01:00", 2)
+    slide("02:01:00", 0)
+  }
+
+  it("slides unchanged UNION ALL inputs without revisiting their interior") {
+    val sources = Seq("sl506_left_src", "sl506_right_src")
+    val view    = "sl506_union_mv"
+    val hash    = "0b2ff0a335543309ed1f15068e29d537"
+    val policy  = "WITH ('changeFeedMode'='log','skipChangeCommits'='true')"
+    val clock   = "current_timestamp()"
+    def branch(source: String): String =
+      s"""SELECT id, stamp FROM $source $policy
+         |WHERE ym BETWEEN date_format(date_sub(to_date($clock),9),'yyyyMM') AND date_format($clock,'yyyyMM')
+         |AND stamp BETWEEN date_trunc('HOUR',$clock) - INTERVAL 197 HOURS AND $clock""".stripMargin
+    val query = sources.map(branch).mkString(" UNION ALL ")
+    sources.foreach { source =>
+      sql(s"""CREATE TABLE $source USING DELTA PARTITIONED BY (ym) AS
+             |SELECT id, TIMESTAMP '2026-03-29 06:00:00' AS stamp,'202603' AS ym FROM range(1024)""".stripMargin)
+      sql(s"""INSERT INTO $source VALUES
+             |(-1,TIMESTAMP '2026-03-23 18:00:00','202603'),
+             |(-2,TIMESTAMP '2026-04-01 00:30:00','202604'),
+             |(-3,TIMESTAMP '2026-04-02 00:30:00','202604')""".stripMargin)
+    }
+    def at[A](instant: String)(f: => A): A =
+      EvaluationClock.withFixedClock(Instant.parse(instant))(f)
+    at("2026-03-31T23:30:00Z") {
+      sql(s"""CREATE MATERIALIZED VIEW $view
+             |TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}'='$hash')
+             |REFRESH POLICY INCREMENTAL STRICT AS $query""".stripMargin).collect()
+    }
+    def slide(instant: String, expectedImages: Long): Unit = {
+      val refresh = at(instant) {
+        sql(s"REFRESH MATERIALIZED VIEW $view EXPECT QUERY HASH '$hash' IF EXISTS").head().getString(4)
+      }
+      assertMvCorrect(view, query.replace(policy, "").replace(clock, s"TIMESTAMP '$instant'"))
+      val steps = RefreshProfileCatalog.scanAll(spark).filter(_.refreshId == refresh)
+      withClue(steps.map(r => r.stepName -> r.detail)) {
+        steps.find(_.stepName == "clock_window_signed_projection").map(_.detail) shouldBe
+          Some(s"signed_rows=$expectedImages")
+      }
+    }
+    slide("2026-04-01T00:30:00Z", 4L)
+    sources.foreach(source => sql(s"INSERT INTO $source VALUES (5000,TIMESTAMP '2026-03-30 12:00:00','202603')"))
+    slide("2026-04-01T01:30:00Z", 2L)
+    sources.foreach(source => sql(s"OPTIMIZE $source WHERE ym='202604'").collect())
+    slide("2026-04-01T02:30:00Z", 0L)
+    MvCommandHelper.withSessionConf(spark, Map("spark.databricks.delta.retentionDurationCheck.enabled" -> "false")) {
+      sources.foreach(source => sql(s"VACUUM $source RETAIN 0 HOURS").collect())
+    }
+    slide("2026-04-01T03:30:00Z", 0L)
+    val stopped = intercept[Exception] {
+      CommandConcurrencyInjection.withBeforeRefreshFinalize(throw new IllegalStateException("sl506 stopped")) {
+        at("2026-04-02T00:30:00Z") {
+          sql(s"REFRESH MATERIALIZED VIEW $view EXPECT QUERY HASH '$hash' IF EXISTS").collect()
+        }
+      }
+    }
+    Iterator.iterate[Throwable](stopped)(_.getCause).takeWhile(_ != null).map(_.getMessage).toList should
+      contain("sl506 stopped")
+    at("2026-04-02T00:30:00Z") {
+      sql(s"REFRESH MATERIALIZED VIEW $view EXPECT QUERY HASH '$hash' IF EXISTS").collect()
+    }
+    assertMvCorrect(view, query.replace(policy, "").replace(clock, "TIMESTAMP '2026-04-02 00:30:00'"))
   }
 
   for (monthly <- Seq(true, false)) {

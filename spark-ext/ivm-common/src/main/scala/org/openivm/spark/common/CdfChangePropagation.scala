@@ -75,7 +75,8 @@ final class CdfChangePropagation extends ChangePropagation {
       resolved: Map[String, CdfChangePropagation.ResolvedSource],
       onRead: (String, Snapshot) => Unit = (_, _) => (),
       requireCommittedCut: Boolean = false,
-      replayFromCommittedCut: Boolean = false
+      replayFromCommittedCut: Boolean = false,
+      upperBounds: Map[String, Snapshot] = Map.empty
   ): (Seq[ChangeBatch], Map[String, Long]) = {
     val live  = CdfWatermarkCatalog.getAll(spark, viewName, sources)
     val saved = persisted.collect { case (source, ChangeWatermark.DeltaVersion(v)) => source -> v }
@@ -88,12 +89,31 @@ final class CdfChangePropagation extends ChangePropagation {
       throw new IllegalStateException("INCREMENTAL STRICT CDF watermark disagrees with the committed source cut")
     val logs = DeltaTableVersion.catalogLogs(spark, sources.filterNot(resolved.contains))
     val pending = sources.distinct.flatMap { src =>
-      val currentOpt = resolved.get(src).map(_.version).orElse {
-        DeltaTableVersion.currentSnapshotOption(spark, src, logs.get(src), statement = true).map { snapshot =>
-          // Even a quiet input can supply the current side of another source's signed join term.
-          onRead(src, snapshot)
-          snapshot.version
-        }
+      val currentOpt = upperBounds.get(src) match {
+        case Some(end) =>
+          val head = resolved
+            .get(src)
+            .map(_.log.update())
+            .orElse {
+              DeltaTableVersion.currentSnapshotOption(spark, src, logs.get(src), statement = true)
+            }
+            .getOrElse(throw new IllegalStateException(s"Pinned CDF source '$src' is no longer readable"))
+          require(
+            head.deltaLog.dataPath == end.deltaLog.dataPath && head.metadata.id == end.metadata.id &&
+              head.version >= end.version && end.version >= 0L &&
+              head.metadata.schema == end.metadata.schema && head.protocol == end.protocol,
+            s"Pinned CDF source '$src' changed identity or read contract"
+          )
+          onRead(src, end)
+          Some(end.version)
+        case None =>
+          resolved.get(src).map(_.version).orElse {
+            DeltaTableVersion.currentSnapshotOption(spark, src, logs.get(src), statement = true).map { snapshot =>
+              // Even a quiet input can supply the current side of another source's signed join term.
+              onRead(src, snapshot)
+              snapshot.version
+            }
+          }
       }
       // Older mixed-pin refreshes advanced only the secondary on a skip. Recheck
       // the actual interval from the catalog instead of certifying that cursor.
@@ -102,6 +122,10 @@ final class CdfChangePropagation extends ChangePropagation {
         else (live.get(src).toSeq ++ saved.get(src)).reduceOption(_ max _).getOrElse(CdfChangeBatch.NoBaseline)
       if (requireCommittedCut && currentOpt.forall(_ < from))
         throw new IllegalStateException("INCREMENTAL STRICT cannot verify the committed CDF watermark")
+      require(
+        !upperBounds.contains(src) || currentOpt.exists(_ >= from),
+        s"Pinned CDF source '$src' precedes its cursor"
+      )
       currentOpt.flatMap { cur =>
         if (cur > from) Some(CdfChangeBatch(src, startVersionExclusive = from, endVersionInclusive = cur))
         else None
