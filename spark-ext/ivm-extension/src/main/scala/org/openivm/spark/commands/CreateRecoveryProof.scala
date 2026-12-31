@@ -77,7 +77,12 @@ private[commands] final class CreateRecoveryProof(
     )
   }
 
-  def recorded: Boolean = fs.exists(path) && fs.getFileStatus(path).getLen >= CreateRecoveryProof.DigestLength
+  def incomplete: Boolean = fs.exists(path) && {
+    val status = fs.getFileStatus(path)
+    status.isFile && status.getLen < CreateRecoveryProof.DigestLength
+  }
+
+  def recorded: Boolean = fs.exists(path) && !incomplete
 
   def writing[A](writeLocation: String, token: String)(body: => A): A = {
     val target = DeltaLog.forTable(spark, new Path(writeLocation)).dataPath
