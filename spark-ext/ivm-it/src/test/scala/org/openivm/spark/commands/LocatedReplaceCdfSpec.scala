@@ -52,9 +52,10 @@ class LocatedReplaceCdfSpec extends IvmParitySpecBase("located-replace") with Cd
 
   /** The suites disable the limit, whose decisions depend on how long a load took. */
   private def withRepairLimit(minMs: String)(body: => Unit): Unit = {
+    val suites = spark.conf.get(FeatureGate.RepairLimitMinMsKey)
     spark.conf.set(FeatureGate.RepairLimitMinMsKey, minMs)
     try body
-    finally spark.conf.unset(FeatureGate.RepairLimitMinMsKey)
+    finally spark.conf.set(FeatureGate.RepairLimitMinMsKey, suites)
   }
 
   private def log(view: String) = DeltaLog.forTable(spark, mvDataLocation(view))

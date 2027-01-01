@@ -48,11 +48,14 @@ private[commands] object RepairLimit {
     * most of such a refresh is driver work, which a load does not shorten. The repair then runs to its end.
     */
   def of(spark: SparkSession, meta: MvMetadata): Option[RepairLimit] =
-    for {
-      load <- RecomputeDiff.recorded(meta.properties, RecomputeDiff.LoadMsProperty)
-      ms   <- scala.util.Try(load.toLong).toOption
-      if ms >= FeatureGate.repairLimitMinMs(spark) && meta.properties.get(ClusterProperty).contains(cluster(spark))
-    } yield new RepairLimit(ms)
+    loadMs(spark, meta).filter(_ >= FeatureGate.repairLimitMinMs(spark)).map(new RepairLimit(_))
+
+  /** How long CREATE's load took, if it ran on a cluster of this size. */
+  def loadMs(spark: SparkSession, meta: MvMetadata): Option[Long] =
+    RecomputeDiff
+      .recorded(meta.properties, RecomputeDiff.LoadMsProperty)
+      .flatMap(load => scala.util.Try(load.toLong).toOption)
+      .filter(_ => meta.properties.get(ClusterProperty).contains(cluster(spark)))
 
   /** How long the last refresh that repaired the view's keys took to write it, and the last that computed it whole. */
   val RepairMsProperty  = "_ivm_last_repair_ms"

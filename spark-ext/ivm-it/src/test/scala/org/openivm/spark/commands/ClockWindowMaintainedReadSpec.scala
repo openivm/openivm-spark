@@ -166,6 +166,32 @@ class ClockWindowMaintainedReadSpec extends IvmParitySpecBase("clock-window-main
     outcomes(refreshed(view, query, days(6))) shouldBe Map("cwmr_kept_a" -> "reused", "cwmr_kept_b" -> "reused")
   }
 
+  it("reads the inputs instead of their state in a view that loads quickly, and builds the state once it is used") {
+    val (view, query) = coverageOf("cwmr_quick")
+    created(view, query)
+    // Unsetting it would bring back the default, not the value the suites run with.
+    def quick(minLoadMs: String): Unit = spark.conf.set(FeatureGate.MaintainedReadsMinLoadMsKey, minLoadMs)
+    try {
+      quick("3600000")
+      // A late row, the delete of the latest day and a clock that moves.
+      sql("INSERT INTO cwmr_quick_a VALUES (TIMESTAMP '2026-03-10 05:00:00', 'single', 2), (NULL, 'pool', 1)")
+      sql("DELETE FROM cwmr_quick_b WHERE CAST(event_ts AS DATE) = DATE '2026-03-08'")
+      outcomes(refreshed(view, query, days(1))) shouldBe empty
+      outcomes(refreshed(view, query, days(2))) shouldBe empty
+      quick("0")
+      sql("DELETE FROM cwmr_quick_a WHERE CAST(event_ts AS DATE) = DATE '2026-03-10'")
+      outcomes(refreshed(view, query, days(3))) shouldBe
+        Map("cwmr_quick_a" -> "rebuilt:no_state", "cwmr_quick_b" -> "rebuilt:no_state")
+      quick("3600000")
+      sql("INSERT INTO cwmr_quick_a VALUES (TIMESTAMP '2026-03-11 05:00:00', 'single', 2)")
+      outcomes(refreshed(view, query, days(4))) shouldBe empty
+      // The state follows the changes of both refreshes.
+      quick("0")
+      sql("INSERT INTO cwmr_quick_b VALUES (TIMESTAMP '2026-03-12 05:00:00', 'pool', 2)")
+      outcomes(refreshed(view, query, days(5))) shouldBe Map("cwmr_quick_a" -> "updated", "cwmr_quick_b" -> "updated")
+    } finally quick("0")
+  }
+
   it("reads only the changes of a maintained input, never its earlier files") {
     val (view, query) = coverageOf("cwmr_moved")
     created(view, query)

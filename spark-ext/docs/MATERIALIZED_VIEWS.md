@@ -3812,7 +3812,10 @@ every input is bounded:
   as SQL `CREATE OR REPLACE TABLE` does, is read by recomputing the window at
   the refresh's clock from the inputs' new snapshots, without the state, under
   every policy; the next refresh rebuilds the state once (`no_state`) and reads
-  changes again. Two more kinds of read are kept the same way, with
+  changes again. A view whose load took `CREATE` less than
+  `spark.openivm.clockWindow.maintainedReads.minLoadMs` (default 30000) on a
+  cluster of the same size reads its inputs without the state, since updating
+  the state takes longer. Two more kinds of read are kept the same way, with
   `shape` `sliced` or `ranked` in `maintained`:
   - A `GROUP BY` over the input's whole history that groups by a date,
     timestamp or integer column, the slice, which its filters may compare with

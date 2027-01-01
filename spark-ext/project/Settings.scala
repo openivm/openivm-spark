@@ -182,6 +182,7 @@ object Settings {
       "-Dspark.openivm.delta.autoCompact=false",
       // On a busy machine even a tiny load takes long enough to compute a view instead of repairing it.
       "-Dspark.openivm.refresh.repairLimit.minMs=9223372036854775807",
+      "-Dspark.openivm.clockWindow.maintainedReads.minLoadMs=0",
       // A refresh that writes its table after a commit it marked final fails, so every spec checks the marks a
       // stopped refresh is recovered by.
       "-Dspark.openivm.test.strictFinalMarks=true",

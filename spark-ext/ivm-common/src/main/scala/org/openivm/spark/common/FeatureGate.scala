@@ -804,6 +804,12 @@ object FeatureGate {
     */
   val MaintainedDeltasEnabledKey: String = "spark.openivm.refresh.maintainedDeltas.enabled"
 
+  /** A clock-window view whose load took CREATE less than this many milliseconds reads its inputs instead of the state
+    * it could keep of them: bringing the state to a refresh's input versions takes longer. Read from the session conf.
+    * Default 30000; 0 always keeps the state.
+    */
+  val MaintainedReadsMinLoadMsKey: String = "spark.openivm.clockWindow.maintainedReads.minLoadMs"
+
   /** Optional process-wide admission for driver-heavy CREATE/REFRESH work.
     * Default OFF: normal dbt concurrency should scale like vanilla Spark CTAS.
     * Operators may opt in only for pathological data-volume runs where driver
@@ -1239,6 +1245,9 @@ object FeatureGate {
       .getOption(WindowTopOneAppendEnabledKey)
       .map(_.toBoolean)
       .getOrElse(boolConf(SparkSessionAccess.contextConf(spark), WindowTopOneAppendEnabledKey, default = true))
+
+  def maintainedReadsMinLoadMs(spark: SparkSession): Long =
+    spark.conf.getOption(MaintainedReadsMinLoadMsKey).fold(30000L)(_.trim.toLong)
 
   def repairLimitMinMs(spark: SparkSession): Long =
     spark.conf.getOption(RepairLimitMinMsKey).fold(10000L)(_.trim.toLong)
