@@ -4409,6 +4409,9 @@ behind a backing table, the refusal names `DROP MATERIALIZED VIEW` and
 `CREATE`. While its public view still reads that backing table at the view's
 location, the DROP removes the table that replaced it with the view, whether
 the view was created with a database or without one, and `CREATE` rebuilds it.
+
+### Recovering a foreign-replaced table
+
 For a same-name, table-shaped MV replaced by another writer, `CREATE MATERIALIZED
 VIEW` can re-upgrade directly, whether the foreign Delta table is still registered
 or an external `DROP TABLE` removed only its catalog entry. It requires a different
@@ -4418,13 +4421,28 @@ relation alone, missing history, or still-owned data never authorizes retirement
 The old registration survives staging; only its state is retired when the normal
 plain-table replacement journal publishes. Foreign rows remain unchanged until
 that replacement commits, and a retry resumes the journal after a crash. Upstream
-stream checkpoints are preserved. Existing readers are not cascaded: like a first
-plain-table upgrade, they prevent takeover; state-sync dependency witnesses must
-also prove that no readers were omitted. A refusal supplies an executable
-`CREATE MATERIALIZED VIEW ...__recovered` declaration to build independently from
-current inputs while preserving the original registration and rows, rather than
-suggesting an unsafe `DROP ... CASCADE`. This does not adopt a publisher's distinct
-destination table.
+stream checkpoints are preserved. Existing readers are not automatically cascaded.
+For proven foreign replacement with still-owned materialized dependents, CREATE
+lists ready-to-run `DROP MATERIALIZED VIEW ... RESTRICT;` statements in leaf-first
+order. State-sync dependency witnesses must also prove that no readers were omitted.
+
+1. Stop concurrent writers and preserve any retained-only results you need.
+2. Execute the listed statements in their exact order. They remove **only derived
+   materialized views**, never the rebuilt plain parent, sources, or streaming
+   tables/checkpoints. A streaming or unproven dependent requires separate recovery
+   rather than a generated destructive command.
+3. Retry the **same CREATE** for the parent. Its foreign rows remain untouched until
+   the normal replacement commits.
+4. Recreate the dependent views in source-to-leaf order. As at first go-live,
+   creation seeds them from their source queries; retained-only history not present
+   in those sources is not reconstructed.
+
+When ownership or dependency evidence is unavailable, do not execute DROP or CASCADE
+as a shortcut. Preserve the tables and registrations, restore matching OpenIVM state
+and Delta ownership/history evidence from backup, verify their generations, and
+retry the original CREATE. If that evidence cannot be restored, retain the data for
+an operator-reviewed recovery rather than deleting an unproven generation. This
+path does not adopt a publisher's distinct destination table.
 
 An application that sets no `spark.openivm.stateSync.uri` keeps the state of a
 view outside every lakehouse only on its driver. A new driver finds such a

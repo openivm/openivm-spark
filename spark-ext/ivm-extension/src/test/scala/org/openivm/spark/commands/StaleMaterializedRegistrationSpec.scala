@@ -117,24 +117,69 @@ class StaleMaterializedRegistrationSpec extends AnyFunSpec with Matchers with Be
     val old  = setup(name)
     intercept[Exception](create(name))
     meta(name) shouldBe old
+    val child = s"${name}_child"
+    sql(s"CREATE MATERIALIZED VIEW default.$child AS SELECT id, v FROM default.$name")
+    val registeredChild = meta(child)
+    val log             = DeltaLog.forTable(spark, new Path(old.location))
+    def identity(id: String): Unit = log.withNewTransaction(None, Some(log.update())) { txn =>
+      txn.updateMetadata(txn.metadata.copy(id = id))
+      txn.commit(Nil, DeltaOperations.ManualUpdate)
+      ()
+    }
+    identity(UUID.randomUUID().toString)
+    intercept[Exception](sql(s"DROP MATERIALIZED VIEW default.$child RESTRICT"))
+    meta(child) shouldBe registeredChild
+    correct(s"default.$child", s"SELECT id, v FROM default.${name}_src")
+    identity(old.properties(MvMetadata.TargetDeltaTableIdKey))
+    sql(s"DROP MATERIALIZED VIEW default.$child RESTRICT")
     sql(s"DROP TABLE default.$name")
     intercept[Exception](create(name))
     meta(name) shouldBe old
     correct(s"delta.`${old.location}`", s"SELECT id, v FROM default.${name}_src")
   }
 
-  it("preserves a dependent registration and foreign rows instead of cascading") {
-    val name = "streg_reader"
-    val old  = setup(name)
-    sql(s"CREATE MATERIALIZED VIEW default.${name}_child AS SELECT id, v FROM default.$name")
-    val child = meta(s"${name}_child")
+  it("executes the leaf-first derived DROP list before re-upgrading the parent and rebuilding two levels") {
+    val name        = "streg_reader"
+    val old         = setup(name)
+    val middle      = s"${name}_child"
+    val leaf        = s"${name}_leaf"
+    val middleQuery = s"SELECT id, SUM(v) AS v FROM default.$name GROUP BY id"
+    val leafQuery   = s"SELECT id, v FROM default.$middle"
+    def createReaders(): Unit = {
+      sql(s"CREATE MATERIALIZED VIEW default.$middle AS $middleQuery")
+      sql(s"CREATE MATERIALIZED VIEW default.$leaf AS $leafQuery")
+    }
+    createReaders()
+    val child = meta(middle)
+    val last  = meta(leaf)
     replace(name)
-    val error = intercept[Exception](create(name))
-    error.getMessage should include(s"${name}_child")
+    val log     = DeltaLog.forTable(spark, new Path(old.location))
+    val foreign = log.update()
+    val error   = intercept[IllegalStateException](create(name))
+    val drops   = error.getMessage.split("\\n").filter(_.startsWith("DROP MATERIALIZED VIEW ")).toSeq
+    drops shouldBe Seq(
+      s"DROP MATERIALIZED VIEW `default`.`$leaf` RESTRICT;",
+      s"DROP MATERIALIZED VIEW `default`.`$middle` RESTRICT;"
+    )
     meta(name) shouldBe old
-    meta(s"${name}_child") shouldBe child
-    correct(s"default.$name", s"SELECT id, v * 10 AS v FROM default.${name}_src")
-    correct(s"default.${name}_child", s"SELECT id, v FROM default.${name}_src")
+    meta(middle) shouldBe child
+    meta(leaf) shouldBe last
+    drops.foreach { statement =>
+      sql(statement)
+      log.update().metadata.id shouldBe foreign.metadata.id
+      log.update().version shouldBe foreign.version
+      correct(s"default.$name", s"SELECT id, v * 10 AS v FROM default.${name}_src")
+    }
+    create(name)
+    createReaders()
+    sql(s"INSERT INTO default.${name}_src VALUES (3, 30), (3, 30), (4, NULL)")
+    Seq(name, middle, leaf).foreach { view =>
+      sql(s"REFRESH MATERIALIZED VIEW default.$view")
+      val expected =
+        if (view == name) s"SELECT id, v FROM default.${name}_src"
+        else s"SELECT id, SUM(v) AS v FROM default.${name}_src GROUP BY id"
+      correct(s"default.$view", expected)
+    }
   }
 
   Seq(false, true).foreach { afterCommit =>
@@ -185,18 +230,18 @@ class StaleMaterializedRegistrationSpec extends AnyFunSpec with Matchers with Be
     active.stop()
   }
 
-  it("fails closed without a registered identity and supplies an executable non-destructive recovery command") {
+  it("fails closed without a registered identity and points to ownership recovery documentation") {
     val name = "streg_unproven"
     val old  = setup(name)
     replace(name)
     val unproven = old.copy(properties = old.properties - MvMetadata.TargetDeltaTableIdKey)
     MvCatalog.upsert(spark, unproven)
-    val error   = intercept[IllegalStateException](create(name))
-    val command = error.getMessage.substring(error.getMessage.indexOf("CREATE MATERIALIZED VIEW"))
-    sql(command)
+    val error = intercept[IllegalStateException](create(name))
+    error.getMessage should include("MATERIALIZED_VIEWS.md#recovering-a-foreign-replaced-table")
+    error.getMessage should not include "__recovered"
+    error.getMessage should not include "DROP MATERIALIZED VIEW"
     meta(name) shouldBe unproven
     correct(s"default.$name", s"SELECT id, v * 10 AS v FROM default.${name}_src")
-    correct(s"default.${name}__recovered", s"SELECT id, v FROM default.${name}_src")
   }
 
   it("uses the existing kind-change journal when a dropped foreign table becomes an aggregate view") {
