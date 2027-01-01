@@ -4,6 +4,7 @@ import java.time.Instant
 
 import org.apache.spark.sql.SaveMode
 import org.apache.spark.sql.delta.DeltaOperations
+import org.apache.spark.sql.delta.clustering.ClusteringMetadataDomain
 import org.openivm.spark.common.{
   CdfChangeBatch,
   ChangeWatermark,
@@ -43,6 +44,55 @@ class PublishedSourceStateCdfSpec extends IvmParitySpecBase("published-source-st
 
   private def steps(view: String, step: String): Int =
     RefreshProfileCatalog.scanAll(spark).count(r => r.viewName.split('.').last == view && r.stepName == step)
+
+  it("publishes a partitioned aggregate and its declared Delta properties in the first commit") {
+    sql("CREATE TABLE pss_layout_src (region STRING, day INT, v INT) USING DELTA")
+    sql("INSERT INTO pss_layout_src VALUES ('west',1,4),('west',1,5),(NULL,2,6)")
+    val body = "SELECT region,day,SUM(v) AS total FROM pss_layout_src GROUP BY region,day"
+    sql(
+      "CREATE MATERIALIZED VIEW pss_layout_mv TBLPROPERTIES ('openivm.publish.table'='pss_layout_out'," +
+        "'openivm.publish.replace'='true','delta.enableChangeDataFeed'='true','delta.checkpointInterval'='17') " +
+        s"PARTITIONED BY (day,region) REFRESH POLICY INCREMENTAL STRICT AS $body"
+    )
+    val log = DeltaTableVersion.registeredDeltaLogOption(spark, "pss_layout_out").get
+    val first = log.update()
+    first.version shouldBe 0L
+    first.metadata.partitionColumns shouldBe Seq("day", "region")
+    first.metadata.configuration("delta.enableChangeDataFeed") shouldBe "true"
+    first.metadata.configuration("delta.checkpointInterval") shouldBe "17"
+    first.metadata.configuration should not contain key (PublishedTable.Table)
+    assertMvCorrect("pss_layout_out", body)
+    sql("INSERT INTO pss_layout_src VALUES ('west',1,7),('east',2,8)")
+    refreshMv("pss_layout_mv")
+    val next = log.update()
+    next.metadata.id shouldBe first.metadata.id
+    next.version shouldBe 1L
+    assertMvCorrect("pss_layout_out", body)
+  }
+
+  it("sets public clustering columns in declaration order without changing an existing table's layout") {
+    sql("CREATE TABLE pss_cluster_src (k INT, v STRING) USING DELTA")
+    sql("INSERT INTO pss_cluster_src VALUES (1,'a'),(1,'a'),(2,NULL)")
+    val body = "SELECT DISTINCT k,v FROM pss_cluster_src"
+    def publish(view: String, table: String): Unit =
+      sql(s"CREATE MATERIALIZED VIEW $view TBLPROPERTIES ('openivm.publish.table'='$table'," +
+        s"'openivm.publish.replace'='true','delta.checkpointInterval'='17') CLUSTER BY (v,k) AS $body")
+    publish("pss_cluster_mv", "pss_cluster_out")
+    val log = DeltaTableVersion.registeredDeltaLogOption(spark, "pss_cluster_out").get
+    val first = log.update()
+    first.version shouldBe 0L
+    ClusteringMetadataDomain.fromSnapshot(first).get.clusteringColumns shouldBe Seq(Seq("v"), Seq("k"))
+    sql("INSERT INTO pss_cluster_src VALUES (3,'c')")
+    refreshMv("pss_cluster_mv")
+    log.update().metadata.id shouldBe first.metadata.id
+    assertMvCorrect("pss_cluster_out", body)
+    sql("CREATE TABLE pss_existing (k INT, v STRING) USING DELTA PARTITIONED BY (v) TBLPROPERTIES ('delta.checkpointInterval'='7')")
+    publish("pss_existing_mv", "pss_existing")
+    val existing = DeltaTableVersion.registeredDeltaLogOption(spark, "pss_existing").get.update()
+    existing.metadata.partitionColumns shouldBe Seq("v")
+    existing.metadata.configuration("delta.checkpointInterval") shouldBe "7"
+    assertMvCorrect("pss_existing", body)
+  }
 
   it("keeps every state kind incremental across receipt-only, insert, mutation and new-generation publications") {
     sql("CREATE TABLE pss_input (k STRING, a INT, b INT, v BIGINT) USING DELTA")

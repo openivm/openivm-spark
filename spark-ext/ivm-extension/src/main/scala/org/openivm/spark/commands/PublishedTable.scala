@@ -6,11 +6,11 @@ import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.{DataFrame, SaveMode, SparkSession}
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.analysis.UnresolvedAttribute
-import org.apache.spark.sql.delta.{DeltaLog, DeltaOperations, OptimisticTransaction, Snapshot}
+import org.apache.spark.sql.delta.{DeltaConfigs, DeltaLog, DeltaOperations, OptimisticTransaction, Snapshot}
 import org.apache.spark.sql.delta.actions.{Action, Metadata}
 import org.apache.spark.sql.delta.clustering.ClusteringMetadataDomain
 import org.apache.spark.sql.delta.schema.SchemaUtils
-import org.apache.spark.sql.delta.skipping.clustering.{ClusteringColumn, ClusteringColumnInfo}
+import org.apache.spark.sql.delta.skipping.clustering.{ClusteredTableUtils, ClusteringColumn, ClusteringColumnInfo}
 import org.apache.spark.sql.delta.stats.StatisticsCollection
 import org.apache.spark.sql.types.{DataType, StructField, StructType}
 import org.openivm.spark.common.{
@@ -134,6 +134,29 @@ private[commands] object PublishedTable {
         .find(old => old.name == field.name && DataType.equalsIgnoreNullability(old.dataType, field.dataType))
         .getOrElse(StructField(field.name, field.dataType))
     })
+
+  private def initialize(
+      txn: OptimisticTransaction,
+      declaration: CreateMaterializedViewCommand,
+      schema: StructType,
+      id: String,
+      stamp: Map[String, String]
+  ): Seq[Action] = {
+    // Only the declaration belongs to the reader table, not the backing table's internal features or receipts.
+    val declared = declaration.properties.filter(_._1.toLowerCase(java.util.Locale.ROOT).startsWith("delta."))
+    val props = DeltaConfigs.validateConfigurations(declared)
+    val clusters = declaration.clusterColumns
+    val features = if (clusters.nonEmpty) ClusteredTableUtils.getTableFeatureProperties(props) else Map.empty[String, String]
+    val partitions = declaration.partitionColumns.map(c => schema.fieldNames.find(_.equalsIgnoreCase(c)).getOrElse(c))
+    txn.updateMetadata(
+      Metadata(id = id, schemaString = schema.json, partitionColumns = partitions, configuration = props ++ features ++ stamp)
+    )
+    if (clusters.isEmpty) Nil
+    else {
+      val columns = clusters.map(c => ClusteringColumn(txn.metadata.schema, s"`${c.replace("`", "``")}`").physicalName)
+      Seq(ClusteringMetadataDomain(columns).toDomainMetadata[ClusteringMetadataDomain])
+    }
+  }
 
   private def overwriteSchema(
       spark: SparkSession,
@@ -470,24 +493,19 @@ private[commands] object PublishedTable {
         val txn = new OptimisticTransaction(log, None, head)
         txn.readWholeTable()
         val layout =
-          if (rewriteSchema)
+          if (fresh) initialize(txn, declaration.get, rows.schema, props(Destination), stamp)
+          else if (rewriteSchema)
             overwriteSchema(spark, txn, head, projectedSchema(rows.schema, head.metadata.schema), state ++ stamp)
           else {
-            if (fresh)
-              txn.updateMetadata(
-                Metadata(id = props(Destination), schemaString = rows.schema.json, configuration = stamp)
-              )
-            else {
-              val schemaString =
-                if (schemaChange) projectedSchema(rows.schema, head.metadata.schema).json
-                else head.metadata.schemaString
-              txn.updateMetadata(head.metadata.copy(schemaString = schemaString, configuration = state ++ stamp))
-            }
+            val schemaString =
+              if (schemaChange) projectedSchema(rows.schema, head.metadata.schema).json
+              else head.metadata.schemaString
+            txn.updateMetadata(head.metadata.copy(schemaString = schemaString, configuration = state ++ stamp))
             Nil
           }
         val actions: Seq[Action] =
           if (first || previous == source.version) Nil
-          else if (fresh) txn.writeFiles(rows)
+          else if (fresh) layout ++ txn.writeFiles(rows)
           else if (rewriteSchema) layout ++ replace(txn, rows)
           else if (retake)
             PublishedChanges.actions(

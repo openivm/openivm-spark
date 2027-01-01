@@ -75,6 +75,36 @@ responsible for input changes.
 
 ## Publishing to a plain Delta table and taking over production data
 
+### Serve a view as a plain Delta table
+
+On Fabric, the SQL analytics endpoint and Direct Lake can read a physical Delta
+table but not a Spark view. Set `openivm.publish.table` to serve the view's public
+columns under a second name in the same schema. Without this property there is
+no second table and no publication work.
+
+```sql
+CREATE MATERIALIZED VIEW dbo.daily_totals_mv
+TBLPROPERTIES ('openivm.publish.table' = 'daily_totals',
+               'openivm.publish.replace' = 'true',
+               'delta.enableChangeDataFeed' = 'true')
+PARTITIONED BY (sale_day)
+AS SELECT sale_day, store_id, SUM(amount) AS total
+   FROM dbo.sales GROUP BY sale_day, store_id;
+
+REFRESH MATERIALIZED VIEW dbo.daily_totals_mv;
+```
+
+CREATE publishes the initial snapshot. A new table inherits the declared
+`PARTITIONED BY` or `CLUSTER BY` and `delta.*` properties. An existing table
+keeps its own layout. **Set `openivm.publish.replace` only to authorize
+replacing existing contents**; omit it to require matching rows and schema.
+
+An incremental refresh applies the changed rows and its receipt in one Delta
+commit, keeping the table ID and location. Delta may rewrite affected files.
+Rebuilds and unsupported change shapes can write the full result instead.
+
+### Take over an existing table
+
 Readers keep their **original Delta table**. A separately named MV owns the
 incremental state; its public projection, not its hidden backing columns, is
 published to a sibling table in one Delta commit. No rename, folder move, or
