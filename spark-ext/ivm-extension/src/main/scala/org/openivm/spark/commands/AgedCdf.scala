@@ -60,13 +60,18 @@ private[commands] final class AgedCdf {
     )
   }
 
-  def detach(rows: DataFrame): DataFrame = {
+  def stage(rows: DataFrame): RDD[InternalRow] = {
     requireDirect(rows)
+    val data = rows.queryExecution.toRdd.map(_.copy()).persist(StorageLevel.DISK_ONLY).localCheckpoint()
+    staged += data
+    data
+  }
+
+  def detach(rows: DataFrame): DataFrame = {
     val spark     = rows.sparkSession
     val execution = rows.queryExecution
     SQLExecution.withNewExecutionId(execution, Some("openivm_aged_cdf")) {
-      val data = execution.toRdd.map(_.copy()).persist(StorageLevel.DISK_ONLY).localCheckpoint()
-      staged += data
+      val data = stage(rows)
       data.count()
       require(data.isCheckpointed, "CDF input did not detach from the source")
       StreamingDatasetAccess.fromInternalRows(spark, data, rows.schema)
