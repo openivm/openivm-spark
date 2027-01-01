@@ -1,7 +1,7 @@
 package org.openivm.spark.optimizer
 
 import org.apache.spark.sql.SparkSession
-import org.apache.spark.sql.catalyst.expressions.Expression
+import org.apache.spark.sql.catalyst.expressions.{Expression, MetadataAttribute}
 import org.apache.spark.sql.catalyst.expressions.Literal.TrueLiteral
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.catalyst.rules.Rule
@@ -26,7 +26,7 @@ import org.openivm.spark.common.FeatureGate
   *
   * It runs after Delta's [[org.apache.spark.sql.delta.stats.PrepareDeltaScan]] pins each scan to a version, and
   * leaves alone any scan that is not pinned, already settled, a change-data read, or planned without
-  * `_metadata.row_index`, which Delta reads differently.
+  * `_metadata.row_index`. Delta must also plan scans requesting metadata itself so its row index survives pruning.
   */
 final class DeletionVectorScans(session: SparkSession) extends Rule[LogicalPlan] {
 
@@ -42,6 +42,7 @@ final class DeletionVectorScans(session: SparkSession) extends Rule[LogicalPlan]
       (relation.location, relation.fileFormat) match {
         case (index: PreparedDeltaFileIndex, format: DeltaParquetFileFormat)
             if !format.hasTablePath && !format.isCDCRead && format.optimizationsEnabled &&
+              !scan.output.exists(attr => MetadataAttribute.isValid(attr.metadata)) &&
               DeletionVectorUtils.deletionVectorsReadable(index.protocol, index.metadata) =>
           DeletionVectorScans.fileWithDeletionVector(index) match {
             case None =>
