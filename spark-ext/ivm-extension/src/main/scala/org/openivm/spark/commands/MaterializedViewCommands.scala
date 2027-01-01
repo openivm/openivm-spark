@@ -7398,9 +7398,13 @@ case class CreateMaterializedViewCommand(
         Some(reservationProof)
       else None
     var recoveredWindowSettings = Option.empty[(String, String)]
+    var createReceipt           = replayReceipt.orElse(stagedRecovery).filter(_ => preexistingDeltaPath)
+    var receiptToken            = createWriteToken
     val recovering = createProof.filter(_ => preexistingDeltaPath).map { proof =>
-      val target = DeltaTableVersion.requireSnapshot(spark, dataLocation)
-      proof.verify(target, preexistingCatalogRegistration)
+      val target   = DeltaTableVersion.requireSnapshot(spark, dataLocation)
+      val verified = proof.verify(target, preexistingCatalogRegistration)
+      createReceipt = createReceipt.orElse(verified)
+      if (createReceipt.nonEmpty) receiptToken = target.metadata.configuration(CreateCommitReceipt.TokenKey)
       if (
         refreshPolicy == RefreshPolicy.IncrementalStrict && effectiveRefreshType == RefreshTypeCode.WindowPartition &&
         clocked.isEmpty && sourceRules.isEmpty && pinBinding.resolvedPins.isEmpty &&
@@ -7442,11 +7446,6 @@ case class CreateMaterializedViewCommand(
     // Delta identity of the backing table this operation actually wrote, used
     // to prove the catalog registration resolved to that exact table.
     var writtenDataTableId: Option[String] = None
-    var createReceipt                      = replayReceipt.orElse(stagedRecovery).filter(_ => preexistingDeltaPath)
-    val receiptToken =
-      if (createReceipt.isDefined)
-        existingLoad.get.metadata.configuration(CreateCommitReceipt.TokenKey)
-      else createWriteToken
     def verifyWrittenCommit(): Unit =
       createReceipt.foreach(CreateCommitReceipt.verify(spark, dataLocation, receiptToken, _))
     var provenLoad                              = Option.empty[(String, Long)]
@@ -7951,7 +7950,7 @@ case class CreateMaterializedViewCommand(
           if (!reusedDeltaPath) {
             createProof.foreach { proof =>
               val loaded = DeltaTableVersion.requireSnapshot(spark, dataLocation)
-              proof.record(loaded)
+              proof.record(loaded, createReceipt.get)
               provenLoad = Some(loaded.metadata.id -> loaded.version)
             }
           }

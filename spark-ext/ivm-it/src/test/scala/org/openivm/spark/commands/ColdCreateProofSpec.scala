@@ -53,14 +53,14 @@ private[commands] object ColdCreateProof {
           s"'openivm.publish.takeover'='${target.metadata.id}@${target.version}'"
       }
     val ddl = declaration(root, args(2).toBoolean, required + publication)
-    if (synced) Files.write(root.resolve("ddl"), ddl.getBytes(UTF_8))
+    Files.write(root.resolve("ddl"), ddl.getBytes(UTF_8))
     val location = MvCommandHelper.mvLocation(spark, spark.sessionState.sqlParser.parseTableIdentifier(view))
     val path     = new HadoopPath(location, CreateProofPublication.finalName)
     val fs       = path.getFileSystem(spark.sessionState.newHadoopConf()).asInstanceOf[CreateProofPublicationLocalFs]
     val fault    = new CreateProofPublication.Fault(fs.pathToFile(path).toPath.toAbsolutePath.normalize())
     CreateProofPublication.watching(fault) {
       CreateRecoveryProof.withPublicationHook { (destination, promoted) =>
-        if (destination == path && promoted == (phase == "after" || synced)) {
+        if (destination == path && promoted == (phase.startsWith("after") || synced)) {
           val target = DeltaTableVersion.requireSnapshot(spark, location)
           if (synced) {
             require(target.metadata.configuration("_ivm_create_watermarks_v1") == "true")
@@ -129,7 +129,7 @@ abstract class ColdCreateProofFixture extends StoppedDriverFixture {
     val directory = root(phase)
     stopDriver(directory, "org.openivm.spark.commands.ColdCreateProof", phase, skipping.toString)
     val barrier = Files.readAllLines(directory.resolve("barrier"), UTF_8).asScala.toVector
-    barrier(2) shouldBe "0"
+    barrier(2) shouldBe (if (phase == "after-constrained") "2" else "0")
     barrier(6) shouldBe "0"
     Files.exists(directory.resolve("state-1")) shouldBe false
     StateSyncWriterLeaseSpec.awaitExpiry(directory.resolve("sync"))

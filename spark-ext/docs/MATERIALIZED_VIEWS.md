@@ -2529,10 +2529,13 @@ durably records the declaration and execution settings, table identity, source
 cut, transaction identity, final actions, and preceding commit hashes. Skipped
 writes create no proof. A conflict retry stages its actual commit version only
 after proving that preceding commits belong to the same CREATE; another
-statement's commit cannot become part of that proof. A cold
-retry of a non-reserved or already-certified load verifies that evidence and
-keeps the original rows, Delta ID and version,
-and input frontier; it does not rerun the query to choose another result.
+statement's commit cannot become part of that proof. The final proof binds the
+declaration to the hashes of **all** Delta commits in the completed load, including
+maintenance that ran before the load returned. The same table ID, version and
+properties do not prove that the history is unchanged. A cold retry verifies
+the original commits and keeps the rows and input frontier without rerunning
+the query. A final proof from an older writer that did not bind commit hashes
+needs matching precommit evidence; without it the retry refuses to publish.
 
 Uncertified reserved skip-listed first loads retain their separate recovery contract: the
 original declaration must prove its reservation intent, generation and complete

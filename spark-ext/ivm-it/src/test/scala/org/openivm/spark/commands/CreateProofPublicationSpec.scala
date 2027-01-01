@@ -232,7 +232,8 @@ abstract class CreateProofAdoptionFixture extends ColdCreateProofFixture {
       before.metadata.configuration.contains(ReservedCreate.Key) shouldBe skipping
       MvCatalog.lookup(spark, name) shouldBe None
       sameBag(spark.read.format("delta").load(location).select("v"), spark.sql(bag))
-      val complete = if (phase == "after") {
+      val ddl = Files.readString(directory.resolve("ddl"), UTF_8)
+      val complete = if (phase.startsWith("after")) {
         Files.exists(temporary) shouldBe false
         read(spark, finalPath)
       } else {
@@ -243,21 +244,32 @@ abstract class CreateProofAdoptionFixture extends ColdCreateProofFixture {
       complete.size shouldBe 64
       if (phase == "before") replace(spark, finalPath, complete.take(31))
       val finalBefore = read(spark, finalPath)
+      if (phase == "after-constrained") {
+        val append = new HadoopPath(before.deltaLog.logPath, "00000000000000000001.json")
+        val bytes  = read(spark, append)
+        try {
+          // Legal JSON whitespace changes no rows, Delta ID, version, actions or properties, only the commit bytes.
+          replace(spark, append, ' '.toByte +: bytes)
+          intercept[OpenIvmCreateNotAdoptedException](spark.sql(ddl).collect())
+          MvCatalog.lookup(spark, name) shouldBe None
+          read(spark, finalPath) shouldBe finalBefore
+        } finally replace(spark, append, bytes)
+      }
       spark.sql(s"INSERT INTO ${source(directory)} VALUES (9,true)").collect()
       DeltaTableVersion.requireSnapshot(spark, directory.resolve("source").toString).version should be > cut
       withoutSourceFiles(spark, directory) {
         if (phase == "before" && !skipping) invalidEvidence(spark, directory, location, finalPath, complete, skipping)
         intercept[OpenIvmCreateNotAdoptedException] {
-          spark.sql(declaration(directory, skipping).replace("WHERE ok", "WHERE ok AND v > 7")).collect()
+          spark.sql(ddl.replace("WHERE ok", "WHERE ok AND v > 7")).collect()
         }
         if (spark.version.startsWith("4.1.")) {
           val setting = "spark.sql.collation.allowInMapKeys"
           spark.conf.getOption(setting).foreach(_ shouldBe "false")
           MvCommandHelper.withSessionConf(spark, Map(setting -> "true")) {
-            intercept[OpenIvmCreateNotAdoptedException](spark.sql(declaration(directory, skipping)).collect())
+            intercept[OpenIvmCreateNotAdoptedException](spark.sql(ddl).collect())
           }
         }
-        spark.sql(declaration(directory, skipping = skipping)).collect()
+        spark.sql(ddl).collect()
         val after = DeltaTableVersion.requireSnapshot(spark, location)
         (after.metadata.id, after.version, after.metadata.configuration) shouldBe
           ((barrier(1), version, before.metadata.configuration))
@@ -279,7 +291,7 @@ abstract class CreateProofAdoptionFixture extends ColdCreateProofFixture {
 class CreateProofPublicationSpec extends CreateProofAdoptionFixture {
   import CreateProofPublication._
 
-  for ((phase, skipping) <- Seq("before" -> true, "after" -> false)) {
+  for ((phase, skipping) <- Seq("before" -> true, "after" -> false, "after-constrained" -> false)) {
     it(s"cold-adopts the original bag and cut after $phase loss (skipping=$skipping)")(adoption(phase, skipping))
   }
   it(
