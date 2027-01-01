@@ -196,18 +196,20 @@ class ApprovedStoppedRefreshSpec extends IvmParitySpecBase("approved-stopped-ref
     mvDataVersion("asr_d_mv") shouldBe written
   }
 
-  it("republishes the recovering dispatch's cut when the adapter retries it after its final publication failed") {
-    val (query, oracle) = stoppedRecompute("asr_e_mv")
-    on(1) {
-      create("asr_e_mv", query)
-      // The REFRESH publishes the stopped refresh, then applies the commits after it and fails to publish that. The
-      // adapter retries the same approved statement, which publishes the state again without writing.
-      failPublication("asr_e_mv", nth = 2) {
-        val written = mvDataVersion("asr_e_mv")
-        spark.sql(refreshStatement("asr_e_mv")).collect()
-        mvDataVersion("asr_e_mv") shouldBe written
+  Seq(1, 2).foreach { nth =>
+    it(s"finishes the recovering dispatch when the adapter retries after publication $nth fails") {
+      val view            = s"asr_e${nth}_mv"
+      val (query, oracle) = stoppedRecompute(view)
+      on(1) {
+        create(view, query)
+        failPublication(view, nth) {
+          val written = mvDataVersion(view)
+          spark.sql(refreshStatement(view)).collect()
+          if (nth == 1) mvDataVersion(view) should be > written
+          else mvDataVersion(view) shouldBe written
+        }
       }
+      assertMvCorrect(view, oracle)
     }
-    assertMvCorrect("asr_e_mv", oracle)
   }
 }

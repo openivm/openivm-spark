@@ -8724,7 +8724,7 @@ case class RefreshMaterializedViewCommand(
     }
   }
 
-  // Set by a refresh that published a stopped refresh from its write's evidence, and read by `statement`.
+  // A stopped refresh's cut can be older than the inputs visible to this REFRESH.
   @transient private var recoveredPublication = false
 
   // Range generations the refresh's state stopped naming, deleted once that state is published (#526).
@@ -10724,13 +10724,13 @@ case class RefreshMaterializedViewCommand(
               Some(completed.meta.lastVersion),
               Some(completed.meta)
             )
-            DeltaInputPlan.remember(approval, completed.meta, completed.outcome, completed.reason)
+            DeltaInputPlan.remember(approval, completed.meta, completed.outcome, completed.reason, completed.recovered)
             // The committed cut no longer reaches a copy this refresh replaced, so the state it publishes omits it.
             DeltaInputs.retireReplaced(spark, completed.meta)
             CommandConcurrencyInjection.maybeStopAfterRetainedRetire()
           }
         if (completed.unchangedState) {
-          DeltaInputPlan.remember(approval, completed.meta, completed.outcome, completed.reason)
+          DeltaInputPlan.remember(approval, completed.meta, completed.outcome, completed.reason, completed.recovered)
           DeltaInputs.retireReplaced(spark, completed.meta)
           CommandConcurrencyInjection.maybeStopAfterRetainedRetire()
           profile.appendObservedSkip("metadata_post_sql", "reason=unchanged_subscription_state")

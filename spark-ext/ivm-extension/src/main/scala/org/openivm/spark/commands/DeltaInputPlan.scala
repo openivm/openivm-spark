@@ -591,7 +591,13 @@ object DeltaInputPlan {
       reads: Option[(Boolean, Boolean)],
       created: Long
   )
-  private final case class Publication(version: Long, cut: String, outcome: String, reason: Option[String])
+  private[commands] final case class Publication(
+      version: Long,
+      cut: String,
+      outcome: String,
+      reason: Option[String],
+      recovered: Boolean
+  )
   private final class Ticket(val id: String, val permit: Permit) {
     var active                           = false
     var completed                        = false
@@ -852,18 +858,26 @@ object DeltaInputPlan {
       handle: Option[String],
       meta: MvMetadata,
       outcome: String,
-      reason: Option[String]
+      reason: Option[String],
+      recovered: Boolean
   ): Unit =
     sessions.synchronized {
       handle.foreach(id =>
-        running(id).publication =
-          Some(Publication(meta.lastVersion, sha256Utf8(meta.properties(DeltaSourcePolicy.Property)), outcome, reason))
+        running(id).publication = Some(
+          Publication(
+            meta.lastVersion,
+            sha256Utf8(meta.properties(DeltaSourcePolicy.Property)),
+            outcome,
+            reason,
+            recovered
+          )
+        )
       )
     }
 
   // The adapter may retry after Delta and the cursor committed but synchronous state publication failed.
-  // Re-publish that exact cut, rather than treating the retry as a new refresh of a later source version.
-  private[commands] def publication(handle: Option[String], meta: MvMetadata): Option[(String, Option[String])] =
+  // Re-publish that exact cut. If it was an intermediate recovered cut, the dispatch still owes its second pass.
+  private[commands] def publication(handle: Option[String], meta: MvMetadata): Option[Publication] =
     sessions.synchronized {
       handle.flatMap(id => running(id).publication).map { published =>
         require(
@@ -872,7 +886,7 @@ object DeltaInputPlan {
           ),
           "Delta input publication changed before retry"
         )
-        published.outcome -> published.reason
+        published
       }
     }
 
