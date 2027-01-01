@@ -28,14 +28,14 @@ private[commands] object PublishedChanges {
       schema: StructType,
       rows: => DataFrame
   ): Seq[Action] = {
-    if (DeltaInputRefresh.provesMaintenance(source.deltaLog, previous, source)) return Nil
+    if (previous >= 0L && DeltaInputRefresh.provesMaintenance(source.deltaLog, previous, source)) return Nil
     val reserved = Set(File, Position, SignColumn, "_metadata", "_change_type")
     if (!RecomputeDiff.supports(schema) || schema.exists(f => reserved.exists(_.equalsIgnoreCase(f.name))))
       return PublishedTable.replace(txn, rows)
     val head        = txn.snapshot
     lazy val stored = LocatedReplace.read(spark, head.deltaLog.dataPath.toString, head)
     val signed =
-      if (meta.backingViewSuffix.nonEmpty || !CDCReader.isCDCEnabledOnTable(source.metadata, spark))
+      if (previous < 0L || meta.backingViewSuffix.nonEmpty || !CDCReader.isCDCEnabledOnTable(source.metadata, spark))
         rows.withColumn(SignColumn, lit(1L)).unionByName(stored.withColumn(SignColumn, lit(-1L)))
       else {
         val feed    = CollectedChangeFeed.read(spark, meta.location, previous + 1L, source)
