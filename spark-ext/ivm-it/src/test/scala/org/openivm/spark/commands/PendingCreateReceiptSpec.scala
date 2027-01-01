@@ -2,6 +2,7 @@ package org.openivm.spark.commands
 
 import java.nio.file.{Path, Paths}
 
+import org.apache.spark.sql.SparkSession
 import org.openivm.spark.common.DeltaTableVersion
 import org.openivm.spark.common.rocksdb.StateSyncWriterLeaseSpec
 
@@ -12,6 +13,12 @@ private[commands] object PendingCreateReceiptStop {
     s"CREATE MATERIALIZED VIEW IF NOT EXISTS $view " +
       s"""TBLPROPERTIES ('${MvColumnContract.Property}'='["id"]') REFRESH POLICY INCREMENTAL STRICT AS ${body(root)}"""
 
+  def smallFiles(spark: SparkSession): Unit = {
+    spark.conf.set("spark.sql.files.maxRecordsPerFile", "1")
+    spark.conf.set("spark.databricks.delta.autoCompact.enabled", "true")
+    spark.conf.set("spark.databricks.delta.autoCompact.minNumFiles", "2")
+  }
+
   def main(args: Array[String]): Unit = {
     val root   = Paths.get(args(0))
     val spark  = ColdCreateProof.start(root, 0)
@@ -19,6 +26,7 @@ private[commands] object PendingCreateReceiptStop {
     spark.sql(s"CREATE TABLE $source (id INT) USING DELTA TBLPROPERTIES ('delta.enableChangeDataFeed'='true')")
     spark.sql(s"INSERT INTO $source VALUES (7),(7)")
     val cut = if (args.drop(1).contains("append")) "00000000000000000002" else "00000000000000000001"
+    if (!args.drop(1).contains("append")) smallFiles(spark)
     CreateRecoveryProof.withPublicationHook { (path, promoted) =>
       if (promoted && path.getName == cut) Runtime.getRuntime.halt(73)
     }(spark.sql(ddl(root)).collect())
@@ -44,9 +52,7 @@ class PendingCreateReceiptSpec extends ColdCreateProofFixture {
       orphaned should not be empty
       spark.sql(s"CREATE TABLE $view USING DELTA LOCATION '$path'")
       spark.sql(s"INSERT INTO ${ColdCreateProof.source(directory)} VALUES (8)")
-      spark.conf.set("spark.sql.files.maxRecordsPerFile", "1")
-      spark.conf.set("spark.databricks.delta.autoCompact.enabled", "true")
-      spark.conf.set("spark.databricks.delta.autoCompact.minNumFiles", "2")
+      smallFiles(spark)
       spark.sql(ddl(directory)).collect()
       val filled = DeltaTableVersion.requireSnapshot(spark, path)
       filled.metadata.id shouldBe old.metadata.id
