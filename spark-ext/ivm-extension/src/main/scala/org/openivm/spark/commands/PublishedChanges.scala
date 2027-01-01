@@ -133,8 +133,9 @@ private[commands] object PublishedChanges {
       if (explicitCdf) body else RefreshProfile.timeObservedActiveStep(step)(body)
     def write(data: DataFrame): Seq[Action] =
       if (explicitCdf) txn.writeFiles(data) else PublishedTable.write(txn, data)
-    val net = NetProjection.cacheWithAdaptivePartitioning(NetProjection.consolidated(signed))
-    try {
+    // A Dataset cache holds a lock while it computes its rows, which every other view's write and clean-up needs.
+    val budget = math.max(0L, spark.sessionState.conf.autoBroadcastJoinThreshold)
+    WindowRankOne.withStagedChanges(NetProjection.consolidated(signed), budget) { net =>
       val stats = observed("publish_read") {
         val sign = col(SignColumn)
         net.agg(min(sign), sum(when(sign < 0, -sign).otherwise(0L))).head()
@@ -226,6 +227,6 @@ private[commands] object PublishedChanges {
           }
         }
       }
-    } finally net.unpersist()
+    }
   }
 }

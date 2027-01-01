@@ -14812,13 +14812,14 @@ case class RefreshMaterializedViewCommand(
           target: StructType,
           output: MvStateLag.ProjectionTarget = new MvStateLag.ProjectionTarget(spark, name, meta)
       ): Unit = {
-        val prior   = spark.read.format("delta").option("versionAsOf", output.readVersion).load(meta.location)
-        val changed = NetProjection.cacheWithAdaptivePartitioning(RecomputeDiff.changes(current, prior, target))
-        try {
+        val prior = spark.read.format("delta").option("versionAsOf", output.readVersion).load(meta.location)
+        // A Dataset cache holds a lock while it computes the view, which every other view's write and clean-up needs.
+        val budget = math.max(0L, spark.sessionState.conf.autoBroadcastJoinThreshold)
+        WindowRankOne.withStagedChanges(RecomputeDiff.changes(current, prior, target), budget) { changed =>
           val (shrunk, appended) = writeDiffRows(changed, target, output)
           projectionOutput = Some(output)
           profile.appendStep("recompute_diff", s"shrunk_rows=$shrunk;appended_rows=$appended", 0L)
-        } finally changed.unpersist()
+        }
       }
 
       def publishRanges(
