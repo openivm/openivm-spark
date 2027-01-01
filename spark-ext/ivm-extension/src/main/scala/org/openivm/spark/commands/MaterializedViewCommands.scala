@@ -1661,6 +1661,30 @@ private[commands] object MvStateLag {
 
 private[commands] object MvCommandHelper {
 
+  private val CopyOnWriteMaxBytes = 16L * 1024 * 1024
+
+  /** For small targets, copy-on-write avoids Delta's separate deletion-vector
+    * job on keyed merges and on the delete inside a replaceWhere.
+    */
+  def smallTargetWriteConf(
+      spark: SparkSession,
+      targetLocation: String,
+      operation: String,
+      pinned: Option[Snapshot] = None
+  ): Map[String, String] = {
+    val key = s"spark.databricks.delta.$operation.deletionVectors.persistent"
+    if (spark.sessionState.conf.getAllConfs.contains(key)) return Map.empty
+    val smallTarget =
+      try {
+        val snapshot = pinned.getOrElse(DeltaLog.forTable(spark, new Path(targetLocation)).unsafeVolatileSnapshot)
+        // The commit's checksum file records the size. Without one Delta runs a job over the whole log for it.
+        snapshot.version >= 0 &&
+        snapshot.checksumOpt.fold(snapshot.sizeInBytes)(_.tableSizeBytes) <= CopyOnWriteMaxBytes
+      } catch { case NonFatal(_) => false }
+    if (smallTarget) Map(key -> "false")
+    else Map.empty
+  }
+
   val SnapshotPartitionsKey     = "spark.databricks.delta.snapshotPartitions"
   val RefreshSnapshotPartitions = "8"
 
@@ -21581,29 +21605,6 @@ case class RefreshMaterializedViewCommand(
       Seq("merge", "delete", "update")
         .map(command => s"spark.databricks.delta.$command.deletionVectors.persistent" -> "false")
         .toMap
-  }
-
-  private val CopyOnWriteMaxBytes = 16L * 1024 * 1024
-
-  /** For small targets, copy-on-write avoids Delta's separate deletion-vector
-    * job on keyed merges and on the delete inside a replaceWhere.
-    */
-  private def smallTargetWriteConf(
-      spark: SparkSession,
-      targetLocation: String,
-      operation: String
-  ): Map[String, String] = {
-    val key = s"spark.databricks.delta.$operation.deletionVectors.persistent"
-    if (spark.sessionState.conf.getAllConfs.contains(key)) return Map.empty
-    val smallTarget =
-      try {
-        val snapshot = DeltaLog.forTable(spark, new Path(targetLocation)).unsafeVolatileSnapshot
-        // The commit's checksum file records the size. Without one Delta runs a job over the whole log for it.
-        snapshot.version >= 0 &&
-        snapshot.checksumOpt.fold(snapshot.sizeInBytes)(_.tableSizeBytes) <= CopyOnWriteMaxBytes
-      } catch { case NonFatal(_) => false }
-    if (smallTarget) Map(key -> "false")
-    else Map.empty
   }
 
   private def pruneInsertOnlyAggregateTarget(

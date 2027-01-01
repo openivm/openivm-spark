@@ -48,6 +48,7 @@ import org.apache.spark.sql.catalyst.plans.logical.{
   Union,
   Window
 }
+import org.apache.spark.sql.delta.Snapshot
 import org.apache.spark.sql.functions.{col, lit, raise_error, when}
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
 import org.apache.spark.sql.types.{ByteType, IntegerType, LongType, ShortType, StringType}
@@ -135,7 +136,7 @@ private[commands] object AppendState extends Logging {
   /** The update of a refresh whose every input is append-only, from the view's query as written, or None to keep
     * `plan`'s.
     */
-  def changes(plan: Plan, definition: LogicalPlan, input: Inputs, partitions: Seq[String]): Option[Update] = {
+  def changes(plan: Plan, definition: LogicalPlan, input: Inputs, target: Snapshot): Option[Update] = {
     val sources = input.meta.sourceTables
     // Clock windows keep their own state of skipping inputs, and other plans read no input whole.
     val keyed =
@@ -164,7 +165,7 @@ private[commands] object AppendState extends Logging {
       _ <- check(!clocked || (shape.isInstanceOf[Ranked] && CalendarRanking.winnersSurvive(plan, input)), "clock")
       // A retained copy already supports keyed repair; a cold summary would aggregate its entire history instead.
       _     <- check(!shape.isInstanceOf[Summarized] || !input.policies.values.exists(_.retainedCopy), "retained_copy")
-      write <- prepared(input, shape, sourceOf, partitions)
+      write <- prepared(input, shape, sourceOf, target)
     } yield (shape, write, !clocked && shape.isInstanceOf[Kept])
     chosen match {
       case Left(reason) =>
@@ -202,12 +203,12 @@ private[commands] object AppendState extends Logging {
       input: Inputs,
       shape: Shape,
       sourceOf: LogicalPlan => Option[String],
-      partitions: Seq[String]
+      target: Snapshot
   ): Either[String, () => Unit] = shape match {
     case kept: Kept =>
       appended(input, kept.input, sourceOf).map { delta =>
         val rows = kept.root.transformDown { case node if node eq kept.input => delta }
-        () => merge(input, kept, StreamingDatasetAccess.ofRows(input.spark, rows), partitions)
+        () => merge(input, kept, StreamingDatasetAccess.ofRows(input.spark, rows), target)
       }
     case s: Summarized =>
       val key = s.keys.head
@@ -575,7 +576,7 @@ private[commands] object AppendState extends Logging {
   /** One MERGE of the appended rows' result, `rows`, into the view: a new key is inserted, and a stored key keeps its
     * row unless the appended rows change it.
     */
-  private def merge(input: Inputs, shape: Kept, rows: DataFrame, partitions: Seq[String]): Unit = {
+  private def merge(input: Inputs, shape: Kept, rows: DataFrame, target: Snapshot): Unit = {
     val spark   = input.spark
     val source  = s"openivm_append_${UUID.randomUUID().toString.replace("-", "_")}"
     val columns = rows.schema.fieldNames.toSeq
@@ -601,7 +602,7 @@ private[commands] object AppendState extends Logging {
     val nullable = shape.keys.forall(k => rows.schema(k).nullable)
     val layout = shape.keys
       .filter(k =>
-        partitions.contains(k) && (rows.schema(k).dataType match {
+        target.metadata.partitionColumns.contains(k) && (rows.schema(k).dataType match {
           case ByteType | ShortType | IntegerType | LongType => true
           case _                                             => false
         })
@@ -623,8 +624,10 @@ private[commands] object AppendState extends Logging {
           scope.fold("")(p => s"AND ($p) ") + matched.fold("")(_ + " ") +
           s"WHEN NOT MATCHED THEN INSERT (${columns.map(quote).mkString(", ")}) " +
           s"VALUES (${columns.map(column("s", _)).mkString(", ")})"
+      val smallTarget = MvCommandHelper.smallTargetWriteConf(spark, input.meta.location, "merge", Some(target))
       val overrides =
-        if (nullable && !kept.where(shape.keys.map(k => col(quote(k)).isNull).reduce(_ && _)).isEmpty)
+        if (smallTarget.nonEmpty || !nullable) smallTarget
+        else if (!kept.where(shape.keys.map(k => col(quote(k)).isNull).reduce(_ && _)).isEmpty)
           Map("spark.databricks.delta.merge.deletionVectors.persistent" -> "false")
         else Map.empty[String, String]
       kept.createOrReplaceTempView(source)

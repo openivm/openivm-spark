@@ -1615,9 +1615,10 @@ replaces a stored winner that an appended row ranks before, and adds the
 appended counts, sums and extremes to a stored group. A key whose row the
 appends don't change keeps it. With deletion vectors, which views use by
 default, it also keeps its file, so the view's change feed holds only rows that
-changed. Without them, or when the appended rows hold a key that is `NULL` in
-every key column, Delta rewrites each file holding a key the appends reach, as
-the usual maintenance does.
+changed. For a target of at most 16 MiB, the merge defaults to copy-on-write
+unless the session explicitly configures Delta's merge vectors. This avoids
+accumulating masked rows that later merges must scan. Copy-on-write rewrites
+touched files and also remains the fallback for an all-`NULL` appended key.
 
 A reset, a whole-table replacement and every rebuild recompute the view as
 before. Any other view or refresh keeps its usual maintenance, which reads the

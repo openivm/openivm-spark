@@ -80,6 +80,26 @@ class AppendStateSpec extends IvmParitySpecBase("append-state") with CdfMode {
 
   for (ranked <- Seq(false, true)) {
     val kind = if (ranked) "ranked" else "grouped"
+    it(s"keeps unpartitioned $kind reads flat across dense appends") {
+      val src  = s"apst_dense_${kind}_src"
+      val view = s"apst_dense_${kind}_mv"
+      sql(s"CREATE TABLE $src USING DELTA AS SELECT id AS k, id AS v FROM range(1024)").collect()
+      val query =
+        if (ranked)
+          s"SELECT k,v FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY k ORDER BY v DESC,struct(*)) AS rn FROM $src $options) WHERE rn=1"
+        else s"SELECT k,COUNT(*) AS n,MAX(v) AS v FROM $src $options GROUP BY k"
+      create(view, query)
+      val reads = (1 to 3).map { day =>
+        sql(s"INSERT INTO $src SELECT id AS k, id + ${day * 1024} AS v FROM range(1024)").collect()
+        val read = rowsRead { appendState(refresh(view)) shouldBe kind }
+        assertMvCorrect(view, query.replace(options, ""))
+        read
+      }
+      withClue(s"$kind refresh input rows: $reads") {
+        reads.max - reads.min should be < 512L
+      }
+    }
+
     it(s"bounds $kind target reads by touched partitions, independently of retained history") {
       val reads = Seq(4, 16).map { partitions =>
         val src     = s"apst_${kind}_${partitions}_src"
