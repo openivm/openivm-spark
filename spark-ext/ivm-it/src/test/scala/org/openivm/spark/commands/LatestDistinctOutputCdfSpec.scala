@@ -27,7 +27,12 @@ private[spark] object LatestDistinctOutputCdfSpec extends Matchers {
     MvCommandHelper.withSessionConf(spark, Map("spark.databricks.delta.vacuum.logging.enabled" -> "true")) {
       spark.sql(command).collect()
     }
-    legacyExact(spark, view)
+    val legacy = legacyExact(spark, view)
+    val properties = legacy.properties.filterNot { case (key, _) =>
+      key.startsWith(SourceHistory.Prefix) || key == "_ivm_target_history"
+    }
+    MvCatalog.updateProperties(spark, legacy.name, properties)
+    MvCatalog.lookup(spark, legacy.name).get
   }
 
   /** Records the exact cut an engine without the byte-exact marker committed at the source head. */

@@ -239,11 +239,16 @@ class StateSyncCoveredRefreshSpec extends IvmParitySpecBase("state-sync-covered"
              | WHERE t.id > 0""".stripMargin
       sql(s"CREATE MATERIALIZED VIEW $view REFRESH POLICY INCREMENTAL STRICT AS $body")
       // Reproduce the exact maintenance cut recorded by a release before the byte-exact decoder marker.
-      LatestDistinctOutputCdfSpec.maintainLegacy(spark, view, s"$maintenance $src")
-      val id = TableIdentifier(view)
+      val legacy = LatestDistinctOutputCdfSpec.maintainLegacy(spark, view, s"$maintenance $src")
+      val id     = TableIdentifier(view)
       OpenIvmStateSync.backupNow(spark)
+      val beforeUpgrade = commits
+      refreshMv(view)
       val published = commits
       val recorded  = MvCatalog.lookup(spark, id).get
+      published.diff(beforeUpgrade).size should be <= 1
+      recorded.lastVersion shouldBe legacy.lastVersion
+      recorded.changeWatermarks shouldBe legacy.changeWatermarks
       receipts.clear()
       durableWrites {
         (1 to 3).foreach(_ => refreshMv(view))
