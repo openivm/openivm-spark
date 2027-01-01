@@ -517,19 +517,31 @@ class PublishedTableCdfSpec extends IvmParitySpecBase("published-table") with Cd
     assertMvCorrect("pubmap_ids", "SELECT 2 AS id")
   }
 
-  it("keeps a log reader of a publication that replaced every row current after the old files expired") {
-    sql("CREATE TABLE pubexp_src USING DELTA AS SELECT 1 AS id")
-    sql(publish("pubexp_mv", "pubexp_out", "SELECT id FROM pubexp_src").replace("INCREMENTAL STRICT", "FULL"))
-    sql("CREATE MATERIALIZED VIEW pubexp_ids AS SELECT id FROM pubexp_out WITH ('changeFeedMode'='log')")
-    def files() = head("pubexp_out").allFiles.collect().map(_.path).toSet
-    val before  = files()
-    sql("INSERT OVERWRITE pubexp_src SELECT 2")
-    refreshMv("pubexp_mv")
-    val expired = before -- files()
-    expired shouldBe before
-    expired.foreach(path => Files.delete(Paths.get(head("pubexp_out").path.getParent.toUri).resolve(path)))
-    refreshMv("pubexp_ids")
-    assertMvCorrect("pubexp_ids", "SELECT 2 AS id")
+  Seq(("log", "true"), ("cdf", "true"), ("cdf", "false")).foreach { case (mode, rows) =>
+    it(s"keeps a $mode reader current after the files of a whole replacement (rows $rows) expired") {
+      val Seq(src, mv, out, ids) = Seq("src", "mv", "out", "ids").map(part => s"pubexp_${mode}_${rows}_$part")
+      def ddl(view: String)      = publish(view, out, s"SELECT id FROM $src", ",'openivm.publish.replace'='true'")
+      sql(s"CREATE TABLE $src USING DELTA AS SELECT 1 AS id")
+      sql(ddl(mv))
+      if (mode == "cdf") sql(s"ALTER TABLE $out SET TBLPROPERTIES ('delta.enableChangeDataFeed'='true')")
+      sql(
+        s"CREATE MATERIALIZED VIEW $ids REFRESH POLICY INCREMENTAL STRICT AS SELECT id FROM $out " +
+          s"WITH ('changeFeedMode'='$mode','skipChangeCommits'='false')"
+      )
+      def files() = head(out).allFiles.collect().map(_.path).toSet
+      val before  = files()
+      sql(s"DROP MATERIALIZED VIEW $mv")
+      sql(s"INSERT OVERWRITE $src SELECT 2 WHERE $rows")
+      sql(ddl(s"${mv}_2"))
+      before.intersect(files()) shouldBe empty
+      val root    = Paths.get(head(out).path.getParent.toUri)
+      val changes = root.resolve("_change_data")
+      Files.exists(changes) shouldBe (mode == "cdf")
+      before.foreach(path => Files.delete(root.resolve(path)))
+      if (mode == "cdf") org.apache.commons.io.FileUtils.cleanDirectory(changes.toFile)
+      refreshMv(ids)
+      assertMvCorrect(ids, s"SELECT 2 AS id WHERE $rows")
+    }
   }
 
   it("reclaims a retired publication of an ARRAY column, or refuses it before registering the view") {
