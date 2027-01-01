@@ -19430,7 +19430,7 @@ case class RefreshMaterializedViewCommand(
                   }
                   val plan = windowTupleSlice(spark, meta, mergeTargetId, deletes, localTuples).map {
                     case WindowTuplesUnchanged => None
-                    case WindowTupleKeys(keys, lists) =>
+                    case WindowTupleKeys(keys, lists, _) =>
                       Some(windowTupleMerge(spark, meta, mergeTargetId, keys, lists, viewDeltaPath))
                   }
                   plan.foreach {
@@ -21497,8 +21497,12 @@ case class RefreshMaterializedViewCommand(
     * to skip files by; or no changed tuple.
     */
   private sealed trait WindowTupleSlice
-  private case object WindowTuplesUnchanged                                            extends WindowTupleSlice
-  private case class WindowTupleKeys(keys: DataFrame, lists: Seq[WindowReplaceKeySet]) extends WindowTupleSlice
+  private case object WindowTuplesUnchanged extends WindowTupleSlice
+  private case class WindowTupleKeys(
+      keys: DataFrame,
+      lists: Seq[WindowReplaceKeySet],
+      single: Boolean = false
+  ) extends WindowTupleSlice
 
   /** `singleKey` is false when the ON clause has more than the parsed comparison, so the
     * delete scopes by a composite key that the single-column rewrites cannot reproduce.
@@ -21761,7 +21765,17 @@ case class RefreshMaterializedViewCommand(
     if (deleteSqls.size > 1 && FeatureGate.windowTupleSliceEnabled(spark))
       windowTupleSlice(spark, meta, targetId, deleteSqls, localTuples) match {
         case Some(WindowTuplesUnchanged) => return Some(WindowSinglePassNoAffectedPartitions)
-        case Some(WindowTupleKeys(keys, lists)) =>
+        case Some(WindowTupleKeys(keys, lists, single)) =>
+          if (
+            single && allowFullSnapshot && lists.size == keys.columns.length &&
+            spark.sessionState.conf.getConf(DeltaSQLConf.REPLACEWHERE_DATACOLUMNS_ENABLED) &&
+            spark.sessionState.conf.getConf(DeltaSQLConf.REPLACEWHERE_DATACOLUMNS_WITH_CDF_ENABLED) &&
+            lists.forall(set => set.text.isEmpty || windowReplaceTextPushable(spark, meta, set))
+          ) {
+            // For one tuple the intersection of its column predicates is exact.
+            val predicate = lists.flatMap(_.predicate).mkString("(", " AND ", ")")
+            return Some(windowSinglePassWrite(spark, meta, targetId, predicate, viewDeltaPath, Some("replace")))
+          }
           return Some(windowTupleMerge(spark, meta, targetId, keys, lists, viewDeltaPath))
         case None => ()
       }
@@ -21873,7 +21887,8 @@ case class RefreshMaterializedViewCommand(
               lists.flatMap(_.predicate).map(_.length).sum >
                 WindowReplaceMaxPredicateBytes / 2
             ) Nil
-            else lists
+            else lists,
+            single = plan.data.size == 1
           )
         )
       }
@@ -22052,7 +22067,8 @@ case class RefreshMaterializedViewCommand(
       meta: MvMetadata,
       targetId: TableIdentifier,
       predicate: String,
-      viewDeltaPath: String
+      viewDeltaPath: String,
+      tuples: Option[String] = None
   ): WindowSinglePassWrite = {
     val escapedLocation = meta.location.replace("`", "``")
     // Native snapshot names use the public MV name, including for backing-table layouts.
@@ -22076,7 +22092,7 @@ case class RefreshMaterializedViewCommand(
           |FROM delta.`$escapedDeltaPath`
           |WHERE `openivm_multiplicity` > 0""".stripMargin
     }
-    new WindowSinglePassWrite(directSql, cascadeSql)
+    new WindowSinglePassWrite(directSql, cascadeSql, tuples)
   }
 
   private def buildWindowCascadeMergeShape(

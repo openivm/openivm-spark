@@ -4220,15 +4220,18 @@ changed row. That holds when:
   timestamp, decimal or binary-collation string;
 - no changed partition has NULL in every key column.
 
-One MERGE then deletes those partitions' stored rows and inserts their new rows,
+One MERGE generally deletes those partitions' stored rows and inserts their new rows,
 matching the changed tuples exactly. Each column's key list, where it fits,
 also lets Delta skip the view's files and Spark the other partitions' input
 rows. This also covers an append-only change that falls back from publishing
 its new winners. Every other view keeps the per-column scope.
 
+If a netted CDF change proves exactly one tuple and Delta can safely use the
+literal predicate, a selective `REPLACE WHERE` can read the new snapshot directly.
+
 With `spark.openivm.profile.refresh=true`, such a refresh records a
 `window_tuple_slice` step. Its detail starts with one of the following and ends
-with `by=merge`:
+with `by=merge` or, for the direct selective overwrite, `by=replace`:
 
 - `write=direct`;
 - `write=cascade`, when the target is written from the view delta that a

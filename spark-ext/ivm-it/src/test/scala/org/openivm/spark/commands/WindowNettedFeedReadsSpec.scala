@@ -55,7 +55,10 @@ package org.openivm.spark.commands {
       sql(
         s"INSERT INTO $source SELECT /*+ REPARTITION(1) */ * FROM (${rows("timestamp_seconds(1700000000 + id)", "true")})"
       )
-      sql(s"CREATE MATERIALIZED VIEW $view REFRESH POLICY INCREMENTAL STRICT AS ${query(source)}")
+      sql(
+        s"CREATE MATERIALIZED VIEW $view TBLPROPERTIES ('delta.enableChangeDataFeed' = 'true') " +
+          s"REFRESH POLICY INCREMENTAL STRICT AS ${query(source)}"
+      )
     }
 
     /** Deletes the quarter of `source` that holds `id` and inserts it again, `moved` rows a second later. */
@@ -104,16 +107,26 @@ package org.openivm.spark.commands {
       } finally sc.removeSparkListener(listener)
     }
 
-    private def steps(view: String): Seq[String] =
-      RefreshProfileCatalog.scanAll(spark).filter(_.viewName.split("\\.").last == view).map(_.stepName)
+    private def steps(view: String): Seq[(String, String)] =
+      RefreshProfileCatalog.scanAll(spark).filter(_.viewName.split("\\.").last == view).map(r => r.stepName -> r.detail)
 
     it("nets a large change feed once when its images cancel to one changed row") {
       create("wnfr_s", "wnfr_v")
       replaceQuarter("wnfr_s", 1000L, "id = 1000")
       RefreshProfileCatalog.removeAll(spark)
-      val read = feedRowsRead(refreshMv("wnfr_v"))
+      val before = mvDataVersion("wnfr_v")
+      val read   = feedRowsRead(refreshMv("wnfr_v"))
       assertMvCorrect("wnfr_v", query("wnfr_s"))
-      steps("wnfr_v") should contain("window_tuple_slice")
+      steps("wnfr_v") should contain("window_tuple_slice" -> "write=direct;by=replace")
+      val changes = spark.read
+        .format("delta")
+        .option("readChangeFeed", "true")
+        .option("startingVersion", before + 1L)
+        .load(mvDataLocation("wnfr_v"))
+        .select("_change_type", "id")
+        .collect()
+        .map(row => row.getString(0) -> row.getLong(1))
+      changes.toSeq should contain theSameElementsAs Seq("delete" -> 1000L, "insert" -> 1000L)
       withClue(s"change-feed rows read for a feed of $Feed rows: ") {
         read shouldBe Feed
       }
@@ -125,7 +138,7 @@ package org.openivm.spark.commands {
       RefreshProfileCatalog.removeAll(spark)
       val read = feedRowsRead(refreshMv("wnfr_w"))
       assertMvCorrect("wnfr_w", query("wnfr_t"))
-      steps("wnfr_w") should contain("change_images_netted")
+      steps("wnfr_w").map(_._1) should contain("change_images_netted")
       withClue(s"change-feed rows read for a feed of $Feed rows: ") {
         read should be <= 2L * Feed
       }
