@@ -2,6 +2,7 @@ package org.openivm.spark.commands
 
 import org.apache.spark.sql.DataFrame
 import org.apache.spark.sql.catalyst.expressions.{OuterReference, SubqueryExpression}
+import org.apache.spark.sql.catalyst.optimizer.ColumnPruning
 import org.apache.spark.sql.catalyst.plans.logical.{
   Aggregate,
   CTERelationDef,
@@ -21,9 +22,11 @@ private[commands] object SharedSubplans {
   // Clock-window proofs inline CTEs before pinning inputs and replacing maintained reads. Recover sharing only
   // after those rewrites, so every shared definition still reads the accepted input snapshot and retained state.
   def rows(frame: DataFrame, profile: RefreshProfile = RefreshProfile.NoOp): DataFrame = {
-    val start = System.nanoTime()
-    val plan  = frame.queryExecution.analyzed
-    val safe  = new java.util.IdentityHashMap[LogicalPlan, java.lang.Boolean]()
+    val start    = System.nanoTime()
+    val analyzed = frame.queryExecution.analyzed
+    // An unused output can throw under ANSI semantics; it must not be evaluated by an eager shared stage.
+    val plan = ColumnPruning(analyzed)
+    val safe = new java.util.IdentityHashMap[LogicalPlan, java.lang.Boolean]()
     def independent(p: LogicalPlan): Boolean = {
       val known = safe.get(p)
       if (known != null) known.booleanValue
@@ -72,7 +75,8 @@ private[commands] object SharedSubplans {
     if (profile.isActive)
       profile.appendStep(
         "clock_window_shared_plan",
-        s"input_nodes=$nodes;shared_nodes=${graph.collect { case _ => 1 }.size};definitions=${definitions.size}",
+        s"input_nodes=${analyzed.collect { case _ => 1 }.size};pruned_nodes=$nodes;" +
+          s"shared_nodes=${shared.queryExecution.analyzed.collect { case _ => 1 }.size};definitions=${definitions.size}",
         (System.nanoTime() - start) / 1000000L
       )
     shared

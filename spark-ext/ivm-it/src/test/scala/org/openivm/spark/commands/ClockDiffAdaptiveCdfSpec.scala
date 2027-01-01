@@ -23,6 +23,7 @@ class ClockDiffAdaptiveCdfSpec extends IvmParitySpecBase("clock-diff-adaptive") 
     "spark.sql.adaptive.coalescePartitions.enabled"          -> "true",
     "spark.sql.adaptive.coalescePartitions.parallelismFirst" -> "false",
     "spark.sql.adaptive.advisoryPartitionSizeInBytes"        -> "67108864",
+    "spark.sql.ansi.enabled"                                 -> "true",
     "spark.databricks.delta.snapshotPartitions"              -> "2",
     FeatureGate.ProfileRefreshKey                            -> "true",
     FeatureGate.StateSyncAsyncEnabledKey                     -> "false"
@@ -69,18 +70,19 @@ class ClockDiffAdaptiveCdfSpec extends IvmParitySpecBase("clock-diff-adaptive") 
       .unionByName(prior.where(col("k") === 11L))
 
     def repeatedJoin(frame: DataFrame): DataFrame = {
-      val incoming = frame.as("incoming")
+      val incoming = frame.withColumn("unused", col("v").cast("int")).as("incoming")
       val keys     = spark.range(2).select(col("id").as("bucket"))
       val joined = incoming
         .join(keys, col("incoming.k") % 2L === col("bucket"), "left")
-        .select("incoming.*")
+        .select("incoming.k", "incoming.v")
       val copies = joined
         .where(col("k").isNull || col("k") < 12L)
         .unionByName(joined.where(col("k").isNull || col("k") >= 12L))
       val one = ScalarSubquery(spark.range(1).selectExpr("count(*)").queryExecution.analyzed)
       StreamingDatasetAccess.ofRows(spark, Filter(EqualTo(one, Literal(1L)), copies.queryExecution.analyzed))
     }
-    val expected            = if (repeated) repeatedJoin(fresh) else fresh
+    val expected = if (repeated) repeatedJoin(fresh) else fresh
+    if (repeated) same(expected, fresh.unionByName(fresh.where(col("k").isNull)))
     val expectedEvaluations = fresh.count()
     val evaluations         = spark.sparkContext.longAccumulator(s"$prefix-evaluations")
     val observed = fresh.queryExecution.toRdd.mapPartitions { rows =>
