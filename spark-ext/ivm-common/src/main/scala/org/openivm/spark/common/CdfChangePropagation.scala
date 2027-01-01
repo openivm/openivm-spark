@@ -168,7 +168,8 @@ final class CdfChangePropagation extends ChangePropagation {
       resolved: Option[DataFrame] = None,
       cdfEnd: Option[Snapshot] = None,
       exactRows: Option[DataFrame] = None,
-      net: DataFrame => DataFrame = rows => rows
+      net: DataFrame => DataFrame = rows => rows,
+      read: Option[Set[String]] = None
   ): (String, Option[CdfChangePropagation.RegisteredDeltaView]) = {
     import CdfChangePropagation.RegisteredDeltaView
 
@@ -179,14 +180,15 @@ final class CdfChangePropagation extends ChangePropagation {
 
     cdfBatch match {
       case Some(b) =>
-        val from = b.startVersionExclusive + 1L
-        val to   = b.endVersionInclusive
         val raw = exactRows.getOrElse(
-          MvProjectionSource.read(
+          MvProjectionSource.readRegisteredChanges(
             spark,
             sourceTable,
-            Map("readChangeFeed" -> "true", "startingVersion" -> from.toString, "endingVersion" -> to.toString),
-            resolved.getOrElse(StatementSnapshots.table(spark, sourceTable)),
+            sourceSchema,
+            b.startVersionExclusive + 1L,
+            b.endVersionInclusive,
+            read,
+            resolved,
             cdfEnd
           )
         )

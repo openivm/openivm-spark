@@ -1,7 +1,16 @@
 package org.openivm.spark.commands
 
 import org.apache.spark.sql.AnalysisException
-import org.openivm.spark.common.{CdfWatermarkCatalog, FeatureGate, MvCatalog, PublicOutputNames, RetainedDeltaRows}
+import org.openivm.spark.common.{
+  CdfWatermarkCatalog,
+  FeatureGate,
+  MvCatalog,
+  PublicOutputNames,
+  RetainedDeltaRows,
+  SourceVersionChangeBatch,
+  SourceVersionDelta,
+  StagingDeltaView
+}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 class ExactTextCdfSpec extends IvmParitySpecBase("exact-text-cdf") with CdfMode {
@@ -18,6 +27,47 @@ class ExactTextCdfSpec extends IvmParitySpecBase("exact-text-cdf") with CdfMode 
   // with its unproven target (#363).
   private def refused(subscription: Boolean)(refresh: => Unit): Throwable =
     if (subscription) intercept[DeltaInputRefresh.UnprovenTarget](refresh) else intercept[AnalysisException](refresh)
+
+  it("preserves distinct malformed STRING keys across joined incremental refreshes") {
+    val hash = "0123456789abcdef0123456789abcdef"
+    val l    = "etc_rank_l"
+    val r    = "etc_rank_r"
+    sql(s"CREATE TABLE $l (k STRING, n INT, id INT) USING DELTA")
+    sql(s"CREATE TABLE $r (id INT, label STRING) USING DELTA")
+    sql(s"INSERT INTO $l VALUES ('a',1,1),(CAST(X'EFBFBD' AS STRING),4,2)")
+    sql(s"INSERT INTO $r VALUES (1,'ok'),(2,'replacement')")
+    val ranked = s"SELECT k,n,id,ROW_NUMBER() OVER (PARTITION BY k ORDER BY n DESC,struct(*)) rn FROM $l"
+    val select = "SELECT b.k,b.n,d.label FROM"
+    val join   = s"b LEFT JOIN $r d ON b.id=d.id"
+    val cases = Seq(
+      "etc_rank_outside_mv" -> s"$select ($ranked) $join WHERE b.rn=1",
+      "etc_rank_inside_mv"  -> s"$select (SELECT * FROM ($ranked) WHERE rn=1) $join"
+    )
+    val properties = s"TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}'='$hash')"
+    cases.foreach { case (mv, query) => sql(s"CREATE MATERIALIZED VIEW $mv $properties $strict AS $query") }
+    sql(s"INSERT INTO $l VALUES ('b',2,1),(CAST(X'81' AS STRING),3,1)")
+    cases.foreach { case (mv, query) =>
+      val refresh = s"REFRESH MATERIALIZED VIEW $mv EXPECT QUERY HASH '$hash' IF EXISTS"
+      sql(refresh).head().getAs[String]("outcome") shouldBe "incremental_executed"
+      assertMvCorrect(mv, query)
+      sql(refresh).head().getAs[String]("outcome") shouldBe "no_pending_deltas"
+    }
+  }
+
+  it("registers exact STRING keys for a bounded version advance") {
+    val src = "etc_advance_src"
+    sql(s"CREATE TABLE $src (k STRING) USING DELTA TBLPROPERTIES ('delta.enableChangeDataFeed'='true')")
+    sql(s"INSERT INTO $src VALUES (CAST(X'EFBFBD' AS STRING))")
+    sql(s"INSERT INTO $src VALUES (CAST(X'81' AS STRING))")
+    val name = StagingDeltaView.deltaViewName(src)
+    SourceVersionDelta.registerSourceDeltaView(spark, SourceVersionChangeBatch(src, 1L, 2L), spark.table(src).schema)
+    try {
+      val actual   = spark.table(name).select("k", "openivm_multiplicity")
+      val expected = sql("SELECT CAST(X'81' AS STRING) k,1 openivm_multiplicity")
+      actual.exceptAll(expected).count() shouldBe 0L
+      expected.exceptAll(actual).count() shouldBe 0L
+    } finally spark.catalog.dropTempView(name)
+  }
 
   it("leaves a later STRING append for the next collected CDF interval") {
     val src = "etc_bound_src"

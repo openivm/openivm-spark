@@ -15596,7 +15596,8 @@ case class RefreshMaterializedViewCommand(
                               feedInput(source),
                               joinedCut.snapshots.get(source),
                               preparedChanges(batch),
-                              netImages(source)
+                              netImages(source),
+                              recordedRead.flatMap(_.get(source))
                             )
                           case _ =>
                             propagation.registerSourceDeltaView(
@@ -16071,7 +16072,8 @@ case class RefreshMaterializedViewCommand(
                             shared.orElse(
                               tableBatches.collectFirst { case b: CdfChangeBatch => b }.flatMap(preparedChanges)
                             ),
-                            if (shared.isDefined) identity[DataFrame] else registeredNetImages(qualTable)
+                            if (shared.isDefined) identity[DataFrame] else registeredNetImages(qualTable),
+                            recordedRead.flatMap(_.get(qualTable))
                           )
                           if (partitionedWindow || strictGroup || projectedLayoutAllowed)
                             coverage.foreach(view => registeredCdfDeltaViews(view.batch) = view)
