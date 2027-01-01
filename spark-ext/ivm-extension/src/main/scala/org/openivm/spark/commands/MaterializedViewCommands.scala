@@ -3483,6 +3483,8 @@ private[commands] object MvCommandHelper {
         view <- Seq(name, MvCatalog.qualifiedName(spark, name)).distinct
         data <- Seq(view, dataTableId(view))
         location = mvLocation(spark, data)
+        // A failed CREATE in this session may have cached the location as having no Delta table.
+        _ = DeltaLog.invalidateCache(spark, new Path(location))
         if DeltaTable.isDeltaTable(spark, location)
       } yield (view, data, location)
       if (candidates.nonEmpty)
@@ -24959,6 +24961,7 @@ case class DropMaterializedViewCommand(
                     (!meta.usesBackingDataTable || !MvCatalog.relationExists(spark, sqlIdent(dataTableId(name))))
                 } =>
               outcome = "drop_missing_ignored"
+              if (ifExists && candidate.isEmpty) reclaimInterruptedCreates(spark, name)
               OpenIvmStateSync.retryDropBackup(spark)
             case None if ifExists =>
               outcome = "drop_missing_ignored"
