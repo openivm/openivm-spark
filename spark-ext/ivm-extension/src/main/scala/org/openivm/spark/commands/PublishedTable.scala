@@ -272,7 +272,10 @@ private[commands] object PublishedTable {
       val retake = replaces(props) && !fresh &&
         !state.get(Owner).exists(o => props.get(Prior).contains(o)) &&
         (head.metadata.id != props(Destination) || !attached ||
-          !DeltaInputRefresh.provesMaintenance(log, state(Receipt).toLong, head))
+          !state
+            .get(Receipt)
+            .flatMap(v => scala.util.Try(v.toLong).toOption)
+            .exists(v => DeltaInputRefresh.provesMaintenance(log, v, head)))
       val first  = !attached && props.get(Prior).isEmpty && props.contains(Takeover)
       val source = DeltaLog.forTable(spark, new Path(meta.location)).update()
       MaterializedViewLifecycle.requireRegisteredGeneration(spark, name, meta, source)
@@ -367,9 +370,12 @@ private[commands] object PublishedTable {
             latest.metadata.id == head.metadata.id && latest.version == head.version,
             "Publication takeover target changed before commit"
           )
-          meta = meta.copy(properties = props + (Destination -> head.metadata.id))
-          MvCatalog.updateProperties(spark, meta.name, meta.properties)
-          OpenIvmStateSync.backupNow(spark)
+          if (head.metadata.id != props(Destination)) {
+            meta = meta.copy(properties = props + (Destination -> head.metadata.id))
+            MvCatalog.updateProperties(spark, meta.name, meta.properties)
+            OpenIvmStateSync.backupNow(spark)
+          }
+          replaceable(spark, meta, head)
         }
         val version =
           txn.commit(actions, DeltaOperations.Write(SaveMode.Overwrite, Some(txn.metadata.partitionColumns)))
