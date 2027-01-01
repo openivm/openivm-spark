@@ -4,6 +4,7 @@ import java.io.IOException
 import java.nio.file.{Files, Path, Paths}
 
 import org.apache.spark.sql.SparkSession
+import org.apache.spark.sql.delta.DeltaLog
 import org.openivm.spark.common.{DeltaTableVersion, MvCatalog}
 import org.openivm.spark.common.rocksdb.StateSyncWriterLeaseSpec
 
@@ -45,9 +46,10 @@ private[commands] object PublishedTableStop {
       throw new IllegalStateException("Reclaim did not reach its stop point")
     }
     val unfinished = args(2).startsWith("finalize")
-    val fresh      = args(2) == "fresh-after"
+    val fresh      = args(2).startsWith("fresh-")
     val takeover =
-      if (unfinished || fresh) ""
+      if (args(2) == "fresh-before") ", 'openivm.publish.replace'='true'"
+      else if (unfinished || fresh) ""
       else {
         spark.sql(s"CREATE TABLE $out USING DELTA AS $query")
         val initial = snapshot(spark)
@@ -143,7 +145,7 @@ class PublishedTableRestartCdfSpec extends RetypeStopRestartScenarios(backing = 
   }
 
   import PublishedTableStop._
-  Seq("fresh-after", "before", "after").foreach { point =>
+  Seq("fresh-before", "fresh-after", "before", "after").foreach { point =>
     it(s"routes a cold first-publication probe at $point without modifying the destination") {
       val root = Files.createTempDirectory(Paths.get("target").toAbsolutePath, "pub-probe-")
       val view = viewName(root)
@@ -160,7 +162,22 @@ class PublishedTableRestartCdfSpec extends RetypeStopRestartScenarios(backing = 
           cold.getAs[String]("reason") shouldBe "public_relation_missing"
           cold.getAs[String]("target_table_id") shouldBe null
         }
-        val initial = if (point == "fresh-after") {
+        val staged = if (point == "fresh-before") {
+          val id = spark.sessionState.sqlParser.parseTableIdentifier(out)
+          val log =
+            DeltaLog.forTable(spark, new org.apache.hadoop.fs.Path(spark.sessionState.catalog.defaultTablePath(id)))
+          log.update().version shouldBe -1L
+          val fs = log.dataPath.getFileSystem(log.newDeltaHadoopConf())
+          val files = fs
+            .listStatus(log.dataPath)
+            .iterator
+            .filter(status => status.isFile && status.getPath.getName.endsWith(".parquet"))
+            .map(_.getPath)
+            .toVector
+          files should not be empty
+          files
+        } else Vector.empty
+        val initial = if (point.startsWith("fresh-")) {
           MvCatalog.relationExists(spark, out) shouldBe false
           None
         } else {
@@ -169,6 +186,15 @@ class PublishedTableRestartCdfSpec extends RetypeStopRestartScenarios(backing = 
           Some((cut, spark.table(out).inputFiles.toSet))
         }
         spark.sql(ddl).collect()
+        if (point.startsWith("fresh-")) snapshot(spark).version shouldBe 0L
+        if (staged.nonEmpty) {
+          val activeFiles =
+            snapshot(spark).allFiles.collect().map(add => new org.apache.hadoop.fs.Path(add.path).getName).toSet
+          staged.foreach { path =>
+            path.getFileSystem(spark.sessionState.newHadoopConf()).exists(path) shouldBe true
+            activeFiles should not contain path.getName
+          }
+        }
         initial.foreach { case (cut, files) =>
           val published = snapshot(spark)
           published.metadata.id shouldBe cut.metadata.id
