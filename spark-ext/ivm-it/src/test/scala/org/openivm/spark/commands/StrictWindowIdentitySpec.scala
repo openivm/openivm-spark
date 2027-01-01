@@ -145,11 +145,12 @@ class StrictWindowIdentitySpec extends IvmParitySpecBase("strict-window-identity
     val frozen  = meta.querySql
     val initial = DeltaTableVersion.requireSnapshot(spark, meta.location)
     sql("ALTER TABLE swi_evolve ADD COLUMNS (extra INT FIRST)")
-    sql("ALTER TABLE swi_evolve ALTER COLUMN v FIRST")
     sql("EXPLAIN CREATE MATERIALIZED VIEW " + tail).head().getString(0) should include("\"eligible\":true")
     sql("CREATE MATERIALIZED VIEW IF NOT EXISTS " + tail)
       .head()
       .getAs[String]("outcome") shouldBe "create_already_exists"
+    sql("ALTER TABLE swi_evolve ALTER COLUMN v FIRST")
+    command("swi_evolve_mv", body).withCompletedWindowOrder(spark).originalQueryText shouldBe frozen
     sql("CREATE OR REPLACE MATERIALIZED VIEW " + tail)
     meta.querySql shouldBe frozen
     DeltaTableVersion.requireSnapshot(spark, meta.location).metadata.id shouldBe initial.metadata.id
@@ -190,7 +191,7 @@ class StrictWindowIdentitySpec extends IvmParitySpecBase("strict-window-identity
     }
     write("(1,1,'-0.0'),(1,1,'0.0'),(2,1,'-0.0'),(2,1,'0.0')")
     val body = "SELECT k,t,x,s FROM (SELECT *,row_number() OVER(PARTITION BY k ORDER BY t) rn FROM " +
-      "(SELECT k,t,IF(k=2,0D,cast(v AS DOUBLE)) x, named_struct('value',cast(v AS FLOAT)) s FROM swi_zero) z) r WHERE rn=1"
+      "(SELECT k,t,IF(k=2,cast(0 AS DOUBLE),cast(v AS DOUBLE)) x, named_struct('value',cast(v AS FLOAT)) s FROM swi_zero) z) r WHERE rn=1"
     sql("CREATE MATERIALIZED VIEW swi_zero_mv REFRESH POLICY INCREMENTAL STRICT AS " + body)
     def signs() =
       sql("SELECT k, CAST(x AS STRING), CAST(s.value AS STRING) FROM swi_zero_mv ORDER BY k").collect().toSeq
