@@ -228,9 +228,11 @@ private[commands] object SourceFingerprint {
         )
         was = SourceColumns.readOnly(StatementSnapshots.at(end.deltaLog, start).schema, Some(columns))
         now = SourceColumns.readOnly(end.schema, Some(columns))
-        if MvCatalog.schemaStructure(was) != MvCatalog.schemaStructure(now)
+        if !was.fieldNames.sameElements(now.fieldNames)
         if was.fields.map(f => f.name -> f).toMap == now.fields.map(f => f.name -> f).toMap
-        if MvCatalog.schemaStructure(now) == MvCatalog.schemaStructure(SourceColumns.readOnly(schema, Some(columns)))
+        if SourceColumns.withoutFieldMetadata(now) == SourceColumns.withoutFieldMetadata(
+          SourceColumns.readOnly(schema, Some(columns))
+        )
         if DeltaCommitClassifier.checkedOverwrite(end, start) != BatchVerdict.Replace
       } yield was
       source -> compatible.getOrElse(schema)
