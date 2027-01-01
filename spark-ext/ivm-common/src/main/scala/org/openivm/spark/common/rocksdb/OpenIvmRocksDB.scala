@@ -672,8 +672,8 @@ final class OpenIvmRocksDB(
   // has made it durable, because a power loss could still drop it while later commits survive.
   @volatile private var unconfirmedManifest: Option[Path] = None
   private var manifestsParentSynced                       = false
-  // The undo of a batch that could not be rolled back. Recovery would apply it over every later commit, so no commit
-  // may follow until it has been applied.
+  // The undo of a batch that could not be rolled back. Until it has been applied, a read could see part of the batch,
+  // and a later recovery would apply it over newer commits.
   @volatile private var unappliedUndo = false
 
   private def cf(name: String): ColumnFamilyHandle =
@@ -1488,7 +1488,11 @@ final class OpenIvmRocksDB(
       case _ => OpenIvmStateBarrier.withDbOperation(normalizedDbPath) { withNativeHandleUnderBarrier(operation)(body) }
     }
 
-  private def withNativeHandleUnderBarrier[A](operation: String)(body: => A): A = {
+  private def withNativeHandleUnderBarrier[A](operation: String)(run: => A): A = {
+    def body: A = {
+      resolveUnappliedUndo()
+      run
+    }
     if (!OpenIvmRocksDBTelemetry.isActive && !OpenIvmMetrics.enabled) {
       return withWriteLock {
         if (closed) {
@@ -1598,7 +1602,6 @@ final class OpenIvmRocksDB(
 
   def withBatch[A](f: WriteBatch => A): Long = withNativeHandle("with_batch") {
     resolveUnconfirmedManifest()
-    resolveUnappliedUndo()
     val batch = new WriteBatch()
     val stats = new BatchStats
     activeBatchStats.set(stats)
@@ -1839,7 +1842,7 @@ final class OpenIvmRocksDB(
 
   private[rocksdb] def withCheckpointIdentity[A](body: OpenIvmCheckpointReuse.Identity => A): Option[A] =
     withWriteLock {
-      if (closed || conf.multiProcess || dbHandle == null) None
+      if (closed || conf.multiProcess || dbHandle == null || unappliedUndo) None
       else
         OpenIvmCheckpointReuse
           .readIdentity {
@@ -1903,7 +1906,7 @@ final class OpenIvmRocksDB(
     try {
       if (closed || dbHandle == null) Left("not_open")
       else if (conf.multiProcess) Left("multi_process")
-      else if (activeBatchStats.get() != null) Left("write_in_progress")
+      else if (activeBatchStats.get() != null || unappliedUndo) Left("write_in_progress")
       else {
         try {
           Right(withSession {

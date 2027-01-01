@@ -289,7 +289,7 @@ class OpenIvmRocksDBMemorySpec extends AnyFunSpec with Matchers {
     }
   }
 
-  it("accepts no commit over a batch it could not roll back") {
+  it("serves no read or commit over a batch it could not roll back") {
     val root                      = Files.createTempDirectory("openivm-rocks-rollback-error-")
     val conf                      = OpenIvmRocksDBConf.default.copy(maxWriteBatchBytes = 1024L)
     def key(id: Int): Array[Byte] = RocksDBCodec.utf8(f"$id%04d")
@@ -333,8 +333,10 @@ class OpenIvmRocksDBMemorySpec extends AnyFunSpec with Matchers {
       })
       stopped.getSuppressed.map(_.getClass) shouldBe Array(classOf[RocksDBException])
       def commit(): Long = store.withBatch(batch => store.put(batch, "scan", key(0), value(64)))
-      intercept[RocksDBException](commit()).getStatus.getCode shouldBe Status.Code.Corruption
+      for (use <- Seq(() => store.get("scan", key(1)), () => commit()))
+        intercept[RocksDBException](use()).getStatus.getCode shouldBe Status.Code.Corruption
       damaged.foreach { case (file, offset) => flipByte(file, offset) }
+      (0 until 64).foreach(id => store.get("scan", key(id)).exists(_.sameElements(value(id))) shouldBe true)
       commit()
       store.close()
       val reopened = new OpenIvmRocksDB(root.toString, conf, Seq("scan"))
