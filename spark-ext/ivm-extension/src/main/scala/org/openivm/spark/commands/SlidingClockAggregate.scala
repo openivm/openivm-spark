@@ -75,7 +75,14 @@ private[commands] object SlidingClockAggregate extends PredicateHelper {
             case _ => false
           }
           val (fixed, moving) = splitConjunctivePredicates(predicate).partition(fixedFilter)
-          val bounds = moving.collect {
+          val rowFirst = moving.map {
+            case LessThan(left, row: Attribute)           => GreaterThan(row, left)
+            case LessThanOrEqual(left, row: Attribute)    => GreaterThanOrEqual(row, left)
+            case GreaterThan(left, row: Attribute)        => LessThan(row, left)
+            case GreaterThanOrEqual(left, row: Attribute) => LessThanOrEqual(row, left)
+            case other                                    => other
+          }
+          val bounds = rowFirst.collect {
             case b: BinaryComparison
                 if (b.isInstanceOf[GreaterThan] || b.isInstanceOf[GreaterThanOrEqual] ||
                   b.isInstanceOf[LessThan] || b.isInstanceOf[LessThanOrEqual]) && b.left.isInstanceOf[Attribute] &&
