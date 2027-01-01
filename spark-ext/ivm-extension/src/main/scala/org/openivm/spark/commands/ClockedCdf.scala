@@ -11,7 +11,7 @@ import org.apache.spark.sql.delta.{DeltaLog, Snapshot}
 import org.apache.spark.sql.delta.files.TahoeFileIndex
 import org.apache.spark.sql.execution.{FileSourceScanExec, SQLExecution}
 import org.apache.spark.sql.execution.columnar.InMemoryRelation
-import org.apache.spark.sql.functions.{col, expr}
+import org.apache.spark.sql.functions.{col, expr, lit, sum}
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
 import org.apache.spark.sql.types.{DataType, StructType, TimestampType}
 import org.openivm.spark.common._
@@ -291,7 +291,16 @@ private[commands] object ClockedCdf {
     def columns(frame: DataFrame) = frame.schema.fields.map(f => f.name -> f.dataType).toSeq
     require(sameColumns(columns(actual), columns(expected)), "Cannot verify a changed clocked baseline schema")
     val (left, right) = (FloatingPointBits.comparable(actual), FloatingPointBits.comparable(expected))
-    nonEmpty(left.exceptAll(right).union(right.exceptAll(left)))
+    val names         = left.columns.indices.map(i => s"openivm_compare_$i")
+    val sign          = "openivm_compare_sign"
+    val net           = "openivm_compare_net"
+    // Rename by position so a user column cannot collide with the signed count.
+    val signed = left
+      .toDF(names: _*)
+      .withColumn(sign, lit(1L))
+      .union(right.toDF(names: _*).withColumn(sign, lit(-1L)))
+    val difference = signed.groupBy(names.map(col): _*).agg(sum(col(sign)).as(net)).where(col(net) =!= lit(0L))
+    nonEmpty(difference)
   }
 
   /** Whether `difference`, rows a proof derives from tables, has any. Cached rows prove nothing about the tables. */
