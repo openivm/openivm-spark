@@ -13,7 +13,7 @@ import org.apache.spark.sql.delta.{
   OptimisticTransaction,
   Snapshot
 }
-import org.apache.spark.sql.delta.actions.{Action, CommitInfo, Metadata, Protocol}
+import org.apache.spark.sql.delta.actions.{Action, CommitInfo, DomainMetadata, Metadata, Protocol}
 import org.openivm.spark.analyzer.DeltaWriteTransactions
 import org.openivm.spark.common.{
   DeltaTableVersion,
@@ -102,6 +102,46 @@ private[commands] final class CreateRecoveryProof(
             stage(this, actions, token, version)
         }
     }(body)
+  }
+
+  /** Install only the native schema declaration into an unclaimed, directory-only target. No Parquet is
+    * written until the pending declaration commits, so another lost driver at v0 still leaves only directories.
+    */
+  def declareEmpty(template: Snapshot, token: String): Unit = {
+    require(template.version == 0L && template.metadata.configuration.get(CreateCommitReceipt.TokenKey).contains(token))
+    val actions = template.deltaLog.getChanges(0L, failOnDataLoss = true).take(1).toList match {
+      case List((0L, entries)) => entries
+      case _                   => throw new IllegalStateException("Missing private schema declaration")
+    }
+    require(
+      actions.forall {
+        case _: CommitInfo | _: Metadata | _: Protocol => true
+        case d: DomainMetadata                         => d.domain == "delta.clustering"
+        case _                                         => false
+      },
+      "Unexpected action in a private schema declaration"
+    )
+    val log  = DeltaLog.forTable(spark, new Path(location))
+    val base = log.update()
+    require(
+      base.version == -1L && ReservedCreate.emptyTarget(spark, log.dataPath),
+      "Declared CREATE target was claimed"
+    )
+    val txn = new OpenIvmPrecommitTransaction(log, None, base) {
+      override protected def stageCommit(version: Long, changes: Seq[Action]): Unit = {
+        require(
+          version == 0L && ReservedCreate.emptyTarget(spark, deltaLog.dataPath),
+          "Declared CREATE target was claimed"
+        )
+        stage(this, changes, token, version)
+      }
+    }
+    txn.updateMetadataForNewTable(template.metadata)
+    txn.updateProtocol(template.protocol)
+    txn.commit(
+      actions.collect { case d: DomainMetadata => d },
+      DeltaOperations.CreateTable(txn.metadata, isManaged = false)
+    )
   }
 
   def finishDeclaredLoad(target: Snapshot, replay: Option[DataFrame]): CreateCommitReceipt = {
