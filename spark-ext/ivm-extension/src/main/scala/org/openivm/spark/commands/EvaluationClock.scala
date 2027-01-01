@@ -45,11 +45,14 @@ private[spark] object EvaluationClock {
   def scoped[A](spark: SparkSession)(body: => A): A = {
     val previous = pinned
     val pin = spark.conf.getOption(InstantKey).map { value =>
-      val at = Try(Instant.parse(value))
-        .getOrElse(
-          throw new IllegalArgumentException(s"$InstantKey requires an ISO-8601 instant, got '$value'")
-        )
-        .truncatedTo(ChronoUnit.MICROS)
+      val at =
+        if (value == "application") Instant.ofEpochMilli(spark.sparkContext.startTime)
+        else
+          Try(Instant.parse(value))
+            .getOrElse(
+              throw new IllegalArgumentException(s"$InstantKey requires an ISO-8601 instant or 'application', got '$value'")
+            )
+            .truncatedTo(ChronoUnit.MICROS)
       val maxAge = Try(spark.conf.get(MaxAgeKey, "3600").toLong).toOption
         .filter(_ > 0L)
         .getOrElse(

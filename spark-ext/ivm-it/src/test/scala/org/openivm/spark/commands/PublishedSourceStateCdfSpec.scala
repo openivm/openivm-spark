@@ -90,7 +90,7 @@ class PublishedSourceStateCdfSpec extends IvmParitySpecBase("published-source-st
     publish("pss_existing_mv", "pss_existing")
     val existing = DeltaTableVersion.registeredDeltaLogOption(spark, "pss_existing").get.update()
     existing.metadata.partitionColumns shouldBe Seq("v")
-    existing.metadata.configuration("delta.checkpointInterval") shouldBe "7"
+    existing.metadata.configuration("delta.checkpointInterval") shouldBe "17"
     assertMvCorrect("pss_existing", body)
   }
 

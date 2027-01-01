@@ -122,7 +122,7 @@ private[commands] object PublishedChanges {
     try {
       val stats = net.agg(min(col(SignColumn))).head()
       if (stats.isNullAt(0)) Nil
-      else if (stats.getLong(0) > 0) txn.writeFiles(NetProjection.expand(net))
+      else if (stats.getLong(0) > 0) PublishedTable.write(txn, NetProjection.expand(net))
       else {
         DeltaLog.assertRemovable(head)
         val canVectorize =
@@ -180,10 +180,10 @@ private[commands] object PublishedChanges {
                 if (vectors)
                   WriteSizing.sized(output, output.queryExecution.optimizedPlan.stats.sizeInBytes, computed = true)
                 else output
-              val actions = txn.writeFiles(sized)
+              val actions = PublishedTable.write(txn, sized)
               require(actions.exists(_.isInstanceOf[AddCDCFile]), "Missing publication change files")
               actions
-            } else txn.writeFiles(replacement)
+            } else PublishedTable.write(txn, replacement)
           retired ++ written
         }
         if (!explicitCdf) dataActions

@@ -6,7 +6,7 @@ import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.{DataFrame, SaveMode, SparkSession}
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.analysis.UnresolvedAttribute
-import org.apache.spark.sql.delta.{DeltaConfigs, DeltaLog, DeltaOperations, OptimisticTransaction, Snapshot}
+import org.apache.spark.sql.delta.{DeltaConfigs, DeltaLog, DeltaOperations, DeltaOptions, OptimisticTransaction, Snapshot}
 import org.apache.spark.sql.delta.actions.{Action, Metadata}
 import org.apache.spark.sql.delta.clustering.ClusteringMetadataDomain
 import org.apache.spark.sql.delta.schema.SchemaUtils
@@ -140,16 +140,13 @@ private[commands] object PublishedTable {
       declaration: CreateMaterializedViewCommand,
       schema: StructType,
       id: String,
-      stamp: Map[String, String]
+      props: Map[String, String]
   ): Seq[Action] = {
-    // Only the declaration belongs to the reader table, not the backing table's internal features or receipts.
-    val declared = declaration.properties.filter(_._1.toLowerCase(java.util.Locale.ROOT).startsWith("delta."))
-    val props = DeltaConfigs.validateConfigurations(declared)
     val clusters = declaration.clusterColumns
     val features = if (clusters.nonEmpty) ClusteredTableUtils.getTableFeatureProperties(props) else Map.empty[String, String]
     val partitions = declaration.partitionColumns.map(c => schema.fieldNames.find(_.equalsIgnoreCase(c)).getOrElse(c))
     txn.updateMetadata(
-      Metadata(id = id, schemaString = schema.json, partitionColumns = partitions, configuration = props ++ features ++ stamp)
+      Metadata(id = id, schemaString = schema.json, partitionColumns = partitions, configuration = props ++ features)
     )
     if (clusters.isEmpty) Nil
     else {
@@ -492,20 +489,25 @@ private[commands] object PublishedTable {
           RefreshPolicyTransition.publicSnapshot(spark, meta, schema, PublicOutputNames.of(props), source.version)
         val txn = new OptimisticTransaction(log, None, head)
         txn.readWholeTable()
+        // Use the declaration, not the backing table's engine-managed properties.
+        val declared = declaration.filter(_ => fresh || reclaim).map { cmd =>
+          DeltaConfigs.validateConfigurations(cmd.properties.filter(_._1.toLowerCase(java.util.Locale.ROOT).startsWith("delta.")))
+        }.getOrElse(Map.empty[String, String])
+        val configuration = state ++ declared ++ stamp
         val layout =
-          if (fresh) initialize(txn, declaration.get, rows.schema, props(Destination), stamp)
+          if (fresh) initialize(txn, declaration.get, rows.schema, props(Destination), configuration)
           else if (rewriteSchema)
-            overwriteSchema(spark, txn, head, projectedSchema(rows.schema, head.metadata.schema), state ++ stamp)
+            overwriteSchema(spark, txn, head, projectedSchema(rows.schema, head.metadata.schema), configuration)
           else {
             val schemaString =
               if (schemaChange) projectedSchema(rows.schema, head.metadata.schema).json
               else head.metadata.schemaString
-            txn.updateMetadata(head.metadata.copy(schemaString = schemaString, configuration = state ++ stamp))
+            txn.updateMetadata(head.metadata.copy(schemaString = schemaString, configuration = configuration))
             Nil
           }
         val actions: Seq[Action] =
           if (first || previous == source.version) Nil
-          else if (fresh) layout ++ txn.writeFiles(rows)
+          else if (fresh) layout ++ write(txn, rows)
           else if (rewriteSchema) layout ++ replace(txn, rows)
           else if (retake)
             PublishedChanges.actions(
@@ -570,8 +572,15 @@ private[commands] object PublishedTable {
     }
   }
 
+  def write(txn: OptimisticTransaction, rows: DataFrame): Seq[Action] = {
+    val options = txn.metadata.configuration.get("delta.parquet.vorder.enabled").map { enabled =>
+      new DeltaOptions(Map("parquet.vorder.enabled" -> enabled), rows.sparkSession.sessionState.conf)
+    }
+    txn.writeFiles(rows, options)
+  }
+
   def replace(txn: OptimisticTransaction, rows: => DataFrame): Seq[Action] = {
     DeltaLog.assertRemovable(txn.snapshot)
-    txn.filterFiles().map(_.remove) ++ txn.writeFiles(rows)
+    txn.filterFiles().map(_.remove) ++ write(txn, rows)
   }
 }

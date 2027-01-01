@@ -95,9 +95,10 @@ REFRESH MATERIALIZED VIEW dbo.daily_totals_mv;
 ```
 
 CREATE publishes the initial snapshot. A new table inherits the declared
-`PARTITIONED BY` or `CLUSTER BY` and `delta.*` properties. An existing table
-keeps its own layout. **Set `openivm.publish.replace` only to authorize
-replacing existing contents**; omit it to require matching rows and schema.
+`PARTITIONED BY` or `CLUSTER BY`. An existing table keeps its layout. Both new
+and replacement tables use the declared `delta.*` options, including Fabric V-Order.
+**Set `openivm.publish.replace` only to authorize replacing existing contents**;
+for a parity-only takeover, supply the UUID and version as shown below.
 
 An incremental refresh applies the changed rows and its receipt in one Delta
 commit, keeping the table ID and location. Delta may rewrite affected files.
@@ -149,7 +150,7 @@ version, `SHOW OPENIVM REFRESH ELIGIBILITY` returns `lifecycle_required` with
 Repeat the identical CREATE IF NOT EXISTS to finish publication before REFRESH.
 Each takeover records `openivm.publication.originalVersion` for Delta RESTORE
 (subject to retention) and `openivm.publication.reason=replace_takeover`.
-A concurrent destination change refuses the commit. Schema/type/location checks
+A concurrent destination change refuses the commit. Location checks
 and a still-registered publisher's ownership still refuse; the default remains parity-only.
 After an OpenIVM DROP, a new CREATE with `openivm.publish.replace=true` may
 reclaim the retained table when its previous generation is no longer registered.
@@ -3593,6 +3594,7 @@ example, the run's UTC start time) in each session before CREATE, EXPLAIN
 CREATE or REFRESH. Clear it after the run. Only clocks OpenIVM binds use
 this instant, at microsecond precision; ordinary Spark SQL is unaffected.
 `evaluation_clock.pinned` in refresh evidence identifies a matching pin.
+Set the same key to `application` in Spark configuration to pin all sessions to the Spark application start time instead.
 The command rejects future pins and pins at least
 `spark.openivm.evaluationClock.maxAgeSeconds` old (default 3600 seconds).
 REFRESH rejects a pin earlier than the view's recorded clock. Without a
