@@ -8,6 +8,7 @@ import org.apache.spark.sql.catalyst.expressions.{
   Attribute,
   AttributeMap,
   CurrentDate,
+  Exists,
   Expression,
   Explode,
   Generator,
@@ -562,7 +563,19 @@ private[commands] object AppendOnlyProjection {
         )
         other.mapChildren(bind(_, scope))
     }
-    val plan = bind(parser.parsePlan(sql), Set.empty)
+    // mapChildren does not enter a projected EXISTS. Bind its lookup to the same locked input as the
+    // outer query. Leave self-correlations to Spark so inner and outer attributes have distinct IDs.
+    val plan = bind(parser.parsePlan(sql), Set.empty) match {
+      case p: Project if !collected && rebound.nonEmpty =>
+        p.transformExpressionsDown { case e: Exists =>
+          e.plan.collect { case r: UnresolvedRelation => r.multipartIdentifier } match {
+            case Seq(name) if plans.contains(name) && !rebound.contains(name) =>
+              e.withNewPlan(bind(e.plan, Set.empty))
+            case _ => e
+          }
+        }
+      case other => other
+    }
     if (rebound.isEmpty || (collected && rebound.size != snapshotAliases.size)) None
     else Some(StreamingDatasetAccess.ofRows(spark, plan).queryExecution.analyzed)
   } catch {

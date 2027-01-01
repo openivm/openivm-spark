@@ -201,17 +201,20 @@ class SkipListedStoppedRefreshSpec extends StrictRefreshLagSpecBase("skip-listed
     log.getSnapshotAt(recorded).allFiles.collect().map(_.path).filterNot(live).toSeq
   }
 
-  // Runs `body` with each MERGE rewriting the files it changes rather than marking rows in deletion vectors.
-  private def withMergeRewrites[T](body: => T): T = {
+  // Runs `body` with each MERGE keeping deletion vectors (true) or rewriting the files it changes (false). Set
+  // explicitly, a small target's MERGE also keeps this choice instead of the small-target copy-on-write.
+  private def withMergeVectors[T](persistent: Boolean)(body: => T): T = {
     val key = "spark.databricks.delta.merge.deletionVectors.persistent"
-    spark.conf.set(key, "false")
+    spark.conf.set(key, persistent.toString)
     try body
     finally spark.conf.unset(key)
   }
 
+  private def withMergeRewrites[T](body: => T): T = withMergeVectors(persistent = false)(body)
+
   it("restores and replays a view whose retained chain the lost publication held, keeping its skipped DELETE") {
     val view                       = "slrc_latest"
-    val (create, oracle, recorded) = lostChain("slrc", view)
+    val (create, oracle, recorded) = withMergeVectors(persistent = true)(lostChain("slrc", view))
     // Its keyed replace kept deletion vectors, so VACUUM finds no file of the recorded version to remove.
     retired(meta(view).location, recorded) shouldBe empty
 

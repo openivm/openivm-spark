@@ -1445,8 +1445,7 @@ private[commands] object DeltaInputRefresh extends Logging {
           superseded.nonEmpty
         case _ => unprovenRows
       }
-    // A proven write above publishes only its sealed cut, not the later source head. Check consent for new work
-    // before any rebuild or reclamation, from the cursor that is actually being advanced.
+    // Recover the sealed cut before checking consent for later changes, still before any rebuild or reclamation.
     val checked = reviewed
       .map(_.checked)
       .getOrElse(DeltaInputs.checkResets(spark, meta, query, pinned, positions, winner, profile, resume))

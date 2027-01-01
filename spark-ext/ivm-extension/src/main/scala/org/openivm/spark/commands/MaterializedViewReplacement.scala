@@ -239,6 +239,7 @@ private[spark] object MaterializedViewReplacement extends Logging {
     val conf             = spark.sessionState.newHadoopConf()
     val fs               = dest.getFileSystem(conf)
     val managed          = props(KindManaged).toBoolean
+    val plainIngress     = props.contains(PlainIngress)
     require(
       props(KindWitness).toBoolean == StreamingDependencyWitness.configured(spark),
       "Restore the original witness configuration before resuming this replacement"
@@ -257,11 +258,6 @@ private[spark] object MaterializedViewReplacement extends Logging {
         ) && pending.lastVersion == receipt.commits.size - 1L,
       "Invalid table-to-view replacement journal"
     )
-    def checkpoint(): Unit = {
-      val sync = org.openivm.spark.common.rocksdb.OpenIvmStateSync
-      if (sync.publicationBinding(spark).destination.nonEmpty)
-        require(sync.publishWithinCommand(spark, 900000L), "Cannot checkpoint table-to-view replacement")
-    }
     val identity = org.openivm.spark.common.StreamingDependencyCatalog.materializedIdentity(metaName(pending.name))
     def verifyOld(table: TableIdentifier, path: String): Unit = {
       DeltaLog.invalidateCache(spark, new Path(path))
@@ -272,7 +268,7 @@ private[spark] object MaterializedViewReplacement extends Logging {
         s"Unverified table ${sqlIdent(table)}; quarantine $qName must be preserved"
       )
       validateCatalogRegistration(spark, table, path, requireExists = true, expectedTableId = Some(oldId))
-      if (!props.contains(PlainIngress)) {
+      if (!plainIngress) {
         if (table != q || !StreamingDependencyWitness.hasMovedGeneration(spark, identity, oldPath, oldId))
           StreamingDependencyWitness.requireNativeGeneration(spark, path, oldId)
       } else
@@ -290,7 +286,9 @@ private[spark] object MaterializedViewReplacement extends Logging {
           e
         )
     }
-    checkpoint()
+    val sync = org.openivm.spark.common.rocksdb.OpenIvmStateSync
+    if (sync.publicationBinding(spark).destination.nonEmpty)
+      require(sync.publishWithinCommand(spark, 900000L), "Cannot checkpoint table-to-view replacement")
     CommandConcurrencyInjection.kindPoint("prepared")
     if (!fs.exists(dest)) {
       require(!SessionCatalogLookup.tableExists(spark, backing), s"Backing ${sqlIdent(backing)} was claimed")
@@ -332,7 +330,7 @@ private[spark] object MaterializedViewReplacement extends Logging {
     if (registered(q).isEmpty && !registered(public).exists(installedWrapper)) {
       if (props.contains(StaleMaterializedRegistration.Detached) && registered(public).isEmpty)
         spark.sql(createCatalogRegistrationSql(public, oldPath))
-      if (props.contains(PlainIngress))
+      if (plainIngress)
         require(
           plainTarget(spark, public, Some(pending)) == PlainTarget(oldPath, oldId, base),
           s"Plain target changed before quarantine $qName"
@@ -350,7 +348,7 @@ private[spark] object MaterializedViewReplacement extends Logging {
     CommandConcurrencyInjection.kindPoint("wrapped")
     if (registered(q).nonEmpty) {
       verifyQuarantine()
-      if (!props.contains(PlainIngress))
+      if (!plainIngress)
         StreamingDependencyWitness.preserveQuarantinedChildren(
           spark,
           identity,
@@ -363,7 +361,7 @@ private[spark] object MaterializedViewReplacement extends Logging {
       verifyQuarantine()
       spark.sql(s"DROP TABLE $qName")
     }
-    if (!props.contains(PlainIngress) && StreamingDependencyWitness.configured(spark))
+    if (!plainIngress && StreamingDependencyWitness.configured(spark))
       require(
         StreamingDependencyWitness.hasMovedGeneration(spark, identity, oldPath, oldId),
         s"Quarantine $qName lost its native ownership proof; preserve journal"

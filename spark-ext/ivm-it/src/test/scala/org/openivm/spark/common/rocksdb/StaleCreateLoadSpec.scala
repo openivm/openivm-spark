@@ -160,14 +160,11 @@ abstract class StaleCreateLoadScenarios(fabric: Boolean)
           dbtCreate("scl.base_mv", query.replace("SUM(v)", "SUM(v * 2)"))
         }
         deltaId(data) shouldBe load
-        val actual = spark.read.format("delta").load(data.toString).select("k", "n", "s")
-        val expected = sql(
-          "SELECT 1 AS k, CAST(2 AS BIGINT) AS n, CAST(30 AS BIGINT) AS s " +
-            "UNION ALL SELECT 2, CAST(1 AS BIGINT), CAST(30 AS BIGINT) " +
-            "UNION ALL SELECT 3, CAST(1 AS BIGINT), CAST(5 AS BIGINT)"
+        assertMvCorrect(
+          s"delta.`$data`",
+          "SELECT k, CAST(n AS BIGINT) AS n, CAST(s AS BIGINT) AS s " +
+            "FROM VALUES (1, 2, 30), (2, 1, 30), (3, 1, 5) AS expected(k, n, s)"
         )
-        actual.exceptAll(expected).count() shouldBe 0L
-        expected.exceptAll(actual).count() shouldBe 0L
       }
       rebuilt("scl.base_mv", query, load)
       sql(s"INSERT INTO $src VALUES (7, 2), (9, 90)")

@@ -52,6 +52,18 @@ class FixedDurationAddSpec extends IvmParitySpecBase("fixed-duration") with CdfM
     }
   }
 
+  it("keeps literal anchors exact on fixed offsets and delegates calendar shifts to Spark") {
+    for (zone <- Seq("UTC", "+05:30", "America/New_York")) inZone(zone) {
+      val before = spark.sql(
+        s"SELECT k, unix_micros(timestampadd(HOUR, q, TIMESTAMP '2026-03-08 01:00:00.123456')) u FROM ($source)"
+      )
+      val after = FixedDurationAdd(before)
+      assert((before eq after) == (zone == "America/New_York"))
+      assert(after.schema == before.schema)
+      assert(after.collect().toSeq.sortBy(_.getInt(0)) == before.collect().toSeq.sortBy(_.getInt(0)))
+    }
+  }
+
   it("preserves timestamp overflow and does not specialize calendar or local-time expressions") {
     inZone("UTC") {
       val t     = spark.sql(s"SELECT timestampadd(HOUR, 1, t) FROM ($source) WHERE k = 7")

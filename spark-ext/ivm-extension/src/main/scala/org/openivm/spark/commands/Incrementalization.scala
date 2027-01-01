@@ -177,7 +177,13 @@ private[spark] object Incrementalization {
         )
       )
     else if (reason == MvCommandHelper.WholeAggregateOperatorReason) clocks :+ wholeAggregateOperator
-    else if (reason == MvCommandHelper.SeveralAntiJoinsReason) clocks :+ severalAntiJoins(SemiJoins.antiJoins(analyzed))
+    // Native serialization can refuse the plan before it returns SIMPLE_PROJECTION.
+    // Keep the actionable diagnosis for the same unsupported outer-join pattern.
+    else if (
+      reason == MvCommandHelper.SeveralAntiJoinsReason ||
+      (reason == "compile_failed" && !allowMultipleAntiJoins && SemiJoins.antiJoins(analyzed) > 1)
+    )
+      clocks :+ severalAntiJoins(SemiJoins.antiJoins(analyzed))
     else {
       val specific =
         if (reason == MvCommandHelper.OuterJoinNullTestReason)

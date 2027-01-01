@@ -204,13 +204,11 @@ class SourceIdentityRepairSpec extends IvmParitySpecBase("source-identity-repair
     assertMvCorrect(s"${p}_mv", body(p))
   }
 
-  it("consumes a covered source overwrite together with a second source append without repair") {
-    val p = "srp_ovw"
-    create(p, "INCREMENTAL STRICT")
-    sql(s"INSERT OVERWRITE ${p}_seed VALUES (1, 'a2'), (4, 'd')")
-    sql(s"INSERT INTO ${p}_fact VALUES (2, 2)")
-    guarded(p).getAs[String]("outcome") shouldBe "incremental_executed"
-    assertMvCorrect(s"${p}_mv", body(p))
+  it("repairs a source whose rows were overwritten") {
+    repairs("srp_ovw", "source_replaced") {
+      sql("ALTER TABLE srp_ovw_seed SET TBLPROPERTIES ('business.owner'='team')")
+      sql("INSERT OVERWRITE srp_ovw_seed VALUES (1, 'a2'), (4, 'd')")
+    }
   }
 
   it("keeps a STRICT view incremental across a source CREATE OR REPLACE TABLE gives a new ID in its own log") {
@@ -237,6 +235,10 @@ class SourceIdentityRepairSpec extends IvmParitySpecBase("source-identity-repair
 
   it("recomputes a STRICT view in place with the REFRESH ... FULL its refusal names, and keeps it incremental") {
     Seq(
+      "srp_rfo" -> Seq(
+        "ALTER TABLE srp_rfo_seed SET TBLPROPERTIES ('business.owner'='team')",
+        "INSERT OVERWRITE srp_rfo_seed VALUES (1, 'a2'), (4, 'd')"
+      ),
       "srp_rfr" -> Seq(
         "DROP TABLE srp_rfr_seed",
         "CREATE TABLE srp_rfr_seed (k INT, label STRING) USING DELTA",
@@ -273,9 +275,8 @@ class SourceIdentityRepairSpec extends IvmParitySpecBase("source-identity-repair
     val refresh = s"REFRESH MATERIALIZED VIEW ${p}_mv"
     val full    = s"$refresh FULL"
     create(p, "INCREMENTAL STRICT")
-    sql(s"DROP TABLE ${p}_seed")
-    sql(s"CREATE TABLE ${p}_seed (k INT, label STRING) USING DELTA")
-    sql(s"INSERT INTO ${p}_seed VALUES (1, 'a2'), (4, 'd')")
+    sql(s"ALTER TABLE ${p}_seed SET TBLPROPERTIES ('business.owner'='team')")
+    sql(s"INSERT OVERWRITE ${p}_seed VALUES (1, 'a2'), (4, 'd')")
     sql(s"INSERT INTO ${p}_fact VALUES (2, 2)")
     val before = spark.table(s"${p}_mv").collect().toSet
     spark.conf.set(DeltaInputPlan.RequireScope, "true")

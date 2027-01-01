@@ -120,9 +120,6 @@ private[openivm] object OpenIvmStateBarrier {
         else Right(active)
       }
 
-    def excludedStores(since: Long, metadata: Map[String, Option[MvMetadata]]): Option[Set[String]] =
-      exclusionDecision(since, metadata).toOption
-
     def hasActiveScopes: Boolean    = mutationMonitor.synchronized(activeScopes.nonEmpty)
     def hasSelectiveScopes: Boolean = mutationMonitor.synchronized(activeScopes.exists(_.selective))
     def activeStores: Set[String]   = mutationMonitor.synchronized(activeScopes.iterator.flatMap(_.stores).toSet)
@@ -1047,13 +1044,6 @@ private[openivm] object OpenIvmStateBarrier {
       metadata: Map[String, Option[MvMetadata]]
   ): Either[String, Set[String]] =
     forRoot(root(spark)).exclusionDecision(since, metadata)
-
-  private[rocksdb] def excludedStores(
-      spark: SparkSession,
-      since: Long,
-      metadata: Map[String, Option[MvMetadata]]
-  ): Option[Set[String]] =
-    exclusionDecision(spark, since, metadata).toOption
 
   private[rocksdb] def committedCut(spark: SparkSession, generation: Long): Unit =
     forRoot(root(spark)).committedCut(generation)

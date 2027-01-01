@@ -12,7 +12,7 @@ import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 import scala.collection.mutable
 
-/** A view of 110000 rows under a composite key, of which a refresh replaces a few, or most, through a MERGE. */
+/** A view of 110000 rows under a composite key, of which a refresh replaces a few, or many, through a MERGE. */
 class LeftJoinMergeStoredKeysCdfSpec extends IvmParitySpecBase("left-join-merge-stored-keys") with CdfMode {
   override protected def extraSparkConf: Map[String, String] =
     Map(
@@ -128,14 +128,20 @@ class LeftJoinMergeStoredKeysCdfSpec extends IvmParitySpecBase("left-join-merge-
     val moved = refresh()
     moved.joins.forall(identity) shouldBe true
 
-    // The default member changes the rows of every owner without a match. A map of one word for each of these keys
-    // is longer than a predicate may be, so they share the widest map that fits.
+    // Four owners in ten get a match. A map of one word for each of these keys is longer than a predicate may be, so
+    // they share the widest map that fits.
+    sql("INSERT INTO ljm_matches SELECT CAST(id AS INT), 20 FROM range(100, 4500)")
+    val many = refresh()
+    many.steps should contain key "left_join_slice_merge"
+    many.steps("left_join_execution_scope") should startWith("scope=affected_keys;changed_keys=44000;")
+    many.joins should not be empty
+    many.joins.forall(identity) shouldBe true
+
+    // The default member changes the rows of the others, which are most of the view, so no MERGE reads it.
     sql("UPDATE ljm_households SET hkey = 8 WHERE household = -1")
     val most = refresh()
-    most.steps should contain key "left_join_slice_merge"
-    most.steps("left_join_execution_scope") should startWith("scope=affected_keys;changed_keys=1099")
-    most.joins should not be empty
-    most.joins.forall(identity) shouldBe true
+    most.steps("left_join_whole_view") should startWith("by=owners;written=true;")
+    most.joins shouldBe empty
 
     sql(s"REFRESH MATERIALIZED VIEW $view EXPECT QUERY HASH '$hash' IF EXISTS")
       .head()

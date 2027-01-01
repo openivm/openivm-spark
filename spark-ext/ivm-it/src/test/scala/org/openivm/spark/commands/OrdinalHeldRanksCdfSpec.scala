@@ -179,11 +179,17 @@ class OrdinalHeldRanksCdfSpec extends IvmParitySpecBase("ordinal-held-ranks") wi
     left.keySet shouldBe Set(Some(3), Some(7), Some(8), Some(10), Some(11))
     left(Some(3)) shouldBe Seq("delete:5:cy:3.0", "insert:5:cyd:3.0")
     left(Some(7)) shouldBe Seq("delete:9:gus:7.0")
+    steps("moved_members", "ordinal_suffix_only") shouldBe 0
     // The NULL key sorts first, so every rank follows it.
     sql("DELETE FROM moved_profiles WHERE id IS NULL")
     val shifted = refreshed("moved_profiles", "moved_members", held = false)
+    steps("moved_members", "ordinal_suffix_only") shouldBe 1
     shifted.keySet shouldBe
       Set(None, Some(-2147483648), Some(1), Some(2), Some(3), Some(4), Some(5), Some(6), Some(8), Some(10), Some(11))
+    // A change strictly after every stored key must not publish the unchanged prefix.
+    sql("INSERT INTO moved_profiles VALUES (12,'lou',12.0,1)")
+    refreshed("moved_profiles", "moved_members", held = false).keySet shouldBe Set(Some(12))
+    steps("moved_members", "ordinal_suffix_only") shouldBe 2
     // A key that loses a row below the dedupe keeps its one row above it.
     sql("DELETE FROM moved_profiles WHERE id=2 AND seen=1")
     refreshed("moved_profiles", "moved_members", held = true).keySet shouldBe Set(Some(2))

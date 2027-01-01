@@ -117,7 +117,7 @@ private[common] object DeltaMvCatalogBackend extends MvCatalogBackend with Delta
       ensureTables(spark)
       val incoming     = singleRow(spark, meta)
       val expectedName = serializedName(meta.name)
-      DeltaTable
+      val merge = DeltaTable
         .forPath(spark, path(spark))
         .as("target")
         .merge(
@@ -128,7 +128,7 @@ private[common] object DeltaMvCatalogBackend extends MvCatalogBackend with Delta
         .updateAll()
         .whenNotMatched()
         .insertAll()
-        .execute()
+      TempViewSql.withSafeMerge(spark)(merge.execute())
     }
   }
 
@@ -353,13 +353,13 @@ private[common] object DeltaMvCatalogBackend extends MvCatalogBackend with Delta
         spark.sparkContext.parallelize(Seq(Row(serializedName(name), properties)), 1),
         updateSchema
       )
-      DeltaTable
+      val merge = DeltaTable
         .forPath(spark, path(spark))
         .as("target")
         .merge(incoming.as("incoming"), col(s"target.$Name") === col(s"incoming.$Name"))
         .whenMatched()
         .update(Map(Properties -> col(s"incoming.$Properties")))
-        .execute()
+      TempViewSql.withSafeMerge(spark)(merge.execute())
     }
   }
 
@@ -385,7 +385,7 @@ private[common] object DeltaMvCatalogBackend extends MvCatalogBackend with Delta
             spark.sparkContext.parallelize(Seq(Row(serializedName(name), to, updated)), 1),
             updateSchema
           )
-          DeltaTable
+          val merge = DeltaTable
             .forPath(spark, path(spark))
             .as("target")
             .merge(
@@ -399,7 +399,7 @@ private[common] object DeltaMvCatalogBackend extends MvCatalogBackend with Delta
                 Properties              -> col(s"incoming.$Properties")
               )
             )
-            .execute()
+          TempViewSql.withSafeMerge(spark)(merge.execute())
         }
       }
     }

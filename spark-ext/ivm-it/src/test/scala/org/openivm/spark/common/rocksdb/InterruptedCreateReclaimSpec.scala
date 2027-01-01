@@ -50,13 +50,6 @@ class InterruptedCreateReclaimSpec extends IvmParitySpecBase("interrupted-create
 
   private def deltaId(data: Path): String = DeltaLog.forTable(spark, data).update().metadata.id
 
-  private def assertLoadCorrect(data: Path, query: String): Unit = {
-    val expected = spark.sql(query)
-    val actual   = spark.read.format("delta").load(data.toString).selectExpr(expected.columns.toIndexedSeq: _*)
-    actual.exceptAll(expected).count() shouldBe 0L
-    expected.exceptAll(actual).count() shouldBe 0L
-  }
-
   private def removeStagedProof(data: Path): Unit = {
     val snapshot = DeltaLog.forTable(spark, data).update()
     val token    = snapshot.metadata.configuration("openivm.create.writeToken")
@@ -112,7 +105,7 @@ class InterruptedCreateReclaimSpec extends IvmParitySpecBase("interrupted-create
         sql(create(view, changed(src), ifNotExists = true)).collect()
       }.mismatch shouldBe "staged_proof"
       deltaId(data) shouldBe load
-      assertLoadCorrect(data, original(src))
+      assertMvCorrect(s"delta.`$data`", original(src))
       sql(create(view, changed(src), replace)).collect()
       deltaId(data) should not be load
       assertMvCorrect(view, changed(src))
@@ -144,7 +137,7 @@ class InterruptedCreateReclaimSpec extends IvmParitySpecBase("interrupted-create
       }.mismatch shouldBe "staged_proof"
     }
     deltaId(data) shouldBe load
-    assertLoadCorrect(data, original(src))
+    assertMvCorrect(s"delta.`$data`", original(src))
     sql(s"DROP MATERIALIZED VIEW IF EXISTS $view").collect()
     sql(create(view, original(src))).collect()
     deltaId(data) should not be load
@@ -238,6 +231,6 @@ class InterruptedCreateReclaimSpec extends IvmParitySpecBase("interrupted-create
     }.mismatch shouldBe "staged_proof"
     sql(s"DROP MATERIALIZED VIEW IF EXISTS $view").collect()
     deltaId(data) shouldBe load
-    assertLoadCorrect(data, original(src))
+    assertMvCorrect(s"delta.`$data`", original(src))
   }
 }

@@ -53,7 +53,7 @@ import org.apache.spark.sql.functions.{col, lit, raise_error, when}
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
 import org.apache.spark.sql.types.{ByteType, IntegerType, LongType, ShortType, StringType}
 import org.apache.spark.storage.StorageLevel
-import org.openivm.spark.common.{FeatureGate, RefreshTypeCode}
+import org.openivm.spark.common.{FeatureGate, RefreshTypeCode, TempViewSql}
 
 import java.util.UUID
 import scala.util.Try
@@ -641,7 +641,7 @@ private[commands] object AppendState extends Logging {
           if (hasUpdate) smallTarget
           else if (hasNull) Map("spark.databricks.delta.merge.deletionVectors.persistent" -> "false")
           else Map.empty[String, String]
-        MvCommandHelper.withSessionConf(spark, overrides)(spark.sql(sql).collect())
+        MvCommandHelper.withSessionConf(spark, overrides)(TempViewSql.execute(spark, sql).collect())
       } finally spark.catalog.dropTempView(source)
     } finally if (cache) kept.unpersist()
     ()

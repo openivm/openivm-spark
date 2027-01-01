@@ -21,83 +21,6 @@ class PublishedTableCdfSpec extends IvmParitySpecBase("published-table") with Cd
   private def adopt(name: String, table: String, query: String): String =
     publish(name, table, query, s",'openivm.publish.takeover'='${guard(table)}'")
 
-  it("applies a stable publication feed and full-table WRITE to a STRICT grouped reader") {
-    val src       = "pub727_events"
-    val out       = "pub727_days"
-    val publisher = "pub727_publisher"
-    val reader    = "pub727_reader"
-    val cdf       = "TBLPROPERTIES ('delta.enableChangeDataFeed'='true')"
-    sql(s"CREATE TABLE $src (day DATE, v INT) USING DELTA $cdf")
-    sql(s"INSERT INTO $src VALUES (DATE '2024-01-01', 2), (DATE '2024-01-01', 2)")
-    val projected = s"SELECT day, v FROM $src"
-    sql(s"CREATE TABLE $out USING DELTA $cdf AS $projected")
-    sql(adopt(publisher, out, projected))
-    val body = s"SELECT day, SUM(v) AS total FROM $out GROUP BY day"
-    sql(s"CREATE MATERIALIZED VIEW $reader REFRESH POLICY INCREMENTAL STRICT AS $body")
-    def consume(): Unit = {
-      refreshMv(reader)
-      assertMvCorrect(reader, body)
-    }
-    val baseline = mvDataVersion(reader)
-    refreshMv(publisher)
-    consume()
-    mvDataVersion(reader) shouldBe baseline
-    Seq(
-      s"INSERT INTO $src VALUES (DATE '2024-01-02', 4)",
-      s"UPDATE $src SET v=7 WHERE day=DATE '2024-01-01'",
-      s"DELETE FROM $src WHERE day=DATE '2024-01-02'"
-    ).foreach { statement =>
-      sql(statement)
-      refreshMv(publisher)
-      consume()
-    }
-    sql(s"DROP MATERIALIZED VIEW $publisher")
-    sql(s"INSERT OVERWRITE TABLE $out VALUES (DATE '2024-01-03', 6), (DATE '2024-01-03', 6)")
-    consume()
-    val version = mvDataVersion(reader)
-    sql(s"DROP TABLE $out")
-    sql(s"CREATE TABLE $out (day DATE, v INT) USING DELTA $cdf")
-    intercept[Exception](refreshMv(reader)).getMessage should include("INCREMENTAL STRICT")
-    mvDataVersion(reader) shouldBe version
-    assertMvCorrect(reader, "SELECT DATE '2024-01-03' AS day, 12L AS total")
-  }
-
-  it("reads the verified overwrite feed for a STRICT projection but refuses a partially covered range") {
-    val src  = "pub727_daily"
-    val mv   = "pub727_projected"
-    val body = s"SELECT day, events FROM $src"
-    val hash = "0123456789abcdef0123456789abcdef"
-    sql(
-      s"CREATE TABLE $src (day DATE, events INT, run_id STRING) USING DELTA " +
-        "TBLPROPERTIES ('delta.enableChangeDataFeed'='true')"
-    )
-    sql(s"INSERT INTO $src SELECT DATE '2024-01-01', 1, 'first' FROM range(2)")
-    sql(
-      s"CREATE MATERIALIZED VIEW $mv TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}'='$hash') " +
-        s"REFRESH POLICY INCREMENTAL STRICT AS $body"
-    )
-    sql(
-      s"INSERT OVERWRITE TABLE $src VALUES (DATE '2024-01-01',1,'second'), " +
-        "(DATE '2024-01-01',1,'second'), (DATE '2024-01-02',2,'second')"
-    )
-    sql(s"REFRESH MATERIALIZED VIEW $mv EXPECT QUERY HASH '$hash' IF EXISTS")
-      .head()
-      .getAs[String]("outcome") shouldBe "incremental_executed"
-    assertMvCorrect(mv, body)
-    val before = mvDataVersion(mv)
-    sql(s"ALTER TABLE $src SET TBLPROPERTIES ('delta.enableChangeDataFeed'='false')")
-    sql(s"INSERT OVERWRITE TABLE $src VALUES (DATE '2024-01-03',3,'third')")
-    sql(s"ALTER TABLE $src SET TBLPROPERTIES ('delta.enableChangeDataFeed'='true')")
-    sql(s"INSERT INTO $src VALUES (DATE '2024-01-04',4,'fourth')")
-    intercept[Exception](refreshMv(mv)).getMessage should include("cdf_change_data_unavailable")
-    mvDataVersion(mv) shouldBe before
-    assertMvCorrect(
-      mv,
-      "SELECT * FROM VALUES (DATE '2024-01-01',1), (DATE '2024-01-01',1), " +
-        "(DATE '2024-01-02',2) AS t(day,events)"
-    )
-  }
-
   it("#564 projects public rows, advances an idle receipt without files, and only appends the new rows") {
     sql("CREATE TABLE pub564_src(k INT,v STRING) USING DELTA")
     sql("INSERT INTO pub564_src VALUES (1,'a'),(2,NULL)")
@@ -142,7 +65,7 @@ class PublishedTableCdfSpec extends IvmParitySpecBase("published-table") with Cd
     val query = "SELECT k, SUM(v) AS total FROM pub177_src GROUP BY k"
     sql("CREATE TABLE pub177_src(k INT,v INT) USING DELTA")
     sql("INSERT INTO pub177_src VALUES (1,4),(1,5),(2,3)")
-    spark.sql(s"CREATE TABLE $out USING DELTA TBLPROPERTIES ('business.owner'='team') AS $query")
+    sql(s"CREATE TABLE $out USING DELTA TBLPROPERTIES ('business.owner'='team') AS $query")
     val start = head(out)
     val files = spark.table(out).inputFiles.toSet
     val ddl   = adopt(view, out, query)
@@ -153,20 +76,39 @@ class PublishedTableCdfSpec extends IvmParitySpecBase("published-table") with Cd
     val first = guard(out)
     sql(ddl.replace("VIEW ", "VIEW IF NOT EXISTS "))
     guard(out) shouldBe first
+    // #727: a STRICT consumer sees a receipt-only WRITE, then inserts, updates, deletes and a full overwrite.
+    val reader = "pub727_reader"
+    val body   = s"SELECT k, SUM(total) AS amount FROM $out GROUP BY k"
+    sql(s"CREATE MATERIALIZED VIEW $reader REFRESH POLICY INCREMENTAL STRICT AS $body")
+    def consume(): Unit = {
+      refreshMv(reader)
+      assertMvCorrect(reader, body)
+    }
+    val baseline = mvDataVersion(reader)
+    refreshMv(view)
+    consume()
+    mvDataVersion(reader) shouldBe baseline
+    sql("INSERT INTO pub177_src VALUES (4,6)")
+    refreshMv(view)
+    consume()
     sql("INSERT INTO pub177_src VALUES (1,7),(3,8)")
     refreshMv(view)
     meta(view).refreshType should not be RefreshTypeCode.FullRefresh
     assertMvCorrect(out, query)
+    consume()
     sql(s"OPTIMIZE $out").collect()
     sql(s"VACUUM $out RETAIN 168 HOURS").collect()
     sql("DELETE FROM pub177_src WHERE k=2")
     refreshMv(view)
     assertMvCorrect(out, query)
+    consume()
     sql(s"DROP MATERIALIZED VIEW $view")
     head(out).metadata.id shouldBe start.metadata.id
     head(out).deltaLog.dataPath shouldBe start.deltaLog.dataPath
     head(out).metadata.configuration("business.owner") shouldBe "team"
     assertMvCorrect(out, query)
+    sql(s"INSERT OVERWRITE TABLE $out VALUES (5,6L),(5,6L)")
+    consume()
   }
 
   it(

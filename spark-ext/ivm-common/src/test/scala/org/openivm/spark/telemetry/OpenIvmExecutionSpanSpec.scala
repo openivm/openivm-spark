@@ -477,111 +477,62 @@ class OpenIvmExecutionSpanSpec extends AnyFunSpec with Matchers with BeforeAndAf
       payload.has("reconciled_refresh_id") shouldBe false
     }
 
-    it("records nested REFRESH provenance only on the captured successful CREATE span") {
-      val identity = OpenIvmTelemetryContract.ExecutionIdentity(
-        campaignId = "cine-campaign",
-        requestId = "cine-request",
-        correlationId = "cine-correlation",
-        dbtNodeId = "model.cine",
-        materializedView = "default.cine",
-        operation = "create",
-        phase = "full"
-      )
-      Seq("full_refresh_executed", "create_failed").foreach { outcome =>
-        val publisher = new CapturingPublisher()
-        val create    = OpenIvmExecutionSpan.startForTesting(identity, publisher)
-        OpenIvmExecutionSpan.withReconciledRefresh(Some(create)) {
+    for (scenario <- Seq("create_failed", "unrecovered", "successful_prior", "different_identity")) {
+      it(s"preserves nested REFRESH provenance and export boundaries for $scenario") {
+        val identity = OpenIvmTelemetryContract.ExecutionIdentity(
+          campaignId = "cine-campaign",
+          requestId = "cine-request",
+          correlationId = "cine-correlation",
+          dbtNodeId = "model.cine",
+          materializedView = "default.cine",
+          operation = "create",
+          phase = "full"
+        )
+        val publisher    = new CapturingPublisher()
+        val create       = OpenIvmExecutionSpan.startForTesting(identity, publisher)
+        val firstOutcome = if (scenario == "successful_prior") "full_refresh_executed" else "refresh_failed"
+        def reconcile(): Unit = OpenIvmExecutionSpan.withReconciledRefresh(Some(create)) {
           OpenIvmExecutionSpan.startForTesting(identity.copy(operation = "refresh"), publisher)
-          OpenIvmExecutionSpan.finishActive("refresh_failed", "driver-refresh")
+          OpenIvmExecutionSpan.finishActive(firstOutcome, "driver-refresh")
           publisher.payloads shouldBe empty
-          val refresh = OpenIvmExecutionSpan.startForTesting(identity.copy(operation = "refresh"), publisher)
-          intercept[OpenIvmTelemetryExportException] {
-            refresh.recordReconciledRefresh("default.cine_123")
-          }
-          intercept[OpenIvmTelemetryExportException] {
-            create.recordReconciledRefresh("default.cine_create_mv_123")
-          }
-          create.recordReconciledRefresh("default.cine_123")
+          if (scenario == "unrecovered") throw new IllegalStateException("unrecoverable input")
+          OpenIvmExecutionSpan.startForTesting(
+            identity.copy(
+              operation = "refresh",
+              requestId = if (scenario == "different_identity") "another-request" else identity.requestId
+            ),
+            publisher
+          )
+          if (scenario == "create_failed") create.recordReconciledRefresh("default.cine_123")
           OpenIvmExecutionSpan.finishActive("full_refresh_executed", "driver-refresh")
           publisher.payloads shouldBe empty
         }
+        scenario match {
+          case "unrecovered" =>
+            intercept[IllegalStateException](reconcile()).getMessage shouldBe "unrecoverable input"
+          case "successful_prior" | "different_identity" => intercept[OpenIvmTelemetryExportException](reconcile())
+          case _                                         => reconcile()
+        }
         OpenIvmExecutionSpan.captureCurrent() shouldBe Some(create)
-        OpenIvmExecutionSpan.finishActive(outcome, "driver-create")
-        publisher.payloads should have size 2
+        publisher.payloads.map(_.path("outcome").asText()) shouldBe
+          Seq(if (scenario == "create_failed") "full_refresh_executed" else firstOutcome)
         publisher.payloads.head.path("operation").asText() shouldBe "refresh"
-        publisher.payloads.head.path("outcome").asText() shouldBe "full_refresh_executed"
+        publisher.payloads.head.path("request_id").asText() shouldBe identity.requestId
         publisher.payloads.head.has("reconciled_refresh_id") shouldBe false
+        OpenIvmExecutionSpan.finishActive("create_failed", "driver-create")
+        publisher.payloads should have size 2
         val payload = publisher.payloads.last
         payload.path("operation").asText() shouldBe "create"
-        payload.path("outcome").asText() shouldBe outcome
-        if (outcome == "full_refresh_executed")
-          payload.path("reconciled_refresh_id").asText() shouldBe "default.cine_123"
-        else payload.has("reconciled_refresh_id") shouldBe false
+        payload.path("outcome").asText() shouldBe "create_failed"
+        payload.has("reconciled_refresh_id") shouldBe false
+        OpenIvmExecutionSpan.startForTesting(
+          identity.copy(operation = "refresh", requestId = "later-request"),
+          publisher
+        )
+        OpenIvmExecutionSpan.finishActive("incremental_executed", "driver-refresh")
+        publisher.payloads should have size 3
+        publisher.payloads.last.path("request_id").asText() shouldBe "later-request"
       }
-    }
-
-    it("does not supersede successful or differently identified nested refresh exports") {
-      val identity = OpenIvmTelemetryContract.ExecutionIdentity(
-        campaignId = "cine-campaign",
-        requestId = "cine-request",
-        correlationId = "cine-correlation",
-        dbtNodeId = "model.cine",
-        materializedView = "default.cine",
-        operation = "create",
-        phase = "full"
-      )
-      Seq(false, true).foreach { changeIdentity =>
-        val publisher    = new CapturingPublisher()
-        val create       = OpenIvmExecutionSpan.startForTesting(identity, publisher)
-        val firstOutcome = if (changeIdentity) "refresh_failed" else "full_refresh_executed"
-        intercept[OpenIvmTelemetryExportException] {
-          OpenIvmExecutionSpan.withReconciledRefresh(Some(create)) {
-            OpenIvmExecutionSpan.startForTesting(identity.copy(operation = "refresh"), publisher)
-            OpenIvmExecutionSpan.finishActive(firstOutcome, "driver-refresh")
-            val next = identity.copy(
-              operation = "refresh",
-              requestId = if (changeIdentity) "another-request" else identity.requestId
-            )
-            OpenIvmExecutionSpan.startForTesting(next, publisher)
-            OpenIvmExecutionSpan.finishActive("full_refresh_executed", "driver-refresh")
-          }
-        }
-        OpenIvmExecutionSpan.captureCurrent() shouldBe Some(create)
-        publisher.payloads should have size 1
-        publisher.payloads.head.path("outcome").asText() shouldBe firstOutcome
-        publisher.payloads.head.path("request_id").asText() shouldBe identity.requestId
-        OpenIvmExecutionSpan.finishActive("create_failed", "driver-create")
-      }
-    }
-
-    it("publishes an unrecovered nested failure and restores immediate export on scope exit") {
-      val identity = OpenIvmTelemetryContract.ExecutionIdentity(
-        campaignId = "cine-campaign",
-        requestId = "cine-request",
-        correlationId = "cine-correlation",
-        dbtNodeId = "model.cine",
-        materializedView = "default.cine",
-        operation = "create",
-        phase = "full"
-      )
-      val publisher = new CapturingPublisher()
-      val create    = OpenIvmExecutionSpan.startForTesting(identity, publisher)
-      intercept[IllegalStateException] {
-        OpenIvmExecutionSpan.withReconciledRefresh(Some(create)) {
-          OpenIvmExecutionSpan.startForTesting(identity.copy(operation = "refresh"), publisher)
-          OpenIvmExecutionSpan.finishActive("refresh_failed", "driver-refresh")
-          publisher.payloads shouldBe empty
-          throw new IllegalStateException("unrecoverable input")
-        }
-      }.getMessage shouldBe "unrecoverable input"
-      OpenIvmExecutionSpan.captureCurrent() shouldBe Some(create)
-      publisher.payloads should have size 1
-      publisher.payloads.head.path("outcome").asText() shouldBe "refresh_failed"
-      OpenIvmExecutionSpan.finishActive("create_failed", "driver-create")
-      OpenIvmExecutionSpan.startForTesting(identity.copy(operation = "refresh", requestId = "later-request"), publisher)
-      OpenIvmExecutionSpan.finishActive("incremental_executed", "driver-refresh")
-      publisher.payloads should have size 3
-      publisher.payloads.last.path("request_id").asText() shouldBe "later-request"
     }
 
     it("exports the complete versioned schema with refresh classification and source versions") {

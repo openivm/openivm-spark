@@ -7,7 +7,7 @@ import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, Union}
 import org.apache.spark.sql.functions.{coalesce, col, count, lit, raise_error, sum, when}
 import org.apache.spark.sql.types.{LongType, StructType}
 
-import org.openivm.spark.common.MvMetadata
+import org.openivm.spark.common.{MvMetadata, TempViewSql}
 
 import scala.util.control.NonFatal
 
@@ -59,7 +59,7 @@ private[commands] object DistinctPresence {
           .cast(LongType)
         val initial = when(change > 0 && change <= Long.MaxValue, change).otherwise(invalid).cast(LongType)
         val columns = input.output.map(a => a.name -> col(s"d.${quote(a.name)}")).toMap
-        DeltaTable
+        val merge = DeltaTable
           .forPath(spark, path)
           .as("v")
           .merge(net.as("d"), matchKeys)
@@ -69,7 +69,7 @@ private[commands] object DistinctPresence {
           .update(Map(CountColumn -> next))
           .whenNotMatched()
           .insert(columns + (CountColumn -> initial))
-          .execute()
+        TempViewSql.withSafeMerge(spark)(merge.execute())
       }
       CompactCdfWrite.priorState(signed, meta, eligible = true) match {
         case None => write("cdf_distinct_count_merge")(merge())
@@ -80,7 +80,7 @@ private[commands] object DistinctPresence {
               buckets(changes.drop(SignColumn)) match {
                 case None          => merge()
                 case Some("false") => ()
-                case Some(filter)  => repairCounts(old.where(filter), changes, insertOnly, path, filter)
+                case Some(filter)  => repairCounts(old, changes, insertOnly, meta, filter)
               }
             finally changes.unpersist()
           }
@@ -96,13 +96,14 @@ private[commands] object DistinctPresence {
   // Group by the original DISTINCT tuple, never its hash. A collision only
   // includes more existing tuples, which must survive the bucket replacement.
   private def repairCounts(
-      old: DataFrame,
+      snapshot: DataFrame,
       changes: DataFrame,
       insertOnly: Boolean,
-      path: String,
+      meta: MvMetadata,
       filter: String
   ): Unit = {
     val invalid = raise_error(lit("Invalid count in CDF DISTINCT refresh"))
+    val old     = snapshot.where(filter)
     val append  = insertOnly && old.isEmpty
     val totals =
       if (append) changes
@@ -117,8 +118,8 @@ private[commands] object DistinctPresence {
       .drop(SignColumn)
     // Keep an insert-only commit when no old keys matched. Downstream
     // projections can then continue to read only the added files.
-    if (append) rows.write.format("delta").mode("append").save(path)
-    else CompactCdfWrite.publish(rows, path, filter)
+    if (append) rows.write.format("delta").mode("append").save(meta.location)
+    else CompactCdfWrite.publishCountedSlice(rows, snapshot, meta, filter)
   }
 
   def matchesBackingSchema(visible: StructType, backing: StructType): Boolean = {

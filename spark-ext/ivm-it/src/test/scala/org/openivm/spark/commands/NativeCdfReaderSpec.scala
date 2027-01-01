@@ -244,6 +244,31 @@ class NativeCdfReaderSpec extends IvmParitySpecBase("native-cdf-reader") with Cd
       include(s"collected ${end.metadata.id}")
   }
 
+  it("keeps the original text of both images through a projected collected cut") {
+    session(native = false)
+    val table = "ncr_bytes"
+    sql(s"CREATE TABLE $table (id INT, label STRING, tag STRING) USING DELTA")
+    sql(s"INSERT INTO $table VALUES (1, CAST(X'80' AS STRING), NULL),(2, 'keep', 'a')")
+    sql(s"UPDATE $table SET label = CAST(X'EFBFBD' AS STRING) WHERE id = 1")
+    val end = DeltaTableVersion.requireSnapshot(spark, table)
+    sql(s"INSERT INTO $table VALUES (3,'late','b')")
+    def images = CollectedChangeFeed.read(spark, table, 1L, end, byteExact = true)
+    images
+      .selectExpr("_change_type", "hex(label)")
+      .collect()
+      .map(row => row.getString(0) -> row.getString(1))
+      .toSeq should contain theSameElementsAs Seq(
+      "insert"           -> "80",
+      "insert"           -> "6B656570",
+      "update_preimage"  -> "80",
+      "update_postimage" -> "EFBFBD"
+    )
+    sql(s"ALTER TABLE $table ADD COLUMNS (note STRING)")
+    intercept[IllegalArgumentException](images).getMessage should include(
+      s"schema changed after version ${end.version}"
+    )
+  }
+
   private def refusesLenientReads(read: => Any): Unit = {
     val failure = intercept[Exception](read)
     Iterator.iterate[Throwable](failure)(_.getCause).takeWhile(_ != null).map(_.getMessage).mkString("\n") should
@@ -275,6 +300,9 @@ class NativeCdfReaderSpec extends IvmParitySpecBase("native-cdf-reader") with Cd
       "projection source" -> (() => MvProjectionSource.read(spark, table, range, spark.table(table), Some(end))),
       "clocked changes" -> (() =>
         ClockedCdf.readChanges(spark, input, input.schema, batch, Map.empty, byteExact = false, collected = Some(end))
+      ),
+      "byte-exact clocked changes" -> (() =>
+        ClockedCdf.readChanges(spark, input, input.schema, batch, Map.empty, byteExact = true, collected = Some(end))
       )
     )
     readers.foreach { case (name, reader) => withClue(s"$name: ")(reader().count() shouldBe 4L) }

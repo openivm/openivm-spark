@@ -67,11 +67,11 @@ class StateSyncWriterLeaseSpec extends IvmParitySpecBase("state-sync-writer-leas
   import StateSyncWriterException._
 
   override protected def extraSparkConf: Map[String, String] = Map(
-    FeatureGate.StateSyncUriKey          -> new File(warehouseDir, "wl-default").getAbsoluteFile.toURI.toString,
-    FeatureGate.StateSyncAsyncEnabledKey -> "false",
+    FeatureGate.StateSyncUriKey            -> new File(warehouseDir, "wl-default").getAbsoluteFile.toURI.toString,
+    FeatureGate.StateSyncAsyncEnabledKey   -> "false",
+    FeatureGate.StateSyncWriterLeaseTtlKey -> "2s",
     FeatureGate.StateSyncIncrementalEnabledKey ->
-      Option(System.getenv("OPENIVM_TEST_STATE_SYNC_INCREMENTAL_ENABLED")).getOrElse("false"),
-    FeatureGate.StateSyncWriterLeaseTtlKey -> "2s"
+      Option(System.getenv("OPENIVM_TEST_STATE_SYNC_INCREMENTAL_ENABLED")).getOrElse("false")
   )
 
   private final class Holder(process: Process, log: Path) {

@@ -9,7 +9,7 @@ import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.functions.{coalesce, lit, sum}
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
 import org.apache.spark.sql.types.{LongType, TimestampType}
-import org.openivm.spark.common.{DeltaCommitClassifier, RefreshTypeCode}
+import org.openivm.spark.common.RefreshTypeCode
 
 import java.time.Instant
 import scala.util.Try
@@ -72,15 +72,19 @@ private[commands] object ScalarCountProduct {
     val refreshType                                    = RefreshTypeCode.GroupRecompute
     val refreshTypeName                                = "GROUP_RECOMPUTE"
     override def unchanged(previous: Instant): Boolean = frozen.isInstanceOf[Aggregate]
+    // Only the count(*) fields below use the feed. A cancelling insert/delete pair already contributes
+    // zero to SUM(changeWeight). Other scalar aggregates read their pinned input as before.
+    override def readsOnlyCounts: Boolean = true
 
     def changes(input: ClockedCdf.Inputs): Option[ClockedCdf.Update] = {
       val batches = input.batches.map(b => b.baseTable -> b).toMap
-      val bound   = input.pinned.bind(input.spark, frozen, (_, _) => ())
+      val bound   = input.pinned.bind(input.spark, frozen, (_, _) => (), pinSmallInputs = true)
       Some(
         ClockedCdf.Update(
           reason,
           () => {
-            val prior = StatementClockProjection.previousRows(input.spark, input.meta).take(2)
+            val target = StatementClockProjection.previousRows(input.spark, input.meta)
+            val prior  = LockedDeltaScan.pinned(target, input.meta.lastVersion).take(2)
             require(prior.length == 1, "Expected one retained aggregate row")
             def advance(plan: LogicalPlan): LogicalPlan = plan match {
               case a: Aggregate if a.output.size == 1 && fields.contains(a.output.head.exprId) =>
@@ -98,14 +102,10 @@ private[commands] object ScalarCountProduct {
               case a: Aggregate => a
               case other        => other.mapChildren(advance)
             }
-            StreamingDatasetAccess
-              .ofRows(input.spark, advance(bound))
-              .write
-              .format("delta")
-              .mode("overwrite")
-              .option("replaceWhere", "true")
-              .option("userMetadata", DeltaCommitClassifier.tagged(input.spark, DeltaCommitClassifier.WindowCdfCommit))
-              .save(input.meta.location)
+            // The product always writes one row. Retire its one-row snapshot in
+            // the same commit, so downstream feeds still see the old and new row.
+            val next = StreamingDatasetAccess.ofRows(input.spark, advance(bound))
+            CompactCdfWrite.publishTerminal(next, input.meta, input.profile)
           }
         )
       )

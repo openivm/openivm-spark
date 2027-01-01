@@ -22,6 +22,20 @@ class ZonedLiteralCdfSpec extends IvmParitySpecBase("zoned-literal-cdf") with Cd
     assertMvCorrect("zone_sensitive", query)
   }
 
+  it("keeps an explicit UTC cast inside an hourly cutoff in the session time zone") {
+    sql("CREATE TABLE hourly_events (k INT, observed_at TIMESTAMP) USING DELTA")
+    sql("INSERT INTO hourly_events VALUES (1, TIMESTAMP '2026-12-29T23:30:00Z')")
+    val query = """SELECT k FROM hourly_events
+                  |WHERE observed_at < DATE_TRUNC('HOUR', CAST('2026-12-30 00:00:00+00:00' AS TIMESTAMP))""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW hourly_cut REFRESH POLICY INCREMENTAL STRICT AS $query")
+    assertMvCorrect("hourly_cut", query)
+    sql("""INSERT INTO hourly_events VALUES
+          |(2, TIMESTAMP '2026-12-29T23:59:59.999999Z'),
+          |(3, TIMESTAMP '2026-12-30T00:00:00Z')""".stripMargin)
+    refreshMv("hourly_cut")
+    assertMvCorrect("hourly_cut", query)
+  }
+
   it("uses the specified offset during a repeated local hour") {
     sql("CREATE TABLE overlap_events (k INT, observed_at TIMESTAMP) USING DELTA")
     sql("INSERT INTO overlap_events VALUES (1, TIMESTAMP '2026-10-25T02:45:00+02:00')")

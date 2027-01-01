@@ -9,14 +9,12 @@ Delta catalogs and CDF keep progress in Delta. Optional recovery copies do not
 contain the Delta tables, and asynchronous state sync can lag.
 [Open the editable DrawIO](../../docs/images/openivm-state-stores.drawio).
 
-A source dependency index is shared by views that can belong to different
-drivers. Writers queue fairly within one JVM and release the native lock
-after the operation, not at application shutdown. The queue and native lock
-retries share `spark.openivm.rocksdb.lockTimeout` (default 60 seconds).
-A timeout is retryable: `OPENIVM_STATE_BUSY` for the local queue or
-`OPENIVM_STATE_LOCKED` for a held store. This does not allow concurrent
-writers to one synchronized state root or replace `spark.openivm.rocksdb.multiProcess`
-for other shared stores.
+Writers to one source dependency index queue fairly within a JVM. Each
+operation releases the store it opened so other drivers can publish.
+The queue and lock retries share `spark.openivm.rocksdb.lockTimeout`
+(default 60 seconds). Retry `OPENIVM_STATE_BUSY` (local queue) or
+`OPENIVM_STATE_LOCKED` (held store). Synchronized roots still require one
+writer; other shared stores still need `spark.openivm.rocksdb.multiProcess`.
 
 ## Crash-safe snapshots
 

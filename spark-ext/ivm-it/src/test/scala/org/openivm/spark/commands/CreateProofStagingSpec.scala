@@ -20,107 +20,60 @@ class CreateProofStagingSpec extends IvmParitySpecBase("create-proof-staging") w
       "spark.databricks.delta.stalenessLimit"           -> "1h"
     )
 
-  it("seals an empty constrained CREATE without treating the skipped INSERT as a committed version") {
-    spark.conf.get("spark.openivm.changeFeed.mode") shouldBe "cdf"
-    sql("CREATE TABLE cpst_empty_source (id INT, value INT) USING DELTA")
-    val query = "SELECT id, value FROM cpst_empty_source"
-    sql(
-      "CREATE MATERIALIZED VIEW cpst_empty " +
-        """TBLPROPERTIES ('openivm.contract.notNullColumns'='["id"]') """ +
-        s"PARTITIONED BY (id) REFRESH POLICY INCREMENTAL STRICT AS $query"
-    )
-    assertMvCorrect("cpst_empty", query)
-    sql("INSERT INTO cpst_empty_source VALUES (1, 10), (1, 10), (2, 20)")
-    refreshMv("cpst_empty")
-    assertMvCorrect("cpst_empty", query)
-  }
-
-  private def target(suffix: String): (CreateRecoveryProof, DeltaLog, String) = {
-    val path  = new Path(spark.conf.get("spark.sql.warehouse.dir"), s"cpst_$suffix").toString
-    val token = UUID.randomUUID().toString
-    val query = "SELECT 1 AS id"
-    val plan  = spark.sql(query).queryExecution.analyzed
-    val command = CreateMaterializedViewCommand(
-      TableIdentifier(s"cpst_$suffix"),
-      plan,
-      Map.empty,
-      ifNotExists = false,
-      provider = Some("delta"),
-      originalQueryText = query
-    )
-    val proof = new CreateRecoveryProof(spark, command, plan, "cpst-definition", path, backed = false)
-    proof.writing(path, token) {
-      sql(
-        s"CREATE TABLE delta.`$path` (id INT) USING DELTA TBLPROPERTIES " +
-          s"('${CreateCommitReceipt.TokenKey}'='$token', '${CreateRecoveryProof.PrecommitProperty}'='true')"
+  for (retry <- Seq("same_version", "own_commit", "foreign_commit")) {
+    it(s"stages only verified CREATE history during an actual Delta retry: $retry") {
+      val path  = new Path(spark.conf.get("spark.sql.warehouse.dir"), s"cpst_$retry").toString
+      val token = UUID.randomUUID().toString
+      val query = "SELECT 1 AS id"
+      val plan  = spark.sql(query).queryExecution.analyzed
+      val command = CreateMaterializedViewCommand(
+        TableIdentifier(s"cpst_$retry"),
+        plan,
+        Map.empty,
+        ifNotExists = false,
+        provider = Some("delta"),
+        originalQueryText = query
       )
-    }
-    (proof, DeltaLog.forTable(spark, new Path(path)), token)
-  }
-
-  it("retries identical proof publication when Delta retries the same commit version") {
-    val (proof, log, token) = target("same_version")
-    val attempts            = ArrayBuffer.empty[Long]
-    val txn = new OpenIvmPrecommitTransaction(log, None, log.update()) {
-      override protected def stageCommit(version: Long, actions: Seq[Action]): Unit = {
-        attempts += version
-        proof.stage(this, actions, token, version)
-        if (attempts.size == 1) throw new FileAlreadyExistsException("injected Delta commit retry")
+      val proof = new CreateRecoveryProof(spark, command, plan, "cpst-definition", path, backed = false)
+      proof.writing(path, token) {
+        sql(
+          s"CREATE TABLE delta.`$path` (id INT) USING DELTA TBLPROPERTIES " +
+            s"('${CreateCommitReceipt.TokenKey}'='$token', '${CreateRecoveryProof.PrecommitProperty}'='true')"
+        )
       }
-    }
-    txn.updateMetadata(txn.metadata.copy(description = "same-version retry"))
-    txn.commit(Seq.empty, DeltaOperations.ManualUpdate) shouldBe 1L
-    attempts.toSeq shouldBe Seq(1L, 1L)
-    proof.verifyStaged(log.update()).commits.size shouldBe 2
-  }
-
-  it("stages the actual retry version only after proving the earlier commits belong to this CREATE") {
-    val (proof, log, token) = target("own_retry")
-    val attempts            = ArrayBuffer.empty[Long]
-    val txn = new OpenIvmPrecommitTransaction(log, None, log.update()) {
-      override protected def stageCommit(version: Long, actions: Seq[Action]): Unit = {
-        attempts += version
-        proof.stage(this, actions, token, version)
+      val log      = DeltaLog.forTable(spark, new Path(path))
+      val attempts = ArrayBuffer.empty[Long]
+      val txn = new OpenIvmPrecommitTransaction(log, None, log.update()) {
+        override protected def stageCommit(version: Long, actions: Seq[Action]): Unit = {
+          attempts += version
+          proof.stage(this, actions, token, version)
+          if (attempts.size == 1 && retry == "same_version")
+            throw new FileAlreadyExistsException("injected Delta commit retry")
+          if (attempts.size == 1 && retry == "foreign_commit")
+            DeltaWriteTransactions.asAnotherWriter(sql(s"INSERT INTO delta.`$path` VALUES (7)"))
+        }
       }
-    }
-    proof.writing(log.dataPath.toString, token) {
-      sql(s"INSERT INTO delta.`${log.dataPath}` VALUES (1)")
-    }
-    txn.updateMetadata(txn.metadata.copy(description = "advancing retry"))
-    txn.commit(Seq.empty, DeltaOperations.ManualUpdate) shouldBe 2L
-    attempts.toSeq shouldBe Seq(1L, 2L)
-    proof.verifyStaged(log.update()).commits.size shouldBe 3
-    val expected = spark.sql("SELECT 1 AS id")
-    val actual   = spark.read.format("delta").load(log.dataPath.toString)
-    actual.exceptAll(expected).count() shouldBe 0L
-    expected.exceptAll(actual).count() shouldBe 0L
-  }
-
-  it("refuses a retry over another statement's commit without staging or publishing the retry") {
-    val (proof, log, token) = target("foreign_retry")
-    val attempts            = ArrayBuffer.empty[Long]
-    val txn = new OpenIvmPrecommitTransaction(log, None, log.update()) {
-      override protected def stageCommit(version: Long, actions: Seq[Action]): Unit = {
-        attempts += version
-        proof.stage(this, actions, token, version)
-        if (attempts.size == 1)
-          DeltaWriteTransactions.asAnotherWriter {
-            sql(s"INSERT INTO delta.`${deltaLog.dataPath}` VALUES (7)")
-          }
+      if (retry == "own_commit") proof.writing(path, token)(sql(s"INSERT INTO delta.`$path` VALUES (1)"))
+      txn.updateMetadata(txn.metadata.copy(description = retry))
+      if (retry == "foreign_commit") {
+        intercept[OpenIvmCreateNotAdoptedException] {
+          txn.commit(Seq.empty, DeltaOperations.ManualUpdate)
+        }.mismatch shouldBe "staged_proof"
+        val absent = CreateRecoveryProof.stagedPath(spark, path, token, 2L)
+        absent.getFileSystem(spark.sessionState.newHadoopConf()).exists(absent) shouldBe false
+        intercept[OpenIvmCreateNotAdoptedException](proof.verifyStaged(log.update())).mismatch shouldBe "staged_proof"
+      } else {
+        txn.commit(Seq.empty, DeltaOperations.ManualUpdate) shouldBe (if (retry == "own_commit") 2L else 1L)
+        proof.verifyStaged(log.update()).commits.size shouldBe (if (retry == "own_commit") 3 else 2)
       }
+      attempts.toSeq shouldBe (if (retry == "same_version") Seq(1L, 1L) else Seq(1L, 2L))
+      log.update().version shouldBe (if (retry == "own_commit") 2L else 1L)
+      val expected = spark.sql(
+        if (retry == "foreign_commit") "SELECT 7 AS id" else s"SELECT 1 AS id WHERE ${retry == "own_commit"}"
+      )
+      val actual = spark.read.format("delta").load(path)
+      actual.exceptAll(expected).count() shouldBe 0L
+      expected.exceptAll(actual).count() shouldBe 0L
     }
-    txn.updateMetadata(txn.metadata.copy(description = "foreign retry"))
-    intercept[OpenIvmCreateNotAdoptedException] {
-      txn.commit(Seq.empty, DeltaOperations.ManualUpdate)
-    }.mismatch shouldBe "staged_proof"
-    attempts.toSeq shouldBe Seq(1L, 2L)
-    log.update().version shouldBe 1L
-    val absent = CreateRecoveryProof.stagedPath(spark, log.dataPath.toString, token, 2L)
-    absent.getFileSystem(spark.sessionState.newHadoopConf()).exists(absent) shouldBe false
-    val expected = spark.sql("SELECT 7 AS id")
-    val actual   = spark.read.format("delta").load(log.dataPath.toString)
-    actual.exceptAll(expected).count() shouldBe 0L
-    expected.exceptAll(actual).count() shouldBe 0L
-    intercept[OpenIvmCreateNotAdoptedException](proof.verifyStaged(log.update())).mismatch shouldBe "staged_proof"
   }
 }

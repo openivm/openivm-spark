@@ -7,6 +7,7 @@ import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression,
 import org.apache.spark.sql.catalyst.optimizer.{CollapseProject, PushProjectionThroughUnion}
 import org.apache.spark.sql.catalyst.plans.logical.{
   Aggregate,
+  Distinct,
   Filter,
   Join,
   LogicalPlan,
@@ -21,7 +22,19 @@ import org.apache.spark.sql.catalyst.plans.logical.{
 }
 import org.apache.spark.sql.catalyst.util.TypeUtils
 import org.apache.spark.sql.expressions.{Window => Ordered}
-import org.apache.spark.sql.functions.{col, dense_rank, lag, lit, max, min, rank => sparkRank, row_number, sum}
+import org.apache.spark.sql.functions.{
+  col,
+  dense_rank,
+  lag,
+  lit,
+  max,
+  min,
+  rank => sparkRank,
+  row_number,
+  struct,
+  sum,
+  when
+}
 import org.apache.spark.sql.types.{
   BinaryType,
   BooleanType,
@@ -57,7 +70,8 @@ private[commands] final case class OrdinalSuffix(
     descending: Seq[Boolean] = Nil,
     nullsLast: Seq[Boolean] = Nil,
     uniquePrefix: Option[Int] = None,
-    function: OrdinalSuffix.Function = OrdinalSuffix.Number
+    function: OrdinalSuffix.Function = OrdinalSuffix.Number,
+    rankWithinPeers: Boolean = false
 ) {
   import DistinctPresence.quote
   import OrdinalSuffix.{Dense, Neighbor, Number, Ranked}
@@ -94,7 +108,10 @@ private[commands] final case class OrdinalSuffix(
   }
 
   private def numbered(saved: DataFrame, changed: DataFrame, offset: Long): DataFrame = {
-    val sort     = order.zipWithIndex.map { case (k, i) => sorted(col(quote(k)), i) }
+    val sort = order.zipWithIndex.map { case (k, i) =>
+      sorted(col(quote(k)), i)
+    } ++
+      (if (rankWithinPeers) Seq(col(quote(rank)).asc) else Nil)
     val combined = clock.fold(saved)(_.update(saved)).unionByName(changed)
     val suffix   = if (clock.isEmpty) CompactCdfWrite.forRankedSuffix(combined) else combined
     val window   = Ordered.orderBy(sort: _*)
@@ -258,8 +275,11 @@ private[commands] final case class OrdinalSuffix(
     def changed(of: DataFrame) = scope.fold(UnionRepairKeys.restrict(of, keys))(f => of.where(f))
     def retained(of: DataFrame) =
       scope.fold(UnionRepairKeys.restrict(of, keys, exclude = true))(f => of.where(s"NOT coalesce(($f), false)"))
-    val current = scope.fold(UnionRepairKeys.restrict(rows, keys))(f => repairGroups.fold(rows)(_(f)).where(f))
-    val taken   = rows.columns.map(_.toLowerCase(java.util.Locale.ROOT))
+    val selected = scope.fold(UnionRepairKeys.restrict(rows, keys))(f => repairGroups.fold(rows)(_(f)).where(f))
+    val current = NestedCountRank(selected).fold(selected) { counted =>
+      RefreshProfile.timeActiveStep("ordinal_nested_counts")(counted)
+    }
+    val taken = rows.columns.map(_.toLowerCase(java.util.Locale.ROOT))
     val Seq(was, now, low, high, slot, cell) = Seq("stored", "fresh", "low", "high", "slot", "cell").map { name =>
       Iterator.iterate(s"openivm_ordinal_$name")(_ + "_").find(n => !taken.exists(_.startsWith(n))).get
     }
@@ -272,12 +292,15 @@ private[commands] final case class OrdinalSuffix(
         .groupBy(cells: _*)
         .agg(sum(was).as(was), sum(now).as(now), max(low).as(high), min(low).as(low))
       WindowRankOne.withStagedChanges(blocks) { counted =>
-        def first(of: DataFrame) =
-          of.orderBy(sorted(key, 0)).select(leading).take(1).headOption.map(row => Option(row.get(0)))
         // The rows of a key hold one dense run of ranks. New rows fill the run their key already has.
         def placed(of: DataFrame): DataFrame = {
-          val run   = counted.select(cells.zipWithIndex.map { case (c, i) => c.as(s"$cell$i") } :+ col(low): _*)
-          val slots = of.withColumn(slot, row_number().over(Ordered.partitionBy(cells: _*).orderBy(cells: _*)))
+          val run = counted.select(cells.zipWithIndex.map { case (c, i) => c.as(s"$cell$i") } :+ col(low): _*)
+          // A hidden sort suffix distinguishes peers of this key. The recomputed rank already carries
+          // their exact one-based position, including opposite-direction and nullable fields.
+          val positions =
+            if (rankWithinPeers) ordinal
+            else row_number().over(Ordered.partitionBy(cells: _*).orderBy(cells: _*))
+          val slots = of.withColumn(slot, positions)
           val same  = order.distinct.zipWithIndex.map { case (k, i) => slots(quote(k)) <=> run(s"$cell$i") }
           val place = (col(low) + col(slot) - 1L).cast(IntegerType).cast(of.schema(rank).dataType)
           slots
@@ -285,10 +308,18 @@ private[commands] final case class OrdinalSuffix(
             .withColumn(rank, place)
             .select(old.columns.toSeq.map(c => col(quote(c))): _*)
         }
-        val moved = counted.where(col(was) =!= col(now) || col(high) - col(low) + 1L =!= col(was))
-        first(moved) match {
-          case None if counted.isEmpty => ()
-          case None =>
+        // Find both boundaries in one pass. A non-null struct distinguishes a NULL order key
+        // from an empty group, and keeps malformed text as the same binary value as the sort.
+        val moved                        = col(was) =!= col(now) || col(high) - col(low) + 1L =!= col(was)
+        val sortNull                     = if (ascending(0) == nullsFirst(0)) leading.isNotNull else leading.isNull
+        val edge                         = struct(sortNull.as("position"), leading.as("value"))
+        def first(value: Column): Column = if (ascending(0)) min(value) else max(value)
+        val bounds = counted
+          .agg(first(edge).as(was), first(when(moved, edge)).as(now))
+          .select(col(was), col(now), col(was) <=> col(now))
+          .head()
+        if (!bounds.isNullAt(0)) {
+          if (bounds.isNullAt(1)) {
             val replaced = placed(fresh)
             RefreshProfile.timeActiveStep("ordinal_held_ranks") {
               scope match {
@@ -309,10 +340,9 @@ private[commands] final case class OrdinalSuffix(
                   }
               }
             }
-          case Some(shift) =>
-            // One commit cannot both replace rows by key and renumber a suffix
-            // without a predicate for the keys. Renumber from the first of them.
-            val start = if (scope.nonEmpty) shift else first(counted).get
+          } else {
+            // Without a predicate we must renumber from the earliest affected key.
+            val start = Option(bounds.getStruct(if (scope.nonEmpty) 1 else 0).get(1))
             // In the window's own direction, as in `suffix`. A NULL boundary renumbers every row.
             val before = start.fold(lit(false)) { v =>
               val earlier = if (ascending(0)) leading < lit(v) else leading > lit(v)
@@ -321,11 +351,16 @@ private[commands] final case class OrdinalSuffix(
             val offset = fixedRanks + (if (start.isEmpty) 0L else old.where(before).count())
             val suffix = numbered(retained(old.where(!before)), fresh.where(!before), offset)
             scope match {
-              case Some(f) =>
+              case Some(f) if !bounds.getBoolean(2) && start.isDefined =>
                 val filter = s"(${quote(rank)} > $fixedRanks AND ($f)) OR ${quote(rank)} > $offset"
                 replaceSlice(input, suffix.unionByName(placed(fresh.where(before))), filter)
-              case None => replaceSlice(input, suffix, s"${quote(rank)} > $offset")
+              case _ =>
+                // No affected row precedes the shift. Skip the empty prefix window and join.
+                RefreshProfile.timeActiveStep("ordinal_suffix_only") {
+                  replaceSlice(input, suffix, s"${quote(rank)} > $offset")
+                }
             }
+          }
         }
       }
     }
@@ -359,12 +394,18 @@ private[commands] object OrdinalSuffix extends PredicateHelper {
   def hiddenKeys(root: LogicalPlan, composite: Boolean, scopedInputs: Boolean, prefix: Option[Prefix]): Seq[Attribute] =
     inspect(root, None, composite, scopedInputs, prefix).flatMap(_.left.toOption).getOrElse(Nil)
 
+  /** A static joined rank can use the order of its retained rows within a visible prefix. */
+  def keyedRank(definition: LogicalPlan): Option[OrdinalSuffix] =
+    inspect(definition, None, composite = true, scopedInputs = false, prefix = Some(Recorded(Nil)), peers = true)
+      .flatMap(_.toOption)
+
   private def inspect(
       definition: LogicalPlan,
       clock: Option[RetainedClock],
       composite: Boolean,
       scopedInputs: Boolean,
-      prefix: Option[Prefix]
+      prefix: Option[Prefix],
+      peers: Boolean = false
   ): Option[Either[Seq[Attribute], OrdinalSuffix]] = scala.util.Try {
     // A REPARTITION, COALESCE or REBALANCE hint only redistributes the rows below it: number the plan without it, as
     // the refresh reads it.
@@ -600,22 +641,64 @@ private[commands] object OrdinalSuffix extends PredicateHelper {
       }
     }))
     val hidden = keys.zip(visibleKey).collect { case (key, shown) if shown.isEmpty => key }
-    if (hidden.nonEmpty) scala.util.Left(hidden)
-    else
+    val visible =
+      if (hidden.isEmpty) visibleKey
+      else
+        visibleKey
+          .zip(keys)
+          .takeWhile { case (attrs, key) =>
+            attrs.nonEmpty && supported(key.dataType, composite = true)
+          }
+          .map(_._1)
+    // A grouped union can supply peer keys. UnionRepairKeys traces the visible prefix through
+    // the grouping expressions and every arm. Keep ungrouped unions on their existing path.
+    def groupedUnions(plan: LogicalPlan): Boolean = plan match {
+      case _: Distinct                                    => true
+      case a: Aggregate if a.groupingExpressions.nonEmpty => true
+      case _: Union                                       => false
+      case other                                          => other.children.forall(groupedUnions)
+    }
+    val localRank = function == Number && hidden.nonEmpty && peers && visible.nonEmpty && nested.isEmpty &&
+      extra.isEmpty && defaultMember.isEmpty && unique.isEmpty &&
+      win.child.exists(_.isInstanceOf[Join]) && groupedUnions(win.child)
+    if (hidden.nonEmpty && !localRank) scala.util.Left(hidden)
+    else {
+      // The repair keys lie in this visible ORDER BY prefix. Each group of rows tied on the
+      // prefix is therefore either wholly retained or wholly reread. The stored global rank
+      // orders the former; the original sort (including hidden fields) orders the latter.
+      val plan =
+        if (!localRank) unnumbered
+        else {
+          // A struct sort can expose a field from below a projection.
+          // Bind peer groups to its lossless alias on the window input.
+          val groups = exposed(win, keys.take(visible.size))._1.map { fields =>
+            win.child.output.find(fields.contains).get
+          }.distinct
+          val ranked = win.windowExpressions.map { expr =>
+            expr
+              .transform { case spec: WindowSpecDefinition =>
+                spec.copy(partitionSpec = groups)
+              }
+              .asInstanceOf[NamedExpression]
+          }
+          branch.transformDown { case n if n eq win => win.copy(windowExpressions = ranked, partitionSpec = groups) }
+        }
       scala.util.Right(
         OrdinalSuffix(
-          visibleKey.map(attrs => root.output.find(attrs.contains).get.name),
+          visible.map(attrs => root.output.find(attrs.contains).get.name),
           visibleRank.head.name,
-          unnumbered,
+          plan,
           clock,
           extra.isDefined || defaultMember.isDefined,
           if (defaultMember.isDefined) 1L else 0L,
           ordering.map(o => (o.direction == Descending) != call.isInstanceOf[Lead]),
           ordering.map(o => (o.nullOrdering == NullsLast) != call.isInstanceOf[Lead]),
           if (neighbor.nonEmpty) Some(ordering.size) else unique,
-          function
+          function,
+          localRank
         )
       )
+    }
   }.toOption
 
   /** The output columns of a widened ordering's unique prefix, as a JSON array, that CREATE proved and recorded for
