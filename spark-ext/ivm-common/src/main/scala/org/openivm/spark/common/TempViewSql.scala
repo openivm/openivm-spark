@@ -17,6 +17,10 @@ import scala.util.control.NonFatal
 object TempViewSql {
   private val log = LoggerFactory.getLogger(getClass)
 
+  /** Remove only a private name; its owner releases any persisted rows separately. */
+  private[spark] def dropPrivateView(spark: SparkSession, name: String): Boolean =
+    spark.sessionState.catalog.dropTempView(name)
+
   // Unrolled possessive loops match iteratively; `(?:[^`]|``)+` recurses per character and overflows on long SQL.
   private val NamePart = """`[^`]*+(?:``[^`]*+)*+`"""
   private val CreateTempView =
