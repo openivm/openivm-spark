@@ -24,9 +24,10 @@ class StrictGroupedOrderSpec extends IvmParitySpecBase("strict-grouped-order") w
   it("keeps an all-NULL group and changes its whole-row winner on insert, update and delete") {
     sql("CREATE TABLE sgo_history (k INT, t INT, v STRING) USING DELTA")
     sql("INSERT INTO sgo_history VALUES (1, 1, 'a'), (1, 1, 'z'), (1, NULL, 'x'), (2, NULL, 'b')")
-    val query = "SELECT k, last_known.v AS v FROM (" +
-      "SELECT k, max_by(STRUCT(*), t) AS last_known FROM sgo_history GROUP BY k) latest"
-    val oracle = "SELECT k, MAX_BY(v, struct(t, v)) FILTER (WHERE t IS NOT NULL) AS v FROM sgo_history GROUP BY k"
+    val query = "SELECT last_known.* FROM (" +
+      "SELECT max_by(STRUCT(*), t) AS last_known FROM sgo_history GROUP BY k) latest"
+    val oracle = "SELECT IF(COUNT(t)=0, NULL, k) AS k, MAX(t) AS t, " +
+      "MAX_BY(v, struct(t, v)) FILTER (WHERE t IS NOT NULL) AS v FROM sgo_history GROUP BY k"
     val create = s"CREATE MATERIALIZED VIEW IF NOT EXISTS sgo_latest REFRESH POLICY INCREMENTAL STRICT AS $query"
     sql(create)
     val report = new ObjectMapper().readTree(sql("EXPLAIN " + create.replace(" IF NOT EXISTS", "")).head().getString(0))
@@ -97,6 +98,22 @@ class StrictGroupedOrderSpec extends IvmParitySpecBase("strict-grouped-order") w
     StrictWindowOrder.inspect(spark, q, strict, Some(chosen.offsets)) shouldBe chosen
     StrictWindowOrder.inspect(spark, q, strict, Some(Set.empty)).sql shouldBe q
     StrictWindowOrder.complete(spark, q, RefreshPolicy.Auto) shouldBe q
+  }
+
+  it("reuses the original shared precedence when the same source columns change ordinal positions") {
+    sql("CREATE TABLE sgo_replay (k INT,t INT,a INT,b INT) USING DELTA")
+    sql("INSERT INTO sgo_replay VALUES (1,1,1,9), (1,1,9,1)")
+    val body = "SELECT k, MAX_BY(a,t) a, MAX_BY(b,t) b FROM sgo_replay GROUP BY k"
+    val name = TableIdentifier("sgo_replay_mv")
+    val ddl  = s"CREATE MATERIALIZED VIEW IF NOT EXISTS sgo_replay_mv REFRESH POLICY INCREMENTAL STRICT AS $body"
+    sql(ddl)
+    val initial = MvCatalog.lookupReadOnly(spark, name).get.querySql
+    sql("ALTER TABLE sgo_replay ALTER COLUMN b FIRST")
+    val fresh = StrictWindowOrder.inspect(spark, body, strict)
+    fresh.sql should not be initial
+    sql(ddl)
+    MvCatalog.lookupReadOnly(spark, name).get.querySql shouldBe initial
+    assertMvCorrect("sgo_replay_mv", "SELECT * FROM VALUES (1,9,1) v(k,a,b)")
   }
 
   it("leaves a total ranking, a mixed-direction pair, an unorderable payload and an approximate sketch alone") {

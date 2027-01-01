@@ -25,7 +25,51 @@ private[commands] object StrictWindowLoadStop {
   }
 }
 
+private[commands] object StrictGroupedLoadStop {
+  val body = "SELECT k, MAX_BY(a,t) a, MAX_BY(b,t) b FROM default.sgr_source GROUP BY k"
+  val ddl  = "CREATE MATERIALIZED VIEW IF NOT EXISTS default.sgr_result REFRESH POLICY INCREMENTAL STRICT AS " + body
+
+  def main(args: Array[String]): Unit = {
+    val spark = ColdCreateProof.start(Paths.get(args(0)), 0)
+    spark.sql(
+      "CREATE TABLE default.sgr_source (k INT,t INT,a INT,b INT) USING DELTA " +
+        "TBLPROPERTIES ('delta.enableChangeDataFeed'='true')"
+    )
+    spark.sql("INSERT INTO default.sgr_source VALUES (1,1,1,9),(1,1,9,1),(2,NULL,2,7)")
+    OpenIvmStateSync.backupNow(spark)
+    CreateRecoveryProof.withPublicationHook { (_, promoted) =>
+      if (!promoted) Runtime.getRuntime.halt(73)
+    }(spark.sql(ddl).collect())
+  }
+}
+
 class StrictWindowRecoverySpec extends ColdCreateProofFixture {
+  it("recovers grouped sibling winners from the same interrupted first Delta load") {
+    import StrictGroupedLoadStop._
+    val directory = root("strict-grouped-binding")
+    stopDriver(directory, "org.openivm.spark.commands.StrictGroupedLoadStop")
+    StateSyncWriterLeaseSpec.awaitExpiry(directory.resolve("sync"))
+    session(directory, 1) { spark =>
+      val name = spark.sessionState.sqlParser.parseTableIdentifier("default.sgr_result")
+      MvCatalog.lookupStored(spark, name) shouldBe None
+      val loaded =
+        Seq(name, MvCommandHelper.dataTableId(name)).map(MvCommandHelper.mvLocation(spark, _)).filter { path =>
+          MvCommandHelper.deltaIdentityAt(spark, path).nonEmpty
+        }
+      loaded should have size 1
+      val first = DeltaTableVersion.requireSnapshot(spark, loaded.head)
+      spark.sql(ddl).collect()
+      val recovered = MvCatalog.lookupStored(spark, name).get
+      recovered.properties(MaterializedViewReplacement.AuthoredQueryKey) shouldBe body
+      val after = DeltaTableVersion.requireSnapshot(spark, loaded.head)
+      (after.metadata.id, after.version) shouldBe ((first.metadata.id, first.version))
+      sameBag(
+        spark.table("default.sgr_result").select("k", "a", "b"),
+        spark.sql("SELECT * FROM VALUES (1,9,1),(2,NULL,NULL) v(k,a,b)")
+      )
+    }
+  }
+
   it("recovers the first Delta load with its original window choices after a driver stop and key declaration") {
     import StrictWindowLoadStop._
     val directory = root("strict-window-binding")
