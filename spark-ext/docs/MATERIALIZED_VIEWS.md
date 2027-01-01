@@ -774,7 +774,7 @@ candidates for output ordering and partitioning.
 
 Both load and repair plans must justify any further exclusions. Byte operations
 that never format binary data can ignore `spark.sql.binaryOutputStyle`.
-Simple columns, non-timestamp literals, zone-independent casts and basic
+Simple columns, non-timestamp literals, zone-independent casts and simple
 aggregates can ignore `spark.sql.session.timeZone`. A direct column projection
 also ignores `spark.sql.parser.escapedStringLiterals`,
 `spark.sql.datetime.java8API.enabled` and `spark.sql.legacy.sizeOfNull`:
