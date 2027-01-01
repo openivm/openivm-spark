@@ -937,7 +937,6 @@ private[commands] object ClockWindow extends PredicateHelper {
       maintain: Boolean = false
   ): Either[Refusal, Admission] = {
     if (!clocked(analyzed)) return scala.util.Left(Refusal(Unsupported, "the query reads no clock"))
-    if (sources.isEmpty) return scala.util.Left(Refusal(Unsupported, "the query reads no table to maintain"))
     val varying = MvDeterminism
       .varyingExpressions(analyzed)
       .filterNot(e => clock(e) || e.isInstanceOf[LocalTimestamp] || e.isInstanceOf[CurrentTimeZone])
