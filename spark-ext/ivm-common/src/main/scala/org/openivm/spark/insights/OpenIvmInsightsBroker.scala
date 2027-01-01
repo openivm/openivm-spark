@@ -545,7 +545,7 @@ object OpenIvmInsightsBroker {
           app.synchronized {
             app.captures.get(id).map { capture =>
               requireCondition(
-                capture.requestStatus.isEmpty,
+                capture.requestStatus.orElse(capture.endingStatus).isEmpty,
                 FailureCode.ActiveCaptureRequired,
                 "the explicit annotation request has already ended"
               )
