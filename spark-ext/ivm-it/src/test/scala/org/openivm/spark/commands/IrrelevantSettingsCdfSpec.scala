@@ -154,6 +154,7 @@ class IrrelevantSettingsCdfSpec extends IvmParitySpecBase("irrelevant-settings")
     def setting(k: String) = spark.sessionState.conf.getConfString(k)
     val defaults = Seq(reader, parser, time).map(k => k -> setting(k).toUpperCase(java.util.Locale.ROOT)).toMap
     MvCommandHelper.withSessionConf(spark, defaults)(run())
+    MvCommandHelper.withSessionConf(spark, Map("spark.sql.openivm.test.unknownOption" -> "changed"))(run())
     meta shouldBe original
     def drift(k: String, value: String) =
       MvCommandHelper.withSessionConf(spark, Map(k -> value))(refused("SQL settings changed"))
@@ -162,7 +163,6 @@ class IrrelevantSettingsCdfSpec extends IvmParitySpecBase("irrelevant-settings")
     sql("INSERT INTO dsc_skip_src VALUES (1,2)")
     drift(parser, (!setting(parser).toBoolean).toString)
     drift(time, if (defaults(time) == "LEGACY") "CORRECTED" else "LEGACY")
-    drift("spark.sql.openivm.test.unknownOption", "changed")
     val writer = if (spark.version.startsWith("3.")) "4.1.0" else "3.5.1"
     val legacy = original
       .properties(ClockedCdf.Property)
