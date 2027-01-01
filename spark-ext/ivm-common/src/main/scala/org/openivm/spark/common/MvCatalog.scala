@@ -1955,7 +1955,7 @@ object MvCatalog {
       proof: String
   ): Unit =
     if (!FeatureGate.deltaCatalogEnabled(spark))
-      OpenIvmStateBarrier.withMutation(spark) {
+      OpenIvmStateBarrier.withStoreMutation(spark) {
         RocksDbMvCatalogBackend.expirePreparation(spark, name, sources, proof)
       }
 
@@ -1999,8 +1999,10 @@ object MvCatalog {
   ): PreparedCreate = {
     def prepare(): Long = {
       val started = System.nanoTime()
-      prepareCreate(spark, name)
-      OpenIvmStateBarrier.withMutation(spark) { backend(spark).publishDependencies(spark, name, sources, proof) }
+      OpenIvmStateBarrier.withStoreMutation(spark) {
+        prepareCreate(spark, name)
+        backend(spark).publishDependencies(spark, name, sources, proof)
+      }
       (System.nanoTime() - started) / 1000000L
     }
     // The Delta catalog prepares under a consumption lock the CREATE may hold.

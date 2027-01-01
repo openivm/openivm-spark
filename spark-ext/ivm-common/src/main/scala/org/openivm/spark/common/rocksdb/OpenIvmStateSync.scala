@@ -3024,6 +3024,8 @@ object OpenIvmStateSync {
     var retainedCapture            = false
     var excluded                   = Set.empty[String]
     var reportedDenial             = Option.empty[(String, Set[String])]
+    var deniedSince                = 0L
+    var reportedWait               = false
     val priorMetadata = priorCut.toSeq
       .flatMap(_.stores.iterator.flatMap { case (store, record) =>
         record.metadata.map(store -> _)
@@ -3046,14 +3048,19 @@ object OpenIvmStateSync {
           excluded = paths
           true
         case Left(reason) =>
+          if (deniedSince == 0L) deniedSince = System.nanoTime()
           val waiting = OpenIvmStateBarrier.activeStores(spark)
           val denial  = reason -> waiting
-          if (!reportedDenial.contains(denial)) {
+          val warn    = !reportedWait && System.nanoTime() - deniedSince >= TimeUnit.SECONDS.toNanos(60L)
+          if (!reportedDenial.contains(denial) || warn) {
             reportedDenial = Some(denial)
-            log.info(
+            val message =
               s"openivm state-sync: cut=$generation exclusion_denied=$reason " +
                 s"waiting_mutation_stores=${waiting.toSeq.sorted.mkString(",")}"
-            )
+            if (warn) {
+              reportedWait = true
+              log.warn(message)
+            } else log.info(message)
           }
           false
       }
