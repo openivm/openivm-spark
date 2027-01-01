@@ -1,7 +1,15 @@
 package org.openivm.spark.common.rocksdb
 
 import com.fasterxml.jackson.databind.{JsonNode, ObjectMapper}
-import org.openivm.spark.common.{FeatureGate, MvCatalog, MvMetadata, OpenIvmStatePaths, RocksDbMvCatalogBackend}
+import org.openivm.spark.common.{
+  FeatureGate,
+  MvCatalog,
+  MvMetadata,
+  OpenIvmStatePaths,
+  RocksDbMvCatalogBackend,
+  StagingCatalog,
+  StagingDelta
+}
 import org.openivm.spark.telemetry.OpenIvmExecutionSpan
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.TableIdentifier
@@ -612,6 +620,46 @@ class OpenIvmRocksDBRegistrySpec extends AnyFunSpec with BeforeAndAfterEach with
       }
       snapshot(spark, dir.getAbsolutePath).path("available").asBoolean() shouldBe true
       OpenIvmRocksDBRegistry.close(dir.getAbsolutePath)
+    }
+
+    it("finishes a staging stamp and a delete ahead of a queued capture") {
+      val spark = newSpark("staging-stamp-order", Seq(FeatureGate.StatePathKey -> newDir("stamps").getAbsolutePath))
+      val root  = OpenIvmStateBarrier.root(spark)
+      val table = "default.stamp_order"
+      StagingCatalog.record(spark, StagingDelta(table, "INSERT", "old", new Timestamp(1), Nil))
+      val stamping = new CountDownLatch(1)
+      val release  = new CountDownLatch(1)
+      val paused = new Timestamp(2) {
+        override def getTime: Long = {
+          stamping.countDown()
+          awaitLatch(release, "release stamp")
+          super.getTime
+        }
+      }
+      withPool(3) { ec =>
+        val writing = Future(StagingCatalog.record(spark, StagingDelta(table, "INSERT", "new", paused, Nil)))(ec)
+        try {
+          awaitLatch(stamping, "writer inside stamp lock")
+          val worker = Promise[Thread]()
+          val deleting = Future {
+            OpenIvmStateBarrier.withMutationRootForTesting(root) {
+              worker.success(Thread.currentThread())
+              StagingCatalog.removeStagingPathEverywhere(spark, "old")
+            }
+          }(ec)
+          val thread = Await.result(worker.future, 5.seconds)
+          waitUntil(5.seconds)(
+            thread.getState == Thread.State.BLOCKED && thread.getStackTrace.exists(_.getMethodName.contains("Stamp"))
+          )
+          val capturing = Future(OpenIvmStateBarrier.withCaptureRootForTesting(root)(()))(ec)
+          waitUntil(5.seconds)(OpenIvmStateBarrier.captureQueuedForTesting(root))
+          release.countDown()
+          Await.result(writing, 5.seconds)
+          Await.result(deleting, 5.seconds)
+          Await.result(capturing, 5.seconds)
+          StagingCatalog.referencedStagingPaths(spark) shouldBe Set("new")
+        } finally release.countDown()
+      }
     }
 
     it("orders abandoned recovery before a queued capture without holding the ledger slot") {
