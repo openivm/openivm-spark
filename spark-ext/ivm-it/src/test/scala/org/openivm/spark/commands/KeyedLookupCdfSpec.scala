@@ -117,6 +117,27 @@ class KeyedLookupCdfSpec extends IvmParitySpecBase("keyed-lookups") with CdfMode
     rows.length shouldBe 2
   }
 
+  it("preserves membership repair through a reordered and renamed contract projection") {
+    val view = "kl_contract_mv"
+    sql("CREATE TABLE kl_contract_events (owner STRING, k INT) USING DELTA")
+    sql("CREATE TABLE kl_contract_lookup (k INT) USING DELTA")
+    sql("INSERT INTO kl_contract_events VALUES ('a',1),('a',1),('b',2),('stable',NULL)")
+    sql("INSERT INTO kl_contract_lookup VALUES (1),(1)")
+    val inner = """SELECT f.owner, CASE WHEN EXISTS
+                  | (SELECT 1 FROM default.kl_contract_lookup d WHERE d.k = f.k) THEN 1 ELSE 0 END AS hit
+                  | FROM default.kl_contract_events f""".stripMargin
+    val query = s"SELECT t.hit AS matched, t.owner AS account FROM ($inner) AS t"
+    sql(s"CREATE MATERIALIZED VIEW $view REFRESH POLICY INCREMENTAL STRICT AS $query")
+    assertMvCorrect(view, query)
+    sql("UPDATE kl_contract_lookup SET k=2 WHERE k=1")
+    refreshMv(view)
+    assertMvCorrect(view, query)
+    checkProfile(view, "membership_key_repair", 1)
+    val sources = Seq("default.kl_contract_events", "default.kl_contract_lookup")
+    val changed = s"SELECT t.hit + 1 AS matched, t.owner AS account FROM ($inner) AS t"
+    ClockedCdf.prepare(spark, changed, sql(changed).queryExecution.analyzed, sources) shouldBe None
+  }
+
   it("uses both change images for projected existence checks without multiplying facts") {
     val view = "projected_membership_mv"
     sql("CREATE TABLE events (id STRING, a INT, b INT) USING DELTA")
