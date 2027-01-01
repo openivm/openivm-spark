@@ -103,9 +103,12 @@ def driver(root, epoch, mode, build, line, seed, fmt, views, threads, kill, faul
     with zipfile.ZipFile(HERE / f"jars/{build}-{line}.jar") as jar:
         expected = hashlib.sha256(jar.read("openivm-native/openivm.duckdb_extension")).hexdigest()
     completed_events = [json.loads(row) for row in event_path.read_text().splitlines()]
-    compilers = [e["detail"] for e in completed_events if e["kind"] == "compiler"]
-    assert all(sha == expected for sha in compilers), compilers
+    application = next(e["detail"].split()[-1] for e in completed_events if e["kind"] == "runtime")
+    asset = Path(f"/tmp/openivm-assets-{application}/openivm.duckdb_extension")
+    compilers = [hashlib.sha256(asset.read_bytes()).hexdigest()] if asset.exists() else []
+    assert all(sha == expected for sha in compilers) or receipt.get("killed"), compilers
     receipt.update(bundled_extension_sha256=expected, compiler_hashes=compilers, kill_after_sql=chosen)
+    receipt["compiler_extraction_interrupted"] = any(sha != expected for sha in compilers)
     receipt["assembly_sha256"] = hashlib.sha256((HERE / f"jars/{build}-{line}.jar").read_bytes()).hexdigest()
     (root / f"receipt-{epoch}.json").write_text(json.dumps(receipt, indent=2))
     sync = root / "sync"

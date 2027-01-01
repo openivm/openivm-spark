@@ -3,7 +3,6 @@ package org.openivm.spark.commands
 import java.io.IOException
 import java.nio.charset.StandardCharsets.UTF_8
 import java.nio.file.{Files, Path, Paths, StandardOpenOption}
-import java.security.MessageDigest
 import java.util.concurrent.{Callable, Executors, TimeUnit}
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicReference}
 import org.apache.spark.sql.{DataFrame, SparkSession}
@@ -14,7 +13,6 @@ import org.openivm.spark.common.rocksdb.OpenIvmStateSync
 
 object DriverHunt {
   private var events: Path = _
-  private var compilerRecorded = false
   private var faultPoint = "none"
   private var faultOrdinal = 1
   private val faultVisits = new AtomicInteger()
@@ -24,14 +22,6 @@ object DriverHunt {
         faultInjected.compareAndSet(false, true)) {
       event("ordinary_fault", s"$point ordinal=$faultOrdinal thread=${Thread.currentThread().getName}")
       throw new IOException(s"Injected ordinary failure: $point")
-    }
-  }
-  private def recordCompiler(s: SparkSession): Unit = synchronized {
-    val asset = Paths.get(s"/tmp/openivm-assets-${s.sparkContext.applicationId}/openivm.duckdb_extension")
-    if (!compilerRecorded && Files.isRegularFile(asset)) {
-      val sha = MessageDigest.getInstance("SHA-256").digest(Files.readAllBytes(asset)).map(b => f"${b & 0xff}%02x").mkString
-      event("compiler", sha)
-      compilerRecorded = true
     }
   }
   private def quote(s: String): String =
@@ -52,7 +42,6 @@ object DriverHunt {
     event("sql_begin", q)
     s.sql(q).collect()
     event("sql_end", q)
-    recordCompiler(s)
   }
   private def pause(point: String): Unit = {
     event("barrier", point)
