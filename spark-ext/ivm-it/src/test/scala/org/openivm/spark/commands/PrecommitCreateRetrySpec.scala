@@ -252,12 +252,12 @@ class PrecommitCreateRetrySpec extends ColdCreateProofFixture {
             write(new HadoopPath(proof.getParent, proof.getName + ".declaration"), new Array[Byte](64))
           case _ => ()
         }
-        if (stage == 0) {
+        if (stage == 2) {
           val foreign = new HadoopPath(metadata, "v1.metadata.json")
           write(foreign, Array[Byte](4))
           intercept[OpenIvmCreateNotAdoptedException](spark.sql(ddl).collect())
           Files.readAllBytes(Paths.get(fs.makeQualified(foreign).toUri)).toSeq shouldBe Seq[Byte](4)
-          fs.exists(log) shouldBe false
+          fs.exists(new HadoopPath(log, "00000000000000000000.json")) shouldBe false
           fs.delete(foreign, false) shouldBe true
         }
         spark.sql(ddl).collect()
@@ -266,6 +266,22 @@ class PrecommitCreateRetrySpec extends ColdCreateProofFixture {
         Files.readAllBytes(Paths.get(fs.makeQualified(history).toUri)).toSeq shouldBe Seq[Byte](1, 2)
         Files.readAllBytes(Paths.get(fs.makeQualified(latest).toUri)).toSeq shouldBe Seq[Byte](3)
       }
+    }
+  }
+
+  it("keeps an ordinary first managed CREATE on its existing path after a table conversion") {
+    val directory = root("converted-first")
+    session(directory) { spark =>
+      tables(spark, directory)
+      setup(spark)
+      val path     = new HadoopPath(MvCommandHelper.mvLocation(spark, required))
+      val fs       = path.getFileSystem(spark.sessionState.newHadoopConf())
+      val metadata = new HadoopPath(path, "metadata")
+      fs.mkdirs(metadata) shouldBe true
+      fs.create(new HadoopPath(metadata, "v1.metadata.json"), false).close()
+      CreateRecoveryProof.hasAttempt(spark, path.toString) shouldBe false
+      spark.sql(requiredDdl).collect()
+      sameBag(spark.table(requiredView), spark.sql(requiredQuery))
     }
   }
 

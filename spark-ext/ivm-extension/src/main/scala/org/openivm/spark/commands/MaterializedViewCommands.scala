@@ -6617,23 +6617,32 @@ case class CreateMaterializedViewCommand(
       dataFs.listStatus(dataPath).exists(_.getPath.getName == "metadata")
     lazy val firstCommitTemps = ReservedCreate.firstCommitTemps(spark, dataPath, managedSchema)
     val unfinishedDeclaration =
-      if (
-        !replacingTarget && archived.isEmpty && recovery.isEmpty &&
-        !DeltaTable.isDeltaTable(spark, dataLocation) &&
-        (hasConversionFolder || (freshSchema && firstCommitTemps.exists(_ > 0)) ||
-          CreateRecoveryProof.hasAttempt(spark, dataLocation))
-      ) {
+      if (!replacingTarget && archived.isEmpty && recovery.isEmpty && !DeltaTable.isDeltaTable(spark, dataLocation)) {
+        lazy val previousAttempt = CreateRecoveryProof.hasAttempt(spark, dataLocation)
         // Every native log temporary follows a complete v0 proof pair. Other retries may have stopped earlier.
-        if (
-          freshSchema && firstCommitTemps.exists(n => CreateRecoveryProof.onlyFirstDeclarations(spark, dataLocation, n))
-        ) true
-        else
-          throw new org.openivm.spark.common.OpenIvmCreateNotAdoptedException(
-            sqlIdent(name),
+        val recoverable = if (freshSchema) firstCommitTemps.filter { n =>
+          (n > 0 || hasConversionFolder || previousAttempt) && CreateRecoveryProof.onlyFirstDeclarations(
+            spark,
             dataLocation,
-            "proof",
-            s"Missing the committed Delta history for the original CREATE attempt at $dataLocation; keeping its files"
+            n
           )
+        }
+        else None
+        recoverable match {
+          case Some(count) =>
+            logInfo(
+              s"[openivm] Retrying schema declaration for ${sqlIdent(name)}: v0_temporaries=$count, conversion_metadata=$hasConversionFolder"
+            )
+            true
+          case None if previousAttempt =>
+            throw new org.openivm.spark.common.OpenIvmCreateNotAdoptedException(
+              sqlIdent(name),
+              dataLocation,
+              "proof",
+              s"Missing the committed Delta history for the original CREATE attempt at $dataLocation; keeping its files"
+            )
+          case None => false
+        }
       } else false
     // A missing Delta log cannot identify files left at a skipped-input target.
     if (skipCreate) {
