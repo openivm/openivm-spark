@@ -3,7 +3,7 @@ package org.openivm.spark.commands
 import com.fasterxml.jackson.databind.ObjectMapper
 import org.apache.spark.sql.DataFrame
 import org.apache.spark.sql.functions.{col, lit}
-import org.openivm.spark.common.{ChangePropagationFactory, FeatureGate, MvCatalog}
+import org.openivm.spark.common.{FeatureGate, MvCatalog}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 class SourceFreePinnedClockSpec extends IvmParitySpecBase("source-free-pinned-clock") with CdfMode {
@@ -128,8 +128,7 @@ class SourceFreePinnedClockSpec extends IvmParitySpecBase("source-free-pinned-cl
   it("does not admit source-free clocks through the legacy intercept recompute path") {
     val mode = "spark.openivm.changeFeed.mode"
     val name = "sfpc_intercept_mv"
-    spark.conf.set(mode, "intercept")
-    ChangePropagationFactory.evict(spark)
+    restartSpark(extraSparkConf + (mode -> "intercept"))
     try {
       val failure = intercept[Exception] {
         sql(s"CREATE MATERIALIZED VIEW $name REFRESH POLICY INCREMENTAL STRICT AS $literal").collect()
@@ -138,8 +137,7 @@ class SourceFreePinnedClockSpec extends IvmParitySpecBase("source-free-pinned-cl
         include("NONDETERMINISTIC_EXPRESSION")
       spark.catalog.tableExists(name) shouldBe false
     } finally {
-      spark.conf.set(mode, "cdf")
-      ChangePropagationFactory.evict(spark)
+      restartSpark(extraSparkConf)
     }
   }
 
