@@ -8243,7 +8243,7 @@ case class CreateMaterializedViewCommand(
               awaitPreparation()
             }
           }
-          OpenIvmStateBarrier.withMutation(spark) {
+          OpenIvmStateBarrier.withStoreMutation(spark) {
             verifyWrittenCommit()
             DeltaInputPlan.bindTarget(
               approval,
