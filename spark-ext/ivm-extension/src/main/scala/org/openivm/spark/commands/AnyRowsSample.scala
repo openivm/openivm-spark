@@ -14,7 +14,6 @@ private[spark] object AnyRowsSample {
       candidate: DataFrame,
       heldRows: Long,
       preRefillDeficit: Long,
-      refillRowsAdded: Long,
       refillRowsRead: Option[Long]
   )
 
@@ -34,22 +33,14 @@ private[spark] object AnyRowsSample {
     if (n == 0) rows.limit(0) else rows.coalesce(1).limit(n)
   }
 
-  /** `old` must be the published bag at the pinned old frontier; a supplied `oldCount` must be exact for that backing
-    * version. `removed` and `added` are complete negative and positive occurrence bags for the same interval. `refill`
-    * must read the pinned end input, never today's physical snapshot for a retained subscription. A proved append-only
-    * interval needs neither deletions nor refill: a short old sample already contained the entire old input.
-    *
-    * `stage` writes its bounded argument once to a fresh, command-owned location and returns a read pinned to those
-    * exact rows. The result can also refer to the already pinned old sample. Callers own stage lifetime, atomic
-    * publication and downstream differences. A refill's output count is not a physical scan metric: the latter is
-    * unknown unless `measuredRefillReads` supplies a source-only measurement for that refill.
+  /** Read the old bag and refill at their pinned frontiers. Stage each bounded candidate once so the published
+    * occurrences match the ones counted. Refill output cardinality is not a physical source-scan metric.
     */
   def transition(
       n: Int,
       old: DataFrame,
       appendOnly: Boolean,
-      oldCount: Option[Long] = None,
-      measuredRefillReads: () => Option[Long] = () => None
+      measuredRefillReads: () => Option[Long]
   )(removed: => DataFrame, added: => DataFrame, refill: => DataFrame)(
       stage: (String, DataFrame) => DataFrame
   ): Result = {
@@ -58,19 +49,17 @@ private[spark] object AnyRowsSample {
     require(supports(schema), s"Unsupported any-rows sample schema: ${schema.sql}")
 
     def checked(rows: DataFrame): DataFrame = {
-      val fields = rows.schema.fields
+      def columns(s: StructType) = s.toSeq.map(f => f.name -> f.dataType)
       require(
-        fields.length == schema.length && fields.zip(schema.fields).forall { case (a, b) =>
-          a.name == b.name && a.dataType == b.dataType
-        },
+        columns(rows.schema) == columns(schema),
         s"Any-rows sample expected ${schema.sql}, got ${rows.schema.sql}"
       )
       rows
     }
-    def withoutRefill(rows: DataFrame, count: Long): Result = Result(rows, count, n - count, 0L, Some(0L))
+    def withoutRefill(rows: DataFrame, count: Long): Result = Result(rows, count, n - count, Some(0L))
 
     if (n == 0) return withoutRefill(old.limit(0), 0L)
-    val before = oldCount.getOrElse(old.count())
+    val before = old.count()
     require(before >= 0 && before <= n, s"Pinned sample has $before rows for LIMIT $n")
     if (appendOnly && before == n) return withoutRefill(old, before)
 
@@ -93,7 +82,6 @@ private[spark] object AnyRowsSample {
     // the entire input. Use the SAME staged held bag for subtraction and publication, not two evaluations of LIMIT.
     val available = FloatingPointBits.exceptAll(prefix(checked(refill), n), held)
     val candidate = checked(stage("candidate", held.union(available.limit(deficit.toInt))))
-    val finalSize = candidate.count()
-    Result(candidate, finalSize, deficit, finalSize - count, measuredRefillReads())
+    Result(candidate, candidate.count(), deficit, measuredRefillReads())
   }
 }
