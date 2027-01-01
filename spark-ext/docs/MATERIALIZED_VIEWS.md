@@ -3595,7 +3595,10 @@ uses its accepted rows, not just the physical snapshot. A mismatch refuses
 CTAS using strict file reads, the creating driver can reuse its pinned cut on
 the first grouped refresh. The proof is specific to the build, target version,
 input identities and versions, query, clock and subscription state. Reused or
-recovered loads do not establish it.
+recovered loads do not establish it. A string-partitioned target can normalize
+empty strings to NULL, and `TIMESTAMP_MILLIS` can truncate timestamp values,
+including nested values. CREATE does not establish a row proof for those
+layouts.
 
 For eligible clocked groups over pinned Delta snapshots, CREATE also saves the
 proof with the source cursors, so a new driver can reuse it. The CREATE proof

@@ -335,7 +335,9 @@ class CalendarKeyedCdfSpec extends IvmParitySpecBase("calendar-keyed") with CdfM
                   | counts AS (SELECT s.k, s.hi, count(h.d) AS n FROM spans s
                   | LEFT JOIN ckp_hits h ON s.k=h.k AND s.hi>=h.d AND s.lo<=h.d GROUP BY s.k,s.hi)
                   | SELECT k, hi, n FROM counts""".stripMargin
-    sql(s"CREATE MATERIALIZED VIEW $view USING DELTA PARTITIONED BY (k) REFRESH POLICY INCREMENTAL STRICT AS $query")
+    sql(
+      s"CREATE MATERIALIZED VIEW $view USING DELTA TBLPROPERTIES ('delta.enableChangeDataFeed'='true') PARTITIONED BY (k) REFRESH POLICY INCREMENTAL STRICT AS $query"
+    )
     val id   = spark.sessionState.sqlParser.parseTableIdentifier(view)
     val meta = MvCatalog.lookup(spark, id).get
     meta.properties.contains(ClockedCdf.Property) shouldBe true

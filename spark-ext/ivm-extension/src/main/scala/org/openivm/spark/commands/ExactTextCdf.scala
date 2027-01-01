@@ -275,6 +275,21 @@ private[commands] object ExactTextCdf {
       case _ => None
     }
 
+  // Delta can normalize empty string partition keys; Parquet's millisecond encoding drops microseconds.
+  private def containsTimestamp(dataType: DataType): Boolean = dataType match {
+    case TimestampType          => true
+    case ArrayType(element, _)  => containsTimestamp(element)
+    case MapType(key, value, _) => containsTimestamp(key) || containsTimestamp(value)
+    case schema: StructType     => schema.fields.exists(f => containsTimestamp(f.dataType))
+    case _                      => false
+  }
+
+  def preservesCreateRows(spark: SparkSession, head: Snapshot): Boolean =
+    !head.metadata.partitionSchema.fields.exists(_.dataType.isInstanceOf[StringType]) &&
+      (spark.sessionState.conf.parquetOutputTimestampType.toString != "TIMESTAMP_MILLIS" || !containsTimestamp(
+        head.schema
+      ))
+
   val ClockedGroupRowsProperty  = "_ivm_clocked_group_rows_proven_v1"
   private val CreateGroupOrigin = "create:"
 
@@ -310,23 +325,11 @@ private[commands] object ExactTextCdf {
 
     def warmKnown: Boolean = !supportsGroupedEvidence && known
 
-    private def containsTimestamp(dataType: DataType): Boolean = dataType match {
-      case TimestampType          => true
-      case ArrayType(element, _)  => containsTimestamp(element)
-      case MapType(key, value, _) => containsTimestamp(key) || containsTimestamp(value)
-      case schema: StructType     => schema.fields.exists(f => containsTimestamp(f.dataType))
-      case _                      => false
-    }
-
     private def groupedDigest(head: Snapshot, version: Long, origin: String): Option[String] = Try {
       val conf = spark.sessionState.conf
-      if (origin == CreateGroupOrigin) {
-        // A successful CTAS does not prove that Delta preserved the rows through its write layout.
-        require(!head.metadata.partitionSchema.fields.exists(_.dataType.isInstanceOf[StringType]))
-        require(conf.parquetOutputTimestampType.toString != "TIMESTAMP_MILLIS" || !containsTimestamp(head.schema))
-      }
       require(
-        supportsGroupedEvidence && key.id == head.metadata.id && !conf.ignoreMissingFiles && !conf.ignoreCorruptFiles
+        supportsGroupedEvidence && key.id == head.metadata.id && !conf.ignoreMissingFiles && !conf.ignoreCorruptFiles &&
+          (origin != CreateGroupOrigin || preservesCreateRows(spark, head))
       )
       for {
         build  <- key.build

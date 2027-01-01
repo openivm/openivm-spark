@@ -8261,7 +8261,7 @@ case class CreateMaterializedViewCommand(
           if (!inPlace) CommandConcurrencyInjection.maybeBeforeReplacePublication()
           journal
         })
-        val published = profile.timeStep("create_mv_publish_metadata", s"sources=${meta.sourceTables.size}") {
+        val publication = profile.timeStep("create_mv_publish_metadata", s"sources=${meta.sourceTables.size}") {
           // The committed version is read straight off the Delta log snapshot:
           // a `DeltaTable.history` read would submit a Spark job that has to
           // queue behind the concurrent Delta data writes for a task slot.
@@ -8429,12 +8429,14 @@ case class CreateMaterializedViewCommand(
                 case NonFatal(error) =>
                   logWarning(s"[openivm] ${metaName(name)} is registered but its edges keep the load proof: $error")
               }
-            publishedMeta
+            (publishedMeta, target)
           }
         }
+        val (published, publishedTarget) = publication
         // A fresh CTAS evaluated this cut. Recovered, reused, declared-schema or lenient loads must not seed a proof.
         if (
           cdfInitialView.nonEmpty && groupedInitial.isEmpty && !reusedDeltaPath && recovering.isEmpty &&
+          ExactTextCdf.preservesCreateRows(spark, publishedTarget) &&
           !spark.sessionState.conf.ignoreMissingFiles && !spark.sessionState.conf.ignoreCorruptFiles &&
           clocked.exists(_.proveGroups) && requiredColumns.isEmpty &&
           createReceipt.exists(_.ctasRowsIntact(spark, dataLocation, published.lastVersion))
