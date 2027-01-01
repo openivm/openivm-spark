@@ -3300,11 +3300,9 @@ private[commands] object DeltaInputs extends Logging {
             (appended(name, change) && !(old(name).snapshot && recomputes) &&
               (old(name).rule.policy.skip || !replaced(name))) =>
         val p = old(name)
-        // Owner probes use the raw images transiently; their payloads come from the pinned snapshot.
-        val raw = plan.byteExactOwnerProbes && !p.rule.policy.skip && p.rule.policy.mode == "cdf" &&
-          WindowPartitionKeys.containsText(p.source.schema)
         // A snapshot input's appends must read as its snapshot does: as their files hold them.
-        val byteExact = raw || p.rawWinner || exactText || p.snapshot
+        val byteExact = p.rawWinner || exactText || p.snapshot ||
+          (p.rule.policy.mode == "cdf" && WindowPartitionKeys.containsText(p.source.schema))
         try {
           val rows = MvProjectionSource.project(
             change.read(spark, byteExact = byteExact, collected = aged(name)),
