@@ -3860,6 +3860,10 @@ private[commands] object MvCommandHelper {
       dataIdent == name || !fs.exists(log) || holdsFile(log) ||
       MvCatalog.list(spark).exists(meta => qualified(new Path(meta.location)) == qualified(path))
     ) return None
+    require(
+      !ReservedCreate.hasAttempt(spark, name, location),
+      s"A skipped-input CREATE attempt already reserved $location; keeping its files"
+    )
     // An unreadable catalog drops nothing; removing the folder alone deregisters it in a lakehouse.
     val registered = Try(registeredCatalogEntry(spark, dataIdent)).getOrElse(None)
     val ours = registered.forall { entry =>
@@ -6565,14 +6569,6 @@ case class CreateMaterializedViewCommand(
         "proof",
         s"Missing the committed Delta history for the original CREATE attempt at $dataLocation; keeping its files"
       )
-    // A missing Delta log cannot identify files left at a skipped-input target.
-    if (skipCreate) {
-      val path = new Path(dataLocation)
-      require(
-        ReservedCreate.emptyTarget(spark, path) || DeltaTable.isDeltaTable(spark, dataLocation),
-        "Unmarked skipped-input CREATE location"
-      )
-    }
     if (!replacingTarget && archived.isEmpty && recovery.isEmpty && !skipCreate)
       reclaimUncommittedCreate(spark, name, dataIdent, dataLocation).foreach { reclaimed =>
         logWarning(
@@ -6694,6 +6690,12 @@ case class CreateMaterializedViewCommand(
         }
     lazy val reservationProof =
       new CreateRecoveryProof(spark, this, analyzed, fingerprint, dataLocation, usesBackingDataTable)
+    lazy val firstLoadDeclaration = reservationProof.reservation("initial-directory-v1")
+    if (skipCreate && !DeltaTable.isDeltaTable(spark, dataLocation))
+      require(
+        ReservedCreate.admissible(spark, name, dataLocation, firstLoadDeclaration),
+        s"Unmarked skipped-input CREATE location: $dataLocation; keeping its files"
+      )
     def retryCreateBinding(load: Map[String, String]): String = {
       val definition = load.get(DeltaSourcePolicy.Property).map(_ => DeltaInputs.definition(load))
       val declared = MvMetadata(
@@ -7698,12 +7700,14 @@ case class CreateMaterializedViewCommand(
                           )
                           ReservedCreate.write(
                             spark,
+                            name,
                             dataLocation,
                             spark.sql(initialQuery),
                             dataTableProps,
                             partitionColumns,
                             effectiveClusterCols.getOrElse(Nil),
                             requiredColumns,
+                            firstLoadDeclaration,
                             reservationProof.reservation(DeltaInputs.definition(watermarkProps)),
                             createBinding,
                             createProof
@@ -8311,6 +8315,7 @@ case class CreateMaterializedViewCommand(
             .filter(_.metadata.configuration.contains(ReservedCreate.Key))
             .flatMap(_.metadata.configuration.get(CreateCommitReceipt.TokenKey))
       token.foreach(ReservedCreate.retire(spark, dataLocation, _))
+      ReservedCreate.forgetAttempt(spark, name, dataLocation)
     }
     replaced.foreach(RangeAggregateState.retireStored(spark, _))
     replaced.foreach(old => MaintainedReads.retire(spark, old.location))
