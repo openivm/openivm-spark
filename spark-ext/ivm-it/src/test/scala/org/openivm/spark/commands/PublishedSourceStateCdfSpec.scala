@@ -76,10 +76,10 @@ class PublishedSourceStateCdfSpec extends IvmParitySpecBase("published-source-st
     sql("CREATE TABLE pss_cluster_src (k INT, v STRING) USING DELTA")
     sql("INSERT INTO pss_cluster_src VALUES (1,'a'),(1,'a'),(2,NULL)")
     val body = "SELECT DISTINCT k,v FROM pss_cluster_src"
-    def publish(view: String, table: String, layout: String = "CLUSTER BY (v,k)", overrideKeys: String = ""): Unit =
+    def publish(view: String, table: String, layout: String = "CLUSTER BY (v,k)", options: String = ""): Unit =
       sql(
         s"CREATE MATERIALIZED VIEW $view TBLPROPERTIES ('openivm.publish.table'='$table'," +
-          s"'openivm.publish.replace'='true','delta.checkpointInterval'='17','delta.parquet.vorder.enabled'='true'$overrideKeys) $layout AS $body"
+          s"'openivm.publish.replace'='true','delta.checkpointInterval'='17','delta.parquet.vorder.enabled'='true'$options) $layout AS $body"
       )
     publish("pss_cluster_mv", "pss_cluster_out")
     val log   = DeltaTableVersion.registeredDeltaLogOption(spark, "pss_cluster_out").get
@@ -96,14 +96,17 @@ class PublishedSourceStateCdfSpec extends IvmParitySpecBase("published-source-st
     custom.metadata.partitionColumns shouldBe empty
     ClusteringMetadataDomain.fromSnapshot(custom).get.clusteringColumns shouldBe Seq(Seq("k"), Seq("v"))
     assertMvCorrect("pss_custom", body)
-    sql(
-      "CREATE TABLE pss_existing (k INT, v STRING) USING DELTA PARTITIONED BY (v) TBLPROPERTIES ('delta.checkpointInterval'='7')"
+    spark.sql(
+      "CREATE TABLE pss_existing (v STRING, k INT) USING DELTA PARTITIONED BY (v) " +
+        "TBLPROPERTIES ('delta.checkpointInterval'='7','delta.enableChangeDataFeed'='true','delta.enableDeletionVectors'='true')"
     )
-    publish("pss_existing_mv", "pss_existing")
+    sql("INSERT INTO pss_existing VALUES ('old',1),(NULL,2)")
+    publish("pss_existing_mv", "pss_existing", options = ",'delta.enableChangeDataFeed'='false'")
     val existing = DeltaTableVersion.registeredDeltaLogOption(spark, "pss_existing").get.update()
     existing.metadata.partitionColumns shouldBe Seq("v")
     existing.metadata.configuration("delta.checkpointInterval") shouldBe "17"
     existing.metadata.configuration("delta.parquet.vorder.enabled") shouldBe "true"
+    existing.metadata.configuration("delta.enableChangeDataFeed") shouldBe "false"
     assertMvCorrect("pss_existing", body)
   }
 

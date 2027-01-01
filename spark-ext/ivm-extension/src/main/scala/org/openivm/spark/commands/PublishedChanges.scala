@@ -118,11 +118,13 @@ private[commands] object PublishedChanges {
       exactFeed: Boolean = false
   ): Seq[Action] = {
     val head = txn.snapshot
-    val net  = NetProjection.cacheWithAdaptivePartitioning(NetProjection.consolidated(signed))
+    def write(data: DataFrame): Seq[Action] =
+      if (explicitCdf) txn.writeFiles(data) else PublishedTable.write(txn, data)
+    val net = NetProjection.cacheWithAdaptivePartitioning(NetProjection.consolidated(signed))
     try {
       val stats = net.agg(min(col(SignColumn))).head()
       if (stats.isNullAt(0)) Nil
-      else if (stats.getLong(0) > 0) PublishedTable.write(txn, NetProjection.expand(net))
+      else if (stats.getLong(0) > 0) write(NetProjection.expand(net))
       else {
         DeltaLog.assertRemovable(head)
         val canVectorize =
@@ -172,7 +174,7 @@ private[commands] object PublishedChanges {
             touched.map(_.remove) -> NetProjection.replacement(padStored(txn, existing), net)
           }
           val written =
-            if (!explicitCdf && (vectors || exactFeed) && CDCReader.isCDCEnabledOnTable(head.metadata, spark)) {
+            if (!explicitCdf && (vectors || exactFeed) && CDCReader.isCDCEnabledOnTable(txn.metadata, spark)) {
               // The change feed describes the signed copies, not the files re-added with a new deletion vector.
               val data   = replacement.withColumn(CDCReader.CDC_TYPE_COLUMN_NAME, lit(null).cast("string"))
               val output = data.unionByName(NetProjection.images(net))
@@ -180,10 +182,10 @@ private[commands] object PublishedChanges {
                 if (vectors)
                   WriteSizing.sized(output, output.queryExecution.optimizedPlan.stats.sizeInBytes, computed = true)
                 else output
-              val actions = PublishedTable.write(txn, sized)
+              val actions = write(sized)
               require(actions.exists(_.isInstanceOf[AddCDCFile]), "Missing publication change files")
               actions
-            } else PublishedTable.write(txn, replacement)
+            } else write(replacement)
           retired ++ written
         }
         if (!explicitCdf) dataActions
