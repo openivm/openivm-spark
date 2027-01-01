@@ -3,6 +3,7 @@ package org.openivm.spark.commands
 import java.io.IOException
 import java.nio.charset.StandardCharsets.UTF_8
 import java.nio.file.{Files, Path, Paths, StandardOpenOption}
+import java.security.MessageDigest
 import java.time.Instant
 import java.util.concurrent.{CountDownLatch, Executors, TimeUnit, TimeoutException}
 import java.util.concurrent.atomic.AtomicReference
@@ -17,6 +18,7 @@ import com.fasterxml.jackson.databind.ObjectMapper
 object PreparedIntentHunt {
   private val json = new ObjectMapper()
   private var report: Path = _
+  private var compilerRecorded = false
   private def record(kind: String, fields: (String, String)*): Unit = synchronized {
     val node = json.createObjectNode().put("kind", kind)
     fields.foreach { case (k, v) => node.put(k, v) }
@@ -26,6 +28,12 @@ object PreparedIntentHunt {
     record("sql", "text" -> query)
     val result = s.sql(query).collect()
     record("receipt", "text" -> query, "rows" -> result.mkString("[", ",", "]"))
+    val asset = Paths.get(s"/tmp/openivm-assets-${s.sparkContext.applicationId}/openivm.duckdb_extension")
+    if (!compilerRecorded && Files.isRegularFile(asset)) {
+      val sha = MessageDigest.getInstance("SHA-256").digest(Files.readAllBytes(asset)).map(b => f"${b & 0xff}%02x").mkString
+      record("compiler", "applicationId" -> s.sparkContext.applicationId, "sha256" -> sha)
+      compilerRecorded = true
+    }
     result
   }
   private def encoded(df: DataFrame): DataFrame = df.select(df.schema.fields.map(f =>
@@ -52,6 +60,7 @@ object PreparedIntentHunt {
     val route = args(3)
     val clock = args(4) == "clock"
     val epoch = args(5)
+    val recoveryFault = if (args.length > 6 && phase != "resume") args(6) else "none"
     Files.createDirectories(root)
     report = root.resolve(s"report-$epoch.jsonl")
     val s = SparkSession.builder().master("local[4]").appName("prepared-intent-hunt")
@@ -85,7 +94,7 @@ object PreparedIntentHunt {
     try {
       OpenIvmStateSync.maybeRestore(s)
       MvCatalog.ensureTables(s)
-      if (phase != "recover") {
+      if (phase == "warm" || phase == "crash") {
         sql(s, s"CREATE TABLE $src(id INT,v STRING,d DATE) USING DELTA TBLPROPERTIES ('delta.enableChangeDataFeed'='true')")
         sql(s, s"INSERT INTO $src VALUES (1,'seed',DATE '2026-03-01'),(1,'seed',DATE '2026-03-01')")
         EvaluationClock.withFixedClock(t0) {
@@ -153,11 +162,63 @@ object PreparedIntentHunt {
         }
       }
       intent(s, "before_B")
-      sql(s, s"INSERT INTO $src VALUES (3,'B',DATE '2026-03-09')")
+      if (phase != "resume") sql(s, s"INSERT INTO $src VALUES (3,'B',DATE '2026-03-09')")
       val expectedParent = peer.replace("current_date()", if (clock) "DATE '2026-03-09'" else "DATE '2026-03-08'")
       val expectedChild = s"SELECT a.id,a.v,b.v AS peer_v FROM ($expectedParent) a JOIN ($expectedParent) b ON a.id=b.id"
       EvaluationClock.withFixedClock(t1) {
-        sql(s, "REFRESH MATERIALIZED VIEW default.p_parent")
+        def refresh(): Unit = { sql(s, "REFRESH MATERIALIZED VIEW default.p_parent"); () }
+        if (recoveryFault == "none") refresh()
+        else {
+          var captures = 0
+          var injected = false
+          def fail(point: String): Unit = {
+            injected = true
+            record("second_pass_fault", "point" -> point)
+            throw new IOException(s"Injected second-pass $point")
+          }
+          try {
+            CommandConcurrencyInjection.withBeforeRefreshCapture {
+              if (Thread.currentThread().getName != "interpass-sibling") {
+                captures += 1
+                if (captures == 2) {
+                  intent(s, "between_passes")
+                  if (recoveryFault == "capture-fail") fail("capture")
+                  if (recoveryFault.startsWith("interpass")) {
+                    val error = new AtomicReference[Throwable]()
+                    val sibling = new Thread(new Runnable {
+                      override def run(): Unit = {
+                        val session = s.newSession()
+                        SparkSession.setActiveSession(session)
+                        try sql(session, "REFRESH MATERIALIZED VIEW default.p_peer")
+                        catch { case t: Throwable => error.set(t) }
+                      }
+                    }, "interpass-sibling")
+                    sibling.start()
+                    sibling.join(90000)
+                    require(!sibling.isAlive, "Interpass sibling did not finish")
+                    if (error.get() != null) throw error.get()
+                    record("interpass_published", "captured_pass" -> captures.toString)
+                    if (recoveryFault == "interpass-kill") {
+                      record("kill_ready", "route" -> "interpass-kill")
+                      while (true) Thread.sleep(1000)
+                    }
+                  }
+                }
+              }
+            } {
+              CommandConcurrencyInjection.withBeforeRefreshFinalize {
+                if (recoveryFault == "write-fail" && captures == 2) fail("write")
+              } { refresh() }
+            }
+            require(recoveryFault == "interpass-publish" && captures == 2,
+              "The requested second-pass failure was not observed")
+          } catch {
+            case e: IOException if injected && e.getMessage.startsWith("Injected second-pass") =>
+              record("second_pass_failed", "error" -> e.getMessage)
+              intent(s, "after_second_pass_failure")
+              refresh()
+          }
+        }
         intent(s, "after_first")
         check(s, "after_first", "default.p_parent", expectedParent)
         sql(s, "REFRESH MATERIALIZED VIEW default.p_peer")

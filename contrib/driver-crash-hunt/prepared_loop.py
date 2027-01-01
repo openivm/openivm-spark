@@ -1,10 +1,12 @@
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
 import signal
 import subprocess
 import time
+import zipfile
 import launch
 
 HERE = Path(__file__).resolve().parent
@@ -29,15 +31,17 @@ def phase(a, root, phase_name, epoch):
     opts = [x[2:] for x in (launch.REPO / "spark-ext/.sbtopts").read_text().splitlines() if x.startswith("-J--")]
     cmd = [launch.java(a.line), "-Xmx8g", "-XX:ActiveProcessorCount=8", *opts, "-cp", cp,
            "org.openivm.spark.commands.PreparedIntentHunt", str(root), phase_name, a.policy, a.route,
-           "clock" if a.clock else "plain", str(epoch)]
+           "clock" if a.clock else "plain", str(epoch), a.recovery_fault]
     with (root / f"driver-{epoch}.log").open("w") as out:
         child = subprocess.Popen(cmd, stdout=out, stderr=subprocess.STDOUT, cwd=launch.REPO,
-                                 env={**os.environ, "SPARK_LOCAL_IP": "127.0.0.1"})
+                                 env={**os.environ, "SPARK_LOCAL_IP": "127.0.0.1",
+                                      "OPENIVM_CLI_PATH": str(root / "absent-cli"),
+                                      "OPENIVM_EXTENSION_PATH": str(root / "absent-extension")})
         started = time.monotonic()
         killed = False
         while child.poll() is None:
             report = root / f"report-{epoch}.jsonl"
-            if phase_name == "crash" and report.exists() and '"kind":"kill_ready"' in report.read_text():
+            if report.exists() and '"kind":"kill_ready"' in report.read_text():
                 os.kill(child.pid, signal.SIGKILL)
                 killed = True
                 break
@@ -50,8 +54,9 @@ def phase(a, root, phase_name, epoch):
         print(json.dumps({"case": root.name, **receipt}), flush=True)
     if phase_name == "crash" and not killed:
         raise RuntimeError("Crash barrier was not reached")
-    if phase_name != "crash" and receipt["exit"]:
+    if phase_name != "crash" and receipt["exit"] and not (killed and a.recovery_fault == "interpass-kill"):
         raise RuntimeError("Repro failed before finishing; inspect report")
+    return receipt
 
 
 def main():
@@ -64,24 +69,43 @@ def main():
     p.add_argument("--cold", action="store_true")
     p.add_argument("--clock", action="store_true")
     p.add_argument("--repeat", type=int, default=1)
+    p.add_argument("--recovery-fault", default="none",
+                   choices=["none", "capture-fail", "write-fail", "interpass-publish", "interpass-kill"])
     a = p.parse_args()
     if a.action == "compile":
         compile_repro(a.line)
         return
     name = f"{a.build}-{a.line}-{a.policy.replace(' ','_')}-{a.route}-{'cold' if a.cold else 'warm'}-{'clock' if a.clock else 'plain'}-{a.repeat}"
+    if a.recovery_fault != "none":
+        name += f"-{a.recovery_fault}"
     root = HERE / "runs" / name
     root.mkdir(parents=True, exist_ok=False)
     phase(a, root, "crash" if a.cold else "warm", 0)
     if a.cold:
         time.sleep(4)
-        phase(a, root, "recover", 1)
+        recovered = phase(a, root, "recover", 1)
+        if recovered["killed"]:
+            time.sleep(4)
+            phase(a, root, "resume", 2)
     records = [json.loads(row) for file in sorted(root.glob("report-*.jsonl")) for row in file.read_text().splitlines()]
+    jar = HERE / f"jars/{a.build}-{a.line}.jar"
+    with zipfile.ZipFile(jar) as z:
+        extensions = [name for name in z.namelist() if name.endswith("/openivm.duckdb_extension")]
+        assert len(extensions) == 1, extensions
+        extension_sha = hashlib.sha256(z.read(extensions[0])).hexdigest()
+    compilers = [r for r in records if r["kind"] == "compiler"]
+    assert len(compilers) == (3 if a.recovery_fault == "interpass-kill" else 2 if a.cold else 1), compilers
+    assert all(r["sha256"] == extension_sha for r in compilers), compilers
     summary = {"case": name, "line": a.line, "build": a.build, "policy": a.policy,
                "route": a.route, "cold": a.cold, "clock": a.clock,
+               "recovery_fault": a.recovery_fault,
+               "jar_sha256": hashlib.sha256(jar.read_bytes()).hexdigest(),
+               "bundled_extension_sha256": extension_sha, "compilers": compilers,
                "comparisons": [r for r in records if r["kind"] == "compare"],
                "intents": [{"label": r["label"], "pending": r["pending"] != "none", "version": r["version"]}
                            for r in records if r["kind"] == "intent"],
-               "natural": [r for r in records if r["kind"] in ["sibling_published", "sibling_waited", "kill_ready"]]}
+               "natural": [r for r in records if r["kind"] in ["sibling_published", "sibling_waited", "kill_ready"]],
+               "second_pass": [r for r in records if r["kind"].startswith(("second_pass", "interpass"))]}
     (root / "summary.json").write_text(json.dumps(summary, indent=2))
     print(json.dumps(summary), flush=True)
 
