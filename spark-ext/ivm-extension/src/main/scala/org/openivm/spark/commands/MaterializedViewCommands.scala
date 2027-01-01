@@ -5608,6 +5608,7 @@ case class CreateMaterializedViewCommand(
       "Reserved Delta subscription property"
     )
 
+    windowOrder.toSeq.flatMap(_.orders).foreach(key => profile.appendStep("complete_window_order", key, 0L))
     profile.timeStep("create_mv_system_tables", "scope=mv_and_staging") {
       ensureSystemTables(spark, propagation.requiresDmlInterception)
     }
@@ -6288,7 +6289,7 @@ case class CreateMaterializedViewCommand(
       MvColumnContract.uniqueKey(spark, properties, analyzed.output.map(a => a.name -> a.dataType), publicOutputs)
     // The key as the view's readers name its columns, which CREATE records for every refresh.
     val publicKey = declaredKey.map(publicOutputs.publicName)
-    val tieMemo   = new UniqueKeys.Memo(declaredKey)
+    val tieMemo   = new UniqueKeys.Memo(declaredKey, storedMapOrder = refreshPolicy == RefreshPolicy.IncrementalStrict)
     val nondeterminism =
       if (refreshPolicy != RefreshPolicy.IncrementalStrict || !Incrementalization.checksDeterminism) Nil
       else

@@ -76,6 +76,9 @@ class StrictDeterminismSpec extends IvmParitySpecBase("strict-determinism") with
     sql("INSERT INTO sdt_ties VALUES (1, 1, 'a', 1.0), (1, 1, 'b', 2.0), (2, 3, 'c', 3.0), (3, 5, 'q', 4.0)")
     val query = latest("sdt_ties", ", struct(*)")
     create("sdt_ties_mv", "INCREMENTAL STRICT", latest("sdt_ties"))
+    val (report, plan) = explain("sdt_ties_report", "INCREMENTAL STRICT", latest("sdt_ties"))
+    report.get("completed_window_orders").get(0).asText() shouldBe "STRUCT(`k`, `t`, `v`, `w`)"
+    plan should include("Completed window ORDER BY with: STRUCT(`k`, `t`, `v`, `w`)")
     val stored = meta("sdt_ties_mv").get.querySql
     StrictWindowOrder
       .normalized(sql(stored).queryExecution.analyzed)
@@ -166,6 +169,12 @@ class StrictDeterminismSpec extends IvmParitySpecBase("strict-determinism") with
     sql("INSERT INTO sdt_maps VALUES (1, 1, NULL), (2, 1, map())")
     refresh("sdt_maps_mv").getAs[String]("outcome") shouldBe "incremental_executed"
     maps()
+
+    val manual = query.replace("t DESC)", "t DESC, k, t, sort_array(map_entries(m)), map_entries(m))")
+    explain("sdt_maps_auto", "AUTO", manual)._1.get("tie_dependent").asBoolean() shouldBe true
+    val computed =
+      query.replace("FROM sdt_maps)", "FROM (SELECT k, t, map_from_entries(map_entries(m)) AS m FROM sdt_maps))")
+    StrictWindowOrder.complete(spark, computed, RefreshPolicy.IncrementalStrict) shouldBe computed
 
     spark.sql("CREATE TABLE sdt_parquet (k INT, v STRING) USING parquet")
     val input = intercept[AnalysisException](
