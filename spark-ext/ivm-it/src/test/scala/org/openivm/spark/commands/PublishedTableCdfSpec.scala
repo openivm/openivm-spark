@@ -288,11 +288,25 @@ class PublishedTableCdfSpec extends IvmParitySpecBase("published-table") with Cd
     sql(s"INSERT OVERWRITE TABLE $out $query")
     refreshMv(view)
     consume(changed = false)
-    sql(s"CREATE OR REPLACE TABLE $out USING DELTA AS SELECT 98 AS k,98 AS v,current_date() AS d")
-    head(out).metadata.id should not be original.metadata.id
-    sql(s"INSERT INTO $input VALUES (5,8,current_date())")
-    refreshMv(view)
-    consume()
+    Seq(false, true).foreach { retake =>
+      val prior = head(out).metadata.id
+      sql(
+        s"CREATE OR REPLACE TABLE $out USING DELTA AS SELECT k,v,current_date() AS d FROM VALUES (98,98),(98,98),(99,99) AS t(k,v)"
+      )
+      val intermediate = head(out).metadata.id
+      intermediate should not be prior
+      sql(s"OPTIMIZE $out")
+      sql(
+        s"CREATE OR REPLACE TABLE $out USING DELTA AS SELECT k,v,current_date() AS d FROM VALUES (97,97),(97,97),(99,99) AS t(k,v)"
+      )
+      head(out).metadata.id should not be intermediate
+      sql(s"OPTIMIZE $out")
+      if (retake) {
+        sql(s"INSERT INTO $input VALUES (5,8,current_date())")
+        refreshMv(view)
+      }
+      consume()
+    }
     sql(s"INSERT INTO $input VALUES (6,9,current_date())")
     refreshMv(view)
     consume()

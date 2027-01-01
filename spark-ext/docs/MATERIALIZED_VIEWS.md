@@ -111,6 +111,9 @@ A concurrent destination change refuses the commit. Schema/type/location checks
 and other-publisher ownership still refuse; the default remains parity-only.
 Existing STRICT consumers, including clocked views, consume a takeover's proven
 row changes; its publication reason is a receipt, not a change to the table contract.
+Multiple CREATE OR REPLACE rebuilds in the same continuous Delta log are read as
+the net change from the accepted cut, including before the publisher retakes the
+table. Each intervening commit must preserve the reader's other contracts.
 Read-neutral Delta settings, including Fabric V-Order and statistics settings,
 do not change that proof. Missing change history or other metadata changes still require the reported
 one-time `REFRESH MATERIALIZED VIEW ... FULL` recovery before incremental refresh resumes.
