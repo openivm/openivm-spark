@@ -30,7 +30,7 @@ object MvProjectionSource {
         case Some(plan)                                                      => projection(plan)
         case None if DeltaTableVersion.catalogTable(spark, source).isDefined => None
         case None =>
-          try projection(StatementRelations.table(spark, source).queryExecution.analyzed)
+          try projection(StatementRelations.analysis(spark, source))
           catch { case _: AnalysisException => None }
       }
 
