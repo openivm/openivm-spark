@@ -7,7 +7,9 @@ import org.openivm.spark.common.{
   OpenIvmGarbageCollector,
   OpenIvmStatePaths,
   RefreshProfileCatalog,
-  RefreshProfileRow
+  RefreshProfileRow,
+  StagingCatalog,
+  StagingDelta
 }
 import org.openivm.spark.telemetry.{BoundedTelemetryQueue, BoundedTelemetryRuntime, OpenIvmExecutionSpan}
 import org.scalatest.BeforeAndAfterEach
@@ -21,10 +23,10 @@ import java.nio.file.Files
 import java.security.MessageDigest
 import java.sql.Timestamp
 import java.util.UUID
-import java.util.concurrent.{CountDownLatch, CopyOnWriteArrayList, TimeUnit}
+import java.util.concurrent.{CountDownLatch, CopyOnWriteArrayList, Executors, TimeUnit}
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicReference}
 
-import scala.concurrent.{Await, Future}
+import scala.concurrent.{Await, ExecutionContext, Future}
 import scala.concurrent.duration._
 import scala.jdk.CollectionConverters._
 import scala.io.Source
@@ -68,6 +70,32 @@ object OpenIvmStateSyncFreshRestoreProbe {
       SparkSession.clearActiveSession()
       SparkSession.clearDefaultSession()
     }
+  }
+}
+
+private[rocksdb] object OpenIvmStateSyncInterruptedBackupProbe {
+  def main(args: Array[String]): Unit = {
+    val spark = SparkSession
+      .builder()
+      .master("local[1]")
+      .appName("openivm-interrupted-backup-probe")
+      .config("spark.ui.enabled", "false")
+      .config("spark.driver.host", "localhost")
+      .config("spark.driver.bindAddress", "127.0.0.1")
+      .config("spark.sql.warehouse.dir", args(0))
+      .config(FeatureGate.StateSyncUriKey, args(1))
+      .config(FeatureGate.StatePathKey, args(2))
+      .config(FeatureGate.StateSyncAsyncEnabledKey, "false")
+      .config(FeatureGate.StateSyncCheckpointEnabledKey, "true")
+      .getOrCreate()
+    OpenIvmStateSync.maybeRestore(spark)
+    StagingCatalog.record(
+      spark,
+      StagingDelta("default.coverage_source", "INSERT", "unpublished", new Timestamp(2L), Nil)
+    )
+    OpenIvmStateSync.setBeforeSnapshotCommitHookForTesting(() => Runtime.getRuntime.halt(71))
+    OpenIvmStateSync.backupNow(spark)
+    throw new IllegalStateException("publication did not reach its interruption point")
   }
 }
 
@@ -319,6 +347,149 @@ class OpenIvmStateSyncCheckpointCanarySpec extends AnyFunSpec with BeforeAndAfte
   }
 
   describe("synchronous checkpoint canary") {
+    it("serves 128 unchanged requests from a fresh verified V2 restore without a capture or publication") {
+      val remote = newDir("restored-coverage-remote")
+      val source = newSpark(
+        "restored-coverage-source",
+        remote,
+        Seq(FeatureGate.StatePathKey -> newDir("restored-coverage-source-state").getAbsolutePath)
+      )
+      StagingCatalog.record(
+        source,
+        StagingDelta("default.coverage_source", "INSERT", "published", new Timestamp(1L), Nil)
+      )
+      OpenIvmStateSync.backupNow(source)
+      val committed = commitDetails(source, remote.toURI.toString)
+      stopSpark(source)
+      OpenIvmStateSync.resetForTesting()
+      receipts.clear()
+      OpenIvmStateSync.setStateSyncRequestReceiptHookForTesting(receipt => { receipts.add(receipt); () })
+      val spark = newSpark(
+        "restored-coverage-reader",
+        remote,
+        Seq(FeatureGate.StatePathKey -> newDir("restored-coverage-reader-state").getAbsolutePath)
+      )
+      OpenIvmStateSync.maybeRestore(spark)
+      OpenIvmStateSync.requireWriter(spark)
+      StagingCatalog.referencedStagingPaths(spark) shouldBe Set("published")
+      val captures = new AtomicInteger()
+      OpenIvmStateSync.setBeforeCaptureHookForTesting(() => { captures.incrementAndGet(); () })
+      implicit val execution: scala.concurrent.ExecutionContextExecutorService =
+        ExecutionContext.fromExecutorService(Executors.newFixedThreadPool(128))
+      val start = new CountDownLatch(1)
+      try {
+        val requests = (1 to 128).map { index =>
+          Future {
+            start.await()
+            setRequestId(spark, s"restored-$index")
+            try OpenIvmStateSync.backupNow(spark)
+            finally setRequestId(spark, null)
+          }
+        }
+        start.countDown()
+        Await.result(Future.sequence(requests), 60.seconds)
+        captures.get() shouldBe 0
+        receipts.size() shouldBe 128
+        all(receipts.asScala.map(_.reused)) shouldBe true
+        all(receipts.asScala.map(_.published)) shouldBe false
+        all(receipts.asScala.map(_.coverageProven)) shouldBe true
+        all(receipts.asScala.map(_.publicationGeneration)) shouldBe Some(committed._1)
+        committedGenerations(spark, remote.toURI.toString) shouldBe Seq(committed._1)
+
+        StagingCatalog.record(
+          spark,
+          StagingDelta("default.coverage_source", "INSERT", "changed", new Timestamp(2L), Nil)
+        )
+        OpenIvmStateSync.setBeforeSnapshotCommitHookForTesting(() => throw new java.io.IOException("commit failed"))
+        intercept[java.io.IOException](OpenIvmStateSync.backupNow(spark))
+        receipts.asScala.last.acknowledged shouldBe false
+        OpenIvmStateSync.setBeforeSnapshotCommitHookForTesting(null)
+        OpenIvmStateSync.backupNow(spark)
+        receipts.asScala.last.published shouldBe true
+        receipts.asScala.last.reused shouldBe false
+        captures.get() shouldBe 2
+        committedGenerations(spark, remote.toURI.toString).size shouldBe 2
+      } finally {
+        start.countDown()
+        execution.shutdownNow()
+        execution.awaitTermination(10, TimeUnit.SECONDS)
+        OpenIvmStateSync.setBeforeCaptureHookForTesting(null)
+        OpenIvmStateSync.setBeforeSnapshotCommitHookForTesting(null)
+      }
+    }
+
+    it("publishes local-ahead state on a cold retry after the previous driver dies before publication") {
+      val remote = newDir("cold-retry-remote")
+      val state  = newDir("cold-retry-state")
+      val source = newSpark("cold-retry-source", remote, Seq(FeatureGate.StatePathKey -> state.getAbsolutePath))
+      StagingCatalog.record(
+        source,
+        StagingDelta("default.coverage_source", "INSERT", "published", new Timestamp(1L), Nil)
+      )
+      OpenIvmStateSync.backupNow(source)
+      val committed = commitDetails(source, remote.toURI.toString)
+      stopSpark(source)
+      OpenIvmStateSync.resetForTesting()
+      val log = new File(newDir("cold-retry-child"), "interrupted.log")
+      val modules = ManagementFactory.getRuntimeMXBean.getInputArguments.asScala
+        .filter(arg => arg.startsWith("--add-opens=") || arg.startsWith("--add-exports="))
+      val process = new ProcessBuilder(
+        (Seq(new File(System.getProperty("java.home"), "bin/java").getAbsolutePath, "-Xmx1g") ++ modules ++ Seq(
+          "-cp",
+          System.getProperty("java.class.path"),
+          "org.openivm.spark.common.rocksdb.OpenIvmStateSyncInterruptedBackupProbe",
+          newDir("cold-retry-child-warehouse").getAbsolutePath,
+          remote.toURI.toString,
+          state.getAbsolutePath
+        )): _*
+      ).redirectErrorStream(true).redirectOutput(log).start()
+      try {
+        process.waitFor(120, TimeUnit.SECONDS) shouldBe true
+        withClue(s"interrupted driver log: $log; ") { process.exitValue() shouldBe 71 }
+      } finally
+        if (process.isAlive) {
+          process.destroyForcibly()
+          process.waitFor(10, TimeUnit.SECONDS)
+        }
+      val unowned = newSpark(
+        "cold-retry-unowned",
+        remote,
+        Seq(FeatureGate.StatePathKey -> newDir("cold-retry-unowned-state").getAbsolutePath)
+      )
+      OpenIvmStateSync.maybeRestore(unowned)
+      intercept[StateSyncWriterException](OpenIvmStateSync.backupNow(unowned)).errorClass shouldBe
+        StateSyncWriterException.WriterConflict
+      committedGenerations(unowned, remote.toURI.toString) shouldBe Seq(committed._1)
+      stopSpark(unowned)
+      OpenIvmStateSync.resetForTesting()
+      val spark = newSpark("cold-retry-reader", remote, Seq(FeatureGate.StatePathKey -> state.getAbsolutePath))
+      OpenIvmStateSync.maybeRestore(spark)
+      StagingCatalog.referencedStagingPaths(spark) shouldBe Set("published", "unpublished")
+      receipts.clear()
+      OpenIvmStateSync.setStateSyncRequestReceiptHookForTesting(receipt => { receipts.add(receipt); () })
+      intercept[StateSyncWriterException](OpenIvmStateSync.backupNow(spark)).getMessage should include(
+        StateSyncWriterException.WriterConflict
+      )
+      receipts.asScala.last.acknowledged shouldBe false
+      receipts.clear()
+      OpenIvmStateSync.setWriterLeaseClockForTesting(() => System.currentTimeMillis() + TimeUnit.MINUTES.toMillis(3))
+      OpenIvmStateSync.backupNow(spark)
+      receipts.size() shouldBe 1
+      receipts.get(0).published shouldBe true
+      receipts.get(0).reused shouldBe false
+      committedGenerations(spark, remote.toURI.toString).size shouldBe 2
+      receipts.get(0).publicationGeneration should not be Some(committed._1)
+      stopSpark(spark)
+      OpenIvmStateSync.resetForTesting()
+      val fresh = newSpark(
+        "cold-retry-fresh",
+        remote,
+        Seq(FeatureGate.StatePathKey -> newDir("cold-retry-fresh-state").getAbsolutePath)
+      )
+      OpenIvmStateSync.maybeRestore(fresh)
+      StagingCatalog.referencedStagingPaths(fresh) shouldBe Set("published", "unpublished")
+    }
+
     it("publishes a post-cleanup archive after partial trigger deletion and restores it in a fresh JVM") {
       val fixtureRoot = newDir("partial-sweep")
       val remote      = new File(fixtureRoot, "remote")
