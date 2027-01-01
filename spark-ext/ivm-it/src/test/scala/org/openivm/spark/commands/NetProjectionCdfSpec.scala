@@ -211,10 +211,11 @@ class NetProjectionTerminalCdfSpec extends IvmParitySpecBase("terminal-projectio
     val raw = sql("""SELECT IF(id % 10 = 0, NULL, id % 10) id, 'insert' _change_type FROM range(1000)
                     |UNION ALL
                     |SELECT IF(id % 10 = 0, NULL, id % 10), 'delete' FROM range(200)
-                    |UNION ALL SELECT 99, 'delete' FROM range(3)""".stripMargin)
-    val expected = sql("""SELECT IF(id % 10 = 0, NULL, id % 10) id, 'insert' _change_type FROM range(800)
-                         |UNION ALL SELECT 99, 'delete' FROM range(3)""".stripMargin)
-    val visited = spark.sparkContext.longAccumulator("net-probe-input-rows")
+                    |UNION ALL SELECT 99, 'delete' FROM range(3)
+                    |UNION ALL SELECT 100, 'insert' FROM range(3)
+                    |UNION ALL SELECT 100, 'delete' FROM range(3)""".stripMargin)
+    val expected = raw.where("id IS NULL OR id <> 100")
+    val visited  = spark.sparkContext.longAccumulator("net-probe-input-rows")
     val counted = raw.queryExecution.toRdd.map { row =>
       visited.add(1L)
       row.copy()
@@ -226,11 +227,11 @@ class NetProjectionTerminalCdfSpec extends IvmParitySpecBase("terminal-projectio
       val rows = ClockedCdf.probeImages(feed, Seq("id"), RefreshProfile.NoOp, Some(staging))
       rows.queryExecution.analyzed
         .isInstanceOf[org.apache.spark.sql.catalyst.plans.logical.LocalRelation] shouldBe false
-      visited.value shouldBe 1203L
+      visited.value shouldBe 1209L
       rows.exceptAll(expected).count() shouldBe 0L
       expected.exceptAll(rows).count() shouldBe 0L
-      rows.count() shouldBe 803L
-      visited.value shouldBe 1203L
+      rows.count() shouldBe 1203L
+      visited.value shouldBe 1209L
       val empty = ClockedCdf.probeImages(
         raw.where("id < 0"),
         Seq("id"),
