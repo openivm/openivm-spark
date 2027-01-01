@@ -16,6 +16,7 @@ import org.apache.spark.sql.catalyst.plans.logical.{
   View,
   Window
 }
+import org.openivm.spark.common.StatementSnapshots
 import org.openivm.spark.compiler.SparkTimeTravelSql
 
 import scala.util.control.NonFatal
@@ -46,7 +47,7 @@ private[commands] object WindowJoinAffectedKeys extends Logging {
       if (sourceOf(plan).isDefined || plan.isInstanceOf[View]) Seq(plan)
       else plan +: plan.children.flatMap(nodes)
 
-    val plan       = InlineCTE(alwaysInline = true)(spark.sql(querySql).queryExecution.analyzed)
+    val plan       = InlineCTE(alwaysInline = true)(StatementSnapshots.frame(spark, querySql).queryExecution.analyzed)
     val queryNodes = nodes(plan)
     if (
       queryNodes.exists { node =>
