@@ -517,6 +517,21 @@ class PublishedTableCdfSpec extends IvmParitySpecBase("published-table") with Cd
     assertMvCorrect("pubmap_ids", "SELECT 2 AS id")
   }
 
+  it("keeps a log reader of a publication that replaced every row current after the old files expired") {
+    sql("CREATE TABLE pubexp_src USING DELTA AS SELECT 1 AS id")
+    sql(publish("pubexp_mv", "pubexp_out", "SELECT id FROM pubexp_src").replace("INCREMENTAL STRICT", "FULL"))
+    sql("CREATE MATERIALIZED VIEW pubexp_ids AS SELECT id FROM pubexp_out WITH ('changeFeedMode'='log')")
+    def files() = head("pubexp_out").allFiles.collect().map(_.path).toSet
+    val before  = files()
+    sql("INSERT OVERWRITE pubexp_src SELECT 2")
+    refreshMv("pubexp_mv")
+    val expired = before -- files()
+    expired shouldBe before
+    expired.foreach(path => Files.delete(Paths.get(head("pubexp_out").path.getParent.toUri).resolve(path)))
+    refreshMv("pubexp_ids")
+    assertMvCorrect("pubexp_ids", "SELECT 2 AS id")
+  }
+
   it("reclaims a retired publication of an ARRAY column, or refuses it before registering the view") {
     sql("CREATE TABLE pubarr_src USING DELTA AS SELECT 1 AS k, array(1, 2) AS items")
     val query = "SELECT k, items FROM pubarr_src"

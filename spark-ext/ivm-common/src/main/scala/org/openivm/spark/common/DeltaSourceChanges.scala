@@ -725,9 +725,10 @@ object DeltaSourceChanges {
             }
           case _ => false
         }
-        // A log reader that cannot compare the rows of two files restarts at a publication that replaced them all.
-        val exact = publication && (skip || cdf || tombstones.isEmpty || tombstones.size < before ||
-          SourceVersionDelta.supportsBagDiff(readSnapshot.schema))
+        // A reader that cannot compare the rows of two files, or whose old files expired, restarts at a publication
+        // that replaced them all.
+        val exact = publication && (skip || tombstones.isEmpty || tombstones.size < before || (cdf && cdc.nonEmpty) ||
+          ((cdf || SourceVersionDelta.supportsBagDiff(readSnapshot.schema)) && checks.present(removed)))
         val overwrite = !managed && version > 0L && isOverwrite(commit) &&
           !exact &&
           files.size == added.size && tombstones.size == removed.size &&
@@ -1541,6 +1542,12 @@ object DeltaSourceChanges {
         change.removed.foreach(data)
       }
 
+    def present(files: Seq[AddFile]): Boolean =
+      try {
+        files.foreach(data)
+        true
+      } catch { case _: java.io.FileNotFoundException => false }
+
     def data(file: AddFile): Unit = {
       check(absolute(file.path), Some(file.size))
       Option(file.deletionVector)
@@ -1553,9 +1560,10 @@ object DeltaSourceChanges {
       if (path.isAbsolute) path else new Path(log.dataPath, path)
     }
 
-    private def check(path: Path, size: Option[Long]): Unit = if (seen.add(path)) {
+    private def check(path: Path, size: Option[Long]): Unit = if (!seen(path)) {
       val status = path.getFileSystem(conf).getFileStatus(path)
       require(status.isFile && size.forall(_ == status.getLen), s"Invalid Delta replay file $path")
+      seen += path
     }
   }
 }

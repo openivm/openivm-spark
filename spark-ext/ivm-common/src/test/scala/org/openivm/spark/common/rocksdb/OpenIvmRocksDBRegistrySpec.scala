@@ -7,6 +7,7 @@ import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.types.{StringType, StructField, StructType}
 import org.scalatest.BeforeAndAfterEach
+import org.scalatest.concurrent.Eventually.{eventually, interval, timeout}
 import org.scalatest.funspec.AnyFunSpec
 import org.scalatest.matchers.should.Matchers
 
@@ -1325,21 +1326,28 @@ class OpenIvmRocksDBRegistrySpec extends AnyFunSpec with BeforeAndAfterEach with
       val spark = newSpark("registry-long-queue", Seq(OpenIvmRocksDBConf.LockTimeoutKey -> "2s"))
       val path  = newDir("long-queue-db").getCanonicalPath
       // From the fourth on, each arrives while the third still waits, past its own timeout.
-      val arrivals = Seq(0L, 200L, 400L, 1500L, 2700L, 3900L)
+      val pauses   = Seq(0L, 200L, 200L, 1100L, 1200L, 1200L)
       val ran      = java.util.Collections.synchronizedList(new java.util.ArrayList[Int]())
-      withPool(arrivals.size) { pool =>
-        val queued = arrivals.zipWithIndex.map { case (delay, i) =>
-          Future {
-            Thread.sleep(delay)
+      val failures = new java.util.concurrent.ConcurrentLinkedQueue[Throwable]()
+      val queued = pauses.zipWithIndex.map { case (pause, i) =>
+        Thread.sleep(pause)
+        val thread = new Thread(() =>
+          try
             OpenIvmRocksDBRegistry.withTransient(spark, path, Seq("meta"), bounded = true) { _ =>
               ran.add(i)
               Thread.sleep(1200)
             }
-          }(pool)
+          catch { case error: Throwable => failures.add(error) }
+        )
+        thread.start()
+        eventually(timeout(30.seconds), interval(5.millis)) {
+          assert(ran.contains(i) || !failures.isEmpty || thread.getStackTrace.exists(_.getMethodName == "timedWait"))
         }
-        Await.result(Future.sequence(queued), 60.seconds)
+        thread
       }
-      ran.asScala shouldBe arrivals.indices
+      queued.foreach(_.join(60000L))
+      failures.asScala shouldBe empty
+      ran.asScala shouldBe pauses.indices
       OpenIvmRocksDBRegistry.handleSnapshotForTesting shouldBe NoLiveOrReachableRocksDbHandles
     }
 
