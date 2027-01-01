@@ -136,9 +136,13 @@ package org.openivm.spark.commands {
 
     it("normalizes patch and vendor builds without accepting another Spark line or prerelease") {
       SparkRelease("4.1.1.5.5.123.1") shouldBe SparkRelease("4.1.1.5.5.456.2")
+      SparkRelease("4.1.1.5.5-20270115") shouldBe "4.1"
+      SparkRelease("3.3.1.5.2-100223822") shouldBe "3.3"
       SparkRelease("3.5.1.7") shouldBe "3.5"
       SparkRelease("4.1.2.7") shouldBe SparkRelease("4.1.1.7")
       SparkRelease("3.5.5.7") should not be SparkRelease("4.1.2.7")
+      SparkRelease("4.1.0-SNAPSHOT") shouldBe "4.1.0-SNAPSHOT"
+      SparkRelease("4.1.0-preview1") shouldBe "4.1.0-preview1"
       SparkRelease("4.1.1-rc1") shouldBe "4.1.1-rc1"
       SparkRelease("4.1.1.7-custom") shouldBe "4.1.1.7-custom"
     }
