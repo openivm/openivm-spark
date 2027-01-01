@@ -251,6 +251,9 @@ private[commands] object PublishedTable {
         !MvCatalog.relationExists(spark, sqlIdent(target)) && ReservedCreate.emptyTarget(spark, tablePath),
         s"Refusing existing publication destination $target without an explicit takeover"
       )
+      clusterOverride(props).foreach { keys =>
+        validateDestinationLayout(expected, Nil, keys.map(Seq(_)), deltaProperties(props), spark)
+      }
       val source = DeltaTableVersion.requireSnapshot(spark, meta.location)
       binding ++ Map(
         Destination -> UUID.randomUUID().toString,
@@ -284,9 +287,6 @@ private[commands] object PublishedTable {
               owner.isEmpty && props.get(Takeover).contains(s"$id@${head.version}"),
               "Takeover requires the original unowned Delta UUID@version"
             )
-          clusterOverride(props).foreach { keys =>
-            validateDestinationLayout(expected, Nil, keys.map(Seq(_)), deltaProperties(props), spark)
-          }
           val source = DeltaLog.forTable(spark, new Path(meta.location)).update()
           if (!replaces(props))
             parity(
