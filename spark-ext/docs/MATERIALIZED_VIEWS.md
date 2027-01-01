@@ -609,8 +609,9 @@ leave a pending pinned operation.
 
 CREATE and each snapshot rebuild record the Apache Spark line (major.minor)
 and a digest of the SQL settings that computed the rows. Patch releases and
-numeric vendor builds within one line are equivalent (for example, `4.1.1.101`
-and `4.1.2.202`); moving between `3.5` and `4.1` still requires a new baseline.
+numeric vendor builds with dot or hyphen separators within one line are equivalent
+(for example, `4.1.1.101`, `4.1.2.202` and `4.1.1.5.5-20270115`);
+moving between `3.5` and `4.1` still requires a new baseline.
 New fingerprints use effective values of named semantic settings (time zone,
 ANSI, legacy, parser, datetime, decimal, collation and file-read policies),
 whether set or defaulted, plus the registrations and options of catalogs the
