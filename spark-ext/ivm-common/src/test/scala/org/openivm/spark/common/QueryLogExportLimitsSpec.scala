@@ -97,6 +97,24 @@ class QueryLogExportLimitsSpec extends QueryLogExportTestBase("query-log-export-
       state("output-bound").path("status").asText() shouldBe "complete"
     }
 
+    it("keeps full unreleased exports when the size sweep drops oversized SQL from SHOW") {
+      spark.conf.set(FeatureGate.DiagnosticHistoryMaxBytesKey, "512")
+      try {
+        begin("history-budget")
+        val capture   = invocation("history-budget", "budget_native")
+        val now       = new java.sql.Timestamp(System.currentTimeMillis())
+        val oversized = row(capture, sql = "é" * 400).copy(profileTimestamp = now)
+        val tail      = row(capture, 1).copy(profileTimestamp = now)
+        append(capture, oversized, tail)
+        finish("history-budget", capture)
+        records(terminal("history-budget")).map(_.path("sql_text").asText()) shouldBe Seq(
+          oversized.sqlText,
+          tail.sqlText
+        )
+        RefreshSqlLogCatalog.scanAll(spark).filter(_.refreshId == capture.refreshId) shouldBe Seq(tail)
+      } finally spark.conf.unset(FeatureGate.DiagnosticHistoryMaxBytesKey)
+    }
+
     it("detects any row logged after native completion rather than silently changing a completed trace") {
       begin("after-finish")
       val capture = invocation("after-finish", "after_finish_native")

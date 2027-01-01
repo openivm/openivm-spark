@@ -97,10 +97,13 @@ index/metadata, not the cumulative legacy SHOW log. Unfinished/busy releases
 fail explicitly; missing/already-released requests are an idempotent no-op.
 
 The cumulative SHOW log keeps a statement for `spark.openivm.queryLog.retention`
-(default `7d`; zero or negative keeps every statement). It lives in the
+(default `7d`; zero or negative disables age expiry). It lives in the
 synchronized state root, so each publication and restore carries it: at most
 hourly, a write drops the statements older than that, and the export index of
-an unreleased request is unaffected.
+an unreleased request is unaffected. The optional
+[`spark.openivm.diagnostics.historyMaxBytes`](STATE_SYNCHRONIZATION.md#stores-opened-per-operation)
+sweep may remove a statement from SHOW before that age; it does not remove
+it from an unreleased export.
 
 All retention settings below use the `spark.openivm.queryLog.export.` prefix
 and are read from SparkContext configuration at the application's first `begin`:

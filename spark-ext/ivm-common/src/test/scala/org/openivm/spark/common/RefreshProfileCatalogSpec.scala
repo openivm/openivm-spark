@@ -365,6 +365,23 @@ class RefreshProfileCatalogSpec extends AnyFunSpec with BeforeAndAfterAll with M
       RefreshProfileCatalog.scanAll(spark).map(_.refreshId) shouldBe Seq("legacy_new", "later")
     }
 
+    it("applies the byte budget with age expiry disabled, preserving even oversized and legacy latest receipts") {
+      RefreshProfileCatalog.ensureTables(spark)
+      RefreshProfileCatalog.removeAll(spark)
+      val idle = evidence("legacy", "default.idle", 1000L)
+      val busy =
+        evidence("large", "default.busy", 3000L).copy(detail = s"""{"view":"default.busy","padding":"${"x" * 2048}"}""")
+      val tail = row("tail", "default.busy", 4000L, 0, "compile", 1L, "")
+      writeLegacy(Seq(idle, evidence("superseded", "default.busy", 2000L)))
+      spark.conf.set(FeatureGate.DiagnosticHistoryMaxBytesKey, "1k")
+      try withRetention("0")(RefreshProfileCatalog.record(spark, Seq(busy, tail)))
+      finally spark.conf.unset(FeatureGate.DiagnosticHistoryMaxBytesKey)
+      OpenIvmRocksDBRegistry.close(RefreshProfileCatalog.dbPath(spark))
+      RefreshProfileCatalog.scanAll(spark) shouldBe Seq(idle, busy, tail)
+      RefreshProfileCatalog.latestEvidence(spark, "default.idle") shouldBe Some(idle)
+      RefreshProfileCatalog.latestEvidence(spark, "default.busy") shouldBe Some(busy)
+    }
+
     it("forgets a dropped view's latest evidence and leaves its profile rows to the retention") {
       RefreshProfileCatalog.ensureTables(spark)
       RefreshProfileCatalog.removeAll(spark)
