@@ -29,7 +29,8 @@ private[commands] object PublishedTable {
   val Table               = "openivm.publish.table"
   private val Takeover    = "openivm.publish.takeover"
   private val Previous    = "openivm.publish.previous"
-  private val Options     = Set(Table, Takeover, Previous)
+  private val ReplaceRows = "openivm.publish.replace"
+  private val Options     = Set(Table, Takeover, Previous, ReplaceRows)
   private val Prefix      = "_ivm_publish_"
   private val Destination = Prefix + "id"
   private val Location    = Prefix + "path"
@@ -56,6 +57,11 @@ private[commands] object PublishedTable {
       )
     }
     require(!(props.contains(Takeover) && props.contains(Previous)), "Specify only one publication guard")
+    require(props.get(ReplaceRows).forall(v => v == "true" || v == "false"), s"$ReplaceRows must be true or false")
+    require(
+      !replaces(props) || !props.contains(Takeover) && !props.contains(Previous),
+      s"$ReplaceRows cannot be combined with a publication guard"
+    )
     require(props.contains(Table) || !props.keys.exists(Options), s"A publication guard requires $Table")
     props.get(Table).foreach { table =>
       strict(spark)
@@ -72,6 +78,8 @@ private[commands] object PublishedTable {
 
   def changesDestination(meta: MvMetadata, next: Map[String, String]): Boolean =
     meta.properties.filter(kv => Options(kv._1)) != next.filter(kv => Options(kv._1))
+
+  private def replaces(props: Map[String, String]): Boolean = props.get(ReplaceRows).contains("true")
 
   private def sibling(spark: SparkSession, meta: MvMetadata): TableIdentifier =
     MvCatalog.qualifiedName(spark, meta.name).copy(table = meta.properties(Table))
@@ -121,7 +129,10 @@ private[commands] object PublishedTable {
     val path = normalizePath(spark, tablePath)
     require(path != normalizePath(spark, meta.location), "Publication destination aliases its backing table")
     val binding = Map(Location -> path)
-    if (old.isEmpty && !props.contains(Takeover) && !props.contains(Previous)) {
+    if (
+      old.isEmpty && !props.contains(Takeover) && !props.contains(Previous) &&
+      !(replaces(props) && MvCatalog.relationExists(spark, sqlIdent(target)))
+    ) {
       require(
         !MvCatalog.relationExists(spark, sqlIdent(target)) && ReservedCreate.emptyTarget(spark, tablePath),
         s"Refusing existing publication destination $target without an explicit takeover"
@@ -150,14 +161,15 @@ private[commands] object PublishedTable {
           owner
         case None =>
           require(
-            owner.isEmpty && props(Takeover) == s"$id@${head.version}",
+            owner.isEmpty && (replaces(props) || props.get(Takeover).contains(s"$id@${head.version}")),
             "Takeover requires the original unowned Delta UUID@version"
           )
           val source = DeltaLog.forTable(spark, new Path(meta.location)).update()
-          parity(
-            RefreshPolicyTransition.publicSnapshot(spark, meta, expected, names, source.version),
-            LocatedReplace.read(spark, path, head)
-          )
+          if (!replaces(props))
+            parity(
+              RefreshPolicyTransition.publicSnapshot(spark, meta, expected, names, source.version),
+              LocatedReplace.read(spark, path, head)
+            )
           require(
             log.update().version == head.version && log.update().metadata.id == id,
             "Takeover target changed during parity check"
@@ -193,6 +205,21 @@ private[commands] object PublishedTable {
     continuous(head)
   }
 
+  private def replaceable(spark: SparkSession, meta: MvMetadata, head: Snapshot): Unit = {
+    plain(spark, meta, head)
+    require(
+      head.metadata.configuration.get(Owner).forall(_ == generation(meta)),
+      "Cannot replace another publisher's table"
+    )
+    validateCatalogRegistration(
+      spark,
+      sibling(spark, meta),
+      meta.properties(Location),
+      requireExists = true,
+      expectedTableId = Some(head.metadata.id)
+    )
+  }
+
   def pendingHandoff(spark: SparkSession, meta: MvMetadata): Boolean =
     meta.properties.get(Prior).exists { prior =>
       logFor(spark, sibling(spark, meta)).update().metadata.configuration.get(Owner).contains(prior)
@@ -203,7 +230,7 @@ private[commands] object PublishedTable {
     val log = logFor(spark, sibling(spark, meta))
     require(normalizePath(spark, log.dataPath) == meta.properties(Location), "Published table moved")
     val head = log.update()
-    verify(meta, head)
+    if (replaces(meta.properties)) replaceable(spark, meta, head) else verify(meta, head)
     schemaMatches(sibling(spark, meta), spark.table(sqlIdent(meta.name)).schema, head.metadata.schema)
   }
 
@@ -222,7 +249,7 @@ private[commands] object PublishedTable {
       .getOrElse(throw new IllegalStateException(s"Missing publisher registration for $name"))
     if (FeatureGate.stateSyncAsyncEnabled(spark)) OpenIvmStateSync.backupNow(spark)
     RefreshMutex.withLocks(mvLockKeys(spark, name, Some(found))) {
-      val meta = MvCatalog
+      var meta = MvCatalog
         .lookupForRelation(spark, name)
         .filter(_ == found)
         .getOrElse(throw new IllegalStateException(s"Publisher $name was replaced"))
@@ -242,8 +269,15 @@ private[commands] object PublishedTable {
       val state    = head.metadata.configuration
       val fresh    = head.version < 0L
       val attached = !fresh && state.get(Owner).contains(owner)
-      val first    = !attached && props.get(Prior).isEmpty && props.contains(Takeover)
-      val source   = DeltaLog.forTable(spark, new Path(meta.location)).update()
+      val retake = replaces(props) && !fresh &&
+        !state.get(Owner).exists(o => props.get(Prior).contains(o)) &&
+        (head.metadata.id != props(Destination) || !attached ||
+          !state
+            .get(Receipt)
+            .flatMap(v => scala.util.Try(v.toLong).toOption)
+            .exists(v => DeltaInputRefresh.provesMaintenance(log, v, head)))
+      val first  = !attached && props.get(Prior).isEmpty && props.contains(Takeover)
+      val source = DeltaLog.forTable(spark, new Path(meta.location)).update()
       MaterializedViewLifecycle.requireRegisteredGeneration(spark, name, meta, source)
       require(
         source.version == MvStateLag.readVersion(meta, source),
@@ -258,9 +292,10 @@ private[commands] object PublishedTable {
           s"Missing publication destination $target"
         )
       } else {
-        require(head.metadata.id == props(Destination), "Published table changed Delta identity")
+        require(retake || head.metadata.id == props(Destination), "Published table changed Delta identity")
         schemaMatches(target, schema, head.metadata.schema)
-        if (attached) verify(meta, head)
+        if (retake) replaceable(spark, meta, head)
+        else if (attached) verify(meta, head)
         else if (first)
           require(
             creating && !state.contains(Owner) && props(Takeover) == s"${head.metadata.id}@${head.version}" &&
@@ -288,18 +323,19 @@ private[commands] object PublishedTable {
             target,
             path,
             requireExists = true,
-            expectedTableId = Some(props(Destination))
+            expectedTableId = Some(if (retake) head.metadata.id else props(Destination))
           )
       }
-      val previous = if (attached) state(Cut).toLong else -1L
+      val previous = if (attached && !retake) state(Cut).toLong else -1L
       require(previous <= source.version, "Published cut is ahead of the restored view")
-      if (!creating || !attached || previous != source.version) {
+      if (!creating || !attached || retake || previous != source.version) {
         val stamp = Map(
           Owner   -> owner,
           Cut     -> source.version.toString,
           Receipt -> (head.version + 1).toString,
           Stamp   -> refreshId
-        ) ++ (if (first) Some(Original -> head.version.toString) else None)
+        ) ++ (if (first || retake) Some(Original -> head.version.toString) else None) ++
+          (if (retake) Some("openivm.publication.reason" -> "replace_takeover") else None)
         lazy val rows =
           RefreshPolicyTransition.publicSnapshot(spark, meta, schema, PublicOutputNames.of(props), source.version)
         val txn = new OptimisticTransaction(log, None, head)
@@ -310,6 +346,7 @@ private[commands] object PublishedTable {
         val actions: Seq[Action] =
           if (first || previous == source.version) Nil
           else if (fresh) txn.writeFiles(rows)
+          else if (retake) PublishedChanges.actions(spark, meta, source, -1L, txn, schema, rows)
           else if (!attached || rebuild) replace(txn, rows)
           else PublishedChanges.actions(spark, meta, source, previous, txn, schema, rows)
         OpenIvmStateSync.checkWriter(spark)
@@ -319,7 +356,7 @@ private[commands] object PublishedTable {
             target,
             path,
             requireExists = true,
-            expectedTableId = Some(props(Destination))
+            expectedTableId = Some(if (retake) head.metadata.id else props(Destination))
           )
         val current = source.deltaLog.update()
         require(
@@ -327,6 +364,19 @@ private[commands] object PublishedTable {
           "Publisher backing table changed before commit"
         )
         CommandConcurrencyInjection.publicationCommit(committed = false)
+        if (retake) {
+          val latest = log.update()
+          require(
+            latest.metadata.id == head.metadata.id && latest.version == head.version,
+            "Publication takeover target changed before commit"
+          )
+          if (head.metadata.id != props(Destination)) {
+            meta = meta.copy(properties = props + (Destination -> head.metadata.id))
+            MvCatalog.updateProperties(spark, meta.name, meta.properties)
+            OpenIvmStateSync.backupNow(spark)
+          }
+          replaceable(spark, meta, head)
+        }
         val version =
           txn.commit(actions, DeltaOperations.Write(SaveMode.Overwrite, Some(txn.metadata.partitionColumns)))
         CommandConcurrencyInjection.publicationCommit(committed = true)
@@ -335,7 +385,13 @@ private[commands] object PublishedTable {
       }
       if (creating && !MvCatalog.relationExists(spark, sqlIdent(target)))
         spark.sql(createCatalogRegistrationSql(target, path))
-      validateCatalogRegistration(spark, target, path, requireExists = true, expectedTableId = Some(props(Destination)))
+      validateCatalogRegistration(
+        spark,
+        target,
+        path,
+        requireExists = true,
+        expectedTableId = Some(meta.properties(Destination))
+      )
     }
   }
 

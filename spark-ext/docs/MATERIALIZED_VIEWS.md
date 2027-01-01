@@ -83,7 +83,7 @@ table and its last receipt. Treat that table as read-only between cutovers.
    recovery copy if the rollback window exceeds Delta retention. Use a single
    state-sync writer and the production source policies, including skip lists.
 2. Use a new MV name, never the existing reader name. Substitute the recorded
-   UUID and version. Without `openivm.publish.takeover` the destination must be
+   UUID and version. Without `openivm.publish.takeover` (or the opt-in below) the destination must be
    absent; omit both properties to keep ordinary MV behavior.
 
 ```sql
@@ -93,6 +93,17 @@ TBLPROPERTIES ('openivm.publish.table' = 'sales',
 REFRESH POLICY INCREMENTAL STRICT
 AS SELECT k, SUM(v) AS total FROM dbo.sales_src GROUP BY k;
 ```
+
+For moving-source cutovers, use `'openivm.publish.replace'='true'` instead of
+`openivm.publish.takeover` or `openivm.publish.previous`. This permanent opt-in
+atomically reconciles the destination's exact row multiset to the accepted MV
+cut, without a captured UUID/version, preserving its current identity, path and
+catalog registration. Subsequent REFRESH or identical CREATE IF NOT EXISTS also
+repairs foreign writes/rebuilds; CREATE alone does not refresh the retained MV.
+Each takeover records `openivm.publication.originalVersion` for Delta RESTORE
+(subject to retention) and `openivm.publication.reason=replace_takeover`.
+A concurrent destination change refuses the commit. Schema/type/location checks
+and other-publisher ownership still refuse; the default remains parity-only.
 
 3. Verify the original ID, path, grants, schema and files did not change. The
    engine checks ordered names/types and `EXCEPT ALL` in both directions at the
