@@ -1552,20 +1552,23 @@ object DeltaSourceChanges {
     new FileChecks(log, cdf = false).data(files)
 
   private val FileCheckWidth = 64
-  private lazy val fileCheckPool = Executors.newFixedThreadPool(FileCheckWidth, new ThreadFactory {
-    private val ids = new AtomicInteger()
-    override def newThread(runnable: Runnable): Thread = {
-      val thread = new Thread(runnable, s"openivm-delta-file-check-${ids.incrementAndGet()}")
-      thread.setDaemon(true)
-      thread
+  private lazy val fileCheckPool = Executors.newFixedThreadPool(
+    FileCheckWidth,
+    new ThreadFactory {
+      private val ids = new AtomicInteger()
+      override def newThread(runnable: Runnable): Thread = {
+        val thread = new Thread(runnable, s"openivm-delta-file-check-${ids.incrementAndGet()}")
+        thread.setDaemon(true)
+        thread
+      }
     }
-  })
+  )
 
   private final class FileChecks(log: DeltaLog, cdf: Boolean) {
-    private val conf = log.newDeltaHadoopConf()
+    private val conf      = log.newDeltaHadoopConf()
     private lazy val user = UserGroupInformation.getCurrentUser
-    private val seen = mutable.Set.empty[Path]
-    private val pending = mutable.LinkedHashMap.empty[Path, Future[Unit]]
+    private val seen      = mutable.Set.empty[Path]
+    private val pending   = mutable.LinkedHashMap.empty[Path, Future[Unit]]
 
     def verify(change: Change): Unit = verifyAll(Seq(change))
 
@@ -1614,11 +1617,13 @@ object DeltaSourceChanges {
 
     private def check(resolve: => Path, size: Option[Long]): Unit = {
       if (Thread.interrupted()) throw new InterruptedException()
-      val path = try resolve catch {
-        case NonFatal(error) =>
-          awaitChecks()
-          throw error
-      }
+      val path =
+        try resolve
+        catch {
+          case NonFatal(error) =>
+            awaitChecks()
+            throw error
+        }
       if (!seen(path) && !pending.contains(path)) {
         val owner = user
         pending(path) = fileCheckPool.submit(new Callable[Unit] {
