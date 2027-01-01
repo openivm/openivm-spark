@@ -3748,6 +3748,9 @@ every input is bounded:
   holds only that window's rows. It is read whole without the size limit and
   listed under `windowed_views`. Its window is not applied to the reading view,
   because it holds the window of its own last refresh.
+  During one admission, an upstream definition is analyzed once even when
+  several dependency paths reach it. Each path still has its own cycle check
+  and the same four-level limit; this reuse does not extend between admissions.
 - **As maintained state**: in CDF and `WITH (...)` views, a read of a lookup, a
   probe or a windowed view that only feeds an aggregate is kept as state next to
   the view instead. Each such read is a `MIN`, `MAX`, `COUNT` or integral `SUM`,
