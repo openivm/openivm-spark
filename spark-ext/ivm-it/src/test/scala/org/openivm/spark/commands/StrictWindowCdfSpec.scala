@@ -1709,7 +1709,10 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
     sql("INSERT INTO sw_red SELECT IF(id=0,NULL,CAST(id AS STRING)),2 FROM range(1001)")
     refreshMv("sw_red_feed")
     restartSpark(conf)
-    refresh("sw_colors", q, "CAST(k AS INT) >= 1001", limit = 2002L, windows = 3)
+    // Without persistent MERGE deletion vectors the rows cannot be located, so the union arms keep their keyed MERGE.
+    MvCommandHelper.withSessionConf(spark, Map("spark.databricks.delta.merge.deletionVectors.persistent" -> "false")) {
+      refresh("sw_colors", q, "CAST(k AS INT) >= 1001", limit = 2002L, windows = 3)
+    }
     val steps = RefreshProfileCatalog.scanAll(spark).filter(_.viewName.endsWith("sw_colors"))
     steps.map(_.stepName) should contain("union_rank_keys_merge")
     steps.filter(_.stepName == "window_execution_scope").map(_.detail) shouldBe
