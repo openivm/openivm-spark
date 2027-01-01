@@ -5055,7 +5055,8 @@ case class CreateMaterializedViewCommand(
 
   private[commands] def withCompletedWindowOrder(spark: SparkSession): CreateMaterializedViewCommand = {
     val completed = StrictWindowOrder.complete(spark, originalQueryText, refreshPolicy)
-    if (completed == originalQueryText || MvCatalog.lookupReadOnly(spark, name).exists(_.querySql == originalQueryText)) this
+    if (completed == originalQueryText || MvCatalog.lookupReadOnly(spark, name).exists(_.querySql == originalQueryText))
+      this
     else copy(query = spark.sessionState.sqlParser.parsePlan(completed), originalQueryText = completed)
   }
 
