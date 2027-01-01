@@ -128,6 +128,9 @@ inputs, preserving those inputs' accepted rows. This requires the publication's
 own commit receipt; inherited or stale receipt metadata is not proof.
 When the published table itself is skip-listed, the reader accepts insert-only
 publications and skips publications that change or remove existing rows.
+When publication uses deletion vectors with CDF enabled, the same commit records
+the net deleted and inserted copies in the feed. Unchanged rows in a partially
+retired file no longer appear as matching deletes and inserts.
 Multiple CREATE OR REPLACE rebuilds in the same continuous Delta log are read as
 the net change from the accepted cut, including before the publisher retakes the
 table. Each intervening commit must preserve the reader's other contracts.

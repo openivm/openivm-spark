@@ -246,6 +246,72 @@ class PublishedTableCdfSpec extends IvmParitySpecBase("published-table") with Cd
     }
   }
 
+  private def checkVectorPublication(out: String, query: String, before: Snapshot, changes: String): Snapshot = {
+    val after = head(out)
+    after.metadata.id shouldBe before.metadata.id
+    after.version shouldBe before.version + 1
+    assertMvCorrect(out, query)
+    val feed     = sql(s"SELECT v,_change_type FROM table_changes('$out',${after.version},${after.version})")
+    val expected = sql(s"SELECT * FROM VALUES $changes AS t(v,kind)")
+    feed.exceptAll(expected).count() shouldBe 0L
+    expected.exceptAll(feed).count() shouldBe 0L
+    val original = before.allFiles.collect().map(_.path).toSet
+    after.allFiles.collect().exists(f => original(f.path) && f.deletionVector != null) shouldBe true
+    after
+  }
+
+  it("#792 publishes only the changed copies into CDF across successive deletion vectors") {
+    val out   = "pub792_copies"
+    val view  = "pub792_mv"
+    val query = "SELECT v FROM pub792_src"
+    sql("CREATE TABLE pub792_src(k INT,v STRING) USING DELTA")
+    sql("INSERT INTO pub792_src VALUES (1,NULL),(2,NULL),(3,NULL),(4,'old'),(5,'keep')")
+    sql(s"CREATE TABLE $out USING DELTA TBLPROPERTIES ('delta.enableDeletionVectors'='true') AS $query")
+    sql(adopt(view, out, query))
+    val start = head(out)
+    sql(
+      s"CREATE MATERIALIZED VIEW pub792_skip REFRESH POLICY INCREMENTAL STRICT AS " +
+        s"SELECT v FROM $out WITH ('changeFeedMode'='cdf','skipChangeCommits'='true')"
+    )
+    sql("UPDATE pub792_src SET v='new' WHERE k <= 2")
+    refreshMv(view)
+    val changes = "(NULL,'delete'),(NULL,'delete'),('new','insert'),('new','insert')"
+    val updated = checkVectorPublication(out, query, start, changes)
+    sql("DELETE FROM pub792_src WHERE k=4")
+    refreshMv(view)
+    checkVectorPublication(out, query, updated, "('old','delete')")
+    head(out).allFiles.collect().flatMap(f => Option(f.deletionVector).map(_.cardinality)).sum shouldBe 3L
+    refreshMv("pub792_skip")
+    assertMvCorrect("pub792_skip", s"SELECT v FROM $out VERSION AS OF ${start.version}")
+  }
+
+  it("#792 preserves the precommit table and republishes after a plain overwrite with CDF and DVs") {
+    val out     = "pub792_retake"
+    val query   = "SELECT v FROM pub792_retake_src"
+    val foreign = "SELECT * FROM VALUES ('keep'),('other'),('other') AS t(v)"
+    sql("CREATE TABLE pub792_retake_src USING DELTA AS SELECT * FROM VALUES ('keep'),(NULL) AS t(v)")
+    sql(s"CREATE TABLE $out USING DELTA TBLPROPERTIES ('delta.enableDeletionVectors'='true') AS $foreign")
+    val ddl = publish("pub792_owner", out, query, ",'openivm.publish.replace'='true'")
+      .replace("VIEW ", "VIEW IF NOT EXISTS ")
+    val start = head(out)
+    intercept[IllegalStateException] {
+      CommandConcurrencyInjection.withPublicationPoint(committed =>
+        if (!committed) throw new IllegalStateException("stop before publishing vectors")
+      )(sql(ddl))
+    }.getMessage shouldBe "stop before publishing vectors"
+    head(out).version shouldBe start.version
+    assertMvCorrect(out, foreign)
+    sql(ddl)
+    val changes = "('other','delete'),('other','delete'),(NULL,'insert')"
+    checkVectorPublication(out, query, start, changes)
+    spark.sql(s"INSERT OVERWRITE TABLE $out $foreign")
+    val plain = head(out)
+    assertMvCorrect(out, foreign)
+    refreshMv("pub792_owner")
+    checkVectorPublication(out, query, plain, changes)
+    head(out).metadata.id shouldBe start.metadata.id
+  }
+
   it("keeps existing plain and clocked STRICT children incremental across publication takeovers") {
     val input = "pub_children_src"
     val out   = "pub_children_out"

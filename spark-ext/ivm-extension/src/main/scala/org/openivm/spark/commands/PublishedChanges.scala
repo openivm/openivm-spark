@@ -58,7 +58,7 @@ private[commands] object PublishedChanges {
         val canVectorize =
           spark.sessionState.conf.getConf(DeltaSQLConf.DELETION_VECTORS_USE_METADATA_ROW_INDEX) &&
             spark.sessionState.conf.getConf(DeltaSQLConf.MERGE_USE_PERSISTENT_DELETION_VECTORS) &&
-            DeletionVectorUtils.deletionVectorsWritable(head) && !CDCReader.isCDCEnabledOnTable(head.metadata, spark)
+            DeletionVectorUtils.deletionVectorsWritable(head)
         // filterFiles drops the row counts required to distinguish partial from complete file retirement.
         val files = if (canVectorize) {
           val tracked = head.allFiles.collect().toSeq
@@ -78,13 +78,13 @@ private[commands] object PublishedChanges {
           .join(removed, col("storedKey") <=> col("removedKey"))
           .withColumn("ordinal", row_number().over(rank))
           .filter(col("ordinal") <= col("copies"))
-        if (vectors) {
+        val (retired, replacement) = if (vectors) {
           val (actions, deleted, _) = LocatedReplace.retire(spark, head.deltaLog, txn, files, selected)
           require(
             deleted == removed.agg(org.apache.spark.sql.functions.sum("copies")).head().getLong(0),
             "Published row multiplicity changed"
           )
-          actions ++ txn.writeFiles(NetProjection.expand(net.filter(col(SignColumn) > 0)))
+          actions -> NetProjection.expand(net.filter(col(SignColumn) > 0))
         } else {
           // Without deletion vectors, rewrite only files holding the requested copies, not the whole table.
           val paths = selected
@@ -97,18 +97,22 @@ private[commands] object PublishedChanges {
             paths(new Path(head.deltaLog.dataPath, new Path(java.net.URI.create(f.path))).toUri.getPath)
           )
           require(paths.nonEmpty && paths.size == touched.size, "Cannot locate published rows")
-          val existing    = head.deltaLog.createDataFrame(head, touched, isStreaming = false)
-          val replacement = NetProjection.replacement(existing, net)
-          val written = if (exactFeed && CDCReader.isCDCEnabledOnTable(head.metadata, spark)) {
-            val changeType = CDCReader.CDC_TYPE_COLUMN_NAME
-            val actions = txn.writeFiles(
-              replacement.withColumn(changeType, lit(null).cast("string")).unionByName(NetProjection.images(net))
-            )
-            require(actions.exists(_.isInstanceOf[AddCDCFile]), "Missing publication change files")
-            actions
-          } else txn.writeFiles(replacement)
-          touched.map(_.remove) ++ written
+          val existing = head.deltaLog.createDataFrame(head, touched, isStreaming = false)
+          touched.map(_.remove) -> NetProjection.replacement(existing, net)
         }
+        val written = if ((vectors || exactFeed) && CDCReader.isCDCEnabledOnTable(head.metadata, spark)) {
+          // The change feed describes the signed copies, not the files re-added with a new deletion vector.
+          val data   = replacement.withColumn(CDCReader.CDC_TYPE_COLUMN_NAME, lit(null).cast("string"))
+          val output = data.unionByName(NetProjection.images(net))
+          val sized =
+            if (vectors)
+              WriteSizing.sized(output, output.queryExecution.optimizedPlan.stats.sizeInBytes, computed = true)
+            else output
+          val actions = txn.writeFiles(sized)
+          require(actions.exists(_.isInstanceOf[AddCDCFile]), "Missing publication change files")
+          actions
+        } else txn.writeFiles(replacement)
+        retired ++ written
       }
     } finally net.unpersist()
   }
