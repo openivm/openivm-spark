@@ -1,15 +1,28 @@
 package org.openivm.spark.commands
 
 import org.apache.spark.sql.SparkSession
-import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
+import org.apache.spark.sql.catalyst.analysis.{Star, UnresolvedSubqueryColumnAliases}
+import org.apache.spark.sql.catalyst.plans.logical.{
+  Aggregate,
+  Except,
+  Intersect,
+  LogicalPlan,
+  Project,
+  Union,
+  UnresolvedWith
+}
+import org.apache.spark.sql.delta.Snapshot
 import org.apache.spark.sql.types.StructType
 import org.openivm.spark.common.{
+  BatchVerdict,
   ChangeWatermark,
+  DeltaCommitClassifier,
   DeltaHistoryCompat,
   DeltaTableVersion,
   MvCatalog,
   MvMetadata,
   MvProjectionSource,
+  SourceColumns,
   StatementSnapshots
 }
 
@@ -176,6 +189,54 @@ private[commands] object SourceFingerprint {
           read
         )
       )
+
+  def publicationOrderMatches(
+      spark: SparkSession,
+      meta: MvMetadata,
+      schemas: Map[String, StructType],
+      identities: Map[String, String],
+      read: Map[String, Set[String]],
+      cursors: Map[String, Long],
+      ends: Map[String, Snapshot]
+  ): Boolean = Try {
+    def projecting(plan: LogicalPlan): Boolean = plan match {
+      case _: Project | _: Aggregate       => true
+      case node if node.children.size == 1 => projecting(node.children.head)
+      case _                               => false
+    }
+    val query = spark.sessionState.sqlParser.parseQuery(meta.querySql)
+    require(
+      projecting(query) && !query
+        .collectWithSubqueries {
+          case _: Union | _: Except | _: Intersect | _: UnresolvedSubqueryColumnAliases | _: UnresolvedWith => true
+          case node => node.expressions.exists(_.exists(_.isInstanceOf[Star]))
+        }
+        .contains(true),
+      "Query may depend on source column order"
+    )
+    val previous = schemas.map { case (source, schema) =>
+      val compatible = for {
+        columns <- read.get(source)
+        end     <- ends.get(source)
+        start   <- cursors.get(source) if start < end.version
+        if CdfCreateSnapshots.trackedAtCreate(
+          meta.properties,
+          source,
+          end.deltaLog.dataPath.toString,
+          end.metadata.id,
+          start
+        )
+        was = SourceColumns.readOnly(StatementSnapshots.at(end.deltaLog, start).schema, Some(columns))
+        now = SourceColumns.readOnly(end.schema, Some(columns))
+        if MvCatalog.schemaStructure(was) != MvCatalog.schemaStructure(now)
+        if was.fields.map(f => f.name -> f).toMap == now.fields.map(f => f.name -> f).toMap
+        if MvCatalog.schemaStructure(now) == MvCatalog.schemaStructure(SourceColumns.readOnly(schema, Some(columns)))
+        if DeltaCommitClassifier.checkedOverwrite(end, start) != BatchVerdict.Replace
+      } yield was
+      source -> compatible.getOrElse(schema)
+    }
+    MvCatalog.schemaFingerprint(previous, identities, read) == meta.sourceSchemaFingerprint
+  }.getOrElse(false)
 
   /** The first source the query now reads more columns of than `meta` recorded, e.g. `SELECT *` over a source that
     * gained a column. `analyzed` is the view's query analyzed now.
