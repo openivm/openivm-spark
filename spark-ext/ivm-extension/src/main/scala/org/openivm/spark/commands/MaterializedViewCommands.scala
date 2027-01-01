@@ -8562,6 +8562,7 @@ case class ShowRefreshEligibilityCommand(name: TableIdentifier, expectedQueryHas
           else if (!ownership.publicPresent) decline("public_relation_missing", policy)
           else if (!MaterializedViewLifecycle.liveQueryHash(spark, name, ownership).contains(expectedQueryHash))
             decline("query_hash_policy", policy)
+          else if (PublishedTable.missingDestination(spark, meta)) decline("public_relation_missing", policy)
           // Every refresh refuses a view whose rows follow a projection an earlier build recorded under INCREMENTAL
           // STRICT, or when its table cannot be rewritten in place, as the refresh decides (#451): after it restores a
           // journaled version, as the refresh first does. That holds in any session, so it comes before a session's
