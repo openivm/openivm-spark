@@ -14629,7 +14629,14 @@ case class RefreshMaterializedViewCommand(
               true
             case Some(filter) =>
               profile.timeStep("clocked_slice_replace")(withBoundedWritePlanning(spark) {
-                if (clockedProgram.exists(p => ClockedUnionPartition.coversTarget(p.plan, spark, current, filter))) {
+                lazy val selected = slice.selected(filter)
+                val reconciled = slice.exactCalendar && PublishedChanges.replaceSlice(current, selected.where(filter)) {
+                  _.where(filter)
+                }
+                if (
+                  !reconciled && clockedProgram
+                    .exists(p => ClockedUnionPartition.coversTarget(p.plan, spark, current, filter))
+                ) {
                   profile.appendStep("clocked_tag_all_matched", "", 0L)
                   var tagged = false
                   def alreadySized(files: Int): Unit = {
@@ -14643,8 +14650,8 @@ case class RefreshMaterializedViewCommand(
                         profile.appendStep("slice_compact_writers", s"writers=$writers", 0L)
                     }
                   overwriteKeySlice(rows, "true", presized = tagged, coveredTarget = Some(current))
-                } else {
-                  val rows = slice.selected(filter)
+                } else if (!reconciled) {
+                  val rows = selected
                   val written = clockedProgram.exists(p => CalendarKeyed.dateLookups(p.plan)) &&
                     writeBoundedLookup(rows, current, filter, "clocked_lookup_replacement")
                   if (!written) overwriteKeySlice(rows, filter, calendarTarget = slice.calendarTarget.map(current -> _))

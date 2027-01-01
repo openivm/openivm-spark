@@ -36,7 +36,7 @@ private[commands] object LocatedReplace {
   private val MaxRows  = 1L << 20
   private val MaxFiles = 10000L
 
-  private def simpleProtocol(head: Snapshot): Boolean =
+  def simpleProtocol(head: Snapshot): Boolean =
     head.protocol.writerFeatures match {
       case Some(features) => features.subsetOf(Set("appendOnly", "invariants", "changeDataFeed", "deletionVectors"))
       // Legacy CDF protocol makes generated columns available even for ordinary tables that have none.

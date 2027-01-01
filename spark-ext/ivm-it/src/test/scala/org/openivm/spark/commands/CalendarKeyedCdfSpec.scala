@@ -1,6 +1,9 @@
 package org.openivm.spark.commands
 
+import org.apache.hadoop.fs.Path
+import org.apache.spark.sql.Row
 import org.apache.spark.sql.catalyst.util.DateTimeUtils
+import org.apache.spark.sql.delta.DeltaLog
 import org.openivm.spark.common.{MvCatalog, RefreshProfileCatalog}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 import java.time.{Instant, LocalDate, ZoneOffset}
@@ -441,9 +444,9 @@ class CalendarKeyedCdfSpec extends IvmParitySpecBase("calendar-keyed") with CdfM
 
   it("keeps duplicate and missing lookup rows when repairing conditional ages") {
     sql("CREATE TABLE findings(id INT, image INT, active BOOLEAN, started DATE) USING DELTA")
-    sql("CREATE TABLE images(k INT, owner STRING) USING DELTA")
+    sql("CREATE TABLE images(k INT, owner STRING, revision INT) USING DELTA")
     sql("INSERT INTO findings VALUES (1,7,true,current_date()-3),(2,8,false,NULL),(3,NULL,true,current_date())")
-    sql("INSERT INTO images VALUES (7,'a'),(7,'a')")
+    sql("INSERT INTO images VALUES (7,'a',1),(7,'a',2),(7,'a',3)")
     val query = """SELECT f.id, f.active, i.owner,
                   | CASE WHEN f.active THEN datediff(current_date(), f.started) END AS age
                   | FROM findings f LEFT JOIN images i ON f.image=i.k""".stripMargin
@@ -452,8 +455,30 @@ class CalendarKeyedCdfSpec extends IvmParitySpecBase("calendar-keyed") with CdfM
       refreshMv("finding_age")
       assertMvCorrect("finding_age", atRefreshClock("finding_age", query))
     }
-    sql("INSERT INTO images VALUES (8,'b'),(7,'c')")
+    val name    = "finding_age"
+    val path    = mvDataLocation(name)
+    val version = mvDataVersion(name)
+    val log     = DeltaLog.forTable(spark, new Path(path))
+    val tableId = log.update().metadata.id
+    sql("DELETE FROM images WHERE revision=3")
+    sql("INSERT INTO images VALUES (8,'b',1),(7,'c',1),(7,'c',2)")
     check()
+    mvDataVersion(name) shouldBe version + 1L
+    log.update().metadata.id shouldBe tableId
+    spark.read
+      .format("delta")
+      .option("readChangeFeed", "true")
+      .option("startingVersion", version + 1L)
+      .load(path)
+      .select("_change_type", "id", "owner")
+      .collect()
+      .toSeq should contain theSameElementsAs Seq(
+      Row("delete", 1, "a"),
+      Row("delete", 2, null),
+      Row("insert", 1, "c"),
+      Row("insert", 1, "c"),
+      Row("insert", 2, "b")
+    )
     sql("DELETE FROM images WHERE k=7")
     sql("UPDATE findings SET active=true,started=current_date()-2 WHERE id=2")
     check()
