@@ -1,9 +1,20 @@
 package org.openivm.spark.common.rocksdb
 
-import org.rocksdb.{ColumnFamilyDescriptor, ColumnFamilyHandle, ColumnFamilyOptions, DBOptions, Options, RocksDB}
+import org.rocksdb.{
+  ColumnFamilyDescriptor,
+  ColumnFamilyHandle,
+  ColumnFamilyOptions,
+  DBOptions,
+  FlushOptions,
+  Options,
+  RocksDB,
+  RocksDBException,
+  Status
+}
 import org.scalatest.funspec.AnyFunSpec
 import org.scalatest.matchers.should.Matchers
 
+import java.io.RandomAccessFile
 import java.nio.file.{Files, Paths}
 import java.util.concurrent.TimeUnit
 import scala.collection.mutable.ArrayBuffer
@@ -92,6 +103,49 @@ class OpenIvmRocksDBMemorySpec extends AnyFunSpec with Matchers {
     OpenIvmRocksDBMemory.cacheCapacityBytes(budget) + OpenIvmRocksDBMemory.writeBufferCapacityBytes(
       budget
     ) shouldBe budget
+  }
+
+  it("propagates an unreadable data block instead of reporting a missing key") {
+    RocksDB.loadLibrary()
+    val root    = Files.createTempDirectory("openivm-rocks-read-error-")
+    val options = new Options().setCreateIfMissing(true)
+    val key     = RocksDBCodec.utf8("present")
+    try {
+      val writer = RocksDB.open(options, root.toString)
+      try {
+        writer.put(key, RocksDBCodec.utf8("value"))
+        val flush = new FlushOptions().setWaitForFlush(true)
+        try writer.flush(flush)
+        finally flush.close()
+      } finally writer.close()
+
+      val files = Files.newDirectoryStream(root, "*.sst")
+      val sst =
+        try {
+          val paths = files.iterator().asScala.toVector
+          paths should have size 1
+          paths.head
+        } finally files.close()
+      val block = new RandomAccessFile(sst.toFile, "rw")
+      try {
+        val first = block.readUnsignedByte()
+        block.seek(0L)
+        block.writeByte(first ^ 1)
+      } finally block.close()
+
+      val reader = RocksDB.openReadOnly(options, root.toString)
+      try {
+        val handle = reader.getDefaultColumnFamily
+        intercept[RocksDBException](reader.get(handle, key)).getStatus.getCode shouldBe Status.Code.Corruption
+        val err = intercept[RocksDBException] {
+          OpenIvmRocksDBMemory.multiGet(reader, "default", Seq(handle).asJava, Seq(key).asJava)
+        }
+        err.getStatus.getCode shouldBe Status.Code.Corruption
+      } finally reader.close()
+    } finally {
+      try RocksDB.destroyDB(root.toString, options)
+      finally options.close()
+    }
   }
 
   it("bounds cache and memtables across many stores with an explicit budget") {
