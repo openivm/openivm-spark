@@ -115,6 +115,31 @@ class SliceOverwriteCdfSpec extends IvmParitySpecBase("slice-overwrite-cdf") wit
     sameBag(spark.table("sop_t"), spark.table("sop_src").select("d", "k", "v"))
   }
 
+  it(
+    "runs a keyed INSERT ... REPLACE WHERE over rows evaluated once, leaving REPLACE WHERE true and the clock to the writer"
+  ) {
+    source("sor_src")
+    spark.sql(
+      "CREATE TABLE sor_t (d INT, k BIGINT, v STRING) USING DELTA " +
+        "TBLPROPERTIES ('delta.enableChangeDataFeed'='true')"
+    )
+    spark.sql("INSERT INTO sor_t SELECT d, k, 'old' FROM sor_src WHERE k < 40")
+    val target = s"delta.`${path("sor_t")}`"
+    val option = DeltaSQLConf.REPLACEWHERE_DATACOLUMNS_WITH_CDF_ENABLED.key
+    spark.conf.set(option, "true")
+    try {
+      val keyed = s"INSERT INTO $target REPLACE WHERE d = 3 SELECT d, k, v FROM sor_src WHERE d = 3"
+      var ran   = Option.empty[DataFrame]
+      staged(written { ran = StagedReplaceWhere.run(spark, keyed) }) shouldBe true
+      ran should not be empty
+      StagedReplaceWhere.run(spark, s"INSERT INTO $target REPLACE WHERE true SELECT d, k, v FROM sor_src") shouldBe None
+      val clocked =
+        s"INSERT INTO $target REPLACE WHERE d = 3 SELECT d, k, CAST(now() AS STRING) FROM sor_src WHERE d = 3"
+      StagedReplaceWhere.run(spark, clocked) shouldBe None
+    } finally spark.conf.unset(option)
+    val kept = spark.sql("SELECT d, k, 'old' AS v FROM sor_src WHERE k < 40 AND d <> 3")
+    sameBag(spark.table("sor_t"), kept.unionByName(spark.sql("SELECT d, k, v FROM sor_src WHERE d = 3")))
+  }
   it("evaluates once each grouped or joined CTE the slice reads repeatedly, keeping its duplicate rows") {
     spark.sql(
       "CREATE TABLE soc_src USING DELTA AS " +
