@@ -20,27 +20,26 @@ private[spark] object RetainedInputWriteTransactions {
         val txn   = previous.startingTransaction(f)
         val views = RetainedInputWriteGuard.dependents(session, txn)
         if (views.isEmpty) txn
-        else {
-          val guarded = new OptimisticTransaction(txn.deltaLog, txn.catalogTable, txn.snapshot) {
+        else
+          new OptimisticTransaction(txn.deltaLog, txn.catalogTable, txn.snapshot) {
+            private var protectSnapshot = false
             override protected def prepareCommit(actions: Seq[Action], op: DeltaOperations.Operation): Seq[Action] = {
               val prepared = super.prepareCommit(actions, op)
-              RetainedInputWriteGuard.check(session, this, views, prepared, op)
+              protectSnapshot = RetainedInputWriteGuard.check(session, this, views, prepared, op)
+              if (protectSnapshot) readWholeTable()
               prepared
             }
 
             override protected def getIsolationLevelToUse(
                 preparedActions: Seq[Action],
                 op: DeltaOperations.Operation
-            ): IsolationLevel = Serializable
+            ): IsolationLevel = if (protectSnapshot) Serializable else super.getIsolationLevelToUse(preparedActions, op)
 
             override protected def runPostCommitHooks(committedTransaction: CommittedTransaction): Unit =
               TransactionExecutionObserver.withObserver(previous) {
                 super.runPostCommitHooks(committedTransaction)
               }
           }
-          guarded.readWholeTable()
-          guarded
-        }
       }
     }
     TransactionExecutionObserver.withObserver(observer)(body)

@@ -159,7 +159,7 @@ private[spark] object RetainedInputWriteGuard {
       views: Seq[String],
       actions: Seq[Action],
       op: DeltaOperations.Operation
-  ): Unit = {
+  ): Boolean = {
     val metadata  = actions.collectFirst { case value: Metadata => value }.getOrElse(txn.metadata)
     val operation = op.name.toUpperCase(Locale.ROOT)
     val parameters = op.jsonEncodedValues.map { case (key, value) =>
@@ -186,7 +186,8 @@ private[spark] object RetainedInputWriteGuard {
           .collect()
           .forall(row => removed(row.getString(0))))
     }
-    if (replacement || overwrite || emptyDelete || schemaChanges.nonEmpty) {
+    val destructive = replacement || overwrite || emptyDelete || schemaChanges.nonEmpty
+    if (destructive) {
       val hash     = definitionHash(txn, metadata, op)
       val approval = s"${txn.snapshot.metadata.id}:$hash"
       // DELETE is not a reader-side reset. Use an approved empty overwrite instead, so #684 sees the reset.
@@ -207,6 +208,8 @@ private[spark] object RetainedInputWriteGuard {
           emptyDelete
         )
     }
+    // Disjoint partial deletes must not jointly empty the retained input.
+    destructive || operation == "DELETE"
   }
 }
 
