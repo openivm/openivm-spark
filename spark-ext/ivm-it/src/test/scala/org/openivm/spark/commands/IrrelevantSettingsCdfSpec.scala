@@ -27,6 +27,7 @@ class IrrelevantSettingsCdfSpec extends IvmParitySpecBase("irrelevant-settings")
     "spark.sql.catalog.dip_catalog"               -> classOf[DeltaInputAliasCatalog].getName,
     Read                                          -> "a",
     "spark.sql.catalog.iceberg_hadoop"            -> classOf[DeltaInputAliasCatalog].getName,
+    "spark.sql.catalog.pbi"                       -> classOf[DeltaInputAliasCatalog].getName,
     Unused                                        -> "/warehouse/a"
   )
 
@@ -60,6 +61,8 @@ class IrrelevantSettingsCdfSpec extends IvmParitySpecBase("irrelevant-settings")
     val initial = digest("dsc_sum", RefreshEvidence.createRefreshId(spark, "dsc_sum"))
 
     spark.conf.set(Unused, "/warehouse/b")
+    spark.conf.unset("spark.sql.catalog.pbi")
+    spark.conf.set("spark.sql.catalog.new_unused", classOf[DeltaInputAliasCatalog].getName)
     try {
       val full = mvDataVersion("dsc_full")
       guarded("dsc_full") shouldBe "no_pending_deltas"
@@ -70,7 +73,11 @@ class IrrelevantSettingsCdfSpec extends IvmParitySpecBase("irrelevant-settings")
       digest("dsc_sum", receipt.getAs[String]("refresh_id")) shouldBe initial
       guarded("dsc_sub") shouldBe "incremental_executed"
       guarded("dsc_ranked") shouldBe "incremental_executed"
-    } finally spark.conf.set(Unused, "/warehouse/a")
+    } finally {
+      spark.conf.set(Unused, "/warehouse/a")
+      spark.conf.set("spark.sql.catalog.pbi", classOf[DeltaInputAliasCatalog].getName)
+      spark.conf.unset("spark.sql.catalog.new_unused")
+    }
     assertMvCorrect("dsc_sum", sum)
     assertMvCorrect("dsc_sub", "SELECT k, v FROM dsc_src")
     assertMvCorrect("dsc_ranked", ranked)
@@ -84,7 +91,7 @@ class IrrelevantSettingsCdfSpec extends IvmParitySpecBase("irrelevant-settings")
       spark,
       Seq(spark.sql(s"SELECT k FROM $source").queryExecution.analyzed)
     ) shouldBe
-      Set(Unused)
+      Set(Unused, "spark.sql.catalog.iceberg_hadoop", "spark.sql.catalog.pbi")
     create("dsc_read", "INCREMENTAL STRICT", query)
     spark.sql(s"INSERT INTO $source VALUES (2)")
     spark.conf.set(Read, "b")
@@ -181,24 +188,27 @@ class IrrelevantSettingsCdfSpec extends IvmParitySpecBase("irrelevant-settings")
     sql(s"CREATE MATERIALIZED VIEW dsc_legacy REFRESH POLICY FULL AS $body").collect()
 
     val ignored = SqlSettingsDigestInput.unusedCatalogOptions(spark, Seq(spark.sql(body).queryExecution.analyzed))
-    ignored shouldBe Set(Unused, Read)
+    val registrations =
+      Set("spark.sql.catalog.iceberg_hadoop", "spark.sql.catalog.pbi", "spark.sql.catalog.dip_catalog")
+    ignored shouldBe Set(Unused, Read) ++ registrations
     val current = SqlSettingsDigestInput(spark, ignored)
     val legacy  = current ++ (ignored + "spark.sql.warehouse.dir").map(key => key -> spark.conf.get(key))
     def digest(settings: Map[String, String]) =
       FullSourceSnapshot.settingsDigest(spark.version, settings, false, ignorePartitionSizing = false)
-    val id     = spark.sessionState.sqlParser.parseTableIdentifier("dsc_legacy")
-    val meta   = MvCatalog.lookup(spark, id).get
-    val stored = meta.properties(FullSourceSnapshot.Key)
-    val written = stored.replace(
-      FullSourceSnapshot.settings(spark, plans = Seq(spark.sql(body).queryExecution.analyzed)),
-      digest(legacy)
-    )
-    written should not be stored
-    MvCatalog.upsert(spark, meta.copy(properties = meta.properties.updated(FullSourceSnapshot.Key, written)))
-
+    val id      = spark.sessionState.sqlParser.parseTableIdentifier("dsc_legacy")
+    val meta    = MvCatalog.lookup(spark, id).get
+    val stored  = meta.properties(FullSourceSnapshot.Key)
     val version = mvDataVersion("dsc_legacy")
-    refreshMv("dsc_legacy")
-    mvDataVersion("dsc_legacy") shouldBe version
+    Seq(current ++ registrations.map(key => key -> spark.conf.get(key)), legacy).foreach { input =>
+      val written = stored.replace(
+        FullSourceSnapshot.settings(spark, plans = Seq(spark.sql(body).queryExecution.analyzed)),
+        digest(input)
+      )
+      written should not be stored
+      MvCatalog.upsert(spark, meta.copy(properties = meta.properties.updated(FullSourceSnapshot.Key, written)))
+      refreshMv("dsc_legacy")
+      mvDataVersion("dsc_legacy") shouldBe version
+    }
     assertMvCorrect("dsc_legacy", body)
   }
 }

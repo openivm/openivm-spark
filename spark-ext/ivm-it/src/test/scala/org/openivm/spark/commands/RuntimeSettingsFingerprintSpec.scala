@@ -66,12 +66,14 @@ package org.openivm.spark.commands {
           MvCommandHelper.withSessionConf(
             spark,
             Map(
-              "spark.sql.shuffle.partitions"                -> "3",
-              "spark.sql.parquet.vorder.enabled"            -> "true",
-              "spark.sql.parquet.native.writer.enabled"     -> "true",
-              "spark.sql.join.preferSortMergeJoin"          -> "false",
-              "spark.sql.parquet.datetimeRebaseModeInWrite" -> "CORRECTED",
-              "spark.sql.parquet.int96RebaseModeInWrite"    -> "CORRECTED"
+              "spark.sql.shuffle.partitions"                        -> "3",
+              "spark.sql.parquet.vorder.enabled"                    -> "true",
+              "spark.sql.legacy.createHiveTableByDefault"           -> "true",
+              "spark.sql.legacy.replaceDatabricksSparkAvro.enabled" -> "false",
+              "spark.sql.parquet.native.writer.enabled"             -> "true",
+              "spark.sql.join.preferSortMergeJoin"                  -> "false",
+              "spark.sql.parquet.datetimeRebaseModeInWrite"         -> "CORRECTED",
+              "spark.sql.parquet.int96RebaseModeInWrite"            -> "CORRECTED"
             )
           ) {
             FullSourceSnapshot.settings(spark) shouldBe before
