@@ -1,0 +1,58 @@
+package org.openivm.spark.commands
+
+import org.apache.spark.sql.DataFrame
+import org.apache.spark.sql.catalyst.expressions.{OuterReference, SubqueryExpression}
+import org.apache.spark.sql.catalyst.plans.logical.{
+  Aggregate,
+  CTERelationDef,
+  CTERelationRef,
+  Deduplicate,
+  Distinct,
+  Join,
+  LogicalPlan,
+  Window,
+  WithCTE
+}
+import org.apache.spark.sql.openivm.StreamingDatasetAccess
+
+import scala.collection.mutable
+
+private[commands] object SharedSubplans {
+  // Clock-window proofs inline CTEs before pinning inputs and replacing maintained reads. Recover sharing only
+  // after those rewrites, so every shared definition still reads the accepted input snapshot and retained state.
+  def rows(frame: DataFrame): DataFrame = {
+    val plan = frame.queryExecution.analyzed
+    if (plan.exists {
+          case _: WithCTE => true
+          case p =>
+            p.expressions.exists(_.exists {
+              case _: OuterReference | _: SubqueryExpression => true
+              case _                                        => false
+            })
+        }) return frame
+
+    def costly(p: LogicalPlan): Boolean = p match {
+      case _: Aggregate | _: Join | _: Window | _: Distinct | _: Deduplicate => true
+      case _                                                               => false
+    }
+    val count = mutable.Map.empty[LogicalPlan, Int].withDefaultValue(0)
+    plan.foreach { p =>
+      if (costly(p) && p.deterministic) count(p.canonicalized) += 1
+    }
+    val repeated = count.collect { case (p, n) if n > 1 => p }.toSet
+    if (repeated.isEmpty) return frame
+
+    val definitions = mutable.LinkedHashMap.empty[LogicalPlan, CTERelationDef]
+    def visit(p: LogicalPlan): LogicalPlan = {
+      val key = if (costly(p) && p.deterministic) Some(p.canonicalized).filter(repeated) else None
+      key match {
+        case Some(k) =>
+          val definition = definitions.getOrElseUpdate(k, CTERelationDef(p.mapChildren(visit)))
+          CTERelationRef(definition.id, true, p.output, p.isStreaming)
+        case None => p.mapChildren(visit)
+      }
+    }
+    val root = visit(plan)
+    StreamingDatasetAccess.ofRows(frame.sparkSession, WithCTE(root, definitions.values.toSeq))
+  }
+}

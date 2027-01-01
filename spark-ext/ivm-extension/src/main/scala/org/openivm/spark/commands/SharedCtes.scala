@@ -46,7 +46,7 @@ import scala.util.control.NonFatal
 private[spark] object SharedCtes extends PredicateHelper {
 
   /** Runs `use` over `rows` with its repeatedly evaluated CTEs evaluated once, for as long as `use` runs. */
-  def withShared(rows: DataFrame)(use: DataFrame => Unit): Unit = {
+  def withShared[A](rows: DataFrame)(use: DataFrame => A): A = {
     val spark  = rows.sparkSession
     val staged = mutable.ArrayBuffer.empty[RDD[InternalRow]]
     try {

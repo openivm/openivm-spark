@@ -1341,13 +1341,13 @@ private[commands] object ClockWindow extends PredicateHelper {
       profile: RefreshProfile = RefreshProfile.NoOp,
       moved: Option[String] = None,
       region: Option[ClockDelta.Region] = None
-  ): Option[(Long, Long)] = {
+  ): Option[(Long, Long)] = SharedCtes.withShared(SharedSubplans.rows(rows)) { shared =>
     val head = DeltaTableVersion.requireSnapshot(spark, meta.location)
     def replace(): Unit = {
-      val writer = rows.sparkSession
-      val sizing = WriteSizing.loadConf(writer, head.metadata.configuration, rows.queryExecution.optimizedPlan)
+      val writer = shared.sparkSession
+      val sizing = WriteSizing.loadConf(writer, head.metadata.configuration, shared.queryExecution.optimizedPlan)
       MvCommandHelper.withSessionConf(writer, sizing) {
-        rows.write
+        shared.write
           .format("delta")
           .mode("overwrite")
           .option("replaceWhere", "true")
@@ -1364,7 +1364,7 @@ private[commands] object ClockWindow extends PredicateHelper {
         val prior = StatementClockProjection.previousRows(spark, meta.copy(lastVersion = head.version))
         if (RecomputeDiff.supports(prior.schema)) {
           val start   = System.nanoTime()
-          val changed = WindowRankOne.plannedCandidates(RecomputeDiff.changes(rows, prior, prior.schema)).persist()
+          val changed = WindowRankOne.plannedCandidates(RecomputeDiff.changes(shared, prior, prior.schema)).persist()
           try {
             // The count fills the cache the write reads next, so it only splits the time between diff and write.
             if (profile.isActive) {
