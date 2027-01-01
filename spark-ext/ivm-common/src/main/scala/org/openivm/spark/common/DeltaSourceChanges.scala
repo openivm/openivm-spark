@@ -1266,11 +1266,11 @@ object DeltaSourceChanges {
               if (actions.count(_.isInstanceOf[CommitInfo]) > 1) None
               else
                 actions.collect { case m: Metadata => m.id } match {
-                  case Seq()                                                 => Some(id)
-                  case Seq(next) if next == id                               => Some(id)
-                  case Seq(`tableId`) if restoresOriginal(version, actions)  => Some(tableId)
-                  case Seq(next) if next != tableId && replacement(actions)   => Some(next)
-                  case _                                                     => None
+                  case Seq()                                                => Some(id)
+                  case Seq(next) if next == id                              => Some(id)
+                  case Seq(`tableId`) if restoresOriginal(version, actions) => Some(tableId)
+                  case Seq(next) if next != tableId && replacement(actions) => Some(next)
+                  case _                                                    => None
                 }
             }
           }
