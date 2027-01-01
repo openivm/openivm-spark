@@ -154,7 +154,7 @@ class WorkloadFactsCatalogBudgetSpec extends AnyFunSpec with Matchers with Befor
         calls.getOrElse("get_table", 0) shouldBe 0
         calls.getOrElse("get_table", 0) should be < baselineCalls.getOrElse("get_table", 0)
         calls.getOrElse("get_multi_table", 0) shouldBe 1
-        calls.getOrElse("get_database", 0) shouldBe 1
+        calls.getOrElse("get_database", 0) shouldBe 0
       }
     }
   }
