@@ -6275,7 +6275,7 @@ case class CreateMaterializedViewCommand(
       MvColumnContract.uniqueKey(spark, properties, analyzed.output.map(a => a.name -> a.dataType), publicOutputs)
     // The key as the view's readers name its columns, which CREATE records for every refresh.
     val publicKey = declaredKey.map(publicOutputs.publicName)
-    val tieMemo   = new UniqueKeys.Memo(declaredKey)
+    val tieMemo   = new UniqueKeys.Memo(declaredKey, storedMapOrder = refreshPolicy == RefreshPolicy.IncrementalStrict)
     val nondeterminism =
       if (refreshPolicy != RefreshPolicy.IncrementalStrict || !Incrementalization.checksDeterminism) Nil
       else
