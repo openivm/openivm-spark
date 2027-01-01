@@ -193,14 +193,18 @@ private[commands] object PublishedTable {
 
   private def continuous(head: Snapshot): Unit = {
     val ack = head.metadata.configuration(Receipt).toLong
-    require(DeltaInputRefresh.provesMaintenance(head.deltaLog, ack, head), "Published table changed outside OpenIVM")
+    require(
+      DeltaInputRefresh.provesMaintenance(head.deltaLog, ack, head),
+      "Published table changed outside OpenIVM; automatic reconciliation requires openivm.publish.replace=true"
+    )
   }
 
   private def verify(meta: MvMetadata, head: Snapshot): Unit = {
     require(
       head.metadata.id == meta
         .properties(Destination) && head.metadata.configuration.get(Owner).contains(generation(meta)),
-      "Publication ownership differs; retry the original CREATE IF NOT EXISTS before refreshing"
+      "Publication ownership differs; retry the original CREATE IF NOT EXISTS before refreshing; " +
+        "automatic reconciliation requires openivm.publish.replace=true"
     )
     continuous(head)
   }
