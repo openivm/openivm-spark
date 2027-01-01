@@ -6938,7 +6938,9 @@ case class CreateMaterializedViewCommand(
               }
             MvMetadata.changeWatermarkProperties(
               captured.versions.map { case (source, version) => source -> ChangeWatermark.DeltaVersion(version) }
-            ) ++ captured.properties ++ clocked.toSeq.flatMap(_.state) ++ subscription ++
+            ) ++ captured.properties ++ SourceHistory.record(spark, captured) ++ clocked.toSeq.flatMap(
+              _.state
+            ) ++ subscription ++
               WindowPartitionKeys.baselineSettings(
                 spark,
                 effectiveRefreshType,
@@ -10031,6 +10033,16 @@ case class RefreshMaterializedViewCommand(
       // A stopped refresh that marked its final commit is published rather than restored (#389): readers may have
       // read its rows. This refresh then starts from the published state, so its commits carry that state's binding.
       lazy val admissionTarget = DeltaTableVersion.requireSnapshot(spark, loadedMeta.location)
+      if (recoverableCdf && registeredTarget.version > loadedMeta.lastVersion)
+        acknowledgedCursors
+          .find { case (source, version) =>
+            DeltaTableVersion
+              .deltaLogOption(spark, source)
+              .exists(log =>
+                SourceHistory.changed(loadedMeta.properties, source, StatementSnapshots.latest(log), version)
+              )
+          }
+          .foreach { case (source, _) => SourceHistory.refuse(viewLabel, source) }
       val adopted =
         if (
           (advanced ne loadedMeta) || policyChange.nonEmpty || sourceVersionAdvance.nonEmpty ||
@@ -10931,6 +10943,14 @@ case class RefreshMaterializedViewCommand(
       val recordCommittedCut = requireCommittedCut || (ordinaryCdfCut && promotableSettings.nonEmpty) || mixedPinnedCdf
       var quietCdfRepair     = Map.empty[String, Long]
       val unionLogs          = Map.newBuilder[String, DeltaLog]
+      val historyHeads       = scala.collection.mutable.Map.empty[String, (Snapshot, Long)]
+      val rewrittenHistory   = scala.collection.mutable.Map.empty[String, Long]
+      def historyProperties(ends: Map[String, Long]): Map[String, String] =
+        historyHeads.iterator.flatMap { case (source, (head, start)) =>
+          val version = ends.getOrElse(source, start)
+          if (version < 0 || version > head.version || rewrittenHistory.contains(source)) Map.empty[String, String]
+          else SourceHistory.record(source, head, version)
+        }.toMap
       def collectRegular(): Seq[ChangeBatch] = propagation match {
         case cdf: CdfChangePropagation =>
           if (resolvedCdf.nonEmpty)
@@ -10967,7 +10987,14 @@ case class RefreshMaterializedViewCommand(
               ) verifiedLookups += source
             },
             requireCommittedCut = requireCommittedCut,
-            replayFromCommittedCut = mixedPinnedCdf
+            replayFromCommittedCut = mixedPinnedCdf,
+            replacedHistory = (source, head, start) => {
+              historyHeads(source) = head -> start
+              val replaced =
+                preparedSourceAdvance.isEmpty && SourceHistory.changed(meta.properties, source, head, start)
+              if (replaced) rewrittenHistory(source) = head.version else rewrittenHistory -= source
+              replaced
+            }
           )
           verifyUpstreamCut(pending)
           if (preparedSourceAdvance.nonEmpty)
@@ -11180,7 +11207,13 @@ case class RefreshMaterializedViewCommand(
           meta.refreshType != RefreshTypeCode.Static
         )
           profile.timeObservedStep("source_identity_check") {
-            CdfCreateSnapshots.replacedSources(spark, meta.properties, changeFeedSources, resolvedCdf, inputCut)
+            CdfCreateSnapshots.replacedSources(
+              spark,
+              meta.properties,
+              changeFeedSources,
+              resolvedCdf,
+              inputCut
+            ) ++ rewrittenHistory
           }
         else Map.empty
       // Log cleanup can remove the commit of a source version this view consumed while every later commit
@@ -11866,6 +11899,9 @@ case class RefreshMaterializedViewCommand(
           maintenance.foreach(recordMaintenance)
           if (cursors.nonEmpty) CdfWatermarkCatalog.putAll(spark, viewNameStr, cursors)
         }
+        val history = historyProperties(Map.empty)
+        if (!history.forall { case (k, v) => meta.properties.get(k).contains(v) })
+          MvCatalog.updateProperties(spark, name, MvCatalog.lookup(spark, name).get.properties ++ history)
       }
 
       // A refresh whose input commits change no rows records proven maintenance of the view's own table as one without
@@ -11930,7 +11966,7 @@ case class RefreshMaterializedViewCommand(
       if (
         forcedFull && !rebuild && !initializingPolicy && policyChange.isEmpty && sourceVersionAdvance.isEmpty &&
         preparedSourceAdvance.isEmpty && staleWitness.isEmpty && changeBatches.isEmpty && stateLag.isEmpty &&
-        FullSourceSnapshot.unchanged(
+        rewrittenHistory.isEmpty && FullSourceSnapshot.unchanged(
           spark,
           meta,
           MvCommandHelper
@@ -12114,7 +12150,8 @@ case class RefreshMaterializedViewCommand(
           case other => other
         } ++ layoutReasons ++
           replacedSources.map { case (source, _) =>
-            source -> s"source_identity_changed (${identityChange(source)})"
+            source -> (if (rewrittenHistory.contains(source)) "source_identity_changed (source_history_changed)"
+                       else s"source_identity_changed (${identityChange(source)})")
           }
       // A view that rebuilds from current snapshots needs no proof of its rows at a cut whose history is gone (#413).
       if ((provesTextCut || exactDecimals && provesCut) && lostHistory.isEmpty) proveTextCut(cdfChangeBatches)
@@ -12527,9 +12564,11 @@ case class RefreshMaterializedViewCommand(
 
       // A view that adopted a source's new table ID publishes it with the cut, before the cursors move past the
       // replacement (#503).
-      def publishSkippedCut(properties: Map[String, String]): Unit =
-        if ((recordCommittedCut || adoptedIdentity.nonEmpty) && consumedCut.nonEmpty)
-          MvCatalog.updateProperties(spark, meta.name, properties ++ consumedCut)
+      def publishSkippedCut(properties: Map[String, String]): Unit = {
+        val history = historyProperties(CdfChangePropagation.consumedVersions(changeBatches))
+        if ((recordCommittedCut || adoptedIdentity.nonEmpty || history.nonEmpty) && consumedCut.nonEmpty)
+          MvCatalog.updateProperties(spark, meta.name, properties ++ consumedCut ++ history)
+      }
 
       if (noWriteOutcome.nonEmpty) {
         val outcome = noWriteOutcome.get
@@ -12543,7 +12582,12 @@ case class RefreshMaterializedViewCommand(
           val advanced = CdfChangePropagation.consumedVersions(changeBatches).map { case (source, version) =>
             source -> ChangeWatermark.DeltaVersion(version)
           }
-          MvCatalog.updateProperties(spark, name, meta.properties ++ MvMetadata.changeWatermarkProperties(advanced))
+          MvCatalog.updateProperties(
+            spark,
+            name,
+            meta.properties ++ MvMetadata.changeWatermarkProperties(advanced) ++
+              historyProperties(CdfChangePropagation.consumedVersions(changeBatches))
+          )
         }
         val recorded = acknowledgeQuietMaintenance().getOrElse(meta.lastVersion)
         rememberText(recorded)
@@ -12730,9 +12774,9 @@ case class RefreshMaterializedViewCommand(
           Some(dataVersion),
           replacementMeta,
           suppressNonCascadeTrigger = preparedSourceAdvance.nonEmpty,
-          cursorProperties =
-            if (adoptedCursors.isEmpty) Map.empty
-            else adoptedIdentity ++ MvMetadata.changeWatermarkProperties(adoptedCursors)
+          cursorProperties = historyProperties(CdfChangePropagation.consumedVersions(consumedBatches)) ++
+            (if (adoptedCursors.isEmpty) Map.empty
+             else adoptedIdentity ++ MvMetadata.changeWatermarkProperties(adoptedCursors))
         )
         // An incremental refresh publishes the registration it read with new cursors, so a proof is recorded after it.
         if (provedDecimals) ExactDecimalSums.record(spark, name)
@@ -13972,6 +14016,7 @@ case class RefreshMaterializedViewCommand(
               }.toMap)
             else Map.empty
           }
+          policyBaselineProperties ++= baseline.toSeq.flatMap(b => SourceHistory.record(spark, b.capture))
           policyBaselineProperties ++= rangeRebaseline.map(update => RangeAggregateState.Property -> update.stamp)
           if (snapshotBoundRecompute || propagation.requiresDmlInterception)
             policyBaselineProperties ++= WindowPartitionKeys.baselineSettings(
@@ -14297,10 +14342,14 @@ case class RefreshMaterializedViewCommand(
           // A replaced source restarts its versions: drop its consumed version before the metadata
           // records the recomputed snapshot, so neither can hide commits of the new table. This includes
           // a source replaced after the identity check, which the recompute read as the new table.
-          val resetSources = replacedSources.keySet ++ baseline
+          val resetSources = rewrittenHistory.keySet.toSet ++ replacedSources.keySet ++ baseline
             .filter(_ => propagation.mode == ChangeFeedMode.Cdf && preparedSourceAdvance.isEmpty)
             .toSeq
-            .flatMap(b => CdfCreateSnapshots.changedIdentities(previous.properties, b.capture))
+            .flatMap { b =>
+              CdfCreateSnapshots.changedIdentities(previous.properties, b.capture) ++ b.capture.versions.collect {
+                case (source, version) if watermarksBySource.get(source).exists(_ > version) => source
+              }
+            }
           if (resetSources.nonEmpty) {
             quietCdfRepair --= resetSources
             CdfWatermarkCatalog.removeSources(spark, viewNameStr, resetSources.toSeq.sorted)
