@@ -13,7 +13,7 @@ import org.apache.spark.sql.delta.{
   DeltaLog,
   DeltaOperations,
   DeltaOptions,
-  OptimisticTransaction,
+  OpenIvmPrecommitTransaction,
   Snapshot
 }
 import org.apache.spark.sql.delta.actions.{Action, AddFile, CommitInfo, Metadata, RemoveFile}
@@ -134,12 +134,9 @@ private[commands] object ReservedCreate {
       "Reserved CREATE witness differs"
     )
     val session = spark
-    val txn = new OptimisticTransaction(log, None, base) {
-      override protected def prepareCommit(actions: Seq[Action], op: DeltaOperations.Operation): Seq[Action] = {
-        val prepared = super.prepareCommit(actions, op)
-        proof.foreach(_.stage(this, prepared, token))
-        prepared
-      }
+    val txn = new OpenIvmPrecommitTransaction(log, None, base) {
+      override protected def stageCommit(version: Long, actions: Seq[Action]): Unit =
+        proof.foreach(_.stage(this, actions, token, version))
 
       override def updateMetadata(proposedNewMetadata: Metadata, ignoreDefaultProperties: Boolean): Unit = {
         val schema = StructType(
@@ -260,6 +257,7 @@ private[commands] object ReservedCreate {
     }
     verifyDirectory(root)
     CreateCommitReceipt.verify(spark, path, token, original)
+    CreateRecoveryProof.retire(spark, path, original.tableId)
     // Never recursively remove a directory: an unrelated file arriving after inventory is not part of this CREATE.
     def unlink(file: Path): Unit = if (fs.exists(file) && !fs.delete(file, false))
       throw new java.io.IOException(s"Could not retire reserved CREATE file $file")

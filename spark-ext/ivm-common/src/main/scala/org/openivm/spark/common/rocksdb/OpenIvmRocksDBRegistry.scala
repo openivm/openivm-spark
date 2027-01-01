@@ -55,7 +55,9 @@ object OpenIvmRocksDBRegistry {
   private final case class Handover(db: OpenIvmRocksDB, conf: OpenIvmRocksDBConf, columnFamilies: Set[String])
 
   private final class Slot(canonicalPath: String) {
-    private val lock = new ReentrantLock()
+    private val lock = new ReentrantLock(true)
+    // Nested dependency mutations borrow the outer operation's handle, never a second native lock.
+    private var scoped: Entry = null
     // Written under `lock`; read without it to find a live handle, which a reader re-checks before use.
     @volatile private var entry: Entry = null
     // Set (under `lock`) at the instant this slot is pruned from `entries`.
@@ -119,11 +121,11 @@ object OpenIvmRocksDBRegistry {
         spark: SparkSession,
         appId: String,
         requestedColumnFamilies: Set[String],
-        waitMs: Long
+        timeoutMs: Long,
+        deadline: Long
     )(body: OpenIvmRocksDB => A): A = {
-      val timeoutMs = math.max(0L, waitMs)
       val acquired =
-        try lock.tryLock(timeoutMs, TimeUnit.MILLISECONDS)
+        try lock.tryLock(math.max(0L, deadline - System.nanoTime()), TimeUnit.NANOSECONDS)
         catch {
           case interrupted: InterruptedException =>
             Thread.currentThread().interrupt()
@@ -135,8 +137,35 @@ object OpenIvmRocksDBRegistry {
           timeoutMs,
           new java.util.concurrent.TimeoutException(s"timed out after $timeoutMs ms")
         )
-      try body(getOrOpen(spark, appId, requestedColumnFamilies))
-      finally lock.unlock()
+      try {
+        if (retired) throw SlotRetiredSignal
+        if (entry != null) body(getOrOpen(spark, appId, requestedColumnFamilies))
+        else if (scoped != null) {
+          assertSubset(canonicalPath, scoped, requestedColumnFamilies)
+          body(scoped.db)
+        } else {
+          closeHandover()
+          val conf = OpenIvmRocksDBConf.fromSpark(spark)
+          val db = new OpenIvmRocksDB(
+            canonicalPath,
+            conf,
+            requestedColumnFamilies.toSeq.sorted.filterNot(_ == OpenIvmRocksDB.DefaultColumnFamilyName),
+            lockDeadlineNanos = Some(deadline)
+          )
+          // The source is shared by otherwise independent drivers. Release LOCK after the batch, not at app exit.
+          try
+            db.withSession {
+              scoped = Entry(db, requestedColumnFamilies, Set(appId))
+              val result = body(db)
+              maintainTransient(db, conf)
+              result
+            }
+          finally {
+            scoped = null
+            db.close()
+          }
+        }
+      } finally lock.unlock()
     }
 
     def checkpoint(
@@ -261,7 +290,7 @@ object OpenIvmRocksDBRegistry {
     def retireIfEmpty(): Boolean =
       !lock.hasQueuedThreads && lock.tryLock() && {
         try {
-          if (entry == null && handedOver == null) retired = true
+          if (entry == null && scoped == null && handedOver == null) retired = true
           retired
         } finally lock.unlock()
       }
@@ -472,11 +501,13 @@ object OpenIvmRocksDBRegistry {
       )
     registerSparkListenerIfNeeded(spark, appId)
     def underBarrier(): A = {
-      var attempts = 0
+      val timeoutMs = math.max(0L, waitMs)
+      val deadline  = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs)
+      var attempts  = 0
       while (true) {
         val slot = slotFor(canonicalPath)
         afterSlotSelectionHookForTesting(canonicalPath)
-        try return slot.withSerializedOperation(spark, appId, requestedColumnFamilies, waitMs)(body)
+        try return slot.withSerializedOperation(spark, appId, requestedColumnFamilies, timeoutMs, deadline)(body)
         catch {
           case SlotRetiredSignal =>
             evictIfRetired(canonicalPath, slot)
@@ -487,7 +518,7 @@ object OpenIvmRocksDBRegistry {
                   s"after $MaxSlotRetries retries (persistent prune/get race)"
               )
             OpenIvmMetrics.increment("rocksdb.registry.get_or_open.slot_retired_retry")
-        }
+        } finally pruneSlotIfEmpty(canonicalPath)
       }
       throw new IllegalStateException("unreachable")
     }

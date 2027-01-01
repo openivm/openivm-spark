@@ -769,7 +769,9 @@ The check is conservative. Apart from placement and catalog options below,
 the incremental digest excludes execution tuning (`spark.sql.adaptive.*`,
 `spark.sql.autoBroadcastJoinThreshold`, `spark.sql.optimizer.runtime*`),
 `spark.sql.shuffle.partitions` and `spark.sql.files.{openCostInBytes,
-maxPartitionBytes,minPartitionNum,maxPartitionNum}`. It also omits
+maxPartitionBytes,minPartitionNum,maxPartitionNum}`. Spark's file writer
+uses `spark.sql.files.maxRecordsPerFile` only to rotate output files, so
+changing that limit does not require rebuilding rows. The digest also omits
 `spark.sql.optimizer.expressionProjectionCandidateLimit`: Spark uses it to
 bound alias candidates for output ordering and partitioning, not to compute
 row values. For query-specific exclusions, the initial load and repair plans must both
@@ -1947,6 +1949,8 @@ deletion-vector, row-tracking, domain-metadata, timestamp-NTZ, type-widening,
 and variant-type upgrades also keep a subscription incremental when the view's
 read columns and their logical types are unchanged. Enabling name-mode column
 mapping adopts its physical identities when logical names and types are unchanged.
+Unread CDF commits from before activation still use their original schema;
+the view maps those columns to the identities assigned at activation.
 Any other `delta.*` change, any change to a column the view reads, a partitioning
 change or an unknown protocol feature stops the refresh before it writes. A
 whole-table replacement may change all but the columns the view reads (see
@@ -1954,9 +1958,17 @@ above). Column comments and columns the view does not read are not part of this
 contract. The error names the view, the input, the version and each change, and
 leaves the view and its cursors as they were. The approved subscription change
 below can adopt certain changes without rebuilding. Otherwise, if the stored
-query still analyzes, `ALTER MATERIALIZED VIEW <view> RESUME INPUTS FROM CURRENT
-SNAPSHOT` rebuilds from the current inputs. It does not preserve rows retained
-only in the view. If the query must change, drop and recreate the view.
+query still analyzes, try `ALTER MATERIALIZED VIEW <view> RESUME INPUTS FROM
+CURRENT SNAPSHOT` to re-baseline from the current inputs. Some changes cannot be
+adopted this way, including a whole-table replacement that changes the name or
+type of a column the view reads. If RESUME refuses or the query must change, back
+up any retained-only rows before dropping and recreating the view. Recreating
+from current snapshots cannot recover retained-only rows.
+
+The view's own Delta target has a stricter rule: switching its checkpoint policy
+to V2 is maintenance when the protocol adds no other reader feature. A different
+new reader feature is not proven maintenance, even in the same commit.
+
 For a renamed input column, `DeltaSourceChanges.ReadContractChange` reports the
 first incompatible Delta version and both names by column-mapping identity, even
 after later appends. When Delta history is available, `INCOMPATIBLE_VIEW_SCHEMA_CHANGE`
@@ -2472,22 +2484,48 @@ null ID and reason. Result rows work with telemetry disabled; policies and
 resumption behavior are unchanged.
 
 An identical CDF-mode CREATE can also finish an initial load after a driver dies
-between its Delta commit and catalog publication. Before committing, OpenIVM
+between its Delta commit and catalog publication. Before each actual Delta
+commit attempt, after Delta's empty-write elision decision, OpenIVM
 durably records the declaration and execution settings, table identity, source
-cut, transaction identity, planned actions, and preceding commit hashes. A cold
-retry verifies that evidence and keeps the original rows, Delta ID and version,
-and input frontier; it does not rerun the query to choose another result. Adoption with
+cut, transaction identity, final actions, and preceding commit hashes. Skipped
+writes create no proof. A conflict retry stages its actual commit version only
+after proving that preceding commits belong to the same CREATE; another
+statement's commit cannot become part of that proof. A cold
+retry of a non-reserved or already-certified load verifies that evidence and
+keeps the original rows, Delta ID and version,
+and input frontier; it does not rerun the query to choose another result.
+
+Uncertified reserved skip-listed first loads retain their separate recovery contract: the
+original declaration must prove its reservation intent, generation and complete
+file inventory before rebuilding its own unpublished, unclaimed load. The
+general staged proof does not authorize adopting those rows before certification.
+After certification, adoption also requires the reserved generation's native
+ownership witness; missing or partial final proofs never authorize a rebuild.
+
+For ordinary inputs that were replaced or redefined, the existing stale-load
+rebuild remains available: a separate precommit receipt must prove the same
+declaration, analysis namespace, settings and committed load before ownership checks can discard
+that unclaimed, uncertified generation. Row changes alone do not trigger this
+rebuild. A changed declaration cannot use this receipt to discard the old load.
+Adoption with
 missing or different evidence, a different declaration, or a changed target fails closed
 with `OPENIVM_CREATE_NOT_ADOPTED`. A client query hash alone never replaces this
 proof. Older interrupted loads without the precommit proof retain their existing
 recovery restrictions.
 
-Initial-load proofs are published through a no-replace atomic rename. Abandoned
+Initial-load proofs are published through a no-replace atomic rename. Publishing
+identical bytes again is idempotent, including concurrent publishers and Delta
+commit retries. Different bytes refuse with `OPENIVM_CREATE_PROOF_CONFLICT`
+without replacing the winning proof or removing another writer's temporary.
+Abandoned
 temporary files or partial final proofs never authorize recovery: an incomplete
 final proof can fall back only to the exact matching durable precommit evidence.
 A complete mismatched final proof still refuses.
 If a recorded CREATE attempt has lost its Delta history, its surviving files are
 kept and the retry refuses rather than treating them as an uncommitted load.
+Retiring a known Delta generation during DROP or replacement also retires its
+CREATE proofs while its identity remains readable. An empty proof directory
+left by that retirement is not evidence of a new interrupted CREATE.
 
 State synchronization's existing reclamation rules remain separate: a plain
 `CREATE` or `CREATE OR REPLACE` with a changed declaration can discard an

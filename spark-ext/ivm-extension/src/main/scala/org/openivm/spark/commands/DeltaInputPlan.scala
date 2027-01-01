@@ -54,12 +54,19 @@ object DeltaInputPlan {
   // The facets of an input's physical table that a scope hashes.
   private final case class Identity(tableId: String, read: String, whole: String, protocol: String, partitions: String)
 
+  private def schemaHash(schema: StructType, whole: Boolean, legacy: Boolean): String =
+    sha256Utf8(
+      (if (!legacy) SourceColumns.withIdentityOnly(schema)
+       else if (whole) schema
+       else SourceColumns.withoutComments(schema)).json
+    )
+
   private object Identity {
-    def of(snapshot: Snapshot, read: Option[Set[String]]): Identity =
+    def of(snapshot: Snapshot, read: Option[Set[String]], legacy: Boolean): Identity =
       Identity(
         snapshot.metadata.id,
-        sha256Utf8(SourceColumns.withIdentityOnly(SourceColumns.readOnly(snapshot.metadata.schema, read)).json),
-        sha256Utf8(SourceColumns.withIdentityOnly(snapshot.metadata.schema).json),
+        schemaHash(SourceColumns.readOnly(snapshot.metadata.schema, read), whole = false, legacy = legacy),
+        schemaHash(snapshot.metadata.schema, whole = true, legacy = legacy),
         sha256Utf8(snapshot.protocol.json),
         sha256Utf8(json.writeValueAsString(snapshot.metadata.partitionColumns.toArray))
       )
@@ -169,7 +176,8 @@ object DeltaInputPlan {
       identities: Map[String, Identity] = Map.empty,
       recorded: Option[String] = None,
       portable: Option[String] = None,
-      recordedRoot: Option[String] = None
+      recordedRoot: Option[String] = None,
+      legacyIdentities: Option[Map[String, Identity]] = None
   ): Scope = {
     val binding = OpenIvmStateSync.publicationBinding(spark)
     val state   = RetainedDeltaRows.statePath(spark, owner)
@@ -194,17 +202,12 @@ object DeltaInputPlan {
         snapshot.metadata.id == input.tableId && input.version >= 0 && snapshot.version >= input.version,
         s"Delta input ${input.name} changed physical identity"
       )
-      def hashed(schema: StructType) =
-        SourceColumns.withIdentityOnly(if (whole) schema else SourceColumns.readOnly(schema, input.read))
-      val identity = identities.getOrElse(input.name, Identity.of(snapshot, input.read))
       entry.put("name", input.name)
       entry.put("role", input.role)
       entry.put("path", input.path)
-      entry.put("table_id", identity.tableId)
-      entry.put("schema_sha256", sha256Utf8(hashed(input.schema).json))
-      entry.put("physical_schema_sha256", if (whole) identity.whole else identity.read)
-      entry.put("protocol_sha256", identity.protocol)
-      entry.put("partitions_sha256", identity.partitions)
+      // Reserve the original field order: older digests hash the serialized object.
+      Seq("table_id", "schema_sha256", "physical_schema_sha256", "protocol_sha256", "partitions_sha256")
+        .foreach(entry.putNull)
       entry.put("change_feed_mode", input.policy.mode)
       // Native skip is pinned for this dispatch, but not part of the checkpoint's semantic identity.
       entry.put("skip_change_commits", input.policy.skip && !input.operationalSkip)
@@ -215,7 +218,19 @@ object DeltaInputPlan {
       entry.putNull("state_path")
       val columns = entry.putArray("retained_columns")
       input.retained.foreach(_.columns.foreach(columns.add(_)))
-      entry -> input
+      (entry, input, snapshot)
+    }
+    def fingerprints(legacy: Boolean): Unit = {
+      val kept = if (legacy) legacyIdentities.getOrElse(identities) else identities
+      entries.foreach { case (entry, input, snapshot) =>
+        val identity = kept.getOrElse(input.name, Identity.of(snapshot, input.read, legacy))
+        val schema   = if (whole) input.schema else SourceColumns.readOnly(input.schema, input.read)
+        entry.put("table_id", identity.tableId)
+        entry.put("schema_sha256", schemaHash(schema, whole, legacy))
+        entry.put("physical_schema_sha256", if (whole) identity.whole else identity.read)
+        entry.put("protocol_sha256", identity.protocol)
+        entry.put("partitions_sha256", identity.partitions)
+      }
     }
     // The digest with this driver's state placed as a build hashed it: not at all, with only its destination (#484's
     // views), or with its absolute state root, paths and destination (every earlier scope).
@@ -229,10 +244,15 @@ object DeltaInputPlan {
       node.put("state_sync_uri", binding.destination.filter(_ => destination && !binding.guarded).orNull)
       node.put("guarded_state_sync_uri", binding.destination.filter(_ => destination && binding.guarded).orNull)
       if (kind == "mv") node.put("catalog_state_path", path)
-      entries.foreach { case (entry, input) => entry.put("state_path", input.retained.map(_ => path).orNull) }
+      entries.foreach { case (entry, input, _) => entry.put("state_path", input.retained.map(_ => path).orNull) }
       sha256Utf8(json.writeValueAsString(node))
     }
+    fingerprints(legacy = earlierSchemaHashForTesting)
     val free = placed(None, destination = false)
+    def matches(digest: String, unbound: String): Boolean =
+      digest == unbound || portable.contains(unbound) ||
+        (Iterator(None, Some(binding.localRoot)) ++ recordedRoot.iterator.map(Some(_)))
+          .exists(root => placed(root, destination = true) == digest)
     val digest =
       if (earlierBuildForTesting) placed(Some(binding.localRoot), destination = true)
       // A reversible V3 root keeps the old reader's identity from admission; changing it on export would
@@ -245,9 +265,13 @@ object DeltaInputPlan {
       else
         recorded
           .filter { earlier =>
-            earlier != free && (portable.contains(free) ||
-              (Iterator(None, Some(binding.localRoot)) ++ recordedRoot.iterator.map(Some(_)))
-                .exists(root => placed(root, destination = true) == earlier))
+            matches(earlier, free) || {
+              fingerprints(legacy = true)
+              val legacyFree = placed(None, destination = false)
+              val matched    = matches(earlier, legacyFree)
+              fingerprints(legacy = earlierSchemaHashForTesting)
+              matched
+            }
           }
           .getOrElse(free)
     val unbound = if (earlierBuildForTesting) digest else free
@@ -258,7 +282,7 @@ object DeltaInputPlan {
     node.put("guarded_state_sync_uri", binding.destination.filter(_ => binding.guarded).orNull)
     if (kind == "mv") node.put("catalog_state_path", state)
     // A floor freezes when its input is captured, so it stays out of the digest that identifies the view.
-    entries.foreach { case (entry, input) =>
+    entries.foreach { case (entry, input, _) =>
       entry.put("table_id", input.pin.tableId)
       entry.put("skip_change_commits", input.pin.policy.skip)
       entry.put("version", input.pin.version)
@@ -279,7 +303,8 @@ object DeltaInputPlan {
   }
 
   // Tests stand in for an earlier build with this: every scope then hashes this driver's state paths and destination.
-  @volatile private[spark] var earlierBuildForTesting: Boolean = false
+  @volatile private[spark] var earlierBuildForTesting: Boolean      = false
+  @volatile private[spark] var earlierSchemaHashForTesting: Boolean = false
 
   // `path` relative to the state root `root`, or `path` itself outside it.
   private def relative(root: String, path: String): String = {
@@ -349,27 +374,29 @@ object DeltaInputPlan {
     val clockPlan = if (registered.isEmpty) query else DeltaInputs.expanded(query)
     val settings  = ClockedCdf.settings(spark, sql, clockPlan, query, registered)
     registered.foreach(settings.previous)
-    // A prepared CREATE may have a per-view directory without a published metadata row. Only use
-    // the supplied generation when the caller proved the original load under the CREATE lock.
-    val targetId = unpublishedCreateId
-      .map { id =>
+    // A prepared CREATE may have a per-view directory but no published metadata. Adoption binds its original
+    // generation; rebuilding an unpublished reservation is a fresh CREATE with no approved target ID.
+    val targetId = unpublishedCreateId match {
+      case Some(id) =>
+        val bound = registered.map(_(MvMetadata.TargetDeltaTableIdKey))
         require(
-          registered.flatMap(_.get(MvMetadata.TargetDeltaTableIdKey)).contains(id) && MvCatalog
-            .lookup(spark, name)
-            .isEmpty,
+          bound.forall(_ == id) && MvCatalog.lookup(spark, name).isEmpty,
           "Bounded CREATE recovery target changed"
         )
-        id
-      }
-      .orElse(
+        bound
+      case None =>
         MvCatalog
           .lookupReadOnly(spark, name)
           .flatMap(_.properties.get(MvMetadata.TargetDeltaTableIdKey))
-      )
-      .orElse(registered.flatMap(_.get(MvMetadata.TargetDeltaTableIdKey)))
+          .orElse(registered.flatMap(_.get(MvMetadata.TargetDeltaTableIdKey)))
+    }
     val kept     = registered.flatMap(_.get(ReplacedProperty)).fold(Map.empty[String, Identity])(Identity.decode)
     val recorded = registered.flatMap(properties => Try(DeltaInputs.definition(properties)).toOption)
-    def scoped(whole: Boolean, identities: Map[String, Identity] = kept): Scope = scope(
+    def scoped(
+        whole: Boolean,
+        identities: Map[String, Identity] = kept,
+        legacyIdentities: Option[Map[String, Identity]] = None
+    ): Scope = scope(
       spark,
       "mv",
       mvKey(spark, name),
@@ -383,18 +410,23 @@ object DeltaInputPlan {
       identities,
       recorded,
       registered.flatMap(_.get(PortableProperty)),
-      registered.flatMap(_.get(LocalRootProperty))
+      registered.flatMap(_.get(LocalRootProperty)),
+      legacyIdentities
     )
     val current = scoped(whole = false)
     // The digest is the view's identity, so one recorded over whole input schemas stays valid while they do, and so
     // does one recorded before a whole-table replacement gave an input another physical identity.
     if (recorded.forall(_ == current.digest)) current
     else {
-      lazy val replaced = kept ++ subscribed(spark, registered.get, inputs).filter { case (input, _) =>
-        !kept.contains(input)
+      lazy val historical = subscribed(spark, registered.get, inputs.filterNot(input => kept.contains(input.name)))
+      lazy val replaced   = kept ++ historical.collect { case (name, (old, now, _, _)) if old != now => name -> old }
+      lazy val legacyReplaced = kept ++ historical.collect {
+        case (name, (_, _, old, now)) if old != now => name -> old
       }
       (Iterator(true).map(scoped(_)) ++
-        Iterator(false, true).filter(_ => replaced.size != kept.size).map(scoped(_, replaced)))
+        Iterator(false, true)
+          .filter(_ => replaced.size != kept.size || legacyReplaced.size != kept.size)
+          .map(whole => scoped(whole, replaced, Some(legacyReplaced))))
         .find(scope => recorded.contains(scope.digest))
         .getOrElse(current)
     }
@@ -406,7 +438,7 @@ object DeltaInputPlan {
       spark: SparkSession,
       properties: Map[String, String],
       inputs: Seq[Source]
-  ): Map[String, Identity] = {
+  ): Map[String, (Identity, Identity, Identity, Identity)] = {
     val recorded = properties
       .get(DeltaSourcePolicy.Property)
       .flatMap(encoded => Try(json.readTree(encoded).get("sources").elements().asScala.toVector).toOption)
@@ -419,8 +451,14 @@ object DeltaInputPlan {
           val log  = DeltaLog.forTable(spark, new Path(input.path))
           val last = log.getSnapshotAt(node.path("version").asLong())
           require(last.metadata.id == node.path("table_id").asText())
-          (Identity.of(last, input.read), Identity.of(log.update(), input.read))
-        }.toOption.collect { case (identity, now) if identity != now => input.name -> identity }
+          val head = log.update()
+          (
+            Identity.of(last, input.read, legacy = false),
+            Identity.of(head, input.read, legacy = false),
+            Identity.of(last, input.read, legacy = true),
+            Identity.of(head, input.read, legacy = true)
+          )
+        }.toOption.map(input.name -> _)
       }
     }.toMap
   }

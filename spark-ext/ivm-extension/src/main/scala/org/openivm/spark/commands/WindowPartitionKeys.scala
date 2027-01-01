@@ -130,7 +130,8 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
   } yield SettingsScope(excluded, ignoreStyle)
 
   private def effectiveInput(spark: SparkSession, ignored: Set[String]): Map[String, String] = {
-    val input = SqlSettingsDigestInput.effective(spark, ignored + FeatureGate.ProjectionCandidateLimitSparkKey)
+    val physical = Set(FeatureGate.ProjectionCandidateLimitSparkKey, "spark.sql.files.maxRecordsPerFile")
+    val input    = SqlSettingsDigestInput.effective(spark, ignored ++ physical)
     SqlSettingsDigestInput.registrations(spark, input).head
   }
 

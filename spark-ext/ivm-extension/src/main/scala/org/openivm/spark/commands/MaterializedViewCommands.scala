@@ -3328,6 +3328,7 @@ private[commands] object MvCommandHelper {
     val metadata = DeltaLog.forTable(spark, path).update().metadata
     if (metadata.id != expectedId || !metadata.configuration.get(CreateRecoveryWatermarksMarker).contains(marker))
       throw new IllegalStateException(s"${state.capitalize} CREATE data at $location changed; refusing to remove it")
+    CreateRecoveryProof.retire(spark, location, expectedId)
     if (!path.getFileSystem(spark.sessionState.newHadoopConf()).delete(path, true))
       throw new java.io.IOException(s"Could not remove $state CREATE data at $location")
     DeltaLog.invalidateCache(spark, path)
@@ -6633,16 +6634,45 @@ case class CreateMaterializedViewCommand(
         Some(DeltaTableVersion.requireSnapshot(spark, dataLocation))
       else None
     val reservedTarget = candidateLoad.exists(_.metadata.configuration.contains(ReservedCreate.Key))
-    // An explicit changed declaration can discard its unclaimed, uncertified load; IF NOT EXISTS only adopts it.
+    // A changed declaration needs explicit CREATE; an unchanged declaration may rebuild its own stale inputs.
     val reclaimedLoad = !ifNotExists && candidateLoad.nonEmpty && !reservedTarget &&
       reclaimInterruptedCreate(spark, name, dataIdent, dataLocation, Some(retryCreateBinding))
-    val existingLoad = if (reclaimedLoad) None else candidateLoad
+    def discardChangedInputs(): Boolean =
+      discardStaleLoad(spark, name, dataIdent, dataLocation, qualNames, fingerprint).exists { change =>
+        profile.appendStep("create_rebuild_stale_load", change.detail, 0L)
+        logWarning(
+          s"[openivm] CREATE of ${sqlIdent(name)} rebuilds the load an interrupted CREATE left at $dataLocation: " +
+            s"${change.describe} (reason=${CreateLoadInputs.Reason})"
+        )
+        true
+      }
+    val discardedStaleLoad =
+      !reclaimedLoad && !reservedTarget && !anyRows && sourceRules.isEmpty && candidateLoad.exists { target =>
+        val load = target.metadata.configuration
+        CreateLoadInputs.changed(spark, load, qualNames, fingerprint).nonEmpty && {
+          if (ifNotExists && load.contains(CreateRecoveryProof.PrecommitProperty))
+            reservationProof.verifyDeclaration(target)
+          discardChangedInputs()
+        }
+      }
+    val existingLoad = if (reclaimedLoad || discardedStaleLoad) None else candidateLoad
+    // Before certification, a reserved load's separate intent authorizes only rebuilding its owned generation.
+    val reservedNeedsRebuild = reservedTarget && existingLoad.exists { target =>
+      !StreamingDependencyWitness.configured(spark) ||
+      StreamingDependencyWitness.uncertifiedMaterializedCreate(spark, dataLocation, target.metadata.configuration)
+    }
     val stagedRecovery = existingLoad
       .filter { target =>
-        !reservationProof.recorded && target.metadata.configuration.contains(CreateRecoveryProof.PrecommitProperty)
+        !reservedNeedsRebuild && !reservationProof.recorded &&
+        target.metadata.configuration.contains(CreateRecoveryProof.PrecommitProperty)
       }
-      .map(reservationProof.verifyStaged)
-    val unpublishedSampleId = existingLoad.filter(_ => anyRows).map { target =>
+      .map { target =>
+        if (reservedTarget)
+          StreamingDependencyWitness.requireNativeGeneration(spark, dataLocation, target.metadata.id)
+        reservationProof.verifyStaged(target)
+      }
+    val rebuildReserved = reservedTarget && !reservationProof.recorded && stagedRecovery.isEmpty
+    val unpublishedSampleId = existingLoad.filter(_ => anyRows && !rebuildReserved).map { target =>
       val id = stagedRecovery.fold {
         // A later interruption may have recorded the final proof instead of leaving only the precommit receipt.
         reservationProof.verify(target, registered = true)
@@ -6661,10 +6691,20 @@ case class CreateMaterializedViewCommand(
         "proof",
         s"Missing a complete original CREATE proof for the Delta data at $dataLocation; keeping the existing generation"
       )
-    if (reservedTarget && !reservationProof.recorded && stagedRecovery.isEmpty) {
+    def freshInputScope(cut: CdfCreateSnapshots.Captured): DeltaInputPlan.Scope =
+      DeltaInputPlan.batch(
+        spark,
+        name,
+        originalQueryText,
+        analyzed,
+        cut,
+        sourceRules,
+        unpublishedCreateId = existingLoad.filter(_ => anyRows && rebuildReserved).map(_.metadata.id)
+      )
+    if (rebuildReserved) {
       require(skipCreate && ifNotExists, "Only the original CREATE IF NOT EXISTS can rebuild reserved data")
       val cut = CdfCreateSnapshots.capture(spark, qualNames, qualSchemas, pinBinding.resolvedPins, physicalInitialPlan)
-      val scope = DeltaInputPlan.batch(spark, name, originalQueryText, analyzed, cut, sourceRules)
+      val scope = freshInputScope(cut)
       DeltaInputPlan.validate(spark, approval, Some(scope))
       rebuildReservedCreate(
         spark,
@@ -6675,14 +6715,10 @@ case class CreateMaterializedViewCommand(
         reservationProof.reservation(scope.digest)
       )
     }
-    if (!replacingTarget && !reservedTarget && stagedRecovery.isEmpty && unpublishedSampleId.isEmpty)
-      discardStaleLoad(spark, name, dataIdent, dataLocation, qualNames, fingerprint).foreach { change =>
-        profile.appendStep("create_rebuild_stale_load", change.detail, 0L)
-        logWarning(
-          s"[openivm] CREATE of ${sqlIdent(name)} rebuilds the load an interrupted CREATE left at $dataLocation: " +
-            s"${change.describe} (reason=${CreateLoadInputs.Reason})"
-        )
-      }
+    if (
+      !replacingTarget && !reservedTarget && stagedRecovery.isEmpty && unpublishedSampleId.isEmpty && !discardedStaleLoad
+    )
+      discardChangedInputs()
     // The binding this declaration would certify if it reused the load: the same name, query, definition
     // identity and parents that publication binds. Another declaration cannot adopt the load.
     if (!replacingTarget && !reservedTarget && stagedRecovery.isEmpty && unpublishedSampleId.isEmpty)
@@ -6822,7 +6858,7 @@ case class CreateMaterializedViewCommand(
             val subscription =
               if (sourceRules.isEmpty) Map.empty[String, String]
               else {
-                val scope = DeltaInputPlan.batch(spark, name, originalQueryText, analyzed, captured, sourceRules)
+                val scope = freshInputScope(captured)
                 DeltaInputPlan.validate(spark, approval, Some(scope))
                 DeltaInputs.create(
                   spark,
@@ -24003,6 +24039,8 @@ private[spark] object MaterializedViewLifecycle extends org.apache.spark.interna
         val generation =
           if (replacedBacking) meta.properties.get(MvMetadata.TargetDeltaTableIdKey) else ownership.dataTableId
         generation.foreach(recordDeletion(spark, meta, _))
+        if (ownership.dataOwned)
+          ownership.dataTableId.foreach(CreateRecoveryProof.retire(spark, meta.location, _))
         fs.delete(hadoopPath, /* recursive = */ true)
         awaitOwnedPathAbsent(fs, hadoopPath)
       }

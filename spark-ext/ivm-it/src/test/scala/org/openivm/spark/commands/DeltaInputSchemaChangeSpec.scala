@@ -1,6 +1,6 @@
 package org.openivm.spark.commands
 
-import org.openivm.spark.common.FeatureGate
+import org.openivm.spark.common.{DeltaSourceChanges, FeatureGate}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 /** A relation-local Delta input that had writes since the last refresh and then gained, renamed or dropped a column
@@ -72,11 +72,6 @@ class DeltaInputSchemaChangeSpec extends IvmParitySpecBase("delta-input-schema-c
       sql(s"REFRESH MATERIALIZED VIEW ${view.name} EXPECT QUERY HASH '$hash' IF EXISTS").head().getAs[String]("outcome")
     withClue(s"${view.name}: ")(outcome shouldBe "incremental_executed")
     assertMvCorrect(view.name, view.oracle)
-  }
-
-  private def failure(view: View): String = {
-    val error = intercept[Exception](sql(s"REFRESH MATERIALIZED VIEW ${view.name}").collect())
-    Iterator.iterate[Throwable](error)(_.getCause).takeWhile(_ != null).map(_.getMessage).mkString("\n")
   }
 
   private def event(events: String, id: Int, rest: String): Unit =
@@ -178,12 +173,23 @@ class DeltaInputSchemaChangeSpec extends IvmParitySpecBase("delta-input-schema-c
     sql(s"ALTER TABLE $table DROP COLUMN tag")
     sql(s"ALTER TABLE $table ADD COLUMNS (tag STRING)")
     sql(s"INSERT INTO $table VALUES ('z', 'l3', 'Z')")
-    val message = failure(view)
+    val before = mvDataVersion(view.name)
+    val error = intercept[DeltaSourceChanges.ReadContractChange](
+      sql(s"REFRESH MATERIALIZED VIEW ${view.name}").collect()
+    )
+    val message = error.getMessage
     message should include(view.name)
     message should include(table)
-    message should include("INCOMPATIBLE_VIEW_SCHEMA_CHANGE")
+    message should include("dropped `tag`")
     message should include("RESUME INPUTS FROM CURRENT SNAPSHOT")
-    sql(s"ALTER MATERIALIZED VIEW ${view.name} RESUME INPUTS FROM CURRENT SNAPSHOT").collect()
+    message should include(s"DROP MATERIALIZED VIEW ${view.name} and CREATE it again")
+    val refusedResume = intercept[DeltaSourceChanges.ReadContractChange](
+      sql(s"ALTER MATERIALIZED VIEW ${view.name} RESUME INPUTS FROM CURRENT SNAPSHOT").collect()
+    )
+    refusedResume.version shouldBe error.version
+    mvDataVersion(view.name) shouldBe before
+    sql(s"DROP MATERIALIZED VIEW ${view.name}").collect()
+    create(view)
     assertMvCorrect(view.name, view.oracle)
     event(events, 5, ", 'n5'")
     refreshed(Seq(view))

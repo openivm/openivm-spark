@@ -37,8 +37,9 @@ class StrictSettingsSessionSpec extends IvmParitySpecBase("strict-settings-sessi
       message should include(restore)
       message should not include "baseline matches with"
     }
-    val ansi = spark.conf.get("spark.sql.ansi.enabled").toBoolean
-    MvCommandHelper.withSessionConf(spark, Map(FeatureGate.ProjectionCandidateLimitSparkKey -> "7")) {
+    val ansi   = spark.conf.get("spark.sql.ansi.enabled").toBoolean
+    val tuning = Map(FeatureGate.ProjectionCandidateLimitSparkKey -> "7", "spark.sql.files.maxRecordsPerFile" -> "1")
+    MvCommandHelper.withSessionConf(spark, tuning) {
       MvCommandHelper.withSessionConf(spark, Map("spark.sql.ansi.enabled" -> (!ansi).toString)) {
         intercept[WindowPartitionKeys.Unproven](refresh("sss_dim")).getMessage should
           include("the baseline matches with a different spark.sql.ansi.enabled")

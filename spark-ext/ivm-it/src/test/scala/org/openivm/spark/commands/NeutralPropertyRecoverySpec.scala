@@ -194,10 +194,11 @@ class NeutralPropertyRecoverySpec extends IvmParitySpecBase("neutral-property-re
     }
   }
 
-  it("still refuses a stopped cut across a property no classifier knows or column mapping, keeping its intent") {
+  it("still refuses a stopped cut across a property no classifier knows, column mapping or type widening") {
     Seq(
-      "unknown" -> "'delta.unclassified.setting'='true'",
-      "mapping" -> "'delta.columnMapping.mode'='name'"
+      "unknown"  -> "'delta.unclassified.setting'='true'",
+      "mapping"  -> "'delta.columnMapping.mode'='name'",
+      "widening" -> "'delta.enableTypeWidening'='true'"
     ).foreach { case (label, properties) =>
       withClue(label) {
         val input = new Input(s"refused_$label", "AUTO")

@@ -186,7 +186,10 @@ class ColumnMappingRenameSpec extends ColumnMappingReAddScenarios("column-mappin
     run(s"INSERT INTO $src VALUES (6, 5, 60, 600)")
     val (location, version) = (mvDataLocation(mv), mvDataVersion(mv))
     replaceView(mv, query, policy(mv))
-    (mvDataLocation(mv), mvDataVersion(mv)) shouldBe ((location, version))
+    mvDataLocation(mv) shouldBe location
+    mvDataVersion(mv) should be > version
+    assertMvCorrect(mv, query)
+    run(s"INSERT INTO $src VALUES (7, 5, 70, 700)")
     assertRefresh(mv, query, "incremental_executed")
   }
 
@@ -211,7 +214,12 @@ class ColumnMappingRenameSpec extends ColumnMappingReAddScenarios("column-mappin
     views.foreach { case (mv, query) =>
       val (location, version) = (mvDataLocation(mv), mvDataVersion(mv))
       replaceView(mv, query, policy(mv))
-      (mvDataLocation(mv), mvDataVersion(mv)) shouldBe ((location, version))
+      mvDataLocation(mv) shouldBe location
+      mvDataVersion(mv) should be > version
+      assertMvCorrect(mv, query)
+    }
+    run(s"INSERT INTO $src VALUES (7, 1, 70, 700)")
+    views.foreach { case (mv, query) =>
       assertRefresh(mv, query, "incremental_executed")
     }
   }

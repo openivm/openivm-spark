@@ -107,4 +107,23 @@ class DeltaFeatureTargetCheckpointSpec extends IvmParitySpecBase("delta-feature-
       }
     }
   }
+
+  it("refuses a different new reader feature in the same commit as a target checkpoint upgrade") {
+    val source = "dft_mixed_source"
+    val view   = "dft_mixed_view"
+    val body   = s"SELECT id, v FROM $source"
+    sql(s"CREATE TABLE $source (id BIGINT, v INT) USING DELTA").collect()
+    sql(s"INSERT INTO $source VALUES (1,10)").collect()
+    sql(s"CREATE MATERIALIZED VIEW $view REFRESH POLICY INCREMENTAL STRICT AS $body").collect()
+    sql(
+      s"ALTER TABLE $view SET TBLPROPERTIES ('delta.checkpointPolicy'='v2', 'delta.feature.timestampNtz'='supported')"
+    ).collect()
+    val altered = mvDataVersion(view)
+    sql(s"INSERT INTO $source VALUES (2,20)").collect()
+
+    val refused = intercept[DeltaInputRefresh.UnprovenTarget](sql(s"REFRESH MATERIALIZED VIEW $view").collect())
+    refused.reason shouldBe "target_maintenance_unproven"
+    mvDataVersion(view) shouldBe altered
+    assertMvCorrect(view, s"$body WHERE id = 1")
+  }
 }
