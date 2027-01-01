@@ -105,9 +105,10 @@ class DeltaSourceChangesSpec extends AnyFunSpec with BeforeAndAfterAll with Matc
         val changes = plan(table, 2, 3, mode)
         changes.overwrites shouldBe empty
         assertChanges(changes, "(3,'c','insert',3L)")
-        intercept[IllegalArgumentException](plan(table, 2, 3, mode, skip = true)).getMessage should include(
-          "Incomplete unscoped Delta overwrite"
-        )
+        val skipListed = plan(table, 2, 3, mode, skip = true)
+        skipListed.overwrites shouldBe empty
+        skipListed.insertOnly shouldBe true
+        assertChanges(skipListed, "(3,'c','insert',3L)")
       }
       Seq(false, true).foreach { restamp =>
         val next = source.startTransaction(None, None)
