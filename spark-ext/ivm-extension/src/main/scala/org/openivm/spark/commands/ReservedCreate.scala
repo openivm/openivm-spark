@@ -79,30 +79,56 @@ private[commands] object ReservedCreate {
     RewriteLineage.sha256Utf8(hashes.sorted.mkString).getBytes(UTF_8)
   }
 
-  def emptyTarget(spark: SparkSession, root: Path): Boolean =
-    uncommittedTarget(spark, root, allowData = false)
+  // HadoopFileSystemLogStore may leave the temporary open or closed before publishing its first commit.
+  private val attemptId       = "[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}"
+  private val firstCommitTemp = raw"\.0{20}\.json\.$attemptId\.tmp".r.pattern
+  private val stagedPart      = raw"part-[0-9]{5,}-$attemptId-c[0-9]{3,}(?:\.[a-z0-9_]+)?\.parquet".r.pattern
 
-  // Only a reserved retry can leave unreferenced Parquet beside the empty Delta log scaffold.
-  def uncommittedTarget(spark: SparkSession, root: Path, allowData: Boolean): Boolean = {
-    val fs                       = root.getFileSystem(spark.sessionState.newHadoopConf())
-    def dir(path: Path): Boolean = fs.getFileLinkStatus(path).isDirectory && !fs.getFileLinkStatus(path).isSymlink
+  def emptyTarget(spark: SparkSession, root: Path): Boolean =
+    firstCommitTemps(spark, root, allowManagedConversion = false).contains(0)
+
+  /** Only a publisher that reserved an empty destination may retry beside staged Parquet files. */
+  def firstCommitTemps(
+      spark: SparkSession,
+      root: Path,
+      allowManagedConversion: Boolean,
+      allowStagedData: Boolean = false
+  ): Option[Int] = {
+    val fs = root.getFileSystem(spark.sessionState.newHadoopConf())
+    def dir(path: Path): Boolean = {
+      val status = fs.getFileLinkStatus(path)
+      status.isDirectory && !status.isSymlink
+    }
     def data(path: Path): Boolean = {
       val status = fs.getFileLinkStatus(path)
       if (status.isSymlink) false
-      else if (!status.isDirectory) status.isFile && path.getName.endsWith(".parquet")
+      else if (!status.isDirectory) status.isFile && stagedPart.matcher(path.getName).matches()
       else
         !path.getName.startsWith(".") && (!path.getName.startsWith("_") || path.getName.contains("=")) &&
         fs.listStatus(path).forall(entry => data(entry.getPath))
     }
-    !fs.exists(root) || (dir(root) && fs.listStatus(root).forall { entry =>
-      val log = entry.getPath
-      if (log.getName != "_delta_log") allowData && data(log)
+    var temps = 0
+    val empty = !fs.exists(root) || (dir(root) && fs.listStatus(root).forall { entry =>
+      val child = entry.getPath
+      if (allowManagedConversion && child.getName == "metadata" && dir(child)) {
+        // OneLake can list a virtual conversion record whose individual HEAD returns 404.
+        fs.listStatus(child).forall { listed =>
+          val file = if (fs.getScheme == "file") fs.getFileLinkStatus(listed.getPath) else listed
+          Set("conversion_history.json", "latest_conversion_log.txt")(file.getPath.getName) &&
+          file.isFile && !file.isSymlink
+        }
+      } else if (child.getName != "_delta_log") allowStagedData && data(child)
       else
-        dir(log) && fs.listStatus(log).forall { child =>
-          val path = child.getPath
-          Set("_commits", "_staged_commits")(path.getName) && dir(path) && fs.listStatus(path).isEmpty
+        dir(child) && fs.listStatus(child).forall { entry =>
+          val path = entry.getPath
+          if (firstCommitTemp.matcher(path.getName).matches()) {
+            val status = fs.getFileLinkStatus(path)
+            temps += 1
+            status.isFile && !status.isSymlink
+          } else Set("_commits", "_staged_commits")(path.getName) && dir(path) && fs.listStatus(path).isEmpty
         }
     })
+    if (empty) Some(temps) else None
   }
 
   private def matches(spark: SparkSession, marker: Path, expected: Array[Byte]): Boolean = {

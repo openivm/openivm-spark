@@ -96,6 +96,8 @@ private[commands] object PublishedTable {
     if (!props.contains(Table)) return false
     val target = sibling(spark, meta)
     if (!MvCatalog.relationExists(spark, sqlIdent(target))) return true
+    if (props.contains(EmptyStart) && DeltaLog.forTable(spark, new Path(props(Location))).update().version < 0L)
+      return true
     val retired            = props.contains(RetiredOwner)
     val initialReplacement = replaces(props) && props.contains(InitialCut)
     if (!retired && !initialReplacement && (!props.contains(Takeover) || props.contains(Prior))) return false
@@ -443,12 +445,21 @@ private[commands] object PublishedTable {
           StructType(head.metadata.schema.fields.flatMap(f => schema.find(_.name == f.name))),
           head.metadata.schema
         )
+      lazy val managed = emptyStart && LakehouseRoots.managedTablesRoot(spark, target.database).nonEmpty &&
+        normalizePath(spark, new Path(mvLocation(spark, target))) == path
+      def unclaimed =
+        !MvCatalog.relationExists(spark, sqlIdent(target)) ||
+          (managed && discoveredFirstCommit(spark, target, path).exists { entry =>
+            unclaimedCreateData(spark, target, target, path, includeNested = true, discovery = Some(entry))
+          })
       if (fresh) {
         require(
           creating && !first && !props
             .contains(Prior) && retired.isEmpty && props.get(InitialCut).contains(s"$owner@${source.version}") &&
-            !MvCatalog.relationExists(spark, sqlIdent(target)) &&
-            ReservedCreate.uncommittedTarget(spark, log.dataPath, allowData = emptyStart),
+            unclaimed &&
+            ReservedCreate
+              .firstCommitTemps(spark, log.dataPath, managed, allowStagedData = emptyStart)
+              .exists(count => emptyStart || count == 0),
           s"Missing publication destination $target"
         )
       } else {
@@ -562,6 +573,7 @@ private[commands] object PublishedTable {
           "Publisher backing table changed before commit"
         )
         CommandConcurrencyInjection.publicationCommit(committed = false)
+        if (fresh) require(unclaimed, s"Publication destination was claimed: $target")
         if (retake) {
           val latest = log.update()
           require(

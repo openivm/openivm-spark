@@ -145,13 +145,18 @@ uses it. Removing the opt-in or changing another declaration property still refu
 An identical CREATE IF NOT EXISTS on a previously published view leaves foreign
 destination rows untouched until REFRESH; first CREATE and interrupted first-publication
 retries still publish the new view's own snapshot.
-If an interrupted first publication has no registered destination, or an exact
+If an interrupted first publication has no registered destination or its reserved
+folder was auto-discovered before version zero, or an exact
 takeover still has its original unowned destination at the authorized UUID and
 version, `SHOW OPENIVM REFRESH ELIGIBILITY` returns `lifecycle_required` with
 `public_relation_missing`. The probe does not publish or renew a stale guard.
 Repeat the identical CREATE IF NOT EXISTS to finish publication before REFRESH.
 For a new destination reserved while empty, this retry can commit version zero
-without reading or deleting Parquet files left by the interrupted attempt.
+without reading or deleting staged Parquet files or Delta's version-zero
+rename temporaries. A temporary file is never treated as a committed version.
+At a managed lakehouse path, the view's constrained CREATE and the reserved
+publication can retry beside OneLake's conversion records and its auto-discovered
+MANAGED Delta entry for that exact path. Other registrations still refuse.
 An occupied destination is still refused at the original CREATE.
 Each takeover records `openivm.publication.originalVersion` for Delta RESTORE
 (subject to retention) and `openivm.publication.reason=replace_takeover`.
