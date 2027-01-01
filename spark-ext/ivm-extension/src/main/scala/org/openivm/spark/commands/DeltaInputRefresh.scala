@@ -890,7 +890,12 @@ private[commands] object DeltaInputRefresh extends Logging {
     val props =
       meta.properties ++ progress ++ Map(Property -> encoded, ClockedCdf.Property -> clock) ++ adopted ++
         scope.replaced ++ SourceHistory.record(spark, cut) ++ SourceHistory.recordTarget(spark, meta, version)
-    Result(meta.copy(lastVersion = version, properties = props), cut, intervals, outcome, reason)
+    val published = scope.normalizedClockAndScope.fold(props) { case (signature, portable) =>
+      props
+        .updated(ClockedCdf.Property, s"${clock.takeWhile(_ != '|')}|$signature")
+        .updated(DeltaInputPlan.PortableProperty, portable)
+    }
+    Result(meta.copy(lastVersion = version, properties = published), cut, intervals, outcome, reason)
   }
 
   // The table ID of each input, as a cut records it.
