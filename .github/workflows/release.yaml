@@ -1,0 +1,83 @@
+name: Maven release
+
+on:
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+
+permissions:
+  contents: read
+
+concurrency: maven-release-${{ github.ref }}
+
+env:
+  RELEASE_TAG: ${{ github.ref_name }}
+
+jobs:
+  package:
+    if: github.event.created && !github.event.deleted
+    runs-on: [self-hosted, openivm-spark-azure]
+    container:
+      image: ghcr.io/openivm/openivm-spark-devcontainer:c0f143e7c395c299fb91d87a992b43a6e6cfdf84ebe3846ab9087f91597a7358
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          persist-credentials: false
+
+      - name: Stage both Maven publications
+        env:
+          NX_DAEMON: 'false'
+        run: |
+          [[ $RELEASE_TAG =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          export PACKAGE_VERSION="${RELEASE_TAG#v}"
+          staging=$(mktemp -d)
+          npm ci --prefer-offline --no-audit --no-fund
+          mkdir release-assets
+          for target in spark-3.5 spark-4.1; do
+            npx --no-install nx run spark-ext:assembly --configuration="$target" -- \
+              "-Dmaven.repo.local=$staging" ivmExtension/publishM2
+            source "spark-ext/dev/targets/$target.env"
+            id="ivmextension-${target}_${SCALA_VERSION%.*}"
+            prefix="$staging/org/openivm/$id/$PACKAGE_VERSION/$id-$PACKAGE_VERSION"
+            cp "$prefix.pom" "$prefix-assembly.jar" release-assets/
+          done
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: release-assets
+          path: release-assets/
+          if-no-files-found: error
+          compression-level: 0
+
+  release:
+    needs: package
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      packages: write
+    steps:
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: release-assets
+          path: release-assets
+
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Publish staged assemblies, then attach them to the tag
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        shell: bash
+        working-directory: release-assets
+        run: |
+          for pom in *.pom; do
+            mvn --batch-mode org.apache.maven.plugins:maven-deploy-plugin:3.1.4:deploy-file \
+              -DrepositoryId=github -Durl="https://maven.pkg.github.com/${GITHUB_REPOSITORY,,}" \
+              -DpomFile="$pom" -Dfile="${pom%.pom}-assembly.jar" -Dpackaging=jar -Dclassifier=assembly
+          done
+          gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --generate-notes -- ./*-assembly.jar

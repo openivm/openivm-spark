@@ -92,6 +92,25 @@ builds; Maven artifact metadata publishes the same bytes under the lowercase,
 Scala-suffixed filename shown above.
 Copy `.env.example` to `.env` and populate the private-feed values before use.
 
+### Tagged Maven releases
+
+Creating a tag `vX.Y.Z` (three non-negative integers without leading zeroes)
+publishes both assembly coordinates above at version `X.Y.Z` to
+`https://maven.pkg.github.com/openivm/openivm-spark`. The same two JARs are
+attached to the GitHub Release. A `release:` PR title alone does not publish.
+The workflow uses its repository `GITHUB_TOKEN`; the timestamp-based private
+feed publisher is unchanged. Treat release tags and package versions as
+immutable. If publication fails partway, check both coordinates before
+retrying; the workflow creates the Release only after both uploads succeed.
+
+For example, a Maven consumer of Spark 4.1 selects
+`org.openivm:ivmextension-spark-4.1_2.13:jar:assembly:X.Y.Z`. Configure the
+GitHub Packages repository and authenticate for package reads. GitHub
+Packages is not Maven Central: Central would additionally require a verified
+namespace, Central Portal credentials and deployment, signed artifacts,
+sources and Javadoc JARs, and a POM with project, license, developer and SCM
+metadata.
+
 For Linux x86-64 glibc deployments with an upload size limit, an opt-in
 assembly omits RocksDB JNI libraries for other platforms while retaining
 `librocksdbjni-linux64.so` and all other assembly entries:
