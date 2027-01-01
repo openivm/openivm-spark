@@ -6,7 +6,10 @@ import org.apache.hadoop.fs.Path
 import org.apache.parquet.hadoop.ParquetFileReader
 import org.apache.parquet.hadoop.util.HadoopInputFile
 import org.apache.spark.sql.{DataFrame, SparkSession}
+import org.apache.spark.sql.catalyst.expressions.PredicateHelper
 import org.apache.spark.sql.catalyst.expressions.Literal.TrueLiteral
+import org.apache.spark.sql.catalyst.optimizer.ConstantFolding
+import org.apache.spark.sql.catalyst.plans.logical.Filter
 import org.apache.spark.sql.catalyst.util.CharVarcharUtils
 import org.apache.spark.sql.delta.{DeltaLog, DeltaOperations, OptimisticTransaction, Snapshot}
 import org.apache.spark.sql.delta.actions.{Action, AddCDCFile, AddFile}
@@ -16,10 +19,13 @@ import org.apache.spark.sql.delta.commands.{
   DMLWithDeletionVectorsHelper
 }
 import org.apache.spark.sql.delta.commands.cdc.CDCReader
+import org.apache.spark.sql.delta.files.TahoeBatchFileIndex
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.delta.util.DeltaFileOperations
+import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, LogicalRelation}
 import org.apache.spark.sql.execution.metric.SQLMetrics
 import org.apache.spark.sql.functions.{array, col, explode, lit}
+import org.apache.spark.sql.openivm.StreamingDatasetAccess
 
 /** Replaces stored rows whose positions a refresh already knows.
   *
@@ -27,7 +33,7 @@ import org.apache.spark.sql.functions.{array, col, explode, lit}
   * from those rows rather than rescan the target for delete images. With deletion vectors, data files need no reread;
   * otherwise read only mixed files, keeping the complement of the complete delete keys as data (not change images).
   */
-private[commands] object LocatedReplace {
+private[commands] object LocatedReplace extends PredicateHelper {
   private[commands] val File     = "openivm_stored_file"
   private[commands] val Position = "openivm_stored_position"
 
@@ -85,14 +91,50 @@ private[commands] object LocatedReplace {
   def rows(located: DataFrame): DataFrame = located.drop(File, Position)
 
   /** The rows of the table at `location` as of `head`. A missing or corrupt file fails the read. */
-  def read(spark: SparkSession, location: String, head: Snapshot): DataFrame = {
+  def read(
+      spark: SparkSession,
+      location: String,
+      head: Snapshot,
+      filter: Option[String] = None
+  ): DataFrame = {
     val rows = spark.read
       .format("delta")
       .option("ignoreMissingFiles", "false")
       .option("ignoreCorruptFiles", "false")
       .option("versionAsOf", head.version)
       .load(location)
-    if (spark.sparkContext.isLocal) LockedDeltaScan.pinned(rows, head.version) else rows
+    filter match {
+      case Some(predicate)                    => candidates(rows, head, predicate)
+      case None if spark.sparkContext.isLocal => LockedDeltaScan.pinned(rows, head.version)
+      case None                               => rows
+    }
+  }
+
+  private def candidates(rows: DataFrame, head: Snapshot, predicate: String): DataFrame = {
+    val spark = rows.sparkSession
+    ConstantFolding(rows.where(predicate).queryExecution.analyzed) match {
+      case Filter(condition, child) =>
+        // Restrict files, not rows: Parquet must keep assigning the same row
+        // indexes for the deletion vectors, including within a partially live file.
+        val plan = child.transformUp { case leaf: LogicalRelation =>
+          leaf.relation match {
+            case relation: HadoopFsRelation =>
+              val files = head.filesForScan(splitConjunctivePredicates(condition), keepNumRecords = false).files
+              val index = new TahoeBatchFileIndex(
+                spark,
+                "openivm_reconcile_candidates",
+                files,
+                head.deltaLog,
+                head.deltaLog.dataPath,
+                head
+              )
+              leaf.copy(relation = relation.copy(location = index)(spark))
+            case _ => leaf
+          }
+        }
+        if (plan eq child) rows else StreamingDatasetAccess.ofRows(spark, plan)
+      case _ => rows
+    }
   }
 
   /** The stored rows that a refresh read, with their positions, and the version it read them from. */
