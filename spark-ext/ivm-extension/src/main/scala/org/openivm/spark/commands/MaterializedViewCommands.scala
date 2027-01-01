@@ -6605,19 +6605,29 @@ case class CreateMaterializedViewCommand(
         validateCatalogRegistration(spark, dataIdent, dataLocation, requireExists = true, Some(target.metadata.id))
         Some((view, target.metadata.id -> target.version))
       } else None
+    val managedRoot = LakehouseRoots.managedTablesRoot(spark, dataIdent.database)
     val skipCreate =
       !replacingTarget && archived.isEmpty && recovery.isEmpty && sourceRules.values.exists(_.policy.skip) &&
-        LakehouseRoots.managedTablesRoot(spark, dataIdent.database).isEmpty
+        managedRoot.isEmpty
+    val dataPath      = new Path(dataLocation)
+    lazy val dataFs   = dataPath.getFileSystem(spark.sessionState.newHadoopConf())
+    val freshSchema   = ifNotExists && requiredColumns.nonEmpty && !skipCreate && propagation.mode == ChangeFeedMode.Cdf
+    val managedSchema = freshSchema && !inPlace && managedRoot.nonEmpty
+    lazy val hasConversionFolder = managedSchema && dataFs.exists(dataPath) &&
+      dataFs.listStatus(dataPath).exists(_.getPath.getName == "metadata")
     val unfinishedDeclaration =
       if (
         !replacingTarget && archived.isEmpty && recovery.isEmpty &&
-        !DeltaTable.isDeltaTable(spark, dataLocation) && CreateRecoveryProof.hasAttempt(spark, dataLocation)
+        !DeltaTable.isDeltaTable(spark, dataLocation) &&
+        (hasConversionFolder || CreateRecoveryProof.hasAttempt(spark, dataLocation))
       ) {
-        // No committed data is adopted. Only a fresh schema declaration may race for version zero.
+        // A conversion-only destination may predate even the first external proof. A Delta temp may not.
+        val conversionOnly = hasConversionFolder &&
+          ReservedCreate.emptyTarget(spark, dataPath, allowManagedConversion = true)
         if (
-          ifNotExists && requiredColumns.nonEmpty && !skipCreate && propagation.mode == ChangeFeedMode.Cdf &&
-          ReservedCreate.emptyTarget(spark, new Path(dataLocation), allowFirstCommitTemps = true) &&
-          CreateRecoveryProof.onlyFirstDeclarations(spark, dataLocation)
+          freshSchema &&
+          (conversionOnly || ReservedCreate.emptyTarget(spark, dataPath, true, managedSchema)) &&
+          CreateRecoveryProof.onlyFirstDeclarations(spark, dataLocation, allowPartial = conversionOnly)
         ) true
         else
           throw new org.openivm.spark.common.OpenIvmCreateNotAdoptedException(
@@ -7372,13 +7382,10 @@ case class CreateMaterializedViewCommand(
       val tblProps = renderTableProperties(dataTableProps)
       if (tblProps.nonEmpty) s"TBLPROPERTIES (${tblProps.mkString(", ")}) " else ""
     }
-    val managedRoot       = LakehouseRoots.managedTablesRoot(spark, dataIdent.database)
     val managedDataTarget = managedRoot.filterNot(_ => inPlace).map(_ => dataIdent)
     // A lakehouse discovers the public name as soon as the first _delta_log directory appears, even
     // if the job is cancelled before version zero. Keep the unnamed CTAS outside Tables until it has
     // a verified commit. Recovery of a previously committed initial load still reads the public path.
-    val dataPath    = new Path(dataLocation)
-    lazy val dataFs = dataPath.getFileSystem(spark.sessionState.newHadoopConf())
     val freshCdf = !replacingTarget && archived.isEmpty && recovery.isEmpty &&
       propagation.mode == ChangeFeedMode.Cdf && !skipCreate
     lazy val stageParent = managedRoot.map(new Path(_)) match {
@@ -7854,7 +7861,8 @@ case class CreateMaterializedViewCommand(
                             reservationProof.declareEmpty(
                               DeltaTableVersion.requireSnapshot(spark, privatePath.toString),
                               createWriteToken,
-                              allowFirstCommitTemps = unfinishedDeclaration
+                              allowFirstCommitTemps = unfinishedDeclaration,
+                              allowManagedConversion = managedSchema
                             )
                           } finally {
                             if (privateFs.exists(privatePath) && !privateFs.delete(privatePath, true))

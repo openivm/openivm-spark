@@ -83,18 +83,31 @@ private[commands] object ReservedCreate {
   private val firstCommitTemp =
     """\.0{20}\.json\.[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.tmp""".r.pattern
 
-  def emptyTarget(spark: SparkSession, root: Path, allowFirstCommitTemps: Boolean = false): Boolean = {
+  def emptyTarget(
+      spark: SparkSession,
+      root: Path,
+      allowFirstCommitTemps: Boolean = false,
+      allowManagedConversion: Boolean = false
+  ): Boolean = {
     val fs                       = root.getFileSystem(spark.sessionState.newHadoopConf())
     def dir(path: Path): Boolean = fs.getFileLinkStatus(path).isDirectory && !fs.getFileLinkStatus(path).isSymlink
     !fs.exists(root) || (dir(root) && fs.listStatus(root).forall { entry =>
       val log = entry.getPath
-      log.getName == "_delta_log" && dir(log) && fs.listStatus(log).forall { child =>
-        val path = child.getPath
-        if (allowFirstCommitTemps && firstCommitTemp.matcher(path.getName).matches()) {
-          val status = fs.getFileLinkStatus(path)
-          status.isFile && !status.isSymlink
-        } else Set("_commits", "_staged_commits")(path.getName) && dir(path) && fs.listStatus(path).isEmpty
-      }
+      if (allowManagedConversion && log.getName == "metadata" && dir(log)) {
+        // OneLake can list a virtual conversion record whose individual HEAD returns 404.
+        fs.listStatus(log).forall { child =>
+          val file = if (fs.getScheme == "file") fs.getFileLinkStatus(child.getPath) else child
+          Set("conversion_history.json", "latest_conversion_log.txt")(file.getPath.getName) &&
+          file.isFile && !file.isSymlink
+        }
+      } else
+        log.getName == "_delta_log" && dir(log) && fs.listStatus(log).forall { child =>
+          val path = child.getPath
+          if (allowFirstCommitTemps && firstCommitTemp.matcher(path.getName).matches()) {
+            val status = fs.getFileLinkStatus(path)
+            status.isFile && !status.isSymlink
+          } else Set("_commits", "_staged_commits")(path.getName) && dir(path) && fs.listStatus(path).isEmpty
+        }
     })
   }
 
