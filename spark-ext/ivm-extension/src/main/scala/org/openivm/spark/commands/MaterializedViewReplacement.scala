@@ -173,8 +173,15 @@ private[spark] object MaterializedViewReplacement extends Logging {
           .canUpgradeTo(staged.protocol))) && old.domainMetadata == staged.domainMetadata,
       s"Incompatible Delta protocol ${old.protocol}/${staged.protocol}, layout or changed target (${old.version}/$base, ${staged.version}/${next.lastVersion}); keep it and CREATE under a separate name"
     )
-    validateCatalogRegistration(spark, name, oldPath, requireExists = true, expectedTableId = Some(oldId))
-    val managed    = SessionCatalogLookup.getTableMetadata(spark, name).tableType == CatalogTableType.MANAGED
+    val foreign = if (plainIngress) StaleMaterializedRegistration.journal(spark, name) else Map.empty[String, String]
+    validateCatalogRegistration(
+      spark,
+      name,
+      oldPath,
+      requireExists = !foreign.contains(StaleMaterializedRegistration.Detached),
+      expectedTableId = Some(oldId)
+    )
+    val managed    = SessionCatalogLookup.tableMetadata(spark, name).exists(_.tableType == CatalogTableType.MANAGED)
     val quarantine = "__ivm_retired_" + UUID.randomUUID().toString.replace("-", "")
     val q          = name.copy(table = quarantine)
     require(
@@ -198,11 +205,12 @@ private[spark] object MaterializedViewReplacement extends Logging {
       "Unexpected staged Delta generation"
     )
     StreamingDependencyWitness.requireNativeGeneration(spark, stage, receipt.tableId)
+    if (foreign.nonEmpty) StaleMaterializedRegistration.retire(spark, name)
     MvCatalog.upsert(
       spark,
       next.copy(
         location = dest,
-        properties = next.properties ++ edges ++ Map(
+        properties = next.properties ++ edges ++ foreign ++ Map(
           JournalKey        -> encode(before.copy(view = Some(view))),
           KindManaged       -> managed.toString,
           KindWitness       -> StreamingDependencyWitness.configured(spark).toString,
@@ -267,7 +275,12 @@ private[spark] object MaterializedViewReplacement extends Logging {
       if (!props.contains(PlainIngress)) {
         if (table != q || !StreamingDependencyWitness.hasMovedGeneration(spark, identity, oldPath, oldId))
           StreamingDependencyWitness.requireNativeGeneration(spark, path, oldId)
-      } else require(!StreamingDependencyWitness.witnessed(spark, path), s"Unexpected owner at $path; preserve $qName")
+      } else
+        props.get(StaleMaterializedRegistration.Previous) match {
+          case Some(previous) => StreamingDependencyWitness.requireUnreadGeneration(spark, path, previous)
+          case None =>
+            require(!StreamingDependencyWitness.witnessed(spark, path), s"Unexpected owner at $path; preserve $qName")
+        }
     }
     def verifyQuarantine(): Unit = try verifyOld(q, qPath)
     catch {
@@ -317,6 +330,8 @@ private[spark] object MaterializedViewReplacement extends Logging {
           }
       )
     if (registered(q).isEmpty && !registered(public).exists(installedWrapper)) {
+      if (props.contains(StaleMaterializedRegistration.Detached) && registered(public).isEmpty)
+        spark.sql(createCatalogRegistrationSql(public, oldPath))
       if (props.contains(PlainIngress))
         require(
           plainTarget(spark, public, Some(pending)) == PlainTarget(oldPath, oldId, base),
@@ -358,6 +373,8 @@ private[spark] object MaterializedViewReplacement extends Logging {
     val cleared = pending.copy(properties =
       props -- Seq(
         JournalKey,
+        StaleMaterializedRegistration.Previous,
+        StaleMaterializedRegistration.Detached,
         KindManaged,
         KindWitness,
         KindQuarantine,
@@ -435,15 +452,18 @@ private[spark] object MaterializedViewReplacement extends Logging {
     val edges =
       if (plainIngress) Map(PlainIngress -> "true")
       else ReaderReplacement.journal(spark, MvCatalog.lookupStored(spark, next.name).get, before.previous.get._2)
+    val foreign =
+      if (plainIngress) StaleMaterializedRegistration.journal(spark, before.name) else Map.empty[String, String]
     val pending = next.copy(
       location = path,
-      properties = (next.properties - PlainIngress) ++ wrapper ++ edges ++ Map(
+      properties = (next.properties - PlainIngress) ++ wrapper ++ edges ++ foreign ++ Map(
         JournalKey        -> encode(before),
         ManagedBase       -> base.toString,
         ManagedReceiptKey -> token,
         ManagedCommits    -> expected.commits.mkString(",")
       )
     )
+    if (foreign.nonEmpty) StaleMaterializedRegistration.retire(spark, before.name)
     MvCatalog.upsert(spark, pending)
     pending
   }
@@ -482,7 +502,7 @@ private[spark] object MaterializedViewReplacement extends Logging {
       spark,
       journal.tables.head._1,
       destination,
-      requireExists = true,
+      requireExists = !pending.properties.contains(StaleMaterializedRegistration.Detached),
       expectedTableId = Some(head.metadata.id)
     )
     if (head.version == base && head.metadata.id == previous) {
@@ -532,9 +552,17 @@ private[spark] object MaterializedViewReplacement extends Logging {
         installed.metadata.configuration.get(CreateCommitReceipt.TokenKey).contains(token),
       "Managed replacement target changed; not overwriting it"
     )
-    if (pending.properties.contains(PlainIngress))
-      StreamingDependencyWitness.installPlainTarget(spark, destination, stage, next)
-    else StreamingDependencyWitness.installReplacement(spark, destination, previous, stage, next)
+    pending.properties.get(StaleMaterializedRegistration.Previous) match {
+      case Some(old) => StreamingDependencyWitness.installReplacement(spark, destination, old, stage, next)
+      case None if pending.properties.contains(PlainIngress) =>
+        StreamingDependencyWitness.installPlainTarget(spark, destination, stage, next)
+      case None => StreamingDependencyWitness.installReplacement(spark, destination, previous, stage, next)
+    }
+    if (
+      pending.properties.contains(StaleMaterializedRegistration.Detached) &&
+      !SessionCatalogLookup.tableExists(spark, journal.name)
+    )
+      spark.sql(s"CREATE TABLE ${sqlIdent(journal.name)} USING DELTA LOCATION '${destination.replace("'", "''")}'")
     ReaderReplacement.moveEdges(spark, pending, previous)
     spark.catalog.refreshTable(sqlIdent(journal.tables.head._1))
     journal.view.foreach { saved =>
@@ -570,6 +598,8 @@ private[spark] object MaterializedViewReplacement extends Logging {
       pending.copy(properties =
         pending.properties -- Seq(
           JournalKey,
+          StaleMaterializedRegistration.Previous,
+          StaleMaterializedRegistration.Detached,
           ManagedBase,
           PlainIngress,
           ManagedReceiptKey,
@@ -603,33 +633,42 @@ private[spark] object MaterializedViewReplacement extends Logging {
       expectedPending: Option[MvMetadata]
   ): PlainTarget = {
     val qualified = plain(MvCatalog.qualifiedName(spark, name))
-    val table     = SessionCatalogLookup.getTableMetadata(spark, qualified)
+    val stale     = if (expectedPending.isEmpty) StaleMaterializedRegistration.registration(spark, name) else None
+    val foreign =
+      stale.isDefined || expectedPending.exists(_.properties.contains(StaleMaterializedRegistration.Previous))
+    stale.foreach(StaleMaterializedRegistration.requireUnread(spark, _))
+    val table = SessionCatalogLookup.tableMetadata(spark, qualified)
     val log = DeltaTableVersion
       .registeredDeltaLogOption(spark, sqlIdent(qualified))
-      .getOrElse(
-        throw new IllegalStateException(s"Expected a registered Delta table at ${sqlIdent(name)}")
-      )
+      .orElse {
+        stale.filter(_ => table.isEmpty).map(meta => DeltaLog.forTable(spark, new Path(meta.location)))
+      }
+      .getOrElse(throw new IllegalStateException(s"Expected a registered Delta table at ${sqlIdent(name)}"))
     val head = log.update()
     val path = normalizeDeltaPath(log.dataPath)
-    val dest = LakehouseRoots
-      .managedTablesRoot(spark, qualified.database)
-      .fold(spark.sessionState.catalog.defaultTablePath(qualified).toString)(_ => mvLocation(spark, qualified))
+    val dest =
+      if (foreign) mvLocation(spark, qualified)
+      else
+        LakehouseRoots
+          .managedTablesRoot(spark, qualified.database)
+          .fold(spark.sessionState.catalog.defaultTablePath(qualified).toString)(_ => mvLocation(spark, qualified))
     require(
-      table.tableType == CatalogTableType.MANAGED && samePath(spark, path, dest) &&
-        samePath(spark, path, table.location.toString) && !DeltaSourcePolicy.isManaged(spark, path, head.metadata.id) &&
+      (table.exists(_.tableType == CatalogTableType.MANAGED) || foreign) && samePath(spark, path, dest) &&
+        table.forall(t => t.tableType != CatalogTableType.VIEW && samePath(spark, path, t.location.toString)) &&
+        (foreign || !DeltaSourcePolicy.isManaged(spark, path, head.metadata.id)) &&
         !head.metadata.configuration.keys.exists(k => k.startsWith("openivm.") || k.startsWith("_ivm_")) &&
-        !StreamingDependencyWitness.witnessed(spark, path) && MvCatalog
-          .lookupStored(spark, qualified) == expectedPending,
+        (foreign || !StreamingDependencyWitness.witnessed(spark, path)) &&
+        MvCatalog.lookupStored(spark, qualified) == expectedPending.orElse(stale),
       s"${sqlIdent(name)} is not an unowned managed Delta table at its canonical location; use a separate MV name"
     )
-    CreatePublicationLedger.requireUnpublished(spark, path, head.metadata.id)
+    if (!foreign) CreatePublicationLedger.requireUnpublished(spark, path, head.metadata.id)
     MvCatalog.list(spark).foreach { other =>
       require(
         !PublishedTable.intendsDestination(other, path),
         s"${sqlIdent(name)} is the publication destination of ${sqlIdent(other.name)}; keep it and use a separate MV name"
       )
       if (
-        other.sourceTables
+        !stale.exists(_.name == other.name) && other.sourceTables
           .exists(src => readDeltaPaths(spark.table(src).queryExecution.analyzed).forall(_.contains(path)))
       )
         reject(
