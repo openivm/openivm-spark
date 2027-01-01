@@ -20,13 +20,14 @@ class SourceFreePinnedClockSpec extends IvmParitySpecBase("source-free-pinned-cl
   private val literal = "SELECT CAST(1 AS BIGINT) AS k, CURRENT_TIMESTAMP() AS at_time"
   private val values =
     "SELECT k, CURRENT_TIMESTAMP() AS at_time FROM VALUES (CAST(2 AS BIGINT)), (2), (NULL) AS v(k)"
+  private val inline = "SELECT * FROM VALUES (CAST(1 AS BIGINT), CURRENT_TIMESTAMP()), " +
+    "(NULL, CURRENT_TIMESTAMP()) AS v(k, at_time)"
   private val bodies = Seq(
     "literal" -> literal,
     "values"  -> values,
-    "union"   -> s"$literal UNION ALL $values UNION ALL $literal",
+    "union"   -> s"$literal UNION ALL $values UNION ALL $inline UNION ALL $literal",
     "range"   -> "SELECT id AS k, CURRENT_TIMESTAMP() AS at_time FROM range(3)",
-    "inline" -> ("SELECT * FROM VALUES (CAST(1 AS BIGINT), CURRENT_TIMESTAMP()), " +
-      "(NULL, CURRENT_TIMESTAMP()) AS v(k, at_time)")
+    "inline"  -> inline
   )
 
   private def same(actual: DataFrame, expected: DataFrame): Unit = {
@@ -100,6 +101,31 @@ class SourceFreePinnedClockSpec extends IvmParitySpecBase("source-free-pinned-cl
       refreshMv(child)
       mvDataVersion(parent) shouldBe parentVersion + 1L
       mvDataVersion(child) shouldBe currentChildVersion
+    }
+  }
+
+  it("also keeps source-free intercept views at the bound clock across applications") {
+    val mode = "spark.openivm.changeFeed.mode"
+    val name = "sfpc_intercept_mv"
+    spark.conf.set(mode, "intercept")
+    try {
+      val beforeClock = spark.sparkContext.startTime
+      sql(s"CREATE MATERIALIZED VIEW $name REFRESH POLICY INCREMENTAL STRICT AS $literal").collect()
+      val before = mvDataVersion(name)
+      refreshMv(name)
+      mvDataVersion(name) shouldBe before
+      restartSpark(extraSparkConf + (mode -> "intercept"))
+      val afterClock = spark.sparkContext.startTime
+      afterClock should be > beforeClock
+      refreshMv(name)
+      val expected = literal.replace("CURRENT_TIMESTAMP()", s"timestamp_millis($afterClock)")
+      assertMvCorrect(name, expected)
+      mvDataVersion(name) shouldBe before + 1L
+      checkFeed(name, before + 1L, literal.replace("CURRENT_TIMESTAMP()", s"timestamp_millis($beforeClock)"), expected)
+      refreshMv(name)
+      mvDataVersion(name) shouldBe before + 1L
+    } finally {
+      spark.conf.set(mode, "cdf")
     }
   }
 

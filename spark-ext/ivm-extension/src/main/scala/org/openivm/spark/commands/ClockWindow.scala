@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.{JsonNode, ObjectMapper}
 import com.fasterxml.jackson.databind.node.ObjectNode
 import org.apache.spark.sql.{functions, AnalysisException, DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.TableIdentifier
+import org.apache.spark.sql.catalyst.analysis.ResolvedInlineTable
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.optimizer.{InlineCTE, ReplaceDistinctWithAggregate}
 import org.apache.spark.sql.catalyst.plans.{
@@ -752,7 +753,7 @@ private[commands] object ClockWindow extends PredicateHelper {
           }
         case None =>
           plan match {
-            case _: OneRowRelation | _: LocalRelation | _: Range => plan
+            case _: OneRowRelation | _: LocalRelation | _: ResolvedInlineTable | _: Range => plan
             case leaf: LeafNode =>
               unhandled += leaf.nodeName
               plan
