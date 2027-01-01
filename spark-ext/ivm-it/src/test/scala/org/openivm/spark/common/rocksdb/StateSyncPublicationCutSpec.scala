@@ -198,7 +198,10 @@ abstract class StateSyncPublicationCutScenarios(incremental: Boolean)
       release.countDown()
       pool.shutdown()
     }
+    val catalog = spark.sessionState.catalog.externalCatalog
+    val tables  = catalog.listTables("default").map(catalog.getTable("default", _))
     restore(restart = true)
+    tables.foreach(spark.sessionState.catalog.createTable(_, ignoreIfExists = false, validateLocation = false))
     MvCatalog.lookup(spark, before.name).get shouldBe before
     RetainedDeltaRows.pending(spark, key) shouldBe None
     refreshMv(s"${prefix}_slow")
