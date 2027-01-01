@@ -1802,29 +1802,31 @@ object StreamingTableManager {
       }
       // Stage all generation proofs before the first unlink. A failed proof write for
       // a later sibling must leave every registration, data path and parent edge intact.
-      val preparedArchives = if (descendants.nonEmpty && !streaming) {
-        val proofs = descendants.flatMap { target =>
-          val (_, ownership) = checkedMaterializedTarget(spark, target)
-          val parents        = parentsByIdentity.getOrElse(target.identity, Seq.empty)
-          if (ownership.dataOwned) {
-            val path = StreamingTableMetadata.archiveMaterializedTarget(
-              spark,
-              target,
-              context,
-              target.causedBy.flatMap(byIdentity.get),
-              parents
-            )
-            Some(target.identity -> path)
-          } else {
-            // A restored child can have lost its physical table before the original driver stopped.
-            StreamingDropRecovery
-              .materializedArchive(spark, target, parents)
-              .map(path => target.identity -> path.toString)
-          }
-        }.toMap
-        byIdentity.values.foreach(StreamingDependencyWitness.prepareMaterializedDeletion(spark, _))
-        proofs
-      } else Map.empty[String, String]
+      val preparedArchives = org.openivm.spark.commands.CascadeDropTiming.track("proofs") {
+        if (descendants.nonEmpty && !streaming) {
+          val proofs = descendants.flatMap { target =>
+            val (_, ownership) = checkedMaterializedTarget(spark, target)
+            val parents        = parentsByIdentity.getOrElse(target.identity, Seq.empty)
+            if (ownership.dataOwned) {
+              val path = StreamingTableMetadata.archiveMaterializedTarget(
+                spark,
+                target,
+                context,
+                target.causedBy.flatMap(byIdentity.get),
+                parents
+              )
+              Some(target.identity -> path)
+            } else {
+              // A restored child can have lost its physical table before the original driver stopped.
+              StreamingDropRecovery
+                .materializedArchive(spark, target, parents)
+                .map(path => target.identity -> path.toString)
+            }
+          }.toMap
+          byIdentity.values.foreach(StreamingDependencyWitness.prepareMaterializedDeletion(spark, _))
+          proofs
+        } else Map.empty[String, String]
+      }
       val cleanup = StreamingTableMetadata.materializedProofCleanup(
         spark,
         preparedArchives.values.toVector ++ previous ++ rootArchive
