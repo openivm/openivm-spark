@@ -258,7 +258,7 @@ class PublishedTableCdfSpec extends IvmParitySpecBase("published-table") with Cd
   }
 
   it("#746 replaces foreign publication rows only with permanent opt-in and fences a racing writer") {
-    Seq("refresh", "create", "overwrite", "race", "strict").foreach { mode =>
+    Seq("refresh", "create", "overwrite", "receipt", "race", "strict").foreach { mode =>
       val prefix   = s"pub_retake_$mode"
       val input    = s"${prefix}_src"
       val out      = s"${prefix}_out"
@@ -286,8 +286,10 @@ class PublishedTableCdfSpec extends IvmParitySpecBase("published-table") with Cd
         head(out).metadata.configuration("openivm.publication.originalVersion") shouldBe initial.version.toString
         assertMvCorrect(out, query)
         val retained = meta(view)
-        if (mode == "overwrite") spark.sql(s"INSERT OVERWRITE TABLE $out $foreign")
-        else {
+        if (mode == "overwrite" || mode == "receipt") {
+          spark.sql(s"INSERT OVERWRITE TABLE $out $foreign")
+          if (mode == "receipt") spark.sql(s"ALTER TABLE $out UNSET TBLPROPERTIES ('openivm.publication.commit')")
+        } else {
           spark.sql(s"CREATE OR REPLACE TABLE $out USING DELTA AS $foreign")
           head(out).metadata.id should not be initial.metadata.id
         }
@@ -334,6 +336,17 @@ class PublishedTableCdfSpec extends IvmParitySpecBase("published-table") with Cd
         meta(view).refreshType should not be RefreshTypeCode.FullRefresh
         assertMvCorrect(view, query)
         assertMvCorrect(out, query)
+        if (mode == "create") {
+          spark.sql(s"RESTORE TABLE $out TO VERSION AS OF ${before.version}").collect()
+          assertMvCorrect(out, foreign)
+          refreshMv(view)
+          assertMvCorrect(out, query)
+          spark.sql(s"ALTER TABLE $out SET TBLPROPERTIES ('openivm.publication.generation'='another-publisher')")
+          val protectedCut = guard(out)
+          intercept[IllegalArgumentException](refreshMv(view)).getMessage should include("another publisher")
+          intercept[IllegalArgumentException](sql(ddl)).getMessage should include("another publisher")
+          guard(out) shouldBe protectedCut
+        }
       }
     }
   }
