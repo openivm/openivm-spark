@@ -32,10 +32,25 @@ import org.openivm.spark.streaming.{StreamingDependencyWitness, StreamingTableMe
 private[commands] object ReservedCreate {
   val Key = "openivm.create.reservedGeneration"
 
+  private def receipts(spark: SparkSession, path: String): Path = {
+    val target = RewriteLineage.sha256Utf8(StreamingTableMetadata.normalizePath(spark, path))
+    new Path(LakehouseRoots.workRoot(spark), s"_ivm/create-reservations/$target")
+  }
+
   private def receipt(spark: SparkSession, path: String, token: String): Path = {
     require(UUID.fromString(token).toString == token, "Invalid CREATE write token")
-    val target = RewriteLineage.sha256Utf8(StreamingTableMetadata.normalizePath(spark, path))
-    new Path(LakehouseRoots.workRoot(spark), s"_ivm/create-reservations/$target/$token")
+    new Path(receipts(spark, path), token)
+  }
+
+  private def pending(spark: SparkSession, path: String): Path =
+    new Path(receipts(spark, path), "pending-v1")
+
+  def retryable(spark: SparkSession, path: String): Boolean = {
+    val marker = pending(spark, path)
+    val fs     = marker.getFileSystem(spark.sessionState.newHadoopConf())
+    // A completed file inventory may have reached commit. Do not treat missing history as a precommit stop.
+    fs.exists(marker) && !fs.listStatus(marker.getParent).exists(_.getPath.getName.endsWith(".files")) &&
+    uncommittedTarget(spark, new Path(path), allowData = true)
   }
 
   private def seal(
@@ -118,6 +133,17 @@ private[commands] object ReservedCreate {
     }
   }
 
+  def requireInitialTarget(spark: SparkSession, path: String, binding: String, allowRetry: Boolean): Unit = {
+    val marker = pending(spark, path)
+    val fs     = marker.getFileSystem(spark.sessionState.newHadoopConf())
+    if (fs.exists(marker))
+      require(
+        allowRetry && matches(spark, marker, binding.getBytes(UTF_8)) && retryable(spark, path),
+        "Reserved CREATE does not match an unfinished precommit declaration"
+      )
+    else require(emptyTarget(spark, new Path(path)), "Reserved CREATE requires an empty target")
+  }
+
   def write(
       spark: SparkSession,
       path: String,
@@ -128,11 +154,16 @@ private[commands] object ReservedCreate {
       required: Set[String],
       binding: String,
       witnessBinding: String,
-      proof: Option[CreateRecoveryProof]
+      proof: Option[CreateRecoveryProof],
+      allowRetry: Boolean
   ): DataFrame = {
     val log  = DeltaLog.forTable(spark, new Path(path))
     val base = log.update()
-    require(base.version == -1L && emptyTarget(spark, log.dataPath), "Reserved CREATE requires an empty target")
+    require(base.version == -1L, "Reserved CREATE target already has committed Delta history")
+    requireInitialTarget(spark, path, binding, allowRetry)
+    val marker   = pending(spark, path)
+    val markerFs = marker.getFileSystem(spark.sessionState.newHadoopConf())
+    val reserved = markerFs.exists(marker)
     val token    = properties(CreateCommitReceipt.TokenKey)
     val id       = UUID.randomUUID().toString
     val intent   = receipt(spark, path, token)
@@ -163,6 +194,8 @@ private[commands] object ReservedCreate {
           intent,
           seal(session, binding, id, token, txnId, witness)
         )
+        if (allowRetry && !reserved)
+          StreamingTableMetadata.writeNewAtomically(markerFs, marker, binding.getBytes(UTF_8))
       }
     }
     if (partitions.nonEmpty || clusters.nonEmpty)
@@ -293,7 +326,7 @@ private[commands] object ReservedCreate {
   def retire(spark: SparkSession, path: String, token: String): Unit = {
     val file = receipt(spark, path, token)
     val fs   = file.getFileSystem(spark.sessionState.newHadoopConf())
-    Seq(filesPath(file), file).foreach { entry =>
+    Seq(pending(spark, path), filesPath(file), file).foreach { entry =>
       if (fs.exists(entry) && !fs.delete(entry, false))
         throw new java.io.IOException(s"Cannot retire CREATE reservation at $entry")
     }
