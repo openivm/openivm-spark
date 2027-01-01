@@ -479,6 +479,8 @@ object OpenIvmRocksDB {
       }
   }
 
+  @volatile private[rocksdb] var beforeSnapshotOpenHookForTesting: String => Unit = (_ => ())
+
   /** The committed state of the store at `path`, read through a RocksDB read-only instance. That instance takes
     * no lock, writes no file and is closed before this returns, so the owner of the store, in this or another
     * process, is never blocked. A transaction commits when its manifest is published, so the manifests are read
@@ -506,6 +508,7 @@ object OpenIvmRocksDB {
         RocksDB.openReadOnly(listOptions, path).close()
         throw new RocksDBException(s"RocksDB listed no column family of $path, whose MANIFEST is missing or replaced")
       }
+      beforeSnapshotOpenHookForTesting(path)
       val opened =
         (DefaultColumnFamilyName +: InternalTxnColumnFamilyName +: families.toSeq.sorted).distinct
           .filter(existing.contains)
