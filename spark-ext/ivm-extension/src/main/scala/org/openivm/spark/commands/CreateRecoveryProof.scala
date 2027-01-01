@@ -98,8 +98,12 @@ private[commands] final class CreateRecoveryProof(
       if (txn.deltaLog.dataPath != target) txn
       else
         new OpenIvmPrecommitTransaction(txn.deltaLog, txn.catalogTable, txn.snapshot) {
-          override protected def stageCommit(version: Long, actions: Seq[Action]): Unit =
+          override protected def stageCommit(version: Long, actions: Seq[Action]): Unit = {
+            // A stopped declared load is recoverable only at v0 or v1, not after a post-append OPTIMIZE.
+            if (metadata.configuration.get(MvCommandHelper.CreateRecoveryWatermarksMarker).contains("pending"))
+              suppressAutoCompaction()
             stage(this, actions, token, version)
+          }
         }
     }(body)
   }
