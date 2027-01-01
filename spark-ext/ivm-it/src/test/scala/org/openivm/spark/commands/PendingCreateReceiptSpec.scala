@@ -10,10 +10,12 @@ import org.openivm.spark.common.rocksdb.StateSyncWriterLeaseSpec
 
 private[commands] object PendingCreateReceiptStop {
   val view                     = "dbo.pcr_required"
+  val options                  = " WITH ('changeFeedMode'='cdf','skipChangeCommits'='false')"
   def body(root: Path): String = s"SELECT id FROM ${ColdCreateProof.source(root)}"
-  def ddl(root: Path): String =
+  def ddl(root: Path, options: String = ""): String =
     s"CREATE MATERIALIZED VIEW IF NOT EXISTS $view " +
-      s"""TBLPROPERTIES ('${MvColumnContract.Property}'='["id"]') REFRESH POLICY INCREMENTAL STRICT AS ${body(root)}"""
+      s"""TBLPROPERTIES ('${MvColumnContract.Property}'='["id"]') REFRESH POLICY INCREMENTAL STRICT AS """ +
+      body(root) + options
 
   def smallFiles(spark: SparkSession): Unit = {
     spark.conf.set("spark.sql.files.maxRecordsPerFile", "1")
@@ -32,7 +34,7 @@ private[commands] object PendingCreateReceiptStop {
     if (!args.drop(1).contains("append")) smallFiles(spark)
     CreateRecoveryProof.withPublicationHook { (path, promoted) =>
       if (promoted && path.getName == cut) Runtime.getRuntime.halt(73)
-    }(spark.sql(ddl(root)).collect())
+    }(spark.sql(ddl(root, if (args.drop(1).contains("options")) options else "")).collect())
     throw new IllegalStateException(s"Expected driver loss before constrained commit $cut")
   }
 }
@@ -69,6 +71,29 @@ class PendingCreateReceiptSpec extends ColdCreateProofFixture {
       }
       sameBag(spark.table(view), spark.sql("SELECT 7 AS id UNION ALL SELECT 7"))
       spark.sql(s"REFRESH MATERIALIZED VIEW $view").collect()
+      sameBag(spark.table(view), spark.sql(body(directory)))
+    }
+  }
+
+  it("does not seal a declared load for a retry with other source options") {
+    import PendingCreateReceiptStop._
+    val directory = root("pending-options")
+    stopDriver(directory, "org.openivm.spark.commands.PendingCreateReceiptStop", "append", "options")
+    StateSyncWriterLeaseSpec.awaitExpiry(directory.resolve("sync"))
+    session(directory, 1) { spark =>
+      FabricLakehouseCatalog.alias(spark, "dbo", Files.readString(directory.resolve("database")))
+      val path   = MvCommandHelper.mvLocation(spark, spark.sessionState.sqlParser.parseTableIdentifier(view))
+      val before = DeltaTableVersion.requireSnapshot(spark, path)
+      before.version shouldBe 1L
+      before.metadata.configuration(MvCommandHelper.CreateRecoveryWatermarksMarker) shouldBe "pending"
+      val changed = ddl(directory, options.replace("'cdf'", "'log'"))
+      intercept[IllegalArgumentException](spark.sql(changed).collect()).getMessage should include(
+        "Recovered Delta input definition changed"
+      )
+      val refused = DeltaTableVersion.requireSnapshot(spark, path)
+      (refused.version, refused.metadata) shouldBe ((before.version, before.metadata))
+      spark.sql(ddl(directory, options)).collect()
+      DeltaTableVersion.requireSnapshot(spark, path).metadata.id shouldBe before.metadata.id
       sameBag(spark.table(view), spark.sql(body(directory)))
     }
   }

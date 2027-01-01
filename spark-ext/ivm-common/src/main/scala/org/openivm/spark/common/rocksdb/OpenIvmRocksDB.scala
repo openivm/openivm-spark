@@ -671,7 +671,10 @@ final class OpenIvmRocksDB(
   // A published manifest whose directory entry is not yet proven durable. No commit may build on it until recovery
   // has made it durable, because a power loss could still drop it while later commits survive.
   @volatile private var unconfirmedManifest: Option[Path] = None
-  private var manifestsParentSynced                       = false
+  // A durable commit, with its native head, whose undo rows are not discarded yet. No commit may follow it: once
+  // retention prunes its manifest, recovery would roll it back over newer commits.
+  @volatile private var uncleanedCommit: Option[(String, Option[Array[Byte]])] = None
+  private var manifestsParentSynced                                            = false
   // The undo of a batch that could not be rolled back. Until it has been applied, a read could see part of the batch,
   // and a later recovery would apply it over newer commits.
   @volatile private var unappliedUndo = false
@@ -791,6 +794,12 @@ final class OpenIvmRocksDB(
       persistManifest(manifest)
       recoverLogicalTransactions()
       unconfirmedManifest = None
+    }
+
+  private def resolveUncleanedCommit(): Unit =
+    uncleanedCommit.foreach { case (txnId, proof) =>
+      cleanupTxn(txnId, syncWalWrite = false, proof = proof)
+      uncleanedCommit = None
     }
 
   private def resolveUnappliedUndo(): Unit =
@@ -918,11 +927,12 @@ final class OpenIvmRocksDB(
       unconfirmedManifest = Some(manifestsDir.resolve(s"$ManifestPrefix$nextVersion"))
       syncManifestDirectories()
       unconfirmedManifest = None
+      uncleanedCommit = Some(stats.txnId -> proof)
       afterManifestHookForTesting()
       // The durable manifest is the commit marker. Cleanup can stay on
       // the regular WAL/flush path because recovery replays or removes any
       // leftover undo rows by consulting the manifest set on reopen.
-      cleanupTxn(stats.txnId, syncWalWrite = false, proof = proof)
+      resolveUncleanedCommit()
       failed = false
       nextVersion
     } finally {
@@ -1402,6 +1412,7 @@ final class OpenIvmRocksDB(
       afterRawOpenHookForTesting()
       recoverLogicalTransactions()
       unconfirmedManifest = None
+      uncleanedCommit = None
       unappliedUndo = false
       versionValue = readCurrentVersion()
     } catch {
@@ -1602,6 +1613,7 @@ final class OpenIvmRocksDB(
 
   def withBatch[A](f: WriteBatch => A): Long = withNativeHandle("with_batch") {
     resolveUnconfirmedManifest()
+    resolveUncleanedCommit()
     val batch = new WriteBatch()
     val stats = new BatchStats
     activeBatchStats.set(stats)
