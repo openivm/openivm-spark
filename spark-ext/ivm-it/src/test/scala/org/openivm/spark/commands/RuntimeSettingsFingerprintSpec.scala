@@ -17,10 +17,12 @@ package org.openivm.spark.commands {
 
   import org.apache.spark.sql.internal.SQLConf
   import org.apache.spark.sql.internal.openivm.RuntimeConfRegistration
-  import org.openivm.spark.common.{MvCatalog, SparkRelease}
+  import org.openivm.spark.common.{FeatureGate, MvCatalog, SparkRelease}
   import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
   class RuntimeSettingsFingerprintSpec extends IvmParitySpecBase("runtime-settings-fingerprint") with CdfMode {
+    override protected def extraSparkConf: Map[String, String] =
+      Map(FeatureGate.StateSyncAsyncEnabledKey -> "false")
     private val hash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
     it("ignores new and changed unset defaults and physical settings without changing incremental rows") {
       sql("CREATE TABLE rsf_input (k INT, v BIGINT, day DATE) USING DELTA")
