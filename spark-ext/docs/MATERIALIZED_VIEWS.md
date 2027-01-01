@@ -614,6 +614,9 @@ changing `spark.sql.legacy.sizeOfNull` from `true` to `false` changes
 On mismatch, `INCREMENTAL STRICT` refuses before writing or advancing cursors
 (`sql_settings_unproven`). Restore the original settings or run `REFRESH
 MATERIALIZED VIEW name FULL` to record a new baseline under the same policy.
+Run `FULL` in the scheduled refresh's session profile, or match its effective
+SQL settings before running the command. The command records the settings of
+the session that executes it, not those of the next scheduled refresh.
 `AUTO` and `INCREMENTAL` recompute from captured inputs (`full_refresh_executed`,
 reason `sql_settings_changed`), then can refresh incrementally again.
 `ALTER MATERIALIZED VIEW ... ADVANCE SOURCE VERSIONS` cannot recompute;

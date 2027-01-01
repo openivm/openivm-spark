@@ -493,6 +493,9 @@ private[commands] object ClockedCdf {
             batch.startVersionExclusive,
             s.version,
             allowMaintenance = true,
+            remedy = if (meta.properties.contains(DeltaSourcePolicy.Property)) ""
+            else
+              s". Recompute it in place with ${MvCommandHelper.fullRefreshRecovery(MvCommandHelper.sqlIdent(meta.name))}.",
             read = read.get(name),
             keepContract = true,
             startUnread = !plan.readsPriorInputs,

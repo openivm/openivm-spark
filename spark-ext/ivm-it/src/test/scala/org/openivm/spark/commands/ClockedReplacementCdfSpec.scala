@@ -139,11 +139,11 @@ class ClockedReplacementCdfSpec extends IvmParitySpecBase("clocked-replacement")
   }
 
   // Replaces `table` with `rows` as open-source Delta commits CREATE OR REPLACE TABLE AS SELECT: under a new table ID.
-  private def republish(table: String, rows: String): Unit = {
+  private def republish(table: String, rows: String, valueType: String = "BIGINT"): Unit = {
     val id = DeltaLog.forTable(spark, location(table)).update().metadata.id
     sql(
       s"CREATE OR REPLACE TABLE $table USING DELTA AS SELECT CAST(k AS INT) AS k, CAST(d AS DATE) AS d, " +
-        s"CAST(v AS BIGINT) AS v FROM VALUES $rows AS t(k, d, v)"
+        s"CAST(v AS $valueType) AS v FROM VALUES $rows AS t(k, d, v)"
     ).collect()
     DeltaLog.forTable(spark, location(table)).update().metadata.id should not be id
   }
@@ -295,6 +295,41 @@ class ClockedReplacementCdfSpec extends IvmParitySpecBase("clocked-replacement")
     assertMvCorrect("crc_type_k", frozen(clocked("crc_type"), T0))
     sql("INSERT INTO crc_type VALUES (8, DATE '2026-03-09', 80)")
     refreshed("crc_type_k", clocked("crc_type")) shouldBe "incremental_executed"
+  }
+
+  it("names a same-profile FULL remedy when only an intermediate replacement changed a read column") {
+    val src       = "crc_intermediate"
+    val view      = "crc_intermediate_k"
+    val peer      = "crc_intermediate_peer"
+    val mixed     = "crc_intermediate_mixed"
+    val query     = clocked(src)
+    val skipInput = s"$peer WITH ('changeFeedMode'='cdf','skipChangeCommits'='true')"
+    val mixedQuery =
+      s"SELECT p.d, count(*) AS n, sum(p.v * q.v) AS v FROM $src p " +
+        s"JOIN (SELECT * FROM $skipInput) q ON p.k = q.k WHERE p.d >= date_sub(current_date(), 7) GROUP BY p.d"
+    source(src, week)
+    source(peer, week)
+    create(view, query)
+    create(mixed, mixedQuery)
+    sql(s"DELETE FROM $peer WHERE k = 1")
+    refresh(mixed, T0)
+    val retained = frozen(mixedQuery, T0).replace(skipInput, s"(SELECT * FROM VALUES $week AS rows(k,d,v))")
+    assertMvCorrect(mixed, retained)
+    republish(src, changed, "INT")
+    val intermediate = DeltaLog.forTable(spark, location(src)).update().version
+    republish(src, week)
+    val refused = intercept[CdfCreateSnapshots.UnverifiedHistory](refresh(view, T0)).getMessage
+    refused should include(s"Delta metadata or protocol change at version $intermediate: schema: changed `v`")
+    refused should include("REFRESH MATERIALIZED VIEW")
+    refused should include("FULL using the effective SQL settings of the scheduled refresh")
+    val mixedRefused = intercept[Exception](refresh(mixed, T0)).getMessage
+    mixedRefused should include(s"version $intermediate")
+    mixedRefused.matches("(?s).*REFRESH MATERIALIZED VIEW .* FULL.*") shouldBe false
+    assertMvCorrect(mixed, retained)
+    EvaluationClock.withFixedClock(T0)(sql(s"REFRESH MATERIALIZED VIEW $view FULL").collect())
+    assertMvCorrect(view, frozen(query, T0))
+    sql(s"INSERT INTO $src VALUES (8, DATE '2026-03-09', 80)")
+    refreshed(view, query) shouldBe "incremental_executed"
   }
 
   it("refuses typed when its input was dropped and created again, which no commit connects to the table it read") {

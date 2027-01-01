@@ -4748,7 +4748,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       val differs = settingsDifference(spark, baseline, analyzed)
       throw new Unproven(
         "Restore the baseline spark.sql.* settings and defaults (including spark.sql.session.timeZone and " +
-          "spark.sql.legacy.sizeOfNull), run REFRESH MATERIALIZED VIEW ... FULL or recreate the view" +
+          s"spark.sql.legacy.sizeOfNull), run ${MvCommandHelper.fullRefreshRecovery("...")} or recreate the view" +
           (if (differs.isEmpty) "" else differs.mkString(" (the baseline matches with ", ", ", ")"))
       )
     }
