@@ -2,7 +2,13 @@ package org.openivm.spark.parity
 
 import org.openivm.spark.parity.base.IvmParitySpecBase
 
+import org.apache.logging.log4j.{Level, LogManager}
+import org.apache.logging.log4j.core.{LogEvent, Logger}
+import org.apache.logging.log4j.core.appender.AbstractAppender
+import org.apache.logging.log4j.core.config.Property
+import org.apache.logging.log4j.core.layout.PatternLayout
 import org.apache.spark.sql.Row
+import org.openivm.spark.commands.RefreshProfile
 import org.openivm.spark.common.{
   ChangeFeedMode,
   DeltaTableVersion,
@@ -15,6 +21,7 @@ import org.openivm.spark.common.{
 }
 import org.openivm.spark.common.rocksdb.OpenIvmStateSync
 import org.openivm.spark.telemetry.OpenIvmExecutionSpan
+import org.openivm.spark.telemetry.metrics.OpenIvmMetrics
 import java.util.concurrent.{CountDownLatch, TimeUnit}
 
 /** End-to-end coverage of `RefreshProfile` instrumentation in
@@ -50,6 +57,66 @@ abstract class RefreshProfileScenarios extends IvmParitySpecBase("refresh-profil
 
   protected def detailsForStep(rows: Seq[Row], stepName: String): Seq[String] =
     rows.filter(_.getString(4) == stepName).map(_.getString(6))
+
+  it("names slow proof and publication phases even with profiling and metrics disabled") {
+    clearProfile()
+    val isolated = spark.newSession()
+    isolated.conf.set("spark.openivm.profile.refresh", "false")
+    isolated.conf.set(FeatureGate.QueryLogEnabledKey, "false")
+    val messages = scala.collection.mutable.ArrayBuffer.empty[String]
+    val appender = new AbstractAppender(
+      "slow-profile-phases",
+      null,
+      PatternLayout.createDefaultLayout(),
+      false,
+      Property.EMPTY_ARRAY
+    ) {
+      override def append(event: LogEvent): Unit = {
+        event.getLevel shouldBe Level.WARN
+        messages += event.getMessage.getFormattedMessage
+      }
+    }
+    val logger   = LogManager.getLogger(classOf[RefreshProfile]).asInstanceOf[Logger]
+    val level    = logger.getLevel
+    val additive = logger.isAdditive
+    val metrics  = OpenIvmMetrics.enabled
+    appender.start()
+    logger.addAppender(appender)
+    logger.setLevel(Level.WARN)
+    logger.setAdditive(false)
+    OpenIvmMetrics.configure(false)
+    try {
+      val profile = RefreshProfile.start(isolated, "default.profile_slow_mv", RefreshProfile.Mode.Refresh)
+      try {
+        profile.timeStep("stored_rows_proof") { () }
+        messages shouldBe empty
+        val failure = new IllegalStateException("proof failed")
+        profile.timeStep("other_phase") {
+          profile.timeStep("state_backup") {
+            intercept[IllegalStateException] {
+              profile.timeStep("stored_rows_proof") {
+                Thread.sleep(30001L)
+                throw failure
+              }
+            } shouldBe failure
+          }
+        }
+        messages should have size 2
+        all(messages.toSeq) should include(s"refresh_id='${profile.refreshId}' view='default.profile_slow_mv'")
+        messages.head should include("phase='stored_rows_proof'")
+        messages.head should include("status='failed'")
+        messages.last should include("phase='state_backup'")
+        messages.last should include("status='success'")
+      } finally profile.flush()
+      RefreshProfileCatalog.scanAll(spark) shouldBe empty
+    } finally {
+      OpenIvmMetrics.configure(metrics)
+      logger.removeAppender(appender)
+      logger.setLevel(level)
+      logger.setAdditive(additive)
+      appender.stop()
+    }
+  }
 
   describe("RefreshProfile — CREATE path") {
     it("emits create_compile_classification, create_mv_initial_load, create_mv_total with _create_mv_ refresh_id") {
