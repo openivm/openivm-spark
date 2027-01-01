@@ -83,14 +83,14 @@ abstract class GroupedLookupNullTestScenarios extends IvmParitySpecBase("grouped
     create(strict, "INCREMENTAL STRICT", query)
     val before = spark.table(strict).collect().toSeq
     sql(s"DELETE FROM $codes WHERE k = 'a'")
-    // The repair reads the lookup only under the SQL settings recorded at CREATE.
+    // A change to the recorded settings takes precedence over lookup repair.
     val zone     = "spark.sql.session.timeZone"
     val previous = spark.conf.get(zone)
     spark.conf.set(zone, if (previous == "UTC") "America/Los_Angeles" else "UTC")
     try {
       val recomputed = refresh(auto)
       (recomputed.getAs[String]("outcome"), recomputed.getAs[String]("reason")) shouldBe
-        (("full_refresh_executed", "grouped_lookup_null_test"))
+        (("full_refresh_executed", "sql_settings_changed"))
       intercept[Exception](refresh(strict)).getMessage should include("INCREMENTAL STRICT")
     } finally spark.conf.set(zone, previous)
     assertMvCorrect(auto, query)
