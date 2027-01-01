@@ -1,11 +1,9 @@
 package org.openivm.spark.commands
 
 import java.io.{IOException, OutputStream}
-import java.lang.management.ManagementFactory
 import java.nio.charset.StandardCharsets.UTF_8
 import java.nio.file.{Files, Path, Paths}
 import java.util.UUID
-import java.util.concurrent.TimeUnit
 
 import com.fasterxml.jackson.databind.ObjectMapper
 import com.fasterxml.jackson.databind.node.ObjectNode
@@ -23,9 +21,6 @@ import org.openivm.spark.common.{
   OpenIvmCreateNotAdoptedException,
   OpenIvmCreateProofConflictException
 }
-import org.openivm.spark.common.rocksdb.StateSyncWriterLeaseSpec
-import org.scalatest.funspec.AnyFunSpec
-import org.scalatest.matchers.should.Matchers
 
 import scala.jdk.CollectionConverters._
 
@@ -181,26 +176,17 @@ private[commands] object CreateProofPublication {
   }
 }
 
-class CreateProofPublicationSpec extends AnyFunSpec with Matchers {
+class CreateProofPublicationSpec extends ColdCreateProofFixture {
   import CreateProofPublication._
+
+  override protected def startSession(directory: Path, epoch: Int): SparkSession = start(directory, epoch)
+  override protected def driverOptions: Seq[String] = Seq(
+    "-Dspark.hadoop.fs.file.impl=org.openivm.spark.commands.CreateProofPublicationLocalFs",
+    "-Dspark.hadoop.fs.file.impl.disable.cache=true"
+  )
 
   private def root(label: String): Path =
     Files.createDirectories(Paths.get("target").toAbsolutePath.resolve(s"cpp717-$label-${UUID.randomUUID()}"))
-
-  private def session[A](directory: Path, epoch: Int = 0)(body: SparkSession => A): A = {
-    val spark = start(directory, epoch)
-    try body(spark)
-    finally {
-      spark.stop()
-      SparkSession.clearActiveSession()
-      SparkSession.clearDefaultSession()
-    }
-  }
-
-  private def sameBag(actual: DataFrame, expected: DataFrame): Unit = {
-    actual.exceptAll(expected).count() shouldBe 0L
-    expected.exceptAll(actual).count() shouldBe 0L
-  }
 
   private def expected(spark: SparkSession): DataFrame =
     spark.sql("SELECT 1 AS v UNION ALL SELECT 1 UNION ALL SELECT 1")
@@ -220,23 +206,6 @@ class CreateProofPublicationSpec extends AnyFunSpec with Matchers {
     val out = path.getFileSystem(spark.sessionState.newHadoopConf()).create(path, true)
     try out.write(bytes)
     finally out.close()
-  }
-
-  private def preservingFailure[A](body: => A)(restore: => Unit): A = {
-    var failure: Throwable = null
-    try body
-    catch {
-      case error: Throwable =>
-        failure = error
-        throw error
-    } finally {
-      try restore
-      catch {
-        case restoreError: Throwable =>
-          if (failure == null) throw restoreError
-          else failure.addSuppressed(restoreError)
-      }
-    }
   }
 
   private def entries(spark: SparkSession, directory: Path): Set[String] =
@@ -370,47 +339,10 @@ class CreateProofPublicationSpec extends AnyFunSpec with Matchers {
 
   private def cold(phase: String, skipping: Boolean)(body: (SparkSession, Path, Seq[String]) => Unit): Unit = {
     val directory = root(s"$phase-skipping-$skipping")
-    val modules = ManagementFactory.getRuntimeMXBean.getInputArguments.asScala
-      .filter(arg => arg.startsWith("--add-opens=") || arg.startsWith("--add-exports="))
-    val options = sys.props.toSeq.collect { case (key, value) if key.startsWith("spark.") => s"-D$key=$value" }
-    val process = new ProcessBuilder(
-      (Seq(Paths.get(sys.props("java.home"), "bin", "java").toString, "-Xmx2g") ++ modules ++ options ++ Seq(
-        "-Dspark.hadoop.fs.file.impl=org.openivm.spark.commands.CreateProofPublicationLocalFs",
-        "-Dspark.hadoop.fs.file.impl.disable.cache=true",
-        "-cp",
-        sys.props("java.class.path"),
-        "org.openivm.spark.commands.CreateProofPublication",
-        directory.toString,
-        phase,
-        skipping.toString
-      )): _*
-    )
-      .redirectErrorStream(true)
-      .redirectOutput(directory.resolve("writer.log").toFile)
-      .start()
-    try {
-      process.waitFor(300, TimeUnit.SECONDS) shouldBe true
-      withClue(s"see ${directory.resolve("writer.log")}: ") { process.exitValue() shouldBe 73 }
-    } finally if (process.isAlive) process.destroyForcibly()
-    val barrier = Files.readAllLines(directory.resolve("barrier"), UTF_8).asScala.toVector
-    barrier(2) shouldBe "0"
-    barrier(6) shouldBe "0"
-    Files.exists(directory.resolve("state-1")) shouldBe false
-    StateSyncWriterLeaseSpec.awaitExpiry(directory.resolve("sync"))
-    session(directory, 1)(spark => body(spark, directory, barrier))
-  }
-
-  private def withoutSourceFiles[A](spark: SparkSession, directory: Path)(body: => A): A = {
-    val snapshot = DeltaTableVersion.requireSnapshot(spark, directory.resolve("source").toString)
-    val fs       = snapshot.deltaLog.dataPath.getFileSystem(spark.sessionState.newHadoopConf())
-    val parked = snapshot.allFiles.collect().toSeq.map { add =>
-      val file = new HadoopPath(snapshot.deltaLog.dataPath, add.path)
-      file -> new HadoopPath(file.getParent, file.getName + ".withheld")
-    }
-    parked should not be empty
-    parked.foreach { case (file, hidden) => fs.rename(file, hidden) shouldBe true }
-    preservingFailure(body) {
-      parked.foreach { case (file, hidden) => fs.rename(hidden, file) shouldBe true }
+    recovered(directory, "org.openivm.spark.commands.CreateProofPublication", phase, skipping.toString) {
+      (spark, barrier) =>
+        barrier(6) shouldBe "0"
+        body(spark, directory, barrier)
     }
   }
 

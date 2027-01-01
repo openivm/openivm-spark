@@ -42,6 +42,16 @@ class RetainedInputWriteGuardSpec extends IvmParitySpecBase("retained-input-writ
 
   private def version(name: String): Long = DeltaLog.forTable(spark, new Path(location(name))).update().version
 
+  private def overwrite(
+      name: String,
+      query: String = "SELECT 3 AS k, 30 AS v",
+      replaceSchema: Boolean = false
+  ): Unit = {
+    val writer = spark.sql(query).write.format("delta").mode("overwrite")
+    if (replaceSchema) writer.option("overwriteSchema", "true")
+    writer.save(location(name))
+  }
+
   private def guarded[A](body: => A): A = {
     spark.conf.set(RetainedInputWriteGuard.EnabledSetting, "true")
     try body
@@ -96,7 +106,7 @@ class RetainedInputWriteGuardSpec extends IvmParitySpecBase("retained-input-writ
     guarded {
       refused(table)(sql(s"TRUNCATE TABLE $table").collect())
       refused(table)(sql(s"INSERT OVERWRITE $table SELECT 3, 30").collect())
-      refused(table)(spark.sql("SELECT 3 AS k, 30 AS v").write.format("delta").mode("overwrite").save(location(table)))
+      refused(table)(overwrite(table))
       refused(table)(spark.sql("SELECT 3 AS k, 30 AS v").write.format("delta").mode("overwrite").saveAsTable(table))
       refused(table)(sql(s"CREATE OR REPLACE TABLE $table USING DELTA AS SELECT 3 AS k, 30 AS v").collect())
       refused(table)(sql(s"REPLACE TABLE $table (k INT, v INT) USING DELTA").collect())
@@ -120,21 +130,13 @@ class RetainedInputWriteGuardSpec extends IvmParitySpecBase("retained-input-writ
     val table = input("approved")
     val other = input("other")
     guarded {
-      def overwrite(name: String): Unit =
-        spark.sql("SELECT 3 AS k, 30 AS v").write.format("delta").mode("overwrite").save(location(name))
       val denied   = refused(table)(overwrite(table))
       val metadata = MvCatalog.lookup(spark, TableIdentifier("riwg_approved_mv")).get
       val cut      = metadata.properties(DeltaSourcePolicy.Property)
       spark.conf.set(RetainedInputWriteGuard.ApprovalSetting, denied.approval)
       refused(other)(overwrite(other))
       refused(table)(
-        spark
-          .sql("SELECT 3L AS k, 30 AS v")
-          .write
-          .format("delta")
-          .mode("overwrite")
-          .option("overwriteSchema", "true")
-          .save(location(table))
+        overwrite(table, "SELECT 3L AS k, 30 AS v", replaceSchema = true)
       )
       overwrite(table)
       spark.conf.getOption(RetainedInputWriteGuard.ApprovalSetting) shouldBe None
@@ -163,23 +165,11 @@ class RetainedInputWriteGuardSpec extends IvmParitySpecBase("retained-input-writ
     sql(s"CREATE MATERIALIZED VIEW riwg_nested_mv AS SELECT k, item FROM $table")
     guarded {
       val changed = refused(table)(
-        spark
-          .sql("SELECT 1 AS k, named_struct('a', 2L, 'b', 'kept') AS item")
-          .write
-          .format("delta")
-          .mode("overwrite")
-          .option("overwriteSchema", "true")
-          .save(location(table))
+        overwrite(table, "SELECT 1 AS k, named_struct('a', 2L, 'b', 'kept') AS item", replaceSchema = true)
       )
       changed.schemaChanges.exists(_.contains("item.a")) shouldBe true
       val dropped = refused(table)(
-        spark
-          .sql("SELECT 1 AS k")
-          .write
-          .format("delta")
-          .mode("overwrite")
-          .option("overwriteSchema", "true")
-          .save(location(table))
+        overwrite(table, "SELECT 1 AS k", replaceSchema = true)
       )
       dropped.schemaChanges.exists(_.contains("item")) shouldBe true
       sql(s"ALTER TABLE $table ADD COLUMNS (item.c INT)")
@@ -215,12 +205,10 @@ class RetainedInputWriteGuardSpec extends IvmParitySpecBase("retained-input-writ
   it("rejects a previously offered reset approval after the source advances") {
     val table = input("stale")
     guarded {
-      def overwrite(): Unit =
-        spark.sql("SELECT 3 AS k, 30 AS v").write.format("delta").mode("overwrite").save(location(table))
-      val failure = refused(table)(overwrite())
+      val failure = refused(table)(overwrite(table))
       sql(s"INSERT INTO $table VALUES (4, 40)")
       spark.conf.set(RetainedInputWriteGuard.ApprovalSetting, failure.approval)
-      refused(table)(overwrite()).definitionHash should not be failure.definitionHash
+      refused(table)(overwrite(table)).definitionHash should not be failure.definitionHash
       refreshMv("riwg_stale_mv")
       assertMvCorrect("riwg_stale_mv", s"SELECT k, v FROM $table")
     }
