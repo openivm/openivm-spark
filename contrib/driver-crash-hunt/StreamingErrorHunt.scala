@@ -62,6 +62,7 @@ object StreamingErrorHunt {
       sql(s, s"CREATE TABLE $source (id INT,k INT,v INT,s STRING) USING DELTA TBLPROPERTIES ('delta.enableChangeDataFeed'='true')")
       sql(s, s"INSERT INTO $source VALUES (1,1,10,'a'),(1,1,10,'a'),(2,2,20,cast(unhex('c3a9') AS STRING)),(3,0,30,''),(4,2,40,NULL)")
       stream(s, ddl, expectedFailure = false)
+      sql(s, s"ALTER TABLE $target SET TBLPROPERTIES ('delta.enableChangeDataFeed'='true')")
       build(refresh = false)
     } else if (mode == "stream-partial") {
       val id = 500000 + Math.floorMod(seed, 100000L).toInt

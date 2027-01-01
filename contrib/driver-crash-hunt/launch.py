@@ -50,7 +50,7 @@ def compile_driver(line):
                     str(HERE / "FaultLocalFs.java"), str(HERE / "FaultCheckpointFs.java")], check=True)
     subprocess.run([java(line), "-cp", ":".join(compiler), "scala.tools.nsc.Main", "-classpath", cp,
                     "-d", str(classes), str(HERE / "DriverHunt.scala"),
-                    str(HERE / "StreamingErrorHunt.scala")], check=True)
+                    str(HERE / "StreamingErrorHunt.scala"), str(HERE / "PublisherRecoveryHunt.scala")], check=True)
     (HERE / f"classpath-{line}.txt").write_text(":".join(jars))
 
 
@@ -125,7 +125,7 @@ def driver(root, epoch, mode, build, line, seed, fmt, views, threads, kill, faul
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("action", choices=["compile", "control", "campaign", "faults", "partial", "streams"])
+    p.add_argument("action", choices=["compile", "control", "campaign", "faults", "partial", "streams", "publisher"])
     p.add_argument("--line", default="4.1")
     p.add_argument("--build", default="final")
     p.add_argument("--format", default="v2")
@@ -135,6 +135,7 @@ def main():
     p.add_argument("--rounds", type=int, default=100)
     p.add_argument("--resume", action="store_true")
     p.add_argument("--operation-fault", default="random")
+    p.add_argument("--policy", choices=["STRICT", "AUTO"], default="STRICT")
     a = p.parse_args()
     if a.action == "compile":
         compile_driver(a.line)
@@ -144,6 +145,30 @@ def main():
         raise SystemExit(f"Existing campaign receipt requires reconciliation: {root}")
     def run(epoch, mode, kill, seed, fault="none"):
         return driver(root, epoch, mode, a.build, a.line, seed, a.format, a.views, a.threads, kill, fault)
+    if a.action == "publisher":
+        for n in range(a.rounds):
+            ending = "kill" if n % 2 else "clean"
+            seed = a.seed + n
+            case = root / f"{seed}-{a.policy}-{ending}"
+            if case.exists():
+                raise RuntimeError(f"Existing case requires reconciliation: {case}")
+            for epoch, mode in enumerate(["publisher-seed", "publisher-partial", "publisher-recover"]):
+                kill = "barrier" if epoch == 1 and ending == "kill" else "none"
+                result = driver(case, epoch, mode, a.build, a.line, seed, a.format, 3, a.threads,
+                                kill, operation_fault=a.policy, ending=ending)
+                assert result.get("killed", False) if kill == "barrier" else result["exit"] == 0, result
+                if epoch == 1:
+                    events = [json.loads(row) for row in (case / "events-1.jsonl").read_text().splitlines()]
+                    assert any(e["kind"] == "ordinary_fault" for e in events)
+                    assert any(e["kind"] == "sibling_published_after_failure" for e in events)
+                    time.sleep(4)
+            events = [json.loads(row) for row in (case / "events-2.jsonl").read_text().splitlines()]
+            summary = {"seed": seed, "build": a.build, "line": a.line, "policy": a.policy, "ending": ending,
+                       "cine_refused": any(e["kind"] == "cine_refused" for e in events),
+                       "workaround_exact": any(e["kind"] == "workaround_exact" for e in events)}
+            (case / "summary.json").write_text(json.dumps(summary, indent=2))
+            print(json.dumps(summary), flush=True)
+        return
     if a.action == "streams":
         assert a.build == "fixed", "This campaign requires the recovery second pass"
         points = ["stream-before-offset", "stream-after-offset", "stream-before-commit", "stream-after-commit"]

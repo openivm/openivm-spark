@@ -114,7 +114,10 @@ object DriverHunt {
       OpenIvmStateSync.maybeRestore(s)
       MvCatalog.ensureTables(s)
       event("restore_end", epoch)
-      if (mode.startsWith("stream")) {
+      if (mode.startsWith("publisher")) {
+        PublisherRecoveryHunt.run(s, root, mode, faultPoint)
+        if (mode == "publisher-partial" && endWithKill) pause("publisher_run_finished")
+      } else if (mode.startsWith("stream")) {
         StreamingErrorHunt.run(s, root, mode, seed, faultPoint)
         if (mode == "stream-partial" && endWithKill) pause("stream_run_finished")
       } else if (mode.startsWith("control")) {
