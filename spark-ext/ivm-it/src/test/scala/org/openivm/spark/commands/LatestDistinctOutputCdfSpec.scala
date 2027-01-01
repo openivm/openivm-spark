@@ -47,7 +47,11 @@ private[spark] object LatestDistinctOutputCdfSpec extends Matchers {
     entry.get("version").asLong() should be > entry.get("baseline_version").asLong()
     DeltaInputs.unmarkedExact(cut.encoded, Some(source)) shouldBe true
     val cursor = MvMetadata.changeWatermarkProperties(Map(source -> ChangeWatermark.DeltaVersion(version)))
-    MvCatalog.updateProperties(spark, id, created.properties.updated(DeltaSourcePolicy.Property, cut.encoded) ++ cursor)
+    MvCatalog.updateProperties(
+      spark,
+      id,
+      created.properties.updated(DeltaSourcePolicy.Property, cut.encoded) ++ cursor ++ SourceHistory.record(spark, end)
+    )
     CdfWatermarkCatalog.putAll(spark, view, Map(source -> version))
     MvCatalog.lookup(spark, id).get
   }
