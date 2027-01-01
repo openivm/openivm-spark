@@ -338,7 +338,7 @@ class CalendarKeyedCdfSpec extends IvmParitySpecBase("calendar-keyed") with CdfM
     val id   = spark.sessionState.sqlParser.parseTableIdentifier("interval_counts")
     val meta = MvCatalog.lookup(spark, id).get
     meta.properties.contains(ClockedCdf.Property) shouldBe true
-    meta.properties.contains(ExactTextCdf.ClockedGroupRowsProperty) shouldBe false
+    meta.properties(ExactTextCdf.ClockedGroupRowsProperty) should startWith("create:")
     def proofs = RefreshProfileCatalog
       .scanAll(spark)
       .count(r => r.viewName.endsWith("interval_counts") && r.stepName == "stored_rows_proof")
@@ -353,6 +353,12 @@ class CalendarKeyedCdfSpec extends IvmParitySpecBase("calendar-keyed") with CdfM
       refreshMv("interval_counts")
       assertMvCorrect("interval_counts", q)
     }
+    val beforeForeign = mvDataVersion("interval_counts")
+    spark
+      .newSession()
+      .sql(s"ALTER TABLE delta.`${meta.location}` SET TBLPROPERTIES ('test_note' = 'foreign commit')")
+      .collect()
+    mvDataVersion("interval_counts") shouldBe beforeForeign + 1L
     coldRestart()
     val before = proofs
     sql("UPDATE hits SET k='b' WHERE k='a'")
@@ -1012,7 +1018,10 @@ class CalendarKeyedCdfSpec extends IvmParitySpecBase("calendar-keyed") with CdfM
      |SELECT o.subject,b.d,o.value,o.bonus,s.cnt,year(b.checked) y,o.r
      |FROM detail o JOIN bounds b ON o.ref=b.ref
      |LEFT JOIN support s ON o.subject <=> s.subject""".stripMargin
-    sql(s"CREATE MATERIALIZED VIEW $mv REFRESH POLICY INCREMENTAL STRICT AS $q")
+    val createdAt = Instant.parse("2023-12-31T12:00:00Z")
+    EvaluationClock.withFixedClock(createdAt) {
+      sql(s"CREATE MATERIALIZED VIEW $mv REFRESH POLICY INCREMENTAL STRICT AS $q")
+    }
     val meta     = MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(mv)).get
     val schemas  = meta.sourceTables.map(n => n -> spark.table(n).schema).toMap
     val captured = CdfCreateSnapshots.capture(spark, meta.sourceTables, schemas, Nil, sql(q).queryExecution.analyzed)
@@ -1029,8 +1038,18 @@ class CalendarKeyedCdfSpec extends IvmParitySpecBase("calendar-keyed") with CdfM
     warmOnly.groupedEvidence(target) shouldBe None
     eligible.known shouldBe true
     eligible.warmKnown shouldBe false
-    eligible.groupedRecorded(target) shouldBe false
+    eligible.groupedRecorded(target) shouldBe true
     ExactTextCdf.forgetProofsForTesting()
+
+    def groupProofs = RefreshProfileCatalog
+      .scanAll(spark)
+      .count(r => r.viewName.endsWith(mv) && r.stepName == "stored_rows_proof")
+    val afterCreate        = Instant.parse("2024-01-01T12:00:00Z")
+    val beforeFirstRefresh = groupProofs
+    EvaluationClock.withFixedClock(afterCreate) { refreshMv(mv) }
+    mvDataVersion(mv) should be > target.version
+    groupProofs shouldBe beforeFirstRefresh
+    assertMvCorrect(mv, atInstant(q, afterCreate))
 
     def recognized(query: String) = CalendarHistory
       .plan(spark, sql(query).queryExecution.analyzed, meta.sourceTables, java.time.Instant.now())
@@ -1056,9 +1075,6 @@ class CalendarKeyedCdfSpec extends IvmParitySpecBase("calendar-keyed") with CdfM
     labels.predicate((_, _) => Some("false")) shouldBe Some("false")
     // A new period changes the number of candidates even for unchanged subjects.
     check("INSERT INTO moments VALUES ('a',20200104,TIMESTAMP '2020-01-04',50,1,NULL)")
-    def groupProofs = RefreshProfileCatalog
-      .scanAll(spark)
-      .count(r => r.viewName.endsWith(mv) && r.stepName == "stored_rows_proof")
     val beforeCold = groupProofs
     ExactTextCdf.forgetProofsForTesting()
     check("DELETE FROM moments WHERE day=20200104")
