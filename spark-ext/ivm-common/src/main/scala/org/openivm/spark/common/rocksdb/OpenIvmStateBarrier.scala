@@ -263,11 +263,11 @@ private[openivm] object OpenIvmStateBarrier {
   private def forRoot(path: NioPath): RootState =
     roots.computeIfAbsent(path, p => new RootState(p))
 
-  private[common] def withStagingRegistration[A](spark: SparkSession)(body: => A): A = {
+  private[common] def withStagingWrite[A](spark: SparkSession, registering: Boolean)(body: => A): A = {
     val state = forRoot(root(spark))
     withRead(state) {
       try body
-      finally state.stagingGeneration.incrementAndGet()
+      finally if (registering) state.stagingGeneration.incrementAndGet()
     }
   }
 
