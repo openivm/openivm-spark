@@ -7345,12 +7345,26 @@ case class CreateMaterializedViewCommand(
     // A lakehouse discovers the public name as soon as the first _delta_log directory appears, even
     // if the job is cancelled before version zero. Keep the unnamed CTAS outside Tables until it has
     // a verified commit. Recovery of a previously committed initial load still reads the public path.
-    val stagedLoad = for {
-      root <- managedRoot.map(new Path(_)) if dataIdent == name && requiredColumns.isEmpty &&
-        !replacingTarget && archived.isEmpty && recovery.isEmpty && propagation.mode == ChangeFeedMode.Cdf &&
-        root.getName == "Tables" && root.getParent != null &&
-        Set("file", "abfs", "abfss")(root.getFileSystem(spark.sessionState.newHadoopConf()).getScheme)
-    } yield new Path(root.getParent, s"Files/_ivm-create-staging/$createWriteToken")
+    val dataPath    = new Path(dataLocation)
+    lazy val dataFs = dataPath.getFileSystem(spark.sessionState.newHadoopConf())
+    val stageParent = managedRoot.map(new Path(_)) match {
+      case Some(tables) if tables.getName == "Tables" && tables.getParent != null =>
+        Some(new Path(tables.getParent, "Files/_ivm-create-staging"))
+      case None if !skipCreate && !dataFs.exists(dataPath) =>
+        Some(new Path(LakehouseRoots.workRoot(spark), "_ivm/create-staging"))
+      case _ => None
+    }
+    val stagedLoad = stageParent
+      .filter { parent =>
+        requiredColumns.isEmpty && !replacingTarget && archived.isEmpty && recovery.isEmpty &&
+        propagation.mode == ChangeFeedMode.Cdf && !skipCreate &&
+        Set("file", "abfs", "abfss")(dataFs.getScheme) &&
+        parent.getFileSystem(spark.sessionState.newHadoopConf()).getUri == dataFs.getUri
+      }
+      .map(new Path(_, createWriteToken))
+    val emptyDeclaredTarget = requiredColumns.nonEmpty && managedRoot.nonEmpty && dataIdent == name &&
+      ifNotExists && !replacingTarget && archived.isEmpty && recovery.isEmpty && propagation.mode == ChangeFeedMode.Cdf &&
+      dataFs.exists(new Path(dataPath, "_delta_log")) && ReservedCreate.emptyTarget(spark, dataPath)
     var stagingStarted = false
     var promotedLoad   = false
     var initialQuery   = viewBodySql
@@ -7402,8 +7416,9 @@ case class CreateMaterializedViewCommand(
     profile.timeStep("create_cleanup_stale_location") {
       if (!skipCreate) stagedLoad match {
         case None => cleanupStaleMvLocation(spark, dataLocation)
-        case Some(staged) =>
+        case Some(staged) if managedRoot.nonEmpty =>
           ManagedCreateResidue.release(spark, dataIdent, new Path(dataLocation), staged)
+        case Some(_) => ()
       }
     }
     val preexistingDeltaPath = profile.timeStep("create_probe_existing_delta_path") {
@@ -7463,13 +7478,14 @@ case class CreateMaterializedViewCommand(
       }
       target.metadata.id -> target.version
     }
-    val rollbackOwnedArtifactsOnFailure = !preexistingCatalogRegistration && !preexistingDeltaPath
-    var failedManagedLoad               = Option.empty[Throwable]
-    var dataWriteMs                     = 0L
-    var dataWriteDetail                 = ""
-    var catalogPublicationMs            = 0L
-    var reusedDeltaPath                 = false
-    var committedStaticSettings         = staticSettings
+    val rollbackOwnedArtifactsOnFailure =
+      !preexistingCatalogRegistration && !preexistingDeltaPath && !emptyDeclaredTarget
+    var failedManagedLoad       = Option.empty[Throwable]
+    var dataWriteMs             = 0L
+    var dataWriteDetail         = ""
+    var catalogPublicationMs    = 0L
+    var reusedDeltaPath         = false
+    var committedStaticSettings = staticSettings
     // Delta identity of the backing table this operation actually wrote, used
     // to prove the catalog registration resolved to that exact table.
     var writtenDataTableId: Option[String] = None
@@ -7788,7 +7804,7 @@ case class CreateMaterializedViewCommand(
                       !gridInitialLoad && !clocked.exists(p => CalendarKeyed.projectsClock(p.plan)) &&
                         CreateLoadCompaction.applies(spark, dataTableProps, layoutClause)
                     def performWrite(): DataFrame = {
-                      if (!skipCreate) declareSchema.foreach { ddl =>
+                      if (!skipCreate && !emptyDeclaredTarget) declareSchema.foreach { ddl =>
                         spark.sql(ddl)
                         sqlLog.recordExecutedStatement(ddl)
                         writtenDataTableId = deltaIdentityAt(spark, dataLocation).flatMap(_._1)
@@ -7800,7 +7816,7 @@ case class CreateMaterializedViewCommand(
                         else spark.sql(initialQuery).queryExecution.analyzed
                       val sizing = WriteSizing.loadConf(spark, dataTableProps, loaded)
                       val load = MvCommandHelper.withSessionConf(spark, sizing) {
-                        if (skipCreate) {
+                        if (skipCreate || emptyDeclaredTarget) {
                           require(
                             unclaimedCreateData(spark, name, dataIdent, dataLocation, includeNested = true),
                             "Reserved CREATE location is claimed"
@@ -7813,14 +7829,15 @@ case class CreateMaterializedViewCommand(
                             partitionColumns,
                             effectiveClusterCols.getOrElse(Nil),
                             requiredColumns,
-                            reservationProof.reservation(DeltaInputs.definition(watermarkProps)),
+                            if (skipCreate) Some(reservationProof.reservation(DeltaInputs.definition(watermarkProps)))
+                            else None,
                             createBinding,
                             createProof
                           )
                         } else spark.sql(loadSql)
                       }
                       sqlLog.recordExecutedStatement(loadSql)
-                      if (!skipCreate) sealLoad.foreach { ddl =>
+                      if (!skipCreate && !emptyDeclaredTarget) sealLoad.foreach { ddl =>
                         spark.sql(ddl)
                         sqlLog.recordExecutedStatement(ddl)
                       }

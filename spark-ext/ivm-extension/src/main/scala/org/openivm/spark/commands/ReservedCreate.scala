@@ -115,17 +115,17 @@ private[commands] object ReservedCreate {
       partitions: Seq[String],
       clusters: Seq[String],
       required: Set[String],
-      binding: String,
+      binding: Option[String],
       witnessBinding: String,
       proof: Option[CreateRecoveryProof]
   ): DataFrame = {
     val log  = DeltaLog.forTable(spark, new Path(path))
     val base = log.update()
     require(base.version == -1L && emptyTarget(spark, log.dataPath), "Reserved CREATE requires an empty target")
-    val token    = properties(CreateCommitReceipt.TokenKey)
-    val id       = UUID.randomUUID().toString
-    val intent   = receipt(spark, path, token)
-    val intentFs = intent.getFileSystem(spark.sessionState.newHadoopConf())
+    val token         = properties(CreateCommitReceipt.TokenKey)
+    val id            = UUID.randomUUID().toString
+    val intent        = receipt(spark, path, token)
+    lazy val intentFs = intent.getFileSystem(spark.sessionState.newHadoopConf())
     val witness = properties
       .get(StreamingDependencyWitness.CreateKey)
       .map(nonce => RewriteLineage.sha256Utf8(s"$witnessBinding\n$nonce"))
@@ -144,14 +144,16 @@ private[commands] object ReservedCreate {
         )
         super.updateMetadata(proposedNewMetadata.copy(id = id, schemaString = schema.json), ignoreDefaultProperties)
         require(
-          metadata.id == id && metadata.configuration.get(Key).contains(binding),
+          metadata.id == id && metadata.configuration.get(Key) == binding,
           "Delta did not reserve CREATE generation"
         )
-        StreamingTableMetadata.writeNewAtomically(
-          intentFs,
-          intent,
-          seal(session, binding, id, token, txnId, witness)
-        )
+        binding.foreach { reserved =>
+          StreamingTableMetadata.writeNewAtomically(
+            intentFs,
+            intent,
+            seal(session, reserved, id, token, txnId, witness)
+          )
+        }
       }
     }
     if (partitions.nonEmpty || clusters.nonEmpty)
@@ -159,7 +161,7 @@ private[commands] object ReservedCreate {
     val spec =
       if (clusters.isEmpty) None
       else Some(ClusterBySpec(clusters.map(c => Expressions.column(s"`${c.replace("`", "``")}`"))))
-    val configured = DeltaConfigs.validateConfigurations(properties.updated(Key, binding))
+    val configured = DeltaConfigs.validateConfigurations(properties ++ binding.map(Key -> _))
     val props =
       if (spec.nonEmpty) configured ++ ClusteredTableUtils.getTableFeatureProperties(configured) else configured
     val mode    = SaveMode.ErrorIfExists
@@ -167,12 +169,14 @@ private[commands] object ReservedCreate {
     val writer  = WriteIntoDelta(log, mode, options, partitions, props, rows)
     val data    = writer.writeAndReturnCommitData(txn, spark, spec)
     require(txn.metadata.id == id && txn.readVersion == -1L, "Reserved CREATE lost its transaction")
-    val planned = filesPath(receipt(spark, path, token))
-    StreamingTableMetadata.writeNewAtomically(
-      planned.getFileSystem(spark.sessionState.newHadoopConf()),
-      planned,
-      filesDigest(data.actions)
-    )
+    if (binding.nonEmpty) {
+      val planned = filesPath(receipt(spark, path, token))
+      StreamingTableMetadata.writeNewAtomically(
+        planned.getFileSystem(spark.sessionState.newHadoopConf()),
+        planned,
+        filesDigest(data.actions)
+      )
+    }
     val version = txn.commit(
       data.actions,
       DeltaOperations.CreateTable(txn.metadata, isManaged = false, asSelect = true),
