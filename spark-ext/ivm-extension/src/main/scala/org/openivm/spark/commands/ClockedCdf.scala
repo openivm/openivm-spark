@@ -1009,11 +1009,12 @@ private[commands] object ClockedCdf {
       registered: Option[MvMetadata] = None,
       properties: Map[String, String] = Map.empty
   ): Option[Program] = {
-    if (sources.isEmpty || SparkTimeTravelSql.hasSnapshotPin(sql)) return None
+    if (SparkTimeTravelSql.hasSnapshotPin(sql)) return None
     // A strict keyed plan can reuse the same pinned source and target checks.
     // These plans need no work on a clock tick without a source commit.
     val now = instant.truncatedTo(ChronoUnit.MICROS)
     def recognized(query: LogicalPlan): Option[Plan] = {
+      if (sources.isEmpty) return None
       val timed = ClockedCdf.timed(query)
       val keyed =
         if (!timed && staticKeys)
