@@ -55,8 +55,8 @@ class RuntimeBuildCreateSpec extends ColdCreateProofFixture {
   it("adopts an interrupted CREATE on another vendor build despite irrelevant default and sizing changes") {
     val directory = root("runtime-build")
     val release   = SparkRelease(org.apache.spark.SPARK_VERSION)
-    onBuild(directory, release + ".101", "create")
+    onBuild(directory, release + ".1.101", "create")
     StateSyncWriterLeaseSpec.awaitExpiry(directory.resolve("sync"))
-    onBuild(directory, release + ".202", "resume")
+    onBuild(directory, release + ".2.202", "resume")
   }
 }

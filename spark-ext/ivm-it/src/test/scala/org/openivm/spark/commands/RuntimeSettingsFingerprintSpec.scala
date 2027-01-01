@@ -48,6 +48,16 @@ package org.openivm.spark.commands {
     }
 
     it("keeps defaulted semantic settings and refuses ANSI and time-zone drift") {
+      val session = spark.newSession()
+      val ansi    = "spark.sql.ansi.enabled"
+      session.conf.unset(ansi)
+      val defaulted = FullSourceSnapshot.settings(session)
+      MvCommandHelper.withSessionConf(session, Map(ansi -> session.conf.get(ansi))) {
+        FullSourceSnapshot.settings(session) shouldBe defaulted
+      }
+      MvCommandHelper.withSessionConf(session, Map(ansi -> (!session.conf.get(ansi).toBoolean).toString)) {
+        FullSourceSnapshot.settings(session) should not be defaulted
+      }
       sql("CREATE TABLE rsf_semantic_src (k INT, ts TIMESTAMP) USING DELTA")
       sql("INSERT INTO rsf_semantic_src VALUES (1, timestamp'2025-01-01 00:00:00')")
       val query = "SELECT k, CAST(ts AS STRING) AS rendered FROM rsf_semantic_src"
@@ -75,16 +85,20 @@ package org.openivm.spark.commands {
         val before = FullSourceSnapshot.settings(spark)
         RuntimeConfRegistration.unregister(entry)
         entry = SQLConf.buildConf(semanticKey).booleanConf.createWithDefault(true)
-        FullSourceSnapshot.settings(spark) should not be before
+        FullSourceSnapshot.settings(spark) shouldBe before
+        MvCommandHelper.withSessionConf(spark, Map(semanticKey -> "false")) {
+          FullSourceSnapshot.settings(spark) should not be before
+        }
       } finally RuntimeConfRegistration.unregister(entry)
     }
-  }
 
-  it("normalizes only numeric vendor suffixes, not releases or prereleases") {
-    SparkRelease("4.1.1.5.5.123.1") shouldBe SparkRelease("4.1.1.5.5.456.2")
-    SparkRelease("3.5.1.7") shouldBe "3.5.1"
-    SparkRelease("4.1.2.7") should not be SparkRelease("4.1.1.7")
-    SparkRelease("4.1.1-rc1") shouldBe "4.1.1-rc1"
-    SparkRelease("4.1.1.7-custom") shouldBe "4.1.1.7-custom"
+    it("normalizes patch and vendor builds without accepting another Spark line or prerelease") {
+      SparkRelease("4.1.1.5.5.123.1") shouldBe SparkRelease("4.1.1.5.5.456.2")
+      SparkRelease("3.5.1.7") shouldBe "3.5"
+      SparkRelease("4.1.2.7") shouldBe SparkRelease("4.1.1.7")
+      SparkRelease("3.5.5.7") should not be SparkRelease("4.1.2.7")
+      SparkRelease("4.1.1-rc1") shouldBe "4.1.1-rc1"
+      SparkRelease("4.1.1.7-custom") shouldBe "4.1.1.7-custom"
+    }
   }
 }

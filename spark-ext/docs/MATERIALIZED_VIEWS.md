@@ -607,9 +607,10 @@ An unprovable scope fails before the target or its consumption cursors change.
 If a snapshot-pinned lookup precludes keyed repair, the rejection does not
 leave a pending pinned operation.
 
-CREATE and each snapshot rebuild record the Apache Spark release and a digest of
-the SQL settings that computed the rows. Numeric vendor build suffixes within
-one release are equivalent (for example, `4.1.1.101` and `4.1.1.202`).
+CREATE and each snapshot rebuild record the Apache Spark line (major.minor)
+and a digest of the SQL settings that computed the rows. Patch releases and
+numeric vendor builds within one line are equivalent (for example, `4.1.1.101`
+and `4.1.2.202`); moving between `3.5` and `4.1` still requires a new baseline.
 New fingerprints include effective semantic defaults (time zone, ANSI, legacy,
 parser, datetime, decimal, collation and file-read policies) and explicit
 nonphysical settings, not every unset public default. Execution sizing,

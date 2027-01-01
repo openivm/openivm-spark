@@ -1,7 +1,13 @@
 package org.openivm.spark.commands
 
 import com.fasterxml.jackson.databind.ObjectMapper
-import org.openivm.spark.common.{FeatureGate, MvCatalog, OpenIvmInputSignatureException, SqlSettingsDigestInput}
+import org.openivm.spark.common.{
+  FeatureGate,
+  MvCatalog,
+  OpenIvmInputSignatureException,
+  SparkRelease,
+  SqlSettingsDigestInput
+}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 /** The SQL settings a view records leave out the warehouse location and the options of catalogs its query never
@@ -136,7 +142,7 @@ class IrrelevantSettingsCdfSpec extends IvmParitySpecBase("irrelevant-settings")
       commands.foreach { statement =>
         val error = intercept[OpenIvmInputSignatureException](sql(statement).collect())
         (error.getCondition, error.getSqlState) shouldBe ("OPENIVM_INPUT_SIGNATURE_MISMATCH", "55000")
-        Seq(reason, s"Spark ${spark.version}", "same state root", "previously skipped corrections")
+        Seq(reason, s"Spark ${SparkRelease(spark.version)}", "same state root", "previously skipped corrections")
           .foreach(text => error.getMessage should include(text))
         meta shouldBe before
         mvDataVersion(view) shouldBe version
@@ -160,7 +166,7 @@ class IrrelevantSettingsCdfSpec extends IvmParitySpecBase("irrelevant-settings")
     val writer = if (spark.version.startsWith("3.")) "4.1.0" else "3.5.1"
     val legacy = original
       .properties(ClockedCdf.Property)
-      .replace(s"|${spark.version}:semantic:effective:", s"|$writer:semantic:effective:")
+      .replace(s"|${SparkRelease(spark.version)}:semantic:effective:", s"|$writer:semantic:effective:")
     MvCatalog.updateProperties(spark, id, original.properties.updated(ClockedCdf.Property, legacy))
     try refused(s"recorded on Spark $writer")
     finally MvCatalog.updateProperties(spark, id, original.properties)
