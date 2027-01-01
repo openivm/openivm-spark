@@ -19,7 +19,8 @@ import org.openivm.spark.common.{
   RewriteLineage,
   StagingCatalog,
   StagingChangeBatch,
-  StagingDelta
+  StagingDelta,
+  StatementSnapshots
 }
 import org.openivm.spark.common.rocksdb.OpenIvmStateSync
 
@@ -550,7 +551,26 @@ private[commands] object RefreshCommitEvidence extends Logging {
             prefixes.flatMap(prefix => options.iterator.map(prefix ++ _))
           }
           .filter(_.nonEmpty)
-          .map(moved => start.copy(from = start.from ++ moved))
+          .flatMap { moved =>
+            val advanced = start.copy(from = start.from ++ moved)
+            if (start.state.properties.contains(DeltaSourcePolicy.Property)) Iterator.single(advanced)
+            else {
+              // Ordinary CDF can publish both the committed cut and its source-history witnesses without writing rows.
+              val history = moved.flatMap { case (source, version) =>
+                DeltaTableVersion.deltaLogOption(spark, source).toSeq.flatMap { log =>
+                  SourceHistory.record(source, StatementSnapshots.latest(log), version)
+                }
+              }
+              if (history.size != moved.size) Iterator.single(advanced)
+              else {
+                val progress = MvMetadata.changeWatermarkProperties(moved.map { case (source, version) =>
+                  source -> ChangeWatermark.DeltaVersion(version)
+                }.toMap)
+                val properties = start.state.properties ++ progress ++ history
+                Iterator(advanced, advanced.copy(state = start.state.copy(properties = properties)))
+              }
+            }
+          }
     }
     val chained = runs.zipWithIndex.foldLeft(Option(Seq(Start(meta, cursors)))) {
       case (Some(starts), (run, index)) =>
