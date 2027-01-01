@@ -96,7 +96,7 @@ private[spark] object StaleMaterializedRegistration {
     }
 
   def intent(spark: SparkSession, name: TableIdentifier): Option[MaterializedViewReplacement.Intent] = {
-    val found = MvCatalog.lookupForRelation(spark, name)
+    val found = MvCatalog.lookupPublished(spark, name)
     if (found.isEmpty) return None
     RefreshMutex.withLocks(Nil, mvLockKeys(spark, name, found)) {
       registration(spark, name).map { _ =>

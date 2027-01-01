@@ -5073,7 +5073,12 @@ case class CreateMaterializedViewCommand(
     if (refreshExisting.isDefined && MvCatalog.relationExists(spark, MvCommandHelper.sqlIdent(name)))
       throw new IllegalStateException(s"CREATE OR REFRESH refuses unowned relation $name")
     if (replacing.isEmpty && refreshExisting.isEmpty) {
-      StaleMaterializedRegistration.intent(spark, name).foreach { intent =>
+      val replacement =
+        try StaleMaterializedRegistration.intent(spark, name)
+        catch {
+          case NonFatal(error) => return runStatement(spark, None, None, preLockFailure = Some(error))
+        }
+      replacement.foreach { intent =>
         return copy(orReplace = false, replacing = Some(intent)).run(spark)
       }
     }
@@ -5139,7 +5144,8 @@ case class CreateMaterializedViewCommand(
       spark: SparkSession,
       approval: Option[String],
       observed: Option[MvMetadata],
-      discoveryError: Option[AnalysisException] = None
+      discoveryError: Option[AnalysisException] = None,
+      preLockFailure: Option[Throwable] = None
   ): Seq[Row] = {
     import MvCommandHelper._
 
@@ -5183,6 +5189,7 @@ case class CreateMaterializedViewCommand(
 
     try {
       sqlLog.recordOriginal(originalQueryText)
+      preLockFailure.foreach(throw _)
       // Refuse inside the recorded lifecycle so the failed CREATE still exports its original query.
       requireDistinctFeedsBeforeCatalog(spark)
       lazy val createLockKeys = (mvLockKeys(spark, name, MvCatalog.lookup(spark, name)) :+ metaName(name)).distinct
