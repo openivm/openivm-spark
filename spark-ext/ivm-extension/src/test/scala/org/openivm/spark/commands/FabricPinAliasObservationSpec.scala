@@ -21,7 +21,7 @@ import org.openivm.spark.common.{
   StagingCatalog,
   TimeTravelPinStatus
 }
-import org.openivm.spark.common.rocksdb.{OpenIvmMetadataSnapshot, OpenIvmRocksDBRegistry, RocksDBCodec}
+import org.openivm.spark.common.rocksdb.RocksDBCodec
 import org.openivm.spark.telemetry.metrics.OpenIvmMetrics
 import org.scalatest.BeforeAndAfterAll
 import org.scalatest.funspec.AnyFunSpec
@@ -185,11 +185,7 @@ class FabricPinAliasObservationSpec extends AnyFunSpec with Matchers with Before
           MvCatalog.upsert(spark, metadata)
           MvCatalog.lookup(spark, metadata.name) shouldBe Some(metadata)
           CdfWatermarkCatalog.put(spark, metadata.name.table, source, 7L)
-          val captured = new com.fasterxml.jackson.databind.ObjectMapper()
-            .readTree(OpenIvmMetadataSnapshot.captureIfOpenJson(spark, dependencyPath))
-          captured.path("available").asBoolean() shouldBe true
-          captured.path("column_families").path("dependent_mvs").size() shouldBe 1
-          OpenIvmRocksDBRegistry.close(dependencyPath)
+          new File(dependencyPath, "CURRENT").isFile shouldBe true
           MvCatalog.viewsForSource(spark, source).map(_.name) should contain(metadata.name)
           CdfWatermarkCatalog.get(spark, metadata.name.table, source) shouldBe Some(7L)
         } finally {

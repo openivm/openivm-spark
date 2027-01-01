@@ -137,6 +137,16 @@ abstract class WindowCascadeReuseScenarios(compileCacheEnabled: Boolean)
     text should not include "/_ivm/view_deltas/"
   }
 
+  // A located replacement needs Delta's metadata row index, so without it the refresh keeps the atomic MERGE a case
+  // checks, with its deletion vectors.
+  protected def withoutLocatedReplace[A](body: => A): A = {
+    val key   = "spark.databricks.delta.deletionVectors.useMetadataRowIndex"
+    val prior = spark.conf.getOption(key)
+    spark.conf.set(key, "false")
+    try body
+    finally prior.fold(spark.conf.unset(key))(spark.conf.set(key, _))
+  }
+
   private def assertBagEqual(leftSql: String, rightSql: String): Unit = {
     sql(s"SELECT * FROM ($leftSql) openivm_left EXCEPT ALL SELECT * FROM ($rightSql) openivm_right")
       .count() shouldBe 0L
@@ -256,7 +266,7 @@ abstract class WindowCascadeReuseScenarios(compileCacheEnabled: Boolean)
       sql(s"CREATE MATERIALIZED VIEW wcl_mv AS $query")
       sql("UPDATE wcl_events SET payload = payload + 1")
       RefreshSqlLogCatalog.removeAll(spark)
-      refreshMv("wcl_mv")
+      withoutLocatedReplace(refreshMv("wcl_mv"))
       assertMvCorrect("wcl_mv", query)
       assertAtomicCdfTargetWrite("wcl_mv")
     }
@@ -284,7 +294,7 @@ abstract class WindowCascadeReuseScenarios(compileCacheEnabled: Boolean)
         val persistent = "spark.databricks.delta.merge.deletionVectors.persistent"
         val prior      = spark.conf.getOption(persistent)
         spark.conf.set(persistent, "true")
-        try refreshMv("wcn_mv")
+        try withoutLocatedReplace(refreshMv("wcn_mv"))
         finally prior.fold(spark.conf.unset(persistent))(spark.conf.set(persistent, _))
         assertMvCorrect("wcn_mv", query)
         assertAtomicCdfTargetWrite("wcn_mv")

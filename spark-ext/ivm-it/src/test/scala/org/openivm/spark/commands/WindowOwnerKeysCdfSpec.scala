@@ -12,12 +12,16 @@ class WindowOwnerKeysCdfSpec extends IvmParitySpecBase("window-owner-keys") with
   private val policy = "REFRESH POLICY INCREMENTAL STRICT"
 
   private def check(name: String, query: String, step: String = "window_slice_replace"): Unit = {
-    val start = mvDataVersion(name)
+    def profile = RefreshProfileCatalog.scanAll(spark).filter(_.viewName == name)
+    val prior   = profile.map(_.refreshId).toSet
+    val start   = mvDataVersion(name)
     refreshMv(name)
     assertMvCorrect(name, query)
-    val steps = RefreshProfileCatalog.scanAll(spark).filter(_.viewName.endsWith(name))
+    val steps = profile.filterNot(s => prior(s.refreshId))
+    steps.map(_.refreshId).distinct.size shouldBe 1
     withClue(steps.filter(s => s.stepName.startsWith("window_")).map(s => s.stepName + " " + s.detail.take(68))) {
-      steps.exists(_.stepName == step) shouldBe true
+      val written = steps.map(_.stepName).toSet
+      (written(step) || (step == "window_slice_replace" && written("window_located_replace"))) shouldBe true
     }
     val cdf = spark.read
       .format("delta")
@@ -367,7 +371,12 @@ class WindowOwnerKeysCdfSpec extends IvmParitySpecBase("window-owner-keys") with
     def update(change: String): Unit = {
       sql(change)
       refreshMv("action_feed")
-      check("journey", q, "window_slice_merge")
+      MvCommandHelper.withSessionConf(
+        spark,
+        Map("spark.databricks.delta.merge.deletionVectors.persistent" -> "false")
+      ) {
+        check("journey", q, "window_slice_merge")
+      }
     }
     update("INSERT INTO action_events VALUES ('e','B','end',3)")
     update("DELETE FROM action_events WHERE t=3")

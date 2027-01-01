@@ -297,7 +297,7 @@ class DeltaInputSubscriptionSpec extends IvmParitySpecBase("delta-input-subscrip
     ).foreach { option =>
       intercept[ParseException](create(mv, s"SELECT * FROM $table WITH ($option)"))
     }
-    intercept[IllegalArgumentException](create(mv, s"SELECT * FROM $table $cdf"))
+    intercept[DeltaInputs.ChangeFeedDisabled](create(mv, s"SELECT * FROM $table $cdf"))
     intercept[IllegalArgumentException](create(mv, s"SELECT a.k FROM $table $log a JOIN $table $exact b ON a.k=b.k"))
     create(mv, s"SELECT k FROM $table $log")
     sql(s"CREATE VIEW dsu_guard_alias AS SELECT k FROM $mv")

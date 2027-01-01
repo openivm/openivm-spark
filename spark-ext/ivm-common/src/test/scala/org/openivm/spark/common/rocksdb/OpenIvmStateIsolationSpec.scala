@@ -138,6 +138,35 @@ class OpenIvmStateIsolationSpec extends AnyFunSpec with BeforeAndAfterEach with 
     }
   }
 
+  private def registrySpark(prefix: String): SparkSession = {
+    val spark = SparkSession
+      .builder()
+      .master("local[1]")
+      .appName("state-isolation")
+      .config("spark.ui.enabled", "false")
+      .config("spark.driver.host", "localhost")
+      .config("spark.driver.bindAddress", "127.0.0.1")
+      .config("spark.sql.warehouse.dir", newDir(prefix).getAbsolutePath)
+      .getOrCreate()
+    sparks += spark
+    spark
+  }
+
+  /** A closed view store holding one committed value, with the SST file that holds it. */
+  private def closedStoreWithSst(spark: SparkSession, view: String): (String, File) = {
+    val store = OpenIvmStatePaths.perMvDbPath(spark, view)
+    put(OpenIvmRocksDBRegistry.getOrOpen(spark, store, Seq("meta")), "meta", Key, "kept")
+    OpenIvmRocksDBRegistry.close(store)
+    val ssts = Option(new File(store).listFiles()).toSeq.flatten.filter(_.getName.endsWith(".sst"))
+    ssts should not be empty
+    store -> ssts.minBy(_.getName)
+  }
+
+  private def readKept(spark: SparkSession, store: String): Option[Option[String]] =
+    OpenIvmRocksDBRegistry.read(spark, store, Set("meta"), None, Some(30000L)) { reader =>
+      reader.get("meta", Key).map(RocksDBCodec.fromUtf8)
+    }
+
   describe("A registry read") {
     it("keeps no handle open and reuses its result until the store commits") {
       val warehouse = newDir("registry")
@@ -203,6 +232,35 @@ class OpenIvmStateIsolationSpec extends AnyFunSpec with BeforeAndAfterEach with 
       owner.start()
       try read(30000L) shouldBe Some(Some("kept"))
       finally owner.join()
+    }
+
+    it("reads again when an SST its MANIFEST names disappears before the snapshot opens") {
+      val spark        = registrySpark("registry-sst-race")
+      val (store, sst) = closedStoreWithSst(spark, "db.compacted")
+      val aside        = sst.toPath.resolveSibling(s"${sst.getName}.aside")
+      var opens        = 0
+      // The owner deletes the file after the snapshot lists the MANIFEST; the next MANIFEST no longer misses it.
+      OpenIvmRocksDB.beforeSnapshotOpenHookForTesting = _ => {
+        opens += 1
+        if (opens == 1) Files.move(sst.toPath, aside) else if (Files.exists(aside)) Files.move(aside, sst.toPath)
+      }
+      try readKept(spark, store) shouldBe Some(Some("kept"))
+      finally OpenIvmRocksDB.beforeSnapshotOpenHookForTesting = (_ => ())
+      opens shouldBe 2
+    }
+
+    it("reports corrupt state when an SST stays missing from an unchanged MANIFEST") {
+      val spark        = registrySpark("registry-sst-lost")
+      val (store, sst) = closedStoreWithSst(spark, "db.lost")
+      Files.move(sst.toPath, sst.toPath.resolveSibling(s"${sst.getName}.aside"))
+      var opens = 0
+      OpenIvmRocksDB.beforeSnapshotOpenHookForTesting = (_ => opens += 1)
+      val error =
+        try intercept[OpenIvmStateCorruptException](readKept(spark, store))
+        finally OpenIvmRocksDB.beforeSnapshotOpenHookForTesting = (_ => ())
+      error.getCause shouldBe a[RocksDBException]
+      error.getMessage should include(sst.getName.stripSuffix(".sst"))
+      opens shouldBe 2
     }
   }
 }
