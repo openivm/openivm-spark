@@ -634,11 +634,15 @@ refresh in three ways:
   once at the collected source versions and compared with the stored rows. The
   refresh writes only the rows that differ, with the reason `window_recompute_diff`.
   A single insert-only batch of a `ROW_NUMBER() = 1` view keeps its append path.
-- A view with a projected `CURRENT_DATE` flag or boundary that must first prove its
-  stored rows is computed at the new source versions instead of the previous ones.
-  Comparing those rows with the stored ones replaces both the proof and the repair,
-  with the reason `calendar_recompute_diff`. Stored rows that did not match the
-  definition are corrected, where the proof would have refused the refresh.
+- A view with a projected `CURRENT_DATE` flag or boundary is computed at the new
+  source versions if its stored rows must be proven first, or if its last repair
+  took more than 1.25 times as long as computing it. Without a recorded repair, it
+  is computed if that takes at most 120 seconds. Comparing those rows with the
+  stored ones replaces both the proof and the repair, with the reason
+  `calendar_recompute_diff`. Each refresh records its duration, so the view returns
+  to the repair once computing it takes longer. Stored rows that did not match the
+  definition are corrected and published as changes, where the proof would have
+  refused the refresh. Views that return floating-point sums keep their repair.
 - Any other window, joined-group or lookup repair stops once it has searched for
   its keys for as long as the load took. It then computes the view once, compares
   it with the stored rows and replaces the keys that differ.
