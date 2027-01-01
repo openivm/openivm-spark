@@ -91,8 +91,10 @@ class AppendStateSpec extends IvmParitySpecBase("append-state") with CdfMode {
       create(view, query)
       val reads = (1 to 3).map { day =>
         sql(s"INSERT INTO $src SELECT id AS k, id + ${day * 1024} AS v FROM range(1024)").collect()
-        val read = rowsRead { appendState(refresh(view)) shouldBe kind }
+        val before = mvDataVersion(view)
+        val read   = rowsRead { appendState(refresh(view)) shouldBe kind }
         assertMvCorrect(view, query.replace(options, ""))
+        changesSince(view, before) shouldBe 2048L
         read
       }
       withClue(s"$kind refresh input rows: $reads") {

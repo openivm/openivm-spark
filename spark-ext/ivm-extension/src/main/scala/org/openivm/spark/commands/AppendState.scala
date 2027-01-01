@@ -583,22 +583,16 @@ private[commands] object AppendState extends Logging {
     val on      = shape.keys.map(k => s"${column("t", k)} <=> ${column("s", k)}").mkString(" AND ")
     val matched = shape match {
       case r: Ranked =>
-        Some(
-          s"WHEN MATCHED AND (${ranksBefore(r.order)}) THEN UPDATE SET " +
-            columns.map(c => s"${quote(c)} = ${column("s", c)}").mkString(", ")
-        )
+        Some(ranksBefore(r.order) -> columns.map(c => s"${quote(c)} = ${column("s", c)}").mkString(", "))
       case g: Grouped =>
         val values = g.measures.collect { case (name, m) if m != GroupKey => name -> combined(name, m) }
         if (values.isEmpty) None
         else
           Some(
-            s"WHEN MATCHED AND NOT (${values.map { case (c, v) => s"($v) <=> ${column("t", c)}" }.mkString(" AND ")}) " +
-              s"THEN UPDATE SET ${values.map { case (c, v) => s"${quote(c)} = $v" }.mkString(", ")}"
+            s"NOT (${values.map { case (c, v) => s"($v) <=> ${column("t", c)}" }.mkString(" AND ")})" ->
+              values.map { case (c, v) => s"${quote(c)} = $v" }.mkString(", ")
           )
     }
-    // With deletion vectors Delta tests the null-safe ON condition again on null-padded rows, where an unmatched
-    // all-NULL key would match, as in WindowActiveKeys.replaceKeys. Only a result that holds such a key writes
-    // copy-on-write, which rewrites every file holding a key the MERGE matches, so the result is kept to look.
     val nullable = shape.keys.forall(k => rows.schema(k).nullable)
     val layout = shape.keys
       .filter(k =>
@@ -608,8 +602,9 @@ private[commands] object AppendState extends Logging {
         })
       )
       .take(1)
-    val cache = nullable || layout.nonEmpty
-    val kept  = if (cache) rows.persist(StorageLevel.MEMORY_AND_DISK) else rows
+    val smallTarget = MvCommandHelper.smallTargetWriteConf(spark, input.meta.location, "merge", Some(target))
+    val cache       = nullable || layout.nonEmpty || (smallTarget.nonEmpty && matched.nonEmpty)
+    val kept        = if (cache) rows.persist(StorageLevel.MEMORY_AND_DISK) else rows
     try {
       // A static target-only predicate lets Delta prune before matching. Use only partition columns that
       // participate in the null-safe key; a payload partition can differ between the old and new winner.
@@ -619,20 +614,32 @@ private[commands] object AppendState extends Logging {
           val keys = kept.select(layout.map(k => col(quote(k))): _*).distinct()
           WindowActiveKeys.literalPredicate(keys, layout, maxRows = 64, maxBytes = 8192, qualifier = "t.")
         }
+      val restricted = on + scope.fold("")(p => s" AND ($p)")
+      val assignments = matched.fold("") { case (condition, set) =>
+        s"WHEN MATCHED AND ($condition) THEN UPDATE SET $set "
+      }
       val sql =
-        s"MERGE INTO ${input.target} AS t USING ${quote(source)} AS s ON $on " +
-          scope.fold("")(p => s"AND ($p) ") + matched.fold("")(_ + " ") +
+        s"MERGE INTO ${input.target} AS t USING ${quote(source)} AS s ON $restricted $assignments" +
           s"WHEN NOT MATCHED THEN INSERT (${columns.map(quote).mkString(", ")}) " +
           s"VALUES (${columns.map(column("s", _)).mkString(", ")})"
-      val smallTarget = MvCommandHelper.smallTargetWriteConf(spark, input.meta.location, "merge", Some(target))
-      val overrides =
-        if (smallTarget.nonEmpty || !nullable) smallTarget
-        else if (!kept.where(shape.keys.map(k => col(quote(k)).isNull).reduce(_ && _)).isEmpty)
-          Map("spark.databricks.delta.merge.deletionVectors.persistent" -> "false")
-        else Map.empty[String, String]
       kept.createOrReplaceTempView(source)
-      try MvCommandHelper.withSessionConf(spark, overrides)(spark.sql(sql).collect())
-      finally spark.catalog.dropTempView(source)
+      try {
+        // A copy-only MERGE can leave no explicit CDC files, exposing unchanged file rows as deletes and inserts.
+        val hasUpdate = smallTarget.nonEmpty && matched.exists { case (condition, _) =>
+          val data = s"delta.${quote(input.meta.location)} VERSION AS OF ${target.version}"
+          !spark
+            .sql(s"SELECT 1 FROM $data AS t JOIN ${quote(source)} AS s ON $restricted WHERE $condition LIMIT 1")
+            .isEmpty
+        }
+        // Delta re-tests null-safe ON against null-padded rows when writing vectors.
+        val hasNull = !hasUpdate && nullable &&
+          !kept.where(shape.keys.map(k => col(quote(k)).isNull).reduce(_ && _)).isEmpty
+        val overrides =
+          if (hasUpdate) smallTarget
+          else if (hasNull) Map("spark.databricks.delta.merge.deletionVectors.persistent" -> "false")
+          else Map.empty[String, String]
+        MvCommandHelper.withSessionConf(spark, overrides)(spark.sql(sql).collect())
+      } finally spark.catalog.dropTempView(source)
     } finally if (cache) kept.unpersist()
     ()
   }
