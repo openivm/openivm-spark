@@ -961,7 +961,17 @@ The last case covers three shapes:
   `collect_set`.
 - A `LIMIT`, `OFFSET` or `tail`.
 
-Any of these is refused when its partition, grouping and ordering don't
+For a new `INCREMENTAL STRICT` view, CREATE, EXPLAIN CREATE and VALIDATE ONLY
+complete an ambiguous, order-sensitive `ROWS` window with a final `STRUCT(*)`
+when they can prove the result deterministic. This selects one order the
+original query already permitted, and rows identical in every observable field
+are interchangeable. The registered query includes the tie-breaker, so refresh
+and verification use the same order. Already-total orders, `RANK` and the
+other peer-sensitive functions, and `RANGE` frames stay as written, even when
+two functions share a named window. This does not rewrite existing views or
+change `AUTO` or `FULL`.
+
+Any remaining ambiguity is refused when its partition, grouping and ordering don't
 order its input rows totally. `RANK`, `DENSE_RANK`, `PERCENT_RANK`,
 `CUME_DIST`, aggregates over a `RANGE` frame or the whole partition, and
 sorted lists such as `sort_array(collect_set(...))` or
@@ -1237,9 +1247,11 @@ rows by that branch.
 `struct(*)` names the columns of the query's `FROM` clause. Spark rejects it
 in a query's own `ORDER BY` (list the columns instead) and, outside an
 aggregate function, in a `GROUP BY` query, so the engine suggests it only
-where it is valid. `MAP`, `VARIANT` and `INTERVAL` columns can't be ordered:
-select only the columns that the view needs before the window, then add the
-tiebreak.
+where it is valid. For a top-level `MAP` with exactly comparable, sortable keys
+and values, completion orders its entries both sorted and in their original
+sequence; NULL and empty maps remain distinct. If an input has no proven
+sortable representation, select only the columns the view needs before the
+window or provide a unique key.
 
 Rows can also tie because a view the query joins matches a row more than once.
 When the columns that would break the tie reach the output only through an
