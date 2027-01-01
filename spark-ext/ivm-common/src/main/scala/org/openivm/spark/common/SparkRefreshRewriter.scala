@@ -621,7 +621,7 @@ object SparkRefreshRewriter {
       (s"(?is)^\\(*\\s*(?:$s\\s*\\.\\s*($SqlColumnIdentifier)\\s*(?:<=>|=)\\s*$column|" +
         s"$column\\s*(?:<=>|=)\\s*$s\\s*\\.\\s*($SqlColumnIdentifier))\\s*\\)*$$").r
     }
-    val conjuncts = topLevelConjuncts(delete.condition)
+    val conjuncts = topLevelTerms(delete.condition, "AND")
     val pinned = conjuncts.flatMap(c => equality.findFirstMatchIn(c).map(m => Option(m.group(1)).getOrElse(m.group(2))))
     val keyed = pinned.size == conjuncts.size &&
       keys.forall(k => pinned.exists(p => resolver(stripBackticks(p), stripBackticks(k))))
@@ -631,9 +631,16 @@ object SparkRefreshRewriter {
     if (sourceNames.exists(c => generated.exists(resolver(c, _)))) return None
     val (markers, on, nullMarkers) = fromRows match {
       case Some(table) =>
-        // Each marker holds a stored row's columns, so it matches that row.
-        val rows =
-          s"(SELECT ${stored.mkString(", ")} FROM $table) $v LEFT SEMI JOIN ${delete.source} $d ON ${delete.condition}"
+        // Each marker holds a stored row's columns, so it matches that row. A disjunction, such as a FULL OUTER
+        // JOIN's two keys, is found one disjunct at a time: each is an equi-join, the disjunction a nested loop.
+        val pinnedRows = s"(SELECT ${stored.mkString(", ")} FROM $table) $v"
+        val rows = topLevelTerms(delete.condition, "OR") match {
+          case Seq(_) => s"$pinnedRows LEFT SEMI JOIN ${delete.source} $d ON ${delete.condition}"
+          case disjuncts =>
+            disjuncts
+              .map(c => s"EXISTS (SELECT 1 FROM ${delete.source} $d WHERE $c)")
+              .mkString(s"$pinnedRows\nWHERE ", "\nOR ", "")
+        }
         (
           s"SELECT DISTINCT ${(selected.map(_ => "NULL") ++ stored.map(c => s"$v.$c")).mkString(", ")}, true\nFROM $rows",
           stored.indices.map(i => s"$v.${stored(i)} <=> $d.${key(i)}").mkString(" AND "),
@@ -681,14 +688,14 @@ object SparkRefreshRewriter {
     Some(KeyedReplacement(sql, source, nullMarkers))
   }
 
-  private def topLevelConjuncts(condition: String): Seq[String] = {
+  private def topLevelTerms(condition: String, keyword: String): Seq[String] = {
     val parts = Vector.newBuilder[String]
     var from  = 0
-    var at    = findTopLevelSqlKeyword(condition, from, condition.length, "AND")
+    var at    = findTopLevelSqlKeyword(condition, from, condition.length, keyword)
     while (at.isDefined) {
       parts += condition.substring(from, at.get).trim
-      from = at.get + 3
-      at = findTopLevelSqlKeyword(condition, from, condition.length, "AND")
+      from = at.get + keyword.length
+      at = findTopLevelSqlKeyword(condition, from, condition.length, keyword)
     }
     (parts += condition.substring(from).trim).result()
   }
@@ -2318,7 +2325,7 @@ object SparkRefreshRewriter {
       val withAliasFixup     = withExceptExpanded.map(s => fixMergeAliasRefs(s, mvName))
       val withDedupedSource  = withAliasFixup.map(s => deduplicateNullSafeMergeSource(s, mvName))
       val withSemiJoinRewrite =
-        withDedupedSource.map(s => rewriteRecomputeWhereExistsAsAffectedKeysJoin(s))
+        withDedupedSource.map(s => splitFullOuterKeyProbe(rewriteRecomputeWhereExistsAsAffectedKeysJoin(s)))
       // These final passes preserve output order and cardinality.
       val withPublishedSnapshotReuse =
         if (reusePublishedSnapshotForCascade)
@@ -6520,6 +6527,21 @@ object SparkRefreshRewriter {
         s"$head$dedupedSource AS $usingAlias ON $onPredicate$whenBody"
     }
   }
+
+  // A FULL OUTER projection program selects the recomputed rows of each affected key by either join key. One EXISTS
+  // per key is an equi-join; the disjunction inside one EXISTS can only run as a nested loop over every row.
+  private val FullOuterKeyProbe =
+    ("(?is)\\bEXISTS\\s*\\(\\s*SELECT\\s+1\\s+FROM\\s+openivm_affected\\s+WHERE\\s+" +
+      "_k\\s*<=>\\s*openivm_left_key\\s+OR\\s+_k\\s*<=>\\s*openivm_right_key\\s*\\)").r
+
+  private[common] def splitFullOuterKeyProbe(stmt: String): String =
+    FullOuterKeyProbe.replaceAllIn(
+      stmt,
+      java.util.regex.Matcher.quoteReplacement(
+        "(EXISTS (SELECT 1 FROM openivm_affected WHERE _k <=> openivm_left_key) OR " +
+          "EXISTS (SELECT 1 FROM openivm_affected WHERE _k <=> openivm_right_key))"
+      )
+    )
 
   /** Rewrites a recompute-INSERT MERGE whose source body filters via
     * `WHERE EXISTS (SELECT 1 FROM <ref> _d WHERE _d.<col> IS NOT DISTINCT FROM
