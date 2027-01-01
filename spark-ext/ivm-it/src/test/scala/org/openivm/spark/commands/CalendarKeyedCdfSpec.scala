@@ -1036,7 +1036,7 @@ class CalendarKeyedCdfSpec extends IvmParitySpecBase("calendar-keyed") with CdfM
       captured,
       clock,
       durableGroups = true,
-      createDefinition = Some(analyzed)
+      definition = Some(analyzed)
     )
     val target = DeltaLog.forTable(spark, new Path(meta.location)).update()
     ExactTextCdf.forgetProofsForTesting()
