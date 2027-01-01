@@ -44,10 +44,14 @@ class PendingCreateReceiptSpec extends ColdCreateProofFixture {
       orphaned should not be empty
       spark.sql(s"CREATE TABLE $view USING DELTA LOCATION '$path'")
       spark.sql(s"INSERT INTO ${ColdCreateProof.source(directory)} VALUES (8)")
+      spark.conf.set("spark.sql.files.maxRecordsPerFile", "1")
+      spark.conf.set("spark.databricks.delta.autoCompact.enabled", "true")
+      spark.conf.set("spark.databricks.delta.autoCompact.minNumFiles", "2")
       spark.sql(ddl(directory)).collect()
       val filled = DeltaTableVersion.requireSnapshot(spark, path)
       filled.metadata.id shouldBe old.metadata.id
       filled.version shouldBe 1L
+      filled.numOfFiles shouldBe 2L
       orphaned.foreach { file =>
         fs.exists(file) shouldBe true
         filled.allFiles.filter(s"path = '${file.getName}'").isEmpty shouldBe true
