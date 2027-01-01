@@ -134,6 +134,70 @@ class StrictWindowIdentitySpec extends IvmParitySpecBase("strict-window-identity
     MvCatalog.lookupReadOnly(spark, cmd.name) shouldBe None
   }
 
+  it("reuses the frozen order after an unread Delta column is added ahead of the ordering fields") {
+    sql("CREATE TABLE swi_evolve (k INT, t INT, v INT) USING DELTA")
+    sql("INSERT INTO swi_evolve VALUES (1,1,4),(1,1,2)")
+    val body = "SELECT k,t,v FROM (SELECT *,ROW_NUMBER() OVER(PARTITION BY k ORDER BY t) rn FROM swi_evolve) r WHERE rn=1"
+    val tail = s"swi_evolve_mv REFRESH POLICY INCREMENTAL STRICT AS $body"
+    sql("CREATE MATERIALIZED VIEW IF NOT EXISTS " + tail)
+    def meta = MvCatalog.lookupReadOnly(spark, TableIdentifier("swi_evolve_mv")).get
+    val frozen = meta.querySql
+    val initial = DeltaTableVersion.requireSnapshot(spark, meta.location)
+    sql("ALTER TABLE swi_evolve ADD COLUMNS (extra INT FIRST)")
+    sql("ALTER TABLE swi_evolve ALTER COLUMN v FIRST")
+    sql("EXPLAIN CREATE MATERIALIZED VIEW " + tail).head().getString(0) should include("\"eligible\":true")
+    sql("CREATE MATERIALIZED VIEW IF NOT EXISTS " + tail).head().getAs[String]("outcome") shouldBe "create_already_exists"
+    sql("CREATE OR REPLACE MATERIALIZED VIEW " + tail)
+    meta.querySql shouldBe frozen
+    DeltaTableVersion.requireSnapshot(spark, meta.location).metadata.id shouldBe initial.metadata.id
+    assertMvCorrect("swi_evolve_mv", "SELECT * FROM VALUES (1,1,2) v(k,t,v)")
+  }
+
+  it("does not evaluate a pruned ANSI cast just to choose among peers") {
+    sql("CREATE TABLE swi_dead (k INT, t INT, v INT) USING DELTA")
+    sql("INSERT INTO swi_dead VALUES (1,1,4),(1,1,2)")
+    MvCommandHelper.withSessionConf(spark, Map("spark.sql.ansi.enabled" -> "true")) {
+      val body = "SELECT k,t,v FROM (SELECT *,row_number() OVER(PARTITION BY k ORDER BY t) rn FROM " +
+        "(SELECT k,t,v,cast(concat('X',v) AS INT) unused FROM swi_dead) z) r WHERE rn=1"
+      sql(s"CREATE MATERIALIZED VIEW swi_dead_mv REFRESH POLICY INCREMENTAL STRICT AS $body")
+      assertMvCorrect("swi_dead_mv", "SELECT * FROM VALUES (1,1,2) v(k,t,v)")
+    }
+  }
+
+  it("does not complete an order using lossy array or collated-string comparisons") {
+    sql("CREATE TABLE swi_lossy (k INT, t INT, v STRING) USING DELTA")
+    def body(value: String) = "SELECT k,t,x FROM (SELECT *,ROW_NUMBER() OVER(PARTITION BY k ORDER BY t) rn FROM " +
+      s"(SELECT k,t,$value AS x FROM swi_lossy) z) r WHERE rn=1"
+    val collations = if (spark.version.startsWith("4.")) Seq("v COLLATE UTF8_LCASE", "v COLLATE UTF8_BINARY_RTRIM") else Nil
+    (Seq("array(cast(v AS DOUBLE))", "named_struct('a',array(cast(v AS FLOAT)))") ++ collations).foreach { value =>
+      val query = body(value)
+      withClue(value) {
+        StrictWindowOrder.complete(spark, query, policy) shouldBe query
+        TieOrder.findings(spark, sql(query).queryExecution.analyzed).map(_.code) should contain(TieOrder.WindowCode)
+      }
+    }
+  }
+
+  it("keeps the same observable zero signs through an incremental and a full refresh on reversed input") {
+    sql("CREATE TABLE swi_zero (k INT, t INT, v STRING) USING DELTA")
+    def write(rows: String): Unit = {
+      sql("INSERT OVERWRITE swi_zero SELECT /*+ COALESCE(1) */ * FROM VALUES " + rows + " z(k,t,v)")
+      ()
+    }
+    write("(1,1,'-0.0'),(1,1,'0.0'),(2,1,'-0.0'),(2,1,'0.0')")
+    val body = "SELECT k,t,x,s FROM (SELECT *,row_number() OVER(PARTITION BY k ORDER BY t) rn FROM " +
+      "(SELECT k,t,IF(k=2,0D,cast(v AS DOUBLE)) x, named_struct('value',cast(v AS FLOAT)) s FROM swi_zero) z) r WHERE rn=1"
+    sql("CREATE MATERIALIZED VIEW swi_zero_mv REFRESH POLICY INCREMENTAL STRICT AS " + body)
+    def signs() = sql("SELECT k, CAST(x AS STRING), CAST(s.value AS STRING) FROM swi_zero_mv ORDER BY k").collect().toSeq
+    val expected = Seq(org.apache.spark.sql.Row(1, "-0.0", "-0.0"), org.apache.spark.sql.Row(2, "0.0", "-0.0"))
+    signs() shouldBe expected
+    write("(1,1,'0.0'),(1,1,'-0.0'),(2,1,'0.0'),(2,1,'-0.0')")
+    sql("REFRESH MATERIALIZED VIEW swi_zero_mv")
+    signs() shouldBe expected
+    sql("REFRESH MATERIALIZED VIEW swi_zero_mv FULL")
+    signs() shouldBe expected
+  }
+
   it("does not adopt a stamped Delta load from a matching client hash alone") {
     val key  = MaterializedViewLifecycle.QueryHashKey
     val hash = "0123456789abcdef0123456789abcdef"

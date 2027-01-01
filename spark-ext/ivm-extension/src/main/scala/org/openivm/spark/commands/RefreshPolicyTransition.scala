@@ -651,7 +651,7 @@ private[commands] object RefreshPolicyTransition {
       val varying = MvDeterminism
         .varyingExpressions(clocked.fold(plan)(_.plan.frozen))
         .filterNot(e => bound && MvDeterminism.isTimeDependent(e))
-      val memo = new UniqueKeys.Memo
+      val memo = new UniqueKeys.Memo(storedMapOrder = true)
       // REFRESH of a backed view runs its restored initial load, not the definition, so its window must be taken out
       // of both. One that keeps hidden ordinal keys takes it out of the restored load alone, which carries them.
       val restored = meta.properties

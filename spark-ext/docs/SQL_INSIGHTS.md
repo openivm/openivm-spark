@@ -45,7 +45,8 @@ OPENIVM INSIGHTS END REQUEST 'request-42' STATUS FAILED
 `END` does not wait for Spark's listeners. When they lag, it returns and the request
 becomes terminal in the background, within about 5 seconds and with the metrics that
 arrived by then. Repeat `SHOW OPENIVM INSIGHTS` until `terminal` is true to read them.
-`RELEASE` right after `END` is allowed and discards them.
+`RELEASE` right after `END` is allowed and discards them; the request ID can be used
+again once the request would have become terminal.
 
 The failure fields accept only short identifier characters, not exception
 messages or SQL. `BEGIN` reserves the capture before model SQL and sets the

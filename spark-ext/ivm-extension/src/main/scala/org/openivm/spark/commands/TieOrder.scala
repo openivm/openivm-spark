@@ -118,7 +118,7 @@ import org.apache.spark.sql.types.{
   YearMonthIntervalType
 }
 import org.apache.spark.unsafe.types.{CalendarInterval, UTF8String}
-import org.openivm.spark.common.{MvCatalog, MvMetadata, MvProjectionSource}
+import org.openivm.spark.common.{FloatingPointBits, MvCatalog, MvMetadata, MvProjectionSource, UsedAttributes}
 
 import scala.collection.mutable
 import scala.jdk.CollectionConverters._
@@ -160,8 +160,16 @@ private[commands] object TieOrder {
     keys.registerCtes(inlined)
     // Beside a partitioned window, a STRICT refresh renumbers rows over all rows only by plain columns.
     val plainOnly = WindowPartitionKeys.partitioned(inlined)
+    lazy val live = UsedAttributes(inlined)
     (inlined.collectWithSubqueries {
-      case window: Window if first(window)          => windowFinding(window, keys, plainOnly).toSeq
+      case window: Window if first(window) =>
+        windowFinding(
+          window,
+          keys,
+          plainOnly, {
+            if (memo.storedMapOrder) Some(live) else None
+          }
+        ).toSeq
       case aggregate: Aggregate if first(aggregate) => aggregateFindings(aggregate, keys)
       case limit: GlobalLimit if first(limit) =>
         limitFinding(s"LIMIT ${limit.limitExpr.sql}", limit.child, keys).toSeq
@@ -233,50 +241,66 @@ private[commands] object TieOrder {
     case _                                                                      => false
   }
 
-  private def windowFinding(window: Window, keys: UniqueKeys, plainOnly: Boolean): Option[Finding] = {
+  private def windowFinding(
+      window: Window,
+      keys: UniqueKeys,
+      plainOnly: Boolean,
+      live: => Option[Set[ExprId]]
+  ): Option[Finding] = {
     val functions = window.windowExpressions.flatMap(_.collect { case w: WindowExpression if tieSensitive(w) => w })
     if (functions.isEmpty) return None
     val text     = new Text(window.child)
     val ordering = window.partitionSpec ++ window.orderSpec.map(_.child)
     val star     = UniqueKeys.starInScope(window.child) && !(plainOnly && window.partitionSpec.isEmpty)
-    keys.gap(window.child, ordering, star).map { gap =>
-      val tie =
-        if (ordering.isEmpty) "can read a partition's rows in any order"
-        else s"orders rows that tie on (${ordering.map(text(_)).mkString(", ")}) either way"
-      val problem  = s"${described(window, functions, text)} $tie, so the same input can produce different rows."
-      val siblings = UniqueKeys.windowColumns(window.child)
-      // Spark names a window call written inside an expression `_weN`, which no query can name: show the call.
-      val internal = UniqueKeys.windowCalls(window.child).map { case (name, call) => name -> text(call) }
-      val fix = gap.terms match {
-        case Some(terms) if window.orderSpec.isEmpty =>
-          s"Order it: ORDER BY ${terms.mkString(", ")} ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING."
-        case Some(terms) if terms.exists(internal.contains) =>
-          s"${terms.flatMap(internal.get).mkString(", ")} is another window of this SELECT, which its ORDER BY " +
-            "can't name. Compute it as a column in a subquery, then append that column to this window's ORDER BY " +
-            "in the outer query."
-        case Some(terms) if terms.exists(siblings) =>
-          val named = terms.filter(siblings).mkString(", ")
-          s"$named comes from another window of this SELECT, which its ORDER BY can't name. Compute $named in a " +
-            s"subquery, then order this window by ${(window.orderSpec.map(text.order) ++ terms).mkString(", ")} " +
-            "in the outer query."
-        case Some(terms) =>
-          keys.declarable(window.child, ordering, star, gap.columns) match {
-            case Some(views) =>
-              val declarations = views.map { case (id, key) =>
-                s"${MvColumnContract.declaration(key)} on ${TableIdentifier(id.table, id.database).quotedString}"
-              }
-              s"Rows tie only where a view this query joins matches a row more than once, and " +
-                s"${terms.mkString(", ")} reach the output only through an expression. Declare the key each of " +
-                "those views is joined on in its TBLPROPERTIES, which its CREATE and every refresh check: " +
-                s"${declarations.mkString("; ")}."
-            case None =>
-              s"Append ${terms.mkString(", ")} to its ORDER BY: " +
-                s"ORDER BY ${(window.orderSpec.map(text.order) ++ terms).mkString(", ")}."
-          }
-        case None => gap.unorderableAdvice("this window", "struct(*)")
+    keys
+      .gap(window.child, ordering, star)
+      .filterNot { _ =>
+        // A widened SELECT * below the window can carry a new, unread source field. Ignore it only if
+        // the original order still covers every attribute that any consumer or operator observes.
+        live.exists { used =>
+          val needed = window.child.output.filter(a => used(a.exprId))
+          needed.nonEmpty && needed.size < window.child.output.size &&
+          keys.gap(window.child, ordering, star = false, needed).isEmpty
+        }
       }
-      Finding(WindowCode, s"$problem $fix")
-    }
+      .map { gap =>
+        val tie =
+          if (ordering.isEmpty) "can read a partition's rows in any order"
+          else s"orders rows that tie on (${ordering.map(text(_)).mkString(", ")}) either way"
+        val problem  = s"${described(window, functions, text)} $tie, so the same input can produce different rows."
+        val siblings = UniqueKeys.windowColumns(window.child)
+        // Spark names a window call written inside an expression `_weN`, which no query can name: show the call.
+        val internal = UniqueKeys.windowCalls(window.child).map { case (name, call) => name -> text(call) }
+        val fix = gap.terms match {
+          case Some(terms) if window.orderSpec.isEmpty =>
+            s"Order it: ORDER BY ${terms.mkString(", ")} ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING."
+          case Some(terms) if terms.exists(internal.contains) =>
+            s"${terms.flatMap(internal.get).mkString(", ")} is another window of this SELECT, which its ORDER BY " +
+              "can't name. Compute it as a column in a subquery, then append that column to this window's ORDER BY " +
+              "in the outer query."
+          case Some(terms) if terms.exists(siblings) =>
+            val named = terms.filter(siblings).mkString(", ")
+            s"$named comes from another window of this SELECT, which its ORDER BY can't name. Compute $named in a " +
+              s"subquery, then order this window by ${(window.orderSpec.map(text.order) ++ terms).mkString(", ")} " +
+              "in the outer query."
+          case Some(terms) =>
+            keys.declarable(window.child, ordering, star, gap.columns) match {
+              case Some(views) =>
+                val declarations = views.map { case (id, key) =>
+                  s"${MvColumnContract.declaration(key)} on ${TableIdentifier(id.table, id.database).quotedString}"
+                }
+                s"Rows tie only where a view this query joins matches a row more than once, and " +
+                  s"${terms.mkString(", ")} reach the output only through an expression. Declare the key each of " +
+                  "those views is joined on in its TBLPROPERTIES, which its CREATE and every refresh check: " +
+                  s"${declarations.mkString("; ")}."
+              case None =>
+                s"Append ${terms.mkString(", ")} to its ORDER BY: " +
+                  s"ORDER BY ${(window.orderSpec.map(text.order) ++ terms).mkString(", ")}."
+            }
+          case None => gap.unorderableAdvice("this window", "struct(*)")
+        }
+        Finding(WindowCode, s"$problem $fix")
+      }
   }
 
   /** Window `functions` as the query wrote them, with the window they share: `row_number() OVER (ORDER BY t)`. */
@@ -658,7 +682,24 @@ private[commands] final class UniqueKeys(
     }
     val expanded = ordering.flatMap(expand)
     val ids      = expanded.collect { case a: Attribute => a.exprId }.toSet
-    val fixed    = Try(determined(plain, ids)).getOrElse(Fixed.of(input.output.filter(a => ids(a.exprId))))
+    val equal    = Try(determined(plain, ids)).getOrElse(Fixed.of(input.output.filter(a => ids(a.exprId))))
+    def path(e: Expression): Option[(ExprId, List[Int])] = e match {
+      case a: Attribute      => Some(a.exprId -> Nil)
+      case g: GetStructField => path(g.child).map { case (id, parts) => id -> (g.ordinal :: parts) }
+      case _                 => None
+    }
+    val bits = expanded.flatMap(FloatingPointBits.input).flatMap(path).toSet
+    def covered(id: ExprId, parts: List[Int], t: DataType): Boolean = t match {
+      case DoubleType | FloatType => bits(id -> parts)
+      case s: StructType          => s.fields.indices.forall(i => covered(id, i :: parts, s(i).dataType))
+      case other                  => exact(other)
+    }
+    val fixed =
+      if (bits.isEmpty) equal
+      else
+        equal ++ Fixed.same(input.output.filter { a =>
+          ids(a.exprId) && covered(a.exprId, Nil, a.dataType)
+        })
     val tied = fixed.pinned.orElse[Expression, Boolean] {
       case e if expanded.exists(sameValue(_, e)) => exact(e.dataType)
     }

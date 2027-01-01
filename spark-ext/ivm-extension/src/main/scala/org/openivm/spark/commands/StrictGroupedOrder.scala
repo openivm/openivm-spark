@@ -14,7 +14,7 @@ import scala.collection.mutable
 private[commands] object StrictGroupedOrder {
   import StrictWindowOrder.{normalized, Source, Span}
 
-  final case class Edit(at: Span, text: String, key: String)
+  final case class Edit(at: Span, text: String, key: String, columns: Seq[String])
   final case class Result(sql: String, edits: Seq[Edit]) {
     val offsets: Set[Int] = edits.map(_.at.start).toSet
     // Windows keep their original authored offsets even when a grouped call earlier in the text grew.
@@ -83,7 +83,7 @@ private[commands] object StrictGroupedOrder {
 
   private def quoted(s: String): String = "`" + s.replace("`", "``") + "`"
 
-  def inspect(spark: SparkSession, sql: String, forced: Option[Set[Int]]): Result = {
+  def inspect(spark: SparkSession, sql: String, forced: Option[Set[Int]], saved: Map[Int, Seq[String]]): Result = {
     val unchanged = Result(sql, Nil)
     if (forced.exists(_.isEmpty)) return unchanged
     val src = new Source(sql)
@@ -122,6 +122,8 @@ private[commands] object StrictGroupedOrder {
                 args <- parsed.get(at)
                 if forced.fold(TieOrder.aggregateGap(a, c, keys).nonEmpty)(_(at.start))
                 if (fn.children ++ c.filter).forall(e => e.deterministic && !SubqueryExpression.hasSubquery(e))
+                fields = saved.getOrElse(at.start, suffix)
+                if fields.distinct == fields && fields.toSet == suffix.toSet && fields.size == cols.size
               } yield {
                 val value = fn.children.head
                 val (high, rank, skipValue) = fn match {
@@ -134,13 +136,14 @@ private[commands] object StrictGroupedOrder {
                 val guard = rank.orElse(if (skipValue) Some(value) else None)
                 val test  = guard.map(IsNotNull(_))
                 val keep  = (c.filter.toSeq ++ test).reduceOption(And)
-                val order = CreateStruct(rank.toSeq ++ cols)
+                val byName = suffix.zip(cols).toMap
+                val order = CreateStruct(rank.toSeq ++ fields.map(byName))
                 val name  = if (high) "MAX_BY" else "MIN_BY"
-                val key   = (args.rank.toSeq ++ suffix).mkString("STRUCT(", ", ", ")")
+                val key   = (args.rank.toSeq ++ fields).mkString("STRUCT(", ", ", ")")
                 val cond  = args.rank.orElse(if (skipValue) Some(args.value) else None).map(g => s"($g) IS NOT NULL")
                 val filters = args.filter.map(p => s"($p)").toSeq ++ cond
                 val where = if (filters.isEmpty) "" else filters.mkString(" FILTER (WHERE ", " AND ", ")")
-                edits += Edit(at, s"$name(${args.value}, $key)$where", key)
+                edits += Edit(at, s"$name(${args.value}, $key)$where", key, fields)
                 c.copy(aggregateFunction = if (high) MaxBy(value, order) else MinBy(value, order), filter = keep)
               }
               targets.getOrElse(c)

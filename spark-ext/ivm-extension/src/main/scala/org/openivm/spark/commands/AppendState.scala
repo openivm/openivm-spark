@@ -8,6 +8,7 @@ import org.apache.spark.sql.catalyst.expressions.{
   Alias,
   Ascending,
   Attribute,
+  Cast,
   CreateNamedStruct,
   EqualNullSafe,
   EqualTo,
@@ -19,7 +20,9 @@ import org.apache.spark.sql.catalyst.expressions.{
   NamedExpression,
   NullsFirst,
   RowNumber,
+  Sha2,
   SortOrder,
+  StructsToJson,
   SubqueryExpression,
   WindowExpression
 }
@@ -49,9 +52,21 @@ import org.apache.spark.sql.catalyst.plans.logical.{
   Window
 }
 import org.apache.spark.sql.delta.Snapshot
-import org.apache.spark.sql.functions.{col, lit, raise_error, when}
+import org.apache.spark.sql.functions.{
+  abs,
+  col,
+  floor,
+  lit,
+  log2,
+  max,
+  min,
+  percentile_approx,
+  raise_error,
+  signum,
+  when
+}
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
-import org.apache.spark.sql.types.{ByteType, IntegerType, LongType, ShortType, StringType}
+import org.apache.spark.sql.types.{BinaryType, ByteType, IntegerType, LongType, ShortType, StringType}
 import org.apache.spark.storage.StorageLevel
 import org.openivm.spark.common.{FeatureGate, RefreshTypeCode, TempViewSql}
 
@@ -77,6 +92,11 @@ private[commands] object AppendState extends Logging {
   val Step = "append_state"
 
   private val mapper = new ObjectMapper()
+
+  private val MaxRanges = 64
+
+  // Below this many files a merge reads the whole view sooner than it finds the ranges that bound it.
+  private val MinBoundedFiles = 64L
 
   /** How a stored column of a grouped view takes its new value from its stored row and the appended rows' group. */
   private sealed trait Measure
@@ -107,7 +127,8 @@ private[commands] object AppendState extends Logging {
       root: LogicalPlan,
       input: LogicalPlan,
       keys: Seq[String],
-      order: Seq[(Term, SortOrder)]
+      order: Seq[(Term, SortOrder)],
+      hashed: Seq[String]
   ) extends Kept {
     def name: String = "ranked"
   }
@@ -363,7 +384,40 @@ private[commands] object AppendState extends Logging {
       }
       derived = definitions(w.child)
       order <- all(w.orderSpec)(o => term(o.child, exposed, derived).map(_ -> o).toRight("order_not_reconstructible"))
-    } yield Ranked(root, w.child, keys, order)
+    } yield Ranked(root, w.child, keys, order, hashed(w.partitionSpec, exposed, derived))
+
+  /** The stored integers that rows with equal keys share, because a key is the SHA-2 of a struct's JSON that holds
+    * them. Only integers: JSON renders different malformed text, and timestamps within a millisecond, alike.
+    */
+  private def hashed(
+      keys: Seq[Expression],
+      stored: Map[ExprId, String],
+      derived: Map[ExprId, Expression]
+  ): Seq[String] = {
+    @scala.annotation.tailrec
+    def origin(id: ExprId): ExprId = derived.get(id) match {
+      case Some(a: Attribute) => origin(a.exprId)
+      case _                  => id
+    }
+    def defined(e: Expression): Expression = e match {
+      case a: Attribute => derived.getOrElse(origin(a.exprId), a)
+      case other        => other
+    }
+    val columns = stored.map { case (id, name) => origin(id) -> name }
+    keys
+      .map(defined)
+      .collect {
+        case Sha2(bytes: Cast, Literal(224 | 256 | 384 | 512, IntegerType)) if bytes.dataType == BinaryType =>
+          defined(bytes.child)
+      }
+      .collect { case json: StructsToJson => json.child }
+      // A repeated name leaves open which field a rendered value belongs to when NULL fields are left out.
+      .collect { case s: CreateNamedStruct if s.names.distinct.size == s.names.size => s.valExprs }
+      .flatten
+      .collect { case a: Attribute if integral(a) => columns.get(origin(a.exprId)) }
+      .flatten
+      .distinct
+  }
 
   private def integral(e: Expression): Boolean = e.dataType match {
     case ByteType | ShortType | IntegerType | LongType => true
@@ -576,6 +630,38 @@ private[commands] object AppendState extends Logging {
     }
   }
 
+  /** A predicate on the view's `column` that holds for every value it has in `rows`: a few ranges, split at the widest
+    * gaps. Values are bucketed by their distance from the median on a logarithmic scale, so one value far from the
+    * others doesn't widen the ranges around them.
+    */
+  private def within(rows: DataFrame, column: String): String = {
+    val value    = col(quote(column))
+    val target   = s"t.${quote(column)}"
+    val median   = rows.agg(percentile_approx(value, lit(0.5), lit(100)).cast("double")).head()
+    val distance = value.cast("double") - lit(if (median.isNullAt(0)) 0d else median.getDouble(0))
+    val found = rows
+      .groupBy((signum(distance) * floor(log2(abs(distance) + 1) * MaxRanges)).as("bucket"))
+      .agg(min(value), max(value))
+      .collect()
+    val (none, held) = found.partition(_.isNullAt(1))
+    val spans        = held.map(r => (r.getAs[Number](1).longValue, r.getAs[Number](2).longValue)).sorted
+    val splits =
+      spans.indices.drop(1).sortBy(i => BigInt(spans(i - 1)._2) - spans(i)._1).take(MaxRanges - 1).toSet
+    val ranges = spans.indices.foldLeft(Vector.empty[(Long, Long)]) { (done, i) =>
+      if (i == 0 || splits(i)) done :+ spans(i) else done.init :+ (done.last._1 -> spans(i)._2)
+    }
+    // A literal of the column's own type: a cast would keep Delta from comparing it with a file's statistics.
+    def literal(v: Long): String = (rows.schema(column).dataType match {
+      case ByteType    => Literal(v.toByte)
+      case ShortType   => Literal(v.toShort)
+      case IntegerType => Literal(v.toInt)
+      case _           => Literal(v)
+    }).sql
+    val terms = ranges.map { case (lo, hi) => s"($target >= ${literal(lo)} AND $target <= ${literal(hi)})" } ++
+      none.headOption.map(_ => s"$target IS NULL")
+    if (terms.isEmpty) "false" else terms.mkString(" OR ")
+  }
+
   /** One MERGE of the appended rows' result, `rows`, into the view: a new key is inserted, and a stored key keeps its
     * row unless the appended rows change it.
     */
@@ -605,19 +691,25 @@ private[commands] object AppendState extends Logging {
         })
       )
       .take(1)
+    val shared = shape match {
+      case r: Ranked if r.hashed.nonEmpty && target.checksumOpt.fold(target.numOfFiles)(_.numFiles) > MinBoundedFiles =>
+        r.hashed.take(2)
+      case _ => Nil
+    }
     val smallTarget = MvCommandHelper.smallTargetWriteConf(spark, input.meta.location, "merge", Some(target))
-    val cache       = nullable || layout.nonEmpty || (smallTarget.nonEmpty && matched.nonEmpty)
+    val cache       = nullable || layout.nonEmpty || shared.nonEmpty || (smallTarget.nonEmpty && matched.nonEmpty)
     val kept        = if (cache) rows.persist(StorageLevel.MEMORY_AND_DISK) else rows
     try {
       // A static target-only predicate lets Delta prune before matching. Use only partition columns that
-      // participate in the null-safe key; a payload partition can differ between the old and new winner.
+      // participate in the null-safe key, or integers that equal keys prove equal; a payload partition can differ
+      // between the old and new winner.
       val scope =
         if (layout.isEmpty) None
         else {
           val keys = kept.select(layout.map(k => col(quote(k))): _*).distinct()
           WindowActiveKeys.literalPredicate(keys, layout, maxRows = 64, maxBytes = 8192, qualifier = "t.")
         }
-      val restricted = on + scope.fold("")(p => s" AND ($p)")
+      val restricted = (on +: (scope ++ shared.map(within(kept, _))).map(p => s"($p)").toSeq).mkString(" AND ")
       val assignments = matched.fold("") { case (condition, set) =>
         s"WHEN MATCHED AND ($condition) THEN UPDATE SET $set "
       }
