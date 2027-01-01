@@ -12,6 +12,8 @@ import org.openivm.spark.common.{
   CdfChangePropagation,
   CdfWatermarkCatalog,
   ChangeBatch,
+  ChangeFeedMode,
+  ChangePropagationFactory,
   ChangeWatermark,
   DeltaCommitClassifier,
   DeltaSourcePolicy,
@@ -483,6 +485,15 @@ private[commands] object RefreshCommitEvidence extends Logging {
       val until = runs.lift(index + 1).fold(through + 1L)(_.head._1)
       commits.collect { case (version, _) if version > runs(index).last._1 && version < until => version }
     }
+    val ordinaryCdf = !meta.properties.contains(DeltaSourcePolicy.Property) &&
+      ChangePropagationFactory.forSession(spark).mode == ChangeFeedMode.Cdf
+    def sourceHistory(cut: Map[String, Long]): Map[String, String] =
+      cut.iterator.flatMap { case (source, version) =>
+        DeltaTableVersion.deltaLogOption(spark, source).iterator.flatMap { log =>
+          SourceHistory.record(source, StatementSnapshots.latest(log), version)
+        }
+      }.toMap
+
     // The states a run's successor can have started from: the run's last refresh published one of its own commit
     // versions, or of the maintenance commits after them, together with the end of each interval it consumed.
     def published(start: Start, run: Seq[(Long, Map[String, String])], maintained: Seq[Long]): Seq[Start] = {
@@ -501,8 +512,21 @@ private[commands] object RefreshCommitEvidence extends Logging {
             val properties = start.state.properties ++ MvMetadata.changeWatermarkProperties(consumed.map {
               case (source, end) => source -> ChangeWatermark.DeltaVersion(end)
             }.toMap)
-            versions.map { version =>
-              Start(start.state.copy(lastVersion = version, properties = properties), start.from ++ consumed)
+            val cut                  = start.from ++ consumed
+            lazy val sourceWitnesses = Try(sourceHistory(cut)).toOption
+            versions.flatMap { version =>
+              val saved = Start(start.state.copy(lastVersion = version, properties = properties), cut)
+              if (!ordinaryCdf) Seq(saved)
+              else {
+                val target = Try(SourceHistory.recordTarget(head, version)).toOption.filter(_.nonEmpty)
+                // Adoption republishes the target history only; a normally finalized refresh records both.
+                Seq(saved) ++ target.toSeq.flatMap { history =>
+                  val adopted = saved.copy(state = saved.state.copy(properties = properties ++ history))
+                  Seq(adopted) ++ sourceWitnesses.map(sources =>
+                    adopted.copy(state = adopted.state.copy(properties = adopted.state.properties ++ sources))
+                  )
+                }
+              }
             }
           }
         case _ => Seq.empty
@@ -554,23 +578,23 @@ private[commands] object RefreshCommitEvidence extends Logging {
           .filter(_.nonEmpty)
           .flatMap { moved =>
             val advanced = start.copy(from = start.from ++ moved)
-            if (start.state.properties.contains(DeltaSourcePolicy.Property)) Iterator.single(advanced)
-            else {
-              // Ordinary CDF can publish both the committed cut and its source-history witnesses without writing rows.
-              val history = moved.flatMap { case (source, version) =>
-                DeltaTableVersion.deltaLogOption(spark, source).toSeq.flatMap { log =>
-                  SourceHistory.record(source, StatementSnapshots.latest(log), version)
-                }
-              }
-              if (history.size != moved.size) Iterator.single(advanced)
-              else {
-                val progress = MvMetadata.changeWatermarkProperties(moved.map { case (source, version) =>
-                  source -> ChangeWatermark.DeltaVersion(version)
-                }.toMap)
-                val properties = start.state.properties ++ progress ++ history
-                Iterator(advanced, advanced.copy(state = start.state.copy(properties = properties)))
-              }
-            }
+            // Ordinary CDF can publish both the committed cut and its source-history witnesses without writing rows.
+            Iterator.single(advanced) ++ (if (!ordinaryCdf) Iterator.empty
+                                          else {
+                                            val history =
+                                              Try(sourceHistory(moved.toMap)).getOrElse(Map.empty[String, String])
+                                            if (history.size != moved.size) Iterator.empty
+                                            else {
+                                              val progress = MvMetadata.changeWatermarkProperties(moved.map {
+                                                case (source, version) =>
+                                                  source -> ChangeWatermark.DeltaVersion(version)
+                                              }.toMap)
+                                              val properties = start.state.properties ++ progress ++ history
+                                              Iterator.single(
+                                                advanced.copy(state = start.state.copy(properties = properties))
+                                              )
+                                            }
+                                          })
           }
     }
     val chained = runs.zipWithIndex.foldLeft(Option(Seq(Start(meta, cursors)))) {
