@@ -1304,6 +1304,11 @@ ranking can be NULL, the suggested fix keeps those rows out with
 branch, such as `CASE WHEN active THEN struct(updated_at, status) END`, ranks
 rows by that branch.
 
+Use the same tie-break order for sibling winners. With tied inputs `(a,b) =
+(1,9), (9,1)`, ranking each `max_by` by its own return column can produce
+`(9,9)`, which neither row contains. For a shared `updated_at` ranking, use
+`struct(updated_at, a, b)` for both calls and keep each call's NULL guard and filter.
+
 `struct(*)` names the columns of the query's `FROM` clause. Spark rejects it
 in a query's own `ORDER BY` (list the columns instead) and, outside an
 aggregate function, in a `GROUP BY` query, so the engine suggests it only
