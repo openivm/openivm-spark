@@ -1033,6 +1033,25 @@ other peer-sensitive functions, and `RANGE` frames stay as written, even when
 two functions share a named window. This does not rewrite existing views or
 change `AUTO` or `FULL`.
 
+For grouped `MAX_BY(value, rank)` or `MIN_BY(value, rank)`, STRICT can break
+ties on the input columns that determine the returned values. All sibling
+winners use **one row order**: if two `MAX_BY` calls have the same rank and
+filter, their values come from the same winning row. Each call retains its
+own filter and excludes NULL ranks. An all-NULL rank group still produces
+one row with a NULL winner, not an arbitrary non-NULL value. For example,
+`MAX_BY(v, ts) FILTER (WHERE active)` can use `MAX_BY(v, STRUCT(ts, v))
+FILTER (WHERE (active) AND ts IS NOT NULL)`. Already unambiguous calls do
+not need a new order.
+
+Grouped `FIRST_VALUE` and `LAST_VALUE` can use the first and last row of
+the same order; `IGNORE NULLS` still skips NULL values for that call alone.
+This does not change windowed `FIRST_VALUE` over a `RANGE` frame. STRICT
+does not invent a precedence for unorderable winner columns such as MAP or
+VARIANT, or for `MAX_BY` and `MIN_BY` together where opposite tie directions
+could produce an impossible pair. Other blockers, including order-sensitive
+approximate percentiles, still apply. EXPLAIN shows the chosen keys in
+`completed_grouped_orders`; the CREATE profile records `complete_grouped_order`.
+
 Any remaining ambiguity is refused when its partition, grouping and ordering don't
 order its input rows totally. `RANK`, `DENSE_RANK`, `PERCENT_RANK`,
 `CUME_DIST`, aggregates over a `RANGE` frame or the whole partition, and

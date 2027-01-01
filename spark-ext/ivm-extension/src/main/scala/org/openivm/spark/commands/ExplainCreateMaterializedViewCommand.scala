@@ -50,7 +50,8 @@ case class ExplainCreateMaterializedViewCommand(
     properties: Map[String, String] = Map.empty,
     inputDefaults: Boolean = true,
     validationOnly: Boolean = false,
-    completedOrders: Seq[String] = Nil
+    completedOrders: Seq[String] = Nil,
+    completedGroupedOrders: Seq[String] = Nil
 ) extends LeafRunnableCommand {
 
   override val output: Seq[Attribute] = {
@@ -71,7 +72,8 @@ case class ExplainCreateMaterializedViewCommand(
   private def statement(spark: SparkSession): Seq[Row] = {
     LakehouseRoots.bind(spark, name, "Materialized view")
     if (
-      refreshPolicy != RefreshPolicy.IncrementalStrict || !queryText.toUpperCase(java.util.Locale.ROOT).contains("OVER")
+      refreshPolicy != RefreshPolicy.IncrementalStrict ||
+      (!queryText.toUpperCase(java.util.Locale.ROOT).contains("OVER") && !StrictGroupedOrder.mayContain(queryText))
     )
       return preparedStatement(spark)
     val planned = CreateMaterializedViewCommand(
@@ -83,7 +85,11 @@ case class ExplainCreateMaterializedViewCommand(
       originalQueryText = queryText,
       refreshPolicy = refreshPolicy
     ).withCompletedWindowOrder(spark)
-    copy(queryText = planned.originalQueryText, completedOrders = planned.windowOrder.toSeq.flatMap(_.orders))
+    copy(
+      queryText = planned.originalQueryText,
+      completedOrders = planned.windowOrder.toSeq.flatMap(_.orders),
+      completedGroupedOrders = planned.windowOrder.toSeq.flatMap(_.groupedOrders)
+    )
       .preparedStatement(spark, pinned = planned.windowOrder.nonEmpty)
   }
 
@@ -349,6 +355,9 @@ case class ExplainCreateMaterializedViewCommand(
           (if (completedOrders.isEmpty) ""
            else
              s""""completed_window_orders":${ExplainCreateMaterializedViewCommand.jsonStrArray(completedOrders)},""") +
+          (if (completedGroupedOrders.isEmpty) ""
+           else
+             s""""completed_grouped_orders":${ExplainCreateMaterializedViewCommand.jsonStrArray(completedGroupedOrders)},""") +
           s""""policy":${ExplainCreateMaterializedViewCommand.jsonStr(refreshPolicy.sql)},""" +
           s""""eligible":$eligible,""" +
           s""""tie_dependent":$tieDependent,""" +
@@ -401,7 +410,8 @@ case class ExplainCreateMaterializedViewCommand(
           failed = false
         )
       val plan = Incrementalization.explainText(blockers, warnings) +
-        completedOrders.map(key => s"\nCompleted window ORDER BY with: $key").mkString
+        completedOrders.map(key => s"\nCompleted window ORDER BY with: $key").mkString +
+        completedGroupedOrders.map(key => s"\nCompleted grouped winner order with: $key").mkString
       if (validationOnly) Seq(Row(json, plan, "validated only: no table created"))
       else Seq(Row(json, plan))
     } catch {

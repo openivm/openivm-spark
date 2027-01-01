@@ -23,8 +23,8 @@ import scala.collection.mutable
 
 /** Completes an ambiguous ROWS order at its call, never at a shared WINDOW declaration. */
 private[commands] object StrictWindowOrder {
-  final case class Completion(sql: String, offsets: Set[Int], orders: Seq[String])
-  private final case class Span(start: Int, end: Int)
+  final case class Completion(sql: String, offsets: Set[Int], orders: Seq[String], groupedOrders: Seq[String] = Nil)
+  final case class Span(start: Int, end: Int)
   private final case class Edit(
       call: Span,
       change: Span,
@@ -34,7 +34,7 @@ private[commands] object StrictWindowOrder {
       key: String
   )
 
-  private final class Source(val sql: String) {
+  final class Source(val sql: String) {
     private val length             = sql.codePointCount(0, sql.length)
     private def index(n: Int): Int = if (length == sql.length) n else sql.offsetByCodePoints(0, n)
     def span(e: Expression): Option[Span] =
@@ -164,6 +164,21 @@ private[commands] object StrictWindowOrder {
   }
 
   def inspect(spark: SparkSession, sql: String, policy: RefreshPolicy, forced: Option[Set[Int]] = None): Completion = {
+    if (policy != RefreshPolicy.IncrementalStrict || !StrictGroupedOrder.mayContain(sql))
+      return inspectWindows(spark, sql, policy, forced)
+    val grouped = StrictGroupedOrder.inspect(spark, sql, forced)
+    if (grouped.edits.isEmpty) return inspectWindows(spark, sql, policy, forced)
+    val remaining = forced.map(_ -- grouped.offsets)
+    val translated = remaining.map(_.flatMap(grouped.after))
+    if (remaining.map(_.size) != translated.map(_.size)) return Completion(sql, Set.empty, Nil)
+    val windows = inspectWindows(spark, grouped.sql, policy, translated)
+    val original = windows.offsets.flatMap(grouped.before)
+    val selected = original ++ grouped.offsets
+    if (original.size != windows.offsets.size || forced.exists(_ != selected)) Completion(sql, Set.empty, Nil)
+    else windows.copy(offsets = selected, groupedOrders = grouped.edits.map(_.key).distinct)
+  }
+
+  private def inspectWindows(spark: SparkSession, sql: String, policy: RefreshPolicy, forced: Option[Set[Int]]): Completion = {
     val unchanged = Completion(sql, Set.empty, Nil)
     if (policy != RefreshPolicy.IncrementalStrict || !sql.toUpperCase(java.util.Locale.ROOT).contains("OVER"))
       return unchanged

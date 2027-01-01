@@ -64,7 +64,7 @@ import org.apache.spark.sql.catalyst.expressions.{
   WindowExpression,
   WindowFunction
 }
-import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, First, MaxBy, MinBy}
+import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, First, Last, MaxBy, MinBy}
 import org.apache.spark.sql.catalyst.optimizer.{InlineCTE, PushDownPredicates}
 import org.apache.spark.sql.catalyst.plans.{FullOuter, InnerLike, LeftAnti, LeftOuter, LeftSemi, RightOuter}
 import org.apache.spark.sql.catalyst.trees.TreeNodeTag
@@ -349,6 +349,21 @@ private[commands] object TieOrder {
     case _ => None
   }
 
+  private[commands] def aggregateGap(aggregate: Aggregate, call: AggregateExpression, keys: UniqueKeys): Option[OrderGap] = {
+    val rank = call.aggregateFunction match {
+      case MaxBy(_, order) => Some(guarded(order))
+      case MinBy(_, order) => Some(guarded(order))
+      case _               => None
+    }
+    def ranked(e: Expression): Boolean = rank.exists(r => fields(r).exists(UniqueKeys.sameValue(_, e))) || (e match {
+      case struct: CreateNamedStruct => struct.valExprs.forall(ranked)
+      case _                         => false
+    })
+    val value = call.aggregateFunction.children.head
+    if (ranked(value)) None
+    else keys.gap(aggregate.child, aggregate.groupingExpressions ++ rank, star = true, Seq(value))
+  }
+
   private def aggregateFindings(aggregate: Aggregate, keys: UniqueKeys): Seq[Finding] = {
     val text = new Text(aggregate.child)
     val group =
@@ -375,27 +390,20 @@ private[commands] object TieOrder {
           .flatMap(_.terms)
       else None
     }
+    lazy val unsupported = StrictGroupedOrder.unsupported(aggregate)
     calls.toSeq.flatMap { case (call, column) =>
       val ranking = call.aggregateFunction match {
         case MaxBy(_, ordering) => Some(ordering)
         case MinBy(_, ordering) => Some(ordering)
         case _                  => None
       }
-      val value = call.aggregateFunction.children.head
-      // max_by and min_by skip rows whose ranking is NULL, so a CASE or IF that is NULL outside one branch ranks
-      // rows by that branch alone.
-      val ranks = ranking.map(guarded)
-      // A ranking that holds the value itself, as max_by(a + b, struct(t, a + b)) does, ties only rows with that value.
-      def ranked(e: Expression): Boolean = ranks.exists(r => fields(r).exists(UniqueKeys.sameValue(_, e))) || (e match {
-        case struct: CreateNamedStruct => struct.valExprs.forall(ranked)
-        case _                         => false
-      })
-      val tied = aggregate.groupingExpressions ++ ranks
-      (if (ranked(value)) None
-       else keys.gap(aggregate.child, tied, star = true, Seq(value))).map { gap =>
+      aggregateGap(aggregate, call, keys).map { gap =>
         val fn      = call.aggregateFunction.prettyName
         val written = brief(text(call), s"$fn(...) AS ${UniqueKeys.ident(column)}")
         val message = (call.aggregateFunction, ranking) match {
+          case (_: MaxBy | _: MinBy | _: First | _: Last, _) if unsupported.nonEmpty =>
+            s"$written $group needs a shared input order, but these winner columns have no exact supported " +
+              s"tie ordering: ${unsupported.map(a => s"${UniqueKeys.ident(a.name)} ${a.dataType.sql}").mkString(", ")}."
           case (_, Some(ordering)) if winners.size > 1 && sharedTerms.isEmpty =>
             s"$written $group picks any of the rows that tie on ${text(ordering)}. " +
               "Break ties using one shared input-row precedence across the aggregates, not each returned value " +

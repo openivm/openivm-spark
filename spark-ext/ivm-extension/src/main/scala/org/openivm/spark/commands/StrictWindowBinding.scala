@@ -15,7 +15,8 @@ private[commands] final case class StrictWindowBinding(
     offsets: Set[Int],
     resultHash: String,
     recovery: Option[(String, String)] = None,
-    orders: Seq[String] = Nil
+    orders: Seq[String] = Nil,
+    groupedOrders: Seq[String] = Nil
 ) {
   def value: String         = Seq(owner, offsets.toSeq.sorted.mkString(","), resultHash).mkString(":")
   def recoveryValue: String = s"$value:${StrictWindowBinding.encode(authored)}"
@@ -61,12 +62,11 @@ private[commands] object StrictWindowBinding {
     val submitted = cmd.originalQueryText
     if (
       !Incrementalization.checksDeterminism || cmd.refreshPolicy != RefreshPolicy.IncrementalStrict || cmd.windowOrder.nonEmpty ||
-      !submitted.toUpperCase(java.util.Locale.ROOT).contains("OVER") || CTESubstitution(
-        cmd.query
-      ).collectWithSubqueries {
+      (!submitted.toUpperCase(java.util.Locale.ROOT).contains("OVER") && !StrictGroupedOrder.mayContain(submitted)) ||
+      CTESubstitution(cmd.query).collectWithSubqueries {
         case p if p.expressions.exists(_.exists {
               case _: WindowExpression | _: UnresolvedWindowExpression => true
-              case _                                                   => false
+              case e                                                   => StrictGroupedOrder.writtenPicker(e)
             }) =>
           true
       }.isEmpty
@@ -108,13 +108,15 @@ private[commands] object StrictWindowBinding {
         hints.headOption
     }
     val authored = saved.fold(submitted)(_.authored)
-    val StrictWindowOrder.Completion(sql, offsets, orders) =
-      StrictWindowOrder.inspect(spark, authored, cmd.refreshPolicy, saved.map(_.offsets))
+    val result = StrictWindowOrder.inspect(spark, authored, cmd.refreshPolicy, saved.map(_.offsets))
+    val sql = result.sql
+    val offsets = result.offsets
     val hash = RewriteLineage.sha256Utf8(sql)
     saved.foreach { b =>
       require(offsets == b.offsets && hash == b.resultHash, "Cannot reproduce the original STRICT window order")
     }
     // An empty mask is a decision too: losing an upstream key must not introduce a new edit on replay.
-    withSql(sql, Some(saved.getOrElse(StrictWindowBinding(owner, authored, offsets, hash)).copy(orders = orders)))
+    withSql(sql, Some(saved.getOrElse(StrictWindowBinding(owner, authored, offsets, hash))
+      .copy(orders = result.orders, groupedOrders = result.groupedOrders)))
   }
 }
