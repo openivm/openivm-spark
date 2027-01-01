@@ -463,13 +463,13 @@ private[spark] object CdfCreateSnapshots {
           case _: Protocol => true
           case _           => false
         }
-        // The replacement that gave the table its ID `id` keeps how a reader reads its rows when nothing else changed.
+        // Every identity transition in the proven same-log interval must preserve the reader's other contracts.
         lazy val contract = DeltaSourceChanges.contractChanges(
           protocol,
           previous,
           changed.map {
-            case m: Metadata if replaced && m.id == id && previous.id != id => m.copy(id = previous.id)
-            case other                                                      => other
+            case m: Metadata if replaced && m.id != previous.id => m.copy(id = previous.id)
+            case other                                          => other
           },
           read
         )
@@ -483,6 +483,7 @@ private[spark] object CdfCreateSnapshots {
         actions.collectFirst { case p: Protocol => p }.foreach(p => protocol = p)
         if (allowMaintenance && maintenance && equivalent == v - 1L) equivalent = v
       }
+      verify(previous.id == id, s"Delta table identity at version $end differs from the captured table")
     }
     equivalent
   }
