@@ -1,7 +1,10 @@
 package org.openivm.spark.commands
 
 import org.apache.spark.OpenIvmCostCountBus
+import org.apache.spark.sql.catalyst.expressions.aggregate.{BloomFilterAggregate, Partial}
 import org.apache.spark.sql.catalyst.plans.LeftSemi
+import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
+import org.apache.spark.sql.execution.aggregate.BaseAggregateExec
 import org.apache.spark.sql.execution.joins.{BaseJoinExec, BudgetedHashJoinExec}
 import org.apache.spark.sql.execution.{QueryExecution, SparkPlan}
 import org.apache.spark.sql.util.QueryExecutionListener
@@ -20,6 +23,7 @@ class WindowDomainBroadcastCdfSpec extends IvmParitySpecBase("window-domain-broa
   private val hash = "0123456789abcdef0123456789abcdef"
   private val strict =
     s"TBLPROPERTIES ('dbt.fabricspark.materialized_view.query_hash'='$hash') REFRESH POLICY INCREMENTAL STRICT"
+  private object Plans extends AdaptiveSparkPlanHelper
 
   private def norm(column: String) = s"regexp_replace(lower($column), '^[a-z]+://', '')"
 
@@ -36,12 +40,14 @@ class WindowDomainBroadcastCdfSpec extends IvmParitySpecBase("window-domain-broa
     sql(s"INSERT INTO ${prefix}_e VALUES $owners")
   }
 
-  /** Refreshes `name` incrementally and returns the physical plans of the rows it read for the affected partitions. */
-  private def refresh(name: String): Seq[SparkPlan] = {
+  /** Refreshes `name` incrementally and returns the physical plans of the rows it read for the affected partitions, or
+    * of every step `captured` names.
+    */
+  private def refresh(name: String, captured: String => Boolean = _ == "window_selected_rows"): Seq[SparkPlan] = {
     val plans = mutable.Buffer.empty[SparkPlan]
     val listener = new QueryExecutionListener {
       override def onSuccess(funcName: String, qe: QueryExecution, durationNs: Long): Unit =
-        if (funcName == "window_selected_rows") plans.synchronized(plans += qe.executedPlan)
+        if (captured(funcName)) plans.synchronized(plans += qe.executedPlan)
       override def onFailure(funcName: String, qe: QueryExecution, error: Exception): Unit = ()
     }
     spark.listenerManager.register(listener)
@@ -172,6 +178,44 @@ class WindowDomainBroadcastCdfSpec extends IvmParitySpecBase("window-domain-broa
       sql("INSERT INTO wdb4_e VALUES (4, 'https://a/x'), (5, 'http://c/z')")
       assertBroadcastProbes(refresh("wdb4_v"))
       assertMvCorrect("wdb4_v", query)
+    }
+
+    it("builds the filter of keys too large to broadcast in one task") {
+      // Keys staged in 16 partitions sent 16 whole filters to the one task that merged them.
+      val settings = Map(
+        org.openivm.spark.optimizer.BroadcastBoundedSides.BudgetKey -> "1",
+        "spark.sql.shuffle.partitions"                              -> "16",
+        "spark.sql.adaptive.coalescePartitions.enabled"             -> "false"
+      )
+      MvCommandHelper.withSessionConf(spark, settings) {
+        sql("CREATE TABLE wdb5_d (k STRING, path STRING, seen TIMESTAMP) USING DELTA")
+        sql("CREATE TABLE wdb5_e (e_key BIGINT, uri STRING) USING DELTA")
+        sql(
+          "INSERT INTO wdb5_d SELECT CONCAT('k', CAST(id % 300 AS STRING)), " +
+            "CONCAT(CASE WHEN id % 2 = 0 THEN 'HTTP://h' ELSE 'https://h' END, CAST(id % 400 AS STRING)), " +
+            "TIMESTAMP '2026-01-01 00:00:00' + make_interval(0, 0, 0, CAST(id % 90 AS INT)) FROM range(2000)"
+        )
+        sql("INSERT INTO wdb5_e SELECT id, CONCAT('http://h', CAST(id % 450 AS STRING)) FROM range(1500)")
+        val lookup =
+          s"loc AS (SELECT k, ${norm("path")} AS match_key, MAX(seen) AS seen FROM wdb5_d GROUP BY k, ${norm("path")})"
+        val query = ranked("wdb5", lookup, s"${norm("e.uri")} = loc.match_key")
+        sql(s"CREATE MATERIALIZED VIEW wdb5_v $strict AS $query")
+        sql(
+          "INSERT INTO wdb5_d SELECT CONCAT('k', CAST(id AS STRING)), CONCAT('http://h', CAST(id * 3 AS STRING)), " +
+            "TIMESTAMP '2026-06-01 00:00:00' FROM range(150)"
+        )
+        sql("INSERT INTO wdb5_e SELECT id + 5000, CONCAT('http://h', CAST(id * 7 % 450 AS STRING)) FROM range(120)")
+        val builders = refresh("wdb5_v", _ => true).flatMap { plan =>
+          Plans.collectWithSubqueries(plan) {
+            case a: BaseAggregateExec
+                if a.aggregateExpressions
+                  .exists(e => e.mode == Partial && e.aggregateFunction.isInstanceOf[BloomFilterAggregate]) =>
+              a.metrics("numOutputRows").value
+          }
+        }
+        builders.distinct shouldBe Seq(1L)
+        assertMvCorrect("wdb5_v", query)
+      }
     }
   }
 }

@@ -767,6 +767,8 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
 
   // The filter of more keys than this would itself be megabytes.
   private val MaxFilterKeys = 4000000L
+  // Each task that builds part of a filter sends all of its bits to the one task that merges them.
+  private val KeysPerFilterTask = 250000L
 
   /** A staged key set too large to broadcast, with its row count for the filter that stands in for the broadcast. */
   private def unmeasuredKeys(frame: DataFrame, count: Long): DataFrame = {
@@ -1243,7 +1245,12 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         filterable(keys).filter(_ => pairs.nonEmpty).fold[LogicalPlan](j) { count =>
           val bits  = BloomFilter.create(count, 0.03).bitSize()
           val bloom = new BloomFilterAggregate(new XxHash64(pairs.map(_._2)), Literal(count), Literal(bits))
-          val built = Aggregate(Nil, Seq(Alias(bloom.toAggregateExpression(), "openivm_key_filter")()), keys)
+          val tasks = ((count - 1L) / KeysPerFilterTask + 1L).toInt
+          val built = Aggregate(
+            Nil,
+            Seq(Alias(bloom.toAggregateExpression(), "openivm_key_filter")()),
+            Repartition(tasks, shuffle = false, keys)
+          )
           j.copy(left = Filter(BloomFilterMightContain(ScalarSubquery(built), new XxHash64(pairs.map(_._1))), input))
         }
     }
