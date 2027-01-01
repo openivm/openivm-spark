@@ -181,6 +181,123 @@ class IrrelevantSettingsCdfSpec extends IvmParitySpecBase("irrelevant-settings")
     assertMvCorrect(view, "SELECT 1 AS region, 10L AS total, 3L AS n")
   }
 
+  private def legacyInputs(ignored: Set[String], physical: Set[String], effective: Boolean) = {
+    val current =
+      if (effective) SqlSettingsDigestInput.effective(spark, ignored ++ physical)
+      else SqlSettingsDigestInput(spark, ignored ++ physical)
+    val registrations = ignored.filter { key =>
+      key.startsWith("spark.sql.catalog.") && !key.stripPrefix("spark.sql.catalog.").contains('.')
+    }
+    Seq(
+      "registrations" -> (current ++ registrations.map(key => key -> spark.conf.get(key))),
+      "options"       -> (current ++ (ignored + "spark.sql.warehouse.dir").map(key => key -> spark.conf.get(key)))
+    )
+  }
+
+  private def scoped(input: Map[String, String], scope: String, raw: Boolean, semantic: Boolean): String = {
+    val excluded = scope match {
+      case "columns" =>
+        Set("parser.escapedStringLiterals", "datetime.java8API.enabled", "legacy.sizeOfNull", "session.timeZone")
+          .map("spark.sql." + _)
+      case "zoneless" => Set("spark.sql.session.timeZone")
+      case "all"      => Set.empty[String]
+    }
+    val version = if (semantic) s"${SparkRelease(spark.version)}:semantic" else spark.version
+    val style   = if (raw) "raw" else "style"
+    val first = FullSourceSnapshot.settingsDigest(
+      s"$version:effective:$scope:$style",
+      input -- excluded,
+      raw,
+      ignorePartitionSizing = true
+    )
+    if (excluded.nonEmpty || raw)
+      FullSourceSnapshot.settingsDigest(first, input, false, ignorePartitionSizing = true)
+    else first
+  }
+
+  Seq("columns", "zoneless", "all").foreach { scope =>
+    it(s"reuses legacy $scope settings with unread catalog registrations and options") {
+      Seq("registrations", "options").foreach { variant =>
+        val source = s"dsc_old_${scope}_${variant}_src"
+        val view   = s"dsc_old_${scope}_${variant}"
+        sql(s"CREATE TABLE $source (k INT, v BIGINT, ts TIMESTAMP) USING DELTA")
+        sql(s"INSERT INTO $source VALUES (1,10,timestamp'2025-01-01 00:00:00')")
+        val body = scope match {
+          case "columns"  => s"SELECT k, v FROM $source"
+          case "zoneless" => s"SELECT k, SUM(v) AS total FROM $source GROUP BY k"
+          case "all"      => s"SELECT k, CAST(ts AS STRING) AS rendered FROM $source"
+        }
+        create(view, "INCREMENTAL STRICT", body)
+        val id       = spark.sessionState.sqlParser.parseTableIdentifier(view)
+        val meta     = MvCatalog.lookup(spark, id).get
+        val key      = WindowPartitionKeys.IncrementalSettingsKey
+        val plan     = spark.sql(body).queryExecution.analyzed
+        val ignored  = SqlSettingsDigestInput.unusedCatalogOptions(spark, Seq(plan))
+        val physical = Set(FeatureGate.ProjectionCandidateLimitSparkKey, "spark.sql.files.maxRecordsPerFile")
+        ignored should contain("spark.sql.catalog.pbi")
+        ignored should contain(Unused)
+        // Freeze the semantic wire format shipped in 9d71958e, independently of the candidate enumeration.
+        val frozen = scoped(SqlSettingsDigestInput.semantic(spark, ignored ++ physical), scope, true, true)
+        meta.properties(key) shouldBe frozen
+        val input  = legacyInputs(ignored, physical, effective = true).toMap.apply(variant)
+        val legacy = scoped(input, scope, raw = variant == "registrations", semantic = false)
+        legacy should not be frozen
+        val stamped = meta.copy(properties = meta.properties.updated(key, legacy))
+        MvCatalog.upsert(spark, stamped)
+        sql(s"INSERT INTO $source VALUES (2,20,timestamp'2025-01-02 00:00:00')")
+        if (scope == "all") {
+          val version = mvDataVersion(view)
+          MvCommandHelper.withSessionConf(spark, Map("spark.sql.session.timeZone" -> "Pacific/Honolulu")) {
+            WindowPartitionKeys.matchesSettings(spark, legacy, plan) shouldBe false
+            messages(intercept[Exception](guarded(view))) should include("settings")
+            MvCatalog.lookup(spark, id).get shouldBe stamped
+            mvDataVersion(view) shouldBe version
+          }
+        }
+        WindowPartitionKeys.matchesSettings(spark, legacy, plan) shouldBe true
+        guarded(view) shouldBe "incremental_executed"
+        assertMvCorrect(view, body)
+        WindowPartitionKeys
+          .baselineSettings(
+            spark,
+            meta.refreshType,
+            false,
+            plan,
+            projectedUnion = false
+          )
+          .get
+          ._2 shouldBe frozen
+      }
+    }
+  }
+
+  it("reuses legacy static settings containing unread catalog registrations and options") {
+    val view = "dsc_old_static"
+    val body = "SELECT 1 AS k"
+    create(view, "INCREMENTAL STRICT", body)
+    val id          = spark.sessionState.sqlParser.parseTableIdentifier(view)
+    val meta        = MvCatalog.lookup(spark, id).get
+    val plan        = spark.sql(body).queryExecution.analyzed
+    val ignored     = SqlSettingsDigestInput.unusedCatalogOptions(spark, Seq(plan))
+    val ignoreStyle = meta.properties.get(FullSourceSnapshot.StaticIgnoresBinaryStyleKey).contains("true")
+    val version     = mvDataVersion(view)
+    legacyInputs(ignored, Set.empty, effective = false).foreach { case (_, input) =>
+      val legacy = FullSourceSnapshot.settingsDigest(spark.version, input, ignoreStyle, ignorePartitionSizing = false)
+      MvCatalog.upsert(
+        spark,
+        meta.copy(properties = meta.properties.updated(FullSourceSnapshot.StaticSettingsKey, legacy))
+      )
+      FullSourceSnapshot.settingsCandidates(
+        spark,
+        ignoreBinaryOutputStyle = ignoreStyle,
+        plans = Seq(plan)
+      ) should contain(legacy)
+      refreshMv(view)
+      mvDataVersion(view) shouldBe version
+      assertMvCorrect(view, body)
+    }
+  }
+
   it("matches a FULL snapshot recorded with the warehouse location and unused catalog options") {
     val body = "SELECT k FROM dsc_legacy_src"
     spark.sql("CREATE TABLE dsc_legacy_src (k INT) USING DELTA")
