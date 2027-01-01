@@ -1973,6 +1973,36 @@ object StreamingTableManager {
     resolveCascadeDescendants(spark, rootNode)
   }
 
+  /** Read-only inventory for an operator's leaf-first DROP list; never admits the foreign root to DROP. */
+  private[spark] def foreignReplacementDependents(
+      spark: SparkSession,
+      meta: MvMetadata
+  ): Seq[StreamingTableCascadeTarget] = {
+    require(
+      org.openivm.spark.commands.StaleMaterializedRegistration.proven(spark, meta),
+      "Foreign replacement is unproven"
+    )
+    val root = CascadeNode(
+      materializedTarget(spark, meta, meta.properties(MvMetadata.TargetDeltaTableIdKey))
+        .copy(dependencySources = StreamingDependencyWitness.materializedSources(spark, meta)),
+      formatVersion = 1
+    )
+    val descendants = resolveCascadePlan(spark, root, forDrop = false, restrict = true).descendants
+    descendants.foreach { target =>
+      require(target.kind == "materialized", "A streaming dependent requires a separate recovery plan")
+      val name = tableIdentifier(target.name)
+      val current = MvCatalog
+        .lookupStored(spark, name)
+        .getOrElse(throw new IllegalStateException(s"Missing dependent registration $name"))
+      require(
+        MaterializedViewLifecycle.liveOwnership(spark, name, current).owned &&
+          current.properties.get(MvMetadata.TargetDeltaTableIdKey).contains(target.deltaTableId),
+        s"Dependent $name is not a still-owned derived view"
+      )
+    }
+    descendants
+  }
+
   private[spark] def resolveMaterializedCascadeDescendants(
       spark: SparkSession,
       meta: MvMetadata

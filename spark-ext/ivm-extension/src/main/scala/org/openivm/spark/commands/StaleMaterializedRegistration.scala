@@ -5,7 +5,8 @@ import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.delta.{DeltaLog, Snapshot}
 import org.apache.spark.sql.delta.actions.{CommitInfo, Metadata, SetTransaction}
-import org.openivm.spark.common.{MvCatalog, MvMetadata, SessionCatalogLookup}
+import org.openivm.spark.common.{MvCatalog, MvMetadata, SessionCatalogLookup, StreamingDependencySource}
+import org.openivm.spark.streaming.{StreamingTableManager, StreamingTableMetadata}
 import org.openivm.spark.streaming.StreamingDependencyWitness
 
 /** A foreign table is not an interrupted OpenIVM write. Keep the old row until the replacement journal
@@ -58,15 +59,22 @@ private[spark] object StaleMaterializedRegistration {
     }
   }
 
-  def refusal(meta: MvMetadata, reason: String): Nothing = {
-    val separate = sqlIdent(meta.name.copy(table = meta.name.table + "__recovered"))
+  def refusal(meta: MvMetadata, reason: String): Nothing =
     throw new IllegalStateException(
       s"Cannot re-upgrade ${sqlIdent(meta.name)}: $reason. The existing relation and registration are retained. " +
-        "Preserve accepted rows and the original registrations; no automatic cascade is safe. " +
-        s"To build independently from current inputs, run CREATE MATERIALIZED VIEW $separate " +
-        s"REFRESH POLICY ${meta.refreshPolicy.sql} AS ${meta.querySql}"
+        "Preserve accepted rows and restore matching ownership/history evidence before retrying. " +
+        "Follow spark-ext/docs/MATERIALIZED_VIEWS.md#recovering-a-foreign-replaced-table; do not DROP or cascade " +
+        "an unproven generation."
     )
-  }
+
+  /** Exact recorded parent binding, used only to retire a derived child's original dependency edge. */
+  def provenParent(spark: SparkSession, source: StreamingDependencySource): Boolean =
+    source.parentIdentity.startsWith("materialized:") && MvCatalog.listReadOnly(spark).exists { meta =>
+      source.parentIdentity == "materialized:" + metaName(meta.name) &&
+      source.parentPath == StreamingTableMetadata.normalizePath(spark, meta.location) &&
+      meta.properties.get(MvMetadata.TargetDeltaTableIdKey).contains(source.parentDeltaTableId) &&
+      MvCatalog.mvIdentity(meta) == source.parentTableId && proven(spark, meta)
+    }
 
   def registration(spark: SparkSession, name: TableIdentifier): Option[MvMetadata] =
     MvCatalog.lookupForRelation(spark, name).filter { meta =>
@@ -102,23 +110,24 @@ private[spark] object StaleMaterializedRegistration {
   }
 
   def requireUnread(spark: SparkSession, meta: MvMetadata): Unit = {
-    val name = meta.name
-    MvCatalog.list(spark).filterNot(_.name == meta.name).foreach { other =>
-      if (
-        other.sourceTables.exists { source =>
-          val parts = spark.sessionState.sqlParser.parseMultipartIdentifier(source)
-          parts.lastOption.exists(spark.sessionState.conf.resolver(_, name.table)) ||
-          scala.util
-            .Try(
-              readDeltaPaths(spark.table(source).queryExecution.analyzed).forall(_.contains(meta.location))
-            )
-            .getOrElse(true)
+    val dependents =
+      try StreamingTableManager.foreignReplacementDependents(spark, meta)
+      catch {
+        case scala.util.control.NonFatal(_) => refusal(meta, "the complete set of derived dependents is unproven")
+      }
+    if (dependents.nonEmpty) {
+      val drops = dependents
+        .map { target =>
+          s"DROP MATERIALIZED VIEW ${StreamingTableMetadata.quoteMultipart(target.name)} RESTRICT;"
         }
+        .mkString("\n")
+      throw new IllegalStateException(
+        s"Cannot re-upgrade ${sqlIdent(meta.name)} while derived views depend on its former generation. " +
+          "Nothing was dropped. Preserve any retained-only results first. Execute these statements leaf-first; " +
+          "they drop only derived materialized views, not the rebuilt parent, sources or streams:\n" +
+          drops + "\nThen retry the SAME CREATE MATERIALIZED VIEW statement and recreate the derived views " +
+          "from their source queries, as at first go-live."
       )
-        refusal(
-          meta,
-          s"reader ${sqlIdent(other.name)} must be preserved"
-        )
     }
     try
       StreamingDependencyWitness.requireUnreadGeneration(

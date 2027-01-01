@@ -813,7 +813,10 @@ private[spark] object StreamingDependencyWitness extends Logging {
     val snapshot = DeltaLog.forTable(spark, path).update()
     if (snapshot.version < 0L)
       StreamingTableErrors.invalid(s"Cannot prove parent generation '$parentIdentity' during dependency retirement")
-    if (snapshot.metadata.id != source.parentDeltaTableId) {
+    val foreignParent = childIdentity.startsWith("materialized:") &&
+      org.openivm.spark.commands.StaleMaterializedRegistration.provenParent(spark, source)
+    if (foreignParent) requireNativeGeneration(spark, source.parentPath, source.parentDeltaTableId)
+    if (snapshot.metadata.id != source.parentDeltaTableId && !foreignParent) {
       if (recorded) StreamingTableErrors.invalid(s"Unverified streaming dependency for '$childIdentity'")
       return
     }
@@ -1066,10 +1069,17 @@ private[spark] object StreamingDependencyWitness extends Logging {
     val marker = child(target.identity, target.tableId, target.deltaTableId)
     target.dependencySources.filterNot(orphanedParent(spark, _)).foreach { source =>
       val ref = archivedEdge(spark, source, marker).getOrElse {
-        requireParent(spark, source)
-        val snapshot = DeltaLog.forTable(spark, new Path(source.parentPath)).update()
-        if (snapshot.version < 0L || snapshot.metadata.id != source.parentDeltaTableId)
-          StreamingTableErrors.invalid(s"Changed parent generation '${source.parentIdentity}' before retirement")
+        if (
+          target.kind == "materialized" &&
+          org.openivm.spark.commands.StaleMaterializedRegistration.provenParent(spark, source)
+        )
+          requireNativeGeneration(spark, source.parentPath, source.parentDeltaTableId)
+        else {
+          requireParent(spark, source)
+          val snapshot = DeltaLog.forTable(spark, new Path(source.parentPath)).update()
+          if (snapshot.version < 0L || snapshot.metadata.id != source.parentDeltaTableId)
+            StreamingTableErrors.invalid(s"Changed parent generation '${source.parentIdentity}' before retirement")
+        }
         new Path(directory(source.parentPath), marker)
       }
       val fs = ref.getFileSystem(spark.sessionState.newHadoopConf())
