@@ -625,6 +625,30 @@ write, refresh enables Delta's `spark.databricks.delta.replaceWhere.dataColumnsW
 on the isolated writer so downstream views receive inserts as well as deletes.
 The caller's setting is unchanged.
 
+Tracing a change to its keys can cost more than computing the view. CREATE records
+how long its load took and on which cluster size. For a view whose load took at
+least `spark.openivm.refresh.repairLimit.minMs` (default 10000), this bounds the
+refresh in three ways:
+
+- A window view of at most 16 MB whose load took at most 60 seconds is computed
+  once at the collected source versions and compared with the stored rows. The
+  refresh writes only the rows that differ, with the reason `window_recompute_diff`.
+  A single insert-only batch of a `ROW_NUMBER() = 1` view keeps its append path.
+- A view with a projected `CURRENT_DATE` flag or boundary that must first prove its
+  stored rows is computed at the new source versions instead of the previous ones.
+  Comparing those rows with the stored ones replaces both the proof and the repair,
+  with the reason `calendar_recompute_diff`. Stored rows that did not match the
+  definition are corrected, where the proof would have refused the refresh.
+- Any other window, joined-group or lookup repair stops once it has searched for
+  its keys for as long as the load took. It then computes the view once, compares
+  it with the stored rows and replaces the keys that differ.
+
+The rows and the net change feed are those of the full repair. The first and the last
+apply only to definitions without ties, floating-point sums or averages, or other values a second
+evaluation could change, and all only on the cluster size CREATE measured. With
+`spark.openivm.profile.refresh=true` the `window_repair_limit`,
+`group_repair_limit` or `left_join_repair_limit` step reports the decision.
+
 Lookup changes are traced to candidate partitions before ranking. When
 reconstructing composite keys from both source cuts, Spark includes every
 possible first-place tuple where additional matches cannot hide another key.

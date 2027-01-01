@@ -1276,6 +1276,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     ): Staged = {
       // A dry run reads no rows: what it would stage stays an unread relation of the same columns.
       if (dry) return Staged(unread(spark, frame.schema), 1L, singleWriter = false)
+      if (writeKeys.nonEmpty && limit.exists(_.exceeded)) throw RepairLimit.Exceeded
       val start     = System.nanoTime()
       val execution = frame.queryExecution
       SQLExecution.withNewExecutionId(execution, Some(name)) {
@@ -4293,6 +4294,18 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     // otherwise (see untraced).
     var pickedOwners = false
 
+    // The columns a repair compares and writes rows by, known before any of its keys is.
+    var writeKeys: Seq[String]             = Nil
+    private var limit: Option[RepairLimit] = None
+
+    /** `trace`, or None once it took longer than `within` allows. */
+    def limited[A](within: Option[RepairLimit])(trace: => A): Option[A] = {
+      limit = within
+      try Some(trace)
+      catch { case RepairLimit.Exceeded => None }
+      finally limit = None
+    }
+
     private def ownerKeys(leading: Option[String], emptyOrdinal: => Boolean): (Domain, Seq[String]) = {
       validateRoot
       pickedOwners = true
@@ -4365,6 +4378,16 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       val first  = firstLookupOwner(selected)
       val fields = if (first.nonEmpty) first else rawOwner(selected).fold(selected)(Seq(_))
       prove(fields.nonEmpty, "No stored window owner")
+      // A self-join can read by one owner shared by many rows. Write by its stored
+      // peers as well, so unchanged siblings stay in place. Never probe by them.
+      val selfJoin = refreshType == RefreshTypeCode.WindowPartition && leading.isEmpty && extrema.isEmpty &&
+        fields.size == 1 && cut.sources.size == 1 && sources.size() > 1 && root.exists(_.isInstanceOf[Join])
+      val written =
+        if (lookupGroup || composite) localKeys
+        else if (first.nonEmpty) selected
+        else if (selfJoin) candidates.filter(a => fields.contains(a) || owner(root, a, allowPeer = true))
+        else fields
+      writeKeys = written.map(_.name)
       val preserved = leading.flatMap(_ => preservedPrefix(root, fields)).filter(_ => emptyOrdinal)
       // Narrow discovery reads independently of the tuple used to diff and publish.
       val (readFields, affectedKeys) = singleLookupOwner(fields) match {
@@ -4390,16 +4413,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         case other => other
       }
       val keys = share(rows(unique).toDF(readFields.map(_.name): _*).distinct().queryExecution.analyzed)
-      // A self-join can read by one owner shared by many rows. Write by its stored
-      // peers as well, so unchanged siblings stay in place. Never probe by them.
-      val selfJoin = refreshType == RefreshTypeCode.WindowPartition && leading.isEmpty && extrema.isEmpty &&
-        fields.size == 1 && cut.sources.size == 1 && sources.size() > 1 && root.exists(_.isInstanceOf[Join])
-      val written =
-        if (lookupGroup || composite) localKeys
-        else if (first.nonEmpty) selected
-        else if (selfJoin) candidates.filter(a => fields.contains(a) || owner(root, a, allowPeer = true))
-        else fields
-      probe(readFields, keys) -> written.map(_.name)
+      probe(readFields, keys) -> writeKeys
     }
 
     def lookupRows(target: StructType): Slice = {
@@ -4570,6 +4584,8 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     def oneRow: Boolean = refreshType == RefreshTypeCode.GroupRecompute && root.maxRows.exists(_ <= 1L)
 
     def wholeRow: Option[DataFrame] = if (oneRow) Some(rows(root)) else None
+
+    def repeatable(meta: MvMetadata): Boolean = RepairLimit.repeatable(meta, root)
 
     /** The view's rows at the end of the cut, not restricted to any owner. */
     def wholeView: DataFrame = rows(root)
@@ -5161,6 +5177,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     )
     val window = meta.refreshType == RefreshTypeCode.WindowPartition
     val kind   = planner.kind
+    val limit  = RepairLimit.of(spark, meta)
     try {
       val stored = LocatedReplace.read(spark, meta.location, head)
       def verifyTarget(): Unit = {
@@ -5250,8 +5267,9 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       // One new row can change every row of a large owner. Where the owners hold most of the view, computing it once
       // costs less than reading, comparing and replacing the rows of the owners.
       lazy val total = stored.count()
-      lazy val whole = ordinal.isEmpty && groupedOwner.isEmpty && planner.extrema.isEmpty &&
-        table.schema.forall(f => CdfNetChangeGrouping.supports(f.dataType)) && total >= WholeViewMinRows
+      lazy val keyless = ordinal.isEmpty && groupedOwner.isEmpty && planner.extrema.isEmpty &&
+        table.schema.forall(f => CdfNetChangeGrouping.supports(f.dataType))
+      lazy val whole = keyless && total >= WholeViewMinRows
       // A view whose owners were selected without a change to most of its rows keeps them, so that the views that read
       // its feed see only what changed.
       def writeWhole(reason: String): Boolean = {
@@ -5281,16 +5299,33 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         else None
       val byInput = planner.mostlyChanged(WholeViewMinRows) && whole
       if (byInput && writeWhole("input")) return
-      val Slice(keys, scoped, writeFields, marker) =
+      val applied = limit.filter(_ => keyless && planner.repeatable(meta))
+      val traced = planner.limited(applied) {
         planner.scoped(table.schema, leadingOwner(ordinal, groupedOwner), emptyOrdinal)
+      }
+      profile.appendStep(
+        s"${kind}_repair_limit",
+        s"decision=${if (traced.isEmpty) "recompute" else "repair"};" +
+          applied.fold(s"limit=${if (limit.isEmpty) "none" else "not_repeatable"}")(l =>
+            s"limit_ms=${l.limitMs};traced_ms=${l.elapsedMs}"
+          ),
+        0L
+      )
+      // Past the limit every row of the view is compared, and the rows of the keys that differ are written as usual.
+      val Slice(keys, scoped, writeFields, marker) = traced.getOrElse {
+        val rows = planner.wholeView
+        require(UnionRepairKeys.matches(spark.emptyDataFrame, rows, table.schema), "Window output schema changed")
+        Slice(spark.emptyDataFrame, rows, planner.writeKeys)
+      }
+      def ofOwners(rows: DataFrame): DataFrame = if (traced.isEmpty) rows else UnionRepairKeys.restrict(rows, keys)
       planner.lookupNet.foreach(detail => profile.appendStep(s"${kind}_lookup_net", detail, 0L))
       prove(comparableResult(stored.schema, writeFields), "Unsupported window result schema")
-      if (planner.emptyLookup(keys)) {
+      if (traced.nonEmpty && planner.emptyLookup(keys)) {
         verifyTarget()
         profile.appendStep(s"${kind}_execution_scope", "scope=affected_keys;changed_keys=0;selected_rows=0", 0L)
         return
       }
-      val most = !byInput && keyCount(keys.queryExecution.analyzed)
+      val most = !byInput && traced.nonEmpty && keyCount(keys.queryExecution.analyzed)
         .exists(_ >= WholeViewMinRows * WholeViewProbeFraction) && whole && {
         val affected = profile.timeStep(s"${kind}_affected_count")(UnionRepairKeys.restrict(stored, keys).count())
         affected > total * LeftJoinKeyedRepairGuard.MaxAffectedFraction
@@ -5326,7 +5361,10 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
           head.checksumOpt.fold(head.sizeInBytes)(_.tableSizeBytes) <= keyBudget(conf)
       // Read the stored rows of the owners once, with their positions: their comparison and their removal both use them.
       val located =
-        if (ordinal.nonEmpty || planner.extrema.nonEmpty || !keys.columns.forall(writeFields.contains)) None
+        if (
+          traced.isEmpty || ordinal.nonEmpty || planner.extrema.nonEmpty || !keys.columns.forall(writeFields.contains)
+        )
+          None
         else
           LocatedReplace
             .locate(
@@ -5353,7 +5391,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
           val staged = planner.stage(numbered, "window_ordinal_suffix", forWrite = true)
           profile.appendStep("window_ordinal_suffix", s"prefix=$offset;rows=${staged.size}", 0L)
           staged -> tail
-        case None => fresh -> located.fold(UnionRepairKeys.restrict(stored, keys))(s => LocatedReplace.rows(s.rows))
+        case None => fresh -> located.fold(ofOwners(stored))(s => LocatedReplace.rows(s.rows))
       }
       // A fixed UNION member may share the leading key, but never the positive rank.
       val fields = ordinal.filter(_.hasConstant).fold(writeFields)(o => Seq(o.rank))

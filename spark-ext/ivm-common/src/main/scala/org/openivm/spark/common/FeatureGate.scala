@@ -581,6 +581,11 @@ object FeatureGate {
     */
   val WindowSnapshotCacheEnabledKey: String = "spark.openivm.refresh.windowSnapshotCache.enabled"
 
+  /** The shortest load in milliseconds that limits a view's repair: a repair that looks for its keys longer than CREATE
+    * took to load the view computes the view instead and writes the rows that differ.
+    */
+  val RepairLimitMinMsKey: String = "spark.openivm.refresh.repairLimit.minMs"
+
   /** Emit the running-window suffix-extend refresh for cumulative
     * `SUM/MIN/MAX/COUNT/AVG OVER (PARTITION BY k ORDER BY d)` WINDOW MVs on a
     * proven insert-only batch: affected partitions whose new rows sort strictly
@@ -1219,6 +1224,9 @@ object FeatureGate {
       .getOption(WindowTopOneAppendEnabledKey)
       .map(_.toBoolean)
       .getOrElse(boolConf(spark.sparkContext.getConf, WindowTopOneAppendEnabledKey, default = true))
+
+  def repairLimitMinMs(spark: SparkSession): Long =
+    spark.conf.getOption(RepairLimitMinMsKey).fold(10000L)(_.trim.toLong)
 
   def windowSnapshotCacheEnabled(conf: SparkConf): Boolean =
     boolConf(conf, WindowSnapshotCacheEnabledKey, default = true)
