@@ -233,6 +233,12 @@ feed must be readable from the consumer's acknowledged version. This does
 not change `skipChangeCommits` or treat a dropped and recreated table as the
 original source.
 
+When CREATE rewrites an `EXISTS`, `NOT EXISTS`, or `IN` predicate as a join,
+it records the SQL you wrote separately from the SQL it maintains. Restating
+the original CREATE therefore recognizes the view, including when publishing
+it or recovering from missing change data. For older registrations that only
+have the executed SQL, the rewrite must match that stored definition.
+
 **Changed SQL.** For replaceable external MVs, keep the same properties on
 `CREATE OR REPLACE MATERIALIZED VIEW`. Retry that same command if interrupted
 between generation replacement and its publication. For a managed lakehouse, stop the old
