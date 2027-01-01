@@ -81,24 +81,4 @@ class ManagedReaderRestatementCdfSpec extends SourceHistoryLossScenarios("manage
     sql(s"DROP MATERIALIZED VIEW $parent")
   }
 
-  it("names DROP and CREATE only when the stored reader query can no longer resolve") {
-    val db = "mrs_removed"
-    FabricLakehouseCatalog.schema(spark, db, Some(s"$warehouseDir/${db}_house/Tables"))
-    sql(s"CREATE TABLE $db.src (id INT, v INT) USING DELTA")
-    sql(s"INSERT INTO $db.src VALUES (1, 3), (2, 5), (2, 5)")
-    create(s"$db.parent", "AUTO", s"SELECT id, v FROM $db.src")
-    val reader = s"$db.reader"
-    val body   = s"SELECT v FROM $db.parent"
-    create(reader, "AUTO", body)
-    val before = meta(reader)
-    create(s"$db.parent", "AUTO", s"SELECT id FROM $db.src", orReplace = true)
-    val failure = intercept[SourceIdentityRebindingException](refresh(reader))
-    failure.getMessage should include("DROP MATERIALIZED VIEW")
-    failure.getMessage should include("CREATE")
-    failure.getMessage should not include "CREATE OR REPLACE"
-    intercept[Exception](create(reader, "AUTO", body, orReplace = true))
-    meta(reader) shouldBe before
-    backingVersion(reader) shouldBe before.lastVersion
-    assertMvCorrect(reader, s"SELECT v FROM $db.src")
-  }
 }

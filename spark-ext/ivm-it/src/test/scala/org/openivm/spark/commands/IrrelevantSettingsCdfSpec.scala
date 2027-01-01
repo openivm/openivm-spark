@@ -116,52 +116,46 @@ class IrrelevantSettingsCdfSpec extends IvmParitySpecBase("irrelevant-settings")
     val view = "dsc_skip"
     val id   = spark.sessionState.sqlParser.parseTableIdentifier(view)
     def meta = MvCatalog.lookup(spark, id).get
-    val create = s"""CREATE MATERIALIZED VIEW IF NOT EXISTS $view REFRESH POLICY AUTO AS
-                    |SELECT region, SUM(amount) AS total, COUNT(*) AS n
-                    |FROM dsc_skip_src WITH ('changeFeedMode'='log','skipChangeCommits'='true') GROUP BY region""".stripMargin
-    val refresh = s"REFRESH MATERIALIZED VIEW $view"
+    val create = s"CREATE MATERIALIZED VIEW IF NOT EXISTS $view REFRESH POLICY AUTO AS " +
+      "SELECT region, SUM(amount) AS total, COUNT(*) AS n FROM dsc_skip_src " +
+      "WITH ('changeFeedMode'='log','skipChangeCommits'='true') GROUP BY region"
+    val commands = Seq(create, s"REFRESH MATERIALIZED VIEW $view")
+    def run()    = commands.foreach(sql(_).collect())
     sql(create).collect()
-    val reader                = "spark.sql.parquet.enableVectorizedReader"
-    val parser                = "spark.sql.parser.escapedStringLiterals"
-    def setting(name: String) = spark.sessionState.conf.getConfString(name)
-    val defaults              = Seq(reader, parser).map(k => k -> setting(k).toUpperCase(java.util.Locale.ROOT)).toMap
-    val original              = meta
-    val version               = mvDataVersion(view)
-    MvCommandHelper.withSessionConf(spark, defaults) {
-      sql(create).collect()
-      sql(refresh).collect()
-      meta shouldBe original
-    }
+    val original = meta
+    val version  = mvDataVersion(view)
     def refused(reason: String): Unit = {
       val before = meta
-      Seq(create, refresh).foreach { statement =>
+      commands.foreach { statement =>
         val error = intercept[OpenIvmInputSignatureException](sql(statement).collect())
-        error.getCondition shouldBe "OPENIVM_INPUT_SIGNATURE_MISMATCH"
-        error.getSqlState shouldBe "55000"
-        error.getMessage should include(reason)
-        error.getMessage should include(s"Spark ${spark.version}")
-        error.getMessage should include("same state root")
-        error.getMessage should include("previously skipped corrections")
+        (error.getCondition, error.getSqlState) shouldBe ("OPENIVM_INPUT_SIGNATURE_MISMATCH", "55000")
+        Seq(reason, s"Spark ${spark.version}", "same state root", "previously skipped corrections")
+          .foreach(text => error.getMessage should include(text))
         meta shouldBe before
         mvDataVersion(view) shouldBe version
       }
     }
-    def drift(key: String): Unit =
-      MvCommandHelper.withSessionConf(spark, Map(key -> (!setting(key).toBoolean).toString)) {
-        refused("SQL settings changed")
-      }
-    drift(reader)
+    val reader             = "spark.sql.parquet.enableVectorizedReader"
+    val parser             = "spark.sql.parser.escapedStringLiterals"
+    val time               = "spark.sql.legacy.timeParserPolicy"
+    def setting(k: String) = spark.sessionState.conf.getConfString(k)
+    val defaults = Seq(reader, parser, time).map(k => k -> setting(k).toUpperCase(java.util.Locale.ROOT)).toMap
+    MvCommandHelper.withSessionConf(spark, defaults)(run())
+    meta shouldBe original
+    def drift(k: String, value: String) =
+      MvCommandHelper.withSessionConf(spark, Map(k -> value))(refused("SQL settings changed"))
+    drift(reader, (!setting(reader).toBoolean).toString)
     sql("UPDATE dsc_skip_src SET amount=204")
     sql("INSERT INTO dsc_skip_src VALUES (1,2)")
-    drift(parser)
+    drift(parser, (!setting(parser).toBoolean).toString)
+    drift(time, if (defaults(time) == "LEGACY") "CORRECTED" else "LEGACY")
+    drift("spark.sql.openivm.test.unknownOption", "changed")
     val writer = if (spark.version.startsWith("3.")) "4.1.0" else "3.5.1"
-    val clock  = original.properties(ClockedCdf.Property)
-    val legacy = clock.replace(s"|${spark.version}:effective:", s"|$writer:")
+    val legacy = original.properties(ClockedCdf.Property).replace(s"|${spark.version}:effective:", s"|$writer:")
     MvCatalog.updateProperties(spark, id, original.properties.updated(ClockedCdf.Property, legacy))
     try refused(s"recorded on Spark $writer")
     finally MvCatalog.updateProperties(spark, id, original.properties)
-    sql(create).collect()
-    sql(refresh).collect()
+    run()
     assertMvCorrect(view, "SELECT 1 AS region, 10L AS total, 3L AS n")
   }
 

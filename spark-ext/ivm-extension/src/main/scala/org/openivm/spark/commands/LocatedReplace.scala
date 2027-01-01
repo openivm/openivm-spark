@@ -1,5 +1,7 @@
 package org.openivm.spark.commands
 
+import scala.util.Try
+
 import org.apache.hadoop.fs.Path
 import org.apache.parquet.hadoop.ParquetFileReader
 import org.apache.parquet.hadoop.util.HadoopInputFile
@@ -163,9 +165,11 @@ private[commands] object LocatedReplace {
         txn.snapshot.version == head.version && txn.metadata.id == head.metadata.id,
         "The target changed after its rows were located"
       )
-      val files = LockedDeltaScan
-        .committedFiles(txn.snapshot, spark.sessionState.conf, whole = false)
-        .getOrElse(txn.snapshot.allFiles.collect().toSeq)
+      // For a short log use the same verified file list as the pinned row scan.
+      // The transaction still tracks every file, including its deletion vector.
+      val files =
+        Try(LockedDeltaScan.committedFiles(txn.snapshot, spark.sessionState.conf, whole = true)).toOption.flatten
+          .getOrElse(txn.snapshot.allFiles.collect().toSeq)
       val vectors = useVectors(head, spark)
       val conf    = spark.sessionState.conf
       if (

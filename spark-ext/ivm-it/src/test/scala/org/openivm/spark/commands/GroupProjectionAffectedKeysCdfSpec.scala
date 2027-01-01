@@ -534,6 +534,36 @@ class GroupProjectionAffectedKeysCdfSpec extends IvmParitySpecBase("group-projec
       .count(r => r.viewName.endsWith(mv) && r.stepName == "ordered_partition_repair") shouldBe 2
   }
 
+  it("keeps an aliased history key through sibling windows with different orderings") {
+    sql("CREATE TABLE transitions(k INT, seq INT) USING DELTA")
+    sql("INSERT INTO transitions VALUES (1,1),(1,3),(2,2),(NULL,4),(3,1)")
+    val q = """WITH ranges AS (
+              | SELECT k,seq,LEAD(seq) OVER (PARTITION BY k ORDER BY seq) AS next_seq FROM transitions
+              |)
+              |SELECT a.k AS owner, a.seq, b.seq AS successor, COUNT(b.seq) OVER (PARTITION BY a.k) AS links,
+              |       ROW_NUMBER() OVER (PARTITION BY a.k ORDER BY a.seq, b.seq) AS pos
+              |FROM ranges a LEFT JOIN transitions b ON a.k = b.k AND a.next_seq = b.seq""".stripMargin
+    val mv = "chain_links"
+    sql(s"CREATE MATERIALIZED VIEW $mv REFRESH POLICY INCREMENTAL STRICT AS $q")
+    val version = mvDataVersion(mv)
+    sql("INSERT INTO transitions VALUES (1,2),(NULL,5)")
+    refreshMv(mv)
+    assertMvCorrect(mv, q)
+    sql("UPDATE transitions SET k=2,seq=5 WHERE k=1 AND seq=2")
+    refreshMv(mv)
+    assertMvCorrect(mv, q)
+    spark.read
+      .format("delta")
+      .option("readChangeFeed", "true")
+      .option("startingVersion", version + 1)
+      .load(mvDataLocation(mv))
+      .where("owner=3")
+      .count() shouldBe 0L
+    RefreshProfileCatalog
+      .scanAll(spark)
+      .count(r => r.viewName.endsWith(mv) && r.stepName == "ordered_partition_repair") shouldBe 2
+  }
+
   it("reranks projected and distinct keys and replaces a removed partition winner") {
     sql("CREATE TABLE rank_runs(k INT,seq INT,v STRING) USING DELTA")
     sql("INSERT INTO rank_runs VALUES(NULL,0,'zero'),(1,1,'first'),(1,3,'second'),(2,2,'other')")
@@ -632,6 +662,45 @@ class GroupProjectionAffectedKeysCdfSpec extends IvmParitySpecBase("group-projec
     check()
     sql("DELETE FROM streak_builds WHERE build=3")
     sql("DELETE FROM streak_runs WHERE run=1")
+    check()
+    RefreshProfileCatalog
+      .scanAll(spark)
+      .count(r => r.viewName.endsWith(mv) && r.stepName == "ordinal_suffix_repair") shouldBe 3
+  }
+
+  it("reranks hidden peers across grouped union arms when a key moves or loses its last match") {
+    sql("CREATE TABLE roster(k STRING, tag STRING) USING DELTA")
+    sql("CREATE TABLE observation(k STRING, note STRING) USING DELTA")
+    sql("CREATE TABLE report(k STRING, note STRING) USING DELTA")
+    sql("INSERT INTO roster VALUES ('a','two'),('a','one'),('b','three'),('z','last')")
+    sql("INSERT INTO observation VALUES ('a','t'),('a','t'),('b','j'),(NULL,'anon')")
+    sql("INSERT INTO report VALUES ('a','h'),('m','r')")
+    val q = """WITH seen AS (
+              | SELECT k, MAX(note) AS label FROM (
+              |   SELECT k, note FROM observation UNION ALL SELECT k, note FROM report
+              | ) sightings GROUP BY k
+              |), ids AS (
+              | SELECT k FROM seen UNION SELECT k FROM roster
+              |), peers AS (
+              | SELECT i.k, r.tag, s.label FROM ids i
+              | LEFT JOIN roster r ON i.k = r.k
+              | LEFT JOIN seen s ON i.k = s.k
+              |)
+              |SELECT ROW_NUMBER() OVER (ORDER BY k, STRUCT(*)) AS pos, k, COALESCE(tag, label) AS display
+              |FROM peers""".stripMargin
+    val mv = "ranked_union_groups"
+    sql(s"CREATE MATERIALIZED VIEW $mv REFRESH POLICY INCREMENTAL STRICT AS $q")
+    def check(): Unit = {
+      refreshMv(mv)
+      assertMvCorrect(mv, q)
+    }
+    sql("UPDATE report SET k='c' WHERE k='m'")
+    check()
+    sql("DELETE FROM observation WHERE k='a' OR k IS NULL")
+    sql("INSERT INTO roster VALUES ('a','between')")
+    check()
+    sql("DELETE FROM roster WHERE k='a'")
+    sql("UPDATE observation SET k='a' WHERE k='b'")
     check()
     RefreshProfileCatalog
       .scanAll(spark)
@@ -780,5 +849,116 @@ class GroupProjectionAffectedKeysCdfSpec extends IvmParitySpecBase("group-projec
     RefreshProfileCatalog
       .scanAll(spark)
       .exists(r => r.viewName.endsWith(mv) && r.stepName == "ordinal_scope_keys") shouldBe true
+  }
+
+  it("repairs a joined ordinal with repeated and nullable fields in its STRUCT tie breaker") {
+    sql("CREATE TABLE ord_events (k INT, seq BIGINT, payload STRING) USING DELTA")
+    sql("CREATE TABLE ord_dim (k INT, code STRING) USING DELTA")
+    sql("INSERT INTO ord_events VALUES (1, 2, 'b'), (1, 2, NULL), (2, 1, 'a'), (3, 1, 'q')")
+    sql("INSERT INTO ord_dim VALUES (1, 'A'), (2, 'B')")
+    val query =
+      """SELECT ROW_NUMBER() OVER (ORDER BY e.k, e.seq, d.code, STRUCT(e.*)) AS rn,
+        |       e.k, e.seq, e.payload, d.code
+        |FROM ord_events e LEFT JOIN ord_dim d ON d.k = e.k""".stripMargin
+    val view = "ord_struct"
+    sql(s"CREATE MATERIALIZED VIEW $view REFRESH POLICY INCREMENTAL STRICT AS $query")
+    Seq(
+      "INSERT INTO ord_events VALUES (1, 2, 'a')",
+      "UPDATE ord_dim SET code='C' WHERE k=1",
+      "DELETE FROM ord_events WHERE k=2"
+    ).foreach { change =>
+      sql(change)
+      refreshMv(view)
+      assertMvCorrect(view, query)
+    }
+    RefreshProfileCatalog
+      .scanAll(spark)
+      .count(r => r.viewName.endsWith(view) && r.stepName == "ordinal_suffix_repair") shouldBe 3
+  }
+
+  it("orders whole groups by a hidden tie breaker and retains the prior order of untouched groups") {
+    sql("CREATE TABLE ord_root (k INT, hidden STRING, payload STRING) USING DELTA")
+    sql("CREATE TABLE ord_lookup (k INT, label STRING) USING DELTA")
+    sql("INSERT INTO ord_root VALUES (1,'a','z'),(1,'b','b'),(2,'z','a'),(2,'a','y'),(NULL,'z','m'),(NULL,NULL,'z')")
+    sql("INSERT INTO ord_lookup VALUES (1,'left'),(2,'right')")
+    val query =
+      """SELECT CAST(ROW_NUMBER() OVER (ORDER BY a.k DESC NULLS LAST, STRUCT(a.*), b.label) AS BIGINT) AS rn,
+        |       a.k, a.payload, b.label
+        |FROM ord_root a LEFT JOIN ord_lookup b ON b.k = a.k""".stripMargin
+    val view = "ord_peers"
+    sql(s"CREATE MATERIALIZED VIEW $view REFRESH POLICY INCREMENTAL STRICT AS $query")
+    val changes = Seq(
+      "INSERT INTO ord_root VALUES (2,'b','c'),(2,'b','c')",
+      "UPDATE ord_root SET hidden = 'zz' WHERE payload = 'z' AND k = 1",
+      "UPDATE ord_lookup SET k = 1 WHERE k = 2",
+      "DELETE FROM ord_root WHERE k IS NULL AND hidden IS NOT NULL",
+      "UPDATE ord_root SET k = 3 WHERE payload = 'b'"
+    )
+    changes.foreach { change =>
+      sql(change)
+      refreshMv(view)
+      assertMvCorrect(view, query)
+    }
+    RefreshProfileCatalog
+      .scanAll(spark)
+      .count(r => r.viewName.endsWith(view) && r.stepName == "ordinal_suffix_repair") shouldBe changes.size
+  }
+
+  it("binds a struct peer prefix to the aliases below the ranking window") {
+    sql("CREATE TABLE peer_metrics (k INT, n INT, price DECIMAL(27,2), tag STRING) USING DELTA")
+    sql("CREATE TABLE peer_groups (k INT, label STRING) USING DELTA")
+    sql("INSERT INTO peer_groups VALUES (1,'one'),(2,'two')")
+    sql(
+      "INSERT INTO peer_metrics VALUES (1,1,9007199254740992.01,'z'),(1,1,9007199254740992.02,'a'),(2,NULL,1,'b')"
+    )
+    // Spark projects the identity cast below the Window. The two prices
+    // collide as doubles, so keep the decimal for ordering within a group.
+    val query =
+      """SELECT ROW_NUMBER() OVER (ORDER BY a.k, g.label, STRUCT(a.*)) AS rn,
+        |       a.k, CAST(a.n AS INT) AS n, CAST(a.price AS DOUBLE) AS price, a.tag, g.label
+        |FROM peer_metrics a LEFT JOIN peer_groups g ON a.k = g.k""".stripMargin
+    val view = "metric_peers"
+    sql(s"CREATE MATERIALIZED VIEW $view REFRESH POLICY INCREMENTAL STRICT AS $query")
+    val changes = Seq(
+      "UPDATE peer_metrics SET price = 9007199254740992.03 WHERE tag='z'",
+      "UPDATE peer_groups SET k=3 WHERE k=2",
+      "DELETE FROM peer_metrics WHERE tag='a'"
+    )
+    changes.foreach { change =>
+      sql(change)
+      refreshMv(view)
+      assertMvCorrect(view, query)
+    }
+    RefreshProfileCatalog
+      .scanAll(spark)
+      .count(r => r.viewName.endsWith(view) && r.stepName == "ordinal_suffix_repair") shouldBe changes.size
+  }
+
+  it("reranks complete peer groups when a grouped fact joins a hidden lookup order key") {
+    sql("CREATE TABLE ord_sales (team STRING, area INT, amount INT) USING DELTA")
+    sql("CREATE TABLE ord_map (team STRING, pos INT, label STRING) USING DELTA")
+    sql("INSERT INTO ord_sales VALUES ('a',1,5),('a',1,12),('b',2,3),('a',3,2),('c',1,7)")
+    sql("INSERT INTO ord_map VALUES ('a',2,'x'),('a',NULL,'y'),('b',1,'z'),('b',3,'b')")
+    val query =
+      """WITH totals AS (SELECT team, area, SUM(amount) AS n FROM ord_sales GROUP BY team, area)
+        |SELECT CAST(ROW_NUMBER() OVER (ORDER BY a.team, a.area, m.pos, m.label) AS INT) AS rn,
+        |       a.team, a.area, a.n, COALESCE(m.pos, -1) AS position_key, m.label
+        |FROM totals a LEFT JOIN ord_map m ON m.team = a.team""".stripMargin
+    val view = "ord_grouped_peers"
+    sql(s"CREATE MATERIALIZED VIEW $view REFRESH POLICY INCREMENTAL STRICT AS $query")
+    val changes = Seq(
+      "INSERT INTO ord_sales VALUES ('a',1,3),('b',3,7)",
+      "UPDATE ord_map SET pos = 4 WHERE label = 'y'",
+      "UPDATE ord_map SET team = 'c' WHERE label = 'x'",
+      "DELETE FROM ord_sales WHERE team = 'b' AND area = 2"
+    )
+    changes.foreach { change =>
+      sql(change)
+      refreshMv(view)
+      assertMvCorrect(view, query)
+    }
+    RefreshProfileCatalog
+      .scanAll(spark)
+      .count(r => r.viewName.endsWith(view) && r.stepName == "ordinal_suffix_repair") shouldBe changes.size
   }
 }

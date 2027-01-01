@@ -169,11 +169,17 @@ private[spark] object SparkExpressionPrepass {
   /** A cast Spark's analysis adds, for the operand it converts: written out around the operand, innermost type first,
     * or, for a constant, as the value Spark computes for it, keeping a set operation branch's column `name`.
     */
-  private final case class ImplicitCast(types: Seq[String], value: Option[String], name: Option[String] = None) {
+  private final case class ImplicitCast(
+      types: Seq[String],
+      value: Option[String],
+      name: Option[String] = None,
+      projection: Option[String] = None
+  ) {
     private def named(text: String): String = name.fold(text)(n => s"$text AS `${n.replace("`", "``")}`")
-    def render(operand: String): String = named(
-      types.foldLeft(operand)((text, dataType) => s"CAST($text AS $dataType)")
-    )
+    def render(operand: String): String = projection match {
+      case Some(columns) => s"SELECT $columns FROM ($operand) AS openivm_distinct_arm"
+      case None          => named(types.foldLeft(operand)((text, dataType) => s"CAST($text AS $dataType)"))
+    }
     def constant: Option[String] = value.map(named)
   }
 
@@ -1601,6 +1607,20 @@ private[spark] object SparkExpressionPrepass {
         targets += ((cast, Text, scope))
       case literal: Literal if hasExplicitOffset(literal) =>
         targets += ((literal, Timestamp, scope))
+      // CAST('…+00:00' AS TIMESTAMP) and TIMESTAMP '…+00:00' denote the same instant.
+      // Keep local times and TIMESTAMP_NTZ untouched. An invalid cast stays with Spark.
+      case cast @ Cast(text @ Literal(_: UTF8String, StringType), TimestampType, _, _)
+          if offsetTimestampText.pattern.matcher(text.sql).matches() =>
+        bindSparkConstant(cast).flatMap(bound => scala.util.Try(bound.eval()).toOption) match {
+          case Some(micros: Long) =>
+            val span   = expressionSpan(sql, cast)
+            val origin = cast.origin.copy(startIndex = Some(span.start), stopIndex = Some(span.end - 1))
+            val instant = org.apache.spark.sql.catalyst.trees.CurrentOrigin.withOrigin(origin) {
+              Literal(micros, TimestampType)
+            }
+            targets += ((instant, Timestamp, scope))
+          case _ => expressions(text, scope)
+        }
       case alias: Alias if safeKeyAliases.contains(normalized(alias.name)) && canTemplate(alias.child) =>
         val span = expressionSpan(sql, alias.child)
         SparkFunctionShimSql.namedStructTypeSeed(sql.substring(span.start, span.end)) match {
@@ -1844,7 +1864,12 @@ private[spark] object SparkExpressionPrepass {
             flat   = distinctFields(flattenStruct(analyzed))
             fields = flat.collect { case a: Attribute => a }
             if fields.nonEmpty && fields.size == flat.size
-            columns <- fieldColumns(fields)
+            owners = order.child.collect {
+              case UnresolvedStar(Some(target)) => normalized(target.last)
+              case attr: UnresolvedAttribute if attr.nameParts.size > 1 =>
+                normalized(attr.nameParts.init.last)
+            }.toSet
+            columns <- fieldColumns(fields, owners)
           } {
             val direction = if (order.direction == Descending) "DESC NULLS LAST" else "ASC NULLS FIRST"
             structuralEdits.update(item, columns.map(c => s"$c $direction").mkString(", "))
@@ -1887,7 +1912,7 @@ private[spark] object SparkExpressionPrepass {
                   case None         => in.output
                   case Some(target) => in.output.filter(_.qualifier.map(normalized).endsWith(target.map(normalized)))
                 }
-                if (columns.isEmpty) None else fieldColumns(columns)
+                if (columns.isEmpty) None else fieldColumns(columns, star.target.map(t => normalized(t.last)).toSet)
               }
             case nested if structArgs(nested).isDefined => fields(structArgs(nested).get)
             case arg => Some(Seq(text(originSpan(sql, arg).start, originSpan(sql, arg).end)))
@@ -1912,13 +1937,16 @@ private[spark] object SparkExpressionPrepass {
       case _ =>
     }
 
-    // A struct's fields as columns, qualified by their relation where two share a name, as `struct(*)` over a join.
-    def fieldColumns(fields: Seq[Attribute]): Option[Seq[String]] = {
+    // A qualified star can share a name with a column outside the struct. Keep its owner even
+    // when the name occurs just once in the expanded fields.
+    def fieldColumns(fields: Seq[Attribute], owners: Set[String]): Option[Seq[String]] = {
       val shared = fields.groupBy(a => normalized(a.name)).collect { case (name, same) if same.size > 1 => name }.toSet
       val columns = fields.map { a =>
         val column = OpenIvmCompiler.quoteDuckdbIdent(a.name)
-        if (!shared(normalized(a.name))) Some(column)
-        else a.qualifier.lastOption.map(owner => s"${OpenIvmCompiler.quoteDuckdbIdent(owner)}.$column")
+        val owner  = a.qualifier.lastOption
+        if (shared(normalized(a.name)) || owner.exists(q => owners(normalized(q))))
+          owner.map(q => s"${OpenIvmCompiler.quoteDuckdbIdent(q)}.$column")
+        else Some(column)
       }
       if (columns.forall(_.isDefined) && columns.flatten.map(normalized).distinct.size == columns.size)
         Some(columns.flatten)
@@ -2297,7 +2325,11 @@ private[spark] object SparkExpressionPrepass {
             cast.constant
               .filter(_ => held.isEmpty)
               .map(value => span -> ((_: String) => value))
-              .orElse(if (cast.types.nonEmpty) Some(span -> ((operand: String) => cast.render(operand))) else None)
+              .orElse(
+                if (cast.types.nonEmpty || cast.projection.nonEmpty)
+                  Some(span -> ((operand: String) => cast.render(operand)))
+                else None
+              )
         }
     }
     // Spark sums the values of an AVG in DOUBLE unless they are DECIMAL. The native compiler keeps an integral
@@ -3012,6 +3044,16 @@ private[spark] object SparkExpressionPrepass {
         branches(distinct.child).map(_.map(branch => branch.copy(grouped = branch.list.indices.toSet)))
       case _ => None
     }
+    // A name generated for an unnamed expression need not agree across Spark and the compiler.
+    def addressable(branch: LogicalPlan, output: Seq[Attribute]): Boolean =
+      output.map(_.name.toLowerCase(Locale.ROOT)).distinct.size == output.size &&
+        branches(branch).flatMap(_.headOption).exists { first =>
+          first.list.size == output.size && first.list.zip(output).forall {
+            case (a: Alias, col)               => a.name == col.name
+            case (a: UnresolvedAttribute, col) => a.nameParts.last == col.name
+            case _                             => false
+          }
+        }
     // Each written branch of `analyzed`, with the casts Spark adds to each of its columns there and above, `after`.
     def unionColumns(
         analyzed: Union,
@@ -3035,6 +3077,25 @@ private[spark] object SparkExpressionPrepass {
               }
               if (own.forall(_.isDefined) && own.exists(_.exists(_.nonEmpty))) (input, own.flatten) else (child, Nil)
             case _ => (child, Nil)
+          }
+          // A UNION DISTINCT nested under UNION ALL deduplicates before Spark widens its result.
+          // Preserve peer multiplicity and let both the changed keys and the replacement use the
+          // final decimal scale. Pushing this cast into either inner arm would merge distinct rows.
+          (input, branch) match {
+            case (Distinct(_: Union), Distinct(_: Union))
+                if own.exists(_.exists(narrows)) && own.flatten.forall(widensDecimal) &&
+                  addressable(branch, input.output) =>
+              for (
+                start <- branch.origin.startIndex; end <- branch.origin.stopIndex if start >= 0 && end < sql.length
+              ) {
+                val select = input.output.zip(own).map { case (field, chain) =>
+                  val name = s"`${field.name.replace("`", "``")}`"
+                  if (chain.isEmpty) name
+                  else chain.foldLeft(name)((c, cast) => s"CAST($c AS ${cast.dataType.sql})") + s" AS $name"
+                }
+                casts.update(Span(start, end + 1), ImplicitCast(Nil, None, projection = Some(select.mkString(", "))))
+              }
+            case _ =>
           }
           val chains = input.output.indices.map(k => own.lift(k).getOrElse(Nil) ++ after.lift(k).getOrElse(Nil))
           (input, branch) match {

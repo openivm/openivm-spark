@@ -27,6 +27,29 @@ class WindowOwnerKeysCdfSpec extends IvmParitySpecBase("window-owner-keys") with
     cdf.where("owner = 'clean'").count() shouldBe 0L
   }
 
+  it("repairs both groups when the winning row moves and when it is retracted") {
+    sql("CREATE TABLE readings(id INT, owner STRING, seq INT, v INT) USING DELTA")
+    sql("INSERT INTO readings VALUES (1,'a',1,5),(2,'a',1,0),(3,NULL,1,7),(4,'clean',1,1)")
+    sql(s"CREATE MATERIALIZED VIEW history $policy AS SELECT * FROM readings")
+    val query = """WITH ranked AS (
+                  | SELECT *, ROW_NUMBER() OVER (PARTITION BY id ORDER BY seq DESC, STRUCT(*)) AS rn FROM history
+                  |)
+                  |SELECT owner, COUNT(*) AS n, SUM(CASE WHEN v > 0 THEN 1 ELSE 0 END) AS active
+                  |FROM ranked WHERE rn = 1 GROUP BY owner""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW reading_groups $policy AS $query")
+    sql(s"CREATE MATERIALIZED VIEW totals $policy AS SELECT * FROM reading_groups")
+    def verify(): Unit = {
+      refreshMv("history")
+      check("reading_groups", query, WindowPartitionKeys.Step)
+      refreshMv("totals")
+      assertMvCorrect("totals", query)
+    }
+    sql("INSERT INTO readings VALUES (1,NULL,2,0),(3,'b',2,5)")
+    verify()
+    sql("DELETE FROM readings WHERE seq=2")
+    verify()
+  }
+
   it("repairs old owners and remaining peers of a window above grouped facts and a lookup") {
     sql("CREATE TABLE usage_rows(device STRING, owner STRING, ts TIMESTAMP, n INT) USING DELTA")
     sql(
@@ -110,6 +133,21 @@ class WindowOwnerKeysCdfSpec extends IvmParitySpecBase("window-owner-keys") with
        |)
        |SELECT b.owner,l.label FROM (SELECT owner,$key AS id FROM bids WHERE rn=1) b
        |LEFT JOIN (SELECT * FROM labels WHERE rn=1) l ON b.id=l.ref""".stripMargin
+  }
+
+  it("keeps duplicate peers and nullable fields of a structured lookup order exact") {
+    sql("CREATE TABLE peer_bids(owner STRING, ref INT, score INT) USING DELTA")
+    sql("CREATE TABLE peer_labels(ref INT, label STRING, rev INT) USING DELTA")
+    sql("INSERT INTO peer_bids VALUES ('east',1,7),('clean',3,8)")
+    sql("INSERT INTO peer_labels VALUES (1,'old',1),(1,'old',1),(3,'stable',1)")
+    val q = rankedLabels("peer_bids", "peer_labels")
+      .replace("score DESC", "score DESC, STRUCT(*)")
+      .replace("rev DESC", "rev DESC, STRUCT(*)")
+    sql(s"CREATE MATERIALIZED VIEW peer_owners $policy AS $q")
+    sql("INSERT INTO peer_bids VALUES ('west',1,9)")
+    check("peer_owners", q)
+    sql("INSERT INTO peer_labels VALUES (1,NULL,1),(1,NULL,1)")
+    check("peer_owners", q)
   }
 
   it("traces either tied candidate to its partition on lookup-only changes") {

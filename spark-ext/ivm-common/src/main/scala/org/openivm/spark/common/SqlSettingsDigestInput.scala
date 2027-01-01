@@ -63,20 +63,16 @@ private[spark] object SqlSettingsDigestInput {
   def apply(spark: SparkSession, ignored: Set[String] = Set.empty): Map[String, String] =
     complete(spark) -- ignored - Placement
 
-  /** Keep unregistered extension options, but use effective values for registered Spark SQL keys.
-    * Read the projection limit as inherited, not as overridden on the isolated refresh session.
-    */
+  /** Restore the inherited projection cap before reading typed defaults and their fallbacks. */
   def effective(spark: SparkSession, ignored: Set[String]): Map[String, String] = {
     val inherited = complete(spark)
     val conf      = spark.sessionState.conf
-    val settings =
-      if (!inherited.contains(FeatureGate.ProjectionCandidateLimitInheritedKey)) conf
-      else {
-        val copy = conf.clone()
-        val key  = FeatureGate.ProjectionCandidateLimitSparkKey
-        inherited.get(key).fold(copy.unsetConf(key))(copy.setConfString(key, _))
-        copy
-      }
+    val settings = inherited.get(FeatureGate.ProjectionCandidateLimitInheritedKey).fold(conf) { _ =>
+      val copy = conf.clone()
+      val key  = FeatureGate.ProjectionCandidateLimitSparkKey
+      inherited.get(key).fold(copy.unsetConf(key))(copy.setConfString(key, _))
+      copy
+    }
     SqlConfAccess.effective(settings) -- ignored - Placement - FeatureGate.TextScanGuardScopeKey
   }
 

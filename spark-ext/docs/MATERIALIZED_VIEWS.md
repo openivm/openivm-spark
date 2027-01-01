@@ -566,41 +566,30 @@ If a snapshot-pinned lookup precludes keyed repair, the rejection does not
 leave a pending pinned operation.
 
 CREATE and each snapshot rebuild record the Spark version and a digest of
-the SQL settings that computed the rows. An ordinary incremental refresh
-checks that record before accepting retained rows, even with no source writes,
-a metadata-only commit, or changes that cancel. A matching query hash does
-not replace this check. For example, the session time zone can change
-`CAST(ts AS DATE)` ([#651](https://github.com/openivm/openivm-spark/issues/651)).
-With ANSI off, changing `spark.sql.legacy.sizeOfNull` from `true` to `false`
-changes `size(split(NULL, ','))` from `-1` to `NULL` even though the query
-reads no time zone ([#718](https://github.com/openivm/openivm-spark/issues/718)).
+the SQL settings that computed the rows. Ordinary incremental refreshes check
+both before retaining rows, even on idle, metadata-only or net-zero cuts.
+For example, the session time zone can change `CAST(ts AS DATE)`
+([#651](https://github.com/openivm/openivm-spark/issues/651)). With ANSI off,
+changing `spark.sql.legacy.sizeOfNull` from `true` to `false` changes
+`size(split(NULL, ','))` from `-1` to `NULL` without changing the query
+([#718](https://github.com/openivm/openivm-spark/issues/718)).
 
-On a mismatch, `INCREMENTAL STRICT` refuses before writing or acknowledging
-the input cut (`sql_settings_unproven`). Restore the original settings, or
-run `REFRESH MATERIALIZED VIEW name FULL` under the intended settings to
-establish a new baseline without changing the policy. `AUTO` and
-`INCREMENTAL` recompute from captured inputs and report `full_refresh_executed`
-with reason `sql_settings_changed`. The next refresh under those settings can
-apply changes incrementally again. `ALTER MATERIALIZED VIEW ... ADVANCE SOURCE
-VERSIONS` cannot recompute; run it under the recorded settings.
+On mismatch, `INCREMENTAL STRICT` refuses before writing or advancing cursors
+(`sql_settings_unproven`). Restore the original settings or run `REFRESH
+MATERIALIZED VIEW name FULL` to record a new baseline under the same policy.
+`AUTO` and `INCREMENTAL` recompute from captured inputs (`full_refresh_executed`,
+reason `sql_settings_changed`), then can refresh incrementally again.
+`ALTER MATERIALIZED VIEW ... ADVANCE SOURCE VERSIONS` cannot recompute;
+use the original settings. Source-free views can prove unchanged rows directly.
+`FULL` snapshots and clocks have separate freshness checks.
 
-These rules concern retained incremental rows. Source-free views can prove
-the stored rows unchanged directly. `FULL` snapshots, clocks and explicit
-Delta input subscriptions have their own freshness and recovery checks.
-
-An explicit or database-defaulted Delta subscription signs the query and
-effective SQL settings together with the Spark version, even for an untimed
-aggregate. New signatures use the same typed settings for the clock and the
-input scope: setting a flag explicitly to its effective default is not drift.
-Older records must still reproduce their original digest. Neither a matching
-query nor matching visible settings prove equivalent behavior across Spark
-versions. `CREATE ... IF NOT EXISTS` and `REFRESH` report
-`OPENIVM_INPUT_SIGNATURE_MISMATCH` (`55000`) for a changed query, runtime or
-settings ([#725](https://github.com/openivm/openivm-spark/issues/725)).
-Retry the original query on the same state root with its original runtime
-and settings. If that runtime is unavailable, preserve the root until a
-migration can carry forward the accepted inputs. A new baseline from the
-physical snapshot is a different operation: it includes skipped corrections.
+Explicit and database-defaulted Delta subscriptions sign the query, effective
+settings and Spark version, including for untimed aggregates. `CREATE ... IF
+NOT EXISTS` and `REFRESH` report `OPENIVM_INPUT_SIGNATURE_MISMATCH` (`55000`)
+on drift ([#725](https://github.com/openivm/openivm-spark/issues/725)).
+Retry the original query on the same root with the original runtime and
+settings. If unavailable, preserve the root for migration: a new baseline
+from the physical snapshot would include skipped corrections.
 
 A clock-window refresh that finds a new Delta table at the path of a collected input
 refuses before writing. Reusing the path and version numbers does not make the
@@ -753,39 +742,32 @@ matches NaN, and only `<=>` matches NULL to NULL. The row comparison
 still checks the original floating-point bits, so a sign-only payload
 change is not lost.
 
-**Settings a view records.** For incremental rows, OpenIVM enumerates Spark's
-SQLConf registry, including internal entries, and reads each `spark.sql.*`
-entry through its typed getter and string converter. This resolves defaults
-and fallback values, unlike the public display list. An internal entry at its
-declared default is represented by absence, even after lazy registration or
-an explicit `SET` to that default. Explicit session keys not in the registry
-also count. This includes ANSI mode, parser behavior,
-legacy time policy, reader options and new SQL flags without maintaining a
-list of semantic switches. The digest records the Spark version and which
-exclusions were proved, not the settings themselves. Earlier digests are checked against the earlier
+**Settings a view records.** OpenIVM reads `spark.sql.*` entries from the
+SQLConf registry through their typed getters and string converters. Unlike
+the display list this includes internal entries and resolves fallback values.
+An internal default is represented by absence, even after lazy registration
+or an explicit `SET` to that default. Explicit unregistered settings count
+too. This covers ANSI, parser, time policy, reader and new SQL options without
+a list of semantic switches. Older digests must still match their original
 representation on the same runtime.
 
-The check is conservative. Apart from placement and catalog options below,
-the incremental digest excludes execution tuning (`spark.sql.adaptive.*`,
-`spark.sql.autoBroadcastJoinThreshold`, `spark.sql.optimizer.runtime*`),
-`spark.sql.shuffle.partitions` and `spark.sql.files.{openCostInBytes,
-maxPartitionBytes,minPartitionNum,maxPartitionNum}`. Spark's file writer
-uses `spark.sql.files.maxRecordsPerFile` only to rotate output files, so
-changing that limit does not require rebuilding rows. The digest also omits
-`spark.sql.optimizer.expressionProjectionCandidateLimit`: Spark uses it to
-bound alias candidates for output ordering and partitioning, not to compute
-row values. For query-specific exclusions, the initial load and repair plans must both
-prove a setting irrelevant to omit it. Byte operations that never format
-binary data can ignore `spark.sql.binaryOutputStyle`. Simple columns, literals
-other than timestamps, zone-independent casts and basic aggregates can ignore
-`spark.sql.session.timeZone`. A direct projection of input columns also ignores
-`spark.sql.parser.escapedStringLiterals`, `spark.sql.datetime.java8API.enabled`
-and `spark.sql.legacy.sizeOfNull`: it parses no string value, converts no
-external date and evaluates no size expression.
+For ordinary incremental rows, the digest excludes execution tuning
+(`spark.sql.adaptive.*`, `spark.sql.autoBroadcastJoinThreshold`,
+`spark.sql.optimizer.runtime*`), `spark.sql.shuffle.partitions` and
+`spark.sql.files.{openCostInBytes,maxPartitionBytes,minPartitionNum,maxPartitionNum}`.
+`spark.sql.files.maxRecordsPerFile` only rotates output files;
+`spark.sql.optimizer.expressionProjectionCandidateLimit` only bounds alias
+candidates for output ordering and partitioning.
 
-A refresh rechecks those exclusions against the current plan. If an upstream
-policy switch adds a filter, for example, the old proof may no longer apply.
-In that case a second digest must match even the previously excluded values.
+Both load and repair plans must justify any further exclusions. Byte operations
+that never format binary data can ignore `spark.sql.binaryOutputStyle`.
+Simple columns, non-timestamp literals, zone-independent casts and basic
+aggregates can ignore `spark.sql.session.timeZone`. A direct column projection
+also ignores `spark.sql.parser.escapedStringLiterals`,
+`spark.sql.datetime.java8API.enabled` and `spark.sql.legacy.sizeOfNull`:
+it parses no string value, converts no external date and evaluates no size.
+Refresh rechecks the recorded exclusions. If the plan no longer justifies
+them, a second digest must match even the formerly excluded values.
 
 The shared settings input also leaves out
 `spark.sql.warehouse.dir`, which only places tables a statement creates, and
@@ -2193,7 +2175,10 @@ emptying or unconditional DELETE, TRUNCATE, overwrite writes (including partitio
 overwrites and streaming complete mode), and REPLACE/CREATE OR REPLACE. It also
 refuses dropped columns and changes to existing types, including nested structs,
 arrays and maps. Appends, partial deletes/updates, maintenance and additive
-schema changes remain allowed. Enable the guard in every producer; it cannot
+schema changes remain allowed, with Delta's normal isolation for blind appends.
+Partial deletes and approved resets use whole-table serializable conflict detection:
+disjoint partial deletes must not jointly empty a retained input.
+Enable the guard in every producer; it cannot
 protect writes from other applications that have not enabled it.
 
 The typed `OPENIVM_RETAINED_INPUT_WRITE_REFUSED` condition (SQLSTATE `55000`)

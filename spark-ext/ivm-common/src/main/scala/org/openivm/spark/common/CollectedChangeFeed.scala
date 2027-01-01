@@ -25,14 +25,15 @@ import scala.util.control.NonFatal
   *
   * An engine may plan the `delta` source's bounded `readChangeFeed` read through its own relation, or
   * bind a later schema than the one collected. This scan takes the log, both versions and the read
-  * schema from the snapshot that set the range. Rows decode through JVM rows, as they do in Delta's
-  * own change-feed relation, so their text matches that relation's other readers.
+  * schema from the snapshot that set the range. By default text is decoded through JVM rows as in Delta's
+  * change-feed relation. Callers that need the original bytes can keep the Catalyst rows instead.
   */
 private[spark] final case class CollectedChangeFeed(
     end: Snapshot,
     start: Long,
     sqlContext: SQLContext,
-    staged: Option[DataFrame] = None
+    staged: Option[DataFrame] = None,
+    byteExact: Boolean = false
 ) extends BaseRelation
     with PrunedFilteredScan {
 
@@ -53,14 +54,18 @@ private[spark] final case class CollectedChangeFeed(
   override def sizeInBytes: Long =
     estimatedBytes.getOrElse(sqlContext.sparkSession.sessionState.conf.defaultSizeInBytes)
 
+  override def needConversion: Boolean = !byteExact
+
   override def buildScan(requiredColumns: Array[String], filters: Array[Filter]): RDD[Row] = {
     // The scan binds its file-read settings here, so check again in case they changed after `read`.
     CollectedChangeFeed.requireStrictFileReads(sqlContext.sparkSession)
-    staged
+    val data = staged
       .fold(CollectedChangeFeed.changes(sqlContext.sparkSession, end, start, end.version, requiredColumns.toSeq)) {
         rows => rows.select(requiredColumns.toSeq.map(name => col(s"`${name.replace("`", "``")}`")): _*)
       }
-      .rdd
+    // Spark's V1 interface declares RDD[Row] even when needConversion=false,
+    // where the scan must return Catalyst rows. This preserves invalid UTF-8.
+    if (needConversion) data.rdd else data.queryExecution.toRdd.asInstanceOf[RDD[Row]]
   }
 }
 
@@ -288,13 +293,17 @@ private[spark] object CollectedChangeFeed {
       source: String,
       start: Long,
       end: Snapshot,
-      staged: Option[DataFrame] = None
+      staged: Option[DataFrame] = None,
+      byteExact: Boolean = false
   ): DataFrame = {
     requireBound(spark, source, start, end)
     // A source without a change data feed is read from its Delta log (LogInputs).
     if (staged.isEmpty && LogInputs.isLogInput(end.deltaLog))
       LogInputs.changes(spark, end.deltaLog, start - 1L, end.version)
     else
-      StreamingDatasetAccess.ofRows(spark, LogicalRelation(CollectedChangeFeed(end, start, spark.sqlContext, staged)))
+      StreamingDatasetAccess.ofRows(
+        spark,
+        LogicalRelation(CollectedChangeFeed(end, start, spark.sqlContext, staged, byteExact))
+      )
   }
 }

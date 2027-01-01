@@ -37,7 +37,8 @@ private[spark] object FixedDurationAdd {
 
   private def eligible(t: TimestampAdd): Boolean =
     t.unit.equalsIgnoreCase("HOUR") &&
-      t.timestamp.isInstanceOf[Attribute] && t.timestamp.dataType == TimestampType &&
+      (t.timestamp.isInstanceOf[Attribute] || t.timestamp
+        .isInstanceOf[Literal]) && t.timestamp.dataType == TimestampType &&
       t.dataType == TimestampType && t.timeZoneId.exists(id =>
         Try(java.time.ZoneId.of(id).getRules.isFixedOffset).getOrElse(false)
       ) &&

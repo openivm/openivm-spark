@@ -2,7 +2,7 @@ package org.openivm.spark.commands
 
 import java.io.File
 
-import org.openivm.spark.common.FeatureGate
+import org.openivm.spark.common.{FeatureGate, MvMetadata}
 import org.openivm.spark.common.rocksdb.{OpenIvmRocksDBRegistry, OpenIvmStateSync}
 
 class ManagedRedefinitionCdfSpec extends SourceHistoryLossScenarios("managed-redefinition") {
@@ -85,13 +85,20 @@ class ManagedRedefinitionCdfSpec extends SourceHistoryLossScenarios("managed-red
         assertMvCorrect(parent, after)
         Seq("auto", "strict").foreach { suffix =>
           val reader = s"${child}_$suffix"
-          val cut    = backingVersion(reader)
-          val error  = intercept[Exception](refresh(reader))
-          backingVersion(reader) shouldBe cut
+          val saved  = meta(reader)
+          val error  = intercept[SourceIdentityRebindingException](refresh(reader))
+          meta(reader) shouldBe saved
+          backingVersion(reader) shouldBe saved.lastVersion
           assertMvCorrect(reader, s"SELECT v FROM $db.input")
           val policy = if (suffix == "auto") "AUTO" else "INCREMENTAL STRICT"
           val repaired = if (shape == "removed") {
             error.getMessage should include("DROP MATERIALIZED VIEW")
+            error.getMessage should include("CREATE")
+            error.getMessage should not include "CREATE OR REPLACE"
+            intercept[Exception](create(reader, policy, s"SELECT v FROM $parent", orReplace = true))
+            meta(reader) shouldBe saved
+            backingVersion(reader) shouldBe saved.lastVersion
+            assertMvCorrect(reader, s"SELECT v FROM $db.input")
             sql(s"DROP MATERIALIZED VIEW $reader")
             val corrected = s"SELECT id FROM $parent"
             create(reader, policy, corrected)
@@ -105,6 +112,32 @@ class ManagedRedefinitionCdfSpec extends SourceHistoryLossScenarios("managed-red
           }
           assertMvCorrect(reader, repaired)
         }
+    }
+  }
+
+  it("catches up a publisher on restatement before a downstream reader refreshes under AUTO and STRICT") {
+    val db = "sdp_publication"
+    FabricLakehouseCatalog.schema(spark, db, Some(s"$warehouseDir/sdp_house/Tables"))
+    Seq("AUTO" -> "auto", "INCREMENTAL STRICT" -> "strict").foreach { case (policy, suffix) =>
+      val source    = s"$db.src_$suffix"
+      val view      = s"$db.mv_$suffix"
+      val reader    = s"$db.reader_$suffix"
+      val published = s"pub_$suffix"
+      sql(s"CREATE TABLE $source(k INT, v INT) USING DELTA")
+      sql(s"INSERT INTO $source VALUES (1,10),(2,20)")
+      val body = s"SELECT k,v FROM $source WHERE k=1"
+      val definition =
+        s"MATERIALIZED VIEW $view TBLPROPERTIES ('openivm.publish.table'='$published') REFRESH POLICY $policy AS $body"
+      sql(s"CREATE $definition")
+      create(reader, policy, s"SELECT k,v FROM $view")
+      val id = meta(view).properties(MvMetadata.TargetDeltaTableIdKey)
+      sql(s"INSERT INTO $source VALUES (1,11)")
+      sql(s"CREATE OR REPLACE $definition")
+      assertMvCorrect(view, body)
+      assertMvCorrect(s"$db.$published", body)
+      meta(view).properties(MvMetadata.TargetDeltaTableIdKey) shouldBe id
+      refresh(reader)
+      assertMvCorrect(reader, body)
     }
   }
 }

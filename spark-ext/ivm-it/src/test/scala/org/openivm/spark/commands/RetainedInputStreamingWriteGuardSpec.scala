@@ -1,12 +1,16 @@
 package org.openivm.spark.commands
 
-import java.nio.file.Files
-import org.apache.hadoop.fs.Path
-import org.apache.spark.sql.DataFrame
-import org.apache.spark.sql.delta.DeltaLog
-import org.apache.spark.sql.streaming.Trigger
-import org.openivm.spark.analyzer.RetainedInputWriteGuard
-import org.openivm.spark.common.{FeatureGate, OpenIvmRetainedInputWriteException}
+import java.io.File
+import java.util.UUID
+import java.util.concurrent.{Callable, Executors, TimeUnit}
+import java.util.concurrent.atomic.AtomicBoolean
+import io.delta.tables.DeltaTable
+import org.apache.spark.sql.SparkSession
+import org.apache.spark.sql.delta.{DeltaOptions, OptimisticTransaction, TransactionExecutionObserver}
+import org.apache.spark.sql.delta.sources.DeltaSink
+import org.apache.spark.sql.streaming.{OutputMode, Trigger}
+import org.openivm.spark.analyzer.{GuardedRetainedInputSink, RetainedInputWriteGuard}
+import org.openivm.spark.common.{DeltaTableVersion, FeatureGate, OpenIvmRetainedInputWriteException}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 class RetainedInputStreamingWriteGuardSpec extends IvmParitySpecBase("retained-input-stream-write-guard") with CdfMode {
@@ -15,63 +19,116 @@ class RetainedInputStreamingWriteGuardSpec extends IvmParitySpecBase("retained-i
     FeatureGate.DeltaAutoCompactKey      -> "false"
   )
 
-  private def location(name: String): String =
-    spark.sessionState.catalog
-      .getTableMetadata(spark.sessionState.sqlParser.parseTableIdentifier(name))
-      .location
-      .toString
-
-  private def write(data: DataFrame, target: String, mode: String): Unit = {
-    val checkpoint = Files.createTempDirectory("riswg-checkpoint").toString
-    val query = data.writeStream
-      .format("delta")
-      .outputMode(mode)
-      .option("checkpointLocation", checkpoint)
-      .trigger(Trigger.AvailableNow())
-      .start(location(target))
-    try {
-      query.awaitTermination(90000L) shouldBe true
-    } finally query.stop()
-  }
-
-  it("guards a native Delta complete-mode sink before its first destructive commit") {
-    sql("CREATE TABLE riswg_feed (k INT) USING DELTA")
-    sql("INSERT INTO riswg_feed VALUES (1), (1)")
-    sql("CREATE TABLE riswg_complete (k INT, count BIGINT) USING DELTA")
-    sql("INSERT INTO riswg_complete VALUES (9, 9)")
-    sql(
-      "CREATE MATERIALIZED VIEW riswg_complete_mv AS SELECT k, count FROM riswg_complete " +
-        "WITH ('changeFeedMode'='log', 'skipChangeCommits'='true')"
-    )
-    val log    = DeltaLog.forTable(spark, new Path(location("riswg_complete")))
-    val before = log.update().version
-    spark.conf.set(RetainedInputWriteGuard.EnabledSetting, "true")
-    try {
-      val stream  = spark.readStream.format("delta").load(location("riswg_feed")).groupBy("k").count()
-      val failure = intercept[Exception](write(stream, "riswg_complete", "complete"))
-      Iterator
-        .iterate[Throwable](failure)(_.getCause)
-        .takeWhile(_ != null)
-        .exists(_.isInstanceOf[OpenIvmRetainedInputWriteException]) shouldBe true
-      log.update().version shouldBe before
-      assertMvCorrect("riswg_complete_mv", "SELECT k, count FROM riswg_complete")
-    } finally spark.conf.unset(RetainedInputWriteGuard.EnabledSetting)
-  }
-
-  it("allows a native append sink and keeps the accepted rows exact") {
-    sql("CREATE TABLE riswg_append_feed (k INT) USING DELTA")
-    sql("INSERT INTO riswg_append_feed VALUES (2), (3)")
-    sql("CREATE TABLE riswg_append (k INT) USING DELTA")
-    sql("INSERT INTO riswg_append VALUES (1)")
-    sql(
-      "CREATE MATERIALIZED VIEW riswg_append_mv AS SELECT k FROM riswg_append " +
-        "WITH ('changeFeedMode'='log', 'skipChangeCommits'='true')"
-    )
-    spark.conf.set(RetainedInputWriteGuard.EnabledSetting, "true")
-    try {
-      write(spark.readStream.format("delta").load(location("riswg_append_feed")), "riswg_append", "append")
-      refreshMv("riswg_append_mv")
-      assertMvCorrect("riswg_append_mv", "SELECT * FROM VALUES (1), (2), (3) AS expected(k)")
-    } finally spark.conf.unset(RetainedInputWriteGuard.EnabledSetting)
+  for (mode <- Seq("complete", "append", "batch", "native", "delete")) {
+    it(s"guards $mode writes while preserving concurrent append behavior and retained rows") {
+      val target = s"riswg_$mode"
+      sql(s"CREATE TABLE ${target}_feed (k INT, v BIGINT) USING DELTA")
+      sql(s"INSERT INTO ${target}_feed VALUES (2, 20), (3, 30)")
+      sql(s"CREATE TABLE $target (k INT, v BIGINT) USING DELTA PARTITIONED BY (k)")
+      sql(s"INSERT INTO $target VALUES ${if (mode == "delete") "(1, 10), (2, 20)" else "(1, 10)"}")
+      sql(
+        s"CREATE MATERIALIZED VIEW ${target}_mv AS SELECT * FROM $target " +
+          "WITH ('changeFeedMode'='log', 'skipChangeCommits'='true')"
+      )
+      val before   = DeltaTableVersion.requireLatest(spark, target)
+      val location = DeltaTableVersion.requireSnapshot(spark, target).deltaLog.dataPath
+      val feed     = spark.readStream.format("delta").table(s"${target}_feed")
+      val data     = if (mode == "complete") feed.groupBy("k").count().withColumnRenamed("count", "v") else feed
+      val external = spark.newSession()
+      external.conf.set(RetainedInputWriteGuard.EnabledSetting, "true")
+      val pool = Executors.newSingleThreadExecutor()
+      pool.submit(new Runnable { def run(): Unit = SparkSession.setActiveSession(external) }).get(30, TimeUnit.SECONDS)
+      val landed = new AtomicBoolean(false)
+      val writer = new TransactionExecutionObserver {
+        private var targetTransaction = false
+        def startingTransaction(f: => OptimisticTransaction): OptimisticTransaction = {
+          val txn = f
+          targetTransaction = txn.deltaLog.dataPath == location
+          txn
+        }
+        def preparingCommit[T](f: => T): T = f
+        def beginDoCommit(): Unit =
+          if (targetTransaction && landed.compareAndSet(false, true)) {
+            pool
+              .submit(new Callable[Unit] {
+                def call(): Unit = {
+                  require(OptimisticTransaction.getActive().isEmpty)
+                  external
+                    .sql(
+                      if (mode == "delete") s"DELETE FROM $target WHERE k = 2"
+                      else s"INSERT INTO $target VALUES (4, 40)"
+                    )
+                    .collect()
+                  ()
+                }
+              })
+              .get(120, TimeUnit.SECONDS)
+          }
+        def transactionCommitted(): Unit                = ()
+        def transactionAborted(): Unit                  = ()
+        def beginBackfill(): Unit                       = ()
+        def beginPostCommit(): Unit                     = ()
+        def createChild(): TransactionExecutionObserver = this
+      }
+      try
+        MvCommandHelper.withSessionConf(spark, Map(RetainedInputWriteGuard.EnabledSetting -> "true")) {
+          def write(): Unit = {
+            if (mode == "batch") sql(s"INSERT INTO $target SELECT * FROM ${target}_feed")
+            else if (mode == "delete") sql(s"DELETE FROM $target WHERE k = 1")
+            else if (mode == "native") {
+              val sink = new DeltaSink(
+                spark.sqlContext,
+                location,
+                Seq("k"),
+                OutputMode.Append(),
+                new DeltaOptions(Map.empty[String, String], spark.sessionState.conf)
+              ) {
+                override lazy val queryId: String = UUID.randomUUID().toString
+              }
+              new GuardedRetainedInputSink(sink).addBatch(0L, spark.table(s"${target}_feed"))
+            } else {
+              val query = data.writeStream
+                .format("delta")
+                .outputMode(mode)
+                .option("checkpointLocation", new File(warehouseDir, s"checkpoint-$mode").toString)
+                .trigger(Trigger.AvailableNow())
+                .start(DeltaTableVersion.requireSnapshot(spark, target).deltaLog.dataPath.toString)
+              try query.awaitTermination(90000L) shouldBe true
+              finally query.stop()
+            }
+          }
+          if (mode == "complete" || mode == "delete") {
+            val failure = intercept[Exception](TransactionExecutionObserver.withObserver(writer)(write()))
+            Iterator
+              .iterate[Throwable](failure)(_.getCause)
+              .takeWhile(_ != null)
+              .exists(error =>
+                if (mode == "complete") error.isInstanceOf[OpenIvmRetainedInputWriteException]
+                else error.getClass.getSimpleName == "ConcurrentDeleteReadException"
+              ) shouldBe true
+            DeltaTableVersion.requireLatest(spark, target) shouldBe (before + (if (mode == "delete") 1 else 0))
+            assertMvCorrect(target, "SELECT 1 AS k, 10L AS v")
+          } else {
+            TransactionExecutionObserver.withObserver(writer)(write())
+            val commits = if (mode == "append") 1 else 2
+            DeltaTableVersion.requireLatest(spark, target) shouldBe before + commits
+            DeltaTable
+              .forName(spark, target)
+              .history(commits)
+              .select("isBlindAppend")
+              .collect()
+              .forall(_.getBoolean(0)) shouldBe true
+          }
+          landed.get() shouldBe Set("batch", "native", "delete")(mode)
+          refreshMv(s"${target}_mv")
+          val rows =
+            if (mode == "complete") "(1, 10)"
+            else if (mode == "delete") "(1, 10), (2, 20)"
+            else if (mode == "append") "(1, 10), (2, 20), (3, 30)"
+            else "(1, 10), (2, 20), (3, 30), (4, 40)"
+          assertMvCorrect(s"${target}_mv", s"SELECT k, CAST(v AS BIGINT) AS v FROM VALUES $rows AS expected(k, v)")
+        }
+      finally pool.shutdownNow()
+    }
   }
 }

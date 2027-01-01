@@ -24,10 +24,14 @@ import org.apache.spark.sql.execution.command.LeafRunnableCommand
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.execution.streaming.Sink
 import org.apache.spark.sql.types.{ArrayType, DataType, MapType, StructType}
-import org.openivm.spark.common.{DeltaSourcePolicy, FeatureGate, MvCatalog, OpenIvmRetainedInputWriteException}
+import org.openivm.spark.common.{
+  DeltaSourcePolicy,
+  FeatureGate,
+  MvCatalog,
+  OpenIvmRetainedInputWriteException,
+  RewriteLineage
+}
 
-import java.nio.charset.StandardCharsets
-import java.security.MessageDigest
 import java.util.Locale
 import scala.jdk.CollectionConverters._
 
@@ -99,20 +103,20 @@ private[spark] object RetainedInputWriteGuard {
     val target = path(spark, txn.deltaLog.dataPath.toString)
     MvCatalog
       .listReadOnly(spark)
-      .flatMap { view =>
-        view.properties.get(DeltaSourcePolicy.Property).toSeq.flatMap { encoded =>
+      .filter { view =>
+        view.properties.get(DeltaSourcePolicy.Property).exists { encoded =>
           val sources = json.readTree(encoded).get("sources")
           require(sources != null && sources.isArray, "Invalid retained Delta input subscription")
-          val reads = sources.elements().asScala.exists { source =>
+          sources.elements().asScala.exists { source =>
             require(source.path("skip_change_commits").isBoolean, "Invalid retained Delta input policy")
             source.get("skip_change_commits").asBoolean() && {
               require(source.path("path").isTextual, "Invalid retained Delta input path")
               path(spark, source.get("path").asText()) == target
             }
           }
-          if (reads) Seq(view.name.unquotedString) else Nil
         }
       }
+      .map(_.name.unquotedString)
       .distinct
       .sorted
   }
@@ -146,11 +150,7 @@ private[spark] object RetainedInputWriteGuard {
     metadata.partitionColumns.foreach(partitions.add)
     val properties = definition.putObject("properties")
     metadata.configuration.toSeq.sortBy(_._1).foreach { case (key, value) => properties.put(key, value) }
-    MessageDigest
-      .getInstance("SHA-256")
-      .digest(json.writeValueAsString(definition).getBytes(StandardCharsets.UTF_8))
-      .map(byte => f"${byte & 0xff}%02x")
-      .mkString
+    RewriteLineage.sha256Utf8(json.writeValueAsString(definition))
   }
 
   def check(
@@ -159,7 +159,7 @@ private[spark] object RetainedInputWriteGuard {
       views: Seq[String],
       actions: Seq[Action],
       op: DeltaOperations.Operation
-  ): Unit = {
+  ): Boolean = {
     val metadata  = actions.collectFirst { case value: Metadata => value }.getOrElse(txn.metadata)
     val operation = op.name.toUpperCase(Locale.ROOT)
     val parameters = op.jsonEncodedValues.map { case (key, value) =>
@@ -174,11 +174,20 @@ private[spark] object RetainedInputWriteGuard {
       val unconditional =
         parameters.get("predicate").forall(value => value == "[]" || value == "[true]" || value == "true")
       val removed = actions.collect { case value: RemoveFile if value.dataChange => value.path }.toSet
-      val adds    = actions.exists { case value: AddFile => value.dataChange; case _ => false }
-      unconditional || (!adds && removed.nonEmpty &&
-        txn.snapshot.allFiles.select("path").collect().forall(row => removed(row.getString(0))))
+      // A DV update can keep an AddFile whose every physical row is deleted.
+      val addsRows = actions.exists {
+        case value: AddFile => value.dataChange && !value.numLogicalRecords.contains(0L)
+        case _              => false
+      }
+      unconditional || (!addsRows && removed.nonEmpty &&
+        txn.snapshot.allFiles
+          .filter(file => !file.numLogicalRecords.contains(0L))
+          .select("path")
+          .collect()
+          .forall(row => removed(row.getString(0))))
     }
-    if (replacement || overwrite || emptyDelete || schemaChanges.nonEmpty) {
+    val destructive = replacement || overwrite || emptyDelete || schemaChanges.nonEmpty
+    if (destructive) {
       val hash     = definitionHash(txn, metadata, op)
       val approval = s"${txn.snapshot.metadata.id}:$hash"
       // DELETE is not a reader-side reset. Use an approved empty overwrite instead, so #684 sees the reset.
@@ -199,6 +208,8 @@ private[spark] object RetainedInputWriteGuard {
           emptyDelete
         )
     }
+    // Disjoint partial deletes must not jointly empty the retained input.
+    destructive || operation == "DELETE"
   }
 }
 

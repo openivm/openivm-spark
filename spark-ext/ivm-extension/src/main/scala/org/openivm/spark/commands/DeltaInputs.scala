@@ -2099,8 +2099,7 @@ private[commands] object DeltaInputs extends Logging {
     }
   }
 
-  // Check the pinned vector before recovery, reclamation or a retained-state write. Never turn a failed proof into
-  // permission to reset. Reuse these plans when collecting the ordinary incremental interval.
+  // Check new work before reclamation or a retained-state write. Never turn a failed proof into permission to reset.
   def checkResets(
       spark: SparkSession,
       meta: MvMetadata,
@@ -2158,15 +2157,8 @@ private[commands] object DeltaInputs extends Logging {
           allowMissingSkipBaseline = resume && mode == rule.policy.mode,
           reviewAmbiguous = version => { ambiguous += version; () }
         )
-        val (change, feedGap) =
-          try skipGapPlan(log, rule.policy.mode, view, name)(plan)
-          catch {
-            case change: DeltaSourceChanges.ReadContractChange
-                if rule.policy.mode == "cdf" && changeFeedToggled(log, change.version) &&
-                  !CdfChangePropagation.logHasCdf(log) =>
-              throw disabled(log, name, Some(view), "retry the refresh")
-          }
-        val unproved = ambiguous.result()
+        val (change, feedGap) = skipGapPlan(log, rule.policy.mode, view, name)(plan)
+        val unproved          = ambiguous.result()
         // Only normal collection or a re-cut may consume this interval; the log proof here only reviews resets.
         if (!feedGap) plans += name -> change
         change.overwrites.lastOption.foreach { reset =>
@@ -2429,15 +2421,14 @@ private[commands] object DeltaInputs extends Logging {
   /** A skipping input re-cut at its current snapshot, and what the re-cut kept of its accepted rows. */
   private final case class Recut(point: Point, kept: Option[ObjectNode])
 
-  // A re-enabled feed cannot describe writes made while it was off. Only the log reader can prove the skipping
-  // interval across a feed toggle; it still validates every commit, including any other read-contract changes.
+  // Across a feed toggle, prove the skipped interval from the log without relaxing other read-contract checks.
   private def skipGapPlan(log: DeltaLog, mode: String, view: String, source: String)(
       plan: String => DeltaSourceChanges.Plan
   ): (DeltaSourceChanges.Plan, Boolean) =
     try plan(mode) -> false
     catch {
-      case change: DeltaSourceChanges.ReadContractChange
-          if mode == "cdf" && CdfChangePropagation.logHasCdf(log) && changeFeedToggled(log, change.version) =>
+      case change: DeltaSourceChanges.ReadContractChange if mode == "cdf" && changeFeedToggled(log, change.version) =>
+        if (!CdfChangePropagation.logHasCdf(log)) throw disabled(log, source, Some(view), "retry the refresh")
         try plan("log") -> true
         catch {
           case NonFatal(missing) if CdfChangeAvailability.isChangeDataUnavailable(missing) =>
@@ -2473,30 +2464,26 @@ private[commands] object DeltaInputs extends Logging {
     val gap =
       if (old.source.version == source.version) None
       else
-        Some(
-          Try(
-            skipGapPlan(log, old.rule.policy.mode, view, name) { mode =>
-              DeltaSourceChanges.plan(
-                log,
-                old.source.tableId,
-                old.source.version,
-                source.version,
-                mode,
-                skip = true,
-                managed = false,
-                old.rule.read,
-                verify = false,
-                allowMissingSkipBaseline = resume && mode == old.rule.policy.mode
-              )
-            }
-          )
-        )
+        Some(Try {
+          skipGapPlan(log, old.rule.policy.mode, view, name) { mode =>
+            DeltaSourceChanges.plan(
+              log,
+              old.source.tableId,
+              old.source.version,
+              source.version,
+              mode,
+              skip = true,
+              managed = false,
+              old.rule.read,
+              verify = false,
+              allowMissingSkipBaseline = resume && mode == old.rule.policy.mode
+            )
+          }
+        })
     val (readable, unread, unreadCount, acceptedCommits, unknownGap) = gap match {
-      case Some(Success((plan, feedGap))) =>
+      case Some(Success((plan, _))) =>
         val (readable, skipped) = plan.readableSkipped
-        if (feedGap && skipped.nonEmpty)
-          throw unprovenFeedGap(view, name, s"skipped changes at versions ${skipped.mkString(", ")} are unreadable")
-        val accepted = plan.accepted.map { case (from, to) => to - from + 1L }.sum
+        val accepted            = plan.accepted.map { case (from, to) => to - from + 1L }.sum
         (Some(readable), skipped, skipped.size.toLong, accepted, false)
       case Some(Failure(failure)) if resume && CdfChangeAvailability.isChangeDataUnavailable(failure) =>
         val expected = (old.source.version + 1L to source.version).toVector
@@ -2999,19 +2986,20 @@ private[commands] object DeltaInputs extends Logging {
         )
       ).toOption.exists(_.resetsOnly)
       if (rule.policy.mode == "cdf" && !CdfChangePropagation.logHasCdf(log) && !resetOnly) {
+        if (rule.policy.skip) {
+          val resume = OpenIvmInputRebaselineRequiredException.remedy(view)
+          throw disabled(log, s.name, Some(view), s"retry the refresh or $resume with readable input history")
+        }
         val next =
-          if (rule.policy.skip)
-            s"retry the refresh or ${OpenIvmInputRebaselineRequiredException.remedy(view)} with readable input history"
-          else
-            rebuildRefusal(spark, meta, target, analyzed, captured, program, winner, checkWinner, provenExact) match {
-              case Some(reason) =>
-                s"DROP MATERIALIZED VIEW $view and CREATE it again: a refresh cannot rebuild it because $reason. ${MaterializedDropPolicy
-                    .warning(spark, meta)}"
-              case None if meta.refreshPolicy == RefreshPolicy.Auto =>
-                "the next refresh rebuilds the view once from its inputs' current snapshots"
-              case None =>
-                OpenIvmInputRebaselineRequiredException.resumeAdvice(view).stripSuffix(".")
-            }
+          rebuildRefusal(spark, meta, target, analyzed, captured, program, winner, checkWinner, provenExact) match {
+            case Some(reason) =>
+              s"DROP MATERIALIZED VIEW $view and CREATE it again: a refresh cannot rebuild it because $reason. ${MaterializedDropPolicy
+                  .warning(spark, meta)}"
+            case None if meta.refreshPolicy == RefreshPolicy.Auto =>
+              "the next refresh rebuilds the view once from its inputs' current snapshots"
+            case None =>
+              OpenIvmInputRebaselineRequiredException.resumeAdvice(view).stripSuffix(".")
+          }
         throw disabled(log, s.name, Some(view), next)
       }
       s.name -> log

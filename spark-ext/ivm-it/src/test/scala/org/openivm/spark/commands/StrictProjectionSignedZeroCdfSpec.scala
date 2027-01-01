@@ -8,7 +8,7 @@ import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
   */
 class StrictProjectionSignedZeroCdfSpec extends IvmParitySpecBase("strict-projection-signed-zero") with CdfMode {
   override protected def extraSparkConf: Map[String, String] =
-    Map(FeatureGate.StateSyncAsyncEnabledKey -> "false")
+    Map(FeatureGate.StateSyncAsyncEnabledKey -> "false", FeatureGate.QueryLogEnabledKey -> "true")
 
   private val hash = "0123456789abcdef0123456789abcdef"
 
@@ -30,7 +30,19 @@ class StrictProjectionSignedZeroCdfSpec extends IvmParitySpecBase("strict-projec
     sql(s"CREATE MATERIALIZED VIEW spz_child REFRESH POLICY INCREMENTAL STRICT AS $child")
     sql("UPDATE spz_labels SET label = 'c' WHERE grp = 1")
     val receipt = sql(s"REFRESH MATERIALIZED VIEW spz_window EXPECT QUERY HASH '$hash' IF EXISTS").head()
-    receipt.getAs[String]("reason") shouldBe "window_partition_keys"
+    receipt.getAs[String]("outcome") shouldBe "incremental_executed"
+    // The compiler now derives grp from both feeds. Only the changed lookup group may be replaced.
+    val replacements = sql("SHOW OPENIVM QUERY LOG")
+      .collect()
+      .filter(row =>
+        row.getAs[String]("view_name").endsWith("spz_window") &&
+          row.getAs[String]("category") == "rewritten_stmt"
+      )
+      .map(_.getAs[String]("sql_text"))
+      .filter(_.contains("REPLACE WHERE"))
+    replacements should have length 1
+    replacements.head should include("REPLACE WHERE (grp IN (1))")
+    replacements.head.trim should endWith("WHERE (grp IN (1))")
     refreshMv("spz_child")
     // Spark compares -0.0 and 0.0 as equal, so compare the text that shows the sign.
     def text(query: String) = spark.sql(s"SELECT grp, CAST(x AS STRING) AS x, label, n FROM ($query)")

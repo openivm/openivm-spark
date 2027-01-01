@@ -55,8 +55,10 @@ vector settings, `CHECK` constraints, which bind only the rows later writes
 add, and support for
 the writer-only `allowColumnDefaults` and `checkConstraints` features are
 permitted. Each commit must preserve schema, partitioning, column
-mapping, change feed, reader features and OpenIVM bindings, even when a later
-commit reverses the change. A refresh that finds any other commit after its
+mapping, change feed and OpenIVM bindings, even when a later commit reverses
+the change. The only permitted new reader feature is `v2Checkpoint`, with all
+existing features retained and no other additions except the writer-only
+features above. A refresh that finds any other commit after its
 last refresh, which it cannot prove keeps that refresh's rows, fails with a typed
 error that names the commit and how to recover: `ALTER MATERIALIZED VIEW ...
 SET REFRESH POLICY FULL` lets the next refresh rewrite the view's rows, and a

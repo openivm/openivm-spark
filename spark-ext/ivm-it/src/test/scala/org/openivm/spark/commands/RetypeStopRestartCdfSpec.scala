@@ -142,13 +142,8 @@ private[commands] object RetypeStopRestart {
   }
 }
 
-/** A driver lost during a REFRESH ... FULL that retypes a view's table, at any step after its journal is published,
-  * leaves the view's readers typed in the next application: each refuses naming the view's FULL and keeps its rows. The
-  * view's next statement, dbt's CREATE IF NOT EXISTS, restores it and rebuilds it with its sources' new types (#500),
-  * and its reader then follows its rows without a FULL of its own (#494).
-  */
-abstract class RetypeStopRestartScenarios(backing: Boolean) extends AnyFunSpec with Matchers {
-  import RetypeStopRestart._
+abstract class StoppedDriverFixture extends AnyFunSpec with Matchers {
+  protected def driverOptions: Seq[String] = Nil
 
   protected def stopDriver(root: Path, driver: String, args: String*): Unit = {
     val modules = ManagementFactory.getRuntimeMXBean.getInputArguments.asScala
@@ -158,7 +153,7 @@ abstract class RetypeStopRestartScenarios(backing: Boolean) extends AnyFunSpec w
     val javaBin  = Paths.get(System.getProperty("java.home"), "bin", "java").toString
     val log      = root.resolve("stopped.log")
     val process = new ProcessBuilder(
-      (Seq(javaBin, "-Xmx2g") ++ modules ++ settings ++ Seq(
+      (Seq(javaBin, "-Xmx2g") ++ modules ++ settings ++ driverOptions ++ Seq(
         "-cp",
         System.getProperty("java.class.path"),
         driver,
@@ -172,6 +167,15 @@ abstract class RetypeStopRestartScenarios(backing: Boolean) extends AnyFunSpec w
       }
     finally if (process.isAlive) process.destroyForcibly()
   }
+}
+
+/** A driver lost during a REFRESH ... FULL that retypes a view's table, at any step after its journal is published,
+  * leaves the view's readers typed in the next application: each refuses naming the view's FULL and keeps its rows. The
+  * view's next statement, dbt's CREATE IF NOT EXISTS, restores it and rebuilds it with its sources' new types (#500),
+  * and its reader then follows its rows without a FULL of its own (#494).
+  */
+abstract class RetypeStopRestartScenarios(backing: Boolean) extends StoppedDriverFixture {
+  import RetypeStopRestart._
 
   /** Runs the stopped application of `step` in another JVM, then this one on its published state. */
   protected def stoppedAt(step: String): Unit = {

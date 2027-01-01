@@ -1304,7 +1304,13 @@ object SparkRefreshRewriter {
 
   private[spark] final case class RecomputeSnapshot(name: String, body: String)
 
-  private[spark] final case class LeftJoinLineage(relation: String, column: String, keyStart: Int, keyEnd: Int)
+  private[spark] final case class LeftJoinLineage(
+      relation: String,
+      column: Option[String],
+      keyStart: Int,
+      keyEnd: Int,
+      hashInputs: Seq[String]
+  )
 
   private[spark] final case class LeftJoinRepairSource(
       body: String,
@@ -1322,7 +1328,10 @@ object SparkRefreshRewriter {
           val suffix = "openivm_affected" + body.substring(m.end(1), m.start(2)) + targetKey + body.substring(m.end(2))
           lineage match {
             case Some(key) if key.keyEnd < m.start =>
-              Some(body.substring(0, key.keyStart) + baseKey + body.substring(key.keyEnd, m.start(1)) + suffix)
+              Some(
+                body.substring(0, key.keyStart) + "openivm_lj_src." + baseKey + body
+                  .substring(key.keyEnd, m.start(1)) + suffix
+              )
             case None => Some(body.substring(0, m.start(1)) + suffix)
             case _    => None
           }
@@ -1528,9 +1537,13 @@ object SparkRefreshRewriter {
     val affectedRelation = if (direct) delta else "openivm_affected"
     val identifier       = "(?:`(?:[^`]|``)+`|[A-Za-z_][A-Za-z0-9_]*)"
     val qualified        = s"$identifier(?:\\.$identifier)*"
+    // A chain of outer joins may use a hash of the preserved row for its scope.
+    // Replace the entire probe expression only for the compiler's exact shape.
+    val field = s"openivm_lj_src\\.$identifier"
+    val hash  = s"hash\\(\\s*$field(?:\\s*,\\s*$field)*\\s*\\)"
     val lineage = (
       s"(?is)\\bFROM\\s+($qualified)\\s+openivm_lj_src\\s+INNER JOIN\\s+openivm_affected\\s+openivm_lj_aff\\s+ON\\s+" +
-        s"openivm_lj_src\\.($identifier)\\s*<=>\\s*openivm_lj_aff\\.openivm_left_key\\b"
+        s"(openivm_lj_src\\.($identifier)|$hash)\\s*<=>\\s*openivm_lj_aff\\.openivm_left_key\\b"
     ).r
     def repair(key: Option[LeftJoinLineage]) = Some(
       LeftJoinRepairSource(
@@ -1542,7 +1555,12 @@ object SparkRefreshRewriter {
     )
     lineage.findAllMatchIn(body).toSeq match {
       case Seq(m) if !direct =>
-        repair(Some(LeftJoinLineage(m.group(1), m.group(2), m.start(2), m.end(2))))
+        val column = Option(m.group(3))
+        val inputs =
+          if (column.isDefined) Seq.empty
+          else
+            s"(?i)openivm_lj_src\\.($identifier)".r.findAllMatchIn(m.group(2)).map(_.group(1)).toList
+        repair(Some(LeftJoinLineage(m.group(1), column, m.start(2), m.end(2), inputs)))
       case Seq() => repair(None)
       case _     => None
     }
@@ -1835,18 +1853,26 @@ object SparkRefreshRewriter {
     val affectedName = s"openivm_affected_$view"
     val affectedRef  = s"`${affectedName.replace("`", "``")}`"
     val relation     = s"(?:${quote(affectedName)}|${quote(affectedRef)})"
-    val create       = s"(?is)^CREATE OR REPLACE TEMPORARY VIEW $relation AS\\s+SELECT DISTINCT\\b".r
+    val create       = s"(?is)^CREATE OR REPLACE TEMPORARY VIEW $relation AS\\s+".r
+    val body         = create.findPrefixMatchOf(affected).map(m => affected.substring(m.end)).getOrElse(return None)
+    val legacy       = body.toLowerCase(java.util.Locale.ROOT).endsWith(" openivm_union_delta_keys")
+    // The pinned compiler now names its UNION in a CTE and projects distinct keys after all arms.
+    // A DISTINCT inside just one arm does not prove that the delete keys are distinct.
+    val projected = !legacy && body.regionMatches(true, 0, "WITH", 0, 4) &&
+      parseLeadingCtes(body).exists(_.name.endsWith("_union"))
+    val top = findTopLevelSqlKeyword(body, 0, body.length, "SELECT").getOrElse(return None)
     if (
-      create.findFirstIn(affected).isEmpty ||
-      !affected.trim.toLowerCase(java.util.Locale.ROOT).endsWith(" openivm_union_delta_keys") ||
+      (!legacy && !projected) || """(?i)^SELECT\s+DISTINCT\b""".r.findPrefixOf(body.substring(top)).isEmpty ||
       !s"(?i)^DROP VIEW IF EXISTS $relation$$".r.pattern.matcher(normalized(drop)).matches()
     ) return None
 
     val identifier = """(?:`(?:``|[^`])+`|[A-Za-z_][A-Za-z0-9_]*)"""
     val target     = backtickMvName(targetName)
-    val remove     = s"(?i)^MERGE INTO ${quote(target)} AS v USING $relation AS d ON (.+) WHEN MATCHED THEN DELETE$$".r
+    val (tgt, src) = if (projected) ("openivm_tgt", "openivm_aff") else ("v", "d")
+    val remove =
+      s"(?i)^MERGE INTO ${quote(target)} AS $tgt USING $relation AS $src ON (.+) WHEN MATCHED THEN DELETE$$".r
     val comparison =
-      s"(?i)^(?:\\( )?d\\.($identifier)\\s*(?:<=>|IS NOT DISTINCT FROM)\\s*v\\.($identifier)(?: \\))?$$".r
+      s"(?i)^(?:\\( )?$src\\.($identifier)\\s*(?:<=>|IS NOT DISTINCT FROM)\\s*$tgt\\.($identifier)(?: \\))?$$".r
     val keys = normalized(delete) match {
       case remove(on) =>
         splitTopLevelAnd(on).toVector.map {
@@ -5219,6 +5245,13 @@ object SparkRefreshRewriter {
     re.findFirstIn(upperCaseStmt).isDefined
   }
 
+  // Backreferences require the NULL probe to use the identical columns and relation,
+  // including any literals inside an inline query.
+  private[spark] val NullSafePartitionMembership =
+    (raw"""(?s)\(openivm_target\.($SqlColumnIdentifier) IN \(SELECT openivm_aff\.($SqlColumnIdentifier) """ +
+      raw"""FROM ($SqlColumnIdentifier|\(SELECT .+?\)) openivm_aff\) OR \(openivm_target\.\1 IS NULL AND """ +
+      raw"""EXISTS \(SELECT 1 FROM \3 openivm_aff WHERE openivm_aff\.\2 IS NULL\)\)\)""").r
+
   /** Rewrites a WINDOW_PARTITION DELETE statement into one or more `MERGE INTO
     * <mv> AS v USING (<subquery>) AS d ON v.<col> <=> d.<col> WHEN MATCHED THEN
     * DELETE` statements, one per `IN (SELECT …)` clause in the WHERE.
@@ -5257,18 +5290,33 @@ object SparkRefreshRewriter {
     var s = dataViewRe.replaceAllIn(stmt, java.util.regex.Matcher.quoteReplacement(mvRef))
     s = stripTimestampPredicate(s)
 
-    val nullSafe = rewriteDeleteInAsMerge(s, mvRef, nullSafeOnly = true)
-    if (nullSafe.nonEmpty) return nullSafe
-
     val whereRe = ("(?is)^\\s*DELETE\\s+FROM\\s+" + java.util.regex.Pattern.quote(mvRef) +
-      "\\s+WHERE\\s+(.+?)\\s*;?\\s*$").r
-    val whereBody = whereRe.findFirstMatchIn(s).map(_.group(1).trim).getOrElse {
-      return Seq(s)
+      "(?:\\s+AS\\s+(openivm_target))?\\s+WHERE\\s+(.+?)\\s*;?\\s*$").r
+    val header = whereRe.findFirstMatchIn(s)
+    header match {
+      case Some(h) if h.group(1) != null =>
+        // BuildNullSafeKeyMembership emits IN plus a NULL probe against the same keys.
+        // Only lower a complete disjunction. An unmatched arm must never be dropped.
+        val clauses = splitTopLevelOr(h.group(2).trim)
+        val merges = clauses.collect {
+          case NullSafePartitionMembership(target, key, source)
+              if !source.startsWith("(") || findMatchingCloseParen(source, 0) == source.length - 1 =>
+            s"""|MERGE INTO $mvRef AS v
+                |USING $source AS d
+                |ON d.$key <=> v.$target
+                |WHEN MATCHED THEN DELETE""".stripMargin
+        }
+        if (merges.size == clauses.size) merges else Seq(s)
+      case _ =>
+        val nullSafe = rewriteDeleteInAsMerge(s, mvRef, nullSafeOnly = true)
+        if (nullSafe.nonEmpty) nullSafe
+        else
+          header.fold(Seq(s)) { h =>
+            val clauses = splitTopLevelOr(h.group(2).trim)
+            val merges  = clauses.flatMap(clause => inClauseToMerge(clause.trim, mvRef))
+            if (merges.size == clauses.size && merges.nonEmpty) merges else Seq(s)
+          }
     }
-
-    val clauses = splitTopLevelOr(whereBody)
-    val merges  = clauses.flatMap(clause => inClauseToMerge(clause.trim, mvRef))
-    if (merges.size == clauses.size && merges.nonEmpty) merges else Seq(s)
   }
 
   private case class ParsedInClause(targetCol: String, sourceExpr: String, subquery: String)

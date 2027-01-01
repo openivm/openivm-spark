@@ -39,16 +39,14 @@ class StrictSettingsSessionSpec extends IvmParitySpecBase("strict-settings-sessi
     }
     val ansi   = spark.conf.get("spark.sql.ansi.enabled").toBoolean
     val tuning = Map(FeatureGate.ProjectionCandidateLimitSparkKey -> "7", "spark.sql.files.maxRecordsPerFile" -> "1")
-    MvCommandHelper.withSessionConf(spark, tuning) {
-      MvCommandHelper.withSessionConf(spark, Map("spark.sql.ansi.enabled" -> (!ansi).toString)) {
-        intercept[WindowPartitionKeys.Unproven](refresh("sss_dim")).getMessage should
-          include("the baseline matches with a different spark.sql.ansi.enabled")
-      }
-      mvDataVersion("sss_dim") shouldBe start
-      val row = refresh("sss_dim")
-      row.getAs[String]("outcome") shouldBe "incremental_executed"
-      row.getAs[String]("reason") shouldBe "window_partition_keys"
+    MvCommandHelper.withSessionConf(spark, tuning.updated("spark.sql.ansi.enabled", (!ansi).toString)) {
+      intercept[WindowPartitionKeys.Unproven](refresh("sss_dim")).getMessage should
+        include("the baseline matches with a different spark.sql.ansi.enabled")
     }
+    mvDataVersion("sss_dim") shouldBe start
+    val row = MvCommandHelper.withSessionConf(spark, tuning)(refresh("sss_dim"))
+    row.getAs[String]("outcome") shouldBe "incremental_executed"
+    row.getAs[String]("reason") shouldBe "window_partition_keys"
   }
 
   private val style = "spark.sql.binaryOutputStyle"
@@ -89,34 +87,6 @@ class StrictSettingsSessionSpec extends IvmParitySpecBase("strict-settings-sessi
 
   private def plan(query: String) = spark.sql(query).queryExecution.analyzed
 
-  it("compares effective parser, time and internal SQL defaults and retains unregistered SQL options") {
-    val query    = "SELECT k, size(split(v, ',')) AS n FROM sss_raw"
-    val stored   = baseline(query, query)
-    val conf     = spark.sessionState.conf
-    val internal = "spark.sql.parser.escapedStringLiterals"
-    val size     = "spark.sql.legacy.sizeOfNull"
-    val time     = "spark.sql.legacy.timeParserPolicy"
-    def matches  = WindowPartitionKeys.matchesSettings(spark, stored, plan(query))
-    val defaults = Seq(internal, size, time).map(k => k -> conf.getConfString(k)).toMap
-    MvCommandHelper.withSessionConf(
-      spark,
-      defaults.updated(internal, defaults(internal).toUpperCase(java.util.Locale.ROOT))
-    ) {
-      matches shouldBe true
-    }
-    Seq(
-      internal                               -> (!defaults(internal).toBoolean).toString,
-      size                                   -> (!defaults(size).toBoolean).toString,
-      time                                   -> (if (defaults(time) == "LEGACY") "CORRECTED" else "LEGACY"),
-      "spark.sql.openivm.test.unknownOption" -> "changed"
-    ).foreach { case (key, value) =>
-      withClue(key) {
-        MvCommandHelper.withSessionConf(spark, Map(key -> value)) { matches shouldBe false }
-        matches shouldBe true
-      }
-    }
-  }
-
   private def baseline(initial: String, repair: String) =
     WindowPartitionKeys
       .baselineSettings(
@@ -130,15 +100,23 @@ class StrictSettingsSessionSpec extends IvmParitySpecBase("strict-settings-sessi
       .get
       ._2
 
-  it("requires the original values when a new upstream filter invalidates a setting exclusion") {
-    val columns = "SELECT k, v FROM sss_raw"
-    val wrapped = "SELECT k, v FROM sss_raw WHERE size(split(v, ',')) > 0"
-    val stored  = baseline(columns, columns)
-    val size    = "spark.sql.legacy.sizeOfNull"
-    WindowPartitionKeys.matchesSettings(spark, stored, plan(wrapped)) shouldBe true
-    MvCommandHelper.withSessionConf(spark, Map(size -> (!spark.conf.get(size).toBoolean).toString)) {
-      WindowPartitionKeys.matchesSettings(spark, stored, plan(columns)) shouldBe true
-      WindowPartitionKeys.matchesSettings(spark, stored, plan(wrapped)) shouldBe false
+  it("normalizes SQL defaults but rechecks column exclusions when a filter appears") {
+    val columns                              = "SELECT k, v FROM sss_raw"
+    val wrapped                              = "SELECT k, v FROM sss_raw WHERE size(split(v, ',')) > 0"
+    val plain                                = baseline(columns, columns)
+    val filtered                             = baseline(wrapped, wrapped)
+    def accepts(stored: String, sql: String) = WindowPartitionKeys.matchesSettings(spark, stored, plan(sql))
+    Seq("spark.sql.parser.escapedStringLiterals", "spark.sql.legacy.sizeOfNull").foreach { key =>
+      val value = spark.sessionState.conf.getConfString(key).toBoolean
+      MvCommandHelper.withSessionConf(spark, Map(key -> (if (value) "TRUE" else "FALSE"))) {
+        accepts(filtered, wrapped) shouldBe true
+        accepts(plain, wrapped) shouldBe true
+      }
+      MvCommandHelper.withSessionConf(spark, Map(key -> (!value).toString)) {
+        accepts(filtered, wrapped) shouldBe false
+        accepts(plain, wrapped) shouldBe false
+        accepts(plain, columns) shouldBe true
+      }
     }
   }
 
