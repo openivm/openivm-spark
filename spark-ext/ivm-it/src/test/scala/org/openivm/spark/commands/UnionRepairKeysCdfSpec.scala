@@ -6,10 +6,13 @@ import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 class UnionRepairKeysCdfSpec extends IvmParitySpecBase("union-repair-keys") with CdfMode {
   override protected def compiledProgramOnly: Boolean = true
 
+  // These cases name keyed strategies, which only the slice writer records. Without Delta's metadata row index the
+  // located writer, which would write the same keys under its own step, is not eligible.
   override protected def extraSparkConf: Map[String, String] = Map(
-    FeatureGate.ProfileRefreshKey                               -> "true",
-    AppendOnlyProjection.EnabledKey                             -> "true",
-    "spark.openivm.refresh.groupProjectionAffectedKeys.enabled" -> "true"
+    FeatureGate.ProfileRefreshKey                                -> "true",
+    AppendOnlyProjection.EnabledKey                              -> "true",
+    "spark.openivm.refresh.groupProjectionAffectedKeys.enabled"  -> "true",
+    "spark.databricks.delta.deletionVectors.useMetadataRowIndex" -> "false"
   )
   private def changesSince(view: String, version: Long) =
     spark.read
