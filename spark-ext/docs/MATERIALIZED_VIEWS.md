@@ -4455,6 +4455,16 @@ partition the per-column scope reaches again.
 
 ## Refresh timing
 
+Plain-table publishers record `publish` around the complete publication, including
+receipt validation and catalog work. Its `publish_read`, `publish_write` and
+`publish_commit` intervals cover net-change materialization and row location,
+Parquet/deletion-vector writes, and the Delta commit including its synchronous
+hooks, respectively. A phase can have several intervals; sum those with the same
+name, but do not add them to their enclosing `publish` interval. Time not covered
+by these inner intervals remains visible in `publish`. An unchanged receipt has
+no write or commit interval. Each observed interval includes its monotonic start,
+duration and success/failure status.
+
 With `spark.openivm.profile.refresh=true` and synchronous remote backup enabled,
 `SHOW OPENIVM REFRESH PROFILE` includes `state_backup` for the required durable state backup, `after_query_span`
 for finalization after the historical `query_span`, and `command_span` for the
