@@ -2149,7 +2149,8 @@ private[commands] object DeltaInputs extends Logging {
       require(from.version <= to.version, s"Delta input $name moved backwards")
       if (from.version < to.version) {
         val ambiguous = Vector.newBuilder[Long]
-        def plan(mode: String) = DeltaSourceChanges.plan(
+        def plan(mode: String) = {
+          val actions = DeltaSourceChanges.plan(
           log,
           from.tableId,
           from.version,
@@ -2158,9 +2159,14 @@ private[commands] object DeltaInputs extends Logging {
           skip = true,
           managed = rule.managed,
           readColumns = rule.read,
+          verify = false,
           allowMissingSkipBaseline = resume && mode == rule.policy.mode,
           reviewAmbiguous = version => { ambiguous += version; () }
         )
+          // Only a reset reads rows here: its last seed and the accepted tail, never earlier appends.
+          if (actions.overwrites.nonEmpty) actions.verifyFeedFiles(includeReset = true)
+          actions
+        }
         val (change, feedGap) = skipGapPlan(log, rule.policy.mode, view, name)(plan)
         val unproved          = ambiguous.result()
         // Only normal collection or a re-cut may consume this interval; the log proof here only reviews resets.
@@ -3111,16 +3117,18 @@ private[commands] object DeltaInputs extends Logging {
                   verify = verify,
                   allowMissingSkipBaseline = resume
                 )
-              checked.getOrElse(
-                b.baseTable, {
-                  if (!sampleFull) inspect(verify = true)
-                  else {
-                    val actions = inspect(verify = false)
-                    if (actions.overwrites.isEmpty && (actions.accepted.isEmpty || actions.insertOnly)) actions
-                    else inspect(verify = true)
-                  }
-                }
-              )
+              def needsFiles(actions: DeltaSourceChanges.Plan): Boolean =
+                actions.overwrites.nonEmpty || (actions.accepted.nonEmpty && !actions.insertOnly) || !sampleFull
+              checked.get(b.baseTable) match {
+                case Some(actions) =>
+                  // The reset review already verified a reset, but not an ordinary interval.
+                  if (actions.overwrites.isEmpty && needsFiles(actions)) actions.verifyFeedFiles()
+                  actions
+                case None if !sampleFull => inspect(verify = true)
+                case None =>
+                  val actions = inspect(verify = false)
+                  if (needsFiles(actions)) inspect(verify = true) else actions
+              }
             } catch {
               // Never read across it: commits made while the feed was off have no change data.
               case change: DeltaSourceChanges.ReadContractChange

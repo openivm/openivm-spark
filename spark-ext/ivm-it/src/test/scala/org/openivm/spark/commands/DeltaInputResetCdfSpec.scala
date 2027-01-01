@@ -1,6 +1,7 @@
 package org.openivm.spark.commands
 
 import com.fasterxml.jackson.databind.{JsonNode, ObjectMapper}
+import org.apache.hadoop.fs.{FileStatus, LocalFileSystem, Path}
 import org.apache.spark.sql.Row
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.delta.DeltaLog
@@ -21,6 +22,19 @@ import java.net.URI
 import java.nio.charset.StandardCharsets
 import java.nio.file.{Files, StandardOpenOption}
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicInteger
+
+object ResetReviewDisk {
+  @volatile var watched = ""
+  val calls = new AtomicInteger()
+}
+
+class ResetReviewDisk extends LocalFileSystem {
+  override def getFileStatus(path: Path): FileStatus = {
+    if (path.getName == ResetReviewDisk.watched) ResetReviewDisk.calls.incrementAndGet()
+    super.getFileStatus(path)
+  }
+}
 
 /** With the replacement difference off (see [[DeltaInputReplacementDiffCdfSpec]] for the default), a whole-table
   * replacement of a relation-local input resets it, as an overwrite or TRUNCATE does, and its downstream
@@ -32,6 +46,8 @@ import java.util.UUID
   */
 class DeltaInputResetCdfSpec extends IvmParitySpecBase("delta-input-reset") with CdfMode {
   override protected def extraSparkConf: Map[String, String] = Map(
+    "spark.hadoop.fs.file.impl" -> classOf[ResetReviewDisk].getName,
+    "spark.hadoop.fs.file.impl.disable.cache" -> "true",
     FeatureGate.ProfileRefreshKey         -> "true",
     FeatureGate.StateSyncAsyncEnabledKey  -> "false",
     FeatureGate.ReplacementDiffEnabledKey -> "false"
@@ -155,6 +171,37 @@ class DeltaInputResetCdfSpec extends IvmParitySpecBase("delta-input-reset") with
     spark.sql(s"CREATE TABLE $table (k INT, v INT) USING DELTA $properties")
     spark.sql(s"INSERT INTO $table VALUES $rows")
     ()
+  }
+
+  it("reviews resets without probing an ordinary append and still checks a reset before approval") {
+    val (src, mv) = ("dir_review", "dir_review_mv")
+    source(src, "(1, 10)")
+    create(mv, s"SELECT k, v FROM $src $skip")
+    val meta = MvCatalog.lookup(spark, TableIdentifier(mv)).get
+    def review(): Unit = {
+      val profile = RefreshProfile.start(spark, mv, RefreshProfile.Mode.Refresh)
+      try DeltaInputRefresh.beforeRestore(spark, meta, profile, None, resume = false).get.checked.plans.size shouldBe 1
+      finally RefreshProfile.clearActive(profile)
+    }
+    MvCommandHelper.withSessionConf(spark, Map(FeatureGate.SkipOnResetKey -> "fail")) {
+      sql(s"INSERT INTO $src VALUES (2, 20)")
+      val delta = log(src)
+      val append = delta.getChanges(2L, failOnDataLoss = true).next()._2.collectFirst { case f: AddFile => f }.get
+      ResetReviewDisk.watched = new Path(append.path).getName
+      ResetReviewDisk.calls.set(0)
+      try {
+        review()
+        ResetReviewDisk.calls.get() shouldBe 0
+        sql(s"INSERT OVERWRITE $src VALUES (3, 30)")
+        val reset = delta.update().allFiles.head()
+        val file = new Path(delta.dataPath, reset.path)
+        ResetReviewDisk.watched = file.getName
+        file.getFileSystem(delta.newDeltaHadoopConf()).delete(file, false) shouldBe true
+        ResetReviewDisk.calls.set(0)
+        intercept[java.io.FileNotFoundException](review()).getMessage should include(file.getName)
+        ResetReviewDisk.calls.get() shouldBe 1
+      } finally ResetReviewDisk.watched = ""
+    }
   }
 
   it("resets an implicit exact input at each Data Factory ReplaceTable that mints a table ID, then reads its Update") {
