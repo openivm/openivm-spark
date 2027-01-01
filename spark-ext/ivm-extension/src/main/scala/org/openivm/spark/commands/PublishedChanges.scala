@@ -37,20 +37,28 @@ private[commands] object PublishedChanges {
       (frame, field) => frame.withColumn(field.name, lit(null).cast(field.dataType))
     }
 
+  /** Whether [[replaceSlice]] can write `current` into the view's table as it is now. */
+  def acceptsSlice(meta: MvMetadata, current: DataFrame): Boolean =
+    accepts(meta, current, DeltaLog.forTable(current.sparkSession, new Path(meta.location)).update())
+
+  private def accepts(meta: MvMetadata, current: DataFrame, head: Snapshot): Boolean = {
+    val spark  = current.sparkSession
+    val schema = head.metadata.schema
+    val conf   = spark.sessionState.conf
+    head.version == meta.lastVersion && CDCReader.isCDCEnabledOnTable(head.metadata, spark) &&
+    LocatedReplace.simpleProtocol(head) && head.metadata.partitionColumns.isEmpty && supports(schema) &&
+    !schema.exists(f => CharVarcharUtils.getRawType(f.metadata).nonEmpty) &&
+    UnionRepairKeys.matches(current.select(), current, schema) &&
+    conf.getConf(DeltaSQLConf.DELTA_IDEMPOTENT_DML_TXN_APP_ID).isEmpty &&
+    conf.getConf(DeltaSQLConf.DELTA_IDEMPOTENT_DML_TXN_VERSION).isEmpty
+  }
+
   def replaceSlice(meta: MvMetadata, current: DataFrame)(scope: DataFrame => DataFrame): Boolean = {
     val spark  = current.sparkSession
     val log    = DeltaLog.forTable(spark, new Path(meta.location))
     val head   = log.update()
     val schema = head.metadata.schema
-    val conf   = spark.sessionState.conf
-    if (
-      head.version != meta.lastVersion || !CDCReader.isCDCEnabledOnTable(head.metadata, spark) ||
-      !LocatedReplace.simpleProtocol(head) || head.metadata.partitionColumns.nonEmpty || !supports(schema) ||
-      schema.exists(f => CharVarcharUtils.getRawType(f.metadata).nonEmpty) ||
-      !UnionRepairKeys.matches(current.select(), current, schema) ||
-      conf.getConf(DeltaSQLConf.DELTA_IDEMPOTENT_DML_TXN_APP_ID).nonEmpty ||
-      conf.getConf(DeltaSQLConf.DELTA_IDEMPOTENT_DML_TXN_VERSION).nonEmpty
-    ) return false
+    if (!accepts(meta, current, head)) return false
     val committed = RefreshProfile.timeActiveStep("calendar_exact_publication") {
       log.withNewTransaction(None) { txn =>
         require(

@@ -78,6 +78,8 @@ private[commands] object ClockedCdf {
     def readsPriorInputs: Boolean = true
     // A plan that consumes only the net row count can sum the original change signs directly.
     def readsOnlyCounts: Boolean = false
+    // Whether the exact calendar writer can publish the difference between all rows of the plan and the stored ones.
+    def publishesWhole: Boolean = false
     def changes(input: Inputs): Option[Result]
   }
 
@@ -211,9 +213,11 @@ private[commands] object ClockedCdf {
       clock: Option[(String, Long)],
       keepDistinct: Boolean,
       calendarTarget: Option[Snapshot] = None,
-      exactCalendar: Boolean = false
+      exactCalendar: Boolean = false,
+      whole: Boolean = false
   ) {
-    def predicate(select: (DataFrame, Boolean) => Option[String]): Option[String] = {
+    def predicate(select: (DataFrame, Boolean) => Option[String]): Option[String] = if (whole) Some("true")
+    else {
       val tests = alternatives.map(select(_, keepDistinct))
       if (tests.exists(_.isEmpty)) None
       else {
@@ -603,6 +607,33 @@ private[commands] object ClockedCdf {
           !provedGroups && !cut.warmKnown && (checkGroups || prior.properties
             .get(CdfCreateSnapshots.Property) != meta.properties.get(CdfCreateSnapshots.Property))
         ) {
+          // The proof computes the whole view at the previous cut. Computing it at this cut instead and writing the
+          // rows that differ compares every stored row as well, and leaves nothing to repair.
+          val load = RepairLimit.of(spark, meta).map(_.limitMs).filter { _ =>
+            val conf = spark.sessionState.conf
+            plan.publishesWhole && agedNames.isEmpty && !conf.ignoreMissingFiles && !conf.ignoreCorruptFiles &&
+            !meta.properties.get(TieOrder.DependentKey).contains("true") &&
+            FloatingSums.derivation(plan.frozen).isEmpty
+          }
+          for (ms <- load) {
+            val rows = pinned.initialRows(spark, plan.frozen)
+            if (PublishedChanges.acceptsSlice(current, rows)) {
+              profile.appendStep("window_repair_limit", s"decision=compute_first;load_ms=$ms;proof=replaced", 0L)
+              return Some(
+                Update(
+                  "calendar_recompute_diff",
+                  () =>
+                    require(
+                      writeSlice(
+                        current,
+                        KeySlice(Nil, _ => rows, None, keepDistinct = false, exactCalendar = true, whole = true)
+                      ),
+                      "The view's rows were not published"
+                    )
+                )
+              )
+            }
+          }
           // The head keeps the recorded rows (proven above); log cleanup may have removed their version (#315).
           profile.timeStep("stored_rows_proof") {
             verifyBaseline(
