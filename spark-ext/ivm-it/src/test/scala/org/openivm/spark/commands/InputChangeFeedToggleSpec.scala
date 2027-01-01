@@ -95,10 +95,10 @@ class InputChangeFeedToggleSpec extends IvmParitySpecBase("input-change-feed-tog
       sql(s"DELETE FROM $src WHERE id = 2")
     }
 
-    def correct(): Unit = assertMvCorrect(mv, query)
-
-    def correctSkipped(): Unit =
-      assertMvCorrect(mv, query.replace(lkp, "(SELECT * FROM VALUES ('x','X'), ('y','Y'), ('z','Z') AS t(id,tag))"))
+    def correct(): Unit =
+      if (!skip) assertMvCorrect(mv, query)
+      else
+        assertMvCorrect(mv, query.replace(lkp, "(SELECT * FROM VALUES ('x','X'), ('y','Y'), ('z','Z') AS t(id,tag))"))
 
     /** The catalog, cursors and retained state describe the view's table and its inputs' current versions. */
     def consistent(): Unit = {
@@ -220,7 +220,6 @@ class InputChangeFeedToggleSpec extends IvmParitySpecBase("input-change-feed-tog
     view.feed(view.lkp, enabled = false)
     view.gapWrites()
     view.feed(view.lkp, enabled = true)
-    view.change(1)
     val retired = Paths.get(new URI((files -- spark.table(view.lkp).inputFiles).head))
     val saved   = retired.resolveSibling(retired.getFileName.toString + ".saved")
     val before  = view.progress()
@@ -232,11 +231,6 @@ class InputChangeFeedToggleSpec extends IvmParitySpecBase("input-change-feed-tog
       refusal.getMessage should include("Restore the missing Delta")
       view.progress() shouldBe before
     } finally Files.move(saved, retired)
-    view.refresh() shouldBe rebuilt
-    view.correctSkipped()
-    view.consistent()
-    view.change(2)
-    view.refresh()._1 shouldBe "incremental_executed"
-    view.correctSkipped()
+    view.rebuildsThenStaysIncremental(1)
   }
 }

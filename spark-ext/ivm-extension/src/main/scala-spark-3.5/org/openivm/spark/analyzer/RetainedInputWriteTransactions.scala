@@ -14,23 +14,25 @@ import org.apache.spark.sql.delta.actions.Action
 private[spark] object RetainedInputWriteTransactions {
   def guard[A](session: SparkSession)(body: => A): A = {
     val previous = TransactionExecutionObserver.threadObserver.get()
-    val observer = new TransactionExecutionObserver {
+    val observer = new DeltaWriteTransactions.Recorder(previous) {
       override def startingTransaction(f: => OptimisticTransaction): OptimisticTransaction = {
         val txn   = previous.startingTransaction(f)
         val views = RetainedInputWriteGuard.dependents(session, txn)
         if (views.isEmpty) txn
-        else {
-          val guarded = new OptimisticTransaction(txn.deltaLog, txn.catalogTable, txn.snapshot) {
+        else
+          new OptimisticTransaction(txn.deltaLog, txn.catalogTable, txn.snapshot) {
+            private var protectSnapshot = false
             override protected def prepareCommit(actions: Seq[Action], op: DeltaOperations.Operation): Seq[Action] = {
               val prepared = super.prepareCommit(actions, op)
-              RetainedInputWriteGuard.check(session, this, views, prepared, op)
+              protectSnapshot = RetainedInputWriteGuard.check(session, this, views, prepared, op)
+              if (protectSnapshot) readWholeTable()
               prepared
             }
 
             override protected def getIsolationLevelToUse(
                 preparedActions: Seq[Action],
                 op: DeltaOperations.Operation
-            ): IsolationLevel = Serializable
+            ): IsolationLevel = if (protectSnapshot) Serializable else super.getIsolationLevelToUse(preparedActions, op)
 
             override protected def runPostCommitHooks(
                 version: Long,
@@ -41,14 +43,7 @@ private[spark] object RetainedInputWriteTransactions {
                 super.runPostCommitHooks(version, postCommitSnapshot, committedActions)
               }
           }
-          guarded.readWholeTable()
-          guarded
-        }
       }
-      override def preparingCommit[T](f: => T): T = previous.preparingCommit(f)
-      override def beginDoCommit(): Unit          = previous.beginDoCommit()
-      override def transactionCommitted(): Unit   = previous.transactionCommitted()
-      override def transactionAborted(): Unit     = previous.transactionAborted()
     }
     TransactionExecutionObserver.withObserver(observer)(body)
   }

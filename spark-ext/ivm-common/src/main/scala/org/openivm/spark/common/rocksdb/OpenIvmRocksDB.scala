@@ -324,6 +324,12 @@ object OpenIvmRocksDB {
     * have reads as empty.
     */
   private[common] trait StateReader {
+
+    /** Reuse one pure decoder's result within an open, unchanged store. Snapshot readers already have
+      * the registry's committed-read cache. Callers must never hand mutable cached state to a reader.
+      */
+    def decoded[A](read: StateReader => A): A = read(this)
+
     def get(columnFamily: String, key: Array[Byte]): Option[Array[Byte]]
     def multiGet(columnFamily: String, keys: Seq[Array[Byte]]): Seq[Option[Array[Byte]]]
     def scan(columnFamily: String, prefix: Array[Byte]): Vector[(Array[Byte], Array[Byte])]
@@ -1268,7 +1274,7 @@ final class OpenIvmRocksDB(
       catch {
         case interrupted: InterruptedException =>
           Thread.currentThread().interrupt()
-          throw OpenIvmStateLockedException.operationTimeout(normalizedDbPath, conf.lockTimeoutMs, interrupted)
+          throw OpenIvmStateLockedException.busy(normalizedDbPath, conf.lockTimeoutMs, interrupted)
       }
       true
     }
@@ -1339,11 +1345,8 @@ final class OpenIvmRocksDB(
       catch {
         case error: RocksDBException if OpenIvmStateLockedException.isLockConflict(error) =>
           handles.clear()
-          if (!waitForLock(deadline, pause)) {
-            if (lockDeadlineNanos.isDefined)
-              throw OpenIvmStateLockedException.publicationTimeout(normalizedDbPath, error)
-            throw OpenIvmStateLockedException.held(normalizedDbPath, error)
-          }
+          if (!waitForLock(deadline, pause))
+            throw OpenIvmStateLockedException.held(normalizedDbPath, error, publication = lockDeadlineNanos.isDefined)
           pause = math.min(pause * 2L, 200L)
       }
     }
@@ -1413,7 +1416,11 @@ final class OpenIvmRocksDB(
     }
   }
 
+  // Only live sessions use this slot. A replacement store can start at the same sequence number.
+  private var lastDecoded: Option[(Long, StateReader => Any, Any)] = None
+
   private def closeInternal(): Unit = {
+    lastDecoded = None
     val localDb               = dbHandle
     val localHandles          = columnFamilyHandles.values.toSeq
     var firstError: Throwable = null
@@ -1681,6 +1688,19 @@ final class OpenIvmRocksDB(
 
   /** This store as a [[OpenIvmRocksDB.StateReader]]. Read inside [[withSession]] for one consistent view. */
   private[common] lazy val reader: StateReader = new StateReader {
+    override def decoded[A](read: StateReader => A): A = {
+      if (conf.multiProcess || !writeMutex.isHeldByCurrentThread || dbHandle == null) return read(this)
+      // withSession holds the writer lock from the sequence check through decoding.
+      val sequence = dbHandle.getLatestSequenceNumber
+      lastDecoded match {
+        case Some((version, decode, value)) if sequence == version && (decode eq read) => value.asInstanceOf[A]
+        case _ =>
+          val value = read(this)
+          lastDecoded = Some((sequence, read, value))
+          value
+      }
+    }
+
     override def get(columnFamily: String, key: Array[Byte]): Option[Array[Byte]] =
       if (hasColumnFamily(columnFamily)) OpenIvmRocksDB.this.get(columnFamily, key) else None
 

@@ -58,7 +58,7 @@ private[commands] object CompactCdfWrite extends PredicateHelper {
 
   // Regroup only exact, order-independent functions. A group can neither
   // multiply its inputs nor introduce a global row for an empty input.
-  private def exactGroup(a: Aggregate, countFlags: Boolean = false): Boolean =
+  def exactGroup(a: Aggregate, countFlags: Boolean = false): Boolean =
     a.groupingExpressions.nonEmpty && orderIndependent(a, countFlags, integralSums = false)
 
   def orderIndependent(a: Aggregate): Boolean = orderIndependent(a, countFlags = false, integralSums = true)
@@ -106,7 +106,8 @@ private[commands] object CompactCdfWrite extends PredicateHelper {
       rows.queryExecution.analyzed,
       keyProbe,
       membership,
-      math.min(budget.getOrElse(conf.filesOpenCostInBytes), conf.filesMaxPartitionBytes)
+      math.min(budget.getOrElse(conf.filesOpenCostInBytes), conf.filesMaxPartitionBytes),
+      allowLookupChain = keyProbe
     )
   }
 
@@ -127,7 +128,17 @@ private[commands] object CompactCdfWrite extends PredicateHelper {
     case _ => None
   }
 
-  private def planBytes(input: LogicalPlan, keyProbe: Boolean, membership: Boolean, budget: Long): Option[Long] = {
+  private def equiLookup(j: Join): Boolean =
+    j.joinType == LeftOuter && j.hint == JoinHint.NONE && ExtractEquiJoinKeys.unapply(j).isDefined &&
+      j.expressions.forall(e => e.deterministic && !SubqueryExpression.hasSubquery(e))
+
+  private def planBytes(
+      input: LogicalPlan,
+      keyProbe: Boolean,
+      membership: Boolean,
+      budget: Long,
+      allowLookupChain: Boolean = false
+  ): Option[Long] = {
     if (
       input.exists {
         case v: View if v.isTempView || keyProbe || membership => false
@@ -135,10 +146,14 @@ private[commands] object CompactCdfWrite extends PredicateHelper {
         case a: Aggregate if keyProbe                          => !exactGroup(a)
         case j: Join if membership && j.joinType.isInstanceOf[ExistenceJoin] =>
           membershipKey(j).isEmpty
+        case j: Join if allowLookupChain && equiLookup(j) => false
         case j: Join if keyProbe && j.joinType == LeftSemi =>
           j.expressions.exists(e => !e.deterministic || SubqueryExpression.hasSubquery(e))
         // CDCReader unions an empty schema anchor with its file scans.
         case r: LogicalRDD => r.isStreaming || r.rdd.getNumPartitions != 0
+        // The small change-image window may already group its input on one task.
+        // Still charge the enclosing key probe for every file below that hint.
+        case Repartition(1, false, _) => false
         // A window keeps its input's rows, as the netting of change images does (#544).
         case n @ (_: Project | _: Filter | _: Window | _: SubqueryAlias | _: Union | _: LogicalRelation) => !bounded(n)
         case _                                                                                           => true
@@ -205,12 +220,23 @@ private[commands] object CompactCdfWrite extends PredicateHelper {
   def forLookupKeys(rows: DataFrame): Option[DataFrame] = try {
     val measured = ChangeFeedStatistics.sized(rows.sparkSession, rows)
     compactBytes(measured, keyProbe = true).map { _ =>
-      val probes = measured.queryExecution.analyzed.transformUp {
-        case d: Distinct  => d.copy(child = single(d.child))
-        case a: Aggregate => a.copy(child = single(a.child))
-        case j: Join      => j.copy(left = single(j.left), right = single(j.right))
+      // A lookup through another lookup can multiply keys. Keep the joins
+      // distributed. The hash probe caps the number of buckets it collects.
+      val plan = measured.queryExecution.analyzed
+      if (
+        plan.exists {
+          case j: Join => j.joinType == LeftOuter
+          case _       => false
+        }
+      ) rows
+      else {
+        val probes = plan.transformUp {
+          case d: Distinct  => d.copy(child = single(d.child))
+          case a: Aggregate => a.copy(child = single(a.child))
+          case j: Join      => j.copy(left = single(j.left), right = single(j.right))
+        }
+        StreamingDatasetAccess.ofRows(rows.sparkSession, probes)
       }
-      StreamingDatasetAccess.ofRows(rows.sparkSession, probes)
     }
   } catch { case NonFatal(_) => None }
 
@@ -276,9 +302,7 @@ private[commands] object CompactCdfWrite extends PredicateHelper {
     val plan = rows.queryExecution.analyzed
     if (
       plan.exists {
-        case j: Join =>
-          j.joinType != LeftOuter || j.hint != JoinHint.NONE || ExtractEquiJoinKeys.unapply(j).isEmpty ||
-          j.expressions.exists(e => !e.deterministic || SubqueryExpression.hasSubquery(e))
+        case j: Join                                                                        => !equiLookup(j)
         case n @ (_: Project | _: Filter | _: SubqueryAlias | _: LogicalRelation | _: View) => !bounded(n)
         case _                                                                              => true
       }
@@ -378,7 +402,7 @@ private[commands] object CompactCdfWrite extends PredicateHelper {
       case None        => publish(rows, meta.location, writers = writers)
     }
 
-  // Every row gets a new clock value. Bound the file metadata, but leave the
+  // The clock or affected keys cover every target row. Bound file metadata, but leave the
   // scan and write parallel even when the target spans many scan partitions.
   def publishClock(rows: DataFrame, meta: MvMetadata): Unit =
     if (replaceFromFileList(rows, meta, None).isEmpty) overwrite(rows, meta.location, "true")
@@ -436,12 +460,14 @@ private[commands] object CompactCdfWrite extends PredicateHelper {
             case Some((prior, filter)) =>
               // Delta routes tagged rows to change files and untagged rows to the
               // new snapshot. Carry unmatched rows, including UNKNOWN, exactly once.
-              // The probe found at least one removal, so a change file must exist.
+              // The slice has a removal or an insertion, so a change file must exist.
               val kind     = CDCReader.CDC_TYPE_COLUMN_NAME
               val previous = prior.withColumn(kind, when(expr(filter), CDCReader.CDC_TYPE_DELETE_STRING))
               val next =
                 rows.withColumn(kind, explode(array(lit(null).cast("string"), lit(CDCReader.CDC_TYPE_INSERT))))
-              val files = txn.writeFiles(previous.unionByName(next).coalesce(writers.getOrElse(1)))
+              val files = RefreshProfile.timeActiveStep("slice_file_write") {
+                txn.writeFiles(previous.unionByName(next).coalesce(writers.getOrElse(1)))
+              }
               require(files.exists(_.isInstanceOf[AddCDCFile]), "Missing changes for a nonempty key slice")
               txn.commitIfNeeded(files ++ removed, operation)
           }
@@ -453,6 +479,12 @@ private[commands] object CompactCdfWrite extends PredicateHelper {
       written
     }
   }
+
+  // The count repair already has a pinned priorState. Carry rows outside
+  // the affected buckets without reporting them as changes to consumers.
+  def publishCountedSlice(rows: DataFrame, prior: DataFrame, meta: MvMetadata, filter: String): Unit =
+    if (replaceFromFileList(rows, meta, Some(1), Some(prior -> filter)).isEmpty)
+      publish(rows, meta.location, filter)
 
   /** Replace the proved window region with Delta's normal data/DV actions, but publish only the
     * net row images. Both sets of files belong to the same optimistic transaction.
@@ -493,7 +525,7 @@ private[commands] object CompactCdfWrite extends PredicateHelper {
   def publish(rows: DataFrame, path: String, filter: String = "true", writers: Int = 1): Unit =
     overwrite(rows.coalesce(writers), path, filter)
 
-  private def overwrite(rows: DataFrame, path: String, filter: String): Unit =
+  def overwrite(rows: DataFrame, path: String, filter: String): Unit =
     rows.write
       .format("delta")
       .mode("overwrite")
@@ -761,18 +793,24 @@ private[commands] object CompactCdfWrite extends PredicateHelper {
   // A row-local UNION can pass every input file through to a separate
   // writer. For a small, unpartitioned replacement, keep the output below
   // Delta's compaction threshold instead of writing and clustering twice.
-  def forTaggedUnion(rows: DataFrame, meta: MvMetadata)(observe: Int => Unit): DataFrame = try {
-    val spark = rows.sparkSession
-    val conf  = spark.sessionState.conf
-    if (rows.isStreaming || conf.numShufflePartitions <= 1) return rows
-    val scans = rows.queryExecution.analyzed.collectLeaves().map(leaf => scanSize(leaf).getOrElse(return rows))
-    val files = scans.map(_._2).sum
-    if (
-      files <= 1 || files > Int.MaxValue || scans.exists(_._1 < 0L) ||
-      scans.map(s => BigInt(s._1)).sum > conf.filesMaxPartitionBytes
-    ) return rows
-    belowCompactionThreshold(rows, meta, files.toInt, checkTargetSize = false)(observe)
-  } catch { case NonFatal(_) => rows }
+  def forTaggedUnion(rows: DataFrame, meta: MvMetadata, alreadySized: Int => Unit)(observe: Int => Unit): DataFrame =
+    try {
+      val spark = rows.sparkSession
+      val conf  = spark.sessionState.conf
+      if (rows.isStreaming || conf.numShufflePartitions <= 1) return rows
+      val scans = rows.queryExecution.analyzed.collectLeaves().map(leaf => scanSize(leaf).getOrElse(return rows))
+      val files = scans.map(_._2).sum
+      if (
+        files <= 0 || files > Int.MaxValue || scans.exists(_._1 < 0L) ||
+        scans.map(s => BigInt(s._1)).sum > conf.filesMaxPartitionBytes
+      ) return rows
+      // Each arm is a row-local projection or filter. When even one writer per input file
+      // stays below the compaction threshold, keep that plan without a sizing shuffle.
+      if (files < conf.getConf(DeltaSQLConf.DELTA_AUTO_COMPACT_MIN_NUM_FILES)) {
+        alreadySized(files.toInt)
+        rows
+      } else belowCompactionThreshold(rows, meta, files.toInt, checkTargetSize = false)(observe)
+    } catch { case NonFatal(_) => rows }
 
   // A covered grid expands *after* the shuffle. Keep all reducers and cap
   // only the final writers, using the previous grid's stored size as a hint.

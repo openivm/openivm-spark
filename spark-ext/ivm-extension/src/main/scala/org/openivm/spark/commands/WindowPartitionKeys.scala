@@ -84,56 +84,44 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
   val SettingsKeys           = Seq(SettingsKey, IncrementalSettingsKey, WindowSettingsKey)
 
   private val Zone = "spark.sql.session.timeZone"
-  private val DirectExclusions = Set(
-    Zone,
-    "spark.sql.parser.escapedStringLiterals",
-    "spark.sql.datetime.java8API.enabled",
-    "spark.sql.legacy.sizeOfNull"
-  )
+  private val Columns =
+    Set("parser.escapedStringLiterals", "datetime.java8API.enabled", "legacy.sizeOfNull").map("spark.sql." + _) + Zone
+  private val Physical = Set(FeatureGate.ProjectionCandidateLimitSparkKey, "spark.sql.files.maxRecordsPerFile")
+  private val StrictReads =
+    Map("spark.sql.files.ignoreCorruptFiles" -> "false", "spark.sql.files.ignoreMissingFiles" -> "false")
 
-  // An unset optional setting (notably binaryOutputStyle) and one proven irrelevant can
-  // both be absent. Record the proof separately so a repair cannot infer a wider exemption.
+  // Most specific proof first. Do not infer an exclusion from an unset optional setting.
+  private val scopes = for {
+    (name, keys) <- Seq("columns" -> Columns, "zoneless" -> Set(Zone), "all" -> Set.empty[String])
+    style        <- Seq("raw", "style")
+  } yield Scope(s"effective:$name:$style", keys, style == "raw")
+
   private val WithExactSettings = "(.+:[0-9a-f]{64}):[0-9a-f]{64}".r
-  private case class SettingsScope(excluded: Set[String], ignoreStyle: Boolean) {
-    def prefix(spark: SparkSession): String = {
-      val scope = if (excluded.isEmpty) "all" else if (excluded == DirectExclusions) "columns" else "zoneless"
-      val style = if (ignoreStyle) "raw" else "style"
-      s"${spark.version}:effective:$scope:$style"
-    }
+  private case class Scope(tag: String, excluded: Set[String], raw: Boolean) {
+    def permits(plan: LogicalPlan): Boolean =
+      (excluded.isEmpty || (if (excluded == Columns) directColumns(plan) else !readsSessionZone(plan))) &&
+        (!raw || !formatsBinary(plan))
 
-    def digest(spark: SparkSession, input: Map[String, String]): String =
-      FullSourceSnapshot.settingsDigest(prefix(spark), input -- excluded, ignoreStyle, ignorePartitionSizing = true)
-
-    // A policy switch can add a HAVING filter to an upstream's public plan. Losing an
-    // exclusion proof is not settings drift if even the formerly excluded values match.
-    def record(spark: SparkSession, input: Map[String, String]): String = {
-      val scoped = digest(spark, input)
-      if (excluded.isEmpty && !ignoreStyle) scoped
-      else
-        FullSourceSnapshot.settingsDigest(scoped, input, ignoreBinaryOutputStyle = false, ignorePartitionSizing = true)
+    def digest(spark: SparkSession, input: Map[String, String], exact: Boolean): String = {
+      val prefix = s"${spark.version}:$tag"
+      val scoped = FullSourceSnapshot.settingsDigest(prefix, input -- excluded, raw, ignorePartitionSizing = true)
+      // An upstream policy switch can add a filter. If the exclusion no longer holds, check every value.
+      if (exact && (excluded.nonEmpty || raw)) FullSourceSnapshot.settingsDigest(scoped, input, false, true)
+      else scoped
     }
 
     def matches(spark: SparkSession, input: Map[String, String], baseline: String, plan: LogicalPlan): Boolean =
       baseline match {
-        case WithExactSettings(scoped) if permits(plan) => scoped == digest(spark, input)
-        case _                                          => baseline == record(spark, input)
+        case WithExactSettings(scoped) if permits(plan) => scoped == digest(spark, input, exact = false)
+        case _                                          => baseline == digest(spark, input, exact = true)
       }
-
-    def permits(plan: LogicalPlan): Boolean =
-      (excluded.isEmpty || (if (excluded == DirectExclusions) directColumns(plan) else independentOfZone(plan))) &&
-        (!ignoreStyle || !formatsBinary(plan))
   }
 
-  private val scopes = for {
-    excluded    <- Seq(Set.empty[String], Set(Zone), DirectExclusions)
-    ignoreStyle <- Seq(false, true)
-  } yield SettingsScope(excluded, ignoreStyle)
+  private def recorded(spark: SparkSession, baseline: String) =
+    scopes.find(scope => baseline.startsWith(s"${spark.version}:${scope.tag}:"))
 
-  private def effectiveInput(spark: SparkSession, ignored: Set[String]): Map[String, String] = {
-    val physical = Set(FeatureGate.ProjectionCandidateLimitSparkKey, "spark.sql.files.maxRecordsPerFile")
-    val input    = SqlSettingsDigestInput.effective(spark, ignored ++ physical)
-    SqlSettingsDigestInput.registrations(spark, input).head
-  }
+  private def effectiveInput(spark: SparkSession, ignored: Set[String]): Map[String, String] =
+    SqlSettingsDigestInput.registrations(spark, SqlSettingsDigestInput.effective(spark, ignored ++ Physical)).head
 
   // Spark reads spark.sql.binaryOutputStyle where it renders bytes as text (casts, pretty
   // strings, CSV/XML generators) or parses text into bytes (CSV/XML readers). Writes store raw
@@ -191,48 +179,27 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         n
     }.nonEmpty
 
-  def matchesSettings(
-      spark: SparkSession,
-      baseline: String,
-      query: => LogicalPlan,
-      idleCdf: Boolean = false
-  ): Boolean = {
-    val plan    = query
+  def matchesSettings(spark: SparkSession, baseline: String, plan: LogicalPlan, idleCdf: Boolean = false): Boolean = {
     val ignored = SqlSettingsDigestInput.unusedCatalogOptions(spark, Seq(plan))
-    def matches(input: Map[String, String])(accept: Map[String, String] => Boolean): Boolean =
-      accept(input) || (idleCdf && accept(
-        input
-          .updated("spark.sql.files.ignoreCorruptFiles", "false")
-          .updated("spark.sql.files.ignoreMissingFiles", "false")
-      ))
-    scopes.find(scope => baseline.startsWith(scope.prefix(spark) + ":")) match {
-      case Some(scope) =>
-        matches(effectiveInput(spark, ignored))(values => scope.matches(spark, values, baseline, plan))
+    val scope   = recorded(spark, baseline)
+    // Old cuts hashed display strings, including the zone and lazily registered defaults.
+    val inputs =
+      if (scope.isDefined) List(effectiveInput(spark, ignored))
+      else SqlSettingsDigestInput.registrations(spark, SqlSettingsDigestInput(spark, ignored))
+    def accepts(input: Map[String, String]) = scope match {
+      case Some(proof) => proof.matches(spark, input, baseline, plan)
       case None =>
-        // Historical digests always included the zone and used Spark's display representation.
-        SqlSettingsDigestInput.registrations(spark, SqlSettingsDigestInput(spark, ignored)).exists { input =>
-          matches(input) { values =>
-            def digest(ignoreStyle: Boolean) = FullSourceSnapshot
-              .settingsDigest(spark.version, values, ignoreStyle, ignorePartitionSizing = true)
-            baseline == digest(false) || (baseline == digest(true) && !formatsBinary(plan))
-          }
-        }
+        def digest(raw: Boolean) = FullSourceSnapshot.settingsDigest(spark.version, input, raw, true)
+        baseline == digest(false) || (baseline == digest(true) && !formatsBinary(plan))
     }
+    inputs.exists(input => accepts(input) || (idleCdf && accepts(input ++ StrictReads)))
   }
 
   /** Recorded settings keys that this session does not reproduce. */
-  def driftedSettings(
-      spark: SparkSession,
-      properties: Map[String, String],
-      query: => LogicalPlan,
-      idleCdf: Boolean
-  ): Set[String] =
-    SettingsKeys
-      .filter(key => properties.get(key).exists(saved => !matchesSettings(spark, saved, query, idleCdf)))
-      .toSet
+  def driftedSettings(spark: SparkSession, meta: MvMetadata, plan: => LogicalPlan, idleCdf: Boolean): Set[String] =
+    SettingsKeys.filter(key => meta.properties.get(key).exists(s => !matchesSettings(spark, s, plan, idleCdf))).toSet
 
-  // Projecting Delta columns reads no string literals, calls no size function and does not convert
-  // a date through the external Java Row API. Restrict the exemption to a single bare input.
+  // A bare column reads no string literal, size expression or external Java date.
   private def directColumns(plan: LogicalPlan): Boolean = plan match {
     case Project(columns, child) =>
       columns.forall {
@@ -244,9 +211,8 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     case _                                                             => false
   }
 
-  // Only exempt the zone for a closed set of expressions on both plans. In particular a parsed
-  // TIMESTAMP literal already embeds the zone, without a TimeZoneAwareExpression in the plan.
-  private def independentOfZone(query: LogicalPlan): Boolean =
+  // A parsed TIMESTAMP literal already embeds the zone. Only exempt known independent expressions.
+  def readsSessionZone(query: LogicalPlan): Boolean =
     query
       .collectWithSubqueries { case node =>
         node.isInstanceOf[LocalRelation] || node.expressions.exists(_.exists {
@@ -257,7 +223,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
           case _                => true
         })
       }
-      .forall(!_)
+      .contains(true)
 
   def baselineSettings(
       spark: SparkSession,
@@ -279,12 +245,8 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       // A refresh judges the style on its own plan. Keep it whenever either plan
       // renders binary values as text, so the full digest still matches.
       val plans = query +: repairQuery.toList
-      val excluded =
-        if (plans.forall(directColumns)) DirectExclusions
-        else if (plans.forall(independentOfZone)) Set(Zone)
-        else Set.empty[String]
-      val scope = SettingsScope(excluded, !plans.exists(formatsBinary))
-      Some(key -> scope.record(spark, effectiveInput(spark, SqlSettingsDigestInput.unusedCatalogOptions(spark, plans))))
+      val input = effectiveInput(spark, SqlSettingsDigestInput.unusedCatalogOptions(spark, plans))
+      scopes.find(scope => plans.forall(scope.permits)).map(scope => key -> scope.digest(spark, input, exact = true))
     }
 
   private def outerJoin(query: LogicalPlan): Boolean =
@@ -311,6 +273,24 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
 
   private def prove(condition: Boolean, reason: String): Unit =
     if (!condition) throw new Unproven(reason)
+
+  // Filtering the outer partition alone can still rank an entire lookup. Trace the
+  // changed winners through the join before ranking the surviving owners.
+  def rankedLookup(query: LogicalPlan): Boolean =
+    InlineCTE(alwaysInline = true)(query).exists {
+      case w: Window
+          if w.partitionSpec.nonEmpty && w.windowExpressions.size == 1 &&
+            w.windowExpressions.head.exists(_.isInstanceOf[RowNumber]) =>
+        w.child.exists {
+          case Join(_, right, LeftOuter | LeftAnti, Some(on), _) if safeProbe(on) =>
+            right.exists {
+              case f: Filter => WindowRankOne.uniqueOn(f, f.output)
+              case _         => false
+            }
+          case _ => false
+        }
+      case _ => false
+    }
 
   def partitioned(query: LogicalPlan): Boolean =
     query.exists {
@@ -738,6 +718,8 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     }
   }
 
+  private val BytesPerKey = 256L
+
   // Return complete tiny keys with the count, never a second collect job or a truncated domain.
   // Divide both caps across partitions before any task sends its reply to the driver.
   private[commands] def stagedSize(data: RDD[InternalRow], budget: Long): (Long, Long) = {
@@ -748,11 +730,13 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
   private[commands] def stagedKeys(
       data: RDD[InternalRow],
       budget: Long,
-      keepKeys: Boolean
+      keepKeys: Boolean,
+      localRoom: Long = 0L
   ): (Long, Long, Vector[UnsafeRow]) = {
-    val partitions                   = data.getNumPartitions.max(1)
-    val maxRows                      = if (keepKeys) 256 / partitions else 0
-    val maxBytes                     = 65536L / partitions
+    val partitions = data.getNumPartitions.max(1)
+    // Keep the existing row-to-byte cap even for tiny key values.
+    val maxBytes                     = math.max(65536L, math.min(localRoom, budget)) / partitions
+    val maxRows                      = if (keepKeys) maxBytes / BytesPerKey else 0L
     def plus(a: Long, b: Long): Long = if (a > budget - b) budget else a + b
     if (budget <= 0) (data.count(), 0L, Vector.empty)
     else
@@ -786,11 +770,39 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
 
   /** A staged key set too large to broadcast, with its row count for the filter that stands in for the broadcast. */
   private def unmeasuredKeys(frame: DataFrame, count: Long): DataFrame = {
-    if (count <= MaxFilterKeys) frame.queryExecution.analyzed match {
+    frame.queryExecution.analyzed match {
       case leaf: LogicalRDD => leaf.setTagValue(KeyCount, count)
       case _                => ()
     }
     frame
+  }
+
+  // Below this size a refresh costs mostly driver work, which computing the whole view does not reduce.
+  private val WholeViewMinRows = 100000L
+  // The owners' stored rows are counted only where their number of keys makes a majority plausible.
+  private val WholeViewProbeFraction = 0.05
+
+  // One in this many rows, chosen by the hash of their values, tells what share of a view changed.
+  private val ChangeSample = 16
+
+  /** Whether more than half of the rows of `fresh` are not in `stored`, by a sample. Only the choice of a write may
+    * depend on it.
+    */
+  private def mostlyDiffers(fresh: DataFrame, stored: DataFrame): Boolean = {
+    import org.apache.spark.sql.functions.{col, greatest, lit, pmod, sum, xxhash64}
+    val columns = stored.columns.toSeq.map(c => col(DistinctPresence.quote(c)))
+    def sample(rows: DataFrame, sign: Long) = rows
+      .select(xxhash64(columns: _*).as("hash"))
+      .where(pmod(col("hash"), lit(ChangeSample)) === 0)
+      .withColumn("current", lit(if (sign > 0) 1L else 0L))
+      .withColumn("sign", lit(sign))
+    val row = sample(fresh, 1L)
+      .union(sample(stored, -1L))
+      .groupBy("hash")
+      .agg(sum("sign").as("net"), sum("current").as("current"))
+      .agg(sum(greatest(col("net"), lit(0L))), sum("current"))
+      .head()
+    !row.isNullAt(0) && row.getLong(0) * 2 > row.getLong(1)
   }
 
   /** At most how many rows `keys` holds, where every input of it is staged. */
@@ -1196,8 +1208,19 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       before.bind(spark, query, (leaf, s) => byId(s.name -> leaf.output.head.exprId) = leaf, pinSmallInputs = true)
       byId
     }
-    private lazy val executionSession   = spark.emptyDataFrame.queryExecution.sparkSession
-    private val broadcastBudget         = BroadcastBoundedSides.budget(spark.sessionState.conf)
+    private lazy val executionSession = spark.emptyDataFrame.queryExecution.sparkSession
+    private val broadcastBudget       = BroadcastBoundedSides.budget(spark.sessionState.conf)
+    // On a single JVM, share one small-file budget across this refresh's local key relations.
+    // A non-local exchange retains the existing tiny per-stage reply cap.
+    private var localKeyRoom = {
+      val cap = math.min(keyBudget(spark.sessionState.conf), broadcastBudget)
+      if (!spark.sparkContext.isLocal || cap <= 0L) 0L
+      else {
+        // Leave headroom for task envelopes, accumulator updates and serialization.
+        val resultLimit = spark.sparkContext.getConf.getSizeAsBytes("spark.driver.maxResultSize", "1g")
+        if (resultLimit == 0L) cap else math.min(cap, resultLimit / 2L)
+      }
+    }
     private val cached                  = mutable.ArrayBuffer.empty[RDD[_]]
     private val shared                  = mutable.Map.empty[LogicalPlan, LogicalPlan]
     private def rows(plan: LogicalPlan) = StreamingDatasetAccess.ofRows(spark, filterProbes(plan))
@@ -1254,12 +1277,14 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
           if (forWrite || measure) Long.MaxValue
           else if (forKeys) math.max(small, broadcastBudget)
           else broadcastBudget
-        val (size, bytes, keys) = stagedKeys(data, budget, (forKeys || changedKeys) && broadcastBudget > 0L)
+        val keep                = (forKeys || changedKeys) && broadcastBudget > 0L
+        val (size, bytes, keys) = stagedKeys(data, budget, keep, if (local) localKeyRoom else 0L)
         profile.appendStep(s"${name}_stage", s"rows=$size", (System.nanoTime() - start) / 1000000L)
         val result = StreamingDatasetAccess.fromInternalRows(spark, data, frame.schema)
         val relation =
           if (forKeys && bytes >= small) unmeasuredKeys(result, size)
           else if (size > 0L && keys.size == size && bytes < broadcastBudget && bytes < small) {
+            if (local) localKeyRoom = math.max(0L, localKeyRoom - math.max(bytes, size * BytesPerKey))
             val localKeys = LocalRelation(result.queryExecution.analyzed.output, keys)
             localKeys.setTagValue(BroadcastBoundedSides.MeasuredDomain, small)
             StreamingDatasetAccess.ofRows(spark, localKeys)
@@ -1343,9 +1368,12 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       (count, bytes, removed)
     }
 
+    private def pendingNets(read: Seq[RDD[InternalRow]]): Seq[RDD[InternalRow]] =
+      read.filter(rdd => netImages(rdd.id).isEmpty).map(rdd => rdd.id -> rdd).toMap.values.toSeq
+
     private def withoutEmptyNets(plan: LogicalPlan): LogicalPlan = {
       val read    = plan.collect { case leaf: LogicalRDD if netImages.contains(leaf.rdd.id) => leaf.rdd }
-      val pending = read.filter(rdd => netImages(rdd.id).isEmpty).map(rdd => rdd.id -> rdd).toMap.values.toSeq
+      val pending = pendingNets(read)
       // If staging only reads the net itself, its own count already prunes an empty domain. There is no
       // independent owner scan for a separate emptiness job to save.
       if (pending.size == 1 && plan.collectLeaves().size == 1) return plan
@@ -2202,15 +2230,18 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
 
     // A derived lookup can invalidate its own domain while replaying (e.g.
     // a projected constant join key). Keep those proofs on the original path.
-    private def directLookup(node: LogicalPlan, filters: Boolean = false): Boolean =
+    private def directLookup(node: LogicalPlan, filters: Boolean = false, factHash: Boolean = false): Boolean =
       sources.containsKey(node) || (node match {
-        case a: SubqueryAlias                               => directLookup(a.child, filters)
-        case f: Filter if filters && safeProbe(f.condition) => directLookup(f.child, filters)
+        case a: SubqueryAlias                               => directLookup(a.child, filters, factHash)
+        case f: Filter if filters && safeProbe(f.condition) => directLookup(f.child, filters, factHash)
         case p: Project =>
           p.outputSet.size == p.output.size && p.projectList.forall {
             case _: Attribute | Alias(_: Attribute, _) => true
-            case _                                     => false
-          } && directLookup(p.child, filters)
+            // The fact's physical row identity is recomputed from its two images.
+            // A lookup still needs an unmodified key for its reverse probe.
+            case Alias(hash: Murmur3Hash, _) if factHash => hash.children.forall(_.isInstanceOf[Attribute])
+            case _                                       => false
+          } && directLookup(p.child, filters, factHash)
         case _ => false
       })
 
@@ -2467,7 +2498,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
             union(affected(f, outputs), reverseLookup(attached, link(j), outputs))
           } else if (strictLookup && !changedInput(f) && outputs.forall(_.references.subsetOf(r.outputSet)))
             affected(dimension, outputs)
-          else if (strictLookup && directLookup(f) && sourceRows(r, r.output)) {
+          else if (strictLookup && directLookup(f, factHash = true) && sourceRows(r, r.output)) {
             val pair       = link(j)
             val need       = AttributeSet((on +: outputs).flatMap(_.references))
             val factFields = f.output.filter(need.contains)
@@ -3193,6 +3224,17 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       case other                 => CdfNetChangeGrouping.supports(other)
     }
 
+    // Spark projects STRUCT(*) sort keys to aliases below the window. Rows
+    // tied on that struct must agree on every lossless field it contains.
+    private def peerPayload(w: Window, values: Terms): Terms = {
+      if (!w.orderSpec.exists(_.child.dataType.isInstanceOf[StructType])) return values
+      val ordered = w.partitionSpec ++ w.orderSpec.map(_.child)
+      val fields  = StructSortKeys.fields(w).map(_.child)
+      values.filterNot { value =>
+        (UniqueKeys.exact(value.dataType) && ordered.exists(_.semanticEquals(value))) || functionOf(value, fields)
+      }
+    }
+
     /** Checks that the tied peers of `w`, replayed in every partition, agree on their payload. */
     private def wholePeers(w: Window, old: Boolean): Unit = {
       val calls    = w.windowExpressions.flatMap(_.collect { case e: WindowExpression => e })
@@ -3201,7 +3243,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         stableLookup(
           sharedSnapshot(w.child, old),
           w.partitionSpec ++ w.orderSpec.map(_.child),
-          w.child.output,
+          peerPayload(w, w.child.output),
           if (numbered) "ROW_NUMBER" else "window"
         )
         ()
@@ -3542,7 +3584,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
                   val fields = required.get(w) ++ AttributeSet(d.terms.flatMap(_.references))
                   w.child.output.filter(fields.contains)
                 } else w.child.output
-                stableLookup(rows, peers, payload, if (numbered) "ROW_NUMBER" else "window")
+                stableLookup(rows, peers, peerPayload(w, payload), if (numbered) "ROW_NUMBER" else "window")
               } else {
                 val stable = stableAggregates(rows, peers, calls, window = true)
                 if (numbered && !scope.terms.forall(functionOf(_, peers)))
@@ -4191,6 +4233,33 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     }
 
     private lazy val validateRoot: Unit = validate(root, root.outputSet)
+    private lazy val splitAdded: Unit   = added = addedRows()
+
+    /** Whether most rows of a lookup input with `atLeast` rows changed in the columns the view reads. Tracing them to
+      * their owners would select most of the view as well.
+      */
+    def mostlyChanged(atLeast: Long): Boolean = !dry && strictLookup && {
+      validateRoot
+      splitAdded
+      val leaves = root.collect { case n if sources.containsKey(n) => sources.get(n) -> n }.toMap
+      val images = leaves.keys.toSeq.sorted.flatMap { name =>
+        keyFeed(name).map(_.queryExecution.analyzed).collect {
+          case leaf: LogicalRDD if netImages.contains(leaf.rdd.id) => name -> leaf.rdd
+        }
+      }
+      // insertedRows already measured independent lookup nets in the driving job. Reuse those counts here
+      // and leave all measured images available to the bounded repair if a whole write is declined.
+      pendingNets(images.map(_._2)).grouped(MaxDomainInputs).foreach(group => measureNets(group, None))
+      // An updated row leaves two images, so more images than rows means that more than half of them changed.
+      images.exists { case (name, rdd) =>
+        netImages(rdd.id).flatMap(_.rowCount).exists { changed =>
+          changed >= atLeast && {
+            val total = rows(leaves(name)).count()
+            total >= atLeast && changed > total
+          }
+        }
+      }
+    }
 
     // Whether ownerKeys has picked the owner columns its trace follows, which a refresh from a keyed feed can pick
     // otherwise (see untraced).
@@ -4200,7 +4269,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       validateRoot
       pickedOwners = true
       // A dry run reads no rows. It traces the added input as a changed one, which a refresh that finds a removal does.
-      if (!dry) added = addedRows()
+      if (!dry) splitAdded
       // A folded extremum looks constant within each partition. It changes
       // between versions, so it must never become part of the repair key.
       val labels = extrema.toSeq.flatMap(_.labels.keys).map(root.output).map(_.exprId).toSet
@@ -4474,6 +4543,9 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
 
     def wholeRow: Option[DataFrame] = if (oneRow) Some(rows(root)) else None
 
+    /** The view's rows at the end of the cut, not restricted to any owner. */
+    def wholeView: DataFrame = rows(root)
+
     def scoped(
         target: StructType,
         leading: Option[String],
@@ -4690,9 +4762,9 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
   )
 
   private def settingsDifference(spark: SparkSession, baseline: String, plan: LogicalPlan): Seq[String] =
-    scopes.find(scope => baseline.startsWith(scope.prefix(spark) + ":")).toSeq.flatMap { scope =>
+    recorded(spark, baseline).toSeq.flatMap { scope =>
       val input = effectiveInput(spark, SqlSettingsDigestInput.unusedCatalogOptions(spark, Seq(plan)))
-      if (scope.ignoreStyle && formatsBinary(plan) && baseline.startsWith(scope.digest(spark, input)))
+      if (scope.raw && formatsBinary(plan) && baseline.startsWith(scope.digest(spark, input, exact = false)))
         Seq("the binary output style excluded, but this refresh plan renders binary values as text")
       else
         namedSettings
@@ -5135,6 +5207,40 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
           case None => ()
         }
       }
+      // One new row can change every row of a large owner. Where the owners hold most of the view, computing it once
+      // costs less than reading, comparing and replacing the rows of the owners.
+      lazy val total = stored.count()
+      lazy val whole = ordinal.isEmpty && groupedOwner.isEmpty && planner.extrema.isEmpty &&
+        table.schema.forall(f => CdfNetChangeGrouping.supports(f.dataType)) && total >= WholeViewMinRows
+      // A view whose owners were selected without a change to most of its rows keeps them, so that the views that read
+      // its feed see only what changed.
+      def writeWhole(reason: String): Boolean = {
+        val rows  = planner.wholeView
+        val fresh = planner.stage(ranged(rows).getOrElse(rows), s"${kind}_whole_view", forWrite = true)
+        require(
+          UnionRepairKeys.matches(spark.emptyDataFrame, fresh.rows, table.schema),
+          "Window output schema changed"
+        )
+        val differs = profile.timeStep(s"${kind}_whole_view_sample")(mostlyDiffers(fresh.rows, stored))
+        if (differs) {
+          verifyTarget()
+          replace(spark.emptyDataFrame, sized(fresh.rows, fresh.bytes), fresh.singleWriter, false, _ => false)
+        }
+        profile.appendStep(
+          s"${kind}_whole_view",
+          s"by=$reason;written=$differs;rows=${fresh.size}",
+          0L
+        )
+        differs
+      }
+      def ranged(rows: DataFrame): Option[DataFrame] =
+        if (window && FeatureGate.windowSnapshotCacheEnabled(spark)) PrefixRangeMin(rows).map { faster =>
+          profile.appendStep("window_prefix_range_min", "", 0L)
+          faster
+        }
+        else None
+      val byInput = planner.mostlyChanged(WholeViewMinRows) && whole
+      if (byInput && writeWhole("input")) return
       val Slice(keys, scoped, writeFields, marker) =
         planner.scoped(table.schema, leadingOwner(ordinal, groupedOwner), emptyOrdinal)
       planner.lookupNet.foreach(detail => profile.appendStep(s"${kind}_lookup_net", detail, 0L))
@@ -5144,12 +5250,13 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         profile.appendStep(s"${kind}_execution_scope", "scope=affected_keys;changed_keys=0;selected_rows=0", 0L)
         return
       }
-      val optimized =
-        if (window && FeatureGate.windowSnapshotCacheEnabled(spark)) PrefixRangeMin(scoped).map { rows =>
-          profile.appendStep("window_prefix_range_min", "", 0L)
-          rows
-        }
-        else None
+      val most = !byInput && keyCount(keys.queryExecution.analyzed)
+        .exists(_ >= WholeViewMinRows * WholeViewProbeFraction) && whole && {
+        val affected = profile.timeStep(s"${kind}_affected_count")(UnionRepairKeys.restrict(stored, keys).count())
+        affected > total * LeftJoinKeyedRepairGuard.MaxAffectedFraction
+      }
+      if (most && writeWhole("owners")) return
+      val optimized = ranged(scoped)
       // A ranked view writes these rows too when no suffix restages them, so they are measured either way.
       val selected = planner.stage(
         optimized.getOrElse(scoped),
@@ -5190,7 +5297,13 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
               wholeKeys = true,
               compactCopy = compactRepair && copyOnWrite
             )
-            .map(rows => planner.stage(UnionRepairKeys.restrict(rows, keys), s"${kind}_stored_rows"))
+            .map(rows =>
+              planner.stage(
+                UnionRepairKeys.restrict(rows, keys),
+                s"${kind}_stored_rows",
+                measure = fresh.singleWriter && added.isEmpty
+              )
+            )
       val (current, prior) = ordinal.flatMap(_.suffix(keys, fresh.rows, stored)) match {
         case Some((tail, numbered, offset)) =>
           val staged = planner.stage(numbered, "window_ordinal_suffix", forWrite = true)
@@ -5242,7 +5355,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
           lookupInserts && added.isEmpty && current.singleWriter && current.size > 0 && fields.size > 1 &&
           head.sizeInBytes <= spark.sessionState.conf.filesOpenCostInBytes
         )
-          Some(planner.stage(prior, s"${kind}_prior"))
+          Some(planner.stage(prior, s"${kind}_prior", measure = true))
         else None
       val appendOnly = checked.exists(_.size == 0L)
       val diff =
@@ -5251,7 +5364,11 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
           val held = checked.fold(prior)(_.rows)
           // An owner whose stored rows only gain the added ones keeps them.
           val expected = added.fold(held)(rows => held.unionByName(UnionRepairKeys.restrict(rows, keys)))
-          WindowActiveKeys.changedKeys(current.rows, expected, fields)
+          val compact = current.singleWriter && added.isEmpty && current.bytes.exists { bytes =>
+            checked.orElse(located).flatMap(_.bytes).exists(_ < keyBudget(conf) - bytes)
+          }
+          if (compact) profile.appendStep(s"${kind}_compact_diff", "", 0L)
+          WindowActiveKeys.changedKeys(current.rows, expected, fields, compact)
         }
       val Staged(changed, size, _, _) = planner.stage(diff, s"${kind}_changed_keys", changedKeys = true)
       val retained = planner.extrema

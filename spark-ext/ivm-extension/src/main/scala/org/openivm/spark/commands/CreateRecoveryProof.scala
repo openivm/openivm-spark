@@ -24,6 +24,7 @@ import org.openivm.spark.common.{
 import org.openivm.spark.common.rocksdb.OpenIvmStateSync
 import org.openivm.spark.streaming.{StreamingDependencyWitness, StreamingTableCascadeTarget, StreamingTableMetadata}
 
+import java.nio.charset.StandardCharsets.US_ASCII
 import scala.util.Try
 
 /** A failed first publication can leave a named Delta table without its MV catalog row.
@@ -37,15 +38,10 @@ private[commands] final class CreateRecoveryProof(
     location: String,
     backed: Boolean
 ) {
-  private val path = CreateRecoveryProof.finalPath(location, backed)
-  private val fs   = path.getFileSystem(spark.sessionState.newHadoopConf())
+  import CreateRecoveryProof._
 
-  private def settings: String =
-    FullSourceSnapshot.settings(
-      spark,
-      ignoreBinaryOutputStyle = !FullSourceSnapshot.usesBinary(plan),
-      plans = Seq(plan)
-    )
+  private val path = finalPath(location, backed)
+  private val fs   = path.getFileSystem(spark.sessionState.newHadoopConf())
 
   private def settingsCandidates: List[String] =
     FullSourceSnapshot.settingsCandidates(
@@ -53,6 +49,11 @@ private[commands] final class CreateRecoveryProof(
       ignoreBinaryOutputStyle = !FullSourceSnapshot.usesBinary(plan),
       plans = Seq(plan)
     )
+
+  private def settings: String = settingsCandidates.head
+
+  private def refuse(mismatch: String, message: String): Nothing =
+    throw new OpenIvmCreateNotAdoptedException(MvCommandHelper.sqlIdent(command.name), location, mismatch, message)
 
   private def digest(target: Snapshot, views: String, sqlSettings: String = settings): Array[Byte] = {
     definitionDigest(
@@ -74,13 +75,13 @@ private[commands] final class CreateRecoveryProof(
       Map("scope" -> scope, "owner" -> owner, "guarded" -> root.guarded.toString, "backed" -> backed.toString)
     new String(
       definitionDigest(StreamingTableMetadata.normalizePath(spark, location), "reservation-v1", -1L, fields, views),
-      java.nio.charset.StandardCharsets.US_ASCII
+      US_ASCII
     )
   }
 
   def incomplete: Boolean = fs.exists(path) && {
     val status = fs.getFileStatus(path)
-    status.isFile && status.getLen < CreateRecoveryProof.DigestLength
+    status.isFile && status.getLen < DigestLength
   }
 
   def recorded: Boolean = fs.exists(path) && !incomplete
@@ -115,23 +116,19 @@ private[commands] final class CreateRecoveryProof(
             preceding.version != version - 1L || preceding.metadata.id != txn.metadata.id ||
             !preceding.metadata.configuration.get(CreateCommitReceipt.TokenKey).contains(token)
           )
-            throw new OpenIvmCreateNotAdoptedException(
-              MvCommandHelper.sqlIdent(command.name),
-              location,
+            refuse(
               "commit_history",
               "CREATE history changed before proof; refusing to certify another statement's commit"
             )
-          val receipt = verifyStaged(preceding, bindInputs = true, readLocation = txn.deltaLog.dataPath.toString)
-          receipt.commits
+          verifyStaged(preceding, bindInputs = true, readLocation = txn.deltaLog.dataPath.toString).commits
         }
-      val marker = CreateRecoveryProof.stagedPath(spark, location, token, version)
-      val bytes  = stagedDigest(txn.metadata, version, token, txn.txnId, previous, actions, views)
-      CreateRecoveryProof.write(spark, marker, bytes)
-      CreateRecoveryProof.write(
-        spark,
-        CreateRecoveryProof.stagedPath(spark, location, token, version, declaration = true),
-        stagedDigest(txn.metadata, version, token, txn.txnId, previous, actions, views, bindInputs = false)
-      )
+      Seq(true, false).foreach { bindInputs =>
+        write(
+          spark,
+          stagedPath(spark, location, token, version, declaration = !bindInputs),
+          stagedDigest(txn.metadata, version, token, txn.txnId, previous, actions, views, bindInputs = bindInputs)
+        )
+      }
     }
 
   private def stagedDigest(
@@ -154,16 +151,10 @@ private[commands] final class CreateRecoveryProof(
       sqlSettings,
       bindInputs
     )
-    val encoded = CreateRecoveryProof.json.writeValueAsString(
-      Array(
-        new String(definition, java.nio.charset.StandardCharsets.US_ASCII),
-        token,
-        txnId,
-        previous.mkString(","),
-        CreateRecoveryProof.actionDigest(actions)
-      )
+    val encoded = json.writeValueAsString(
+      Array(new String(definition, US_ASCII), token, txnId, previous.mkString(","), actionDigest(actions))
     )
-    RewriteLineage.sha256Utf8(encoded).getBytes(java.nio.charset.StandardCharsets.US_ASCII)
+    RewriteLineage.sha256Utf8(encoded).getBytes(US_ASCII)
   }
 
   def verifyStaged(target: Snapshot): CreateCommitReceipt =
@@ -173,29 +164,23 @@ private[commands] final class CreateRecoveryProof(
     verifyStaged(target, bindInputs = false, readLocation = location)
 
   private def verifyStaged(target: Snapshot, bindInputs: Boolean, readLocation: String): CreateCommitReceipt = {
-    def refuse(message: String): Nothing =
-      throw new OpenIvmCreateNotAdoptedException(
-        MvCommandHelper.sqlIdent(command.name),
-        location,
-        "staged_proof",
-        s"$message. ${OpenIvmCreateNotAdoptedException.Remedy}"
-      )
-    CreateRecoveryProof.requireQueryHash(command, location, target.metadata.configuration)
-    val token   = target.metadata.configuration.getOrElse(CreateCommitReceipt.TokenKey, refuse("Missing CREATE token"))
-    val views   = RefreshEvidence.viewDefinitions(plan).getOrElse(refuse("Unverifiable CREATE view definition"))
+    def reject(message: String): Nothing =
+      refuse("staged_proof", s"$message. ${OpenIvmCreateNotAdoptedException.Remedy}")
+    requireQueryHash(command, location, target.metadata.configuration)
+    val token   = target.metadata.configuration.getOrElse(CreateCommitReceipt.TokenKey, reject("Missing CREATE token"))
+    val views   = RefreshEvidence.viewDefinitions(plan).getOrElse(reject("Unverifiable CREATE view definition"))
     val receipt = CreateCommitReceipt.read(spark, readLocation, token)
     if (receipt.tableId != target.metadata.id || receipt.commits.size.toLong != target.version + 1)
-      refuse("CREATE generation changed")
+      reject("CREATE generation changed")
     val changes = target.deltaLog.getChanges(target.version, failOnDataLoss = true).take(1).toList
     val actions = changes match {
       case List((version, entries)) if version == target.version => entries
-      case _                                                     => refuse("Missing CREATE commit")
+      case _                                                     => reject("Missing CREATE commit")
     }
     val transactions = actions.collect { case info: CommitInfo => info.txnId }.flatten
-    if (transactions.size != 1) refuse("Missing original CREATE transaction")
-    val marker =
-      CreateRecoveryProof.stagedPath(spark, location, token, target.version, declaration = !bindInputs)
-    val matches = settingsCandidates.exists { sqlSettings =>
+    if (transactions.size != 1) reject("Missing original CREATE transaction")
+    val marker = stagedPath(spark, location, token, target.version, declaration = !bindInputs)
+    val verified = settingsCandidates.exists { sqlSettings =>
       val expected = stagedDigest(
         target.metadata,
         target.version,
@@ -207,10 +192,10 @@ private[commands] final class CreateRecoveryProof(
         sqlSettings,
         bindInputs
       )
-      CreateRecoveryProof.matches(spark, marker, expected)
+      matches(spark, marker, expected)
     }
-    if (!matches)
-      refuse(
+    if (!verified)
+      reject(
         if (bindInputs) "Missing original CREATE precommit proof, or its definition, cut or committed load differs"
         else "Missing original CREATE declaration proof, or its declaration or committed load differs"
       )
@@ -226,7 +211,6 @@ private[commands] final class CreateRecoveryProof(
       sqlSettings: String = settings,
       bindInputs: Boolean = true
   ): Array[Byte] = {
-    import CreateRecoveryProof.sorted
     val sync =
       if (StreamingDependencyWitness.configured(spark)) Some(OpenIvmStateSync.publicationBinding(spark))
       else None
@@ -255,23 +239,21 @@ private[commands] final class CreateRecoveryProof(
       sorted(properties)
     )
     RewriteLineage
-      .sha256Utf8(CreateRecoveryProof.json.writeValueAsString(definition))
-      .getBytes(java.nio.charset.StandardCharsets.US_ASCII)
+      .sha256Utf8(json.writeValueAsString(definition))
+      .getBytes(US_ASCII)
   }
 
   // An input view without replayable SQL cannot authorize a future recovery.
   def record(target: Snapshot): Unit =
     RefreshEvidence.viewDefinitions(plan).foreach { views =>
-      CreateRecoveryProof.write(spark, path, digest(target, views))
+      write(spark, path, digest(target, views))
     }
 
   def verify(target: Snapshot, registered: Boolean): Unit = {
-    def refuse(mismatch: String, message: String): Nothing =
-      throw new OpenIvmCreateNotAdoptedException(MvCommandHelper.sqlIdent(command.name), location, mismatch, message)
-    CreateRecoveryProof.requireQueryHash(command, location, target.metadata.configuration)
+    requireQueryHash(command, location, target.metadata.configuration)
 
     if (!recorded) {
-      if (target.metadata.configuration.contains(CreateRecoveryProof.PrecommitProperty)) {
+      if (target.metadata.configuration.contains(PrecommitProperty)) {
         verifyStaged(target)
         return
       }
@@ -279,9 +261,7 @@ private[commands] final class CreateRecoveryProof(
       if (
         command.properties.exists { case (key, value) =>
           key.equalsIgnoreCase(MaterializedViewLifecycle.QueryHashKey) && value.trim.nonEmpty
-        } && !fs.exists(path) && !target.metadata.configuration.contains(
-          CreateRecoveryProof.RequiredProperty
-        ) && !registered &&
+        } && !fs.exists(path) && !target.metadata.configuration.contains(RequiredProperty) && !registered &&
         !MvCatalog.relationExists(spark, MvCommandHelper.sqlIdent(command.name))
       ) return
       refuse(
@@ -295,10 +275,7 @@ private[commands] final class CreateRecoveryProof(
       .getOrElse(
         refuse("view_definition", s"Unverifiable CREATE view definition. ${OpenIvmCreateNotAdoptedException.Remedy}")
       )
-    if (
-      !settingsCandidates
-        .exists(sqlSettings => CreateRecoveryProof.matches(spark, path, digest(target, views, sqlSettings)))
-    )
+    if (!settingsCandidates.exists(sqlSettings => matches(spark, path, digest(target, views, sqlSettings))))
       refuse(
         "definition",
         s"CREATE definition or target differs from the original load at $location. " +

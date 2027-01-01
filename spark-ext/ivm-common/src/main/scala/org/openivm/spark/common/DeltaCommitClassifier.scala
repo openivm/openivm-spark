@@ -596,52 +596,43 @@ object DeltaCommitClassifier {
     }
   }
 
-  /** Only after change-file preflight: distinguish ordinary overwrites from replacement DDL. Metadata on a
-    * publisher WRITE may advance its receipt but cannot change the schema, table ID or storage options.
-    */
+  /** After CDF preflight, allow ordinary overwrites and publisher receipts, not DDL or storage changes. */
   private[spark] def checkedOverwrite(snapshot: Snapshot, start: Long): BatchVerdict = {
-    val log    = snapshot.deltaLog
-    val before = StatementSnapshots.at(log, start).metadata
+    val log = snapshot.deltaLog
     val receiptKeys = Set("generation", "version", "commit", "refreshId", "originalVersion")
       .map("openivm.publication." + _)
-    def stable(m: Metadata): Boolean =
-      m.copy(configuration = m.configuration -- receiptKeys) ==
-        before.copy(configuration = before.configuration -- receiptKeys)
-    if (before.id != snapshot.metadata.id || !stable(snapshot.metadata) || LogInputs.isLogInput(log)) return Replace
-    var next                  = start + 1L
-    var verdict: BatchVerdict = Noop
-    val commits               = log.getChanges(next, failOnDataLoss = true).takeWhile(_._1 <= snapshot.version)
-    while (commits.hasNext) {
-      val (v, actions) = commits.next()
-      if (
-        v != next || actions.exists {
-          case m: Metadata => !stable(m)
-          case _: Protocol => true
-          case _           => false
-        }
-      ) return Replace
-      val ordinary = classifyCommit(actions)
-      val current =
-        if (ordinary != Replace) ordinary
-        else
-          actions.collect { case i: CommitInfo => i } match {
-            case Seq(i)
-                if i.operation == "WRITE" && i.operationParameters
-                  .get("mode")
-                  .exists(m => normalizeParameter(m).equalsIgnoreCase("Overwrite")) =>
-              if (hasNoFileActions(actions) && !actions.exists(_.isInstanceOf[AddCDCFile])) Noop
-              else if (
-                actions.exists(_.isInstanceOf[AddCDCFile]) || hasDataChangeRemove(actions) ||
-                hasDeletionVectorAdd(actions)
-              ) Mutating
-              else if (actions.exists { case a: AddFile => a.dataChange; case _ => false }) InsertOnly
-              else return Replace
-            case _ => return Replace
-          }
-      verdict = combine(verdict, current)
-      next += 1
+    def contract(m: Metadata) = m.copy(configuration = m.configuration -- receiptKeys)
+    val before                = contract(StatementSnapshots.at(log, start).metadata)
+    if (contract(snapshot.metadata) != before || LogInputs.isLogInput(log)) return Replace
+    def changed(action: Action): Boolean = action match {
+      case m: Metadata => contract(m) != before
+      case _: Protocol => true
+      case _           => false
     }
-    if (next == snapshot.version + 1L) verdict else Replace
+    def ordinaryWrite(actions: Seq[Action]) = actions.collect { case i: CommitInfo => i } match {
+      case Seq(i) if i.operation == "WRITE" =>
+        i.operationParameters.get("mode").exists(m => normalizeParameter(m).equalsIgnoreCase("Overwrite"))
+      case _ => false
+    }
+    val commits               = log.getChanges(start + 1L, failOnDataLoss = true)
+    var verdict: BatchVerdict = Noop
+    var version               = start
+    while (version < snapshot.version && verdict != Replace) {
+      if (!commits.hasNext) return Replace
+      val (v, actions) = commits.next()
+      version += 1
+      if (v != version || actions.exists(changed)) return Replace
+      val current = classifyCommit(actions) match {
+        case Replace if ordinaryWrite(actions) =>
+          if (DeltaSourceChanges.mayRetract(actions) || hasDeletionVectorAdd(actions)) Mutating
+          else if (hasNoFileActions(actions)) Noop
+          else if (hasNoDataChange(actions)) Replace
+          else InsertOnly
+        case other => other
+      }
+      verdict = combine(verdict, current)
+    }
+    verdict
   }
 
   private[common] def isPredicateScopedOverwrite(parameters: Map[String, String]): Boolean = {

@@ -63,7 +63,7 @@ private[spark] object DeltaWriteTransactions {
     TransactionExecutionObserver.withObserver(observer)(body)
   }
 
-  private final class Recorder(
+  private[analyzer] class Recorder(
       previous: TransactionExecutionObserver,
       prepare: OptimisticTransaction => OptimisticTransaction = identity[OptimisticTransaction]
   ) extends TransactionExecutionObserver {

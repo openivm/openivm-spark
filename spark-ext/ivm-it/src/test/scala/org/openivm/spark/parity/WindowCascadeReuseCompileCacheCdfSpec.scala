@@ -55,6 +55,23 @@ class WindowCascadeReuseCompileCacheCdfSpec
     ) shouldBe true
   }
 
+  it("reads a selective window once when the feed pins its direct Delta source") {
+    sql("CREATE TABLE sw_delta(k INT, t INT, v INT) USING DELTA")
+    sql("INSERT INTO sw_delta VALUES (1,1,7),(1,3,8),(2,2,9)")
+    val query = "SELECT k,v FROM (SELECT *,ROW_NUMBER() OVER (PARTITION BY k ORDER BY t DESC,v) rn " +
+      "FROM default.sw_delta) ranked WHERE rn=1"
+    sql(s"CREATE MATERIALIZED VIEW sw_direct REFRESH POLICY INCREMENTAL STRICT AS $query")
+    sql("INSERT INTO sw_delta VALUES (1,4,10)")
+    refreshMv("sw_direct")
+    assertMvCorrect("sw_direct", query)
+    sql("DELETE FROM sw_delta WHERE t=4")
+    refreshMv("sw_direct")
+    assertMvCorrect("sw_direct", query)
+    sql("SHOW OPENIVM REFRESH PROFILE")
+      .where("view_name IN ('sw_direct','default.sw_direct') AND step_name='window_single_reader'")
+      .count() shouldBe 2L
+  }
+
   it("reuses a signed window program with fresh inputs but recompiles after a constraint change") {
     sql("CREATE TABLE wc_input(id INT,v INT) USING DELTA")
     sql("CREATE TABLE wc_dim(id INT,k INT) USING DELTA TBLPROPERTIES ('spark.openivm.unique_key'='id')")

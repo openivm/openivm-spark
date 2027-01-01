@@ -119,14 +119,7 @@ object StateSyncWriterException {
         s"Writing from this state would roll that generation back, so OpenIVM refused. $Restart"
     )
 
-  private[rocksdb] def prunedManifest(
-      root: String,
-      generation: String,
-      newest: Option[String]
-  ): StateSyncWriterException = {
-    val current = newest.fold("No newer committed or complete pending generation is available.")(g =>
-      s"The newest available generation is $g."
-    )
+  private[rocksdb] def prunedManifest(root: String, generation: String): StateSyncWriterException =
     new StateSyncWriterException(
       StaleState,
       "40001",
@@ -134,9 +127,8 @@ object StateSyncWriterException {
       root,
       None,
       s"The V3 manifest for generation $generation was pruned from the OpenIVM state-sync root $root before it " +
-        s"could be restored. $current Nothing was installed. Retry the command to select current state."
+        "could be restored. Nothing was installed. Retry the command to select current state."
     )
-  }
 
   private[rocksdb] def unsupported(root: String, scheme: String): StateSyncWriterException =
     new StateSyncWriterException(

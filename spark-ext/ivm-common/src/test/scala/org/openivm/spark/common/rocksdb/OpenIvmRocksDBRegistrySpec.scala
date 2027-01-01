@@ -1,7 +1,7 @@
 package org.openivm.spark.common.rocksdb
 
 import com.fasterxml.jackson.databind.{JsonNode, ObjectMapper}
-import org.openivm.spark.common.{FeatureGate, MvCatalog, MvMetadata, OpenIvmStatePaths}
+import org.openivm.spark.common.{FeatureGate, MvCatalog, MvMetadata, OpenIvmStatePaths, RocksDbMvCatalogBackend}
 import org.openivm.spark.telemetry.OpenIvmExecutionSpan
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.TableIdentifier
@@ -16,7 +16,7 @@ import java.nio.file.Files
 import java.sql.Timestamp
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
-import java.util.concurrent.{CountDownLatch, Executors, TimeUnit}
+import java.util.concurrent.{CountDownLatch, CyclicBarrier, Executors, TimeUnit}
 import java.util.UUID
 import java.util.Base64
 
@@ -25,6 +25,33 @@ import scala.jdk.CollectionConverters._
 import scala.concurrent.ExecutionContext.Implicits.global
 import scala.concurrent.duration._
 import scala.concurrent.{Await, ExecutionContext, Future, Promise}
+
+private[rocksdb] object DependencyPublisher {
+  def main(args: Array[String]): Unit = {
+    val Array(root, source) = args
+    val spark = SparkSession
+      .builder()
+      .master("local[1]")
+      .appName("dependency-publisher")
+      .config("spark.ui.enabled", "false")
+      .config(FeatureGate.StatePathKey, root)
+      .getOrCreate()
+    val path = OpenIvmStatePaths.sourceDependencyDbPath(spark, source)
+    try {
+      OpenIvmRocksDBRegistry.withTransient(
+        spark,
+        path,
+        OpenIvmStatePaths.SourceDependencyColumnFamilies,
+        bounded = true
+      ) { _ =>
+        MvCatalog.protectLoad(spark, TableIdentifier("other_driver"), Seq(source), "first")
+        Files.createFile(new File(root, "published").toPath)
+        require(System.in.read() == 1)
+      }
+      require(System.in.read() == 2)
+    } finally spark.stop()
+  }
+}
 
 private[rocksdb] object OpenIvmRestoreCrashReader {
   val MidReadExit = 73
@@ -313,6 +340,18 @@ class OpenIvmRocksDBRegistrySpec extends AnyFunSpec with BeforeAndAfterEach with
     withClue(s"$description within $RegistryRaceTimeout: ") {
       latch.await(RegistryRaceTimeout.toMillis, TimeUnit.MILLISECONDS) shouldBe true
     }
+
+  private def forkDriver(log: File, main: AnyRef, args: String*): Process = {
+    val jvm = java.lang.management.ManagementFactory.getRuntimeMXBean.getInputArguments.asScala
+      .filter(arg => arg.startsWith("--add-opens=") || arg.startsWith("--add-exports="))
+    val javaBin = new File(System.getProperty("java.home"), "bin/java").getAbsolutePath
+    val command = Seq(javaBin) ++ jvm ++ Seq(
+      "-cp",
+      System.getProperty("java.class.path"),
+      main.getClass.getName.stripSuffix("$")
+    ) ++ args
+    new ProcessBuilder(command: _*).redirectErrorStream(true).redirectOutput(log).start()
+  }
 
   private def withPool[A](parallelism: Int)(body: ExecutionContext => A): A = {
     val pool = Executors.newFixedThreadPool(parallelism)
@@ -1249,6 +1288,105 @@ class OpenIvmRocksDBRegistrySpec extends AnyFunSpec with BeforeAndAfterEach with
       }
     }
 
+    it("serializes 48 shared CREATEs, bounds contention and preserves every edge across concurrent reads") {
+      val spark  = newSpark("dependency-contention")
+      val source = SourceSharingSource
+      val path   = OpenIvmStatePaths.sourceDependencyDbPath(spark, source)
+      val seed   = sourceSharingMeta(0, "seed")
+      MvCatalog.upsert(spark, seed)
+      val views = (1 to 48).map(sourceSharingMeta(_, "new"))
+      withPool(views.size + 2) { pool =>
+        val entered = new CountDownLatch(1)
+        val release = new CountDownLatch(1)
+        val holder = Future {
+          OpenIvmRocksDBRegistry.withTransient(
+            spark,
+            path,
+            OpenIvmStatePaths.SourceDependencyColumnFamilies,
+            bounded = true
+          ) { _ =>
+            entered.countDown()
+            awaitLatch(release, "release dependency")
+          }
+        }(pool)
+        try {
+          awaitLatch(entered, "hold dependency")
+          val short = spark.newSession()
+          short.conf.set(OpenIvmRocksDBConf.LockTimeoutKey, "25ms")
+          val timeout = intercept[OpenIvmStateLockedException] {
+            MvCatalog.prepareCreateAsync(short, views.head.name, Seq(source)).await()
+          }
+          timeout.condition shouldBe OpenIvmStateLockedException.Busy
+          timeout.retryable shouldBe true
+          RocksDbMvCatalogBackend.indexedDependents(spark, source) shouldBe Seq(seed.name.unquotedString)
+        } finally {
+          release.countDown()
+          Await.result(holder, RegistryRaceTimeout)
+        }
+
+        // The two refresh readers race each other and the 48 writers, including the timed-out CREATE's retry.
+        val start = new CyclicBarrier(views.size + 2)
+        val writes = views.map { meta =>
+          Future {
+            start.await(30, TimeUnit.SECONDS)
+            MvCatalog.prepareCreateAsync(spark, meta.name, meta.sourceTables).await()
+            MvCatalog.upsert(spark, meta)
+          }(pool)
+        }
+        val reads = Seq.fill(2)(Future {
+          start.await(30, TimeUnit.SECONDS)
+          MvCatalog.viewsForSource(spark, source).map(_.name) should contain(seed.name)
+          ()
+        }(pool))
+        Await.result(Future.sequence(writes ++ reads), 120.seconds)
+      }
+      OpenIvmRocksDBRegistry.holds(spark, path) shouldBe false
+      MvCatalog.viewsForSource(spark, source).map(_.name).toSet shouldBe (seed +: views).map(_.name).toSet
+    }
+
+    it("waits for another driver's dependency publication, not for that application to stop") {
+      val root  = newDir("shared-drivers")
+      val spark = newSpark("local-publisher", Seq(FeatureGate.StatePathKey -> root.getAbsolutePath))
+      val meta  = sourceSharingMeta(1, "local")
+      val log   = new File(root, "publisher.log")
+      val child = forkDriver(log, DependencyPublisher, root.getAbsolutePath, SourceSharingSource)
+      def signal(n: Int): Unit = {
+        child.getOutputStream.write(n)
+        child.getOutputStream.flush()
+      }
+      def edges = RocksDbMvCatalogBackend.indexedDependents(spark, SourceSharingSource).toSet
+      try {
+        waitUntil(60.seconds)(new File(root, "published").isFile || !child.isAlive)
+        if (!child.isAlive) fail(RocksDBCodec.fromUtf8(Files.readAllBytes(log.toPath)).takeRight(2048))
+        val short = spark.newSession()
+        short.conf.set(OpenIvmRocksDBConf.LockTimeoutKey, "100ms")
+        val started = System.nanoTime()
+        val failure = intercept[OpenIvmStateLockedException] {
+          MvCatalog.prepareCreateAsync(short, meta.name, meta.sourceTables).await()
+        }
+        (System.nanoTime() - started) should be >= 100.millis.toNanos
+        failure.condition shouldBe OpenIvmStateLockedException.Locked
+        failure.retryable shouldBe true
+        failure.getMessage should include(OpenIvmRocksDBConf.LockTimeoutKey)
+        edges shouldBe Set("other_driver")
+        val preparation = MvCatalog.prepareCreateAsync(spark, meta.name, meta.sourceTables)
+        val result      = Future(preparation.await())
+        intercept[java.util.concurrent.TimeoutException](Await.ready(result, 3.seconds))
+        signal(1)
+        Await.result(result, RegistryRaceTimeout)
+        child.isAlive shouldBe true
+        MvCatalog.protectsLoad(spark, TableIdentifier("other_driver"), meta.sourceTables, "first") shouldBe true
+        edges shouldBe Set("other_driver", meta.name.unquotedString)
+        signal(2)
+        child.waitFor(30, TimeUnit.SECONDS) shouldBe true
+        child.exitValue() shouldBe 0
+      } finally
+        if (child.isAlive) {
+          child.destroyForcibly()
+          child.waitFor(30, TimeUnit.SECONDS) shouldBe true
+        }
+    }
+
     it("keeps 18 source-sharing DROP and CREATE replacements lock-free and consistent") {
       val spark          = newSpark("registry-source-sharing-fanout")
       val originalMvs    = (1 to SourceSharingAdmissionWidth).map(sourceSharingMeta(_, "before"))
@@ -1352,21 +1490,15 @@ class OpenIvmRocksDBRegistrySpec extends AnyFunSpec with BeforeAndAfterEach with
           MvCatalog.lookup(f.spark, meta.name) shouldBe Some(meta)
           f.restart()
         } else {
-          val jvm = java.lang.management.ManagementFactory.getRuntimeMXBean.getInputArguments.asScala
-            .filter(arg => arg.startsWith("--add-opens=") || arg.startsWith("--add-exports="))
-          val args = Seq(
-            "-cp",
-            System.getProperty("java.class.path"),
-            "org.openivm.spark.common.rocksdb.OpenIvmRestoreCrashReader",
+          val log = new File(f.state, "reader.log")
+          val process = forkDriver(
+            log,
+            OpenIvmRestoreCrashReader,
             f.state.getAbsolutePath,
             f.remote.toURI.toString,
             SourceSharingSource,
             mv
           )
-          val log = new File(f.state, "reader.log")
-          val process = new ProcessBuilder(
-            (Seq(new File(System.getProperty("java.home"), "bin/java").getAbsolutePath) ++ jvm ++ args): _*
-          ).redirectErrorStream(true).redirectOutput(log).start()
           try {
             process.waitFor(120, TimeUnit.SECONDS) shouldBe true
             if (process.exitValue() != OpenIvmRestoreCrashReader.MidReadExit)

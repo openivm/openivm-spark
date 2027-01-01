@@ -22,10 +22,11 @@ private[commands] object ManagedCreateResidue {
     val ctx            = FileContext.getFileContext(fs.getUri, conf)
     def local(p: Path) = Paths.get(p.toUri).toAbsolutePath.normalize()
     // FileStore/type and realpath do not distinguish a bind mount from its source.
+    val info = Paths.get("/proc/self/mountinfo")
     lazy val mounts = {
       val escaped = """\\\\([0-7]{3})""".r
       Files
-        .readAllLines(Paths.get("/proc/self/mountinfo"))
+        .readAllLines(info)
         .asScala
         .map { line =>
           val field = line.split(" ")(4)
@@ -41,7 +42,7 @@ private[commands] object ManagedCreateResidue {
     }
     def plain(p: Path): Boolean = {
       val raw = local(p)
-      raw.toRealPath() == raw && !mounts.exists(m => raw.startsWith(m)) &&
+      Files.isReadable(info) && raw.toRealPath() == raw && !mounts.exists(m => raw.startsWith(m)) &&
       Set("ext4", "xfs", "btrfs", "overlay", "tmpfs").contains(Files.getFileStore(raw).`type`())
     }
     def registered = MvCommandHelper.registeredCatalogEntry(spark, ident).nonEmpty

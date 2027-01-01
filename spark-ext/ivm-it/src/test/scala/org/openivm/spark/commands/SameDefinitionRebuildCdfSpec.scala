@@ -53,7 +53,7 @@ class SameDefinitionRebuildCdfSpec extends SourceHistoryLossScenarios("same-defi
     views.foreach { case (view, query, policy) =>
       withClue(s"$view: ") {
         val before = identity(view)
-        if (policy == "INCREMENTAL STRICT") {
+        if (reasons.nonEmpty && policy == "INCREMENTAL STRICT") {
           val version = backingVersion(view)
           val saved   = meta(view)
           val refused = intercept[Exception](refresh(view))
@@ -63,8 +63,8 @@ class SameDefinitionRebuildCdfSpec extends SourceHistoryLossScenarios("same-defi
           meta(view) shouldBe saved
           backingVersion(view) shouldBe version
           sql(s"REFRESH MATERIALIZED VIEW $view FULL")
-          meta(view).refreshPolicy shouldBe RefreshPolicy.IncrementalStrict
         } else create(view, policy, query, orReplace = true)
+        meta(view).refreshPolicy.sql shouldBe policy
         identity(view) shouldBe before
         assertMvCorrect(view, query)
       }
@@ -96,14 +96,7 @@ class SameDefinitionRebuildCdfSpec extends SourceHistoryLossScenarios("same-defi
       "INSERT OVERWRITE sdo_src VALUES " +
         (1 to 30).map(i => s"($i, '${"abcd".charAt(i % 4)}', ${i * 5 % 17 + 2}, 'o${i % 3}')").mkString(", ")
     )
-    ExactTextCdf.forgetProofsForTesting()
-    views.foreach { case (view, query, policy) =>
-      val before = identity(view)
-      create(view, policy, query, orReplace = true)
-      identity(view) shouldBe before
-      meta(view).refreshPolicy.sql shouldBe policy
-      assertMvCorrect(view, query)
-    }
+    rebuildUnderPolicy(views, Nil)
     incremental("sdo", views)
   }
 
@@ -120,9 +113,9 @@ class SameDefinitionRebuildCdfSpec extends SourceHistoryLossScenarios("same-defi
     Iterator.iterate(failure)(_.getCause).takeWhile(_ != null).map(e => String.valueOf(e.getMessage)).mkString(" | ")
 
   private def failsKeepingPolicy(view: String, policy: String, query: String, error: String): Unit = {
-    val (saved, version)   = (meta(view), backingVersion(view))
-    val incrementalFailure = intercept[Exception](create(view, policy, query, orReplace = true))
-    messages(incrementalFailure) should include(error)
+    val (saved, version) = (meta(view), backingVersion(view))
+    val refused          = intercept[Exception](create(view, policy, query, orReplace = true))
+    messages(refused) should include(error)
     meta(view) shouldBe saved
     backingVersion(view) shouldBe version
     val failed = intercept[Exception](sql(s"REFRESH MATERIALIZED VIEW $view FULL"))

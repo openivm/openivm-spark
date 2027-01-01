@@ -18,13 +18,15 @@ class LeftJoinKeyedRepairGuardCdfSpec extends IvmParitySpecBase("left-join-keyed
 
   private val policy  = "REFRESH POLICY INCREMENTAL STRICT"
   private val sources = Seq("visit", "registry", "owner", "platform", "plan", "tier")
+  // Expose the repeated account key first. With a computed native key the first
+  // projected visit would otherwise make every repair group a singleton.
   private val query =
     """WITH base AS (
       |  SELECT v.seen, r.account, r.path, COALESCE(o.platform, 'N/A') AS platform, o.owner
       |  FROM visit_rows v
       |  INNER JOIN (SELECT reg, account, path FROM registry_rows WHERE rn = 1) r ON v.reg = r.reg
       |  LEFT JOIN owner_rows o ON r.path = o.path)
-      |SELECT b.seen, b.path, b.owner, COALESCE(pf.platform_key, 1) AS platform_key,
+      |SELECT b.account, b.seen, b.path, b.owner, COALESCE(pf.platform_key, 1) AS platform_key,
       |  COALESCE(t.tier_key, 1) AS tier_key
       |FROM base b
       |LEFT JOIN platform_rows pf ON b.platform = pf.platform
