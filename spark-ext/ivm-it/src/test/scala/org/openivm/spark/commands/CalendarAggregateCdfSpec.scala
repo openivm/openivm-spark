@@ -1,6 +1,6 @@
 package org.openivm.spark.commands
 
-import org.openivm.spark.common.{MvCatalog, RefreshTypeCode}
+import org.openivm.spark.common.{MvCatalog, RefreshProfileCatalog, RefreshTypeCode}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 import java.time.{LocalDate, ZoneId}
@@ -11,6 +11,49 @@ class CalendarAggregateCdfSpec extends IvmParitySpecBase("calendar-aggregate") w
     "spark.sql.session.timeZone"                              -> "Pacific/Kiritimati",
     "spark.databricks.delta.merge.deletionVectors.persistent" -> "true"
   )
+
+  it("proves an older DISTINCT baseline once and reuses its persisted proof after cold restarts") {
+    val source = "calendar_proof_issues"
+    val view   = "calendar_proof_distinct"
+    val query  = s"SELECT DISTINCT arm_id,platform,issue,uploaded FROM $source"
+    sql(s"CREATE TABLE $source (id INT,arm_id STRING,platform STRING,issue STRING,uploaded TIMESTAMP) USING DELTA")
+    sql(s"""INSERT INTO $source VALUES
+      |(1,'a','sql','warning',TIMESTAMP '2026-01-01'),
+      |(2,'a','sql','warning',TIMESTAMP '2026-01-01'),
+      |(3,NULL,'sql',NULL,TIMESTAMP '2026-01-02')""".stripMargin)
+    sql(s"CREATE MATERIALIZED VIEW $view REFRESH POLICY INCREMENTAL STRICT AS $query")
+    val name = spark.sessionState.sqlParser.parseTableIdentifier(view)
+    def meta = MvCatalog.lookup(spark, name).get
+    def proofs = RefreshProfileCatalog
+      .scanAll(spark)
+      .count(r => r.viewName.endsWith(view) && r.stepName == "stored_rows_proof")
+    def coldRestart(): Unit = {
+      val catalog = spark.sharedState.externalCatalog
+      val tables  = catalog.listDatabases().flatMap(db => catalog.listTables(db).map(catalog.getTable(db, _)))
+      ExactTextCdf.forgetProofsForTesting()
+      restartSpark(extraSparkConf)
+      tables.foreach(spark.sessionState.catalog.createTable(_, ignoreIfExists = true, validateLocation = false))
+    }
+    def check(change: String): Unit = {
+      sql(change)
+      refreshMv(view)
+      assertMvCorrect(view, query)
+    }
+
+    meta.properties.contains(ClockedCdf.Property) shouldBe true
+    meta.properties.contains(ExactTextCdf.ClockedGroupRowsProperty) shouldBe false
+    coldRestart()
+    val before = proofs
+    check(s"INSERT INTO $source VALUES (4,'b','mi','blocker',TIMESTAMP '2026-01-03')")
+    proofs shouldBe before + 1
+    meta.properties.contains(ExactTextCdf.ClockedGroupRowsProperty) shouldBe true
+    coldRestart()
+    check(s"DELETE FROM $source WHERE id=1")
+    proofs shouldBe before + 1
+    coldRestart()
+    check(s"DELETE FROM $source WHERE id=2")
+    proofs shouldBe before + 1
+  }
 
   it("revisits only the changed groups of a date-filtered MAX and SUM, including null keys") {
     val source    = "calendar_meter_rows"
