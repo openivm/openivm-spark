@@ -1,5 +1,6 @@
 package org.openivm.spark.commands
 
+import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.delta.DeltaLog
 import org.apache.spark.sql.delta.actions.{AddCDCFile, AddFile, RemoveFile}
 import org.openivm.spark.common.StatementSnapshots
@@ -16,7 +17,7 @@ private[commands] object ReplacedInput {
     * as a deletion-vector rewrite brings it back, or that maintenance such as `OPTIMIZE` removed without changing data
     * keeps its rows, so it counts as kept.
     */
-  def whole(log: DeltaLog, start: Long, end: Long): Boolean =
+  def whole(log: DeltaLog, start: Long, end: Long, spark: SparkSession): Boolean =
     start >= 0L && end > start && Try {
       val gone = mutable.Set.empty[String]
       log.getChanges(start + 1L, failOnDataLoss = true).takeWhile(_._1 <= end).foreach { case (_, actions) =>
@@ -24,7 +25,14 @@ private[commands] object ReplacedInput {
         gone ++= actions.collect { case remove: RemoveFile if remove.dataChange && listed => remove.path }
         gone --= actions.collect { case add: AddFile => add.path }
       }
-      val held = StatementSnapshots.at(log, start).allFiles.collect()
-      held.nonEmpty && held.forall(file => gone.contains(file.path))
+      gone.nonEmpty && {
+        val held = StatementSnapshots.at(log, start)
+        held.checksumOpt.forall(_.numFiles <= gone.size) && {
+          val files = LockedDeltaScan
+            .committedFiles(held, spark.sessionState.conf, whole = true)
+            .getOrElse(held.allFiles.collect().toSeq)
+          files.nonEmpty && files.forall(file => gone.contains(file.path))
+        }
+      }
     }.getOrElse(false)
 }

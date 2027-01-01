@@ -74,4 +74,38 @@ class StrictWindowLookupPartitionCdfSpec extends IvmParitySpecBase("strict-windo
   it("refreshes a window partitioned across the preserved input and a LEFT JOIN lookup") {
     run("swlx", "e.k, a.region, b.tier")
   }
+
+  it("repairs a ranked owner when its selected lookup changes or loses a match") {
+    sql("CREATE TABLE swr_raw (owner INT, id INT, ts INT) USING DELTA")
+    sql("CREATE TABLE swr_labels (id INT, label STRING) USING DELTA")
+    sql("INSERT INTO swr_raw VALUES (1,10,1),(1,20,2),(2,20,3),(3,30,1),(NULL,40,1)")
+    sql("INSERT INTO swr_labels VALUES (10,'a'),(20,'b'),(20,'b')")
+    sql("CREATE MATERIALIZED VIEW swr_events AS SELECT * FROM swr_raw")
+    sql("CREATE MATERIALIZED VIEW swr_lookup AS SELECT * FROM swr_labels")
+    val q = """WITH ranked AS (
+              |  SELECT *, ROW_NUMBER() OVER (PARTITION BY owner ORDER BY ts DESC, id DESC) AS rn FROM swr_events
+              |), latest AS (SELECT * FROM ranked WHERE rn = 1)
+              |SELECT e.owner,e.id,e.ts,l.label FROM latest e LEFT JOIN swr_lookup l ON e.id=l.id""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW swr_dim $strict AS $q")
+    val child = "SELECT owner, id, label FROM swr_dim"
+    sql(s"CREATE MATERIALIZED VIEW swr_child AS $child")
+    def check(): Unit = {
+      refreshMv("swr_events")
+      refreshMv("swr_lookup")
+      val row = sql(s"REFRESH MATERIALIZED VIEW swr_dim EXPECT QUERY HASH '$hash' IF EXISTS").head()
+      row.getAs[String]("reason") shouldBe "window_partition_keys"
+      assertMvCorrect("swr_dim", q)
+      refreshMv("swr_child")
+      assertMvCorrect("swr_child", child.replace("swr_dim", s"($q) dim"))
+    }
+
+    // The lookup key differs from the partition key and can serve multiple owners.
+    sql("DELETE FROM swr_labels WHERE id = 20")
+    sql("INSERT INTO swr_labels VALUES (30,'c'),(40,'d')")
+    check()
+    sql("DELETE FROM swr_raw WHERE owner = 1 AND id = 20")
+    sql("UPDATE swr_raw SET id = 10 WHERE owner = 2")
+    sql("INSERT INTO swr_labels VALUES (10,'a')")
+    check()
+  }
 }

@@ -154,6 +154,18 @@ private[spark] class SharedMaxByAggregateRule(spark: SparkSession) extends Predi
     case _ => None
   }
 
+  // The compiler can rename all outputs after each left join. Follow these
+  // identities through the join predicates without rewriting keys or payloads.
+  private def stripJoinRenames(plan: LogicalPlan): LogicalPlan = {
+    val normalized = plan.transformUpWithNewOutput {
+      case p @ Project(fields, _: Join)
+          if fields.exists(_.isInstanceOf[Alias]) && fields.forall(f => valueOf(f).isInstanceOf[Attribute]) =>
+        val projected = p.copy(projectList = fields.map(f => valueOf(f).asInstanceOf[Attribute]))
+        projected -> p.output.zip(projected.output)
+    }
+    if (normalized.output == plan.output && normalized.resolved) normalized else plan
+  }
+
   private def chain(plan: LogicalPlan): Option[(Winner, Seq[Winner])] = plan match {
     case Project(outputs, child) if outputs.forall(_.isInstanceOf[Attribute]) => chain(child)
     case Join(left, right, LeftOuter, Some(EqualTo(first: Attribute, second: Attribute)), hint)
@@ -251,7 +263,7 @@ private[spark] class SharedMaxByAggregateRule(spark: SparkSession) extends Predi
     // query lists the files of each Delta input, one Spark job per scan, to reach the same answer.
     if (!analyzed.exists(_.expressions.exists(_.exists(_.isInstanceOf[MaxBy])))) return scala.util.Left("winner_shape")
 
-    query.queryExecution.optimizedPlan match {
+    stripJoinRenames(query.queryExecution.optimizedPlan) match {
       case project: Project =>
         for {
           pair <- chain(project.child).toRight("winner_shape")

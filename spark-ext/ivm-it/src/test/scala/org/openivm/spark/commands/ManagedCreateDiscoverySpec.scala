@@ -36,6 +36,9 @@ class ManagedCreateDiscoveryDisk extends LocalFileSystem {
 }
 
 class ManagedCreateDiscoverySpec extends IvmParitySpecBase("managed-create-discovery") with CdfMode {
+  // A local filesystem without a mount table cannot establish ownership, even for an empty directory.
+  private val mountInfo = java.nio.file.Files.isReadable(java.nio.file.Paths.get("/proc/self/mountinfo"))
+
   // Positive quarantine cases need a plain local directory, not the CI checkout's bind mount.
   override protected def warehouseParent: java.io.File = new java.io.File(System.getProperty("java.io.tmpdir"))
 
@@ -107,13 +110,22 @@ class ManagedCreateDiscoverySpec extends IvmParitySpecBase("managed-create-disco
       else fs.mkdirs(location) shouldBe true
       sql(s"CREATE TABLE $src (k INT) USING DELTA")
       sql(s"INSERT INTO $src VALUES (1), (1), (2)")
-      val body = s"SELECT k FROM $src"
-      sql(s"CREATE MATERIALIZED VIEW $view REFRESH POLICY INCREMENTAL STRICT AS $body").collect()
-      assertMvCorrect(view, body)
-      if (parquet) {
-        val saved    = new Path(s"$warehouseDir/Files/_ivm-create-residue")
-        val retained = fs.listStatus(saved).map(_.getPath.toString)
-        spark.read.parquet(retained.toIndexedSeq: _*).collect().toList shouldBe List(org.apache.spark.sql.Row(99))
+      val body     = s"SELECT k FROM $src"
+      def create() = sql(s"CREATE MATERIALIZED VIEW $view REFRESH POLICY INCREMENTAL STRICT AS $body").collect()
+      if (mountInfo) {
+        create()
+        assertMvCorrect(view, body)
+        if (parquet) {
+          val saved    = new Path(s"$warehouseDir/Files/_ivm-create-residue")
+          val retained = fs.listStatus(saved).map(_.getPath.toString)
+          spark.read.parquet(retained.toIndexedSeq: _*).collect().toList shouldBe List(org.apache.spark.sql.Row(99))
+        }
+      } else {
+        val before = fs.listStatus(location).map(_.getPath).toSet
+        intercept[IllegalArgumentException](create()).getMessage should include("unproven managed CREATE location")
+        fs.listStatus(location).map(_.getPath).toSet shouldBe before
+        if (parquet) spark.read.parquet(location.toString).collect().toList shouldBe List(org.apache.spark.sql.Row(99))
+        spark.catalog.tableExists(view) shouldBe false
       }
     }
   }
@@ -184,9 +196,15 @@ class ManagedCreateDiscoverySpec extends IvmParitySpecBase("managed-create-disco
       ManagedCreateDiscoveryDisk.onMkdir = (_: Path) => ()
       ManagedCreateDiscoveryDisk.onMissing = (_: Path) => ()
     }
-    won.get() shouldBe true
-    fs.exists(new Path(location, "_delta_log/00000000000000000000.json")) shouldBe true
-    spark.read.format("delta").load(location.toString).collect().toList shouldBe List(org.apache.spark.sql.Row(77))
+    if (mountInfo) {
+      won.get() shouldBe true
+      fs.exists(new Path(location, "_delta_log/00000000000000000000.json")) shouldBe true
+      spark.read.format("delta").load(location.toString).collect().toList shouldBe List(org.apache.spark.sql.Row(77))
+    } else {
+      prepared.get() shouldBe false
+      won.get() shouldBe false
+      fs.listStatus(location) shouldBe empty
+    }
     spark.catalog.tableExists(view) shouldBe false
   }
 

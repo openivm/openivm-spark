@@ -316,6 +316,10 @@ class CalendarKeyedCdfSpec extends IvmParitySpecBase("calendar-keyed") with CdfM
       .load(mvDataLocation("coverage"))
       .where("k = 'z'")
       .count() shouldBe 0L
+
+    // Include a NULL key and duplicate changes. Every stored group is affected now.
+    sql("INSERT INTO expected_keys SELECT k, id + 100 FROM expected_keys")
+    check()
   }
 
   it("repairs grouped time intervals when a match moves or disappears") {
@@ -573,12 +577,15 @@ class CalendarKeyedCdfSpec extends IvmParitySpecBase("calendar-keyed") with CdfM
       program.refresh(spark, invalid, schemas, Nil, Map.empty, insertOnly = false)
     }
     error.getMessage should include("recorded Delta identity")
-    def carried = RefreshProfileCatalog.scanAll(spark).count(_.stepName == "clocked_slice_carry")
+    def countStep(name: String): Int =
+      RefreshProfileCatalog.scanAll(spark).count(row => row.viewName.endsWith("timed_view") && row.stepName == name)
     def check(clockOnly: Boolean): Unit = {
       val start  = mvDataVersion("timed_view")
-      val before = carried
+      val before = countStep("clocked_slice_carry")
+      val files  = countStep("clock_file_replacement")
       refreshMv("timed_view")
-      (carried - before) shouldBe (if (clockOnly) 0 else 1)
+      (countStep("clocked_slice_carry") - before) shouldBe (if (clockOnly) 0 else 1)
+      if (!clockOnly && spark.version.startsWith("4.")) countStep("clock_file_replacement") shouldBe files + 1
       val meta = MvCatalog.lookup(spark, id).get
       mvDataVersion("timed_view") shouldBe start + 1
       meta.properties.contains(ForwardedClock.Property) shouldBe clockOnly

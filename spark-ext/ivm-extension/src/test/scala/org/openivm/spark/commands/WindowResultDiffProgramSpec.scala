@@ -62,6 +62,26 @@ class WindowResultDiffProgramSpec extends AnyFunSpec with Matchers {
   }
 
   describe("WindowResultDiffProgram.affectedSnapshot") {
+    it("recognizes the single-key IN and NULL probes only when both snapshots use the same key and stage") {
+      val membership =
+        "(openivm_target.k IN (SELECT openivm_aff.k FROM openivm_affected_v openivm_aff) OR " +
+          "(openivm_target.k IS NULL AND EXISTS (SELECT 1 FROM openivm_affected_v openivm_aff WHERE openivm_aff.k IS NULL)))"
+      val single = program.map(
+        _.replace(exists, membership)
+          .replace("DISTINCT d, k", "DISTINCT k")
+          .replace("d.d  <=>  v.d AND ", "")
+      )
+      def recognized(sql: Seq[String]) = WindowResultDiffProgram.affectedSnapshot(sql, "v", target).nonEmpty
+      recognized(single) shouldBe true
+      for (index <- Seq(1, 2)) {
+        val sql = single(index)
+        recognized(single.updated(index, sql.replace("openivm_affected_v", "openivm_affected_v2"))) shouldBe false
+        recognized(single.updated(index, sql.replace("openivm_aff.k IS NULL", "openivm_aff.d IS NULL"))) shouldBe false
+        recognized(single.updated(index, sql.replace(".k", ".d"))) shouldBe false
+        recognized(single.updated(index, sql + " AND openivm_target.k > 0")) shouldBe false
+      }
+    }
+
     it("reuses a result-diff key stage for both writes") {
       val (index, snapshot) = WindowResultDiffProgram.affectedSnapshot(program, "v", target).get
       index shouldBe 0

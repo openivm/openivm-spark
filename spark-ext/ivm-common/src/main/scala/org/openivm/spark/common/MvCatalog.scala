@@ -671,6 +671,8 @@ private[common] object RocksDbMvCatalogBackend extends MvCatalogBackend {
 
   private[common] val MetadataFamilies = Set(MetaCf, PropertiesCf)
 
+  private val decodePublished: OpenIvmRocksDB.StateReader => Option[MvMetadata] = readMetadataFrom
+
   private[common] def readMetadataFrom(reader: OpenIvmRocksDB.StateReader): Option[MvMetadata] = {
     val keys = Seq(
       NameMetaKey,
@@ -724,8 +726,10 @@ private[common] object RocksDbMvCatalogBackend extends MvCatalogBackend {
       patienceMs: Option[Long] = None
   ): Option[MvMetadata] = OpenIvmStateBarrier.withMetadataRead(path) {
     OpenIvmRocksDBRegistry
-      .read(spark, path, MetadataFamilies, Some("mv-metadata"), patienceMs)(readMetadataFrom)
+      .read(spark, path, MetadataFamilies, Some("mv-metadata"), patienceMs)(_.decoded(decodePublished))
       .flatten
+      // Timestamp is the only mutable field. Neither the live nor the read-only cache may expose its copy.
+      .map(m => m.copy(createdAt = new Timestamp(m.createdAt.getTime)))
   }
 
   private def readMetadataAtPath(spark: SparkSession, path: String): Option[MvMetadata] = {

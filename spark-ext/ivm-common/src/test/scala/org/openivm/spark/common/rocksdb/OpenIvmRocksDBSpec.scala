@@ -85,6 +85,37 @@ class OpenIvmRocksDBSpec extends AnyFunSpec with Matchers {
       case _: Throwable => ()
     }
 
+  it("shares a decoded value only for the same reader and unchanged live store") {
+    val root  = newDbDir("decoded")
+    val db    = new OpenIvmRocksDB(root.getAbsolutePath, OpenIvmRocksDBConf.default, Seq("meta"))
+    val key   = RocksDBCodec.utf8("view")
+    var reads = 0
+    val read: OpenIvmRocksDB.StateReader => Option[String] = reader => {
+      reads += 1
+      reader.get("meta", key).map(RocksDBCodec.fromUtf8)
+    }
+    def cached = db.withSession(db.reader.decoded(read))
+    def write(value: String): Unit = {
+      db.withBatch(batch => db.put(batch, "meta", key, RocksDBCodec.utf8(value)))
+      ()
+    }
+    try {
+      write("v1")
+      cached shouldBe Some("v1")
+      cached shouldBe Some("v1")
+      reads shouldBe 1
+      write("v2")
+      cached shouldBe Some("v2")
+      reads shouldBe 2
+      db.withSession(db.reader.decoded(_ => 5)) shouldBe 5
+      cached shouldBe Some("v2")
+      reads shouldBe 3
+    } finally {
+      closeQuietly(db)
+      deleteRecursively(root)
+    }
+  }
+
   it("reseals a restored dependency store after a rollback wrote legacy commits past its head") {
     val root   = newDbDir("rollback").getAbsoluteFile
     val store  = "streaming/dependencies/rocksdb"

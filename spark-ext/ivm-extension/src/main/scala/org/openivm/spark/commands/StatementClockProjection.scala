@@ -45,7 +45,7 @@ private[commands] object StatementClockProjection {
   def coversTarget(spark: SparkSession, meta: MvMetadata, predicate: String): Boolean =
     DeltaTableVersion.requireLatest(spark, meta.location) == meta.lastVersion &&
       LockedDeltaScan
-        .pinned(previousRows(spark, meta), meta.lastVersion)
+        .wholeTarget(previousRows(spark, meta), meta.lastVersion)
         .where(s"NOT coalesce(($predicate), false)")
         .isEmpty
 
