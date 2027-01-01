@@ -9,6 +9,7 @@ import org.openivm.spark.common.{
   CdfChangeBatch,
   CdfWatermarkCatalog,
   ChangeWatermark,
+  DeltaPaths,
   DeltaTableVersion,
   InlineDeletionVectors,
   LogInputs,
@@ -83,7 +84,7 @@ private[commands] object BoundedLeftJoinFact {
     // An edit of a fact column the view does not read, or of a comment, changes no row it reads (#297).
     val read = scala.util.Try(SourceReadColumns.ofView(spark, meta)).toOption.flatMap(_.get(source))
     CdfCreateSnapshots.verifyChanges(log, id, start, end, allowMaintenance = true, read = read)
-    def reader = spark.read.format("delta").option("ignoreMissingFiles", "false").option("ignoreCorruptFiles", "false")
+    def reader = DeltaPaths.reader(spark).option("ignoreMissingFiles", "false").option("ignoreCorruptFiles", "false")
     val rows   = reader.option("versionAsOf", end).load(path)
     CdfCreateSnapshots.verifyRead(rows, source, path, id, end)
     // All images identify affected keys. Only a proven insert-only feed

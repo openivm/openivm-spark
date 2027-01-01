@@ -3,7 +3,7 @@ package org.openivm.spark.common
 import org.apache.spark.sql.{AnalysisException, Row, SparkSession}
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.analysis.UnresolvedRelation
-import org.apache.spark.sql.catalyst.catalog.CatalogTableType
+import org.apache.spark.sql.catalyst.catalog.{CatalogTable, CatalogTableType}
 import org.apache.spark.sql.catalyst.parser.CatalystSqlParser
 import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, SubqueryAlias, View}
 import org.apache.spark.sql.delta.DeltaLog
@@ -1444,7 +1444,8 @@ object MvCatalog {
         .map(view => parts(view.identifier))
     }
     val caseSensitive = spark.sessionState.conf.caseSensitiveAnalysis
-    (try entry(spark.table(sqlName).queryExecution.analyzed)
+    // Read as the statement resolved it, when the catalog still registers it so.
+    (try entry(StatementRelations.table(spark, sqlName).queryExecution.analyzed)
     catch { case NonFatal(_) => unresolvedView })
       .map(_.map(part => if (caseSensitive) part else part.toLowerCase(java.util.Locale.ROOT)))
   }
@@ -1736,7 +1737,10 @@ object MvCatalog {
     * match, are left to that lookup, which reports what is wrong. A name this does not return may still be registered,
     * as one a managed lakehouse refuses in a direct lookup is.
     */
-  private[spark] def registeredTogether(spark: SparkSession, names: Seq[TableIdentifier]): Set[TableIdentifier] = {
+  private[spark] def registeredTogether(
+      spark: SparkSession,
+      names: Seq[TableIdentifier]
+  ): Map[TableIdentifier, CatalogTable] = {
     val local = names.distinct.map(name => name -> qualifiedName(spark, name)).filter { case (_, qualified) =>
       qualified.catalog.fold(spark.catalog.currentCatalog() == "spark_catalog")(_.equalsIgnoreCase("spark_catalog"))
     }
@@ -1754,10 +1758,23 @@ object MvCatalog {
           id = StatementSnapshots.latest(log).metadata.id
           if meta.properties.get(MvMetadata.TargetDeltaTableIdKey).forall(_ == id)
         } held += legacyRegistration(spark, qualified, meta)
-        name
+        name -> entry
       }
-    }.toSet
+    }.toMap
   }
+
+  /** Whether `entry`, the session catalog's entry for `name`, is the Delta table `meta` registers under that name, as
+    * an analysis of the name would find it. A view stored behind a public view is left to that analysis.
+    */
+  private[spark] def registersTarget(
+      spark: SparkSession,
+      name: TableIdentifier,
+      meta: MvMetadata,
+      entry: CatalogTable
+  ): Boolean =
+    name.database.nonEmpty && name == meta.name && !meta.usesBackingDataTable &&
+      entry.tableType != CatalogTableType.VIEW &&
+      DeltaTableVersion.registeredLog(spark, entry).exists(sameBackingPath(spark, meta, _))
 
   private def resolveLookup(
       spark: SparkSession,

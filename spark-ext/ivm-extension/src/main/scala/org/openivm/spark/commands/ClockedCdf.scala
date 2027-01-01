@@ -183,7 +183,9 @@ private[commands] object ClockedCdf {
         // Plan before persisting: CacheManager disables AQE (3.5) or its final-stage coalescing (4.1)
         // when cached output partitioning is fixed. Even opting in leaves the final stage fixed on 3.5.
         // This refresh-owned cache stores the already planned RDD and never changes the caller's cache policy.
-        val staged = StreamingDatasetAccess.fromInternalRows(spark, exact.queryExecution.toRdd, exact.schema).persist()
+        val staged = StreamingDatasetAccess
+          .fromInternalRows(spark, org.apache.spark.sql.openivm.SparkSessionAccess.internalRows(exact), exact.schema)
+          .persist()
         try {
           if (clock.nonEmpty || !staged.isEmpty) WindowActiveKeys.replaceKeys(target, staged, joined(staged), clock)
         } finally staged.unpersist()
@@ -778,8 +780,8 @@ private[commands] object ClockedCdf {
                 batch.startVersionExclusive,
                 source.version
               )((first, last) =>
-                spark.read
-                  .format("delta")
+                DeltaPaths
+                  .reader(spark)
                   .option("ignoreMissingFiles", "false")
                   .option("ignoreCorruptFiles", "false")
                   .option("readChangeFeed", "true")

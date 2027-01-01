@@ -1860,6 +1860,72 @@ class OpenIvmRocksDBRegistrySpec extends AnyFunSpec with BeforeAndAfterEach with
       OpenIvmStateSync.incrementalSnapshotCommitted(spark) shouldBe true
     }
 
+    // Runs `body` while a command holds the state and an asynchronous backup has reached its capture.
+    def duringBackupOfRunningCommand(delay: String)(
+        body: (SparkSession, java.nio.file.Path, CountDownLatch, ExecutionContext) => Unit
+    ): Unit = {
+      val stateRoot = newDir("state-sync-patient-local")
+      val remote    = newDir("state-sync-patient-remote")
+      val spark = newSpark(
+        s"state-sync-patient-$delay",
+        Seq(
+          FeatureGate.StatePathKey                     -> stateRoot.getAbsolutePath,
+          FeatureGate.StateSyncUriKey                  -> remote.toURI.toString,
+          FeatureGate.StateSyncAsyncMaxCaptureDelayKey -> delay
+        )
+      )
+      val db = OpenIvmRocksDBRegistry
+        .getOrOpen(spark, new File(stateRoot, "_openivm/mvs/rocksdb").getAbsolutePath, Seq("meta"))
+      db.withBatch(batch => db.put(batch, "meta", RocksDBCodec.utf8("key"), RocksDBCodec.utf8("value")))
+      val root      = OpenIvmStateBarrier.root(spark)
+      val held      = new CountDownLatch(1)
+      val release   = new CountDownLatch(1)
+      val capturing = new CountDownLatch(1)
+      withPool(3) { ec =>
+        val refresh = Future(OpenIvmStateBarrier.withMutationRootForTesting(root) {
+          held.countDown()
+          awaitLatch(release, "the running command's release")
+        })(ec)
+        OpenIvmStateSync.setBeforeCaptureHookForTesting(() => capturing.countDown())
+        try {
+          awaitLatch(held, "a running command")
+          OpenIvmStateSync.backupAsync(spark)
+          awaitLatch(capturing, "the backup's capture")
+          body(spark, root, release, ec)
+        } finally {
+          release.countDown()
+          OpenIvmStateSync.setBeforeCaptureHookForTesting(null)
+          Await.result(refresh, RegistryRaceTimeout)
+          waitForStateSyncIdle(spark)
+        }
+        new File(remote, ".openivm-state-sync/commits").list() should not be empty
+      }
+    }
+
+    it("lets commands start and finish while an asynchronous backup waits for a running one") {
+      duringBackupOfRunningCommand("5min") { (spark, root, _, ec) =>
+        val other = Future(OpenIvmStateBarrier.withMutationRootForTesting(root)(()))(ec)
+        Await.result(other, RegistryRaceTimeout)
+        Thread.sleep(200L)
+        OpenIvmStateBarrier.captureQueuedForTesting(root) shouldBe false
+        // A synchronous publication needs the pass to end, so the pass then queues for its turn.
+        val synchronous = Future(OpenIvmStateSync.backupNow(spark))(ec)
+        waitUntil(10.seconds)(OpenIvmStateBarrier.captureQueuedForTesting(root))
+        synchronous.isCompleted shouldBe false
+      }
+    }
+
+    it("queues an asynchronous backup at once when its capture delay is zero") {
+      duringBackupOfRunningCommand("0") { (_, root, release, ec) =>
+        waitUntil(10.seconds)(OpenIvmStateBarrier.captureQueuedForTesting(root))
+        val other = Future(OpenIvmStateBarrier.withMutationRootForTesting(root)(()))(ec)
+        Thread.sleep(200L)
+        other.isCompleted shouldBe false
+        release.countDown()
+        Await.result(other, RegistryRaceTimeout)
+      }
+    }
+
     it("parks repeatedly failing asynchronous passes without dropping their requests") {
       val spark = newSpark(
         "state-sync-async-park",

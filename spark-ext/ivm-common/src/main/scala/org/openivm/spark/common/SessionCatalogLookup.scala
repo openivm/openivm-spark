@@ -10,8 +10,14 @@ import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.{AnalysisException, SparkSession}
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.analysis.NoSuchTableException
-import org.apache.spark.sql.catalyst.catalog.{CatalogTable, HiveTableRelation}
+import org.apache.spark.sql.catalyst.catalog.{
+  CatalogTable,
+  ExternalCatalog,
+  ExternalCatalogWithListener,
+  HiveTableRelation
+}
 import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, SubqueryAlias, View}
+import org.apache.spark.sql.catalyst.util.CharVarcharUtils
 import org.apache.spark.sql.execution.datasources.LogicalRelation
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.openivm.SparkSessionAccess
@@ -43,14 +49,107 @@ private[spark] object SessionCatalogLookup {
   }
 
   /** The session catalog's entry for `id`. Fails as the catalog does when it registers nothing as `id`. */
-  def getTableMetadata(spark: SparkSession, id: TableIdentifier): CatalogTable = {
-    val catalog = spark.sessionState.catalog
-    read(spark, id)(catalog.getTableMetadata) {
-      case (Resolved(entry), _)  => catalog.getTableMetadata(entry)
+  def getTableMetadata(spark: SparkSession, id: TableIdentifier): CatalogTable =
+    read(spark, id)(catalogEntry(spark, _)) {
+      case (Resolved(entry), _)  => catalogEntry(spark, entry)
       case (Missing(missing), _) => throw missing
       case (Unreadable, refused) => throw refused
     }
+
+  /** `SessionCatalog.getTableMetadata` of `id`, in one metastore call when the catalog registers it. */
+  def catalogEntry(spark: SparkSession, id: TableIdentifier): CatalogTable =
+    registered(spark, id).getOrElse(spark.sessionState.catalog.getTableMetadata(id))
+
+  /** The entry `SessionCatalog.getTableMetadata` returns for `id`, read in one metastore call. The catalog's own
+    * lookup asks first whether the database exists and then whether the table does, each in a call of its own, and
+    * Spark's Hive client runs one call at a time for the whole application. None when the catalog registers no such
+    * entry or refuses the read: the catalog's own lookup then tells which. A schema the session learned a lakehouse
+    * refuses under its own name is asked for under the database it is kept under ([[stored]]).
+    */
+  def registered(spark: SparkSession, id: TableIdentifier): Option[CatalogTable] =
+    entry(spark, id).map { named =>
+      named.copy(schema = CharVarcharUtils.replaceCharVarcharWithStringInSchema(named.schema))
+    }
+
+  // The metastore's entry for `id`, in one call, as `SessionCatalog.getTablesByName` hands an entry out.
+  private def entry(spark: SparkSession, id: TableIdentifier): Option[CatalogTable] =
+    if (!asked(spark, id)) None
+    else
+      try {
+        val at = stored(spark, id)
+        val found =
+          spark.sessionState.catalog.externalCatalog.getTable(database(spark, at), spelled(spark, at.table))
+        Some(underCatalog(spark, found))
+      } catch { case NonFatal(_) => None }
+
+  /** `SessionCatalog.getTablesByName` of `ids`, all of one database, without its call for whether the database
+    * exists. The entries of a schema a lakehouse keeps under another database carry that database ([[stored]]).
+    *
+    * A managed lakehouse's metastore (Fabric) fails a lookup of several names where it answers each of them alone.
+    * A catalog seen to do so is asked for each name alone from then on, in one call a name, and a name that call
+    * does not answer has no entry here.
+    */
+  def registeredAmong(spark: SparkSession, ids: Seq[TableIdentifier]): Seq[CatalogTable] = {
+    val catalog   = spark.sessionState.catalog
+    val metastore = unwrapped(catalog.externalCatalog)
+    val databases = ids.map(id => database(spark, stored(spark, id))).distinct
+    def each      = ids.flatMap(entry(spark, _))
+    if (ids.isEmpty || !ids.forall(asked(spark, _))) catalog.getTablesByName(ids)
+    else if (databases.size != 1 || alone.contains(metastore)) {
+      each
+    } else
+      try {
+        val found = catalog.externalCatalog.getTablesByName(databases.head, ids.map(id => spelled(spark, id.table)))
+        found.map(underCatalog(spark, _))
+      } catch {
+        case NonFatal(_) =>
+          val found = each
+          if (found.isEmpty) catalog.getTablesByName(ids)
+          else {
+            alone.add(metastore)
+            found
+          }
+      }
   }
+
+  // The metastores that failed a lookup of several names and then answered one of them alone.
+  private val alone =
+    java.util.Collections.newSetFromMap(
+      java.util.Collections.synchronizedMap(new java.util.WeakHashMap[AnyRef, java.lang.Boolean]())
+    )
+
+  private def unwrapped(catalog: ExternalCatalog): ExternalCatalog = catalog match {
+    case listening: ExternalCatalogWithListener => listening.unwrapped
+    case other                                  => other
+  }
+
+  /** `id` under the database the session learned a lakehouse keeps its schema under, else `id` as it is: the name
+    * the catalog's entry for the relation carries, and the one it answers in a lookup SQL does not resolve.
+    */
+  def stored(spark: SparkSession, id: TableIdentifier): TableIdentifier =
+    learned(spark, id.catalog, id.database.getOrElse(spark.sessionState.catalog.getCurrentDatabase))
+      .fold(id)(database => TableIdentifier(id.table, Some(database)))
+
+  private val SessionCatalogName = "spark_catalog"
+
+  // Whether the metastore is asked for `id` itself: a name of the session catalog.
+  private def asked(spark: SparkSession, id: TableIdentifier): Boolean =
+    id.catalog.forall(_.equalsIgnoreCase(SessionCatalogName))
+
+  // A name as the session catalog asks its metastore for it.
+  private def spelled(spark: SparkSession, name: String): String =
+    if (spark.sessionState.conf.caseSensitiveAnalysis) name else name.toLowerCase(Locale.ROOT)
+
+  private def database(spark: SparkSession, id: TableIdentifier): String =
+    spelled(spark, id.database.getOrElse(spark.sessionState.catalog.getCurrentDatabase))
+
+  // An entry as the session catalog hands it out: under its catalog's name, unless the session keeps V1 names bare.
+  private def underCatalog(spark: SparkSession, entry: CatalogTable): CatalogTable =
+    if (spark.sessionState.conf.getConfString("spark.sql.legacy.v1IdentifierNoCatalog", "false").toBoolean) entry
+    else {
+      val catalog = spelled(spark, entry.identifier.catalog.getOrElse(SessionCatalogName))
+      entry.copy(identifier = entry.identifier.copy(catalog = Some(catalog)))
+    }
 
   /** The session catalog's entry for `id`, or None when it registers nothing as `id` or knows no such database. */
   def tableMetadata(spark: SparkSession, id: TableIdentifier): Option[CatalogTable] =

@@ -69,7 +69,7 @@ private[common] object DeltaMvCatalogBackend extends MvCatalogBackend with Delta
     val log      = DeltaLog.forTable(spark, new org.apache.hadoop.fs.Path(path(spark)))
     val snapshot = log.update()
     // A path without a committed version has no rows to cache; keep Delta's own error for it.
-    if (snapshot.version < 0L) spark.read.format("delta").load(path(spark))
+    if (snapshot.version < 0L) DeltaPaths.reader(spark).load(path(spark))
     else log.createDataFrame(snapshot, snapshot.allFiles.collect().toList, isStreaming = false)
   }
 

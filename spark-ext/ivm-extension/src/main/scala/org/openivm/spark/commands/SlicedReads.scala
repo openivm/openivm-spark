@@ -29,7 +29,7 @@ import org.apache.spark.sql.types.{
   TimestampNTZType,
   TimestampType
 }
-import org.openivm.spark.common.{CdfChangeAvailability, DeltaSourceChanges, MvProjectionSource}
+import org.openivm.spark.common.{CdfChangeAvailability, DeltaPaths, DeltaSourceChanges, MvProjectionSource}
 
 import java.util.UUID
 import scala.collection.mutable
@@ -393,7 +393,7 @@ private[commands] object SlicedReads extends Logging {
       var current = Option.empty[Path]
       def save(rows: DataFrame): DataFrame = {
         val path = new Path(dir, f"v$micros%020d-${UUID.randomUUID()}")
-        rows.write.format("delta").option("userMetadata", json(Cut(versions, micros))).save(path.toString)
+        DeltaPaths.writer(rows).option("userMetadata", json(Cut(versions, micros))).save(path.toString)
         current = Some(path)
         MaintainedReads
           .read(spark, MaintainedReads.Generation(micros, path))

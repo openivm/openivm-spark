@@ -29,7 +29,8 @@ import org.openivm.spark.common.{
   PublicOutputNames,
   RefreshProfileCatalog,
   RetainedDeltaRows,
-  SqlSettingsDigestInput
+  SqlSettingsDigestInput,
+  StatementSnapshots
 }
 
 /** One durable row per successful CREATE or REFRESH naming what a parity check must evaluate to
@@ -145,7 +146,8 @@ object RefreshEvidence extends Logging {
       profile: RefreshProfile,
       meta: MvMetadata
   ): Option[LogicalPlan] =
-    if (profile.recordsEvidence) Try(spark.sql(meta.querySql).queryExecution.analyzed).toOption else None
+    if (profile.recordsEvidence) Try(StatementSnapshots.frame(spark, meta.querySql).queryExecution.analyzed).toOption
+    else None
 
   /** Whether every view definition `written` reads is one `recorded` also read. */
   private[commands] def readsRecordedViews(recorded: LogicalPlan, written: LogicalPlan): Boolean =
@@ -526,7 +528,10 @@ object RefreshEvidence extends Logging {
     node.put("query_sha256", sha256(meta.querySql))
     analyzed.flatMap(viewDefinitions).fold(node.putNull("views_sha256"))(node.put("views_sha256", _))
     node.put("mv_path", meta.location)
-    identity(spark, meta.location)._2.fold(node.putNull("mv_table_id"))(node.put("mv_table_id", _))
+    DeltaTableVersion
+      .deltaLogOption(spark, meta.location)
+      .map(StatementSnapshots.latest(_).metadata.id)
+      .fold(node.putNull("mv_table_id"))(node.put("mv_table_id", _))
     node.put("mv_version", meta.lastVersion)
     val (filter, suffix) = RefreshPolicyTransition.wrapper(meta)
     filter.fold(node.putNull("public_filter"))(node.put("public_filter", _))

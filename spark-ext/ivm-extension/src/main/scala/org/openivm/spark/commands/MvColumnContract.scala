@@ -34,6 +34,7 @@ import org.apache.spark.sql.types.{
 }
 import org.openivm.spark.common.{
   DeltaCommitClassifier,
+  DeltaPaths,
   DeltaTableVersion,
   MvCatalog,
   MvMetadata,
@@ -181,7 +182,7 @@ private[commands] object MvColumnContract {
       names: PublicOutputNames,
       outcome: String
   )(onViolation: AnalysisException => Unit): Unit =
-    requireUniqueRows(spark, view, spark.read.format("delta").load(location), key, names, outcome)(onViolation)
+    requireUniqueRows(spark, view, DeltaPaths.reader(spark).load(location), key, names, outcome)(onViolation)
 
   /** As [[requireUniqueKey]], over `rows`. */
   def requireUniqueRows(
@@ -259,7 +260,7 @@ private[commands] object MvColumnContract {
       names: PublicOutputNames,
       outcome: String
   )(onViolation: AnalysisException => Unit): (String, String) = {
-    val stored = spark.read.format("delta").option("versionAsOf", head.version).load(head.deltaLog.dataPath.toString)
+    val stored = DeltaPaths.reader(spark).option("versionAsOf", head.version).load(head.deltaLog.dataPath.toString)
     // Rewriting much of the table makes one aggregate of every row cheaper than counting the written keys.
     val written =
       if (!proves(checked, key, base) || head.metadata.id != base.metadata.id || head.schema != base.schema) None
@@ -530,7 +531,7 @@ private[commands] object MvColumnContract {
       val key  = uniqueKey(spark, properties, spark.table(view).schema.fields.map(f => f.name -> f.dataType).toSeq)
       val rows =
         if (refreshed) scala.util.Try(spark.sql(meta.querySql)).toOption
-        else Some(spark.read.format("delta").load(meta.location))
+        else Some(DeltaPaths.reader(spark).load(meta.location))
       rows.foreach { frame =>
         requireUniqueRows(
           spark,

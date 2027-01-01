@@ -26,6 +26,7 @@ import org.apache.spark.sql.catalyst.plans.logical.statsEstimation.EstimationUti
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.storage.StorageLevel
+import org.openivm.spark.common.DeltaPaths
 
 import scala.util.control.NonFatal
 
@@ -71,7 +72,7 @@ private[commands] object WriteSizing {
     // Retained CDF scans can have no usable estimate. Bin the actual output instead of inheriting every scan task.
     val overrides = if (output eq rows) sliceConf(spark) else Map.empty[String, String]
     MvCommandHelper.withSessionConf(spark, overrides) {
-      output.write.format("delta").mode("append").save(path)
+      DeltaPaths.writer(output).mode("append").save(path)
     }
   }
 

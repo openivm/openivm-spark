@@ -9,7 +9,7 @@ import org.apache.spark.sql.expressions.Window
 import org.apache.spark.sql.functions.{col, coalesce, count, first, instr, lit, max, min, raise_error, sum, when}
 import org.apache.spark.sql.openivm.{SparkSessionAccess, StreamingDatasetAccess}
 import org.apache.spark.sql.types.{DataType, LongType, StringType}
-import org.openivm.spark.common.DeltaCommitClassifier
+import org.openivm.spark.common.{DeltaCommitClassifier, DeltaPaths}
 
 import scala.util.control.NonFatal
 
@@ -129,7 +129,7 @@ private[commands] object NetProjection {
       read: => DataFrame
   ): Option[DataFrame] = try {
     val plan   = InlineCTE(alwaysInline = true)(query)
-    val target = spark.read.format("delta").load(path)
+    val target = DeltaPaths.reader(spark).load(path)
     if (
       plan.exists(_.isInstanceOf[Generate]) ||
       target.schema.fields.map(f => f.name -> f.dataType).toSeq != plan.output.map(a => a.name -> a.dataType)
@@ -190,6 +190,38 @@ private[commands] object NetProjection {
     }
   }
 
+  /** Caches `rows` so that a few rows cost their readers a few tasks, and returns the cached rows: read and release
+    * those.
+    *
+    * Spark 3 never merges the partitions of a cached plan's last shuffle, whatever the session allows, so a cache of a
+    * handful of rows holds `spark.sql.shuffle.partitions` blocks and each reader runs that many tasks. There the rows
+    * are planned as an ordinary query first, which adaptive execution merges, and the cache holds its output.
+    */
+  private[commands] def narrowCache(rows: DataFrame): DataFrame = {
+    val spark = rows.sparkSession
+    if (spark.version.startsWith("3.") && spark.sessionState.conf.adaptiveExecutionEnabled)
+      StreamingDatasetAccess.fromInternalRows(spark, SparkSessionAccess.internalRows(rows), rows.schema).persist()
+    else cacheWithAdaptivePartitioning(rows)
+  }
+
+  /** [[narrowCache]] for the temp view `view`, which then reads the cached rows. */
+  private[commands] def narrowCacheView(spark: SparkSession, view: String, global: Boolean = false): Unit = {
+    val rows = spark.table((if (global) "global_temp." else "") + "`" + view.replace("`", "``") + "`")
+    val held = narrowCache(rows)
+    if (held ne rows) {
+      if (global) held.createOrReplaceGlobalTempView(view) else held.createOrReplaceTempView(view)
+    }
+  }
+
+  /** [[narrowCache]] for `rows`, registered as the temp view `view`, which then reads the cached rows. Returns the
+    * rows to release.
+    */
+  private[commands] def narrowCacheOf(view: String, rows: DataFrame): DataFrame = {
+    val held = narrowCache(rows)
+    if (held ne rows) held.createOrReplaceTempView(view)
+    held
+  }
+
   def write(
       rows: DataFrame,
       target: String,
@@ -201,7 +233,7 @@ private[commands] object NetProjection {
       bounded: (DataFrame, Long) => Option[String]
   ): Unit = {
     val spark  = rows.sparkSession
-    val net    = cacheWithAdaptivePartitioning(rows)
+    val net    = narrowCache(rows)
     val weight = col(SignColumn)
     try {
       val stats = net.agg(min(weight), max(weight), count(lit(1))).head()
@@ -213,9 +245,9 @@ private[commands] object NetProjection {
       // appends are sized by the rows it counted (WriteSizing).
       if (stats.getDecimal(0).longValueExact() >= 0) {
         val bytes = BigInt(stats.getLong(2)) * EstimationUtils.getSizePerRow(inserts.queryExecution.analyzed.output)
-        commit { WriteSizing.sized(inserts, bytes, computed = true).write.format("delta").mode("append").save(path) }
+        commit { DeltaPaths.writer(WriteSizing.sized(inserts, bytes, computed = true)).mode("append").save(path) }
       } else {
-        lazy val old = spark.read.format("delta").option("versionAsOf", version).load(path)
+        lazy val old = DeltaPaths.reader(spark).option("versionAsOf", version).load(path)
         def affected(keys: DataFrame): DataFrame = {
           val matches =
             old.columns.map(name => col("t." + quote(name)).eqNullSafe(col("d." + quote(name)))).reduce(_ && _)
@@ -228,10 +260,8 @@ private[commands] object NetProjection {
             // collisions. This avoids regrouping the old target plus the net.
             val next = projectedSnapshot.fold(replacement(old.where(filter), net))(_.where(filter))
             commit {
-              WriteSizing
-                .sized(next, next.queryExecution.optimizedPlan.stats.sizeInBytes, computed = false)
-                .write
-                .format("delta")
+              DeltaPaths
+                .writer(WriteSizing.sized(next, next.queryExecution.optimizedPlan.stats.sizeInBytes, computed = false))
                 .mode("overwrite")
                 .option("replaceWhere", filter)
                 .option(

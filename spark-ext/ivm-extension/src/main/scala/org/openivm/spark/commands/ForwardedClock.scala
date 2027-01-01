@@ -7,7 +7,7 @@ import org.apache.spark.sql.catalyst.optimizer.InlineCTE
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.functions.{lit, when}
 import org.apache.spark.sql.types.TimestampType
-import org.openivm.spark.common.{CdfChangeBatch, DeltaTableVersion, MvCatalog, MvMetadata}
+import org.openivm.spark.common.{CdfChangeBatch, DeltaPaths, DeltaTableVersion, MvCatalog, MvMetadata}
 
 /** A direct clock rewrite keeps the old bag, replacing just one uniform non-null
   * timestamp. A consumer can carry this substitution through aliases, MAX/MIN
@@ -211,8 +211,8 @@ private[commands] object ForwardedClock {
     val forwarded = trace(plan, sourceOf, stamps.map { case (name, stamp) => name -> stamp.column })
     val times = forwarded.values.toSet.toSeq.map { name: String =>
       val s = current.find(_.name == name).get
-      val rows = spark.read
-        .format("delta")
+      val rows = DeltaPaths
+        .reader(spark)
         .option("ignoreMissingFiles", "false")
         .option("ignoreCorruptFiles", "false")
         .option("versionAsOf", s.version)

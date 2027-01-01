@@ -679,6 +679,7 @@ object OpenIvmStateSync {
       mode: String,
       val publicationId: String
   ) {
+    val asynchronous: Boolean  = mode == "asynchronous"
     val enabled: Boolean       = requests.exists(_.captureTelemetry)
     private val startedAtNanos = if (enabled) System.nanoTime() else 0L
     private val startedAtUtc   = if (enabled) Instant.now().toString else ""
@@ -2782,6 +2783,8 @@ object OpenIvmStateSync {
     val local = localRoot(spark)
     if (!local.exists()) return None
     maybeRestore(spark)
+    // Read before anything is created remotely, and only where it applies: a value that does not parse fails here.
+    val captureDelayMs = if (trace.asynchronous) FeatureGate.stateSyncAsyncMaxCaptureDelayMs(spark) else 0L
     val writer = writerLeaseFor(spark, uri, acquire = trace.requests.isEmpty || trace.requests.exists(_.acquiresWriter))
     // The tenure that names this generation, taken before anything is listed: only it may commit the generation.
     val publishStarted = System.nanoTime()
@@ -2843,53 +2846,68 @@ object OpenIvmStateSync {
     // A root that uses V3 keeps it, unless this application was started to take it back to V2.
     val incremental = FeatureGate.stateSyncIncrementalEnabled(spark) ||
       (incrementalSnapshotCommitted(spark, uri) && !FeatureGate.stateSyncIncrementalDisabled(spark))
+    // An asynchronous pass lets running commands overlap, until it has waited long enough, a synchronous publication
+    // needs the locks this pass holds, or the application ends.
+    val patientUntil    = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(captureDelayMs)
+    val destinationHeld = destinationLock(uri)
+    val patient = () =>
+      trace.asynchronous && patientUntil - System.nanoTime() > 0L && !state.draining && !state.stopped &&
+        !state.passLock.hasQueuedThreads && !destinationHeld.hasQueuedThreads
     val priorCut = state.committedCut.filter(c =>
       committed.contains(c.generation) && lineage(OpenIvmStateBarrier.root(spark), uri).flatten.contains(c.generation)
     )
-    withPackedSnapshot(spark, local, generation, trace, Some(state), Some(objects), incremental, confirmed, priorCut) {
-      (archive, packed, onCommitted) =>
-        try {
-          publishSnapshot(
-            spark,
-            uri,
-            fs,
-            controlRoot,
-            commitRoot,
-            remoteRoot,
+    withPackedSnapshot(
+      spark,
+      local,
+      generation,
+      trace,
+      Some(state),
+      Some(objects),
+      incremental,
+      confirmed,
+      priorCut,
+      patient
+    ) { (archive, packed, onCommitted) =>
+      try {
+        publishSnapshot(
+          spark,
+          uri,
+          fs,
+          controlRoot,
+          commitRoot,
+          remoteRoot,
+          generation,
+          archive,
+          packed,
+          trace,
+          onCommitted,
+          writer,
+          namedUnder,
+          publishStarted
+        )
+        val trusted = packed.contents.isEmpty ||
+          confirmedGeneration(OpenIvmStateBarrier.root(spark), uri).exists(c => c.generation == generation && c.trusted)
+        if (packed.contents.isDefined && trusted)
+          OpenIvmStateBarrier.publishedEvidence(spark, packed.evidenceGeneration)
+        publication = Some(
+          SnapshotPublication(
             generation,
-            archive,
-            packed,
-            trace,
-            onCommitted,
-            writer,
-            namedUnder,
-            publishStarted
+            packed.mutationGeneration,
+            packed.checksum,
+            packed.archiveBytes,
+            trusted = trusted,
+            objectDestination = packed.contents.map(_ => destination)
           )
-          val trusted = packed.contents.isEmpty ||
-            confirmedGeneration(OpenIvmStateBarrier.root(spark), uri).exists(c =>
-              c.generation == generation && c.trusted
-            )
-          if (packed.contents.isDefined && trusted)
-            OpenIvmStateBarrier.publishedEvidence(spark, packed.evidenceGeneration)
-          publication = Some(
-            SnapshotPublication(
-              generation,
-              packed.mutationGeneration,
-              packed.checksum,
-              packed.archiveBytes,
-              trusted = trusted,
-              objectDestination = packed.contents.map(_ => destination)
-            )
-          )
-        } finally {
-          // Collection needs all object references during the pass, even if none can be cached afterwards.
-          if (packed.contents.exists(!_.cacheable)) {
-            val key = lineageKey(OpenIvmStateBarrier.root(spark), uri)
-            Option(confirmedGenerations.get(key))
-              .filter(_.generation == generation)
-              .foreach(c => confirmedGenerations.remove(key, c))
-          }
+        )
+      } finally {
+        // Collection needs all object references during the pass, even if none can be cached afterwards.
+        if (packed.contents.exists(!_.cacheable)) {
+          val key = lineageKey(OpenIvmStateBarrier.root(spark), uri)
+          Option(confirmedGenerations.get(key))
+            .filter(_.generation == generation)
+            .foreach(c => confirmedGenerations.remove(key, c))
         }
+      }
     }
     publication
   }
@@ -2903,7 +2921,8 @@ object OpenIvmStateSync {
       objects: Option[OpenIvmSnapshotObjects.Writer],
       incremental: Boolean,
       confirmed: Option[Confirmed] = None,
-      priorCut: Option[CommittedCut] = None
+      priorCut: Option[CommittedCut] = None,
+      patient: () => Boolean = () => false
   )(
       consume: (File, PackedArchive, () => Unit) => Unit
   ): Unit = {
@@ -2966,7 +2985,7 @@ object OpenIvmStateSync {
         )
       var barrierAcquired = false
       try {
-        OpenIvmStateBarrier.withCapture(spark, publication = true, canExclude = () => canExclude()) {
+        OpenIvmStateBarrier.withCapture(spark, publication = true, patient, () => canExclude()) {
           trace.endPhase(barrierStarted, "success")
           barrierAcquired = true
           // Its duration estimates a session-end publication's, which no writer delays.

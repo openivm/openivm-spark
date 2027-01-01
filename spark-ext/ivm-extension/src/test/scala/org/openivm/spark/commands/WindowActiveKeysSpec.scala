@@ -4,7 +4,7 @@ import org.apache.spark.sql.{DataFrame, Row, SparkSession}
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.plans.{LeftAnti, LeftSemi}
 import org.apache.spark.sql.catalyst.plans.logical.{Join, Window}
-import org.apache.spark.sql.catalyst.expressions.UnsafeProjection
+import org.apache.spark.sql.catalyst.expressions.{And, EqualTo, Expression, UnsafeProjection}
 import org.apache.spark.sql.execution.joins.SortMergeJoinExec
 import org.apache.spark.sql.delta.DeltaLog
 import org.openivm.spark.common.SparkRefreshRewriter
@@ -474,6 +474,38 @@ class WindowActiveKeysSpec extends AnyFunSpec with Matchers {
         spark.sql(s"DESCRIBE HISTORY ${f.target}").count() shouldBe before + 1
         multiset(spark.table(f.target)) shouldBe multiset(spark.sql(f.query))
       }
+    }
+  }
+
+  it("joins the MERGE's source to its target on keys of one type when a changed key cannot be NULL") {
+    withSpark { spark =>
+      // A stored column can be NULL. A staged key keeps its expression's nullability, and an array's type records
+      // whether its elements can be NULL. Spark 3.5's semi-join runtime filter fails the statement when the two keys
+      // of an equality differ in type, however slightly.
+      spark.sql("SELECT * FROM VALUES ('A', 1), ('B', 2), (NULL, 3) AS t(name, id)").createOrReplaceTempView("wk_named")
+      val rows = spark.sql("SELECT UPPER(COALESCE(n, 'A')) AS name, id FROM VALUES ('a', 1) AS t(n, id)")
+      rows.schema("name").nullable shouldBe false
+      rows.createOrReplaceTempView("wk_named_rows")
+      val merge = WindowActiveKeys.keyedReplaceMerge(
+        "wk_named",
+        spark.table("wk_named").schema,
+        rows.schema,
+        "SELECT * FROM wk_named_rows",
+        "wk_named_rows",
+        Seq("name", "id")
+      )
+      val source = merge.substring(merge.indexOf("USING (") + 7, merge.indexOf(") AS d\nON"))
+      val on     = merge.substring(merge.indexOf("\nON ") + 4, merge.indexOf("\nWHEN MATCHED"))
+      val joined = spark.sql(s"SELECT * FROM wk_named v JOIN ($source) d ON $on").queryExecution.optimizedPlan
+      def conjuncts(e: Expression): Seq[Expression] = e match {
+        case And(left, right) => conjuncts(left) ++ conjuncts(right)
+        case other            => Seq(other)
+      }
+      val equalities = joined.collectFirst { case join: Join => join }.get.condition.toSeq.flatMap(conjuncts).collect {
+        case EqualTo(left, right) => left.dataType -> right.dataType
+      }
+      equalities should not be empty
+      equalities.foreach { case (left, right) => left shouldBe right }
     }
   }
 

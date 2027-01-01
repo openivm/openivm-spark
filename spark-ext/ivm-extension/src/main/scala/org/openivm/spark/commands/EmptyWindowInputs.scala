@@ -8,7 +8,7 @@ import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.delta.Snapshot
 import org.apache.spark.sql.execution.datasources.LogicalRelation
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
-import org.openivm.spark.common.{DeltaTableVersion, MvMetadata}
+import org.openivm.spark.common.{DeltaPaths, DeltaTableVersion, MvMetadata}
 import scala.util.control.NonFatal
 
 /** A filtered UNION can remain empty even when lookup tables on its right change.
@@ -36,8 +36,8 @@ private[commands] object EmptyWindowInputs extends PredicateHelper with org.apac
     // Delta can commit a real Parquet file for a zero-row CTAS.
     if (target.numOfFiles > 0L) {
       if (target.sizeInBytes > spark.sessionState.conf.filesOpenCostInBytes || !mayBeEmpty(target)) return false
-      val old = spark.read
-        .format("delta")
+      val old = DeltaPaths
+        .reader(spark)
         .option("ignoreMissingFiles", "false")
         .option("ignoreCorruptFiles", "false")
         .option("versionAsOf", meta.lastVersion)

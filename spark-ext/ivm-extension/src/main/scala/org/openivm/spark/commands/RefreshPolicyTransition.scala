@@ -471,7 +471,7 @@ private[commands] object RefreshPolicyTransition {
       version: Option[Long]
   ): String = {
     val backing = sqlIdent(dataTableId(MvCatalog.qualifiedName(spark, name)))
-    val reader  = spark.read.format("delta")
+    val reader  = DeltaPaths.reader(spark)
     val data    = version.fold(reader)(v => reader.option("versionAsOf", v.toString)).load(meta.location).schema
     val names   = PublicOutputNames.of(meta.properties)
     val columns = schema.fields.map { column =>

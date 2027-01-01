@@ -1054,12 +1054,16 @@ private[openivm] object OpenIvmStateBarrier {
   private[rocksdb] def requestMutationGenerationForTesting(path: NioPath): Long =
     forRoot(path.toFile.getCanonicalFile.toPath).requestMutationGeneration()
 
+  private val PatientCapturePollMs = 5L
+
   /** Captures the root exclusively. A `publication` capture also waits until no replacement window is open,
-    * so a published snapshot never carries an uncommitted swap journal.
+    * so a published snapshot never carries an uncommitted swap journal. While `patient` holds, the capture takes the
+    * barrier only when it is free, without queueing: commands that start or finish then never wait behind it.
     */
   private[rocksdb] def withCapture[A](
       spark: SparkSession,
       publication: Boolean = false,
+      patient: () => Boolean = () => false,
       canExclude: () => Boolean = () => false
   )(body: => A): A = {
     val state = forRoot(root(spark))
@@ -1070,12 +1074,21 @@ private[openivm] object OpenIvmStateBarrier {
       throw new IllegalStateException("OpenIVM state publication cannot run inside its own uncommitted replacement")
     val lock      = state.lock.writeLock()
     val reentrant = lock.isHeldByCurrentThread
-    lock.lockInterruptibly()
+    def acquire(): Unit = {
+      // An untimed tryLock ignores the fair queue and leaves nothing in it.
+      var acquired = false
+      while (!acquired && patient()) {
+        acquired = lock.tryLock()
+        if (!acquired) Thread.sleep(PatientCapturePollMs)
+      }
+      if (!acquired) lock.lockInterruptibly()
+    }
+    acquire()
     // Windows open without the barrier, so only the outermost capture can wait one out without holding it.
     while (publication && !reentrant && state.replacementOpen) {
       lock.unlock()
       state.awaitReplacements()
-      lock.lockInterruptibly()
+      acquire()
     }
     var locked = true
     try {
@@ -1089,7 +1102,7 @@ private[openivm] object OpenIvmStateBarrier {
             lock.unlock()
             locked = false
             Thread.sleep(10L)
-            lock.lockInterruptibly()
+            acquire()
             locked = true
           }
         finally state.waitingCuts.decrementAndGet()

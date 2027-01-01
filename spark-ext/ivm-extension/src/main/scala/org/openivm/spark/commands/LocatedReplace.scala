@@ -18,6 +18,7 @@ import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.delta.util.DeltaFileOperations
 import org.apache.spark.sql.execution.metric.SQLMetrics
 import org.apache.spark.sql.functions.{array, col, explode, lit}
+import org.openivm.spark.common.DeltaPaths
 
 /** Replaces stored rows whose positions a refresh already knows.
   *
@@ -33,6 +34,9 @@ private[commands] object LocatedReplace {
   // Beyond these sizes the scans are a small part of the MERGE.
   private val MaxRows  = 1L << 20
   private val MaxFiles = 10000L
+
+  /** Whether `rows` recomputed rows are few enough to replace stored ones at their positions. */
+  def fits(rows: Long): Boolean = rows <= MaxRows
 
   private def simpleProtocol(head: Snapshot): Boolean =
     head.protocol.writerFeatures match {
@@ -53,14 +57,14 @@ private[commands] object LocatedReplace {
       stored: DataFrame,
       head: Snapshot,
       recomputed: Long,
-      allowDistributed: Boolean = false,
       wholeKeys: Boolean = false,
       compactCopy: Boolean = false
   ): Option[DataFrame] = {
     val spark = stored.sparkSession
     val conf  = spark.sessionState.conf
     val names = Set(File, Position, "_metadata", CDCReader.CDC_TYPE_COLUMN_NAME)
-    val eligible = (allowDistributed || spark.sparkContext.isLocal) && recomputed <= MaxRows &&
+    // The commit counts rows by the files' statistics; files written without them would decline it after the scans.
+    val eligible = recomputed <= MaxRows && conf.getConf(DeltaSQLConf.DELTA_COLLECT_STATS) &&
       head.checksumOpt.fold(head.numOfFiles)(_.numFiles) <= MaxFiles &&
       // A DV-capable table can still contain only ordinary files. The transaction checks every file
       // for a vector before using physical row counts for a whole-key rewrite.
@@ -84,13 +88,13 @@ private[commands] object LocatedReplace {
 
   /** The rows of the table at `location` as of `head`. A missing or corrupt file fails the read. */
   def read(spark: SparkSession, location: String, head: Snapshot): DataFrame = {
-    val rows = spark.read
-      .format("delta")
+    val rows = DeltaPaths
+      .reader(spark)
       .option("ignoreMissingFiles", "false")
       .option("ignoreCorruptFiles", "false")
       .option("versionAsOf", head.version)
       .load(location)
-    if (spark.sparkContext.isLocal) LockedDeltaScan.pinned(rows, head.version) else rows
+    LockedDeltaScan.pinned(rows, head.version)
   }
 
   /** The stored rows that a refresh read, with their positions, and the version it read them from. */
@@ -126,7 +130,6 @@ private[commands] object LocatedReplace {
       spark: SparkSession,
       location: String,
       recomputed: Long,
-      allowDistributed: Boolean = false,
       wholeKeys: Boolean = false
   )(
       select: DataFrame => DataFrame
@@ -136,9 +139,7 @@ private[commands] object LocatedReplace {
     val selected =
       if (head.version < 0L) None
       else
-        locate(read(spark, location, head), head, recomputed, allowDistributed, wholeKeys).map(all =>
-          all -> select(all)
-        )
+        locate(read(spark, location, head), head, recomputed, wholeKeys).map(all => all -> select(all))
     selected match {
       case Some((all, some)) if all ne some =>
         WindowRankOne.withStagedChanges(some)(rows => use(Some(new Held(log, head, rows))))
@@ -261,7 +262,10 @@ private[commands] object LocatedReplace {
     // The left-semi join only removes rows of this pinned snapshot. When it has one file there is no file
     // grouping to shuffle, and an empty match must still leave the commit append-only.
     val matched = if (files.size == 1) {
-      val count = RefreshProfile.timeActiveStep("window_single_file_count")(removed.queryExecution.toRdd.count())
+      val count = RefreshProfile.timeActiveStep("window_single_file_count") {
+        org.apache.spark.sql.openivm.SparkSessionAccess
+          .withSessionSettings(removed.sparkSession)(removed.queryExecution.toRdd.count())
+      }
       if (count == 0L) Nil else Seq(files.headOption.filter(_.numPhysicalRecords.exists(_ >= count)).map(_ -> count))
     } else {
       val byName = DMLWithDeletionVectorsHelper.generateCandidateFileMap(log.dataPath, files)

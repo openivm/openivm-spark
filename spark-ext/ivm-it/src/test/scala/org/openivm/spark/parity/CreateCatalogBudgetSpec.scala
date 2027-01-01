@@ -23,8 +23,8 @@ private final case class MetastoreCall(command: String, table: String, within: S
   * A view created by its bare name, as dbt creates every model, is looked up through `MvCatalog.legacyMatches`.
   * Every metastore read runs inside Spark's globally synchronized Hive client (`HiveExternalCatalog.withClient`),
   * so concurrent CREATEs pay them one after another while the executors idle. A CREATE verifies the relation of
-  * each upstream once to discover the locks it takes and once more under them, and one verification analyzes the
-  * relation once. It does not resolve by name again a source whose relation or Delta identity it already holds.
+  * each upstream once to discover the locks it takes and once more under them. One verification analyzes the relation
+  * once, or compares the live catalog entry with the one the statement's analysis was built from. It does not resolve by name again a source whose relation or Delta identity it already holds.
   *
   * The reads are counted against a real (Derby-backed) Hive metastore because only the Hive path emits the audit
   * records that make them observable.
@@ -140,7 +140,10 @@ class CreateCatalogBudgetSpec extends IvmParitySpecBase("create-catalog-budget")
       val tables   = sources.map(table => table -> tableReads(createCalls, table)).toMap
       info(s"metastore calls of the CREATE: ${createCalls.size} $commands; get_table by source: $tables")
       info(s"get_table reads to verify a relation: $perLookup; in the CREATE: $inCreate")
-      withClue("verifications in the CREATE: ")(inCreate shouldBe perLookup.map { case (k, v) => k -> v * 2 })
+      withClue("verifications in the CREATE by an analysis: ")(inCreate shouldBe perLookup)
+      withClue("verifications in the CREATE by the live entry of an earlier analysis: ") {
+        createCalls.count(call => call.command == "get_multi_table" && call.verifying) shouldBe upstreams.size
+      }
       assertMvCorrect("ccb_star", star)
     }
 

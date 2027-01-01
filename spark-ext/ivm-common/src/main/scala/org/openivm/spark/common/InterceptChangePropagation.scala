@@ -76,7 +76,7 @@ final class InterceptChangePropagation extends ChangePropagation {
 
   private def stagedColumns(spark: SparkSession, path: String): Option[Set[String]] =
     if (StagingDeltaView.CachedViewDeltaRef.decode(path).nonEmpty) None
-    else Try(spark.read.format("delta").load(path).schema.fieldNames.toSet).toOption
+    else Try(DeltaPaths.reader(spark).load(path).schema.fieldNames.toSet).toOption
 
   override def registerSourceDeltaView(
       spark: SparkSession,

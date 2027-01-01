@@ -5,7 +5,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 import org.apache.hadoop.fs.{FileStatus, LocalFileSystem, Path}
 import org.apache.spark.sql.catalyst.TableIdentifier
-import org.apache.spark.sql.catalyst.catalog.{CatalogStorageFormat, CatalogTable, CatalogTableType}
+import org.apache.spark.sql.catalyst.catalog.{CatalogStorageFormat, CatalogTable, CatalogTableType, ExternalCatalog}
 import org.apache.spark.sql.types.StructType
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
@@ -98,6 +98,38 @@ class ManagedCreateDiscoverySpec extends IvmParitySpecBase("managed-create-disco
       retry.sql(s"REFRESH MATERIALIZED VIEW $view").collect()
       assertMvCorrect(view, body)
     }
+  }
+
+  it("creates under a database-qualified name in a metastore that fails a lookup of a quoted database") {
+    // A lakehouse fails the statement that asks it for a database it does not hold.
+    val catalog = spark.sharedState.externalCatalog
+    val field   = catalog.getClass.getDeclaredField("delegate")
+    field.setAccessible(true)
+    val real = field.get(catalog).asInstanceOf[ExternalCatalog]
+    val lakehouse = java.lang.reflect.Proxy
+      .newProxyInstance(
+        real.getClass.getClassLoader,
+        Array[Class[_]](classOf[ExternalCatalog]),
+        new java.lang.reflect.InvocationHandler {
+          override def invoke(proxy: AnyRef, method: java.lang.reflect.Method, args: Array[AnyRef]): AnyRef = {
+            if (method.getName == "databaseExists" && args(0).toString.contains("`"))
+              throw new IllegalStateException(s"Unable to fetch mwc token for ${args(0)}")
+            try if (args == null) method.invoke(real) else method.invoke(real, args: _*)
+            catch { case failed: java.lang.reflect.InvocationTargetException => throw failed.getCause }
+          }
+        }
+      )
+      .asInstanceOf[ExternalCatalog]
+    sql("CREATE TABLE mcd_named_src (k INT, v INT) USING DELTA")
+    sql("INSERT INTO mcd_named_src VALUES (1, 4), (2, 7)")
+    val body = "SELECT k, v * 2 AS v FROM mcd_named_src"
+    field.set(catalog, lakehouse)
+    try {
+      sql(s"CREATE MATERIALIZED VIEW default.mcd_named REFRESH POLICY INCREMENTAL STRICT AS $body").collect()
+      sql("INSERT INTO mcd_named_src VALUES (3, 9)")
+      sql("REFRESH MATERIALIZED VIEW default.mcd_named").collect()
+    } finally field.set(catalog, real)
+    assertMvCorrect("mcd_named", body)
   }
 
   Seq(false, true).foreach { parquet =>

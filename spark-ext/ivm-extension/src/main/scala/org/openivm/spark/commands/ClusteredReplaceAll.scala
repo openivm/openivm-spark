@@ -9,6 +9,7 @@ import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, OverwriteByExpr
 import org.apache.spark.sql.delta.DeltaLog
 import org.apache.spark.sql.delta.clustering.ClusteringMetadataDomain
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
+import org.openivm.spark.common.DeltaPaths
 
 /** Spark lowers `INSERT INTO delta.`path` REPLACE WHERE true` to a truncating overwrite, which Delta 4 commits
   * as a table replacement that resets the table's clustering columns. On a clustered table the same rows are
@@ -21,8 +22,8 @@ private[commands] final class ClusteredReplaceAll private (location: String, que
   def run(spark: SparkSession): DataFrame = {
     val rows = StreamingDatasetAccess.ofRows(spark, query)
     // INSERT INTO matches the target's columns by position; the writer matches them by name.
-    val columns = spark.read.format("delta").load(location).columns
-    rows.toDF(columns.toSeq: _*).write.format("delta").mode("overwrite").option("replaceWhere", "true").save(location)
+    val columns = DeltaPaths.reader(spark).load(location).columns
+    DeltaPaths.writer(rows.toDF(columns.toSeq: _*)).mode("overwrite").option("replaceWhere", "true").save(location)
     spark.emptyDataFrame
   }
 }

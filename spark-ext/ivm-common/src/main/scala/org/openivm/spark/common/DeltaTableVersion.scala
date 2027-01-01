@@ -88,8 +88,15 @@ object DeltaTableVersion {
   def requireLatest(spark: SparkSession, tableNameOrPath: String): Long =
     requireSnapshot(spark, tableNameOrPath).version
 
-  private[spark] def requireSnapshot(spark: SparkSession, tableNameOrPath: String): Snapshot = {
-    val snapshot = current(spark, tableNameOrPath)
+  /** The latest snapshot of a table that must already be committed. With `statement`, the running statement's look at
+    * it (see [[StatementSnapshots.latest]]).
+    */
+  private[spark] def requireSnapshot(
+      spark: SparkSession,
+      tableNameOrPath: String,
+      statement: Boolean = false
+  ): Snapshot = {
+    val snapshot = current(spark, tableNameOrPath, statement = statement)
     if (snapshot.version < 0L)
       throw new IllegalStateException(
         s"$tableNameOrPath has no committed Delta version; expected a committed Delta table"
@@ -171,7 +178,10 @@ object DeltaTableVersion {
 
   private def sessionCatalogDeltaLog(spark: SparkSession, tableRef: String): Option[DeltaLog] =
     try {
-      val log = DeltaLog.forTable(spark, CatalystSqlParser.parseTableIdentifier(tableRef))
+      val id = CatalystSqlParser.parseTableIdentifier(tableRef)
+      // Delta reads the entry of an identifier itself, in three metastore calls.
+      val log =
+        SessionCatalogLookup.registered(spark, id).fold(DeltaLog.forTable(spark, id))(DeltaLog.forTable(spark, _))
       if (log.tableExists) Some(log) else None
     } catch { case NonFatal(_) => None }
 
@@ -193,7 +203,7 @@ object DeltaTableVersion {
       }
       table
         .filterNot(_ => catalog.isTempView(parts))
-        .map(catalog.getTableMetadata)
+        .map(SessionCatalogLookup.catalogEntry(spark, _))
         .filter(_.tableType != CatalogTableType.VIEW)
     } catch { case NonFatal(_) => None }
 
@@ -281,17 +291,20 @@ object DeltaTableVersion {
       catch { case NonFatal(_) => None }
 
   private def catalogEntries(spark: SparkSession, names: Seq[String], atLeast: Int): Map[String, CatalogTable] = {
-    val tables = names.distinct.flatMap { name =>
-      try {
-        val id = CatalystSqlParser.parseTableIdentifier(name)
-        if (!looksLikePath(name) && !PathInputs.isName(name) && id.database.nonEmpty && id.catalog.isEmpty)
-          Some(id -> name)
-        else None
-      } catch { case NonFatal(_) => None }
-    }.toMap
+    val tables = names.distinct
+      .flatMap { name =>
+        try {
+          val id = CatalystSqlParser.parseTableIdentifier(name)
+          // A lakehouse keeps a schema's entries under another database, which is the one it answers here.
+          if (!looksLikePath(name) && !PathInputs.isName(name) && id.database.nonEmpty && id.catalog.isEmpty)
+            Some(SessionCatalogLookup.stored(spark, id) -> name)
+          else None
+        } catch { case NonFatal(_) => None }
+      }
+      .groupBy(_._1)
     registrations(spark, tables.keys.toSeq, atLeast).flatMap { table =>
       for {
-        name <- tables.get(table.identifier.copy(catalog = None))
+        (_, name) <- tables.getOrElse(table.identifier.copy(catalog = None), Nil)
         if table.identifier.catalog.forall(_ == "spark_catalog")
       } yield name -> table
     }.toMap
@@ -306,7 +319,7 @@ object DeltaTableVersion {
       atLeast: Int = 1
   ): Seq[CatalogTable] =
     ids.groupBy(_.database).values.toSeq.filter(_.size >= atLeast).flatMap { batch =>
-      try spark.sessionState.catalog.getTablesByName(batch)
+      try SessionCatalogLookup.registeredAmong(spark, batch)
       catch { case NonFatal(_) => Nil }
     }
 

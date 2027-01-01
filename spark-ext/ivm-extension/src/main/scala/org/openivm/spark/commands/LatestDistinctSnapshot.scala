@@ -16,8 +16,7 @@ import org.apache.spark.sql.catalyst.plans.logical.{
 }
 import org.apache.spark.sql.functions.{col, lit, max, min, udf}
 import org.apache.spark.sql.types.{BinaryType, DataType, DecimalType, StringType}
-import org.openivm.spark.common.RefreshTypeCode
-
+import org.openivm.spark.common.{DeltaPaths, RefreshTypeCode}
 import java.nio.charset.StandardCharsets
 import java.time.Instant
 import java.util.Arrays
@@ -219,7 +218,7 @@ private[commands] object LatestDistinctSnapshot {
         }
       }
       lazy val stored =
-        input.spark.read.format("delta").option("versionAsOf", input.meta.lastVersion).load(input.meta.location)
+        DeltaPaths.reader(input.spark).option("versionAsOf", input.meta.lastVersion).load(input.meta.location)
       // Refuse before the caller guards or writes the target, whatever reader produced the rows.
       if (input.checkOutput && decision.nonEmpty) requireReadableCascade(stored, visible(current, winner(current)))
       Some(

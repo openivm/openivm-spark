@@ -86,7 +86,10 @@ final class CdfChangePropagation extends ChangePropagation {
         .forall(s => saved.get(s).exists(v => v >= 0L && live.get(s).forall(offset => offset >= 0L && offset <= v)))
     )
       throw new IllegalStateException("INCREMENTAL STRICT CDF watermark disagrees with the committed source cut")
-    val logs = DeltaTableVersion.catalogLogs(spark, sources.filterNot(resolved.contains))
+    // The refresh checks each collected name again before it writes. A quiet cut writes no rows.
+    val unlocked = sources.filterNot(resolved.contains)
+    val known    = StatementRelations.resolvedLogs(spark, unlocked)
+    val logs     = known ++ DeltaTableVersion.catalogLogs(spark, unlocked.filterNot(known.contains))
     val pending = sources.distinct.flatMap { src =>
       val currentOpt = resolved.get(src).map(_.version).orElse {
         DeltaTableVersion.currentSnapshotOption(spark, src, logs.get(src), statement = true).map { snapshot =>
@@ -192,7 +195,7 @@ final class CdfChangePropagation extends ChangePropagation {
         )
 
         val userCols         = sourceSchema.fieldNames.map(n => s"`${n.replace("`", "``")}`").mkString(", ")
-        val transformedAlias = s"_openivm_cdf_raw_$short"
+        val transformedAlias = CdfChangePropagation.rawFeedView(sourceTable)
         // `net` may drop change rows that change no column the reading view reads (#544).
         net(raw).createOrReplaceTempView(transformedAlias)
         val sql = s"""CREATE OR REPLACE TEMP VIEW `$viewName` AS
@@ -228,6 +231,9 @@ final class CdfChangePropagation extends ChangePropagation {
 }
 
 object CdfChangePropagation {
+
+  /** The temp view holding the change rows read from `sourceTable`'s feed, which its delta view reads. */
+  private[spark] def rawFeedView(sourceTable: String): String = "_openivm_cdf_raw_" + sourceTable.split("\\.").last
 
   private[spark] final case class ResolvedSource(
       rows: DataFrame,

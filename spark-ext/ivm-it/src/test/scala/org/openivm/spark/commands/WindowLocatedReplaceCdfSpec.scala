@@ -33,6 +33,7 @@ class WindowLocatedReplaceCdfSpec extends IvmParitySpecBase("window-located-repl
       val steps: Map[String, String],
       val read: Long,
       val jobs: Long,
+      val tasks: Long,
       val before: Long,
       val after: Long,
       val cost: String
@@ -79,13 +80,18 @@ class WindowLocatedReplaceCdfSpec extends IvmParitySpecBase("window-located-repl
 
   private def bagDiff(a: DataFrame, b: DataFrame): Long = a.exceptAll(b).count() + b.exceptAll(a).count()
 
+  private val tasksRun = new AtomicLong()
+
   private def measured[A](run: => A): (A, Long, Long, Long) = {
     val read = new AtomicLong()
     val jobs = new AtomicLong()
+    tasksRun.set(0L)
     val tasks = new SparkListener {
       override def onJobStart(start: SparkListenerJobStart): Unit = { jobs.incrementAndGet(); () }
-      override def onTaskEnd(end: SparkListenerTaskEnd): Unit =
+      override def onTaskEnd(end: SparkListenerTaskEnd): Unit = {
+        tasksRun.incrementAndGet()
         Option(end.taskMetrics).foreach(m => read.addAndGet(m.inputMetrics.recordsRead))
+      }
     }
     val sc = spark.sparkContext
     OpenIvmCostCountBus.drain(sc)
@@ -107,6 +113,7 @@ class WindowLocatedReplaceCdfSpec extends IvmParitySpecBase("window-located-repl
     val (receipt, read, jobs, elapsed) = measured {
       sql(s"REFRESH MATERIALIZED VIEW $view EXPECT QUERY HASH '$hash' IF EXISTS").head()
     }
+    val tasks = tasksRun.get()
     val (full, ctasRead, ctasMs) = changedKeys match {
       case Some(_) =>
         val full                = s"${view}_full"
@@ -148,9 +155,10 @@ class WindowLocatedReplaceCdfSpec extends IvmParitySpecBase("window-located-repl
       steps,
       read,
       jobs,
+      tasks,
       before,
       after,
-      s"refresh=$read records/$jobs jobs/$elapsed ms; CTAS=$ctasRead records/$ctasMs ms"
+      s"refresh=$read records/$jobs jobs/$tasks tasks/$elapsed ms; CTAS=$ctasRead records/$ctasMs ms"
     )
   }
 
@@ -173,6 +181,45 @@ class WindowLocatedReplaceCdfSpec extends IvmParitySpecBase("window-located-repl
         done.read should be < once + stored / 2
       }
     }
+  }
+
+  it("replaces the partitions of a few changed keys at their positions") {
+    create("wlq", 4000)
+    // Few enough keys for a literal predicate: new versions, a new key and the key without a name.
+    sql(
+      "INSERT INTO wlq_registry SELECT 900000 + id, IF(id = 5, NULL, concat('k', id * 7)), 3, ' New ', 5000, 'r00' FROM range(8)"
+    )
+    val done = refresh("wlq", "ranked", Some("k IS NULL OR k IN ('k0', 'k7', 'k14', 'k21', 'k28', 'k42', 'k49')"))
+    info(done.cost)
+    withClue(s"${done.cost} ${done.steps}: ") {
+      done.after shouldBe done.before + 1L
+      done.located shouldBe true
+      done.jobs should be < 30L
+    }
+    // A change that leaves a key without rows removes its partition.
+    sql("DELETE FROM wlq_registry WHERE k = 'k7'")
+    sql("DROP TABLE wlq_ranked_full")
+    val emptied = refresh("wlq", "ranked", Some("k = 'k7'"))
+    info(emptied.cost)
+    withClue(s"${emptied.cost} ${emptied.steps}: ")(emptied.located shouldBe true)
+    spark.table("wlq_ranked").where("k = 'k7'").count() shouldBe 0L
+  }
+
+  it("runs a few tasks for a few changed keys at the default shuffle width") {
+    restartSpark(extraSparkConf + ("spark.sql.shuffle.partitions" -> "200"))
+    try {
+      create("wlw", 4000)
+      sql(
+        "INSERT INTO wlw_registry SELECT 900000 + id, IF(id = 5, NULL, concat('k', id * 7)), 3, ' New ', 5000, 'r00' FROM range(8)"
+      )
+      val done = refresh("wlw", "ranked", Some("k IS NULL OR k IN ('k0', 'k7', 'k14', 'k21', 'k28', 'k42', 'k49')"))
+      info(done.cost)
+      withClue(s"${done.cost} ${done.steps}: ") {
+        done.located shouldBe true
+        // No stage of the refresh is as wide as the 200 shuffle partitions.
+        done.tasks should be < 200L
+      }
+    } finally restartSpark(extraSparkConf)
   }
 
   it("reuses located deletes while rewriting mixed files without deletion vectors") {

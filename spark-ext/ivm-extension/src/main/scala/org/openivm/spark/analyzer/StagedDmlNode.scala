@@ -12,7 +12,7 @@ import org.apache.spark.sql.execution.command.LeafRunnableCommand
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.types.{StructField, StructType}
 import org.openivm.spark.commands.RefreshMutex
-import org.openivm.spark.common.{StagingCatalog, StagingDelta}
+import org.openivm.spark.common.{DeltaPaths, StagingCatalog, StagingDelta}
 import org.openivm.spark.common.rocksdb.OpenIvmStateBarrier
 import org.openivm.spark.insights.{OpenIvmInsightJson, OpenIvmInsightsBroker, OpenIvmInsightsContract}
 
@@ -230,7 +230,7 @@ private[analyzer] object StagedDmlNode {
       stagingPath: String,
       opType: String
   ): StagingDelta = {
-    try rows.write.format("delta").mode("append").save(stagingPath)
+    try DeltaPaths.writer(rows).mode("append").save(stagingPath)
     catch {
       case failure: Throwable =>
         cleanupStagingPath(spark, stagingPath, failure)

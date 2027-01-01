@@ -53,7 +53,7 @@ import org.apache.spark.sql.types.{
   TimestampType
 }
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
-import org.openivm.spark.common.DeltaCommitClassifier
+import org.openivm.spark.common.{DeltaCommitClassifier, DeltaPaths}
 import org.openivm.spark.compiler.RedundantSortKeys
 
 /** A projected global ROW_NUMBER can shift following rows, even when the
@@ -91,8 +91,8 @@ private[commands] final case class OrdinalSuffix(
     // Without data-column CDF, Delta can publish only the deletes of a keyed overwrite.
     val cdf = DeltaSQLConf.REPLACEWHERE_DATACOLUMNS_WITH_CDF_ENABLED.key
     MvCommandHelper.withSessionConf(rows.sparkSession, if (filter == "true") Map.empty else Map(cdf -> "true")) {
-      rows.write
-        .format("delta")
+      DeltaPaths
+        .writer(rows)
         .mode("overwrite")
         .option("replaceWhere", filter)
         .option("userMetadata", DeltaCommitClassifier.tagged(rows.sparkSession, DeltaCommitClassifier.WindowCdfCommit))
@@ -207,7 +207,7 @@ private[commands] final case class OrdinalSuffix(
     // Clock labels can change even in the prefix. Use the same filter to
     // remove and recompute whole groups, so hash collisions only add work.
     // Avoid joining both the old rows and the new query to the key relation.
-    if (clock.isDefined && input.spark.sparkContext.isLocal) {
+    if (clock.isDefined) {
       val probe = CompactCdfWrite.forLookupKeys(keys).getOrElse(keys)
       input.keyPredicate(probe) match {
         case Some(filter) =>
@@ -225,15 +225,15 @@ private[commands] final case class OrdinalSuffix(
       else keys
     probe.persist()
     try {
-      val local = input.spark.sparkContext.isLocal && (clock.isEmpty || repairGroups.nonEmpty)
+      val scoped = clock.isEmpty || repairGroups.nonEmpty
       lazy val target = {
         val prior = StatementClockProjection.previousRows(input.spark, input.meta)
-        if (local) LockedDeltaScan.pinned(prior, input.meta.lastVersion) else prior
+        if (scoped) LockedDeltaScan.pinned(prior, input.meta.lastVersion) else prior
       }
       // Project the cached distinct result so predicate generation does not
       // re-read the lookup join.
       val scope =
-        if (local) input.keyPredicate(probe.select(probe.columns.toSeq.map(k => col(quote(k))): _*)) else None
+        if (scoped) input.keyPredicate(probe.select(probe.columns.toSeq.map(k => col(quote(k))): _*)) else None
       lazy val old = if (hasConstant) target.where(col(quote(rank)) > fixedRanks) else target
       // A predicate can only name a bounded number of keys. Beyond that, replacing rows
       // key by key costs more than one rewrite once a quarter of the keys changed.

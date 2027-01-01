@@ -316,7 +316,7 @@ private[commands] object CalendarHistory extends PredicateHelper {
     import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, Max, Min}
 
     val anchor = tree.cteDefs.find(_.id == id).get
-    if (!spark.sparkContext.isLocal || !anchor.output.forall(a => UnsafeRow.isFixedLength(a.dataType))) return tree
+    if (!anchor.output.forall(a => UnsafeRow.isFixedLength(a.dataType))) return tree
     val windows = anchor.child.collect { case w: Window => w }
     if (
       windows.isEmpty || !windows.forall(w =>
@@ -337,7 +337,9 @@ private[commands] object CalendarHistory extends PredicateHelper {
     val limit  = math.min(Int.MaxValue - 1L, budget / width / uses).toInt
     if (limit <= 0) return tree
 
-    val rows = calendar.queryExecution.toRdd.map(_.copy()).take(limit + 1)
+    val rows = org.apache.spark.sql.openivm.SparkSessionAccess.withSessionSettings(calendar.sparkSession) {
+      calendar.queryExecution.toRdd.map(_.copy()).take(limit + 1)
+    }
     if (rows.length > limit) tree
     else
       tree.copy(cteDefs = tree.cteDefs.map {

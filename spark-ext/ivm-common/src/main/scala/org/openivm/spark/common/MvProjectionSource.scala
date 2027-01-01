@@ -137,10 +137,10 @@ object MvProjectionSource {
       }
       val raw =
         if (!options.get("readChangeFeed").exists(_.equalsIgnoreCase("true")))
-          spark.read.format("delta").options(options).load(log.dataPath.toString)
+          DeltaPaths.reader(spark).options(options).load(log.dataPath.toString)
         else
           InlineDeletionVectors.read(spark, log, options, StatementSnapshots.latest(log).version)(read =>
-            spark.read.format("delta").options(read).load(log.dataPath.toString)
+            DeltaPaths.reader(spark).options(read).load(log.dataPath.toString)
           )
       val metadata =
         if (options.get("readChangeFeed").exists(_.equalsIgnoreCase("true"))) ChangeFeedColumns

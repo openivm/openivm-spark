@@ -78,7 +78,7 @@ class RefreshStatementCatalogBudgetSpec extends IvmParitySpecBase("refresh-state
     }
   }
 
-  private val CallBudget = 110
+  private val CallBudget = 100
 
   private val lookups = (1 to 10).map(i => s"rsc_lookup_$i")
 

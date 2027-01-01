@@ -14,7 +14,7 @@ import org.apache.spark.sql.openivm.StreamingDatasetAccess
 import org.apache.spark.sql.sources.StreamSourceProvider
 import org.apache.spark.sql.types.{StructField, StructType}
 import org.openivm.spark.commands.CdfCreateSnapshots
-import org.openivm.spark.common.{DeltaSourceChanges, DeltaSourcePolicy}
+import org.openivm.spark.common.{DeltaPaths, DeltaSourceChanges, DeltaSourcePolicy}
 
 import java.util.Locale
 
@@ -123,8 +123,8 @@ private[streaming] object StreamingRawDelta {
   }
 
   def snapshotAt(spark: SparkSession, path: String, id: String, version: Long): DataFrame = {
-    val pinned = spark.read
-      .format("delta")
+    val pinned = DeltaPaths
+      .reader(spark)
       .option("ignoreMissingFiles", "false")
       .option("ignoreCorruptFiles", "false")
       .option("versionAsOf", version)

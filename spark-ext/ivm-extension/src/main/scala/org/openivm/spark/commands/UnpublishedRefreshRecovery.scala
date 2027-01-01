@@ -39,6 +39,15 @@ private[commands] object UnpublishedRefreshRecovery extends Logging {
     MvMetadata.SourceVersionAdvanceCascadePathKey
   )
 
+  /** The latest snapshot of `meta`'s target, to look for commits after its recorded version. The statement's own look
+    * since it took the view's lock is enough to find none: the lock excludes every OpenIVM writer, and the state lag
+    * check and the check of the published head look again for any other. A target past that version is read again.
+    */
+  def head(spark: SparkSession, meta: MvMetadata): Snapshot = {
+    val seen = DeltaTableVersion.requireSnapshot(spark, meta.location, statement = true)
+    if (seen.version <= meta.lastVersion) seen else DeltaTableVersion.requireSnapshot(spark, meta.location)
+  }
+
   /** Restore `meta`'s target to its recorded rows when only this view's unpublished refresh changed it.
     *
     * @param spark per-refresh session holding the view's refresh lock
@@ -207,7 +216,7 @@ private[commands] object UnpublishedRefreshRecovery extends Logging {
     */
   private def keyHolds(spark: SparkSession, label: String, meta: MvMetadata, head: Snapshot): Boolean =
     MvColumnContract.verifiedKey(meta.properties).forall { key =>
-      val rows = spark.read.format("delta").option("versionAsOf", head.version).load(head.deltaLog.dataPath.toString)
+      val rows = DeltaPaths.reader(spark).option("versionAsOf", head.version).load(head.deltaLog.dataPath.toString)
       val held = Try(
         MvColumnContract.requireUniqueRows(spark, label, rows, key, PublicOutputNames.of(meta.properties), "")(_ => ())
       ).isSuccess
@@ -384,7 +393,7 @@ private[commands] object UnpublishedRefreshRecovery extends Logging {
   ): Option[Stopped] = {
     val tableId = meta.properties.get(MvMetadata.TargetDeltaTableIdKey).filter(_.nonEmpty)
     if (tableId.isEmpty || meta.lastVersion < 0L || meta.properties.contains(DeltaSourcePolicy.Property)) return None
-    val head = DeltaTableVersion.requireSnapshot(spark, meta.location)
+    val head = this.head(spark, meta)
     val log  = head.deltaLog
     if (head.version <= meta.lastVersion || head.metadata.id != tableId.get) return None
     val unpublished =
@@ -553,7 +562,7 @@ private[commands] object UnpublishedRefreshRecovery extends Logging {
   private def unpublishedRows(spark: SparkSession, upstream: MvMetadata): Option[String] = {
     val tableId = upstream.properties.get(MvMetadata.TargetDeltaTableIdKey).filter(_.nonEmpty)
     if (tableId.isEmpty || upstream.lastVersion < 0L) return None
-    val head = DeltaTableVersion.requireSnapshot(spark, upstream.location)
+    val head = this.head(spark, upstream)
     if (head.version <= upstream.lastVersion) return None
     val log = head.deltaLog
     val own =

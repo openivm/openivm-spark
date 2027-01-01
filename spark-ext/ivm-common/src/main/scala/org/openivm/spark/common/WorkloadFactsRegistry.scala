@@ -206,7 +206,7 @@ object WorkloadFactsRegistry {
    * the old code also degraded to the path-based/empty behaviour.
    */
   private def resolveCatalogTable(spark: SparkSession, table: String): Option[CatalogTable] =
-    try Some(spark.sessionState.catalog.getTableMetadata(parseTableIdentifier(spark, table)))
+    try Some(SessionCatalogLookup.catalogEntry(spark, parseTableIdentifier(spark, table)))
     catch { case _: Throwable => None }
 
   private def tableProperties(

@@ -640,6 +640,14 @@ column types, publishes its restore journal synchronously before that write, in
 this mode too, so a lost driver never leaves the write without it (see
 [materialized views](MATERIALIZED_VIEWS.md), #494).
 
+Capturing the state needs a moment when no command holds it. A capture that
+queues for that moment makes every command that starts or finishes meanwhile
+wait for the longest one running. An asynchronous pass therefore first waits
+without queueing, for at most `spark.openivm.stateSync.async.maxCaptureDelay`
+(default `5min`; `0` queues at once). It queues earlier when a synchronous
+publication waits for it or the application ends. While refreshes keep
+overlapping, the remote copy can lag by that much longer.
+
 Application end (`SparkContext.stop()`) and JVM shutdown wait for pending and
 in-flight passes, retrying failures, before RocksDB closes. The wait is bounded
 by `spark.openivm.stateSync.drainTimeout` (default `120s`, read at startup), so

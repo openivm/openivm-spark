@@ -45,7 +45,7 @@ import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.functions.{col, count, lit, max, min, sum}
 import org.apache.spark.sql.types.{StructType, TimestampNTZType, TimestampType}
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
-import org.openivm.spark.common.{CdfChangePropagation, MvProjectionSource, StagingDeltaView}
+import org.openivm.spark.common.{CdfChangePropagation, MvProjectionSource, StagingDeltaView, StatementSnapshots}
 import org.openivm.spark.compiler.SparkTimeTravelSql
 
 import scala.collection.mutable
@@ -101,7 +101,7 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
     // A fixed lookup can supply payload without coarsening that key.
     if (SparkTimeTravelSql.hasSnapshotPin(querySql)) return Left("snapshot_pin")
     val sourceOf = WindowRefreshSources.resolve(spark, sources).getOrElse(return Left("ambiguous_source_names"))
-    val root     = InlineCTE(alwaysInline = true)(bind(spark.sql(querySql).queryExecution.analyzed))
+    val root = InlineCTE(alwaysInline = true)(bind(StatementSnapshots.frame(spark, querySql).queryExecution.analyzed))
     analyzePlan(root, sourceOf, changed.toSeq, projectionGroup = true).flatMap { plan =>
       if (plan.arms.map(_.source).toSet != changed) Left("ambiguous_source_key")
       else {
@@ -173,7 +173,7 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
       compactCdfSource: Option[String] = None,
       bind: LogicalPlan => LogicalPlan = identity
   ): Option[DataFrame] = try {
-    val query   = InlineCTE(alwaysInline = true)(bind(spark.sql(querySql).queryExecution.analyzed))
+    val query = InlineCTE(alwaysInline = true)(bind(StatementSnapshots.frame(spark, querySql).queryExecution.analyzed))
     val resolve = spark.sessionState.analyzer.resolver
     val keys    = query.output.filter(a => resolve(a.name, keyName))
     if (
@@ -332,7 +332,7 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
       bind: LogicalPlan => LogicalPlan = identity
   ): Option[DataFrame] = try {
     val sourceOf = WindowRefreshSources.resolve(spark, sources).getOrElse(return None)
-    val root     = InlineCTE(alwaysInline = true)(bind(spark.sql(querySql).queryExecution.analyzed))
+    val root = InlineCTE(alwaysInline = true)(bind(StatementSnapshots.frame(spark, querySql).queryExecution.analyzed))
     val resolver = spark.sessionState.conf.resolver
     if (
       keys.isEmpty || MvDeterminism.varyingExpressions(root).nonEmpty ||
@@ -439,7 +439,7 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
     if (changedSources.isEmpty) return Left("no_changed_sources")
     if (SparkTimeTravelSql.hasSnapshotPin(querySql)) return Left("snapshot_pin")
     val sourceOf = WindowRefreshSources.resolve(spark, sources).getOrElse(return Left("ambiguous_source_names"))
-    val root     = InlineCTE(alwaysInline = true)(spark.sql(querySql).queryExecution.analyzed)
+    val root     = InlineCTE(alwaysInline = true)(StatementSnapshots.frame(spark, querySql).queryExecution.analyzed)
     analyzePlan(root, sourceOf, changedSources, projectionGroup = false)
   }
 
@@ -1017,11 +1017,13 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
     // source-preserving sort-merge join probe the entire hot owner group for every insert. Add an ordinary
     // equality with NULL on the insert side: even inserts of a NULL owner then have no target candidates.
     // Only use equal types: a coercing owner comparison can turn a non-NULL value into NULL.
+    // Each array also holds a NULL, so both have one type whether or not their own value can be NULL: an array's
+    // type records that, and Spark 3.5's semi-join runtime filter fails a statement whose two keys differ in type.
     val markerDomain = keys
       .zip(keyCols)
       .collectFirst {
         case (k, c) if targetSchema.fields.exists(f => f.name == k && f.dataType == keySchema(k).dataType) =>
-          s" AND array(v.${quote(k)}) = IF(d.$deleteCol, array(d.$c), NULL)"
+          s" AND array(v.${quote(k)}, NULL) = IF(d.$deleteCol, array(d.$c, NULL), NULL)"
       }
       .getOrElse("")
     // An absent all-NULL marker would match Delta's NULL-padded row but not qualify for insertion.

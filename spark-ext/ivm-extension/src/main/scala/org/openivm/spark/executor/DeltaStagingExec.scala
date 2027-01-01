@@ -5,7 +5,7 @@ import org.apache.spark.sql.{Row, SparkSession}
 import org.apache.spark.sql.catalyst.CatalystTypeConverters
 import org.apache.spark.sql.execution.{SparkPlan, UnaryExecNode}
 import org.apache.spark.sql.types.{StructField, StructType}
-import org.openivm.spark.common.{StagingCatalog, StagingDelta}
+import org.openivm.spark.common.{DeltaPaths, StagingCatalog, StagingDelta}
 
 import java.sql.Timestamp
 
@@ -54,10 +54,8 @@ case class DeltaStagingExec(
       iter.map(ir => converter(ir).asInstanceOf[Row])
     }
 
-    spark
-      .createDataFrame(externalRdd, schema)
-      .write
-      .format("delta")
+    DeltaPaths
+      .writer(spark.createDataFrame(externalRdd, schema))
       .mode("append")
       .save(stagingPath)
 

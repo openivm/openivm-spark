@@ -8,7 +8,6 @@ import org.apache.spark.sql.catalyst.expressions.aggregate.{
   AggregateExpression,
   AnyValue,
   Average,
-  BloomFilterAggregate,
   Complete,
   Count,
   First,
@@ -1192,8 +1191,9 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
             term -> key
         }
         filterable(keys).filter(_ => pairs.nonEmpty).fold[LogicalPlan](j) { count =>
-          val bits  = BloomFilter.create(count, 0.03).bitSize()
-          val bloom = new BloomFilterAggregate(new XxHash64(pairs.map(_._2)), Literal(count), Literal(bits))
+          val bits = BloomFilter.create(count, 0.03).bitSize()
+          val bloom =
+            KeyFilter.aggregate(spark.sessionState.conf, new XxHash64(pairs.map(_._2)), Some(count), Some(bits))
           val built = Aggregate(Nil, Seq(Alias(bloom.toAggregateExpression(), "openivm_key_filter")()), keys)
           j.copy(left = Filter(BloomFilterMightContain(ScalarSubquery(built), new XxHash64(pairs.map(_._1))), input))
         }
@@ -1221,9 +1221,11 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         // actual output during the existing count, before any further filtering.
         // A write, or rows that may become one (`measure`), measures all of its bytes on any master, to size its files.
         // A key set measures within its budget on any master, so that a probe can broadcast it (#573).
-        val conf  = spark.sessionState.conf
-        val small = keyBudget(conf)
-        val local = spark.sparkContext.isLocal && conf.numShufflePartitions > 1
+        val conf     = spark.sessionState.conf
+        val small    = keyBudget(conf)
+        val shuffled = conf.numShufflePartitions > 1
+        // Only a single JVM shares the refresh's room for local key relations.
+        val local = shuffled && spark.sparkContext.isLocal
         val budget =
           if (forWrite || measure) Long.MaxValue
           else if (forKeys) math.max(small, broadcastBudget)
@@ -1243,7 +1245,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
           else if (size > 0 && bytes > 0 && bytes < broadcastBudget)
             sized(result, Statistics(sizeInBytes = bytes, rowCount = Some(size)))
           else result
-        Staged(relation, size, forWrite && local && bytes < small, Some(bytes).filter(_ => forWrite || measure))
+        Staged(relation, size, forWrite && shuffled && bytes < small, Some(bytes).filter(_ => forWrite || measure))
       }
     }
 
@@ -4613,7 +4615,8 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
 
   /** The rows whose count the changes move, by their bytes, each with the difference. */
   private def netRows(signed: DataFrame, schema: StructType): RDD[(InternalRow, Long)] =
-    signed.queryExecution.toRdd
+    org.apache.spark.sql.openivm.SparkSessionAccess
+      .internalRows(signed)
       .mapPartitions { rows =>
         val image = UnsafeProjection.create(schema)
         rows.map(row => (image(row).copy(): InternalRow) -> row.getLong(schema.size))
@@ -4625,7 +4628,8 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     val schema = current.schema
     val fields = schema.fieldNames.toSeq.map(DistinctPresence.quote)
     val signed = current.selectExpr(fields :+ "1L": _*).union(prior.selectExpr(fields :+ "-1L": _*))
-    val counts = signed.queryExecution.toRdd
+    val counts = org.apache.spark.sql.openivm.SparkSessionAccess
+      .internalRows(signed)
       .mapPartitions { rows =>
         val image = UnsafeProjection.create(schema)
         rows.map { row =>
@@ -5128,7 +5132,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         val copy = !spark.sessionState.conf.getConf(DeltaSQLConf.MERGE_USE_PERSISTENT_DELETION_VECTORS)
         val repair = planner.appendedWinners(
           stored,
-          LocatedReplace.locate(stored, head, 256L, allowDistributed = true, wholeKeys = true, compactCopy = copy)
+          LocatedReplace.locate(stored, head, 256L, wholeKeys = true, compactCopy = copy)
         )
         repair match {
           case Some((keys, fresh, removed)) =>
@@ -5241,14 +5245,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         if (ordinal.nonEmpty || planner.extrema.nonEmpty || !keys.columns.forall(writeFields.contains)) None
         else
           LocatedReplace
-            .locate(
-              stored,
-              head,
-              fresh.size,
-              allowDistributed = compactRepair,
-              wholeKeys = true,
-              compactCopy = compactRepair && copyOnWrite
-            )
+            .locate(stored, head, fresh.size, wholeKeys = true, compactCopy = compactRepair && copyOnWrite)
             .map(rows =>
               planner.stage(
                 UnionRepairKeys.restrict(rows, keys),

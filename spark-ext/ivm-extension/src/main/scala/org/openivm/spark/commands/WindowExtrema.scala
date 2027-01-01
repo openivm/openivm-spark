@@ -53,7 +53,8 @@ private[commands] object WindowExtrema {
         if (!evaluate) calls.map(a => Literal.default(a.dataType))
         else {
           val scalar = StreamingDatasetAccess.ofRows(spark, Aggregate(Nil, calls, global.child))
-          val row    = scalar.queryExecution.toRdd.map(_.copy()).first()
+          val row = org.apache.spark.sql.openivm.SparkSessionAccess
+            .withSessionSettings(spark)(scalar.queryExecution.toRdd.map(_.copy()).first())
           calls.zipWithIndex.map { case (a, i) => Literal(row.get(i, a.dataType), a.dataType) }
         }
       val projected = global.windowExpressions.zip(values).map { case (a, v) =>

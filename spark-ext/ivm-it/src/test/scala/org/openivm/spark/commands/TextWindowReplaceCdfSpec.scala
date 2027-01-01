@@ -1,16 +1,18 @@
 package org.openivm.spark.commands
 
-import org.openivm.spark.common.{FeatureGate, RefreshSqlLogAsyncFlusher, RefreshSqlLogCatalog}
+import org.openivm.spark.common.{FeatureGate, RefreshProfileCatalog, RefreshSqlLogAsyncFlusher, RefreshSqlLogCatalog}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
-/** A WINDOW_PARTITION refresh replaces changed partitions with `REPLACE WHERE` over their keys as literals. Delta picks
-  * the view's files to replace, and the input files to read, by statistics that record bytes that aren't valid UTF-8
-  * as U+FFFD, so a valid non-ASCII partition must still be replaced exactly (#562 row 3).
+/** A WINDOW_PARTITION refresh replaces changed partitions by a predicate over their keys as literals: with `REPLACE
+  * WHERE`, or in one commit over the files the predicate finds. Delta picks the view's files to replace, and the input
+  * files to read, by statistics that record bytes that aren't valid UTF-8 as U+FFFD, so a valid non-ASCII partition
+  * must still be replaced exactly (#562 row 3).
   */
 class TextWindowReplaceCdfSpec extends IvmParitySpecBase("text-window-replace") with CdfMode {
   override protected def extraSparkConf: Map[String, String] = Map(
     FeatureGate.StateSyncAsyncEnabledKey                 -> "false",
     FeatureGate.QueryLogEnabledKey                       -> "true",
+    FeatureGate.ProfileRefreshKey                        -> "true",
     "spark.databricks.delta.stats.collect"               -> "true",
     "spark.databricks.delta.dataSkipping.numIndexedCols" -> "32",
     "spark.sql.files.openCostInBytes"                    -> "1"
@@ -22,13 +24,17 @@ class TextWindowReplaceCdfSpec extends IvmParitySpecBase("text-window-replace") 
   private val Lowest =
     s"(1, ${text("80")}, 1), (2, ${text("C3A9")}, 1), (3, ${text("C3A9")}, 2), (4, ${text("C3BC")}, 5)"
 
-  /** Refreshes `view` and tells whether it replaced partitions with REPLACE WHERE. */
+  /** Refreshes `view` and tells whether it replaced partitions by their keys. */
   private def replaced(view: String): Boolean = {
+    def located = RefreshProfileCatalog
+      .scanAll(spark)
+      .count(s => s.stepName == "window_located_overwrite" && s.detail.contains("outcome=replaced"))
+    val before = located
     RefreshSqlLogAsyncFlusher.awaitQuiescence(30000L)
     RefreshSqlLogCatalog.removeAll(spark)
     refreshMv(view)
     RefreshSqlLogAsyncFlusher.awaitQuiescence(30000L)
-    sql("SHOW OPENIVM QUERY LOG").collect().map(_.getString(9)).exists(_.contains("REPLACE WHERE"))
+    located > before || sql("SHOW OPENIVM QUERY LOG").collect().map(_.getString(9)).exists(_.contains("REPLACE WHERE"))
   }
 
   private def windowed(prefix: String, seed: String, filter: String = ""): (String, String) = {

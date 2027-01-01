@@ -264,8 +264,10 @@ class LocatedReplaceCdfSpec extends IvmParitySpecBase("located-replace") with Cd
     val moved =
       try refresh(view, body)
       finally spark.conf.unset(vectors)
-    moved.ran("_slice_merge") shouldBe true
-    moved.ran("_located_replace") shouldBe false
+    // A cluster copies the files of a target this small with one writer instead.
+    val local = spark.sparkContext.isLocal
+    moved.ran("_slice_merge") shouldBe local
+    moved.ran("_located_replace") shouldBe !local
   }
 
   it("matches a recompute over random batches of several commits, and so does a view that reads the feed") {

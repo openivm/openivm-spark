@@ -28,7 +28,9 @@ import org.openivm.spark.compiler.{
   SparkTimeTravelSql
 }
 
+import scala.jdk.CollectionConverters._
 import scala.util.Try
+import scala.util.control.NonFatal
 
 /**
  * "Cold DAG" registry for dry-run materialized views.
@@ -60,6 +62,9 @@ object DryRunMvRegistry {
   /** Stand-ins by the lower-cased catalog, database and table name they answer to. */
   private val standIns = new java.util.concurrent.ConcurrentHashMap[String, StandIn]()
 
+  // Why a stand-in could not be registered, by the same names.
+  private val failures = new java.util.concurrent.ConcurrentHashMap[String, Throwable]()
+
   // How many dry runs this thread is inside: only their analysis resolves stand-ins.
   private val dryRuns = new ThreadLocal[Integer] { override def initialValue(): Integer = 0 }
 
@@ -71,7 +76,7 @@ object DryRunMvRegistry {
   }
 
   /** Whether this thread is in a dry run that has stand-ins to read. */
-  private[commands] def active: Boolean = dryRuns.get > 0 && !standIns.isEmpty
+  private[commands] def active: Boolean = dryRuns.get > 0 && !(standIns.isEmpty && failures.isEmpty)
 
   private def key(spark: SparkSession, parts: Seq[String]): Option[(String, TableIdentifier)] = {
     val identifier = parts match {
@@ -86,11 +91,33 @@ object DryRunMvRegistry {
     }
   }
 
+  // The registered name `parts` spells: its exact name, else the only one that names the same lakehouse schema.
+  private def registered(
+      spark: SparkSession,
+      names: java.util.concurrent.ConcurrentHashMap[String, _],
+      parts: Seq[String]
+  ): Option[String] =
+    key(spark, parts).flatMap { case (exact, identifier) =>
+      if (names.containsKey(exact)) Some(exact)
+      else {
+        val table = identifier.table.toLowerCase(java.util.Locale.ROOT)
+        val same = names.keySet.asScala.toSeq.filter { name =>
+          val other = name.split('\u0000').toSeq
+          other.last == table && LakehouseRoots.sameLakehouseSchema(
+            spark,
+            identifier.catalog.toSeq ++ identifier.database,
+            other.init
+          )
+        }
+        if (same.size == 1) same.headOption else None
+      }
+    }
+
   /** Register `name`'s empty, schema-only output so downstream dry compiles
-    * resolve it as a source. Best-effort: a failure to register just means a
-    * later dry compile over this MV reports the usual "table or view not found"
-    * error. `keys` are the unique keys of its output. A name the catalog has is
-    * left as it is, and downstream dry compiles read that relation instead.
+    * resolve it as a source. A failure to register fails only a later dry
+    * compile over this MV, which reports it. `keys` are the unique keys of its
+    * output. A name the catalog has is left as it is, and downstream dry
+    * compiles read that relation instead.
     */
   def register(
       spark: SparkSession,
@@ -99,15 +126,18 @@ object DryRunMvRegistry {
       keys: => Seq[Seq[String]] = Seq.empty
   ): Unit = {
     if (schema.isEmpty || !FeatureGate.explainStandIns(spark)) return
+    val parts = name.catalog.toSeq ++ name.database.toSeq :+ name.table
     try
       if (!MvCatalog.relationExists(spark, MvCommandHelper.sqlIdent(name)))
-        key(spark, name.catalog.toSeq ++ name.database.toSeq :+ name.table).foreach { case (standIn, identifier) =>
+        key(spark, parts).foreach { case (standIn, identifier) =>
           val token = java.util.UUID.randomUUID().toString
           derivedKeys.put(token, keys)
           standIns.put(standIn, StandIn(identifier, schema, token))
+          failures.remove(standIn)
         }
     catch {
-      case _: Throwable => ()
+      case NonFatal(error) =>
+        Try(key(spark, parts)).toOption.flatten.foreach { case (name, _) => failures.put(name, error) }
     }
   }
 
@@ -115,29 +145,43 @@ object DryRunMvRegistry {
   private[commands] def standIn(spark: SparkSession, parts: Seq[String]): Option[LogicalPlan] =
     if (!active) None
     else
-      key(spark, parts).flatMap { case (name, _) => Option(standIns.get(name)) }.map { standIn =>
-        val table = CatalogTable(
-          identifier = standIn.identifier,
-          tableType = CatalogTableType.EXTERNAL,
-          storage = CatalogStorageFormat.empty,
-          schema = standIn.schema,
-          provider = Some("delta"),
-          properties = Map("delta.enableChangeDataFeed" -> "true", StubProperty -> standIn.token)
-        )
-        val relation = new BaseRelation with TableScan {
-          override val sqlContext: org.apache.spark.sql.SQLContext = spark.sqlContext
-          override def schema: StructType                          = standIn.schema
-          override def buildScan(): org.apache.spark.rdd.RDD[org.apache.spark.sql.Row] =
-            spark.sparkContext.emptyRDD[org.apache.spark.sql.Row]
+      registered(spark, standIns, parts)
+        .orElse {
+          registered(spark, failures, parts).foreach { name =>
+            throw new IllegalStateException(
+              s"EXPLAIN could not register an empty stand-in for ${parts.mkString(".")}, which this definition reads",
+              failures.get(name)
+            )
+          }
+          None
         }
-        LogicalRelation(relation).copy(catalogTable = Some(table))
-      }
+        .flatMap(name => Option(standIns.get(name)))
+        .map { standIn =>
+          val table = CatalogTable(
+            identifier = standIn.identifier,
+            tableType = CatalogTableType.EXTERNAL,
+            storage = CatalogStorageFormat.empty,
+            schema = standIn.schema,
+            provider = Some("delta"),
+            properties = Map("delta.enableChangeDataFeed" -> "true", StubProperty -> standIn.token)
+          )
+          val relation = new BaseRelation with TableScan {
+            override val sqlContext: org.apache.spark.sql.SQLContext = spark.sqlContext
+            override def schema: StructType                          = standIn.schema
+            override def buildScan(): org.apache.spark.rdd.RDD[org.apache.spark.sql.Row] =
+              spark.sparkContext.emptyRDD[org.apache.spark.sql.Row]
+          }
+          LogicalRelation(relation).copy(catalogTable = Some(table))
+        }
 
   /** Forgets the stand-in registered for `name`, which CREATE is about to give a relation. */
-  private[commands] def forget(spark: SparkSession, name: TableIdentifier): Unit =
-    key(spark, name.catalog.toSeq ++ name.database.toSeq :+ name.table).foreach { case (standIn, _) =>
-      Option(standIns.remove(standIn)).foreach(stub => derivedKeys.remove(stub.token))
+  private[commands] def forget(spark: SparkSession, name: TableIdentifier): Unit = {
+    val parts = name.catalog.toSeq ++ name.database.toSeq :+ name.table
+    registered(spark, standIns, parts).foreach { found =>
+      Option(standIns.remove(found)).foreach(stub => derivedKeys.remove(stub.token))
     }
+    registered(spark, failures, parts).foreach(failures.remove)
+  }
 
   /** The unique keys EXPLAIN derived for the stub with these table properties. */
   private[commands] def keys(properties: Map[String, String]): Option[Seq[Seq[String]]] =

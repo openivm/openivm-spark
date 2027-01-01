@@ -140,7 +140,7 @@ object LogInputs {
     val end     = StatementSnapshots.at(log, endInclusive)
     val columns = end.schema.fieldNames.toSeq.map(name => col(s"`${name.replace("`", "``")}`"))
     def rows(version: Long): DataFrame =
-      spark.read.format("delta").option("versionAsOf", version).load(log.dataPath.toString).select(columns: _*)
+      DeltaPaths.reader(spark).option("versionAsOf", version).load(log.dataPath.toString).select(columns: _*)
     val after  = rows(endInclusive)
     val before = if (startExclusive >= 0L) rows(startExclusive) else after.limit(0)
     def stamp(frame: DataFrame, kind: String): DataFrame =

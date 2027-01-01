@@ -347,12 +347,19 @@ private[commands] object WindowRankOne {
   // Plan the incoming ranks separately. Propagating every projected expression
   // through the winner join can expand constraints exponentially on wide views.
   def plannedCandidates(rows: DataFrame): DataFrame =
-    StreamingDatasetAccess.fromInternalRows(rows.sparkSession, rows.queryExecution.toRdd, rows.schema)
+    StreamingDatasetAccess.fromInternalRows(
+      rows.sparkSession,
+      org.apache.spark.sql.openivm.SparkSessionAccess.internalRows(rows),
+      rows.schema
+    )
 
   // A normal SQL cache references the target and is invalidated as soon as the
   // write commits. Keep only the changed rows for the tie check and the write.
   def withStagedChanges(rows: DataFrame, keyBudget: Long = 0L)(use: DataFrame => Unit): Unit = {
-    val staged = rows.queryExecution.toRdd.map(_.copy()).persist(org.apache.spark.storage.StorageLevel.MEMORY_AND_DISK)
+    val staged = org.apache.spark.sql.openivm.SparkSessionAccess
+      .internalRows(rows)
+      .map(_.copy())
+      .persist(org.apache.spark.storage.StorageLevel.MEMORY_AND_DISK)
     try {
       val held = StreamingDatasetAccess.fromInternalRows(rows.sparkSession, staged, rows.schema)
       if (keyBudget <= 0L) use(held)
@@ -363,6 +370,12 @@ private[commands] object WindowRankOne {
     } finally staged.unpersist()
   }
 
+  /** The number of staged `rows` and their bytes, in one pass. */
+  def stagedSize(rows: DataFrame): (Long, Long) =
+    org.apache.spark.sql.openivm.SparkSessionAccess.withSessionSettings(rows.sparkSession) {
+      rows.queryExecution.toRdd.map(row => (1L, rowBytes(row))).fold((0L, 0L))((a, b) => (a._1 + b._1, a._2 + b._2))
+    }
+
   def rowBytes(row: InternalRow): Long = row match {
     case r: UnsafeRow => r.getSizeInBytes.toLong
     case _            => 0L
@@ -372,7 +385,6 @@ private[commands] object WindowRankOne {
   // admit an extra stored row to the join, never an extra winner.
   def filterStored(stored: DataFrame, incoming: DataFrame, shape: Shape): DataFrame = {
     import org.apache.spark.sql.catalyst.expressions.{BloomFilterMightContain, ScalarSubquery, XxHash64}
-    import org.apache.spark.sql.catalyst.expressions.aggregate.BloomFilterAggregate
     import org.apache.spark.sql.catalyst.plans.logical.Aggregate
 
     val current                 = stored.queryExecution.analyzed
@@ -384,8 +396,10 @@ private[commands] object WindowRankOne {
       sourceKeys.size != shape.keys.size || targetKeys.size != shape.keys.size ||
       sourceKeys.map(_.dataType) != targetKeys.map(_.dataType)
     ) return stored
-    val bloom = new BloomFilterAggregate(new XxHash64(sourceKeys)).toAggregateExpression()
-    val sub   = ScalarSubquery(Aggregate(Nil, Seq(Alias(bloom, "openivm_rank_filter")()), batch))
+    val bloom = KeyFilter
+      .aggregate(stored.sparkSession.sessionState.conf, new XxHash64(sourceKeys))
+      .toAggregateExpression()
+    val sub = ScalarSubquery(Aggregate(Nil, Seq(Alias(bloom, "openivm_rank_filter")()), batch))
     StreamingDatasetAccess.ofRows(
       stored.sparkSession,
       Filter(BloomFilterMightContain(sub, new XxHash64(targetKeys)), current)
