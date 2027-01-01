@@ -107,9 +107,10 @@ private[commands] object StrictWindowBinding {
         require(hints.size <= 1, "Ambiguous STRICT window CREATE recovery")
         hints.headOption
     }
-    val authored       = saved.fold(submitted)(_.authored)
-    val StrictWindowOrder.Completion(sql, offsets, orders) = StrictWindowOrder.inspect(spark, authored, cmd.refreshPolicy, saved.map(_.offsets))
-    val hash           = RewriteLineage.sha256Utf8(sql)
+    val authored = saved.fold(submitted)(_.authored)
+    val StrictWindowOrder.Completion(sql, offsets, orders) =
+      StrictWindowOrder.inspect(spark, authored, cmd.refreshPolicy, saved.map(_.offsets))
+    val hash = RewriteLineage.sha256Utf8(sql)
     saved.foreach { b =>
       require(offsets == b.offsets && hash == b.resultHash, "Cannot reproduce the original STRICT window order")
     }
