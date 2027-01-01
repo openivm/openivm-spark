@@ -109,10 +109,10 @@ class DeltaSourceChangesSpec extends AnyFunSpec with BeforeAndAfterAll with Matc
         path.getFileSystem(delta.newDeltaHadoopConf()).create(path, false).close()
         AddFile(name, Map.empty, 0L, 0L, dataChange = true)
       }
-      val calls = new AtomicInteger()
+      val calls  = new AtomicInteger()
       val active = new AtomicInteger()
-      val peak = new AtomicInteger()
-      val ready = new CountDownLatch(64)
+      val peak   = new AtomicInteger()
+      val ready  = new CountDownLatch(64)
       ReplayCheckDisk.probe = _ => {
         calls.incrementAndGet()
         val n = active.incrementAndGet()
@@ -127,27 +127,29 @@ class DeltaSourceChangesSpec extends AnyFunSpec with BeforeAndAfterAll with Matc
         DeltaSourceChanges.verifyFiles(delta, files ++ files)
         calls.get() shouldBe files.size
         peak.get() shouldBe 64
-        val wrong = files.head.copy(size = 1L)
+        val wrong   = files.head.copy(size = 1L)
         val missing = files.last.copy(path = "probe-missing")
-        val later = new CountDownLatch(1)
+        val later   = new CountDownLatch(1)
         ReplayCheckDisk.probe = path => {
           if (path.getName == wrong.path) later.await(5, TimeUnit.SECONDS) shouldBe true
           else later.countDown()
         }
         val error = intercept[IllegalArgumentException](DeltaSourceChanges.verifyFiles(delta, Seq(wrong, missing)))
         error.getMessage shouldBe s"requirement failed: Invalid Delta replay file ${new Path(delta.dataPath, wrong.path)}"
-        intercept[FileNotFoundException](DeltaSourceChanges.verifyFiles(delta, Seq(missing, wrong))).getMessage should include(missing.path)
+        intercept[FileNotFoundException](
+          DeltaSourceChanges.verifyFiles(delta, Seq(missing, wrong))
+        ).getMessage should include(missing.path)
       } finally ReplayCheckDisk.probe = (_: Path) => ()
     }
 
     it("interrupts outstanding replay probes when the caller is interrupted") {
-      val delta = log(create("interrupted"))
-      val files = Seq("probe-first", "probe-second").map(name => AddFile(name, Map.empty, 0L, 0L, dataChange = true))
+      val delta   = log(create("interrupted"))
+      val files   = Seq("probe-first", "probe-second").map(name => AddFile(name, Map.empty, 0L, 0L, dataChange = true))
       val entered = new CountDownLatch(2)
       val stopped = new CountDownLatch(2)
       val release = new CountDownLatch(1)
-      val result = new java.util.concurrent.FutureTask[Unit](() => DeltaSourceChanges.verifyFiles(delta, files))
-      val caller = new Thread(result)
+      val result  = new java.util.concurrent.FutureTask[Unit](() => DeltaSourceChanges.verifyFiles(delta, files))
+      val caller  = new Thread(result)
       ReplayCheckDisk.probe = _ => {
         entered.countDown()
         try release.await()
@@ -157,7 +159,9 @@ class DeltaSourceChangesSpec extends AnyFunSpec with BeforeAndAfterAll with Matc
         caller.start()
         entered.await(5, TimeUnit.SECONDS) shouldBe true
         caller.interrupt()
-        intercept[java.util.concurrent.ExecutionException](result.get(5, TimeUnit.SECONDS)).getCause shouldBe a[InterruptedException]
+        intercept[java.util.concurrent.ExecutionException](result.get(5, TimeUnit.SECONDS)).getCause shouldBe a[
+          InterruptedException
+        ]
         stopped.await(5, TimeUnit.SECONDS) shouldBe true
       } finally {
         release.countDown()
