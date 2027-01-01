@@ -690,7 +690,7 @@ private[commands] final class UniqueKeys(
 
   // The view a reader names `identifier`, read without taking its state, once per check. Published views are listed
   // once per check.
-  private def publishedView(identifier: TableIdentifier): Option[MvMetadata] =
+  private def publishedView(identifier: TableIdentifier, analyzed: Option[LogicalRelation] = None): Option[MvMetadata] =
     memo.views.getOrElseUpdate(
       identifier, {
         def views = memo.published.getOrElse {
@@ -698,7 +698,7 @@ private[commands] final class UniqueKeys(
           memo.published = Some(listed)
           listed
         }
-        memo.read(MvCatalog.lookupPublishedRelation(spark, identifier, views)).flatten
+        memo.read(MvCatalog.lookupPublishedRelation(spark, identifier, views, analyzed)).flatten
       }
     )
 
@@ -819,8 +819,7 @@ private[commands] final class UniqueKeys(
       case relation: LogicalRelation =>
         relation.catalogTable
           .flatMap(table =>
-            upstream(table.identifier, relation.output)
-              .orElse(stub(table.properties, relation.output))
+            upstream(table.identifier, relation.output, Some(relation)).orElse(stub(table.properties, relation.output))
           )
           .fold[LogicalPlan](relation)(withKeys(relation, _))
       case relation: DataSourceV2Relation =>
@@ -1170,8 +1169,12 @@ private[commands] final class UniqueKeys(
   // Each upstream view's keys are derived once per check, the same whichever reader asks, however many views above it
   // read it. Another application may maintain an upstream view, so this reads what it published without claiming its
   // state.
-  private def upstream(identifier: TableIdentifier, output: Seq[Attribute]): Option[Seq[Seq[Attribute]]] = {
-    val keys = derived(identifier)
+  private def upstream(
+      identifier: TableIdentifier,
+      output: Seq[Attribute],
+      analyzed: Option[LogicalRelation] = None
+  ): Option[Seq[Seq[Attribute]]] = {
+    val keys = publishedView(identifier, analyzed).flatMap(_ => derived(identifier))
     (keys.toSeq.flatten ++ assumed.getOrElse(identifier, Nil)) match {
       case Nil => keys.map(resolve(_, output)).filter(_.nonEmpty)
       case all => Some(resolve(all, output)).filter(_.nonEmpty)

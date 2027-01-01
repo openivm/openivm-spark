@@ -123,7 +123,7 @@ private[spark] object StatementRelations {
     table.identifier.database.nonEmpty && table.identifier.catalog.forall(_.equalsIgnoreCase("spark_catalog"))
 
   /** The files of a Delta table read at its latest version. */
-  private def fileIndex(relation: LogicalRelation): Option[TahoeLogFileIndex] = relation.relation match {
+  private[common] def fileIndex(relation: LogicalRelation): Option[TahoeLogFileIndex] = relation.relation match {
     case files: HadoopFsRelation =>
       files.location match {
         case index: TahoeLogFileIndex if !index.isTimeTravelQuery => Some(index)
