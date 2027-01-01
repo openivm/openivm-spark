@@ -14,6 +14,7 @@ import org.openivm.spark.common.{
   ChangeBatch,
   ChangeWatermark,
   DeltaCommitClassifier,
+  DeltaSourcePolicy,
   DeltaTableVersion,
   MvMetadata,
   RewriteLineage,
