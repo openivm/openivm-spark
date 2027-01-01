@@ -145,7 +145,6 @@ class StrictWindowIdentitySpec extends IvmParitySpecBase("strict-window-identity
     val frozen  = meta.querySql
     val initial = DeltaTableVersion.requireSnapshot(spark, meta.location)
     sql("ALTER TABLE swi_evolve ADD COLUMNS (extra INT FIRST)")
-    sql("ALTER TABLE swi_evolve ALTER COLUMN v FIRST")
     sql("EXPLAIN CREATE MATERIALIZED VIEW " + tail).head().getString(0) should include("\"eligible\":true")
     sql("CREATE MATERIALIZED VIEW IF NOT EXISTS " + tail)
       .head()
@@ -153,6 +152,10 @@ class StrictWindowIdentitySpec extends IvmParitySpecBase("strict-window-identity
     sql("CREATE OR REPLACE MATERIALIZED VIEW " + tail)
     meta.querySql shouldBe frozen
     DeltaTableVersion.requireSnapshot(spark, meta.location).metadata.id shouldBe initial.metadata.id
+    sql("ALTER TABLE swi_evolve ALTER COLUMN v FIRST")
+    command("swi_evolve_mv", body).withCompletedWindowOrder(spark).originalQueryText shouldBe frozen
+    sql("CREATE OR REPLACE MATERIALIZED VIEW " + tail)
+    meta.querySql shouldBe frozen
     assertMvCorrect("swi_evolve_mv", "SELECT * FROM VALUES (1,1,2) v(k,t,v)")
   }
 
@@ -183,14 +186,17 @@ class StrictWindowIdentitySpec extends IvmParitySpecBase("strict-window-identity
   }
 
   it("keeps the same observable zero signs through an incremental and a full refresh on reversed input") {
-    sql("CREATE TABLE swi_zero (k INT, t INT, v STRING) USING DELTA")
+    sql("CREATE TABLE swi_zero (k INT, t INT, v STRING, s STRUCT<value:FLOAT>) USING DELTA")
     def write(rows: String): Unit = {
-      sql("INSERT OVERWRITE swi_zero SELECT /*+ COALESCE(1) */ * FROM VALUES " + rows + " z(k,t,v)")
+      sql(
+        "INSERT OVERWRITE swi_zero SELECT /*+ COALESCE(1) */ k,t,v,named_struct('value',cast(v AS FLOAT)) FROM VALUES " +
+          rows + " z(k,t,v)"
+      )
       ()
     }
     write("(1,1,'-0.0'),(1,1,'0.0'),(2,1,'-0.0'),(2,1,'0.0')")
     val body = "SELECT k,t,x,s FROM (SELECT *,row_number() OVER(PARTITION BY k ORDER BY t) rn FROM " +
-      "(SELECT k,t,IF(k=2,0D,cast(v AS DOUBLE)) x, named_struct('value',cast(v AS FLOAT)) s FROM swi_zero) z) r WHERE rn=1"
+      "(SELECT k,t,IF(k=2,cast(0 AS DOUBLE),cast(v AS DOUBLE)) x,s FROM swi_zero) z) r WHERE rn=1"
     sql("CREATE MATERIALIZED VIEW swi_zero_mv REFRESH POLICY INCREMENTAL STRICT AS " + body)
     def signs() =
       sql("SELECT k, CAST(x AS STRING), CAST(s.value AS STRING) FROM swi_zero_mv ORDER BY k").collect().toSeq
