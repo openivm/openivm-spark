@@ -1483,6 +1483,15 @@ recovery decisions rather than bypassing those proofs. Change images and
 their intercept cascades retain the original bytes. Retained appends keep
 their existing decoder.
 
+For a deterministic projection over one non-skipping, unmanaged Delta input,
+refresh can replace the view in one commit when changed-file actions retire
+all of the previous snapshot or at least 90% by file bytes. It evaluates the
+projection at the pinned new version without netting change images. The
+`delta_input_projection_overwrite` profile step records this path, including
+under `INCREMENTAL STRICT`. Downstream Delta CDF can contain a delete and
+insert for rows that did not change. Skipping inputs keep their existing
+accepted-row semantics.
+
 Single-source CDF windows partitioned by `STRING` also use the original
 bytes to identify changed partitions. Clocked event windows and ranked
 lookups with a projected timestamp use both raw images of non-skipping

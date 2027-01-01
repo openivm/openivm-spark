@@ -2031,7 +2031,8 @@ private[commands] object DeltaInputs extends Logging {
       replaced: Set[String] = Set.empty,
       // How the cut replays each input, for state a clock-window view keeps of its whole reads.
       policies: Map[String, MaintainedReads.Policy] = Map.empty,
-      preserveTarget: Boolean = false
+      preserveTarget: Boolean = false,
+      projectionOverwrite: Boolean = false
   )
 
   /** How a refresh read an input that a table replacement reset: as `feed`, the signed difference between the rows its
@@ -3054,6 +3055,17 @@ private[commands] object DeltaInputs extends Logging {
           .count() == sample.limit
       case _ => false
     }
+    val rewriteProjection = !resume && intervals.size == 1 && points.size == 1 &&
+      !points.head.rule.policy.skip && !points.head.rule.managed && captured.readsOnlySnapshots &&
+      program.proofQuery.isEmpty && checkWinner.isEmpty && (plan match {
+        case p: CalendarProjection.Projection => p.static && !p.frozen.exists(_.isInstanceOf[Union])
+        case _                                => false
+      }) && {
+        val batch = intervals.head
+        val to    = captured.sources.head
+        to.tableId == points.head.source.tableId &&
+        ReplacedInput.mostly(logs(batch.baseTable), batch.startVersionExclusive, batch.endVersionInclusive, spark)
+      }
     val changes =
       try {
         if (program.proofQuery.nonEmpty) {
@@ -3113,7 +3125,8 @@ private[commands] object DeltaInputs extends Logging {
                 )
               checked.getOrElse(
                 b.baseTable, {
-                  if (!sampleFull) inspect(verify = true)
+                  if (rewriteProjection) inspect(verify = false)
+                  else if (!sampleFull) inspect(verify = true)
                   else {
                     val actions = inspect(verify = false)
                     if (actions.overwrites.isEmpty && (actions.accepted.isEmpty || actions.insertOnly)) actions
@@ -3165,6 +3178,29 @@ private[commands] object DeltaInputs extends Logging {
       }
     }
     CommandConcurrencyInjection.maybePauseAfterRefreshCollect()
+    if (rewriteProjection) {
+      val before = points.head
+      val source = captured.sources.head
+      val change = changes(source.name)
+      val current =
+        before.copy(source = source, baseline = change.overwrites.lastOption.fold(before.baseline)(_.version))
+      val report = json.createObjectNode().put("definition", signature)
+      previousClock.fold(report.putNull("previous_clock_micros"))(report.put("previous_clock_micros", _))
+      report.putArray("sources").add(current.entry(view, before.source.version, Some(change)))
+      return Cut(
+        captured,
+        intervals,
+        Nil,
+        Map.empty,
+        insertOnly = false,
+        overwrite = false,
+        skipped = false,
+        cutJson.writeValueAsString(report),
+        Set.empty,
+        reconcileOwners = false,
+        projectionOverwrite = true
+      )
+    }
     program.plan match {
       case bounded: AnyRowsLimit =>
         require(!resume && points.size == 1 && captured.sources.size == 1, "Invalid bounded LIMIT cut")
