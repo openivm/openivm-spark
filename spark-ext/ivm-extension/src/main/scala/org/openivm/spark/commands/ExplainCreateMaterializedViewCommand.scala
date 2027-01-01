@@ -69,6 +69,12 @@ case class ExplainCreateMaterializedViewCommand(
 
   private def statement(spark: SparkSession): Seq[Row] = {
     LakehouseRoots.bind(spark, name, "Materialized view")
+    val completed = StrictWindowOrder.complete(spark, queryText, refreshPolicy)
+    if (completed != queryText) return copy(queryText = completed).preparedStatement(spark)
+    preparedStatement(spark)
+  }
+
+  private def preparedStatement(spark: SparkSession): Seq[Row] = {
     if (properties.contains(MvColumnContract.UniqueKeyProperty)) MvColumnContract.declaredKey(properties)
     // So does an output named as a column of a change data feed, and an invalid lookup or probe limit.
     PublicOutputNames.requireNoChangeFeedOutputs(spark, MvCommandHelper.sqlIdent(name), queryText)

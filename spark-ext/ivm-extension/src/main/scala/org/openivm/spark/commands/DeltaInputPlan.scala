@@ -498,8 +498,9 @@ object DeltaInputPlan {
   }
 
   private[commands] def inspect(spark: SparkSession, command: LogicalPlan): Option[Scope] = command match {
-    case c: CreateMaterializedViewCommand =>
-      LakehouseRoots.bind(spark, c.name, "Materialized view")
+    case create: CreateMaterializedViewCommand =>
+      LakehouseRoots.bind(spark, create.name, "Materialized view")
+      val c = create.withCompletedWindowOrder(spark)
       val options =
         if (c.sourceOptions.isEmpty) {
           if (c.inputDefaults) DeltaInputs.implicitDeclarations(spark, c) else Nil

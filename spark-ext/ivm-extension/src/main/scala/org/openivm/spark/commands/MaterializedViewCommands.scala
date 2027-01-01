@@ -5054,10 +5054,20 @@ case class CreateMaterializedViewCommand(
       }
     }
 
+  private[commands] def withCompletedWindowOrder(spark: SparkSession): CreateMaterializedViewCommand = {
+    val completed = StrictWindowOrder.complete(spark, originalQueryText, refreshPolicy)
+    if (completed == originalQueryText || MvCatalog.lookupReadOnly(spark, name).exists(_.querySql == originalQueryText)) this
+    else copy(query = spark.sessionState.sqlParser.parsePlan(completed), originalQueryText = completed)
+  }
+
   private def statement(spark: SparkSession): Seq[Row] = {
     val began = System.currentTimeMillis()
     LakehouseRoots.bind(spark, name, "Materialized view")
     OpenIvmStateSync.checkWriter(spark)
+    withCompletedWindowOrder(spark).preparedStatement(spark, began)
+  }
+
+  private def preparedStatement(spark: SparkSession, began: Long): Seq[Row] = {
     // A statement may name a view the way a managed lakehouse reports it; act on the name its row was published with.
     val warmCandidate = ifNotExists && !orReplace && replacing.isEmpty && sourceOptions.isEmpty && inputDefaults &&
       properties.get(MaterializedViewLifecycle.QueryHashKey).exists(_.nonEmpty) &&
