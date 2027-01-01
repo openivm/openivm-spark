@@ -3856,6 +3856,10 @@ private[commands] object MvCommandHelper {
       dataIdent == name || !fs.exists(log) || holdsFile(log) ||
       MvCatalog.list(spark).exists(meta => qualified(new Path(meta.location)) == qualified(path))
     ) return None
+    require(
+      !ReservedCreate.hasAttempt(spark, name, location),
+      s"A skipped-input CREATE attempt already reserved $location; keeping its files"
+    )
     // An unreadable catalog drops nothing; removing the folder alone deregisters it in a lakehouse.
     val registered = Try(registeredCatalogEntry(spark, dataIdent)).getOrElse(None)
     val ours = registered.forall { entry =>
