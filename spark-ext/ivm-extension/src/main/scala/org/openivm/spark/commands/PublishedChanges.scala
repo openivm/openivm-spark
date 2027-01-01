@@ -46,22 +46,24 @@ private[commands] object PublishedChanges {
       conf.getConf(DeltaSQLConf.DELTA_IDEMPOTENT_DML_TXN_APP_ID).nonEmpty ||
       conf.getConf(DeltaSQLConf.DELTA_IDEMPOTENT_DML_TXN_VERSION).nonEmpty
     ) return false
-    val committed = log.withNewTransaction(None) { txn =>
-      require(
-        txn.snapshot.version == head.version && meta.properties
-          .get(MvMetadata.TargetDeltaTableIdKey)
-          .contains(txn.metadata.id),
-        "Calendar target changed after its rows were selected"
-      )
-      txn.readWholeTable()
-      val stored  = scope(LocatedReplace.read(spark, meta.location, head))
-      val changes = reconcile(spark, txn, schema, stored, difference(current, stored), explicitCdf = true)
-      if (changes.nonEmpty) {
-        val mode = if (changes.exists(_.isInstanceOf[AddCDCFile])) SaveMode.Overwrite else SaveMode.Append
-        val tag  = DeltaCommitClassifier.tagged(spark, DeltaCommitClassifier.WindowCdfCommit)
-        txn.commit(changes, DeltaOperations.Write(mode, Some(Nil), userMetadata = Some(tag)))
-        true
-      } else false
+    val committed = RefreshProfile.timeActiveStep("calendar_exact_publication") {
+      log.withNewTransaction(None) { txn =>
+        require(
+          txn.snapshot.version == head.version && meta.properties
+            .get(MvMetadata.TargetDeltaTableIdKey)
+            .contains(txn.metadata.id),
+          "Calendar target changed after its rows were selected"
+        )
+        txn.readWholeTable()
+        val stored  = scope(LocatedReplace.read(spark, meta.location, head))
+        val changes = reconcile(spark, txn, schema, stored, difference(current, stored), explicitCdf = true)
+        if (changes.nonEmpty) {
+          val mode = if (changes.exists(_.isInstanceOf[AddCDCFile])) SaveMode.Overwrite else SaveMode.Append
+          val tag  = DeltaCommitClassifier.tagged(spark, DeltaCommitClassifier.WindowCdfCommit)
+          txn.commit(changes, DeltaOperations.Write(mode, Some(Nil), userMetadata = Some(tag)))
+          true
+        } else false
+      }
     }
     if (committed) spark.catalog.refreshByPath(meta.location)
     true
@@ -124,7 +126,7 @@ private[commands] object PublishedChanges {
           txn.trackFilesRead(tracked)
           tracked
         } else txn.filterFiles()
-        val vectors = canVectorize && files.forall(_.numPhysicalRecords.nonEmpty)
+        val vectors = canVectorize && (explicitCdf || files.forall(_.numPhysicalRecords.nonEmpty))
         val key     = struct(schema.fields.toSeq.map(CdfNetChangeGrouping.key): _*)
         val removed = net.filter(col(SignColumn) < 0).select(key.as("removedKey"), (-col(SignColumn)).as("copies"))
         val located = stored.select(
