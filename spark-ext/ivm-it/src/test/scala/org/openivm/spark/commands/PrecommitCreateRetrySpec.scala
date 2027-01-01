@@ -2,13 +2,14 @@ package org.openivm.spark.commands
 
 import java.io.IOException
 import java.nio.file.{Path, Paths}
+import java.util.UUID
 
 import org.apache.hadoop.fs.{Path => HadoopPath}
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.openivm.spark.common.{DeltaTableVersion, LakehouseRoots, MvCatalog}
 import org.openivm.spark.common.rocksdb.{OpenIvmStateSync, StateSyncWriterLeaseSpec}
-import org.openivm.spark.streaming.StreamingPathFault
+import org.openivm.spark.streaming.{StreamingDependencyWitness, StreamingPathFault, StreamingTableDefinition}
 
 private[commands] object PrecommitCreateStop {
   val source    = "default.pc781_source"
@@ -34,7 +35,16 @@ private[commands] object PrecommitCreateStop {
     val spark = ColdCreateProof.start(root, 0)
     tables(spark, root)
     setup(spark)
-    beforeZero(spark, aggDdl)(Runtime.getRuntime.halt(73))
+    if (args.drop(1).sameElements(Array("owner"))) {
+      val path = new HadoopPath(MvCommandHelper.mvLocation(spark, MvCommandHelper.dataTableId(aggregate)))
+      val dir  = new HadoopPath(path, "_openivm-streaming-children-v1").toUri.getPath
+      StreamingPathFault.install(spark)
+      StreamingPathFault.failNextRename { destination =>
+        if (destination.startsWith(s"$dir/owner-")) Runtime.getRuntime.halt(73)
+        false
+      }
+      spark.sql(aggDdl).collect()
+    } else beforeZero(spark, aggDdl)(Runtime.getRuntime.halt(73))
   }
 }
 
@@ -56,6 +66,54 @@ class PrecommitCreateRetrySpec extends ColdCreateProofFixture {
       spark.sql(aggDdl).collect()
       sameBag(spark.table(aggView), spark.sql(aggQuery))
       spark.sql(s"INSERT INTO $source VALUES (2, 9)")
+      spark.sql(s"REFRESH MATERIALIZED VIEW $aggView").collect()
+      sameBag(spark.table(aggView), spark.sql(aggQuery))
+    }
+  }
+
+  it("finishes the original grouped CREATE after the driver stops before its owner marker rename") {
+    val directory = root("owner-rename")
+    stopDriver(directory, "org.openivm.spark.commands.PrecommitCreateStop", "owner")
+    StateSyncWriterLeaseSpec.awaitExpiry(directory.resolve("sync"))
+    session(directory, 1) { spark =>
+      tables(spark, directory)
+      val target = MvCommandHelper.mvLocation(spark, MvCommandHelper.dataTableId(aggregate))
+      val cut    = DeltaTableVersion.requireSnapshot(spark, target)
+      val id     = cut.metadata.id
+      val owner  = "owner-" + StreamingTableDefinition.sha256(id)
+      val dir    = new HadoopPath(target, "_openivm-streaming-children-v1")
+      val fs     = dir.getFileSystem(spark.sessionState.newHadoopConf())
+      val files  = fs.listStatus(dir)
+      files.length shouldBe 1
+      files.head.getPath.getName should startWith(s".$owner.")
+      files.head.getLen shouldBe 0L
+      cut.version shouldBe 0L
+      def uncertified =
+        StreamingDependencyWitness.uncertifiedMaterializedCreate(spark, target, id, cut.metadata.configuration)
+      uncertified shouldBe true
+      val attempt = UUID.randomUUID()
+      val foreign = StreamingTableDefinition.sha256(attempt.toString)
+      for (
+        (name, bytes) <- Seq(
+          s"child-$foreign"               -> 0,
+          s".owner-$foreign.$attempt.tmp" -> 0,
+          s".$owner.invalid.tmp"          -> 0,
+          s".$owner.$attempt.tmp"         -> 1
+        )
+      ) {
+        val other = new HadoopPath(dir, name)
+        val out   = fs.create(other, false)
+        try out.write(new Array[Byte](bytes))
+        finally out.close()
+        try uncertified shouldBe false
+        finally fs.delete(other, false) shouldBe true
+      }
+      spark.sql(aggDdl).collect()
+      val restored = DeltaTableVersion.requireSnapshot(spark, target)
+      (restored.metadata.id, restored.version) shouldBe ((id, cut.version))
+      fs.getFileStatus(new HadoopPath(dir, owner)).getLen shouldBe 0L
+      sameBag(spark.table(aggView), spark.sql(aggQuery))
+      spark.sql(s"INSERT INTO $source VALUES (1, 2), (2, 9)")
       spark.sql(s"REFRESH MATERIALIZED VIEW $aggView").collect()
       sameBag(spark.table(aggView), spark.sql(aggQuery))
     }

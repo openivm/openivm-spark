@@ -2576,6 +2576,11 @@ Abandoned
 temporary files or partial final proofs never authorize recovery: an incomplete
 final proof can fall back only to the exact matching durable precommit evidence.
 A complete mismatched final proof still refuses.
+If the driver stopped before renaming the first dependency owner marker, an
+empty temporary file written for that exact Delta generation does not prevent
+the original CREATE from finishing. The temporary is not an ownership proof:
+the original CREATE receipts are still required, and a child marker, another
+generation's owner, or an unfamiliar file prevents first certification.
 If a recorded CREATE attempt has lost its Delta history, its surviving files are
 kept and the retry refuses rather than treating them as an uncommitted load.
 Retiring a known Delta generation during DROP or replacement also retires its
