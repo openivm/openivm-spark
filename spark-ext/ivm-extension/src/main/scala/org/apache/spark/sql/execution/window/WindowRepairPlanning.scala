@@ -20,7 +20,7 @@ class WindowRepairPlanning(session: SparkSession) extends ColumnarRule {
                   case SpecifiedWindowFrame(_, start, UnboundedFollowing) => start != UnboundedPreceding
                   case _                                                  => false
                 }) =>
-            RepairWindowExec(w.windowExpression, w.partitionSpec, w.orderSpec, w.child, w.requiredChildDistribution)
+            RepairWindowExec(w.windowExpression, w.partitionSpec, w.orderSpec, w.child)(w.requiredChildDistribution)
         }
   }
 }

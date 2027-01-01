@@ -91,4 +91,19 @@ class WindowRepairSpillCdfSpec extends IvmParitySpecBase("window-repair-spill") 
       baseline.exceptAll(output).count() shouldBe 0L
     }
   }
+
+  it("reuses the exchange above a repeated keyed repair") {
+    val query =
+      """WITH w AS (SELECT /*+ REPARTITION(4, n) */ id, row_number() OVER (PARTITION BY id%3 ORDER BY id) n
+        | FROM range(0, 64, 1, 2))
+        | SELECT * FROM w UNION ALL SELECT * FROM w""".stripMargin
+    val native = spark.sql(query).queryExecution.executedPlan
+    native.collect { case w: WindowExec => w } should have size 1
+    WindowRepairPlanning.scoped(spark, ranked = true) {
+      val repaired = spark.sql(query).queryExecution.executedPlan
+      withClue(repaired.treeString) {
+        repaired.collect { case w: RepairWindowExec => w } should have size 1
+      }
+    }
+  }
 }
