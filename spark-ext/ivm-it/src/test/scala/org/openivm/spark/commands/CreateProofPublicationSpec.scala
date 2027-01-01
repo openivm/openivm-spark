@@ -252,10 +252,10 @@ abstract class CreateProofAdoptionFixture extends ColdCreateProofFixture {
         }
         if (spark.version.startsWith("4.1.")) {
           val setting = "spark.sql.collation.allowInMapKeys"
-          spark.conf.get(setting) shouldBe "false"
-          spark.conf.set(setting, "true")
-          try intercept[OpenIvmCreateNotAdoptedException](spark.sql(declaration(directory, skipping)).collect())
-          finally spark.conf.set(setting, "false")
+          spark.conf.getOption(setting).foreach(_ shouldBe "false")
+          MvCommandHelper.withSessionConf(spark, Map(setting -> "true")) {
+            intercept[OpenIvmCreateNotAdoptedException](spark.sql(declaration(directory, skipping)).collect())
+          }
         }
         spark.sql(declaration(directory, skipping = skipping)).collect()
         val after = DeltaTableVersion.requireSnapshot(spark, location)
