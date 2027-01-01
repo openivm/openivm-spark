@@ -28,6 +28,7 @@ import org.apache.spark.sql.catalyst.expressions.{
   Alias,
   Attribute,
   AttributeReference,
+  AttributeSet,
   BinaryComparison,
   CaseWhen,
   Cast,
@@ -987,6 +988,44 @@ private[spark] object SparkExpressionPrepass {
     def sourceSpan(expr: Expression): Option[(Int, Int)] =
       for (start <- expr.origin.startIndex; stop <- expr.origin.stopIndex) yield (start, stop)
 
+    // References to the same CTE can have fresh ExprIds (e.g. a self join). Map each reader's
+    // resolved attributes back by ordinal. Unknown operators may observe the entire row.
+    lazy val unreadProjections = analyzedPlan
+      .collect {
+        case root: WithCTE if root.resolved =>
+          val demanded = mutable.Map.empty[Long, Set[Int]]
+          def visit(plan: LogicalPlan, needed: AttributeSet): Unit = {
+            plan.subqueries.foreach(q => visit(q, q.outputSet))
+            plan match {
+              case ref: CTERelationRef =>
+                val used = ref.output.indices.filter(i => needed.contains(ref.output(i)))
+                demanded.update(ref.cteId, demanded.getOrElse(ref.cteId, Set.empty[Int]) ++ used)
+              case _ if plan.subqueries.nonEmpty => plan.children.foreach(child => visit(child, child.outputSet))
+              case _: Project | _: Aggregate =>
+                plan.children.foreach(child => visit(child, plan.references))
+              case _: SubqueryAlias | _: Filter | _: Join =>
+                val used = needed ++ plan.references
+                plan.children.foreach(child => visit(child, used))
+              case _ => plan.children.foreach(child => visit(child, child.outputSet))
+            }
+          }
+          visit(root, root.outputSet)
+          root.cteDefs.flatMap { definition =>
+            def projections(plan: LogicalPlan): Seq[Alias] = plan match {
+              case a: SubqueryAlias => projections(a.child)
+              case p: Project       => p.projectList.collect { case a: Alias => a }
+              case _                => Nil
+            }
+            demanded.get(definition.id).toSeq.flatMap { used =>
+              val required = definition.output.zipWithIndex.collect { case (a, i) if used(i) => a.exprId }.toSet
+              projections(definition.child)
+                .filter(a => !required(a.exprId) && a.origin.sqlText.contains(originalSql))
+                .flatMap(sourceSpan)
+            }
+          }.toSet
+      }
+      .getOrElse(Set.empty[(Int, Int)])
+
     def decimalArithmetic(expr: Expression): Option[DecimalArithmetic] =
       sourceSpan(expr).flatMap(decimalAnalysis.arithmetic.get)
 
@@ -1289,7 +1328,7 @@ private[spark] object SparkExpressionPrepass {
 
     var nextScope    = 0
     val visitedPlans = new java.util.IdentityHashMap[LogicalPlan, java.lang.Boolean]()
-    // Markers inside a CTE the definition never reads may be absent from what the native compiler emits.
+    // The native compiler may omit an unread CTE or prune individual projections.
     val unreadDefinitions = unreadCtes(parsed)
     val unreadScopes      = mutable.Set.empty[Int]
 
@@ -2098,7 +2137,19 @@ private[spark] object SparkExpressionPrepass {
           }
           lateral match {
             case Some(edit) => lateralGenerators.update(edit.span, edit)
-            case None       => plan.expressions.foreach(expr => expressions(expr, scope))
+            case None       =>
+              // Both marker caches use scope. Never share a prunable occurrence with a required one.
+              lazy val optionalScope = {
+                val id = nextScope
+                nextScope += 1
+                unreadScopes += id
+                id
+              }
+              plan.expressions.foreach {
+                case a: Alias if sourceSpan(a).exists(unreadProjections.contains) =>
+                  expressions(a, optionalScope)
+                case expr => expressions(expr, scope)
+              }
           }
         }
         plan.children.foreach(child => plans(child, childStar))
