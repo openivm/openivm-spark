@@ -585,7 +585,9 @@ class CalendarKeyedCdfSpec extends IvmParitySpecBase("calendar-keyed") with CdfM
       val files  = countStep("clock_file_replacement")
       refreshMv("timed_view")
       (countStep("clocked_slice_carry") - before) shouldBe (if (clockOnly) 0 else 1)
-      if (!clockOnly && spark.version.startsWith("4.")) countStep("clock_file_replacement") shouldBe files + 1
+      // Only a local session replaces the files from their list.
+      val listed = !clockOnly && spark.version.startsWith("4.") && spark.sparkContext.isLocal
+      if (listed) countStep("clock_file_replacement") shouldBe files + 1
       val meta = MvCatalog.lookup(spark, id).get
       mvDataVersion("timed_view") shouldBe start + 1
       meta.properties.contains(ForwardedClock.Property) shouldBe clockOnly
