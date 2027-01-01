@@ -5293,29 +5293,33 @@ object SparkRefreshRewriter {
     val whereRe = ("(?is)^\\s*DELETE\\s+FROM\\s+" + java.util.regex.Pattern.quote(mvRef) +
       "(?:\\s+AS\\s+(openivm_target))?\\s+WHERE\\s+(.+?)\\s*;?\\s*$").r
     val header = whereRe.findFirstMatchIn(s)
-    header match {
-      case Some(h) if h.group(1) != null =>
-        // BuildNullSafeKeyMembership emits IN plus a NULL probe against the same keys.
-        // Only lower a complete disjunction. An unmatched arm must never be dropped.
-        val clauses = splitTopLevelOr(h.group(2).trim)
-        val merges = clauses.collect {
-          case NullSafePartitionMembership(target, key, source)
-              if !source.startsWith("(") || findMatchingCloseParen(source, 0) == source.length - 1 =>
-            s"""|MERGE INTO $mvRef AS v
-                |USING $source AS d
-                |ON d.$key <=> v.$target
-                |WHEN MATCHED THEN DELETE""".stripMargin
-        }
-        if (merges.size == clauses.size) merges else Seq(s)
-      case _ =>
-        val nullSafe = rewriteDeleteInAsMerge(s, mvRef, nullSafeOnly = true)
-        if (nullSafe.nonEmpty) nullSafe
-        else
-          header.fold(Seq(s)) { h =>
+    // BuildNullSafeKeyMembership emits IN plus a NULL probe against the same keys.
+    // Only lower a complete disjunction. An unmatched arm must never be dropped.
+    val native = header.filter(_.group(1) != null).fold(Seq.empty[String]) { h =>
+      val clauses = splitTopLevelOr(h.group(2).trim)
+      val merges = clauses.collect {
+        case NullSafePartitionMembership(target, key, source)
+            if !source.startsWith("(") || findMatchingCloseParen(source, 0) == source.length - 1 =>
+          s"""|MERGE INTO $mvRef AS v
+              |USING $source AS d
+              |ON d.$key <=> v.$target
+              |WHEN MATCHED THEN DELETE""".stripMargin
+      }
+      if (merges.size == clauses.size) merges else Nil
+    }
+    if (native.nonEmpty) native
+    else {
+      // Other spellings of the same membership, as the native path misses them, lower here.
+      val nullSafe = rewriteDeleteInAsMerge(s, mvRef, nullSafeOnly = true)
+      if (nullSafe.nonEmpty) nullSafe
+      else
+        header match {
+          case Some(h) if h.group(1) == null =>
             val clauses = splitTopLevelOr(h.group(2).trim)
             val merges  = clauses.flatMap(clause => inClauseToMerge(clause.trim, mvRef))
             if (merges.size == clauses.size && merges.nonEmpty) merges else Seq(s)
-          }
+          case _ => Seq(s)
+        }
     }
   }
 
