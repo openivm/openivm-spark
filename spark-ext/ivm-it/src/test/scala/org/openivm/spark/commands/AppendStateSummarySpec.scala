@@ -151,6 +151,31 @@ class AppendStateSummarySpec extends IvmParitySpecBase("append-state-summary") w
     }
   }
 
+  it("keeps target reads flat across dense replacements from warm summaries") {
+    val table = "apss_dense"
+    val view  = "apss_dense_current"
+    sql(s"CREATE TABLE $table $machines USING DELTA")
+    report(Seq(table), 0L, 4096L, 1024, "id", "id % 13")
+    create(view, current(s"$table $options", tagged = true))
+    report(Seq(table), 4096L, 5120L, 1024, "id", "id % 13")
+    summaries(refresh(view)) shouldBe Seq.fill(3)("rebuilt:no_state")
+    val reads = (0 until 3).map { day =>
+      val from = 5120L + day * 1024L
+      report(Seq(table), from, from + 1024L, 1024, "id", "id % 13")
+      val before = mvDataVersion(view)
+      val read   = rowsRead { summaries(refresh(view)) shouldBe Seq.fill(3)("updated") }
+      assertMvCorrect(view, current(table, tagged = true))
+      spark.read
+        .format("delta")
+        .option("readChangeFeed", "true")
+        .option("startingVersion", before + 1L)
+        .load(mvDataLocation(view))
+        .count() shouldBe 2048L
+      read
+    }
+    withClue(s"warm refresh input rows: $reads")(reads.max - reads.min should be < 512L)
+  }
+
   it("keeps the earliest row per key of a MIN_BY") {
     sql("CREATE TABLE apss_first (k STRING, at BIGINT, v STRING) USING DELTA")
     sql("INSERT INTO apss_first VALUES ('a', 5, 'x'), ('a', 3, 'y'), ('b', 9, 'z'), (NULL, 1, 'n')").collect()
