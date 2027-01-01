@@ -2956,7 +2956,10 @@ responses such as HTTP 503, it retries only that read, not the load, after
 0.5, 1 and 1.5 seconds. A missing or unreadable ID still prevents publication.
 
 With required (`NOT NULL`) columns, the first Delta commit declares the schema
-before the initial rows are written. If the driver stops, rerun the same CREATE.
+before the initial rows are written. A first CREATE refuses a managed table
+folder that contains files but has no Delta log, whether the folder is for the
+public table or for a separate backing table. Failure cleanup does not remove
+files that arrive there during CREATE. If the driver stops, rerun the same CREATE.
 For a proved, unpublished CDF load, the retry can seal an already committed
 append without rewriting it. If only the empty declaration committed, it can
 instead replay the original input snapshots and recorded clock, committing the
@@ -2969,8 +2972,8 @@ A managed lakehouse such as Fabric registers every table folder that holds a
 therefore leaves the view's backing table registered over a log without a commit
 (an empty `_delta_log`, possibly with an empty `_staged_commits`), next to any
 table format conversion output OneLake writes under `metadata/`. Every read of
-that table fails. The next CREATE of the view, such as dbt's `CREATE
-MATERIALIZED VIEW IF NOT EXISTS`, removes the location, drops the registration
+that table fails. For a view without required columns, the next CREATE, such as
+dbt's `CREATE MATERIALIZED VIEW IF NOT EXISTS`, removes the location, drops the registration
 when it is a Delta table at exactly that location, logs a warning that names
 what it removed and builds the view. It reads the registration from the
 metastore only, because resolving the table fails. A log that holds any file (a

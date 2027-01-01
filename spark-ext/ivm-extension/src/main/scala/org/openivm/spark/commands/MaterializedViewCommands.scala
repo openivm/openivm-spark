@@ -6577,7 +6577,15 @@ case class CreateMaterializedViewCommand(
         "Unmarked skipped-input CREATE location"
       )
     }
-    if (!replacingTarget && archived.isEmpty && recovery.isEmpty && !skipCreate)
+    val managedRoot = LakehouseRoots.managedTablesRoot(spark, dataIdent.database)
+    val managedDeclaration = managedRoot.nonEmpty && requiredColumns.nonEmpty &&
+      !replacingTarget && archived.isEmpty && recovery.isEmpty
+    if (managedDeclaration && !DeltaTable.isDeltaTable(spark, dataLocation))
+      require(
+        ReservedCreate.emptyTarget(spark, new Path(dataLocation)),
+        s"Managed CREATE destination is occupied: $dataLocation"
+      )
+    if (!replacingTarget && archived.isEmpty && recovery.isEmpty && !skipCreate && !managedDeclaration)
       reclaimUncommittedCreate(spark, name, dataIdent, dataLocation).foreach { reclaimed =>
         logWarning(
           s"[openivm] CREATE of ${sqlIdent(name)} removed $reclaimed, which an interrupted CREATE left at " +
@@ -7312,8 +7320,9 @@ case class CreateMaterializedViewCommand(
       val tblProps = renderTableProperties(dataTableProps)
       if (tblProps.nonEmpty) s"TBLPROPERTIES (${tblProps.mkString(", ")}) " else ""
     }
-    val managedRoot       = LakehouseRoots.managedTablesRoot(spark, dataIdent.database)
-    val managedDataTarget = managedRoot.filterNot(_ => inPlace).map(_ => dataIdent)
+    // Use a Delta path declaration for the first constrained load. Delta checks a nonempty
+    // non-table path at declaration time; the managed name is only registered after the seal.
+    val managedDataTarget = managedRoot.filterNot(_ => inPlace || managedDeclaration).map(_ => dataIdent)
     // A lakehouse discovers the public name as soon as the first _delta_log directory appears, even
     // if the job is cancelled before version zero. Keep the unnamed CTAS outside Tables until it has
     // a verified commit. Recovery of a previously committed initial load still reads the public path.
@@ -7372,7 +7381,7 @@ case class CreateMaterializedViewCommand(
     // forensics — trades_history failed 24× over 87 minutes because the
     // location had non-Delta Parquet from a prior partial write).
     profile.timeStep("create_cleanup_stale_location") {
-      if (!skipCreate) stagedLoad match {
+      if (!skipCreate && !managedDeclaration) stagedLoad match {
         case None => cleanupStaleMvLocation(spark, dataLocation)
         case Some(staged) =>
           ManagedCreateResidue.release(spark, dataIdent, new Path(dataLocation), staged)
@@ -7432,13 +7441,15 @@ case class CreateMaterializedViewCommand(
       }
       target.metadata.id -> target.version
     }
-    val rollbackOwnedArtifactsOnFailure = !preexistingCatalogRegistration && !preexistingDeltaPath
-    var failedManagedLoad               = Option.empty[Throwable]
-    var dataWriteMs                     = 0L
-    var dataWriteDetail                 = ""
-    var catalogPublicationMs            = 0L
-    var reusedDeltaPath                 = false
-    var committedStaticSettings         = staticSettings
+    // Even an initially absent managed destination can now contain files that we did not write.
+    val rollbackOwnedArtifactsOnFailure =
+      !preexistingCatalogRegistration && !preexistingDeltaPath && !managedDeclaration
+    var failedManagedLoad       = Option.empty[Throwable]
+    var dataWriteMs             = 0L
+    var dataWriteDetail         = ""
+    var catalogPublicationMs    = 0L
+    var reusedDeltaPath         = false
+    var committedStaticSettings = staticSettings
     // Delta identity of the backing table this operation actually wrote, used
     // to prove the catalog registration resolved to that exact table.
     var writtenDataTableId: Option[String] = None
