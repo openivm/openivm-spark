@@ -10,6 +10,7 @@ import org.apache.spark.sql.catalyst.expressions.{
   AttributeMap,
   AttributeSet,
   Expression,
+  Literal,
   Or,
   OuterReference,
   PredicateHelper,
@@ -26,6 +27,8 @@ import org.apache.spark.sql.catalyst.plans.logical.{
   LocalRelation,
   LogicalPlan,
   Project,
+  SetOperation,
+  Union,
   Window,
   WithCTE
 }
@@ -95,6 +98,8 @@ private[spark] object SharedCtes extends PredicateHelper {
     val output = w.cteDefs.map(d => d.id -> d.output).toMap
     // Per chosen definition, the filter at each of its references: None where a reference can use every row.
     val sites = mutable.Map.empty[Long, List[Option[Expression]]].withDefaultValue(Nil)
+    // Per chosen definition, the positions of the columns some reference reads.
+    val columns = mutable.Map.empty[Long, Set[Int]].withDefaultValue(Set.empty)
     def restrict(d: CTERelationDef): LogicalPlan =
       if (sites(d.id).exists(_.isEmpty)) d.child
       else sites(d.id).flatten.reduceOption(Or).fold(d.child)(Filter(_, d.child))
@@ -116,9 +121,21 @@ private[spark] object SharedCtes extends PredicateHelper {
         case _             => None
       }
       val nodes = optimized.collectWithSubqueries { case p => p }
-      (optimized +: nodes.flatMap(_.subqueries)).flatMap(holder).foreach { case (id, _) => sites(id) ::= None }
+      val roots = optimized +: nodes.flatMap(_.subqueries)
+      // What a plan reads: references, its outputs, and whole inputs that set operations match by position.
+      val read = AttributeSet(nodes.flatMap(_.references) ++ roots.flatMap(_.output) ++ nodes.flatMap {
+        case s @ (_: Union | _: SetOperation) => s.children.flatMap(_.output)
+        case _                                => Nil
+      })
+      def reads(id: Long, leaf: LogicalRDD): Unit =
+        columns(id) = columns(id) ++ leaf.output.indices.filter(i => read.contains(leaf.output(i)))
+      roots.flatMap(holder).foreach { case (id, leaf) =>
+        sites(id) ::= None
+        reads(id, leaf)
+      }
       nodes.foreach { parent =>
         parent.children.flatMap(holder).foreach { case (id, leaf) =>
+          reads(id, leaf)
           sites(id) ::= (parent match {
             case Filter(condition, _) => usable(condition, leaf.output, output(id))
             case _                    => None
@@ -138,7 +155,7 @@ private[spark] object SharedCtes extends PredicateHelper {
     w.cteDefs.foreach { d =>
       current(d.id) =
         if (chosen(d.id) && sites(d.id).nonEmpty)
-          d.copy(child = stage(spark, restrict(d), d.output, needed(d.child, current), staged))
+          d.copy(child = stage(spark, restrict(d), d.output, columns(d.id), needed(d.child, current), staged))
         else d
     }
     w.copy(cteDefs = current.values.toSeq)
@@ -167,27 +184,36 @@ private[spark] object SharedCtes extends PredicateHelper {
     defs.values.filter(d => found(d.id)).toSeq
   }
 
+  // Only the columns some reference reads are evaluated, as in Spark's plan; a null stands in for each other one.
   // Rows small enough to broadcast become a local relation, which carries its size; others read the persisted rows.
   private def stage(
       spark: SparkSession,
       body: LogicalPlan,
       output: Seq[Attribute],
+      read: Set[Int],
       defs: Seq[CTERelationDef],
       staged: mutable.Buffer[RDD[InternalRow]]
   ): LogicalPlan = {
-    val frame = StreamingDatasetAccess.ofRows(spark, if (defs.isEmpty) body else WithCTE(body, defs))
+    val kept  = output.indices.filter(read)
+    val query = Project(kept.map(output), body)
+    val frame = StreamingDatasetAccess.ofRows(spark, if (defs.isEmpty) query else WithCTE(query, defs))
     val rows  = frame.queryExecution.toRdd.map(_.copy()).persist(StorageLevel.MEMORY_AND_DISK)
     staged += rows
     val bytes = rows.map(WindowRankOne.rowBytes).fold(0L)(_ + _)
-    if (bytes <= spark.sessionState.conf.autoBroadcastJoinThreshold) LocalRelation(output, rows.collect().toSeq)
-    else {
-      val relation = StreamingDatasetAccess.fromInternalRows(spark, rows, frame.schema).queryExecution.analyzed
-      Project(
-        output.zip(relation.output).map { case (original, read) =>
-          Alias(read, original.name)(exprId = original.exprId, qualifier = original.qualifier)
-        },
-        relation
-      )
-    }
+    val relation =
+      if (bytes <= spark.sessionState.conf.autoBroadcastJoinThreshold)
+        LocalRelation(kept.map(i => output(i).newInstance()), rows.collect().toSeq)
+      else StreamingDatasetAccess.fromInternalRows(spark, rows, frame.schema).queryExecution.analyzed
+    val columns = kept.zip(relation.output).toMap
+    Project(
+      output.indices.map { i =>
+        val original = output(i)
+        columns.get(i) match {
+          case Some(column) => Alias(column, original.name)(exprId = original.exprId, qualifier = original.qualifier)
+          case None         => Alias(Literal(null, original.dataType), original.name)(exprId = original.exprId)
+        }
+      },
+      relation
+    )
   }
 }
