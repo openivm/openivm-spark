@@ -85,26 +85,52 @@ class StoppedRefreshFreshnessSpec extends IvmParitySpecBase("stopped-refresh-fre
     assertMvCorrect("srfr_a_mv", query)
   }
 
-  it("catches up in the same refresh when the written intent survives") {
-    val src   = table("srfr_intent_src", skipping = true)
-    val view  = "srfr_intent_mv"
-    val query = s"SELECT k, v FROM $src"
-    sql(s"INSERT INTO $src VALUES (1, 10, DATE'2027-01-01'), (1, 10, DATE'2027-01-01')")
-    run(view, s"$query WITH ('changeFeedMode'='log','skipChangeCommits'='true')")
-    sql(s"INSERT INTO $src VALUES (2, 20, DATE'2027-01-02')")
-    intercept[IllegalStateException] {
-      CommandConcurrencyInjection.withBeforeRefreshFinalize(throw new IllegalStateException("stopped after write")) {
-        refreshMv(view)
+  Seq("projection", "clock", "retry").foreach { shape =>
+    it(s"catches up in the same refresh when the written intent survives ($shape)") {
+      val src     = table(s"srfr_${shape}_src", skipping = true)
+      val view    = s"srfr_${shape}_mv"
+      val query   = s"SELECT k, v FROM $src"
+      val window  = if (shape == "clock") " WHERE d >= date_sub(current_date(), 7)" else ""
+      val options = "WITH ('changeFeedMode'='log','skipChangeCommits'='true')"
+      sql(s"INSERT INTO $src VALUES (1, 10, DATE'2027-01-03'), (1, 10, DATE'2027-01-03')")
+      on(0)(run(view, s"$query $options$window"))
+      sql(s"INSERT INTO $src VALUES (2, 20, DATE'2027-01-08')")
+      on(0) {
+        intercept[IllegalStateException] {
+          CommandConcurrencyInjection.withBeforeRefreshFinalize(
+            throw new IllegalStateException("stopped after write")
+          ) {
+            refreshMv(view)
+          }
+        }.getMessage should include("stopped after write")
       }
-    }.getMessage should include("stopped after write")
-    RetainedDeltaRows.pending(spark, view) should not be empty
-    sql(s"INSERT INTO $src VALUES (3, 30, DATE'2027-01-03')")
+      RetainedDeltaRows.pending(spark, view) should not be empty
+      val stoppedVersion = DeltaCommitClassifier.latestVersion(spark, src)
+      val stoppedTarget  = mvDataVersion(view)
+      sql(s"INSERT INTO $src VALUES (3, 30, DATE'2027-01-09')")
 
-    refreshMv(view)
-    val meta = MvCatalog.lookup(spark, TableIdentifier(view)).get
-    meta.changeWatermarks(meta.sourceTables.head) shouldBe
-      ChangeWatermark.DeltaVersion(DeltaCommitClassifier.latestVersion(spark, src))
-    assertMvCorrect(view, query)
+      def assertCursor(version: Long): Unit = {
+        val meta = MvCatalog.lookup(spark, TableIdentifier(view)).get
+        meta.changeWatermarks(meta.sourceTables.head) shouldBe ChangeWatermark.DeltaVersion(version)
+      }
+      if (shape == "retry") {
+        var captures = 0
+        intercept[IllegalStateException] {
+          CommandConcurrencyInjection.withBeforeRefreshCapture {
+            captures += 1
+            if (captures == 2) throw new IllegalStateException("stopped before catch-up")
+          }(refreshMv(view))
+        }.getMessage should include("stopped before catch-up")
+        mvDataVersion(view) shouldBe stoppedTarget
+        assertCursor(stoppedVersion)
+        assertMvCorrect(view, s"$query VERSION AS OF $stoppedVersion")
+      }
+
+      on(1)(refreshMv(view))
+      assertCursor(DeltaCommitClassifier.latestVersion(spark, src))
+      val oracle = if (shape == "clock") s"$query WHERE d >= date_sub(DATE'2027-01-11', 7)" else query
+      assertMvCorrect(view, oracle)
+    }
   }
 
   it("applies the rows that arrived after a skip-listed aggregate's stopped refresh") {
