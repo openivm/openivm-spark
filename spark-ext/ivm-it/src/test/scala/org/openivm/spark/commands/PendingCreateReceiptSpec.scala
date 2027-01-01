@@ -6,7 +6,7 @@ import org.openivm.spark.common.DeltaTableVersion
 import org.openivm.spark.common.rocksdb.StateSyncWriterLeaseSpec
 
 private[commands] object PendingCreateReceiptStop {
-  val view = "default.pcr_required"
+  val view                     = "default.pcr_required"
   def body(root: Path): String = s"SELECT id FROM ${ColdCreateProof.source(root)}"
   def ddl(root: Path): String =
     s"CREATE MATERIALIZED VIEW IF NOT EXISTS $view " +
