@@ -121,6 +121,22 @@ class DeletionVectorScansCdfSpec extends IvmParitySpecBase("deletion-vector-scan
     exact("dvs_q")
   }
 
+  it("keeps file paths without selecting the row index after a deletion vector") {
+    sql("CREATE TABLE dvs_path USING DELTA AS SELECT /*+ COALESCE(1) */ id AS k FROM range(100)")
+    val path = sql("SELECT _metadata.file_path FROM dvs_path").head().getString(0)
+    sql("DELETE FROM dvs_path WHERE k = 0")
+    val files = DeltaLog.forTable(spark, TableIdentifier("dvs_path")).update().allFiles
+    files.filter("deletionVector IS NOT NULL").count() shouldBe 1L
+    val expected = (1L until 100L).map(k => Row(k, path) -> 1).toMap
+    bag("SELECT k, _metadata.file_path FROM dvs_path") shouldBe expected
+    bag("SELECT k, _metadata.file_path FROM dvs_path VERSION AS OF 1 WHERE k > 0") shouldBe expected
+    sql(s"""MERGE INTO dvs_path AS tgt
+           |USING (SELECT k, _metadata.file_path AS fp FROM dvs_path WHERE k = 1) AS src
+           |ON tgt.k = src.k AND src.fp = '$path'
+           |WHEN MATCHED THEN UPDATE SET k = src.k + 1000""".stripMargin)
+    bag("SELECT k FROM dvs_path") shouldBe (2L until 100L).map(k => Row(k) -> 1).toMap.updated(Row(1001L), 1)
+  }
+
   it("reads every copy exactly after a DELETE and an UPDATE wrote deletion vectors") {
     tables("dvs_d")
     sql("DELETE FROM dvs_d_a WHERE v = 2")
