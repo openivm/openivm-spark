@@ -814,7 +814,7 @@ object FeatureGate {
     conf.getBoolean(EnabledKey, defaultValue = false)
 
   def enabled(spark: SparkSession): Boolean =
-    enabled(spark.sparkContext.getConf)
+    SparkSessionAccess.contextConfBoolean(spark, EnabledKey, default = false)
 
   def statePath(conf: SparkConf): Option[String] =
     conf.getOption(StatePathKey).map(_.trim).filter(_.nonEmpty)
@@ -1289,7 +1289,7 @@ object FeatureGate {
   def distributedRowNumberEnabled(spark: SparkSession): Boolean =
     spark.conf
       .getOption(DistributedRowNumberEnabledKey)
-      .orElse(spark.sparkContext.getConf.getOption(DistributedRowNumberEnabledKey))
+      .orElse(SparkSessionAccess.contextConfOption(spark, DistributedRowNumberEnabledKey))
       .forall(!_.trim.equalsIgnoreCase("false"))
 
   def replacementDiffEnabled(spark: SparkSession): Boolean =
