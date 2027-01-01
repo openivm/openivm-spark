@@ -407,10 +407,10 @@ class LenientFileReadsCdfSpec extends IvmParitySpecBase("lenient-file-reads") wi
         CdfWatermarkCatalog.get(spark, view.name, source) shouldBe Some(head)
         mvDataVersion(view.name) shouldBe end
       }
-      // Prior releases signed SET strings before normalizing the two read flags.
-      val saved = meta(view.name)
-      val digest = MvCommandHelper.withSessionConf(spark, Map(option -> "tRuE")) {
-        FullSourceSnapshot.settings(spark, ignoreBinaryOutputStyle = true)
+      val saved    = meta(view.name)
+      val analyzed = sql(query).queryExecution.analyzed
+      val digest = MvCommandHelper.withSessionConf(spark, Map(option -> "true")) {
+        FullSourceSnapshot.clockSettings(spark, analyzed, analyzed, legacy = true).next()._1
       }
       val clock  = saved.properties(ClockedCdf.Property)
       val legacy = s"${clock.takeWhile(_ != '|')}|$digest:${clock.split(':').last}"
