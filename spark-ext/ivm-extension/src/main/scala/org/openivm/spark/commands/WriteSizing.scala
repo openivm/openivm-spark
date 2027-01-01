@@ -1,8 +1,27 @@
 package org.openivm.spark.commands
 
 import org.apache.spark.sql.{DataFrame, SparkSession}
-import org.apache.spark.sql.catalyst.expressions.Literal
-import org.apache.spark.sql.catalyst.plans.logical.{InsertIntoStatement, MergeIntoTable, OverwriteByExpression}
+import org.apache.spark.sql.catalyst.expressions.{And, Expression, IsNotNull, Literal}
+import org.apache.spark.sql.catalyst.plans.{FullOuter, Inner, LeftOuter, RightOuter}
+import org.apache.spark.sql.catalyst.plans.logical.{
+  CTERelationRef,
+  Filter,
+  Generate,
+  InsertIntoStatement,
+  Join,
+  LeafNode,
+  LogicalPlan,
+  MergeIntoTable,
+  OverwriteByExpression,
+  Project,
+  RepartitionOperation,
+  Sort,
+  SubqueryAlias,
+  Union,
+  View,
+  Window,
+  WithCTE
+}
 import org.apache.spark.sql.catalyst.plans.logical.statsEstimation.EstimationUtils
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.internal.SQLConf
@@ -25,9 +44,12 @@ private[commands] object WriteSizing {
   // The subquery [[sizedSql]] sizes, which a statement then writes on its writers.
   private val SizedAlias = "openivm_sized"
 
+  private def targetBytes(spark: SparkSession): BigInt =
+    BigInt(spark.sessionState.conf.getConf(DeltaSQLConf.DELTA_AUTO_COMPACT_MAX_FILE_SIZE).max(1L))
+
   /** The writers of a result of `bytes`. */
   def writers(spark: SparkSession, bytes: BigInt): Int = {
-    val target = BigInt(spark.sessionState.conf.getConf(DeltaSQLConf.DELTA_AUTO_COMPACT_MAX_FILE_SIZE).max(1L))
+    val target = targetBytes(spark)
     ((bytes.max(BigInt(0)) + target - 1) / target).max(BigInt(1)).min(BigInt(Int.MaxValue)).toInt
   }
 
@@ -131,9 +153,44 @@ private[commands] object WriteSizing {
   def sliceConf(spark: SparkSession): Map[String, String] =
     if (spark.sessionState.conf.numShufflePartitions <= 1) Map.empty else optimizedWrite(spark)
 
-  def loadConf(spark: SparkSession, properties: Map[String, String]): Map[String, String] =
+  /** The settings of a load that writes all rows of `plan` to a table of these properties. Optimized write shuffles
+    * every row once more to bin it by bytes, so a load whose files are large enough without it goes without: one that
+    * reads at least a quarter of the target file size for each shuffle partition and keeps the rows it reads.
+    */
+  def loadConf(spark: SparkSession, properties: Map[String, String], plan: => LogicalPlan): Map[String, String] =
     if (properties.keys.exists(_.equalsIgnoreCase("delta.autoOptimize.optimizeWrite"))) Map.empty
-    else sliceConf(spark)
+    else {
+      val sizing = sliceConf(spark)
+      def large =
+        try keptBytes(plan) * 4 >= targetBytes(spark) * spark.sessionState.conf.numShufflePartitions
+        catch { case NonFatal(_) => false }
+      if (sizing.isEmpty || large) Map.empty else sizing
+    }
+
+  // Estimate the load from its analyzed scans. Count a CTE once per reference, without expanding its
+  // definition at each use, and keep byte binning where a filter or an aggregate can shrink the result.
+  private def keptBytes(plan: LogicalPlan, ctes: Map[Long, BigInt] = Map.empty): BigInt = plan match {
+    case w: WithCTE =>
+      val sizes = w.cteDefs.foldLeft(ctes) { (known, c) => known.updated(c.id, keptBytes(c.child, known)) }
+      keptBytes(w.plan, sizes)
+    case ref: CTERelationRef => ctes.getOrElse(ref.cteId, BigInt(0))
+    case Filter(condition, child) if conjuncts(condition).forall(_.isInstanceOf[IsNotNull]) => keptBytes(child, ctes)
+    case Join(left, right, Inner | LeftOuter | RightOuter | FullOuter, _, _) =>
+      keptBytes(left, ctes).max(keptBytes(right, ctes))
+    case union: Union => union.children.map(keptBytes(_, ctes)).sum
+    case kept @ (_: Project | _: Window | _: Sort | _: SubqueryAlias | _: RepartitionOperation | _: Generate |
+        _: View) =>
+      keptBytes(kept.children.head, ctes)
+    case leaf: LeafNode =>
+      val bytes = leaf.stats.sizeInBytes
+      if (bytes < leaf.conf.defaultSizeInBytes) bytes else BigInt(0)
+    case _ => BigInt(0)
+  }
+
+  private def conjuncts(condition: Expression): Seq[Expression] = condition match {
+    case And(left, right) => conjuncts(left) ++ conjuncts(right)
+    case other            => Seq(other)
+  }
 
   /** Delta's optimized write, binning by bytes to the size auto compaction targets unless the session sets its own
     * bins.

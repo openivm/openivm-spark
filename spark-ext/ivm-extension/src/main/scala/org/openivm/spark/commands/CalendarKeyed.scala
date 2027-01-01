@@ -232,7 +232,13 @@ private[commands] object CalendarKeyed extends PredicateHelper {
 
   // Strict plans can share the same source pinning and partition repair
   // without a clock when their keys cover all input occurrences.
-  def static(spark: SparkSession, query: LogicalPlan, sources: Seq[String], now: Instant): Option[Plan] =
+  def static(
+      spark: SparkSession,
+      query: LogicalPlan,
+      sources: Seq[String],
+      now: Instant,
+      sourceLocal: Boolean = false
+  ): Option[Plan] =
     query match {
       case p: Project if sources.size >= 2 && p.projectList.exists(_.exists(_.isInstanceOf[Exists])) =>
         // A projected EXISTS contributes one boolean even for duplicate matches.
@@ -243,7 +249,9 @@ private[commands] object CalendarKeyed extends PredicateHelper {
           else None
         }
       case plan if plan.exists { case w: Window => w.partitionSpec.isEmpty; case _ => false } =>
-        build(spark, plan, sources, now, staticKeys = true, globalRank = true)
+        // A rank that depends on a hidden tie-breaker uses the ordinary keyed repair.
+        // Discovering that repair must not change a seed's Delta-log input contract.
+        build(spark, plan, sources, now, staticKeys = true, globalRank = true, sourceLocal = sourceLocal)
       // In a dimension chain a projected digest can identify an affected
       // group without identifying a unique row. The key proof below covers
       // every join input and repair replaces the whole group, including ties.
@@ -318,6 +326,7 @@ private[commands] object CalendarKeyed extends PredicateHelper {
       now: Instant,
       staticKeys: Boolean,
       globalRank: Boolean = false,
+      sourceLocal: Boolean = false,
       timestampFlags: Boolean = false
   ): Option[Plan] = Try {
     val normalized = if (timestampFlags) query.transformAllExpressions { case _: Now => CurrentTimestamp() }
@@ -476,7 +485,12 @@ private[commands] object CalendarKeyed extends PredicateHelper {
               case j: Join => j.joinType != LeftOuter && !(rolling && j.joinType == Inner)
               case _       => false
             }
-        Some(OrdinalSuffix.analyze(frozen, clockRank, composite = projectedRank).get)
+        if (
+          projectedRank && clockRank.isEmpty && !sourceLocal &&
+          !sources.exists(org.openivm.spark.common.LogInputs.logOf(spark, _).isDefined)
+        )
+          Some(OrdinalSuffix.keyedRank(frozen).get)
+        else Some(OrdinalSuffix.analyze(frozen, clockRank, composite = projectedRank).get)
       } else None
     val (keys, rows) = UnionRepairKeys
       .repair(
@@ -529,7 +543,12 @@ private[commands] object CalendarKeyed extends PredicateHelper {
   ) extends Plan {
     override val byteExactOrder: Boolean = ordinal.exists(_.order.exists(k => frozen.schema(k).dataType == StringType))
     private val numberedHistory          = orderedRows(frozen) || historyJoin(frozen)
+    private val joinedLookup             = joinedGroups(frozen)
     private val groupedLookup            = groupedInterval(frozen) || projectedGroups(frozen)
+    private lazy val leftLookup = frozen.exists {
+      case j: Join => j.joinType == LeftOuter
+      case _       => false
+    }
     val reason =
       if (extrema.nonEmpty) "timestamp_boundary_repair"
       else if (ordinal.nonEmpty) "ordinal_suffix_repair"
@@ -538,14 +557,9 @@ private[commands] object CalendarKeyed extends PredicateHelper {
       else if (projected.isDefined) "keyed_clock_repair"
       else if (boundaries.nonEmpty) "calendar_keyed_repair"
       else if (numberedHistory) "ordered_partition_repair"
-      else if (joinedGroups(frozen) || groupedLookup) "scoped_group_repair"
+      else if (joinedLookup || groupedLookup) "scoped_group_repair"
       else if (frozen.isInstanceOf[Union]) "union_partition_repair"
-      else if (
-        frozen.exists {
-          case j: Join => j.joinType == LeftOuter
-          case _       => false
-        }
-      ) "digest_key_repair"
+      else if (leftLookup) "digest_key_repair"
       else "membership_key_repair"
     private val ranked = frozen.exists(_.isInstanceOf[Window])
     private def groupDelta(sources: Seq[String], sourceOf: LogicalPlan => Option[String]): Option[RankedGroupDelta] =
@@ -577,8 +591,13 @@ private[commands] object CalendarKeyed extends PredicateHelper {
       val snapshots = scala.collection.mutable.Map.empty[(String, Seq[ExprId]), LogicalPlan]
       // Owner discovery and payload repair read the same lookup snapshots.
       // Bound the key probe separately so payload joins keep their parallelism.
+      // Digest-key lookups also read their dimensions both to find affected owners and to rebuild them.
+      // Keep the existing size, table identity and version checks of the pinned scan.
+      val digestLookups =
+        !ranked && projected.isEmpty && boundaries.isEmpty && !frozen.isInstanceOf[Union] && leftLookup
       val localLookup =
-        spark.sparkContext.isLocal && (flag.nonEmpty || ordinal.nonEmpty || groupedLookup || dateLookups)
+        spark.sparkContext.isLocal && (flag.nonEmpty || ordinal.nonEmpty || groupedLookup || joinedLookup || dateLookups ||
+          digestLookups || (ranked && frozen.isInstanceOf[Union]))
       val reuseLookups =
         (spark.sparkContext.isLocal && (numberedHistory || ordinal.exists(_.clock.isEmpty))) || frozen.exists {
           case j: Join => j.joinType.isInstanceOf[ExistenceJoin] || localLookup
@@ -610,7 +629,17 @@ private[commands] object CalendarKeyed extends PredicateHelper {
         case relation: LocalRelation => relation.data.isEmpty
         case _                       => false
       }
-      val signed  = input.batches.map(b => b.baseTable -> input.read(b))
+      // A certificate covers only the source clocks. A day boundary or
+      // any data change must still take the partition repair path below.
+      val forwarded =
+        if (
+          !input.pinned.hasLogicalInputs && flag.nonEmpty && previous == today && projected.nonEmpty && input.batches.nonEmpty
+        )
+          ForwardedClock.onPinned(input, frozen)
+        else None
+      // Checking the marker above verifies each changed source's exact one-commit range.
+      // Reading and cancelling images for that same range would shuffle the whole clock update.
+      val signed  = if (forwarded.isDefined) Nil else input.batches.map(b => b.baseTable -> input.read(b))
       val changed = signed.filterNot { case (_, rows) => emptyRelation(rows) }
       val cdf = (if (changed.isEmpty) signed else changed).map { case (name, rows) =>
         name -> rows.drop("_change_type")
@@ -657,15 +686,7 @@ private[commands] object CalendarKeyed extends PredicateHelper {
               )
             )
           }
-      // A certificate covers only the source clocks. A day boundary or
-      // any data change must still take the partition repair path below.
-      val forwarded =
-        if (
-          !input.pinned.hasLogicalInputs && flag.nonEmpty && previous == today && projected.nonEmpty && input.batches.nonEmpty
-        )
-          ForwardedClock.onPinned(input, frozen)
-        else None
-      if (feeds.isEmpty && ordinal.nonEmpty) return ordinal.flatMap(_.tick(input))
+      if (forwarded.isEmpty && feeds.isEmpty && ordinal.nonEmpty) return ordinal.flatMap(_.tick(input))
       if (feeds.isEmpty || forwarded.nonEmpty) return projected.map { case (column, micros) =>
         Update(
           if (forwarded.isDefined) "clock_column_forward" else "clock_column_advance",
@@ -680,7 +701,7 @@ private[commands] object CalendarKeyed extends PredicateHelper {
             CompactCdfWrite.publishClock(rows, input.meta)
           },
           // A propagated input stamp can change another output column.
-          uniformClock = if (forwarded.isDefined) None else Some(column)
+          uniformClock = if (forwarded.isDefined) None else Some(ForwardedClock.Stamp(column, Some(micros)))
         )
       }
       for {

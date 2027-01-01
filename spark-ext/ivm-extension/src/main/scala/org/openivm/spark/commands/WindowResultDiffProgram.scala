@@ -1,6 +1,6 @@
 package org.openivm.spark.commands
 
-import org.openivm.spark.common.SparkRefreshRewriter.RecomputeSnapshot
+import org.openivm.spark.common.SparkRefreshRewriter.{NullSafePartitionMembership, RecomputeSnapshot}
 
 /** Native result-diff window programs rewritten as whole-target recomputes.
   *
@@ -187,31 +187,43 @@ private[commands] object WindowResultDiffProgram {
     val affectedStage = affectedStages.head
     val affectedIndex = affectedStage._1
 
-    // `SELECT * FROM <relation> openivm_target WHERE EXISTS (... openivm_affected_v ...)`, with the
-    // EXISTS predicate as the whole top-level WHERE clause.
-    def unscoped(snapshot: String)(sql: String): Option[String] =
+    // Native uses EXISTS for tuples and IN plus a separate NULL probe for a single key.
+    // In either form require the entire WHERE to be the affected-key restriction.
+    def unscoped(snapshot: String)(sql: String): Option[(String, Option[String])] =
       created(sql).filter(_._1.equalsIgnoreCase(snapshot)).flatMap { case (_, body) =>
-        val whereRe = """(?is)\s+openivm_target\s+WHERE\s+EXISTS\s*\(""".r
+        val whereRe = """(?is)\s+openivm_target\s+WHERE\s+(EXISTS\s*)?(?=\()""".r
         whereRe.findAllMatchIn(body).toSeq.lastOption.flatMap { m =>
-          val open      = m.end - 1
-          val predicate = body.substring(open)
+          val predicate  = body.substring(m.end)
+          val relation   = body.substring(0, m.start)
+          val unfiltered = s"CREATE OR REPLACE TEMPORARY VIEW $snapshot AS\n$relation openivm_target"
           if (
-            closingParen(body, open) == body.length - 1 &&
-            """(?is)^\(\s*SELECT\s+1\s+FROM\s+`?""".r.findFirstIn(predicate).isDefined &&
-            predicate.toLowerCase(java.util.Locale.ROOT).contains(affected.toLowerCase(java.util.Locale.ROOT)) &&
-            """(?is)^SELECT\s+\*\s+FROM\s""".r.findFirstIn(body).isDefined
-          ) {
-            val relation = body.substring(0, m.start)
-            Some(s"CREATE OR REPLACE TEMPORARY VIEW $snapshot AS\n$relation openivm_target")
-          } else None
+            closingParen(body, m.end) != body.length - 1 ||
+            """(?is)^SELECT\s+\*\s+FROM\s""".r.findFirstIn(body).isEmpty
+          ) None
+          else if (m.group(1) != null)
+            if (
+              """(?is)^\(\s*SELECT\s+1\s+FROM\s+`?""".r.findFirstIn(predicate).isDefined &&
+              predicate.toLowerCase(java.util.Locale.ROOT).contains(affected.toLowerCase(java.util.Locale.ROOT))
+            ) Some(unfiltered -> None)
+            else None
+          else
+            predicate match {
+              case NullSafePartitionMembership(column, key, source)
+                  if name(column) == name(key) && name(source).equalsIgnoreCase(affected) =>
+                Some(unfiltered -> Some(name(key)))
+              case _ => None
+            }
         }
       }
-    def single(snapshot: String): Option[(Int, String)] = {
-      val found = statements.zipWithIndex.flatMap { case (sql, i) => unscoped(snapshot)(sql).map(i -> _) }
+    def single(snapshot: String): Option[(Int, String, Option[String])] = {
+      val found = statements.zipWithIndex.flatMap { case (sql, i) =>
+        unscoped(snapshot)(sql).map { case (query, key) => (i, query, key) }
+      }
       if (found.size == 1) found.headOption else None
     }
-    val (oldIdx, oldSql) = single(s"openivm_old_$view").getOrElse(return None)
-    val (newIdx, newSql) = single(s"openivm_new_$view").getOrElse(return None)
+    val (oldIdx, oldSql, oldKey) = single(s"openivm_old_$view").getOrElse(return None)
+    val (newIdx, newSql, newKey) = single(s"openivm_new_$view").getOrElse(return None)
+    if (oldKey != newKey) return None
 
     val mergeRe =
       ("""(?is)^\s*MERGE\s+INTO\s+""" + java.util.regex.Pattern.quote(target) +

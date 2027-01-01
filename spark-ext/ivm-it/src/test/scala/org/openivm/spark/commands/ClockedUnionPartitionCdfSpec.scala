@@ -46,6 +46,37 @@ class ClockedUnionPartitionCdfSpec extends IvmParitySpecBase("union-clock") with
       .count() shouldBe 0L
   }
 
+  it("reads a locked upstream feed once and preserves malformed text and both images") {
+    sql("CREATE TABLE timed_source (k STRING, payload STRING) USING DELTA")
+    sql("CREATE TABLE constant_source (id INT) USING DELTA")
+    sql("INSERT INTO timed_source VALUES ('x', 'old'), (NULL, 'kept')")
+    sql("INSERT INTO constant_source VALUES (1)")
+    sql("CREATE MATERIALIZED VIEW timed_parent REFRESH POLICY INCREMENTAL STRICT AS SELECT * FROM timed_source")
+    val query =
+      """SELECT k, hex(payload) payload_hex, CAST(NULL AS TIMESTAMP) ts FROM timed_parent
+        |UNION ALL
+        |SELECT CAST('tick' AS STRING), CAST(id AS STRING), current_timestamp() FROM constant_source""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW clock_child REFRESH POLICY INCREMENTAL STRICT AS $query")
+    def check(): Unit = {
+      refreshMv("timed_parent")
+      refreshMv("clock_child")
+      val name    = spark.sessionState.sqlParser.parseTableIdentifier("clock_child")
+      val saved   = MvCatalog.lookup(spark, name).get.properties(ClockedCdf.Property)
+      val instant = java.time.Instant.parse(saved.takeWhile(_ != '|'))
+      val micros  = org.apache.spark.sql.catalyst.util.DateTimeUtils.instantToMicros(instant)
+      assertMvCorrect("clock_child", query.replace("current_timestamp()", s"timestamp_micros($micros)"))
+    }
+    sql("INSERT INTO timed_source VALUES ('y', CAST(X'80' AS STRING)), ('y', CAST(X'EFBFBD' AS STRING))")
+    check()
+    sql("SELECT payload_hex FROM clock_child WHERE k='y'").collect().map(_.getString(0)).toSet shouldBe
+      Set("80", "EFBFBD")
+    sql("UPDATE timed_source SET k = 'z' WHERE k = 'x'")
+    sql("DELETE FROM timed_source WHERE hex(payload) = '80'")
+    check()
+    val steps = RefreshProfileCatalog.scanAll(spark).filter(_.viewName.endsWith("clock_child"))
+    steps.exists(_.stepName == "clocked_locked_change_feed") shouldBe true
+  }
+
   it("replaces a clocked branch and preserves overlapping tags, NULLs, duplicates and key moves") {
     sql("CREATE TABLE timed_arm (id INT) USING DELTA")
     sql("CREATE TABLE fixed_arm (tag STRING, id INT, ts TIMESTAMP) USING DELTA")
@@ -93,6 +124,7 @@ class ClockedUnionPartitionCdfSpec extends IvmParitySpecBase("union-clock") with
     // Only the second refresh included every old tag (a, b and NULL).
     // The following two retained c, so their writes must stay filtered.
     steps.count(_.stepName == "clocked_tag_all_matched") shouldBe 1
+    if (spark.version.startsWith("4.")) steps.count(_.stepName == "clock_file_replacement") shouldBe 1
     steps.count(_.stepName == "clocked_slice_replace") shouldBe 4
     steps.exists(_.stepName == "clocked_slice_relational") shouldBe false
     val unstamped = sqlText.replace("cast('a' AS STRING)", "cast(id AS STRING)")

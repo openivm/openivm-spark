@@ -183,35 +183,46 @@ private[commands] object KeyedMembership {
         if (feeds.get(lookup).exists(_.where(col(quote(key)).isNull).take(1).nonEmpty))
           changed.union(projected(StreamingDatasetAccess.ofRows(input.spark, current(fallback)), fallback)).distinct()
         else changed.distinct()
-      // Always retain a NULL lookup as a blocker in the scoped subqueries.
-      val withNull   = affected.union(input.spark.range(1).select(lit(null).cast(StringType).as(key)))
-      var restricted = 0
-      def restrict(node: LogicalPlan): LogicalPlan = Option(scans.get(node)) match {
-        case Some(source) =>
-          restricted += 1
-          val keys  = (if (source == lookup) withNull else affected).queryExecution.analyzed
-          val right = Project(Seq(Alias(keys.output.head, key)()), keys)
-          val id    = node.output.find(_.name == inputs(source).column).get
-          Join(node, right, LeftSemi, Some(EqualNullSafe(id, right.output.head)), JoinHint.NONE)
-        case None =>
-          node.mapChildren(restrict).transformExpressionsDown { case sub: SubqueryExpression =>
-            sub.withNewPlan(restrict(sub.plan))
-          }
+
+      def scoped(select: (LogicalPlan, Attribute, Boolean) => LogicalPlan): DataFrame = {
+        var restricted = 0
+        def restrict(node: LogicalPlan): LogicalPlan = Option(scans.get(node)) match {
+          case Some(source) =>
+            restricted += 1
+            val id = node.output.find(_.name == inputs(source).column).get
+            select(node, id, source == lookup)
+          case None =>
+            node.mapChildren(restrict).transformExpressionsDown { case sub: SubqueryExpression =>
+              sub.withNewPlan(restrict(sub.plan))
+            }
+        }
+        val rows = StreamingDatasetAccess.ofRows(input.spark, restrict(bound))
+        require(restricted == scans.size())
+        rows
       }
-      val rows = StreamingDatasetAccess.ofRows(input.spark, restrict(bound))
-      require(restricted == scans.size())
-      Some(
-        Update(
-          "keyed_membership_partitions",
-          () => {
-            affected.persist()
-            try {
-              if (!affected.isEmpty)
-                WindowActiveKeys.replaceKeys(input.target, affected, UnionRepairKeys.restrict(rows, affected))
-            } finally affected.unpersist()
+
+      // Reuse the replacement predicate at each scan instead of joining the key set
+      // into every copy of the ranked lookup. Even a NULL outside the slice can
+      // block all fallback rows. The final output filter drops such extra keys.
+      def selected(filter: String): DataFrame = affected.where(filter).queryExecution.analyzed match {
+        case Filter(predicate, keys) if predicate.references.subsetOf(keys.outputSet) =>
+          scoped { (node, id, isLookup) =>
+            val matches = predicate.transform { case _: Attribute => id }
+            Filter(if (isLookup) Or(IsNull(id), matches) else matches, node)
           }
-        )
-      )
+        case _ => throw new IllegalStateException("Expected a single membership key predicate")
+      }
+
+      def joined(keys: DataFrame): DataFrame = {
+        val withNull = keys.union(input.spark.range(1).select(lit(null).cast(StringType).as(key)))
+        val rows = scoped { (node, id, isLookup) =>
+          val named = (if (isLookup) withNull else keys).queryExecution.analyzed
+          val right = Project(Seq(Alias(named.output.head, key)()), named)
+          Join(node, right, LeftSemi, Some(EqualNullSafe(id, right.output.head)), JoinHint.NONE)
+        }
+        UnionRepairKeys.restrict(rows, keys)
+      }
+      Some(Update("keyed_membership_partitions", () => input.replaceKeys(affected, selected)(joined)))
     }
   }
 }

@@ -84,28 +84,18 @@ class DeltaInputNeutralUpgradeCdfSpec extends IvmParitySpecBase("delta-input-neu
       insert: String,
       ids: Seq[Int],
       appendedId: Int
-  ): Unit = {
-    val beforeVersion     = views.map(view => view -> mvDataVersion(view)).toMap
-    val previousWatermark = identityHighWaterMark(source)
-    sql(insert).collect()
-    advanceIdentityHighWaterMark(source, appendedId.toLong)
-    identityHighWaterMark(source) shouldBe appendedId.toLong
-    identityHighWaterMark(source) should be > previousWatermark
-    views.foreach { view =>
-      refreshMv(view)
-      assertMvCorrect(view, expectedRows(ids))
-      assertSignedCdf(view, beforeVersion(view), s"SELECT $appendedId AS id, ${appendedId * 10} AS v, 1 AS sign")
+  ): Unit =
+    appendAndCheck(views, ids, appendedId) {
+      val previousWatermark = identityHighWaterMark(source)
+      sql(insert).collect()
+      advanceIdentityHighWaterMark(source, appendedId.toLong)
+      identityHighWaterMark(source) shouldBe appendedId.toLong
+      identityHighWaterMark(source) should be > previousWatermark
     }
-  }
 
-  private def appendAndCheck(
-      views: Seq[String],
-      insert: String,
-      ids: Seq[Int],
-      appendedId: Int
-  ): Unit = {
+  private def appendAndCheck(views: Seq[String], ids: Seq[Int], appendedId: Int)(append: => Unit): Unit = {
     val before = views.map(view => view -> mvDataVersion(view)).toMap
-    sql(insert).collect()
+    append
     views.foreach { view =>
       refreshMv(view)
       assertMvCorrect(view, expectedRows(ids))
@@ -147,7 +137,7 @@ class DeltaInputNeutralUpgradeCdfSpec extends IvmParitySpecBase("delta-input-neu
     val views = createViews("dinu_dv", source)
 
     sql(s"ALTER TABLE $source SET TBLPROPERTIES ('delta.enableDeletionVectors'='true')").collect()
-    appendAndCheck(views, s"INSERT INTO $source VALUES (5,50)", Seq(1, 2, 3, 4, 5), 5)
+    appendAndCheck(views, Seq(1, 2, 3, 4, 5), 5) { sql(s"INSERT INTO $source VALUES (5,50)").collect() }
 
     val retained = expectedRows(Seq(1, 2, 3, 4, 5))
     sql(s"DELETE FROM $source WHERE id=1").collect()
@@ -159,7 +149,7 @@ class DeltaInputNeutralUpgradeCdfSpec extends IvmParitySpecBase("delta-input-neu
       .exists(_.deletionVector != null) shouldBe true
     assertNoTargetWrites(views, retained)
 
-    appendAndCheck(views, s"INSERT INTO $source VALUES (6,60)", Seq(1, 2, 3, 4, 5, 6), 6)
+    appendAndCheck(views, Seq(1, 2, 3, 4, 5, 6), 6) { sql(s"INSERT INTO $source VALUES (6,60)").collect() }
   }
 
   it("ignores IDENTITY high-water-mark changes across repeated skip-listed appends") {

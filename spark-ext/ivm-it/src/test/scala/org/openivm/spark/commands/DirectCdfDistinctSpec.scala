@@ -89,7 +89,7 @@ class DirectCdfDistinctSpec extends IvmParitySpecBase("direct-cdf-distinct") wit
       val log      = org.openivm.spark.common.DeltaTableVersion.deltaLogOption(spark, path).get
       val measured = log.update().checksumOpt.isDefined
       if (spark.version.startsWith("4.")) measured shouldBe true
-      def check(dml: String, compact: Boolean = measured): Unit = {
+      def check(dml: String, compact: Boolean = measured, replaced: Boolean = false): Unit = {
         sql(dml)
         refreshMv("pairs")
         refreshMv("pair_count")
@@ -106,9 +106,28 @@ class DirectCdfDistinctSpec extends IvmParitySpecBase("direct-cdf-distinct") wit
           .maxBy(_.head.profileTimestamp.getTime)
           .map(_.stepName)
         steps should contain(if (compact) "cdf_distinct_count_repair" else "cdf_distinct_count_merge")
+        if (replaced && spark.version.startsWith("4.")) steps should contain("slice_file_write")
       }
       check("INSERT INTO deliveries VALUES (5,8,7), (6,8,7)")
-      check("DELETE FROM deliveries WHERE id=2")
+      check("DELETE FROM deliveries WHERE id=2", replaced = true)
+      if (measured) {
+        val version = log.update().version
+        val changes = spark.read
+          .format("delta")
+          .option("readChangeFeed", "true")
+          .option("startingVersion", version)
+          .option("endingVersion", version)
+          .load(path)
+          .select("l", "r", DistinctPresence.CountColumn, "_change_type")
+          .collect()
+        import org.apache.spark.sql.Row
+        changes.toSeq should contain theSameElementsAs Seq(
+          Row(1, null, 2L, "delete"),
+          Row(1, null, 1L, "insert"),
+          Row(null, 1, 1L, "delete"),
+          Row(null, 1, 1L, "insert")
+        )
+      }
       check("UPDATE deliveries SET l=7, r=8 WHERE id=1")
       check("DELETE FROM deliveries WHERE id=3")
       spark.conf.set(cost, "1")
