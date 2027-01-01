@@ -2940,6 +2940,11 @@ resolved Delta source by physical identity, even through an alias or path.
 
 ### Interrupted CREATE
 
+If a CDF CREATE stopped after installing its public view but before registering the materialized view,
+repeat the identical `CREATE MATERIALIZED VIEW IF NOT EXISTS`. The retry keeps the public view only if
+its definition and properties match, it reads the original backing table, and that table's completed
+CREATE proof verifies. It does not drop or replace a different view with the same name.
+
 With a Delta catalog and intercepted changes, CREATE publishes the catalog row
 and then a completed-refresh witness in the view's state. If that witness write
 fails, or the driver stops between the two, the next `REFRESH` of the same
