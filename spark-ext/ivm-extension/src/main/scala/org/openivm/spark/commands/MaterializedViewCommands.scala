@@ -3138,6 +3138,9 @@ private[commands] object MvCommandHelper {
     parts.map(p => s"`${p.replace("`", "``")}`").mkString(".")
   }
 
+  def fullRefreshRecovery(view: String): String =
+    s"REFRESH MATERIALIZED VIEW $view FULL using the effective SQL settings of the scheduled refresh"
+
   /** Snapshot-pin fields for an `[openivm-mv]` classification line, in one
     * place so CREATE and REFRESH report the contract identically.
     *
@@ -12195,7 +12198,7 @@ case class RefreshMaterializedViewCommand(
           emitEnd("incremental_strict_rejected", meta.refreshTypeName, changeBatches.size)
         throw new IllegalStateException(
           s"cdf_rebaseline: $input disappeared during refresh of ${sqlIdent(name)}. No rows or cursors advanced; " +
-            s"recompute once with REFRESH MATERIALIZED VIEW ${sqlIdent(name)} FULL without changing the refresh policy.",
+            s"recompute once with ${fullRefreshRecovery(sqlIdent(name))} without changing the refresh policy.",
           error
         ) with InputRebaselineRequired
       }
@@ -12917,7 +12920,7 @@ case class RefreshMaterializedViewCommand(
               "expectedNum" -> meta.sourceSchemaFingerprint,
               "actualCols"  -> freshFingerprint,
               "suggestion" -> (if (readColumnsKept)
-                                 s"REFRESH MATERIALIZED VIEW ${sqlIdent(name)} FULL, which rebuilds it from its " +
+                                 s"${fullRefreshRecovery(sqlIdent(name))}, which rebuilds it from its " +
                                    "sources' current columns" +
                                    (if (interrupted) " (its last rebuild stopped before it completed and was undone)"
                                     else "") + ", or DROP and recreate the materialized view"
@@ -13563,7 +13566,7 @@ case class RefreshMaterializedViewCommand(
             else {
               // REFRESH ... FULL recomputes the view in place whatever the cause, and keeps its policy and the views
               // that read it.
-              s". Recompute it in place with REFRESH MATERIALIZED VIEW ${sqlIdent(name)} FULL"
+              s". Recompute it in place with ${fullRefreshRecovery(sqlIdent(name))}"
             }
           // Name where the view's own table stopped being provable.
           val lagDetail =

@@ -375,7 +375,7 @@ private[commands] object RecordedProjection {
       if (strict) "INCREMENTAL STRICT never recomputes a view"
       else "no refresh can rewrite its Delta table in place with this build's columns"
     val remedy =
-      redefinition.getOrElse(s"Rebuild it in place, keeping its policy, with REFRESH MATERIALIZED VIEW $view FULL")
+      redefinition.getOrElse(s"Rebuild it in place, keeping its policy, with ${MvCommandHelper.fullRefreshRecovery(view)}")
     val cause =
       if (interrupted)
         s"$view's rebuild stopped before it completed and was undone, so its recorded projection still $earlier, " +

@@ -400,6 +400,7 @@ private[spark] object CdfCreateSnapshots {
       end: Long,
       allowMaintenance: Boolean = false,
       layout: Option[ProjectedLayout] = None,
+      remedy: String = "",
       read: Option[Set[String]] = None,
       keepContract: Boolean = false,
       startUnread: Boolean = false,
@@ -409,7 +410,7 @@ private[spark] object CdfCreateSnapshots {
   ): Long = {
     import org.apache.spark.sql.delta.actions.{Action, Metadata, Protocol}
     def verify(condition: Boolean, reason: => String): Unit =
-      if (!condition) throw new UnverifiedHistory(reason)
+      if (!condition) throw new UnverifiedHistory(reason + remedy)
     def commitRange = log.getChanges(start + 1L, failOnDataLoss = true).takeWhile(_._1 <= end)
     val listed      = if (startUnread && end > start) Some(commitRange.toVector) else None
     val baseline = listed.fold(start) { commits =>

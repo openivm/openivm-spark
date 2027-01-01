@@ -134,7 +134,8 @@ private[commands] object ExactTextCdf {
     def refusal(view: String, changed: StoredRowsChanged): AnalysisException =
       RecordedProjection.error(
         s"$view cannot refresh incrementally: ${changed.getMessage}, so no change can be applied to them, and " +
-          s"ordinary INCREMENTAL STRICT refresh never recomputes a view. Run REFRESH MATERIALIZED VIEW $view FULL " +
+          "ordinary INCREMENTAL STRICT refresh never recomputes a view. " +
+          s"Run ${MvCommandHelper.fullRefreshRecovery(view)} " +
           "to rebuild it once in place without changing its policy, let a refresh recompute it with " +
           s"ALTER MATERIALIZED VIEW $view SET REFRESH POLICY AUTO, switch to FULL with ALTER MATERIALIZED VIEW " +
           s"$view SET REFRESH POLICY FULL, or DROP MATERIALIZED VIEW $view and CREATE it again. " +
