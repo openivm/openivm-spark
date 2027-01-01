@@ -957,11 +957,12 @@ private[commands] object ClockWindow extends PredicateHelper {
     // which a maintained read keeps as state like any other.
     val inlined  = MaintainedReads.normalized(ReplaceDistinctWithAggregate(InlineCTE(alwaysInline = true)(analyzed)))
     val windowed = mutable.Map.empty[(String, Set[String]), Boolean]
+    val prepared = mutable.Map.empty[String, Option[WindowedInput]]
     // Resolve alternate lakehouse names against one catalog for this admission.
     lazy val published = MvCatalog.listReadOnly(spark)
     // An upstream may occur in several branches. Its ancestry determines the cycle and depth checks.
     def bounded(input: String, seen: Set[String]): Boolean =
-      windowed.getOrElseUpdate((input, seen), windowedView(spark, input, seen, published, bounded))
+      windowed.getOrElseUpdate((input, seen), windowedView(spark, input, seen, published, prepared, bounded))
     val proof   = new Proof(sourceOf, clockConstants(inlined), bounded(_, Set.empty))
     val visited = proof.visit(inlined, Nil)
     if (proof.unhandled.nonEmpty)
@@ -1038,6 +1039,12 @@ private[commands] object ClockWindow extends PredicateHelper {
     }
   }
 
+  private final case class WindowedInput(
+      plan: LogicalPlan,
+      sourceOf: LogicalPlan => Option[String],
+      constants: Map[ExprId, Expression]
+  )
+
   /** Whether `input` is a materialized view whose own clock window bounds every row, directly or through the views it
     * reads. Such a view holds only its window's rows, so reading it whole costs about as much as reading the window.
     */
@@ -1046,20 +1053,28 @@ private[commands] object ClockWindow extends PredicateHelper {
       input: String,
       seen: Set[String],
       published: => Seq[MvMetadata],
+      prepared: mutable.Map[String, Option[WindowedInput]],
       bounded: (String, Set[String]) => Boolean
   ): Boolean =
     !seen.contains(input) && seen.size < 4 && Try {
-      val parts = input.split('.')
-      // A lakehouse reports the view's relation under its internal database, and the view keeps its schema's (#534).
-      val id = TableIdentifier(parts.last, parts.dropRight(1).lastOption)
-      MvCatalog
-        .lookupRelation(spark, id, MvCatalog.lookup(spark, _), published)
-        .exists { meta =>
-          val inlined  = InlineCTE(alwaysInline = true)(spark.sql(meta.querySql).queryExecution.analyzed)
-          val sourceOf = WindowRefreshSources.resolve(spark, meta.sourceTables)
-          sourceOf.exists { of =>
-            new Proof(of, clockConstants(inlined), bounded(_, seen + input)).windowed(inlined)
-          }
+      // Analysis is independent of ancestry; the proof's cycle and depth checks are not.
+      prepared
+        .getOrElseUpdate(
+          input,
+          Try {
+            val parts = input.split('.')
+            // A lakehouse reports its internal database rather than the view's registered schema (#534).
+            val id = TableIdentifier(parts.last, parts.dropRight(1).lastOption)
+            MvCatalog.lookupRelation(spark, id, MvCatalog.lookup(spark, _), published).flatMap { meta =>
+              val inlined = InlineCTE(alwaysInline = true)(spark.sql(meta.querySql).queryExecution.analyzed)
+              WindowRefreshSources
+                .resolve(spark, meta.sourceTables)
+                .map(of => WindowedInput(inlined, of, clockConstants(inlined)))
+            }
+          }.toOption.flatten
+        )
+        .exists { resolved =>
+          new Proof(resolved.sourceOf, resolved.constants, bounded(_, seen + input)).windowed(resolved.plan)
         }
     }.getOrElse(false)
 
