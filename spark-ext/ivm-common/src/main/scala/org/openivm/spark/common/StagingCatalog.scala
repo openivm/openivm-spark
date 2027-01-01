@@ -288,6 +288,10 @@ object StagingCatalog {
   private def stampLock(dbPath: String): AnyRef =
     stampLocks.computeIfAbsent(Paths.get(dbPath).toAbsolutePath.normalize.toString, _ => new Object)
 
+  // Pruning already holds the root read lock. Taking the stamp first can deadlock behind a queued capture.
+  private def withStampLock[A](spark: SparkSession, dbPath: String, registering: Boolean)(body: => A): A =
+    OpenIvmStateBarrier.withStagingWrite(spark, registering)(stampLock(dbPath).synchronized(body))
+
   /** Highest stamp the table has assigned. A database written before the floor was persisted
     * starts from its newest record and from the exact cuts of its RocksDB-catalog readers, which
     * may outlive the records that defined them. The Delta catalog never prunes a record by a cut.
@@ -315,7 +319,7 @@ object StagingCatalog {
       baseDb: OpenIvmRocksDB,
       keys: Seq[Array[Byte]]
   )(also: org.rocksdb.WriteBatch => Unit): Unit =
-    stampLock(dbPath).synchronized {
+    withStampLock(spark, dbPath, registering = false) {
       val floor = stampFloor(spark, baseTable, baseDb)
       baseDb.withBatch { batch =>
         OpenIvmRocksDBBatchOps.put(baseDb, batch, LedgerCf, StampFloorKey, RocksDBCodec.encodeLongBE(floor))
@@ -347,13 +351,13 @@ object StagingCatalog {
       also: (OpenIvmRocksDB, org.rocksdb.WriteBatch) => Unit
   ): Seq[StagingDelta] = {
     val baseDb = openBaseTableDb(spark, baseTable)
-    stampLock(baseTableDbPath(spark, baseTable)).synchronized {
+    withStampLock(spark, baseTableDbPath(spark, baseTable), registering = deltas.nonEmpty) {
       var floor = if (deltas.isEmpty) 0L else stampFloor(spark, Some(baseTable), baseDb)
       val stamped = deltas.map { delta =>
         floor = math.max(delta.txnTs.getTime, Math.addExact(floor, 1L))
         delta.copy(txnTs = new Timestamp(floor))
       }
-      def publishBatch(): Long = baseDb.withBatch { batch =>
+      baseDb.withBatch { batch =>
         stamped.foreach { delta =>
           OpenIvmRocksDBBatchOps.put(baseDb, batch, StagingCf, stagingKey(delta), stagingValue(delta))
         }
@@ -361,8 +365,6 @@ object StagingCatalog {
           OpenIvmRocksDBBatchOps.put(baseDb, batch, LedgerCf, StampFloorKey, RocksDBCodec.encodeLongBE(floor))
         also(baseDb, batch)
       }
-      if (stamped.isEmpty) publishBatch()
-      else OpenIvmStateBarrier.withStagingRegistration(spark)(publishBatch())
       stamped
     }
   }
