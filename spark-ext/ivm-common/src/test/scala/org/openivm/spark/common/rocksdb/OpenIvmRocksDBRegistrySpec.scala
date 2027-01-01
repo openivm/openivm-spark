@@ -614,6 +614,39 @@ class OpenIvmRocksDBRegistrySpec extends AnyFunSpec with BeforeAndAfterEach with
       OpenIvmRocksDBRegistry.close(dir.getAbsolutePath)
     }
 
+    it("orders abandoned recovery before a queued capture without holding the ledger slot") {
+      val spark = newSpark("registry-recovery-order", Seq(OpenIvmRocksDBConf.LockTimeoutKey -> "2s"))
+      val root  = newDir("recovery-order").getCanonicalFile.toPath
+      val path  = root.resolve("rocksdb").toString
+      val conf  = OpenIvmRocksDBConf.fromSpark(spark)
+      putRow(spark, root, path, "before")
+
+      withPool(2) { ec =>
+        val capturing  = Promise[Unit]()
+        val worker     = Promise[Thread]()
+        var recovering = Option.empty[Future[Boolean]]
+        OpenIvmStateBarrier.withMutationRootForTesting(root) {
+          Future(OpenIvmStateBarrier.withCaptureRootForTesting(root) { capturing.success(()); () })(ec)
+          waitUntil(5.seconds)(OpenIvmStateBarrier.captureQueuedForTesting(root))
+          val recovery = Future {
+            worker.success(Thread.currentThread())
+            OpenIvmRocksDBRegistry.recoverAbandoned(path, conf, 10.seconds.fromNow.time.toNanos)
+          }(ec)
+          recovering = Some(recovery)
+          val thread = Await.result(worker.future, 5.seconds)
+          waitUntil(5.seconds)(thread.getState == Thread.State.WAITING && !recovery.isCompleted)
+          OpenIvmRocksDBRegistry.withTransient(spark, path, Seq("meta"), bounded = true) { db =>
+            db.withBatch { batch =>
+              OpenIvmRocksDBBatchOps.put(db, batch, "meta", RocksDBCodec.utf8("during"), Array[Byte](1))
+            }
+          }
+        }
+        Await.result(capturing.future, 5.seconds)
+        Await.result(recovering.get, 5.seconds) shouldBe true
+        hasRow(spark, path, "during") shouldBe true
+      }
+    }
+
     it("snapshot API waits for the checkpoint root without holding the registry slot") {
       val spark       = newSpark("registry-snapshot-checkpoint-order")
       val root        = newDir("snapshot-checkpoint-order").getCanonicalFile.toPath
