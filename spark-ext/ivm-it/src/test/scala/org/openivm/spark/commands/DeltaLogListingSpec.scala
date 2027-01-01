@@ -179,9 +179,9 @@ class DeltaLogListingSpec extends IvmParitySpecBase("delta-log-listing") with Cd
     }
     refreshed() shouldBe Seq.fill(feeds.size)(1)
     feeds.foreach(feed => sql(s"INSERT INTO $feed VALUES ('c', 3)"))
-    // One look, then the change feed: whether log cleanup kept its start, whether it is readable, its reader and its
-    // scan.
-    refreshed() shouldBe Seq.fill(feeds.size)(7)
+    // One look, then the change feed. A feed with text is read from its pinned end: whether log cleanup kept its
+    // start, whether it is readable, whether its end is still the same table, and its scan.
+    refreshed() shouldBe Seq.fill(feeds.size)(6)
     assertMvCorrect("dll_totals", totals)
   }
 

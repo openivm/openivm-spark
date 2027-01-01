@@ -21,13 +21,18 @@ private[spark] object StaleMaterializedRegistration {
   private def unmarked(snapshot: Snapshot): Boolean =
     !snapshot.metadata.configuration.keys.exists(k => k.startsWith("openivm.") || k.startsWith("_ivm_"))
 
-  def proven(spark: SparkSession, meta: MvMetadata): Boolean = {
+  private def unmarkedHead(spark: SparkSession, meta: MvMetadata): Option[Snapshot] = {
     if (
       meta.usesBackingDataTable || meta.properties.contains(PublishedTable.Table) ||
       meta.properties.contains(MaterializedViewReplacement.JournalKey)
-    ) return false
-    val head = DeltaLog.forTable(spark, new Path(meta.location)).update()
-    head.version >= 0 && unmarked(head) &&
+    ) None
+    else {
+      val head = DeltaLog.forTable(spark, new Path(meta.location)).update()
+      Some(head).filter(h => h.version >= 0 && unmarked(h))
+    }
+  }
+
+  def proven(spark: SparkSession, meta: MvMetadata): Boolean = unmarkedHead(spark, meta).exists { head =>
     meta.properties.get(MvMetadata.TargetDeltaTableIdKey).exists { registered =>
       registered != head.metadata.id || meta.lastVersion >= 0 && head.version > meta.lastVersion && {
         // A same-UUID REPLACE must be visible, not inferred from missing history or a missing catalog entry.
@@ -96,8 +101,17 @@ private[spark] object StaleMaterializedRegistration {
     }
 
   def intent(spark: SparkSession, name: TableIdentifier): Option[MaterializedViewReplacement.Intent] = {
-    val found = MvCatalog.lookupForRelation(spark, name)
-    if (found.isEmpty) return None
+    val found = MvCatalog.lookupPublished(spark, name)
+    // An ordinary redefinition must discover its upstream locks before it waits for the view.
+    // Only a possibly foreign target needs the locked ownership proof below.
+    if (
+      !found.exists { meta =>
+        try unmarkedHead(spark, meta).nonEmpty
+        catch {
+          case scala.util.control.NonFatal(_) => refusal(meta, "foreign replacement history is unavailable")
+        }
+      }
+    ) return None
     RefreshMutex.withLocks(Nil, mvLockKeys(spark, name, found)) {
       registration(spark, name).map { _ =>
         MaterializedViewReplacement.Intent

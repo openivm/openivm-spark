@@ -29,7 +29,9 @@ class LeftJoinAppendedFactsCdfSpec
       val count = "scope=affected_keys;changed_keys=(\\d+);.*".r
       steps.collectFirst { case ("left_join_execution_scope", count(n)) => n.toLong }.getOrElse(fail("no scope"))
     }
-    def appendedOnly: Boolean = ran("slice_append") && !ran("left_join_slice_merge") && !ran("left_join_slice_replace")
+    def replaced: Boolean =
+      Seq("left_join_slice_merge", "left_join_slice_replace", "left_join_located_replace").exists(ran)
+    def appendedOnly: Boolean = ran("slice_append") && !replaced
   }
 
   private def same(a: DataFrame, b: DataFrame): Unit = {
@@ -152,7 +154,7 @@ class LeftJoinAppendedFactsCdfSpec
     sql("INSERT INTO ljf_events VALUES (310,4,1.0),(311,4,2.0),(312,5,3.0)")
     sql("UPDATE ljf_profiles SET platform = 'app' WHERE path = 'p4'")
     val mixed = round()
-    mixed.ran("left_join_slice_merge") shouldBe true
+    (mixed.ran("left_join_slice_merge") || mixed.ran("left_join_located_replace")) shouldBe true
     mixed.changedKeys shouldBe 5L
     mixed.storedRead should be > 0L
     mixed.feed shouldBe (8L -> 5L)

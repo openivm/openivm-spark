@@ -106,6 +106,9 @@ For moving-source cutovers, use `'openivm.publish.replace'='true'` instead of
 atomically reconciles the destination's exact row multiset to the accepted MV
 cut, without a captured UUID/version, preserving its current identity, path and
 catalog registration. Subsequent REFRESH repairs foreign writes/rebuilds, including RESTORE.
+An otherwise identical CREATE IF NOT EXISTS or CREATE OR REPLACE can add this
+opt-in to an existing publisher without rewriting its tables; the next REFRESH
+uses it. Removing the opt-in or changing another declaration property still refuses.
 An identical CREATE IF NOT EXISTS on a previously published view leaves foreign
 destination rows untouched until REFRESH; first CREATE and interrupted first-publication
 retries still publish the new view's own snapshot.
@@ -113,6 +116,10 @@ Each takeover records `openivm.publication.originalVersion` for Delta RESTORE
 (subject to retention) and `openivm.publication.reason=replace_takeover`.
 A concurrent destination change refuses the commit. Schema/type/location checks
 and other-publisher ownership still refuse; the default remains parity-only.
+Existing STRICT consumers, including clocked views, consume a takeover's proven
+row changes; its publication reason is a receipt, not a change to the table contract.
+Missing change history or other metadata changes still require the reported
+one-time `REFRESH MATERIALIZED VIEW ... FULL` recovery before incremental refresh resumes.
 
 3. Verify the original ID, path, grants, schema and files did not change. The
    engine checks ordered names/types and `EXCEPT ALL` in both directions at the
@@ -781,7 +788,7 @@ candidates for output ordering and partitioning.
 
 Both load and repair plans must justify any further exclusions. Byte operations
 that never format binary data can ignore `spark.sql.binaryOutputStyle`.
-Simple columns, non-timestamp literals, zone-independent casts and basic
+Simple columns, non-timestamp literals, zone-independent casts and simple
 aggregates can ignore `spark.sql.session.timeZone`. A direct column projection
 also ignores `spark.sql.parser.escapedStringLiterals`,
 `spark.sql.datetime.java8API.enabled` and `spark.sql.legacy.sizeOfNull`:

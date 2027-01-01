@@ -44,7 +44,7 @@ class WindowCascadeReuseCompileCacheCdfSpec
     // materialized keys and the replacement rows from the locked parent.
     sql("DELETE FROM sw_input WHERE k = 2")
     sql("INSERT INTO sw_input SELECT CAST(id AS INT),5,7 FROM range(10001)")
-    check()
+    withoutLocatedReplace(check())
     val merged = sql("SHOW OPENIVM REFRESH PROFILE")
       .where("view_name IN ('sw_latest','default.sw_latest')")
       .select("step_name", "detail")
