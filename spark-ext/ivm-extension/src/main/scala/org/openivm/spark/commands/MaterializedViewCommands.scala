@@ -6629,11 +6629,11 @@ case class CreateMaterializedViewCommand(
         "proof",
         s"Missing the committed Delta history for the original CREATE attempt at $dataLocation; keeping its files"
       )
-    // A missing Delta log cannot identify files left at a skipped-input target.
     if (skipCreate) {
       val path = new Path(dataLocation)
       require(
-        ReservedCreate.emptyTarget(spark, path) || DeltaTable.isDeltaTable(spark, dataLocation),
+        ReservedCreate.emptyTarget(spark, path) || DeltaTable.isDeltaTable(spark, dataLocation) ||
+          (ifNotExists && ReservedCreate.retryable(spark, dataLocation)),
         "Unmarked skipped-input CREATE location"
       )
     }
@@ -7488,6 +7488,9 @@ case class CreateMaterializedViewCommand(
       if (!replacingTarget && cdf)
         Some(reservationProof)
       else None
+    lazy val skipReservation = reservationProof.reservation(DeltaInputs.definition(watermarkProps))
+    if (skipCreate && !preexistingDeltaPath)
+      ReservedCreate.requireInitialTarget(spark, dataLocation, skipReservation, ifNotExists)
     var recoveredWindowSettings = Option.empty[(String, String)]
     var createReceipt           = replayReceipt.orElse(stagedRecovery).filter(_ => preexistingDeltaPath)
     var receiptToken            = createWriteToken
@@ -7902,9 +7905,10 @@ case class CreateMaterializedViewCommand(
                             partitionColumns,
                             effectiveClusterCols.getOrElse(Nil),
                             requiredColumns,
-                            reservationProof.reservation(DeltaInputs.definition(watermarkProps)),
+                            skipReservation,
                             createBinding,
-                            createProof
+                            createProof,
+                            allowRetry = ifNotExists
                           )
                         } else spark.sql(loadSql)
                       }
@@ -8537,7 +8541,7 @@ case class CreateMaterializedViewCommand(
                       dataIdent,
                       dataLocation,
                       reservationProof,
-                      reservationProof.reservation(DeltaInputs.definition(watermarkProps))
+                      skipReservation
                     )
                   }
                   cleanupFailedCreateArtifacts(spark, name, dataIdent, dataLocation, writtenDataTableId, removeReserved)
