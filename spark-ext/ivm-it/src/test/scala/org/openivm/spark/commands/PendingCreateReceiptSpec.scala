@@ -6,7 +6,7 @@ import org.openivm.spark.common.DeltaTableVersion
 import org.openivm.spark.common.rocksdb.StateSyncWriterLeaseSpec
 
 private[commands] object PendingCreateReceiptStop {
-  val view = "default.pcr_required"
+  val view                     = "default.pcr_required"
   def body(root: Path): String = s"SELECT id FROM ${ColdCreateProof.source(root)}"
   def ddl(root: Path): String =
     s"CREATE MATERIALIZED VIEW IF NOT EXISTS $view " +
@@ -27,7 +27,7 @@ private[commands] object PendingCreateReceiptStop {
 }
 
 class PendingCreateReceiptSpec extends ColdCreateProofFixture {
-  it("retries a required-column CREATE from a cold pending generation using the new write receipt") {
+  it("fills a cold declared generation from its original cut without removing uncommitted Parquet") {
     import PendingCreateReceiptStop._
     val directory = root("pending-receipt")
     stopDriver(directory, "org.openivm.spark.commands.PendingCreateReceiptStop")
@@ -39,10 +39,20 @@ class PendingCreateReceiptSpec extends ColdCreateProofFixture {
       old.version shouldBe 0L
       old.metadata.configuration(MvCommandHelper.CreateRecoveryWatermarksMarker) shouldBe "pending"
       old.allFiles.isEmpty shouldBe true
-      spark.sql(ddl(directory)).collect()
-      DeltaTableVersion.requireSnapshot(spark, path).metadata.id should not be old.metadata.id
-      sameBag(spark.table(view), spark.sql(body(directory)))
+      val fs       = old.deltaLog.dataPath.getFileSystem(spark.sessionState.newHadoopConf())
+      val orphaned = fs.listStatus(old.deltaLog.dataPath).map(_.getPath).filter(_.getName.endsWith(".parquet"))
+      orphaned should not be empty
+      spark.sql(s"CREATE TABLE $view USING DELTA LOCATION '$path'")
       spark.sql(s"INSERT INTO ${ColdCreateProof.source(directory)} VALUES (8)")
+      spark.sql(ddl(directory)).collect()
+      val filled = DeltaTableVersion.requireSnapshot(spark, path)
+      filled.metadata.id shouldBe old.metadata.id
+      filled.version shouldBe 1L
+      orphaned.foreach { file =>
+        fs.exists(file) shouldBe true
+        filled.allFiles.filter(s"path = '${file.getName}'").isEmpty shouldBe true
+      }
+      sameBag(spark.table(view), spark.sql("SELECT 7 AS id UNION ALL SELECT 7"))
       spark.sql(s"REFRESH MATERIALIZED VIEW $view").collect()
       sameBag(spark.table(view), spark.sql(body(directory)))
     }

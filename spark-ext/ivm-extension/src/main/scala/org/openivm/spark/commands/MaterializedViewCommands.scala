@@ -3256,14 +3256,18 @@ private[commands] object MvCommandHelper {
   def recoverCreateWatermarkProperties(
       spark: SparkSession,
       location: String,
-      reclaimPendingFor: Option[(TableIdentifier, TableIdentifier)] = None
+      reclaimPendingFor: Option[(TableIdentifier, TableIdentifier)] = None,
+      replayEmpty: Option[CreateCommitReceipt] = None
   ): Option[Map[String, String]] =
     if (!DeltaTable.isDeltaTable(spark, location)) None
     else {
       val detail     = DeltaTable.forPath(spark, location).detail().select("id", "properties").head()
       val properties = Option(detail.getAs[Map[String, String]]("properties")).getOrElse(Map.empty)
       properties.get(CreateRecoveryWatermarksMarker) match {
-        case Some(value) if value.equalsIgnoreCase("true") =>
+        case Some(value)
+            if value.equalsIgnoreCase("true") ||
+              (value == "pending" && replayEmpty
+                .exists(r => r.tableId == detail.getAs[String]("id") && r.commits.size == 1)) =>
           val stateKeys = Set(
             InterceptLoadKey,
             CdfCreateSnapshots.Property,
@@ -6744,6 +6748,14 @@ case class CreateMaterializedViewCommand(
       !StreamingDependencyWitness.configured(spark) ||
       StreamingDependencyWitness.uncertifiedMaterializedCreate(spark, dataLocation, target.metadata.configuration)
     }
+    val declared = existingLoad.filter { target =>
+      requiredColumns.nonEmpty && !reservedTarget && !reservationProof.recorded &&
+      target.metadata.configuration.contains(CreateRecoveryProof.PrecommitProperty) &&
+      target.metadata.configuration.get(CreateRecoveryWatermarksMarker).contains("pending") &&
+      (target.version == 1L || (target.version == 0L && pinBinding.resolvedPins.isEmpty))
+    }
+    val emptyDeclaration = declared.filter(_.version == 0L)
+    var replayReceipt    = Option.empty[CreateCommitReceipt]
     val stagedRecovery = existingLoad
       .filter { target =>
         !reservedNeedsRebuild && !reservationProof.recorded &&
@@ -6752,10 +6764,7 @@ case class CreateMaterializedViewCommand(
       .map { target =>
         if (reservedTarget)
           StreamingDependencyWitness.requireNativeGeneration(spark, dataLocation, target.metadata.id)
-        if (
-          requiredColumns.nonEmpty && !reservedTarget && target.version == 1L &&
-          target.metadata.configuration.get(CreateRecoveryWatermarksMarker).contains("pending")
-        ) {
+        if (declared.nonEmpty) {
           CreatePublicationLedger.requireUnpublished(spark, dataLocation, target.metadata.id)
           val registered =
             validateCatalogRegistration(spark, dataIdent, dataLocation, requireExists = false, Some(target.metadata.id))
@@ -6763,7 +6772,8 @@ case class CreateMaterializedViewCommand(
             unclaimedCreateData(spark, name, dataIdent, dataLocation, own = registered, includeNested = true),
             s"Declared CREATE location is claimed: $dataLocation"
           )
-          reservationProof.sealDeclaredAppend(target)
+          if (target.version == 1L) reservationProof.finishDeclaredLoad(target, None)
+          else reservationProof.verifyStaged(target)
         } else reservationProof.verifyStaged(target)
       }
     val rebuildReserved = reservedTarget && !reservationProof.recorded && stagedRecovery.isEmpty
@@ -6825,7 +6835,12 @@ case class CreateMaterializedViewCommand(
         Some(retryCreateBinding)
       )
     val recoveredLoad =
-      recoverCreateWatermarkProperties(spark, dataLocation, Some(name -> dataIdent)).map(reusableLoad)
+      recoverCreateWatermarkProperties(
+        spark,
+        dataLocation,
+        Some(name -> dataIdent),
+        emptyDeclaration.flatMap(_ => stagedRecovery)
+      ).map(reusableLoad)
     val watermarkProps = profile.timeStep("create_capture_watermarks", s"sources=${qualNames.size}") {
       val pinnedVersions = SparkTimeTravelSql.resolvedVersionPins(pinBinding.resolvedPins)
       val pinnedWatermarks = MvMetadata.changeWatermarkProperties(
@@ -6868,6 +6883,34 @@ case class CreateMaterializedViewCommand(
             "CREATE source options changed"
           )
           require(recovered.contains(ClockedCdf.Property) == clocked.isDefined, "CREATE clock proof changed")
+          lazy val originalCut = CdfCreateSnapshots.recorded(
+            spark,
+            CdfCreateSnapshots.decode(recovered(CdfCreateSnapshots.Property)),
+            qualNames,
+            qualSchemas,
+            physicalInitialPlan
+          )
+          def fillDeclaration(plan: LogicalPlan, cut: CdfCreateSnapshots.Captured): Unit = emptyDeclaration.foreach {
+            t =>
+              val conf = spark.sessionState.conf
+              require(
+                !conf.ignoreMissingFiles && !conf.ignoreCorruptFiles && !anyRows && groupedWindowPlan.isEmpty &&
+                  !clocked.exists(_.usesRanges) && MvDeterminism.varyingExpressions(plan).isEmpty,
+                "Cannot replay the original declared CREATE load"
+              )
+              require(cut.versions == originalCut.versions, "Declared CREATE input cursor changed")
+              val rows = cut.initialRows(spark, plan)
+              require(
+                rows.schema.fields
+                  .map(f => f.name -> f.dataType)
+                  .toSeq == t.schema.fields.map(f => f.name -> f.dataType).toSeq &&
+                  !rows.queryExecution.withCachedData.exists(_.isInstanceOf[InMemoryRelation]),
+                "Cannot replay declared CREATE from changed or cached inputs"
+              )
+              cut.verify(spark)
+              replayReceipt = Some(reservationProof.finishDeclaredLoad(t, Some(rows)))
+          }
+          if (clocked.isEmpty && emptyDeclaration.nonEmpty) fillDeclaration(initialCountPlan, originalCut)
           require(
             !clocked.exists(_.usesRanges) || recovered.contains(RangeAggregateState.Property),
             "Cannot recover a range aggregate without its group state"
@@ -6917,12 +6960,20 @@ case class CreateMaterializedViewCommand(
                 proveRetained = signed.lenient
               )
             }
+            if (emptyDeclaration.nonEmpty) {
+              val micros = org.apache.spark.sql.catalyst.util.DateTimeUtils.instantToMicros(instant)
+              val bound = EvaluationClock.bind(spark, original, micros).getOrElse {
+                throw new IllegalStateException("Cannot replay the original declared CREATE clock")
+              }
+              fillDeclaration(bound, subscription.getOrElse(originalCut))
+            }
             if (signed.lenient) {
               val vector = CdfCreateSnapshots.decode(recovered(CdfCreateSnapshots.Property))
               val prior  = CdfCreateSnapshots.recorded(spark, vector, qualNames, qualSchemas, original)
               val cut    = subscription.getOrElse(prior)
               require(cut.versions == prior.versions, "Recovered input cursor differs from the CREATE snapshot")
-              ClockedCdf.verifyBaseline(spark, original, instant, cut, target, target.version)
+              val loaded = if (replayReceipt.isEmpty) target else target.deltaLog.update()
+              ClockedCdf.verifyBaseline(spark, original, instant, cut, loaded, loaded.version)
             }
           }
           recovered
@@ -7343,7 +7394,7 @@ case class CreateMaterializedViewCommand(
     // Delta identity of the backing table this operation actually wrote, used
     // to prove the catalog registration resolved to that exact table.
     var writtenDataTableId: Option[String] = None
-    var createReceipt                      = stagedRecovery.filter(_ => preexistingDeltaPath)
+    var createReceipt                      = replayReceipt.orElse(stagedRecovery).filter(_ => preexistingDeltaPath)
     val receiptToken =
       if (createReceipt.isDefined)
         existingLoad.get.metadata.configuration(CreateCommitReceipt.TokenKey)
