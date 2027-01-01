@@ -40,17 +40,25 @@ object OpenIvmStateLockedException {
       s"${OpenIvmRocksDBConf.MultiProcessKey}=true, or each must use its own ${FeatureGate.StatePathKey}" +
       root(path).fold("")(r => s" (shared root: $r)") + "."
 
-  private[rocksdb] def held(path: String, cause: Throwable): OpenIvmStateLockedException = {
+  private[rocksdb] def held(
+      path: String,
+      cause: Throwable,
+      publication: Boolean
+  ): OpenIvmStateLockedException = {
     val (owner, view) = describe(path)
     val where =
-      if (inProcess(cause)) "is already open in this Spark application outside the OpenIVM registry"
+      if (publication) "is still locked at the publication deadline"
+      else if (inProcess(cause)) "is already open in this Spark application outside the OpenIVM registry"
       else "is open in another Spark application, which holds its RocksDB lock"
+    val advice =
+      if (publication) s"Retry after the competing operation finishes or increase ${OpenIvmRocksDBConf.LockTimeoutKey}."
+      else remedy(path)
     new OpenIvmStateLockedException(
       Locked,
       owner,
       view,
       path,
-      s"[$Locked] The state of $owner $where ($path/LOCK). ${remedy(path)}",
+      s"[$Locked] The state of $owner $where ($path/LOCK). $advice",
       cause
     )
   }
@@ -74,15 +82,14 @@ object OpenIvmStateLockedException {
 
   private[rocksdb] def busy(path: String, waitedMs: Long, cause: Throwable): OpenIvmStateLockedException = {
     val (owner, view) = describe(path)
-    new OpenIvmStateLockedException(
-      Busy,
-      owner,
-      view,
-      path,
-      s"[$Busy] A commit to the state of $owner did not finish within $waitedMs ms, so its committed " +
-        s"state could not be read ($path). Retry the statement.",
-      cause
-    )
+    val reason = cause match {
+      case _: InterruptedException => s"Waiting for the store lock on the state of $owner was interrupted"
+      case _: java.util.concurrent.TimeoutException =>
+        s"Waiting for the store lock on the state of $owner timed out after $waitedMs ms"
+      case _ =>
+        s"A commit to the state of $owner did not finish within $waitedMs ms, so its committed state could not be read"
+    }
+    new OpenIvmStateLockedException(Busy, owner, view, path, s"[$Busy] $reason ($path). Retry the statement.", cause)
   }
 
   /** Whether `error` is RocksDB refusing an open because the store's `LOCK` is held. */

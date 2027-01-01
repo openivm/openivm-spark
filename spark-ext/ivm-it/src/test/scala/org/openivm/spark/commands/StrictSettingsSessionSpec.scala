@@ -37,13 +37,14 @@ class StrictSettingsSessionSpec extends IvmParitySpecBase("strict-settings-sessi
       message should include(restore)
       message should not include "baseline matches with"
     }
-    val ansi = spark.conf.get("spark.sql.ansi.enabled").toBoolean
-    MvCommandHelper.withSessionConf(spark, Map("spark.sql.ansi.enabled" -> (!ansi).toString)) {
+    val ansi   = spark.conf.get("spark.sql.ansi.enabled").toBoolean
+    val tuning = Map(FeatureGate.ProjectionCandidateLimitSparkKey -> "7", "spark.sql.files.maxRecordsPerFile" -> "1")
+    MvCommandHelper.withSessionConf(spark, tuning.updated("spark.sql.ansi.enabled", (!ansi).toString)) {
       intercept[WindowPartitionKeys.Unproven](refresh("sss_dim")).getMessage should
         include("the baseline matches with a different spark.sql.ansi.enabled")
     }
     mvDataVersion("sss_dim") shouldBe start
-    val row = refresh("sss_dim")
+    val row = MvCommandHelper.withSessionConf(spark, tuning)(refresh("sss_dim"))
     row.getAs[String]("outcome") shouldBe "incremental_executed"
     row.getAs[String]("reason") shouldBe "window_partition_keys"
   }
@@ -98,6 +99,26 @@ class StrictSettingsSessionSpec extends IvmParitySpecBase("strict-settings-sessi
       )
       .get
       ._2
+
+  it("normalizes SQL defaults but rechecks column exclusions when a filter appears") {
+    val columns                              = "SELECT k, v FROM sss_raw"
+    val wrapped                              = "SELECT k, v FROM sss_raw WHERE size(split(v, ',')) > 0"
+    val plain                                = baseline(columns, columns)
+    val filtered                             = baseline(wrapped, wrapped)
+    def accepts(stored: String, sql: String) = WindowPartitionKeys.matchesSettings(spark, stored, plan(sql))
+    Seq("spark.sql.parser.escapedStringLiterals", "spark.sql.legacy.sizeOfNull").foreach { key =>
+      val value = spark.sessionState.conf.getConfString(key).toBoolean
+      MvCommandHelper.withSessionConf(spark, Map(key -> (if (value) "TRUE" else "FALSE"))) {
+        accepts(filtered, wrapped) shouldBe true
+        accepts(plain, wrapped) shouldBe true
+      }
+      MvCommandHelper.withSessionConf(spark, Map(key -> (!value).toString)) {
+        accepts(filtered, wrapped) shouldBe false
+        accepts(plain, wrapped) shouldBe false
+        accepts(plain, columns) shouldBe true
+      }
+    }
+  }
 
   it("accepts a fetched binary style when no plan renders bytes as text") {
     // A Thrift fetch can set the style. Hashes, hex and stored bytes never format them.

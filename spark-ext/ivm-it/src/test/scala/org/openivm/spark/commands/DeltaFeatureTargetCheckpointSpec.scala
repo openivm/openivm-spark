@@ -2,6 +2,7 @@ package org.openivm.spark.commands
 
 import java.io.File
 
+import org.apache.spark.sql.delta.DeltaLog
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 class DeltaFeatureTargetCheckpointSpec extends IvmParitySpecBase("delta-feature-target-checkpoint") with CdfMode {
@@ -36,24 +37,30 @@ class DeltaFeatureTargetCheckpointSpec extends IvmParitySpecBase("delta-feature-
       view -> create
     }
 
-    views.foreach { case (view, _) =>
+    views.foreach { case (view, create) =>
+      sql(s"ALTER TABLE $view SET TBLPROPERTIES ('delta.checkpointInterval'='12')").collect()
+      verify(view, create, body, restart = false)
       sql(s"ALTER TABLE $view SET TBLPROPERTIES ('delta.checkpointPolicy'='v2')").collect()
     }
     views.zipWithIndex.foreach { case ((view, create), i) =>
       verify(view, create, body, restart = i == 0)
     }
 
+    append(source, views, body, 3, resume = false)
+    append(source, views, body, 4, resume = true)
+  }
+
+  private def append(source: String, views: Seq[(String, String)], body: String, id: Int, resume: Boolean): Unit = {
     val before = views.map { case (view, _) => view -> mvDataVersion(view) }.toMap
-    sql(s"INSERT INTO $source VALUES (3,30)").collect()
+    sql(s"INSERT INTO $source VALUES ($id,${id * 10})").collect()
     views.zipWithIndex.foreach { case ((view, create), i) =>
-      if (i == 0) restartSpark(extraSparkConf)
+      if (i == 0 && !resume) restartSpark(extraSparkConf)
       sql(create).collect()
-      sql(s"REFRESH MATERIALIZED VIEW $view").collect()
-      withClue(
-        s"$view target=${mvDataVersion(view)} rows=${spark.table(view).collect().toSeq} source=${spark.table(source).collect().toSeq}"
-      ) {
-        assertMvCorrect(view, body)
-      }
+      if (resume) sql(s"ALTER MATERIALIZED VIEW $view RESUME INPUTS FROM CURRENT SNAPSHOT").collect()
+      else sql(s"REFRESH MATERIALIZED VIEW $view").collect()
+      assertMvCorrect(view, body)
+      val log = DeltaLog.forTable(spark, mvDataLocation(view))
+      log.update().metadata.configuration("delta.checkpointPolicy") shouldBe "v2"
       val feed = spark.read
         .format("delta")
         .option("readChangeFeed", "true")
@@ -65,7 +72,7 @@ class DeltaFeatureTargetCheckpointSpec extends IvmParitySpecBase("delta-feature-
         "v",
         "CASE WHEN _change_type IN ('delete','update_preimage') THEN -1 ELSE 1 END AS sign"
       )
-      val expected = sql("SELECT 3L AS id, 30 AS v, 1 AS sign")
+      val expected = sql(s"SELECT ${id}L AS id, ${id * 10} AS v, 1 AS sign")
       actual.exceptAll(expected).count() shouldBe 0L
       expected.exceptAll(actual).count() shouldBe 0L
     }

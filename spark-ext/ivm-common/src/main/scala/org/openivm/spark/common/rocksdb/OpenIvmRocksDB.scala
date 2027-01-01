@@ -479,6 +479,8 @@ object OpenIvmRocksDB {
       }
   }
 
+  @volatile private[rocksdb] var beforeSnapshotOpenHookForTesting: String => Unit = (_ => ())
+
   /** The committed state of the store at `path`, read through a RocksDB read-only instance. That instance takes
     * no lock, writes no file and is closed before this returns, so the owner of the store, in this or another
     * process, is never blocked. A transaction commits when its manifest is published, so the manifests are read
@@ -506,6 +508,7 @@ object OpenIvmRocksDB {
         RocksDB.openReadOnly(listOptions, path).close()
         throw new RocksDBException(s"RocksDB listed no column family of $path, whose MANIFEST is missing or replaced")
       }
+      beforeSnapshotOpenHookForTesting(path)
       val opened =
         (DefaultColumnFamilyName +: InternalTxnColumnFamilyName +: families.toSeq.sorted).distinct
           .filter(existing.contains)
@@ -590,12 +593,14 @@ object OpenIvmRocksDB {
   *
   * @param lockWait how long an open waits for another process to release the store's RocksDB lock before it
   *                 fails with [[OpenIvmStateLockedException]]; bounded by the configured lock timeout
+  * @param lockDeadlineNanos shared deadline for a single operation spanning the registry, file and native locks
   */
 final class OpenIvmRocksDB(
     dbPath: String,
     val conf: OpenIvmRocksDBConf,
     columnFamilies: Seq[String],
-    lockWait: Long = OpenIvmRocksDB.DefaultLockWaitMs
+    lockWait: Long = OpenIvmRocksDB.DefaultLockWaitMs,
+    lockDeadlineNanos: Option[Long] = None
 ) {
   import OpenIvmRocksDB._
 
@@ -1262,6 +1267,22 @@ final class OpenIvmRocksDB(
   @volatile private var externalLockOwner: Thread = _
   private var externalLockDepth: Int              = 0
 
+  private def waitForLock(deadline: Long, pauseMs: Long): Boolean = {
+    val remaining = deadline - System.nanoTime()
+    if (remaining <= 0L) false
+    else {
+      // Stagger competing drivers and give even a short timeout its final acquisition attempt.
+      val delay = java.util.concurrent.ThreadLocalRandom.current().nextLong(pauseMs / 2, pauseMs + 1)
+      try TimeUnit.NANOSECONDS.sleep(math.min(remaining, TimeUnit.MILLISECONDS.toNanos(delay)))
+      catch {
+        case interrupted: InterruptedException =>
+          Thread.currentThread().interrupt()
+          throw OpenIvmStateLockedException.busy(normalizedDbPath, conf.lockTimeoutMs, interrupted)
+      }
+      true
+    }
+  }
+
   private def withExternalLock[A](measureWait: Boolean)(recordWaitNanos: Long => Unit)(body: => A): A = {
     val current = Thread.currentThread()
     if (externalLockOwner eq current) {
@@ -1273,11 +1294,13 @@ final class OpenIvmRocksDB(
       Files.createDirectories(dbDir)
       val ch = FileChannel.open(externalLockPath, StandardOpenOption.CREATE, StandardOpenOption.WRITE)
       try {
-        val waitStarted          = if (measureWait) System.nanoTime() else 0L
-        val deadline             = System.currentTimeMillis() + conf.lockTimeoutMs
+        val waitStarted = if (measureWait) System.nanoTime() else 0L
+        val deadline =
+          lockDeadlineNanos.getOrElse(System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(conf.lockTimeoutMs))
         var acquired: FileLock   = null
         var lastError: Throwable = null
-        while (acquired == null && System.currentTimeMillis() < deadline) {
+        var retry                = true
+        while (acquired == null && retry) {
           try {
             acquired = ch.tryLock()
           } catch {
@@ -1288,10 +1311,7 @@ final class OpenIvmRocksDB(
               lastError = e
               acquired = null
           }
-          if (acquired == null) {
-            try Thread.sleep(50)
-            catch { case _: InterruptedException => () }
-          }
+          if (acquired == null) retry = waitForLock(deadline, 50L)
         }
         if (measureWait) recordWaitNanos(System.nanoTime() - waitStarted)
         if (acquired == null) {
@@ -1312,15 +1332,15 @@ final class OpenIvmRocksDB(
     }
   }
 
-  /** Opens the store, waiting up to `lockWaitMs` while another process holds its RocksDB lock, as a short read-write
-    * open by another application does. A store still held after that fails with [[OpenIvmStateLockedException]].
+  /** A publication shares its acquisition deadline with the slot and file locks. Other opens use `lockWaitMs`.
+    * Only retry the native open, never an operation that could have already committed.
     */
   private def openNative(
       options: DBOptions,
       descriptors: Seq[ColumnFamilyDescriptor],
       handles: java.util.ArrayList[ColumnFamilyHandle]
   ): RocksDB = {
-    val deadline        = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(lockWaitMs)
+    val deadline        = lockDeadlineNanos.getOrElse(System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(lockWaitMs))
     var pause           = 10L
     var opened: RocksDB = null
     while (opened == null) {
@@ -1328,9 +1348,8 @@ final class OpenIvmRocksDB(
       catch {
         case error: RocksDBException if OpenIvmStateLockedException.isLockConflict(error) =>
           handles.clear()
-          if (System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(pause) - deadline > 0L)
-            throw OpenIvmStateLockedException.held(normalizedDbPath, error)
-          Thread.sleep(pause)
+          if (!waitForLock(deadline, pause))
+            throw OpenIvmStateLockedException.held(normalizedDbPath, error, publication = lockDeadlineNanos.isDefined)
           pause = math.min(pause * 2L, 200L)
       }
     }

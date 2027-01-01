@@ -351,7 +351,7 @@ class StrictGroupedCdfSpec extends IvmParitySpecBase("strict-grouped") with CdfM
     state(view) shouldBe before
   }
 
-  it("allows opt-in repair for a verified overwrite but not for a change feed gap") {
+  it("applies a verified overwrite incrementally but rejects a change feed gap") {
     seed("sg_gap", "sg_gap")
     val body = query("sg_gap")
     val view = "sg_guard"
@@ -360,13 +360,14 @@ class StrictGroupedCdfSpec extends IvmParitySpecBase("strict-grouped") with CdfM
     try {
       sql("INSERT OVERWRITE TABLE sg_gap_codes VALUES ('k4')")
       val reset = guarded(view)
-      reset.getAs[String]("outcome") shouldBe "correctness_repair_executed"
-      reset.getAs[String]("reason") shouldBe "strict_repair:source_replaced"
+      reset.getAs[String]("outcome") shouldBe "incremental_executed"
       assertMvCorrect(view, body)
       val before = state(view)
       sql("ALTER TABLE sg_gap_codes SET TBLPROPERTIES ('delta.enableChangeDataFeed'='false')")
       sql("UPDATE sg_gap_codes SET label='k2'")
+      sql("INSERT OVERWRITE TABLE sg_gap_codes VALUES ('k3')")
       sql("ALTER TABLE sg_gap_codes SET TBLPROPERTIES ('delta.enableChangeDataFeed'='true')")
+      sql("INSERT INTO sg_gap_codes VALUES ('k4')")
       intercept[IllegalStateException](guarded(view)).getMessage should include("INCREMENTAL STRICT")
       state(view) shouldBe before
     } finally spark.conf.unset(FeatureGate.StrictRepairEnabledKey)

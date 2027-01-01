@@ -18,6 +18,7 @@ import org.apache.spark.sql.connector.catalog.functions.BoundFunction
 import org.apache.spark.sql.execution.datasources.LogicalRelation
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.internal.openivm.SqlConfAccess
 import org.apache.spark.sql.types.ObjectType
 
 import java.util.Locale
@@ -61,6 +62,19 @@ private[spark] object SqlSettingsDigestInput {
   /** [[complete]] without the warehouse location and the `ignored` keys, which [[unusedCatalogOptions]] names. */
   def apply(spark: SparkSession, ignored: Set[String] = Set.empty): Map[String, String] =
     complete(spark) -- ignored - Placement
+
+  /** Restore the inherited projection cap before reading typed defaults and their fallbacks. */
+  def effective(spark: SparkSession, ignored: Set[String]): Map[String, String] = {
+    val inherited = complete(spark)
+    val conf      = spark.sessionState.conf
+    val settings = inherited.get(FeatureGate.ProjectionCandidateLimitInheritedKey).fold(conf) { _ =>
+      val copy = conf.clone()
+      val key  = FeatureGate.ProjectionCandidateLimitSparkKey
+      inherited.get(key).fold(copy.unsetConf(key))(copy.setConfString(key, _))
+      copy
+    }
+    SqlConfAccess.effective(settings) -- ignored - Placement - FeatureGate.TextScanGuardScopeKey
+  }
 
   /** The settings of `spark`, with the projection-candidate cap a REFRESH clone injected replaced by the
     * state it inherited (see [[limitMarker]]), so a digest taken under the cap equals the one taken without it.

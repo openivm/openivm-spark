@@ -83,15 +83,45 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
   val IncrementalSettingsKey = "_ivm_incremental_sql_settings"
   val SettingsKeys           = Seq(SettingsKey, IncrementalSettingsKey, WindowSettingsKey)
 
-  // Spark 4.1 registers a public default lazily, even during SHOW REFRESH SQL.
-  // Write the effective value; also recognize older cuts captured before registration.
-  private def settingsInputs(spark: SparkSession, query: Option[LogicalPlan] = None): List[Map[String, String]] = {
-    val ignored = query.fold(Set.empty[String])(plan => SqlSettingsDigestInput.unusedCatalogOptions(spark, Seq(plan)))
-    SqlSettingsDigestInput.registrations(spark, SqlSettingsDigestInput(spark, ignored))
+  private val Zone = "spark.sql.session.timeZone"
+  private val Columns =
+    Set("parser.escapedStringLiterals", "datetime.java8API.enabled", "legacy.sizeOfNull").map("spark.sql." + _) + Zone
+  private val Physical = Set(FeatureGate.ProjectionCandidateLimitSparkKey, "spark.sql.files.maxRecordsPerFile")
+  private val StrictReads =
+    Map("spark.sql.files.ignoreCorruptFiles" -> "false", "spark.sql.files.ignoreMissingFiles" -> "false")
+
+  // Most specific proof first. Do not infer an exclusion from an unset optional setting.
+  private val scopes = for {
+    (name, keys) <- Seq("columns" -> Columns, "zoneless" -> Set(Zone), "all" -> Set.empty[String])
+    style        <- Seq("raw", "style")
+  } yield Scope(s"effective:$name:$style", keys, style == "raw")
+
+  private val WithExactSettings = "(.+:[0-9a-f]{64}):[0-9a-f]{64}".r
+  private case class Scope(tag: String, excluded: Set[String], raw: Boolean) {
+    def permits(plan: LogicalPlan): Boolean =
+      (excluded.isEmpty || (if (excluded == Columns) directColumns(plan) else !readsSessionZone(plan))) &&
+        (!raw || !formatsBinary(plan))
+
+    def digest(spark: SparkSession, input: Map[String, String], exact: Boolean): String = {
+      val prefix = s"${spark.version}:$tag"
+      val scoped = FullSourceSnapshot.settingsDigest(prefix, input -- excluded, raw, ignorePartitionSizing = true)
+      // An upstream policy switch can add a filter. If the exclusion no longer holds, check every value.
+      if (exact && (excluded.nonEmpty || raw)) FullSourceSnapshot.settingsDigest(scoped, input, false, true)
+      else scoped
+    }
+
+    def matches(spark: SparkSession, input: Map[String, String], baseline: String, plan: LogicalPlan): Boolean =
+      baseline match {
+        case WithExactSettings(scoped) if permits(plan) => scoped == digest(spark, input, exact = false)
+        case _                                          => baseline == digest(spark, input, exact = true)
+      }
   }
 
-  private def digest(spark: SparkSession, input: Map[String, String], ignoreBinaryStyle: Boolean): String =
-    FullSourceSnapshot.settingsDigest(spark.version, input, ignoreBinaryStyle, ignorePartitionSizing = true)
+  private def recorded(spark: SparkSession, baseline: String) =
+    scopes.find(scope => baseline.startsWith(s"${spark.version}:${scope.tag}:"))
+
+  private def effectiveInput(spark: SparkSession, ignored: Set[String]): Map[String, String] =
+    SqlSettingsDigestInput.registrations(spark, SqlSettingsDigestInput.effective(spark, ignored ++ Physical)).head
 
   // Spark reads spark.sql.binaryOutputStyle where it renders bytes as text (casts, pretty
   // strings, CSV/XML generators) or parses text into bytes (CSV/XML readers). Writes store raw
@@ -149,26 +179,48 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         n
     }.nonEmpty
 
-  // The physical initial load may include a binary helper that the public
-  // repair plan does not expose. The full digest is always sufficient.
-  def matchesSettings(spark: SparkSession, baseline: String, query: => LogicalPlan): Boolean =
-    settingsInputs(spark, Some(query)).exists { input =>
-      baseline == digest(spark, input, ignoreBinaryStyle = false) ||
-      (baseline == digest(spark, input, ignoreBinaryStyle = true) && !formatsBinary(query))
+  def matchesSettings(spark: SparkSession, baseline: String, plan: LogicalPlan, idleCdf: Boolean = false): Boolean = {
+    val ignored = SqlSettingsDigestInput.unusedCatalogOptions(spark, Seq(plan))
+    val scope   = recorded(spark, baseline)
+    // Old cuts hashed display strings, including the zone and lazily registered defaults.
+    val inputs =
+      if (scope.isDefined) List(effectiveInput(spark, ignored))
+      else SqlSettingsDigestInput.registrations(spark, SqlSettingsDigestInput(spark, ignored))
+    def accepts(input: Map[String, String]) = scope match {
+      case Some(proof) => proof.matches(spark, input, baseline, plan)
+      case None =>
+        def digest(raw: Boolean) = FullSourceSnapshot.settingsDigest(spark.version, input, raw, true)
+        baseline == digest(false) || (baseline == digest(true) && !formatsBinary(plan))
     }
+    inputs.exists(input => accepts(input) || (idleCdf && accepts(input ++ StrictReads)))
+  }
 
   /** Recorded settings keys that this session does not reproduce. */
-  def driftedSettings(spark: SparkSession, properties: Map[String, String], query: => LogicalPlan): Set[String] =
-    SettingsKeys.filter(key => properties.get(key).exists(saved => !matchesSettings(spark, saved, query))).toSet
+  def driftedSettings(spark: SparkSession, meta: MvMetadata, plan: => LogicalPlan, idleCdf: Boolean): Set[String] =
+    SettingsKeys.filter(key => meta.properties.get(key).exists(s => !matchesSettings(spark, s, plan, idleCdf))).toSet
 
-  /** Whether rows can depend on the session time zone, as `CAST(ts AS DATE)` does. */
+  // A bare column reads no string literal, size expression or external Java date.
+  private def directColumns(plan: LogicalPlan): Boolean = plan match {
+    case Project(columns, child) =>
+      columns.forall {
+        case _: Attribute | Alias(_: Attribute, _) => true
+        case _                                     => false
+      } && directColumns(child)
+    case alias: SubqueryAlias                                          => directColumns(alias.child)
+    case _: org.apache.spark.sql.execution.datasources.LogicalRelation => true
+    case _                                                             => false
+  }
+
+  // A parsed TIMESTAMP literal already embeds the zone. Only exempt known independent expressions.
   def readsSessionZone(query: LogicalPlan): Boolean =
     query
       .collectWithSubqueries { case node =>
-        node.expressions.exists(_.exists {
-          case cast: Cast                 => cast.needsTimeZone
-          case _: TimeZoneAwareExpression => true
-          case _                          => false
+        node.isInstanceOf[LocalRelation] || node.expressions.exists(_.exists {
+          case _: Attribute | _: Alias | _: AggregateExpression | _: Count | _: Sum | _: Average | _: Min | _: Max =>
+            false
+          case literal: Literal => literal.dataType == TimestampType
+          case cast: Cast       => cast.needsTimeZone
+          case _                => true
         })
       }
       .contains(true)
@@ -192,13 +244,9 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       }
       // A refresh judges the style on its own plan. Keep it whenever either plan
       // renders binary values as text, so the full digest still matches.
-      Some(
-        key -> digest(
-          spark,
-          settingsInputs(spark, Some(query)).head,
-          !formatsBinary(query) && !repairQuery.exists(formatsBinary)
-        )
-      )
+      val plans = query +: repairQuery.toList
+      val input = effectiveInput(spark, SqlSettingsDigestInput.unusedCatalogOptions(spark, plans))
+      scopes.find(scope => plans.forall(scope.permits)).map(scope => key -> scope.digest(spark, input, exact = true))
     }
 
   private def outerJoin(query: LogicalPlan): Boolean =
@@ -4697,10 +4745,10 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         }
     prove(baseline.startsWith(spark.version + ":"), "Spark version changed; recreate the view on this runtime")
     if (!matchesSettings(spark, baseline, analyzed)) {
-      val differs = settingsDifference(spark, baseline)
+      val differs = settingsDifference(spark, baseline, analyzed)
       throw new Unproven(
         "Restore the baseline spark.sql.* settings and defaults (including spark.sql.session.timeZone and " +
-          "spark.sql.legacy.sizeOfNull) or recreate the view" +
+          "spark.sql.legacy.sizeOfNull), run REFRESH MATERIALIZED VIEW ... FULL or recreate the view" +
           (if (differs.isEmpty) "" else differs.mkString(" (the baseline matches with ", ", ", ")"))
       )
     }
@@ -4713,23 +4761,20 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     "spark.sql.datetime.java8API.enabled"
   )
 
-  private def settingsDifference(spark: SparkSession, baseline: String): Seq[String] =
-    settingsInputs(spark).flatMap { input =>
-      def hit(candidate: Map[String, String]) =
-        Seq(false, true).exists(ignore => digest(spark, candidate, ignore) == baseline)
-      if (digest(spark, input, ignoreBinaryStyle = true) == baseline)
+  private def settingsDifference(spark: SparkSession, baseline: String, plan: LogicalPlan): Seq[String] =
+    recorded(spark, baseline).toSeq.flatMap { scope =>
+      val input = effectiveInput(spark, SqlSettingsDigestInput.unusedCatalogOptions(spark, Seq(plan)))
+      if (scope.raw && formatsBinary(plan) && baseline.startsWith(scope.digest(spark, input, exact = false)))
         Seq("the binary output style excluded, but this refresh plan renders binary values as text")
       else
         namedSettings
+          .filterNot(scope.excluded)
           .filter { key =>
-            input.get(key).map(_.toLowerCase(java.util.Locale.ROOT)).exists {
-              case "true"  => hit(input.updated(key, "false"))
-              case "false" => hit(input.updated(key, "true"))
-              case _       => false
-            }
+            Seq(input - key, input.updated(key, "true"), input.updated(key, "false"))
+              .exists(candidate => candidate != input && scope.matches(spark, candidate, baseline, plan))
           }
           .map(key => s"a different $key")
-    }.distinct
+    }
 
   private[commands] def comparableResult(schema: StructType, keys: Seq[String]): Boolean =
     WindowActiveKeys.comparable(schema, keys) && !schema.exists(f =>

@@ -246,6 +246,51 @@ class IncrementalStateSyncSpec extends IvmParitySpecBase("incremental-state-sync
     OpenIvmStateSync.maybeRestore(spark)
     Files.readAllBytes(file) shouldBe Array[Byte](2)
   }
+
+  Seq(1, 4).foreach { advances =>
+    it(s"reselects V3 within the retry bound when retention advances $advances times before manifest open") {
+      freshRoot()
+      val state = Files.write(local.resolve("state"), Array[Byte](0))
+      OpenIvmStateSync.backupNow(spark)
+      (1 to advances).foreach { version =>
+        Files.write(state, Array[Byte](version.toByte))
+        interruptCommit()
+      }
+      reset()
+      val pending = records(".pending").iterator
+      OpenIvmIncrementalSnapshot.beforeRootOpenHookForTesting = (fs, selected) => {
+        if (pending.hasNext) {
+          val record = new HadoopPath(pending.next().toUri)
+          val name   = record.getName.stripPrefix(".").stripSuffix(".pending")
+          fs.rename(record, new HadoopPath(record.getParent, s"$name.commit")) shouldBe true
+          val result = OpenIvmStateSync.pruneGenerations(fs, new HadoopPath(control.toUri), 1, None, 0L)
+          result.failure shouldBe empty
+          fs.exists(selected) shouldBe false
+        }
+      }
+      try {
+        if (advances == 4) {
+          val error = intercept[StateSyncWriterException](OpenIvmStateSync.maybeRestore(spark))
+          error.errorClass shouldBe StateSyncWriterException.StaleState
+          error.sqlState shouldBe "40001"
+          error.retryable shouldBe true
+          Files.exists(state) shouldBe false
+        }
+        OpenIvmStateSync.maybeRestore(spark)
+        Files.readAllBytes(state) shouldBe Array[Byte](advances.toByte)
+      } finally OpenIvmIncrementalSnapshot.beforeRootOpenHookForTesting = null
+    }
+  }
+
+  it("fails closed when a manifest is missing for a still-committed generation") {
+    freshRoot()
+    publishLargeFile()
+    val manifest = snapshot(records(".commit").last).resolve("manifest.v3")
+    reset()
+    Files.delete(manifest)
+    intercept[OpenIvmIncrementalSnapshot.MissingManifest](OpenIvmStateSync.maybeRestore(spark))
+    Files.exists(local) shouldBe false
+  }
 }
 
 /** A new destination starts without a V3 lineage or explicit opt-in. The local layout must still fence old readers. */

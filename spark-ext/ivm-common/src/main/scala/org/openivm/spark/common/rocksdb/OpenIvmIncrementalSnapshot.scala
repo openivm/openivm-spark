@@ -31,6 +31,13 @@ private[rocksdb] object OpenIvmIncrementalSnapshot {
 
   val ManifestName = "manifest.v3"
 
+  @volatile var beforeRootOpenHookForTesting: (FileSystem, Path) => Unit = null
+
+  final class MissingManifest(snapshot: Path, cause: java.io.FileNotFoundException)
+      extends IOException(s"openivm state-sync: committed generation $snapshot is missing its V3 manifest", cause) {
+    val generation: String = snapshot.getName
+  }
+
   /** The root of an inventory whose top page is in a publication's namespace. */
   val RootBytes: Int = 4 + 8 + 8 + RefBytes
 
@@ -50,8 +57,10 @@ private[rocksdb] object OpenIvmIncrementalSnapshot {
   /** The root of the inventory whose SHA-256 is `digest`, read to its end: past the magic, at the totals. */
   private def readRoot(fs: FileSystem, snapshot: Path, digest: String): DataInputStream = {
     OpenIvmSnapshotArchive.checkInterrupted()
-    val path  = new Path(snapshot, ManifestName)
-    val input = fs.open(path)
+    val path = new Path(snapshot, ManifestName)
+    val input =
+      try fs.open(path)
+      catch { case error: java.io.FileNotFoundException => throw new MissingManifest(snapshot, error) }
     val raw =
       try input.readNBytes(RootBytes + 1)
       finally input.close()
@@ -331,6 +340,7 @@ private[rocksdb] object OpenIvmIncrementalSnapshot {
       full: Boolean,
       collect: Boolean
   )(include: String => Boolean): Option[Inventory] = {
+    Option(beforeRootOpenHookForTesting).foreach(_(fs, snapshot))
     val root  = readRoot(fs, snapshot, digest)
     var files = root.readLong()
     var bytes = root.readLong()

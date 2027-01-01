@@ -56,6 +56,7 @@ object StateSyncWriterException {
   val StaleLocalState: String   = "OPENIVM_STATE_SYNC_STALE_LOCAL_STATE"
   val Unsupported: String       = "OPENIVM_STATE_SYNC_WRITER_LEASE_UNSUPPORTED"
   val UnsupportedFormat: String = "OPENIVM_STATE_SYNC_UNSUPPORTED_FORMAT"
+  val IncompatibleStore: String = "OPENIVM_STATE_SYNC_INCOMPATIBLE_STORE"
   val UnprovenStore: String     = "OPENIVM_STATE_SYNC_UNPROVEN_STORE"
 
   private val Restart = "Restart the application to restore the newest published state, then rerun the command."
@@ -118,6 +119,17 @@ object StateSyncWriterException {
         s"Writing from this state would roll that generation back, so OpenIVM refused. $Restart"
     )
 
+  private[rocksdb] def prunedManifest(root: String, generation: String): StateSyncWriterException =
+    new StateSyncWriterException(
+      StaleState,
+      "40001",
+      retryable = true,
+      root,
+      None,
+      s"The V3 manifest for generation $generation was pruned from the OpenIVM state-sync root $root before it " +
+        "could be restored. Nothing was installed. Retry the command to select current state."
+    )
+
   private[rocksdb] def unsupported(root: String, scheme: String): StateSyncWriterException =
     new StateSyncWriterException(
       Unsupported,
@@ -173,6 +185,49 @@ object StateSyncWriterException {
     refused
   }
 
+  private val RetainedHistory =
+    "A fresh CREATE discards retained subscription history and can include corrections skipped on skip-listed inputs."
+
+  // RocksDB reports newer table formats as Corruption too. Only the native format diagnostic distinguishes them.
+  private val UnsupportedTable = """(?i)\bunsupported format_version:\s*([0-9]+)\b""".r
+
+  private[rocksdb] def nativeFormat(error: Throwable): Option[String] =
+    Iterator
+      .iterate(error)(_.getCause)
+      .takeWhile(_ != null)
+      .take(32)
+      .collect { case native: org.rocksdb.RocksDBException =>
+        native
+      }
+      .flatMap { native =>
+        val messages =
+          Option(native.getMessage).iterator ++ Option(native.getStatus).flatMap(s => Option(s.getState)).iterator
+        messages.map(UnsupportedTable.findFirstMatchIn)
+      }
+      .collectFirst { case Some(found) => found.group(1) }
+
+  private[rocksdb] def readStore[A](root: String, store: String, generation: Option[String])(read: => A): A =
+    try read
+    catch {
+      case error @ (_: IOException | _: org.rocksdb.RocksDBException)
+          if !error.isInstanceOf[java.io.InterruptedIOException] && !error.isInstanceOf[StateSyncWriterException] =>
+        val version = nativeFormat(error).getOrElse(throw error)
+        val refused = new StateSyncWriterException(
+          IncompatibleStore,
+          "0A000",
+          retryable = false,
+          root,
+          None,
+          s"RocksDB cannot read store $store at the OpenIVM state-sync root $root" +
+            generation.fold("")(name => s" (generation $name)") +
+            s": native table format_version: $version may be unsupported by this reader. " +
+            "This is not the V2/V3 snapshot format. Return to the writer runtime or a compatible one " +
+            s"and retry on the unchanged root before considering repair. $RetainedHistory"
+        )
+        refused.initCause(error)
+        throw refused
+    }
+
   /** Restore found a store in the root's newest generation whose commits this build cannot prove. */
   private[rocksdb] def unprovenStore(
       root: String,
@@ -188,10 +243,8 @@ object StateSyncWriterException {
       None,
       s"The newest state published to the OpenIVM state-sync root $root" +
         generation.fold("")(name => s" (generation $name)") + s" holds the store $store, whose commits this build " +
-        s"cannot prove (${cause.getMessage}). Another writer committed to it without recording that commit for this " +
-        "build, or it is damaged. Nothing was restored or changed. Restore the root from a copy this build " +
-        "published, or set spark.openivm.stateSync.uri to an empty directory in the same lakehouse and DROP and " +
-        "CREATE its views and streaming tables again."
+        s"cannot prove (${cause.getMessage}). Nothing was restored or changed. Preserve the root and verify " +
+        s"the commit evidence with the writer runtime before restoring a verified copy. $RetainedHistory"
     )
     refused.initCause(cause)
     refused

@@ -4,9 +4,8 @@ import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.delta.DeltaLog
 import org.openivm.spark.common.{CdfWatermarkCatalog, MvCatalog, MvMetadata, RefreshPolicy}
 
-/** A same-definition CREATE OR REPLACE refreshes under the current policy. STRICT refuses before any write
-  * when a watermark is missing or the source was overwritten; explicit FULL rebuilds it in place. A cast or CHECK
-  * failure during that explicit rebuild leaves the view and its policy unchanged.
+/** A same-definition CREATE OR REPLACE preserves the current policy. STRICT consumes a covered overwrite but
+  * refuses a missing watermark. Failed incremental and explicit FULL writes leave the view and its policy unchanged.
   */
 class SameDefinitionRebuildCdfSpec extends SourceHistoryLossScenarios("same-definition-rebuild") {
 
@@ -54,7 +53,7 @@ class SameDefinitionRebuildCdfSpec extends SourceHistoryLossScenarios("same-defi
     views.foreach { case (view, query, policy) =>
       withClue(s"$view: ") {
         val before = identity(view)
-        if (policy == "INCREMENTAL STRICT") {
+        if (reasons.nonEmpty && policy == "INCREMENTAL STRICT") {
           val version = backingVersion(view)
           val saved   = meta(view)
           val refused = intercept[Exception](refresh(view))
@@ -64,8 +63,8 @@ class SameDefinitionRebuildCdfSpec extends SourceHistoryLossScenarios("same-defi
           meta(view) shouldBe saved
           backingVersion(view) shouldBe version
           sql(s"REFRESH MATERIALIZED VIEW $view FULL")
-          meta(view).refreshPolicy shouldBe RefreshPolicy.IncrementalStrict
         } else create(view, policy, query, orReplace = true)
+        meta(view).refreshPolicy.sql shouldBe policy
         identity(view) shouldBe before
         assertMvCorrect(view, query)
       }
@@ -91,13 +90,13 @@ class SameDefinitionRebuildCdfSpec extends SourceHistoryLossScenarios("same-defi
     incremental("sdw", views)
   }
 
-  it("rebuilds a view whose source was overwritten since it last read it") {
+  it("refreshes in place under the saved policy after a covered overwrite") {
     val views = settled("sdo")
     sql(
       "INSERT OVERWRITE sdo_src VALUES " +
         (1 to 30).map(i => s"($i, '${"abcd".charAt(i % 4)}', ${i * 5 % 17 + 2}, 'o${i % 3}')").mkString(", ")
     )
-    rebuildUnderPolicy(views, Seq("INCREMENTAL STRICT refuses a full refresh"))
+    rebuildUnderPolicy(views, Nil)
     incremental("sdo", views)
   }
 
@@ -116,7 +115,7 @@ class SameDefinitionRebuildCdfSpec extends SourceHistoryLossScenarios("same-defi
   private def failsKeepingPolicy(view: String, policy: String, query: String, error: String): Unit = {
     val (saved, version) = (meta(view), backingVersion(view))
     val refused          = intercept[Exception](create(view, policy, query, orReplace = true))
-    messages(refused) should include("INCREMENTAL STRICT refuses a full refresh")
+    messages(refused) should include(error)
     meta(view) shouldBe saved
     backingVersion(view) shouldBe version
     val failed = intercept[Exception](sql(s"REFRESH MATERIALIZED VIEW $view FULL"))
@@ -126,9 +125,6 @@ class SameDefinitionRebuildCdfSpec extends SourceHistoryLossScenarios("same-defi
   }
 
   private def stillStrict(view: String, query: String): Unit = {
-    val version = backingVersion(view)
-    intercept[Exception](refresh(view)).getMessage should include("INCREMENTAL STRICT refuses a full refresh")
-    backingVersion(view) shouldBe version
     sql(s"REFRESH MATERIALIZED VIEW $view FULL")
     meta(view).refreshPolicy shouldBe RefreshPolicy.IncrementalStrict
     assertMvCorrect(view, query)

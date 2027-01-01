@@ -69,7 +69,9 @@ class StateSyncWriterLeaseSpec extends IvmParitySpecBase("state-sync-writer-leas
   override protected def extraSparkConf: Map[String, String] = Map(
     FeatureGate.StateSyncUriKey            -> new File(warehouseDir, "wl-default").getAbsoluteFile.toURI.toString,
     FeatureGate.StateSyncAsyncEnabledKey   -> "false",
-    FeatureGate.StateSyncWriterLeaseTtlKey -> "2s"
+    FeatureGate.StateSyncWriterLeaseTtlKey -> "2s",
+    FeatureGate.StateSyncIncrementalEnabledKey ->
+      Option(System.getenv("OPENIVM_TEST_STATE_SYNC_INCREMENTAL_ENABLED")).getOrElse("false")
   )
 
   private final class Holder(process: Process, log: Path) {
@@ -148,6 +150,39 @@ class StateSyncWriterLeaseSpec extends IvmParitySpecBase("state-sync-writer-leas
       try entries.iterator().asScala.map(_.getFileName.toString).filter(_.endsWith(".commit")).toVector.sorted
       finally entries.close()
     }
+  }
+
+  private def publishSuccessor(root: Path): String = {
+    val control  = root.resolve(".openivm-state-sync")
+    val newest   = commits(root).last.stripSuffix(".commit")
+    val next     = f"${newest.takeWhile(_ != '-').toLong + 1000L}%019d-${UUID.randomUUID()}"
+    val snapshot = Files.createDirectories(control.resolve("snapshots").resolve(next))
+    val name =
+      if (FeatureGate.stateSyncIncrementalEnabled(spark)) OpenIvmIncrementalSnapshot.ManifestName else "snapshot.zip"
+    val source = control.resolve("snapshots").resolve(newest).resolve(name)
+    Files.copy(source, snapshot.resolve(name), StandardCopyOption.COPY_ATTRIBUTES)
+    val record = new String(Files.readAllBytes(control.resolve("commits").resolve(s"$newest.commit")), UTF_8)
+    Files.write(control.resolve("commits").resolve(s"$next.commit"), record.replace(newest, next).getBytes(UTF_8))
+    next
+  }
+
+  private def staleInsert(root: Path, source: String, duringTakeover: Boolean): Unit = {
+    val newest          = commits(root).last.stripSuffix(".commit")
+    var published       = Option.empty[String]
+    def advance(): Unit = if (published.isEmpty) published = Some(publishSuccessor(root))
+    if (duringTakeover) OpenIvmStateSync.setBeforeWriterAcquireHookForTesting(() => advance())
+    else advance()
+    val refused =
+      try refusal(sql(s"INSERT INTO $source VALUES (2)").collect())
+      finally OpenIvmStateSync.setBeforeWriterAcquireHookForTesting(null)
+    refused.errorClass shouldBe StaleState
+    refused.retryable shouldBe true
+    refused.sqlState shouldBe "40001"
+    refused.getMessage should include(newest)
+    refused.getMessage should include(published.get)
+    commits(root).last shouldBe s"${published.get}.commit"
+    newestRecord(root).held shouldBe false
+    spark.table(source).count() shouldBe 1L
   }
 
   private def newestRecord(root: Path): StateSyncWriterLease.Record = {
@@ -351,29 +386,20 @@ class StateSyncWriterLeaseSpec extends IvmParitySpecBase("state-sync-writer-leas
   }
 
   it("refuses a writer whose state is older than a generation another application published") {
-    withRoot("stale") { root =>
+    withRoot("stale") { _ =>
       sql("CREATE TABLE wl_stale_src (id INT) USING DELTA")
       sql("INSERT INTO wl_stale_src VALUES (1)")
       sql("CREATE MATERIALIZED VIEW wl_stale_mv AS SELECT id FROM wl_stale_src").collect()
-      OpenIvmStateSync.releaseWriterLeases(None)
-      // Another application takes the released root and publishes a newer generation.
-      val control  = root.resolve(".openivm-state-sync")
-      val newest   = commits(root).last.stripSuffix(".commit")
-      val next     = f"${newest.takeWhile(_ != '-').toLong + 1000L}%019d-${UUID.randomUUID()}"
-      val snapshot = Files.createDirectories(control.resolve("snapshots").resolve(next))
-      Files.copy(
-        control.resolve("snapshots").resolve(newest).resolve("snapshot.zip"),
-        snapshot.resolve("snapshot.zip"),
-        StandardCopyOption.COPY_ATTRIBUTES
-      )
-      val record = new String(Files.readAllBytes(control.resolve("commits").resolve(s"$newest.commit")), UTF_8)
-      Files.write(control.resolve("commits").resolve(s"$next.commit"), record.replace(newest, next).getBytes(UTF_8))
-
-      val refused = refusal(sql("INSERT INTO wl_stale_src VALUES (2)").collect())
-      refused.errorClass shouldBe StaleState
-      refused.getMessage should include(next)
-      refused.getMessage should include(newest)
-      spark.table("wl_stale_src").count() shouldBe 1L
+    }
+    withRoot("stale") { root =>
+      staleInsert(root, "wl_stale_src", duringTakeover = false)
+      staleInsert(root, "wl_stale_src", duringTakeover = true)
+      val before = commits(root).last
+      sql("INSERT INTO wl_stale_src VALUES (2)").collect()
+      spark.table("wl_stale_src").count() shouldBe 2L
+      refreshMv("wl_stale_mv")
+      assertMvCorrect("wl_stale_mv", "SELECT id FROM wl_stale_src")
+      commits(root).last should be > before
     }
   }
 
@@ -384,30 +410,8 @@ class StateSyncWriterLeaseSpec extends IvmParitySpecBase("state-sync-writer-leas
       sql("CREATE MATERIALIZED VIEW wl_raced_mv AS SELECT id FROM wl_raced_src").collect()
       OpenIvmStateSync.releaseWriterLeases(None)
       // Between this application's check and its takeover, the writer it replaces publishes once more.
-      val control   = root.resolve(".openivm-state-sync")
-      val newest    = commits(root).last.stripSuffix(".commit")
-      val next      = f"${newest.takeWhile(_ != '-').toLong + 1000L}%019d-${UUID.randomUUID()}"
-      val published = new java.util.concurrent.atomic.AtomicBoolean(false)
-      OpenIvmStateSync.setBeforeWriterAcquireHookForTesting { () =>
-        if (published.compareAndSet(false, true)) {
-          val snapshot = Files.createDirectories(control.resolve("snapshots").resolve(next))
-          Files.copy(
-            control.resolve("snapshots").resolve(newest).resolve("snapshot.zip"),
-            snapshot.resolve("snapshot.zip"),
-            StandardCopyOption.COPY_ATTRIBUTES
-          )
-          val record = new String(Files.readAllBytes(control.resolve("commits").resolve(s"$newest.commit")), UTF_8)
-          Files.write(control.resolve("commits").resolve(s"$next.commit"), record.replace(newest, next).getBytes(UTF_8))
-        }
-        ()
-      }
-      val refused =
-        try refusal(sql("INSERT INTO wl_raced_src VALUES (2)").collect())
-        finally OpenIvmStateSync.setBeforeWriterAcquireHookForTesting(null)
-      published.get shouldBe true
-      refused.errorClass shouldBe StaleState
-      refused.getMessage should include(next)
-      newestRecord(root).held shouldBe false
+      staleInsert(root, "wl_raced_src", duringTakeover = true)
+      refusal(sql("INSERT INTO wl_raced_src VALUES (2)").collect()).errorClass shouldBe StaleState
       spark.table("wl_raced_src").count() shouldBe 1L
     }
   }

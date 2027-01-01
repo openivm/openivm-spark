@@ -1,7 +1,7 @@
 package org.openivm.spark.commands
 
 import com.fasterxml.jackson.databind.ObjectMapper
-import org.openivm.spark.common.{FeatureGate, MvCatalog, SqlSettingsDigestInput}
+import org.openivm.spark.common.{FeatureGate, MvCatalog, OpenIvmInputSignatureException, SqlSettingsDigestInput}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 /** The SQL settings a view records leave out the warehouse location and the options of catalogs its query never
@@ -108,6 +108,55 @@ class IrrelevantSettingsCdfSpec extends IvmParitySpecBase("irrelevant-settings")
           RefreshEvidence.Unreplayable.SettingsChanged
       } finally spark.conf.set(Read, "a")
     } finally spark.conf.set(Unused, "/warehouse/a")
+  }
+
+  it("keeps skipped inputs through equivalent SETs and refuses clock or runtime drift without adopting a new cut") {
+    sql("CREATE TABLE dsc_skip_src (region INT, amount INT) USING DELTA")
+    sql("INSERT INTO dsc_skip_src VALUES (1,4),(1,4)")
+    val view = "dsc_skip"
+    val id   = spark.sessionState.sqlParser.parseTableIdentifier(view)
+    def meta = MvCatalog.lookup(spark, id).get
+    val create = s"CREATE MATERIALIZED VIEW IF NOT EXISTS $view REFRESH POLICY AUTO AS " +
+      "SELECT region, SUM(amount) AS total, COUNT(*) AS n FROM dsc_skip_src " +
+      "WITH ('changeFeedMode'='log','skipChangeCommits'='true') GROUP BY region"
+    val commands = Seq(create, s"REFRESH MATERIALIZED VIEW $view")
+    def run()    = commands.foreach(sql(_).collect())
+    sql(create).collect()
+    val original = meta
+    val version  = mvDataVersion(view)
+    def refused(reason: String): Unit = {
+      val before = meta
+      commands.foreach { statement =>
+        val error = intercept[OpenIvmInputSignatureException](sql(statement).collect())
+        (error.getCondition, error.getSqlState) shouldBe ("OPENIVM_INPUT_SIGNATURE_MISMATCH", "55000")
+        Seq(reason, s"Spark ${spark.version}", "same state root", "previously skipped corrections")
+          .foreach(text => error.getMessage should include(text))
+        meta shouldBe before
+        mvDataVersion(view) shouldBe version
+      }
+    }
+    val reader             = "spark.sql.parquet.enableVectorizedReader"
+    val parser             = "spark.sql.parser.escapedStringLiterals"
+    val time               = "spark.sql.legacy.timeParserPolicy"
+    def setting(k: String) = spark.sessionState.conf.getConfString(k)
+    val defaults = Seq(reader, parser, time).map(k => k -> setting(k).toUpperCase(java.util.Locale.ROOT)).toMap
+    MvCommandHelper.withSessionConf(spark, defaults)(run())
+    meta shouldBe original
+    def drift(k: String, value: String) =
+      MvCommandHelper.withSessionConf(spark, Map(k -> value))(refused("SQL settings changed"))
+    drift(reader, (!setting(reader).toBoolean).toString)
+    sql("UPDATE dsc_skip_src SET amount=204")
+    sql("INSERT INTO dsc_skip_src VALUES (1,2)")
+    drift(parser, (!setting(parser).toBoolean).toString)
+    drift(time, if (defaults(time) == "LEGACY") "CORRECTED" else "LEGACY")
+    drift("spark.sql.openivm.test.unknownOption", "changed")
+    val writer = if (spark.version.startsWith("3.")) "4.1.0" else "3.5.1"
+    val legacy = original.properties(ClockedCdf.Property).replace(s"|${spark.version}:effective:", s"|$writer:")
+    MvCatalog.updateProperties(spark, id, original.properties.updated(ClockedCdf.Property, legacy))
+    try refused(s"recorded on Spark $writer")
+    finally MvCatalog.updateProperties(spark, id, original.properties)
+    run()
+    assertMvCorrect(view, "SELECT 1 AS region, 10L AS total, 3L AS n")
   }
 
   it("matches a FULL snapshot recorded with the warehouse location and unused catalog options") {

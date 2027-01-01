@@ -65,7 +65,7 @@ class PublishedTableCdfSpec extends IvmParitySpecBase("published-table") with Cd
     val query = "SELECT k, SUM(v) AS total FROM pub177_src GROUP BY k"
     sql("CREATE TABLE pub177_src(k INT,v INT) USING DELTA")
     sql("INSERT INTO pub177_src VALUES (1,4),(1,5),(2,3)")
-    spark.sql(s"CREATE TABLE $out USING DELTA TBLPROPERTIES ('business.owner'='team') AS $query")
+    sql(s"CREATE TABLE $out USING DELTA TBLPROPERTIES ('business.owner'='team') AS $query")
     val start = head(out)
     val files = spark.table(out).inputFiles.toSet
     val ddl   = adopt(view, out, query)
@@ -76,20 +76,39 @@ class PublishedTableCdfSpec extends IvmParitySpecBase("published-table") with Cd
     val first = guard(out)
     sql(ddl.replace("VIEW ", "VIEW IF NOT EXISTS "))
     guard(out) shouldBe first
+    // #727: a STRICT consumer sees a receipt-only WRITE, then inserts, updates, deletes and a full overwrite.
+    val reader = "pub727_reader"
+    val body   = s"SELECT k, SUM(total) AS amount FROM $out GROUP BY k"
+    sql(s"CREATE MATERIALIZED VIEW $reader REFRESH POLICY INCREMENTAL STRICT AS $body")
+    def consume(): Unit = {
+      refreshMv(reader)
+      assertMvCorrect(reader, body)
+    }
+    val baseline = mvDataVersion(reader)
+    refreshMv(view)
+    consume()
+    mvDataVersion(reader) shouldBe baseline
+    sql("INSERT INTO pub177_src VALUES (4,6)")
+    refreshMv(view)
+    consume()
     sql("INSERT INTO pub177_src VALUES (1,7),(3,8)")
     refreshMv(view)
     meta(view).refreshType should not be RefreshTypeCode.FullRefresh
     assertMvCorrect(out, query)
+    consume()
     sql(s"OPTIMIZE $out").collect()
     sql(s"VACUUM $out RETAIN 168 HOURS").collect()
     sql("DELETE FROM pub177_src WHERE k=2")
     refreshMv(view)
     assertMvCorrect(out, query)
+    consume()
     sql(s"DROP MATERIALIZED VIEW $view")
     head(out).metadata.id shouldBe start.metadata.id
     head(out).deltaLog.dataPath shouldBe start.deltaLog.dataPath
     head(out).metadata.configuration("business.owner") shouldBe "team"
     assertMvCorrect(out, query)
+    sql(s"INSERT OVERWRITE TABLE $out VALUES (5,6L),(5,6L)")
+    consume()
   }
 
   it(

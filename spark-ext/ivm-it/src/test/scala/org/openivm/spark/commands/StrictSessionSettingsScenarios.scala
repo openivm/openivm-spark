@@ -5,14 +5,14 @@ import org.openivm.spark.parity.base.IvmParitySpecBase
 
 /** Stored rows keep the session settings they were computed under, such as the time zone
   * of `CAST(ts AS DATE)`. STRICT refuses to merge them with rows computed under other
-  * settings, and a non-STRICT refresh rebuilds a view that reads the time zone instead.
+  * settings, and a non-STRICT refresh rebuilds the view instead.
   * Every name uses the `sss_` prefix.
   */
 abstract class StrictSessionSettingsScenarios extends IvmParitySpecBase("strict-session-settings") {
   self: org.openivm.spark.parity.base.IvmParityMode =>
 
   override protected def extraSparkConf: Map[String, String] =
-    Map(FeatureGate.StateSyncAsyncEnabledKey -> "false")
+    Map(FeatureGate.StateSyncAsyncEnabledKey -> "false", FeatureGate.RuntimeEmptyDeltaSkipEnabledKey -> "true")
 
   private val strict = "REFRESH POLICY INCREMENTAL STRICT"
 
@@ -86,6 +86,69 @@ abstract class StrictSessionSettingsScenarios extends IvmParitySpecBase("strict-
         refreshMv(view)
         withClue(view) { assertMvCorrect(view, body) }
       }
+    }
+  }
+
+  it("guards quiet and pending null sizes, then resumes incremental refresh after a new baseline") {
+    val size   = "spark.sql.legacy.sizeOfNull"
+    val ansi   = "spark.sql.ansi.enabled"
+    val hash   = "0123456789abcdef0123456789abcdef"
+    val body   = "SELECT id, size(split(tokens, ',')) AS n FROM sss_tokens"
+    val locked = "sss_strict"
+    val autos  = Seq("sss_quiet", "sss_pending")
+    val views  = autos :+ locked
+    def create() = views.foreach { view =>
+      val policy = if (view == locked) strict else "REFRESH POLICY AUTO"
+      sql(s"""CREATE MATERIALIZED VIEW IF NOT EXISTS $view
+             |TBLPROPERTIES ('dbt.fabricspark.materialized_view.query_hash'='$hash') $policy AS $body""".stripMargin)
+    }
+    def refresh(view: String) = sql(s"REFRESH MATERIALIZED VIEW $view EXPECT QUERY HASH '$hash' IF EXISTS").head()
+    def cut = {
+      val m       = MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(locked)).get
+      val offsets = CdfWatermarkCatalog.getAll(spark, locked, m.sourceTables)
+      val pending = StagingCatalog.collectFor(spark, locked, m.sourceTables, m.sourceWatermarks)
+      (mvDataVersion(locked), m, offsets, pending)
+    }
+    def rebuild(view: String): Unit = {
+      val receipt = refresh(view)
+      receipt.getAs[String]("reason") shouldBe "sql_settings_changed"
+      receipt.getAs[String]("outcome") shouldBe "full_refresh_executed"
+      assertMvCorrect(view, body)
+      val version = mvDataVersion(view)
+      refresh(view).getAs[String]("outcome") shouldBe "no_pending_deltas"
+      mvDataVersion(view) shouldBe version
+    }
+    MvCommandHelper.withSessionConf(spark, Map(ansi -> "false", size -> "true")) {
+      sql("CREATE TABLE sss_tokens (id INT, tokens STRING) USING DELTA")
+      sql("INSERT INTO sss_tokens VALUES (1,NULL),(2,'a,b')")
+      create()
+      MvCommandHelper.withSessionConf(spark, Map(size -> "false")) {
+        create()
+        autos.foreach { view =>
+          if (view == "sss_pending") sql("INSERT INTO sss_tokens VALUES (3,NULL)")
+          val before = cut
+          intercept[WindowPartitionKeys.Unproven](refresh(locked)).getMessage should include(size)
+          cut shouldBe before
+          rebuild(view)
+        }
+        sql(s"REFRESH MATERIALIZED VIEW $locked FULL")
+        assertMvCorrect(locked, body)
+        sql("INSERT INTO sss_tokens VALUES (4,NULL)")
+        views.foreach { view =>
+          refresh(view).getAs[String]("outcome") shouldBe "incremental_executed"
+          assertMvCorrect(view, body)
+        }
+        if (changeFeedMode == ChangeFeedMode.Cdf)
+          sql(s"ALTER MATERIALIZED VIEW ${autos.head} SET REFRESH POLICY INCREMENTAL")
+      }
+      if (changeFeedMode == ChangeFeedMode.Cdf) {
+        sql("ALTER TABLE sss_tokens SET TBLPROPERTIES ('sss.marker'='metadata')")
+        rebuild(autos.head)
+        sql("INSERT INTO sss_tokens VALUES (5,'x')")
+        sql("DELETE FROM sss_tokens WHERE id=5")
+      }
+      MvCommandHelper.withSessionConf(spark, Map(ansi -> "true"))(rebuild(autos.head))
+      rebuild(autos.head)
     }
   }
 

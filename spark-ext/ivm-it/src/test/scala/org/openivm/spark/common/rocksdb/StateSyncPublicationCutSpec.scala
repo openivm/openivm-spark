@@ -32,12 +32,23 @@ abstract class StateSyncPublicationCutScenarios(incremental: Boolean)
       OpenIvmStateSync.setStateSyncRequestReceiptHookForTesting(null)
       super.afterAll()
     } finally {
+      OpenIvmRocksDBRegistry.closeAll()
+      OpenIvmStateSync.resetForTesting()
       deleteDir(state)
       deleteDir(remote)
     }
 
-  private def exercise(step: Int, crash: Boolean, metadataChange: Boolean = false): Unit = {
-    val prefix = s"sspc_${if (incremental) "v3" else "v2"}_${step}_${if (crash) "crash" else "commit"}_$metadataChange"
+  private def restore(restart: Boolean): Unit = {
+    if (restart) stopSpark()
+    OpenIvmRocksDBRegistry.closeAll()
+    deleteDir(new File(state, "_openivm"))
+    OpenIvmStateSync.resetForTesting()
+    if (restart) startSpark(extraSparkConf)
+    OpenIvmStateSync.maybeRestore(spark)
+  }
+
+  private def exercise(step: Int, crash: Boolean, metadataChange: Boolean = false, cold: Boolean = false): Unit = {
+    val prefix = s"sspc_${format.toLowerCase}_${step}_${if (crash) "crash" else "commit"}_${metadataChange}_$cold"
     val names = Seq("a", "b", "fast").map { suffix =>
       val name = s"${prefix}_$suffix"
       sql(s"CREATE TABLE ${name}_src (id INT, v INT) USING DELTA")
@@ -48,7 +59,10 @@ abstract class StateSyncPublicationCutScenarios(incremental: Boolean)
     }
     names.take(2).foreach(name => CdfWatermarkCatalog.put(spark, name, "cut_probe", 7L))
     OpenIvmStateSync.backupNow(spark)
-    sql(s"INSERT INTO ${prefix}_fast_src VALUES (2, 20)")
+    if (cold) {
+      restore(restart = true)
+      names.take(2).foreach(name => CdfWatermarkCatalog.get(spark, name, "cut_probe") shouldBe Some(7L))
+    } else sql(s"INSERT INTO ${prefix}_fast_src VALUES (2, 20)")
     receipts.clear()
     OpenIvmStateSync.setStateSyncRequestReceiptHookForTesting(receipt => { receipts.add(receipt); () })
     val parked                        = new CountDownLatch(1)
@@ -71,7 +85,7 @@ abstract class StateSyncPublicationCutScenarios(incremental: Boolean)
     }
     try {
       parked.await(30, TimeUnit.SECONDS) shouldBe true
-      val fast = Future { refreshMv(s"${prefix}_fast") }
+      val fast = Future { if (cold) OpenIvmStateSync.backupNow(spark) else refreshMv(s"${prefix}_fast") }
       try {
         if (metadataChange) {
           val deadline = System.nanoTime() + 30.seconds.toNanos
@@ -98,14 +112,11 @@ abstract class StateSyncPublicationCutScenarios(incremental: Boolean)
       release.countDown()
       pool.shutdown()
     }
-    OpenIvmRocksDBRegistry.closeAll()
-    deleteDir(new File(state, "_openivm"))
-    OpenIvmStateSync.resetForTesting()
-    OpenIvmStateSync.maybeRestore(spark)
-    names.take(2).foreach { name =>
-      CdfWatermarkCatalog.get(spark, name, "cut_probe") shouldBe Some(if (crash) 7L else 91L)
+    restore(restart = cold)
+    names.take(2).zipWithIndex.foreach { case (name, index) =>
+      CdfWatermarkCatalog.get(spark, name, "cut_probe") shouldBe Some(if (crash || index >= step) 7L else 91L)
     }
-    Seq("a", "b", "fast").foreach { suffix =>
+    if (!cold) Seq("a", "b", "fast").foreach { suffix =>
       assertMvCorrect(s"${prefix}_$suffix", s"SELECT id, v FROM ${prefix}_${suffix}_src")
     }
   }
@@ -121,6 +132,9 @@ abstract class StateSyncPublicationCutScenarios(incremental: Boolean)
   }
   it(s"$format waits when a catalog projection read by the fast command differs from the committed cut") {
     exercise(2, crash = false, metadataChange = true)
+  }
+  it(s"$format installs a restored committed cut before its first synchronous publication") {
+    exercise(1, crash = false, cold = true)
   }
 }
 

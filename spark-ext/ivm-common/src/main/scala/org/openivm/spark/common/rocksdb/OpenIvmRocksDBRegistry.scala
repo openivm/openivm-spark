@@ -11,6 +11,8 @@ import org.rocksdb.{RocksDBException, Status}
 import org.slf4j.LoggerFactory
 
 import java.io.{File, IOException}
+import java.nio.charset.StandardCharsets.UTF_8
+import java.nio.file.{Files, Paths}
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger}
@@ -55,7 +57,9 @@ object OpenIvmRocksDBRegistry {
   private final case class Handover(db: OpenIvmRocksDB, conf: OpenIvmRocksDBConf, columnFamilies: Set[String])
 
   private final class Slot(canonicalPath: String) {
-    private val lock = new ReentrantLock()
+    private val lock = new ReentrantLock(true)
+    // Nested dependency mutations borrow the outer operation's handle, never a second native lock.
+    private var scoped: Entry = null
     // Written under `lock`; read without it to find a live handle, which a reader re-checks before use.
     @volatile private var entry: Entry = null
     // Set (under `lock`) at the instant this slot is pruned from `entries`.
@@ -237,7 +241,7 @@ object OpenIvmRocksDBRegistry {
     def retireIfEmpty(): Boolean =
       !lock.hasQueuedThreads && lock.tryLock() && {
         try {
-          if (entry == null && handedOver == null) retired = true
+          if (entry == null && scoped == null && handedOver == null) retired = true
           retired
         } finally lock.unlock()
       }
@@ -261,20 +265,41 @@ object OpenIvmRocksDBRegistry {
 
     /** Runs `body` with this JVM's open handle, or with one opened for `body` alone and closed after it. The slot
       * stays locked throughout, so no other thread of this JVM opens the store natively meanwhile. A thread that
-      * already waits here gets the store open; it cannot give up waiting, so the last one closes the store.
+      * waits without a deadline can take over an open handle. Timed waiters may leave the queue, so they
+      * never participate in handoff and release the store for other drivers after each operation.
       */
-    def transient[A](conf: OpenIvmRocksDBConf, requestedColumnFamilies: Set[String])(body: OpenIvmRocksDB => A): A = {
-      transientWaiters.incrementAndGet()
-      lock.lock()
-      transientWaiters.decrementAndGet()
+    def transient[A](conf: OpenIvmRocksDBConf, requestedColumnFamilies: Set[String], deadline: Option[Long])(
+        body: OpenIvmRocksDB => A
+    ): A = {
+      deadline match {
+        case None =>
+          transientWaiters.incrementAndGet()
+          lock.lock()
+          transientWaiters.decrementAndGet()
+        case Some(end) =>
+          try {
+            if (!lock.tryLock(end - System.nanoTime(), TimeUnit.NANOSECONDS))
+              throw OpenIvmStateLockedException.busy(
+                canonicalPath,
+                conf.lockTimeoutMs,
+                new java.util.concurrent.TimeoutException
+              )
+          } catch {
+            case e: InterruptedException =>
+              Thread.currentThread().interrupt()
+              throw OpenIvmStateLockedException.busy(canonicalPath, conf.lockTimeoutMs, e)
+          }
+      }
       try {
         if (retired) throw SlotRetiredSignal
-        val current = entry
+        val current = if (entry != null) entry else scoped
         if (current != null) {
           assertSubset(canonicalPath, current, requestedColumnFamilies)
           body(current.db)
         } else {
-          if (handedOver != null && (handedOver.conf != conf || handedOver.columnFamilies != requestedColumnFamilies))
+          if (
+            handedOver != null && (deadline.isDefined || handedOver.conf != conf || handedOver.columnFamilies != requestedColumnFamilies)
+          )
             closeHandover()
           val received = handedOver
           handedOver = null
@@ -284,20 +309,31 @@ object OpenIvmRocksDBRegistry {
               new OpenIvmRocksDB(
                 canonicalPath,
                 conf,
-                requestedColumnFamilies.toSeq.sorted.filterNot(_ == OpenIvmRocksDB.DefaultColumnFamilyName)
+                requestedColumnFamilies.toSeq.sorted.filterNot(_ == OpenIvmRocksDB.DefaultColumnFamilyName),
+                lockDeadlineNanos = deadline
               )
           var failure: Throwable = null
           try {
-            if (received == null) db.load()
-            val result = body(db)
-            maintainTransient(db, conf)
-            result
+            def run(): A = {
+              val result = body(db)
+              maintainTransient(db, conf)
+              result
+            }
+            if (deadline.isDefined) db.withSession {
+              scoped = Entry(db, requestedColumnFamilies, Set.empty)
+              run()
+            }
+            else {
+              if (received == null) db.load()
+              run()
+            }
           } catch {
             case error: Throwable =>
               failure = error
               throw error
           } finally {
-            if (failure == null && transientWaiters.get() > 0)
+            scoped = null
+            if (deadline.isEmpty && failure == null && transientWaiters.get() > 0)
               handedOver = Handover(db, conf, requestedColumnFamilies)
             else
               try db.close()
@@ -515,12 +551,13 @@ object OpenIvmRocksDBRegistry {
     OpenIvmStateSync.maybeRestore(spark)
     val canonicalPath = canonicalLocalPath(dbPath)
     afterSlotSelectionHookForTesting(canonicalPath)
-    val conf     = OpenIvmRocksDBConf.fromSpark(spark)
-    val waitMs   = patienceMs.getOrElse(conf.lockTimeoutMs)
-    val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(waitMs)
-    var result   = Option.empty[Option[A]]
-    var failure  = Option.empty[Throwable]
-    var pause    = 5L
+    val conf      = OpenIvmRocksDBConf.fromSpark(spark)
+    val waitMs    = patienceMs.getOrElse(conf.lockTimeoutMs)
+    val deadline  = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(waitMs)
+    var result    = Option.empty[Option[A]]
+    var failure   = Option.empty[Throwable]
+    var pause     = 5L
+    var missingAt = Option.empty[(String, Set[String])]
     while (result.isEmpty) {
       if (!new File(canonicalPath, "CURRENT").isFile) result = Some(None)
       else
@@ -556,9 +593,17 @@ object OpenIvmRocksDBRegistry {
                     if (recoverAbandoned(canonicalPath, conf, deadline)) pause = 0L
                 }
               } catch {
-                // The owner may delete a file the snapshot is opening: compaction, log rollover or a DROP.
+                // The owner may delete a file the snapshot is opening: compaction, log rollover or a DROP. RocksDB
+                // reports that as Corruption, so the store is corrupt only if a re-read misses the same files while
+                // CURRENT and its MANIFEST are unchanged.
                 case error: RocksDBException if Option(error.getStatus).exists(_.getCode == Status.Code.Corruption) =>
-                  throw new OpenIvmStateCorruptException(canonicalPath, error)
+                  val missing = missingFiles(canonicalPath, error)
+                  val seen    = manifestState(canonicalPath) -> missing
+                  if (missing.isEmpty || missingAt.contains(seen))
+                    throw new OpenIvmStateCorruptException(canonicalPath, error)
+                  missingAt = Some(seen)
+                  failure = Some(error)
+                  pause = 0L
                 case error: RocksDBException => failure = Some(error)
                 case error: IOException      => failure = Some(error)
               }
@@ -573,6 +618,36 @@ object OpenIvmRocksDBRegistry {
     result.get
   }
 
+  private val StoreFile = """(\d+)\.(sst|ldb|log|blob)|MANIFEST-\d+""".r
+
+  /** The store files a RocksDB "No such file or directory" status names that the store no longer has. */
+  private def missingFiles(canonicalPath: String, error: RocksDBException): Set[String] = {
+    val message = (Option(error.getMessage) ++ Option(error.getStatus).flatMap(s => Option(s.getState))).mkString(" ")
+    def absent(name: String): Boolean = !new File(canonicalPath, name).exists()
+    if (!message.contains("No such file or directory")) Set.empty
+    else
+      StoreFile
+        .findAllMatchIn(message)
+        .flatMap { m =>
+          Option(m.group(2)) match {
+            // RocksDB looks for a missing NNNNNN.sst under its legacy NNNNNN.ldb name too, and may report either.
+            case Some("sst" | "ldb") =>
+              Some(s"${m.group(1)}.sst").filter(table => absent(table) && absent(s"${m.group(1)}.ldb"))
+            case _ => Some(m.matched).filter(absent)
+          }
+        }
+        .toSet
+  }
+
+  /** The MANIFEST that CURRENT names and its length, which change whenever the store records a new version. */
+  private def manifestState(canonicalPath: String): String =
+    try {
+      val manifest = new String(Files.readAllBytes(Paths.get(canonicalPath, "CURRENT")), UTF_8).trim
+      s"$manifest:${new File(canonicalPath, manifest).length()}"
+    } catch {
+      case NonFatal(_) => ""
+    }
+
   private def recoverAbandoned(canonicalPath: String, conf: OpenIvmRocksDBConf, deadline: Long): Boolean = {
     val slot = slotFor(canonicalPath)
     try slot.recoverIfUnheld(conf, deadline - System.nanoTime())
@@ -584,11 +659,16 @@ object OpenIvmRocksDBRegistry {
     * store once `body` ends. In multi-process mode every operation already does so. A store another application
     * holds fails with [[OpenIvmStateLockedException]]. `body` must use only the handle it is given for this store.
     */
-  private[common] def withTransient[A](spark: SparkSession, dbPath: String, columnFamilies: Seq[String])(
+  private[common] def withTransient[A](
+      spark: SparkSession,
+      dbPath: String,
+      columnFamilies: Seq[String],
+      bounded: Boolean = false
+  )(
       body: OpenIvmRocksDB => A
   ): A = {
     val conf = OpenIvmRocksDBConf.fromSpark(spark)
-    if (conf.multiProcess) body(getOrOpen(spark, dbPath, columnFamilies))
+    if (conf.multiProcess && !bounded) body(getOrOpen(spark, dbPath, columnFamilies))
     else {
       installShutdownHookIfNeeded(spark)
       OpenIvmStateSync.maybeRestore(spark)
@@ -598,11 +678,14 @@ object OpenIvmRocksDBRegistry {
           _ == OpenIvmRocksDB.DefaultColumnFamilyName
         )
       def underBarrier(): A = {
+        val deadline =
+          if (bounded) Some(System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(conf.lockTimeoutMs)) else None
         var result   = Option.empty[A]
         var attempts = 0
         while (result.isEmpty) {
           val slot = slotFor(canonicalPath)
-          try result = Some(slot.transient(conf, requested)(body))
+          if (bounded) afterSlotSelectionHookForTesting(canonicalPath)
+          try result = Some(slot.transient(conf, requested, deadline)(body))
           catch {
             case SlotRetiredSignal =>
               evictIfRetired(canonicalPath, slot)

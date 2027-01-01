@@ -511,9 +511,17 @@ class MvCatalogSpec extends AnyFunSpec with BeforeAndAfterAll with BeforeAndAfte
       val mvBoth     = sampleMeta("src_b", sources = Seq("orders", "products"))
       Seq(mvOrders, mvProducts, mvBoth).foreach(MvCatalog.upsert(spark, _))
 
+      Seq("orders", "products").foreach { source =>
+        OpenIvmRocksDBRegistry.close(OpenIvmStatePaths.sourceDependencyDbPath(spark, source))
+      }
+      def readers(source: String)          = RocksDbMvCatalogBackend.currentReaders(spark, source).get.keySet
+      def serializedName(meta: MvMetadata) = RocksDbMvCatalogBackend.serializeName(meta.name)
+
       val forOrders = MvCatalog.viewsForSource(spark, "orders")
       forOrders.map(_.name).toSet shouldBe Set(mvOrders.name, mvBoth.name)
+      readers("orders") shouldBe Set(serializedName(mvOrders), serializedName(mvBoth))
 
+      readers("products") shouldBe Set(serializedName(mvProducts), serializedName(mvBoth))
       val forProducts = MvCatalog.viewsForSource(spark, "products")
       forProducts.map(_.name).toSet shouldBe Set(mvProducts.name, mvBoth.name)
     }

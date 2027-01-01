@@ -596,6 +596,45 @@ object DeltaCommitClassifier {
     }
   }
 
+  /** After CDF preflight, allow ordinary overwrites and publisher receipts, not DDL or storage changes. */
+  private[spark] def checkedOverwrite(snapshot: Snapshot, start: Long): BatchVerdict = {
+    val log = snapshot.deltaLog
+    val receiptKeys = Set("generation", "version", "commit", "refreshId", "originalVersion")
+      .map("openivm.publication." + _)
+    def contract(m: Metadata) = m.copy(configuration = m.configuration -- receiptKeys)
+    val before                = contract(StatementSnapshots.at(log, start).metadata)
+    if (contract(snapshot.metadata) != before || LogInputs.isLogInput(log)) return Replace
+    def changed(action: Action): Boolean = action match {
+      case m: Metadata => contract(m) != before
+      case _: Protocol => true
+      case _           => false
+    }
+    def ordinaryWrite(actions: Seq[Action]) = actions.collect { case i: CommitInfo => i } match {
+      case Seq(i) if i.operation == "WRITE" =>
+        i.operationParameters.get("mode").exists(m => normalizeParameter(m).equalsIgnoreCase("Overwrite"))
+      case _ => false
+    }
+    val commits               = log.getChanges(start + 1L, failOnDataLoss = true)
+    var verdict: BatchVerdict = Noop
+    var version               = start
+    while (version < snapshot.version && verdict != Replace) {
+      if (!commits.hasNext) return Replace
+      val (v, actions) = commits.next()
+      version += 1
+      if (v != version || actions.exists(changed)) return Replace
+      val current = classifyCommit(actions) match {
+        case Replace if ordinaryWrite(actions) =>
+          if (DeltaSourceChanges.mayRetract(actions) || hasDeletionVectorAdd(actions)) Mutating
+          else if (hasNoFileActions(actions)) Noop
+          else if (hasNoDataChange(actions)) Replace
+          else InsertOnly
+        case other => other
+      }
+      verdict = combine(verdict, current)
+    }
+    verdict
+  }
+
   private[common] def isPredicateScopedOverwrite(parameters: Map[String, String]): Boolean = {
     val predicate = parameters
       .get("predicate")

@@ -9,6 +9,13 @@ Delta catalogs and CDF keep progress in Delta. Optional recovery copies do not
 contain the Delta tables, and asynchronous state sync can lag.
 [Open the editable DrawIO](../../docs/images/openivm-state-stores.drawio).
 
+Writers to one source dependency index queue fairly within a JVM. Each
+operation releases the store it opened so other drivers can publish.
+The queue and lock retries share `spark.openivm.rocksdb.lockTimeout`
+(default 60 seconds). Retry `OPENIVM_STATE_BUSY` (local queue) or
+`OPENIVM_STATE_LOCKED` (held store). Synchronized roots still require one
+writer; other shared stores still need `spark.openivm.rocksdb.multiProcess`.
+
 ## Crash-safe snapshots
 
 Synchronous backups retain per-namespace request barriers: only requests captured
@@ -136,6 +143,16 @@ data and commits together, and this build captures no store without its head,
 so only such a release can have deleted it. A store this build still cannot
 prove is refused with `OPENIVM_STATE_SYNC_UNPROVEN_STORE`, and nothing is
 restored.
+
+A reader that reports `Corrupt or unsupported format_version: 6` may simply
+be older than the writer. The version here belongs to a native RocksDB
+table file, not the V2 or V3 state-sync snapshot. Keep the root intact and
+retry with the writer runtime or a compatible reader before attempting
+repair. This applies to the diagnostic profile too: an unsupported format
+does not prove that the profile is damaged. Starting from an empty root is
+not recovery. A fresh baseline can include corrections the old subscription
+skipped, changing a retained sum from 9 to 609
+([#724](https://github.com/openivm/openivm-spark/issues/724)).
 
 If a store still has transaction records awaiting cleanup, startup runs
 normal recovery on a temporary copy, not the live files. A store with no
@@ -951,9 +968,10 @@ names the `holder`.
 | Error class | SQLSTATE | What happened | What to do |
 | --- | --- | --- | --- |
 | `OPENIVM_STATE_SYNC_WRITER_CONFLICT` | `55P03` | Another application holds the root's lease and is still running, or its lease outlasted `spark.openivm.stateSync.writerLease.wait`. The message names its application ID and name, host, process and local state, when its lease expires, and whether it is running or how long the command waited. Nothing was changed. | Retry after it ends. If its driver is gone, the next command waits for its lease to expire and takes it over; raise the wait if the lease outlasts it. To run both at once, give one its own `spark.openivm.stateSync.uri`. |
-| `OPENIVM_STATE_SYNC_STALE_STATE` | `40001` | Another application published a newer generation after this one restored the root. Writing would roll it back, so OpenIVM refused. | Restart the application so that it restores the newest generation, then rerun the command. |
+| `OPENIVM_STATE_SYNC_STALE_STATE` | `40001` | Another application published a newer generation after this one restored the root, or pruning removed the selected V3 manifest before restore opened it. Writing would roll state back, so OpenIVM refused. | If this application has not acquired its writer lease since restoring, retry the command: OpenIVM replaces the unchanged local restore from the newest committed generation and rechecks the lease. A pruned manifest is reselected within the command when possible; if retention keeps advancing, retry the command. If it has acquired the lease, restart to restore the newest generation before retrying; OpenIVM will not discard potentially changed local state. |
 | `OPENIVM_STATE_SYNC_STALE_LOCAL_STATE` | `55000` | Restore found this application's local state older than the root's newest generation, as when another application published while this driver kept its `spark.openivm.statePath`, or incomplete. It refused to use it, and nothing was changed. | Delete the local state directory the message names, or move it aside, then restart the application with the same `spark.openivm.statePath`. |
-| `OPENIVM_STATE_SYNC_UNPROVEN_STORE` | `55000` | Restore found a store in the root's newest generation whose commits this build cannot prove, as when a writer that is neither this build nor a release before native heads committed to it, or it is damaged. Nothing was restored or changed. | Restore the root from a copy this build published, or set `spark.openivm.stateSync.uri` to an empty directory in the same lakehouse and DROP and CREATE the views and streaming tables again. |
+| `OPENIVM_STATE_SYNC_INCOMPATIBLE_STORE` | `0A000` | RocksDB reports a possibly unsupported native table format. | Retry on the unchanged root with the writer runtime or a compatible reader. |
+| `OPENIVM_STATE_SYNC_UNPROVEN_STORE` | `55000` | Restore cannot prove the commits in a store in the newest generation. | Preserve the root and its commit evidence. Check writer compatibility and use a verified copy that preserves accepted history if repair is necessary. |
 | `OPENIVM_STATE_SYNC_WRITER_LEASE_LOST` | `40001` | This application lost the lease, for example after a pause longer than the TTL, and another application took it over. Its publication was refused. A Delta-subscription refresh also reports this retryable error when its post-write transaction proof fails and the persisted lease confirms ownership loss; a proof anomaly while it still holds the lease remains non-retryable. | Restart the application and rerun the command. A refresh that was not published is recovered as after a lost driver. |
 | `OPENIVM_STATE_SYNC_WRITER_LEASE_UNSUPPORTED` | `0A000` | The root's filesystem cannot create a file only if it is absent. | Use `abfss://`, `hdfs://` or a local path, or disable the lease if only one application ever writes the root. |
 | `OPENIVM_STATE_SYNC_UNSUPPORTED_FORMAT` | `0A000` | The root's newest generation, or the first upload restore would adopt, is in a newer state format than this build reads. Nothing was restored or changed. | Run a build that reads that format. A root never returns to an older format. |

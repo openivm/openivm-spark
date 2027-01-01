@@ -34,7 +34,7 @@ private[rocksdb] object OpenIvmRocksDBMemory {
   // These owners live for the JVM lifetime so closing one store cannot invalidate another or a later reopen.
   private final class Shared(capacity: Long) {
     RocksDB.loadLibrary()
-    val cache              = new LRUCache(cacheCapacityBytes(capacity), -1, true)
+    val cache              = new LRUCache(cacheCapacityBytes(capacity), -1, false)
     val writers            = new WriteBufferManager(writeBufferCapacityBytes(capacity), cache, false)
     lazy val retainedBloom = new BloomFilter(10.0)
   }
@@ -89,7 +89,16 @@ private[rocksdb] object OpenIvmRocksDBMemory {
       name: String,
       handles: java.util.List[ColumnFamilyHandle],
       keys: java.util.List[Array[Byte]]
-  ): java.util.List[Array[Byte]] =
-    if (name == OpenIvmRocksDB.RetainedBlocks) db.multiGetAsList(noFill, handles, keys)
-    else db.multiGetAsList(handles, keys)
+  ): java.util.List[Array[Byte]] = {
+    val values =
+      if (name == OpenIvmRocksDB.RetainedBlocks) db.multiGetAsList(noFill, handles, keys)
+      else db.multiGetAsList(handles, keys)
+    // RocksJava returns null for both NotFound and read errors; a point read distinguishes them.
+    var i = 0
+    while (i < values.size()) {
+      if (values.get(i) == null) values.set(i, get(db, name, handles.get(i), keys.get(i)))
+      i += 1
+    }
+    values
+  }
 }

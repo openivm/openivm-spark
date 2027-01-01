@@ -98,20 +98,26 @@ private[openivm] object OpenIvmStateBarrier {
       if (cutsEnabled) completedStores("*") = generation
     }
 
-    def excludedStores(since: Long, metadata: Map[String, Option[MvMetadata]]): Option[Set[String]] =
+    def exclusionDecision(since: Long, metadata: Map[String, Option[MvMetadata]]): Either[String, Set[String]] =
       mutationMonitor.synchronized {
         val active = activeScopes.iterator.flatMap(_.stores).toSet
         val completed = completedStores.iterator.collect {
           case (store, generation) if generation > since => store
         }.toSet
-        val changedRead = completedMetadata.exists { case ((store, observed), generation) =>
-          generation > since && active(store) && !metadata.get(store).contains(observed)
-        }
-        if (
-          since < footprintFloor || active.contains("*") ||
-          (active.nonEmpty && (completed.contains("*") || active.exists(completed))) || changedRead
-        ) None
-        else Some(active)
+        val changedActive = active.intersect(completed)
+        val changedReads = completedMetadata.iterator.collect {
+          case ((store, observed), generation)
+              if generation > since && active(store) && !metadata.get(store).contains(observed) =>
+            store
+        }.toSet
+        if (since < footprintFloor) Left(s"footprint_floor_advanced:$footprintFloor")
+        else if (active.contains("*")) Left("untracked_active_scope")
+        else if (active.nonEmpty && completed.contains("*")) Left("global_mutation_after_cut")
+        else if (changedActive.nonEmpty)
+          Left(s"active_store_changed_after_cut:${changedActive.toSeq.sorted.mkString(",")}")
+        else if (changedReads.nonEmpty)
+          Left(s"active_metadata_read_changed_after_cut:${changedReads.toSeq.sorted.mkString(",")}")
+        else Right(active)
       }
 
     def hasActiveScopes: Boolean    = mutationMonitor.synchronized(activeScopes.nonEmpty)
@@ -1032,12 +1038,12 @@ private[openivm] object OpenIvmStateBarrier {
     forRoot(path.toFile.getCanonicalFile.toPath).lock.hasQueuedThreads ||
       forRoot(path.toFile.getCanonicalFile.toPath).waitingCuts.get() > 0
 
-  private[rocksdb] def excludedStores(
+  private[rocksdb] def exclusionDecision(
       spark: SparkSession,
       since: Long,
       metadata: Map[String, Option[MvMetadata]]
-  ): Option[Set[String]] =
-    forRoot(root(spark)).excludedStores(since, metadata)
+  ): Either[String, Set[String]] =
+    forRoot(root(spark)).exclusionDecision(since, metadata)
 
   private[rocksdb] def committedCut(spark: SparkSession, generation: Long): Unit =
     forRoot(root(spark)).committedCut(generation)

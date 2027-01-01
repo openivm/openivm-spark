@@ -57,7 +57,12 @@ private[commands] object RetypeStopRestart {
         "SELECT id, g FROM default.rsr_o_rows"
       )
 
-  def start(root: Path, epoch: Int, extraExtensions: Seq[String] = Nil): SparkSession = {
+  def start(
+      root: Path,
+      epoch: Int,
+      extraExtensions: Seq[String] = Nil,
+      incrementalSync: Option[Boolean] = None
+  ): SparkSession = {
     val builder = SparkSession
       .builder()
       .master("local[2]")
@@ -82,6 +87,7 @@ private[commands] object RetypeStopRestart {
       .config(FeatureGate.StateSyncWriterLeaseTtlKey, StateSyncWriterLeaseSpec.CrashTtl)
       .config(FeatureGate.StreamingCheckpointArchiveUriKey, root.resolve("archive").toUri.toString)
     sys.props.get("spark.sql.ansi.enabled").foreach(builder.config("spark.sql.ansi.enabled", _))
+    incrementalSync.foreach(builder.config(FeatureGate.StateSyncIncrementalEnabledKey, _))
     val spark = builder.getOrCreate()
     OpenIvmStateSync.maybeRestore(spark)
     MvCatalog.ensureTables(spark)
