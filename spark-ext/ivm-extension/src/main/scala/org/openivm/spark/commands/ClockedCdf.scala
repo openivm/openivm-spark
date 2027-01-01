@@ -413,7 +413,7 @@ private[commands] object ClockedCdf {
         )
         definition
           .filterNot(_ => plan.isInstanceOf[AnyRowsLimit])
-          .flatMap(AppendState.changes(plan, _, checked, head.metadata.partitionColumns))
+          .flatMap(AppendState.changes(plan, _, checked, head))
           .orElse(plan.changes(checked))
       }
     }
