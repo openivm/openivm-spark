@@ -1321,7 +1321,7 @@ class OpenIvmRocksDBRegistrySpec extends AnyFunSpec with BeforeAndAfterEach with
       }
     }
 
-    it("serializes 48 shared CREATEs, bounds contention and preserves every edge across concurrent reads") {
+    it("fails none of 48 shared CREATEs for waiting on each other and preserves every edge across reads") {
       val spark  = newSpark("dependency-contention")
       val source = SourceSharingSource
       val path   = OpenIvmStatePaths.sourceDependencyDbPath(spark, source)
@@ -1342,28 +1342,27 @@ class OpenIvmRocksDBRegistrySpec extends AnyFunSpec with BeforeAndAfterEach with
             awaitLatch(release, "release dependency")
           }
         }(pool)
+        val short = spark.newSession()
+        short.conf.set(OpenIvmRocksDBConf.LockTimeoutKey, "25ms")
         try {
           awaitLatch(entered, "hold dependency")
-          val short = spark.newSession()
-          short.conf.set(OpenIvmRocksDBConf.LockTimeoutKey, "25ms")
-          val timeout = intercept[OpenIvmStateLockedException] {
-            MvCatalog.prepareCreateAsync(short, views.head.name, Seq(source)).await()
-          }
-          timeout.condition shouldBe OpenIvmStateLockedException.Busy
-          timeout.retryable shouldBe true
+          val waiting = Future(MvCatalog.prepareCreateAsync(short, views.head.name, Seq(source)).await())(pool)
+          intercept[java.util.concurrent.TimeoutException](Await.ready(waiting, 500.millis))
           RocksDbMvCatalogBackend.indexedDependents(spark, source) shouldBe Seq(seed.name.unquotedString)
+          release.countDown()
+          Await.result(waiting, RegistryRaceTimeout)
         } finally {
           release.countDown()
           Await.result(holder, RegistryRaceTimeout)
         }
 
-        // The two refresh readers race each other and the 48 writers, including the timed-out CREATE's retry.
+        // The two refresh readers race each other and the 48 writers, whose queue outlasts their lock timeout.
         val start = new CyclicBarrier(views.size + 2)
         val writes = views.map { meta =>
           Future {
             start.await(30, TimeUnit.SECONDS)
-            MvCatalog.prepareCreateAsync(spark, meta.name, meta.sourceTables).await()
-            MvCatalog.upsert(spark, meta)
+            MvCatalog.prepareCreateAsync(short, meta.name, meta.sourceTables).await()
+            MvCatalog.upsert(short, meta)
           }(pool)
         }
         val reads = Seq.fill(2)(Future {

@@ -270,11 +270,15 @@ object OpenIvmRocksDBRegistry {
       * stays locked throughout, so no other thread of this JVM opens the store natively meanwhile. A thread that
       * waits without a deadline can take over an open handle. Timed waiters may leave the queue, so they
       * never participate in handoff and release the store for other drivers after each operation.
+      *
+      * Without other processes, `deadline` limits no wait for this JVM's own threads: each only finishes its own
+      * operation, however many queue. A store another driver holds then gets a full lock timeout from there.
       */
     def transient[A](conf: OpenIvmRocksDBConf, requestedColumnFamilies: Set[String], deadline: Option[Long])(
         body: OpenIvmRocksDB => A
     ): A = {
-      deadline match {
+      val timed = if (conf.multiProcess) deadline else None
+      timed match {
         case None =>
           transientWaiters.incrementAndGet()
           lock.lock()
@@ -301,7 +305,7 @@ object OpenIvmRocksDBRegistry {
           body(current.db)
         } else {
           if (
-            handedOver != null && (deadline.isDefined || handedOver.conf != conf || handedOver.columnFamilies != requestedColumnFamilies)
+            handedOver != null && (timed.isDefined || handedOver.conf != conf || handedOver.columnFamilies != requestedColumnFamilies)
           )
             closeHandover()
           val received = handedOver
@@ -313,7 +317,9 @@ object OpenIvmRocksDBRegistry {
                 canonicalPath,
                 conf,
                 requestedColumnFamilies.toSeq.sorted.filterNot(_ == OpenIvmRocksDB.DefaultColumnFamilyName),
-                lockDeadlineNanos = deadline
+                lockDeadlineNanos = timed.orElse(
+                  deadline.map(_ => System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(conf.lockTimeoutMs))
+                )
               )
           var failure: Throwable = null
           try {
@@ -322,12 +328,13 @@ object OpenIvmRocksDBRegistry {
               maintainTransient(db, conf)
               result
             }
-            if (deadline.isDefined) db.withSession {
+            if (timed.isDefined) db.withSession {
               scoped = Entry(db, requestedColumnFamilies, Set.empty)
               run()
             }
             else {
               if (received == null) db.load()
+              scoped = Entry(db, requestedColumnFamilies, Set.empty)
               run()
             }
           } catch {
@@ -336,7 +343,7 @@ object OpenIvmRocksDBRegistry {
               throw error
           } finally {
             scoped = null
-            if (deadline.isEmpty && failure == null && transientWaiters.get() > 0)
+            if (timed.isEmpty && failure == null && transientWaiters.get() > 0)
               handedOver = Handover(db, conf, requestedColumnFamilies)
             else
               try db.close()
