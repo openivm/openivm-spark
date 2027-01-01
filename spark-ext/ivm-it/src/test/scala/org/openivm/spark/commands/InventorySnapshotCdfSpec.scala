@@ -172,11 +172,33 @@ class InventorySnapshotCdfSpec extends IvmParitySpecBase("inventory-snapshot") w
   }
 
   it("keeps the clock and the next event incremental across property and target maintenance") {
-    val body    = inventory("invmaint_")
-    val mv      = "invmaint_days"
-    val initial = mvDataVersion(mv)
+    val start    = Instant.parse("2024-02-05T12:00:00Z")
+    val body     = EvaluationClock.withFixedClock(start) { inventory("invmaint_") }
+    val mv       = "invmaint_days"
+    val initial  = mvDataVersion(mv)
+    def metadata = MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(mv)).get
+    def proofs = RefreshProfileCatalog
+      .scanAll(spark)
+      .count(r => r.viewName.endsWith(mv) && r.stepName == "stored_rows_proof")
+    val createdProof = metadata.properties(ExactTextCdf.ClockedGroupRowsProperty)
+    createdProof should startWith("create:")
+    val before = proofs
+    val next   = start.plusSeconds(3600)
+    ExactTextCdf.forgetProofsForTesting()
+    EvaluationClock.withFixedClock(next) { refreshMv(mv) }
+    mvDataVersion(mv) shouldBe initial
+    ClockedCdf.recordedInstant(metadata) shouldBe Some(next)
+    metadata.properties(ExactTextCdf.ClockedGroupRowsProperty) should not startWith "create:"
+    proofs shouldBe before
+    ExactTextCdf.forgetProofsForTesting()
+    val later = next.plusSeconds(3600)
+    EvaluationClock.withFixedClock(later) { refreshMv(mv) }
+    mvDataVersion(mv) shouldBe initial
+    ClockedCdf.recordedInstant(metadata) shouldBe Some(later)
+    proofs shouldBe before
+    assertMvCorrect(mv, body.replace("current_timestamp()", s"timestamp_seconds(${later.getEpochSecond})"))
     sql("ALTER TABLE invmaint_events SET TBLPROPERTIES ('owner.note'='checked')")
-    refreshMv(mv)
+    EvaluationClock.withFixedClock(later) { refreshMv(mv) }
     mvDataVersion(mv) shouldBe initial
     sql("INSERT INTO invmaint_events VALUES ('b',2,TIMESTAMP '2024-02-02',false,'two')")
     refreshMv(mv)
