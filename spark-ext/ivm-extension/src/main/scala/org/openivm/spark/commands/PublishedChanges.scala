@@ -89,7 +89,7 @@ private[commands] object PublishedChanges {
       if (previous < 0L || meta.backingViewSuffix.nonEmpty || !CDCReader.isCDCEnabledOnTable(source.metadata, spark))
         difference(rows, stored)
       else {
-        val feed    = CollectedChangeFeed.read(spark, meta.location, previous + 1L, source)
+        val feed    = CollectedChangeFeed.read(spark, meta.location, previous + 1L, source, byteExact = true)
         val visible = meta.properties.get("_ivm_having_pred").fold(feed)(p => feed.where(p))
         MvProjectionSource
           .project(visible, schema, Seq("_change_type"), PublicOutputNames.of(meta.properties))

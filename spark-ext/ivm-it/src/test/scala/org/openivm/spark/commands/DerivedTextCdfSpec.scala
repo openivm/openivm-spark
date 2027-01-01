@@ -7,6 +7,26 @@ class DerivedTextCdfSpec extends IvmParitySpecBase("derived-text-cdf") with CdfM
   override protected def extraSparkConf: Map[String, String] =
     Map(FeatureGate.StateSyncAsyncEnabledKey -> "false")
 
+  it("publishes malformed text from an exact incremental backing refresh") {
+    val hash = "0123456789abcdef0123456789abcdef"
+    sql("CREATE TABLE dtc_pub_input(p BINARY) USING DELTA")
+    sql(
+      "CREATE MATERIALIZED VIEW dtc_pub_backing TBLPROPERTIES ('openivm.publish.table'='dtc_pub_output'," +
+        s"'${MaterializedViewLifecycle.QueryHashKey}'='$hash') " +
+        "REFRESH POLICY INCREMENTAL STRICT AS SELECT CAST(p AS STRING) AS k FROM dtc_pub_input"
+    )
+    sql("INSERT INTO dtc_pub_input VALUES (X'80')")
+    sql(s"REFRESH MATERIALIZED VIEW dtc_pub_backing EXPECT QUERY HASH '$hash' IF EXISTS")
+      .head()
+      .getAs[String]("outcome") shouldBe "incremental_executed"
+    val expected = sql("SELECT hex(p) FROM dtc_pub_input")
+    for (table <- Seq("dtc_pub_backing", "dtc_pub_output")) withClue(s"$table: ") {
+      val actual = sql(s"SELECT hex(CAST(k AS BINARY)) FROM $table")
+      actual.exceptAll(expected).count() shouldBe 0L
+      expected.exceptAll(actual).count() shouldBe 0L
+    }
+  }
+
   it("preserves malformed text in nested projected values on incremental append") {
     val hash = "0123456789abcdef0123456789abcdef"
     val byte = "CAST(X'FF' AS STRING)"
