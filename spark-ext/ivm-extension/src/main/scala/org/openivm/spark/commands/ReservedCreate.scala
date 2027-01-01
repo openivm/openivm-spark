@@ -260,6 +260,7 @@ private[commands] object ReservedCreate {
     }
     verifyDirectory(root)
     CreateCommitReceipt.verify(spark, path, token, original)
+    CreateRecoveryProof.retire(spark, path, original.tableId)
     // Never recursively remove a directory: an unrelated file arriving after inventory is not part of this CREATE.
     def unlink(file: Path): Unit = if (fs.exists(file) && !fs.delete(file, false))
       throw new java.io.IOException(s"Could not retire reserved CREATE file $file")

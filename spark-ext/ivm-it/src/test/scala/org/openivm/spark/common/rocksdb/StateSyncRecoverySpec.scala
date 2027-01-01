@@ -9,8 +9,10 @@ import org.openivm.spark.common.{
   CdfWatermarkCatalog,
   DeltaTableVersion,
   FeatureGate,
+  LakehouseRoots,
   MvCatalog,
   StagingCatalog,
+  OpenIvmCreateNotAdoptedException,
   OpenIvmStatePaths,
   RefreshTypeCode
 }
@@ -727,6 +729,15 @@ class StateSyncBackedCreateSpec extends StateSyncLostCreateSpec("state-sync-back
 
 class StateSyncCreateBoundarySpec extends StateSyncLostCreateSpec("state-sync-create-boundary") {
   private def deltaId(path: Path): String = DeltaLog.forTable(spark, path).update().metadata.id
+  private def removeStagedProof(path: Path): Unit = {
+    val snapshot = DeltaLog.forTable(spark, path).update()
+    val token    = snapshot.metadata.configuration("openivm.create.writeToken")
+    val staged   = new Path(LakehouseRoots.workRoot(spark), f"_ivm/create-proofs/*/$token/${snapshot.version}%020d")
+    val fs       = staged.getFileSystem(spark.sessionState.newHadoopConf())
+    val markers  = fs.globStatus(staged)
+    markers should have size 1
+    fs.delete(markers.head.getPath, false) shouldBe true
+  }
 
   // A published seed view gives the restart a snapshot. Each later CREATE loses its publication, and
   // removing what it had not reached yet leaves the objects a driver that stopped at that boundary would leave.
@@ -752,14 +763,14 @@ class StateSyncCreateBoundarySpec extends StateSyncLostCreateSpec("state-sync-cr
     Seq("scb_proof", "scb_load").foreach(view => sql(s"DROP TABLE ${view}__ivm_data"))
     remove(new Path(paths("scb_load"), "_openivm-backed-create-v1"))
     remove(new Path(paths("scb_load"), "_openivm-streaming-children-v1"))
+    removeStagedProof(paths("scb_load"))
     sql(s"INSERT INTO $source VALUES (2,5),(3,40)")
 
-    intercept[IllegalStateException](create("scb_load")).getMessage should include(
-      "Missing the original CREATE proof"
-    )
+    val load = deltaId(paths("scb_load"))
+    intercept[OpenIvmCreateNotAdoptedException](create("scb_load")).mismatch shouldBe "staged_proof"
+    deltaId(paths("scb_load")) shouldBe load
     spark.catalog.tableExists("scb_load") shouldBe false
     // Another declaration builds fresh over the load: it never reached certification and nothing claims its path.
-    val load = deltaId(paths("scb_load"))
     create("scb_load", other)
     deltaId(paths("scb_load")) should not be load
     assertMvCorrect("scb_load", other)
@@ -799,13 +810,13 @@ class StateSyncCreateBoundarySpec extends StateSyncLostCreateSpec("state-sync-cr
     views.foreach(view => sql(s"DROP TABLE $view"))
     remove(new Path(paths("scd_load"), "_openivm-direct-create-v1"))
     remove(new Path(paths("scd_load"), "_openivm-streaming-children-v1"))
+    removeStagedProof(paths("scd_load"))
     sql(s"INSERT INTO $source VALUES (3),(3)")
 
-    intercept[IllegalStateException](create("scd_load")).getMessage should include(
-      "Missing the original CREATE proof"
-    )
-    // Another declaration builds fresh over the load: it never reached certification and nothing claims its path.
     val load = deltaId(paths("scd_load"))
+    intercept[OpenIvmCreateNotAdoptedException](create("scd_load")).mismatch shouldBe "staged_proof"
+    deltaId(paths("scd_load")) shouldBe load
+    // Another declaration builds fresh over the load: it never reached certification and nothing claims its path.
     create("scd_load", other)
     deltaId(paths("scd_load")) should not be load
     assertMvCorrect("scd_load", other)

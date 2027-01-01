@@ -6644,11 +6644,21 @@ case class CreateMaterializedViewCommand(
         }
     }
     val existingLoad = if (reclaimedLoad || discardedStaleLoad) None else candidateLoad
+    // Before certification, a reserved load's separate intent authorizes only rebuilding its owned generation.
+    val reservedNeedsRebuild = reservedTarget && existingLoad.exists { target =>
+      !StreamingDependencyWitness.configured(spark) ||
+      StreamingDependencyWitness.uncertifiedMaterializedCreate(spark, dataLocation, target.metadata.configuration)
+    }
     val stagedRecovery = existingLoad
       .filter { target =>
-        !reservationProof.recorded && target.metadata.configuration.contains(CreateRecoveryProof.PrecommitProperty)
+        !reservedNeedsRebuild && !reservationProof.recorded &&
+        target.metadata.configuration.contains(CreateRecoveryProof.PrecommitProperty)
       }
-      .map(reservationProof.verifyStaged)
+      .map { target =>
+        if (reservedTarget)
+          StreamingDependencyWitness.requireNativeGeneration(spark, dataLocation, target.metadata.id)
+        reservationProof.verifyStaged(target)
+      }
     if (
       existingLoad.nonEmpty && !reservationProof.recorded && stagedRecovery.isEmpty &&
       ((skipCreate && !reservedTarget) || reservationProof.incomplete)
