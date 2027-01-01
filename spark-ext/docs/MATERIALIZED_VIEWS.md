@@ -2915,6 +2915,9 @@ resolved Delta source by physical identity, even through an alias or path.
 
 ### Interrupted CREATE
 
+After an interrupted first CREATE, let the unchanged statement finish once,
+then change the SQL.
+
 With a Delta catalog and intercepted changes, CREATE publishes the catalog row
 and then a completed-refresh witness in the view's state. If that witness write
 fails, or the driver stops between the two, the next `REFRESH` of the same
