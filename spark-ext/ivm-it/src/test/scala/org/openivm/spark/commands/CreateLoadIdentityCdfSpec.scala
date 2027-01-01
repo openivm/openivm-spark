@@ -48,7 +48,7 @@ class CreateLoadIdentityCdfSpec extends IvmParitySpecBase("create-load-identity"
     CreatePublicationLedger.forgetUnpublished(spark, name, meta.location, id)
     val path = new Path(meta.location, "_openivm-direct-create-v1")
     path.getFileSystem(spark.sessionState.newHadoopConf()).delete(path, false) shouldBe true
-    sql(s"ALTER TABLE delta.`${meta.location}` UNSET TBLPROPERTIES ('${CreateRecoveryProof.RequiredKey}')")
+    sql(s"ALTER TABLE delta.`${meta.location}` UNSET TBLPROPERTIES ('${CreateRecoveryProof.RequiredProperty}')")
     val before = DeltaTableVersion.requireSnapshot(spark, meta.location)
     val error  = intercept[IllegalStateException](sql(s"CREATE MATERIALIZED VIEW cli_old AS $body AND k > 1"))
     error.getMessage should include("OPENIVM_CREATE_NOT_ADOPTED")

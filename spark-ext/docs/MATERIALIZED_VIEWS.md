@@ -2087,6 +2087,49 @@ A digest cannot authorize a disconnected history (drop/recreate), missing
 proof or an incompatible schema. Restore the history or explicitly drop
 and recreate the view to subscribe anew.
 
+**Refuse destructive producer writes before commit.** The separate, default-off
+writer guard runs in producer sessions using the OpenIVM extension and the same
+OpenIVM catalog/state root as their consumers:
+
+```sql
+SET spark.openivm.deltaInputs.writeGuard.enabled=true;
+```
+
+It reads persisted skipping subscriptions, not the producer's current skip list.
+Every name or path resolving to the same physical Delta table receives the same
+protection. SQL, DataFrame batch writes, and native Delta streaming sinks are
+checked against their actual Delta transaction before commit. The guard refuses
+emptying or unconditional DELETE, TRUNCATE, overwrite writes (including partition
+overwrites and streaming complete mode), and REPLACE/CREATE OR REPLACE. It also
+refuses dropped columns and changes to existing types, including nested structs,
+arrays and maps. Appends, partial deletes/updates, maintenance and additive
+schema changes remain allowed, with Delta's normal isolation for blind appends.
+Partial deletes and approved resets use whole-table serializable conflict detection:
+disjoint partial deletes must not jointly empty a retained input.
+Enable the guard in every producer; it cannot
+protect writes from other applications that have not enabled it.
+
+The typed `OPENIVM_RETAINED_INPUT_WRITE_REFUSED` condition (SQLSTATE `55000`)
+names dependent views and exposes `operation`, `schemaChanges`, `definitionHash`
+and `approval`. After reviewing the proposed reset, copy its approval into the
+same producer session and retry the same write:
+
+```sql
+SET spark.openivm.deltaInputs.writeGuard.approvedReset=<table-id>:<definition-hash>;
+-- Retry the reviewed overwrite or replacement.
+RESET spark.openivm.deltaInputs.writeGuard.approvedReset;
+```
+
+Approval binds the physical table, current table ID/version, operation parameters,
+schema, partition columns and table properties. It is consumed once at the commit
+attempt, including an attempt that subsequently fails; another table, changed
+definition or advanced source needs a fresh approval. DELETE cannot be approved:
+use an empty overwrite, so the reader sees a reset rather than a skipped delete.
+Producer approval never changes a view's accepted rows, source cursor, policy or
+consumer reset approval. Keep `skipChangeCommits.onReset=fail` in consumers when
+accepted-row loss must be refused; explicit RESUME INPUTS FROM CURRENT SNAPSHOT
+and the existing read-contract checks remain separate.
+
 On retry, only the exact committed target transaction can publish a prepared
 input cut. If only target maintenance ran, refresh collects again from the
 committed input history, even if a previous retry already discarded some
@@ -2344,6 +2387,68 @@ than `DROP` and `CREATE`, which would lose the rows that its inputs' skipped
 commits removed. A restating `CREATE MATERIALIZED VIEW IF NOT EXISTS` runs that
 statement for such a view where it keeps every row exactly, so dbt's next run
 resumes it. A foreign commit keeps its `state_lag` refusal.
+
+`CREATE MATERIALIZED VIEW IF NOT EXISTS` returns one typed result row:
+`refresh_id STRING`, `outcome STRING NOT NULL`, and `reason STRING`. When it
+resumes or rebuilds an existing view, these are the inner refresh's actual ID,
+outcome (for example `full_refresh_executed`) and reason. CREATE telemetry also
+reports that outcome and records the inner ID as `reconciled_refresh_id`.
+An unchanged no-op reports `create_already_exists` with
+null ID and reason. Result rows work with telemetry disabled; policies and
+resumption behavior are unchanged.
+
+An identical CDF-mode CREATE can also finish an initial load after a driver dies
+between its Delta commit and catalog publication. Before each actual Delta
+commit attempt, after Delta's empty-write elision decision, OpenIVM
+durably records the declaration and execution settings, table identity, source
+cut, transaction identity, final actions, and preceding commit hashes. Skipped
+writes create no proof. A conflict retry stages its actual commit version only
+after proving that preceding commits belong to the same CREATE; another
+statement's commit cannot become part of that proof. A cold
+retry of a non-reserved or already-certified load verifies that evidence and
+keeps the original rows, Delta ID and version,
+and input frontier; it does not rerun the query to choose another result.
+
+Uncertified reserved skip-listed first loads retain their separate recovery contract: the
+original declaration must prove its reservation intent, generation and complete
+file inventory before rebuilding its own unpublished, unclaimed load. The
+general staged proof does not authorize adopting those rows before certification.
+After certification, adoption also requires the reserved generation's native
+ownership witness; missing or partial final proofs never authorize a rebuild.
+
+For ordinary inputs that were replaced or redefined, the existing stale-load
+rebuild remains available: a separate precommit receipt must prove the same
+declaration, analysis namespace, settings and committed load before ownership checks can discard
+that unclaimed, uncertified generation. Row changes alone do not trigger this
+rebuild. A changed declaration cannot use this receipt to discard the old load.
+Adoption with
+missing or different evidence, a different declaration, or a changed target fails closed
+with `OPENIVM_CREATE_NOT_ADOPTED`. A client query hash alone never replaces this
+proof. Older interrupted loads without the precommit proof retain their existing
+recovery restrictions.
+
+Initial-load proofs are published through a no-replace atomic rename. Publishing
+identical bytes again is idempotent, including concurrent publishers and Delta
+commit retries. Different bytes refuse with `OPENIVM_CREATE_PROOF_CONFLICT`
+without replacing the winning proof or removing another writer's temporary.
+Abandoned
+temporary files or partial final proofs never authorize recovery: an incomplete
+final proof can fall back only to the exact matching durable precommit evidence.
+A complete mismatched final proof still refuses.
+If a recorded CREATE attempt has lost its Delta history, its surviving files are
+kept and the retry refuses rather than treating them as an uncommitted load.
+Retiring a known Delta generation during DROP or replacement also retires its
+CREATE proofs while its identity remains readable. An empty proof directory
+left by that retirement is not evidence of a new interrupted CREATE.
+
+State synchronization's existing reclamation rules remain separate: a plain
+`CREATE` or `CREATE OR REPLACE` with a changed declaration can discard an
+unclaimed interrupted load that never reached certification and build afresh.
+With precommit evidence, `CREATE IF NOT EXISTS` does not authorize that
+changed-declaration rebuild.
+Another relation's claim or completed certification keeps the old load, as does
+a matching declaration without its required adoption evidence; `DROP IF EXISTS`
+can reclaim only the still-unclaimed, uncertified load.
 
 In DML-intercept mode with the RocksDB catalog, or with the Delta catalog and
 state synchronization, the binding of an `INCREMENTAL STRICT` refresh also

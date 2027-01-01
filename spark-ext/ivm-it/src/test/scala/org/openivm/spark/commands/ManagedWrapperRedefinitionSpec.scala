@@ -9,11 +9,21 @@ class ManagedWrapperRedefinitionSpec extends SourceHistoryLossScenarios("managed
   override protected def extraSparkConf: Map[String, String] =
     super.extraSparkConf + (FeatureGate.StateSyncUriKey -> new File(warehouseDir, "remote").toURI.toString)
 
+  private def source(db: String, rows: String, house: String): Unit = {
+    FabricLakehouseCatalog.schema(spark, db, Some(s"$warehouseDir/$house/Tables"))
+    sql(s"CREATE TABLE $db.src (id INT) USING DELTA")
+    sql(s"INSERT INTO $db.src VALUES $rows")
+  }
+
+  private def restartState(name: String): Unit = {
+    OpenIvmRocksDBRegistry.closeAll()
+    OpenIvmStateSync.resetForTesting()
+    spark.conf.set(FeatureGate.StatePathKey, new File(warehouseDir, name).getAbsolutePath)
+  }
+
   it("installs the new HAVING predicate and keeps the full groups for the next refresh") {
     val db = "mwr_having"
-    FabricLakehouseCatalog.schema(spark, db, Some(s"$warehouseDir/mwr_having_house/Tables"))
-    sql(s"CREATE TABLE $db.src (id INT) USING DELTA")
-    sql(s"INSERT INTO $db.src VALUES (1), (2), (2)")
+    source(db, "(1), (2), (2)", "mwr_having_house")
     val groups = s"SELECT id, COUNT(*) AS n FROM $db.src GROUP BY id"
     val old    = s"$groups HAVING COUNT(*) = 1"
     val next   = s"$groups HAVING COUNT(*) > 1"
@@ -36,9 +46,7 @@ class ManagedWrapperRedefinitionSpec extends SourceHistoryLossScenarios("managed
 
   it("keeps the existing public kind when FULL and AUTO would choose different kinds at creation") {
     val db = "mwr_transition"
-    FabricLakehouseCatalog.schema(spark, db, Some(s"$warehouseDir/mwr_transition_house/Tables"))
-    sql(s"CREATE TABLE $db.src (id INT) USING DELTA")
-    sql(s"INSERT INTO $db.src VALUES (1), (2), (2)")
+    source(db, "(1), (2), (2)", "mwr_transition_house")
     val old  = s"SELECT id FROM $db.src"
     val next = s"SELECT id FROM $db.src WHERE id = 2"
     Seq(("AUTO", "FULL", false), ("FULL", "AUTO", true)).foreach { case (from, to, wrapped) =>
@@ -64,9 +72,7 @@ class ManagedWrapperRedefinitionSpec extends SourceHistoryLossScenarios("managed
 
   it("replaces the rows of a plain Delta table in one commit and resumes maintenance") {
     val db = "mwr_plain"
-    FabricLakehouseCatalog.schema(spark, db, Some(s"$warehouseDir/mwr_plain_house/Tables"))
-    sql(s"CREATE TABLE $db.src (id INT) USING DELTA")
-    sql(s"INSERT INTO $db.src VALUES (7),(7),(8)")
+    source(db, "(7),(7),(8)", "mwr_plain_house")
     val body = s"SELECT id FROM $db.src WHERE id = 7"
     Seq("prepared", "installed", "returned").foreach { phase =>
       val dest = s"$db.result_$phase"
@@ -85,9 +91,7 @@ class ManagedWrapperRedefinitionSpec extends SourceHistoryLossScenarios("managed
               .withReplaceSwapPoint(done => if (!done) throw new SimulatedReplaceCrash)(replace())
         }
         assertMvCorrect(dest, if (phase == "prepared") "SELECT * FROM VALUES (1),(1) AS t(id)" else body)
-        OpenIvmRocksDBRegistry.closeAll()
-        OpenIvmStateSync.resetForTesting()
-        spark.conf.set(FeatureGate.StatePathKey, new File(warehouseDir, s"restart-plain-$phase").getAbsolutePath)
+        restartState(s"restart-plain-$phase")
         replace()
       }
       version shouldBe before + 1
@@ -100,9 +104,7 @@ class ManagedWrapperRedefinitionSpec extends SourceHistoryLossScenarios("managed
 
   it("recovers a table-to-view cutover from every journaled step on a fresh state directory") {
     val db = "mwr_kind"
-    FabricLakehouseCatalog.schema(spark, db, Some(s"$warehouseDir/mwr_kind_house/Tables"))
-    sql(s"CREATE TABLE $db.src (id INT) USING DELTA")
-    sql(s"INSERT INTO $db.src VALUES (11),(11),(17)")
+    source(db, "(11),(11),(17)", "mwr_kind_house")
     val body = s"SELECT id, COUNT(*) AS n FROM $db.src GROUP BY id HAVING COUNT(*) > 1"
     for (
       (phase, index) <- Seq("prepared", "promoted", "backed", "renamed", "wrapped", "archived", "retired").zipWithIndex
@@ -126,9 +128,7 @@ class ManagedWrapperRedefinitionSpec extends SourceHistoryLossScenarios("managed
       }
       val cut = spark.sql(s"DESCRIBE HISTORY $db.src LIMIT 1").head().getAs[Long]("version")
       if (phase == "renamed") sql(s"INSERT INTO $db.src VALUES (99),(99)")
-      OpenIvmRocksDBRegistry.closeAll()
-      OpenIvmStateSync.resetForTesting()
-      spark.conf.set(FeatureGate.StatePathKey, new File(warehouseDir, s"restart-kind-$phase").getAbsolutePath)
+      restartState(s"restart-kind-$phase")
       if (phase == "renamed") {
         val name = spark.sessionState.sqlParser.parseTableIdentifier(view)
         MaterializedViewReplacement.recoverInterrupted(spark, name, None).isDefined shouldBe true
@@ -144,10 +144,8 @@ class ManagedWrapperRedefinitionSpec extends SourceHistoryLossScenarios("managed
 
   it("retains and names a quarantine whose catalog entry changed while the driver was down") {
     val db = "mwr_collision"
-    FabricLakehouseCatalog.schema(spark, db, Some(s"$warehouseDir/mwr_collision_house/Tables"))
+    source(db, "(7),(7)", "mwr_collision_house")
     val view = s"$db.result"
-    sql(s"CREATE TABLE $db.src (id INT) USING DELTA")
-    sql(s"INSERT INTO $db.src VALUES (7),(7)")
     sql(s"CREATE TABLE $view (id INT) USING DELTA")
     sql(s"INSERT INTO $view VALUES (1),(1)")
     def replace(): Unit =
@@ -174,9 +172,7 @@ class ManagedWrapperRedefinitionSpec extends SourceHistoryLossScenarios("managed
 
   it("never returns partial rows from a default preplanned scan during table-to-view replacement") {
     val db = "mwr_planned"
-    FabricLakehouseCatalog.schema(spark, db, Some(s"$warehouseDir/mwr_planned_house/Tables"))
-    sql(s"CREATE TABLE $db.src (id INT) USING DELTA")
-    sql(s"INSERT INTO $db.src VALUES (11),(11),(17)")
+    source(db, "(11),(11),(17)", "mwr_planned_house")
     for (skip <- Seq(false, true)) {
       val view = s"$db.plain_$skip"
       create(view, "AUTO", s"SELECT id FROM $db.src")
@@ -207,9 +203,7 @@ class ManagedWrapperRedefinitionSpec extends SourceHistoryLossScenarios("managed
 
   it("publishes a new wrapper schema without exposing an incompatible backing generation at any recovery step") {
     val db = "mwr_redefinition"
-    FabricLakehouseCatalog.schema(spark, db, Some(s"$warehouseDir/mwr_house/Tables"))
-    sql(s"CREATE TABLE $db.src (id INT) USING DELTA")
-    sql(s"INSERT INTO $db.src VALUES (1), (2), (2)")
+    source(db, "(1), (2), (2)", "mwr_house")
     val old  = s"SELECT id AS old_id FROM $db.src WHERE id = 1"
     val next = s"SELECT CAST(id AS STRING) AS new_id FROM $db.src WHERE id = 2"
     Seq("prepared", "pinned", "installed", "registered", "published").foreach { phase =>
@@ -229,9 +223,7 @@ class ManagedWrapperRedefinitionSpec extends SourceHistoryLossScenarios("managed
         }
       }
       assertMvCorrect(view, if (phase == "registered" || phase == "published") next else old)
-      OpenIvmRocksDBRegistry.closeAll()
-      OpenIvmStateSync.resetForTesting()
-      spark.conf.set(FeatureGate.StatePathKey, new File(warehouseDir, s"restart-$phase").getAbsolutePath)
+      restartState(s"restart-$phase")
       replace()
       assertMvCorrect(view, next)
       sql(s"INSERT INTO $db.src VALUES (2)")

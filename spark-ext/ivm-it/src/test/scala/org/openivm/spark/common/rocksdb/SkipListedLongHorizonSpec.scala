@@ -3,9 +3,16 @@ package org.openivm.spark.common.rocksdb
 import java.io.{File, IOException}
 
 import org.apache.hadoop.fs.Path
+import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.delta.DeltaLog
 import org.openivm.spark.commands.CommandConcurrencyInjection
-import org.openivm.spark.common.{CreatePublicationLedger, FeatureGate}
+import org.openivm.spark.common.{
+  CreatePublicationLedger,
+  FeatureGate,
+  MvCatalog,
+  OpenIvmCreateNotAdoptedException,
+  RefreshPolicy
+}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 /** Views over a database in spark.openivm.deltaInputs.skipChangeCommits.databases across events a long-running product
@@ -78,6 +85,10 @@ class SkipListedLongHorizonSpec extends IvmParitySpecBase("skip-listed-long-hori
         mvDataVersion("sllh_b_mv") shouldBe before
         sql(remedy).collect()
         assertMvCorrect("sllh_b_mv", query)
+        refreshMv("sllh_b_mv")
+        assertMvCorrect("sllh_b_mv", query)
+        MvCatalog.lookupReadOnly(spark, TableIdentifier("sllh_b_mv")).get.refreshPolicy shouldBe
+          RefreshPolicy.IncrementalStrict
     }
   }
 
@@ -157,7 +168,8 @@ class SkipListedLongHorizonSpec extends IvmParitySpecBase("skip-listed-long-hori
     try {
       refuses(query, "declaration or generation differs", other.id)
       spark.sql(s"ALTER TABLE delta.`$load` UNSET TBLPROPERTIES ('openivm.create.reservedGeneration')")
-      refuses(query, "Missing the original CREATE proof", other.id)
+      intercept[OpenIvmCreateNotAdoptedException](cine(view, query)).mismatch shouldBe "staged_proof"
+      DeltaLog.forTable(spark, load).update().metadata.id shouldBe other.id
     } finally {
       storage.rename(load, clone) shouldBe true
       storage.rename(aside, load) shouldBe true

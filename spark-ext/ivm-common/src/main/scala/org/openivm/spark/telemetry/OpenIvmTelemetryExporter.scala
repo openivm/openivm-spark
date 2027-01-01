@@ -287,6 +287,15 @@ private[telemetry] final class OpenIvmTelemetryExporter(
     }
     if (!allowedOutcomes.contains(outcome))
       throw invalidReusable(path)
+    val reconciledRefresh =
+      identity.operation == "create" && OpenIvmTelemetryContract.RefreshSuccessOutcomes.contains(outcome)
+    if (payload.has("reconciled_refresh_id") != reconciledRefresh)
+      throw invalidReusable(path)
+    if (reconciledRefresh)
+      try OpenIvmTelemetryContract.validatedReconciledRefreshId(payload.path("reconciled_refresh_id").asText())
+      catch {
+        case _: OpenIvmTelemetryExportException => throw invalidReusable(path)
+      }
     if (
       !payload.path("source_versions").isArray ||
       (OpenIvmTelemetryContract.OutcomesRequiringSourceVersions.contains(outcome) &&

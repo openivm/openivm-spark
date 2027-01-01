@@ -28,7 +28,15 @@
   "x-openivm-operation-success-outcomes": {
     "create": [
       "create_executed",
-      "create_already_exists"
+      "create_already_exists",
+      "source_versions_already_applied",
+      "no_pending_deltas",
+      "noop_fast_exit",
+      "full_refresh_executed",
+      "runtime_empty_delta_skip",
+      "incremental_executed",
+      "committed_with_cleanup_warning",
+      "correctness_repair_executed"
     ],
     "refresh": [
       "source_versions_already_applied",
@@ -59,6 +67,26 @@
   "x-openivm-duplicate-fields": "reject",
   "type": "object",
   "additionalProperties": false,
+  "if": {
+    "properties": {
+      "operation": { "const": "create" },
+      "outcome": {
+        "enum": [
+          "source_versions_already_applied",
+          "no_pending_deltas",
+          "noop_fast_exit",
+          "full_refresh_executed",
+          "runtime_empty_delta_skip",
+          "incremental_executed",
+          "committed_with_cleanup_warning",
+          "correctness_repair_executed"
+        ]
+      }
+    },
+    "required": ["operation", "outcome"]
+  },
+  "then": { "required": ["reconciled_refresh_id"] },
+  "else": { "not": { "required": ["reconciled_refresh_id"] } },
   "required": [
     "schema_id",
     "schema_version",
@@ -139,6 +167,13 @@
     "outcome": {
       "type": "string",
       "minLength": 1
+    },
+    "reconciled_refresh_id": {
+      "description": "Inner REFRESH identity reported by CREATE IF NOT EXISTS reconciliation. Required only for CREATE carrying a REFRESH success outcome; absent on ordinary CREATE, REFRESH, and failed commands.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512,
+      "pattern": "^(?!.*_create_mv_)(?! )(?!.* $)[^\\u0000-\\u001f\\u007f-\\u009f/\\\\?#]+$(?![\\s\\S])"
     },
     "compile_refresh_type": {
       "type": "string",

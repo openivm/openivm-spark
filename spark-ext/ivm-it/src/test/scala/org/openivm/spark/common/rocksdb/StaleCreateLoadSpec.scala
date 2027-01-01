@@ -4,7 +4,7 @@ import org.apache.commons.io.FileUtils
 import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.delta.DeltaLog
 import org.openivm.spark.commands.CommandConcurrencyInjection
-import org.openivm.spark.common.{ChangeFeedMode, FeatureGate, RefreshProfileCatalog}
+import org.openivm.spark.common.{ChangeFeedMode, FeatureGate, OpenIvmCreateNotAdoptedException, RefreshProfileCatalog}
 import org.openivm.spark.parity.base.{CdfMode, InterceptMode, IvmParityMode, IvmParitySpecBase}
 
 import java.io.{File, IOException}
@@ -142,14 +142,35 @@ abstract class StaleCreateLoadScenarios(fabric: Boolean)
   }
 
   it("rebuilds a reader whose interrupted load read a since replaced base table") {
-    val src   = source("scl.base_src")
-    val query = s"SELECT k, COUNT(*) AS n, SUM(v) AS s FROM $src GROUP BY k"
-    val load  = deltaId(interruptCreate("scl.base_mv", query))
-    replace(src)
-    rebuilt("scl.base_mv", query, load)
-    sql(s"INSERT INTO $src VALUES (7, 2), (9, 90)")
-    refreshMv("scl.base_mv")
-    assertMvCorrect("scl.base_mv", query)
+    val src       = source("scl.base_src")
+    val namespace = spark.catalog.currentDatabase
+    spark.catalog.setCurrentDatabase("scl")
+    try {
+      val query = "SELECT k, COUNT(*) AS n, SUM(v) AS s FROM base_src GROUP BY k"
+      val data  = interruptCreate("scl.base_mv", query)
+      val load  = deltaId(data)
+      replace(src)
+      if (changeFeedMode == ChangeFeedMode.Cdf) {
+        sql("CREATE DATABASE scl_other")
+        source("scl_other.base_src")
+        spark.catalog.setCurrentDatabase("scl_other")
+        intercept[OpenIvmCreateNotAdoptedException](dbtCreate("scl.base_mv", query))
+        spark.catalog.setCurrentDatabase("scl")
+        intercept[OpenIvmCreateNotAdoptedException] {
+          dbtCreate("scl.base_mv", query.replace("SUM(v)", "SUM(v * 2)"))
+        }
+        deltaId(data) shouldBe load
+        assertMvCorrect(
+          s"delta.`$data`",
+          "SELECT k, CAST(n AS BIGINT) AS n, CAST(s AS BIGINT) AS s " +
+            "FROM VALUES (1, 2, 30), (2, 1, 30), (3, 1, 5) AS expected(k, n, s)"
+        )
+      }
+      rebuilt("scl.base_mv", query, load)
+      sql(s"INSERT INTO $src VALUES (7, 2), (9, 90)")
+      refreshMv("scl.base_mv")
+      assertMvCorrect("scl.base_mv", query)
+    } finally spark.catalog.setCurrentDatabase(namespace)
   }
 
   it("keeps a stale load that another relation uses and names the replaced input") {

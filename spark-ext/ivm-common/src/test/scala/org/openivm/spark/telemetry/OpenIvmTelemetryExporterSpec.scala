@@ -54,7 +54,8 @@ class OpenIvmTelemetryExporterSpec extends AnyFunSpec with Matchers with BeforeA
   private def completeSuccessPayload(
       value: OpenIvmTelemetryContract.ExecutionIdentity,
       outcome: String,
-      sourceVersions: String = """[{"relation":"benchmark.source","start_version":7,"end_version":7}]"""
+      sourceVersions: String = """[{"relation":"benchmark.source","start_version":7,"end_version":7}]""",
+      reconciledRefreshId: Option[String] = None
   ): String =
     s"""{
        |"schema_id":"${OpenIvmTelemetryContract.SchemaId}",
@@ -71,6 +72,7 @@ class OpenIvmTelemetryExporterSpec extends AnyFunSpec with Matchers with BeforeA
        |"duration_ms":1000,
        |"driver_thread":"driver",
        |"outcome":"$outcome",
+       |${reconciledRefreshId.fold("")(id => s""""reconciled_refresh_id":"$id",""")}
        |"compile_refresh_type":"AGGREGATE_GROUP",
        |"effective_refresh_type":"AGGREGATE_GROUP",
        |"refresh_reason":"kept",
@@ -271,6 +273,52 @@ class OpenIvmTelemetryExporterSpec extends AnyFunSpec with Matchers with BeforeA
         sortedRefresh,
         completeSuccessPayload(sortedRefresh, "source_versions_already_applied", replaySorted)
       ) shouldBe true
+    }
+
+    it("rejects malformed or incompatible reconciled-refresh provenance on either reuse envelope") {
+      val root     = newRoot()
+      val exporter = new OpenIvmTelemetryExporter(root.toURI.toString, new Configuration())
+      val accepted = identity("reconciled-cut").copy(operation = "create", phase = "full")
+      exporter.publish(
+        accepted,
+        completeSuccessPayload(accepted, "full_refresh_executed", reconciledRefreshId = Some("benchmark.mv_123"))
+      )
+      intercept[OpenIvmTelemetryExportException] {
+        exporter.reuseCompleted(
+          accepted,
+          completeSuccessPayload(accepted, "create_already_exists")
+            .replace("benchmark.source", "benchmark.changed")
+        )
+      }
+      val validId = "benchmark.mv_123"
+      val invalidIds = Seq(
+        None,
+        Some("null"),
+        Some("123"),
+        Some("\" \""),
+        Some("\"bad/id\""),
+        Some("\"benchmark.mv_create_mv_123\""),
+        Some("\"" + ("x" * 513) + "\"")
+      )
+      val cases = invalidIds.map(id => ("create", "full_refresh_executed", id)) ++
+        Seq("create" -> "create_executed", "create" -> "create_already_exists", "refresh" -> "incremental_executed")
+          .map { case (operation, outcome) => (operation, outcome, Some(s""""$validId"""")) }
+      for (((operation, outcome, encodedId), index) <- cases.zipWithIndex; invalidReplay <- Seq(false, true)) {
+        val id = identity(s"provenance-$index-$invalidReplay").copy(operation = operation, phase = "full")
+        val valid = completeSuccessPayload(
+          id,
+          outcome,
+          reconciledRefreshId = if (outcome == "full_refresh_executed") Some(validId) else None
+        )
+        val base    = completeSuccessPayload(id, outcome)
+        val invalid = encodedId.fold(base)(value => base.replace("\n}", s""",\n"reconciled_refresh_id":$value\n}"""))
+        exporter.publish(id, if (invalidReplay) valid else invalid)
+        withClue(s"$operation/$outcome/$encodedId, invalidReplay=$invalidReplay: ") {
+          intercept[OpenIvmTelemetryExportException] {
+            exporter.reuseCompleted(id, if (invalidReplay) invalid else valid)
+          }.getMessage should include("not a complete matching accepted success")
+        }
+      }
     }
 
     it("accepts a 5 ms duration discrepancy and rejects 6 ms") {

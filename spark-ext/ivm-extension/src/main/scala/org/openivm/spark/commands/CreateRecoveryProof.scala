@@ -1,13 +1,14 @@
 package org.openivm.spark.commands
 
-import com.fasterxml.jackson.databind.ObjectMapper
-import org.apache.hadoop.fs.Path
+import com.fasterxml.jackson.databind.{ObjectMapper, SerializationFeature}
+import org.apache.hadoop.fs.{FileAlreadyExistsException, Path}
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.catalog.{CatalogTable, CatalogTableType}
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
-import org.apache.spark.sql.delta.{DeltaLog, Snapshot}
-import org.apache.spark.sql.delta.actions.{Metadata, Protocol}
+import org.apache.spark.sql.delta.{DeltaLog, OpenIvmPrecommitTransaction, OptimisticTransaction, Snapshot}
+import org.apache.spark.sql.delta.actions.{Action, CommitInfo, Metadata, Protocol}
+import org.openivm.spark.analyzer.DeltaWriteTransactions
 import org.openivm.spark.common.{
   DeltaTableVersion,
   FeatureGate,
@@ -15,6 +16,7 @@ import org.openivm.spark.common.{
   MvCatalog,
   MvProjectionSource,
   OpenIvmCreateNotAdoptedException,
+  OpenIvmCreateProofConflictException,
   RewriteLineage,
   SessionCatalogLookup,
   StreamingDependencyCatalog
@@ -22,6 +24,7 @@ import org.openivm.spark.common.{
 import org.openivm.spark.common.rocksdb.OpenIvmStateSync
 import org.openivm.spark.streaming.{StreamingDependencyWitness, StreamingTableCascadeTarget, StreamingTableMetadata}
 
+import java.nio.charset.StandardCharsets.US_ASCII
 import scala.util.Try
 
 /** A failed first publication can leave a named Delta table without its MV catalog row.
@@ -35,16 +38,31 @@ private[commands] final class CreateRecoveryProof(
     location: String,
     backed: Boolean
 ) {
-  private val path = new Path(location, if (backed) "_openivm-backed-create-v1" else "_openivm-direct-create-v1")
+  import CreateRecoveryProof._
+
+  private val path = finalPath(location, backed)
   private val fs   = path.getFileSystem(spark.sessionState.newHadoopConf())
 
-  private def digest(target: Snapshot, views: String): Array[Byte] = {
+  private def settingsCandidates: List[String] =
+    FullSourceSnapshot.settingsCandidates(
+      spark,
+      ignoreBinaryOutputStyle = !FullSourceSnapshot.usesBinary(plan),
+      plans = Seq(plan)
+    )
+
+  private def settings: String = settingsCandidates.head
+
+  private def refuse(mismatch: String, message: String): Nothing =
+    throw new OpenIvmCreateNotAdoptedException(MvCommandHelper.sqlIdent(command.name), location, mismatch, message)
+
+  private def digest(target: Snapshot, views: String, sqlSettings: String = settings): Array[Byte] = {
     definitionDigest(
       target.deltaLog.dataPath.toString,
       target.metadata.id,
       target.version,
       target.metadata.configuration,
-      views
+      views,
+      sqlSettings
     )
   }
 
@@ -57,23 +75,147 @@ private[commands] final class CreateRecoveryProof(
       Map("scope" -> scope, "owner" -> owner, "guarded" -> root.guarded.toString, "backed" -> backed.toString)
     new String(
       definitionDigest(StreamingTableMetadata.normalizePath(spark, location), "reservation-v1", -1L, fields, views),
-      java.nio.charset.StandardCharsets.US_ASCII
+      US_ASCII
     )
   }
 
-  def recorded: Boolean = fs.exists(path)
+  def incomplete: Boolean = fs.exists(path) && {
+    val status = fs.getFileStatus(path)
+    status.isFile && status.getLen < DigestLength
+  }
+
+  def recorded: Boolean = fs.exists(path) && !incomplete
+
+  def writing[A](writeLocation: String, token: String)(body: => A): A = {
+    val target = DeltaLog.forTable(spark, new Path(writeLocation)).dataPath
+    DeltaWriteTransactions.preparing { txn =>
+      if (txn.deltaLog.dataPath != target) txn
+      else
+        new OpenIvmPrecommitTransaction(txn.deltaLog, txn.catalogTable, txn.snapshot) {
+          override protected def stageCommit(version: Long, actions: Seq[Action]): Unit =
+            stage(this, actions, token, version)
+        }
+    }(body)
+  }
+
+  def stage(txn: OptimisticTransaction, actions: Seq[Action], token: String, version: Long): Unit =
+    RefreshEvidence.viewDefinitions(plan).foreach { views =>
+      require(txn.metadata.configuration.get(CreateCommitReceipt.TokenKey).contains(token), "CREATE token changed")
+      val preceding = txn.deltaLog.update()
+      // Let Delta retry an occupied commit version; never stage evidence for its other transaction.
+      if (preceding.version >= version)
+        throw new java.nio.file.FileAlreadyExistsException(
+          location,
+          null,
+          s"CREATE commit version $version already exists"
+        )
+      val previous =
+        if (version == 0L) Vector.empty[String]
+        else {
+          if (
+            preceding.version != version - 1L || preceding.metadata.id != txn.metadata.id ||
+            !preceding.metadata.configuration.get(CreateCommitReceipt.TokenKey).contains(token)
+          )
+            refuse(
+              "commit_history",
+              "CREATE history changed before proof; refusing to certify another statement's commit"
+            )
+          verifyStaged(preceding, bindInputs = true, readLocation = txn.deltaLog.dataPath.toString).commits
+        }
+      Seq(true, false).foreach { bindInputs =>
+        write(
+          spark,
+          stagedPath(spark, location, token, version, declaration = !bindInputs),
+          stagedDigest(txn.metadata, version, token, txn.txnId, previous, actions, views, bindInputs = bindInputs)
+        )
+      }
+    }
+
+  private def stagedDigest(
+      metadata: Metadata,
+      version: Long,
+      token: String,
+      txnId: String,
+      previous: Vector[String],
+      actions: Seq[Action],
+      views: String,
+      sqlSettings: String = settings,
+      bindInputs: Boolean = true
+  ): Array[Byte] = {
+    val definition = definitionDigest(
+      fs.makeQualified(new Path(location)).toString,
+      metadata.id,
+      version,
+      metadata.configuration,
+      views,
+      sqlSettings,
+      bindInputs
+    )
+    val encoded = json.writeValueAsString(
+      Array(new String(definition, US_ASCII), token, txnId, previous.mkString(","), actionDigest(actions))
+    )
+    RewriteLineage.sha256Utf8(encoded).getBytes(US_ASCII)
+  }
+
+  def verifyStaged(target: Snapshot): CreateCommitReceipt =
+    verifyStaged(target, bindInputs = true, readLocation = location)
+
+  def verifyDeclaration(target: Snapshot): CreateCommitReceipt =
+    verifyStaged(target, bindInputs = false, readLocation = location)
+
+  private def verifyStaged(target: Snapshot, bindInputs: Boolean, readLocation: String): CreateCommitReceipt = {
+    def reject(message: String): Nothing =
+      refuse("staged_proof", s"$message. ${OpenIvmCreateNotAdoptedException.Remedy}")
+    requireQueryHash(command, location, target.metadata.configuration)
+    val token   = target.metadata.configuration.getOrElse(CreateCommitReceipt.TokenKey, reject("Missing CREATE token"))
+    val views   = RefreshEvidence.viewDefinitions(plan).getOrElse(reject("Unverifiable CREATE view definition"))
+    val receipt = CreateCommitReceipt.read(spark, readLocation, token)
+    if (receipt.tableId != target.metadata.id || receipt.commits.size.toLong != target.version + 1)
+      reject("CREATE generation changed")
+    val changes = target.deltaLog.getChanges(target.version, failOnDataLoss = true).take(1).toList
+    val actions = changes match {
+      case List((version, entries)) if version == target.version => entries
+      case _                                                     => reject("Missing CREATE commit")
+    }
+    val transactions = actions.collect { case info: CommitInfo => info.txnId }.flatten
+    if (transactions.size != 1) reject("Missing original CREATE transaction")
+    val marker = stagedPath(spark, location, token, target.version, declaration = !bindInputs)
+    val verified = settingsCandidates.exists { sqlSettings =>
+      val expected = stagedDigest(
+        target.metadata,
+        target.version,
+        token,
+        transactions.head,
+        receipt.commits.dropRight(1),
+        actions,
+        views,
+        sqlSettings,
+        bindInputs
+      )
+      matches(spark, marker, expected)
+    }
+    if (!verified)
+      reject(
+        if (bindInputs) "Missing original CREATE precommit proof, or its definition, cut or committed load differs"
+        else "Missing original CREATE declaration proof, or its declaration or committed load differs"
+      )
+    receipt
+  }
 
   private def definitionDigest(
       dataPath: String,
       tableId: String,
       version: Long,
       properties: Map[String, String],
-      views: String
+      views: String,
+      sqlSettings: String = settings,
+      bindInputs: Boolean = true
   ): Array[Byte] = {
-    import CreateRecoveryProof.sorted
     val sync =
       if (StreamingDependencyWitness.configured(spark)) Some(OpenIvmStateSync.publicationBinding(spark))
       else None
+    val declarationProperties =
+      if (bindInputs) command.properties else command.properties ++ MvCreationNamespace.properties(spark)
     val definition = Array(
       Array(
         DeltaInputPlan.mvKey(spark, command.name),
@@ -86,42 +228,40 @@ private[commands] final class CreateRecoveryProof(
         command.originalQueryText,
         command.refreshPolicy.sql,
         command.provider.getOrElse("delta"),
-        fingerprint,
-        views,
-        FullSourceSnapshot.settings(
-          spark,
-          ignoreBinaryOutputStyle = !FullSourceSnapshot.usesBinary(plan),
-          plans = Seq(plan)
-        )
+        if (bindInputs) fingerprint else "",
+        if (bindInputs) views else "",
+        sqlSettings
       ),
       sorted(command.publicOutputs.properties),
       command.clusterColumns.toArray,
       command.partitionColumns.toArray,
-      sorted(command.properties),
+      sorted(declarationProperties),
       sorted(properties)
     )
     RewriteLineage
-      .sha256Utf8(CreateRecoveryProof.json.writeValueAsString(definition))
-      .getBytes(java.nio.charset.StandardCharsets.US_ASCII)
+      .sha256Utf8(json.writeValueAsString(definition))
+      .getBytes(US_ASCII)
   }
 
   // An input view without replayable SQL cannot authorize a future recovery.
   def record(target: Snapshot): Unit =
     RefreshEvidence.viewDefinitions(plan).foreach { views =>
-      CreateRecoveryProof.write(spark, path, digest(target, views))
+      write(spark, path, digest(target, views))
     }
 
   def verify(target: Snapshot, registered: Boolean): Unit = {
-    def refuse(mismatch: String, message: String): Nothing =
-      throw new OpenIvmCreateNotAdoptedException(MvCommandHelper.sqlIdent(command.name), location, mismatch, message)
-    CreateRecoveryProof.requireQueryHash(command, location, target.metadata.configuration)
+    requireQueryHash(command, location, target.metadata.configuration)
 
-    if (!fs.exists(path)) {
+    if (!recorded) {
+      if (target.metadata.configuration.contains(PrecommitProperty)) {
+        verifyStaged(target)
+        return
+      }
       // An unmarked legacy load can identify its declaration only through a matching client hash.
       if (
         command.properties.exists { case (key, value) =>
           key.equalsIgnoreCase(MaterializedViewLifecycle.QueryHashKey) && value.trim.nonEmpty
-        } && !target.metadata.configuration.contains(CreateRecoveryProof.RequiredKey) && !registered &&
+        } && !fs.exists(path) && !target.metadata.configuration.contains(RequiredProperty) && !registered &&
         !MvCatalog.relationExists(spark, MvCommandHelper.sqlIdent(command.name))
       ) return
       refuse(
@@ -135,7 +275,7 @@ private[commands] final class CreateRecoveryProof(
       .getOrElse(
         refuse("view_definition", s"Unverifiable CREATE view definition. ${OpenIvmCreateNotAdoptedException.Remedy}")
       )
-    if (!CreateRecoveryProof.matches(spark, path, digest(target, views)))
+    if (!settingsCandidates.exists(sqlSettings => matches(spark, path, digest(target, views, sqlSettings))))
       refuse(
         "definition",
         s"CREATE definition or target differs from the original load at $location. " +
@@ -147,15 +287,121 @@ private[commands] final class CreateRecoveryProof(
 private[commands] object CreateRecoveryProof {
   import MvCommandHelper._
 
-  val Generation                                 = "_ivm_wrapper_generation_v1"
-  val RequiredKey                                = "_ivm_create_proof_v1"
-  private val json                               = new ObjectMapper()
+  val Generation           = "_ivm_wrapper_generation_v1"
+  val RequiredProperty     = "_ivm_create_proof_v1"
+  val PrecommitProperty    = "_ivm_create_precommit_v1"
+  private val DigestLength = 64
+  private val json         = new ObjectMapper().configure(SerializationFeature.ORDER_MAP_ENTRIES_BY_KEYS, true)
   private def sorted(props: Map[String, String]) = props.toArray.sorted.flatMap { case (k, v) => Array(k, v) }
 
-  private def write(spark: SparkSession, path: Path, bytes: Array[Byte], overwrite: Boolean = false): Unit = {
-    val out = path.getFileSystem(spark.sessionState.newHadoopConf()).create(path, overwrite)
-    try out.write(bytes)
-    finally out.close()
+  @volatile private var publicationHook: (Path, Boolean) => Unit = null
+
+  private[commands] def withPublicationHook[A](hook: (Path, Boolean) => Unit)(body: => A): A = synchronized {
+    val previous = publicationHook
+    publicationHook = hook
+    try body
+    finally publicationHook = previous
+  }
+
+  private def finalPath(location: String, backed: Boolean): Path =
+    new Path(location, if (backed) "_openivm-backed-create-v1" else "_openivm-direct-create-v1")
+
+  private def stagedRoot(spark: SparkSession, location: String): Path = {
+    val target = RewriteLineage.sha256Utf8(StreamingTableMetadata.normalizePath(spark, location))
+    new Path(LakehouseRoots.workRoot(spark), s"_ivm/create-proofs/$target")
+  }
+
+  def retire(spark: SparkSession, location: String, targetId: String): Unit = {
+    val target = DeltaLog.forTable(spark, new Path(location)).update()
+    require(
+      target.version >= 0 && target.metadata.id == targetId,
+      s"CREATE proof retirement target changed at $location"
+    )
+    val finals = Seq(false, true).map(backed => finalPath(location, backed) -> false)
+    val staged = target.metadata.configuration
+      .get(CreateCommitReceipt.TokenKey)
+      .toSeq
+      .map(token => stagedPath(spark, location, token, 0L).getParent -> true)
+    val conf = spark.sessionState.newHadoopConf()
+    (finals ++ staged).foreach { case (path, recursive) =>
+      val fs = path.getFileSystem(conf)
+      if (fs.exists(path) && !fs.delete(path, recursive) && fs.exists(path))
+        throw new java.io.IOException(s"Could not retire CREATE proof at $path")
+    }
+  }
+
+  def hasAttempt(spark: SparkSession, location: String): Boolean = {
+    val conf     = spark.sessionState.newHadoopConf()
+    val path     = new Path(location)
+    val fs       = path.getFileSystem(conf)
+    val staged   = stagedRoot(spark, location)
+    val stagedFs = staged.getFileSystem(conf)
+    fs.exists(path) && (
+      Seq(false, true).exists(backed => fs.exists(finalPath(location, backed))) ||
+        (stagedFs.exists(staged) && stagedFs.listFiles(staged, true).hasNext && fs.listFiles(path, true).hasNext)
+    )
+  }
+
+  private[commands] def stagedPath(
+      spark: SparkSession,
+      location: String,
+      token: String,
+      version: Long,
+      declaration: Boolean = false
+  ): Path = {
+    require(java.util.UUID.fromString(token).toString == token, "Invalid CREATE write token")
+    val path = new Path(stagedRoot(spark, location), f"$token/$version%020d")
+    if (declaration) new Path(path.getParent, path.getName + ".declaration") else path
+  }
+
+  private def actionDigest(actions: Seq[Action]): String = {
+    val canonical = actions.filterNot(_.isInstanceOf[CommitInfo]).map { action =>
+      // Match Delta's persisted representation, including defaults materialized by its reader.
+      json.writeValueAsString(json.readValue(Action.fromJson(action.json).json, classOf[Object]))
+    }
+    RewriteLineage.sha256Utf8(json.writeValueAsString(canonical.sorted.toArray))
+  }
+
+  private[commands] def write(
+      spark: SparkSession,
+      path: Path,
+      bytes: Array[Byte],
+      overwrite: Boolean = false
+  ): Unit = {
+    val conf   = spark.sessionState.newHadoopConf()
+    val fs     = path.getFileSystem(conf)
+    val parent = path.getParent
+    require(parent != null, s"CREATE proof requires a parent directory: $path")
+    if (!fs.exists(parent) && !fs.mkdirs(parent) && !fs.exists(parent))
+      throw new java.io.IOException(s"Cannot create CREATE proof directory $parent")
+    val temporary = new Path(parent, s".${path.getName}.${java.util.UUID.randomUUID()}.tmp")
+    var published = false
+    try {
+      val out = fs.create(temporary, false)
+      try {
+        out.write(bytes)
+        out.hflush()
+      } finally out.close()
+      val hook = publicationHook
+      if (hook != null) hook(path, false)
+      try {
+        org.apache.hadoop.fs.FileContext
+          .getFileContext(fs.getUri, conf)
+          .rename(
+            fs.makeQualified(temporary),
+            fs.makeQualified(path),
+            if (overwrite) org.apache.hadoop.fs.Options.Rename.OVERWRITE else org.apache.hadoop.fs.Options.Rename.NONE
+          )
+        published = true
+      } catch {
+        case _: FileAlreadyExistsException if !overwrite =>
+          if (!matches(spark, path, bytes)) throw new OpenIvmCreateProofConflictException(path.toString)
+      }
+      if (hook != null) hook(path, true)
+    } finally {
+      if (!published && fs.exists(temporary) && !fs.delete(temporary, false))
+        throw new java.io.IOException(s"Cannot remove unpublished CREATE proof $temporary")
+    }
   }
 
   /** Committed CREATE data whose client query hash differs from the statement's, or that records none for a
@@ -185,6 +431,8 @@ private[commands] object CreateRecoveryProof {
   private def matches(spark: SparkSession, path: Path, expected: Array[Byte]): Boolean = {
     val fs = path.getFileSystem(spark.sessionState.newHadoopConf())
     if (!fs.exists(path)) return false
+    val status = fs.getFileStatus(path)
+    if (!status.isFile || status.getLen != expected.length) return false
     val bytes = new Array[Byte](expected.length)
     val in    = fs.open(path)
     try {

@@ -58,8 +58,6 @@ object OpenIvmTelemetryContract {
     )
   ).flatten.distinct
 
-  val CreateSuccessOutcomes: Set[String] = Set("create_executed", "create_already_exists")
-
   val RefreshSuccessOutcomes: Set[String] = Set(
     "source_versions_already_applied",
     "no_pending_deltas",
@@ -70,6 +68,9 @@ object OpenIvmTelemetryContract {
     "committed_with_cleanup_warning",
     "correctness_repair_executed"
   )
+
+  val CreateSuccessOutcomes: Set[String] =
+    Set("create_executed", "create_already_exists") ++ RefreshSuccessOutcomes
 
   val ReusableSuccessOutcomes: Set[String] = CreateSuccessOutcomes ++ RefreshSuccessOutcomes
 
@@ -93,6 +94,7 @@ object OpenIvmTelemetryContract {
     "engine_completed_at",
     "driver_thread",
     "outcome",
+    "reconciled_refresh_id",
     "compile_refresh_type",
     "effective_refresh_type",
     "refresh_reason",
@@ -211,6 +213,13 @@ object OpenIvmTelemetryContract {
 
   def canonicalRelationKey(relation: String): String =
     safeIdentity("source relation identity", relation).toLowerCase(java.util.Locale.ROOT)
+
+  private[telemetry] def validatedReconciledRefreshId(value: String): String = {
+    val id = safeIdentity("reconciled refresh identity", value)
+    if (id != value || id.contains("_create_mv_"))
+      throw new OpenIvmTelemetryExportException("OpenIVM telemetry requires an inner REFRESH identity")
+    id
+  }
 
   private def safeOperation(value: String): String =
     safeIdentity("operation identity", value).toLowerCase(java.util.Locale.ROOT) match {
