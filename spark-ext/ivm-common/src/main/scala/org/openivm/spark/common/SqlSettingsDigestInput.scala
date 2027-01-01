@@ -268,43 +268,12 @@ private[spark] object SqlSettingsDigestInput {
     "variable.substitute",
     "lateralColumnAlias.enableImplicitResolution"
   ).map("spark.sql." + _)
-  private val PhysicalPrefixes = Seq(
-    "adaptive.",
-    "optimizer.",
-    "ui.",
-    "streaming.",
-    "shuffle.",
-    "trident.",
-    "gluten.",
-    "vorder.",
-    "parquet.vorder.",
-    "parquet.native.writer."
-  ).map("spark.sql." + _)
-  private val PhysicalKeys = Set(
-    "spark.sql.extensions",
-    "spark.sql.shuffle.partitions",
-    "spark.sql.autoBroadcastJoinThreshold",
-    "spark.sql.join.preferSortMergeJoin",
-    "spark.sql.files.openCostInBytes",
-    "spark.sql.files.maxPartitionBytes",
-    "spark.sql.files.minPartitionNum",
-    "spark.sql.files.maxPartitionNum",
-    "spark.sql.files.maxRecordsPerFile",
-    "spark.sql.parquet.writerPluginClass",
-    "spark.sql.parquet.datetimeRebaseModeInWrite",
-    "spark.sql.parquet.int96RebaseModeInWrite",
-    "spark.sql.parquet.enableVectorizedReader",
-    "spark.sql.parquet.enableNestedColumnVectorizedReader",
-    "spark.sql.orc.enableVectorizedReader",
-    "spark.sql.orc.enableNestedColumnVectorizedReader",
-    FeatureGate.ProjectionCandidateLimitSparkKey
-  )
 
-  /** Known semantic keys use effective values; unknown explicit keys remain conservative unless purely physical. */
+  /** Named semantic keys use effective values; catalog options remain scoped to the query's inputs. */
   def semantic(spark: SparkSession, ignored: Set[String] = Set.empty): Map[String, String] = {
-    val input = effective(spark, ignored, Some(SemanticDefaults))
-      .filterNot { case (key, _) => PhysicalKeys(key) || PhysicalPrefixes.exists(key.startsWith) }
-    LazyDefaults.foldLeft(input) { case (all, (line, key, default)) =>
+    def include(key: String): Boolean = SemanticDefaults(key) || key.startsWith(CatalogPrefix)
+    val input = effective(spark, ignored, Some(include)).filter { case (key, _) => include(key) }
+    SemanticLazyDefaults.foldLeft(input) { case (all, (line, key, default)) =>
       if (spark.version.startsWith(line) && !ignored(key) && !all.contains(key)) all.updated(key, default) else all
     }
   }
@@ -391,6 +360,12 @@ private[spark] object SqlSettingsDigestInput {
   // Public settings a Spark line declares lazily, with their defaults. Spark 4.1 registers the map-key
   // collation default on first use, e.g. on a session's first ALTER TABLE ADD COLUMNS.
   private val LazyDefaults = Seq(("4.1.", "spark.sql.collation.allowInMapKeys", "false"))
+  private val SemanticLazyDefaults = LazyDefaults ++ Seq(
+    ("4.1.", "spark.sql.collation.objectLevel.enabled", "true"),
+    ("4.1.", "spark.sql.collation.schemaLevel.enabled", "false"),
+    ("4.1.", "spark.sql.collation.trim.enabled", "true"),
+    ("4.1.", "spark.sql.legacy.collationAwareHashFunctions", "false")
+  )
 
   /** `input` as a digest should record it, then as one captured before Spark registered a lazily declared
     * default may have: without that default. Each is followed by the form an earlier version recorded, which also

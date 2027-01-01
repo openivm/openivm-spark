@@ -47,15 +47,12 @@ class LazySettingsDigestSpec extends IvmParitySpecBase("lazy-settings-digest") w
       .toSeq
 
   // Replace the semantic record with the legacy digest from before map-key registration.
-  private def recordBeforeRegistration(view: String, key: String): Unit = {
-    val meta   = metadata(view)
-    val input  = SqlSettingsDigestInput(spark)
-    val stored = meta.properties(key)
-    val rewritten = Seq(false, true).foldLeft(stored) { (value, ignoreStyle) =>
-      def digest(settings: Map[String, String]) =
-        FullSourceSnapshot.settingsDigest(spark.version, settings, ignoreStyle, ignorePartitionSizing = false)
-      value.replace(FullSourceSnapshot.settings(spark, ignoreBinaryOutputStyle = ignoreStyle), digest(input - mapKeys))
-    }
+  private def recordBeforeRegistration(view: String, key: String, ignoreStyle: Boolean = false): Unit = {
+    val meta      = metadata(view)
+    val input     = SqlSettingsDigestInput(spark)
+    val stored    = meta.properties(key)
+    val legacy    = FullSourceSnapshot.settingsDigest(spark.version, input - mapKeys, ignoreStyle, false)
+    val rewritten = stored.replace(FullSourceSnapshot.settings(spark, ignoreBinaryOutputStyle = ignoreStyle), legacy)
     rewritten should not be stored
     MvCatalog.upsert(spark, meta.copy(properties = meta.properties.updated(key, rewritten)))
   }
@@ -160,7 +157,7 @@ class LazySettingsDigestSpec extends IvmParitySpecBase("lazy-settings-digest") w
           |  (1, DATE_FORMAT(CURRENT_DATE(), 'yyyyMMdd'), 'today'),
           |  (2, DATE_FORMAT(DATE_SUB(CURRENT_DATE(), 3), 'yyyyMMdd'), 'old')""".stripMargin)
     sql(s"CREATE MATERIALIZED VIEW $view REFRESH POLICY AUTO AS $query")
-    recordBeforeRegistration(view, AppendOnlyProjection.DateSnapshotKey)
+    recordBeforeRegistration(view, AppendOnlyProjection.DateSnapshotKey, ignoreStyle = true)
     sql("INSERT INTO lsd_events VALUES (3, DATE_FORMAT(CURRENT_DATE(), 'yyyyMMdd'), 'new')")
     val version = mvDataVersion(view)
     refreshMv(view)
@@ -178,7 +175,7 @@ class LazySettingsDigestSpec extends IvmParitySpecBase("lazy-settings-digest") w
     sql("INSERT INTO lsd_quotas VALUES (1, 21), (1, 29), (2, 5)")
     sql("CREATE MATERIALIZED VIEW lsd_quota_stage REFRESH POLICY INCREMENTAL STRICT AS SELECT * FROM lsd_quotas")
     sql(s"CREATE MATERIALIZED VIEW $view REFRESH POLICY AUTO AS $query")
-    recordBeforeRegistration(view, StatementClockProjection.Property)
+    recordBeforeRegistration(view, StatementClockProjection.Property, ignoreStyle = true)
     val reused = steps("full_refresh_clock_projection")
     refreshMv(view)
     steps("full_refresh_clock_projection") shouldBe reused + 1
@@ -202,7 +199,7 @@ class LazySettingsDigestSpec extends IvmParitySpecBase("lazy-settings-digest") w
       sql(s"CREATE MATERIALIZED VIEW ${feed}_stage REFRESH POLICY INCREMENTAL STRICT AS SELECT * FROM $feed")
     }
     sql(s"CREATE MATERIALIZED VIEW $view REFRESH POLICY AUTO AS $query")
-    recordBeforeRegistration(view, RollingSetAppend.Property)
+    recordBeforeRegistration(view, RollingSetAppend.Property, ignoreStyle = true)
     val appended = steps("calendar_set_append")
     feeds.foreach { feed =>
       sql(s"INSERT INTO $feed VALUES ('Paris', current_date())")

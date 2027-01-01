@@ -24,6 +24,23 @@ package org.openivm.spark.commands {
     override protected def extraSparkConf: Map[String, String] =
       Map(FeatureGate.StateSyncAsyncEnabledKey -> "false")
     private val hash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    it("keeps named lazy semantic defaults stable until their effective value changes") {
+      val before = FullSourceSnapshot.settings(spark)
+      if (spark.version.startsWith("4.1.")) {
+        Seq(
+          "ALLOW_COLLATIONS_IN_MAP_KEYS",
+          "OBJECT_LEVEL_COLLATIONS_ENABLED",
+          "SCHEMA_LEVEL_COLLATIONS_ENABLED",
+          "TRIM_COLLATION_ENABLED",
+          "COLLATION_AWARE_HASHING_ENABLED"
+        ).foreach(name => SQLConf.getClass.getMethod(name).invoke(SQLConf))
+        FullSourceSnapshot.settings(spark) shouldBe before
+        MvCommandHelper.withSessionConf(spark, Map("spark.sql.collation.trim.enabled" -> "false")) {
+          FullSourceSnapshot.settings(spark) should not be before
+        }
+      }
+    }
+
     it("ignores new and changed unset defaults and physical settings without changing incremental rows") {
       sql("CREATE TABLE rsf_input (k INT, v BIGINT, day DATE) USING DELTA")
       sql("INSERT INTO rsf_input VALUES (1,10,current_date()),(1,20,current_date())")
@@ -110,7 +127,7 @@ package org.openivm.spark.commands {
         entry = SQLConf.buildConf(semanticKey).booleanConf.createWithDefault(true)
         FullSourceSnapshot.settings(spark) shouldBe before
         MvCommandHelper.withSessionConf(spark, Map("spark.sql.openivm.test.unknownSemanticOption" -> "false")) {
-          FullSourceSnapshot.settings(spark) should not be before
+          FullSourceSnapshot.settings(spark) shouldBe before
         }
       } finally RuntimeConfRegistration.unregister(entry)
     }
