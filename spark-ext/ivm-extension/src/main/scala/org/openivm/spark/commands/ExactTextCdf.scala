@@ -31,11 +31,13 @@ import scala.util.control.NonFatal
 
 /** STRING inputs must stay in Catalyst until the projection, key or extremum has been evaluated. */
 private[commands] object ExactTextCdf {
-  private def text(e: Expression): Boolean = e match {
+  private def textAttribute(e: Expression): Boolean = e match {
     case a: Attribute           => a.dataType == StringType
     case Alias(a: Attribute, _) => a.dataType == StringType
     case _                      => false
   }
+
+  private def text(e: Expression): Boolean = e.dataType == StringType && AppendOnlyProjection.rowLocal(e)
 
   def applies(meta: MvMetadata, query: => LogicalPlan): Boolean = {
     val multiple = meta.sourceTables.size > 1
@@ -44,7 +46,7 @@ private[commands] object ExactTextCdf {
     // Local subscriptions can have pending positives under the legacy expression decoder.
     val ordinarySingle = !multiple && !meta.properties.contains(DeltaSourcePolicy.Property)
     def readsText(e: Expression): Boolean =
-      ordinarySingle && e.references.exists(text) && AppendOnlyProjection.rowLocal(e)
+      ordinarySingle && e.exists(text) && AppendOnlyProjection.rowLocal(e)
     def extrema(e: Expression): Boolean = e.exists {
       case m: Min => readsText(m.child)
       case m: Max => readsText(m.child)
@@ -58,15 +60,15 @@ private[commands] object ExactTextCdf {
       case other => WindowRefreshSources.identifier(other).nonEmpty
     }
     def filtersText(plan: LogicalPlan): Boolean = plan.exists {
-      case f: Filter           => f.condition.references.exists(text)
-      case j: Join if multiple => j.condition.exists(_.references.exists(text))
+      case f: Filter           => f.condition.exists(text)
+      case j: Join if multiple => j.condition.exists(_.exists(text))
       case _                   => false
     }
     def projection(plan: LogicalPlan): Boolean = plan match {
       case p: Project =>
         source(p.child) && (p.projectList.exists(e => text(e) || readsText(e)) || filtersText(p.child))
-      case u: Union if multiple && !u.byName && !u.allowMissingCol => u.children.forall(projection)
-      case _                                                       => false
+      case u: Union if !u.byName && !u.allowMissingCol => u.children.forall(projection)
+      case _                                           => false
     }
     lazy val expanded = InlineCTE(alwaysInline = true)(query)
     def grouped(plan: LogicalPlan): Boolean = plan match {
@@ -83,8 +85,8 @@ private[commands] object ExactTextCdf {
       case RefreshTypeCode.GroupRecompute if multiple => false
       case RefreshTypeCode.AggregateGroup | RefreshTypeCode.GroupRecompute =>
         expanded match {
-          case Distinct(p: Project) if !multiple => projection(p)
-          case other                             => grouped(other)
+          case Distinct(child) if !multiple => projection(child)
+          case other                        => grouped(other)
         }
       case _ => false
     }
@@ -462,7 +464,8 @@ private[commands] object ExactTextCdf {
             PublicOutputNames.of(meta.properties)
           )
           (counts, held, None)
-        case a: Aggregate if inputs.size == 1 && meta.usesBackingDataTable && !a.groupingExpressions.exists(text) =>
+        case a: Aggregate
+            if inputs.size == 1 && meta.usesBackingDataTable && !a.groupingExpressions.exists(textAttribute) =>
           // Public rows can hide a derived group key or its count. Replay CREATE's physical projection.
           val sql = meta.properties.getOrElse(
             SparkExpressionPrepass.RestoredInitialLoadProperty,
