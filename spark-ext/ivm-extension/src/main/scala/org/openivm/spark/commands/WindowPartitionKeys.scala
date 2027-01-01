@@ -1,5 +1,7 @@
 package org.openivm.spark.commands
 
+import org.openivm.spark.common.SparkRelease
+
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.{Column, DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.InternalRow
@@ -102,8 +104,8 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       (excluded.isEmpty || (if (excluded == Columns) directColumns(plan) else !readsSessionZone(plan))) &&
         (!raw || !formatsBinary(plan))
 
-    def digest(spark: SparkSession, input: Map[String, String], exact: Boolean): String = {
-      val prefix = s"${spark.version}:$tag"
+    def digest(spark: SparkSession, input: Map[String, String], exact: Boolean, semantic: Boolean = true): String = {
+      val prefix = if (semantic) s"${SparkRelease(spark.version)}:semantic:$tag" else s"${spark.version}:$tag"
       val scoped = FullSourceSnapshot.settingsDigest(prefix, input -- excluded, raw, ignorePartitionSizing = true)
       // An upstream policy switch can add a filter. If the exclusion no longer holds, check every value.
       if (exact && (excluded.nonEmpty || raw)) FullSourceSnapshot.settingsDigest(scoped, input, false, true)
@@ -112,16 +114,21 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
 
     def matches(spark: SparkSession, input: Map[String, String], baseline: String, plan: LogicalPlan): Boolean =
       baseline match {
-        case WithExactSettings(scoped) if permits(plan) => scoped == digest(spark, input, exact = false)
-        case _                                          => baseline == digest(spark, input, exact = true)
+        case WithExactSettings(scoped) if permits(plan) =>
+          scoped == digest(spark, input, exact = false, semantic = baseline.contains(":semantic:"))
+        case _ => baseline == digest(spark, input, exact = true, semantic = baseline.contains(":semantic:"))
       }
   }
 
   private def recorded(spark: SparkSession, baseline: String) =
-    scopes.find(scope => baseline.startsWith(s"${spark.version}:${scope.tag}:"))
+    scopes.find(scope =>
+      baseline.startsWith(s"${SparkRelease(spark.version)}:semantic:${scope.tag}:") ||
+        baseline.startsWith(s"${spark.version}:${scope.tag}:")
+    )
 
-  private def effectiveInput(spark: SparkSession, ignored: Set[String]): Map[String, String] =
-    SqlSettingsDigestInput.registrations(spark, SqlSettingsDigestInput.effective(spark, ignored ++ Physical)).head
+  private def effectiveInput(spark: SparkSession, ignored: Set[String], semantic: Boolean = true): Map[String, String] =
+    if (semantic) SqlSettingsDigestInput.semantic(spark, ignored ++ Physical)
+    else SqlSettingsDigestInput.registrations(spark, SqlSettingsDigestInput.effective(spark, ignored ++ Physical)).head
 
   // Spark reads spark.sql.binaryOutputStyle where it renders bytes as text (casts, pretty
   // strings, CSV/XML generators) or parses text into bytes (CSV/XML readers). Writes store raw
@@ -184,7 +191,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     val scope   = recorded(spark, baseline)
     // Old cuts hashed display strings, including the zone and lazily registered defaults.
     val inputs =
-      if (scope.isDefined) List(effectiveInput(spark, ignored))
+      if (scope.isDefined) List(effectiveInput(spark, ignored, baseline.contains(":semantic:")))
       else SqlSettingsDigestInput.registrations(spark, SqlSettingsDigestInput(spark, ignored))
     def accepts(input: Map[String, String]) = scope match {
       case Some(proof) => proof.matches(spark, input, baseline, plan)
@@ -4743,7 +4750,10 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
           }
           throw new Unproven(s"Missing $kind SQL settings; recreate the view")
         }
-    prove(baseline.startsWith(spark.version + ":"), "Spark version changed; recreate the view on this runtime")
+    prove(
+      baseline.startsWith(s"${SparkRelease(spark.version)}:semantic:") || baseline.startsWith(spark.version + ":"),
+      "Spark version changed; recreate the view on this runtime"
+    )
     if (!matchesSettings(spark, baseline, analyzed)) {
       val differs = settingsDifference(spark, baseline, analyzed)
       throw new Unproven(
@@ -4763,7 +4773,11 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
 
   private def settingsDifference(spark: SparkSession, baseline: String, plan: LogicalPlan): Seq[String] =
     recorded(spark, baseline).toSeq.flatMap { scope =>
-      val input = effectiveInput(spark, SqlSettingsDigestInput.unusedCatalogOptions(spark, Seq(plan)))
+      val input = effectiveInput(
+        spark,
+        SqlSettingsDigestInput.unusedCatalogOptions(spark, Seq(plan)),
+        baseline.contains(":semantic:")
+      )
       if (scope.raw && formatsBinary(plan) && baseline.startsWith(scope.digest(spark, input, exact = false)))
         Seq("the binary output style excluded, but this refresh plan renders binary values as text")
       else

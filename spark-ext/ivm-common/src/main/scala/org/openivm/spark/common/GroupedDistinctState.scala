@@ -33,7 +33,8 @@ private[spark] final class GroupedDistinctState(
     keys: Vector[String],
     countName: String,
     channels: Vector[(String, String)],
-    maxCache: Int = 100000
+    maxCache: Int = 100000,
+    ignoredSettings: Set[String] = Set.empty
 ) {
   import GroupedDistinctState.{MaxBytes, MaxGroups, MaxUpdates, requireCapacity}
 
@@ -57,16 +58,17 @@ private[spark] final class GroupedDistinctState(
   private val Header      = RocksDBCodec.utf8("grouped_distinct:v1:header")
   // REFRESH overrides this execution-policy knob in its isolated session.
   // It changes join selection, not the meaning of cached grouped values.
-  private def fingerprint(input: Map[String, String]): String = {
+  private def fingerprint(input: Map[String, String], legacy: Boolean = false): String = {
     val sql = input.toVector
       .filter { case (key, _) =>
         key.startsWith("spark.sql.") && key != "spark.sql.adaptive.autoBroadcastJoinThreshold"
       }
       .sortBy(_._1)
     val encoded = mapper.writeValueAsBytes(sql.map { case (k, v) => Array(k, v) }.toArray)
-    spark.version + ":" + MessageDigest.getInstance("SHA-256").digest(encoded).map(b => f"${b & 255}%02x").mkString
+    val version = if (legacy) spark.version else s"${SparkRelease(spark.version)}:semantic"
+    version + ":" + MessageDigest.getInstance("SHA-256").digest(encoded).map(b => f"${b & 255}%02x").mkString
   }
-  private def settingsFingerprint: String = fingerprint(SqlSettingsDigestInput.complete(spark))
+  private def settingsFingerprint: String = fingerprint(SqlSettingsDigestInput.semantic(spark, ignoredSettings))
   private val settings                    = settingsFingerprint
   private def requireSettings(): Unit     = require(settingsFingerprint == settings, "group-state SQL settings changed")
   private def identityOf(input: StructType, summary: StructType, sql: String): String =
@@ -78,7 +80,9 @@ private[spark] final class GroupedDistinctState(
   // this state; the next publication re-signs it.
   private val identity = identityOf(uncommented._1, uncommented._2, settings)
   private val accepted = (for {
-    sql <- SqlSettingsDigestInput.registrations(spark, SqlSettingsDigestInput.complete(spark)).map(fingerprint)
+    sql <- SqlSettingsDigestInput
+      .registrations(spark, SqlSettingsDigestInput.complete(spark))
+      .map(fingerprint(_, legacy = true))
     (input, summary) <- Seq(uncommented, inputSchema -> summarySchema)
   } yield identityOf(input, summary, sql)).toSet + identity
   private val g = "__rd_g"; private val ch = "__rd_ch"; private val value = "__rd_v"; private val weight = "__rd_w"

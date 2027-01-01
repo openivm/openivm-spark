@@ -1,7 +1,13 @@
 package org.openivm.spark.commands
 
 import com.fasterxml.jackson.databind.ObjectMapper
-import org.openivm.spark.common.{FeatureGate, MvCatalog, OpenIvmInputSignatureException, SqlSettingsDigestInput}
+import org.openivm.spark.common.{
+  FeatureGate,
+  MvCatalog,
+  OpenIvmInputSignatureException,
+  SparkRelease,
+  SqlSettingsDigestInput
+}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 /** The SQL settings a view records leave out the warehouse location and the options of catalogs its query never
@@ -9,17 +15,19 @@ import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
   */
 class IrrelevantSettingsCdfSpec extends IvmParitySpecBase("irrelevant-settings") with CdfMode {
 
-  private val Unused = "spark.sql.catalog.dsc_unused.warehouse"
+  private val Unused = "spark.sql.catalog.iceberg_hadoop.warehouse"
   private val Read   = "spark.sql.catalog.dip_catalog.marker"
   private val hash   = "0123456789abcdef0123456789abcdef"
 
   override protected def extraSparkConf: Map[String, String] = Map(
-    FeatureGate.StateSyncAsyncEnabledKey -> "false",
-    FeatureGate.ProfileRefreshKey        -> "true",
-    "spark.sql.catalog.dip_catalog"      -> classOf[DeltaInputAliasCatalog].getName,
-    Read                                 -> "a",
-    "spark.sql.catalog.dsc_unused"       -> classOf[DeltaInputAliasCatalog].getName,
-    Unused                               -> "/warehouse/a"
+    FeatureGate.StateSyncAsyncEnabledKey          -> "false",
+    FeatureGate.ProfileRefreshKey                 -> "true",
+    FeatureGate.WindowSinglePassReplaceEnabledKey -> "true",
+    FeatureGate.GroupedWindowStateEnabledKey      -> "true",
+    "spark.sql.catalog.dip_catalog"               -> classOf[DeltaInputAliasCatalog].getName,
+    Read                                          -> "a",
+    "spark.sql.catalog.iceberg_hadoop"            -> classOf[DeltaInputAliasCatalog].getName,
+    Unused                                        -> "/warehouse/a"
   )
 
   private def create(view: String, policy: String, query: String): Unit = {
@@ -46,6 +54,9 @@ class IrrelevantSettingsCdfSpec extends IvmParitySpecBase("irrelevant-settings")
     create("dsc_sum", "INCREMENTAL STRICT", sum)
     create("dsc_sub", "INCREMENTAL STRICT", "SELECT k, v FROM dsc_src WITH ('changeFeedMode'='log')")
     create("dsc_full", "FULL", "SELECT k, v FROM dsc_src")
+    val ranked = "SELECT k,n,d,RANK() OVER (ORDER BY n DESC) AS rank FROM " +
+      "(SELECT k,COUNT(*) AS n,COUNT(DISTINCT v) AS d FROM dsc_src GROUP BY k)"
+    create("dsc_ranked", "INCREMENTAL STRICT", ranked)
     val initial = digest("dsc_sum", RefreshEvidence.createRefreshId(spark, "dsc_sum"))
 
     spark.conf.set(Unused, "/warehouse/b")
@@ -58,9 +69,11 @@ class IrrelevantSettingsCdfSpec extends IvmParitySpecBase("irrelevant-settings")
       receipt.getAs[String]("outcome") shouldBe "incremental_executed"
       digest("dsc_sum", receipt.getAs[String]("refresh_id")) shouldBe initial
       guarded("dsc_sub") shouldBe "incremental_executed"
+      guarded("dsc_ranked") shouldBe "incremental_executed"
     } finally spark.conf.set(Unused, "/warehouse/a")
     assertMvCorrect("dsc_sum", sum)
     assertMvCorrect("dsc_sub", "SELECT k, v FROM dsc_src")
+    assertMvCorrect("dsc_ranked", ranked)
   }
 
   it("still records the options of a catalog a view reads") {
@@ -129,18 +142,19 @@ class IrrelevantSettingsCdfSpec extends IvmParitySpecBase("irrelevant-settings")
       commands.foreach { statement =>
         val error = intercept[OpenIvmInputSignatureException](sql(statement).collect())
         (error.getCondition, error.getSqlState) shouldBe ("OPENIVM_INPUT_SIGNATURE_MISMATCH", "55000")
-        Seq(reason, s"Spark ${spark.version}", "same state root", "previously skipped corrections")
+        Seq(reason, s"Spark ${SparkRelease(spark.version)}", "same state root", "previously skipped corrections")
           .foreach(text => error.getMessage should include(text))
         meta shouldBe before
         mvDataVersion(view) shouldBe version
       }
     }
-    val reader             = "spark.sql.parquet.enableVectorizedReader"
+    val reader             = "spark.sql.parquet.binaryAsString"
     val parser             = "spark.sql.parser.escapedStringLiterals"
     val time               = "spark.sql.legacy.timeParserPolicy"
     def setting(k: String) = spark.sessionState.conf.getConfString(k)
     val defaults = Seq(reader, parser, time).map(k => k -> setting(k).toUpperCase(java.util.Locale.ROOT)).toMap
     MvCommandHelper.withSessionConf(spark, defaults)(run())
+    MvCommandHelper.withSessionConf(spark, Map("spark.sql.openivm.test.unknownOption" -> "changed"))(run())
     meta shouldBe original
     def drift(k: String, value: String) =
       MvCommandHelper.withSessionConf(spark, Map(k -> value))(refused("SQL settings changed"))
@@ -149,9 +163,10 @@ class IrrelevantSettingsCdfSpec extends IvmParitySpecBase("irrelevant-settings")
     sql("INSERT INTO dsc_skip_src VALUES (1,2)")
     drift(parser, (!setting(parser).toBoolean).toString)
     drift(time, if (defaults(time) == "LEGACY") "CORRECTED" else "LEGACY")
-    drift("spark.sql.openivm.test.unknownOption", "changed")
     val writer = if (spark.version.startsWith("3.")) "4.1.0" else "3.5.1"
-    val legacy = original.properties(ClockedCdf.Property).replace(s"|${spark.version}:effective:", s"|$writer:")
+    val legacy = original
+      .properties(ClockedCdf.Property)
+      .replace(s"|${SparkRelease(spark.version)}:semantic:effective:", s"|$writer:semantic:effective:")
     MvCatalog.updateProperties(spark, id, original.properties.updated(ClockedCdf.Property, legacy))
     try refused(s"recorded on Spark $writer")
     finally MvCatalog.updateProperties(spark, id, original.properties)
@@ -171,10 +186,13 @@ class IrrelevantSettingsCdfSpec extends IvmParitySpecBase("irrelevant-settings")
     val legacy  = current ++ (ignored + "spark.sql.warehouse.dir").map(key => key -> spark.conf.get(key))
     def digest(settings: Map[String, String]) =
       FullSourceSnapshot.settingsDigest(spark.version, settings, false, ignorePartitionSizing = false)
-    val id      = spark.sessionState.sqlParser.parseTableIdentifier("dsc_legacy")
-    val meta    = MvCatalog.lookup(spark, id).get
-    val stored  = meta.properties(FullSourceSnapshot.Key)
-    val written = stored.replace(digest(current), digest(legacy))
+    val id     = spark.sessionState.sqlParser.parseTableIdentifier("dsc_legacy")
+    val meta   = MvCatalog.lookup(spark, id).get
+    val stored = meta.properties(FullSourceSnapshot.Key)
+    val written = stored.replace(
+      FullSourceSnapshot.settings(spark, plans = Seq(spark.sql(body).queryExecution.analyzed)),
+      digest(legacy)
+    )
     written should not be stored
     MvCatalog.upsert(spark, meta.copy(properties = meta.properties.updated(FullSourceSnapshot.Key, written)))
 

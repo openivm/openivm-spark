@@ -1,5 +1,7 @@
 package org.openivm.spark.commands
 
+import org.openivm.spark.common.{SqlSettingsDigestInput, StatementSnapshots}
+
 import java.io.{ByteArrayInputStream, ByteArrayOutputStream, DataInputStream, DataOutputStream}
 import java.nio.charset.StandardCharsets
 import java.util.UUID
@@ -171,10 +173,15 @@ private[commands] object GroupedWindowStatePlan extends Logging {
       names: Seq[String],
       schemas: Map[String, StructType],
       val programSql: String,
-      contract: GroupedWindowStagePlan.Contract
+      contract: GroupedWindowStagePlan.Contract,
+      query: String
   ) {
     val properties: Map[String, String] = Map(ProgramKey -> programSql)
     private val native                  = GroupedWindowStagePlan.inputDelta(spark, programSql, NativeView)
+    private val ignoredSettings = SqlSettingsDigestInput.unusedCatalogOptions(
+      spark,
+      Seq(StatementSnapshots.analyzed(spark, query))
+    )
     private def state(current: Map[String, DataFrame]) = {
       new GroupedDistinctState(
         spark,
@@ -184,7 +191,8 @@ private[commands] object GroupedWindowStatePlan extends Logging {
         contract.summary(current).schema,
         contract.groupColumns,
         contract.countName,
-        contract.channels.map(c => c.input -> c.output)
+        contract.channels.map(c => c.input -> c.output),
+        ignoredSettings = ignoredSettings
       )
     }
     def initial(versions: Map[String, Long], targetSchema: StructType): Option[Initial] =
@@ -366,7 +374,7 @@ private[commands] object GroupedWindowStatePlan extends Logging {
       )
     )
     require(compiled.refreshType == RefreshTypeCode.SimpleProjection, "signed grouped input required")
-    new Plan(spark, view, sources, schemas, compiled.sql, contract)
+    new Plan(spark, view, sources, schemas, compiled.sql, contract, query)
   }
   def load(spark: SparkSession, view: String, meta: MvMetadata, schemas: Map[String, StructType]): Option[Plan] =
     meta.properties.get(ProgramKey) match {
@@ -377,7 +385,7 @@ private[commands] object GroupedWindowStatePlan extends Logging {
         unsupported(s"$RefreshSite.load") {
           val contract = GroupedWindowStagePlan
             .extract(spark, meta.querySql, meta.sourceTables.toVector, aliases(spark, meta.sourceTables))
-          new Plan(spark, view, meta.sourceTables, schemas, program, contract)
+          new Plan(spark, view, meta.sourceTables, schemas, program, contract, meta.querySql)
         }
     }
 }

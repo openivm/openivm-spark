@@ -613,8 +613,19 @@ An unprovable scope fails before the target or its consumption cursors change.
 If a snapshot-pinned lookup precludes keyed repair, the rejection does not
 leave a pending pinned operation.
 
-CREATE and each snapshot rebuild record the Spark version and a digest of
-the SQL settings that computed the rows. Ordinary incremental refreshes check
+CREATE and each snapshot rebuild record the Apache Spark line (major.minor)
+and a digest of the SQL settings that computed the rows. Patch releases and
+numeric vendor builds within one line are equivalent (for example, `4.1.1.101`
+and `4.1.2.202`); moving between `3.5` and `4.1` still requires a new baseline.
+New fingerprints use effective values of named semantic settings (time zone,
+ANSI, legacy, parser, datetime, decimal, collation and file-read policies),
+whether set or defaulted, plus the catalog registrations and the options of
+catalogs the query reads. Other settings, including unknown vendor settings,
+do not count, whether explicit or defaulted. Execution sizing, adaptive/optimizer
+tuning, UI retention and V-Order settings do not change these fingerprints.
+Existing fingerprints retain their historical checks
+on the same build; rebuild under the new engine to adopt the new format.
+Ordinary incremental refreshes check
 both before retaining rows, even on idle, metadata-only or net-zero cuts.
 For example, the session time zone can change `CAST(ts AS DATE)`
 ([#651](https://github.com/openivm/openivm-spark/issues/651)). With ANSI off,
