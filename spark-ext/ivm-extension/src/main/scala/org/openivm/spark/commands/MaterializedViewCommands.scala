@@ -8432,24 +8432,24 @@ case class CreateMaterializedViewCommand(
             (publishedMeta, target)
           }
         }
-        val (published, publishedTarget) = publication
+        val (publishedMv, publishedTarget) = publication
         // A fresh CTAS evaluated this cut. Recovered, reused, declared-schema or lenient loads must not seed a proof.
         if (
           cdfInitialView.nonEmpty && groupedInitial.isEmpty && !reusedDeltaPath && recovering.isEmpty &&
           ExactTextCdf.preservesCreateRows(spark, publishedTarget) &&
           !spark.sessionState.conf.ignoreMissingFiles && !spark.sessionState.conf.ignoreCorruptFiles &&
           clocked.exists(_.proveGroups) && requiredColumns.isEmpty &&
-          createReceipt.exists(_.ctasRowsIntact(spark, dataLocation, published.lastVersion))
+          createReceipt.exists(_.ctasRowsIntact(spark, dataLocation, publishedMv.lastVersion))
         ) {
-          for (captured <- cdfCreateSnapshots; clock <- published.properties.get(ClockedCdf.Property)) {
+          for (captured <- cdfCreateSnapshots; clock <- publishedMv.properties.get(ClockedCdf.Property)) {
             new ExactTextCdf.ClockedWindow(
               spark,
-              published,
+              publishedMv,
               captured,
               clock,
-              published.properties.get(DeltaSourcePolicy.Property)
+              publishedMv.properties.get(DeltaSourcePolicy.Property)
             )
-              .remember(published.lastVersion)
+              .remember(publishedMv.lastVersion)
           }
         }
         if (inPlace) {
@@ -8463,7 +8463,7 @@ case class CreateMaterializedViewCommand(
           registerView()
           recordDirectGeneration()
           CommandConcurrencyInjection.maybeAfterReplaceRegistration()
-          MaterializedViewReplacement.finish(spark, published, journal.previous, journal.newPaths)
+          MaterializedViewReplacement.finish(spark, publishedMv, journal.previous, journal.newPaths)
         }
       }
     } catch {
