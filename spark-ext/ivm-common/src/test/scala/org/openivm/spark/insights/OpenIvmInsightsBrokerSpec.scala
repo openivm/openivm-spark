@@ -525,6 +525,41 @@ class OpenIvmInsightsBrokerSpec extends AnyFunSpec with Matchers with BeforeAndA
       } finally spark.sparkContext.removeSparkListener(slow)
     }
 
+    it("keeps the ID of a request released while it ends until its events arrived") {
+      val caughtUp = new CountDownLatch(1)
+      val slow = new SparkListener {
+        override def onJobEnd(event: SparkListenerJobEnd): Unit = {
+          caughtUp.await(4, TimeUnit.SECONDS)
+          ()
+        }
+      }
+      def reserve(): Unit =
+        OpenIvmInsightsBroker.begin(spark, "reused", "run-reused", "node-reused", None, None, detached = true)
+      spark.sparkContext.addSparkListener(slow)
+      try {
+        begin("reused")
+        // The second job's events wait behind the first job's end.
+        (1 to 2).foreach(_ => spark.sparkContext.parallelize(1 to 8, 2).count() shouldBe 8L)
+        OpenIvmInsightsBroker.end(spark, "reused", succeeded = true)
+        OpenIvmInsightsBroker.release(spark, "reused")
+        OpenIvmInsightsBroker.page(spark, "reused", 0L, 100).status.captureStatus shouldBe CaptureStatus.Missing
+        intercept[IllegalArgumentException](reserve()).getMessage should include(FailureCode.CaptureExists)
+        caughtUp.countDown()
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30)
+        while (OpenIvmInsightsBroker.activeMetricRequestCount(spark) > 0 && System.nanoTime() < deadline)
+          Thread.sleep(20)
+        reserve()
+        OpenIvmInsightsBroker.end(spark, "reused", succeeded = true)
+        val page = OpenIvmInsightsBroker.page(spark, "reused", 0L, 100)
+        page.status.captureStatus shouldBe CaptureStatus.Complete
+        val event = page.events.find(_.code == OpenIvmInsightsContract.Code.RegularSparkCompleted).get
+        mapper.readTree(event.detailsJson.get).path(DetailField.Metrics).isMissingNode shouldBe true
+      } finally {
+        caughtUp.countDown()
+        spark.sparkContext.removeSparkListener(slow)
+      }
+    }
+
     it("emits R3 with safe failure identity and no exception-message leakage") {
       val requestId = "regular-spark-failure"
       val secret    = "secret-r3-message"
