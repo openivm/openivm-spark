@@ -685,6 +685,7 @@ private[spark] object RefreshFailureInjection {
   * `org.openivm.spark.testkit.ParkedCommandBarrier`, which enforces both.
   */
 private[spark] object CommandConcurrencyInjection {
+  val sampleStage = new scala.util.DynamicVariable[Option[String => Unit]](None)
 
   @volatile private var beforeCreateBody: () => Unit      = null
   @volatile private var beforeCreateDataWrite: () => Unit = null
@@ -3222,6 +3223,7 @@ private[commands] object MvCommandHelper {
             InterceptLoadKey,
             CdfCreateSnapshots.Property,
             ClockedCdf.Property,
+            AnyRowsLimit.Property,
             WindowPartitionKeys.SettingsKey,
             WindowPartitionKeys.IncrementalSettingsKey,
             RangeAggregateState.Property,
@@ -5984,12 +5986,21 @@ case class CreateMaterializedViewCommand(
     // that applies ORDER BY/LIMIT/OFFSET. Keeping rows outside the current K in the
     // sibling table is what lets a DELETE or UPDATE promote the next-best row
     // without recomputing the full query.
-    lazy val topKViewSpec = validateTopKViewSpec(
-      spark,
-      extractTopKViewSpec(spark, originalQueryText),
-      sparkInitialLoadSql,
-      analyzed.output.map(_.name)
-    )
+    val anyRows = clocked.exists(_.plan.isInstanceOf[AnyRowsLimit])
+    if (anyRows)
+      require(
+        !spark.sessionState.conf.ignoreMissingFiles && !spark.sessionState.conf.ignoreCorruptFiles,
+        "Bounded LIMIT requires strict file reads"
+      )
+    lazy val topKViewSpec =
+      if (anyRows) TopKViewSpec(detected = false, suffixSql = None)
+      else
+        validateTopKViewSpec(
+          spark,
+          extractTopKViewSpec(spark, originalQueryText),
+          sparkInitialLoadSql,
+          analyzed.output.map(_.name)
+        )
     val publicationHaving =
       publicationHavingPredicate(spark, compiled.refreshType, expressionBridge, analyzed, sparkInitialLoadSql)
     val rawHavingPred: Option[String] = publicationHaving.toOption.flatten
@@ -6165,6 +6176,7 @@ case class CreateMaterializedViewCommand(
             MvDeterminism.varyingExpressions(clocked.fold(analyzed)(_.plan.frozen)),
             tieMemo
           )
+          .filterNot(f => anyRows && f.code == TieOrder.LimitCode)
           // A clock-window view binds every clock to the instant of each refresh, so only its clock reasons go.
           .filterNot(f =>
             f.clock && (recompute.exists(_.clock) || classification.refreshType == RefreshTypeCode.ClockWindowRecompute)
@@ -6223,7 +6235,7 @@ case class CreateMaterializedViewCommand(
     val tieProps =
       if (!Incrementalization.checksDeterminism) Map.empty[String, String]
       else
-        (if (refreshPolicy == RefreshPolicy.IncrementalStrict) Some(false)
+        (if (refreshPolicy == RefreshPolicy.IncrementalStrict) Some(anyRows)
          else Try(TieOrder.findings(spark, analyzed, tieMemo).nonEmpty).toOption)
           .map(tied => TieOrder.DependentKey -> tied.toString)
           .toMap
@@ -6646,15 +6658,15 @@ case class CreateMaterializedViewCommand(
         )
         true
       }
-    val discardedStaleLoad = !reclaimedLoad && !reservedTarget && sourceRules.isEmpty && candidateLoad.exists {
-      target =>
+    val discardedStaleLoad =
+      !reclaimedLoad && !reservedTarget && !anyRows && sourceRules.isEmpty && candidateLoad.exists { target =>
         val load = target.metadata.configuration
         CreateLoadInputs.changed(spark, load, qualNames, fingerprint).nonEmpty && {
           if (ifNotExists && load.contains(CreateRecoveryProof.PrecommitProperty))
             reservationProof.verifyDeclaration(target)
           discardChangedInputs()
         }
-    }
+      }
     val existingLoad = if (reclaimedLoad || discardedStaleLoad) None else candidateLoad
     // Before certification, a reserved load's separate intent authorizes only rebuilding its owned generation.
     val reservedNeedsRebuild = reservedTarget && existingLoad.exists { target =>
@@ -6671,6 +6683,16 @@ case class CreateMaterializedViewCommand(
           StreamingDependencyWitness.requireNativeGeneration(spark, dataLocation, target.metadata.id)
         reservationProof.verifyStaged(target)
       }
+    val rebuildReserved = reservedTarget && !reservationProof.recorded && stagedRecovery.isEmpty
+    val unpublishedSampleId = existingLoad.filter(_ => anyRows && !rebuildReserved).map { target =>
+      val id = stagedRecovery.fold {
+        // A later interruption may have recorded the final proof instead of leaving only the precommit receipt.
+        reservationProof.verify(target, registered = true)
+        target.metadata.id
+      }(_.tableId)
+      CreatePublicationLedger.requireUnpublished(spark, dataLocation, id)
+      id
+    }
     if (
       existingLoad.nonEmpty && !reservationProof.recorded && stagedRecovery.isEmpty &&
       ((skipCreate && !reservedTarget) || reservationProof.incomplete)
@@ -6681,10 +6703,20 @@ case class CreateMaterializedViewCommand(
         "proof",
         s"Missing a complete original CREATE proof for the Delta data at $dataLocation; keeping the existing generation"
       )
-    if (reservedTarget && !reservationProof.recorded && stagedRecovery.isEmpty) {
+    def freshInputScope(cut: CdfCreateSnapshots.Captured): DeltaInputPlan.Scope =
+      DeltaInputPlan.batch(
+        spark,
+        name,
+        originalQueryText,
+        analyzed,
+        cut,
+        sourceRules,
+        unpublishedCreateId = existingLoad.filter(_ => anyRows && rebuildReserved).map(_.metadata.id)
+      )
+    if (rebuildReserved) {
       require(skipCreate && ifNotExists, "Only the original CREATE IF NOT EXISTS can rebuild reserved data")
       val cut = CdfCreateSnapshots.capture(spark, qualNames, qualSchemas, pinBinding.resolvedPins, physicalInitialPlan)
-      val scope = DeltaInputPlan.batch(spark, name, originalQueryText, analyzed, cut, sourceRules)
+      val scope = freshInputScope(cut)
       DeltaInputPlan.validate(spark, approval, Some(scope))
       rebuildReservedCreate(
         spark,
@@ -6695,11 +6727,13 @@ case class CreateMaterializedViewCommand(
         reservationProof.reservation(scope.digest)
       )
     }
-    if (!replacingTarget && !reservedTarget && stagedRecovery.isEmpty && !discardedStaleLoad)
+    if (
+      !replacingTarget && !reservedTarget && stagedRecovery.isEmpty && unpublishedSampleId.isEmpty && !discardedStaleLoad
+    )
       discardChangedInputs()
     // The binding this declaration would certify if it reused the load: the same name, query, definition
     // identity and parents that publication binds. Another declaration cannot adopt the load.
-    if (!replacingTarget && !reservedTarget && stagedRecovery.isEmpty)
+    if (!replacingTarget && !reservedTarget && stagedRecovery.isEmpty && unpublishedSampleId.isEmpty)
       reclaimInterruptedCreate(
         spark,
         name,
@@ -6756,6 +6790,11 @@ case class CreateMaterializedViewCommand(
             "Cannot recover a range aggregate without its group state"
           )
           clocked.foreach { program =>
+            program.plan match {
+              case sample: AnyRowsLimit =>
+                require(recovered.get(AnyRowsLimit.Property).contains(sample.limit.toString), "Recovered LIMIT differs")
+              case _ =>
+            }
             val original = if (sourceRules.nonEmpty) DeltaInputs.expanded(analyzed) else analyzed
             val signed   = ClockedCdf.settings(spark, originalQueryText, original, analyzed, Some(recovered))
             val instant  = signed.previous(recovered)
@@ -6772,7 +6811,16 @@ case class CreateMaterializedViewCommand(
               val current = CdfCreateSnapshots.capture(spark, qualNames, qualSchemas, Nil, physicalInitialPlan)
               val stamp   = recovered.updated(MvMetadata.TargetDeltaTableIdKey, target.metadata.id)
               val scope =
-                DeltaInputPlan.batch(spark, name, originalQueryText, analyzed, current, sourceRules, Some(stamp))
+                DeltaInputPlan.batch(
+                  spark,
+                  name,
+                  originalQueryText,
+                  analyzed,
+                  current,
+                  sourceRules,
+                  Some(stamp),
+                  unpublishedSampleId
+                )
               DeltaInputPlan.validate(spark, approval, Some(scope))
               DeltaInputs.recorded(
                 spark,
@@ -6822,7 +6870,7 @@ case class CreateMaterializedViewCommand(
             val subscription =
               if (sourceRules.isEmpty) Map.empty[String, String]
               else {
-                val scope = DeltaInputPlan.batch(spark, name, originalQueryText, analyzed, captured, sourceRules)
+                val scope = freshInputScope(captured)
                 DeltaInputPlan.validate(spark, approval, Some(scope))
                 DeltaInputs.create(
                   spark,
@@ -6832,6 +6880,7 @@ case class CreateMaterializedViewCommand(
                   scope,
                   clocked.map(_.now),
                   snapshotInputs = clocked.exists(_.plan.isInstanceOf[ClockWindow.Recompute]),
+                  sample = anyRows,
                   decoded = clocked.flatMap(program => LatestDistinctSnapshot.textSource(program.plan)),
                   beforeCapture = () => retained.beforeCapture()
                 )
@@ -7239,6 +7288,7 @@ case class CreateMaterializedViewCommand(
     var preparedMetadata  = Option.empty[MvCatalog.PreparedCreate]
     val createClockMicros = EvaluationClock.now()
     var createClock       = EvaluationClock.NotEvaluated
+    var sampleScan        = Option.empty[() => Option[Long]]
     val preparationProof =
       if (protectBeforeLoad)
         interceptLoadEdge(originalQueryText, qualNames, watermarkProps, dataLocation, adoptable = !replacingTarget)
@@ -7397,7 +7447,15 @@ case class CreateMaterializedViewCommand(
                     }
                   }
                   require(!rangeGroups || rangeBaseline.nonEmpty, "Could not seed range groups")
-                  val initial = rangeBaseline.map(_.rows).getOrElse(snapshots.initialRows(spark, initialCountPlan))
+                  val initial = clocked
+                    .map(_.plan)
+                    .collect { case p: AnyRowsLimit =>
+                      val (rows, scanned) = p.initial(spark, snapshots)
+                      sampleScan = Some(scanned)
+                      rows
+                    }
+                    .orElse(rangeBaseline.map(_.rows))
+                    .getOrElse(snapshots.initialRows(spark, initialCountPlan))
                   // Apply the refresh transforms to the same pinned inputs on first load, too.
                   val grouped =
                     if (effectiveRefreshType == RefreshTypeCode.FullRefresh && rangeBaseline.isEmpty)
@@ -7658,6 +7716,7 @@ case class CreateMaterializedViewCommand(
             writtenDataTableId = Some(receipt.tableId)
           }
           CommandConcurrencyInjection.maybePauseAfterCreateDataWrite()
+          sampleScan.flatMap(_()).foreach(n => profile.appendStep(AnyRowsLimit.ScanStep, n.toString, 0L))
           verifyWrittenCommit()
           if (!replacingTarget && !protectBeforeLoad && recovering.isEmpty) awaitPreparation()
           MvColumnContract.verify(spark, dataLocation, requiredColumns, partitionColumns)
@@ -10121,7 +10180,9 @@ case class RefreshMaterializedViewCommand(
       val forcedFull = meta.refreshPolicy == RefreshPolicy.Full
       val clocked    = meta.properties.contains(ClockedCdf.Property)
       // REFRESH ... FULL initializes a view under any other policy. A FULL view recomputes as its policy always does.
-      val initializingPolicy = (rebuild && !forcedFull) || rederivedProjection.nonEmpty || policyChange.nonEmpty &&
+      val initializingPolicy = (rebuild && !forcedFull && !AnyRowsLimit.recorded(
+        meta
+      )) || rederivedProjection.nonEmpty || policyChange.nonEmpty &&
         (previous.refreshPolicy == RefreshPolicy.Full || (clocked && !previous.properties.contains(
           ClockedCdf.Property
         )))
@@ -10525,7 +10586,8 @@ case class RefreshMaterializedViewCommand(
               staging,
               subscriptionDrift,
               reviewedCut,
-              resumeInputs
+              resumeInputs,
+              fullSample = full && AnyRowsLimit.recorded(meta)
             )
           catch {
             case refused: DeltaInputRefresh.UnprovenTarget =>
@@ -10542,6 +10604,8 @@ case class RefreshMaterializedViewCommand(
           }
         if (propagation.requiresDmlInterception && completed.meta.lastVersion > meta.lastVersion)
           DeltaInputRefresh.publishInterceptCascade(spark, meta, completed)
+        if (AnyRowsLimit.recorded(meta) && completed.meta.lastVersion > meta.lastVersion)
+          CommandConcurrencyInjection.maybePauseBeforeRefreshPublication()
         if (completed.recovered && sourceVersionAdvance.isEmpty && policyChange.isEmpty && !full)
           recoveredPublication = true
         evidenceCapture = Some(completed.inputs)

@@ -576,7 +576,7 @@ private[commands] object RefreshPolicyTransition {
         s"Cannot advance the source versions of $view: it reads relation-local Delta inputs, which pin no VERSION AS " +
           s"OF snapshot, and its cursors on them advance only through REFRESH MATERIALIZED VIEW $view."
       )
-    else if (full)
+    else if (full && !AnyRowsLimit.recorded(meta))
       refusal(
         "refresh_full",
         s"REFRESH MATERIALIZED VIEW $view FULL cannot recompute $view: it reads relation-local Delta inputs, and a " +
@@ -673,7 +673,16 @@ private[commands] object RefreshPolicyTransition {
       lazy val groupProof =
         if (!NestedGroups.nested(plan)) None
         else dry.map(result => NestedGroupChanges.proof(result.compiled.sql))
-      val findings = Incrementalization.determinism(spark, plan, varying, memo) ++
+      lazy val (sources, schemas, _, _) = collectSourceSchemas(plan)
+      // ALTER can reuse the recorded LIMIT program, but cannot enroll a view in any-rows semantics.
+      lazy val anyRows = AnyRowsLimit.recorded(meta) && meta.properties.contains(DeltaSourcePolicy.Property) &&
+        sources.size == 1 && sources == meta.sourceTables && Try {
+          val program = DeltaInputs.program(spark, meta.querySql, plan, sources, Some(meta))
+          program.plan.isInstanceOf[AnyRowsLimit] && program.plan.refreshType == meta.refreshType && program.idle(meta)
+        }.getOrElse(false)
+      val findings = Incrementalization
+        .determinism(spark, plan, varying, memo)
+        .filterNot(f => f.code == TieOrder.LimitCode && anyRows) ++
         Incrementalization.deduplicatedLookup(
           spark,
           plan,
@@ -700,7 +709,6 @@ private[commands] object RefreshPolicyTransition {
       if (findings.nonEmpty) reject(meta, policy, findings.head.code + Incrementalization.lines(findings))
       // As CREATE and EXPLAIN do, trace a change to each input to the window partitions the refresh repairs, in the plan
       // it runs, and refuse with the refresh's reason a change it couldn't trace (#458).
-      val (sources, schemas, _, _) = collectSourceSchemas(plan)
       val untraced = Incrementalization.untracedWindow(
         spark,
         restored.getOrElse(plan),

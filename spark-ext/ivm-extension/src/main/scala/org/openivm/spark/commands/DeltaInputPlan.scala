@@ -346,7 +346,8 @@ object DeltaInputPlan {
       query: LogicalPlan,
       cut: CdfCreateSnapshots.Captured,
       rules: Map[String, DeltaInputs.Rule],
-      registered: Option[Map[String, String]] = None
+      registered: Option[Map[String, String]] = None,
+      unpublishedCreateId: Option[String] = None
   ): Scope = {
     val views = RefreshEvidence
       .viewDefinitions(query)
@@ -373,10 +374,22 @@ object DeltaInputPlan {
     val clockPlan = if (registered.isEmpty) query else DeltaInputs.expanded(query)
     val settings  = ClockedCdf.settings(spark, sql, clockPlan, query, registered)
     registered.foreach(settings.previous)
-    val targetId = MvCatalog
-      .lookupReadOnly(spark, name)
-      .flatMap(_.properties.get(MvMetadata.TargetDeltaTableIdKey))
-      .orElse(registered.flatMap(_.get(MvMetadata.TargetDeltaTableIdKey)))
+    // A prepared CREATE may have a per-view directory but no published metadata. Adoption binds its original
+    // generation; rebuilding an unpublished reservation is a fresh CREATE with no approved target ID.
+    val targetId = unpublishedCreateId match {
+      case Some(id) =>
+        val bound = registered.map(_(MvMetadata.TargetDeltaTableIdKey))
+        require(
+          bound.forall(_ == id) && MvCatalog.lookup(spark, name).isEmpty,
+          "Bounded CREATE recovery target changed"
+        )
+        bound
+      case None =>
+        MvCatalog
+          .lookupReadOnly(spark, name)
+          .flatMap(_.properties.get(MvMetadata.TargetDeltaTableIdKey))
+          .orElse(registered.flatMap(_.get(MvMetadata.TargetDeltaTableIdKey)))
+    }
     val kept     = registered.flatMap(_.get(ReplacedProperty)).fold(Map.empty[String, Identity])(Identity.decode)
     val recorded = registered.flatMap(properties => Try(DeltaInputs.definition(properties)).toOption)
     def scoped(

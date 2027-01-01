@@ -948,7 +948,8 @@ private[commands] object DeltaInputRefresh extends Logging {
       staging: AgedCdf,
       schemaDrift: (SourceFingerprint.Verdict, Option[String]) => Throwable,
       reviewed: Option[ReviewedCut],
-      resume: Boolean = false
+      resume: Boolean = false,
+      fullSample: Boolean = false
   ): Result =
     try
       refresh(
@@ -963,7 +964,8 @@ private[commands] object DeltaInputRefresh extends Logging {
         staging,
         schemaDrift,
         reviewed,
-        resume
+        resume,
+        fullSample
       )
     catch {
       case change: DeltaSourceChanges.ReadContractChange if change.subscription.isEmpty =>
@@ -1116,7 +1118,8 @@ private[commands] object DeltaInputRefresh extends Logging {
       staging: AgedCdf,
       schemaDrift: (SourceFingerprint.Verdict, Option[String]) => Throwable,
       reviewed: Option[ReviewedCut],
-      resume: Boolean
+      resume: Boolean,
+      fullSample: Boolean
   ): Result = {
     val view                     = metaName(meta.name)
     val (sources, schemas, _, _) = MvCommandHelper.collectSourceSchemas(query)
@@ -1152,7 +1155,8 @@ private[commands] object DeltaInputRefresh extends Logging {
           case _ => refuse(None)
         }
     }
-    val program   = DeltaInputs.program(spark, meta.querySql, query, sources, Some(meta))
+    val program = DeltaInputs.program(spark, meta.querySql, query, sources, Some(meta))
+    if (program.plan.isInstanceOf[AnyRowsLimit]) requireStrictReads()
     val target    = DeltaLog.forTable(spark, new Path(meta.location))
     val snapshot  = target.update()
     val tableId   = snapshot.metadata.id
@@ -1256,7 +1260,7 @@ private[commands] object DeltaInputRefresh extends Logging {
     // does. Only a view whose inputs skip change commits needs it: a rebuild of any other loses nothing.
     lazy val skipping = skipsChangeCommits(meta)
     val recovered =
-      if (prepared.nonEmpty || lag.isEmpty || !skipping) None
+      if (prepared.nonEmpty || lag.isEmpty || (!skipping && !program.plan.isInstanceOf[AnyRowsLimit])) None
       else committedIntent(target, meta, tableId, base, lag)
     val staged = prepared.orElse(recovered)
     val published = staged.filter { case (_, pending) =>
@@ -1324,7 +1328,8 @@ private[commands] object DeltaInputRefresh extends Logging {
       }
     }
     val unprovenRows = unprovenTarget || changedRows.nonEmpty || unreadableCut.nonEmpty
-    val exactOutput  = exact.nonEmpty || windowSources.nonEmpty || unprovenRows && exactText
+    val exactOutput =
+      program.plan.isInstanceOf[AnyRowsLimit] || exact.nonEmpty || windowSources.nonEmpty || unprovenRows && exactText
     lazy val checkChild = LatestDistinctSnapshot.textOutput(program.plan) &&
       RefreshPolicyTransition.consumers(spark, meta, inventory).nonEmpty
     lazy val checkWinner: Option[CdfCreateSnapshots.Captured => Unit] =
@@ -1624,7 +1629,7 @@ private[commands] object DeltaInputRefresh extends Logging {
           winner,
           checkWinner,
           legacyExact,
-          exactText = exact.nonEmpty,
+          exactText = exact.nonEmpty || program.plan.isInstanceOf[AnyRowsLimit],
           staging = Some(staging),
           checked = checked.plans,
           resume = resume
@@ -1682,10 +1687,13 @@ private[commands] object DeltaInputRefresh extends Logging {
         }
     def fullRecompute(cut: DeltaInputs.Cut): ClockedCdf.Update = {
       ClockWindow.requireProbesWithinLimit(meta.name, program.plan)
-      val rows = cut.pinned.initialRows(spark, program.plan.frozen)
+      val (rows, scanned) = program.plan match {
+        case p: AnyRowsLimit => p.initial(spark, cut.pinned)
+        case plan            => cut.pinned.initialRows(spark, plan.frozen) -> (() => Option.empty[Long])
+      }
       ClockedCdf.Update(
         Reset,
-        () =>
+        () => {
           rows.write
             .format("delta")
             .mode("overwrite")
@@ -1693,6 +1701,8 @@ private[commands] object DeltaInputRefresh extends Logging {
             .option("partitionOverwriteMode", "static")
             .option("userMetadata", DeltaCommitClassifier.tagged(spark, DeltaCommitClassifier.FullRecomputeCdfCommit))
             .save(meta.location)
+          scanned().foreach(n => profile.appendStep(AnyRowsLimit.ScanStep, n.toString, 0L))
+        }
       )
     }
     val costFull = RefreshCostGuard.configured(spark) && !cut.preserveTarget && !cut.overwrite && !netZero &&
@@ -1715,7 +1725,7 @@ private[commands] object DeltaInputRefresh extends Logging {
     if (costFull) cut = cut.copy(overwrite = true, recoveryReason = Some(RefreshCostGuard.Reason))
     val instruction =
       if (cut.preserveTarget) ClockedCdf.Unchanged
-      else if (cut.overwrite) fullRecompute(cut)
+      else if (cut.overwrite || (fullSample && !skipping)) fullRecompute(cut)
       else if (netZero) ClockedCdf.Unchanged
       else {
         val inputs = ClockedCdf.Inputs(
@@ -1780,6 +1790,7 @@ private[commands] object DeltaInputRefresh extends Logging {
         }
       }
     instruction match {
+      case _: ClockedCdf.Update if program.plan.isInstanceOf[AnyRowsLimit] => ()
       case update: ClockedCdf.Update if update.keepsHistory =>
         if (spark.conf.get(FeatureGate.HistoryInViewKey, "false").toBoolean)
           cut = cut.copy(encoded = DeltaInputs.markHistory(cut.encoded))

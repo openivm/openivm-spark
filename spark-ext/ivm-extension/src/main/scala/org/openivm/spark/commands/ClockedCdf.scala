@@ -367,6 +367,7 @@ private[commands] object ClockedCdf {
       Map(Property -> s"$now|$signature") ++
         (if (pushedIntoUnions) Map(UnionPushdownProperty -> "true") else Map.empty) ++
         (plan match {
+          case sample: AnyRowsLimit          => Map(AnyRowsLimit.Property -> sample.limit.toString)
           case window: ClockWindow.Recompute => ClockWindow.state(window.spark, window.admission)
           case _                             => Map.empty
         })
@@ -413,6 +414,7 @@ private[commands] object ClockedCdf {
           )
         )
         definition
+          .filterNot(_ => plan.isInstanceOf[AnyRowsLimit])
           .flatMap(AppendState.changes(plan, _, checked, head.metadata.partitionColumns))
           .orElse(plan.changes(checked))
       }
@@ -981,7 +983,14 @@ private[commands] object ClockedCdf {
         )
         .filter(valid)
     // A registered view keeps the plan family it was created with; only a new one tries the later fallbacks.
+    val bounded =
+      sourceLocal && sources.size == 1 && registered.fold(AnyRowsLimit.enabled(spark))(AnyRowsLimit.recorded)
+    lazy val sample = AnyRowsLimit.plan(analyzed).filter(valid).filter { p =>
+      registered.forall(_.properties.get(AnyRowsLimit.Property).contains(p.limit.toString))
+    }
     val chosen: Option[(Plan, Boolean)] = registered match {
+      case Some(meta) if AnyRowsLimit.recorded(meta)                              => sample.map(_ -> false)
+      case None if bounded && sample.isDefined                                    => sample.map(_ -> false)
       case Some(meta) if meta.refreshType == RefreshTypeCode.ClockWindowRecompute => windowed.map(_ -> false)
       case Some(meta) if meta.properties.contains(UnionPushdownProperty) =>
         pushedIntoUnions(analyzed).flatMap(recognized).map(_ -> true)
