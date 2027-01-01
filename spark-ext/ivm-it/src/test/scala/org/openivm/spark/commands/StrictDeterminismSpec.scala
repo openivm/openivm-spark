@@ -48,7 +48,8 @@ class StrictDeterminismSpec extends IvmParitySpecBase("strict-determinism") with
     sql("INSERT INTO sdt_peers VALUES (1, 1, 'b', 2.0), (1, 1, 'a', 1.0)")
     val query = "SELECT v, row_number() OVER w AS n, rank() OVER w AS r, sum(t) OVER w AS s FROM sdt_peers " +
       "WINDOW w AS (PARTITION BY k ORDER BY t DESC)"
-    val manual = query.replace("row_number() OVER w", "row_number() OVER (PARTITION BY k ORDER BY t DESC, STRUCT(k,t,v))")
+    val manual =
+      query.replace("row_number() OVER w", "row_number() OVER (PARTITION BY k ORDER BY t DESC, STRUCT(k,t,v))")
     val completed = StrictWindowOrder.complete(spark, query, RefreshPolicy.IncrementalStrict)
     completed should not be query
     sql(completed).queryExecution.analyzed.sameResult(sql(manual).queryExecution.analyzed) shouldBe true
@@ -77,7 +78,7 @@ class StrictDeterminismSpec extends IvmParitySpecBase("strict-determinism") with
     val query = latest("sdt_ties", ", struct(*), openivm_raw_float_bits(w)")
     create("sdt_ties_mv", "INCREMENTAL STRICT", latest("sdt_ties"))
     val (report, plan) = explain("sdt_ties_report", "INCREMENTAL STRICT", latest("sdt_ties"))
-    val added = "STRUCT(`k`, `t`, `v`, `w`), openivm_raw_float_bits(`w`)"
+    val added          = "STRUCT(`k`, `t`, `v`, `w`), openivm_raw_float_bits(`w`)"
     report.get("completed_window_orders").get(0).asText() shouldBe added
     plan should include("Completed window ORDER BY with: " + added)
     val stored = meta("sdt_ties_mv").get.querySql

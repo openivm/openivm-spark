@@ -28,10 +28,18 @@ private[spark] object FloatingPointBits {
   }
 
   val Function: (FunctionIdentifier, ExpressionInfo, Seq[Expression] => Expression) =
-    (FunctionIdentifier(FunctionName), new ExpressionInfo(getClass.getName.stripSuffix("$"), FunctionName), {
-      case Seq(e) if e.dataType == FloatType || e.dataType == DoubleType => RawBits(e)
-      case _ => throw new AnalysisException("_LEGACY_ERROR_TEMP_2273", Map("message" -> s"$FunctionName expects FLOAT or DOUBLE"))
-    })
+    (
+      FunctionIdentifier(FunctionName),
+      new ExpressionInfo(getClass.getName.stripSuffix("$"), FunctionName),
+      {
+        case Seq(e) if e.dataType == FloatType || e.dataType == DoubleType => RawBits(e)
+        case _ =>
+          throw new AnalysisException(
+            "_LEGACY_ERROR_TEMP_2273",
+            Map("message" -> s"$FunctionName expects FLOAT or DOUBLE")
+          )
+      }
+    )
   val doubleBits = udf((value: java.lang.Double) =>
     if (value == null) null else java.lang.Long.valueOf(java.lang.Double.doubleToRawLongBits(value))
   )

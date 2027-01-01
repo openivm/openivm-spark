@@ -162,18 +162,18 @@ class StrictWindowIdentitySpec extends IvmParitySpecBase("strict-window-identity
       sql(s"CREATE MATERIALIZED VIEW swi_dead_mv REFRESH POLICY INCREMENTAL STRICT AS $body")
       assertMvCorrect("swi_dead_mv", "SELECT * FROM VALUES (1,1,2) v(k,t,v)")
     }
+  }
 
-    it("does not complete an order using lossy array or collated-string comparisons") {
-      sql("CREATE TABLE swi_lossy (k INT, t INT, v STRING) USING DELTA")
-      def body(value: String) = "SELECT k,t,x FROM (SELECT *,ROW_NUMBER() OVER(PARTITION BY k ORDER BY t) rn FROM " +
-        s"(SELECT k,t,$value AS x FROM swi_lossy) z) r WHERE rn=1"
-      val collations = if (spark.version.startsWith("4.")) Seq("v COLLATE UTF8_LCASE", "v COLLATE UTF8_BINARY_RTRIM") else Nil
-      (Seq("array(cast(v AS DOUBLE))", "named_struct('a',array(cast(v AS FLOAT)))") ++ collations).foreach { value =>
-        val query = body(value)
-        withClue(value) {
-          StrictWindowOrder.complete(spark, query, policy) shouldBe query
-          TieOrder.findings(spark, sql(query).queryExecution.analyzed).map(_.code) should contain(TieOrder.WindowCode)
-        }
+  it("does not complete an order using lossy array or collated-string comparisons") {
+    sql("CREATE TABLE swi_lossy (k INT, t INT, v STRING) USING DELTA")
+    def body(value: String) = "SELECT k,t,x FROM (SELECT *,ROW_NUMBER() OVER(PARTITION BY k ORDER BY t) rn FROM " +
+      s"(SELECT k,t,$value AS x FROM swi_lossy) z) r WHERE rn=1"
+    val collations = if (spark.version.startsWith("4.")) Seq("v COLLATE UTF8_LCASE", "v COLLATE UTF8_BINARY_RTRIM") else Nil
+    (Seq("array(cast(v AS DOUBLE))", "named_struct('a',array(cast(v AS FLOAT)))") ++ collations).foreach { value =>
+      val query = body(value)
+      withClue(value) {
+        StrictWindowOrder.complete(spark, query, policy) shouldBe query
+        TieOrder.findings(spark, sql(query).queryExecution.analyzed).map(_.code) should contain(TieOrder.WindowCode)
       }
     }
   }

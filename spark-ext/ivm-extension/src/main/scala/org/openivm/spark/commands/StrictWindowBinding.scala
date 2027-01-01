@@ -21,9 +21,13 @@ private[commands] final case class StrictWindowBinding(
   def value: String = {
     val base = Seq(owner, offsets.toSeq.sorted.mkString(","), resultHash).mkString(":")
     if (columns.isEmpty) base
-    else base + ":" + columns.toSeq.sortBy(_._1).map { case (at, names) =>
-      (at.toString +: names.map(StrictWindowBinding.encode)).mkString(".")
-    }.mkString(",")
+    else
+      base + ":" + columns.toSeq
+        .sortBy(_._1)
+        .map { case (at, names) =>
+          (at.toString +: names.map(StrictWindowBinding.encode)).mkString(".")
+        }
+        .mkString(",")
   }
   def recoveryValue: String = s"$value:${StrictWindowBinding.encode(authored)}"
 }
@@ -41,15 +45,20 @@ private[commands] object StrictWindowBinding {
     val parts = value.split(":", -1)
     require((parts.length == 3 || parts.length == 4) && parts(0) == owner, "Invalid STRICT window binding")
     val offsets = if (parts(1).isEmpty) Set.empty[Int] else parts(1).split(",", -1).map(_.toInt).toSet
-    val columns = parts.lift(3).toSeq.flatMap(_.split(",", -1)).map { record =>
-      val names = record.split("\\.", -1)
-      require(names.length >= 2, "Invalid STRICT window fields")
-      names.head.toInt -> names.tail.toVector.map(s => new String(Base64.getUrlDecoder.decode(s), UTF_8))
-    }.toMap
+    val columns = parts
+      .lift(3)
+      .toSeq
+      .flatMap(_.split(",", -1))
+      .map { record =>
+        val names = record.split("\\.", -1)
+        require(names.length >= 2, "Invalid STRICT window fields")
+        names.head.toInt -> names.tail.toVector.map(s => new String(Base64.getUrlDecoder.decode(s), UTF_8))
+      }
+      .toMap
     val binding = StrictWindowBinding(owner, authored, offsets, parts(2), columns = columns)
     require(
       binding.value == value && offsets.forall(i => i >= 0 && i < authored.length) &&
-      (columns.isEmpty || columns.keySet == offsets) && columns.values.forall(s => s.distinct == s),
+        (columns.isEmpty || columns.keySet == offsets) && columns.values.forall(s => s.distinct == s),
       "Invalid STRICT window binding"
     )
     binding
@@ -121,22 +130,33 @@ private[commands] object StrictWindowBinding {
         hints.headOption
     }
     val authored = saved.fold(submitted)(_.authored)
-    val legacy = saved.exists(b => b.offsets.nonEmpty && b.columns.isEmpty)
-    val columns = saved.map { b =>
-      if (!legacy) b.columns
-      else meta.filter(m => RewriteLineage.sha256Utf8(m.querySql) == b.resultHash)
-        .map(m => StrictWindowOrder.legacyColumns(spark, authored, m.querySql, b.offsets)).getOrElse(Map.empty)
-    }.getOrElse(Map.empty[Int, Seq[String]])
-    val result = StrictWindowOrder.inspect(spark, authored, cmd.refreshPolicy, saved.map(_.offsets),
-      columns, legacy = legacy)
-    val sql = result.sql
+    val legacy   = saved.exists(b => b.offsets.nonEmpty && b.columns.isEmpty)
+    val columns = saved
+      .map { b =>
+        if (!legacy) b.columns
+        else
+          meta
+            .filter(m => RewriteLineage.sha256Utf8(m.querySql) == b.resultHash)
+            .map(m => StrictWindowOrder.legacyColumns(spark, authored, m.querySql, b.offsets))
+            .getOrElse(Map.empty)
+      }
+      .getOrElse(Map.empty[Int, Seq[String]])
+    val result =
+      StrictWindowOrder.inspect(spark, authored, cmd.refreshPolicy, saved.map(_.offsets), columns, legacy = legacy)
+    val sql     = result.sql
     val offsets = result.offsets
-    val hash = RewriteLineage.sha256Utf8(sql)
+    val hash    = RewriteLineage.sha256Utf8(sql)
     saved.foreach { b =>
       require(offsets == b.offsets && hash == b.resultHash, "Cannot reproduce the original STRICT window order")
     }
     // An empty mask is a decision too: losing an upstream key must not introduce a new edit on replay.
-    withSql(sql, Some(saved.getOrElse(StrictWindowBinding(owner, authored, offsets, hash, columns = result.columns))
-      .copy(orders = result.orders)))
+    withSql(
+      sql,
+      Some(
+        saved
+          .getOrElse(StrictWindowBinding(owner, authored, offsets, hash, columns = result.columns))
+          .copy(orders = result.orders)
+      )
+    )
   }
 }

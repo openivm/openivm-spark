@@ -23,7 +23,12 @@ import scala.collection.mutable
 
 /** Completes an ambiguous ROWS order at its call, never at a shared WINDOW declaration. */
 private[commands] object StrictWindowOrder {
-  final case class Completion(sql: String, offsets: Set[Int], orders: Seq[String], columns: Map[Int, Seq[String]] = Map.empty)
+  final case class Completion(
+      sql: String,
+      offsets: Set[Int],
+      orders: Seq[String],
+      columns: Map[Int, Seq[String]] = Map.empty
+  )
   private final case class Span(start: Int, end: Int)
   private final case class Edit(
       call: Span,
@@ -51,23 +56,40 @@ private[commands] object StrictWindowOrder {
 
   // Older registrations stamped the completed SQL's digest but not its field names. Read only
   // identifiers from the stored text; inspect regenerates every term and verifies the exact digest.
-  def legacyColumns(spark: SparkSession, authored: String, executed: String, offsets: Set[Int]): Map[Int, Seq[String]] = {
+  def legacyColumns(
+      spark: SparkSession,
+      authored: String,
+      executed: String,
+      offsets: Set[Int]
+  ): Map[Int, Seq[String]] = {
     def windows(sql: String): Seq[(Int, WindowExpression)] = {
       val src = new Source(sql)
-      val plan = spark.sessionState.analyzer.WindowsSubstitution(CTESubstitution(spark.sessionState.sqlParser.parsePlan(sql)))
-      plan.collectWithSubqueries { case p =>
-        p.expressions.flatMap(_.collect { case w: WindowExpression => src.span(w).map(_.start -> w) }.flatten)
-      }.flatten.distinct.sortBy(_._1)
+      val plan =
+        spark.sessionState.analyzer.WindowsSubstitution(CTESubstitution(spark.sessionState.sqlParser.parsePlan(sql)))
+      plan
+        .collectWithSubqueries { case p =>
+          p.expressions.flatMap(_.collect { case w: WindowExpression => src.span(w).map(_.start -> w) }.flatten)
+        }
+        .flatten
+        .distinct
+        .sortBy(_._1)
     }
     val before = windows(authored)
     val after  = windows(executed)
     if (before.size != after.size) Map.empty
-    else before.zip(after).collect {
-      case ((at, original), (_, saved)) if offsets(at) && original.windowFunction == saved.windowFunction =>
-        at -> saved.windowSpec.orderSpec.drop(original.windowSpec.orderSpec.size).flatMap(_.collect {
-          case a: UnresolvedAttribute => a.nameParts.map(quote).mkString(".")
-        }).distinct
-    }.toMap
+    else
+      before
+        .zip(after)
+        .collect {
+          case ((at, original), (_, saved)) if offsets(at) && original.windowFunction == saved.windowFunction =>
+            at -> saved.windowSpec.orderSpec
+              .drop(original.windowSpec.orderSpec.size)
+              .flatMap(_.collect { case a: UnresolvedAttribute =>
+                a.nameParts.map(quote).mkString(".")
+              })
+              .distinct
+        }
+        .toMap
   }
 
   // A computed map need not replay its entry iteration order, even when its logical key/value pairs replay.
@@ -93,8 +115,13 @@ private[commands] object StrictWindowOrder {
     case other      => other
   }
 
-  private def terms(w: Window, saved: Option[Seq[String]], live: Set[ExprId], legacy: Boolean): Option[(String, Seq[String])] = {
-    val input   = from(w.child)
+  private def terms(
+      w: Window,
+      saved: Option[Seq[String]],
+      live: Set[ExprId],
+      legacy: Boolean
+  ): Option[(String, Seq[String])] = {
+    val input = from(w.child)
     if (!UniqueKeys.starInScope(w.child) || input.output.isEmpty) return None
     val names = input.output.groupBy(_.name.toLowerCase(java.util.Locale.ROOT))
     def name(a: Attribute): String =
@@ -104,7 +131,7 @@ private[commands] object StrictWindowOrder {
       case None => input.output.filter(a => legacy || live(a.exprId))
       case Some(written) =>
         val byName = input.output.groupBy(name)
-        val found = written.flatMap(n => byName.get(n).collect { case Seq(a) => a })
+        val found  = written.flatMap(n => byName.get(n).collect { case Seq(a) => a })
         if (found.size != written.size || found.isEmpty || (!legacy && !found.forall(a => live(a.exprId)))) return None
         found
     }
@@ -112,7 +139,7 @@ private[commands] object StrictWindowOrder {
     val selected = columns.map(name)
     if (selected.distinct.size != selected.size) return None
     def bits(id: String, t: DataType): Option[Seq[String]] = t match {
-      case FloatType | DoubleType => Some(Seq(s"${FloatingPointBits.FunctionName}($id)"))
+      case FloatType | DoubleType   => Some(Seq(s"${FloatingPointBits.FunctionName}($id)"))
       case t if UniqueKeys.exact(t) => Some(Nil)
       case s: StructType =>
         val fields = s.fields.toIndexedSeq.map(f => bits(s"$id.${quote(f.name)}", f.dataType))
@@ -123,17 +150,18 @@ private[commands] object StrictWindowOrder {
     if (raw.exists(_.isEmpty)) return None
     val ordered =
       if (columns.forall(a => UniqueKeys.orderable(a.dataType))) Seq(selected.mkString("STRUCT(", ", ", ")"))
-      else columns.flatMap { a =>
-        val id = name(a)
-        a.dataType match {
-          case m: MapType
-              if UniqueKeys.exact(m) && UniqueKeys.orderable(m.keyType) &&
-                UniqueKeys.orderable(m.valueType) && storedMap(input, a) =>
-            Some(s"sort_array(map_entries($id)), map_entries($id)")
-          case t if UniqueKeys.orderable(t) => Some(id)
-          case _                            => return None
+      else
+        columns.flatMap { a =>
+          val id = name(a)
+          a.dataType match {
+            case m: MapType
+                if UniqueKeys.exact(m) && UniqueKeys.orderable(m.keyType) &&
+                  UniqueKeys.orderable(m.valueType) && storedMap(input, a) =>
+              Some(s"sort_array(map_entries($id)), map_entries($id)")
+            case t if UniqueKeys.orderable(t) => Some(id)
+            case _                            => return None
+          }
         }
-      }
     Some((ordered ++ raw.flatten.flatten).mkString(", ") -> selected)
   }
 
@@ -160,9 +188,9 @@ private[commands] object StrictWindowOrder {
     }
     if (needed.isEmpty) return true
     def path(e: Expression): Seq[String] = e match {
-      case a: Attribute       => a.qualifier :+ a.name
-      case g: GetStructField  => path(g.child) :+ g.child.dataType.asInstanceOf[StructType](g.ordinal).name
-      case _                  => Nil
+      case a: Attribute      => a.qualifier :+ a.name
+      case g: GetStructField => path(g.child) :+ g.child.dataType.asInstanceOf[StructType](g.ordinal).name
+      case _                 => Nil
     }
     val checked = plan.collectWithSubqueries { case w: Window =>
       val aliases = UniqueKeys.aliases(w.child)
@@ -193,7 +221,13 @@ private[commands] object StrictWindowOrder {
     }
   }
 
-  private def edit(source: Source, w: WindowExpression, key: String, columns: Seq[String], parser: ParserInterface): Option[Edit] = {
+  private def edit(
+      source: Source,
+      w: WindowExpression,
+      key: String,
+      columns: Seq[String],
+      parser: ParserInterface
+  ): Option[Edit] = {
     val spec = w.windowSpec
     for {
       call <- source.span(w)
@@ -235,8 +269,14 @@ private[commands] object StrictWindowOrder {
     result.sql -> result.offsets
   }
 
-  def inspect(spark: SparkSession, sql: String, policy: RefreshPolicy, forced: Option[Set[Int]] = None,
-      savedColumns: Map[Int, Seq[String]] = Map.empty, legacy: Boolean = false): Completion = {
+  def inspect(
+      spark: SparkSession,
+      sql: String,
+      policy: RefreshPolicy,
+      forced: Option[Set[Int]] = None,
+      savedColumns: Map[Int, Seq[String]] = Map.empty,
+      legacy: Boolean = false
+  ): Completion = {
     val unchanged = Completion(sql, Set.empty, Nil)
     if (policy != RefreshPolicy.IncrementalStrict || !sql.toUpperCase(java.util.Locale.ROOT).contains("OVER"))
       return unchanged
@@ -245,10 +285,10 @@ private[commands] object StrictWindowOrder {
     def parsed(text: String): LogicalPlan =
       spark.sessionState.analyzer.WindowsSubstitution(CTESubstitution(parser.parsePlan(text)))
     try {
-      val analyzed = StatementSnapshots.analyzed(spark, sql)
-      val inlined  = TieOrder.inline(analyzed)
-      val memo     = new UniqueKeys.Memo(storedMapOrder = true)
-      val keys     = new UniqueKeys(spark, memo)
+      val analyzed  = StatementSnapshots.analyzed(spark, sql)
+      val inlined   = TieOrder.inline(analyzed)
+      val memo      = new UniqueKeys.Memo(storedMapOrder = true)
+      val keys      = new UniqueKeys(spark, memo)
       lazy val live = UsedAttributes(inlined)
       keys.registerCtes(inlined)
       val targets = inlined
@@ -261,10 +301,10 @@ private[commands] object StrictWindowOrder {
           ) Nil
           else
             for {
-              e <- sensitive
+              e  <- sensitive
               at <- src.span(e)
               if forced.forall(_(at.start))
-              key <- terms(w, savedColumns.get(at.start), live, legacy).toSeq
+              key <- terms(w, savedColumns.get(at.start), live, legacy)
             } yield at -> key
         }
         .flatten
@@ -281,7 +321,7 @@ private[commands] object StrictWindowOrder {
             group =>
               group.flatMap(src.span).flatMap(targets.get).distinct match {
                 case Seq((key, columns)) => group.flatMap(edit(src, _, key, columns, parser))
-                case _        => Nil
+                case _                   => Nil
               }
           }
         }
