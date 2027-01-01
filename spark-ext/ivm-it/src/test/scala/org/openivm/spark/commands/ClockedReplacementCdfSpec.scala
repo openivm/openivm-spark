@@ -196,16 +196,17 @@ class ClockedReplacementCdfSpec extends IvmParitySpecBase("clocked-replacement")
   it("reads later appends after RESTORE undoes a source replacement under a new table ID") {
     val table = "crc_restore"
     source(table, week)
-    val log  = DeltaLog.forTable(spark, location(table))
-    val base = log.update()
-    val k    = clocked(table)
-    val u    = unclocked(table)
+    val log = DeltaLog.forTable(spark, location(table))
+    val k   = clocked(table)
+    val u   = unclocked(table)
     create("crc_restore_k", k)
     create("crc_restore_u", u, clock = false)
-    republish(table, changed)
-    sql(s"RESTORE TABLE $table TO VERSION AS OF ${base.version}").collect()
-    log.update().metadata.id shouldBe base.metadata.id
     sql(s"INSERT INTO $table VALUES (8, DATE '2026-03-09', 80)")
+    val before = log.update()
+    republish(table, changed)
+    sql(s"RESTORE TABLE $table TO VERSION AS OF ${before.version}").collect()
+    log.update().metadata.id shouldBe before.metadata.id
+    sql(s"INSERT INTO $table VALUES (9, DATE '2026-03-08', 90)")
     refreshed("crc_restore_k", k) shouldBe "incremental_executed"
     refreshed("crc_restore_u", u) shouldBe "incremental_executed"
     refreshed("crc_restore_k", k) shouldBe "no_pending_deltas"

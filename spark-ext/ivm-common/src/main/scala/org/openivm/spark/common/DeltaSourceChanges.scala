@@ -1239,7 +1239,7 @@ object DeltaSourceChanges {
       ._2
 
   /** Whether a commit of `log` after `start` through `end` replaced the whole table by CREATE OR REPLACE TABLE or
-    * REPLACE TABLE, keeping its ID `tableId` or returning to it with a RESTORE to `start`.
+    * REPLACE TABLE, keeping its ID `tableId` or restoring a snapshot with that ID.
     */
   private[spark] def replacedInPlace(log: DeltaLog, tableId: String, start: Long, end: Long): Boolean =
     start >= 0L && end > start && end - start <= Int.MaxValue && (try {
@@ -1250,22 +1250,28 @@ object DeltaSourceChanges {
         .toVector
       def replacement(actions: Seq[Action]): Boolean =
         actions.exists { case info: CommitInfo => replacesTable(info); case _ => false }
+      def restoresOriginal(version: Long, actions: Seq[Action]): Boolean =
+        DeltaCommitClassifier.restoredVersion(actions).filter(v => v >= 0L && v < version).exists { v =>
+          val restored = StatementSnapshots.at(log, v)
+          restored.version == v && restored.metadata.id == tableId
+        }
       if (commits.map(_._1) != (start + 1L to end) || !commits.exists(c => replacement(c._2))) false
       else if (commits.forall(_._2.forall { case m: Metadata => m.id == tableId; case _ => true })) true
       else {
         val base = StatementSnapshots.at(log, start)
         base.version == start && base.metadata.id == tableId &&
         commits
-          .foldLeft(Option(tableId)) { case (prior, (_, actions)) =>
+          .foldLeft(Option(tableId)) { case (prior, (version, actions)) =>
             prior.flatMap { id =>
               if (actions.count(_.isInstanceOf[CommitInfo]) > 1) None
-              else actions.collect { case m: Metadata => m.id } match {
-                case Seq()                  => Some(id)
-                case Seq(next) if next == id => Some(id)
-                case Seq(`tableId`) if DeltaCommitClassifier.restoredVersion(actions).contains(start) => Some(tableId)
-                case Seq(next) if next != tableId && replacement(actions)                            => Some(next)
-                case _                                                                               => None
-              }
+              else
+                actions.collect { case m: Metadata => m.id } match {
+                  case Seq()                                                 => Some(id)
+                  case Seq(next) if next == id                               => Some(id)
+                  case Seq(`tableId`) if restoresOriginal(version, actions)  => Some(tableId)
+                  case Seq(next) if next != tableId && replacement(actions)   => Some(next)
+                  case _                                                     => None
+                }
             }
           }
           .contains(tableId)
