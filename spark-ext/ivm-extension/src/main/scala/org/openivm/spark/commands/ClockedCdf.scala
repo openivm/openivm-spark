@@ -1,5 +1,7 @@
 package org.openivm.spark.commands
 
+import org.openivm.spark.common.SparkRelease
+
 import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.{DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.analysis.EliminateSubqueryAliases
@@ -895,7 +897,7 @@ private[commands] object ClockedCdf {
       )
     else None
 
-  private val SavedSignature = """([0-9][0-9A-Za-z.+_-]*):(?:effective:)?[a-f0-9]{64}:([a-f0-9]{64})""".r
+  private val SavedSignature = """([0-9][0-9A-Za-z.+_-]*):(?:semantic:)?(?:effective:)?[a-f0-9]{64}:([a-f0-9]{64})""".r
 
   private def checkedInstant(properties: Map[String, String], signature: String): Instant = {
     def refuse(reason: String): Nothing = throw new OpenIvmInputSignatureException(reason)
@@ -907,7 +909,7 @@ private[commands] object ClockedCdf {
       saved.stripPrefix(s"$instant|") match {
         case SavedSignature(_, query) if !signature.endsWith(s":$query") =>
           refuse("The input subscription query changed.")
-        case SavedSignature(writer, _) if writer != current =>
+        case SavedSignature(writer, _) if SparkRelease(writer) != current =>
           refuse(s"The input subscription was recorded on Spark $writer; the current runtime is Spark $current.")
         case SavedSignature(_, _) => refuse(s"The input subscription SQL settings changed on Spark $current.")
         case _                    => invalid
@@ -930,13 +932,17 @@ private[commands] object ClockedCdf {
     val query    = RewriteLineage.sha256Utf8(sql)
     val recorded = registered.flatMap(_.get(Property))
     val legacy   = recorded.exists(_.dropWhile(_ != '|').matches("""\|[^:]+:[a-f0-9]{64}:[a-f0-9]{64}"""))
-    val settings = FullSourceSnapshot.clockSettings(spark, clockPlan, scopePlan, legacy)
+    val settings = FullSourceSnapshot.clockSettings(spark, clockPlan, scopePlan, legacy = false, semantic = true) ++
+      FullSourceSnapshot.clockSettings(spark, clockPlan, scopePlan, legacy)
     val candidates = settings.map { case (clock, scope, lenient) =>
       Settings(s"$clock:$query", scope, lenient)
     }
     val live = candidates.next()
     recorded
-      .filter(saved => saved.endsWith(s":$query") && saved.contains(s"|${spark.version}:"))
+      .filter(saved =>
+        saved.endsWith(s":$query") &&
+          (saved.contains(s"|${SparkRelease(spark.version)}:semantic:") || saved.contains(s"|${spark.version}:"))
+      )
       .flatMap { saved =>
         Try(readInstant(saved)).toOption.flatMap { instant =>
           def matches(s: Settings) = saved == s"$instant|${s.signature}"

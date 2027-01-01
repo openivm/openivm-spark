@@ -121,6 +121,8 @@ A concurrent destination change refuses the commit. Schema/type/location checks
 and a still-registered publisher's ownership still refuse; the default remains parity-only.
 After an OpenIVM DROP, a new CREATE with `openivm.publish.replace=true` may
 reclaim the retained table when its previous generation is no longer registered.
+Do not reclaim after restoring OpenIVM state to an older point than the live
+catalog and Delta tables: an out-of-date catalog can omit a live publisher.
 Existing STRICT consumers, including clocked views, consume a takeover's proven
 row changes; its publication reason is a receipt, not a change to the table contract.
 Exact log/CDF readers also replay partial publications when joined to skip-listed
@@ -616,8 +618,19 @@ An unprovable scope fails before the target or its consumption cursors change.
 If a snapshot-pinned lookup precludes keyed repair, the rejection does not
 leave a pending pinned operation.
 
-CREATE and each snapshot rebuild record the Spark version and a digest of
-the SQL settings that computed the rows. Ordinary incremental refreshes check
+CREATE and each snapshot rebuild record the Apache Spark line (major.minor)
+and a digest of the SQL settings that computed the rows. Patch releases and
+numeric vendor builds within one line are equivalent (for example, `4.1.1.101`
+and `4.1.2.202`); moving between `3.5` and `4.1` still requires a new baseline.
+New fingerprints use effective values of named semantic settings (time zone,
+ANSI, legacy, parser, datetime, decimal, collation and file-read policies),
+whether set or defaulted, plus the registrations and options of catalogs the
+query reads. Other settings, including unknown vendor settings,
+do not count, whether explicit or defaulted. Execution sizing, adaptive/optimizer
+tuning, UI retention and V-Order settings do not change these fingerprints.
+Existing fingerprints retain their historical checks
+on the same build; rebuild under the new engine to adopt the new format.
+Ordinary incremental refreshes check
 both before retaining rows, even on idle, metadata-only or net-zero cuts.
 For example, the session time zone can change `CAST(ts AS DATE)`
 ([#651](https://github.com/openivm/openivm-spark/issues/651)). With ANSI off,
@@ -2577,6 +2590,11 @@ Abandoned
 temporary files or partial final proofs never authorize recovery: an incomplete
 final proof can fall back only to the exact matching durable precommit evidence.
 A complete mismatched final proof still refuses.
+If the driver stopped before renaming the first dependency owner marker, an
+empty temporary file written for that exact Delta generation does not prevent
+the original CREATE from finishing. The temporary is not an ownership proof:
+the original CREATE receipts are still required, and a child marker, another
+generation's owner, or an unfamiliar file prevents first certification.
 If a recorded CREATE attempt has lost its Delta history, its surviving files are
 kept and the retry refuses rather than treating them as an uncommitted load.
 Retiring a known Delta generation during DROP or replacement also retires its

@@ -2,7 +2,7 @@ package org.openivm.spark.commands
 
 import org.apache.spark.internal.Logging
 import org.apache.spark.sql.SparkSession
-import org.openivm.spark.common.MvMetadata
+import org.openivm.spark.common.{MvMetadata, SparkRelease}
 import org.openivm.spark.compiler.OpenIvmCompiler
 
 import java.io.{File, FileInputStream}
@@ -53,7 +53,7 @@ private[commands] object MaintenanceBuild extends Logging {
   private def identify(): String = {
     val digest = MessageDigest.getInstance("SHA-256")
     add(digest, "openivm-maintenance-build-v1")
-    add(digest, org.apache.spark.SPARK_VERSION)
+    add(digest, SparkRelease(org.apache.spark.SPARK_VERSION))
     // The assembly holds every module; a build directory holds one.
     Seq(getClass, classOf[MvMetadata], classOf[OpenIvmCompiler])
       .map(c => new File(c.getProtectionDomain.getCodeSource.getLocation.toURI))

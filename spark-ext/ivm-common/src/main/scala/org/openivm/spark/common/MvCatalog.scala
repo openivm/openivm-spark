@@ -23,7 +23,7 @@ import org.slf4j.LoggerFactory
 
 import java.io.File
 import java.nio.file.attribute.BasicFileAttributes
-import java.nio.file.{FileVisitResult, Files, Path, Paths, SimpleFileVisitor}
+import java.nio.file.{FileVisitResult, Files, LinkOption, Path, Paths, SimpleFileVisitor}
 import java.security.MessageDigest
 import java.sql.Timestamp
 import scala.util.{Success, Try}
@@ -1123,13 +1123,18 @@ private[common] object RocksDbMvCatalogBackend extends MvCatalogBackend {
     OpenIvmStateSync.maybeRestore(spark)
     OpenIvmStatePaths.mvDbPathsForOwnershipProof(spark).forall { path =>
       val stored = OpenIvmStateBarrier.withMetadataRead(path) {
-        OpenIvmRocksDBRegistry
-          .read(spark, path, MetadataFamilies, None) { reader =>
-            val stored = readMetadataFrom(reader)
-            require(stored.nonEmpty || registration(reader.get).isEmpty, s"Incomplete MV registration at $path")
-            stored
-          }
-          .getOrElse(throw new java.io.IOException(s"Cannot read MV registration at $path"))
+        if (OpenIvmRocksDBRegistry.isInitializingNewDb(path)) None
+        else
+          OpenIvmRocksDBRegistry
+            .read(spark, path, MetadataFamilies, None) { reader =>
+              val stored = readMetadataFrom(reader)
+              require(stored.nonEmpty || registration(reader.get).isEmpty, s"Incomplete MV registration at $path")
+              stored
+            }
+            .getOrElse {
+              if (Files.notExists(Paths.get(path), LinkOption.NOFOLLOW_LINKS)) None
+              else throw new java.io.IOException(s"Cannot read MV registration at $path")
+            }
       }
       stored.forall(MvCatalog.hasDifferentGeneration(_, generation))
     }

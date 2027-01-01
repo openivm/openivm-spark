@@ -3427,7 +3427,8 @@ private[commands] object MvCommandHelper {
         !props.contains(InterceptLoadKey) && !CreatePublicationLedger.published(spark, location, target.metadata.id) &&
         unclaimedCreateData(spark, name, dataIdent, location, includeNested = true) &&
         (!StreamingDependencyWitness
-          .configured(spark) || StreamingDependencyWitness.uncertifiedMaterializedCreate(spark, location, props)),
+          .configured(spark) || StreamingDependencyWitness
+          .uncertifiedMaterializedCreate(spark, location, target.metadata.id, props)),
       "Cannot prove reserved CREATE is unpublished and unclaimed"
     )
     ReservedCreate.remove(spark, location, target, binding)
@@ -3453,7 +3454,7 @@ private[commands] object MvCommandHelper {
               StreamingDependencyWitness
                 .certifiesMaterializedCreate(spark, location, binding(properties), deltaId, properties)
             ) &&
-            StreamingDependencyWitness.uncertifiedMaterializedCreate(spark, location, properties) &&
+            StreamingDependencyWitness.uncertifiedMaterializedCreate(spark, location, deltaId, properties) &&
             unclaimedCreateData(spark, name, dataIdent, location) =>
         properties.get(ReservedCreate.Key) match {
           case Some(binding) =>
@@ -3516,7 +3517,7 @@ private[commands] object MvCommandHelper {
           val registered = registration.exists(_.nonEmpty)
           val certified = StreamingDependencyWitness.configured(spark) &&
             properties.contains(StreamingDependencyWitness.CreateKey) &&
-            !StreamingDependencyWitness.uncertifiedMaterializedCreate(spark, location, properties)
+            !StreamingDependencyWitness.uncertifiedMaterializedCreate(spark, location, deltaId, properties)
           if (
             !owned || certified || CreatePublicationLedger.published(spark, location, deltaId) ||
             !unclaimedCreateData(spark, name, dataIdent, location, own = registered)
@@ -6792,7 +6793,12 @@ case class CreateMaterializedViewCommand(
     // Before certification, a reserved load's separate intent authorizes only rebuilding its owned generation.
     val reservedNeedsRebuild = reservedTarget && existingLoad.exists { target =>
       !StreamingDependencyWitness.configured(spark) ||
-      StreamingDependencyWitness.uncertifiedMaterializedCreate(spark, dataLocation, target.metadata.configuration)
+      StreamingDependencyWitness.uncertifiedMaterializedCreate(
+        spark,
+        dataLocation,
+        target.metadata.id,
+        target.metadata.configuration
+      )
     }
     val declared = existingLoad.filter { target =>
       requiredColumns.nonEmpty && !reservedTarget && !reservationProof.recorded &&
@@ -6815,7 +6821,8 @@ case class CreateMaterializedViewCommand(
           if (StreamingDependencyWitness.configured(spark)) {
             val props = target.metadata.configuration
             require(
-              StreamingDependencyWitness.uncertifiedMaterializedCreate(spark, dataLocation, props) &&
+              StreamingDependencyWitness
+                .uncertifiedMaterializedCreate(spark, dataLocation, target.metadata.id, props) &&
                 StreamingDependencyWitness.certifiesMaterializedCreate(
                   spark,
                   dataLocation,
@@ -8760,7 +8767,7 @@ case class ShowRefreshEligibilityCommand(name: TableIdentifier, expectedQueryHas
           else if (!ownership.publicPresent) decline("public_relation_missing", policy)
           else if (!MaterializedViewLifecycle.liveQueryHash(spark, name, ownership).contains(expectedQueryHash))
             decline("query_hash_policy", policy)
-          else if (PublishedTable.missingDestination(spark, meta)) decline("public_relation_missing", policy)
+          else if (PublishedTable.destinationNeedsCreate(spark, meta)) decline("public_relation_missing", policy)
           // Every refresh refuses a view whose rows follow a projection an earlier build recorded under INCREMENTAL
           // STRICT, or when its table cannot be rewritten in place, as the refresh decides (#451): after it restores a
           // journaled version, as the refresh first does. That holds in any session, so it comes before a session's
