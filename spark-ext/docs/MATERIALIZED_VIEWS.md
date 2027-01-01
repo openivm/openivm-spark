@@ -3614,8 +3614,8 @@ pins. Only explicit ISO-8601 pins expire when they reach
 REFRESH rejects a pin earlier than the view's recorded clock. Without a
 pin, statements use the normal evaluation clock.
 
-Clocked queries without source tables also support `INCREMENTAL STRICT`:
-literal rows, `VALUES`, `UNION ALL` and `range()` use the same bound clock.
+With CDF change propagation, clocked queries without source tables also support
+`INCREMENTAL STRICT`: literal rows, `VALUES`, `UNION ALL` and `range()` use the same bound clock.
 A refresh at the same instant writes nothing; a later instant compares the
 new rows with the stored rows and publishes only their difference, including
 change-feed rows for dependent views. Other nondeterministic expressions,

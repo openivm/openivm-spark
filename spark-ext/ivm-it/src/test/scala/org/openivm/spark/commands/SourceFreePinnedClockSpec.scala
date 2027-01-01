@@ -104,26 +104,38 @@ class SourceFreePinnedClockSpec extends IvmParitySpecBase("source-free-pinned-cl
     }
   }
 
-  it("also keeps source-free intercept views at the bound clock across applications") {
+  it("keeps a lone timestamp column pinned and publishes its exact change after a cold restart") {
+    val name                     = "sfpc_clock_only"
+    val query                    = "SELECT CURRENT_TIMESTAMP() AS ingestion_utc_time"
+    def at(millis: Long): String = query.replace("CURRENT_TIMESTAMP()", s"timestamp_millis($millis)")
+    val beforeClock              = spark.sparkContext.startTime
+    sql(s"CREATE MATERIALIZED VIEW $name REFRESH POLICY INCREMENTAL STRICT AS $query").collect()
+    val before = mvDataVersion(name)
+    assertMvCorrect(name, at(beforeClock))
+    refreshMv(name)
+    mvDataVersion(name) shouldBe before
+    restartSpark(extraSparkConf)
+    val afterClock = spark.sparkContext.startTime
+    afterClock should be > beforeClock
+    refreshMv(name)
+    mvDataVersion(name) shouldBe before + 1L
+    assertMvCorrect(name, at(afterClock))
+    checkFeed(name, before + 1L, at(beforeClock), at(afterClock))
+    refreshMv(name)
+    mvDataVersion(name) shouldBe before + 1L
+  }
+
+  it("does not admit source-free clocks through the legacy intercept recompute path") {
     val mode = "spark.openivm.changeFeed.mode"
     val name = "sfpc_intercept_mv"
     spark.conf.set(mode, "intercept")
     try {
-      val beforeClock = spark.sparkContext.startTime
-      sql(s"CREATE MATERIALIZED VIEW $name REFRESH POLICY INCREMENTAL STRICT AS $literal").collect()
-      val before = mvDataVersion(name)
-      refreshMv(name)
-      mvDataVersion(name) shouldBe before
-      restartSpark(extraSparkConf + (mode -> "intercept"))
-      val afterClock = spark.sparkContext.startTime
-      afterClock should be > beforeClock
-      refreshMv(name)
-      val expected = literal.replace("CURRENT_TIMESTAMP()", s"timestamp_millis($afterClock)")
-      assertMvCorrect(name, expected)
-      mvDataVersion(name) shouldBe before + 1L
-      checkFeed(name, before + 1L, literal.replace("CURRENT_TIMESTAMP()", s"timestamp_millis($beforeClock)"), expected)
-      refreshMv(name)
-      mvDataVersion(name) shouldBe before + 1L
+      val failure = intercept[Exception] {
+        sql(s"CREATE MATERIALIZED VIEW $name REFRESH POLICY INCREMENTAL STRICT AS $literal").collect()
+      }
+      Iterator.iterate[Throwable](failure)(_.getCause).takeWhile(_ != null).mkString(" ") should
+        include("NONDETERMINISTIC_EXPRESSION")
+      spark.catalog.tableExists(name) shouldBe false
     } finally {
       spark.conf.set(mode, "cdf")
     }

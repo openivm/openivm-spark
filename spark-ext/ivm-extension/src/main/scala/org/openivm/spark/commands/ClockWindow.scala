@@ -935,9 +935,12 @@ private[commands] object ClockWindow extends PredicateHelper {
       sources: Seq[String],
       refuseOversized: Boolean = true,
       properties: Map[String, String] = Map.empty,
-      maintain: Boolean = false
+      maintain: Boolean = false,
+      allowSourceFree: Boolean = false
   ): Either[Refusal, Admission] = {
     if (!clocked(analyzed)) return scala.util.Left(Refusal(Unsupported, "the query reads no clock"))
+    if (sources.isEmpty && !allowSourceFree)
+      return scala.util.Left(Refusal(Unsupported, "the query reads no table to maintain"))
     val varying = MvDeterminism
       .varyingExpressions(analyzed)
       .filterNot(e => clock(e) || e.isInstanceOf[LocalTimestamp] || e.isInstanceOf[CurrentTimeZone])
@@ -1252,7 +1255,8 @@ private[commands] object ClockWindow extends PredicateHelper {
       sources,
       refuseOversized,
       properties,
-      maintain = FeatureGate.clockWindowMaintainedReadsEnabled(spark)
+      maintain = FeatureGate.clockWindowMaintainedReadsEnabled(spark),
+      allowSourceFree = true
     ).toOption.flatMap { admission =>
       val micros = DateTimeUtils.instantToMicros(now)
       val hidden = admission.delta.toOption.exists(
