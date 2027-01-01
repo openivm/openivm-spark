@@ -222,6 +222,43 @@ class ClockWindowReplacedRowsCdfSpec extends IvmParitySpecBase("clock-window-rep
     )
   }
 
+  it("overwrites a moved clock in an aggregate output and publishes its signed rows") {
+    val prefix   = s"${p}aggregate_"
+    val view     = s"${prefix}mv"
+    val consumer = s"${prefix}consumer"
+    tables(prefix)
+    val query = s"""SELECT current_timestamp() AS processed, resource_type, COUNT(*) AS n
+                   |FROM ${prefix}events WHERE event_time >= current_timestamp() - INTERVAL 30 HOURS
+                   |GROUP BY resource_type""".stripMargin
+    create(view, query, T0)
+    val consumed = s"SELECT processed, resource_type, n FROM $view"
+    sql(s"CREATE MATERIALIZED VIEW $consumer REFRESH POLICY INCREMENTAL STRICT AS $consumed").collect()
+    val before = latest(view).getAs[Long]("version")
+    val id     = refresh(view, minutes(60)).get("refresh_id").asText()
+    val steps  = RefreshProfileCatalog.scanAll(spark).filter(_.refreshId == id)
+    steps.filter(_.stepName == "clock_window_overwrite").map(_.detail) shouldBe Seq("moved_column=processed")
+    steps.map(_.stepName) should not contain "clock_window_diff"
+    steps.map(_.stepName) should not contain "clock_window_merge"
+    latest(view).getAs[Long]("version") shouldBe before + 1L
+    assertMvCorrect(view, frozen(query, minutes(60)))
+    refreshMv(consumer)
+    assertMvCorrect(consumer, consumed)
+  }
+
+  it("merges when an aggregate output derives its clock from a nullable lookup") {
+    val prefix = s"${p}aggregate_padded_"
+    val view   = s"${prefix}mv"
+    tables(prefix)
+    val query =
+      s"""WITH parameters AS (SELECT current_timestamp() - INTERVAL 24 HOURS AS boundary)
+         |SELECT p.boundary + INTERVAL 1 HOUR AS processed, e.resource_type, COUNT(*) AS n
+         |FROM ${prefix}events e LEFT JOIN parameters p ON e.event_time >= p.boundary + INTERVAL 12 HOURS
+         |WHERE e.event_time >= current_timestamp() - INTERVAL 30 HOURS
+         |GROUP BY e.resource_type, p.boundary""".stripMargin
+    create(view, query, T0)
+    check(view, query, minutes(180)) shouldBe "merge"
+  }
+
   it("merges when a column holds one of several clock values") {
     val view = s"${p}several"
     tables(s"${p}u_")
