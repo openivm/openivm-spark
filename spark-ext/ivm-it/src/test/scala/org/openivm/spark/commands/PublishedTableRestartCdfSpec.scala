@@ -18,6 +18,19 @@ private[commands] object PublishedTableStop {
     val spark = RetypeStopRestart.start(root, 0)
     spark.sql(s"CREATE TABLE $input(k INT,v INT) USING DELTA TBLPROPERTIES ('delta.enableChangeDataFeed'='true')")
     spark.sql(s"INSERT INTO $input VALUES (1,10),(1,20),(2,30)")
+    if (args(2).startsWith("reclaim-")) {
+      val initial = s"CREATE MATERIALIZED VIEW IF NOT EXISTS $view TBLPROPERTIES " +
+        "('openivm.publish.table'='pub_stop_output', 'openivm.publish.replace'='true') " +
+        s"REFRESH POLICY INCREMENTAL STRICT AS $query"
+      spark.sql(initial).collect()
+      val next = initial.replace("SUM(v) AS total", "SUM(v)+1 AS total")
+      Files.write(root.resolve("ddl"), next.getBytes("UTF-8"))
+      spark.sql(s"DROP MATERIALIZED VIEW $view CASCADE").collect()
+      if (args(2) == "reclaim-dropped") Runtime.getRuntime.halt(73)
+      CommandConcurrencyInjection
+        .withPublicationPoint(committed => if (!committed) Runtime.getRuntime.halt(73))(spark.sql(next).collect())
+      throw new IllegalStateException("Reclaim did not reach its stop point")
+    }
     val unfinished = args(2).startsWith("finalize")
     val fresh      = args(2) == "fresh-after"
     val takeover =
@@ -150,6 +163,40 @@ class PublishedTableRestartCdfSpec extends RetypeStopRestartScenarios(backing = 
       spark.stop()
       SparkSession.clearActiveSession()
       SparkSession.clearDefaultSession()
+    }
+  }
+
+  Seq("reclaim-dropped", "reclaim-before").foreach { cut =>
+    it(s"#791 cold retry reclaims a retired publication at $cut") {
+      val root = Files.createTempDirectory(Paths.get("target").toAbsolutePath, "pub-reclaim-stop-")
+      stopDriver(root, "org.openivm.spark.commands.PublishedTableStop", "create", cut)
+      StateSyncWriterLeaseSpec.awaitExpiry(root.resolve("sync"))
+      val spark = RetypeStopRestart.start(root, 1)
+      try {
+        val before = snapshot(spark)
+        val ddl    = new String(Files.readAllBytes(root.resolve("ddl")), "UTF-8")
+        def parity(expected: String): Unit = {
+          val a = spark.table(out)
+          val b = spark.sql(expected)
+          a.exceptAll(b).count() shouldBe 0L
+          b.exceptAll(a).count() shouldBe 0L
+        }
+        parity(query)
+        spark.sql(ddl).collect()
+        snapshot(spark).metadata.id shouldBe before.metadata.id
+        snapshot(spark).version shouldBe before.version + 1L
+        val changed = query.replace("SUM(v) AS total", "SUM(v)+1 AS total")
+        parity(changed)
+        spark.sql(ddl).collect()
+        snapshot(spark).version shouldBe before.version + 1L
+        spark.sql(s"INSERT INTO $input VALUES (3,15)")
+        spark.sql(s"REFRESH MATERIALIZED VIEW $view").collect()
+        parity(changed)
+      } finally {
+        spark.stop()
+        SparkSession.clearActiveSession()
+        SparkSession.clearDefaultSession()
+      }
     }
   }
   Seq(

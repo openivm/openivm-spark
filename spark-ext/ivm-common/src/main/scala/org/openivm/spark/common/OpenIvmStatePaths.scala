@@ -4,7 +4,8 @@ import org.apache.spark.sql.SparkSession
 import org.openivm.spark.common.rocksdb.RocksDBCodec
 
 import java.io.File
-import java.nio.file.{Files, Path, Paths}
+import java.nio.file.attribute.BasicFileAttributes
+import java.nio.file.{Files, NoSuchFileException, Path, Paths}
 import scala.jdk.CollectionConverters._
 
 /** Deterministic local paths for sharded OpenIVM state. Every identity component
@@ -49,6 +50,32 @@ private[common] object OpenIvmStatePaths {
 
   def existingMvDbPaths(spark: SparkSession): Seq[String] =
     existingShardDbPaths(mvsRoot(spark))
+
+  def mvDbPathsForOwnershipProof(spark: SparkSession): Seq[String] = {
+    val children =
+      try Files.list(mvsRoot(spark))
+      catch { case _: NoSuchFileException => return Nil }
+    try
+      children
+        .iterator()
+        .asScala
+        .flatMap { child =>
+          val db = child.resolve("rocksdb")
+          val present =
+            try Some(Files.readAttributes(db, classOf[BasicFileAttributes]))
+            catch { case _: NoSuchFileException => None }
+          present.map { attrs =>
+            require(attrs.isDirectory, s"Invalid MV shard at $db")
+            require(
+              Files.readAttributes(db.resolve("CURRENT"), classOf[BasicFileAttributes]).isRegularFile,
+              s"Unreadable MV shard at $db"
+            )
+            db.toString
+          }
+        }
+        .toVector
+    finally children.close()
+  }
 
   def existingBaseTableDbPaths(spark: SparkSession): Seq[String] =
     existingShardDbPaths(tablesRoot(spark))

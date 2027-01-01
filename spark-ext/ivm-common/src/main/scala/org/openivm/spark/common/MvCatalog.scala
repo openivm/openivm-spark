@@ -1119,6 +1119,21 @@ private[common] object RocksDbMvCatalogBackend extends MvCatalogBackend {
       .sortBy(m => serializeName(m.name))
   }
 
+  def generationUnregistered(spark: SparkSession, generation: String): Boolean = {
+    OpenIvmStateSync.maybeRestore(spark)
+    OpenIvmStatePaths.mvDbPathsForOwnershipProof(spark).forall { path =>
+      OpenIvmStateBarrier.withMetadataRead(path) {
+        OpenIvmRocksDBRegistry
+          .read(spark, path, MetadataFamilies, None) { reader =>
+            val stored = readMetadataFrom(reader)
+            require(stored.nonEmpty || registration(reader.get).isEmpty, s"Incomplete MV registration at $path")
+            stored.forall(MvCatalog.hasDifferentGeneration(_, generation))
+          }
+          .getOrElse(throw new java.io.IOException(s"MV registration disappeared while checking $path"))
+      }
+    }
+  }
+
   def viewsForSource(spark: SparkSession, table: String): Seq[MvMetadata] = {
     OpenIvmStateSync.maybeRestore(spark)
     dependentViewNames(spark, table)
@@ -2106,6 +2121,17 @@ object MvCatalog {
   /** [[list]] that creates nothing, so a statement can read it before it refuses without initializing the catalog. */
   def listReadOnly(spark: SparkSession): Seq[MvMetadata] =
     committedCatalog(spark).fold(backend(spark).listReadOnly(spark))(_.views)
+
+  private[common] def hasDifferentGeneration(meta: MvMetadata, generation: String): Boolean = {
+    val stored = meta.properties.get(MvMetadata.TargetDeltaTableIdKey).filter(_.nonEmpty).getOrElse {
+      throw new IllegalStateException(s"Missing Delta generation for ${meta.name}")
+    }
+    stored != generation
+  }
+
+  private[spark] def generationUnregistered(spark: SparkSession, generation: String): Boolean =
+    if (FeatureGate.deltaCatalogEnabled(spark)) DeltaMvCatalogBackend.generationUnregistered(spark, generation)
+    else RocksDbMvCatalogBackend.generationUnregistered(spark, generation)
 
   def viewsForSource(spark: SparkSession, table: String): Seq[MvMetadata] =
     OpenIvmStateBarrier.withMutation(spark, writer = false) { backend(spark).viewsForSource(spark, table) }
