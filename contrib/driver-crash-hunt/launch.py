@@ -148,6 +148,8 @@ def main():
                   "publication-after-commit", "refresh-before-publication", "after-retained-retire"]
         random.Random(a.seed).shuffle(points)
         for n in range(a.rounds):
+            if (HERE / "stop-after-round").exists():
+                return
             point = points[n % len(points)] if a.operation_fault == "random" else a.operation_fault
             assert point in points, point
             ending = "kill" if (n + n // len(points)) % 2 else "clean"
