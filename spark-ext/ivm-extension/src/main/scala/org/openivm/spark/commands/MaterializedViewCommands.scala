@@ -3275,7 +3275,8 @@ private[commands] object MvCommandHelper {
             WindowPartitionKeys.SettingsKey,
             WindowPartitionKeys.IncrementalSettingsKey,
             RangeAggregateState.Property,
-            DeltaSourcePolicy.Property
+            DeltaSourcePolicy.Property,
+            DeltaInputPlan.PortableProperty
           )
           Some(properties.filter { case (key, _) => key.startsWith(MvMetadata.WatermarkKeyPrefix) || stateKeys(key) })
         case Some("pending") =>
@@ -8469,7 +8470,7 @@ case class ShowRefreshEligibilityCommand(name: TableIdentifier, expectedQueryHas
   private def probe(spark: SparkSession): Seq[Row] = {
     LakehouseRoots.bind(spark, name, "Materialized view")
     val target = MvCommandHelper.sqlIdent(name)
-    evaluate(spark, MvCatalog.lookupReadOnly(spark, name))(
+    evaluate(spark, DeltaInputs.lifecycleRegistration(spark, name))(
       (reason, policy) => Seq(Row("lifecycle_required", expectedQueryHash, target, null, reason, policy)),
       (_, id, policy) => Seq(Row("eligible", expectedQueryHash, target, id, null, policy))
     )
@@ -8483,7 +8484,7 @@ case class ShowRefreshEligibilityCommand(name: TableIdentifier, expectedQueryHas
     val target   = sqlIdent(name)
     val lockKeys = mvLockKeys(spark, name, observed)
     RefreshMutex.withLocks(lockKeys, Seq.empty) {
-      MvCatalog.lookupReadOnly(spark, name) match {
+      DeltaInputs.lifecycleRegistration(spark, name) match {
         case None =>
           decline(
             if (LostViewState.unmaintainable(spark, name).nonEmpty) "state_lost" else "registration_missing",

@@ -4330,8 +4330,13 @@ retry. With no pending deletion, dropping a missing view with `IF EXISTS`
 neither opens the state-sync destination nor creates a snapshot. It does
 remove an initial load that an interrupted CREATE of that name left before
 certification, as described in [Streaming tables](STREAMING_TABLES.md).
-If an older CREATE failed while capturing a retained input, the next CREATE
-can report `Incomplete MV registration` even though no table exists.
+A sibling's snapshot can capture an unfinished CREATE's input store before
+its registration. The eligibility probe reports `registration_missing`, so
+the identical `CREATE MATERIALIZED VIEW IF NOT EXISTS` can perform guarded
+recovery before REFRESH. Recovery still checks declaration, ownership and
+load proofs; a V3 restore keeps the portable Delta-input identity when the
+new driver uses a different local state directory.
+For an older failed retained-input capture with no table,
 `DROP MATERIALIZED VIEW name` (with or without `IF EXISTS`) removes the
 unpublished input store and publishes its removal. It refuses a partial
 catalog record, an existing target, or state it cannot identify as an
