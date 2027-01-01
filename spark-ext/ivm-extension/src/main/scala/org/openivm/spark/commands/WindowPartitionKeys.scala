@@ -4631,6 +4631,11 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     /** The view's rows at the end of the cut, not restricted to any owner. */
     def wholeView: DataFrame = rows(root)
 
+    def uniqueOwners(keys: DataFrame): Boolean = {
+      val names = keys.columns.toSet
+      WindowRankOne.uniqueOn(root, root.output.filter(a => names(a.name)), allowNested = true)
+    }
+
     def scoped(
         target: StructType,
         leading: Option[String],
@@ -5378,10 +5383,14 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       // the view only through many copies of a row, and counting their rows reads the whole view.
       lazy val few = meta.refreshType == RefreshTypeCode.SimpleProjection &&
         keyed.exists(_ * FewKeysFactor <= total * LeftJoinKeyedRepairGuard.MaxAffectedFraction)
-      val most = !byInput && traced.nonEmpty && keyed.exists(_ >= WholeViewMinRows * WholeViewProbeFraction) &&
-        whole && !few && {
-          val affected = profile.timeStep(s"${kind}_affected_count")(UnionRepairKeys.restrict(held, keys).count())
-          affected > total * LeftJoinKeyedRepairGuard.MaxAffectedFraction
+      val most = !byInput && traced.nonEmpty && whole && !few && keyed
+        .filter(_ >= WholeViewMinRows * WholeViewProbeFraction)
+        .exists { owners =>
+          val limit = total * LeftJoinKeyedRepairGuard.MaxAffectedFraction
+          if (owners <= limit && planner.uniqueOwners(keys)) {
+            profile.appendStep(s"${kind}_affected_count_bound", s"rows_at_most=$owners", 0L)
+            false
+          } else profile.timeStep(s"${kind}_affected_count")(UnionRepairKeys.restrict(held, keys).count()) > limit
         }
       if (most && writeWhole("owners")) return
       val optimized = ranged(scoped)

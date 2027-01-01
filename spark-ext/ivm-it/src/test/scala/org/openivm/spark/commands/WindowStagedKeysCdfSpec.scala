@@ -15,6 +15,7 @@ class WindowStagedKeysCdfSpec extends IvmParitySpecBase("window-staged-keys") wi
   override protected def extraSparkConf: Map[String, String] =
     Map(
       FeatureGate.StateSyncAsyncEnabledKey -> "false",
+      FeatureGate.ProfileRefreshKey        -> "true",
       // The registry and its keys fit even with Spark's 1 MiB hash page. The lookup, of 400001 rows, does not.
       "spark.buffer.pageSize"                -> "1m",
       "spark.sql.autoBroadcastJoinThreshold" -> "2097152"
@@ -106,4 +107,37 @@ class WindowStagedKeysCdfSpec extends IvmParitySpecBase("window-staged-keys") wi
     sql("DELETE FROM wsk_events WHERE ts = 20")
     refresh()
   }
+
+  it("bounds affected stored rows by the staged owners of an outer rank-one result") {
+    val name = "wsk_outer_rank"
+    val query = """WITH ranked_lookup AS (
+                  |  SELECT *, ROW_NUMBER() OVER (PARTITION BY k ORDER BY v DESC) AS r FROM wsk_rank_lkp
+                  |), lookup AS (
+                  |  SELECT k, v FROM ranked_lookup WHERE r = 1
+                  |), ranked AS (
+                  |  SELECT i.k, i.seq, q.v, ROW_NUMBER() OVER (PARTITION BY i.k ORDER BY i.seq DESC, STRUCT(*)) AS r
+                  |  FROM wsk_rank_in i LEFT JOIN lookup q ON q.k = i.k
+                  |)
+                  |SELECT k, seq, v FROM ranked WHERE r = 1""".stripMargin
+    sql("CREATE TABLE wsk_rank_in (k INT, seq INT) USING DELTA")
+    sql("CREATE TABLE wsk_rank_lkp (k INT, v INT) USING DELTA")
+    sql("INSERT INTO wsk_rank_in SELECT CAST(id AS INT), 0 FROM range(120000)")
+    sql("INSERT INTO wsk_rank_lkp VALUES (1, 1), (1, 2)")
+    sql(
+      s"CREATE MATERIALIZED VIEW $name TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}'='$hash') " +
+        s"REFRESH POLICY INCREMENTAL STRICT AS $query"
+    )
+    sql("INSERT INTO wsk_rank_in SELECT CAST(id AS INT), 1 FROM range(6000)")
+    sql(s"REFRESH MATERIALIZED VIEW $name EXPECT QUERY HASH '$hash' IF EXISTS")
+      .head()
+      .getAs[String]("outcome") shouldBe "incremental_executed"
+    val steps = sql("SHOW OPENIVM REFRESH PROFILE")
+      .collect()
+      .filter(_.getAs[String]("view_name").endsWith(name))
+      .map(_.getAs[String]("step_name"))
+    steps should contain("window_affected_count_bound")
+    steps should not contain "window_affected_count"
+    assertMvCorrect(name, query)
+  }
+
 }
