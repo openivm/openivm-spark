@@ -310,23 +310,7 @@ private[spark] object MaterializedViewReplacement extends Logging {
     CommandConcurrencyInjection.kindPoint("backed")
     def registered(table: TableIdentifier) = SessionCatalogLookup.tableMetadata(spark, table)
     def installedWrapper(desc: CatalogTable): Boolean =
-      matches(desc, view) || (
-        desc.tableType == CatalogTableType.VIEW && desc.viewOriginalText.contains(view.text) &&
-          savedProperties(desc) == view.properties && desc.properties.get("xCatalogTableType").contains("VIEW") &&
-          desc.properties.contains("xCatalogMetadataVersion") && {
-            // Fabric preserves the submitted query and qualifies its backing name in the effective query.
-            val from = " FROM " + sqlIdent(backing)
-            val at   = view.text.indexOf(from)
-            at >= 0 && at == view.text.lastIndexOf(from) && {
-              val resolved = managedBackingReference(spark, public)
-              val expanded = view.text.patch(at, " FROM " + resolved, from.length)
-              desc.viewText.contains(expanded) &&
-              readDeltaPaths(spark.sql(expanded).queryExecution.analyzed).exists(paths =>
-                paths.size == 1 && samePath(spark, paths.head, pending.location)
-              )
-            }
-          }
-      )
+      matchesBackingWrapper(spark, public, backing, pending.location, view, desc)
     if (registered(q).isEmpty && !registered(public).exists(installedWrapper)) {
       if (props.contains(StaleMaterializedRegistration.Detached) && registered(public).isEmpty)
         spark.sql(createCatalogRegistrationSql(public, oldPath))
@@ -1364,6 +1348,55 @@ private[spark] object MaterializedViewReplacement extends Logging {
         ),
       s"Replacement publication not confirmed for ${sqlIdent(before.name)}"
     )
+  }
+
+  private def matchesBackingWrapper(
+      spark: SparkSession,
+      public: TableIdentifier,
+      backing: TableIdentifier,
+      location: String,
+      view: SavedView,
+      desc: CatalogTable
+  ): Boolean =
+    matches(desc, view) || (
+      desc.tableType == CatalogTableType.VIEW && desc.viewOriginalText.contains(view.text) &&
+        savedProperties(desc) == view.properties && desc.properties.get("xCatalogTableType").contains("VIEW") &&
+        desc.properties.contains("xCatalogMetadataVersion") && {
+          // Fabric preserves the submitted query and qualifies its backing name in the effective query.
+          val from = " FROM " + sqlIdent(backing)
+          val at   = view.text.indexOf(from)
+          at >= 0 && at == view.text.lastIndexOf(from) && {
+            val resolved = managedBackingReference(spark, public)
+            val expanded = view.text.patch(at, " FROM " + resolved, from.length)
+            desc.viewText.contains(expanded) &&
+            readDeltaPaths(spark.sql(expanded).queryExecution.analyzed).exists(paths =>
+              paths.size == 1 && samePath(spark, normalizedDeltaPath(paths.head).toString, location)
+            )
+          }
+        }
+    )
+
+  private[commands] def matchesCreateWrapper(
+      spark: SparkSession,
+      public: TableIdentifier,
+      backing: TableIdentifier,
+      location: String,
+      view: SavedView,
+      desc: CatalogTable,
+      recovering: Boolean
+  ): Boolean = {
+    if (
+      desc.tableType != CatalogTableType.VIEW || (recovering && (desc.viewCatalogAndNamespace != (spark.catalog
+        .currentCatalog() +: spark.sessionState.catalogManager.currentNamespace.toSeq) ||
+        !matchesBackingWrapper(spark, public, backing, location, view, desc))) ||
+      !SessionCatalogLookup.tableMetadata(spark, public).contains(desc)
+    ) return false
+    val actual   = spark.table(sqlIdent(public))
+    val expected = spark.sql(view.text)
+    actual.schema.fieldNames.sameElements(expected.schema.fieldNames) &&
+    readDeltaPaths(actual.queryExecution.analyzed).exists(paths =>
+      paths.size == 1 && samePath(spark, normalizedDeltaPath(paths.head).toString, location)
+    ) && actual.queryExecution.optimizedPlan.sameResult(expected.queryExecution.optimizedPlan)
   }
 
   private def matches(desc: CatalogTable, saved: SavedView): Boolean =
