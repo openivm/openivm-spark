@@ -3694,6 +3694,12 @@ verdict and reports under `clock_window` how `INCREMENTAL` and
 each maintained input, with a warning for an oversized lookup. A view that fails
 the rule keeps its refusal, which now names the first unbounded input.
 
+Clocked baseline comparisons use one signed aggregation of both row bags,
+rather than evaluating each bag again for the reverse difference. They preserve
+duplicate counts, NULLs, nested values and raw floating-point bits. Cached rows
+still cannot prove a baseline; snapshot verification and strict file-read
+requirements remain unchanged.
+
 Range sweeps with maintained additive input groups also compare their final
 result with the stored bag and publish only differing tuples, preserving duplicate
 counts. A quiet result writes no data commit, while its clock and source state can
