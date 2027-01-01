@@ -57,7 +57,12 @@ part of the barrier.
 ## Fan-out, health and manifests
 
 Each destination uses a random run prefix and publishes unique objects by
-writing a partial object then renaming it. One bounded queue and worker fan out
+writing a partial object then renaming it. Each `.jsonl` object contains one
+or more records: read every line, not just the first object per file. The worker
+groups already-queued records (up to 128 records and 262,144 input characters;
+a larger admitted record is published alone). It does not wait to fill a batch.
+Counters count records, not files; a failed rename fails the whole batch for
+that destination. One bounded queue and worker fan out
 serially: a slow destination can delay the other, while individual write failures
 do not prevent the other write. Queue rejection drops the record for every
 configured destination. Global accepted counts records accepted once; global
