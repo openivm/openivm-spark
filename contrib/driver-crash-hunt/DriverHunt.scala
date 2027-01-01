@@ -182,7 +182,12 @@ object DriverHunt {
           event("success", mode)
         }
       } else {
-        if (mode == "partial") {
+        if (mode == "create-stop") {
+          CommandConcurrencyInjection.withAfterCreateDataWrite {
+            if (faultVisits.incrementAndGet() == faultOrdinal)
+              pause(s"first_create_data_written ordinal=$faultOrdinal")
+          } { runBuild(s, root, "build", seed, count, threads) }
+        } else if (mode == "partial") {
           CommandConcurrencyInjection.withAfterCreateDataWrite(failAt("create-after-write")) {
             CommandConcurrencyInjection.withBeforeRefreshFinalize(failAt("refresh-after-write")) {
               CommandConcurrencyInjection.withBeforeRefreshPublication(failAt("refresh-before-publication")) {

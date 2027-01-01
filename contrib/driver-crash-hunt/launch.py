@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import random
+import re
 import signal
 import subprocess
 import time
@@ -124,9 +125,44 @@ def driver(root, epoch, mode, build, line, seed, fmt, views, threads, kill, faul
     return receipt
 
 
+def inspect_probe_recovery(case, view_count, published_count, baseline_registered, exact):
+    events = [json.loads(row) for row in (case / "events-2.jsonl").read_text().splitlines()]
+    probes = [json.loads(e["detail"]) for e in events if e["kind"] == "probe"]
+    states = {}
+    for e in events:
+        if e["kind"] == "probe_observed_state":
+            match = re.fullmatch(r"(\S+) (\S+) registered=(true|false) public_present=(true|false)", e["detail"])
+            assert match, e
+            phase, view, registered, present = match.groups()
+            states[(phase, view)] = (registered == "true", present == "true")
+    signals = []
+    for p in probes:
+        state = states.get((p["phase"], p["view"]))
+        if state is None:
+            continue
+        registered, present = state
+        reason = p["result"]["reason"]
+        if (reason == "public_relation_missing" and present) or (
+                reason == "registration_missing" and (registered or (present and baseline_registered))):
+            signals.append({"phase": p["phase"], "view": p["view"], "reason": reason,
+                            "registered": registered, "public_present": present})
+    if exact:
+        sql = [e["detail"] for e in events if e["kind"] == "sql_begin"]
+        assert sql[0].startswith("SHOW OPENIVM REFRESH ELIGIBILITY "), sql[0]
+        assert sum(p["phase"].startswith("cold_initial_") for p in probes) == view_count
+        assert sum(p["phase"] in ["materialization", "stream_materialization"] for p in probes) == view_count
+        assert sum(e["kind"] == "query_hash_check" for e in events) == view_count
+        refreshes = [q for q in sql if q.startswith("REFRESH MATERIALIZED VIEW ")]
+        assert len(refreshes) == view_count and len(set(refreshes)) == view_count, refreshes
+        assert all(re.fullmatch(r"REFRESH MATERIALIZED VIEW default\.\w+", q) for q in refreshes), refreshes
+        assert sum(e["kind"] == "compare" for e in events) == view_count + published_count
+    return {"probe_count": len(probes), "probe_route_signals": signals}
+
+
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("action", choices=["compile", "control", "campaign", "faults", "partial", "streams", "publisher"])
+    p.add_argument("action", choices=["compile", "control", "campaign", "faults", "partial", "streams", "publisher",
+                                     "createcrash"])
     p.add_argument("--line", default="4.1")
     p.add_argument("--build", default="final")
     p.add_argument("--format", default="v2")
@@ -148,6 +184,35 @@ def main():
     def run(epoch, mode, kill, seed, fault="none"):
         return driver(root, epoch, mode, a.build, a.line, seed, a.format, a.views, a.threads, kill, fault,
                       recovery_route=a.recovery_route)
+    if a.action == "createcrash":
+        assert a.build == "fixed"
+        for n in range(a.rounds):
+            if (HERE / "stop-after-round").exists():
+                return
+            seed = a.seed + n
+            case = root / f"{seed}-first-create-kill"
+            if case.exists():
+                raise RuntimeError(f"Existing case requires reconciliation: {case}")
+            for epoch, mode in enumerate(["seed", "create-stop", "recover"]):
+                receipt = driver(case, epoch, mode, a.build, a.line, seed, a.format, a.views, a.threads,
+                                 "barrier" if epoch == 1 else "none", publication_admission="replace",
+                                 recovery_route=a.recovery_route)
+                if epoch == 0:
+                    assert receipt["exit"] == 0, receipt
+                elif epoch == 1:
+                    assert receipt.get("killed"), receipt
+                    time.sleep(4)
+            result = {"seed": seed, "fault": "first-create-data-write-sigkill",
+                      "recovery_route": a.recovery_route, "exact": receipt["exit"] == 0}
+            if a.recovery_route == "probe":
+                parents = max(1, a.views // 3)
+                result.update(inspect_probe_recovery(case, a.views, len(range(0, parents, 3)),
+                                                    False, result["exact"]))
+            (case / "summary.json").write_text(json.dumps(result, indent=2))
+            print(json.dumps(result), flush=True)
+            if not result["exact"] or result.get("probe_route_signals"):
+                return
+        return
     if a.action == "publisher":
         for n in range(a.rounds):
             ending = "kill" if n % 2 else "clean"
@@ -202,9 +267,11 @@ def main():
                                recovery_route=a.recovery_route)
             result = {"seed": seed, "fault": point, "ending": ending, "exact": recovered["exit"] == 0,
                       "recovery_route": a.recovery_route}
+            if a.recovery_route == "probe":
+                result.update(inspect_probe_recovery(case, 3, 1, True, result["exact"]))
             (case / "summary.json").write_text(json.dumps(result, indent=2))
             print(json.dumps(result), flush=True)
-            if not result["exact"]:
+            if not result["exact"] or result.get("probe_route_signals"):
                 return
         return
     if a.action == "partial":
@@ -241,9 +308,13 @@ def main():
                                publication_admission=admission, recovery_route=a.recovery_route)
             result = {"seed": seed, "fault": point, "ending": ending, "publication_admission": admission,
                       "exact": recovered["exit"] == 0, "recovery_route": a.recovery_route}
+            if a.recovery_route == "probe":
+                parents = max(1, a.views // 3)
+                result.update(inspect_probe_recovery(case, a.views, len(range(0, parents, 3)),
+                                                    point != "create-after-write", result["exact"]))
             (case / "summary.json").write_text(json.dumps(result, indent=2))
             print(json.dumps(result), flush=True)
-            if not result["exact"]:
+            if not result["exact"] or result.get("probe_route_signals"):
                 return
         return
     if a.action == "control":
