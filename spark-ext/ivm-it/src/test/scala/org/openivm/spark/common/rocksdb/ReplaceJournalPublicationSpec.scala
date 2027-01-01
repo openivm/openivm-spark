@@ -13,7 +13,8 @@ import org.scalatest.matchers.should.Matchers
 
 import java.io.{File, IOException}
 import java.util.UUID
-import java.util.concurrent.atomic.{AtomicInteger, AtomicReference}
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 import scala.util.Try
 
 /** Issue #275: a CREATE OR REPLACE journal never reaches a publication without the commit that clears it, and
@@ -139,22 +140,24 @@ abstract class ReplaceJournalPublicationBase(mode: String) extends AnyFunSpec wi
       val (src, view, other) = setup("rjp1")
       val sessionB           = spark.newSession()
       val refreshB           = new AtomicReference[Try[String]]()
-      val commits            = new AtomicInteger(0)
+      val replacementThread  = Thread.currentThread()
       var threadB: Thread    = null
       val replaced = Try {
         CommandConcurrencyInjection.withBeforeReplacePublication {
           if (threadB == null) {
             threadB = new Thread(() => refreshB.set(Try(guarded(sessionB, other, H1))))
             threadB.start()
-            val deadline = System.nanoTime() + 60000000000L
+            val deadline = System.nanoTime() + TimeUnit.MINUTES.toNanos(3)
             while (
               refreshB.get() == null && !OpenIvmStateBarrier.publicationAwaitingReplacementForTesting(spark) &&
               System.nanoTime() < deadline
             ) Thread.sleep(20)
-            // Only session B's publication succeeds; this replacement's own publication is lost.
-            val allowed = if (refreshB.get() == null) 1 else 0
+            withClue(s"Concurrent publication never waited for the replacement: ${refreshB.get()}. ") {
+              OpenIvmStateBarrier.publicationAwaitingReplacementForTesting(spark) shouldBe true
+            }
             OpenIvmStateSync.setBeforeSnapshotCommitHookForTesting(() =>
-              if (commits.getAndIncrement() >= allowed) throw new IOException("driver lost before this publication")
+              if (Thread.currentThread() eq replacementThread)
+                throw new IOException("driver lost before this publication")
             )
           }
         }(mv(view, H2, gen2(src), replace = true))
