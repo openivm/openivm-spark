@@ -56,7 +56,8 @@ private[commands] object DeltaInputs extends Logging {
   }
 
   private[commands] final class MissingDeltaInputHistoryException(message: String, cause: Throwable)
-      extends FileNotFoundException(message) {
+      extends FileNotFoundException(message)
+      with InputRebaselineRequired {
     initCause(cause)
   }
 
@@ -126,6 +127,21 @@ private[commands] object DeltaInputs extends Logging {
       case _                                 => cause
     }
 
+  private def historyDetail(cause: Throwable): String = cause match {
+    case _: CleanedInputHistory | _: ChangeFeedGap => cause.getMessage
+    case _ =>
+      val files = """[A-Za-z0-9_.-]+\.(?:parquet|bin|json)\b""".r
+      Iterator
+        .iterate(cause)(_.getCause)
+        .takeWhile(_ != null)
+        .take(32)
+        .flatMap(e => Option(e.getMessage).flatMap(files.findFirstIn))
+        .map(name => s"file $name is unavailable")
+        .toSeq
+        .headOption
+        .getOrElse("required Delta history is unavailable")
+  }
+
   private final case class MissingHistory(
       view: String,
       source: String,
@@ -135,22 +151,19 @@ private[commands] object DeltaInputs extends Logging {
       cause: Throwable,
       skip: Boolean = false
   ) extends RuntimeException(cause) {
-    private val detail = Option(cause.getMessage).getOrElse(cause.toString)
-    private val remedy =
-      if (skip) ""
-      else if (cause.isInstanceOf[ChangeFeedGap])
-        s"Where AUTO cannot rebuild it, DROP MATERIALIZED VIEW $view and CREATE it again."
-      else if (CdfChangeAvailability.isRetentionRefusal(detail))
-        "Raise the input's delta.deletedFileRetentionDuration above the interval between refreshes and retry."
+    private val detail = if (skip) Option(cause.getMessage).getOrElse(cause.toString) else historyDetail(cause)
+    private val prevention =
+      if (CdfChangeAvailability.isRetentionRefusal(Option(cause.getMessage).getOrElse("")))
+        " Raise the input's delta.deletedFileRetentionDuration above the interval between refreshes."
       else if (cause.isInstanceOf[CleanedInputHistory])
-        "Raise the input's delta.logRetentionDuration above the interval between refreshes so that log cleanup " +
+        " Raise the input's delta.logRetentionDuration above the interval between refreshes so that log cleanup " +
           "keeps the history a refresh reads."
-      else "Restore the required Delta history and retry."
+      else ""
     def failure(recovery: String): Exception = {
       val advice =
         if (skip && cause.isInstanceOf[CleanedInputHistory]) skipRecoveryAdvice(view, source, autoMayProve = false)
         else if (skip) s"$recovery ${skipRecoveryAdvice(view, source, autoMayProve = true)}"
-        else s"$recovery $remedy"
+        else s"$recovery ${OpenIvmInputRebaselineRequiredException.resumeAdvice(view)}$prevention"
       val missing = new MissingDeltaInputHistoryException(
         s"Delta input history is unavailable for materialized view '$view', input '$source', mode '$mode', " +
           s"range ($start,$end]: ${detail.stripSuffix(".")}. $advice " +
@@ -2726,11 +2739,11 @@ private[commands] object DeltaInputs extends Logging {
         val skip = entry.path("skip_change_commits").asBoolean(false)
         val advice =
           if (skip) skipRecoveryAdvice(view, source, autoMayProve = false)
-          else s"$recovery Restore the required Delta history and retry."
+          else s"$recovery ${OpenIvmInputRebaselineRequiredException.resumeAdvice(view)}"
         val missing = new MissingDeltaInputHistoryException(
           s"Delta input baseline snapshot is unavailable for materialized view '$view', input '$source', " +
             s"mode '${entry.path("change_feed_mode").asText()}', version ${entry.path("version").asLong()}: " +
-            s"${Option(cause.getMessage).getOrElse(cause.toString)}. $advice " +
+            s"${historyDetail(cause)}. $advice " +
             "No source cursor or target rows were advanced.",
           cause
         )
@@ -2943,8 +2956,7 @@ private[commands] object DeltaInputs extends Logging {
             case None if meta.refreshPolicy == RefreshPolicy.Auto =>
               "the next refresh rebuilds the view once from its inputs' current snapshots"
             case None =>
-              s"ALTER MATERIALIZED VIEW $view SET REFRESH POLICY AUTO lets the next refresh rebuild it once from its " +
-                "inputs' current snapshots"
+              OpenIvmInputRebaselineRequiredException.resumeAdvice(view).stripSuffix(".")
           }
         throw new ChangeFeedDisabled(
           s"The change data feed of Delta input ${s.name} of materialized view $view is disabled, so no refresh can " +
@@ -2981,8 +2993,7 @@ private[commands] object DeltaInputs extends Logging {
           }
         else
           Left(
-            s"Automatic recovery was not attempted because refresh policy is ${meta.refreshPolicy.sql}. " +
-              s"ALTER MATERIALIZED VIEW $view SET REFRESH POLICY AUTO lets the next refresh rebuild it once."
+            s"Automatic recovery was not attempted because refresh policy is ${meta.refreshPolicy.sql}."
           )
       rebuilt match {
         case Right(cut) => cut
@@ -3024,10 +3035,11 @@ private[commands] object DeltaInputs extends Logging {
                     throw new IllegalStateException(
                       s"Delta input baseline snapshot is unavailable for materialized view '$view', " +
                         s"input '${source.name}', mode '${old(source.name).rule.policy.mode}', " +
-                        s"version ${source.version}: ${Option(missing.getMessage).getOrElse(missing.toString)}. " +
-                        "No source cursor or target rows were advanced. Restore the required Delta history and retry.",
+                        s"version ${source.version}: ${historyDetail(missing)}. " +
+                        s"No source cursor or target rows were advanced. ${OpenIvmInputRebaselineRequiredException
+                            .resumeAdvice(view)}",
                       missing
-                    )
+                    ) with InputRebaselineRequired
                 }
             }
           }
@@ -3205,7 +3217,7 @@ private[commands] object DeltaInputs extends Logging {
               interval.endVersionInclusive,
               failure,
               p.rule.policy.skip
-            ).failure("History disappeared during refresh; retry under AUTO to recover from the current snapshots.")
+            ).failure("History disappeared during refresh.")
         }
     }
     // Each replaced input's difference, read once: its rows are the input's feed, counted for its evidence.
@@ -3289,7 +3301,7 @@ private[commands] object DeltaInputs extends Logging {
         case missing: ClockedCdf.MissingPriorInputFile =>
           val reason =
             if (missing.raced)
-              "History disappeared during refresh; retry under AUTO after restoring the skipped input's history."
+              "History disappeared during refresh."
             else "The retained input requires its original history."
           throw missingHistoryFailure(
             view,

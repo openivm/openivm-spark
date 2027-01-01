@@ -5,6 +5,7 @@ import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.optimizer.{InlineCTE, PullupCorrelatedPredicates, RewritePredicateSubquery}
 import org.apache.spark.sql.catalyst.plans.{Cross, ExistenceJoin, FullOuter, Inner, JoinType, LeftOuter, LeftSemi}
 import org.apache.spark.sql.catalyst.plans.logical._
+import org.apache.spark.sql.execution.window.WindowRepairPlanning
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
 import org.apache.spark.sql.types.{BooleanType, DateType, IntegerType, StringType, TimestampType}
 import org.openivm.spark.common.RefreshTypeCode
@@ -746,20 +747,22 @@ private[commands] object CalendarKeyed extends PredicateHelper {
       } yield Update(
         if (packed.isDefined) "union_compact_lookups" else reason,
         () =>
-          ordinal.fold {
-            val probe = packed.getOrElse {
-              if (reuseLookups && keys.queryExecution.analyzed.exists(_.isInstanceOf[Join]))
-                CompactCdfWrite.forLookupKeys(keys).getOrElse(keys)
-              else keys
+          WindowRepairPlanning.scoped(spark, ranked) {
+            ordinal.fold {
+              val probe = packed.getOrElse {
+                if (reuseLookups && keys.queryExecution.analyzed.exists(_.isInstanceOf[Join]))
+                  CompactCdfWrite.forLookupKeys(keys).getOrElse(keys)
+                else keys
+              }
+              input.replaceKeys(probe, _ => rows, projected, keepDistinct = grid.isDefined || expanded) { staged =>
+                UnionRepairKeys.restrict(rows, staged)
+              }
+            } { o =>
+              val moved = groupDelta(sources, sourceOf).exists {
+                _.write(input, signed.map(_._2).reduce(_ unionByName _), sourceOf, bind)(o.write(input, _, _))
+              }
+              if (!moved) o.write(input, keys, rows)
             }
-            input.replaceKeys(probe, _ => rows, projected, keepDistinct = grid.isDefined || expanded) { staged =>
-              UnionRepairKeys.restrict(rows, staged)
-            }
-          } { o =>
-            val moved = groupDelta(sources, sourceOf).exists {
-              _.write(input, signed.map(_._2).reduce(_ unionByName _), sourceOf, bind)(o.write(input, _, _))
-            }
-            if (!moved) o.write(input, keys, rows)
           }
       )
     }

@@ -148,14 +148,16 @@ class InputLogCleanupSpec extends IvmParitySpecBase("input-log-cleanup") with Cd
       val table = if (aged == "lookup") lkp else src
       refresh(auto) shouldBe ("correctness_repair_executed" -> "delta_input_history_rebuilt")
       assertMvCorrect(auto, oracle)
-      val before  = progress(strict)
-      val refused = intercept[Exception](refresh(strict)).getMessage
-      refused should (include("Delta input history is unavailable") and include(strict) and include(table) and
-        include(s"ALTER MATERIALIZED VIEW") and include("SET REFRESH POLICY AUTO"))
-      refused should not include "DELTA_MISSING_FILES_UNEXPECTED_VERSION"
+      val before = progress(strict)
+      val error  = intercept[DeltaInputs.MissingDeltaInputHistoryException](refresh(strict))
+      SparkCommandCompat.errorCondition(error) shouldBe Some("OPENIVM_INPUT_REBASELINE_REQUIRED")
+      error.getSqlState shouldBe "55000"
+      val remedy = s"ALTER MATERIALIZED VIEW $strict RESUME INPUTS FROM CURRENT SNAPSHOT"
+      error.getMessage should (include("Delta input history is unavailable") and include(table) and include(remedy))
+      error.getMessage should not include "DELTA_MISSING_FILES_UNEXPECTED_VERSION"
       progress(strict) shouldBe before
-      sql(s"ALTER MATERIALIZED VIEW $strict SET REFRESH POLICY AUTO")
-      refresh(strict) shouldBe ("correctness_repair_executed" -> "delta_input_history_rebuilt")
+      sql(remedy)
+      meta(strict).refreshPolicy shouldBe org.openivm.spark.common.RefreshPolicy.IncrementalStrict
       assertMvCorrect(strict, oracle)
     }
     sql(s"INSERT INTO $src VALUES (7,'a',70,'y',TIMESTAMP '2024-01-07')")

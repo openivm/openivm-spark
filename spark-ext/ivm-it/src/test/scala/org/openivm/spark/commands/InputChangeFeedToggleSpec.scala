@@ -15,7 +15,7 @@ import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 /** A view with a relation-local Delta input whose change data feed was turned off (#318). While the feed of a `cdf`
   * input is off, every refresh refuses and names the ALTER TABLE that turns it on. Once it is on again, AUTO rebuilds
   * the view once from its inputs' current snapshots without reading the commits made while it was off, and the other
-  * policies refuse and name SET REFRESH POLICY AUTO. A `log` input reads its log, which needs no change data, across
+  * policies refuse and name RESUME INPUTS. A `log` input reads its log, which needs no change data, across
   * the feed turned off and on again and stays incremental (#464).
   */
 class InputChangeFeedToggleSpec extends IvmParitySpecBase("input-change-feed-toggle") with CdfMode {
@@ -177,14 +177,14 @@ class InputChangeFeedToggleSpec extends IvmParitySpecBase("input-change-feed-tog
           val off = intercept[IllegalStateException](view.refresh()).getMessage
           off should include(view.lkp)
           enable.findFirstIn(off) should not be empty
-          off should include(s"ALTER MATERIALIZED VIEW ${view.mv} SET REFRESH POLICY AUTO")
+          off should include(s"ALTER MATERIALIZED VIEW ${view.mv} RESUME INPUTS FROM CURRENT SNAPSHOT")
           view.gapWrites()
           view.feed(view.lkp, enabled = true)
           val before = view.progress()
           val gap    = messages(intercept[Exception](view.refresh()))
           gap should include(view.lkp)
           gap should include("change data feed")
-          gap should include(s"ALTER MATERIALIZED VIEW ${view.mv} SET REFRESH POLICY AUTO")
+          gap should include(s"ALTER MATERIALIZED VIEW ${view.mv} RESUME INPUTS FROM CURRENT SNAPSHOT")
           view.progress() shouldBe before
           sql(s"ALTER MATERIALIZED VIEW ${view.mv} SET REFRESH POLICY AUTO")
           view.progress() shouldBe before

@@ -285,9 +285,8 @@ class SkipListedStoppedRefreshSpec extends StrictRefreshLagSpecBase("skip-listed
       refused should not be an[OpenIvmInputRebaselineRequiredException]
       val message = refused.getMessage.replace("`", "")
       message should include("state_lag")
-      message should include(auto)
+      message should include(s"ALTER MATERIALIZED VIEW $view RESUME INPUTS FROM CURRENT SNAPSHOT")
       message should include("compensating for skipped commits")
-      message should include(strict)
       message should not include "SET REFRESH POLICY FULL"
     }
     sql(auto).collect()

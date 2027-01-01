@@ -4,7 +4,7 @@ import com.fasterxml.jackson.databind.ObjectMapper
 import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.{Column, DataFrame, Row, SparkSession}
 import org.apache.spark.sql.catalyst.expressions.Cast
-import org.apache.spark.sql.delta.{DeltaColumnMapping, DeltaLog, NoMapping, Snapshot}
+import org.apache.spark.sql.delta.{DeltaColumnMapping, DeltaLog, NoMapping, RowId, Snapshot}
 import org.apache.spark.sql.delta.actions.{
   Action,
   AddCDCFile,
@@ -120,7 +120,7 @@ object DeltaSourceChanges {
         (
           s"Delta table $path",
           "its subscriptions stop before reading past it",
-          "Recreate the materialized view or streaming table that reads it"
+          "rebuild the materialized view or streaming table from a compatible schema"
         )
     }
 
@@ -131,9 +131,13 @@ object DeltaSourceChanges {
       subscription: Option[(String, String)]
   ): String = {
     val (subject, stop, remedy) = stopping(path, subscription)
+    val recovery = subscription.fold(s"$remedy to adopt the new table contract.") { case (view, _) =>
+      s"If its stored query still analyzes, try ALTER MATERIALIZED VIEW $view RESUME INPUTS FROM CURRENT SNAPSHOT " +
+        s"to adopt the new table contract. If RESUME refuses, verify retained rows are backed up before you $remedy."
+    }
     s"Delta metadata changed at version $version of $subject: ${changes.mkString("; ")}. This can change the rows " +
       s"read, so $stop. Retention, checkpoint, statistics, auto-optimize, file-size, V-Order and deletion vector " +
-      s"properties, and CHECK constraints, do not stop a subscription. $remedy to adopt the new table contract."
+      s"properties, and CHECK constraints, do not stop a subscription. $recovery"
   }
 
   private def replacementMessage(
@@ -387,18 +391,22 @@ object DeltaSourceChanges {
           (comparable || InlineDeletionVectors.overflows(log, removed, change.added, limit, change.restores))
         }
         val replays = replayed.map { change =>
-          InlineDeletionVectors.stamped(spark, log, change.version, readFiles(log, snapshot, change))
+          val version = change.version
+          val at      = if (beforeMapping(version)) log.getSnapshotAt(version) else snapshot
+          val rows    = InlineDeletionVectors.stamped(spark, log, version, readFiles(log, at, change))
+          if (beforeMapping(version))
+            rows.select((projected(rows, at.schema, version, version) ++ FeedColumns.map(col)): _*)
+          else rows
         }
-        val rows = (ranges(fed.map(_.version))
+        val (legacy, mapped) = fed.map(_.version).partition(beforeMapping)
+        val rows = ((ranges(legacy) ++ ranges(mapped))
           .map { case (first, last) =>
-            // Under column mapping Delta reads a range with the schema it ends at, which an unread column added,
-            // renamed or dropped later in the interval no longer matches (#320). Read such a range with that schema.
+            // The current mapped snapshot cannot decode a legacy CDF range using its new physical names.
             val own     = schemaAt(last)
             lazy val at = if (sameColumns(own)) snapshot else log.getSnapshotAt(last)
-            // Ordinary subscriptions, retained appends and intercept stages must match earlier DeltaCDFRelation images.
             val frame =
               try {
-                if (byteExact)
+                if (byteExact || beforeMapping(last))
                   CollectedChangeFeed.changes(spark, at, first, last, at.schema.fieldNames.toSeq ++ FeedColumns)
                 else if (collected)
                   CollectedChangeFeed.read(spark, log.dataPath.toString, first, log.getSnapshotAt(last))
@@ -437,6 +445,13 @@ object DeltaSourceChanges {
       } else changes.map(readFiles(log, snapshot, _)).reduce(_.union(_))
     }
 
+    private lazy val mappingActivation: Option[(Long, Metadata)] =
+      if (baseMetadata.columnMappingMode == NoMapping && snapshot.metadata.columnMappingMode != NoMapping)
+        metadataChanges.find(_._2.columnMappingMode != NoMapping)
+      else None
+
+    private def beforeMapping(version: Long): Boolean = mappingActivation.exists { case (at, _) => version < at }
+
     // The schema the accepted commits up to `version` wrote with.
     private def schemaAt(version: Long): StructType =
       metadataChanges.takeWhile(_._1 <= version).lastOption.fold(baseMetadata)(_._2).schema
@@ -457,16 +472,26 @@ object DeltaSourceChanges {
         def unreadable(detail: String): Nothing =
           throw new ReadContractChange(log.dataPath.toString, last, Seq(s"change data of [$first,$last] $detail"))
         snapshot.schema.fields.toSeq.map { field =>
+          val isRead = readColumns.forall(_.contains(field.name))
           val counterpart =
             if (!mapped) own.fields.find(_.name == field.name)
-            else
-              mappingIdentity(field).flatMap(id => own.fields.find(mappingIdentity(_).contains(id))).orElse {
-                if (mappingIdentity(field).isEmpty)
-                  unreadable(s"cannot map column `${field.name}` by column-mapping identity")
-                None
+            else {
+              val id = mappingIdentity(field).getOrElse(
+                unreadable(s"cannot map column `${field.name}` by column-mapping identity")
+              )
+              if (beforeMapping(last)) {
+                mappingActivation.flatMap { case (_, activated) =>
+                  activated.schema.fields
+                    .find(mappingIdentity(_).contains(id))
+                    .flatMap(f => own.fields.find(_.name == f.name))
+                }
+              } else {
+                own.fields.find(mappingIdentity(_).contains(id))
               }
-          def isRead = readColumns.forall(_.contains(field.name))
+            }
           counterpart match {
+            case None if beforeMapping(last) && isRead =>
+              unreadable(s"cannot bind read column `${field.name}` before column mapping was enabled")
             case None => lit(null).cast(field.dataType).as(field.name)
             case Some(source) if !available(source.name) =>
               unreadable(s"lacks column `${source.name}` of its schema")
@@ -798,10 +823,10 @@ object DeltaSourceChanges {
   }
 
   private[spark] val AdaptiveFileSize = "delta.targetFileSize.adaptive"
+  private[spark] val CheckpointPolicy = "delta.checkpointpolicy"
 
-  // Each only governs how long history is kept, how checkpoints and statistics are written or used, how new files are sized
-  // and laid out, or whether later DML marks deleted rows with deletion vectors instead of rewriting their files.
-  // None changes the rows of any version or how their files are decoded: a file keeps the vector it was written with.
+  // Each governs retention, checkpoint/statistics layout, future write behavior, or file layout. None changes the
+  // values in a version; a file continues to decode under the same logical schema.
   private[spark] val ReadNeutralProperties: Set[String] = Set(
     "delta.logRetentionDuration",
     "delta.deletedFileRetentionDuration",
@@ -827,7 +852,36 @@ object DeltaSourceChanges {
     "delta.enableDeletionVectors"
   ).map(_.toLowerCase(Locale.ROOT))
 
-  private def readNeutral(key: String): Boolean = ReadNeutralProperties(key.toLowerCase(Locale.ROOT))
+  private val SourceOnlyNeutralProperties = Set(
+    CheckpointPolicy,
+    "delta.enableTypeWidening",
+    "delta.enableRowTracking",
+    "delta.columnMapping.mode"
+  ).map(_.toLowerCase(Locale.ROOT))
+
+  // These features change file/log representation or permit future writes; the row values read from each Delta
+  // version remain unchanged. Unknown features stay fail-closed.
+  private val WriteOnlyFeatures = Set("allowColumnDefaults", "checkConstraints")
+  private val ReadNeutralFeatures = Set(
+    "columnMapping",
+    "deletionVectors",
+    "v2Checkpoint",
+    "rowTracking",
+    "domainMetadata",
+    "timestampNtz",
+    "typeWidening",
+    "variantType",
+    "collations"
+  )
+
+  private def readNeutral(key: String): Boolean = {
+    val lower   = key.toLowerCase(Locale.ROOT)
+    val feature = key.drop("delta.feature.".length)
+    ReadNeutralProperties(lower) || SourceOnlyNeutralProperties(lower) ||
+    (lower.startsWith("delta.feature.") && (ReadNeutralFeatures ++ WriteOnlyFeatures).exists(
+      _.equalsIgnoreCase(feature)
+    ))
+  }
 
   /** Every difference that can change the rows read, in a stable order. Empty when only read-neutral or
     * non-Delta properties, CHECK constraints, which bind only the rows later writes add, or column comments differ.
@@ -838,12 +892,22 @@ object DeltaSourceChanges {
       after: Metadata,
       readColumns: Option[Set[String]] = None
   ): Vector[String] = {
+    val adoptingMapping =
+      !SourceColumns.hasColumnMappingIdentity(before.schema) &&
+        SourceColumns.hasColumnMappingIdentity(after.schema) &&
+        SourceColumns.readOnly(SourceColumns.withoutFieldMetadata(before.schema), readColumns) ==
+        SourceColumns.readOnly(SourceColumns.withoutFieldMetadata(after.schema), readColumns)
     def contract(m: Metadata) = m.configuration.filter { case (key, _) =>
       val lower = key.toLowerCase(Locale.ROOT)
       lower.startsWith("delta.") && !lower.startsWith("delta.constraints.") && !readNeutral(key) &&
-      !(readColumns.nonEmpty && lower == MaxColumnId)
+      !((adoptingMapping || readColumns.nonEmpty) && lower == MaxColumnId)
     }
-    def columns(m: Metadata)       = SourceColumns.readOnly(SourceColumns.withoutComments(m.schema), readColumns)
+    def columns(m: Metadata) = {
+      val schema =
+        if (adoptingMapping) SourceColumns.withoutFieldMetadata(m.schema)
+        else SourceColumns.withIdentityOnly(m.schema)
+      SourceColumns.readOnly(schema, readColumns)
+    }
     def quoted(names: Seq[String]) = names.map(name => s"`$name`").mkString(", ")
     val identity =
       if (before.id == after.id && before.format == after.format) Vector.empty
@@ -882,26 +946,48 @@ object DeltaSourceChanges {
     identity ++ schema ++ partitions ++ properties
   }
 
-  // Support for column defaults and CHECK constraints binds only later writes and changes no existing row. Never infer
-  // safety from an unchanged reader version alone (e.g. row tracking also affects writes).
-  private val WriteOnlyFeatures = Set("allowColumnDefaults", "checkConstraints")
+  private def supported(protocol: Protocol): Set[String] = protocol.implicitlyAndExplicitlySupportedFeatures.map(_.name)
 
-  /** Whether `after` reads every row as `before` does: it keeps the reader version and features and every feature
-    * `before` supports, and adds at most support for later writes.
-    */
-  private[spark] def writeOnlyUpgrade(before: Protocol, after: Protocol): Boolean = {
-    def supported(protocol: Protocol): Set[String] = protocol.implicitlyAndExplicitlySupportedFeatures.map(_.name)
-    val added                                      = supported(after) -- supported(before)
+  private[spark] def writeOnlyUpgrade(before: Protocol, after: Protocol): Boolean =
     before.minReaderVersion == after.minReaderVersion && before.readerFeatures == after.readerFeatures &&
+      before.minWriterVersion <= after.minWriterVersion && supported(before).subsetOf(supported(after)) &&
+      (supported(after) -- supported(before)).subsetOf(WriteOnlyFeatures)
+
+  // V2 checkpoints change the log format, not the owned target's rows or data-file contract.
+  private[spark] def targetMaintenanceUpgrade(before: Protocol, after: Protocol): Boolean =
+    writeOnlyUpgrade(before, after) || {
+      val was     = supported(before)
+      val now     = supported(after)
+      val added   = now -- was
+      val readers = after.readerFeatures.getOrElse(Set.empty[String])
+      before.minReaderVersion <= after.minReaderVersion &&
+      after.minReaderVersion == 3 && before.minWriterVersion <= after.minWriterVersion &&
+      before.readerFeatures.forall(_.subsetOf(readers)) &&
+      (readers -- was) == Set("v2Checkpoint") &&
+      was.subsetOf(now) && added.subsetOf(WriteOnlyFeatures + "v2Checkpoint")
+    }
+
+  /** Whether `after` reads every row as `before` does and adds only known read-neutral or write-only features.
+    */
+  private[spark] def readNeutralUpgrade(before: Protocol, after: Protocol): Boolean = {
+    val added = supported(after) -- supported(before)
+    // Legacy writer v5 implies v4 capabilities even if the table did not enable them.
+    val legacyMapping =
+      before.minReaderVersion == 1 && after.minReaderVersion == 2 && after.minWriterVersion == 5 &&
+        added("columnMapping")
+    val neutral = ReadNeutralFeatures ++ WriteOnlyFeatures
+    before.minReaderVersion <= after.minReaderVersion && after.minReaderVersion <= 3 &&
     before.minWriterVersion <= after.minWriterVersion && supported(before).subsetOf(supported(after)) &&
-    added.subsetOf(WriteOnlyFeatures)
+    added.subsetOf(if (legacyMapping) neutral ++ Set("changeDataFeed", "generatedColumns") else neutral)
   }
 
   private def protocolChanges(before: Protocol, after: Protocol): Vector[String] = {
     def show(p: Protocol) =
       (Seq(p.minReaderVersion.toString, p.minWriterVersion.toString) ++
-        p.writerFeatures.toSeq.map(_.toVector.sorted.mkString("[", ",", "]"))).mkString("(", ",", ")")
-    if (before == after || writeOnlyUpgrade(before, after)) Vector.empty
+        p.readerFeatures.toSeq.map(_.toVector.sorted.mkString("reader=[", ",", "]")) ++
+        p.writerFeatures.toSeq.map(_.toVector.sorted.mkString("writer=[", ",", "]")))
+        .mkString("(", ",", ")")
+    if (before == after || readNeutralUpgrade(before, after)) Vector.empty
     else Vector(s"protocol: ${show(before)} -> ${show(after)}")
   }
 
@@ -1101,6 +1187,8 @@ object DeltaSourceChanges {
     }
     actions.foreach {
       case _: Metadata | _: Protocol | _: AddFile | _: RemoveFile | _: AddCDCFile | _: SetTransaction | _: CommitInfo =>
+        ()
+      case domain: DomainMetadata if domain.domain == RowId.RowTrackingMetadataDomain(0L).toDomainMetadata.domain =>
         ()
       case _ => throw new IllegalStateException(s"Unsupported Delta log action at $version")
     }

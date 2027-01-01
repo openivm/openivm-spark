@@ -93,7 +93,9 @@ class ExactDecimalSumsCdfSpec extends IvmParitySpecBase("exact-decimal-sums") wi
     }
   }
 
-  it("refuses INCREMENTAL STRICT on such a view before any write, and a same-SQL CREATE OR REPLACE rebuilds it") {
+  it(
+    "refuses INCREMENTAL STRICT on such a view before any write, including a same-SQL CREATE OR REPLACE, until an explicit FULL refresh"
+  ) {
     val (src, view) = ("edss_src", "edss_keyed")
     seed(src)
     create(view, "INCREMENTAL STRICT", keyed(src))
@@ -106,7 +108,11 @@ class ExactDecimalSumsCdfSpec extends IvmParitySpecBase("exact-decimal-sums") wi
     val refused = intercept[AnalysisException](refresh(view))
     refused.getMessage should include(RecordedProjection.ErrorClass)
     (backingVersion(view), meta(view).lastVersion) shouldBe before
-    create(view, "INCREMENTAL STRICT", keyed(src), orReplace = true)
+    intercept[AnalysisException](
+      create(view, "INCREMENTAL STRICT", keyed(src), orReplace = true)
+    ).getMessage should include(RecordedProjection.ErrorClass)
+    (backingVersion(view), meta(view).lastVersion) shouldBe before
+    sql(s"REFRESH MATERIALIZED VIEW $view FULL")
     meta(view).refreshPolicy shouldBe RefreshPolicy.IncrementalStrict
     assertMvCorrect(view, keyed(src))
     sql(s"DELETE FROM $src WHERE id = 1")

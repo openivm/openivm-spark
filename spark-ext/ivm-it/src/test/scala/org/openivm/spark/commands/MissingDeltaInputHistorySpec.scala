@@ -62,6 +62,18 @@ class MissingDeltaInputHistorySpec extends IvmParitySpecBase("missing-delta-inpu
   private def hasMissingFile(error: Throwable): Boolean =
     Iterator.iterate[Throwable](error)(_.getCause).takeWhile(_ != null).exists(_.isInstanceOf[FileNotFoundException])
 
+  private def resume(mv: String, error: Exception): Unit = {
+    val remedy = s"ALTER MATERIALIZED VIEW $mv RESUME INPUTS FROM CURRENT SNAPSHOT"
+    val typed  = error.asInstanceOf[org.apache.spark.SparkThrowable]
+    SparkCommandCompat.errorCondition(typed) shouldBe Some("OPENIVM_INPUT_REBASELINE_REQUIRED")
+    typed.getSqlState shouldBe "55000"
+    error.getMessage should include(remedy)
+    error.getMessage should not include "SET REFRESH POLICY AUTO"
+    error.getMessage should not include "file:/"
+    sql(remedy)
+    progress(mv)._2.refreshPolicy shouldBe RefreshPolicy.IncrementalStrict
+  }
+
   private def scenario(name: String, mode: String, strict: Boolean): Unit = {
     val driver = s"mdh_${name}_driver"
     val lookup = s"mdh_${name}_lookup"
@@ -122,24 +134,13 @@ class MissingDeltaInputHistorySpec extends IvmParitySpecBase("missing-delta-inpu
         error.getMessage should include("input")
         error.getMessage should include(s"($sourceStart,$sourceEnd]")
         error.getMessage should include(retiredName)
-        error.getMessage should include(s"ALTER MATERIALIZED VIEW $mv SET REFRESH POLICY AUTO")
         progress(mv) shouldBe before
+        resume(mv, error)
       } else {
         refreshMv(mv)
       }
     }
 
-    if (strict) {
-      val beforePolicyChange = progress(mv)
-      sql(s"ALTER MATERIALIZED VIEW $mv SET REFRESH POLICY AUTO")
-      val afterPolicyChange = progress(mv)
-      afterPolicyChange._1 shouldBe beforePolicyChange._1
-      afterPolicyChange._3 shouldBe beforePolicyChange._3
-      afterPolicyChange._4 shouldBe beforePolicyChange._4
-      afterPolicyChange._5 shouldBe beforePolicyChange._5
-      afterPolicyChange._2.refreshPolicy shouldBe RefreshPolicy.Auto
-      withoutFile(required) { refreshMv(mv) }
-    }
     val after = progress(mv)
     sourceVersion(mv, lookup) shouldBe sourceEnd
     after._1 should be > before._1
@@ -193,15 +194,7 @@ class MissingDeltaInputHistorySpec extends IvmParitySpecBase("missing-delta-inpu
       error.getMessage should include("Delta input history is unavailable")
       progress(mv) shouldBe before
 
-      sql(s"ALTER MATERIALIZED VIEW $mv SET REFRESH POLICY AUTO")
-      val afterPolicyChange = progress(mv)
-      afterPolicyChange._1 shouldBe before._1
-      afterPolicyChange._3 shouldBe before._3
-      afterPolicyChange._4 shouldBe before._4
-      afterPolicyChange._5 shouldBe before._5
-      afterPolicyChange._2.refreshPolicy shouldBe RefreshPolicy.Auto
-
-      refreshMv(mv)
+      resume(mv, error)
       sourceVersion(mv, source) shouldBe sourceEnd
       assertMvCorrect(mv, query)
 

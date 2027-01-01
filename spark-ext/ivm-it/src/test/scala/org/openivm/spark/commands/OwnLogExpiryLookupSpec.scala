@@ -190,7 +190,7 @@ class OwnLogExpiryLookupSpec extends IvmParitySpecBase("own-log-expiry-lookup") 
       strict.foreach { v =>
         val refused = intercept[IllegalStateException](refresh(v.name))
         refused.getMessage should include("state_lag")
-        refused.getMessage should include("SET REFRESH POLICY AUTO")
+        refused.getMessage should include("RESUME INPUTS FROM CURRENT SNAPSHOT")
         refused.getMessage should include(v.name)
         meta(v.name).lastVersion shouldBe recorded(v.name)
       }

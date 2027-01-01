@@ -67,17 +67,17 @@ class SkipListedLongHorizonSpec extends IvmParitySpecBase("skip-listed-long-hori
     sql(s"INSERT INTO $src VALUES (4, 40)")
     spark.sql(s"OPTIMIZE $src").collect()
     spark.sql(s"VACUUM $src RETAIN 0 HOURS").collect()
+    val before = mvDataVersion("sllh_b_mv")
     scala.util.Try(refreshMv("sllh_b_mv")) match {
       case scala.util.Success(_) => assertMvCorrect("sllh_b_mv", query)
       case scala.util.Failure(error) =>
-        val refused = causes(error).map(e => String.valueOf(e.getMessage))
-        withClue(refused.mkString("\n")) {
-          if (refused.exists(_.contains("SET REFRESH POLICY AUTO"))) {
-            sql("ALTER MATERIALIZED VIEW sllh_b_mv SET REFRESH POLICY AUTO").collect()
-            refreshMv("sllh_b_mv")
-            assertMvCorrect("sllh_b_mv", query)
-          } else fail("the refusal names no remedy a dbt run or an operator can apply")
-        }
+        val remedy  = "ALTER MATERIALIZED VIEW sllh_b_mv RESUME INPUTS FROM CURRENT SNAPSHOT"
+        val refusal = causes(error).map(e => String.valueOf(e.getMessage)).mkString("\n")
+        refusal should include(remedy)
+        refusal should not include "SET REFRESH POLICY AUTO"
+        mvDataVersion("sllh_b_mv") shouldBe before
+        sql(remedy).collect()
+        assertMvCorrect("sllh_b_mv", query)
     }
   }
 

@@ -4,12 +4,9 @@ import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.delta.DeltaLog
 import org.openivm.spark.common.{CdfWatermarkCatalog, MvCatalog, MvMetadata, RefreshPolicy}
 
-/** A same-definition CREATE OR REPLACE recomputes in place a view whose every refresh could only recompute it, which
-  * INCREMENTAL STRICT refuses: one that records no watermark for its source (cdf_watermark_missing), or whose source
-  * was overwritten since it last read it (source_replaced). It restated the policy and kept such a view, so only DROP
-  * and CREATE recovered it under INCREMENTAL STRICT (#419). When that recompute fails, as a cast under ANSI mode or a
-  * CHECK on the view's own table can make it, the statement raises its error and the view keeps the policy it held,
-  * where the switch to AUTO used to stay (#453).
+/** A same-definition CREATE OR REPLACE refreshes under the current policy. STRICT refuses before any write
+  * when a watermark is missing or the source was overwritten; explicit FULL rebuilds it in place. A cast or CHECK
+  * failure during that explicit rebuild leaves the view and its policy unchanged.
   */
 class SameDefinitionRebuildCdfSpec extends SourceHistoryLossScenarios("same-definition-rebuild") {
 
@@ -52,21 +49,23 @@ class SameDefinitionRebuildCdfSpec extends SourceHistoryLossScenarios("same-defi
     views
   }
 
-  /** In a new session a same-SQL CREATE OR REPLACE recomputes each AUTO view in place, and INCREMENTAL STRICT refuses
-    * to refresh without writing, naming one of `reasons`, until such a CREATE OR REPLACE recomputes it in place.
-    */
-  private def rebuiltByReplace(views: Seq[(String, String, String)], reasons: Seq[String]): Unit = {
+  private def rebuildUnderPolicy(views: Seq[(String, String, String)], reasons: Seq[String]): Unit = {
     ExactTextCdf.forgetProofsForTesting()
     views.foreach { case (view, query, policy) =>
       withClue(s"$view: ") {
+        val before = identity(view)
         if (policy == "INCREMENTAL STRICT") {
           val version = backingVersion(view)
+          val saved   = meta(view)
           val refused = intercept[Exception](refresh(view))
           withClue(s"${refused.getMessage}: ")(reasons.exists(refused.getMessage.contains) shouldBe true)
+          val restated = intercept[Exception](create(view, policy, query, orReplace = true))
+          restated.getMessage shouldBe refused.getMessage
+          meta(view) shouldBe saved
           backingVersion(view) shouldBe version
-        }
-        val before = identity(view)
-        create(view, policy, query, orReplace = true)
+          sql(s"REFRESH MATERIALIZED VIEW $view FULL")
+          meta(view).refreshPolicy shouldBe RefreshPolicy.IncrementalStrict
+        } else create(view, policy, query, orReplace = true)
         identity(view) shouldBe before
         assertMvCorrect(view, query)
       }
@@ -82,7 +81,7 @@ class SameDefinitionRebuildCdfSpec extends SourceHistoryLossScenarios("same-defi
       CdfWatermarkCatalog.removeSources(spark, MvCommandHelper.metaName(recorded.name), recorded.sourceTables)
     }
     sql("INSERT INTO sdw_src VALUES (42, 'b', 5, 'o2')")
-    rebuiltByReplace(
+    rebuildUnderPolicy(
       views,
       Seq(
         "INCREMENTAL STRICT refuses a full refresh",
@@ -98,7 +97,7 @@ class SameDefinitionRebuildCdfSpec extends SourceHistoryLossScenarios("same-defi
       "INSERT OVERWRITE sdo_src VALUES " +
         (1 to 30).map(i => s"($i, '${"abcd".charAt(i % 4)}', ${i * 5 % 17 + 2}, 'o${i % 3}')").mkString(", ")
     )
-    rebuiltByReplace(views, Seq("INCREMENTAL STRICT refuses a full refresh"))
+    rebuildUnderPolicy(views, Seq("INCREMENTAL STRICT refuses a full refresh"))
     incremental("sdo", views)
   }
 
@@ -114,25 +113,23 @@ class SameDefinitionRebuildCdfSpec extends SourceHistoryLossScenarios("same-defi
   private def messages(failure: Throwable): String =
     Iterator.iterate(failure)(_.getCause).takeWhile(_ != null).map(e => String.valueOf(e.getMessage)).mkString(" | ")
 
-  /** A same-SQL CREATE OR REPLACE under `policy` whose in-place recompute fails with `error` raises that error and
-    * leaves `view`'s policy and table as they were.
-    */
   private def failsKeepingPolicy(view: String, policy: String, query: String, error: String): Unit = {
-    val (held, version) = (meta(view).refreshPolicy, backingVersion(view))
-    val failed          = intercept[Exception](create(view, policy, query, orReplace = true))
+    val (saved, version) = (meta(view), backingVersion(view))
+    val refused          = intercept[Exception](create(view, policy, query, orReplace = true))
+    messages(refused) should include("INCREMENTAL STRICT refuses a full refresh")
+    meta(view) shouldBe saved
+    backingVersion(view) shouldBe version
+    val failed = intercept[Exception](sql(s"REFRESH MATERIALIZED VIEW $view FULL"))
     messages(failed) should include(error)
-    meta(view).refreshPolicy shouldBe held
+    meta(view) shouldBe saved
     backingVersion(view) shouldBe version
   }
 
-  /** `view` still refreshes under INCREMENTAL STRICT, which refuses before any write the recompute its overwritten
-    * source needs, and its same-SQL CREATE OR REPLACE then recomputes it in place.
-    */
   private def stillStrict(view: String, query: String): Unit = {
     val version = backingVersion(view)
     intercept[Exception](refresh(view)).getMessage should include("INCREMENTAL STRICT refuses a full refresh")
     backingVersion(view) shouldBe version
-    create(view, "INCREMENTAL STRICT", query, orReplace = true)
+    sql(s"REFRESH MATERIALIZED VIEW $view FULL")
     meta(view).refreshPolicy shouldBe RefreshPolicy.IncrementalStrict
     assertMvCorrect(view, query)
   }
