@@ -142,7 +142,8 @@ object DeltaInputPlan {
       binding: OpenIvmStateSync.PublicationBinding,
       private[commands] val replaced: Map[String, String] = Map.empty,
       // The digest this subscription has wherever state lives, which `digest` is unless an earlier build bound it.
-      val portable: String = ""
+      val portable: String = "",
+      private[commands] val normalizedClockAndScope: Option[(String, String)] = None
   ) {
     def verifyRoots(spark: SparkSession): Unit =
       require(OpenIvmStateSync.publicationBinding(spark) == binding, "Delta input state ownership changed")
@@ -177,7 +178,8 @@ object DeltaInputPlan {
       recorded: Option[String] = None,
       portable: Option[String] = None,
       recordedRoot: Option[String] = None,
-      legacyIdentities: Option[Map[String, Identity]] = None
+      legacyIdentities: Option[Map[String, Identity]] = None,
+      normalizedDefinition: Option[(String, String)] = None
   ): Scope = {
     val binding = OpenIvmStateSync.publicationBinding(spark)
     val state   = RetainedDeltaRows.statePath(spark, owner)
@@ -275,6 +277,14 @@ object DeltaInputPlan {
           }
           .getOrElse(free)
     val unbound = if (earlierBuildForTesting) digest else free
+    // The physical Delta target and dependents keep the CREATE identity. Re-sign its portable alias
+    // against exactly the same inputs, before the report adds versions and display-only paths.
+    val normalized = normalizedDefinition.filter(_ => recorded.contains(digest)).map { case (clock, modern) =>
+      node.put("definition_sha256", sha256Utf8(modern))
+      val updated = placed(None, destination = false)
+      node.put("definition_sha256", sha256Utf8(definition))
+      clock -> updated
+    }
     node.put("scope_sha256", digest)
     // The report names this driver's state paths and destination, which a digest does not hold.
     node.put("state_root", binding.localRoot)
@@ -298,7 +308,8 @@ object DeltaInputPlan {
       digest,
       binding,
       Identity.encode(identities) ++ alias,
-      unbound
+      unbound,
+      normalized
     )
   }
 
@@ -411,7 +422,8 @@ object DeltaInputPlan {
       recorded,
       registered.flatMap(_.get(PortableProperty)),
       registered.flatMap(_.get(LocalRootProperty)),
-      legacyIdentities
+      legacyIdentities,
+      settings.normalized.map { case (clock, modern) => clock -> s"${sha256Utf8(sql)}:$views:$modern" }
     )
     val current = scoped(whole = false)
     // The digest is the view's identity, so one recorded over whole input schemas stays valid while they do, and so

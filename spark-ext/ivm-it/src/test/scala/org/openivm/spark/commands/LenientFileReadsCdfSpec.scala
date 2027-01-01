@@ -9,7 +9,8 @@ import org.openivm.spark.common.{
   MvMetadata,
   RefreshPolicy,
   RefreshProfileCatalog,
-  RefreshTypeCode
+  RefreshTypeCode,
+  SqlSettingsDigestInput
 }
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
@@ -370,6 +371,64 @@ class LenientFileReadsCdfSpec extends IvmParitySpecBase("lenient-file-reads") wi
     }
   }
 
+  Seq("projection", "group", "window", "subscription").foreach { shape =>
+    it(s"upgrades a verified legacy $shape cut and refuses subsequent SQL drift") {
+      val src = s"lfr_${shape}_legacy_src"
+      sql(
+        s"CREATE TABLE $src (k INT,v INT,t TIMESTAMP) USING DELTA TBLPROPERTIES ('delta.enableChangeDataFeed'='true')"
+      )
+      sql(s"INSERT INTO $src VALUES (1,10,timestamp'2026-01-01 01:00:00')")
+      val query = shape match {
+        case "group"  => s"SELECT to_date(t) AS d, sum(v) AS total, count(*) AS n FROM $src GROUP BY to_date(t)"
+        case "window" => s"SELECT k, to_date(t) AS d, row_number() OVER (PARTITION BY k ORDER BY v,t) AS rn FROM $src"
+        case _        => s"SELECT k, to_date(t) AS d FROM $src"
+      }
+      val subscribed = shape == "subscription"
+      val suffix     = if (subscribed) " WITH ('changeFeedMode'='log','skipChangeCommits'='true')" else ""
+      val view       = View(s"lfr_${shape}_legacy", "INCREMENTAL STRICT", query + suffix, subscribed)
+      MvCommandHelper.withSessionConf(spark, Map(FeatureGate.ClockWindowEnabledKey -> "false")) {
+        ClockedCdf.legacySettingsForTesting.withValue(subscribed)(view.create())
+      }
+      val saved = meta(view.name)
+      val props = saved.properties
+      val key =
+        if (subscribed) ClockedCdf.Property
+        else if (shape == "window") WindowPartitionKeys.WindowSettingsKey
+        else WindowPartitionKeys.IncrementalSettingsKey
+      if (!subscribed) {
+        val ignored = Set(FeatureGate.ProjectionCandidateLimitSparkKey, "spark.sql.files.maxRecordsPerFile")
+        val digest = FullSourceSnapshot.settingsDigest(
+          s"${spark.version}:effective:all:style",
+          SqlSettingsDigestInput.effective(spark, ignored),
+          false,
+          true
+        )
+        MvCatalog.updateProperties(spark, saved.name, props.updated(key, digest))
+      }
+      meta(view.name).properties(key) should include(s"${spark.version}:effective:")
+      if (shape == "projection" || subscribed)
+        sql(s"INSERT INTO $src VALUES (2,15,timestamp'2026-01-01 03:00:00')")
+      refreshMv(view.name)
+      val upgraded = meta(view.name)
+      upgraded.properties(key) should include(":semantic:")
+      if (subscribed) {
+        DeltaInputs.definition(upgraded.properties) shouldBe DeltaInputs.definition(props)
+        upgraded.properties(MvMetadata.DefinitionIdentityKey) shouldBe DeltaInputs.definition(props)
+        upgraded.properties(DeltaInputPlan.PortableProperty) should not be DeltaInputs.definition(props)
+      }
+      sql(s"INSERT INTO $src VALUES (1,20,timestamp'2026-01-02 01:00:00')")
+      attempt(view.refresh) shouldBe ((None, Some("incremental_executed")))
+      assertMvCorrect(view.name, query)
+      val before = meta(view.name)
+      sql(s"INSERT INTO $src VALUES (1,30,timestamp'2026-01-03 01:00:00')")
+      MvCommandHelper.withSessionConf(spark, Map("spark.sql.session.timeZone" -> "America/New_York")) {
+        attempt(view.refresh)._1 shouldBe defined
+      }
+      meta(view.name) shouldBe before
+      mvDataVersion(view.name) shouldBe before.lastVersion
+    }
+  }
+
   it("validates an idle ordinary latest-distinct cut before allowing lenient target maintenance") {
     val src = "lfr_latest_src"
     sql(s"CREATE TABLE $src (part INT, stamp INT, id INT) USING DELTA")
@@ -410,13 +469,13 @@ class LenientFileReadsCdfSpec extends IvmParitySpecBase("lenient-file-reads") wi
       // Prior releases signed SET strings before normalizing the two read flags.
       val saved = meta(view.name)
       val digest = MvCommandHelper.withSessionConf(spark, Map(option -> "tRuE")) {
-        FullSourceSnapshot.settings(spark, ignoreBinaryOutputStyle = true)
+        FullSourceSnapshot.settingsDigest(spark.version, SqlSettingsDigestInput(spark), true, false)
       }
       val clock  = saved.properties(ClockedCdf.Property)
       val legacy = s"${clock.takeWhile(_ != '|')}|$digest:${clock.split(':').last}"
       MvCatalog.updateProperties(spark, saved.name, saved.properties.updated(ClockedCdf.Property, legacy))
       refreshMv(view.name)
-      meta(view.name).properties(ClockedCdf.Property) should endWith(legacy.dropWhile(_ != '|'))
+      meta(view.name).properties(ClockedCdf.Property) should endWith(clock.dropWhile(_ != '|'))
       assertMvCorrect(view.name, query)
     }
   }

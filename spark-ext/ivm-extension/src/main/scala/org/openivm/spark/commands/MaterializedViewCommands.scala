@@ -12209,7 +12209,12 @@ case class RefreshMaterializedViewCommand(
         )
       }
 
-      def finalizeNoPending(): Unit = {
+      val normalizedSettings = WindowPartitionKeys.normalizedSettings(spark, meta, scopeQuery)
+      def finalizeNoPending(clock: Map[String, String] = Map.empty): Unit = {
+        def publish(properties: Map[String, String]): Unit =
+          if (!properties.forall { case (k, v) => meta.properties.get(k).contains(v) })
+            MvCatalog.updateProperties(spark, name, MvCatalog.lookup(spark, name).get.properties ++ properties)
+
         enforcePinnedSourceIdentityGate(meta)
         val cdf      = propagation.mode == ChangeFeedMode.Cdf
         val targetId = meta.properties.get(MvMetadata.TargetDeltaTableIdKey)
@@ -12221,6 +12226,7 @@ case class RefreshMaterializedViewCommand(
             s"Target changed for $viewLabel"
           )
           consumeFrozenSourceDeltas()
+          publish(clock ++ normalizedSettings)
           return
         }
         val maintenance = MvStateLag.maintenanceVersion(spark, name, meta)
@@ -12237,8 +12243,7 @@ case class RefreshMaterializedViewCommand(
         val history = historyProperties(Map.empty) ++
           (if (cdf && maintenance.isEmpty) SourceHistory.recordTarget(initialTarget, meta.lastVersion)
            else Map.empty)
-        if (!history.forall { case (k, v) => meta.properties.get(k).contains(v) })
-          MvCatalog.updateProperties(spark, name, MvCatalog.lookup(spark, name).get.properties ++ history)
+        publish(history ++ clock ++ normalizedSettings)
       }
 
       // A refresh whose input commits change no rows records proven maintenance of the view's own table as one without
@@ -12904,7 +12909,7 @@ case class RefreshMaterializedViewCommand(
       def publishSkippedCut(properties: Map[String, String]): Unit = {
         val history = historyProperties(CdfChangePropagation.consumedVersions(changeBatches))
         if ((recordCommittedCut || adoptedIdentity.nonEmpty || history.nonEmpty) && consumedCut.nonEmpty)
-          MvCatalog.updateProperties(spark, meta.name, properties ++ consumedCut ++ history)
+          MvCatalog.updateProperties(spark, meta.name, properties ++ consumedCut ++ history ++ normalizedSettings)
       }
 
       if (noWriteOutcome.nonEmpty) {
@@ -13006,7 +13011,9 @@ case class RefreshMaterializedViewCommand(
         }
         val invalidateSettings = staleSettings.exists(refreshProperties.contains)
         val cleanupMeta =
-          meta.copy(properties = refreshProperties -- staleSettings ++ EvaluationClock.recorded(evaluationClock))
+          meta.copy(properties =
+            (refreshProperties ++ normalizedSettings) -- staleSettings ++ EvaluationClock.recorded(evaluationClock)
+          )
         // The authoritative pinned-identity gate has already run at the boundary
         // immediately after the final source-consuming MV data mutation (before
         // any cascade/staging write), so by here identity is proven. Consume the
@@ -13111,7 +13118,8 @@ case class RefreshMaterializedViewCommand(
           Some(dataVersion),
           replacementMeta,
           suppressNonCascadeTrigger = preparedSourceAdvance.nonEmpty,
-          cursorProperties = historyProperties(CdfChangePropagation.consumedVersions(consumedBatches)) ++
+          cursorProperties = (if (replacementMeta.isEmpty) normalizedSettings else Map.empty[String, String]) ++
+            historyProperties(CdfChangePropagation.consumedVersions(consumedBatches)) ++
             (if (adoptedCursors.isEmpty) Map.empty
              else adoptedIdentity ++ MvMetadata.changeWatermarkProperties(adoptedCursors)) ++
             clockedTextWindow.flatMap(_.groupedEvidence(dataSnapshot))
@@ -15048,7 +15056,7 @@ case class RefreshMaterializedViewCommand(
           else None
         result match {
           case Some(ClockedCdf.Unchanged) =>
-            finalizeNoPending()
+            finalizeNoPending(clockedProgram.get.normalizedPrevious(meta.properties))
             emitEnd("no_pending_deltas", meta.refreshTypeName, 0)
             return Seq.empty
           case Some(update: ClockedCdf.Update) =>

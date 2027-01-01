@@ -725,8 +725,12 @@ tuning, UI retention and V-Order settings do not change these fingerprints.
 For `spark.sql.parquet.outputTimestampType`, `INT96` and `TIMESTAMP_MICROS`
 are equivalent because both preserve microseconds; switching to or from
 `TIMESTAMP_MILLIS` changes the fingerprint because it truncates persisted values.
-Existing fingerprints retain their historical checks
-on the same build; rebuild under the new engine to adopt the new format.
+Before updating the platform build, refresh existing incremental views on
+their original build with the new engine. A matching legacy SQL fingerprint
+is upgraded on refresh. For subscribed views, the clock and portable scope
+are recorded together without changing the target's original identity or
+resetting skipped input history. A legacy fingerprint that was never verified
+on the original build cannot be inferred from a different build.
 Ordinary incremental refreshes check
 both before retaining rows, even on idle, metadata-only or net-zero cuts.
 For example, the session time zone can change `CAST(ts AS DATE)`
