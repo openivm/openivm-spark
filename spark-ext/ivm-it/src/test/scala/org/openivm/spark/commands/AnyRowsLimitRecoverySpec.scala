@@ -77,7 +77,7 @@ class AnyRowsLimitRecoverySpec extends AnyRowsLimitFixture("any-rows-limit-recov
     val staged   = CreateRecoveryProof.stagedPath(spark, path.toString, token, snapshot.version)
     fs.delete(staged, false) shouldBe true
     src.append("(3,3,true)")
-    intercept[Exception](run(1))
+    intercept[IllegalArgumentException](run(1)).getMessage should include("declaration or generation differs")
     snapshot.metadata.id shouldBe original
     run(4)
     snapshot.metadata.id should not be original

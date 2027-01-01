@@ -33,8 +33,8 @@ private[spark] object AnyRowsSample {
     if (n == 0) rows.limit(0) else rows.coalesce(1).limit(n)
   }
 
-  /** `old` must be the published bag at the pinned old frontier. `removed` and `added` are complete negative and positive occurrence bags for the same interval. `refill`
-    * must read the pinned end input, never today's physical snapshot for a retained subscription. A proved append-only
+  /** `old` must be the published bag at the pinned old frontier. `removed` and `added` are complete negative and positive
+    * occurrence bags for the same interval. `refill` must read the pinned end input, never today's physical snapshot for a retained subscription. A proved append-only
     * interval needs neither deletions nor refill: a short old sample already contained the entire old input.
     *
     * `stage` writes its bounded argument once to a fresh, command-owned location and returns a read pinned to those

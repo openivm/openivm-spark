@@ -6691,10 +6691,20 @@ case class CreateMaterializedViewCommand(
         "proof",
         s"Missing a complete original CREATE proof for the Delta data at $dataLocation; keeping the existing generation"
       )
+    def freshInputScope(cut: CdfCreateSnapshots.Captured): DeltaInputPlan.Scope =
+      DeltaInputPlan.batch(
+        spark,
+        name,
+        originalQueryText,
+        analyzed,
+        cut,
+        sourceRules,
+        unpublishedCreateId = existingLoad.filter(_ => anyRows && rebuildReserved).map(_.metadata.id)
+      )
     if (rebuildReserved) {
       require(skipCreate && ifNotExists, "Only the original CREATE IF NOT EXISTS can rebuild reserved data")
       val cut = CdfCreateSnapshots.capture(spark, qualNames, qualSchemas, pinBinding.resolvedPins, physicalInitialPlan)
-      val scope = DeltaInputPlan.batch(spark, name, originalQueryText, analyzed, cut, sourceRules)
+      val scope = freshInputScope(cut)
       DeltaInputPlan.validate(spark, approval, Some(scope))
       rebuildReservedCreate(
         spark,
@@ -6848,7 +6858,7 @@ case class CreateMaterializedViewCommand(
             val subscription =
               if (sourceRules.isEmpty) Map.empty[String, String]
               else {
-                val scope = DeltaInputPlan.batch(spark, name, originalQueryText, analyzed, captured, sourceRules)
+                val scope = freshInputScope(captured)
                 DeltaInputPlan.validate(spark, approval, Some(scope))
                 DeltaInputs.create(
                   spark,
