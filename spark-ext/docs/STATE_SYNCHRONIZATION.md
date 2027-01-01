@@ -427,6 +427,28 @@ which were all referenced when the delete was planned. A listing also deletes
 the namespace directories it finds empty. A publication with no listing due and
 no mark old enough reads nothing for collection.
 
+Marks outlive the application that made them. With object deletion on, each
+listing writes the marks to `.openivm-state-sync/collection-marks`, with the
+newest committed generation that the listing found them unreferenced against
+and a SHA-256 of the record. The writer keeps that record's generation among
+its newest `retainGenerations - 1` by rewriting the record while marks remain.
+Between listings it moves the generation forward only over generations it
+committed itself, since each of those drops every mark of an object it
+references. A generation another application committed leaves the record where
+it is until the next listing. A listing in a later application takes a recorded
+mark when that is earlier than the mark it would make, but only while the record's
+generation is still retained. Then every generation that
+was the newest since the record was written is retained too, and the listing
+found the object unreferenced by all of them, so the object has been
+unreferenced since that mark however often applications replaced each other.
+Since another application's clock dated that mark, such an object waits five
+more minutes of clock skew before it is deleted.
+Under frequent driver replacement, such as one driver per dbt run, an object
+therefore goes once it has been unreferenced for the grace period in total, not
+only within one application (#730). A missing, torn or altered record, or one
+whose generation left retention, gives no mark, and no record can mark an
+object that a retained generation or newer snapshot references.
+
 Set `spark.openivm.stateSync.incremental.objectDeletion.enabled=false` to keep
 every object. Then only staged uploads older than a day, which no generation
 references, and the namespace directories they leave empty are deleted, and
