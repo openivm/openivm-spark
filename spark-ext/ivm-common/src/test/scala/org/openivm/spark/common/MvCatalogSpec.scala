@@ -25,6 +25,34 @@ import java.util.UUID
 import java.util.Base64
 import scala.concurrent.duration._
 import scala.concurrent.{Await, ExecutionContext, ExecutionContextExecutorService, Future}
+import scala.jdk.CollectionConverters._
+
+object DependencyPublisher {
+  def main(args: Array[String]): Unit = {
+    val Array(root, source) = args
+    val spark = SparkSession
+      .builder()
+      .master("local[1]")
+      .appName("dependency-publisher")
+      .config("spark.ui.enabled", "false")
+      .config("spark.sql.warehouse.dir", root)
+      .getOrCreate()
+    try {
+      OpenIvmRocksDBRegistry.withSerializedOperation(
+        spark,
+        OpenIvmStatePaths.sourceDependencyDbPath(spark, source),
+        OpenIvmStatePaths.SourceDependencyColumnFamilies,
+        30000L
+      ) { _ =>
+        MvCatalog.protectLoad(spark, TableIdentifier("other_driver"), Seq(source), "first")
+        Files.createFile(Paths.get(root, "published"))
+        require(System.in.read() == 1)
+      }
+      Files.createFile(Paths.get(root, "released"))
+      require(System.in.read() == 2)
+    } finally spark.stop()
+  }
+}
 
 class MvCatalogSpec extends AnyFunSpec with BeforeAndAfterAll with BeforeAndAfterEach with Matchers {
 
@@ -111,6 +139,86 @@ class MvCatalogSpec extends AnyFunSpec with BeforeAndAfterAll with BeforeAndAfte
           throw interrupted
       }
     }
+  }
+
+  it("publishes every dependency across 48 concurrent CREATEs without retaining the source lock") {
+    val source = "shared_orders"
+    val views  = (1 to 48).map(i => sampleMeta(s"shared_$i", Seq(source)))
+    val start  = new CyclicBarrier(views.size)
+    withTestExecutionContext(views.size) { pool =>
+      implicit val ec: ExecutionContext = pool
+      val writes = views.map { meta =>
+        Future {
+          start.await(30, TimeUnit.SECONDS)
+          MvCatalog.prepareCreateAsync(spark, meta.name, meta.sourceTables).await()
+          MvCatalog.upsert(spark, meta)
+        }
+      }
+      Await.result(Future.sequence(writes), 120.seconds)
+    }
+    OpenIvmRocksDBRegistry.holds(spark, OpenIvmStatePaths.sourceDependencyDbPath(spark, source)) shouldBe false
+    MvCatalog.viewsForSource(spark, source).map(_.name).toSet shouldBe views.map(_.name).toSet
+  }
+
+  it("waits for another driver's dependency publication, not for its Spark application to stop") {
+    val source = "two_driver_orders"
+    val local  = sampleMeta("local_driver", Seq(source))
+    val log    = new File(warehouseDir, "publisher.log")
+    val jvm = java.lang.management.ManagementFactory.getRuntimeMXBean.getInputArguments.asScala
+      .filter(arg => arg.startsWith("--add-opens=") || arg.startsWith("--add-exports="))
+    val args = Seq(
+      "-cp",
+      System.getProperty("java.class.path"),
+      "org.openivm.spark.common.DependencyPublisher",
+      warehouseDir,
+      source
+    )
+    val child = new ProcessBuilder(
+      (Seq(new File(System.getProperty("java.home"), "bin/java").getAbsolutePath) ++ jvm ++ args): _*
+    )
+      .redirectErrorStream(true)
+      .redirectOutput(log)
+      .start()
+    def awaitMarker(name: String): Unit = {
+      val deadline = 60.seconds.fromNow
+      val marker   = Paths.get(warehouseDir, name)
+      while (!Files.exists(marker) && child.isAlive && deadline.hasTimeLeft()) Thread.sleep(25)
+      if (!Files.exists(marker)) fail(RocksDBCodec.fromUtf8(Files.readAllBytes(log.toPath)).takeRight(2048))
+    }
+    def signal(n: Int): Unit = {
+      child.getOutputStream.write(n)
+      child.getOutputStream.flush()
+    }
+    try {
+      awaitMarker("published")
+      val short = spark.newSession()
+      short.conf.set(OpenIvmRocksDBConf.LockTimeoutKey, "100ms")
+      val failure = intercept[OpenIvmStateLockedException] {
+        MvCatalog.prepareCreateAsync(short, local.name, local.sourceTables).await()
+      }
+      failure.condition shouldBe OpenIvmStateLockedException.Locked
+      failure.retryable shouldBe true
+      RocksDbMvCatalogBackend.indexedDependents(spark, source) shouldBe Seq("other_driver")
+      val preparation = MvCatalog.prepareCreateAsync(spark, local.name, local.sourceTables)
+      withTestExecutionContext(1) { pool =>
+        val result = Future(preparation.await())(pool)
+        // Outlast the ordinary two-second native-open grace period.
+        intercept[java.util.concurrent.TimeoutException](Await.ready(result, 3.seconds))
+        signal(1)
+        awaitMarker("released")
+        Await.result(result, 30.seconds)
+      }
+      child.isAlive shouldBe true
+      MvCatalog.protectsLoad(spark, TableIdentifier("other_driver"), Seq(source), "first") shouldBe true
+      RocksDbMvCatalogBackend.indexedDependents(spark, source).toSet shouldBe Set("other_driver", "db.mv_local_driver")
+      signal(2)
+      child.waitFor(30, TimeUnit.SECONDS) shouldBe true
+      child.exitValue() shouldBe 0
+    } finally
+      if (child.isAlive) {
+        child.destroyForcibly()
+        child.waitFor(30, TimeUnit.SECONDS) shouldBe true
+      }
   }
 
   it("serializes same-app CREATEs sharing a dependency index and bounds lock waits") {
