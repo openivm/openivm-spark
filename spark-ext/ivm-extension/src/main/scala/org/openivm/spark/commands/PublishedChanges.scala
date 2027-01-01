@@ -16,6 +16,19 @@ private[commands] object PublishedChanges {
   import DistinctPresence.SignColumn
   import LocatedReplace.{File, Position}
 
+  private val Reserved = Set(File, Position, SignColumn, "_metadata", "_change_type")
+
+  def comparable(schema: StructType): Boolean =
+    RecomputeDiff.supports(schema) && !schema.exists(f => Reserved.exists(_.equalsIgnoreCase(f.name)))
+
+  /** A takeover must not report unchanged rows as changes to readers of the published change feed. */
+  def requireExact(spark: SparkSession, head: Snapshot, schema: StructType): Unit =
+    require(
+      comparable(schema) || !CDCReader.isCDCEnabledOnTable(head.metadata, spark),
+      "Cannot preserve exact publication changes for this schema; disable the destination's change data feed " +
+        "or publish to a new table"
+    )
+
   /** A filter or a projection commutes with signed images. A global limit does not: compare its bounded
     * public rows instead. An unavailable feed must never be interpreted as an empty change set.
     */
@@ -30,9 +43,8 @@ private[commands] object PublishedChanges {
       exactFeed: Boolean = false
   ): Seq[Action] = {
     if (previous >= 0L && DeltaInputRefresh.provesMaintenance(source.deltaLog, previous, source)) return Nil
-    val reserved = Set(File, Position, SignColumn, "_metadata", "_change_type")
-    if (!RecomputeDiff.supports(schema) || schema.exists(f => reserved.exists(_.equalsIgnoreCase(f.name)))) {
-      require(!exactFeed, "Cannot preserve exact publication changes for this schema")
+    if (!comparable(schema)) {
+      if (exactFeed) requireExact(spark, txn.snapshot, schema)
       return PublishedTable.replace(txn, rows)
     }
     val head        = txn.snapshot

@@ -183,6 +183,7 @@ private[commands] object PublishedTable {
               owner.isEmpty && props.get(Takeover).contains(s"$id@${head.version}"),
               "Takeover requires the original unowned Delta UUID@version"
             )
+          if (owner.nonEmpty) PublishedChanges.requireExact(spark, head, expected)
           val source = DeltaLog.forTable(spark, new Path(meta.location)).update()
           if (!replaces(props))
             parity(
