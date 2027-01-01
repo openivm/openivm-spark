@@ -4774,7 +4774,9 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
   private def settingsDifference(spark: SparkSession, baseline: String, plan: LogicalPlan): Seq[String] =
     recorded(spark, baseline).toSeq.flatMap { scope =>
       val input = effectiveInput(
-        spark, SqlSettingsDigestInput.unusedCatalogOptions(spark, Seq(plan)), baseline.contains(":semantic:")
+        spark,
+        SqlSettingsDigestInput.unusedCatalogOptions(spark, Seq(plan)),
+        baseline.contains(":semantic:")
       )
       if (scope.raw && formatsBinary(plan) && baseline.startsWith(scope.digest(spark, input, exact = false)))
         Seq("the binary output style excluded, but this refresh plan renders binary values as text")

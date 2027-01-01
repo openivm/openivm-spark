@@ -889,8 +889,10 @@ private[commands] object ClockedCdf {
     }
     val live = candidates.next()
     recorded
-      .filter(saved => saved.endsWith(s":$query") &&
-        (saved.contains(s"|${SparkRelease(spark.version)}:semantic:") || saved.contains(s"|${spark.version}:")))
+      .filter(saved =>
+        saved.endsWith(s":$query") &&
+          (saved.contains(s"|${SparkRelease(spark.version)}:semantic:") || saved.contains(s"|${spark.version}:"))
+      )
       .flatMap { saved =>
         Try(readInstant(saved)).toOption.flatMap { instant =>
           def matches(s: Settings) = saved == s"$instant|${s.signature}"

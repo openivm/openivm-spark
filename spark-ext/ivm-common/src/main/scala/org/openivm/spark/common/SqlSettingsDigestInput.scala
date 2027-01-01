@@ -80,25 +80,77 @@ private[spark] object SqlSettingsDigestInput {
     SqlConfAccess.effective(settings, defaults) -- ignored - Placement - FeatureGate.TextScanGuardScopeKey
   }
 
-  private val SemanticDefaults = Seq(
-    "ansi.", "legacy.", "parser.", "datetime.", "decimalOperations.", "session.timeZone", "caseSensitive",
-    "storeAssignmentPolicy", "mapKeyDedupPolicy", "collation.", "defaultCollation", "timestampType",
-    "binaryOutputStyle", "files.ignore", "csv.", "json.", "parquet.", "orc.", "avro.", "xml.",
-    "charAsVarchar", "readSideCharPadding", "groupBy", "pivot", "lateralColumnAlias."
+  private val SemanticPrefixes =
+    Seq("ansi.", "legacy.", "parser.", "datetime.", "decimalOperations.", "collation.").map("spark.sql." + _)
+  private val SemanticDefaults = Set(
+    "session.timeZone",
+    "caseSensitive",
+    "storeAssignmentPolicy",
+    "mapKeyDedupPolicy",
+    "defaultCatalog",
+    "defaultCollation",
+    "timestampType",
+    "binaryOutputStyle",
+    "files.ignoreCorruptFiles",
+    "files.ignoreMissingFiles",
+    "parquet.binaryAsString",
+    "parquet.int96AsTimestamp",
+    "parquet.int96TimestampConversion",
+    "parquet.int64AsTimestampMillis",
+    "parquet.int96RebaseModeInRead",
+    "parquet.datetimeRebaseModeInRead",
+    "parquet.inferTimestampNTZ.enabled",
+    "parquet.fieldId.read.enabled",
+    "parquet.fieldId.read.ignoreMissing",
+    "parquet.ignoreVariantAnnotation",
+    "parquet.mergeSchema",
+    "parquet.respectSummaryFiles",
+    "orc.mergeSchema",
+    "avro.datetimeRebaseModeInRead",
+    "csv.parser.columnPruning.enabled",
+    "json.enablePartialResults",
+    "json.enableExactStringParsing",
+    "jsonGenerator.ignoreNullFields",
+    "jsonGenerator.writeNullIfWithDefaultValue",
+    "charAsVarchar",
+    "readSideCharPadding",
+    "groupByAliases",
+    "groupByOrdinal",
+    "orderByOrdinal",
+    "variable.substitute",
+    "lateralColumnAlias.enableImplicitResolution"
   ).map("spark.sql." + _)
   private val PhysicalPrefixes = Seq(
-    "adaptive.", "optimizer.", "ui.", "streaming.", "trident.", "gluten.", "vorder.", "parquet.vorder."
+    "adaptive.",
+    "optimizer.",
+    "ui.",
+    "streaming.",
+    "trident.",
+    "gluten.",
+    "vorder.",
+    "parquet.vorder.",
+    "parquet.native.writer."
   ).map("spark.sql." + _)
   private val PhysicalKeys = Set(
-    "spark.sql.extensions", "spark.sql.shuffle.partitions", "spark.sql.autoBroadcastJoinThreshold",
-    "spark.sql.files.openCostInBytes", "spark.sql.files.maxPartitionBytes", "spark.sql.files.minPartitionNum",
-    "spark.sql.files.maxPartitionNum", "spark.sql.files.maxRecordsPerFile",
+    "spark.sql.extensions",
+    "spark.sql.shuffle.partitions",
+    "spark.sql.autoBroadcastJoinThreshold",
+    "spark.sql.files.openCostInBytes",
+    "spark.sql.files.maxPartitionBytes",
+    "spark.sql.files.minPartitionNum",
+    "spark.sql.files.maxPartitionNum",
+    "spark.sql.files.maxRecordsPerFile",
+    "spark.sql.parquet.writerPluginClass",
+    "spark.sql.parquet.enableVectorizedReader",
+    "spark.sql.parquet.enableNestedColumnVectorizedReader",
+    "spark.sql.orc.enableVectorizedReader",
+    "spark.sql.orc.enableNestedColumnVectorizedReader",
     FeatureGate.ProjectionCandidateLimitSparkKey
   )
 
   /** Explicit settings remain conservative; only row-affecting defaults belong to the new contract. */
   def semantic(spark: SparkSession, ignored: Set[String] = Set.empty): Map[String, String] = {
-    val input = effective(spark, ignored, Some(key => SemanticDefaults.exists(key.startsWith)))
+    val input = effective(spark, ignored, Some(key => SemanticDefaults(key) || SemanticPrefixes.exists(key.startsWith)))
       .filterNot { case (key, _) => PhysicalKeys(key) || PhysicalPrefixes.exists(key.startsWith) }
     LazyDefaults.foldLeft(input) { case (all, (line, key, default)) =>
       if (spark.version.startsWith(line) && !ignored(key) && !all.contains(key)) all.updated(key, default) else all

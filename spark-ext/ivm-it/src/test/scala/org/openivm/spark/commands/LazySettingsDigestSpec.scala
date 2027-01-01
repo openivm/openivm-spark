@@ -46,7 +46,7 @@ class LazySettingsDigestSpec extends IvmParitySpecBase("lazy-settings-digest") w
       .map(_.getString(0))
       .toSeq
 
-  // Rewrites the settings in the `key` record of `view` as a JVM without the map-key default wrote them.
+  // Replace the semantic record with the legacy digest from before map-key registration.
   private def recordBeforeRegistration(view: String, key: String): Unit = {
     val meta   = metadata(view)
     val input  = SqlSettingsDigestInput(spark)
@@ -54,9 +54,9 @@ class LazySettingsDigestSpec extends IvmParitySpecBase("lazy-settings-digest") w
     val rewritten = Seq(false, true).foldLeft(stored) { (value, ignoreStyle) =>
       def digest(settings: Map[String, String]) =
         FullSourceSnapshot.settingsDigest(spark.version, settings, ignoreStyle, ignorePartitionSizing = false)
-      value.replace(digest(input), digest(input - mapKeys))
+      value.replace(FullSourceSnapshot.settings(spark, ignoreBinaryOutputStyle = ignoreStyle), digest(input - mapKeys))
     }
-    (rewritten != stored) shouldBe declaresLazily
+    rewritten should not be stored
     MvCatalog.upsert(spark, meta.copy(properties = meta.properties.updated(key, rewritten)))
   }
 
@@ -65,9 +65,7 @@ class LazySettingsDigestSpec extends IvmParitySpecBase("lazy-settings-digest") w
     sql("CREATE TABLE lsd_columns (k INT) USING DELTA")
     sql("ALTER TABLE lsd_columns ADD COLUMNS (v INT)")
     spark.sessionState.conf.getAllDefinedConfs.exists(_._1 == mapKeys) shouldBe declaresLazily
-    SqlSettingsDigestInput
-      .registrations(spark, SqlSettingsDigestInput(spark))
-      .map(FullSourceSnapshot.settingsDigest(spark.version, _, false, false)) should contain(before)
+    FullSourceSnapshot.settings(spark) shouldBe before
   }
 
   it("digests the same settings of a new session before and after its first query") {
@@ -101,11 +99,11 @@ class LazySettingsDigestSpec extends IvmParitySpecBase("lazy-settings-digest") w
     val input = SqlSettingsDigestInput(spark)
     val digest =
       (settings: Map[String, String]) => FullSourceSnapshot.settingsDigest(spark.version, settings, false, false)
-    recorded.get("settings_digest").asText() shouldBe sha256(digest(input))
+    recorded.get("settings_digest").asText() shouldBe sha256(FullSourceSnapshot.settings(spark))
     val earlier   = recorded.deepCopy[ObjectNode]()
     val refreshId = recorded.get("refresh_id").asText() + "_before_registration"
     earlier.put("refresh_id", refreshId).put("settings_digest", sha256(digest(input - mapKeys)))
-    (earlier.get("settings_digest") != recorded.get("settings_digest")) shouldBe declaresLazily
+    earlier.get("settings_digest") should not be recorded.get("settings_digest")
     RefreshProfileCatalog.record(
       spark,
       Seq(

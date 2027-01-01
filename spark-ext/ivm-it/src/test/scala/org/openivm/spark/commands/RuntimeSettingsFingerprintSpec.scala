@@ -1,73 +1,83 @@
-package org.openivm.spark.commands
+package org.apache.spark.sql.internal.openivm {
+  object RuntimeConfRegistration {
+    def unregister(entry: org.apache.spark.internal.config.ConfigEntry[_]): Unit =
+      org.apache.spark.sql.internal.SQLConf.unregister(entry)
+  }
+}
 
-import org.apache.spark.sql.internal.SQLConf
-import org.openivm.spark.common.{MvCatalog, SparkRelease}
-import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
+package org.openivm.spark.commands {
 
-class RuntimeSettingsFingerprintSpec extends IvmParitySpecBase("runtime-settings-fingerprint") with CdfMode {
-  it("ignores new and changed unset defaults and physical settings without changing incremental rows") {
-    sql("CREATE TABLE rsf_input (k INT, v BIGINT, day DATE) USING DELTA")
-    sql("INSERT INTO rsf_input VALUES (1,10,current_date()),(1,20,current_date())")
-    val queries = Map(
-      "rsf_projection" -> "SELECT k, v FROM rsf_input",
-      "rsf_window" -> "SELECT k,v,row_number() OVER (PARTITION BY k ORDER BY v) AS rn FROM rsf_input",
-      "rsf_clock" -> "SELECT k,v FROM rsf_input WHERE day >= date_sub(current_date(),2)"
-    )
-    val defaultKey = "spark.sql.openivm.test.unsetRuntimeDefault"
-    var entry = SQLConf.buildConf(defaultKey).stringConf.createWithDefault("first")
-    try {
-      queries.foreach { case (view, query) =>
-        sql(s"CREATE MATERIALIZED VIEW $view REFRESH POLICY INCREMENTAL STRICT AS $query")
-      }
-      val before = FullSourceSnapshot.settings(spark)
-      SQLConf.unregister(entry)
-      entry = SQLConf.buildConf(defaultKey).stringConf.createWithDefault("second")
-      val added = SQLConf.buildConf("spark.sql.openivm.test.newRuntimeDefault").booleanConf.createWithDefault(true)
-      try MvCommandHelper.withSessionConf(
-        spark,
-        Map("spark.sql.shuffle.partitions" -> "3", "spark.sql.parquet.vorder.enabled" -> "true")
-      ) {
-        FullSourceSnapshot.settings(spark) shouldBe before
-        sql("INSERT INTO rsf_input VALUES (2,30,current_date())")
+  import org.apache.spark.sql.internal.SQLConf
+  import org.apache.spark.sql.internal.openivm.RuntimeConfRegistration
+  import org.openivm.spark.common.{MvCatalog, SparkRelease}
+  import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
+
+  class RuntimeSettingsFingerprintSpec extends IvmParitySpecBase("runtime-settings-fingerprint") with CdfMode {
+    it("ignores new and changed unset defaults and physical settings without changing incremental rows") {
+      sql("CREATE TABLE rsf_input (k INT, v BIGINT, day DATE) USING DELTA")
+      sql("INSERT INTO rsf_input VALUES (1,10,current_date()),(1,20,current_date())")
+      val queries = Map(
+        "rsf_projection" -> "SELECT k, v FROM rsf_input",
+        "rsf_window"     -> "SELECT k,v,row_number() OVER (PARTITION BY k ORDER BY v) AS rn FROM rsf_input",
+        "rsf_clock"      -> "SELECT k,v FROM rsf_input WHERE day >= date_sub(current_date(),2)"
+      )
+      val defaultKey = "spark.sql.openivm.test.unsetRuntimeDefault"
+      var entry      = SQLConf.buildConf(defaultKey).stringConf.createWithDefault("first")
+      try {
         queries.foreach { case (view, query) =>
-          sql(s"REFRESH MATERIALIZED VIEW $view").head().getAs[String]("outcome") shouldBe "incremental_executed"
-          assertMvCorrect(view, query)
+          sql(s"CREATE MATERIALIZED VIEW $view REFRESH POLICY INCREMENTAL STRICT AS $query")
+        }
+        val before = FullSourceSnapshot.settings(spark)
+        RuntimeConfRegistration.unregister(entry)
+        entry = SQLConf.buildConf(defaultKey).stringConf.createWithDefault("second")
+        val added = SQLConf.buildConf("spark.sql.parquet.native.writer.newDefault").booleanConf.createWithDefault(true)
+        try
+          MvCommandHelper.withSessionConf(
+            spark,
+            Map("spark.sql.shuffle.partitions" -> "3", "spark.sql.parquet.vorder.enabled" -> "true")
+          ) {
+            FullSourceSnapshot.settings(spark) shouldBe before
+            sql("INSERT INTO rsf_input VALUES (2,30,current_date())")
+            queries.foreach { case (view, query) =>
+              sql(s"REFRESH MATERIALIZED VIEW $view").head().getAs[String]("outcome") shouldBe "incremental_executed"
+              assertMvCorrect(view, query)
+            }
+          }
+        finally RuntimeConfRegistration.unregister(added)
+      } finally RuntimeConfRegistration.unregister(entry)
+    }
+
+    it("keeps defaulted semantic settings and refuses ANSI and time-zone drift") {
+      sql("CREATE TABLE rsf_semantic_src (k INT, ts TIMESTAMP) USING DELTA")
+      sql("INSERT INTO rsf_semantic_src VALUES (1, timestamp'2025-01-01 00:00:00')")
+      val query = "SELECT k, CAST(ts AS STRING) AS rendered FROM rsf_semantic_src"
+      sql(s"CREATE MATERIALIZED VIEW rsf_semantic REFRESH POLICY INCREMENTAL STRICT AS $query")
+      val id       = spark.sessionState.sqlParser.parseTableIdentifier("rsf_semantic")
+      val meta     = MvCatalog.lookup(spark, id).get
+      val plan     = spark.sql(query).queryExecution.analyzed
+      val baseline = meta.properties(WindowPartitionKeys.IncrementalSettingsKey)
+      val initial  = FullSourceSnapshot.settings(spark)
+      sql("INSERT INTO rsf_semantic_src VALUES (2, timestamp'2025-01-02 00:00:00')")
+      Seq(
+        "spark.sql.ansi.enabled"     -> (!spark.sessionState.conf.ansiEnabled).toString,
+        "spark.sql.session.timeZone" -> "Pacific/Honolulu"
+      ).foreach { case (key, value) =>
+        MvCommandHelper.withSessionConf(spark, Map(key -> value)) {
+          FullSourceSnapshot.settings(spark) should not be initial
+          WindowPartitionKeys.matchesSettings(spark, baseline, plan) shouldBe false
+          intercept[Exception](sql("REFRESH MATERIALIZED VIEW rsf_semantic").collect())
+          MvCatalog.lookup(spark, id).get shouldBe meta
         }
       }
-      finally SQLConf.unregister(added)
-    } finally SQLConf.unregister(entry)
-  }
-
-  it("keeps defaulted semantic settings and refuses ANSI and time-zone drift") {
-    sql("CREATE TABLE rsf_semantic_src (k INT, ts TIMESTAMP) USING DELTA")
-    sql("INSERT INTO rsf_semantic_src VALUES (1, timestamp'2025-01-01 00:00:00')")
-    val query = "SELECT k, CAST(ts AS STRING) AS rendered FROM rsf_semantic_src"
-    sql(s"CREATE MATERIALIZED VIEW rsf_semantic REFRESH POLICY INCREMENTAL STRICT AS $query")
-    val id = spark.sessionState.sqlParser.parseTableIdentifier("rsf_semantic")
-    val meta = MvCatalog.lookup(spark, id).get
-    val plan = spark.sql(query).queryExecution.analyzed
-    val baseline = meta.properties(WindowPartitionKeys.IncrementalSettingsKey)
-    val initial = FullSourceSnapshot.settings(spark)
-    sql("INSERT INTO rsf_semantic_src VALUES (2, timestamp'2025-01-02 00:00:00')")
-    Seq(
-      "spark.sql.ansi.enabled" -> (!spark.sessionState.conf.ansiEnabled).toString,
-      "spark.sql.session.timeZone" -> "Pacific/Honolulu"
-    ).foreach { case (key, value) =>
-      MvCommandHelper.withSessionConf(spark, Map(key -> value)) {
-        FullSourceSnapshot.settings(spark) should not be initial
-        WindowPartitionKeys.matchesSettings(spark, baseline, plan) shouldBe false
-        intercept[Exception](sql("REFRESH MATERIALIZED VIEW rsf_semantic").collect())
-        MvCatalog.lookup(spark, id).get shouldBe meta
-      }
+      val semanticKey = "spark.sql.legacy.openivm.test.runtimeDefault"
+      var entry       = SQLConf.buildConf(semanticKey).booleanConf.createWithDefault(false)
+      try {
+        val before = FullSourceSnapshot.settings(spark)
+        RuntimeConfRegistration.unregister(entry)
+        entry = SQLConf.buildConf(semanticKey).booleanConf.createWithDefault(true)
+        FullSourceSnapshot.settings(spark) should not be before
+      } finally RuntimeConfRegistration.unregister(entry)
     }
-    val semanticKey = "spark.sql.legacy.openivm.test.runtimeDefault"
-    var entry = SQLConf.buildConf(semanticKey).booleanConf.createWithDefault(false)
-    try {
-      val before = FullSourceSnapshot.settings(spark)
-      SQLConf.unregister(entry)
-      entry = SQLConf.buildConf(semanticKey).booleanConf.createWithDefault(true)
-      FullSourceSnapshot.settings(spark) should not be before
-    } finally SQLConf.unregister(entry)
   }
 
   it("normalizes only numeric vendor suffixes, not releases or prereleases") {

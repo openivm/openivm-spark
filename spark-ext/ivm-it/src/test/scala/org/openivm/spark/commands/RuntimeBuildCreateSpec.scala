@@ -10,7 +10,7 @@ import org.openivm.spark.common.rocksdb.StateSyncWriterLeaseSpec
 
 private[commands] object RuntimeBuildCreate {
   def main(args: Array[String]): Unit = {
-    val root = Paths.get(args(0))
+    val root  = Paths.get(args(0))
     val phase = args(1)
     require(org.apache.spark.SPARK_VERSION == args(2))
     SQLConf.buildConf("spark.sql.openivm.test.createUnsetDefault").stringConf.createWithDefault(phase)
@@ -26,7 +26,7 @@ private[commands] object RuntimeBuildCreate {
         spark.sql(s"INSERT INTO ${ColdCreateProof.source(root)} VALUES (9,true)").collect()
         val receipt = spark.sql(s"REFRESH MATERIALIZED VIEW ${ColdCreateProof.view}").head()
         require(receipt.getAs[String]("outcome") == "incremental_executed")
-        val actual = spark.table(ColdCreateProof.view)
+        val actual   = spark.table(ColdCreateProof.view)
         val expected = spark.sql(ColdCreateProof.query(root))
         require(actual.exceptAll(expected).count() == 0L && expected.exceptAll(actual).count() == 0L)
       } finally spark.stop()
@@ -38,12 +38,12 @@ private[commands] object RuntimeBuildCreate {
 class RuntimeBuildCreateSpec extends ColdCreateProofFixture {
   private def onBuild(directory: Path, version: String, phase: String): Unit = {
     val properties = new Properties()
-    val input = getClass.getClassLoader.getResourceAsStream("spark-version-info.properties")
+    val input      = getClass.getClassLoader.getResourceAsStream("spark-version-info.properties")
     try properties.load(input)
     finally input.close()
     properties.setProperty("version", version)
     val resources = Files.createDirectories(directory.resolve(phase))
-    val output = Files.newOutputStream(resources.resolve("spark-version-info.properties"))
+    val output    = Files.newOutputStream(resources.resolve("spark-version-info.properties"))
     try properties.store(output, null)
     finally output.close()
     val previous = System.getProperty("java.class.path")
@@ -54,7 +54,7 @@ class RuntimeBuildCreateSpec extends ColdCreateProofFixture {
 
   it("adopts an interrupted CREATE on another vendor build despite irrelevant default and sizing changes") {
     val directory = root("runtime-build")
-    val release = SparkRelease(org.apache.spark.SPARK_VERSION)
+    val release   = SparkRelease(org.apache.spark.SPARK_VERSION)
     onBuild(directory, release + ".101", "create")
     StateSyncWriterLeaseSpec.awaitExpiry(directory.resolve("sync"))
     onBuild(directory, release + ".202", "resume")
