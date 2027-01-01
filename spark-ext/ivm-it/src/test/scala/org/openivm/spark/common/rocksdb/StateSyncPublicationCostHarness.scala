@@ -140,7 +140,9 @@ class PublicationCostFileSystem extends RawLocalFileSystem {
   override def getFileStatus(f: Path): FileStatus = {
     statuses.incrementAndGet()
     pause(opMs / 2)
-    super.getFileStatus(f)
+    val s = super.getFileStatus(f)
+    // RawLocalFileSystem's lazy permissions require a file: URI when listFiles builds located statuses.
+    new FileStatus(s.getLen, s.isDirectory, s.getReplication, s.getBlockSize, s.getModificationTime, s.getPath)
   }
   override def listStatus(f: Path): Array[FileStatus] = {
     lists.incrementAndGet()
@@ -328,15 +330,16 @@ class StateSyncPublicationCostHarness extends IvmParitySpecBase("ss-cost") with 
         s""""read_bytes":${PublicationCostFileSystem.read.get() - read0}}"""
     // A new application's first publication, after the restore above.
     measured("first_after_restore", 1, 1)(sql(s"REFRESH MATERIALIZED VIEW ${view(1, 0)}"))
+    val budget = if (OpenIvmRocksDBMemory.enabled) Some(OpenIvmRocksDBMemory.capacityBytes) else None
     val summary =
       s"""{"label":"$label","ballast_mb":$ballastMb,"text_ballast":$textBallast,"depth":$depth,"width":$width,""" +
-        s""""rocksdb_memory_budget_bytes":${OpenIvmRocksDBMemory.capacityBytes},""" +
-        s""""rocksdb_cache_capacity_bytes":${OpenIvmRocksDBMemory.cacheCapacityBytes(
-            OpenIvmRocksDBMemory.capacityBytes
-          )},""" +
-        s""""rocksdb_write_buffer_capacity_bytes":${OpenIvmRocksDBMemory.writeBufferCapacityBytes(
-            OpenIvmRocksDBMemory.capacityBytes
-          )},""" +
+        s""""rocksdb_memory_budget_bytes":${budget.fold("null")(_.toString)},""" +
+        s""""rocksdb_cache_capacity_bytes":${budget
+            .map(OpenIvmRocksDBMemory.cacheCapacityBytes)
+            .fold("null")(_.toString)},""" +
+        s""""rocksdb_write_buffer_capacity_bytes":${budget
+            .map(OpenIvmRocksDBMemory.writeBufferCapacityBytes)
+            .fold("null")(_.toString)},""" +
         s""""state_root_bytes":${size(new File(state, "_openivm"))},"remote_bytes":${size(remote)},""" +
         s""""op_ms":${PublicationCostFileSystem.opMs},"mbps":${PublicationCostFileSystem.bytesPerSecond / 1000000d}}"""
     Files.write(
