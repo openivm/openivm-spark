@@ -17,14 +17,14 @@ class ClockDiffAdaptiveCdfSpec extends IvmParitySpecBase("clock-diff-adaptive") 
 
   override protected def sparkMaster: String = "local[2]"
   override protected def extraSparkConf: Map[String, String] = Map(
-    "spark.sql.shuffle.partitions"                       -> ShufflePartitions.toString,
-    "spark.sql.adaptive.enabled"                         -> "true",
-    "spark.sql.adaptive.coalescePartitions.enabled"      -> "true",
+    "spark.sql.shuffle.partitions"                           -> ShufflePartitions.toString,
+    "spark.sql.adaptive.enabled"                             -> "true",
+    "spark.sql.adaptive.coalescePartitions.enabled"          -> "true",
     "spark.sql.adaptive.coalescePartitions.parallelismFirst" -> "false",
-    "spark.sql.adaptive.advisoryPartitionSizeInBytes"     -> "67108864",
-    "spark.databricks.delta.snapshotPartitions"           -> "2",
-    FeatureGate.ProfileRefreshKey                        -> "true",
-    FeatureGate.StateSyncAsyncEnabledKey                 -> "false"
+    "spark.sql.adaptive.advisoryPartitionSizeInBytes"        -> "67108864",
+    "spark.databricks.delta.snapshotPartitions"              -> "2",
+    FeatureGate.ProfileRefreshKey                            -> "true",
+    FeatureGate.StateSyncAsyncEnabledKey                     -> "false"
   )
 
   private def peakTasks(run: => Unit): Long = {
@@ -51,23 +51,23 @@ class ClockDiffAdaptiveCdfSpec extends IvmParitySpecBase("clock-diff-adaptive") 
   private def check(regional: Boolean): Unit = {
     val prefix = if (regional) "cdac_region" else "cdac_whole"
     val source = s"${prefix}_source"
-    val view = s"${prefix}_mv"
+    val view   = s"${prefix}_mv"
     sql(s"CREATE TABLE $source(k BIGINT, v STRING) USING DELTA")
     sql(s"INSERT INTO $source SELECT IF(id % 7 = 0, NULL, id), concat('v', id) FROM range(1000)")
     sql(
       s"CREATE MATERIALIZED VIEW $view TBLPROPERTIES ('delta.enableDeletionVectors'='true') " +
         s"REFRESH POLICY INCREMENTAL STRICT AS SELECT * FROM $source"
     )
-    val meta = MvCatalog.lookup(spark, TableIdentifier(view, Some("default"))).get
+    val meta   = MvCatalog.lookup(spark, TableIdentifier(view, Some("default"))).get
     val before = DeltaTableVersion.requireLatest(spark, meta.location)
-    val prior = spark.read.format("delta").option("versionAsOf", before).load(meta.location)
+    val prior  = spark.read.format("delta").option("versionAsOf", before).load(meta.location)
     val fresh = prior
       .where(col("k").isNull || col("k") >= 8L)
       .withColumn("v", when(col("k") === 9L, lit("changed")).otherwise(col("v")))
       .unionByName(prior.where(col("k") === 11L))
 
     val expectedEvaluations = fresh.count()
-    val evaluations = spark.sparkContext.longAccumulator(s"$prefix-evaluations")
+    val evaluations         = spark.sparkContext.longAccumulator(s"$prefix-evaluations")
     val observed = fresh.queryExecution.toRdd.mapPartitions { rows =>
       rows.map { row =>
         evaluations.add(1L)
@@ -76,13 +76,13 @@ class ClockDiffAdaptiveCdfSpec extends IvmParitySpecBase("clock-diff-adaptive") 
     }
     val measured = StreamingDatasetAccess.fromInternalRows(spark, observed, fresh.schema)
     def write(stored: MvMetadata): Long = {
-      val profile = RefreshProfile.start(spark, s"default.$view", RefreshProfile.Mode.Refresh)
+      val profile   = RefreshProfile.start(spark, s"default.$view", RefreshProfile.Mode.Refresh)
       var completed = false
       try {
         val tasks = peakTasks {
           if (regional) {
             val output = measured.queryExecution.analyzed.output
-            val key = output.find(_.name == "k").get
+            val key    = output.find(_.name == "k").get
             val piece = ClockDelta.Piece(
               Or(IsNull(key), LessThan(key, Literal(20L))),
               Some("(v.`k` IS NULL OR v.`k` < 20)")
