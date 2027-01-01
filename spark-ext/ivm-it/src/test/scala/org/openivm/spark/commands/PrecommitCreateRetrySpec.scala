@@ -1,15 +1,17 @@
 package org.openivm.spark.commands
 
 import java.io.IOException
-import java.nio.file.{Path, Paths}
+import java.nio.file.{Files, Path, Paths}
 import java.util.UUID
 
 import org.apache.hadoop.fs.{Path => HadoopPath}
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.TableIdentifier
-import org.openivm.spark.common.{DeltaTableVersion, LakehouseRoots, MvCatalog}
+import org.openivm.spark.common.{DeltaTableVersion, FeatureGate, LakehouseRoots, MvCatalog}
 import org.openivm.spark.common.rocksdb.{OpenIvmStateSync, StateSyncWriterLeaseSpec}
 import org.openivm.spark.streaming.{StreamingDependencyWitness, StreamingPathFault, StreamingTableDefinition}
+
+import scala.jdk.CollectionConverters._
 
 private[commands] object PrecommitCreateStop {
   val source    = "default.pc781_source"
@@ -17,6 +19,16 @@ private[commands] object PrecommitCreateStop {
   val aggView   = "default.pc781_sum"
   val aggQuery  = s"SELECT k, count(*) AS copies, sum(v) AS total FROM $source GROUP BY k"
   val aggDdl    = s"CREATE MATERIALIZED VIEW IF NOT EXISTS $aggView REFRESH POLICY INCREMENTAL STRICT AS $aggQuery"
+  val skipDb    = "pcr765_raw"
+  val skipInput = s"$skipDb.source"
+  val skipView  = "default.pcr765_view"
+  val skipHash  = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  val skipQuery = s"SELECT v FROM $skipInput WHERE ok"
+  val skipDdl = s"CREATE MATERIALIZED VIEW IF NOT EXISTS $skipView " +
+    s"TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}'='$skipHash') REFRESH POLICY INCREMENTAL STRICT AS $skipQuery"
+  def skipLocation(spark: SparkSession): String =
+    MvCommandHelper.mvLocation(spark, TableIdentifier("pcr765_view", Some("default")))
+
   def setup(spark: SparkSession): Unit = {
     spark.sql(s"CREATE TABLE $source (k INT, v INT) USING DELTA TBLPROPERTIES ('delta.enableChangeDataFeed'='true')")
     spark.sql(s"INSERT INTO $source VALUES (1, 2)")
@@ -33,6 +45,20 @@ private[commands] object PrecommitCreateStop {
   def main(args: Array[String]): Unit = {
     val root  = Paths.get(args(0))
     val spark = ColdCreateProof.start(root, 0)
+    if (args.drop(1).sameElements(Array("skip"))) {
+      spark.conf.set(FeatureGate.DeltaInputsSkipChangeCommitsDatabasesKey, skipDb)
+      spark.sql(s"CREATE DATABASE $skipDb")
+      spark.sql(
+        s"CREATE TABLE $skipInput (v INT, ok BOOLEAN) USING DELTA TBLPROPERTIES ('delta.enableChangeDataFeed'='true')"
+      )
+      spark.sql(s"INSERT INTO $skipInput VALUES (7,true),(7,true),(8,false)")
+      OpenIvmStateSync.backupNow(spark)
+      val target = new HadoopPath(skipLocation(spark))
+      val fs     = target.getFileSystem(spark.sessionState.newHadoopConf()).asInstanceOf[CreateProofPublicationLocalFs]
+      CreateProofPublication.haltOnParquetBelow = Some(fs.pathToFile(target).toPath.toAbsolutePath.normalize())
+      spark.sql(skipDdl).collect()
+      throw new IllegalStateException("Skipped-input CREATE did not reach Parquet close")
+    }
     tables(spark, root)
     setup(spark)
     if (args.drop(1).sameElements(Array("owner"))) {
@@ -50,6 +76,53 @@ private[commands] object PrecommitCreateStop {
 
 class PrecommitCreateRetrySpec extends ColdCreateProofFixture {
   import PrecommitCreateStop._
+
+  it("rebuilds an identical skipped-input CREATE after the driver dies before Delta version zero") {
+    val directory = root("skip-precommit")
+    stopDriver(directory, "org.openivm.spark.commands.PrecommitCreateStop", "skip")
+    StateSyncWriterLeaseSpec.awaitExpiry(directory.resolve("sync"))
+    session(directory, 1) { spark =>
+      spark.conf.set(FeatureGate.DeltaInputsSkipChangeCommitsDatabasesKey, skipDb)
+      val target = new HadoopPath(skipLocation(spark))
+      val fs     = target.getFileSystem(spark.sessionState.newHadoopConf()).asInstanceOf[CreateProofPublicationLocalFs]
+      val path   = fs.pathToFile(target).toPath
+      val stream = Files.list(path)
+      val old =
+        try {
+          stream
+            .iterator()
+            .asScala
+            .filter(_.getFileName.toString.endsWith(".parquet"))
+            .map(file => file -> Files.readAllBytes(file).toSeq)
+            .toMap
+        } finally stream.close()
+      old.valuesIterator.exists(_.nonEmpty) shouldBe true
+      Files.exists(path.resolve("_delta_log/00000000000000000000.json")) shouldBe false
+      spark
+        .sql(s"SHOW OPENIVM REFRESH ELIGIBILITY $skipView EXPECT QUERY HASH '$skipHash'")
+        .head()
+        .getAs[String]("reason") shouldBe "registration_missing"
+      intercept[IllegalArgumentException](
+        spark.sql(skipDdl.replace("WHERE ok", "WHERE NOT ok")).collect()
+      ).getMessage should include("does not match an unfinished precommit declaration")
+      val foreign = Files.createFile(path.resolve("foreign.txt"))
+      try
+        intercept[IllegalArgumentException](spark.sql(skipDdl).collect()).getMessage should include(
+          "Unmarked skipped-input CREATE location"
+        )
+      finally Files.delete(foreign)
+      spark.catalog.tableExists(skipView) shouldBe false
+      spark.sql(skipDdl).collect()
+      val committed = DeltaTableVersion.requireSnapshot(spark, target.toString)
+      committed.version shouldBe 0L
+      committed.allFiles.collect().map(_.path).toSet.intersect(old.keySet.map(_.getFileName.toString)) shouldBe empty
+      old.foreach { case (file, bytes) => Files.readAllBytes(file).toSeq shouldBe bytes }
+      sameBag(spark.table(skipView), spark.sql(skipQuery))
+      spark.sql(s"INSERT INTO $skipInput VALUES (9,true)")
+      spark.sql(s"REFRESH MATERIALIZED VIEW $skipView").collect()
+      sameBag(spark.table(skipView), spark.sql(skipQuery))
+    }
+  }
 
   it("starts a fresh grouped load after a driver dies before the private CTAS commits") {
     val directory = root("backed-zero")

@@ -2715,6 +2715,11 @@ the original CREATE receipts are still required, and a child marker, another
 generation's owner, or an unfamiliar file prevents first certification.
 If a recorded CREATE attempt has lost its Delta history, its surviving files are
 kept and the retry refuses rather than treating them as an uncommitted load.
+For a skipped-input CREATE outside a managed Tables root, a reservation written
+before any data identifies the exact `CREATE IF NOT EXISTS` that may retry
+before the first Delta commit. The retry writes a fresh load without using or
+deleting any abandoned Parquet. Unmarked data, unexpected files, or evidence
+that the prior attempt reached commit preparation still cause refusal.
 Retiring a known Delta generation during DROP or replacement also retires its
 CREATE proofs while its identity remains readable. An empty proof directory
 left by that retirement is not evidence of a new interrupted CREATE.
