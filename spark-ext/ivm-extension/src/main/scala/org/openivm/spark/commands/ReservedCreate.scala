@@ -124,11 +124,14 @@ private[commands] object ReservedCreate {
     })
   }
 
+  def emptyTarget(spark: SparkSession, root: Path): Boolean =
+    uncommittedTarget(spark, root, allowData = false)
+
   def admissible(spark: SparkSession, name: TableIdentifier, path: String, declaration: => String): Boolean = {
     val root   = new Path(path)
     val marker = attempt(spark, name, path)
     val fs     = marker.getFileSystem(spark.sessionState.newHadoopConf())
-    if (!fs.exists(marker)) uncommittedTarget(spark, root, allowData = false)
+    if (!fs.exists(marker)) emptyTarget(spark, root)
     else matches(spark, marker, declaration.getBytes(UTF_8)) && uncommittedTarget(spark, root, allowData = true)
   }
 

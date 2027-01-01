@@ -24615,12 +24615,6 @@ case class DropMaterializedViewCommand(
             case None if ifExists =>
               outcome = "drop_missing_ignored"
               reclaimInterruptedCreates(spark, name)
-              Seq(name, MvCatalog.qualifiedName(spark, name)).distinct.foreach { view =>
-                if (LakehouseRoots.managedTablesRoot(spark, view.database).isEmpty)
-                  Seq(view, dataTableId(view)).foreach { data =>
-                    ReservedCreate.forgetAttempt(spark, view, mvLocation(spark, data))
-                  }
-              }
               OpenIvmStateSync.retryDropBackup(spark)
             case None =>
               // A table or view that isn't a materialized view needs its own DROP.

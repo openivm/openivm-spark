@@ -132,6 +132,10 @@ class SkipListedDuplicateRecoverySpec extends IvmParitySpecBase("skip-listed-dup
     }
     val original = bytes(foreign)
     newDriver()
+    val eligibility = sql(s"SHOW OPENIVM REFRESH ELIGIBILITY $view EXPECT QUERY HASH '$Hash'").head()
+    eligibility.getAs[String]("reason") shouldBe "registration_missing"
+    sql(s"DROP MATERIALIZED VIEW IF EXISTS $view")
+    DeltaLog.forTable(spark, dest).update().version shouldBe -1L
     sql(s"INSERT INTO $src VALUES (8)")
     val changed = intercept[Exception](cine(view, src, Hash.reverse))
     Iterator.iterate[Throwable](changed)(_.getCause).takeWhile(_ != null).exists { cause =>
