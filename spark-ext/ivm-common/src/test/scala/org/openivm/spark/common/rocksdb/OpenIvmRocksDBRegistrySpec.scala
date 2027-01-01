@@ -1518,7 +1518,7 @@ class OpenIvmRocksDBRegistrySpec extends AnyFunSpec with BeforeAndAfterEach with
         MvCatalog.upsert(f.spark, first)
         OpenIvmStateSync.backupNow(f.spark)
         val path  = OpenIvmStatePaths.sourceDependencyDbPath(f.spark, sources.last)
-        val db    = OpenIvmRocksDBRegistry.getOrOpen(f.spark, path, Seq.empty)
+        val db    = OpenIvmRocksDBRegistry.getOrOpen(f.spark, path, OpenIvmStatePaths.SourceDependencyColumnFamilies)
         val saved = new File(newDir("lineage-reverse"), "checkpoint")
         if (shape == "uncommitted") db.setBeforeSyncWalHookForTesting(() => db.checkpointTo(saved.toPath))
         else db.checkpointTo(saved.toPath)
@@ -1575,12 +1575,15 @@ class OpenIvmRocksDBRegistrySpec extends AnyFunSpec with BeforeAndAfterEach with
         val other = sourceSharingMeta(2, "new")
         MvCatalog.upsert(f.spark, first)
         OpenIvmStateSync.backupNow(f.spark)
-        val store =
-          if (kind == "dependency") OpenIvmStatePaths.sourceDependencyDbPath(f.spark, SourceSharingSource)
-          else OpenIvmStatePaths.perMvDbPath(f.spark, first.name.unquotedString)
+        val (store, families) =
+          if (kind == "dependency")
+            OpenIvmStatePaths.sourceDependencyDbPath(f.spark, SourceSharingSource) ->
+              OpenIvmStatePaths.SourceDependencyColumnFamilies
+          else
+            OpenIvmStatePaths.perMvDbPath(f.spark, first.name.unquotedString) -> OpenIvmStatePaths.PerMvColumnFamilies
         val live  = new File(store)
         val older = new File(newDir("native-old"), "checkpoint")
-        OpenIvmRocksDBRegistry.getOrOpen(f.spark, store, Seq.empty).checkpointTo(older.toPath)
+        OpenIvmRocksDBRegistry.getOrOpen(f.spark, store, families).checkpointTo(older.toPath)
         if (kind == "dependency") MvCatalog.upsert(f.spark, other)
         else MvCatalog.updateProperties(f.spark, first.name, other.properties)
         OpenIvmStateSync.backupNow(f.spark)

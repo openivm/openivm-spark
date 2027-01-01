@@ -24,16 +24,10 @@ class AnyRowsLimitEligibilitySpec extends AnyRowsLimitFixture("any-rows-limit-el
   }
 
   it("distinguishes a measured refill from a metadata-only cut and verifies membership at both versions") {
-    val src  = new Source("arle_evidence")
-    val view = "arle_evidence_mv"
-    val json = new ObjectMapper()
-    def evidence = RefreshProfileCatalog
-      .scanAll(spark)
-      .filter(_.stepName == RefreshEvidence.StepName)
-      .sortBy(_.profileTimestamp.getTime)
-      .map(r => json.readTree(r.detail))
-      .filter(_.path("view").asText().split('.').last == view)
-      .last
+    val src      = new Source("arle_evidence")
+    val view     = "arle_evidence_mv"
+    val json     = new ObjectMapper()
+    def evidence = json.readTree(RefreshProfileCatalog.latestEvidence(spark, s"default.$view").get.detail)
     def verify(at: String): Unit = {
       val row = sql(s"VERIFY MATERIALIZED VIEW $view AT REFRESH '$at'").head()
       withClue(row.toString) {

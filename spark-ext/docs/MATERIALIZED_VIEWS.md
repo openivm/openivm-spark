@@ -769,7 +769,9 @@ The check is conservative. Apart from placement and catalog options below,
 the incremental digest excludes execution tuning (`spark.sql.adaptive.*`,
 `spark.sql.autoBroadcastJoinThreshold`, `spark.sql.optimizer.runtime*`),
 `spark.sql.shuffle.partitions` and `spark.sql.files.{openCostInBytes,
-maxPartitionBytes,minPartitionNum,maxPartitionNum}`. It also omits
+maxPartitionBytes,minPartitionNum,maxPartitionNum}`. Spark's file writer
+uses `spark.sql.files.maxRecordsPerFile` only to rotate output files, so
+changing that limit does not require rebuilding rows. The digest also omits
 `spark.sql.optimizer.expressionProjectionCandidateLimit`: Spark uses it to
 bound alias candidates for output ordering and partitioning, not to compute
 row values. For query-specific exclusions, the initial load and repair plans must both
@@ -2475,8 +2477,23 @@ An identical CDF-mode CREATE can also finish an initial load after a driver dies
 between its Delta commit and catalog publication. Before committing, OpenIVM
 durably records the declaration and execution settings, table identity, source
 cut, transaction identity, planned actions, and preceding commit hashes. A cold
-retry verifies that evidence and keeps the original rows, Delta ID and version,
-and input frontier; it does not rerun the query to choose another result. Adoption with
+retry of a non-reserved or already-certified load verifies that evidence and
+keeps the original rows, Delta ID and version,
+and input frontier; it does not rerun the query to choose another result.
+
+Uncertified reserved skip-listed first loads retain their separate recovery contract: the
+original declaration must prove its reservation intent, generation and complete
+file inventory before rebuilding its own unpublished, unclaimed load. The
+general staged proof does not authorize adopting those rows before certification.
+After certification, adoption also requires the reserved generation's native
+ownership witness; missing or partial final proofs never authorize a rebuild.
+
+For ordinary inputs that were replaced or redefined, the existing stale-load
+rebuild remains available: a separate precommit receipt must prove the same
+declaration, analysis namespace, settings and committed load before ownership checks can discard
+that unclaimed, uncertified generation. Row changes alone do not trigger this
+rebuild. A changed declaration cannot use this receipt to discard the old load.
+Adoption with
 missing or different evidence, a different declaration, or a changed target fails closed
 with `OPENIVM_CREATE_NOT_ADOPTED`. A client query hash alone never replaces this
 proof. Older interrupted loads without the precommit proof retain their existing
@@ -2488,6 +2505,9 @@ final proof can fall back only to the exact matching durable precommit evidence.
 A complete mismatched final proof still refuses.
 If a recorded CREATE attempt has lost its Delta history, its surviving files are
 kept and the retry refuses rather than treating them as an uncommitted load.
+Retiring a known Delta generation during DROP or replacement also retires its
+CREATE proofs while its identity remains readable. An empty proof directory
+left by that retirement is not evidence of a new interrupted CREATE.
 
 State synchronization's existing reclamation rules remain separate: a plain
 `CREATE` or `CREATE OR REPLACE` with a changed declaration can discard an
