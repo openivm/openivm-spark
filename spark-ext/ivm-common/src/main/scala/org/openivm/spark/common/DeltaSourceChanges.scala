@@ -835,6 +835,20 @@ object DeltaSourceChanges {
   private[spark] val AdaptiveFileSize = "delta.targetFileSize.adaptive"
   private[spark] val CheckpointPolicy = "delta.checkpointpolicy"
 
+  private val PublicationReceiptProperties =
+    Set("generation", "version", "commit", "refreshId", "originalVersion", "reason")
+      .map("openivm.publication." + _)
+
+  private[spark] def isPublicationReceipt(key: String): Boolean = PublicationReceiptProperties(key)
+
+  // A publication receipt records provenance, not a change to the source's reader contract.
+  private[spark] def neutralPublicationMetadata(before: Metadata, after: Metadata): Boolean = {
+    def contract(m: Metadata) = m.copy(configuration = m.configuration.filterNot { case (key, _) =>
+      isPublicationReceipt(key)
+    })
+    contract(before) == contract(after)
+  }
+
   // Each governs retention, checkpoint/statistics layout, future write behavior, or file layout. None changes the
   // values in a version; a file continues to decode under the same logical schema.
   private[spark] val ReadNeutralProperties: Set[String] = Set(
@@ -1145,10 +1159,12 @@ object DeltaSourceChanges {
           case m: Metadata => compatible(base, m) && bindings(base) == bindings(m)
           case _           => false
         }
-      case Seq(_) =>
+      case Seq(operation) =>
         allowProperties && actions.size == 2 && actions.exists {
-          case m: Metadata => commentsOnly(base, m) || read.exists(unreadColumnsOnly(base, m, _))
-          case _           => false
+          case m: Metadata =>
+            (operation == "WRITE" && neutralPublicationMetadata(base, m)) ||
+            commentsOnly(base, m) || read.exists(unreadColumnsOnly(base, m, _))
+          case _ => false
         }
       case _ => false
     }
