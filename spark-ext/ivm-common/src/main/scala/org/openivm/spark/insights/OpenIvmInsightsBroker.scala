@@ -98,6 +98,7 @@ object OpenIvmInsightsBroker {
     var executing: Boolean                               = false
     var requestStatus: Option[String]                    = None
     var endingStatus: Option[String]                     = None
+    var released: Boolean                                = false
     var degradation: Option[Degradation]                 = None
     var mvQueryHashDecision: Option[MvQueryHashDecision] = None
     var managedOperationOwned: Boolean                   = false
@@ -276,7 +277,6 @@ object OpenIvmInsightsBroker {
       endedAt: Long
   ): Unit =
     app.synchronized {
-      // RELEASE may have dropped the capture, and a new request may use its ID.
       if (app.captures.get(capture.requestId).contains(capture)) {
         val requestId           = capture.requestId
         val requestedStatus     = if (succeeded) RequestStatus.Succeeded else RequestStatus.Failed
@@ -332,7 +332,7 @@ object OpenIvmInsightsBroker {
             terminal = Some(true)
           )
         )
-        ()
+        if (capture.released) drop(app, capture)
       }
     }
 
@@ -389,13 +389,18 @@ object OpenIvmInsightsBroker {
             FailureCode.CaptureNotTerminal,
             s"request '$requestId' must be ended before release"
           )
-          if (capture.requestStatus.isEmpty) app.requestMetrics.discard(requestId)
-          app.captures.remove(requestId)
-          app.retainedEvents -= capture.events.size.toLong
-          app.retainedBytes -= capture.retainedBytes
+          // Events of a request that is still ending carry only its ID, so the ID stays taken until they arrived.
+          if (capture.requestStatus.isEmpty) capture.released = true
+          else drop(app, capture)
         }
       }
     }
+  }
+
+  private def drop(app: Application, capture: Capture): Unit = {
+    app.captures.remove(capture.requestId)
+    app.retainedEvents -= capture.events.size.toLong
+    app.retainedBytes -= capture.retainedBytes
   }
 
   def page(
@@ -419,7 +424,7 @@ object OpenIvmInsightsBroker {
     Option(Applications.get(spark.sparkContext.applicationId))
       .flatMap { app =>
         app.synchronized {
-          app.captures.get(requestId).map { capture =>
+          app.captures.get(requestId).filterNot(_.released).map { capture =>
             val remaining = capture.events.iterator.filter(_.sequence > afterSequence).toVector
             val events    = remaining.take(maxEvents)
             val next      = events.lastOption.map(_.sequence).getOrElse(afterSequence)
@@ -540,7 +545,7 @@ object OpenIvmInsightsBroker {
           app.synchronized {
             app.captures.get(id).map { capture =>
               requireCondition(
-                capture.requestStatus.isEmpty,
+                capture.requestStatus.orElse(capture.endingStatus).isEmpty,
                 FailureCode.ActiveCaptureRequired,
                 "the explicit annotation request has already ended"
               )

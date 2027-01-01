@@ -275,8 +275,7 @@ private[commands] object ExactTextCdf {
       case _ => None
     }
 
-  val ClockedGroupRowsProperty  = "_ivm_clocked_group_rows_proven_v1"
-  private val CreateGroupOrigin = "create:"
+  val ClockedGroupRowsProperty = "_ivm_clocked_group_rows_proven_v1"
 
   // The same physical input versions can represent different retained bags or different clock ticks.
   final class ClockedWindow(
@@ -285,8 +284,7 @@ private[commands] object ExactTextCdf {
       inputs: CdfCreateSnapshots.Captured,
       clock: String,
       subscription: Option[String] = None,
-      durableGroups: Boolean = false,
-      definition: Option[LogicalPlan] = None
+      durableGroups: Boolean = false
   ) {
     private val key = Key(
       meta.location,
@@ -310,7 +308,7 @@ private[commands] object ExactTextCdf {
 
     def warmKnown: Boolean = !supportsGroupedEvidence && known
 
-    private def groupedDigest(head: Snapshot, version: Long, origin: String): Option[String] = Try {
+    private def groupedDigest(head: Snapshot, version: Long): Option[String] = Try {
       val conf = spark.sessionState.conf
       require(
         supportsGroupedEvidence && key.id == head.metadata.id && !conf.ignoreMissingFiles && !conf.ignoreCorruptFiles
@@ -320,9 +318,8 @@ private[commands] object ExactTextCdf {
         target <- SourceHistory.recordTarget(head, version).values.headOption
         history = SourceHistory.record(spark, inputs)
         if history.size == groupedSources.size
-        views <- definition.flatMap(RefreshEvidence.viewDefinitions)
       } yield MaintenanceBuild.sha256(
-        Seq(origin + ClockedGroupRowsProperty, build, meta.location, key.id, meta.querySql, views, clock, target) ++
+        Seq(ClockedGroupRowsProperty, build, meta.location, key.id, meta.querySql, clock, target) ++
           groupedSources.flatMap(s =>
             Seq(
               s.name,
@@ -336,24 +333,15 @@ private[commands] object ExactTextCdf {
       )
     }.toOption.flatten
 
-    def groupedEvidence(head: Snapshot, fromCreate: Boolean = false): Option[(String, String)] = {
-      val origin = if (fromCreate) CreateGroupOrigin else ""
-      groupedDigest(head, head.version, origin)
-        .map(d => ClockedGroupRowsProperty -> s"$origin${key.id}@${head.version}:$d")
-    }
+    def groupedEvidence(head: Snapshot): Option[(String, String)] =
+      groupedDigest(head, head.version).map(d => ClockedGroupRowsProperty -> s"${key.id}@${head.version}:$d")
 
     def groupedRecorded(head: Snapshot): Boolean =
-      meta.properties.get(ClockedGroupRowsProperty).exists { proof =>
-        val origin = if (proof.startsWith(CreateGroupOrigin)) CreateGroupOrigin else ""
-        proof.stripPrefix(origin) match {
-          case Proven(id, version, digest) if id == key.id && version.toLong <= meta.lastVersion =>
-            val recorded = version.toLong
-            if (origin.nonEmpty && (recorded != 0L || meta.lastVersion != recorded || head.version != recorded)) false
-            else
-              groupedDigest(head, recorded, origin).contains(digest) &&
-              Try(DeltaInputRefresh.provesMaintenance(head.deltaLog, recorded, head)).getOrElse(false)
-          case _ => false
-        }
+      meta.properties.get(ClockedGroupRowsProperty).exists {
+        case Proven(id, version, digest) if id == key.id && version.toLong <= meta.lastVersion =>
+          groupedDigest(head, version.toLong).contains(digest) &&
+          Try(DeltaInputRefresh.provesMaintenance(head.deltaLog, version.toLong, head)).getOrElse(false)
+        case _ => false
       }
   }
 

@@ -159,7 +159,7 @@ private[commands] object FullSourceSnapshot {
       scopePlan: LogicalPlan,
       legacy: Boolean,
       semantic: Boolean = false
-  ): Iterator[(String, String, Boolean, (Boolean, Boolean))] = {
+  ): Iterator[(String, String, Boolean)] = {
     val conf    = spark.sessionState.conf
     val ignored = ignoredBy(spark, Seq(clockPlan, scopePlan))
     val raw =
@@ -198,11 +198,7 @@ private[commands] object FullSourceSnapshot {
         def digest(ignoreStyle: Boolean) =
           settingsDigest(version, input, ignoreStyle, ignorePartitionSizing = false)
         val clock = digest(ignoreClockStyle)
-        val flags = (
-          input.get(corrupt).fold(conf.ignoreCorruptFiles)(_.equalsIgnoreCase("true")),
-          input.get(missing).fold(conf.ignoreMissingFiles)(_.equalsIgnoreCase("true"))
-        )
-        (clock, if (ignoreScopeStyle == ignoreClockStyle) clock else digest(ignoreScopeStyle), wasLenient, flags)
+        (clock, if (ignoreScopeStyle == ignoreClockStyle) clock else digest(ignoreScopeStyle), wasLenient)
       }
   }
 

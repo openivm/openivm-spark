@@ -213,7 +213,11 @@ its acknowledgement, it validates the existing declaration and destination
 but leaves rows and metadata unchanged for REFRESH to recover. The MV's
 committed state can be ahead of publication, never use an unacknowledged cut
 as a source. A committed publication records its cursor atomically with the
-rows; an idle refresh advances only metadata. Row-local changes use signed
+rows. An ordinary idle refresh leaves the public table's version, files and
+receipt unchanged when its current version is exactly the recorded receipt
+and the acknowledged backing cut has not advanced. Identity, schema and
+catalog guards still run; foreign commits and unfinished publications retain
+their recovery checks. Row-local changes use signed
 backing images when available; deletes use deletion vectors where supported
 or rewrite touched files. Signed projection replacements and publication deletes
 can skip files using known partition values or supported Delta statistics.
@@ -1760,7 +1764,10 @@ Its keys must have an exact type: not `FLOAT` or `DOUBLE`, a collated string
 or a nested type. For the first two kinds, one `MERGE` inserts each new key,
 replaces a stored winner that an appended row ranks before, and adds the
 appended counts, sums and extremes to a stored group. A key whose row the
-appends don't change keeps it. With deletion vectors, which views use by
+appends don't change keeps it. When a key is `sha2(to_json(struct(...)), 256)`
+and the view also outputs an integer field of that struct as is, such as the
+event time, the `MERGE` reads only files whose statistics can hold the appended
+rows' values of that column (#804). With deletion vectors, which views use by
 default, it also keeps its file, so the view's change feed holds only rows that
 changed. For a target of at most 16 MiB, a merge with a proven update uses
 copy-on-write unless the session explicitly configures Delta's merge vectors. This avoids
@@ -3627,12 +3634,6 @@ the first grouped refresh. The proof is specific to the build, target version,
 input identities and versions, query, clock and subscription state. Reused or
 recovered loads do not establish it.
 
-For eligible clocked groups over pinned Delta snapshots, CREATE also saves the
-proof with the source cursors, so a new driver can reuse it. The CREATE proof
-requires the original Delta table at version zero; even a row-preserving target
-commit takes the existing check path. A proof saved by a later refresh can
-survive a verified row-preserving maintenance suffix.
-
 For a direct DOUBLE-valued `SUM` or `AVG`, the proof bounds summation roundoff
 by the group's non-null count and sum of absolute inputs. The rounding evidence
 and expected public row come from the same evaluation: pruning a sibling
@@ -4480,6 +4481,16 @@ Set `spark.openivm.refresh.windowTupleSlice.enabled=false` to replace every
 partition the per-column scope reaches again.
 
 ## Refresh timing
+
+Plain-table publishers record `publish` around the complete publication, including
+receipt validation and catalog work. Its `publish_read`, `publish_write` and
+`publish_commit` intervals cover net-change materialization and row location,
+Parquet/deletion-vector writes, and the Delta commit including its synchronous
+hooks, respectively. A phase can have several intervals; sum those with the same
+name, but do not add them to their enclosing `publish` interval. Time not covered
+by these inner intervals remains visible in `publish`. An unchanged receipt has
+no write or commit interval. Each observed interval includes its monotonic start,
+duration and success/failure status.
 
 With `spark.openivm.profile.refresh=true` and synchronous remote backup enabled,
 `SHOW OPENIVM REFRESH PROFILE` includes `state_backup` for the required durable state backup, `after_query_span`

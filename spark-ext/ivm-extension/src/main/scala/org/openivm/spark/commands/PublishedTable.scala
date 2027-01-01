@@ -501,6 +501,11 @@ private[commands] object PublishedTable {
       if (retake && declaration.exists(_.ifNotExists) && !props.contains(InitialCut)) return
       val previous = if (attached && !retake) state(Cut).toLong else -1L
       require(previous <= source.version, "Published cut is ahead of the restored view")
+      if (
+        !creating && !rebuild && attached && !retake && previous == source.version &&
+        state.get(Receipt).contains(head.version.toString) &&
+        !((replaces(props) || emptyStart) && props.contains(InitialCut))
+      ) return
       if (!creating || !attached || retake || previous != source.version) {
         val stamp = Map(
           Owner   -> owner,
@@ -575,8 +580,9 @@ private[commands] object PublishedTable {
           }
           replaceable(spark, meta, head, retired)
         }
-        val version =
+        val version = RefreshProfile.timeObservedActiveStep("publish_commit") {
           txn.commit(actions, DeltaOperations.Write(SaveMode.Overwrite, Some(txn.metadata.partitionColumns)))
+        }
         CommandConcurrencyInjection.publicationCommit(committed = true)
         require(version == head.version + 1L, "Publication version changed during commit")
         spark.catalog.refreshByPath(path)
@@ -597,12 +603,13 @@ private[commands] object PublishedTable {
     }
   }
 
-  def write(txn: OptimisticTransaction, rows: DataFrame): Seq[Action] = {
-    val options = txn.metadata.configuration.get("delta.parquet.vorder.enabled").map { enabled =>
-      new DeltaOptions(Map("parquet.vorder.enabled" -> enabled), rows.sparkSession.sessionState.conf)
+  def write(txn: OptimisticTransaction, rows: DataFrame): Seq[Action] =
+    RefreshProfile.timeObservedActiveStep("publish_write") {
+      val options = txn.metadata.configuration.get("delta.parquet.vorder.enabled").map { enabled =>
+        new DeltaOptions(Map("parquet.vorder.enabled" -> enabled), rows.sparkSession.sessionState.conf)
+      }
+      txn.writeFiles(rows, options)
     }
-    txn.writeFiles(rows, options)
-  }
 
   def replace(txn: OptimisticTransaction, rows: => DataFrame): Seq[Action] = {
     DeltaLog.assertRemovable(txn.snapshot)
