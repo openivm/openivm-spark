@@ -9333,7 +9333,7 @@ case class RefreshMaterializedViewCommand(
       }
       // In async mode the same publication ordering holds in the background.
       val garbage = RefreshProfile.timeObservedActiveStep("gc_prepare") {
-        OpenIvmGarbageCollector.prepareForRefresh(spark)
+        OpenIvmGarbageCollector.prepareForCommand(spark)
       }
       val ranges = staleRanges
       staleRanges = Vector.empty

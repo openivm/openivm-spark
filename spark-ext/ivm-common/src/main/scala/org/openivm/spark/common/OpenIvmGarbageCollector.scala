@@ -3,14 +3,14 @@ package org.openivm.spark.common
 import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.{FileStatus, FileSystem, Path}
 import org.apache.spark.sql.SparkSession
-import org.openivm.spark.common.rocksdb.OpenIvmStateBarrier
+import org.openivm.spark.common.rocksdb.{OpenIvmStateBarrier, OpenIvmStateSync}
 import org.openivm.spark.insights.OpenIvmInsightJson
 import org.openivm.spark.telemetry.{BoundedTelemetryQueue, BoundedTelemetryRuntime, OpenIvmExecutionSpan}
 import org.slf4j.LoggerFactory
 
 import java.time.Instant
-import java.util.concurrent.{ConcurrentHashMap, ExecutorService, Executors}
-import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.{ConcurrentHashMap, ExecutorService, Executors, TimeUnit}
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicLong}
 import scala.util.control.NonFatal
 
 /**
@@ -87,8 +87,11 @@ object OpenIvmGarbageCollector {
 
   private[openivm] def resetTelemetryOfferForTesting(): Unit = telemetryOffer = defaultTelemetryOffer
 
-  private val lastSweepMs                                         = new AtomicLong(0L)
-  private[openivm] def setSweepClockForTesting(value: Long): Unit = lastSweepMs.set(value)
+  private val lastSweepMs = new AtomicLong(0L)
+  private[openivm] def setSweepClockForTesting(value: Long): Unit = {
+    lastSweepMs.set(value)
+    warmupFinishedNs = None
+  }
 
   private val executor: ExecutorService = Executors.newSingleThreadExecutor { runnable =>
     val thread = new Thread(runnable, "openivm-gc")
@@ -100,10 +103,45 @@ object OpenIvmGarbageCollector {
   def prepare(spark: SparkSession): Option[Plan] = prepareCandidates(spark, sweepDue = true)._1
 
   // The tracked state generation at which a refresh's plan last left nothing to delete, by state root.
-  private val idleGenerations = new ConcurrentHashMap[String, java.lang.Long]()
-  private val catalogScans    = new AtomicLong()
+  private val idleGenerations            = new ConcurrentHashMap[String, java.lang.Long]()
+  private val catalogScans               = new AtomicLong()
+  private val warmingUp                  = new AtomicBoolean()
+  private val WarmupRetryNanos           = TimeUnit.MINUTES.toNanos(10)
+  @volatile private var warmupFinishedNs = Option.empty[Long]
+  @volatile private[openivm] var beforeCatalogScanForTesting: () => Unit = () => ()
 
   private[openivm] def catalogScanCountForTesting: Long = catalogScans.get()
+  private[openivm] def warmupRunningForTesting: Boolean = warmingUp.get()
+
+  def prepareForCommand(spark: SparkSession): Option[Plan] =
+    if (!FeatureGate.gcEnabled(spark)) None
+    else if (lastSweepMs.get() != 0L) prepareForRefresh(spark)
+    else {
+      if (warmingUp.compareAndSet(false, true)) {
+        if (warmupFinishedNs.exists(at => System.nanoTime() - at < WarmupRetryNanos))
+          warmingUp.set(false)
+        else executor.execute(() => warmup(spark))
+      }
+      None
+    }
+
+  private def warmup(spark: SparkSession): Unit =
+    try {
+      if (!spark.sparkContext.isStopped && lastSweepMs.get() == 0L) {
+        val binding = OpenIvmStateSync.publicationBinding(spark)
+        prepare(spark).filter(_.stagingUnchanged()).foreach { plan =>
+          // A command's earlier publication may not cover a tombstone found by this later scan.
+          OpenIvmStateSync.backupNowBound(spark, binding)
+          require(OpenIvmStateSync.publicationBinding(spark) == binding, "GC state-sync binding changed")
+          collect(spark, Some(plan))
+        }
+      }
+    } catch {
+      case NonFatal(error) => log.warn(s"openivm gc: initial collection deferred: $error")
+    } finally {
+      warmupFinishedNs = Some(System.nanoTime())
+      warmingUp.set(false)
+    }
 
   /** A refresh may omit the entire plan, but must never hand collect incomplete references.
     * If a sweep becomes due after an idle preflight, a later refresh will plan it instead. While no durable change
@@ -147,6 +185,7 @@ object OpenIvmGarbageCollector {
         val scanStartedMs    = System.currentTimeMillis()
         planned = StagingCatalog.garbageCollectionPaths(spark, sweepDue).map { stagingPaths =>
           catalogScans.incrementAndGet()
+          beforeCatalogScanForTesting()
           val metadataReferences = MvCatalog
             .list(spark)
             .iterator
@@ -237,7 +276,7 @@ object OpenIvmGarbageCollector {
       if (removed.nonEmpty) log.info(s"openivm gc: deleted ${removed.size} consumed staging location(s)")
       val now  = System.currentTimeMillis()
       val last = lastSweepMs.get()
-      if (isSweepDue(spark, now, last) && lastSweepMs.compareAndSet(last, now)) {
+      if (isSweepDue(spark, now, last) && candidates.stagingUnchanged() && lastSweepMs.compareAndSet(last, now)) {
         val sweep = Sweep(
           spark.sessionState.newHadoopConf(),
           new Path(LakehouseRoots.workRoot(spark)),
