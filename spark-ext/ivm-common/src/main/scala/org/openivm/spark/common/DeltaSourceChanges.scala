@@ -1075,6 +1075,16 @@ object DeltaSourceChanges {
     contract(before) == contract(after)
   }
 
+  /** [[neutralMetadata]] for a view's own table, whose contract keeps every source-only property, the checkpoint policy
+    * included: the two differ only in read-neutral properties.
+    */
+  private[spark] def neutralTargetMetadata(before: Metadata, after: Metadata): Boolean = {
+    def contract(m: Metadata) = m.copy(configuration = m.configuration.filterNot { case (key, _) =>
+      ReadNeutralProperties(key.toLowerCase(Locale.ROOT))
+    })
+    contract(before) == contract(after)
+  }
+
   /** Whether one commit after metadata `base` keeps the same row bag: a `dataChange=false` OPTIMIZE whose metadata
     * differs only in read-neutral properties, VACUUM START or END, a refresh's seal, or (with `allowProperties`) a
     * property-only SET or UNSET TBLPROPERTIES that keeps the read contract and the openivm bindings. A clock may use
