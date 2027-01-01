@@ -106,7 +106,9 @@ private[commands] object ReservedCreate {
     }
     val leftovers = keep.map { file =>
       RewriteLineage.sha256Utf8(
-        json.writeValueAsString(Array("keep", file.getPath.toString, file.getLen.toString, file.getModificationTime.toString))
+        json.writeValueAsString(
+          Array("keep", file.getPath.toString, file.getLen.toString, file.getModificationTime.toString)
+        )
       )
     }
     RewriteLineage.sha256Utf8((hashes ++ leftovers).sorted.mkString).getBytes(UTF_8)
@@ -203,8 +205,9 @@ private[commands] object ReservedCreate {
         uncommittedTarget(spark, log.dataPath, allowData = retry),
       s"Unmarked skipped-input CREATE location: $path"
     )
-    val keep = if (retry) looseFiles(log.dataPath.getFileSystem(spark.sessionState.newHadoopConf()), log.dataPath, Set.empty)
-    else Nil
+    val keep =
+      if (retry) looseFiles(log.dataPath.getFileSystem(spark.sessionState.newHadoopConf()), log.dataPath, Set.empty)
+      else Nil
     if (!retry) StreamingTableMetadata.writeNewAtomically(markerFs, marker, declaration.getBytes(UTF_8))
     val token    = properties(CreateCommitReceipt.TokenKey)
     val id       = UUID.randomUUID().toString
@@ -322,9 +325,8 @@ private[commands] object ReservedCreate {
     val keep = looseFiles(fs, root, files.keySet)
     require(matches(spark, filesPath(marker), filesDigest(actions, keep)), s"Reserved CREATE files changed at $root")
     val keepFiles = keep.map(_.getPath).toSet
-    val keepDirs = keepFiles.flatMap(file =>
-      Iterator.iterate(file.getParent)(_.getParent).takeWhile(p => p != null && p != root)
-    )
+    val keepDirs =
+      keepFiles.flatMap(file => Iterator.iterate(file.getParent)(_.getParent).takeWhile(p => p != null && p != root))
     val crc = new Path(log, "00000000000000000000.crc")
     require(checksumOwned(spark, crc, original.tableId, txns.head), "Foreign version-zero Delta checksum")
     val known = files.keySet ++ Set(new Path(log, "00000000000000000000.json"), crc)
