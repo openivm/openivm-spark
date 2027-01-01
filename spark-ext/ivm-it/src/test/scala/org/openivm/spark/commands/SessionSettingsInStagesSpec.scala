@@ -27,6 +27,16 @@ class SessionSettingsInStagesSpec extends IvmParitySpecBase("session-settings-in
     finally saved.foreach { case (key, value) => value.fold(spark.conf.unset(key))(spark.conf.set(key, _)) }
   }
 
+  it("builds a key filter of one size in stages that see different size limits") {
+    under(limit -> "1024", adaptive -> "true") {
+      val keys  = spark.range(0, 5000, 1, 4).selectExpr("id AS k").queryExecution.analyzed
+      val bloom = KeyFilter.aggregate(spark.sessionState.conf, new XxHash64(keys.output), Some(5000L), Some(65536L))
+      val built = Aggregate(Nil, Seq(Alias(bloom.toAggregateExpression(), "f")()), keys)
+      // Read outside a SQL execution, the first stage sees Spark's default limit and the last one the session's.
+      StreamingDatasetAccess.ofRows(spark, built).queryExecution.toRdd.map(_.copy()).collect().length shouldBe 1
+    }
+  }
+
   Seq("true", "false").foreach { aqe =>
     it(s"merges a filter's two stages under a session that changes its size limit (adaptive $aqe)") {
       under(limit -> "1024", adaptive -> aqe) {

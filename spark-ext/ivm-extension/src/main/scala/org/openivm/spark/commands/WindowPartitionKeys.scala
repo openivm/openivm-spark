@@ -8,7 +8,6 @@ import org.apache.spark.sql.catalyst.expressions.aggregate.{
   AggregateExpression,
   AnyValue,
   Average,
-  BloomFilterAggregate,
   Complete,
   Count,
   First,
@@ -1113,8 +1112,9 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
             term -> key
         }
         filterable(keys).filter(_ => pairs.nonEmpty).fold[LogicalPlan](j) { count =>
-          val bits  = BloomFilter.create(count, 0.03).bitSize()
-          val bloom = new BloomFilterAggregate(new XxHash64(pairs.map(_._2)), Literal(count), Literal(bits))
+          val bits = BloomFilter.create(count, 0.03).bitSize()
+          val bloom =
+            KeyFilter.aggregate(spark.sessionState.conf, new XxHash64(pairs.map(_._2)), Some(count), Some(bits))
           val built = Aggregate(Nil, Seq(Alias(bloom.toAggregateExpression(), "openivm_key_filter")()), keys)
           j.copy(left = Filter(BloomFilterMightContain(ScalarSubquery(built), new XxHash64(pairs.map(_._1))), input))
         }
