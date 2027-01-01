@@ -43,19 +43,21 @@ def compile_driver(line):
     classes = HERE / f"classes-{line}"
     classes.mkdir(exist_ok=True)
     cp = ":".join([str(HERE / f"jars/final-{line}.jar")] + jars)
+    javac = str(Path(java(line)).with_name("javac"))
+    subprocess.run([javac, "-cp", cp, "-d", str(classes), str(HERE / "FaultLocalFs.java")], check=True)
     subprocess.run([java(line), "-cp", ":".join(compiler), "scala.tools.nsc.Main", "-classpath", cp,
                     "-d", str(classes), str(HERE / "DriverHunt.scala")], check=True)
     (HERE / f"classpath-{line}.txt").write_text(":".join(jars))
 
 
-def driver(root, epoch, mode, build, line, seed, fmt, views, threads, kill):
+def driver(root, epoch, mode, build, line, seed, fmt, views, threads, kill, fault="none"):
     root.mkdir(parents=True, exist_ok=True)
     event_path = root / f"events-{epoch}.jsonl"
     log_path = root / f"driver-{epoch}.log"
     cp = ":".join([str(HERE / f"classes-{line}"), str(HERE / f"jars/{build}-{line}.jar"),
                    (HERE / f"classpath-{line}.txt").read_text()])
     opts = [p[2:] for p in (REPO / "spark-ext/.sbtopts").read_text().splitlines() if p.startswith("-J--")]
-    cmd = [java(line), "-Xmx12g", "-XX:ActiveProcessorCount=12", *opts, "-cp", cp,
+    cmd = [java(line), "-Xmx12g", "-XX:ActiveProcessorCount=12", f"-Dhunt.fault={fault}", *opts, "-cp", cp,
            "org.openivm.spark.commands.DriverHunt", str(root), str(epoch), mode, str(seed), fmt, str(views), str(threads)]
     rng = random.Random(seed)
     chosen = rng.randint(1, 12)
@@ -76,6 +78,8 @@ def driver(root, epoch, mode, build, line, seed, fmt, views, threads, kill):
                         pass  # The live writer may not have completed its last line.
             if kill == "barrier" and any(e["kind"] == "barrier" for e in events):
                 deadline = time.monotonic()
+            if kill == "fault" and (root / f"fault-{epoch}.txt").exists():
+                deadline = time.monotonic()
             if kill == "random" and deadline is None:
                 ready = next((i for i, e in enumerate(events) if e["kind"] == "ready"), None)
                 if ready is not None and sum(e["kind"] == "sql_begin" for e in events[ready:]) >= chosen:
@@ -91,13 +95,19 @@ def driver(root, epoch, mode, build, line, seed, fmt, views, threads, kill):
             time.sleep(0.2)
         receipt["exit"] = proc.wait()
     (root / f"receipt-{epoch}.json").write_text(json.dumps(receipt, indent=2))
+    sync = root / "sync"
+    if sync.exists():
+        files = [p for p in sync.rglob("*") if p.is_file()]
+        (root / f"storage-{epoch}.json").write_text(json.dumps({
+            "files": len(files), "bytes": sum(p.stat().st_size for p in files),
+            "names": sorted(str(p.relative_to(sync)) for p in files)}, indent=2))
     print(json.dumps(receipt), flush=True)
     return receipt
 
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("action", choices=["compile", "control", "campaign"])
+    p.add_argument("action", choices=["compile", "control", "campaign", "faults"])
     p.add_argument("--line", default="4.1")
     p.add_argument("--build", default="final")
     p.add_argument("--format", default="v2")
@@ -105,15 +115,16 @@ def main():
     p.add_argument("--views", type=int, default=30)
     p.add_argument("--threads", type=int, default=8)
     p.add_argument("--rounds", type=int, default=100)
+    p.add_argument("--resume", action="store_true")
     a = p.parse_args()
     if a.action == "compile":
         compile_driver(a.line)
         return
     root = HERE / f"runs/{a.action}-{a.build}-{a.line}-{a.format}-{a.seed}"
-    if (root / "active.json").exists():
+    if (root / "active.json").exists() and not a.resume:
         raise SystemExit(f"Existing campaign receipt requires reconciliation: {root}")
-    def run(epoch, mode, kill, seed):
-        return driver(root, epoch, mode, a.build, a.line, seed, a.format, a.views, a.threads, kill)
+    def run(epoch, mode, kill, seed, fault="none"):
+        return driver(root, epoch, mode, a.build, a.line, seed, a.format, a.views, a.threads, kill, fault)
     if a.action == "control":
         first = run(0, "control-create", "barrier", a.seed)
         if not first.get("killed"):
@@ -126,7 +137,27 @@ def main():
         (root / "summary.json").write_text(json.dumps(summary, indent=2))
         print(json.dumps(summary), flush=True)
         return
+    if a.action == "faults":
+        base = run(0, "recover", "none", a.seed)
+        if base["exit"]:
+            raise SystemExit("Fault campaign baseline failed")
+        cases = ["upload-kill", "partial", "timeout-after", "503", "old-listing", "refresh-stop", "restore-kill"]
+        for n, fault in enumerate(cases):
+            mode = "refresh-stop" if fault == "refresh-stop" else "build"
+            kill = "barrier" if fault == "refresh-stop" else ("fault" if fault.endswith("-kill") else "none")
+            first = run(1+2*n, mode, kill, a.seed+n, fault)
+            if kill != "none" and not first.get("killed"):
+                raise SystemExit(f"Requested fault boundary not reached: {fault}")
+            time.sleep(4)
+            recovery = run(2+2*n, "recover", "none", a.seed+n)
+            print(json.dumps({"fault": fault, "injected": (root / f"fault-{1+2*n}.txt").exists(),
+                              "recovered_exact": recovery["exit"] == 0}), flush=True)
+            if recovery["exit"]:
+                return
+        return
     for n in range(a.rounds):
+        if (HERE / "stop-after-round").exists():
+            return
         first = run(2*n, "build", "random", a.seed+n)
         if not first.get("killed"):
             raise SystemExit("Build ended before requested random kill; inspect receipt")

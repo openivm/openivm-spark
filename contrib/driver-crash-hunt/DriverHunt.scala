@@ -3,7 +3,7 @@ package org.openivm.spark.commands
 import java.nio.charset.StandardCharsets.UTF_8
 import java.nio.file.{Files, Path, Paths, StandardOpenOption}
 import java.util.concurrent.{Callable, Executors, TimeUnit}
-import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicReference}
 import org.apache.spark.sql.{DataFrame, SparkSession}
 import org.apache.spark.sql.functions.{col, hex}
 import org.apache.spark.sql.types.StringType
@@ -59,12 +59,17 @@ object DriverHunt {
     val threads = if (args.length > 6) args(6).toInt else 8
     Files.createDirectories(root)
     events = root.resolve(s"events-$epoch.jsonl")
+    System.setProperty("hunt.sync", root.resolve("sync").toString)
+    System.setProperty("hunt.faultReceipt", root.resolve(s"fault-$epoch.txt").toString)
+    System.setProperty("hunt.armed", (System.getProperty("hunt.fault", "") == "restore-kill").toString)
     event("starting", s"$mode seed=$seed format=$format views=$count")
     val s = SparkSession.builder().master(s"local[$threads]").appName("driver-crash-hunt")
       .config("spark.sql.extensions", "io.delta.sql.DeltaSparkSessionExtension,org.openivm.spark.OpenIvmSparkExtensions")
       .config("spark.sql.catalog.spark_catalog", "org.apache.spark.sql.delta.catalog.DeltaCatalog")
       .config("spark.sql.catalogImplementation", "hive")
       .config("spark.hadoop.javax.jdo.option.ConnectionURL", s"jdbc:derby:;databaseName=$root/metastore;create=true")
+      .config("spark.hadoop.fs.file.impl", "org.openivm.spark.hunt.FaultLocalFs")
+      .config("spark.hadoop.fs.file.impl.disable.cache", "true")
       .config("spark.sql.warehouse.dir", root.resolve("warehouse").toString)
       .config("spark.ui.enabled", "false")
       .config("spark.sql.shuffle.partitions", "2")
@@ -104,7 +109,11 @@ object DriverHunt {
           event("success", mode)
         }
       } else {
-        runBuild(s, root, mode, seed, count, threads)
+        if (mode == "refresh-stop") {
+          CommandConcurrencyInjection.withBeforeRefreshFinalize(pause("refresh_delta_committed")) {
+            runBuild(s, root, mode, seed, count, threads)
+          }
+        } else runBuild(s, root, mode, seed, count, threads)
       }
     } catch {
       case t: Throwable =>
@@ -153,6 +162,7 @@ object DriverHunt {
       Files.write(root.resolve("initialized"), Array[Byte](1))
     }
     event("ready", mode)
+    System.setProperty("hunt.armed", "true")
     val pool = Executors.newFixedThreadPool(threads)
     def batch(vs: Seq[View], refresh: Boolean): Unit = {
       val tasks = vs.map(v => pool.submit(new Callable[Unit] {
@@ -168,6 +178,7 @@ object DriverHunt {
     // Existing tables must be admitted while their takeover snapshot still matches.
     batch(top.filter(_.published), refresh = false)
     val writing = new AtomicBoolean(mode != "recover")
+    val sourceError = new AtomicReference[Throwable]()
     val mutation = new Thread(new Runnable {
       override def run(): Unit = {
         val session = s.newSession()
@@ -180,7 +191,7 @@ object DriverHunt {
             n += 1
             Thread.sleep(2000)
           } catch {
-            case t: Throwable => event("source_failure", t.toString); writing.set(false); throw t
+            case t: Throwable => event("source_failure", t.toString); sourceError.set(t); writing.set(false)
           }
         }
       }
@@ -191,6 +202,7 @@ object DriverHunt {
       batch(children, refresh = true)
       writing.set(false)
       mutation.join()
+      if (sourceError.get() != null) throw sourceError.get()
       event("source_frozen", seed.toString)
       batch(top, refresh = true)
       batch(children, refresh = true)
