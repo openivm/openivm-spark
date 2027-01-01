@@ -716,7 +716,17 @@ object DeltaSourceChanges {
       else {
         val commit    = info.getOrElse(throw new IllegalStateException(s"Missing Delta commit info at $version"))
         val operation = operationName(commit)
+        val publication = !skip && operation == "WRITE" && entries.exists {
+          case m: Metadata =>
+            compatible(current, m, readColumns) &&
+            m.configuration.get("openivm.publication.commit").contains(version.toString) &&
+            Seq("generation", "version", "refreshId").forall { key =>
+              m.configuration.get("openivm.publication." + key).exists(_.nonEmpty)
+            }
+          case _ => false
+        }
         val overwrite = !managed && version > 0L && isOverwrite(commit) &&
+          !publication &&
           files.size == added.size && tombstones.size == removed.size &&
           wholeSource(current, commit, skip, before, removed, added, reviewAmbiguous(version))
         if (overwrite) reset(operation, before)

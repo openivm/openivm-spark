@@ -86,6 +86,41 @@ class DeltaSourceChangesSpec extends AnyFunSpec with BeforeAndAfterAll with Matc
   }
 
   describe("DeltaSourceChanges") {
+    it("replays exact partial publications but refuses unstamped or stale-receipt unscoped overwrites") {
+      val table = create("publication", cdf = true)
+      spark.sql(s"INSERT INTO $table VALUES (1,'a')")
+      spark.sql(s"INSERT INTO $table VALUES (2,'b')")
+      val source = log(table)
+      val txn    = source.startTransaction(None, None)
+      val receipt = Map(
+        "openivm.publication.generation" -> source.update().metadata.id,
+        "openivm.publication.version"    -> "1",
+        "openivm.publication.commit"     -> "3",
+        "openivm.publication.refreshId"  -> "partial-publication"
+      )
+      txn.updateMetadata(txn.metadata.copy(configuration = txn.metadata.configuration ++ receipt))
+      val operation = DeltaOperations.Write(org.apache.spark.sql.SaveMode.Overwrite, Some(Nil))
+      txn.commit(txn.writeFiles(spark.sql("SELECT 3 AS id, 'c' AS v")), operation)
+      Seq("log", "cdf").foreach { mode =>
+        val changes = plan(table, 2, 3, mode)
+        changes.overwrites shouldBe empty
+        assertChanges(changes, "(3,'c','insert',3L)")
+        intercept[IllegalArgumentException](plan(table, 2, 3, mode, skip = true)).getMessage should include(
+          "Incomplete unscoped Delta overwrite"
+        )
+      }
+      Seq(false, true).foreach { restamp =>
+        val next = source.startTransaction(None, None)
+        if (restamp) next.updateMetadata(next.metadata.copy(configuration = next.metadata.configuration ++ receipt))
+        val version = next.commit(next.writeFiles(spark.sql("SELECT 4 AS id, 'd' AS v")), operation)
+        Seq("log", "cdf").foreach { mode =>
+          intercept[IllegalArgumentException](plan(table, version - 1, version, mode)).getMessage should include(
+            "Incomplete unscoped Delta overwrite"
+          )
+        }
+      }
+    }
+
     it("skips a mixed MERGE atomically but keeps duplicate appends and business tombstones in both modes") {
       val table = create("mixed", cdf = true)
       spark.sql(s"INSERT INTO $table VALUES (1,'old'),(2,'copy'),(2,'copy')")

@@ -118,6 +118,9 @@ A concurrent destination change refuses the commit. Schema/type/location checks
 and other-publisher ownership still refuse; the default remains parity-only.
 Existing STRICT consumers, including clocked views, consume a takeover's proven
 row changes; its publication reason is a receipt, not a change to the table contract.
+Exact log/CDF readers also replay partial publications when joined to skip-listed
+inputs, preserving those inputs' accepted rows. This requires the publication's
+own commit receipt; inherited or stale receipt metadata is not proof.
 Read-neutral Delta settings, including Fabric V-Order and statistics settings,
 do not change that proof. Missing change history or other metadata changes still require the reported
 one-time `REFRESH MATERIALIZED VIEW ... FULL` recovery before incremental refresh resumes.

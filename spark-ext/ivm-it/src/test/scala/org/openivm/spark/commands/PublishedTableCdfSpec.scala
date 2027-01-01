@@ -317,6 +317,63 @@ class PublishedTableCdfSpec extends IvmParitySpecBase("published-table") with Cd
     }
   }
 
+  it("replays partial publications beside retained skip-listed inputs without resetting their accepted rows") {
+    Seq("log", "cdf").foreach { mode =>
+      val input    = s"pub_mixed_${mode}_src"
+      val out      = s"pub_mixed_${mode}_out"
+      val view     = s"pub_mixed_${mode}_mv"
+      val retained = s"pub_mixed_${mode}_retained"
+      val accepted = s"pub_mixed_${mode}_accepted"
+      val query    = s"SELECT k,v,d FROM $input"
+      val hash     = "0123456789abcdef0123456789abcdef"
+      sql(s"CREATE TABLE $input(k INT,v INT,d DATE) USING DELTA")
+      sql(s"INSERT INTO $input VALUES (1,4,current_date()),(2,5,current_date()),(3,6,current_date())")
+      sql(s"CREATE TABLE $retained(k INT,w INT) USING DELTA")
+      sql(s"INSERT INTO $retained VALUES (1,10),(2,20),(3,30)")
+      sql(s"CREATE TABLE $accepted USING DELTA AS SELECT * FROM $retained")
+      sql(publish(view, out, query, ",'openivm.publish.replace'='true'"))
+      if (mode == "cdf")
+        sql(s"ALTER TABLE $out SET TBLPROPERTIES ('delta.enableChangeDataFeed'='true')")
+      val readers = Seq("" -> "plain", "WHERE p.d <= current_date()" -> "clocked").map { case (filter, suffix) =>
+        val name = s"pub_mixed_${mode}_$suffix"
+        def body(left: String, right: String) =
+          s"SELECT p.k,SUM(p.v*r.w) AS total FROM $left p JOIN $right r ON p.k=r.k $filter GROUP BY p.k"
+        val definition = body(
+          s"$out WITH ('changeFeedMode'='$mode','skipChangeCommits'='false')",
+          s"$retained WITH ('changeFeedMode'='$mode','skipChangeCommits'='true')"
+        )
+        sql(
+          s"CREATE MATERIALIZED VIEW $name TBLPROPERTIES ('dbt.fabricspark.materialized_view.query_hash'='$hash') REFRESH POLICY INCREMENTAL STRICT AS $definition"
+        )
+        name -> body(out, accepted)
+      }
+      def consume(changed: Boolean = true, outcome: String = "incremental_executed"): Unit = readers.foreach {
+        case (name, expected) =>
+          val before  = mvDataVersion(name)
+          val receipt = sql(s"REFRESH MATERIALIZED VIEW $name EXPECT QUERY HASH '$hash' IF EXISTS").head()
+          if (changed) receipt.getAs[String]("outcome") shouldBe outcome
+          else mvDataVersion(name) shouldBe before
+          assertMvCorrect(name, expected)
+      }
+      sql(s"INSERT INTO $input VALUES (1,7,current_date()),(1,8,current_date())")
+      Seq(retained, accepted).foreach(t => sql(s"INSERT INTO $t VALUES (1,11)"))
+      refreshMv(view)
+      consume()
+      sql(s"UPDATE $input SET v=v+2 WHERE k=1")
+      sql(s"DELETE FROM $input WHERE k=2")
+      sql(s"UPDATE $retained SET w=999 WHERE k=1")
+      sql(s"DELETE FROM $retained WHERE k=3")
+      refreshMv(view)
+      consume()
+      sql(s"INSERT OVERWRITE TABLE $out SELECT 99 AS k,99 AS v,current_date() AS d")
+      sql(s"INSERT INTO $input VALUES (3,8,current_date())")
+      refreshMv(view)
+      consume(outcome = "correctness_repair_executed")
+      refreshMv(view)
+      consume(changed = false)
+    }
+  }
+
   it("#177 fences an independent writer before advancing the publisher") {
     sql("CREATE TABLE pub177_racesrc(k INT) USING DELTA")
     sql("INSERT INTO pub177_racesrc VALUES (1)")
