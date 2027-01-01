@@ -118,7 +118,9 @@ Repeat the identical CREATE IF NOT EXISTS to finish publication before REFRESH.
 Each takeover records `openivm.publication.originalVersion` for Delta RESTORE
 (subject to retention) and `openivm.publication.reason=replace_takeover`.
 A concurrent destination change refuses the commit. Schema/type/location checks
-and other-publisher ownership still refuse; the default remains parity-only.
+and a still-registered publisher's ownership still refuse; the default remains parity-only.
+After an OpenIVM DROP, a new CREATE with `openivm.publish.replace=true` may
+reclaim the retained table when its previous generation is no longer registered.
 Existing STRICT consumers, including clocked views, consume a takeover's proven
 row changes; its publication reason is a receipt, not a change to the table contract.
 Exact log/CDF readers also replay partial publications when joined to skip-listed

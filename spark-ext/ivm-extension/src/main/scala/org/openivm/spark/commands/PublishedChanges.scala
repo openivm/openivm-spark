@@ -3,7 +3,7 @@ package org.openivm.spark.commands
 import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.{DataFrame, SparkSession}
 import org.apache.spark.sql.delta.{DeltaLog, OptimisticTransaction, Snapshot}
-import org.apache.spark.sql.delta.actions.Action
+import org.apache.spark.sql.delta.actions.{Action, AddCDCFile}
 import org.apache.spark.sql.delta.commands.DeletionVectorUtils
 import org.apache.spark.sql.delta.commands.cdc.CDCReader
 import org.apache.spark.sql.expressions.Window
@@ -26,12 +26,15 @@ private[commands] object PublishedChanges {
       previous: Long,
       txn: OptimisticTransaction,
       schema: StructType,
-      rows: => DataFrame
+      rows: => DataFrame,
+      exactFeed: Boolean = false
   ): Seq[Action] = {
     if (previous >= 0L && DeltaInputRefresh.provesMaintenance(source.deltaLog, previous, source)) return Nil
     val reserved = Set(File, Position, SignColumn, "_metadata", "_change_type")
-    if (!RecomputeDiff.supports(schema) || schema.exists(f => reserved.exists(_.equalsIgnoreCase(f.name))))
+    if (!RecomputeDiff.supports(schema) || schema.exists(f => reserved.exists(_.equalsIgnoreCase(f.name)))) {
+      require(!exactFeed, "Cannot preserve exact publication changes for this schema")
       return PublishedTable.replace(txn, rows)
+    }
     val head        = txn.snapshot
     lazy val stored = LocatedReplace.read(spark, head.deltaLog.dataPath.toString, head)
     val signed =
@@ -94,8 +97,17 @@ private[commands] object PublishedChanges {
             paths(new Path(head.deltaLog.dataPath, new Path(java.net.URI.create(f.path))).toUri.getPath)
           )
           require(paths.nonEmpty && paths.size == touched.size, "Cannot locate published rows")
-          val existing = head.deltaLog.createDataFrame(head, touched, isStreaming = false)
-          touched.map(_.remove) ++ txn.writeFiles(NetProjection.replacement(existing, net))
+          val existing    = head.deltaLog.createDataFrame(head, touched, isStreaming = false)
+          val replacement = NetProjection.replacement(existing, net)
+          val written = if (exactFeed && CDCReader.isCDCEnabledOnTable(head.metadata, spark)) {
+            val changeType = CDCReader.CDC_TYPE_COLUMN_NAME
+            val actions = txn.writeFiles(
+              replacement.withColumn(changeType, lit(null).cast("string")).unionByName(NetProjection.images(net))
+            )
+            require(actions.exists(_.isInstanceOf[AddCDCFile]), "Missing publication change files")
+            actions
+          } else txn.writeFiles(replacement)
+          touched.map(_.remove) ++ written
         }
       }
     } finally net.unpersist()

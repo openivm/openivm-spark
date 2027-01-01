@@ -1,5 +1,8 @@
 package org.openivm.spark.commands
 
+import java.io.IOException
+import java.nio.file.{Files, Paths}
+
 import org.apache.spark.sql.delta.Snapshot
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.delta.actions.{AddFile, RemoveFile}
@@ -444,6 +447,62 @@ class PublishedTableCdfSpec extends IvmParitySpecBase("published-table") with Cd
     intercept[IllegalArgumentException](refreshMv("pub177_racemv")).getMessage should include("outside OpenIVM")
     meta("pub177_racemv") shouldBe before
     assertMvCorrect("pub177_race", "SELECT * FROM VALUES(1),(99) AS t(k)")
+  }
+
+  it("#791 reclaims multiple CASCADE-retired publishers after maintenance, with only logical CDF changes") {
+    val root    = "pub791_cascade"
+    val first   = "pub791_first"
+    val second  = "pub791_second"
+    val left    = "pub791_left"
+    val right   = "pub791_right"
+    val replace = ",'openivm.publish.replace'='true'"
+    val body    = s"SELECT k,v FROM $root"
+    val changed = s"SELECT k,CASE WHEN k=2 THEN v+1 ELSE v END AS v FROM $root"
+    sql("CREATE TABLE pub791_src USING DELTA AS SELECT * FROM VALUES (1,10),(2,20),(3,30) AS t(k,v)")
+    sql(s"CREATE MATERIALIZED VIEW $root AS SELECT k,v FROM pub791_src")
+    sql(publish(first, left, body, replace))
+    sql(publish(second, right, body, replace))
+    sql(s"ALTER TABLE $right SET TBLPROPERTIES ('delta.enableChangeDataFeed'='true')")
+    val owned = head(right)
+    intercept[IllegalArgumentException](sql(publish("pub791_rival", right, body, replace))).getMessage should include(
+      "another publisher"
+    )
+    head(right).version shouldBe owned.version
+
+    sql(s"DROP MATERIALIZED VIEW $root CASCADE").collect().map(_.getString(0).split("\\.").last).toSet shouldBe
+      Set(first, second)
+    sql(s"OPTIMIZE $right")
+    sql(s"VACUUM $right RETAIN 168 HOURS")
+    val beforeLeft  = head(left)
+    val beforeRight = head(right)
+    sql(s"CREATE MATERIALIZED VIEW $root AS SELECT k,v FROM pub791_src")
+    intercept[IllegalArgumentException](sql(adopt("pub791_without_optin", right, body))).getMessage should include(
+      "original unowned Delta UUID@version"
+    )
+    head(right).version shouldBe beforeRight.version
+
+    val unreadable = Paths.get(warehouseDir).resolve("_openivm/mvs/pub791_unreadable/rocksdb")
+    Files.createDirectories(unreadable)
+    try
+      intercept[IOException](sql(publish("pub791_unproven", right, body, replace))).getMessage should include(
+        "Cannot read MV registration"
+      )
+    finally { Files.delete(unreadable); Files.delete(unreadable.getParent) }
+    head(right).version shouldBe beforeRight.version
+
+    sql(publish(first, left, body, replace))
+    sql(publish(second, right, changed, replace))
+    head(left).metadata.id shouldBe beforeLeft.metadata.id
+    head(left).allFiles.collect().toSet shouldBe beforeLeft.allFiles.collect().toSet
+    head(right).metadata.id shouldBe beforeRight.metadata.id
+    assertMvCorrect(left, body)
+    assertMvCorrect(right, changed)
+    val changes = sql(s"SELECT k,v,_change_type FROM table_changes('$right', ${head(right).version})")
+    changes.createOrReplaceTempView("pub791_exact_changes")
+    assertMvCorrect(
+      "pub791_exact_changes",
+      "SELECT * FROM VALUES (2,20,'delete'),(2,21,'insert') AS t(k,v,_change_type)"
+    )
   }
 
   it("#746 replaces foreign publication rows only with permanent opt-in and fences a racing writer") {
