@@ -1,7 +1,15 @@
+package org.apache.spark.internal.config {
+  object RuntimeConfigEntries {
+    def remove(key: String): Unit = { ConfigEntry.knownConfigs.remove(key); () }
+  }
+}
+
 package org.apache.spark.sql.internal.openivm {
   object RuntimeConfRegistration {
-    def unregister(entry: org.apache.spark.internal.config.ConfigEntry[_]): Unit =
+    def unregister(entry: org.apache.spark.internal.config.ConfigEntry[_]): Unit = {
       org.apache.spark.sql.internal.SQLConf.unregister(entry)
+      org.apache.spark.internal.config.RuntimeConfigEntries.remove(entry.key)
+    }
   }
 }
 
@@ -13,6 +21,7 @@ package org.openivm.spark.commands {
   import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
   class RuntimeSettingsFingerprintSpec extends IvmParitySpecBase("runtime-settings-fingerprint") with CdfMode {
+    private val hash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
     it("ignores new and changed unset defaults and physical settings without changing incremental rows") {
       sql("CREATE TABLE rsf_input (k INT, v BIGINT, day DATE) USING DELTA")
       sql("INSERT INTO rsf_input VALUES (1,10,current_date()),(1,20,current_date())")
@@ -25,7 +34,10 @@ package org.openivm.spark.commands {
       var entry      = SQLConf.buildConf(defaultKey).stringConf.createWithDefault("first")
       try {
         queries.foreach { case (view, query) =>
-          sql(s"CREATE MATERIALIZED VIEW $view REFRESH POLICY INCREMENTAL STRICT AS $query")
+          sql(
+            s"CREATE MATERIALIZED VIEW $view TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}'='$hash') " +
+              s"REFRESH POLICY INCREMENTAL STRICT AS $query"
+          )
         }
         val before = FullSourceSnapshot.settings(spark)
         RuntimeConfRegistration.unregister(entry)
@@ -39,7 +51,9 @@ package org.openivm.spark.commands {
             FullSourceSnapshot.settings(spark) shouldBe before
             sql("INSERT INTO rsf_input VALUES (2,30,current_date())")
             queries.foreach { case (view, query) =>
-              sql(s"REFRESH MATERIALIZED VIEW $view").head().getAs[String]("outcome") shouldBe "incremental_executed"
+              sql(s"REFRESH MATERIALIZED VIEW $view EXPECT QUERY HASH '$hash' IF EXISTS")
+                .head()
+                .getAs[String]("outcome") shouldBe "incremental_executed"
               assertMvCorrect(view, query)
             }
           }

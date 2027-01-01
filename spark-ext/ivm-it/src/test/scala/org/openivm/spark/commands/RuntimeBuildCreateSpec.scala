@@ -24,7 +24,12 @@ private[commands] object RuntimeBuildCreate {
         spark.sql(ColdCreateProof.declaration(root)).collect()
         require(DeltaTableVersion.requireSnapshot(spark, barrier.get(0)).metadata.id == barrier.get(1))
         spark.sql(s"INSERT INTO ${ColdCreateProof.source(root)} VALUES (9,true)").collect()
-        val receipt = spark.sql(s"REFRESH MATERIALIZED VIEW ${ColdCreateProof.view}").head()
+        val receipt = spark
+          .sql(
+            s"REFRESH MATERIALIZED VIEW ${ColdCreateProof.view} " +
+              "EXPECT QUERY HASH 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' IF EXISTS"
+          )
+          .head()
         require(receipt.getAs[String]("outcome") == "incremental_executed")
         val actual   = spark.table(ColdCreateProof.view)
         val expected = spark.sql(ColdCreateProof.query(root))

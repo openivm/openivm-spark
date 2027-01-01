@@ -191,6 +191,7 @@ private[spark] object SqlSettingsDigestInput {
     "legacy.sizeOfNull",
     "legacy.skipTypeValidationOnAlterPartition",
     "legacy.statisticalAggregate",
+    "legacy.timeParserPolicy",
     "legacy.storeAnalyzedPlanForView",
     "legacy.truncateForEmptyRegexSplit",
     "legacy.typeCoercion.datetimeToString.enabled",
