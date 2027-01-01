@@ -625,7 +625,10 @@ private[commands] object ClockedCdf {
           if plan.publishesWhole && agedNames.isEmpty && !conf.ignoreMissingFiles && !conf.ignoreCorruptFiles &&
             !meta.properties.get(TieOrder.DependentKey).contains("true") && !RepairLimit.returnsFloatSums(plan.frozen)
           costs = new RepairLimit.Costs(meta, load)
-          first = (proofDue || costs.repairCostsMore) && PublishedChanges.acceptsSlice(current, rows)
+          first = (proofDue || costs.repairCostsMore(RepairLimit.CalendarUnknownMs)) && PublishedChanges.acceptsSlice(
+            current,
+            rows
+          )
           _ = profile.appendStep(
             "window_repair_limit",
             s"decision=${if (first) "compute_first" else "repair"};${costs.detail};proof_due=$proofDue",

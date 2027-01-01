@@ -15080,14 +15080,15 @@ case class RefreshMaterializedViewCommand(
                 batch.startVersionExclusive
               )
             } yield source.metadata.id
-            val cost = Some(
-              if (update.step == ClockedCdf.WholeStep) RepairLimit.ComputeMsProperty else RepairLimit.RepairMsProperty
-            ).filter(_ => program.plan.publishesWhole && RepairLimit.of(spark, meta).nonEmpty)
             var started = 0L
             return applyBoundedCdf(
               cdfChangeBatches,
               update.step,
-              program.state ++ cost.map(_ -> ((System.nanoTime() - started) / 1000000L).toString),
+              program.state ++ (
+                if (program.plan.publishesWhole)
+                  RepairLimit.measured(spark, meta, update.step == ClockedCdf.WholeStep, started)
+                else Map.empty
+              ),
               repaired = update.repaired()
             )(calendarSource.fold { started = System.nanoTime(); update.write() } { id =>
               RefreshCommitEvidence.calendarWrite(
@@ -15553,8 +15554,8 @@ case class RefreshMaterializedViewCommand(
           .map(plan => org.apache.spark.sql.openivm.StreamingDatasetAccess.ofRows(spark, plan) -> target)
       }
 
-      // A small view over large inputs is computed once and compared, whichever writer its repair would have used.
-      def computeFirst: Option[(Long, DataFrame, StructType)] =
+      // Computed once and compared, whichever writer the repair would have used.
+      def computeFirst: Option[(String, DataFrame, StructType)] =
         if (
           meta.refreshType != RefreshTypeCode.WindowPartition || !requireCommittedCut || meta.usesBackingDataTable ||
           filteredBackingCascade || policyChange.nonEmpty || preparedSourceAdvance.nonEmpty ||
@@ -15570,19 +15571,24 @@ case class RefreshMaterializedViewCommand(
         ) None
         else
           for {
-            loadMs <- RepairLimit.computeFirst(
+            costs <- RepairLimit.computeFirst(
               spark,
               meta,
               DeltaTableVersion.deltaLogOption(spark, meta.location).map(_.update().sizeInBytes)
             )
             if RepairLimit.repeatable(meta, signedPlan)
             if Try(WindowPartitionKeys.requireSettings(spark, meta, scopeQuery)).isSuccess
-            (rows, target) <- recomputeDiffPlan(s"load_ms=$loadMs")
-          } yield (loadMs, rows, target)
+            (rows, target) <- recomputeDiffPlan(costs)
+          } yield (costs, rows, target)
       computeFirst match {
-        case Some((loadMs, rows, target)) =>
-          profile.appendStep("window_repair_limit", s"decision=compute_first;load_ms=$loadMs", 0L)
-          return applyBoundedCdf(cdfChangeBatches, "window_recompute_diff") {
+        case Some((costs, rows, target)) =>
+          profile.appendStep("window_repair_limit", s"decision=compute_first;$costs", 0L)
+          val started = System.nanoTime()
+          return applyBoundedCdf(
+            cdfChangeBatches,
+            "window_recompute_diff",
+            RepairLimit.measured(spark, meta, whole = true, started)
+          ) {
             withSessionConf(
               spark,
               Map(
@@ -15681,8 +15687,13 @@ case class RefreshMaterializedViewCommand(
           if (strictGroup || strictDistinctUnion) "group_recompute_keys"
           else if (strictLookup) "left_join_affected_keys"
           else WindowPartitionKeys.Step
+        val started = System.nanoTime()
         try
-          applyBoundedCdf(cdfChangeBatches, reason) {
+          applyBoundedCdf(
+            cdfChangeBatches,
+            reason,
+            if (partitionedWindow) RepairLimit.measured(spark, meta, whole = false, started) else Map.empty
+          ) {
             WindowPartitionKeys.refresh(
               spark,
               meta,
