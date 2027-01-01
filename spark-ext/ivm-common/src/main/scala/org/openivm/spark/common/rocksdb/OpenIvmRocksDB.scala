@@ -1268,7 +1268,7 @@ final class OpenIvmRocksDB(
       catch {
         case interrupted: InterruptedException =>
           Thread.currentThread().interrupt()
-          throw OpenIvmStateLockedException.operationTimeout(normalizedDbPath, conf.lockTimeoutMs, interrupted)
+          throw OpenIvmStateLockedException.busy(normalizedDbPath, conf.lockTimeoutMs, interrupted)
       }
       true
     }
@@ -1339,11 +1339,8 @@ final class OpenIvmRocksDB(
       catch {
         case error: RocksDBException if OpenIvmStateLockedException.isLockConflict(error) =>
           handles.clear()
-          if (!waitForLock(deadline, pause)) {
-            if (lockDeadlineNanos.isDefined)
-              throw OpenIvmStateLockedException.publicationTimeout(normalizedDbPath, error)
-            throw OpenIvmStateLockedException.held(normalizedDbPath, error)
-          }
+          if (!waitForLock(deadline, pause))
+            throw OpenIvmStateLockedException.held(normalizedDbPath, error, publication = lockDeadlineNanos.isDefined)
           pause = math.min(pause * 2L, 200L)
       }
     }

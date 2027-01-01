@@ -14,7 +14,6 @@ import org.apache.spark.unsafe.types.UTF8String
 import org.openivm.spark.common.rocksdb.{
   OpenIvmRocksDB,
   OpenIvmRocksDBBatchOps,
-  OpenIvmRocksDBConf,
   OpenIvmRocksDBRegistry,
   OpenIvmStateBarrier,
   OpenIvmStateSync,
@@ -583,11 +582,11 @@ private[common] object RocksDbMvCatalogBackend extends MvCatalogBackend {
   private def withSourceDependencyDb[A](spark: SparkSession, sourceTable: String)(
       body: OpenIvmRocksDB => A
   ): A =
-    OpenIvmRocksDBRegistry.withSerializedOperation(
+    OpenIvmRocksDBRegistry.withTransient(
       spark,
       OpenIvmStatePaths.sourceDependencyDbPath(spark, sourceTable),
       SourceDependencyColumnFamilies,
-      OpenIvmRocksDBConf.fromSpark(spark).lockTimeoutMs
+      bounded = true
     )(body)
 
   private def openExistingPerMvDbAt(spark: SparkSession, path: String): Option[OpenIvmRocksDB] = {
@@ -740,16 +739,19 @@ private[common] object RocksDbMvCatalogBackend extends MvCatalogBackend {
     read(attemptsRemaining = 3)
   }
 
-  /** Includes reverse edges prepared by CREATE before its metadata is visible to viewsForSource. */
-  private[common] def indexedDependents(spark: SparkSession, sourceTable: String): Seq[String] =
+  private def dependencyEntries(spark: SparkSession, sourceTable: String) =
     OpenIvmRocksDBRegistry
       .read(
         spark,
         OpenIvmStatePaths.sourceDependencyDbPath(spark, sourceTable),
         Set(DependentMvsCf),
         Some("dependent-mvs")
-      )(_.scan(DependentMvsCf, EmptyBytes).map { case (key, _) => RocksDBCodec.fromUtf8(key) })
-      .getOrElse(Nil)
+      )(_.scan(DependentMvsCf, EmptyBytes))
+      .getOrElse(Vector.empty)
+
+  /** Includes reverse edges prepared by CREATE before its metadata is visible to viewsForSource. */
+  private[common] def indexedDependents(spark: SparkSession, sourceTable: String): Seq[String] =
+    dependencyEntries(spark, sourceTable).map { case (key, _) => RocksDBCodec.fromUtf8(key) }
 
   /** Exact intercept cuts that the published readers indexed under `sourceTable` hold on it. Reads only. */
   private[common] def exactCuts(spark: SparkSession, sourceTable: String): Seq[Long] =
@@ -883,17 +885,14 @@ private[common] object RocksDbMvCatalogBackend extends MvCatalogBackend {
     }
   }
 
-  private def dependency(spark: SparkSession, source: String, reader: String): Option[String] =
-    if (!OpenIvmStatePaths.isExistingDb(OpenIvmStatePaths.sourceDependencyDbPath(spark, source))) None
-    else
-      OpenIvmRocksDBRegistry
-        .read(
-          spark,
-          OpenIvmStatePaths.sourceDependencyDbPath(spark, source),
-          Set(DependentMvsCf),
-          Some(s"dependent-mv-edge:$reader")
-        )(_.get(DependentMvsCf, dependentMvKey(reader)).map(RocksDBCodec.fromUtf8))
-        .flatten
+  private def dependency(spark: SparkSession, source: String, reader: String): Option[String] = {
+    val path = OpenIvmStatePaths.sourceDependencyDbPath(spark, source)
+    OpenIvmRocksDBRegistry
+      .read(spark, path, Set(DependentMvsCf), Some(s"dependent-mv-edge:$reader"))(
+        _.get(DependentMvsCf, dependentMvKey(reader)).map(RocksDBCodec.fromUtf8)
+      )
+      .flatten
+  }
 
   def protectsLoad(spark: SparkSession, name: TableIdentifier, sources: Seq[String], proof: String): Boolean =
     proof.nonEmpty && sources.forall(source => dependency(spark, source, serializeName(name)).contains(proof))
@@ -952,69 +951,57 @@ private[common] object RocksDbMvCatalogBackend extends MvCatalogBackend {
   ): Option[Map[String, Option[ChangeWatermark.TxnTs]]] =
     if (!OpenIvmStatePaths.isExistingDb(OpenIvmStatePaths.sourceDependencyDbPath(spark, source))) Some(Map.empty)
     else {
-      OpenIvmRocksDBRegistry
-        .read(
-          spark,
-          OpenIvmStatePaths.sourceDependencyDbPath(spark, source),
-          Set(DependentMvsCf),
-          Some("dependent-mv-entries")
-        )(_.scan(DependentMvsCf, EmptyBytes))
-        .getOrElse(Vector.empty)
-        .foldLeft(
-          Option(Map.empty[String, Option[ChangeWatermark.TxnTs]])
-        ) { case (readers, (key, value)) =>
-          val reader = RocksDBCodec.fromUtf8(key)
-          val edge   = RocksDBCodec.fromUtf8(value)
-          readers.flatMap { found =>
-            def classify(load: Option[InterceptLoadEdge.Load]) =
-              Try(
-                readPublishedMetadataAtPath(
-                  spark,
-                  perMvDbPath(spark, reader),
-                  Some(OpenIvmRocksDBRegistry.HousekeepingPatienceMs)
-                )
-              ).toOption
-                .flatMap { registration =>
-                  registration.filter(meta =>
-                    meta.sourceTables.contains(source) && meta.refreshPolicy != RefreshPolicy.Full &&
-                      !meta.properties.contains(DeltaSourcePolicy.Property)
-                  ) match {
-                    case Some(meta) =>
-                      Some(
-                        found + (reader -> meta.changeWatermarks.get(source).collect {
-                          case cut: ChangeWatermark.TxnTs =>
-                            cut
-                        })
-                      )
-                    case None =>
-                      load match {
-                        case Some(lost)
-                            if registration.isEmpty && lost.adoptable && recoverable(spark, reader, lost, edge) =>
-                          None
-                        case Some(_) =>
-                          LoadEdgeRetirementInjection.beforeRetire(reader)
-                          if (
-                            withSourceDependencyDb(spark, source)(db =>
-                              retire(db, reader, edge, keep = registration.exists(_.sourceTables.contains(source)))
-                            )
-                          )
-                            Some(found)
-                          else None
-                        case None => Some(found)
-                      }
-                  }
+      dependencyEntries(spark, source).foldLeft(
+        Option(Map.empty[String, Option[ChangeWatermark.TxnTs]])
+      ) { case (readers, (key, value)) =>
+        val reader = RocksDBCodec.fromUtf8(key)
+        val edge   = RocksDBCodec.fromUtf8(value)
+        readers.flatMap { found =>
+          def classify(load: Option[InterceptLoadEdge.Load]) =
+            Try(
+              readPublishedMetadataAtPath(
+                spark,
+                perMvDbPath(spark, reader),
+                Some(OpenIvmRocksDBRegistry.HousekeepingPatienceMs)
+              )
+            ).toOption
+              .flatMap { registration =>
+                registration.filter(meta =>
+                  meta.sourceTables.contains(source) && meta.refreshPolicy != RefreshPolicy.Full &&
+                    !meta.properties.contains(DeltaSourcePolicy.Property)
+                ) match {
+                  case Some(meta) =>
+                    Some(
+                      found + (reader -> meta.changeWatermarks.get(source).collect { case cut: ChangeWatermark.TxnTs =>
+                        cut
+                      })
+                    )
+                  case None =>
+                    load match {
+                      case Some(lost)
+                          if registration.isEmpty && lost.adoptable && recoverable(spark, reader, lost, edge) =>
+                        None
+                      case Some(_) =>
+                        LoadEdgeRetirementInjection.beforeRetire(reader)
+                        val keep = registration.exists(_.sourceTables.contains(source))
+                        if (withSourceDependencyDb(spark, source)(retire(_, reader, edge, keep)))
+                          Some(found)
+                        else None
+                      case None => Some(found)
+                    }
                 }
-            InterceptLoadEdge.decode(edge) match {
-              // A command registers before it releases its load, so a held lease means a running load.
-              case Some(load) =>
-                CreateLoadLease.tryHold(spark, load.loadId).flatMap { hold =>
-                  try classify(Some(load))
-                  finally hold.release()
-                }
-              case None => classify(None)
-            }
+              }
+          InterceptLoadEdge.decode(edge) match {
+            // A command registers before it releases its load, so a held lease means a running load.
+            case Some(load) =>
+              CreateLoadLease.tryHold(spark, load.loadId).flatMap { hold =>
+                try classify(Some(load))
+                finally hold.release()
+              }
+            case None => classify(None)
           }
         }
+      }
     }
 
   /** Whether a retry could adopt `load`: every source still carries `edge` and its Delta table committed. */
