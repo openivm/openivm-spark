@@ -12,6 +12,7 @@ object PublisherRecoveryHunt {
 
   def run(s: SparkSession, root: Path, mode: String, policy: String): Unit = {
     require(Set("STRICT", "AUTO").contains(policy), policy)
+    val policySql = if (policy == "STRICT") "INCREMENTAL STRICT" else "AUTO"
     val source = "hunt_inputs.source"
     val parent = "default.publisher"
     val output = "default.served"
@@ -19,7 +20,7 @@ object PublisherRecoveryHunt {
     val child = "default.publisher_child"
     val query = s"SELECT id,s FROM $source"
     val ddl = s"CREATE MATERIALIZED VIEW IF NOT EXISTS $parent " +
-      s"TBLPROPERTIES ('openivm.publish.table'='served') REFRESH POLICY INCREMENTAL $policy AS $query"
+      s"TBLPROPERTIES ('openivm.publish.table'='served') REFRESH POLICY $policySql AS $query"
     def pending(): Unit = event("pending_intent", RetainedDeltaRows.pending(s, parent).toString)
     def exact(name: String): Boolean = {
       val expected = s.sql(s"SELECT id,hex(s) AS s FROM $source")
@@ -35,8 +36,8 @@ object PublisherRecoveryHunt {
       sql(s, s"CREATE TABLE $source(id INT,s STRING) USING DELTA TBLPROPERTIES ('delta.enableChangeDataFeed'='true')")
       sql(s, s"INSERT INTO $source VALUES (1,'a'),(1,'a'),(2,cast(unhex('c3a9') AS STRING)),(3,NULL)")
       sql(s, ddl)
-      sql(s, s"CREATE MATERIALIZED VIEW $sibling REFRESH POLICY INCREMENTAL $policy AS $query")
-      sql(s, s"CREATE MATERIALIZED VIEW $child REFRESH POLICY INCREMENTAL $policy AS SELECT * FROM $parent")
+      sql(s, s"CREATE MATERIALIZED VIEW $sibling REFRESH POLICY $policySql AS $query")
+      sql(s, s"CREATE MATERIALIZED VIEW $child REFRESH POLICY $policySql AS SELECT * FROM $parent")
       require(exact(parent) && exact(output) && exact(child), "Baseline mismatch")
       OpenIvmStateSync.backupNow(s)
     } else if (mode == "publisher-partial") {
