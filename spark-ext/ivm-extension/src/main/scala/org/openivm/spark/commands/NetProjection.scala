@@ -21,6 +21,13 @@ import scala.util.control.NonFatal
 private[commands] object NetProjection {
   import DistinctPresence.{quote, SignColumn}
 
+  // Delta writes empty partition strings as NULL. Normalize outputs, never inputs to GROUP BY.
+  def storedPartitions(rows: DataFrame, partitions: Set[String]): DataFrame =
+    partitions.foldLeft(rows) { (df, name) =>
+      val value = col(quote(name))
+      df.withColumn(name, when(org.apache.spark.sql.functions.octet_length(value) === 0, lit(null)).otherwise(value))
+    }
+
   def changeWeight: org.apache.spark.sql.Column = {
     val kind = col("_change_type")
     when(kind.isin("insert", "update_postimage"), lit(1))

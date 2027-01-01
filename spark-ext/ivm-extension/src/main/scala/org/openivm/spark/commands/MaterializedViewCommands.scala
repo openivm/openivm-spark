@@ -15572,6 +15572,38 @@ case class RefreshMaterializedViewCommand(
 
       // Prove the key directly on the query before compiling a separate
       // affected-row program for each occurrence of each UNION input.
+      lazy val textPartitions = {
+        val head = refreshStartHeads.head(meta.location)
+        head.metadata.partitionSchema.fields.collect { case f if f.dataType == StringType => f.name }.toSet
+      }
+      if (
+        (meta.refreshType == RefreshTypeCode.AggregateGroup || meta.refreshType == RefreshTypeCode.GroupRecompute) &&
+        !meta.queryHasJoin && meta.sourceTables.size == 1 && !clocked && !filteredBackingCascade &&
+        cdfAppendAllowed && !staticSettingsChanged && wrapperResets.isEmpty && changeBatches.size == 1 &&
+        cdfChangeBatches.size == 1 && cdfChangeBatches.head.hasBaseline && textPartitions.nonEmpty
+      ) {
+        val target = sqlIdent(if (meta.usesBackingDataTable) dataTableId(name) else name)
+        val repair = UnionRepairKeys.repair(
+          spark,
+          if (meta.usesBackingDataTable) repairInitialLoad.getOrElse(signedPlan) else signedPlan,
+          meta.sourceTables,
+          changedInputs.keySet,
+          unlockedInputs.map { case (source, id) => bindInput(source, id) },
+          lockedInputs,
+          keyRows,
+          eligibleKeys = Some(textPartitions)
+        )
+        repair match {
+          case Right((keys, current)) if UnionRepairKeys.matches(keys, current, spark.table(target).schema) =>
+            // One stored key can cover both the NULL and empty-string groups. Replace both as a bag.
+            return applyBoundedCdf(cdfChangeBatches, "stored_partition_groups") {
+              val changed = NetProjection.storedPartitions(keys, keys.columns.toSet).distinct()
+              val rows    = NetProjection.storedPartitions(current, textPartitions)
+              WindowActiveKeys.replaceKeys(target, changed, UnionRepairKeys.restrict(rows, changed))
+            }
+          case _ => return executeFull("stored_partition_groups_unproven")
+        }
+      }
       lazy val compiledUnion = groupRepairEnabled && AppendOnlyProjection.hasUnionAll(meta.querySql) &&
         wrapperResets.isEmpty && meta.properties.contains(SparkExpressionPrepass.RestoredInitialLoadProperty)
       // Only fully locked feeds may supply a repair without direct source pins.
@@ -15992,13 +16024,15 @@ case class RefreshMaterializedViewCommand(
       ) {
         val batch = cdfChangeBatches.head
         val signed = profile.timeStep("projection_cdf_analysis") {
-          NetProjection.signedChanges(
-            spark,
-            signedPlan,
-            batch.baseTable,
-            meta.location,
-            changedRows(batch.baseTable)
-          )
+          NetProjection
+            .signedChanges(
+              spark,
+              signedPlan,
+              batch.baseTable,
+              meta.location,
+              changedRows(batch.baseTable)
+            )
+            .map(NetProjection.storedPartitions(_, textPartitions))
         }
         if (signed.nonEmpty)
           return applyBoundedCdf(cdfChangeBatches, "projection_cdf_net") {
@@ -16012,7 +16046,7 @@ case class RefreshMaterializedViewCommand(
               ).toOption.flatten
             } yield {
               profile.appendStep("signed_projection_snapshot", "", 0L)
-              current
+              NetProjection.storedPartitions(current, textPartitions)
             }
             CompactCdfWrite.priorState(signed.get, meta, provenTerminal) match {
               case Some(old) =>
