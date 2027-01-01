@@ -3,6 +3,7 @@ package org.apache.spark.sql.execution.window
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions._
+import org.apache.spark.sql.catalyst.plans.physical.{Distribution, Partitioning}
 import org.apache.spark.sql.execution.SparkPlan
 import org.apache.spark.sql.execution.metric.{SQLMetric, SQLMetrics}
 
@@ -13,8 +14,17 @@ case class RepairWindowExec(
     windowExpression: Seq[NamedExpression],
     partitionSpec: Seq[Expression],
     orderSpec: Seq[SortOrder],
-    child: SparkPlan
+    child: SparkPlan,
+    override val requiredChildDistribution: Seq[Distribution]
 ) extends RepairWindowCompat {
+  // WindowExecBase inherits extra abstract methods on Microsoft Spark. Keep the planned distribution
+  // without implementing that runtime-specific interface.
+  override def output: Seq[Attribute]           = child.output ++ windowExpression.map(_.toAttribute)
+  override def outputOrdering: Seq[SortOrder]   = child.outputOrdering
+  override def outputPartitioning: Partitioning = child.outputPartitioning
+  override def requiredChildOrdering: Seq[Seq[SortOrder]] =
+    Seq(partitionSpec.map(SortOrder(_, Ascending)) ++ orderSpec)
+
   override lazy val metrics: Map[String, SQLMetric] = Map(
     "spillSize" -> SQLMetrics.createSizeMetric(sparkContext, "window bytes spilled")
   )

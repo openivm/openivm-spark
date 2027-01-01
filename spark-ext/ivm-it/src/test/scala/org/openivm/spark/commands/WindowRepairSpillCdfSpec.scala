@@ -6,7 +6,7 @@ import scala.jdk.CollectionConverters._
 
 import org.apache.spark.OpenIvmCostCountBus
 import org.apache.spark.scheduler.{SparkListener, SparkListenerTaskEnd}
-import org.apache.spark.sql.execution.window.{RepairWindowExec, WindowRepairPlanning}
+import org.apache.spark.sql.execution.window.{RepairWindowExec, WindowExec, WindowRepairPlanning}
 import org.openivm.spark.common.FeatureGate
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
@@ -71,6 +71,15 @@ class WindowRepairSpillCdfSpec extends IvmParitySpecBase("window-repair-spill") 
         | FROM r WINDOW w AS (PARTITION BY k ORDER BY id)""".stripMargin
     val expected = spark.sql(query)
     expected.queryExecution.executedPlan.collect { case r: RepairWindowExec => r } shouldBe empty
+    val original = expected.queryExecution.executedPlan.collectFirst { case w: WindowExec => w }.get
+    val planned  = new WindowRepairPlanning(spark)
+    WindowRepairPlanning.scoped(spark, ranked = true) {
+      val repaired = planned.preColumnarTransitions(original)
+      original.equals(repaired) shouldBe false
+      repaired.requiredChildDistribution shouldBe original.requiredChildDistribution
+      repaired.requiredChildOrdering shouldBe original.requiredChildOrdering
+      repaired.output shouldBe original.output
+    }
     val baseline = spark.createDataFrame(expected.collect().toList.asJava, expected.schema)
     WindowRepairPlanning.scoped(spark, ranked = true) {
       val changed = spark.sql(query)
