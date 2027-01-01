@@ -338,12 +338,36 @@ class CalendarKeyedCdfSpec extends IvmParitySpecBase("calendar-keyed") with CdfM
     val id   = spark.sessionState.sqlParser.parseTableIdentifier("interval_counts")
     val meta = MvCatalog.lookup(spark, id).get
     meta.properties.contains(ClockedCdf.Property) shouldBe true
+    meta.properties.contains(ExactTextCdf.ClockedGroupRowsProperty) shouldBe false
+    def proofs = RefreshProfileCatalog
+      .scanAll(spark)
+      .count(r => r.viewName.endsWith("interval_counts") && r.stepName == "stored_rows_proof")
+    def coldRestart(): Unit = {
+      val catalog = spark.sharedState.externalCatalog
+      val tables  = catalog.listDatabases().flatMap(db => catalog.listTables(db).map(catalog.getTable(db, _)))
+      ExactTextCdf.forgetProofsForTesting()
+      restartSpark(extraSparkConf)
+      tables.foreach(spark.sessionState.catalog.createTable(_, ignoreIfExists = true, validateLocation = false))
+    }
     def check(): Unit = {
       refreshMv("interval_counts")
       assertMvCorrect("interval_counts", q)
     }
+    coldRestart()
+    val before = proofs
     sql("UPDATE hits SET k='b' WHERE k='a'")
     check()
+    proofs shouldBe before + 1
+    MvCatalog.lookup(spark, id).get.properties.contains(ExactTextCdf.ClockedGroupRowsProperty) shouldBe true
+    coldRestart()
+    sql("INSERT INTO anchors VALUES ('c',DATE'2026-01-07')")
+    sql("INSERT INTO hits VALUES ('c',DATE'2026-01-06')")
+    check()
+    proofs shouldBe before + 1
+    coldRestart()
+    sql("UPDATE hits SET d=DATE'2026-01-01' WHERE k='b'")
+    check()
+    proofs shouldBe before + 1
     sql("DELETE FROM anchors WHERE k='a'")
     sql("DELETE FROM hits")
     check()
