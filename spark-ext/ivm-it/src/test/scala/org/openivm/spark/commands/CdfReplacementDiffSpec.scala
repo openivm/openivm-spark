@@ -135,6 +135,23 @@ class CdfReplacementDiffSpec extends IvmParitySpecBase("cdf-replacement-diff") w
     assertMvCorrect("crd_vs", "SELECT id, k, a FROM crd_v")
   }
 
+  it("reads a source that RESTOREs returned to its own table through another replaced one as a difference") {
+    sql("CREATE TABLE crd_rs (id INT, k STRING, a INT) USING DELTA")
+    sql("INSERT INTO crd_rs VALUES (1, 'a', 10), (2, 'b', 20)")
+    val query = "SELECT k, SUM(a) AS sa, COUNT(*) AS n FROM crd_rs GROUP BY k"
+    create("crd_rsg", "INCREMENTAL STRICT", query)
+    def latestVersion = spark.sql("DESCRIBE HISTORY crd_rs LIMIT 1").head().getAs[Long]("version")
+    val own           = latestVersion
+    sql("CREATE OR REPLACE TABLE crd_rs USING DELTA AS SELECT * FROM VALUES (3, 'c', 30) AS t(id, k, a)")
+    val other = latestVersion
+    sql("CREATE OR REPLACE TABLE crd_rs USING DELTA AS SELECT * FROM VALUES (4, 'd', 40) AS t(id, k, a)")
+    sql(s"RESTORE TABLE crd_rs TO VERSION AS OF $other")
+    sql(s"RESTORE TABLE crd_rs TO VERSION AS OF $own")
+    sql("INSERT INTO crd_rs VALUES (5, 'a', 50)")
+    refresh("crd_rsg") shouldBe "incremental_executed"
+    assertMvCorrect("crd_rsg", query)
+  }
+
   it("rebuilds a view whose read column a replacement retyped, and its readers catch up") {
     sql("CREATE TABLE crd_t (id INT, k STRING, a INT) USING DELTA")
     sql("INSERT INTO crd_t VALUES (1, 'a', 10), (2, 'b', 20)")
