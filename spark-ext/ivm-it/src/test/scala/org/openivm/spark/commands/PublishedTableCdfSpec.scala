@@ -481,7 +481,7 @@ class PublishedTableCdfSpec extends IvmParitySpecBase("published-table") with Cd
     )
     head(right).version shouldBe beforeRight.version
 
-    val unreadable = Paths.get(FeatureGate.stateWarehouse(spark)).resolve("_openivm/mvs/pub791_unreadable/rocksdb")
+    val unreadable = Paths.get(warehouseDir).resolve("_openivm/mvs/pub791_unreadable/rocksdb")
     Files.createDirectories(unreadable)
     try
       intercept[IOException](sql(publish("pub791_unproven", right, body, replace))).getMessage should include(
