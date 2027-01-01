@@ -7,6 +7,7 @@ import com.fasterxml.jackson.core.JsonToken
 import com.fasterxml.jackson.databind.{JsonNode, ObjectMapper}
 import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.{DataFrame, SaveMode, SparkSession}
+import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.connector.expressions.Expressions
 import org.apache.spark.sql.delta.{
   DeltaConfigs,
@@ -31,11 +32,30 @@ import org.openivm.spark.streaming.{StreamingDependencyWitness, StreamingTableMe
   */
 private[commands] object ReservedCreate {
   val Key = "openivm.create.reservedGeneration"
+  private val PreviousFiles = "openivm.create.unloggedInventory"
+
+  private def directory(spark: SparkSession, path: String): Path = {
+    val target = RewriteLineage.sha256Utf8(StreamingTableMetadata.normalizePath(spark, path))
+    new Path(LakehouseRoots.workRoot(spark), s"_ivm/create-reservations/$target")
+  }
 
   private def receipt(spark: SparkSession, path: String, token: String): Path = {
     require(UUID.fromString(token).toString == token, "Invalid CREATE write token")
-    val target = RewriteLineage.sha256Utf8(StreamingTableMetadata.normalizePath(spark, path))
-    new Path(LakehouseRoots.workRoot(spark), s"_ivm/create-reservations/$target/$token")
+    new Path(directory(spark, path), token)
+  }
+
+  private def attempt(spark: SparkSession, name: TableIdentifier, path: String): Path = {
+    val owner = OpenIvmStateSync.publicationBinding(spark)
+    val key = Array(DeltaInputPlan.mvKey(spark, name), FeatureGate.catalogBackend(spark),
+      owner.destination.getOrElse(owner.localRoot), owner.guarded.toString)
+    new Path(directory(spark, path), "first-" + RewriteLineage.sha256Utf8(json.writeValueAsString(key)))
+  }
+
+  def forgetAttempt(spark: SparkSession, name: TableIdentifier, path: String): Unit = {
+    val marker = attempt(spark, name, path)
+    val fs     = marker.getFileSystem(spark.sessionState.newHadoopConf())
+    if (fs.exists(marker) && !fs.delete(marker, false))
+      throw new java.io.IOException(s"Could not retire CREATE attempt at $marker")
   }
 
   private def seal(
@@ -82,16 +102,49 @@ private[commands] object ReservedCreate {
   /** A failed Delta write can create its log directories before producing even one file. Reuse only those
     * empty directories; the next transaction creates version zero without removing anything there.
     */
-  def emptyTarget(spark: SparkSession, root: Path): Boolean = {
+  private def emptyScaffold(spark: SparkSession, root: Path, allowData: Boolean): Boolean = {
     val fs                       = root.getFileSystem(spark.sessionState.newHadoopConf())
     def dir(path: Path): Boolean = fs.getFileLinkStatus(path).isDirectory && !fs.getFileLinkStatus(path).isSymlink
     !fs.exists(root) || (dir(root) && fs.listStatus(root).forall { entry =>
       val log = entry.getPath
-      log.getName == "_delta_log" && dir(log) && fs.listStatus(log).forall { child =>
+      if (log.getName != "_delta_log") allowData
+      else dir(log) && fs.listStatus(log).forall { child =>
         val path = child.getPath
         Set("_commits", "_staged_commits")(path.getName) && dir(path) && fs.listStatus(path).isEmpty
       }
     })
+  }
+
+  // Only file metadata is inventoried. No uncommitted rows are read, adopted, moved or deleted.
+  private def looseFiles(spark: SparkSession, root: Path, owned: Set[Path]): Map[Path, Array[String]] = {
+    val fs = root.getFileSystem(spark.sessionState.newHadoopConf())
+    def scan(dir: Path): Seq[(Path, Array[String])] = fs.listStatus(dir).toSeq.flatMap { entry =>
+      val p = entry.getPath
+      if (dir == root && p.getName == "_delta_log") Nil
+      else {
+        require(!fs.getFileLinkStatus(p).isSymlink, s"Unmarked skipped-input CREATE symlink: $p")
+        if (entry.isDirectory) {
+          require(!p.getName.startsWith("_") || p.getName.contains("="), s"Unmarked CREATE directory: $p")
+          scan(p)
+        } else if (owned(p)) Nil
+        else {
+          require(entry.isFile && p.getName.endsWith(".parquet"), s"Unmarked skipped-input CREATE file: $p")
+          Seq(p -> Array(p.toString, entry.getLen.toString, entry.getModificationTime.toString))
+        }
+      }
+    }
+    scan(root).toMap
+  }
+
+  private def inventory(files: Map[Path, Array[String]]): String =
+    RewriteLineage.sha256Utf8(json.writeValueAsString(files.values.toArray.sortBy(_(0))))
+
+  def admissible(spark: SparkSession, name: TableIdentifier, path: String, declaration: => String): Boolean = {
+    val root   = new Path(path)
+    val marker = attempt(spark, name, path)
+    val fs     = marker.getFileSystem(spark.sessionState.newHadoopConf())
+    if (!fs.exists(marker)) emptyScaffold(spark, root, allowData = false)
+    else matches(spark, marker, declaration.getBytes(UTF_8)) && emptyScaffold(spark, root, allowData = true)
   }
 
   private def matches(spark: SparkSession, marker: Path, expected: Array[Byte]): Boolean = {
@@ -109,19 +162,29 @@ private[commands] object ReservedCreate {
 
   def write(
       spark: SparkSession,
+      name: TableIdentifier,
       path: String,
       rows: DataFrame,
       properties: Map[String, String],
       partitions: Seq[String],
       clusters: Seq[String],
       required: Set[String],
+      declaration: String,
       binding: String,
       witnessBinding: String,
       proof: Option[CreateRecoveryProof]
   ): DataFrame = {
     val log  = DeltaLog.forTable(spark, new Path(path))
     val base = log.update()
-    require(base.version == -1L && emptyTarget(spark, log.dataPath), "Reserved CREATE requires an empty target")
+    require(base.version == -1L && admissible(spark, name, path, declaration), s"Unmarked skipped-input CREATE location: $path")
+    val marker   = attempt(spark, name, path)
+    val markerFs = marker.getFileSystem(spark.sessionState.newHadoopConf())
+    val retry    = markerFs.exists(marker)
+    val previous =
+      if (retry && !emptyScaffold(spark, log.dataPath, allowData = false))
+        Some(inventory(looseFiles(spark, log.dataPath, Set.empty)))
+      else None
+    if (!retry) StreamingTableMetadata.writeNewAtomically(markerFs, marker, declaration.getBytes(UTF_8))
     val token    = properties(CreateCommitReceipt.TokenKey)
     val id       = UUID.randomUUID().toString
     val intent   = receipt(spark, path, token)
@@ -159,7 +222,7 @@ private[commands] object ReservedCreate {
     val spec =
       if (clusters.isEmpty) None
       else Some(ClusterBySpec(clusters.map(c => Expressions.column(s"`${c.replace("`", "``")}`"))))
-    val configured = DeltaConfigs.validateConfigurations(properties.updated(Key, binding))
+    val configured = DeltaConfigs.validateConfigurations(properties.updated(Key, binding) ++ previous.map(PreviousFiles -> _))
     val props =
       if (spec.nonEmpty) configured ++ ClusteredTableUtils.getTableFeatureProperties(configured) else configured
     val mode    = SaveMode.ErrorIfExists
@@ -238,6 +301,13 @@ private[commands] object ReservedCreate {
     }.toMap
     val crc = new Path(log, "00000000000000000000.crc")
     require(checksumOwned(spark, crc, original.tableId, txns.head), "Foreign version-zero Delta checksum")
+    val preserved = properties.get(PreviousFiles).toSeq.flatMap { expected =>
+      val loose = looseFiles(spark, root, files.keySet)
+      require(inventory(loose) == expected, s"Unlogged files changed at $root; keeping reserved CREATE")
+      loose.keys
+    }.toSet
+    val keepDirs = preserved.flatMap(file =>
+      Iterator.iterate(file.getParent)(_.getParent).takeWhile(p => p != null && p != root))
     val known = files.keySet ++ Set(new Path(log, "00000000000000000000.json"), crc)
     val dirs =
       known.flatMap(file => Iterator.iterate(file.getParent)(_.getParent).takeWhile(p => p != null && p != root)) ++
@@ -245,8 +315,8 @@ private[commands] object ReservedCreate {
     def verifyDirectory(dir: Path): Unit = fs.listStatus(dir).foreach { status =>
       val child = status.getPath
       require(
-        !fs.getFileLinkStatus(child).isSymlink && (if (status.isDirectory) dirs(child)
-                                                   else status.isFile && known(child)),
+        !fs.getFileLinkStatus(child).isSymlink && (if (status.isDirectory) dirs(child) || keepDirs(child)
+                                                   else status.isFile && (known(child) || preserved(child))),
         s"Unmarked file or directory at $child; keeping reserved CREATE"
       )
       require(
@@ -263,11 +333,11 @@ private[commands] object ReservedCreate {
       throw new java.io.IOException(s"Could not retire reserved CREATE file $file")
     val first = new Path(log, "00000000000000000000.json")
     (known - first).foreach(unlink)
-    dirs.filterNot(_ == log).toSeq.sortBy(dir => -dir.depth()).foreach(unlink)
+    dirs.filterNot(dir => dir == log || keepDirs(dir)).toSeq.sortBy(dir => -dir.depth()).foreach(unlink)
     CreateCommitReceipt.verify(spark, path, token, original)
     unlink(first)
     unlink(log)
-    unlink(root)
+    if (preserved.isEmpty) unlink(root)
     DeltaLog.invalidateCache(spark, root)
     if (witness.nonEmpty) {
       require(
