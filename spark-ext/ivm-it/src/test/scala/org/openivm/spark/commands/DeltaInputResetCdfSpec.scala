@@ -26,7 +26,7 @@ import java.util.concurrent.atomic.AtomicInteger
 
 object ResetReviewDisk {
   @volatile var watched = ""
-  val calls = new AtomicInteger()
+  val calls             = new AtomicInteger()
 }
 
 class ResetReviewDisk extends LocalFileSystem {
@@ -46,11 +46,11 @@ class ResetReviewDisk extends LocalFileSystem {
   */
 class DeltaInputResetCdfSpec extends IvmParitySpecBase("delta-input-reset") with CdfMode {
   override protected def extraSparkConf: Map[String, String] = Map(
-    "spark.hadoop.fs.file.impl" -> classOf[ResetReviewDisk].getName,
+    "spark.hadoop.fs.file.impl"               -> classOf[ResetReviewDisk].getName,
     "spark.hadoop.fs.file.impl.disable.cache" -> "true",
-    FeatureGate.ProfileRefreshKey         -> "true",
-    FeatureGate.StateSyncAsyncEnabledKey  -> "false",
-    FeatureGate.ReplacementDiffEnabledKey -> "false"
+    FeatureGate.ProfileRefreshKey             -> "true",
+    FeatureGate.StateSyncAsyncEnabledKey      -> "false",
+    FeatureGate.ReplacementDiffEnabledKey     -> "false"
   )
 
   private val hash        = "6b0f3c2a9d8e47f1a5c4b3d2e1f0a9b8"
@@ -185,7 +185,7 @@ class DeltaInputResetCdfSpec extends IvmParitySpecBase("delta-input-reset") with
     }
     MvCommandHelper.withSessionConf(spark, Map(FeatureGate.SkipOnResetKey -> "fail")) {
       sql(s"INSERT INTO $src VALUES (2, 20)")
-      val delta = log(src)
+      val delta  = log(src)
       val append = delta.getChanges(2L, failOnDataLoss = true).next()._2.collectFirst { case f: AddFile => f }.get
       ResetReviewDisk.watched = new Path(append.path).getName
       ResetReviewDisk.calls.set(0)
@@ -194,7 +194,7 @@ class DeltaInputResetCdfSpec extends IvmParitySpecBase("delta-input-reset") with
         ResetReviewDisk.calls.get() shouldBe 0
         sql(s"INSERT OVERWRITE $src VALUES (3, 30)")
         val reset = delta.update().allFiles.head()
-        val file = new Path(delta.dataPath, reset.path)
+        val file  = new Path(delta.dataPath, reset.path)
         ResetReviewDisk.watched = file.getName
         file.getFileSystem(delta.newDeltaHadoopConf()).delete(file, false) shouldBe true
         ResetReviewDisk.calls.set(0)

@@ -2151,18 +2151,18 @@ private[commands] object DeltaInputs extends Logging {
         val ambiguous = Vector.newBuilder[Long]
         def plan(mode: String) = {
           val actions = DeltaSourceChanges.plan(
-          log,
-          from.tableId,
-          from.version,
-          to.version,
-          mode,
-          skip = true,
-          managed = rule.managed,
-          readColumns = rule.read,
-          verify = false,
-          allowMissingSkipBaseline = resume && mode == rule.policy.mode,
-          reviewAmbiguous = version => { ambiguous += version; () }
-        )
+            log,
+            from.tableId,
+            from.version,
+            to.version,
+            mode,
+            skip = true,
+            managed = rule.managed,
+            readColumns = rule.read,
+            verify = false,
+            allowMissingSkipBaseline = resume && mode == rule.policy.mode,
+            reviewAmbiguous = version => { ambiguous += version; () }
+          )
           // Only a reset reads rows here: its last seed and the accepted tail, never earlier appends.
           if (actions.overwrites.nonEmpty) actions.verifyFeedFiles(includeReset = true)
           actions
