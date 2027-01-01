@@ -151,20 +151,14 @@ private[commands] object PublishedChanges {
       if (explicitCdf) body else RefreshProfile.timeObservedActiveStep(step)(body)
     def write(data: DataFrame): Seq[Action] =
       if (explicitCdf) txn.writeFiles(data) else PublishedTable.write(txn, data)
-    val net = NetProjection.consolidated(signed)
-    try {
-      val stats =
-        try {
-          NetProjection.cacheWithAdaptivePartitioning(net)
-          observed("publish_read") {
-            val sign = col(SignColumn)
-            net.agg(min(sign), sum(when(sign < 0, -sign).otherwise(0L))).head()
-          }
-        } catch {
-          case NonFatal(error) if retry.nonEmpty && CdfChangeAvailability.isChangeDataUnavailable(error) =>
-            net.unpersist()
-            return retry.get()
-        }
+    val budget = math.max(0L, spark.sessionState.conf.autoBroadcastJoinThreshold)
+    var readComplete = false
+    try WindowRankOne.withStagedChanges(NetProjection.consolidated(signed), budget) { net =>
+      val stats = observed("publish_read") {
+        val sign = col(SignColumn)
+        net.agg(min(sign), sum(when(sign < 0, -sign).otherwise(0L))).head()
+      }
+      readComplete = true
       if (stats.isNullAt(0)) Nil
       else if (stats.getLong(0) > 0) write(NetProjection.expand(net))
       else {
@@ -252,6 +246,9 @@ private[commands] object PublishedChanges {
           }
         }
       }
-    } finally net.unpersist()
+    } catch {
+      case NonFatal(error) if !readComplete && retry.nonEmpty && CdfChangeAvailability.isChangeDataUnavailable(error) =>
+        retry.get()
+    }
   }
 }
