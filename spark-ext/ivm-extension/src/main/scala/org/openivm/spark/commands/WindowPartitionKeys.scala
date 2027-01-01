@@ -206,6 +206,18 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
   def driftedSettings(spark: SparkSession, meta: MvMetadata, plan: => LogicalPlan, idleCdf: Boolean): Set[String] =
     SettingsKeys.filter(key => meta.properties.get(key).exists(s => !matchesSettings(spark, s, plan, idleCdf))).toSet
 
+  def normalizedSettings(spark: SparkSession, meta: MvMetadata, plan: => LogicalPlan): Map[String, String] =
+    SettingsKeys.flatMap { key =>
+      meta.properties.get(key).filterNot(_.contains(":semantic:")).filter(matchesSettings(spark, _, plan)).map {
+        saved =>
+          // Preserve the original exclusions, never broaden them on the strength of a different repair plan.
+          val scope =
+            recorded(spark, saved).filter(_.permits(plan)).getOrElse(Scope("effective:all:style", Set.empty, false))
+          val ignored = SqlSettingsDigestInput.unusedCatalogOptions(spark, Seq(plan))
+          key -> scope.digest(spark, SqlSettingsDigestInput.semantic(spark, ignored ++ Physical), exact = true)
+      }
+    }.toMap
+
   // A bare column reads no string literal, size expression or external Java date.
   private def directColumns(plan: LogicalPlan): Boolean = plan match {
     case Project(columns, child) =>
@@ -4789,7 +4801,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         }
     prove(
       baseline.startsWith(s"${SparkRelease(spark.version)}:semantic:") || baseline.startsWith(spark.version + ":"),
-      "Spark version changed; recreate the view on this runtime"
+      s"Spark version changed; recreate the view on this runtime (saved ${baseline.takeWhile(_ != ':')}, current ${spark.version})"
     )
     if (!matchesSettings(spark, baseline, analyzed)) {
       val differs = settingsDifference(spark, baseline, analyzed)

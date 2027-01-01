@@ -371,7 +371,8 @@ private[commands] object ClockedCdf {
       proofQuery: Option[LogicalPlan],
       pushedIntoUnions: Boolean = false,
       // The view's query as written, before a plan froze its clock or folded its subqueries.
-      definition: Option[LogicalPlan] = None
+      definition: Option[LogicalPlan] = None,
+      normalizedSignature: Option[String] = None
   ) {
     def usesRanges: Boolean = plan.isInstanceOf[RangeGroups]
     def proveGroups: Boolean = plan.readsPriorInputs && !usesRanges &&
@@ -390,7 +391,7 @@ private[commands] object ClockedCdf {
     def compiled: CompiledRefresh = CompiledRefresh(plan.refreshType, plan.refreshTypeName, "", "")
 
     def state: Map[String, String] =
-      Map(Property -> s"$now|$signature") ++
+      Map(Property -> s"$now|${normalizedSignature.getOrElse(signature)}") ++
         (if (pushedIntoUnions) Map(UnionPushdownProperty -> "true") else Map.empty) ++
         (plan match {
           case sample: AnyRowsLimit          => Map(AnyRowsLimit.Property -> sample.limit.toString)
@@ -404,6 +405,9 @@ private[commands] object ClockedCdf {
       }
 
     def previous(properties: Map[String, String]): Instant = checkedInstant(properties, signature)
+
+    def normalizedPrevious(properties: Map[String, String]): Map[String, String] =
+      normalizedSignature.map(modern => Property -> s"${previous(properties)}|$modern").toMap
 
     def changes(input: Inputs, head: Snapshot): Option[Result] = {
       // A zero-row CTAS may publish an empty Parquet file. Check the
@@ -553,7 +557,7 @@ private[commands] object ClockedCdf {
       }
       // Rebind only the before-image files. The signed feed and the published
       // watermark still describe the entire interval collected by the caller.
-      val agedNames = aged.keysIterator.map(_.baseTable).toSet
+      val agedNames         = aged.keysIterator.map(_.baseTable).toSet
       lazy val baselineRows = pinned.before(before).withCollectedHistory(spark, agedNames)
       val snapshots =
         if (before == batches && agedNames.isEmpty) pinned
@@ -956,8 +960,12 @@ private[commands] object ClockedCdf {
       saved.stripPrefix(s"$instant|") match {
         case SavedSignature(_, query) if !signature.endsWith(s":$query") =>
           refuse("The input subscription query changed.")
-        case SavedSignature(writer, _) if SparkRelease(writer) != current =>
-          refuse(s"The input subscription was recorded on Spark $writer; the current runtime is Spark $current.")
+        case SavedSignature(writer, _)
+            if SparkRelease(writer) != current ||
+              (!saved.contains(":semantic:") && writer != org.apache.spark.SPARK_VERSION) =>
+          refuse(
+            s"The input subscription was recorded on Spark $writer; the current runtime is Spark ${org.apache.spark.SPARK_VERSION}."
+          )
         case SavedSignature(_, _) => refuse(s"The input subscription SQL settings changed on Spark $current.")
         case _                    => invalid
       }
@@ -965,9 +973,17 @@ private[commands] object ClockedCdf {
     instant
   }
 
-  final case class Settings(signature: String, scope: String, lenient: Boolean) {
+  final case class Settings(
+      signature: String,
+      scope: String,
+      lenient: Boolean,
+      readFlags: (Boolean, Boolean),
+      normalized: Option[(String, String)] = None
+  ) {
     def previous(properties: Map[String, String]): Instant = checkedInstant(properties, signature)
   }
+
+  private[commands] val legacySettingsForTesting = new scala.util.DynamicVariable(false)
 
   def settings(
       spark: SparkSession,
@@ -979,12 +995,19 @@ private[commands] object ClockedCdf {
     val query    = RewriteLineage.sha256Utf8(sql)
     val recorded = registered.flatMap(_.get(Property))
     val legacy   = recorded.exists(_.dropWhile(_ != '|').matches("""\|[^:]+:[a-f0-9]{64}:[a-f0-9]{64}"""))
-    val settings = FullSourceSnapshot.clockSettings(spark, clockPlan, scopePlan, legacy = false, semantic = true) ++
-      FullSourceSnapshot.clockSettings(spark, clockPlan, scopePlan, legacy)
-    val candidates = settings.map { case (clock, scope, lenient) =>
-      Settings(s"$clock:$query", scope, lenient)
-    }
-    val live = candidates.next()
+    def semantic = FullSourceSnapshot.clockSettings(
+      spark,
+      clockPlan,
+      scopePlan,
+      legacy = false,
+      semantic = !legacySettingsForTesting.value
+    )
+    def candidates(values: Iterator[(String, String, Boolean, (Boolean, Boolean))]) =
+      values.map { case (clock, scope, lenient, flags) =>
+        Settings(s"$clock:$query", scope, lenient, flags)
+      }
+    val modern = candidates(semantic)
+    val live   = modern.next()
     recorded
       .filter(saved =>
         saved.endsWith(s":$query") &&
@@ -993,7 +1016,17 @@ private[commands] object ClockedCdf {
       .flatMap { saved =>
         Try(readInstant(saved)).toOption.flatMap { instant =>
           def matches(s: Settings) = saved == s"$instant|${s.signature}"
-          if (matches(live)) Some(live) else candidates.find(matches)
+          if (matches(live)) Some(live)
+          else
+            modern.find(matches).orElse {
+              candidates(FullSourceSnapshot.clockSettings(spark, clockPlan, scopePlan, legacy)).find(matches).map {
+                matched =>
+                  val replacement = candidates(semantic)
+                    .find(s => s.readFlags == matched.readFlags && s.lenient == matched.lenient)
+                    .map(s => s.signature -> s.scope)
+                  matched.copy(normalized = replacement)
+              }
+            }
         }
       }
       .getOrElse(live)
@@ -1115,7 +1148,16 @@ private[commands] object ClockedCdf {
       // A plan that reads its inputs only at the captured cut rewrites whatever rows the view holds: it proves none.
       val prove = p.readsPriorInputs && signed.lenient && registered.nonEmpty && !conf.ignoreCorruptFiles &&
         !conf.ignoreMissingFiles
-      Program(p, now, signed.signature, if (prove) Some(analyzed) else None, pushed, Some(analyzed))
+      Program(
+        p,
+        now,
+        signed.signature,
+        if (prove) Some(analyzed) else None,
+        pushed,
+        Some(analyzed),
+        // Subscription intents remain replayable under the old signature until the catalog publishes both proofs.
+        if (registered.exists(_.properties.contains(DeltaSourcePolicy.Property))) None else signed.normalized.map(_._1)
+      )
     }
   }
 }
