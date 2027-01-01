@@ -162,7 +162,7 @@ def inspect_probe_recovery(case, view_count, published_count, baseline_registere
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("action", choices=["compile", "control", "campaign", "faults", "partial", "streams", "publisher",
-                                     "createcrash"])
+                                     "createcrash", "precommit"])
     p.add_argument("--line", default="4.1")
     p.add_argument("--build", default="final")
     p.add_argument("--format", default="v2")
@@ -184,6 +184,36 @@ def main():
     def run(epoch, mode, kill, seed, fault="none"):
         return driver(root, epoch, mode, a.build, a.line, seed, a.format, a.views, a.threads, kill, fault,
                       recovery_route=a.recovery_route)
+    if a.action == "precommit":
+        for n in range(a.rounds):
+            case = root / f"{a.seed+n}-{a.policy}"
+            if case.exists():
+                raise RuntimeError(f"Existing case requires reconciliation: {case}")
+            for epoch, mode in enumerate(["precommit-seed", "precommit-write", "precommit-recover"]):
+                receipt = driver(case, epoch, mode, a.build, a.line, a.seed+n, a.format, 1, 2,
+                                 "fault" if epoch == 1 else "none",
+                                 fault="create-precommit-kill" if epoch == 1 else "none",
+                                 operation_fault=a.policy, recovery_route="probe")
+                if epoch == 1:
+                    assert receipt.get("killed"), receipt
+                    target = case / "warehouse/_ivm/views/default/precommit_mv"
+                    files = list(target.rglob("*"))
+                    assert any(p.suffix == ".parquet" and p.stat().st_size > 0 for p in files)
+                    assert not list((target / "_delta_log").glob("*.json"))
+                    (case / "uncommitted-files.json").write_text(json.dumps([
+                        {"path": str(p.relative_to(target)), "bytes": p.stat().st_size,
+                         "sha256": hashlib.sha256(p.read_bytes()).hexdigest()}
+                        for p in files if p.is_file()], indent=2))
+                    time.sleep(4)
+                else:
+                    assert receipt["exit"] == 0, receipt
+            events = [json.loads(e) for e in (case / "events-2.jsonl").read_text().splitlines()]
+            result = {"seed": a.seed+n, "build": a.build, "line": a.line, "policy": a.policy,
+                      "attempts": [e["detail"] for e in events if e["kind"] == "recovery_attempt"]}
+            assert len(result["attempts"]) == 5, result
+            (case / "summary.json").write_text(json.dumps(result, indent=2))
+            print(json.dumps(result), flush=True)
+        return
     if a.action == "createcrash":
         assert a.build == "fixed"
         for n in range(a.rounds):

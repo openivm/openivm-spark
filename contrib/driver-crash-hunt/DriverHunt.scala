@@ -165,6 +165,56 @@ object DriverHunt {
       } else if (mode.startsWith("stream")) {
         StreamingErrorHunt.run(s, root, mode, seed, faultPoint)
         if (mode == "stream-partial" && endWithKill) pause("stream_run_finished")
+      } else if (mode.startsWith("precommit")) {
+        val source = "hunt_inputs.precommit_source"
+        val name = "default.precommit_mv"
+        val query = s"SELECT v FROM $source WHERE ok"
+        val ddl = s"CREATE MATERIALIZED VIEW IF NOT EXISTS $name " +
+          s"TBLPROPERTIES ('$hashProperty'='${queryHash(query)}') " +
+          s"REFRESH POLICY INCREMENTAL $faultPoint AS $query"
+        if (mode == "precommit-seed") {
+          sql(s, s"CREATE DATABASE hunt_inputs LOCATION '${root.resolve("inputs")}'")
+          sql(s, s"CREATE TABLE $source (v INT, ok BOOLEAN) USING DELTA " +
+            "TBLPROPERTIES ('delta.enableChangeDataFeed'='true')")
+          sql(s, s"INSERT INTO $source VALUES (7,true),(7,true),(8,false)")
+          OpenIvmStateSync.backupNow(s)
+        } else if (mode == "precommit-write") {
+          System.setProperty("hunt.createTarget",
+            root.resolve("warehouse/_ivm/views/default/precommit_mv").toString)
+          System.setProperty("hunt.armed", "true")
+          ensureDeclaration(s, name, query, ddl, "materialization")
+          compare(s, name, query)
+        } else {
+          probe(s, name, query, "cold_initial_before_model_commands")
+          def attempt(label: String)(body: => Unit): Unit = {
+            try {
+              body
+              event("recovery_attempt", s"$label succeeded")
+            } catch {
+              case e: org.apache.spark.sql.AnalysisException =>
+                event("recovery_attempt", s"$label refused: ${e.getMessage}")
+              case e: IllegalArgumentException =>
+                event("recovery_attempt", s"$label refused: ${e.getMessage}")
+            }
+          }
+          attempt("production_cine") {
+            ensureDeclaration(s, name, query, ddl, "materialization")
+            sql(s, s"REFRESH MATERIALIZED VIEW $name")
+            compare(s, name, query)
+          }
+          attempt("direct_refresh") { sql(s, s"REFRESH MATERIALIZED VIEW $name") }
+          attempt("drop_if_exists") { sql(s, s"DROP MATERIALIZED VIEW IF EXISTS $name") }
+          attempt("production_after_drop") {
+            ensureDeclaration(s, name, query, ddl, "after_drop")
+            sql(s, s"REFRESH MATERIALIZED VIEW $name")
+            compare(s, name, query)
+          }
+          attempt("create_or_replace") {
+            sql(s, ddl.replace("CREATE MATERIALIZED VIEW IF NOT EXISTS", "CREATE OR REPLACE MATERIALIZED VIEW"))
+            compare(s, name, query)
+          }
+        }
+        event("success", mode)
       } else if (mode.startsWith("control")) {
         val source = s"delta.`${root.resolve("source")}`"
         val query = s"SELECT v FROM $source WHERE ok"

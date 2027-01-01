@@ -54,7 +54,12 @@ public final class FaultLocalFs extends LocalFileSystem {
         boolean partial = hit(path, "partial");
         boolean stopped = hit(path, "upload-kill");
         boolean timeout = hit(path, "timeout-after");
-        if (!partial && !stopped && !timeout) return delegate;
+        String createTarget = System.getProperty("hunt.createTarget", "");
+        boolean precommit = "true".equals(System.getProperty("hunt.armed"))
+            && "create-precommit-kill".equals(System.getProperty("hunt.fault"))
+            && !createTarget.isEmpty() && path.toUri().getPath().startsWith(createTarget + "/")
+            && path.getName().endsWith(".parquet") && fired.compareAndSet(false, true);
+        if (!partial && !stopped && !timeout && !precommit) return delegate;
         OutputStream wrapped = new FilterOutputStream(delegate) {
             private boolean written;
             @Override
@@ -74,6 +79,7 @@ public final class FaultLocalFs extends LocalFileSystem {
             @Override
             public void close() throws IOException {
                 super.close();
+                if (precommit) barrier("create-parquet-closed-before-delta-commit " + path.getName());
                 if (timeout) {
                     receipt("timeout-after-successful-close " + path.getName());
                     throw new java.net.SocketTimeoutException("Injected timeout after durable close");
