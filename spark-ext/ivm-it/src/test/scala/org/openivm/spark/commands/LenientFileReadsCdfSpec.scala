@@ -416,7 +416,8 @@ class LenientFileReadsCdfSpec extends IvmParitySpecBase("lenient-file-reads") wi
       val legacy = s"${clock.takeWhile(_ != '|')}|$digest:${clock.split(':').last}"
       MvCatalog.updateProperties(spark, saved.name, saved.properties.updated(ClockedCdf.Property, legacy))
       refreshMv(view.name)
-      meta(view.name).properties(ClockedCdf.Property) should endWith(legacy.dropWhile(_ != '|'))
+      meta(view.name).properties(ClockedCdf.Property) shouldBe clock
+      mvDataVersion(view.name) shouldBe saved.lastVersion
       assertMvCorrect(view.name, query)
     }
   }

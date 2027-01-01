@@ -364,7 +364,8 @@ private[commands] object ClockedCdf {
       proofQuery: Option[LogicalPlan],
       pushedIntoUnions: Boolean = false,
       // The view's query as written, before a plan froze its clock or folded its subqueries.
-      definition: Option[LogicalPlan] = None
+      definition: Option[LogicalPlan] = None,
+      normalizedSignature: Option[String] = None
   ) {
     def usesRanges: Boolean = plan.isInstanceOf[RangeGroups]
     def proveGroups: Boolean = plan.readsPriorInputs && !usesRanges &&
@@ -383,7 +384,7 @@ private[commands] object ClockedCdf {
     def compiled: CompiledRefresh = CompiledRefresh(plan.refreshType, plan.refreshTypeName, "", "")
 
     def state: Map[String, String] =
-      Map(Property -> s"$now|$signature") ++
+      Map(Property -> s"$now|${normalizedSignature.getOrElse(signature)}") ++
         (if (pushedIntoUnions) Map(UnionPushdownProperty -> "true") else Map.empty) ++
         (plan match {
           case sample: AnyRowsLimit          => Map(AnyRowsLimit.Property -> sample.limit.toString)
@@ -397,6 +398,9 @@ private[commands] object ClockedCdf {
       }
 
     def previous(properties: Map[String, String]): Instant = checkedInstant(properties, signature)
+
+    def normalizedPrevious(properties: Map[String, String]): Map[String, String] =
+      normalizedSignature.map(modern => Property -> s"${previous(properties)}|$modern").toMap
 
     def changes(input: Inputs, head: Snapshot): Option[Result] = {
       // A zero-row CTAS may publish an empty Parquet file. Check the
@@ -920,7 +924,13 @@ private[commands] object ClockedCdf {
     instant
   }
 
-  final case class Settings(signature: String, scope: String, lenient: Boolean) {
+  final case class Settings(
+      signature: String,
+      scope: String,
+      lenient: Boolean,
+      readFlags: (Boolean, Boolean),
+      normalizedSignature: Option[String] = None
+  ) {
     def previous(properties: Map[String, String]): Instant = checkedInstant(properties, signature)
   }
 
@@ -934,12 +944,13 @@ private[commands] object ClockedCdf {
     val query    = RewriteLineage.sha256Utf8(sql)
     val recorded = registered.flatMap(_.get(Property))
     val legacy   = recorded.exists(_.dropWhile(_ != '|').matches("""\|[^:]+:[a-f0-9]{64}:[a-f0-9]{64}"""))
-    val settings = FullSourceSnapshot.clockSettings(spark, clockPlan, scopePlan, legacy = false, semantic = true) ++
-      FullSourceSnapshot.clockSettings(spark, clockPlan, scopePlan, legacy)
-    val candidates = settings.map { case (clock, scope, lenient) =>
-      Settings(s"$clock:$query", scope, lenient)
-    }
-    val live = candidates.next()
+    def semantic = FullSourceSnapshot.clockSettings(spark, clockPlan, scopePlan, legacy = false, semantic = true)
+    def candidates(values: Iterator[(String, String, Boolean, (Boolean, Boolean))]) =
+      values.map { case (clock, scope, lenient, flags) =>
+        Settings(s"$clock:$query", scope, lenient, flags)
+      }
+    val modern = candidates(semantic)
+    val live   = modern.next()
     recorded
       .filter(saved =>
         saved.endsWith(s":$query") &&
@@ -948,7 +959,21 @@ private[commands] object ClockedCdf {
       .flatMap { saved =>
         Try(readInstant(saved)).toOption.flatMap { instant =>
           def matches(s: Settings) = saved == s"$instant|${s.signature}"
-          if (matches(live)) Some(live) else candidates.find(matches)
+          if (matches(live)) Some(live)
+          else
+            modern.find(matches).orElse {
+              candidates(FullSourceSnapshot.clockSettings(spark, clockPlan, scopePlan, legacy)).find(matches).map {
+                matched =>
+                  // A subscription also signs its scope with the old digest; migrate neither half on its own.
+                  val replacement =
+                    if (registered.exists(_.contains(DeltaSourcePolicy.Property))) None
+                    else
+                      candidates(semantic)
+                        .find(s => s.readFlags == matched.readFlags && s.lenient == matched.lenient)
+                        .map(_.signature)
+                  matched.copy(normalizedSignature = replacement)
+              }
+            }
         }
       }
       .getOrElse(live)
@@ -1069,7 +1094,15 @@ private[commands] object ClockedCdf {
       // A plan that reads its inputs only at the captured cut rewrites whatever rows the view holds: it proves none.
       val prove = p.readsPriorInputs && signed.lenient && registered.nonEmpty && !conf.ignoreCorruptFiles &&
         !conf.ignoreMissingFiles
-      Program(p, now, signed.signature, if (prove) Some(analyzed) else None, pushed, Some(analyzed))
+      Program(
+        p,
+        now,
+        signed.signature,
+        if (prove) Some(analyzed) else None,
+        pushed,
+        Some(analyzed),
+        signed.normalizedSignature
+      )
     }
   }
 }

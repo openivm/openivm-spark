@@ -12224,7 +12224,11 @@ case class RefreshMaterializedViewCommand(
         )
       }
 
-      def finalizeNoPending(): Unit = {
+      def finalizeNoPending(clock: Map[String, String] = Map.empty): Unit = {
+        def publish(properties: Map[String, String]): Unit =
+          if (!properties.forall { case (k, v) => meta.properties.get(k).contains(v) })
+            MvCatalog.updateProperties(spark, name, MvCatalog.lookup(spark, name).get.properties ++ properties)
+
         enforcePinnedSourceIdentityGate(meta)
         val cdf      = propagation.mode == ChangeFeedMode.Cdf
         val targetId = meta.properties.get(MvMetadata.TargetDeltaTableIdKey)
@@ -12236,6 +12240,7 @@ case class RefreshMaterializedViewCommand(
             s"Target changed for $viewLabel"
           )
           consumeFrozenSourceDeltas()
+          publish(clock)
           return
         }
         val maintenance = MvStateLag.maintenanceVersion(spark, name, meta)
@@ -12252,8 +12257,7 @@ case class RefreshMaterializedViewCommand(
         val history = historyProperties(Map.empty) ++
           (if (cdf && maintenance.isEmpty) SourceHistory.recordTarget(initialTarget, meta.lastVersion)
            else Map.empty)
-        if (!history.forall { case (k, v) => meta.properties.get(k).contains(v) })
-          MvCatalog.updateProperties(spark, name, MvCatalog.lookup(spark, name).get.properties ++ history)
+        publish(history ++ clock)
       }
 
       // A refresh whose input commits change no rows records proven maintenance of the view's own table as one without
@@ -15063,7 +15067,7 @@ case class RefreshMaterializedViewCommand(
           else None
         result match {
           case Some(ClockedCdf.Unchanged) =>
-            finalizeNoPending()
+            finalizeNoPending(clockedProgram.get.normalizedPrevious(meta.properties))
             emitEnd("no_pending_deltas", meta.refreshTypeName, 0)
             return Seq.empty
           case Some(update: ClockedCdf.Update) =>
