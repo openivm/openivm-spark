@@ -1775,7 +1775,7 @@ private[commands] object DeltaInputs extends Logging {
     if (
       state.path("definition").asText() != scope.digest ||
       !meta.properties.get(MvMetadata.DefinitionIdentityKey).contains(scope.digest)
-    ) throw subscriptionChanged(spark, meta)
+    ) throw subscriptionChanged(spark, meta, query)
     scope
   }
 
@@ -1784,7 +1784,7 @@ private[commands] object DeltaInputs extends Logging {
     * An earlier build also bound a subscription to where the driver that subscribed it kept its state, until a refresh
     * recorded its location-free digest on the view (#484, #511).
     */
-  def subscriptionChanged(spark: SparkSession, meta: MvMetadata): AnalysisException = {
+  def subscriptionChanged(spark: SparkSession, meta: MvMetadata, query: LogicalPlan): AnalysisException = {
     val view = MvCommandHelper.sqlIdent(meta.name)
     val earlier =
       if (meta.properties.contains(DeltaInputPlan.PortableProperty)) ""
@@ -1797,7 +1797,8 @@ private[commands] object DeltaInputs extends Logging {
       Map(
         "message" -> (s"${RefreshPolicyTransition.SubscriptionErrorClass}: The Delta input subscription of " +
           s"materialized view $view no longer matches it: its definition, a view it reads, an input's table, schema " +
-          "or change data feed, or the SQL settings it records changed. Nothing was changed. " +
+          s"or change data feed, or the SQL settings it records changed.${InputViews.named(InputViews.changed(meta, query))} " +
+          "Nothing was changed. " +
           s"${RefreshPolicyTransition.wedgedRecovery(spark, view, meta)} to subscribe to its inputs again.$earlier")
       )
     )

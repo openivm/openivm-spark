@@ -398,8 +398,12 @@ The single row contains `status`, `query_hash`, `target`, `target_table_id`,
 not the strategy that a future refresh is guaranteed to execute. `eligible` has a verified physical ID and null reason;
 `lifecycle_required` has a null ID and one of `registration_missing`,
 `state_lost`, `legacy_identity_missing`, `query_hash_policy`, `public_relation_missing`,
-`async_unsupported`, or `projection_changed`, for a view whose rows follow a
-projection an earlier build recorded and that every refresh refuses (#451). `state_lost` means OpenIVM created and refreshed the view, but this application cannot find its state.
+`async_unsupported`, `projection_changed`, for a view whose rows follow a
+projection an earlier build recorded and that every refresh refuses (#451), or
+`input_view_changed:` and the names of the catalog views that were redefined
+since the view was created or last refreshed, when every refresh refuses the
+new definition: a view with a Delta input subscription binds the definitions it
+reads, and no refresh adds an input table. DROP and CREATE the view to follow it. `state_lost` means OpenIVM created and refreshed the view, but this application cannot find its state.
 `projection_changed` comes before `async_unsupported`: it holds in every
 session, while asynchronous state synchronization only keeps this session's
 guard from running.
