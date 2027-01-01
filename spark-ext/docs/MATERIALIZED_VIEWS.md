@@ -4414,11 +4414,13 @@ returns `PASS`, `FAIL` or `UNAVAILABLE` with a reason.
 `RESTRICT`. A root with dependent materialized views or streaming tables
 raises `OPENIVM_DROP_RESTRICTED` before any reader is removed or stopped.
 `IF EXISTS` ignores a missing root only. `CASCADE` explicitly removes the
-readers, leaves first. A successful DROP returns one row per dependent (`dropped_dependent`, `kind`)
-in removal order, not a row for the requested view. `dropped_dependent` is
-fully qualified (for example, `spark_catalog.sales.daily`). A leaf or a
-missing `IF EXISTS` target returns no rows. An MV-only cascade also logs a
-single `WARN` listing the same qualified names in the same order.
+readers, leaves first. Overlapping cascades recheck the remaining readers
+before dropping them; an already-removed root is a no-op even without
+`IF EXISTS`. A successful DROP returns one row per dependent it removed
+(`dropped_dependent`, `kind`) in removal order, not a row for the requested view.
+`dropped_dependent` is fully qualified (for example, `spark_catalog.sales.daily`).
+A leaf or an ignored missing root returns no rows. An MV-only cascade also
+logs a single `WARN` listing the same qualified names in the same order.
 
 Before upgrading a job that intentionally removes a whole graph, change the
 statement to `DROP MATERIALIZED VIEW IF EXISTS p CASCADE` or drop leaves first.
