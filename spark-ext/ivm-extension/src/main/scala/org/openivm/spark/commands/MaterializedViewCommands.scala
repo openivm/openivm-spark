@@ -15686,14 +15686,17 @@ case class RefreshMaterializedViewCommand(
                 .mkString(", ")
               val values = columns.map(c => s"d.$c").mkString(", ")
               return applyBoundedCdf(cdfChangeBatches, "left_join_typed_keyed_replace") {
-                spark
-                  .sql(s"""MERGE INTO $target AS v USING (
+                TempViewSql
+                  .execute(
+                    spark,
+                    s"""MERGE INTO $target AS v USING (
                  |SELECT $tombstones, FALSE AS $marker FROM ${quoteCol(keysView)}
                  |WHERE ${heldLeftKey(target, targetKey)}
                  |UNION ALL SELECT $select, TRUE AS $marker FROM ${quoteCol(rowsView)}
                  |) AS d ON v.$targetKey <=> d.$targetKey AND NOT d.$marker
                  |WHEN MATCHED THEN DELETE
-                 |WHEN NOT MATCHED AND d.$marker THEN INSERT ($select) VALUES ($values)""".stripMargin)
+                 |WHEN NOT MATCHED AND d.$marker THEN INSERT ($select) VALUES ($values)""".stripMargin
+                  )
                   .collect()
               }
             }

@@ -21,6 +21,7 @@ import org.apache.spark.sql.functions.{
 }
 import org.apache.spark.sql.types.{DoubleType, FloatType, StringType, StructType}
 import org.openivm.spark.common.{
+  TempViewSql,
   CdfChangeBatch,
   CdfChangePropagation,
   CdfWatermarkCatalog,
@@ -327,8 +328,9 @@ private[commands] object RecomputeDiff {
               spark,
               WriteSizing.mergeConf(spark, spark.read.format("delta").load(location), sourceBytes)
             ) {
-              spark
-                .sql(
+              TempViewSql
+                .execute(
+                  spark,
                   s"MERGE INTO delta.${quote(location)} AS v USING ${quote(view)} AS d ON d.${quote(Delete)} AND " +
                     scoped + schema.fields
                       .map(same(_, "v", "d"))

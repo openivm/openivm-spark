@@ -23,8 +23,19 @@ object TempViewSql {
     ("""(?is)\s*CREATE\s+OR\s+REPLACE\s+TEMP(?:ORARY)?\s+VIEW\s+(""" + NamePart + """|\w+)\s+AS\s+(.+)""").r
   private val ThreePartName = s"$NamePart\\s*\\.\\s*$NamePart\\s*\\.\\s*$NamePart".r
 
+  private val LowShuffleMerge = "spark.microsoft.delta.merge.lowShuffle.enabled"
+
+  private[spark] def withSafeMerge[A](spark: SparkSession)(execute: => A): A = spark.conf.synchronized {
+    val previous = spark.sessionState.conf.getAllConfs.get(LowShuffleMerge)
+    spark.conf.set(LowShuffleMerge, "false")
+    try execute
+    finally previous.fold(spark.conf.unset(LowShuffleMerge))(spark.conf.set(LowShuffleMerge, _))
+  }
+
   def execute(spark: SparkSession, statement: String): DataFrame = {
-    val result = spark.sql(statement)
+    val result =
+      if (SparkRefreshRewriter.isMergeStatement(statement)) withSafeMerge(spark)(spark.sql(statement))
+      else spark.sql(statement)
     statement match {
       case CreateTempView(view, body) if referencesThreePartName(body) =>
         rebindUnresolvableView(spark, view, body)
