@@ -258,8 +258,8 @@ class PublishedTableCdfSpec extends IvmParitySpecBase("published-table") with Cd
   }
 
   it("#746 replaces foreign publication rows only with permanent opt-in and fences a racing writer") {
-    Seq("refresh", "create", "overwrite", "receipt", "race", "restore-owned", "restore-before", "strict").foreach {
-      mode =>
+    Seq("refresh", "create", "overwrite", "receipt", "race", "restore-owned", "restore-before", "strict", "enable")
+      .foreach { mode =>
         val prefix   = s"pub_retake_${mode.replace('-', '_')}"
         val input    = s"${prefix}_src"
         val out      = s"${prefix}_out"
@@ -269,9 +269,13 @@ class PublishedTableCdfSpec extends IvmParitySpecBase("published-table") with Cd
         sql(s"CREATE TABLE $input USING DELTA AS $accepted")
         val foreign      = "SELECT * FROM VALUES ('a'),('foreign'),(CAST(NULL AS STRING)) AS t(v)"
         val restoredRows = if (mode == "restore-owned") s"SELECT v FROM ($accepted) initial" else foreign
-        sql(s"CREATE TABLE $out USING DELTA TBLPROPERTIES ('business.owner'='team') AS $foreign")
+        val options =
+          if (mode == "enable") ",'dbt.fabricspark.materialized_view.query_hash'='0123456789abcdef0123456789abcdef'"
+          else ""
+        if (mode == "enable") sql(publish(view, out, query, options))
+        else sql(s"CREATE TABLE $out USING DELTA TBLPROPERTIES ('business.owner'='team') AS $foreign")
         val initial = head(out)
-        val ddl = publish(view, out, query, ",'openivm.publish.replace'='true'")
+        val ddl = publish(view, out, query, options + ",'openivm.publish.replace'='true'")
           .replace("VIEW ", "VIEW IF NOT EXISTS ")
         if (mode == "strict") {
           intercept[IllegalArgumentException](sql(publish(view, out, query))).getMessage should include(
@@ -301,11 +305,31 @@ class PublishedTableCdfSpec extends IvmParitySpecBase("published-table") with Cd
                 if (!committed) throw new IllegalStateException("first publication interrupted")
               )(sql(ddl))
             }.getMessage should include("first publication interrupted")
+          val beforeEnable = if (mode == "enable") Some(meta(view) -> spark.table(out).inputFiles.toSet) else None
+          beforeEnable.foreach { case (before, _) =>
+            Seq(
+              ddl.replace("'true'", "'false'"),
+              ddl.replace(query, query + " WHERE v IS NOT NULL"),
+              ddl.replace(options, options + ",'openivm.publish.takeover'='invalid'")
+            ).foreach { changed =>
+              intercept[IllegalArgumentException](sql(changed))
+              meta(view) shouldBe before
+              head(out).version shouldBe initial.version
+            }
+          }
           sql(ddl)
-          head(out).version shouldBe initial.version + 1
+          head(out).version shouldBe initial.version + (if (mode == "enable") 0 else 1)
           head(out).metadata.id shouldBe initial.metadata.id
-          head(out).metadata.configuration("business.owner") shouldBe "team"
-          head(out).metadata.configuration("openivm.publication.originalVersion") shouldBe initial.version.toString
+          if (mode != "enable") {
+            head(out).metadata.configuration("business.owner") shouldBe "team"
+            head(out).metadata.configuration("openivm.publication.originalVersion") shouldBe initial.version.toString
+          }
+          beforeEnable.foreach { case (before, files) =>
+            meta(view).lastVersion shouldBe before.lastVersion
+            spark.table(out).inputFiles.toSet shouldBe files
+            meta(view).properties("openivm.publish.replace") shouldBe "true"
+            intercept[IllegalArgumentException](sql(ddl.replace(",'openivm.publish.replace'='true'", "")))
+          }
           assertMvCorrect(out, query)
           val retained = meta(view)
           if (mode.startsWith("restore-")) {
@@ -380,6 +404,6 @@ class PublishedTableCdfSpec extends IvmParitySpecBase("published-table") with Cd
             guard(out) shouldBe protectedCut
           }
         }
-    }
+      }
   }
 }

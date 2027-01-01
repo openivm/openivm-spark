@@ -81,6 +81,10 @@ private[commands] object PublishedTable {
 
   private def replaces(props: Map[String, String]): Boolean = props.get(ReplaceRows).contains("true")
 
+  def enablesReplacement(meta: MvMetadata, next: Map[String, String]): Boolean =
+    meta.properties.contains(Table) && !meta.properties.contains(ReplaceRows) &&
+      replaces(next) && !changesDestination(meta, next - ReplaceRows)
+
   private def sibling(spark: SparkSession, meta: MvMetadata): TableIdentifier =
     MvCatalog.qualifiedName(spark, meta.name).copy(table = meta.properties(Table))
 
@@ -257,14 +261,17 @@ private[commands] object PublishedTable {
         .lookupForRelation(spark, name)
         .filter(_ == found)
         .getOrElse(throw new IllegalStateException(s"Publisher $name was replaced"))
+      val enabling = declaration.exists(cmd => cmd.ifNotExists && enablesReplacement(meta, cmd.properties))
       declaration.filter(_.ifNotExists).foreach { cmd =>
+        val original = if (enabling) cmd.copy(properties = cmd.properties - ReplaceRows) else cmd
         require(
           MaterializedViewReplacement
-            .sameStatement(spark, cmd, meta, declaring = false) && cmd.refreshPolicy == meta.refreshPolicy,
+            .sameStatement(spark, original, meta, declaring = false) && cmd.refreshPolicy == meta.refreshPolicy,
           "Publication retry differs from the original CREATE"
         )
+        if (enabling) MaterializedViewReplacement.requireEquivalent(spark, original, meta)
       }
-      val props    = meta.properties
+      val props    = if (enabling) meta.properties + (ReplaceRows -> "true") else meta.properties
       val target   = sibling(spark, meta)
       val path     = props(Location)
       val log      = DeltaLog.forTable(spark, new Path(path))
@@ -329,6 +336,13 @@ private[commands] object PublishedTable {
             requireExists = true,
             expectedTableId = Some(if (retake) head.metadata.id else props(Destination))
           )
+      }
+      if (enabling) {
+        require(!fresh, "Complete the original publication before enabling replacement")
+        OpenIvmStateSync.checkWriter(spark)
+        MvCatalog.updateProperties(spark, meta.name, props - InitialCut)
+        OpenIvmStateSync.backupNow(spark)
+        return
       }
       if (retake && declaration.exists(_.ifNotExists) && !props.contains(InitialCut)) return
       val previous = if (attached && !retake) state(Cut).toLong else -1L
