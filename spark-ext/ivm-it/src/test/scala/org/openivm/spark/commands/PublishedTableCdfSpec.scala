@@ -2,11 +2,13 @@ package org.openivm.spark.commands
 
 import java.io.IOException
 import java.nio.file.{Files, Paths}
+import java.util.concurrent.{CountDownLatch, FutureTask, TimeUnit}
 
 import org.apache.spark.sql.delta.Snapshot
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.delta.actions.{AddFile, RemoveFile}
 import org.openivm.spark.common.{DeltaTableVersion, FeatureGate, MvCatalog, MvMetadata, RefreshTypeCode}
+import org.openivm.spark.common.rocksdb.{OpenIvmRocksDBRegistry, RocksDBCodec}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 class PublishedTableCdfSpec extends IvmParitySpecBase("published-table") with CdfMode {
@@ -503,6 +505,68 @@ class PublishedTableCdfSpec extends IvmParitySpecBase("published-table") with Cd
       "pub791_exact_changes",
       "SELECT * FROM VALUES (2,20,'delete'),(2,21,'insert') AS t(k,v,_change_type)"
     )
+  }
+
+  it("#791 reclaims two publications while another CREATE is opening its first metadata shard") {
+    val root    = "pub791_parallel_root"
+    val first   = "pub791_parallel_first"
+    val second  = "pub791_parallel_second"
+    val plain   = "pub791_parallel_plain"
+    val left    = "pub791_parallel_left"
+    val right   = "pub791_parallel_right"
+    val replace = ",'openivm.publish.replace'='true'"
+    val body    = "SELECT k FROM pub791_parallel_src"
+    sql("CREATE TABLE pub791_parallel_src USING DELTA AS SELECT 1 AS k")
+    sql(s"CREATE MATERIALIZED VIEW $root AS $body")
+    sql(publish(first, left, s"SELECT k FROM $root", replace))
+    sql(publish(second, right, s"SELECT k FROM $root", replace))
+    val ids = Seq(left, right).map(head(_).metadata.id)
+    sql(s"DROP MATERIALIZED VIEW $root CASCADE")
+
+    val ordinaryOpening  = new CountDownLatch(1)
+    val publisherOpens   = new CountDownLatch(2)
+    val resumePublishers = new CountDownLatch(1)
+    val resumeOrdinary   = new CountDownLatch(1)
+    val shardOwners = (for {
+      name <- Seq(plain, first, second)
+      key  <- Seq(name, s"${spark.catalog.currentDatabase}.$name")
+    } yield RocksDBCodec.safePathSegment(key) -> name).toMap
+    OpenIvmRocksDBRegistry.setBeforeFirstOpenForTesting { path =>
+      shardOwners.get(Paths.get(path).getParent.getFileName.toString).foreach { name =>
+        Files.createDirectories(Paths.get(path))
+        assert(Files.notExists(Paths.get(path).resolve("CURRENT")))
+        if (name == plain) {
+          ordinaryOpening.countDown()
+          assert(resumeOrdinary.await(120, TimeUnit.SECONDS))
+        } else {
+          publisherOpens.countDown()
+          assert(resumePublishers.await(60, TimeUnit.SECONDS))
+        }
+      }
+    }
+    def start(statement: String): FutureTask[Unit] = {
+      val task   = new FutureTask[Unit](() => { sql(statement).collect(); () })
+      val thread = new Thread(task, "concurrent-publisher-create")
+      thread.setDaemon(true)
+      thread.start()
+      task
+    }
+    val ordinary = start(s"CREATE MATERIALIZED VIEW $plain AS $body")
+    try {
+      ordinaryOpening.await(30, TimeUnit.SECONDS) shouldBe true
+      val publishers = Seq(start(publish(first, left, body, replace)), start(publish(second, right, body, replace)))
+      publisherOpens.await(40, TimeUnit.SECONDS) shouldBe true
+      resumePublishers.countDown()
+      publishers.foreach(_.get(80, TimeUnit.SECONDS))
+      Seq(left, right).map(head(_).metadata.id) shouldBe ids
+      resumeOrdinary.countDown()
+      ordinary.get(60, TimeUnit.SECONDS)
+      assertMvCorrect(plain, body)
+    } finally {
+      resumePublishers.countDown()
+      resumeOrdinary.countDown()
+      OpenIvmRocksDBRegistry.setBeforeFirstOpenForTesting(_ => ())
+    }
   }
 
   it("#746 replaces foreign publication rows only with permanent opt-in and fences a racing writer") {

@@ -12,7 +12,7 @@ import org.slf4j.LoggerFactory
 
 import java.io.{File, IOException}
 import java.nio.charset.StandardCharsets.UTF_8
-import java.nio.file.{Files, Paths}
+import java.nio.file.{Files, LinkOption, Paths}
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger}
@@ -71,10 +71,11 @@ object OpenIvmRocksDBRegistry {
     // the registry re-fetches the current slot instead.
     // Written under `lock` and never cleared, so a reader may check it without the lock.
     @volatile private var retired: Boolean = false
+    @volatile var initializingNewDb: Boolean = false
     // A store that `transient` left open under `lock` for the next thread already waiting in `transient`, so a queue
     // of writers opens it once. Every other use of the slot closes it first.
-    private var handedOver: Handover = null
-    private val transientWaiters     = new AtomicInteger(0)
+    private var handedOver: Handover         = null
+    private val transientWaiters             = new AtomicInteger(0)
 
     private def closeHandover(): Unit = {
       val open = handedOver
@@ -103,7 +104,9 @@ object OpenIvmRocksDBRegistry {
             conf,
             requestedColumnFamilies.toSeq.sorted.filterNot(_ == OpenIvmRocksDB.DefaultColumnFamilyName)
           )
+          initializingNewDb = !conf.multiProcess && Files.notExists(Paths.get(canonicalPath), LinkOption.NOFOLLOW_LINKS)
           try {
+            if (initializingNewDb) beforeFirstOpenForTesting(canonicalPath)
             db.load()
             OpenIvmMaintenanceCoordinator.register(db, conf)
             entry = Entry(db, requestedColumnFamilies, Set(appId))
@@ -112,7 +115,7 @@ object OpenIvmRocksDBRegistry {
           } catch {
             case error: Throwable =>
               cleanupFailedOpen(db, error)
-          }
+          } finally initializingNewDb = false
         }
       } finally {
         lock.unlock()
@@ -443,6 +446,14 @@ object OpenIvmRocksDBRegistry {
   // slot lock is acquired. Lets a deterministic test force the exact
   // select-then-retire-then-open interleaving. A volatile no-op in production.
   @volatile private var afterSlotSelectionHookForTesting: String => Unit = (_: String) => ()
+  @volatile private var beforeFirstOpenForTesting: String => Unit        = (_: String) => ()
+
+  private[spark] def setBeforeFirstOpenForTesting(hook: String => Unit): Unit =
+    beforeFirstOpenForTesting = hook
+
+  // The slot is still opening a path that did not exist before this open. No registration can be written there yet.
+  private[common] def isInitializingNewDb(dbPath: String): Boolean =
+    Option(entries.get(canonicalLocalPath(dbPath))).exists(_.initializingNewDb)
 
   // Internal control signal: a `getOrOpen` reached a slot that was retired by a
   // concurrent prune. The caller re-fetches the current slot and retries. Never
