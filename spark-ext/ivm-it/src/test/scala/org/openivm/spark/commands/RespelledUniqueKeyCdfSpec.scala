@@ -15,7 +15,6 @@ class RespelledUniqueKeyCdfSpec extends IvmParitySpecBase("respelled-unique-key"
   private val hash      = "0123456789abcdef0123456789abcdef"
   private val Violation = "MATERIALIZED_VIEW_UNIQUE_KEY_VIOLATED"
   private val ReliedOn  = "MATERIALIZED_VIEW_UNIQUE_KEY_RELIED_ON"
-  private val Tied      = "NONDETERMINISTIC_WINDOW_ORDER"
 
   private def create(view: String, query: String, key: Option[String] = None, verb: String = "CREATE"): Unit = {
     val declared = key.fold("")(k => s", 'openivm.contract.uniqueKey'='$k'")
@@ -86,8 +85,11 @@ class RespelledUniqueKeyCdfSpec extends IvmParitySpecBase("respelled-unique-key"
          |FROM latest l LEFT JOIN $owner o ON l.alias = o.`owner-id`""".stripMargin
     create("rsk_r_owner_plain", owner)
     create("rsk_r_owner", owner, Some("""["owner-id"]"""))
-    intercept[AnalysisException](create("rsk_r_fact_plain", fact("rsk_r_owner_plain"))).getMessage should
-      include(s"cannot use INCREMENTAL STRICT: $Tied")
+    val plain = fact("rsk_r_owner_plain")
+    TieOrder.findings(spark, sql(plain).queryExecution.analyzed).map(_.code) shouldBe Seq(TieOrder.WindowCode)
+    TieOrder.findings(spark, sql(fact("rsk_r_owner")).queryExecution.analyzed) shouldBe empty
+    create("rsk_r_fact_plain", plain)
+    assertMvCorrect("rsk_r_fact_plain", plain.replace("ORDER BY l.k)", "ORDER BY l.k, STRUCT(*))"))
     create("rsk_r_fact", fact("rsk_r_owner"))
     assertMvCorrect("rsk_r_fact", fact("rsk_r_owner"))
     Seq(
