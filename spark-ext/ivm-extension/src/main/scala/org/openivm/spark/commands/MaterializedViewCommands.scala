@@ -3263,7 +3263,7 @@ private[commands] object MvCommandHelper {
       spark: SparkSession,
       location: String,
       reclaimPendingFor: Option[(TableIdentifier, TableIdentifier)] = None,
-      replayEmpty: Option[CreateCommitReceipt] = None
+      declared: Option[CreateCommitReceipt] = None
   ): Option[Map[String, String]] =
     if (!DeltaTable.isDeltaTable(spark, location)) None
     else {
@@ -3272,8 +3272,7 @@ private[commands] object MvCommandHelper {
       properties.get(CreateRecoveryWatermarksMarker) match {
         case Some(value)
             if value.equalsIgnoreCase("true") ||
-              (value == "pending" && replayEmpty
-                .exists(r => r.tableId == detail.getAs[String]("id") && r.commits.size == 1)) =>
+              (value == "pending" && declared.exists(_.tableId == detail.getAs[String]("id"))) =>
           val stateKeys = Set(
             InterceptLoadKey,
             CdfCreateSnapshots.Property,
@@ -6924,9 +6923,12 @@ case class CreateMaterializedViewCommand(
             unclaimedCreateData(spark, name, dataIdent, dataLocation, own = registered, includeNested = true),
             s"Declared CREATE location is claimed: $dataLocation"
           )
-          if (target.version == 1L) reservationProof.finishDeclaredLoad(target, None)
-          else reservationProof.verifyStaged(target)
-        } else reservationProof.verifyStaged(target)
+          if (target.version == 1L) {
+            CdfCreateSnapshots
+              .verifyRecovered(spark, target.metadata.configuration, qualNames, CreateLoadInputs.RetryRemedy)
+          }
+        }
+        reservationProof.verifyStaged(target)
       }
     val rebuildReserved = reservedTarget && !reservationProof.recorded && stagedRecovery.isEmpty
     val unpublishedSampleId = existingLoad.filter(_ => anyRows && !rebuildReserved).map { target =>
@@ -6991,7 +6993,7 @@ case class CreateMaterializedViewCommand(
         spark,
         dataLocation,
         Some(name -> dataIdent),
-        emptyDeclaration.flatMap(_ => stagedRecovery)
+        declared.flatMap(_ => stagedRecovery)
       ).map(reusableLoad)
     val watermarkProps = profile.timeStep("create_capture_watermarks", s"sources=${qualNames.size}") {
       val pinnedVersions = SparkTimeTravelSql.resolvedVersionPins(pinBinding.resolvedPins)
@@ -7127,6 +7129,10 @@ case class CreateMaterializedViewCommand(
               val loaded = if (replayReceipt.isEmpty) target else target.deltaLog.update()
               ClockedCdf.verifyBaseline(spark, original, instant, cut, loaded, loaded.version)
             }
+          }
+          // Only a retry that passed every check above may seal the declared load.
+          declared.filter(_.version == 1L).foreach { target =>
+            replayReceipt = Some(reservationProof.finishDeclaredLoad(target, None))
           }
           recovered
         case None =>
@@ -25019,7 +25025,7 @@ case class DropMaterializedViewCommand(
         val byIdentity = previous.descendants.map(t => t.identity -> t.copy(causedBy = None)).toMap
         if (
           next.root != previous.root ||
-          next.descendants.exists(t => byIdentity.get(t.identity).exists(_ != t.copy(causedBy = None)))
+          next.descendants.exists(t => !byIdentity.get(t.identity).contains(t.copy(causedBy = None)))
         ) changedDependencies()
       }
 

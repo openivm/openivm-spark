@@ -670,6 +670,67 @@ class PublishedTableCdfSpec extends IvmParitySpecBase("published-table") with Cd
     assertMvCorrect(out, changed)
   }
 
+  it("keeps a log reader of a published MAP current after the publisher replaced every row") {
+    sql("CREATE TABLE pubmap_src USING DELTA AS SELECT 1 AS id, map('a', 1) AS attrs")
+    sql(publish("pubmap_mv", "pubmap_out", "SELECT id, attrs FROM pubmap_src").replace("INCREMENTAL STRICT", "FULL"))
+    sql("CREATE MATERIALIZED VIEW pubmap_ids AS SELECT id FROM pubmap_out WITH ('changeFeedMode'='log')")
+    sql("INSERT OVERWRITE pubmap_src SELECT 2, map('b', 2)")
+    refreshMv("pubmap_mv")
+    refreshMv("pubmap_ids")
+    assertMvCorrect("pubmap_ids", "SELECT 2 AS id")
+  }
+
+  Seq(("log", "true"), ("cdf", "true"), ("cdf", "false")).foreach { case (mode, rows) =>
+    it(s"keeps a $mode reader current after the files of a whole replacement (rows $rows) expired") {
+      val Seq(src, mv, out, ids) = Seq("src", "mv", "out", "ids").map(part => s"pubexp_${mode}_${rows}_$part")
+      def ddl(view: String)      = publish(view, out, s"SELECT id FROM $src", ",'openivm.publish.replace'='true'")
+      sql(s"CREATE TABLE $src USING DELTA AS SELECT 1 AS id")
+      sql(ddl(mv))
+      if (mode == "cdf") sql(s"ALTER TABLE $out SET TBLPROPERTIES ('delta.enableChangeDataFeed'='true')")
+      sql(
+        s"CREATE MATERIALIZED VIEW $ids REFRESH POLICY INCREMENTAL STRICT AS SELECT id FROM $out " +
+          s"WITH ('changeFeedMode'='$mode','skipChangeCommits'='false')"
+      )
+      def files() = head(out).allFiles.collect().map(_.path).toSet
+      val before  = files()
+      sql(s"DROP MATERIALIZED VIEW $mv")
+      sql(s"INSERT OVERWRITE $src SELECT 2 WHERE $rows")
+      sql(ddl(s"${mv}_2"))
+      before.intersect(files()) shouldBe empty
+      val root    = Paths.get(head(out).path.getParent.toUri)
+      val changes = root.resolve("_change_data")
+      Files.exists(changes) shouldBe (mode == "cdf")
+      before.foreach(path => Files.delete(root.resolve(path)))
+      if (mode == "cdf") org.apache.commons.io.FileUtils.cleanDirectory(changes.toFile)
+      refreshMv(ids)
+      assertMvCorrect(ids, s"SELECT 2 AS id WHERE $rows")
+    }
+  }
+
+  it("reclaims a retired publication of an ARRAY column, or refuses it before registering the view") {
+    sql("CREATE TABLE pubarr_src USING DELTA AS SELECT 1 AS k, array(1, 2) AS items")
+    val query = "SELECT k, items FROM pubarr_src"
+    def ddl(view: String): String =
+      publish(view, s"${view}_out", query, ",'openivm.publish.replace'='true'").replace("INCREMENTAL STRICT", "FULL")
+    val views = Seq("pubarr_plain", "pubarr_feed")
+    views.foreach { view =>
+      sql(ddl(view))
+      sql(s"DROP MATERIALIZED VIEW $view")
+    }
+    sql("ALTER TABLE pubarr_feed_out SET TBLPROPERTIES ('delta.enableChangeDataFeed'='true')")
+    sql("INSERT INTO pubarr_src VALUES (2, array(3))")
+
+    sql(ddl("pubarr_plain"))
+    assertMvCorrect("pubarr_plain_out", query)
+    val before = head("pubarr_feed_out")
+    intercept[IllegalArgumentException](sql(ddl("pubarr_feed"))).getMessage should include("exact publication changes")
+    MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier("pubarr_feed")) shouldBe None
+    head("pubarr_feed_out").version shouldBe before.version
+    sql("ALTER TABLE pubarr_feed_out SET TBLPROPERTIES ('delta.enableChangeDataFeed'='false')")
+    sql(ddl("pubarr_feed"))
+    assertMvCorrect("pubarr_feed_out", query)
+  }
+
   it("#791 reclaims two publications while another CREATE is opening its first metadata shard") {
     val root    = "pub791_parallel_root"
     val first   = "pub791_parallel_first"

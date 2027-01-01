@@ -2,8 +2,8 @@ package org.openivm.spark.common.rocksdb
 
 import java.io.File
 import java.nio.file.Files
-import java.util.concurrent.{CountDownLatch, FutureTask, TimeUnit}
-import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.{CountDownLatch, ExecutionException, FutureTask, TimeUnit}
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger}
 import org.apache.hadoop.fs.Path
 import org.apache.logging.log4j.Level
 import org.apache.logging.log4j.core.{LogEvent, LoggerContext}
@@ -84,6 +84,42 @@ abstract class MaterializedDropCascadeScenarios extends IvmParitySpecBase("mv-dr
     } finally {
       resume.countDown()
       planner.join(90000L)
+    }
+  }
+
+  it("refuses a CASCADE when another session creates a reader after its plan") {
+    spark.conf.set(FeatureGate.StateSyncAsyncEnabledKey, "false")
+    val db = s"mdc_late_$modeLabel"
+    sql(s"CREATE DATABASE $db")
+    sql(s"CREATE TABLE $db.src USING DELTA AS SELECT 1 AS id")
+    sql(s"CREATE MATERIALIZED VIEW $db.p AS SELECT id FROM $db.src")
+    sql(s"CREATE MATERIALIZED VIEW $db.leaf AS SELECT id FROM $db.p")
+
+    val planned = new CountDownLatch(1)
+    val resume  = new CountDownLatch(1)
+    val listed  = new AtomicInteger()
+    val drop = new FutureTask[Unit](() =>
+      CommandConcurrencyInjection.sampleStage.withValue(Some { stage =>
+        // The second listing is the leaf's: the readers of p are already in the plan.
+        if (stage == "cascade_readers" && listed.incrementAndGet() == 2) {
+          planned.countDown()
+          assert(resume.await(90, TimeUnit.SECONDS))
+        }
+      }) { sql(s"DROP MATERIALIZED VIEW $db.p CASCADE").collect(); () }
+    )
+    val session = new Thread(drop, "late-reader-cascade")
+    session.setDaemon(true)
+    session.start()
+    try {
+      planned.await(30, TimeUnit.SECONDS) shouldBe true
+      sql(s"CREATE MATERIALIZED VIEW $db.late AS SELECT id FROM $db.p")
+      resume.countDown()
+      val refusal = intercept[ExecutionException](drop.get(90, TimeUnit.SECONDS)).getCause
+      refusal.getMessage should include("dependencies changed during DROP admission")
+      for (view <- Seq("p", "leaf", "late")) assertMvCorrect(s"$db.$view", "SELECT 1 AS id")
+    } finally {
+      resume.countDown()
+      session.join(90000L)
     }
   }
 

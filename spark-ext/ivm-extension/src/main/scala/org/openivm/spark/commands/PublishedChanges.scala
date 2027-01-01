@@ -24,11 +24,6 @@ private[commands] object PublishedChanges {
   import DistinctPresence.SignColumn
   import LocatedReplace.{File, Position}
 
-  private def supports(schema: StructType): Boolean = {
-    val reserved = Set(File, Position, SignColumn, "_metadata", "_change_type")
-    RecomputeDiff.supports(schema) && !schema.exists(f => reserved.exists(_.equalsIgnoreCase(f.name)))
-  }
-
   private def difference(current: DataFrame, prior: DataFrame): DataFrame =
     current.withColumn(SignColumn, lit(1L)).unionByName(prior.withColumn(SignColumn, lit(-1L)))
 
@@ -45,7 +40,7 @@ private[commands] object PublishedChanges {
     val conf   = spark.sessionState.conf
     if (
       head.version != meta.lastVersion || !CDCReader.isCDCEnabledOnTable(head.metadata, spark) ||
-      !LocatedReplace.simpleProtocol(head) || head.metadata.partitionColumns.nonEmpty || !supports(schema) ||
+      !LocatedReplace.simpleProtocol(head) || head.metadata.partitionColumns.nonEmpty || !comparable(schema) ||
       schema.exists(f => CharVarcharUtils.getRawType(f.metadata).nonEmpty) ||
       !UnionRepairKeys.matches(current.select(), current, schema) ||
       conf.getConf(DeltaSQLConf.DELTA_IDEMPOTENT_DML_TXN_APP_ID).nonEmpty ||
@@ -74,6 +69,19 @@ private[commands] object PublishedChanges {
     true
   }
 
+  private val Reserved = Set(File, Position, SignColumn, "_metadata", "_change_type")
+
+  def comparable(schema: StructType): Boolean =
+    RecomputeDiff.supports(schema) && !schema.exists(f => Reserved.exists(_.equalsIgnoreCase(f.name)))
+
+  /** A takeover must not report unchanged rows as changes to readers of the published change feed. */
+  def requireExact(spark: SparkSession, head: Snapshot, schema: StructType): Unit =
+    require(
+      comparable(schema) || !CDCReader.isCDCEnabledOnTable(head.metadata, spark),
+      "Cannot preserve exact publication changes for this schema; disable the destination's change data feed " +
+        "or publish to a new table"
+    )
+
   /** A filter or a projection commutes with signed images. A global limit does not: compare its bounded
     * public rows instead. An unavailable feed must never be interpreted as an empty change set.
     */
@@ -88,8 +96,8 @@ private[commands] object PublishedChanges {
       exactFeed: Boolean = false
   ): Seq[Action] = {
     if (previous >= 0L && DeltaInputRefresh.provesMaintenance(source.deltaLog, previous, source)) return Nil
-    if (!supports(schema)) {
-      require(!exactFeed, "Cannot preserve exact publication changes for this schema")
+    if (!comparable(schema)) {
+      if (exactFeed) requireExact(spark, txn.snapshot, schema)
       return PublishedTable.replace(txn, rows)
     }
     val head        = txn.snapshot

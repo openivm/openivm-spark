@@ -27,6 +27,9 @@ package org.openivm.spark.commands {
     it("keeps named lazy semantic defaults stable until their effective value changes") {
       val before = FullSourceSnapshot.settings(spark)
       if (spark.version.startsWith("4.1.")) {
+        val disabled = Map("spark.sql.collation.trim.enabled" -> "false")
+        spark.sessionState.conf.getAllDefinedConfs.exists(_._1 == disabled.head._1) shouldBe false
+        MvCommandHelper.withSessionConf(spark, disabled)(FullSourceSnapshot.settings(spark) should not be before)
         Seq(
           "ALLOW_COLLATIONS_IN_MAP_KEYS",
           "OBJECT_LEVEL_COLLATIONS_ENABLED",
@@ -35,10 +38,23 @@ package org.openivm.spark.commands {
           "COLLATION_AWARE_HASHING_ENABLED"
         ).foreach(name => SQLConf.getClass.getMethod(name).invoke(SQLConf))
         FullSourceSnapshot.settings(spark) shouldBe before
-        MvCommandHelper.withSessionConf(spark, Map("spark.sql.collation.trim.enabled" -> "false")) {
-          FullSourceSnapshot.settings(spark) should not be before
-        }
+        MvCommandHelper.withSessionConf(spark, disabled)(FullSourceSnapshot.settings(spark) should not be before)
       }
+    }
+
+    it("counts an explicit setting only as far as this Spark version reads it") {
+      val before = FullSourceSnapshot.settings(spark)
+      def under(key: String, value: String): String =
+        MvCommandHelper.withSessionConf(spark, Map(key -> value))(FullSourceSnapshot.settings(spark))
+      under("spark.sql.ansi.strictIndexOperator", "true") shouldBe before
+      val rebase      = "spark.sql.parquet.datetimeRebaseModeInRead"
+      val alternative = "spark.sql.legacy.parquet.datetimeRebaseModeInRead"
+      under(alternative, spark.conf.get(rebase)) shouldBe before
+      val renamed = under(alternative, "LEGACY")
+      renamed should not be before
+      renamed shouldBe under(rebase, "LEGACY")
+      under("spark.sql.files.supportSecondOffsetFormat", "true") shouldBe before
+      under("spark.sql.files.supportSecondOffsetFormat", "false") should not be before
     }
 
     it("ignores new and changed unset defaults and physical settings without changing incremental rows") {
