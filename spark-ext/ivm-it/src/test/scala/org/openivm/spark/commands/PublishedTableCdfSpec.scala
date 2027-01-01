@@ -573,6 +573,16 @@ class PublishedTableCdfSpec extends IvmParitySpecBase("published-table") with Cd
     )
   }
 
+  it("keeps a log reader of a published MAP current after the publisher replaced every row") {
+    sql("CREATE TABLE pubmap_src USING DELTA AS SELECT 1 AS id, map('a', 1) AS attrs")
+    sql(publish("pubmap_mv", "pubmap_out", "SELECT id, attrs FROM pubmap_src").replace("INCREMENTAL STRICT", "FULL"))
+    sql("CREATE MATERIALIZED VIEW pubmap_ids AS SELECT id FROM pubmap_out WITH ('changeFeedMode'='log')")
+    sql("INSERT OVERWRITE pubmap_src SELECT 2, map('b', 2)")
+    refreshMv("pubmap_mv")
+    refreshMv("pubmap_ids")
+    assertMvCorrect("pubmap_ids", "SELECT 2 AS id")
+  }
+
   it("reclaims a retired publication of an ARRAY column, or refuses it before registering the view") {
     sql("CREATE TABLE pubarr_src USING DELTA AS SELECT 1 AS k, array(1, 2) AS items")
     val query = "SELECT k, items FROM pubarr_src"
