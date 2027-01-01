@@ -46,7 +46,14 @@ package org.openivm.spark.commands {
         try
           MvCommandHelper.withSessionConf(
             spark,
-            Map("spark.sql.shuffle.partitions" -> "3", "spark.sql.parquet.vorder.enabled" -> "true")
+            Map(
+              "spark.sql.shuffle.partitions"                -> "3",
+              "spark.sql.parquet.vorder.enabled"            -> "true",
+              "spark.sql.parquet.native.writer.enabled"     -> "true",
+              "spark.sql.join.preferSortMergeJoin"          -> "false",
+              "spark.sql.parquet.datetimeRebaseModeInWrite" -> "CORRECTED",
+              "spark.sql.parquet.int96RebaseModeInWrite"    -> "CORRECTED"
+            )
           ) {
             FullSourceSnapshot.settings(spark) shouldBe before
             sql("INSERT INTO rsf_input VALUES (2,30,current_date())")
@@ -100,7 +107,7 @@ package org.openivm.spark.commands {
         RuntimeConfRegistration.unregister(entry)
         entry = SQLConf.buildConf(semanticKey).booleanConf.createWithDefault(true)
         FullSourceSnapshot.settings(spark) shouldBe before
-        MvCommandHelper.withSessionConf(spark, Map(semanticKey -> "false")) {
+        MvCommandHelper.withSessionConf(spark, Map("spark.sql.openivm.test.unknownSemanticOption" -> "false")) {
           FullSourceSnapshot.settings(spark) should not be before
         }
       } finally RuntimeConfRegistration.unregister(entry)

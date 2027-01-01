@@ -93,6 +93,36 @@ private[spark] object SqlSettingsDigestInput {
     "collation.trim.enabled",
     "datetime.java8API.enabled",
     "decimalOperations.allowPrecisionLoss",
+    "allowNamedFunctionArguments",
+    "analyzer.allowSubqueryExpressionsInLambdasOrHigherOrderFunctions",
+    "analyzer.failAmbiguousSelfJoin",
+    "analyzer.preferColumnOverLcaInArrayIndex",
+    "analyzer.scalarSubqueryAllowGroupByColumnEqualToConstant",
+    "analyzer.sqlFunctionResolution.applyConfOverrides",
+    "assumeAnsiFalseIfNotPersisted.enabled",
+    "chunkBase64String.enabled",
+    "columnNameOfCorruptRecord",
+    "defaultColumn.enabled",
+    "defaultColumn.useNullsForMissingDefaultValues",
+    "enforceTypeCoercionBeforeUnionDeduplication.enabled",
+    "fromJsonForceNullableSchema",
+    "function.concatBinaryAsString",
+    "function.eltOutputAsString",
+    "icu.caseMappings.enabled",
+    "mapZipWithUsesJavaCollections",
+    "mergeNestedTypeCoercion.enabled",
+    "preserveCharVarcharTypeInfo",
+    "prioritizeOrdinalResolutionInSort.enabled",
+    "retainGroupColumns",
+    "runCollationTypeCastsBeforeAliasAssignment.enabled",
+    "runSQLOnFiles",
+    "selfJoinAutoResolveAmbiguity",
+    "stableDerivedColumnAlias.enabled",
+    "timeTravelTimestampKey",
+    "timeTravelVersionKey",
+    "timeType.enabled",
+    "variant.allowDuplicateKeys",
+    "variant.allowReadingShredded",
     "parser.eagerEvalOfUnresolvedInlineTable",
     "parser.escapedStringLiterals",
     "parser.quotedRegexColumnNames",
@@ -243,6 +273,7 @@ private[spark] object SqlSettingsDigestInput {
     "optimizer.",
     "ui.",
     "streaming.",
+    "shuffle.",
     "trident.",
     "gluten.",
     "vorder.",
@@ -260,6 +291,8 @@ private[spark] object SqlSettingsDigestInput {
     "spark.sql.files.maxPartitionNum",
     "spark.sql.files.maxRecordsPerFile",
     "spark.sql.parquet.writerPluginClass",
+    "spark.sql.parquet.datetimeRebaseModeInWrite",
+    "spark.sql.parquet.int96RebaseModeInWrite",
     "spark.sql.parquet.enableVectorizedReader",
     "spark.sql.parquet.enableNestedColumnVectorizedReader",
     "spark.sql.orc.enableVectorizedReader",
@@ -267,7 +300,7 @@ private[spark] object SqlSettingsDigestInput {
     FeatureGate.ProjectionCandidateLimitSparkKey
   )
 
-  /** Explicit settings remain conservative; only row-affecting defaults belong to the new contract. */
+  /** Known semantic keys use effective values; unknown explicit keys remain conservative unless purely physical. */
   def semantic(spark: SparkSession, ignored: Set[String] = Set.empty): Map[String, String] = {
     val input = effective(spark, ignored, Some(SemanticDefaults))
       .filterNot { case (key, _) => PhysicalKeys(key) || PhysicalPrefixes.exists(key.startsWith) }
