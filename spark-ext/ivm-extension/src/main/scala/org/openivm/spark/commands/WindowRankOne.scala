@@ -116,15 +116,18 @@ private[commands] object WindowRankOne {
     }
   }
 
-  def uniqueOn(plan: LogicalPlan, keys: Seq[Attribute]): Boolean =
-    rankedInput(plan).exists { case (prefix, _, partition) =>
+  def uniqueOn(plan: LogicalPlan, keys: Seq[Attribute], allowNested: Boolean = false): Boolean =
+    rankedInput(plan, allowNested).exists { case (prefix, _, partition) =>
       val matched = keys.filter(plan.outputSet.contains).flatMap(atWindow(_, prefix)).map(_.exprId).toSet
       partition.forall(k => matched.contains(k.exprId))
     }
 
-  private def rankedInput(plan: LogicalPlan): Option[(List[LogicalPlan], Window, Seq[Attribute])] = {
+  private def rankedInput(
+      plan: LogicalPlan,
+      allowNested: Boolean = false
+  ): Option[(List[LogicalPlan], Window, Seq[Attribute])] = {
     val (prefix, window) = findWindow(plan, Nil).getOrElse(return None)
-    if (window.child.exists(_.isInstanceOf[Window])) return None
+    if (!allowNested && window.child.exists(_.isInstanceOf[Window])) return None
     val rank = window.windowExpressions match {
       case Seq(alias @ Alias(WindowExpression(_: RowNumber, _), _)) => alias
       case _                                                        => return None
