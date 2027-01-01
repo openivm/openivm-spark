@@ -76,13 +76,14 @@ private[commands] final class CreateRecoveryProof(
     )
   }
 
-  def reservation(scope: String): String = {
+  def reservation(scope: String, windowBinding: Boolean = true): String = {
     val views =
       RefreshEvidence.viewDefinitions(plan).getOrElse(throw new IllegalStateException("Unverifiable CREATE definition"))
     val root  = OpenIvmStateSync.publicationBinding(spark)
     val owner = root.destination.getOrElse(root.localRoot)
     val fields =
-      Map("scope" -> scope, "owner" -> owner, "guarded" -> root.guarded.toString, "backed" -> backed.toString)
+      Map("scope" -> scope, "owner" -> owner, "guarded" -> root.guarded.toString, "backed" -> backed.toString) ++
+        (if (windowBinding) command.windowOrderRecoveryProperties else Map.empty[String, String])
     new String(
       definitionDigest(StreamingTableMetadata.normalizePath(spark, location), "reservation-v1", -1L, fields, views),
       US_ASCII
@@ -331,6 +332,9 @@ private[commands] final class CreateRecoveryProof(
       else None
     val declarationProperties =
       if (bindInputs) command.properties else command.properties ++ MvCreationNamespace.properties(spark)
+    val windowBinding =
+      if (properties.contains(StrictWindowBinding.Property)) command.windowOrderRecoveryProperties
+      else Map.empty[String, String]
     val definition = Array(
       Array(
         DeltaInputPlan.mvKey(spark, command.name),
@@ -350,9 +354,12 @@ private[commands] final class CreateRecoveryProof(
       sorted(command.publicOutputs.properties),
       command.clusterColumns.toArray,
       command.partitionColumns.toArray,
-      sorted(declarationProperties ++ properties.get(MaterializedViewReplacement.AuthoredQueryKey).flatMap { _ =>
-        command.authoredQueryText.map(MaterializedViewReplacement.AuthoredQueryKey -> _)
-      }),
+      sorted(
+        declarationProperties ++ windowBinding ++ properties.get(MaterializedViewReplacement.AuthoredQueryKey).flatMap {
+          _ =>
+            command.authoredQueryText.map(MaterializedViewReplacement.AuthoredQueryKey -> _)
+        }
+      ),
       sorted(properties)
     )
     RewriteLineage
@@ -383,6 +390,7 @@ private[commands] final class CreateRecoveryProof(
         command.properties.exists { case (key, value) =>
           key.equalsIgnoreCase(MaterializedViewLifecycle.QueryHashKey) && value.trim.nonEmpty
         } && !fs.exists(path) && !target.metadata.configuration.contains(RequiredProperty) && !registered &&
+        !target.metadata.configuration.contains(StrictWindowBinding.Property) &&
         !MvCatalog.relationExists(spark, MvCommandHelper.sqlIdent(command.name))
       ) return None
       refuse(

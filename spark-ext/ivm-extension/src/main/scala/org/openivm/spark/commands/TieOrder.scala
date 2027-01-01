@@ -618,7 +618,9 @@ private[commands] final class UniqueKeys(
     def expand(e: Expression): Seq[Expression] = e match {
       case a: Attribute if derived.contains(a.exprId) => a +: expand(derived(a.exprId))
       case struct: CreateNamedStruct                  => struct.valExprs.flatMap(expand)
-      case other                                      => Seq(other)
+      // Unlike sorting only the entries, the array in its original order can reconstruct the entire observable map.
+      case e: org.apache.spark.sql.catalyst.expressions.MapEntries if exact(e.child.dataType) => e +: expand(e.child)
+      case other                                                                              => Seq(other)
     }
     val expanded = ordering.flatMap(expand)
     val ids      = expanded.collect { case a: Attribute => a.exprId }.toSet
