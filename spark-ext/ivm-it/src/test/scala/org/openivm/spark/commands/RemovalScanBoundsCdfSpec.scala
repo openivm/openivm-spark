@@ -48,6 +48,31 @@ class RemovalScanBoundsCdfSpec extends IvmParitySpecBase("removal-scan-bounds") 
   private def feed(head: Snapshot): DataFrame =
     CollectedChangeFeed.read(spark, head.deltaLog.dataPath.toString, head.version, head, byteExact = true)
 
+  Seq("group", "projection", "published").foreach { shape =>
+    it(s"repairs empty string partitions together with NULL for a $shape") {
+      val src    = s"rsb_${shape}_empty_input"
+      val mv     = s"rsb_${shape}_empty"
+      val served = if (shape == "published") s"${mv}_table" else mv
+      val props  = if (shape == "published") s"TBLPROPERTIES ('openivm.publish.table'='$served')" else ""
+      val query =
+        if (shape == "projection") s"SELECT id,v,k FROM $src"
+        else s"SELECT count(*) AS n, sum(v) AS total, k FROM $src GROUP BY k"
+      sql(s"CREATE TABLE $src (id INT,v INT,k STRING) USING DELTA TBLPROPERTIES ('delta.enableChangeDataFeed'='true')")
+      sql(s"INSERT INTO $src VALUES (1,10,''),(2,20,'west')")
+      sql(s"CREATE MATERIALIZED VIEW $mv $props PARTITIONED BY (k) REFRESH POLICY INCREMENTAL STRICT AS $query")
+      val expected = if (shape == "projection") "id,v" else "n,total"
+      def check(change: String): Unit = {
+        sql(change)
+        refreshMv(mv)
+        bag(sql(s"SELECT $expected,k FROM $served"), sql(s"SELECT $expected, nullif(k,'') AS k FROM ($query)"))
+      }
+      check(s"INSERT INTO $src VALUES (4,40,'')")
+      check(s"INSERT INTO $src VALUES (1,10,NULL),(4,40,NULL)")
+      check(s"DELETE FROM $src WHERE k = ''")
+      check(s"DELETE FROM $src WHERE k IS NULL")
+    }
+  }
+
   it("keeps the exact projection and CDF when a row moves between partitions and a NULL partition empties") {
     val query = "SELECT value, d, region FROM rsb_projection_source"
     sql("CREATE TABLE rsb_projection_source(id INT, d DATE, region STRING, value INT) USING DELTA")
