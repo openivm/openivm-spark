@@ -8362,7 +8362,8 @@ case class CreateMaterializedViewCommand(
                 captured,
                 clock,
                 builtMeta.properties.get(DeltaSourcePolicy.Property),
-                durableGroups = true
+                durableGroups = true,
+                createDefinition = Some(analyzed)
               ).groupedEvidence(target, fromCreate = true)
             } yield proof
             val provedMeta = builtMeta.copy(properties = builtMeta.properties ++ groupedRows)

@@ -1022,15 +1022,24 @@ class CalendarKeyedCdfSpec extends IvmParitySpecBase("calendar-keyed") with CdfM
     EvaluationClock.withFixedClock(createdAt) {
       sql(s"CREATE MATERIALIZED VIEW $mv REFRESH POLICY INCREMENTAL STRICT AS $q")
     }
-    val meta     = MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(mv)).get
+    def metadata = MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(mv)).get
+    val meta     = metadata
     val schemas  = meta.sourceTables.map(n => n -> spark.table(n).schema).toMap
-    val captured = CdfCreateSnapshots.capture(spark, meta.sourceTables, schemas, Nil, sql(q).queryExecution.analyzed)
+    val analyzed = sql(q).queryExecution.analyzed
+    val captured = CdfCreateSnapshots.capture(spark, meta.sourceTables, schemas, Nil, analyzed)
     val source   = meta.sourceTables.head
     val retained = captured.withInput(source, () => spark.table(source))
     val clock    = meta.properties(ClockedCdf.Property)
     val warmOnly = new ExactTextCdf.ClockedWindow(spark, meta, retained, clock, durableGroups = true)
-    val eligible = new ExactTextCdf.ClockedWindow(spark, meta, captured, clock, durableGroups = true)
-    val target   = DeltaLog.forTable(spark, new Path(meta.location)).update()
+    val eligible = new ExactTextCdf.ClockedWindow(
+      spark,
+      meta,
+      captured,
+      clock,
+      durableGroups = true,
+      createDefinition = Some(analyzed)
+    )
+    val target = DeltaLog.forTable(spark, new Path(meta.location)).update()
     ExactTextCdf.forgetProofsForTesting()
     warmOnly.warmKnown shouldBe false
     warmOnly.remember(meta.lastVersion)
@@ -1044,8 +1053,16 @@ class CalendarKeyedCdfSpec extends IvmParitySpecBase("calendar-keyed") with CdfM
     def groupProofs = RefreshProfileCatalog
       .scanAll(spark)
       .count(r => r.viewName.endsWith(mv) && r.stepName == "stored_rows_proof")
-    val afterCreate        = Instant.parse("2024-01-01T12:00:00Z")
+    val noWriteClock       = createdAt.plusSeconds(3600)
     val beforeFirstRefresh = groupProofs
+    EvaluationClock.withFixedClock(noWriteClock) { refreshMv(mv) }
+    mvDataVersion(mv) shouldBe target.version
+    ClockedCdf.recordedInstant(metadata) shouldBe Some(noWriteClock)
+    metadata.properties(ExactTextCdf.ClockedGroupRowsProperty) should not startWith "create:"
+    groupProofs shouldBe beforeFirstRefresh
+    ExactTextCdf.forgetProofsForTesting()
+
+    val afterCreate = Instant.parse("2024-01-01T12:00:00Z")
     EvaluationClock.withFixedClock(afterCreate) { refreshMv(mv) }
     mvDataVersion(mv) should be > target.version
     groupProofs shouldBe beforeFirstRefresh
