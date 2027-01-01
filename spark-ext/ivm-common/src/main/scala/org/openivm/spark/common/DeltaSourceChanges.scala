@@ -725,10 +725,10 @@ object DeltaSourceChanges {
             }
           case _ => false
         }
-        // A reader that cannot compare the rows of two files, or whose old files expired, restarts at a publication
-        // that replaced them all.
-        val exact = publication && (skip || tombstones.isEmpty || tombstones.size < before || (cdf && cdc.nonEmpty) ||
-          ((cdf || SourceVersionDelta.supportsBagDiff(readSnapshot.schema)) && checks.present(removed)))
+        // A reader that cannot compare the rows of two files, or that lacks an expired file to replay, restarts at a
+        // publication that replaced them all.
+        val exact = publication && (skip || tombstones.isEmpty || tombstones.size < before ||
+          ((cdf || SourceVersionDelta.supportsBagDiff(readSnapshot.schema)) && checks.present(added, removed, cdc)))
         val overwrite = !managed && version > 0L && isOverwrite(commit) &&
           !exact &&
           files.size == added.size && tombstones.size == removed.size &&
@@ -1536,18 +1536,20 @@ object DeltaSourceChanges {
     private val conf = log.newDeltaHadoopConf()
     private val seen = mutable.Set.empty[Path]
 
-    def verify(change: Change): Unit =
-      if (cdf && change.cdc.nonEmpty) change.cdc.foreach(f => check(absolute(f.path), Some(f.size)))
-      else {
-        change.added.foreach(data)
-        change.removed.foreach(data)
-      }
+    def verify(change: Change): Unit = verify(change.added, change.removed, change.cdc)
 
-    def present(files: Seq[AddFile]): Boolean =
+    def present(added: Seq[AddFile], removed: Seq[AddFile], cdc: Seq[AddCDCFile]): Boolean =
       try {
-        files.foreach(data)
+        verify(added, removed, cdc)
         true
       } catch { case _: java.io.FileNotFoundException => false }
+
+    private def verify(added: Seq[AddFile], removed: Seq[AddFile], cdc: Seq[AddCDCFile]): Unit =
+      if (cdf && cdc.nonEmpty) cdc.foreach(f => check(absolute(f.path), Some(f.size)))
+      else {
+        added.foreach(data)
+        removed.foreach(data)
+      }
 
     def data(file: AddFile): Unit = {
       check(absolute(file.path), Some(file.size))
