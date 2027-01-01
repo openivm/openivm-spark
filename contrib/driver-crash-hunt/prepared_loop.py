@@ -31,7 +31,7 @@ def phase(a, root, phase_name, epoch):
     opts = [x[2:] for x in (launch.REPO / "spark-ext/.sbtopts").read_text().splitlines() if x.startswith("-J--")]
     cmd = [launch.java(a.line), "-Xmx8g", "-XX:ActiveProcessorCount=8", *opts, "-cp", cp,
            "org.openivm.spark.commands.PreparedIntentHunt", str(root), phase_name, a.policy, a.route,
-           "clock" if a.clock else "plain", str(epoch), a.recovery_fault]
+           "clock" if a.clock else "plain", str(epoch), a.recovery_fault, str(a.profile).lower()]
     with (root / f"driver-{epoch}.log").open("w") as out:
         child = subprocess.Popen(cmd, stdout=out, stderr=subprocess.STDOUT, cwd=launch.REPO,
                                  env={**os.environ, "SPARK_LOCAL_IP": "127.0.0.1",
@@ -75,6 +75,7 @@ def main():
     p.add_argument("--cold", action="store_true")
     p.add_argument("--clock", action="store_true")
     p.add_argument("--repeat", type=int, default=1)
+    p.add_argument("--profile", action="store_true")
     p.add_argument("--recovery-fault", default="none",
                    choices=["none", "capture-fail", "write-fail", "interpass-publish", "interpass-kill"])
     a = p.parse_args()
@@ -84,6 +85,8 @@ def main():
     name = f"{a.build}-{a.line}-{a.policy.replace(' ','_')}-{a.route}-{'cold' if a.cold else 'warm'}-{'clock' if a.clock else 'plain'}-{a.repeat}"
     if a.recovery_fault != "none":
         name += f"-{a.recovery_fault}"
+    if a.profile:
+        name += "-profile"
     root = HERE / "runs" / name
     root.mkdir(parents=True, exist_ok=False)
     phase(a, root, "crash" if a.cold else "warm", 0)
@@ -114,6 +117,10 @@ def main():
                            for r in records if r["kind"] == "intent"],
                "natural": [r for r in records if r["kind"] in ["sibling_published", "sibling_waited", "kill_ready"]],
                "second_pass": [r for r in records if r["kind"].startswith(("second_pass", "interpass"))]}
+    if a.profile:
+        evidence = next(r for r in records if r["kind"] == "refresh_evidence" and r["label"] == "after_first")
+        summary["first_evidence"] = json.loads(evidence["detail"])
+        assert summary["first_evidence"]["outcome"] == "incremental_executed", summary["first_evidence"]
     (root / "summary.json").write_text(json.dumps(summary, indent=2))
     print(json.dumps(summary), flush=True)
 

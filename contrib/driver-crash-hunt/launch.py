@@ -1,4 +1,5 @@
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -6,6 +7,7 @@ import random
 import signal
 import subprocess
 import time
+import zipfile
 
 HERE = Path(__file__).resolve().parent
 REPO = next(p for p in HERE.parents if (p / "spark-ext").is_dir())
@@ -50,7 +52,8 @@ def compile_driver(line):
     (HERE / f"classpath-{line}.txt").write_text(":".join(jars))
 
 
-def driver(root, epoch, mode, build, line, seed, fmt, views, threads, kill, fault="none"):
+def driver(root, epoch, mode, build, line, seed, fmt, views, threads, kill, fault="none",
+           operation_fault="none", ending="clean"):
     root.mkdir(parents=True, exist_ok=True)
     event_path = root / f"events-{epoch}.jsonl"
     log_path = root / f"driver-{epoch}.log"
@@ -58,13 +61,16 @@ def driver(root, epoch, mode, build, line, seed, fmt, views, threads, kill, faul
                    (HERE / f"classpath-{line}.txt").read_text()])
     opts = [p[2:] for p in (REPO / "spark-ext/.sbtopts").read_text().splitlines() if p.startswith("-J--")]
     cmd = [java(line), "-Xmx12g", "-XX:ActiveProcessorCount=12", f"-Dhunt.fault={fault}", *opts, "-cp", cp,
-           "org.openivm.spark.commands.DriverHunt", str(root), str(epoch), mode, str(seed), fmt, str(views), str(threads)]
+           "org.openivm.spark.commands.DriverHunt", str(root), str(epoch), mode, str(seed), fmt, str(views), str(threads),
+           operation_fault, ending]
     rng = random.Random(seed)
-    chosen = rng.randint(1, 12)
+    chosen = rng.randint(1, max(12, 2 * views + 4))
     deadline = None
     with log_path.open("w") as log:
         proc = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, cwd=REPO,
-                                env={**os.environ, "SPARK_LOCAL_IP": "127.0.0.1"})
+                                env={**os.environ, "SPARK_LOCAL_IP": "127.0.0.1",
+                                     "OPENIVM_CLI_PATH": str(root / "absent-cli"),
+                                     "OPENIVM_EXTENSION_PATH": str(root / "absent-extension")})
         receipt = {"pid": proc.pid, "epoch": epoch, "mode": mode, "seed": seed, "build": build, "line": line}
         (root / "active.json").write_text(json.dumps(receipt))
         started = time.monotonic()
@@ -94,6 +100,13 @@ def driver(root, epoch, mode, build, line, seed, fmt, views, threads, kill, faul
                 break
             time.sleep(0.2)
         receipt["exit"] = proc.wait()
+    with zipfile.ZipFile(HERE / f"jars/{build}-{line}.jar") as jar:
+        expected = hashlib.sha256(jar.read("openivm-native/openivm.duckdb_extension")).hexdigest()
+    completed_events = [json.loads(row) for row in event_path.read_text().splitlines()]
+    compilers = [e["detail"] for e in completed_events if e["kind"] == "compiler"]
+    assert all(sha == expected for sha in compilers), compilers
+    receipt.update(bundled_extension_sha256=expected, compiler_hashes=compilers, kill_after_sql=chosen)
+    receipt["assembly_sha256"] = hashlib.sha256((HERE / f"jars/{build}-{line}.jar").read_bytes()).hexdigest()
     (root / f"receipt-{epoch}.json").write_text(json.dumps(receipt, indent=2))
     sync = root / "sync"
     if sync.exists():
@@ -107,7 +120,7 @@ def driver(root, epoch, mode, build, line, seed, fmt, views, threads, kill, faul
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("action", choices=["compile", "control", "campaign", "faults"])
+    p.add_argument("action", choices=["compile", "control", "campaign", "faults", "partial"])
     p.add_argument("--line", default="4.1")
     p.add_argument("--build", default="final")
     p.add_argument("--format", default="v2")
@@ -116,6 +129,7 @@ def main():
     p.add_argument("--threads", type=int, default=8)
     p.add_argument("--rounds", type=int, default=100)
     p.add_argument("--resume", action="store_true")
+    p.add_argument("--operation-fault", default="random")
     a = p.parse_args()
     if a.action == "compile":
         compile_driver(a.line)
@@ -125,6 +139,38 @@ def main():
         raise SystemExit(f"Existing campaign receipt requires reconciliation: {root}")
     def run(epoch, mode, kill, seed, fault="none"):
         return driver(root, epoch, mode, a.build, a.line, seed, a.format, a.views, a.threads, kill, fault)
+    if a.action == "partial":
+        assert a.build == "fixed", "This campaign requires the build containing the recovery second pass"
+        points = ["refresh-after-write", "create-after-write", "publication-before-commit",
+                  "publication-after-commit", "refresh-before-publication", "after-retained-retire"]
+        random.Random(a.seed).shuffle(points)
+        for n in range(a.rounds):
+            point = points[n % len(points)] if a.operation_fault == "random" else a.operation_fault
+            assert point in points, point
+            ending = "kill" if (n + n // len(points)) % 2 else "clean"
+            seed = a.seed + n
+            case = root / f"{seed}-{point}-{ending}"
+            if case.exists():
+                raise RuntimeError(f"Existing case requires reconciliation: {case}")
+            baseline = driver(case, 0, "seed" if point == "create-after-write" else "recover",
+                              a.build, a.line, seed, a.format, a.views, a.threads, "none")
+            if baseline["exit"]:
+                raise RuntimeError(f"Baseline failed: {case.name}")
+            interrupted = driver(case, 1, "partial", a.build, a.line, seed, a.format, a.views, a.threads,
+                                 "barrier" if ending == "kill" else "none",
+                                 operation_fault=point, ending=ending)
+            events = [json.loads(row) for row in (case / "events-1.jsonl").read_text().splitlines()]
+            assert any(e["kind"] == "ordinary_fault" for e in events), case.name
+            assert any(e["kind"] == "sibling_published_after_failure" for e in events), case.name
+            assert interrupted.get("killed", False) if ending == "kill" else interrupted["exit"] == 0
+            time.sleep(4)
+            recovered = driver(case, 2, "recover", a.build, a.line, seed, a.format, a.views, a.threads, "none")
+            result = {"seed": seed, "fault": point, "ending": ending, "exact": recovered["exit"] == 0}
+            (case / "summary.json").write_text(json.dumps(result, indent=2))
+            print(json.dumps(result), flush=True)
+            if not result["exact"]:
+                return
+        return
     if a.action == "control":
         first = run(0, "control-create", "barrier", a.seed)
         if not first.get("killed"):

@@ -11,7 +11,7 @@ import org.apache.spark.sql.{DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.functions.{col, hex}
 import org.apache.spark.sql.types.StringType
-import org.openivm.spark.common.{MvCatalog, RetainedDeltaRows}
+import org.openivm.spark.common.{MvCatalog, RefreshProfileCatalog, RetainedDeltaRows}
 import org.openivm.spark.common.rocksdb.OpenIvmStateSync
 import com.fasterxml.jackson.databind.ObjectMapper
 
@@ -52,6 +52,10 @@ object PreparedIntentHunt {
     val meta = MvCatalog.lookup(s, TableIdentifier("p_parent", Some("default"))).get
     record("intent", "label" -> label, "pending" -> RetainedDeltaRows.pending(s, "default.p_parent").getOrElse("none"),
       "version" -> meta.lastVersion.toString, "properties" -> meta.properties.toString)
+    if (s.conf.getOption("spark.openivm.profile.refresh").contains("true")) {
+      val evidence = RefreshProfileCatalog.latestEvidence(s, "default.p_parent")
+      record("refresh_evidence", "label" -> label, "detail" -> evidence.map(_.detail).getOrElse("none"))
+    }
   }
   def main(args: Array[String]): Unit = {
     val root = Paths.get(args(0))
@@ -80,6 +84,7 @@ object PreparedIntentHunt {
       .config("spark.openivm.stateSync.uri", root.resolve("sync").toString)
       .config("spark.openivm.stateSync.async.enabled", "false")
       .config("spark.openivm.stateSync.incremental.enabled", "false")
+      .config("spark.openivm.profile.refresh", args.length > 7 && args(7) == "true")
       .config("spark.openivm.stateSync.writerLease.ttl", "2s")
       .config("spark.openivm.stateSync.writerLease.wait", "10s")
       .getOrCreate()

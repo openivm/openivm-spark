@@ -1,9 +1,11 @@
 package org.openivm.spark.commands
 
+import java.io.IOException
 import java.nio.charset.StandardCharsets.UTF_8
 import java.nio.file.{Files, Path, Paths, StandardOpenOption}
+import java.security.MessageDigest
 import java.util.concurrent.{Callable, Executors, TimeUnit}
-import java.util.concurrent.atomic.{AtomicBoolean, AtomicReference}
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicReference}
 import org.apache.spark.sql.{DataFrame, SparkSession}
 import org.apache.spark.sql.functions.{col, hex}
 import org.apache.spark.sql.types.StringType
@@ -12,6 +14,26 @@ import org.openivm.spark.common.rocksdb.OpenIvmStateSync
 
 object DriverHunt {
   private var events: Path = _
+  private var compilerRecorded = false
+  private var faultPoint = "none"
+  private var faultOrdinal = 1
+  private val faultVisits = new AtomicInteger()
+  private val faultInjected = new AtomicBoolean()
+  private def failAt(point: String): Unit = {
+    if (point == faultPoint && faultVisits.incrementAndGet() == faultOrdinal &&
+        faultInjected.compareAndSet(false, true)) {
+      event("ordinary_fault", s"$point ordinal=$faultOrdinal thread=${Thread.currentThread().getName}")
+      throw new IOException(s"Injected ordinary failure: $point")
+    }
+  }
+  private def recordCompiler(s: SparkSession): Unit = synchronized {
+    val asset = Paths.get(s"/tmp/openivm-assets-${s.sparkContext.applicationId}/openivm.duckdb_extension")
+    if (!compilerRecorded && Files.isRegularFile(asset)) {
+      val sha = MessageDigest.getInstance("SHA-256").digest(Files.readAllBytes(asset)).map(b => f"${b & 0xff}%02x").mkString
+      event("compiler", sha)
+      compilerRecorded = true
+    }
+  }
   private def quote(s: String): String =
     "\"" + s.flatMap {
       case '\\' => "\\\\"
@@ -30,6 +52,7 @@ object DriverHunt {
     event("sql_begin", q)
     s.sql(q).collect()
     event("sql_end", q)
+    recordCompiler(s)
   }
   private def pause(point: String): Unit = {
     event("barrier", point)
@@ -57,6 +80,9 @@ object DriverHunt {
     val format = args(4)
     val count = if (args.length > 5) args(5).toInt else 30
     val threads = if (args.length > 6) args(6).toInt else 8
+    faultPoint = if (args.length > 7) args(7) else "none"
+    faultOrdinal = 1 + Math.floorMod(seed, math.min(3, math.max(1, count / 9)).toLong).toInt
+    val endWithKill = args.length > 8 && args(8) == "kill"
     Files.createDirectories(root)
     events = root.resolve(s"events-$epoch.jsonl")
     System.setProperty("hunt.sync", root.resolve("sync").toString)
@@ -77,16 +103,19 @@ object DriverHunt {
       .config("spark.databricks.delta.snapshotPartitions", "2")
       .config("spark.openivm.enabled", "true")
       .config("spark.openivm.changeFeed.mode", "cdf")
+      .config("spark.openivm.deltaInputs.skipChangeCommits.databases", "hunt_inputs")
       .config("spark.openivm.catalog.backend", "rocksdb")
       .config("spark.openivm.statePath", root.resolve(s"state-$epoch").toString)
       .config("spark.openivm.stateSync.uri", root.resolve("sync").toString)
       .config("spark.openivm.stateSync.async.enabled", "false")
+      .config("spark.openivm.profile.refresh", "true")
       .config("spark.openivm.stateSync.incremental.enabled", (format == "v3").toString)
       .config("spark.openivm.stateSync.writerLease.ttl", "2s")
       .config("spark.openivm.stateSync.writerLease.wait", "10s")
       .config("spark.openivm.streaming.checkpointArchive.uri", root.resolve("archive").toUri.toString)
       .getOrCreate()
     s.sparkContext.setLogLevel("ERROR")
+    event("runtime", s"${s.version} ${s.sparkContext.applicationId}")
     try {
       event("restore_begin", epoch)
       OpenIvmStateSync.maybeRestore(s)
@@ -109,7 +138,20 @@ object DriverHunt {
           event("success", mode)
         }
       } else {
-        if (mode == "refresh-stop") {
+        if (mode == "partial") {
+          CommandConcurrencyInjection.withAfterCreateDataWrite(failAt("create-after-write")) {
+            CommandConcurrencyInjection.withBeforeRefreshFinalize(failAt("refresh-after-write")) {
+              CommandConcurrencyInjection.withBeforeRefreshPublication(failAt("refresh-before-publication")) {
+                CommandConcurrencyInjection.withAfterRetainedRetire(failAt("after-retained-retire")) {
+                  runBuild(s, root, mode, seed, count, threads)
+                }
+              }
+            }
+          }
+          require(faultInjected.get(), s"Requested fault was not reached: $faultPoint")
+          event("partial_done", faultPoint)
+          if (endWithKill) pause("partial_run_finished")
+        } else if (mode == "refresh-stop") {
           CommandConcurrencyInjection.withBeforeRefreshFinalize(pause("refresh_delta_committed")) {
             runBuild(s, root, mode, seed, count, threads)
           }
@@ -124,7 +166,7 @@ object DriverHunt {
     s.stop()
   }
   private def runBuild(s: SparkSession, root: Path, mode: String, seed: Long, count: Int, threads: Int): Unit = {
-    val src = s"delta.`${root.resolve("source")}`"
+    val src = "hunt_inputs.source"
     val parents = math.max(1, count / 3)
     case class View(i: Int, query: String, oracle: String, published: Boolean) {
       val name = s"default.hunt_mv_$i"
@@ -143,6 +185,7 @@ object DriverHunt {
     }
     val views = top ++ children
     if (!Files.exists(root.resolve("initialized"))) {
+      sql(s, s"CREATE DATABASE IF NOT EXISTS hunt_inputs LOCATION '${root.resolve("inputs")}'")
       sql(s, s"CREATE TABLE IF NOT EXISTS $src (id INT,k INT,v INT,s STRING) USING DELTA TBLPROPERTIES ('delta.enableChangeDataFeed'='true')")
       if (s.sql(s"SELECT * FROM $src").isEmpty) {
         sql(s, s"INSERT INTO $src VALUES (1,1,10,'a'),(1,1,10,'a'),(2,2,20,cast(unhex('c3a9') AS STRING)),(3,0,30,''),(4,2,40,NULL)")
@@ -161,23 +204,50 @@ object DriverHunt {
       OpenIvmStateSync.backupNow(s)
       Files.write(root.resolve("initialized"), Array[Byte](1))
     }
+    if (mode == "seed") {
+      event("success", "source_and_outputs_seeded")
+      return
+    }
+    val recoveryFloor = DeltaTableVersion.registeredDeltaLogOption(s, src).get.update().version
+    event("input_floor", s"$src@$recoveryFloor")
+    if (mode == "partial" && faultPoint != "create-after-write") {
+      val id = 500000 + Math.floorMod(seed, 100000L).toInt
+      sql(s, s"INSERT INTO $src VALUES ($id,1,91,'before-run'),($id,1,91,'before-run')")
+    }
     event("ready", mode)
     System.setProperty("hunt.armed", "true")
     val pool = Executors.newFixedThreadPool(threads)
+    val failedViews = java.util.concurrent.ConcurrentHashMap.newKeySet[String]()
     def batch(vs: Seq[View], refresh: Boolean): Unit = {
-      val tasks = vs.map(v => pool.submit(new Callable[Unit] {
+      val tasks = vs.filterNot(v => failedViews.contains(v.name)).map(v => pool.submit(new Callable[Unit] {
         override def call(): Unit = {
           val session = s.newSession()
           SparkSession.setActiveSession(session)
-          sql(session, v.ddl)
-          if (refresh) sql(session, s"REFRESH MATERIALIZED VIEW ${v.name}")
+          try {
+            CommandConcurrencyInjection.withPublicationPoint { committed =>
+              failAt(if (committed) "publication-after-commit" else "publication-before-commit")
+            } {
+              sql(session, v.ddl)
+              if (v.i < parents) {
+                val meta = MvCatalog.lookup(session, session.sessionState.sqlParser.parseTableIdentifier(v.name)).get
+                val inputs = meta.properties.getOrElse("_ivm_delta_inputs_v1", "")
+                require(inputs.contains("\"skip_change_commits\":true"), s"Source is not skip-listed: ${v.name}")
+                event("skip_input_verified", v.name)
+              }
+              if (refresh) sql(session, s"REFRESH MATERIALIZED VIEW ${v.name}")
+            }
+          } catch {
+            case t: Throwable if mode == "partial" =>
+              failedViews.add(v.name)
+              event("model_failure", s"${v.name}: $t")
+          }
         }
       }))
       tasks.foreach(_.get(25, TimeUnit.MINUTES))
     }
     // Existing tables must be admitted while their takeover snapshot still matches.
     batch(top.filter(_.published), refresh = false)
-    val writing = new AtomicBoolean(mode != "recover")
+    val writing = new AtomicBoolean(mode == "build" || mode == "partial")
     val sourceError = new AtomicReference[Throwable]()
     val mutation = new Thread(new Runnable {
       override def run(): Unit = {
@@ -198,17 +268,36 @@ object DriverHunt {
     }, "source-mutator")
     mutation.start()
     try {
-      batch(top, refresh = true)
-      batch(children, refresh = true)
+      if (mode != "recover") {
+        batch(top, refresh = true)
+        batch(children, refresh = true)
+      }
       writing.set(false)
       mutation.join()
       if (sourceError.get() != null) throw sourceError.get()
       event("source_frozen", seed.toString)
+      if (mode == "partial") {
+        require(faultInjected.get(), s"No ordinary fault fired: $faultPoint")
+        val id = 700000 + Math.floorMod(seed, 100000L).toInt
+        sql(s, s"INSERT INTO $src VALUES ($id,2,93,'after-failure'),($id,2,93,'after-failure')")
+        val sibling = top.reverse.find(v => !failedViews.contains(v.name)).getOrElse(
+          throw new IllegalStateException("No independent successful view remains to publish"))
+        sql(s, s"REFRESH MATERIALIZED VIEW ${sibling.name}")
+        event("sibling_published_after_failure", sibling.name)
+        event("failed_models", failedViews.toString)
+        return
+      }
       batch(top, refresh = true)
       batch(children, refresh = true)
+      val floor = if (mode == "recover") recoveryFloor
+        else DeltaTableVersion.registeredDeltaLogOption(s, src).get.update().version
+      if (mode == "recover")
+        require(DeltaTableVersion.registeredDeltaLogOption(s, src).get.update().version == floor,
+          "Source changed during the recovery oracle")
       views.foreach { v =>
-        compare(s, v.name, v.oracle)
-        if (v.published) compare(s, v.output, v.oracle)
+        val oracle = v.oracle.replace(src, s"$src VERSION AS OF $floor")
+        compare(s, v.name, oracle)
+        if (v.published) compare(s, v.output, oracle)
       }
       OpenIvmStateSync.backupNow(s)
       event("success", s"$mode views=${views.size} published=${views.count(_.published)}")
