@@ -137,9 +137,12 @@ private[commands] object StrictGroupedOrder {
                 val test  = guard.map(IsNotNull(_))
                 val keep  = (c.filter.toSeq ++ test).reduceOption(And)
                 val byName = suffix.zip(cols).toMap
-                val order = CreateStruct(rank.toSeq ++ fields.map(byName))
+                // STRUCT(*) can include the rank itself. Repeating it does not separate peers
+                // and would give the native struct constructor two fields with the same name.
+                val secondary = fields.filterNot(n => rank.exists(_.semanticEquals(byName(n))))
+                val order = CreateStruct(rank.toSeq ++ secondary.map(byName))
                 val name  = if (high) "MAX_BY" else "MIN_BY"
-                val key   = (args.rank.toSeq ++ fields).mkString("STRUCT(", ", ", ")")
+                val key   = (args.rank.toSeq ++ secondary).mkString("STRUCT(", ", ", ")")
                 val cond  = args.rank.orElse(if (skipValue) Some(args.value) else None).map(g => s"($g) IS NOT NULL")
                 val filters = args.filter.map(p => s"($p)").toSeq ++ cond
                 val where = if (filters.isEmpty) "" else filters.mkString(" FILTER (WHERE ", " AND ", ")")

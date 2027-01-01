@@ -28,10 +28,10 @@ class StrictGroupedOrderSpec extends IvmParitySpecBase("strict-grouped-order") w
       "SELECT k, max_by(STRUCT(*), t) AS last_known FROM sgo_history GROUP BY k) latest"
     val oracle = "SELECT k, MAX_BY(v, struct(t, v)) FILTER (WHERE t IS NOT NULL) AS v FROM sgo_history GROUP BY k"
     val create = s"CREATE MATERIALIZED VIEW IF NOT EXISTS sgo_latest REFRESH POLICY INCREMENTAL STRICT AS $query"
-    val report = new ObjectMapper().readTree(sql("EXPLAIN " + create.replace(" IF NOT EXISTS", "")).head().getString(0))
-    report.get("eligible").asBoolean() shouldBe true
-    report.get("completed_grouped_orders").size() shouldBe 1
     sql(create)
+    val report = new ObjectMapper().readTree(sql("EXPLAIN " + create.replace(" IF NOT EXISTS", "")).head().getString(0))
+    withClue(report.toString)(report.get("eligible").asBoolean() shouldBe true)
+    report.get("completed_grouped_orders").size() shouldBe 1
     def stored = MvCatalog.lookupReadOnly(spark, TableIdentifier("sgo_latest")).get
     stored.properties(MaterializedViewReplacement.AuthoredQueryKey) shouldBe query
     val initial = stored.querySql
