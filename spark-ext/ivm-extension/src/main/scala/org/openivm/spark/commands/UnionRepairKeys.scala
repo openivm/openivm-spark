@@ -699,7 +699,8 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
         else u                                  -> u.output.filter(_.dataType == org.apache.spark.sql.types.DateType)
       case a: Aggregate
           if a.groupingExpressions.nonEmpty &&
-            ((upstream.isEmpty && root.exists(_.isInstanceOf[Window])) ||
+            ((!windowSlice && eligibleKeys.nonEmpty && sources.size == 1) ||
+              (upstream.isEmpty && root.exists(_.isInstanceOf[Window])) ||
               (joinedGroup && !root.exists(_.isInstanceOf[Union])) || plainUnion || projectedExtrema) =>
         a.child -> a.aggregateExpressions.filter(e => a.groupingExpressions.exists(_.semanticEquals(strip(e))))
       case p: Project
