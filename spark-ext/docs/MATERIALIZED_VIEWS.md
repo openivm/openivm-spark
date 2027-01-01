@@ -3962,6 +3962,11 @@ queries, recovery or source-rebaselining work. Mixed batches keep their real cha
 multiplicities; floating-point bit patterns and malformed-text safeguards
 remain in force.
 
+Clocked multi-input refreshes reuse the signed images evaluated by their empty-input
+probes. Complete tiny bags remain local; larger bags use refresh-owned disk
+checkpoints released on success or failure. Empty bags still prune unrelated joins,
+and surviving duplicates and change types are preserved.
+
 The bounded terminal-projection fold also consolidates signed changes before
 publishing its replacement. A balanced restamp therefore consumes its input cut
 without replacing a terminal view's files, including with compact writes enabled.

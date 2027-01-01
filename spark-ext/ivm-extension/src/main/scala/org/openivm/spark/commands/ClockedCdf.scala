@@ -655,7 +655,7 @@ private[commands] object ClockedCdf {
             else if (cancelling(batch.baseTable)) {
               val columns = projected(source).fieldNames.toSeq
               // A single changed input has no other branch to prune, so leave it lazy.
-              if (batches.count(b => !unread.contains(b.baseTable)) > 1) probeImages(feed, columns, profile)
+              if (batches.count(b => !unread.contains(b.baseTable)) > 1) probeImages(feed, columns, profile, staging)
               else NetProjection.withoutCancelledImages(feed, columns)
             } else feed
           },
@@ -711,9 +711,14 @@ private[commands] object ClockedCdf {
   }
 
   // The multi-input path probes for an empty net to prune unrelated joins.
-  // If that probe already saw every image within the local key budget, keep
-  // those exact rows, including duplicates and the change type, for the repair.
-  private[commands] def probeImages(feed: DataFrame, columns: Seq[String], profile: RefreshProfile): DataFrame = {
+  // Keep its exact rows for the repair: tiny complete bags locally, larger
+  // ones in the refresh-owned disk checkpoint, never a truncated prefix.
+  private[commands] def probeImages(
+      feed: DataFrame,
+      columns: Seq[String],
+      profile: RefreshProfile,
+      staging: Option[AgedCdf] = None
+  ): DataFrame = {
     val spark  = feed.sparkSession
     var packed = false
     val netted = NetProjection.withoutCancelledImages(feed, columns, _ => packed = true)
@@ -722,17 +727,23 @@ private[commands] object ClockedCdf {
         spark,
         LocalRelation(feed.queryExecution.analyzed.output.map(_.newInstance()), rows)
       )
-    if (!packed) {
+    if (!packed && staging.isEmpty) {
       if (netted.isEmpty) local(Nil) else netted
     } else {
       val conf      = spark.sessionState.conf
       val limit     = math.min(conf.filesOpenCostInBytes, conf.filesMaxPartitionBytes)
       val execution = netted.queryExecution
+      val staged    = staging.map(_.stage(netted))
       val (count, _, images) = SQLExecution.withNewExecutionId(execution, Some("clocked_net_probe")) {
-        WindowPartitionKeys.stagedKeys(execution.toRdd, limit, keepKeys = true)
+        WindowPartitionKeys.stagedKeys(staged.getOrElse(execution.toRdd), limit, keepKeys = true)
       }
-      if (images.size != count) netted
-      else {
+      staged.foreach(data => require(data.isCheckpointed, "CDF net images did not detach from the source"))
+      if (images.size != count) {
+        staged.fold(netted) { data =>
+          profile.appendStep("clocked_probe_staged", s"rows=$count", 0L)
+          StreamingDatasetAccess.fromInternalRows(spark, data, netted.schema)
+        }
+      } else {
         profile.appendStep("clocked_probe_reused", s"rows=$count", 0L)
         local(images)
       }
