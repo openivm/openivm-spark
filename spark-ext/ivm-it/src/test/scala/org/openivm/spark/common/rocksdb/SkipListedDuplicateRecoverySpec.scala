@@ -2,10 +2,12 @@ package org.openivm.spark.common.rocksdb
 
 import java.io.{File, IOException}
 
+import org.apache.hadoop.fs.{FileUtil, Path}
 import org.apache.spark.sql.delta.DeltaLog
 import org.openivm.spark.commands.MaterializedViewLifecycle
 import org.openivm.spark.common.FeatureGate
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
+import org.openivm.spark.streaming.StreamingPathFault
 
 /** A skip-listed projection whose skipped DELETE left duplicate accepted rows loses a refresh's publication, and the
   * next application restores the remote generation from before it, in a new driver as production does or in fresh
@@ -100,5 +102,52 @@ class SkipListedDuplicateRecoverySpec extends IvmParitySpecBase("skip-listed-dup
   it("recovers the duplicates after the same session restores into fresh local state, and a repeat writes nothing") {
     lose("sldr_b_mv", "sldr_b_src")
     recovered("sldr_b_mv", "sldr_b_src", () => freshLocalState())
+  }
+
+  it("retries a first load without reading or removing unlogged Parquet") {
+    val view = "sldr_first_mv"
+    val src  = "sldr_first_src"
+    sql(s"CREATE TABLE $src (k INT) USING DELTA")
+    sql(s"INSERT INTO $src VALUES (7), (7)")
+    val warehouse = new Path(spark.conf.get("spark.sql.warehouse.dir"))
+    val conf      = spark.sessionState.newHadoopConf()
+    val fs        = warehouse.getFileSystem(conf)
+    StreamingPathFault.install(spark)
+    StreamingPathFault.failNextRename(p => p.contains("/create-reservations/") && p.endsWith(".files"))
+    try {
+      val error = intercept[Exception](cine(view, src))
+      Iterator.iterate[Throwable](error)(_.getCause).takeWhile(_ != null).exists { cause =>
+        Option(cause.getMessage).exists(_.contains("Injected failure"))
+      } shouldBe true
+    } finally StreamingPathFault.disarm()
+    val dest = Seq(view, s"${view}__ivm_data").map(n => new Path(warehouse, s"_ivm/views/$n")).find(fs.exists).get
+    DeltaLog.forTable(spark, dest).update().version shouldBe -1L
+    val orphan = fs.listStatus(dest).find(_.getPath.getName.endsWith(".parquet")).get
+    orphan.getLen should be > 0L
+    val foreign = new Path(dest, "independent.parquet")
+    FileUtil.copy(fs, orphan.getPath, fs, foreign, false, false, conf) shouldBe true
+    def bytes(p: Path): Seq[Byte] = {
+      val in = fs.open(p)
+      try org.apache.commons.io.IOUtils.toByteArray(in).toSeq finally in.close()
+    }
+    val original = bytes(foreign)
+    newDriver()
+    sql(s"INSERT INTO $src VALUES (8)")
+    val changed = intercept[Exception] {
+      sql(s"CREATE MATERIALIZED VIEW IF NOT EXISTS $view REFRESH POLICY INCREMENTAL STRICT AS " +
+        s"SELECT k FROM $src WITH ('changeFeedMode'='log','skipChangeCommits'='true') WHERE k > 0").collect()
+    }
+    Iterator.iterate[Throwable](changed)(_.getCause).takeWhile(_ != null).exists { cause =>
+      Option(cause.getMessage).exists(_.contains("Unmarked skipped-input CREATE location"))
+    } shouldBe true
+    cine(view, src)
+    assertMvCorrect(view, s"SELECT k FROM $src")
+    val snapshot = DeltaLog.forTable(spark, dest).update()
+    snapshot.version shouldBe 0L
+    val logged = snapshot.allFiles.collect().map(_.path).toSet
+    logged should not contain (orphan.getPath.getName)
+    logged should not contain (foreign.getName)
+    bytes(orphan.getPath) shouldBe original
+    bytes(foreign) shouldBe original
   }
 }

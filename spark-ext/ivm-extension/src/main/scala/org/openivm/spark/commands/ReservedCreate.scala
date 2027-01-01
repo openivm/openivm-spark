@@ -46,8 +46,12 @@ private[commands] object ReservedCreate {
 
   private def attempt(spark: SparkSession, name: TableIdentifier, path: String): Path = {
     val owner = OpenIvmStateSync.publicationBinding(spark)
-    val key = Array(DeltaInputPlan.mvKey(spark, name), FeatureGate.catalogBackend(spark),
-      owner.destination.getOrElse(owner.localRoot), owner.guarded.toString)
+    val key = Array(
+      DeltaInputPlan.mvKey(spark, name),
+      FeatureGate.catalogBackend(spark),
+      owner.destination.getOrElse(owner.localRoot),
+      owner.guarded.toString
+    )
     new Path(directory(spark, path), "first-" + RewriteLineage.sha256Utf8(json.writeValueAsString(key)))
   }
 
@@ -176,7 +180,10 @@ private[commands] object ReservedCreate {
   ): DataFrame = {
     val log  = DeltaLog.forTable(spark, new Path(path))
     val base = log.update()
-    require(base.version == -1L && admissible(spark, name, path, declaration), s"Unmarked skipped-input CREATE location: $path")
+    require(
+      base.version == -1L && admissible(spark, name, path, declaration),
+      s"Unmarked skipped-input CREATE location: $path"
+    )
     val marker   = attempt(spark, name, path)
     val markerFs = marker.getFileSystem(spark.sessionState.newHadoopConf())
     val retry    = markerFs.exists(marker)
@@ -222,7 +229,9 @@ private[commands] object ReservedCreate {
     val spec =
       if (clusters.isEmpty) None
       else Some(ClusterBySpec(clusters.map(c => Expressions.column(s"`${c.replace("`", "``")}`"))))
-    val configured = DeltaConfigs.validateConfigurations(properties.updated(Key, binding) ++ previous.map(PreviousFiles -> _))
+    val configured = DeltaConfigs.validateConfigurations(
+      properties.filterNot(_._1.equalsIgnoreCase(PreviousFiles)).updated(Key, binding) ++ previous.map(PreviousFiles -> _)
+    )
     val props =
       if (spec.nonEmpty) configured ++ ClusteredTableUtils.getTableFeatureProperties(configured) else configured
     val mode    = SaveMode.ErrorIfExists
