@@ -1720,22 +1720,22 @@ private[commands] object DeltaInputRefresh extends Logging {
             }
           }
         }
-    def fullRecompute(cut: DeltaInputs.Cut): ClockedCdf.Update = {
+    def fullRecompute(cut: DeltaInputs.Cut, step: String = Reset): ClockedCdf.Update = {
       ClockWindow.requireProbesWithinLimit(meta.name, program.plan)
       val (rows, scanned) = program.plan match {
         case p: AnyRowsLimit => p.initial(spark, cut.pinned)
         case plan            => cut.pinned.initialRows(spark, plan.frozen) -> (() => Option.empty[Long])
       }
       ClockedCdf.Update(
-        Reset,
+        step,
         () => {
-          rows.write
+          val writer = rows.write
             .format("delta")
             .mode("overwrite")
-            .option("replaceWhere", "true")
             .option("partitionOverwriteMode", "static")
             .option("userMetadata", DeltaCommitClassifier.tagged(spark, DeltaCommitClassifier.FullRecomputeCdfCommit))
-            .save(meta.location)
+          if (!cut.projectionOverwrite) writer.option("replaceWhere", "true")
+          writer.save(meta.location)
           scanned().foreach(n => profile.appendStep(AnyRowsLimit.ScanStep, n.toString, 0L))
         }
       )
@@ -1760,6 +1760,7 @@ private[commands] object DeltaInputRefresh extends Logging {
     if (costFull) cut = cut.copy(overwrite = true, recoveryReason = Some(RefreshCostGuard.Reason))
     val instruction =
       if (cut.preserveTarget) ClockedCdf.Unchanged
+      else if (cut.projectionOverwrite) fullRecompute(cut, "delta_input_projection_overwrite")
       else if (cut.overwrite || (fullSample && !skipping)) fullRecompute(cut)
       else if (netZero) ClockedCdf.Unchanged
       else {
