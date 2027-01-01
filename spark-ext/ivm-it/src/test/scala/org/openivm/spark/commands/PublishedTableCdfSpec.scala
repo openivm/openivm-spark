@@ -6,7 +6,7 @@ import java.util.concurrent.{CountDownLatch, FutureTask, TimeUnit}
 
 import org.apache.spark.sql.delta.Snapshot
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
-import org.apache.spark.sql.delta.actions.{AddFile, RemoveFile}
+import org.apache.spark.sql.delta.actions.RemoveFile
 import org.openivm.spark.common.{DeltaTableVersion, FeatureGate, MvCatalog, MvMetadata, RefreshTypeCode}
 import org.openivm.spark.common.rocksdb.{OpenIvmRocksDBRegistry, RocksDBCodec}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
@@ -44,7 +44,7 @@ class PublishedTableCdfSpec extends IvmParitySpecBase("published-table") with Cd
     Files.readAllBytes(foreign).toSeq shouldBe contents.toSeq
   }
 
-  it("#564 projects public rows, advances an idle receipt without files, and only appends the new rows") {
+  it("#564 keeps idle publications unchanged and only appends the new rows") {
     sql("CREATE TABLE pub564_src(k INT,v STRING) USING DELTA")
     sql("INSERT INTO pub564_src VALUES (1,'a'),(2,NULL)")
     val query = "SELECT k,v FROM pub564_src"
@@ -52,16 +52,17 @@ class PublishedTableCdfSpec extends IvmParitySpecBase("published-table") with Cd
     sql(publish("pub564_mv", out, query))
     assertMvCorrect(out, query)
     val start = head(out)
-    refreshMv("pub564_mv")
-    val idle = head(out)
-    idle.version shouldBe start.version + 1
-    idle.metadata.configuration("openivm.publication.refreshId") should not be start.metadata.configuration(
-      "openivm.publication.refreshId"
-    )
-    idle.deltaLog.getChanges(idle.version, failOnDataLoss = true).next()._2.exists {
-      case _: AddFile | _: RemoveFile => true
-      case _                          => false
-    } shouldBe false
+    val files = start.allFiles.collect().toSet
+    CommandConcurrencyInjection.withPublicationPoint(_ => fail("Unchanged publication attempted a commit")) {
+      (1 to 2).foreach { _ =>
+        refreshMv("pub564_mv")
+        val idle = head(out)
+        idle.version shouldBe start.version
+        idle.metadata shouldBe start.metadata
+        idle.allFiles.collect().toSet shouldBe files
+        assertMvCorrect(out, query)
+      }
+    }
     sql("INSERT INTO pub564_src VALUES (3,'b')")
     refreshMv("pub564_mv")
     val appended = head(out)
@@ -78,6 +79,13 @@ class PublishedTableCdfSpec extends IvmParitySpecBase("published-table") with Cd
     sql("REFRESH MATERIALIZED VIEW pub564_mv FULL")
     assertMvCorrect(out, query)
     head(out).metadata.id shouldBe start.metadata.id
+    sql(s"INSERT INTO $out VALUES (99,'foreign')")
+    val foreign = head(out)
+    intercept[IllegalArgumentException](refreshMv("pub564_mv")).getMessage should include(
+      "Published table changed outside OpenIVM"
+    )
+    head(out).version shouldBe foreign.version
+    assertMvCorrect(out, s"$query UNION ALL SELECT 99,'foreign'")
   }
 
   it(
@@ -99,7 +107,7 @@ class PublishedTableCdfSpec extends IvmParitySpecBase("published-table") with Cd
     val first = guard(out)
     sql(ddl.replace("VIEW ", "VIEW IF NOT EXISTS "))
     guard(out) shouldBe first
-    // #727: a STRICT consumer sees a receipt-only WRITE, then inserts, updates, deletes and a full overwrite.
+    // #727: a STRICT consumer stays idle, then sees inserts, updates, deletes and a full overwrite.
     val reader = "pub727_reader"
     val body   = s"SELECT k, SUM(total) AS amount FROM $out GROUP BY k"
     sql(s"CREATE MATERIALIZED VIEW $reader REFRESH POLICY INCREMENTAL STRICT AS $body")
