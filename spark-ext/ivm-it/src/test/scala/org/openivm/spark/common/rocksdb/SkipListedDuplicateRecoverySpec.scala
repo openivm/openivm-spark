@@ -4,7 +4,7 @@ import java.io.{File, IOException}
 
 import org.apache.hadoop.fs.{FileUtil, Path}
 import org.apache.spark.sql.delta.DeltaLog
-import org.openivm.spark.commands.MaterializedViewLifecycle
+import org.openivm.spark.commands.{CommandConcurrencyInjection, MaterializedViewLifecycle}
 import org.openivm.spark.common.FeatureGate
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 import org.openivm.spark.streaming.StreamingPathFault
@@ -25,11 +25,11 @@ class SkipListedDuplicateRecoverySpec extends IvmParitySpecBase("skip-listed-dup
 
   private val Hash = "7c3e9a1f5b2d4e6081a3c5e7f9b1d3a5"
 
-  private def cine(view: String, src: String): Unit =
+  private def cine(view: String, src: String, hash: String = Hash): Unit =
     spark
       .sql(
         s"CREATE MATERIALIZED VIEW IF NOT EXISTS $view TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}' = " +
-          s"'$Hash') REFRESH POLICY INCREMENTAL STRICT AS SELECT k FROM $src " +
+          s"'$hash') REFRESH POLICY INCREMENTAL STRICT AS SELECT k FROM $src " +
           "WITH ('changeFeedMode'='log','skipChangeCommits'='true')"
       )
       .collect()
@@ -133,20 +133,29 @@ class SkipListedDuplicateRecoverySpec extends IvmParitySpecBase("skip-listed-dup
     val original = bytes(foreign)
     newDriver()
     sql(s"INSERT INTO $src VALUES (8)")
-    val changed = intercept[Exception] {
-      sql(s"CREATE MATERIALIZED VIEW IF NOT EXISTS $view REFRESH POLICY INCREMENTAL STRICT AS " +
-        s"SELECT k FROM $src WITH ('changeFeedMode'='log','skipChangeCommits'='true') WHERE k > 0").collect()
-    }
+    val changed = intercept[Exception](cine(view, src, Hash.reverse))
     Iterator.iterate[Throwable](changed)(_.getCause).takeWhile(_ != null).exists { cause =>
       Option(cause.getMessage).exists(_.contains("Unmarked skipped-input CREATE location"))
     } shouldBe true
-    cine(view, src)
-    assertMvCorrect(view, s"SELECT k FROM $src")
+    val saved = new Path(warehouse, s"$view-saved")
+    val loss  = new IOException("driver lost immediately after retry committed version zero")
+    CommandConcurrencyInjection.withAfterCreateDataWrite {
+      OpenIvmStateSync.backupNow(spark)
+      fs.rename(dest, saved) shouldBe true
+      throw loss
+    } {
+      val error = intercept[Exception](cine(view, src))
+      Iterator.iterate[Throwable](error)(_.getCause).takeWhile(_ != null).toList should contain(loss)
+    }
+    fs.rename(saved, dest) shouldBe true
+    newDriver()
     val snapshot = DeltaLog.forTable(spark, dest).update()
     snapshot.version shouldBe 0L
     val logged = snapshot.allFiles.collect().map(_.path).toSet
     logged should not contain (orphan.getPath.getName)
     logged should not contain (foreign.getName)
+    cine(view, src)
+    assertMvCorrect(view, s"SELECT k FROM $src")
     bytes(orphan.getPath) shouldBe original
     bytes(foreign) shouldBe original
   }
