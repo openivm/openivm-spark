@@ -209,7 +209,7 @@ private[spark] final class MaterializedCascadeSources(
   private final class ReaderIndex {
     private type Readers = mutable.ArrayBuffer[Inputs]
     private val identities = mutable.Map.empty[String, Readers]
-    private val paths      = mutable.Map.empty[Path, Readers]
+    private val paths      = mutable.Map.empty[String, Readers]
     private val ids        = mutable.Map.empty[String, Readers]
     private val names      = mutable.Map.empty[Seq[String], Readers]
     private val leaves =
@@ -235,7 +235,7 @@ private[spark] final class MaterializedCascadeSources(
                 normalizeDeltaPath(normalizedDeltaPath(source.deltaLogDataPath)) -> source.deltaTableMetadataId
               }
           val parts      = view.meta.sourceTables.map(spark.sessionState.sqlParser.parseMultipartIdentifier)
-          val pathInputs = parts.flatMap(PathInputs.pathOf).map(p => deltaDataPath(hconf, p.toString))
+          val pathInputs = parts.flatMap(parts => PathInputs.pathOf(parts)).map(p => deltaDataPath(hconf, p.toString))
           direct.foreach(d => add(identities, StreamingDependencyCatalog.materializedIdentity(d.key), view))
           stored.foreach(e => add(identities, e.parentIdentity, view))
           locations.foreach { case (path, id) =>
@@ -254,7 +254,7 @@ private[spark] final class MaterializedCascadeSources(
       }
     }
 
-    def initial(parent: StreamingTableCascadeTarget, path: Path): Iterator[Inputs] =
+    def initial(parent: StreamingTableCascadeTarget, path: String): Iterator[Inputs] =
       identities.get(parent.identity).iterator.flatten ++ paths.get(path).iterator.flatten ++
         ids.get(parent.deltaTableId).iterator.flatten ++ Option(leaves.get(parent.name.last)).iterator.flatten
 
@@ -446,7 +446,7 @@ private[spark] final class MaterializedCascadeSources(
     def unvisited(view: Inputs): Boolean = !(isView && view.key == key) && !results.contains(view)
     def fallback: Iterator[Inputs]       = readerIndex.fallback.iterator.filter(unvisited).filter(candidate)
     def pending(candidates: Iterator[Inputs]): Seq[Inputs] =
-      candidates.filter(unvisited).toSet.toVector.sortBy(_.order)
+      candidates.filter(unvisited).toSet[Inputs].toVector.sortBy(_.order)
     @scala.annotation.tailrec
     def evaluate(round: Seq[Inputs]): Unit =
       if (round.nonEmpty) {
