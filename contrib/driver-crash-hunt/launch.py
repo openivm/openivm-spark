@@ -53,7 +53,7 @@ def compile_driver(line):
 
 
 def driver(root, epoch, mode, build, line, seed, fmt, views, threads, kill, fault="none",
-           operation_fault="none", ending="clean"):
+           operation_fault="none", ending="clean", publication_admission="parity"):
     root.mkdir(parents=True, exist_ok=True)
     event_path = root / f"events-{epoch}.jsonl"
     log_path = root / f"driver-{epoch}.log"
@@ -62,7 +62,7 @@ def driver(root, epoch, mode, build, line, seed, fmt, views, threads, kill, faul
     opts = [p[2:] for p in (REPO / "spark-ext/.sbtopts").read_text().splitlines() if p.startswith("-J--")]
     cmd = [java(line), "-Xmx12g", "-XX:ActiveProcessorCount=12", f"-Dhunt.fault={fault}", *opts, "-cp", cp,
            "org.openivm.spark.commands.DriverHunt", str(root), str(epoch), mode, str(seed), fmt, str(views), str(threads),
-           operation_fault, ending]
+           operation_fault, ending, publication_admission]
     rng = random.Random(seed)
     chosen = rng.randint(1, max(12, 2 * views + 4))
     deadline = None
@@ -154,23 +154,27 @@ def main():
             assert point in points, point
             ending = "kill" if (n + n // len(points)) % 2 else "clean"
             seed = a.seed + n
+            admission = "replace" if point == "create-after-write" else "parity"
             case = root / f"{seed}-{point}-{ending}"
             if case.exists():
                 raise RuntimeError(f"Existing case requires reconciliation: {case}")
             baseline = driver(case, 0, "seed" if point == "create-after-write" else "recover",
-                              a.build, a.line, seed, a.format, a.views, a.threads, "none")
+                              a.build, a.line, seed, a.format, a.views, a.threads, "none",
+                              publication_admission=admission)
             if baseline["exit"]:
                 raise RuntimeError(f"Baseline failed: {case.name}")
             interrupted = driver(case, 1, "partial", a.build, a.line, seed, a.format, a.views, a.threads,
                                  "barrier" if ending == "kill" else "none",
-                                 operation_fault=point, ending=ending)
+                                 operation_fault=point, ending=ending, publication_admission=admission)
             events = [json.loads(row) for row in (case / "events-1.jsonl").read_text().splitlines()]
             assert any(e["kind"] == "ordinary_fault" for e in events), case.name
             assert any(e["kind"] == "sibling_published_after_failure" for e in events), case.name
             assert interrupted.get("killed", False) if ending == "kill" else interrupted["exit"] == 0
             time.sleep(4)
-            recovered = driver(case, 2, "recover", a.build, a.line, seed, a.format, a.views, a.threads, "none")
-            result = {"seed": seed, "fault": point, "ending": ending, "exact": recovered["exit"] == 0}
+            recovered = driver(case, 2, "recover", a.build, a.line, seed, a.format, a.views, a.threads, "none",
+                               publication_admission=admission)
+            result = {"seed": seed, "fault": point, "ending": ending, "publication_admission": admission,
+                      "exact": recovered["exit"] == 0}
             (case / "summary.json").write_text(json.dumps(result, indent=2))
             print(json.dumps(result), flush=True)
             if not result["exact"]:

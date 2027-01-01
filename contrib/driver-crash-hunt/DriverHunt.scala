@@ -15,6 +15,7 @@ object DriverHunt {
   private var events: Path = _
   private var faultPoint = "none"
   private var faultOrdinal = 1
+  private var replacePublication = false
   private val faultVisits = new AtomicInteger()
   private val faultInjected = new AtomicBoolean()
   private def failAt(point: String): Unit = {
@@ -72,6 +73,7 @@ object DriverHunt {
     faultPoint = if (args.length > 7) args(7) else "none"
     faultOrdinal = 1 + Math.floorMod(seed, math.min(3, math.max(1, count / 9)).toLong).toInt
     val endWithKill = args.length > 8 && args(8) == "kill"
+    replacePublication = args.length > 9 && args(9) == "replace"
     Files.createDirectories(root)
     events = root.resolve(s"events-$epoch.jsonl")
     System.setProperty("hunt.sync", root.resolve("sync").toString)
@@ -184,7 +186,9 @@ object DriverHunt {
           val props = if (v.published) {
             sql(s, s"CREATE TABLE IF NOT EXISTS ${v.output} USING DELTA AS ${v.query}")
             val snap = DeltaTableVersion.registeredDeltaLogOption(s, v.output).get.update()
-            s"TBLPROPERTIES ('openivm.publish.table'='hunt_out_${v.i}','openivm.publish.takeover'='${snap.metadata.id}@${snap.version}')"
+            val guard = if (replacePublication) "'openivm.publish.replace'='true'"
+              else s"'openivm.publish.takeover'='${snap.metadata.id}@${snap.version}'"
+            s"TBLPROPERTIES ('openivm.publish.table'='hunt_out_${v.i}',$guard)"
           } else ""
           val ddl = s"CREATE MATERIALIZED VIEW IF NOT EXISTS ${v.name} $props REFRESH POLICY INCREMENTAL STRICT AS ${v.query}"
           Files.write(v.file, ddl.getBytes(UTF_8))
