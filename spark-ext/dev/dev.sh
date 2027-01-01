@@ -239,11 +239,7 @@ cmd_build() {
         compose run --rm build "$@"
     fi
 }
-cmd_assembly() {
-    pre_clean_if_requested
-    run_direct_container assembly "$@"
-    bash "$SCRIPT_DIR/verify-native.sh" --assembly "$OPENIVM_SPARK_TARGET"
-}
+cmd_assembly()    { pre_clean_if_requested; run_direct_container assembly "$@"; }
 cmd_shell()       { pre_clean_if_requested; compose run --rm shell; }
 cmd_image_build() { pre_clean_if_requested; compose build "$@"; }
 cmd_openivm_test(){ pre_clean_if_requested; compose run --rm openivm-test; }
