@@ -126,7 +126,7 @@ private[commands] final class CreateRecoveryProof(
       override protected def stageCommit(version: Long, actions: Seq[Action]): Unit = {
         require(version == next, s"Declared CREATE changed before sealing at $location")
         // The receipt covers this one commit, not an immediate second OPTIMIZE by its own writeFiles hook.
-        unregisterPostCommitHooksWhere(_ eq org.apache.spark.sql.delta.hooks.AutoCompact)
+        suppressAutoCompaction()
         stage(this, actions, token, version, sealing = true)
       }
     }

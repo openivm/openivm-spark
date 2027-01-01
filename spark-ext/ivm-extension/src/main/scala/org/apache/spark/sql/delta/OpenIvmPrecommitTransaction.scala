@@ -8,6 +8,9 @@ abstract class OpenIvmPrecommitTransaction(log: DeltaLog, table: Option[CatalogT
     extends OptimisticTransaction(log, table, readSnapshot) {
   protected def stageCommit(version: Long, actions: Seq[Action]): Unit
 
+  protected final def suppressAutoCompaction(): Unit =
+    unregisterPostCommitHooksWhere(_ eq hooks.AutoCompact)
+
   override protected def doCommit(
       attemptVersion: Long,
       currentTransactionInfo: CurrentTransactionInfo,
