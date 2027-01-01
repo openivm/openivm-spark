@@ -232,13 +232,6 @@ object Settings {
 
   val packagedAssemblyGuardSettings: Seq[Def.Setting[_]] = Seq(
     target := baseDirectory.value / "target" / s"${runtimeTarget.id}-antlr-${runtimeTarget.antlrVersion}",
-    assembly := {
-      val jar    = assembly.value
-      val verify = (ThisBuild / baseDirectory).value / "dev" / "verify-native.sh"
-      if (scala.sys.process.Process(Seq("bash", verify.getAbsolutePath, jar.getAbsolutePath)).! != 0)
-        sys.error(s"Packaged native compiler verification failed for $jar")
-      jar
-    },
     validatePackagedAssembly := {
       val packagedAssembly = (assembly).value
       verifyPackagedAssembly(packagedAssembly, streams.value.log)

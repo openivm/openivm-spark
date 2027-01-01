@@ -239,7 +239,11 @@ cmd_build() {
         compose run --rm build "$@"
     fi
 }
-cmd_assembly()    { pre_clean_if_requested; run_direct_container assembly "$@"; }
+cmd_assembly() {
+    pre_clean_if_requested
+    run_direct_container assembly "$@"
+    bash "$SCRIPT_DIR/verify-native.sh" --assembly "$OPENIVM_SPARK_TARGET"
+}
 cmd_shell()       { pre_clean_if_requested; compose run --rm shell; }
 cmd_image_build() { pre_clean_if_requested; compose build "$@"; }
 cmd_openivm_test(){ pre_clean_if_requested; compose run --rm openivm-test; }
@@ -308,9 +312,13 @@ _publish_target() {
             -e MAVEN_URL \
             -e MAVEN_PAT \
             -e PACKAGE_VERSION \
-            build sbt \
-                "ivmExtension/testOnly org.openivm.spark.parser.AntlrRuntimeCompatibilitySpec" \
-                "ivmExtension/publish"
+            build bash -ec '
+                sbt \
+                    "ivmExtension/testOnly org.openivm.spark.parser.AntlrRuntimeCompatibilitySpec" \
+                    "ivmExtension/assembly"
+                bash dev/verify-native.sh --assembly "$OPENIVM_SPARK_TARGET"
+                exec sbt "ivmExtension/publish"
+            '
     )
 }
 
