@@ -5470,13 +5470,15 @@ case class CreateMaterializedViewCommand(
               } else OpenIvmStateSync.backupForCommand(spark)
             }
             if (properties.contains(PublishedTable.Table))
-              PublishedTable.publish(
-                spark,
-                name,
-                declaration = Some(this),
-                refreshId = profile.refreshId,
-                rebuild = false
-              )
+              RefreshProfile.timeObservedActiveStep("publish") {
+                PublishedTable.publish(
+                  spark,
+                  name,
+                  declaration = Some(this),
+                  refreshId = profile.refreshId,
+                  rebuild = false
+                )
+              }
             createOutcome = reconciledRefresh.fold(outcome)(_.outcome)
             reconciledRefresh.foreach { result =>
               profile.appendStep(
@@ -9358,14 +9360,16 @@ case class RefreshMaterializedViewCommand(
       publication.foreach { expected =>
         val id =
           completedRefresh.map(_._1).getOrElse(throw new IllegalStateException("Missing publisher refresh proof"))
-        PublishedTable.publish(
-          spark,
-          name,
-          declaration = None,
-          refreshId = id,
-          rebuild = full || resumeInputs || policyChange.nonEmpty,
-          expected = Some(expected)
-        )
+        RefreshProfile.timeObservedActiveStep("publish") {
+          PublishedTable.publish(
+            spark,
+            name,
+            declaration = None,
+            refreshId = id,
+            rebuild = full || resumeInputs || policyChange.nonEmpty,
+            expected = Some(expected)
+          )
+        }
       }
       commandCompleted = true
       onCompleted.foreach { observe =>

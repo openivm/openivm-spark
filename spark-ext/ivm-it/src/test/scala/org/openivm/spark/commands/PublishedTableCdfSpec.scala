@@ -73,7 +73,24 @@ class PublishedTableCdfSpec extends IvmParitySpecBase("published-table") with Cd
       .exists(_.isInstanceOf[RemoveFile]) shouldBe false
     assertMvCorrect(out, query)
     sql("UPDATE pub564_src SET v='x' WHERE k=2")
-    refreshMv("pub564_mv")
+    val profiled = spark.newSession()
+    profiled.conf.set("spark.openivm.profile.refresh", "true")
+    profiled.sql("REFRESH MATERIALIZED VIEW pub564_mv").collect()
+    val steps = profiled.sql("SHOW OPENIVM REFRESH PROFILE").collect().filter(_.getString(1).endsWith("pub564_mv"))
+    val names = Set("publish", "publish_read", "publish_write", "publish_commit")
+    steps.map(_.getString(4)).toSet should contain allElementsOf names
+    def interval(detail: String): (Long, Long) = {
+      val fields = detail.split(";").map(_.split("=", 2)).collect { case Array(k, v) => k -> v }.toMap
+      fields("status") shouldBe "success"
+      val begin = fields("start_monotonic_ns").toLong
+      begin -> (begin + fields("duration_ns").toLong)
+    }
+    val (begin, end) = interval(steps.find(_.getString(4) == "publish").get.getString(6))
+    steps.filter(r => names(r.getString(4))).foreach { row =>
+      val (start, finish) = interval(row.getString(6))
+      start should be >= begin
+      finish should be <= end
+    }
     assertMvCorrect(out, query)
     sql("DELETE FROM pub564_src WHERE k=3")
     sql("REFRESH MATERIALIZED VIEW pub564_mv FULL")

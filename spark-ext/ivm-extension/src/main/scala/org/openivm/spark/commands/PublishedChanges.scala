@@ -8,7 +8,7 @@ import org.apache.spark.sql.delta.actions.{Action, AddCDCFile}
 import org.apache.spark.sql.delta.commands.DeletionVectorUtils
 import org.apache.spark.sql.delta.commands.cdc.CDCReader
 import org.apache.spark.sql.expressions.Window
-import org.apache.spark.sql.functions.{col, lit, min, row_number, struct}
+import org.apache.spark.sql.functions.{col, lit, min, row_number, struct, sum, when}
 import org.apache.spark.sql.types.StructType
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.openivm.spark.analyzer.WindowChangeFiles
@@ -121,11 +121,16 @@ private[commands] object PublishedChanges {
       exactFeed: Boolean = false
   ): Seq[Action] = {
     val head = txn.snapshot
+    def observed[A](step: String)(body: => A): A =
+      if (explicitCdf) body else RefreshProfile.timeObservedActiveStep(step)(body)
     def write(data: DataFrame): Seq[Action] =
       if (explicitCdf) txn.writeFiles(data) else PublishedTable.write(txn, data)
     val net = NetProjection.cacheWithAdaptivePartitioning(NetProjection.consolidated(signed))
     try {
-      val stats = net.agg(min(col(SignColumn))).head()
+      val stats = observed("publish_read") {
+        val sign = col(SignColumn)
+        net.agg(min(sign), sum(when(sign < 0, -sign).otherwise(0L))).head()
+      }
       if (stats.isNullAt(0)) Nil
       else if (stats.getLong(0) > 0) write(NetProjection.expand(net))
       else {
@@ -135,16 +140,20 @@ private[commands] object PublishedChanges {
             spark.sessionState.conf.getConf(DeltaSQLConf.MERGE_USE_PERSISTENT_DELETION_VECTORS) &&
             DeletionVectorUtils.deletionVectorsWritable(head)
         // filterFiles drops the row counts required to distinguish partial from complete file retirement.
-        val files = if (canVectorize) {
-          val tracked = head.allFiles.collect().toSeq
-          txn.trackFilesRead(tracked)
-          tracked
-        } else txn.filterFiles()
+        val files = observed("publish_read") {
+          if (canVectorize) {
+            val tracked = head.allFiles.collect().toSeq
+            txn.trackFilesRead(tracked)
+            tracked
+          } else txn.filterFiles()
+        }
         val vectors  = canVectorize && (explicitCdf || files.forall(_.numPhysicalRecords.nonEmpty))
         val key      = struct(schema.fields.toSeq.map(CdfNetChangeGrouping.key): _*)
         val negative = net.filter(col(SignColumn) < 0)
         val removed  = negative.select(key.as("removedKey"), (-col(SignColumn)).as("copies"))
-        val filter   = if (explicitCdf) None else RemovalScanBounds.predicate(negative, head)
+        val filter = observed("publish_read") {
+          if (explicitCdf) None else RemovalScanBounds.predicate(negative, head)
+        }
         val located = stored(filter).select(
           key.as("storedKey"),
           col("_metadata.file_path").as(File),
@@ -157,20 +166,24 @@ private[commands] object PublishedChanges {
           .filter(col("ordinal") <= col("copies"))
         def dataActions: Seq[Action] = {
           val (retired, replacement) = if (vectors) {
-            val (actions, deleted, _) = LocatedReplace.retire(spark, head.deltaLog, txn, files, selected)
+            val (actions, deleted, _) = observed("publish_write") {
+              LocatedReplace.retire(spark, head.deltaLog, txn, files, selected)
+            }
             require(
-              deleted == removed.agg(org.apache.spark.sql.functions.sum("copies")).head().getLong(0),
+              deleted == stats.getLong(1),
               "Published row multiplicity changed"
             )
             actions -> NetProjection.expand(net.filter(col(SignColumn) > 0))
           } else {
             // Without deletion vectors, rewrite only files holding the requested copies, not the whole table.
-            val paths = selected
-              .select(File)
-              .distinct()
-              .collect()
-              .map(r => new Path(java.net.URI.create(r.getString(0))).toUri.getPath)
-              .toSet
+            val paths = observed("publish_read") {
+              selected
+                .select(File)
+                .distinct()
+                .collect()
+                .map(r => new Path(java.net.URI.create(r.getString(0))).toUri.getPath)
+                .toSet
+            }
             val touched = files.filter(f =>
               paths(new Path(head.deltaLog.dataPath, new Path(java.net.URI.create(f.path))).toUri.getPath)
             )
