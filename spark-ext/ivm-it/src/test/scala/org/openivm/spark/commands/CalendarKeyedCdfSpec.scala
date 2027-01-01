@@ -450,9 +450,12 @@ class CalendarKeyedCdfSpec extends IvmParitySpecBase("calendar-keyed") with CdfM
     val query = """SELECT f.id, f.active, i.owner,
                   | CASE WHEN f.active THEN datediff(current_date(), f.started) END AS age
                   | FROM findings f LEFT JOIN images i ON f.image=i.k""".stripMargin
-    sql(s"CREATE MATERIALIZED VIEW finding_age REFRESH POLICY INCREMENTAL STRICT AS $query")
+    val sameDay = Instant.now()
+    EvaluationClock.withFixedClock(sameDay) {
+      sql(s"CREATE MATERIALIZED VIEW finding_age REFRESH POLICY INCREMENTAL STRICT AS $query")
+    }
     def check(): Unit = {
-      refreshMv("finding_age")
+      EvaluationClock.withFixedClock(sameDay)(refreshMv("finding_age"))
       assertMvCorrect("finding_age", atRefreshClock("finding_age", query))
     }
     val name    = "finding_age"
