@@ -725,8 +725,11 @@ object DeltaSourceChanges {
             }
           case _ => false
         }
+        // A log reader that cannot compare the rows of two files restarts at a publication that replaced them all.
+        val exact = publication && (skip || cdf || tombstones.isEmpty || tombstones.size < before ||
+          SourceVersionDelta.supportsBagDiff(readSnapshot.schema))
         val overwrite = !managed && version > 0L && isOverwrite(commit) &&
-          !publication &&
+          !exact &&
           files.size == added.size && tombstones.size == removed.size &&
           wholeSource(current, commit, skip, before, removed, added, reviewAmbiguous(version))
         if (overwrite) reset(operation, before)

@@ -1321,21 +1321,26 @@ class OpenIvmRocksDBRegistrySpec extends AnyFunSpec with BeforeAndAfterEach with
       }
     }
 
-    it("fails no operation because more of them share a store than its lock timeout can hold") {
+    it("runs timed operations in order, and fails none while the queue before it keeps moving") {
       val spark = newSpark("registry-long-queue", Seq(OpenIvmRocksDBConf.LockTimeoutKey -> "2s"))
       val path  = newDir("long-queue-db").getCanonicalPath
-      withPool(16) { pool =>
-        val started = System.nanoTime()
-        val queued = (0 until 16).map { i =>
-          Future(OpenIvmRocksDBRegistry.withTransient(spark, path, Seq("meta"), bounded = true) { db =>
-            Thread.sleep(300)
-            db.withBatch(OpenIvmRocksDBBatchOps.put(db, _, "meta", RocksDBCodec.utf8(s"key$i"), Array[Byte](1)))
-          })(pool)
+      // From the fourth on, each arrives while the third still waits, past its own timeout.
+      val arrivals = Seq(0L, 200L, 400L, 1500L, 2700L, 3900L)
+      val ran      = java.util.Collections.synchronizedList(new java.util.ArrayList[Int]())
+      withPool(arrivals.size) { pool =>
+        val queued = arrivals.zipWithIndex.map { case (delay, i) =>
+          Future {
+            Thread.sleep(delay)
+            OpenIvmRocksDBRegistry.withTransient(spark, path, Seq("meta"), bounded = true) { _ =>
+              ran.add(i)
+              Thread.sleep(1200)
+            }
+          }(pool)
         }
         Await.result(Future.sequence(queued), 60.seconds)
-        (System.nanoTime() - started) should be > 4.seconds.toNanos
       }
-      (0 until 16).foreach(i => hasRow(spark, path, s"key$i") shouldBe true)
+      ran.asScala shouldBe arrivals.indices
+      OpenIvmRocksDBRegistry.handleSnapshotForTesting shouldBe NoLiveOrReachableRocksDbHandles
     }
 
     it("serializes 48 shared CREATEs, bounds contention and preserves every edge across concurrent reads") {
