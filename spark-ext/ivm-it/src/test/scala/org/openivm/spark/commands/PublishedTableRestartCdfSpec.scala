@@ -205,6 +205,7 @@ class PublishedTableRestartCdfSpec extends RetypeStopRestartScenarios(backing = 
   Seq("reclaim-dropped", "reclaim-before").foreach { cut =>
     it(s"#791 cold retry reclaims a retired publication at $cut") {
       val root = Files.createTempDirectory(Paths.get("target").toAbsolutePath, "pub-reclaim-stop-")
+      val view = viewName(root)
       stopDriver(root, "org.openivm.spark.commands.PublishedTableStop", "create", cut)
       StateSyncWriterLeaseSpec.awaitExpiry(root.resolve("sync"))
       val spark = RetypeStopRestart.start(root, 1)
