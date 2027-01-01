@@ -7316,9 +7316,38 @@ case class CreateMaterializedViewCommand(
       if (!replacingTarget && cdf)
         Some(reservationProof)
       else None
+    var recoveredWindowSettings = Option.empty[(String, String)]
     val recovering = createProof.filter(_ => preexistingDeltaPath).map { proof =>
       val target = DeltaTableVersion.requireSnapshot(spark, dataLocation)
       proof.verify(target, preexistingCatalogRegistration)
+      if (
+        refreshPolicy == RefreshPolicy.IncrementalStrict && effectiveRefreshType == RefreshTypeCode.WindowPartition &&
+        clocked.isEmpty && sourceRules.isEmpty && pinBinding.resolvedPins.isEmpty && (proof.recorded || stagedRecovery.nonEmpty)
+      ) {
+        // A sealed first load predates registration. Prove its rows at the recorded cut before assigning
+        // this session's window settings; neither the client hash nor stale table properties prove them.
+        val conf = spark.sessionState.conf
+        require(
+          !conf.ignoreCorruptFiles && !conf.ignoreMissingFiles,
+          "Window CREATE recovery requires strict file reads"
+        )
+        val vector = CdfCreateSnapshots.decode(watermarkProps(CdfCreateSnapshots.Property))
+        val cut    = CdfCreateSnapshots.recorded(spark, vector, qualNames, qualSchemas, physicalInitialPlan)
+        ClockedCdf.requireComplete(
+          LocatedReplace.read(spark, dataLocation, target),
+          cut.initialRows(spark, initialCountPlan),
+          "Existing window rows differ from the recorded CREATE cut"
+        )
+        cut.verify(spark)
+        recoveredWindowSettings = WindowPartitionKeys.baselineSettings(
+          spark,
+          effectiveRefreshType,
+          false,
+          physicalInitialPlan,
+          projectedUnion = false,
+          repairQuery = Some(analyzed)
+        )
+      }
       target.metadata.id -> target.version
     }
     val rollbackOwnedArtifactsOnFailure = !preexistingCatalogRegistration && !preexistingDeltaPath
@@ -8034,10 +8063,11 @@ case class CreateMaterializedViewCommand(
                 initial.commit(dataLocation, version)
               }
             }
-            val committed = meta.properties ++ publicationPlan ++ MvMetadata.committedWatermarks(
-              watermarkProps,
-              writtenDataTableId.get
-            )
+            val committed =
+              meta.properties ++ recoveredWindowSettings ++ publicationPlan ++ MvMetadata.committedWatermarks(
+                watermarkProps,
+                writtenDataTableId.get
+              )
             // The rows CREATE loaded are its definition's at the instant its clocked plan records (#597).
             val clockWindowRows = clocked
               .filter(p => !reusedDeltaPath && recovering.isEmpty && p.plan.isInstanceOf[ClockWindow.Recompute])
