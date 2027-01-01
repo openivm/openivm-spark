@@ -526,12 +526,52 @@ object OpenIvmRocksDBRegistry {
 
   private final case class CachedRead(token: String, value: Any)
 
+  private final class ReadCache {
+    @volatile var last: Option[CachedRead] = None
+  }
+
   /** How long housekeeping that may skip a store, such as pruning, waits for another commit to it to publish. */
   private[common] val HousekeepingPatienceMs = 2000L
 
   // Values derived from committed snapshots, keyed by store and by what was derived, reused while the store's
   // commit token is unchanged.
-  private val committedReads = new ConcurrentHashMap[(String, String), CachedRead]()
+  private val committedReads = new ConcurrentHashMap[(String, String), ReadCache]()
+
+  private def readSnapshot[A](path: String, families: Set[String], cacheKey: Option[String])(
+      body: OpenIvmRocksDB.StateReader => A
+  ): OpenIvmRocksDB.CommittedRead[A] = {
+    import OpenIvmRocksDB.CommittedRead
+    def load() = OpenIvmRocksDB.readCommitted(path, families)(body)
+
+    cacheKey match {
+      case None => OpenIvmStateBarrier.withDbOperation(path)(load())
+      case Some(key) =>
+        val cache   = committedReads.computeIfAbsent(path -> key, _ => new ReadCache)
+        def token() = OpenIvmRocksDB.commitToken(path)
+        def cached(current: Option[String]): Option[CommittedRead[A]] =
+          cache.last
+            .filter(value => current.contains(value.token))
+            .map(value => CommittedRead.Read(value.value.asInstanceOf[A]))
+
+        cached(token()).getOrElse {
+          OpenIvmStateBarrier.withDbOperation(path) {
+            cache.synchronized {
+              val before = token()
+              cached(before).getOrElse {
+                val snapshot = load()
+                snapshot match {
+                  case CommittedRead.Read(value) =>
+                    before.filter(token().contains).foreach(t => cache.last = Some(CachedRead(t, value)))
+                  case CommittedRead.Absent      => cache.last = None
+                  case _: CommittedRead.InFlight => ()
+                }
+                snapshot
+              }
+            }
+          }
+        }
+    }
+  }
 
   private def liveHandle(canonicalPath: String): Option[OpenIvmRocksDB] =
     Option(entries.get(canonicalPath)).flatMap(_.live).filter(db => !db.conf.multiProcess && !db.isClosed)
@@ -580,44 +620,29 @@ object OpenIvmRocksDBRegistry {
               case closed: IllegalStateException if db.isClosed => failure = Some(closed)
             }
           case None =>
-            val token = OpenIvmRocksDB.commitToken(canonicalPath)
-            val key   = cacheKey.map(canonicalPath -> _)
-            val cached = for {
-              k <- key
-              t <- token
-              c <- Option(committedReads.get(k)) if c.token == t
-            } yield c.value.asInstanceOf[A]
-            if (cached.isDefined) result = Some(cached)
-            else
-              try {
-                OpenIvmStateBarrier.withDbOperation(canonicalPath) {
-                  OpenIvmRocksDB.readCommitted(canonicalPath, families)(body)
-                } match {
-                  case OpenIvmRocksDB.CommittedRead.Read(value) =>
-                    for (k <- key; t <- token) committedReads.put(k, CachedRead(t, value))
-                    result = Some(Some(value))
-                  case OpenIvmRocksDB.CommittedRead.Absent =>
-                    key.foreach(committedReads.remove)
-                    result = Some(None)
-                  case OpenIvmRocksDB.CommittedRead.InFlight(transactions) =>
-                    failure = Some(new IOException(s"unpublished transactions ${transactions.mkString(", ")}"))
-                    if (recoverAbandoned(canonicalPath, conf, deadline)) pause = 0L
-                }
-              } catch {
-                // The owner may delete a file the snapshot is opening: compaction, log rollover or a DROP. RocksDB
-                // reports that as Corruption, so the store is corrupt only if a re-read misses the same files while
-                // CURRENT and its MANIFEST are unchanged.
-                case error: RocksDBException if Option(error.getStatus).exists(_.getCode == Status.Code.Corruption) =>
-                  val missing = missingFiles(canonicalPath, error)
-                  val seen    = manifestState(canonicalPath) -> missing
-                  if (missing.isEmpty || missingAt.contains(seen))
-                    throw new OpenIvmStateCorruptException(canonicalPath, error)
-                  missingAt = Some(seen)
-                  failure = Some(error)
-                  pause = 0L
-                case error: RocksDBException => failure = Some(error)
-                case error: IOException      => failure = Some(error)
+            try {
+              readSnapshot(canonicalPath, families, cacheKey)(body) match {
+                case OpenIvmRocksDB.CommittedRead.Read(value) => result = Some(Some(value))
+                case OpenIvmRocksDB.CommittedRead.Absent      => result = Some(None)
+                case OpenIvmRocksDB.CommittedRead.InFlight(transactions) =>
+                  failure = Some(new IOException(s"unpublished transactions ${transactions.mkString(", ")}"))
+                  if (recoverAbandoned(canonicalPath, conf, deadline)) pause = 0L
               }
+            } catch {
+              // The owner may delete a file the snapshot is opening: compaction, log rollover or a DROP. RocksDB
+              // reports that as Corruption, so the store is corrupt only if a re-read misses the same files while
+              // CURRENT and its MANIFEST are unchanged.
+              case error: RocksDBException if Option(error.getStatus).exists(_.getCode == Status.Code.Corruption) =>
+                val missing = missingFiles(canonicalPath, error)
+                val seen    = manifestState(canonicalPath) -> missing
+                if (missing.isEmpty || missingAt.contains(seen))
+                  throw new OpenIvmStateCorruptException(canonicalPath, error)
+                missingAt = Some(seen)
+                failure = Some(error)
+                pause = 0L
+              case error: RocksDBException => failure = Some(error)
+              case error: IOException      => failure = Some(error)
+            }
         }
       if (result.isEmpty) {
         if (System.nanoTime() - deadline > 0L)

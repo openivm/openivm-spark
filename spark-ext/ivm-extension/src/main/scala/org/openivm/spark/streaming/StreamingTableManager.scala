@@ -573,7 +573,8 @@ object StreamingTableManager {
             spark,
             target,
             targetDefinition,
-            verifiedDependencySources,
+            if (ready.isEmpty || verifiedDependencySources.nonEmpty) Some(verifiedDependencySources)
+            else None,
             completingReset = ready.nonEmpty
           )
           val status =
@@ -2821,12 +2822,11 @@ object StreamingTableManager {
       spark: SparkSession,
       target: StreamingTableTarget,
       definition: StreamingTableDefinition,
-      resolvedSources: Seq[StreamingDependencySource] = Seq.empty,
+      resolvedSources: Option[Seq[StreamingDependencySource]] = None,
       reuseActive: Boolean = false,
       completingReset: Boolean = false
   ): Unit = {
-    val sources =
-      if (resolvedSources.nonEmpty) resolvedSources else resolveManagedDependencySources(spark, definition)
+    val sources = resolvedSources.getOrElse(resolveManagedDependencySources(spark, definition))
 
     val record = StreamingDependencyTarget(
       identity = target.identity,
@@ -2911,7 +2911,14 @@ object StreamingTableManager {
   private def resolveManagedDependencySources(
       spark: SparkSession,
       definition: StreamingTableDefinition
-  ): Seq[StreamingDependencySource] =
+  ): Seq[StreamingDependencySource] = {
+    def normalize(path: String): String = StreamingTableMetadata.normalizePath(spark, path)
+    lazy val catalog                    = MvCatalog.list(spark)
+    lazy val registered                 = catalog.groupBy(meta => normalize(meta.location))
+    lazy val pending = catalog
+      .flatMap(meta => MaterializedViewReplacement.pendingPaths(meta).map(path => normalize(path) -> meta))
+      .groupBy(_._1)
+      .map { case (path, owners) => path -> owners.head._2 }
     definition.sources
       .flatMap { source =>
         (source.deltaPath, source.deltaTableId) match {
@@ -2920,7 +2927,7 @@ object StreamingTableManager {
               StreamingRawDelta.requireRaw(spark, path, deltaTableId)
             val snapshot = DeltaLog.forTable(spark, new Path(path)).update()
             streamingSource(spark, path, deltaTableId, snapshot)
-              .orElse(resolveMaterializedDependencySource(spark, path, deltaTableId))
+              .orElse(resolveMaterializedDependencySource(spark, path, deltaTableId, registered, pending))
           case _ if source.provider == "delta" =>
             StreamingTableErrors.invalid(s"Missing physical Delta source identity for '${source.identity}'")
           case _ => None
@@ -2930,6 +2937,7 @@ object StreamingTableManager {
       .map(_._2.head)
       .toSeq
       .sortBy(_.parentIdentity)
+  }
 
   private def streamingSource(
       spark: SparkSession,
@@ -2976,24 +2984,20 @@ object StreamingTableManager {
   private def resolveMaterializedDependencySource(
       spark: SparkSession,
       path: String,
-      deltaTableId: String
+      deltaTableId: String,
+      registered: Map[String, Seq[MvMetadata]],
+      pending: Map[String, MvMetadata]
   ): Option[StreamingDependencySource] = {
     val normalized = StreamingTableMetadata.normalizePath(spark, path)
-    val catalog    = MvCatalog.list(spark)
-    catalog
-      .find(meta =>
-        MaterializedViewReplacement
-          .pendingPaths(meta)
-          .exists(StreamingTableMetadata.normalizePath(spark, _) == normalized)
-      )
+    pending
+      .get(normalized)
       .foreach(meta =>
         StreamingTableErrors.invalid(
           s"Materialized view ${materializedName(meta.name)} has not published a stable registration for '$path' " +
             "during CREATE OR REPLACE"
         )
       )
-    val matches = catalog.filter(meta => StreamingTableMetadata.normalizePath(spark, meta.location) == normalized)
-    matches match {
+    registered.getOrElse(normalized, Seq.empty) match {
       case Seq() =>
         if (StreamingDependencyWitness.hasOwnerWitness(spark, normalized, deltaTableId))
           StreamingTableErrors.invalid(
