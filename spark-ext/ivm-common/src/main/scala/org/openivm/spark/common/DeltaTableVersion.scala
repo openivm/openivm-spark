@@ -6,7 +6,7 @@ import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.catalog.{CatalogTable, CatalogTableType}
 import org.apache.spark.sql.catalyst.parser.CatalystSqlParser
 import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, View}
-import org.apache.spark.sql.delta.{DeltaLog, Snapshot}
+import org.apache.spark.sql.delta.{DeltaLog, DeltaTableIdentifier, Snapshot}
 import org.apache.spark.sql.delta.files.TahoeFileIndex
 import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, LogicalRelation}
 import org.apache.spark.sql.types.StructType
@@ -156,7 +156,7 @@ object DeltaTableVersion {
     * Unexpected metadata read failures propagate instead of implying absence.
     */
   def registeredDeltaLogOption(spark: SparkSession, tableRef: String): Option[DeltaLog] =
-    try registeredDeltaLogOption(spark.table(tableRef).queryExecution.analyzed)
+    try registeredDeltaLogOption(StatementRelations.analysis(spark, tableRef))
     catch { case _: AnalysisException => None }
 
   private[spark] def registeredDeltaLogOption(plan: LogicalPlan): Option[DeltaLog] =
@@ -171,7 +171,14 @@ object DeltaTableVersion {
 
   private def sessionCatalogDeltaLog(spark: SparkSession, tableRef: String): Option[DeltaLog] =
     try {
-      val log = DeltaLog.forTable(spark, CatalystSqlParser.parseTableIdentifier(tableRef))
+      val id = spark.sessionState.sqlParser.parseMultipartIdentifier(tableRef) match {
+        case Seq(catalog, database, table) if catalog.equalsIgnoreCase(SessionCatalogName) =>
+          TableIdentifier(table, Some(database))
+        case _ => CatalystSqlParser.parseTableIdentifier(tableRef)
+      }
+      val log =
+        if (DeltaTableIdentifier.isDeltaPath(spark, id)) DeltaLog.forTable(spark, id)
+        else DeltaLog.forTable(spark, SessionCatalogLookup.getTableMetadata(spark, id))
       if (log.tableExists) Some(log) else None
     } catch { case NonFatal(_) => None }
 
@@ -193,7 +200,7 @@ object DeltaTableVersion {
       }
       table
         .filterNot(_ => catalog.isTempView(parts))
-        .map(catalog.getTableMetadata)
+        .map(SessionCatalogLookup.getTableMetadata(spark, _))
         .filter(_.tableType != CatalogTableType.VIEW)
     } catch { case NonFatal(_) => None }
 
@@ -211,7 +218,7 @@ object DeltaTableVersion {
     * failing closed. Analysis only — no Spark job is submitted.
     */
   private[common] def analyzerDeltaLog(spark: SparkSession, tableRef: String): Option[DeltaLog] =
-    try analyzedDeltaLogOption(spark, tableRef)
+    try deltaLogFromPlan(StatementRelations.analysis(spark, tableRef))
     catch { case NonFatal(_) => None }
 
   /** Resolve the analyzed Delta relation without suppressing catalog/storage failures.

@@ -1482,7 +1482,7 @@ object MvCatalog {
         .map(view => parts(view.identifier))
     }
     val caseSensitive = spark.sessionState.conf.caseSensitiveAnalysis
-    (try entry(spark.table(sqlName).queryExecution.analyzed)
+    (try entry(StatementRelations.analysis(spark, sqlName))
     catch { case NonFatal(_) => unresolvedView })
       .map(_.map(part => if (caseSensitive) part else part.toLowerCase(java.util.Locale.ROOT)))
   }
@@ -1671,7 +1671,7 @@ object MvCatalog {
     val backingId = TableIdentifier(s"${name.table}__ivm_data", name.database, name.catalog)
     val backing   = tableSql(backingId)
     // A relation that analyzes exists, and its plan names the Delta log. Any other answer is found as before.
-    val analyzed     = Try(StatementRelations.table(spark, target).queryExecution.analyzed).toOption
+    val analyzed     = Try(StatementRelations.analysis(spark, target)).toOption
     val publicExists = analyzed.isDefined || relationExists(spark, target)
     if (!publicExists && !(meta.usesBackingDataTable && relationExists(spark, backing))) return None
     // A stopped DROP's registration has nothing to analyze, but it still names this view's location.

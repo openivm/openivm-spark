@@ -271,7 +271,7 @@ object CdfChangePropagation {
           .toOption
           .exists(log => log.tableExists && logHasCdf(log))
       case None =>
-        try planHasCdf(StatementRelations.table(spark, name).queryExecution.analyzed)
+        try planHasCdf(StatementRelations.analysis(spark, name))
         catch { case _: AnalysisException => false }
     }
 
