@@ -8146,9 +8146,9 @@ case class CreateMaterializedViewCommand(
               val desc = existingWrapper.fold {
                 wrapperDdlIssued = true
                 spark.sql(viewSql)
-                wrapperDdlReturned = true
                 val installed = SessionCatalogLookup.getTableMetadata(spark, name)
                 CommandConcurrencyInjection.afterPublicViewDdl.value.foreach(_())
+                wrapperDdlReturned = true
                 sqlLog.recordExecutedStatement(viewSql)
                 installed
               }(_._1)
@@ -8466,8 +8466,13 @@ case class CreateMaterializedViewCommand(
                   case _: OneRowRelation | _: LocalRelation => false
                   case leaf if leaf.children.isEmpty =>
                     relationDeltaLogs(leaf) match {
-                      case Seq(Some(log)) => log.dataPath.toUri.normalize() == backing
-                      case _              => true
+                      case Seq(Some(log)) =>
+                        log.dataPath.toUri.normalize() == backing || !writtenDataTableId.exists { written =>
+                          val snapshot = log.update()
+                          snapshot.version >= 0 && written.nonEmpty &&
+                          Option(snapshot.metadata.id).exists(id => id.nonEmpty && id != written)
+                        }
+                      case _ => true
                     }
                 }.contains(true)
               }

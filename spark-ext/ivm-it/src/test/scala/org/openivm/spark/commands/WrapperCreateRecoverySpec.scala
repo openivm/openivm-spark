@@ -1,7 +1,7 @@
 package org.openivm.spark.commands
 
 import java.io.IOException
-import java.nio.file.{Path, Paths}
+import java.nio.file.{Files, Path, Paths}
 
 import org.apache.spark.sql.{AnalysisException, SparkSession}
 import org.apache.spark.sql.catalyst.TableIdentifier
@@ -76,6 +76,41 @@ class WrapperCreateRecoverySpec extends ColdCreateProofFixture {
     val directory = root("wrapper-response")
     session(directory) { spark =>
       failedDdl(spark, directory)
+      recover(spark)
+    }
+  }
+
+  it("keeps the same Delta backing reached by another path after a lost view DDL response") {
+    val directory = root("wrapper-alias")
+    session(directory) { spark =>
+      setup(spark)
+      val backing = MvCommandHelper.dataTableId(name)
+      val path    = MvCommandHelper.mvLocation(spark, backing)
+      val catalog = spark.sessionState.catalog
+      val alias   = directory.resolve("backing-alias")
+      val lost    = new IOException("view DDL response lost")
+      var saved   = Option.empty[org.apache.spark.sql.catalyst.catalog.CatalogTable]
+      intercept[IOException] {
+        interrupt(spark) {
+          val desc = SessionCatalogLookup.getTableMetadata(spark, name)
+          saved = Some(desc)
+          val target = Paths.get(new org.apache.hadoop.fs.Path(path).toUri.getPath)
+          Files.createSymbolicLink(alias, target)
+          val from = " FROM " + MvCommandHelper.sqlIdent(backing)
+          val text = desc.viewText.get.replace(from, s" FROM delta.`$alias`")
+          text should not be desc.viewText.get
+          catalog.alterTable(desc.copy(viewText = Some(text)))
+          catalog.refreshTable(name)
+          val read = DeltaTableVersion.analyzedDeltaLogOption(spark, view).get
+          read.dataPath.toUri.getPath shouldBe alias.toString
+          read.update().metadata.id shouldBe DeltaTableVersion.requireSnapshot(spark, path).metadata.id
+          throw lost
+        }
+      } shouldBe lost
+      sameBag(spark.table(view), spark.sql("SELECT 1 AS k, 1L AS copies, 2L AS total"))
+      // The next catalog read returns its canonical spelling again; neither relation is recreated.
+      catalog.alterTable(saved.get)
+      catalog.refreshTable(name)
       recover(spark)
     }
   }
