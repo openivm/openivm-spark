@@ -174,9 +174,17 @@ private[spark] object RetainedInputWriteGuard {
       val unconditional =
         parameters.get("predicate").forall(value => value == "[]" || value == "[true]" || value == "true")
       val removed = actions.collect { case value: RemoveFile if value.dataChange => value.path }.toSet
-      val adds    = actions.exists { case value: AddFile => value.dataChange; case _ => false }
-      unconditional || (!adds && removed.nonEmpty &&
-        txn.snapshot.allFiles.select("path").collect().forall(row => removed(row.getString(0))))
+      // A DV update can keep an AddFile whose every physical row is deleted.
+      val addsRows = actions.exists {
+        case value: AddFile => value.dataChange && !value.numLogicalRecords.contains(0L)
+        case _              => false
+      }
+      unconditional || (!addsRows && removed.nonEmpty &&
+        txn.snapshot.allFiles
+          .filter(file => !file.numLogicalRecords.contains(0L))
+          .select("path")
+          .collect()
+          .forall(row => removed(row.getString(0))))
     }
     if (replacement || overwrite || emptyDelete || schemaChanges.nonEmpty) {
       val hash     = definitionHash(txn, metadata, op)
