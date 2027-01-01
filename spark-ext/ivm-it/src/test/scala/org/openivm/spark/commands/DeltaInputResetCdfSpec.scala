@@ -11,7 +11,8 @@ import org.openivm.spark.common.{
   DeltaSourceChanges,
   DeltaSourcePolicy,
   FeatureGate,
-  MvCatalog
+  MvCatalog,
+  OpenIvmInputRebaselineRequiredException
 }
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
@@ -461,12 +462,24 @@ class DeltaInputResetCdfSpec extends IvmParitySpecBase("delta-input-reset") with
       val current = tableId(src)
       def refused(version: Long): Unit = {
         val error = intercept[Exception](guarded(mv))
-        val recreated =
-          causes(error).collectFirst { case e: DeltaSourceChanges.RecreatedTable => e }.getOrElse(throw error)
-        recreated.recorded shouldBe old
-        recreated.found shouldBe current
-        recreated.version shouldBe version
-        recreated.subscription shouldBe Some(mv -> s"default.$src")
+        if (version == 0L) {
+          val rebaseline = causes(error)
+            .collectFirst { case e: OpenIvmInputRebaselineRequiredException => e }
+            .getOrElse(throw error)
+          rebaseline.condition shouldBe "OPENIVM_INPUT_REBASELINE_REQUIRED"
+          rebaseline.getSqlState shouldBe "55000"
+          rebaseline.view shouldBe mv
+          rebaseline.getMessage should (include(s"source_history_changed: Delta input default.$src") and include(
+            "RESUME INPUTS FROM CURRENT SNAPSHOT cannot recover rewritten history"
+          ))
+        } else {
+          val recreated =
+            causes(error).collectFirst { case e: DeltaSourceChanges.RecreatedTable => e }.getOrElse(throw error)
+          recreated.recorded shouldBe old
+          recreated.found shouldBe current
+          recreated.version shouldBe version
+          recreated.subscription shouldBe Some(mv -> s"default.$src")
+        }
         (cursors(mv) -> mvDataVersion(mv)) shouldBe before
         assertMvCorrect(mv, "SELECT 1 AS k, 10 AS v")
       }
