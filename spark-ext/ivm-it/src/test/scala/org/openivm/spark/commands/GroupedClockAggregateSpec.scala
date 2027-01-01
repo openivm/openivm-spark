@@ -109,6 +109,28 @@ class GroupedClockAggregateSpec extends IvmParitySpecBase("grouped-clock-aggrega
     refreshed(view, query, hours(73))("clock_window_signed_groups") shouldBe "changed_source"
   }
 
+  it("keeps a clock-free filter on both window edges and on source change images") {
+    val table = "cwgcs_filtered_events"
+    val view  = "cwgcs_filtered_v"
+    sql(s"CREATE TABLE $table (event_time TIMESTAMP, g INT, keep BOOLEAN) USING DELTA PARTITIONED BY (event_time)")
+    sql(s"""INSERT INTO $table VALUES (${ts(hours(-47))}, 1, true), (${ts(hours(-47))}, 1, false),
+           |(${ts(hours(2))}, 2, true), (${ts(hours(2))}, 2, NULL)""".stripMargin)
+    val interior = 32768
+    sql(s"INSERT INTO $table SELECT ${ts(hours(-12))}, 3, id % 2 = 0 FROM range($interior)")
+    val query = s"SELECT g, COUNT(*) AS n FROM $table WHERE keep AND $window GROUP BY g"
+    created(view, query)
+    val (id, records) = measuredRefresh(view, hours(3))
+    assertMvCorrect(view, frozen(query, hours(3)))
+    org.apache.logging.log4j.LogManager.getLogger(getClass).info(s"Filtered clock slide: $records records read")
+    withClue(s"filtered clock refresh read $records records: ") { records should be < interior.toLong }
+    RefreshProfileCatalog.scanAll(spark).filter(_.refreshId == id).map(_.stepName) should contain(
+      "clock_window_signed_groups"
+    )
+    sql(s"UPDATE $table SET keep = false WHERE g = 2")
+    sql(s"INSERT INTO $table VALUES (${ts(hours(3))}, 4, false), (${ts(hours(3))}, 4, true)")
+    refreshed(view, query, hours(4))("clock_window_signed_groups") shouldBe "changed_source"
+  }
+
   it("does not sign a nullable count as support or reuse a group without target proof") {
     val table = "cwgcs_guard_events"
     sql(s"CREATE TABLE $table (event_time TIMESTAMP, g INT, v INT) USING DELTA")
