@@ -1728,7 +1728,10 @@ Its keys must have an exact type: not `FLOAT` or `DOUBLE`, a collated string
 or a nested type. For the first two kinds, one `MERGE` inserts each new key,
 replaces a stored winner that an appended row ranks before, and adds the
 appended counts, sums and extremes to a stored group. A key whose row the
-appends don't change keeps it. With deletion vectors, which views use by
+appends don't change keeps it. When a key is `sha2(to_json(struct(...)), 256)`
+and the view also outputs an integer field of that struct as is, such as the
+event time, the `MERGE` reads only files whose statistics can hold the appended
+rows' values of that column (#804). With deletion vectors, which views use by
 default, it also keeps its file, so the view's change feed holds only rows that
 changed. For a target of at most 16 MiB, a merge with a proven update uses
 copy-on-write unless the session explicitly configures Delta's merge vectors. This avoids
