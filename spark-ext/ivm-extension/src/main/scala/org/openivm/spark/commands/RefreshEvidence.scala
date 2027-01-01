@@ -11,6 +11,7 @@ import com.fasterxml.jackson.databind.{JsonNode, ObjectMapper}
 import org.apache.spark.internal.Logging
 import org.apache.spark.sql.{DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.TableIdentifier
+import org.apache.spark.sql.catalyst.catalog.CatalogTable
 import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, Sample, View}
 import org.apache.spark.sql.catalyst.util.DateTimeUtils
 import org.apache.spark.sql.delta.Snapshot
@@ -26,6 +27,7 @@ import org.openivm.spark.common.{
   LogInputs,
   MvCatalog,
   MvMetadata,
+  MvProjectionSource,
   PublicOutputNames,
   RefreshProfileCatalog,
   RetainedDeltaRows,
@@ -630,21 +632,26 @@ object RefreshEvidence extends Logging {
           )
       }
 
+  private def viewEntry(desc: CatalogTable): Seq[String] = Seq(
+    desc.identifier.unquotedString,
+    desc.viewText.getOrElse(""),
+    desc.viewCatalogAndNamespace.mkString("."),
+    desc.viewSQLConfigs.toSeq.sorted.mkString(","),
+    desc.viewQueryColumnNames.mkString(","),
+    desc.schema.catalogString
+  )
+
   private def viewEntries(plan: LogicalPlan): Option[Seq[Seq[String]]] = {
     val views = plan.collectWithSubqueries { case view: View => view.desc }
-    if (views.exists(_.viewText.isEmpty)) None
-    else
-      Some(views.map { desc =>
-        Seq(
-          desc.identifier.unquotedString,
-          desc.viewText.get,
-          desc.viewCatalogAndNamespace.mkString("."),
-          desc.viewSQLConfigs.toSeq.sorted.mkString(","),
-          desc.viewQueryColumnNames.mkString(","),
-          desc.schema.catalogString
-        )
-      })
+    if (views.exists(_.viewText.isEmpty)) None else Some(views.map(viewEntry))
   }
+
+  /** The digest of each catalog view `plan` reads, by name, without the public views of materialized views. */
+  private[commands] def inputViewDigests(plan: LogicalPlan): Map[String, String] =
+    plan
+      .collectWithSubqueries { case view: View if !MvProjectionSource.isProjection(view) => view.desc }
+      .map(desc => desc.identifier.unquotedString -> sha256(json.writeValueAsString(viewEntry(desc).asJava)))
+      .toMap
 
   /** Digest of the definitions of the views `plan` reads, or None when one has no SQL text. */
   private[commands] def viewDefinitions(plan: LogicalPlan): Option[String] =

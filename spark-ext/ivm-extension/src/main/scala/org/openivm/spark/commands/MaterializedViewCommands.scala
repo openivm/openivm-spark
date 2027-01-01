@@ -5654,7 +5654,7 @@ case class CreateMaterializedViewCommand(
           if (
             scope.digest != DeltaInputs.definition(meta.properties) ||
             !meta.properties.get(MvMetadata.DefinitionIdentityKey).contains(scope.digest)
-          ) throw DeltaInputs.subscriptionChanged(spark, meta)
+          ) throw DeltaInputs.subscriptionChanged(spark, meta, live)
           val program = DeltaInputs.program(spark, meta.querySql, live, sources, Some(meta))
           program.proofQuery.foreach { original =>
             val previous = program.previous(meta.properties)
@@ -8319,7 +8319,7 @@ case class CreateMaterializedViewCommand(
                 (if (propagation.mode == ChangeFeedMode.Cdf || committed.contains(DeltaSourcePolicy.Property))
                    SourceHistory.recordTarget(target, version)
                  else Map.empty) ++
-                clockWindowRows ++ EvaluationClock.recorded(createClock) ++
+                clockWindowRows ++ InputViews.record(analyzed) ++ EvaluationClock.recorded(createClock) ++
                 (if (reusedDeltaPath) None
                  else
                    Some(
@@ -8859,8 +8859,12 @@ case class ShowRefreshEligibilityCommand(name: TableIdentifier, expectedQueryHas
                 !RecordedProjection.rebuildsInPlace(spark, meta, rederived)
             }
           ) decline(RecordedProjection.Reason, policy)
-          else if (FeatureGate.stateSyncAsyncEnabled(spark)) decline("async_unsupported", policy)
-          else eligible(meta, tableId, policy)
+          else
+            InputViews.blocking(spark, meta) match {
+              case Nil if FeatureGate.stateSyncAsyncEnabled(spark) => decline("async_unsupported", policy)
+              case Nil                                             => eligible(meta, tableId, policy)
+              case views => decline(s"${InputViews.Reason}:${views.mkString(",")}", policy)
+            }
       }
     }
   }
@@ -13085,7 +13089,8 @@ case class RefreshMaterializedViewCommand(
         // This version holds the clock-window view's rows at the instant the refresh records, for the next one (#597).
         clockWindowState.foreach { case (clock, definition) =>
           policyBaselineProperties ++=
-            ExactTextCdf.clockWindowRows(spark, meta, dataSnapshot.metadata.id, dataVersion, clock, definition)
+            ExactTextCdf.clockWindowRows(spark, meta, dataSnapshot.metadata.id, dataVersion, clock, definition) ++
+              definition.toSeq.flatMap(InputViews.record)
         }
         val snapshotMeta = cleanupMeta.copy(properties =
           fullSourceSnapshot.fold(
@@ -14062,7 +14067,14 @@ case class RefreshMaterializedViewCommand(
               .toOption
         lazy val fullRefreshPlan =
           if (clocked)
-            clockedProgram.getOrElse(throw new IllegalStateException("Clocked CDF plan no longer valid")).plan.frozen
+            clockedProgram
+              .getOrElse(
+                throw InputViews
+                  .otherInputs(spark, meta, spark.sql(meta.querySql).queryExecution.analyzed)
+                  .getOrElse(new IllegalStateException("Clocked CDF plan no longer valid"))
+              )
+              .plan
+              .frozen
           else if (clockWindowAdmission.isDefined) clockWindowAdmission.get.plan
           else if (policyInputs.isEmpty) fullRefreshRows.queryExecution.analyzed
           else

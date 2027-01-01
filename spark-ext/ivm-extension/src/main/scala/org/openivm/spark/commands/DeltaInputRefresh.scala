@@ -936,6 +936,7 @@ private[commands] object DeltaInputRefresh extends Logging {
       spark.conf.getOption(FeatureGate.SkipAcceptResetKey).isEmpty
     ) return None
     val (sources, schemas, _, _) = MvCommandHelper.collectSourceSchemas(query)
+    if (sources != meta.sourceTables) InputViews.otherInputs(spark, meta, query).foreach(throw _)
     require(sources == meta.sourceTables, "Delta input lineage changed")
     val program = DeltaInputs.program(spark, meta.querySql, query, sources, Some(meta))
     val pinned  = aligned(CdfCreateSnapshots.capture(spark, sources, schemas, Nil, program.plan.frozen))
@@ -1136,6 +1137,7 @@ private[commands] object DeltaInputRefresh extends Logging {
   ): Result = {
     val view                     = metaName(meta.name)
     val (sources, schemas, _, _) = MvCommandHelper.collectSourceSchemas(query)
+    if (sources != meta.sourceTables) InputViews.otherInputs(spark, meta, query).foreach(throw _)
     require(sources == meta.sourceTables, "Delta input lineage changed")
     val inventory  = MvCatalog.list(spark)
     val upstream   = MvCommandHelper.upstreamMvsByQualifiedSource(spark, sources, inventory)
