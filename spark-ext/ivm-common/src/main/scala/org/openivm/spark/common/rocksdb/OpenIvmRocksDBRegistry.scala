@@ -659,11 +659,12 @@ object OpenIvmRocksDBRegistry {
       case NonFatal(_) => ""
     }
 
-  private def recoverAbandoned(canonicalPath: String, conf: OpenIvmRocksDBConf, deadline: Long): Boolean = {
-    val slot = slotFor(canonicalPath)
-    try slot.recoverIfUnheld(conf, deadline - System.nanoTime())
-    finally pruneSlotIfEmpty(canonicalPath)
-  }
+  private[rocksdb] def recoverAbandoned(canonicalPath: String, conf: OpenIvmRocksDBConf, deadline: Long): Boolean =
+    OpenIvmStateBarrier.withDbOperation(canonicalPath) {
+      val slot = slotFor(canonicalPath)
+      try slot.recoverIfUnheld(conf, deadline - System.nanoTime())
+      finally pruneSlotIfEmpty(canonicalPath)
+    }
 
   /** Runs `body` with a writable handle to the store at `dbPath` without keeping the store open: this JVM's handle
     * when it keeps one, else one opened for `body` alone and closed after it, so another application can take the

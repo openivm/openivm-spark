@@ -1,6 +1,8 @@
 package org.openivm.spark.commands
 
 import com.fasterxml.jackson.databind.{ObjectMapper, SerializationFeature}
+import org.apache.commons.codec.binary.Hex
+import org.apache.commons.codec.digest.DigestUtils
 import org.apache.hadoop.fs.{FileAlreadyExistsException, Path}
 import org.apache.spark.sql.{DataFrame, SaveMode, SparkSession}
 import org.apache.spark.sql.catalyst.TableIdentifier
@@ -30,7 +32,9 @@ import org.openivm.spark.common.{
 import org.openivm.spark.common.rocksdb.OpenIvmStateSync
 import org.openivm.spark.streaming.{StreamingDependencyWitness, StreamingTableCascadeTarget, StreamingTableMetadata}
 
-import java.nio.charset.StandardCharsets.US_ASCII
+import java.io.{OutputStream, OutputStreamWriter}
+import java.nio.charset.StandardCharsets.{US_ASCII, UTF_8}
+import java.security.DigestOutputStream
 import scala.util.Try
 
 /** A failed first publication can leave a named Delta table without its MV catalog row.
@@ -482,12 +486,19 @@ private[commands] object CreateRecoveryProof {
     if (declaration) new Path(path.getParent, path.getName + ".declaration") else path
   }
 
-  private def actionDigest(actions: Seq[Action]): String = {
-    val canonical = actions.filterNot(_.isInstanceOf[CommitInfo]).map { action =>
-      // Match Delta's persisted representation, including defaults materialized by its reader.
-      json.writeValueAsString(json.readValue(Action.fromJson(action.json).json, classOf[Object]))
-    }
-    RewriteLineage.sha256Utf8(json.writeValueAsString(canonical.sorted.toArray))
+  private[commands] def actionDigest(actions: Seq[Action]): String = {
+    val canonical = actions.iterator
+      .filterNot(_.isInstanceOf[CommitInfo])
+      .map { action =>
+        // Match Delta's persisted representation, including defaults materialized by its reader.
+        json.writeValueAsString(json.readValue(Action.fromJson(action.json).json, classOf[Object]))
+      }
+      .toArray
+    // Jackson's byte generator can escape surrogate pairs differently from the original character generator.
+    val digest = DigestUtils.getSha256Digest
+    val sink   = new DigestOutputStream(OutputStream.nullOutputStream(), digest)
+    json.writeValue(new OutputStreamWriter(sink, UTF_8), canonical.sorted)
+    Hex.encodeHexString(digest.digest())
   }
 
   private[commands] def write(
