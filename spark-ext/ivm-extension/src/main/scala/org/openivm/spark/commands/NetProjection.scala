@@ -1,10 +1,12 @@
 package org.openivm.spark.commands
 
+import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.{Column, DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.expressions.{Cast, ReplicateRows}
 import org.apache.spark.sql.catalyst.optimizer.InlineCTE
 import org.apache.spark.sql.catalyst.plans.logical.{Generate, LogicalPlan}
 import org.apache.spark.sql.catalyst.plans.logical.statsEstimation.EstimationUtils
+import org.apache.spark.sql.delta.DeltaLog
 import org.apache.spark.sql.expressions.Window
 import org.apache.spark.sql.functions.{col, coalesce, count, first, instr, lit, max, min, raise_error, sum, when}
 import org.apache.spark.sql.openivm.{SparkSessionAccess, StreamingDatasetAccess}
@@ -221,12 +223,21 @@ private[commands] object NetProjection {
             old.columns.map(name => col("t." + quote(name)).eqNullSafe(col("d." + quote(name)))).reduce(_ && _)
           old.as("t").join(keys.as("d"), matches, "left_semi")
         }
-        bounded(net.drop(SignColumn), stats.getLong(2)) match {
-          case Some(filter) =>
+        val keys = net.drop(SignColumn)
+        bounded(keys, stats.getLong(2)) match {
+          case Some(bucket) =>
+            val head    = DeltaLog.forTable(spark, new Path(path)).getSnapshotAt(version)
+            val current = projectedSnapshot
+            // A raw parent can still have empty strings where Delta stored NULL partitions.
+            val filter = RemovalScanBounds
+              .predicate(keys, head, allowStringPartitions = current.isEmpty)
+              .map(p => s"($bucket) AND ($p)")
+              .filter(_.length <= 1024 * 1024)
+              .getOrElse(bucket)
             // A locked parent already stores the new bag. Restrict its
             // projection to the very same buckets as the overwrite, including
-            // collisions. This avoids regrouping the old target plus the net.
-            val next = projectedSnapshot.fold(replacement(old.where(filter), net))(_.where(filter))
+            // collisions in the selected slice. This avoids regrouping the old target plus the net.
+            val next = current.fold(replacement(old.where(filter), net))(_.where(filter))
             commit {
               WriteSizing
                 .sized(next, next.queryExecution.optimizedPlan.stats.sizeInBytes, computed = false)
