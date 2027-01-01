@@ -3339,20 +3339,32 @@ private[commands] object MvCommandHelper {
     }
     val sessionCatalog = "spark_catalog"
     val targetCatalog  = dataIdent.catalog.getOrElse(spark.catalog.currentCatalog())
-    val catalog        = spark.sharedState.externalCatalog
-    val ownDatabase    = dataIdent.database.getOrElse(spark.catalog.currentDatabase)
-    def isOwn(db: String, table: String) =
-      own && targetCatalog.equalsIgnoreCase(sessionCatalog) &&
-        db.equalsIgnoreCase(ownDatabase) && table.equalsIgnoreCase(dataIdent.table)
+    // A lakehouse prefix in lakehouse.dbo.table is a namespace, not a registered V2 catalog.
+    val sessionTarget = targetCatalog.equalsIgnoreCase(sessionCatalog) ||
+      (own && spark.catalog.currentCatalog().equalsIgnoreCase(sessionCatalog) &&
+        !spark.sessionState.catalogManager.isCatalogRegistered(targetCatalog))
+    val catalog     = spark.sharedState.externalCatalog
+    val ownDatabase = dataIdent.database.getOrElse(spark.catalog.currentDatabase)
+    // Fabric resolves dbo to an encoded database, but lists its expanded workspace and lakehouse name.
+    val ownEntry =
+      if (own && sessionTarget) {
+        val entry = SessionCatalogLookup.getTableMetadata(spark, dataIdent)
+        require(qualified(new Path(entry.location)) == target, s"CREATE registration moved: $dataIdent")
+        Some(catalog.getDatabase(entry.database).name -> entry.identifier.table)
+      } else None
     def hasRegistration = catalog.listDatabases().exists { db =>
       catalog.listTables(db).exists { table =>
-        !isOwn(db, table) &&
-        catalog.getTable(db, table).storage.locationUri.exists(uri => claims(new Path(uri)))
+        val entry = catalog.getTable(db, table)
+        entry.storage.locationUri.exists { uri =>
+          val path = new Path(uri)
+          claims(path) && !(ownEntry.contains(db -> table) && qualified(path) == target &&
+            entry.tableType != CatalogTableType.VIEW && entry.provider.exists(_.equalsIgnoreCase("delta")))
+        }
       }
     }
     def hasOtherCatalogRegistration: Boolean = {
       import org.apache.spark.sql.connector.catalog.{SupportsNamespaces, TableCatalog}
-      if (targetCatalog.equalsIgnoreCase(sessionCatalog)) false
+      if (sessionTarget) false
       else
         spark.sessionState.catalogManager.catalog(targetCatalog) match {
           case tables: TableCatalog with SupportsNamespaces =>
