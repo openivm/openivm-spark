@@ -8,19 +8,14 @@ import scala.jdk.CollectionConverters._
 import org.apache.hadoop.fs.{FileContext, Options, Path}
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.TableIdentifier
+import org.apache.spark.sql.delta.DeltaLog
+import org.openivm.spark.common.LakehouseRoots
 
-/** Public residue has no ownership receipt. Never unlink its contents. */
+/** Preserve CREATE residue without unlinking its contents. */
 private[commands] object ManagedCreateResidue {
-  def release(spark: SparkSession, ident: TableIdentifier, dest: Path, stage: Path): Unit = {
-    val conf = spark.sessionState.newHadoopConf()
-    val fs   = dest.getFileSystem(conf)
-    // ABFS presents OneLake shortcuts (including a schema shortcut) as ordinary directories.
-    // No Hadoop status proves absence of redirection. Leave the path alone; promotion refuses it.
-    if (fs.getScheme != "file") return
-    val public         = fs.makeQualified(dest)
-    val retained       = fs.makeQualified(new Path(stage.getParent.getParent, s"_ivm-create-residue/${stage.getName}"))
-    val ctx            = FileContext.getFileContext(fs.getUri, conf)
-    def local(p: Path) = Paths.get(p.toUri).toAbsolutePath.normalize()
+  private def local(p: Path) = Paths.get(p.toUri).toAbsolutePath.normalize()
+
+  private def localPaths(): Path => Boolean = {
     // FileStore/type and realpath do not distinguish a bind mount from its source.
     val info = Paths.get("/proc/self/mountinfo")
     lazy val mounts = {
@@ -40,11 +35,56 @@ private[commands] object ManagedCreateResidue {
         .filterNot(_.getParent == null)
         .toVector
     }
-    def plain(p: Path): Boolean = {
+    p => {
       val raw = local(p)
       Files.isReadable(info) && raw.toRealPath() == raw && !mounts.exists(m => raw.startsWith(m)) &&
       Set("ext4", "xfs", "btrfs", "overlay", "tmpfs").contains(Files.getFileStore(raw).`type`())
     }
+  }
+
+  def retainPending(spark: SparkSession, path: Path, id: String)(verify: Path => Boolean): Boolean = {
+    val conf = spark.sessionState.newHadoopConf()
+    val fs   = path.getFileSystem(conf)
+    if (fs.getScheme != "file") return false
+    val original = fs.makeQualified(path)
+    val root     = new Path(LakehouseRoots.workRoot(spark), "_ivm/create-residue")
+    if (root.getFileSystem(conf).getUri != fs.getUri) return false
+    val retained = fs.makeQualified(new Path(root, java.util.UUID.fromString(id).toString))
+    val plain    = localPaths()
+    var parent   = retained.getParent
+    while (!Files.exists(local(parent), LinkOption.NOFOLLOW_LINKS)) parent = parent.getParent
+    require(
+      !local(retained).startsWith(local(original)) && plain(original) && plain(parent) &&
+        Files.getFileStore(local(original)) == Files.getFileStore(local(parent)),
+      s"Cannot retain pending CREATE at $original on a proven regular filesystem"
+    )
+    require(fs.mkdirs(retained.getParent) && plain(retained.getParent), s"Cannot prepare CREATE residue: $retained")
+    val ctx = FileContext.getFileContext(fs.getUri, conf)
+    ctx.rename(original, retained, Options.Rename.NONE)
+    var verified = false
+    try {
+      require(
+        !fs.exists(original) && verify(retained),
+        s"Pending CREATE changed while retaining $original at $retained"
+      )
+      verified = true
+      true
+    } finally {
+      if (!verified && !fs.exists(original)) ctx.rename(retained, original, Options.Rename.NONE)
+      DeltaLog.invalidateCache(spark, original)
+    }
+  }
+
+  def release(spark: SparkSession, ident: TableIdentifier, dest: Path, stage: Path): Unit = {
+    val conf = spark.sessionState.newHadoopConf()
+    val fs   = dest.getFileSystem(conf)
+    // ABFS presents OneLake shortcuts (including a schema shortcut) as ordinary directories.
+    // No Hadoop status proves absence of redirection. Leave the path alone; promotion refuses it.
+    if (fs.getScheme != "file") return
+    val public     = fs.makeQualified(dest)
+    val retained   = fs.makeQualified(new Path(stage.getParent.getParent, s"_ivm-create-residue/${stage.getName}"))
+    val ctx        = FileContext.getFileContext(fs.getUri, conf)
+    val plain      = localPaths()
     def registered = MvCommandHelper.registeredCatalogEntry(spark, ident).nonEmpty
     if (!Files.exists(local(public), LinkOption.NOFOLLOW_LINKS)) return
     require(plain(public), s"Refusing redirected or unproven managed CREATE location: $public")

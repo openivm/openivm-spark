@@ -3459,6 +3459,41 @@ private[commands] object MvCommandHelper {
       case _ => false
     })
 
+  def reclaimChangedPendingDeclaration(
+      spark: SparkSession,
+      name: TableIdentifier,
+      dataIdent: TableIdentifier,
+      location: String,
+      target: Snapshot,
+      proof: CreateRecoveryProof,
+      retryBinding: String
+  ): Boolean = {
+    val id    = target.metadata.id
+    val props = target.metadata.configuration
+    if (
+      proof.recorded || proof.incomplete ||
+      !StreamingDependencyWitness.uncertifiedMaterializedCreate(spark, location, props) ||
+      StreamingDependencyWitness.certifiesMaterializedCreate(spark, location, retryBinding, id, props) ||
+      !proof.ownsPendingDeclaration(target)
+    ) return false
+    CreatePublicationLedger.requireUnpublished(spark, location, id)
+    require(
+      !StreamingDependencyWitness
+        .archivedPath(spark, StreamingTableMetadata.normalizePath(spark, new Path(location))) &&
+        unclaimedCreateData(spark, name, dataIdent, location, includeNested = true),
+      s"Cannot replace the pending CREATE at $location: its location is claimed. Retry the original declaration " +
+        "or use a different name. Nothing was modified."
+    )
+    val retained = ManagedCreateResidue.retainPending(spark, new Path(location), id) { moved =>
+      val current = DeltaTableVersion.requireSnapshot(spark, moved.toString)
+      current.metadata.id == id && current.version == target.version && proof.ownsPendingDeclaration(current) &&
+      StreamingDependencyWitness.uncertifiedMaterializedCreate(spark, location, props) &&
+      unclaimedCreateData(spark, name, dataIdent, location, includeNested = true)
+    }
+    if (retained) StreamingDependencyWitness.discardMaterializedCreate(spark, location)
+    retained
+  }
+
   /** DROP IF EXISTS of a missing view reclaims what an interrupted CREATE of that name left behind. */
   def reclaimInterruptedCreates(spark: SparkSession, name: TableIdentifier): Unit =
     if (StreamingDependencyWitness.configured(spark)) {
@@ -6749,8 +6784,21 @@ case class CreateMaterializedViewCommand(
       else None
     val reservedTarget = candidateLoad.exists(_.metadata.configuration.contains(ReservedCreate.Key))
     // A changed declaration needs explicit CREATE; an unchanged declaration may rebuild its own stale inputs.
-    val reclaimedLoad = !ifNotExists && candidateLoad.nonEmpty && !reservedTarget &&
-      reclaimInterruptedCreate(spark, name, dataIdent, dataLocation, Some(retryCreateBinding))
+    val reclaimedLoad = !reservedTarget && candidateLoad.exists { target =>
+      val load = target.metadata.configuration
+      (!anyRows && sourceRules.isEmpty && propagation.mode == ChangeFeedMode.Cdf &&
+        load.get(CreateRecoveryWatermarksMarker).contains("pending") &&
+        reclaimChangedPendingDeclaration(
+          spark,
+          name,
+          dataIdent,
+          dataLocation,
+          target,
+          reservationProof,
+          retryCreateBinding(load)
+        )) ||
+      (!ifNotExists && reclaimInterruptedCreate(spark, name, dataIdent, dataLocation, Some(retryCreateBinding)))
+    }
     def discardChangedInputs(): Boolean =
       discardStaleLoad(spark, name, dataIdent, dataLocation, qualNames, fingerprint).exists { change =>
         profile.appendStep("create_rebuild_stale_load", change.detail, 0L)

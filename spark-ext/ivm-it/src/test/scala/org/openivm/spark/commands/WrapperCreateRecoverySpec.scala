@@ -61,7 +61,11 @@ class WrapperCreateRecoverySpec extends ColdCreateProofFixture {
       stopDriver(directory, "org.openivm.spark.commands.WrapperCreateStop", cut)
       StateSyncWriterLeaseSpec.awaitExpiry(directory.resolve("sync"))
     }
-    session(directory, 2)(recover)
+    session(directory, 2) { spark =>
+      val changed = ddl.replace("GROUP BY", "WHERE v >= 5 GROUP BY")
+      intercept[org.openivm.spark.common.OpenIvmCreateNotAdoptedException](spark.sql(changed).collect())
+      recover(spark)
+    }
   }
 
   private def failedDdl(spark: SparkSession, directory: Path): Unit = {

@@ -228,13 +228,68 @@ private[commands] final class CreateRecoveryProof(
         }
       Seq(true, false).foreach { bindInputs =>
         val marker = stagedPath(spark, location, token, version, declaration = !bindInputs)
-        write(
-          spark,
-          if (sealing) sealPath(marker, txn.txnId) else marker,
+        val digest =
           stagedDigest(txn.metadata, version, token, txn.txnId, previous, actions, views, bindInputs = bindInputs)
-        )
+        val payload =
+          if (
+            !bindInputs && !sealing && pendingDeclaration(txn.metadata) &&
+            txn.metadata.configuration.contains(StreamingDependencyWitness.CreateKey) &&
+            StreamingDependencyWitness.configured(spark)
+          )
+            digest ++ Array('\n'.toByte) ++ pendingDigest(txn.metadata, version, token, txn.txnId, previous, actions)
+          else digest
+        write(spark, if (sealing) sealPath(marker, txn.txnId) else marker, payload)
       }
     }
+
+  private def pendingDeclaration(metadata: Metadata): Boolean =
+    metadata.configuration.get(MvCommandHelper.CreateRecoveryWatermarksMarker).contains("pending")
+
+  private def pendingDigest(
+      metadata: Metadata,
+      version: Long,
+      token: String,
+      txnId: String,
+      previous: Vector[String],
+      actions: Seq[Action]
+  ): Array[Byte] = {
+    val scope = OpenIvmStateSync.publicationBinding(spark)
+    val fields = Array(
+      "pending-declaration-v1",
+      StreamingDependencyWitness.pendingMaterializedReceipt(spark, location).get,
+      DeltaInputPlan.mvKey(spark, command.name),
+      scope.destination.getOrElse(scope.localRoot),
+      scope.guarded.toString,
+      StreamingTableMetadata.normalizePath(spark, location),
+      metadata.id,
+      version.toString,
+      token,
+      txnId,
+      previous.mkString(","),
+      actionDigest(actions)
+    )
+    RewriteLineage.sha256Utf8(json.writeValueAsString(fields)).getBytes(US_ASCII)
+  }
+
+  def ownsPendingDeclaration(target: Snapshot): Boolean =
+    pendingDeclaration(target.metadata) && (target.version == 0L || target.version == 1L) &&
+      target.metadata.configuration.get(CreateCommitReceipt.TokenKey).exists { token =>
+        val marker = stagedPath(spark, location, token, target.version, declaration = true)
+        pendingDigests(spark, marker).exists { case (_, ownership) =>
+          val committed = CreateCommitReceipt.read(spark, target.deltaLog.dataPath.toString, token)
+          val log       = target.deltaLog.getChanges(target.version, failOnDataLoss = true).take(1).toList
+          committed.tableId == target.metadata.id && committed.commits.size.toLong == target.version + 1L &&
+          (log match {
+            case List((version, actions)) if version == target.version =>
+              val txns = actions.collect { case info: CommitInfo => info.txnId }.flatten
+              txns.size == 1 && java.util.Arrays.equals(
+                ownership,
+                pendingDigest(target.metadata, version, token, txns.head, committed.commits.dropRight(1), actions)
+              )
+            case _ => false
+          })
+        }
+      }
 
   private def stagedDigest(
       metadata: Metadata,
@@ -297,7 +352,12 @@ private[commands] final class CreateRecoveryProof(
         sqlSettings,
         bindInputs
       )
-      matches(spark, marker, expected) || ((target.version == 1L || target.version == 2L) &&
+      matches(spark, marker, expected) ||
+      (!bindInputs && pendingDeclaration(target.metadata) &&
+        pendingDigests(spark, marker).exists { case (declaration, _) =>
+          java.util.Arrays.equals(declaration, expected)
+        }) ||
+      ((target.version == 1L || target.version == 2L) &&
         target.metadata.configuration.get(MvCommandHelper.CreateRecoveryWatermarksMarker).contains("true") &&
         matches(spark, sealPath(marker, transactions.head), expected))
     }
@@ -545,6 +605,21 @@ private[commands] object CreateRecoveryProof {
     try {
       in.readFully(bytes)
       in.read() == -1 && java.util.Arrays.equals(bytes, expected)
+    } finally in.close()
+  }
+
+  // Pending declarations additionally bind the actual commit independently of the original SQL.
+  private def pendingDigests(spark: SparkSession, path: Path): Option[(Array[Byte], Array[Byte])] = {
+    val fs = path.getFileSystem(spark.sessionState.newHadoopConf())
+    if (!fs.exists(path)) return None
+    val status = fs.getFileStatus(path)
+    if (!status.isFile || status.getLen != 2 * DigestLength + 1) return None
+    val bytes = new Array[Byte](2 * DigestLength + 1)
+    val in    = fs.open(path)
+    try {
+      in.readFully(bytes)
+      if (bytes(DigestLength) != '\n'.toByte || in.read() != -1) None
+      else Some(bytes.take(DigestLength) -> bytes.drop(DigestLength + 1))
     } finally in.close()
   }
 
