@@ -86,6 +86,9 @@ class RecordedUniqueKeysSpec extends IvmParitySpecBase("recorded-unique-keys") w
         .getAs[String]("explain")
     )
 
+  private def writtenFindings(query: String): Seq[String] =
+    TieOrder.findings(spark, sql(query).queryExecution.analyzed).map(_.code)
+
   private def row(view: String): MvMetadata =
     MvCatalog.lookupReadOnly(spark, TableIdentifier(view)).getOrElse(fail(s"$view has no catalog row"))
 
@@ -136,6 +139,7 @@ class RecordedUniqueKeysSpec extends IvmParitySpecBase("recorded-unique-keys") w
       )
       // Its locks hold the view it reads, which it verified when it admitted it.
       withClue("tables the CREATE read to prove keys: ")(createReads shouldBe empty)
+      writtenFindings(byValue("default.ruk_third")) shouldBe empty
       assertMvCorrect("ruk_down", byValue("default.ruk_third"))
     }
 
@@ -143,11 +147,13 @@ class RecordedUniqueKeysSpec extends IvmParitySpecBase("recorded-unique-keys") w
       // The first view no longer keeps one row per k, as after a DROP and a CREATE with this definition.
       withRows(Seq("ruk_latest"))(_.copy(querySql = "SELECT k, t, v, w FROM default.ruk_src")) {
         val (explained, reads) = proofReads(explain("ruk_other", byValue("default.ruk_third")))
-        explained.get("eligible").asBoolean() shouldBe false
-        explained.get("blockers").get(0).get("code").asText() shouldBe TieOrder.WindowCode
+        writtenFindings(byValue("default.ruk_third")) shouldBe Seq(TieOrder.WindowCode)
+        explained.get("eligible").asBoolean() shouldBe true
+        explained.get("tie_dependent").asBoolean() shouldBe false
         reads should contain allOf ("ruk_second", "ruk_latest")
       }
       sql("DROP TABLE IF EXISTS ruk_other")
+      writtenFindings(byValue("default.ruk_third")) shouldBe empty
       explain("ruk_other", byValue("default.ruk_third")).get("eligible").asBoolean() shouldBe true
       sql("DROP TABLE IF EXISTS ruk_other")
     }
@@ -157,6 +163,7 @@ class RecordedUniqueKeysSpec extends IvmParitySpecBase("recorded-unique-keys") w
         meta.copy(properties = meta.properties + (MvMetadata.CreateRefreshIdKey -> UUID.randomUUID().toString))
       } {
         val (explained, reads) = proofReads(explain("ruk_again", byValue("default.ruk_third")))
+        writtenFindings(byValue("default.ruk_third")) shouldBe empty
         explained.get("eligible").asBoolean() shouldBe true
         // The first view's record names no other view, so its definition is not analyzed.
         reads should contain("ruk_latest")
@@ -172,6 +179,7 @@ class RecordedUniqueKeysSpec extends IvmParitySpecBase("recorded-unique-keys") w
       val query = "SELECT a.k, a.t, a.v, b.w FROM ruk_latest a CROSS JOIN ruk_singleton b"
       sql(s"CREATE MATERIALIZED VIEW ruk_join REFRESH POLICY FULL AS $query")
       val consumer = byValue("ruk_join")
+      writtenFindings(consumer) shouldBe empty
       create("ruk_before", consumer)
       assertMvCorrect("ruk_before", consumer)
 
@@ -184,8 +192,9 @@ class RecordedUniqueKeysSpec extends IvmParitySpecBase("recorded-unique-keys") w
       assertMvCorrect("ruk_before", consumer)
 
       val explained = explain("ruk_after", consumer)
-      explained.get("eligible").asBoolean() shouldBe false
-      explained.get("blockers").get(0).get("code").asText() shouldBe TieOrder.WindowCode
+      writtenFindings(consumer) shouldBe Seq(TieOrder.WindowCode)
+      explained.get("eligible").asBoolean() shouldBe true
+      explained.get("tie_dependent").asBoolean() shouldBe false
     }
 
     it("are proved from the definitions of views created before the record") {
@@ -193,6 +202,7 @@ class RecordedUniqueKeysSpec extends IvmParitySpecBase("recorded-unique-keys") w
         meta.copy(properties = meta.properties - UniqueKeys.RecordedKey)
       } {
         val (explained, reads) = proofReads(explain("ruk_older", byValue("default.ruk_third")))
+        writtenFindings(byValue("default.ruk_third")) shouldBe empty
         explained.get("eligible").asBoolean() shouldBe true
         reads should contain allOf ("ruk_second", "ruk_latest", "ruk_src")
       }
@@ -203,6 +213,7 @@ class RecordedUniqueKeysSpec extends IvmParitySpecBase("recorded-unique-keys") w
       create("ruk_fourth", "SELECT k, t, v, w FROM default.ruk_third")
       create("ruk_fifth", "SELECT k, t, v, w FROM default.ruk_fourth")
       val (recorded, cachedReads) = proofReads(explain("ruk_deep", byValue("default.ruk_fifth")))
+      writtenFindings(byValue("default.ruk_fifth")) shouldBe empty
       cachedReads should not contain "ruk_src"
       sql("DROP TABLE IF EXISTS ruk_deep")
       withClue(s"${recorded.get("blockers")}: ")(recorded.get("eligible").asBoolean() shouldBe true)
@@ -210,6 +221,7 @@ class RecordedUniqueKeysSpec extends IvmParitySpecBase("recorded-unique-keys") w
         meta.copy(properties = meta.properties - UniqueKeys.RecordedKey)
       } {
         val (derived, reads) = proofReads(explain("ruk_deep", byValue("default.ruk_fifth")))
+        writtenFindings(byValue("default.ruk_fifth")) shouldBe empty
         derived.get("eligible").asBoolean() shouldBe true
         reads should contain allOf ("ruk_fourth", "ruk_second", "ruk_src")
       }

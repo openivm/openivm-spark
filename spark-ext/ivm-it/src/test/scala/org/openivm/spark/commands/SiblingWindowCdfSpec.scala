@@ -24,7 +24,7 @@ class SiblingWindowCdfSpec extends IvmParitySpecBase("sibling-window") with CdfM
       .head()
       .getAs[String]("plan")
 
-  it("accepts a struct(*) tiebreak beside a sibling window at CREATE, EXPLAIN and ALTER, and still refuses ties") {
+  it("completes tied sibling-window orders at CREATE and EXPLAIN but never rewrites an existing view at ALTER") {
     sql("CREATE TABLE ssk_s (k STRING, t TIMESTAMP, v INT, x STRING) USING DELTA")
     sql("CREATE TABLE ssk_f (k STRING, t TIMESTAMP, v INT, x STRING) USING DELTA")
     sql(
@@ -53,17 +53,15 @@ class SiblingWindowCdfSpec extends IvmParitySpecBase("sibling-window") with CdfM
         sql(s"ALTER MATERIALIZED VIEW ${view}_auto SET REFRESH POLICY INCREMENTAL STRICT")
       }
     }
-    // Rows that still tie are refused alike.
     Seq(
-      "ssk_tied"   -> single("t DESC"),
-      "ssk_subset" -> single("t DESC, STRUCT(k, t)"),
-      "ssk_halves" -> joined("STRUCT(c.k, c.t, c.v)")
-    ).foreach { case (view, query) =>
+      ("ssk_tied", single("t DESC"), single("t DESC, STRUCT(*)")),
+      ("ssk_subset", single("t DESC, STRUCT(k, t)"), single("t DESC, STRUCT(k, t), STRUCT(*)")),
+      ("ssk_halves", joined("STRUCT(c.k, c.t, c.v)"), joined("STRUCT(c.k, c.t, c.v), STRUCT(*)"))
+    ).foreach { case (view, query, expected) =>
       withClue(s"$view: ") {
-        explained(view, query) should include("- NONDETERMINISTIC_WINDOW_ORDER:")
-        intercept[AnalysisException](create(view, "INCREMENTAL STRICT", query)).getMessage should include(
-          s"`$view` cannot use INCREMENTAL STRICT: NONDETERMINISTIC_WINDOW_ORDER"
-        )
+        explained(view, query) should include("The Materialized View can be incrementally refreshed.")
+        create(view, "INCREMENTAL STRICT", query)
+        assertMvCorrect(view, expected)
         create(s"${view}_auto", "AUTO", query)
         intercept[AnalysisException](
           sql(s"ALTER MATERIALIZED VIEW ${view}_auto SET REFRESH POLICY INCREMENTAL STRICT")
