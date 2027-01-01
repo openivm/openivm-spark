@@ -13264,16 +13264,24 @@ case class RefreshMaterializedViewCommand(
         ) Some(cdfChangeBatches.head)
         else None
 
-      def readCdfAppends(batch: CdfChangeBatch, log: DeltaLog, tableId: String): Option[DataFrame] =
-        if (log.getSnapshotAt(batch.endVersionInclusive).metadata.id != tableId) None
-        else if (textCut.nonEmpty || agedFeeds.contains(batch))
-          preparedChanges(batch).map(
-            _.filter("_change_type = 'insert'").drop("_change_type", "_commit_timestamp", "_commit_version")
+      def readCdfAppends(batch: CdfChangeBatch, log: DeltaLog, tableId: String): Option[DataFrame] = {
+        val snapshot = log.getSnapshotAt(batch.endVersionInclusive)
+        val source   = batch.baseTable
+        lazy val nestedText = {
+          val read = readColumns(source)
+          freshSchemas(source).exists(f =>
+            read.forall(_.exists(_.equalsIgnoreCase(f.name))) &&
+              !f.dataType.isInstanceOf[StringType] && WindowPartitionKeys.containsText(f.dataType)
           )
+        }
+        if (snapshot.metadata.id != tableId) None
+        else if (textCut.nonEmpty || agedFeeds.contains(batch))
+          (if (textCut.nonEmpty) preparedChanges(batch) else agedFeeds.get(batch).map(_.rows(byteExact = nestedText)))
+            .map(_.filter("_change_type = 'insert'").drop("_change_type", "_commit_timestamp", "_commit_version"))
         else {
-          val source = batch.baseTable
           val raw = inputCut
             .get(source)
+            .orElse(if (nestedText) Some(snapshot) else None)
             .fold(
               if (LogInputs.isLogInput(log))
                 LogInputs.changes(spark, log, batch.startVersionExclusive, batch.endVersionInclusive)
@@ -13292,7 +13300,7 @@ case class RefreshMaterializedViewCommand(
                   s"${batch.endVersionInclusive} of ${log.dataPath} (id=$tableId), collected ${end.version} of " +
                   s"${end.deltaLog.dataPath} (id=${end.metadata.id})"
               )
-              CollectedChangeFeed.read(spark, source, batch.startVersionExclusive + 1L, end)
+              CollectedChangeFeed.read(spark, source, batch.startVersionExclusive + 1L, end, byteExact = nestedText)
             }
             .filter("_change_type = 'insert'")
           Some(
@@ -13306,6 +13314,7 @@ case class RefreshMaterializedViewCommand(
             )
           )
         }
+      }
 
       // Read a projection's appends from the snapshot collection checked, not from a later name lookup.
       def projectionAppends(batch: CdfChangeBatch)(byName: => Option[DataFrame]): Option[DataFrame] =
