@@ -17,6 +17,7 @@ import org.openivm.spark.common.{
   FeatureGate,
   MvCatalog,
   MvMetadata,
+  RefreshProfileCatalog,
   StagingCatalog,
   StagingDelta
 }
@@ -42,6 +43,8 @@ private[commands] object UnpublishedRefreshDriver {
     * @param full      whether the stopped refresh is a REFRESH ... FULL, which recomputes the upstream view
     * @param aggregate whether the upstream view is a clustered aggregate of the labels, read by a filter on its
     *                  counts, rather than a join
+    * @param limited   how the cost of repairing the upstream window view ends them: `search` once the search for its keys
+    *                  took too long, `first` before it starts, or not at all
     */
   final case class Case(
       prefix: String,
@@ -55,10 +58,12 @@ private[commands] object UnpublishedRefreshDriver {
       window: Boolean = false,
       lease: Boolean = true,
       full: Boolean = false,
-      aggregate: Boolean = false
+      aggregate: Boolean = false,
+      limited: String = ""
   ) {
     def args: Seq[String] =
-      Seq[Any](prefix, mode, cut, policy, sync, scenario, catalog, seal, window, lease, full, aggregate).map(_.toString)
+      Seq[Any](prefix, mode, cut, policy, sync, scenario, catalog, seal, window, lease, full, aggregate, limited)
+        .map(_.toString)
   }
 
   def main(args: Array[String]): Unit = {
@@ -76,7 +81,8 @@ private[commands] object UnpublishedRefreshDriver {
       args(10).toBoolean,
       args(11).toBoolean,
       args(12).toBoolean,
-      args(13).toBoolean
+      args(13).toBoolean,
+      args.lift(14).getOrElse("")
     )
     val result = root.resolve(s"$phase.result")
     try {
@@ -117,6 +123,8 @@ private[commands] object UnpublishedRefreshDriver {
       .config(FeatureGate.StateSyncWriterLeaseTtlKey, StateSyncWriterLeaseSpec.CrashTtl)
       .config(FeatureGate.StateSyncWriterLeaseEnabledKey, (phase == "crash" || c.lease).toString)
       .config(RefreshCommitEvidence.SealOnlyKey, c.seal.toString)
+      .config(FeatureGate.ProfileRefreshKey, c.limited.nonEmpty.toString)
+      .config(FeatureGate.RepairLimitMinMsKey, if (c.limited.nonEmpty) "0" else Long.MaxValue.toString)
       // A window stopped between two writes needs the native delete and insert, which change feed mode otherwise
       // replaces with one overwrite.
       .config(FeatureGate.WindowSinglePassReplaceEnabledKey, (!(c.window && c.cut == "k0")).toString)
@@ -151,8 +159,20 @@ private[commands] object UnpublishedRefreshDriver {
       else if (c.aggregate)
         s"SELECT label AS g, COUNT(*) AS n, SUM(id) AS s, AVG(CAST(id AS DECIMAL(12,2))) AS m FROM $labels " +
           "GROUP BY label"
+      else if (c.limited == "first")
+        s"SELECT id, label, n FROM (SELECT f.id, d.label, COUNT(*) OVER (PARTITION BY f.id) AS n, ROW_NUMBER() OVER (" +
+          s"PARTITION BY f.id ORDER BY d.label) AS rn FROM $items f LEFT JOIN $labels d ON f.id = d.id) WHERE rn = 1"
+      else if (c.limited == "search")
+        "SELECT DISTINCT id, label, n, total FROM (SELECT id, label, COUNT(*) OVER (PARTITION BY id, label) AS n, " +
+          "SUM(id) OVER (PARTITION BY id, label ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) " +
+          s"AS total FROM (SELECT id, 'item' AS label FROM $items UNION ALL SELECT id, label FROM $labels) AS members)"
       else s"SELECT f.id, d.label FROM $items f LEFT JOIN $labels d ON f.id = d.id"
-    private val columns  = if (c.window) "id, label, pos" else if (c.aggregate) "g, n, s, m" else "id, label"
+    private val columns =
+      if (c.window) "id, label, pos"
+      else if (c.aggregate) "g, n, s, m"
+      else if (c.limited == "search") "id, label, n, total"
+      else if (c.limited == "first") "id, label, n"
+      else "id, label"
     private val outcomes = ArrayBuffer.empty[String]
 
     // The child's definition over `from`: the parent, or the parent's query.
@@ -248,6 +268,11 @@ private[commands] object UnpublishedRefreshDriver {
       if (c.window || c.aggregate) sql(s"INSERT INTO $labels VALUES (5, 'z')")
       create(parent, body)
       create(child, reader(parent))
+      if (c.limited.nonEmpty)
+        MvCatalog.upsert(
+          spark,
+          meta(parent).copy(properties = meta(parent).properties + (RecomputeDiff.LoadMsProperty -> "0"))
+        )
       sql(s"INSERT INTO $labels VALUES (1, 'a')")
       if (c.sync) OpenIvmStateSync.backupNow(spark)
       def stop(): Unit                  = Runtime.getRuntime.halt(73)
@@ -498,6 +523,15 @@ private[commands] object UnpublishedRefreshDriver {
       )
       require(!outcomes.exists(o => o.contains("full_refresh") || o.contains("repair")), s"Full refresh: $outcomes")
       require(head(parent) > start.parentHead, "The parent did not advance")
+      if (c.limited.nonEmpty) {
+        val decision = if (c.limited == "first") "compute_first" else "recompute"
+        val steps    = RefreshProfileCatalog.scanAll(spark).map(s => s.stepName -> s.detail)
+        val limits   = steps.collect { case ("window_repair_limit", detail) => detail }
+        require(
+          limits.nonEmpty && limits.forall(_.startsWith(s"decision=$decision;")),
+          s"Repair limits: $limits of ${steps.map(_._1).distinct.filterNot(s => s.startsWith("create_") || s.startsWith("rocksdb"))}"
+        )
+      }
     }
   }
 }
@@ -520,10 +554,11 @@ abstract class UnpublishedRefreshCrashBase extends AnyFunSpec with Matchers {
       window: Boolean = false,
       lease: Boolean = true,
       full: Boolean = false,
-      aggregate: Boolean = false
+      aggregate: Boolean = false,
+      limited: String = ""
   ): Unit = {
     val c = UnpublishedRefreshDriver
-      .Case(prefix, mode, cut, policy, sync, scenario, catalog, seal, window, lease, full, aggregate)
+      .Case(prefix, mode, cut, policy, sync, scenario, catalog, seal, window, lease, full, aggregate, limited)
     val root = Paths.get("target").toAbsolutePath.resolve(s"$prefix-${UUID.randomUUID().toString.take(8)}")
     Files.createDirectories(root)
     for ((phase, exit) <- Seq("crash" -> 73, "recover" -> 0)) {
@@ -586,6 +621,14 @@ class UnpublishedRefreshCdfRecoverySpec extends UnpublishedRefreshCrashBase {
 
   it("publishes a window refresh that stopped after replacing its rows in one commit") {
     crashAndRecover("cdf", "k1", "auto", sync = false, "retry", window = true)
+  }
+
+  it("publishes a window repair that passed its limit and stopped after its commit") {
+    crashAndRecover("cdf", "k1", "strict", sync = false, "retry", limited = "search")
+  }
+
+  it("publishes a small view that was computed first and stopped after its commit") {
+    crashAndRecover("cdf", "k1", "strict", sync = true, "retry", limited = "first")
   }
 }
 

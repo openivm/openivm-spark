@@ -8325,7 +8325,12 @@ case class CreateMaterializedViewCommand(
                        plans = Seq(analyzed)
                      )
                    )) ++
-                Some(RecomputeDiff.LoadMsProperty -> dataWriteMs.toString).filterNot(_ => reusedDeltaPath) ++
+                (if (reusedDeltaPath) Nil
+                 else
+                   Seq(
+                     RecomputeDiff.LoadMsProperty -> dataWriteMs.toString,
+                     RepairLimit.ClusterProperty  -> RepairLimit.cluster(spark)
+                   )) ++
                 rangeBaseline.map(r => RangeAggregateState.Property -> r.stamp) ++
                 initialSet
                   .filter(p => !reusedDeltaPath && p.day.stillToday)
@@ -15515,6 +15520,68 @@ case class RefreshMaterializedViewCommand(
         }
       ) return applyBoundedCdf(cdfChangeBatches, "window_empty_input_skip") { () }
 
+      def recomputeDiffPlan(detail: String): Option[(DataFrame, StructType)] = {
+        val target = spark.read.format("delta").load(meta.location).schema
+        val physical =
+          if (target.fieldNames.contains("openivm_left_key"))
+            meta.properties.getOrElse(SparkExpressionPrepass.RestoredInitialLoadProperty, meta.querySql)
+          else meta.querySql
+        profile
+          .timeStep("recompute_diff_analysis", detail) {
+            Try {
+              val plan = InlineCTE(alwaysInline = true)(analyzeForRepair(physical))
+              RecomputeDiff.atCollectedCut(spark, meta, viewNameStr, plan, freshSchemas, resolvedCdf, changedInputs)
+            }.toOption
+          }
+          .filter { plan =>
+            plan.output.map(a => a.name -> a.dataType) == target.fields.toSeq.map(f => f.name -> f.dataType) &&
+            RecomputeDiff.supports(target) && MvDeterminism.varyingExpressions(plan).isEmpty &&
+            !plan.exists(_.expressions.exists(_.exists(FullSourceSnapshot.changesWithoutCommit)))
+          }
+          .map(plan => org.apache.spark.sql.openivm.StreamingDatasetAccess.ofRows(spark, plan) -> target)
+      }
+
+      // A small view over large inputs is computed once and compared, whichever writer its repair would have used.
+      def computeFirst: Option[(Long, DataFrame, StructType)] =
+        if (
+          meta.refreshType != RefreshTypeCode.WindowPartition || !requireCommittedCut || meta.usesBackingDataTable ||
+          filteredBackingCascade || policyChange.nonEmpty || preparedSourceAdvance.nonEmpty ||
+          executionSnapshotPinsByQualified.nonEmpty || layoutBatches.nonEmpty || agedFeeds.nonEmpty ||
+          wrapperResets.nonEmpty || staticSettingsChanged || replaceBatch || !cdfAppendAllowed || meta.lastVersion < 0L ||
+          changedInputs.isEmpty || changedInputs.size != changeBatches.size || cdfChangeBatches.exists(
+            !_.hasBaseline
+          ) ||
+          spark.sessionState.conf.ignoreMissingFiles || spark.sessionState.conf.ignoreCorruptFiles ||
+          // The winners of an append are merged from its rows alone.
+          (batchInsertOnly && changeBatches.size == 1 &&
+            WindowRankOne.recognize(spark, meta.querySql, hiddenOrder = true).nonEmpty)
+        ) None
+        else
+          for {
+            loadMs <- RepairLimit.computeFirst(
+              spark,
+              meta,
+              DeltaTableVersion.deltaLogOption(spark, meta.location).map(_.update().sizeInBytes)
+            )
+            if RepairLimit.repeatable(meta, signedPlan)
+            if Try(WindowPartitionKeys.requireSettings(spark, meta, scopeQuery)).isSuccess
+            (rows, target) <- recomputeDiffPlan(s"load_ms=$loadMs")
+          } yield (loadMs, rows, target)
+      computeFirst match {
+        case Some((loadMs, rows, target)) =>
+          profile.appendStep("window_repair_limit", s"decision=compute_first;load_ms=$loadMs", 0L)
+          return applyBoundedCdf(cdfChangeBatches, "window_recompute_diff") {
+            withSessionConf(
+              spark,
+              Map(
+                DeltaCommitClassifier.CommitUserMetadataKey ->
+                  DeltaCommitClassifier.tagged(spark, DeltaCommitClassifier.WindowCdfCommit)
+              )
+            )(writeRecomputeDiff(rows, target))
+          }
+        case None => ()
+      }
+
       // Prove the key directly on the query before compiling a separate
       // affected-row program for each occurrence of each UNION input.
       lazy val compiledUnion = groupRepairEnabled && AppendOnlyProjection.hasUnionAll(meta.querySql) &&
@@ -16187,26 +16254,6 @@ case class RefreshMaterializedViewCommand(
           executionSnapshotPinsByQualified.isEmpty && layoutBatches.isEmpty && cdfRebaselineReasons.isEmpty &&
           !clocked && !SparkTimeTravelSql.hasSnapshotPin(meta.querySql) && cdfChangeBatches.nonEmpty &&
           cdfChangeBatches.size == changeBatches.size && meta.lastVersion >= 0L && targetHasCdf
-      def recomputeDiffPlan(detail: String): Option[(DataFrame, StructType)] = {
-        val target = spark.read.format("delta").load(meta.location).schema
-        val physical =
-          if (target.fieldNames.contains("openivm_left_key"))
-            meta.properties.getOrElse(SparkExpressionPrepass.RestoredInitialLoadProperty, meta.querySql)
-          else meta.querySql
-        profile
-          .timeStep("recompute_diff_analysis", detail) {
-            Try {
-              val plan = InlineCTE(alwaysInline = true)(analyzeForRepair(physical))
-              RecomputeDiff.atCollectedCut(spark, meta, viewNameStr, plan, freshSchemas, resolvedCdf, changedInputs)
-            }.toOption
-          }
-          .filter { plan =>
-            plan.output.map(a => a.name -> a.dataType) == target.fields.toSeq.map(f => f.name -> f.dataType) &&
-            RecomputeDiff.supports(target) && MvDeterminism.varyingExpressions(plan).isEmpty &&
-            !plan.exists(_.expressions.exists(_.exists(FullSourceSnapshot.changesWithoutCommit)))
-          }
-          .map(plan => org.apache.spark.sql.openivm.StreamingDatasetAccess.ofRows(spark, plan) -> target)
-      }
       // Each choice records its cost: the program's compile and run (or the estimate
       // that ruled it out), and the recompute's write. With both recorded, the next
       // refresh takes the cheaper one before compiling anything.
