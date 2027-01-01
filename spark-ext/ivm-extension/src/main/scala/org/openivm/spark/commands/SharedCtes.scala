@@ -186,8 +186,14 @@ private[spark] object SharedCtes extends PredicateHelper {
     defs.values.filter(d => found(d.id)).toSeq
   }
 
-  // Only the columns some reference reads are evaluated, as in Spark's plan; a null stands in for each other one.
+  // Only the columns some reference reads are evaluated, as in Spark's plan; a literal stands in for each other one.
   // Rows small enough to broadcast become a local relation, which carries its size; others read the persisted rows.
+  // Spark drops a read of a column that can't be NULL where only whether it is NULL matters, as COUNT(n) becomes
+  // COUNT(1) and n IS NULL false. Such a column keeps a value that isn't NULL, or is evaluated where its type has none.
+  private def standIn(column: Attribute): Option[Literal] =
+    if (column.nullable) Some(Literal(null, column.dataType))
+    else scala.util.Try(Literal.default(column.dataType)).toOption
+
   private def stage(
       spark: SparkSession,
       body: LogicalPlan,
@@ -196,7 +202,8 @@ private[spark] object SharedCtes extends PredicateHelper {
       defs: Seq[CTERelationDef],
       staged: mutable.Buffer[RDD[InternalRow]]
   ): LogicalPlan = {
-    val kept  = output.indices.filter(read)
+    val fill  = output.indices.filterNot(read).flatMap(i => standIn(output(i)).map(i -> _)).toMap
+    val kept  = output.indices.filterNot(fill.contains)
     val query = Project(kept.map(output), body)
     val frame = StreamingDatasetAccess.ofRows(spark, if (defs.isEmpty) query else WithCTE(query, defs))
     val rows  = frame.queryExecution.toRdd.map(_.copy()).persist(StorageLevel.MEMORY_AND_DISK)
@@ -212,7 +219,7 @@ private[spark] object SharedCtes extends PredicateHelper {
         val original = output(i)
         columns.get(i) match {
           case Some(column) => Alias(column, original.name)(exprId = original.exprId, qualifier = original.qualifier)
-          case None         => Alias(Literal(null, original.dataType), original.name)(exprId = original.exprId)
+          case None         => Alias(fill(i), original.name)(exprId = original.exprId)
         }
       },
       relation
