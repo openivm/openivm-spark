@@ -2952,6 +2952,15 @@ publishing the view. For connection or socket timeouts and service-busy
 responses such as HTTP 503, it retries only that read, not the load, after
 0.5, 1 and 1.5 seconds. A missing or unreadable ID still prevents publication.
 
+With required (`NOT NULL`) columns, the first Delta commit declares the schema
+before the initial rows are written. If the driver stops, rerun the same CREATE.
+For a proved, unpublished CDF load, the retry can seal an already committed
+append without rewriting it. If only the empty declaration committed, it can
+instead replay the original input snapshots and recorded clock, committing the
+rows and seal together. Both keep the table ID and leave uncommitted Parquet
+files untouched. Another catalog claim, an unproved commit, or an input cut
+that cannot be replayed prevents recovery.
+
 A managed lakehouse such as Fabric registers every table folder that holds a
 `_delta_log`. A CREATE cancelled before its initial load's first Delta commit
 therefore leaves the view's backing table registered over a log without a commit
