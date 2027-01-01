@@ -44,9 +44,11 @@ import org.apache.spark.sql.catalyst.plans.logical.{
   InsertIntoStatement,
   Join,
   LocalLimit,
+  LocalRelation,
   LogicalPlan,
   MergeIntoTable,
   Offset,
+  OneRowRelation,
   OverwriteByExpression,
   Project,
   Sort,
@@ -7518,6 +7520,7 @@ case class CreateMaterializedViewCommand(
     var provenLoad                              = Option.empty[(String, Long)]
     var createdPublicView: Option[CatalogTable] = None
     var wrapperDdlIssued                        = false
+    var wrapperDdlReturned                      = false
     var publicationCommitted                    = false
     var publicationRecorded                     = false
     var pendingEdges                            = Option.empty[MvMetadata]
@@ -8143,6 +8146,7 @@ case class CreateMaterializedViewCommand(
               val desc = existingWrapper.fold {
                 wrapperDdlIssued = true
                 spark.sql(viewSql)
+                wrapperDdlReturned = true
                 val installed = SessionCatalogLookup.getTableMetadata(spark, name)
                 CommandConcurrencyInjection.afterPublicViewDdl.value.foreach(_())
                 sqlLog.recordExecutedStatement(viewSql)
@@ -8454,9 +8458,22 @@ case class CreateMaterializedViewCommand(
               // generation so an exact retry reuses the same markers instead of orphaning them.
               val unpublished = pendingEdges.forall(m => MvCatalog.lookupStored(spark, m.name).isEmpty)
               if (unpublished && pendingEdges.nonEmpty) metadataPublicationAttempted(false)
-              // A catalog error can arrive after CREATE VIEW committed. Preserve the sealed data it may already expose.
+              // A returned CREATE VIEW may have been replaced before registration. A failed DDL can instead
+              // have collided with an unrelated view; only roll back when none of its leaves can read our backing.
+              def mayReadBacking: Boolean = {
+                val backing = URI.create(deltaDataPath(spark.sessionState.newHadoopConf(), dataLocation))
+                spark.table(sqlIdent(name)).queryExecution.analyzed.collectWithSubqueries {
+                  case _: OneRowRelation | _: LocalRelation => false
+                  case leaf if leaf.children.isEmpty =>
+                    relationDeltaLogs(leaf) match {
+                      case Seq(Some(log)) => log.dataPath.toUri.normalize() == backing
+                      case _              => true
+                    }
+                }.contains(true)
+              }
               val wrapperMayBeVisible = wrapperDdlIssued && createProof.nonEmpty &&
-                MvCatalog.relationExists(spark, sqlIdent(name))
+                MvCatalog.relationExists(spark, sqlIdent(name)) &&
+                (wrapperDdlReturned || spark.sessionState.catalog.isTempView(name) || mayReadBacking)
               if (
                 unpublished && rollbackOwnedArtifactsOnFailure && !wrapperMayBeVisible && !(createProof.isDefined && reusedDeltaPath)
               ) {
