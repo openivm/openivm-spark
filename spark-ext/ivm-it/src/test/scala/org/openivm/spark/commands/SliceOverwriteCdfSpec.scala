@@ -1,22 +1,19 @@
 package org.openivm.spark.commands
 
 import org.apache.spark.OpenIvmCostCountBus
-import org.apache.spark.scheduler.{SparkListener, SparkListenerTaskEnd}
 import org.apache.spark.sql.DataFrame
 import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, V2WriteCommand}
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.execution.{LogicalRDD, QueryExecution}
 import org.apache.spark.sql.execution.datasources.SaveIntoDataSourceCommand
-import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.util.QueryExecutionListener
 import org.openivm.spark.common.DeltaTableVersion
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
-import java.util.concurrent.atomic.AtomicLong
 import scala.collection.mutable
 
 /** A writer may run a replaceWhere's input more than once: Fabric's checks the predicate over every row, then writes
-  * them. A slice overwrite hands it rows evaluated once, and evaluates once each CTE its definition reads repeatedly.
+  * them. A slice overwrite hands it rows evaluated once.
   */
 class SliceOverwriteCdfSpec extends IvmParitySpecBase("slice-overwrite-cdf") with CdfMode {
   override protected def extraSparkConf: Map[String, String] = Map("spark.sql.shuffle.partitions" -> "4")
@@ -41,23 +38,6 @@ class SliceOverwriteCdfSpec extends IvmParitySpecBase("slice-overwrite-cdf") wit
     } finally spark.listenerManager.unregister(listener)
   }
 
-  /** The rows the tasks of `body` read from files. */
-  private def rowsRead(body: => Unit): Long = {
-    val sc   = spark.sparkContext
-    val rows = new AtomicLong()
-    val listener = new SparkListener {
-      override def onTaskEnd(event: SparkListenerTaskEnd): Unit =
-        Option(event.taskMetrics).foreach(metrics => rows.addAndGet(metrics.inputMetrics.recordsRead))
-    }
-    OpenIvmCostCountBus.drain(sc)
-    sc.addSparkListener(listener)
-    try {
-      body
-      OpenIvmCostCountBus.drain(sc)
-      rows.get()
-    } finally sc.removeSparkListener(listener)
-  }
-
   private def staged(plans: Seq[LogicalPlan]): Boolean =
     plans.nonEmpty && plans.forall(_.collectLeaves().forall(_.isInstanceOf[LogicalRDD]))
 
@@ -72,12 +52,11 @@ class SliceOverwriteCdfSpec extends IvmParitySpecBase("slice-overwrite-cdf") wit
         "SELECT CAST(id % 7 AS INT) AS d, id AS k, CAST(id AS STRING) AS v FROM range(2000)"
     )
 
-  private def path(table: String): String = DeltaTableVersion.deltaLogOption(spark, table).get.dataPath.toString
-
   private def overwrite(target: String, rows: DataFrame, filter: String): Seq[LogicalPlan] = {
+    val path   = DeltaTableVersion.deltaLogOption(spark, target).get.dataPath.toString
     val option = DeltaSQLConf.REPLACEWHERE_DATACOLUMNS_WITH_CDF_ENABLED.key
     spark.conf.set(option, "true")
-    try written(CompactCdfWrite.overwrite(rows, path(target), filter))
+    try written(CompactCdfWrite.overwrite(rows, path, filter))
     finally spark.conf.unset(option)
   }
 
@@ -113,51 +92,5 @@ class SliceOverwriteCdfSpec extends IvmParitySpecBase("slice-overwrite-cdf") wit
     whole should not be empty
     staged(whole) shouldBe false
     sameBag(spark.table("sop_t"), spark.table("sop_src").select("d", "k", "v"))
-  }
-
-  it("evaluates once each grouped or joined CTE the slice reads repeatedly, keeping its duplicate rows") {
-    spark.sql(
-      "CREATE TABLE soc_src USING DELTA AS " +
-        "SELECT CAST(id % 50 AS INT) AS g, CAST(id % 3 AS INT) AS d FROM range(6000)"
-    )
-    spark.sql("CREATE TABLE soc_t (g INT, n BIGINT, d INT) USING DELTA")
-    val query =
-      """WITH counted AS (SELECT g, d, count(*) AS n FROM soc_src GROUP BY g, d),
-        |paired AS (SELECT a.g, a.d, a.n + b.n AS n FROM counted a JOIN counted b ON a.g = b.g + 1 AND a.d = b.d),
-        |parts AS (SELECT g, n, d FROM paired WHERE g < 25 UNION ALL SELECT g, n, d FROM paired WHERE g >= 10)
-        |SELECT p.g, p.n, p.d FROM parts p JOIN paired c ON p.g = c.g AND p.d = c.d""".stripMargin
-    val read = rowsRead(overwrite("soc_t", spark.sql(query).where("d = 1"), "d = 1"))
-    withClue(s"rows read: $read; ")(read should be < 12000L)
-    sameBag(spark.table("soc_t"), spark.sql(query).where("d = 1"))
-    spark.table("soc_t").count() shouldBe 64L
-  }
-
-  it("evaluates only the columns the readers of a shared CTE read") {
-    spark.sql(
-      "CREATE TABLE sou_src USING DELTA AS SELECT id AS k, concat('v', CAST(id AS STRING)) AS v FROM range(100)"
-    )
-    spark.sql("CREATE TABLE sou_t (k BIGINT, v STRING) USING DELTA")
-    val query =
-      """WITH joined AS (SELECT a.k, a.v, CAST(a.v AS INT) AS unused FROM sou_src a JOIN sou_src b ON a.k = b.k)
-        |SELECT k, v FROM joined WHERE k < 50 UNION ALL SELECT k, v FROM joined WHERE k >= 50""".stripMargin
-    val ansi = SQLConf.ANSI_ENABLED.key
-    spark.conf.set(ansi, "true")
-    try overwrite("sou_t", spark.sql(query), "true")
-    finally spark.conf.unset(ansi)
-    sameBag(spark.table("sou_t"), spark.sql(query))
-  }
-  it("reads each partition a shared CTE's readers select once, not once per reader") {
-    spark.sql(
-      "CREATE TABLE sok_src USING DELTA PARTITIONED BY (d) AS " +
-        "SELECT id AS k, CAST(id % 6 AS INT) AS d FROM range(6000)"
-    )
-    spark.sql("CREATE TABLE sok_t (d INT, b BIGINT, n BIGINT) USING DELTA")
-    val query =
-      """WITH counted AS (SELECT d, k % 10 AS b, count(*) AS n FROM sok_src GROUP BY d, k % 10)
-        |SELECT d, b, n FROM counted WHERE d = 1 UNION ALL SELECT d, b, n FROM counted WHERE d = 1 AND b < 5
-        |UNION ALL SELECT d, b, n FROM counted WHERE d = 2""".stripMargin
-    val read = rowsRead(overwrite("sok_t", spark.sql(query), "true"))
-    withClue(s"rows read: $read; ")(read should be < 2500L)
-    sameBag(spark.table("sok_t"), spark.sql(query))
   }
 }
