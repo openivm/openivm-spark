@@ -1014,9 +1014,12 @@ The last case covers three shapes:
 - A `LIMIT`, `OFFSET` or `tail`.
 
 For a new `INCREMENTAL STRICT` view, CREATE, EXPLAIN CREATE and VALIDATE ONLY
-append the input row to an ambiguous, order-sensitive `ROWS` window when they
-can prove the result deterministic. For sortable columns the engine writes
-the field list explicitly, so a later schema change cannot widen the key. A
+append the fields the query actually reads to an ambiguous, order-sensitive
+`ROWS` window when they can prove the result deterministic. An unused cast
+is not evaluated just to break ties. CREATE saves the ordered field names:
+adding or reordering an unread field does not change a restated definition.
+For FLOAT and DOUBLE, including fields of a struct, a final raw IEEE-bit key
+distinguishes signed zero and NaN representations that SQL ordering ties. A
 stored MAP with exactly sortable keys and values is ordered by its sorted
 entries and then its original entry sequence; a computed or unsupported MAP
 is not guessed. EXPLAIN lists the added terms in `completed_window_orders`,

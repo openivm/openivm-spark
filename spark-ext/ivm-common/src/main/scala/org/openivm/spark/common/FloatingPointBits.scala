@@ -1,13 +1,37 @@
 package org.openivm.spark.common
 
-import org.apache.spark.sql.{Column, DataFrame}
+import org.apache.spark.sql.{AnalysisException, Column, DataFrame}
+import org.apache.spark.sql.catalyst.FunctionIdentifier
+import org.apache.spark.sql.catalyst.expressions.{Expression, ExpressionInfo, UnaryExpression}
+import org.apache.spark.sql.catalyst.expressions.codegen.CodegenFallback
 import org.apache.spark.sql.functions.{col, map_entries, sort_array, struct, transform, udf, when}
-import org.apache.spark.sql.types.{ArrayType, DataType, DoubleType, FloatType, MapType, StructType}
+import org.apache.spark.sql.types.{ArrayType, DataType, DoubleType, FloatType, LongType, MapType, StructType}
 
 /** Spark groups the signs of zero and all NaN payloads together. Keep raw bits until a
   * downstream projection can observe the original value, including inside arrays and structs.
   */
 private[spark] object FloatingPointBits {
+  val FunctionName = "openivm_raw_float_bits"
+
+  private case class RawBits(child: Expression) extends UnaryExpression with CodegenFallback {
+    override def dataType: DataType = LongType
+    override def prettyName: String = FunctionName
+    override protected def nullSafeEval(input: Any): Any =
+      if (child.dataType == DoubleType) java.lang.Double.doubleToRawLongBits(input.asInstanceOf[Double])
+      else java.lang.Float.floatToRawIntBits(input.asInstanceOf[Float]).toLong
+    override protected def withNewChildInternal(next: Expression): Expression = copy(child = next)
+  }
+
+  def input(e: Expression): Option[Expression] = e match {
+    case RawBits(value) => Some(value)
+    case _              => None
+  }
+
+  val Function: (FunctionIdentifier, ExpressionInfo, Seq[Expression] => Expression) =
+    (FunctionIdentifier(FunctionName), new ExpressionInfo(getClass.getName.stripSuffix("$"), FunctionName), {
+      case Seq(e) if e.dataType == FloatType || e.dataType == DoubleType => RawBits(e)
+      case _ => throw new AnalysisException("_LEGACY_ERROR_TEMP_2273", Map("message" -> s"$FunctionName expects FLOAT or DOUBLE"))
+    })
   val doubleBits = udf((value: java.lang.Double) =>
     if (value == null) null else java.lang.Long.valueOf(java.lang.Double.doubleToRawLongBits(value))
   )

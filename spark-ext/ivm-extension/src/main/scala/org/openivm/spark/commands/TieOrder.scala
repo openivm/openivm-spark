@@ -118,7 +118,7 @@ import org.apache.spark.sql.types.{
   YearMonthIntervalType
 }
 import org.apache.spark.unsafe.types.{CalendarInterval, UTF8String}
-import org.openivm.spark.common.{MvCatalog, MvMetadata, MvProjectionSource}
+import org.openivm.spark.common.{FloatingPointBits, MvCatalog, MvMetadata, MvProjectionSource, UsedAttributes}
 
 import scala.collection.mutable
 import scala.jdk.CollectionConverters._
@@ -160,8 +160,11 @@ private[commands] object TieOrder {
     keys.registerCtes(inlined)
     // Beside a partitioned window, a STRICT refresh renumbers rows over all rows only by plain columns.
     val plainOnly = WindowPartitionKeys.partitioned(inlined)
+    lazy val live = UsedAttributes(inlined)
     (inlined.collectWithSubqueries {
-      case window: Window if first(window)          => windowFinding(window, keys, plainOnly).toSeq
+      case window: Window if first(window) => windowFinding(window, keys, plainOnly, {
+        if (memo.storedMapOrder) Some(live) else None
+      }).toSeq
       case aggregate: Aggregate if first(aggregate) => aggregateFindings(aggregate, keys)
       case limit: GlobalLimit if first(limit) =>
         limitFinding(s"LIMIT ${limit.limitExpr.sql}", limit.child, keys).toSeq
@@ -233,13 +236,21 @@ private[commands] object TieOrder {
     case _                                                                      => false
   }
 
-  private def windowFinding(window: Window, keys: UniqueKeys, plainOnly: Boolean): Option[Finding] = {
+  private def windowFinding(window: Window, keys: UniqueKeys, plainOnly: Boolean, live: => Option[Set[ExprId]]): Option[Finding] = {
     val functions = window.windowExpressions.flatMap(_.collect { case w: WindowExpression if tieSensitive(w) => w })
     if (functions.isEmpty) return None
     val text     = new Text(window.child)
     val ordering = window.partitionSpec ++ window.orderSpec.map(_.child)
     val star     = UniqueKeys.starInScope(window.child) && !(plainOnly && window.partitionSpec.isEmpty)
-    keys.gap(window.child, ordering, star).map { gap =>
+    keys.gap(window.child, ordering, star).filterNot { _ =>
+      // A widened SELECT * below the window can carry a new, unread source field. Ignore it only if
+      // the original order still covers every attribute that any consumer or operator observes.
+      live.exists { used =>
+        val needed = window.child.output.filter(a => used(a.exprId))
+        needed.nonEmpty && needed.size < window.child.output.size &&
+        keys.gap(window.child, ordering, star = false, needed).isEmpty
+      }
+    }.map { gap =>
       val tie =
         if (ordering.isEmpty) "can read a partition's rows in any order"
         else s"orders rows that tie on (${ordering.map(text(_)).mkString(", ")}) either way"
@@ -650,7 +661,21 @@ private[commands] final class UniqueKeys(
     }
     val expanded = ordering.flatMap(expand)
     val ids      = expanded.collect { case a: Attribute => a.exprId }.toSet
-    val fixed    = Try(determined(plain, ids)).getOrElse(Fixed.of(input.output.filter(a => ids(a.exprId))))
+    val equal    = Try(determined(plain, ids)).getOrElse(Fixed.of(input.output.filter(a => ids(a.exprId))))
+    def path(e: Expression): Option[(ExprId, List[Int])] = e match {
+      case a: Attribute => Some(a.exprId -> Nil)
+      case g: GetStructField => path(g.child).map { case (id, parts) => id -> (g.ordinal :: parts) }
+      case _ => None
+    }
+    val bits = expanded.flatMap(FloatingPointBits.input).flatMap(path).toSet
+    def covered(id: ExprId, parts: List[Int], t: DataType): Boolean = t match {
+      case DoubleType | FloatType => bits(id -> parts)
+      case s: StructType => s.fields.indices.forall(i => covered(id, i :: parts, s(i).dataType))
+      case other => exact(other)
+    }
+    val fixed = if (bits.isEmpty) equal else equal ++ Fixed.same(input.output.filter { a =>
+      ids(a.exprId) && covered(a.exprId, Nil, a.dataType)
+    })
     val tied = fixed.pinned.orElse[Expression, Boolean] {
       case e if expanded.exists(sameValue(_, e)) => exact(e.dataType)
     }

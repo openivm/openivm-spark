@@ -190,6 +190,7 @@ private[spark] object SparkExpressionPrepass {
   private final case class UnionBranch(list: Seq[Expression], grouped: Set[Int], reused: Set[Int])
 
   private val resultTypes: Map[String, ResultType] = Map(
+    org.openivm.spark.common.FloatingPointBits.FunctionName -> Long,
     "regexp_replace"  -> Text,
     "regexp_extract"  -> Text,
     "regexp_like"     -> Boolean,
