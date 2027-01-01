@@ -1,20 +1,71 @@
 package org.openivm.spark.commands
 
 import org.apache.hadoop.fs.Path
-import org.apache.spark.sql.{DataFrame, SparkSession}
-import org.apache.spark.sql.delta.{DeltaLog, OptimisticTransaction, Snapshot}
-import org.apache.spark.sql.delta.actions.Action
+import org.apache.spark.sql.{DataFrame, SaveMode, SparkSession}
+import org.apache.spark.sql.catalyst.util.CharVarcharUtils
+import org.apache.spark.sql.delta.{DeltaLog, DeltaOperations, OptimisticTransaction, Snapshot}
+import org.apache.spark.sql.delta.actions.{Action, AddCDCFile}
 import org.apache.spark.sql.delta.commands.DeletionVectorUtils
 import org.apache.spark.sql.delta.commands.cdc.CDCReader
 import org.apache.spark.sql.expressions.Window
 import org.apache.spark.sql.functions.{col, lit, min, row_number, struct}
 import org.apache.spark.sql.types.StructType
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
-import org.openivm.spark.common.{CollectedChangeFeed, MvMetadata, MvProjectionSource, PublicOutputNames}
+import org.openivm.spark.analyzer.WindowChangeFiles
+import org.openivm.spark.common.{
+  CollectedChangeFeed,
+  DeltaCommitClassifier,
+  MvMetadata,
+  MvProjectionSource,
+  PublicOutputNames
+}
 
 private[commands] object PublishedChanges {
   import DistinctPresence.SignColumn
   import LocatedReplace.{File, Position}
+
+  private def supports(schema: StructType): Boolean = {
+    val reserved = Set(File, Position, SignColumn, "_metadata", "_change_type")
+    RecomputeDiff.supports(schema) && !schema.exists(f => reserved.exists(_.equalsIgnoreCase(f.name)))
+  }
+
+  private def difference(current: DataFrame, prior: DataFrame): DataFrame =
+    current.withColumn(SignColumn, lit(1L)).unionByName(prior.withColumn(SignColumn, lit(-1L)))
+
+  def replaceSlice(meta: MvMetadata, current: DataFrame)(scope: DataFrame => DataFrame): Boolean = {
+    val spark  = current.sparkSession
+    val log    = DeltaLog.forTable(spark, new Path(meta.location))
+    val head   = log.update()
+    val schema = head.metadata.schema
+    val conf   = spark.sessionState.conf
+    if (
+      head.version != meta.lastVersion || !CDCReader.isCDCEnabledOnTable(head.metadata, spark) ||
+      !LocatedReplace.simpleProtocol(head) || head.metadata.partitionColumns.nonEmpty || !supports(schema) ||
+      schema.exists(f => CharVarcharUtils.getRawType(f.metadata).nonEmpty) ||
+      !UnionRepairKeys.matches(current.select(), current, schema) ||
+      conf.getConf(DeltaSQLConf.DELTA_IDEMPOTENT_DML_TXN_APP_ID).nonEmpty ||
+      conf.getConf(DeltaSQLConf.DELTA_IDEMPOTENT_DML_TXN_VERSION).nonEmpty
+    ) return false
+    val committed = log.withNewTransaction(None) { txn =>
+      require(
+        txn.snapshot.version == head.version && meta.properties
+          .get(MvMetadata.TargetDeltaTableIdKey)
+          .contains(txn.metadata.id),
+        "Calendar target changed after its rows were selected"
+      )
+      txn.readWholeTable()
+      val stored  = scope(LocatedReplace.read(spark, meta.location, head))
+      val changes = reconcile(spark, txn, schema, stored, difference(current, stored), explicitCdf = true)
+      if (changes.nonEmpty) {
+        val mode = if (changes.exists(_.isInstanceOf[AddCDCFile])) SaveMode.Overwrite else SaveMode.Append
+        val tag  = DeltaCommitClassifier.tagged(spark, DeltaCommitClassifier.WindowCdfCommit)
+        txn.commit(changes, DeltaOperations.Write(mode, Some(Nil), userMetadata = Some(tag)))
+        true
+      } else false
+    }
+    if (committed) spark.catalog.refreshByPath(meta.location)
+    true
+  }
 
   /** A filter or a projection commutes with signed images. A global limit does not: compare its bounded
     * public rows instead. An unavailable feed must never be interpreted as an empty change set.
@@ -29,14 +80,12 @@ private[commands] object PublishedChanges {
       rows: => DataFrame
   ): Seq[Action] = {
     if (previous >= 0L && DeltaInputRefresh.provesMaintenance(source.deltaLog, previous, source)) return Nil
-    val reserved = Set(File, Position, SignColumn, "_metadata", "_change_type")
-    if (!RecomputeDiff.supports(schema) || schema.exists(f => reserved.exists(_.equalsIgnoreCase(f.name))))
-      return PublishedTable.replace(txn, rows)
+    if (!supports(schema)) return PublishedTable.replace(txn, rows)
     val head        = txn.snapshot
     lazy val stored = LocatedReplace.read(spark, head.deltaLog.dataPath.toString, head)
     val signed =
       if (previous < 0L || meta.backingViewSuffix.nonEmpty || !CDCReader.isCDCEnabledOnTable(source.metadata, spark))
-        rows.withColumn(SignColumn, lit(1L)).unionByName(stored.withColumn(SignColumn, lit(-1L)))
+        difference(rows, stored)
       else {
         val feed    = CollectedChangeFeed.read(spark, meta.location, previous + 1L, source)
         val visible = meta.properties.get("_ivm_having_pred").fold(feed)(p => feed.where(p))
@@ -45,7 +94,19 @@ private[commands] object PublishedChanges {
           .withColumn(SignColumn, NetProjection.changeWeight)
           .drop("_change_type")
       }
-    val net = NetProjection.cacheWithAdaptivePartitioning(NetProjection.consolidated(signed))
+    reconcile(spark, txn, schema, stored, signed, explicitCdf = false)
+  }
+
+  private def reconcile(
+      spark: SparkSession,
+      txn: OptimisticTransaction,
+      schema: StructType,
+      stored: => DataFrame,
+      signed: DataFrame,
+      explicitCdf: Boolean
+  ): Seq[Action] = {
+    val head = txn.snapshot
+    val net  = NetProjection.cacheWithAdaptivePartitioning(NetProjection.consolidated(signed))
     try {
       val stats = net.agg(min(col(SignColumn))).head()
       if (stats.isNullAt(0)) Nil
@@ -55,7 +116,8 @@ private[commands] object PublishedChanges {
         val canVectorize =
           spark.sessionState.conf.getConf(DeltaSQLConf.DELETION_VECTORS_USE_METADATA_ROW_INDEX) &&
             spark.sessionState.conf.getConf(DeltaSQLConf.MERGE_USE_PERSISTENT_DELETION_VECTORS) &&
-            DeletionVectorUtils.deletionVectorsWritable(head) && !CDCReader.isCDCEnabledOnTable(head.metadata, spark)
+            DeletionVectorUtils.deletionVectorsWritable(head) &&
+            (explicitCdf || !CDCReader.isCDCEnabledOnTable(head.metadata, spark))
         // filterFiles drops the row counts required to distinguish partial from complete file retirement.
         val files = if (canVectorize) {
           val tracked = head.allFiles.collect().toSeq
@@ -75,7 +137,7 @@ private[commands] object PublishedChanges {
           .join(removed, col("storedKey") <=> col("removedKey"))
           .withColumn("ordinal", row_number().over(rank))
           .filter(col("ordinal") <= col("copies"))
-        if (vectors) {
+        def dataActions: Seq[Action] = if (vectors) {
           val (actions, deleted, _) = LocatedReplace.retire(spark, head.deltaLog, txn, files, selected)
           require(
             deleted == removed.agg(org.apache.spark.sql.functions.sum("copies")).head().getLong(0),
@@ -96,6 +158,17 @@ private[commands] object PublishedChanges {
           require(paths.nonEmpty && paths.size == touched.size, "Cannot locate published rows")
           val existing = head.deltaLog.createDataFrame(head, touched, isStreaming = false)
           touched.map(_.remove) ++ txn.writeFiles(NetProjection.replacement(existing, net))
+        }
+        if (!explicitCdf) dataActions
+        else {
+          val sign    = col(SignColumn)
+          val inserts = NetProjection.expand(net.filter(sign > 0)).withColumn("_change_type", lit("insert"))
+          val deletes = NetProjection
+            .expand(net.filter(sign < 0).withColumn(SignColumn, -sign))
+            .withColumn("_change_type", lit("delete"))
+          WindowChangeFiles.withImages(head.metadata.id, head.version, inserts.unionByName(deletes)) {
+            WindowChangeFiles.forCommit(txn, dataActions)
+          }
         }
       }
     } finally net.unpersist()

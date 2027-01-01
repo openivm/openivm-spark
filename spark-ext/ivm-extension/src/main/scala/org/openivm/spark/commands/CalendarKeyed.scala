@@ -754,7 +754,13 @@ private[commands] object CalendarKeyed extends PredicateHelper {
                   CompactCdfWrite.forLookupKeys(keys).getOrElse(keys)
                 else keys
               }
-              input.replaceKeys(probe, _ => rows, projected, keepDistinct = grid.isDefined || expanded) { staged =>
+              input.replaceKeys(
+                probe,
+                _ => rows,
+                projected,
+                keepDistinct = grid.isDefined || expanded,
+                exactCalendar = reason == "calendar_keyed_repair" || reason == "calendar_flag_repair"
+              ) { staged =>
                 UnionRepairKeys.restrict(rows, staged)
               }
             } { o =>

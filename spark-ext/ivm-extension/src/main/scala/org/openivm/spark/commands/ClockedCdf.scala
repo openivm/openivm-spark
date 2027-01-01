@@ -175,17 +175,24 @@ private[commands] object ClockedCdf {
         selected: String => DataFrame,
         clock: Option[(String, Long)] = None,
         keepDistinct: Boolean = false,
-        alternatives: Seq[DataFrame] = Nil
+        alternatives: Seq[DataFrame] = Nil,
+        exactCalendar: Boolean = false
     )(joined: DataFrame => DataFrame): Unit = {
       lazy val exact = keys
       val slices     = if (alternatives.nonEmpty) alternatives else Seq(exact)
-      if (!writeSlice(KeySlice(slices, selected, clock, keepDistinct))) {
+      if (!writeSlice(KeySlice(slices, selected, clock, keepDistinct, exactCalendar = exactCalendar))) {
         // Plan before persisting: CacheManager disables AQE (3.5) or its final-stage coalescing (4.1)
         // when cached output partitioning is fixed. Even opting in leaves the final stage fixed on 3.5.
         // This refresh-owned cache stores the already planned RDD and never changes the caller's cache policy.
         val staged = StreamingDatasetAccess.fromInternalRows(spark, exact.queryExecution.toRdd, exact.schema).persist()
         try {
-          if (clock.nonEmpty || !staged.isEmpty) WindowActiveKeys.replaceKeys(target, staged, joined(staged), clock)
+          if (clock.nonEmpty || !staged.isEmpty) {
+            val fresh = joined(staged)
+            val written = exactCalendar && clock.isEmpty && PublishedChanges.replaceSlice(meta, fresh) { prior =>
+              UnionRepairKeys.restrict(prior, staged)
+            }
+            if (!written) WindowActiveKeys.replaceKeys(target, staged, fresh, clock)
+          }
         } finally staged.unpersist()
       }
     }
@@ -201,7 +208,8 @@ private[commands] object ClockedCdf {
       selected: String => DataFrame,
       clock: Option[(String, Long)],
       keepDistinct: Boolean,
-      calendarTarget: Option[Snapshot] = None
+      calendarTarget: Option[Snapshot] = None,
+      exactCalendar: Boolean = false
   ) {
     def predicate(select: (DataFrame, Boolean) => Option[String]): Option[String] = {
       val tests = alternatives.map(select(_, keepDistinct))
