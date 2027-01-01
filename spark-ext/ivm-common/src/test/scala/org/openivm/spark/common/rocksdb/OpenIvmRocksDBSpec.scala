@@ -7,12 +7,13 @@ import java.io.File
 import java.nio.file.{Files, Paths}
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicInteger
-import java.util.concurrent.{CountDownLatch, TimeUnit}
+import java.util.concurrent.locks.ReentrantLock
+import java.util.concurrent.{CountDownLatch, Executors, TimeUnit}
 
 import scala.collection.mutable.ArrayBuffer
 import scala.concurrent.ExecutionContext.Implicits.global
 import scala.concurrent.duration._
-import scala.concurrent.{Await, Future}
+import scala.concurrent.{Await, ExecutionContext, Future, Promise}
 
 object OpenIvmRocksDBCrashWriter {
   def main(args: Array[String]): Unit = {
@@ -858,28 +859,37 @@ class OpenIvmRocksDBSpec extends AnyFunSpec with Matchers {
 
       val holderEntered = new CountDownLatch(1)
       val releaseHolder = new CountDownLatch(1)
+      val workers       = ExecutionContext.fromExecutorService(Executors.newFixedThreadPool(2))
+      val waiterThread  = Promise[Thread]()
 
       try {
         db.load()
         val holder = Future {
           db.withBatch { batch =>
             holderEntered.countDown()
-            releaseHolder.await(5, TimeUnit.SECONDS) shouldBe true
+            releaseHolder.await(60, TimeUnit.SECONDS) shouldBe true
             db.put(batch, "meta", RocksDBCodec.utf8("held"), RocksDBCodec.utf8("value"))
           }
-        }
+        }(workers)
 
-        holderEntered.await(5, TimeUnit.SECONDS) shouldBe true
+        holderEntered.await(30, TimeUnit.SECONDS) shouldBe true
         val waiter = Future {
           val telemetry = OpenIvmRocksDBTelemetry.start()
+          waiterThread.success(Thread.currentThread())
           db.get("meta", RocksDBCodec.utf8("held"))
           telemetry.finish()
-        }
+        }(workers)
 
-        // Keep the holder in its batch long enough that the waiter must park
-        // on writeMutex. The assertion leaves a wide margin for scheduler
-        // jitter while still distinguishing real contention from lock-call
-        // bookkeeping overhead.
+        val thread     = Await.result(waiterThread.future, 10.seconds)
+        val deadline   = 30.seconds.fromNow
+        val lockFrames = Seq(classOf[ReentrantLock].getName, db.getClass.getName)
+        def parkedOnWriteMutex: Boolean =
+          thread.getState == Thread.State.WAITING &&
+            thread.getStackTrace.iterator.map(_.getClassName).sliding(2).contains(lockFrames)
+        while (!parkedOnWriteMutex) {
+          if (deadline.isOverdue()) fail("get did not park on the RocksDB write mutex")
+          Thread.sleep(5L)
+        }
         Thread.sleep(100L)
         releaseHolder.countDown()
 
@@ -892,8 +902,12 @@ class OpenIvmRocksDBSpec extends AnyFunSpec with Matchers {
         getSummary.jvmLockHeldNanos should be > 0L
       } finally {
         releaseHolder.countDown()
-        closeQuietly(db)
-        deleteRecursively(dir)
+        workers.shutdown()
+        try workers.awaitTermination(30, TimeUnit.SECONDS) shouldBe true
+        finally {
+          closeQuietly(db)
+          deleteRecursively(dir)
+        }
       }
     }
 
