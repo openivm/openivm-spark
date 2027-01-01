@@ -213,7 +213,11 @@ its acknowledgement, it validates the existing declaration and destination
 but leaves rows and metadata unchanged for REFRESH to recover. The MV's
 committed state can be ahead of publication, never use an unacknowledged cut
 as a source. A committed publication records its cursor atomically with the
-rows; an idle refresh advances only metadata. Row-local changes use signed
+rows. An ordinary idle refresh leaves the public table's version, files and
+receipt unchanged when its current version is exactly the recorded receipt
+and the acknowledged backing cut has not advanced. Identity, schema and
+catalog guards still run; foreign commits and unfinished publications retain
+their recovery checks. Row-local changes use signed
 backing images when available; deletes use deletion vectors where supported
 or rewrite touched files. A limit or absent feed can require comparing both
 snapshots. Use `REFRESH MATERIALIZED VIEW dbo.sales_mv_v1 FULL` for an explicit
