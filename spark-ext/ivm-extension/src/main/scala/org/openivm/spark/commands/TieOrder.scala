@@ -356,6 +356,25 @@ private[commands] object TieOrder {
       else s"in GROUP BY ${aggregate.groupingExpressions.map(text(_)).mkString(", ")}"
     val calls = mutable.LinkedHashMap.empty[AggregateExpression, String]
     aggregate.aggregateExpressions.foreach(named => orderDependent(named).foreach(calls.getOrElseUpdate(_, named.name)))
+    lazy val winners = calls.keysIterator
+      .map(_.aggregateFunction)
+      .collect {
+        case MaxBy(value, rank) => (true, value, rank)
+        case MinBy(value, rank) => (false, value, rank)
+      }
+      .toVector
+    // Sibling pickers see the same input rows. Ranking each by its own value can assemble a row no input held.
+    lazy val sharedTerms = winners.headOption.flatMap { case (direction, _, rank) =>
+      val simple = winners.forall { case (d, value, r) =>
+        d == direction && r.semanticEquals(rank) && value.isInstanceOf[Attribute] &&
+        UniqueKeys.exact(value.dataType) && UniqueKeys.orderable(value.dataType)
+      }
+      if (simple)
+        keys
+          .gap(aggregate.child, aggregate.groupingExpressions :+ guarded(rank), star = false, winners.map(_._2))
+          .flatMap(_.terms)
+      else None
+    }
     calls.toSeq.flatMap { case (call, column) =>
       val ranking = call.aggregateFunction match {
         case MaxBy(_, ordering) => Some(ordering)
@@ -377,11 +396,16 @@ private[commands] object TieOrder {
         val fn      = call.aggregateFunction.prettyName
         val written = brief(text(call), s"$fn(...) AS ${UniqueKeys.ident(column)}")
         val message = (call.aggregateFunction, ranking) match {
+          case (_, Some(ordering)) if winners.size > 1 && sharedTerms.isEmpty =>
+            s"$written $group picks any of the rows that tie on ${text(ordering)}. " +
+              "Break ties using one shared input-row precedence across the aggregates, not each returned value " +
+              "separately. Preserve each ranking, its NULL exclusion, and its FILTER."
           case (_, Some(ordering)) =>
             val rank = text(ordering)
             // Structs compare field by field, so the tiebreak extends a struct ranking's fields rather than nesting it.
             val parts = fields(ordering).map(text(_))
-            val tiebreak = gap.terms.map {
+            val terms = if (winners.size > 1) sharedTerms else gap.terms
+            val tiebreak = terms.map {
               case Seq("struct(*)") => s"struct(${(parts :+ "*").mkString(", ")})"
               case terms            => s"struct(${(parts ++ terms).mkString(", ")})"
             }
