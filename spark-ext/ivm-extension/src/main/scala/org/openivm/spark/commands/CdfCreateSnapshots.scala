@@ -475,7 +475,8 @@ private[spark] object CdfCreateSnapshots {
             case m: Metadata if replaced && m.id != previous.id => m.copy(id = previous.id)
             case other                                          => other
           },
-          read
+          read,
+          v
         )
         verify(
           maintenance || changed.isEmpty || (keepContract && contract.isEmpty),

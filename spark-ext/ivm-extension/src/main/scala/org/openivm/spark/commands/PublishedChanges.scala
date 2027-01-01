@@ -32,6 +32,11 @@ private[commands] object PublishedChanges {
   private def difference(current: DataFrame, prior: DataFrame): DataFrame =
     current.withColumn(SignColumn, lit(1L)).unionByName(prior.withColumn(SignColumn, lit(-1L)))
 
+  private def padStored(txn: OptimisticTransaction, rows: DataFrame): DataFrame =
+    txn.metadata.schema.filterNot(f => txn.snapshot.schema.fieldNames.contains(f.name)).foldLeft(rows) {
+      (frame, field) => frame.withColumn(field.name, lit(null).cast(field.dataType))
+    }
+
   def replaceSlice(meta: MvMetadata, current: DataFrame)(scope: DataFrame => DataFrame): Boolean = {
     val spark  = current.sparkSession
     val log    = DeltaLog.forTable(spark, new Path(meta.location))
@@ -88,7 +93,7 @@ private[commands] object PublishedChanges {
       return PublishedTable.replace(txn, rows)
     }
     val head        = txn.snapshot
-    lazy val stored = LocatedReplace.read(spark, head.deltaLog.dataPath.toString, head)
+    lazy val stored = padStored(txn, LocatedReplace.read(spark, head.deltaLog.dataPath.toString, head))
     val signed =
       if (previous < 0L || meta.backingViewSuffix.nonEmpty || !CDCReader.isCDCEnabledOnTable(source.metadata, spark))
         difference(rows, stored)
@@ -164,7 +169,7 @@ private[commands] object PublishedChanges {
             )
             require(paths.nonEmpty && paths.size == touched.size, "Cannot locate published rows")
             val existing = head.deltaLog.createDataFrame(head, touched, isStreaming = false)
-            touched.map(_.remove) -> NetProjection.replacement(existing, net)
+            touched.map(_.remove) -> NetProjection.replacement(padStored(txn, existing), net)
           }
           val written =
             if (!explicitCdf && (vectors || exactFeed) && CDCReader.isCDCEnabledOnTable(head.metadata, spark)) {

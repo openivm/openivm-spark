@@ -8,9 +8,11 @@ import org.openivm.spark.common.{DeltaTableVersion, MvCatalog}
 import org.openivm.spark.common.rocksdb.StateSyncWriterLeaseSpec
 
 private[commands] object PublishedTableStop {
-  val input                         = "default.pub_stop_input"
-  val out                           = "default.pub_stop_output"
-  val query                         = s"SELECT k, SUM(v) AS total FROM $input GROUP BY k"
+  val input          = "default.pub_stop_input"
+  val out            = "default.pub_stop_output"
+  val query          = s"SELECT k, SUM(v) AS total FROM $input GROUP BY k"
+  val additiveQuery  = query.replace("SUM(v) AS total", "COALESCE(MAX(v), 0) AS extra, SUM(v)+1 AS total")
+  val rewrittenQuery = query.replace("SUM(v) AS total", "COALESCE(SUM(v), 0L) AS extra")
   def snapshot(spark: SparkSession) = DeltaTableVersion.registeredDeltaLogOption(spark, out).get.update()
   def viewName(root: Path): String  = s"default.pub_stop_${root.getFileName.toString.replace('-', '_')}"
   def main(args: Array[String]): Unit = {
@@ -20,17 +22,26 @@ private[commands] object PublishedTableStop {
     spark.sql(s"CREATE TABLE $input(k INT,v INT) USING DELTA TBLPROPERTIES ('delta.enableChangeDataFeed'='true')")
     spark.sql(s"INSERT INTO $input VALUES (1,10),(1,20),(2,30)")
     if (args(2).startsWith("reclaim-")) {
+      val plain = args(2) == "reclaim-additive-before"
       val initial = s"CREATE MATERIALIZED VIEW IF NOT EXISTS $view TBLPROPERTIES " +
         "('openivm.publish.table'='pub_stop_output', 'openivm.publish.replace'='true', " +
         s"'${MaterializedViewLifecycle.QueryHashKey}'='${RetypeStopRestart.Hash}') " +
         s"REFRESH POLICY INCREMENTAL STRICT AS $query"
-      spark.sql(initial).collect()
-      val next = initial.replace("SUM(v) AS total", "SUM(v)+1 AS total")
+      if (plain) spark.sql(s"CREATE TABLE $out USING DELTA PARTITIONED BY (total) AS $query").collect()
+      else spark.sql(initial).collect()
+      val next = initial.replace(
+        query,
+        if (plain) rewrittenQuery
+        else if (args(2).startsWith("reclaim-additive")) additiveQuery
+        else query.replace("SUM(v) AS total", "SUM(v)+1 AS total")
+      )
       Files.write(root.resolve("ddl"), next.getBytes("UTF-8"))
-      spark.sql(s"DROP MATERIALIZED VIEW $view CASCADE").collect()
+      if (!plain) spark.sql(s"DROP MATERIALIZED VIEW $view CASCADE").collect()
       if (args(2) == "reclaim-dropped") Runtime.getRuntime.halt(73)
       CommandConcurrencyInjection
-        .withPublicationPoint(committed => if (!committed) Runtime.getRuntime.halt(73))(spark.sql(next).collect())
+        .withPublicationPoint(committed => if (committed == args(2).endsWith("after")) Runtime.getRuntime.halt(73))(
+          spark.sql(next).collect()
+        )
       throw new IllegalStateException("Reclaim did not reach its stop point")
     }
     val unfinished = args(2).startsWith("finalize")
@@ -194,6 +205,54 @@ class PublishedTableRestartCdfSpec extends RetypeStopRestartScenarios(backing = 
           }
           parity("SELECT * FROM VALUES (1,30L),(2,30L) AS t(k,total)")
         }
+      } finally {
+        spark.stop()
+        SparkSession.clearActiveSession()
+        SparkSession.clearDefaultSession()
+      }
+    }
+  }
+
+  Seq("before", "after").foreach { point =>
+    it(s"cold retry finishes a schema-evolving takeover stopped $point commit") {
+      val root = Files.createTempDirectory(Paths.get("target").toAbsolutePath, "pub-additive-stop-")
+      val view = viewName(root)
+      stopDriver(root, "org.openivm.spark.commands.PublishedTableStop", "create", s"reclaim-additive-$point")
+      StateSyncWriterLeaseSpec.awaitExpiry(root.resolve("sync"))
+      val spark = RetypeStopRestart.start(root, 1)
+      try {
+        val before = snapshot(spark)
+        val ddl    = new String(Files.readAllBytes(root.resolve("ddl")), "UTF-8")
+        val probe  = s"SHOW OPENIVM REFRESH ELIGIBILITY $view EXPECT QUERY HASH '${RetypeStopRestart.Hash}'"
+        before.schema.fieldNames.toSeq shouldBe (if (point == "before") Seq("k", "total")
+                                                 else Seq("k", "extra", "total"))
+        val status = spark.sql(probe).head()
+        if (point == "before") {
+          before.metadata.partitionColumns shouldBe Seq("total")
+          status.getAs[String]("reason") shouldBe "public_relation_missing"
+        } else status.getAs[String]("status") shouldBe "eligible"
+        def parity(): Unit = {
+          val actual   = spark.table(out)
+          val expected = spark.sql(if (point == "before") rewrittenQuery else additiveQuery)
+          actual.exceptAll(expected).count() shouldBe 0L
+          expected.exceptAll(actual).count() shouldBe 0L
+        }
+        spark.sql(ddl).collect()
+        val after = snapshot(spark)
+        after.metadata.id shouldBe before.metadata.id
+        after.schema("extra").nullable shouldBe true
+        after.metadata.partitionColumns shouldBe empty
+        after.version shouldBe before.version + (if (point == "before") 1L else 0L)
+        parity()
+        spark.sql(ddl).collect()
+        snapshot(spark).version shouldBe after.version
+        val ready = spark.sql(probe).head()
+        spark.sql(s"INSERT INTO $input VALUES (3,15)")
+        val refresh =
+          s"REFRESH MATERIALIZED VIEW $view EXPECT QUERY HASH '${RetypeStopRestart.Hash}' " +
+            s"EXPECT TABLE ID '${ready.getAs[String]("target_table_id")}' IF EXISTS"
+        spark.sql(refresh).head().getAs[String]("outcome") shouldBe "incremental_executed"
+        parity()
       } finally {
         spark.stop()
         SparkSession.clearActiveSession()

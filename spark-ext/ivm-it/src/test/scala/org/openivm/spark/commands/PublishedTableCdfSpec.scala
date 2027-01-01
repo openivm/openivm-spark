@@ -573,6 +573,85 @@ class PublishedTableCdfSpec extends IvmParitySpecBase("published-table") with Cd
     )
   }
 
+  it("evolves schema on retired-owner reclaim, preserving exact changes for compatible columns") {
+    val input   = "pub_add_src"
+    val out     = "pub_add_out"
+    val view    = "pub_add_mv"
+    val reader  = "pub_add_reader"
+    val replace = ",'openivm.publish.replace'='true'"
+    val hash    = "0123456789abcdef0123456789abcdef"
+    sql(s"CREATE TABLE $input USING DELTA AS SELECT * FROM VALUES (1,10),(2,20),(2,20) AS t(k,v)")
+    sql(publish(view, out, s"SELECT k,v FROM $input", replace))
+    sql(
+      s"ALTER TABLE $out SET TBLPROPERTIES ('delta.enableChangeDataFeed'='true','delta.enableDeletionVectors'='false')"
+    )
+    val body = s"SELECT k,SUM(v) AS total FROM $out GROUP BY k"
+    sql(
+      s"CREATE MATERIALIZED VIEW $reader TBLPROPERTIES ('dbt.fabricspark.materialized_view.query_hash'='$hash') REFRESH POLICY INCREMENTAL STRICT AS $body"
+    )
+    sql(s"DROP MATERIALIZED VIEW $view CASCADE")
+    val before = head(out)
+    Seq("k" -> "v", "k,v AS renamed" -> "renamed", "k,CAST(v AS BIGINT) AS v" -> "BIGINT").zipWithIndex.foreach {
+      case ((columns, difference), idx) =>
+        val error = intercept[IllegalArgumentException] {
+          sql(adopt(s"${view}_bad$idx", out, s"SELECT $columns FROM $input"))
+        }
+        error.getMessage should include("Publication schema mismatch")
+        error.getMessage should include(difference)
+    }
+    head(out).version shouldBe before.version
+    sql(s"UPDATE $input SET v=21 WHERE k=2")
+    val next = s"SELECT k,CASE WHEN k=2 THEN v END AS extra,v FROM $input"
+    sql(publish(view, out, next, replace))
+    val after = head(out)
+    after.version shouldBe before.version + 1L
+    after.metadata.id shouldBe before.metadata.id
+    spark.table(out).schema.fieldNames.toSeq shouldBe Seq("k", "extra", "v")
+    after.schema("extra").nullable shouldBe true
+    assertMvCorrect(out, next)
+    sql(s"SELECT k,extra,v,_change_type FROM table_changes('$out', ${after.version})")
+      .createOrReplaceTempView("pub_add_feed")
+    assertMvCorrect(
+      "pub_add_feed",
+      "SELECT * FROM VALUES (2,NULL,20,'delete'),(2,NULL,20,'delete'),(2,21,21,'insert'),(2,21,21,'insert') AS t(k,extra,v,_change_type)"
+    )
+    sql(s"REFRESH MATERIALIZED VIEW $reader EXPECT QUERY HASH '$hash' IF EXISTS")
+      .head()
+      .getAs[String]("outcome") shouldBe
+      "incremental_executed"
+    assertMvCorrect(reader, body)
+
+    sql(s"DROP MATERIALIZED VIEW $view CASCADE")
+    val reordered = s"SELECT v,CASE WHEN k=2 THEN v END AS extra,k FROM $input"
+    sql(publish(view, out, reordered, replace))
+    val layout = head(out)
+    layout.metadata.id shouldBe after.metadata.id
+    layout.version shouldBe after.version + 1L
+    layout.allFiles.collect().toSet shouldBe after.allFiles.collect().toSet
+    spark.table(out).schema.fieldNames.toSeq shouldBe Seq("v", "extra", "k")
+    sql(s"SELECT * FROM table_changes('$out', ${layout.version})").count() shouldBe 0L
+    assertMvCorrect(out, reordered)
+    sql(s"UPDATE $input SET v=11 WHERE k=1")
+    refreshMv(view)
+    sql(s"REFRESH MATERIALIZED VIEW $reader EXPECT QUERY HASH '$hash' IF EXISTS")
+      .head()
+      .getAs[String]("outcome") shouldBe "incremental_executed"
+    assertMvCorrect(reader, body)
+
+    sql(s"ALTER TABLE $out SET TBLPROPERTIES ('delta.dataSkippingStatsColumns'='extra,v','retained.label'='test')")
+    sql(s"DROP MATERIALIZED VIEW $view CASCADE")
+    val previous = head(out)
+    val changed  = s"SELECT k,CAST(v AS BIGINT) AS v FROM $input"
+    sql(publish(view, out, changed, replace))
+    val replaced = head(out)
+    replaced.metadata.id shouldBe previous.metadata.id
+    replaced.version shouldBe previous.version + 1L
+    replaced.schema.fields.map(f => f.name -> f.dataType.sql).toSeq shouldBe Seq("k" -> "INT", "v" -> "BIGINT")
+    replaced.metadata.configuration("delta.dataSkippingStatsColumns") shouldBe "v"
+    replaced.metadata.configuration("retained.label") shouldBe "test"
+    assertMvCorrect(out, changed)
+  }
+
   it("#791 reclaims two publications while another CREATE is opening its first metadata shard") {
     val root    = "pub791_parallel_root"
     val first   = "pub791_parallel_first"

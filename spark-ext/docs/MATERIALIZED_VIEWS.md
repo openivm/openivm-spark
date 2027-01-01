@@ -123,6 +123,12 @@ A concurrent destination change refuses the commit. Schema/type/location checks
 and a still-registered publisher's ownership still refuse; the default remains parity-only.
 After an OpenIVM DROP, a new CREATE with `openivm.publish.replace=true` may
 reclaim the retained table when its previous generation is no longer registered.
+The first replacement of an unowned table and CREATE after a drop can change
+the destination schema without changing its Delta table ID or location. Additions
+are nullable and count as NULL in old rows; reordering alone does not rewrite
+data. Dropping, renaming, or retyping columns rewrites the data and schema in one
+commit, retaining layout settings that still apply. Existing STRICT readers
+may need to rebuild after an incompatible schema change.
 Do not reclaim after restoring OpenIVM state to an older point than the live
 catalog and Delta tables: an out-of-date catalog can omit a live publisher.
 Existing STRICT consumers, including clocked views, consume a takeover's proven

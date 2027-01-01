@@ -718,11 +718,8 @@ object DeltaSourceChanges {
         val operation = operationName(commit)
         val publication = operation == "WRITE" && entries.exists {
           case m: Metadata =>
-            compatible(current, m, readColumns) &&
-            m.configuration.get("openivm.publication.commit").contains(version.toString) &&
-            Seq("generation", "version", "refreshId").forall { key =>
-              m.configuration.get("openivm.publication." + key).exists(_.nonEmpty)
-            }
+            publicationReceipt(m, version) &&
+            readContractChanges(current, m, readColumns, ignoreOrder = true).isEmpty
           case _ => false
         }
         val overwrite = !managed && version > 0L && isOverwrite(commit) &&
@@ -914,7 +911,8 @@ object DeltaSourceChanges {
   private[spark] def readContractChanges(
       before: Metadata,
       after: Metadata,
-      readColumns: Option[Set[String]] = None
+      readColumns: Option[Set[String]] = None,
+      ignoreOrder: Boolean = false
   ): Vector[String] = {
     val adoptingMapping =
       !SourceColumns.hasColumnMappingIdentity(before.schema) &&
@@ -938,7 +936,11 @@ object DeltaSourceChanges {
       else Vector("table identity or format")
     val (was, now) = (columns(before), columns(after))
     val schema =
-      if (was == now) Vector.empty
+      if (
+        was == now || (ignoreOrder && readColumns.nonEmpty &&
+          after.configuration.get("openivm.publication.reason").contains("replace_takeover") &&
+          was.fields.sortBy(_.name).sameElements(now.fields.sortBy(_.name)))
+      ) Vector.empty
       else {
         val old  = was.fields.map(f => f.name -> f).toMap
         val next = now.fields.map(f => f.name -> f).toMap
@@ -1023,13 +1025,26 @@ object DeltaSourceChanges {
       protocol: Protocol,
       previous: Metadata,
       actions: Seq[Action],
-      readColumns: Option[Set[String]]
-  ): Seq[String] =
+      readColumns: Option[Set[String]],
+      version: Long
+  ): Seq[String] = {
+    val write = actions.exists { case i: CommitInfo => operationName(i) == "WRITE"; case _ => false }
     actions.flatMap {
-      case m: Metadata => readContractChanges(previous, m, readColumns)
+      case m: Metadata =>
+        readContractChanges(previous, m, readColumns, ignoreOrder = write && publicationReceipt(m, version))
       case p: Protocol => protocolChanges(protocol, p)
       case _           => Vector.empty[String]
     }
+  }
+
+  private def publicationReceipt(m: Metadata, version: Long): Boolean =
+    m.configuration.get("openivm.publication.commit").contains(version.toString) &&
+      Seq("generation", "version", "refreshId").forall { key =>
+        m.configuration.get("openivm.publication." + key).exists(_.nonEmpty)
+      }
+
+  private[common] def publicationTakeover(m: Metadata, version: Long): Boolean =
+    publicationReceipt(m, version) && m.configuration.get("openivm.publication.reason").contains("replace_takeover")
 
   private val ChangeDataFeedProperty = "delta.enableChangeDataFeed"
 
@@ -1061,10 +1076,11 @@ object DeltaSourceChanges {
       protocol: Protocol,
       previous: Metadata,
       actions: Seq[Action],
-      readColumns: Option[Set[String]]
+      readColumns: Option[Set[String]],
+      version: Long
   ): Seq[String] =
     if (!cdf && feedToggleOnly(protocol, previous, actions, readColumns)) Nil
-    else contractChanges(protocol, previous, actions, readColumns)
+    else contractChanges(protocol, previous, actions, readColumns, version)
 
   /** Throws [[ReadContractChange]] at the first commit in (start, end] that can change the rows read by a reader of
     * the `readColumns` columns, or of every column when it is `None`. A whole-table replacement resets those rows
@@ -1084,7 +1100,7 @@ object DeltaSourceChanges {
     log.getChanges(start + 1L, failOnDataLoss = true).takeWhile(_._1 <= end).foreach { case (version, actions) =>
       if (replaces(previous.id, version, actions)) requireFits(log, previous, version, actions, readColumns)
       else {
-        val changes = contractChangesFor(cdf, protocol, previous, actions, readColumns)
+        val changes = contractChangesFor(cdf, protocol, previous, actions, readColumns, version)
         if (changes.nonEmpty) throw new ReadContractChange(log.dataPath.toString, version, changes)
       }
       actions.collectFirst { case m: Metadata => m }.foreach(m => previous = m)
@@ -1218,7 +1234,7 @@ object DeltaSourceChanges {
     }
     if (replacement) requireFits(log, previous, version, actions, readColumns)
     else {
-      val changes = contractChangesFor(cdf, protocol, previous, actions, readColumns)
+      val changes = contractChangesFor(cdf, protocol, previous, actions, readColumns, version)
       if (changes.nonEmpty) throw new ReadContractChange(log.dataPath.toString, version, changes)
     }
     actions.foreach {

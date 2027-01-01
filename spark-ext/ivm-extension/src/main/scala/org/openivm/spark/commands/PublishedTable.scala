@@ -5,9 +5,14 @@ import java.util.UUID
 import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.{DataFrame, SaveMode, SparkSession}
 import org.apache.spark.sql.catalyst.TableIdentifier
+import org.apache.spark.sql.catalyst.analysis.UnresolvedAttribute
 import org.apache.spark.sql.delta.{DeltaLog, DeltaOperations, OptimisticTransaction, Snapshot}
 import org.apache.spark.sql.delta.actions.{Action, Metadata}
-import org.apache.spark.sql.types.{DataType, StructType}
+import org.apache.spark.sql.delta.clustering.ClusteringMetadataDomain
+import org.apache.spark.sql.delta.schema.SchemaUtils
+import org.apache.spark.sql.delta.skipping.clustering.{ClusteringColumn, ClusteringColumnInfo}
+import org.apache.spark.sql.delta.stats.StatisticsCollection
+import org.apache.spark.sql.types.{DataType, StructField, StructType}
 import org.openivm.spark.common.{
   DeltaSourcePolicy,
   DeltaTableVersion,
@@ -82,8 +87,9 @@ private[commands] object PublishedTable {
     if (!props.contains(Table)) return false
     val target = sibling(spark, meta)
     if (!MvCatalog.relationExists(spark, sqlIdent(target))) return true
-    val retired = props.contains(RetiredOwner)
-    if (!retired && (!props.contains(Takeover) || props.contains(Prior))) return false
+    val retired            = props.contains(RetiredOwner)
+    val initialReplacement = replaces(props) && props.contains(InitialCut)
+    if (!retired && !initialReplacement && (!props.contains(Takeover) || props.contains(Prior))) return false
 
     val log      = logFor(spark, target)
     val head     = log.update()
@@ -91,7 +97,10 @@ private[commands] object PublishedTable {
     if (!retired) {
       require(normalizePath(spark, log.dataPath) == props(Location), "Published table moved")
       require(head.metadata.id == props(Destination), "Published table changed Delta identity")
-      require(attached || originalTakeover(props, head), "Takeover target changed before commit")
+      require(
+        attached || originalTakeover(props, head) || initialReplacement && !head.metadata.configuration.contains(Owner),
+        "Takeover target changed before commit"
+      )
     }
     !attached
   }
@@ -118,6 +127,54 @@ private[commands] object PublishedTable {
       DataType.equalsIgnoreNullability(expected, actual),
       s"Publication schema mismatch for $table: expected ${expected.sql}, found ${actual.sql}"
     )
+
+  private def projectedSchema(written: StructType, stored: StructType): StructType =
+    StructType(written.fields.map { field =>
+      stored
+        .find(old => old.name == field.name && DataType.equalsIgnoreNullability(old.dataType, field.dataType))
+        .getOrElse(StructField(field.name, field.dataType))
+    })
+
+  private def overwriteSchema(
+      spark: SparkSession,
+      txn: OptimisticTransaction,
+      head: Snapshot,
+      schema: StructType,
+      state: Map[String, String]
+  ): Seq[Action] = {
+    def has(path: Seq[String]): Boolean =
+      SchemaUtils.findNestedFieldIgnoreCase(schema, path, includeCollections = false).nonEmpty
+    val parser = spark.sessionState.sqlParser
+    val stats = StatisticsCollection
+      .configuredDeltaStatsColumnSpec(head.metadata)
+      .deltaStatsColumnNamesOpt
+      .toSeq
+      .flatten
+      .map(_.nameParts)
+      .filterNot(has)
+    val configuration = state.filterNot { case (key, value) =>
+      key.startsWith("delta.constraints.") &&
+      parser.parseExpression(value).exists {
+        case attr: UnresolvedAttribute => !has(attr.nameParts)
+        case _                         => false
+      }
+    } ++ StatisticsCollection.dropDeltaStatsColumns(head.metadata, stats)
+    txn.updateMetadataForTableOverwrite(
+      head.metadata.copy(
+        schemaString = schema.json,
+        partitionColumns = head.metadata.partitionColumns.filter(c => has(Seq(c))),
+        configuration = configuration
+      )
+    )
+    ClusteringMetadataDomain.fromSnapshot(head).toSeq.flatMap { old =>
+      val columns = old.clusteringColumns
+        .map(ClusteringColumnInfo(head.schema, _).logicalName)
+        .filter(name => has(parser.parseMultipartIdentifier(name)))
+        .map(ClusteringColumn(txn.metadata.schema, _).physicalName)
+      if (columns == old.clusteringColumns) Nil
+      else Seq(ClusteringMetadataDomain(columns).toDomainMetadata[ClusteringMetadataDomain])
+    }
+  }
 
   private def logFor(spark: SparkSession, target: TableIdentifier): DeltaLog =
     DeltaTableVersion
@@ -173,10 +230,10 @@ private[commands] object PublishedTable {
       val log  = logFor(spark, target)
       val head = log.update()
       require(normalizePath(spark, log.dataPath) == path, s"Unexpected publication location for $target")
-      schemaMatches(target, expected, head.metadata.schema)
       plain(spark, meta, head)
       val id    = head.metadata.id
       val owner = head.metadata.configuration.get(Owner)
+      if (old.nonEmpty || !replaces(props)) schemaMatches(target, expected, head.metadata.schema)
       val prior = old match {
         case Some(view) =>
           require(!changesDestination(view, props), "Replacement changes publication destination")
@@ -335,6 +392,13 @@ private[commands] object PublishedTable {
       MaterializedViewLifecycle.requireRegisteredGeneration(spark, name, meta, source)
       val acknowledged = MvStateLag.readVersion(meta, source)
       val schema       = spark.table(sqlIdent(name)).schema
+      val reclaim      = creating && retake && !attached && props.contains(InitialCut)
+      val schemaChange = reclaim && !DataType.equalsIgnoreNullability(schema, head.metadata.schema)
+      val rewriteSchema = schemaChange &&
+        !DataType.equalsIgnoreNullability(
+          StructType(head.metadata.schema.fields.flatMap(f => schema.find(_.name == f.name))),
+          head.metadata.schema
+        )
       if (fresh) {
         require(
           creating && !first && !props
@@ -345,7 +409,10 @@ private[commands] object PublishedTable {
         )
       } else {
         require(retake || head.metadata.id == props(Destination), "Published table changed Delta identity")
-        schemaMatches(target, schema, head.metadata.schema)
+        if (schemaChange) {
+          require(head.metadata.id == props(Destination), "Publication takeover target changed Delta identity")
+          require(props(InitialCut) == s"$owner@${source.version}", "Publication backing cut changed after CREATE")
+        } else schemaMatches(target, schema, head.metadata.schema)
         if (retake) replaceable(spark, meta, head, retired)
         else if (attached) verify(meta, head)
         else if (first)
@@ -402,14 +469,37 @@ private[commands] object PublishedTable {
           RefreshPolicyTransition.publicSnapshot(spark, meta, schema, PublicOutputNames.of(props), source.version)
         val txn = new OptimisticTransaction(log, None, head)
         txn.readWholeTable()
-        if (fresh)
-          txn.updateMetadata(Metadata(id = props(Destination), schemaString = rows.schema.json, configuration = stamp))
-        else txn.updateMetadata(head.metadata.copy(configuration = state ++ stamp))
+        val layout =
+          if (rewriteSchema)
+            overwriteSchema(spark, txn, head, projectedSchema(rows.schema, head.metadata.schema), state ++ stamp)
+          else {
+            if (fresh)
+              txn.updateMetadata(
+                Metadata(id = props(Destination), schemaString = rows.schema.json, configuration = stamp)
+              )
+            else {
+              val schemaString =
+                if (schemaChange) projectedSchema(rows.schema, head.metadata.schema).json
+                else head.metadata.schemaString
+              txn.updateMetadata(head.metadata.copy(schemaString = schemaString, configuration = state ++ stamp))
+            }
+            Nil
+          }
         val actions: Seq[Action] =
           if (first || previous == source.version) Nil
           else if (fresh) txn.writeFiles(rows)
+          else if (rewriteSchema) layout ++ replace(txn, rows)
           else if (retake)
-            PublishedChanges.actions(spark, meta, source, -1L, txn, schema, rows, exactFeed = retired.nonEmpty)
+            PublishedChanges.actions(
+              spark,
+              meta,
+              source,
+              -1L,
+              txn,
+              schema,
+              rows,
+              exactFeed = retired.nonEmpty || schemaChange
+            )
           else if (!attached || rebuild) replace(txn, rows)
           else PublishedChanges.actions(spark, meta, source, previous, txn, schema, rows)
         OpenIvmStateSync.checkWriter(spark)
