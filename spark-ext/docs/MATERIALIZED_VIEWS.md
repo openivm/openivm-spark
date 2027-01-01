@@ -3580,6 +3580,11 @@ A projected boolean flag based on `current_timestamp()` or `now()` can use
 stable. Each refresh checks for flag changes, including within one day, at
 the recorded instant. Timestamp-based integer ages do not use this fallback.
 
+A calendar repair with a proven direct temporal lookup can keep the owner
+and date together. Both change images are checked against the original
+interval boundaries, including open ends. Other lookups keep the broader
+repair when that narrower scope cannot be proven.
+
 ### Stored groups
 
 When a CDF refresh depends on prior groups, a new driver replays the recorded
