@@ -185,7 +185,11 @@ private[streaming] object StreamingDeltaReset {
         .map(_.copy(ownership = Some(StreamingSinkProof.Proven(snapshot.version, lastBatch))).encode)
         .orElse(sink.options.userMetadata)
     )
-    sink.PendingTxn(batch, txn, update, added, removed).commit()
+    // OSS Delta returns void and Fabric returns the committed version. Resolve by name and
+    // arguments only, and propagate the original failure without ever retrying a commit.
+    val pending = sink.PendingTxn(batch, txn, update, added, removed)
+    try pending.getClass.getMethod("commit").invoke(pending)
+    catch { case e: java.lang.reflect.InvocationTargetException => throw e.getCause }
   }
 }
 
