@@ -1250,10 +1250,11 @@ object DeltaSourceChanges {
         .toVector
       def replacement(actions: Seq[Action]): Boolean =
         actions.exists { case info: CommitInfo => replacesTable(info); case _ => false }
-      def restoresOriginal(version: Long, actions: Seq[Action]): Boolean =
+      // A RESTORE returns the table to the ID it had at the version it restores, whichever table of this log that was.
+      def restores(version: Long, actions: Seq[Action], id: String): Boolean =
         DeltaCommitClassifier.restoredVersion(actions).filter(v => v >= 0L && v < version).exists { v =>
           val restored = StatementSnapshots.at(log, v)
-          restored.version == v && restored.metadata.id == tableId
+          restored.version == v && restored.metadata.id == id
         }
       if (commits.map(_._1) != (start + 1L to end) || !commits.exists(c => replacement(c._2))) false
       else if (commits.forall(_._2.forall { case m: Metadata => m.id == tableId; case _ => true })) true
@@ -1268,7 +1269,7 @@ object DeltaSourceChanges {
                 actions.collect { case m: Metadata => m.id } match {
                   case Seq()                                                => Some(id)
                   case Seq(next) if next == id                              => Some(id)
-                  case Seq(`tableId`) if restoresOriginal(version, actions) => Some(tableId)
+                  case Seq(next) if restores(version, actions, next)        => Some(next)
                   case Seq(next) if next != tableId && replacement(actions) => Some(next)
                   case _                                                    => None
                 }
