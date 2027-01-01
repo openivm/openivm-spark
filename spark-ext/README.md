@@ -132,6 +132,35 @@ Location checks include the target catalog's namespace and table inventory,
 even when it is not the current catalog. Overlapping locations and unreadable
 or location-opaque entries still prevent reservation or reclamation.
 
+### Internal hidden-pair lifecycle
+
+A clock-free-core pair reserves both Delta identities and uses one durable source
+and clock cut. Its parent commit records the exact child version consumed;
+recovery and read-only verification never substitute the latest child version.
+The child is private and cannot be operated on independently.
+Fabric schema aliases are matched to the recorded internal source names during
+exact snapshot rebinding; they never substitute a live table for the pinned input.
+Automatic refresh keeps the owner locks across both members but publishes the
+child before entering the parent's state mutation. Synchronous state capture
+never runs inside that mutation; the parent then consumes the journaled child cut.
+Catalog probes use logical identifiers, not hidden `delta` path execution SQL.
+Private generation checks retain the reserved Delta identity and pair ownership.
+
+Dropping a published parent retires its child first. Managed discovery lives
+outside the final table directory; unmanaged retirement retains an authenticated
+external discovery copy before removing member storage. Discovery is released
+only after both catalog generations and member paths are gone. Retry the parent
+DROP after an interrupted retirement.
+
+Paired `CREATE OR REPLACE` is refused without changing either member; explicitly
+drop the parent before redefining it. Once an unpublished pair has bound its
+member names, DROP is also refused: retry the original CREATE to finish its
+pinned publication first. Managed and unmanaged reservations that have not started
+member execution can be rolled back directly by DROP. An unmanaged reservation
+retains authenticated external discovery before removing its original parent
+marker; foreign files in either member still refuse retirement. Ordinary
+single-view registrations retain their existing behavior.
+
 ## License
 
 See [LICENSE](../LICENSE).

@@ -343,7 +343,8 @@ private[commands] object ClockedCdf {
       proofQuery: Option[LogicalPlan],
       pushedIntoUnions: Boolean = false,
       // The view's query as written, before a plan froze its clock or folded its subqueries.
-      definition: Option[LogicalPlan] = None
+      definition: Option[LogicalPlan] = None,
+      publicationProperties: Map[String, String] = Map.empty
   ) {
     def usesRanges: Boolean = plan.isInstanceOf[RangeGroups]
     def proveGroups: Boolean = plan.readsPriorInputs && !usesRanges &&
@@ -362,7 +363,7 @@ private[commands] object ClockedCdf {
     def compiled: CompiledRefresh = CompiledRefresh(plan.refreshType, plan.refreshTypeName, "", "")
 
     def state: Map[String, String] =
-      Map(Property -> s"$now|$signature") ++
+      Map(Property -> s"$now|$signature") ++ publicationProperties ++
         (if (pushedIntoUnions) Map(UnionPushdownProperty -> "true") else Map.empty) ++
         (plan match {
           case window: ClockWindow.Recompute => ClockWindow.state(window.spark, window.admission)
@@ -937,24 +938,35 @@ private[commands] object ClockedCdf {
         )
         .filter(valid)
     // A registered view keeps the plan family it was created with; only a new one tries the later fallbacks.
-    val chosen: Option[(Plan, Boolean)] = registered match {
-      case Some(meta) if meta.refreshType == RefreshTypeCode.ClockWindowRecompute => windowed.map(_ -> false)
-      case Some(meta) if meta.properties.contains(UnionPushdownProperty) =>
-        pushedIntoUnions(analyzed).flatMap(recognized).map(_ -> true)
-      case Some(_) => recognized(analyzed).map(_ -> false)
-      case None =>
-        recognized(analyzed)
-          .map(_ -> false)
-          .orElse(pushedIntoUnions(analyzed).flatMap(recognized).map(_ -> true))
-          .orElse(if (FeatureGate.clockWindowEnabled(spark)) windowed.map(_ -> false) else None)
-    }
+    val chosen: Option[(Plan, Boolean)] = HiddenMvParent
+      .plan(spark, sql, analyzed)
+      .map(_ -> false)
+      .orElse(registered match {
+        case Some(meta) if meta.refreshType == RefreshTypeCode.ClockWindowRecompute => windowed.map(_ -> false)
+        case Some(meta) if meta.properties.contains(UnionPushdownProperty) =>
+          pushedIntoUnions(analyzed).flatMap(recognized).map(_ -> true)
+        case Some(_) => recognized(analyzed).map(_ -> false)
+        case None =>
+          recognized(analyzed)
+            .map(_ -> false)
+            .orElse(pushedIntoUnions(analyzed).flatMap(recognized).map(_ -> true))
+            .orElse(if (FeatureGate.clockWindowEnabled(spark)) windowed.map(_ -> false) else None)
+      })
     chosen.map { case (p, pushed) =>
       val signed = settings(spark, sql, analyzed, analyzed, registered.map(_.properties))
       val conf   = spark.sessionState.conf
       // A plan that reads its inputs only at the captured cut rewrites whatever rows the view holds: it proves none.
       val prove = p.readsPriorInputs && signed.lenient && registered.nonEmpty && !conf.ignoreCorruptFiles &&
         !conf.ignoreMissingFiles
-      Program(p, now, signed.signature, if (prove) Some(analyzed) else None, pushed, Some(analyzed))
+      Program(
+        p,
+        now,
+        signed.signature,
+        if (prove) Some(analyzed) else None,
+        pushed,
+        Some(analyzed),
+        HiddenMvParent.refreshProperties
+      )
     }
   }
 }

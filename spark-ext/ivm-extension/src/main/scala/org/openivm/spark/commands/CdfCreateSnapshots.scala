@@ -595,6 +595,25 @@ private[spark] object CdfCreateSnapshots {
       )
     }
 
+  /** Rebuilds a journaled logical cut without substituting the current catalog's schemas or versions. */
+  private[commands] def fromJournal(encoded: String, schemas: Map[String, String]): Captured = {
+    val recorded = decode(encoded)
+    require(
+      recorded.nonEmpty && recorded.map(_.name).distinct.size == recorded.size &&
+        recorded.map(_.name).toSet == schemas.keySet &&
+        recorded.forall(s => s.name.nonEmpty && s.dataPath.nonEmpty && s.tableId.nonEmpty && s.version >= 0L),
+      "Invalid journaled source vector"
+    )
+    val sources = recorded.map { source =>
+      val schema = DataType.fromJson(schemas(source.name)) match {
+        case struct: StructType => struct
+        case _                  => throw new IllegalArgumentException("Journaled source schema is not a struct")
+      }
+      Source(source.name, source.dataPath, source.tableId, source.version, schema, source.tracked)
+    }
+    new Captured(sources, Map.empty)
+  }
+
   /** Fails with [[CreateLoadInputs.Reason]] unless each source of the recovered CREATE vector in `properties` still
     * resolves to the Delta table and version it recorded; `remedy` tells the caller's user how to proceed.
     */
@@ -640,6 +659,14 @@ private[spark] object CdfCreateSnapshots {
       collected: Map[String, Snapshot] = Map.empty,
       paths: Map[String, String] = Map.empty
   ): Captured = {
+    val reserved = HiddenMvTarget.inputSnapshots(spark, sourceNames)
+    reserved.foreach { case (name, snapshot) =>
+      require(
+        collected.get(name).forall(s => s.metadata.id == snapshot.metadata.id && s.version == snapshot.version),
+        "Hidden core collected a different input cut"
+      )
+    }
+    val collectedCut = collected ++ reserved
     def scans(plan: LogicalPlan): Seq[(LogicalRelation, TahoeFileIndex)] = {
       val local = plan match {
         case logical: LogicalRelation =>
@@ -685,7 +712,7 @@ private[spark] object CdfCreateSnapshots {
       require(held.forall(_.version == head.version), s"Locked source '$name' advanced during capture")
       // A commit after change collection belongs to the next refresh. Bind the read to the
       // collected snapshot of the same table instead of the latest version.
-      val snapshot = collected.get(name).fold(head) { end =>
+      val snapshot = collectedCut.get(name).fold(head) { end =>
         require(
           held.isEmpty && path(log.dataPath.toString) == path(end.deltaLog.dataPath.toString) &&
             head.metadata.id == end.metadata.id && end.version >= 0L && head.version >= end.version,

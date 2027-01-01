@@ -659,18 +659,21 @@ class IvmParserSpec extends AnyFunSpec with Matchers with BeforeAndAfterAll {
         false
       )
       latest.output.map(attr => (attr.name, attr.dataType)) shouldBe Seq(
-        "status"          -> StringType,
-        "target"          -> StringType,
-        "target_table_id" -> StringType,
-        "refresh_id"      -> StringType,
-        "target_version"  -> LongType,
-        "source_versions" -> MapType(StringType, LongType, valueContainsNull = true),
-        "schema_equal"    -> BooleanType,
-        "missing_rows"    -> LongType,
-        "extra_rows"      -> LongType,
-        "tie_handling"    -> StringType,
-        "reason"          -> StringType,
-        "message"         -> StringType
+        "status"               -> StringType,
+        "target"               -> StringType,
+        "target_table_id"      -> StringType,
+        "refresh_id"           -> StringType,
+        "target_version"       -> LongType,
+        "source_versions"      -> MapType(StringType, LongType, valueContainsNull = true),
+        "schema_equal"         -> BooleanType,
+        "missing_rows"         -> LongType,
+        "extra_rows"           -> LongType,
+        "tie_handling"         -> StringType,
+        "reason"               -> StringType,
+        "message"              -> StringType,
+        "hidden_core"          -> StringType,
+        "hidden_core_table_id" -> StringType,
+        "hidden_core_version"  -> LongType
       )
       Seq(
         "VERIFY MATERIALIZED VIEW mv AT REFRESH",

@@ -85,13 +85,16 @@ private[commands] object UnpublishedRefreshRecovery extends Logging {
     val calendar = !intercept && propagation.mode == ChangeFeedMode.Cdf &&
       !meta.properties.contains(DeltaSourcePolicy.Property) &&
       meta.properties.get(MvMetadata.RefreshReasonKey).contains("calendar_window_partitions")
+    val paired           = meta.properties.contains(HiddenMvParent.PairKey)
+    val exactPublication = calendar || paired
+    val reason           = if (paired) "hidden_core_publication_unproven" else "calendar_publication_unproven"
     def ambiguous(): Nothing = throw new DeltaInputRefresh.UnprovenTarget(
-      "calendar_publication_unproven",
-      s"calendar_publication_unproven: cannot acknowledge the calendar publication of ${MvCommandHelper.sqlIdent(name)} from version " +
+      reason,
+      s"$reason: cannot acknowledge the publication of ${MvCommandHelper.sqlIdent(name)} from version " +
         s"${meta.lastVersion} through ${head.version}. No restore or replay was performed."
     )
     if (
-      calendar && head.metadata.id == tableId.get && DeltaInputRefresh.provesMaintenance(
+      exactPublication && head.metadata.id == tableId.get && DeltaInputRefresh.provesMaintenance(
         head.deltaLog,
         meta.lastVersion,
         head
@@ -99,11 +102,12 @@ private[commands] object UnpublishedRefreshRecovery extends Logging {
     )
       return None
     if (calendar && (head.metadata.id != tableId.get || !calendarEligible(spark, name, meta))) ambiguous()
-    if (head.metadata.id != tableId.get || !calendar && !adoptable(spark, name, meta))
+    if (paired && (head.metadata.id != tableId.get || !pairedEligible(spark, name, meta))) ambiguous()
+    if (head.metadata.id != tableId.get || !exactPublication && !adoptable(spark, name, meta))
       return None
     val owner = MaterializedViewLifecycle.liveOwnership(spark, name, meta)
     if (!owner.owned || !owner.dataTableId.contains(tableId.get)) {
-      if (calendar) ambiguous()
+      if (exactPublication) ambiguous()
       return None
     }
     val label = MvCommandHelper.sqlIdent(name)
@@ -115,7 +119,10 @@ private[commands] object UnpublishedRefreshRecovery extends Logging {
         // A stopped refresh that read a source past a whole-table replacement that gave it a new table ID publishes
         // that ID with the cursors it moved past it (#503).
         val adopted =
-          if (calendar) {
+          if (paired) {
+            CommandConcurrencyInjection.maybePauseBeforeRefreshPublication()
+            HiddenMvParent.active(name).get.adoptedProperties(spark, meta, proven, head)
+          } else if (calendar) {
             CommandConcurrencyInjection.maybePauseBeforeRefreshPublication()
             val properties = for {
               source <- meta.sourceTables.headOption if meta.sourceTables.size == 1 &&
@@ -154,7 +161,7 @@ private[commands] object UnpublishedRefreshRecovery extends Logging {
               source -> v
             }
             val version = proven.state.lastVersion
-            if (calendar) {
+            if (exactPublication) {
               val latest = head.deltaLog.update()
               if (latest.version != head.version || latest.metadata.id != head.metadata.id) ambiguous()
               OpenIvmStateSync.requireWriter(spark)
@@ -184,9 +191,17 @@ private[commands] object UnpublishedRefreshRecovery extends Logging {
         if (published) Some(proven.state.copy(properties = proven.state.properties ++ adopted) -> proven.cursors)
         else None
       }
-    if (calendar && result.isEmpty) ambiguous()
+    if (exactPublication && result.isEmpty) ambiguous()
     result
   }
+
+  private def pairedEligible(spark: SparkSession, name: TableIdentifier, meta: MvMetadata): Boolean =
+    ChangePropagationFactory.forSession(spark).mode == ChangeFeedMode.Cdf &&
+      HiddenMvParent
+        .active(name)
+        .exists(p => !p.isCreate && meta.properties.get(HiddenMvParent.PairKey).contains(p.target.pair.token)) &&
+      !meta.properties.contains(DeltaSourcePolicy.Property) &&
+      recoverable(spark, name, meta.copy(properties = meta.properties - ClockedCdf.Property))
 
   def calendarEligible(spark: SparkSession, name: TableIdentifier, meta: MvMetadata): Boolean =
     ChangePropagationFactory.forSession(spark).mode == ChangeFeedMode.Cdf &&

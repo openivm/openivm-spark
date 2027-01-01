@@ -12,8 +12,13 @@ import scala.util.control.NonFatal
 object DriverHeavyOperationAdmission {
 
   private final class State(maxConfigured: Int, minHeapHeadroomBytes: Long) {
+    private final class Permit {
+      var capacityDrop = false
+    }
+
     private val monitor    = new Object
     private val controller = CtasAdmissionController.optimistic(maxConfigured)
+    private val held       = new ThreadLocal[Permit]
     private var inflight   = 0
     private var queued     = 0
 
@@ -30,6 +35,8 @@ object DriverHeavyOperationAdmission {
     }
 
     def withPermit[A](operation: String)(body: => A): A = {
+      val nested = held.get()
+      if (nested != null) return evaluate(nested)(body)
       val waitStarted = System.nanoTime()
       monitor.synchronized {
         queued += 1
@@ -50,23 +57,18 @@ object DriverHeavyOperationAdmission {
         OpenIvmMetrics.DriverAdmissionWidth.set(controller.currentLimit)
       }
       OpenIvmMetrics.updateTimer(s"driver_admission.$operation.wait", System.nanoTime() - waitStarted)
-      var capacityDrop = false
-      try body
-      catch {
-        case error: OutOfMemoryError =>
-          capacityDrop = true
-          throw error
-        case NonFatal(error) =>
-          capacityDrop = CtasCapacitySignal.default(error)
-          throw error
-      } finally {
+      val permit = new Permit
+      held.set(permit)
+      try evaluate(permit)(body)
+      finally {
+        held.remove()
         monitor.synchronized {
           inflight -= 1
-          controller.completeBatch(maxConfigured, capacityDrop)
+          controller.completeBatch(maxConfigured, permit.capacityDrop)
           OpenIvmMetrics.DriverAdmissionHeapHeadroomBytes.set(heapHeadroomBytes)
           OpenIvmMetrics.DriverAdmissionInflight.set(inflight)
           OpenIvmMetrics.DriverAdmissionWidth.set(controller.currentLimit)
-          if (capacityDrop) {
+          if (permit.capacityDrop) {
             OpenIvmMetrics.DriverAdmissionBackoffEvents.incrementAndGet()
             OpenIvmMetrics.increment(s"driver_admission.$operation.capacity_drop")
           }
@@ -74,6 +76,17 @@ object DriverHeavyOperationAdmission {
         }
       }
     }
+
+    private def evaluate[A](permit: Permit)(body: => A): A =
+      try body
+      catch {
+        case error: OutOfMemoryError =>
+          permit.capacityDrop = true
+          throw error
+        case NonFatal(error) =>
+          permit.capacityDrop = permit.capacityDrop || CtasCapacitySignal.default(error)
+          throw error
+      }
   }
 
   private val states: java.util.Map[String, State] =
