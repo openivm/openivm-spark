@@ -78,28 +78,19 @@ class DeltaInputNeutralUpgradeCdfSpec extends IvmParitySpecBase("delta-input-neu
     transaction.commit(Seq(before.copy(schemaString = updated.json)), DeltaOperations.ManualUpdate)
   }
 
-  private def appendIdentityAndCheck(
-      source: String,
-      views: Seq[String],
-      insert: String,
-      ids: Seq[Int],
-      appendedId: Int
-  ): Unit =
-    appendAndCheck(views, ids, appendedId) {
-      val previousWatermark = identityHighWaterMark(source)
-      sql(insert).collect()
-      advanceIdentityHighWaterMark(source, appendedId.toLong)
-      identityHighWaterMark(source) shouldBe appendedId.toLong
-      identityHighWaterMark(source) should be > previousWatermark
+  private def appendAndCheck(source: String, views: Seq[String], id: Int, identity: Boolean): Unit = {
+    val before   = views.map(view => view -> mvDataVersion(view)).toMap
+    val previous = if (identity) Some(identityHighWaterMark(source)) else None
+    sql(s"INSERT INTO $source VALUES ($id,${id * 10})").collect()
+    previous.foreach { watermark =>
+      advanceIdentityHighWaterMark(source, id.toLong)
+      identityHighWaterMark(source) shouldBe id.toLong
+      identityHighWaterMark(source) should be > watermark
     }
-
-  private def appendAndCheck(views: Seq[String], ids: Seq[Int], appendedId: Int)(append: => Unit): Unit = {
-    val before = views.map(view => view -> mvDataVersion(view)).toMap
-    append
     views.foreach { view =>
       refreshMv(view)
-      assertMvCorrect(view, expectedRows(ids))
-      assertSignedCdf(view, before(view), s"SELECT $appendedId AS id, ${appendedId * 10} AS v, 1 AS sign")
+      assertMvCorrect(view, expectedRows(1 to id))
+      assertSignedCdf(view, before(view), s"SELECT $id AS id, ${id * 10} AS v, 1 AS sign")
     }
   }
 
@@ -130,27 +121,31 @@ class DeltaInputNeutralUpgradeCdfSpec extends IvmParitySpecBase("delta-input-neu
     }
   }
 
-  it("keeps skip-listed STRICT and AUTO views exact across DV enablement and later skipped DV mutations") {
-    val source = "dinu_dv_source"
-    sql(s"CREATE TABLE $source (id INT, v INT) USING DELTA")
-    sql(s"INSERT INTO $source VALUES (1,10),(2,20),(3,30),(4,40)")
-    val views = createViews("dinu_dv", source)
+  for (identity <- Seq(false, true))
+    it(
+      s"keeps skip-listed STRICT and AUTO views exact across DV enablement and later skipped DV mutations (identity=$identity)"
+    ) {
+      val prefix = if (identity) "dinu_identity_dv" else "dinu_dv"
+      val source = s"${prefix}_source"
+      if (identity) createIdentitySource(source) else sql(s"CREATE TABLE $source (id INT, v INT) USING DELTA")
+      sql(s"INSERT INTO $source VALUES (1,10),(2,20),(3,30),(4,40)")
+      val views = createViews(prefix, source)
 
-    sql(s"ALTER TABLE $source SET TBLPROPERTIES ('delta.enableDeletionVectors'='true')").collect()
-    appendAndCheck(views, Seq(1, 2, 3, 4, 5), 5) { sql(s"INSERT INTO $source VALUES (5,50)").collect() }
+      sql(s"ALTER TABLE $source SET TBLPROPERTIES ('delta.enableDeletionVectors'='true')").collect()
+      appendAndCheck(source, views, 5, identity)
 
-    val retained = expectedRows(Seq(1, 2, 3, 4, 5))
-    sql(s"DELETE FROM $source WHERE id=1").collect()
-    sql(s"UPDATE $source SET v=200 WHERE id=2").collect()
-    log(source)
-      .update()
-      .allFiles
-      .collect()
-      .exists(_.deletionVector != null) shouldBe true
-    assertNoTargetWrites(views, retained)
+      val retained = expectedRows(Seq(1, 2, 3, 4, 5))
+      sql(s"DELETE FROM $source WHERE id=1").collect()
+      sql(s"UPDATE $source SET v=200 WHERE id=2").collect()
+      log(source)
+        .update()
+        .allFiles
+        .collect()
+        .exists(_.deletionVector != null) shouldBe true
+      assertNoTargetWrites(views, retained)
 
-    appendAndCheck(views, Seq(1, 2, 3, 4, 5, 6), 6) { sql(s"INSERT INTO $source VALUES (6,60)").collect() }
-  }
+      appendAndCheck(source, views, 6, identity)
+    }
 
   it("ignores IDENTITY high-water-mark changes across repeated skip-listed appends") {
     val source = "dinu_identity_source"
@@ -158,30 +153,7 @@ class DeltaInputNeutralUpgradeCdfSpec extends IvmParitySpecBase("delta-input-neu
     sql(s"INSERT INTO $source VALUES (1,10),(2,20)")
     val views = createViews("dinu_identity", source)
 
-    appendIdentityAndCheck(source, views, s"INSERT INTO $source VALUES (3,30)", Seq(1, 2, 3), 3)
-    appendIdentityAndCheck(source, views, s"INSERT INTO $source VALUES (4,40)", Seq(1, 2, 3, 4), 4)
+    appendAndCheck(source, views, 3, identity = true)
+    appendAndCheck(source, views, 4, identity = true)
   }
-
-  it("keeps an IDENTITY skip-listed source incremental across DV enablement and skipped DV deletes and updates") {
-    val source = "dinu_identity_dv_source"
-    createIdentitySource(source)
-    sql(s"INSERT INTO $source VALUES (1,10),(2,20),(3,30),(4,40)")
-    val views = createViews("dinu_identity_dv", source)
-
-    sql(s"ALTER TABLE $source SET TBLPROPERTIES ('delta.enableDeletionVectors'='true')").collect()
-    appendIdentityAndCheck(source, views, s"INSERT INTO $source VALUES (5,50)", Seq(1, 2, 3, 4, 5), 5)
-
-    val retained = expectedRows(Seq(1, 2, 3, 4, 5))
-    sql(s"DELETE FROM $source WHERE id=1").collect()
-    sql(s"UPDATE $source SET v=200 WHERE id=2").collect()
-    log(source)
-      .update()
-      .allFiles
-      .collect()
-      .exists(_.deletionVector != null) shouldBe true
-    assertNoTargetWrites(views, retained)
-
-    appendIdentityAndCheck(source, views, s"INSERT INTO $source VALUES (6,60)", Seq(1, 2, 3, 4, 5, 6), 6)
-  }
-
 }
