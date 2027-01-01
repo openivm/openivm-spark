@@ -1323,8 +1323,8 @@ final class OpenIvmRocksDB(
     }
   }
 
-  /** Opens the store, waiting up to `lockWaitMs` while another process holds its RocksDB lock, as a short read-write
-    * open by another application does. A store still held after that fails with [[OpenIvmStateLockedException]].
+  /** A publication shares its acquisition deadline with the slot and file locks. Other opens use `lockWaitMs`.
+    * Only retry the native open, never an operation that could have already committed.
     */
   private def openNative(
       options: DBOptions,
@@ -1339,8 +1339,11 @@ final class OpenIvmRocksDB(
       catch {
         case error: RocksDBException if OpenIvmStateLockedException.isLockConflict(error) =>
           handles.clear()
-          if (!waitForLock(deadline, pause))
+          if (!waitForLock(deadline, pause)) {
+            if (lockDeadlineNanos.isDefined)
+              throw OpenIvmStateLockedException.publicationTimeout(normalizedDbPath, error)
             throw OpenIvmStateLockedException.held(normalizedDbPath, error)
+          }
           pause = math.min(pause * 2L, 200L)
       }
     }

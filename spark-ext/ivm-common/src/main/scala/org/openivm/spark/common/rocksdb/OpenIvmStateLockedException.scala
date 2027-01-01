@@ -40,6 +40,19 @@ object OpenIvmStateLockedException {
       s"${OpenIvmRocksDBConf.MultiProcessKey}=true, or each must use its own ${FeatureGate.StatePathKey}" +
       root(path).fold("")(r => s" (shared root: $r)") + "."
 
+  private[rocksdb] def publicationTimeout(path: String, cause: Throwable): OpenIvmStateLockedException = {
+    val (owner, view) = describe(path)
+    new OpenIvmStateLockedException(
+      Locked,
+      owner,
+      view,
+      path,
+      s"[$Locked] The RocksDB lock of $owner was still held at the publication deadline ($path/LOCK). " +
+        s"Retry after the competing operation finishes or increase ${OpenIvmRocksDBConf.LockTimeoutKey}.",
+      cause
+    )
+  }
+
   private[rocksdb] def held(path: String, cause: Throwable): OpenIvmStateLockedException = {
     val (owner, view) = describe(path)
     val where =
@@ -139,13 +152,15 @@ object OpenIvmStateLockedException {
 
   private[rocksdb] def operationTimeout(path: String, waitedMs: Long, cause: Throwable): OpenIvmStateLockedException = {
     val (owner, view) = describe(path)
+    val reason =
+      if (cause.isInstanceOf[InterruptedException]) "was interrupted"
+      else s"timed out after $waitedMs ms"
     new OpenIvmStateLockedException(
       Busy,
       owner,
       view,
       path,
-      s"[$Busy] A same-application operation on the state of $owner did not acquire the store lock within " +
-        s"$waitedMs ms ($path). Retry the statement.",
+      s"[$Busy] Waiting for the store lock on the state of $owner $reason ($path). Retry the statement.",
       cause
     )
   }

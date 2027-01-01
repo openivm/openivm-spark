@@ -193,10 +193,13 @@ class MvCatalogSpec extends AnyFunSpec with BeforeAndAfterAll with BeforeAndAfte
       awaitMarker("published")
       val short = spark.newSession()
       short.conf.set(OpenIvmRocksDBConf.LockTimeoutKey, "100ms")
+      val started = System.nanoTime()
       val failure = intercept[OpenIvmStateLockedException] {
         MvCatalog.prepareCreateAsync(short, local.name, local.sourceTables).await()
       }
+      (System.nanoTime() - started) should be >= 100.millis.toNanos
       failure.condition shouldBe OpenIvmStateLockedException.Locked
+      failure.getMessage should include(OpenIvmRocksDBConf.LockTimeoutKey)
       failure.retryable shouldBe true
       RocksDbMvCatalogBackend.indexedDependents(spark, source) shouldBe Seq("other_driver")
       val preparation = MvCatalog.prepareCreateAsync(spark, local.name, local.sourceTables)
