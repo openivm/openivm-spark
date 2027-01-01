@@ -220,6 +220,7 @@ private[spark] object SqlSettingsDigestInput {
     "files.ignoreCorruptFiles",
     "files.ignoreMissingFiles",
     "parquet.binaryAsString",
+    "parquet.outputTimestampType",
     "parquet.int96AsTimestamp",
     "parquet.int96TimestampConversion",
     "parquet.int64AsTimestampMillis",
@@ -248,7 +249,12 @@ private[spark] object SqlSettingsDigestInput {
   /** Named semantic keys use effective values; catalog options remain scoped to the query's inputs. */
   def semantic(spark: SparkSession, ignored: Set[String] = Set.empty): Map[String, String] = {
     def include(key: String): Boolean = SemanticDefaults(key) || key.startsWith(CatalogPrefix)
-    val input = effective(spark, ignored, Some(include)).filter { case (key, _) => include(key) }
+    val input = effective(spark, ignored, Some(include)).filter { case (key, _) => include(key) }.map {
+      // Both encodings preserve microseconds; TIMESTAMP_MILLIS truncates persisted Delta values.
+      case (key @ "spark.sql.parquet.outputTimestampType", "INT96" | "TIMESTAMP_MICROS") =>
+        key -> "MICROSECOND_PRECISION"
+      case entry => entry
+    }
     SemanticLazyDefaults.foldLeft(input) { case (all, (line, key, default)) =>
       if (spark.version.startsWith(line) && !ignored(key) && !all.contains(key)) all.updated(key, default) else all
     }

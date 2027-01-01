@@ -134,6 +134,29 @@ package org.openivm.spark.commands {
       } finally RuntimeConfRegistration.unregister(entry)
     }
 
+    it("keeps microsecond timestamp encodings incremental and refuses a millisecond writer") {
+      val key = "spark.sql.parquet.outputTimestampType"
+      MvCommandHelper.withSessionConf(spark, Map(key -> "TIMESTAMP_MICROS")) {
+        sql("CREATE TABLE rsf_precision_src (k INT, ts TIMESTAMP) USING DELTA")
+        sql("INSERT INTO rsf_precision_src VALUES (1, timestamp_micros(1704067200123456))")
+        val query = "SELECT k, ts FROM rsf_precision_src"
+        sql(s"CREATE MATERIALIZED VIEW rsf_precision REFRESH POLICY INCREMENTAL STRICT AS $query")
+        sql("INSERT INTO rsf_precision_src VALUES (2, timestamp_micros(1704067200654321))")
+        MvCommandHelper.withSessionConf(spark, Map(key -> "INT96")) {
+          refreshMv("rsf_precision")
+          assertMvCorrect("rsf_precision", query)
+        }
+        val id     = spark.sessionState.sqlParser.parseTableIdentifier("rsf_precision")
+        val before = MvCatalog.lookup(spark, id).get
+        sql("INSERT INTO rsf_precision_src VALUES (3, timestamp_micros(1704067200111222))")
+        MvCommandHelper.withSessionConf(spark, Map(key -> "TIMESTAMP_MILLIS")) {
+          intercept[Exception](sql("REFRESH MATERIALIZED VIEW rsf_precision").collect())
+          MvCatalog.lookup(spark, id).get shouldBe before
+          assertMvCorrect("rsf_precision", query + " WHERE k < 3")
+        }
+      }
+    }
+
     it("normalizes patch and vendor builds without accepting another Spark line or prerelease") {
       SparkRelease("4.1.1.5.5.123.1") shouldBe SparkRelease("4.1.1.5.5.456.2")
       SparkRelease("4.1.1.5.5-20270115") shouldBe "4.1"
