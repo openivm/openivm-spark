@@ -196,7 +196,7 @@ scopedInsightsStatement
 managedInsightsStatement
     : createMaterializedView | refreshMaterializedView | dropMaterializedView
     | verifyMaterializedView | showOpenivmRefreshEligibility | setMaterializedViewRefreshPolicy
-    | advanceMaterializedViewSourceVersions | resumeMaterializedViewInputs
+    | advanceMaterializedViewSourceVersions | resumeMaterializedViewInputs | annotateOpenivmMvQueryHash
     ;
 
 showOpenivmInsights
