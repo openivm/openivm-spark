@@ -6,6 +6,7 @@ import org.apache.spark.sql.{functions, AnalysisException, DataFrame, SparkSessi
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.analysis.ResolvedInlineTable
 import org.apache.spark.sql.catalyst.expressions._
+import org.apache.spark.sql.catalyst.expressions.aggregate.AggregateExpression
 import org.apache.spark.sql.catalyst.optimizer.{InlineCTE, ReplaceDistinctWithAggregate}
 import org.apache.spark.sql.catalyst.plans.{
   Cross,
@@ -472,26 +473,32 @@ private[commands] object ClockWindow extends PredicateHelper {
     * of its first branch for values of every branch, so its outputs are never constant. Without `nullExtended`, neither
     * is a value from a side an outer join extends with nulls, nor anything projected from it above that join.
     */
-  private def clockConstants(plan: LogicalPlan, nullExtended: Boolean = true): Map[ExprId, Expression] = {
+  private def clockConstants(
+      plan: LogicalPlan,
+      nullExtended: Boolean = true,
+      aggregateOutputs: Boolean = false
+  ): Map[ExprId, Expression] = {
     val known = mutable.Map.empty[ExprId, Expression]
     def bind(e: Expression): Expression = e.transform {
       case a: Attribute if known.contains(a.exprId) => known(a.exprId)
     }
+    def remember(outputs: Seq[NamedExpression]): Unit = outputs.foreach {
+      case a: Alias =>
+        // Datetime arithmetic such as `ts - INTERVAL 1 HOUR` is runtime-replaceable and never foldable.
+        val value = bind(a.child)
+        if (
+          value.references.isEmpty && value.deterministic && !SubqueryExpression.hasSubquery(value) &&
+          !value.isInstanceOf[Literal]
+        )
+          known(a.exprId) = value
+      case _ => ()
+    }
     def visit(node: LogicalPlan): Unit = {
       node.children.foreach(visit)
       node match {
-        case p: Project =>
-          p.projectList.foreach {
-            case a: Alias =>
-              // Datetime arithmetic such as `ts - INTERVAL 1 HOUR` is runtime-replaceable and never foldable.
-              val value = bind(a.child)
-              if (
-                value.references.isEmpty && value.deterministic && !SubqueryExpression.hasSubquery(value) &&
-                !value.isInstanceOf[Literal]
-              )
-                known(a.exprId) = value
-            case _ => ()
-          }
+        case p: Project => remember(p.projectList)
+        case a: Aggregate if aggregateOutputs =>
+          remember(a.aggregateExpressions.filterNot(_.exists(_.isInstanceOf[AggregateExpression])))
         case _: Union | _: Expand     => node.output.foreach(a => known.remove(a.exprId))
         case j: Join if !nullExtended => padded(j).foreach(a => known.remove(a.exprId))
         case _                        => ()
@@ -1306,7 +1313,7 @@ private[commands] object ClockWindow extends PredicateHelper {
     * a grouping set makes such a value one of several, so its output is no such column ([[clockConstants]]).
     */
   private[commands] def uniformClockColumns(plan: LogicalPlan): Seq[(Attribute, Expression)] = {
-    val constants = clockConstants(plan, nullExtended = false)
+    val constants = clockConstants(plan, nullExtended = false, aggregateOutputs = true)
     plan.output.collect {
       case a
           if exactlyComparable(a.dataType) && constants
