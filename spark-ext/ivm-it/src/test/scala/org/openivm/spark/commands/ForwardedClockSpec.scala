@@ -31,6 +31,15 @@ class ForwardedClockSpec extends IvmParitySpecBase("forward-clock") with CdfMode
     assertMvCorrect("clk_reg", query.replace("current_timestamp()", s"timestamp_micros($micros)"))
   }
 
+  it("binds a forwarded timestamp to one table version and keeps legacy column names intact") {
+    val old = "table:12:13:1234:created"
+    ForwardedClock.decode(old, "table", 12L, 13L) shouldBe ForwardedClock.Stamp("1234:created")
+    val stamped = "v2:table:12:13:-987654:1234:created"
+    ForwardedClock.decode(stamped, "table", 12L, 13L) shouldBe ForwardedClock.Stamp("1234:created", Some(-987654L))
+    intercept[IllegalArgumentException](ForwardedClock.decode(stamped, "other", 12L, 13L))
+    intercept[IllegalArgumentException](ForwardedClock.decode(stamped, "table", 13L, 14L))
+  }
+
   it("forwards a certified parent timestamp through a strict date-sensitive rank") {
     sql("CREATE TABLE clk_series(region STRING,item INT,observed DATE) USING DELTA")
     sql("""INSERT INTO clk_series VALUES ('a',1,current_date()-3),('a',2,current_date()-8),(NULL,3,NULL)""")
@@ -44,7 +53,7 @@ class ForwardedClockSpec extends IvmParitySpecBase("forward-clock") with CdfMode
     )
     val query = """WITH scored AS (
       | SELECT *, datediff(current_date(),observed)>7 AS expired FROM clk_daily)
-      | SELECT *, row_number() OVER (PARTITION BY region ORDER BY expired ASC NULLS LAST,placed DESC,item) AS pos,
+      | SELECT *, row_number() OVER (PARTITION BY region ORDER BY expired ASC NULLS LAST,placed DESC,item,struct(*)) AS pos,
       | current_timestamp() AS published FROM scored""".stripMargin
     val id = "clk_ranked"
     sql(s"CREATE MATERIALIZED VIEW $id REFRESH POLICY INCREMENTAL STRICT AS $query")
@@ -59,13 +68,23 @@ class ForwardedClockSpec extends IvmParitySpecBase("forward-clock") with CdfMode
       // The parent clock and this view's own timestamp both moved.
       m.properties.contains(ForwardedClock.Property) shouldBe false
       (hits - before) shouldBe (if (expectForward) 1 else 0)
+      if (expectForward) {
+        val steps     = RefreshProfileCatalog.scanAll(spark).filter(_.viewName.endsWith(id))
+        val forwarded = steps.filter(_.stepName == "clock_column_forward").map(_.refreshId).toSet
+        steps.exists(s => forwarded(s.refreshId) && s.stepName == "change_images_netted") shouldBe false
+      }
     }
     def advance(): Unit = {
       val start  = mvDataVersion("clk_daily")
       val before = spark.table("clk_daily").collect().toSeq
       refreshMv("clk_daily")
       mvDataVersion("clk_daily") shouldBe start + 1
-      val after = spark.table("clk_daily").collect().toSeq
+      val after    = spark.table("clk_daily").collect().toSeq
+      val m        = metadata("clk_daily")
+      val id       = m.properties(org.openivm.spark.common.MvMetadata.TargetDeltaTableIdKey)
+      val stamp    = ForwardedClock.decode(m.properties(ForwardedClock.Property), id, start, start + 1)
+      val expected = sql("SELECT DISTINCT unix_micros(placed) FROM clk_daily").collect().map(_.getLong(0))
+      stamp.micros.toSeq shouldBe expected.toSeq
       val changes = spark.read
         .format("delta")
         .option("readChangeFeed", "true")
@@ -167,6 +186,10 @@ class ForwardedClockSpec extends IvmParitySpecBase("forward-clock") with CdfMode
         "SELECT coalesce(ts, timestamp '2022-01-01 01:00:00') FROM clk_table",
         "SELECT count(*) FROM clk_table GROUP BY ts",
         "SELECT row_number() OVER(ORDER BY hour(ts)) FROM clk_table",
+        "SELECT row_number() OVER(ORDER BY struct(i,hour(ts))) FROM clk_table",
+        "SELECT row_number() OVER(PARTITION BY struct(ts) ORDER BY i) FROM clk_table",
+        "SELECT struct(i,ts) AS payload FROM clk_table",
+        "SELECT t FROM (SELECT struct(ts,i) AS t FROM clk_table) WHERE t.i > 1",
         "SELECT row_number() OVER(PARTITION BY ts ORDER BY i) FROM clk_table",
         "SELECT min(ts) FILTER(WHERE ts IS NOT NULL) FROM clk_table",
         "SELECT max(ts),sum(CAST(i AS DOUBLE)) FROM clk_table",

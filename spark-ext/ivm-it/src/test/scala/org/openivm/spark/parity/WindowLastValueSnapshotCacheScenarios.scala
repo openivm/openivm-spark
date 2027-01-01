@@ -1,6 +1,6 @@
 package org.openivm.spark.parity
 
-import org.openivm.spark.common.{FeatureGate, MvCatalog, RefreshTypeCode}
+import org.openivm.spark.common.{ChangeFeedMode, FeatureGate, MvCatalog, RefreshProfileCatalog, RefreshTypeCode}
 import org.openivm.spark.parity.base.IvmParitySpecBase
 
 abstract class WindowLastValueSnapshotCacheScenarios extends IvmParitySpecBase("window-last-value-cache") {
@@ -9,11 +9,12 @@ abstract class WindowLastValueSnapshotCacheScenarios extends IvmParitySpecBase("
   override protected def extraSparkConf: Map[String, String] =
     Map(
       FeatureGate.WindowSnapshotCacheEnabledKey -> "true",
+      FeatureGate.ProfileRefreshKey             -> "true",
       FeatureGate.QueryLogEnabledKey            -> "true"
     )
 
   describe("dim_customer-shaped LAST_VALUE forward-fill WINDOW_PARTITION") {
-    it("uses incremental WINDOW_PARTITION with cached single-pass snapshot and stays bag-equal") {
+    it("keeps the snapshot for multiple readers only and stays bag-equal") {
       sql(
         """CREATE TABLE IF NOT EXISTS dimc_customers(
           |  customer_id INT,
@@ -72,9 +73,7 @@ abstract class WindowLastValueSnapshotCacheScenarios extends IvmParitySpecBase("
         .filter(_.getString(1).split("\\.").last == "dimc_mv")
         .filter(_.getString(6) == "rewritten_stmt")
         .sortBy(_.getInt(3))
-      val cacheRow = rewrittenRows
-        .find(_.getString(9).equalsIgnoreCase("CACHE TABLE `openivm_new_dimc_mv`"))
-        .getOrElse(fail("missing window snapshot CACHE TABLE statement"))
+      val cacheRow = rewrittenRows.find(_.getString(9).equalsIgnoreCase("CACHE TABLE `openivm_new_dimc_mv`"))
       val targetRows = rewrittenRows.filter { row =>
         val upper = row.getString(9).toUpperCase(java.util.Locale.ROOT)
         upper.startsWith("INSERT INTO DELTA.") && upper.contains("REPLACE WHERE")
@@ -83,7 +82,15 @@ abstract class WindowLastValueSnapshotCacheScenarios extends IvmParitySpecBase("
       val targetRow = targetRows.head
       targetRow.getString(9).toUpperCase(java.util.Locale.ROOT) should include("FROM `OPENIVM_NEW_DIMC_MV`")
       targetRow.getString(9) should not include "openivm_multiplicity"
-      cacheRow.getInt(3) should be < targetRow.getInt(3)
+      if (changeFeedMode == ChangeFeedMode.Cdf) {
+        cacheRow shouldBe empty
+        val steps = RefreshProfileCatalog.scanAll(spark).filter(_.viewName.endsWith("dimc_mv"))
+        steps.map(_.stepName) should contain("window_single_reader")
+        targetRow.getString(9) should include("REPLACE WHERE (customer_id IN (1, 3))")
+      } else {
+        cacheRow.getOrElse(fail("missing window snapshot CACHE TABLE statement")).getInt(3) should be < targetRow
+          .getInt(3)
+      }
     }
   }
 }

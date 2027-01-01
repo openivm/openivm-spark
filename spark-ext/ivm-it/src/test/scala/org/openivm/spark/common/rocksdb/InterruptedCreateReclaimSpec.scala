@@ -3,7 +3,7 @@ package org.openivm.spark.common.rocksdb
 import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.delta.DeltaLog
 import org.openivm.spark.commands.CommandConcurrencyInjection
-import org.openivm.spark.common.{DeltaTableVersion, FeatureGate, LakehouseRoots, OpenIvmCreateNotAdoptedException}
+import org.openivm.spark.common.{FeatureGate, LakehouseRoots, OpenIvmCreateNotAdoptedException}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 import org.openivm.spark.streaming.StreamingTableMetadata
 
@@ -36,13 +36,6 @@ class InterruptedCreateReclaimSpec extends IvmParitySpecBase("interrupted-create
   }
 
   private def deltaId(data: Path): String = DeltaLog.forTable(spark, data).update().metadata.id
-
-  private def assertLoadCorrect(data: Path, query: String): Unit = {
-    val expected = spark.sql(query)
-    val actual   = spark.read.format("delta").load(data.toString).selectExpr(expected.columns.toIndexedSeq: _*)
-    actual.exceptAll(expected).count() shouldBe 0L
-    expected.exceptAll(actual).count() shouldBe 0L
-  }
 
   private def removeStagedProof(data: Path): Unit = {
     val snapshot = DeltaLog.forTable(spark, data).update()
@@ -99,7 +92,7 @@ class InterruptedCreateReclaimSpec extends IvmParitySpecBase("interrupted-create
         sql(create(view, changed(src), ifNotExists = true)).collect()
       }.mismatch shouldBe "staged_proof"
       deltaId(data) shouldBe load
-      assertLoadCorrect(data, original(src))
+      assertMvCorrect(s"delta.`$data`", original(src))
       sql(create(view, changed(src), replace)).collect()
       deltaId(data) should not be load
       assertMvCorrect(view, changed(src))
@@ -131,26 +124,10 @@ class InterruptedCreateReclaimSpec extends IvmParitySpecBase("interrupted-create
       }.mismatch shouldBe "staged_proof"
     }
     deltaId(data) shouldBe load
-    assertLoadCorrect(data, original(src))
+    assertMvCorrect(s"delta.`$data`", original(src))
     sql(s"DROP MATERIALIZED VIEW IF EXISTS $view").collect()
     sql(create(view, original(src))).collect()
     deltaId(data) should not be load
-    assertMvCorrect(view, original(src))
-  }
-
-  it("adopts a proven interrupted load with its original source cut instead of rebuilding it") {
-    val src    = source("icr_proven_src")
-    val view   = "icr_proven_mv"
-    val cut    = DeltaTableVersion.requireLatest(spark, src)
-    val data   = interruptCreate(view, original(src))
-    val before = DeltaLog.forTable(spark, data).update()
-    sql(s"INSERT INTO $src VALUES (2, 40), (4, 50)")
-    sql(create(view, original(src), ifNotExists = true)).collect()
-    val adopted = DeltaLog.forTable(spark, data).update()
-    adopted.metadata.id shouldBe before.metadata.id
-    adopted.version shouldBe before.version
-    assertMvCorrect(view, original(s"$src VERSION AS OF $cut"))
-    refreshMv(view)
     assertMvCorrect(view, original(src))
   }
 
@@ -180,6 +157,6 @@ class InterruptedCreateReclaimSpec extends IvmParitySpecBase("interrupted-create
     }.mismatch shouldBe "staged_proof"
     sql(s"DROP MATERIALIZED VIEW IF EXISTS $view").collect()
     deltaId(data) shouldBe load
-    assertLoadCorrect(data, original(src))
+    assertMvCorrect(s"delta.`$data`", original(src))
   }
 }

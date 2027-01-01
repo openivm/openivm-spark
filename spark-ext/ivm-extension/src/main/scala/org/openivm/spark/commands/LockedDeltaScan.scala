@@ -3,8 +3,9 @@ package org.openivm.spark.commands
 import org.apache.spark.sql.DataFrame
 import org.apache.spark.sql.catalyst.expressions.Expression
 import org.apache.spark.sql.delta.{DeltaLog, Snapshot}
-import org.apache.spark.sql.delta.actions.{AddFile, RemoveFile}
+import org.apache.spark.sql.delta.actions.{Action, AddFile, RemoveFile}
 import org.apache.spark.sql.delta.files.{TahoeBatchFileIndex, TahoeLogFileIndex}
+import org.apache.spark.sql.delta.util.FileNames
 import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, LogicalRelation}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
@@ -71,14 +72,16 @@ private[commands] object LockedDeltaScan {
     val deltas = snapshot.logSegment.deltas
     if (deltas.size != snapshot.version + 1L || deltas.iterator.map(_.getLen).sum > conf.filesOpenCostInBytes)
       return None
-    val active   = scala.collection.mutable.LinkedHashMap.empty[String, AddFile]
-    var expected = 0L
-    log.getChanges(0L, failOnDataLoss = true).takeWhile(_._1 <= snapshot.version).foreach { case (version, actions) =>
-      if (version != expected) return None
-      expected += 1
+    val active = scala.collection.mutable.LinkedHashMap.empty[String, AddFile]
+    // The pinned snapshot already lists these commits. Re-listing the live
+    // table here adds a directory scan per input and can see a later head.
+    val hadoopConf = log.newDeltaHadoopConf()
+    deltas.iterator.zipWithIndex.foreach { case (delta, version) =>
+      val path = delta.getPath
+      if (!FileNames.isDeltaFile(path) || FileNames.deltaVersion(path) != version.toLong) return None
       // A deletion-vector update removes and adds the same data path in
       // one commit. Match the old descriptor before installing the new one.
-      val files = actions.toVector
+      val files = log.store.read(path, hadoopConf).map(Action.fromJson)
       files.foreach {
         case r: RemoveFile =>
           if (!active.remove(r.path).exists(_.deletionVector == r.deletionVector)) return None
@@ -89,7 +92,7 @@ private[commands] object LockedDeltaScan {
         case _          => ()
       }
     }
-    val complete = expected == snapshot.version + 1L && active.size == crc.numFiles &&
+    val complete = active.size == crc.numFiles &&
       active.valuesIterator.map(_.size).sum == crc.tableSizeBytes
     val consistent = crc.allFiles.forall { files =>
       files.size == crc.numFiles && active.keySet == files.map(_.path).toSet &&

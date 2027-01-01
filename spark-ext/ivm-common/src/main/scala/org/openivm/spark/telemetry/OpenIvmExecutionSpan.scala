@@ -454,7 +454,7 @@ final class OpenIvmExecutionSpan private[telemetry] (
       }
 
     payload.foreach { rendered =>
-      OpenIvmExecutionSpan.publishOrDefer(rendered)
+      OpenIvmExecutionSpan.publishExport(rendered)
       OpenIvmExecutionSpan.logSpan(rendered.logPayload)
       oneLakeSink.foreach { sink =>
         try {
@@ -643,22 +643,17 @@ object OpenIvmExecutionSpan extends Logging {
       terminal = Some(payload)
     }
 
-    def publish(): Unit = terminal.foreach(publishExport)
+    def publish(): Unit = terminal.foreach(publishExport(_, defer = false))
   }
 
-  private def publishExport(rendered: RenderedPayload): Unit =
+  private def publishExport(rendered: RenderedPayload, defer: Boolean = true): Unit =
     rendered.exportPayload.foreach { case (export, exportJson) =>
-      val reused =
-        rendered.completedExportReuseAllowed &&
-          export.publisher.reuseCompleted(export.identity, exportJson)
-      if (!reused) export.publisher.publish(export.identity, exportJson)
-    }
-
-  private def publishOrDefer(rendered: RenderedPayload): Unit =
-    rendered.exportPayload.foreach { case (export, _) =>
-      Option(reconciledRefreshExport.get()).filter(_ => export.identity.operation == "refresh") match {
+      Option(reconciledRefreshExport.get()).filter(_ => defer && export.identity.operation == "refresh") match {
         case Some(deferred) => deferred.record(rendered)
-        case None           => publishExport(rendered)
+        case None =>
+          val reused =
+            rendered.completedExportReuseAllowed && export.publisher.reuseCompleted(export.identity, exportJson)
+          if (!reused) export.publisher.publish(export.identity, exportJson)
       }
     }
 

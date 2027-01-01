@@ -38,6 +38,31 @@ class SparkRefreshRewriterSpec extends AnyFunSpec with Matchers {
     ) shouldBe None
   }
 
+  it("rebinds a preserved-row hash probe without changing the stored LEFT JOIN identity") {
+    val path     = "/bench/view_delta"
+    val delta    = s"delta.`$path`"
+    val affected = s"WITH openivm_affected AS (SELECT DISTINCT openivm_left_key FROM $delta)"
+    val create   = s"CREATE OR REPLACE TABLE $delta USING DELTA AS SELECT openivm_left_key FROM changes"
+    val delete = s"""MERGE INTO target AS v USING ($affected SELECT * FROM openivm_affected) AS d
+                    |ON d.openivm_left_key <=> v.openivm_left_key WHEN MATCHED THEN DELETE""".stripMargin
+    def scope(expr: String) = {
+      val insert = s"""MERGE INTO target AS v USING ($affected
+                      |SELECT * FROM (SELECT id AS item, hash(`owner`, id) AS openivm_left_key
+                      |FROM `snapshot` openivm_lj_src INNER JOIN openivm_affected openivm_lj_aff
+                      |ON $expr <=> openivm_lj_aff.openivm_left_key) openivm_lj
+                      |WHERE EXISTS (SELECT 1 FROM openivm_affected _d WHERE _d.openivm_left_key <=> openivm_lj.openivm_left_key)
+                      |) AS d ON false WHEN NOT MATCHED THEN INSERT (item) VALUES (d.item)""".stripMargin
+      SparkRefreshRewriter.leftJoinRepairSource(Seq(create, delete, insert), path).flatMap(_.scopedBy("`id`", "`item`"))
+    }
+    val scoped = scope("hash(openivm_lj_src.`owner`, openivm_lj_src.id)").get
+    scoped should include("hash(`owner`, id) AS openivm_left_key")
+    scoped should include("ON openivm_lj_src.`id` <=> openivm_lj_aff.openivm_left_key")
+    scoped should include("_d.openivm_left_key <=> openivm_lj.`item`")
+    scope("openivm_lj_src.`owner`") shouldBe Some(scoped)
+    scope("hash(openivm_lj_src.id, lookup.name)") shouldBe None
+    scope("hash(openivm_lj_src.id, lower(openivm_lj_src.owner))") shouldBe None
+  }
+
   it("encodes target string keys as exact binary literals and refuses invalid UTF-8") {
     for (key <- Seq("", "quote'key", "back\\slash\\n", "München☃")) {
       val bytes   = key.getBytes(java.nio.charset.StandardCharsets.UTF_8)
@@ -1063,6 +1088,54 @@ class SparkRefreshRewriterSpec extends AnyFunSpec with Matchers {
       stmtB should not include "INSERT INTO openivm_delta_mv_r"
       stmtB should include("__openivm_placeholder")
       stmtB should include("WHERE false")
+    }
+  }
+
+  describe("null-safe window partition deletes") {
+    def membership(col: String, source: String): String =
+      s"""(openivm_target.$col IN (SELECT openivm_aff.$col FROM $source openivm_aff) OR
+         |(openivm_target.$col IS NULL AND EXISTS (SELECT 1 FROM $source openivm_aff WHERE openivm_aff.$col IS NULL)))""".stripMargin
+        .replace("\n", " ")
+
+    def rewrite(predicate: String): Seq[String] =
+      SparkRefreshRewriter
+        .rewrite(
+          s"DELETE FROM openivm_data_mv_r AS openivm_target WHERE $predicate;",
+          mvName,
+          mvLocation,
+          viewLogicalName,
+          Map.empty,
+          viewDeltaPath
+        )
+        .statements
+
+    it("deletes the NULL partition and non-null keys with one Delta merge") {
+      val sql = rewrite(membership("account_id", "openivm_affected_mv_r"))
+      sql should have size 1
+      sql.head should include("USING openivm_affected_mv_r AS d")
+      sql.head should include("ON d.account_id <=> v.account_id")
+      sql.head should include("WHEN MATCHED THEN DELETE")
+    }
+
+    it("handles each inline source in a disjunction after stripping its watermark") {
+      def part(key: String) = membership(
+        key,
+        s"(SELECT DISTINCT $key AS $key FROM openivm_delta_src WHERE openivm_timestamp > CAST('2026-07-01' AS TIMESTAMP))"
+      )
+      val sql = rewrite(part("engagement_path") + " OR " + part("customer_path"))
+      sql should have size 2
+      sql.head should include("ON d.engagement_path <=> v.engagement_path")
+      sql.last should include("ON d.customer_path <=> v.customer_path")
+      sql.foreach(_ should not include "openivm_timestamp")
+    }
+
+    it("preserves the original delete if even one NULL probe does not match") {
+      val valid   = membership("k", "openivm_affected_mv_r")
+      val invalid = membership("j", "openivm_affected_mv_r").replace("WHERE openivm_aff.j", "WHERE openivm_aff.other")
+      val sql     = rewrite(valid + " OR " + invalid)
+      sql should have size 1
+      sql.head should startWith("DELETE FROM")
+      sql.head should include("openivm_aff.other")
     }
   }
 
@@ -2251,6 +2324,27 @@ class SparkRefreshRewriterSpec extends AnyFunSpec with Matchers {
         "mv_r",
         reuseCdfStages = true
       ) shouldBe empty
+    }
+
+    it("fuses a terminal UNION over native CTEs only for distinct, null-safe replacement keys") {
+      val create = """CREATE OR REPLACE TEMPORARY VIEW openivm_affected_m AS
+                     |WITH t1_union (k) AS (SELECT DISTINCT k FROM l UNION ALL SELECT k FROM r)
+                     |SELECT DISTINCT k FROM t1_union""".stripMargin
+      val delete = """MERGE INTO `m` AS openivm_tgt USING openivm_affected_m AS openivm_aff
+                     |ON openivm_aff.k <=> openivm_tgt.k WHEN MATCHED THEN DELETE""".stripMargin
+      val insert = """MERGE INTO delta.`/m` AS v USING (SELECT k FROM kept) AS d ON false
+                     |WHEN NOT MATCHED THEN INSERT (`k`) VALUES (d.`k`)""".stripMargin
+      def fused(keys: String, remove: String) = SparkRefreshRewriter.fuseTerminalUnionApply(
+        Seq(keys, remove, insert, "DROP VIEW IF EXISTS `openivm_affected_m`"),
+        TableIdentifier("m"),
+        "m",
+        "/m",
+        Seq("k")
+      )
+      fused(create, delete).get should include("__openivm_replace_delete")
+      fused(create.replace("DISTINCT k FROM t1", "k FROM t1"), delete) shouldBe empty
+      fused(create, delete.replace("<=>", "=")) shouldBe empty
+      fused(create, delete.replace("WHEN MATCHED", "AND openivm_tgt.k > 0 WHEN MATCHED")) shouldBe empty
     }
 
     it("fuses a GROUP_RECOMPUTE replacement that reads a backticked native stage") {

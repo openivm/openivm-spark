@@ -83,15 +83,27 @@ class SparkExpressionPrepassSpec extends AnyFlatSpec with Matchers {
   it should "qualify the struct sort-key fields that two joined relations share by name" in {
     val spark = SparkSession.builder().master("local[1]").appName("WindowStructJoinSpec").getOrCreate()
     try {
-      val query =
-        "SELECT a.k, ROW_NUMBER() OVER (ORDER BY a.k, struct(*)) AS key " +
-          "FROM VALUES (1, 'a') AS a(k, v) LEFT JOIN VALUES (1, 2) AS b(k, c) ON a.k = b.k"
+      val join     = "FROM VALUES (1, 'a') AS a(k, v) LEFT JOIN VALUES (1, 2) AS b(k, c) ON a.k = b.k"
+      val query    = s"SELECT a.k, ROW_NUMBER() OVER (ORDER BY a.k, struct(*)) AS key $join"
       val plan     = spark.sql(query).queryExecution.analyzed
       val prepared = SparkExpressionPrepass.prepare(query, caseSensitive = false, analyzedPlan = Some(plan))
       prepared.sql should not include "struct("
       prepared.sql should include(
         "ORDER BY a.k, \"a\".\"k\" ASC NULLS FIRST, \"v\" ASC NULLS FIRST, \"b\".\"k\" ASC NULLS FIRST, " +
           "\"c\" ASC NULLS FIRST)"
+      )
+
+      // The left key still shares its name with the right key when only one side is expanded.
+      val narrow = query.replace("struct(*)", "struct(b.*)")
+      val joined = spark.sql(narrow).queryExecution.analyzed
+      SparkExpressionPrepass.prepare(narrow, caseSensitive = false, analyzedPlan = Some(joined)).sql should include(
+        "ORDER BY a.k, \"b\".\"k\" ASC NULLS FIRST, \"b\".\"c\" ASC NULLS FIRST)"
+      )
+
+      val agg   = s"SELECT a.k, max_by(a.v, struct(b.*)) $join GROUP BY a.k"
+      val input = spark.sql(agg).queryExecution.analyzed
+      SparkExpressionPrepass.prepare(agg, caseSensitive = false, analyzedPlan = Some(input)).sql should include(
+        "struct(\"b\".\"k\", \"b\".\"c\")"
       )
     } finally spark.stop()
   }
@@ -559,8 +571,8 @@ class SparkExpressionPrepassSpec extends AnyFlatSpec with Matchers {
         (
           "(SELECT w AS c FROM dwb_src WHERE id = 1 UNION SELECT w AS c FROM dwb_src WHERE id = 2) " +
             s"UNION ALL SELECT i AS c $third",
-          "(SELECT w AS c FROM dwb_src WHERE id = 1 UNION SELECT w AS c FROM dwb_src WHERE id = 2) " +
-            s"UNION ALL SELECT i AS c $third",
+          "(SELECT CAST(`c` AS DECIMAL(38,28)) AS `c` FROM (SELECT w AS c FROM dwb_src WHERE id = 1 " +
+            s"UNION SELECT w AS c FROM dwb_src WHERE id = 2) AS openivm_distinct_arm) UNION ALL SELECT i AS c $third",
           "(SELECT w AS c FROM dwb_src WHERE id = 1 UNION SELECT w AS c FROM dwb_src WHERE id = 2) " +
             s"UNION ALL SELECT CAST(i AS DECIMAL(38,30)) AS c $third"
         ),
@@ -777,6 +789,22 @@ class SparkExpressionPrepassSpec extends AnyFlatSpec with Matchers {
     val prepared = SparkExpressionPrepass.prepare(sql, caseSensitive = false)
     "__openivm_row_local_expr_".r.findAllIn(prepared.sql).length shouldBe 3
     "__openivm_expr_".r.findAllIn(prepared.sql).length shouldBe 1
+  }
+
+  it should "preserve a zoned timestamp cast and reuse its typed literal marker" in {
+    val prepared = SparkExpressionPrepass.prepare(
+      "SELECT ts < CAST('2026-01-08 01:03:00+01:00' AS TIMESTAMP) AS early, COUNT(*) " +
+        "FROM events GROUP BY ts < TIMESTAMP '2026-01-08T00:03:00Z'",
+      caseSensitive = false
+    )
+    val ids = markerId.findAllMatchIn(prepared.sql).map(_.group(1)).toVector
+    ids.size shouldBe 2
+    ids.distinct.size shouldBe 1
+    val local = SparkExpressionPrepass.prepare(
+      "SELECT CAST('2026-01-08 01:03:00' AS TIMESTAMP), CAST('2026-01-08 01:03:00+01:00' AS TIMESTAMP_NTZ) FROM events",
+      caseSensitive = false
+    )
+    markerId.findAllIn(local.sql).size shouldBe 0
   }
 
   it should "share equivalent zoned timestamp markers while keeping HAVING markers in their own scope" in {

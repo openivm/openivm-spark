@@ -1,6 +1,7 @@
 package org.openivm.spark.commands
 
 import org.apache.spark.sql.delta.DeltaLog
+import org.apache.spark.sql.openivm.StreamingDatasetAccess
 import org.openivm.spark.common.{
   CdfWatermarkCatalog,
   ChangeWatermark,
@@ -63,7 +64,9 @@ class KeyedLookupCdfSpec extends IvmParitySpecBase("keyed-lookups") with CdfMode
     val view = "digest_lookup_mv"
     sql("CREATE TABLE fact (id STRING, sub STRING, code INT) USING DELTA")
     sql("CREATE TABLE owner (sub STRING, id INT) USING DELTA")
-    sql("CREATE TABLE mapping (id INT, label STRING) USING DELTA")
+    // The second update crosses the small-log bound. Both aliases of this dimension
+    // must switch to the normal snapshot scan while the other inputs can remain pinned.
+    sql("CREATE TABLE mapping (id INT, label STRING) USING DELTA TBLPROPERTIES ('delta.checkpointInterval'='3')")
     sql("INSERT INTO fact VALUES ('a','S',9),('A','s',8),('a','S',9),(NULL,NULL,3),('held','z',7)")
     sql("INSERT INTO owner VALUES ('s',1),('z',4),(NULL,3)")
     sql("INSERT INTO mapping VALUES (1,'one'),(3,'three'),(4,'four'),(9,'nine')")
@@ -100,6 +103,20 @@ class KeyedLookupCdfSpec extends IvmParitySpecBase("keyed-lookups") with CdfMode
     checkProfile(view, "digest_key_repair", 3)
   }
 
+  it("binds a projected EXISTS to the locked lookup and preserves its outer reference") {
+    val query = """SELECT e.id,
+      | CASE WHEN EXISTS (SELECT 1 FROM default.cut_lookup d WHERE d.k = e.id) THEN 1 ELSE 0 END AS hit
+      | FROM default.cut_events e""".stripMargin
+    val tables = Map(
+      "default.cut_events" -> sql("SELECT * FROM VALUES (1), (2) AS t(id)"),
+      "default.cut_lookup" -> sql("SELECT * FROM VALUES (1), (1), (NULL) AS t(k)")
+    )
+    val plan = AppendOnlyProjection.analyzeWithResolvedSources(spark, query, tables).get
+    val rows = StreamingDatasetAccess.ofRows(spark, plan).collect()
+    rows.map(r => r.getInt(0) -> r.getInt(1)).toMap shouldBe Map(1 -> 1, 2 -> 0)
+    rows.length shouldBe 2
+  }
+
   it("uses both change images for projected existence checks without multiplying facts") {
     val view = "projected_membership_mv"
     sql("CREATE TABLE events (id STRING, a INT, b INT) USING DELTA")
@@ -109,9 +126,9 @@ class KeyedLookupCdfSpec extends IvmParitySpecBase("keyed-lookups") with CdfMode
     sql("INSERT INTO lookup_a VALUES (1,1),(1,2),(9,2),(NULL,1)")
     sql("INSERT INTO lookup_b VALUES (3),(9)")
     val query = """SELECT f.id,
-       | CASE WHEN EXISTS (SELECT 1 FROM lookup_a d WHERE d.k = f.a) THEN f.a ELSE -1 END AS resolved,
-       | EXISTS (SELECT 1 FROM lookup_b d WHERE f.b <=> d.k) AS found
-       | FROM events f""".stripMargin
+       | CASE WHEN EXISTS (SELECT 1 FROM default.lookup_a d WHERE d.k = f.a) THEN f.a ELSE -1 END AS resolved,
+       | EXISTS (SELECT 1 FROM default.lookup_b d WHERE f.b <=> d.k) AS found
+       | FROM default.events f""".stripMargin
     sql(s"CREATE MATERIALIZED VIEW $view REFRESH POLICY INCREMENTAL STRICT AS $query")
     val meta = MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(view)).get
     meta.properties.contains(ClockedCdf.Property) shouldBe true
@@ -205,6 +222,17 @@ class KeyedLookupCdfSpec extends IvmParitySpecBase("keyed-lookups") with CdfMode
     sql(s"DELETE FROM $owners WHERE id = 'default' OR revision = 2")
     check()
     checkProfile(view, "keyed_membership_partitions", 6)
+    checkProfile(view, "clocked_slice_empty", 1)
+    checkProfile(view, "clocked_slice_replace", 5)
+
+    if (exclusion.contains("NOT IN")) {
+      // More key hashes than a bounded replacement can hold. The NULL suppresses
+      // all new fallback rows, including keys outside the original change batch.
+      sql(s"INSERT INTO $owners VALUES (NULL,'blocker',1)")
+      sql(s"INSERT INTO $items SELECT CAST(id AS STRING), 11 FROM range(100000)")
+      check()
+      checkProfile(view, "clocked_slice_relational", 1)
+    }
 
     def supports(q: String): Boolean =
       KeyedMembership.plan(spark, spark.sql(q).queryExecution.analyzed, meta.sourceTables).nonEmpty

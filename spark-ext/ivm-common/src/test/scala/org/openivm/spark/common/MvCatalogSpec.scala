@@ -101,6 +101,23 @@ class MvCatalogSpec extends AnyFunSpec with BeforeAndAfterAll with BeforeAndAfte
     updated.changeWatermarks("atomic_source") shouldBe ChangeWatermark.DeltaVersion(9L)
   }
 
+  it("returns independent published timestamps and sees advances, new properties and replacement") {
+    val original = sampleMeta("published_decoding", Seq("remote"))
+    def read     = MvCatalog.lookupPublished(spark, original.name).get
+    MvCatalog.upsert(spark, original)
+    read.createdAt.setTime(0L)
+    read.createdAt shouldBe original.createdAt
+    MvCatalog.advance(spark, original.name, 9L)
+    read.lastVersion shouldBe 9L
+    MvCatalog.updateProperties(spark, original.name, original.properties.updated("owner", "bob"))
+    read.properties("owner") shouldBe "bob"
+    MvCatalog.remove(spark, original.name)
+    MvCatalog.lookupPublished(spark, original.name) shouldBe empty
+    MvCatalog.upsert(spark, original)
+    read.properties("owner") shouldBe "alice"
+    read.lastVersion shouldBe original.lastVersion
+  }
+
   it("prepares metadata shards without publishing a view or dependency") {
     val meta = sampleMeta("prepared", Seq("prepared_orders"))
     MvCatalog.prepareCreate(spark, meta.name)

@@ -14,7 +14,7 @@ import org.apache.spark.sql.delta.actions.Action
 private[spark] object RetainedInputWriteTransactions {
   def guard[A](session: SparkSession)(body: => A): A = {
     val previous = TransactionExecutionObserver.threadObserver.get()
-    val observer = new TransactionExecutionObserver {
+    val observer = new DeltaWriteTransactions.Recorder(previous) {
       override def startingTransaction(f: => OptimisticTransaction): OptimisticTransaction = {
         val txn   = previous.startingTransaction(f)
         val views = RetainedInputWriteGuard.dependents(session, txn)
@@ -45,10 +45,6 @@ private[spark] object RetainedInputWriteTransactions {
           guarded
         }
       }
-      override def preparingCommit[T](f: => T): T = previous.preparingCommit(f)
-      override def beginDoCommit(): Unit          = previous.beginDoCommit()
-      override def transactionCommitted(): Unit   = previous.transactionCommitted()
-      override def transactionAborted(): Unit     = previous.transactionAborted()
     }
     TransactionExecutionObserver.withObserver(observer)(body)
   }

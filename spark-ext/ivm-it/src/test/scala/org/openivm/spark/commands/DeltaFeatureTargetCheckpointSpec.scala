@@ -2,11 +2,8 @@ package org.openivm.spark.commands
 
 import java.io.File
 
-import org.apache.spark.sql.DataFrame
 import org.apache.spark.sql.delta.DeltaLog
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
-
-import scala.util.Try
 
 class DeltaFeatureTargetCheckpointSpec extends IvmParitySpecBase("delta-feature-target-checkpoint") with CdfMode {
   override protected def extraSparkConf: Map[String, String] = Map(
@@ -18,41 +15,13 @@ class DeltaFeatureTargetCheckpointSpec extends IvmParitySpecBase("delta-feature-
     "spark.hadoop.javax.jdo.option.ConnectionURL" -> s"jdbc:derby:;databaseName=$warehouseDir/metastore;create=true"
   )
 
-  private def compare(actual: DataFrame, expected: DataFrame): String = {
-    val extra   = actual.exceptAll(expected).collect().toSeq
-    val missing = expected.exceptAll(actual).collect().toSeq
-    if (extra.isEmpty && missing.isEmpty) "exact" else s"extra=$extra missing=$missing"
-  }
-
   private def verify(view: String, create: String, expectedSql: String, restart: Boolean): Unit = {
-    val path  = mvDataLocation(view)
     val start = mvDataVersion(view)
     if (restart) restartSpark(extraSparkConf)
-    val restate  = Try(sql(create).collect().toSeq)
-    val refresh  = restate.flatMap(_ => Try(sql(s"REFRESH MATERIALIZED VIEW $view").collect().toSeq))
-    val end      = mvDataVersion(view)
-    val expected = sql(expectedSql)
-    val cols     = expected.columns.toSeq
-    val before   = spark.read.format("delta").option("versionAsOf", start).load(path).selectExpr(cols: _*)
-    val bag      = compare(spark.table(view).selectExpr(cols: _*), expected)
-    val signed =
-      if (end == start) compare(before, expected)
-      else {
-        val feed = spark.read
-          .format("delta")
-          .option("readChangeFeed", "true")
-          .option("startingVersion", start + 1)
-          .option("endingVersion", end)
-          .load(path)
-        def image(kinds: String): DataFrame = feed.where(s"_change_type IN ($kinds)").selectExpr(cols: _*)
-        compare(before.union(image("'insert','update_postimage'")), expected.union(image("'delete','update_preimage'")))
-      }
-    withClue(s"$view restated=${restate.isSuccess} refresh=$refresh target=$start->$end bag=$bag signed-CDF=$signed") {
-      refresh.isSuccess shouldBe true
-      end shouldBe start
-      bag shouldBe "exact"
-      signed shouldBe "exact"
-    }
+    sql(create).collect()
+    sql(s"REFRESH MATERIALIZED VIEW $view").collect()
+    mvDataVersion(view) shouldBe start
+    assertMvCorrect(view, expectedSql)
   }
 
   it("keeps target checkpoint-policy changes maintenance-only on strict and auto views") {
