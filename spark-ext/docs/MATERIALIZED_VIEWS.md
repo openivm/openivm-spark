@@ -222,15 +222,22 @@ or their intervening commits contain only commit information or file actions
 with `dataChange=false`. This includes VACUUM and OPTIMIZE without metadata,
 protocol or transaction actions. Each interval must be complete and readable;
 the shortcut never infers unchanged rows from missing history. Physical versions
-can therefore be newer than the recorded publication receipts. Identity, schema
-and catalog guards still run; other commits and unfinished publications retain
-their recovery checks. Row-local changes use signed
+can therefore be newer than the recorded publication receipts. Once a newer
+Delta checkpoint overtakes either receipt, or a receipt's commit file reaches
+half the table's shorter log/deleted-file retention duration, a maintenance-only
+refresh advances the receipts with a metadata commit instead of leaving them
+behind cleanup.
+Identity, schema and catalog guards still run; other commits and unfinished
+publications retain their recovery checks. Row-local changes use signed
 backing images when available; deletes use deletion vectors where supported
 or rewrite touched files. Signed projection replacements and publication deletes
 can skip files using known partition values or supported Delta statistics.
-A limit or absent feed can require comparing both snapshots. Use
+A limit or expired backing change history can require comparing the current
+backing and public snapshots, preserving row multiplicity and emitting only
+their net changes. Missing history never becomes an empty change set and does
+not bypass the destination's external-write guard. Use
 `REFRESH MATERIALIZED VIEW dbo.sales_mv_v1 FULL` for an explicit
-rebuild when change history has expired. If the identity, schema or external
+rebuild of the MV itself. If the identity, schema or external
 write guard fails, stop and reconcile; never advance the guard blindly.
 
 A recovered CREATE retains its original source-commit witnesses. A rewritten

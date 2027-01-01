@@ -4,7 +4,8 @@ import java.io.IOException
 import java.nio.file.{Files, Paths}
 import java.util.concurrent.{CountDownLatch, FutureTask, TimeUnit}
 
-import org.apache.spark.sql.delta.Snapshot
+import org.apache.hadoop.fs.Path
+import org.apache.spark.sql.delta.{DeltaLog, Snapshot}
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.delta.actions.RemoveFile
 import org.openivm.spark.common.{DeltaTableVersion, FeatureGate, MvCatalog, MvMetadata, RefreshTypeCode}
@@ -28,6 +29,90 @@ class PublishedTableCdfSpec extends IvmParitySpecBase("published-table") with Cd
     s"CREATE MATERIALIZED VIEW $name TBLPROPERTIES ('openivm.publish.table'='$table'$options) REFRESH POLICY INCREMENTAL STRICT AS $query"
   private def adopt(name: String, table: String, query: String): String =
     publish(name, table, query, s",'openivm.publish.takeover'='${guard(table)}'")
+
+  Seq("backing", "public").foreach { side =>
+    it(s"recovers when skipped $side maintenance history expires independently") {
+      val view   = s"pubret_${side}_mv"
+      val out    = s"pubret_${side}_copy"
+      val source = s"pubret_${side}_src"
+      val query  = s"SELECT k FROM $source"
+      sql(s"CREATE TABLE $source(k INT) USING DELTA")
+      sql(s"INSERT INTO $source VALUES (1),(1),(2)")
+      sql(
+        s"CREATE MATERIALIZED VIEW $view TBLPROPERTIES " +
+          s"('openivm.publish.table'='$out','openivm.publish.replace'='true') AS $query"
+      )
+      val first   = head(out)
+      val backing = DeltaLog.forTable(spark, new Path(meta(view).location))
+      sql(s"VACUUM delta.`${backing.dataPath}` RETAIN 168 HOURS")
+      sql(s"VACUUM $out RETAIN 168 HOURS")
+      val maintained = head(out)
+      refreshMv(view)
+      head(out).version shouldBe maintained.version
+      sql(s"INSERT INTO $source VALUES (3),(3)")
+      intercept[IllegalStateException] {
+        CommandConcurrencyInjection.withPublicationPoint(committed =>
+          if (!committed) throw new IllegalStateException("stop before retention cleanup")
+        )(refreshMv(view))
+      }.getMessage should include("stop before retention cleanup")
+      head(out).version shouldBe maintained.version
+      val current = if (side == "backing") backing.update() else head(out)
+      current.deltaLog.checkpoint(current)
+      val fs = current.deltaLog.logPath.getFileSystem(spark.sparkContext.hadoopConfiguration)
+      (0L until current.version).foreach { version =>
+        fs.delete(new Path(current.deltaLog.logPath, f"$version%020d.json"), false) shouldBe true
+      }
+      DeltaLog.clearCache()
+      refreshMv(view)
+      val published = head(out)
+      published.metadata.id shouldBe first.metadata.id
+      published.metadata.configuration("openivm.publication.version") shouldBe backing.update().version.toString
+      published.metadata.configuration("openivm.publication.commit") shouldBe published.version.toString
+      assertMvCorrect(out, query)
+      val changes = spark.read
+        .format("delta")
+        .option("readChangeFeed", "true")
+        .option("startingVersion", published.version)
+        .load(published.deltaLog.dataPath.toString)
+        .select("k", "_change_type")
+      val expected = spark.sql("SELECT * FROM VALUES (3, 'insert'), (3, 'insert') AS t(k, _change_type)")
+      changes.exceptAll(expected).count() shouldBe 0L
+      expected.exceptAll(changes).count() shouldBe 0L
+    }
+  }
+
+  it("advances maintenance receipts before the configured retention expires") {
+    val view = "pubage_mv"
+    val out  = "pubage_copy"
+    sql(
+      s"CREATE MATERIALIZED VIEW $view TBLPROPERTIES ('openivm.publish.table'='$out', " +
+        "'delta.logRetentionDuration'='interval 1 day') AS SELECT 1 AS k"
+    )
+    val backing = DeltaLog.forTable(spark, new Path(meta(view).location))
+    val before  = head(out)
+    Seq(backing.update(), before).foreach { snapshot =>
+      val fs = snapshot.deltaLog.logPath.getFileSystem(spark.sparkContext.hadoopConfiguration)
+      (0L to snapshot.version).foreach { version =>
+        fs.setTimes(
+          new Path(snapshot.deltaLog.logPath, f"$version%020d.json"),
+          System.currentTimeMillis() - TimeUnit.HOURS.toMillis(18),
+          -1L
+        )
+      }
+    }
+    sql(s"VACUUM delta.`${backing.dataPath}` RETAIN 168 HOURS")
+    sql(s"VACUUM $out RETAIN 168 HOURS")
+    val maintained = head(out)
+    refreshMv(view)
+    val advanced = head(out)
+    advanced.version shouldBe maintained.version + 1L
+    advanced.metadata.configuration("openivm.publication.version") shouldBe backing.update().version.toString
+    advanced.metadata.configuration("openivm.publication.commit") shouldBe advanced.version.toString
+    advanced.allFiles.collect().toSet shouldBe maintained.allFiles.collect().toSet
+    refreshMv(view)
+    head(out).version shouldBe advanced.version
+    assertMvCorrect(out, "SELECT 1 AS k")
+  }
 
   it("#777 refuses to reserve a new destination containing a foreign Parquet file") {
     sql("CREATE TABLE pub777_src(k INT) USING DELTA")
@@ -162,6 +247,15 @@ class PublishedTableCdfSpec extends IvmParitySpecBase("published-table") with Cd
     }
     head(out).version shouldBe maintained.version
     assertMvCorrect(out, query)
+    consume()
+    val backing = DeltaLog.forTable(spark, new Path(meta(view).location)).update()
+    backing.deltaLog.checkpoint(backing)
+    refreshMv(view)
+    val advanced = head(out)
+    advanced.version shouldBe maintained.version + 1L
+    advanced.metadata.configuration("openivm.publication.version") shouldBe backing.version.toString
+    advanced.metadata.configuration("openivm.publication.commit") shouldBe advanced.version.toString
+    advanced.allFiles.collect().toSet shouldBe maintained.allFiles.collect().toSet
     consume()
     sql("DELETE FROM pub177_src WHERE k=2")
     refreshMv(view)

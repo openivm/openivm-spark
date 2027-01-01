@@ -1,5 +1,7 @@
 package org.openivm.spark.commands
 
+import scala.util.control.NonFatal
+
 import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.{DataFrame, SaveMode, SparkSession}
 import org.apache.spark.sql.catalyst.util.CharVarcharUtils
@@ -13,6 +15,7 @@ import org.apache.spark.sql.types.StructType
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.openivm.spark.analyzer.WindowChangeFiles
 import org.openivm.spark.common.{
+  CdfChangeAvailability,
   CollectedChangeFeed,
   DeltaCommitClassifier,
   MvMetadata,
@@ -108,14 +111,18 @@ private[commands] object PublishedChanges {
     val signed =
       if (previous < 0L || meta.backingViewSuffix.nonEmpty || !CDCReader.isCDCEnabledOnTable(source.metadata, spark))
         difference(rows, wholeStored)
-      else {
-        val feed    = CollectedChangeFeed.read(spark, meta.location, previous + 1L, source, byteExact = true)
-        val visible = meta.properties.get("_ivm_having_pred").fold(feed)(p => feed.where(p))
-        MvProjectionSource
-          .project(visible, schema, Seq("_change_type"), PublicOutputNames.of(meta.properties))
-          .withColumn(SignColumn, NetProjection.changeWeight)
-          .drop("_change_type")
-      }
+      else
+        try {
+          val feed    = CollectedChangeFeed.read(spark, meta.location, previous + 1L, source, byteExact = true)
+          val visible = meta.properties.get("_ivm_having_pred").fold(feed)(p => feed.where(p))
+          MvProjectionSource
+            .project(visible, schema, Seq("_change_type"), PublicOutputNames.of(meta.properties))
+            .withColumn(SignColumn, NetProjection.changeWeight)
+            .drop("_change_type")
+        } catch {
+          case NonFatal(error) if CdfChangeAvailability.isChangeDataUnavailable(error) =>
+            difference(rows, wholeStored)
+        }
     reconcile(spark, txn, schema, stored, signed, explicitCdf = false, exactFeed = exactFeed)
   }
 

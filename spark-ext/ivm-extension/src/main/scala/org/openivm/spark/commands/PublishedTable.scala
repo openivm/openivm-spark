@@ -2,6 +2,8 @@ package org.openivm.spark.commands
 
 import java.util.UUID
 
+import scala.util.control.NonFatal
+
 import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.{DataFrame, SaveMode, SparkSession}
 import org.apache.spark.sql.catalyst.TableIdentifier
@@ -21,6 +23,7 @@ import org.apache.spark.sql.delta.skipping.clustering.{ClusteredTableUtils, Clus
 import org.apache.spark.sql.delta.stats.StatisticsCollection
 import org.apache.spark.sql.types.{DataType, StructField, StructType}
 import org.openivm.spark.common.{
+  CdfChangeAvailability,
   DeltaCommitClassifier,
   DeltaSourcePolicy,
   DeltaTableVersion,
@@ -501,11 +504,29 @@ private[commands] object PublishedTable {
       val previous = if (attached && !retake) state(Cut).toLong else -1L
       require(previous <= source.version, "Published cut is ahead of the restored view")
       def unchanged(snapshot: Snapshot, version: Long): Boolean =
-        version == snapshot.version ||
-          DeltaCommitClassifier.maintenanceCovers(snapshot.deltaLog, version, snapshot.version)
+        try
+          version == snapshot.version ||
+            DeltaCommitClassifier.maintenanceCovers(snapshot.deltaLog, version, snapshot.version)
+        catch { case NonFatal(error) if CdfChangeAvailability.isChangeDataUnavailable(error) => false }
+      lazy val sourceUnchanged = unchanged(source, previous)
+      def recent(snapshot: Snapshot, version: Long): Boolean =
+        if (version == snapshot.version) true
+        else if (snapshot.logSegment.checkpointProvider.version > version) false
+        else {
+          val retention = Seq(DeltaConfigs.LOG_RETENTION, DeltaConfigs.TOMBSTONE_RETENTION)
+            .map(config => DeltaConfigs.getMilliSeconds(config.fromMetaData(snapshot.metadata)))
+            .min
+          val log  = snapshot.deltaLog
+          val file = new Path(log.logPath, f"$version%020d.json")
+          try
+            file.getFileSystem(log.newDeltaHadoopConf()).getFileStatus(file).getModificationTime >=
+              System.currentTimeMillis() - retention / 2L
+          catch { case NonFatal(error) if CdfChangeAvailability.isChangeDataUnavailable(error) => false }
+        }
+      // Advance before retention expires, or when a new checkpoint makes old commits eligible for cleanup.
       if (
-        !creating && !rebuild && attached && !retake && unchanged(source, previous) &&
-        receipt.exists(unchanged(head, _)) &&
+        !creating && !rebuild && attached && !retake && sourceUnchanged &&
+        recent(source, previous) && receipt.exists(version => recent(head, version) && unchanged(head, version)) &&
         !((replaces(props) || emptyStart) && props.contains(InitialCut))
       ) return
       if (!creating || !attached || retake || previous != source.version) {
@@ -538,7 +559,7 @@ private[commands] object PublishedTable {
             Nil
           }
         val actions: Seq[Action] =
-          if (first || previous == source.version) Nil
+          if (first || sourceUnchanged) Nil
           else if (fresh) layout ++ write(txn, rows)
           else if (rewriteSchema) layout ++ replace(txn, rows)
           else if (retake)
