@@ -34,6 +34,9 @@ private[commands] object LocatedReplace {
   private val MaxRows  = 1L << 20
   private val MaxFiles = 10000L
 
+  /** Whether `rows` recomputed rows are few enough to replace stored ones at their positions. */
+  def fits(rows: Long): Boolean = rows <= MaxRows
+
   private def simpleProtocol(head: Snapshot): Boolean =
     head.protocol.writerFeatures match {
       case Some(features) => features.subsetOf(Set("appendOnly", "invariants", "changeDataFeed", "deletionVectors"))
@@ -58,7 +61,8 @@ private[commands] object LocatedReplace {
     val spark = stored.sparkSession
     val conf  = spark.sessionState.conf
     val names = Set(File, Position, "_metadata", CDCReader.CDC_TYPE_COLUMN_NAME)
-    val eligible = recomputed <= MaxRows &&
+    // The commit counts rows by the files' statistics; files written without them would decline it after the scans.
+    val eligible = recomputed <= MaxRows && conf.getConf(DeltaSQLConf.DELTA_COLLECT_STATS) &&
       head.checksumOpt.fold(head.numOfFiles)(_.numFiles) <= MaxFiles &&
       (useVectors(head, spark) || (wholeKeys && !DeletionVectorUtils.deletionVectorsWritable(head))) &&
       conf.getConf(DeltaSQLConf.DELTA_IDEMPOTENT_DML_TXN_APP_ID).isEmpty &&

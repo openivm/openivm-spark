@@ -19117,7 +19117,37 @@ case class RefreshMaterializedViewCommand(
                         }
                       }
                   }
-                }
+                } else if (
+                  plan.directSql.startsWith("INSERT INTO ") && propagation.requiresMvCdf &&
+                  !propagation.requiresDmlInterception
+                )
+                  // The keyed overwrite without Delta's own search for the files to rewrite, which costs a dozen small
+                  // jobs however few rows change: one read finds the stored rows the predicate selects, and one commit
+                  // removes them and inserts the recomputed ones.
+                  for (predicate <- plan.predicate) {
+                    val stored   = spark.table(sqlIdent(mergeTargetId)).schema
+                    val computed = spark.table(snapshot)
+                    val resolve  = spark.sessionState.conf.resolver
+                    var outcome  = "columns"
+                    if (stored.fieldNames.forall(name => computed.columns.count(resolve(_, name)) == 1)) {
+                      val current =
+                        computed.where(predicate).select(stored.fieldNames.toSeq.map(c => col(quoteCol(c))): _*)
+                      withPlanTimeBroadcastDisabled {
+                        LocatedReplace.hold(spark, meta.location, 0L)(_.where(predicate)) {
+                          case None                                                      => outcome = "target"
+                          case Some(held) if !held.matches(spark.emptyDataFrame, current) => outcome = "types"
+                          case Some(held) =>
+                            WindowRankOne.withStagedChanges(current) { rows =>
+                              val (count, bytes) = WindowRankOne.stagedSize(rows)
+                              if (LocatedReplace.fits(count))
+                                done = replaceLocated(idx)(held.replace(held.located, rows, bytes))
+                              outcome = if (done) "replaced" else if (LocatedReplace.fits(count)) "declined" else "rows"
+                            }
+                        }
+                      }
+                    }
+                    profile.appendStep("window_located_overwrite", s"outcome=$outcome", 0L)
+                  }
                 if (done) advanceStmtCounterPast(idx)
                 done
               }
@@ -21193,7 +21223,9 @@ case class RefreshMaterializedViewCommand(
       val directSql: String,
       cascade: => String,
       val tuples: Option[String] = None,
-      val tempView: Option[String] = None
+      val tempView: Option[String] = None,
+      // What `directSql` replaces, where that is less than every stored row.
+      val predicate: Option[String] = None
   ) extends WindowSinglePassPlan {
     lazy val cascadeSql: String = cascade
   }
@@ -21781,7 +21813,7 @@ case class RefreshMaterializedViewCommand(
           |FROM delta.`$escapedDeltaPath`
           |WHERE `openivm_multiplicity` > 0""".stripMargin
     }
-    new WindowSinglePassWrite(directSql, cascadeSql)
+    new WindowSinglePassWrite(directSql, cascadeSql, predicate = Some(predicate).filter(_ != "true"))
   }
 
   private def buildWindowCascadeMergeShape(

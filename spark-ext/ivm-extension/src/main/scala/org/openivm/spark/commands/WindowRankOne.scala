@@ -370,6 +370,12 @@ private[commands] object WindowRankOne {
     } finally staged.unpersist()
   }
 
+  /** The number of staged `rows` and their bytes, in one pass. */
+  def stagedSize(rows: DataFrame): (Long, Long) =
+    org.apache.spark.sql.openivm.SparkSessionAccess.withSessionSettings(rows.sparkSession) {
+      rows.queryExecution.toRdd.map(row => (1L, rowBytes(row))).fold((0L, 0L))((a, b) => (a._1 + b._1, a._2 + b._2))
+    }
+
   def rowBytes(row: InternalRow): Long = row match {
     case r: UnsafeRow => r.getSizeInBytes.toLong
     case _            => 0L
