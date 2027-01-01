@@ -1,17 +1,19 @@
-package org.apache.spark.sql.openivm
-
-import java.util.concurrent.ConcurrentLinkedQueue
+package org.openivm.spark.commands
 
 import org.apache.hadoop.fs.Path
-import org.apache.spark.scheduler.{SparkListener, SparkListenerEvent}
 import org.apache.spark.sql.DataFrame
 import org.apache.spark.sql.delta.{DeltaLog, Snapshot}
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
-import org.apache.spark.sql.execution.{FileSourceScanExec, SparkPlan}
-import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanExec, QueryStageExec}
-import org.apache.spark.sql.execution.ui.SparkListenerSQLExecutionEnd
 import org.apache.spark.sql.functions.{col, hex, lit, sum, when}
-import org.openivm.spark.common.{DeltaTableVersion, FeatureGate, FloatingPointBits, MvCatalog, RefreshProfileCatalog}
+import org.apache.spark.sql.openivm.ParquetScanMetrics
+import org.openivm.spark.common.{
+  CollectedChangeFeed,
+  DeltaTableVersion,
+  FeatureGate,
+  FloatingPointBits,
+  MvCatalog,
+  RefreshProfileCatalog
+}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 class RemovalScanBoundsCdfSpec extends IvmParitySpecBase("removal-scan-bounds") with CdfMode {
@@ -44,12 +46,7 @@ class RemovalScanBoundsCdfSpec extends IvmParitySpecBase("removal-scan-bounds") 
   }
 
   private def feed(head: Snapshot): DataFrame =
-    spark.read
-      .format("delta")
-      .option("readChangeFeed", "true")
-      .option("startingVersion", head.version)
-      .option("endingVersion", head.version)
-      .load(head.deltaLog.dataPath.toString)
+    CollectedChangeFeed.read(spark, head.deltaLog.dataPath.toString, head.version, head, byteExact = true)
 
   it("keeps the exact projection and CDF when a row moves between partitions and a NULL partition empties") {
     val query = "SELECT value, d, region FROM rsb_projection_source"
@@ -145,65 +142,45 @@ class RemovalScanBoundsCdfSpec extends IvmParitySpecBase("removal-scan-bounds") 
     bag(changes, sql("SELECT * FROM VALUES (91, 'delete'), (700, 'insert') AS t(k, kind)"))
   }
 
-  private def measure(head: Snapshot)(run: => Unit): (Long, Long) = {
-    val path    = head.deltaLog.dataPath.toUri.getPath
-    val metrics = new ConcurrentLinkedQueue[(Long, Long)]
-    def scans(plan: SparkPlan): Seq[FileSourceScanExec] = plan match {
-      case scan: FileSourceScanExec        => Seq(scan)
-      case adaptive: AdaptiveSparkPlanExec => scans(adaptive.executedPlan)
-      case stage: QueryStageExec           => scans(stage.plan)
-      case other                           => other.children.flatMap(scans)
-    }
-    val listener = new SparkListener {
-      override def onOtherEvent(e: SparkListenerEvent): Unit = e match {
-        case event: SparkListenerSQLExecutionEnd if event.qe != null =>
-          scans(event.qe.executedPlan).foreach { scan =>
-            if (scan.relation.location.rootPaths.exists(_.toUri.getPath == path)) {
-              val files = scan.metrics("numFiles").value
-              val bytes = scan.metrics("filesSize").value
-              if (files > 0 && bytes > 0) metrics.add((files, bytes))
-            }
-          }
-        case _ => ()
-      }
-    }
-    spark.sparkContext.addSparkListener(listener)
-    try {
-      run
-      spark.sparkContext.listenerBus.waitUntilEmpty(10000L)
-      Iterator.continually(metrics.poll()).takeWhile(_ != null).foldLeft((0L, 0L)) {
-        case ((files, bytes), (additionalFiles, additionalBytes)) =>
-          (files + additionalFiles, bytes + additionalBytes)
-      }
-    } finally spark.sparkContext.removeSparkListener(listener)
-  }
+  private def measure(head: Snapshot)(run: => Unit): (Long, Long) =
+    ParquetScanMetrics.measure(spark, head.deltaLog.dataPath)(run)
 
   it("reads one published data file rather than all 32 files to delete one row") {
     val query = "SELECT k, payload FROM rsb_cost_source"
-    val table = "rsb_cost_copy"
     sql("CREATE TABLE rsb_cost_source(k BIGINT, payload STRING) USING DELTA")
     sql("""INSERT INTO rsb_cost_source
           |SELECT id, sha2(CAST(id AS STRING), 256) FROM range(64)""".stripMargin)
-    sql(
-      s"CREATE TABLE $table(k BIGINT, payload STRING) USING DELTA " +
-        "TBLPROPERTIES ('delta.enableDeletionVectors'='true','delta.dataSkippingStatsColumns'='k'," +
-        "'delta.autoOptimize.optimizeWrite'='false','delta.autoOptimize.autoCompact'='false')"
-    )
-    sql(s"""INSERT INTO $table
-           |SELECT id, sha2(CAST(id AS STRING), 256) FROM range(0, 64, 1, 32)""".stripMargin)
-    adopt("rsb_cost_view", table, query)
-    val head = registered(table)
-    head.numOfFiles shouldBe 32L
-    val baseline = measure(head) { sql(s"SELECT sum(length(payload)) FROM $table").collect(); () }
-    baseline shouldBe ((head.numOfFiles, head.sizeInBytes))
+
+    def copy(table: String, owner: String, stats: String): Snapshot = {
+      sql(
+        s"CREATE TABLE $table(k BIGINT, payload STRING) USING DELTA " +
+          s"TBLPROPERTIES ('delta.enableDeletionVectors'='true',$stats," +
+          "'delta.autoOptimize.optimizeWrite'='false','delta.autoOptimize.autoCompact'='false')"
+      )
+      sql(s"""INSERT INTO $table
+             |SELECT id, sha2(CAST(id AS STRING), 256) FROM range(0, 64, 1, 32)""".stripMargin)
+      adopt(owner, table, query)
+      val head = registered(table)
+      head.numOfFiles shouldBe 32L
+      head
+    }
+
+    val unindexed     = "rsb_cost_unindexed"
+    val indexed       = "rsb_cost_indexed"
+    val unindexedHead = copy(unindexed, "rsb_cost_unindexed_view", "'delta.dataSkippingNumIndexedCols'='0'")
+    val indexedHead   = copy(indexed, "rsb_cost_indexed_view", "'delta.dataSkippingStatsColumns'='k'")
 
     sql("DELETE FROM rsb_cost_source WHERE k=17")
-    val reduced = measure(head) { refreshMv("rsb_cost_view") }
+    val baseline = measure(unindexedHead) { refreshMv("rsb_cost_unindexed_view") }
+    val reduced  = measure(indexedHead) { refreshMv("rsb_cost_indexed_view") }
+    info(s"One-row delete (files, bytes): unindexed=$baseline, indexed=$reduced")
+    baseline shouldBe ((unindexedHead.numOfFiles, unindexedHead.sizeInBytes))
     withClue(s"files and bytes read: baseline=$baseline, delete=$reduced: ") {
       reduced._1 shouldBe 1L
       reduced._2 should be > 0L
       reduced._2 should be < baseline._2 / 8
     }
-    assertMvCorrect(table, query)
+    assertMvCorrect(unindexed, query)
+    assertMvCorrect(indexed, query)
   }
 }
