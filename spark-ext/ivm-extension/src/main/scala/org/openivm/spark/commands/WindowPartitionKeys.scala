@@ -1235,6 +1235,9 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     private val shared                  = mutable.Map.empty[LogicalPlan, LogicalPlan]
     private def rows(plan: LogicalPlan) = StreamingDatasetAccess.ofRows(spark, filterProbes(plan))
 
+    def storedOwners(stored: DataFrame, keys: DataFrame): DataFrame =
+      rows(UnionRepairKeys.restrict(stored, keys).queryExecution.analyzed)
+
     /** The row count of a staged key set that is too large to broadcast and small enough to filter by. */
     private def filterable(keys: LogicalPlan): Option[Long] =
       if (!spark.sessionState.conf.runtimeFilterBloomFilterEnabled || broadcastable(keys)) None
@@ -5339,7 +5342,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
             )
             .map(rows =>
               planner.stage(
-                UnionRepairKeys.restrict(rows, keys),
+                planner.storedOwners(rows, keys),
                 s"${kind}_stored_rows",
                 measure = fresh.singleWriter && added.isEmpty
               )
@@ -5353,7 +5356,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
           val staged = planner.stage(numbered, "window_ordinal_suffix", forWrite = true)
           profile.appendStep("window_ordinal_suffix", s"prefix=$offset;rows=${staged.size}", 0L)
           staged -> tail
-        case None => fresh -> located.fold(UnionRepairKeys.restrict(stored, keys))(s => LocatedReplace.rows(s.rows))
+        case None => fresh -> located.fold(planner.storedOwners(stored, keys))(s => LocatedReplace.rows(s.rows))
       }
       // A fixed UNION member may share the leading key, but never the positive rank.
       val fields = ordinal.filter(_.hasConstant).fold(writeFields)(o => Seq(o.rank))
