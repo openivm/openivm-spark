@@ -2385,9 +2385,13 @@ null ID and reason. Result rows work with telemetry disabled; policies and
 resumption behavior are unchanged.
 
 An identical CDF-mode CREATE can also finish an initial load after a driver dies
-between its Delta commit and catalog publication. Before committing, OpenIVM
+between its Delta commit and catalog publication. Before each actual Delta
+commit attempt, after Delta's empty-write elision decision, OpenIVM
 durably records the declaration and execution settings, table identity, source
-cut, transaction identity, planned actions, and preceding commit hashes. A cold
+cut, transaction identity, final actions, and preceding commit hashes. Skipped
+writes create no proof. A conflict retry stages its actual commit version only
+after proving that preceding commits belong to the same CREATE; another
+statement's commit cannot become part of that proof. A cold
 retry of a non-reserved or already-certified load verifies that evidence and
 keeps the original rows, Delta ID and version,
 and input frontier; it does not rerun the query to choose another result.
@@ -2410,7 +2414,11 @@ with `OPENIVM_CREATE_NOT_ADOPTED`. A client query hash alone never replaces this
 proof. Older interrupted loads without the precommit proof retain their existing
 recovery restrictions.
 
-Initial-load proofs are published through a no-replace atomic rename. Abandoned
+Initial-load proofs are published through a no-replace atomic rename. Publishing
+identical bytes again is idempotent, including concurrent publishers and Delta
+commit retries. Different bytes refuse with `OPENIVM_CREATE_PROOF_CONFLICT`
+without replacing the winning proof or removing another writer's temporary.
+Abandoned
 temporary files or partial final proofs never authorize recovery: an incomplete
 final proof can fall back only to the exact matching durable precommit evidence.
 A complete mismatched final proof still refuses.
