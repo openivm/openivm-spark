@@ -2103,7 +2103,10 @@ emptying or unconditional DELETE, TRUNCATE, overwrite writes (including partitio
 overwrites and streaming complete mode), and REPLACE/CREATE OR REPLACE. It also
 refuses dropped columns and changes to existing types, including nested structs,
 arrays and maps. Appends, partial deletes/updates, maintenance and additive
-schema changes remain allowed. Enable the guard in every producer; it cannot
+schema changes remain allowed, with Delta's normal isolation for blind appends.
+Partial deletes and approved resets use whole-table serializable conflict detection:
+disjoint partial deletes must not jointly empty a retained input.
+Enable the guard in every producer; it cannot
 protect writes from other applications that have not enabled it.
 
 The typed `OPENIVM_RETAINED_INPUT_WRITE_REFUSED` condition (SQLSTATE `55000`)
