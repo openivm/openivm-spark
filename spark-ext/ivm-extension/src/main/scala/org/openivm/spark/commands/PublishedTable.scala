@@ -76,6 +76,9 @@ private[commands] object PublishedTable {
   def intendsDestination(meta: MvMetadata, path: String): Boolean =
     meta.properties.get(Location).contains(path)
 
+  def missingDestination(spark: SparkSession, meta: MvMetadata): Boolean =
+    meta.properties.contains(Table) && !MvCatalog.relationExists(spark, sqlIdent(sibling(spark, meta)))
+
   def changesDestination(meta: MvMetadata, next: Map[String, String]): Boolean =
     meta.properties.filter(kv => Options(kv._1)) != next.filter(kv => Options(kv._1))
 

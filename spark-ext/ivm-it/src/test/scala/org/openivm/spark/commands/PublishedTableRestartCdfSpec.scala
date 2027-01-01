@@ -19,8 +19,9 @@ private[commands] object PublishedTableStop {
     spark.sql(s"CREATE TABLE $input(k INT,v INT) USING DELTA TBLPROPERTIES ('delta.enableChangeDataFeed'='true')")
     spark.sql(s"INSERT INTO $input VALUES (1,10),(1,20),(2,30)")
     val unfinished = args(2).startsWith("finalize")
+    val fresh      = args(2) == "fresh-after"
     val takeover =
-      if (unfinished) ""
+      if (unfinished || fresh) ""
       else {
         spark.sql(s"CREATE TABLE $out USING DELTA AS $query")
         val initial = snapshot(spark)
@@ -30,7 +31,8 @@ private[commands] object PublishedTableStop {
     val policy = if (args(2) == "finalize-auto") "AUTO" else "INCREMENTAL STRICT"
     val ddl =
       s"CREATE MATERIALIZED VIEW IF NOT EXISTS $view TBLPROPERTIES " +
-        s"('openivm.publish.table'='pub_stop_output'$takeover) REFRESH POLICY $policy AS $query"
+        s"('openivm.publish.table'='pub_stop_output'$takeover, " +
+        s"'${MaterializedViewLifecycle.QueryHashKey}'='${RetypeStopRestart.Hash}') REFRESH POLICY $policy AS $query"
     Files.write(root.resolve("ddl"), ddl.getBytes("UTF-8"))
     val refresh = args(1) == "refresh"
     if (refresh) {
@@ -50,7 +52,7 @@ private[commands] object PublishedTableStop {
       Runtime.getRuntime.halt(73)
     }
     CommandConcurrencyInjection.withPublicationPoint(committed =>
-      if (committed == (args(2) == "after")) Runtime.getRuntime.halt(73)
+      if (committed == args(2).endsWith("after")) Runtime.getRuntime.halt(73)
     ) {
       spark.sql(if (refresh) s"REFRESH MATERIALIZED VIEW $view" else ddl).collect()
     }
@@ -115,6 +117,41 @@ class PublishedTableRestartCdfSpec extends RetypeStopRestartScenarios(backing = 
   }
 
   import PublishedTableStop._
+  it("routes an interrupted first publication through CREATE") {
+    val root = Files.createTempDirectory(Paths.get("target").toAbsolutePath, "pub-missing-")
+    stopDriver(root, "org.openivm.spark.commands.PublishedTableStop", "create", "fresh-after")
+    StateSyncWriterLeaseSpec.awaitExpiry(root.resolve("sync"))
+    val spark = RetypeStopRestart.start(root, 1)
+    try {
+      val probe   = s"SHOW OPENIVM REFRESH ELIGIBILITY $view EXPECT QUERY HASH '${RetypeStopRestart.Hash}'"
+      val missing = spark.sql(probe).head()
+      missing.getAs[String]("status") shouldBe "lifecycle_required"
+      missing.getAs[String]("reason") shouldBe "public_relation_missing"
+      MvCatalog.relationExists(spark, out) shouldBe false
+      spark.sql(new String(Files.readAllBytes(root.resolve("ddl")), "UTF-8")).collect()
+      val ready = spark.sql(probe).head()
+      ready.getAs[String]("status") shouldBe "eligible"
+      val refresh =
+        s"REFRESH MATERIALIZED VIEW $view EXPECT QUERY HASH '${RetypeStopRestart.Hash}' " +
+          s"EXPECT TABLE ID '${ready.getAs[String]("target_table_id")}' IF EXISTS"
+      def parity(): Unit = {
+        val actual   = spark.table(out)
+        val expected = spark.sql(query)
+        actual.exceptAll(expected).count() shouldBe 0L
+        expected.exceptAll(actual).count() shouldBe 0L
+      }
+      parity()
+      spark.sql(refresh).collect()
+      parity()
+      spark.sql(s"INSERT INTO $input VALUES (3,15),(4,10)")
+      spark.sql(refresh).head().getAs[String]("outcome") shouldBe "incremental_executed"
+      parity()
+    } finally {
+      spark.stop()
+      SparkSession.clearActiveSession()
+      SparkSession.clearDefaultSession()
+    }
+  }
   Seq(
     "create"  -> "before",
     "create"  -> "after",
