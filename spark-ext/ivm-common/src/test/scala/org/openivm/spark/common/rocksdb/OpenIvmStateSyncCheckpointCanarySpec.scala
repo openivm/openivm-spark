@@ -1227,7 +1227,8 @@ class OpenIvmStateSyncCheckpointCanarySpec extends AnyFunSpec with BeforeAndAfte
             .iterator()
             .asScala
             .filter(_.getFileName.toString.endsWith(".jsonl"))
-            .map(path => json.readTree(path.toFile).path("state_sync"))
+            .flatMap(path => Files.readAllLines(path).asScala)
+            .map(line => json.readTree(line).path("state_sync"))
             .toVector
         finally files.close()
       val requests = evidence.flatMap(_.path("requests").elements().asScala)

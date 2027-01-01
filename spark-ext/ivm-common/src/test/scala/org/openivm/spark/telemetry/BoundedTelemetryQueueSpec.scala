@@ -51,7 +51,7 @@ class BoundedTelemetryQueueSpec extends AnyFunSpec with Matchers {
       val entered = new CountDownLatch(1)
       val release = new CountDownLatch(1)
       val writer = new BoundedTelemetryQueue.Writer {
-        override def record(line: String): Unit = {
+        override def records(jsonl: String): Unit = {
           entered.countDown()
           release.await()
           throw new IllegalStateException("unavailable")
@@ -59,7 +59,7 @@ class BoundedTelemetryQueueSpec extends AnyFunSpec with Matchers {
         override def manifest(value: String): Unit = ()
       }
       val other = new BoundedTelemetryQueue.Writer {
-        override def record(line: String): Unit    = ()
+        override def records(jsonl: String): Unit  = ()
         override def manifest(value: String): Unit = ()
       }
       val conf = new Configuration(false)
@@ -98,7 +98,7 @@ class BoundedTelemetryQueueSpec extends AnyFunSpec with Matchers {
       val perThread = 1000
       val received  = ConcurrentHashMap.newKeySet[String]()
       val writer = new BoundedTelemetryQueue.Writer {
-        override def record(line: String): Unit    = { received.add(line); () }
+        override def records(jsonl: String): Unit  = { jsonl.split("\n").foreach(received.add); () }
         override def manifest(value: String): Unit = ()
       }
       val q       = new BoundedTelemetryQueue(producers * perThread, 100, writer)
@@ -133,9 +133,52 @@ class BoundedTelemetryQueueSpec extends AnyFunSpec with Matchers {
       }
     }
 
+    it("commits queued JSON lines together and accounts for malformed records and failed batches per sink") {
+      val entered = new CountDownLatch(1)
+      val release = new CountDownLatch(1)
+      val writes  = scala.collection.mutable.ArrayBuffer.empty[String]
+      val local = new BoundedTelemetryQueue.Writer {
+        override def records(jsonl: String): Unit = {
+          writes += jsonl
+          entered.countDown()
+          release.await()
+        }
+        override def manifest(value: String): Unit = ()
+      }
+      val cloud = new BoundedTelemetryQueue.Writer {
+        override def records(jsonl: String): Unit  = if (jsonl.contains("id")) throw new IllegalStateException()
+        override def manifest(value: String): Unit = ()
+      }
+      val conf = new Configuration(false)
+      val q = new BoundedTelemetryQueue(
+        3,
+        100,
+        local,
+        Some(BoundedTelemetryQueue.Destination("file:/local", conf)),
+        Seq(cloud -> BoundedTelemetryQueue.Destination("abfss://fs@account/path", conf))
+      )
+      try {
+        q.offer("{}") shouldBe true
+        entered.await(10, TimeUnit.SECONDS) shouldBe true
+        q.offer("""{"id":1}""") shouldBe true
+        q.offer("not json") shouldBe true
+        q.offer("""OPENIVM_EXECUTION_SPAN {"id":2}""") shouldBe true
+      } finally {
+        release.countDown()
+        q.shutdown(10000) shouldBe true
+      }
+      writes.toList shouldBe List("{}\n", "{\"id\":1}\n{\"id\":2}\n")
+      val h = q.health
+      h.published shouldBe 1L
+      h.exportFailures shouldBe 3L
+      h.destinations("local").published shouldBe 3L
+      h.destinations("local").exportFailures shouldBe 1L
+      h.destinations("abfss").exportFailures shouldBe 3L
+    }
+
     it("counts malformed JSON and a failed manifest without exposing exception content") {
       val writer = new BoundedTelemetryQueue.Writer {
-        override def record(line: String): Unit    = fail("invalid JSON was published")
+        override def records(jsonl: String): Unit  = fail("invalid JSON was published")
         override def manifest(value: String): Unit = throw new IllegalStateException("secret")
       }
 
@@ -152,7 +195,7 @@ class BoundedTelemetryQueueSpec extends AnyFunSpec with Matchers {
       val entered = new CountDownLatch(1)
       val release = new CountDownLatch(1)
       val writer = new BoundedTelemetryQueue.Writer {
-        override def record(line: String): Unit    = { entered.countDown(); release.await(); () }
+        override def records(jsonl: String): Unit  = { entered.countDown(); release.await(); () }
         override def manifest(value: String): Unit = ()
       }
       val q = new BoundedTelemetryQueue(2, 100, writer)
@@ -209,7 +252,7 @@ class BoundedTelemetryQueueSpec extends AnyFunSpec with Matchers {
       val entered = new CountDownLatch(1)
       val release = new CountDownLatch(1)
       val writer = new BoundedTelemetryQueue.Writer {
-        override def record(line: String): Unit    = { entered.countDown(); release.await(); () }
+        override def records(jsonl: String): Unit  = { entered.countDown(); release.await(); () }
         override def manifest(value: String): Unit = ()
       }
       val conf = new Configuration(false)
@@ -243,11 +286,11 @@ class BoundedTelemetryQueueSpec extends AnyFunSpec with Matchers {
     it("exports to both destinations independently and reports partial failures in the manifest") {
       var cloudManifest = ""
       val failedLocal = new BoundedTelemetryQueue.Writer {
-        override def record(line: String): Unit    = throw new IllegalStateException("local unavailable")
+        override def records(jsonl: String): Unit  = throw new IllegalStateException("local unavailable")
         override def manifest(value: String): Unit = throw new IllegalStateException("local unavailable")
       }
       val cloud = new BoundedTelemetryQueue.Writer {
-        override def record(line: String): Unit    = ()
+        override def records(jsonl: String): Unit  = ()
         override def manifest(value: String): Unit = { cloudManifest = value }
       }
       val conf = new Configuration(false)
@@ -298,11 +341,11 @@ class BoundedTelemetryQueueSpec extends AnyFunSpec with Matchers {
       }
       gauge("configuration_failures") shouldBe before + 1L
       val local = new BoundedTelemetryQueue.Writer {
-        override def record(line: String): Unit    = ()
+        override def records(jsonl: String): Unit  = ()
         override def manifest(value: String): Unit = ()
       }
       val cloud = new BoundedTelemetryQueue.Writer {
-        override def record(line: String): Unit    = throw new IllegalStateException("unavailable")
+        override def records(jsonl: String): Unit  = throw new IllegalStateException("unavailable")
         override def manifest(value: String): Unit = ()
       }
       val conf = new Configuration(false)

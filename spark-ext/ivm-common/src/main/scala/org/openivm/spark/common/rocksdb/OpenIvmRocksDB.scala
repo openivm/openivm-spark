@@ -1620,15 +1620,34 @@ final class OpenIvmRocksDB(
       } finally batch.close()
     }
 
-  /** Drops every row of `columnFamily` below `endKey` with one range tombstone, then compacts the family so the rows
-    * leave its files. Like [[appendUnsynced]] this skips the logical-transaction undo log and the manifest version, so
+  /** Drops rows below the age cutoff or outside the newest `maxBytes` with one range tombstone, then compacts
+    * the family so the rows leave its files. Like [[appendUnsynced]] this skips the logical-transaction undo log and the manifest version, so
     * it is only for diagnostic rows that age out, for which either outcome of a crash is fine. Returns whether any
-    * row was below `endKey`.
+    * row was removed. Zero bytes disables the size limit.
     */
-  private[common] def expireUnsynced(columnFamily: String, endKey: Array[Byte]): Boolean =
+  private[common] def expireUnsynced(columnFamily: String, ageCutoff: Array[Byte], maxBytes: Long): Boolean =
     withNativeHandle("expire_unsynced") {
       val handle = cf(columnFamily)
-      val first  = dbHandle.newIterator(handle)
+      // Both histories sort by timestamp. Keep the newest suffix that fits; probe lengths without copying SQL.
+      val endKey =
+        if (maxBytes <= 0L) ageCutoff
+        else {
+          val it = dbHandle.newIterator(handle)
+          try {
+            val probe     = ByteBuffer.allocate(0)
+            var remaining = maxBytes
+            it.seekToLast()
+            while (it.isValid && remaining >= 0L) {
+              remaining -= it.key(probe).toLong + it.value(probe).toLong
+              if (remaining >= 0L) it.prev()
+            }
+            it.status()
+            // Appending NUL is the least exclusive bound that also removes the over-budget row itself.
+            if (it.isValid && java.util.Arrays.compareUnsigned(it.key(), ageCutoff) >= 0) it.key() :+ 0.toByte
+            else ageCutoff
+          } finally it.close()
+        }
+      val first = dbHandle.newIterator(handle)
       val expired =
         try {
           first.seekToFirst()
@@ -2043,7 +2062,14 @@ final class OpenIvmRocksDB(
   }
 
   def compactRange(): Unit = withNativeHandle("compact_range") {
-    dbHandle.compactRange()
+    compactAllFamilies()
+  }
+
+  private def compactAllFamilies(): Unit = {
+    val options = new CompactRangeOptions()
+      .setBottommostLevelCompaction(CompactRangeOptions.BottommostLevelCompaction.kForceOptimized)
+    try columnFamilyHandles.values.foreach(handle => dbHandle.compactRange(handle, null, null, options))
+    finally options.close()
     compactCalls.incrementAndGet()
     ()
   }
@@ -2057,13 +2083,7 @@ final class OpenIvmRocksDB(
     withNativeHandle("compact_small_tables") {
       val files = dbHandle.getLiveFilesMetaData.asScala
       val small = files.size > minFiles && files.iterator.map(_.size).sum < smallBytes * files.size
-      if (small) {
-        val options = new CompactRangeOptions()
-          .setBottommostLevelCompaction(CompactRangeOptions.BottommostLevelCompaction.kForceOptimized)
-        try columnFamilyHandles.values.foreach(handle => dbHandle.compactRange(handle, null, null, options))
-        finally options.close()
-        compactCalls.incrementAndGet()
-      }
+      if (small) compactAllFamilies()
       small
     }
 

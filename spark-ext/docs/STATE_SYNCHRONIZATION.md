@@ -673,6 +673,21 @@ except the `refresh_evidence` row of each view's latest command, which it keeps
 until the view is dropped so that `VERIFY MATERIALIZED VIEW` can check its
 current version.
 
+V2 pays for that entire retained history on **every** publication and cold
+restore. V3 can reuse unchanged files when publishing, but still restores the
+whole generation. Turning off refresh profiling does not stop query logging
+from recording evidence. To trade historical coverage for smaller snapshots,
+set `spark.openivm.diagnostics.historyMaxBytes` (for example `16m`; default
+`0`, no size limit). At its first write and at most hourly on later writes,
+**each** durable history store keeps the newest rows that fit that many
+uncompressed encoded key/value bytes, subject also to its age retention.
+Rows are never truncated. A single oversized row and everything older leave
+the history. This is a sweep target, not a ZIP-size limit: writes between
+sweeps, the latest receipt per view, unreleased query-log exports and other
+stores are outside the budget. Existing snapshots remain unchanged. Leave the
+budget unset for a complete age-based history, or export diagnostics before
+relying on them for a longer period.
+
 ### Asynchronous publication
 
 With `spark.openivm.stateSync.async.enabled=true` (the default), CREATE, REFRESH
