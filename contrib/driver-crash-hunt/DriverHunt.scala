@@ -169,9 +169,10 @@ object DriverHunt {
         val source = "hunt_inputs.precommit_source"
         val name = "default.precommit_mv"
         val query = s"SELECT v FROM $source WHERE ok"
+        val policySql = if (faultPoint == "STRICT") "INCREMENTAL STRICT" else "AUTO"
         val ddl = s"CREATE MATERIALIZED VIEW IF NOT EXISTS $name " +
           s"TBLPROPERTIES ('$hashProperty'='${queryHash(query)}') " +
-          s"REFRESH POLICY INCREMENTAL $faultPoint AS $query"
+          s"REFRESH POLICY $policySql AS $query"
         if (mode == "precommit-seed") {
           sql(s, s"CREATE DATABASE hunt_inputs LOCATION '${root.resolve("inputs")}'")
           sql(s, s"CREATE TABLE $source (v INT, ok BOOLEAN) USING DELTA " +
@@ -182,7 +183,11 @@ object DriverHunt {
           System.setProperty("hunt.createTarget",
             root.resolve("warehouse/_ivm/views/default/precommit_mv").toString)
           System.setProperty("hunt.armed", "true")
-          ensureDeclaration(s, name, query, ddl, "materialization")
+          if (System.getProperty("hunt.fault") == "create-committed-kill") {
+            CommandConcurrencyInjection.withAfterCreateDataWrite(pause("committed_create_control")) {
+              ensureDeclaration(s, name, query, ddl, "materialization")
+            }
+          } else ensureDeclaration(s, name, query, ddl, "materialization")
           compare(s, name, query)
         } else {
           probe(s, name, query, "cold_initial_before_model_commands")

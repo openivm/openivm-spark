@@ -185,21 +185,23 @@ def main():
         return driver(root, epoch, mode, a.build, a.line, seed, a.format, a.views, a.threads, kill, fault,
                       recovery_route=a.recovery_route)
     if a.action == "precommit":
+        committed_control = a.operation_fault == "committed-control"
         for n in range(a.rounds):
             case = root / f"{a.seed+n}-{a.policy}"
             if case.exists():
                 raise RuntimeError(f"Existing case requires reconciliation: {case}")
             for epoch, mode in enumerate(["precommit-seed", "precommit-write", "precommit-recover"]):
                 receipt = driver(case, epoch, mode, a.build, a.line, a.seed+n, a.format, 1, 2,
-                                 "fault" if epoch == 1 else "none",
-                                 fault="create-precommit-kill" if epoch == 1 else "none",
+                                 ("barrier" if committed_control else "fault") if epoch == 1 else "none",
+                                 fault=("create-committed-kill" if committed_control else
+                                        "create-precommit-kill") if epoch == 1 else "none",
                                  operation_fault=a.policy, recovery_route="probe")
                 if epoch == 1:
                     assert receipt.get("killed"), receipt
                     target = case / "warehouse/_ivm/views/default/precommit_mv"
                     files = list(target.rglob("*"))
                     assert any(p.suffix == ".parquet" and p.stat().st_size > 0 for p in files)
-                    assert not list((target / "_delta_log").glob("*.json"))
+                    assert bool(list((target / "_delta_log").glob("*.json"))) == committed_control
                     (case / "uncommitted-files.json").write_text(json.dumps([
                         {"path": str(p.relative_to(target)), "bytes": p.stat().st_size,
                          "sha256": hashlib.sha256(p.read_bytes()).hexdigest()}
@@ -209,6 +211,7 @@ def main():
                     assert receipt["exit"] == 0, receipt
             events = [json.loads(e) for e in (case / "events-2.jsonl").read_text().splitlines()]
             result = {"seed": a.seed+n, "build": a.build, "line": a.line, "policy": a.policy,
+                      "boundary": "after-commit" if committed_control else "before-commit",
                       "attempts": [e["detail"] for e in events if e["kind"] == "recovery_attempt"]}
             assert len(result["attempts"]) == 5, result
             (case / "summary.json").write_text(json.dumps(result, indent=2))
