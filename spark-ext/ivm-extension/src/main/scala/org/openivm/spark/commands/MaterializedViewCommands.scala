@@ -7331,9 +7331,9 @@ case class CreateMaterializedViewCommand(
     // Delta identity of the backing table this operation actually wrote, used
     // to prove the catalog registration resolved to that exact table.
     var writtenDataTableId: Option[String] = None
-    var createReceipt                      = stagedRecovery
+    var createReceipt                      = stagedRecovery.filter(_ => preexistingDeltaPath)
     val receiptToken =
-      if (stagedRecovery.isDefined)
+      if (createReceipt.isDefined)
         existingLoad.get.metadata.configuration(CreateCommitReceipt.TokenKey)
       else createWriteToken
     def verifyWrittenCommit(): Unit =
