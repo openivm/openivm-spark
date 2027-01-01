@@ -2947,7 +2947,10 @@ resolved Delta source by physical identity, even through an alias or path.
 ### Interrupted CREATE
 
 After an interrupted first CREATE, let the unchanged statement finish once,
-then change the SQL.
+then change the SQL. To discard the interrupted view instead, make sure that
+no run can still resume it, drop its leftover managed relations
+(`DROP VIEW <name>` if it exists, then `DROP TABLE <name>` or
+`DROP TABLE <name>__ivm_data`), and create it with the new SQL.
 
 If a CDF CREATE stopped after installing its public view but before registering the materialized view,
 repeat the identical `CREATE MATERIALIZED VIEW IF NOT EXISTS`. The retry keeps the public view only if
