@@ -1356,13 +1356,16 @@ GROUP BY s.region_id, r.label;
 
 `log` reads affected Delta files, including deletion vectors. `cdf` requires
 an enabled change feed and reads bounded ranges. Delta's standard CDF text
-decoding can replace malformed UTF-8. A non-skipping, single-source
-projection that copies a `STRING` column or filters on it, or an aggregate
-that groups by a `STRING` column, can instead preserve the original bytes
-on both change images and in the corresponding intercept cascade. This
-applies to supported, non-clocked scalar results without joins. A derived
-expression such as `hex(s)` alone does not select this path. Retained
-appends keep their existing decoder.
+decoding can replace malformed UTF-8. Supported non-skipping projections,
+DISTINCT and grouping keys preserve text in Catalyst until their expressions
+have been evaluated, including map/array elements, struct fields, substring,
+JSON functions, concatenation, CASE and BINARY-to-STRING casts. Supported
+UNION arms use the same exact-text path even when they share one source.
+The existing deterministic-expression, result-type and historical-state
+proofs still apply; unsupported shapes keep their existing refusal or
+recovery decisions rather than bypassing those proofs. Change images and
+their intercept cascades retain the original bytes. Retained appends keep
+their existing decoder.
 
 Single-source CDF windows partitioned by `STRING` also use the original
 bytes to identify changed partitions. Clocked event windows and ranked
