@@ -130,11 +130,15 @@ class SubscriptionRefreshFullCdfSpec extends IvmParitySpecBase("subscription-ref
     create(mv, sums(src, Log))
     sql(s"CREATE OR REPLACE TABLE $src (id INT, g STRING, x BIGINT) USING DELTA")
     sql(s"INSERT INTO $src VALUES (1, 'a', 1), (2, 'b', 20000000000)")
+    val before    = meta(mv) -> mvDataVersion(mv)
     val refreshed = intercept[Exception](refresh(mv)).getMessage
     withClue(s"$refreshed: ") {
       refreshed should include(s"DROP MATERIALIZED VIEW")
       refreshed should include("CREATE it again")
+      refreshed should not include "RESUME INPUTS"
+      refreshed should include("changed from INT to BIGINT")
     }
+    (meta(mv) -> mvDataVersion(mv)) shouldBe before
     refusesFull(mv, s"$mv` and CREATE it again")
     rebuilt(mv, src, sums(src, Log))
   }

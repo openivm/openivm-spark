@@ -20,7 +20,8 @@ import org.openivm.spark.common.{
   DeltaTableVersion,
   MvCatalog,
   MvMetadata,
-  OpenIvmCreateNotAdoptedException
+  OpenIvmCreateNotAdoptedException,
+  OpenIvmCreateProofConflictException
 }
 import org.openivm.spark.common.rocksdb.StateSyncWriterLeaseSpec
 import org.scalatest.funspec.AnyFunSpec
@@ -299,7 +300,7 @@ class CreateProofPublicationSpec extends AnyFunSpec with Matchers {
       val fault    = new Fault(target)
       var promoted = false
       watching(fault) {
-        intercept[IOException] {
+        intercept[OpenIvmCreateProofConflictException] {
           CreateRecoveryProof.withPublicationHook { (destination, completed) =>
             destination shouldBe path
             if (completed) promoted = true
@@ -313,7 +314,7 @@ class CreateProofPublicationSpec extends AnyFunSpec with Matchers {
           } {
             CreateRecoveryProof.write(spark, path, loser)
           }
-        }
+        }.condition shouldBe "OPENIVM_CREATE_PROOF_CONFLICT"
       }
       promoted shouldBe false
       fault.finalOpens shouldBe 0
@@ -321,10 +322,48 @@ class CreateProofPublicationSpec extends AnyFunSpec with Matchers {
       read(spark, path).toSeq shouldBe winner.toSeq
       read(spark, unrelated).toSeq shouldBe loser.take(17).toSeq
       entries(spark, folder) shouldBe Set(finalName, ".other-writer.tmp")
-      intercept[IOException](CreateRecoveryProof.write(spark, path, loser))
+      intercept[OpenIvmCreateProofConflictException](
+        CreateRecoveryProof.write(spark, path, loser)
+      ).location shouldBe path.toString
       read(spark, path).toSeq shouldBe winner.toSeq
       CreateRecoveryProof.write(spark, path, loser, overwrite = true)
       read(spark, path).toSeq shouldBe loser.toSeq
+      entries(spark, folder) shouldBe Set(finalName, ".other-writer.tmp")
+    }
+  }
+
+  it("accepts identical no-replace publishers and repeated publication without leaving their temporaries") {
+    val directory = root("identical-race")
+    session(directory) { spark =>
+      val folder    = Files.createDirectories(directory.resolve("proofs"))
+      val target    = folder.resolve(finalName)
+      val path      = new HadoopPath(target.toString)
+      val digest    = ("a" * 64).getBytes(UTF_8)
+      val unrelated = new HadoopPath(folder.resolve(".other-writer.tmp").toString)
+      replace(spark, unrelated, digest.take(17))
+      val fault    = new Fault(target)
+      var promoted = false
+      watching(fault) {
+        CreateRecoveryProof.withPublicationHook { (destination, completed) =>
+          destination shouldBe path
+          if (completed) promoted = true
+          else {
+            Files.exists(target) shouldBe false
+            read(spark, new HadoopPath(fault.temporaries.last.toString)).toSeq shouldBe digest.toSeq
+            CreateRecoveryProof.withPublicationHook((_, _) => ()) {
+              CreateRecoveryProof.write(spark, path, digest)
+            }
+          }
+        } {
+          CreateRecoveryProof.write(spark, path, digest)
+        }
+        CreateRecoveryProof.write(spark, path, digest)
+      }
+      promoted shouldBe true
+      fault.finalOpens shouldBe 0
+      fault.temporaries.distinct.size shouldBe 3
+      read(spark, path).toSeq shouldBe digest.toSeq
+      read(spark, unrelated).toSeq shouldBe digest.take(17).toSeq
       entries(spark, folder) shouldBe Set(finalName, ".other-writer.tmp")
     }
   }
