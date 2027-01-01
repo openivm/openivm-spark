@@ -98,8 +98,10 @@ For moving-source cutovers, use `'openivm.publish.replace'='true'` instead of
 `openivm.publish.takeover` or `openivm.publish.previous`. This permanent opt-in
 atomically reconciles the destination's exact row multiset to the accepted MV
 cut, without a captured UUID/version, preserving its current identity, path and
-catalog registration. Subsequent REFRESH or identical CREATE IF NOT EXISTS also
-repairs foreign writes/rebuilds; CREATE alone does not refresh the retained MV.
+catalog registration. Subsequent REFRESH repairs foreign writes/rebuilds.
+An identical CREATE IF NOT EXISTS on a previously published view leaves foreign
+destination rows untouched until REFRESH; first CREATE and interrupted first-publication
+retries still publish the new view's own snapshot.
 Each takeover records `openivm.publication.originalVersion` for Delta RESTORE
 (subject to retention) and `openivm.publication.reason=replace_takeover`.
 A concurrent destination change refuses the commit. Schema/type/location checks
