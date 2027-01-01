@@ -161,7 +161,8 @@ private[commands] object SubscriptionSchemaChange {
     val starts = byName.map { case (k, e) => k -> e.get("version").asLong() }
     val start  = starts(name)
     if (projection && (entries.size != 1 || names.toSet != read(name))) refuse(None)
-    val captured   = CdfCreateSnapshots.capture(spark, meta.sourceTables, schemas, Nil, query)
+    val captured = CdfCreateSnapshots.capture(spark, meta.sourceTables, schemas, Nil, query)
+    SourceHistory.requireMarked(spark, meta, captured)
     val target     = DeltaLog.forTable(spark, new Path(meta.location))
     val head       = target.update()
     val recovering = committed(meta, head)
@@ -446,7 +447,7 @@ private[commands] object SubscriptionSchemaChange {
     )
     spark.catalog.refreshTable(MvCommandHelper.sqlIdent(meta.name))
     DeltaInputRefresh
-      .result(changed, cut, after.version, encoded, clock, "incremental_executed", Some(Step), scope)
+      .result(spark, changed, cut, after.version, encoded, clock, "incremental_executed", Some(Step), scope)
       .copy(recovered = recovering && captured.versions != ends)
   }
 

@@ -863,6 +863,7 @@ private[commands] object DeltaInputRefresh extends Logging {
   }
 
   private[commands] def result(
+      spark: SparkSession,
       meta: MvMetadata,
       cut: CdfCreateSnapshots.Captured,
       version: Long,
@@ -887,7 +888,8 @@ private[commands] object DeltaInputRefresh extends Logging {
     // identity the input had when the view subscribed.
     val adopted = CdfCreateSnapshots.adopt(meta.properties, tableIds(encoded))
     val props =
-      meta.properties ++ progress ++ Map(Property -> encoded, ClockedCdf.Property -> clock) ++ adopted ++ scope.replaced
+      meta.properties ++ progress ++ Map(Property -> encoded, ClockedCdf.Property -> clock) ++ adopted ++
+        scope.replaced ++ SourceHistory.record(spark, cut)
     Result(meta.copy(lastVersion = version, properties = props), cut, intervals, outcome, reason)
   }
 
@@ -939,7 +941,8 @@ private[commands] object DeltaInputRefresh extends Logging {
     val pinned  = aligned(CdfCreateSnapshots.capture(spark, sources, schemas, Nil, program.plan.frozen))
     DeltaInputPlan.validate(spark, expectedScope, Some(DeltaInputs.currentScope(spark, meta, query, pinned)))
     val positions = meta.changeWatermarks.collect { case (name, ChangeWatermark.DeltaVersion(v)) => name -> v }
-    val winner    = LatestDistinctSnapshot.textSource(program.plan)
+    SourceHistory.requireMarked(spark, meta, pinned)
+    val winner = LatestDistinctSnapshot.textSource(program.plan)
     Some(ReviewedCut(pinned, DeltaInputs.checkResets(spark, meta, query, pinned, positions, winner, profile, resume)))
   }
 
@@ -1207,6 +1210,7 @@ private[commands] object DeltaInputRefresh extends Logging {
       CommandConcurrencyInjection.maybePauseBeforeRefreshCapture()
       aligned(CdfCreateSnapshots.capture(spark, sources, schemas, Nil, program.plan.frozen))
     }
+    SourceHistory.requireMarked(spark, meta, pinned)
     // A whole-table replacement since the last refresh resets its input, so no proof of the rows it replaced applies.
     val replaced = {
       val recorded = tableIds(meta.properties(Property))
@@ -1421,7 +1425,7 @@ private[commands] object DeltaInputRefresh extends Logging {
                 else if (pending.path(Recovery).asText() == RefreshCostGuard.Reason) Full -> RefreshCostGuard.Reason
                 else if (reason == Reset) Repair -> reason
                 else "incremental_executed"      -> reason
-              return result(meta, restored, base, restoredCut, clock, outcome, Some(decision), scope)
+              return result(spark, meta, restored, base, restoredCut, clock, outcome, Some(decision), scope)
                 .copy(exactText = exactOutput, recovered = recovered.nonEmpty)
             }
           } catch {
@@ -1614,6 +1618,7 @@ private[commands] object DeltaInputRefresh extends Logging {
       scope.verifyRoots(spark)
       return finishQuiet(
         result(
+          spark,
           meta,
           committed,
           base,
@@ -1827,7 +1832,7 @@ private[commands] object DeltaInputRefresh extends Logging {
               else if (cut.skipped) "skip_change_commits"
               else "maintenance_only"
             )
-        val completed = result(meta, cut.pinned, base, cut.encoded, clock, outcome, reason, scope)
+        val completed = result(spark, meta, cut.pinned, base, cut.encoded, clock, outcome, reason, scope)
         finishQuiet(completed, recoveryFree = cut.recoveryReason.isEmpty)
       case update: ClockedCdf.Update =>
         val ready = target.update()
@@ -1877,7 +1882,7 @@ private[commands] object DeltaInputRefresh extends Logging {
               meta.properties ++ ExactTextCdf.clockWindowRows(spark, meta, tableId, after.version, clock)
             )
           else meta
-        result(nextMeta, cut.pinned, after.version, cut.encoded, clock, outcome, reason, scope)
+        result(spark, nextMeta, cut.pinned, after.version, cut.encoded, clock, outcome, reason, scope)
     }
     exact.foreach(_.remember(completed.meta.lastVersion))
     // A quiet subscription need not read the target, but cannot certify it for the next active cut.

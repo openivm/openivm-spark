@@ -75,7 +75,8 @@ final class CdfChangePropagation extends ChangePropagation {
       resolved: Map[String, CdfChangePropagation.ResolvedSource],
       onRead: (String, Snapshot) => Unit = (_, _) => (),
       requireCommittedCut: Boolean = false,
-      replayFromCommittedCut: Boolean = false
+      replayFromCommittedCut: Boolean = false,
+      replacedHistory: (String, Snapshot, Long) => Boolean = (_, _, _) => false
   ): (Seq[ChangeBatch], Map[String, Long]) = {
     val live  = CdfWatermarkCatalog.getAll(spark, viewName, sources)
     val saved = persisted.collect { case (source, ChangeWatermark.DeltaVersion(v)) => source -> v }
@@ -88,11 +89,11 @@ final class CdfChangePropagation extends ChangePropagation {
       throw new IllegalStateException("INCREMENTAL STRICT CDF watermark disagrees with the committed source cut")
     val logs = DeltaTableVersion.catalogLogs(spark, sources.filterNot(resolved.contains))
     val pending = sources.distinct.flatMap { src =>
-      val currentOpt = resolved.get(src).map(_.version).orElse {
+      val snapshot = resolved.get(src).map(s => StatementSnapshots.at(s.log, s.version)).orElse {
         DeltaTableVersion.currentSnapshotOption(spark, src, logs.get(src), statement = true).map { snapshot =>
           // Even a quiet input can supply the current side of another source's signed join term.
           onRead(src, snapshot)
-          snapshot.version
+          snapshot
         }
       }
       // Older mixed-pin refreshes advanced only the secondary on a skip. Recheck
@@ -100,7 +101,9 @@ final class CdfChangePropagation extends ChangePropagation {
       val from =
         if (replayFromCommittedCut) saved.getOrElse(src, CdfChangeBatch.NoBaseline)
         else (live.get(src).toSeq ++ saved.get(src)).reduceOption(_ max _).getOrElse(CdfChangeBatch.NoBaseline)
-      if (requireCommittedCut && currentOpt.forall(_ < from))
+      val replaced   = snapshot.exists(replacedHistory(src, _, from))
+      val currentOpt = snapshot.map(_.version)
+      if (!replaced && requireCommittedCut && currentOpt.forall(_ < from))
         throw new IllegalStateException("INCREMENTAL STRICT cannot verify the committed CDF watermark")
       currentOpt.flatMap { cur =>
         if (cur > from) Some(CdfChangeBatch(src, startVersionExclusive = from, endVersionInclusive = cur))
