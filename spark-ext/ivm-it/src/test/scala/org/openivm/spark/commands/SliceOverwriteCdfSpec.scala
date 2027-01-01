@@ -7,6 +7,7 @@ import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, V2WriteCommand}
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.execution.{LogicalRDD, QueryExecution}
 import org.apache.spark.sql.execution.datasources.SaveIntoDataSourceCommand
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.util.QueryExecutionListener
 import org.openivm.spark.common.DeltaTableVersion
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
@@ -131,6 +132,20 @@ class SliceOverwriteCdfSpec extends IvmParitySpecBase("slice-overwrite-cdf") wit
     spark.table("soc_t").count() shouldBe 64L
   }
 
+  it("evaluates only the columns the readers of a shared CTE read") {
+    spark.sql(
+      "CREATE TABLE sou_src USING DELTA AS SELECT id AS k, concat('v', CAST(id AS STRING)) AS v FROM range(100)"
+    )
+    spark.sql("CREATE TABLE sou_t (k BIGINT, v STRING) USING DELTA")
+    val query =
+      """WITH joined AS (SELECT a.k, a.v, CAST(a.v AS INT) AS unused FROM sou_src a JOIN sou_src b ON a.k = b.k)
+        |SELECT k, v FROM joined WHERE k < 50 UNION ALL SELECT k, v FROM joined WHERE k >= 50""".stripMargin
+    val ansi = SQLConf.ANSI_ENABLED.key
+    spark.conf.set(ansi, "true")
+    try overwrite("sou_t", spark.sql(query), "true")
+    finally spark.conf.unset(ansi)
+    sameBag(spark.table("sou_t"), spark.sql(query))
+  }
   it("reads each partition a shared CTE's readers select once, not once per reader") {
     spark.sql(
       "CREATE TABLE sok_src USING DELTA PARTITIONED BY (d) AS " +
