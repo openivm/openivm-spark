@@ -1011,6 +1011,7 @@ final class OpenIvmRocksDB(
         it.next()
         maybeWritePhysicalBatch(batch, stats)
       }
+      it.status()
     } finally {
       it.close()
     }
@@ -1044,6 +1045,7 @@ final class OpenIvmRocksDB(
         }
         it.next()
       }
+      it.status()
       if (stats.activeKeys > 0L) {
         writePhysicalBatch(batch, stats)
         batch.clear()
@@ -1074,6 +1076,7 @@ final class OpenIvmRocksDB(
         }
         it.next()
       }
+      it.status()
     } finally {
       it.close()
     }
@@ -1152,7 +1155,8 @@ final class OpenIvmRocksDB(
     override def close(): Unit =
       if (!done) {
         done = true
-        rocksIterator.close()
+        try rocksIterator.status()
+        finally rocksIterator.close()
       }
   }
 
@@ -1661,6 +1665,7 @@ final class OpenIvmRocksDB(
       val expired =
         try {
           first.seekToFirst()
+          first.status()
           first.isValid && java.util.Arrays.compareUnsigned(first.key(), endKey) < 0
         } finally first.close()
       if (expired) {
