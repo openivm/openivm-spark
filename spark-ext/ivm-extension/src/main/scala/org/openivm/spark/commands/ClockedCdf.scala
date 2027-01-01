@@ -241,6 +241,9 @@ private[commands] object ClockedCdf {
 
   type SliceWriter = KeySlice => Boolean
 
+  /** The step of an update that computes the whole view and writes the rows that differ. */
+  val WholeStep = "calendar_recompute_diff"
+
   sealed trait Result
   case object Unchanged extends Result
   final case class Update(
@@ -592,6 +595,49 @@ private[commands] object ClockedCdf {
       val durableGroups = checkGroups && !plan.isInstanceOf[ClockWindow.Recompute] && pinned.emptySources.isEmpty &&
         !meta.properties.contains(DeltaSourcePolicy.Property) && proofQuery.isEmpty && agedNames.isEmpty
       var provedGroups = false
+      def certified(update: Update): Update =
+        if (!textWindow) update
+        else
+          update.copy(textWindow =
+            Some(
+              new ExactTextCdf.ClockedWindow(
+                spark,
+                meta,
+                pinned,
+                state(Property),
+                durableGroups = provedGroups
+              )
+            )
+          )
+      // Computes the view once at this cut and writes the rows that differ. That compares every stored row, so it needs
+      // neither the proof, which computes the whole view at the previous cut, nor a repair.
+      def wholeUpdate(proofDue: Boolean): Option[Update] = {
+        val conf      = spark.sessionState.conf
+        lazy val rows = pinned.initialRows(spark, plan.frozen)
+        for {
+          load <- RepairLimit.of(spark, meta).map(_.limitMs)
+          if plan.publishesWhole && agedNames.isEmpty && !conf.ignoreMissingFiles && !conf.ignoreCorruptFiles &&
+            !meta.properties.get(TieOrder.DependentKey).contains("true") && !RepairLimit.returnsFloatSums(plan.frozen)
+          costs = new RepairLimit.Costs(meta, load)
+          first = (proofDue || costs.repairCostsMore) && PublishedChanges.acceptsSlice(current, rows)
+          _ = profile.appendStep(
+            "window_repair_limit",
+            s"decision=${if (first) "compute_first" else "repair"};${costs.detail};proof_due=$proofDue",
+            0L
+          )
+          if first
+        } yield Update(
+          WholeStep,
+          () =>
+            require(
+              writeSlice(
+                current,
+                KeySlice(Nil, _ => rows, None, keepDistinct = false, exactCalendar = true, whole = true)
+              ),
+              "The view's rows were not published"
+            )
+        )
+      }
       if (textWindow && proofQuery.isEmpty) {
         val prior = pinned.before(batches).withCollectedHistory(spark, agedNames)
         val cut = new ExactTextCdf.ClockedWindow(
@@ -607,32 +653,9 @@ private[commands] object ClockedCdf {
           !provedGroups && !cut.warmKnown && (checkGroups || prior.properties
             .get(CdfCreateSnapshots.Property) != meta.properties.get(CdfCreateSnapshots.Property))
         ) {
-          // The proof computes the whole view at the previous cut. Computing it at this cut instead and writing the
-          // rows that differ compares every stored row as well, and leaves nothing to repair.
-          val load = RepairLimit.of(spark, meta).map(_.limitMs).filter { _ =>
-            val conf = spark.sessionState.conf
-            plan.publishesWhole && agedNames.isEmpty && !conf.ignoreMissingFiles && !conf.ignoreCorruptFiles &&
-            !meta.properties.get(TieOrder.DependentKey).contains("true") &&
-            FloatingSums.derivation(plan.frozen).isEmpty
-          }
-          for (ms <- load) {
-            val rows = pinned.initialRows(spark, plan.frozen)
-            if (PublishedChanges.acceptsSlice(current, rows)) {
-              profile.appendStep("window_repair_limit", s"decision=compute_first;load_ms=$ms;proof=replaced", 0L)
-              return Some(
-                Update(
-                  "calendar_recompute_diff",
-                  () =>
-                    require(
-                      writeSlice(
-                        current,
-                        KeySlice(Nil, _ => rows, None, keepDistinct = false, exactCalendar = true, whole = true)
-                      ),
-                      "The view's rows were not published"
-                    )
-                )
-              )
-            }
+          for (update <- wholeUpdate(proofDue = true)) {
+            provedGroups = useDurableGroups
+            return Some(certified(update))
           }
           // The head keeps the recorded rows (proven above); log cleanup may have removed their version (#315).
           profile.timeStep("stored_rows_proof") {
@@ -650,6 +673,8 @@ private[commands] object ClockedCdf {
           provedGroups = useDurableGroups
         }
       }
+      if (proofQuery.isEmpty && (!batches.forall(b => keptRows(b.baseTable)) || !plan.unchanged(last)))
+        for (update <- wholeUpdate(proofDue = false)) return Some(certified(update))
       changes(
         Inputs(
           spark,
@@ -740,19 +765,8 @@ private[commands] object ClockedCdf {
         ),
         head
       ).map {
-        case u: Update if textWindow =>
-          u.copy(textWindow =
-            Some(
-              new ExactTextCdf.ClockedWindow(
-                spark,
-                meta,
-                pinned,
-                state(Property),
-                durableGroups = provedGroups
-              )
-            )
-          )
-        case other => other
+        case u: Update => certified(u)
+        case other     => other
       }
     }
   }

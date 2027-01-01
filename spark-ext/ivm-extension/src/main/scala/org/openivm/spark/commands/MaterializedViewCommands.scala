@@ -15069,12 +15069,16 @@ case class RefreshMaterializedViewCommand(
                 batch.startVersionExclusive
               )
             } yield source.metadata.id
+            val cost = Some(
+              if (update.step == ClockedCdf.WholeStep) RepairLimit.ComputeMsProperty else RepairLimit.RepairMsProperty
+            ).filter(_ => program.plan.publishesWhole && RepairLimit.of(spark, meta).nonEmpty)
+            var started = 0L
             return applyBoundedCdf(
               cdfChangeBatches,
               update.step,
-              program.state,
+              program.state ++ cost.map(_ -> ((System.nanoTime() - started) / 1000000L).toString),
               repaired = update.repaired()
-            )(calendarSource.fold(update.write()) { id =>
+            )(calendarSource.fold { started = System.nanoTime(); update.write() } { id =>
               RefreshCommitEvidence.calendarWrite(
                 spark,
                 program.state(ClockedCdf.Property),

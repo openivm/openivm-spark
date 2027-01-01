@@ -421,7 +421,9 @@ class LocatedReplaceCdfSpec extends IvmParitySpecBase("located-replace") with Cd
     }
   }
 
-  it("computes a calendar view first where its stored rows would need a proof, with the changes of a repair") {
+  it(
+    "computes a calendar view first where a proof is due or its last repair took longer, with the changes of a repair"
+  ) {
     withRepairLimit("10000") {
       sql("CREATE TABLE lrd_offers (area STRING, day DATE, sku STRING, cores INT, seen DATE) USING DELTA")
       sql("CREATE TABLE lrd_areas (area STRING, label STRING) USING DELTA")
@@ -439,29 +441,34 @@ class LocatedReplaceCdfSpec extends IvmParitySpecBase("located-replace") with Cd
         |), flagged AS (SELECT *, COALESCE(DATEDIFF(CURRENT_DATE(), seen) > 2, TRUE) AS stale FROM grouped)
         |SELECT *, ROW_NUMBER() OVER (PARTITION BY area, day ORDER BY stale, cores DESC, sku) AS pos
         |FROM flagged""".stripMargin
-      def at(day: Int) = java.time.Instant.parse(s"2026-02-0${day}T12:00:00Z")
+      def at(day: Int)       = java.time.Instant.parse(s"2026-02-0${day}T12:00:00Z")
+      def meta(view: String) = MvCatalog.lookup(spark, TableIdentifier(view)).get
+      def record(view: String, costs: (String, String)*): Unit =
+        MvCatalog.upsert(spark, meta(view).copy(properties = meta(view).properties ++ costs))
+      def measured(key: String) = meta("lrd_first").properties.get(key).map(_.toLong)
       Seq("lrd_first" -> "20000", "lrd_repair" -> "0").foreach { case (name, load) =>
         EvaluationClock.withFixedClock(at(5))(sql(s"CREATE MATERIALIZED VIEW $name $strict AS $body"))
-        val meta = MvCatalog.lookup(spark, TableIdentifier(name)).get
+        // As after a change of the engine, no proof of the stored rows is left.
+        val created = meta(name)
         MvCatalog.upsert(
           spark,
-          meta.copy(properties =
-            meta.properties - ExactTextCdf.ClockedGroupRowsProperty + (RecomputeDiff.LoadMsProperty -> load)
+          created.copy(properties =
+            created.properties - ExactTextCdf.ClockedGroupRowsProperty + (RecomputeDiff.LoadMsProperty -> load)
           )
         )
       }
-      // As after a change of the engine, no proof of the stored rows is left.
       ExactTextCdf.forgetProofsForTesting()
       Seq(
         // Late rows, a new group, a NULL key and a removed group on the same day, then a clock that moves by two days
-        // together with a lookup change, and by one day alone.
+        // together with a lookup change, by one day alone, and by one more with a new row.
         5 -> Seq(
           "INSERT INTO lrd_offers VALUES ('a1', DATE'2026-02-01', 's1', 50, NULL), (NULL, DATE'2026-02-05', 'new', 9, " +
             "DATE'2026-02-05')",
           "DELETE FROM lrd_offers WHERE area = 'a2' AND sku = 's2'"
         ),
         7 -> Seq("UPDATE lrd_areas SET label = 'renamed' WHERE area = 'a3'"),
-        8 -> Nil
+        8 -> Nil,
+        9 -> Seq("INSERT INTO lrd_offers VALUES ('a5', DATE'2026-02-03', 's5', 60, DATE'2026-02-09')")
       ).foreach { case (day, changes) =>
         withClue(s"day $day: ") {
           changes.foreach(sql(_))
@@ -485,7 +492,28 @@ class LocatedReplaceCdfSpec extends IvmParitySpecBase("located-replace") with Cd
                 "left(_change_type, 6) AS kind"
               )
           }
-          first.step("window_repair_limit") shouldBe "decision=compute_first;load_ms=20000;proof=replaced"
+          day match {
+            case 5 =>
+              first.step("window_repair_limit") shouldBe
+                "decision=compute_first;load_ms=20000;compute_ms=20000;repair_ms=none;proof_due=true"
+              measured(RepairLimit.ComputeMsProperty).get should be > 0L
+              measured(RepairLimit.RepairMsProperty) shouldBe None
+              record("lrd_first", RepairLimit.ComputeMsProperty -> "39000")
+            case 7 =>
+              // Without a recorded repair, a view that loads quickly is computed.
+              first.step("window_repair_limit") shouldBe
+                "decision=compute_first;load_ms=20000;compute_ms=39000;repair_ms=none;proof_due=false"
+              record("lrd_first", RepairLimit.RepairMsProperty -> "50000", RepairLimit.ComputeMsProperty -> "39000")
+            case 8 =>
+              first.step("window_repair_limit") shouldBe
+                "decision=compute_first;load_ms=20000;compute_ms=39000;repair_ms=50000;proof_due=false"
+              record("lrd_first", RepairLimit.ComputeMsProperty -> "41000")
+            case 9 =>
+              first.step("window_repair_limit") shouldBe
+                "decision=repair;load_ms=20000;compute_ms=41000;repair_ms=50000;proof_due=false"
+              first.ran("calendar_flag_repair") shouldBe true
+              measured(RepairLimit.RepairMsProperty).get should be < 50000L
+          }
           first.ran("stored_rows_proof") shouldBe false
           repair.ran("calendar_flag_repair") shouldBe true
           first.after shouldBe first.before + 1
@@ -493,6 +521,11 @@ class LocatedReplaceCdfSpec extends IvmParitySpecBase("located-replace") with Cd
           a.count() should (be > 0L and be < 2 * spark.table("lrd_first").count())
         }
       }
+      Seq("SUM(CAST(cores AS DOUBLE))" -> true, "SUM(CAST(cores AS DOUBLE)) > 1" -> false, "SUM(cores)" -> false)
+        .foreach { case (total, kept) =>
+          val query = sql(s"SELECT area, $total AS total FROM lrd_offers GROUP BY area").queryExecution.analyzed
+          RepairLimit.returnsFloatSums(query) shouldBe kept
+        }
     }
   }
 
