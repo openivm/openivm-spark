@@ -1016,6 +1016,27 @@ class SparkExpressionPrepassSpec extends AnyFlatSpec with Matchers {
     }
   }
 
+  it should "keep a consumed marker required even when an identical CTE projection is pruned" in {
+    val spark = SparkSession.builder().master("local[1]").appName("CteProjectionSpec").getOrCreate()
+    try {
+      val prefix = "WITH p AS (SELECT id, lower(s) AS x, lower(s) AS y FROM VALUES (1, 'A') t(id, s)) "
+      def prepare(body: String) = {
+        val sql = prefix + body
+        SparkExpressionPrepass.prepare(
+          sql,
+          caseSensitive = false,
+          analyzedPlan = Some(spark.sql(sql).queryExecution.analyzed)
+        )
+      }
+      prepare("SELECT id FROM p").markers.requireAllSeen()
+      val mixed = prepare("SELECT y FROM p")
+      markerId.findAllIn(mixed.sql).toSet.size shouldBe 2
+      intercept[IllegalStateException](mixed.markers.requireAllSeen())
+      Seq("SELECT * FROM p", "SELECT id FROM p WHERE x = 'a'", "SELECT b.y FROM p a JOIN p b ON a.id = b.id")
+        .foreach(body => withClue(body)(intercept[IllegalStateException](prepare(body).markers.requireAllSeen())))
+    } finally spark.stop()
+  }
+
   "Spark expression prepass" should "require the markers of each CTE the definition reads, and only those" in {
     val lowered = "a AS (SELECT k, LOWER(s) AS l FROM t)"
     def required(sql: String): Boolean = {
