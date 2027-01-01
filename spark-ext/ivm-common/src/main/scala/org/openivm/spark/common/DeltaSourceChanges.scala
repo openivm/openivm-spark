@@ -400,8 +400,8 @@ object DeltaSourceChanges {
                 else if (collected)
                   CollectedChangeFeed.read(spark, log.dataPath.toString, first, log.getSnapshotAt(last))
                 else
-                  spark.read
-                    .format("delta")
+                  DeltaPaths
+                    .reader(spark)
                     .option("readChangeFeed", "true")
                     .option("startingVersion", first.toString)
                     .option("endingVersion", last.toString)

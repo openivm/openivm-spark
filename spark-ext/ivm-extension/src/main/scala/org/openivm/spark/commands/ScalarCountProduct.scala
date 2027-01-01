@@ -9,7 +9,7 @@ import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.functions.{coalesce, lit, sum}
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
 import org.apache.spark.sql.types.{LongType, TimestampType}
-import org.openivm.spark.common.{DeltaCommitClassifier, RefreshTypeCode}
+import org.openivm.spark.common.{DeltaCommitClassifier, DeltaPaths, RefreshTypeCode}
 
 import java.time.Instant
 import scala.util.Try
@@ -101,10 +101,8 @@ private[commands] object ScalarCountProduct {
               case a: Aggregate => a
               case other        => other.mapChildren(advance)
             }
-            StreamingDatasetAccess
-              .ofRows(input.spark, advance(bound))
-              .write
-              .format("delta")
+            DeltaPaths
+              .writer(StreamingDatasetAccess.ofRows(input.spark, advance(bound)))
               .mode("overwrite")
               .option("replaceWhere", "true")
               .option("userMetadata", DeltaCommitClassifier.tagged(input.spark, DeltaCommitClassifier.WindowCdfCommit))

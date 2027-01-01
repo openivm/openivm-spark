@@ -216,7 +216,7 @@ private[commands] object UnpublishedRefreshRecovery extends Logging {
     */
   private def keyHolds(spark: SparkSession, label: String, meta: MvMetadata, head: Snapshot): Boolean =
     MvColumnContract.verifiedKey(meta.properties).forall { key =>
-      val rows = spark.read.format("delta").option("versionAsOf", head.version).load(head.deltaLog.dataPath.toString)
+      val rows = DeltaPaths.reader(spark).option("versionAsOf", head.version).load(head.deltaLog.dataPath.toString)
       val held = Try(
         MvColumnContract.requireUniqueRows(spark, label, rows, key, PublicOutputNames.of(meta.properties), "")(_ => ())
       ).isSuccess

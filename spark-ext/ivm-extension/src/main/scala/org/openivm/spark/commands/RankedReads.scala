@@ -19,7 +19,7 @@ import org.apache.spark.sql.functions.col
 import org.apache.spark.sql.types.{BinaryType, StringType}
 import org.apache.spark.storage.StorageLevel
 import org.apache.spark.unsafe.types.UTF8String
-import org.openivm.spark.common.{CdfChangeAvailability, DeltaSourceChanges, MvProjectionSource}
+import org.openivm.spark.common.{CdfChangeAvailability, DeltaPaths, DeltaSourceChanges, MvProjectionSource}
 
 import java.util.UUID
 import scala.collection.mutable
@@ -257,7 +257,7 @@ private[commands] object RankedReads extends Logging {
       var current = Option.empty[Path]
       def save(rows: LogicalPlan): DataFrame = {
         val path = new Path(dir, f"v$version%020d-${UUID.randomUUID()}")
-        MaintainedReads.rowsOf(spark, rows).write.format("delta").save(path.toString)
+        DeltaPaths.writer(MaintainedReads.rowsOf(spark, rows)).save(path.toString)
         current = Some(path)
         MaintainedReads
           .read(spark, MaintainedReads.Generation(version, path))

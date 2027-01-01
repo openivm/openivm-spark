@@ -77,8 +77,8 @@ private[common] object GroupCommitDeltaCdfWatermarkBackend extends CdfWatermarkB
       val views = watermarks.map(_.viewName).distinct
       Delegate.withDeltaRetry {
         Delegate.ensureTables(spark)
-        val stored = spark.read
-          .format("delta")
+        val stored = DeltaPaths
+          .reader(spark)
           .load(path(spark))
           .filter(col(ViewName).isin(views: _*))
           .select(ViewName, Source)

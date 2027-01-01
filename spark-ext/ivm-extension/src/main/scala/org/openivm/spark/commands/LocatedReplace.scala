@@ -18,6 +18,7 @@ import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.delta.util.DeltaFileOperations
 import org.apache.spark.sql.execution.metric.SQLMetrics
 import org.apache.spark.sql.functions.{array, col, explode, lit}
+import org.openivm.spark.common.DeltaPaths
 
 /** Replaces stored rows whose positions a refresh already knows.
   *
@@ -84,8 +85,8 @@ private[commands] object LocatedReplace {
 
   /** The rows of the table at `location` as of `head`. A missing or corrupt file fails the read. */
   def read(spark: SparkSession, location: String, head: Snapshot): DataFrame = {
-    val rows = spark.read
-      .format("delta")
+    val rows = DeltaPaths
+      .reader(spark)
       .option("ignoreMissingFiles", "false")
       .option("ignoreCorruptFiles", "false")
       .option("versionAsOf", head.version)

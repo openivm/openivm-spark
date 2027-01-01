@@ -22,7 +22,7 @@ import org.apache.spark.sql.delta.actions.CommitInfo
 import org.apache.spark.sql.functions.{col, xxhash64}
 import org.apache.spark.sql.types._
 import org.apache.spark.storage.StorageLevel
-import org.openivm.spark.common.{CdfChangeAvailability, DeltaSourceChanges, MvProjectionSource}
+import org.openivm.spark.common.{CdfChangeAvailability, DeltaPaths, DeltaSourceChanges, MvProjectionSource}
 
 import java.util.UUID
 import scala.collection.mutable
@@ -181,11 +181,11 @@ private[commands] object WindowedReads {
     }
     def saved(rows: DataFrame, cp: Copy): Generation = {
       val g = Generation(version, new Path(dir, f"v$version%020d-${UUID.randomUUID()}"))
-      rows.write.format("delta").option("userMetadata", Cut(versions, cp).json).save(g.path.toString)
+      DeltaPaths.writer(rows).option("userMetadata", Cut(versions, cp).json).save(g.path.toString)
       g
     }
-    def at(cp: Copy): DataFrame = spark.read
-      .format("delta")
+    def at(cp: Copy): DataFrame = DeltaPaths
+      .reader(spark)
       .option("versionAsOf", cp.version)
       .option("ignoreMissingFiles", "false")
       .option("ignoreCorruptFiles", "false")
@@ -193,7 +193,7 @@ private[commands] object WindowedReads {
     def rebuild(reason: String, old: Option[Cut]): Generation = {
       val path = new Path(dir, s"copy-${UUID.randomUUID()}")
       try {
-        copyOf(window(pinned.child).get.child).write.format("delta").partitionBy(Key).save(path.toString)
+        DeltaPaths.writer(copyOf(window(pinned.child).get.child)).partitionBy(Key).save(path.toString)
         val head = DeltaLog.forTable(spark, path).update()
         require(head.version == 0L)
         val cp = Copy(path.getName, head.metadata.id, 0L)
@@ -305,8 +305,8 @@ private[commands] object WindowedReads {
               // The aggregate receipt is published last. A failed or concurrent copy write can only force a rebuild:
               // its commit must immediately follow our pinned parent and carry this writer's unique token.
               val token = UUID.randomUUID().toString
-              after.write
-                .format("delta")
+              DeltaPaths
+                .writer(after)
                 .mode("overwrite")
                 .option("replaceWhere", predicate)
                 .option("userMetadata", token)

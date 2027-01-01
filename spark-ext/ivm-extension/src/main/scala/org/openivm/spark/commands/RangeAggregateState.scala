@@ -56,6 +56,7 @@ import org.openivm.spark.common.{
   SourceColumns
 }
 import org.openivm.spark.commands.CdfCreateSnapshots.{Captured, Source}
+import org.openivm.spark.common.DeltaPaths
 
 /** Keep the additive inputs to a range sweep. The final window, grid, lookups
   * and output expressions (including the statement clock) stay in Spark.
@@ -400,7 +401,7 @@ private[commands] object RangeAggregateState extends org.apache.spark.internal.L
     }
 
   private def strictReader(spark: SparkSession) =
-    spark.read.format("delta").option("ignoreMissingFiles", "false").option("ignoreCorruptFiles", "false")
+    DeltaPaths.reader(spark).option("ignoreMissingFiles", "false").option("ignoreCorruptFiles", "false")
 
   // The target and the state are independent Delta commits. A generation
   // is usable only together with the source vector published by finalize.
@@ -650,7 +651,7 @@ private[commands] object RangeAggregateState extends org.apache.spark.internal.L
     // dissimilar key types, signed totals, and an empty input's schema.
     val id   = java.util.UUID.randomUUID().toString
     val path = root(spark, location, id)
-    grouped.reduce(_.unionByName(_, allowMissingColumns = true)).write.format("delta").save(path.toString)
+    DeltaPaths.writer(grouped.reduce(_.unionByName(_, allowMissingColumns = true))).save(path.toString)
     val snapshot = DeltaLog.forTable(spark, path).update()
     require(snapshot.version == 0L)
     val next = Generation(id, snapshot.metadata.id, digest(false))

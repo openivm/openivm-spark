@@ -1656,8 +1656,8 @@ private[commands] object DeltaInputRefresh extends Logging {
       ClockedCdf.Update(
         Reset,
         () =>
-          rows.write
-            .format("delta")
+          DeltaPaths
+            .writer(rows)
             .mode("overwrite")
             .option("replaceWhere", "true")
             .option("partitionOverwriteMode", "static")

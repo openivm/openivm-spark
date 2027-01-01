@@ -7,7 +7,7 @@ import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, Union}
 import org.apache.spark.sql.functions.{coalesce, col, count, lit, raise_error, sum, when}
 import org.apache.spark.sql.types.{LongType, StructType}
 
-import org.openivm.spark.common.MvMetadata
+import org.openivm.spark.common.{DeltaPaths, MvMetadata}
 
 import scala.util.control.NonFatal
 
@@ -39,7 +39,7 @@ private[commands] object DistinctPresence {
     val plan                              = InlineCTE(alwaysInline = true)(query)
     val input                             = AppendOnlyProjection.distinctInput(plan).getOrElse(return None)
     if (!counted && !input.exists(_.isInstanceOf[Union])) return None
-    val target = spark.read.format("delta").load(path)
+    val target = DeltaPaths.reader(spark).load(path)
     if (counted) {
       if (!matchesBackingSchema(input.schema, target.schema)) return None
     } else if (target.schema.fields.map(f => f.name -> f.dataType).toSeq != input.output.map(a => a.name -> a.dataType))
@@ -89,7 +89,7 @@ private[commands] object DistinctPresence {
     else
       write("cdf_distinct_union_append") {
         val rows = if (insertOnly) signed.drop(SignColumn).distinct() else net.drop(SignColumn)
-        scope(rows, target, "left_anti").write.format("delta").mode("append").save(path)
+        DeltaPaths.writer(scope(rows, target, "left_anti")).mode("append").save(path)
       }
   } catch { case NonFatal(_) => None }
 
@@ -118,7 +118,7 @@ private[commands] object DistinctPresence {
       .drop(SignColumn)
     // Keep an insert-only commit when no old keys matched. Downstream
     // projections can then continue to read only the added files.
-    if (append) rows.write.format("delta").mode("append").save(meta.location)
+    if (append) DeltaPaths.writer(rows).mode("append").save(meta.location)
     else CompactCdfWrite.publishCountedSlice(rows, snapshot, meta, filter)
   }
 

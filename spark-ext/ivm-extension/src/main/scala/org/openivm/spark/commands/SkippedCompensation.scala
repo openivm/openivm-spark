@@ -34,6 +34,7 @@ import org.openivm.spark.common.{
   OpenIvmInputRebaselineRequiredException,
   RewriteLineage
 }
+import org.openivm.spark.common.DeltaPaths
 
 import java.nio.charset.StandardCharsets
 import java.util.UUID
@@ -199,8 +200,8 @@ private[commands] object SkippedCompensation {
   /** The rows of `generation`, from its own version or a later one that only rewrote its files. */
   def read(spark: SparkSession, generation: Generation, view: String = ""): DataFrame = {
     val latest = checked(spark, generation).fold(detail => throw modified(view, generation, detail), identity)
-    val rows = spark.read
-      .format("delta")
+    val rows = DeltaPaths
+      .reader(spark)
       .option("ignoreMissingFiles", "false")
       .option("ignoreCorruptFiles", "false")
       .option("versionAsOf", latest.version)
@@ -413,7 +414,7 @@ private[commands] object SkippedCompensation {
   /** Never reuse a path: an earlier publication's deferred cleanup may still own it. */
   def write(spark: SparkSession, location: String, rows: DataFrame): Generation = {
     val path = new Path(root(spark, location), UUID.randomUUID().toString)
-    rows.write.format("delta").save(path.toString)
+    DeltaPaths.writer(rows).save(path.toString)
     val snapshot = DeltaLog.forTable(spark, path).update()
     require(snapshot.version == 0L, s"Skipped-change compensation at $path has more than one version")
     val written = Generation(path.toString, snapshot.metadata.id, 0L, Some(snapshot.sizeInBytes))

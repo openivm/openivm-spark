@@ -18,7 +18,7 @@ import org.apache.spark.sql.openivm.StreamingDatasetAccess
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{DateType, IntegerType, StringType}
-import org.openivm.spark.common.{DeltaCommitClassifier, RefreshTypeCode}
+import org.openivm.spark.common.{DeltaCommitClassifier, DeltaPaths, RefreshTypeCode}
 import org.openivm.spark.analyzer.{DeltaWriteTransactions, WindowChangeFiles}
 import org.openivm.spark.optimizer.BroadcastBoundedSides
 
@@ -204,8 +204,8 @@ private[commands] object CalendarRanking extends PredicateHelper {
                       else sizing
                     val cdf = DeltaSQLConf.REPLACEWHERE_DATACOLUMNS_WITH_CDF_ENABLED.key
                     MvCommandHelper.withSessionConf(input.spark, settings.updated(cdf, "true")) {
-                      output.write
-                        .format("delta")
+                      DeltaPaths
+                        .writer(output)
                         .mode("overwrite")
                         .option("replaceWhere", s"$key < ${Literal(floor, kind).sql} OR $fresh")
                         .option("partitionOverwriteMode", "static")

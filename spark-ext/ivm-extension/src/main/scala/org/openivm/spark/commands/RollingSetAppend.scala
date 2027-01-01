@@ -6,7 +6,7 @@ import org.apache.spark.sql.catalyst.optimizer.InlineCTE
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
 import org.apache.spark.sql.types.StringType
-import org.openivm.spark.common.{CdfChangeBatch, DeltaTableVersion, MvMetadata, RewriteLineage}
+import org.openivm.spark.common.{CdfChangeBatch, DeltaPaths, DeltaTableVersion, MvMetadata, RewriteLineage}
 
 import scala.util.Try
 
@@ -73,8 +73,8 @@ private[commands] object RollingSetAppend {
           preserveDistinct = true
         )
         .get
-      val target = spark.read
-        .format("delta")
+      val target = DeltaPaths
+        .reader(spark)
         .option("ignoreMissingFiles", "false")
         .option("ignoreCorruptFiles", "false")
         .option("versionAsOf", meta.lastVersion)

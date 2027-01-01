@@ -8,10 +8,8 @@ import scala.util.control.NonFatal
 
 private[common] object DeltaPathTable {
   def createIfAbsent(spark: SparkSession, path: String, schema: StructType, partitionColumn: String): Unit =
-    spark
-      .createDataFrame(spark.sparkContext.emptyRDD[Row], schema)
-      .write
-      .format("delta")
+    DeltaPaths
+      .writer(spark.createDataFrame(spark.sparkContext.emptyRDD[Row], schema))
       .mode("ignore")
       .partitionBy(partitionColumn)
       .save(path)

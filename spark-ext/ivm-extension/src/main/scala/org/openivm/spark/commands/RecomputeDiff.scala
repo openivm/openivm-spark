@@ -28,6 +28,7 @@ import org.openivm.spark.common.{
   DeltaTableVersion,
   MvMetadata
 }
+import org.openivm.spark.common.DeltaPaths
 
 /** Refreshes a projection by recomputing it and writing only the rows that differ.
   *
@@ -325,7 +326,7 @@ private[commands] object RecomputeDiff {
           commit {
             MvCommandHelper.withSessionConf(
               spark,
-              WriteSizing.mergeConf(spark, spark.read.format("delta").load(location), sourceBytes)
+              WriteSizing.mergeConf(spark, DeltaPaths.reader(spark).load(location), sourceBytes)
             ) {
               spark
                 .sql(
@@ -341,7 +342,7 @@ private[commands] object RecomputeDiff {
         }
       finally spark.catalog.dropTempView(view)
     } else if (count > 0L)
-      timed(AppendStep) { commit { compact(appended).write.format("delta").mode("append").save(location) } }
+      timed(AppendStep) { commit { DeltaPaths.writer(compact(appended)).mode("append").save(location) } }
     (deleted, count)
   }
 }

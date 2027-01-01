@@ -23,6 +23,7 @@ import org.openivm.spark.common.{
   CdfChangeBatch,
   CdfChangePropagation,
   ChangeWatermark,
+  DeltaPaths,
   DeltaSourceChanges,
   DeltaTableVersion,
   FeatureGate,
@@ -489,8 +490,8 @@ private[spark] object CdfCreateSnapshots {
       Try(StatementSnapshots.latest(DeltaLog.forTable(spark, new org.apache.hadoop.fs.Path(source.dataPath)))).toOption
         .filter(snapshot => snapshot.version == source.version && snapshot.metadata.id == source.tableId)
         .fold(
-          spark.read
-            .format("delta")
+          DeltaPaths
+            .reader(spark)
             .option("ignoreMissingFiles", "false")
             .option("ignoreCorruptFiles", "false")
             .option("versionAsOf", source.version)

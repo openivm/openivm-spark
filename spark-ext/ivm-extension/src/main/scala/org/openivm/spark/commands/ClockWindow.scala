@@ -41,6 +41,7 @@ import org.openivm.spark.common.{
   RefreshTypeCode,
   StatementSnapshots
 }
+import org.openivm.spark.common.DeltaPaths
 
 import java.time.Instant
 import scala.collection.mutable
@@ -1343,8 +1344,8 @@ private[commands] object ClockWindow extends PredicateHelper {
       val writer = rows.sparkSession
       val sizing = WriteSizing.loadConf(writer, head.metadata.configuration, rows.queryExecution.optimizedPlan)
       MvCommandHelper.withSessionConf(writer, sizing) {
-        rows.write
-          .format("delta")
+        DeltaPaths
+          .writer(rows)
           .mode("overwrite")
           .option("replaceWhere", "true")
           .option("partitionOverwriteMode", "static")

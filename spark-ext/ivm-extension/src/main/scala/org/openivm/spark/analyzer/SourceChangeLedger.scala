@@ -9,6 +9,7 @@ import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, LogicalRela
 import org.apache.spark.sql.functions.col
 import org.openivm.spark.commands.SourceReadColumns
 import org.openivm.spark.common.{
+  DeltaPaths,
   DeltaSourcePolicy,
   DeltaTableVersion,
   MvCatalog,
@@ -378,7 +379,7 @@ private[spark] object SourceChangeLedger extends Logging {
       ops.foreach { case (rows, opType, keepEmpty) =>
         val path  = IvmDmlInterceptorRule.stagingPath(spark, baseTable, opType)
         val delta = StagedDmlNode.writeStaging(spark, rows, baseTable, path, opType)
-        if (keepEmpty || !spark.read.format("delta").load(path).isEmpty) staged += delta
+        if (keepEmpty || !DeltaPaths.reader(spark).load(path).isEmpty) staged += delta
         else StagedDmlNode.deleteStagingPath(spark, path)
       }
       staged.toVector

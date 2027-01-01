@@ -40,7 +40,7 @@ import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, LogicalRela
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.LongType
 
-import org.openivm.spark.common.{ChangeFeedStatistics, DeltaCommitClassifier, DeltaTableVersion, MvMetadata}
+import org.openivm.spark.common.{ChangeFeedStatistics, DeltaCommitClassifier, DeltaPaths, DeltaTableVersion, MvMetadata}
 
 import org.openivm.spark.optimizer.SharedMaxByAggregateRule.Replace
 
@@ -364,8 +364,8 @@ private[commands] object CompactCdfWrite extends PredicateHelper {
   /** The caller must prove absence of all replaced keys at the verified target version. */
   def appendSlice(rows: DataFrame, meta: MvMetadata): Unit =
     RefreshProfile.timeActiveStep("slice_append") {
-      rows.write
-        .format("delta")
+      DeltaPaths
+        .writer(rows)
         .mode("append")
         .option("userMetadata", DeltaCommitClassifier.tagged(rows.sparkSession, DeltaCommitClassifier.WindowCdfCommit))
         .save(meta.location)
@@ -523,8 +523,8 @@ private[commands] object CompactCdfWrite extends PredicateHelper {
     overwrite(rows.coalesce(writers), path, filter)
 
   def overwrite(rows: DataFrame, path: String, filter: String): Unit =
-    rows.write
-      .format("delta")
+    DeltaPaths
+      .writer(rows)
       .mode("overwrite")
       .option("replaceWhere", filter)
       .option("userMetadata", DeltaCommitClassifier.tagged(rows.sparkSession, DeltaCommitClassifier.WindowCdfCommit))

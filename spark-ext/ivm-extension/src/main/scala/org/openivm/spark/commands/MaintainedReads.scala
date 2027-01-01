@@ -63,6 +63,7 @@ import org.openivm.spark.common.{
   SourceColumns,
   StatementSnapshots
 }
+import org.openivm.spark.common.DeltaPaths
 
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
@@ -1007,8 +1008,8 @@ private[commands] object MaintainedReads extends Logging {
           case _                  => false
         })
       require(preserved, s"The rows of the state at ${generation.path} changed after it was written")
-      spark.read
-        .format("delta")
+      DeltaPaths
+        .reader(spark)
         .option("ignoreMissingFiles", "false")
         .option("ignoreCorruptFiles", "false")
         .option("versionAsOf", snapshot.version)
@@ -1431,7 +1432,7 @@ private[commands] object MaintainedReads extends Logging {
         }
       def save(rows: DataFrame): DataFrame = {
         val path = new Path(dir, f"v$version%020d-${UUID.randomUUID()}")
-        rows.write.format("delta").save(path.toString)
+        DeltaPaths.writer(rows).save(path.toString)
         current = Some(path)
         read(spark, Generation(version, path))
           .getOrElse(throw new IllegalStateException(s"Cannot read the state written at $path"))
@@ -1460,7 +1461,7 @@ private[commands] object MaintainedReads extends Logging {
             .put("hops", hops)
             .put("chain", held)
             .put("base_rows", bottom)
-          rows.write.format("delta").option("userMetadata", mapper.writeValueAsString(node)).save(path.toString)
+          DeltaPaths.writer(rows).option("userMetadata", mapper.writeValueAsString(node)).save(path.toString)
           current = Some(path)
           wrote = Seq("delta_rows" -> changed, "delta_depth" -> depth.toLong)
           stateAt(path).getOrElse(throw new IllegalStateException(s"Cannot read the state written at $path"))

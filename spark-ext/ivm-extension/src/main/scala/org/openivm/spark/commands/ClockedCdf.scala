@@ -752,8 +752,8 @@ private[commands] object ClockedCdf {
                 batch.startVersionExclusive,
                 source.version
               )((first, last) =>
-                spark.read
-                  .format("delta")
+                DeltaPaths
+                  .reader(spark)
                   .option("ignoreMissingFiles", "false")
                   .option("ignoreCorruptFiles", "false")
                   .option("readChangeFeed", "true")

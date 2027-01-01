@@ -40,8 +40,8 @@ private[common] object DeltaCdfWatermarkBackend extends CdfWatermarkBackend with
     val distinctSources = sources.distinct
     if (distinctSources.isEmpty) return Map.empty
     ensureTables(spark)
-    spark.read
-      .format("delta")
+    DeltaPaths
+      .reader(spark)
       .load(path(spark))
       .filter(col(ViewName) === lit(viewName) && col(Source).isin(distinctSources: _*))
       .select(Source, Version)

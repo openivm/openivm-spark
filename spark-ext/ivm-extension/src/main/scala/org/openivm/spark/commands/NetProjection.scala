@@ -9,7 +9,7 @@ import org.apache.spark.sql.expressions.Window
 import org.apache.spark.sql.functions.{col, coalesce, count, first, instr, lit, max, min, raise_error, sum, when}
 import org.apache.spark.sql.openivm.{SparkSessionAccess, StreamingDatasetAccess}
 import org.apache.spark.sql.types.{DataType, LongType, StringType}
-import org.openivm.spark.common.DeltaCommitClassifier
+import org.openivm.spark.common.{DeltaCommitClassifier, DeltaPaths}
 
 import scala.util.control.NonFatal
 
@@ -118,7 +118,7 @@ private[commands] object NetProjection {
       read: => DataFrame
   ): Option[DataFrame] = try {
     val plan   = InlineCTE(alwaysInline = true)(query)
-    val target = spark.read.format("delta").load(path)
+    val target = DeltaPaths.reader(spark).load(path)
     if (
       plan.exists(_.isInstanceOf[Generate]) ||
       target.schema.fields.map(f => f.name -> f.dataType).toSeq != plan.output.map(a => a.name -> a.dataType)
@@ -234,9 +234,9 @@ private[commands] object NetProjection {
       // appends are sized by the rows it counted (WriteSizing).
       if (stats.getDecimal(0).longValueExact() >= 0) {
         val bytes = BigInt(stats.getLong(2)) * EstimationUtils.getSizePerRow(inserts.queryExecution.analyzed.output)
-        commit { WriteSizing.sized(inserts, bytes, computed = true).write.format("delta").mode("append").save(path) }
+        commit { DeltaPaths.writer(WriteSizing.sized(inserts, bytes, computed = true)).mode("append").save(path) }
       } else {
-        lazy val old = spark.read.format("delta").option("versionAsOf", version).load(path)
+        lazy val old = DeltaPaths.reader(spark).option("versionAsOf", version).load(path)
         def affected(keys: DataFrame): DataFrame = {
           val matches =
             old.columns.map(name => col("t." + quote(name)).eqNullSafe(col("d." + quote(name)))).reduce(_ && _)
@@ -249,10 +249,8 @@ private[commands] object NetProjection {
             // collisions. This avoids regrouping the old target plus the net.
             val next = projectedSnapshot.fold(replacement(old.where(filter), net))(_.where(filter))
             commit {
-              WriteSizing
-                .sized(next, next.queryExecution.optimizedPlan.stats.sizeInBytes, computed = false)
-                .write
-                .format("delta")
+              DeltaPaths
+                .writer(WriteSizing.sized(next, next.queryExecution.optimizedPlan.stats.sizeInBytes, computed = false))
                 .mode("overwrite")
                 .option("replaceWhere", filter)
                 .option(

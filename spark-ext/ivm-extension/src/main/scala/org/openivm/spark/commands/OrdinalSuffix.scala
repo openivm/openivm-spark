@@ -41,7 +41,7 @@ import org.apache.spark.sql.types.{
   TimestampType
 }
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
-import org.openivm.spark.common.DeltaCommitClassifier
+import org.openivm.spark.common.{DeltaCommitClassifier, DeltaPaths}
 import org.openivm.spark.compiler.RedundantSortKeys
 
 /** A projected global ROW_NUMBER can shift following rows, even when the
@@ -79,8 +79,8 @@ private[commands] final case class OrdinalSuffix(
     // Without data-column CDF, Delta can publish only the deletes of a keyed overwrite.
     val cdf = DeltaSQLConf.REPLACEWHERE_DATACOLUMNS_WITH_CDF_ENABLED.key
     MvCommandHelper.withSessionConf(rows.sparkSession, if (filter == "true") Map.empty else Map(cdf -> "true")) {
-      rows.write
-        .format("delta")
+      DeltaPaths
+        .writer(rows)
         .mode("overwrite")
         .option("replaceWhere", filter)
         .option("userMetadata", DeltaCommitClassifier.tagged(rows.sparkSession, DeltaCommitClassifier.WindowCdfCommit))
