@@ -8462,19 +8462,24 @@ case class CreateMaterializedViewCommand(
               // have collided with an unrelated view; only roll back when none of its leaves can read our backing.
               def mayReadBacking: Boolean = {
                 val backing = URI.create(deltaDataPath(spark.sessionState.newHadoopConf(), dataLocation))
-                spark.table(sqlIdent(name)).queryExecution.analyzed.collectWithSubqueries {
-                  case _: OneRowRelation | _: LocalRelation => false
-                  case leaf if leaf.children.isEmpty =>
-                    relationDeltaLogs(leaf) match {
-                      case Seq(Some(log)) =>
-                        log.dataPath.toUri.normalize() == backing || !writtenDataTableId.exists { written =>
-                          val snapshot = log.update()
-                          snapshot.version >= 0 && written.nonEmpty &&
-                          Option(snapshot.metadata.id).exists(id => id.nonEmpty && id != written)
-                        }
-                      case _ => true
-                    }
-                }.contains(true)
+                spark
+                  .table(sqlIdent(name))
+                  .queryExecution
+                  .analyzed
+                  .collectWithSubqueries {
+                    case _: OneRowRelation | _: LocalRelation => false
+                    case leaf if leaf.children.isEmpty =>
+                      relationDeltaLogs(leaf) match {
+                        case Seq(Some(log)) =>
+                          log.dataPath.toUri.normalize() == backing || !writtenDataTableId.exists { written =>
+                            val snapshot = log.update()
+                            snapshot.version >= 0 && written.nonEmpty &&
+                            Option(snapshot.metadata.id).exists(id => id.nonEmpty && id != written)
+                          }
+                        case _ => true
+                      }
+                  }
+                  .contains(true)
               }
               val wrapperMayBeVisible = wrapperDdlIssued && createProof.nonEmpty &&
                 MvCatalog.relationExists(spark, sqlIdent(name)) &&
