@@ -3386,11 +3386,21 @@ private[commands] object MvCommandHelper {
     !claimed
   }
 
-  private def removeCreateData(spark: SparkSession, location: String, expectedId: String, marker: String): Unit = {
+  private def removeCreateData(
+      spark: SparkSession,
+      location: String,
+      expectedId: String,
+      marker: String,
+      expectedVersion: Option[Long] = None
+  ): Unit = {
     val path     = new Path(location)
     val state    = if (marker == "pending") "pending" else "interrupted"
-    val metadata = DeltaLog.forTable(spark, path).update().metadata
-    if (metadata.id != expectedId || !metadata.configuration.get(CreateRecoveryWatermarksMarker).contains(marker))
+    val snapshot = DeltaLog.forTable(spark, path).update()
+    val metadata = snapshot.metadata
+    if (
+      metadata.id != expectedId || expectedVersion.exists(_ != snapshot.version) ||
+      !metadata.configuration.get(CreateRecoveryWatermarksMarker).contains(marker)
+    )
       throw new IllegalStateException(s"${state.capitalize} CREATE data at $location changed; refusing to remove it")
     CreateRecoveryProof.retire(spark, location, expectedId)
     if (!path.getFileSystem(spark.sessionState.newHadoopConf()).delete(path, true))
@@ -3458,6 +3468,35 @@ private[commands] object MvCommandHelper {
         true
       case _ => false
     })
+
+  def reclaimChangedPendingDeclaration(
+      spark: SparkSession,
+      name: TableIdentifier,
+      dataIdent: TableIdentifier,
+      location: String,
+      target: Snapshot,
+      proof: CreateRecoveryProof,
+      retryBinding: String
+  ): Boolean = {
+    val id    = target.metadata.id
+    val props = target.metadata.configuration
+    if (
+      !StreamingDependencyWitness.uncertifiedMaterializedCreate(spark, location, props) ||
+      StreamingDependencyWitness.certifiesMaterializedCreate(spark, location, retryBinding, id, props) ||
+      !proof.ownsPendingDeclaration(target)
+    ) return false
+    CreatePublicationLedger.requireUnpublished(spark, location, id)
+    require(
+      !StreamingDependencyWitness
+        .archivedPath(spark, StreamingTableMetadata.normalizePath(spark, new Path(location))) &&
+        unclaimedCreateData(spark, name, dataIdent, location, includeNested = true),
+      s"Cannot replace the pending CREATE at $location: its location is claimed. Retry the original declaration " +
+        "or use a different name. Nothing was modified."
+    )
+    removeCreateData(spark, location, id, "pending", Some(target.version))
+    StreamingDependencyWitness.discardMaterializedCreate(spark, location)
+    true
+  }
 
   /** DROP IF EXISTS of a missing view reclaims what an interrupted CREATE of that name left behind. */
   def reclaimInterruptedCreates(spark: SparkSession, name: TableIdentifier): Unit =
@@ -6749,8 +6788,21 @@ case class CreateMaterializedViewCommand(
       else None
     val reservedTarget = candidateLoad.exists(_.metadata.configuration.contains(ReservedCreate.Key))
     // A changed declaration needs explicit CREATE; an unchanged declaration may rebuild its own stale inputs.
-    val reclaimedLoad = !ifNotExists && candidateLoad.nonEmpty && !reservedTarget &&
-      reclaimInterruptedCreate(spark, name, dataIdent, dataLocation, Some(retryCreateBinding))
+    val reclaimedLoad = !reservedTarget && candidateLoad.exists { target =>
+      val load = target.metadata.configuration
+      (!anyRows && sourceRules.isEmpty && propagation.mode == ChangeFeedMode.Cdf &&
+        load.get(CreateRecoveryWatermarksMarker).contains("pending") &&
+        reclaimChangedPendingDeclaration(
+          spark,
+          name,
+          dataIdent,
+          dataLocation,
+          target,
+          reservationProof,
+          retryCreateBinding(load)
+        )) ||
+      (!ifNotExists && reclaimInterruptedCreate(spark, name, dataIdent, dataLocation, Some(retryCreateBinding)))
+    }
     def discardChangedInputs(): Boolean =
       discardStaleLoad(spark, name, dataIdent, dataLocation, qualNames, fingerprint).exists { change =>
         profile.appendStep("create_rebuild_stale_load", change.detail, 0L)

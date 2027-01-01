@@ -61,7 +61,13 @@ class WrapperCreateRecoverySpec extends ColdCreateProofFixture {
       stopDriver(directory, "org.openivm.spark.commands.WrapperCreateStop", cut)
       StateSyncWriterLeaseSpec.awaitExpiry(directory.resolve("sync"))
     }
-    session(directory, 2)(recover)
+    session(directory, 2) { spark =>
+      recover(spark)
+      val changed = s"SELECT k, count(*) AS copies, sum(v) AS total FROM $source WHERE v >= 5 GROUP BY k"
+      spark.sql(s"DROP MATERIALIZED VIEW $view RESTRICT").collect()
+      spark.sql(s"CREATE MATERIALIZED VIEW $view REFRESH POLICY INCREMENTAL STRICT AS $changed").collect()
+      sameBag(spark.table(view), spark.sql(changed))
+    }
   }
 
   private def failedDdl(spark: SparkSession, directory: Path): Unit = {

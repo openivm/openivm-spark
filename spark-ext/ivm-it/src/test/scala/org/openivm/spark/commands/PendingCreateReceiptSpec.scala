@@ -35,6 +35,39 @@ private[commands] object PendingCreateReceiptStop {
 }
 
 class PendingCreateReceiptSpec extends ColdCreateProofFixture {
+  Seq("schema", "append").foreach { cut =>
+    it(s"rebuilds an unclaimed pending $cut with a changed declaration") {
+      import PendingCreateReceiptStop._
+      val directory = root(s"pending-changed-$cut")
+      stopDriver(directory, "org.openivm.spark.commands.PendingCreateReceiptStop", cut)
+      StateSyncWriterLeaseSpec.awaitExpiry(directory.resolve("sync"))
+      session(directory, 1) { spark =>
+        val name = spark.sessionState.sqlParser.parseTableIdentifier(view)
+        val path = MvCommandHelper.mvLocation(spark, name)
+        val old  = DeltaTableVersion.requireSnapshot(spark, path)
+        old.version shouldBe (if (cut == "append") 1L else 0L)
+        val changed = s"${ddl(directory)} WHERE id > 7"
+        if (cut == "append") {
+          spark.sql(s"CREATE TABLE pcr_other USING DELTA LOCATION '$path'")
+          intercept[IllegalArgumentException](spark.sql(changed).collect()).getMessage should include(
+            "location is claimed"
+          )
+          val kept = DeltaTableVersion.requireSnapshot(spark, path)
+          (kept.metadata.id, kept.version) shouldBe ((old.metadata.id, old.version))
+          spark.sql("DROP TABLE pcr_other")
+        }
+        val source = ColdCreateProof.source(directory)
+        spark.sql(s"INSERT INTO $source VALUES (8)")
+        spark.sql(changed).collect()
+        DeltaTableVersion.requireSnapshot(spark, path).metadata.id should not be old.metadata.id
+        sameBag(spark.table(view), spark.sql("SELECT 8 AS id"))
+        spark.sql(s"INSERT INTO $source VALUES (9), (7)")
+        spark.sql(s"REFRESH MATERIALIZED VIEW $view").collect()
+        sameBag(spark.table(view), spark.sql(s"${body(directory)} WHERE id > 7"))
+      }
+    }
+  }
+
   it("fills a cold declared generation from its original cut without removing uncommitted Parquet") {
     import PendingCreateReceiptStop._
     val directory = root("pending-receipt")

@@ -2546,6 +2546,14 @@ rebuild remains available: a separate precommit receipt must prove the same
 declaration, analysis namespace, settings and committed load before ownership checks can discard
 that unclaimed, uncertified generation. Row changes alone do not trigger this
 rebuild. A changed declaration cannot use this receipt to discard the old load.
+A separate pending-declaration proof can authorize a fresh constrained CREATE
+from a changed declaration: the original schema commit or append must still
+be intact and uncertified, with no catalog relation, other registration or
+publication claiming it. This never adopts rows from the old declaration.
+When the evidence is missing or a public wrapper already exists, first retry
+the exact original declaration, then replace it explicitly; CREATE does not
+infer ownership from a different query hash.
+
 Adoption with
 missing or different evidence, a different declaration, or a changed target fails closed
 with `OPENIVM_CREATE_NOT_ADOPTED`. A client query hash alone never replaces this
