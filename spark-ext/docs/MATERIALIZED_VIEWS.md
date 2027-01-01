@@ -149,7 +149,10 @@ the full-copy writer from the schedule. Do not use adapter drop/rebuild for
 cutover. Existing external readers still use `sales`; `ref()` names the MV.
 
 **Recovery.** If CREATE stops, replay the identical `IF NOT EXISTS` statement
-with the original guard. After a stopped refresh, retry REFRESH. The MV's
+with the original guard. After a stopped refresh, retry REFRESH. An identical
+CREATE IF NOT EXISTS may precede that retry: when the backing cut is ahead of
+its acknowledgement, it validates the existing declaration and destination
+but leaves rows and metadata unchanged for REFRESH to recover. The MV's
 committed state can be ahead of publication, never use an unacknowledged cut
 as a source. A committed publication records its cursor atomically with the
 rows; an idle refresh advances only metadata. Row-local changes use signed

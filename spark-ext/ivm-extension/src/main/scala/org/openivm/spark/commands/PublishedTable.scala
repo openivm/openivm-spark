@@ -290,11 +290,8 @@ private[commands] object PublishedTable {
       val first  = !attached && props.get(Prior).isEmpty && props.contains(Takeover)
       val source = DeltaLog.forTable(spark, new Path(meta.location)).update()
       MaterializedViewLifecycle.requireRegisteredGeneration(spark, name, meta, source)
-      require(
-        source.version == MvStateLag.readVersion(meta, source),
-        "Publication requires an acknowledged backing cut"
-      )
-      val schema = spark.table(sqlIdent(name)).schema
+      val acknowledged = MvStateLag.readVersion(meta, source)
+      val schema       = spark.table(sqlIdent(name)).schema
       if (fresh) {
         require(
           creating && !first && !props.contains(Prior) && props.get(InitialCut).contains(s"$owner@${source.version}") &&
@@ -337,6 +334,8 @@ private[commands] object PublishedTable {
             expectedTableId = Some(if (retake) head.metadata.id else props(Destination))
           )
       }
+      if (declaration.exists(_.ifNotExists) && attached && !enabling && source.version > acknowledged) return
+      require(source.version == acknowledged, "Publication requires an acknowledged backing cut")
       if (enabling) {
         require(!fresh, "Complete the original publication before enabling replacement")
         OpenIvmStateSync.checkWriter(spark)
