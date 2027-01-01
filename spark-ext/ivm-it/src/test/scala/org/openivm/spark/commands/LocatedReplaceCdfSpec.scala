@@ -174,6 +174,27 @@ class LocatedReplaceCdfSpec extends IvmParitySpecBase("located-replace") with Cd
     log(view).update().allFiles.collect().map(_.path).toSet.intersect(held) shouldBe empty
   }
 
+  it("uses stored row positions even when the target was written without statistics") {
+    val (view, body) = ("lrn_status", joined("lrn"))
+    tables("lrn")
+    val stats = "spark.databricks.delta.stats.collect"
+    spark.conf.set(stats, "false")
+    try {
+      sql(s"CREATE MATERIALIZED VIEW $view $strict AS $body")
+      val files = log(view).update().allFiles.collect()
+      files should not be empty
+      files.forall(_.numPhysicalRecords.isEmpty) shouldBe true
+      for (household <- Seq(3, 4)) {
+        sql(s"UPDATE lrn_matches SET household = $household WHERE account = 9")
+        val moved = refresh(view, body)
+        moved.ran("_located_replace") shouldBe true
+        val info = log(view).getChanges(moved.after).next()._2.collectFirst { case i: CommitInfo => i }.get
+        info.operationMetrics.get("numTargetRowsDeleted") shouldBe "40"
+        info.operationMetrics.get("numTargetRowsInserted") shouldBe "40"
+      }
+    } finally spark.conf.set(stats, "true")
+  }
+
   it("reads the stored rows of a few changed text keys once") {
     val view = "lrk_totals"
     val body =

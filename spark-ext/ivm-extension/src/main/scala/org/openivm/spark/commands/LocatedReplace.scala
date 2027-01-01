@@ -1,6 +1,8 @@
 package org.openivm.spark.commands
 
 import org.apache.hadoop.fs.Path
+import org.apache.parquet.hadoop.ParquetFileReader
+import org.apache.parquet.hadoop.util.HadoopInputFile
 import org.apache.spark.sql.{DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.expressions.Literal.TrueLiteral
 import org.apache.spark.sql.catalyst.util.CharVarcharUtils
@@ -145,7 +147,7 @@ private[commands] object LocatedReplace {
   }
 
   /** Commits, on top of `head`, the removal of the `removed` located rows and the insertion of `rows`. Returns the
-    * number of files that lost rows, or None, with nothing written, if a file does not record its row count.
+    * number of files that lost rows, or None, with nothing written, if a bounded replacement cannot be proven.
     */
   def commit(
       log: DeltaLog,
@@ -167,12 +169,13 @@ private[commands] object LocatedReplace {
       val vectors = useVectors(head, spark)
       val conf    = spark.sessionState.conf
       if (
-        files.exists(_.numPhysicalRecords.isEmpty) || (!vectors && (
-          deleteKeys.isEmpty || files.exists(
-            _.deletionVector != null
-          ) || conf.ignoreMissingFiles || conf.ignoreCorruptFiles ||
+        !vectors && (
+          deleteKeys.isEmpty || files.exists(_.numPhysicalRecords.isEmpty) ||
+            files.exists(
+              _.deletionVector != null
+            ) || conf.ignoreMissingFiles || conf.ignoreCorruptFiles ||
             !conf.getConf(DeltaSQLConf.DELTA_COLLECT_STATS)
-        ))
+        )
       ) None
       else {
         DeltaLog.assertRemovable(txn.snapshot)
@@ -203,7 +206,7 @@ private[commands] object LocatedReplace {
             require(data.forall(_.numLogicalRecords.nonEmpty), "Missing row counts for rewritten window files")
             require(result.deleted == 0L || written.exists(_.isInstanceOf[AddCDCFile]), "Missing window change files")
           }
-          val inserted = data.map(_.numLogicalRecords.getOrElse(0L)).sum - result.copied
+          val inserted = data.map(f => f.numLogicalRecords.getOrElse(physicalRows(log, f))).sum - result.copied
           require(inserted >= 0L, "Cannot account for surviving and inserted window rows")
           // Readers of the log tell an insert-only MERGE, and one without an effect, by the target metrics. Delta fails
           // the commit of a MERGE that counts no source rows.
@@ -291,6 +294,13 @@ private[commands] object LocatedReplace {
     )
   }
 
+  private def physicalRows(log: DeltaLog, file: AddFile): Long = {
+    val path   = DeltaFileOperations.absolutePath(log.dataPath.toString, file.path)
+    val reader = ParquetFileReader.open(HadoopInputFile.fromPath(path, log.newDeltaHadoopConf()))
+    try reader.getRecordCount
+    finally reader.close()
+  }
+
   // The file actions that remove the located rows, how many rows that is, and from how many files.
   private[commands] def retire(
       spark: SparkSession,
@@ -318,9 +328,14 @@ private[commands] object LocatedReplace {
     }.sum
     require(gained == deleted, s"Located $deleted stored rows but removed $gained")
     val actions = touched.flatMap { t =>
-      if (t.isFullyReplaced()) Seq(t.fileLogEntry.remove)
+      val file = t.fileLogEntry
+      // Delta requires a physical count for a file with a deletion vector, even when stats collection is off.
+      val counted =
+        if (file.numPhysicalRecords.nonEmpty) file
+        else file.copy(stats = s"""{"numRecords":${physicalRows(log, file)}}""")
+      if (counted.numPhysicalRecords.contains(t.newDeletionVector.cardinality)) Seq(file.remove)
       else {
-        val (kept, old) = t.fileLogEntry.removeRows(t.newDeletionVector, updateStats = true)
+        val (kept, old) = counted.removeRows(t.newDeletionVector, updateStats = true)
         Seq(kept, old)
       }
     }
