@@ -90,7 +90,10 @@ class AdaptiveFileSizeCdfSpec extends IvmParitySpecBase("adaptive-file-size") wi
           List("CREATE TABLE", "WRITE", "SET TBLPROPERTIES")
       val end = compact(log, auto)
       guarded(mv) shouldBe "no_pending_deltas"
-      meta(mv) shouldBe before.copy(lastVersion = end)
+      meta(mv) shouldBe before.copy(
+        lastVersion = end,
+        properties = before.properties ++ SourceHistory.recordTarget(spark, before, end)
+      )
       mvDataVersion(mv) shouldBe end
       assertMvCorrect(mv, query)
       sql(s"INSERT INTO $src VALUES (1,5),(3,30)")
