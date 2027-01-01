@@ -12,7 +12,7 @@ import org.scalatest.time.{Millis, Seconds, Span}
 import java.io.File
 import java.nio.file.Files
 import java.util.UUID
-import java.util.concurrent.{CountDownLatch, Executors, TimeUnit}
+import java.util.concurrent.{CountDownLatch, TimeUnit}
 import scala.jdk.CollectionConverters._
 
 /** Staging storage is reclaimed once no durable state references it, and never before. */
@@ -119,50 +119,6 @@ class StagingGarbageCollectionSpec extends AnyFunSpec with BeforeAndAfterAll wit
         live.exists() shouldBe true
         OpenIvmGarbageCollector.prepareForRefresh(spark) shouldBe None
       } finally spark.conf.unset(FeatureGate.OneLakeTelemetryDirKey)
-    }
-
-    it("lets 32 simultaneous refreshes finish before the first garbage scan returns") {
-      spark.sql("CREATE TABLE gc_cold_src (id INT) USING delta")
-      spark.sql("CREATE MATERIALIZED VIEW gc_cold_mv AS SELECT id FROM gc_cold_src")
-      val orphan = new File(warehouse, "_ivm/staging/default_gc_cold_src/INSERT/orphan")
-      orphan.mkdirs() shouldBe true
-      orphan.setLastModified(System.currentTimeMillis() - 2 * DayMs) shouldBe true
-      val scans   = OpenIvmGarbageCollector.catalogScanCountForTesting
-      val entered = new CountDownLatch(1)
-      val release = new CountDownLatch(1)
-      val start   = new CountDownLatch(1)
-      val workers = Executors.newFixedThreadPool(32)
-      OpenIvmGarbageCollector.setSweepClockForTesting(0L)
-      OpenIvmGarbageCollector.beforeCatalogScanForTesting = () => {
-        entered.countDown()
-        require(release.await(120, TimeUnit.SECONDS), "garbage scan was not released")
-      }
-      try {
-        val refreshes = (1 to 32).map { _ =>
-          workers.submit(new Runnable {
-            override def run(): Unit = {
-              require(start.await(30, TimeUnit.SECONDS), "refresh was not released")
-              spark.sql("REFRESH MATERIALIZED VIEW gc_cold_mv").collect()
-              ()
-            }
-          })
-        }
-        start.countDown()
-        entered.await(60, TimeUnit.SECONDS) shouldBe true
-        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(60)
-        refreshes.foreach(_.get(math.max(1L, deadline - System.nanoTime()), TimeUnit.NANOSECONDS))
-        OpenIvmGarbageCollector.catalogScanCountForTesting - scans shouldBe 1L
-        orphan.exists() shouldBe true
-        release.countDown()
-        eventually(timeout(Span(30, Seconds)), interval(Span(20, Millis))) {
-          orphan.exists() shouldBe false
-        }
-      } finally {
-        release.countDown()
-        OpenIvmGarbageCollector.beforeCatalogScanForTesting = () => ()
-        workers.shutdownNow()
-        workers.awaitTermination(60, TimeUnit.SECONDS) shouldBe true
-      }
     }
 
     it("deletes a staging location once every dependent consumed it") {

@@ -63,12 +63,6 @@ class PublishedTableCdfSpec extends IvmParitySpecBase("published-table") with Cd
         assertMvCorrect(out, query)
       }
     }
-    sql(s"ALTER TABLE $out SET TBLPROPERTIES ('business.owner'='team')")
-    val changedMetadata = head(out)
-    refreshMv("pub564_mv")
-    head(out).version shouldBe changedMetadata.version + 1L
-    head(out).metadata.configuration("business.owner") shouldBe "team"
-    assertMvCorrect(out, query)
     sql("INSERT INTO pub564_src VALUES (3,'b')")
     refreshMv("pub564_mv")
     val appended = head(out)
@@ -152,14 +146,6 @@ class PublishedTableCdfSpec extends IvmParitySpecBase("published-table") with Cd
     consume()
     sql(s"OPTIMIZE $out").collect()
     sql(s"VACUUM $out RETAIN 168 HOURS").collect()
-    sql(s"VACUUM delta.`${meta(view).location}` RETAIN 168 HOURS").collect()
-    val maintained = head(out)
-    CommandConcurrencyInjection.withPublicationPoint(_ => fail("Maintenance-only publication attempted a commit")) {
-      refreshMv(view)
-    }
-    head(out).version shouldBe maintained.version
-    assertMvCorrect(out, query)
-    consume()
     sql("DELETE FROM pub177_src WHERE k=2")
     refreshMv(view)
     assertMvCorrect(out, query)

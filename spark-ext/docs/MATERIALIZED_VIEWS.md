@@ -214,13 +214,9 @@ but leaves rows and metadata unchanged for REFRESH to recover. The MV's
 committed state can be ahead of publication, never use an unacknowledged cut
 as a source. A committed publication records its cursor atomically with the
 rows. An ordinary idle refresh leaves the public table's version, files and
-receipt unchanged when both the backing cut and destination receipt are current,
-or their intervening commits contain only commit information or file actions
-with `dataChange=false`. This includes VACUUM and OPTIMIZE without metadata,
-protocol or transaction actions. Each interval must be complete and readable;
-the shortcut never infers unchanged rows from missing history. Physical versions
-can therefore be newer than the recorded publication receipts. Identity, schema
-and catalog guards still run; other commits and unfinished publications retain
+receipt unchanged when its current version is exactly the recorded receipt
+and the acknowledged backing cut has not advanced. Identity, schema and
+catalog guards still run; foreign commits and unfinished publications retain
 their recovery checks. Row-local changes use signed
 backing images when available; deletes use deletion vectors where supported
 or rewrite touched files. Signed projection replacements and publication deletes

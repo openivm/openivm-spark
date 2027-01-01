@@ -898,10 +898,9 @@ such publication is a generation, so it counts toward
 The same count spares a REFRESH the garbage-collection plan that reads every
 view's metadata: while no durable change has finished since a plan that left
 nothing to delete, such as one whose consumed staging other views still
-reference, a REFRESH plans nothing. The first orphan sweep shares one background
-reference scan across concurrent refreshes. Cleanup still requires a publication
-after the scan and rejects a plan invalidated by a staging registration. Later
-sweeps and sessions without tracked acknowledgment retain their usual planning.
+reference, a REFRESH plans nothing. A due orphan sweep still plans, and a
+session without covered acknowledgment, several processes or the Delta catalog
+plans every REFRESH, as before.
 
 Eligibility requires an explicit or default local `spark.openivm.statePath`
 disjoint from the Spark warehouse (a warehouse on OneLake or another remote
