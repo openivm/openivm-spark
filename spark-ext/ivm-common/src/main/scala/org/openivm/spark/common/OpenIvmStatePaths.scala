@@ -4,7 +4,7 @@ import org.apache.spark.sql.SparkSession
 import org.openivm.spark.common.rocksdb.RocksDBCodec
 
 import java.io.File
-import java.nio.file.{Files, Path, Paths}
+import java.nio.file.{Files, LinkOption, NoSuchFileException, Path, Paths}
 import scala.jdk.CollectionConverters._
 
 /** Deterministic local paths for sharded OpenIVM state. Every identity component
@@ -50,20 +50,27 @@ private[common] object OpenIvmStatePaths {
   def existingMvDbPaths(spark: SparkSession): Seq[String] =
     existingShardDbPaths(mvsRoot(spark))
 
+  def mvDbPathsForOwnershipProof(spark: SparkSession): Seq[String] =
+    existingShardDbPaths(mvsRoot(spark), strict = true)
+
   def existingBaseTableDbPaths(spark: SparkSession): Seq[String] =
     existingShardDbPaths(tablesRoot(spark))
 
   def isExistingDb(path: String): Boolean = Files.exists(Paths.get(path).resolve("CURRENT"))
 
-  private def existingShardDbPaths(root: Path): Seq[String] = {
-    if (!Files.isDirectory(root)) return Seq.empty
-    val children = Files.list(root)
+  private def existingShardDbPaths(root: Path, strict: Boolean = false): Seq[String] = {
+    if (!strict && !Files.isDirectory(root)) return Seq.empty
+    val children =
+      try Files.list(root)
+      catch { case _: NoSuchFileException if strict && Files.notExists(root, LinkOption.NOFOLLOW_LINKS) => return Nil }
     try {
       children
         .iterator()
         .asScala
         .map(_.resolve("rocksdb"))
-        .filter(path => Files.exists(path.resolve("CURRENT")))
+        .filter(path =>
+          if (strict) !Files.notExists(path, LinkOption.NOFOLLOW_LINKS) else Files.exists(path.resolve("CURRENT"))
+        )
         .map(_.toString)
         .toVector
         .sorted

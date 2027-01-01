@@ -96,7 +96,7 @@ class RetainedDeltaRecoverySpec extends IvmParitySpecBase("retained-delta-recove
           OpenIvmRocksDBRegistry.closeAll()
         }
         val receipt = approved(refresh).head
-        receipt.getString(5) shouldBe "incremental_executed"
+        receipt.getString(5) shouldBe (if (interrupt) "no_pending_deltas" else "incremental_executed")
         val end     = mvDataVersion(mv)
         val commits = log.getChanges(base + 1L, failOnDataLoss = true).map(_._2.toVector).toVector
         commits.flatMap(_.collect { case i: CommitInfo => i.operation }) shouldBe Vector("WRITE", "OPTIMIZE")
@@ -177,11 +177,9 @@ class RetainedDeltaRecoverySpec extends IvmParitySpecBase("retained-delta-recove
       compacted should be > written
       sql(s"INSERT INTO $src VALUES (3)")
       guarded(mv).getString(5) shouldBe "incremental_executed"
-      mvDataVersion(mv) shouldBe compacted
-      CdfWatermarkCatalog.get(spark, mv, source) shouldBe Some(1L)
+      mvDataVersion(mv) shouldBe compacted + 1
+      CdfWatermarkCatalog.get(spark, mv, source) shouldBe Some(2L)
       RetainedDeltaRows.pending(spark, mv) shouldBe None
-      assertMvCorrect(mv, "SELECT * FROM VALUES (1),(2),(2) AS t(id)")
-      guarded(mv).getString(5) shouldBe "incremental_executed"
       assertMvCorrect(mv, s"SELECT id FROM $src")
       val end = mvDataVersion(mv)
       CdfWatermarkCatalog.removeForView(spark, mv)
@@ -275,7 +273,7 @@ class RetainedDeltaRecoverySpec extends IvmParitySpecBase("retained-delta-recove
     assertMvCorrect(mv, "SELECT * FROM VALUES (1,15L,4L),(2,NULL,1L) AS t(k,total,n)")
   }
 
-  it("recovers exactly the interrupted transaction without replaying its rows or consuming later commits") {
+  it("recovers the interrupted transaction without replaying its rows, then applies later commits") {
     val src = "rdr_publish"
     val mv  = "rdr_resume"
     spark.sql(s"CREATE TABLE $src (k INT) USING DELTA")
@@ -297,10 +295,8 @@ class RetainedDeltaRecoverySpec extends IvmParitySpecBase("retained-delta-recove
     OpenIvmRocksDBRegistry.closeAll()
     sql(s"INSERT INTO $src VALUES (3)")
     guarded(mv).getString(5) shouldBe "incremental_executed"
-    mvDataVersion(mv) shouldBe written
-    assertMvCorrect(mv, "SELECT * FROM VALUES (1),(2),(2) AS t(k)")
-    CdfWatermarkCatalog.get(spark, mv, source) shouldBe Some(2L)
-    guarded(mv).getString(5) shouldBe "incremental_executed"
+    mvDataVersion(mv) shouldBe written + 1
+    CdfWatermarkCatalog.get(spark, mv, source) shouldBe Some(3L)
     assertMvCorrect(mv, s"SELECT k FROM $src")
     guarded(mv).getString(5) shouldBe "no_pending_deltas"
     spark.sql(s"INSERT INTO delta.`${initial.location}` VALUES (42)")

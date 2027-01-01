@@ -112,15 +112,25 @@ uses it. Removing the opt-in or changing another declaration property still refu
 An identical CREATE IF NOT EXISTS on a previously published view leaves foreign
 destination rows untouched until REFRESH; first CREATE and interrupted first-publication
 retries still publish the new view's own snapshot.
+If an interrupted first publication has no registered destination, `SHOW OPENIVM
+REFRESH ELIGIBILITY` returns `lifecycle_required` with `public_relation_missing`.
+Repeat the identical CREATE IF NOT EXISTS to finish publication before REFRESH.
 Each takeover records `openivm.publication.originalVersion` for Delta RESTORE
 (subject to retention) and `openivm.publication.reason=replace_takeover`.
 A concurrent destination change refuses the commit. Schema/type/location checks
-and other-publisher ownership still refuse; the default remains parity-only.
+and a still-registered publisher's ownership still refuse; the default remains parity-only.
+After an OpenIVM DROP, a new CREATE with `openivm.publish.replace=true` may
+reclaim the retained table when its previous generation is no longer registered.
 Existing STRICT consumers, including clocked views, consume a takeover's proven
 row changes; its publication reason is a receipt, not a change to the table contract.
 Exact log/CDF readers also replay partial publications when joined to skip-listed
 inputs, preserving those inputs' accepted rows. This requires the publication's
 own commit receipt; inherited or stale receipt metadata is not proof.
+When the published table itself is skip-listed, the reader accepts insert-only
+publications and skips publications that change or remove existing rows.
+Multiple CREATE OR REPLACE rebuilds in the same continuous Delta log are read as
+the net change from the accepted cut, including before the publisher retakes the
+table. Each intervening commit must preserve the reader's other contracts.
 Read-neutral Delta settings, including Fabric V-Order and statistics settings,
 do not change that proof. Missing change history or other metadata changes still require the reported
 one-time `REFRESH MATERIALIZED VIEW ... FULL` recovery before incremental refresh resumes.
@@ -146,7 +156,10 @@ the full-copy writer from the schedule. Do not use adapter drop/rebuild for
 cutover. Existing external readers still use `sales`; `ref()` names the MV.
 
 **Recovery.** If CREATE stops, replay the identical `IF NOT EXISTS` statement
-with the original guard. After a stopped refresh, retry REFRESH. The MV's
+with the original guard. After a stopped refresh, retry REFRESH. An identical
+CREATE IF NOT EXISTS may precede that retry: when the backing cut is ahead of
+its acknowledgement, it validates the existing declaration and destination
+but leaves rows and metadata unchanged for REFRESH to recover. The MV's
 committed state can be ahead of publication, never use an unacknowledged cut
 as a source. A committed publication records its cursor atomically with the
 rows; an idle refresh advances only metadata. Row-local changes use signed
@@ -155,6 +168,10 @@ or rewrite touched files. A limit or absent feed can require comparing both
 snapshots. Use `REFRESH MATERIALIZED VIEW dbo.sales_mv_v1 FULL` for an explicit
 rebuild when change history has expired. If the identity, schema or external
 write guard fails, stop and reconcile; never advance the guard blindly.
+
+A recovered CREATE retains its original source-commit witnesses. A rewritten
+source commit at the same table ID and version refuses before the saved load
+is reused or published.
 
 A downstream `INCREMENTAL STRICT` view can consume a public table's ordinary
 overwrite-mode writes (including `INSERT OVERWRITE`) from a verified Delta
@@ -608,6 +625,9 @@ changing `spark.sql.legacy.sizeOfNull` from `true` to `false` changes
 On mismatch, `INCREMENTAL STRICT` refuses before writing or advancing cursors
 (`sql_settings_unproven`). Restore the original settings or run `REFRESH
 MATERIALIZED VIEW name FULL` to record a new baseline under the same policy.
+Run `FULL` in the scheduled refresh's session profile, or match its effective
+SQL settings before running the command. The command records the settings of
+the session that executes it, not those of the next scheduled refresh.
 `AUTO` and `INCREMENTAL` recompute from captured inputs (`full_refresh_executed`,
 reason `sql_settings_changed`), then can refresh incrementally again.
 `ALTER MATERIALIZED VIEW ... ADVANCE SOURCE VERSIONS` cannot recompute;
@@ -2343,6 +2363,9 @@ STRICT reader uses the change feed instead when its acknowledged source ID,
 path, watermark, metadata and complete file range are verified (see
 [Publishing to a plain Delta table](#publishing-to-a-plain-delta-table-and-taking-over-production-data)). `spark.openivm.deltaInputs.replacementDiff.enabled=false` turns it
 off.
+This also covers a replacement that changed the input's ID before a `RESTORE`
+returned it to a snapshot with the original ID, when the log proves both
+transitions. Appends preserved by or made after the restore are included.
 `INCREMENTAL STRICT` normally rejects that recomputation without writing.
 `REFRESH MATERIALIZED VIEW <name> FULL` recomputes it in place and keeps its
 policy and the views that read it, and the refusal names it. A
@@ -2534,6 +2557,14 @@ missing or different evidence, a different declaration, or a changed target fail
 with `OPENIVM_CREATE_NOT_ADOPTED`. A client query hash alone never replaces this
 proof. Older interrupted loads without the precommit proof retain their existing
 recovery restrictions.
+
+For an unpublished `INCREMENTAL STRICT` partitioned window over ordinary CDF
+inputs (no clock, per-source policy or time-travel pin), a retry can reuse the
+sealed table without a `FULL` refresh. After verifying the original CREATE proof,
+it compares the stored rows, including duplicates, with the defining query at
+the recorded input versions. Only a match establishes the retry's window SQL
+settings. Missing files or different rows prevent publication; a client query
+hash alone does not establish those settings.
 
 Initial-load proofs are published through a no-replace atomic rename. Publishing
 identical bytes again is idempotent, including concurrent publishers and Delta
@@ -2918,6 +2949,11 @@ resolved Delta source by physical identity, even through an alias or path.
 After an interrupted first CREATE, let the unchanged statement finish once,
 then change the SQL.
 
+If a CDF CREATE stopped after installing its public view but before registering the materialized view,
+repeat the identical `CREATE MATERIALIZED VIEW IF NOT EXISTS`. The retry keeps the public view only if
+its definition and properties match, it reads the original backing table, and that table's completed
+CREATE proof verifies. It does not drop or replace a different view with the same name.
+
 With a Delta catalog and intercepted changes, CREATE publishes the catalog row
 and then a completed-refresh witness in the view's state. If that witness write
 fails, or the driver stops between the two, the next `REFRESH` of the same
@@ -2932,6 +2968,29 @@ After the initial load, `CREATE` reads the committed Delta table ID before
 publishing the view. For connection or socket timeouts and service-busy
 responses such as HTTP 503, it retries only that read, not the load, after
 0.5, 1 and 1.5 seconds. A missing or unreadable ID still prevents publication.
+
+With required (`NOT NULL`) columns, the first Delta commit declares the schema
+before the initial rows are written. If the driver stops, rerun the same CREATE.
+For a proved, unpublished CDF load, the retry can seal an already committed
+append without rewriting it. If only the empty declaration committed, it can
+instead replay the original input snapshots and recorded clock, committing the
+rows and seal together. Both keep the table ID and leave uncommitted Parquet
+files untouched. Another catalog claim, an unproved commit, or an input cut
+that cannot be replayed prevents recovery.
+
+For a fresh CDF load without required columns, CREATE writes the direct or backing table
+in a private directory when the destination supports a same-filesystem, no-overwrite
+rename (local filesystem or ABFS). In a managed `Tables` layout the private directory
+is under `Files`; for an absent external destination it is under the work root.
+A stop before promotion leaves no partial table at the public name. Repeat CREATE to
+load a fresh input cut. A stop after promotion uses the existing committed-load checks.
+This does not authorize recovery of historical unlogged Parquet: if a previous
+attempt left files but its Delta history is missing, CREATE still refuses.
+
+For an unregistered direct CDF table with required columns and only empty Delta log
+directories, repeat `CREATE MATERIALIZED VIEW IF NOT EXISTS`. CREATE verifies the
+target is unclaimed and installs just the pending schema in version zero before writing
+any rows. It neither deletes the directories nor adopts any data.
 
 A managed lakehouse such as Fabric registers every table folder that holds a
 `_delta_log`. A CREATE cancelled before its initial load's first Delta commit
@@ -4330,8 +4389,13 @@ retry. With no pending deletion, dropping a missing view with `IF EXISTS`
 neither opens the state-sync destination nor creates a snapshot. It does
 remove an initial load that an interrupted CREATE of that name left before
 certification, as described in [Streaming tables](STREAMING_TABLES.md).
-If an older CREATE failed while capturing a retained input, the next CREATE
-can report `Incomplete MV registration` even though no table exists.
+A sibling's snapshot can capture an unfinished CREATE's input store before
+its registration. The eligibility probe reports `registration_missing`, so
+the identical `CREATE MATERIALIZED VIEW IF NOT EXISTS` can perform guarded
+recovery before REFRESH. Recovery still checks declaration, ownership and
+load proofs; a V3 restore keeps the portable Delta-input identity when the
+new driver uses a different local state directory.
+For an older failed retained-input capture with no table,
 `DROP MATERIALIZED VIEW name` (with or without `IF EXISTS`) removes the
 unpublished input store and publishes its removal. It refuses a partial
 catalog record, an existing target, or state it cannot identify as an
@@ -4385,11 +4449,13 @@ returns `PASS`, `FAIL` or `UNAVAILABLE` with a reason.
 `RESTRICT`. A root with dependent materialized views or streaming tables
 raises `OPENIVM_DROP_RESTRICTED` before any reader is removed or stopped.
 `IF EXISTS` ignores a missing root only. `CASCADE` explicitly removes the
-readers, leaves first. A successful DROP returns one row per dependent (`dropped_dependent`, `kind`)
-in removal order, not a row for the requested view. `dropped_dependent` is
-fully qualified (for example, `spark_catalog.sales.daily`). A leaf or a
-missing `IF EXISTS` target returns no rows. An MV-only cascade also logs a
-single `WARN` listing the same qualified names in the same order.
+readers, leaves first. Overlapping cascades recheck the remaining readers
+before dropping them; an already-removed root is a no-op even without
+`IF EXISTS`. A successful DROP returns one row per dependent it removed
+(`dropped_dependent`, `kind`) in removal order, not a row for the requested view.
+`dropped_dependent` is fully qualified (for example, `spark_catalog.sales.daily`).
+A leaf or an ignored missing root returns no rows. An MV-only cascade also
+logs a single `WARN` listing the same qualified names in the same order.
 
 Before upgrading a job that intentionally removes a whole graph, change the
 statement to `DROP MATERIALIZED VIEW IF EXISTS p CASCADE` or drop leaves first.

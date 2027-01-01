@@ -150,8 +150,15 @@ private[commands] object WriteSizing {
     * with, every shuffle partition where AQE coalesces none. It writes through optimized write instead, binned by its
     * bytes.
     */
-  def sliceConf(spark: SparkSession): Map[String, String] =
-    if (spark.sessionState.conf.numShufflePartitions <= 1) Map.empty else optimizedWrite(spark)
+  def sliceConf(spark: SparkSession): Map[String, String] = {
+    def enabled(key: String): Boolean = spark.conf.getOption(key).exists(_.equalsIgnoreCase("true"))
+    // Full native execution cannot pass Gluten's columnar batches through Delta's optimized writer.
+    def fullNative =
+      enabled("spark.native.enabled") && enabled("spark.gluten.enabled") && !enabled(
+        "spark.gluten.sql.columnar.scanOnly"
+      )
+    if (spark.sessionState.conf.numShufflePartitions <= 1 || fullNative) Map.empty else optimizedWrite(spark)
+  }
 
   /** The settings of a load that writes all rows of `plan` to a table of these properties. Optimized write shuffles
     * every row once more to bin it by bytes, so a load whose files are large enough without it goes without: one that

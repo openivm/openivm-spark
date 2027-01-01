@@ -357,6 +357,45 @@ class OpenIvmRocksDBSpec extends AnyFunSpec with Matchers {
       } finally deleteRecursively(dir)
     }
 
+    it("rolls and purges info logs while an open store remains readable and excludes them from backup") {
+      val root       = newDbDir("rolling-info-logs")
+      val dir        = new File(root, "live")
+      val checkpoint = new File(root, "checkpoint")
+      val db         = new OpenIvmRocksDB(dir.getAbsolutePath, OpenIvmRocksDBConf.default, Seq("meta"))
+      val key        = RocksDBCodec.utf8("key")
+      var seen       = Set.empty[String]
+      var round      = 0
+      def logs       = dir.listFiles().filter(file => file.getName == "LOG" || file.getName.startsWith("LOG.old."))
+      try {
+        OpenIvmRocksDB.beforeSnapshotOpenHookForTesting = _ => {
+          db.checkpointTo(checkpoint.toPath)
+          deleteRecursively(checkpoint)
+        }
+        while (seen.size < OpenIvmRocksDB.InfoLogFiles.toInt + 3 && round < 500) {
+          round += 1
+          db.withBatch(batch => db.put(batch, "meta", key, RocksDBCodec.utf8(round.toString)))
+          OpenIvmRocksDB.readCommitted(dir.getAbsolutePath, Set("meta")) { reader =>
+            reader.get("meta", key).map(RocksDBCodec.fromUtf8)
+          } shouldBe OpenIvmRocksDB.CommittedRead.Read(Some(round.toString))
+          seen ++= logs.iterator.map(_.getName).filter(_.startsWith("LOG.old."))
+          logs.foreach(_.length() should be < (2L << 20))
+        }
+        seen.size should be >= OpenIvmRocksDB.InfoLogFiles.toInt + 3
+        val remaining = logs
+        remaining.length should be <= OpenIvmRocksDB.InfoLogFiles.toInt + 1
+        (seen -- remaining.map(_.getName)).nonEmpty shouldBe true
+        remaining.foreach(_.length() should be < (2L << 20))
+        remaining.map(_.length()).sum should be < ((OpenIvmRocksDB.InfoLogFiles + 1L) * (2L << 20))
+        val backup = OpenIvmStateSync.backupFiles(dir).map(_.getName).toSet
+        backup should contain("CURRENT")
+        backup.exists(name => name == "LOG" || name.startsWith("LOG.old.")) shouldBe false
+      } finally {
+        OpenIvmRocksDB.beforeSnapshotOpenHookForTesting = _ => ()
+        db.close()
+        deleteRecursively(root)
+      }
+    }
+
     it("flushes only the column families touched by the batch") {
       val dir  = newDbDir("flush-targets")
       val conf = OpenIvmRocksDBConf.default.copy(walEnabled = false)

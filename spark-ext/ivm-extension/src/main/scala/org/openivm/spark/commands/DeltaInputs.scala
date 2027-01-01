@@ -594,17 +594,21 @@ private[commands] object DeltaInputs extends Logging {
     */
   def kept(spark: SparkSession, create: CreateMaterializedViewCommand): Option[MvMetadata] = {
     // Read-only, so CREATE still validates its feeds before anything initializes the catalog.
-    def existing =
-      try MvCatalog.lookupReadOnly(spark, create.name)
-      catch { case error: IllegalStateException if incompleteRegistration(error) => None }
+    def existing = lifecycleRegistration(spark, create.name)
     if (create.refreshExisting.isDefined) existing
     else if (create.orReplace) existing.filter(MaterializedViewReplacement.sameDefinition(spark, create, _))
     else if (create.ifNotExists) existing
     else None
   }
 
-  private def incompleteRegistration(error: IllegalStateException): Boolean =
-    Option(error.getMessage).exists(_.startsWith("Incomplete MV registration for "))
+  // An unfinished registration needs CREATE's recovery proofs, not REFRESH. All other read failures still refuse.
+  def lifecycleRegistration(spark: SparkSession, name: TableIdentifier): Option[MvMetadata] =
+    try MvCatalog.lookupReadOnly(spark, name)
+    catch {
+      case error: IllegalStateException
+          if Option(error.getMessage).exists(_.startsWith("Incomplete MV registration for ")) =>
+        None
+    }
 
   /** [[implicitDeclarations]] for `create`, keeping the options of the view it [[kept]]. */
   def implicitDeclarations(spark: SparkSession, create: CreateMaterializedViewCommand): Seq[Declaration] =

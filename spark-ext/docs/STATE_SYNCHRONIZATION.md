@@ -16,6 +16,10 @@ The queue and lock retries share `spark.openivm.rocksdb.lockTimeout`
 `OPENIVM_STATE_LOCKED` (held store). Synchronized roots still require one
 writer; other shared stores still need `spark.openivm.rocksdb.multiProcess`.
 
+RocksDB diagnostic info logs roll at 1 MiB and retain five recent files, even
+while a store stays open. These local `LOG` and `LOG.old.*` files are excluded
+from state-sync uploads; numbered `.log` write-ahead files are not info logs.
+
 ## Crash-safe snapshots
 
 Synchronous backups retain per-namespace request barriers: only requests captured

@@ -385,8 +385,8 @@ object DeltaInputPlan {
         )
         bound
       case None =>
-        MvCatalog
-          .lookupReadOnly(spark, name)
+        DeltaInputs
+          .lifecycleRegistration(spark, name)
           .flatMap(_.properties.get(MvMetadata.TargetDeltaTableIdKey))
           .orElse(registered.flatMap(_.get(MvMetadata.TargetDeltaTableIdKey)))
     }
@@ -478,7 +478,7 @@ object DeltaInputPlan {
       scoped: Option[Map[String, String]] => Scope
   ): Scope = {
     import MvCommandHelper._
-    MvCatalog.lookupReadOnly(spark, name) match {
+    DeltaInputs.lifecycleRegistration(spark, name) match {
       case Some(meta) => scoped(Some(meta.properties).filter(_.contains(DeltaSourcePolicy.Property)))
       case None =>
         val recovered = Seq(name, dataTableId(name)).flatMap { id =>
@@ -819,8 +819,8 @@ object DeltaInputPlan {
       )
     }
     val settings = ClockedCdf.settings(spark, sql, query, query, None)
-    val targetId = MvCatalog
-      .lookupReadOnly(spark, name)
+    val targetId = DeltaInputs
+      .lifecycleRegistration(spark, name)
       .flatMap(_.properties.get(MvMetadata.TargetDeltaTableIdKey))
       .orElse(registered.flatMap(_.get(MvMetadata.TargetDeltaTableIdKey)))
     Some(

@@ -353,8 +353,7 @@ object OpenIvmRocksDB {
   private val SnapshotMaxOpenFiles = 64
   private val TouchedFamilyTag     = RocksDBCodec.utf8("openivm-touched-family")
   private val LegacyCommittedTag   = RocksDBCodec.utf8("committed")
-  // The info logs a store keeps, about 50 KiB each: the open being diagnosed, the recovery or failure before it and
-  // the runs that led there.
+  // Keep recent diagnostics across both reopens and size-based rolls of a continuously open store.
   private[rocksdb] val InfoLogFiles = 5L
 
   private def txnPrefix(txnId: String): Array[Byte] =
@@ -1379,7 +1378,6 @@ final class OpenIvmRocksDB(
       .setCreateMissingColumnFamilies(true)
       .setAtomicFlush(true)
       .setAllowFAllocate(false)
-      .setKeepLogFileNum(InfoLogFiles)
     var openedDb: RocksDB = null
     try {
       openedDb = OpenIvmRocksDBMemory.withDescriptors(allColumnFamilies)(openNative(options, _, handles))

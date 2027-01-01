@@ -2,12 +2,18 @@ package org.openivm.spark.commands
 
 import com.fasterxml.jackson.databind.{ObjectMapper, SerializationFeature}
 import org.apache.hadoop.fs.{FileAlreadyExistsException, Path}
-import org.apache.spark.sql.SparkSession
+import org.apache.spark.sql.{DataFrame, SaveMode, SparkSession}
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.catalog.{CatalogTable, CatalogTableType}
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
-import org.apache.spark.sql.delta.{DeltaLog, OpenIvmPrecommitTransaction, OptimisticTransaction, Snapshot}
-import org.apache.spark.sql.delta.actions.{Action, CommitInfo, Metadata, Protocol}
+import org.apache.spark.sql.delta.{
+  DeltaLog,
+  DeltaOperations,
+  OpenIvmPrecommitTransaction,
+  OptimisticTransaction,
+  Snapshot
+}
+import org.apache.spark.sql.delta.actions.{Action, CommitInfo, DomainMetadata, Metadata, Protocol}
 import org.openivm.spark.analyzer.DeltaWriteTransactions
 import org.openivm.spark.common.{
   DeltaTableVersion,
@@ -92,13 +98,115 @@ private[commands] final class CreateRecoveryProof(
       if (txn.deltaLog.dataPath != target) txn
       else
         new OpenIvmPrecommitTransaction(txn.deltaLog, txn.catalogTable, txn.snapshot) {
-          override protected def stageCommit(version: Long, actions: Seq[Action]): Unit =
+          override protected def stageCommit(version: Long, actions: Seq[Action]): Unit = {
+            // A stopped declared load is recoverable only at v0 or v1, not after a post-append OPTIMIZE.
+            if (metadata.configuration.get(MvCommandHelper.CreateRecoveryWatermarksMarker).contains("pending"))
+              suppressAutoCompaction()
             stage(this, actions, token, version)
+          }
         }
     }(body)
   }
 
-  def stage(txn: OptimisticTransaction, actions: Seq[Action], token: String, version: Long): Unit =
+  /** Install only the native schema declaration into an unclaimed, directory-only target. No Parquet is
+    * written until the pending declaration commits, so another lost driver at v0 still leaves only directories.
+    */
+  def declareEmpty(template: Snapshot, token: String): Unit = {
+    require(template.version == 0L && template.metadata.configuration.get(CreateCommitReceipt.TokenKey).contains(token))
+    val actions = template.deltaLog.getChanges(0L, failOnDataLoss = true).take(1).toList match {
+      case List((0L, entries)) => entries
+      case _                   => throw new IllegalStateException("Missing private schema declaration")
+    }
+    require(
+      actions.forall {
+        case _: CommitInfo | _: Metadata | _: Protocol => true
+        case d: DomainMetadata                         => d.domain == "delta.clustering"
+        case _                                         => false
+      },
+      "Unexpected action in a private schema declaration"
+    )
+    val log  = DeltaLog.forTable(spark, new Path(location))
+    val base = log.update()
+    require(
+      base.version == -1L && ReservedCreate.emptyTarget(spark, log.dataPath),
+      "Declared CREATE target was claimed"
+    )
+    val txn = new OpenIvmPrecommitTransaction(log, None, base) {
+      override protected def stageCommit(version: Long, changes: Seq[Action]): Unit = {
+        require(
+          version == 0L && ReservedCreate.emptyTarget(CreateRecoveryProof.this.spark, deltaLog.dataPath),
+          "Declared CREATE target was claimed"
+        )
+        stage(this, changes, token, version)
+      }
+    }
+    // A table-specific commit coordinator cannot be transplanted from the private declaration.
+    require(
+      !template.metadata.configuration.keys
+        .exists(_.toLowerCase(java.util.Locale.ROOT).startsWith("delta.coordinatedcommits.")) &&
+        !template.protocol.writerFeatures.exists(
+          _.exists(f =>
+            Set("catalogmanaged", "catalogowned", "coordinatedcommits")(f.toLowerCase(java.util.Locale.ROOT))
+          )
+        ),
+      "Cannot initialize a coordinated Delta declaration in an occupied directory"
+    )
+    txn.updateMetadataForNewTable(template.metadata.copy(id = java.util.UUID.randomUUID().toString))
+    txn.updateProtocol(template.protocol)
+    txn.commit(
+      actions.collect { case d: DomainMetadata => d },
+      DeltaOperations.CreateTable(txn.metadata, isManaged = false)
+    )
+  }
+
+  def finishDeclaredLoad(target: Snapshot, replay: Option[DataFrame]): CreateCommitReceipt = {
+    val log    = target.deltaLog
+    val marker = MvCommandHelper.CreateRecoveryWatermarksMarker
+    val props  = target.metadata.configuration
+    val token  = props(CreateCommitReceipt.TokenKey)
+    val next   = target.version + 1L
+    require(props.get(marker).contains("pending"), "Expected pending declared load")
+    verifyStaged(target)
+    if (replay.isDefined)
+      require(target.version == 0L && target.allFiles.isEmpty, s"Declared CREATE is not empty at $location")
+    else {
+      val append = target.version == 1L && log.getChanges(1L, failOnDataLoss = true).take(1).exists { case (v, a) =>
+        v == 1L && a.collect { case i: CommitInfo => i }.exists { i =>
+          i.operation == "WRITE" && i.operationParameters.get("mode").exists(m => m == "Append" || m == "\"Append\"")
+        }
+      }
+      require(append, s"Missing original declared CREATE append at $location")
+    }
+    val txn = new OpenIvmPrecommitTransaction(log, None, target) {
+      override protected def stageCommit(version: Long, actions: Seq[Action]): Unit = {
+        require(version == next, s"Declared CREATE changed before sealing at $location")
+        // The receipt covers this one commit, not an immediate second OPTIMIZE by its own writeFiles hook.
+        suppressAutoCompaction()
+        stage(this, actions, token, version, sealing = true)
+      }
+    }
+    txn.updateMetadata(target.metadata.copy(configuration = props.updated(marker, "true")))
+    replay match {
+      case Some(rows) => txn.commit(txn.writeFiles(rows), DeltaOperations.Write(SaveMode.Append))
+      case None       => txn.commit(Nil, DeltaOperations.SetTableProperties(Map(marker -> "true")))
+    }
+    val sealedLoad = log.update()
+    require(sealedLoad.version == next && sealedLoad.metadata.id == target.metadata.id, "Declared CREATE seal changed")
+    verifyStaged(sealedLoad)
+  }
+
+  // A stopped seal can already have staged its proof without committing. Leave that attempt
+  // intact; only the transaction ID in the winning Delta commit selects a recovery seal.
+  private def sealPath(marker: Path, txnId: String): Path =
+    marker.suffix(".seal." + RewriteLineage.sha256Utf8(txnId))
+
+  def stage(
+      txn: OptimisticTransaction,
+      actions: Seq[Action],
+      token: String,
+      version: Long,
+      sealing: Boolean = false
+  ): Unit =
     RefreshEvidence.viewDefinitions(plan).foreach { views =>
       require(txn.metadata.configuration.get(CreateCommitReceipt.TokenKey).contains(token), "CREATE token changed")
       val preceding = txn.deltaLog.update()
@@ -123,9 +231,10 @@ private[commands] final class CreateRecoveryProof(
           verifyStaged(preceding, bindInputs = true, readLocation = txn.deltaLog.dataPath.toString).commits
         }
       Seq(true, false).foreach { bindInputs =>
+        val marker = stagedPath(spark, location, token, version, declaration = !bindInputs)
         write(
           spark,
-          stagedPath(spark, location, token, version, declaration = !bindInputs),
+          if (sealing) sealPath(marker, txn.txnId) else marker,
           stagedDigest(txn.metadata, version, token, txn.txnId, previous, actions, views, bindInputs = bindInputs)
         )
       }
@@ -192,7 +301,9 @@ private[commands] final class CreateRecoveryProof(
         sqlSettings,
         bindInputs
       )
-      matches(spark, marker, expected)
+      matches(spark, marker, expected) || ((target.version == 1L || target.version == 2L) &&
+        target.metadata.configuration.get(MvCommandHelper.CreateRecoveryWatermarksMarker).contains("true") &&
+        matches(spark, sealPath(marker, transactions.head), expected))
     }
     if (!verified)
       reject(

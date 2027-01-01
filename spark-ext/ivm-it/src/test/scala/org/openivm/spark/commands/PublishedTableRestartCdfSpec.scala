@@ -1,9 +1,10 @@
 package org.openivm.spark.commands
 
+import java.io.IOException
 import java.nio.file.{Files, Paths}
 
 import org.apache.spark.sql.SparkSession
-import org.openivm.spark.common.DeltaTableVersion
+import org.openivm.spark.common.{DeltaTableVersion, MvCatalog}
 import org.openivm.spark.common.rocksdb.StateSyncWriterLeaseSpec
 
 private[commands] object PublishedTableStop {
@@ -17,60 +18,236 @@ private[commands] object PublishedTableStop {
     val spark = RetypeStopRestart.start(root, 0)
     spark.sql(s"CREATE TABLE $input(k INT,v INT) USING DELTA TBLPROPERTIES ('delta.enableChangeDataFeed'='true')")
     spark.sql(s"INSERT INTO $input VALUES (1,10),(1,20),(2,30)")
-    spark.sql(s"CREATE TABLE $out USING DELTA AS $query")
-    val initial = snapshot(spark)
+    if (args(2).startsWith("reclaim-")) {
+      val initial = s"CREATE MATERIALIZED VIEW IF NOT EXISTS $view TBLPROPERTIES " +
+        "('openivm.publish.table'='pub_stop_output', 'openivm.publish.replace'='true') " +
+        s"REFRESH POLICY INCREMENTAL STRICT AS $query"
+      spark.sql(initial).collect()
+      val next = initial.replace("SUM(v) AS total", "SUM(v)+1 AS total")
+      Files.write(root.resolve("ddl"), next.getBytes("UTF-8"))
+      spark.sql(s"DROP MATERIALIZED VIEW $view CASCADE").collect()
+      if (args(2) == "reclaim-dropped") Runtime.getRuntime.halt(73)
+      CommandConcurrencyInjection
+        .withPublicationPoint(committed => if (!committed) Runtime.getRuntime.halt(73))(spark.sql(next).collect())
+      throw new IllegalStateException("Reclaim did not reach its stop point")
+    }
+    val unfinished = args(2).startsWith("finalize")
+    val fresh      = args(2) == "fresh-after"
+    val takeover =
+      if (unfinished || fresh) ""
+      else {
+        spark.sql(s"CREATE TABLE $out USING DELTA AS $query")
+        val initial = snapshot(spark)
+        s", 'openivm.publish.takeover'='${initial.metadata.id}@${initial.version}'"
+      }
+    if (unfinished) spark.sql(s"ALTER TABLE $input SET TBLPROPERTIES ('openivm.skipChangeCommits'='true')")
+    val policy = if (args(2) == "finalize-auto") "AUTO" else "INCREMENTAL STRICT"
     val ddl =
-      s"CREATE MATERIALIZED VIEW IF NOT EXISTS $view TBLPROPERTIES ('openivm.publish.table'='pub_stop_output', " +
-        s"'openivm.publish.takeover'='${initial.metadata.id}@${initial.version}') REFRESH POLICY INCREMENTAL STRICT AS $query"
+      s"CREATE MATERIALIZED VIEW IF NOT EXISTS $view TBLPROPERTIES " +
+        s"('openivm.publish.table'='pub_stop_output'$takeover, " +
+        s"'${MaterializedViewLifecycle.QueryHashKey}'='${RetypeStopRestart.Hash}') REFRESH POLICY $policy AS $query"
     Files.write(root.resolve("ddl"), ddl.getBytes("UTF-8"))
     val refresh = args(1) == "refresh"
     if (refresh) {
       spark.sql(ddl)
       spark.sql(s"INSERT INTO $input VALUES (2,20),(3,5)")
     }
+    if (unfinished) {
+      val failure = new IOException("publisher refresh interrupted")
+      try {
+        CommandConcurrencyInjection.withBeforeRefreshFinalize(throw failure) {
+          spark.sql(s"REFRESH MATERIALIZED VIEW $view").collect()
+        }
+        throw new IllegalStateException("Expected interrupted refresh")
+      } catch { case error: IOException if error eq failure => () }
+      spark.sql(s"INSERT INTO $input VALUES (3,7),(4,10)")
+      spark.sql(s"CREATE MATERIALIZED VIEW pub_stop_sibling REFRESH POLICY INCREMENTAL STRICT AS $query")
+      Runtime.getRuntime.halt(73)
+    }
     CommandConcurrencyInjection.withPublicationPoint(committed =>
-      if (committed == (args(2) == "after")) Runtime.getRuntime.halt(73)
+      if (committed == args(2).endsWith("after")) Runtime.getRuntime.halt(73)
     ) {
       spark.sql(if (refresh) s"REFRESH MATERIALIZED VIEW $view" else ddl).collect()
     }
   }
 }
 
+private[commands] object WindowPublisherStop {
+  val view = "default.pub_cold_window"
+  val out  = "default.pub_cold_out"
+  val base = "default.pub_cold_base"
+  val src  = "default.pub_cold_events"
+  val body = s"SELECT id, CAST(ts AS DATE) AS d, COUNT(*) OVER (PARTITION BY CAST(ts AS DATE)) AS n FROM $src"
+  val ddl =
+    s"CREATE MATERIALIZED VIEW IF NOT EXISTS $view TBLPROPERTIES (" +
+      s"'openivm.publish.table'='pub_cold_out', 'openivm.publish.replace'='true', " +
+      s"'${MaterializedViewLifecycle.QueryHashKey}'='${RetypeStopRestart.Hash}', " +
+      """'openivm.contract.notNullColumns'='["id"]') """ +
+      s"REFRESH POLICY INCREMENTAL STRICT AS $body"
+
+  def main(args: Array[String]): Unit = {
+    val spark = RetypeStopRestart.start(Paths.get(args(0)), 0)
+    spark.sql(
+      s"CREATE TABLE $base(id INT, ts TIMESTAMP) USING DELTA TBLPROPERTIES ('delta.enableChangeDataFeed'='true')"
+    )
+    spark.sql(s"INSERT INTO $base VALUES (1,TIMESTAMP '2026-01-01 10:00:00'),(2,TIMESTAMP '2026-01-01 11:00:00')")
+    spark.sql(s"CREATE MATERIALIZED VIEW $src REFRESH POLICY INCREMENTAL STRICT AS SELECT id, ts FROM $base")
+    spark.sql(s"CREATE TABLE $out USING DELTA AS SELECT 99 AS id, DATE '2000-01-01' AS d, 9L AS n")
+    CreateRecoveryProof.withPublicationHook { (path, promoted) =>
+      if (promoted && path.getName == "_openivm-direct-create-v1") Runtime.getRuntime.halt(73)
+    }(spark.sql(ddl).collect())
+    throw new IllegalStateException("Window CREATE did not reach its stop point")
+  }
+}
+
 class PublishedTableRestartCdfSpec extends RetypeStopRestartScenarios(backing = true) {
+  it("recovers a cold constrained window publisher and refreshes it under STRICT") {
+    val root = Files.createTempDirectory(Paths.get("target").toAbsolutePath, "pub-cold-window-")
+    stopDriver(root, "org.openivm.spark.commands.WindowPublisherStop")
+    StateSyncWriterLeaseSpec.awaitExpiry(root.resolve("sync"))
+    val spark = RetypeStopRestart.start(root, 1)
+    try {
+      import WindowPublisherStop._
+      val id   = spark.sessionState.sqlParser.parseTableIdentifier(view)
+      val path = MvCommandHelper.mvLocation(spark, id)
+      val snap = DeltaTableVersion.requireSnapshot(spark, path)
+      snap.version shouldBe 2L
+      spark.sql(ddl).collect()
+      val adopted = DeltaTableVersion.requireSnapshot(spark, path)
+      (adopted.metadata.id, adopted.version) shouldBe ((snap.metadata.id, snap.version))
+      spark.sql(s"INSERT INTO $base VALUES (3,TIMESTAMP '2026-01-01 12:00:00')")
+      spark.sql(s"REFRESH MATERIALIZED VIEW $src").collect()
+      spark.sql(s"REFRESH MATERIALIZED VIEW $view").collect()
+      val expected = spark.sql(body)
+      val actual   = spark.table(out)
+      actual.exceptAll(expected).count() shouldBe 0L
+      expected.exceptAll(actual).count() shouldBe 0L
+    } finally {
+      spark.stop()
+      SparkSession.clearActiveSession()
+      SparkSession.clearDefaultSession()
+    }
+  }
+
   import PublishedTableStop._
-  Seq("create" -> "before", "create" -> "after", "refresh" -> "before", "refresh" -> "after").foreach {
-    case (operation, point) =>
-      it(s"#177 #564 recovers a cold driver stopped $point the $operation publication without duplicating rows") {
-        val root = Files.createTempDirectory(Paths.get("target").toAbsolutePath, "pub-stop-")
-        stopDriver(root, "org.openivm.spark.commands.PublishedTableStop", operation, point)
-        StateSyncWriterLeaseSpec.awaitExpiry(root.resolve("sync"))
-        val spark = RetypeStopRestart.start(root, 1)
-        try {
-          val ddl = new String(Files.readAllBytes(root.resolve("ddl")), "UTF-8")
-          def parity(expected: String): Unit = {
-            val a = spark.table(out)
-            val b = spark.sql(expected)
-            a.exceptAll(b).count() shouldBe 0L
-            b.exceptAll(a).count() shouldBe 0L
-          }
-          val before = snapshot(spark)
-          ddl should include(before.metadata.id)
-          if (operation == "refresh" && point == "before") parity("SELECT * FROM VALUES (1,30L),(2,30L) AS t(k,total)")
-          else parity(query)
-          if (operation == "create") {
-            spark.sql(ddl)
-            snapshot(spark).version shouldBe before.version + (if (point == "before") 1L else 0L)
-          } else spark.sql(s"REFRESH MATERIALIZED VIEW $view")
-          parity(query)
-          spark.sql(s"INSERT INTO $input VALUES (3,15),(4,10)")
-          spark.sql(s"REFRESH MATERIALIZED VIEW $view")
-          parity(query)
-          snapshot(spark).metadata.id shouldBe before.metadata.id
-        } finally {
-          spark.stop()
-          SparkSession.clearActiveSession()
-          SparkSession.clearDefaultSession()
-        }
+  it("routes an interrupted first publication through CREATE") {
+    val root = Files.createTempDirectory(Paths.get("target").toAbsolutePath, "pub-missing-")
+    stopDriver(root, "org.openivm.spark.commands.PublishedTableStop", "create", "fresh-after")
+    StateSyncWriterLeaseSpec.awaitExpiry(root.resolve("sync"))
+    val spark = RetypeStopRestart.start(root, 1)
+    try {
+      val probe   = s"SHOW OPENIVM REFRESH ELIGIBILITY $view EXPECT QUERY HASH '${RetypeStopRestart.Hash}'"
+      val missing = spark.sql(probe).head()
+      missing.getAs[String]("status") shouldBe "lifecycle_required"
+      missing.getAs[String]("reason") shouldBe "public_relation_missing"
+      MvCatalog.relationExists(spark, out) shouldBe false
+      spark.sql(new String(Files.readAllBytes(root.resolve("ddl")), "UTF-8")).collect()
+      val ready = spark.sql(probe).head()
+      ready.getAs[String]("status") shouldBe "eligible"
+      val refresh =
+        s"REFRESH MATERIALIZED VIEW $view EXPECT QUERY HASH '${RetypeStopRestart.Hash}' " +
+          s"EXPECT TABLE ID '${ready.getAs[String]("target_table_id")}' IF EXISTS"
+      def parity(): Unit = {
+        val actual   = spark.table(out)
+        val expected = spark.sql(query)
+        actual.exceptAll(expected).count() shouldBe 0L
+        expected.exceptAll(actual).count() shouldBe 0L
       }
+      parity()
+      spark.sql(refresh).collect()
+      parity()
+      spark.sql(s"INSERT INTO $input VALUES (3,15),(4,10)")
+      spark.sql(refresh).head().getAs[String]("outcome") shouldBe "incremental_executed"
+      parity()
+    } finally {
+      spark.stop()
+      SparkSession.clearActiveSession()
+      SparkSession.clearDefaultSession()
+    }
+  }
+
+  Seq("reclaim-dropped", "reclaim-before").foreach { cut =>
+    it(s"#791 cold retry reclaims a retired publication at $cut") {
+      val root = Files.createTempDirectory(Paths.get("target").toAbsolutePath, "pub-reclaim-stop-")
+      stopDriver(root, "org.openivm.spark.commands.PublishedTableStop", "create", cut)
+      StateSyncWriterLeaseSpec.awaitExpiry(root.resolve("sync"))
+      val spark = RetypeStopRestart.start(root, 1)
+      try {
+        val before = snapshot(spark)
+        val ddl    = new String(Files.readAllBytes(root.resolve("ddl")), "UTF-8")
+        def parity(expected: String): Unit = {
+          val a = spark.table(out)
+          val b = spark.sql(expected)
+          a.exceptAll(b).count() shouldBe 0L
+          b.exceptAll(a).count() shouldBe 0L
+        }
+        parity(query)
+        spark.sql(ddl).collect()
+        snapshot(spark).metadata.id shouldBe before.metadata.id
+        snapshot(spark).version shouldBe before.version + 1L
+        val changed = query.replace("SUM(v) AS total", "SUM(v)+1 AS total")
+        parity(changed)
+        spark.sql(ddl).collect()
+        snapshot(spark).version shouldBe before.version + 1L
+        spark.sql(s"INSERT INTO $input VALUES (3,15)")
+        spark.sql(s"REFRESH MATERIALIZED VIEW $view").collect()
+        parity(changed)
+      } finally {
+        spark.stop()
+        SparkSession.clearActiveSession()
+        SparkSession.clearDefaultSession()
+      }
+    }
+  }
+  Seq(
+    "create"  -> "before",
+    "create"  -> "after",
+    "refresh" -> "before",
+    "refresh" -> "after",
+    "refresh" -> "finalize-strict",
+    "refresh" -> "finalize-auto"
+  ).foreach { case (operation, point) =>
+    it(s"#177 #564 recovers a cold driver stopped $point the $operation publication without duplicating rows") {
+      val root = Files.createTempDirectory(Paths.get("target").toAbsolutePath, "pub-stop-")
+      stopDriver(root, "org.openivm.spark.commands.PublishedTableStop", operation, point)
+      StateSyncWriterLeaseSpec.awaitExpiry(root.resolve("sync"))
+      val spark = RetypeStopRestart.start(root, 1)
+      try {
+        val ddl = new String(Files.readAllBytes(root.resolve("ddl")), "UTF-8")
+        def parity(expected: String): Unit = {
+          val a = spark.table(out)
+          val b = spark.sql(expected)
+          a.exceptAll(b).count() shouldBe 0L
+          b.exceptAll(a).count() shouldBe 0L
+        }
+        val before = snapshot(spark)
+        if (!point.startsWith("finalize")) ddl should include(before.metadata.id)
+        if (operation == "refresh" && (point == "before" || point.startsWith("finalize")))
+          parity("SELECT * FROM VALUES (1,30L),(2,30L) AS t(k,total)")
+        else parity(query)
+        if (point.startsWith("finalize")) {
+          val backing    = DeltaTableVersion.registeredDeltaLogOption(spark, view).get.update().version
+          val id         = spark.sessionState.sqlParser.parseTableIdentifier(view)
+          val beforeMeta = MvCatalog.lookup(spark, id).get
+          spark.sql(ddl)
+          snapshot(spark).version shouldBe before.version
+          DeltaTableVersion.registeredDeltaLogOption(spark, view).get.update().version shouldBe backing
+          MvCatalog.lookup(spark, id).get shouldBe beforeMeta
+        }
+        if (operation == "create") {
+          spark.sql(ddl)
+          snapshot(spark).version shouldBe before.version + (if (point == "before") 1L else 0L)
+        } else spark.sql(s"REFRESH MATERIALIZED VIEW $view")
+        parity(query)
+        spark.sql(s"INSERT INTO $input VALUES (3,15),(4,10)")
+        spark.sql(s"REFRESH MATERIALIZED VIEW $view")
+        parity(query)
+        snapshot(spark).metadata.id shouldBe before.metadata.id
+      } finally {
+        spark.stop()
+        SparkSession.clearActiveSession()
+        SparkSession.clearDefaultSession()
+      }
+    }
   }
 }

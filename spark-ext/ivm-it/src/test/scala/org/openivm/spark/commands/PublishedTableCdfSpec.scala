@@ -1,5 +1,8 @@
 package org.openivm.spark.commands
 
+import java.io.IOException
+import java.nio.file.{Files, Paths}
+
 import org.apache.spark.sql.delta.Snapshot
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.delta.actions.{AddFile, RemoveFile}
@@ -288,11 +291,25 @@ class PublishedTableCdfSpec extends IvmParitySpecBase("published-table") with Cd
     sql(s"INSERT OVERWRITE TABLE $out $query")
     refreshMv(view)
     consume(changed = false)
-    sql(s"CREATE OR REPLACE TABLE $out USING DELTA AS SELECT 98 AS k,98 AS v,current_date() AS d")
-    head(out).metadata.id should not be original.metadata.id
-    sql(s"INSERT INTO $input VALUES (5,8,current_date())")
-    refreshMv(view)
-    consume()
+    Seq(false, true).foreach { retake =>
+      val prior = head(out).metadata.id
+      sql(
+        s"CREATE OR REPLACE TABLE $out USING DELTA AS SELECT k,v,current_date() AS d FROM VALUES (98,98),(98,98),(99,99) AS t(k,v)"
+      )
+      val intermediate = head(out).metadata.id
+      intermediate should not be prior
+      sql(s"OPTIMIZE $out")
+      sql(
+        s"CREATE OR REPLACE TABLE $out USING DELTA AS SELECT k,v,current_date() AS d FROM VALUES (97,97),(97,97),(99,99) AS t(k,v)"
+      )
+      head(out).metadata.id should not be intermediate
+      sql(s"OPTIMIZE $out")
+      if (retake) {
+        sql(s"INSERT INTO $input VALUES (5,8,current_date())")
+        refreshMv(view)
+      }
+      consume()
+    }
     sql(s"INSERT INTO $input VALUES (6,9,current_date())")
     refreshMv(view)
     consume()
@@ -374,6 +391,50 @@ class PublishedTableCdfSpec extends IvmParitySpecBase("published-table") with Cd
     }
   }
 
+  it("accepts insert-only publications and skips updates when the destination itself is skip-listed") {
+    val db     = "pub767_incoming"
+    val out    = s"$db.rows"
+    val source = "pub767_source"
+    val writer = s"$db.publisher"
+    val hash   = "0123456789abcdef0123456789abcdef"
+    val date   = "DATE '2000-01-01'"
+    val seed   = s"(1,4,$date),(1,4,$date),(2,5,$date)"
+    val added  = s"(1,8,$date),(1,8,$date)"
+    val query  = s"SELECT k,v,d FROM $source"
+    sql(s"CREATE DATABASE $db")
+    sql(s"CREATE TABLE $source (k INT,v INT,d DATE) USING DELTA")
+    sql(s"INSERT INTO $source VALUES $seed")
+    sql(s"CREATE TABLE $out USING DELTA TBLPROPERTIES ('delta.enableChangeDataFeed'='true') AS $query")
+    sql(publish(writer, "rows", query, ",'openivm.publish.replace'='true'"))
+    val readers = Seq("pub767_plain" -> "", "pub767_clocked" -> " WHERE d < current_date()")
+    MvCommandHelper.withSessionConf(spark, Map(FeatureGate.DeltaInputsSkipChangeCommitsDatabasesKey -> db)) {
+      readers.foreach { case (name, filter) =>
+        sql(
+          s"CREATE MATERIALIZED VIEW $name TBLPROPERTIES ('dbt.fabricspark.materialized_view.query_hash'='$hash') " +
+            s"REFRESH POLICY INCREMENTAL STRICT AS SELECT k,v,d FROM $out$filter"
+        )
+        DeltaInputs.recordedPolicies(meta(name))(out).skip shouldBe true
+      }
+    }
+    def consume(rows: String, append: Boolean = false): Unit = readers.foreach { case (name, _) =>
+      val receipt = sql(s"REFRESH MATERIALIZED VIEW $name EXPECT QUERY HASH '$hash' IF EXISTS").head()
+      if (append) receipt.getAs[String]("outcome") shouldBe "incremental_executed"
+      assertMvCorrect(name, s"SELECT k,v,d FROM VALUES $rows AS expected(k,v,d)")
+    }
+    sql(s"INSERT INTO $source VALUES $added")
+    refreshMv(writer)
+    consume(s"$seed,$added", append = true)
+    sql(s"UPDATE $source SET v=99 WHERE k=1")
+    sql(s"INSERT INTO $source VALUES (3,9,$date)")
+    val before = head(out).version
+    refreshMv(writer)
+    head(out).version shouldBe before + 1L
+    assertMvCorrect(out, query)
+    consume(s"$seed,$added")
+    refreshMv(writer)
+    consume(s"$seed,$added")
+  }
+
   it("#177 fences an independent writer before advancing the publisher") {
     sql("CREATE TABLE pub177_racesrc(k INT) USING DELTA")
     sql("INSERT INTO pub177_racesrc VALUES (1)")
@@ -386,6 +447,62 @@ class PublishedTableCdfSpec extends IvmParitySpecBase("published-table") with Cd
     intercept[IllegalArgumentException](refreshMv("pub177_racemv")).getMessage should include("outside OpenIVM")
     meta("pub177_racemv") shouldBe before
     assertMvCorrect("pub177_race", "SELECT * FROM VALUES(1),(99) AS t(k)")
+  }
+
+  it("#791 reclaims multiple CASCADE-retired publishers after maintenance, with only logical CDF changes") {
+    val root    = "pub791_cascade"
+    val first   = "pub791_first"
+    val second  = "pub791_second"
+    val left    = "pub791_left"
+    val right   = "pub791_right"
+    val replace = ",'openivm.publish.replace'='true'"
+    val body    = s"SELECT k,v FROM $root"
+    val changed = s"SELECT k,CASE WHEN k=2 THEN v+1 ELSE v END AS v FROM $root"
+    sql("CREATE TABLE pub791_src USING DELTA AS SELECT * FROM VALUES (1,10),(2,20),(3,30) AS t(k,v)")
+    sql(s"CREATE MATERIALIZED VIEW $root AS SELECT k,v FROM pub791_src")
+    sql(publish(first, left, body, replace))
+    sql(publish(second, right, body, replace))
+    sql(s"ALTER TABLE $right SET TBLPROPERTIES ('delta.enableChangeDataFeed'='true')")
+    val owned = head(right)
+    intercept[IllegalArgumentException](sql(publish("pub791_rival", right, body, replace))).getMessage should include(
+      "another publisher"
+    )
+    head(right).version shouldBe owned.version
+
+    sql(s"DROP MATERIALIZED VIEW $root CASCADE").collect().map(_.getString(0).split("\\.").last).toSet shouldBe
+      Set(first, second)
+    sql(s"OPTIMIZE $right")
+    sql(s"VACUUM $right RETAIN 168 HOURS")
+    val beforeLeft  = head(left)
+    val beforeRight = head(right)
+    sql(s"CREATE MATERIALIZED VIEW $root AS SELECT k,v FROM pub791_src")
+    intercept[IllegalArgumentException](sql(adopt("pub791_without_optin", right, body))).getMessage should include(
+      "original unowned Delta UUID@version"
+    )
+    head(right).version shouldBe beforeRight.version
+
+    val unreadable = Paths.get(warehouseDir).resolve("_openivm/mvs/pub791_unreadable/rocksdb")
+    Files.createDirectories(unreadable)
+    try
+      intercept[IOException](sql(publish("pub791_unproven", right, body, replace))).getMessage should include(
+        "Cannot read MV registration"
+      )
+    finally { Files.delete(unreadable); Files.delete(unreadable.getParent) }
+    head(right).version shouldBe beforeRight.version
+
+    sql(publish(first, left, body, replace))
+    sql(publish(second, right, changed, replace))
+    head(left).metadata.id shouldBe beforeLeft.metadata.id
+    head(left).allFiles.collect().toSet shouldBe beforeLeft.allFiles.collect().toSet
+    head(right).metadata.id shouldBe beforeRight.metadata.id
+    assertMvCorrect(left, body)
+    assertMvCorrect(right, changed)
+    val changes = sql(s"SELECT k,v,_change_type FROM table_changes('$right', ${head(right).version})")
+    changes.createOrReplaceTempView("pub791_exact_changes")
+    assertMvCorrect(
+      "pub791_exact_changes",
+      "SELECT * FROM VALUES (2,20,'delete'),(2,21,'insert') AS t(k,v,_change_type)"
+    )
   }
 
   it("#746 replaces foreign publication rows only with permanent opt-in and fences a racing writer") {

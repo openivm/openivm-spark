@@ -12,14 +12,18 @@ import org.openivm.spark.common.{
   CdfChangePropagation,
   CdfWatermarkCatalog,
   ChangeBatch,
+  ChangeFeedMode,
+  ChangePropagationFactory,
   ChangeWatermark,
   DeltaCommitClassifier,
+  DeltaSourcePolicy,
   DeltaTableVersion,
   MvMetadata,
   RewriteLineage,
   StagingCatalog,
   StagingChangeBatch,
-  StagingDelta
+  StagingDelta,
+  StatementSnapshots
 }
 import org.openivm.spark.common.rocksdb.OpenIvmStateSync
 
@@ -482,6 +486,15 @@ private[commands] object RefreshCommitEvidence extends Logging {
       val until = runs.lift(index + 1).fold(through + 1L)(_.head._1)
       commits.collect { case (version, _) if version > runs(index).last._1 && version < until => version }
     }
+    val ordinaryCdf = !meta.properties.contains(DeltaSourcePolicy.Property) &&
+      ChangePropagationFactory.forSession(spark).mode == ChangeFeedMode.Cdf
+    def sourceHistory(cut: Map[String, Long]): Map[String, String] =
+      cut.iterator.flatMap { case (source, version) =>
+        DeltaTableVersion.deltaLogOption(spark, source).iterator.flatMap { log =>
+          SourceHistory.record(source, StatementSnapshots.latest(log), version)
+        }
+      }.toMap
+
     // The states a run's successor can have started from: the run's last refresh published one of its own commit
     // versions, or of the maintenance commits after them, together with the end of each interval it consumed.
     def published(start: Start, run: Seq[(Long, Map[String, String])], maintained: Seq[Long]): Seq[Start] = {
@@ -500,8 +513,21 @@ private[commands] object RefreshCommitEvidence extends Logging {
             val properties = start.state.properties ++ MvMetadata.changeWatermarkProperties(consumed.map {
               case (source, end) => source -> ChangeWatermark.DeltaVersion(end)
             }.toMap)
-            versions.map { version =>
-              Start(start.state.copy(lastVersion = version, properties = properties), start.from ++ consumed)
+            val cut                  = start.from ++ consumed
+            lazy val sourceWitnesses = Try(sourceHistory(cut)).toOption
+            versions.flatMap { version =>
+              val saved = Start(start.state.copy(lastVersion = version, properties = properties), cut)
+              if (!ordinaryCdf) Seq(saved)
+              else {
+                val target = Try(SourceHistory.recordTarget(head, version)).toOption.filter(_.nonEmpty)
+                // Adoption republishes the target history only; a normally finalized refresh records both.
+                Seq(saved) ++ target.toSeq.flatMap { history =>
+                  val adopted = saved.copy(state = saved.state.copy(properties = properties ++ history))
+                  Seq(adopted) ++ sourceWitnesses.map(sources =>
+                    adopted.copy(state = adopted.state.copy(properties = adopted.state.properties ++ sources))
+                  )
+                }
+              }
             }
           }
         case _ => Seq.empty
@@ -551,7 +577,26 @@ private[commands] object RefreshCommitEvidence extends Logging {
             prefixes.flatMap(prefix => options.iterator.map(prefix ++ _))
           }
           .filter(_.nonEmpty)
-          .map(moved => start.copy(from = start.from ++ moved))
+          .flatMap { moved =>
+            val advanced = start.copy(from = start.from ++ moved)
+            // Ordinary CDF can publish both the committed cut and its source-history witnesses without writing rows.
+            Iterator.single(advanced) ++ (if (!ordinaryCdf) Iterator.empty
+                                          else {
+                                            val history =
+                                              Try(sourceHistory(moved.toMap)).getOrElse(Map.empty[String, String])
+                                            if (history.size != moved.size) Iterator.empty
+                                            else {
+                                              val progress = MvMetadata.changeWatermarkProperties(moved.map {
+                                                case (source, version) =>
+                                                  source -> ChangeWatermark.DeltaVersion(version)
+                                              }.toMap)
+                                              val properties = start.state.properties ++ progress ++ history
+                                              Iterator.single(
+                                                advanced.copy(state = start.state.copy(properties = properties))
+                                              )
+                                            }
+                                          })
+          }
     }
     val chained = runs.zipWithIndex.foldLeft(Option(Seq(Start(meta, cursors)))) {
       case (Some(starts), (run, index)) =>

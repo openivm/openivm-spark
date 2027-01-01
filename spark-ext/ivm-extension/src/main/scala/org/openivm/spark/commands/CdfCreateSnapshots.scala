@@ -400,15 +400,17 @@ private[spark] object CdfCreateSnapshots {
       end: Long,
       allowMaintenance: Boolean = false,
       layout: Option[ProjectedLayout] = None,
+      remedy: String = "",
       read: Option[Set[String]] = None,
       keepContract: Boolean = false,
       startUnread: Boolean = false,
+      replacementDiff: Boolean = false,
       observe: (org.apache.spark.sql.delta.actions.Metadata, Seq[org.apache.spark.sql.delta.actions.Action]) => Unit =
         (_, _) => ()
   ): Long = {
     import org.apache.spark.sql.delta.actions.{Action, Metadata, Protocol}
     def verify(condition: Boolean, reason: => String): Unit =
-      if (!condition) throw new UnverifiedHistory(reason)
+      if (!condition) throw new UnverifiedHistory(reason + remedy)
     def commitRange = log.getChanges(start + 1L, failOnDataLoss = true).takeWhile(_._1 <= end)
     val listed      = if (startUnread && end > start) Some(commitRange.toVector) else None
     val baseline = listed.fold(start) { commits =>
@@ -422,7 +424,7 @@ private[spark] object CdfCreateSnapshots {
     val base = StatementSnapshots.at(log, baseline)
     // A whole-table replacement that continued the log can give the table its ID `id` after `start` (#503). No commit
     // through `baseline` changes the table's metadata, so it has the ID it had at `start`.
-    val replaced = base.metadata.id != id
+    val replaced = base.metadata.id != id || replacementDiff
     verify(
       base.version == baseline && ReplacedTableIds.matches(log.dataPath.toString, id, start, base.metadata.id) &&
         start <= end,
@@ -463,13 +465,13 @@ private[spark] object CdfCreateSnapshots {
           case _: Protocol => true
           case _           => false
         }
-        // The replacement that gave the table its ID `id` keeps how a reader reads its rows when nothing else changed.
+        // Every identity transition in the proven same-log interval must preserve the reader's other contracts.
         lazy val contract = DeltaSourceChanges.contractChanges(
           protocol,
           previous,
           changed.map {
-            case m: Metadata if replaced && m.id == id && previous.id != id => m.copy(id = previous.id)
-            case other                                                      => other
+            case m: Metadata if replaced && m.id != previous.id => m.copy(id = previous.id)
+            case other                                          => other
           },
           read
         )
@@ -483,6 +485,7 @@ private[spark] object CdfCreateSnapshots {
         actions.collectFirst { case p: Protocol => p }.foreach(p => protocol = p)
         if (allowMaintenance && maintenance && equivalent == v - 1L) equivalent = v
       }
+      verify(previous.id == id, s"Delta table identity at version $end differs from the captured table")
     }
     equivalent
   }
@@ -617,6 +620,7 @@ private[spark] object CdfCreateSnapshots {
         if (
           !(path(log.dataPath.toString) == path(dataPath) &&
             snapshot.metadata.id == tableId && version >= 0L && snapshot.version >= version &&
+            (!tracked || !SourceHistory.changed(properties, name, snapshot, version)) &&
             (!tracked || properties
               .get(s"${MvMetadata.WatermarkKeyPrefix}$name")
               .contains(ChangeWatermark.DeltaVersion(version).encode)))
