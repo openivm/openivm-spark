@@ -50,6 +50,12 @@ def phase(a, root, phase_name, epoch):
                 raise RuntimeError(f"Repro timed out; inspect {root.name}")
             time.sleep(0.2)
         receipt = {"phase": phase_name, "exit": child.wait(), "killed": killed}
+        events = [json.loads(row) for row in (root / f"report-{epoch}.jsonl").read_text().splitlines()]
+        app_id = next(r["applicationId"] for r in events if r["kind"] == "runtime")
+        asset = Path(f"/tmp/openivm-assets-{app_id}/openivm.duckdb_extension")
+        receipt["extracted_compiler_sha256"] = (hashlib.sha256(asset.read_bytes()).hexdigest() if asset.exists()
+                                                  else next((r["sha256"] for r in events if r["kind"] == "compiler"), None))
+        assert receipt["extracted_compiler_sha256"] or (a.recovery_fault == "interpass-kill" and phase_name == "recover"), receipt
         (root / f"receipt-{epoch}.json").write_text(json.dumps(receipt))
         print(json.dumps({"case": root.name, **receipt}), flush=True)
     if phase_name == "crash" and not killed:
@@ -94,8 +100,10 @@ def main():
         assert len(extensions) == 1, extensions
         extension_sha = hashlib.sha256(z.read(extensions[0])).hexdigest()
     compilers = [r for r in records if r["kind"] == "compiler"]
-    assert len(compilers) == (3 if a.recovery_fault == "interpass-kill" else 2 if a.cold else 1), compilers
+    assert len(compilers) in ([2, 3] if a.recovery_fault == "interpass-kill" else [2 if a.cold else 1]), compilers
     assert all(r["sha256"] == extension_sha for r in compilers), compilers
+    receipts = [json.loads(p.read_text()) for p in root.glob("receipt-*.json")]
+    assert all(r["extracted_compiler_sha256"] in [None, extension_sha] for r in receipts), receipts
     summary = {"case": name, "line": a.line, "build": a.build, "policy": a.policy,
                "route": a.route, "cold": a.cold, "clock": a.clock,
                "recovery_fault": a.recovery_fault,

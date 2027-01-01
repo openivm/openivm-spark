@@ -84,6 +84,8 @@ object PreparedIntentHunt {
       .config("spark.openivm.stateSync.writerLease.wait", "10s")
       .getOrCreate()
     s.sparkContext.setLogLevel("ERROR")
+    record("runtime", "applicationId" -> s.sparkContext.applicationId,
+      "spark" -> s.version, "phase" -> phase)
     val src = s"delta.`${root.resolve("source")}`"
     val filter = if (clock) " WHERE d >= date_sub(current_date(),7)" else ""
     val parent = s"SELECT id,v,d FROM $src WITH ('changeFeedMode'='log','skipChangeCommits'='true')$filter"
