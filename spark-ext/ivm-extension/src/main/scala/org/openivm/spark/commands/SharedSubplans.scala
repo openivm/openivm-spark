@@ -20,9 +20,10 @@ import scala.collection.mutable
 private[commands] object SharedSubplans {
   // Clock-window proofs inline CTEs before pinning inputs and replacing maintained reads. Recover sharing only
   // after those rewrites, so every shared definition still reads the accepted input snapshot and retained state.
-  def rows(frame: DataFrame): DataFrame = {
-    val plan = frame.queryExecution.analyzed
-    val safe = new java.util.IdentityHashMap[LogicalPlan, java.lang.Boolean]()
+  def rows(frame: DataFrame, profile: RefreshProfile = RefreshProfile.NoOp): DataFrame = {
+    val start = System.nanoTime()
+    val plan  = frame.queryExecution.analyzed
+    val safe  = new java.util.IdentityHashMap[LogicalPlan, java.lang.Boolean]()
     def independent(p: LogicalPlan): Boolean = {
       val known = safe.get(p)
       if (known != null) known.booleanValue
@@ -46,7 +47,9 @@ private[commands] object SharedSubplans {
       case _                                                                 => false
     }
     val count = mutable.Map.empty[LogicalPlan, Int].withDefaultValue(0)
+    var nodes = 0
     plan.foreach { p =>
+      nodes += 1
       if (costly(p) && independent(p) && p.deterministic) count(p.canonicalized) += 1
     }
     val repeated = count.collect { case (p, n) if n > 1 => p }.toSet
@@ -63,7 +66,15 @@ private[commands] object SharedSubplans {
         case None => p.mapChildren(visit)
       }
     }
-    val root = visit(plan)
-    StreamingDatasetAccess.ofRows(frame.sparkSession, WithCTE(root, definitions.values.toSeq))
+    val root   = visit(plan)
+    val graph  = WithCTE(root, definitions.values.toSeq)
+    val shared = StreamingDatasetAccess.ofRows(frame.sparkSession, graph)
+    if (profile.isActive)
+      profile.appendStep(
+        "clock_window_shared_plan",
+        s"input_nodes=$nodes;shared_nodes=${graph.collect { case _ => 1 }.size};definitions=${definitions.size}",
+        (System.nanoTime() - start) / 1000000L
+      )
+    shared
   }
 }

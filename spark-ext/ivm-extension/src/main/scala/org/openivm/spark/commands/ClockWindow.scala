@@ -1341,7 +1341,7 @@ private[commands] object ClockWindow extends PredicateHelper {
       profile: RefreshProfile = RefreshProfile.NoOp,
       moved: Option[String] = None,
       region: Option[ClockDelta.Region] = None
-  ): Option[(Long, Long)] = SharedCtes.withShared(SharedSubplans.rows(rows)) { shared =>
+  ): Option[(Long, Long)] = SharedCtes.withShared(SharedSubplans.rows(rows, profile)) { shared =>
     val head = DeltaTableVersion.requireSnapshot(spark, meta.location)
     def replace(): Unit = {
       val writer = shared.sparkSession

@@ -1410,7 +1410,7 @@ private[commands] object ClockDelta extends PredicateHelper {
       val recomputed             = restrict(spark, generated, output, region.recomputed, byName = false)
       profile.appendStep("clock_window_region", region.detail, 0L)
       generator.foreach(detail => profile.appendStep("clock_window_region_generator", detail, 0L))
-      SharedCtes.withShared(SharedSubplans.rows(recomputed)) { shared =>
+      SharedCtes.withShared(SharedSubplans.rows(recomputed, profile)) { shared =>
         val start   = System.nanoTime()
         val changed = WindowRankOne.plannedCandidates(RecomputeDiff.changes(shared, stored, prior.schema)).persist()
         try {
