@@ -37,13 +37,14 @@ private[spark] final class MaterializedCascadeSources(
   import MaterializedCascadeSources.Relation
   import MvCommandHelper._
 
-  private lazy val views = MvCatalog.list(spark).map(new Inputs(_))
-  private val logs       = mutable.Map.empty[String, DeltaLog]
-  private val prefetched = mutable.Set.empty[String]
-  private val resolved   = mutable.Map.empty[String, Option[Relation]]
-  private val ledgers    = mutable.Map.empty[String, Option[SourceLedgerEntry]]
-  private val matches    = spark.sessionState.conf.resolver
-  private lazy val hconf = spark.sessionState.newHadoopConf()
+  private lazy val views = MvCatalog.list(spark).zipWithIndex.map { case (meta, order) => new Inputs(meta, order) }
+  private lazy val readerIndex = new ReaderIndex
+  private val logs             = mutable.Map.empty[String, DeltaLog]
+  private val prefetched       = mutable.Set.empty[String]
+  private val resolved         = mutable.Map.empty[String, Option[Relation]]
+  private val ledgers          = mutable.Map.empty[String, Option[SourceLedgerEntry]]
+  private val matches          = spark.sessionState.conf.resolver
+  private lazy val hconf       = spark.sessionState.newHadoopConf()
 
   /** Opens together the Delta logs of the session-catalog tables among `sources` that this pass has not read yet. */
   private def prefetch(sources: Seq[String]): Unit = {
@@ -118,7 +119,10 @@ private[spark] final class MaterializedCascadeSources(
       case _ => false
     }
 
-  private final class Inputs(val meta: MvMetadata) {
+  private def nameKey(parts: Seq[String]): Seq[String] =
+    StreamingTableMetadata.qualifiedNameParts(spark, parts).map(_.toLowerCase(Locale.ROOT))
+
+  private final class Inputs(val meta: MvMetadata, val order: Int) {
     val key                  = metaName(meta.name)
     val deps                 = readMvDependencyMap(meta.properties)
     private val replacements = mutable.Map.empty[String, Boolean]
@@ -202,6 +206,61 @@ private[spark] final class MaterializedCascadeSources(
     found.values.toVector
   }
 
+  private final class ReaderIndex {
+    private type Readers = mutable.ArrayBuffer[Inputs]
+    private val identities = mutable.Map.empty[String, Readers]
+    private val paths      = mutable.Map.empty[Path, Readers]
+    private val ids        = mutable.Map.empty[String, Readers]
+    private val names      = mutable.Map.empty[Seq[String], Readers]
+    private val leaves =
+      if (spark.sessionState.conf.caseSensitiveAnalysis) new java.util.TreeMap[String, Readers]()
+      else new java.util.TreeMap[String, Readers](String.CASE_INSENSITIVE_ORDER)
+    val fallback = mutable.ArrayBuffer.empty[Inputs]
+
+    private def add[K](index: mutable.Map[K, Readers], key: K, view: Inputs): Unit =
+      index.getOrElseUpdate(key, mutable.ArrayBuffer.empty) += view
+
+    views.foreach { view =>
+      try {
+        if (view.deps.isLeft || view.stored.isEmpty) fallback += view
+        else {
+          val direct = view.deps.toOption.toSeq.flatten
+          val stored = view.stored.toSeq.flatten
+          val locations =
+            direct.map(d => normalizeDeltaPath(normalizedDeltaPath(d.deltaLogDataPath)) -> d.deltaTableMetadataId) ++
+              stored.map(e => normalizeDeltaPath(new Path(e.parentPath)) -> e.parentDeltaTableId) ++
+              view.recorded.map(s => normalizeDeltaPath(new Path(s.dataPath)) -> s.tableId) ++
+              view.pins.map { p =>
+                val source = p.operationalSource
+                normalizeDeltaPath(normalizedDeltaPath(source.deltaLogDataPath)) -> source.deltaTableMetadataId
+              }
+          val parts      = view.meta.sourceTables.map(spark.sessionState.sqlParser.parseMultipartIdentifier)
+          val pathInputs = parts.flatMap(PathInputs.pathOf).map(p => deltaDataPath(hconf, p.toString))
+          direct.foreach(d => add(identities, StreamingDependencyCatalog.materializedIdentity(d.key), view))
+          stored.foreach(e => add(identities, e.parentIdentity, view))
+          locations.foreach { case (path, id) =>
+            add(paths, path, view)
+            if (id.nonEmpty) add(ids, id, view)
+          }
+          pathInputs.foreach(add(paths, _, view))
+          parts.foreach { p =>
+            add(names, nameKey(p), view)
+            leaves.computeIfAbsent(p.last, _ => mutable.ArrayBuffer.empty) += view
+          }
+        }
+      } catch {
+        // Keep the original per-parent validation and refusal for records we could not index.
+        case NonFatal(_) => fallback += view
+      }
+    }
+
+    def initial(parent: StreamingTableCascadeTarget, path: Path): Iterator[Inputs] =
+      identities.get(parent.identity).iterator.flatten ++ paths.get(path).iterator.flatten ++
+        ids.get(parent.deltaTableId).iterator.flatten ++ Option(leaves.get(parent.name.last)).iterator.flatten
+
+    def named(name: Seq[String]): Iterator[Inputs] = names.get(name).iterator.flatten
+  }
+
   def childrenOf(parent: StreamingTableCascadeTarget, unlinked: Boolean): Seq[MvMetadata] = {
     val path      = normalizeDeltaPath(new Path(parent.dataPath))
     val id        = parent.deltaTableId
@@ -225,8 +284,6 @@ private[spark] final class MaterializedCascadeSources(
 
     // Names that a reader's relation binds to this parent now. Every view that reads one of them reads this parent.
     val boundNames = mutable.Set.empty[Seq[String]]
-    def nameKey(parts: Seq[String]): Seq[String] =
-      StreamingTableMetadata.qualifiedNameParts(spark, parts).map(_.toLowerCase(Locale.ROOT))
 
     // A view's records name every managed parent it read at CREATE: an MV in its dependency map, an MV or a streaming
     // table in its stored generations, a table in its recorded snapshots and pins. Only a view whose records, or the
@@ -384,18 +441,22 @@ private[spark] final class MaterializedCascadeSources(
       found
     }
 
-    // A view that reads a name a candidate binds to this parent is a candidate too, so this runs until none is added.
-    val others  = views.filterNot(v => isView && v.key == key)
-    val results = mutable.Map.empty[Inputs, Boolean]
+    // Expand only the newly bound names; the last analysis of each candidate still decides whether it is a reader.
+    val results                          = mutable.Map.empty[Inputs, Boolean]
+    def unvisited(view: Inputs): Boolean = !(isView && view.key == key) && !results.contains(view)
+    def fallback: Iterator[Inputs]       = readerIndex.fallback.iterator.filter(unvisited).filter(candidate)
+    def pending(candidates: Iterator[Inputs]): Seq[Inputs] =
+      candidates.filter(unvisited).toSet.toVector.sortBy(_.order)
     @scala.annotation.tailrec
     def evaluate(round: Seq[Inputs]): Unit =
       if (round.nonEmpty) {
         prefetch(round.flatMap(_.meta.sourceTables))
+        val before = boundNames.toSet
         round.foreach(view => results(view) = child(view))
-        evaluate(others.filter(view => !results.contains(view) && candidate(view)))
+        evaluate(pending(boundNames.iterator.filterNot(before).flatMap(readerIndex.named) ++ fallback))
       }
-    evaluate(others.filter(candidate))
-    others.filter(view => results.getOrElse(view, false)).map(_.meta)
+    evaluate(pending(readerIndex.initial(parent, path) ++ fallback))
+    results.iterator.collect { case (view, true) => view }.toVector.sortBy(_.order).map(_.meta)
   }
 }
 
