@@ -174,6 +174,16 @@ class PrecommitCreateRetrySpec extends ColdCreateProofFixture {
       temps.length shouldBe 2
       all(temps.map(_.getName)) should startWith(".00000000000000000000.json.")
       val original = temps.map(bytes)
+      val marker   = new HadoopPath(path, "metadata/conversion_history.json")
+      fs.mkdirs(marker.getParent) shouldBe true
+      Files.write(Paths.get(fs.makeQualified(marker).toUri), Array[Byte](7))
+      val partial = CreateRecoveryProof.stagedPath(spark, path.toString, UUID.randomUUID().toString, 0L)
+      CreateRecoveryProof.write(spark, partial, new Array[Byte](64))
+      val extra = new HadoopPath(log, s".00000000000000000000.json.${UUID.randomUUID()}.tmp")
+      Files.copy(Paths.get(fs.makeQualified(temps.head).toUri), Paths.get(fs.makeQualified(extra).toUri))
+      intercept[OpenIvmCreateNotAdoptedException](spark.sql(requiredDdl).collect())
+      bytes(extra) shouldBe original.head
+      fs.delete(extra, false) shouldBe true
       fs.exists(commit) shouldBe false
       ReservedCreate.emptyTarget(spark, path) shouldBe false
       val sourceSnapshot = DeltaTableVersion.registeredDeltaLogOption(spark, source).get.update()
@@ -195,6 +205,7 @@ class PrecommitCreateRetrySpec extends ColdCreateProofFixture {
       spark.sql(requiredDdl).collect()
       sameBag(spark.table(requiredView), spark.sql(requiredQuery))
       temps.map(bytes) shouldBe original
+      bytes(marker) shouldBe Vector[Byte](7)
       DeltaTableVersion.requireSnapshot(spark, path.toString).schema("k").nullable shouldBe false
       spark.sql(s"INSERT INTO $source VALUES (2, 3)")
       spark
@@ -202,6 +213,59 @@ class PrecommitCreateRetrySpec extends ColdCreateProofFixture {
         .head()
         .getAs[String]("outcome") shouldBe "incremental_executed"
       sameBag(spark.table(requiredView), spark.sql(requiredQuery))
+    }
+  }
+
+  it("declares a managed schema beside conversion metadata before the first commit or complete proof") {
+    val directory = root("conversion-markers")
+    session(directory) { spark =>
+      tables(spark, directory)
+      setup(spark)
+      for (stage <- 0 until 5) {
+        val name     = s"pcr_conversion_$stage"
+        val view     = s"default.$name"
+        val ddl      = requiredDdl.replace(requiredView, view)
+        val target   = new HadoopPath(MvCommandHelper.mvLocation(spark, TableIdentifier(name, Some("default"))))
+        val fs       = target.getFileSystem(spark.sessionState.newHadoopConf())
+        val metadata = new HadoopPath(target, "metadata")
+        val log      = new HadoopPath(target, "_delta_log")
+        fs.mkdirs(metadata) shouldBe true
+        if (stage != 0) fs.mkdirs(log) shouldBe true
+        def write(p: HadoopPath, bytes: Array[Byte]): Unit = {
+          val out = fs.create(p, false)
+          try out.write(bytes)
+          finally out.close()
+        }
+        val history = new HadoopPath(metadata, "conversion_history.json")
+        val latest  = new HadoopPath(metadata, "latest_conversion_log.txt")
+        write(history, Array[Byte](1, 2))
+        write(latest, Array[Byte](3))
+        ReservedCreate.emptyTarget(spark, target) shouldBe false
+        val proof = CreateRecoveryProof.stagedPath(spark, target.toString, UUID.randomUUID().toString, 0L)
+        if (stage >= 2) fs.mkdirs(proof.getParent) shouldBe true
+        stage match {
+          case 2 => write(proof, Array[Byte](1))
+          case 3 =>
+            write(new HadoopPath(proof.getParent, s".${proof.getName}.${UUID.randomUUID()}.tmp"), Array.emptyByteArray)
+          case 4 =>
+            write(proof, new Array[Byte](64))
+            write(new HadoopPath(proof.getParent, proof.getName + ".declaration"), new Array[Byte](64))
+          case _ => ()
+        }
+        if (stage == 0) {
+          val foreign = new HadoopPath(metadata, "v1.metadata.json")
+          write(foreign, Array[Byte](4))
+          intercept[OpenIvmCreateNotAdoptedException](spark.sql(ddl).collect())
+          Files.readAllBytes(Paths.get(fs.makeQualified(foreign).toUri)).toSeq shouldBe Seq[Byte](4)
+          fs.exists(log) shouldBe false
+          fs.delete(foreign, false) shouldBe true
+        }
+        spark.sql(ddl).collect()
+        sameBag(spark.table(view), spark.sql(requiredQuery))
+        DeltaTableVersion.requireSnapshot(spark, target.toString).schema("k").nullable shouldBe false
+        Files.readAllBytes(Paths.get(fs.makeQualified(history).toUri)).toSeq shouldBe Seq[Byte](1, 2)
+        Files.readAllBytes(Paths.get(fs.makeQualified(latest).toUri)).toSeq shouldBe Seq[Byte](3)
+      }
     }
   }
 

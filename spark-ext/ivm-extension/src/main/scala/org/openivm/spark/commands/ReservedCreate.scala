@@ -83,19 +83,37 @@ private[commands] object ReservedCreate {
   private val firstCommitTemp =
     """\.0{20}\.json\.[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.tmp""".r.pattern
 
-  def emptyTarget(spark: SparkSession, root: Path, allowFirstCommitTemps: Boolean = false): Boolean = {
-    val fs                       = root.getFileSystem(spark.sessionState.newHadoopConf())
-    def dir(path: Path): Boolean = fs.getFileLinkStatus(path).isDirectory && !fs.getFileLinkStatus(path).isSymlink
-    !fs.exists(root) || (dir(root) && fs.listStatus(root).forall { entry =>
-      val log = entry.getPath
-      log.getName == "_delta_log" && dir(log) && fs.listStatus(log).forall { child =>
-        val path = child.getPath
-        if (allowFirstCommitTemps && firstCommitTemp.matcher(path.getName).matches()) {
-          val status = fs.getFileLinkStatus(path)
-          status.isFile && !status.isSymlink
-        } else Set("_commits", "_staged_commits")(path.getName) && dir(path) && fs.listStatus(path).isEmpty
-      }
+  def emptyTarget(spark: SparkSession, root: Path): Boolean =
+    firstCommitTemps(spark, root, allowManagedConversion = false).contains(0)
+
+  /** Number of native v0 rename temporaries, or None if any entry rules out a fresh schema declaration. */
+  def firstCommitTemps(spark: SparkSession, root: Path, allowManagedConversion: Boolean): Option[Int] = {
+    val fs = root.getFileSystem(spark.sessionState.newHadoopConf())
+    def dir(path: Path): Boolean = {
+      val status = fs.getFileLinkStatus(path)
+      status.isDirectory && !status.isSymlink
+    }
+    var temps = 0
+    val empty = !fs.exists(root) || (dir(root) && fs.listStatus(root).forall { entry =>
+      val child = entry.getPath
+      if (allowManagedConversion && child.getName == "metadata" && dir(child)) {
+        // OneLake can list a virtual conversion record whose individual HEAD returns 404.
+        fs.listStatus(child).forall { listed =>
+          val file = if (fs.getScheme == "file") fs.getFileLinkStatus(listed.getPath) else listed
+          Set("conversion_history.json", "latest_conversion_log.txt")(file.getPath.getName) &&
+          file.isFile && !file.isSymlink
+        }
+      } else
+        child.getName == "_delta_log" && dir(child) && fs.listStatus(child).forall { entry =>
+          val path = entry.getPath
+          if (firstCommitTemp.matcher(path.getName).matches()) {
+            val status = fs.getFileLinkStatus(path)
+            temps += 1
+            status.isFile && !status.isSymlink
+          } else Set("_commits", "_staged_commits")(path.getName) && dir(path) && fs.listStatus(path).isEmpty
+        }
     })
+    if (empty) Some(temps) else None
   }
 
   private def matches(spark: SparkSession, marker: Path, expected: Array[Byte]): Boolean = {

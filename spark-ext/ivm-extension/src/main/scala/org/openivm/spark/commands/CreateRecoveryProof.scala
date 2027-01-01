@@ -113,7 +113,12 @@ private[commands] final class CreateRecoveryProof(
   }
 
   /** Install a fresh schema-only v0. An abandoned rename temporary is never read, promoted or removed. */
-  def declareEmpty(template: Snapshot, token: String, allowFirstCommitTemps: Boolean): Unit = {
+  def declareEmpty(
+      template: Snapshot,
+      token: String,
+      allowFirstCommitTemps: Boolean,
+      allowManagedConversion: Boolean
+  ): Unit = {
     require(template.version == 0L && template.metadata.configuration.get(CreateCommitReceipt.TokenKey).contains(token))
     val actions = template.deltaLog.getChanges(0L, failOnDataLoss = true).take(1).toList match {
       case List((0L, entries)) => entries
@@ -129,17 +134,15 @@ private[commands] final class CreateRecoveryProof(
     )
     val log  = DeltaLog.forTable(spark, new Path(location))
     val base = log.update()
-    require(
-      base.version == -1L && ReservedCreate.emptyTarget(spark, log.dataPath, allowFirstCommitTemps),
-      "Declared CREATE target was claimed"
-    )
+    def remainsEmpty(path: Path): Boolean =
+      ReservedCreate.firstCommitTemps(spark, path, allowManagedConversion).exists { temps =>
+        if (allowFirstCommitTemps) CreateRecoveryProof.onlyFirstDeclarations(spark, location, temps)
+        else temps == 0
+      }
+    require(base.version == -1L && remainsEmpty(log.dataPath), "Declared CREATE target was claimed")
     val txn = new OpenIvmPrecommitTransaction(log, None, base) {
       override protected def stageCommit(version: Long, changes: Seq[Action]): Unit = {
-        require(
-          version == 0L && ReservedCreate
-            .emptyTarget(CreateRecoveryProof.this.spark, deltaLog.dataPath, allowFirstCommitTemps),
-          "Declared CREATE target was claimed"
-        )
+        require(version == 0L && remainsEmpty(deltaLog.dataPath), "Declared CREATE target was claimed")
         stage(this, changes, token, version)
       }
     }
@@ -444,27 +447,35 @@ private[commands] object CreateRecoveryProof {
     }
   }
 
-  def onlyFirstDeclarations(spark: SparkSession, location: String): Boolean = {
+  private val firstProofTemp =
+    """\.0{20}(?:\.declaration)?\.[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.tmp""".r.pattern
+
+  def onlyFirstDeclarations(spark: SparkSession, location: String, minimumComplete: Int): Boolean = {
     val root = stagedRoot(spark, location)
     val fs   = root.getFileSystem(spark.sessionState.newHadoopConf())
     def directory(p: Path): Boolean = {
       val status = fs.getFileLinkStatus(p)
       status.isDirectory && !status.isSymlink
     }
-    fs.exists(root) && directory(root) && {
-      val attempts = fs.listStatus(root)
-      attempts.nonEmpty && attempts.forall { attempt =>
+    if (!fs.exists(root)) minimumComplete == 0
+    else {
+      val first    = Set("00000000000000000000", "00000000000000000000.declaration")
+      var complete = 0
+      val valid = directory(root) && fs.listStatus(root).forall { attempt =>
         val dir  = attempt.getPath
         val name = dir.getName
         scala.util.Try(java.util.UUID.fromString(name).toString).toOption.contains(name) && directory(dir) && {
-          val proofs = fs.listStatus(dir)
-          proofs.map(_.getPath.getName).toSet == Set("00000000000000000000", "00000000000000000000.declaration") &&
+          val proofs   = fs.listStatus(dir).map(entry => fs.getFileLinkStatus(entry.getPath))
+          val finished = proofs.filter(_.getLen == DigestLength).map(_.getPath.getName).toSet
+          if (first.subsetOf(finished)) complete += 1
           proofs.forall { proof =>
-            val status = fs.getFileLinkStatus(proof.getPath)
-            status.isFile && !status.isSymlink && status.getLen == 64L
+            val name = proof.getPath.getName
+            proof.isFile && !proof.isSymlink && proof.getLen <= DigestLength &&
+            (first(name) || firstProofTemp.matcher(name).matches())
           }
         }
       }
+      valid && complete >= minimumComplete
     }
   }
 
