@@ -1140,6 +1140,65 @@ class SparkRefreshRewriterSpec extends AnyFunSpec with Matchers {
   }
 
   describe("WINDOW_PARTITION single delete MERGE rewrite") {
+    it("matches nullable affected keys with or without a target alias") {
+      Seq("" -> "k", " AS openivm_target" -> "openivm_target.k", " openivm_target" -> "openivm_target.k").foreach {
+        case (alias, key) =>
+          val sql = s"""DELETE FROM openivm_data_mv_trh$alias WHERE
+                       |($key IN (SELECT openivm_aff.k FROM openivm_affected_mv_trh openivm_aff)
+                       | OR ($key IS NULL AND EXISTS (SELECT 1 FROM openivm_affected_mv_trh openivm_aff
+                       | WHERE openivm_aff.k IS NULL)));""".stripMargin
+          val result = SparkRefreshRewriter.rewrite(
+            compiledSql = sql,
+            mvName = TableIdentifier("mv_trh"),
+            mvLocation = "/tmp/mv_trh",
+            viewLogicalName = "mv_trh",
+            sourceTempViews = Map.empty,
+            viewDeltaPath = "/tmp/mv_trh_delta"
+          )
+          result.statements should have size 1
+          result.statements.head should include("ON v.k <=> d.k")
+          result.statements.head should include("WHEN MATCHED THEN DELETE")
+      }
+    }
+
+    it("lowers every nullable key in a disjunction of inline affected queries") {
+      val predicate = Seq("k", "bucket")
+        .map { key =>
+          val source = s"(SELECT DISTINCT $key FROM openivm_delta_src) a"
+          s"(t.$key IN (SELECT a.$key FROM $source) OR " +
+            s"(t.$key IS NULL AND EXISTS (SELECT 1 FROM $source WHERE a.$key IS NULL)))"
+        }
+        .mkString(" OR ")
+      val result = SparkRefreshRewriter.rewrite(
+        compiledSql = s"DELETE FROM openivm_data_mv_trh AS t WHERE $predicate",
+        mvName = TableIdentifier("mv_trh"),
+        mvLocation = "/tmp/mv_trh",
+        viewLogicalName = "mv_trh",
+        sourceTempViews = Map.empty,
+        viewDeltaPath = "/tmp/mv_trh_delta"
+      )
+      result.statements should have size 2
+      result.statements(0) should include("ON v.k <=> d.k")
+      result.statements(1) should include("ON v.bucket <=> d.bucket")
+    }
+
+    it("does not discard a NULL guard that probes a different affected relation") {
+      val sql = """DELETE FROM openivm_data_mv_trh WHERE
+                  |k IN (SELECT a.k FROM openivm_affected_mv_trh a)
+                  |OR (k IS NULL AND EXISTS (SELECT 1 FROM other_affected a WHERE a.k IS NULL));""".stripMargin
+      val result = SparkRefreshRewriter.rewrite(
+        compiledSql = sql,
+        mvName = TableIdentifier("mv_trh"),
+        mvLocation = "/tmp/mv_trh",
+        viewLogicalName = "mv_trh",
+        sourceTempViews = Map.empty,
+        viewDeltaPath = "/tmp/mv_trh_delta"
+      )
+      result.statements should have size 1
+      result.statements.head should startWith("DELETE FROM")
+      result.statements.head should include("other_affected")
+    }
+
     val windowDeleteInput =
       """UPDATE openivm_views SET refresh_in_progress = true WHERE view_name = 'mv_trh';
         |DELETE FROM openivm_data_mv_trh

@@ -350,18 +350,21 @@ object FeatureGate {
   val QueryLogEnabledKey: String = "spark.openivm.queryLog.enabled"
 
   /** How long the query log keeps a statement. It lives in the synchronized state root, so every publication and
-    * restore carries it: rows older than this go at most hourly, on a later write. Zero or negative keeps every row.
+    * restore carries it: rows older than this go at most hourly, on a later write. Zero or negative disables age expiry.
     */
   val QueryLogRetentionKey: String     = "spark.openivm.queryLog.retention"
   val QueryLogRetentionDefault: String = "7d"
 
   /** How long the refresh profile keeps a row, including the `refresh_evidence` rows that [[QueryLogEnabledKey]] also
     * records. It lives in the synchronized state root, so every publication and restore carries it: rows older than
-    * this go at most hourly, on a later write, except each view's newest refresh evidence. Zero or negative keeps every
-    * row.
+    * this go at most hourly, on a later write, except each view's newest refresh evidence. Zero or negative disables
+    * age expiry.
     */
   val ProfileRetentionKey: String     = "spark.openivm.profile.retention"
   val ProfileRetentionDefault: String = "7d"
+
+  /** Optional per-catalog budget for durable diagnostic history, checked alongside age retention. */
+  val DiagnosticHistoryMaxBytesKey: String = "spark.openivm.diagnostics.historyMaxBytes"
 
   /** Register and update Spark-native OpenIVM Dropwizard metrics.
     * Default ON so benchmark containers only need to add the SparkPlugin and
@@ -1067,6 +1070,9 @@ object FeatureGate {
     val value = spark.conf.getOption(ProfileRetentionKey).map(_.trim).getOrElse(ProfileRetentionDefault)
     if (value.startsWith("-")) 0L else JavaUtils.timeStringAsMs(value)
   }
+
+  def diagnosticHistoryMaxBytes(spark: SparkSession): Long =
+    spark.conf.getOption(DiagnosticHistoryMaxBytesKey).fold(0L)(v => JavaUtils.byteStringAsBytes(v.trim))
 
   def metricsEnabled(conf: SparkConf): Boolean =
     boolConf(conf, MetricsEnabledKey, default = true)

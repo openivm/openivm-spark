@@ -106,7 +106,7 @@ private[common] object GroupCommitDeltaCdfWatermarkBackend extends CdfWatermarkB
   private def merge(spark: SparkSession, views: Seq[String], watermarks: Seq[Watermark]): Unit = {
     val rows     = watermarks.map(w => Row(w.viewName, w.source, w.version))
     val incoming = spark.createDataFrame(spark.sparkContext.parallelize(rows, 1), schema)
-    DeltaTable
+    val merge = DeltaTable
       .forPath(spark, path(spark))
       .as("target")
       .merge(
@@ -119,7 +119,7 @@ private[common] object GroupCommitDeltaCdfWatermarkBackend extends CdfWatermarkB
       .updateAll()
       .whenNotMatched()
       .insertAll()
-      .execute()
+    TempViewSql.withSafeMerge(spark)(merge.execute())
   }
 
   override def removeForBaseTable(spark: SparkSession, baseTable: String): Unit =

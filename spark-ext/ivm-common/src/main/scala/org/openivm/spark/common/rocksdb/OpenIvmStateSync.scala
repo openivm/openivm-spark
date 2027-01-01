@@ -2893,6 +2893,8 @@ object OpenIvmStateSync {
     val destination = controlRoot.toString
     if (Option(collectionTenures.put(destination, namedUnder)).exists(_ != namedUnder)) {
       collectionMarks.remove(destination)
+      collectionInherited.remove(destination)
+      collectionAnchors.remove(destination)
       objectListings.remove(destination)
     }
     writer.foreach { lease =>
@@ -3479,6 +3481,11 @@ object OpenIvmStateSync {
       Option(collectionMarks.get(controlRoot.toString)).foreach { marks =>
         packed.objects.foreach(_.references.foreach(ref => marks.remove(ref.name)))
       }
+      // No mark left names an object this generation references, so the marks stay proven across it.
+      collectionAnchors.compute(
+        controlRoot.toString,
+        (_, anchor) => Option(anchor).getOrElse(CollectionAnchor.Empty).committed(generation)
+      )
       OpenIvmStateBarrier.verifiedPublication(spark, Some(generation))
       trace.markPublished()
       writer.foreach(lease => namedUnder.fold(lease.afterCommit(generation))(lease.afterCommit(generation, _)))
@@ -3666,7 +3673,7 @@ object OpenIvmStateSync {
           if (fs.delete(path, true)) deletedPaths += 1
         }
       }
-      val collected = collectObjects(fs, controlRoot, retained, writer, graceMs, confirmedKey, deleteObjects)
+      val collected = collectObjects(fs, controlRoot, retained, retain, writer, graceMs, confirmedKey, deleteObjects)
       deletedPaths += collected.objects + collected.directories
       PruneResult(deletedPaths, None, collected.objects, collected.census)
     } catch {
@@ -3698,6 +3705,92 @@ object OpenIvmStateSync {
   // Objects found unreferenced, by destination, with when each was first found so.
   private val collectionTenures = new ConcurrentHashMap[String, Option[Long]]()
   private val collectionMarks   = new ConcurrentHashMap[String, ConcurrentHashMap[String, java.lang.Long]]()
+  // The marks, by destination, taken from a collection record: another application's clock dated them.
+  private val collectionInherited = new ConcurrentHashMap[String, java.util.Set[String]]()
+
+  /** How far a destination's collection marks are proven: through `verified`, the newest committed generation when a
+    * collection pass last read what every retained generation references, and through each generation this tenure
+    * committed after it (`own`), whose commit dropped every mark naming an object it references. A generation another
+    * writer committed above `verified` leaves them unproven past it (`foreign`) until a pass reads the references again.
+    * `recorded` is the generation that the destination's collection record names.
+    */
+  private final case class CollectionAnchor(
+      verified: Option[String],
+      own: Set[String],
+      foreign: Boolean,
+      recorded: Option[String]
+  ) {
+    def committed(generation: String): CollectionAnchor = copy(own = own + generation)
+  }
+  private object CollectionAnchor {
+    val Empty: CollectionAnchor = CollectionAnchor(None, Set.empty, foreign = false, None)
+  }
+  private val collectionAnchors = new ConcurrentHashMap[String, CollectionAnchor]()
+
+  // A destination's collection record keeps its marks, proven through the generation it names, for the applications
+  // that take the root over after this one, so an object's age does not restart with each writer (#730).
+  private val CollectionRecordName     = "collection-marks"
+  private val CollectionRecordFormat   = "OPENIVM_COLLECTION_MARKS_V1"
+  private val MaxRecordedMarks         = 65536
+  private val MaxCollectionRecordBytes = 16L * 1024L * 1024L
+
+  /** Collection marks, by object name, proven through the committed generation `generation`. */
+  private[rocksdb] final case class CollectionRecord(generation: String, marks: Map[String, Long])
+
+  private[rocksdb] def writeCollectionRecord(fs: FileSystem, controlRoot: Path, record: CollectionRecord): Unit = {
+    val body = new StringBuilder(CollectionRecordFormat)
+    body.append('\n').append(record.generation).append('\n').append(record.marks.size).append('\n')
+    record.marks.toVector.sortBy(_._1).foreach { case (name, since) =>
+      body.append(name).append(' ').append(since).append('\n')
+    }
+    val bytes  = body.toString.getBytes(StandardCharsets.UTF_8)
+    val output = fs.create(new Path(controlRoot, CollectionRecordName), true)
+    try {
+      output.write(bytes)
+      output.write((OpenIvmSnapshotObjects.sha256(bytes) + "\n").getBytes(StandardCharsets.UTF_8))
+    } finally output.close()
+  }
+
+  /** The destination's collection record, or `None` when it is missing, oversized, torn or altered: collection then
+    * dates its marks from the retained generations alone.
+    */
+  private[rocksdb] def readCollectionRecord(fs: FileSystem, controlRoot: Path): Option[CollectionRecord] =
+    try {
+      val path   = new Path(controlRoot, CollectionRecordName)
+      val length = fs.getFileStatus(path).getLen
+      if (length > MaxCollectionRecordBytes) None
+      else {
+        val input = fs.open(path)
+        val bytes =
+          try input.readNBytes(length.toInt + 1)
+          finally input.close()
+        val text  = new String(bytes, StandardCharsets.UTF_8)
+        val lines = text.split("\n", -1).toVector
+        lines.lift(2).filter(_.matches("[0-9]{1,9}")).map(_.toInt).filter(n => lines.length == n + 5).flatMap { n =>
+          val digest = lines(n + 3)
+          val body   = text.substring(0, text.length - digest.length - 1)
+          val marks = lines.slice(3, n + 3).flatMap { line =>
+            line.split(' ') match {
+              case Array(name, since)
+                  if (StoredObject.pattern.matcher(name).matches() || StagedObject.pattern.matcher(name).matches()) &&
+                    since.matches("[0-9]{1,18}") =>
+                Some(name -> since.toLong)
+              case _ => None
+            }
+          }
+          val valid = lines.head == CollectionRecordFormat && GenerationName.pattern.matcher(lines(1)).matches() &&
+            lines.last.isEmpty && marks.size == n &&
+            digest == OpenIvmSnapshotObjects.sha256(body.getBytes(StandardCharsets.UTF_8))
+          if (valid) Some(CollectionRecord(lines(1), marks.toMap)) else None
+        }
+      }
+    } catch {
+      case _: FileNotFoundException                    => None
+      case interrupted: java.io.InterruptedIOException => throw interrupted
+      case NonFatal(error) =>
+        log.warn(s"openivm state-sync: ignoring the collection record at $controlRoot: $error")
+        None
+    }
   // An object's directory: its publication's namespace, or, in the shared namespace of builds before namespaces, the
   // first two characters of its digest.
   private val ObjectDirectory  = ("[0-9a-f]{2}|" + OpenIvmSnapshotObjects.Namespace.regex).r
@@ -3741,11 +3834,20 @@ object OpenIvmStateSync {
     * it through publications that each kept only objects of the one before or wrote their own; every object it keeps
     * was thus referenced at the listing. The lease is still confirmed before each batch of deletes, so a writer that
     * knows it lost the root deletes nothing. A listing also removes the object directories it finds empty.
+    *
+    * With deletion enabled, the marks also go into the destination's collection record, with the generation they are
+    * proven through, at each listing and before that generation leaves the `retain - 1` newest: a later application's
+    * first publication retains it then. A listing takes a recorded mark when it is earlier than the one it would make
+    * and the recorded generation is still retained. Every generation that was the newest since the record proved its
+    * marks is then retained too, and the listing found the object unreferenced by each of them, so the object has
+    * stayed unreferenced since that mark however often the writer changed (#730). Another application's clock dated
+    * the mark, so such an object waits clock skew longer.
     */
   private def collectObjects(
       fs: FileSystem,
       controlRoot: Path,
       retained: Seq[String],
+      retain: Int,
       writer: Option[StateSyncWriterLease],
       graceMs: Long,
       confirmedKey: Option[String],
@@ -3762,7 +3864,45 @@ object OpenIvmStateSync {
       StagedObject.pattern
         .matcher(name)
         .matches() || (deleteObjects && NamespacedObject.pattern.matcher(name).matches())
-    if (!listing && !marks.values().asScala.exists(now - _ >= graceMs)) return Collected(0L, 0L, None)
+    val inherited = collectionInherited.computeIfAbsent(destination, _ => ConcurrentHashMap.newKeySet[String]())
+    // A mark taken from a collection record waits clock skew longer: another application's clock dated it.
+    def ripe(name: String, mark: Long): Boolean =
+      mark < now && now - mark >= graceMs + (if (inherited.contains(name)) ClockSkewMs else 0L)
+    val anchor = collectionAnchors.getOrDefault(destination, CollectionAnchor.Empty)
+    val newest = retained.lastOption
+    // Only another writer's generation above the proven one can reference a marked object.
+    var foreign = anchor.foreign || retained.exists(g => anchor.verified.exists(g > _) && !anchor.own.contains(g))
+    var proven  = if (foreign) anchor.verified else anchor.verified.map(v => newest.filter(_ > v).getOrElse(v))
+    def remember(listed: Boolean): Unit = {
+      var recorded = anchor.recorded
+      proven.filter(g => deleteObjects && !marks.isEmpty && retained.contains(g)).foreach { generation =>
+        if (listed || !recorded.exists(retained.takeRight(math.max(1, retain - 1)).contains))
+          try {
+            val kept = marks
+              .entrySet()
+              .asScala
+              .iterator
+              .map(entry => entry.getKey -> entry.getValue.longValue)
+              .toVector
+              .sortBy(_._2)
+              .take(MaxRecordedMarks)
+              .toMap
+            writeCollectionRecord(fs, controlRoot, CollectionRecord(generation, kept))
+            recorded = Some(generation)
+          } catch {
+            case interrupted: java.io.InterruptedIOException => throw interrupted
+            case NonFatal(error) =>
+              log.warn(s"openivm state-sync: cannot record the collection marks at $controlRoot: $error")
+          }
+      }
+      val own = if (proven == newest) Set.empty[String] else anchor.own.filter(retained.contains)
+      collectionAnchors.put(destination, CollectionAnchor(proven, own, foreign, recorded))
+      ()
+    }
+    if (!listing && !marks.entrySet().asScala.exists(entry => ripe(entry.getKey, entry.getValue))) {
+      remember(listed = false)
+      return Collected(0L, 0L, None)
+    }
     // Stop trusting the confirmed generation when `lost` holds for it, so the next publication checks each object of
     // it that it keeps, and uploads afresh what is missing or damaged.
     def distrust(reason: => String)(lost: Confirmed => Boolean): Unit =
@@ -3774,6 +3914,7 @@ object OpenIvmStateSync {
       } log.warn(s"openivm state-sync: generation ${confirmed.generation} at $controlRoot $reason")
     if (!fs.exists(objectsRoot)) {
       distrust("references objects, but no object is left")(_.inventory.objects.nonEmpty)
+      remember(listed = false)
       return Collected(0L, 0L, None)
     }
     val snapshotsRoot = new Path(controlRoot, "snapshots")
@@ -3833,6 +3974,12 @@ object OpenIvmStateSync {
     var census = Option.empty[ObjectCensus]
     val empty  = scala.collection.mutable.ArrayBuffer.empty[Path]
     if (listing) {
+      val recorded =
+        if (!deleteObjects || blind.nonEmpty) Map.empty[String, Long]
+        else
+          readCollectionRecord(fs, controlRoot)
+            .filter(record => retained.contains(record.generation))
+            .fold(Map.empty[String, Long])(_.marks)
       val unreferenced = scala.collection.mutable.HashSet.empty[String]
       val present      = scala.collection.mutable.HashMap.empty[String, Long]
       val occupied     = scala.collection.mutable.HashSet.empty[String]
@@ -3856,7 +4003,10 @@ object OpenIvmStateSync {
             (StagedObject.pattern.matcher(name).matches() && now - status.getModificationTime >= StaleUploadMs)
           ) {
             unreferenced += name
-            marks.putIfAbsent(name, unusedSince(status.getModificationTime))
+            val found   = unusedSince(status.getModificationTime)
+            val earlier = recorded.get(name).filter(_ < found.longValue)
+            if (marks.putIfAbsent(name, earlier.fold(found)(mark => java.lang.Long.valueOf(mark))) == null)
+              earlier.foreach(_ => inherited.add(name))
           }
         }
       }
@@ -3868,6 +4018,7 @@ object OpenIvmStateSync {
       )
       if (blind.isEmpty) {
         marks.keySet().retainAll(unreferenced.asJava)
+        inherited.retainAll(marks.keySet())
         census = Some(ObjectCensus(present.size.toLong, present.valuesIterator.sum, unusedCount, unusedBytes))
         // Only a publication writes into its namespace, so a namespace found empty stays so, unless that publication,
         // which lost the lease, still uploads. Prefixes of the shared namespace stay.
@@ -3880,11 +4031,13 @@ object OpenIvmStateSync {
     } else if (blind.isEmpty) marks.keySet().removeIf(name => live.contains(name))
     blind.foreach(error => throw error)
     if (listing) objectListings.put(destination, now)
+    proven = newest.orElse(proven)
+    foreign = false
     val due = marks
       .entrySet()
       .asScala
       .iterator
-      .filter(entry => entry.getValue < now && now - entry.getValue >= graceMs && !live.contains(entry.getKey))
+      .filter(entry => ripe(entry.getKey, entry.getValue) && !live.contains(entry.getKey))
       .map(_.getKey)
       .filter(deletable)
       .toVector
@@ -3932,6 +4085,7 @@ object OpenIvmStateSync {
       )
     }
     if (deleted > 0) log.info(s"openivm state-sync: collected $deleted unreferenced V3 objects at $controlRoot")
+    remember(listing)
     Collected(deleted, removed, census)
   }
 
@@ -4260,6 +4414,8 @@ object OpenIvmStateSync {
     confirmedGenerations.clear()
     collectionTenures.clear()
     collectionMarks.clear()
+    collectionInherited.clear()
+    collectionAnchors.clear()
     objectListings.clear()
     unfencedDestinations.clear()
     longestPublicationMs.set(0L)

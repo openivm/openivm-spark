@@ -150,7 +150,8 @@ private[rocksdb] object CdfFinalizationCrashProbe {
                   .iterator()
                   .asScala
                   .filter(_.getFileName.toString.endsWith(".jsonl"))
-                  .map(path => mapper.readTree(path.toFile))
+                  .flatMap(path => lines(path))
+                  .map(line => mapper.readTree(line))
                   .toVector
               } finally paths.close()
             val starts = events.filter(event =>

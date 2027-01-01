@@ -109,6 +109,85 @@ class GroupedClockAggregateSpec extends IvmParitySpecBase("grouped-clock-aggrega
     refreshed(view, query, hours(73))("clock_window_signed_groups") shouldBe "changed_source"
   }
 
+  it("keeps a clock-free filter on both window edges and on source change images") {
+    val table = "cwgcs_filtered_events"
+    val view  = "cwgcs_filtered_v"
+    sql(s"CREATE TABLE $table (event_time TIMESTAMP, g INT, keep BOOLEAN) USING DELTA PARTITIONED BY (event_time)")
+    sql(s"""INSERT INTO $table VALUES (${ts(hours(-47))}, 1, true), (${ts(hours(-47))}, 1, false),
+           |(${ts(hours(2))}, 2, true), (${ts(hours(2))}, 2, NULL)""".stripMargin)
+    val interior = 32768
+    sql(s"INSERT INTO $table SELECT ${ts(hours(-12))}, 3, id % 2 = 0 FROM range($interior)")
+    val query = s"SELECT g, COUNT(*) AS n FROM $table WHERE keep AND $window GROUP BY g"
+    created(view, query)
+    val (id, records) = measuredRefresh(view, hours(3))
+    assertMvCorrect(view, frozen(query, hours(3)))
+    org.apache.logging.log4j.LogManager.getLogger(getClass).info(s"Filtered clock slide: $records records read")
+    withClue(s"filtered clock refresh read $records records: ") { records should be < interior.toLong }
+    RefreshProfileCatalog.scanAll(spark).filter(_.refreshId == id).map(_.stepName) should contain(
+      "clock_window_signed_groups"
+    )
+    sql(s"UPDATE $table SET keep = false WHERE g = 2")
+    sql(s"INSERT INTO $table VALUES (${ts(hours(3))}, 4, false), (${ts(hours(3))}, 4, true)")
+    refreshed(view, query, hours(4))("clock_window_signed_groups") shouldBe "changed_source"
+  }
+
+  it("slides clock-first bounds with mixed inclusive and exclusive edges") {
+    val table = "cwgcs_reversed_events"
+    val view  = "cwgcs_reversed_v"
+    sql(s"CREATE TABLE $table (event_time TIMESTAMP, g INT) USING DELTA PARTITIONED BY (event_time)")
+    sql(s"""INSERT INTO $table VALUES (${ts(hours(-48))}, 1), (${ts(hours(-45))}, 2),
+           |(${ts(hours(0))}, 3), (${ts(hours(3))}, 4), (NULL, 5)""".stripMargin)
+    val interior = 32768
+    sql(s"INSERT INTO $table SELECT ${ts(hours(-12))}, 6 FROM range($interior)")
+    val query = s"SELECT g, COUNT(*) AS n FROM $table WHERE " +
+      "current_timestamp() - INTERVAL 48 HOURS <= event_time AND current_timestamp() > event_time GROUP BY g"
+    created(view, query)
+    val (id, records) = measuredRefresh(view, hours(3))
+    assertMvCorrect(view, frozen(query, hours(3)))
+    org.apache.logging.log4j.LogManager.getLogger(getClass).info(s"Clock-first aggregate: $records records read")
+    withClue(s"clock-first aggregate read $records records: ") { records should be < interior.toLong }
+    RefreshProfileCatalog.scanAll(spark).filter(_.refreshId == id).map(_.stepName) should contain(
+      "clock_window_signed_groups"
+    )
+  }
+
+  it("refreshes a thin clock layer without rescanning the facts behind a strict core") {
+    val facts    = "cwgcs_core_facts"
+    val lookup   = "cwgcs_core_lookup"
+    val core     = "cwgcs_core_v"
+    val thin     = "cwgcs_core_clock_v"
+    val joined   = "cwgcs_core_inline_v"
+    val interior = 4096
+    sql(s"CREATE TABLE $facts USING DELTA AS SELECT CAST(id % 4 AS INT) AS k FROM range($interior)")
+    sql(s"CREATE TABLE $lookup USING DELTA AS SELECT CAST(id AS INT) AS k FROM range(4)")
+    val coreQuery = s"SELECT f.k, COUNT(*) AS n FROM $facts f JOIN $lookup l ON f.k = l.k GROUP BY f.k"
+    val props = s"TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}'='$hash') REFRESH POLICY INCREMENTAL STRICT"
+    sql(s"CREATE MATERIALIZED VIEW $core $props AS $coreQuery")
+    def clockLayer(source: String): String =
+      s"SELECT k, n, as_of FROM $source CROSS JOIN (SELECT current_timestamp() AS as_of) p"
+    val inlineQuery = clockLayer(s"($coreQuery) c")
+    EvaluationClock.withFixedClock(T0) {
+      sql(s"CREATE MATERIALIZED VIEW $thin $props AS ${clockLayer(core)}").collect()
+      sql(s"CREATE MATERIALIZED VIEW $joined $props AS $inlineQuery").collect()
+    }
+    val version          = mvDataVersion(core)
+    val at               = hours(3)
+    val (_, coreReads)   = measuredRefresh(core, at)
+    val (_, thinReads)   = measuredRefresh(thin, at)
+    val (_, inlineReads) = measuredRefresh(joined, at)
+    assertMvCorrect(thin, frozen(inlineQuery, at))
+    assertMvCorrect(joined, frozen(inlineQuery, at))
+    mvDataVersion(core) shouldBe version
+    coreReads shouldBe 0L
+    org.apache.logging.log4j.LogManager
+      .getLogger(getClass)
+      .info(
+        s"Clock layer: core=$coreReads, thin=$thinReads, inline=$inlineReads records read"
+      )
+    coreReads + thinReads should be < inlineReads
+    inlineReads should be >= interior.toLong
+  }
+
   it("does not sign a nullable count as support or reuse a group without target proof") {
     val table = "cwgcs_guard_events"
     sql(s"CREATE TABLE $table (event_time TIMESTAMP, g INT, v INT) USING DELTA")

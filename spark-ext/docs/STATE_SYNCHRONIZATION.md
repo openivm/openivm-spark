@@ -434,6 +434,28 @@ which were all referenced when the delete was planned. A listing also deletes
 the namespace directories it finds empty. A publication with no listing due and
 no mark old enough reads nothing for collection.
 
+Marks outlive the application that made them. With object deletion on, each
+listing writes the marks to `.openivm-state-sync/collection-marks`, with the
+newest committed generation that the listing found them unreferenced against
+and a SHA-256 of the record. The writer keeps that record's generation among
+its newest `retainGenerations - 1` by rewriting the record while marks remain.
+Between listings it moves the generation forward only over generations it
+committed itself, since each of those drops every mark of an object it
+references. A generation another application committed leaves the record where
+it is until the next listing. A listing in a later application takes a recorded
+mark when that is earlier than the mark it would make, but only while the record's
+generation is still retained. Then every generation that
+was the newest since the record was written is retained too, and the listing
+found the object unreferenced by all of them, so the object has been
+unreferenced since that mark however often applications replaced each other.
+Since another application's clock dated that mark, such an object waits five
+more minutes of clock skew before it is deleted.
+Under frequent driver replacement, such as one driver per dbt run, an object
+therefore goes once it has been unreferenced for the grace period in total, not
+only within one application (#730). A missing, torn or altered record, or one
+whose generation left retention, gives no mark, and no record can mark an
+object that a retained generation or newer snapshot references.
+
 Set `spark.openivm.stateSync.incremental.objectDeletion.enabled=false` to keep
 every object. Then only staged uploads older than a day, which no generation
 references, and the namespace directories they leave empty are deleted, and
@@ -509,6 +531,13 @@ merging code. Do not mark this gate complete or enable the one-way format on
 the strength of the small-root or entry-count-overflow evidence alone.
 
 ### Rolling back to a build without V3
+
+A deployment that still needs rollback to a pre-V3 release must keep
+`spark.openivm.stateSync.incremental.enabled=false` and remain below every
+V2 limit; the setting does not disable automatic overflow to V3. Qualify
+the actual deployed reader with an old-build create, new-build refresh,
+old-build restore and refresh sequence, checking exact rows at each step.
+Clear V3 opt-in only after that pre-V3 rollback requirement is retired.
 
 A V2 marker proves archive readability, not application compatibility. A
 pre-V3 reader also requires a subscription bound to its absolute state path
@@ -641,6 +670,21 @@ rows older than `spark.openivm.profile.retention` (default `7d`) the same way,
 except the `refresh_evidence` row of each view's latest command, which it keeps
 until the view is dropped so that `VERIFY MATERIALIZED VIEW` can check its
 current version.
+
+V2 pays for that entire retained history on **every** publication and cold
+restore. V3 can reuse unchanged files when publishing, but still restores the
+whole generation. Turning off refresh profiling does not stop query logging
+from recording evidence. To trade historical coverage for smaller snapshots,
+set `spark.openivm.diagnostics.historyMaxBytes` (for example `16m`; default
+`0`, no size limit). At its first write and at most hourly on later writes,
+**each** durable history store keeps the newest rows that fit that many
+uncompressed encoded key/value bytes, subject also to its age retention.
+Rows are never truncated. A single oversized row and everything older leave
+the history. This is a sweep target, not a ZIP-size limit: writes between
+sweeps, the latest receipt per view, unreleased query-log exports and other
+stores are outside the budget. Existing snapshots remain unchanged. Leave the
+budget unset for a complete age-based history, or export diagnostics before
+relying on them for a longer period.
 
 ### Asynchronous publication
 
@@ -972,7 +1016,7 @@ names the `holder`.
 | `OPENIVM_STATE_SYNC_STALE_LOCAL_STATE` | `55000` | Restore found this application's local state older than the root's newest generation, as when another application published while this driver kept its `spark.openivm.statePath`, or incomplete. It refused to use it, and nothing was changed. | Delete the local state directory the message names, or move it aside, then restart the application with the same `spark.openivm.statePath`. |
 | `OPENIVM_STATE_SYNC_INCOMPATIBLE_STORE` | `0A000` | RocksDB reports a possibly unsupported native table format. | Retry on the unchanged root with the writer runtime or a compatible reader. |
 | `OPENIVM_STATE_SYNC_UNPROVEN_STORE` | `55000` | Restore cannot prove the commits in a store in the newest generation. | Preserve the root and its commit evidence. Check writer compatibility and use a verified copy that preserves accepted history if repair is necessary. |
-| `OPENIVM_STATE_SYNC_WRITER_LEASE_LOST` | `40001` | This application lost the lease, for example after a pause longer than the TTL, and another application took it over. Its publication was refused. A Delta-subscription refresh also reports this retryable error when its post-write transaction proof fails and the persisted lease confirms ownership loss; a proof anomaly while it still holds the lease remains non-retryable. | Restart the application and rerun the command. A refresh that was not published is recovered as after a lost driver. |
+| `OPENIVM_STATE_SYNC_WRITER_LEASE_LOST` | `40001` | This application lost the lease, for example after a pause longer than the TTL, and another application took it over. Its publication was refused. A refresh reports this retryable error if the target changes before its fenced Delta transaction opens or a subscription's post-write proof fails, and the persisted lease confirms ownership loss. With the lease still held, the original target conflict or proof failure remains non-retryable. | Restart the application and rerun the command. A refresh that was not published is recovered as after a lost driver. |
 | `OPENIVM_STATE_SYNC_WRITER_LEASE_UNSUPPORTED` | `0A000` | The root's filesystem cannot create a file only if it is absent. | Use `abfss://`, `hdfs://` or a local path, or disable the lease if only one application ever writes the root. |
 | `OPENIVM_STATE_SYNC_UNSUPPORTED_FORMAT` | `0A000` | The root's newest generation, or the first upload restore would adopt, is in a newer state format than this build reads. Nothing was restored or changed. | Run a build that reads that format. A root never returns to an older format. |
 

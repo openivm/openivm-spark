@@ -135,3 +135,29 @@ or location-opaque entries still prevent reservation or reclamation.
 ## License
 
 See [LICENSE](../LICENSE).
+
+### Selecting CREATE receipts by writer
+
+The state-sync reset index retains the legacy `create-<path hash>.json` with exactly 64 ASCII hex bytes. Its sibling
+`writer-v1-create-<path hash>.json` is a JSON attestation. Recovery never uses the companion to authorize a CREATE.
+With warehouse write ACLs in force, this is application provenance, not an independently signed user identity.
+
+`creator` identifies the application that started the CREATE. `publisher` identifies the application that actually
+wrote these digest bytes (including a cold finisher or a staged replacement promotion). Both contain `applicationId`,
+`sparkVersion`, `runIdSource` and `runId`. Run identity is drawn from the first nonblank Spark local property among
+`openivm.run_id`, `spark.jobGroup.id`, and `spark.sql.execution.id`; otherwise a fresh `operationId` identifies just
+this operation. Set `openivm.run_id` for batch cleanup. Match the entire application/source/run tuple, not a run name.
+
+For a sealed generation, check `formatVersion == 1`, normalized `dataPath`, `deltaTableId`, and `deltaVersion` against
+the live snapshot. Check `nonce` equals its `_ivm_pending_generation_v1` property. The creator must equal the JSON
+decoded from the nonce after `writer1.` (unpadded URL-safe Base64, UTF-8); the random `createId` distinguishes CREATEs.
+Reconstruct the original declaration binding (`MvCommandHelper.materializedCreateBinding`): concatenate the MV name,
+original query text, `MvCatalog.mvIdentity`, and stored managed-parent-generations string, each prefixed with its
+UTF-16 code-unit length and `:`. Do not substitute normalized SQL or the current session's declaration.
+Recompute `initial = SHA256(binding + "\n" + nonce)`, then
+`sealed = SHA256(initial + "\n" + deltaTableId)` (UTF-8, lowercase hex). Both `digest` and the legacy file must equal
+`sealed`. `MaterializedCreateWriter.publishedBy` implements this conservative read in the extension. Pending attestations
+have `digest == initial` and omit the generation fields; never select them as sealed. A later table version, an old
+UUID nonce, a missing, unreadable or stale companion (including an interruption between atomic publications), or an
+unprovable binding means **do not select**. Never infer ownership from the filename or backfill it on recovery.
+Serialize cleanup against writers or use conditional writes; a read is not a deletion lock.

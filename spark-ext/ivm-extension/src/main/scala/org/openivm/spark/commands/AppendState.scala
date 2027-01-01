@@ -48,11 +48,12 @@ import org.apache.spark.sql.catalyst.plans.logical.{
   Union,
   Window
 }
+import org.apache.spark.sql.delta.Snapshot
 import org.apache.spark.sql.functions.{col, lit, raise_error, when}
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
 import org.apache.spark.sql.types.{ByteType, IntegerType, LongType, ShortType, StringType}
 import org.apache.spark.storage.StorageLevel
-import org.openivm.spark.common.{FeatureGate, RefreshTypeCode}
+import org.openivm.spark.common.{FeatureGate, RefreshTypeCode, TempViewSql}
 
 import java.util.UUID
 import scala.util.Try
@@ -135,7 +136,7 @@ private[commands] object AppendState extends Logging {
   /** The update of a refresh whose every input is append-only, from the view's query as written, or None to keep
     * `plan`'s.
     */
-  def changes(plan: Plan, definition: LogicalPlan, input: Inputs, partitions: Seq[String]): Option[Update] = {
+  def changes(plan: Plan, definition: LogicalPlan, input: Inputs, target: Snapshot): Option[Update] = {
     val sources = input.meta.sourceTables
     // Clock windows keep their own state of skipping inputs, and other plans read no input whole.
     val keyed =
@@ -164,7 +165,7 @@ private[commands] object AppendState extends Logging {
       _ <- check(!clocked || (shape.isInstanceOf[Ranked] && CalendarRanking.winnersSurvive(plan, input)), "clock")
       // A retained copy already supports keyed repair; a cold summary would aggregate its entire history instead.
       _     <- check(!shape.isInstanceOf[Summarized] || !input.policies.values.exists(_.retainedCopy), "retained_copy")
-      write <- prepared(input, shape, sourceOf, partitions)
+      write <- prepared(input, shape, sourceOf, target)
     } yield (shape, write, !clocked && shape.isInstanceOf[Kept])
     chosen match {
       case Left(reason) =>
@@ -202,12 +203,12 @@ private[commands] object AppendState extends Logging {
       input: Inputs,
       shape: Shape,
       sourceOf: LogicalPlan => Option[String],
-      partitions: Seq[String]
+      target: Snapshot
   ): Either[String, () => Unit] = shape match {
     case kept: Kept =>
       appended(input, kept.input, sourceOf).map { delta =>
         val rows = kept.root.transformDown { case node if node eq kept.input => delta }
-        () => merge(input, kept, StreamingDatasetAccess.ofRows(input.spark, rows), partitions)
+        () => merge(input, kept, StreamingDatasetAccess.ofRows(input.spark, rows), target)
       }
     case s: Summarized =>
       val key = s.keys.head
@@ -222,7 +223,10 @@ private[commands] object AppendState extends Logging {
             val rows = MaintainedReads.withRankedAggregates(
               MaintainedReads.rows(input, s.root, s.summaries, 0L)
             )
-            WindowActiveKeys.replaceKeys(input.target, keys, UnionRepairKeys.restrict(rows, keys))
+            val overrides = MvCommandHelper.smallTargetWriteConf(spark, input.meta.location, "merge", Some(target))
+            MvCommandHelper.withSessionConf(spark, overrides) {
+              WindowActiveKeys.replaceKeys(input.target, keys, UnionRepairKeys.restrict(rows, keys))
+            }
           }
         }
       }
@@ -575,40 +579,35 @@ private[commands] object AppendState extends Logging {
   /** One MERGE of the appended rows' result, `rows`, into the view: a new key is inserted, and a stored key keeps its
     * row unless the appended rows change it.
     */
-  private def merge(input: Inputs, shape: Kept, rows: DataFrame, partitions: Seq[String]): Unit = {
+  private def merge(input: Inputs, shape: Kept, rows: DataFrame, target: Snapshot): Unit = {
     val spark   = input.spark
     val source  = s"openivm_append_${UUID.randomUUID().toString.replace("-", "_")}"
     val columns = rows.schema.fieldNames.toSeq
     val on      = shape.keys.map(k => s"${column("t", k)} <=> ${column("s", k)}").mkString(" AND ")
     val matched = shape match {
       case r: Ranked =>
-        Some(
-          s"WHEN MATCHED AND (${ranksBefore(r.order)}) THEN UPDATE SET " +
-            columns.map(c => s"${quote(c)} = ${column("s", c)}").mkString(", ")
-        )
+        Some(ranksBefore(r.order) -> columns.map(c => s"${quote(c)} = ${column("s", c)}").mkString(", "))
       case g: Grouped =>
         val values = g.measures.collect { case (name, m) if m != GroupKey => name -> combined(name, m) }
         if (values.isEmpty) None
         else
           Some(
-            s"WHEN MATCHED AND NOT (${values.map { case (c, v) => s"($v) <=> ${column("t", c)}" }.mkString(" AND ")}) " +
-              s"THEN UPDATE SET ${values.map { case (c, v) => s"${quote(c)} = $v" }.mkString(", ")}"
+            s"NOT (${values.map { case (c, v) => s"($v) <=> ${column("t", c)}" }.mkString(" AND ")})" ->
+              values.map { case (c, v) => s"${quote(c)} = $v" }.mkString(", ")
           )
     }
-    // With deletion vectors Delta tests the null-safe ON condition again on null-padded rows, where an unmatched
-    // all-NULL key would match, as in WindowActiveKeys.replaceKeys. Only a result that holds such a key writes
-    // copy-on-write, which rewrites every file holding a key the MERGE matches, so the result is kept to look.
     val nullable = shape.keys.forall(k => rows.schema(k).nullable)
     val layout = shape.keys
       .filter(k =>
-        partitions.contains(k) && (rows.schema(k).dataType match {
+        target.metadata.partitionColumns.contains(k) && (rows.schema(k).dataType match {
           case ByteType | ShortType | IntegerType | LongType => true
           case _                                             => false
         })
       )
       .take(1)
-    val cache = nullable || layout.nonEmpty
-    val kept  = if (cache) rows.persist(StorageLevel.MEMORY_AND_DISK) else rows
+    val smallTarget = MvCommandHelper.smallTargetWriteConf(spark, input.meta.location, "merge", Some(target))
+    val cache       = nullable || layout.nonEmpty || (smallTarget.nonEmpty && matched.nonEmpty)
+    val kept        = if (cache) rows.persist(StorageLevel.MEMORY_AND_DISK) else rows
     try {
       // A static target-only predicate lets Delta prune before matching. Use only partition columns that
       // participate in the null-safe key; a payload partition can differ between the old and new winner.
@@ -618,18 +617,32 @@ private[commands] object AppendState extends Logging {
           val keys = kept.select(layout.map(k => col(quote(k))): _*).distinct()
           WindowActiveKeys.literalPredicate(keys, layout, maxRows = 64, maxBytes = 8192, qualifier = "t.")
         }
+      val restricted = on + scope.fold("")(p => s" AND ($p)")
+      val assignments = matched.fold("") { case (condition, set) =>
+        s"WHEN MATCHED AND ($condition) THEN UPDATE SET $set "
+      }
       val sql =
-        s"MERGE INTO ${input.target} AS t USING ${quote(source)} AS s ON $on " +
-          scope.fold("")(p => s"AND ($p) ") + matched.fold("")(_ + " ") +
+        s"MERGE INTO ${input.target} AS t USING ${quote(source)} AS s ON $restricted $assignments" +
           s"WHEN NOT MATCHED THEN INSERT (${columns.map(quote).mkString(", ")}) " +
           s"VALUES (${columns.map(column("s", _)).mkString(", ")})"
-      val overrides =
-        if (nullable && !kept.where(shape.keys.map(k => col(quote(k)).isNull).reduce(_ && _)).isEmpty)
-          Map("spark.databricks.delta.merge.deletionVectors.persistent" -> "false")
-        else Map.empty[String, String]
       kept.createOrReplaceTempView(source)
-      try MvCommandHelper.withSessionConf(spark, overrides)(spark.sql(sql).collect())
-      finally spark.catalog.dropTempView(source)
+      try {
+        // A copy-only MERGE can leave no explicit CDC files, exposing unchanged file rows as deletes and inserts.
+        val hasUpdate = smallTarget.nonEmpty && matched.exists { case (condition, _) =>
+          val data = s"delta.${quote(input.meta.location)} VERSION AS OF ${target.version}"
+          !spark
+            .sql(s"SELECT 1 FROM $data AS t JOIN ${quote(source)} AS s ON $restricted WHERE $condition LIMIT 1")
+            .isEmpty
+        }
+        // Delta re-tests null-safe ON against null-padded rows when writing vectors.
+        val hasNull = !hasUpdate && nullable &&
+          !kept.where(shape.keys.map(k => col(quote(k)).isNull).reduce(_ && _)).isEmpty
+        val overrides =
+          if (hasUpdate) smallTarget
+          else if (hasNull) Map("spark.databricks.delta.merge.deletionVectors.persistent" -> "false")
+          else Map.empty[String, String]
+        MvCommandHelper.withSessionConf(spark, overrides)(TempViewSql.execute(spark, sql).collect())
+      } finally spark.catalog.dropTempView(source)
     } finally if (cache) kept.unpersist()
     ()
   }

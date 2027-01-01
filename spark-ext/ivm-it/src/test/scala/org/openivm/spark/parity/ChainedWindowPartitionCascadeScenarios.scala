@@ -30,6 +30,28 @@ abstract class ChainedWindowPartitionCascadeScenarios extends IvmParitySpecBase(
   }
 
   describe("WINDOW_PARTITION upstream → SIMPLE_PROJECTION downstream") {
+    it("replaces winners in touched nullable single and composite partitions") {
+      sql("CREATE TABLE cwpc_nullable(id INT, k INT, bucket INT) USING DELTA")
+      sql("INSERT INTO cwpc_nullable VALUES (1,NULL,NULL),(2,NULL,1),(3,1,NULL),(4,1,1),(5,2,1)")
+      val views = Seq("k", "k, bucket").zipWithIndex.map { case (keys, index) =>
+        val name = s"cwpc_nullable_$index"
+        val body = s"SELECT id, k, bucket FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY $keys " +
+          "ORDER BY id DESC) AS rn FROM cwpc_nullable) ranked WHERE rn = 1"
+        sql(s"CREATE MATERIALIZED VIEW $name AS $body")
+        mvRefreshType(name) shouldBe RefreshTypeCode.WindowPartition
+        val downstream = s"${name}_child"
+        sql(s"CREATE MATERIALIZED VIEW $downstream AS SELECT id, k, bucket FROM $name")
+        (name, downstream, body)
+      }
+      sql("DELETE FROM cwpc_nullable WHERE id = 2")
+      sql("INSERT INTO cwpc_nullable VALUES (6,NULL,NULL),(7,1,NULL),(8,NULL,1)")
+      views.foreach { case (name, downstream, body) =>
+        refreshChain(name, downstream)
+        assertMvCorrect(name, body)
+        assertMvCorrect(downstream, body)
+      }
+    }
+
     it("keeps the downstream incremental across a no-op recompute plus two refresh batches") {
       sql("CREATE TABLE IF NOT EXISTS cwpc_src(id INT, dept STRING, salary INT) USING DELTA")
       sql(

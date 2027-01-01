@@ -20,10 +20,12 @@ class ManagedReaderRestatementCdfSpec extends SourceHistoryLossScenarios("manage
         create(parent, "AUTO", s"SELECT id, v FROM $base")
         create(reader, policy, body)
         create(downstream, "AUTO", s"SELECT v FROM $reader")
-        val before = meta(reader)
-        val saved  = meta(downstream)
-        create(parent, "AUTO", s"SELECT id, $expr AS v FROM $base WHERE id = 2", orReplace = true)
-        val failure = intercept[SourceIdentityRebindingException](refresh(reader))
+        val before      = meta(reader)
+        val saved       = meta(downstream)
+        val replacement = s"SELECT id, $expr AS v FROM $base WHERE id = 2"
+        create(parent, "AUTO", replacement, orReplace = true)
+        def plainRefresh(): Unit = sql(s"REFRESH MATERIALIZED VIEW $reader").collect()
+        val failure              = intercept[SourceIdentityRebindingException](plainRefresh())
         failure.getMessage should include("CREATE OR REPLACE MATERIALIZED VIEW")
         failure.getMessage should not include "DROP"
         backingVersion(reader) shouldBe before.lastVersion
@@ -41,6 +43,11 @@ class ManagedReaderRestatementCdfSpec extends SourceHistoryLossScenarios("manage
         val downBody = s"SELECT v FROM $reader"
         create(downstream, "AUTO", downBody, orReplace = true)
         assertMvCorrect(downstream, downBody)
+        sql(s"INSERT INTO $base VALUES (2, 7), (2, 7), (1, 99)")
+        refresh(parent)
+        assertMvCorrect(parent, replacement)
+        plainRefresh()
+        assertMvCorrect(reader, body)
         sql(s"DROP MATERIALIZED VIEW $parent CASCADE")
         spark.catalog.tableExists(reader) shouldBe false
         spark.catalog.tableExists(downstream) shouldBe false

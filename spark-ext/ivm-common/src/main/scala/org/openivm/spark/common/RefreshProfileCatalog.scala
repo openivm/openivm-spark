@@ -48,7 +48,7 @@ final case class RefreshProfileRow(
   * Rows older than [[FeatureGate.ProfileRetentionKey]] go as the query log's do. The `refresh_evidence` row of each
   * view's latest command is also kept by view in the column family `refresh_evidence_latest`, so it outlives that
   * retention and `VERIFY MATERIALIZED VIEW` reads it without scanning the profile. `scanAll` returns every row within
-  * the retention and each view's latest evidence. Bench-side exporters tag exported rows with their batch number at
+  * the retention and size budget, plus each view's latest evidence. Bench-side exporters tag exported rows with their batch number at
   * SELECT time, so no on-engine drain is needed.
   */
 object RefreshProfileCatalog {
@@ -188,13 +188,16 @@ object RefreshProfileCatalog {
   def record(spark: SparkSession, rows: Seq[RefreshProfileRow]): Unit = {
     if (rows.isEmpty) return
     withStore(spark) { db =>
-      expire(spark, db)
+      val maxBytes = FeatureGate.diagnosticHistoryMaxBytes(spark)
+      // Age expiry runs before append as before. A size sweep must count this write too.
+      if (maxBytes <= 0L) expire(spark, db, maxBytes)
       val evidence = rows.flatMap(row => evidenceView(row).map(view => latestKey(view) -> encodeLatest(row)))
       // Ahead of the profile rows, so a write stopped in between still leaves the evidence readable.
       db.appendUnsynced(LatestEvidenceCfName, evidence)
       db.appendUnsynced(CfName, rows.map(row => keyOf(row) -> encodeValue(row)))
       // Under the barrier this write holds, so a publication's capture counts exactly the evidence it holds.
       if (evidence.nonEmpty) OpenIvmStateBarrier.evidenceRecorded(spark)
+      if (maxBytes > 0L) expire(spark, db, maxBytes)
     }
   }
 
@@ -203,7 +206,7 @@ object RefreshProfileCatalog {
     require(!rows.exists(_.stepName == EvidenceStep), "refresh evidence must be recorded before publication")
     val path = phasePath(spark)
     OpenIvmRocksDBRegistry.withTransient(spark, path, Seq(CfName)) { db =>
-      expireRows(spark, db, path)(())
+      expireRows(spark, db, path, maxBytes = 0L)(())
       db.appendUnsynced(CfName, rows.map(row => keyOf(row) -> encodeValue(row)))
     }
   }
@@ -216,19 +219,26 @@ object RefreshProfileCatalog {
     * written before views' latest evidence was kept by view first keeps the newest evidence of each view, and commits
     * it before any row goes.
     */
-  private def expire(spark: SparkSession, db: OpenIvmRocksDB): Unit =
-    expireRows(spark, db, dbPath(spark)) {
+  private def expire(spark: SparkSession, db: OpenIvmRocksDB, maxBytes: Long): Unit =
+    expireRows(spark, db, dbPath(spark), maxBytes) {
       if (db.get(LatestEvidenceCfName, IndexedKey).isEmpty) indexEarlierEvidence(db)
     }
 
-  private def expireRows(spark: SparkSession, db: OpenIvmRocksDB, store: String)(before: => Unit): Unit = {
+  private def expireRows(spark: SparkSession, db: OpenIvmRocksDB, store: String, maxBytes: Long)(
+      before: => Unit
+  ): Unit = {
     val retention = FeatureGate.profileRetentionMs(spark)
     val now       = System.currentTimeMillis()
-    if (retention > 0L && now - Option(expiredAt.get(store)).fold(0L)(_.longValue) >= ExpiryIntervalMs) {
-      expiredAt.put(store, now)
+    if (
+      (retention > 0L || maxBytes > 0L) && now - Option(expiredAt.get(store)).fold(0L)(_.longValue) >= ExpiryIntervalMs
+    ) {
       before
       val cutoffMicros = math.max(0L, now - retention) * 1000L
-      db.expireUnsynced(CfName, RocksDBCodec.compositeKey(Seq(RocksDBCodec.encodeLongBE(cutoffMicros))))
+      val cutoff =
+        if (retention > 0L) RocksDBCodec.compositeKey(Seq(RocksDBCodec.encodeLongBE(cutoffMicros)))
+        else Array.emptyByteArray
+      db.expireUnsynced(CfName, cutoff, maxBytes)
+      expiredAt.put(store, now)
       ()
     }
   }

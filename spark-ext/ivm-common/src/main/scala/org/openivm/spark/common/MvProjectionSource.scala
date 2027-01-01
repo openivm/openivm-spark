@@ -4,7 +4,8 @@ import org.apache.spark.sql.{AnalysisException, DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, SubqueryAlias, View}
 import org.apache.spark.sql.delta.Snapshot
 import org.apache.spark.sql.functions.col
-import org.apache.spark.sql.types.StructType
+import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.types.{ArrayType, DataType, MapType, StringType, StructType}
 
 /** Row-local public projections commute with signed changes to their backing
   * Delta table. HAVING/Top-K views are deliberately not marked with this contract.
@@ -126,6 +127,55 @@ object MvProjectionSource {
   }
 
   private val ChangeFeedColumns = Seq("_change_type", "_commit_version", "_commit_timestamp")
+
+  private def containsText(dataType: DataType): Boolean = dataType match {
+    case _: StringType          => true
+    case ArrayType(element, _)  => containsText(element)
+    case MapType(key, value, _) => containsText(key) || containsText(value)
+    case s: StructType          => s.fields.exists(f => containsText(f.dataType))
+    case _                      => false
+  }
+
+  // The row-based feed round-trips through JVM strings, collapsing malformed keys to U+FFFD.
+  private[common] def readRegisteredChanges(
+      spark: SparkSession,
+      source: String,
+      schema: StructType,
+      from: Long,
+      to: Long,
+      columns: Option[Set[String]],
+      resolved: Option[DataFrame] = None,
+      end: Option[Snapshot] = None
+  ): DataFrame = {
+    val input = resolved.getOrElse(StatementSnapshots.table(spark, source))
+    val hasText =
+      schema.fields.exists(f => columns.forall(_.exists(_.equalsIgnoreCase(f.name))) && containsText(f.dataType))
+    val exact =
+      if (
+        hasText && Seq(spark.sessionState.conf, SQLConf.get).forall(c => !c.ignoreCorruptFiles && !c.ignoreMissingFiles)
+      ) {
+        val plan     = input.queryExecution.analyzed
+        lazy val log = DeltaTableVersion.deltaLogFromPlan(plan)
+        end.orElse(log.map(StatementSnapshots.at(_, to))).map { snapshot =>
+          require(snapshot.version == to, s"Expected change-feed end $to, got ${snapshot.version}")
+          if (end.nonEmpty) {
+            CollectedChangeFeed.requireBound(spark, source, from, snapshot)
+            if (projection(plan).nonEmpty)
+              require(
+                log.exists(_.dataPath == snapshot.deltaLog.dataPath),
+                s"Source '$source' no longer reads collected backing ${snapshot.deltaLog.dataPath}"
+              )
+          }
+          val names = outputNames(plan)
+          val cols  = schema.fieldNames.toSeq.map(names.physical) ++ ChangeFeedColumns
+          project(CollectedChangeFeed.changes(spark, snapshot, from, to, cols), schema, ChangeFeedColumns, names)
+        }
+      } else None
+    exact.getOrElse {
+      val options = Map("readChangeFeed" -> "true", "startingVersion" -> from.toString, "endingVersion" -> to.toString)
+      read(spark, source, options, input, end)
+    }
+  }
 
   def readProjection(spark: SparkSession, logical: DataFrame, options: Map[String, String]): Option[DataFrame] = {
     val plan = logical.queryExecution.analyzed

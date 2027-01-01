@@ -176,12 +176,18 @@ object RefreshSqlLogCatalog {
   /** Drops statements older than [[FeatureGate.QueryLogRetentionKey]], at most hourly per store and application. */
   private def expire(spark: SparkSession, db: OpenIvmRocksDB): Unit = {
     val retention = FeatureGate.queryLogRetentionMs(spark)
+    val maxBytes  = FeatureGate.diagnosticHistoryMaxBytes(spark)
     val now       = System.currentTimeMillis()
     val store     = dbPath(spark)
-    if (retention > 0L && now - Option(expiredAt.get(store)).fold(0L)(_.longValue) >= ExpiryIntervalMs) {
-      expiredAt.put(store, now)
+    if (
+      (retention > 0L || maxBytes > 0L) && now - Option(expiredAt.get(store)).fold(0L)(_.longValue) >= ExpiryIntervalMs
+    ) {
       val cutoffMicros = math.max(0L, now - retention) * 1000L
-      db.expireUnsynced(CfName, RocksDBCodec.compositeKey(Seq(RocksDBCodec.encodeLongBE(cutoffMicros))))
+      val cutoff =
+        if (retention > 0L) RocksDBCodec.compositeKey(Seq(RocksDBCodec.encodeLongBE(cutoffMicros)))
+        else Array.emptyByteArray
+      db.expireUnsynced(CfName, cutoff, maxBytes)
+      expiredAt.put(store, now)
       ()
     }
   }

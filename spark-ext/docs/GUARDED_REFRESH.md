@@ -115,7 +115,9 @@ run it) or `VACUUM` deleted files it holds: no `RESTORE` can return to that
 version, so `AUTO` recomputes the view and `INCREMENTAL STRICT` refuses and
 names the same recovery, unless that refresh marked its final commit: then the
 next refresh publishes its commits as they are, which in Delta CDF mode needs no
-file of the recorded version (see [Materialized views](MATERIALIZED_VIEWS.md)). A refresh
+file of the recorded version (see [Materialized views](MATERIALIZED_VIEWS.md)). A
+later commit of one metadata action that changes only read-neutral properties, as
+Fabric's separate V-Order setting does, keeps those commits publishable (#726). A refresh
 that can restore that version restores it
 in one commit directly after the stopped refresh's commits, not through time
 travel, which Delta 4.2 refuses once the version is older than
@@ -283,11 +285,17 @@ absent partitions too, even if the session uses dynamic partition overwrite.
 When Delta automatically compacts an MV after its write, `mv_version`
 includes the compaction. Both normal completion and interrupted publication
 require a contiguous target log with exactly one transaction for the staged
-refresh. Only proven `OPTIMIZE` or `REORG ... APPLY (PURGE)` commits and
-file-free `VACUUM` entries can accompany it. The refresh's own write, like
+refresh. Only proven `OPTIMIZE` or `REORG ... APPLY (PURGE)` commits, file-free
+`VACUUM` entries and commits of one metadata action that change only read-neutral
+properties, such as the separate `AUTOSET VORDER TBLPROPERTY` commit in which
+Fabric records V-Order, can accompany it, before or after its write (#726). A
+refresh stopped before its write then collects its inputs again from the
+committed cursors, and one stopped after its write publishes that write once.
+The refresh's own write, like
 `OPTIMIZE`, may also record a read-neutral property, as Fabric's adaptive
 file sizing records `delta.targetFileSize.adaptive` in a write to a table that
-has none. A missing or duplicate transaction, another logical write, a
+has none. Each of these metadata changes is compared with the version just
+before it. A missing or duplicate transaction, another logical write, a
 protocol action or any other metadata change fails the refresh without
 advancing the input cursors. When a projection's own write or a commit after
 it fails that proof, the error starts with

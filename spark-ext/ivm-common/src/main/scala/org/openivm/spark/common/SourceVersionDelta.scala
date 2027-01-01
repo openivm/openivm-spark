@@ -82,7 +82,7 @@ object SourceVersionDelta {
           s"identity in ${batch.startVersionInclusive}->${batch.endVersionInclusive}; using exact EXCEPT ALL bag diff"
       )
     if (remapped.isEmpty && CdfChangePropagation.tableHasCdf(spark, batch.baseTable)) {
-      try registerCdfView(spark, batch, sourceSchema)
+      try registerCdfView(spark, batch, sourceSchema, read)
       catch {
         case NonFatal(cdfError) if supportsBagDiff(sourceSchema) =>
           val detail = Option(cdfError.getMessage).getOrElse("").replace('\n', ' ').replace('\r', ' ')
@@ -175,19 +175,12 @@ object SourceVersionDelta {
   private def registerCdfView(
       spark: SparkSession,
       batch: SourceVersionChangeBatch,
-      sourceSchema: StructType
+      sourceSchema: StructType,
+      read: Option[Set[String]]
   ): String = {
     val from = batch.startVersionInclusive + 1L
     val raw = MvProjectionSource
-      .read(
-        spark,
-        batch.baseTable,
-        Map(
-          "readChangeFeed"  -> "true",
-          "startingVersion" -> from.toString,
-          "endingVersion"   -> batch.endVersionInclusive.toString
-        )
-      )
+      .readRegisteredChanges(spark, batch.baseTable, sourceSchema, from, batch.endVersionInclusive, read)
       .filter(col("_change_type").isin("insert", "delete", "update_preimage", "update_postimage"))
 
     val sourceColumns = sourceSchema.fieldNames.map(name => col(quoteIdent(name)))

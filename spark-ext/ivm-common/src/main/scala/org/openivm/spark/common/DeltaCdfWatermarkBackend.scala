@@ -60,7 +60,7 @@ private[common] object DeltaCdfWatermarkBackend extends CdfWatermarkBackend with
         ensureTables(spark)
         val rows     = versionsBySource.toSeq.map { case (source, version) => Row(viewName, source, version) }
         val incoming = spark.createDataFrame(spark.sparkContext.parallelize(rows, 1), schema)
-        DeltaTable
+        val merge = DeltaTable
           .forPath(spark, path(spark))
           .as("target")
           .merge(
@@ -73,7 +73,7 @@ private[common] object DeltaCdfWatermarkBackend extends CdfWatermarkBackend with
           .updateAll()
           .whenNotMatched()
           .insertAll()
-          .execute()
+        TempViewSql.withSafeMerge(spark)(merge.execute())
       }
     }
   }

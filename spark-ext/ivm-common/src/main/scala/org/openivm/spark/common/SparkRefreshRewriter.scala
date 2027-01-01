@@ -4973,19 +4973,77 @@ object SparkRefreshRewriter {
     * moving it inside each MERGE source subquery. Used for FULL OUTER projection
     * partial recompute over `openivm_left_key` / `openivm_right_key`.
     */
-  private def rewriteDeleteInAsMerge(stmt: String, mvRef: String): Seq[String] = {
+  private def rewriteDeleteInAsMerge(stmt: String, mvRef: String, nullSafeOnly: Boolean = false): Seq[String] = {
     val deleteRe = ("(?is)^(.*?)\\bDELETE\\s+FROM\\s+" + java.util.regex.Pattern.quote(mvRef) +
-      "(?:\\s+AS\\s+(\\w+))?\\s+WHERE\\s+(.+?)\\s*;?\\s*$").r
+      "(?:\\s+(?:AS\\s+)?(\\w+))?\\s+WHERE\\s+(.+?)\\s*;?\\s*$").r
     deleteRe.findFirstMatchIn(stmt) match {
       case None => Nil
       case Some(m) =>
         val ctePrefix = m.group(1).trim
         val tgtAlias  = Option(m.group(2)).getOrElse("v")
         val whereBody = m.group(3).trim
-        splitTopLevelOr(whereBody).flatMap { clause =>
-          inClauseToMergeWithOptionalCte(clause.trim, mvRef, tgtAlias, ctePrefix)
+        rewriteNullSafeDeleteMemberships(whereBody, mvRef, tgtAlias, ctePrefix) match {
+          case rewritten if rewritten.nonEmpty => rewritten
+          case _ if nullSafeOnly               => Nil
+          case _ =>
+            val clauses = splitTopLevelOr(whereBody)
+            val merges =
+              clauses.flatMap(clause => inClauseToMergeWithOptionalCte(clause.trim, mvRef, tgtAlias, ctePrefix))
+            if (merges.size == clauses.size) merges else Nil
         }
     }
+  }
+
+  // The IN projection and the NULL probe must reference the same key and affected relation.
+  private val nullSafeDeleteMembership = {
+    val ref = s"$SqlColumnIdentifier(?:\\s*\\.\\s*$SqlColumnIdentifier)*"
+    (s"(?is)^(?<target>$ref)\\s+IN\\s*\\(\\s*SELECT\\s+(?:DISTINCT\\s+)?" +
+      s"(?<affectedAlias>\\w+)\\s*\\.\\s*(?<key>$SqlColumnIdentifier)\\s+FROM\\s+(?<rel>$ref|\\(.+?\\))" +
+      """\s+(?:AS\s+)?\k<affectedAlias>\s*\)\s+OR\s+\(\s*\k<target>\s+IS\s+NULL\s+AND\s+""" +
+      """EXISTS\s*\(\s*SELECT\s+1\s+FROM\s+\k<rel>\s+(?:AS\s+)?\k<affectedAlias>\s+WHERE\s+""" +
+      """\k<affectedAlias>\s*\.\s*\k<key>\s+IS\s+NULL\s*\)\s*\)$""").r
+  }
+
+  private def unwrapDeleteCondition(condition: String): String =
+    if (condition.startsWith("(") && findMatchingCloseParen(condition, 0) == condition.length - 1)
+      condition.substring(1, condition.length - 1).trim
+    else condition
+
+  private def rewriteNullSafeDeleteMemberships(
+      where: String,
+      mvRef: String,
+      targetAlias: String,
+      ctePrefix: String
+  ): Seq[String] = {
+    def merge(clause: String): Option[String] =
+      rewriteNullSafeDeleteMembership(unwrapDeleteCondition(clause.trim), mvRef, targetAlias, ctePrefix)
+
+    merge(where).map(Seq(_)).getOrElse {
+      val clauses = splitTopLevelOr(unwrapDeleteCondition(where))
+      val merges  = clauses.flatMap(merge)
+      if (merges.size == clauses.size) merges else Nil
+    }
+  }
+
+  private def rewriteNullSafeDeleteMembership(
+      where: String,
+      mvRef: String,
+      targetAlias: String,
+      ctePrefix: String
+  ): Option[String] = {
+    val targetRef = (s"(?is)^(?:${java.util.regex.Pattern.quote(targetAlias)}\\s*\\.\\s*)?($SqlColumnIdentifier)$$").r
+    for {
+      membership <- nullSafeDeleteMembership.findFirstMatchIn(where)
+      target     <- targetRef.findFirstMatchIn(membership.group("target"))
+      relation = membership.group("rel")
+      if !relation.startsWith("(") || findMatchingCloseParen(relation, 0) == relation.length - 1
+      using  = if (ctePrefix.isEmpty) relation else s"(\n$ctePrefix\nSELECT * FROM $relation\n)"
+      key    = translateNativeIdentifier(membership.group("key"))
+      column = translateNativeIdentifier(target.group(1))
+    } yield s"""|MERGE INTO $mvRef AS v
+                |USING $using AS d
+                |ON v.$column <=> d.$key
+                |WHEN MATCHED THEN DELETE""".stripMargin
   }
 
   private def inClauseToMergeWithOptionalCte(
@@ -5001,7 +5059,8 @@ object SparkRefreshRewriter {
     if (!rest.startsWith("(")) return None
     val close = findMatchingCloseParen(rest, 0)
     if (close < 0) return None
-    val subq   = rest.substring(1, close).trim
+    val subq = rest.substring(1, close).trim
+    if (rest.substring(close + 1).trim.nonEmpty) return None
     val rhsCol = selectedColumnAlias(subq).getOrElse(return None)
     // openivm's self-join SIMPLE_PROJECTION delete keys on the virtual `rowid`
     // column. Spark Delta has no rowid, so decline and let the CREATE-time
@@ -5064,7 +5123,7 @@ object SparkRefreshRewriter {
     */
   private def rewriteDeleteExistsAsMerge(stmt: String, mvRef: String): String = {
     val headerRe = ("(?is)\\bDELETE\\s+FROM\\s+" + java.util.regex.Pattern.quote(mvRef) +
-      "(?:\\s+AS\\s+(\\w+))?\\s+WHERE\\s+EXISTS\\s*\\(").r
+      "(?:\\s+(?:AS\\s+)?(\\w+))?\\s+WHERE\\s+EXISTS\\s*\\(").r
     headerRe.findFirstMatchIn(stmt) match {
       case None    => stmt
       case Some(m) =>
@@ -5152,7 +5211,7 @@ object SparkRefreshRewriter {
     */
   private def rewriteDeleteExistsDisjunctionAsMerges(stmt: String, mvRef: String): Seq[String] = {
     val deleteRe = ("(?is)^\\s*DELETE\\s+FROM\\s+" + java.util.regex.Pattern.quote(mvRef) +
-      "(?:\\s+AS\\s+(\\w+))?\\s+WHERE\\s+(.+?)\\s*;?\\s*$").r
+      "(?:\\s+(?:AS\\s+)?(\\w+))?\\s+WHERE\\s+(.+?)\\s*;?\\s*$").r
     deleteRe.findFirstMatchIn(stmt).toSeq.flatMap { m =>
       val tgtAlias = Option(m.group(1)).getOrElse("v")
       val clauses  = splitTopLevelOr(m.group(2).trim)
@@ -5233,21 +5292,35 @@ object SparkRefreshRewriter {
 
     val whereRe = ("(?is)^\\s*DELETE\\s+FROM\\s+" + java.util.regex.Pattern.quote(mvRef) +
       "(?:\\s+AS\\s+(openivm_target))?\\s+WHERE\\s+(.+?)\\s*;?\\s*$").r
-    val header  = whereRe.findFirstMatchIn(s).getOrElse(return Seq(s))
-    val clauses = splitTopLevelOr(header.group(2).trim)
-    if (header.group(1) == null) return clauses.flatMap(clause => inClauseToMerge(clause.trim, mvRef))
-
+    val header = whereRe.findFirstMatchIn(s)
     // BuildNullSafeKeyMembership emits IN plus a NULL probe against the same keys.
     // Only lower a complete disjunction. An unmatched arm must never be dropped.
-    val merges = clauses.collect {
-      case NullSafePartitionMembership(target, key, source)
-          if !source.startsWith("(") || findMatchingCloseParen(source, 0) == source.length - 1 =>
-        s"""|MERGE INTO $mvRef AS v
-            |USING $source AS d
-            |ON d.$key <=> v.$target
-            |WHEN MATCHED THEN DELETE""".stripMargin
+    val native = header.filter(_.group(1) != null).fold(Seq.empty[String]) { h =>
+      val clauses = splitTopLevelOr(h.group(2).trim)
+      val merges = clauses.collect {
+        case NullSafePartitionMembership(target, key, source)
+            if !source.startsWith("(") || findMatchingCloseParen(source, 0) == source.length - 1 =>
+          s"""|MERGE INTO $mvRef AS v
+              |USING $source AS d
+              |ON d.$key <=> v.$target
+              |WHEN MATCHED THEN DELETE""".stripMargin
+      }
+      if (merges.size == clauses.size) merges else Nil
     }
-    if (merges.size == clauses.size) merges else Seq(s)
+    if (native.nonEmpty) native
+    else {
+      // Other spellings of the same membership, as the native path misses them, lower here.
+      val nullSafe = rewriteDeleteInAsMerge(s, mvRef, nullSafeOnly = true)
+      if (nullSafe.nonEmpty) nullSafe
+      else
+        header match {
+          case Some(h) if h.group(1) == null =>
+            val clauses = splitTopLevelOr(h.group(2).trim)
+            val merges  = clauses.flatMap(clause => inClauseToMerge(clause.trim, mvRef))
+            if (merges.size == clauses.size && merges.nonEmpty) merges else Seq(s)
+          case _ => Seq(s)
+        }
+    }
   }
 
   private case class ParsedInClause(targetCol: String, sourceExpr: String, subquery: String)
@@ -5298,6 +5371,7 @@ object SparkRefreshRewriter {
     if (!rest.startsWith("(")) return None
     val close = findMatchingCloseParen(rest, 0)
     if (close < 0) return None
+    if (rest.substring(close + 1).trim.nonEmpty) return None
     val subq = rest.substring(1, close).trim
 
     // Single-column IN: align the affected-key subquery's projection with the

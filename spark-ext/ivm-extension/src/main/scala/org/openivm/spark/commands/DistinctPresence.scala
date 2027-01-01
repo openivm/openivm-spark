@@ -7,7 +7,7 @@ import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, Union}
 import org.apache.spark.sql.functions.{coalesce, col, count, lit, raise_error, sum, when}
 import org.apache.spark.sql.types.{LongType, StructType}
 
-import org.openivm.spark.common.MvMetadata
+import org.openivm.spark.common.{MvMetadata, TempViewSql}
 
 import scala.util.control.NonFatal
 
@@ -59,7 +59,7 @@ private[commands] object DistinctPresence {
           .cast(LongType)
         val initial = when(change > 0 && change <= Long.MaxValue, change).otherwise(invalid).cast(LongType)
         val columns = input.output.map(a => a.name -> col(s"d.${quote(a.name)}")).toMap
-        DeltaTable
+        val merge = DeltaTable
           .forPath(spark, path)
           .as("v")
           .merge(net.as("d"), matchKeys)
@@ -69,7 +69,7 @@ private[commands] object DistinctPresence {
           .update(Map(CountColumn -> next))
           .whenNotMatched()
           .insert(columns + (CountColumn -> initial))
-          .execute()
+        TempViewSql.withSafeMerge(spark)(merge.execute())
       }
       CompactCdfWrite.priorState(signed, meta, eligible = true) match {
         case None => write("cdf_distinct_count_merge")(merge())

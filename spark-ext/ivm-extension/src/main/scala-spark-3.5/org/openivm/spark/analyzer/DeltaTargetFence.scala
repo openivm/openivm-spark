@@ -1,5 +1,6 @@
 package org.openivm.spark.analyzer
 
+import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.delta.{
   DeltaOperations,
   IsolationLevel,
@@ -9,6 +10,7 @@ import org.apache.spark.sql.delta.{
   TransactionExecutionObserver
 }
 import org.apache.spark.sql.delta.actions.Action
+import org.openivm.spark.common.rocksdb.OpenIvmStateSync
 
 private[spark] object DeltaTargetFence {
   def apply(
@@ -18,11 +20,13 @@ private[spark] object DeltaTargetFence {
   ): OptimisticTransaction =
     if (txn.deltaLog.dataPath != expected.deltaLog.dataPath) txn
     else {
-      if (txn.snapshot.version != expected.version || txn.snapshot.metadata.id != expected.metadata.id)
+      if (txn.snapshot.version != expected.version || txn.snapshot.metadata.id != expected.metadata.id) {
+        OpenIvmStateSync.checkWriterAfterWriteFailure(SparkSession.active)
         throw new IllegalStateException(
           s"MV target changed before its write transaction: expected ${expected.metadata.id}@${expected.version}, " +
             s"found ${txn.snapshot.metadata.id}@${txn.snapshot.version}"
         )
+      }
       val fenced = new OptimisticTransaction(txn.deltaLog, txn.catalogTable, txn.snapshot) {
         override protected def prepareCommit(actions: Seq[Action], op: DeltaOperations.Operation): Seq[Action] =
           super.prepareCommit(WindowChangeFiles.forCommit(this, actions), op)

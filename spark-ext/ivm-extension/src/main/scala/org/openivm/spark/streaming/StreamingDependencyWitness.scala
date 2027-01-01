@@ -167,6 +167,12 @@ private[spark] object StreamingDependencyWitness extends Logging {
     )
   }
 
+  /** A foreign replacement can retire only a generation with a complete, empty incoming-edge witness. */
+  def requireUnreadGeneration(spark: SparkSession, path: String, deltaId: String): Unit = {
+    requireNativeGeneration(spark, path, deltaId)
+    verifyMarkers(spark, path, path, deltaId, Set.empty, Set.empty, complete = true)
+  }
+
   /** Keep old incoming-edge proofs until those readers are dropped. New children register only in the live directory. */
   def installReplacement(spark: SparkSession, path: String, oldId: String, stage: String, id: String): Unit =
     if (configured(spark)) {
@@ -195,7 +201,21 @@ private[spark] object StreamingDependencyWitness extends Logging {
         initialize(spark, path, id)
       }
       requireNativeGeneration(spark, path, id)
-      if (!matches(spark, dest, digest)) writeReceipt(spark, dest, digest)
+      if (!matches(spark, dest, digest)) {
+        val snapshot = DeltaTableVersion.requireSnapshot(spark, path)
+        require(snapshot.metadata.id == id, "Replacement snapshot does not match its generation")
+        writeReceipt(spark, dest, digest)
+        snapshot.metadata.configuration.get(CreateKey).foreach { nonce =>
+          MaterializedCreateWriter.record(
+            spark,
+            dest,
+            StreamingTableMetadata.normalizePath(spark, path),
+            digest,
+            nonce,
+            Some(id -> snapshot.version)
+          )
+        }
+      }
     }
 
   private def movedDirectory(spark: SparkSession, identity: String, path: String, id: String): Path =
@@ -387,12 +407,13 @@ private[spark] object StreamingDependencyWitness extends Logging {
   }
 
   // The fresh CTAS commits a one-use nonce with its Delta metadata. Recovery requires both halves.
-  def beginMaterializedCreate(spark: SparkSession, path: String, binding: String, nonce: String): Unit =
-    writeReceipt(
-      spark,
-      receipt(spark, "create", StreamingTableMetadata.normalizePath(spark, path)),
-      sha256(s"$binding\n$nonce")
-    )
+  def beginMaterializedCreate(spark: SparkSession, path: String, binding: String, nonce: String): Unit = {
+    val normalized = StreamingTableMetadata.normalizePath(spark, path)
+    val pending    = receipt(spark, "create", normalized)
+    val digest     = sha256(s"$binding\n$nonce")
+    writeReceipt(spark, pending, digest)
+    MaterializedCreateWriter.record(spark, pending, normalized, digest, nonce, None)
+  }
 
   def pendingMaterializedReceipt(spark: SparkSession, path: String): Option[String] =
     if (!configured(spark)) None
@@ -432,8 +453,10 @@ private[spark] object StreamingDependencyWitness extends Logging {
   def discardMaterializedCreate(spark: SparkSession, path: String): Unit = {
     val pending = receipt(spark, "create", StreamingTableMetadata.normalizePath(spark, path))
     val fs      = pending.getFileSystem(spark.sessionState.newHadoopConf())
-    if (fs.exists(pending) && !fs.delete(pending, false) && fs.exists(pending))
-      throw new java.io.IOException(s"Could not remove the CREATE receipt for '$path'")
+    Seq(pending, MaterializedCreateWriter.companion(pending)).foreach { file =>
+      if (fs.exists(file) && !fs.delete(file, false) && fs.exists(file))
+        throw new java.io.IOException(s"Could not remove the CREATE receipt for '$path'")
+    }
   }
 
   def finishMaterializedCreate(
@@ -441,6 +464,7 @@ private[spark] object StreamingDependencyWitness extends Logging {
       path: String,
       binding: String,
       deltaId: String,
+      deltaVersion: Long,
       properties: Map[String, String]
   ): Unit = if (configured(spark)) {
     val pending = receipt(spark, "create", StreamingTableMetadata.normalizePath(spark, path))
@@ -466,7 +490,17 @@ private[spark] object StreamingDependencyWitness extends Logging {
     }
     requireOwner(spark, binding, path, deltaId)
     // Only the initial receipt can mint an owner. The sealed receipt can reattach that exact generation.
-    if (certified) writeReceipt(spark, pending, committed)
+    if (certified) {
+      writeReceipt(spark, pending, committed)
+      MaterializedCreateWriter.record(
+        spark,
+        pending,
+        StreamingTableMetadata.normalizePath(spark, path),
+        committed,
+        nonce,
+        Some(deltaId -> deltaVersion)
+      )
+    }
   }
 
   private[spark] def setBeforeMarkerRetirementHookForTesting(hook: () => Unit): Unit =
@@ -779,7 +813,10 @@ private[spark] object StreamingDependencyWitness extends Logging {
     val snapshot = DeltaLog.forTable(spark, path).update()
     if (snapshot.version < 0L)
       StreamingTableErrors.invalid(s"Cannot prove parent generation '$parentIdentity' during dependency retirement")
-    if (snapshot.metadata.id != source.parentDeltaTableId) {
+    val foreignParent = childIdentity.startsWith("materialized:") &&
+      org.openivm.spark.commands.StaleMaterializedRegistration.provenParent(spark, source)
+    if (foreignParent) requireNativeGeneration(spark, source.parentPath, source.parentDeltaTableId)
+    if (snapshot.metadata.id != source.parentDeltaTableId && !foreignParent) {
       if (recorded) StreamingTableErrors.invalid(s"Unverified streaming dependency for '$childIdentity'")
       return
     }
@@ -1032,10 +1069,17 @@ private[spark] object StreamingDependencyWitness extends Logging {
     val marker = child(target.identity, target.tableId, target.deltaTableId)
     target.dependencySources.filterNot(orphanedParent(spark, _)).foreach { source =>
       val ref = archivedEdge(spark, source, marker).getOrElse {
-        requireParent(spark, source)
-        val snapshot = DeltaLog.forTable(spark, new Path(source.parentPath)).update()
-        if (snapshot.version < 0L || snapshot.metadata.id != source.parentDeltaTableId)
-          StreamingTableErrors.invalid(s"Changed parent generation '${source.parentIdentity}' before retirement")
+        if (
+          target.kind == "materialized" &&
+          org.openivm.spark.commands.StaleMaterializedRegistration.provenParent(spark, source)
+        )
+          requireNativeGeneration(spark, source.parentPath, source.parentDeltaTableId)
+        else {
+          requireParent(spark, source)
+          val snapshot = DeltaLog.forTable(spark, new Path(source.parentPath)).update()
+          if (snapshot.version < 0L || snapshot.metadata.id != source.parentDeltaTableId)
+            StreamingTableErrors.invalid(s"Changed parent generation '${source.parentIdentity}' before retirement")
+        }
         new Path(directory(source.parentPath), marker)
       }
       val fs = ref.getFileSystem(spark.sessionState.newHadoopConf())

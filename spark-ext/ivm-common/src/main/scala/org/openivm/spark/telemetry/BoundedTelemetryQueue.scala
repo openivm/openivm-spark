@@ -135,27 +135,7 @@ final class BoundedTelemetryQueue private[telemetry] (
         val line = queue.poll()
         if (line == null) Thread.sleep(25L)
         else {
-          permits.release()
-          val rendered =
-            try {
-              val raw  = if (line.startsWith(LogPrefix)) line.substring(LogPrefix.length) else line
-              val node = json.readTree(raw)
-              if (node == null || !node.isObject) throw new IllegalArgumentException("expected a JSON object")
-              Some(json.writeValueAsString(node) + "\n")
-            } catch { case NonFatal(_) => None }
-          var allPublished = rendered.nonEmpty
-          sinks.foreach { sink =>
-            try {
-              sink.writer.record(rendered.getOrElse(throw new IllegalArgumentException("invalid JSON object")))
-              sink.published.incrementAndGet()
-            } catch {
-              case NonFatal(_) =>
-                sink.failures.incrementAndGet()
-                allPublished = false
-            }
-          }
-          if (allPublished) published.incrementAndGet()
-          else failures.incrementAndGet()
+          publishBatch(line)
         }
       }
     } catch {
@@ -178,6 +158,45 @@ final class BoundedTelemetryQueue private[telemetry] (
         }
       }
     }
+  }
+
+  private def publishBatch(first: String): Unit = {
+    val content = new StringBuilder
+    var line    = first
+    var count   = 0
+    var valid   = 0
+    var chars   = 0L
+    while (line != null) {
+      permits.release()
+      count += 1
+      chars += line.length
+      try {
+        val raw  = if (line.startsWith(LogPrefix)) line.substring(LogPrefix.length) else line
+        val node = json.readTree(raw)
+        if (node != null && node.isObject) {
+          content.append(json.writeValueAsString(node)).append('\n')
+          valid += 1
+        }
+      } catch { case NonFatal(_) => () }
+      // Only this worker consumes: peek before polling to bound the in-flight batch without waiting to fill it.
+      val next = queue.peek()
+      line = if (count < 128 && next != null && chars + next.length <= 262144L) queue.poll() else null
+    }
+    val body      = content.toString
+    var delivered = valid
+    sinks.foreach { sink =>
+      var committed = 0
+      if (valid > 0) {
+        try {
+          sink.writer.records(body)
+          committed = valid
+        } catch { case NonFatal(_) => delivered = 0 }
+      }
+      sink.published.addAndGet(committed)
+      sink.failures.addAndGet(count - committed)
+    }
+    published.addAndGet(delivered)
+    failures.addAndGet(count - delivered)
   }
 
   private def manifestJson(): String = {
@@ -249,7 +268,7 @@ object BoundedTelemetryQueue {
   }
 
   private[telemetry] trait Writer {
-    def record(line: String): Unit
+    def records(jsonl: String): Unit
     def manifest(json: String): Unit
   }
 
@@ -326,9 +345,9 @@ object BoundedTelemetryQueue {
     private val run      = UUID.randomUUID().toString
     private var sequence = 0L
 
-    override def record(line: String): Unit = {
+    override def records(jsonl: String): Unit = {
       sequence += 1
-      publish(f"$run-$sequence%020d.jsonl", line)
+      publish(f"$run-$sequence%020d.jsonl", jsonl)
     }
     override def manifest(json: String): Unit = publish(s"$run-manifest.json", json)
 

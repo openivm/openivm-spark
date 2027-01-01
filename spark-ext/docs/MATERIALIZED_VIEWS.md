@@ -1597,9 +1597,12 @@ replaces a stored winner that an appended row ranks before, and adds the
 appended counts, sums and extremes to a stored group. A key whose row the
 appends don't change keeps it. With deletion vectors, which views use by
 default, it also keeps its file, so the view's change feed holds only rows that
-changed. Without them, or when the appended rows hold a key that is `NULL` in
-every key column, Delta rewrites each file holding a key the appends reach, as
-the usual maintenance does.
+changed. For a target of at most 16 MiB, a merge with a proven update uses
+copy-on-write unless the session explicitly configures Delta's merge vectors. This avoids
+accumulating masked rows that later merges must scan. Copy-on-write rewrites
+touched files and also remains the fallback for an all-`NULL` appended key.
+Small targets also use this policy for maintained summaries: the keyed
+replacement already deletes each matched row and inserts its recomputed state.
 
 A reset, a whole-table replacement and every rebuild recompute the view as
 before. Any other view or refresh keeps its usual maintenance, which reads the
@@ -3806,7 +3809,10 @@ predicate (such as month) over a static filter key (such as region).
 
 For a scalar `COUNT(*)` or `COUNT(column)` over an unchanged Delta input or an inner equijoin of two unchanged Delta inputs, a refresh can
 instead subtract the counts of rows that left the clock window and add the counts of rows that
-entered. The window must directly compare date or timestamp columns with clock bounds. The
+entered. The window must directly compare date or timestamp columns with clock bounds. Additional
+boolean filters built from columns, literals, comparisons and null tests stay on both boundary reads
+and on the source change images. A bound may put the clock on either side of the comparison;
+the signed read preserves whether that edge is inclusive or exclusive. The
 `clock_window_signed_aggregate` profile step identifies this path. It also handles `SUM` of a
 `TINYINT`, `SMALLINT`, or `INT` column when the same result includes its `COUNT(column)` and
 the counts bound every possible partial sum within `BIGINT`. When exactly one source has a verified change feed,
@@ -3822,6 +3828,33 @@ the changed input. Changes to both sides leave the ordinary clock-window path in
 whether a group still exists; a non-empty group can have `COUNT(value) = 0` and `SUM(value) IS NULL`.
 Spark groups the stored and edge aggregates together, including NULL keys; the driver does not
 collect the groups. The same source, target-proof and integral-sum restrictions apply.
+
+Sliding the edges alone is not exact when the clock changes retained output values. For example,
+each retained non-null `DATEDIFF(CURRENT_DATE(), event_day)` increases by one at the next day.
+For a three-day running count with one event per day, advancing a moving floor changes the two
+retained counts from `2, 3` to `1, 2`, as well as dropping the oldest row and adding the newest.
+These cases keep the exact recompute; a fixed-floor prefix ending at the clock can still add new
+days without changing earlier outputs.
+
+When the clock only affects a thin layer above a clock-free join and aggregate,
+define that core as a separate materialized view and refresh it before its clocked consumer:
+
+```sql
+CREATE MATERIALIZED VIEW event_core REFRESH POLICY INCREMENTAL STRICT AS
+SELECT f.kind, COUNT(*) AS n
+FROM event_fact f JOIN event_mapping m ON f.id = m.id
+GROUP BY f.kind;
+
+CREATE MATERIALIZED VIEW event_status REFRESH POLICY INCREMENTAL STRICT AS
+SELECT kind, n, as_of FROM event_core
+CROSS JOIN (SELECT CURRENT_TIMESTAMP() AS as_of) clock;
+```
+
+The core uses its normal incremental plan; without input changes it does not rewrite its rows.
+The consumer reads the stored core, not its base tables. This still rewrites each output row
+when its stored `as_of` changes. Both definitions must qualify independently under `INCREMENTAL
+STRICT`; the core can still count as a lookup for the consumer and must fit its lookup limit.
+The two views have independent refresh and publication lifecycles.
 
 A region leaves every other stored row as it was, so a wrong one, left by a defect or a write
 OpenIVM did not make, would stay. `CREATE` and each refresh, a whole recompute included, record, in
@@ -4175,15 +4208,18 @@ changed row. That holds when:
   timestamp, decimal or binary-collation string;
 - no changed partition has NULL in every key column.
 
-One MERGE then deletes those partitions' stored rows and inserts their new rows,
+One MERGE generally deletes those partitions' stored rows and inserts their new rows,
 matching the changed tuples exactly. Each column's key list, where it fits,
 also lets Delta skip the view's files and Spark the other partitions' input
 rows. This also covers an append-only change that falls back from publishing
 its new winners. Every other view keeps the per-column scope.
 
+If a netted CDF change proves exactly one tuple and Delta can safely use the
+literal predicate, a selective `REPLACE WHERE` can read the new snapshot directly.
+
 With `spark.openivm.profile.refresh=true`, such a refresh records a
 `window_tuple_slice` step. Its detail starts with one of the following and ends
-with `by=merge`:
+with `by=merge` or, for the direct selective overwrite, `by=replace`:
 
 - `write=direct`;
 - `write=cascade`, when the target is written from the view delta that a
@@ -4361,9 +4397,40 @@ behind a backing table, the refusal names `DROP MATERIALIZED VIEW` and
 `CREATE`. While its public view still reads that backing table at the view's
 location, the DROP removes the table that replaced it with the view, whether
 the view was created with a database or without one, and `CREATE` rebuilds it.
-A view that is its own table keeps that table on DROP, because it may now be
-another model's, as a dbt `table` materialization leaves it: drop the table and
-remove its data before you `CREATE` the view again.
+
+### Recovering a foreign-replaced table
+
+For a same-name, table-shaped MV replaced by another writer, `CREATE MATERIALIZED
+VIEW` can re-upgrade directly, whether the foreign Delta table is still registered
+or an external `DROP TABLE` removed only its catalog entry. It requires a different
+Delta UUID without OpenIVM ownership properties, or complete same-UUID history
+showing a foreign `REPLACE TABLE` after the recorded owned version. A missing
+relation alone, missing history, or still-owned data never authorizes retirement.
+The old registration survives staging; only its state is retired when the normal
+plain-table replacement journal publishes. Foreign rows remain unchanged until
+that replacement commits, and a retry resumes the journal after a crash. Upstream
+stream checkpoints are preserved. Existing readers are not automatically cascaded.
+For proven foreign replacement with still-owned materialized dependents, CREATE
+lists ready-to-run `DROP MATERIALIZED VIEW ... RESTRICT;` statements in leaf-first
+order. State-sync dependency witnesses must also prove that no readers were omitted.
+
+1. Stop concurrent writers and preserve any retained-only results you need.
+2. Execute the listed statements in their exact order. They remove **only derived
+   materialized views**, never the rebuilt plain parent, sources, or streaming
+   tables/checkpoints. A streaming or unproven dependent requires separate recovery
+   rather than a generated destructive command.
+3. Retry the **same CREATE** for the parent. Its foreign rows remain untouched until
+   the normal replacement commits.
+4. Recreate the dependent views in source-to-leaf order. As at first go-live,
+   creation seeds them from their source queries; retained-only history not present
+   in those sources is not reconstructed.
+
+When ownership or dependency evidence is unavailable, do not execute DROP or CASCADE
+as a shortcut. Preserve the tables and registrations, restore matching OpenIVM state
+and Delta ownership/history evidence from backup, verify their generations, and
+retry the original CREATE. If that evidence cannot be restored, retain the data for
+an operator-reviewed recovery rather than deleting an unproven generation. This
+path does not adopt a publisher's distinct destination table.
 
 An application that sets no `spark.openivm.stateSync.uri` keeps the state of a
 view outside every lakehouse only on its driver. A new driver finds such a

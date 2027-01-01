@@ -271,15 +271,7 @@ private[spark] object CollectedChangeFeed {
         "spark.sql.files.ignoreMissingFiles"
     )
 
-  /** The collected range of `source`. Refuses a table replaced, or with a schema changed, after collection. */
-  def read(
-      spark: SparkSession,
-      source: String,
-      start: Long,
-      end: Snapshot,
-      staged: Option[DataFrame] = None,
-      byteExact: Boolean = false
-  ): DataFrame = {
+  def requireBound(spark: SparkSession, source: String, start: Long, end: Snapshot): Unit = {
     requireStrictFileReads(spark)
     val head = end.deltaLog.update()
     val mismatches = Seq(
@@ -293,6 +285,18 @@ private[spark] object CollectedChangeFeed {
       s"Source '$source' did not bind the collected CDF range [$start, ${end.version}] of " +
         s"${end.deltaLog.dataPath}: ${mismatches.mkString("; ")}"
     )
+  }
+
+  /** The collected range of `source`. Refuses a table replaced, or with a schema changed, after collection. */
+  def read(
+      spark: SparkSession,
+      source: String,
+      start: Long,
+      end: Snapshot,
+      staged: Option[DataFrame] = None,
+      byteExact: Boolean = false
+  ): DataFrame = {
+    requireBound(spark, source, start, end)
     // A source without a change data feed is read from its Delta log (LogInputs).
     if (staged.isEmpty && LogInputs.isLogInput(end.deltaLog))
       LogInputs.changes(spark, end.deltaLog, start - 1L, end.version)

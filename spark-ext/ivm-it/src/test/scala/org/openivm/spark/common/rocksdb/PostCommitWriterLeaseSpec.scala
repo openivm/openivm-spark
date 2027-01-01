@@ -3,7 +3,10 @@ package org.openivm.spark.common.rocksdb
 import java.io.File
 import java.nio.file.{Files, Path}
 
+import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.TableIdentifier
+import org.apache.spark.sql.delta.{OptimisticTransaction, TransactionExecutionObserver}
+import org.openivm.spark.analyzer.DeltaWriteTransactions
 import org.openivm.spark.commands.CommandConcurrencyInjection
 import org.openivm.spark.common.{CdfWatermarkCatalog, FeatureGate, MvCatalog}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
@@ -100,6 +103,57 @@ class PostCommitWriterLeaseSpec extends IvmParitySpecBase("post-commit-writer-le
           latest.release()
           successor.release()
         }
+      }
+    }
+  }
+
+  it("distinguishes writer takeover from an independent target advance before the write transaction opens") {
+    Seq(false, true).foreach { takeover =>
+      scenario(if (takeover) "pre_lost" else "pre_held") { (root, mv, _) =>
+        val before    = MvCatalog.lookup(spark, TableIdentifier(mv)).get
+        val published = markers(root)
+        val successor =
+          StateSyncWriterLeaseSpec.lease(root, "successor", 60000L, () => System.currentTimeMillis() + 3600000L)
+        val peer     = spark.newSession()
+        var advanced = false
+        val observer = new TransactionExecutionObserver {
+          def startingTransaction(f: => OptimisticTransaction): OptimisticTransaction = {
+            if (
+              !advanced && SparkSession.active.conf
+                .getOption("spark.databricks.delta.write.txnAppId")
+                .exists(_.startsWith("openivm.inputs."))
+            ) {
+              advanced = true
+              DeltaWriteTransactions.asAnotherWriter {
+                peer.sql(s"ALTER TABLE delta.`${before.location}` SET TBLPROPERTIES ('test.marker'='peer')").collect()
+              }
+              if (takeover) successor.acquire(None)
+            }
+            f
+          }
+          def preparingCommit[T](f: => T): T              = f
+          def beginDoCommit(): Unit                       = ()
+          def beginBackfill(): Unit                       = ()
+          def beginPostCommit(): Unit                     = ()
+          def transactionCommitted(): Unit                = ()
+          def transactionAborted(): Unit                  = ()
+          def createChild(): TransactionExecutionObserver = this
+        }
+        try {
+          def run(): Unit = TransactionExecutionObserver.withObserver(observer)(refreshMv(mv))
+          if (takeover) {
+            val failure = intercept[StateSyncWriterException](run())
+            failure.errorClass shouldBe StateSyncWriterException.LeaseLost
+            failure.sqlState shouldBe "40001"
+            failure.retryable shouldBe true
+            failure.holder.map(_.applicationId) shouldBe Some("successor")
+          } else intercept[IllegalStateException](run()).getMessage should include("MV target changed before its write")
+          advanced shouldBe true
+          mvDataVersion(mv) shouldBe before.lastVersion + 1L
+          MvCatalog.lookup(spark, TableIdentifier(mv)).get shouldBe before
+          assertMvCorrect(mv, "SELECT 1 AS id")
+          markers(root) shouldBe published
+        } finally successor.release()
       }
     }
   }

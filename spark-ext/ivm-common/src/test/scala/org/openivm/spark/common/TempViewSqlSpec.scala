@@ -78,6 +78,34 @@ class TempViewSqlSpec extends AnyFunSpec with Matchers with BeforeAndAfterAll {
   }
 
   describe("TempViewSql") {
+    it("disables Fabric low shuffle during a generated MERGE and restores the session setting") {
+      val table = "spark_catalog.tvsql_sch.tvsql_merge"
+      val key   = "spark.microsoft.delta.merge.lowShuffle.enabled"
+      spark.sql(s"CREATE TABLE $table (id INT, setting STRING) USING delta")
+      spark.sql(s"INSERT INTO $table VALUES (1, 'before')")
+      spark.udf.register(
+        "tvsql_merge_setting",
+        () => org.apache.spark.sql.internal.SQLConf.get.getConfString(key, "missing")
+      )
+      def merge(target: String): Unit =
+        TempViewSql
+          .execute(
+            spark,
+            s"MERGE INTO $target t USING (SELECT 1 AS id) s ON t.id = s.id " +
+              "WHEN MATCHED THEN UPDATE SET setting = tvsql_merge_setting()"
+          )
+          .collect()
+      spark.conf.set(key, "true")
+      try {
+        merge(table)
+        spark.conf.get(key) shouldBe "true"
+        spark.table(table).select("setting").head().getString(0) shouldBe "false"
+        spark.conf.unset(key)
+        intercept[AnalysisException](merge("spark_catalog.tvsql_sch.tvsql_missing_merge"))
+        spark.conf.getOption(key) shouldBe None
+      } finally spark.conf.unset(key)
+    }
+
     it("runs a non-finite SUM repair whose temp view reads lakehouse.schema.table relations") {
       spark.sql("CREATE TABLE spark_catalog.tvsql_sch.tvsql_mv (region STRING, total DOUBLE) USING delta")
       spark.sql("CREATE TABLE spark_catalog.tvsql_sch.tvsql_sales (region STRING, amount DOUBLE) USING delta")

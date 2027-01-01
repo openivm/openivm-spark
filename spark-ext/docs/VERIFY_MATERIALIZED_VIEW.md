@@ -27,7 +27,10 @@ versions. An error while reading the rows it compares fails the statement.
 - Verify a refresh within `spark.openivm.profile.retention` (default `7d`). The
   refresh profile drops older rows, but keeps the evidence of each view's latest
   CREATE or REFRESH until the view is dropped, so VERIFY without `AT REFRESH`
-  keeps working for a view that stopped refreshing.
+  keeps working for a view that stopped refreshing. An opt-in
+  [`spark.openivm.diagnostics.historyMaxBytes`](STATE_SYNCHRONIZATION.md#stores-opened-per-operation)
+  sweep can remove other evidence earlier (`AT REFRESH` can then report
+  `REFRESH_EVIDENCE_NOT_FOUND` even inside the age window).
 - With [state synchronization](STATE_SYNCHRONIZATION.md), evidence reaches the
   published state with the next publication. A refresh that changed no other
   state, such as one that reports `no_pending_deltas`, publishes none of its
