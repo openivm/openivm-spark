@@ -1321,7 +1321,24 @@ class OpenIvmRocksDBRegistrySpec extends AnyFunSpec with BeforeAndAfterEach with
       }
     }
 
-    it("fails none of 48 shared CREATEs for waiting on each other and preserves every edge across reads") {
+    it("fails no operation because more of them share a store than its lock timeout can hold") {
+      val spark = newSpark("registry-long-queue", Seq(OpenIvmRocksDBConf.LockTimeoutKey -> "2s"))
+      val path  = newDir("long-queue-db").getCanonicalPath
+      withPool(16) { pool =>
+        val started = System.nanoTime()
+        val queued = (0 until 16).map { i =>
+          Future(OpenIvmRocksDBRegistry.withTransient(spark, path, Seq("meta"), bounded = true) { db =>
+            Thread.sleep(300)
+            db.withBatch(OpenIvmRocksDBBatchOps.put(db, _, "meta", RocksDBCodec.utf8(s"key$i"), Array[Byte](1)))
+          })(pool)
+        }
+        Await.result(Future.sequence(queued), 60.seconds)
+        (System.nanoTime() - started) should be > 4.seconds.toNanos
+      }
+      (0 until 16).foreach(i => hasRow(spark, path, s"key$i") shouldBe true)
+    }
+
+    it("serializes 48 shared CREATEs, bounds contention and preserves every edge across concurrent reads") {
       val spark  = newSpark("dependency-contention")
       val source = SourceSharingSource
       val path   = OpenIvmStatePaths.sourceDependencyDbPath(spark, source)
@@ -1342,27 +1359,28 @@ class OpenIvmRocksDBRegistrySpec extends AnyFunSpec with BeforeAndAfterEach with
             awaitLatch(release, "release dependency")
           }
         }(pool)
-        val short = spark.newSession()
-        short.conf.set(OpenIvmRocksDBConf.LockTimeoutKey, "25ms")
         try {
           awaitLatch(entered, "hold dependency")
-          val waiting = Future(MvCatalog.prepareCreateAsync(short, views.head.name, Seq(source)).await())(pool)
-          intercept[java.util.concurrent.TimeoutException](Await.ready(waiting, 500.millis))
+          val short = spark.newSession()
+          short.conf.set(OpenIvmRocksDBConf.LockTimeoutKey, "25ms")
+          val timeout = intercept[OpenIvmStateLockedException] {
+            MvCatalog.prepareCreateAsync(short, views.head.name, Seq(source)).await()
+          }
+          timeout.condition shouldBe OpenIvmStateLockedException.Busy
+          timeout.retryable shouldBe true
           RocksDbMvCatalogBackend.indexedDependents(spark, source) shouldBe Seq(seed.name.unquotedString)
-          release.countDown()
-          Await.result(waiting, RegistryRaceTimeout)
         } finally {
           release.countDown()
           Await.result(holder, RegistryRaceTimeout)
         }
 
-        // The two refresh readers race each other and the 48 writers, whose queue outlasts their lock timeout.
+        // The two refresh readers race each other and the 48 writers, including the timed-out CREATE's retry.
         val start = new CyclicBarrier(views.size + 2)
         val writes = views.map { meta =>
           Future {
             start.await(30, TimeUnit.SECONDS)
-            MvCatalog.prepareCreateAsync(short, meta.name, meta.sourceTables).await()
-            MvCatalog.upsert(short, meta)
+            MvCatalog.prepareCreateAsync(spark, meta.name, meta.sourceTables).await()
+            MvCatalog.upsert(spark, meta)
           }(pool)
         }
         val reads = Seq.fill(2)(Future {
