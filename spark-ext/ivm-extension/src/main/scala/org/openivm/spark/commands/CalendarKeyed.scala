@@ -588,6 +588,8 @@ private[commands] object CalendarKeyed extends PredicateHelper {
     lazy val dateLookups: Boolean =
       (boundaries.nonEmpty || flag.nonEmpty) && projected.isEmpty && !ranked &&
         frozen.collect { case j: Join if j.joinType == LeftOuter => j }.size > 1
+    private val exactCalendar        = reason == "calendar_keyed_repair" || reason == "calendar_flag_repair"
+    override val publishesWhole      = exactCalendar && projected.isEmpty
     val refreshType                  = if (ranked) RefreshTypeCode.WindowPartition else RefreshTypeCode.GroupRecompute
     val refreshTypeName              = if (ranked) "WINDOW_PARTITION" else "GROUP_RECOMPUTE"
     private def day(t: Instant): Int = t.atZone(zone).toLocalDate.toEpochDay.toInt
@@ -775,7 +777,7 @@ private[commands] object CalendarKeyed extends PredicateHelper {
                 _ => rows,
                 projected,
                 keepDistinct = grid.isDefined || expanded,
-                exactCalendar = reason == "calendar_keyed_repair" || reason == "calendar_flag_repair"
+                exactCalendar = exactCalendar
               ) { staged =>
                 UnionRepairKeys.restrict(rows, staged)
               }
