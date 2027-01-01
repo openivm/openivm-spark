@@ -39,7 +39,7 @@ object DriverHunt {
     val line = s"""{"at":${System.currentTimeMillis()},"kind":${quote(kind)},"detail":${quote(detail)}}""" + "\n"
     Files.write(events, line.getBytes(UTF_8), StandardOpenOption.CREATE, StandardOpenOption.APPEND)
   }
-  private def sql(s: SparkSession, q: String): Unit = {
+  private[commands] def sql(s: SparkSession, q: String): Unit = {
     event("sql_begin", q)
     s.sql(q).collect()
     event("sql_end", q)
@@ -52,7 +52,7 @@ object DriverHunt {
     df.select(df.schema.fields.map(f =>
       if (f.dataType == StringType) hex(col(s"`${f.name}`")).as(f.name) else col(s"`${f.name}`")
     ): _*)
-  private def compare(s: SparkSession, name: String, query: String): Unit = {
+  private[commands] def compare(s: SparkSession, name: String, query: String): Unit = {
     val expected = encoded(s.sql(query)).cache()
     val actual = encoded(s.table(name).select(expected.columns.map(col): _*)).cache()
     val extra = actual.exceptAll(expected).collect()
@@ -87,6 +87,8 @@ object DriverHunt {
       .config("spark.hadoop.javax.jdo.option.ConnectionURL", s"jdbc:derby:;databaseName=$root/metastore;create=true")
       .config("spark.hadoop.fs.file.impl", "org.openivm.spark.hunt.FaultLocalFs")
       .config("spark.hadoop.fs.file.impl.disable.cache", "true")
+      .config("spark.hadoop.fs.AbstractFileSystem.file.impl", "org.apache.hadoop.fs.local.FaultCheckpointFs")
+      .config("fs.AbstractFileSystem.file.impl", "org.apache.hadoop.fs.local.FaultCheckpointFs")
       .config("spark.sql.warehouse.dir", root.resolve("warehouse").toString)
       .config("spark.ui.enabled", "false")
       .config("spark.sql.shuffle.partitions", "2")
@@ -112,7 +114,10 @@ object DriverHunt {
       OpenIvmStateSync.maybeRestore(s)
       MvCatalog.ensureTables(s)
       event("restore_end", epoch)
-      if (mode.startsWith("control")) {
+      if (mode.startsWith("stream")) {
+        StreamingErrorHunt.run(s, root, mode, seed, faultPoint)
+        if (mode == "stream-partial" && endWithKill) pause("stream_run_finished")
+      } else if (mode.startsWith("control")) {
         val source = s"delta.`${root.resolve("source")}`"
         val query = s"SELECT v FROM $source WHERE ok"
         val ddl = s"CREATE MATERIALIZED VIEW IF NOT EXISTS default.control_mv REFRESH POLICY INCREMENTAL STRICT AS $query"

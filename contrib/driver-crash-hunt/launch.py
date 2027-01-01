@@ -46,9 +46,11 @@ def compile_driver(line):
     classes.mkdir(exist_ok=True)
     cp = ":".join([str(HERE / f"jars/final-{line}.jar")] + jars)
     javac = str(Path(java(line)).with_name("javac"))
-    subprocess.run([javac, "-cp", cp, "-d", str(classes), str(HERE / "FaultLocalFs.java")], check=True)
+    subprocess.run([javac, "-cp", cp, "-d", str(classes),
+                    str(HERE / "FaultLocalFs.java"), str(HERE / "FaultCheckpointFs.java")], check=True)
     subprocess.run([java(line), "-cp", ":".join(compiler), "scala.tools.nsc.Main", "-classpath", cp,
-                    "-d", str(classes), str(HERE / "DriverHunt.scala")], check=True)
+                    "-d", str(classes), str(HERE / "DriverHunt.scala"),
+                    str(HERE / "StreamingErrorHunt.scala")], check=True)
     (HERE / f"classpath-{line}.txt").write_text(":".join(jars))
 
 
@@ -123,7 +125,7 @@ def driver(root, epoch, mode, build, line, seed, fmt, views, threads, kill, faul
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("action", choices=["compile", "control", "campaign", "faults", "partial"])
+    p.add_argument("action", choices=["compile", "control", "campaign", "faults", "partial", "streams"])
     p.add_argument("--line", default="4.1")
     p.add_argument("--build", default="final")
     p.add_argument("--format", default="v2")
@@ -142,6 +144,37 @@ def main():
         raise SystemExit(f"Existing campaign receipt requires reconciliation: {root}")
     def run(epoch, mode, kill, seed, fault="none"):
         return driver(root, epoch, mode, a.build, a.line, seed, a.format, a.views, a.threads, kill, fault)
+    if a.action == "streams":
+        assert a.build == "fixed", "This campaign requires the recovery second pass"
+        points = ["stream-before-offset", "stream-after-offset", "stream-before-commit", "stream-after-commit"]
+        random.Random(a.seed).shuffle(points)
+        for n in range(a.rounds):
+            if (HERE / "stop-after-round").exists():
+                return
+            point = points[n % len(points)] if a.operation_fault == "random" else a.operation_fault
+            assert point in points, point
+            ending = "kill" if (n + n // len(points)) % 2 else "clean"
+            seed = a.seed + n
+            case = root / f"{seed}-{point}-{ending}"
+            if case.exists():
+                raise RuntimeError(f"Existing case requires reconciliation: {case}")
+            baseline = driver(case, 0, "stream-seed", a.build, a.line, seed, a.format, 3, a.threads, "none")
+            if baseline["exit"]:
+                raise RuntimeError(f"Streaming baseline failed: {case.name}")
+            interrupted = driver(case, 1, "stream-partial", a.build, a.line, seed, a.format, 3, a.threads,
+                                 "barrier" if ending == "kill" else "none", operation_fault=point, ending=ending)
+            events = [json.loads(row) for row in (case / "events-1.jsonl").read_text().splitlines()]
+            assert any(e["kind"] == "ordinary_fault" for e in events), case.name
+            assert any(e["kind"] == "sibling_published_after_failure" for e in events), case.name
+            assert interrupted.get("killed", False) if ending == "kill" else interrupted["exit"] == 0
+            time.sleep(4)
+            recovered = driver(case, 2, "stream-recover", a.build, a.line, seed, a.format, 3, a.threads, "none")
+            result = {"seed": seed, "fault": point, "ending": ending, "exact": recovered["exit"] == 0}
+            (case / "summary.json").write_text(json.dumps(result, indent=2))
+            print(json.dumps(result), flush=True)
+            if not result["exact"]:
+                return
+        return
     if a.action == "partial":
         assert a.build == "fixed", "This campaign requires the build containing the recovery second pass"
         points = ["refresh-after-write", "create-after-write", "publication-before-commit",
