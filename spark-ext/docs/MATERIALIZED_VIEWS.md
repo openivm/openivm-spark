@@ -1619,6 +1619,8 @@ changed. For a target of at most 16 MiB, a merge with a proven update uses
 copy-on-write unless the session explicitly configures Delta's merge vectors. This avoids
 accumulating masked rows that later merges must scan. Copy-on-write rewrites
 touched files and also remains the fallback for an all-`NULL` appended key.
+Small targets also use this policy for maintained summaries: the keyed
+replacement already deletes each matched row and inserts its recomputed state.
 
 A reset, a whole-table replacement and every rebuild recompute the view as
 before. Any other view or refresh keeps its usual maintenance, which reads the

@@ -223,7 +223,10 @@ private[commands] object AppendState extends Logging {
             val rows = MaintainedReads.withRankedAggregates(
               MaintainedReads.rows(input, s.root, s.summaries, 0L)
             )
-            WindowActiveKeys.replaceKeys(input.target, keys, UnionRepairKeys.restrict(rows, keys))
+            val overrides = MvCommandHelper.smallTargetWriteConf(spark, input.meta.location, "merge", Some(target))
+            MvCommandHelper.withSessionConf(spark, overrides) {
+              WindowActiveKeys.replaceKeys(input.target, keys, UnionRepairKeys.restrict(rows, keys))
+            }
           }
         }
       }
