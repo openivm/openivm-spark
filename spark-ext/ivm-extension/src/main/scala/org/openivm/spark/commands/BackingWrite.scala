@@ -7,7 +7,16 @@ import org.apache.spark.sql.delta.actions.FileAction
 import org.apache.spark.sql.delta.constraints.Constraint
 import org.apache.spark.sql.delta.hooks.{AutoCompact, PostCommitHook}
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
-import org.apache.spark.sql.functions.monotonically_increasing_id
+import org.apache.spark.sql.functions.xxhash64
+import org.apache.spark.sql.types.{
+  BinaryType,
+  BooleanType,
+  DateType,
+  NumericType,
+  StringType,
+  TimestampNTZType,
+  TimestampType
+}
 import org.openivm.spark.analyzer.DeltaWriteTransactions
 import org.openivm.spark.common.MvMetadata
 
@@ -20,26 +29,20 @@ private[spark] trait BackingWrite extends OptimisticTransaction {
   // Fabric 4.1 MERGE calls this overload directly. Its fast copy bypasses ordering.
   def writeFiles(data: Dataset[_], fastCopy: Boolean): Seq[FileAction] = writeFiles(data)
 
+  // Non-OPTIMIZE writes share this entry point. Fabric moves the four-argument implementation
+  // to another trait, so an OSS super call to that overload cannot link there.
   abstract override def writeFiles(
       inputData: Dataset[_],
       writeOptions: Option[DeltaOptions],
-      isOptimize: Boolean,
       additionalConstraints: Seq[Constraint]
-  ): Seq[FileAction] =
-    if (isOptimize) super.writeFiles(inputData, writeOptions, isOptimize, additionalConstraints)
-    else {
-      // Sort the rows Delta actually emits, not the source of the MERGE. Sampling that join again
-      // for range bounds would also re-evaluate its row counters and nondeterminism checks.
-      val rows = inputData.toDF()
-      MvCommandHelper.withSessionConf(rows.sparkSession, BackingWrite.settings) {
-        super.writeFiles(
-          rows.sortWithinPartitions(BackingWrite.order(rows, keys): _*),
-          writeOptions,
-          isOptimize,
-          additionalConstraints
-        )
-      }
+  ): Seq[FileAction] = {
+    // Sampling the MERGE output for range bounds would re-evaluate its row counters and nondeterminism checks.
+    val rows = inputData.toDF()
+    MvCommandHelper.withSessionConf(rows.sparkSession, BackingWrite.settings) {
+      val sorted = rows.sortWithinPartitions(BackingWrite.order(rows, keys): _*)
+      super.writeFiles(sorted, writeOptions, additionalConstraints)
     }
+  }
 }
 
 private[spark] object BackingWrite {
@@ -59,8 +62,17 @@ private[spark] object BackingWrite {
 
   def load(rows: DataFrame, keys: Seq[String]): DataFrame = {
     val columns = order(rows, keys)
-    // A single day can exceed one writer's capacity. Split ties without adding a stored column.
-    rows.repartitionByRange((columns :+ monotonically_increasing_id()): _*).sortWithinPartitions(columns: _*)
+    // A retried shuffle map can see the same rows in a different order. Split large ties by
+    // content, never by position. Complex columns may contain maps, which Spark cannot hash.
+    val scalar = rows.schema.fields.toSeq.filter { field =>
+      field.dataType match {
+        case _: NumericType | DateType | TimestampType | TimestampNTZType | StringType | BooleanType | BinaryType =>
+          true
+        case _ => false
+      }
+    }
+    val range = if (scalar.isEmpty) columns else columns :+ xxhash64(order(rows, scalar.map(_.name)): _*)
+    rows.repartitionByRange(range: _*).sortWithinPartitions(columns: _*)
   }
 
   def refresh[A](spark: SparkSession, view: Option[MvMetadata])(body: => A): A = {

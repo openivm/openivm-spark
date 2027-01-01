@@ -110,6 +110,21 @@ class PublishedSourceStateCdfSpec extends IvmParitySpecBase("published-source-st
     assertMvCorrect("pss_existing", body)
   }
 
+  it("routes tied backing rows to the same writers after a shuffled input is replayed in reverse") {
+    val conf = Map("spark.sql.shuffle.partitions" -> "4", "spark.sql.adaptive.enabled" -> "false")
+    MvCommandHelper.withSessionConf(spark, conf) {
+      def writers(direction: String) = {
+        val rows = sql(s"SELECT 1 AS d, id, map(1, id) AS payload FROM range(0, 128, 1, 1) SORT BY id $direction")
+        BackingWrite.load(rows, Seq("d")).selectExpr("id", "spark_partition_id() AS writer")
+      }
+      val forward = writers("ASC")
+      val reverse = writers("DESC")
+      forward.select("writer").distinct().count() should be > 1L
+      forward.exceptAll(reverse).count() shouldBe 0L
+      reverse.exceptAll(forward).count() shouldBe 0L
+    }
+  }
+
   it("range-sorts the backing load by the public alias and keeps refresh files ordered without compaction") {
     val view = "pss_ordered_mv"
     val body = "SELECT d AS `_day`, n FROM pss_ordered_src"
