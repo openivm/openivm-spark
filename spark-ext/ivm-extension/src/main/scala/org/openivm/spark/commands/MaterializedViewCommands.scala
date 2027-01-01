@@ -9569,7 +9569,9 @@ case class RefreshMaterializedViewCommand(
       val registeredTarget =
         try {
           val snapshot = DeltaLog.forTable(spark, new Path(loadedMeta.location)).update()
-          MaterializedViewLifecycle.requireRegisteredGeneration(spark, name, loadedMeta, snapshot)
+          // A guarded refresh has just resolved the name to this table, under the same lock.
+          val checkName = guardedTarget.isEmpty
+          MaterializedViewLifecycle.requireRegisteredGeneration(spark, name, loadedMeta, snapshot, checkName)
           snapshot
         } catch { case failure: IllegalStateException => throw RestoredGeneration.releasable(spark, name, failure) }
       CreateLoadCompaction.beforeRefresh(spark, registeredTarget)

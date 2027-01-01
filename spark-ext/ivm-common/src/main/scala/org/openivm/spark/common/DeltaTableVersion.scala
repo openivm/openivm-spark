@@ -291,17 +291,20 @@ object DeltaTableVersion {
       catch { case NonFatal(_) => None }
 
   private def catalogEntries(spark: SparkSession, names: Seq[String], atLeast: Int): Map[String, CatalogTable] = {
-    val tables = names.distinct.flatMap { name =>
-      try {
-        val id = CatalystSqlParser.parseTableIdentifier(name)
-        if (!looksLikePath(name) && !PathInputs.isName(name) && id.database.nonEmpty && id.catalog.isEmpty)
-          Some(id -> name)
-        else None
-      } catch { case NonFatal(_) => None }
-    }.toMap
+    val tables = names.distinct
+      .flatMap { name =>
+        try {
+          val id = CatalystSqlParser.parseTableIdentifier(name)
+          // A lakehouse keeps a schema's entries under another database, which is the one it answers here.
+          if (!looksLikePath(name) && !PathInputs.isName(name) && id.database.nonEmpty && id.catalog.isEmpty)
+            Some(SessionCatalogLookup.stored(spark, id) -> name)
+          else None
+        } catch { case NonFatal(_) => None }
+      }
+      .groupBy(_._1)
     registrations(spark, tables.keys.toSeq, atLeast).flatMap { table =>
       for {
-        name <- tables.get(table.identifier.copy(catalog = None))
+        (_, name) <- tables.getOrElse(table.identifier.copy(catalog = None), Nil)
         if table.identifier.catalog.forall(_ == "spark_catalog")
       } yield name -> table
     }.toMap

@@ -49,6 +49,39 @@ class FabricUpstreamReadsCdfSpec extends IvmParitySpecBase("fabric-upstream-read
       .filter(_.getAs[String]("view_name").endsWith(view.split('.').last))
       .map(_.getAs[String]("step_name"))
 
+  it("asks the catalog little more often for a refresh in `dbo` than for one in `default`") {
+    lakehouse
+    // A refresh over two views: it resolves their tables once and checks, before each use, that they are the same.
+    def asked(db: String): Long = {
+      def named(name: String) = s"$db.frc_$name"
+      sql(s"CREATE TABLE ${named("events")} (id BIGINT, k INT) USING DELTA")
+      sql(s"CREATE TABLE ${named("labels")} (k INT, value STRING) USING DELTA")
+      sql(s"INSERT INTO ${named("events")} VALUES (1, 1)")
+      sql(s"INSERT INTO ${named("labels")} VALUES (1, 'a'), (2, 'b')")
+      create(named("event_dim"), s"SELECT * FROM ${named("events")}")
+      create(named("label_dim"), s"SELECT * FROM ${named("labels")}")
+      val query = s"SELECT f.k, COUNT(*) AS n, MAX(d.value) AS v FROM ${named("event_dim")} f " +
+        s"JOIN ${named("label_dim")} d ON f.k = d.k GROUP BY f.k"
+      create(named("counted"), query)
+      // The first round teaches the session where the lakehouse keeps the schema.
+      val rounds = Seq(2, 3).map { id =>
+        sql(s"INSERT INTO ${named("events")} VALUES ($id, ${id - 1})")
+        refresh(named("event_dim"))
+        val before = FabricLakehouseCatalog.lookups(spark)
+        refresh(named("counted")) shouldBe "incremental_executed"
+        FabricLakehouseCatalog.lookups(spark) - before
+      }
+      assertMvCorrect(named("counted"), query)
+      rounds.last
+    }
+    val ordinary    = asked("default")
+    val inLakehouse = asked("dbo")
+    info(s"catalog lookups of the refresh: $ordinary in `default`, $inLakehouse in `dbo`")
+    // The lakehouse costs a few more: where the schema is, and one resolution of each source by the database its
+    // entries are under. It no longer costs a resolution of every table at every use (21 more lookups before).
+    inLakehouse should be <= ordinary + 15L
+  }
+
   Seq("dbo" -> "frl", "default" -> "frp").foreach { case (db, prefix) =>
     def named(name: String) = s"$db.${prefix}_$name"
 

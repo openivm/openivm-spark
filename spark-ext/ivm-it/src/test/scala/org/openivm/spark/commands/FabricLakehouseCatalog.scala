@@ -42,6 +42,9 @@ object FabricLakehouseCatalog {
     "org.apache.spark.sql.hive.HiveSessionCatalog"
   )
 
+  // The calls that ask the catalog for a database or a relation.
+  private val Lookups = Set("databaseExists", "getDatabase", "tableExists", "getTable", "getTablesByName")
+
   // What a direct lookup passes through on its way there: the catalog itself, Delta looking a table up in it by name,
   // and the runtime.
   private def relay(frame: String): Boolean =
@@ -75,6 +78,7 @@ object FabricLakehouseCatalog {
     val internal  = new ConcurrentHashMap[String, String]()
     val managed   = ConcurrentHashMap.newKeySet[String]()
     val refused   = new AtomicLong()
+    val asked     = new AtomicLong()
     val misses    = new ConcurrentHashMap[String, AtomicLong]()
     val missed    = new ConcurrentHashMap[String, AtomicLong]()
     val moments   = new ConcurrentHashMap[String, Seq[StackTraceElement] => Boolean]()
@@ -142,6 +146,7 @@ object FabricLakehouseCatalog {
     }
 
     override def invoke(proxy: AnyRef, method: Method, args: Array[AnyRef]): AnyRef = {
+      if (Lookups.contains(method.getName)) asked.incrementAndGet()
       Option(args).flatMap(_.headOption).flatMap(spelled).filter(_ => directLookup).foreach { name =>
         throw (
           // A database lookup fails decoding the name (Fabric run 17), a lookup in a database parsing it (#430).
@@ -179,6 +184,9 @@ object FabricLakehouseCatalog {
   /** Keeps `schema`'s entries under `internal` from now on, and refuses a direct lookup by `schema`. */
   def alias(spark: SparkSession, schema: String, internal: String): Unit =
     aliasing(spark).internal.put(schema, internal)
+
+  /** How many times the catalog was asked for a database, a table or several tables so far, in every session. */
+  def lookups(spark: SparkSession): Long = aliasing(spark).asked.get
 
   /** How many direct lookups of a relation by a schema's own name the lakehouse refused so far, in every session. */
   def refusedRelationLookups(spark: SparkSession): Long = aliasing(spark).refused.get

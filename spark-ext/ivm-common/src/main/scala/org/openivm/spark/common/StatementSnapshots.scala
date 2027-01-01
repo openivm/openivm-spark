@@ -150,11 +150,22 @@ object StatementSnapshots {
   private[common] def resolved(spark: SparkSession, id: TableIdentifier): Option[DataFrame] = {
     val same = spark.sessionState.conf.resolver
     val name = "spark_catalog" +: id.database.toSeq :+ id.table
+    // The statement may spell a lakehouse schema by its name where `id` names the database its entries are under.
+    def stored(parts: Seq[String]): Seq[String] = parts match {
+      case Seq(catalog, database, table) =>
+        val entry = SessionCatalogLookup.stored(spark, TableIdentifier(table, Some(database)))
+        catalog +: entry.database.toSeq :+ entry.table
+      case other => other
+    }
+    val entry = stored(name)
     for {
       current    <- Option(scope.get)
       (_, known) <- current.relations.find(_._1 eq spark)
       parts <- known.collectFirst {
-        case ((parts, None), relation) if parts.corresponds(name)(same(_, _)) && unchanged(relation) => parts
+        case ((parts, None), relation)
+            if (parts.corresponds(name)(same(_, _)) || stored(parts).corresponds(entry)(same(_, _))) &&
+              unchanged(relation) =>
+          parts
       }
     } yield rows(current, spark, UnresolvedRelation(parts))
   }

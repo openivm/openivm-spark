@@ -4,6 +4,7 @@ import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.catalog.CatalogTable
 import org.apache.spark.sql.catalyst.expressions.SubqueryExpression
 import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, View}
+import org.apache.spark.sql.catalyst.util.CharVarcharUtils
 import org.apache.spark.sql.delta.DeltaLog
 import org.apache.spark.sql.delta.files.TahoeLogFileIndex
 import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, LogicalRelation}
@@ -26,7 +27,8 @@ import scala.util.Try
   * from out of the catalog again, in one call for all names of a database, and compares them. So a relation that was
   * dropped, replaced or altered since, by this statement or by anyone else, is analyzed again, exactly as
   * `spark.table` would. Only Delta tables of the session catalog, and views over nothing else, are kept. A name the
-  * catalog reports under another database, as a managed lakehouse does, is not.
+  * catalog reports under another database is kept only when that is the database the session learned a managed
+  * lakehouse keeps the name's schema under ([[SessionCatalogLookup.stored]]).
   */
 private[spark] object StatementRelations {
 
@@ -43,7 +45,7 @@ private[spark] object StatementRelations {
       name <- names.distinct
       id   <- identifier(spark, name) if !kept.contains(id)
       rows <- StatementSnapshots.resolved(spark, id)
-    } keep(kept, id, rows.queryExecution.analyzed)
+    } keep(spark, kept, id, rows.queryExecution.analyzed)
     val asked   = System.currentTimeMillis()
     val current = registered(spark, names).filter { case (_, plan) => atHead(plan, asked) }
     name =>
@@ -53,13 +55,18 @@ private[spark] object StatementRelations {
           val rows = spark.table(name)
           val plan = rows.queryExecution.analyzed
           for (kept <- StatementSnapshots.relations(spark); id <- identifier(spark, name))
-            keep(kept, id, plan)
+            keep(spark, kept, id, plan)
           rows
       }
   }
 
-  private def keep(kept: mutable.Map[TableIdentifier, LogicalPlan], id: TableIdentifier, plan: LogicalPlan): Unit =
-    if (entries(plan).exists(_.headOption.exists(isEntry(_, id)))) kept(id) = plan else kept -= id
+  private def keep(
+      spark: SparkSession,
+      kept: mutable.Map[TableIdentifier, LogicalPlan],
+      id: TableIdentifier,
+      plan: LogicalPlan
+  ): Unit =
+    if (entries(plan).exists(_.headOption.exists(isEntry(spark, _, id)))) kept(id) = plan else kept -= id
 
   /** The Delta log of each of `names` that the statement resolved to a table, not a view, since its last lock. As for
     * [[StatementSnapshots.resolved]], a caller checks the names again before it writes what it read.
@@ -111,20 +118,26 @@ private[spark] object StatementRelations {
       }
   }
 
-  private def isEntry(entry: CatalogTable, id: TableIdentifier): Boolean =
+  // Whether `entry` is the catalog's own entry for `id`: under the database `id` names, or under the one the session
+  // learned a lakehouse keeps that schema under.
+  private def isEntry(spark: SparkSession, entry: CatalogTable, id: TableIdentifier): Boolean =
     entry.identifier.table.equalsIgnoreCase(id.table) &&
-      entry.identifier.database.exists(database => id.database.exists(_.equalsIgnoreCase(database)))
+      entry.identifier.database.exists { database =>
+        Seq(id, SessionCatalogLookup.stored(spark, id)).flatMap(_.database).exists(_.equalsIgnoreCase(database))
+      }
 
   private def local(id: TableIdentifier): TableIdentifier = TableIdentifier(id.table, id.database)
 
-  /** What an analysis takes from a catalog entry. */
+  /** What an analysis takes from a catalog entry. It reads CHAR and VARCHAR columns as strings that record their
+    * type, which an entry straight from the metastore does not do yet.
+    */
   private def registration(table: CatalogTable): Seq[Any] =
     Seq(
       table.tableType,
       table.provider,
       table.storage.locationUri,
       table.viewText,
-      table.schema,
+      CharVarcharUtils.replaceCharVarcharWithStringInSchema(table.schema),
       table.properties,
       table.createTime
     )
