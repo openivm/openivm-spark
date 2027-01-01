@@ -2043,7 +2043,14 @@ final class OpenIvmRocksDB(
   }
 
   def compactRange(): Unit = withNativeHandle("compact_range") {
-    dbHandle.compactRange()
+    compactAllFamilies()
+  }
+
+  private def compactAllFamilies(): Unit = {
+    val options = new CompactRangeOptions()
+      .setBottommostLevelCompaction(CompactRangeOptions.BottommostLevelCompaction.kForceOptimized)
+    try columnFamilyHandles.values.foreach(handle => dbHandle.compactRange(handle, null, null, options))
+    finally options.close()
     compactCalls.incrementAndGet()
     ()
   }
@@ -2057,13 +2064,7 @@ final class OpenIvmRocksDB(
     withNativeHandle("compact_small_tables") {
       val files = dbHandle.getLiveFilesMetaData.asScala
       val small = files.size > minFiles && files.iterator.map(_.size).sum < smallBytes * files.size
-      if (small) {
-        val options = new CompactRangeOptions()
-          .setBottommostLevelCompaction(CompactRangeOptions.BottommostLevelCompaction.kForceOptimized)
-        try columnFamilyHandles.values.foreach(handle => dbHandle.compactRange(handle, null, null, options))
-        finally options.close()
-        compactCalls.incrementAndGet()
-      }
+      if (small) compactAllFamilies()
       small
     }
 
