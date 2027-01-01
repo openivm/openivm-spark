@@ -23,8 +23,12 @@ class ScalarCountProductCdfSpec extends IvmParitySpecBase("scalar-count-product"
     val child     = "product_consumer"
     val projected = s"SELECT num_left, num_right, distinct_k FROM $view"
     sql(s"CREATE MATERIALIZED VIEW $child REFRESH POLICY INCREMENTAL STRICT AS $projected")
-    val name = spark.sessionState.sqlParser.parseTableIdentifier(view)
+    val name    = spark.sessionState.sqlParser.parseTableIdentifier(view)
+    val log     = org.openivm.spark.common.DeltaTableVersion.deltaLogOption(spark, mvDataLocation(view)).get
+    var indexed = 0
     def check(): Unit = {
+      // Spark 3.5 can omit the checksum. These versions must use the regular writer.
+      if (LockedDeltaScan.committedFiles(log.update(), spark.sessionState.conf, whole = false).isDefined) indexed += 1
       refreshMv(view)
       val meta    = MvCatalog.lookup(spark, name).get
       val instant = java.time.Instant.parse(meta.properties(ClockedCdf.Property).takeWhile(_ != '|'))
@@ -43,6 +47,8 @@ class ScalarCountProductCdfSpec extends IvmParitySpecBase("scalar-count-product"
     check()
     val steps = RefreshProfileCatalog.scanAll(spark).filter(_.viewName.endsWith(view))
     steps.count(_.stepName == "scalar_count_product") shouldBe 4
+    if (spark.version.startsWith("4.")) indexed should be > 0
+    steps.count(_.stepName == "terminal_file_replacement") shouldBe indexed
     steps.exists(_.stepName == "change_images_netted") shouldBe false
 
     def accepts(left: String, outer: String): Boolean = {

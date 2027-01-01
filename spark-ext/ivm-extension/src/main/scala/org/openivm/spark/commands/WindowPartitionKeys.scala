@@ -669,6 +669,8 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     }
   }
 
+  private val BytesPerKey = 256L
+
   // Return complete tiny keys with the count, never a second collect job or a truncated domain.
   // Divide both caps across partitions before any task sends its reply to the driver.
   private[commands] def stagedSize(data: RDD[InternalRow], budget: Long): (Long, Long) = {
@@ -679,11 +681,13 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
   private[commands] def stagedKeys(
       data: RDD[InternalRow],
       budget: Long,
-      keepKeys: Boolean
+      keepKeys: Boolean,
+      localRoom: Long = 0L
   ): (Long, Long, Vector[UnsafeRow]) = {
-    val partitions                   = data.getNumPartitions.max(1)
-    val maxRows                      = if (keepKeys) 256 / partitions else 0
-    val maxBytes                     = 65536L / partitions
+    val partitions = data.getNumPartitions.max(1)
+    // Keep the existing row-to-byte cap even for tiny key values.
+    val maxBytes                     = math.max(65536L, math.min(localRoom, budget)) / partitions
+    val maxRows                      = if (keepKeys) maxBytes / BytesPerKey else 0L
     def plus(a: Long, b: Long): Long = if (a > budget - b) budget else a + b
     if (budget <= 0) (data.count(), 0L, Vector.empty)
     else
@@ -717,11 +721,39 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
 
   /** A staged key set too large to broadcast, with its row count for the filter that stands in for the broadcast. */
   private def unmeasuredKeys(frame: DataFrame, count: Long): DataFrame = {
-    if (count <= MaxFilterKeys) frame.queryExecution.analyzed match {
+    frame.queryExecution.analyzed match {
       case leaf: LogicalRDD => leaf.setTagValue(KeyCount, count)
       case _                => ()
     }
     frame
+  }
+
+  // Below this size a refresh costs mostly driver work, which computing the whole view does not reduce.
+  private val WholeViewMinRows = 100000L
+  // The owners' stored rows are counted only where their number of keys makes a majority plausible.
+  private val WholeViewProbeFraction = 0.05
+
+  // One in this many rows, chosen by the hash of their values, tells what share of a view changed.
+  private val ChangeSample = 16
+
+  /** Whether more than half of the rows of `fresh` are not in `stored`, by a sample. Only the choice of a write may
+    * depend on it.
+    */
+  private def mostlyDiffers(fresh: DataFrame, stored: DataFrame): Boolean = {
+    import org.apache.spark.sql.functions.{col, greatest, lit, pmod, sum, xxhash64}
+    val columns = stored.columns.toSeq.map(c => col(DistinctPresence.quote(c)))
+    def sample(rows: DataFrame, sign: Long) = rows
+      .select(xxhash64(columns: _*).as("hash"))
+      .where(pmod(col("hash"), lit(ChangeSample)) === 0)
+      .withColumn("current", lit(if (sign > 0) 1L else 0L))
+      .withColumn("sign", lit(sign))
+    val row = sample(fresh, 1L)
+      .union(sample(stored, -1L))
+      .groupBy("hash")
+      .agg(sum("sign").as("net"), sum("current").as("current"))
+      .agg(sum(greatest(col("net"), lit(0L))), sum("current"))
+      .head()
+    !row.isNullAt(0) && row.getLong(0) * 2 > row.getLong(1)
   }
 
   /** At most how many rows `keys` holds, where every input of it is staged. */
@@ -1127,8 +1159,19 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       before.bind(spark, query, (leaf, s) => byId(s.name -> leaf.output.head.exprId) = leaf, pinSmallInputs = true)
       byId
     }
-    private lazy val executionSession   = spark.emptyDataFrame.queryExecution.sparkSession
-    private val broadcastBudget         = BroadcastBoundedSides.budget(spark.sessionState.conf)
+    private lazy val executionSession = spark.emptyDataFrame.queryExecution.sparkSession
+    private val broadcastBudget       = BroadcastBoundedSides.budget(spark.sessionState.conf)
+    // On a single JVM, share one small-file budget across this refresh's local key relations.
+    // A non-local exchange retains the existing tiny per-stage reply cap.
+    private var localKeyRoom = {
+      val cap = math.min(keyBudget(spark.sessionState.conf), broadcastBudget)
+      if (!spark.sparkContext.isLocal || cap <= 0L) 0L
+      else {
+        // Leave headroom for task envelopes, accumulator updates and serialization.
+        val resultLimit = spark.sparkContext.getConf.getSizeAsBytes("spark.driver.maxResultSize", "1g")
+        if (resultLimit == 0L) cap else math.min(cap, resultLimit / 2L)
+      }
+    }
     private val cached                  = mutable.ArrayBuffer.empty[RDD[_]]
     private val shared                  = mutable.Map.empty[LogicalPlan, LogicalPlan]
     private def rows(plan: LogicalPlan) = StreamingDatasetAccess.ofRows(spark, filterProbes(plan))
@@ -1185,12 +1228,14 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
           if (forWrite || measure) Long.MaxValue
           else if (forKeys) math.max(small, broadcastBudget)
           else broadcastBudget
-        val (size, bytes, keys) = stagedKeys(data, budget, (forKeys || changedKeys) && broadcastBudget > 0L)
+        val keep                = (forKeys || changedKeys) && broadcastBudget > 0L
+        val (size, bytes, keys) = stagedKeys(data, budget, keep, if (local) localKeyRoom else 0L)
         profile.appendStep(s"${name}_stage", s"rows=$size", (System.nanoTime() - start) / 1000000L)
         val result = StreamingDatasetAccess.fromInternalRows(spark, data, frame.schema)
         val relation =
           if (forKeys && bytes >= small) unmeasuredKeys(result, size)
           else if (size > 0L && keys.size == size && bytes < broadcastBudget && bytes < small) {
+            if (local) localKeyRoom = math.max(0L, localKeyRoom - math.max(bytes, size * BytesPerKey))
             val localKeys = LocalRelation(result.queryExecution.analyzed.output, keys)
             localKeys.setTagValue(BroadcastBoundedSides.MeasuredDomain, small)
             StreamingDatasetAccess.ofRows(spark, localKeys)
@@ -1274,9 +1319,12 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       (count, bytes, removed)
     }
 
+    private def pendingNets(read: Seq[RDD[InternalRow]]): Seq[RDD[InternalRow]] =
+      read.filter(rdd => netImages(rdd.id).isEmpty).map(rdd => rdd.id -> rdd).toMap.values.toSeq
+
     private def withoutEmptyNets(plan: LogicalPlan): LogicalPlan = {
       val read    = plan.collect { case leaf: LogicalRDD if netImages.contains(leaf.rdd.id) => leaf.rdd }
-      val pending = read.filter(rdd => netImages(rdd.id).isEmpty).map(rdd => rdd.id -> rdd).toMap.values.toSeq
+      val pending = pendingNets(read)
       // If staging only reads the net itself, its own count already prunes an empty domain. There is no
       // independent owner scan for a separate emptiness job to save.
       if (pending.size == 1 && plan.collectLeaves().size == 1) return plan
@@ -4136,6 +4184,33 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     }
 
     private lazy val validateRoot: Unit = validate(root, root.outputSet)
+    private lazy val splitAdded: Unit   = added = addedRows()
+
+    /** Whether most rows of a lookup input with `atLeast` rows changed in the columns the view reads. Tracing them to
+      * their owners would select most of the view as well.
+      */
+    def mostlyChanged(atLeast: Long): Boolean = !dry && strictLookup && {
+      validateRoot
+      splitAdded
+      val leaves = root.collect { case n if sources.containsKey(n) => sources.get(n) -> n }.toMap
+      val images = leaves.keys.toSeq.sorted.flatMap { name =>
+        keyFeed(name).map(_.queryExecution.analyzed).collect {
+          case leaf: LogicalRDD if netImages.contains(leaf.rdd.id) => name -> leaf.rdd
+        }
+      }
+      // insertedRows already measured independent lookup nets in the driving job. Reuse those counts here
+      // and leave all measured images available to the bounded repair if a whole write is declined.
+      pendingNets(images.map(_._2)).grouped(MaxDomainInputs).foreach(group => measureNets(group, None))
+      // An updated row leaves two images, so more images than rows means that more than half of them changed.
+      images.exists { case (name, rdd) =>
+        netImages(rdd.id).flatMap(_.rowCount).exists { changed =>
+          changed >= atLeast && {
+            val total = rows(leaves(name)).count()
+            total >= atLeast && changed > total
+          }
+        }
+      }
+    }
 
     // Whether ownerKeys has picked the owner columns its trace follows, which a refresh from a keyed feed can pick
     // otherwise (see untraced).
@@ -4145,7 +4220,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       validateRoot
       pickedOwners = true
       // A dry run reads no rows. It traces the added input as a changed one, which a refresh that finds a removal does.
-      if (!dry) added = addedRows()
+      if (!dry) splitAdded
       // A folded extremum looks constant within each partition. It changes
       // between versions, so it must never become part of the repair key.
       val labels = extrema.toSeq.flatMap(_.labels.keys).map(root.output).map(_.exprId).toSet
@@ -4418,6 +4493,9 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     def oneRow: Boolean = refreshType == RefreshTypeCode.GroupRecompute && root.maxRows.exists(_ <= 1L)
 
     def wholeRow: Option[DataFrame] = if (oneRow) Some(rows(root)) else None
+
+    /** The view's rows at the end of the cut, not restricted to any owner. */
+    def wholeView: DataFrame = rows(root)
 
     def scoped(
         target: StructType,
@@ -5081,6 +5159,40 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
           case None => ()
         }
       }
+      // One new row can change every row of a large owner. Where the owners hold most of the view, computing it once
+      // costs less than reading, comparing and replacing the rows of the owners.
+      lazy val total = stored.count()
+      lazy val whole = ordinal.isEmpty && groupedOwner.isEmpty && planner.extrema.isEmpty &&
+        table.schema.forall(f => CdfNetChangeGrouping.supports(f.dataType)) && total >= WholeViewMinRows
+      // A view whose owners were selected without a change to most of its rows keeps them, so that the views that read
+      // its feed see only what changed.
+      def writeWhole(reason: String): Boolean = {
+        val rows  = planner.wholeView
+        val fresh = planner.stage(ranged(rows).getOrElse(rows), s"${kind}_whole_view", forWrite = true)
+        require(
+          UnionRepairKeys.matches(spark.emptyDataFrame, fresh.rows, table.schema),
+          "Window output schema changed"
+        )
+        val differs = profile.timeStep(s"${kind}_whole_view_sample")(mostlyDiffers(fresh.rows, stored))
+        if (differs) {
+          verifyTarget()
+          replace(spark.emptyDataFrame, sized(fresh.rows, fresh.bytes), fresh.singleWriter, false, _ => false)
+        }
+        profile.appendStep(
+          s"${kind}_whole_view",
+          s"by=$reason;written=$differs;rows=${fresh.size}",
+          0L
+        )
+        differs
+      }
+      def ranged(rows: DataFrame): Option[DataFrame] =
+        if (window && FeatureGate.windowSnapshotCacheEnabled(spark)) PrefixRangeMin(rows).map { faster =>
+          profile.appendStep("window_prefix_range_min", "", 0L)
+          faster
+        }
+        else None
+      val byInput = planner.mostlyChanged(WholeViewMinRows) && whole
+      if (byInput && writeWhole("input")) return
       val Slice(keys, scoped, writeFields, marker) =
         planner.scoped(table.schema, leadingOwner(ordinal, groupedOwner), emptyOrdinal)
       planner.lookupNet.foreach(detail => profile.appendStep(s"${kind}_lookup_net", detail, 0L))
@@ -5090,12 +5202,13 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         profile.appendStep(s"${kind}_execution_scope", "scope=affected_keys;changed_keys=0;selected_rows=0", 0L)
         return
       }
-      val optimized =
-        if (window && FeatureGate.windowSnapshotCacheEnabled(spark)) PrefixRangeMin(scoped).map { rows =>
-          profile.appendStep("window_prefix_range_min", "", 0L)
-          rows
-        }
-        else None
+      val most = !byInput && keyCount(keys.queryExecution.analyzed)
+        .exists(_ >= WholeViewMinRows * WholeViewProbeFraction) && whole && {
+        val affected = profile.timeStep(s"${kind}_affected_count")(UnionRepairKeys.restrict(stored, keys).count())
+        affected > total * LeftJoinKeyedRepairGuard.MaxAffectedFraction
+      }
+      if (most && writeWhole("owners")) return
+      val optimized = ranged(scoped)
       // A ranked view writes these rows too when no suffix restages them, so they are measured either way.
       val selected = planner.stage(
         optimized.getOrElse(scoped),
@@ -5136,7 +5249,13 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
               wholeKeys = true,
               compactCopy = compactRepair && copyOnWrite
             )
-            .map(rows => planner.stage(UnionRepairKeys.restrict(rows, keys), s"${kind}_stored_rows"))
+            .map(rows =>
+              planner.stage(
+                UnionRepairKeys.restrict(rows, keys),
+                s"${kind}_stored_rows",
+                measure = fresh.singleWriter && added.isEmpty
+              )
+            )
       val (current, prior) = ordinal.flatMap(_.suffix(keys, fresh.rows, stored)) match {
         case Some((tail, numbered, offset)) =>
           val staged = planner.stage(numbered, "window_ordinal_suffix", forWrite = true)
@@ -5188,7 +5307,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
           lookupInserts && added.isEmpty && current.singleWriter && current.size > 0 && fields.size > 1 &&
           head.sizeInBytes <= spark.sessionState.conf.filesOpenCostInBytes
         )
-          Some(planner.stage(prior, s"${kind}_prior"))
+          Some(planner.stage(prior, s"${kind}_prior", measure = true))
         else None
       val appendOnly = checked.exists(_.size == 0L)
       val diff =
@@ -5197,7 +5316,11 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
           val held = checked.fold(prior)(_.rows)
           // An owner whose stored rows only gain the added ones keeps them.
           val expected = added.fold(held)(rows => held.unionByName(UnionRepairKeys.restrict(rows, keys)))
-          WindowActiveKeys.changedKeys(current.rows, expected, fields)
+          val compact = current.singleWriter && added.isEmpty && current.bytes.exists { bytes =>
+            checked.orElse(located).flatMap(_.bytes).exists(_ < keyBudget(conf) - bytes)
+          }
+          if (compact) profile.appendStep(s"${kind}_compact_diff", "", 0L)
+          WindowActiveKeys.changedKeys(current.rows, expected, fields, compact)
         }
       val Staged(changed, size, _, _) = planner.stage(diff, s"${kind}_changed_keys", changedKeys = true)
       val retained = planner.extrema

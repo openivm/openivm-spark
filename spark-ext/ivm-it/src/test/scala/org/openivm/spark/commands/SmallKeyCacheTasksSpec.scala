@@ -16,6 +16,9 @@ class SmallKeyCacheTasksSpec extends IvmParitySpecBase("small-key-cache-tasks") 
   private val CoalesceKey = "spark.sql.optimizer.canChangeCachedPlanOutputPartitioning"
 
   override protected def extraSparkConf: Map[String, String] = Map(
+    // Keep both runs on the distributed cache path. A tiny local repair can otherwise avoid
+    // the shuffle altogether, even when Spark cannot coalesce a cached plan.
+    "spark.sql.files.openCostInBytes"    -> "1",
     "spark.sql.session.timeZone"         -> "UTC",
     "spark.sql.shuffle.partitions"       -> Partitions.toString,
     "spark.sql.adaptive.enabled"         -> "true",

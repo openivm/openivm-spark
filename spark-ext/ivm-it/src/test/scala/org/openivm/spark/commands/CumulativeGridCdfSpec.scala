@@ -1,7 +1,7 @@
 package org.openivm.spark.commands
 
 import org.apache.spark.sql.catalyst.expressions.XxHash64
-import org.apache.spark.sql.catalyst.plans.logical.{Filter, Window}
+import org.apache.spark.sql.catalyst.plans.logical.{Filter, Join, OneRowRelation, Window}
 import org.openivm.spark.common.{MvCatalog, RefreshProfileCatalog}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
@@ -82,6 +82,15 @@ class CumulativeGridCdfSpec extends IvmParitySpecBase("cumulative-grid") with Cd
     restricted.exceptAll(guarded).take(1) shouldBe empty
     rewritten.rows.exceptAll(rows).take(1) shouldBe empty
     rows.exceptAll(rewritten.rows).take(1) shouldBe empty
+    // A folded parameter table can leave a zero-column cross join after expansion.
+    val parameterized = sql(query + " CROSS JOIN (SELECT 1 AS step) p")
+    val simplified    = CumulativeGridJoin.rewrite(parameterized, false).get.rows
+    simplified.queryExecution.optimizedPlan.exists {
+      case Join(_, _: OneRowRelation, _, None, _) => true
+      case _                                      => false
+    } shouldBe false
+    simplified.exceptAll(rows).take(1) shouldBe empty
+    rows.exceptAll(simplified).take(1) shouldBe empty
     val scope    = "xxhash64(k,z) = xxhash64('a','u')"
     val selected = CumulativeGridJoin.restrictInputs(rewritten.rows.where(scope))
     val windows  = selected.queryExecution.optimizedPlan.collect { case w: Window => w }
@@ -141,12 +150,16 @@ class CumulativeGridCdfSpec extends IvmParitySpecBase("cumulative-grid") with Cd
     refreshMv("grid_hours")
     val settings = Map(
       "spark.sql.shuffle.partitions"                   -> "8",
+      "spark.sql.adaptive.enabled"                     -> "true",
+      "spark.sql.adaptive.coalescePartitions.enabled"  -> "true",
       "spark.databricks.delta.autoCompact.enabled"     -> "true",
       "spark.databricks.delta.autoCompact.minNumFiles" -> "6"
     )
     val previous = settings.keys.map(k => k -> spark.conf.getOption(k)).toMap
     try {
       settings.foreach { case (k, v) => spark.conf.set(k, v) }
+      CumulativeGridJoin.rewrite(sql(query), true).get.writers shouldBe 2
+      CumulativeGridJoin.rewrite(sql(query), false).get.writers shouldBe 1
       refreshMv("curve")
       spark.conf.get("spark.sql.shuffle.partitions") shouldBe "8"
     } finally previous.foreach { case (k, v) => v.fold(spark.conf.unset(k))(x => spark.conf.set(k, x)) }

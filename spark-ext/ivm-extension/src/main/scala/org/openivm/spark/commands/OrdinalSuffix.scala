@@ -22,7 +22,19 @@ import org.apache.spark.sql.catalyst.plans.logical.{
 }
 import org.apache.spark.sql.catalyst.util.TypeUtils
 import org.apache.spark.sql.expressions.{Window => Ordered}
-import org.apache.spark.sql.functions.{col, dense_rank, lag, lit, max, min, rank => sparkRank, row_number, sum}
+import org.apache.spark.sql.functions.{
+  col,
+  dense_rank,
+  lag,
+  lit,
+  max,
+  min,
+  rank => sparkRank,
+  row_number,
+  struct,
+  sum,
+  when
+}
 import org.apache.spark.sql.types.{
   BinaryType,
   BooleanType,
@@ -263,8 +275,11 @@ private[commands] final case class OrdinalSuffix(
     def changed(of: DataFrame) = scope.fold(UnionRepairKeys.restrict(of, keys))(f => of.where(f))
     def retained(of: DataFrame) =
       scope.fold(UnionRepairKeys.restrict(of, keys, exclude = true))(f => of.where(s"NOT coalesce(($f), false)"))
-    val current = scope.fold(UnionRepairKeys.restrict(rows, keys))(f => repairGroups.fold(rows)(_(f)).where(f))
-    val taken   = rows.columns.map(_.toLowerCase(java.util.Locale.ROOT))
+    val selected = scope.fold(UnionRepairKeys.restrict(rows, keys))(f => repairGroups.fold(rows)(_(f)).where(f))
+    val current = NestedCountRank(selected).fold(selected) { counted =>
+      RefreshProfile.timeActiveStep("ordinal_nested_counts")(counted)
+    }
+    val taken = rows.columns.map(_.toLowerCase(java.util.Locale.ROOT))
     val Seq(was, now, low, high, slot, cell) = Seq("stored", "fresh", "low", "high", "slot", "cell").map { name =>
       Iterator.iterate(s"openivm_ordinal_$name")(_ + "_").find(n => !taken.exists(_.startsWith(n))).get
     }
@@ -277,8 +292,6 @@ private[commands] final case class OrdinalSuffix(
         .groupBy(cells: _*)
         .agg(sum(was).as(was), sum(now).as(now), max(low).as(high), min(low).as(low))
       WindowRankOne.withStagedChanges(blocks) { counted =>
-        def first(of: DataFrame) =
-          of.orderBy(sorted(key, 0)).select(leading).take(1).headOption.map(row => Option(row.get(0)))
         // The rows of a key hold one dense run of ranks. New rows fill the run their key already has.
         def placed(of: DataFrame): DataFrame = {
           val run = counted.select(cells.zipWithIndex.map { case (c, i) => c.as(s"$cell$i") } :+ col(low): _*)
@@ -295,10 +308,18 @@ private[commands] final case class OrdinalSuffix(
             .withColumn(rank, place)
             .select(old.columns.toSeq.map(c => col(quote(c))): _*)
         }
-        val moved = counted.where(col(was) =!= col(now) || col(high) - col(low) + 1L =!= col(was))
-        first(moved) match {
-          case None if counted.isEmpty => ()
-          case None =>
+        // Find both boundaries in one pass. A non-null struct distinguishes a NULL order key
+        // from an empty group, and keeps malformed text as the same binary value as the sort.
+        val moved                        = col(was) =!= col(now) || col(high) - col(low) + 1L =!= col(was)
+        val sortNull                     = if (ascending(0) == nullsFirst(0)) leading.isNotNull else leading.isNull
+        val edge                         = struct(sortNull.as("position"), leading.as("value"))
+        def first(value: Column): Column = if (ascending(0)) min(value) else max(value)
+        val bounds = counted
+          .agg(first(edge).as(was), first(when(moved, edge)).as(now))
+          .select(col(was), col(now), col(was) <=> col(now))
+          .head()
+        if (!bounds.isNullAt(0)) {
+          if (bounds.isNullAt(1)) {
             val replaced = placed(fresh)
             RefreshProfile.timeActiveStep("ordinal_held_ranks") {
               scope match {
@@ -319,10 +340,9 @@ private[commands] final case class OrdinalSuffix(
                   }
               }
             }
-          case Some(shift) =>
-            // One commit cannot both replace rows by key and renumber a suffix
-            // without a predicate for the keys. Renumber from the first of them.
-            val start = if (scope.nonEmpty) shift else first(counted).get
+          } else {
+            // Without a predicate we must renumber from the earliest affected key.
+            val start = Option(bounds.getStruct(if (scope.nonEmpty) 1 else 0).get(1))
             // In the window's own direction, as in `suffix`. A NULL boundary renumbers every row.
             val before = start.fold(lit(false)) { v =>
               val earlier = if (ascending(0)) leading < lit(v) else leading > lit(v)
@@ -331,11 +351,16 @@ private[commands] final case class OrdinalSuffix(
             val offset = fixedRanks + (if (start.isEmpty) 0L else old.where(before).count())
             val suffix = numbered(retained(old.where(!before)), fresh.where(!before), offset)
             scope match {
-              case Some(f) =>
+              case Some(f) if !bounds.getBoolean(2) && start.isDefined =>
                 val filter = s"(${quote(rank)} > $fixedRanks AND ($f)) OR ${quote(rank)} > $offset"
                 replaceSlice(input, suffix.unionByName(placed(fresh.where(before))), filter)
-              case None => replaceSlice(input, suffix, s"${quote(rank)} > $offset")
+              case _ =>
+                // No affected row precedes the shift. Skip the empty prefix window and join.
+                RefreshProfile.timeActiveStep("ordinal_suffix_only") {
+                  replaceSlice(input, suffix, s"${quote(rank)} > $offset")
+                }
             }
+          }
         }
       }
     }

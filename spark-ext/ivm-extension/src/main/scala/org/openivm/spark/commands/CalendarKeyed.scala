@@ -544,6 +544,10 @@ private[commands] object CalendarKeyed extends PredicateHelper {
     private val numberedHistory          = orderedRows(frozen) || historyJoin(frozen)
     private val joinedLookup             = joinedGroups(frozen)
     private val groupedLookup            = groupedInterval(frozen) || projectedGroups(frozen)
+    private lazy val leftLookup = frozen.exists {
+      case j: Join => j.joinType == LeftOuter
+      case _       => false
+    }
     val reason =
       if (extrema.nonEmpty) "timestamp_boundary_repair"
       else if (ordinal.nonEmpty) "ordinal_suffix_repair"
@@ -554,12 +558,7 @@ private[commands] object CalendarKeyed extends PredicateHelper {
       else if (numberedHistory) "ordered_partition_repair"
       else if (joinedLookup || groupedLookup) "scoped_group_repair"
       else if (frozen.isInstanceOf[Union]) "union_partition_repair"
-      else if (
-        frozen.exists {
-          case j: Join => j.joinType == LeftOuter
-          case _       => false
-        }
-      ) "digest_key_repair"
+      else if (leftLookup) "digest_key_repair"
       else "membership_key_repair"
     private val ranked = frozen.exists(_.isInstanceOf[Window])
     private def groupDelta(sources: Seq[String], sourceOf: LogicalPlan => Option[String]): Option[RankedGroupDelta] =
@@ -591,10 +590,13 @@ private[commands] object CalendarKeyed extends PredicateHelper {
       val snapshots = scala.collection.mutable.Map.empty[(String, Seq[ExprId]), LogicalPlan]
       // Owner discovery and payload repair read the same lookup snapshots.
       // Bound the key probe separately so payload joins keep their parallelism.
+      // Digest-key lookups also read their dimensions both to find affected owners and to rebuild them.
+      // Keep the existing size, table identity and version checks of the pinned scan.
+      val digestLookups =
+        !ranked && projected.isEmpty && boundaries.isEmpty && !frozen.isInstanceOf[Union] && leftLookup
       val localLookup =
-        // A windowed UNION probes each arm for changed owners and reads it again for the replacement.
         spark.sparkContext.isLocal && (flag.nonEmpty || ordinal.nonEmpty || groupedLookup || joinedLookup || dateLookups ||
-          (ranked && frozen.isInstanceOf[Union]))
+          digestLookups || (ranked && frozen.isInstanceOf[Union]))
       val reuseLookups =
         (spark.sparkContext.isLocal && (numberedHistory || ordinal.exists(_.clock.isEmpty))) || frozen.exists {
           case j: Join => j.joinType.isInstanceOf[ExistenceJoin] || localLookup
@@ -698,7 +700,7 @@ private[commands] object CalendarKeyed extends PredicateHelper {
             CompactCdfWrite.publishClock(rows, input.meta)
           },
           // A propagated input stamp can change another output column.
-          uniformClock = if (forwarded.isDefined) None else Some(column)
+          uniformClock = if (forwarded.isDefined) None else Some(ForwardedClock.Stamp(column, Some(micros)))
         )
       }
       for {

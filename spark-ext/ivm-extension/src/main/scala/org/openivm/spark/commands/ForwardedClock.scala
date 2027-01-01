@@ -19,11 +19,30 @@ private[commands] object ForwardedClock {
 
   private def token(id: String, from: Long, to: Long): String = s"$id:$from:$to:"
 
-  def marker(meta: MvMetadata, version: Long, column: String): Option[(String, String)] =
+  final case class Stamp(column: String, micros: Option[Long] = None)
+
+  def marker(meta: MvMetadata, version: Long, stamp: Stamp): Option[(String, String)] =
     meta.properties
       .get(MvMetadata.TargetDeltaTableIdKey)
       .filter(_ => version == meta.lastVersion + 1L)
-      .map(id => Property -> (token(id, meta.lastVersion, version) + column))
+      .map { id =>
+        val prefix = token(id, meta.lastVersion, version)
+        // Keep the exact literal from the writer under the same one-commit proof. An
+        // older reader declines the new prefix and still understands legacy markers.
+        Property -> stamp.micros.fold(prefix + stamp.column)(t => s"v2:$prefix$t:${stamp.column}")
+      }
+
+  private[commands] def decode(value: String, id: String, from: Long, to: Long): Stamp = {
+    val prefix = token(id, from, to)
+    if (value.startsWith(prefix)) Stamp(value.substring(prefix.length))
+    else {
+      require(value.startsWith("v2:" + prefix))
+      val rest = value.substring(3 + prefix.length)
+      val end  = rest.indexOf(':')
+      require(end > 0)
+      Stamp(rest.substring(end + 1), Some(rest.substring(0, end).toLong))
+    }
+  }
 
   private def projected(expressions: Seq[NamedExpression], input: Map[ExprId, String]): Map[ExprId, String] =
     expressions.flatMap { e =>
@@ -174,7 +193,7 @@ private[commands] object ForwardedClock {
       old: => DataFrame,
       plan: => LogicalPlan
   ): DataFrame = {
-    val columns = current.flatMap { source =>
+    val stamps = current.flatMap { source =>
       changed.get(source.name).map { b =>
         require(
           b.hasBaseline && b.endVersionInclusive == source.version && b.startVersionExclusive + 1L == source.version
@@ -185,14 +204,11 @@ private[commands] object ForwardedClock {
         )
         val log = DeltaTableVersion.deltaLogOption(spark, m.location).get
         CdfCreateSnapshots.verifyChanges(log, source.tableId, b.startVersionExclusive, source.version)
-        val prefix = token(source.tableId, b.startVersionExclusive, source.version)
-        val marker = m.properties(Property)
-        require(marker.startsWith(prefix))
-        source.name -> marker.substring(prefix.length)
+        source.name -> decode(m.properties(Property), source.tableId, b.startVersionExclusive, source.version)
       }
     }.toMap
     val sourceOf  = WindowRefreshSources.resolve(spark, meta.sourceTables).get
-    val forwarded = trace(plan, sourceOf, columns)
+    val forwarded = trace(plan, sourceOf, stamps.map { case (name, stamp) => name -> stamp.column })
     val times = forwarded.values.toSet.toSeq.map { name: String =>
       val s = current.find(_.name == name).get
       val rows = spark.read
@@ -202,10 +218,17 @@ private[commands] object ForwardedClock {
         .option("versionAsOf", s.version)
         .load(s.path)
       CdfCreateSnapshots.verifyRead(rows, name, s.path, s.tableId, s.version)
-      val field = rows.col("`" + columns(name).replace("`", "``") + "`")
-      val row   = LockedDeltaScan.pinned(rows, s.version).select(field).head()
-      require(!row.isNullAt(0))
-      name -> lit(row.get(0))
+      val stamp = stamps(name)
+      val field = rows.col("`" + stamp.column.replace("`", "``") + "`")
+      name -> (stamp.micros match {
+        case Some(micros) =>
+          require(rows.select(field).schema.head.dataType == TimestampType)
+          org.apache.spark.sql.functions.expr(s"timestamp_micros($micros)")
+        case None =>
+          val row = LockedDeltaScan.pinned(rows, s.version).select(field).head()
+          require(!row.isNullAt(0))
+          lit(row.get(0))
+      })
     }.toMap
     forwarded.foldLeft(old) { case (frame, (out, source)) =>
       val field = frame.col("`" + out.replace("`", "``") + "`")

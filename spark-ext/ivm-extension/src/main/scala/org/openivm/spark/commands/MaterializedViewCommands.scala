@@ -1451,8 +1451,10 @@ private[commands] object MvStateLag {
     * @param spark active session
     * @param meta  the MV's recorded state
     */
-  def unacknowledged(spark: SparkSession, meta: MvMetadata): Option[Long] = {
-    val head = DeltaTableVersion.requireSnapshot(spark, meta.location)
+  def unacknowledged(spark: SparkSession, meta: MvMetadata): Option[Long] =
+    unacknowledged(spark, meta, DeltaTableVersion.requireSnapshot(spark, meta.location))
+
+  private[commands] def unacknowledged(spark: SparkSession, meta: MvMetadata, head: Snapshot): Option[Long] = {
     MaterializedViewLifecycle.requireRegisteredGeneration(spark, meta.name, meta, head)
     val unchanged =
       meta.lastVersion >= 0L && head.version > meta.lastVersion &&
@@ -2388,16 +2390,14 @@ private[commands] object MvCommandHelper {
     * cannot mask the physical table. `None` when the location is not a readable
     * committed Delta table. */
   private[commands] def mvBackingIdentity(spark: SparkSession, mv: MvMetadata): Option[(String, String)] =
-    mvBackingSnapshot(spark, mv).map { case (log, snapshot) =>
-      (normalizeDeltaPath(log.dataPath), snapshot.metadata.id)
-    }
+    mvBackingSnapshot(spark, mv).map { case (path, snapshot) => (path, snapshot.metadata.id) }
 
-  private def mvBackingSnapshot(spark: SparkSession, mv: MvMetadata): Option[(DeltaLog, Snapshot)] =
+  private def mvBackingSnapshot(spark: SparkSession, mv: MvMetadata): Option[(String, Snapshot)] =
     OpenIvmMetrics.time("catalog.mv_backing_identity.lookup") {
       try {
         val log      = DeltaLog.forTable(spark, new Path(mv.location))
         val snapshot = log.update()
-        if (snapshot.version < 0L) None else Some(log -> snapshot)
+        if (snapshot.version < 0L) None else Some(normalizeDeltaPath(log.dataPath) -> snapshot)
       } catch { case NonFatal(_) => None }
     }
 
@@ -2828,15 +2828,17 @@ private[commands] object MvCommandHelper {
         case Some(meta) if MaterializedViewLifecycle.detachedUpstream(spark, upstreamKey, meta, sources, registered) =>
           throw MaterializedViewLifecycle.orphanedUpstream(viewMeta, upstreamKey)
         case Some(meta) =>
-          mvBackingIdentity(spark, meta) match {
-            case Some((path, id)) if path == dep.deltaLogDataPath && id == dep.deltaTableMetadataId =>
+          // Check identity, generation and publication against the same freshly resolved head under the lock.
+          mvBackingSnapshot(spark, meta) match {
+            case Some((path, head)) if path == dep.deltaLogDataPath && head.metadata.id == dep.deltaTableMetadataId =>
               // Before the reader reads anything: the upstream's table can hold rows of a rebuild that stopped (#494).
               if (meta.properties.contains(RefreshPolicyTransition.RetypeJournalKey))
                 throw RefreshPolicyTransition.interruptedRetype(sqlIdent(view), sqlIdent(upstreamKey))
-              requireAcknowledgedUpstream(spark, viewMeta, meta)
+              requireAcknowledgedUpstream(spark, viewMeta, meta, head)
               // The published cut, against which the snapshot actually collected is checked again.
               dep -> meta.lastVersion
-            case Some((path, id)) =>
+            case Some((path, head)) =>
+              val id = head.metadata.id
               mvDependencyMapFailClosed(
                 viewMeta,
                 s"upstream managed materialized view '${dep.key}' was recreated or repointed (recorded identity " +
@@ -2861,8 +2863,16 @@ private[commands] object MvCommandHelper {
     * upstream first acknowledges, repairs or recomputes them.
     */
   private[commands] def requireAcknowledgedUpstream(spark: SparkSession, viewMeta: String, upstream: MvMetadata): Unit =
+    requireAcknowledgedUpstream(spark, viewMeta, upstream, DeltaTableVersion.requireSnapshot(spark, upstream.location))
+
+  private def requireAcknowledgedUpstream(
+      spark: SparkSession,
+      viewMeta: String,
+      upstream: MvMetadata,
+      head: => Snapshot
+  ): Unit =
     if (!CommandConcurrencyInjection.legacyUpstreamReads)
-      MvStateLag.unacknowledged(spark, upstream).foreach { live =>
+      MvStateLag.unacknowledged(spark, upstream, head).foreach { live =>
         RefreshPolicyTransition.wedgedPin(spark, upstream).foreach { version =>
           throw new OpenIvmPinnedVersionRemovedException(
             sqlIdent(upstream.name),
@@ -7358,7 +7368,12 @@ case class CreateMaterializedViewCommand(
                         writtenDataTableId = deltaIdentityAt(spark, dataLocation).flatMap(_._1)
                       }
                       // The CREATE's own session: the load's write settings reach no other statement.
-                      val load = MvCommandHelper.withSessionConf(spark, WriteSizing.loadConf(spark, dataTableProps)) {
+                      // Sizing needs the input scans, not a second optimization of the entire CREATE query.
+                      def loaded =
+                        if (initialQuery == viewBodySql) physicalInitialPlan
+                        else spark.sql(initialQuery).queryExecution.analyzed
+                      val sizing = WriteSizing.loadConf(spark, dataTableProps, loaded)
+                      val load = MvCommandHelper.withSessionConf(spark, sizing) {
                         if (skipCreate) {
                           require(
                             unclaimedCreateData(spark, name, dataIdent, dataLocation, includeNested = true),
@@ -9435,22 +9450,23 @@ case class RefreshMaterializedViewCommand(
           totalMs
         )
         profile.completeSpan(outcome, threadName)
-        if (RefreshEvidence.RecordedOutcomes.contains(outcome))
-          RefreshEvidence.recordRefresh(
-            spark,
-            profile,
-            outcome,
-            refreshTypeName,
-            MvCatalog.lookupReadOnly(spark, name),
-            evidenceCapture,
-            evaluationClock,
-            liveRead = outcome == "full_refresh_executed" && evidenceCapture.isEmpty,
-            query = evidenceQuery,
-            reason = decisionReason,
-            stagedCut = evidenceCut
-          )
-        profile.timeStep("profile_persist") {
-          profile.persist()
+        // Publish the evidence before state sync. The remaining rows are local diagnostics.
+        // flushActive writes those together with the command's final timings, even on failure.
+        profile.timeStep("profile_persist", "store=refresh_evidence") {
+          if (RefreshEvidence.RecordedOutcomes.contains(outcome))
+            RefreshEvidence.recordRefresh(
+              spark,
+              profile,
+              outcome,
+              refreshTypeName,
+              MvCatalog.lookupReadOnly(spark, name),
+              evidenceCapture,
+              evaluationClock,
+              liveRead = outcome == "full_refresh_executed" && evidenceCapture.isEmpty,
+              query = evidenceQuery,
+              reason = decisionReason,
+              stagedCut = evidenceCut
+            )
         }
         profile.timeObservedStep("sql_log_handoff") {
           sqlLog.flush()
@@ -12190,7 +12206,7 @@ case class RefreshMaterializedViewCommand(
       var fullSourceSnapshot       = Option.empty[FullSourceSnapshot.Snapshot]
       var calendarRefreshWitness   = Option.empty[(AppendOnlyProjection.DateSnapshot, Long, String)]
       var statementClock           = Option.empty[StatementClockProjection.Proof]
-      var rewrittenClock           = Option.empty[String]
+      var rewrittenClock           = Option.empty[ForwardedClock.Stamp]
       var clockedTextWindow        = Option.empty[ExactTextCdf.ClockedWindow]
       var clockWindowState         = Option.empty[String]
       var calendarSet              = Option.empty[RollingSetAppend.Plan]
@@ -13700,7 +13716,7 @@ case class RefreshMaterializedViewCommand(
                               else None
                             rewrittenClock = statementClock
                               .filter(p => reused.nonEmpty && changeBatches.isEmpty && p.day.isEmpty)
-                              .map(_.column)
+                              .map(p => ForwardedClock.Stamp(p.column))
                             if (reused.isDefined)
                               profile.appendStep(
                                 if (changeBatches.isEmpty) "full_refresh_clock_projection"
@@ -14154,7 +14170,9 @@ case class RefreshMaterializedViewCommand(
           } match {
             case Some(filter) if slice.clock.nonEmpty =>
               profile.timeStep("clocked_slice_carry") {
-                overwriteKeySlice(slice.withClock(spark, current, filter), "true")
+                // withClock includes the retained rows and every changed group. The new
+                // timestamp reaches every row, so Delta can derive both images from file actions.
+                overwriteKeySlice(slice.withClock(spark, current, filter), "true", coveredTarget = Some(current))
               }
               true
             case Some("false") =>
