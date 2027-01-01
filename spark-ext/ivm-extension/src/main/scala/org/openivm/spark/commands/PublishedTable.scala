@@ -36,6 +36,7 @@ private[commands] object PublishedTable {
   private val Location    = Prefix + "path"
   private val Prior       = Prefix + "prior"
   private val InitialCut  = Prefix + "initial_cut"
+  private val EmptyStart  = Prefix + "initially_empty"
   private val Owner       = "openivm.publication.generation"
   private val Cut         = "openivm.publication.version"
   private val Receipt     = "openivm.publication.commit"
@@ -144,7 +145,8 @@ private[commands] object PublishedTable {
       val source = DeltaTableVersion.requireSnapshot(spark, meta.location)
       binding ++ Map(
         Destination -> UUID.randomUUID().toString,
-        InitialCut  -> s"${source.metadata.id}@${source.version}"
+        InitialCut  -> s"${source.metadata.id}@${source.version}",
+        EmptyStart  -> "true"
       )
     } else {
       val log  = logFor(spark, target)
@@ -296,8 +298,8 @@ private[commands] object PublishedTable {
         require(
           creating && !first && !props.contains(Prior) && props.get(InitialCut).contains(s"$owner@${source.version}") &&
             !MvCatalog.relationExists(spark, sqlIdent(target)) &&
-            ReservedCreate.emptyTarget(spark, log.dataPath),
-          s"Missing publication destination $target"
+            ReservedCreate.uncommittedTarget(spark, log.dataPath, allowData = props.get(EmptyStart).contains("true")),
+          s"Missing publication destination $target at $path"
         )
       } else {
         require(retake || head.metadata.id == props(Destination), "Published table changed Delta identity")
@@ -339,7 +341,7 @@ private[commands] object PublishedTable {
       if (enabling) {
         require(!fresh, "Complete the original publication before enabling replacement")
         OpenIvmStateSync.checkWriter(spark)
-        MvCatalog.updateProperties(spark, meta.name, props - InitialCut)
+        MvCatalog.updateProperties(spark, meta.name, props - InitialCut - EmptyStart)
         OpenIvmStateSync.backupNow(spark)
         return
       }
@@ -410,8 +412,8 @@ private[commands] object PublishedTable {
         requireExists = true,
         expectedTableId = Some(meta.properties(Destination))
       )
-      if (replaces(props) && props.contains(InitialCut)) {
-        MvCatalog.updateProperties(spark, meta.name, meta.properties - InitialCut)
+      if (props.contains(InitialCut) && (replaces(props) || props.contains(EmptyStart))) {
+        MvCatalog.updateProperties(spark, meta.name, meta.properties - InitialCut - EmptyStart)
         OpenIvmStateSync.backupNow(spark)
       }
     }

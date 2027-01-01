@@ -132,7 +132,7 @@ private[commands] object ReservedCreate {
   }
 
   // Delta creates its empty log scaffold before any data. Only a reserved retry can also leave Parquet in place.
-  private def uncommittedTarget(spark: SparkSession, root: Path, allowData: Boolean): Boolean = {
+  def uncommittedTarget(spark: SparkSession, root: Path, allowData: Boolean): Boolean = {
     val fs                       = root.getFileSystem(spark.sessionState.newHadoopConf())
     def dir(path: Path): Boolean = fs.getFileLinkStatus(path).isDirectory && !fs.getFileLinkStatus(path).isSymlink
     def data(path: Path): Boolean = {
