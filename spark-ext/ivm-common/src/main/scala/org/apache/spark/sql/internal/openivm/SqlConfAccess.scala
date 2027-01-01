@@ -7,11 +7,13 @@ import scala.jdk.CollectionConverters._
 
 /** Unlike getAllDefinedConfs, use typed defaults and include internal entries. */
 object SqlConfAccess {
-  def effective(conf: SQLConf): Map[String, String] = {
+  def effective(conf: SQLConf, defaults: Option[String => Boolean] = None): Map[String, String] = {
     // Lazily registered internal flags must match their earlier absence at the declared default.
     def value[T](entry: ConfigEntry[T]): Option[String] = {
       val current = conf.getConf(entry)
-      if (!entry.isPublic && entry.defaultValue.contains(current)) None
+      if (defaults.fold(!entry.isPublic && entry.defaultValue.contains(current))(include =>
+          !conf.getAllConfs.contains(entry.key) && !include(entry.key)
+        )) None
       else Option(entry.stringConverter(current))
     }
     val entries = SQLConf.getConfigEntries().asScala.iterator.filter(_.key.startsWith("spark.sql.")).toVector

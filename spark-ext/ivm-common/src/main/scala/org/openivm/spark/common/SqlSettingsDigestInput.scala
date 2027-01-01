@@ -23,7 +23,7 @@ import org.apache.spark.sql.types.ObjectType
 
 import java.util.Locale
 
-/** Every SQL setting of a session, defaulted or set, as persisted-state digests hash it. */
+/** Semantic SQL settings, and the historical inputs needed to verify older persisted digests. */
 private[spark] object SqlSettingsDigestInput {
 
   // Spark marks a SQLConf loaded before it finishes registering optional Hive defaults.
@@ -64,7 +64,11 @@ private[spark] object SqlSettingsDigestInput {
     complete(spark) -- ignored - Placement
 
   /** Restore the inherited projection cap before reading typed defaults and their fallbacks. */
-  def effective(spark: SparkSession, ignored: Set[String]): Map[String, String] = {
+  def effective(
+      spark: SparkSession,
+      ignored: Set[String],
+      defaults: Option[String => Boolean] = None
+  ): Map[String, String] = {
     val inherited = complete(spark)
     val conf      = spark.sessionState.conf
     val settings = inherited.get(FeatureGate.ProjectionCandidateLimitInheritedKey).fold(conf) { _ =>
@@ -73,7 +77,32 @@ private[spark] object SqlSettingsDigestInput {
       inherited.get(key).fold(copy.unsetConf(key))(copy.setConfString(key, _))
       copy
     }
-    SqlConfAccess.effective(settings) -- ignored - Placement - FeatureGate.TextScanGuardScopeKey
+    SqlConfAccess.effective(settings, defaults) -- ignored - Placement - FeatureGate.TextScanGuardScopeKey
+  }
+
+  private val SemanticDefaults = Seq(
+    "ansi.", "legacy.", "parser.", "datetime.", "decimalOperations.", "session.timeZone", "caseSensitive",
+    "storeAssignmentPolicy", "mapKeyDedupPolicy", "collation.", "defaultCollation", "timestampType",
+    "binaryOutputStyle", "files.ignore", "csv.", "json.", "parquet.", "orc.", "avro.", "xml.",
+    "charAsVarchar", "readSideCharPadding", "groupBy", "pivot", "lateralColumnAlias."
+  ).map("spark.sql." + _)
+  private val PhysicalPrefixes = Seq(
+    "adaptive.", "optimizer.", "ui.", "streaming.", "trident.", "gluten.", "vorder.", "parquet.vorder."
+  ).map("spark.sql." + _)
+  private val PhysicalKeys = Set(
+    "spark.sql.extensions", "spark.sql.shuffle.partitions", "spark.sql.autoBroadcastJoinThreshold",
+    "spark.sql.files.openCostInBytes", "spark.sql.files.maxPartitionBytes", "spark.sql.files.minPartitionNum",
+    "spark.sql.files.maxPartitionNum", "spark.sql.files.maxRecordsPerFile",
+    FeatureGate.ProjectionCandidateLimitSparkKey
+  )
+
+  /** Explicit settings remain conservative; only row-affecting defaults belong to the new contract. */
+  def semantic(spark: SparkSession, ignored: Set[String] = Set.empty): Map[String, String] = {
+    val input = effective(spark, ignored, Some(key => SemanticDefaults.exists(key.startsWith)))
+      .filterNot { case (key, _) => PhysicalKeys(key) || PhysicalPrefixes.exists(key.startsWith) }
+    LazyDefaults.foldLeft(input) { case (all, (line, key, default)) =>
+      if (spark.version.startsWith(line) && !ignored(key) && !all.contains(key)) all.updated(key, default) else all
+    }
   }
 
   /** The settings of `spark`, with the projection-candidate cap a REFRESH clone injected replaced by the

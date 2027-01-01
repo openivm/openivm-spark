@@ -1,5 +1,7 @@
 package org.openivm.spark.commands
 
+import org.openivm.spark.common.SparkRelease
+
 import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.delta.DeltaLog
 import scala.util.control.NonFatal
@@ -533,7 +535,7 @@ private[commands] object RangeAggregateState extends org.apache.spark.internal.L
       )
     ) return None
     val settings = Seq(
-      spark.version,
+      SparkRelease(spark.version),
       conf.ansiEnabled.toString,
       conf.caseSensitiveAnalysis.toString,
       conf.sessionLocalTimeZone,

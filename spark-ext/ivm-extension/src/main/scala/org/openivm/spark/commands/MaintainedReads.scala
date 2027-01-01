@@ -1,5 +1,7 @@
 package org.openivm.spark.commands
 
+import org.openivm.spark.common.SparkRelease
+
 import com.fasterxml.jackson.databind.node.ArrayNode
 import org.apache.hadoop.fs.{FileSystem, Path}
 import org.apache.spark.internal.Logging
@@ -816,7 +818,7 @@ private[commands] object MaintainedReads extends Logging {
         index.toString,
         summary.input
       ) ++ content(summary) ++ read ++ baselines(meta, inputs) ++ Seq(
-        spark.version,
+        SparkRelease(spark.version),
         conf.ansiEnabled.toString,
         conf.caseSensitiveAnalysis.toString,
         conf.sessionLocalTimeZone,
