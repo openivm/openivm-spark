@@ -109,6 +109,7 @@ class SkipListedDuplicateRecoverySpec extends IvmParitySpecBase("skip-listed-dup
     val src  = "sldr_first_src"
     sql(s"CREATE TABLE $src (k INT) USING DELTA")
     sql(s"INSERT INTO $src VALUES (7), (7)")
+    OpenIvmStateSync.backupNow(spark)
     val warehouse = new Path(spark.conf.get("spark.sql.warehouse.dir"))
     val conf      = spark.sessionState.newHadoopConf()
     val fs        = warehouse.getFileSystem(conf)
@@ -128,7 +129,8 @@ class SkipListedDuplicateRecoverySpec extends IvmParitySpecBase("skip-listed-dup
     FileUtil.copy(fs, orphan.getPath, fs, foreign, false, false, conf) shouldBe true
     def bytes(p: Path): Seq[Byte] = {
       val in = fs.open(p)
-      try org.apache.commons.io.IOUtils.toByteArray(in).toSeq finally in.close()
+      try org.apache.commons.io.IOUtils.toByteArray(in).toSeq
+      finally in.close()
     }
     val original = bytes(foreign)
     newDriver()
@@ -144,7 +146,6 @@ class SkipListedDuplicateRecoverySpec extends IvmParitySpecBase("skip-listed-dup
     val saved = new Path(warehouse, s"$view-saved")
     val loss  = new IOException("driver lost immediately after retry committed version zero")
     CommandConcurrencyInjection.withAfterCreateDataWrite {
-      OpenIvmStateSync.backupNow(spark)
       fs.rename(dest, saved) shouldBe true
       throw loss
     } {

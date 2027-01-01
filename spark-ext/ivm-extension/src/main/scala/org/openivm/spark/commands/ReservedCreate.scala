@@ -112,15 +112,16 @@ private[commands] object ReservedCreate {
       else if (!status.isDirectory) status.isFile && path.getName.endsWith(".parquet")
       else
         !path.getName.startsWith(".") && (!path.getName.startsWith("_") || path.getName.contains("=")) &&
-          fs.listStatus(path).forall(s => data(s.getPath))
+        fs.listStatus(path).forall(s => data(s.getPath))
     }
     !fs.exists(root) || (dir(root) && fs.listStatus(root).forall { entry =>
       val log = entry.getPath
       if (log.getName != "_delta_log") allowData && data(log)
-      else dir(log) && fs.listStatus(log).forall { child =>
-        val path = child.getPath
-        Set("_commits", "_staged_commits")(path.getName) && dir(path) && fs.listStatus(path).isEmpty
-      }
+      else
+        dir(log) && fs.listStatus(log).forall { child =>
+          val path = child.getPath
+          Set("_commits", "_staged_commits")(path.getName) && dir(path) && fs.listStatus(path).isEmpty
+        }
     })
   }
 
@@ -137,7 +138,9 @@ private[commands] object ReservedCreate {
 
   private def matches(spark: SparkSession, marker: Path, expected: Array[Byte]): Boolean = {
     val fs = marker.getFileSystem(spark.sessionState.newHadoopConf())
-    if (!fs.exists(marker) || !fs.getFileLinkStatus(marker).isFile || fs.getFileStatus(marker).getLen != expected.length)
+    if (
+      !fs.exists(marker) || !fs.getFileLinkStatus(marker).isFile || fs.getFileStatus(marker).getLen != expected.length
+    )
       false
     else {
       val in = fs.open(marker)
@@ -171,7 +174,8 @@ private[commands] object ReservedCreate {
     )
     val marker   = attempt(spark, name, path)
     val markerFs = marker.getFileSystem(spark.sessionState.newHadoopConf())
-    if (!markerFs.exists(marker)) StreamingTableMetadata.writeNewAtomically(markerFs, marker, declaration.getBytes(UTF_8))
+    if (!markerFs.exists(marker))
+      StreamingTableMetadata.writeNewAtomically(markerFs, marker, declaration.getBytes(UTF_8))
     val token    = properties(CreateCommitReceipt.TokenKey)
     val id       = UUID.randomUUID().toString
     val intent   = receipt(spark, path, token)
