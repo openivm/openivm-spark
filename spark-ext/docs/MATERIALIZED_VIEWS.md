@@ -178,6 +178,12 @@ is reused or published.
 A downstream `INCREMENTAL STRICT` view can consume a public table's ordinary
 overwrite-mode writes (including `INSERT OVERWRITE`) from a verified Delta
 change feed. A receipt-only publication has no row changes. The public table
+can be published again without invalidating the consumer's maintained state:
+the six `openivm.publication.*` receipt fields (`generation`, `version`,
+`commit`, `refreshId`, `originalVersion`, and `reason`) do not change its read
+contract. This includes range aggregates and publications that arrive after a
+refresh has collected its source cut; that refresh keeps the collected cut
+and leaves the later rows for its next run. The public table
 must keep its registered identity and compatible metadata, and its complete
 feed must be readable from the consumer's acknowledged version. This does
 not change `skipChangeCommits` or treat a dropped and recreated table as the

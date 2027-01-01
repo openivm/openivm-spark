@@ -1,0 +1,197 @@
+package org.openivm.spark.commands
+
+import java.time.Instant
+
+import org.apache.spark.sql.SaveMode
+import org.apache.spark.sql.delta.DeltaOperations
+import org.openivm.spark.common.{
+  CdfChangeBatch,
+  ChangeWatermark,
+  DeltaTableVersion,
+  FeatureGate,
+  MvCatalog,
+  MvMetadata,
+  RefreshProfileCatalog
+}
+import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
+
+class PublishedSourceStateCdfSpec extends IvmParitySpecBase("published-source-state") with CdfMode {
+  override protected def extraSparkConf: Map[String, String] = Map(
+    FeatureGate.ProfileRefreshKey                 -> "true",
+    FeatureGate.StateSyncAsyncEnabledKey          -> "false",
+    FeatureGate.WindowSinglePassReplaceEnabledKey -> "true",
+    FeatureGate.GroupedWindowStateEnabledKey      -> "true",
+    "spark.sql.session.timeZone"                  -> "UTC"
+  )
+
+  private val hash  = "0123456789abcdef0123456789abcdef"
+  private val start = Instant.parse("2026-03-06T10:00:00Z")
+
+  private def meta(view: String): MvMetadata =
+    MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(view)).get
+
+  private def create(view: String, query: String): Unit = {
+    sql(
+      s"CREATE MATERIALIZED VIEW $view TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}'='$hash') " +
+        s"REFRESH POLICY INCREMENTAL STRICT AS $query"
+    ).collect()
+    ()
+  }
+
+  private def refresh(view: String): String =
+    sql(s"REFRESH MATERIALIZED VIEW $view EXPECT QUERY HASH '$hash' IF EXISTS").head().getAs[String]("outcome")
+
+  private def steps(view: String, step: String): Int =
+    RefreshProfileCatalog.scanAll(spark).count(r => r.viewName.split('.').last == view && r.stepName == step)
+
+  it("keeps every state kind incremental across receipt-only, insert, mutation and new-generation publications") {
+    sql("CREATE TABLE pss_input (k STRING, a INT, b INT, v BIGINT) USING DELTA")
+    sql("CREATE TABLE pss_entries (k STRING, label STRING) USING DELTA")
+    sql("INSERT INTO pss_input VALUES ('a',1,3,10),('a',2,4,20),('b',1,2,30)")
+    sql("INSERT INTO pss_entries VALUES ('a','one'),('b','two'),('c','three'),('d','four'),('e','five')")
+    val publisher =
+      "CREATE MATERIALIZED VIEW pss_publisher " +
+        "TBLPROPERTIES ('openivm.publish.table'='pss_public','openivm.publish.replace'='true') " +
+        "REFRESH POLICY INCREMENTAL STRICT AS SELECT k,a,b,v FROM pss_input"
+    sql(publisher)
+    sql("ALTER TABLE pss_public SET TBLPROPERTIES ('delta.enableChangeDataFeed'='true')")
+    val ranges = """
+      |WITH marks AS (
+      | SELECT k,a AS pos,1 AS sign FROM pss_public
+      | UNION ALL SELECT k,b+1 AS pos,-1 AS sign FROM pss_public
+      |), totals AS (
+      | SELECT k,pos,SUM(sign) AS change FROM marks GROUP BY k,pos
+      |), population AS (
+      | SELECT k,COUNT(*) AS n FROM pss_entries GROUP BY k
+      |)
+      |SELECT t.k,t.pos,p.n,SUM(change) OVER (
+      | PARTITION BY t.k ORDER BY t.pos,p.n ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+      |) AS active FROM totals t LEFT JOIN population p ON t.k <=> p.k
+      |""".stripMargin
+    val queries = Seq(
+      "range" -> s"SELECT pos,SUM(n) AS listed,SUM(active) AS live,CURRENT_TIMESTAMP() AS as_of FROM ($ranges) r GROUP BY pos",
+      "window" -> "SELECT k,a,b,v,ROW_NUMBER() OVER (PARTITION BY k ORDER BY a,b,v) AS rn FROM pss_public",
+      "ranked" -> ("SELECT k,n,d,RANK() OVER (ORDER BY n DESC,k) AS ranking FROM " +
+        "(SELECT k,COUNT(*) AS n,COUNT(DISTINCT v) AS d FROM pss_public GROUP BY k)"),
+      "clocked"  -> "SELECT k,SUM(v) AS total,COUNT(*) AS n,CURRENT_TIMESTAMP() AS as_of FROM pss_public GROUP BY k",
+      "distinct" -> "SELECT DISTINCT k FROM pss_public",
+      "join"     -> "SELECT p.k,p.a,p.b,p.v,e.label FROM pss_public p LEFT JOIN pss_entries e ON p.k=e.k"
+    )
+    EvaluationClock.withFixedClock(start) {
+      queries.foreach { case (kind, query) => create(s"pss_$kind", query) }
+    }
+    meta("pss_range").properties should contain key (RangeAggregateState.Property)
+    def consume(tick: Long, changed: Boolean): Unit = {
+      val at = start.plusSeconds(tick)
+      queries.foreach { case (kind, query) =>
+        withClue(s"$kind, publication $tick: ") {
+          val outcome = EvaluationClock.withFixedClock(at)(refresh(s"pss_$kind"))
+          if (changed) outcome shouldBe "incremental_executed"
+          else Set("incremental_executed", "no_pending_deltas", "noop_fast_exit") should contain(outcome)
+          assertMvCorrect(s"pss_$kind", query.replace("CURRENT_TIMESTAMP()", s"TIMESTAMP '$at'"))
+        }
+      }
+      steps("pss_range", "range_input_groups_rebaseline") shouldBe 0
+    }
+    val publicLog = DeltaTableVersion.deltaLogOption(spark, "pss_public").get
+    val original  = publicLog.update()
+    refreshMv("pss_publisher")
+    publicLog.update().version should be > original.version
+    consume(1, changed = false)
+    val applied      = steps("pss_range", "range_input_groups_apply")
+    val beforeInsert = publicLog.update().version
+    sql("INSERT INTO pss_input VALUES ('a',5,7,40),('c',1,2,50)")
+    refreshMv("pss_publisher")
+    val appended = publicLog.update()
+    val schema   = spark.table("pss_public").schema
+    val source = CdfCreateSnapshots.Source(
+      "default.pss_public",
+      publicLog.dataPath.toString,
+      appended.metadata.id,
+      appended.version,
+      schema,
+      tracked = true
+    )
+    val rangeInput = RangeAggregateState.Input(
+      source,
+      Vector(RangeAggregateState.Key(schema.fieldIndex("k")), RangeAggregateState.Key(schema.fieldIndex("a"))),
+      Vector(
+        RangeAggregateState.Key(schema.fieldIndex("k")),
+        RangeAggregateState.Key(schema.fieldIndex("b"), plusOne = true)
+      )
+    )
+    val inserted = rangeInput
+      .changes(
+        spark,
+        CdfChangeBatch(source.name, beforeInsert, appended.version),
+        Some(Set("k", "a", "b"))
+      )
+      .select("k", "a", "b", "_change_type")
+    val expectedInserts = spark.sql(
+      "SELECT * FROM VALUES ('a',5,7,'insert'),('c',1,2,'insert') AS t(k,a,b,kind)"
+    )
+    inserted.exceptAll(expectedInserts).count() shouldBe 0L
+    expectedInserts.exceptAll(inserted).count() shouldBe 0L
+    consume(2, changed = true)
+    steps("pss_range", "range_input_groups_apply") shouldBe applied + 1
+    sql("UPDATE pss_input SET a=0,v=11 WHERE k='a' AND a=1")
+    sql("DELETE FROM pss_input WHERE k='b'")
+    sql("INSERT INTO pss_input VALUES ('d',2,3,60)")
+    refreshMv("pss_publisher")
+    consume(3, changed = true)
+    steps("pss_range", "range_input_groups_apply") shouldBe applied + 2
+    val generation = publicLog.update().metadata.configuration("openivm.publication.generation")
+    sql("DROP MATERIALIZED VIEW pss_publisher")
+    sql(publisher)
+    publicLog.update().metadata.id shouldBe original.metadata.id
+    publicLog.update().metadata.configuration("openivm.publication.generation") should not be generation
+    consume(4, changed = false)
+    sql("INSERT INTO pss_input VALUES ('e',1,2,70)")
+    refreshMv("pss_publisher")
+    consume(5, changed = true)
+  }
+
+  it("pins the collected source cut when a later publication appends rows and changes its receipt") {
+    val source = "pss_late_source"
+    val view   = "pss_late_view"
+    sql(s"CREATE TABLE $source (k STRING,v BIGINT) USING DELTA")
+    sql(s"INSERT INTO $source VALUES ('a',10)")
+    val query = s"SELECT k,SUM(v) AS total,CURRENT_TIMESTAMP() AS as_of FROM $source GROUP BY k"
+    EvaluationClock.withFixedClock(start)(create(view, query))
+    sql(s"INSERT INTO $source VALUES ('b',20)")
+    val log       = DeltaTableVersion.deltaLogOption(spark, source).get
+    val collected = log.update().version
+    var fired     = false
+    val at        = start.plusSeconds(1)
+    val result = EvaluationClock.withFixedClock(at) {
+      CommandConcurrencyInjection.withAfterRefreshCollect {
+        if (!fired) {
+          fired = true
+          val txn = log.startTransaction(None, None)
+          txn.updateMetadata(
+            txn.metadata.copy(configuration =
+              txn.metadata.configuration ++ Map(
+                "openivm.publication.generation" -> "next-generation",
+                "openivm.publication.commit"     -> (collected + 1).toString,
+                "openivm.publication.refreshId"  -> "late-publication"
+              )
+            )
+          )
+          val rows = spark.sql("SELECT 'c' AS k,CAST(30 AS BIGINT) AS v")
+          txn.commit(txn.writeFiles(rows), DeltaOperations.Write(SaveMode.Append))
+        }
+      }(refresh(view))
+    }
+    fired shouldBe true
+    result shouldBe "incremental_executed"
+    meta(view).changeWatermarks(s"default.$source") shouldBe ChangeWatermark.DeltaVersion(collected)
+    assertMvCorrect(
+      view,
+      query
+        .replace(source, s"$source VERSION AS OF $collected")
+        .replace("CURRENT_TIMESTAMP()", s"TIMESTAMP '$at'")
+    )
+    EvaluationClock.withFixedClock(at)(refresh(view)) shouldBe "incremental_executed"
+    assertMvCorrect(view, query.replace("CURRENT_TIMESTAMP()", s"TIMESTAMP '$at'"))
+  }
+}
