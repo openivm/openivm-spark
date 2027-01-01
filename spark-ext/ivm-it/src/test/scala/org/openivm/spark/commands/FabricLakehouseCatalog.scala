@@ -74,13 +74,14 @@ object FabricLakehouseCatalog {
   private final class Aliasing(delegate: ExternalCatalog) extends InvocationHandler {
     @volatile var listed = Map.empty[String, String]
 
-    val internal  = new ConcurrentHashMap[String, String]()
-    val managed   = ConcurrentHashMap.newKeySet[String]()
-    val refused   = new AtomicLong()
-    val misses    = new ConcurrentHashMap[String, AtomicLong]()
-    val missed    = new ConcurrentHashMap[String, AtomicLong]()
-    val moments   = new ConcurrentHashMap[String, Seq[StackTraceElement] => Boolean]()
-    val relocated = new ConcurrentHashMap[String, String]()
+    val internal         = new ConcurrentHashMap[String, String]()
+    val managed          = ConcurrentHashMap.newKeySet[String]()
+    val refused          = new AtomicLong()
+    val refusedDatabases = new AtomicLong()
+    val misses           = new ConcurrentHashMap[String, AtomicLong]()
+    val missed           = new ConcurrentHashMap[String, AtomicLong]()
+    val moments          = new ConcurrentHashMap[String, Seq[StackTraceElement] => Boolean]()
+    val relocated        = new ConcurrentHashMap[String, String]()
 
     // Whether OpenIVM is asking the catalog, through `DESCRIBE SCHEMA`, where a schema is.
     private def locating: Boolean =
@@ -147,12 +148,13 @@ object FabricLakehouseCatalog {
       Option(args).flatMap(_.headOption).flatMap(spelled).filter(_ => directLookup).foreach { name =>
         throw (
           // A database lookup fails decoding the name (Fabric run 17), a lookup in a database parsing it (#430).
-          if (method.getName == "getDatabase" || method.getName == "databaseExists")
+          if (method.getName == "getDatabase" || method.getName == "databaseExists") {
+            refusedDatabases.incrementAndGet()
             new RuntimeException(
               s"Failed to decode multipart name: '$name'. Cause: com.google.common.io.BaseEncoding$$DecodingException: " +
                 s"Invalid input length ${name.length}"
             )
-          else {
+          } else {
             refused.incrementAndGet()
             new InvalidSchemaException(s"Missing namespace parts in non-system context: $name")
           }
@@ -196,6 +198,8 @@ object FabricLakehouseCatalog {
 
   /** How many direct lookups of a relation by a schema's own name the lakehouse refused so far, in every session. */
   def refusedRelationLookups(spark: SparkSession): Long = aliasing(spark).refused.get
+
+  def refusedDatabaseLookups(spark: SparkSession): Long = aliasing(spark).refusedDatabases.get
 
   /** Makes the next `times` lookups OpenIVM makes of where `schema` is find it missing, as a lakehouse catalog does for
     * a moment; zero ends that.

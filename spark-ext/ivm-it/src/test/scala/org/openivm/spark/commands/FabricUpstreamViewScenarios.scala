@@ -3,7 +3,13 @@ package org.openivm.spark.commands
 import java.io.File
 
 import org.apache.spark.sql.catalyst.TableIdentifier
-import org.openivm.spark.common.{FeatureGate, MvCatalog, OpenIvmOrphanedRegistrationException}
+import org.openivm.spark.common.{
+  DeltaTableVersion,
+  FeatureGate,
+  MvCatalog,
+  OpenIvmOrphanedRegistrationException,
+  SessionCatalogLookup
+}
 import org.openivm.spark.parity.base.{IvmParityMode, IvmParitySpecBase}
 
 /** Fabric (#430). A lakehouse resolves a schema's own name, such as `dbo`, only in SQL, and refuses it in a direct
@@ -144,7 +150,8 @@ abstract class FabricUpstreamViewScenarios extends IvmParitySpecBase("fabric-ups
   it("asks a lakehouse under a schema's own name once per session, not on every view over another view") {
     internal
     chain("fuv_e")
-    sql(s"CREATE MATERIALIZED VIEW dbo.fuv_e_top $props AS ${large("dbo.fuv_e_sum", 25)}")
+    val published = props.stripSuffix(")") + ",'openivm.publish.table'='fuv_e_public')"
+    sql(s"CREATE MATERIALIZED VIEW dbo.fuv_e_top $published AS ${large("dbo.fuv_e_sum", 25)}")
     val session = spark.newSession()
     def refused(): Long = {
       val before = FabricLakehouseCatalog.refusedRelationLookups(spark)
@@ -159,5 +166,20 @@ abstract class FabricUpstreamViewScenarios extends IvmParitySpecBase("fabric-ups
     refused() shouldBe 0L
     exact("fuv_e")
     assertMvCorrect("dbo.fuv_e_top", large(s"(${sums("dbo.fuv_e_src")})", 25))
+    assertMvCorrect("dbo.fuv_e_public", large(s"(${sums("dbo.fuv_e_src")})", 25))
+    val publishedId = TableIdentifier("fuv_e_public", Some("dbo"))
+    val location    = SessionCatalogLookup.getTableMetadata(session, publishedId).location.toString
+    val tableId     = DeltaTableVersion.registeredDeltaLogOption(session, "dbo.fuv_e_public").get.update().metadata.id
+    val before      = FabricLakehouseCatalog.refusedDatabaseLookups(spark)
+    Seq(true, false).foreach { required =>
+      MvCommandHelper.validateCatalogRegistration(
+        session,
+        publishedId,
+        location,
+        requireExists = required,
+        expectedTableId = Some(tableId)
+      ) shouldBe true
+    }
+    FabricLakehouseCatalog.refusedDatabaseLookups(spark) shouldBe before
   }
 }
