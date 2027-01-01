@@ -167,6 +167,12 @@ private[spark] object StreamingDependencyWitness extends Logging {
     )
   }
 
+  /** A foreign replacement can retire only a generation with a complete, empty incoming-edge witness. */
+  def requireUnreadGeneration(spark: SparkSession, path: String, deltaId: String): Unit = {
+    requireNativeGeneration(spark, path, deltaId)
+    verifyMarkers(spark, path, path, deltaId, Set.empty, Set.empty, complete = true)
+  }
+
   /** Keep old incoming-edge proofs until those readers are dropped. New children register only in the live directory. */
   def installReplacement(spark: SparkSession, path: String, oldId: String, stage: String, id: String): Unit =
     if (configured(spark)) {

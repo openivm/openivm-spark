@@ -4412,9 +4412,22 @@ behind a backing table, the refusal names `DROP MATERIALIZED VIEW` and
 `CREATE`. While its public view still reads that backing table at the view's
 location, the DROP removes the table that replaced it with the view, whether
 the view was created with a database or without one, and `CREATE` rebuilds it.
-A view that is its own table keeps that table on DROP, because it may now be
-another model's, as a dbt `table` materialization leaves it: drop the table and
-remove its data before you `CREATE` the view again.
+For a same-name, table-shaped MV replaced by another writer, `CREATE MATERIALIZED
+VIEW` can re-upgrade directly, whether the foreign Delta table is still registered
+or an external `DROP TABLE` removed only its catalog entry. It requires a different
+Delta UUID without OpenIVM ownership properties, or complete same-UUID history
+showing a foreign `REPLACE TABLE` after the recorded owned version. A missing
+relation alone, missing history, or still-owned data never authorizes retirement.
+The old registration survives staging; only its state is retired when the normal
+plain-table replacement journal publishes. Foreign rows remain unchanged until
+that replacement commits, and a retry resumes the journal after a crash. Upstream
+stream checkpoints are preserved. Existing readers are not cascaded: like a first
+plain-table upgrade, they prevent takeover; state-sync dependency witnesses must
+also prove that no readers were omitted. A refusal supplies an executable
+`CREATE MATERIALIZED VIEW ...__recovered` declaration to build independently from
+current inputs while preserving the original registration and rows, rather than
+suggesting an unsafe `DROP ... CASCADE`. This does not adopt a publisher's distinct
+destination table.
 
 An application that sets no `spark.openivm.stateSync.uri` keeps the state of a
 view outside every lakehouse only on its driver. A new driver finds such a

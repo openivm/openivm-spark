@@ -5060,6 +5060,11 @@ case class CreateMaterializedViewCommand(
       ).run(spark)
     if (refreshExisting.isDefined && MvCatalog.relationExists(spark, MvCommandHelper.sqlIdent(name)))
       throw new IllegalStateException(s"CREATE OR REFRESH refuses unowned relation $name")
+    if (replacing.isEmpty && refreshExisting.isEmpty) {
+      StaleMaterializedRegistration.intent(spark, name).foreach { intent =>
+        return copy(orReplace = false, replacing = Some(intent)).run(spark)
+      }
+    }
     if (orReplace) {
       requireDistinctFeedsBeforeCatalog(spark)
       MaterializedViewReplacement.run(spark, this)
@@ -5516,15 +5521,27 @@ case class CreateMaterializedViewCommand(
     }
 
     // Existence guard
-    var readerRebuild = false
+    var readerRebuild    = false
+    var foreignRecovered = false
     val replaced = profile.timeStep("create_catalog_lookup") {
       val found = MvCatalog.lookupForRelation(spark, name)
+      foreignRecovered = found.exists(meta =>
+        meta.properties.contains(StaleMaterializedRegistration.Previous) &&
+          meta.properties.contains(MaterializedViewReplacement.JournalKey)
+      )
       val live = if (refreshExisting.isDefined) {
         MaterializedViewReplacement.requireNoPendingSwap(spark, name, found)
         found
       } else MaterializedViewReplacement.recoverHeld(spark, name, found)
-      live.map(MaterializedViewLifecycle.requireAttached(spark, name, _))
+      if (
+        replacing.flatMap(_.plainTarget).isDefined &&
+        live.exists(meta => StaleMaterializedRegistration.proven(spark, meta))
+      ) None
+      else live.map(MaterializedViewLifecycle.requireAttached(spark, name, _))
     } match {
+      case Some(meta) if foreignRecovered && replacing.isEmpty =>
+        MaterializedViewReplacement.requireEquivalent(spark, this, meta)
+        return alreadyExists(spark, meta, profile)
       case Some(meta) if replacing.isDefined =>
         readerRebuild = ReaderReplacement.admits(spark, this, meta)
         if (
@@ -5638,7 +5655,8 @@ case class CreateMaterializedViewCommand(
     val replacingTarget = replaced.isDefined || plainTarget.isDefined
     plainTarget.foreach { expected =>
       require(
-        replaced.isEmpty && archived.isEmpty && managedParents.isEmpty &&
+        replaced.isEmpty && archived.isEmpty &&
+          (managedParents.isEmpty || StaleMaterializedRegistration.registration(spark, name).isDefined) &&
           lockedReplacedPath
             .contains(expected.path) && MaterializedViewReplacement.plainTarget(spark, name) == expected,
         "Plain replacement target or its ownership changed during admission"
@@ -24139,6 +24157,20 @@ private[spark] object MaterializedViewLifecycle extends org.apache.spark.interna
       meta.properties
         .get(MvMetadata.TargetDeltaTableIdKey)
         .foreach(CreatePublicationLedger.forget(spark, meta.location, _))
+    retireState(spark, name, meta, operationId, onCatalogRemoved, cascadeRoot)
+  }
+
+  private[commands] def retireState(
+      spark: SparkSession,
+      name: TableIdentifier,
+      meta: MvMetadata,
+      operationId: String,
+      onCatalogRemoved: () => Unit = () => (),
+      cascadeRoot: Option[String] = None,
+      keepRegistration: Boolean = false
+  ): Unit = {
+    import MvCommandHelper._
+    val viewName = metaName(name)
     RangeAggregateState.retireStored(spark, meta)
     MaintainedReads.retire(spark, meta.location)
     val mvQual  = metaName(meta.name)
@@ -24224,19 +24256,21 @@ private[spark] object MaterializedViewLifecycle extends org.apache.spark.interna
 
     org.openivm.spark.streaming.StreamingDependencyWitness.retireMaterializedEdges(spark, meta)
     MaterializedDropPolicy.retire(spark, meta.name, cascadeRoot, operationId)
-    MvCatalog.removeStored(spark, meta.name)
+    if (!keepRegistration) MvCatalog.removeStored(spark, meta.name)
     forgetDeletion(spark, meta)
     StagingCatalog.retireCompletedRefresh(spark, mvQual)
-    onCatalogRemoved()
-    OpenIvmInsightEvents.action(
-      spark,
-      operationId,
-      viewName,
-      org.openivm.spark.insights.OpenIvmInsightsContract.Operation.Drop,
-      stage = "catalog_metadata_cleanup",
-      code = org.openivm.spark.insights.OpenIvmInsightsContract.Code.CatalogEntryRemoved,
-      message = "Removed the OpenIVM catalog entry."
-    )
+    if (!keepRegistration) {
+      onCatalogRemoved()
+      OpenIvmInsightEvents.action(
+        spark,
+        operationId,
+        viewName,
+        org.openivm.spark.insights.OpenIvmInsightsContract.Operation.Drop,
+        stage = "catalog_metadata_cleanup",
+        code = org.openivm.spark.insights.OpenIvmInsightsContract.Code.CatalogEntryRemoved,
+        message = "Removed the OpenIVM catalog entry."
+      )
+    }
   }
 }
 
