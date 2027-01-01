@@ -16715,7 +16715,14 @@ case class RefreshMaterializedViewCommand(
                   else None,
                 caseSensitive = spark.sessionState.conf.caseSensitiveAnalysis,
                 floatingColumns = projectionSchema.map(SparkRefreshRewriter.floatingColumns).getOrElse(Set.empty),
-                storedTypes = projectionSchema.map(SparkRefreshRewriter.storedNumericTypes).getOrElse(Map.empty)
+                storedTypes = projectionSchema.map(SparkRefreshRewriter.storedNumericTypes).getOrElse(Map.empty),
+                unorderableSourceColumns =
+                  if (!spark.version.startsWith("3.")) Map.empty
+                  else
+                    freshSchemas.flatMap { case (source, schema) =>
+                      val columns = schema.fields.filterNot(f => RowOrdering.isOrderable(f.dataType)).map(_.name).toSet
+                      if (columns.isEmpty) None else Some(source.split("\\.").last -> columns)
+                    }
               )
             }
           }

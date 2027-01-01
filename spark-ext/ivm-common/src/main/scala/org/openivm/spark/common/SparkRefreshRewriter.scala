@@ -5,8 +5,15 @@ import java.nio.charset.{CodingErrorAction, StandardCharsets}
 import java.security.MessageDigest
 
 import org.apache.spark.sql.catalyst.TableIdentifier
-import org.apache.spark.sql.catalyst.analysis.{Resolver, UnresolvedAttribute, UnresolvedFunction, UnresolvedRelation}
+import org.apache.spark.sql.catalyst.analysis.{
+  Resolver,
+  UnresolvedAlias,
+  UnresolvedAttribute,
+  UnresolvedFunction,
+  UnresolvedRelation
+}
 import org.apache.spark.sql.catalyst.expressions.{
+  Alias,
   And,
   CaseWhen,
   Cast,
@@ -101,6 +108,9 @@ object RewriteLineage {
 
   private[common] val callerPostProcessRule = RewriteRule("caller-post-process", "unidentified", Unknown)
 
+  private[common] val unorderableConsolidationRule =
+    RewriteRule("unorderable-source-consolidation", "1", Unknown)
+
   /** Default pre/post rewrite passes, the opaque caller hook and the passes after it, applied to each output. */
   val outputPipelineRules: Vector[RewriteRule] = Vector(
     RewriteRule("expand-source-select-star-except", "1", Unknown),
@@ -110,7 +120,8 @@ object RewriteLineage {
     RewriteRule("rewrite-recompute-exists-as-affected-keys-join", "1", Unknown),
     publishedSnapshotReuseRule,
     callerPostProcessRule,
-    RewriteRule("translate-star-exclusions", "1", Unknown)
+    RewriteRule("translate-star-exclusions", "1", Unknown),
+    unorderableConsolidationRule
   )
 
   final class Capture private[RewriteLineage] (
@@ -2081,7 +2092,8 @@ object SparkRefreshRewriter {
       caseSensitive: Boolean = false,
       sourceCurrentRelations: Map[String, String] = Map.empty,
       floatingColumns: Set[String] = Set.empty,
-      storedTypes: Map[String, DataType] = Map.empty
+      storedTypes: Map[String, DataType] = Map.empty,
+      unorderableSourceColumns: Map[String, Set[String]] = Map.empty
   ): RewrittenRefresh = {
     val _                      = sourceTempViews // reserved for future passes
     val materializeOldSnapshot = materializeUnpinnedOldSnapshot && mvVersionBeforeRefresh.isEmpty
@@ -2316,6 +2328,7 @@ object SparkRefreshRewriter {
       val finalStatements = withPublishedSnapshotReuse
         .map(postProcess)
         .map(StarExclusionSql.translate(_, sourceSchemas, sourceQualifiedNames, caseSensitive))
+        .map(withoutUnorderableConsolidation(_, unorderableSourceColumns, caseSensitive))
       lineageCapture match {
         case None =>
           RewrittenRefresh(
@@ -2327,9 +2340,11 @@ object SparkRefreshRewriter {
           val (passes, hooked) = RewriteLineage.outputPipelineRules.splitAt(
             RewriteLineage.outputPipelineRules.indexOf(RewriteLineage.callerPostProcessRule)
           )
-          val pipelineRules = passes.filter { rule =>
+          val pipelineRules = (passes.filter { rule =>
             reusePublishedSnapshotForCascade || rule != RewriteLineage.publishedSnapshotReuseRule
-          } ++ lineagePostProcessRules.getOrElse(hooked.take(1)) ++ hooked.drop(1)
+          } ++ lineagePostProcessRules.getOrElse(hooked.take(1)) ++ hooked.drop(1)).filter { rule =>
+            unorderableSourceColumns.nonEmpty || rule != RewriteLineage.unorderableConsolidationRule
+          }
           val outputs = pendingLineage.get.zipWithIndex.map { case (pending, outputIndex) =>
             RewriteLineage.OutputStatement(
               outputIndex,
@@ -3023,6 +3038,90 @@ object SparkRefreshRewriter {
             .map(part => s"`${part.replace("`", "``")}`")
             .mkString(".")
     }
+
+  // Consolidating signed source rows is optional: downstream operators consume their weights.
+  // Leave them separate when Spark cannot group the source value (including nested MAPs).
+  private def withoutUnorderableConsolidation(
+      sql: String,
+      unsupported: Map[String, Set[String]],
+      caseSensitive: Boolean
+  ): String = {
+    if (unsupported.isEmpty) return sql
+    def norm(name: String): String = if (caseSensitive) name else name.toLowerCase(java.util.Locale.ROOT)
+    def bare(expr: Expression): Expression = expr match {
+      case a: Alias           => a.child
+      case a: UnresolvedAlias => a.child
+      case other              => other
+    }
+    def relation(plan: LogicalPlan): Option[String] = plan match {
+      case r: UnresolvedRelation if r.multipartIdentifier.size == 1 => Some(norm(r.multipartIdentifier.head))
+      case f: Filter                                                => relation(f.child)
+      case _                                                        => None
+    }
+    type Origins = Map[String, (String, String)]
+    val inputs  = unsupported.map { case (source, columns) => norm(source) -> columns.map(norm) }
+    val origins = scala.collection.mutable.Map.empty[String, Origins]
+    val replacements = parseLeadingCtes(sql).flatMap { cte =>
+      val parsed = Try(CatalystSqlParser.parsePlan(cte.body)).toOption
+      val shape = parsed.flatMap {
+        case p: Project   => relation(p.child).map(_ -> p.projectList)
+        case a: Aggregate => relation(a.child).map(_ -> a.aggregateExpressions)
+        case _            => None
+      }
+      shape.flatMap { case (source, expressions) =>
+        def origin(expr: Expression): Option[(String, String)] = bare(expr) match {
+          case a: UnresolvedAttribute =>
+            val column = norm(a.nameParts.head)
+            val found = origins.get(source).flatMap(_.get(column)).orElse {
+              deltaSourceShortName(source).filter(s => inputs.contains(norm(s))).map(s => norm(s) -> column)
+            }
+            found.filter { case (input, name) => a.nameParts.size == 1 || inputs(input)(name) }
+          case other =>
+            other.children.flatMap(origin).find { case (input, name) => inputs(input)(name) }
+        }
+        val columns = parsedCteColumns(cte).map(norm)
+        if (columns.size != expressions.size || columns.distinct.size != columns.size) None
+        else {
+          origins(norm(cte.name)) = columns
+            .zip(expressions)
+            .flatMap { case (name, expr) =>
+              origin(expr).map(name -> _)
+            }
+            .toMap
+          parsed.collect { case a: Aggregate => a }.flatMap { aggregate =>
+            val keys = expressions.filter(e => bare(e).isInstanceOf[UnresolvedAttribute])
+            val sums = expressions.flatMap { expr =>
+              bare(expr) match {
+                case f: UnresolvedFunction
+                    if f.nameParts.map(_.toLowerCase(java.util.Locale.ROOT)) == Seq("sum") &&
+                      !f.isDistinct && f.filter.isEmpty && f.arguments.size == 1 &&
+                      origin(f.arguments.head).exists(_._2 == "openivm_multiplicity") =>
+                  Some(expr -> f.arguments.head)
+                case _ => None
+              }
+            }
+            val unsupportedKey = keys.flatMap(origin).exists { case (source, column) => inputs(source)(column) }
+            if (
+              !unsupportedKey || sums.size != 1 || keys.size + 1 != expressions.size ||
+              aggregate.groupingExpressions.toSet != keys.map(bare).toSet
+            ) None
+            else
+              for {
+                from  <- findTopLevelSqlKeyword(cte.body, 0, cte.body.length, "FROM")
+                group <- findTopLevelSqlKeyword(cte.body, from, cte.body.length, "GROUP")
+              } yield {
+                val (sum, weight) = sums.head
+                val selected = expressions.map { expr =>
+                  if (expr == sum) s"CAST(${weight.sql} AS BIGINT)" else bare(expr).sql
+                }
+                (cte.bodyStart, cte.bodyEnd, s"SELECT ${selected.mkString(", ")} ${cte.body.substring(from, group)}")
+              }
+          }
+        }
+      }
+    }
+    replaceSqlRanges(sql, replacements)
+  }
 
   private[common] def parseLeadingCtes(sql: String): Seq[ParsedCte] = {
     val withStart = findTopLevelSqlKeyword(sql, 0, sql.length, "WITH").getOrElse(return Seq.empty)

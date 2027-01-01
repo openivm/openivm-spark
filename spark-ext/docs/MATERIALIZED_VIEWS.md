@@ -3,6 +3,13 @@
 The bridge classifies materialized-view queries (via openivm's `PRAGMA
 compile_refresh`) and dispatches to one of several Spark-side rewrite paths:
 
+On Spark 3.5, generated source-change consolidation leaves signed rows
+separate when its keys read a MAP, including one nested in a STRUCT or ARRAY.
+The downstream scalar projection or grouping still consumes every change
+with its original weight; this does not switch the view to full refresh.
+Spark 4.1 keeps its native consolidation. Existing output-key and row-bag
+comparison type restrictions are unchanged.
+
 A qualified source can share the MV's unqualified name when it lives in a
 different schema. OpenIVM keeps the input and MV separate without changing the
 view definition or its Spark table names.
