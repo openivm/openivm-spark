@@ -422,7 +422,11 @@ class PublishedTableCdfSpec extends IvmParitySpecBase("published-table") with Cd
     refreshMv(writer)
     consume(s"$seed,$added", append = true)
     sql(s"UPDATE $source SET v=99 WHERE k=1")
+    sql(s"INSERT INTO $source VALUES (3,9,$date)")
+    val before = head(out).version
     refreshMv(writer)
+    head(out).version shouldBe before + 1L
+    assertMvCorrect(out, query)
     consume(s"$seed,$added")
     refreshMv(writer)
     consume(s"$seed,$added")
