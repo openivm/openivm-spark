@@ -1,0 +1,142 @@
+import argparse
+import json
+import os
+from pathlib import Path
+import random
+import signal
+import subprocess
+import time
+
+HERE = Path(__file__).resolve().parent
+REPO = next(p for p in HERE.parents if (p / "spark-ext").is_dir())
+
+
+def classpath(line):
+    target = "spark-4.1-antlr-4.13.1" if line == "4.1" else "spark-3.5-antlr-4.9.3"
+    export = REPO / f"spark-ext/ivm-extension/target/{target}/streams/compile/dependencyClasspath/_global/streams/export"
+    jars = [p for p in export.read_text().strip().split(":") if p.endswith(".jar")]
+    cache = Path.home() / ".cache/coursier/v1/https/repo1.maven.org/maven2"
+    version = "4.1.0" if line == "4.1" else "3.5.1"
+    scala = "2.13" if line == "4.1" else "2.12"
+    for artifact in ["spark-hive", "spark-hive-thriftserver"]:
+        jars.extend(str(p) for p in (cache / f"org/apache/spark/{artifact}_{scala}/{version}").glob("*.jar"))
+    # Hive runtime dependencies are already pinned and pre-provisioned in the image.
+    for family in ["org/apache/hive", "org/apache/derby", "org/apache/thrift", "org/datanucleus", "javax/jdo",
+                   "org/apache/jdo", "org/antlr", "joda-time", "org/apache/curator", "org/apache/zookeeper"]:
+        for p in (cache / family).rglob("*.jar"):
+            if family == "org/apache/derby" and (("10.16" in str(p)) != (line == "4.1")):
+                continue
+            if str(p) not in jars:
+                jars.append(str(p))
+    return jars
+
+
+def java(line):
+    return f"/opt/java/{'jdk-21' if line == '4.1' else 'jdk-17'}/bin/java"
+
+
+def compile_driver(line):
+    jars = classpath(line)
+    sv = "2.13.17" if line == "4.1" else "2.12.17"
+    cache = Path.home() / ".cache/coursier/v1/https/repo1.maven.org/maven2/org/scala-lang"
+    compiler = [str(cache / f"{a}/{sv}/{a}-{sv}.jar") for a in ["scala-compiler", "scala-library", "scala-reflect"]]
+    classes = HERE / f"classes-{line}"
+    classes.mkdir(exist_ok=True)
+    cp = ":".join([str(HERE / f"jars/final-{line}.jar")] + jars)
+    subprocess.run([java(line), "-cp", ":".join(compiler), "scala.tools.nsc.Main", "-classpath", cp,
+                    "-d", str(classes), str(HERE / "DriverHunt.scala")], check=True)
+    (HERE / f"classpath-{line}.txt").write_text(":".join(jars))
+
+
+def driver(root, epoch, mode, build, line, seed, fmt, views, threads, kill):
+    root.mkdir(parents=True, exist_ok=True)
+    event_path = root / f"events-{epoch}.jsonl"
+    log_path = root / f"driver-{epoch}.log"
+    cp = ":".join([str(HERE / f"classes-{line}"), str(HERE / f"jars/{build}-{line}.jar"),
+                   (HERE / f"classpath-{line}.txt").read_text()])
+    opts = [p[2:] for p in (REPO / "spark-ext/.sbtopts").read_text().splitlines() if p.startswith("-J--")]
+    cmd = [java(line), "-Xmx12g", "-XX:ActiveProcessorCount=12", *opts, "-cp", cp,
+           "org.openivm.spark.commands.DriverHunt", str(root), str(epoch), mode, str(seed), fmt, str(views), str(threads)]
+    rng = random.Random(seed)
+    chosen = rng.randint(1, 12)
+    deadline = None
+    with log_path.open("w") as log:
+        proc = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, cwd=REPO,
+                                env={**os.environ, "SPARK_LOCAL_IP": "127.0.0.1"})
+        receipt = {"pid": proc.pid, "epoch": epoch, "mode": mode, "seed": seed, "build": build, "line": line}
+        (root / "active.json").write_text(json.dumps(receipt))
+        started = time.monotonic()
+        while proc.poll() is None:
+            events = []
+            if event_path.exists():
+                for row in event_path.read_text().splitlines():
+                    try:
+                        events.append(json.loads(row))
+                    except json.JSONDecodeError:
+                        pass  # The live writer may not have completed its last line.
+            if kill == "barrier" and any(e["kind"] == "barrier" for e in events):
+                deadline = time.monotonic()
+            if kill == "random" and deadline is None:
+                ready = next((i for i, e in enumerate(events) if e["kind"] == "ready"), None)
+                if ready is not None and sum(e["kind"] == "sql_begin" for e in events[ready:]) >= chosen:
+                    deadline = time.monotonic() + rng.uniform(0.05, 3.0)
+            if deadline is not None and time.monotonic() >= deadline:
+                os.kill(proc.pid, signal.SIGKILL)
+                receipt.update(killed=True, observed_events=len(events), elapsed=time.monotonic() - started)
+                break
+            if time.monotonic() - started > 2400:
+                os.kill(proc.pid, signal.SIGKILL)
+                receipt["timeout"] = True
+                break
+            time.sleep(0.2)
+        receipt["exit"] = proc.wait()
+    (root / f"receipt-{epoch}.json").write_text(json.dumps(receipt, indent=2))
+    print(json.dumps(receipt), flush=True)
+    return receipt
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("action", choices=["compile", "control", "campaign"])
+    p.add_argument("--line", default="4.1")
+    p.add_argument("--build", default="final")
+    p.add_argument("--format", default="v2")
+    p.add_argument("--seed", type=int, default=717)
+    p.add_argument("--views", type=int, default=30)
+    p.add_argument("--threads", type=int, default=8)
+    p.add_argument("--rounds", type=int, default=100)
+    a = p.parse_args()
+    if a.action == "compile":
+        compile_driver(a.line)
+        return
+    root = HERE / f"runs/{a.action}-{a.build}-{a.line}-{a.format}-{a.seed}"
+    if (root / "active.json").exists():
+        raise SystemExit(f"Existing campaign receipt requires reconciliation: {root}")
+    def run(epoch, mode, kill, seed):
+        return driver(root, epoch, mode, a.build, a.line, seed, a.format, a.views, a.threads, kill)
+    if a.action == "control":
+        first = run(0, "control-create", "barrier", a.seed)
+        if not first.get("killed"):
+            raise SystemExit("Control did not reach a real kill barrier")
+        time.sleep(4)
+        result = run(1, "control-recover", "none", a.seed)
+        events = (root / "events-1.jsonl").read_text()
+        found = result["exit"] != 0 and "OPENIVM_CREATE_NOT_ADOPTED" in events and "Missing the original CREATE proof" in events
+        summary = {"positive_control_717": found, "build": a.build, "recovery_exit": result["exit"]}
+        (root / "summary.json").write_text(json.dumps(summary, indent=2))
+        print(json.dumps(summary), flush=True)
+        return
+    for n in range(a.rounds):
+        first = run(2*n, "build", "random", a.seed+n)
+        if not first.get("killed"):
+            raise SystemExit("Build ended before requested random kill; inspect receipt")
+        time.sleep(4)
+        recovery = run(2*n+1, "recover", "none", a.seed+n)
+        if recovery["exit"]:
+            print(json.dumps({"finding": True, "seed": a.seed+n, "root": str(root)}), flush=True)
+            return
+        print(json.dumps({"round": n, "recovered_exact": True}), flush=True)
+
+
+if __name__ == "__main__":
+    main()
