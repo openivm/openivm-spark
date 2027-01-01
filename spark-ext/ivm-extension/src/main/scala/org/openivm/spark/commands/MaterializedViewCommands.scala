@@ -3338,12 +3338,14 @@ private[commands] object MvCommandHelper {
     val targetCatalog  = dataIdent.catalog.getOrElse(spark.catalog.currentCatalog())
     val catalog        = spark.sharedState.externalCatalog
     val ownDatabase    = dataIdent.database.getOrElse(spark.catalog.currentDatabase)
-    def isOwn(db: String, table: String) =
-      own && targetCatalog.equalsIgnoreCase(sessionCatalog) &&
-        db.equalsIgnoreCase(ownDatabase) && table.equalsIgnoreCase(dataIdent.table)
+    // Fabric lists the validated entry under its internal database, not the schema spelled in CREATE.
+    val ownEntry =
+      if (own && targetCatalog.equalsIgnoreCase(sessionCatalog))
+        Some(SessionCatalogLookup.getTableMetadata(spark, dataIdent).identifier)
+      else None
     def hasRegistration = catalog.listDatabases().exists { db =>
       catalog.listTables(db).exists { table =>
-        !isOwn(db, table) &&
+        !ownEntry.exists(id => id.database.contains(db) && id.table == table) &&
         catalog.getTable(db, table).storage.locationUri.exists(uri => claims(new Path(uri)))
       }
     }

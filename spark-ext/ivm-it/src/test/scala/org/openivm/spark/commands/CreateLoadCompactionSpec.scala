@@ -292,6 +292,21 @@ class CreateLoadCompactionSpec extends IvmParitySpecBase("create-load-compaction
     }
   }
 
+  it("seals a partitioned NOT NULL append before auto-compaction can replace its files") {
+    sql("CREATE TABLE clc_regions(id BIGINT, region STRING) USING DELTA")
+    sql("INSERT INTO clc_regions SELECT id, 'a' FROM range(51)")
+    val query = "SELECT id, region FROM clc_regions"
+    MvCommandHelper.withSessionConf(spark, Map("spark.sql.files.maxRecordsPerFile" -> "1")) {
+      sql(
+        s"""CREATE MATERIALIZED VIEW clc_required USING DELTA
+           |TBLPROPERTIES ('${MvColumnContract.Property}'='["id"]') PARTITIONED BY (region)
+           |REFRESH POLICY INCREMENTAL STRICT AS $query""".stripMargin
+      )
+    }
+    operations(s"delta.`${mvDataLocation("clc_required")}`") should not contain "OPTIMIZE"
+    assertMvCorrect("clc_required", query)
+  }
+
   it("leaves the session's own compaction setting alone") {
     sql("CREATE TABLE pinned_inputs(tag STRING, n INT) USING DELTA")
     sql("INSERT INTO pinned_inputs VALUES ('a',1),('b',2),('c',3)")

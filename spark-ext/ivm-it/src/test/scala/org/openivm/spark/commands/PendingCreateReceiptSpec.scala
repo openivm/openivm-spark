@@ -1,13 +1,13 @@
 package org.openivm.spark.commands
 
-import java.nio.file.{Path, Paths}
+import java.nio.file.{Files, Path, Paths}
 
 import org.apache.spark.sql.SparkSession
 import org.openivm.spark.common.DeltaTableVersion
 import org.openivm.spark.common.rocksdb.StateSyncWriterLeaseSpec
 
 private[commands] object PendingCreateReceiptStop {
-  val view                     = "default.pcr_required"
+  val view                     = "dbo.pcr_required"
   def body(root: Path): String = s"SELECT id FROM ${ColdCreateProof.source(root)}"
   def ddl(root: Path): String =
     s"CREATE MATERIALIZED VIEW IF NOT EXISTS $view " +
@@ -20,8 +20,9 @@ private[commands] object PendingCreateReceiptStop {
   }
 
   def main(args: Array[String]): Unit = {
-    val root   = Paths.get(args(0))
-    val spark  = ColdCreateProof.start(root, 0)
+    val root  = Paths.get(args(0))
+    val spark = ColdCreateProof.start(root, 0)
+    Files.writeString(root.resolve("database"), FabricLakehouseCatalog.schema(spark, "dbo"))
     val source = ColdCreateProof.source(root)
     spark.sql(s"CREATE TABLE $source (id INT) USING DELTA TBLPROPERTIES ('delta.enableChangeDataFeed'='true')")
     spark.sql(s"INSERT INTO $source VALUES (7),(7)")
@@ -41,6 +42,7 @@ class PendingCreateReceiptSpec extends ColdCreateProofFixture {
     stopDriver(directory, "org.openivm.spark.commands.PendingCreateReceiptStop")
     StateSyncWriterLeaseSpec.awaitExpiry(directory.resolve("sync"))
     session(directory, 1) { spark =>
+      FabricLakehouseCatalog.alias(spark, "dbo", Files.readString(directory.resolve("database")))
       val name = spark.sessionState.sqlParser.parseTableIdentifier(view)
       val path = MvCommandHelper.mvLocation(spark, name)
       val old  = DeltaTableVersion.requireSnapshot(spark, path)
@@ -74,18 +76,19 @@ class PendingCreateReceiptSpec extends ColdCreateProofFixture {
     stopDriver(directory, "org.openivm.spark.commands.PendingCreateReceiptStop", "append")
     StateSyncWriterLeaseSpec.awaitExpiry(directory.resolve("sync"))
     session(directory, 1) { spark =>
+      FabricLakehouseCatalog.alias(spark, "dbo", Files.readString(directory.resolve("database")))
       val name   = spark.sessionState.sqlParser.parseTableIdentifier(view)
       val path   = MvCommandHelper.mvLocation(spark, name)
       val before = DeltaTableVersion.requireSnapshot(spark, path)
       before.version shouldBe 1L
       before.metadata.configuration(MvCommandHelper.CreateRecoveryWatermarksMarker) shouldBe "pending"
       spark.sql(s"CREATE TABLE $view USING DELTA LOCATION '$path'")
-      spark.sql(s"CREATE TABLE pcr_other USING DELTA LOCATION '$path'")
+      spark.sql(s"CREATE TABLE default.pcr_required USING DELTA LOCATION '$path'")
       intercept[IllegalArgumentException](spark.sql(ddl(directory)).collect()).getMessage should include(
         "location is claimed"
       )
       DeltaTableVersion.requireSnapshot(spark, path).version shouldBe 1L
-      spark.sql("DROP TABLE pcr_other")
+      spark.sql("DROP TABLE default.pcr_required")
       spark.sql(ddl(directory)).collect()
       val after = DeltaTableVersion.requireSnapshot(spark, path)
       after.version shouldBe 2L
