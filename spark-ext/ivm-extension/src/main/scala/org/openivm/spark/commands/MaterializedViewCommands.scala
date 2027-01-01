@@ -5041,7 +5041,8 @@ case class CreateMaterializedViewCommand(
     statementHash: String = "",
     inputDefaults: Boolean = true,
     refreshExisting: Option[Boolean] = None,
-    authoredQueryText: Option[String] = None
+    authoredQueryText: Option[String] = None,
+    windowOrder: Option[StrictWindowBinding] = None
 ) extends LeafRunnableCommand {
 
   override val output: Seq[Attribute] =
@@ -5054,12 +5055,14 @@ case class CreateMaterializedViewCommand(
       }
     }
 
-  private[commands] def withCompletedWindowOrder(spark: SparkSession): CreateMaterializedViewCommand = {
-    val completed = StrictWindowOrder.complete(spark, originalQueryText, refreshPolicy)
-    if (completed == originalQueryText || MvCatalog.lookupReadOnly(spark, name).exists(_.querySql == originalQueryText))
-      this
-    else copy(query = spark.sessionState.sqlParser.parsePlan(completed), originalQueryText = completed)
-  }
+  private[commands] def windowOrderProperties: Map[String, String] =
+    windowOrder.map(b => StrictWindowBinding.Property -> b.value).toMap
+
+  private[commands] def windowOrderRecoveryProperties: Map[String, String] =
+    windowOrder.map(b => StrictWindowBinding.Property -> b.recoveryValue).toMap
+
+  private[commands] def withCompletedWindowOrder(spark: SparkSession): CreateMaterializedViewCommand =
+    StrictWindowBinding.prepare(spark, this)
 
   private def statement(spark: SparkSession): Seq[Row] = {
     val began = System.currentTimeMillis()
@@ -6584,6 +6587,15 @@ case class CreateMaterializedViewCommand(
       else Map.empty[String, String]
     val dataLocation: String =
       if (inPlace || dataIdent == name) location else mvLocation(spark, replacementIdent(dataIdent))
+    windowOrder.flatMap(_.recovery).foreach { case (path, id) =>
+      require(
+        !replacingTarget && path == dataLocation && deltaIdentityAt(spark, path).exists { case (generation, props) =>
+          generation.contains(id) && props.get(StrictWindowBinding.Property) == windowOrderRecoveryProperties
+            .get(StrictWindowBinding.Property)
+        },
+        "STRICT window CREATE recovery target changed"
+      )
+    }
     if (recovery.isDefined) {
       val fresh = new Path(dataLocation)
       require(
@@ -6812,6 +6824,12 @@ case class CreateMaterializedViewCommand(
         }
       }
     val existingLoad = if (reclaimedLoad || discardedStaleLoad) None else candidateLoad
+    existingLoad.flatMap(_.metadata.configuration.get(StrictWindowBinding.Property)).foreach { value =>
+      require(
+        windowOrderRecoveryProperties.get(StrictWindowBinding.Property).contains(value),
+        "Original STRICT window declaration differs"
+      )
+    }
     // Before certification, a reserved load's separate intent authorizes only rebuilding its owned generation.
     val reservedNeedsRebuild = reservedTarget && existingLoad.exists { target =>
       !StreamingDependencyWitness.configured(spark) ||
@@ -6906,7 +6924,10 @@ case class CreateMaterializedViewCommand(
         dataIdent,
         dataLocation,
         reservationProof,
-        reservationProof.reservation(scope.digest)
+        reservationProof.reservation(
+          scope.digest,
+          existingLoad.exists(_.metadata.configuration.contains(StrictWindowBinding.Property))
+        )
       )
     }
     if (
@@ -7266,6 +7287,7 @@ case class CreateMaterializedViewCommand(
       authored ++ MvCreationNamespace.properties(
         spark
       ) ++ userProps ++ baseProps ++ countProp ++ havingProp ++ backingViewProp ++
+        windowOrderProperties ++
         clusterColsProp ++ cascadeDeltaProps ++
         queryShapeProps ++ classificationProps ++ timeTravelPinProps ++ pinIdentityProps ++ compiledProps ++
         watermarkProps ++ mvDependencyMapProps ++ groupedWindowPlan.toSeq.flatMap(_.properties) ++
@@ -7356,6 +7378,7 @@ case class CreateMaterializedViewCommand(
       authoredDigest.map(MaterializedViewReplacement.AuthoredQueryKey -> _).toMap ++ Map(
         CreateCommitReceipt.TokenKey -> createWriteToken
       ) ++ wrapperGeneration ++ proofRequired ++
+        windowOrderRecoveryProperties ++
         FeatureGate.mvDataTblProperties(spark, effectiveClusterCols.getOrElse(Nil)) ++
         FeatureGate.mvStatsTblProperties(spark).filterNot { case (key, _) =>
           namedProps.contains(key.toLowerCase(java.util.Locale.ROOT))
