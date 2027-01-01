@@ -5006,6 +5006,7 @@ case class CreateMaterializedViewCommand(
     }
 
   private def statement(spark: SparkSession): Seq[Row] = {
+    val began = System.currentTimeMillis()
     LakehouseRoots.bind(spark, name, "Materialized view")
     OpenIvmStateSync.checkWriter(spark)
     // A statement may name a view the way a managed lakehouse reports it; act on the name its row was published with.
@@ -5074,7 +5075,7 @@ case class CreateMaterializedViewCommand(
       throw new IllegalStateException(s"CREATE OR REFRESH refuses unowned relation $name")
     if (replacing.isEmpty && refreshExisting.isEmpty) {
       val replacement =
-        try StaleMaterializedRegistration.intent(spark, name)
+        try StaleMaterializedRegistration.intent(spark, name, Some(discovery).filter(_ => warmCandidate), Some(began))
         catch {
           case NonFatal(error) => return runStatement(spark, None, None, preLockFailure = Some(error))
         }

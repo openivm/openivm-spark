@@ -21,13 +21,13 @@ private[spark] object StaleMaterializedRegistration {
   private def unmarked(snapshot: Snapshot): Boolean =
     !snapshot.metadata.configuration.keys.exists(k => k.startsWith("openivm.") || k.startsWith("_ivm_"))
 
-  private def unmarkedHead(spark: SparkSession, meta: MvMetadata): Option[Snapshot] = {
+  private def unmarkedHead(spark: SparkSession, meta: MvMetadata, since: Option[Long] = None): Option[Snapshot] = {
     if (
       meta.usesBackingDataTable || meta.properties.contains(PublishedTable.Table) ||
       meta.properties.contains(MaterializedViewReplacement.JournalKey)
     ) None
     else {
-      val head = DeltaLog.forTable(spark, new Path(meta.location)).update()
+      val head = DeltaLog.forTable(spark, new Path(meta.location)).update(checkIfUpdatedSinceTs = since)
       Some(head).filter(h => h.version >= 0 && unmarked(h))
     }
   }
@@ -100,13 +100,23 @@ private[spark] object StaleMaterializedRegistration {
       provenForeign
     }
 
-  def intent(spark: SparkSession, name: TableIdentifier): Option[MaterializedViewReplacement.Intent] = {
-    val found = MvCatalog.lookupPublished(spark, name)
+  /** CREATE passes the legacy-name proof it holds and when it began, so this check reuses the registration and target
+    * head the statement already read. The locked ownership proof below reads both again.
+    */
+  def intent(
+      spark: SparkSession,
+      name: TableIdentifier,
+      discovery: Option[MvCatalog.LegacyDiscovery] = None,
+      since: Option[Long] = None
+  ): Option[MaterializedViewReplacement.Intent] = {
+    val found = discovery.fold(MvCatalog.lookupPublished(spark, name)) { held =>
+      held.verifyingOnce(MvCatalog.lookupPublished(spark, name))
+    }
     // An ordinary redefinition must discover its upstream locks before it waits for the view.
     // Only a possibly foreign target needs the locked ownership proof below.
     if (
       !found.exists { meta =>
-        try unmarkedHead(spark, meta).nonEmpty
+        try unmarkedHead(spark, meta, since).nonEmpty
         catch {
           case scala.util.control.NonFatal(_) => refusal(meta, "foreign replacement history is unavailable")
         }
