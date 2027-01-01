@@ -45,7 +45,7 @@ private[commands] object PublishedChanges {
           .withColumn(SignColumn, NetProjection.changeWeight)
           .drop("_change_type")
       }
-    val net = NetProjection.cacheWithAdaptivePartitioning(NetProjection.consolidated(signed))
+    val net = NetProjection.narrowCache(NetProjection.consolidated(signed))
     try {
       val stats = net.agg(min(col(SignColumn))).head()
       if (stats.isNullAt(0)) Nil

@@ -195,7 +195,7 @@ final class CdfChangePropagation extends ChangePropagation {
         )
 
         val userCols         = sourceSchema.fieldNames.map(n => s"`${n.replace("`", "``")}`").mkString(", ")
-        val transformedAlias = s"_openivm_cdf_raw_$short"
+        val transformedAlias = CdfChangePropagation.rawFeedView(sourceTable)
         // `net` may drop change rows that change no column the reading view reads (#544).
         net(raw).createOrReplaceTempView(transformedAlias)
         val sql = s"""CREATE OR REPLACE TEMP VIEW `$viewName` AS
@@ -231,6 +231,9 @@ final class CdfChangePropagation extends ChangePropagation {
 }
 
 object CdfChangePropagation {
+
+  /** The temp view holding the change rows read from `sourceTable`'s feed, which its delta view reads. */
+  private[spark] def rawFeedView(sourceTable: String): String = "_openivm_cdf_raw_" + sourceTable.split("\\.").last
 
   private[spark] final case class ResolvedSource(
       rows: DataFrame,

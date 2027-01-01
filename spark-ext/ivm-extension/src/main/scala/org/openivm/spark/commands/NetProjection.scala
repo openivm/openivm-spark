@@ -179,6 +179,38 @@ private[commands] object NetProjection {
     }
   }
 
+  /** Caches `rows` so that a few rows cost their readers a few tasks, and returns the cached rows: read and release
+    * those.
+    *
+    * Spark 3 never merges the partitions of a cached plan's last shuffle, whatever the session allows, so a cache of a
+    * handful of rows holds `spark.sql.shuffle.partitions` blocks and each reader runs that many tasks. There the rows
+    * are planned as an ordinary query first, which adaptive execution merges, and the cache holds its output.
+    */
+  private[commands] def narrowCache(rows: DataFrame): DataFrame = {
+    val spark = rows.sparkSession
+    if (spark.version.startsWith("3.") && spark.sessionState.conf.adaptiveExecutionEnabled)
+      StreamingDatasetAccess.fromInternalRows(spark, SparkSessionAccess.internalRows(rows), rows.schema).persist()
+    else cacheWithAdaptivePartitioning(rows)
+  }
+
+  /** [[narrowCache]] for the temp view `view`, which then reads the cached rows. */
+  private[commands] def narrowCacheView(spark: SparkSession, view: String, global: Boolean = false): Unit = {
+    val rows = spark.table((if (global) "global_temp." else "") + "`" + view.replace("`", "``") + "`")
+    val held = narrowCache(rows)
+    if (held ne rows) {
+      if (global) held.createOrReplaceGlobalTempView(view) else held.createOrReplaceTempView(view)
+    }
+  }
+
+  /** [[narrowCache]] for `rows`, registered as the temp view `view`, which then reads the cached rows. Returns the
+    * rows to release.
+    */
+  private[commands] def narrowCacheOf(view: String, rows: DataFrame): DataFrame = {
+    val held = narrowCache(rows)
+    if (held ne rows) held.createOrReplaceTempView(view)
+    held
+  }
+
   def write(
       rows: DataFrame,
       target: String,
@@ -190,7 +222,7 @@ private[commands] object NetProjection {
       bounded: (DataFrame, Long) => Option[String]
   ): Unit = {
     val spark  = rows.sparkSession
-    val net    = cacheWithAdaptivePartitioning(rows)
+    val net    = narrowCache(rows)
     val weight = col(SignColumn)
     try {
       val stats = net.agg(min(weight), max(weight), count(lit(1))).head()

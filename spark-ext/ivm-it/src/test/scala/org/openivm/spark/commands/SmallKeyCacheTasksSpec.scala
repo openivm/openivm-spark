@@ -9,7 +9,7 @@ import scala.collection.mutable
 /** A refresh caches the few keys that changed and reads them several times. Cached with one block per shuffle
   * partition, each read runs a task per block. Each case counts the stages over such a cache with a task per
   * shuffle partition, first in a session that forbids Spark to coalesce cached plans. Spark 3.5 coalesces none,
-  * whatever the session says, so there only the rows are checked.
+  * whatever the session says, so there the refresh caches the output of an ordinary query, which no session forbids.
   */
 class SmallKeyCacheTasksSpec extends IvmParitySpecBase("small-key-cache-tasks") with CdfMode {
   private val Partitions  = 64
@@ -60,10 +60,11 @@ class SmallKeyCacheTasksSpec extends IvmParitySpecBase("small-key-cache-tasks") 
       stages
     }
     spark.conf.set(CoalesceKey, "false")
-    try refreshed(s"${name}_wide", 1) should not be empty
-    finally spark.conf.unset(CoalesceKey)
-    val stages = refreshed(name, 2)
-    if (!spark.version.startsWith("3.")) stages shouldBe empty
+    try {
+      val forbidden = refreshed(s"${name}_wide", 1)
+      if (spark.version.startsWith("3.")) forbidden shouldBe empty else forbidden should not be empty
+    } finally spark.conf.unset(CoalesceKey)
+    refreshed(name, 2) shouldBe empty
   }
 
   it("reads the changed keys of a union of joins without a task per shuffle partition") {

@@ -14006,7 +14006,7 @@ case class RefreshMaterializedViewCommand(
           output: MvStateLag.ProjectionTarget = new MvStateLag.ProjectionTarget(spark, name, meta)
       ): Unit = {
         val prior   = spark.read.format("delta").option("versionAsOf", output.readVersion).load(meta.location)
-        val changed = NetProjection.cacheWithAdaptivePartitioning(RecomputeDiff.changes(current, prior, target))
+        val changed = NetProjection.narrowCache(RecomputeDiff.changes(current, prior, target))
         try {
           val (shrunk, appended) = writeDiffRows(changed, target, output)
           projectionOutput = Some(output)
@@ -14097,9 +14097,7 @@ case class RefreshMaterializedViewCommand(
                   else None
                 domain match {
                   case Some((current, prior, detail)) =>
-                    val changed = NetProjection.cacheWithAdaptivePartitioning(
-                      RecomputeDiff.changes(current, prior, target)
-                    )
+                    val changed = NetProjection.narrowCache(RecomputeDiff.changes(current, prior, target))
                     try {
                       val (shrunk, appended) = writeDiffRows(changed, target, output)
                       projectionOutput = Some(output)
@@ -14524,19 +14522,16 @@ case class RefreshMaterializedViewCommand(
       // Staging plans the whole feed, so a refresh that may still repair the changed keys alone waits for that decision:
       // the repair nets the feeds itself and never reads the copy.
       val stagedImages   = scala.collection.mutable.ArrayBuffer.empty[DataFrame]
-      val unstagedImages = scala.collection.mutable.ArrayBuffer.empty[DataFrame]
+      val unstagedImages = scala.collection.mutable.ArrayBuffer.empty[(String, DataFrame)]
       def registeredNetImages(source: String)(rows: DataFrame): DataFrame = {
         val netted = netImages(source)(rows)
-        if (netted ne rows) unstagedImages += netted
+        if (netted ne rows) unstagedImages += CdfChangePropagation.rawFeedView(source) -> netted
         netted
       }
       def stageNetImages(): Unit = {
         if (unstagedImages.nonEmpty)
           profile.appendStep("change_images_staged", s"sources=${unstagedImages.size}", 0L)
-        unstagedImages.foreach { netted =>
-          stagedImages += netted
-          NetProjection.cacheWithAdaptivePartitioning(netted)
-        }
+        unstagedImages.foreach { case (view, netted) => stagedImages += NetProjection.narrowCacheOf(view, netted) }
         unstagedImages.clear()
       }
 
@@ -15246,7 +15241,7 @@ case class RefreshMaterializedViewCommand(
                     profile.timeStep("left_join_typed_register_changes") {
                       for ((source, batch) <- changed if !fact.exists(_.name == source)) {
                         views += StagingDeltaView.deltaViewName(source)
-                        views += "_openivm_cdf_raw_" + source.split("\\.").last
+                        views += CdfChangePropagation.rawFeedView(source)
                         propagation match {
                           case cdf: CdfChangePropagation =>
                             cdf.registerSourceDeltaWithCoverage(
@@ -15747,9 +15742,8 @@ case class RefreshMaterializedViewCommand(
                               val netted    = NetProjection.withoutCancelledSignedImages(rows, columns)
                               if (!(netted eq rows)) {
                                 nettedImages += qualTable
-                                stagedImages += netted
-                                netted.persist(org.apache.spark.storage.StorageLevel.MEMORY_AND_DISK)
                                 netted.createOrReplaceTempView(deltaView)
+                                stagedImages += NetProjection.narrowCacheOf(deltaView, netted)
                                 profile.appendStep("change_images_netted", s"source=$qualTable", 0L)
                               }
                             }
@@ -16756,7 +16750,7 @@ case class RefreshMaterializedViewCommand(
                           // fills the entry registered here.
                           MvCommandHelper
                             .affectedKeysCache(sql)
-                            .foreach(view => NetProjection.cacheWithAdaptivePartitioning(spark.table(quoteCol(view))))
+                            .foreach(view => NetProjection.narrowCacheView(spark, view))
                           def execute() =
                             withSessionConf(spark, targetMerge) {
                               ClusteredReplaceAll
@@ -17559,7 +17553,7 @@ case class RefreshMaterializedViewCommand(
                             "origin_class=executor_helper;credit_ns=0;credit_reason=cache_registration"
                         ) {
                           d.createOrReplaceGlobalTempView(scratchView)
-                          NetProjection.cacheWithAdaptivePartitioning(spark.table(s"global_temp.$scratchView"))
+                          NetProjection.narrowCacheView(spark, scratchView, global = true)
                         }
                         val weight = col("openivm_multiplicity")
                         val actionLineage = lineageDetail(
@@ -19343,7 +19337,7 @@ case class RefreshMaterializedViewCommand(
                 val prior = spark.read.format("delta").option("versionAsOf", output.readVersion).load(meta.location)
                 // Caching plans the recomputation: the optimizer lists each input's files.
                 val changed = profile.timeStep("recompute_diff_plan") {
-                  NetProjection.cacheWithAdaptivePartitioning(RecomputeDiff.changes(current, prior, target))
+                  NetProjection.narrowCache(RecomputeDiff.changes(current, prior, target))
                 }
                 try {
                   val (shrunk, appended) = profile.timeStep("recompute_diff_write") {
@@ -21419,14 +21413,14 @@ case class RefreshMaterializedViewCommand(
                   s"SELECT DISTINCT $keyExpression AS openivm_nterm_key FROM $deltaView " +
                     s"WHERE $quotedColumn IS NOT NULL LIMIT ${RegularNtermMaxLiteralKeys + 1}"
                 )
-                NetProjection.cacheWithAdaptivePartitioning(keys)
+                val held = NetProjection.narrowCache(keys)
                 try
                   // A floating-point IN list would be pushed into the scan, where Parquet
                   // dictionaries separate -0.0 from 0.0. Leave those joins unpruned.
-                  collectWindowReplaceKeySet(keys, "openivm_nterm_key", RegularNtermMaxLiteralKeys)
+                  collectWindowReplaceKeySet(held, "openivm_nterm_key", RegularNtermMaxLiteralKeys)
                     .filterNot(_.floating)
                     .map(_.literals)
-                finally keys.unpersist()
+                finally held.unpersist()
               } catch {
                 case NonFatal(e) =>
                   logWarning(
@@ -22109,8 +22103,7 @@ case class RefreshMaterializedViewCommand(
          |$rawKeySql
          |) __openivm_window_replace_keys
          |LIMIT ${WindowReplaceMaxLiteralKeys + 1}""".stripMargin
-    val df = spark.sql(probeSql)
-    NetProjection.cacheWithAdaptivePartitioning(df)
+    val df = NetProjection.narrowCache(spark.sql(probeSql))
     try collectWindowReplaceKeySet(df, parsed.targetCol)
     finally df.unpersist()
   }
