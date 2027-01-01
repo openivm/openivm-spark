@@ -112,8 +112,10 @@ uses it. Removing the opt-in or changing another declaration property still refu
 An identical CREATE IF NOT EXISTS on a previously published view leaves foreign
 destination rows untouched until REFRESH; first CREATE and interrupted first-publication
 retries still publish the new view's own snapshot.
-If an interrupted first publication has no registered destination, `SHOW OPENIVM
-REFRESH ELIGIBILITY` returns `lifecycle_required` with `public_relation_missing`.
+If an interrupted first publication has no registered destination, or an exact
+takeover still has its original unowned destination at the authorized UUID and
+version, `SHOW OPENIVM REFRESH ELIGIBILITY` returns `lifecycle_required` with
+`public_relation_missing`. The probe does not publish or renew a stale guard.
 Repeat the identical CREATE IF NOT EXISTS to finish publication before REFRESH.
 Each takeover records `openivm.publication.originalVersion` for Delta RESTORE
 (subject to retention) and `openivm.publication.reason=replace_takeover`.
