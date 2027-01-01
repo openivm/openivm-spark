@@ -388,6 +388,7 @@ private[spark] object CdfCreateSnapshots {
   // A reader that applies the change rows of every commit in the range can
   // also accept, with `keepContract`, a commit such as a RESTORE whose
   // metadata and protocol keep how those rows are read (#317).
+  // The same holds for later commits when the reader is pinned to the earlier, collected snapshot.
   // A reader of the input only at `end`, with `startUnread`, takes the
   // metadata and protocol of `start` from the last version before the first
   // commit that changes them, or from `end` when none does, so the log need
@@ -461,7 +462,8 @@ private[spark] object CdfCreateSnapshots {
             priorProtocol = Some(protocol)
           )
         val changed = actions.filter {
-          case m: Metadata => !projectedChange(v, m, actions)
+          case m: Metadata =>
+            !projectedChange(v, m, actions) && !DeltaSourceChanges.neutralPublicationMetadata(previous, m)
           case _: Protocol => true
           case _           => false
         }
@@ -698,7 +700,7 @@ private[spark] object CdfCreateSnapshots {
         // Delta can resolve a bounded change read against a later schema. Prove the newer
         // commits keep the collected schema and protocol.
         if (head.version > end.version)
-          verifyChanges(log, end.metadata.id, end.version, head.version, allowMaintenance = true)
+          verifyChanges(log, end.metadata.id, end.version, head.version, allowMaintenance = true, keepContract = true)
         end
       }
       val sourcePins = pins.filter(_.emitsResolved == name)
