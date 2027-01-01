@@ -686,7 +686,8 @@ private[spark] object RefreshFailureInjection {
   * `org.openivm.spark.testkit.ParkedCommandBarrier`, which enforces both.
   */
 private[spark] object CommandConcurrencyInjection {
-  val sampleStage = new scala.util.DynamicVariable[Option[String => Unit]](None)
+  val afterPublicViewDdl = new scala.util.DynamicVariable[Option[() => Unit]](None)
+  val sampleStage        = new scala.util.DynamicVariable[Option[String => Unit]](None)
 
   @volatile private var beforeCreateBody: () => Unit      = null
   @volatile private var beforeCreateDataWrite: () => Unit = null
@@ -6554,8 +6555,39 @@ case class CreateMaterializedViewCommand(
         "Recovery needs a fresh Delta location and matching layout"
       )
     }
-    if (!replacingTarget && archived.isEmpty && usesBackingDataTable && MvCatalog.relationExists(spark, sqlIdent(name)))
+    // Fingerprint the columns the query reads from each source + every upstream
+    // MV's identity hash. Captures schema drift that matters to this view AND
+    // upstream-body drift (DROP + recreate with same schema but different body).
+    val mvIdentityBySource: Map[String, String] =
+      upstreamMvByQual.map { case (qn, m) => qn -> MvCatalog.mvIdentity(m) }
+    val readColumns = Some(SourceReadColumns.of(analyzed)).filter(_.keySet == qualSchemas.keySet)
+    val fingerprint = MvCatalog.schemaFingerprint(qualSchemas, mvIdentityBySource, readColumns.getOrElse(Map.empty))
+    lazy val reservationProof =
+      new CreateRecoveryProof(spark, this, analyzed, fingerprint, dataLocation, usesBackingDataTable)
+    def existingRelation(): Nothing =
       throw new AnalysisException("TABLE_OR_VIEW_ALREADY_EXISTS", Map("relationName" -> sqlIdent(name)))
+    val existingWrapper =
+      if (
+        !replacingTarget && archived.isEmpty && usesBackingDataTable && MvCatalog.relationExists(spark, sqlIdent(name))
+      ) {
+        if (
+          !ifNotExists || recovery.nonEmpty || propagation.mode != ChangeFeedMode.Cdf ||
+          spark.sessionState.catalog.isTempView(name) || !DeltaTable.isDeltaTable(spark, dataLocation)
+        ) existingRelation()
+        val view = SessionCatalogLookup
+          .tableMetadata(spark, name)
+          .filter(_.tableType == CatalogTableType.VIEW)
+          .getOrElse(existingRelation())
+        val target = DeltaTableVersion.requireSnapshot(spark, dataLocation)
+        val config = target.metadata.configuration
+        if (
+          !config.get(CreateRecoveryWatermarksMarker).contains("true") ||
+          (!reservationProof.recorded && !config.contains(CreateRecoveryProof.PrecommitProperty))
+        ) existingRelation()
+        reservationProof.verify(target, registered = true)
+        validateCatalogRegistration(spark, dataIdent, dataLocation, requireExists = true, Some(target.metadata.id))
+        Some((view, target.metadata.id -> target.version))
+      } else None
     val skipCreate =
       !replacingTarget && archived.isEmpty && recovery.isEmpty && sourceRules.values.exists(_.policy.skip) &&
         LakehouseRoots.managedTablesRoot(spark, dataIdent.database).isEmpty
@@ -6615,13 +6647,6 @@ case class CreateMaterializedViewCommand(
       )
     )
 
-    // Fingerprint the columns the query reads from each source + every upstream
-    // MV's identity hash. Captures schema drift that matters to this view AND
-    // upstream-body drift (DROP + recreate with same schema but different body).
-    val mvIdentityBySource: Map[String, String] =
-      upstreamMvByQual.map { case (qn, m) => qn -> MvCatalog.mvIdentity(m) }
-    val readColumns     = Some(SourceReadColumns.of(analyzed)).filter(_.keySet == qualSchemas.keySet)
-    val fingerprint     = MvCatalog.schemaFingerprint(qualSchemas, mvIdentityBySource, readColumns.getOrElse(Map.empty))
     val readColumnProps = readColumns.fold(Map.empty[String, String])(SourceReadColumns.properties(_, qualSchemas))
 
     // Persist the raw DuckDB-CLI compile result behind the schema/tier-keyed
@@ -6696,8 +6721,6 @@ case class CreateMaterializedViewCommand(
         properties.filterNot { case (key, value) =>
           key.startsWith(MvMetadata.WatermarkKeyPrefix) && value.startsWith("t:")
         }
-    lazy val reservationProof =
-      new CreateRecoveryProof(spark, this, analyzed, fingerprint, dataLocation, usesBackingDataTable)
     def retryCreateBinding(load: Map[String, String]): String = {
       val definition = load.get(DeltaSourcePolicy.Property).map(_ => DeltaInputs.definition(load))
       val declared = MvMetadata(
@@ -6741,6 +6764,11 @@ case class CreateMaterializedViewCommand(
       !reclaimedLoad && !reservedTarget && !anyRows && sourceRules.isEmpty && candidateLoad.exists { target =>
         val load = target.metadata.configuration
         CreateLoadInputs.changed(spark, load, qualNames, fingerprint).nonEmpty && {
+          if (existingWrapper.nonEmpty)
+            throw new IllegalStateException(
+              s"Cannot reuse the public view ${sqlIdent(name)}: the original CREATE inputs changed. " +
+                "Preserve the existing view and backing; create the new definition under a different name."
+            )
           if (ifNotExists && load.contains(CreateRecoveryProof.PrecommitProperty))
             reservationProof.verifyDeclaration(target)
           discardChangedInputs()
@@ -7401,6 +7429,9 @@ case class CreateMaterializedViewCommand(
     val recovering = createProof.filter(_ => preexistingDeltaPath).map { proof =>
       val target = DeltaTableVersion.requireSnapshot(spark, dataLocation)
       proof.verify(target, preexistingCatalogRegistration)
+      existingWrapper.foreach { case (_, original) =>
+        if (original != (target.metadata.id -> target.version)) existingRelation()
+      }
       if (
         refreshPolicy == RefreshPolicy.IncrementalStrict && effectiveRefreshType == RefreshTypeCode.WindowPartition &&
         clocked.isEmpty && sourceRules.isEmpty && pinBinding.resolvedPins.isEmpty &&
@@ -7451,6 +7482,7 @@ case class CreateMaterializedViewCommand(
       createReceipt.foreach(CreateCommitReceipt.verify(spark, dataLocation, receiptToken, _))
     var provenLoad                              = Option.empty[(String, Long)]
     var createdPublicView: Option[CatalogTable] = None
+    var wrapperDdlIssued                        = false
     var publicationCommitted                    = false
     var publicationRecorded                     = false
     var pendingEdges                            = Option.empty[MvMetadata]
@@ -8039,11 +8071,22 @@ case class CreateMaterializedViewCommand(
             val t0            = System.nanoTime()
             var viewSucceeded = false
             try {
-              spark.sql(viewSql)
-              sqlLog.recordExecutedStatement(viewSql)
-              createdPublicView = spark.table(sqlIdent(name)).queryExecution.analyzed.collectFirst { case view: View =>
-                view.desc
+              if (existingWrapper.isEmpty) {
+                wrapperDdlIssued = true
+                spark.sql(viewSql)
+                CommandConcurrencyInjection.afterPublicViewDdl.value.foreach(_())
+                sqlLog.recordExecutedStatement(viewSql)
               }
+              val desc = SessionCatalogLookup.getTableMetadata(spark, name)
+              if (
+                createProof.nonEmpty && (
+                  !existingWrapper.forall { case (original, load) =>
+                    original == desc && reusedDeltaPath && recovering.contains(load)
+                  } ||
+                    !MaterializedViewReplacement.matchesCreateWrapper(spark, name, dataIdent, dataLocation, view, desc)
+                )
+              ) existingRelation()
+              if (existingWrapper.isEmpty) createdPublicView = Some(desc)
               // An unregistered wrapper cannot retire incoming edges without its managed-parent bindings.
               if (managedParents.isEmpty)
                 viewGeneration.get(CreateRecoveryProof.Generation).foreach { token =>
@@ -8133,6 +8176,10 @@ case class CreateMaterializedViewCommand(
           }
           OpenIvmStateBarrier.withMutation(spark) {
             verifyWrittenCommit()
+            if (createProof.nonEmpty) existingWrapper.map(_._1).orElse(createdPublicView).foreach { desc =>
+              if (!SessionCatalogLookup.tableMetadata(spark, name).contains(desc)) existingRelation()
+              validateCatalogRegistration(spark, dataIdent, dataLocation, requireExists = true, writtenDataTableId)
+            }
             DeltaInputPlan.bindTarget(
               approval,
               writtenDataTableId.get,
@@ -8331,7 +8378,12 @@ case class CreateMaterializedViewCommand(
               // generation so an exact retry reuses the same markers instead of orphaning them.
               val unpublished = pendingEdges.forall(m => MvCatalog.lookupStored(spark, m.name).isEmpty)
               if (unpublished && pendingEdges.nonEmpty) metadataPublicationAttempted(false)
-              if (unpublished && rollbackOwnedArtifactsOnFailure && !(createProof.isDefined && reusedDeltaPath)) {
+              // A catalog error can arrive after CREATE VIEW committed. Preserve the sealed data it may already expose.
+              val wrapperMayBeVisible = wrapperDdlIssued && createProof.nonEmpty &&
+                MvCatalog.relationExists(spark, sqlIdent(name))
+              if (
+                unpublished && rollbackOwnedArtifactsOnFailure && !wrapperMayBeVisible && !(createProof.isDefined && reusedDeltaPath)
+              ) {
                 pendingEdges.foreach(StreamingDependencyWitness.retireMaterializedEdges(spark, _))
                 if (
                   (stagedLoad.isEmpty || promotedLoad) &&
