@@ -1,22 +1,30 @@
 package org.openivm.spark.commands
 
 import java.io.IOException
-import java.nio.file.{Path, Paths}
+import java.nio.file.{Files, Path, Paths}
 import java.util.UUID
 
 import org.apache.hadoop.fs.{Path => HadoopPath}
+import org.apache.hadoop.fs.local.FirstCommitStopFs
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.TableIdentifier
-import org.openivm.spark.common.{DeltaTableVersion, LakehouseRoots, MvCatalog}
+import org.openivm.spark.common.{DeltaTableVersion, LakehouseRoots, MvCatalog, OpenIvmCreateNotAdoptedException}
 import org.openivm.spark.common.rocksdb.{OpenIvmStateSync, StateSyncWriterLeaseSpec}
 import org.openivm.spark.streaming.{StreamingDependencyWitness, StreamingPathFault, StreamingTableDefinition}
 
 private[commands] object PrecommitCreateStop {
-  val source    = "default.pc781_source"
-  val aggregate = TableIdentifier("pc781_sum", Some("default"))
-  val aggView   = "default.pc781_sum"
-  val aggQuery  = s"SELECT k, count(*) AS copies, sum(v) AS total FROM $source GROUP BY k"
-  val aggDdl    = s"CREATE MATERIALIZED VIEW IF NOT EXISTS $aggView REFRESH POLICY INCREMENTAL STRICT AS $aggQuery"
+  val source        = "default.pc781_source"
+  val aggregate     = TableIdentifier("pc781_sum", Some("default"))
+  val aggView       = "default.pc781_sum"
+  val aggQuery      = s"SELECT k, count(*) AS copies, sum(v) AS total FROM $source GROUP BY k"
+  val aggDdl        = s"CREATE MATERIALIZED VIEW IF NOT EXISTS $aggView REFRESH POLICY INCREMENTAL STRICT AS $aggQuery"
+  val required      = TableIdentifier("pcr_rename", Some("default"))
+  val requiredView  = "default.pcr_rename"
+  val requiredQuery = s"SELECT k, v FROM $source"
+  val requiredDdl = s"CREATE MATERIALIZED VIEW IF NOT EXISTS $requiredView " +
+    s"""TBLPROPERTIES ('${MvColumnContract.Property}'='["k"]', """ +
+    s"'${MaterializedViewLifecycle.QueryHashKey}'='${RetypeStopRestart.Hash}') REFRESH POLICY INCREMENTAL STRICT AS $requiredQuery"
+
   def setup(spark: SparkSession): Unit = {
     spark.sql(s"CREATE TABLE $source (k INT, v INT) USING DELTA TBLPROPERTIES ('delta.enableChangeDataFeed'='true')")
     spark.sql(s"INSERT INTO $source VALUES (1, 2)")
@@ -31,11 +39,19 @@ private[commands] object PrecommitCreateStop {
     }(spark.sql(ddl).collect())
 
   def main(args: Array[String]): Unit = {
-    val root  = Paths.get(args(0))
-    val spark = ColdCreateProof.start(root, 0)
+    val root   = Paths.get(args(0))
+    val rename = args.lift(1).contains("v0-rename")
+    val epoch  = if (rename) args(2).toInt else 0
+    if (rename)
+      System.setProperty("spark.hadoop.fs.AbstractFileSystem.file.impl", classOf[FirstCommitStopFs].getName)
+    val spark = ColdCreateProof.start(root, epoch)
     tables(spark, root)
-    setup(spark)
-    if (args.drop(1).sameElements(Array("owner"))) {
+    if (epoch == 0) setup(spark)
+    if (rename) {
+      val path = MvCommandHelper.mvLocation(spark, required)
+      FirstCommitStopFs.destination = Some(new HadoopPath(path, "_delta_log/00000000000000000000.json").toUri.getPath)
+      spark.sql(requiredDdl).collect()
+    } else if (args.drop(1).sameElements(Array("owner"))) {
       val path = new HadoopPath(MvCommandHelper.mvLocation(spark, MvCommandHelper.dataTableId(aggregate)))
       val dir  = new HadoopPath(path, "_openivm-streaming-children-v1").toUri.getPath
       StreamingPathFault.install(spark)
@@ -138,6 +154,54 @@ class PrecommitCreateRetrySpec extends ColdCreateProofFixture {
       spark.sql(s"INSERT INTO $source VALUES (1, 2)")
       spark.sql(ddl).collect()
       sameBag(spark.table("default.pcr_external"), spark.sql(body))
+    }
+  }
+
+  it("retries two interrupted schema commit renames without adopting their files or adjacent Parquet") {
+    val directory = root("constrained-renames")
+    for (epoch <- 0 to 1) {
+      stopDriver(directory, "org.openivm.spark.commands.PrecommitCreateStop", "v0-rename", epoch.toString)
+      StateSyncWriterLeaseSpec.awaitExpiry(directory.resolve("sync"))
+    }
+    session(directory, 2) { spark =>
+      tables(spark, directory)
+      val path                 = new HadoopPath(MvCommandHelper.mvLocation(spark, required))
+      val fs                   = path.getFileSystem(spark.sessionState.newHadoopConf())
+      val log                  = new HadoopPath(path, "_delta_log")
+      val commit               = new HadoopPath(log, "00000000000000000000.json")
+      def bytes(p: HadoopPath) = Files.readAllBytes(Paths.get(fs.makeQualified(p).toUri)).toVector
+      val temps                = fs.listStatus(log).filter(_.isFile).map(_.getPath).toVector
+      temps.length shouldBe 2
+      all(temps.map(_.getName)) should startWith(".00000000000000000000.json.")
+      val original = temps.map(bytes)
+      fs.exists(commit) shouldBe false
+      ReservedCreate.emptyTarget(spark, path) shouldBe false
+      val sourceSnapshot = DeltaTableVersion.registeredDeltaLogOption(spark, source).get.update()
+      val parquet        = new HadoopPath(sourceSnapshot.deltaLog.dataPath, sourceSnapshot.allFiles.head().path)
+      val other          = new HadoopPath(path, "unclaimed.parquet")
+      Files.copy(Paths.get(fs.makeQualified(parquet).toUri), Paths.get(fs.makeQualified(other).toUri))
+      intercept[OpenIvmCreateNotAdoptedException](spark.sql(requiredDdl).collect())
+      bytes(other) shouldBe bytes(parquet)
+      temps.map(bytes) shouldBe original
+      fs.exists(commit) shouldBe false
+      fs.delete(other, false) shouldBe true
+      val later = CreateRecoveryProof.stagedPath(spark, path.toString, UUID.randomUUID().toString, 1L)
+      CreateRecoveryProof.write(spark, later, new Array[Byte](64))
+      intercept[OpenIvmCreateNotAdoptedException](spark.sql(requiredDdl).collect())
+      fs.exists(commit) shouldBe false
+      temps.map(bytes) shouldBe original
+      fs.delete(later.getParent, true) shouldBe true
+      spark.sql(s"INSERT INTO $source VALUES (1, 2)")
+      spark.sql(requiredDdl).collect()
+      sameBag(spark.table(requiredView), spark.sql(requiredQuery))
+      temps.map(bytes) shouldBe original
+      DeltaTableVersion.requireSnapshot(spark, path.toString).schema("k").nullable shouldBe false
+      spark.sql(s"INSERT INTO $source VALUES (2, 3)")
+      spark
+        .sql(s"REFRESH MATERIALIZED VIEW $requiredView EXPECT QUERY HASH '${RetypeStopRestart.Hash}' IF EXISTS")
+        .head()
+        .getAs[String]("outcome") shouldBe "incremental_executed"
+      sameBag(spark.table(requiredView), spark.sql(requiredQuery))
     }
   }
 

@@ -112,10 +112,8 @@ private[commands] final class CreateRecoveryProof(
     }(body)
   }
 
-  /** Install only the native schema declaration into an unclaimed, directory-only target. No Parquet is
-    * written until the pending declaration commits, so another lost driver at v0 still leaves only directories.
-    */
-  def declareEmpty(template: Snapshot, token: String): Unit = {
+  /** Install a fresh schema-only v0. An abandoned rename temporary is never read, promoted or removed. */
+  def declareEmpty(template: Snapshot, token: String, allowFirstCommitTemps: Boolean): Unit = {
     require(template.version == 0L && template.metadata.configuration.get(CreateCommitReceipt.TokenKey).contains(token))
     val actions = template.deltaLog.getChanges(0L, failOnDataLoss = true).take(1).toList match {
       case List((0L, entries)) => entries
@@ -132,13 +130,14 @@ private[commands] final class CreateRecoveryProof(
     val log  = DeltaLog.forTable(spark, new Path(location))
     val base = log.update()
     require(
-      base.version == -1L && ReservedCreate.emptyTarget(spark, log.dataPath),
+      base.version == -1L && ReservedCreate.emptyTarget(spark, log.dataPath, allowFirstCommitTemps),
       "Declared CREATE target was claimed"
     )
     val txn = new OpenIvmPrecommitTransaction(log, None, base) {
       override protected def stageCommit(version: Long, changes: Seq[Action]): Unit = {
         require(
-          version == 0L && ReservedCreate.emptyTarget(CreateRecoveryProof.this.spark, deltaLog.dataPath),
+          version == 0L && ReservedCreate
+            .emptyTarget(CreateRecoveryProof.this.spark, deltaLog.dataPath, allowFirstCommitTemps),
           "Declared CREATE target was claimed"
         )
         stage(this, changes, token, version)
@@ -442,6 +441,30 @@ private[commands] object CreateRecoveryProof {
       val fs = path.getFileSystem(conf)
       if (fs.exists(path) && !fs.delete(path, recursive) && fs.exists(path))
         throw new java.io.IOException(s"Could not retire CREATE proof at $path")
+    }
+  }
+
+  def onlyFirstDeclarations(spark: SparkSession, location: String): Boolean = {
+    val root = stagedRoot(spark, location)
+    val fs   = root.getFileSystem(spark.sessionState.newHadoopConf())
+    def directory(p: Path): Boolean = {
+      val status = fs.getFileLinkStatus(p)
+      status.isDirectory && !status.isSymlink
+    }
+    fs.exists(root) && directory(root) && {
+      val attempts = fs.listStatus(root)
+      attempts.nonEmpty && attempts.forall { attempt =>
+        val dir  = attempt.getPath
+        val name = dir.getName
+        scala.util.Try(java.util.UUID.fromString(name).toString).toOption.contains(name) && directory(dir) && {
+          val proofs = fs.listStatus(dir)
+          proofs.map(_.getPath.getName).toSet == Set("00000000000000000000", "00000000000000000000.declaration") &&
+          proofs.forall { proof =>
+            val status = fs.getFileLinkStatus(proof.getPath)
+            status.isFile && !status.isSymlink && status.getLen == 64L
+          }
+        }
+      }
     }
   }
 

@@ -6608,16 +6608,25 @@ case class CreateMaterializedViewCommand(
     val skipCreate =
       !replacingTarget && archived.isEmpty && recovery.isEmpty && sourceRules.values.exists(_.policy.skip) &&
         LakehouseRoots.managedTablesRoot(spark, dataIdent.database).isEmpty
-    if (
-      !replacingTarget && archived.isEmpty && recovery.isEmpty &&
-      !DeltaTable.isDeltaTable(spark, dataLocation) && CreateRecoveryProof.hasAttempt(spark, dataLocation)
-    )
-      throw new org.openivm.spark.common.OpenIvmCreateNotAdoptedException(
-        sqlIdent(name),
-        dataLocation,
-        "proof",
-        s"Missing the committed Delta history for the original CREATE attempt at $dataLocation; keeping its files"
-      )
+    val unfinishedDeclaration =
+      if (
+        !replacingTarget && archived.isEmpty && recovery.isEmpty &&
+        !DeltaTable.isDeltaTable(spark, dataLocation) && CreateRecoveryProof.hasAttempt(spark, dataLocation)
+      ) {
+        // No committed data is adopted. Only a fresh schema declaration may race for version zero.
+        if (
+          ifNotExists && requiredColumns.nonEmpty && !skipCreate && propagation.mode == ChangeFeedMode.Cdf &&
+          ReservedCreate.emptyTarget(spark, new Path(dataLocation), allowFirstCommitTemps = true) &&
+          CreateRecoveryProof.onlyFirstDeclarations(spark, dataLocation)
+        ) true
+        else
+          throw new org.openivm.spark.common.OpenIvmCreateNotAdoptedException(
+            sqlIdent(name),
+            dataLocation,
+            "proof",
+            s"Missing the committed Delta history for the original CREATE attempt at $dataLocation; keeping its files"
+          )
+      } else false
     // A missing Delta log cannot identify files left at a skipped-input target.
     if (skipCreate) {
       val path = new Path(dataLocation)
@@ -6626,7 +6635,7 @@ case class CreateMaterializedViewCommand(
         "Unmarked skipped-input CREATE location"
       )
     }
-    if (!replacingTarget && archived.isEmpty && recovery.isEmpty && !skipCreate)
+    if (!replacingTarget && archived.isEmpty && recovery.isEmpty && !skipCreate && !unfinishedDeclaration)
       reclaimUncommittedCreate(spark, name, dataIdent, dataLocation).foreach { reclaimed =>
         logWarning(
           s"[openivm] CREATE of ${sqlIdent(name)} removed $reclaimed, which an interrupted CREATE left at " +
@@ -7387,8 +7396,8 @@ case class CreateMaterializedViewCommand(
           }
           .map(new Path(_, createWriteToken))
       else None
-    val emptyDeclaredTarget = freshCdf && requiredColumns.nonEmpty && dataIdent == name &&
-      ifNotExists && dataFs.exists(new Path(dataPath, "_delta_log")) && ReservedCreate.emptyTarget(spark, dataPath)
+    val emptyDeclaredTarget = unfinishedDeclaration || (freshCdf && requiredColumns.nonEmpty && dataIdent == name &&
+      ifNotExists && dataFs.exists(new Path(dataPath, "_delta_log")) && ReservedCreate.emptyTarget(spark, dataPath))
     var stagingStarted = false
     var promotedLoad   = false
     var initialQuery   = viewBodySql
@@ -7435,7 +7444,7 @@ case class CreateMaterializedViewCommand(
     // forensics — trades_history failed 24× over 87 minutes because the
     // location had non-Delta Parquet from a prior partial write).
     profile.timeStep("create_cleanup_stale_location") {
-      if (!skipCreate) stagedLoad match {
+      if (!skipCreate && !unfinishedDeclaration) stagedLoad match {
         case None => cleanupStaleMvLocation(spark, dataLocation)
         case Some(staged) if managedRoot.nonEmpty && dataIdent == name =>
           ManagedCreateResidue.release(spark, dataIdent, new Path(dataLocation), staged)
@@ -7844,7 +7853,8 @@ case class CreateMaterializedViewCommand(
                             require(unclaimed, s"Declared CREATE location is claimed: $dataLocation")
                             reservationProof.declareEmpty(
                               DeltaTableVersion.requireSnapshot(spark, privatePath.toString),
-                              createWriteToken
+                              createWriteToken,
+                              allowFirstCommitTemps = unfinishedDeclaration
                             )
                           } finally {
                             if (privateFs.exists(privatePath) && !privateFs.delete(privatePath, true))

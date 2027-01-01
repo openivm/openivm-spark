@@ -79,17 +79,21 @@ private[commands] object ReservedCreate {
     RewriteLineage.sha256Utf8(hashes.sorted.mkString).getBytes(UTF_8)
   }
 
-  /** A failed Delta write can create its log directories before producing even one file. Reuse only those
-    * empty directories; the next transaction creates version zero without removing anything there.
-    */
-  def emptyTarget(spark: SparkSession, root: Path): Boolean = {
+  // HadoopFileSystemLogStore may leave the temporary open or closed before publishing its first commit.
+  private val firstCommitTemp =
+    """\.0{20}\.json\.[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.tmp""".r.pattern
+
+  def emptyTarget(spark: SparkSession, root: Path, allowFirstCommitTemps: Boolean = false): Boolean = {
     val fs                       = root.getFileSystem(spark.sessionState.newHadoopConf())
     def dir(path: Path): Boolean = fs.getFileLinkStatus(path).isDirectory && !fs.getFileLinkStatus(path).isSymlink
     !fs.exists(root) || (dir(root) && fs.listStatus(root).forall { entry =>
       val log = entry.getPath
       log.getName == "_delta_log" && dir(log) && fs.listStatus(log).forall { child =>
         val path = child.getPath
-        Set("_commits", "_staged_commits")(path.getName) && dir(path) && fs.listStatus(path).isEmpty
+        if (allowFirstCommitTemps && firstCommitTemp.matcher(path.getName).matches()) {
+          val status = fs.getFileLinkStatus(path)
+          status.isFile && !status.isSymlink
+        } else Set("_commits", "_staged_commits")(path.getName) && dir(path) && fs.listStatus(path).isEmpty
       }
     })
   }
