@@ -452,7 +452,8 @@ private[commands] object DeltaInputRefresh extends Logging {
     else s" once ALTER MATERIALIZED VIEW $view SET REFRESH POLICY AUTO allows it"
 
   // Auto-compaction can commit before the writer returns. Prove the whole interval, not just its last commit.
-  // Unanchored transactions cannot credit SET/UNSET. A metadata-bearing OPTIMIZE needs its exact predecessor.
+  // Without a baseline, a SET or UNSET counts only when it changes nothing but read-neutral properties of the version
+  // before it. A metadata-bearing OPTIMIZE needs its exact predecessor.
   def provesTargetInterval(
       log: DeltaLog,
       start: Long,
@@ -493,14 +494,22 @@ private[commands] object DeltaInputRefresh extends Logging {
       val operations = actions.collect { case info: CommitInfo => info.operation }
       val seal       = DeltaCommitClassifier.isRefreshSeal(actions)
       // A commit of metadata and protocol alone changes no row while its metadata keeps the target contract and its
-      // protocol only adds support for later writes or V2 checkpoints.
+      // protocol only adds support for later writes or V2 checkpoints. Without a baseline that contract is unknown: a commit of one
+      // metadata action alone counts only when it changes nothing but read-neutral properties of the version before it,
+      // as Fabric's separate V-Order setting does (#726). Metadata within OPTIMIZE or the refresh's own write gets the
+      // same proof.
       def metadataOnly(): Boolean = {
         val metadata = actions.collect { case m: Metadata => m }
         val upgrades = actions.collect { case p: Protocol => p }
-        val compatible = baseline.exists { base =>
-          actions.size == 1 + metadata.size + upgrades.size && actions.size > 1 &&
-          metadata.size <= 1 && metadata.forall(m => sameTarget(base.metadata, m)) &&
-          upgrades.size <= 1 && upgrades.forall(p => protocol.exists(DeltaSourceChanges.targetMaintenanceUpgrade(_, p)))
+        val compatible = baseline match {
+          case Some(base) =>
+            actions.size == 1 + metadata.size + upgrades.size && actions.size > 1 &&
+            metadata.size <= 1 && metadata.forall(m => sameTarget(base.metadata, m)) &&
+            upgrades.size <= 1 && upgrades.forall(p => protocol.exists(DeltaSourceChanges.targetMaintenanceUpgrade(_, p)))
+          case None =>
+            actions.size == 2 && metadata.size == 1 && previous
+              .orElse(scala.util.Try(log.getSnapshotAt(cursor).metadata).toOption)
+              .exists(DeltaSourceChanges.neutralMetadata(_, metadata.head))
         }
         protocol = upgrades.headOption.orElse(protocol)
         compatible
