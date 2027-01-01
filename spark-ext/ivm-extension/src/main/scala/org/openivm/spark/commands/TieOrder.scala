@@ -620,7 +620,7 @@ private[commands] final class UniqueKeys(
       case struct: CreateNamedStruct                  => struct.valExprs.flatMap(expand)
       // Unlike sorting only the entries, the array in its original order can reconstruct the entire observable map.
       case e: org.apache.spark.sql.catalyst.expressions.MapEntries if exact(e.child.dataType) => e +: expand(e.child)
-      case other => Seq(other)
+      case other                                                                              => Seq(other)
     }
     val expanded = ordering.flatMap(expand)
     val ids      = expanded.collect { case a: Attribute => a.exprId }.toSet

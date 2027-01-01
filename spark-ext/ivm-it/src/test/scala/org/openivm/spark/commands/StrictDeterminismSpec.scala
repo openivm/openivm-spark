@@ -50,11 +50,25 @@ class StrictDeterminismSpec extends IvmParitySpecBase("strict-determinism") with
       "WINDOW w AS (PARTITION BY k ORDER BY t DESC)"
     val manual = query.replace("row_number() OVER w", "row_number() OVER (PARTITION BY k ORDER BY t DESC, STRUCT(*))")
     val completed = StrictWindowOrder.complete(spark, query, RefreshPolicy.IncrementalStrict)
-    completed shouldBe manual
+    completed should not be query
+    sql(completed).queryExecution.analyzed.sameResult(sql(manual).queryExecution.analyzed) shouldBe true
     sql(completed).select("v", "n", "r", "s").orderBy("v").collect().toSeq shouldBe Seq(
-      Row("a", 1, 1, 2L), Row("b", 2, 1, 2L)
+      Row("a", 1, 1, 2L),
+      Row("b", 2, 1, 2L)
     )
     StrictWindowOrder.complete(spark, manual, RefreshPolicy.IncrementalStrict) shouldBe manual
+    val range = "SELECT last_value(v) OVER (PARTITION BY k ORDER BY t) AS last FROM sdt_peers"
+    StrictWindowOrder.complete(spark, range, RefreshPolicy.IncrementalStrict) shouldBe range
+    val unordered = "SELECT k, collect_list(v) OVER (PARTITION BY k) AS vs FROM sdt_peers"
+    val ordered   = StrictWindowOrder.complete(spark, unordered, RefreshPolicy.IncrementalStrict)
+    ordered should not be unordered
+    val whole = unordered.replace(
+      "PARTITION BY k)",
+      "PARTITION BY k ORDER BY struct(*) " +
+        "ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)"
+    )
+    sql(ordered).queryExecution.analyzed.sameResult(sql(whole).queryExecution.analyzed) shouldBe true
+
   }
 
   it("persists the completed latest-row order through tied inserts, deletes and updates") {
@@ -62,7 +76,10 @@ class StrictDeterminismSpec extends IvmParitySpecBase("strict-determinism") with
     sql("INSERT INTO sdt_ties VALUES (1, 1, 'a', 1.0), (1, 1, 'b', 2.0), (2, 3, 'c', 3.0), (3, 5, 'q', 4.0)")
     val query = latest("sdt_ties", ", struct(*)")
     create("sdt_ties_mv", "INCREMENTAL STRICT", latest("sdt_ties"))
-    meta("sdt_ties_mv").get.querySql.toLowerCase(java.util.Locale.ROOT) shouldBe query.toLowerCase(java.util.Locale.ROOT)
+    val stored = meta("sdt_ties_mv").get.querySql
+    StrictWindowOrder
+      .normalized(sql(stored).queryExecution.analyzed)
+      .sameResult(StrictWindowOrder.normalized(sql(query).queryExecution.analyzed)) shouldBe true
     meta("sdt_ties_mv").get.refreshTypeName shouldBe "WINDOW_PARTITION"
     assertMvCorrect("sdt_ties_mv", query)
     Seq(
