@@ -1,6 +1,7 @@
 package org.openivm.spark.commands
 
-import java.nio.file.Paths
+import java.nio.charset.StandardCharsets.UTF_8
+import java.nio.file.{Files, Paths}
 
 import org.openivm.spark.common.{DeltaTableVersion, MvCatalog}
 import org.openivm.spark.common.rocksdb.{OpenIvmStateSync, StateSyncWriterLeaseSpec}
@@ -20,8 +21,12 @@ private[commands] object RewrittenCreateStop {
     spark.sql("INSERT INTO default.rc807_a VALUES (1,7),(1,7),(2,9)")
     spark.sql("INSERT INTO default.rc807_b VALUES (1),(1)")
     OpenIvmStateSync.backupNow(spark)
-    CreateRecoveryProof.withPublicationHook { (_, promoted) =>
-      if (!promoted) Runtime.getRuntime.halt(73)
+    CreateRecoveryProof.withPublicationHook { (marker, promoted) =>
+      if (!promoted && Set("_openivm-backed-create-v1", "_openivm-direct-create-v1")(marker.getName)) {
+        val target = DeltaTableVersion.requireSnapshot(spark, marker.getParent.toString)
+        Files.write(Paths.get(args(0)).resolve("committed-load"), target.deltaLog.dataPath.toString.getBytes(UTF_8))
+        Runtime.getRuntime.halt(73)
+      }
     }(spark.sql(ddl).collect())
   }
 }
@@ -34,7 +39,7 @@ class RewrittenCreateRecoverySpec extends ColdCreateProofFixture {
     StateSyncWriterLeaseSpec.awaitExpiry(directory.resolve("sync"))
     session(directory, 1) { spark =>
       val name   = spark.sessionState.sqlParser.parseTableIdentifier(view)
-      val path   = MvCommandHelper.mvLocation(spark, name)
+      val path   = new String(Files.readAllBytes(directory.resolve("committed-load")), UTF_8)
       val before = DeltaTableVersion.requireSnapshot(spark, path)
       MvCatalog.lookupStored(spark, name) shouldBe None
       spark.sql(ddl).collect()
