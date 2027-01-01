@@ -77,8 +77,13 @@ private[commands] object PublishedTable {
   def intendsDestination(meta: MvMetadata, path: String): Boolean =
     meta.properties.get(Location).contains(path)
 
-  def missingDestination(spark: SparkSession, meta: MvMetadata): Boolean =
-    meta.properties.contains(Table) && !MvCatalog.relationExists(spark, sqlIdent(sibling(spark, meta)))
+  def destinationNeedsCreate(spark: SparkSession, meta: MvMetadata): Boolean =
+    meta.properties.contains(Table) && {
+      val target = sibling(spark, meta)
+      !MvCatalog.relationExists(spark, sqlIdent(target)) ||
+      (meta.properties.contains(RetiredOwner) &&
+        !logFor(spark, target).update().metadata.configuration.get(Owner).contains(generation(meta)))
+    }
 
   def changesDestination(meta: MvMetadata, next: Map[String, String]): Boolean =
     meta.properties.filter(kv => Options(kv._1)) != next.filter(kv => Options(kv._1))
