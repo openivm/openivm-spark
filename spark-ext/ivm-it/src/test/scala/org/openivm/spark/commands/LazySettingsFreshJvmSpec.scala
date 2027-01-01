@@ -78,9 +78,7 @@ private[commands] object LazySettingsFreshJvmProbe {
       } else {
         val Seq(settings, refreshId, full, static) = Files.readAllLines(receipt, UTF_8).asScala.toSeq
         // Nothing has run in this JVM yet, as in a new notebook that replays evidence first.
-        val digests = SqlSettingsDigestInput
-          .registrations(spark, SqlSettingsDigestInput(spark))
-          .map(FullSourceSnapshot.settingsDigest(spark.version, _, false, false))
+        val digests = FullSourceSnapshot.settingsCandidates(spark)
         val checks = Seq(
           "settings" -> Try {
             val recorded                             = Files.readAllLines(recordedSettings, UTF_8).asScala.toSet

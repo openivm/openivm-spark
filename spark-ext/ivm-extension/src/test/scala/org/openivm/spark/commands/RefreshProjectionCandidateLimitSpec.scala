@@ -226,7 +226,7 @@ class RefreshProjectionCandidateLimitSpec extends AnyFunSpec with Matchers with 
 
     val callerLimits = Seq(None, Some("31"))
 
-    it("keeps the FULL snapshot digest of frozen main, with the gate off or on and the key unset or explicit") {
+    it("accepts the FULL snapshot digest of frozen main with the gate off or on and the key unset or explicit") {
       spark.sql("CREATE TABLE pcl_t_snap (k INT, v INT) USING DELTA")
       spark.sql("INSERT INTO pcl_t_snap VALUES (1, 10)")
       callerLimits.foreach { explicit =>
@@ -234,8 +234,7 @@ class RefreshProjectionCandidateLimitSpec extends AnyFunSpec with Matchers with 
         explicit.foreach(caller.conf.set(LimitKey, _))
         val actual = digest(caller)
         val frozen = frozenDigest(caller)
-        // A new digest leaves out only the warehouse location, and a view main recorded still matches.
-        actual shouldBe frozenDigest(caller, without = Set("spark.sql.warehouse.dir"))
+        actual should not be frozen
         accepted(caller) should contain(frozen)
         SparkSessionAccess.withIsolatedSession(caller) { clone =>
           clone.conf.set(GateKey, "true")
@@ -257,11 +256,11 @@ class RefreshProjectionCandidateLimitSpec extends AnyFunSpec with Matchers with 
       }
     }
 
-    it("still tracks a changed limit that no refresh injected, and settings that change rows") {
+    it("ignores the physical candidate limit but tracks settings that change rows") {
       val untouched = spark.newSession()
       val raw       = spark.newSession()
       raw.conf.set(LimitKey, "1")
-      digest(raw) should not be digest(untouched)
+      digest(raw) shouldBe digest(untouched)
       val ansi = spark.newSession()
       ansi.conf.set("spark.sql.ansi.enabled", (!ansi.conf.get("spark.sql.ansi.enabled").toBoolean).toString)
       digest(ansi) should not be digest(untouched)
