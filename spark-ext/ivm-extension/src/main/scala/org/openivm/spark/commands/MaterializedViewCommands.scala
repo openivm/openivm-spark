@@ -24678,23 +24678,96 @@ case class DropMaterializedViewCommand(
             MaterializedViewLifecycle.releaseStoppedDrop(spark, name, meta)
           }
         }
-      val preflight = (if (retired.isDefined) None else lookupRoot()).map { meta =>
-        val plan = StreamingTableManager.resolveMaterializedCascadePlan(spark, meta, restrict = !allowCascade)
-        planned = Some(plan)
-        (meta, plan, MvCatalog.mvIdentity(meta), mvBackingIdentity(spark, meta))
+      val candidate = (if (retired.isDefined) None else lookupRoot()).map { meta =>
+        (meta, MvCatalog.mvIdentity(meta), mvBackingIdentity(spark, meta))
       }
-      val root = retired.map(_.meta).orElse(preflight.map(_._1))
+      def checkGeneration(meta: MvMetadata): Unit = {
+        val (original, identity, backing) = candidate.getOrElse {
+          throw new AnalysisException(
+            "_LEGACY_ERROR_TEMP_2273",
+            Map("message" -> s"Materialized view '$viewName' appeared during DROP admission")
+          )
+        }
+        if (
+          meta.location != original.location || MvCatalog.mvIdentity(meta) != identity ||
+          mvBackingIdentity(spark, meta) != backing
+        )
+          throw new AnalysisException(
+            "_LEGACY_ERROR_TEMP_2273",
+            Map("message" -> s"Materialized view '$viewName' changed during DROP admission")
+          )
+      }
+      def discover(meta: MvMetadata): StreamingTableManager.CascadePlan =
+        StreamingTableManager.resolveMaterializedCascadePlan(spark, meta, restrict = !allowCascade)
+
+      def changedDependencies(): Nothing = {
+        planned = None
+        throw new AnalysisException(
+          "_LEGACY_ERROR_TEMP_2273",
+          Map("message" -> s"Materialized view '$viewName' dependencies changed during DROP admission")
+        )
+      }
+      def requireSameGenerations(
+          previous: StreamingTableManager.CascadePlan,
+          next: StreamingTableManager.CascadePlan
+      ): Unit = {
+        val byIdentity = previous.descendants.map(t => t.identity -> t.copy(causedBy = None)).toMap
+        if (
+          next.root != previous.root ||
+          next.descendants.exists(t => byIdentity.get(t.identity).exists(_ != t.copy(causedBy = None)))
+        ) changedDependencies()
+      }
+
+      val cascadeKey = s"drop-cascade:${FeatureGate.stateWarehouse(spark)}"
+      def rediscover(): Option[StreamingTableManager.CascadePlan] =
+        RefreshMutex.withLock(cascadeKey, admission()) {
+          lookupRoot().map { meta =>
+            checkGeneration(meta)
+            val next = discover(meta)
+            planned.foreach(requireSameGenerations(_, next))
+            next
+          }
+        }
+
+      // A concurrent DROP can remove a catalog row or its witness during optimistic discovery.
+      // Confirm any refusal after active drops drain, without holding any target guard.
+      planned = candidate.flatMap { case (meta, _, _) =>
+        try Some(discover(meta))
+        catch {
+          case (_: AnalysisException | _: java.io.FileNotFoundException) if allowCascade => rediscover()
+        }
+      }
+      val root = retired.map(_.meta).orElse(candidate.map(_._1))
       val rootIdentity =
         StreamingDependencyCatalog.materializedIdentity(root.map(m => metaName(m.name)).getOrElse(viewName))
-      val lockKeys =
-        mvLockKeys(spark, name, root) ++
-          Seq(name.table, rootIdentity) ++ preflight.toSeq.flatMap(_._2.descendants.map(_.identity)) ++
-          (if (root.isEmpty) CreateRecoveryProof.wrapperLocks(spark, name) else Nil)
-      val admissionDeadline = admission()
-      val publish = RefreshMutex.withLocks(
-        lockKeys ++ retired.toSeq.flatMap(r => RestoredGeneration.locks(spark, name, r.live)),
-        admissionDeadline
-      ) {
+      val rootKeys = mvLockKeys(spark, name, root) ++ Seq(name.table, rootIdentity) ++
+        retired.toSeq.flatMap(r => RestoredGeneration.locks(spark, name, r.live)) ++
+        (if (root.isEmpty) CreateRecoveryProof.wrapperLocks(spark, name) else Nil)
+      object ReplanCascade  extends scala.util.control.ControlThrowable
+      object RetryDiscovery extends scala.util.control.ControlThrowable
+      var retriedDiscovery = false
+      def withAdmission[A](body: LifecycleDeadline => A): A = {
+        @scala.annotation.tailrec
+        def attempt(): A = {
+          val deadline = admission()
+          val keys     = rootKeys ++ planned.toSeq.flatMap(_.descendants.map(_.identity))
+          val result =
+            try Some(RefreshMutex.withLocks(Seq(cascadeKey), keys, deadline)(body(deadline)))
+            catch {
+              case ReplanCascade => None
+              case RetryDiscovery =>
+                retriedDiscovery = true
+                planned = rediscover()
+                None
+            }
+          result match {
+            case Some(publish) => publish
+            case None          => attempt()
+          }
+        }
+        attempt()
+      }
+      val publish = withAdmission { admissionDeadline =>
         if (retired.nonEmpty) MvCatalog.withLifecycle(spark, name) {
           val (recordRemoval, publishDrop) = OpenIvmStateSync.prepareDropBackup(spark)
           OpenIvmStateBarrier.withMutation(spark) {
@@ -24707,16 +24780,16 @@ case class DropMaterializedViewCommand(
         else {
           lazy val lost = LostViewState.leftover(spark, name)
           lazy val retainedRemoval =
-            if (preflight.isEmpty && lost.isEmpty) RetainedCreateRegistration.drop(spark, name) else None
+            if (candidate.isEmpty && lost.isEmpty) RetainedCreateRegistration.drop(spark, name) else None
           lookupRoot() match {
-            case None if preflight.isEmpty && (removedUnpublished || MvCatalog.withLifecycle(spark, name) {
+            case None if candidate.isEmpty && (removedUnpublished || MvCatalog.withLifecycle(spark, name) {
                   LostViewState.dropWrapper(spark, name, lost, "DROP MATERIALIZED VIEW")
                 }) =>
               OpenIvmStateSync.retryDropBackup(spark)
             case None
-                if preflight.isEmpty && StreamingDependencyWitness.configured(spark) && lost.exists(_.refreshed) =>
+                if candidate.isEmpty && StreamingDependencyWitness.configured(spark) && lost.exists(_.refreshed) =>
               throw LostViewState.unremovable(spark, lost.get, "DROP MATERIALIZED VIEW")
-            case None if preflight.isEmpty && !StreamingDependencyWitness.configured(spark) && lost.nonEmpty =>
+            case None if candidate.isEmpty && !StreamingDependencyWitness.configured(spark) && lost.nonEmpty =>
               LostViewState.requireUnread(spark, lost.get, "DROP MATERIALIZED VIEW")
               MvCatalog.withLifecycle(spark, name)(LostViewState.release(spark, lost.get))
               outcome = "drop_lost_state_released"
@@ -24724,6 +24797,14 @@ case class DropMaterializedViewCommand(
             case None if retainedRemoval.nonEmpty =>
               outcome = "drop_unpublished_retained_input"
               retainedRemoval.get
+            case None if allowCascade && !MvCatalog.relationExists(spark, sqlIdent(name)) && candidate.forall {
+                  case (meta, _, _) =>
+                    val path = new Path(meta.location)
+                    !path.getFileSystem(spark.sessionState.newHadoopConf()).exists(path) &&
+                    (!meta.usesBackingDataTable || !MvCatalog.relationExists(spark, sqlIdent(dataTableId(name))))
+                } =>
+              outcome = "drop_missing_ignored"
+              OpenIvmStateSync.retryDropBackup(spark)
             case None if ifExists =>
               outcome = "drop_missing_ignored"
               reclaimInterruptedCreates(spark, name)
@@ -24738,47 +24819,32 @@ case class DropMaterializedViewCommand(
                       "materialized view. Drop it with DROP TABLE or DROP VIEW.")
                   )
                 )
-              throw new AnalysisException(
-                "TABLE_OR_VIEW_NOT_FOUND",
-                Map("relationName" -> sqlIdent(name))
-              )
+              throw new AnalysisException("TABLE_OR_VIEW_NOT_FOUND", Map("relationName" -> sqlIdent(name)))
             case Some(meta) =>
-              val (plannedMeta, plannedPlan, plannedMvIdentity, plannedBackingIdentity) = preflight.getOrElse {
-                throw new AnalysisException(
-                  "_LEGACY_ERROR_TEMP_2273",
-                  Map("message" -> s"Materialized view '$viewName' appeared during DROP admission")
-                )
-              }
-              if (
-                meta.location != plannedMeta.location ||
-                MvCatalog.mvIdentity(meta) != plannedMvIdentity ||
-                mvBackingIdentity(spark, meta) != plannedBackingIdentity
-              )
-                throw new AnalysisException(
-                  "_LEGACY_ERROR_TEMP_2273",
-                  Map("message" -> s"Materialized view '$viewName' changed during DROP admission")
-                )
-              val plan = StreamingTableManager.resolveMaterializedCascadePlan(
-                spark,
-                meta,
-                plannedPlan.observed,
-                restrict = !allowCascade
-              )
-              // A concurrent DROP can already have dropped planned dependents, with theirs. This DROP holds the guards
-              // of every planned one, so it drops those left. A dependent it did not plan, or one changed, refuses.
+              checkGeneration(meta)
+              val plannedPlan = planned.getOrElse(throw RetryDiscovery)
+              val plan =
+                try
+                  StreamingTableManager.resolveMaterializedCascadePlan(
+                    spark,
+                    meta,
+                    plannedPlan.observed,
+                    restrict = !allowCascade
+                  )
+                catch {
+                  case (_: AnalysisException | _: java.io.FileNotFoundException) if allowCascade && !retriedDiscovery =>
+                    throw RetryDiscovery
+                }
               if (
                 plan.root != plannedPlan.root || !plan.descendants.forall(plannedPlan.descendants.contains) ||
                 !plan.parentsByIdentity.forall { case (identity, parents) =>
                   plannedPlan.parentsByIdentity.get(identity).contains(parents)
                 }
               ) {
-                planned = None
-                throw new AnalysisException(
-                  "_LEGACY_ERROR_TEMP_2273",
-                  Map(
-                    "message" -> s"Materialized view '$viewName' dependencies changed during DROP admission"
-                  )
-                )
+                if (!allowCascade) changedDependencies()
+                requireSameGenerations(plannedPlan, plan)
+                planned = Some(plan)
+                throw ReplanCascade
               }
               planned = Some(plan)
               if (!allowCascade) MaterializedDropPolicy.requireLeaf(spark, name, plan.descendants)

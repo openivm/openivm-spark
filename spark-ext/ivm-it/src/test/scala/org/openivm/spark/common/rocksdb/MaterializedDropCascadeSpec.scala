@@ -2,6 +2,8 @@ package org.openivm.spark.common.rocksdb
 
 import java.io.File
 import java.nio.file.Files
+import java.util.concurrent.{CountDownLatch, FutureTask, TimeUnit}
+import java.util.concurrent.atomic.AtomicBoolean
 import org.apache.hadoop.fs.Path
 import org.apache.logging.log4j.Level
 import org.apache.logging.log4j.core.{LogEvent, LoggerContext}
@@ -10,7 +12,11 @@ import org.apache.logging.log4j.core.config.Property
 import org.apache.logging.log4j.core.layout.PatternLayout
 import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.TableIdentifier
-import org.openivm.spark.commands.{DropMaterializedViewCommand, OpenIvmCascadeDroppedException}
+import org.openivm.spark.commands.{
+  CommandConcurrencyInjection,
+  DropMaterializedViewCommand,
+  OpenIvmCascadeDroppedException
+}
 import org.openivm.spark.common.{FeatureGate, MvCatalog}
 import org.openivm.spark.parity.base.{CdfMode, InterceptMode, IvmParityMode, IvmParitySpecBase}
 import org.scalatest.LoneElement._
@@ -37,6 +43,49 @@ abstract class MaterializedDropCascadeScenarios extends IvmParitySpecBase("mv-dr
     FeatureGate.StatePathKey    -> new File(warehouseDir, "state").getAbsolutePath,
     FeatureGate.StateSyncUriKey -> new File(warehouseDir, "remote").toURI.toString
   )
+
+  it("replans an overlapping CASCADE after another DROP removes their shared reader") {
+    spark.conf.set(FeatureGate.StateSyncAsyncEnabledKey, "false")
+    val db = s"mdc_overlap_$modeLabel"
+    sql(s"CREATE DATABASE $db")
+    sql(s"CREATE TABLE $db.src USING DELTA AS SELECT 1 AS id")
+    for (view <- Seq("a", "b", "keep"))
+      sql(s"CREATE MATERIALIZED VIEW $db.$view AS SELECT id FROM $db.src")
+    sql(s"CREATE MATERIALIZED VIEW $db.shared AS SELECT a.id FROM $db.a a JOIN $db.b b ON a.id = b.id")
+    sql(s"CREATE MATERIALIZED VIEW $db.only_a AS SELECT id FROM $db.a")
+
+    def drop(view: String): Seq[String] =
+      sql(s"DROP MATERIALIZED VIEW $db.$view CASCADE").collect().toSeq.map(_.getString(0))
+
+    val discovered = new CountDownLatch(1)
+    val resume     = new CountDownLatch(1)
+    val firstPlan  = new AtomicBoolean(true)
+    val first = new FutureTask[Seq[String]](() =>
+      CommandConcurrencyInjection.sampleStage.withValue(Some { stage =>
+        if (stage == "cascade_readers" && firstPlan.compareAndSet(true, false)) {
+          discovered.countDown()
+          assert(resume.await(90, TimeUnit.SECONDS))
+        }
+      })(drop("a"))
+    )
+    val planner = new Thread(first, "overlapping-cascade")
+    planner.setDaemon(true)
+    planner.start()
+    try {
+      discovered.await(30, TimeUnit.SECONDS) shouldBe true
+      drop("b") shouldBe Seq(s"spark_catalog.$db.shared")
+      drop("shared") shouldBe empty
+      intercept[AnalysisException](
+        sql(s"DROP MATERIALIZED VIEW $db.shared RESTRICT").collect()
+      ).getSqlState shouldBe "42P01"
+      resume.countDown()
+      first.get(90, TimeUnit.SECONDS) shouldBe Seq(s"spark_catalog.$db.only_a")
+      assertMvCorrect(s"$db.keep", "SELECT 1 AS id")
+    } finally {
+      resume.countDown()
+      planner.join(90000L)
+    }
+  }
 
   Seq(false, true).foreach { async =>
     it(s"reports a parent DROP, rebuilds both models and drops a three-level chain with IF EXISTS (async $async)") {

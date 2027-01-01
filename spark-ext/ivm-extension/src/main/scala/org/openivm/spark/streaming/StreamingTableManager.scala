@@ -14,6 +14,7 @@ import org.apache.spark.sql.delta.{DeltaLog, DeltaOptions, Snapshot}
 import org.apache.spark.sql.streaming.{StreamingQuery, StreamingQueryException, StreamingQueryListener}
 import org.apache.spark.sql.types.{TimestampNTZType, TimestampType}
 import org.openivm.spark.commands.{
+  CommandConcurrencyInjection,
   DeltaInputPlan,
   MaterializedCascadeSources,
   MaterializedViewLifecycle,
@@ -2213,7 +2214,9 @@ object StreamingTableManager {
       .toSet
     // MV children bind to the managed generation, even when an unowned replacement now occupies the location.
     val managed = parent.target.copy(deltaTableId = parent.replacedDeltaId.getOrElse(parent.target.deltaTableId))
-    val materializedChildren = sources.childrenOf(managed, parent.unlinked).map { meta =>
+    val readers = sources.childrenOf(managed, parent.unlinked)
+    if (forDrop) CommandConcurrencyInjection.sampleStage.value.foreach(_("cascade_readers"))
+    val materializedChildren = readers.map { meta =>
       val node = materializedNode(spark, meta)
       node.target.dependencySources.find(_.parentIdentity == parent.target.identity).foreach { source =>
         if (
