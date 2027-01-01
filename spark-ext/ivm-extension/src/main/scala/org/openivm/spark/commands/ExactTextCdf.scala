@@ -19,7 +19,7 @@ import org.apache.spark.sql.catalyst.plans.logical.{
 }
 import org.apache.spark.sql.functions.{col, count, lit}
 import org.apache.spark.sql.delta.Snapshot
-import org.apache.spark.sql.types.StringType
+import org.apache.spark.sql.types.{ArrayType, DataType, MapType, StringType, StructType, TimestampType}
 import org.openivm.spark.common._
 import org.openivm.spark.compiler.{SparkExpressionPrepass, SparkTimeTravelSql}
 
@@ -310,8 +310,21 @@ private[commands] object ExactTextCdf {
 
     def warmKnown: Boolean = !supportsGroupedEvidence && known
 
+    private def containsTimestamp(dataType: DataType): Boolean = dataType match {
+      case TimestampType          => true
+      case ArrayType(element, _)  => containsTimestamp(element)
+      case MapType(key, value, _) => containsTimestamp(key) || containsTimestamp(value)
+      case schema: StructType     => schema.fields.exists(f => containsTimestamp(f.dataType))
+      case _                      => false
+    }
+
     private def groupedDigest(head: Snapshot, version: Long, origin: String): Option[String] = Try {
       val conf = spark.sessionState.conf
+      if (origin == CreateGroupOrigin) {
+        // A successful CTAS does not prove that Delta preserved the rows through its write layout.
+        require(!head.metadata.partitionSchema.fields.exists(_.dataType.isInstanceOf[StringType]))
+        require(conf.parquetOutputTimestampType.toString != "TIMESTAMP_MILLIS" || !containsTimestamp(head.schema))
+      }
       require(
         supportsGroupedEvidence && key.id == head.metadata.id && !conf.ignoreMissingFiles && !conf.ignoreCorruptFiles
       )

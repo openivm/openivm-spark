@@ -325,6 +325,60 @@ class CalendarKeyedCdfSpec extends IvmParitySpecBase("calendar-keyed") with CdfM
     check()
   }
 
+  it("does not certify a CREATE that normalizes an empty string partition key") {
+    sql("CREATE TABLE ckp_anchors(k STRING, d DATE) USING DELTA")
+    sql("CREATE TABLE ckp_hits(k STRING, d DATE) USING DELTA")
+    sql("INSERT INTO ckp_anchors VALUES ('', DATE'2026-01-03'), ('b', DATE'2026-01-04')")
+    sql("INSERT INTO ckp_hits VALUES ('b', DATE'2026-01-04')")
+    val view = "ckp_counts"
+    val query = """WITH spans AS (SELECT k, d AS hi, date_sub(d,2) AS lo FROM ckp_anchors),
+                  | counts AS (SELECT s.k, s.hi, count(h.d) AS n FROM spans s
+                  | LEFT JOIN ckp_hits h ON s.k=h.k AND s.hi>=h.d AND s.lo<=h.d GROUP BY s.k,s.hi)
+                  | SELECT k, hi, n FROM counts""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW $view USING DELTA PARTITIONED BY (k) REFRESH POLICY INCREMENTAL STRICT AS $query")
+    val id   = spark.sessionState.sqlParser.parseTableIdentifier(view)
+    val meta = MvCatalog.lookup(spark, id).get
+    meta.properties.contains(ClockedCdf.Property) shouldBe true
+    sql(s"SELECT * FROM ($query) WHERE k = ''").count() shouldBe 1L
+    sql(s"SELECT * FROM delta.`${meta.location}` WHERE k IS NULL").count() shouldBe 1L
+
+    sql("UPDATE ckp_hits SET d = DATE'2026-01-01' WHERE k = 'b'")
+    ExactTextCdf.forgetProofsForTesting()
+    val error = intercept[org.apache.spark.sql.AnalysisException](refreshMv(view))
+    error.getMessage should include("its historical CDF text cut does not hold")
+    mvDataVersion(view) shouldBe 0L
+    meta.properties.contains(ExactTextCdf.ClockedGroupRowsProperty) shouldBe false
+  }
+
+  it("does not certify a CREATE that truncates nested timestamp values") {
+    sql("CREATE TABLE ckt_anchors(k STRING, d DATE) USING DELTA")
+    sql("CREATE TABLE ckt_hits(k STRING, d DATE) USING DELTA")
+    sql("INSERT INTO ckt_anchors VALUES ('a', DATE'2026-01-03'), ('b', DATE'2026-01-04')")
+    sql("INSERT INTO ckt_hits VALUES ('b', DATE'2026-01-04')")
+    val view = "ckt_counts"
+    val query = """WITH spans AS (SELECT k, d AS hi, date_sub(d,2) AS lo FROM ckt_anchors),
+                  | counts AS (SELECT s.k, s.hi, count(h.d) AS n FROM spans s
+                  | LEFT JOIN ckt_hits h ON s.k=h.k AND s.hi>=h.d AND s.lo<=h.d GROUP BY s.k,s.hi)
+                  | SELECT k, hi, n,
+                  | named_struct('t', CAST(hi AS TIMESTAMP) + INTERVAL 123 MICROSECONDS) AS stamp
+                  | FROM counts""".stripMargin
+    MvCommandHelper.withSessionConf(spark, Map("spark.sql.parquet.outputTimestampType" -> "TIMESTAMP_MILLIS")) {
+      sql(s"CREATE MATERIALIZED VIEW $view REFRESH POLICY INCREMENTAL STRICT AS $query")
+      val id   = spark.sessionState.sqlParser.parseTableIdentifier(view)
+      val meta = MvCatalog.lookup(spark, id).get
+      meta.properties.contains(ClockedCdf.Property) shouldBe true
+      sql(s"SELECT * FROM ($query) WHERE unix_micros(stamp.t) % 1000 = 123").count() shouldBe 2L
+      sql(s"SELECT * FROM delta.`${meta.location}` WHERE unix_micros(stamp.t) % 1000 = 0").count() shouldBe 2L
+
+      sql("UPDATE ckt_hits SET d = DATE'2026-01-01' WHERE k = 'b'")
+      ExactTextCdf.forgetProofsForTesting()
+      val error = intercept[org.apache.spark.sql.AnalysisException](refreshMv(view))
+      error.getMessage should include("its historical CDF text cut does not hold")
+      mvDataVersion(view) shouldBe 0L
+      meta.properties.contains(ExactTextCdf.ClockedGroupRowsProperty) shouldBe false
+    }
+  }
+
   it("repairs grouped time intervals when a match moves or disappears") {
     sql("CREATE TABLE anchors(k STRING, d DATE) USING DELTA")
     sql("CREATE TABLE hits(k STRING, d DATE) USING DELTA")
