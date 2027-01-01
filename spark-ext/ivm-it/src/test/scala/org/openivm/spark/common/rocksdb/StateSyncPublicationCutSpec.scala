@@ -1,11 +1,13 @@
 package org.openivm.spark.common.rocksdb
 
 import org.apache.spark.sql.catalyst.TableIdentifier
-import org.openivm.spark.common.{CdfWatermarkCatalog, FeatureGate, MvCatalog}
+import org.openivm.spark.commands.CommandConcurrencyInjection
+import org.openivm.spark.common.{CdfWatermarkCatalog, FeatureGate, MvCatalog, RetainedDeltaRows}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 import java.io.File
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.{CopyOnWriteArrayList, CountDownLatch, Executors, TimeUnit}
 import scala.concurrent.duration._
 import scala.concurrent.{Await, ExecutionContext, Future}
@@ -135,6 +137,75 @@ abstract class StateSyncPublicationCutScenarios(incremental: Boolean)
   }
   it(s"$format installs a restored committed cut before its first synchronous publication") {
     exercise(1, crash = false, cold = true)
+  }
+  it(s"$format publishes a CREATE and REFRESH while another subscription has an unfinalized write") {
+    val prefix = s"sspc_${format.toLowerCase}_subscription"
+    Seq("slow", "fast").foreach { suffix =>
+      sql(s"CREATE TABLE ${prefix}_${suffix}_src (id INT, v INT) USING DELTA")
+      sql(s"INSERT INTO ${prefix}_${suffix}_src VALUES (1, 10)")
+      sql(
+        s"CREATE MATERIALIZED VIEW ${prefix}_$suffix AS SELECT id, v FROM " +
+          s"${prefix}_${suffix}_src WITH ('changeFeedMode'='cdf')"
+      )
+      sql(s"INSERT INTO ${prefix}_${suffix}_src VALUES (2, 20)")
+    }
+    val before                        = MvCatalog.lookup(spark, TableIdentifier(s"${prefix}_slow")).get
+    val key                           = before.name.database.fold(before.name.table)(db => s"$db.${before.name.table}")
+    val parked                        = new CountDownLatch(1)
+    val release                       = new CountDownLatch(1)
+    val owner                         = new AtomicReference[Thread]()
+    val pool                          = Executors.newFixedThreadPool(2)
+    implicit val ec: ExecutionContext = ExecutionContext.fromExecutor(pool)
+    val stopped                       = new IllegalStateException("stopped subscription before finalization")
+    receipts.clear()
+    OpenIvmStateSync.setStateSyncRequestReceiptHookForTesting(receipt => { receipts.add(receipt); () })
+    try
+      CommandConcurrencyInjection.withBeforeRefreshFinalize {
+        if (Thread.currentThread() == owner.get()) {
+          parked.countDown()
+          require(release.await(90, TimeUnit.SECONDS), "subscription writer was not released")
+          throw stopped
+        }
+      } {
+        val slow = Future {
+          owner.set(Thread.currentThread())
+          refreshMv(s"${prefix}_slow")
+        }
+        var created = Option.empty[Future[Unit]]
+        try {
+          parked.await(30, TimeUnit.SECONDS) shouldBe true
+          RetainedDeltaRows.pending(spark, key).isDefined shouldBe true
+          Await.result(Future { refreshMv(s"${prefix}_fast") }, 30.seconds)
+          slow.isCompleted shouldBe false
+          receipts.clear()
+          created = Some(Future {
+            sql(
+              s"CREATE MATERIALIZED VIEW ${prefix}_new AS SELECT id, v FROM " +
+                s"${prefix}_fast_src WITH ('changeFeedMode'='cdf')"
+            )
+            ()
+          })
+          Await.result(created.get, 30.seconds)
+          slow.isCompleted shouldBe false
+          receipts.asScala.exists(r => r.acknowledged && r.coverageProven) shouldBe true
+        } finally {
+          release.countDown()
+          intercept[IllegalStateException](Await.result(slow, 60.seconds)) shouldBe stopped
+          created.foreach(Await.result(_, 60.seconds))
+        }
+      }
+    finally {
+      release.countDown()
+      pool.shutdown()
+    }
+    restore(restart = true)
+    MvCatalog.lookup(spark, before.name).get shouldBe before
+    RetainedDeltaRows.pending(spark, key) shouldBe None
+    refreshMv(s"${prefix}_slow")
+    Seq("slow", "fast", "new").foreach { suffix =>
+      val source = if (suffix == "new") "fast" else suffix
+      assertMvCorrect(s"${prefix}_$suffix", s"SELECT id, v FROM ${prefix}_${source}_src")
+    }
   }
 }
 
