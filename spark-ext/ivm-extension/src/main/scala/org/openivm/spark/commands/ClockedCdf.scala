@@ -581,10 +581,11 @@ private[commands] object ClockedCdf {
           head.version
         )
       }
-      // An idle plan neither uses nor certifies the stored groups. Clock-window recompute can still repair an
-      // unproven region on an otherwise quiet cut, so let it retain its proof.
+      // A quiet cut does not use or certify stored groups. Clock-window recompute can still repair an
+      // unproven region, so let it retain its proof.
       val checkGroups = proveGroups &&
-        (batches.nonEmpty || !plan.unchanged(last) || plan.isInstanceOf[ClockWindow.Recompute])
+        (batches.exists(batch => !keptRows(batch.baseTable)) || !plan.unchanged(last) ||
+          plan.isInstanceOf[ClockWindow.Recompute])
       val textWindow = pinned.sources.exists(plan.textWindow) || checkGroups
       val durableGroups = checkGroups && !plan.isInstanceOf[ClockWindow.Recompute] && pinned.emptySources.isEmpty &&
         !meta.properties.contains(DeltaSourcePolicy.Property) && proofQuery.isEmpty && agedNames.isEmpty
