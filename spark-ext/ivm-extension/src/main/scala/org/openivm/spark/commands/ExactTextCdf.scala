@@ -298,23 +298,28 @@ private[commands] object ExactTextCdf {
     def known: Boolean                = key.build.nonEmpty && verified.contains(key)
     def remember(version: Long): Unit = if (key.build.nonEmpty) record(key.copy(version = version))
 
+    private lazy val groupedSources = inputs.sources.sortBy(_.name)
+
+    def supportsGroupedEvidence: Boolean =
+      durableGroups && subscription.isEmpty && inputs.readsOnlySnapshots && inputs.emptySources.isEmpty &&
+        !inputs.hasLogicalInputs && groupedSources.nonEmpty &&
+        groupedSources.map(_.name) == meta.sourceTables.distinct.sorted && groupedSources.forall(_.tracked)
+
+    def warmKnown: Boolean = !supportsGroupedEvidence && known
+
     private def groupedDigest(head: Snapshot, version: Long): Option[String] = Try {
-      val conf    = spark.sessionState.conf
-      val sources = inputs.sources.sortBy(_.name)
+      val conf = spark.sessionState.conf
       require(
-        durableGroups && subscription.isEmpty && key.id == head.metadata.id &&
-          !conf.ignoreMissingFiles && !conf.ignoreCorruptFiles &&
-          inputs.readsOnlySnapshots && inputs.emptySources.isEmpty && !inputs.hasLogicalInputs &&
-          sources.nonEmpty && sources.map(_.name) == meta.sourceTables.distinct.sorted && sources.forall(_.tracked)
+        supportsGroupedEvidence && key.id == head.metadata.id && !conf.ignoreMissingFiles && !conf.ignoreCorruptFiles
       )
       for {
         build  <- key.build
         target <- SourceHistory.recordTarget(head, version).values.headOption
         history = SourceHistory.record(spark, inputs)
-        if history.size == sources.size
+        if history.size == groupedSources.size
       } yield MaintenanceBuild.sha256(
         Seq(ClockedGroupRowsProperty, build, meta.location, key.id, meta.querySql, clock, target) ++
-          sources.flatMap(s =>
+          groupedSources.flatMap(s =>
             Seq(
               s.name,
               s.dataPath,
