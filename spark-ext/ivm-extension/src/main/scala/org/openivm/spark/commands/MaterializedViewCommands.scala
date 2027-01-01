@@ -5920,11 +5920,6 @@ case class CreateMaterializedViewCommand(
     )
     lazy val createCompileRequest   = originalCreateCompileRequest.copy(viewSql = expressionBridge.nativeSql)
     var authoritativeClassification = Option.empty[EffectiveClassification]
-    def strictCreateReads: Boolean = {
-      val conf = spark.sessionState.conf
-      !conf.ignoreMissingFiles && !conf.ignoreCorruptFiles
-    }
-    var strictGroupedLoad = strictCreateReads
     val clocked =
       if (sourceRules.nonEmpty)
         Some(
@@ -7892,7 +7887,6 @@ case class CreateMaterializedViewCommand(
                         else spark.sql(initialQuery).queryExecution.analyzed
                       val sizing = WriteSizing.loadConf(spark, dataTableProps, loaded)
                       val load = MvCommandHelper.withSessionConf(spark, sizing) {
-                        strictGroupedLoad = strictGroupedLoad && strictCreateReads
                         if (skipCreate) {
                           require(
                             unclaimedCreateData(spark, name, dataIdent, dataLocation, includeNested = true),
@@ -8346,30 +8340,9 @@ case class CreateMaterializedViewCommand(
                   .filterNot(_ => reusedDeltaPath)
                   .map(snapshot => FullSourceSnapshot.Key -> FullSourceSnapshot.encode(version, snapshot))
             )
-            val groupedRows = for {
-              plan     <- clocked if plan.proveGroups && !plan.plan.isInstanceOf[ClockWindow.Recompute]
-              captured <- cdfCreateSnapshots
-              clock    <- builtMeta.properties.get(ClockedCdf.Property)
-              if freshCdf && cdfInitialView.nonEmpty && strictGroupedLoad &&
-                groupedInitial.isEmpty && rangeBaseline.isEmpty && requiredColumns.isEmpty && !orReplace &&
-                !preexistingDeltaPath && !reusedDeltaPath && recoveredLoad.isEmpty && recovering.isEmpty &&
-                stagedRecovery.isEmpty && !readerRebuild && !reclaimedLoad && !rebuildReserved && !discardedStaleLoad
-              if version == 0L && target.version == version &&
-                createReceipt.exists(r => r.tableId == target.metadata.id && r.commits.size == 1)
-              proof <- new ExactTextCdf.ClockedWindow(
-                spark,
-                builtMeta,
-                captured,
-                clock,
-                builtMeta.properties.get(DeltaSourcePolicy.Property),
-                durableGroups = true,
-                definition = Some(analyzed)
-              ).groupedEvidence(target, fromCreate = true)
-            } yield proof
-            val provedMeta = builtMeta.copy(properties = builtMeta.properties ++ groupedRows)
             val boundMeta =
-              if (reusedDeltaPath || recovering.nonEmpty) provedMeta
-              else BoundRestatement.record(spark, this, provedMeta, analyzed)
+              if (reusedDeltaPath || recovering.nonEmpty) builtMeta
+              else BoundRestatement.record(spark, this, builtMeta, analyzed)
             val publishedMeta =
               replaceJournal
                 .filterNot(_ => inPlace)
@@ -12224,11 +12197,7 @@ case class RefreshMaterializedViewCommand(
         )
       }
 
-      def finalizeNoPending(clock: Map[String, String] = Map.empty): Unit = {
-        def publish(properties: Map[String, String]): Unit =
-          if (!properties.forall { case (k, v) => meta.properties.get(k).contains(v) })
-            MvCatalog.updateProperties(spark, name, MvCatalog.lookup(spark, name).get.properties ++ properties)
-
+      def finalizeNoPending(): Unit = {
         enforcePinnedSourceIdentityGate(meta)
         val cdf      = propagation.mode == ChangeFeedMode.Cdf
         val targetId = meta.properties.get(MvMetadata.TargetDeltaTableIdKey)
@@ -12240,7 +12209,6 @@ case class RefreshMaterializedViewCommand(
             s"Target changed for $viewLabel"
           )
           consumeFrozenSourceDeltas()
-          publish(clock)
           return
         }
         val maintenance = MvStateLag.maintenanceVersion(spark, name, meta)
@@ -12257,7 +12225,8 @@ case class RefreshMaterializedViewCommand(
         val history = historyProperties(Map.empty) ++
           (if (cdf && maintenance.isEmpty) SourceHistory.recordTarget(initialTarget, meta.lastVersion)
            else Map.empty)
-        publish(history ++ clock)
+        if (!history.forall { case (k, v) => meta.properties.get(k).contains(v) })
+          MvCatalog.updateProperties(spark, name, MvCatalog.lookup(spark, name).get.properties ++ history)
       }
 
       // A refresh whose input commits change no rows records proven maintenance of the view's own table as one without
@@ -15067,7 +15036,7 @@ case class RefreshMaterializedViewCommand(
           else None
         result match {
           case Some(ClockedCdf.Unchanged) =>
-            finalizeNoPending(clockedProgram.get.normalizedPrevious(meta.properties))
+            finalizeNoPending()
             emitEnd("no_pending_deltas", meta.refreshTypeName, 0)
             return Seq.empty
           case Some(update: ClockedCdf.Update) =>
