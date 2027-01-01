@@ -123,6 +123,19 @@ class ClockWindowMaintainedDeltaSpec extends IvmParitySpecBase("clock-window-mai
     refreshed("cwmd_rows_v", query, days(6)) shouldBe Map("cwmd_rows_t" -> "reused whole")
   }
 
+  it("continues from the state an engine that signed the exact Spark build kept") {
+    counts("cwmd_build_t", 40, 80)
+    val query = totals("cwmd_build_t")
+    created("cwmd_build_v", query)
+    MaintainedReads.exactBuildForTesting = true
+    try refreshed("cwmd_build_v", query, days(1)) shouldBe Map("cwmd_build_t" -> "rebuilt:no_state whole")
+    finally MaintainedReads.exactBuildForTesting = false
+    (1 to 2).foreach { i =>
+      sql(s"INSERT INTO cwmd_build_t VALUES ('k$i', 900)")
+      refreshed("cwmd_build_v", query, days(1L + i)) shouldBe Map("cwmd_build_t" -> s"updated delta:1@$i")
+    }
+  }
+
   it("writes every group again once a chain would pass eight deltas with rows") {
     counts("cwmd_deep_t", 40, 80)
     val query = totals("cwmd_deep_t")

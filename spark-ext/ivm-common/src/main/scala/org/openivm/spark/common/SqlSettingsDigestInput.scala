@@ -246,15 +246,20 @@ private[spark] object SqlSettingsDigestInput {
     "lateralColumnAlias.enableImplicitResolution"
   ).map("spark.sql." + _)
 
+  // Recorded only when turned off: digests of this format were taken before it counted.
+  private val SecondOffsets = "spark.sql.files.supportSecondOffsetFormat"
+
   /** Named semantic keys use effective values; catalog options remain scoped to the query's inputs. */
   def semantic(spark: SparkSession, ignored: Set[String] = Set.empty): Map[String, String] = {
-    def include(key: String): Boolean = SemanticDefaults(key) || key.startsWith(CatalogPrefix)
-    val input = effective(spark, ignored, Some(include)).filter { case (key, _) => include(key) }.map {
-      // Both encodings preserve microseconds; TIMESTAMP_MILLIS truncates persisted Delta values.
-      case (key @ "spark.sql.parquet.outputTimestampType", "INT96" | "TIMESTAMP_MICROS") =>
-        key -> "MICROSECOND_PRECISION"
-      case entry => entry
-    }
+    def include(key: String): Boolean = SemanticDefaults(key) || key == SecondOffsets || key.startsWith(CatalogPrefix)
+    val input = effective(spark, ignored, Some(include))
+      .filter { case (key, value) => include(key) && (key != SecondOffsets || value != "true") }
+      .map {
+        // Both encodings preserve microseconds; TIMESTAMP_MILLIS truncates persisted Delta values.
+        case (key @ "spark.sql.parquet.outputTimestampType", "INT96" | "TIMESTAMP_MICROS") =>
+          key -> "MICROSECOND_PRECISION"
+        case entry => entry
+      }
     SemanticLazyDefaults.foldLeft(input) { case (all, (line, key, default)) =>
       if (spark.version.startsWith(line) && !ignored(key) && !all.contains(key)) all.updated(key, default) else all
     }
