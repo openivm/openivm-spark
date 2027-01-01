@@ -61,7 +61,8 @@ private[commands] object RetypeStopRestart {
       root: Path,
       epoch: Int,
       extraExtensions: Seq[String] = Nil,
-      incrementalSync: Option[Boolean] = None
+      incrementalSync: Option[Boolean] = None,
+      localState: Boolean = false
   ): SparkSession = {
     val builder = SparkSession
       .builder()
@@ -82,11 +83,12 @@ private[commands] object RetypeStopRestart {
       .config("spark.openivm.changeFeed.mode", "cdf")
       .config(FeatureGate.CatalogBackendKey, "rocksdb")
       .config(FeatureGate.StatePathKey, root.resolve(s"state-$epoch").toString)
-      .config(FeatureGate.StateSyncUriKey, root.resolve("sync").toString)
       .config(FeatureGate.StateSyncAsyncEnabledKey, "false")
       .config(FeatureGate.StateSyncWriterLeaseTtlKey, StateSyncWriterLeaseSpec.CrashTtl)
       .config(FeatureGate.StreamingCheckpointArchiveUriKey, root.resolve("archive").toUri.toString)
     sys.props.get("spark.sql.ansi.enabled").foreach(builder.config("spark.sql.ansi.enabled", _))
+    if (localState) builder.config("spark.openivm.rocksdb.multiProcess", "true")
+    else builder.config(FeatureGate.StateSyncUriKey, root.resolve("sync").toString)
     incrementalSync.foreach(builder.config(FeatureGate.StateSyncIncrementalEnabledKey, _))
     val spark = builder.getOrCreate()
     OpenIvmStateSync.maybeRestore(spark)

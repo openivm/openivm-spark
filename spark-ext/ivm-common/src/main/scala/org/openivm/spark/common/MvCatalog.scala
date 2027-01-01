@@ -560,6 +560,7 @@ private[common] object RocksDbMvCatalogBackend extends MvCatalogBackend {
 
   private val EmptyBytes = Array.emptyByteArray
 
+  private val PendingCreateKey               = RocksDBCodec.utf8("pending_create_v1")
   private val NameMetaKey                    = RocksDBCodec.utf8("name")
   private val QuerySqlMetaKey                = RocksDBCodec.utf8("query_sql")
   private val RefreshTypeMetaKey             = RocksDBCodec.utf8("refresh_type")
@@ -846,6 +847,27 @@ private[common] object RocksDbMvCatalogBackend extends MvCatalogBackend {
     ()
   }
 
+  // The ledger is in another store. Only this shard can attest that publication has not
+  // completed: the batch installing the registration consumes the intent, even on a crash.
+  def preparePublication(spark: SparkSession, name: TableIdentifier, intent: Array[Byte]): Unit = {
+    val db = openPerMvDb(spark, serializeName(name))
+    db.withSession {
+      require(registration(db.reader.get).isEmpty, s"CREATE already registered: $name")
+      db.withBatch(batch => OpenIvmRocksDBBatchOps.put(db, batch, MetaCf, PendingCreateKey, intent))
+      ()
+    }
+  }
+
+  def pendingPublication(spark: SparkSession, name: TableIdentifier, intent: Array[Byte]): Boolean =
+    openExistingPerMvDbAt(spark, perMvDbPath(spark, serializeName(name))).exists { db =>
+      db.withSession {
+        val reader  = db.reader
+        val entries = reader.scan(MetaCf, EmptyBytes)
+        entries.size == 1 && entries.head._1.sameElements(PendingCreateKey) &&
+        entries.head._2.sameElements(intent) && reader.scan(PropertiesCf, EmptyBytes).isEmpty
+      }
+    }
+
   override def prepareCreate(spark: SparkSession, name: TableIdentifier): Unit = {
     openPerMvDb(spark, serializeName(name))
     ()
@@ -1058,6 +1080,7 @@ private[common] object RocksDbMvCatalogBackend extends MvCatalogBackend {
 
     perMvDb.withSession {
       perMvDb.withBatch { batch =>
+        OpenIvmRocksDBBatchOps.delete(perMvDb, batch, MetaCf, PendingCreateKey)
         writeMetadata(perMvDb, batch, meta)
         rewriteProperties(perMvDb, batch, meta.properties)
         StagingCatalog.markConsumedInBatch(perMvDb, batch, paths)
