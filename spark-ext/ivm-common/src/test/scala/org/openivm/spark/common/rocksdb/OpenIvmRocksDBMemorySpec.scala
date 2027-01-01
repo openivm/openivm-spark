@@ -4,6 +4,7 @@ import org.rocksdb.{
   ColumnFamilyDescriptor,
   ColumnFamilyHandle,
   ColumnFamilyOptions,
+  CompressionType,
   DBOptions,
   FlushOptions,
   Options,
@@ -13,8 +14,10 @@ import org.rocksdb.{
 }
 import org.scalatest.funspec.AnyFunSpec
 import org.scalatest.matchers.should.Matchers
+import org.scalatest.Inspectors.forEvery
 
 import java.io.RandomAccessFile
+import java.lang.reflect.InvocationTargetException
 import java.nio.file.{Files, Paths}
 import java.util.concurrent.TimeUnit
 import scala.collection.mutable.ArrayBuffer
@@ -150,6 +153,136 @@ class OpenIvmRocksDBMemorySpec extends AnyFunSpec with Matchers {
 
   it("bounds cache and memtables across many stores with an explicit budget") {
     verifyMemory(limit = 16L << 20, overrideCapacity = true)
+  }
+
+  it("propagates iterator block errors without losing undo or deleting unrecorded rows") {
+    RocksDB.loadLibrary()
+    forEvery(Seq("rollback", "recovery", "range", "prefix", "prefix-seek", "expire")) { operation =>
+      withClue(s"$operation: ") {
+        val root                      = Files.createTempDirectory("openivm-rocks-iterator-error-")
+        val internal                  = OpenIvmRocksDB.InternalTxnColumnFamilyName
+        val names                     = Vector("default", internal, "scan")
+        val undo                      = operation == "rollback" || operation == "recovery"
+        val target                    = if (undo) internal else "scan"
+        val txn                       = "unpublished"
+        def key(id: Int): Array[Byte] = RocksDBCodec.utf8(f"$id%04d")
+        def value(id: Int): Array[Byte] = {
+          val bytes = new Array[Byte](16384)
+          new java.util.Random(id.toLong).nextBytes(bytes)
+          bytes
+        }
+        def undoKey(id: Int): Array[Byte] = RocksDBCodec.compositeKey(
+          Seq(RocksDBCodec.utf8(txn), RocksDBCodec.encodeLongBE(Long.MaxValue - id), RocksDBCodec.utf8("scan"), key(id))
+        )
+        def raw[A](body: (RocksDB, Map[String, ColumnFamilyHandle]) => A): A = {
+          val options = new DBOptions().setCreateIfMissing(true).setCreateMissingColumnFamilies(true)
+          val familyOptions = new ColumnFamilyOptions()
+            .setDisableAutoCompactions(true)
+            .setCompressionType(CompressionType.NO_COMPRESSION)
+          val handles     = new java.util.ArrayList[ColumnFamilyHandle]()
+          val descriptors = names.map(name => new ColumnFamilyDescriptor(RocksDBCodec.utf8(name), familyOptions))
+          val native      = RocksDB.open(options, root.toString, descriptors.asJava, handles)
+          try body(native, names.zip(handles.asScala).toMap)
+          finally {
+            handles.asScala.foreach(_.close())
+            native.close()
+            familyOptions.close()
+            options.close()
+          }
+        }
+        def ssts(): Set[java.nio.file.Path] = {
+          val files = Files.newDirectoryStream(root, "*.sst")
+          try files.iterator().asScala.toSet
+          finally files.close()
+        }
+        val store = new OpenIvmRocksDB(
+          root.toString,
+          OpenIvmRocksDBConf.default.copy(maxWriteBatchBytes = 1024L),
+          Seq("scan")
+        )
+        try {
+          val damaged = raw { (native, handles) =>
+            val flush = new FlushOptions().setWaitForFlush(true)
+            try {
+              (0 until 64).foreach { id =>
+                native.put(handles("scan"), key(id), if (undo) RocksDBCodec.utf8("uncommitted") else value(id))
+                if (undo)
+                  native.put(
+                    handles(internal),
+                    undoKey(id),
+                    RocksDBCodec.compositeKey(Seq(RocksDBCodec.utf8("put"), value(id)))
+                  )
+              }
+              val before = ssts()
+              native.flush(flush, handles(target))
+              val created = ssts() -- before
+              created should have size 1
+              created.head
+            } finally flush.close()
+          }
+          // Undo keys sort in reverse sequence order, so row zero is in the last data block.
+          val damagedId = if (undo || operation == "prefix-seek" || operation == "expire") 0 else 32
+          val offset    = Files.readAllBytes(damaged).indexOfSlice(value(damagedId).take(32))
+          offset should be >= 0
+          val block = new RandomAccessFile(damaged.toFile, "rw")
+          val first =
+            try { block.seek(offset.toLong); block.readUnsignedByte() }
+            finally block.close()
+          def writeByte(byte: Int): Unit = {
+            val file = new RandomAccessFile(damaged.toFile, "rw")
+            try { file.seek(offset.toLong); file.writeByte(byte) }
+            finally file.close()
+          }
+          writeByte(first ^ 1)
+          if (operation == "rollback") store.setAfterRawOpenHookForTesting(() => {
+            val method = classOf[OpenIvmRocksDB].getDeclaredMethod("rollbackTxn", classOf[String])
+            method.setAccessible(true)
+            try { method.invoke(store, txn); () }
+            catch { case error: InvocationTargetException => throw error.getCause }
+          })
+          var seen = 0
+          try {
+            val error = intercept[RocksDBException] {
+              operation match {
+                case "rollback" | "recovery" => store.load()
+                case "range" => store.withBatch(batch => store.deleteRange(batch, "scan", key(0), key(64)))
+                case "prefix" | "prefix-seek" => store.prefixScan("scan", Array.emptyByteArray).foreach(_ => seen += 1)
+                case "expire"                 => store.expireUnsynced("scan", key(64), 0L)
+              }
+            }
+            error.getStatus.getCode shouldBe Status.Code.Corruption
+            if (operation == "prefix") { seen should be > 0; seen should be < 64 }
+          } finally {
+            store.close()
+            writeByte(first)
+          }
+          if (undo) raw { (native, handles) =>
+            (0 until 64).foreach { id =>
+              native
+                .get(handles(internal), undoKey(id))
+                .sameElements(
+                  RocksDBCodec.compositeKey(Seq(RocksDBCodec.utf8("put"), value(id)))
+                ) shouldBe true
+              if (operation == "rollback" && id >= 32)
+                native.get(handles("scan"), key(id)).sameElements(value(id)) shouldBe true
+              if (operation == "recovery")
+                RocksDBCodec.fromUtf8(native.get(handles("scan"), key(id))) shouldBe "uncommitted"
+            }
+          }
+          val repaired = new OpenIvmRocksDB(root.toString, OpenIvmRocksDBConf.default, Seq("scan"))
+          try {
+            repaired.load()
+            (0 until 64).foreach(id => repaired.get("scan", key(id)).exists(_.sameElements(value(id))) shouldBe true)
+            repaired.prefixScan(internal, Array.emptyByteArray).toVector shouldBe empty
+          } finally repaired.close()
+        } finally {
+          store.close()
+          val paths = Files.walk(root)
+          try paths.iterator().asScala.toVector.reverse.foreach(Files.delete)
+          finally paths.close()
+        }
+      }
+    }
   }
 
   private def verifyMemory(limit: Long, overrideCapacity: Boolean): Unit = {
