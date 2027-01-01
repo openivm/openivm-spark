@@ -68,8 +68,14 @@ private[commands] object SlidingClockAggregate extends PredicateHelper {
     case a: Aggregate if a.groupingExpressions.isEmpty =>
       a.child match {
         case Filter(predicate, source) =>
-          val terms = splitConjunctivePredicates(predicate)
-          val bounds = terms.collect {
+          def fixedFilter(e: Expression): Boolean = e match {
+            case _: Attribute | _: Literal => true
+            case _: And | _: Or | _: Not | _: IsNull | _: IsNotNull | _: BinaryComparison =>
+              e.children.forall(fixedFilter)
+            case _ => false
+          }
+          val (fixed, moving) = splitConjunctivePredicates(predicate).partition(fixedFilter)
+          val bounds = moving.collect {
             case b: BinaryComparison
                 if (b.isInstanceOf[GreaterThan] || b.isInstanceOf[GreaterThanOrEqual] ||
                   b.isInstanceOf[LessThan] || b.isInstanceOf[LessThanOrEqual]) && b.left.isInstanceOf[Attribute] &&
@@ -79,9 +85,9 @@ private[commands] object SlidingClockAggregate extends PredicateHelper {
               b
           }
           for {
-            names <- stableInputs(source, sourceOf) if bounds.nonEmpty && bounds.size == terms.size
+            names <- stableInputs(source, sourceOf) if bounds.nonEmpty && bounds.size == moving.size
             sums  <- measures(a)
-          } yield Shape(a, source, bounds, sums, names)
+          } yield Shape(a, fixed.reduceOption(And).fold(source)(Filter(_, source)), bounds, sums, names)
         case _ => None
       }
     case _ => None

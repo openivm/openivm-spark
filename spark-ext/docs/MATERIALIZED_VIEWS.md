@@ -3773,7 +3773,9 @@ predicate (such as month) over a static filter key (such as region).
 
 For a scalar `COUNT(*)` or `COUNT(column)` over an unchanged Delta input or an inner equijoin of two unchanged Delta inputs, a refresh can
 instead subtract the counts of rows that left the clock window and add the counts of rows that
-entered. The window must directly compare date or timestamp columns with clock bounds. The
+entered. The window must directly compare date or timestamp columns with clock bounds. Additional
+boolean filters built from columns, literals, comparisons and null tests stay on both boundary reads
+and on the source change images. The
 `clock_window_signed_aggregate` profile step identifies this path. It also handles `SUM` of a
 `TINYINT`, `SMALLINT`, or `INT` column when the same result includes its `COUNT(column)` and
 the counts bound every possible partial sum within `BIGINT`. When exactly one source has a verified change feed,
