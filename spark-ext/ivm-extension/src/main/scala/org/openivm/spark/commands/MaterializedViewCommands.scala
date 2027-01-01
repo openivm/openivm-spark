@@ -3282,7 +3282,9 @@ private[commands] object MvCommandHelper {
             DeltaSourcePolicy.Property,
             DeltaInputPlan.PortableProperty
           )
-          Some(properties.filter { case (key, _) => key.startsWith(MvMetadata.WatermarkKeyPrefix) || stateKeys(key) })
+          Some(properties.filter { case (key, _) =>
+            key.startsWith(MvMetadata.WatermarkKeyPrefix) || key.startsWith(SourceHistory.Prefix) || stateKeys(key)
+          })
         case Some("pending") =>
           val (name, dataIdent) = reclaimPendingFor.getOrElse {
             throw new IllegalStateException(s"Existing Delta path $location has a pending CREATE; refusing to reuse it")

@@ -620,6 +620,7 @@ private[spark] object CdfCreateSnapshots {
         if (
           !(path(log.dataPath.toString) == path(dataPath) &&
             snapshot.metadata.id == tableId && version >= 0L && snapshot.version >= version &&
+            (!tracked || !SourceHistory.changed(properties, name, snapshot, version)) &&
             (!tracked || properties
               .get(s"${MvMetadata.WatermarkKeyPrefix}$name")
               .contains(ChangeWatermark.DeltaVersion(version).encode)))

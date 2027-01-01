@@ -6,6 +6,7 @@ import java.util.UUID
 
 import org.apache.hadoop.fs.{Path => HadoopPath}
 import org.apache.spark.sql.{DataFrame, SparkSession}
+import org.apache.spark.sql.delta.DeltaLog
 import org.openivm.spark.common.{CreatePublicationLedger, DeltaTableVersion, MvCatalog}
 import org.openivm.spark.common.rocksdb.StateSyncWriterLeaseSpec
 
@@ -139,6 +140,36 @@ abstract class ColdCreateProofFixture extends StoppedDriverFixture {
 
 class ColdCreateProofSpec extends CreateProofAdoptionFixture {
   it("cold-adopts only the original declaration, bag and cut before publication")(adoption("before", skipping = false))
+
+  it("does not silently adopt a rewritten CREATE source history") {
+    for (phase <- Seq("before", "after")) cold(phase, skipping = false) { (spark, directory, barrier) =>
+      val source = directory.resolve("source")
+      val saved  = directory.resolve("source-original")
+      val before = DeltaTableVersion.requireSnapshot(spark, source.toString)
+      val target = DeltaTableVersion.requireSnapshot(spark, barrier(0))
+      Files.move(source, saved)
+      Files.createDirectories(source.resolve("_delta_log"))
+      val first = "_delta_log/00000000000000000000.json"
+      Files.copy(saved.resolve(first), source.resolve(first))
+      DeltaLog.invalidateCache(spark, new HadoopPath(source.toUri))
+      spark.sql(s"INSERT INTO ${ColdCreateProof.source(directory)} VALUES (9,true)").collect()
+      val fork = DeltaTableVersion.requireSnapshot(spark, source.toString)
+      (fork.metadata.id, fork.version) shouldBe ((before.metadata.id, barrier(3).toLong))
+      val error = intercept[IllegalStateException](spark.sql(ColdCreateProof.declaration(directory)).collect())
+      error.getMessage should include(CreateLoadInputs.Reason)
+      MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(ColdCreateProof.view)) shouldBe None
+      val unchanged = DeltaTableVersion.requireSnapshot(spark, barrier(0))
+      (unchanged.metadata, unchanged.version) shouldBe ((target.metadata, target.version))
+      sameBag(spark.read.format("delta").load(barrier(0)).select("v"), spark.sql("SELECT 7 AS v UNION ALL SELECT 7"))
+      Files.move(source, directory.resolve("source-fork"))
+      Files.move(saved, source)
+      DeltaLog.invalidateCache(spark, new HadoopPath(source.toUri))
+      spark.sql(ColdCreateProof.declaration(directory)).collect()
+      spark.sql(s"INSERT INTO ${ColdCreateProof.source(directory)} VALUES (9,true)").collect()
+      spark.sql(s"REFRESH MATERIALIZED VIEW ${ColdCreateProof.view}").collect()
+      sameBag(spark.table(ColdCreateProof.view).select("v"), spark.sql(ColdCreateProof.query(directory)))
+    }
+  }
 }
 
 class ColdCreateRegistrationSpec extends ColdCreateProofFixture {
