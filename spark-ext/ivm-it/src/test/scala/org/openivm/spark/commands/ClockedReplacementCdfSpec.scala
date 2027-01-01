@@ -298,11 +298,11 @@ class ClockedReplacementCdfSpec extends IvmParitySpecBase("clocked-replacement")
   }
 
   it("names a same-profile FULL remedy when only an intermediate replacement changed a read column") {
-    val src   = "crc_intermediate"
-    val view  = "crc_intermediate_k"
-    val peer  = "crc_intermediate_peer"
-    val mixed = "crc_intermediate_mixed"
-    val query = clocked(src)
+    val src       = "crc_intermediate"
+    val view      = "crc_intermediate_k"
+    val peer      = "crc_intermediate_peer"
+    val mixed     = "crc_intermediate_mixed"
+    val query     = clocked(src)
     val skipInput = s"$peer WITH ('changeFeedMode'='cdf','skipChangeCommits'='true')"
     val mixedQuery =
       s"SELECT p.d, count(*) AS n, sum(p.v * q.v) AS v FROM $src p " +
