@@ -7345,31 +7345,43 @@ case class CreateMaterializedViewCommand(
     // A lakehouse discovers the public name as soon as the first _delta_log directory appears, even
     // if the job is cancelled before version zero. Keep the unnamed CTAS outside Tables until it has
     // a verified commit. Recovery of a previously committed initial load still reads the public path.
-    val stagedLoad = for {
-      root <- managedRoot.map(new Path(_)) if dataIdent == name && requiredColumns.isEmpty &&
-        !replacingTarget && archived.isEmpty && recovery.isEmpty && propagation.mode == ChangeFeedMode.Cdf &&
-        root.getName == "Tables" && root.getParent != null &&
-        Set("file", "abfs", "abfss")(root.getFileSystem(spark.sessionState.newHadoopConf()).getScheme)
-    } yield new Path(root.getParent, s"Files/_ivm-create-staging/$createWriteToken")
+    val dataPath    = new Path(dataLocation)
+    lazy val dataFs = dataPath.getFileSystem(spark.sessionState.newHadoopConf())
+    val freshCdf = !replacingTarget && archived.isEmpty && recovery.isEmpty &&
+      propagation.mode == ChangeFeedMode.Cdf && !skipCreate
+    lazy val stageParent = managedRoot.map(new Path(_)) match {
+      case Some(tables) if tables.getName == "Tables" && tables.getParent != null =>
+        Some(new Path(tables.getParent, "Files/_ivm-create-staging"))
+      case None => Some(new Path(LakehouseRoots.workRoot(spark), "_ivm/create-staging"))
+      case _    => None
+    }
+    val stagedLoad =
+      if (freshCdf && requiredColumns.isEmpty && (managedRoot.nonEmpty || !dataFs.exists(dataPath)))
+        stageParent
+          .filter { parent =>
+            Set("file", "abfs", "abfss")(dataFs.getScheme) &&
+            parent.getFileSystem(spark.sessionState.newHadoopConf()).getUri == dataFs.getUri
+          }
+          .map(new Path(_, createWriteToken))
+      else None
+    val emptyDeclaredTarget = freshCdf && requiredColumns.nonEmpty && dataIdent == name &&
+      ifNotExists && dataFs.exists(new Path(dataPath, "_delta_log")) && ReservedCreate.emptyTarget(spark, dataPath)
     var stagingStarted = false
     var promotedLoad   = false
     var initialQuery   = viewBodySql
-    val target         = physicalDataTarget(dataLocation, managedDataTarget)
-    def declareSchema: Option[String] =
-      if (requiredColumns.isEmpty) None
-      else
-        Some {
-          // Delta CTAS makes every column nullable. Declare the schema first and let Delta
-          // enforce it during the load. An interrupted partial load must never be adopted.
-          val pendingProps = renderTableProperties(dataTableProps.updated(CreateRecoveryWatermarksMarker, "pending"))
-          createDataDefinitionSql(
-            dataLocation,
-            layoutClause,
-            s"TBLPROPERTIES (${pendingProps.mkString(", ")}) ",
-            managedDataTarget,
-            MvColumnContract.schemaClause(physicalInitialPlan.schema, requiredColumns)
-          )
-        }
+    val target         = physicalDataTarget(dataLocation, managedDataTarget.filterNot(_ => emptyDeclaredTarget))
+    def declareSchemaAt(path: String, named: Option[TableIdentifier]): String = {
+      // Delta CTAS makes every column nullable. Declare the schema first and enforce it during the load.
+      val pendingProps = renderTableProperties(dataTableProps.updated(CreateRecoveryWatermarksMarker, "pending"))
+      createDataDefinitionSql(
+        path,
+        layoutClause,
+        s"TBLPROPERTIES (${pendingProps.mkString(", ")}) ",
+        named,
+        MvColumnContract.schemaClause(physicalInitialPlan.schema, requiredColumns)
+      )
+    }
+    def declareSchema = if (requiredColumns.isEmpty) None else Some(declareSchemaAt(dataLocation, managedDataTarget))
     val sealLoad =
       declareSchema.map(_ => s"ALTER TABLE $target SET TBLPROPERTIES ('$CreateRecoveryWatermarksMarker'='true')")
     def loadSql: String = if (declareSchema.isEmpty)
@@ -7402,8 +7414,9 @@ case class CreateMaterializedViewCommand(
     profile.timeStep("create_cleanup_stale_location") {
       if (!skipCreate) stagedLoad match {
         case None => cleanupStaleMvLocation(spark, dataLocation)
-        case Some(staged) =>
+        case Some(staged) if managedRoot.nonEmpty && dataIdent == name =>
           ManagedCreateResidue.release(spark, dataIdent, new Path(dataLocation), staged)
+        case Some(_) => ()
       }
     }
     val preexistingDeltaPath = profile.timeStep("create_probe_existing_delta_path") {
@@ -7463,13 +7476,14 @@ case class CreateMaterializedViewCommand(
       }
       target.metadata.id -> target.version
     }
-    val rollbackOwnedArtifactsOnFailure = !preexistingCatalogRegistration && !preexistingDeltaPath
-    var failedManagedLoad               = Option.empty[Throwable]
-    var dataWriteMs                     = 0L
-    var dataWriteDetail                 = ""
-    var catalogPublicationMs            = 0L
-    var reusedDeltaPath                 = false
-    var committedStaticSettings         = staticSettings
+    val rollbackOwnedArtifactsOnFailure =
+      !preexistingCatalogRegistration && !preexistingDeltaPath && !emptyDeclaredTarget
+    var failedManagedLoad       = Option.empty[Throwable]
+    var dataWriteMs             = 0L
+    var dataWriteDetail         = ""
+    var catalogPublicationMs    = 0L
+    var reusedDeltaPath         = false
+    var committedStaticSettings = staticSettings
     // Delta identity of the backing table this operation actually wrote, used
     // to prove the catalog registration resolved to that exact table.
     var writtenDataTableId: Option[String] = None
@@ -7789,8 +7803,33 @@ case class CreateMaterializedViewCommand(
                         CreateLoadCompaction.applies(spark, dataTableProps, layoutClause)
                     def performWrite(): DataFrame = {
                       if (!skipCreate) declareSchema.foreach { ddl =>
-                        spark.sql(ddl)
-                        sqlLog.recordExecutedStatement(ddl)
+                        if (emptyDeclaredTarget) {
+                          def unclaimed =
+                            unclaimedCreateData(spark, name, dataIdent, dataLocation, includeNested = true)
+                          require(unclaimed, s"Declared CREATE location is claimed: $dataLocation")
+                          val privatePath = new Path(
+                            stageParent.getOrElse(new Path(LakehouseRoots.workRoot(spark), "_ivm/create-staging")),
+                            createWriteToken
+                          )
+                          val privateFs = privatePath.getFileSystem(spark.sessionState.newHadoopConf())
+                          require(!privateFs.exists(privatePath), s"CREATE staging path exists: $privatePath")
+                          try {
+                            val template = declareSchemaAt(privatePath.toString, None)
+                            spark.sql(template)
+                            sqlLog.recordExecutedStatement(template)
+                            require(unclaimed, s"Declared CREATE location is claimed: $dataLocation")
+                            reservationProof.declareEmpty(
+                              DeltaTableVersion.requireSnapshot(spark, privatePath.toString),
+                              createWriteToken
+                            )
+                          } finally {
+                            if (privateFs.exists(privatePath) && !privateFs.delete(privatePath, true))
+                              throw new java.io.IOException(s"Could not remove private CREATE declaration $privatePath")
+                          }
+                        } else {
+                          spark.sql(ddl)
+                          sqlLog.recordExecutedStatement(ddl)
+                        }
                         writtenDataTableId = deltaIdentityAt(spark, dataLocation).flatMap(_._1)
                       }
                       // The CREATE's own session: the load's write settings reach no other statement.
@@ -7851,11 +7890,20 @@ case class CreateMaterializedViewCommand(
                     dataWriteOutcome match {
                       case Right(df) =>
                         stagedLoad.foreach { staged =>
-                          val receipt = CreateCommitReceipt.read(spark, staged.toString, createWriteToken)
-                          val conf    = spark.sessionState.newHadoopConf()
-                          val dest    = new Path(dataLocation)
-                          val fs      = dest.getFileSystem(conf)
-                          require(registeredCatalogEntry(spark, dataIdent).isEmpty, "Managed CREATE name was claimed")
+                          val receipt  = CreateCommitReceipt.read(spark, staged.toString, createWriteToken)
+                          val conf     = spark.sessionState.newHadoopConf()
+                          val dest     = new Path(dataLocation)
+                          val fs       = dest.getFileSystem(conf)
+                          val snapshot = DeltaTableVersion.requireSnapshot(spark, staged.toString)
+                          require(
+                            receipt.tableId == snapshot.metadata.id && receipt
+                              .ctasRowsIntact(spark, staged.toString, snapshot.version),
+                            "Private CREATE changed after its initial load"
+                          )
+                          require(
+                            SessionCatalogLookup.tableMetadata(spark, dataIdent).isEmpty,
+                            "CREATE name was claimed"
+                          )
                           require(!fs.exists(dest), s"Managed CREATE destination is occupied: $dest")
                           fs.mkdirs(dest.getParent)
                           org.apache.hadoop.fs.FileContext

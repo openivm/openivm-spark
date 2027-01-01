@@ -2969,6 +2969,20 @@ rows and seal together. Both keep the table ID and leave uncommitted Parquet
 files untouched. Another catalog claim, an unproved commit, or an input cut
 that cannot be replayed prevents recovery.
 
+For a fresh CDF load without required columns, CREATE writes the direct or backing table
+in a private directory when the destination supports a same-filesystem, no-overwrite
+rename (local filesystem or ABFS). In a managed `Tables` layout the private directory
+is under `Files`; for an absent external destination it is under the work root.
+A stop before promotion leaves no partial table at the public name. Repeat CREATE to
+load a fresh input cut. A stop after promotion uses the existing committed-load checks.
+This does not authorize recovery of historical unlogged Parquet: if a previous
+attempt left files but its Delta history is missing, CREATE still refuses.
+
+For an unregistered direct CDF table with required columns and only empty Delta log
+directories, repeat `CREATE MATERIALIZED VIEW IF NOT EXISTS`. CREATE verifies the
+target is unclaimed and installs just the pending schema in version zero before writing
+any rows. It neither deletes the directories nor adopts any data.
+
 A managed lakehouse such as Fabric registers every table folder that holds a
 `_delta_log`. A CREATE cancelled before its initial load's first Delta commit
 therefore leaves the view's backing table registered over a log without a commit
