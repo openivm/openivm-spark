@@ -162,8 +162,11 @@ class DeltaInputPropertySpec extends IvmParitySpecBase("delta-input-property") w
     val p = "dip_mapped"
     subscribe(p, "cdf")
     sql(s"UPDATE ${p}_lookup SET tag = 'C' WHERE id = 'x'")
-    sql(s"""ALTER TABLE ${p}_lookup SET TBLPROPERTIES ('delta.columnMapping.mode'='name',
-           |'delta.minReaderVersion'='2', 'delta.minWriterVersion'='5')""".stripMargin)
+    val mapping =
+      if (spark.version.startsWith("3.5"))
+        "'delta.columnMapping.mode'='name', 'delta.minReaderVersion'='2', 'delta.minWriterVersion'='5'"
+      else "'delta.columnMapping.mode'='name'"
+    sql(s"ALTER TABLE ${p}_lookup SET TBLPROPERTIES ($mapping)")
     assertIncremental(p)
     sql(s"UPDATE ${p}_lookup SET tag = 'D' WHERE id = 'y'")
     sql(s"INSERT INTO ${p}_driver VALUES (3, 3, 'y')")

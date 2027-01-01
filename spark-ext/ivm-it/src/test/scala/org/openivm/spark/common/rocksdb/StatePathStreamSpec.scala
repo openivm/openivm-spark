@@ -121,6 +121,34 @@ class StatePathStreamSpec extends IvmParitySpecBase("state-path-stream") with Cd
     manifest("spst_b").inputScopeDigest shouldBe created.inputScopeDigest
   }
 
+  it("resumes full and projected checkpoint scopes hashed with legacy VARCHAR metadata") {
+    nextRun(None)
+    val prefix = "spst_hash"
+    sql(s"CREATE TABLE ${prefix}_src (id INT) USING DELTA")
+    sql(s"CREATE TABLE ${prefix}_labels (id INT, label VARCHAR(12)) USING DELTA")
+    spark.table(s"${prefix}_labels").schema("label").metadata.contains("__CHAR_VARCHAR_TYPE_STRING") shouldBe true
+    sql(s"INSERT INTO ${prefix}_labels VALUES (1, 'a'), (2, 'b')")
+    sql(s"INSERT INTO ${prefix}_src VALUES (1), (1), (2)")
+    DeltaInputPlan.earlierSchemaHashForTesting = true
+    try issue(prefix)
+    finally DeltaInputPlan.earlierSchemaHashForTesting = false
+    val created = manifest(prefix)
+    created.inputReadScopeDigest should not be empty
+    arrive(prefix, 3)
+    nextRun(None)
+    issue(prefix)
+    assertRows(prefix, Seq(1 -> "a", 1 -> "a", 2 -> "b", 3 -> "l3"))
+    val resumed = manifest(prefix)
+    resumed.inputScopeDigest shouldBe created.inputScopeDigest
+    resumed.inputReadScopeDigest shouldBe created.inputReadScopeDigest
+    resumed.inputScopePortableDigest should not be empty
+    resumed.inputReadScopePortableDigest should not be empty
+    arrive(prefix, 4)
+    nextRun(Some("_openivm_hash"))
+    issue(prefix)
+    assertRows(prefix, Seq(1 -> "a", 1 -> "a", 2 -> "b", 3 -> "l3", 4 -> "l4"))
+  }
+
   it("refuses a stream whose retained lookup rows only an earlier application without state sync kept") {
     nextRun(None, synced = false)
     sources("spst_c")
