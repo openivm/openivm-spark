@@ -95,7 +95,9 @@ REFRESH MATERIALIZED VIEW dbo.daily_totals_mv;
 ```
 
 CREATE publishes the initial snapshot. A new table inherits the declared
-`PARTITIONED BY` or `CLUSTER BY`. An existing table keeps its layout. Both new
+`PARTITIONED BY` or `CLUSTER BY`. To cluster only the public table instead, set
+`'openivm.publish.clusterBy' = 'store_id,sale_day'` with comma-separated public
+column names. An existing table keeps its layout. Both new
 and replacement tables use the declared `delta.*` options, including Fabric V-Order.
 **Set `openivm.publish.replace` only to authorize replacing existing contents**;
 for a parity-only takeover, supply the UUID and version as shown below.

@@ -23,7 +23,7 @@ import org.openivm.spark.common.{
   PublicOutputNames
 }
 import org.openivm.spark.common.rocksdb.OpenIvmStateSync
-import org.openivm.spark.streaming.StreamingTableMetadata.normalizePath
+import org.openivm.spark.streaming.StreamingTableMetadata.{normalizePath, validateDestinationLayout}
 
 /** The MV catalog records the intended destination before any publication. The destination's own Delta
   * commit acknowledges the exact backing generation and version it contains, never an intermediate write.
@@ -35,7 +35,8 @@ private[commands] object PublishedTable {
   private val Takeover     = "openivm.publish.takeover"
   private val Previous     = "openivm.publish.previous"
   private val ReplaceRows  = "openivm.publish.replace"
-  private val Options      = Set(Table, Takeover, Previous, ReplaceRows)
+  private val ClusterBy    = "openivm.publish.clusterBy"
+  private val Options      = Set(Table, Takeover, Previous, ReplaceRows, ClusterBy)
   private val Prefix       = "_ivm_publish_"
   private val Destination  = Prefix + "id"
   private val Location     = Prefix + "path"
@@ -142,9 +143,12 @@ private[commands] object PublishedTable {
       id: String,
       props: Map[String, String]
   ): Seq[Action] = {
-    val clusters = declaration.clusterColumns
+    val overrideKeys = clusterOverride(declaration.properties)
+    val clusters = overrideKeys.getOrElse(declaration.clusterColumns)
     val features = if (clusters.nonEmpty) ClusteredTableUtils.getTableFeatureProperties(props) else Map.empty[String, String]
-    val partitions = declaration.partitionColumns.map(c => schema.fieldNames.find(_.equalsIgnoreCase(c)).getOrElse(c))
+    val partitions =
+      if (overrideKeys.isDefined) Nil
+      else declaration.partitionColumns.map(c => schema.fieldNames.find(_.equalsIgnoreCase(c)).getOrElse(c))
     txn.updateMetadata(
       Metadata(id = id, schemaString = schema.json, partitionColumns = partitions, configuration = props ++ features)
     )
@@ -154,6 +158,12 @@ private[commands] object PublishedTable {
       Seq(ClusteringMetadataDomain(columns).toDomainMetadata[ClusteringMetadataDomain])
     }
   }
+
+  private def clusterOverride(props: Map[String, String]): Option[Seq[String]] =
+    props.get(ClusterBy).map(_.split(",", -1).toSeq.map(_.trim))
+
+  private def deltaProperties(props: Map[String, String]): Map[String, String] =
+    DeltaConfigs.validateConfigurations(props.filter(_._1.toLowerCase(java.util.Locale.ROOT).startsWith("delta.")))
 
   private def overwriteSchema(
       spark: SparkSession,
@@ -274,6 +284,9 @@ private[commands] object PublishedTable {
               owner.isEmpty && props.get(Takeover).contains(s"$id@${head.version}"),
               "Takeover requires the original unowned Delta UUID@version"
             )
+          clusterOverride(props).foreach { keys =>
+            validateDestinationLayout(expected, Nil, keys.map(Seq(_)), deltaProperties(props), spark)
+          }
           val source = DeltaLog.forTable(spark, new Path(meta.location)).update()
           if (!replaces(props))
             parity(
@@ -490,9 +503,7 @@ private[commands] object PublishedTable {
         val txn = new OptimisticTransaction(log, None, head)
         txn.readWholeTable()
         // Use the declaration, not the backing table's engine-managed properties.
-        val declared = declaration.filter(_ => fresh || reclaim).map { cmd =>
-          DeltaConfigs.validateConfigurations(cmd.properties.filter(_._1.toLowerCase(java.util.Locale.ROOT).startsWith("delta.")))
-        }.getOrElse(Map.empty[String, String])
+        val declared = declaration.filter(_ => fresh || reclaim).map(cmd => deltaProperties(cmd.properties)).getOrElse(Map.empty[String, String])
         val configuration = state ++ declared ++ stamp
         val layout =
           if (fresh) initialize(txn, declaration.get, rows.schema, props(Destination), configuration)

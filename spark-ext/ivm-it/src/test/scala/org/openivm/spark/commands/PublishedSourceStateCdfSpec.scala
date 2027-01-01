@@ -22,7 +22,9 @@ class PublishedSourceStateCdfSpec extends IvmParitySpecBase("published-source-st
     FeatureGate.StateSyncAsyncEnabledKey          -> "false",
     FeatureGate.WindowSinglePassReplaceEnabledKey -> "true",
     FeatureGate.GroupedWindowStateEnabledKey      -> "true",
-    "spark.sql.session.timeZone"                  -> "UTC"
+    "spark.sql.session.timeZone"                  -> "UTC",
+    "spark.databricks.delta.allowArbitraryProperties.enabled" -> "true",
+    "spark.sql.parquet.vorder.default" -> "false"
   )
 
   private val hash  = "0123456789abcdef0123456789abcdef"
@@ -74,23 +76,30 @@ class PublishedSourceStateCdfSpec extends IvmParitySpecBase("published-source-st
     sql("CREATE TABLE pss_cluster_src (k INT, v STRING) USING DELTA")
     sql("INSERT INTO pss_cluster_src VALUES (1,'a'),(1,'a'),(2,NULL)")
     val body = "SELECT DISTINCT k,v FROM pss_cluster_src"
-    def publish(view: String, table: String): Unit =
+    def publish(view: String, table: String, layout: String = "CLUSTER BY (v,k)", overrideKeys: String = ""): Unit =
       sql(s"CREATE MATERIALIZED VIEW $view TBLPROPERTIES ('openivm.publish.table'='$table'," +
-        s"'openivm.publish.replace'='true','delta.checkpointInterval'='17') CLUSTER BY (v,k) AS $body")
+        s"'openivm.publish.replace'='true','delta.checkpointInterval'='17','delta.parquet.vorder.enabled'='true'$overrideKeys) $layout AS $body")
     publish("pss_cluster_mv", "pss_cluster_out")
     val log = DeltaTableVersion.registeredDeltaLogOption(spark, "pss_cluster_out").get
     val first = log.update()
     first.version shouldBe 0L
+    first.metadata.configuration("delta.parquet.vorder.enabled") shouldBe "true"
     ClusteringMetadataDomain.fromSnapshot(first).get.clusteringColumns shouldBe Seq(Seq("v"), Seq("k"))
     sql("INSERT INTO pss_cluster_src VALUES (3,'c')")
     refreshMv("pss_cluster_mv")
     log.update().metadata.id shouldBe first.metadata.id
     assertMvCorrect("pss_cluster_out", body)
+    publish("pss_custom_mv", "pss_custom", "PARTITIONED BY (v)", ",'openivm.publish.clusterBy'='k, v'")
+    val custom = DeltaTableVersion.registeredDeltaLogOption(spark, "pss_custom").get.update()
+    custom.metadata.partitionColumns shouldBe empty
+    ClusteringMetadataDomain.fromSnapshot(custom).get.clusteringColumns shouldBe Seq(Seq("k"), Seq("v"))
+    assertMvCorrect("pss_custom", body)
     sql("CREATE TABLE pss_existing (k INT, v STRING) USING DELTA PARTITIONED BY (v) TBLPROPERTIES ('delta.checkpointInterval'='7')")
     publish("pss_existing_mv", "pss_existing")
     val existing = DeltaTableVersion.registeredDeltaLogOption(spark, "pss_existing").get.update()
     existing.metadata.partitionColumns shouldBe Seq("v")
     existing.metadata.configuration("delta.checkpointInterval") shouldBe "17"
+    existing.metadata.configuration("delta.parquet.vorder.enabled") shouldBe "true"
     assertMvCorrect("pss_existing", body)
   }
 
