@@ -130,9 +130,9 @@ abstract class RefreshPolicyScenarios extends IvmParitySpecBase("refresh-policy"
     refresh(view, "incremental_executed")
     val original = metadata(view)
     val version  = mvDataVersion(view)
-    // A CDF overwrite alone is now provable. Changing storage options invalidates that proof.
+    // A CDF overwrite alone is now provable. An unrecognized property change invalidates that proof.
     if (modeLabel == "cdf")
-      sql(s"ALTER TABLE $source SET TBLPROPERTIES ('delta.checkpointInterval'='7')")
+      sql(s"ALTER TABLE $source SET TBLPROPERTIES ('source.contract'='changed')")
     sql(s"INSERT OVERWRITE TABLE $source VALUES (3, 100), (3, 8)")
     val failure = intercept[Exception](refreshMv(view))
     failure.getMessage.toUpperCase(java.util.Locale.ROOT) should include("STRICT")
