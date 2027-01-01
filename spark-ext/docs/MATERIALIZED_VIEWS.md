@@ -121,6 +121,8 @@ row changes; its publication reason is a receipt, not a change to the table cont
 Exact log/CDF readers also replay partial publications when joined to skip-listed
 inputs, preserving those inputs' accepted rows. This requires the publication's
 own commit receipt; inherited or stale receipt metadata is not proof.
+When the published table itself is skip-listed, the reader accepts insert-only
+publications and skips publications that change or remove existing rows.
 Multiple CREATE OR REPLACE rebuilds in the same continuous Delta log are read as
 the net change from the accepted cut, including before the publisher retakes the
 table. Each intervening commit must preserve the reader's other contracts.

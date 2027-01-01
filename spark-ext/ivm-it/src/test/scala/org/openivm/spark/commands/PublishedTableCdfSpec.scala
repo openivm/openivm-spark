@@ -388,6 +388,46 @@ class PublishedTableCdfSpec extends IvmParitySpecBase("published-table") with Cd
     }
   }
 
+  it("accepts insert-only publications and skips updates when the destination itself is skip-listed") {
+    val db     = "pub767_incoming"
+    val out    = s"$db.rows"
+    val source = "pub767_source"
+    val writer = s"$db.publisher"
+    val hash   = "0123456789abcdef0123456789abcdef"
+    val date   = "DATE '2000-01-01'"
+    val seed   = s"(1,4,$date),(1,4,$date),(2,5,$date)"
+    val added  = s"(1,8,$date),(1,8,$date)"
+    val query  = s"SELECT k,v,d FROM $source"
+    sql(s"CREATE DATABASE $db")
+    sql(s"CREATE TABLE $source (k INT,v INT,d DATE) USING DELTA")
+    sql(s"INSERT INTO $source VALUES $seed")
+    sql(s"CREATE TABLE $out USING DELTA TBLPROPERTIES ('delta.enableChangeDataFeed'='true') AS $query")
+    sql(publish(writer, "rows", query, ",'openivm.publish.replace'='true'"))
+    val readers = Seq("pub767_plain" -> "", "pub767_clocked" -> " WHERE d < current_date()")
+    MvCommandHelper.withSessionConf(spark, Map(FeatureGate.DeltaInputsSkipChangeCommitsDatabasesKey -> db)) {
+      readers.foreach { case (name, filter) =>
+        sql(
+          s"CREATE MATERIALIZED VIEW $name TBLPROPERTIES ('dbt.fabricspark.materialized_view.query_hash'='$hash') " +
+            s"REFRESH POLICY INCREMENTAL STRICT AS SELECT k,v,d FROM $out$filter"
+        )
+        DeltaInputs.recordedPolicies(meta(name))(out).skip shouldBe true
+      }
+    }
+    def consume(rows: String, append: Boolean = false): Unit = readers.foreach { case (name, _) =>
+      val receipt = sql(s"REFRESH MATERIALIZED VIEW $name EXPECT QUERY HASH '$hash' IF EXISTS").head()
+      if (append) receipt.getAs[String]("outcome") shouldBe "incremental_executed"
+      assertMvCorrect(name, s"SELECT k,v,d FROM VALUES $rows AS expected(k,v,d)")
+    }
+    sql(s"INSERT INTO $source VALUES $added")
+    refreshMv(writer)
+    consume(s"$seed,$added", append = true)
+    sql(s"UPDATE $source SET v=99 WHERE k=1")
+    refreshMv(writer)
+    consume(s"$seed,$added")
+    refreshMv(writer)
+    consume(s"$seed,$added")
+  }
+
   it("#177 fences an independent writer before advancing the publisher") {
     sql("CREATE TABLE pub177_racesrc(k INT) USING DELTA")
     sql("INSERT INTO pub177_racesrc VALUES (1)")

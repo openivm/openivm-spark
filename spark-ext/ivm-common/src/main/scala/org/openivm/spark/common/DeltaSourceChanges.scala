@@ -716,7 +716,7 @@ object DeltaSourceChanges {
       else {
         val commit    = info.getOrElse(throw new IllegalStateException(s"Missing Delta commit info at $version"))
         val operation = operationName(commit)
-        val publication = !skip && operation == "WRITE" && entries.exists {
+        val publication = operation == "WRITE" && entries.exists {
           case m: Metadata =>
             compatible(current, m, readColumns) &&
             m.configuration.get("openivm.publication.commit").contains(version.toString) &&
