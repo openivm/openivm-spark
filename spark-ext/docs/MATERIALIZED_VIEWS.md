@@ -1211,6 +1211,36 @@ definitions. CREATE records whether a definition is tie-dependent, and the
 doesn't recheck a view's definition, so existing `INCREMENTAL STRICT` views
 keep refreshing.
 
+### Bounded unordered LIMIT under INCREMENTAL STRICT
+
+Set `spark.openivm.anyRowsLimit.enabled=true` in the Spark session that creates
+the view (for example, as a Spark configuration entry in a development
+profile). Without this opt-in the usual strict ordering check applies. A view
+created with it keeps its semantics when refreshed from another session.
+
+```sql
+SET spark.openivm.anyRowsLimit.enabled=true;
+CREATE MATERIALIZED VIEW preview REFRESH POLICY INCREMENTAL STRICT AS
+  SELECT id, amount FROM delta.`/data/orders` WHERE amount > 0 LIMIT 100;
+```
+
+The backing table holds **any 100 qualifying occurrences**, or all of them if
+there are fewer than 100. It does not store the unlimited query result. This
+is not random sampling and promises no particular order. A delete can create
+a vacancy; refresh fills it against the same pinned input version, accounting
+for duplicate projected values. A full sample consumes a pure append without
+reading its data rows. An input with `skipChangeCommits` represents accepted
+history, not necessarily the physical rows at its current version. A recompute
+may pick different rows; a dependent view sees the actual published rows.
+
+The bounded path accepts a literal nonnegative top-level limit over one Delta
+input, row-local deterministic projections and filters, and supported scalar
+output columns. It does not opt nested limits, `OFFSET`, windows, or an ordered
+cutoff tie out of their strict checks. `EXPLAIN CREATE` reports `any_rows_limit`
+with runtime counters set to null. Refresh evidence reports `held_rows`, the
+deficit before refill, and `refill_rows_read` (rows emitted by the source file
+scan before the remaining query predicates; null if unavailable, not zero).
+
 ### EXPLAIN CREATE MATERIALIZED VIEW
 
 `EXPLAIN` takes the same table clauses, `REFRESH POLICY` clause and
@@ -1919,6 +1949,8 @@ deletion-vector, row-tracking, domain-metadata, timestamp-NTZ, type-widening,
 and variant-type upgrades also keep a subscription incremental when the view's
 read columns and their logical types are unchanged. Enabling name-mode column
 mapping adopts its physical identities when logical names and types are unchanged.
+Unread CDF commits from before activation still use their original schema;
+the view maps those columns to the identities assigned at activation.
 Any other `delta.*` change, any change to a column the view reads, a partitioning
 change or an unknown protocol feature stops the refresh before it writes. A
 whole-table replacement may change all but the columns the view reads (see
@@ -1926,9 +1958,17 @@ above). Column comments and columns the view does not read are not part of this
 contract. The error names the view, the input, the version and each change, and
 leaves the view and its cursors as they were. The approved subscription change
 below can adopt certain changes without rebuilding. Otherwise, if the stored
-query still analyzes, `ALTER MATERIALIZED VIEW <view> RESUME INPUTS FROM CURRENT
-SNAPSHOT` rebuilds from the current inputs. It does not preserve rows retained
-only in the view. If the query must change, drop and recreate the view.
+query still analyzes, try `ALTER MATERIALIZED VIEW <view> RESUME INPUTS FROM
+CURRENT SNAPSHOT` to re-baseline from the current inputs. Some changes cannot be
+adopted this way, including a whole-table replacement that changes the name or
+type of a column the view reads. If RESUME refuses or the query must change, back
+up any retained-only rows before dropping and recreating the view. Recreating
+from current snapshots cannot recover retained-only rows.
+
+The view's own Delta target has a stricter rule: switching its checkpoint policy
+to V2 is maintenance when the protocol adds no other reader feature. A different
+new reader feature is not proven maintenance, even in the same commit.
+
 For a renamed input column, `DeltaSourceChanges.ReadContractChange` reports the
 first incompatible Delta version and both names by column-mapping identity, even
 after later appends. When Delta history is available, `INCOMPATIBLE_VIEW_SCHEMA_CHANGE`
@@ -2444,9 +2484,13 @@ null ID and reason. Result rows work with telemetry disabled; policies and
 resumption behavior are unchanged.
 
 An identical CDF-mode CREATE can also finish an initial load after a driver dies
-between its Delta commit and catalog publication. Before committing, OpenIVM
+between its Delta commit and catalog publication. Before each actual Delta
+commit attempt, after Delta's empty-write elision decision, OpenIVM
 durably records the declaration and execution settings, table identity, source
-cut, transaction identity, planned actions, and preceding commit hashes. A cold
+cut, transaction identity, final actions, and preceding commit hashes. Skipped
+writes create no proof. A conflict retry stages its actual commit version only
+after proving that preceding commits belong to the same CREATE; another
+statement's commit cannot become part of that proof. A cold
 retry of a non-reserved or already-certified load verifies that evidence and
 keeps the original rows, Delta ID and version,
 and input frontier; it does not rerun the query to choose another result.
@@ -2469,7 +2513,11 @@ with `OPENIVM_CREATE_NOT_ADOPTED`. A client query hash alone never replaces this
 proof. Older interrupted loads without the precommit proof retain their existing
 recovery restrictions.
 
-Initial-load proofs are published through a no-replace atomic rename. Abandoned
+Initial-load proofs are published through a no-replace atomic rename. Publishing
+identical bytes again is idempotent, including concurrent publishers and Delta
+commit retries. Different bytes refuse with `OPENIVM_CREATE_PROOF_CONFLICT`
+without replacing the winning proof or removing another writer's temporary.
+Abandoned
 temporary files or partial final proofs never authorize recovery: an incomplete
 final proof can fall back only to the exact matching durable precommit evidence.
 A complete mismatched final proof still refuses.

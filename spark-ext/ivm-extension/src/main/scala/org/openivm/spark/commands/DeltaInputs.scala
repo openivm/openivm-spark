@@ -747,7 +747,8 @@ private[commands] object DeltaInputs extends Logging {
       val query = StatementSnapshots.analyzed(spark, sql)
       sql -> query
     }
-    if (recorded.fold(policy == RefreshPolicy.Full || (!listing && !cdfMode && !byPath))(_.isEmpty)) Nil
+    val bounded = policy == RefreshPolicy.IncrementalStrict && AnyRowsLimit.enabled(spark)
+    if (recorded.fold(policy == RefreshPolicy.Full || (!listing && !cdfMode && !byPath && !bounded))(_.isEmpty)) Nil
     else {
       val (sql, query) =
         if (!listing || existing.nonEmpty) read.get
@@ -780,10 +781,11 @@ private[commands] object DeltaInputs extends Logging {
           (name, id, managed, cdf, chosen)
         }
       }
-      val unmanaged = inputs.filterNot(_._3)
+      val unmanaged         = inputs.filterNot(_._3)
+      lazy val boundedInput = bounded && AnyRowsLimit.plan(query).nonEmpty
       val declared = inputs.size == leaves.size && unmanaged.nonEmpty &&
         (recorded.nonEmpty || unmanaged.exists { case (name, _, _, cdf, chosen) =>
-          chosen.skip || (if (cdfMode) !cdf else PathInputs.isName(name))
+          chosen.skip || boundedInput || (if (cdfMode) !cdf else PathInputs.isName(name))
         })
       def servable = signedProgramServes(spark, sql, query, inputs.map(_._1), properties)
       val skipped  = unmanaged.collect { case (name, _, _, _, chosen) if chosen.skip => name }
@@ -1623,14 +1625,17 @@ private[commands] object DeltaInputs extends Logging {
       clock: Option[Instant],
       snapshotInputs: Boolean = false,
       decoded: Option[String] = None,
-      beforeCapture: () => Unit = () => ()
+      beforeCapture: () => Unit = () => (),
+      sample: Boolean = false
   ): Map[String, String] = {
     require(captured.sources.forall(_.tracked) && captured.versions.keySet == rules.keySet, "Untracked Delta input")
     RetainedDeltaRows.reclaim(spark, view, Set.empty)
     val floorMicros = clock.map(now => DateTimeUtils.instantToMicros(now) - RetainedFloor.MarginMicros)
     val points = captured.sources.sortBy(_.name).map { source =>
       val rule = rules(source.name)
-      if (snapshotInput(spark, snapshotInputs, rule, source.schema, decoded.contains(source.name)))
+      if (sample && rule.policy.skip)
+        Point(source, rule, source.version, None, snapshot = true, since = Some(source.version), held = true)
+      else if (snapshotInput(spark, snapshotInputs, rule, source.schema, decoded.contains(source.name)))
         Point(source, rule, source.version, None, snapshot = true)
       else {
         val frozen = rule.projection.map { projection =>
@@ -3050,6 +3055,13 @@ private[commands] object DeltaInputs extends Logging {
           throw missing.failure(recovery)
       }
     }
+    lazy val sampleFull = program.plan match {
+      case sample: AnyRowsLimit =>
+        sample.limit == 0 || StatementClockProjection
+          .previousRows(spark, meta.copy(lastVersion = target.version))
+          .count() == sample.limit
+      case _ => false
+    }
     val changes =
       try {
         if (program.proofQuery.nonEmpty) {
@@ -3094,8 +3106,7 @@ private[commands] object DeltaInputs extends Logging {
           val policy = p.rule.policy
           val change =
             try {
-              checked.getOrElse(
-                b.baseTable,
+              def inspect(verify: Boolean) =
                 DeltaSourceChanges.plan(
                   logs(b.baseTable),
                   p.source.tableId,
@@ -3105,8 +3116,18 @@ private[commands] object DeltaInputs extends Logging {
                   policy.skip,
                   p.rule.managed,
                   p.rule.read,
+                  verify = verify,
                   allowMissingSkipBaseline = resume
                 )
+              checked.getOrElse(
+                b.baseTable, {
+                  if (!sampleFull) inspect(verify = true)
+                  else {
+                    val actions = inspect(verify = false)
+                    if (actions.overwrites.isEmpty && (actions.accepted.isEmpty || actions.insertOnly)) actions
+                    else inspect(verify = true)
+                  }
+                }
               )
             } catch {
               // Never read across it: commits made while the feed was off have no change data.
@@ -3152,6 +3173,64 @@ private[commands] object DeltaInputs extends Logging {
       }
     }
     CommandConcurrencyInjection.maybePauseAfterRefreshCollect()
+    program.plan match {
+      case bounded: AnyRowsLimit =>
+        require(!resume && points.size == 1 && captured.sources.size == 1, "Invalid bounded LIMIT cut")
+        val p        = points.head
+        val source   = captured.sources.head
+        val change   = changes.get(p.name)
+        val reset    = change.flatMap(_.overwrites.lastOption)
+        val retained = p.rule.policy.skip
+        require(!retained || p.held, "Unproven bounded retained LIMIT state")
+        val appendOnly = change.forall(c => c.accepted.isEmpty || c.insertOnly)
+        require(!retained || reset.nonEmpty || appendOnly, "Retained LIMIT received non-append images")
+        val full = reset.isEmpty && appendOnly && sampleFull
+        lazy val payload = {
+          val c = change.get
+          MvProjectionSource.project(
+            c.read(spark, byteExact = true, collected = c.agedFeed),
+            source.schema,
+            Seq("_change_type"),
+            MvProjectionSource.outputNames(spark, p.name)
+          )
+        }
+        val needFeed = !full && reset.isEmpty && change.exists(_.accepted.nonEmpty) && bounded.limit != 0
+        val feed     = if (needFeed) Map(p.name -> payload) else Map.empty[String, DataFrame]
+        val current = p.copy(
+          source = source,
+          baseline = reset.fold(p.baseline)(_.version),
+          since = if (retained) Some(reset.fold(p.since.get)(_.version)) else None
+        )
+        val report = json.createObjectNode().put("definition", signature)
+        report.putNull("previous_clock_micros")
+        report.putArray("sources").add(current.entry(view, p.source.version, change, fed = true))
+        val cut =
+          if (!retained) captured
+          else
+            captured.withInput(
+              p.name,
+              () =>
+                reset match {
+                  case None => throw new HistoryInView(view)
+                  case Some(at) =>
+                    val base = CdfCreateSnapshots.readSnapshot(spark, source.copy(version = at.version))
+                    if (change.exists(_.accepted.nonEmpty)) base.unionByName(acceptedInserts(payload)) else base
+                }
+            )
+        return Cut(
+          cut,
+          intervals,
+          if (needFeed) intervals else Nil,
+          feed,
+          appendOnly,
+          reset.nonEmpty,
+          change.exists(_.skipped.nonEmpty),
+          cutJson.writeValueAsString(report),
+          Set.empty,
+          reconcileOwners = false
+        )
+      case _ => ()
+    }
     val now                            = captured.sources.map(s => s.name -> s).toMap
     def location(path: String): String = new Path(path).toUri.normalize().toString.stripSuffix("/")
     // The snapshot an exact input's view last read, while its log still holds it and every file it reads exists.

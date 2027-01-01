@@ -21,6 +21,7 @@ import org.openivm.spark.common.{
   DeltaCommitClassifier,
   DeltaTableVersion,
   FeatureGate,
+  FloatingPointBits,
   LakehouseRoots,
   MvCatalog,
   MvMetadata,
@@ -478,6 +479,23 @@ private[commands] object VerifyMaterializedView {
           case None =>
             try {
               ties match {
+                case _ if row.has(AnyRowsLimit.Step) =>
+                  val sample = AnyRowsLimit
+                    .plan(replay.query)
+                    .filter { s =>
+                      row.path(AnyRowsLimit.Step).path("limit").asInt(-1) == s.limit
+                    }
+                    .getOrElse(
+                      return compared
+                        .refused(Unreplayable.EvidenceIncomplete, "Recorded sample bound differs from the replay plan")
+                    )
+                  val all      = replay.rows(sample.unlimited)
+                  val size     = committed.count()
+                  val required = math.min(sample.limit.toLong, all.count())
+                  val invalid  = FloatingPointBits.exceptAll(committed, all).count()
+                  val extra    = math.max(invalid, size - required)
+                  val missing  = required - (size - extra)
+                  verdict(compared.copy(tieHandling = Some("any_rows")), missing, extra)
                 case Some((keys, candidates)) =>
                   val (missing, extra, answered, tiedFirst) = tieAware(expected, committed, candidates, keys)
                   val tied                                  = tiedFirst > answered

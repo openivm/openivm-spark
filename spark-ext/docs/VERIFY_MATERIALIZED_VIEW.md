@@ -73,7 +73,7 @@ it committed, whatever followed.
 | `schema_equal` | BOOLEAN | same column names, in order, with the same types (nullability ignored) |
 | `missing_rows` | BIGINT | rows of the query's result that the view lacks (`expected EXCEPT ALL view`) |
 | `extra_rows` | BIGINT | rows of the view that are not in the query's result (`view EXCEPT ALL expected`) |
-| `tie_handling` | STRING | `exact` or `tie_aware` |
+| `tie_handling` | STRING | `exact`, `tie_aware` or `any_rows` |
 | `reason` | STRING | why the view failed or could not be verified; NULL on `PASS` |
 | `message` | STRING | an explanation, and the tie count of a `tie_aware` `PASS` |
 
@@ -125,6 +125,12 @@ also evaluates every row that ties for first place.
   order columns, the view must hold as many rows as the query returns, and each
   one must be a row that ties for first place. `missing_rows` and `extra_rows`
   count the fewest rows to add and to remove.
+
+For an opted-in unordered `LIMIT n`, `any_rows` compares the committed rows
+against the **unlimited** result at the recorded version. It checks both the
+required cardinality and that every occurrence is present, not equality with
+a second arbitrary selection. A logical retained cut that VERIFY cannot
+independently replay still returns `UNAVAILABLE`.
 
 The refresh evidence key `tie_dependent` (#352) marks a query whose rows can
 depend on how other orderings break ties.

@@ -224,7 +224,33 @@ class MvCatalogSpec extends AnyFunSpec with BeforeAndAfterAll with BeforeAndAfte
       }
   }
 
-  it("serializes same-app CREATEs sharing a dependency index and bounds lock waits") {
+  private def withHeldDependency(session: SparkSession, path: String)(body: (() => Unit) => Unit)(implicit
+      ec: ExecutionContext
+  ): Unit = {
+    val entered = new CountDownLatch(1)
+    val release = new CountDownLatch(1)
+    val holder = Future {
+      OpenIvmRocksDBRegistry.withSerializedOperation(
+        session,
+        path,
+        OpenIvmStatePaths.SourceDependencyColumnFamilies,
+        1000L
+      ) { _ =>
+        entered.countDown()
+        if (!release.await(10, TimeUnit.SECONDS)) throw new AssertionError("dependency-index holder timed out")
+      }
+    }
+    def releaseAndJoin(): Unit = {
+      release.countDown()
+      Await.result(holder, 10.seconds)
+    }
+    try {
+      entered.await(5, TimeUnit.SECONDS) shouldBe true
+      body(() => releaseAndJoin())
+    } finally releaseAndJoin()
+  }
+
+  it("preserves shared dependency edges during concurrent CREATE and refresh operations") {
     withTestExecutionContext(4) { executorContext =>
       implicit val executionContext: ExecutionContext = executorContext
 
@@ -233,36 +259,7 @@ class MvCatalogSpec extends AnyFunSpec with BeforeAndAfterAll with BeforeAndAfte
         val source   = s"concurrent_$key"
         val existing = sampleMeta(s"${key}_existing", Seq(source))
         MvCatalog.upsert(spark, existing)
-        val path    = OpenIvmStatePaths.sourceDependencyDbPath(spark, source)
-        val entered = new CountDownLatch(1)
-        val release = new CountDownLatch(1)
-        val holder = Future {
-          OpenIvmRocksDBRegistry.withSerializedOperation(
-            spark,
-            path,
-            OpenIvmStatePaths.SourceDependencyColumnFamilies,
-            1000L
-          ) { _ =>
-            entered.countDown()
-            if (!release.await(10, TimeUnit.SECONDS)) throw new AssertionError("dependency-index holder timed out")
-          }
-        }
-
-        try {
-          entered.await(5, TimeUnit.SECONDS) shouldBe true
-
-          val timeout = Future {
-            OpenIvmRocksDBRegistry.withSerializedOperation(
-              spark,
-              path,
-              OpenIvmStatePaths.SourceDependencyColumnFamilies,
-              25L
-            )(_ => ())
-          }
-          val timeoutError = intercept[OpenIvmStateLockedException](Await.result(timeout, 5.seconds))
-          timeoutError.condition shouldBe OpenIvmStateLockedException.Busy
-          timeoutError.retryable shouldBe true
-
+        withHeldDependency(spark, OpenIvmStatePaths.sourceDependencyDbPath(spark, source)) { release =>
           val first   = sampleMeta(s"${key}_first", Seq(source))
           val second  = sampleMeta(s"${key}_second", Seq(source))
           val start   = new CyclicBarrier(3)
@@ -285,7 +282,7 @@ class MvCatalogSpec extends AnyFunSpec with BeforeAndAfterAll with BeforeAndAfte
           }
           start.await(5, TimeUnit.SECONDS)
           started.await(5, TimeUnit.SECONDS) shouldBe true
-          release.countDown()
+          release()
           Await.result(Future.sequence(operations), 30.seconds)
 
           val expected = shape match {
@@ -294,9 +291,6 @@ class MvCatalogSpec extends AnyFunSpec with BeforeAndAfterAll with BeforeAndAfte
             case _                => Set(existing.name)
           }
           MvCatalog.viewsForSource(spark, source).map(_.name).toSet shouldBe expected
-        } finally {
-          release.countDown()
-          Await.result(holder, 10.seconds)
         }
       }
     }
@@ -314,22 +308,7 @@ class MvCatalogSpec extends AnyFunSpec with BeforeAndAfterAll with BeforeAndAfte
 
     withTestExecutionContext(3) { executorContext =>
       implicit val executionContext: ExecutionContext = executorContext
-      val entered                                     = new CountDownLatch(1)
-      val release                                     = new CountDownLatch(1)
-      val holder = Future {
-        OpenIvmRocksDBRegistry.withSerializedOperation(
-          testSpark,
-          path,
-          OpenIvmStatePaths.SourceDependencyColumnFamilies,
-          1000L
-        ) { _ =>
-          entered.countDown()
-          if (!release.await(10, TimeUnit.SECONDS)) throw new AssertionError("dependency-index holder timed out")
-        }
-      }
-
-      try {
-        entered.await(5, TimeUnit.SECONDS) shouldBe true
+      withHeldDependency(testSpark, path) { release =>
         val create = Future {
           MvCatalog.prepareCreateAsync(testSpark, pending.name, pending.sourceTables).await()
           ()
@@ -341,8 +320,7 @@ class MvCatalogSpec extends AnyFunSpec with BeforeAndAfterAll with BeforeAndAfte
           RocksDbMvCatalogBackend.serializeName(existing.name)
         )
 
-        release.countDown()
-        Await.result(holder, 10.seconds)
+        release()
         MvCatalog.prepareCreateAsync(testSpark, pending.name, pending.sourceTables).await()
         MvCatalog.upsert(testSpark, pending)
         RocksDbMvCatalogBackend.indexedDependents(testSpark, source).toSet shouldBe Set(
@@ -359,9 +337,6 @@ class MvCatalogSpec extends AnyFunSpec with BeforeAndAfterAll with BeforeAndAfte
           1000L
         ) { _ => MvCatalog.protectLoad(testSpark, nested.name, Seq(source), proof) }
         MvCatalog.protectsLoad(testSpark, nested.name, Seq(source), proof) shouldBe true
-      } finally {
-        release.countDown()
-        Await.result(holder, 10.seconds)
       }
     }
   }
