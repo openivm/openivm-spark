@@ -350,7 +350,9 @@ private[commands] final class CreateRecoveryProof(
       sorted(command.publicOutputs.properties),
       command.clusterColumns.toArray,
       command.partitionColumns.toArray,
-      sorted(declarationProperties),
+      sorted(declarationProperties ++ properties.get(MaterializedViewReplacement.AuthoredQueryKey).flatMap { _ =>
+        command.authoredQueryText.map(MaterializedViewReplacement.AuthoredQueryKey -> _)
+      }),
       sorted(properties)
     )
     RewriteLineage

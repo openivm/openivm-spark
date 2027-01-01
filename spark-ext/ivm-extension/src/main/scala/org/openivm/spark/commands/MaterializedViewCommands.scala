@@ -5040,7 +5040,8 @@ case class CreateMaterializedViewCommand(
     sourceOptions: Seq[DeltaSourcePolicy.Declaration] = Nil,
     statementHash: String = "",
     inputDefaults: Boolean = true,
-    refreshExisting: Option[Boolean] = None
+    refreshExisting: Option[Boolean] = None,
+    authoredQueryText: Option[String] = None
 ) extends LeafRunnableCommand {
 
   override val output: Seq[Attribute] =
@@ -5106,6 +5107,7 @@ case class CreateMaterializedViewCommand(
         val normalized = key.toLowerCase(java.util.Locale.ROOT)
         normalized.startsWith(MvMetadata.WatermarkKeyPrefix) ||
         normalized == MvCommandHelper.CreateRecoveryWatermarksMarker || normalized.startsWith("_ivm_replace_") ||
+        normalized == MaterializedViewReplacement.AuthoredQueryKey ||
         normalized == BoundRestatement.Property || ReaderReplacement.reserved(normalized) ||
         normalized == MaterializedViewReplacement.InputBindings || normalized == MvCommandHelper.InterceptLoadKey
       },
@@ -5349,7 +5351,12 @@ case class CreateMaterializedViewCommand(
                     sourceOptions,
                     named.properties
                   )
-                  .fold(named)(definition => named.copy(originalQueryText = definition))
+                  .fold(named)(definition =>
+                    named.copy(
+                      originalQueryText = definition,
+                      authoredQueryText = Some(authoredQueryText.getOrElse(originalQueryText))
+                    )
+                  )
                 // Held from before the first reverse-index write until publication or rollback cleans up.
                 // The locks cover the upstream views this CREATE looks up by name. A replacement registers
                 // another table under its own name, so it verifies every lookup.
@@ -5618,7 +5625,7 @@ case class CreateMaterializedViewCommand(
         )
           MaterializedViewReplacement.reject(name, "a witnessed child of a managed parent requires explicit DROP")
         Some(
-          MaterializedViewReplacement.admit(spark, name, meta, lockedReplacedPath, originalQueryText, readerRebuild)
+          MaterializedViewReplacement.admit(spark, this, meta, lockedReplacedPath, readerRebuild)
         )
       case Some(meta) if ifNotExists =>
         if (sourceOptions.nonEmpty || meta.properties.contains(DeltaSourcePolicy.Property)) {
@@ -7232,8 +7239,22 @@ case class CreateMaterializedViewCommand(
         DistinctPresence.supports(spark, analyzed, physicalInitialPlan.schema, qualNames.head)
       ) Map(DistinctPresence.Property -> "true")
       else Map.empty[String, String]
+    // A recovered older load proves its executed SQL, not the particular source spelling that produced it.
+    val recordedAuthored =
+      existingLoad.flatMap(_.metadata.configuration.get(MaterializedViewReplacement.AuthoredQueryKey))
+    val authoredDigest = authoredQueryText.map(RewriteLineage.sha256Utf8)
+    require(
+      recoveredLoad.isEmpty || recordedAuthored.forall(authoredDigest.contains),
+      "Recovered CREATE differs from its authored query"
+    )
+    val authored = authoredQueryText
+      .filter(_ => recoveredLoad.isEmpty || recordedAuthored.nonEmpty)
+      .map(MaterializedViewReplacement.AuthoredQueryKey -> _)
+      .toMap
     val allProps =
-      MvCreationNamespace.properties(spark) ++ userProps ++ baseProps ++ countProp ++ havingProp ++ backingViewProp ++
+      authored ++ MvCreationNamespace.properties(
+        spark
+      ) ++ userProps ++ baseProps ++ countProp ++ havingProp ++ backingViewProp ++
         clusterColsProp ++ cascadeDeltaProps ++
         queryShapeProps ++ classificationProps ++ timeTravelPinProps ++ pinIdentityProps ++ compiledProps ++
         watermarkProps ++ mvDependencyMapProps ++ groupedWindowPlan.toSeq.flatMap(_.properties) ++
@@ -7321,7 +7342,9 @@ case class CreateMaterializedViewCommand(
     val namedProps       = userProps.keySet.map(_.toLowerCase(java.util.Locale.ROOT))
     val createWriteToken = UUID.randomUUID().toString
     val requiredDataTableProps =
-      Map(CreateCommitReceipt.TokenKey -> createWriteToken) ++ wrapperGeneration ++ proofRequired ++
+      authoredDigest.map(MaterializedViewReplacement.AuthoredQueryKey -> _).toMap ++ Map(
+        CreateCommitReceipt.TokenKey -> createWriteToken
+      ) ++ wrapperGeneration ++ proofRequired ++
         FeatureGate.mvDataTblProperties(spark, effectiveClusterCols.getOrElse(Nil)) ++
         FeatureGate.mvStatsTblProperties(spark).filterNot { case (key, _) =>
           namedProps.contains(key.toLowerCase(java.util.Locale.ROOT))

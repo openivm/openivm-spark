@@ -1128,12 +1128,12 @@ private[spark] object MaterializedViewReplacement extends Logging {
   /** Admits a redefinition of `meta`, rejecting every view whose state the swap cannot restore. */
   def admit(
       spark: SparkSession,
-      name: TableIdentifier,
+      cmd: CreateMaterializedViewCommand,
       meta: MvMetadata,
       lockedPath: Option[String],
-      query: String,
       readerRebuild: Boolean
   ): MvMetadata = {
+    val name = cmd.name
     // A view that cannot refresh either names in its refusal what recovers it: one whose interrupted refresh policy
     // change can never finish (#344), and one whose own table changed its columns.
     lazy val recovery = RefreshPolicyTransition.wedgedPin(spark, meta) match {
@@ -1146,7 +1146,13 @@ private[spark] object MaterializedViewReplacement extends Logging {
             s"recorded: ${DeltaInputRefresh.recovery(spark, sqlIdent(name), meta, head)}"
         }
     }
-    refusal(spark, name, meta, Some(lockedPath), changedQuery = readerRebuild || !sameQueryText(query, meta.querySql))
+    refusal(
+      spark,
+      name,
+      meta,
+      Some(lockedPath),
+      changedQuery = readerRebuild || !matchesQuery(spark, cmd, cmd.originalQueryText, meta)
+    )
       .foreach(reason => reject(name, reason + recovery))
     meta
   }
@@ -1780,11 +1786,28 @@ private[spark] object MaterializedViewReplacement extends Logging {
       if (declaring) StatementSnapshots.latest(log) else log.update()
     }
     names.properties == meta.properties.filter(_._1 == PublicOutputNames.CatalogProperty) &&
-    sameQueryText(querySql, meta.querySql) &&
+    matchesQuery(spark, cmd, querySql, meta) &&
     cmd.provider.forall(_.equalsIgnoreCase("delta")) &&
     cmd.clusterColumns.map(names.physical) == meta.clusterColumns &&
     userProps == storedUserProps &&
     cmd.partitionColumns.map(names.physical) == target.metadata.partitionColumns
+  }
+
+  val AuthoredQueryKey = "_ivm_authored_query_v1"
+
+  private def matchesQuery(
+      spark: SparkSession,
+      cmd: CreateMaterializedViewCommand,
+      physicalSql: String,
+      meta: MvMetadata
+  ): Boolean = meta.properties.get(AuthoredQueryKey) match {
+    case Some(authored) => sameQueryText(cmd.authoredQueryText.getOrElse(cmd.originalQueryText), authored)
+    // A legacy row only records the executed definition. Require the actual rewrite, not a client-supplied hash.
+    case None =>
+      sameQueryText(physicalSql, meta.querySql) ||
+      MvDryCompile
+        .semiJoinDefinition(spark, cmd.name, physicalSql, cmd.refreshPolicy, cmd.sourceOptions, cmd.properties)
+        .exists(sameQueryText(_, meta.querySql))
   }
 
   val InputBindings = "_ivm_create_or_refresh_sources"
