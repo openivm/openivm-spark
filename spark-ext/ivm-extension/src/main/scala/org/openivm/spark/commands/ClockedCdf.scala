@@ -570,11 +570,21 @@ private[commands] object ClockedCdf {
       val checkGroups = proveGroups &&
         (batches.nonEmpty || !plan.unchanged(last) || plan.isInstanceOf[ClockWindow.Recompute])
       val textWindow = pinned.sources.exists(plan.textWindow) || checkGroups
+      val durableGroups = checkGroups && !plan.isInstanceOf[ClockWindow.Recompute] &&
+        !meta.properties.contains(DeltaSourcePolicy.Property) && proofQuery.isEmpty && agedNames.isEmpty
+      var provedGroups = false
       if (textWindow && proofQuery.isEmpty) {
         val prior = pinned.before(batches).withCollectedHistory(spark, agedNames)
-        val cut   = new ExactTextCdf.ClockedWindow(spark, meta, prior, meta.properties(Property))
+        val cut = new ExactTextCdf.ClockedWindow(
+          spark,
+          meta,
+          prior,
+          meta.properties(Property),
+          durableGroups = durableGroups
+        )
+        provedGroups = durableGroups && cut.groupedRecorded(head)
         if (
-          !cut.known && (checkGroups || prior.properties
+          !provedGroups && (durableGroups || !cut.known) && (checkGroups || prior.properties
             .get(CdfCreateSnapshots.Property) != meta.properties.get(CdfCreateSnapshots.Property))
         ) {
           // The head keeps the recorded rows (proven above); log cleanup may have removed their version (#315).
@@ -590,6 +600,7 @@ private[commands] object ClockedCdf {
             )
           }
           cut.remember(meta.lastVersion)
+          provedGroups = durableGroups
         }
       }
       changes(
@@ -683,7 +694,17 @@ private[commands] object ClockedCdf {
         head
       ).map {
         case u: Update if textWindow =>
-          u.copy(textWindow = Some(new ExactTextCdf.ClockedWindow(spark, meta, pinned, state(Property))))
+          u.copy(textWindow =
+            Some(
+              new ExactTextCdf.ClockedWindow(
+                spark,
+                meta,
+                pinned,
+                state(Property),
+                durableGroups = provedGroups
+              )
+            )
+          )
         case other => other
       }
     }

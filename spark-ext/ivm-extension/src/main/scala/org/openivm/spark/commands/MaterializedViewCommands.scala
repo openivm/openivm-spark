@@ -12809,7 +12809,8 @@ case class RefreshMaterializedViewCommand(
           suppressNonCascadeTrigger = preparedSourceAdvance.nonEmpty,
           cursorProperties = historyProperties(CdfChangePropagation.consumedVersions(consumedBatches)) ++
             (if (adoptedCursors.isEmpty) Map.empty
-             else adoptedIdentity ++ MvMetadata.changeWatermarkProperties(adoptedCursors))
+             else adoptedIdentity ++ MvMetadata.changeWatermarkProperties(adoptedCursors)) ++
+            clockedTextWindow.flatMap(_.groupedEvidence(dataSnapshot))
         )
         // An incremental refresh publishes the registration it read with new cursors, so a proof is recorded after it.
         if (provedDecimals) ExactDecimalSums.record(spark, name)

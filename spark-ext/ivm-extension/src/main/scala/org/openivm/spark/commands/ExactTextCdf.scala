@@ -274,13 +274,16 @@ private[commands] object ExactTextCdf {
       case _ => None
     }
 
+  val ClockedGroupRowsProperty = "_ivm_clocked_group_rows_proven_v1"
+
   // The same physical input versions can represent different retained bags or different clock ticks.
   final class ClockedWindow(
       spark: SparkSession,
       meta: MvMetadata,
       inputs: CdfCreateSnapshots.Captured,
       clock: String,
-      subscription: Option[String] = None
+      subscription: Option[String] = None,
+      durableGroups: Boolean = false
   ) {
     private val key = Key(
       meta.location,
@@ -294,6 +297,46 @@ private[commands] object ExactTextCdf {
     )
     def known: Boolean                = key.build.nonEmpty && verified.contains(key)
     def remember(version: Long): Unit = if (key.build.nonEmpty) record(key.copy(version = version))
+
+    private def groupedDigest(head: Snapshot, version: Long): Option[String] = Try {
+      val conf    = spark.sessionState.conf
+      val sources = inputs.sources.sortBy(_.name)
+      require(
+        durableGroups && subscription.isEmpty && key.id == head.metadata.id &&
+          !conf.ignoreMissingFiles && !conf.ignoreCorruptFiles &&
+          inputs.readsOnlySnapshots && inputs.emptySources.isEmpty && !inputs.hasLogicalInputs &&
+          sources.nonEmpty && sources.map(_.name) == meta.sourceTables.distinct.sorted && sources.forall(_.tracked)
+      )
+      for {
+        build  <- key.build
+        target <- SourceHistory.recordTarget(head, version).values.headOption
+        history = SourceHistory.record(spark, inputs)
+        if history.size == sources.size
+      } yield MaintenanceBuild.sha256(
+        Seq(ClockedGroupRowsProperty, build, meta.location, key.id, meta.querySql, clock, target) ++
+          sources.flatMap(s =>
+            Seq(
+              s.name,
+              s.dataPath,
+              s.tableId,
+              s.version.toString,
+              s.schema.json,
+              history(SourceHistory.Prefix + s.name)
+            )
+          )
+      )
+    }.toOption.flatten
+
+    def groupedEvidence(head: Snapshot): Option[(String, String)] =
+      groupedDigest(head, head.version).map(d => ClockedGroupRowsProperty -> s"${key.id}@${head.version}:$d")
+
+    def groupedRecorded(head: Snapshot): Boolean =
+      meta.properties.get(ClockedGroupRowsProperty).exists {
+        case Proven(id, version, digest) if id == key.id && version.toLong <= meta.lastVersion =>
+          groupedDigest(head, version.toLong).contains(digest) &&
+          Try(DeltaInputRefresh.provesMaintenance(head.deltaLog, version.toLong, head)).getOrElse(false)
+        case _ => false
+      }
   }
 
   final class Cut(meta: MvMetadata, captured: CdfCreateSnapshots.Captured) {

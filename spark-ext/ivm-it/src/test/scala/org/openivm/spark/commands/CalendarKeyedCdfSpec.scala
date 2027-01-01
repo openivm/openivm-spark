@@ -1014,7 +1014,13 @@ class CalendarKeyedCdfSpec extends IvmParitySpecBase("calendar-keyed") with CdfM
     labels.predicate((_, _) => Some("false")) shouldBe Some("false")
     // A new period changes the number of candidates even for unchanged subjects.
     check("INSERT INTO moments VALUES ('a',20200104,TIMESTAMP '2020-01-04',50,1,NULL)")
+    def groupProofs = RefreshProfileCatalog
+      .scanAll(spark)
+      .count(r => r.viewName.endsWith(mv) && r.stepName == "stored_rows_proof")
+    val beforeCold = groupProofs
+    ExactTextCdf.forgetProofsForTesting()
     check("DELETE FROM moments WHERE day=20200104")
+    groupProofs shouldBe beforeCold
     check("UPDATE timeline_tags SET bonus=51 WHERE category=1")
     check("UPDATE moments SET subject='a' WHERE subject='b'")
     // A replacement can change every input load timestamp. A star in an
@@ -1033,7 +1039,27 @@ class CalendarKeyedCdfSpec extends IvmParitySpecBase("calendar-keyed") with CdfM
       .toSeq
     daysSince(rewritten) shouldBe Seq("2020-01-03")
     val before = mvDataVersion(mv)
-    checkNextDay(mv, q, "clocked_group_period", days = 370)
+    spark.newSession().sql(s"OPTIMIZE delta.`${mvDataLocation(mv)}` ZORDER BY (subject)").collect()
+    mvDataVersion(mv) should be > before
+    val next        = LocalDate.now(ZoneOffset.UTC).plusDays(370).atStartOfDay(ZoneOffset.UTC).toInstant
+    val beforeClock = groupProofs
+    ExactTextCdf.forgetProofsForTesting()
+    EvaluationClock.withFixedClock(next) { refreshMv(mv) }
+    groupProofs shouldBe beforeClock
+    assertMvCorrect(mv, atInstant(q, next))
     daysSince(before) shouldBe Seq("2020-01-03")
+
+    CommandLocalState.withDmlBypass {
+      sql(s"UPDATE delta.`${mvDataLocation(mv)}` SET value = -1 WHERE subject = 'a'").collect()
+    }
+    acknowledgeTarget(mv)
+    ExactTextCdf.forgetProofsForTesting()
+    sql("UPDATE timeline_tags SET bonus=41 WHERE category=2")
+    val corrupted = mvDataVersion(mv)
+    val refusal = intercept[org.apache.spark.sql.AnalysisException] {
+      EvaluationClock.withFixedClock(next) { refreshMv(mv) }
+    }
+    refusal.getMessage should include("the rows it stores")
+    mvDataVersion(mv) shouldBe corrupted
   }
 }
