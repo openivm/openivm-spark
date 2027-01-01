@@ -28,7 +28,7 @@ import org.openivm.spark.insights.OpenIvmRequestMetricsCollector.RequestMetrics
 
 import java.nio.charset.StandardCharsets.UTF_8
 import java.sql.Timestamp
-import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.{ConcurrentHashMap, CountDownLatch, TimeUnit}
 import java.util.regex.Pattern
 import scala.collection.mutable
 import scala.util.control.NonFatal
@@ -56,6 +56,8 @@ object OpenIvmInsightsBroker {
   private val ManagedOperations =
     Set(Operation.Preflight, Operation.Create, Operation.Refresh, Operation.Drop, Operation.Streaming)
   private val ListenerDrainTimeoutMs = 5000L
+  // END returns after this long, and completes the request in the background once the listeners caught up.
+  private val EndWaitMs = 100L
 
   private final case class Limits(
       captures: Int,
@@ -95,6 +97,7 @@ object OpenIvmInsightsBroker {
     var retainedBytes: Long                              = 0L
     var executing: Boolean                               = false
     var requestStatus: Option[String]                    = None
+    var endingStatus: Option[String]                     = None
     var degradation: Option[Degradation]                 = None
     var mvQueryHashDecision: Option[MvQueryHashDecision] = None
     var managedOperationOwned: Boolean                   = false
@@ -222,93 +225,116 @@ object OpenIvmInsightsBroker {
     }
 
     val requestedStatus = if (succeeded) RequestStatus.Succeeded else RequestStatus.Failed
-    val shouldDrainMetrics = app.synchronized {
-      capture.requestStatus match {
+    val endedAt         = System.currentTimeMillis()
+    val barrier = app.synchronized {
+      capture.requestStatus.orElse(capture.endingStatus) match {
         case Some(existing) if existing != requestedStatus =>
           throw explicit(
             FailureCode.EndStatusConflict,
             s"request '$requestId' was already ended with status $existing"
           )
-        case Some(_) => false
-        case None    => !capture.managedOperationOwned
+        case Some(_) => return
+        case None =>
+          requireCondition(
+            !capture.executing,
+            FailureCode.ConfigInvalid,
+            s"request '$requestId' still has a running statement"
+          )
+          capture.endingStatus = Some(requestedStatus)
+          if (capture.managedOperationOwned) new CountDownLatch(0)
+          else OpenIvmRequestMetricsCollector.postListenerBarrier(context)
       }
     }
-    if (shouldDrainMetrics)
-      OpenIvmRequestMetricsCollector.awaitListenerDrain(context, ListenerDrainTimeoutMs)
-
-    val restoreContext = app.synchronized {
-      requireCondition(
-        !capture.executing,
-        FailureCode.ConfigInvalid,
-        s"request '$requestId' still has a running statement"
+    def complete(): Unit = completeRequest(app, capture, succeeded, normalizedFailureIdentity, endedAt)
+    val drained =
+      try barrier.await(EndWaitMs, TimeUnit.MILLISECONDS)
+      catch {
+        case _: InterruptedException =>
+          Thread.currentThread().interrupt()
+          false
+      }
+    if (drained) complete()
+    else {
+      val waiter = new Thread(
+        () =>
+          try barrier.await(ListenerDrainTimeoutMs, TimeUnit.MILLISECONDS)
+          finally complete(),
+        s"openivm-insights-end-$requestId"
       )
-      capture.requestStatus match {
-        case Some(existing) if existing != requestedStatus =>
-          throw explicit(
-            FailureCode.EndStatusConflict,
-            s"request '$requestId' was already ended with status $existing"
-          )
-        case Some(_) => false
-        case None =>
-          val collectRegularSpark = !capture.managedOperationOwned
-          val metrics =
-            if (collectRegularSpark) {
-              app.requestMetrics.finish(requestId, System.currentTimeMillis())
-            } else {
-              app.requestMetrics.discard(requestId)
-              RequestMetrics.empty
-            }
+      waiter.setDaemon(true)
+      waiter.start()
+    }
+    if (context.getLocalProperty(OpenIvmInsightsContract.RequestIdProperty) == requestId)
+      capture.previousProperties.foreach(restoreProperties(context, _))
+  }
+
+  private def completeRequest(
+      app: Application,
+      capture: Capture,
+      succeeded: Boolean,
+      failureIdentity: Option[FailureIdentity],
+      endedAt: Long
+  ): Unit =
+    app.synchronized {
+      // RELEASE may have dropped the capture, and a new request may use its ID.
+      if (app.captures.get(capture.requestId).contains(capture)) {
+        val requestId           = capture.requestId
+        val requestedStatus     = if (succeeded) RequestStatus.Succeeded else RequestStatus.Failed
+        val collectRegularSpark = !capture.managedOperationOwned
+        val metrics =
           if (collectRegularSpark) {
-            appendTerminalSafely(
-              app,
-              capture,
-              regularSparkTerminalEvent(
-                capture,
-                succeeded,
-                normalizedFailureIdentity,
-                metrics
-              )
-            )
+            app.requestMetrics.finish(requestId, endedAt)
+          } else {
+            app.requestMetrics.discard(requestId)
+            RequestMetrics.empty
           }
-          capture.requestStatus = Some(requestedStatus)
+        if (collectRegularSpark) {
           appendTerminalSafely(
             app,
             capture,
-            EventDraft(
-              operation = Operation.Request,
-              stage = "request",
-              eventType = if (succeeded) EventType.RequestCompleted else EventType.RequestFailed,
-              level = if (succeeded) Level.Info else Level.Error,
-              code = if (succeeded) Code.RequestSucceeded else Code.RequestFailed,
-              message =
-                if (succeeded) "The outer SQL request succeeded."
-                else "The outer SQL request failed.",
-              status = Some(requestedStatus),
-              detailsJson = Some(
-                OpenIvmInsightJson.obj(
-                  (Seq(
-                    "request_id"  -> requestId,
-                    "run_id"      -> capture.runId,
-                    "dbt_node_id" -> capture.dbtNodeId
-                  ) ++ modelContextDetails(capture.modelContext) ++ Seq(
-                    DetailField.ErrorClass -> normalizedFailureIdentity.map(_.errorClass),
-                    DetailField.ErrorCode  -> normalizedFailureIdentity.map(_.errorCode)
-                  ) ++ regularSparkMetricsDetails(
-                    collectRegularSpark && capture.regularSparkChangeCapture,
-                    metrics
-                  )): _*
-                )
-              ),
-              terminal = Some(true)
+            regularSparkTerminalEvent(
+              capture,
+              succeeded,
+              failureIdentity,
+              metrics
             )
           )
-          capture.previousProperties.nonEmpty && context.getLocalProperty(
-            OpenIvmInsightsContract.RequestIdProperty
-          ) == requestId
+        }
+        capture.requestStatus = Some(requestedStatus)
+        appendTerminalSafely(
+          app,
+          capture,
+          EventDraft(
+            operation = Operation.Request,
+            stage = "request",
+            eventType = if (succeeded) EventType.RequestCompleted else EventType.RequestFailed,
+            level = if (succeeded) Level.Info else Level.Error,
+            code = if (succeeded) Code.RequestSucceeded else Code.RequestFailed,
+            message =
+              if (succeeded) "The outer SQL request succeeded."
+              else "The outer SQL request failed.",
+            status = Some(requestedStatus),
+            detailsJson = Some(
+              OpenIvmInsightJson.obj(
+                (Seq(
+                  "request_id"  -> requestId,
+                  "run_id"      -> capture.runId,
+                  "dbt_node_id" -> capture.dbtNodeId
+                ) ++ modelContextDetails(capture.modelContext) ++ Seq(
+                  DetailField.ErrorClass -> failureIdentity.map(_.errorClass),
+                  DetailField.ErrorCode  -> failureIdentity.map(_.errorCode)
+                ) ++ regularSparkMetricsDetails(
+                  collectRegularSpark && capture.regularSparkChangeCapture,
+                  metrics
+                )): _*
+              )
+            ),
+            terminal = Some(true)
+          )
+        )
+        ()
       }
     }
-    if (restoreContext) capture.previousProperties.foreach(restoreProperties(context, _))
-  }
 
   private def savedProperties(context: org.apache.spark.SparkContext): Map[String, Option[String]] =
     Seq(
@@ -332,9 +358,10 @@ object OpenIvmInsightsBroker {
       throw explicit(FailureCode.CaptureMissing, s"no retained insight capture exists for request '$requestId'")
     }
     val capture = app.synchronized {
-      val active = app.captures.get(requestId).filter(_.requestStatus.isEmpty).getOrElse {
-        throw explicit(FailureCode.ActiveCaptureRequired, s"request '$requestId' is not active")
-      }
+      val active =
+        app.captures.get(requestId).filter(c => c.requestStatus.isEmpty && c.endingStatus.isEmpty).getOrElse {
+          throw explicit(FailureCode.ActiveCaptureRequired, s"request '$requestId' is not active")
+        }
       requireCondition(
         active.previousProperties.isEmpty && !active.executing,
         FailureCode.ConfigInvalid,
@@ -358,10 +385,11 @@ object OpenIvmInsightsBroker {
       app.synchronized {
         app.captures.get(requestId).foreach { capture =>
           requireCondition(
-            capture.requestStatus.nonEmpty,
+            capture.requestStatus.orElse(capture.endingStatus).nonEmpty,
             FailureCode.CaptureNotTerminal,
             s"request '$requestId' must be ended before release"
           )
+          if (capture.requestStatus.isEmpty) app.requestMetrics.discard(requestId)
           app.captures.remove(requestId)
           app.retainedEvents -= capture.events.size.toLong
           app.retainedBytes -= capture.retainedBytes
