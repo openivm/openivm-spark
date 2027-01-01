@@ -7,6 +7,34 @@ class DerivedTextCdfSpec extends IvmParitySpecBase("derived-text-cdf") with CdfM
   override protected def extraSparkConf: Map[String, String] =
     Map(FeatureGate.StateSyncAsyncEnabledKey -> "false")
 
+  it("preserves malformed text in nested projected values on incremental append") {
+    val hash = "0123456789abcdef0123456789abcdef"
+    val byte = "CAST(X'FF' AS STRING)"
+    val shapes = Seq(
+      ("map", "MAP<STRING,STRING>", s"map($byte,$byte)", Seq("map_keys(payload)[0]", "map_values(payload)[0]")),
+      ("array", "ARRAY<STRING>", s"array($byte)", Seq("payload[0]")),
+      ("struct", "STRUCT<tag:STRING>", s"named_struct('tag',$byte)", Seq("payload.tag"))
+    )
+    for ((label, dataType, value, fields) <- shapes) withClue(s"$label: ") {
+      val src = s"dtc_nested_${label}_src"
+      val mv  = s"dtc_nested_$label"
+      sql(s"CREATE TABLE $src (p $dataType) USING DELTA")
+      sql(
+        s"CREATE MATERIALIZED VIEW $mv TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}'='$hash') " +
+          s"REFRESH POLICY INCREMENTAL STRICT AS SELECT p AS payload FROM $src"
+      )
+      sql(s"INSERT INTO $src VALUES ($value),($value),(NULL)")
+      sql(s"REFRESH MATERIALIZED VIEW $mv EXPECT QUERY HASH '$hash' IF EXISTS")
+        .head()
+        .getAs[String]("outcome") shouldBe "incremental_executed"
+      val bytes = fields.map(f => s"hex(CAST($f AS BINARY))").mkString(",")
+      val got   = sql(s"SELECT $bytes FROM $mv")
+      val want  = sql(s"SELECT $bytes FROM (SELECT p AS payload FROM $src)")
+      got.exceptAll(want).count() shouldBe 0L
+      want.exceptAll(got).count() shouldBe 0L
+    }
+  }
+
   it("preserves expression-derived text keys through duplicate inserts and byte-changing retractions") {
     val shapes = Seq(
       ("map", "MAP<STRING,STRING>", "element_at(s.v,'tag')", (v: String) => s"map('tag',$v)"),
