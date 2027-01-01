@@ -99,6 +99,9 @@ For moving-source cutovers, use `'openivm.publish.replace'='true'` instead of
 atomically reconciles the destination's exact row multiset to the accepted MV
 cut, without a captured UUID/version, preserving its current identity, path and
 catalog registration. Subsequent REFRESH repairs foreign writes/rebuilds, including RESTORE.
+An otherwise identical CREATE IF NOT EXISTS or CREATE OR REPLACE can add this
+opt-in to an existing publisher without rewriting its tables; the next REFRESH
+uses it. Removing the opt-in or changing another declaration property still refuses.
 An identical CREATE IF NOT EXISTS on a previously published view leaves foreign
 destination rows untouched until REFRESH; first CREATE and interrupted first-publication
 retries still publish the new view's own snapshot.
