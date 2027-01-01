@@ -14,7 +14,8 @@ import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 class WindowStagedKeysCdfSpec extends IvmParitySpecBase("window-staged-keys") with CdfMode {
   override protected def extraSparkConf: Map[String, String] =
     Map(
-      FeatureGate.StateSyncAsyncEnabledKey -> "false",
+      FeatureGate.StateSyncAsyncEnabledKey                        -> "false",
+      "spark.openivm.refresh.groupProjectionAffectedKeys.enabled" -> "true",
       // The registry and its keys fit even with Spark's 1 MiB hash page. The lookup, of 400001 rows, does not.
       "spark.buffer.pageSize"                -> "1m",
       "spark.sql.autoBroadcastJoinThreshold" -> "2097152"
@@ -112,27 +113,37 @@ class WindowStagedKeysCdfSpec extends IvmParitySpecBase("window-staged-keys") wi
     val previous  = spark.conf.get(threshold)
     spark.conf.set(threshold, "1")
     try {
-      val name = "wsk_target"
-      val query = """SELECT owner, seen, payload FROM (
-                    | SELECT owner, seen, payload, ROW_NUMBER() OVER (PARTITION BY owner ORDER BY seen DESC, payload) rn
-                    | FROM wsk_target_input
-                    |) WHERE rn = 1""".stripMargin
-      sql("CREATE TABLE wsk_target_input (owner INT, seen INT, payload STRING) USING DELTA")
-      sql("INSERT INTO wsk_target_input SELECT CAST(id AS INT), 1, CAST(id AS STRING) FROM range(2000)")
-      sql("INSERT INTO wsk_target_input VALUES (NULL, 1, 'old'), (NULL, 1, 'old')")
+      val name   = "wsk_target"
+      val policy = "REFRESH POLICY INCREMENTAL STRICT"
+      val query = """WITH ranked AS (
+                    | SELECT *, ROW_NUMBER() OVER (PARTITION BY id ORDER BY seq DESC, STRUCT(*)) AS rn
+                    | FROM wsk_target_history
+                    |)
+                    | SELECT owner, COUNT(*) AS n, SUM(CASE WHEN v > 0 THEN 1 ELSE 0 END) AS active
+                    | FROM ranked WHERE rn = 1 GROUP BY owner""".stripMargin
+      sql("CREATE TABLE wsk_target_input (id INT, owner STRING, seq INT, v INT) USING DELTA")
+      sql(
+        "INSERT INTO wsk_target_input SELECT CAST(id AS INT), LPAD(CAST(id AS STRING), 4, '0'), 1, 1 FROM range(2000)"
+      )
+      sql("INSERT INTO wsk_target_input VALUES (2000, NULL, 1, 7), (2001, NULL, 1, 7)")
+      sql(s"CREATE MATERIALIZED VIEW wsk_target_history $policy AS SELECT * FROM wsk_target_input")
       sql(
         s"CREATE MATERIALIZED VIEW $name TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}'='$hash') " +
-          s"REFRESH POLICY INCREMENTAL STRICT AS $query"
+          s"$policy AS $query"
       )
       val version = mvDataVersion(name)
-      sql("DELETE FROM wsk_target_input WHERE owner < 500")
-      sql("INSERT INTO wsk_target_input VALUES (NULL, 2, 'new')")
+      sql("DELETE FROM wsk_target_input WHERE id < 500")
+      sql("INSERT INTO wsk_target_input VALUES (2001, NULL, 2, 0)")
+      refreshMv("wsk_target_history")
 
       val filtered = new java.util.concurrent.atomic.AtomicBoolean()
+      val stages   = new java.util.concurrent.ConcurrentLinkedQueue[String]()
       val listener = new QueryExecutionListener {
-        override def onSuccess(name: String, qe: QueryExecution, durationNs: Long): Unit =
-          if (name == "window_changed_keys" && qe.optimizedPlan.toString.contains("might_contain"))
+        override def onSuccess(name: String, qe: QueryExecution, durationNs: Long): Unit = {
+          if (name.startsWith("window")) stages.add(name)
+          if (Set("window_changed_keys", "window_stored_rows")(name) && qe.analyzed.toString.contains("might_contain"))
             filtered.set(true)
+        }
         override def onFailure(name: String, qe: QueryExecution, error: Exception): Unit = ()
       }
       spark.listenerManager.register(listener)
@@ -143,14 +154,16 @@ class WindowStagedKeysCdfSpec extends IvmParitySpecBase("window-staged-keys") wi
           "incremental_executed"
         OpenIvmCostCountBus.drain(spark.sparkContext)
       } finally spark.listenerManager.unregister(listener)
-      filtered.get() shouldBe true
+      withClue(stages.toString) { filtered.get() shouldBe true }
       assertMvCorrect(name, query)
       val changes = spark.read
         .format("delta")
         .option("readChangeFeed", "true")
         .option("startingVersion", version + 1)
         .load(mvDataLocation(name))
-      changes.where("owner >= 500").count() shouldBe 0L
+      changes.where("owner < '0500' AND _change_type = 'delete'").count() shouldBe 500L
+      changes.where("owner IS NULL").count() shouldBe 2L
+      changes.where("owner >= '0500'").count() shouldBe 0L
     } finally spark.conf.set(threshold, previous)
   }
 }
