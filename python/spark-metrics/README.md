@@ -15,18 +15,24 @@ displayHTML(render_metrics(spark))
 
 The page is a static snapshot. It reads Spark's retained executor counters
 directly from the current driver, not from a Spark UI URL. The architecture
-overlay separates driver and executor work, shuffle traffic and OpenIVM state
-time. In local mode the driver runs the tasks. Spark input bytes cover all
-reported sources, not specifically OneLake. Summed task times are not wall time.
-Spark can update its counters asynchronously; rerun the cell to refresh the page.
+overlay labels data and state flows, and shows each retained executor's
+share of summed worker task time. In local mode the driver runs the tasks.
+Storage reads come from retained executors, and writes from retained Spark
+stage attempts (including retries). They cover all reported sources and sinks,
+not specifically OneLake. Spark can update its counters asynchronously;
+rerun the cell to refresh the page.
 
 Without OpenIVM the Spark overlay still works. With OpenIVM, set
 `spark.openivm.profile.refresh=true` before the operation and, for the statement
 summary, set `spark.openivm.queryLog.enabled=true` at Spark startup. The report
 uses the latest operation visible to `SHOW OPENIVM REFRESH PROFILE` (which may
-be a CREATE) and shows statement timings for its exact refresh ID. Profile and
-query-log catalogs may contain records from prior Spark applications. The
-snapshot does not include SQL text, profile details or storage paths from them.
+be a CREATE) and shows statement timings for its exact refresh ID. The timing
+bar shows the five largest measured, nonzero phases from a set of
+non-overlapping timings. It groups the rest with unprofiled time. Nested
+timings are shown in the raw profile, not added to the bar. If the profile
+exceeds the 100 displayed rows, no phase totals are inferred.
+Profile and query-log catalogs may contain records from prior Spark
+applications. The report omits SQL text, profile details and storage paths.
 
 Execution spans live separately in the driver log or optional OneLake mirror.
 To include a span, pass a decoded `OPENIVM_EXECUTION_SPAN` JSON object:

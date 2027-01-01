@@ -20,12 +20,14 @@ def render_metrics(spark, *, execution_span=None):
 
     # Capture Spark before the OpenIVM SQL reads can add report-related work.
     warnings = []
-    driver, workers = [], []
+    driver, workers, output_bytes = [], [], None
     try:
-        entries = sc._jsc.sc().statusStore().executorList(False).iterator()
+        store = sc._jsc.sc().statusStore()
+        entries = store.executorList(False).iterator()
         while entries.hasNext():
             entry = entries.next()
             record = {
+                "id": entry.id(),
                 "tasks": entry.totalTasks(),
                 "duration": entry.totalDuration(),
                 "gc": entry.totalGCTime(),
@@ -34,10 +36,22 @@ def render_metrics(spark, *, execution_span=None):
                 "write": entry.totalShuffleWrite(),
                 "active": entry.isActive(),
             }
-            (driver if entry.id() == "driver" else workers).append(record)
+            (driver if record["id"] == "driver" else workers).append(record)
     except spark_errors as exc:
         warnings.append(f"Spark executor metrics unavailable ({type(exc).__name__}).")
         driver, workers = [], []
+    else:
+        try:
+            stages = store.stageList(
+                sc._jvm.java.util.Collections.emptyList(), False, False,
+                getattr(store, "stageList$default$4")(), sc._jvm.java.util.Collections.emptyList(),
+            ).iterator()
+            if stages.hasNext():
+                output_bytes = 0
+                while stages.hasNext():
+                    output_bytes += stages.next().outputBytes()
+        except spark_errors as exc:
+            warnings.append(f"Spark stage output metrics unavailable ({type(exc).__name__}).")
 
     profile, statements = [], []
     profile_note, log_note = "OpenIVM is not enabled.", "OpenIVM is not enabled."
@@ -73,7 +87,7 @@ def render_metrics(spark, *, execution_span=None):
 
     return _render(
         sc.appName, sc.applicationId, spark.version, sc.master, driver, workers,
-        profile, statements, execution_span, profile_note, log_note, warnings,
+        profile, statements, execution_span, profile_note, log_note, warnings, output_bytes,
     )
 
 
@@ -81,8 +95,31 @@ def _text(value):
     return escape(str(value))
 
 
-def _metric(value, unit=""):
-    return "Unavailable" if value is None else f"{value:,}{unit}"
+def _bytes(value):
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if value < 1000 or unit == "TB":
+            return f"{value:,.1f}".removesuffix(".0") + f" {unit}"
+        value /= 1000
+
+
+def _time(ms):
+    if ms < 1000:
+        return f"{ms:,} ms"
+    return f"{ms / 1000:,.1f} s"
+
+
+def _metrics(*items):
+    return "".join(
+        f"<div><dt>{label}</dt><dd>{value}</dd></div>"
+        for label, value in items if value is not None
+    )
+
+
+def _node(title, icon, body="", extra_class=""):
+    return (
+        f'<div class="ov-node{extra_class}"><h3><svg aria-hidden="true"><use href="#ov-{icon}"/>'
+        f"</svg>{title}</h3>{body}</div>"
+    )
 
 
 def _table(rows, headings, columns, limit, empty):
@@ -97,7 +134,52 @@ def _table(rows, headings, columns, limit, empty):
     return f"<table><thead><tr>{header}</tr></thead><tbody>{body}</tbody></table>{note}"
 
 
-def _render(app, app_id, version, master, driver, workers, profile, statements, span, profile_note, log_note, warnings):
+def _refresh_summary(profile):
+    if not profile or len(profile) > 100:
+        return ""
+    totals = {}
+    for row in profile:
+        name = row["step_name"]
+        totals[name] = totals.get(name, 0) + row["duration_ms"]
+    if "command_span" in totals:
+        total = totals["command_span"]
+        # Parent timings only: statement attempts, Spark calls and backup are nested.
+        phases = {
+            "execute_refresh_sql_stmt": "running refresh SQL",
+            "generate_refresh_sql.compile": "compiling",
+            "generate_refresh_sql.assembly": "assembling SQL",
+            "acquire_locks": "acquiring locks",
+            "metadata_pre_sql": "preparing metadata",
+            "after_query_span": "after the query",
+        }
+        operation = "Refresh"
+    elif "create_mv_total" in totals:
+        total = totals["create_mv_total"]
+        phases = {}
+        operation = "Create"
+    else:
+        return ""
+    ranked = sorted(
+        ((totals[key], label) for key, label in phases.items() if totals.get(key, 0) > 0),
+        reverse=True,
+    )
+    view = _text(profile[0]["view_name"])
+    summary = f'<section class="ov-result"><h2>{operation} · {view}</h2><p><strong>{_time(total)} total</strong>'
+    if not ranked or sum(ms for ms, _ in ranked) > total:
+        return summary + "</p></section>"
+    top = ranked[:5]
+    summary += ": " + ", ".join(f"{_time(ms)} {label}" for ms, label in top) + ".</p>"
+    other = total - sum(ms for ms, _ in top)
+    segments = top + ([(other, "other time")] if other else [])
+    bar = "".join(
+        f'<span style="flex-grow:{ms}" title="{label}: {_time(ms)}"></span>'
+        for ms, label in segments
+    )
+    return summary + f'<div class="ov-bar" aria-hidden="true">{bar}</div></section>'
+
+
+def _render(app, app_id, version, master, driver, workers, profile, statements, span, profile_note, log_note, warnings,
+            output_bytes=None):
     def total(records, field):
         return sum(row[field] for row in records) if records else None
 
@@ -105,13 +187,57 @@ def _render(app, app_id, version, master, driver, workers, profile, statements, 
         values = [row["duration_ms"] for row in profile[:100] if row["step_name"] == step]
         return sum(values) if values and len(profile) <= 100 else None
 
+    def display(records, field, fmt):
+        value = total(records, field)
+        return fmt(value) if value is not None else None
+
     retained = driver + workers
-    if driver and (master == "local" or master.startswith("local[")):
-        executor_count = "Local tasks run on the driver."
-    elif workers:
-        executor_count = f"{sum(row['active'] for row in workers):,} active / {len(workers):,} retained"
+    local = master == "local" or master.startswith("local[")
+    driver_metrics = _metrics(
+        ("Task time", display(driver, "duration", _time)),
+        ("Task GC", display(driver, "gc", _time)),
+    ) if local else ""
+    executor_ms = total(workers, "duration") or 0
+    executor_rows = "".join(
+        f'<li><span>Executor {_text(row["id"])}</span><span>{_time(row["duration"])}'
+        + (f' · {100 * row["duration"] / executor_ms:.1f}%' if executor_ms else "")
+        + "</span></li>"
+        for row in sorted(workers, key=lambda record: (-record["duration"], record["id"]))
+    )
+    if workers and not local:
+        driver_flow = '<div class="ov-flow"><div class="ov-driver-track">'
+        driver_flow += _node("Driver", "driver")
+        driver_flow += '<div class="ov-down ov-control" aria-hidden="true">↓</div></div></div>'
+        compute = _node(
+            "Executors", "workers",
+            f'<p>{sum(row["active"] for row in workers)} active · {_time(executor_ms)} task time</p>'
+            f"<ul>{executor_rows}</ul>",
+        )
     else:
-        executor_count = "No executor records available."
+        driver_flow = ""
+        compute = _node("Driver", "driver", f"<dl>{driver_metrics}</dl>")
+    shuffle = _metrics(
+        ("Read", display(retained, "read", _bytes)),
+        ("Written", display(retained, "write", _bytes)),
+    )
+    shuffle_flow = (
+        f'<div class="ov-wire"><span aria-hidden="true">↔</span><dl>{shuffle}</dl></div>'
+        + _node("Shuffle", "shuffle")
+        if shuffle else ""
+    )
+    storage = _metrics(
+        ("Read", display(retained, "input", _bytes)),
+        ("Written", _bytes(output_bytes) if output_bytes is not None else None),
+    )
+    rocksdb = state_time("rocksdb_operation")
+    state = _metrics(("RocksDB operations", _time(rocksdb) if rocksdb is not None else None))
+    backup = state_time("state_backup")
+    backup_label = _metrics(("State backup", _time(backup) if backup is not None else None))
+    state_flow = (
+        f'<div><div class="ov-wire"><span aria-hidden="true">↓</span><dl>{backup_label}</dl></div>'
+        + _node("OpenIVM state store", "state", f"<dl>{state}</dl>") + "</div>"
+        if state or backup is not None else ""
+    )
 
     profile_title = (
         f'{profile[0]["view_name"]} · {profile[0]["profile_timestamp"]} · {profile[0]["refresh_id"]}'
@@ -136,19 +262,21 @@ def _render(app, app_id, version, master, driver, workers, profile, statements, 
         app=_text(app),
         app_id=_text(app_id),
         version=_text(version),
-        driver_tasks=_metric(total(driver, "tasks")),
-        driver_time=_metric(total(driver, "duration"), " ms"),
-        driver_gc=_metric(total(driver, "gc"), " ms"),
-        executor_count=executor_count,
-        executor_tasks=_metric(total(workers, "tasks")),
-        executor_time=_metric(total(workers, "duration"), " ms"),
-        spark_input=_metric(total(retained, "input"), " B"),
-        shuffle_read=_metric(total(retained, "read"), " B"),
-        shuffle_write=_metric(total(retained, "write"), " B"),
-        rocksdb=_metric(state_time("rocksdb_operation"), " ms"),
-        state_backup=_metric(state_time("state_backup"), " ms"),
+        refresh_summary=_refresh_summary(profile),
+        driver_flow=driver_flow,
+        compute=compute,
+        shuffle_flow=shuffle_flow,
+        storage=storage,
+        storage_hidden="" if storage else " hidden",
+        state_flow=state_flow,
         warnings="".join(f'<p role="status">{_text(message)}</p>' for message in warnings),
         profile_title=_text(profile_title),
+        spark_counters=_table(
+            retained, ("Executor ID", "Tasks", "Task time (ms)", "Task GC (ms)", "Input (B)",
+                       "Shuffle read (B)", "Shuffle write (B)"),
+            ("id", "tasks", "duration", "gc", "input", "read", "write"), len(retained), "No Spark executor records.",
+        ),
+        output_bytes=f"<p>Retained stage output: {output_bytes:,} bytes</p>" if output_bytes is not None else "",
         profile=_table(profile, ("Step", "Duration (ms)"), ("step_name", "duration_ms"), 100, profile_note),
         query_log=_table(
             statements,
