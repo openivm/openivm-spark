@@ -20,7 +20,8 @@ private[commands] object PublishedTableStop {
     spark.sql(s"INSERT INTO $input VALUES (1,10),(1,20),(2,30)")
     if (args(2).startsWith("reclaim-")) {
       val initial = s"CREATE MATERIALIZED VIEW IF NOT EXISTS $view TBLPROPERTIES " +
-        "('openivm.publish.table'='pub_stop_output', 'openivm.publish.replace'='true') " +
+        "('openivm.publish.table'='pub_stop_output', 'openivm.publish.replace'='true', " +
+        s"'${MaterializedViewLifecycle.QueryHashKey}'='${RetypeStopRestart.Hash}') " +
         s"REFRESH POLICY INCREMENTAL STRICT AS $query"
       spark.sql(initial).collect()
       val next = initial.replace("SUM(v) AS total", "SUM(v)+1 AS total")
@@ -181,7 +182,20 @@ class PublishedTableRestartCdfSpec extends RetypeStopRestartScenarios(backing = 
           a.exceptAll(b).count() shouldBe 0L
           b.exceptAll(a).count() shouldBe 0L
         }
+        val probe = s"SHOW OPENIVM REFRESH ELIGIBILITY $view EXPECT QUERY HASH '${RetypeStopRestart.Hash}'"
         parity(query)
+        if (cut == "reclaim-dropped") {
+          spark.sql(probe).head().getAs[String]("reason") shouldBe "registration_missing"
+          intercept[IllegalStateException] {
+            CommandConcurrencyInjection.withPublicationPoint(committed =>
+              if (!committed) throw new IllegalStateException("stop reclaim")
+            )(spark.sql(ddl).collect())
+          }.getMessage should include("stop reclaim")
+        }
+        val pending = spark.sql(probe).head()
+        pending.getAs[String]("status") shouldBe "lifecycle_required"
+        pending.getAs[String]("reason") shouldBe "public_relation_missing"
+        snapshot(spark).version shouldBe before.version
         spark.sql(ddl).collect()
         snapshot(spark).metadata.id shouldBe before.metadata.id
         snapshot(spark).version shouldBe before.version + 1L
@@ -189,8 +203,13 @@ class PublishedTableRestartCdfSpec extends RetypeStopRestartScenarios(backing = 
         parity(changed)
         spark.sql(ddl).collect()
         snapshot(spark).version shouldBe before.version + 1L
+        val ready = spark.sql(probe).head()
+        ready.getAs[String]("status") shouldBe "eligible"
         spark.sql(s"INSERT INTO $input VALUES (3,15)")
-        spark.sql(s"REFRESH MATERIALIZED VIEW $view").collect()
+        val refresh =
+          s"REFRESH MATERIALIZED VIEW $view EXPECT QUERY HASH '${RetypeStopRestart.Hash}' " +
+            s"EXPECT TABLE ID '${ready.getAs[String]("target_table_id")}' IF EXISTS"
+        spark.sql(refresh).head().getAs[String]("outcome") shouldBe "incremental_executed"
         parity(changed)
       } finally {
         spark.stop()

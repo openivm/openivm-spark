@@ -121,6 +121,8 @@ A concurrent destination change refuses the commit. Schema/type/location checks
 and a still-registered publisher's ownership still refuse; the default remains parity-only.
 After an OpenIVM DROP, a new CREATE with `openivm.publish.replace=true` may
 reclaim the retained table when its previous generation is no longer registered.
+Do not reclaim after restoring OpenIVM state to an older point than the live
+catalog and Delta tables: an out-of-date catalog can omit a live publisher.
 Existing STRICT consumers, including clocked views, consume a takeover's proven
 row changes; its publication reason is a receipt, not a change to the table contract.
 Exact log/CDF readers also replay partial publications when joined to skip-listed
