@@ -1012,10 +1012,17 @@ The last case covers three shapes:
 - A `LIMIT`, `OFFSET` or `tail`.
 
 For a new `INCREMENTAL STRICT` view, CREATE, EXPLAIN CREATE and VALIDATE ONLY
-complete an ambiguous, order-sensitive `ROWS` window with a tie-breaker over its input columns
-when they can prove the result deterministic. This selects one order the
-original query already permitted, and rows identical in every observable field
-are interchangeable. The registered query includes the tie-breaker, so refresh
+append the input row to an ambiguous, order-sensitive `ROWS` window when they
+can prove the result deterministic. For sortable columns the engine writes
+the field list explicitly, so a later schema change cannot widen the key. A
+stored MAP with exactly sortable keys and values is ordered by its sorted
+entries and then its original entry sequence; a computed or unsupported MAP
+is not guessed. EXPLAIN lists the added terms in `completed_window_orders`,
+and the CREATE profile lists them under `complete_window_order`.
+
+Completing the order selects one result the authored query already permits.
+Rows identical in every observable field are interchangeable.
+The registered query includes the tie-breaker, so refresh
 and verification use the same order. Restating the authored CREATE reuses its original
 choice of calls, even if a change upstream adds or invalidates a uniqueness proof.
 Approval and recovery of an interrupted first load use that same choice.

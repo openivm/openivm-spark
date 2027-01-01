@@ -23,13 +23,15 @@ import scala.collection.mutable
 
 /** Completes an ambiguous ROWS order at its call, never at a shared WINDOW declaration. */
 private[commands] object StrictWindowOrder {
+  final case class Completion(sql: String, offsets: Set[Int], orders: Seq[String])
   private final case class Span(start: Int, end: Int)
   private final case class Edit(
       call: Span,
       change: Span,
       text: String,
       original: WindowExpression,
-      suffix: Seq[SortOrder]
+      suffix: Seq[SortOrder],
+      key: String
   )
 
   private final class Source(val sql: String) {
@@ -47,9 +49,9 @@ private[commands] object StrictWindowOrder {
   private def quote(s: String): String = "`" + s.replace("`", "``") + "`"
 
   // A computed map need not replay its entry iteration order, even when its logical key/value pairs replay.
-  private def storedMap(p: LogicalPlan, a: Attribute): Boolean =
+  private[commands] def storedMap(p: LogicalPlan, a: Attribute): Boolean =
     p.outputSet.contains(a) && (p match {
-      case _: LogicalRelation | _: DataSourceV2Relation => true
+      case _: LogicalRelation | _: DataSourceV2Relation => MvCommandHelper.relationDeltaLogs(p).exists(_.nonEmpty)
       case Project(list, child) =>
         list.find(_.exprId == a.exprId).exists {
           case x: Attribute           => storedMap(child, x)
@@ -141,23 +143,28 @@ private[commands] object StrictWindowOrder {
       }
       result <-
         if (body.end == call.end && body.start >= call.start)
-          Some(Edit(call, Span(at, at), insert, w, suffix))
+          Some(Edit(call, Span(at, at), insert, w, suffix, key))
         else
           parser.parseExpression(source.text(call)) match {
             case UnresolvedWindowExpression(_, WindowSpecReference(id)) =>
               Seq(quote(id), id).find(source.text(call).endsWith).map { ref =>
                 val expanded = source.sql.substring(body.start, at) + insert + source.sql.substring(at, body.end)
-                Edit(call, Span(call.end - ref.length, call.end), expanded, w, suffix)
+                Edit(call, Span(call.end - ref.length, call.end), expanded, w, suffix, key)
               }
             case _ => None
           }
     } yield result
   }
 
-  def complete(spark: SparkSession, sql: String, policy: RefreshPolicy): String = plan(spark, sql, policy, None)._1
+  def complete(spark: SparkSession, sql: String, policy: RefreshPolicy): String = inspect(spark, sql, policy).sql
 
   def plan(spark: SparkSession, sql: String, policy: RefreshPolicy, forced: Option[Set[Int]]): (String, Set[Int]) = {
-    val unchanged = sql -> Set.empty[Int]
+    val result = inspect(spark, sql, policy, forced)
+    result.sql -> result.offsets
+  }
+
+  def inspect(spark: SparkSession, sql: String, policy: RefreshPolicy, forced: Option[Set[Int]] = None): Completion = {
+    val unchanged = Completion(sql, Set.empty, Nil)
     if (policy != RefreshPolicy.IncrementalStrict || !sql.toUpperCase(java.util.Locale.ROOT).contains("OVER"))
       return unchanged
     val src    = new Source(sql)
@@ -167,7 +174,8 @@ private[commands] object StrictWindowOrder {
     try {
       val analyzed = StatementSnapshots.analyzed(spark, sql)
       val inlined  = TieOrder.inline(analyzed)
-      val keys     = new UniqueKeys(spark)
+      val memo     = new UniqueKeys.Memo(storedMapOrder = true)
+      val keys     = new UniqueKeys(spark, memo)
       keys.registerCtes(inlined)
       val targets = inlined
         .collectWithSubqueries { case w: Window =>
@@ -240,8 +248,12 @@ private[commands] object StrictWindowOrder {
         !normalized(spark.sessionState.executePlan(restored).analyzed).sameResult(normalized(analyzed))
       ) return unchanged
       val result = StatementSnapshots.analyzed(spark, candidate)
-      if (result.schema == analyzed.schema && !TieOrder.findings(spark, result).exists(_.code == TieOrder.WindowCode))
-        candidate -> selected
+      if (
+        result.schema == analyzed.schema && !TieOrder
+          .findings(spark, result, memo)
+          .exists(_.code == TieOrder.WindowCode)
+      )
+        Completion(candidate, selected, edits.map(_.key))
       else unchanged
     } catch {
       // The normal admission path reports the original refusal if a generated name or expression doesn't bind.

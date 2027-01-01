@@ -619,8 +619,10 @@ private[commands] final class UniqueKeys(
       case a: Attribute if derived.contains(a.exprId) => a +: expand(derived(a.exprId))
       case struct: CreateNamedStruct                  => struct.valExprs.flatMap(expand)
       // Unlike sorting only the entries, the array in its original order can reconstruct the entire observable map.
-      case e: org.apache.spark.sql.catalyst.expressions.MapEntries if exact(e.child.dataType) => e +: expand(e.child)
-      case other                                                                              => Seq(other)
+      case e @ org.apache.spark.sql.catalyst.expressions.MapEntries(a: Attribute)
+          if memo.storedMapOrder && exact(a.dataType) && StrictWindowOrder.storedMap(input, a) =>
+        e +: expand(a)
+      case other => Seq(other)
     }
     val expanded = ordering.flatMap(expand)
     val ids      = expanded.collect { case a: Attribute => a.exprId }.toSet
@@ -1294,7 +1296,7 @@ private[commands] object UniqueKeys {
     * checked declares (see [[MvColumnContract.UniqueKeyProperty]]), by output name, which its CREATE and every refresh
     * verify.
     */
-  final class Memo(val declared: Seq[String] = Nil) {
+  final class Memo(val declared: Seq[String] = Nil, val storedMapOrder: Boolean = false) {
     val upstream                           = mutable.HashMap.empty[TableIdentifier, Option[Seq[Seq[String]]]]
     val visiting                           = mutable.HashSet.empty[TableIdentifier]
     val views                              = mutable.HashMap.empty[TableIdentifier, Option[MvMetadata]]
