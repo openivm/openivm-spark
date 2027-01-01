@@ -320,6 +320,7 @@ cmd_compare_test_inventory() {
 cmd_assembly() {
     prepare_sbt 1
     run_sbt "$@" ivmExtension/assembly
+    bash "$SCRIPT_DIR/verify-native.sh" --assembly "$OPENIVM_SPARK_TARGET"
 }
 
 cmd_verify() {
@@ -345,6 +346,7 @@ cmd_verify() {
         ivmExtension/assembly \
         ivmExtension/testPackagedAssemblyGuard \
         "${test_commands[@]}"
+    bash "$SCRIPT_DIR/verify-native.sh" --assembly "$OPENIVM_SPARK_TARGET"
     if [[ -n "${OPENIVM_TEST_SHARD_INDEX:-}" ]]; then
         python3 "$SCRIPT_DIR/test-shards.py" plan --target "$OPENIVM_SPARK_TARGET" \
             --index "$OPENIVM_TEST_SHARD_INDEX" --count "$OPENIVM_TEST_SHARD_COUNT"

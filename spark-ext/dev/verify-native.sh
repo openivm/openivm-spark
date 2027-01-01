@@ -5,6 +5,15 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=pins.env
 source "$SCRIPT_DIR/pins.env"
 
+if [[ "${1:-}" == "--assembly" && $# == 2 ]]; then
+    shopt -s nullglob
+    jars=("$SCRIPT_DIR"/../ivm-extension/target/"$2"-antlr-*/scala-*/ivmExtension-"${PACKAGE_VERSION:-0.1.0-SNAPSHOT}"-assembly.jar)
+    if (( ${#jars[@]} != 1 )); then
+        echo "[verify-native] FATAL: expected one assembly JAR for $2; found ${#jars[@]}" >&2
+        exit 1
+    fi
+    set -- "${jars[0]}"
+fi
 if (( $# == 1 )); then
     actual="$(python3 - "$1" <<'PY'
 import sys, zipfile
@@ -28,7 +37,7 @@ elif (( $# == 0 )); then
     actual="$("$cli" -init /dev/null -unsigned -noheader -csv -c \
         "LOAD '$extension_sql'; SELECT extension_version FROM duckdb_extensions() WHERE extension_name='openivm';")"
 else
-    echo "Usage: $0 [assembly.jar]" >&2
+    echo "Usage: $0 [assembly.jar | --assembly <spark-target>]" >&2
     exit 2
 fi
 if [[ ! "$actual" =~ ^[0-9a-f]{7,40}$ || "$OPENIVM_COMMIT" != "$actual"* ]]; then
