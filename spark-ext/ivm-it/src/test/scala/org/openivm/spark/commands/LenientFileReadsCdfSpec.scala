@@ -360,7 +360,10 @@ class LenientFileReadsCdfSpec extends IvmParitySpecBase("lenient-file-reads") wi
         } else quiet()
       }
       if (lagging) quiet()
-      meta(view.name) shouldBe before.copy(lastVersion = compacted)
+      meta(view.name) shouldBe before.copy(
+        lastVersion = compacted,
+        properties = before.properties ++ SourceHistory.recordTarget(spark, before, compacted)
+      )
       mvDataVersion(view.name) shouldBe compacted
       cursor shouldBe Some(head)
       assertMvCorrect(view.name, view.expected)
@@ -388,7 +391,10 @@ class LenientFileReadsCdfSpec extends IvmParitySpecBase("lenient-file-reads") wi
         val end = mvDataVersion(view.name)
         end should be > before.lastVersion
         attempt(view.refresh) shouldBe ((None, Some("no_pending_deltas")))
-        meta(view.name) shouldBe before.copy(lastVersion = end)
+        meta(view.name) shouldBe before.copy(
+          lastVersion = end,
+          properties = before.properties ++ SourceHistory.recordTarget(spark, before, end)
+        )
         assertMvCorrect(view.name, query)
         val source = before.sourceTables.head
         val head   = DeltaTableVersion.requireLatest(spark, src)

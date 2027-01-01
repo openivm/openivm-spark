@@ -5,6 +5,8 @@ import java.net.URI
 import java.nio.file.Files
 
 import com.fasterxml.jackson.databind.ObjectMapper
+import org.apache.commons.codec.digest.DigestUtils
+import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.delta.DeltaLog
 import org.openivm.spark.commands.{CommandConcurrencyInjection, MaterializedViewLifecycle, RefreshEvidence}
@@ -43,6 +45,20 @@ class TargetMaintenanceEvidenceSpec extends IvmParitySpecBase("target-maintenanc
     val row = sql(s"REFRESH MATERIALIZED VIEW $mv EXPECT QUERY HASH '$hash' IF EXISTS").head()
     row.getAs[String]("outcome") shouldBe outcome
     row.getAs[String]("refresh_id")
+  }
+
+  private def maintained(before: MvMetadata, version: Long): MvMetadata = {
+    val log    = DeltaLog.forTable(spark, before.location)
+    val head   = log.update()
+    val file   = new Path(log.logPath, f"$version%020d.json")
+    val stream = file.getFileSystem(log.newDeltaHadoopConf()).open(file)
+    val hash =
+      try DigestUtils.sha256Hex(stream)
+      finally stream.close()
+    before.copy(
+      lastVersion = version,
+      properties = before.properties + ("_ivm_target_history" -> s"$version:${head.metadata.id}:${log.dataPath}:$hash")
+    )
   }
 
   private def assertCut(mv: String, id: String, target: Long, input: Long): Unit = {
@@ -105,7 +121,7 @@ class TargetMaintenanceEvidenceSpec extends IvmParitySpecBase("target-maintenanc
       meta shouldBe before
       val id = guarded(mv, "no_pending_deltas")
       restore()
-      meta shouldBe before.copy(lastVersion = end)
+      meta shouldBe maintained(before, end)
       mvDataVersion(mv) shouldBe end
       cursor shouldBe consumed
       RefreshEvidence.evidence(spark, mv, prior) shouldBe previous
@@ -155,7 +171,7 @@ class TargetMaintenanceEvidenceSpec extends IvmParitySpecBase("target-maintenanc
       spark.sql(s"ALTER TABLE delta.`${before.location}` SET TBLPROPERTIES ('test.marker'='1')").collect()
     }(guarded(mv, "no_pending_deltas"))
     cursor shouldBe Some(2L)
-    meta shouldBe before.copy(lastVersion = mvDataVersion(mv))
+    meta shouldBe maintained(before, mvDataVersion(mv))
     assertMvCorrect(mv, query)
   }
 
