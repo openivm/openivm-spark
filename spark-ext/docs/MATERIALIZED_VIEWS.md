@@ -154,7 +154,11 @@ the full-copy writer from the schedule. Do not use adapter drop/rebuild for
 cutover. Existing external readers still use `sales`; `ref()` names the MV.
 
 **Recovery.** If CREATE stops, replay the identical `IF NOT EXISTS` statement
-with the original guard. After a stopped refresh, retry REFRESH. An identical
+with the original guard. If the first publication reserved an empty destination
+and stopped before Delta committed version zero, the retry can commit beside
+unreferenced Parquet files without reading or deleting them. It refuses if the
+destination or the interrupted write cannot be verified.
+After a stopped refresh, retry REFRESH. An identical
 CREATE IF NOT EXISTS may precede that retry: when the backing cut is ahead of
 its acknowledgement, it validates the existing declaration and destination
 but leaves rows and metadata unchanged for REFRESH to recover. The MV's

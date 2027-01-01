@@ -3,7 +3,9 @@ package org.openivm.spark.commands
 import java.io.IOException
 import java.nio.file.{Files, Paths}
 
+import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.SparkSession
+import org.apache.spark.sql.delta.DeltaLog
 import org.openivm.spark.common.{DeltaTableVersion, MvCatalog}
 import org.openivm.spark.common.rocksdb.StateSyncWriterLeaseSpec
 
@@ -19,7 +21,7 @@ private[commands] object PublishedTableStop {
     spark.sql(s"CREATE TABLE $input(k INT,v INT) USING DELTA TBLPROPERTIES ('delta.enableChangeDataFeed'='true')")
     spark.sql(s"INSERT INTO $input VALUES (1,10),(1,20),(2,30)")
     val unfinished = args(2).startsWith("finalize")
-    val fresh      = args(2) == "fresh-after"
+    val fresh      = args(2).startsWith("fresh-")
     val takeover =
       if (unfinished || fresh) ""
       else {
@@ -118,17 +120,48 @@ class PublishedTableRestartCdfSpec extends RetypeStopRestartScenarios(backing = 
 
   import PublishedTableStop._
   it("routes an interrupted first publication through CREATE") {
+    recoverFirstPublication("fresh-after")
+  }
+
+  it("recommits an interrupted first publication without adopting staged files") {
+    recoverFirstPublication("fresh-before")
+  }
+
+  private def recoverFirstPublication(point: String): Unit = {
     val root = Files.createTempDirectory(Paths.get("target").toAbsolutePath, "pub-missing-")
-    stopDriver(root, "org.openivm.spark.commands.PublishedTableStop", "create", "fresh-after")
+    stopDriver(root, "org.openivm.spark.commands.PublishedTableStop", "create", point)
     StateSyncWriterLeaseSpec.awaitExpiry(root.resolve("sync"))
     val spark = RetypeStopRestart.start(root, 1)
     try {
-      val probe   = s"SHOW OPENIVM REFRESH ELIGIBILITY $view EXPECT QUERY HASH '${RetypeStopRestart.Hash}'"
-      val missing = spark.sql(probe).head()
-      missing.getAs[String]("status") shouldBe "lifecycle_required"
-      missing.getAs[String]("reason") shouldBe "public_relation_missing"
+      val probe = s"SHOW OPENIVM REFRESH ELIGIBILITY $view EXPECT QUERY HASH '${RetypeStopRestart.Hash}'"
+      val id    = spark.sessionState.sqlParser.parseTableIdentifier(out)
+      val log   = DeltaLog.forTable(spark, new Path(spark.sessionState.catalog.defaultTablePath(id)))
+      val fs    = log.dataPath.getFileSystem(log.newDeltaHadoopConf())
+      val staged = if (point == "fresh-before") {
+        log.update().version shouldBe -1L
+        val files = fs
+          .listStatus(log.dataPath)
+          .iterator
+          .filter(status => status.isFile && status.getPath.getName.endsWith(".parquet"))
+          .map(_.getPath)
+          .toVector
+        files should not be empty
+        files
+      } else {
+        val missing = spark.sql(probe).head()
+        missing.getAs[String]("status") shouldBe "lifecycle_required"
+        missing.getAs[String]("reason") shouldBe "public_relation_missing"
+        Vector.empty
+      }
       MvCatalog.relationExists(spark, out) shouldBe false
       spark.sql(new String(Files.readAllBytes(root.resolve("ddl")), "UTF-8")).collect()
+      val committed = snapshot(spark)
+      committed.version shouldBe 0L
+      val activeFiles = committed.allFiles.collect().map(add => new Path(add.path).getName).toSet
+      staged.foreach { file =>
+        fs.exists(file) shouldBe true
+        activeFiles should not contain file.getName
+      }
       val ready = spark.sql(probe).head()
       ready.getAs[String]("status") shouldBe "eligible"
       val refresh =
