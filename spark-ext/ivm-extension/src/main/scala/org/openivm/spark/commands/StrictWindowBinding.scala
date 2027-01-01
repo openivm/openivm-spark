@@ -60,7 +60,7 @@ private[commands] object StrictWindowBinding {
     require(!cmd.properties.keys.exists(_.equalsIgnoreCase(Property)), s"Reserved CREATE property $Property")
     val submitted = cmd.originalQueryText
     if (
-      cmd.refreshPolicy != RefreshPolicy.IncrementalStrict || cmd.windowOrder.nonEmpty ||
+      !Incrementalization.checksDeterminism || cmd.refreshPolicy != RefreshPolicy.IncrementalStrict || cmd.windowOrder.nonEmpty ||
       !submitted.toUpperCase(java.util.Locale.ROOT).contains("OVER") || CTESubstitution(
         cmd.query
       ).collectWithSubqueries {
