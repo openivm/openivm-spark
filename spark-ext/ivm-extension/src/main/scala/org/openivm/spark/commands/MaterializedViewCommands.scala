@@ -115,6 +115,7 @@ import org.openivm.spark.optimizer.{
   SharedMaxByAggregateRule
 }
 import org.openivm.spark.streaming.{
+  MaterializedCreateWriter,
   StreamingDependencyWitness,
   StreamingInsightEvents,
   StreamingLifecycleSettings,
@@ -3481,14 +3482,14 @@ private[commands] object MvCommandHelper {
 
   // The load has completed. Retry only the snapshot read, never the CTAS or registration.
   def committedCreateIdentity(path: String)(
-      read: => org.apache.spark.sql.delta.actions.Metadata
-  ): (String, Map[String, String]) = {
+      read: => (org.apache.spark.sql.delta.actions.Metadata, Long)
+  ): (String, Map[String, String], Long) = {
     val refusal = s"Committed MV Delta path $path has no readable table ID; refusing catalog publication"
-    val metadata =
+    val (metadata, version) =
       try CreateIdentityRetry.execute(read)
       catch { case NonFatal(error) => throw new IllegalStateException(refusal, error) }
     val id = Option(metadata.id).filter(_.nonEmpty).getOrElse(throw new IllegalStateException(refusal))
-    (id, metadata.configuration)
+    (id, metadata.configuration, version)
   }
 
   /** Delta identity (`metadata.id`) and properties at a physical path. */
@@ -7040,7 +7041,7 @@ case class CreateMaterializedViewCommand(
       )
         Map(CreateRecoveryProof.RequiredProperty -> "true", CreateRecoveryProof.PrecommitProperty -> "true")
       else Map.empty[String, String]
-    val nonce = if (StreamingDependencyWitness.configured(spark)) Some(UUID.randomUUID().toString) else None
+    val nonce = if (StreamingDependencyWitness.configured(spark)) Some(MaterializedCreateWriter.nonce(spark)) else None
     val createBinding =
       if (nonce.isEmpty) ""
       else
@@ -7668,8 +7669,9 @@ case class CreateMaterializedViewCommand(
             CdfCreateSnapshots.verifyRecovered(spark, watermarkProps, qualNames, CreateLoadInputs.RetryRemedy)
           groupedInitial.foreach(_.verifySources(spark))
 
-          val (dataTableId, committedProperties) = committedCreateIdentity(dataLocation) {
-            DeltaTableVersion.requireSnapshot(spark, dataLocation).metadata
+          val (dataTableId, committedProperties, dataVersion) = committedCreateIdentity(dataLocation) {
+            val snapshot = DeltaTableVersion.requireSnapshot(spark, dataLocation)
+            snapshot.metadata -> snapshot.version
           }
           if (writtenDataTableId.exists(_ != dataTableId) || recovering.exists(_._1 != dataTableId))
             throw new CreateCommitReceipt.Unverified(
@@ -7682,6 +7684,7 @@ case class CreateMaterializedViewCommand(
             dataLocation,
             createBinding,
             dataTableId,
+            dataVersion,
             committedProperties
           )
           // Attest and prove a fresh load before anything names it. An interrupted CREATE then leaves either

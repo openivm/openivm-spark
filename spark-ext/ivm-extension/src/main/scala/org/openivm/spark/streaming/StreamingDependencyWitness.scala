@@ -195,7 +195,21 @@ private[spark] object StreamingDependencyWitness extends Logging {
         initialize(spark, path, id)
       }
       requireNativeGeneration(spark, path, id)
-      if (!matches(spark, dest, digest)) writeReceipt(spark, dest, digest)
+      if (!matches(spark, dest, digest)) {
+        val snapshot = DeltaTableVersion.requireSnapshot(spark, path)
+        require(snapshot.metadata.id == id, "Replacement snapshot does not match its generation")
+        writeReceipt(spark, dest, digest)
+        snapshot.metadata.configuration.get(CreateKey).foreach { nonce =>
+          MaterializedCreateWriter.record(
+            spark,
+            dest,
+            StreamingTableMetadata.normalizePath(spark, path),
+            digest,
+            nonce,
+            Some(id -> snapshot.version)
+          )
+        }
+      }
     }
 
   private def movedDirectory(spark: SparkSession, identity: String, path: String, id: String): Path =
@@ -387,12 +401,13 @@ private[spark] object StreamingDependencyWitness extends Logging {
   }
 
   // The fresh CTAS commits a one-use nonce with its Delta metadata. Recovery requires both halves.
-  def beginMaterializedCreate(spark: SparkSession, path: String, binding: String, nonce: String): Unit =
-    writeReceipt(
-      spark,
-      receipt(spark, "create", StreamingTableMetadata.normalizePath(spark, path)),
-      sha256(s"$binding\n$nonce")
-    )
+  def beginMaterializedCreate(spark: SparkSession, path: String, binding: String, nonce: String): Unit = {
+    val normalized = StreamingTableMetadata.normalizePath(spark, path)
+    val pending    = receipt(spark, "create", normalized)
+    val digest     = sha256(s"$binding\n$nonce")
+    writeReceipt(spark, pending, digest)
+    MaterializedCreateWriter.record(spark, pending, normalized, digest, nonce, None)
+  }
 
   def pendingMaterializedReceipt(spark: SparkSession, path: String): Option[String] =
     if (!configured(spark)) None
@@ -432,8 +447,10 @@ private[spark] object StreamingDependencyWitness extends Logging {
   def discardMaterializedCreate(spark: SparkSession, path: String): Unit = {
     val pending = receipt(spark, "create", StreamingTableMetadata.normalizePath(spark, path))
     val fs      = pending.getFileSystem(spark.sessionState.newHadoopConf())
-    if (fs.exists(pending) && !fs.delete(pending, false) && fs.exists(pending))
-      throw new java.io.IOException(s"Could not remove the CREATE receipt for '$path'")
+    Seq(pending, MaterializedCreateWriter.companion(pending)).foreach { file =>
+      if (fs.exists(file) && !fs.delete(file, false) && fs.exists(file))
+        throw new java.io.IOException(s"Could not remove the CREATE receipt for '$path'")
+    }
   }
 
   def finishMaterializedCreate(
@@ -441,6 +458,7 @@ private[spark] object StreamingDependencyWitness extends Logging {
       path: String,
       binding: String,
       deltaId: String,
+      deltaVersion: Long,
       properties: Map[String, String]
   ): Unit = if (configured(spark)) {
     val pending = receipt(spark, "create", StreamingTableMetadata.normalizePath(spark, path))
@@ -466,7 +484,17 @@ private[spark] object StreamingDependencyWitness extends Logging {
     }
     requireOwner(spark, binding, path, deltaId)
     // Only the initial receipt can mint an owner. The sealed receipt can reattach that exact generation.
-    if (certified) writeReceipt(spark, pending, committed)
+    if (certified) {
+      writeReceipt(spark, pending, committed)
+      MaterializedCreateWriter.record(
+        spark,
+        pending,
+        StreamingTableMetadata.normalizePath(spark, path),
+        committed,
+        nonce,
+        Some(deltaId -> deltaVersion)
+      )
+    }
   }
 
   private[spark] def setBeforeMarkerRetirementHookForTesting(hook: () => Unit): Unit =

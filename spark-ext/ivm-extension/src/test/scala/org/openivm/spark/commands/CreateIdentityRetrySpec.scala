@@ -15,9 +15,9 @@ class CreateIdentityRetrySpec extends AnyFunSpec with Matchers {
       reads += 1
       if (reads == 1)
         throw new IOException("listing failed", new IOException("Operation failed: unavailable, 503, GET"))
-      committed
+      committed -> 7L
     }
-    result shouldBe (committed.id -> committed.configuration)
+    result shouldBe ((committed.id, committed.configuration, 7L))
     reads shouldBe 2
   }
 
@@ -45,7 +45,7 @@ class CreateIdentityRetrySpec extends AnyFunSpec with Matchers {
     reads shouldBe 1
     error.getCause shouldBe missing
     intercept[IllegalStateException] {
-      MvCommandHelper.committedCreateIdentity("target")(Metadata(id = ""))
+      MvCommandHelper.committedCreateIdentity("target")(Metadata(id = "") -> 0L)
     }.getMessage should include("refusing catalog publication")
   }
 }
