@@ -285,7 +285,8 @@ private[commands] object ExactTextCdf {
       inputs: CdfCreateSnapshots.Captured,
       clock: String,
       subscription: Option[String] = None,
-      durableGroups: Boolean = false
+      durableGroups: Boolean = false,
+      createDefinition: Option[LogicalPlan] = None
   ) {
     private val key = Key(
       meta.location,
@@ -319,8 +320,11 @@ private[commands] object ExactTextCdf {
         target <- SourceHistory.recordTarget(head, version).values.headOption
         history = SourceHistory.record(spark, inputs)
         if history.size == groupedSources.size
+        views <-
+          if (origin.isEmpty) Some(Seq.empty[String])
+          else createDefinition.flatMap(RefreshEvidence.viewDefinitions).map(Seq(_))
       } yield MaintenanceBuild.sha256(
-        Seq(origin + ClockedGroupRowsProperty, build, meta.location, key.id, meta.querySql, clock, target) ++
+        Seq(origin + ClockedGroupRowsProperty, build, meta.location, key.id, meta.querySql, clock, target) ++ views ++
           groupedSources.flatMap(s =>
             Seq(
               s.name,

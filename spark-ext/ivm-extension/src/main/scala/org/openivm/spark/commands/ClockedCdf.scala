@@ -595,7 +595,8 @@ private[commands] object ClockedCdf {
           meta,
           prior,
           meta.properties(Property),
-          durableGroups = durableGroups
+          durableGroups = durableGroups,
+          createDefinition = definition
         )
         val useDurableGroups = cut.supportsGroupedEvidence
         provedGroups = useDurableGroups && cut.groupedRecorded(head)
