@@ -132,6 +132,19 @@ Location checks include the target catalog's namespace and table inventory,
 even when it is not the current catalog. Overlapping locations and unreadable
 or location-opaque entries still prevent reservation or reclamation.
 
+### Delta source history after storage failover
+
+OpenIVM records the Delta commit fingerprint at each input cursor. If storage
+reuses that version for a different commit or falls behind it, `INCREMENTAL
+STRICT` refuses and ordinary `AUTO` refreshes rebuild from current snapshots.
+For a skip-listed input, restore the original Delta history or recreate the
+view: `RESUME INPUTS FROM CURRENT SNAPSHOT` cannot recover rewritten history.
+Byte-identical copies remain valid. Streaming tables keep Delta's own offsets.
+
+CDF and subscription refreshes also check the recorded commit of the view's own Delta table.
+An `OPTIMIZE` on a rewound table cannot substitute for the original commit;
+ordinary maintenance after that commit is still accepted.
+
 ## License
 
 See [LICENSE](../LICENSE).

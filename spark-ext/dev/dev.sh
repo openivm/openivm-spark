@@ -308,9 +308,13 @@ _publish_target() {
             -e MAVEN_URL \
             -e MAVEN_PAT \
             -e PACKAGE_VERSION \
-            build sbt \
-                "ivmExtension/testOnly org.openivm.spark.parser.AntlrRuntimeCompatibilitySpec" \
-                "ivmExtension/publish"
+            build bash -ec '
+                sbt \
+                    "ivmExtension/testOnly org.openivm.spark.parser.AntlrRuntimeCompatibilitySpec" \
+                    "ivmExtension/assembly"
+                bash dev/verify-native.sh --assembly "$OPENIVM_SPARK_TARGET"
+                exec sbt "ivmExtension/publish"
+            '
     )
 }
 

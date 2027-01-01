@@ -71,7 +71,11 @@ abstract class TargetMaintenanceScenarios extends IvmParitySpecBase("target-main
           end should be > before.lastVersion
           guarded(mv) shouldBe "no_pending_deltas"
           refreshMv(mv)
-          meta shouldBe before.copy(lastVersion = end)
+          meta shouldBe before.copy(
+            lastVersion = end,
+            properties = before.properties ++
+              (if (modeLabel == "cdf") SourceHistory.recordTarget(spark, before, end) else Map.empty[String, String])
+          )
           mvDataVersion(mv) shouldBe end
           check()
         }

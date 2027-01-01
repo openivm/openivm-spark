@@ -15,11 +15,14 @@ DEFAULT_LOG_TIMESTAMP="focused-runner-$$"
 DEFAULT_LOG_DIR="$REPO_ROOT/.logs/test-$DEFAULT_LOG_TIMESTAMP"
 LEGACY_TARGET_212="$PROJECT_DIR/ivm-extension/target/scala-2.12"
 LEGACY_TARGET_213="$PROJECT_DIR/ivm-extension/target/scala-2.13"
+ASSEMBLY_FIXTURE="$PROJECT_DIR/ivm-extension/target/spark-3.5-antlr-fixture-$$"
+export DIRECT_RUNNER_PYTHON="$(command -v python3)"
 
 cleanup() {
     rm -rf -- "$WORK_DIR"
     rm -rf -- "$DEFAULT_LOG_DIR"
     rm -rf -- "$LEGACY_TARGET_212" "$LEGACY_TARGET_213"
+    rm -rf -- "$ASSEMBLY_FIXTURE"
 }
 trap cleanup EXIT
 
@@ -28,6 +31,28 @@ mkdir -p "$WORK_DIR/jdk/bin" "$WORK_DIR/jdk21/bin" "$WORK_DIR/bin" "$WORK_DIR/na
 mkdir -p "$LEGACY_TARGET_212" "$LEGACY_TARGET_213"
 touch "$LEGACY_TARGET_212/stale.jar" "$LEGACY_TARGET_213/stale.jar"
 
+python3 - "$WORK_DIR/stale.jar" <<'PY'
+import sys, zipfile
+with zipfile.ZipFile(sys.argv[1], "w") as jar:
+    footer = bytearray(512)
+    footer[128:138], footer[224] = b"deadbeef00", ord("4")
+    jar.writestr("openivm-native/openivm.duckdb_extension", footer)
+PY
+if bash "$DEV_DIR/verify-native.sh" "$WORK_DIR/stale.jar" 2>"$WORK_DIR/stale.stderr"; then
+    echo "Assembly guard accepted a different packaged compiler" >&2
+    exit 1
+fi
+grep -Fq "has 'deadbeef00'; pins.env requires" "$WORK_DIR/stale.stderr"
+
+mkdir -p "$ASSEMBLY_FIXTURE/scala-2.12"
+source "$DEV_DIR/pins.env"
+python3 - "$ASSEMBLY_FIXTURE/scala-2.12/ivmExtension-fixture-$$-assembly.jar" "$OPENIVM_COMMIT" <<'PY'
+import sys, zipfile
+with zipfile.ZipFile(sys.argv[1], "w") as jar:
+    footer = bytearray(512)
+    footer[128:138], footer[224] = sys.argv[2][:10].encode("ascii"), ord("4")
+    jar.writestr("openivm-native/openivm.duckdb_extension", footer)
+PY
 mkdir -p "$WORK_DIR/docs"
 touch "$WORK_DIR/docs/BOUNDED_TELEMETRY_QUEUE.md" "$WORK_DIR/docs/SPARK_41.md"
 bash "$DEV_DIR/check-doc-names.sh" "$WORK_DIR/docs"
@@ -78,6 +103,7 @@ EOF
 
 cat >"$WORK_DIR/bin/python3" <<'EOF'
 #!/usr/bin/env bash
+if [[ "${1:-}" == "-" ]]; then exec "$DIRECT_RUNNER_PYTHON" "$@"; fi
 [[ "$PYTHONPATH" == "/opt/openivm-python/$OPENIVM_SPARK_TARGET"* ]]
 EOF
 export PATH="$WORK_DIR/bin:$PATH"
@@ -100,6 +126,7 @@ OPENIVM_TEST_FORKS=3 \
 OPENIVM_TEST_LOG_ROOT="$WORK_DIR/logs" \
 OPENIVM_TEST_LOG_TIMESTAMP=20261001-152913 \
 DIRECT_RUNNER_CAPTURE="$CAPTURE" \
+PACKAGE_VERSION="fixture-$$" \
     "$RUNNER" --target spark-3.5 --skip-pins-sync verify -Dprobe=true \
     >"$WORK_DIR/verify.stdout"
 

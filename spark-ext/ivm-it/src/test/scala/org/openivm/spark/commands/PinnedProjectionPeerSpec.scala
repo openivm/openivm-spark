@@ -107,7 +107,10 @@ class PinnedProjectionPeerSpec extends IvmParitySpecBase("pinned-projection-peer
           }
         val id = refresh(mv, guarded)
         mvDataVersion(mv) shouldBe end
-        meta(mv) shouldBe before.copy(lastVersion = end)
+        meta(mv) shouldBe before.copy(
+          lastVersion = end,
+          properties = before.properties ++ SourceHistory.recordTarget(spark, before, end)
+        )
         cursors(mv) shouldBe (if (maintenance) expected else expected.updated(s"default.$peer", cut))
         assertMvCorrect(mv, query)
         if (maintenance && guarded) {
@@ -134,7 +137,10 @@ class PinnedProjectionPeerSpec extends IvmParitySpecBase("pinned-projection-peer
     val end    = maintain(mv)
     refresh(mv, guarded = true, pinned = false)
     mvDataVersion(mv) shouldBe end
-    meta(mv) shouldBe before.copy(lastVersion = end)
+    meta(mv) shouldBe before.copy(
+      lastVersion = end,
+      properties = before.properties ++ SourceHistory.recordTarget(spark, before, end)
+    )
     assertMvCorrect(mv, query)
   }
 
@@ -145,7 +151,10 @@ class PinnedProjectionPeerSpec extends IvmParitySpecBase("pinned-projection-peer
     val end    = maintain(mv)
     refresh(mv, guarded = true)
     mvDataVersion(mv) shouldBe end
-    meta(mv) shouldBe before.copy(lastVersion = end)
+    meta(mv) shouldBe before.copy(
+      lastVersion = end,
+      properties = before.properties ++ SourceHistory.recordTarget(spark, before, end)
+    )
     assertMvCorrect(mv, query)
   }
 
@@ -159,7 +168,10 @@ class PinnedProjectionPeerSpec extends IvmParitySpecBase("pinned-projection-peer
     val end    = maintain(mv)
     refresh(mv, guarded = true)
     mvDataVersion(mv) shouldBe end
-    meta(mv) shouldBe before.copy(lastVersion = end)
+    meta(mv) shouldBe before.copy(
+      lastVersion = end,
+      properties = before.properties ++ SourceHistory.recordTarget(spark, before, end)
+    )
     assertMvCorrect(mv, query)
   }
 
@@ -292,7 +304,10 @@ class PinnedProjectionPeerSpec extends IvmParitySpecBase("pinned-projection-peer
     val before   = meta(mv)
     val end      = maintain(mv)
     refresh(mv, guarded = true, pinned = false)
-    meta(mv) shouldBe before.copy(lastVersion = end)
+    meta(mv) shouldBe before.copy(
+      lastVersion = end,
+      properties = before.properties ++ SourceHistory.recordTarget(spark, before, end)
+    )
     assertMvCorrect(mv, query)
   }
 
@@ -414,7 +429,10 @@ class PinnedProjectionPeerSpec extends IvmParitySpecBase("pinned-projection-peer
     val before = meta(mv)
     val end    = maintain(mv)
     refresh(mv, guarded = true, pinned = false)
-    meta(mv) shouldBe before.copy(lastVersion = end)
+    meta(mv) shouldBe before.copy(
+      lastVersion = end,
+      properties = before.properties ++ SourceHistory.recordTarget(spark, before, end)
+    )
     assertMvCorrect(mv, query)
   }
 
@@ -440,7 +458,10 @@ class PinnedProjectionPeerSpec extends IvmParitySpecBase("pinned-projection-peer
     val before = meta(mv)
     val end    = maintain(mv)
     refresh(mv, guarded = true, pinned = false)
-    meta(mv) shouldBe before.copy(lastVersion = end)
+    meta(mv) shouldBe before.copy(
+      lastVersion = end,
+      properties = before.properties ++ SourceHistory.recordTarget(spark, before, end)
+    )
     assertMvCorrect(mv, query)
   }
 

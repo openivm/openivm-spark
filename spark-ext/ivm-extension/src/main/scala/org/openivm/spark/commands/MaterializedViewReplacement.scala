@@ -774,6 +774,8 @@ private[spark] object MaterializedViewReplacement extends Logging {
               RefreshPolicyTransition.releaseJournal(spark, held)
             } match {
             case None => Some(cmd.copy(orReplace = false))
+            case Some(live) if PublishedTable.enablesReplacement(live, cmd.properties) =>
+              Some(cmd.copy(orReplace = false, ifNotExists = true))
             case Some(live) if PublishedTable.changesDestination(live, cmd.properties) =>
               reject(cmd.name, "a publisher must retain its declared destination and takeover guard")
             case Some(live) if PublishedTable.pendingHandoff(spark, live) =>

@@ -243,6 +243,94 @@ class PublishedTableCdfSpec extends IvmParitySpecBase("published-table") with Cd
     }
   }
 
+  it("keeps existing plain and clocked STRICT children incremental across publication takeovers") {
+    val input = "pub_children_src"
+    val out   = "pub_children_out"
+    val view  = "pub_children_mv"
+    val query = s"SELECT k,v,d FROM $input"
+    val hash  = "0123456789abcdef0123456789abcdef"
+    sql(s"CREATE TABLE $input(k INT,v INT,d DATE) USING DELTA")
+    sql(s"INSERT INTO $input VALUES (1,4,current_date()),(2,5,current_date()),(3,6,current_date())")
+    sql(s"CREATE TABLE $out USING DELTA AS $query")
+    val original = head(out)
+    val readers = Seq("" -> "plain", "WHERE d <= current_date()" -> "clocked").map { case (filter, suffix) =>
+      val name = s"pub_children_$suffix"
+      val body = s"SELECT k,SUM(v) AS total FROM $out $filter GROUP BY k"
+      sql(
+        s"CREATE MATERIALIZED VIEW $name TBLPROPERTIES ('dbt.fabricspark.materialized_view.query_hash'='$hash') REFRESH POLICY INCREMENTAL STRICT AS $body"
+      )
+      name -> body
+    }
+    def consume(changed: Boolean = true): Unit = readers.foreach { case (name, body) =>
+      val before  = mvDataVersion(name)
+      val receipt = sql(s"REFRESH MATERIALIZED VIEW $name EXPECT QUERY HASH '$hash' IF EXISTS").head()
+      if (changed) receipt.getAs[String]("outcome") shouldBe "incremental_executed"
+      else mvDataVersion(name) shouldBe before
+      assertMvCorrect(name, body)
+    }
+    sql(s"DELETE FROM $input WHERE k=3")
+    sql(s"UPDATE $input SET v=9 WHERE k=2")
+    sql(publish(view, out, query, ",'openivm.publish.replace'='true'"))
+    head(out).metadata.id shouldBe original.metadata.id
+    consume()
+    MvCommandHelper.withSessionConf(
+      spark,
+      Map("spark.databricks.delta.allowArbitraryProperties.enabled" -> "true")
+    )(sql(s"ALTER TABLE $out SET TBLPROPERTIES ('delta.parquet.vorder.enabled'='true')"))
+    sql(s"INSERT INTO $input VALUES (8,11,current_date())")
+    refreshMv(view)
+    consume()
+    sql(s"INSERT OVERWRITE TABLE $out SELECT 99 AS k,99 AS v,current_date() AS d")
+    sql(s"INSERT INTO $input VALUES (4,7,current_date())")
+    refreshMv(view)
+    head(out).metadata.id shouldBe original.metadata.id
+    consume()
+    sql(s"INSERT OVERWRITE TABLE $out $query")
+    refreshMv(view)
+    consume(changed = false)
+    Seq(false, true).foreach { retake =>
+      val prior = head(out).metadata.id
+      sql(
+        s"CREATE OR REPLACE TABLE $out USING DELTA AS SELECT k,v,current_date() AS d FROM VALUES (98,98),(98,98),(99,99) AS t(k,v)"
+      )
+      val intermediate = head(out).metadata.id
+      intermediate should not be prior
+      sql(s"OPTIMIZE $out")
+      sql(
+        s"CREATE OR REPLACE TABLE $out USING DELTA AS SELECT k,v,current_date() AS d FROM VALUES (97,97),(97,97),(99,99) AS t(k,v)"
+      )
+      head(out).metadata.id should not be intermediate
+      sql(s"OPTIMIZE $out")
+      if (retake) {
+        sql(s"INSERT INTO $input VALUES (5,8,current_date())")
+        refreshMv(view)
+      }
+      consume()
+    }
+    sql(s"INSERT INTO $input VALUES (6,9,current_date())")
+    refreshMv(view)
+    consume()
+    Seq("metadata", "history").foreach { gap =>
+      if (gap == "metadata") sql(s"ALTER TABLE $out SET TBLPROPERTIES ('business.owner'='changed')")
+      else sql(s"ALTER TABLE $out SET TBLPROPERTIES ('delta.enableChangeDataFeed'='false')")
+      sql(s"INSERT OVERWRITE TABLE $out SELECT 97 AS k,97 AS v,current_date() AS d")
+      if (gap == "history") sql(s"ALTER TABLE $out SET TBLPROPERTIES ('delta.enableChangeDataFeed'='true')")
+      refreshMv(view)
+      readers.foreach { case (name, body) =>
+        val before  = meta(name)
+        val version = mvDataVersion(name)
+        intercept[Exception](refreshMv(name)).getMessage should include(s"REFRESH MATERIALIZED VIEW `$name` FULL")
+        meta(name) shouldBe before
+        mvDataVersion(name) shouldBe version
+        sql(s"REFRESH MATERIALIZED VIEW $name FULL")
+        assertMvCorrect(name, body)
+      }
+      sql(s"INSERT INTO $input VALUES (7,10,current_date())")
+      refreshMv(view)
+      consume()
+    }
+  }
+
   it("#177 fences an independent writer before advancing the publisher") {
     sql("CREATE TABLE pub177_racesrc(k INT) USING DELTA")
     sql("INSERT INTO pub177_racesrc VALUES (1)")
@@ -255,5 +343,155 @@ class PublishedTableCdfSpec extends IvmParitySpecBase("published-table") with Cd
     intercept[IllegalArgumentException](refreshMv("pub177_racemv")).getMessage should include("outside OpenIVM")
     meta("pub177_racemv") shouldBe before
     assertMvCorrect("pub177_race", "SELECT * FROM VALUES(1),(99) AS t(k)")
+  }
+
+  it("#746 replaces foreign publication rows only with permanent opt-in and fences a racing writer") {
+    Seq("refresh", "create", "overwrite", "receipt", "race", "restore-owned", "restore-before", "strict", "enable")
+      .foreach { mode =>
+        val prefix   = s"pub_retake_${mode.replace('-', '_')}"
+        val input    = s"${prefix}_src"
+        val out      = s"${prefix}_out"
+        val view     = s"${prefix}_mv"
+        val query    = s"SELECT v FROM $input"
+        val accepted = "SELECT * FROM VALUES (1,'a'),(2,'a'),(3,CAST(NULL AS STRING)) AS t(k,v)"
+        sql(s"CREATE TABLE $input USING DELTA AS $accepted")
+        val foreign      = "SELECT * FROM VALUES ('a'),('foreign'),(CAST(NULL AS STRING)) AS t(v)"
+        val restoredRows = if (mode == "restore-owned") s"SELECT v FROM ($accepted) initial" else foreign
+        val options =
+          if (mode == "enable") ",'dbt.fabricspark.materialized_view.query_hash'='0123456789abcdef0123456789abcdef'"
+          else ""
+        if (mode == "enable") sql(publish(view, out, query, options))
+        else sql(s"CREATE TABLE $out USING DELTA TBLPROPERTIES ('business.owner'='team') AS $foreign")
+        val initial = head(out)
+        val ddl = publish(view, out, query, options + ",'openivm.publish.replace'='true'")
+          .replace("VIEW ", "VIEW IF NOT EXISTS ")
+        if (mode == "strict") {
+          intercept[IllegalArgumentException](sql(publish(view, out, query))).getMessage should include(
+            "explicit takeover"
+          )
+          intercept[IllegalArgumentException](sql(adopt(view, out, query))).getMessage should include("row parity")
+          head(out).version shouldBe initial.version
+          assertMvCorrect(out, foreign)
+          spark.sql(s"INSERT OVERWRITE TABLE $out $query")
+          sql(adopt(view, out, query))
+          val owned = head(out).version
+          sql(s"INSERT INTO $input VALUES (7,'strict')")
+          refreshMv(view)
+          Seq(owned, initial.version).foreach { cut =>
+            spark.sql(s"RESTORE TABLE $out TO VERSION AS OF $cut").collect()
+            val restored = head(out)
+            intercept[IllegalArgumentException](refreshMv(view)).getMessage should include(
+              "openivm.publish.replace=true"
+            )
+            head(out).version shouldBe restored.version
+            assertMvCorrect(out, if (cut == owned) s"SELECT v FROM ($accepted) initial" else foreign)
+          }
+        } else {
+          if (mode == "race")
+            intercept[IllegalStateException] {
+              CommandConcurrencyInjection.withPublicationPoint(committed =>
+                if (!committed) throw new IllegalStateException("first publication interrupted")
+              )(sql(ddl))
+            }.getMessage should include("first publication interrupted")
+          val beforeEnable = if (mode == "enable") Some(meta(view) -> spark.table(out).inputFiles.toSet) else None
+          beforeEnable.foreach { case (before, _) =>
+            Seq(
+              ddl.replace("'true'", "'false'"),
+              ddl.replace(query, query + " WHERE v IS NOT NULL"),
+              ddl.replace(options, options + ",'openivm.publish.takeover'='invalid'")
+            ).foreach { changed =>
+              intercept[IllegalArgumentException](sql(changed))
+              meta(view) shouldBe before
+              head(out).version shouldBe initial.version
+            }
+          }
+          sql(ddl)
+          head(out).version shouldBe initial.version + (if (mode == "enable") 0 else 1)
+          head(out).metadata.id shouldBe initial.metadata.id
+          if (mode != "enable") {
+            head(out).metadata.configuration("business.owner") shouldBe "team"
+            head(out).metadata.configuration("openivm.publication.originalVersion") shouldBe initial.version.toString
+          }
+          beforeEnable.foreach { case (before, files) =>
+            meta(view).lastVersion shouldBe before.lastVersion
+            spark.table(out).inputFiles.toSet shouldBe files
+            meta(view).properties("openivm.publish.replace") shouldBe "true"
+            intercept[IllegalArgumentException](sql(ddl.replace(",'openivm.publish.replace'='true'", "")))
+          }
+          assertMvCorrect(out, query)
+          val retained = meta(view)
+          if (mode.startsWith("restore-")) {
+            sql(s"INSERT INTO $input VALUES (6,'intermediate')")
+            refreshMv(view)
+            val cut = if (mode == "restore-owned") initial.version + 1 else initial.version
+            spark.sql(s"RESTORE TABLE $out TO VERSION AS OF $cut").collect()
+          } else if (mode == "overwrite" || mode == "receipt") {
+            spark.sql(s"INSERT OVERWRITE TABLE $out $foreign")
+            if (mode == "receipt") spark.sql(s"ALTER TABLE $out UNSET TBLPROPERTIES ('openivm.publication.commit')")
+          } else {
+            spark.sql(s"CREATE OR REPLACE TABLE $out USING DELTA AS $foreign")
+            head(out).metadata.id should not be initial.metadata.id
+          }
+          val rebuilt = head(out)
+          sql(s"INSERT INTO $input VALUES (4,'new')")
+          if (mode == "race") {
+            val writer = spark.newSession()
+            intercept[IllegalArgumentException] {
+              CommandConcurrencyInjection.withPublicationPoint(committed =>
+                if (!committed)
+                  writer
+                    .sql("SELECT 'raced' AS v")
+                    .write
+                    .format("delta")
+                    .mode("append")
+                    .save(rebuilt.deltaLog.dataPath.toString)
+              )(refreshMv(view))
+            }.getMessage should include("target changed before commit")
+            head(out).version shouldBe rebuilt.version + 1
+            head(out).metadata.configuration shouldBe rebuilt.metadata.configuration
+            assertMvCorrect(out, s"$foreign UNION ALL SELECT 'raced'")
+          }
+          val before      = head(out)
+          val beforeFiles = spark.table(out).inputFiles.toSet
+          sql(ddl)
+          head(out).version shouldBe before.version
+          spark.table(out).inputFiles.toSet shouldBe beforeFiles
+          assertMvCorrect(out, if (mode == "race") s"$foreign UNION ALL SELECT 'raced'" else restoredRows)
+          refreshMv(view)
+          val published = head(out)
+          published.version shouldBe before.version + 1
+          published.metadata.id shouldBe rebuilt.metadata.id
+          published.deltaLog.dataPath shouldBe rebuilt.deltaLog.dataPath
+          published.metadata.configuration("openivm.publication.originalVersion") shouldBe before.version.toString
+          published.metadata.configuration("openivm.publication.reason") shouldBe "replace_takeover"
+          assertMvCorrect(out, s"SELECT v FROM $view")
+          sql(ddl)
+          head(out).version shouldBe published.version
+          meta(view).location shouldBe retained.location
+          meta(view).properties(MvMetadata.TargetDeltaTableIdKey) shouldBe retained.properties(
+            MvMetadata.TargetDeltaTableIdKey
+          )
+          refreshMv(view)
+          assertMvCorrect(out, query)
+          spark.sql(s"OPTIMIZE $out").collect()
+          spark.sql(s"VACUUM $out RETAIN 168 HOURS").collect()
+          sql(s"INSERT INTO $input VALUES (5,'next')")
+          refreshMv(view)
+          meta(view).refreshType should not be RefreshTypeCode.FullRefresh
+          assertMvCorrect(view, query)
+          assertMvCorrect(out, query)
+          if (mode == "create") {
+            spark.sql(s"RESTORE TABLE $out TO VERSION AS OF ${before.version}").collect()
+            assertMvCorrect(out, foreign)
+            refreshMv(view)
+            assertMvCorrect(out, query)
+            spark.sql(s"ALTER TABLE $out SET TBLPROPERTIES ('openivm.publication.generation'='another-publisher')")
+            val protectedCut = guard(out)
+            intercept[IllegalArgumentException](refreshMv(view)).getMessage should include("another publisher")
+            intercept[IllegalArgumentException](sql(ddl)).getMessage should include("another publisher")
+            guard(out) shouldBe protectedCut
+          }
+        }
+      }
   }
 }

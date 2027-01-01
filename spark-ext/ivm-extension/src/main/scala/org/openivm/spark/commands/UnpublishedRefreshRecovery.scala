@@ -81,7 +81,7 @@ private[commands] object UnpublishedRefreshRecovery extends Logging {
     val intercept   = propagation.requiresDmlInterception
     if (tableId.isEmpty || meta.lastVersion < 0L) return None
     val head = target
-    if (head.version <= meta.lastVersion) return None
+    if (head.version <= meta.lastVersion || SourceHistory.targetChanged(meta, head)) return None
     val calendar = !intercept && propagation.mode == ChangeFeedMode.Cdf &&
       !meta.properties.contains(DeltaSourcePolicy.Property) &&
       meta.properties.get(MvMetadata.RefreshReasonKey).contains("calendar_window_partitions")
@@ -145,6 +145,8 @@ private[commands] object UnpublishedRefreshRecovery extends Logging {
             properties.getOrElse(ambiguous())
           } else if (intercept) Map.empty[String, String]
           else CdfCreateSnapshots.adoptReplaced(spark, meta.properties, cursors, proven.cursors)
+        val properties =
+          if (intercept) adopted else adopted ++ SourceHistory.recordTarget(head, proven.state.lastVersion)
         val published =
           if (intercept) adoptIntercept(spark, label, meta, binding, proven, publishIntercept)
           else {
@@ -168,10 +170,10 @@ private[commands] object UnpublishedRefreshRecovery extends Logging {
                   version,
                   watermarks,
                   proven.cursors,
-                  adopted
+                  properties
                 )
             ) {
-              MvCatalog.advanceStoredWithCdfWatermarks(spark, meta.name, version, watermarks, adopted)
+              MvCatalog.advanceStoredWithCdfWatermarks(spark, meta.name, version, watermarks, properties)
               CdfWatermarkCatalog.putAll(spark, view, proven.cursors)
             }
             true
@@ -181,7 +183,7 @@ private[commands] object UnpublishedRefreshRecovery extends Logging {
             s"[openivm-mv] refresh view='$label' outcome='unpublished_refresh_adopted' " +
               s"recorded_version=${meta.lastVersion} adopted_version=${proven.state.lastVersion}"
           )
-        if (published) Some(proven.state.copy(properties = proven.state.properties ++ adopted) -> proven.cursors)
+        if (published) Some(proven.state.copy(properties = proven.state.properties ++ properties) -> proven.cursors)
         else None
       }
     if (calendar && result.isEmpty) ambiguous()

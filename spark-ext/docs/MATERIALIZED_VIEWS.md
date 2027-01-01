@@ -83,7 +83,7 @@ table and its last receipt. Treat that table as read-only between cutovers.
    recovery copy if the rollback window exceeds Delta retention. Use a single
    state-sync writer and the production source policies, including skip lists.
 2. Use a new MV name, never the existing reader name. Substitute the recorded
-   UUID and version. Without `openivm.publish.takeover` the destination must be
+   UUID and version. Without `openivm.publish.takeover` (or the opt-in below) the destination must be
    absent; omit both properties to keep ordinary MV behavior.
 
 ```sql
@@ -93,6 +93,30 @@ TBLPROPERTIES ('openivm.publish.table' = 'sales',
 REFRESH POLICY INCREMENTAL STRICT
 AS SELECT k, SUM(v) AS total FROM dbo.sales_src GROUP BY k;
 ```
+
+For moving-source cutovers, use `'openivm.publish.replace'='true'` instead of
+`openivm.publish.takeover` or `openivm.publish.previous`. This permanent opt-in
+atomically reconciles the destination's exact row multiset to the accepted MV
+cut, without a captured UUID/version, preserving its current identity, path and
+catalog registration. Subsequent REFRESH repairs foreign writes/rebuilds, including RESTORE.
+An otherwise identical CREATE IF NOT EXISTS or CREATE OR REPLACE can add this
+opt-in to an existing publisher without rewriting its tables; the next REFRESH
+uses it. Removing the opt-in or changing another declaration property still refuses.
+An identical CREATE IF NOT EXISTS on a previously published view leaves foreign
+destination rows untouched until REFRESH; first CREATE and interrupted first-publication
+retries still publish the new view's own snapshot.
+Each takeover records `openivm.publication.originalVersion` for Delta RESTORE
+(subject to retention) and `openivm.publication.reason=replace_takeover`.
+A concurrent destination change refuses the commit. Schema/type/location checks
+and other-publisher ownership still refuse; the default remains parity-only.
+Existing STRICT consumers, including clocked views, consume a takeover's proven
+row changes; its publication reason is a receipt, not a change to the table contract.
+Multiple CREATE OR REPLACE rebuilds in the same continuous Delta log are read as
+the net change from the accepted cut, including before the publisher retakes the
+table. Each intervening commit must preserve the reader's other contracts.
+Read-neutral Delta settings, including Fabric V-Order and statistics settings,
+do not change that proof. Missing change history or other metadata changes still require the reported
+one-time `REFRESH MATERIALIZED VIEW ... FULL` recovery before incremental refresh resumes.
 
 3. Verify the original ID, path, grants, schema and files did not change. The
    engine checks ordered names/types and `EXCEPT ALL` in both directions at the
