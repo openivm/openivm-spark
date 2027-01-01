@@ -137,16 +137,19 @@ class StrictWindowIdentitySpec extends IvmParitySpecBase("strict-window-identity
   it("reuses the frozen order after an unread Delta column is added ahead of the ordering fields") {
     sql("CREATE TABLE swi_evolve (k INT, t INT, v INT) USING DELTA")
     sql("INSERT INTO swi_evolve VALUES (1,1,4),(1,1,2)")
-    val body = "SELECT k,t,v FROM (SELECT *,ROW_NUMBER() OVER(PARTITION BY k ORDER BY t) rn FROM swi_evolve) r WHERE rn=1"
+    val body =
+      "SELECT k,t,v FROM (SELECT *,ROW_NUMBER() OVER(PARTITION BY k ORDER BY t) rn FROM swi_evolve) r WHERE rn=1"
     val tail = s"swi_evolve_mv REFRESH POLICY INCREMENTAL STRICT AS $body"
     sql("CREATE MATERIALIZED VIEW IF NOT EXISTS " + tail)
-    def meta = MvCatalog.lookupReadOnly(spark, TableIdentifier("swi_evolve_mv")).get
-    val frozen = meta.querySql
+    def meta    = MvCatalog.lookupReadOnly(spark, TableIdentifier("swi_evolve_mv")).get
+    val frozen  = meta.querySql
     val initial = DeltaTableVersion.requireSnapshot(spark, meta.location)
     sql("ALTER TABLE swi_evolve ADD COLUMNS (extra INT FIRST)")
     sql("ALTER TABLE swi_evolve ALTER COLUMN v FIRST")
     sql("EXPLAIN CREATE MATERIALIZED VIEW " + tail).head().getString(0) should include("\"eligible\":true")
-    sql("CREATE MATERIALIZED VIEW IF NOT EXISTS " + tail).head().getAs[String]("outcome") shouldBe "create_already_exists"
+    sql("CREATE MATERIALIZED VIEW IF NOT EXISTS " + tail)
+      .head()
+      .getAs[String]("outcome") shouldBe "create_already_exists"
     sql("CREATE OR REPLACE MATERIALIZED VIEW " + tail)
     meta.querySql shouldBe frozen
     DeltaTableVersion.requireSnapshot(spark, meta.location).metadata.id shouldBe initial.metadata.id
@@ -168,7 +171,8 @@ class StrictWindowIdentitySpec extends IvmParitySpecBase("strict-window-identity
     sql("CREATE TABLE swi_lossy (k INT, t INT, v STRING) USING DELTA")
     def body(value: String) = "SELECT k,t,x FROM (SELECT *,ROW_NUMBER() OVER(PARTITION BY k ORDER BY t) rn FROM " +
       s"(SELECT k,t,$value AS x FROM swi_lossy) z) r WHERE rn=1"
-    val collations = if (spark.version.startsWith("4.")) Seq("v COLLATE UTF8_LCASE", "v COLLATE UTF8_BINARY_RTRIM") else Nil
+    val collations =
+      if (spark.version.startsWith("4.")) Seq("v COLLATE UTF8_LCASE", "v COLLATE UTF8_BINARY_RTRIM") else Nil
     (Seq("array(cast(v AS DOUBLE))", "named_struct('a',array(cast(v AS FLOAT)))") ++ collations).foreach { value =>
       val query = body(value)
       withClue(value) {
@@ -188,7 +192,8 @@ class StrictWindowIdentitySpec extends IvmParitySpecBase("strict-window-identity
     val body = "SELECT k,t,x,s FROM (SELECT *,row_number() OVER(PARTITION BY k ORDER BY t) rn FROM " +
       "(SELECT k,t,IF(k=2,0D,cast(v AS DOUBLE)) x, named_struct('value',cast(v AS FLOAT)) s FROM swi_zero) z) r WHERE rn=1"
     sql("CREATE MATERIALIZED VIEW swi_zero_mv REFRESH POLICY INCREMENTAL STRICT AS " + body)
-    def signs() = sql("SELECT k, CAST(x AS STRING), CAST(s.value AS STRING) FROM swi_zero_mv ORDER BY k").collect().toSeq
+    def signs() =
+      sql("SELECT k, CAST(x AS STRING), CAST(s.value AS STRING) FROM swi_zero_mv ORDER BY k").collect().toSeq
     val expected = Seq(org.apache.spark.sql.Row(1, "-0.0", "-0.0"), org.apache.spark.sql.Row(2, "0.0", "-0.0"))
     signs() shouldBe expected
     write("(1,1,'0.0'),(1,1,'-0.0'),(2,1,'0.0'),(2,1,'-0.0')")
