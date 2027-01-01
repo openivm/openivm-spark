@@ -145,9 +145,11 @@ private[spark] object SharedCtes extends PredicateHelper {
     }
     try {
       harvest(w.plan)
-      // References are in the plan and in later definitions, so each definition's filters are complete here. One
-      // nothing reads keeps every row its own references use, in case the query still evaluates it.
-      w.cteDefs.reverseIterator.filter(d => chosen(d.id)).foreach(d => harvest(restrict(d)))
+      // References are in the plan and in later definitions, so each definition's rows and columns are complete here.
+      // A definition is evaluated with those only, and one that nothing reads is not evaluated.
+      w.cteDefs.reverseIterator.filter(d => chosen(d.id) && sites(d.id).nonEmpty).foreach { d =>
+        harvest(Project(d.output.indices.filter(columns(d.id)).map(d.output), restrict(d)))
+      }
     } catch {
       case NonFatal(_) => return w
     }
