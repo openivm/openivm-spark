@@ -273,6 +273,13 @@ class PublishedTableCdfSpec extends IvmParitySpecBase("published-table") with Cd
     sql(publish(view, out, query, ",'openivm.publish.replace'='true'"))
     head(out).metadata.id shouldBe original.metadata.id
     consume()
+    MvCommandHelper.withSessionConf(
+      spark,
+      Map("spark.databricks.delta.allowArbitraryProperties.enabled" -> "true")
+    )(sql(s"ALTER TABLE $out SET TBLPROPERTIES ('delta.parquet.vorder.enabled'='true')"))
+    sql(s"INSERT INTO $input VALUES (8,11,current_date())")
+    refreshMv(view)
+    consume()
     sql(s"INSERT OVERWRITE TABLE $out SELECT 99 AS k,99 AS v,current_date() AS d")
     sql(s"INSERT INTO $input VALUES (4,7,current_date())")
     refreshMv(view)
