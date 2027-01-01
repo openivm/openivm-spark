@@ -8,8 +8,11 @@ import org.apache.spark.sql.delta.Snapshot
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.delta.actions.{AddFile, RemoveFile}
 import org.openivm.spark.common.{DeltaTableVersion, FeatureGate, MvCatalog, MvMetadata, RefreshTypeCode}
-import org.openivm.spark.common.rocksdb.{OpenIvmRocksDBRegistry, RocksDBCodec}
+import org.openivm.spark.common.rocksdb.{OpenIvmRocksDBConf, OpenIvmRocksDBRegistry, RocksDBCodec}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
+import org.openivm.spark.telemetry.metrics.OpenIvmMetrics
+import org.scalatest.concurrent.Eventually._
+import org.scalatest.time.{Millis, Seconds, Span}
 
 class PublishedTableCdfSpec extends IvmParitySpecBase("published-table") with CdfMode {
   override protected def extraSparkConf: Map[String, String] = Map(
@@ -729,6 +732,50 @@ class PublishedTableCdfSpec extends IvmParitySpecBase("published-table") with Cd
       resumePublishers.countDown()
       resumeOrdinary.countDown()
       OpenIvmRocksDBRegistry.setBeforeFirstOpenForTesting(_ => ())
+    }
+  }
+
+  it("#818 revalidates publication ownership after an unrelated multi-process first open") {
+    val multiProcess = OpenIvmRocksDBConf.MultiProcessKey -> "true"
+    stopSpark()
+    startSpark(extraSparkConf + multiProcess)
+    val view    = "pub818_view"
+    val out     = "pub818_public"
+    val other   = "pub818_other.opening"
+    val query   = "SELECT k FROM default.pub818_src"
+    val replace = ",'openivm.publish.replace'='true'"
+    val ddl     = publish(view, out, query, replace)
+    val changed = query + " WHERE k > 1"
+    sql("CREATE TABLE pub818_src(k INT) USING DELTA")
+    sql("INSERT INTO pub818_src VALUES (1),(2),(2)")
+    sql(ddl)
+    val id = head(out).metadata.id
+    sql(s"DROP MATERIALIZED VIEW $view")
+    sql("CREATE DATABASE pub818_other")
+    val store = Paths.get(warehouseDir, "_openivm", "mvs", RocksDBCodec.safePathSegment(other), "rocksdb")
+    Files.createDirectories(store)
+    val waits    = OpenIvmMetrics.counter("rocksdb.registry.read.await_first_open")
+    val before   = waits.getCount
+    val takeOver = new FutureTask[Unit](() => { sql(publish(view, out, changed, replace)).collect(); () })
+    val reader   = new Thread(takeOver, "publication-takeover")
+    reader.setDaemon(true)
+    reader.start()
+    try {
+      eventually(timeout(Span(20, Seconds)), interval(Span(20, Millis))) {
+        if (takeOver.isDone) takeOver.get()
+        waits.getCount should be > before
+      }
+      Files.exists(store.resolve("CURRENT")) shouldBe false
+      sql(s"CREATE MATERIALIZED VIEW $other AS $query")
+      Files.isRegularFile(store.resolve("CURRENT")) shouldBe true
+      takeOver.get(80, TimeUnit.SECONDS)
+      head(out).metadata.id shouldBe id
+      assertMvCorrect(out, changed)
+    } finally {
+      if (!takeOver.isDone) takeOver.cancel(true)
+      reader.join(TimeUnit.SECONDS.toMillis(10))
+      stopSpark()
+      startSpark(extraSparkConf)
     }
   }
 
