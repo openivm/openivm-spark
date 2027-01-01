@@ -21,6 +21,7 @@ import org.apache.spark.sql.delta.skipping.clustering.{ClusteredTableUtils, Clus
 import org.apache.spark.sql.delta.stats.StatisticsCollection
 import org.apache.spark.sql.types.{DataType, StructField, StructType}
 import org.openivm.spark.common.{
+  DeltaCommitClassifier,
   DeltaSourcePolicy,
   DeltaTableVersion,
   FeatureGate,
@@ -424,13 +425,11 @@ private[commands] object PublishedTable {
       val emptyStart = props.contains(EmptyStart)
       val attached   = !fresh && state.get(Owner).contains(owner)
       val retired    = if (creating && !attached) props.get(RetiredOwner) else None
+      val receipt    = state.get(Receipt).flatMap(v => scala.util.Try(v.toLong).toOption)
       val retake = replaces(props) && !fresh &&
         !state.get(Owner).exists(o => props.get(Prior).contains(o)) &&
         (head.metadata.id != props(Destination) || !attached ||
-          !state
-            .get(Receipt)
-            .flatMap(v => scala.util.Try(v.toLong).toOption)
-            .exists(v => DeltaInputRefresh.provesMaintenance(log, v, head)))
+          !receipt.exists(v => DeltaInputRefresh.provesMaintenance(log, v, head)))
       val first  = !attached && props.get(Prior).isEmpty && props.contains(Takeover)
       val source = DeltaLog.forTable(spark, new Path(meta.location)).update()
       MaterializedViewLifecycle.requireRegisteredGeneration(spark, name, meta, source)
@@ -501,9 +500,12 @@ private[commands] object PublishedTable {
       if (retake && declaration.exists(_.ifNotExists) && !props.contains(InitialCut)) return
       val previous = if (attached && !retake) state(Cut).toLong else -1L
       require(previous <= source.version, "Published cut is ahead of the restored view")
+      def unchanged(snapshot: Snapshot, version: Long): Boolean =
+        version == snapshot.version ||
+          DeltaCommitClassifier.maintenanceCovers(snapshot.deltaLog, version, snapshot.version)
       if (
-        !creating && !rebuild && attached && !retake && previous == source.version &&
-        state.get(Receipt).contains(head.version.toString) &&
+        !creating && !rebuild && attached && !retake && unchanged(source, previous) &&
+        receipt.exists(unchanged(head, _)) &&
         !((replaces(props) || emptyStart) && props.contains(InitialCut))
       ) return
       if (!creating || !attached || retake || previous != source.version) {
