@@ -6,7 +6,7 @@ import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.catalog.{CatalogTable, CatalogTableType}
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
-import org.apache.spark.sql.delta.{DeltaLog, OpenIvmPrecommitTransaction, OptimisticTransaction, Snapshot}
+import org.apache.spark.sql.delta.{DeltaLog, DeltaOperations, OpenIvmPrecommitTransaction, OptimisticTransaction, Snapshot}
 import org.apache.spark.sql.delta.actions.{Action, CommitInfo, Metadata, Protocol}
 import org.openivm.spark.analyzer.DeltaWriteTransactions
 import org.openivm.spark.common.{
@@ -98,7 +98,44 @@ private[commands] final class CreateRecoveryProof(
     }(body)
   }
 
-  def stage(txn: OptimisticTransaction, actions: Seq[Action], token: String, version: Long): Unit =
+  def sealDeclaredAppend(target: Snapshot): CreateCommitReceipt = {
+    val log    = target.deltaLog
+    val marker = MvCommandHelper.CreateRecoveryWatermarksMarker
+    val props  = target.metadata.configuration
+    val token  = props(CreateCommitReceipt.TokenKey)
+    require(target.version == 1L && props.get(marker).contains("pending"), "Expected pending declared load")
+    verifyStaged(target)
+    val append = log.getChanges(1L, failOnDataLoss = true).take(1).exists { case (version, actions) =>
+      version == 1L && actions.collect { case i: CommitInfo => i }.exists { i =>
+        i.operation == "WRITE" && i.operationParameters.get("mode").exists(m => m == "Append" || m == "\"Append\"")
+      }
+    }
+    require(append, s"Missing original declared CREATE append at $location")
+    val txn = new OpenIvmPrecommitTransaction(log, None, target) {
+      override protected def stageCommit(version: Long, actions: Seq[Action]): Unit = {
+        require(version == 2L, s"Declared CREATE changed before sealing at $location")
+        stage(this, actions, token, version, sealing = true)
+      }
+    }
+    txn.updateMetadata(target.metadata.copy(configuration = props.updated(marker, "true")))
+    txn.commit(Nil, DeltaOperations.SetTableProperties(Map(marker -> "true")))
+    val sealedLoad = log.update()
+    require(sealedLoad.version == 2L && sealedLoad.metadata.id == target.metadata.id, "Declared CREATE seal changed")
+    verifyStaged(sealedLoad)
+  }
+
+  // A stopped seal can already have staged its proof without committing. Leave that attempt
+  // intact; only the transaction ID in the winning Delta commit selects a recovery seal.
+  private def sealPath(marker: Path, txnId: String): Path =
+    marker.suffix(".seal." + RewriteLineage.sha256Utf8(txnId))
+
+  def stage(
+      txn: OptimisticTransaction,
+      actions: Seq[Action],
+      token: String,
+      version: Long,
+      sealing: Boolean = false
+  ): Unit =
     RefreshEvidence.viewDefinitions(plan).foreach { views =>
       require(txn.metadata.configuration.get(CreateCommitReceipt.TokenKey).contains(token), "CREATE token changed")
       val preceding = txn.deltaLog.update()
@@ -123,9 +160,10 @@ private[commands] final class CreateRecoveryProof(
           verifyStaged(preceding, bindInputs = true, readLocation = txn.deltaLog.dataPath.toString).commits
         }
       Seq(true, false).foreach { bindInputs =>
+        val marker = stagedPath(spark, location, token, version, declaration = !bindInputs)
         write(
           spark,
-          stagedPath(spark, location, token, version, declaration = !bindInputs),
+          if (sealing) sealPath(marker, txn.txnId) else marker,
           stagedDigest(txn.metadata, version, token, txn.txnId, previous, actions, views, bindInputs = bindInputs)
         )
       }
@@ -192,7 +230,9 @@ private[commands] final class CreateRecoveryProof(
         sqlSettings,
         bindInputs
       )
-      matches(spark, marker, expected)
+      matches(spark, marker, expected) || (target.version == 2L &&
+        target.metadata.configuration.get(MvCommandHelper.CreateRecoveryWatermarksMarker).contains("true") &&
+        matches(spark, sealPath(marker, transactions.head), expected))
     }
     if (!verified)
       reject(

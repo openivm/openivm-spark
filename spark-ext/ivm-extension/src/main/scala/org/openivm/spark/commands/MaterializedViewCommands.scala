@@ -6752,7 +6752,19 @@ case class CreateMaterializedViewCommand(
       .map { target =>
         if (reservedTarget)
           StreamingDependencyWitness.requireNativeGeneration(spark, dataLocation, target.metadata.id)
-        reservationProof.verifyStaged(target)
+        if (
+          requiredColumns.nonEmpty && !reservedTarget && target.version == 1L &&
+          target.metadata.configuration.get(CreateRecoveryWatermarksMarker).contains("pending")
+        ) {
+          CreatePublicationLedger.requireUnpublished(spark, dataLocation, target.metadata.id)
+          val registered =
+            validateCatalogRegistration(spark, dataIdent, dataLocation, requireExists = false, Some(target.metadata.id))
+          require(
+            unclaimedCreateData(spark, name, dataIdent, dataLocation, own = registered, includeNested = true),
+            s"Declared CREATE location is claimed: $dataLocation"
+          )
+          reservationProof.sealDeclaredAppend(target)
+        } else reservationProof.verifyStaged(target)
       }
     val rebuildReserved = reservedTarget && !reservationProof.recorded && stagedRecovery.isEmpty
     val unpublishedSampleId = existingLoad.filter(_ => anyRows && !rebuildReserved).map { target =>
