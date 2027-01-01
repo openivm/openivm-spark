@@ -505,7 +505,9 @@ private[commands] object DeltaInputRefresh extends Logging {
           case Some(base) =>
             actions.size == 1 + metadata.size + upgrades.size && actions.size > 1 &&
             metadata.size <= 1 && metadata.forall(m => sameTarget(base.metadata, m)) &&
-            upgrades.size <= 1 && upgrades.forall(p => protocol.exists(DeltaSourceChanges.targetMaintenanceUpgrade(_, p)))
+            upgrades.size <= 1 && upgrades.forall(p =>
+              protocol.exists(DeltaSourceChanges.targetMaintenanceUpgrade(_, p))
+            )
           case None =>
             actions.size == 2 && metadata.size == 1 && previous
               .orElse(scala.util.Try(log.getSnapshotAt(cursor).metadata).toOption)
