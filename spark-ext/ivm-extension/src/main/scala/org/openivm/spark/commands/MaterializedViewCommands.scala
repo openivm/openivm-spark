@@ -3806,40 +3806,6 @@ private[commands] object MvCommandHelper {
     if (firstKey.forall(c => outputCols.contains(c.toLowerCase(java.util.Locale.ROOT)))) Some(firstKey) else None
   }
 
-  /**
-   * Best-effort cleanup of a stale, non-Delta MV location before CREATE.
-   *
-   * Background: `CREATE TABLE ... USING DELTA LOCATION '<path>'` fails with
-   * `DELTA_CREATE_TABLE_WITH_NON_EMPTY_LOCATION` when `<path>` already
-   * contains files but lacks a `_delta_log/` subdirectory. This happens
-   * when a previous CREATE attempt aborted mid-flight (e.g. driver OOM
-   * during the initial-load CTAS write, leaving Parquet files behind but
-   * no Delta log). Dbt then retries the CREATE for many minutes (24
-   * retries × 60s) and every retry hits the same error because the dir
-   * is still non-empty.
-   *
-   * mvLocation is always under `<warehouse>/_ivm/views/`, which is an
-   * openivm-managed namespace, so it is safe to wipe any stray files
-   * that pre-date a Delta commit. If the dir has `_delta_log/` we leave
-   * it alone — that's a legitimate Delta table and Delta's own
-   * idempotency takes over.
-   */
-  def cleanupStaleMvLocation(spark: SparkSession, location: String): Unit = {
-    try {
-      val path  = new Path(location)
-      val hconf = spark.sparkContext.hadoopConfiguration
-      val fs    = path.getFileSystem(hconf)
-      if (!fs.exists(path)) return
-      val deltaLog = new Path(path, "_delta_log")
-      if (fs.exists(deltaLog)) return
-      val children = fs.listStatus(path)
-      if (children == null || children.isEmpty) return
-      fs.delete(path, true)
-    } catch {
-      case _: Throwable => ()
-    }
-  }
-
   /** The metastore entry registered as `ident`, read without resolving the relation, or None when nothing is.
     *
     * A managed lakehouse (Fabric) registers every table folder that holds a `_delta_log`; while that log holds no
@@ -7454,21 +7420,21 @@ case class CreateMaterializedViewCommand(
       !replacingTarget && rebind.isEmpty && profile.timeStep("create_validate_catalog_registration") {
         validateCatalogRegistration(spark, dataIdent, dataLocation, requireExists = false)
       }
-    // Wipe stray files from a previous aborted CREATE so Delta's
-    // "non-empty location, not a Delta table" check does not fail dbt
-    // retries after an OOM-aborted initial load (see exp-000 SF=100
-    // forensics — trades_history failed 24× over 87 minutes because the
-    // location had non-Delta Parquet from a prior partial write).
+    lazy val preexistingDeltaPath = profile.timeStep("create_probe_existing_delta_path") {
+      DeltaTable.isDeltaTable(spark, dataLocation)
+    }
+    // A missing Delta log cannot distinguish a cancelled load from someone else's files.
     profile.timeStep("create_cleanup_stale_location") {
       if (!skipCreate) stagedLoad match {
-        case None => cleanupStaleMvLocation(spark, dataLocation)
+        case None =>
+          require(
+            preexistingDeltaPath || ReservedCreate.emptyTarget(spark, dataPath),
+            s"Refusing to overwrite an unproven CREATE location: $dataLocation"
+          )
         case Some(staged) if managedRoot.nonEmpty && dataIdent == name =>
           ManagedCreateResidue.release(spark, dataIdent, new Path(dataLocation), staged)
         case Some(_) => ()
       }
-    }
-    val preexistingDeltaPath = profile.timeStep("create_probe_existing_delta_path") {
-      DeltaTable.isDeltaTable(spark, dataLocation)
     }
     // Matching rows, SQL and schema cannot show that no catalog generation published these rows.
     if (preexistingDeltaPath && !replacingTarget)

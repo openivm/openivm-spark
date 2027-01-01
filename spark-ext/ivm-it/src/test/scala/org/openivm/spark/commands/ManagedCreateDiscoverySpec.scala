@@ -130,6 +130,30 @@ class ManagedCreateDiscoverySpec extends IvmParitySpecBase("managed-create-disco
     }
   }
 
+  it("refuses a constrained first CREATE without removing unrelated files from a logless managed folder") {
+    val view     = TableIdentifier("mcd_unclaimed", Some("default"))
+    val location = new Path(MvCommandHelper.mvLocation(spark, view))
+    val fs       = location.getFileSystem(spark.sessionState.newHadoopConf())
+    val file     = new Path(location, "unrelated.txt")
+    val out      = fs.create(file, false)
+    try out.writeUTF("not a failed load")
+    finally out.close()
+    sql("CREATE TABLE mcd_unclaimed_src (v INT) USING DELTA")
+    sql("INSERT INTO mcd_unclaimed_src VALUES (1)")
+    val ddl = """CREATE MATERIALIZED VIEW default.mcd_unclaimed
+                |TBLPROPERTIES ('openivm.contract.notNullColumns'='["v"]')
+                |REFRESH POLICY INCREMENTAL STRICT AS SELECT v FROM mcd_unclaimed_src""".stripMargin
+    intercept[IllegalArgumentException](sql(ddl).collect()).getMessage should include("unproven CREATE location")
+    fs.listStatus(location).map(_.getPath.getName).toList shouldBe List("unrelated.txt")
+    val in = fs.open(file)
+    try in.readUTF() shouldBe "not a failed load"
+    finally in.close()
+    spark.catalog.tableExists("default.mcd_unclaimed") shouldBe false
+    fs.delete(file, false) shouldBe true
+    sql(ddl).collect()
+    assertMvCorrect("default.mcd_unclaimed", "SELECT v FROM mcd_unclaimed_src")
+  }
+
   it("refuses an occupied opaque destination before the staged data write") {
     val view = "mcd_opaque"
     val src  = "mcd_opaque_src"
