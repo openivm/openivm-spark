@@ -36,6 +36,7 @@ import org.apache.spark.sql.types.{
 }
 import org.openivm.spark.common.{
   DeltaCommitClassifier,
+  DeltaSourcePolicy,
   DeltaTableVersion,
   FeatureGate,
   MvCatalog,
@@ -1255,9 +1256,21 @@ private[commands] object ClockWindow extends PredicateHelper {
         }
     }
 
+    // Bringing each state to the cut takes several Spark jobs, more than reading the inputs takes in a view that loads
+    // quickly. CREATE's load read them without any state.
+    private def loadsQuickly(input: ClockedCdf.Inputs): Boolean = {
+      val limit = FeatureGate.maintainedReadsMinLoadMs(input.spark)
+      val load = RepairLimit.loadMs(input.spark, input.meta).filter { ms =>
+        ms < limit && !input.meta.properties.contains(DeltaSourcePolicy.Property) &&
+        !input.policies.valuesIterator.exists(_.skip) && !admission.maintained.exists(_.joinedRank)
+      }
+      load.foreach(ms => input.profile.appendStep("maintained_reads_bypassed", s"load_ms=$ms;min_load_ms=$limit", 0L))
+      load.nonEmpty
+    }
+
     // Without the replay policy of each maintained input, the recompute reads that input whole, as without state.
     private def rows(input: ClockedCdf.Inputs): DataFrame =
-      if (admission.maintained.isEmpty || input.policies.isEmpty) {
+      if (admission.maintained.isEmpty || input.policies.isEmpty || loadsQuickly(input)) {
         val pinned = input.pinned.bind(input.spark, frozen, (_, _) => (), pinSmallInputs = true)
         StreamingDatasetAccess.ofRows(input.spark, pinned)
       } else MaintainedReads.rows(input, frozen, admission.maintained, micros)
