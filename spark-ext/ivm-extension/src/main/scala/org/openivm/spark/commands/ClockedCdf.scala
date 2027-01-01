@@ -547,9 +547,10 @@ private[commands] object ClockedCdf {
       // Rebind only the before-image files. The signed feed and the published
       // watermark still describe the entire interval collected by the caller.
       val agedNames = aged.keysIterator.map(_.baseTable).toSet
+      lazy val baselineRows = pinned.before(before).withCollectedHistory(spark, agedNames)
       val snapshots =
         if (before == batches && agedNames.isEmpty) pinned
-        else pinned.withInputs(Map.empty, Some(pinned.before(before).withCollectedHistory(spark, agedNames)))
+        else pinned.withInputs(Map.empty, Some(baselineRows))
       val target = DeltaTableVersion.deltaLogOption(spark, meta.location).get
       val head   = target.update()
       require(meta.properties.get(MvMetadata.TargetDeltaTableIdKey).contains(head.metadata.id))
@@ -575,7 +576,7 @@ private[commands] object ClockedCdf {
           spark,
           query,
           last,
-          pinned.before(batches).withCollectedHistory(spark, agedNames),
+          baselineRows,
           head,
           head.version
         )
@@ -609,7 +610,7 @@ private[commands] object ClockedCdf {
               spark,
               spark.sql(meta.querySql).queryExecution.analyzed,
               last,
-              prior,
+              baselineRows,
               head,
               head.version,
               storedProof = checkGroups
