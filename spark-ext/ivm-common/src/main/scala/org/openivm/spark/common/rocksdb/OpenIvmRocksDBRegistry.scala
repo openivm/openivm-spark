@@ -11,6 +11,8 @@ import org.rocksdb.{RocksDBException, Status}
 import org.slf4j.LoggerFactory
 
 import java.io.{File, IOException}
+import java.nio.charset.StandardCharsets.UTF_8
+import java.nio.file.{Files, Paths}
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger}
@@ -549,12 +551,13 @@ object OpenIvmRocksDBRegistry {
     OpenIvmStateSync.maybeRestore(spark)
     val canonicalPath = canonicalLocalPath(dbPath)
     afterSlotSelectionHookForTesting(canonicalPath)
-    val conf     = OpenIvmRocksDBConf.fromSpark(spark)
-    val waitMs   = patienceMs.getOrElse(conf.lockTimeoutMs)
-    val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(waitMs)
-    var result   = Option.empty[Option[A]]
-    var failure  = Option.empty[Throwable]
-    var pause    = 5L
+    val conf      = OpenIvmRocksDBConf.fromSpark(spark)
+    val waitMs    = patienceMs.getOrElse(conf.lockTimeoutMs)
+    val deadline  = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(waitMs)
+    var result    = Option.empty[Option[A]]
+    var failure   = Option.empty[Throwable]
+    var pause     = 5L
+    var missingAt = Option.empty[(String, Set[String])]
     while (result.isEmpty) {
       if (!new File(canonicalPath, "CURRENT").isFile) result = Some(None)
       else
@@ -590,9 +593,17 @@ object OpenIvmRocksDBRegistry {
                     if (recoverAbandoned(canonicalPath, conf, deadline)) pause = 0L
                 }
               } catch {
-                // The owner may delete a file the snapshot is opening: compaction, log rollover or a DROP.
+                // The owner may delete a file the snapshot is opening: compaction, log rollover or a DROP. RocksDB
+                // reports that as Corruption, so the store is corrupt only if a re-read misses the same files while
+                // CURRENT and its MANIFEST are unchanged.
                 case error: RocksDBException if Option(error.getStatus).exists(_.getCode == Status.Code.Corruption) =>
-                  throw new OpenIvmStateCorruptException(canonicalPath, error)
+                  val missing = missingFiles(canonicalPath, error)
+                  val seen    = manifestState(canonicalPath) -> missing
+                  if (missing.isEmpty || missingAt.contains(seen))
+                    throw new OpenIvmStateCorruptException(canonicalPath, error)
+                  missingAt = Some(seen)
+                  failure = Some(error)
+                  pause = 0L
                 case error: RocksDBException => failure = Some(error)
                 case error: IOException      => failure = Some(error)
               }
@@ -606,6 +617,36 @@ object OpenIvmRocksDBRegistry {
     }
     result.get
   }
+
+  private val StoreFile = """(\d+)\.(sst|ldb|log|blob)|MANIFEST-\d+""".r
+
+  /** The store files a RocksDB "No such file or directory" status names that the store no longer has. */
+  private def missingFiles(canonicalPath: String, error: RocksDBException): Set[String] = {
+    val message = (Option(error.getMessage) ++ Option(error.getStatus).flatMap(s => Option(s.getState))).mkString(" ")
+    def absent(name: String): Boolean = !new File(canonicalPath, name).exists()
+    if (!message.contains("No such file or directory")) Set.empty
+    else
+      StoreFile
+        .findAllMatchIn(message)
+        .flatMap { m =>
+          Option(m.group(2)) match {
+            // RocksDB looks for a missing NNNNNN.sst under its legacy NNNNNN.ldb name too, and may report either.
+            case Some("sst" | "ldb") =>
+              Some(s"${m.group(1)}.sst").filter(table => absent(table) && absent(s"${m.group(1)}.ldb"))
+            case _ => Some(m.matched).filter(absent)
+          }
+        }
+        .toSet
+  }
+
+  /** The MANIFEST that CURRENT names and its length, which change whenever the store records a new version. */
+  private def manifestState(canonicalPath: String): String =
+    try {
+      val manifest = new String(Files.readAllBytes(Paths.get(canonicalPath, "CURRENT")), UTF_8).trim
+      s"$manifest:${new File(canonicalPath, manifest).length()}"
+    } catch {
+      case NonFatal(_) => ""
+    }
 
   private def recoverAbandoned(canonicalPath: String, conf: OpenIvmRocksDBConf, deadline: Long): Boolean = {
     val slot = slotFor(canonicalPath)
