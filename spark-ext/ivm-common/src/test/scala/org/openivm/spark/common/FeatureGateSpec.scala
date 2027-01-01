@@ -100,15 +100,6 @@ class FeatureGateSpec extends AnyFunSpec with Matchers {
     }
   }
 
-  describe("FeatureGate.hiddenMvAutoAdmissionEnabled") {
-    it("defaults OFF and honours an explicit ON flag") {
-      FeatureGate.hiddenMvAutoAdmissionEnabled(new SparkConf(false)) shouldBe false
-      FeatureGate.hiddenMvAutoAdmissionEnabled(
-        new SparkConf(false).set(FeatureGate.HiddenMvAutoAdmissionEnabledKey, "true")
-      ) shouldBe true
-    }
-  }
-
   describe("FeatureGate.driverAdmission") {
     it("defaults OFF and leaves maxConcurrent effectively unbounded unless explicitly set") {
       val conf = new SparkConf(false)

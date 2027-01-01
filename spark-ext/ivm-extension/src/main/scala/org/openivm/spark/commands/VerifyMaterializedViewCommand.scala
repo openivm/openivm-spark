@@ -68,8 +68,6 @@ private[commands] object VerifyMaterializedView {
   val ReplayRefused                = "REPLAY_REFUSED"
   val SchemaMismatch               = "SCHEMA_MISMATCH"
   val RowsDiffer                   = "ROWS_DIFFER"
-  val HiddenChildRowsDiffer        = "HIDDEN_CHILD_ROWS_DIFFER"
-  val HiddenPairEvidenceMismatch   = "HIDDEN_PAIR_EVIDENCE_MISMATCH"
 
   private val Pinned = Set("exact", "consumed")
   private val json   = new ObjectMapper()
@@ -86,13 +84,8 @@ private[commands] object VerifyMaterializedView {
     AttributeReference("extra_rows", LongType, nullable = true)(),
     AttributeReference("tie_handling", StringType, nullable = true)(),
     AttributeReference("reason", StringType, nullable = true)(),
-    AttributeReference("message", StringType, nullable = true)(),
-    AttributeReference("hidden_core", StringType, nullable = true)(),
-    AttributeReference("hidden_core_table_id", StringType, nullable = true)(),
-    AttributeReference("hidden_core_version", LongType, nullable = true)()
+    AttributeReference("message", StringType, nullable = true)()
   )
-
-  private final case class HiddenCoreVerification(name: String, tableId: String, version: Long)
 
   private final case class Result(
       status: String,
@@ -106,8 +99,7 @@ private[commands] object VerifyMaterializedView {
       extra: Option[Long] = None,
       tieHandling: Option[String] = None,
       reason: Option[String] = None,
-      message: Option[String] = None,
-      hiddenCore: Option[HiddenCoreVerification] = None
+      message: Option[String] = None
   ) {
     def refused(code: String, why: String): Result =
       copy(status = Unavailable, reason = Some(code), message = Some(why))
@@ -126,10 +118,7 @@ private[commands] object VerifyMaterializedView {
       extra.map(Long.box).orNull,
       tieHandling.orNull,
       reason.orNull,
-      message.orNull,
-      hiddenCore.map(_.name).orNull,
-      hiddenCore.map(_.tableId).orNull,
-      hiddenCore.map(value => Long.box(value.version)).orNull
+      message.orNull
     )
   }
 
@@ -143,10 +132,6 @@ private[commands] object VerifyMaterializedView {
         }
         throw new AnalysisException("TABLE_OR_VIEW_NOT_FOUND", Map("relationName" -> target))
       }
-    require(
-      !meta.properties.contains(HiddenMvTarget.OwnerKey),
-      "HIDDEN_MATERIALIZED_VIEW: verify the owning materialized view"
-    )
     val result = select(spark, meta, target, requested) match {
       case Left((code, why))       => Result(Unavailable, target, refreshId = requested).refused(code, why)
       case Right((refreshId, row)) => check(spark, meta, target, refreshId, row, current = requested.isEmpty)
@@ -281,101 +266,10 @@ private[commands] object VerifyMaterializedView {
           RefreshEvidence.replay(spark, meta, row, target, refreshId) ->
             RefreshEvidence.committed(spark, meta, row, target, refreshId)
         ) match {
-          case Left((code, why)) => recorded.refused(code, why)
-          case Right((replay, committed)) =>
-            if (!meta.properties.contains(HiddenMvParent.PairKey)) compare(spark, recorded, row, replay, committed)
-            else
-              replayable(pairedRows(spark, meta, row, replay, current)) match {
-                case Left((code, why)) => recorded.refused(code, why)
-                case Right((expected, child, hiddenCore)) =>
-                  val parent = compare(spark, recorded, row, replay, committed)
-                  if (parent.status != Pass) parent
-                  else if (!sameSchema(spark, expected.schema, child.schema))
-                    parent.failed(HiddenChildRowsDiffer, "The consumed hidden child has a different core schema")
-                  else
-                    expected.schema.fields.find(field => !RowOrdering.isOrderable(field.dataType)) match {
-                      case Some(field) =>
-                        parent.refused(UncomparableColumnType, s"Cannot compare hidden child column ${field.name}")
-                      case None =>
-                        val (missing, extra) = difference(expected, child)
-                        if (missing == 0L && extra == 0L) parent.copy(hiddenCore = Some(hiddenCore))
-                        else
-                          parent.failed(
-                            HiddenChildRowsDiffer,
-                            s"The consumed hidden child differs from its recorded cut: $missing missing and $extra extra row(s)"
-                          )
-                    }
-              }
+          case Left((code, why))          => recorded.refused(code, why)
+          case Right((replay, committed)) => compare(spark, recorded, row, replay, committed)
         }
     }
-  }
-
-  private def pairedRows(
-      spark: SparkSession,
-      meta: MvMetadata,
-      row: JsonNode,
-      replay: RefreshEvidence.Replay,
-      current: Boolean
-  ): (DataFrame, DataFrame, HiddenCoreVerification) = {
-    def prove(condition: Boolean, detail: => String): Unit =
-      if (!condition) throw new Unreplayable(HiddenPairEvidenceMismatch, detail)
-
-    val target  = HiddenMvRetirement.target(spark, meta)
-    val pair    = target.pair
-    val version = long(row, "mv_version").get
-    val parent  = DeltaLog.forTable(spark, new Path(pair.parent.path)).getSnapshotAt(version)
-    prove(
-      parent.metadata.id == pair.parent.tableId &&
-        parent.metadata.configuration.get(ReservedCreate.PairKey).contains(pair.token),
-      "The recorded parent version does not belong to its registered pair"
-    )
-    val token = parent.metadata.configuration.getOrElse(
-      ReservedCreate.ConsumedKey,
-      throw new Unreplayable(HiddenPairEvidenceMismatch, "The recorded parent version names no consumed child")
-    )
-    prove(
-      !current || meta.properties.get(ReservedCreate.ConsumedKey).contains(token),
-      "The current parent consumption token differs from its published state"
-    )
-    val consumed = ReservedCreate.recoverConsumption(
-      spark,
-      pair,
-      token,
-      childVersion =>
-        unreadable(spark, target.name.unquotedString, pair.child.path, pair.child.tableId, childVersion, input = true)
-          .foreach { case (code, why) => throw new Unreplayable(code, why) }
-    )
-    val journal = ReservedCreate.recoverInput(spark, pair, consumed.input).getOrElse {
-      throw new Unreplayable(HiddenPairEvidenceMismatch, "The consumed child has no input journal")
-    }
-    val cut   = CdfCreateSnapshots.fromJournal(journal.sourceCut, journal.schemas)
-    val clock = row.path("evaluation_clock").path("micros")
-    prove(
-      version == journal.parentVersion + 1L && clock.isIntegralNumber && clock.canConvertToLong &&
-        clock.asLong() == journal.clockMicros,
-      "The parent version or evaluation clock differs from the consumed child's input journal"
-    )
-    val recorded = sources(row).map { source =>
-      (
-        text(source, "name").get,
-        normalize(text(source, "path").get),
-        text(source, "table_id").get,
-        long(source, "version").get
-      )
-    }
-    prove(
-      recorded.size == cut.sources.size &&
-        recorded.toSet == cut.sources.map(s => (s.name, normalize(s.dataPath), s.tableId, s.version)).toSet,
-      "The parent source snapshots differ from the consumed child's input journal"
-    )
-    val split = ClockFreeCore.split(spark, meta.querySql, replay.query).getOrElse {
-      throw new Unreplayable(HiddenPairEvidenceMismatch, "The parent query no longer has its recorded clock-free core")
-    }
-    (
-      cut.initialRows(spark, split.core),
-      HiddenMvTarget.verificationRows(spark, target, consumed.childVersion),
-      HiddenCoreVerification(target.name.unquotedString, pair.child.tableId, consumed.childVersion)
-    )
   }
 
   /** Why the view's table may no longer hold the rows refresh `refreshId` committed at the version the catalog
