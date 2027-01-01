@@ -37,6 +37,22 @@ class SessionSettingsInStagesSpec extends IvmParitySpecBase("session-settings-in
     }
   }
 
+  it("asks for a key filter of whole blocks, which a split-block filter needs to merge") {
+    def bits(wanted: Long): Long =
+      KeyFilter
+        .aggregate(spark.sessionState.conf, new XxHash64(Seq(Literal(1L))), Some(3000000L), Some(wanted))
+        .numBitsExpression
+        .eval()
+        .asInstanceOf[Number]
+        .longValue
+    bits(21897846L) shouldBe 21897984L
+    bits(21897984L) shouldBe 21897984L
+    bits(1L) shouldBe KeyFilter.BlockBits
+    // A limit that is not a whole number of blocks is rounded down to them, and one under a block is kept.
+    under(limit -> "1000")(bits(21897846L) shouldBe 768L)
+    under(limit -> "100")(bits(21897846L) shouldBe 100L)
+  }
+
   Seq("true", "false").foreach { aqe =>
     it(s"merges a filter's two stages under a session that changes its size limit (adaptive $aqe)") {
       under(limit -> "1024", adaptive -> aqe) {
