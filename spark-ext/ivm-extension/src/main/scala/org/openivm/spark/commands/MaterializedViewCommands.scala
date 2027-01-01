@@ -1699,7 +1699,7 @@ private[commands] object MvCommandHelper {
     import org.apache.spark.sql.catalyst.plans.logical.LocalRelation
     val name   = s"global_temp.`${view.replace("`", "``")}`"
     val cached = spark.table(name)
-    val rows   = org.apache.spark.sql.openivm.SparkSessionAccess.withSessionSettings(spark) {
+    val rows = org.apache.spark.sql.openivm.SparkSessionAccess.withSessionSettings(spark) {
       cached.queryExecution.toRdd.map(_.copy()).collect()
     }
     val bytes = rows.iterator.map {
@@ -11611,7 +11611,8 @@ case class RefreshMaterializedViewCommand(
       val readsCdf = meta.refreshType != RefreshTypeCode.FullRefresh ||
         (!forcedFull && !initializingPolicy && (meta.properties.contains(RollingSetAppend.Property) ||
           meta.properties.contains(RangeAggregateState.Property) ||
-          (meta.sourceTables.size == 1 && FeatureGate.liveConf(spark)
+          (meta.sourceTables.size == 1 && FeatureGate
+            .liveConf(spark)
             .getBoolean(AppendOnlyProjection.EnabledKey, false))))
       // Even a single-source child binds its parent's public projection at the consumed
       // watermark during SQL rewriting. That version can be old while the first change is fresh.
@@ -12810,7 +12811,8 @@ case class RefreshMaterializedViewCommand(
               if (LogInputs.isLogInput(log))
                 LogInputs.changes(spark, log, batch.startVersionExclusive, batch.endVersionInclusive)
               else
-                DeltaPaths.reader(spark)
+                DeltaPaths
+                  .reader(spark)
                   .option("readChangeFeed", "true")
                   .option("startingVersion", batch.startVersionExclusive + 1L)
                   .option("endingVersion", batch.endVersionInclusive)
@@ -14112,7 +14114,8 @@ case class RefreshMaterializedViewCommand(
               }
             } else {
               output.write {
-                DeltaPaths.writer(update.rows)
+                DeltaPaths
+                  .writer(update.rows)
                   .mode("overwrite")
                   .option("replaceWhere", "true")
                   .option(
@@ -15847,10 +15850,12 @@ case class RefreshMaterializedViewCommand(
             def anyDeltaRows: Boolean = {
               val useStageStats =
                 nettedImages.isEmpty && propagation.requiresDmlInterception && preparedSourceAdvance.isEmpty &&
-                  layoutBatches.isEmpty && FeatureGate.liveConf(spark).getBoolean(
-                    "spark.openivm.refresh.stagedRowPresence.enabled",
-                    false
-                  )
+                  layoutBatches.isEmpty && FeatureGate
+                    .liveConf(spark)
+                    .getBoolean(
+                      "spark.openivm.refresh.stagedRowPresence.enabled",
+                      false
+                    )
               val unresolved = Vector.newBuilder[String]
               val knownPresent = useStageStats && meta.sourceTables.exists { qualTable =>
                 StagingDeltaView.sourceHasRowsFromStats(spark, byTable.getOrElse(qualTable, Seq.empty)) match {
@@ -16714,10 +16719,12 @@ case class RefreshMaterializedViewCommand(
               val qOrder   = qlogOrder.getAndIncrement()
               val traceAction =
                 if (
-                  FeatureGate.liveConf(spark).getBoolean(
-                    org.openivm.spark.telemetry.BoundedTelemetryQueue.EnabledKey,
-                    false
-                  )
+                  FeatureGate
+                    .liveConf(spark)
+                    .getBoolean(
+                      org.openivm.spark.telemetry.BoundedTelemetryQueue.EnabledKey,
+                      false
+                    )
                 )
                   Some(s"$refreshId/$qOrder/0/statement")
                 else None
@@ -17114,10 +17121,12 @@ case class RefreshMaterializedViewCommand(
                         // only in the physical projection. Staged consumers still need both signs.
                         if (
                           source.lineage.nonEmpty && (signedLookupCascade ||
-                            (isCdf && FeatureGate.liveConf(spark).getBoolean(
-                              NestedLeftJoinAffectedKeys.PhysicalKeysEnabled,
-                              false
-                            )))
+                            (isCdf && FeatureGate
+                              .liveConf(spark)
+                              .getBoolean(
+                                NestedLeftJoinAffectedKeys.PhysicalKeysEnabled,
+                                false
+                              )))
                         )
                           meta.properties
                             .get(SparkExpressionPrepass.RestoredInitialLoadProperty)
@@ -17664,10 +17673,12 @@ case class RefreshMaterializedViewCommand(
               // company-recompute. `None` (e.g. schema mismatch) falls back to the
               // general program. stmt[0] still runs, so cascade view-deltas are intact.
               val bagProjection = rewritten.statements.exists(SparkRefreshRewriter.isSimpleProjectionDeleteMerge)
-              val reusePositiveBag = bagProjection && FeatureGate.liveConf(spark).getBoolean(
-                "spark.openivm.refresh.reusePositiveProjection.enabled",
-                true
-              )
+              val reusePositiveBag = bagProjection && FeatureGate
+                .liveConf(spark)
+                .getBoolean(
+                  "spark.openivm.refresh.reusePositiveProjection.enabled",
+                  true
+                )
               val insertOnlyInsertSql: Option[String] =
                 if (
                   batchHasReplace || batchTouchesOuterNullableSource || hasNonAppendRowsHere ||
@@ -17730,9 +17741,7 @@ case class RefreshMaterializedViewCommand(
                     val columns  = schema.fieldNames.toSeq
                     val targets  = Seq(sqlIdent(mergeTargetId), s"delta.${quoteCol(meta.location)}")
                     val delta =
-                      fusedView.fold(DeltaPaths.reader(spark).load(viewDeltaPath))(v =>
-                        spark.table(s"global_temp.$v")
-                      )
+                      fusedView.fold(DeltaPaths.reader(spark).load(viewDeltaPath))(v => spark.table(s"global_temp.$v"))
                     // A NULL weight marks a key to recompute, not a row (hasNonAppendSimpleProjectionRows).
                     if (
                       SparkRefreshRewriter.fuseKeyedReplacement(delete, insert, targets, columns, resolver).isEmpty ||
@@ -18227,9 +18236,11 @@ case class RefreshMaterializedViewCommand(
                     .filter(plan => plan.repair.isDefined || !insertOnlyAggregate)
                 else None
 
-              val allowKeyedMaxBy = FeatureGate.liveConf(spark)
+              val allowKeyedMaxBy = FeatureGate
+                .liveConf(spark)
                 .getBoolean(SharedMaxByAggregateRule.KeyedRecomputeEnabledKey, true)
-              val allowStoredMaxBy = FeatureGate.liveConf(spark)
+              val allowStoredMaxBy = FeatureGate
+                .liveConf(spark)
                 .getBoolean(SharedMaxByAggregateRule.StoredWinnersEnabledKey, true)
               val keyedMaxBy =
                 if (allowKeyedMaxBy || allowStoredMaxBy) {
@@ -18270,7 +18281,8 @@ case class RefreshMaterializedViewCommand(
                                 winnerState
                                   .map(_._1)
                                   .getOrElse(
-                                    DeltaPaths.reader(spark)
+                                    DeltaPaths
+                                      .reader(spark)
                                       .option("versionAsOf", preApplyVersion.toString)
                                       .load(meta.location)
                                   )
@@ -18932,7 +18944,8 @@ case class RefreshMaterializedViewCommand(
                         if (compact.isDefined) profile.appendStep("window_interval_grid", "", 0L)
                         // One overwrite stands in for the window's delete and insert.
                         finalAt(idx) {
-                          DeltaPaths.writer(compact.map(_.rows).getOrElse(original))
+                          DeltaPaths
+                            .writer(compact.map(_.rows).getOrElse(original))
                             .mode("overwrite")
                             .option("replaceWhere", "true")
                             .option(
@@ -19129,7 +19142,7 @@ case class RefreshMaterializedViewCommand(
                         computed.where(predicate).select(stored.fieldNames.toSeq.map(c => col(quoteCol(c))): _*)
                       withPlanTimeBroadcastDisabled {
                         LocatedReplace.hold(spark, meta.location, 0L)(_.where(predicate)) {
-                          case None                                                      => outcome = "target"
+                          case None                                                       => outcome = "target"
                           case Some(held) if !held.matches(spark.emptyDataFrame, current) => outcome = "types"
                           case Some(held) =>
                             WindowRankOne.withStagedChanges(current) { rows =>
@@ -19725,7 +19738,8 @@ case class RefreshMaterializedViewCommand(
                     // The staged old/new rows are the exact signed replacement.
                     // The count cleanup below can invalidate this if it deletes additional rows.
                     exactStagedPublicCascade = publicRowsVersionBeforeRefresh.nonEmpty &&
-                      FeatureGate.liveConf(spark)
+                      FeatureGate
+                        .liveConf(spark)
                         .getBoolean("spark.openivm.refresh.reuseSignedGroupCascade.enabled", false)
                     profile.appendStep("signed_group_apply", "", 0L)
                     if (nativeSnapshots.nonEmpty || signedCurrentSnapshots.nonEmpty)
@@ -22949,7 +22963,8 @@ case class RefreshMaterializedViewCommand(
           val t0               = System.nanoTime()
           var triggerSucceeded = false
           try {
-            DeltaPaths.writer(spark.sql(s"SELECT * FROM ${sqlIdent(name)} WHERE 1 = 0"))
+            DeltaPaths
+              .writer(spark.sql(s"SELECT * FROM ${sqlIdent(name)} WHERE 1 = 0"))
               .mode("overwrite")
               .save(triggerPath)
             triggerSucceeded = true
