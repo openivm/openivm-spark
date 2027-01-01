@@ -17590,7 +17590,9 @@ case class RefreshMaterializedViewCommand(
                             withSessionConf(spark, targetMerge) {
                               ClusteredReplaceAll
                                 .parse(spark, bound)
-                                .fold(TempViewSql.execute(spark, bound))(_.run(spark))
+                                .map(_.run(spark))
+                                .orElse(StagedReplaceWhere.run(spark, bound))
+                                .getOrElse(TempViewSql.execute(spark, bound))
                             }
                           val counted = CommandConcurrencyInjection.watchesLaterTargetWrites && writesTarget(sql)
                           if (counted && targetWritesExecuted > 0)
