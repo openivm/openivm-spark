@@ -326,6 +326,7 @@ private[commands] object PublishedTable {
             expectedTableId = Some(if (retake) head.metadata.id else props(Destination))
           )
       }
+      if (retake && declaration.exists(_.ifNotExists) && !props.contains(InitialCut)) return
       val previous = if (attached && !retake) state(Cut).toLong else -1L
       require(previous <= source.version, "Published cut is ahead of the restored view")
       if (!creating || !attached || retake || previous != source.version) {
@@ -392,6 +393,10 @@ private[commands] object PublishedTable {
         requireExists = true,
         expectedTableId = Some(meta.properties(Destination))
       )
+      if (replaces(props) && props.contains(InitialCut)) {
+        MvCatalog.updateProperties(spark, meta.name, meta.properties - InitialCut)
+        OpenIvmStateSync.backupNow(spark)
+      }
     }
   }
 

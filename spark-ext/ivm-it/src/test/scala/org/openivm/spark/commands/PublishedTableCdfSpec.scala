@@ -279,6 +279,12 @@ class PublishedTableCdfSpec extends IvmParitySpecBase("published-table") with Cd
         head(out).version shouldBe initial.version
         assertMvCorrect(out, foreign)
       } else {
+        if (mode == "race")
+          intercept[IllegalStateException] {
+            CommandConcurrencyInjection.withPublicationPoint(committed =>
+              if (!committed) throw new IllegalStateException("first publication interrupted")
+            )(sql(ddl))
+          }.getMessage should include("first publication interrupted")
         sql(ddl)
         head(out).version shouldBe initial.version + 1
         head(out).metadata.id shouldBe initial.metadata.id
@@ -306,14 +312,19 @@ class PublishedTableCdfSpec extends IvmParitySpecBase("published-table") with Cd
                   .format("delta")
                   .mode("append")
                   .save(rebuilt.deltaLog.dataPath.toString)
-            )(sql(ddl))
+            )(refreshMv(view))
           }.getMessage should include("target changed before commit")
           head(out).version shouldBe rebuilt.version + 1
           head(out).metadata.configuration shouldBe rebuilt.metadata.configuration
           assertMvCorrect(out, s"$foreign UNION ALL SELECT 'raced'")
         }
-        val before = head(out)
-        if (mode == "refresh" || mode == "overwrite") refreshMv(view) else sql(ddl)
+        val before      = head(out)
+        val beforeFiles = spark.table(out).inputFiles.toSet
+        sql(ddl)
+        head(out).version shouldBe before.version
+        spark.table(out).inputFiles.toSet shouldBe beforeFiles
+        assertMvCorrect(out, if (mode == "race") s"$foreign UNION ALL SELECT 'raced'" else foreign)
+        refreshMv(view)
         val published = head(out)
         published.version shouldBe before.version + 1
         published.metadata.id shouldBe rebuilt.metadata.id
