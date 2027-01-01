@@ -3775,7 +3775,8 @@ For a scalar `COUNT(*)` or `COUNT(column)` over an unchanged Delta input or an i
 instead subtract the counts of rows that left the clock window and add the counts of rows that
 entered. The window must directly compare date or timestamp columns with clock bounds. Additional
 boolean filters built from columns, literals, comparisons and null tests stay on both boundary reads
-and on the source change images. The
+and on the source change images. A bound may put the clock on either side of the comparison;
+the signed read preserves whether that edge is inclusive or exclusive. The
 `clock_window_signed_aggregate` profile step identifies this path. It also handles `SUM` of a
 `TINYINT`, `SMALLINT`, or `INT` column when the same result includes its `COUNT(column)` and
 the counts bound every possible partial sum within `BIGINT`. When exactly one source has a verified change feed,
@@ -3791,6 +3792,33 @@ the changed input. Changes to both sides leave the ordinary clock-window path in
 whether a group still exists; a non-empty group can have `COUNT(value) = 0` and `SUM(value) IS NULL`.
 Spark groups the stored and edge aggregates together, including NULL keys; the driver does not
 collect the groups. The same source, target-proof and integral-sum restrictions apply.
+
+Sliding the edges alone is not exact when the clock changes retained output values. For example,
+each retained non-null `DATEDIFF(CURRENT_DATE(), event_day)` increases by one at the next day.
+For a three-day running count with one event per day, advancing a moving floor changes the two
+retained counts from `2, 3` to `1, 2`, as well as dropping the oldest row and adding the newest.
+These cases keep the exact recompute; a fixed-floor prefix ending at the clock can still add new
+days without changing earlier outputs.
+
+When the clock only affects a thin layer above a clock-free join and aggregate,
+define that core as a separate materialized view and refresh it before its clocked consumer:
+
+```sql
+CREATE MATERIALIZED VIEW event_core REFRESH POLICY INCREMENTAL STRICT AS
+SELECT f.kind, COUNT(*) AS n
+FROM event_fact f JOIN event_mapping m ON f.id = m.id
+GROUP BY f.kind;
+
+CREATE MATERIALIZED VIEW event_status REFRESH POLICY INCREMENTAL STRICT AS
+SELECT kind, n, as_of FROM event_core
+CROSS JOIN (SELECT CURRENT_TIMESTAMP() AS as_of) clock;
+```
+
+The core uses its normal incremental plan; without input changes it does not rewrite its rows.
+The consumer reads the stored core, not its base tables. This still rewrites each output row
+when its stored `as_of` changes. Both definitions must qualify independently under `INCREMENTAL
+STRICT`; the core can still count as a lookup for the consumer and must fit its lookup limit.
+The two views have independent refresh and publication lifecycles.
 
 A region leaves every other stored row as it was, so a wrong one, left by a defect or a write
 OpenIVM did not make, would stay. `CREATE` and each refresh, a whole recompute included, record, in
