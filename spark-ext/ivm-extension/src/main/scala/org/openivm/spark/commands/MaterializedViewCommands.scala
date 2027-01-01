@@ -8303,8 +8303,10 @@ case class CreateMaterializedViewCommand(
             val clockWindowRows = clocked
               .filter(p => !reusedDeltaPath && recovering.isEmpty && p.plan.isInstanceOf[ClockWindow.Recompute])
               .filter(_ => FeatureGate.clockWindowRegionProofEnabled(spark))
-              .flatMap(_.state.get(ClockedCdf.Property))
-              .flatMap(ExactTextCdf.clockWindowRows(spark, meta, writtenDataTableId.get, version, _))
+              .flatMap(p => p.state.get(ClockedCdf.Property).map(_ -> p.definition))
+              .flatMap { case (clock, definition) =>
+                ExactTextCdf.clockWindowRows(spark, meta, writtenDataTableId.get, version, clock, definition)
+              }
             val builtMeta = meta.copy(
               lastVersion = version,
               properties = committed ++ kindPublic ++ signedKindSources.map { case (source, backing) =>
@@ -12944,7 +12946,7 @@ case class RefreshMaterializedViewCommand(
       var statementClock           = Option.empty[StatementClockProjection.Proof]
       var rewrittenClock           = Option.empty[ForwardedClock.Stamp]
       var clockedTextWindow        = Option.empty[ExactTextCdf.ClockedWindow]
-      var clockWindowState         = Option.empty[String]
+      var clockWindowState         = Option.empty[(String, Option[LogicalPlan])]
       var calendarSet              = Option.empty[RollingSetAppend.Plan]
       var runningWindowStateUpdate = Option.empty[RunningWindowStateCache.Update]
       var groupedWindowStateUpdate = Option.empty[GroupedWindowStatePlan.Refresh]
@@ -13054,9 +13056,9 @@ case class RefreshMaterializedViewCommand(
         )
           policyBaselineProperties += RefreshPolicyTransition.WrapperVersionKey -> dataVersion.toString
         // This version holds the clock-window view's rows at the instant the refresh records, for the next one (#597).
-        clockWindowState.foreach { clock =>
+        clockWindowState.foreach { case (clock, definition) =>
           policyBaselineProperties ++=
-            ExactTextCdf.clockWindowRows(spark, meta, dataSnapshot.metadata.id, dataVersion, clock)
+            ExactTextCdf.clockWindowRows(spark, meta, dataSnapshot.metadata.id, dataVersion, clock, definition)
         }
         val snapshotMeta = cleanupMeta.copy(properties =
           fullSourceSnapshot.fold(
@@ -13802,10 +13804,10 @@ case class RefreshMaterializedViewCommand(
         else None
 
       // A clock-window view's clocked state, at whose instant the rows its program writes are its definition's (#597).
-      def clockWindowClock: Option[String] =
+      def clockWindowClock: Option[(String, Option[LogicalPlan])] =
         clockedProgram
           .filter(p => p.plan.isInstanceOf[ClockWindow.Recompute] && FeatureGate.clockWindowRegionProofEnabled(spark))
-          .flatMap(_.state.get(ClockedCdf.Property))
+          .flatMap(p => p.state.get(ClockedCdf.Property).map(_ -> p.definition))
 
       def executeFull(reason: String): Seq[Row] = {
         // This recompute would read an advance's pinned sources at their previous versions while the advance publishes

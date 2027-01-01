@@ -140,6 +140,27 @@ abstract class ClockWindowRegionProofCases(prefix: String, sourceOptions: String
     reused(refreshed(view, query, hours(6)))
   }
 
+  // A subscription's own scope refuses a redefined catalog view.
+  if (sourceOptions.isEmpty)
+    Seq("an input", "nothing", "the clock").foreach { change =>
+      it(s"compares every row once after a catalog view it reads is redefined and $change changes") {
+        val name        = s"${prefix}_cat_${change.takeRight(5).replace(" ", "")}"
+        val (src, view) = (s"${name}_ev", s"${name}_mv")
+        val query       = seed(src).replace(s"FROM $src", s"FROM ${name}_v")
+        spark.sql(s"CREATE VIEW ${name}_v AS SELECT * FROM $src")
+        created(view, query)
+        reused(refreshed(view, query, hours(1)))
+        // The same definition again keeps the proof.
+        spark.sql(s"CREATE OR REPLACE VIEW ${name}_v AS SELECT * FROM $src")
+        reused(refreshed(view, query, hours(2)))
+        // No region reaches b, which the new definition leaves out.
+        spark.sql(s"ALTER VIEW ${name}_v AS SELECT * FROM $src WHERE id <> 'b'")
+        if (change == "an input") sql(s"INSERT INTO $src VALUES ('g', ${ts(hours(1.5))}, 'disk')")
+        val at = if (change == "the clock") hours(4) else hours(2)
+        whole(refreshed(view, query, at)) shouldBe unproven
+        reused(refreshed(view, query, hours(5)))
+      }
+    }
   it("compares every row once on a new build, then rewrites only regions again, unless switched off") {
     val (src, view) = (s"${prefix}_build_ev", s"${prefix}_build")
     val query       = seed(src)
