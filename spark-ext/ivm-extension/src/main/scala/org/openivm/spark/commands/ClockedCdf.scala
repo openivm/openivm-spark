@@ -797,21 +797,20 @@ private[commands] object ClockedCdf {
   private val SavedSignature = """([0-9][0-9A-Za-z.+_-]*):(?:effective:)?[a-f0-9]{64}:([a-f0-9]{64})""".r
 
   private def checkedInstant(properties: Map[String, String], signature: String): Instant = {
-    def invalid = new OpenIvmInputSignatureException("The saved input signature is missing or invalid.")
-    val saved   = properties.getOrElse(Property, throw invalid)
-    val instant = Try(readInstant(saved)).getOrElse(throw invalid)
+    def refuse(reason: String): Nothing = throw new OpenIvmInputSignatureException(reason)
+    def invalid: Nothing                = refuse("The saved input signature is missing or invalid.")
+    val saved                           = properties.getOrElse(Property, invalid)
+    val instant                         = Try(readInstant(saved)).getOrElse(invalid)
     if (saved != s"$instant|$signature") {
       val current = signature.takeWhile(_ != ':')
-      val reason = saved.stripPrefix(s"$instant|") match {
+      saved.stripPrefix(s"$instant|") match {
         case SavedSignature(_, query) if !signature.endsWith(s":$query") =>
-          "The input subscription query changed."
+          refuse("The input subscription query changed.")
         case SavedSignature(writer, _) if writer != current =>
-          s"The input subscription was recorded on Spark $writer; the current runtime is Spark $current."
-        case SavedSignature(_, _) =>
-          s"The input subscription SQL settings changed on Spark $current."
-        case _ => throw invalid
+          refuse(s"The input subscription was recorded on Spark $writer; the current runtime is Spark $current.")
+        case SavedSignature(_, _) => refuse(s"The input subscription SQL settings changed on Spark $current.")
+        case _                    => invalid
       }
-      throw new OpenIvmInputSignatureException(reason)
     }
     instant
   }
@@ -830,10 +829,10 @@ private[commands] object ClockedCdf {
     val query    = RewriteLineage.sha256Utf8(sql)
     val recorded = registered.flatMap(_.get(Property))
     val legacy   = recorded.exists(_.dropWhile(_ != '|').matches("""\|[^:]+:[a-f0-9]{64}:[a-f0-9]{64}"""))
-    val candidates =
-      FullSourceSnapshot.clockSettings(spark, clockPlan, scopePlan, legacy).map { case (clock, scope, lenient) =>
-        Settings(s"$clock:$query", scope, lenient)
-      }
+    val settings = FullSourceSnapshot.clockSettings(spark, clockPlan, scopePlan, legacy)
+    val candidates = settings.map { case (clock, scope, lenient) =>
+      Settings(s"$clock:$query", scope, lenient)
+    }
     val live = candidates.next()
     recorded
       .filter(saved => saved.endsWith(s":$query") && saved.contains(s"|${spark.version}:"))

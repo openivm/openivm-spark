@@ -11746,27 +11746,19 @@ case class RefreshMaterializedViewCommand(
             version
           }
 
-      // Neither a quiet source nor cancelling input images prove that retained rows still represent
-      // the defining query. Decide before any of those exits can acknowledge a cut.
+      // Check retained rows before quiet or cancelling inputs can acknowledge the cut.
       val lenientCdf = lenientFileReads && propagation.mode == ChangeFeedMode.Cdf
-      // An idle CDF check reads no input files. Cursor repairs and nonempty cuts still require strict reads.
-      lazy val settingsDrift = WindowPartitionKeys.driftedSettings(
-        spark,
-        meta.properties,
-        scopeQuery,
-        idleCdf = lenientCdf && preparedSourceAdvance.isEmpty &&
-          changeBatches.isEmpty && stateLag.isEmpty && !clocked
-      )
-      val checksBaseline = !initializingPolicy && !forcedFull && !clocked &&
+      val idleCdf = lenientCdf && preparedSourceAdvance.isEmpty && changeBatches.isEmpty && stateLag.isEmpty && !clocked
+      lazy val settingsDrift = WindowPartitionKeys.driftedSettings(spark, meta, scopeQuery, idleCdf)
+      val sqlSettingsChanged = !initializingPolicy && !forcedFull && !clocked &&
         meta.refreshType != RefreshTypeCode.FullRefresh && meta.refreshType != RefreshTypeCode.Static &&
-        meta.refreshType != RefreshTypeCode.ClockWindowRecompute
-      val sqlSettingsChanged = checksBaseline &&
+        meta.refreshType != RefreshTypeCode.ClockWindowRecompute &&
         (!WindowPartitionKeys.SettingsKeys.exists(meta.properties.contains) || settingsDrift.nonEmpty)
-      if (sqlSettingsChanged && lenientCdf) refuseLenientFileReads()
-      if (
-        sqlSettingsChanged && (meta.refreshPolicy == RefreshPolicy.IncrementalStrict || preparedSourceAdvance.nonEmpty)
-      )
-        checkSqlSettings(WindowPartitionKeys.requireSettings(spark, meta, scopeQuery))
+      if (sqlSettingsChanged) {
+        if (lenientCdf) refuseLenientFileReads()
+        if (meta.refreshPolicy == RefreshPolicy.IncrementalStrict || preparedSourceAdvance.nonEmpty)
+          checkSqlSettings(WindowPartitionKeys.requireSettings(spark, meta, scopeQuery))
+      }
 
       // Defensive backstop: the cheap existence probe above and the full collect
       // can diverge if another refresh consumes the same rows before we collect.
@@ -12134,29 +12126,20 @@ case class RefreshMaterializedViewCommand(
               else
                 try
                   profile.timeObservedStep("cdf_commit_classify", s"source=$source") {
+                    import CdfCreateSnapshots.trackedAtCreate
                     val raw = classifyCommits(source, startVersion)
-                    if (
-                      raw == BatchVerdict.Replace && meta.refreshPolicy == RefreshPolicy.IncrementalStrict &&
-                      readsCdf && stateLag.isEmpty && !upstreamBySource.contains(source) &&
-                      !connectedReplacements
-                        .contains(source) && !DeltaInputs.recordedPolicies(meta).get(source).exists(_.skip) &&
-                      acknowledgedCursors.get(source).contains(startVersion) && batches.size == 1 &&
-                      cdfNeedsAvailability.contains(batches.head)
-                    ) {
-                      feedEnds
-                        .get(source)
-                        .filter { end =>
-                          end.version == batches.head.endVersionInclusive &&
-                          CdfCreateSnapshots.trackedAtCreate(
-                            meta.properties,
-                            source,
-                            end.deltaLog.dataPath.toString,
-                            end.metadata.id,
-                            startVersion
-                          )
-                        }
-                        .fold(raw)(DeltaCommitClassifier.checkedOverwrite(_, startVersion))
-                    } else raw
+                    val checked = for {
+                      end <- feedEnds.get(source)
+                      if raw == BatchVerdict.Replace && meta.refreshPolicy == RefreshPolicy.IncrementalStrict
+                      if readsCdf && stateLag.isEmpty && !upstreamBySource.contains(source)
+                      if !connectedReplacements.contains(source)
+                      if !DeltaInputs.recordedPolicies(meta).get(source).exists(_.skip)
+                      if acknowledgedCursors.get(source).contains(startVersion) && batches.size == 1
+                      if cdfNeedsAvailability.contains(batches.head) && end.version == batches.head.endVersionInclusive
+                      path = end.deltaLog.dataPath.toString
+                      if trackedAtCreate(meta.properties, source, path, end.metadata.id, startVersion)
+                    } yield DeltaCommitClassifier.checkedOverwrite(end, startVersion)
+                    checked.getOrElse(raw)
                   }
                 catch {
                   case _: Throwable =>
@@ -12217,8 +12200,8 @@ case class RefreshMaterializedViewCommand(
           }
         }
       val sourcesOnlyConsume =
-        !initializingPolicy && !forcedFull && !sqlSettingsChanged && stateLag.isEmpty && layoutBatches.isEmpty && wrapperResets.isEmpty &&
-          meta.refreshType != RefreshTypeCode.FullRefresh &&
+        !initializingPolicy && !forcedFull && stateLag.isEmpty && layoutBatches.isEmpty && wrapperResets.isEmpty &&
+          meta.refreshType != RefreshTypeCode.FullRefresh && !sqlSettingsChanged &&
           cdfChangeBatches.size == changeBatches.size &&
           cdfChangeBatches.nonEmpty
       val canConsumeCdfWithoutWrite = sourcesOnlyConsume && !clocked
