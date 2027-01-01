@@ -37,8 +37,9 @@ private[commands] object StrictGroupedLoadStop {
     )
     spark.sql("INSERT INTO default.sgr_source VALUES (1,1,1,9),(1,1,9,1),(2,NULL,2,7)")
     OpenIvmStateSync.backupNow(spark)
-    CreateRecoveryProof.withPublicationHook { (_, promoted) =>
-      if (!promoted) Runtime.getRuntime.halt(73)
+    CreateRecoveryProof.withPublicationHook { (path, promoted) =>
+      if (!promoted && Set("_openivm-backed-create-v1", "_openivm-direct-create-v1")(path.getName))
+        Runtime.getRuntime.halt(73)
     }(spark.sql(ddl).collect())
   }
 }
