@@ -7,6 +7,92 @@ class DerivedTextCdfSpec extends IvmParitySpecBase("derived-text-cdf") with CdfM
   override protected def extraSparkConf: Map[String, String] =
     Map(FeatureGate.StateSyncAsyncEnabledKey -> "false")
 
+  it("keeps invalid window keys on the catch-up after a stopped refresh") {
+    val hash    = "0123456789abcdef0123456789abcdef"
+    val key     = "concat(element_at(k,'tag'),'x')"
+    val query   = s"SELECT id, $key AS k, ROW_NUMBER() OVER (PARTITION BY $key ORDER BY id) AS rn FROM dtc_w_input"
+    val refresh = s"REFRESH MATERIALIZED VIEW dtc_w_view EXPECT QUERY HASH '$hash' IF EXISTS"
+    sql(
+      "CREATE TABLE dtc_w_input (id INT, k MAP<STRING,STRING>) USING DELTA " +
+        "TBLPROPERTIES ('delta.enableChangeDataFeed'='true','openivm.skipChangeCommits'='true')"
+    )
+    sql("INSERT INTO dtc_w_input VALUES (1,map('tag',CAST(X'80' AS STRING))),(2,map('tag',CAST(X'EFBFBD' AS STRING)))")
+    sql(
+      s"CREATE MATERIALIZED VIEW dtc_w_view TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}'='$hash') " +
+        s"REFRESH POLICY INCREMENTAL STRICT AS $query"
+    )
+    sql("INSERT INTO dtc_w_input VALUES (3,NULL)")
+    val stopped = intercept[Exception] {
+      CommandConcurrencyInjection.withBeforeRefreshFinalize(throw new IllegalStateException("dtc_w_stop")) {
+        sql(refresh).collect()
+      }
+    }
+    Iterator.iterate[Throwable](stopped)(_.getCause).takeWhile(_ != null).map(_.getMessage).toList should contain(
+      "dtc_w_stop"
+    )
+    sql("INSERT INTO dtc_w_input VALUES (4,map('tag',CAST(X'80' AS STRING)))")
+    sql(refresh).head().getAs[String]("outcome") shouldBe "incremental_executed"
+    val got  = sql("SELECT id, hex(CAST(k AS BINARY)), rn FROM dtc_w_view")
+    val want = sql(s"SELECT id, hex(CAST(k AS BINARY)), rn FROM ($query)")
+    got.exceptAll(want).count() shouldBe 0L
+    want.exceptAll(got).count() shouldBe 0L
+  }
+
+  it("retracts only the changed invalid-byte peer in a mixed-policy left join") {
+    val hash = "0123456789abcdef0123456789abcdef"
+    val query = "SELECT concat(f.k,'x') AS k, f.id, d.id AS peer FROM dtc_j_fact f " +
+      "LEFT JOIN dtc_j_dim d ON concat(f.k,'x') = concat(d.k,'x')"
+    sql(
+      "CREATE TABLE dtc_j_fact (id INT, k STRING, unused INT) USING DELTA " +
+        "TBLPROPERTIES ('delta.enableChangeDataFeed'='true','openivm.skipChangeCommits'='true')"
+    )
+    sql(
+      "CREATE TABLE dtc_j_dim (id INT, k STRING) USING DELTA " +
+        "TBLPROPERTIES ('delta.enableChangeDataFeed'='true','openivm.skipChangeCommits'='false')"
+    )
+    sql("INSERT INTO dtc_j_fact VALUES (700,CAST(X'80' AS STRING),0),(701,CAST(X'EFBFBD' AS STRING),0)")
+    sql(
+      "INSERT INTO dtc_j_dim VALUES (1,CAST(X'80' AS STRING)),(3,CAST(X'80' AS STRING)),(4,CAST(X'EFBFBD' AS STRING))"
+    )
+    sql(
+      s"CREATE MATERIALIZED VIEW dtc_j_view TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}'='$hash') " +
+        s"REFRESH POLICY INCREMENTAL STRICT AS $query"
+    )
+    sql("UPDATE dtc_j_fact SET unused=1 WHERE id=700")
+    sql("UPDATE dtc_j_dim SET k='a' WHERE id=1")
+    sql(s"REFRESH MATERIALIZED VIEW dtc_j_view EXPECT QUERY HASH '$hash' IF EXISTS")
+      .head()
+      .getAs[String]("outcome") shouldBe "incremental_executed"
+    val got  = sql("SELECT hex(CAST(k AS BINARY)), id, peer FROM dtc_j_view")
+    val want = sql(s"SELECT hex(CAST(k AS BINARY)), id, peer FROM ($query)")
+    got.exceptAll(want).count() shouldBe 0L
+    want.exceptAll(got).count() shouldBe 0L
+  }
+
+  it("keeps skipped-input aggregate keys distinct from replacement text") {
+    val hash  = "0123456789abcdef0123456789abcdef"
+    val key   = "concat(element_at(k,'tag'),'x')"
+    val query = s"SELECT $key AS k, COUNT(*) AS n, SUM(v) AS total FROM dtc_skip_input GROUP BY $key"
+    sql(
+      "CREATE TABLE dtc_skip_input (id INT, k MAP<STRING,STRING>, v BIGINT, unused INT) USING DELTA " +
+        "TBLPROPERTIES ('delta.enableChangeDataFeed'='true','openivm.skipChangeCommits'='true')"
+    )
+    sql("INSERT INTO dtc_skip_input VALUES (1,map('tag',CAST(X'EFBFBD' AS STRING)),2,0)")
+    sql(
+      s"CREATE MATERIALIZED VIEW dtc_skip_group TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}'='$hash') " +
+        s"REFRESH POLICY INCREMENTAL STRICT AS $query"
+    )
+    sql("UPDATE dtc_skip_input SET unused=1 WHERE id=1")
+    sql("INSERT INTO dtc_skip_input VALUES (2,map('tag',CAST(X'FF' AS STRING)),-2,0)")
+    sql(s"REFRESH MATERIALIZED VIEW dtc_skip_group EXPECT QUERY HASH '$hash' IF EXISTS")
+      .head()
+      .getAs[String]("outcome") shouldBe "incremental_executed"
+    val got  = sql("SELECT hex(CAST(k AS BINARY)), n, total FROM dtc_skip_group")
+    val want = sql(s"SELECT hex(CAST(k AS BINARY)), n, total FROM ($query)")
+    got.exceptAll(want).count() shouldBe 0L
+    want.exceptAll(got).count() shouldBe 0L
+  }
+
   it("publishes malformed text from an exact incremental backing refresh") {
     val hash = "0123456789abcdef0123456789abcdef"
     sql("CREATE TABLE dtc_pub_input(p BINARY) USING DELTA")
