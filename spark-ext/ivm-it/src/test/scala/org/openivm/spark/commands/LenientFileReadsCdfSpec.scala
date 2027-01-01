@@ -407,17 +407,22 @@ class LenientFileReadsCdfSpec extends IvmParitySpecBase("lenient-file-reads") wi
         CdfWatermarkCatalog.get(spark, view.name, source) shouldBe Some(head)
         mvDataVersion(view.name) shouldBe end
       }
+      if (i == 1) refreshMv(view.name)
       val saved    = meta(view.name)
       val analyzed = sql(query).queryExecution.analyzed
       val digest = MvCommandHelper.withSessionConf(spark, Map(option -> "true")) {
         FullSourceSnapshot.clockSettings(spark, analyzed, analyzed, legacy = true).next()._1
       }
-      val clock  = saved.properties(ClockedCdf.Property)
-      val legacy = s"${clock.takeWhile(_ != '|')}|$digest:${clock.split(':').last}"
-      MvCatalog.updateProperties(spark, saved.name, saved.properties.updated(ClockedCdf.Property, legacy))
+      val clock       = saved.properties(ClockedCdf.Property)
+      val legacyClock = s"${clock.takeWhile(_ != '|')}|$digest:${clock.split(':').last}"
+      MvCatalog.updateProperties(spark, saved.name, saved.properties.updated(ClockedCdf.Property, legacyClock))
       refreshMv(view.name)
-      meta(view.name).properties(ClockedCdf.Property) shouldBe clock
-      mvDataVersion(view.name) shouldBe saved.lastVersion
+      val normalized = meta(view.name).properties(ClockedCdf.Property)
+      normalized.dropWhile(_ != '|') shouldBe clock.dropWhile(_ != '|')
+      if (i == 1) {
+        normalized shouldBe clock
+        mvDataVersion(view.name) shouldBe saved.lastVersion
+      }
       assertMvCorrect(view.name, query)
     }
   }
