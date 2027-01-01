@@ -1,6 +1,7 @@
 package org.openivm.spark.commands
 
-import java.nio.file.{Files, NoSuchFileException, Paths}
+import java.io.IOException
+import java.nio.file.{Files, Paths}
 
 import org.apache.spark.sql.delta.Snapshot
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
@@ -482,7 +483,10 @@ class PublishedTableCdfSpec extends IvmParitySpecBase("published-table") with Cd
 
     val unreadable = Paths.get(FeatureGate.stateWarehouse(spark)).resolve("_openivm/mvs/pub791_unreadable/rocksdb")
     Files.createDirectories(unreadable)
-    try intercept[NoSuchFileException](sql(publish("pub791_unproven", right, body, replace)))
+    try
+      intercept[IOException](sql(publish("pub791_unproven", right, body, replace))).getMessage should include(
+        "Cannot read MV registration"
+      )
     finally { Files.delete(unreadable); Files.delete(unreadable.getParent) }
     head(right).version shouldBe beforeRight.version
 

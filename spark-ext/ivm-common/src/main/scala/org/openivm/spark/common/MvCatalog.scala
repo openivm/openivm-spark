@@ -1122,15 +1122,16 @@ private[common] object RocksDbMvCatalogBackend extends MvCatalogBackend {
   def generationUnregistered(spark: SparkSession, generation: String): Boolean = {
     OpenIvmStateSync.maybeRestore(spark)
     OpenIvmStatePaths.mvDbPathsForOwnershipProof(spark).forall { path =>
-      OpenIvmStateBarrier.withMetadataRead(path) {
+      val stored = OpenIvmStateBarrier.withMetadataRead(path) {
         OpenIvmRocksDBRegistry
           .read(spark, path, MetadataFamilies, None) { reader =>
             val stored = readMetadataFrom(reader)
             require(stored.nonEmpty || registration(reader.get).isEmpty, s"Incomplete MV registration at $path")
-            stored.forall(MvCatalog.hasDifferentGeneration(_, generation))
+            stored
           }
-          .getOrElse(throw new java.io.IOException(s"MV registration disappeared while checking $path"))
+          .getOrElse(throw new java.io.IOException(s"Cannot read MV registration at $path"))
       }
+      stored.forall(MvCatalog.hasDifferentGeneration(_, generation))
     }
   }
 
