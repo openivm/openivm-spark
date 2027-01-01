@@ -989,7 +989,25 @@ class CalendarKeyedCdfSpec extends IvmParitySpecBase("calendar-keyed") with CdfM
      |FROM detail o JOIN bounds b ON o.ref=b.ref
      |LEFT JOIN support s ON o.subject <=> s.subject""".stripMargin
     sql(s"CREATE MATERIALIZED VIEW $mv REFRESH POLICY INCREMENTAL STRICT AS $q")
-    val meta = MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(mv)).get
+    val meta     = MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(mv)).get
+    val schemas  = meta.sourceTables.map(n => n -> spark.table(n).schema).toMap
+    val captured = CdfCreateSnapshots.capture(spark, meta.sourceTables, schemas, Nil, sql(q).queryExecution.analyzed)
+    val source   = meta.sourceTables.head
+    val retained = captured.withInput(source, () => spark.table(source))
+    val clock    = meta.properties(ClockedCdf.Property)
+    val warmOnly = new ExactTextCdf.ClockedWindow(spark, meta, retained, clock, durableGroups = true)
+    val eligible = new ExactTextCdf.ClockedWindow(spark, meta, captured, clock, durableGroups = true)
+    val target   = DeltaLog.forTable(spark, new Path(meta.location)).update()
+    ExactTextCdf.forgetProofsForTesting()
+    warmOnly.warmKnown shouldBe false
+    warmOnly.remember(meta.lastVersion)
+    warmOnly.warmKnown shouldBe true
+    warmOnly.groupedEvidence(target) shouldBe None
+    eligible.known shouldBe true
+    eligible.warmKnown shouldBe false
+    eligible.groupedRecorded(target) shouldBe false
+    ExactTextCdf.forgetProofsForTesting()
+
     def recognized(query: String) = CalendarHistory
       .plan(spark, sql(query).queryExecution.analyzed, meta.sourceTables, java.time.Instant.now())
       .isDefined

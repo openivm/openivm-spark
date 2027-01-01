@@ -570,7 +570,7 @@ private[commands] object ClockedCdf {
       val checkGroups = proveGroups &&
         (batches.nonEmpty || !plan.unchanged(last) || plan.isInstanceOf[ClockWindow.Recompute])
       val textWindow = pinned.sources.exists(plan.textWindow) || checkGroups
-      val durableGroups = checkGroups && !plan.isInstanceOf[ClockWindow.Recompute] &&
+      val durableGroups = checkGroups && !plan.isInstanceOf[ClockWindow.Recompute] && pinned.emptySources.isEmpty &&
         !meta.properties.contains(DeltaSourcePolicy.Property) && proofQuery.isEmpty && agedNames.isEmpty
       var provedGroups = false
       if (textWindow && proofQuery.isEmpty) {
@@ -582,9 +582,10 @@ private[commands] object ClockedCdf {
           meta.properties(Property),
           durableGroups = durableGroups
         )
-        provedGroups = durableGroups && cut.groupedRecorded(head)
+        val useDurableGroups = cut.supportsGroupedEvidence
+        provedGroups = useDurableGroups && cut.groupedRecorded(head)
         if (
-          !provedGroups && (durableGroups || !cut.known) && (checkGroups || prior.properties
+          !provedGroups && !cut.warmKnown && (checkGroups || prior.properties
             .get(CdfCreateSnapshots.Property) != meta.properties.get(CdfCreateSnapshots.Property))
         ) {
           // The head keeps the recorded rows (proven above); log cleanup may have removed their version (#315).
@@ -600,7 +601,7 @@ private[commands] object ClockedCdf {
             )
           }
           cut.remember(meta.lastVersion)
-          provedGroups = durableGroups
+          provedGroups = useDurableGroups
         }
       }
       changes(
