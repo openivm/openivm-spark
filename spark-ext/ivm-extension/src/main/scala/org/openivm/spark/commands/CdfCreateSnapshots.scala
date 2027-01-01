@@ -403,6 +403,7 @@ private[spark] object CdfCreateSnapshots {
       read: Option[Set[String]] = None,
       keepContract: Boolean = false,
       startUnread: Boolean = false,
+      replacementDiff: Boolean = false,
       observe: (org.apache.spark.sql.delta.actions.Metadata, Seq[org.apache.spark.sql.delta.actions.Action]) => Unit =
         (_, _) => ()
   ): Long = {
@@ -422,7 +423,7 @@ private[spark] object CdfCreateSnapshots {
     val base = StatementSnapshots.at(log, baseline)
     // A whole-table replacement that continued the log can give the table its ID `id` after `start` (#503). No commit
     // through `baseline` changes the table's metadata, so it has the ID it had at `start`.
-    val replaced = base.metadata.id != id
+    val replaced = base.metadata.id != id || replacementDiff
     verify(
       base.version == baseline && ReplacedTableIds.matches(log.dataPath.toString, id, start, base.metadata.id) &&
         start <= end,

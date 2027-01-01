@@ -2349,6 +2349,9 @@ STRICT reader uses the change feed instead when its acknowledged source ID,
 path, watermark, metadata and complete file range are verified (see
 [Publishing to a plain Delta table](#publishing-to-a-plain-delta-table-and-taking-over-production-data)). `spark.openivm.deltaInputs.replacementDiff.enabled=false` turns it
 off.
+This also covers a replacement that changed the input's ID before a `RESTORE`
+returned it to a snapshot with the original ID, when the log proves both
+transitions. Appends preserved by or made after the restore are included.
 `INCREMENTAL STRICT` normally rejects that recomputation without writing.
 `REFRESH MATERIALIZED VIEW <name> FULL` recomputes it in place and keeps its
 policy and the views that read it, and the refusal names it. A

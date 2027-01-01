@@ -174,7 +174,7 @@ private[commands] final class AgedCdf {
       try detach(shaped)
       catch { case NonFatal(error) if CdfChangeAvailability.isChangeDataUnavailable(error) => return None }
     val ordinary = CollectedChangeFeed.read(spark, name, first, end, Some(detached))
-    Some(new AgedCdf.Feed(end, detached, ordinary, source) -> detached.head(1).nonEmpty)
+    Some(new AgedCdf.Feed(end, detached, ordinary, source, replacementDiff = true) -> detached.head(1).nonEmpty)
   }
 }
 
@@ -229,7 +229,13 @@ private[commands] object AgedCdf {
       .getOrElse(false)
   }
 
-  final class Feed(end: Snapshot, raw: DataFrame, ordinary: DataFrame, input: DataFrame) {
+  final class Feed(
+      end: Snapshot,
+      raw: DataFrame,
+      ordinary: DataFrame,
+      input: DataFrame,
+      val replacementDiff: Boolean = false
+  ) {
     def physical(source: CdfCreateSnapshots.Source, byteExact: Boolean): DataFrame = {
       require(
         source.version == end.version && source.tableId == end.metadata.id &&
