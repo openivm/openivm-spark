@@ -3642,7 +3642,8 @@ private[commands] object MvCommandHelper {
     // A managed Fabric Spark lakehouse routes that V1 probe through its OneLake
     // external catalog, which rejects a bare `schema.table` identifier as a
     // single-part namespace ("Missing namespace parts in non-system context").
-    // When the V1 probe is unusable, resolve the registered Delta relation
+    // Reuse the schema alias SessionCatalogLookup learned instead of repeating that refusal.
+    // When that probe is unusable, resolve the registered Delta relation
     // through the analyzer / current catalog. Read identity directly from its
     // log metadata: DESCRIBE DETAIL also computes file statistics and submits
     // Spark jobs inside the publication admission window.
@@ -3657,13 +3658,12 @@ private[commands] object MvCommandHelper {
     // Inner None => the V1 probe ran and the table does not exist.
     def viaSessionCatalog: Option[Option[RegisteredRelation]] =
       try {
-        val catalog = spark.sessionState.catalog
         def read = {
-          val m = catalog.getTableMetadata(dataIdent)
+          val m = SessionCatalogLookup.getTableMetadata(spark, dataIdent)
           Some(RegisteredRelation(m.provider, new Path(m.location), None, None))
         }
         if (requireExists) Some(read)
-        else if (!catalog.tableExists(dataIdent)) Some(None)
+        else if (!SessionCatalogLookup.tableExists(spark, dataIdent)) Some(None)
         else Some(read)
       } catch {
         case _: NoSuchTableException | _: NoSuchDatabaseException => Some(None)
