@@ -51,8 +51,10 @@ class StrictGroupedOrderSpec extends IvmParitySpecBase("strict-grouped-order") w
 
   it("selects sibling values from one row and applies each original filter before picking its winner") {
     sql("CREATE TABLE sgo_pairs (k INT, t INT, a INT, b INT, enabled BOOLEAN) USING DELTA")
-    sql("INSERT INTO sgo_pairs VALUES (1, 2, 1, 9, true), (1, 2, 9, 1, false), (1, NULL, 99, 99, true)," +
-      "(2, NULL, 7, 8, true), (3, 3, 6, 5, false)")
+    sql(
+      "INSERT INTO sgo_pairs VALUES (1, 2, 1, 9, true), (1, 2, 9, 1, false), (1, NULL, 99, 99, true)," +
+        "(2, NULL, 7, 8, true), (3, 3, 6, 5, false)"
+    )
     def body(fn: String) =
       s"SELECT k, $fn(a, t) AS a, $fn(b, t) AS b, " +
         s"$fn(b, t) FILTER (WHERE enabled OR a = 6) AS kept FROM sgo_pairs GROUP BY k"
@@ -70,6 +72,22 @@ class StrictGroupedOrderSpec extends IvmParitySpecBase("strict-grouped-order") w
     sameRows(completed(body), "SELECT * FROM VALUES (1,NULL,8,1,1),(2,NULL,4,NULL,4) v(k,a,b,nonnull,last_b)")
   }
 
+  it("keeps the signed-zero payloads of sibling winners from the same row") {
+    sql("CREATE TABLE sgo_zero (k INT, t INT, x STRING, y STRING) USING DELTA")
+    sql("INSERT INTO sgo_zero VALUES (1,1,'0.0','-0.0'),(1,1,'-0.0','0.0'),(2,NULL,'0.0','0.0')")
+    val query = "SELECT k,MAX_BY(a,t) a,MAX_BY(b,t) b FROM " +
+      "(SELECT k,t,cast(x AS DOUBLE) a,cast(y AS FLOAT) b FROM sgo_zero) q GROUP BY k"
+    val expected = "SELECT * FROM VALUES (1,'0.0','-0.0'),(2,NULL,NULL) z(k,a,b)"
+    sql(s"CREATE MATERIALIZED VIEW sgo_zero_mv REFRESH POLICY INCREMENTAL STRICT AS $query")
+    def check(): Unit = sameRows("SELECT k,cast(a AS STRING),cast(b AS STRING) FROM sgo_zero_mv", expected)
+    check()
+    sql("INSERT OVERWRITE sgo_zero VALUES (1,1,'-0.0','0.0'),(1,1,'0.0','-0.0'),(2,NULL,'0.0','0.0')")
+    sql("REFRESH MATERIALIZED VIEW sgo_zero_mv")
+    check()
+    sql("REFRESH MATERIALIZED VIEW sgo_zero_mv FULL")
+    check()
+  }
+
   it("replays grouped and window offsets in the authored SQL even when an earlier grouped call changes length") {
     sql("CREATE TABLE sgo_offset (k INT, t INT, v STRING) USING DELTA")
     val q = "/* \ud83d\ude00 */ WITH g AS (SELECT k, max_by(v,t) AS x FROM sgo_offset GROUP BY k) " +
@@ -84,9 +102,13 @@ class StrictGroupedOrderSpec extends IvmParitySpecBase("strict-grouped-order") w
   it("leaves a total ranking, a mixed-direction pair, an unorderable payload and an approximate sketch alone") {
     sql("CREATE TABLE sgo_refuse (k INT, t INT, a INT, b INT, payload MAP<STRING,INT>) USING DELTA")
     def query(expr: String) = s"SELECT k, $expr FROM sgo_refuse GROUP BY k"
-    val map = query("MAX_BY(payload,t) AS p")
-    Seq(query("MAX_BY(a,struct(t,a)) AS a"), query("MAX_BY(a,t) AS a, MIN_BY(b,t) AS b"), map,
-      query("PERCENTILE_APPROX(a,0.5) AS p")).foreach { body =>
+    val map                 = query("MAX_BY(payload,t) AS p")
+    Seq(
+      query("MAX_BY(a,struct(t,a)) AS a"),
+      query("MAX_BY(a,t) AS a, MIN_BY(b,t) AS b"),
+      map,
+      query("PERCENTILE_APPROX(a,0.5) AS p")
+    ).foreach { body =>
       StrictWindowOrder.complete(spark, body, strict) shouldBe body
     }
     val findings = TieOrder.findings(spark, sql(map).queryExecution.analyzed)

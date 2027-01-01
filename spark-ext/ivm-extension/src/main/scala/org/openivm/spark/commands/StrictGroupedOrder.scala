@@ -7,7 +7,8 @@ import org.apache.spark.sql.catalyst.analysis.{CTESubstitution, UnresolvedFuncti
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, First, Last, MaxBy, MinBy}
 import org.apache.spark.sql.catalyst.plans.logical.Aggregate
-import org.openivm.spark.common.StatementSnapshots
+import org.apache.spark.sql.types.{DoubleType, FloatType}
+import org.openivm.spark.common.{FloatingPointBits, StatementSnapshots}
 
 import scala.collection.mutable
 
@@ -41,7 +42,7 @@ private[commands] object StrictGroupedOrder {
     Names.exists(n => lower.contains(n))
   }
   def writtenPicker(e: Expression): Boolean = e match {
-    case f: UnresolvedFunction => f.nameParts.size == 1 && Names(f.nameParts.head.toLowerCase(Locale.ROOT))
+    case f: UnresolvedFunction  => f.nameParts.size == 1 && Names(f.nameParts.head.toLowerCase(Locale.ROOT))
     case a: AggregateExpression => picker(a)
     case _                      => false
   }
@@ -58,8 +59,11 @@ private[commands] object StrictGroupedOrder {
     val used = AttributeSet(calls.flatMap(_.aggregateFunction.children.head.references))
     a.child.output.filter(used.contains)
   }
-  private def sortable(a: Attribute): Boolean = UniqueKeys.orderable(a.dataType) && UniqueKeys.exact(a.dataType)
-  def unsupported(a: Aggregate): Seq[Attribute] = columns(a, winners(a)).filterNot(c => UniqueKeys.orderable(c.dataType))
+  private def floating(a: Attribute): Boolean = a.dataType == FloatType || a.dataType == DoubleType
+  private def sortable(a: Attribute): Boolean =
+    UniqueKeys.orderable(a.dataType) && (UniqueKeys.exact(a.dataType) || floating(a))
+  def unsupported(a: Aggregate): Seq[Attribute] =
+    columns(a, winners(a)).filterNot(c => UniqueKeys.orderable(c.dataType))
 
   private case class Written(value: String, rank: Option[String], filter: Option[String])
   private def written(e: Expression, src: Source): Option[Written] = {
@@ -87,11 +91,14 @@ private[commands] object StrictGroupedOrder {
     val unchanged = Result(sql, Nil)
     if (forced.exists(_.isEmpty)) return unchanged
     val src = new Source(sql)
-    val parsed = CTESubstitution(spark.sessionState.sqlParser.parsePlan(sql)).collectWithSubqueries { case p =>
-      p.expressions.flatMap(_.collect {
-        case e if writtenPicker(e) => for (at <- src.span(e); args <- written(e, src)) yield at -> args
-      }.flatten)
-    }.flatten.toMap
+    val parsed = CTESubstitution(spark.sessionState.sqlParser.parsePlan(sql))
+      .collectWithSubqueries { case p =>
+        p.expressions.flatMap(_.collect {
+          case e if writtenPicker(e) => for (at <- src.span(e); args <- written(e, src)) yield at -> args
+        }.flatten)
+      }
+      .flatten
+      .toMap
     if (parsed.isEmpty) return unchanged
 
     try {
@@ -106,8 +113,10 @@ private[commands] object StrictGroupedOrder {
         val min   = calls.exists(_.aggregateFunction.isInstanceOf[MinBy])
         // Spark's min_by and max_by BOTH keep the last equal-ranked row. Opposite suffix directions
         // would pick different rows if the whole group tied; don't synthesize that impossible pair.
-        if (calls.isEmpty || cols.isEmpty || !cols.forall(sortable) ||
-            !calls.forall(c => UniqueKeys.orderable(c.aggregateFunction.children.head.dataType)) || (max && min)) a
+        if (
+          calls.isEmpty || cols.isEmpty || !cols.forall(sortable) ||
+          !calls.forall(c => UniqueKeys.orderable(c.aggregateFunction.children.head.dataType)) || (max && min)
+        ) a
         else {
           val names = a.child.output.groupBy(_.name.toLowerCase(Locale.ROOT))
           val suffix = cols.map { c =>
@@ -118,7 +127,7 @@ private[commands] object StrictGroupedOrder {
             case c: AggregateExpression if picker(c) && !c.isDistinct =>
               val fn = c.aggregateFunction
               val targets = for {
-                at <- src.span(c).orElse(src.span(fn))
+                at   <- src.span(c).orElse(src.span(fn))
                 args <- parsed.get(at)
                 if forced.fold(TieOrder.aggregateGap(a, c, keys).nonEmpty)(_(at.start))
                 if (fn.children ++ c.filter).forall(e => e.deterministic && !SubqueryExpression.hasSubquery(e))
@@ -133,19 +142,24 @@ private[commands] object StrictGroupedOrder {
                   case Last(_, ignore)  => (!min, None, ignore)
                   case _                => throw new IllegalStateException("Not a grouped picker")
                 }
-                val guard = rank.orElse(if (skipValue) Some(value) else None)
-                val test  = guard.map(IsNotNull(_))
-                val keep  = (c.filter.toSeq ++ test).reduceOption(And)
+                val guard  = rank.orElse(if (skipValue) Some(value) else None)
+                val test   = guard.map(IsNotNull(_))
+                val keep   = (c.filter.toSeq ++ test).reduceOption(And)
                 val byName = suffix.zip(cols).toMap
                 // STRUCT(*) can include the rank itself. Repeating it does not separate peers
                 // and would give the native struct constructor two fields with the same name.
                 val secondary = fields.filterNot(n => rank.exists(_.semanticEquals(byName(n))))
-                val order = CreateStruct(rank.toSeq ++ secondary.map(byName))
-                val name  = if (high) "MAX_BY" else "MIN_BY"
-                val key   = (args.rank.toSeq ++ secondary).mkString("STRUCT(", ", ", ")")
-                val cond  = args.rank.orElse(if (skipValue) Some(args.value) else None).map(g => s"($g) IS NOT NULL")
+                val bits      = fields.filter(n => floating(byName(n)))
+                val order = CreateStruct(
+                  rank.toSeq ++ secondary.map(byName) ++
+                    bits.map(n => FloatingPointBits.Function._3(Seq(byName(n))))
+                )
+                val name = if (high) "MAX_BY" else "MIN_BY"
+                val key = (args.rank.toSeq ++ secondary ++ bits.map(n => s"${FloatingPointBits.FunctionName}($n)"))
+                  .mkString("STRUCT(", ", ", ")")
+                val cond    = args.rank.orElse(if (skipValue) Some(args.value) else None).map(g => s"($g) IS NOT NULL")
                 val filters = args.filter.map(p => s"($p)").toSeq ++ cond
-                val where = if (filters.isEmpty) "" else filters.mkString(" FILTER (WHERE ", " AND ", ")")
+                val where   = if (filters.isEmpty) "" else filters.mkString(" FILTER (WHERE ", " AND ", ")")
                 edits += Edit(at, s"$name(${args.value}, $key)$where", key, fields)
                 c.copy(aggregateFunction = if (high) MaxBy(value, order) else MinBy(value, order), filter = keep)
               }

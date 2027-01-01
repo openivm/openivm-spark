@@ -357,7 +357,9 @@ case class ExplainCreateMaterializedViewCommand(
              s""""completed_window_orders":${ExplainCreateMaterializedViewCommand.jsonStrArray(completedOrders)},""") +
           (if (completedGroupedOrders.isEmpty) ""
            else
-             s""""completed_grouped_orders":${ExplainCreateMaterializedViewCommand.jsonStrArray(completedGroupedOrders)},""") +
+             s""""completed_grouped_orders":${ExplainCreateMaterializedViewCommand.jsonStrArray(
+                 completedGroupedOrders
+               )},""") +
           s""""policy":${ExplainCreateMaterializedViewCommand.jsonStr(refreshPolicy.sql)},""" +
           s""""eligible":$eligible,""" +
           s""""tie_dependent":$tieDependent,""" +

@@ -373,7 +373,11 @@ private[commands] object TieOrder {
     case _ => None
   }
 
-  private[commands] def aggregateGap(aggregate: Aggregate, call: AggregateExpression, keys: UniqueKeys): Option[OrderGap] = {
+  private[commands] def aggregateGap(
+      aggregate: Aggregate,
+      call: AggregateExpression,
+      keys: UniqueKeys
+  ): Option[OrderGap] = {
     val rank = call.aggregateFunction match {
       case MaxBy(_, order) => Some(guarded(order))
       case MinBy(_, order) => Some(guarded(order))

@@ -270,19 +270,25 @@ private[commands] object StrictWindowOrder {
     result.sql -> result.offsets
   }
 
-  def inspect(spark: SparkSession, sql: String, policy: RefreshPolicy, forced: Option[Set[Int]] = None,
-      savedColumns: Map[Int, Seq[String]] = Map.empty, legacy: Boolean = false): Completion = {
+  def inspect(
+      spark: SparkSession,
+      sql: String,
+      policy: RefreshPolicy,
+      forced: Option[Set[Int]] = None,
+      savedColumns: Map[Int, Seq[String]] = Map.empty,
+      legacy: Boolean = false
+  ): Completion = {
     if (policy != RefreshPolicy.IncrementalStrict || !StrictGroupedOrder.mayContain(sql))
       return inspectWindows(spark, sql, policy, forced, savedColumns, legacy)
     val grouped = StrictGroupedOrder.inspect(spark, sql, forced, savedColumns)
     if (grouped.edits.isEmpty) return inspectWindows(spark, sql, policy, forced, savedColumns, legacy)
-    val remaining = forced.map(_ -- grouped.offsets)
+    val remaining  = forced.map(_ -- grouped.offsets)
     val translated = remaining.map(_.flatMap(grouped.after))
     if (remaining.map(_.size) != translated.map(_.size)) return Completion(sql, Set.empty, Nil)
     val windowFields = savedColumns.flatMap { case (pos, fields) => grouped.after(pos).map(_ -> fields) }
-    val windows = inspectWindows(spark, grouped.sql, policy, translated, windowFields, legacy)
-    val original = windows.offsets.flatMap(grouped.before)
-    val selected = original ++ grouped.offsets
+    val windows      = inspectWindows(spark, grouped.sql, policy, translated, windowFields, legacy)
+    val original     = windows.offsets.flatMap(grouped.before)
+    val selected     = original ++ grouped.offsets
     if (original.size != windows.offsets.size || forced.exists(_ != selected)) Completion(sql, Set.empty, Nil)
     else {
       val columns = windows.columns.flatMap { case (pos, fields) => grouped.before(pos).map(_ -> fields) } ++
