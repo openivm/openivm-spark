@@ -2121,6 +2121,14 @@ object StreamingTableManager {
     val ordered  = mutable.ArrayBuffer.empty[StreamingTableCascadeTarget]
     val parents  = mutable.Map.empty[String, mutable.Map[String, StreamingTableCascadeTarget]]
     val sources  = new MaterializedCascadeSources(spark, observed)
+    val readers  = mutable.Map.empty[TableIdentifier, (MvMetadata, CascadeNode)]
+    def resolveReader(meta: MvMetadata): CascadeNode = readers.get(meta.name) match {
+      case Some((seen, node)) if seen == meta => node
+      case _ =>
+        val node = materializedNode(spark, meta)
+        readers.update(meta.name, meta -> node)
+        node
+    }
 
     val parked = mutable.ArrayBuffer.empty[String]
     def visit(parent: CascadeNode, cause: Option[String]): Unit = {
@@ -2128,7 +2136,7 @@ object StreamingTableManager {
         StreamingTableErrors.invalid(s"Managed dependency graph contains a cycle at '${parent.target.identity}'")
       parent.drop.foreach(drop => parked += preflightDrop(spark, drop, root.target.identity, cause))
       // RESTRICT inventories live streams without requiring a checkpoint archive for a drop it will refuse.
-      directCascadeChildren(spark, parent, sources, forDrop && !restrict).foreach { child =>
+      directCascadeChildren(spark, parent, sources, forDrop && !restrict, resolveReader).foreach { child =>
         val byParent = parents.getOrElseUpdate(child.target.identity, mutable.Map.empty)
         byParent.get(parent.target.identity).foreach { existing =>
           if (existing != parent.target)
@@ -2189,7 +2197,8 @@ object StreamingTableManager {
       spark: SparkSession,
       parent: CascadeNode,
       sources: MaterializedCascadeSources,
-      forDrop: Boolean
+      forDrop: Boolean,
+      resolveReader: MvMetadata => CascadeNode
   ): Seq[CascadeNode] = {
     val records = verifiedStreamingChildren(spark, parent.target, parent.formatVersion)
     val streamingChildren = records.map { child =>
@@ -2217,7 +2226,7 @@ object StreamingTableManager {
     val readers = sources.childrenOf(managed, parent.unlinked)
     if (forDrop) CommandConcurrencyInjection.sampleStage.value.foreach(_("cascade_readers"))
     val materializedChildren = readers.map { meta =>
-      val node = materializedNode(spark, meta)
+      val node = resolveReader(meta)
       node.target.dependencySources.find(_.parentIdentity == parent.target.identity).foreach { source =>
         if (
           source.parentPath != managed.dataPath || source.parentDeltaTableId != managed.deltaTableId ||
