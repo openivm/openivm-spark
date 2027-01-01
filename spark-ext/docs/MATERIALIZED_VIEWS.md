@@ -109,6 +109,10 @@ Each takeover records `openivm.publication.originalVersion` for Delta RESTORE
 (subject to retention) and `openivm.publication.reason=replace_takeover`.
 A concurrent destination change refuses the commit. Schema/type/location checks
 and other-publisher ownership still refuse; the default remains parity-only.
+Existing STRICT consumers, including clocked views, consume a takeover's proven
+row changes; its publication reason is a receipt, not a change to the table contract.
+Missing change history or other metadata changes still require the reported
+one-time `REFRESH MATERIALIZED VIEW ... FULL` recovery before incremental refresh resumes.
 
 3. Verify the original ID, path, grants, schema and files did not change. The
    engine checks ordered names/types and `EXCEPT ALL` in both directions at the
