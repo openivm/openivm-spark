@@ -819,7 +819,7 @@ object FeatureGate {
     conf.getBoolean(EnabledKey, defaultValue = false)
 
   def enabled(spark: SparkSession): Boolean =
-    enabled(spark.sparkContext.getConf)
+    enabled(SparkSessionAccess.contextConf(spark))
 
   def statePath(conf: SparkConf): Option[String] =
     conf.getOption(StatePathKey).map(_.trim).filter(_.nonEmpty)
@@ -875,7 +875,7 @@ object FeatureGate {
     spark.conf
       .getOption(StateSyncAsyncEnabledKey)
       .map(_.toBoolean)
-      .getOrElse(boolConf(spark.sparkContext.getConf, StateSyncAsyncEnabledKey, default = true))
+      .getOrElse(boolConf(SparkSessionAccess.contextConf(spark), StateSyncAsyncEnabledKey, default = true))
 
   def stateSyncAsyncRetryMaxAttempts(spark: SparkSession): Int =
     math.max(
@@ -894,7 +894,9 @@ object FeatureGate {
     )
 
   def stateSyncDrainTimeoutMs(spark: SparkSession): Long =
-    JavaUtils.timeStringAsMs(spark.sparkContext.getConf.get(StateSyncDrainTimeoutKey, StateSyncDrainTimeoutDefault))
+    JavaUtils.timeStringAsMs(
+      SparkSessionAccess.contextConf(spark).get(StateSyncDrainTimeoutKey, StateSyncDrainTimeoutDefault)
+    )
 
   /** The idle time before covered evidence is published, or -1 when that is turned off. */
   def stateSyncEvidenceTailDelayMs(spark: SparkSession): Long = {
@@ -903,16 +905,23 @@ object FeatureGate {
   }
 
   private def sessionConf(spark: SparkSession, key: String): Option[String] =
-    spark.conf.getOption(key).orElse(spark.sparkContext.getConf.getOption(key)).map(_.trim).filter(_.nonEmpty)
+    spark.conf
+      .getOption(key)
+      .orElse(SparkSessionAccess.contextConf(spark).getOption(key))
+      .map(_.trim)
+      .filter(_.nonEmpty)
 
   def stateSyncCheckpointReuseEnabled(spark: SparkSession): Boolean =
-    boolConf(spark.sparkContext.getConf, StateSyncCheckpointReuseEnabledKey, default = false)
+    boolConf(SparkSessionAccess.contextConf(spark), StateSyncCheckpointReuseEnabledKey, default = false)
 
   def stateSyncClosedStoreCopyEnabled(spark: SparkSession): Boolean =
-    boolConf(spark.sparkContext.getConf, StateSyncClosedStoreCopyEnabledKey, default = true)
+    boolConf(SparkSessionAccess.contextConf(spark), StateSyncClosedStoreCopyEnabledKey, default = true)
 
   def stateSyncRetainGenerations(spark: SparkSession): Int =
-    math.max(2, spark.sparkContext.getConf.getInt(StateSyncRetainGenerationsKey, StateSyncRetainGenerationsDefault))
+    math.max(
+      2,
+      SparkSessionAccess.contextConf(spark).getInt(StateSyncRetainGenerationsKey, StateSyncRetainGenerationsDefault)
+    )
 
   def stateSyncWriterLeaseEnabled(spark: SparkSession): Boolean =
     SparkSessionAccess.contextConfBoolean(spark, StateSyncWriterLeaseEnabledKey, default = true)
@@ -933,17 +942,21 @@ object FeatureGate {
       .getOrElse(stateSyncWriterLeaseTtlMs(spark) * 3L / 2L)
 
   def gcEnabled(spark: SparkSession): Boolean =
-    boolConf(spark.sparkContext.getConf, GcEnabledKey, default = true)
+    boolConf(SparkSessionAccess.contextConf(spark), GcEnabledKey, default = true)
 
   def gcOrphanGracePeriodMs(spark: SparkSession): Long =
-    JavaUtils.timeStringAsMs(spark.sparkContext.getConf.get(GcOrphanGracePeriodKey, GcOrphanGracePeriodDefault))
+    JavaUtils.timeStringAsMs(
+      SparkSessionAccess.contextConf(spark).get(GcOrphanGracePeriodKey, GcOrphanGracePeriodDefault)
+    )
 
   def gcOrphanSweepIntervalMs(spark: SparkSession): Long =
-    JavaUtils.timeStringAsMs(spark.sparkContext.getConf.get(GcOrphanSweepIntervalKey, GcOrphanSweepIntervalDefault))
+    JavaUtils.timeStringAsMs(
+      SparkSessionAccess.contextConf(spark).get(GcOrphanSweepIntervalKey, GcOrphanSweepIntervalDefault)
+    )
 
   def telemetryOneLakeRetentionMs(spark: SparkSession): Long =
     JavaUtils.timeStringAsMs(
-      spark.sparkContext.getConf.get(TelemetryOneLakeRetentionKey, TelemetryOneLakeRetentionDefault)
+      SparkSessionAccess.contextConf(spark).get(TelemetryOneLakeRetentionKey, TelemetryOneLakeRetentionDefault)
     )
 
   def streamingCheckpointArchiveUri(conf: SparkConf): Option[String] =
@@ -965,7 +978,7 @@ object FeatureGate {
   def telemetryUri(spark: SparkSession): Option[String] =
     spark.conf
       .getOption(TelemetryUriKey)
-      .orElse(spark.sparkContext.getConf.getOption(TelemetryUriKey))
+      .orElse(SparkSessionAccess.contextConf(spark).getOption(TelemetryUriKey))
       .map(_.trim)
       .filter(_.nonEmpty)
 
@@ -973,7 +986,7 @@ object FeatureGate {
   def oneLakeTelemetryDir(spark: SparkSession): Option[String] =
     spark.conf
       .getOption(OneLakeTelemetryDirKey)
-      .orElse(spark.sparkContext.getConf.getOption(OneLakeTelemetryDirKey))
+      .orElse(SparkSessionAccess.contextConf(spark).getOption(OneLakeTelemetryDirKey))
       .map(_.trim)
       .filter(_.nonEmpty)
       .orElse(LakehouseRoots.telemetryDir(spark))
@@ -1000,24 +1013,24 @@ object FeatureGate {
     conf.getBoolean(key, default)
 
   def deletionVectorsEnabled(spark: SparkSession): Boolean =
-    boolConf(spark.sparkContext.getConf, DeltaEnableDeletionVectorsKey, default = true)
+    boolConf(SparkSessionAccess.contextConf(spark), DeltaEnableDeletionVectorsKey, default = true)
 
   def optimizeWriteEnabled(spark: SparkSession): Boolean =
-    boolConf(spark.sparkContext.getConf, DeltaOptimizeWriteKey, default = false)
+    boolConf(SparkSessionAccess.contextConf(spark), DeltaOptimizeWriteKey, default = false)
 
   def autoCompactEnabled(spark: SparkSession): Boolean =
-    boolConf(spark.sparkContext.getConf, DeltaAutoCompactKey, default = true)
+    boolConf(SparkSessionAccess.contextConf(spark), DeltaAutoCompactKey, default = true)
 
   def extendedStatsDisabled(spark: SparkSession): Boolean =
     spark.conf
       .getOption(DeltaExtendedStatsKey)
-      .orElse(spark.sparkContext.getConf.getOption(DeltaExtendedStatsKey))
+      .orElse(SparkSessionAccess.contextConf(spark).getOption(DeltaExtendedStatsKey))
       .forall(!_.trim.equalsIgnoreCase("false"))
 
   def extendedStatsDisabledOnExistingViews(spark: SparkSession): Boolean =
     extendedStatsDisabled(spark) && spark.conf
       .getOption(DeltaExtendedStatsExistingKey)
-      .orElse(spark.sparkContext.getConf.getOption(DeltaExtendedStatsExistingKey))
+      .orElse(SparkSessionAccess.contextConf(spark).getOption(DeltaExtendedStatsExistingKey))
       .exists(_.trim.equalsIgnoreCase("true"))
 
   /** Whether this Delta build accepts [[ExtendedStatsProperties]] on a table. Fabric's does; open-source Delta rejects
@@ -1043,25 +1056,27 @@ object FeatureGate {
     else Map.empty
 
   def fuseScratchEnabled(spark: SparkSession): Boolean =
-    boolConf(spark.sparkContext.getConf, FuseScratchEnabledKey, default = false)
+    boolConf(SparkSessionAccess.contextConf(spark), FuseScratchEnabledKey, default = false)
 
   def fuseScratchCascadeCacheEnabled(spark: SparkSession): Boolean =
-    boolConf(spark.sparkContext.getConf, FuseScratchCascadeCacheEnabledKey, default = false)
+    boolConf(SparkSessionAccess.contextConf(spark), FuseScratchCascadeCacheEnabledKey, default = false)
 
   def profileRefreshEnabled(spark: SparkSession): Boolean =
-    spark.conf.getOption(ProfileRefreshKey).fold(profileRefreshEnabled(spark.sparkContext.getConf))(_.trim.toBoolean)
+    spark.conf
+      .getOption(ProfileRefreshKey)
+      .fold(profileRefreshEnabled(SparkSessionAccess.contextConf(spark)))(_.trim.toBoolean)
 
   def profileRefreshEnabled(conf: SparkConf): Boolean =
     boolConf(conf, ProfileRefreshKey, default = false)
 
   def compileClassificationCacheEnabled(spark: SparkSession): Boolean =
-    boolConf(spark.sparkContext.getConf, CompileClassificationCacheEnabledKey, default = false)
+    boolConf(SparkSessionAccess.contextConf(spark), CompileClassificationCacheEnabledKey, default = false)
 
   def compileClassificationCacheEnabled(conf: SparkConf): Boolean =
     boolConf(conf, CompileClassificationCacheEnabledKey, default = false)
 
   def queryLogEnabled(spark: SparkSession): Boolean =
-    boolConf(spark.sparkContext.getConf, QueryLogEnabledKey, default = false)
+    boolConf(SparkSessionAccess.contextConf(spark), QueryLogEnabledKey, default = false)
 
   def queryLogEnabled(conf: SparkConf): Boolean =
     boolConf(conf, QueryLogEnabledKey, default = false)
@@ -1083,7 +1098,7 @@ object FeatureGate {
     boolConf(conf, MetricsEnabledKey, default = true)
 
   def metricsEnabled(spark: SparkSession): Boolean =
-    metricsEnabled(spark.sparkContext.getConf)
+    metricsEnabled(SparkSessionAccess.contextConf(spark))
 
   def createCatalogPublicationMaxConcurrent(conf: SparkConf): Int =
     math.max(
@@ -1098,7 +1113,7 @@ object FeatureGate {
     )
 
   def createCatalogPublicationMaxConcurrent(spark: SparkSession): Int =
-    createCatalogPublicationMaxConcurrent(spark.sparkContext.getConf)
+    createCatalogPublicationMaxConcurrent(SparkSessionAccess.contextConf(spark))
 
   /** The refresh policy that [[CreateDefaultRefreshPolicyKey]] gives a CREATE without a `REFRESH POLICY` clause. */
   def createDefaultRefreshPolicy(spark: SparkSession): RefreshPolicy =
@@ -1125,37 +1140,37 @@ object FeatureGate {
       .distinct
 
   def explainCaptureEnabled(spark: SparkSession): Boolean =
-    boolConf(spark.sparkContext.getConf, ExplainCaptureKey, default = false)
+    boolConf(SparkSessionAccess.contextConf(spark), ExplainCaptureKey, default = false)
 
   def adaptiveBroadcastEnabled(conf: SparkConf): Boolean =
     boolConf(conf, AdaptiveBroadcastEnabledKey, default = true)
 
   def adaptiveBroadcastEnabled(spark: SparkSession): Boolean =
-    adaptiveBroadcastEnabled(spark.sparkContext.getConf)
+    adaptiveBroadcastEnabled(SparkSessionAccess.contextConf(spark))
 
   def selectiveBroadcastEnabled(conf: SparkConf): Boolean =
     boolConf(conf, SelectiveBroadcastEnabledKey, default = false)
 
   def selectiveBroadcastEnabled(spark: SparkSession): Boolean =
-    selectiveBroadcastEnabled(spark.sparkContext.getConf)
+    selectiveBroadcastEnabled(SparkSessionAccess.contextConf(spark))
 
   def semiJoinPruneEnabled(conf: SparkConf): Boolean =
     boolConf(conf, SemiJoinPruneEnabledKey, default = true)
 
   def semiJoinPruneEnabled(spark: SparkSession): Boolean =
-    semiJoinPruneEnabled(spark.sparkContext.getConf)
+    semiJoinPruneEnabled(SparkSessionAccess.contextConf(spark))
 
   def regularNtermLiteralPruneEnabled(conf: SparkConf): Boolean =
     boolConf(conf, RegularNtermLiteralPruneEnabledKey, default = true)
 
   def regularNtermLiteralPruneEnabled(spark: SparkSession): Boolean =
-    regularNtermLiteralPruneEnabled(spark.sparkContext.getConf)
+    regularNtermLiteralPruneEnabled(SparkSessionAccess.contextConf(spark))
 
   def fkTermPruneEnabled(conf: SparkConf): Boolean =
     boolConf(conf, FkTermPruneEnabledKey, default = false)
 
   def fkTermPruneEnabled(spark: SparkSession): Boolean =
-    fkTermPruneEnabled(spark.sparkContext.getConf)
+    fkTermPruneEnabled(SparkSessionAccess.contextConf(spark))
 
   /** Resolve the AQE runtime-broadcast byte budget. An explicit
     * [[AdaptiveBroadcastThresholdKey]] > 0 wins; otherwise inherit the supplied
@@ -1172,43 +1187,43 @@ object FeatureGate {
     boolConf(conf, RuntimeFilterEnabledKey, default = true)
 
   def runtimeFilterEnabled(spark: SparkSession): Boolean =
-    runtimeFilterEnabled(spark.sparkContext.getConf)
+    runtimeFilterEnabled(SparkSessionAccess.contextConf(spark))
 
   def scd2RangeAccelEnabled(conf: SparkConf): Boolean =
     boolConf(conf, Scd2RangeAccelEnabledKey, default = true)
 
   def scd2RangeAccelEnabled(spark: SparkSession): Boolean =
-    scd2RangeAccelEnabled(spark.sparkContext.getConf)
+    scd2RangeAccelEnabled(SparkSessionAccess.contextConf(spark))
 
   def boundedRankEnabled(conf: SparkConf): Boolean =
     boolConf(conf, BoundedRankEnabledKey, default = false)
 
   def boundedRankEnabled(spark: SparkSession): Boolean =
-    boundedRankEnabled(spark.sparkContext.getConf)
+    boundedRankEnabled(SparkSessionAccess.contextConf(spark))
 
   def windowSuffixSkipEnabled(conf: SparkConf): Boolean =
     boolConf(conf, WindowSuffixSkipEnabledKey, default = true)
 
   def windowSuffixSkipEnabled(spark: SparkSession): Boolean =
-    windowSuffixSkipEnabled(spark.sparkContext.getConf)
+    windowSuffixSkipEnabled(SparkSessionAccess.contextConf(spark))
 
   def windowClusterPruneEnabled(conf: SparkConf): Boolean =
     boolConf(conf, WindowClusterPruneEnabledKey, default = false)
 
   def windowClusterPruneEnabled(spark: SparkSession): Boolean =
-    windowClusterPruneEnabled(spark.sparkContext.getConf)
+    windowClusterPruneEnabled(SparkSessionAccess.contextConf(spark))
 
   def windowSinglePassReplaceEnabled(conf: SparkConf): Boolean =
     boolConf(conf, WindowSinglePassReplaceEnabledKey, default = true)
 
   def windowSinglePassReplaceEnabled(spark: SparkSession): Boolean =
-    windowSinglePassReplaceEnabled(spark.sparkContext.getConf)
+    windowSinglePassReplaceEnabled(SparkSessionAccess.contextConf(spark))
 
   def windowTupleSliceEnabled(spark: SparkSession): Boolean =
     spark.conf
       .getOption(WindowTupleSliceEnabledKey)
       .map(_.toBoolean)
-      .getOrElse(boolConf(spark.sparkContext.getConf, WindowTupleSliceEnabledKey, default = true))
+      .getOrElse(boolConf(SparkSessionAccess.contextConf(spark), WindowTupleSliceEnabledKey, default = true))
 
   def guardResolutionReuseEnabled(spark: SparkSession): Boolean =
     spark.conf.get(GuardResolutionReuseEnabledKey, "true").toBoolean
@@ -1217,13 +1232,13 @@ object FeatureGate {
     boolConf(conf, WindowCascadeMergeEnabledKey, default = true)
 
   def windowCascadeMergeEnabled(spark: SparkSession): Boolean =
-    windowCascadeMergeEnabled(spark.sparkContext.getConf)
+    windowCascadeMergeEnabled(SparkSessionAccess.contextConf(spark))
 
   def windowTopOneAppendEnabled(spark: SparkSession): Boolean =
     spark.conf
       .getOption(WindowTopOneAppendEnabledKey)
       .map(_.toBoolean)
-      .getOrElse(boolConf(spark.sparkContext.getConf, WindowTopOneAppendEnabledKey, default = true))
+      .getOrElse(boolConf(SparkSessionAccess.contextConf(spark), WindowTopOneAppendEnabledKey, default = true))
 
   def repairLimitMinMs(spark: SparkSession): Long =
     spark.conf.getOption(RepairLimitMinMsKey).fold(10000L)(_.trim.toLong)
@@ -1232,84 +1247,84 @@ object FeatureGate {
     boolConf(conf, WindowSnapshotCacheEnabledKey, default = true)
 
   def windowSnapshotCacheEnabled(spark: SparkSession): Boolean =
-    windowSnapshotCacheEnabled(spark.sparkContext.getConf)
+    windowSnapshotCacheEnabled(SparkSessionAccess.contextConf(spark))
 
   def windowRunningIncrementalEnabled(conf: SparkConf): Boolean =
     boolConf(conf, WindowRunningIncrementalEnabledKey, default = false)
 
   def windowRunningIncrementalEnabled(spark: SparkSession): Boolean =
-    windowRunningIncrementalEnabled(spark.sparkContext.getConf)
+    windowRunningIncrementalEnabled(SparkSessionAccess.contextConf(spark))
 
   def groupedWindowStateEnabled(spark: SparkSession): Boolean =
     spark.conf
       .getOption(GroupedWindowStateEnabledKey)
       .map(_.toBoolean)
-      .getOrElse(boolConf(spark.sparkContext.getConf, GroupedWindowStateEnabledKey, default = false))
+      .getOrElse(boolConf(SparkSessionAccess.contextConf(spark), GroupedWindowStateEnabledKey, default = false))
 
   def projectionCandidateLimitEnabled(spark: SparkSession): Boolean =
     spark.conf
       .getOption(ProjectionCandidateLimitEnabledKey)
       .map(_.toBoolean)
-      .getOrElse(boolConf(spark.sparkContext.getConf, ProjectionCandidateLimitEnabledKey, default = false))
+      .getOrElse(boolConf(SparkSessionAccess.contextConf(spark), ProjectionCandidateLimitEnabledKey, default = false))
 
   def noopFastExitEnabled(conf: SparkConf): Boolean =
     boolConf(conf, NoopFastExitEnabledKey, default = true)
 
   def noopFastExitEnabled(spark: SparkSession): Boolean =
-    noopFastExitEnabled(spark.sparkContext.getConf)
+    noopFastExitEnabled(SparkSessionAccess.contextConf(spark))
 
   def strictRepairEnabled(spark: SparkSession): Boolean =
     spark.conf
       .getOption(StrictRepairEnabledKey)
-      .orElse(spark.sparkContext.getConf.getOption(StrictRepairEnabledKey))
+      .orElse(SparkSessionAccess.contextConf(spark).getOption(StrictRepairEnabledKey))
       .exists(_.trim.equalsIgnoreCase("true"))
 
   def retainedClockFloorEnabled(spark: SparkSession): Boolean =
     spark.conf
       .getOption(RetainedClockFloorEnabledKey)
-      .orElse(spark.sparkContext.getConf.getOption(RetainedClockFloorEnabledKey))
+      .orElse(SparkSessionAccess.contextConf(spark).getOption(RetainedClockFloorEnabledKey))
       .forall(!_.trim.equalsIgnoreCase("false"))
 
   def retainedFloorPruningEnabled(spark: SparkSession): Boolean =
     spark.conf
       .getOption(RetainedFloorPruningEnabledKey)
-      .orElse(spark.sparkContext.getConf.getOption(RetainedFloorPruningEnabledKey))
+      .orElse(SparkSessionAccess.contextConf(spark).getOption(RetainedFloorPruningEnabledKey))
       .forall(!_.trim.equalsIgnoreCase("false"))
 
   def deletionVectorScansEnabled(spark: SparkSession): Boolean =
     spark.conf
       .getOption(DeletionVectorScansEnabledKey)
-      .orElse(spark.sparkContext.getConf.getOption(DeletionVectorScansEnabledKey))
+      .orElse(SparkSessionAccess.contextConf(spark).getOption(DeletionVectorScansEnabledKey))
       .forall(!_.trim.equalsIgnoreCase("false"))
 
   def textScanGuardEnabled(spark: SparkSession): Boolean =
     spark.conf
       .getOption(TextScanGuardEnabledKey)
-      .orElse(spark.sparkContext.getConf.getOption(TextScanGuardEnabledKey))
+      .orElse(SparkSessionAccess.contextConf(spark).getOption(TextScanGuardEnabledKey))
       .forall(!_.trim.equalsIgnoreCase("false"))
 
   def redundantWindowOrderEnabled(spark: SparkSession): Boolean =
     spark.conf
       .getOption(RedundantWindowOrderEnabledKey)
-      .orElse(spark.sparkContext.getConf.getOption(RedundantWindowOrderEnabledKey))
+      .orElse(SparkSessionAccess.contextConf(spark).getOption(RedundantWindowOrderEnabledKey))
       .forall(!_.trim.equalsIgnoreCase("false"))
 
   def distributedRowNumberEnabled(spark: SparkSession): Boolean =
     spark.conf
       .getOption(DistributedRowNumberEnabledKey)
-      .orElse(spark.sparkContext.getConf.getOption(DistributedRowNumberEnabledKey))
+      .orElse(SparkSessionAccess.contextConf(spark).getOption(DistributedRowNumberEnabledKey))
       .forall(!_.trim.equalsIgnoreCase("false"))
 
   def replacementDiffEnabled(spark: SparkSession): Boolean =
     spark.conf
       .getOption(ReplacementDiffEnabledKey)
-      .orElse(spark.sparkContext.getConf.getOption(ReplacementDiffEnabledKey))
+      .orElse(SparkSessionAccess.contextConf(spark).getOption(ReplacementDiffEnabledKey))
       .forall(!_.trim.equalsIgnoreCase("false"))
 
   def retainedCopyEnabled(spark: SparkSession): Boolean =
     spark.conf
       .getOption(RetainedCopyEnabledKey)
-      .orElse(spark.sparkContext.getConf.getOption(RetainedCopyEnabledKey))
+      .orElse(SparkSessionAccess.contextConf(spark).getOption(RetainedCopyEnabledKey))
       .exists(_.trim.equalsIgnoreCase("true"))
 
   def compensationRetentionMs(spark: SparkSession): Long =
@@ -1318,7 +1333,7 @@ object FeatureGate {
       JavaUtils.timeStringAsMs(
         spark.conf
           .getOption(CompensationRetentionKey)
-          .orElse(spark.sparkContext.getConf.getOption(CompensationRetentionKey))
+          .orElse(SparkSessionAccess.contextConf(spark).getOption(CompensationRetentionKey))
           .getOrElse(CompensationRetentionDefault)
           .trim
       )
@@ -1330,32 +1345,32 @@ object FeatureGate {
   def allowNonDeterministic(spark: SparkSession): Boolean =
     spark.conf
       .getOption(AllowNonDeterministicKey)
-      .orElse(spark.sparkContext.getConf.getOption(AllowNonDeterministicKey))
+      .orElse(SparkSessionAccess.contextConf(spark).getOption(AllowNonDeterministicKey))
       .exists(_.trim.equalsIgnoreCase("true"))
 
   def validateOnly(spark: SparkSession): Boolean =
     spark.conf
       .getOption(ValidateOnlyKey)
-      .orElse(spark.sparkContext.getConf.getOption(ValidateOnlyKey))
+      .orElse(SparkSessionAccess.contextConf(spark).getOption(ValidateOnlyKey))
       .exists(_.trim.equalsIgnoreCase("true"))
 
   def explainStandIns(spark: SparkSession): Boolean =
     validateOnly(spark) ||
       spark.conf
         .getOption(ExplainStandInsKey)
-        .orElse(spark.sparkContext.getConf.getOption(ExplainStandInsKey))
+        .orElse(SparkSessionAccess.contextConf(spark).getOption(ExplainStandInsKey))
         .exists(_.trim.equalsIgnoreCase("true"))
 
   def clockWindowEnabled(spark: SparkSession): Boolean =
     spark.conf
       .getOption(ClockWindowEnabledKey)
-      .orElse(spark.sparkContext.getConf.getOption(ClockWindowEnabledKey))
+      .orElse(SparkSessionAccess.contextConf(spark).getOption(ClockWindowEnabledKey))
       .forall(!_.trim.equalsIgnoreCase("false"))
 
   def clockWindowMaxLookupBytes(spark: SparkSession): Long =
     spark.conf
       .getOption(ClockWindowMaxLookupBytesKey)
-      .orElse(spark.sparkContext.getConf.getOption(ClockWindowMaxLookupBytesKey))
+      .orElse(SparkSessionAccess.contextConf(spark).getOption(ClockWindowMaxLookupBytesKey))
       .flatMap(value => scala.util.Try(org.apache.spark.network.util.JavaUtils.byteStringAsBytes(value.trim)).toOption)
       .filter(_ >= 0L)
       .getOrElse(ClockWindowMaxLookupBytesDefault)
@@ -1363,25 +1378,25 @@ object FeatureGate {
   def clockWindowMaintainedReadsEnabled(spark: SparkSession): Boolean =
     spark.conf
       .getOption(ClockWindowMaintainedReadsEnabledKey)
-      .orElse(spark.sparkContext.getConf.getOption(ClockWindowMaintainedReadsEnabledKey))
+      .orElse(SparkSessionAccess.contextConf(spark).getOption(ClockWindowMaintainedReadsEnabledKey))
       .forall(!_.trim.equalsIgnoreCase("false"))
 
   def clockWindowClockDeltaEnabled(spark: SparkSession): Boolean =
     spark.conf
       .getOption(ClockWindowClockDeltaEnabledKey)
-      .orElse(spark.sparkContext.getConf.getOption(ClockWindowClockDeltaEnabledKey))
+      .orElse(SparkSessionAccess.contextConf(spark).getOption(ClockWindowClockDeltaEnabledKey))
       .forall(!_.trim.equalsIgnoreCase("false"))
 
   def clockWindowRegionProofEnabled(spark: SparkSession): Boolean =
     spark.conf
       .getOption(ClockWindowRegionProofEnabledKey)
-      .orElse(spark.sparkContext.getConf.getOption(ClockWindowRegionProofEnabledKey))
+      .orElse(SparkSessionAccess.contextConf(spark).getOption(ClockWindowRegionProofEnabledKey))
       .forall(!_.trim.equalsIgnoreCase("false"))
 
   def clockWindowMaxProbeBytes(spark: SparkSession): Long =
     spark.conf
       .getOption(ClockWindowMaxProbeBytesKey)
-      .orElse(spark.sparkContext.getConf.getOption(ClockWindowMaxProbeBytesKey))
+      .orElse(SparkSessionAccess.contextConf(spark).getOption(ClockWindowMaxProbeBytesKey))
       .flatMap(value => scala.util.Try(org.apache.spark.network.util.JavaUtils.byteStringAsBytes(value.trim)).toOption)
       .filter(_ >= 0L)
       .getOrElse(ClockWindowMaxProbeBytesDefault)
@@ -1390,43 +1405,43 @@ object FeatureGate {
     boolConf(conf, CostModelEnabledKey, default = false)
 
   def costModelEnabled(spark: SparkSession): Boolean =
-    costModelEnabled(spark.sparkContext.getConf)
+    costModelEnabled(SparkSessionAccess.contextConf(spark))
 
   def runtimeEmptyDeltaSkipEnabled(conf: SparkConf): Boolean =
     boolConf(conf, RuntimeEmptyDeltaSkipEnabledKey, default = false)
 
   def runtimeEmptyDeltaSkipEnabled(spark: SparkSession): Boolean =
-    runtimeEmptyDeltaSkipEnabled(spark.sparkContext.getConf)
+    runtimeEmptyDeltaSkipEnabled(SparkSessionAccess.contextConf(spark))
 
   def netZeroReloadSkipEnabled(spark: SparkSession): Boolean =
     spark.conf
       .getOption(NetZeroReloadSkipEnabledKey)
-      .orElse(spark.sparkContext.getConf.getOption(NetZeroReloadSkipEnabledKey))
+      .orElse(SparkSessionAccess.contextConf(spark).getOption(NetZeroReloadSkipEnabledKey))
       .forall(!_.trim.equalsIgnoreCase("false"))
 
   def appendStateEnabled(spark: SparkSession): Boolean =
     spark.conf
       .getOption(AppendStateEnabledKey)
-      .orElse(spark.sparkContext.getConf.getOption(AppendStateEnabledKey))
+      .orElse(SparkSessionAccess.contextConf(spark).getOption(AppendStateEnabledKey))
       .forall(!_.trim.equalsIgnoreCase("false"))
 
   def appendStateSummariesEnabled(spark: SparkSession): Boolean =
     spark.conf
       .getOption(AppendStateSummariesEnabledKey)
-      .orElse(spark.sparkContext.getConf.getOption(AppendStateSummariesEnabledKey))
+      .orElse(SparkSessionAccess.contextConf(spark).getOption(AppendStateSummariesEnabledKey))
       .forall(_.trim.equalsIgnoreCase("true"))
 
   def maintainedDeltasEnabled(spark: SparkSession): Boolean =
     spark.conf
       .getOption(MaintainedDeltasEnabledKey)
-      .orElse(spark.sparkContext.getConf.getOption(MaintainedDeltasEnabledKey))
+      .orElse(SparkSessionAccess.contextConf(spark).getOption(MaintainedDeltasEnabledKey))
       .exists(_.trim.equalsIgnoreCase("true"))
 
   def driverAdmissionEnabled(conf: SparkConf): Boolean =
     boolConf(conf, DriverAdmissionEnabledKey, default = false)
 
   def driverAdmissionEnabled(spark: SparkSession): Boolean =
-    driverAdmissionEnabled(spark.sparkContext.getConf)
+    driverAdmissionEnabled(SparkSessionAccess.contextConf(spark))
 
   def driverAdmissionMaxConcurrent(conf: SparkConf): Int =
     scala.util
@@ -1435,7 +1450,7 @@ object FeatureGate {
       .max(1)
 
   def driverAdmissionMaxConcurrent(spark: SparkSession): Int =
-    driverAdmissionMaxConcurrent(spark.sparkContext.getConf)
+    driverAdmissionMaxConcurrent(SparkSessionAccess.contextConf(spark))
 
   def driverAdmissionMinHeapHeadroomBytes(conf: SparkConf): Long =
     scala.util
@@ -1446,7 +1461,7 @@ object FeatureGate {
       }
 
   def driverAdmissionMinHeapHeadroomBytes(spark: SparkSession): Long =
-    driverAdmissionMinHeapHeadroomBytes(spark.sparkContext.getConf)
+    driverAdmissionMinHeapHeadroomBytes(SparkSessionAccess.contextConf(spark))
 
   /** Spark conf overrides that switch on runtime-filter pushdown for the wrapped
     * refresh statements. Empty when [[RuntimeFilterEnabledKey]] is off. The
@@ -1470,7 +1485,7 @@ object FeatureGate {
 
   def runtimeFilterConfOverrides(spark: SparkSession): Map[String, String] =
     runtimeFilterConfOverrides(
-      spark.sparkContext.getConf,
+      SparkSessionAccess.contextConf(spark),
       spark.version.takeWhile(_ != '.').toInt
     )
 

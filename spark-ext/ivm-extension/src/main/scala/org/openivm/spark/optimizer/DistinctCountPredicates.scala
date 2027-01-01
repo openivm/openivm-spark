@@ -27,7 +27,7 @@ private[spark] object DistinctCountPredicates {
   val EnabledKey = "spark.openivm.refresh.distinctCountPredicates.enabled"
 
   private def enabled(spark: SparkSession, default: Boolean = false): Boolean =
-    spark.sparkContext.getConf.getBoolean(EnabledKey, default)
+    org.apache.spark.sql.openivm.SparkSessionAccess.contextConf(spark).getBoolean(EnabledKey, default)
 
   // Group repair stores the final values, so the build needs no per-value
   // multiplicities for counts observed solely through a zero/one test.

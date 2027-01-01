@@ -10,6 +10,7 @@
  */
 package org.apache.spark.sql.openivm
 
+import org.apache.spark.SparkConf
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.catalog.CatalogTable
 import org.apache.spark.sql.connector.catalog.{Table, V1Table}
@@ -23,6 +24,11 @@ object SparkSessionAccess {
     case entry: V1Table => Some(entry.catalogTable)
     case _              => None
   }
+
+  /** The live SparkContext configuration, to read only. `SparkContext.getConf` copies every entry on each call, which
+    * adds up in rules that run for each plan.
+    */
+  def contextConf(spark: SparkSession): SparkConf = spark.sparkContext.conf
 
   /** One key of the live SparkContext configuration. `SparkContext.getConf`
     * copies every entry on each call; per-shard state paths read a few keys.
