@@ -111,7 +111,8 @@ private[commands] object RangeAggregateState extends org.apache.spark.internal.L
         batch.startVersionExclusive,
         batch.endVersionInclusive,
         allowMaintenance = true,
-        read = read
+        read = read,
+        keepContract = true
       )
       // A log input is read from its Delta log (LogInputs).
       val raw =

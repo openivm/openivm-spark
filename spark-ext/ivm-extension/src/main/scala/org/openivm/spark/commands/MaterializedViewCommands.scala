@@ -44,9 +44,11 @@ import org.apache.spark.sql.catalyst.plans.logical.{
   InsertIntoStatement,
   Join,
   LocalLimit,
+  LocalRelation,
   LogicalPlan,
   MergeIntoTable,
   Offset,
+  OneRowRelation,
   OverwriteByExpression,
   Project,
   Sort,
@@ -3481,6 +3483,8 @@ private[commands] object MvCommandHelper {
         view <- Seq(name, MvCatalog.qualifiedName(spark, name)).distinct
         data <- Seq(view, dataTableId(view))
         location = mvLocation(spark, data)
+        // A failed CREATE in this session may have cached the location as having no Delta table.
+        _ = DeltaLog.invalidateCache(spark, new Path(location))
         if DeltaTable.isDeltaTable(spark, location)
       } yield (view, data, location)
       if (candidates.nonEmpty)
@@ -7517,6 +7521,7 @@ case class CreateMaterializedViewCommand(
     var provenLoad                              = Option.empty[(String, Long)]
     var createdPublicView: Option[CatalogTable] = None
     var wrapperDdlIssued                        = false
+    var wrapperDdlReturned                      = false
     var publicationCommitted                    = false
     var publicationRecorded                     = false
     var pendingEdges                            = Option.empty[MvMetadata]
@@ -8144,6 +8149,7 @@ case class CreateMaterializedViewCommand(
                 spark.sql(viewSql)
                 val installed = SessionCatalogLookup.getTableMetadata(spark, name)
                 CommandConcurrencyInjection.afterPublicViewDdl.value.foreach(_())
+                wrapperDdlReturned = true
                 sqlLog.recordExecutedStatement(viewSql)
                 installed
               }(_._1)
@@ -8453,9 +8459,32 @@ case class CreateMaterializedViewCommand(
               // generation so an exact retry reuses the same markers instead of orphaning them.
               val unpublished = pendingEdges.forall(m => MvCatalog.lookupStored(spark, m.name).isEmpty)
               if (unpublished && pendingEdges.nonEmpty) metadataPublicationAttempted(false)
-              // A catalog error can arrive after CREATE VIEW committed. Preserve the sealed data it may already expose.
+              // A returned CREATE VIEW may have been replaced before registration. A failed DDL can instead
+              // have collided with an unrelated view; only roll back when none of its leaves can read our backing.
+              def mayReadBacking: Boolean = {
+                val backing = URI.create(deltaDataPath(spark.sessionState.newHadoopConf(), dataLocation))
+                spark
+                  .table(sqlIdent(name))
+                  .queryExecution
+                  .analyzed
+                  .collectWithSubqueries {
+                    case _: OneRowRelation | _: LocalRelation => false
+                    case leaf if leaf.children.isEmpty =>
+                      relationDeltaLogs(leaf) match {
+                        case Seq(Some(log)) =>
+                          log.dataPath.toUri.normalize() == backing || !writtenDataTableId.exists { written =>
+                            val snapshot = log.update()
+                            snapshot.version >= 0 && written.nonEmpty &&
+                            Option(snapshot.metadata.id).exists(id => id.nonEmpty && id != written)
+                          }
+                        case _ => true
+                      }
+                  }
+                  .contains(true)
+              }
               val wrapperMayBeVisible = wrapperDdlIssued && createProof.nonEmpty &&
-                MvCatalog.relationExists(spark, sqlIdent(name))
+                MvCatalog.relationExists(spark, sqlIdent(name)) &&
+                (wrapperDdlReturned || spark.sessionState.catalog.isTempView(name) || mayReadBacking)
               if (
                 unpublished && rollbackOwnedArtifactsOnFailure && !wrapperMayBeVisible && !(createProof.isDefined && reusedDeltaPath)
               ) {
@@ -24948,6 +24977,7 @@ case class DropMaterializedViewCommand(
                     (!meta.usesBackingDataTable || !MvCatalog.relationExists(spark, sqlIdent(dataTableId(name))))
                 } =>
               outcome = "drop_missing_ignored"
+              if (ifExists && candidate.isEmpty) reclaimInterruptedCreates(spark, name)
               OpenIvmStateSync.retryDropBackup(spark)
             case None if ifExists =>
               outcome = "drop_missing_ignored"

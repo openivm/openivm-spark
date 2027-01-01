@@ -126,9 +126,9 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         baseline.startsWith(s"${spark.version}:${scope.tag}:")
     )
 
-  private def effectiveInput(spark: SparkSession, ignored: Set[String], semantic: Boolean = true): Map[String, String] =
-    if (semantic) SqlSettingsDigestInput.semantic(spark, ignored ++ Physical)
-    else SqlSettingsDigestInput.registrations(spark, SqlSettingsDigestInput.effective(spark, ignored ++ Physical)).head
+  private def effectiveInputs(spark: SparkSession, ignored: Set[String], semantic: Boolean): List[Map[String, String]] =
+    if (semantic) List(SqlSettingsDigestInput.semantic(spark, ignored ++ Physical))
+    else SqlSettingsDigestInput.registrations(spark, SqlSettingsDigestInput.effective(spark, ignored ++ Physical))
 
   // Spark reads spark.sql.binaryOutputStyle where it renders bytes as text (casts, pretty
   // strings, CSV/XML generators) or parses text into bytes (CSV/XML readers). Writes store raw
@@ -191,7 +191,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     val scope   = recorded(spark, baseline)
     // Old cuts hashed display strings, including the zone and lazily registered defaults.
     val inputs =
-      if (scope.isDefined) List(effectiveInput(spark, ignored, baseline.contains(":semantic:")))
+      if (scope.isDefined) effectiveInputs(spark, ignored, baseline.contains(":semantic:"))
       else SqlSettingsDigestInput.registrations(spark, SqlSettingsDigestInput(spark, ignored))
     def accepts(input: Map[String, String]) = scope match {
       case Some(proof) => proof.matches(spark, input, baseline, plan)
@@ -251,8 +251,9 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       }
       // A refresh judges the style on its own plan. Keep it whenever either plan
       // renders binary values as text, so the full digest still matches.
-      val plans = query +: repairQuery.toList
-      val input = effectiveInput(spark, SqlSettingsDigestInput.unusedCatalogOptions(spark, plans))
+      val plans   = query +: repairQuery.toList
+      val ignored = SqlSettingsDigestInput.unusedCatalogOptions(spark, plans)
+      val input   = SqlSettingsDigestInput.semantic(spark, ignored ++ Physical)
       scopes.find(scope => plans.forall(scope.permits)).map(scope => key -> scope.digest(spark, input, exact = true))
     }
 
@@ -4780,21 +4781,26 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
 
   private def settingsDifference(spark: SparkSession, baseline: String, plan: LogicalPlan): Seq[String] =
     recorded(spark, baseline).toSeq.flatMap { scope =>
-      val input = effectiveInput(
+      val semantic = baseline.contains(":semantic:")
+      effectiveInputs(
         spark,
         SqlSettingsDigestInput.unusedCatalogOptions(spark, Seq(plan)),
-        baseline.contains(":semantic:")
-      )
-      if (scope.raw && formatsBinary(plan) && baseline.startsWith(scope.digest(spark, input, exact = false)))
-        Seq("the binary output style excluded, but this refresh plan renders binary values as text")
-      else
-        namedSettings
-          .filterNot(scope.excluded)
-          .filter { key =>
-            Seq(input - key, input.updated(key, "true"), input.updated(key, "false"))
-              .exists(candidate => candidate != input && scope.matches(spark, candidate, baseline, plan))
-          }
-          .map(key => s"a different $key")
+        semantic
+      ).flatMap { input =>
+        if (
+          scope.raw && formatsBinary(plan) &&
+          baseline.startsWith(scope.digest(spark, input, exact = false, semantic = semantic))
+        )
+          Seq("the binary output style excluded, but this refresh plan renders binary values as text")
+        else
+          namedSettings
+            .filterNot(scope.excluded)
+            .filter { key =>
+              Seq(input - key, input.updated(key, "true"), input.updated(key, "false"))
+                .exists(candidate => candidate != input && scope.matches(spark, candidate, baseline, plan))
+            }
+            .map(key => s"a different $key")
+      }.distinct
     }
 
   private[commands] def comparableResult(schema: StructType, keys: Seq[String]): Boolean =
