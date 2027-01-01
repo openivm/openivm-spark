@@ -24362,8 +24362,10 @@ private[spark] object MaterializedViewLifecycle extends org.apache.spark.interna
         generation.foreach(recordDeletion(spark, meta, _))
         if (ownership.dataOwned)
           ownership.dataTableId.foreach(CreateRecoveryProof.retire(spark, meta.location, _))
-        fs.delete(hadoopPath, /* recursive = */ true)
-        awaitOwnedPathAbsent(fs, hadoopPath)
+        CascadeDropTiming.track("storage") {
+          fs.delete(hadoopPath, /* recursive = */ true)
+          awaitOwnedPathAbsent(fs, hadoopPath)
+        }
       }
     if (pathExisted && ownedData && !pathDeleted)
       throw new java.io.IOException(
@@ -24372,7 +24374,7 @@ private[spark] object MaterializedViewLifecycle extends org.apache.spark.interna
 
     if (meta.usesBackingDataTable) {
       if (ownership.publicOwned || replacedBacking) {
-        spark.sql(s"DROP VIEW IF EXISTS ${sqlIdent(name)}")
+        CascadeDropTiming.track("catalog") { spark.sql(s"DROP VIEW IF EXISTS ${sqlIdent(name)}") }
         OpenIvmInsightEvents.action(
           spark,
           operationId,
@@ -24385,7 +24387,7 @@ private[spark] object MaterializedViewLifecycle extends org.apache.spark.interna
         )
       }
       if (ownedBacking) {
-        spark.sql(s"DROP TABLE IF EXISTS ${sqlIdent(backing)}")
+        CascadeDropTiming.track("catalog") { spark.sql(s"DROP TABLE IF EXISTS ${sqlIdent(backing)}") }
         OpenIvmInsightEvents.action(
           spark,
           operationId,
@@ -24398,7 +24400,7 @@ private[spark] object MaterializedViewLifecycle extends org.apache.spark.interna
         )
       }
     } else if (ownership.publicOwned) {
-      spark.sql(s"DROP TABLE IF EXISTS ${sqlIdent(name)}")
+      CascadeDropTiming.track("catalog") { spark.sql(s"DROP TABLE IF EXISTS ${sqlIdent(name)}") }
       OpenIvmInsightEvents.action(
         spark,
         operationId,
@@ -24411,7 +24413,7 @@ private[spark] object MaterializedViewLifecycle extends org.apache.spark.interna
       )
     }
 
-    if ((ownedData || resumed) && !awaitOwnedPathAbsent(fs, hadoopPath))
+    if ((ownedData || resumed) && !CascadeDropTiming.track("storage")(awaitOwnedPathAbsent(fs, hadoopPath)))
       throw new java.io.IOException(
         s"MV storage at ${meta.location} is occupied after catalog DROP; refusing to reclaim it"
       )
@@ -24440,7 +24442,7 @@ private[spark] object MaterializedViewLifecycle extends org.apache.spark.interna
       meta.properties
         .get(MvMetadata.TargetDeltaTableIdKey)
         .foreach(CreatePublicationLedger.forget(spark, meta.location, _))
-    retireState(spark, name, meta, operationId, onCatalogRemoved, cascadeRoot)
+    CascadeDropTiming.track("retire")(retireState(spark, name, meta, operationId, onCatalogRemoved, cascadeRoot))
   }
 
   private[commands] def retireState(
@@ -24568,7 +24570,8 @@ case class DropMaterializedViewCommand(
     AttributeReference("kind", StringType, nullable = false)()
   )
 
-  override def run(spark: SparkSession): Seq[Row] = LakehouseRoots.command(spark)(dropView(spark))
+  override def run(spark: SparkSession): Seq[Row] =
+    CascadeDropTiming.collect(spark, name.unquotedString)(LakehouseRoots.command(spark)(dropView(spark)))
 
   private def dropView(spark: SparkSession): Seq[Row] = {
     import MvCommandHelper._
@@ -24698,7 +24701,9 @@ case class DropMaterializedViewCommand(
           )
       }
       def discover(meta: MvMetadata): StreamingTableManager.CascadePlan =
-        StreamingTableManager.resolveMaterializedCascadePlan(spark, meta, restrict = !allowCascade)
+        CascadeDropTiming.track("plan") {
+          StreamingTableManager.resolveMaterializedCascadePlan(spark, meta, restrict = !allowCascade)
+        }
 
       def changedDependencies(): Nothing = {
         planned = None
@@ -24749,10 +24754,15 @@ case class DropMaterializedViewCommand(
       def withAdmission[A](body: LifecycleDeadline => A): A = {
         @scala.annotation.tailrec
         def attempt(): A = {
-          val deadline = admission()
-          val keys     = rootKeys ++ planned.toSeq.flatMap(_.descendants.map(_.identity))
+          val deadline     = admission()
+          val keys         = rootKeys ++ planned.toSeq.flatMap(_.descendants.map(_.identity))
+          val waitingSince = System.nanoTime()
           val result =
-            try Some(RefreshMutex.withLocks(Seq(cascadeKey), keys, deadline)(body(deadline)))
+            try
+              Some(RefreshMutex.withLocks(Seq(cascadeKey), keys, deadline) {
+                CascadeDropTiming.record("admission", waitingSince)
+                body(deadline)
+              })
             catch {
               case ReplanCascade => None
               case RetryDiscovery =>
@@ -24825,12 +24835,14 @@ case class DropMaterializedViewCommand(
               val plannedPlan = planned.getOrElse(throw RetryDiscovery)
               val plan =
                 try
-                  StreamingTableManager.resolveMaterializedCascadePlan(
-                    spark,
-                    meta,
-                    plannedPlan.observed,
-                    restrict = !allowCascade
-                  )
+                  CascadeDropTiming.track("revalidate") {
+                    StreamingTableManager.resolveMaterializedCascadePlan(
+                      spark,
+                      meta,
+                      plannedPlan.observed,
+                      restrict = !allowCascade
+                    )
+                  }
                 catch {
                   case (_: AnalysisException | _: java.io.FileNotFoundException) if allowCascade && !retriedDiscovery =>
                     throw RetryDiscovery
@@ -24913,7 +24925,7 @@ case class DropMaterializedViewCommand(
           s"[openivm] DROP MATERIALIZED VIEW ${qualified(rootName.nameParts)} also dropped dependent materialized views (leaves first): " +
             dropped.map(_._1).mkString(", ")
         )
-      publish()
+      CascadeDropTiming.track("sync")(publish())
       OpenIvmInsightEvents.operationFinished(
         spark,
         operationId,
