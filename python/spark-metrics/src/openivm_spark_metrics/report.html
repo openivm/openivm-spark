@@ -16,32 +16,53 @@
   .ov-snapshot small, .ov-snapshot p, .ov-snapshot dt { color: #605e5c; }
   .ov-result { margin-bottom: 16px; }
   .ov-result strong { color: #004578; }
-  .ov-bar { display: flex; height: 9px; overflow: hidden; gap: 2px; border-radius: 5px; background: #eff6fc; }
-  .ov-bar span { background: #0078d4; min-width: 1px; }
+  .ov-bar { display: flex; height: 21px; overflow: hidden; gap: 2px; border-radius: 5px; background: #eff6fc; }
+  .ov-bar span { flex-basis: 0; min-width: 1px; background: #0078d4; color: #fff; overflow: hidden;
+    text-align: center; font-size: 11px; font-weight: 600; line-height: 21px; }
   .ov-bar span:nth-child(even) { background: #71afe5; }
   .ov-bar span:nth-child(n+4) { background: #9cc9f0; }
+  .ov-bar span:nth-child(even), .ov-bar span:nth-child(n+4) { color: #004578; }
+  .ov-snapshot .ov-bar-note { margin-top: 4px; font-size: 12px; }
   .ov-zone { background: #eff6fc; border: 1px solid #9cc9f0; border-radius: 10px; padding: 12px; margin: 0; }
   .ov-zone figcaption { color: #005a9e; font-weight: 600; margin-bottom: 10px; }
-  .ov-flow { display: grid; grid-template-columns: minmax(220px, 2fr) minmax(156px, 1fr) minmax(82px, .75fr);
-    align-items: center; }
-  .ov-node { border: 1px solid #9cc9f0; border-radius: 8px; background: #fff; padding: 9px 11px; min-width: 0; }
+  .ov-flow { display: grid; grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr) minmax(0, .85fr)
+    minmax(0, .25fr) minmax(0, 1.15fr); }
+  .ov-no-state .ov-flow { grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr) minmax(0, .85fr); }
+  .ov-node { border: 1px solid #9cc9f0; border-radius: 8px; background: #fff; padding: 9px 11px;
+    min-width: 0; align-content: center; }
   .ov-node h3 { margin-bottom: 3px; }
   .ov-node svg:not(.ov-onelake) { stroke: #005a9e; fill: none; stroke-width: 1.5; }
   .ov-node ul { list-style: none; margin: 0; padding: 0; }
   .ov-node li { border-top: 1px solid #edebe9; padding: 3px 0; display: flex; flex-wrap: wrap;
     justify-content: space-between; gap: 2px 8px; }
   .ov-node li span:last-child { font-weight: 600; font-variant-numeric: tabular-nums; }
-  .ov-driver-track .ov-node { width: fit-content; margin: 0 auto; }
-  .ov-down { font-size: 22px; line-height: 1; text-align: center; padding: 3px 0; }
-  .ov-control { color: #605e5c; }
-  .ov-wire { position: relative; text-align: center; padding: 4px 8px; color: #005a9e; }
-  .ov-wire > span { display: block; font-size: 24px; line-height: 1; }
-  .ov-wire dl { width: fit-content; max-width: 100%; margin: 2px auto 0; border-radius: 6px; background: #deecf9; }
-  .ov-wire dl:not(:empty) { padding: 2px 6px; }
+  .ov-driver-node { grid-area: 1 / 1; }
+  .ov-compact .ov-driver-node { grid-row: 1 / 4; }
+  .ov-workers-node { grid-area: 3 / 1; }
+  .ov-shuffle-node { grid-area: 3 / 3; }
+  .ov-state-node { grid-area: 1 / 5; }
+  .ov-storage-node { grid-row: 5; grid-column: 1 / -1; }
+  .ov-schedule { grid-area: 2 / 1; min-height: 19px; }
+  .ov-wire.ov-schedule { color: #605e5c; }
+  .ov-wire.ov-shuffle { grid-area: 3 / 2; padding: 7px; }
+  .ov-wire.ov-state { grid-area: 1 / 2 / 2 / 5; }
+  .ov-io { grid-area: 4 / 1; min-height: 56px; }
+  .ov-backup { grid-area: 2 / 5 / 5 / 6; min-height: 44px; }
+  .ov-wire { display: grid; place-items: center; position: relative; color: #0078d4; }
+  .ov-wire > span { position: absolute; background: currentColor; }
+  .ov-wire > span::before, .ov-both > span::after { content: ""; position: absolute; width: 5px; height: 5px;
+    border: solid currentColor; border-width: 0 1px 1px 0; }
+  .ov-shuffle > span, .ov-state > span { left: 0; right: 0; height: 1px; }
+  .ov-shuffle > span::before, .ov-state > span::before { right: 2px; top: -2.5px; transform: rotate(-45deg); }
+  .ov-shuffle > span::after, .ov-state > span::after { left: 2px; top: -2.5px; transform: rotate(135deg); }
+  .ov-schedule > span, .ov-io > span, .ov-backup > span { top: 0; bottom: 0; width: 1px; }
+  .ov-schedule > span::before, .ov-io > span::before, .ov-backup > span::before {
+    bottom: 2px; left: -2.5px; transform: rotate(45deg); }
+  .ov-io > span::after { top: 2px; left: -2.5px; transform: rotate(225deg); }
+  .ov-wire dl { position: relative; width: fit-content; max-width: 100%; margin: 0; padding: 2px 6px;
+    border-radius: 6px; background: #deecf9; }
   .ov-wire dl div { column-gap: 8px; font-size: 12px; }
   .ov-wire dt { color: #005a9e; }
-  .ov-ports { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
-  .ov-ports .ov-node { border-color: #c8c6c4; }
   .ov-snapshot dl { margin: 0; }
   .ov-snapshot dl div { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 2px 8px; }
   .ov-snapshot dd { margin: 0; font-weight: 600; font-variant-numeric: tabular-nums; }
@@ -54,9 +75,11 @@
   .ov-snapshot th { background: #f3f2f1; }
   @media (max-width: 600px) {
     .ov-snapshot { padding: 12px; }
-    .ov-flow, .ov-ports { grid-template-columns: minmax(0, 1fr); }
-    .ov-flow .ov-wire > span { transform: rotate(90deg); }
-    .ov-node { min-width: 0; }
+    .ov-node { padding: 5px; }
+    .ov-node h3 { gap: 4px; font-size: 12px; }
+    .ov-node svg { width: 14px; height: 14px; }
+    .ov-wire dl { padding: 2px 3px; }
+    .ov-wire.ov-shuffle { padding: 3px; }
   }
 </style>
 <main class="ov-snapshot">
@@ -72,17 +95,15 @@
     <symbol id="ov-shuffle" viewBox="0 0 20 20"><path d="M2 5h3l10 10h3m-3-3 3 3-3 3M2 15h3l3-3m4-4 3-3h3m-3-3 3 3-3 3"/></symbol>
     <symbol id="ov-state" viewBox="0 0 20 20"><ellipse cx="10" cy="5" rx="7" ry="3"/><path d="M3 5v10c0 4 14 4 14 0V5M3 10c0 4 14 4 14 0"/></symbol>
   </svg>
-  <figure class="ov-zone">
+  <figure class="ov-zone$layout">
     <figcaption>Spark application · data and state flow</figcaption>
-    $driver_flow
     <div class="ov-flow">
+      $driver_node
       $compute
       $shuffle_flow
-    </div>
-    <div class="ov-ports">
-      <div$storage_hidden>
-        <div class="ov-wire"><span aria-hidden="true">↕</span><dl>$storage</dl></div>
-        <div class="ov-node">
+      $state_flow
+      $storage_wire
+      <div class="ov-node ov-storage-node"$storage_hidden>
         <h3>
           <svg class="ov-onelake" aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="20" height="20" fill="currentColor">
             <path fill="url(#i678abc-a)" d="M9.284 13.42c2.195-1.268 2.918-4.127 1.614-6.386S6.756 3.972 4.56 5.24s-2.919 4.126-1.614 6.385 4.14 3.063 6.337 1.795Z"/>
@@ -115,9 +136,7 @@
           Data storage / OneLake on Fabric
         </h3>
         <p><small>All reported Spark sources and sinks; not OneLake-specific.</small></p>
-        </div>
       </div>
-      $state_flow
     </div>
   </figure>
   <p class="ov-note"><i>Blue arrows: data and state · Gray arrow: scheduling.

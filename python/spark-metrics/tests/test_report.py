@@ -41,6 +41,8 @@ class ReportTest(TestCase):
         self.assertIn("53 ms preparing metadata", summary)
         self.assertNotIn("acquiring locks", summary)
         self.assertEqual(summary.count('flex-grow:'), 6)
+        self.assertIn(">64%</span>", summary)
+        self.assertIn("including remaining phases and unprofiled time", summary)
         self.assertIn("Lab &lt;Spark&gt;", page)
         self.assertIn("Executor 0</span><span>2.5 s · 83.3%", page)
         self.assertIn("Executor 1</span><span>500 ms · 16.7%", page)

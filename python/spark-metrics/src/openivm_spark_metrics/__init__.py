@@ -115,11 +115,16 @@ def _metrics(*items):
     )
 
 
-def _node(title, icon, body="", extra_class=""):
+def _node(title, icon, body=""):
     return (
-        f'<div class="ov-node{extra_class}"><h3><svg aria-hidden="true"><use href="#ov-{icon}"/>'
+        f'<div class="ov-node ov-{icon}-node"><h3><svg aria-hidden="true"><use href="#ov-{icon}"/>'
         f"</svg>{title}</h3>{body}</div>"
     )
+
+
+def _wire(kind, label="", both=False):
+    direction = " ov-both" if both else ""
+    return f'<div class="ov-wire ov-{kind}{direction}"><span aria-hidden="true"></span>{label}</div>'
 
 
 def _table(rows, headings, columns, limit, empty):
@@ -171,11 +176,19 @@ def _refresh_summary(profile):
     summary += ": " + ", ".join(f"{_time(ms)} {label}" for ms, label in top) + ".</p>"
     other = total - sum(ms for ms, _ in top)
     segments = top + ([(other, "other time")] if other else [])
-    bar = "".join(
-        f'<span style="flex-grow:{ms}" title="{label}: {_time(ms)}"></span>'
-        for ms, label in segments
+    bar = ""
+    for ms, label in segments:
+        share = 100 * ms / total
+        share_label = f"{share:.0f}%"
+        bar += (
+            f'<span style="flex-grow:{ms}" title="{label}: {_time(ms)} ({share_label})">'
+            f'{share_label if share >= 10 else ""}</span>'
+        )
+    rest = f" Other time: {_time(other)} ({100 * other / total:.0f}%), including remaining phases and unprofiled time." if other else ""
+    return (
+        summary + f'<div class="ov-bar" aria-hidden="true">{bar}</div>'
+        f'<p class="ov-bar-note">Small segments correspond to the phases above.{rest}</p></section>'
     )
-    return summary + f'<div class="ov-bar" aria-hidden="true">{bar}</div></section>'
 
 
 def _render(app, app_id, version, master, driver, workers, profile, statements, span, profile_note, log_note, warnings,
@@ -204,25 +217,22 @@ def _render(app, app_id, version, master, driver, workers, profile, statements, 
         + "</span></li>"
         for row in sorted(workers, key=lambda record: (-record["duration"], record["id"]))
     )
-    if workers and not local:
-        driver_flow = '<div class="ov-flow"><div class="ov-driver-track">'
-        driver_flow += _node("Driver", "driver")
-        driver_flow += '<div class="ov-down ov-control" aria-hidden="true">↓</div></div></div>'
-        compute = _node(
+    clustered = bool(workers) and not local
+    driver_node = _node("Driver", "driver", f"<dl>{driver_metrics}</dl>")
+    compute = (
+        _wire("schedule") + _node(
             "Executors", "workers",
             f'<p>{sum(row["active"] for row in workers)} active · {_time(executor_ms)} task time</p>'
             f"<ul>{executor_rows}</ul>",
         )
-    else:
-        driver_flow = ""
-        compute = _node("Driver", "driver", f"<dl>{driver_metrics}</dl>")
+        if clustered else ""
+    )
     shuffle = _metrics(
         ("Read", display(retained, "read", _bytes)),
         ("Written", display(retained, "write", _bytes)),
     )
     shuffle_flow = (
-        f'<div class="ov-wire"><span aria-hidden="true">↔</span><dl>{shuffle}</dl></div>'
-        + _node("Shuffle", "shuffle")
+        _wire("shuffle", f"<dl>{shuffle}</dl>", both=True) + _node("Shuffle", "shuffle")
         if shuffle else ""
     )
     storage = _metrics(
@@ -232,12 +242,10 @@ def _render(app, app_id, version, master, driver, workers, profile, statements, 
     rocksdb = state_time("rocksdb_operation")
     state = _metrics(("RocksDB operations", _time(rocksdb) if rocksdb is not None else None))
     backup = state_time("state_backup")
-    backup_label = _metrics(("State backup", _time(backup) if backup is not None else None))
-    state_flow = (
-        f'<div><div class="ov-wire"><span aria-hidden="true">↓</span><dl>{backup_label}</dl></div>'
-        + _node("OpenIVM state store", "state", f"<dl>{state}</dl>") + "</div>"
-        if state or backup is not None else ""
-    )
+    has_state = bool(state) or backup is not None
+    state_flow = _wire("state", both=True) + _node("OpenIVM state store", "state", f"<dl>{state}</dl>") if has_state else ""
+    if backup is not None:
+        state_flow += _wire("backup", f'<dl>{_metrics(("State backup", _time(backup)))}</dl>')
 
     profile_title = (
         f'{profile[0]["view_name"]} · {profile[0]["profile_timestamp"]} · {profile[0]["refresh_id"]}'
@@ -263,11 +271,12 @@ def _render(app, app_id, version, master, driver, workers, profile, statements, 
         app_id=_text(app_id),
         version=_text(version),
         refresh_summary=_refresh_summary(profile),
-        driver_flow=driver_flow,
+        layout=(" ov-cluster" if clustered else " ov-compact") + ("" if has_state else " ov-no-state"),
+        driver_node=driver_node,
         compute=compute,
         shuffle_flow=shuffle_flow,
-        storage=storage,
-        storage_hidden="" if storage else " hidden",
+        storage_wire=_wire("io", f"<dl>{storage}</dl>", both=True) if storage else "",
+        storage_hidden="" if storage or backup is not None else " hidden",
         state_flow=state_flow,
         warnings="".join(f'<p role="status">{_text(message)}</p>' for message in warnings),
         profile_title=_text(profile_title),

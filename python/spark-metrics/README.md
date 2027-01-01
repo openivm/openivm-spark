@@ -28,7 +28,8 @@ summary, set `spark.openivm.queryLog.enabled=true` at Spark startup. The report
 uses the latest operation visible to `SHOW OPENIVM REFRESH PROFILE` (which may
 be a CREATE) and shows statement timings for its exact refresh ID. The timing
 bar shows the five largest measured, nonzero phases from a set of
-non-overlapping timings. It groups the rest with unprofiled time. Nested
+non-overlapping timings. It labels the largest shares and groups the rest
+with unprofiled time. Nested
 timings are shown in the raw profile, not added to the bar. If the profile
 exceeds the 100 displayed rows, no phase totals are inferred.
 Profile and query-log catalogs may contain records from prior Spark
