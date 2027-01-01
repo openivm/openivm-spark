@@ -122,6 +122,10 @@ OPENIVM_ASSEMBLY_LINUX_AMD64=1 npx --no-install nx run spark-ext:assembly --conf
 This artifact is not suitable for other architectures, operating systems, or
 musl-based Linux. The default assembly remains multi-platform.
 
+Every assembly checks the compiler version in the bundled DuckDB extension's
+footer against `dev/pins.env`, including when sbt reuses a cached JAR. A stale
+native directory or JAR therefore fails the build before publication.
+
 Every SBT publication entrypoint (`publish`, `publishLocal`, and `publishM2`)
 first builds the final shaded assembly and initializes
 `org.openivm.spark.parser.gen.IvmSqlBaseLexer` in an isolated classloader whose

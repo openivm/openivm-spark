@@ -28,6 +28,19 @@ mkdir -p "$WORK_DIR/jdk/bin" "$WORK_DIR/jdk21/bin" "$WORK_DIR/bin" "$WORK_DIR/na
 mkdir -p "$LEGACY_TARGET_212" "$LEGACY_TARGET_213"
 touch "$LEGACY_TARGET_212/stale.jar" "$LEGACY_TARGET_213/stale.jar"
 
+python3 - "$WORK_DIR/stale.jar" <<'PY'
+import sys, zipfile
+with zipfile.ZipFile(sys.argv[1], "w") as jar:
+    footer = bytearray(512)
+    footer[128:138], footer[224] = b"deadbeef00", ord("4")
+    jar.writestr("openivm-native/openivm.duckdb_extension", footer)
+PY
+if bash "$DEV_DIR/verify-native.sh" "$WORK_DIR/stale.jar" 2>"$WORK_DIR/stale.stderr"; then
+    echo "Assembly guard accepted a different packaged compiler" >&2
+    exit 1
+fi
+grep -Fq "has 'deadbeef00'; pins.env requires" "$WORK_DIR/stale.stderr"
+
 mkdir -p "$WORK_DIR/docs"
 touch "$WORK_DIR/docs/BOUNDED_TELEMETRY_QUEUE.md" "$WORK_DIR/docs/SPARK_41.md"
 bash "$DEV_DIR/check-doc-names.sh" "$WORK_DIR/docs"
