@@ -77,13 +77,27 @@ private[commands] object PublishedTable {
   def intendsDestination(meta: MvMetadata, path: String): Boolean =
     meta.properties.get(Location).contains(path)
 
-  def destinationNeedsCreate(spark: SparkSession, meta: MvMetadata): Boolean =
-    meta.properties.contains(Table) && {
-      val target = sibling(spark, meta)
-      !MvCatalog.relationExists(spark, sqlIdent(target)) ||
-      (meta.properties.contains(RetiredOwner) &&
-        !logFor(spark, target).update().metadata.configuration.get(Owner).contains(generation(meta)))
+  def requiresCreate(spark: SparkSession, meta: MvMetadata): Boolean = {
+    val props = meta.properties
+    if (!props.contains(Table)) return false
+    val target = sibling(spark, meta)
+    if (!MvCatalog.relationExists(spark, sqlIdent(target))) return true
+    val retired = props.contains(RetiredOwner)
+    if (!retired && (!props.contains(Takeover) || props.contains(Prior))) return false
+
+    val log      = logFor(spark, target)
+    val head     = log.update()
+    val attached = head.metadata.configuration.get(Owner).contains(generation(meta))
+    if (!retired) {
+      require(normalizePath(spark, log.dataPath) == props(Location), "Published table moved")
+      require(head.metadata.id == props(Destination), "Published table changed Delta identity")
+      require(attached || originalTakeover(props, head), "Takeover target changed before commit")
     }
+    !attached
+  }
+
+  private def originalTakeover(props: Map[String, String], head: Snapshot): Boolean =
+    !head.metadata.configuration.contains(Owner) && props.get(Takeover).contains(s"${head.metadata.id}@${head.version}")
 
   def changesDestination(meta: MvMetadata, next: Map[String, String]): Boolean =
     meta.properties.filter(kv => Options(kv._1)) != next.filter(kv => Options(kv._1))
@@ -336,7 +350,7 @@ private[commands] object PublishedTable {
         else if (attached) verify(meta, head)
         else if (first)
           require(
-            creating && !state.contains(Owner) && props(Takeover) == s"${head.metadata.id}@${head.version}" &&
+            creating && originalTakeover(props, head) &&
               props.get(InitialCut).contains(s"$owner@${source.version}"),
             "Takeover target changed before commit"
           )
