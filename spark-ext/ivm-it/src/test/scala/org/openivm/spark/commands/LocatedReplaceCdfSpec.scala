@@ -382,7 +382,10 @@ class LocatedReplaceCdfSpec extends IvmParitySpecBase("located-replace") with Cd
           "ON r.region = l.region WHERE r.rn = 1"),
         "lrf_kinds" -> (s"SELECT region, label, cores FROM (SELECT o.region, l.label, o.cores, ROW_NUMBER() OVER (" +
           "PARTITION BY o.region ORDER BY o.seen DESC, o.zone, o.cores, o.sku, l.label) AS rn FROM lrf_offers o " +
-          "LEFT JOIN lrf_regions l ON o.region = l.region) WHERE rn = 1")
+          "LEFT JOIN lrf_regions l ON o.region = l.region) WHERE rn = 1"),
+        "lrf_latest" -> ("SELECT zone, seen, region, sku, CAST(cores AS DOUBLE) AS cores, LAST_VALUE(IF(cores = 3, NULL, " +
+          "region), TRUE) OVER (PARTITION BY zone ORDER BY seen, region, sku, cores ROWS BETWEEN UNBOUNDED PRECEDING " +
+          "AND CURRENT ROW) AS latest FROM (SELECT DISTINCT * FROM lrf_offers)")
       )
       shapes.foreach { case (view, body) =>
         Seq(view -> "20000", s"${view}_free" -> "3600000").foreach { case (name, load) =>
@@ -404,10 +407,18 @@ class LocatedReplaceCdfSpec extends IvmParitySpecBase("located-replace") with Cd
           withClue(s"$view, batch $batch: ") {
             val first = refresh(view, body)
             val free  = refresh(s"${view}_free", body)
-            if (first.ran("_repair_limit"))
-              first.step("window_repair_limit") shouldBe "decision=compute_first;load_ms=20000"
             free.ran("recompute_diff") shouldBe false
-            if (batch == 0) first.ran("recompute_diff") shouldBe true
+            if (batch == 0) {
+              first.step("window_repair_limit") shouldBe
+                "decision=compute_first;load_ms=20000;compute_ms=20000;repair_ms=none"
+              // The last repair of one view took much less than computing it.
+              if (view == "lrf_zones") {
+                val meta = MvCatalog.lookup(spark, TableIdentifier(view)).get
+                meta.properties(RepairLimit.ComputeMsProperty).toLong should be > 0L
+                val costs = Map(RepairLimit.ComputeMsProperty -> "20000", RepairLimit.RepairMsProperty -> "100")
+                MvCatalog.upsert(spark, meta.copy(properties = meta.properties ++ costs))
+              }
+            } else first.ran("recompute_diff") shouldBe (view != "lrf_zones" && first.ran("window_recompute_diff"))
             if (first.after > first.before)
               spark.read
                 .format("delta")

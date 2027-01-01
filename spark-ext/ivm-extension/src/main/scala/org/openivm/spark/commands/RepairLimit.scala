@@ -4,14 +4,17 @@ import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.expressions.aggregate.{
   AggregateExpression,
   AggregateFunction,
-  Average,
   Count,
+  First,
+  Last,
   Max,
+  MaxBy,
   Min,
-  Sum
+  MinBy
 }
+import org.apache.spark.sql.catalyst.expressions.RuntimeReplaceableAggregate
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
-import org.apache.spark.sql.types.{DecimalType, DoubleType, FloatType}
+import org.apache.spark.sql.types.{DataType, DoubleType, FloatType}
 import org.openivm.spark.common.{FeatureGate, MvMetadata}
 
 import scala.util.control.ControlThrowable
@@ -51,9 +54,15 @@ private[commands] object RepairLimit {
       if ms >= FeatureGate.repairLimitMinMs(spark) && meta.properties.get(ClusterProperty).contains(cluster(spark))
     } yield new RepairLimit(ms)
 
-  /** How long the last refresh that repaired the keys of a calendar view took, and the last that computed it whole. */
-  val RepairMsProperty  = "_ivm_calendar_repair_ms"
-  val ComputeMsProperty = "_ivm_calendar_compute_ms"
+  /** How long the last refresh that repaired the view's keys took to write it, and the last that computed it whole. */
+  val RepairMsProperty  = "_ivm_last_repair_ms"
+  val ComputeMsProperty = "_ivm_last_compute_ms"
+
+  /** What writing the view since `started` cost, for the choice the next refresh makes. */
+  def measured(spark: SparkSession, meta: MvMetadata, whole: Boolean, started: Long): Map[String, String] =
+    if (of(spark, meta).isEmpty) Map.empty
+    else
+      Map((if (whole) ComputeMsProperty else RepairMsProperty) -> ((System.nanoTime() - started) / 1000000L).toString)
 
   final class Costs(meta: MvMetadata, loadMs: Long) {
     private def recorded(key: String): Option[Long] =
@@ -61,40 +70,47 @@ private[commands] object RepairLimit {
     private val repair  = recorded(RepairMsProperty)
     private val compute = recorded(ComputeMsProperty).getOrElse(loadMs)
 
-    /** Whether the last repair took clearly longer than computing the view. Without one, a view that loads quickly is
-      * computed: its repair reads the inputs at least twice, so it gains little even where the change is small.
+    /** Whether the last repair took clearly longer than computing the view. Without one, a view that loads within
+      * `unknownMs` is computed: its repair reads the inputs at least twice, to find its keys and to read their rows, so
+      * it gains little even where the change is small.
       */
-    def repairCostsMore: Boolean = repair.fold(compute <= MaxCalendarComputeMs)(_ > compute + compute / 4)
+    def repairCostsMore(unknownMs: Long): Boolean = repair.fold(compute <= unknownMs)(_ > compute + compute / 4)
     def detail: String =
       s"load_ms=$loadMs;compute_ms=$compute;repair_ms=${repair.fold("none")(_.toString)}"
   }
 
-  private val MaxCalendarComputeMs = 120000L
+  val CalendarUnknownMs       = 120000L
+  private val WindowUnknownMs = 60000L
 
-  // The size one task reads and compares in about a second.
-  private val SmallViewBytes = 16L * 1024 * 1024
-  // Above this load time a repair that turns out narrow could cost much less than computing the view.
-  private val MaxComputeFirstMs = 60000L
+  // Comparing more stored rows than this can take longer than a narrow repair.
+  private val MaxComparedBytes = 1024L * 1024 * 1024
 
-  /** The load time of a view to compute whole instead of looking for the keys to repair. A repair reads the inputs at
-    * least twice, to find its keys and to read their rows; CREATE's load read them once. Comparing with the few stored
-    * rows adds almost nothing.
-    */
-  def computeFirst(spark: SparkSession, meta: MvMetadata, storedBytes: => Option[Long]): Option[Long] =
-    of(spark, meta).map(_.limitMs).filter(_ <= MaxComputeFirstMs).filter(_ => storedBytes.exists(_ <= SmallViewBytes))
+  /** The expected costs of a window view to compute whole instead of looking for the keys to repair. */
+  def computeFirst(spark: SparkSession, meta: MvMetadata, storedBytes: => Option[Long]): Option[String] =
+    of(spark, meta)
+      .map(limit => new Costs(meta, limit.limitMs))
+      .filter(_.repairCostsMore(WindowUnknownMs))
+      .filter(_ => storedBytes.exists(_ <= MaxComparedBytes))
+      .map(_.detail)
+
+  private def floating(t: DataType): Boolean = t == DoubleType || t == FloatType
 
   private def addsFloats(f: AggregateFunction): Boolean = f match {
-    case s: Sum => s.dataType == DoubleType || s.dataType == FloatType
+    case _: Min | _: Max | _: Count | _: First | _: Last | _: MaxBy | _: MinBy => false
+    case r: RuntimeReplaceableAggregate =>
+      r.replacement match {
+        case inner: AggregateFunction => addsFloats(inner)
+        case _                        => true
+      }
     // An average of integers adds them up as DOUBLE.
-    case a: Average => !a.child.dataType.isInstanceOf[DecimalType]
-    case _          => false
+    case _ => f.aggBufferAttributes.exists(a => floating(a.dataType))
   }
 
   /** Whether `query` adds floating-point values and returns any: added in another order, every sum could change a
     * little, and each such row would be written.
     */
   def returnsFloatSums(query: LogicalPlan): Boolean =
-    query.output.exists(a => a.dataType == DoubleType || a.dataType == FloatType) &&
+    query.output.exists(a => floating(a.dataType)) &&
       query
         .collectWithSubqueries { case node => node }
         .exists(_.expressions.exists(_.exists {
@@ -102,16 +118,10 @@ private[commands] object RepairLimit {
           case _                      => false
         }))
 
-  /** Whether computing `query` again returns every row that did not change bit for bit, so that it writes no others. */
+  /** Whether computing `query` again returns every row that did not change bit for bit, so that it writes no others.
+    * CREATE found that no order-dependent function of the view meets a tie.
+    */
   def repeatable(meta: MvMetadata, query: LogicalPlan): Boolean =
     meta.properties.get(TieOrder.DependentKey).contains("false") && CdfNetChangeGrouping.valueDetermined(query) &&
-      !query.exists(_.expressions.exists(_.exists {
-        case AggregateExpression(f, _, _, _, _) =>
-          f match {
-            case _: Min | _: Max | _: Count => false
-            case _: Sum | _: Average        => addsFloats(f)
-            case _                          => true
-          }
-        case _ => false
-      }))
+      !returnsFloatSums(query)
 }

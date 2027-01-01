@@ -630,10 +630,12 @@ how long its load took and on which cluster size. For a view whose load took at
 least `spark.openivm.refresh.repairLimit.minMs` (default 10000), this bounds the
 refresh in three ways:
 
-- A window view of at most 16 MB whose load took at most 60 seconds is computed
-  once at the collected source versions and compared with the stored rows. The
-  refresh writes only the rows that differ, with the reason `window_recompute_diff`.
-  A single insert-only batch of a `ROW_NUMBER() = 1` view keeps its append path.
+- A window view of at most 1 GB is computed once at the collected source versions
+  and compared with the stored rows if its last repair took more than 1.25 times as
+  long as computing it or, without a recorded repair, if computing it takes at most
+  60 seconds. The refresh writes only the rows that differ, with the reason
+  `window_recompute_diff`, and records its duration. A single insert-only batch of a
+  `ROW_NUMBER() = 1` view keeps its append path.
 - A view with a projected `CURRENT_DATE` flag or boundary is computed at the new
   source versions if its stored rows must be proven first, or if its last repair
   took more than 1.25 times as long as computing it. Without a recorded repair, it
@@ -648,8 +650,8 @@ refresh in three ways:
   it with the stored rows and replaces the keys that differ.
 
 The rows and the net change feed are those of the full repair. The first and the last
-apply only to definitions without ties, floating-point sums or averages, or other values a second
-evaluation could change, and all only on the cluster size CREATE measured. With
+apply only to definitions without ties, returned floating-point sums or averages, or other values a
+second evaluation could change, and all only on the cluster size CREATE measured. With
 `spark.openivm.profile.refresh=true` the `window_repair_limit`,
 `group_repair_limit` or `left_join_repair_limit` step reports the decision.
 
