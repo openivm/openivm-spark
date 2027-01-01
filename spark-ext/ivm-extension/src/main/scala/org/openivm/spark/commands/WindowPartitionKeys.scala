@@ -5191,7 +5191,11 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
               compactCopy = compactRepair && copyOnWrite
             )
             .map(rows => planner.stage(UnionRepairKeys.restrict(rows, keys), s"${kind}_stored_rows"))
-      val (current, prior) = ordinal.flatMap(_.suffix(keys, fresh.rows, stored)) match {
+      val (current, prior) = ordinal.flatMap { o =>
+        // Staging already computed the rows; a small result need not revisit every shuffle partition to renumber it.
+        val changed = sized(fresh.rows, fresh.bytes.filter(_ <= keyBudget(conf)))
+        o.suffix(keys, changed, stored)
+      } match {
         case Some((tail, numbered, offset)) =>
           val staged = planner.stage(numbered, "window_ordinal_suffix", forWrite = true)
           profile.appendStep("window_ordinal_suffix", s"prefix=$offset;rows=${staged.size}", 0L)
