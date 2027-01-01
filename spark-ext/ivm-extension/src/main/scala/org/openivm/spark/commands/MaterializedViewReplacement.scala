@@ -798,14 +798,7 @@ private[spark] object MaterializedViewReplacement extends Logging {
                     approval,
                     if (!DeltaInputPlan.required(spark)) None
                     else
-                      DeltaInputPlan.plain(
-                        spark,
-                        cmd.name,
-                        cmd.originalQueryText,
-                        spark.sql(cmd.originalQueryText).queryExecution.analyzed,
-                        cmd.refreshPolicy,
-                        Some(live.properties)
-                      )
+                      DeltaInputPlan.plainCreate(spark, cmd, Some(live.properties))
                   )
                   DeltaInputPlan.within(target) {
                     MvColumnContract.requireDeclarable(spark, live, cmd.properties, refreshed = true)
