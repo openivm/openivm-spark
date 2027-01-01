@@ -889,7 +889,7 @@ private[commands] object DeltaInputRefresh extends Logging {
     val adopted = CdfCreateSnapshots.adopt(meta.properties, tableIds(encoded))
     val props =
       meta.properties ++ progress ++ Map(Property -> encoded, ClockedCdf.Property -> clock) ++ adopted ++
-        scope.replaced ++ SourceHistory.record(spark, cut)
+        scope.replaced ++ SourceHistory.record(spark, cut) ++ SourceHistory.recordTarget(spark, meta, version)
     Result(meta.copy(lastVersion = version, properties = props), cut, intervals, outcome, reason)
   }
 
@@ -1170,13 +1170,16 @@ private[commands] object DeltaInputRefresh extends Logging {
     }
     val program = DeltaInputs.program(spark, meta.querySql, query, sources, Some(meta))
     if (program.plan.isInstanceOf[AnyRowsLimit]) requireStrictReads()
-    val target    = DeltaLog.forTable(spark, new Path(meta.location))
-    val snapshot  = target.update()
-    val tableId   = snapshot.metadata.id
-    val sameTable = meta.properties.get(MvMetadata.TargetDeltaTableIdKey).contains(tableId)
-    val columns   = snapshot.metadata.schema.fields.map(f => f.name -> f.dataType).toSeq
-    val planned   = program.plan.frozen.output.map(a => a.name -> a.dataType)
-    val holds     = ClockedCdf.sameColumns(columns, planned)
+    val target          = DeltaLog.forTable(spark, new Path(meta.location))
+    val snapshot        = target.update()
+    val tableId         = snapshot.metadata.id
+    val sameTable       = meta.properties.get(MvMetadata.TargetDeltaTableIdKey).contains(tableId)
+    val rewrittenTarget = SourceHistory.targetChanged(meta, snapshot)
+    if (rewrittenTarget && (!lag.exists(_.historyChanged) || (meta.refreshPolicy != RefreshPolicy.Auto && !resume)))
+      throw MvStateLag.rewritten(view)
+    val columns = snapshot.metadata.schema.fields.map(f => f.name -> f.dataType).toSeq
+    val planned = program.plan.frozen.output.map(a => a.name -> a.dataType)
+    val holds   = ClockedCdf.sameColumns(columns, planned)
     // Columns changed on the view's own table after its last refresh, by ALTER TABLE ... ADD COLUMNS for example.
     if (sameTable && !holds && snapshot.version > meta.lastVersion)
       throw changedTarget(spark, view, meta, snapshot)
@@ -1268,13 +1271,16 @@ private[commands] object DeltaInputRefresh extends Logging {
       }
     val base = snapshot.version
     val prepared =
-      if (!separate && lag.isEmpty && base == meta.lastVersion) None
+      if (rewrittenTarget || (!separate && lag.isEmpty && base == meta.lastVersion)) None
       else RetainedDeltaRows.pending(spark, view).map(intent => intent -> json.readTree(intent))
     // OpenIVM state restored from before a refresh's publication holds none of its intent, but its write's evidence
     // does. Only a view whose inputs skip change commits needs it: a rebuild of any other loses nothing.
     lazy val skipping = skipsChangeCommits(meta)
     val recovered =
-      if (prepared.nonEmpty || lag.isEmpty || (!skipping && !program.plan.isInstanceOf[AnyRowsLimit])) None
+      if (
+        rewrittenTarget || prepared.nonEmpty || lag.isEmpty || (!skipping && !program.plan.isInstanceOf[AnyRowsLimit])
+      )
+        None
       else committedIntent(target, meta, tableId, base, lag)
     val staged = prepared.orElse(recovered)
     val published = staged.filter { case (_, pending) =>
@@ -1541,7 +1547,12 @@ private[commands] object DeltaInputRefresh extends Logging {
             resume
           )
         } match {
-          case Right(cut) => Some(cut.copy(recoveryReason = Some(if (resume) Resumed else StateLag)))
+          case Right(cut) =>
+            Some(
+              cut.copy(recoveryReason =
+                Some(if (resume) Resumed else if (rewrittenTarget) MvStateLag.HistoryChanged else StateLag)
+              )
+            )
           case Left(reason) if resume =>
             throw new IllegalStateException(
               s"Resuming the inputs of $view from their current snapshots cannot re-cut them because $reason; DROP " +

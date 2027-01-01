@@ -141,6 +141,10 @@ For a skip-listed input, restore the original Delta history or recreate the
 view: `RESUME INPUTS FROM CURRENT SNAPSHOT` cannot recover rewritten history.
 Byte-identical copies remain valid. Streaming tables keep Delta's own offsets.
 
+CDF and subscription refreshes also check the recorded commit of the view's own Delta table.
+An `OPTIMIZE` on a rewound table cannot substitute for the original commit;
+ordinary maintenance after that commit is still accepted.
+
 ## License
 
 See [LICENSE](../LICENSE).

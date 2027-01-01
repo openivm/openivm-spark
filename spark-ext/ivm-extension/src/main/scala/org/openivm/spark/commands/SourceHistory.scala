@@ -11,6 +11,7 @@ import org.apache.spark.sql.delta.{DeltaLog, Snapshot}
 import org.apache.spark.sql.delta.util.FileNames
 import org.openivm.spark.common.{
   ChangeWatermark,
+  DeltaTableVersion,
   MvMetadata,
   OpenIvmInputRebaselineRequiredException,
   StatementSnapshots
@@ -63,6 +64,21 @@ private[commands] object SourceHistory {
       Some(cut(head, version) + hash)
     } catch { case _: FileNotFoundException => None }
   }
+
+  private val TargetKey = "_ivm_target_history"
+
+  def recordTarget(spark: SparkSession, meta: MvMetadata, version: Long): Map[String, String] =
+    recordTarget(DeltaTableVersion.requireSnapshot(spark, meta.location), version)
+
+  def recordTarget(head: Snapshot, version: Long): Map[String, String] =
+    fingerprint(head, version).map(TargetKey -> _).toMap
+
+  def targetChanged(meta: MvMetadata, head: Snapshot): Boolean =
+    meta.properties.get(TargetKey).exists { witness =>
+      val version = meta.lastVersion
+      witness.startsWith(cut(head, version)) &&
+      (head.version < version || fingerprint(head, version).exists(_ != witness))
+    }
 
   def record(name: String, head: Snapshot, version: Long): Map[String, String] =
     fingerprint(head, version).map(key(name) -> _).toMap

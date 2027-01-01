@@ -1398,13 +1398,27 @@ private[commands] final class RecomputeInstead(val reason: String)
   * @param historyUnavailable whether log cleanup removed the history that proves it, rather than a commit after the
   *                           recorded version changing it
   */
-private[commands] final case class MvStateLag(liveVersion: Long, historyUnavailable: Boolean = false) {
-  def reason: String = if (historyUnavailable) MvStateLag.HistoryUnavailable else "state_lag"
+private[commands] final case class MvStateLag(
+    liveVersion: Long,
+    historyUnavailable: Boolean = false,
+    historyChanged: Boolean = false
+) {
+  def reason: String =
+    if (historyChanged) MvStateLag.HistoryChanged
+    else if (historyUnavailable) MvStateLag.HistoryUnavailable
+    else "state_lag"
 }
 
 private[commands] object MvStateLag {
 
   val HistoryUnavailable = "target_history_unavailable"
+  val HistoryChanged     = "target_history_changed"
+
+  def rewritten(view: String): DeltaInputRefresh.UnprovenTarget =
+    new DeltaInputRefresh.UnprovenTarget(
+      HistoryChanged,
+      s"$view no longer has its recorded Delta target history. Restore the original target or rebuild the view."
+    )
 
   /** Detect MV rows that differ from the version the MV's state records, as left by a refresh
     * that committed after the newest published state snapshot a restarted driver restored, by a
@@ -1422,7 +1436,8 @@ private[commands] object MvStateLag {
   def detect(spark: SparkSession, meta: MvMetadata, target: Snapshot): Option[MvStateLag] = {
     MaterializedViewLifecycle.requireRegisteredGeneration(spark, meta.name, meta, target)
     val live = target.version
-    if (live == meta.lastVersion) None
+    if (SourceHistory.targetChanged(meta, target)) Some(MvStateLag(live, historyChanged = true))
+    else if (live == meta.lastVersion) None
     else if (live < meta.lastVersion || meta.lastVersion < 0L) Some(MvStateLag(live))
     else
       try {
@@ -1476,6 +1491,7 @@ private[commands] object MvStateLag {
 
   private[commands] def unacknowledged(spark: SparkSession, meta: MvMetadata, head: Snapshot): Option[Long] = {
     MaterializedViewLifecycle.requireRegisteredGeneration(spark, meta.name, meta, head)
+    if (SourceHistory.targetChanged(meta, head)) return Some(head.version)
     val unchanged =
       meta.lastVersion >= 0L && head.version > meta.lastVersion &&
         (try DeltaCommitClassifier.unchangedSuffixStart(head.deltaLog, meta.lastVersion, head.version).isDefined
@@ -1579,6 +1595,10 @@ private[commands] object MvStateLag {
   ): Option[Long] = {
     val id = meta.properties.get(MvMetadata.TargetDeltaTableIdKey)
     require(id.forall(_ == head.metadata.id), s"Materialized view $name changed Delta identity")
+    if (SourceHistory.targetChanged(meta, head)) {
+      if (refuse) throw rewritten(name.toString)
+      return None
+    }
     if (head.version == meta.lastVersion) None
     else {
       require(
@@ -8021,6 +8041,9 @@ case class CreateMaterializedViewCommand(
               properties = committed ++ kindPublic ++ signedKindSources.map { case (source, backing) =>
                 (MaterializedViewReplacement.SignedKindSource + source) -> backing
               } ++ Map(MvMetadata.TargetDeltaTableIdKey -> writtenDataTableId.get) ++
+                (if (propagation.mode == ChangeFeedMode.Cdf || committed.contains(DeltaSourcePolicy.Property))
+                   SourceHistory.recordTarget(target, version)
+                 else Map.empty) ++
                 clockWindowRows ++ EvaluationClock.recorded(createClock) ++
                 (if (reusedDeltaPath) None
                  else
@@ -9406,7 +9429,8 @@ case class RefreshMaterializedViewCommand(
       else DeltaTableVersion.requireSnapshot(spark, meta.location)
     val log = head.deltaLog
     val id  = meta.properties.get(MvMetadata.TargetDeltaTableIdKey)
-    if (head.version <= meta.lastVersion || !id.contains(head.metadata.id)) return meta
+    if (head.version <= meta.lastVersion || !id.contains(head.metadata.id) || SourceHistory.targetChanged(meta, head))
+      return meta
     // A view that reads relation-local Delta inputs publishes a stopped refresh from its intent, unless its state
     // holds none and a skipping input keeps a retained chain that the lost publication held, or the write carries
     // none (#516).
@@ -9915,7 +9939,13 @@ case class RefreshMaterializedViewCommand(
           MaterializedViewLifecycle.requireRegisteredGeneration(spark, name, loadedMeta, snapshot)
           snapshot
         } catch { case failure: IllegalStateException => throw RestoredGeneration.releasable(spark, name, failure) }
-      CreateLoadCompaction.beforeRefresh(spark, registeredTarget)
+      val rewrittenTarget = SourceHistory.targetChanged(loadedMeta, registeredTarget)
+      if (
+        rewrittenTarget && (sourceVersionAdvance.nonEmpty ||
+          (!full && policyChange.getOrElse(loadedMeta.refreshPolicy) == RefreshPolicy.IncrementalStrict))
+      )
+        throw MvStateLag.rewritten(sqlIdent(name))
+      if (!rewrittenTarget) CreateLoadCompaction.beforeRefresh(spark, registeredTarget)
       // With requireScope, a view without relation-local inputs needs its Delta inputs approved too (#429), for the
       // target this refresh claimed them under (#475).
       if (!loadedMeta.properties.contains(DeltaSourcePolicy.Property))
@@ -10650,7 +10680,8 @@ case class RefreshMaterializedViewCommand(
             case refused: DeltaInputRefresh.UnprovenTarget =>
               decisionReason = Some(refused.reason)
               val strict =
-                refused.reason == DeltaInputRefresh.StateLag && meta.refreshPolicy == RefreshPolicy.IncrementalStrict
+                Set(DeltaInputRefresh.StateLag, MvStateLag.HistoryChanged)(refused.reason) &&
+                  meta.refreshPolicy == RefreshPolicy.IncrementalStrict
               emitEnd(if (strict) "incremental_strict_rejected" else "refresh_failed", meta.refreshTypeName, 0)
               throw refused
             case refused: OpenIvmInputRebaselineRequiredException =>
@@ -11891,7 +11922,9 @@ case class RefreshMaterializedViewCommand(
           maintenance.foreach(recordMaintenance)
           if (cursors.nonEmpty) CdfWatermarkCatalog.putAll(spark, viewNameStr, cursors)
         }
-        val history = historyProperties(Map.empty)
+        val history = historyProperties(Map.empty) ++
+          (if (cdf && maintenance.isEmpty) SourceHistory.recordTarget(initialTarget, meta.lastVersion)
+           else Map.empty)
         if (!history.forall { case (k, v) => meta.properties.get(k).contains(v) })
           MvCatalog.updateProperties(spark, name, MvCatalog.lookup(spark, name).get.properties ++ history)
       }
@@ -13482,9 +13515,10 @@ case class RefreshMaterializedViewCommand(
         // exact whatever routed the refresh here.
         if (
           meta.refreshPolicy == RefreshPolicy.IncrementalStrict && !initializingPolicy && strictRepair.isEmpty &&
-          meta.refreshType != RefreshTypeCode.ClockWindowRecompute
+          (meta.refreshType != RefreshTypeCode.ClockWindowRecompute || reason == MvStateLag.HistoryChanged)
         ) {
           emitEnd("incremental_strict_rejected", meta.refreshTypeName, changeBatches.size)
+          if (reason == MvStateLag.HistoryChanged) throw MvStateLag.rewritten(sqlIdent(name))
           // An input a whole-table replacement rewrote in a range a clocked refresh couldn't read as the difference of
           // its rows is named with why (#574).
           val replaced =
@@ -23265,6 +23299,9 @@ case class RefreshMaterializedViewCommand(
       DeltaTableVersion.requireLatest(spark, meta.location)
     }
     val witnessName = metaName(meta.name)
+    val publishedProperties =
+      if (propagation.mode != ChangeFeedMode.Cdf || sourceLocal) cursorProperties
+      else cursorProperties ++ SourceHistory.recordTarget(spark, meta, newVersion)
     val previousWitness =
       if (interceptWitnessEnabled(spark)) StagingCatalog.completedRefreshWitness(spark, witnessName) else None
     val sameCut = sourceLocal && newVersion == meta.lastVersion && changeBatches.isEmpty
@@ -23285,8 +23322,9 @@ case class RefreshMaterializedViewCommand(
             spark,
             updated.copy(
               lastVersion = newVersion,
-              properties =
-                updated.properties ++ cursorProperties ++ witnessToken.map(StagingCatalog.CompletedRefreshTokenKey -> _)
+              properties = updated.properties ++ publishedProperties ++ witnessToken.map(
+                StagingCatalog.CompletedRefreshTokenKey -> _
+              )
             )
           )
           consumedWithAdvance = sourceLocal && !FeatureGate.deltaCatalogEnabled(spark)
@@ -23309,10 +23347,10 @@ case class RefreshMaterializedViewCommand(
               newVersion,
               cdfWatermarks,
               CdfChangePropagation.consumedVersions(changeBatches),
-              cursorProperties
+              publishedProperties
             )
           if (!consumedWithAdvance)
-            MvCatalog.advanceStoredWithCdfWatermarks(spark, meta.name, newVersion, cdfWatermarks, cursorProperties)
+            MvCatalog.advanceStoredWithCdfWatermarks(spark, meta.name, newVersion, cdfWatermarks, publishedProperties)
         case None if witnessToken.isDefined =>
           MvCatalog.advanceWithInterceptWitness(spark, meta.name, newVersion, witnessToken.get)
         case None => MvCatalog.advance(spark, name, newVersion)
