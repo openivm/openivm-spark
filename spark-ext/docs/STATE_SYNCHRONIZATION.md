@@ -534,6 +534,13 @@ the strength of the small-root or entry-count-overflow evidence alone.
 
 ### Rolling back to a build without V3
 
+A deployment that still needs rollback to a pre-V3 release must keep
+`spark.openivm.stateSync.incremental.enabled=false` and remain below every
+V2 limit; the setting does not disable automatic overflow to V3. Qualify
+the actual deployed reader with an old-build create, new-build refresh,
+old-build restore and refresh sequence, checking exact rows at each step.
+Clear V3 opt-in only after that pre-V3 rollback requirement is retired.
+
 A V2 marker proves archive readability, not application compatibility. A
 pre-V3 reader also requires a subscription bound to its absolute state path
 and remote URI. Views newly subscribed under reversible V3 keep that binding

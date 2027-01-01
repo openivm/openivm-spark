@@ -9,7 +9,7 @@ import org.scalatest.time.{Millis, Seconds, Span}
 
 import java.io.File
 import java.nio.charset.StandardCharsets.UTF_8
-import java.nio.file.{Files, Path, Paths, StandardCopyOption}
+import java.nio.file.{Files, Path, Paths}
 import java.util.UUID
 import java.util.concurrent.{Executors, TimeUnit}
 import scala.concurrent.duration._
@@ -152,20 +152,28 @@ class StateSyncWriterLeaseSpec extends IvmParitySpecBase("state-sync-writer-leas
     }
   }
 
-  private def publishSuccessor(root: Path, incremental: Boolean): String = {
-    val control  = root.resolve(".openivm-state-sync")
-    val newest   = commits(root).last.stripSuffix(".commit")
-    val next     = f"${newest.takeWhile(_ != '-').toLong + 1000L}%019d-${UUID.randomUUID()}"
-    val snapshot = Files.createDirectories(control.resolve("snapshots").resolve(next))
-    val name     = if (incremental) OpenIvmIncrementalSnapshot.ManifestName else "snapshot.zip"
-    Files.copy(
-      control.resolve("snapshots").resolve(newest).resolve(name),
-      snapshot.resolve(name),
-      StandardCopyOption.COPY_ATTRIBUTES
-    )
-    val record = new String(Files.readAllBytes(control.resolve("commits").resolve(s"$newest.commit")), UTF_8)
-    Files.write(control.resolve("commits").resolve(s"$next.commit"), record.replace(newest, next).getBytes(UTF_8))
-    next
+  private def cutFile: Path = new File(warehouseDir, "_openivm/lease-cut").toPath
+
+  private def writeCut(value: String): Unit =
+    OpenIvmStateBarrier.withMutation(spark) {
+      Files.write(cutFile, value.getBytes(UTF_8))
+      ()
+    }
+
+  private def readCut: String = new String(Files.readAllBytes(cutFile), UTF_8)
+
+  /** Prepare a real snapshot with distinct contents, but expose its commit only at the acquisition interleaving. */
+  private def delayedSuccessor(root: Path, value: String): () => String = {
+    writeCut(value)
+    OpenIvmStateSync.backupNow(spark)
+    val name      = commits(root).last
+    val committed = root.resolve(".openivm-state-sync").resolve("commits").resolve(name)
+    val held      = root.resolveSibling(s"held-$name")
+    Files.move(committed, held)
+    () => {
+      Files.move(held, committed)
+      name.stripSuffix(".commit")
+    }
   }
 
   private def newestRecord(root: Path): StateSyncWriterLease.Record = {
@@ -368,7 +376,7 @@ class StateSyncWriterLeaseSpec extends IvmParitySpecBase("state-sync-writer-leas
     }
   }
 
-  it("restores on retry after a shared root advances and survives a second race under V2 and V3") {
+  it("restores the newest cut on retry after two acquisition races under V2 and V3") {
     val incremental = FeatureGate.stateSyncIncrementalEnabled(spark)
     val format      = if (incremental) "v3" else "v2"
     withRoot(s"stale-$format") { root =>
@@ -377,14 +385,19 @@ class StateSyncWriterLeaseSpec extends IvmParitySpecBase("state-sync-writer-leas
       sql(s"CREATE TABLE $source (id INT) USING DELTA")
       sql(s"INSERT INTO $source VALUES (1)")
       sql(s"CREATE MATERIALIZED VIEW $view AS SELECT id FROM $source").collect()
+      writeCut("initial")
+      OpenIvmStateSync.backupNow(spark)
+      val publishFirst  = delayedSuccessor(root, "first")
+      val publishSecond = delayedSuccessor(root, "second")
       OpenIvmStateSync.releaseWriterLeases(None)
       OpenIvmRocksDBRegistry.closeAll()
       deleteDir(new File(warehouseDir, "_openivm"))
       OpenIvmStateSync.resetForTesting()
       OpenIvmStateSync.setStateSyncUriHookForTesting(_ => Some(root.toUri.toString))
       OpenIvmStateSync.maybeRestore(spark)
+      readCut shouldBe "initial"
       val restored        = commits(root).last.stripSuffix(".commit")
-      val firstGeneration = publishSuccessor(root, incremental)
+      val firstGeneration = publishFirst()
       val objectName      = if (incremental) OpenIvmIncrementalSnapshot.ManifestName else "snapshot.zip"
       Files.isRegularFile(
         root.resolve(".openivm-state-sync").resolve("snapshots").resolve(firstGeneration).resolve(objectName)
@@ -403,7 +416,7 @@ class StateSyncWriterLeaseSpec extends IvmParitySpecBase("state-sync-writer-leas
       val secondGeneration = new java.util.concurrent.atomic.AtomicReference[String]()
       val published        = new java.util.concurrent.atomic.AtomicBoolean(false)
       OpenIvmStateSync.setBeforeWriterAcquireHookForTesting { () =>
-        if (published.compareAndSet(false, true)) secondGeneration.set(publishSuccessor(root, incremental))
+        if (published.compareAndSet(false, true)) secondGeneration.set(publishSecond())
         ()
       }
       val second =
@@ -417,8 +430,10 @@ class StateSyncWriterLeaseSpec extends IvmParitySpecBase("state-sync-writer-leas
       commits(root).last shouldBe s"${secondGeneration.get()}.commit"
       spark.table(source).count() shouldBe 1L
       newestRecord(root).held shouldBe false
+      readCut shouldBe "first"
 
       sql(statement).collect()
+      readCut shouldBe "second"
       spark.table(source).count() shouldBe 2L
       refreshMv(view)
       assertMvCorrect(view, s"SELECT id FROM $source")
@@ -426,19 +441,29 @@ class StateSyncWriterLeaseSpec extends IvmParitySpecBase("state-sync-writer-leas
     }
   }
 
-  it("refuses to take the lease over once a generation was committed after its check") {
+  it("keeps dirty local state and refuses publication after a generation commits between check and acquisition") {
     withRoot("raced") { root =>
       sql("CREATE TABLE wl_raced_src (id INT) USING DELTA")
       sql("INSERT INTO wl_raced_src VALUES (1)")
       sql("CREATE MATERIALIZED VIEW wl_raced_mv AS SELECT id FROM wl_raced_src").collect()
+      writeCut("initial")
+      OpenIvmStateSync.backupNow(spark)
+      val publish = delayedSuccessor(root, "successor")
+      OpenIvmStateSync.releaseWriterLeases(None)
+      OpenIvmRocksDBRegistry.closeAll()
+      deleteDir(new File(warehouseDir, "_openivm"))
+      OpenIvmStateSync.resetForTesting()
+      OpenIvmStateSync.setStateSyncUriHookForTesting(_ => Some(root.toUri.toString))
+      OpenIvmStateSync.maybeRestore(spark)
+      readCut shouldBe "initial"
+      writeCut("unpublished-local")
       OpenIvmStateSync.releaseWriterLeases(None)
       // Between this application's check and its takeover, the writer it replaces publishes once more.
-      val incremental = FeatureGate.stateSyncIncrementalEnabled(spark)
-      val published   = new java.util.concurrent.atomic.AtomicBoolean(false)
-      val next        = new java.util.concurrent.atomic.AtomicReference[String]()
+      val published = new java.util.concurrent.atomic.AtomicBoolean(false)
+      val next      = new java.util.concurrent.atomic.AtomicReference[String]()
       OpenIvmStateSync.setBeforeWriterAcquireHookForTesting { () =>
         if (published.compareAndSet(false, true)) {
-          next.set(publishSuccessor(root, incremental))
+          next.set(publish())
         }
         ()
       }
@@ -450,6 +475,14 @@ class StateSyncWriterLeaseSpec extends IvmParitySpecBase("state-sync-writer-leas
       refused.getMessage should include(next.get())
       newestRecord(root).held shouldBe false
       spark.table("wl_raced_src").count() shouldBe 1L
+      val committed = commits(root)
+      OpenIvmStateSync.maybeRestore(spark)
+      readCut shouldBe "unpublished-local"
+      refusal(sql("INSERT INTO wl_raced_src VALUES (2)").collect()).errorClass shouldBe StaleState
+      refusal(OpenIvmStateSync.backupNow(spark)).errorClass shouldBe StaleState
+      readCut shouldBe "unpublished-local"
+      commits(root) shouldBe committed
+      assertMvCorrect("wl_raced_mv", "SELECT 1 AS id")
     }
   }
 
