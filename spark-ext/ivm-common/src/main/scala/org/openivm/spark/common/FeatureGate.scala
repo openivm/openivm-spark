@@ -391,6 +391,7 @@ object FeatureGate {
     * resolved policy on the view, so changing the setting never changes an existing view.
     */
   val CreateDefaultRefreshPolicyKey: String = "spark.openivm.create.defaultRefreshPolicy"
+  val DropDefaultBehaviorKey: String        = "spark.openivm.dropMaterializedView.defaultBehavior"
 
   /** Session default for the raw Delta inputs a `CREATE MATERIALIZED VIEW` does not annotate: a comma-separated list
     * of databases, such as `lakehouse.schema` or `schema`, whose inputs skip change commits. Each entry resolves
@@ -402,7 +403,8 @@ object FeatureGate {
   val FreshSnapshotOnExpiredSkipKey: String            = "spark.openivm.deltaInputs.freshSnapshotOnExpiredSkip.enabled"
   val DeltaInputsSkipChangeCommitsDatabasesKey: String = "spark.openivm.deltaInputs.skipChangeCommits.databases"
   val SkipOnResetKey: String                           = "spark.openivm.deltaInputs.skipChangeCommits.onReset"
-  val SkipAcceptResetKey: String                       = "spark.openivm.deltaInputs.skipChangeCommits.acceptReset"
+  val SkipAcceptSchemaChangeKey: String = "spark.openivm.deltaInputs.skipChangeCommits.acceptSchemaChange"
+  val SkipAcceptResetKey: String        = "spark.openivm.deltaInputs.skipChangeCommits.acceptReset"
 
   /** Capture a Spark `EXPLAIN FORMATTED` physical plan per executed refresh
     * statement, recorded alongside the SQL in the query log. Default OFF so it

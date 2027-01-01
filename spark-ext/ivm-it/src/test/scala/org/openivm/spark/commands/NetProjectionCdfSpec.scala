@@ -153,6 +153,60 @@ class NetProjectionTerminalCdfSpec extends IvmParitySpecBase("terminal-projectio
     "spark.sql.shuffle.partitions"  -> "4"
   )
 
+  it("balances a small feed before shuffling and preserves mixed signs and NULLs") {
+    sql("CREATE TABLE small_images(id INT, v INT) USING DELTA TBLPROPERTIES ('delta.enableChangeDataFeed'='true')")
+    sql("INSERT INTO small_images VALUES (1,1),(1,1),(2,2),(NULL,3)")
+    sql("DELETE FROM small_images WHERE id=2")
+    val session = spark.newSession()
+    session.conf.set("spark.sql.adaptive.enabled", "false")
+    val frame = session.read
+      .format("delta")
+      .option("readChangeFeed", "true")
+      .option("startingVersion", 1)
+      .option("endingVersion", 2)
+      .table("small_images")
+    val feed    = org.openivm.spark.common.ChangeFeedStatistics.sized(session, frame)
+    var bytes   = 0L
+    val reduced = NetProjection.withoutCancelledImages(feed, Seq("id", "v"), b => bytes = b)
+    bytes should be > 0L
+    reduced.queryExecution.executedPlan.exists(_.nodeName == "Exchange") shouldBe false
+    val ids = reduced.select("id").collect().map(_.get(0)).toSeq
+    ids should contain theSameElementsAs Seq[Any](1, 1, null)
+    session.conf.set("spark.sql.files.openCostInBytes", bytes - 1L)
+    val regular = NetProjection.withoutCancelledImages(feed, Seq("id", "v"), _ => fail("over budget"))
+    regular.queryExecution.executedPlan.exists(_.nodeName == "Exchange") shouldBe true
+    regular.select("id").collect().map(_.get(0)).toSeq should contain theSameElementsAs ids
+  }
+
+  it("reuses complete net probes and never uses a prefix of a large feed") {
+    sql("CREATE TABLE probe_images(id BIGINT) USING DELTA TBLPROPERTIES ('delta.enableChangeDataFeed'='true')")
+    sql("INSERT INTO probe_images VALUES (1),(1),(NULL)")
+    sql("DELETE FROM probe_images")
+    sql("INSERT INTO probe_images SELECT id FROM range(1000)")
+    def probe(start: Int, end: Int) = {
+      val frame = spark.read
+        .format("delta")
+        .option("readChangeFeed", "true")
+        .option("startingVersion", start)
+        .option("endingVersion", end)
+        .table("probe_images")
+      val feed = org.openivm.spark.common.ChangeFeedStatistics.sized(spark, frame)
+      ClockedCdf.probeImages(feed, Seq("id"), RefreshProfile.NoOp)
+    }
+    def local(rows: org.apache.spark.sql.DataFrame) =
+      rows.queryExecution.analyzed.isInstanceOf[org.apache.spark.sql.catalyst.plans.logical.LocalRelation]
+    val inserts = probe(1, 1)
+    local(inserts) shouldBe true
+    inserts.select("id").collect().map(_.get(0)).toSeq should contain theSameElementsAs Seq[Any](1L, 1L, null)
+    inserts.where("_change_type='insert'").count() shouldBe 3L
+    val removed = probe(1, 2)
+    local(removed) shouldBe true
+    removed.count() shouldBe 0L
+    val large = probe(3, 3)
+    local(large) shouldBe false
+    large.select("id").distinct().count() shouldBe 1000L
+  }
+
   it("avoids a shuffle only for bounded changes and counts every occurrence of a feed") {
     sql("CREATE TABLE parcels(id INT) USING DELTA TBLPROPERTIES ('delta.enableChangeDataFeed'='true')")
     sql("INSERT INTO parcels VALUES (1),(1),(2),(NULL)")

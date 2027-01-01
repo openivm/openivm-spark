@@ -76,20 +76,26 @@ private[commands] object NetProjection {
     * rebuilt a string from malformed UTF-8 wrote U+FFFD over bytes the images need not share, so a value holding
     * U+FFFD always stays. Without a change type, or with a column it cannot compare exactly, `rows` stays whole.
     */
-  def withoutCancelledImages(rows: DataFrame, columns: Seq[String]): DataFrame =
+  def withoutCancelledImages(rows: DataFrame, columns: Seq[String], packed: Long => Unit = _ => ()): DataFrame =
     if (!rows.columns.contains("_change_type")) rows
-    else withoutCancelledImages(rows, columns, changeWeight)
+    else balanceImages(rows, columns, changeWeight, Some(packed))
 
   def withoutCancelledSignedImages(rows: DataFrame, columns: Seq[String]): DataFrame =
     if (!rows.columns.contains(SignColumn)) rows
     else
-      withoutCancelledImages(
+      balanceImages(
         rows,
         columns,
-        coalesce(col(SignColumn).cast("decimal(38,0)"), raise_error(lit("Invalid signed change image")))
+        coalesce(col(SignColumn).cast("decimal(38,0)"), raise_error(lit("Invalid signed change image"))),
+        None
       )
 
-  private def withoutCancelledImages(rows: DataFrame, columns: Seq[String], weight: Column): DataFrame = {
+  private def balanceImages(
+      rows: DataFrame,
+      columns: Seq[String],
+      weight: Column,
+      pack: Option[Long => Unit]
+  ): DataFrame = {
     val names  = columns.map(_.toLowerCase(java.util.Locale.ROOT)).distinct
     val fields = names.flatMap(n => rows.schema.fields.find(_.name.toLowerCase(java.util.Locale.ROOT) == n))
     if (
@@ -106,7 +112,12 @@ private[commands] object NetProjection {
         case f if f.dataType == StringType => coalesce(instr(col(quote(f.name)), Replacement) > 0, lit(false))
       }
       val balance = sum(weight).over(Window.partitionBy(fields.map(CdfNetChangeGrouping.key): _*))
-      rows.withColumn(net, balance).where(rebuilt.foldLeft(col(net) =!= 0)(_ || _)).drop(net)
+      // A tiny local change feed fits in one scan. Put the coalesce below the
+      // partitioned sum. Keep arbitrary signed weights on their original plan.
+      val input = pack
+        .filter(_ => rows.sparkSession.sparkContext.isLocal)
+        .fold(rows)(observe => CompactCdfWrite.forGrouping(rows, observe))
+      input.withColumn(net, balance).where(rebuilt.foldLeft(col(net) =!= 0)(_ || _)).drop(net)
     }
   }
 

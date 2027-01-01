@@ -625,6 +625,13 @@ class IvmParserSpec extends AnyFunSpec with Matchers with BeforeAndAfterAll {
   // Test 4 — DROP MATERIALIZED VIEW IF EXISTS
   // ---------------------------------------------------------------------------
   describe("DROP MATERIALIZED VIEW") {
+    it("treats CASCADE and RESTRICT as identifiers unless they follow the complete name") {
+      def drop(sql: String) = spark.sessionState.sqlParser.parsePlan(sql).asInstanceOf[DropMaterializedViewCommand]
+      drop("DROP MATERIALIZED VIEW cascade").cascade shouldBe None
+      drop("DROP MATERIALIZED VIEW IF EXISTS cascade.restrict CaScAdE").cascade shouldBe Some(true)
+      drop("DROP MATERIALIZED VIEW restrict RESTRICT").cascade shouldBe Some(false)
+    }
+
     it("parses IF EXISTS flag correctly") {
       val plan = spark.sessionState.sqlParser.parsePlan("DROP MATERIALIZED VIEW IF EXISTS v")
       plan shouldBe a[DropMaterializedViewCommand]

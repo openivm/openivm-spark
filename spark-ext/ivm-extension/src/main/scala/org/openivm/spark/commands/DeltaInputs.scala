@@ -253,7 +253,7 @@ private[commands] object DeltaInputs extends Logging {
   }
 
   // The outer SQL does not expose pins in stored views. Binding those scans to a live cursor would change their rows.
-  private def requireLiveInputs(query: LogicalPlan): Unit = {
+  private[commands] def requireLiveInputs(query: LogicalPlan): Unit = {
     val pinned = query.collectWithSubqueries {
       case DeltaTable(index: TahoeLogFileIndex) => index.versionToUse.nonEmpty
       case relation: DataSourceV2Relation =>
@@ -1367,7 +1367,7 @@ private[commands] object DeltaInputs extends Logging {
   }
 
   // `read` holds the input columns the view recorded it reads, which its subscription identity covers.
-  private def rulesFor(
+  private[commands] def rulesFor(
       query: LogicalPlan,
       entries: Seq[JsonNode],
       read: Map[String, Set[String]]
@@ -1626,7 +1626,7 @@ private[commands] object DeltaInputs extends Logging {
     state.putNull("previous_clock_micros")
     val entries = state.putArray("sources")
     points.foreach(p => entries.add(p.entry(view, p.source.version, None, fed = !snapshotInputs)))
-    Map(Property -> cutJson.writeValueAsString(state))
+    Map(Property -> cutJson.writeValueAsString(state)) ++ scope.replaced
   }
 
   private def readCut(encoded: String): JsonNode = {
@@ -1651,6 +1651,89 @@ private[commands] object DeltaInputs extends Logging {
 
   def definition(properties: Map[String, String]): String =
     readCut(properties(Property)).get("definition").asText()
+
+  // A union loses branch identity and a ranker loses its non-winners. Migrate their signed input bags, not the
+  // target rows. A compensated snapshot must be read at its recorded version, before the schema-changing append.
+  def adoptionRows(
+      spark: SparkSession,
+      meta: MvMetadata,
+      prior: Captured,
+      rules: Map[String, Rule],
+      clock: Long
+  ): Map[String, DataFrame] = {
+    val view = MvCommandHelper.metaName(meta.name)
+    val entries =
+      readCut(meta.properties(Property)).get("sources").elements().asScala.map(e => e.get("name").asText() -> e).toMap
+    prior.sources.map { source =>
+      val name = source.name
+      val p    = point(spark, view, source, entries(name), rules(name), None, provenExact = false)
+      p.requireCovered(view, clock)
+      val rows = p.retained(spark, view).map(_._2()).getOrElse(CdfCreateSnapshots.readSnapshot(spark, source))
+      name -> rows
+    }.toMap
+  }
+
+  def adoptedInputs(
+      spark: SparkSession,
+      meta: MvMetadata,
+      prior: Captured,
+      cut: Captured,
+      rules: Map[String, Rule],
+      rows: Map[String, DataFrame],
+      receipt: ObjectNode,
+      scope: DeltaInputPlan.Scope,
+      previousMicros: Long
+  ): String = {
+    val view    = MvCommandHelper.metaName(meta.name)
+    val state   = json.createObjectNode().put("definition", scope.digest).put("previous_clock_micros", previousMicros)
+    val entries = state.putArray("sources")
+    val previous =
+      readCut(meta.properties(Property)).get("sources").elements().asScala.map(e => e.get("name").asText() -> e).toMap
+    cut.sources.foreach { source =>
+      val name       = source.name
+      val old        = previous(name)
+      val kind       = old.path("accepted_source").asText()
+      val base       = Point(source, rules(name), source.version, None)
+      val projection = rules(name).projection.get
+      // The new baseline snapshot lacks retained-only rows. Never release a copy's floor by replaying it,
+      // and never forget the clock below which a snapshot's compensation was already pruned.
+      val p = if (SnapshotSources(kind)) {
+        val pruned = Option(old.get("compensation_floor_micros")).map(_.asLong())
+        base.migrated(spark, meta.location, projection.select(rows(name))).copy(pruned = pruned)
+      } else {
+        val kept = projection.copy(floor = projection.floor.map(_.copy(raised = true, counted = None)))
+        base.copy(rule = rules(name).copy(projection = Some(kept))).retain(view, rows(name), source.version)
+      }
+      val entry = p.entry(view, prior.versions(name), None, fed = kind == FedSnapshot)
+      if (name == receipt.get("input").asText()) entry.set[JsonNode]("accepted_schema_change", receipt)
+      entries.add(entry)
+    }
+    cutJson.writeValueAsString(state)
+  }
+
+  // A direct projection holds every accepted input column, including rows its source no longer has.
+  // Seed the new chain from the committed target so a lost publication can recreate it without a source replay.
+  def adoptedProjection(
+      spark: SparkSession,
+      meta: MvMetadata,
+      rule: Rule,
+      source: Source,
+      target: Snapshot,
+      receipt: ObjectNode,
+      scope: DeltaInputPlan.Scope
+  ): String = {
+    val view  = MvCommandHelper.metaName(meta.name)
+    val start = receipt.get("from_version").asLong()
+    val point = Point(source, rule, source.version, None)
+    val rows  = RefreshStartHeads.read(spark, target)
+    val state = json.createObjectNode()
+    state.put("definition", scope.digest)
+    state.putNull("previous_clock_micros")
+    val entry = point.retain(view, rows, source.version).entry(view, start, None)
+    entry.set[JsonNode]("accepted_schema_change", receipt)
+    state.putArray("sources").add(entry)
+    cutJson.writeValueAsString(state)
+  }
 
   def currentScope(spark: SparkSession, meta: MvMetadata, query: LogicalPlan, cut: Captured): DeltaInputPlan.Scope = {
     requireLiveInputs(query)
@@ -1696,7 +1779,7 @@ private[commands] object DeltaInputs extends Logging {
       state: JsonNode,
       cut: Captured,
       rules: Map[String, Rule],
-      view: Option[String] = None
+      view: Option[MvMetadata] = None
   ): Unit =
     state.get("sources").elements().asScala.foreach { entry =>
       val start    = entry.path("version").asLong(-1L)
@@ -1710,7 +1793,9 @@ private[commands] object DeltaInputs extends Logging {
           val id = if (at == s.version) Some(s.tableId) else Try(log.getSnapshotAt(at).metadata.id).toOption
           id.filterNot(_ == recorded).foreach { found =>
             val recreated = new DeltaSourceChanges.RecreatedTable(s.dataPath, at, recorded, found)
-            throw view.fold(recreated)(recreated.named(_, name))
+            throw view.fold(recreated)(m =>
+              recreated.named(MvCommandHelper.metaName(m.name), name, MaterializedDropPolicy.warning(spark, m))
+            )
           }
         }
         val read = rules.get(name).flatMap(_.read)
@@ -1718,9 +1803,13 @@ private[commands] object DeltaInputs extends Logging {
         if (start < s.version)
           scala.util.Try(DeltaSourceChanges.requireReadContract(log, start, s.version, read, cdf)) match {
             case scala.util.Failure(change: DeltaSourceChanges.ReadContractChange) =>
-              throw view.fold(change)(change.named(_, name))
+              throw view.fold(change)(m =>
+                change.named(MvCommandHelper.metaName(m.name), name, MaterializedDropPolicy.warning(spark, m))
+              )
             case scala.util.Failure(replaced: DeltaSourceChanges.IncompatibleReplacement) =>
-              throw view.fold(replaced)(replaced.named(_, name))
+              throw view.fold(replaced)(m =>
+                replaced.named(MvCommandHelper.metaName(m.name), name, MaterializedDropPolicy.warning(spark, m))
+              )
             case _ => ()
           }
       }
@@ -1732,7 +1821,7 @@ private[commands] object DeltaInputs extends Logging {
   def requireInputsRead(spark: SparkSession, meta: MvMetadata, query: LogicalPlan, cut: Captured): Unit = {
     val state = readCut(meta.properties(Property))
     val rules = rulesFor(query, state.get("sources").elements().asScala.toVector, recordedReads(meta, query))
-    requireReadContracts(spark, state, cut, rules, Some(MvCommandHelper.metaName(meta.name)))
+    requireReadContracts(spark, state, cut, rules, Some(meta))
   }
 
   /** The input columns `meta` recorded its query reads, which its subscription identity covers: those an engine
@@ -2026,7 +2115,7 @@ private[commands] object DeltaInputs extends Logging {
           from.tableId,
           to.tableId
         )
-          .named(view, name)
+          .named(view, name, MaterializedDropPolicy.warning(spark, meta))
       require(from.version <= to.version, s"Delta input $name moved backwards")
       if (from.version < to.version) {
         val ambiguous = Vector.newBuilder[Long]
@@ -2312,6 +2401,7 @@ private[commands] object DeltaInputs extends Logging {
     */
   private def recut(
       spark: SparkSession,
+      meta: MvMetadata,
       view: String,
       location: String,
       old: Point,
@@ -2373,7 +2463,7 @@ private[commands] object DeltaInputs extends Logging {
           view,
           s"Materialized view $view cannot resume its inputs from their current snapshots exactly: $reason. Nothing " +
             s"was modified. No source cursor or target rows were advanced. Restore the missing Delta history and retry, or " +
-            s"${OpenIvmInputRebaselineRequiredException.rebaselineRemedy(view)}."
+            s"${OpenIvmInputRebaselineRequiredException.rebaselineRemedy(view)}. ${MaterializedDropPolicy.warning(spark, meta)}"
         )
     def mergedCopy(reason: String, useRetained: Boolean = true): Either[String, Recut] = {
       if (!resume) Left(reason)
@@ -2542,6 +2632,7 @@ private[commands] object DeltaInputs extends Logging {
                 else
                   recut(
                     spark,
+                    meta,
                     view,
                     meta.location,
                     published(source.name),
@@ -2563,7 +2654,8 @@ private[commands] object DeltaInputs extends Logging {
                       s"${source.version} because the skipped change history is no longer readable: " +
                       s"${Option(failure.getMessage).getOrElse(failure.toString)}. No source cursor or target rows " +
                       s"were advanced. Restore the missing Delta history and retry, or " +
-                      s"${OpenIvmInputRebaselineRequiredException.rebaselineRemedy(view)}."
+                      s"${OpenIvmInputRebaselineRequiredException
+                          .rebaselineRemedy(view)}. ${MaterializedDropPolicy.warning(spark, meta)}"
                   )
               }
             }
@@ -2779,7 +2871,7 @@ private[commands] object DeltaInputs extends Logging {
       else if (recorded == source.tableId) None
       else
         throw new DeltaSourceChanges.RecreatedTable(source.dataPath, start, recorded, source.tableId)
-          .named(view, source.name)
+          .named(view, source.name, MaterializedDropPolicy.warning(spark, meta))
     }
     if (intervals.nonEmpty && entries.exists(_.path("resumed").path("accepted_rows").asText() == "target_state")) {
       throw new OpenIvmInputRebaselineRequiredException(
@@ -2846,7 +2938,8 @@ private[commands] object DeltaInputs extends Logging {
         val next =
           rebuildRefusal(spark, meta, target, analyzed, captured, program, winner, checkWinner, provenExact) match {
             case Some(reason) =>
-              s"DROP MATERIALIZED VIEW $view and CREATE it again: a refresh cannot rebuild it because $reason"
+              s"DROP MATERIALIZED VIEW $view and CREATE it again: a refresh cannot rebuild it because $reason. ${MaterializedDropPolicy
+                  .warning(spark, meta)}"
             case None if meta.refreshPolicy == RefreshPolicy.Auto =>
               "the next refresh rebuilds the view once from its inputs' current snapshots"
             case None =>
@@ -3265,9 +3358,11 @@ private[commands] object DeltaInputs extends Logging {
     def pruning(name: String): (Option[Expression], Option[Long]) =
       if (recomputes) windows.get(name) -> Some(clock - RetainedFloor.MarginMicros)
       else floorWindows.get(name)       -> previousClock.flatMap(RetainedFloor.next(clock, _, wall))
+    val legacyCut = !recomputes && meta.properties.contains(DeltaInputPlan.PortableProperty) &&
+      FeatureGate.stateSyncIncrementalDisabled(spark) && FeatureGate.stateSyncUri(spark).nonEmpty
     // A chain this engine would not have kept becomes a snapshot input that reads the same rows.
     def migrates(p: Point): Boolean =
-      !recomputes && !p.snapshot && p.head.nonEmpty &&
+      !legacyCut && !recomputes && !p.snapshot && p.head.nonEmpty &&
         snapshotInput(spark, recomputes = false, p.rule, p.source.schema, p.rawWinner || winner.contains(p.name))
     // A copy's floor rises only with a clock that keeps moving forward from the view's previous evaluation.
     def raised(p: Point): Option[RetainedFloor] =
@@ -3335,12 +3430,26 @@ private[commands] object DeltaInputs extends Logging {
           advanced(kept, None)
       }
     }
-    val after = current.flatMap(_.retained(spark, view)).toMap
+    val published =
+      if (!legacyCut) current
+      else
+        current.map { p =>
+          if (!p.snapshot) p
+          else {
+            require(
+              !p.held && p.pruned.isEmpty && p.rule.projection.flatMap(_.floor).isEmpty,
+              "Cannot export a view-owned or floor-pruned accepted input for a legacy reader"
+            )
+            val rows = p.retained(spark, view).fold(CdfCreateSnapshots.readSnapshot(spark, p.source))(_._2())
+            p.copy(snapshot = false, compensation = None, since = None).retain(view, rows, p.source.version)
+          }
+        }
+    val after = published.flatMap(_.retained(spark, view)).toMap
     val next  = json.createObjectNode()
     next.put("definition", signature)
     previousClock.fold(next.putNull("previous_clock_micros"))(next.put("previous_clock_micros", _))
     val array = next.putArray("sources")
-    current.foreach { p =>
+    published.foreach { p =>
       val node = p.entry(view, versions(p.name), changes.get(p.name), replacements.get(p.name), fed = !recomputes)
       if (resume && p.rule.policy.skip && p.source.version > versions(p.name)) {
         val change  = changes(p.name)
@@ -3355,7 +3464,7 @@ private[commands] object DeltaInputs extends Logging {
       }
       array.add(node)
     }
-    if (current.exists(_.snapshot)) {
+    if (published.exists(_.snapshot)) {
       // What the view keeps of its skipping inputs outside the synchronized state root.
       val (generations, bytes) = SkippedCompensation.live(spark, meta.location)
       next.putObject("skipped_compensation").put("generations", generations).put("bytes", bytes)

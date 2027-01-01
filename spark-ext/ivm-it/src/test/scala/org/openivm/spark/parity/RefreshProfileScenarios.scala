@@ -118,7 +118,7 @@ abstract class RefreshProfileScenarios extends IvmParitySpecBase("refresh-profil
       val view = new com.fasterxml.jackson.databind.ObjectMapper().readTree(evidence.head).get("view").asText()
       view.split('.').last shouldBe "profile_mv2"
       RefreshProfileCatalog.latestEvidence(spark, view).map(_.refreshId) shouldBe Some(refreshRid)
-      names should contain("profile_persist")
+      detailsForStep(rows, "profile_persist") shouldBe Seq("store=refresh_evidence")
       names should contain("state_backup")
       names should contain("after_query_span")
       names should contain("command_span")

@@ -18,6 +18,7 @@ import org.apache.spark.sql.catalyst.plans.logical.{
 }
 import org.apache.spark.sql.catalyst.util.ArrayData
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
 import org.apache.spark.sql.types.{ArrayType, IntegerType, LongType}
 import org.openivm.spark.common.FeatureGate
@@ -36,10 +37,19 @@ private[commands] object IntervalGridJoin extends PredicateHelper {
     * before generating the grid. Compressed file size misses this work for
     * sparse grids. Skip the extra exchange for statically small grids.
     */
-  private[commands] def writers(spark: SparkSession, upperBytes: Option[BigInt], unpartitioned: => Boolean): Int = {
-    val sc = spark.sparkContext
+  private[commands] def writers(
+      spark: SparkSession,
+      upperBytes: Option[BigInt],
+      unpartitioned: => Boolean,
+      cumulative: Boolean = false
+  ): Int = {
+    val sc   = spark.sparkContext
+    val conf = spark.sessionState.conf
+    // AQE sizes the join on compact spans. A single span can expand to an
+    // entire cumulative curve even if the join collapsed to one task.
+    val coalesced = cumulative && conf.adaptiveExecutionEnabled && conf.getConf(SQLConf.COALESCE_PARTITIONS_ENABLED)
     if (
-      !sc.isLocal || spark.sessionState.conf.numShufflePartitions != 1 ||
+      !sc.isLocal || (conf.numShufflePartitions != 1 && !coalesced) ||
       sc.getConf.getBoolean("spark.dynamicAllocation.enabled", false) ||
       upperBytes.exists(_ <= spark.sessionState.conf.filesOpenCostInBytes)
     ) return 1

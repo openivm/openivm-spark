@@ -667,6 +667,8 @@ private[common] object RocksDbMvCatalogBackend extends MvCatalogBackend {
 
   private[common] val MetadataFamilies = Set(MetaCf, PropertiesCf)
 
+  private val decodePublished: OpenIvmRocksDB.StateReader => Option[MvMetadata] = readMetadataFrom
+
   private[common] def readMetadataFrom(reader: OpenIvmRocksDB.StateReader): Option[MvMetadata] = {
     val keys = Seq(
       NameMetaKey,
@@ -718,10 +720,13 @@ private[common] object RocksDbMvCatalogBackend extends MvCatalogBackend {
       spark: SparkSession,
       path: String,
       patienceMs: Option[Long] = None
-  ): Option[MvMetadata] =
+  ): Option[MvMetadata] = OpenIvmStateBarrier.withMetadataRead(path) {
     OpenIvmRocksDBRegistry
-      .read(spark, path, MetadataFamilies, Some("mv-metadata"), patienceMs)(readMetadataFrom)
+      .read(spark, path, MetadataFamilies, Some("mv-metadata"), patienceMs)(_.decoded(decodePublished))
       .flatten
+      // Timestamp is the only mutable field. Neither the live nor the read-only cache may expose its copy.
+      .map(m => m.copy(createdAt = new Timestamp(m.createdAt.getTime)))
+  }
 
   private def readMetadataAtPath(spark: SparkSession, path: String): Option[MvMetadata] = {
     def read(attemptsRemaining: Int): Option[MvMetadata] =
@@ -2015,8 +2020,8 @@ object MvCatalog {
     }
   }
 
-  def upsert(spark: SparkSession, meta: MvMetadata): Unit =
-    OpenIvmStateBarrier.withMutation(spark) {
+  def upsert(spark: SparkSession, meta: MvMetadata): Unit = {
+    def update(): Unit = {
       val stored =
         if (!meta.properties.contains(DeltaSourcePolicy.Property)) meta
         else {
@@ -2025,6 +2030,9 @@ object MvCatalog {
         }
       backend(spark).upsert(spark, stored)
     }
+    if (FeatureGate.deltaCatalogEnabled(spark)) OpenIvmStateBarrier.withMutation(spark)(update())
+    else OpenIvmStateBarrier.withStoreMutation(spark)(update())
+  }
 
   def lookup(spark: SparkSession, name: TableIdentifier): Option[MvMetadata] =
     resolveLookup(spark, name, storedReader(spark), allowUnresolvedLegacy = true)
@@ -2112,7 +2120,7 @@ object MvCatalog {
       newVersion: Long,
       replacement: Option[MvMetadata],
       batches: Seq[ChangeBatch]
-  ): Unit = OpenIvmStateBarrier.withMutation(spark) {
+  ): Unit = OpenIvmStateBarrier.withStoreMutation(spark) {
     require(backend(spark) == RocksDbMvCatalogBackend, "Intercept receipt batching requires the RocksDB catalog")
     val paths = InterceptChangePropagation.consumedPaths(batches)
     replacement match {

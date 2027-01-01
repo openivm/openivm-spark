@@ -9,6 +9,7 @@ import org.apache.spark.sql.execution.datasources.LogicalRelation
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
 import org.apache.spark.sql.types.{IntegerType, LongType}
+import org.openivm.spark.optimizer.FixedDurationAdd
 import scala.util.Try
 
 /** A LEFT JOIN of a dense integer grid to a histogram with threshold >= bin,
@@ -209,7 +210,7 @@ private[commands] object CumulativeGridJoin extends PredicateHelper {
       val compact =
         if (absorbed.isDefined) matched
         else scoped.copy(left = constants.map(_.copy(left = matched)).getOrElse(matched))
-      val writers = IntervalGridJoin.writers(rows.sparkSession, None, unpartitioned)
+      val writers = IntervalGridJoin.writers(rows.sparkSession, None, unpartitioned, cumulative = true)
       val shuffled =
         if (writers > 1)
           RepartitionByExpression(base.output :+ lo.withNullability(true), compact, Some(writers))
@@ -226,14 +227,20 @@ private[commands] object CumulativeGridJoin extends PredicateHelper {
           Alias(dimensions(a), a.name)(exprId = a.exprId, qualifier = a.qualifier)
         case a => a
       }
-      result.transformDown { case n if n eq fact => Project(visible, generated) } -> writers
+      val expanded = result.transformDown { case n if n eq fact => Project(visible, generated) }
+      // Constant folding can leave a CROSS JOIN to the zero-column row of
+      // parameter literals. Its product contributes each grid cell once.
+      expanded.transformUp {
+        case j @ Join(l, _: OneRowRelation, _, _, _) if product(j) => l
+        case j @ Join(_: OneRowRelation, r, _, _, _) if product(j) => r
+      } -> writers
     }
     candidate.flatMap { case (plan, writers) =>
       Try(StreamingDatasetAccess.ofRows(rows.sparkSession, plan)).toOption
         // Constant folding can tighten the nullability of a projected time.
         // Compare with the optimized plan that supplied the expressions.
         .filter(_.schema == result.schema)
-        .map(IntervalGridJoin.Plan(_, writers))
+        .map(frame => IntervalGridJoin.Plan(FixedDurationAdd(frame), writers))
     }
   }
 }

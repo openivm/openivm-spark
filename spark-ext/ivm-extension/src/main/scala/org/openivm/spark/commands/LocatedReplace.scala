@@ -57,7 +57,8 @@ private[commands] object LocatedReplace {
       stored: DataFrame,
       head: Snapshot,
       recomputed: Long,
-      wholeKeys: Boolean = false
+      wholeKeys: Boolean = false,
+      compactCopy: Boolean = false
   ): Option[DataFrame] = {
     val spark = stored.sparkSession
     val conf  = spark.sessionState.conf
@@ -65,7 +66,9 @@ private[commands] object LocatedReplace {
     // The commit counts rows by the files' statistics; files written without them would decline it after the scans.
     val eligible = recomputed <= MaxRows && conf.getConf(DeltaSQLConf.DELTA_COLLECT_STATS) &&
       head.checksumOpt.fold(head.numOfFiles)(_.numFiles) <= MaxFiles &&
-      (useVectors(head, spark) || (wholeKeys && !DeletionVectorUtils.deletionVectorsWritable(head))) &&
+      // A DV-capable table can still contain only ordinary files. The transaction checks every file
+      // for a vector before using physical row counts for a whole-key rewrite.
+      (useVectors(head, spark) || (wholeKeys && (compactCopy || !DeletionVectorUtils.deletionVectorsWritable(head)))) &&
       conf.getConf(DeltaSQLConf.DELTA_IDEMPOTENT_DML_TXN_APP_ID).isEmpty &&
       conf.getConf(DeltaSQLConf.DELTA_IDEMPOTENT_DML_TXN_VERSION).isEmpty &&
       CDCReader.isCDCEnabledOnTable(head.metadata, spark) &&

@@ -9,7 +9,7 @@ import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.functions.{coalesce, lit, sum}
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
 import org.apache.spark.sql.types.{LongType, TimestampType}
-import org.openivm.spark.common.{DeltaCommitClassifier, DeltaPaths, RefreshTypeCode}
+import org.openivm.spark.common.RefreshTypeCode
 
 import java.time.Instant
 import scala.util.Try
@@ -83,7 +83,8 @@ private[commands] object ScalarCountProduct {
         ClockedCdf.Update(
           reason,
           () => {
-            val prior = StatementClockProjection.previousRows(input.spark, input.meta).take(2)
+            val target = StatementClockProjection.previousRows(input.spark, input.meta)
+            val prior  = LockedDeltaScan.pinned(target, input.meta.lastVersion).take(2)
             require(prior.length == 1, "Expected one retained aggregate row")
             def advance(plan: LogicalPlan): LogicalPlan = plan match {
               case a: Aggregate if a.output.size == 1 && fields.contains(a.output.head.exprId) =>
@@ -101,12 +102,10 @@ private[commands] object ScalarCountProduct {
               case a: Aggregate => a
               case other        => other.mapChildren(advance)
             }
-            DeltaPaths
-              .writer(StreamingDatasetAccess.ofRows(input.spark, advance(bound)))
-              .mode("overwrite")
-              .option("replaceWhere", "true")
-              .option("userMetadata", DeltaCommitClassifier.tagged(input.spark, DeltaCommitClassifier.WindowCdfCommit))
-              .save(input.meta.location)
+            // The product always writes one row. Retire its one-row snapshot in
+            // the same commit, so downstream feeds still see the old and new row.
+            val next = StreamingDatasetAccess.ofRows(input.spark, advance(bound))
+            CompactCdfWrite.publishTerminal(next, input.meta, input.profile)
           }
         )
       )

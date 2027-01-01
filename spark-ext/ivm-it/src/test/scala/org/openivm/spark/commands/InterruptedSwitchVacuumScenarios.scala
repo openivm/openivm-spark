@@ -174,7 +174,7 @@ abstract class InterruptedSwitchVacuumScenarios extends IvmParitySpecBase("inter
       replaced.getMessage should include(ReadByIt.last)
     }
     readRefused("iswv_h", ReadByIt: _*)
-    sql("DROP MATERIALIZED VIEW iswv_h")
+    sql("DROP MATERIALIZED VIEW iswv_h CASCADE")
     dropped("iswv_h", location)
     spark.catalog.tableExists("iswv_h_dep") shouldBe false
     sql(s"CREATE MATERIALIZED VIEW ${definition("iswv_h", "AUTO", having("iswv_h_src"))}")

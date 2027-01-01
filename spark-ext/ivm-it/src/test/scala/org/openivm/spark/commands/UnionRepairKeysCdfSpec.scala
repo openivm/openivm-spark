@@ -490,9 +490,12 @@ class UnionRepairKeysCdfSpec extends IvmParitySpecBase("union-repair-keys") with
     check()
     sql("DELETE FROM edits WHERE k IS NULL")
     check()
-    RefreshProfileCatalog
-      .scanAll(spark)
-      .count(r => r.viewName.endsWith("latest_edit") && r.stepName == "joined_window_keys") shouldBe 3
+    // The middle update moves an owner. Both its old and new partitions must be repaired.
+    val steps = RefreshProfileCatalog.scanAll(spark).filter(_.viewName.endsWith("latest_edit"))
+    steps.count(_.stepName == "window_partition_keys") shouldBe 3
+    val scopes = steps.filter(_.stepName == "window_execution_scope").map(_.detail)
+    scopes.count(_.startsWith("scope=affected_partitions;changed_keys=1;")) shouldBe 2
+    scopes.count(_.startsWith("scope=affected_partitions;changed_keys=2;")) shouldBe 1
   }
 
   it("uses common fact keys to bound a joined summary but writes just the changed window partitions") {

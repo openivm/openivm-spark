@@ -828,7 +828,12 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
   }
 
   /** Keys whose recomputed rows differ, as a multiset with exact floating-point bits, from the stored rows. */
-  def changedKeys(recomputed: DataFrame, stored: DataFrame, keys: Seq[String]): DataFrame = {
+  def changedKeys(
+      recomputed: DataFrame,
+      stored: DataFrame,
+      keys: Seq[String],
+      compact: Boolean = false
+  ): DataFrame = {
     val fields = recomputed.schema.fields.toSeq
     val sign   = "openivm_active_sign"
     val net    = "openivm_active_net"
@@ -840,7 +845,10 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
     val valueCols = fields
       .filterNot(f => CdfNetChangeGrouping.lossless(f.dataType) && keys.exists(_.equalsIgnoreCase(f.name)))
       .map(CdfNetChangeGrouping.key)
-    signed
+    // A single partition for two already staged, small images avoids shuffling both the
+    // signed rows and the surviving keys. Spark still compares the complete multiset.
+    val input = if (compact) signed.coalesce(1) else signed
+    input
       .groupBy(keyCols ++ valueCols: _*)
       .agg(sum(col(sign)).as(net))
       .filter(col(net) =!= lit(0L))

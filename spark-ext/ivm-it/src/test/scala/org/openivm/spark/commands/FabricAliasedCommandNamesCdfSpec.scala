@@ -102,6 +102,20 @@ class FabricAliasedCommandNamesCdfSpec extends IvmParitySpecBase("fabric-aliased
     assertMvCorrect("fac_keep.mv", kept)
   }
 
+  it("identifies a cascade by the lakehouse's internal database until a rebuilt child is dropped directly") {
+    val (internal, _) = published("fac_retired")
+    sql("CREATE MATERIALIZED VIEW fac_retired.child AS SELECT k FROM fac_retired.mv")
+    sql("DROP MATERIALIZED VIEW fac_retired.mv CASCADE")
+    val dropped = intercept[OpenIvmCascadeDroppedException](guarded(s"$internal.child"))
+    dropped.root should include("fac_retired.mv")
+    sql("CREATE MATERIALIZED VIEW fac_retired.child AS SELECT k FROM fac_retired.src")
+    assertMvCorrect("fac_retired.child", "SELECT k FROM fac_retired.src")
+    sql(s"DROP MATERIALIZED VIEW $internal.child")
+    sql(s"REFRESH MATERIALIZED VIEW fac_retired.child EXPECT QUERY HASH '$hash' IF EXISTS")
+      .head()
+      .getString(0) shouldBe "absent"
+  }
+
   it("still finds no view at an internal-database name nothing was published under") {
     val (internal, body) = published("fac_none")
     sql(s"REFRESH MATERIALIZED VIEW $internal.other EXPECT QUERY HASH '$hash' IF EXISTS")

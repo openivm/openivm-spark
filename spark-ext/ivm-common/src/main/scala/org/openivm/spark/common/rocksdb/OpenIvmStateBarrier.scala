@@ -3,7 +3,7 @@ package org.openivm.spark.common.rocksdb
 import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.{FileSystem, LocalFileSystem, Path, RawLocalFileSystem}
 import org.apache.spark.sql.SparkSession
-import org.openivm.spark.common.{FeatureGate, OpenIvmStatePaths}
+import org.openivm.spark.common.{FeatureGate, MvMetadata, OpenIvmStatePaths}
 import org.openivm.spark.telemetry.{BoundedTelemetryQueue, BoundedTelemetryRuntime}
 import org.openivm.spark.telemetry.metrics.OpenIvmMetrics
 
@@ -29,7 +29,11 @@ private[openivm] object OpenIvmStateBarrier {
     */
   private final class MutationScope(val state: RootState, val diagnostic: Boolean) {
     // Guarded by the root's mutation monitor.
-    var durable = false
+    var durable       = false
+    var selective     = false
+    val stores        = scala.collection.mutable.Set.empty[String]
+    val reads         = scala.collection.mutable.Set.empty[String]
+    val metadataReads = scala.collection.mutable.Set.empty[(String, Option[MvMetadata])]
   }
 
   private final class RootState(val path: NioPath) {
@@ -44,11 +48,17 @@ private[openivm] object OpenIvmStateBarrier {
     val publishedEvidenceGeneration: AtomicLong = new AtomicLong(0L)
     @volatile var lineage                       = Option.empty[Lineage]
     @volatile var trackingEnabled               = false
+    @volatile var cutsEnabled                   = false
     @volatile var untrackedSinkObserved         = false
     // Commands admitted under this root that have not finished.
-    val admitted: AtomicInteger = new AtomicInteger(0)
-    private val mutationMonitor = new Object
-    private var activeDurable   = 0
+    val admitted: AtomicInteger   = new AtomicInteger(0)
+    private val mutationMonitor   = new Object
+    private var activeDurable     = 0
+    private val activeScopes      = scala.collection.mutable.Set.empty[MutationScope]
+    private val completedStores   = scala.collection.mutable.Map.empty[String, Long]
+    private val completedMetadata = scala.collection.mutable.Map.empty[(String, Option[MvMetadata]), Long]
+    private var footprintFloor    = 0L
+    val waitingCuts               = new AtomicInteger()
 
     def openScope(diagnostic: Boolean, durable: Boolean): MutationScope = {
       val scope = new MutationScope(this, diagnostic)
@@ -56,17 +66,22 @@ private[openivm] object OpenIvmStateBarrier {
       scope
     }
 
-    def markDurable(scope: MutationScope): Unit = mutationMonitor.synchronized {
+    def markDurable(scope: MutationScope, store: String = "*"): Unit = mutationMonitor.synchronized {
+      if (!scope.diagnostic) scope.stores += store
       if (!scope.diagnostic && !scope.durable) {
         scope.durable = true
         activeDurable += 1
+        activeScopes += scope
       }
     }
 
     def closeScope(scope: MutationScope): Unit = mutationMonitor.synchronized {
       if (scope.durable) {
-        mutationGeneration.incrementAndGet()
+        val generation = mutationGeneration.incrementAndGet()
+        if (cutsEnabled) (scope.stores ++ scope.reads).foreach(store => completedStores(store) = generation)
+        if (cutsEnabled) scope.metadataReads.foreach(read => completedMetadata(read) = generation)
         activeDurable -= 1
+        activeScopes -= scope
       }
       mutationMonitor.notifyAll()
     }
@@ -78,7 +93,42 @@ private[openivm] object OpenIvmStateBarrier {
       mutationGeneration.get() + activeDurable
     }
 
-    def recordMutation(): Unit = mutationMonitor.synchronized { mutationGeneration.incrementAndGet() }
+    def recordMutation(): Unit = mutationMonitor.synchronized {
+      val generation = mutationGeneration.incrementAndGet()
+      if (cutsEnabled) completedStores("*") = generation
+    }
+
+    def excludedStores(since: Long, metadata: Map[String, Option[MvMetadata]]): Option[Set[String]] =
+      mutationMonitor.synchronized {
+        val active = activeScopes.iterator.flatMap(_.stores).toSet
+        val completed = completedStores.iterator.collect {
+          case (store, generation) if generation > since => store
+        }.toSet
+        val changedRead = completedMetadata.exists { case ((store, observed), generation) =>
+          generation > since && active(store) && !metadata.get(store).contains(observed)
+        }
+        if (
+          since < footprintFloor || active.contains("*") ||
+          (active.nonEmpty && (completed.contains("*") || active.exists(completed))) || changedRead
+        ) None
+        else Some(active)
+      }
+
+    def hasActiveScopes: Boolean    = mutationMonitor.synchronized(activeScopes.nonEmpty)
+    def hasSelectiveScopes: Boolean = mutationMonitor.synchronized(activeScopes.exists(_.selective))
+    def activeStores: Set[String]   = mutationMonitor.synchronized(activeScopes.iterator.flatMap(_.stores).toSet)
+
+    def committedCut(generation: Long): Unit = mutationMonitor.synchronized {
+      completedStores.iterator
+        .collect { case (store, changed) if changed <= generation => store }
+        .toVector
+        .foreach(completedStores.remove)
+      completedMetadata.iterator
+        .collect { case (read, changed) if changed <= generation => read }
+        .toVector
+        .foreach(completedMetadata.remove)
+      footprintFloor = math.max(footprintFloor, generation)
+    }
 
     private val replacementMonitor = new Object
     private val replacementOwners  = scala.collection.mutable.Map.empty[Thread, Int]
@@ -136,9 +186,11 @@ private[openivm] object OpenIvmStateBarrier {
 
   /** An owned refresh admission. Admission waits out captures that are already
     * queued (as a barrier read would) but then holds nothing. The ticket takes
-    * the root read barrier only when its thread first mutates recovery state
-    * under the root, and keeps that hold until the ticket closes, so a capture
-    * observes either every recovery-state write of the refresh or none of them. Until then the
+    * the root read barrier for each store operation. With publication cuts,
+    * the ticket records every written shard so capture can retain their prior
+    * committed state together. Unknown root writes, or disabled cuts, keep the
+    * barrier until the ticket closes. A capture observes every recovery-state
+    * write of the refresh or none of them. Until the first write the
     * ticket is not an active mutation, so captures requested by other views are
     * neither delayed by nor waiting for it.
     *
@@ -149,6 +201,8 @@ private[openivm] object OpenIvmStateBarrier {
     * same bound a whole-refresh read hold gives.
     */
   private final class AdmissionTicket(val state: RootState) {
+    val reads                 = scala.collection.mutable.Set.empty[String]
+    val metadataReads         = scala.collection.mutable.Set.empty[(String, Option[MvMetadata])]
     var dirty                 = false
     var tracked               = false
     var scope: MutationScope  = null
@@ -159,13 +213,15 @@ private[openivm] object OpenIvmStateBarrier {
     val waits                 = scala.collection.mutable.ArrayBuffer.empty[(Long, Long, Long, Long, Long)]
   }
 
-  private[rocksdb] val OwnedAdmissionKey = "spark.openivm.stateSync.ownedAdmission.enabled"
+  private[rocksdb] val OwnedAdmissionKey  = "spark.openivm.stateSync.ownedAdmission.enabled"
+  private[rocksdb] val PublicationCutsKey = "spark.openivm.stateSync.publicationCuts.enabled"
 
   private val roots                  = new ConcurrentHashMap[NioPath, RootState]()
   private val rootOverrideForTesting = new ThreadLocal[NioPath]()
   private val checkpointWorkerPath   = new ThreadLocal[String]()
   private val admissionTicket        = new ThreadLocal[AdmissionTicket]()
   private val openScopes             = ThreadLocal.withInitial[List[MutationScope]](() => Nil)
+  private val metadataRead           = ThreadLocal.withInitial[Boolean](() => false)
   @volatile private var stateSyncConfiguredHookForTesting: SparkSession => Boolean = null
 
   private def stateSyncConfigured(spark: SparkSession): Boolean = {
@@ -178,6 +234,11 @@ private[openivm] object OpenIvmStateBarrier {
 
   private def trackingEnabled(spark: SparkSession): Boolean =
     stateSyncConfigured(spark) && FeatureGate.stateSyncCheckpointEnabled(spark)
+
+  private[rocksdb] def publicationCutsEnabled(spark: SparkSession): Boolean =
+    trackingEnabled(spark) && spark.conf.get(PublicationCutsKey, "true").toBoolean &&
+      spark.conf.get(OwnedAdmissionKey, "true").toBoolean &&
+      !OpenIvmStateSync.guardedSqlEnabled(spark) && !OpenIvmRocksDBConf.fromSpark(spark).multiProcess
 
   private[openivm] def root(spark: SparkSession): NioPath =
     Option(rootOverrideForTesting.get())
@@ -210,7 +271,9 @@ private[openivm] object OpenIvmStateBarrier {
   private[common] def stagingScan(spark: SparkSession): () => Boolean = {
     val state      = forRoot(root(spark))
     val generation = state.stagingGeneration.get()
-    () => state.lock.getReadLockCount == state.lock.getReadHoldCount && state.stagingGeneration.get() == generation
+    () =>
+      !state.hasSelectiveScopes &&
+        state.lock.getReadLockCount == state.lock.getReadHoldCount && state.stagingGeneration.get() == generation
   }
 
   private def forDbPath(dbPath: String): RootState = {
@@ -306,10 +369,70 @@ private[openivm] object OpenIvmStateBarrier {
       ticket.dirtyAcquiredEpochMs = System.currentTimeMillis()
       ticket.dirtyAcquiredNs = System.nanoTime()
       ticket.dirty = true
-      if (ticket.state.trackingEnabled) {
+      if (ticket.state.trackingEnabled && ticket.scope == null) {
         // Its own store calls count their own writes; the ticket counts only writes outside them.
         ticket.scope = ticket.state.openScope(diagnostic = false, durable = false)
         ticket.tracked = true
+      }
+    }
+
+  private def recordTicketWrite(ticket: AdmissionTicket, dbPath: String): Unit = {
+    if (ticket.scope == null) {
+      ticket.scope = ticket.state.openScope(diagnostic = false, durable = false)
+      ticket.scope.selective = true
+      ticket.tracked = true
+    }
+    val store = ticket.state.path
+      .relativize(Paths.get(dbPath).toAbsolutePath.normalize())
+      .toString
+      .replace(java.io.File.separatorChar, '/')
+    ticket.state.markDurable(ticket.scope, store)
+  }
+
+  private def recordRead(state: RootState, dbPath: String): Unit =
+    if (state.cutsEnabled && !metadataRead.get() && !diagnosticStore(state, dbPath)) {
+      val store = state.path
+        .relativize(Paths.get(dbPath).toAbsolutePath.normalize())
+        .toString
+        .replace(java.io.File.separatorChar, '/')
+      val ticket = ticketFor(state)
+      if (ticket != null) ticket.reads += store
+      openScopes.get().filter(_.state eq state).foreach(_.reads += store)
+    }
+
+  /** Catalog enumeration observes a projection, not every column family in a view's shard. The cut validates
+    * the exact returned metadata against its committed baseline before excluding that shard.
+    */
+  private[common] def withMetadataRead(dbPath: String)(body: => Option[MvMetadata]): Option[MvMetadata] = {
+    val previous = metadataRead.get()
+    metadataRead.set(true)
+    try {
+      val value = body
+      val state = forDbPath(dbPath)
+      if (state != null && state.cutsEnabled) {
+        val store = state.path
+          .relativize(Paths.get(dbPath).toAbsolutePath.normalize())
+          .toString
+          .replace(java.io.File.separatorChar, '/')
+        val ticket = ticketFor(state)
+        if (ticket != null) ticket.metadataReads += ((store, value))
+        openScopes.get().filter(_.state eq state).foreach(_.metadataReads += ((store, value)))
+      }
+      value
+    } finally metadataRead.set(previous)
+  }
+
+  private def closeTicket(ticket: AdmissionTicket): Unit =
+    if (ticket.tracked) {
+      if (!ticket.dirty) bargeRead(ticket.state)
+      try {
+        ticket.scope.reads ++= ticket.reads
+        ticket.scope.metadataReads ++= ticket.metadataReads
+        ticket.state.closeScope(ticket.scope)
+      } finally {
+        if (!ticket.dirty) ticket.state.lock.readLock().unlock()
+        ticket.tracked = false
+        ticket.scope = null
       }
     }
 
@@ -379,7 +502,8 @@ private[openivm] object OpenIvmStateBarrier {
       val state = forRoot(root(spark))
       OpenIvmStateSync.requireWriter(spark, state.path)
       state.trackingEnabled = state.trackingEnabled || trackingEnabled(spark)
-      withRootMutation(state, diagnostic = false, durable = false)(body)
+      if (state.cutsEnabled && ticketFor(state) != null) withRead(state)(body)
+      else withRootMutation(state, diagnostic = false, durable = false)(body)
     } else body
 
   /** Makes the admitted refresh on this thread hold the root barrier before it
@@ -406,14 +530,15 @@ private[openivm] object OpenIvmStateBarrier {
   private[openivm] def endAdmittedEpoch(spark: SparkSession): Boolean = {
     val state  = forRoot(root(spark))
     val ticket = ticketFor(state)
-    if (ticket != null && ticket.dirty)
-      try if (ticket.tracked) state.closeScope(ticket.scope)
-      finally {
+    if (ticket != null) {
+      closeTicket(ticket)
+      if (ticket.dirty) {
         ticket.dirty = false
         ticket.tracked = false
         ticket.scope = null
         state.lock.readLock().unlock()
       }
+    }
     state.lock.getReadHoldCount == 0
   }
 
@@ -444,13 +569,23 @@ private[openivm] object OpenIvmStateBarrier {
         if (observer != null) observer(dbPath, false)
       } else {
         if (observer != null) observer(dbPath, true)
-        openScopes.get().find(scope => (scope.state eq state) && !scope.diagnostic) match {
-          case Some(scope) => state.markDurable(scope)
-          case None =>
-            val ticket = ticketFor(state)
-            if (ticket != null && ticket.scope != null) state.markDurable(ticket.scope)
-            else state.recordMutation()
-        }
+        val ticket = ticketFor(state)
+        if (state.cutsEnabled && ticket != null) recordTicketWrite(ticket, dbPath)
+        else
+          openScopes.get().find(scope => (scope.state eq state) && !scope.diagnostic) match {
+            case Some(scope) =>
+              scope.reads ++= openScopes.get().filter(_.state eq state).flatMap(_.reads)
+              scope.metadataReads ++= openScopes.get().filter(_.state eq state).flatMap(_.metadataReads)
+              val store = state.path
+                .relativize(Paths.get(dbPath).toAbsolutePath.normalize())
+                .toString
+                .replace(java.io.File.separatorChar, '/')
+              state.markDurable(scope, store)
+            case None =>
+              val ticket = ticketFor(state)
+              if (ticket != null && ticket.scope != null) state.markDurable(ticket.scope)
+              else state.recordMutation()
+          }
       }
     }
   }
@@ -509,9 +644,8 @@ private[openivm] object OpenIvmStateBarrier {
         state.admitted.decrementAndGet()
         if (previous == null) admissionTicket.remove() else admissionTicket.set(previous)
         val releasedNs = System.nanoTime()
-        if (ticket.dirty)
-          try if (ticket.tracked) state.closeScope(ticket.scope)
-          finally lock.unlock()
+        try closeTicket(ticket)
+        finally if (ticket.dirty) lock.unlock()
         report.foreach { sink =>
           reportBarrier(sink, requestedEpochMs, requestedNs, admittedEpochMs, admittedNs, admittedNs, succeeded)
           if (ticket.dirty)
@@ -542,6 +676,7 @@ private[openivm] object OpenIvmStateBarrier {
       val state = forRoot(root(spark))
       OpenIvmStateSync.requireWriter(spark, state.path)
       state.trackingEnabled = state.trackingEnabled || trackingEnabled(spark)
+      state.cutsEnabled = state.cutsEnabled || publicationCutsEnabled(spark)
       withAdmission(state, if (measured) Some(report) else None)(body)
     } else if (!measured) withMutation(spark)(body)
     else {
@@ -573,7 +708,12 @@ private[openivm] object OpenIvmStateBarrier {
       OpenIvmStateSync.maybeRestore(spark)
       val state = forRoot(root(spark))
       state.trackingEnabled = true
-      withRead(state)(body(state.requestMutationGeneration()))
+      withRead(state)(
+        body(
+          if (publicationCutsEnabled(spark)) state.mutationGeneration.get()
+          else state.requestMutationGeneration()
+        )
+      )
     } else body(0L)
 
   private[rocksdb] def currentMutationGeneration(spark: SparkSession): Long =
@@ -595,6 +735,7 @@ private[openivm] object OpenIvmStateBarrier {
   private[rocksdb] def register(spark: SparkSession): Unit = {
     val state = forRoot(root(spark))
     state.trackingEnabled = state.trackingEnabled || trackingEnabled(spark)
+    state.cutsEnabled = state.cutsEnabled || publicationCutsEnabled(spark)
     ()
   }
 
@@ -618,7 +759,12 @@ private[openivm] object OpenIvmStateBarrier {
       body
     } else {
       val state = forDbPath(dbPath)
-      if (state == null) body else withRead(state)(body)
+      if (state == null) body
+      else
+        withRead(state) {
+          recordRead(state, dbPath)
+          body
+        }
     }
   }
 
@@ -652,7 +798,13 @@ private[openivm] object OpenIvmStateBarrier {
     else {
       val observer = writeObserverForTesting
       if (durable && observer != null && state.trackingEnabled) observer(dbPath, !diagnosticStore(state, dbPath))
-      withRootMutation(state, diagnostic = diagnosticStore(state, dbPath), durable = durable)(body)
+      val ticket = ticketFor(state)
+      if (state.cutsEnabled && ticket != null && !diagnosticStore(state, dbPath))
+        withRead(state) {
+          if (durable) recordTicketWrite(ticket, dbPath)
+          body
+        }
+      else withRootMutation(state, diagnostic = diagnosticStore(state, dbPath), durable = durable)(body)
     }
   }
 
@@ -877,7 +1029,21 @@ private[openivm] object OpenIvmStateBarrier {
   }
 
   private[rocksdb] def captureQueuedForTesting(path: NioPath): Boolean =
-    forRoot(path.toFile.getCanonicalFile.toPath).lock.hasQueuedThreads
+    forRoot(path.toFile.getCanonicalFile.toPath).lock.hasQueuedThreads ||
+      forRoot(path.toFile.getCanonicalFile.toPath).waitingCuts.get() > 0
+
+  private[rocksdb] def excludedStores(
+      spark: SparkSession,
+      since: Long,
+      metadata: Map[String, Option[MvMetadata]]
+  ): Option[Set[String]] =
+    forRoot(root(spark)).excludedStores(since, metadata)
+
+  private[rocksdb] def committedCut(spark: SparkSession, generation: Long): Unit =
+    forRoot(root(spark)).committedCut(generation)
+
+  private[rocksdb] def activeStores(spark: SparkSession): Set[String] =
+    forRoot(root(spark)).activeStores
 
   private[rocksdb] def mutationGenerationForTesting(path: NioPath): Long =
     forRoot(path.toFile.getCanonicalFile.toPath).mutationGeneration.get()
@@ -897,7 +1063,8 @@ private[openivm] object OpenIvmStateBarrier {
   private[rocksdb] def withCapture[A](
       spark: SparkSession,
       publication: Boolean = false,
-      patient: () => Boolean = () => false
+      patient: () => Boolean = () => false,
+      canExclude: () => Boolean = () => false
   )(body: => A): A = {
     val state = forRoot(root(spark))
     state.trackingEnabled = state.trackingEnabled || trackingEnabled(spark)
@@ -923,7 +1090,24 @@ private[openivm] object OpenIvmStateBarrier {
       state.awaitReplacements()
       acquire()
     }
-    try body
-    finally lock.unlock()
+    var locked = true
+    try {
+      if (!reentrant) {
+        state.waitingCuts.incrementAndGet()
+        try
+          while (
+            (publication && state.replacementOpen) ||
+            (state.hasActiveScopes && !(publication && canExclude()))
+          ) {
+            lock.unlock()
+            locked = false
+            Thread.sleep(10L)
+            acquire()
+            locked = true
+          }
+        finally state.waitingCuts.decrementAndGet()
+      }
+      body
+    } finally if (locked) lock.unlock()
   }
 }

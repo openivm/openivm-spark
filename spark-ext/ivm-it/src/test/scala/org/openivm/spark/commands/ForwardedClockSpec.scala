@@ -31,6 +31,15 @@ class ForwardedClockSpec extends IvmParitySpecBase("forward-clock") with CdfMode
     assertMvCorrect("clk_reg", query.replace("current_timestamp()", s"timestamp_micros($micros)"))
   }
 
+  it("binds a forwarded timestamp to one table version and keeps legacy column names intact") {
+    val old = "table:12:13:1234:created"
+    ForwardedClock.decode(old, "table", 12L, 13L) shouldBe ForwardedClock.Stamp("1234:created")
+    val stamped = "v2:table:12:13:-987654:1234:created"
+    ForwardedClock.decode(stamped, "table", 12L, 13L) shouldBe ForwardedClock.Stamp("1234:created", Some(-987654L))
+    intercept[IllegalArgumentException](ForwardedClock.decode(stamped, "other", 12L, 13L))
+    intercept[IllegalArgumentException](ForwardedClock.decode(stamped, "table", 13L, 14L))
+  }
+
   it("forwards a certified parent timestamp through a strict date-sensitive rank") {
     sql("CREATE TABLE clk_series(region STRING,item INT,observed DATE) USING DELTA")
     sql("""INSERT INTO clk_series VALUES ('a',1,current_date()-3),('a',2,current_date()-8),(NULL,3,NULL)""")
@@ -70,7 +79,12 @@ class ForwardedClockSpec extends IvmParitySpecBase("forward-clock") with CdfMode
       val before = spark.table("clk_daily").collect().toSeq
       refreshMv("clk_daily")
       mvDataVersion("clk_daily") shouldBe start + 1
-      val after = spark.table("clk_daily").collect().toSeq
+      val after    = spark.table("clk_daily").collect().toSeq
+      val m        = metadata("clk_daily")
+      val id       = m.properties(org.openivm.spark.common.MvMetadata.TargetDeltaTableIdKey)
+      val stamp    = ForwardedClock.decode(m.properties(ForwardedClock.Property), id, start, start + 1)
+      val expected = sql("SELECT DISTINCT unix_micros(placed) FROM clk_daily").collect().map(_.getLong(0))
+      stamp.micros.toSeq shouldBe expected.toSeq
       val changes = spark.read
         .format("delta")
         .option("readChangeFeed", "true")

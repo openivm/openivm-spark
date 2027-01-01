@@ -151,6 +151,9 @@ private[commands] object CompactCdfWrite extends PredicateHelper {
           j.expressions.exists(e => !e.deterministic || SubqueryExpression.hasSubquery(e))
         // CDCReader unions an empty schema anchor with its file scans.
         case r: LogicalRDD => r.isStreaming || r.rdd.getNumPartitions != 0
+        // The small change-image window may already group its input on one task.
+        // Still charge the enclosing key probe for every file below that hint.
+        case Repartition(1, false, _) => false
         // A window keeps its input's rows, as the netting of change images does (#544).
         case n @ (_: Project | _: Filter | _: Window | _: SubqueryAlias | _: Union | _: LogicalRelation) => !bounded(n)
         case _                                                                                           => true

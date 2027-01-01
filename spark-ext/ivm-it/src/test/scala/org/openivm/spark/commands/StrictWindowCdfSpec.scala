@@ -126,6 +126,20 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
     }
   }
 
+  it("compares small window images without exchanges and keeps duplicate, NULL and signed zero changes") {
+    val session = spark.newSession()
+    session.conf.set("spark.sql.adaptive.enabled", "false")
+    session.conf.set("spark.sql.shuffle.partitions", "4")
+    // Supply signed zeros as stored rows. Spark can fold IF(..., -0.0, 0.0) into one literal.
+    def staged(values: (Option[Long], Double)*) =
+      session.createDataFrame(session.sparkContext.parallelize(values.toList, 4)).toDF("k", "v")
+    val before  = staged(Some(0L) -> 0.0, Some(1L) -> 1.0, Some(1L) -> 1.0, Some(2L) -> 0.0, None -> 0.0)
+    val after   = staged(Some(0L) -> 0.0, Some(1L) -> 1.0, Some(2L) -> -0.0)
+    val changed = WindowActiveKeys.changedKeys(after, before, Seq("k"), compact = true)
+    changed.collect().map(_.get(0)).toSeq should contain theSameElementsAs Seq[Any](null, 1L, 2L)
+    changed.queryExecution.executedPlan.toString should not include "Exchange"
+  }
+
   it("preserves exact statistics for small staged keys without estimating a truncated measurement") {
     val input = spark.range(5).selectExpr("CAST(id AS INT) k")
     val keys = org.apache.spark.sql.openivm.StreamingDatasetAccess.fromInternalRows(
@@ -156,6 +170,14 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
     WindowPartitionKeys.stagedKeys(input, bytes, keepKeys = true)._3 shouldBe empty
     val skew = session.range(0, 300, 1, 2).where("id < 151").queryExecution.toRdd
     WindowPartitionKeys.stagedKeys(skew, 1048576L, keepKeys = true)._3 shouldBe empty
+    val room                 = 1048576L
+    val (count, _, retained) = WindowPartitionKeys.stagedKeys(skew, room, keepKeys = true, localRoom = room)
+    count shouldBe 151L
+    retained.map(_.getLong(0)).sorted shouldBe (0L until 151L)
+    WindowPartitionKeys.stagedKeys(skew, room, keepKeys = false, localRoom = room)._3 shouldBe empty
+    WindowPartitionKeys.stagedKeys(skew, room, keepKeys = true, localRoom = 65536L)._3 shouldBe empty
+    val wide = session.range(4).selectExpr("repeat('x', 40000) as k").queryExecution.toRdd
+    WindowPartitionKeys.stagedKeys(wide, room, keepKeys = true, localRoom = 131072L)._3 shouldBe empty
     val local = StreamingDatasetAccess.ofRows(session, LocalRelation(keys.queryExecution.analyzed.output, rows))
     val probe = session.range(0, 10, 1, 2).selectExpr("id AS k").join(local, Seq("k"), "left_semi")
     val sc    = session.sparkContext
