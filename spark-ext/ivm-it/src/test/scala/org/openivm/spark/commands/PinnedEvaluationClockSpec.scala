@@ -53,7 +53,7 @@ class PinnedEvaluationClockSpec extends IvmParitySpecBase("pinned-evaluation-clo
 
   it("pins STRICT publications to the Spark application start until a new application starts") {
     val query = "SELECT k, DATEDIFF(CURRENT_DATE(), d) AS age, CURRENT_TIMESTAMP() AS at_time FROM pec_app_src"
-    val out = "pec_app_out"
+    val out   = "pec_app_out"
     val start = spark.sparkContext.startTime
     spark.conf.set(pinKey, "application")
     try {

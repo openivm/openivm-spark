@@ -6,7 +6,14 @@ import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.{DataFrame, SaveMode, SparkSession}
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.analysis.UnresolvedAttribute
-import org.apache.spark.sql.delta.{DeltaConfigs, DeltaLog, DeltaOperations, DeltaOptions, OptimisticTransaction, Snapshot}
+import org.apache.spark.sql.delta.{
+  DeltaConfigs,
+  DeltaLog,
+  DeltaOperations,
+  DeltaOptions,
+  OptimisticTransaction,
+  Snapshot
+}
 import org.apache.spark.sql.delta.actions.{Action, Metadata}
 import org.apache.spark.sql.delta.clustering.ClusteringMetadataDomain
 import org.apache.spark.sql.delta.schema.SchemaUtils
@@ -144,8 +151,9 @@ private[commands] object PublishedTable {
       props: Map[String, String]
   ): Seq[Action] = {
     val overrideKeys = clusterOverride(declaration.properties)
-    val clusters = overrideKeys.getOrElse(declaration.clusterColumns)
-    val features = if (clusters.nonEmpty) ClusteredTableUtils.getTableFeatureProperties(props) else Map.empty[String, String]
+    val clusters     = overrideKeys.getOrElse(declaration.clusterColumns)
+    val features =
+      if (clusters.nonEmpty) ClusteredTableUtils.getTableFeatureProperties(props) else Map.empty[String, String]
     val partitions =
       if (overrideKeys.isDefined) Nil
       else declaration.partitionColumns.map(c => schema.fieldNames.find(_.equalsIgnoreCase(c)).getOrElse(c))
@@ -503,7 +511,10 @@ private[commands] object PublishedTable {
         val txn = new OptimisticTransaction(log, None, head)
         txn.readWholeTable()
         // Use the declaration, not the backing table's engine-managed properties.
-        val declared = declaration.filter(_ => fresh || reclaim).map(cmd => deltaProperties(cmd.properties)).getOrElse(Map.empty[String, String])
+        val declared = declaration
+          .filter(_ => fresh || reclaim)
+          .map(cmd => deltaProperties(cmd.properties))
+          .getOrElse(Map.empty[String, String])
         val configuration = state ++ declared ++ stamp
         val layout =
           if (fresh) initialize(txn, declaration.get, rows.schema, props(Destination), configuration)

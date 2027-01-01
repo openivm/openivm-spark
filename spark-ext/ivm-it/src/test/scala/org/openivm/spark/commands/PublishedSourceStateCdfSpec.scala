@@ -18,13 +18,13 @@ import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 class PublishedSourceStateCdfSpec extends IvmParitySpecBase("published-source-state") with CdfMode {
   override protected def extraSparkConf: Map[String, String] = Map(
-    FeatureGate.ProfileRefreshKey                 -> "true",
-    FeatureGate.StateSyncAsyncEnabledKey          -> "false",
-    FeatureGate.WindowSinglePassReplaceEnabledKey -> "true",
-    FeatureGate.GroupedWindowStateEnabledKey      -> "true",
-    "spark.sql.session.timeZone"                  -> "UTC",
+    FeatureGate.ProfileRefreshKey                             -> "true",
+    FeatureGate.StateSyncAsyncEnabledKey                      -> "false",
+    FeatureGate.WindowSinglePassReplaceEnabledKey             -> "true",
+    FeatureGate.GroupedWindowStateEnabledKey                  -> "true",
+    "spark.sql.session.timeZone"                              -> "UTC",
     "spark.databricks.delta.allowArbitraryProperties.enabled" -> "true",
-    "spark.sql.parquet.vorder.default" -> "false"
+    "spark.sql.parquet.vorder.default"                        -> "false"
   )
 
   private val hash  = "0123456789abcdef0123456789abcdef"
@@ -56,13 +56,13 @@ class PublishedSourceStateCdfSpec extends IvmParitySpecBase("published-source-st
         "'openivm.publish.replace'='true','delta.enableChangeDataFeed'='true','delta.checkpointInterval'='17') " +
         s"PARTITIONED BY (day,region) REFRESH POLICY INCREMENTAL STRICT AS $body"
     )
-    val log = DeltaTableVersion.registeredDeltaLogOption(spark, "pss_layout_out").get
+    val log   = DeltaTableVersion.registeredDeltaLogOption(spark, "pss_layout_out").get
     val first = log.update()
     first.version shouldBe 0L
     first.metadata.partitionColumns shouldBe Seq("day", "region")
     first.metadata.configuration("delta.enableChangeDataFeed") shouldBe "true"
     first.metadata.configuration("delta.checkpointInterval") shouldBe "17"
-    first.metadata.configuration should not contain key (PublishedTable.Table)
+    first.metadata.configuration should not contain key(PublishedTable.Table)
     assertMvCorrect("pss_layout_out", body)
     sql("INSERT INTO pss_layout_src VALUES ('west',1,7),('east',2,8)")
     refreshMv("pss_layout_mv")
@@ -77,10 +77,12 @@ class PublishedSourceStateCdfSpec extends IvmParitySpecBase("published-source-st
     sql("INSERT INTO pss_cluster_src VALUES (1,'a'),(1,'a'),(2,NULL)")
     val body = "SELECT DISTINCT k,v FROM pss_cluster_src"
     def publish(view: String, table: String, layout: String = "CLUSTER BY (v,k)", overrideKeys: String = ""): Unit =
-      sql(s"CREATE MATERIALIZED VIEW $view TBLPROPERTIES ('openivm.publish.table'='$table'," +
-        s"'openivm.publish.replace'='true','delta.checkpointInterval'='17','delta.parquet.vorder.enabled'='true'$overrideKeys) $layout AS $body")
+      sql(
+        s"CREATE MATERIALIZED VIEW $view TBLPROPERTIES ('openivm.publish.table'='$table'," +
+          s"'openivm.publish.replace'='true','delta.checkpointInterval'='17','delta.parquet.vorder.enabled'='true'$overrideKeys) $layout AS $body"
+      )
     publish("pss_cluster_mv", "pss_cluster_out")
-    val log = DeltaTableVersion.registeredDeltaLogOption(spark, "pss_cluster_out").get
+    val log   = DeltaTableVersion.registeredDeltaLogOption(spark, "pss_cluster_out").get
     val first = log.update()
     first.version shouldBe 0L
     first.metadata.configuration("delta.parquet.vorder.enabled") shouldBe "true"
@@ -94,7 +96,9 @@ class PublishedSourceStateCdfSpec extends IvmParitySpecBase("published-source-st
     custom.metadata.partitionColumns shouldBe empty
     ClusteringMetadataDomain.fromSnapshot(custom).get.clusteringColumns shouldBe Seq(Seq("k"), Seq("v"))
     assertMvCorrect("pss_custom", body)
-    sql("CREATE TABLE pss_existing (k INT, v STRING) USING DELTA PARTITIONED BY (v) TBLPROPERTIES ('delta.checkpointInterval'='7')")
+    sql(
+      "CREATE TABLE pss_existing (k INT, v STRING) USING DELTA PARTITIONED BY (v) TBLPROPERTIES ('delta.checkpointInterval'='7')"
+    )
     publish("pss_existing_mv", "pss_existing")
     val existing = DeltaTableVersion.registeredDeltaLogOption(spark, "pss_existing").get.update()
     existing.metadata.partitionColumns shouldBe Seq("v")

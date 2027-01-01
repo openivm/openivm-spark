@@ -50,7 +50,9 @@ private[spark] object EvaluationClock {
         else
           Try(Instant.parse(value))
             .getOrElse(
-              throw new IllegalArgumentException(s"$InstantKey requires an ISO-8601 instant or 'application', got '$value'")
+              throw new IllegalArgumentException(
+                s"$InstantKey requires an ISO-8601 instant or 'application', got '$value'"
+              )
             )
             .truncatedTo(ChronoUnit.MICROS)
       val maxAge = Try(spark.conf.get(MaxAgeKey, "3600").toLong).toOption
