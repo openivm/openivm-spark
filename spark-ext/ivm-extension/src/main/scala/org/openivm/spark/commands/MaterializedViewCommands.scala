@@ -8554,9 +8554,9 @@ case class CreateMaterializedViewCommand(
     } finally {
       replacementWindow.foreach(_.close())
       loadLease.foreach(_.release())
-      groupedInitialView.foreach(spark.catalog.dropTempView)
+      groupedInitialView.foreach(TempViewSql.dropPrivateView(spark, _))
       if (!publicationCommitted) rangeBaseline.foreach(_.discardAfterFailedCreate(meta))
-      cdfInitialView.foreach(spark.catalog.dropTempView)
+      cdfInitialView.foreach(TempViewSql.dropPrivateView(spark, _))
       groupedInitial.foreach(_.close())
     }
     if (skipCreate) {
