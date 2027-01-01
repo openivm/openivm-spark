@@ -6646,9 +6646,10 @@ case class CreateMaterializedViewCommand(
       }
 
     // Persist internal metadata alongside any user-provided properties.
-    val baseProps  = if (forceFull) Map.empty[String, String] else Map("_ivm_group_keys" -> groupKeys.mkString(","))
-    val countProp  = if (forceFull) Map.empty[String, String] else countStarAlias.map(a => "_ivm_count_col" -> a).toMap
-    val havingProp = havingPred.map(p => "_ivm_having_pred" -> p).toMap
+    val backingKeys = PublishedTable.backingClusterKeys(properties, publicOutputs)
+    val baseProps   = if (forceFull) Map.empty[String, String] else Map("_ivm_group_keys" -> groupKeys.mkString(","))
+    val countProp   = if (forceFull) Map.empty[String, String] else countStarAlias.map(a => "_ivm_count_col" -> a).toMap
+    val havingProp  = havingPred.map(p => "_ivm_having_pred" -> p).toMap
     val backingViewProp =
       topKViewSuffix.map(MvMetadata.BackingViewSuffixKey -> _).toMap ++
         (if (usesBackingDataTable) Map(MvMetadata.BackingDataTableKey -> "true") else Map.empty)
@@ -6988,7 +6989,13 @@ case class CreateMaterializedViewCommand(
                 "Cannot replay declared CREATE from changed or cached inputs"
               )
               cut.verify(spark)
-              replayReceipt = Some(reservationProof.finishDeclaredLoad(t, Some(rows)))
+              replayReceipt = Some(
+                if (backingKeys.isEmpty) reservationProof.finishDeclaredLoad(t, Some(rows))
+                else
+                  withSessionConf(spark, BackingWrite.settings) {
+                    reservationProof.finishDeclaredLoad(t, Some(BackingWrite.load(rows, backingKeys)))
+                  }
+              )
           }
           if (clocked.isEmpty && emptyDeclaration.nonEmpty) fillDeclaration(initialCountPlan, originalCut)
           require(
@@ -7552,6 +7559,7 @@ case class CreateMaterializedViewCommand(
     var pendingEdges                            = Option.empty[MvMetadata]
     var replacementWindow                       = Option.empty[OpenIvmStateBarrier.ReplacementWindow]
     var groupedInitial                          = Option.empty[GroupedWindowStatePlan.Initial]
+    var orderedInitialView                      = Option.empty[String]
     var groupedInitialView                      = Option.empty[String]
     var cdfInitialView                          = Option.empty[String]
     var interceptLoadBound                      = false
@@ -7830,6 +7838,12 @@ case class CreateMaterializedViewCommand(
                   cdfInitialView = Some(temp)
                   initialQuery = s"SELECT * FROM `$temp`"
                 }
+                if (backingKeys.nonEmpty) {
+                  val temp = "openivm_ordered_initial_" + UUID.randomUUID().toString.replace("-", "")
+                  BackingWrite.load(spark.sql(initialQuery), backingKeys).createTempView(temp)
+                  orderedInitialView = Some(temp)
+                  initialQuery = s"SELECT * FROM `$temp`"
+                }
                 val ctasStmtKind = RefreshPerf.classify(dataWriteSql, "")
                 val loadShape    = CreateLoadShape.parallelismDetail(spark)
                 dataWriteDetail = ";" + loadShape
@@ -7849,7 +7863,9 @@ case class CreateMaterializedViewCommand(
                     // ForwardedClock requires a single version advance. Compact projected clocks
                     // at CREATE so the first tick need not compact the initial files too.
                     val deferCompaction =
-                      !gridInitialLoad && !clocked.exists(p => CalendarKeyed.projectsClock(p.plan)) &&
+                      backingKeys.isEmpty && !gridInitialLoad && !clocked.exists(p =>
+                        CalendarKeyed.projectsClock(p.plan)
+                      ) &&
                         CreateLoadCompaction.applies(spark, dataTableProps, layoutClause)
                     def performWrite(): DataFrame = {
                       if (!skipCreate) declareSchema.foreach { ddl =>
@@ -7887,7 +7903,9 @@ case class CreateMaterializedViewCommand(
                       def loaded =
                         if (initialQuery == viewBodySql) physicalInitialPlan
                         else spark.sql(initialQuery).queryExecution.analyzed
-                      val sizing = WriteSizing.loadConf(spark, dataTableProps, loaded)
+                      val sizing =
+                        if (backingKeys.nonEmpty) BackingWrite.settings
+                        else WriteSizing.loadConf(spark, dataTableProps, loaded)
                       val load = MvCommandHelper.withSessionConf(spark, sizing) {
                         if (skipCreate) {
                           require(
@@ -8556,6 +8574,7 @@ case class CreateMaterializedViewCommand(
     } finally {
       replacementWindow.foreach(_.close())
       loadLease.foreach(_.release())
+      orderedInitialView.foreach(TempViewSql.dropPrivateView(spark, _))
       groupedInitialView.foreach(TempViewSql.dropPrivateView(spark, _))
       if (!publicationCommitted) rangeBaseline.foreach(_.discardAfterFailedCreate(meta))
       cdfInitialView.foreach(TempViewSql.dropPrivateView(spark, _))
@@ -9287,19 +9306,21 @@ case class RefreshMaterializedViewCommand(
                   org.openivm.spark.analyzer.PolicyBaselineLocks.withLocks(baselineSources) {
                     var recordedFingerprint = Option.empty[(TableIdentifier, String, String, Map[String, String])]
                     val refreshed = DeltaWriteTransactions.recording { targetWrites =>
-                      runUnderLock(
-                        cloned,
-                        currentMeta,
-                        lockAcqMs,
-                        id => targetTableId = Some(id),
-                        (id, outcome, reason) => completedRefresh = Some((id, outcome, reason)),
-                        (stored, from, to, properties) => recordedFingerprint = Some((stored, from, to, properties)),
-                        spark,
-                        upstreamMvDeps,
-                        upstreamCuts,
-                        approval,
-                        targetWrites
-                      )
+                      BackingWrite.refresh(cloned, currentMeta) {
+                        runUnderLock(
+                          cloned,
+                          currentMeta,
+                          lockAcqMs,
+                          id => targetTableId = Some(id),
+                          (id, outcome, reason) => completedRefresh = Some((id, outcome, reason)),
+                          (stored, from, to, properties) => recordedFingerprint = Some((stored, from, to, properties)),
+                          spark,
+                          upstreamMvDeps,
+                          upstreamCuts,
+                          approval,
+                          targetWrites
+                        )
+                      }
                     }
                     // Only a completed refresh re-records a fingerprint, with the source columns it covers.
                     recordedFingerprint.foreach { case (stored, from, to, properties) =>
@@ -10249,7 +10270,8 @@ case class RefreshMaterializedViewCommand(
           (!full && policyChange.getOrElse(loadedMeta.refreshPolicy) == RefreshPolicy.IncrementalStrict))
       )
         throw MvStateLag.rewritten(sqlIdent(name))
-      if (!rewrittenTarget) CreateLoadCompaction.beforeRefresh(spark, registeredTarget)
+      if (!rewrittenTarget && !PublishedTable.orderedBacking(loadedMeta))
+        CreateLoadCompaction.beforeRefresh(spark, registeredTarget)
       // With requireScope, a view without relation-local inputs needs its Delta inputs approved too (#429), for the
       // target this refresh claimed them under (#475).
       if (!loadedMeta.properties.contains(DeltaSourcePolicy.Property))
