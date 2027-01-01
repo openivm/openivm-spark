@@ -42,7 +42,9 @@ private[spark] object EvaluationClock {
 
   def pinned: Option[Instant] = Option(statementPin.get())
 
-  def scoped[A](spark: SparkSession)(body: => A): A = {
+  def scoped[A](spark: SparkSession)(body: => A): A = scopedAt(spark, Instant.now())(body)
+
+  private[commands] def scopedAt[A](spark: SparkSession, now: => Instant)(body: => A): A = {
     val previous = pinned
     val pin = spark.conf.getOption(InstantKey).map { value =>
       val at =
@@ -55,17 +57,19 @@ private[spark] object EvaluationClock {
               )
             )
             .truncatedTo(ChronoUnit.MICROS)
-      val maxAge = Try(spark.conf.get(MaxAgeKey, "3600").toLong).toOption
-        .filter(_ > 0L)
-        .getOrElse(
-          throw new IllegalArgumentException(s"$MaxAgeKey must be a positive number of seconds")
-        )
-      val wall = Instant.now()
+      val wall = now
       require(!at.isAfter(wall), s"$InstantKey=$at is later than $wall")
-      require(
-        java.time.Duration.between(at, wall).getSeconds < maxAge,
-        s"$InstantKey=$at is stale ($MaxAgeKey=$maxAge)"
-      )
+      if (value != "application") {
+        val maxAge = Try(spark.conf.get(MaxAgeKey, "3600").toLong).toOption
+          .filter(_ > 0L)
+          .getOrElse(
+            throw new IllegalArgumentException(s"$MaxAgeKey must be a positive number of seconds")
+          )
+        require(
+          java.time.Duration.between(at, wall).getSeconds < maxAge,
+          s"$InstantKey=$at is stale ($MaxAgeKey=$maxAge)"
+        )
+      }
       Try(DateTimeUtils.instantToMicros(at))
         .map(DateTimeUtils.microsToInstant)
         .getOrElse(

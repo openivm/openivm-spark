@@ -161,7 +161,9 @@ the destination schema without changing its Delta table ID or location. Addition
 are nullable and count as NULL in old rows; reordering alone does not rewrite
 data. Dropping, renaming, or retyping columns rewrites the data and schema in one
 commit, retaining layout settings that still apply. Existing STRICT readers
-may need to rebuild after an incompatible schema change.
+may need to rebuild after an incompatible schema change. After a column reorder,
+rebuild readers that use `WITH`, `SELECT *`, set operations or positional column
+aliases: OpenIVM cannot prove those readers bind the same columns by name.
 Do not reclaim after restoring OpenIVM state to an older point than the live
 catalog and Delta tables: an out-of-date catalog can omit a live publisher.
 Existing STRICT consumers, including clocked views, consume a takeover's proven
@@ -3602,9 +3604,10 @@ example, the run's UTC start time) in each session before CREATE, EXPLAIN
 CREATE or REFRESH. Clear it after the run. Only clocks OpenIVM binds use
 this instant, at microsecond precision; ordinary Spark SQL is unaffected.
 `evaluation_clock.pinned` in refresh evidence identifies a matching pin.
-Set the same key to `application` in Spark configuration to pin all sessions to the Spark application start time instead.
-The command rejects future pins and pins at least
-`spark.openivm.evaluationClock.maxAgeSeconds` old (default 3600 seconds).
+Set the same key to `application` to pin all sessions to the Spark application
+start time for the lifetime of that application. The command rejects future
+pins. Only explicit ISO-8601 pins expire when they reach
+`spark.openivm.evaluationClock.maxAgeSeconds` (default 3600 seconds).
 REFRESH rejects a pin earlier than the view's recorded clock. Without a
 pin, statements use the normal evaluation clock.
 

@@ -84,6 +84,17 @@ class PinnedEvaluationClockSpec extends IvmParitySpecBase("pinned-evaluation-clo
     } finally spark.conf.unset(pinKey)
   }
 
+  it("keeps the application pin two hours after startup but rejects the same explicit instant") {
+    val start              = Instant.ofEpochMilli(spark.sparkContext.startTime)
+    def readPin(): Instant = EvaluationClock.scopedAt(spark, start.plusSeconds(7200))(EvaluationClock.instant())
+    spark.conf.set(pinKey, "application")
+    try {
+      readPin() shouldBe start
+      spark.conf.set(pinKey, start.toString)
+      intercept[IllegalArgumentException](readPin()).getMessage should include(age)
+    } finally spark.conf.unset(pinKey)
+  }
+
   it("rejects forgotten pins at EXPLAIN and CREATE without changing Spark's session clock") {
     val ddl = "CREATE MATERIALIZED VIEW pec_old AS SELECT k FROM pec_source WHERE t <= current_timestamp()"
     sql("CREATE TABLE pec_source (k INT, t TIMESTAMP) USING DELTA")
