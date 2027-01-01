@@ -5,8 +5,15 @@ import java.time.Instant
 
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.delta.DeltaLog
-import org.openivm.spark.commands.EvaluationClock
-import org.openivm.spark.common.{FeatureGate, MvCatalog, RefreshTypeCode}
+import org.openivm.spark.commands.{CommandConcurrencyInjection, EvaluationClock}
+import org.openivm.spark.common.{
+  ChangeWatermark,
+  DeltaCommitClassifier,
+  FeatureGate,
+  MvCatalog,
+  RefreshTypeCode,
+  RetainedDeltaRows
+}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 /** The REFRESH that recovers a stopped refresh, one whose write committed and whose state publication was lost, in the
@@ -76,6 +83,28 @@ class StoppedRefreshFreshnessSpec extends IvmParitySpecBase("stopped-refresh-fre
     coldStart()
     run("srfr_a_mv", query)
     assertMvCorrect("srfr_a_mv", query)
+  }
+
+  it("catches up in the same refresh when the written intent survives") {
+    val src   = table("srfr_intent_src", skipping = true)
+    val view  = "srfr_intent_mv"
+    val query = s"SELECT k, v FROM $src"
+    sql(s"INSERT INTO $src VALUES (1, 10, DATE'2027-01-01'), (1, 10, DATE'2027-01-01')")
+    run(view, s"$query WITH ('changeFeedMode'='log','skipChangeCommits'='true')")
+    sql(s"INSERT INTO $src VALUES (2, 20, DATE'2027-01-02')")
+    intercept[IllegalStateException] {
+      CommandConcurrencyInjection.withBeforeRefreshFinalize(throw new IllegalStateException("stopped after write")) {
+        refreshMv(view)
+      }
+    }.getMessage should include("stopped after write")
+    RetainedDeltaRows.pending(spark, view) should not be empty
+    sql(s"INSERT INTO $src VALUES (3, 30, DATE'2027-01-03')")
+
+    refreshMv(view)
+    val meta = MvCatalog.lookup(spark, TableIdentifier(view)).get
+    meta.changeWatermarks(meta.sourceTables.head) shouldBe
+      ChangeWatermark.DeltaVersion(DeltaCommitClassifier.latestVersion(spark, src))
+    assertMvCorrect(view, query)
   }
 
   it("applies the rows that arrived after a skip-listed aggregate's stopped refresh") {

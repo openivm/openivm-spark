@@ -1359,9 +1359,17 @@ private[commands] object DeltaInputRefresh extends Logging {
           val old = StatementClockProjection.previousRows(spark, meta.copy(lastVersion = base))
           LatestDistinctSnapshot.requireReadableCascade(old, proposed.initialRows(spark, program.plan.frozen))
         }
-    DeltaInputPlan.publication(expectedScope, meta).foreach { case (outcome, reason) =>
+    DeltaInputPlan.publication(expectedScope, meta).foreach { publication =>
       require(lag.isEmpty && base == meta.lastVersion, "Cannot republish an altered target")
-      return Result(meta, committed, Nil, outcome, reason, republish = true)
+      return Result(
+        meta,
+        committed,
+        Nil,
+        publication.outcome,
+        publication.reason,
+        republish = true,
+        recovered = publication.recovered
+      )
     }
     var superseded = Option.empty[String]
     // RESUME INPUTS replaces every row of the view from its inputs' current snapshots, so it needs no proof of the history
@@ -1432,7 +1440,7 @@ private[commands] object DeltaInputRefresh extends Logging {
                 else if (reason == Reset) Repair -> reason
                 else "incremental_executed"      -> reason
               return result(spark, meta, restored, base, restoredCut, clock, outcome, Some(decision), scope)
-                .copy(exactText = exactOutput, recovered = recovered.nonEmpty)
+                .copy(exactText = exactOutput, recovered = true)
             }
           } catch {
             case regression: RetainedFloor.Regression => throw regression
@@ -1601,7 +1609,8 @@ private[commands] object DeltaInputRefresh extends Logging {
             Nil,
             if (reason == Reset) Repair else "incremental_executed",
             Some(reason),
-            exactText = exactOutput
+            exactText = exactOutput,
+            recovered = true
           )
         }
       }
