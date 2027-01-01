@@ -602,8 +602,14 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
       |FROM j""".stripMargin
     sql(s"CREATE MATERIALIZED VIEW $parent $strict AS $query")
     sql(s"CREATE MATERIALIZED VIEW $child $strict AS SELECT d,v,rn,total FROM $parent")
-    def guarded(view: String) = sql(s"REFRESH MATERIALIZED VIEW $view EXPECT QUERY HASH '$hash' IF EXISTS").head()
-    def configured            = spark.sessionState.conf.getAllConfs.get(setting)
+    def guarded(view: String) =
+      MvCommandHelper.withSessionConf(
+        spark,
+        Map("spark.databricks.delta.merge.deletionVectors.persistent" -> "false")
+      ) {
+        sql(s"REFRESH MATERIALIZED VIEW $view EXPECT QUERY HASH '$hash' IF EXISTS").head()
+      }
+    def configured = spark.sessionState.conf.getAllConfs.get(setting)
     def rejectWrite(): Unit = {
       val before = mvDataVersion(parent)
       val caller = configured
@@ -1202,8 +1208,9 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
     // spelling is redundant, and a one-key replacement must leave "a" intact.
     sql("INSERT INTO sw_devices_log VALUES (' A ',6), (NULL,7)")
     refresh("sw_any_excluded", any, "k='a' OR k='stable'")
-    val steps = RefreshProfileCatalog.scanAll(spark).filter(_.viewName.endsWith("sw_any_excluded"))
-    steps.exists(_.stepName == "window_slice_replace") shouldBe true
+    val latest = RefreshProfileCatalog.latestEvidence(spark, "sw_any_excluded").get.refreshId
+    val steps  = RefreshProfileCatalog.scanAll(spark).filter(_.refreshId == latest)
+    steps.count(s => s.stepName == "window_slice_replace" || s.stepName == "window_located_replace") shouldBe 1
   }
 
   it("uses extra membership witnesses only to find owners across shared ranked groups") {

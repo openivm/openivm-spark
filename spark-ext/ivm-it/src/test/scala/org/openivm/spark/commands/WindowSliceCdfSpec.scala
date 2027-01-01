@@ -16,6 +16,8 @@ class WindowSliceCdfSpec extends IvmParitySpecBase("window-slice") with CdfMode 
   private def deleteVectors = "spark.databricks.delta.delete.deletionVectors.persistent"
 
   override protected def extraSparkConf: Map[String, String] = Map(
+    // Exercise the slice writer rather than replacing located rows with a MERGE deletion vector.
+    "spark.databricks.delta.merge.deletionVectors.persistent"   -> "false",
     deleteVectors                                               -> "true",
     "spark.sql.shuffle.partitions"                              -> "8",
     FeatureGate.ProfileRefreshKey                               -> "true",
