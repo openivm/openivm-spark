@@ -657,14 +657,16 @@ object OpenIvmStateSync {
     }
   }
 
-  private val MaxPrunedPerPublish            = 25
-  private val MaxRestoreManifestReselections = 3
+  private val MaxPrunedPerPublish = 25
 
-  private val restoreStates  = new ConcurrentHashMap[String, CompletableFuture[Unit]]()
-  private val refreshOnRetry = ConcurrentHashMap.newKeySet[String]()
-  private val dirtyRestores  = ConcurrentHashMap.newKeySet[String]()
-  private val backupStates   = new ConcurrentHashMap[String, BackupState]()
-  private val legacyDrops    = new ConcurrentHashMap[BackupState, LegacyDrop]()
+  private final class Restore extends CompletableFuture[Unit] {
+    @volatile var dirty = false
+    @volatile var stale = Option.empty[String]
+  }
+
+  private val restoreStates = new ConcurrentHashMap[String, Restore]()
+  private val backupStates  = new ConcurrentHashMap[String, BackupState]()
+  private val legacyDrops   = new ConcurrentHashMap[BackupState, LegacyDrop]()
   @volatile private var backupPassHookForTesting: (String, SparkSession, String) => Unit       = null
   @volatile private var stateSyncKeyHookForTesting: (SparkSession, String) => String           = null
   @volatile private var stateSyncUriHookForTesting: SparkSession => Option[String]             = null
@@ -1448,22 +1450,17 @@ object OpenIvmStateSync {
             val namespace = new Path(uri)
             val fs        = namespace.getFileSystem(spark.sessionState.newHadoopConf())
             val committed = committedGenerations(fs, namespace)
-            try
-              requireWriterLineage(
-                fs,
-                namespace,
-                uri,
-                lease,
-                lineage(root, uri),
-                committed,
-                writing = false,
-                adoptedUpload(root, uri)
-              )
-            catch {
-              case refused: StateSyncWriterException if refused.errorClass == StateSyncWriterException.StaleState =>
-                invalidateRestoreAfterStaleRetry(spark)
-                throw refused
-            }
+            requireWriterLineage(
+              spark,
+              fs,
+              namespace,
+              uri,
+              lease,
+              lineage(root, uri),
+              committed,
+              writing = false,
+              adoptedUpload(root, uri)
+            )
           }
         }
       }
@@ -1544,22 +1541,17 @@ object OpenIvmStateSync {
           val fs        = namespace.getFileSystem(spark.sessionState.newHadoopConf())
           lease.requireAvailable()
           val committed = committedGenerations(fs, namespace)
-          try
-            requireWriterLineage(
-              fs,
-              namespace,
-              uri,
-              lease,
-              lineage(root, uri),
-              committed,
-              writing = false,
-              adoptedUpload(root, uri)
-            )
-          catch {
-            case refused: StateSyncWriterException if refused.errorClass == StateSyncWriterException.StaleState =>
-              invalidateRestoreAfterStaleRetry(spark)
-              throw refused
-          }
+          requireWriterLineage(
+            spark,
+            fs,
+            namespace,
+            uri,
+            lease,
+            lineage(root, uri),
+            committed,
+            writing = false,
+            adoptedUpload(root, uri)
+          )
           val acquireHook = beforeWriterAcquireHookForTesting
           if (acquireHook != null) acquireHook()
           lease.acquire(committed.sorted.lastOption)
@@ -1567,6 +1559,7 @@ object OpenIvmStateSync {
           // committed before this tenure began must never be taken for a late one.
           try
             requireWriterLineage(
+              spark,
               fs,
               namespace,
               uri,
@@ -1579,19 +1572,14 @@ object OpenIvmStateSync {
           catch {
             case failure: Throwable =>
               lease.release()
-              failure match {
-                case refused: StateSyncWriterException if refused.errorClass == StateSyncWriterException.StaleState =>
-                  invalidateRestoreAfterStaleRetry(spark)
-                case _ => ()
-              }
               throw failure
           }
           OpenIvmRocksDBRegistry.installSessionEndHooks(spark)
           scheduleRenewal(binding)
         }
       }
+      currentRestore(spark).foreach(_.dirty = true)
     }
-    markRestoreDirty(spark)
     binding
   }
 
@@ -1680,6 +1668,7 @@ object OpenIvmStateSync {
     * this tenure publishes. After restore adopted an upload that was never committed, every other commit is newer.
     */
   private def requireWriterLineage(
+      spark: SparkSession,
       fs: FileSystem,
       namespaceRoot: Path,
       uri: String,
@@ -1695,7 +1684,10 @@ object OpenIvmStateSync {
       // An upload restore adopted is provisional: any commit, even a late one, is newer.
       val late = writing && !adopted && lineage.isDefined &&
         newer.forall(generation => writerTenure(fs, namespaceRoot, generation).exists(_ < lease.tenure))
-      if (!late) throw StateSyncWriterException.staleState(uri, newer.last, restored)
+      if (!late) {
+        if (!writing) currentRestore(spark).filter(_.isDone).foreach(_.stale = Some(newer.last))
+        throw StateSyncWriterException.staleState(uri, newer.last, restored)
+      }
       log.warn(
         s"openivm state-sync: ignoring generation(s) ${newer.mkString(", ")} at $uri, committed after their writer " +
           s"lost the lease; this application holds token ${lease.tenure}"
@@ -1767,55 +1759,8 @@ object OpenIvmStateSync {
   private def restoreStateKey(spark: SparkSession, uri: String): String =
     s"${spark.sparkContext.applicationId}|${effectiveStateSyncKey(spark, uri)}"
 
-  private def invalidateRestoreAfterStaleRetry(spark: SparkSession): Unit =
-    configuredStateSyncUri(spark).foreach { uri =>
-      val key = restoreStateKey(spark, uri)
-      if (!dirtyRestores.contains(key)) {
-        val prior = restoreStates.get(key)
-        if (
-          prior != null && prior.isDone && !prior.isCompletedExceptionally &&
-          restoreStates.remove(key, prior)
-        ) refreshOnRetry.add(key)
-      }
-    }
-
-  private def markRestoreDirty(spark: SparkSession): Unit =
-    configuredStateSyncUri(spark).foreach(uri => dirtyRestores.add(restoreStateKey(spark, uri)))
-
-  /** Replaces only a clean application's stale local restore. The old tree is retained until the newest committed
-    * snapshot has been installed, so a failed download leaves the previous local state available for another retry.
-    */
-  private def restoreLatestForRetry(spark: SparkSession, uri: String): Unit = {
-    val local     = localRoot(spark)
-    val localPath = local.toPath
-    val parent    = Files.createDirectories(localPath.getParent)
-    val exists    = Files.exists(localPath, java.nio.file.LinkOption.NOFOLLOW_LINKS)
-    if (exists && !Files.isDirectory(localPath, java.nio.file.LinkOption.NOFOLLOW_LINKS))
-      throw new java.io.IOException(s"openivm state-sync: local state root is not a directory: $localPath")
-
-    OpenIvmRocksDBRegistry.closeAllForSparkContext(spark.sparkContext.applicationId)
-    OpenIvmRocksDBRegistry.installSessionEndHooks(spark)
-    val backup =
-      if (exists) {
-        val path = Files.createTempFile(parent, ".openivm-state-retry-", ".tmp")
-        Files.delete(path)
-        Files.move(localPath, path, java.nio.file.StandardCopyOption.ATOMIC_MOVE)
-        Some(path)
-      } else None
-
-    var restored = false
-    try {
-      restoreNow(spark, uri)
-      restored = true
-    } catch {
-      case error: Throwable =>
-        if (Files.exists(localPath, java.nio.file.LinkOption.NOFOLLOW_LINKS)) deleteStagedTree(local)
-        backup.foreach(path => Files.move(path, localPath, java.nio.file.StandardCopyOption.ATOMIC_MOVE))
-        throw error
-    } finally {
-      if (restored) backup.foreach(path => deleteStagedTree(path.toFile))
-    }
-  }
+  private def currentRestore(spark: SparkSession): Option[Restore] =
+    configuredStateSyncUri(spark).flatMap(uri => Option(restoreStates.get(restoreStateKey(spark, uri))))
 
   /** Download the remote state tree into the local `_openivm` dir on the first
     * call per Spark application. A failed restore fails the callers sharing it, and the next call retries it. */
@@ -1832,26 +1777,30 @@ object OpenIvmStateSync {
       )
     OpenIvmStateBarrier.register(spark)
     val key    = restoreStateKey(spark, uri)
-    val waiter = new CompletableFuture[Unit]()
+    val waiter = new Restore
     val prior  = restoreStates.putIfAbsent(key, waiter)
-    if (prior != null) {
+    val retry  = Option(prior).filterNot(_.dirty).flatMap(_.stale)
+    if (retry.nonEmpty) {
+      if (!restoreStates.replace(key, prior, waiter)) return maybeRestore(spark)
+    } else if (prior != null) {
       try prior.join()
       catch { case error: java.util.concurrent.CompletionException => throw error.getCause }
       return
     }
-    val refresh = refreshOnRetry.remove(key)
 
     try {
       OpenIvmStateBarrier.withCapture(spark) {
-        if (refresh) restoreLatestForRetry(spark, uri)
-        else restoreNow(spark, uri)
-        dirtyRestores.remove(key)
+        if (retry.isDefined) {
+          OpenIvmRocksDBRegistry.closeAllForSparkContext(spark.sparkContext.applicationId)
+          OpenIvmRocksDBRegistry.installSessionEndHooks(spark)
+        }
+        restoreNow(spark, uri, retry)
       }
       waiter.complete(())
     } catch {
       case error: Throwable =>
-        if (refresh) refreshOnRetry.add(key)
-        restoreStates.remove(key, waiter)
+        if (retry.isDefined) restoreStates.replace(key, waiter, prior)
+        else restoreStates.remove(key, waiter)
         waiter.completeExceptionally(error)
         throw error
     }
@@ -2570,45 +2519,26 @@ object OpenIvmStateSync {
     }
   }
 
-  private def restoreNow(spark: SparkSession, uri: String): Unit = {
-    val remoteRoot   = new Path(uri)
-    val fs           = remoteRoot.getFileSystem(spark.sessionState.newHadoopConf())
-    var reselections = 0
-    var restored     = false
-    while (!restored) {
-      try {
-        restoreNowOnce(spark, uri)
-        restored = true
-      } catch {
-        case missing: OpenIvmIncrementalSnapshot.MissingManifest =>
-          if (committedGenerations(fs, remoteRoot).contains(missing.generation))
-            throw new java.io.IOException(
-              s"openivm state-sync: committed generation ${missing.generation} is missing its V3 manifest at " +
-                s"${missing.manifest}; refusing to restore",
-              missing
-            )
-
-          val newest = latestCommit(fs, remoteRoot)
-            .map(_.root.getName)
-            .orElse(pendingSnapshot(fs, remoteRoot).map(_.root.getName))
-          reselections += 1
-          if (newest.isEmpty || reselections > MaxRestoreManifestReselections)
-            throw StateSyncWriterException.prunedManifest(uri, missing.generation, newest)
-
-          log.info(
-            s"openivm state-sync: selected V3 generation ${missing.generation} was pruned before its manifest opened; " +
-              s"reselecting ${newest.get}"
-          )
-      }
+  private def restoreNow(spark: SparkSession, uri: String, retry: Option[String], remaining: Int = 3): Unit =
+    try restoreNowOnce(spark, uri, retry)
+    catch {
+      case missing: OpenIvmIncrementalSnapshot.MissingManifest =>
+        val root    = new Path(uri)
+        val fs      = root.getFileSystem(spark.sessionState.newHadoopConf())
+        val commits = committedGenerations(fs, root)
+        if (commits.contains(missing.generation)) throw missing
+        if (remaining == 0 || (commits.isEmpty && pendingSnapshot(fs, root).isEmpty))
+          throw StateSyncWriterException.prunedManifest(uri, missing.generation)
+        restoreNow(spark, uri, retry, remaining - 1)
     }
-  }
 
-  private def restoreNowOnce(spark: SparkSession, uri: String): Unit = {
+  private def restoreNowOnce(spark: SparkSession, uri: String, retry: Option[String]): Unit = {
     val local      = localRoot(spark)
     val hconf      = spark.sessionState.newHadoopConf()
     val remoteRoot = new Path(uri)
     val fs         = remoteRoot.getFileSystem(hconf)
-    if (!fs.exists(remoteRoot)) {
+    if (retry.isEmpty && !fs.exists(remoteRoot)) {
+      if (hasLocalStateFiles(local)) currentRestore(spark).foreach(_.dirty = true)
       OpenIvmStateBarrier.verifiedPublication(spark, None)
       recordRestoredLineage(spark, uri, None)
       log.info(s"openivm state-sync: no remote state at $uri, starting fresh")
@@ -2616,7 +2546,12 @@ object OpenIvmStateSync {
     }
 
     val committed = latestCommit(fs, remoteRoot)
-    val files     = if (Files.notExists(local.toPath)) Seq.empty else listLocalFiles(local, skipLocalPhases = true)
+    retry.foreach { floor =>
+      if (committed.forall(_.root.getName < floor))
+        throw StateSyncWriterException.staleState(uri, floor, committed.map(_.root.getName))
+    }
+    val files =
+      if (retry.isDefined || Files.notExists(local.toPath)) Seq.empty else listLocalFiles(local, skipLocalPhases = true)
     // A commit directory with no commit, no legacy files and no local state is what a driver lost
     // during the first publication leaves. Adopt that generation only if its archive was fully
     // uploaded and recorded; a partial upload was never published and is ignored, as beside a commit.
@@ -2627,11 +2562,9 @@ object OpenIvmStateSync {
     val restorable      = committed.orElse(unpublished)
     val generation      = restorable.map(_.root.getName)
     val stores          = scala.collection.mutable.Set.empty[String]
-    val resealed        = scala.collection.mutable.Set.empty[String]
     var restored        = Option.empty[OpenIvmIncrementalSnapshot.Inventory]
-    var restoredRecords = Option.empty[Map[String, StoreRecord]]
+    var records         = Map.empty[String, StoreRecord]
     var restoreComplete = true
-    var restoredFresh   = false
     def read(destination: File, full: Boolean, localState: Boolean): Boolean =
       readSnapshot(
         fs,
@@ -2650,14 +2583,14 @@ object OpenIvmStateSync {
       }
 
     if (files.isEmpty) {
-      restoredFresh = true
       if (firstPublication && unpublished.isEmpty) {
         log.warn(s"openivm state-sync: ignoring an incomplete first publication at $uri; starting with empty state")
         Files.createDirectories(local.toPath)
       } else {
-        val started = System.nanoTime()
+        val started  = System.nanoTime()
+        val resealed = scala.collection.mutable.Set.empty[String]
         try
-          installSnapshot(local) { staged =>
+          installSnapshot(local, replace = retry.isDefined) { staged =>
             read(staged, full = true, localState = false)
             stores.toVector.sorted.foreach { store =>
               OpenIvmSnapshotArchive.checkInterrupted()
@@ -2689,14 +2622,13 @@ object OpenIvmStateSync {
             throw unverifiablePending(remoteRoot, generation.get, error.getMessage, error)
         }
         if (restorable.nonEmpty) lastRestoreNanos.put(canonicalLocalRoot(spark), System.nanoTime() - started)
-        val records = stores.iterator.map { store =>
+        records = stores.iterator.map { store =>
           val db = local.toPath.resolve(store)
           store -> StoreRecord(
             storeIdentity(db),
             if (resealed(store)) None else Some(StoreState(None, closedStoreState(db)))
           )
         }.toMap
-        restoredRecords = Some(records)
         // The first publication reuses what restore verified: objects without a status call or a read-back, and
         // stores restore did not have to seal without capturing them, until they change.
         for (inventory <- restored; restoredGeneration <- generation if backupPassHookForTesting == null) {
@@ -2714,6 +2646,7 @@ object OpenIvmStateSync {
         }
       }
     } else {
+      currentRestore(spark).foreach(_.dirty = true)
       val live = files.iterator
         .map(f => local.toPath.relativize(f.toPath).toString.replace(File.separatorChar, '/'))
         .collect { case StoreFile(store, _) => store }
@@ -2730,30 +2663,31 @@ object OpenIvmStateSync {
         // Edges precede the registration. Extra entries from an interrupted CREATE are
         // harmless, but every registered view must be reachable through every source.
         try {
-          (views.iterator ++ others.iterator).foreach { store =>
+          def verify(store: String): Unit = {
             OpenIvmSnapshotArchive.checkInterrupted()
-            StateSyncWriterException.readStore(uri, store, generation) {
-              OpenIvmRocksDB.verifyLocalStore(
-                if (stores(store)) Some(proof.resolve(store)) else None,
-                local.toPath,
-                store,
-                generation,
-                hasBaseline,
-                recoverCopy(new File(local, store), proof)
-              ) { read =>
-                if (views(store))
-                  RocksDbMvCatalogBackend.registration(read).foreach { case (name, sources) =>
-                    sources.foreach { source =>
-                      val path = OpenIvmStatePaths.sourceDependencyDbPath(spark, source)
-                      required(path) = required.getOrElse(path, Set.empty[String]) + name
-                    }
+            OpenIvmRocksDB.verifyLocalStore(
+              if (stores(store)) Some(proof.resolve(store)) else None,
+              local.toPath,
+              store,
+              generation,
+              hasBaseline,
+              recoverCopy(new File(local, store), proof)
+            ) { read =>
+              if (views(store))
+                RocksDbMvCatalogBackend.registration(read).foreach { case (name, sources) =>
+                  sources.foreach { source =>
+                    val path = OpenIvmStatePaths.sourceDependencyDbPath(spark, source)
+                    required(path) = required.getOrElse(path, Set.empty[String]) + name
                   }
-                else
-                  required.remove(new File(local, store).getPath).foreach { names =>
-                    if (!names.forall(name => RocksDbMvCatalogBackend.hasDependent(read, name))) missingEdge()
-                  }
-              }
+                }
+              else
+                required.remove(new File(local, store).getPath).foreach { names =>
+                  if (!names.forall(name => RocksDbMvCatalogBackend.hasDependent(read, name))) missingEdge()
+                }
             }
+          }
+          (views.iterator ++ others.iterator).foreach { store =>
+            StateSyncWriterException.readStore(uri, store, generation)(verify(store))
           }
           if (required.nonEmpty) missingEdge()
         } catch {
@@ -2767,86 +2701,53 @@ object OpenIvmStateSync {
     OpenIvmStateBarrier.verifiedPublication(spark, generation)
     val incremental = committed.flatMap(_.archive).exists(_.incremental)
     recordRestoredLineage(spark, uri, generation, incremental)
-    if (restoredFresh && backupPassHookForTesting == null)
-      installRestoredCut(
-        spark,
-        uri,
-        committed.map(_.root.getName),
-        incremental,
-        restoreComplete && (!incremental || restored.isDefined),
-        restoredRecords.getOrElse(Map.empty)
-      )
+    if (files.isEmpty && backupPassHookForTesting == null) {
+      val backup = backupStateFor(effectiveStateSyncKey(spark, qualifyStateSyncUri(spark, uri)))
+      backup.discardCommittedCut()
+      for {
+        commit <- committed if restoreComplete && OpenIvmStateBarrier.publicationCutsEnabled(spark)
+        if !incremental || restored.isDefined
+      } {
+        val name    = commit.root.getName
+        val covered = OpenIvmStateBarrier.currentMutationGeneration(spark)
+        try {
+          val directory = if (incremental) None else Some(copyTree(local, local.getParentFile.toPath).toFile)
+          backup.committedCut = Some(CommittedCut(name, covered, records, directory))
+          OpenIvmStateBarrier.committedCut(spark, covered)
+          log.info(s"openivm state-sync: restored committed cut generation=$name")
+        } catch {
+          case error: java.io.IOException if !error.isInstanceOf[java.io.InterruptedIOException] =>
+            log.warn(
+              s"openivm state-sync: cannot retain cut $name; first publication will take the full barrier",
+              error
+            )
+        }
+      }
+    }
     if (committed.isEmpty && unpublished.isDefined) adoptUpload(spark, uri)
   }
 
-  private def installRestoredCut(
-      spark: SparkSession,
-      uri: String,
-      generation: Option[String],
-      incremental: Boolean,
-      complete: Boolean,
-      stores: Map[String, StoreRecord]
-  ): Unit = {
-    val qualifiedUri = qualifyStateSyncUri(spark, uri)
-    val backup       = backupStateFor(effectiveStateSyncKey(spark, qualifiedUri))
-    val previous     = backup.committedCut
-    val next =
-      if (!OpenIvmStateBarrier.publicationCutsEnabled(spark) || !complete) None
-      else
-        generation.flatMap { name =>
-          val mutationGeneration = OpenIvmStateBarrier.currentMutationGeneration(spark)
-          if (
-            incremental && confirmedGeneration(OpenIvmStateBarrier.root(spark), qualifiedUri)
-              .exists(_.generation == name)
-          )
-            Some(CommittedCut(name, mutationGeneration, stores, None))
-          else if (!incremental)
-            try Some(CommittedCut(name, mutationGeneration, stores, Some(retainRestoredCut(localRoot(spark)))))
-            catch {
-              case error: java.io.IOException if !error.isInstanceOf[java.io.InterruptedIOException] =>
-                log.warn(
-                  s"openivm state-sync: cannot retain restored V2 cut $name; first publication will take the full barrier",
-                  error
-                )
-                None
-            }
-          else None
-        }
-    backup.committedCut = next
-    next.foreach(cut => OpenIvmStateBarrier.committedCut(spark, cut.mutationGeneration))
-    previous
-      .flatMap(_.directory)
-      .filterNot(directory => next.exists(_.directory.contains(directory)))
-      .foreach(deleteStagedTree)
-    next.foreach(cut => log.info(s"openivm state-sync: restored committed cut generation=${cut.generation}"))
-  }
-
-  private def retainRestoredCut(local: File): File = {
-    val cut = Files.createTempDirectory(local.getParentFile.toPath, ".openivm-state-cut-").toFile
+  private def copyTree(live: File, scratch: java.nio.file.Path): java.nio.file.Path = {
+    val copy = Files.createTempDirectory(scratch, ".openivm-state-copy-")
     try {
-      backupFiles(local).foreach { file =>
-        val target = cut.toPath.resolve(local.toPath.relativize(file.toPath))
+      backupFiles(live).foreach { file =>
+        OpenIvmSnapshotArchive.checkInterrupted()
+        val target = copy.resolve(live.toPath.relativize(file.toPath))
         Files.createDirectories(target.getParent)
         Files.copy(file.toPath, target)
       }
-      cut
+      copy
     } catch {
       case error: Throwable =>
-        deleteStagedTree(cut)
+        deleteStagedTree(copy.toFile)
         throw error
     }
   }
 
   // Reuse normal undo/commit recovery only for dirty stores and only on private bytes.
   private def recoverCopy(live: File, scratch: java.nio.file.Path): java.nio.file.Path = {
-    val copy = Files.createTempDirectory(scratch, "recovery-")
-    backupFiles(live).foreach { file =>
-      OpenIvmSnapshotArchive.checkInterrupted()
-      val target = copy.resolve(live.toPath.relativize(file.toPath))
-      Files.createDirectories(target.getParent)
-      Files.copy(file.toPath, target)
-    }
-    val db = new OpenIvmRocksDB(copy.toString, OpenIvmRocksDBConf.default, Seq.empty)
+    val copy = copyTree(live, scratch)
+    val db   = new OpenIvmRocksDB(copy.toString, OpenIvmRocksDBConf.default, Seq.empty)
     try db.load()
     finally db.close()
     copy
@@ -2997,6 +2898,7 @@ object OpenIvmStateSync {
     writer.foreach { lease =>
       val root = OpenIvmStateBarrier.root(spark)
       requireWriterLineage(
+        spark,
         fs,
         namespaceRoot,
         uri,
@@ -3135,14 +3037,12 @@ object OpenIvmStateSync {
               val available = cut.directory.exists(_.isDirectory) ||
                 (incremental && confirmed.exists(_.generation == cut.generation))
               if (!available) Left("committed_cut_unavailable")
-              else
-                OpenIvmStateBarrier.exclusionDecision(spark, cut.mutationGeneration, priorMetadata).map { paths =>
-                  excluded = paths
-                  paths
-                }
+              else OpenIvmStateBarrier.exclusionDecision(spark, cut.mutationGeneration, priorMetadata)
           }
       decision match {
-        case Right(_) => true
+        case Right(paths) =>
+          excluded = paths
+          true
         case Left(reason) =>
           val waiting = OpenIvmStateBarrier.activeStores(spark)
           val denial  = reason -> waiting
@@ -4240,16 +4140,32 @@ object OpenIvmStateSync {
     } finally Files.deleteIfExists(archive.toPath)
   }
 
-  private def installSnapshot(local: File)(prepare: File => Unit): Unit = {
+  private def installSnapshot(local: File, replace: Boolean = false)(prepare: File => Unit): Unit = {
+    import java.nio.file.StandardCopyOption.ATOMIC_MOVE
     val parent = Files.createDirectories(local.getParentFile.toPath)
     val staged = Files.createTempDirectory(parent, ".openivm-state-restore-").toFile
     try {
       prepare(staged)
       OpenIvmSnapshotArchive.checkInterrupted()
-      if (hasLocalStateFiles(local))
-        throw new java.io.IOException("openivm state-sync: local state appeared during restore")
-      removeEmptyDirectories(local)
-      Files.move(staged.toPath, local.toPath, java.nio.file.StandardCopyOption.ATOMIC_MOVE)
+      val target = local.toPath
+      if (replace && Files.exists(target, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+        if (!Files.isDirectory(target, java.nio.file.LinkOption.NOFOLLOW_LINKS))
+          throw new java.io.IOException(s"openivm state-sync: local state root is not a directory: $target")
+        val old = parent.resolve(s".openivm-state-retry-${UUID.randomUUID()}")
+        Files.move(target, old, ATOMIC_MOVE)
+        try Files.move(staged.toPath, target, ATOMIC_MOVE)
+        catch {
+          case error: Throwable =>
+            Files.move(old, target, ATOMIC_MOVE)
+            throw error
+        }
+        deleteStagedTree(old.toFile)
+      } else {
+        if (hasLocalStateFiles(local))
+          throw new java.io.IOException("openivm state-sync: local state appeared during restore")
+        removeEmptyDirectories(local)
+        Files.move(staged.toPath, target, ATOMIC_MOVE)
+      }
     } finally deleteStagedTree(staged)
   }
 
@@ -4318,7 +4234,7 @@ object OpenIvmStateSync {
     stateSyncKeyHookForTesting = null
     stateSyncUriHookForTesting = null
     beforeRestoreValidationForTesting = null
-    OpenIvmIncrementalSnapshot.setBeforeRootOpenHookForTesting(null)
+    OpenIvmIncrementalSnapshot.beforeRootOpenHookForTesting = null
     beforeLocalFileCopyHookForTesting = null
     beforeCaptureHookForTesting = null
     afterCandidatePublicationHookForTesting = null
@@ -4329,8 +4245,6 @@ object OpenIvmStateSync {
     OpenIvmExecutionSpan.resetStateSyncForTesting()
     stateSyncRequestReceiptHookForTesting = null
     restoreStates.clear()
-    refreshOnRetry.clear()
-    dirtyRestores.clear()
     backupStates.values().asScala.foreach(_.committedCut.flatMap(_.directory).foreach(deleteStagedTree))
     backupStates.clear()
     legacyDrops.clear()
